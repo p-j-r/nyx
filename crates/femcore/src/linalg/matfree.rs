@@ -116,7 +116,12 @@ impl Gll {
                 };
             }
         }
-        Self { p, nodes, weights, d }
+        Self {
+            p,
+            nodes,
+            weights,
+            d,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -133,7 +138,9 @@ impl Gll {
         let mut k = vec![0.0; n * n];
         for a in 0..n {
             for b in 0..n {
-                k[a * n + b] = (0..n).map(|q| self.d[q * n + a] * self.weights[q] * self.d[q * n + b]).sum();
+                k[a * n + b] = (0..n)
+                    .map(|q| self.d[q * n + a] * self.weights[q] * self.d[q * n + b])
+                    .sum();
             }
         }
         k
@@ -171,7 +178,13 @@ pub struct SpectralBox<T: Scalar> {
 impl<T: Scalar> SpectralBox<T> {
     /// `widths[d]` for `d < dim` lists the element widths along axis `d`; `kappa` and `mu` have one entry per
     /// element in x-fastest order.
-    pub fn new(p: usize, widths: &[Vec<f64>], kappa: Vec<T>, mu: Vec<T>, boundary: Boundary) -> Self {
+    pub fn new(
+        p: usize,
+        widths: &[Vec<f64>],
+        kappa: Vec<T>,
+        mu: Vec<T>,
+        boundary: Boundary,
+    ) -> Self {
         let dim = widths.len();
         assert!((1..=3).contains(&dim), "dimension must be 1, 2 or 3");
         let mut w: [Vec<f64>; 3] = [vec![1.0], vec![1.0], vec![1.0]];
@@ -189,8 +202,22 @@ impl<T: Scalar> SpectralBox<T> {
         let gll = Gll::new(p);
         let k1 = gll.stiffness_1d();
         let n1 = p + 1;
-        let dt: Vec<f64> = (0..n1 * n1).map(|k| gll.d[(k % n1) * n1 + k / n1]).collect();
-        Self { dim, gll, widths: w, nel, nn, kappa, mu, boundary, k1, dt, geo: None }
+        let dt: Vec<f64> = (0..n1 * n1)
+            .map(|k| gll.d[(k % n1) * n1 + k / n1])
+            .collect();
+        Self {
+            dim,
+            gll,
+            widths: w,
+            nel,
+            nn,
+            kappa,
+            mu,
+            boundary,
+            k1,
+            dt,
+            geo: None,
+        }
     }
 
     /// Non-affine (curved, skewed) elements: the same structured topology of `n_el[d]` elements per axis, but the
@@ -210,13 +237,24 @@ impl<T: Scalar> SpectralBox<T> {
         boundary: Boundary,
     ) -> Self {
         let dim = n_el.len();
-        assert_eq!(coords.len(), dim, "one coordinate array per spatial dimension");
+        assert_eq!(
+            coords.len(),
+            dim,
+            "one coordinate array per spatial dimension"
+        );
         let widths: Vec<Vec<f64>> = n_el.iter().map(|&n| vec![1.0; n]).collect();
         let mut op = Self::new(p, &widths, kappa, mu, boundary);
         let n1 = p + 1;
-        let nl: [usize; 3] = [n1, if dim > 1 { n1 } else { 1 }, if dim > 2 { n1 } else { 1 }];
+        let nl: [usize; 3] = [
+            n1,
+            if dim > 1 { n1 } else { 1 },
+            if dim > 2 { n1 } else { 1 },
+        ];
         let tot = nl[0] * nl[1] * nl[2];
-        assert!(coords.iter().all(|c| c.len() == op.len()), "coordinate arrays must have one entry per node");
+        assert!(
+            coords.iter().all(|c| c.len() == op.len()),
+            "coordinate arrays must have one entry per node"
+        );
         let ng = dim * (dim + 1) / 2;
         let mut geo = vec![0.0; op.num_elements() * tot * (ng + 1)];
         let w = &op.gll.weights;
@@ -242,12 +280,20 @@ impl<T: Scalar> SpectralBox<T> {
                     }
                     for c in 0..dim {
                         for d in 0..dim {
-                            SpectralBox::<f64>::axis_apply(&op.gll.d, d, nl, &xl[c], &mut jac[c][d]);
+                            SpectralBox::<f64>::axis_apply(
+                                &op.gll.d,
+                                d,
+                                nl,
+                                &xl[c],
+                                &mut jac[c][d],
+                            );
                         }
                     }
                     for l in 0..tot {
                         let (a, b, c) = (l % nl[0], (l / nl[0]) % nl[1], l / (nl[0] * nl[1]));
-                        let wp = w[a] * if dim > 1 { w[b] } else { 1.0 } * if dim > 2 { w[c] } else { 1.0 };
+                        let wp = w[a]
+                            * if dim > 1 { w[b] } else { 1.0 }
+                            * if dim > 2 { w[c] } else { 1.0 };
                         let mut j = [[0.0f64; 3]; 3];
                         for r in 0..dim {
                             for q in 0..dim {
@@ -261,7 +307,8 @@ impl<T: Scalar> SpectralBox<T> {
                         let mut idx = 0;
                         for a2 in 0..dim {
                             for b2 in a2..dim {
-                                geo[base + idx] = wdet * (0..dim).map(|c2| inv[a2][c2] * inv[b2][c2]).sum::<f64>();
+                                geo[base + idx] = wdet
+                                    * (0..dim).map(|c2| inv[a2][c2] * inv[b2][c2]).sum::<f64>();
                                 idx += 1;
                             }
                         }
@@ -275,7 +322,14 @@ impl<T: Scalar> SpectralBox<T> {
     }
 
     /// Uniform mesh of `n_el[d]` elements of width `h[d]` with constant coefficients.
-    pub fn uniform(p: usize, n_el: &[usize], h: &[f64], kappa: T, mu: T, boundary: Boundary) -> Self {
+    pub fn uniform(
+        p: usize,
+        n_el: &[usize],
+        h: &[f64],
+        kappa: T,
+        mu: T,
+        boundary: Boundary,
+    ) -> Self {
         let widths: Vec<Vec<f64>> = n_el.iter().zip(h).map(|(&n, &w)| vec![w; n]).collect();
         let total: usize = n_el.iter().product();
         Self::new(p, &widths, vec![kappa; total], vec![mu; total], boundary)
@@ -304,7 +358,11 @@ impl<T: Scalar> SpectralBox<T> {
     /// Physical coordinates of node `(i, j, k)` along each axis: `coord(d, i)`.
     pub fn coord(&self, d: usize, i: usize) -> f64 {
         let p = self.gll.p;
-        let (e, a) = if i == self.nn[d] - 1 { (self.nel[d] - 1, p) } else { (i / p, i % p) };
+        let (e, a) = if i == self.nn[d] - 1 {
+            (self.nel[d] - 1, p)
+        } else {
+            (i / p, i % p)
+        };
         let x0: f64 = self.widths[d][..e].iter().sum();
         x0 + 0.5 * self.widths[d][e] * (self.gll.nodes[a] + 1.0)
     }
@@ -325,7 +383,8 @@ impl<T: Scalar> SpectralBox<T> {
     /// Multiply–add operations of one operator application.
     pub fn flops_per_apply(&self) -> f64 {
         let n1 = (self.gll.p + 1) as f64;
-        let per = 2.0 * self.dim as f64 * n1.powi(self.dim as i32 + 1) * 2.0 + 6.0 * n1.powi(self.dim as i32);
+        let per = 2.0 * self.dim as f64 * n1.powi(self.dim as i32 + 1) * 2.0
+            + 6.0 * n1.powi(self.dim as i32);
         per * self.num_elements() as f64
     }
 
@@ -337,10 +396,18 @@ impl<T: Scalar> SpectralBox<T> {
         }
         let n1 = self.gll.len();
         let dim = self.dim;
-        let nl: [usize; 3] = [n1, if dim > 1 { n1 } else { 1 }, if dim > 2 { n1 } else { 1 }];
+        let nl: [usize; 3] = [
+            n1,
+            if dim > 1 { n1 } else { 1 },
+            if dim > 2 { n1 } else { 1 },
+        ];
         let tot = nl[0] * nl[1] * nl[2];
         let ie = e[0] + self.nel[0] * (e[1] + self.nel[1] * e[2]);
-        let h = [self.widths[0][e[0]], self.widths[1][e[1]], self.widths[2][e[2]]];
+        let h = [
+            self.widths[0][e[0]],
+            self.widths[1][e[1]],
+            self.widths[2][e[2]],
+        ];
         let det: f64 = (0..dim).map(|d| 0.5 * h[d]).product();
         let w = &self.gll.weights;
         let wl = |a: usize, b: usize, c: usize| -> f64 {
@@ -384,7 +451,11 @@ impl<T: Scalar> SpectralBox<T> {
         let geo = self.geo.as_ref().expect("mapped geometry");
         let n1 = self.gll.len();
         let dim = self.dim;
-        let nl: [usize; 3] = [n1, if dim > 1 { n1 } else { 1 }, if dim > 2 { n1 } else { 1 }];
+        let nl: [usize; 3] = [
+            n1,
+            if dim > 1 { n1 } else { 1 },
+            if dim > 2 { n1 } else { 1 },
+        ];
         let tot = nl[0] * nl[1] * nl[2];
         let ng = dim * (dim + 1) / 2;
         let ie = e[0] + self.nel[0] * (e[1] + self.nel[1] * e[2]);
@@ -422,7 +493,13 @@ impl<T: Scalar> SpectralBox<T> {
             }
         }
         for a in 0..dim {
-            Self::axis_apply(&self.dt, a, nl, &grads[a * tot..(a + 1) * tot], &mut t[..tot]);
+            Self::axis_apply(
+                &self.dt,
+                a,
+                nl,
+                &grads[a * tot..(a + 1) * tot],
+                &mut t[..tot],
+            );
             for (o, tv) in out.iter_mut().zip(t[..tot].iter()) {
                 *o += *tv;
             }
@@ -450,7 +527,11 @@ impl<T: Scalar> SpectralBox<T> {
             return;
         }
         let block = stride * n;
-        for (xb, yb) in x.chunks_exact(block).zip(y.chunks_exact_mut(block)).take(outer) {
+        for (xb, yb) in x
+            .chunks_exact(block)
+            .zip(y.chunks_exact_mut(block))
+            .take(outer)
+        {
             for (yrow, mrow) in yb.chunks_exact_mut(stride).zip(m.chunks_exact(n)) {
                 yrow.fill(T::ZERO);
                 for (xrow, &c) in xb.chunks_exact(stride).zip(mrow) {
@@ -468,7 +549,11 @@ impl<T: Scalar> SpectralBox<T> {
         let p = self.gll.p;
         let n1 = p + 1;
         let dim = self.dim;
-        let nl: [usize; 3] = [n1, if dim > 1 { n1 } else { 1 }, if dim > 2 { n1 } else { 1 }];
+        let nl: [usize; 3] = [
+            n1,
+            if dim > 1 { n1 } else { 1 },
+            if dim > 2 { n1 } else { 1 },
+        ];
         let tot = nl[0] * nl[1] * nl[2];
         let plane = self.nn[0] * self.nn[1];
         let z0 = if dim > 2 { ez * p } else { 0 };
@@ -509,7 +594,11 @@ impl<T: Scalar> SpectralBox<T> {
         assert!(x.len() == n && y.len() == n);
         let xm: Vec<T>;
         let xin: &[T] = if self.boundary == Boundary::Dirichlet {
-            xm = x.iter().enumerate().map(|(g, &v)| if self.on_boundary(g) { T::ZERO } else { v }).collect();
+            xm = x
+                .iter()
+                .enumerate()
+                .map(|(g, &v)| if self.on_boundary(g) { T::ZERO } else { v })
+                .collect();
             &xm
         } else {
             x
@@ -524,7 +613,11 @@ impl<T: Scalar> SpectralBox<T> {
             let mut rest: &mut [T] = &mut y[..];
             let mut offset = 0usize; // first plane index of `rest`
             for ez in (parity..nlayers).step_by(2) {
-                let (z_lo, z_hi) = if self.dim > 2 { (ez * p, (ez + 1) * p + 1) } else { (0, 1) };
+                let (z_lo, z_hi) = if self.dim > 2 {
+                    (ez * p, (ez + 1) * p + 1)
+                } else {
+                    (0, 1)
+                };
                 let skip = (z_lo - offset) * plane;
                 let take = (z_hi - z_lo) * plane;
                 let (_, tail) = std::mem::take(&mut rest).split_at_mut(skip);
@@ -533,9 +626,11 @@ impl<T: Scalar> SpectralBox<T> {
                 rest = tail;
                 offset = z_hi;
             }
-            crate::linalg::par::for_each_mut(&mut slices, crate::linalg::par::worth_parallel(n), |(ez, ys)| {
-                self.apply_layer(*ez, xin, ys)
-            });
+            crate::linalg::par::for_each_mut(
+                &mut slices,
+                crate::linalg::par::worth_parallel(n),
+                |(ez, ys)| self.apply_layer(*ez, xin, ys),
+            );
         }
         if self.boundary == Boundary::Dirichlet {
             for (g, (yv, &xv)) in y.iter_mut().zip(x).enumerate() {
@@ -550,7 +645,11 @@ impl<T: Scalar> SpectralBox<T> {
     pub fn diagonal(&self) -> Vec<T> {
         let n1 = self.gll.len();
         let dim = self.dim;
-        let nl: [usize; 3] = [n1, if dim > 1 { n1 } else { 1 }, if dim > 2 { n1 } else { 1 }];
+        let nl: [usize; 3] = [
+            n1,
+            if dim > 1 { n1 } else { 1 },
+            if dim > 2 { n1 } else { 1 },
+        ];
         let p = self.gll.p;
         let w = &self.gll.weights;
         let mut diag = vec![T::ZERO; self.len()];
@@ -570,8 +669,9 @@ impl<T: Scalar> SpectralBox<T> {
                                 if let Some(geo) = &self.geo {
                                     let ng = dim * (dim + 1) / 2;
                                     let tot = nl[0] * nl[1] * nl[2];
-                                    let at =
-                                        |l: [usize; 3]| (ie * tot + l[0] + nl[0] * (l[1] + nl[1] * l[2])) * (ng + 1);
+                                    let at = |l: [usize; 3]| {
+                                        (ie * tot + l[0] + nl[0] * (l[1] + nl[1] * l[2])) * (ng + 1)
+                                    };
                                     let dd = &self.gll.d;
                                     let mut k = 0.0;
                                     let mut idx = 0;
@@ -593,15 +693,18 @@ impl<T: Scalar> SpectralBox<T> {
                                             idx += 1;
                                         }
                                     }
-                                    v = self.mu[ie].scale(geo[at(loc) + ng]) + self.kappa[ie].scale(k);
+                                    v = self.mu[ie].scale(geo[at(loc) + ng])
+                                        + self.kappa[ie].scale(k);
                                 }
                                 for d in 0..dim {
                                     if self.geo.is_some() {
                                         break;
                                     }
                                     let s = (2.0 / h[d]).powi(2) * det;
-                                    let wo: f64 = (0..dim).filter(|&q| q != d).map(|q| w[loc[q]]).product();
-                                    v += self.kappa[ie].scale(s * wo * self.k1[loc[d] * n1 + loc[d]]);
+                                    let wo: f64 =
+                                        (0..dim).filter(|&q| q != d).map(|q| w[loc[q]]).product();
+                                    v += self.kappa[ie]
+                                        .scale(s * wo * self.k1[loc[d] * n1 + loc[d]]);
                                 }
                                 let gx = e[0] * p + a;
                                 let gy = if dim > 1 { e[1] * p + b } else { 0 };
@@ -628,7 +731,11 @@ impl<T: Scalar> SpectralBox<T> {
     fn assemble_mapped(&self) -> Csr<T> {
         let n1 = self.gll.len();
         let dim = self.dim;
-        let nl: [usize; 3] = [n1, if dim > 1 { n1 } else { 1 }, if dim > 2 { n1 } else { 1 }];
+        let nl: [usize; 3] = [
+            n1,
+            if dim > 1 { n1 } else { 1 },
+            if dim > 2 { n1 } else { 1 },
+        ];
         let tot = nl[0] * nl[1] * nl[2];
         let p = self.gll.p;
         let mut trip: Vec<(usize, usize, T)> = Vec::new();
@@ -679,7 +786,11 @@ impl<T: Scalar> SpectralBox<T> {
         }
         let n1 = self.gll.len();
         let dim = self.dim;
-        let nl: [usize; 3] = [n1, if dim > 1 { n1 } else { 1 }, if dim > 2 { n1 } else { 1 }];
+        let nl: [usize; 3] = [
+            n1,
+            if dim > 1 { n1 } else { 1 },
+            if dim > 2 { n1 } else { 1 },
+        ];
         let p = self.gll.p;
         let w = &self.gll.weights;
         let loc_count = nl[0] * nl[1] * nl[2];

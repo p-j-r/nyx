@@ -19,12 +19,21 @@ impl Sandbox {
 
     /// An `Env` whose home is inside the sandbox.
     pub fn env(&self, os: Os) -> Env {
-        Env { home: self.0.join("home"), appdata: Some(self.0.join("home/AppData/Roaming")), local_appdata: Some(self.0.join("home/AppData/Local")), os }
+        Env {
+            home: self.0.join("home"),
+            appdata: Some(self.0.join("home/AppData/Roaming")),
+            local_appdata: Some(self.0.join("home/AppData/Local")),
+            os,
+        }
     }
 
     /// A file that stands in for the `nyx-mcp` program (it only has to exist).
     pub fn exe(&self) -> PathBuf {
-        let p = self.0.join(if cfg!(windows) { "nyx-mcp.exe" } else { "nyx-mcp" });
+        let p = self.0.join(if cfg!(windows) {
+            "nyx-mcp.exe"
+        } else {
+            "nyx-mcp"
+        });
         fs::write(&p, "x").unwrap();
         p
     }
@@ -40,7 +49,15 @@ impl Drop for Sandbox {
 pub fn fake_mcp() -> PathBuf {
     let me = std::env::current_exe().unwrap();
     let dir = me.parent().unwrap().parent().unwrap().join("examples");
-    let p = dir.join(if cfg!(windows) { "fake_mcp.exe" } else { "fake_mcp" });
-    assert!(p.is_file(), "the fake_mcp example is not built at {}", p.display());
+    let p = dir.join(if cfg!(windows) {
+        "fake_mcp.exe"
+    } else {
+        "fake_mcp"
+    });
+    assert!(
+        p.is_file(),
+        "the fake_mcp example is not built at {}",
+        p.display()
+    );
     p
 }

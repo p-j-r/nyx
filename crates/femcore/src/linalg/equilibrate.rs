@@ -87,12 +87,20 @@ pub fn ruiz_symmetric<T: Scalar>(a: &Csr<T>) -> Vec<f64> {
 }
 
 /// Computes symmetric Ruiz diagonal scaling weights for weighted homogeneous `Csr<T>` terms.
-pub fn ruiz_symmetric_weighted<T: Scalar>(terms: &[(&Csr<T>, f64)], n: usize, passes: usize) -> Vec<f64> {
+pub fn ruiz_symmetric_weighted<T: Scalar>(
+    terms: &[(&Csr<T>, f64)],
+    n: usize,
+    passes: usize,
+) -> Vec<f64> {
     let mut d = vec![1.0_f64; n];
     if n == 0 || terms.is_empty() || passes == 0 {
         return d;
     }
-    let total_nnz: usize = terms.iter().filter(|(_, w)| *w != 0.0).map(|(m, _)| m.nnz()).sum();
+    let total_nnz: usize = terms
+        .iter()
+        .filter(|(_, w)| *w != 0.0)
+        .map(|(m, _)| m.nnz())
+        .sum();
     if total_nnz == 0 {
         return d;
     }
@@ -145,7 +153,8 @@ pub fn scale_symmetric<T: Scalar>(a: &Csr<T>, d: &[f64]) -> Csr<T> {
             *v = v.scale(di * d[col as usize]);
         }
     }
-    Csr::try_new(n, n, a.indptr().to_vec(), a.indices().to_vec(), vals).expect("identical CSR pattern")
+    Csr::try_new(n, n, a.indptr().to_vec(), a.indices().to_vec(), vals)
+        .expect("identical CSR pattern")
 }
 
 /// Scales a vector component-wise: `out[i] = v[i] * d[i]`.
@@ -157,7 +166,10 @@ pub fn scale_vec<T: Scalar>(v: &[T], d: &[f64]) -> Vec<T> {
 /// Unscales a vector component-wise: `out[i] = v[i] / d[i]`.
 pub fn unscale_vec<T: Scalar>(v: &[T], d: &[f64]) -> Vec<T> {
     assert_eq!(v.len(), d.len());
-    v.iter().zip(d).map(|(&vi, &di)| vi.scale(1.0 / di)).collect()
+    v.iter()
+        .zip(d)
+        .map(|(&vi, &di)| vi.scale(1.0 / di))
+        .collect()
 }
 
 #[cfg(test)]
@@ -178,14 +190,28 @@ mod tests {
         let a_hat = scale_symmetric(&a, &d);
         assert!(a_hat.is_symmetric(1e-14));
         for i in 0..2 {
-            let rmax = a_hat.row(i).1.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            assert!(rmax > 0.85 && rmax < 1.05, "row {i} max after 8 passes = {rmax}");
+            let rmax = a_hat
+                .row(i)
+                .1
+                .iter()
+                .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            assert!(
+                rmax > 0.85 && rmax < 1.05,
+                "row {i} max after 8 passes = {rmax}"
+            );
         }
         let d16 = ruiz_symmetric_weighted(&[(&a, 1.0)], 2, 16);
         let a_hat16 = scale_symmetric(&a, &d16);
         for i in 0..2 {
-            let rmax = a_hat16.row(i).1.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            assert!((rmax - 1.0).abs() < 1e-3, "row {i} max after 16 passes = {rmax}");
+            let rmax = a_hat16
+                .row(i)
+                .1
+                .iter()
+                .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            assert!(
+                (rmax - 1.0).abs() < 1e-3,
+                "row {i} max after 16 passes = {rmax}"
+            );
         }
         // Complex variant
         let ac = CCsr::from_triplets(
@@ -202,8 +228,19 @@ mod tests {
         let dc = ruiz_symmetric_terms(2, &[RuizTerm::Complex(&ac, 1.0)], DEFAULT_RUIZ_PASSES);
         let ac_hat = scale_symmetric(&ac, &dc);
         assert!(ac_hat.is_symmetric(1e-14));
-        let r0 = ac_hat.row(0).1.iter().fold(0.0_f64, |acc, v| acc.max(v.norm()));
-        let r1 = ac_hat.row(1).1.iter().fold(0.0_f64, |acc, v| acc.max(v.norm()));
-        assert!(r0 > 0.85 && r0 < 1.05 && r1 > 0.85 && r1 < 1.05, "r0={r0}, r1={r1}");
+        let r0 = ac_hat
+            .row(0)
+            .1
+            .iter()
+            .fold(0.0_f64, |acc, v| acc.max(v.norm()));
+        let r1 = ac_hat
+            .row(1)
+            .1
+            .iter()
+            .fold(0.0_f64, |acc, v| acc.max(v.norm()));
+        assert!(
+            r0 > 0.85 && r0 < 1.05 && r1 > 0.85 && r1 < 1.05,
+            "r0={r0}, r1={r1}"
+        );
     }
 }

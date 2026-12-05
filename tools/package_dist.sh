@@ -23,20 +23,21 @@ for banned in aws-lc-sys openssl-sys ring zstd-sys; do
 done
 
 # Split nyx-install and GPU-enabled runtime engine builds to avoid unintended feature unification (SEC-18, ADR 146).
-cargo build --release --locked -p nyx -p nyx-engine -p nyx-mcp -p nyx-script --features gpu
-cargo build --release --locked -p nyx-connect -p nyx-install
+cargo build --profile dist --locked -p nyx -p nyx-engine -p nyx-mcp -p nyx-script --features gpu
+cargo build --profile dist --locked -p nyx-connect -p nyx-install
 if [ "${NYX_INSTALLER_NO_GUI:-0}" != "1" ]; then
-    cargo build --release --locked -p nyx-install --features gui --bin nyx-setup
+    cargo build --profile dist --locked -p nyx-install --features gui --bin nyx-setup
 fi
 
 exe_ext=""
-[ -f "$target/release/nyx.exe" ] && exe_ext=".exe"
+[ -f "$target/dist/nyx.exe" ] && exe_ext=".exe"
 
 out="dist/$name"
 rm -rf "$out"
-"$target/release/nyx-pack$exe_ext" \
-    --target-dir "$target/release" \
+"$target/dist/nyx-pack$exe_ext" \
+    --target-dir "$target/dist" \
     --repo-root "." \
+    --omit-worker \
     --dir "$out" \
     --self-extract "dist/$name-setup$exe_ext" \
     --zip "dist/$name.zip"
@@ -66,13 +67,13 @@ check_runtime_deps() {
 }
 
 checked_bins=0
-for exe in nyx nyx-mcp nyx-worker nyx-script-worker nyx-connect nyx-uninstall; do
+for exe in nyx nyx-mcp nyx-script-worker nyx-connect nyx-uninstall; do
     bin="$out/bin/$exe$exe_ext"
     [ -f "$bin" ] || continue
     check_runtime_deps "$bin"
 done
 for exe in nyx-setup nyx-pack; do
-    bin="$target/release/$exe$exe_ext"
+    bin="$target/dist/$exe$exe_ext"
     [ -f "$bin" ] || continue
     check_runtime_deps "$bin"
 done

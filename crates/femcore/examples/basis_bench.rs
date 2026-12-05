@@ -11,7 +11,7 @@
 
 use femcore::linalg::basis::Basis;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Scalar};
+use femcore::linalg::{Scalar, C64};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -40,11 +40,14 @@ fn stream_sum(data: &[f64]) -> f64 {
 fn run<T: Scalar>(name: &str, n: usize, k: usize, nb: usize) {
     let mut v = Basis::<T>::new(n, k + nb + 1);
     for j in 0..k + nb {
-        v.col_mut(j).copy_from_slice(&random_vector::<T>(n, j as u64 + 1));
+        v.col_mut(j)
+            .copy_from_slice(&random_vector::<T>(n, j as u64 + 1));
     }
     let bytes = (n * k * std::mem::size_of::<T>()) as f64;
     // plain streaming reference over the same amount of memory, viewed as f64
-    let flat: Vec<f64> = (0..(n * k * std::mem::size_of::<T>() / 8)).map(|i| (i % 7) as f64).collect();
+    let flat: Vec<f64> = (0..(n * k * std::mem::size_of::<T>() / 8))
+        .map(|i| (i % 7) as f64)
+        .collect();
     let t_stream = best(
         || {
             black_box(stream_sum(black_box(&flat)));
@@ -57,9 +60,15 @@ fn run<T: Scalar>(name: &str, n: usize, k: usize, nb: usize) {
     let mut nrm = vec![0.0; nb];
     let mut w = random_vector::<T>(n * nb, 99);
     let (head, _tail) = v.split_cols_mut(k);
-    let t_dots = best(|| head.dots_block(k, black_box(&w), nb, &mut h, Some(&mut nrm)), 8);
+    let t_dots = best(
+        || head.dots_block(k, black_box(&w), nb, &mut h, Some(&mut nrm)),
+        8,
+    );
     let t_sub = best(|| head.sub_block(k, &h, &mut w, nb), 8);
-    let t_fused = best(|| head.sub_block_then_dots(k, &h, &mut w, nb, &mut h2, &mut nrm), 8);
+    let t_fused = best(
+        || head.sub_block_then_dots(k, &h, &mut w, nb, &mut h2, &mut nrm),
+        8,
+    );
     // restart multiply: V[:, 0..k/2] <- V[:, 0..k] * Q  (reads k columns, writes k/2)
     let q = random_vector::<T>(k * (k / 2), 5);
     let t_mult = best(|| v.mult_in_place(0, k, k / 2, &q, k), 4);
@@ -75,7 +84,10 @@ fn run<T: Scalar>(name: &str, n: usize, k: usize, nb: usize) {
 }
 
 fn main() {
-    let n: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(400_000);
+    let n: usize = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(400_000);
     for &(k, nb) in &[(20usize, 1usize), (60, 1), (60, 2), (60, 4)] {
         run::<f64>("f64", n, k, nb);
         run::<C64>("c64", n / 2, k, nb);

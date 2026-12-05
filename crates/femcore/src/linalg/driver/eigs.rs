@@ -1,18 +1,18 @@
-use super::cancel::{CancelUnwind, Guarded, cancel_point, catching_cancel};
+use super::cancel::{cancel_point, catching_cancel, CancelUnwind, Guarded};
 use super::direct::fill_ordering;
 use crate::linalg::arnoldi_real::{EigOpts, EigPairs};
 use crate::linalg::csr::{CCsr, Csr, RCsr};
 use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
-use crate::linalg::eps::{EpsError, EpsOptions, EpsReason, Kind, Which, krylov_schur};
+use crate::linalg::eps::{krylov_schur, EpsError, EpsOptions, EpsReason, Kind, Which};
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::linop::LinearOperator;
 use crate::linalg::mixed::{LowPrecision, MixedPrecisionLu};
 use crate::linalg::problem::Symmetry;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::norm2;
 use crate::progress;
 use serde::{Deserialize, Serialize};
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 /// Options of the shift-and-invert eigensolvers. `tol` is the relative residual of the transformed problem
 /// (`|OP x - nu x| / |nu x|`, SLEPc's test) that every returned pair meets.
@@ -32,7 +32,12 @@ pub struct EigenOptions {
 
 impl Default for EigenOptions {
     fn default() -> Self {
-        EigenOptions { tol: 1e-10, block: 0, ncv: 0, par_solve_min_n: 0 }
+        EigenOptions {
+            tol: 1e-10,
+            block: 0,
+            ncv: 0,
+            par_solve_min_n: 0,
+        }
     }
 }
 
@@ -94,7 +99,9 @@ pub fn eigs_near_mixed<T: LowPrecision>(
         return Err("number of eigenvalues must be between 1 and n-1".into());
     }
     if sym == Symmetry::General && !T::IS_COMPLEX {
-        return Err("a general pencil needs complex arithmetic (use eigs_real_general_near)".into());
+        return Err(
+            "a general pencil needs complex arithmetic (use eigs_real_general_near)".into(),
+        );
     }
     progress::check()?;
     let _stage = progress::stage(format!(
@@ -131,22 +138,40 @@ fn eigs_near_capped<T: FaerScalar>(
         return Err("number of eigenvalues must be between 1 and n-1".into());
     }
     if sym == Symmetry::General && !T::IS_COMPLEX {
-        return Err("a general pencil needs complex arithmetic (use eigs_real_general_near)".into());
+        return Err(
+            "a general pencil needs complex arithmetic (use eigs_real_general_near)".into(),
+        );
     }
     progress::check()?;
-    let _stage = progress::stage(format!("shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"));
-    let mut fac = ShiftedFactorization::new(a, Some(b), definiteness).map_err(|e| format!("sparse factorisation failed: {e}"))?;
+    let _stage = progress::stage(format!(
+        "shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"
+    ));
+    let mut fac = ShiftedFactorization::new(a, Some(b), definiteness)
+        .map_err(|e| format!("sparse factorisation failed: {e}"))?;
     fac.ordering = fill_ordering(n);
     fac.accept_perturbed_shift = true;
     {
         let kind = if T::IS_COMPLEX { "complex " } else { "" };
-        let _f = progress::stage(format!("factorising the {kind}shifted matrix ({n} unknowns); this cannot be interrupted"));
-        crate::par::on_factor_pool(|| fac.set_shift(sigma))
-            .map_err(|e| format!("sparse factorisation failed (singular matrix at the search shift?): {e}"))?;
+        let _f = progress::stage(format!(
+            "factorising the {kind}shifted matrix ({n} unknowns); this cannot be interrupted"
+        ));
+        crate::par::on_factor_pool(|| fac.set_shift(sigma)).map_err(|e| {
+            format!("sparse factorisation failed (singular matrix at the search shift?): {e}")
+        })?;
     }
     let effective_sigma = fac.factor_sigma();
     progress::check()?;
-    eigs_near_with_solver(a, b, effective_sigma, nev, sym, opts, max_dim, project, &fac)
+    eigs_near_with_solver(
+        a,
+        b,
+        effective_sigma,
+        nev,
+        sym,
+        opts,
+        max_dim,
+        project,
+        &fac,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -162,11 +187,19 @@ fn eigs_near_with_solver<T: FaerScalar>(
     fac: &(dyn ShiftedSolver<T> + Sync),
 ) -> Result<Pairs<T>, String> {
     let n = a.nrows();
-    let block = if opts.block > 0 { opts.block } else { nev.min(8) };
+    let block = if opts.block > 0 {
+        opts.block
+    } else {
+        nev.min(8)
+    };
     // a warm start (P5b): the modes of the previous solve of a sweep are the start block, all of them, so the block holds at least `nev` columns
     let ticket = crate::warm::begin("shift_invert", n, nev);
     let warm_start: Option<Vec<T>> = ticket.as_ref().and_then(|t| t.start_columns::<T>());
-    let block = if warm_start.is_some() { block.max(nev) } else { block };
+    let block = if warm_start.is_some() {
+        block.max(nev)
+    } else {
+        block
+    };
     let kind = match sym {
         Symmetry::Hermitian => Kind::Hermitian,
         Symmetry::General => Kind::General,
@@ -191,12 +224,22 @@ fn eigs_near_with_solver<T: FaerScalar>(
         }
     };
     let op = Guarded {
-        inner: ParShiftInvert { fac, b, min_n: opts.par_solve_min_n },
+        inner: ParShiftInvert {
+            fac,
+            b,
+            min_n: opts.par_solve_min_n,
+        },
         project,
         _t: std::marker::PhantomData,
     };
-    let weight: Option<&dyn LinearOperator<T>> = if sym == Symmetry::Hermitian { Some(b) } else { None };
-    let res = match catch_unwind(AssertUnwindSafe(|| krylov_schur(&op, weight, warm_start.as_deref(), &eps))) {
+    let weight: Option<&dyn LinearOperator<T>> = if sym == Symmetry::Hermitian {
+        Some(b)
+    } else {
+        None
+    };
+    let res = match catch_unwind(AssertUnwindSafe(|| {
+        krylov_schur(&op, weight, warm_start.as_deref(), &eps)
+    })) {
         Ok(Ok(r)) => r,
         Ok(Err(EpsError::Cancelled)) => return Err(progress::CANCELLED.into()),
         Ok(Err(e)) => return Err(format!("the eigensolver failed: {e}")),
@@ -205,7 +248,10 @@ fn eigs_near_with_solver<T: FaerScalar>(
     };
     if let Some(t) = ticket {
         if res.reason == EpsReason::Converged {
-            t.finish((0..res.values.len()).map(|i| res.vectors.col(i)), res.iterations);
+            t.finish(
+                (0..res.values.len()).map(|i| res.vectors.col(i)),
+                res.iterations,
+            );
         }
     }
     let s = effective_sigma.to_c64();
@@ -227,7 +273,11 @@ fn eigs_near_with_solver<T: FaerScalar>(
         let x = res.vectors.col(i);
         a.spmv(x, &mut ax);
         b.spmv(x, &mut bx);
-        let r2: f64 = ax.iter().zip(&bx).map(|(p, q)| (p.to_c64() - lam * q.to_c64()).norm_sqr()).sum();
+        let r2: f64 = ax
+            .iter()
+            .zip(&bx)
+            .map(|(p, q)| (p.to_c64() - lam * q.to_c64()).norm_sqr())
+            .sum();
         values.push(lam);
         residuals.push(r2.sqrt() / (norm2(&ax) + lam.norm() * norm2(&bx) + 1e-30));
         errors.push(res.errors.get(i).copied().unwrap_or(0.0));
@@ -248,7 +298,13 @@ fn eigs_near_with_solver<T: FaerScalar>(
 /// Real eigenpairs of a pencil with real, non-symmetric matrices (the 2D waveguide modes): the real eigenvalues nearest the real
 /// shift, with real vectors. The library takes the pencil as complex; complex eigenvalues (conjugate pairs, not physical modes of the
 /// formulation) are skipped, and the Krylov-Schur run asks for a few more pairs so that `nev` real ones remain.
-pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize, opts: &EigenOptions) -> Result<Pairs<f64>, String> {
+pub fn eigs_real_general_near(
+    a: &Csr<f64>,
+    b: &Csr<f64>,
+    sigma: f64,
+    nev: usize,
+    opts: &EigenOptions,
+) -> Result<Pairs<f64>, String> {
     let n = a.nrows();
     if nev == 0 || nev >= n {
         return Err("number of eigenvalues must be between 1 and n-1".into());
@@ -258,7 +314,16 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
     let mut ask = nev + 4;
     loop {
         let ask_now = ask.min(n - 1);
-        let p = eigs_near(&ac, &bc, C64::new(sigma, 0.0), ask_now, Symmetry::General, Definiteness::General, opts, None)?;
+        let p = eigs_near(
+            &ac,
+            &bc,
+            C64::new(sigma, 0.0),
+            ask_now,
+            Symmetry::General,
+            Definiteness::General,
+            opts,
+            None,
+        )?;
         if std::env::var_os("NYX_DEBUG_EIG").is_some() {
             eprintln!(
                 "sigma {sigma:e} ask {ask_now} conv {} values {:?}",
@@ -281,7 +346,16 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
                 continue;
             }
             // the real eigenvector: rotate the phase so that the largest entry is real, then drop the (tiny) imaginary part
-            let big = p.vectors[i].iter().copied().fold(C64::new(0.0, 0.0), |m, z| if z.norm_sqr() > m.norm_sqr() { z } else { m });
+            let big = p.vectors[i]
+                .iter()
+                .copied()
+                .fold(C64::new(0.0, 0.0), |m, z| {
+                    if z.norm_sqr() > m.norm_sqr() {
+                        z
+                    } else {
+                        m
+                    }
+                });
             let rot = big.conj() / big.norm();
             let mut x: Vec<f64> = p.vectors[i].iter().map(|z| (z * rot).re).collect();
             let xn = norm2(&x);
@@ -289,7 +363,11 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
             let lam_re = lam.re;
             a.spmv(&x, &mut rax);
             b.spmv(&x, &mut rbx);
-            let rr2: f64 = rax.iter().zip(&rbx).map(|(&ai, &bi)| (ai - lam_re * bi).powi(2)).sum();
+            let rr2: f64 = rax
+                .iter()
+                .zip(&rbx)
+                .map(|(&ai, &bi)| (ai - lam_re * bi).powi(2))
+                .sum();
             let real_res = rr2.sqrt() / (norm2(&rax) + lam_re.abs() * norm2(&rbx) + 1e-30);
             out.values.push(C64::new(lam_re, 0.0));
             out.vectors.push(x);
@@ -304,7 +382,11 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
         }
         if ask_now >= n - 1 || ask > 8 * nev + 32 {
             out.converged = false;
-            return if out.values.is_empty() { Err("no real eigenvalue was found near the shift".into()) } else { Ok(out) };
+            return if out.values.is_empty() {
+                Err("no real eigenvalue was found near the shift".into())
+            } else {
+                Ok(out)
+            };
         }
         ask *= 2;
     }
@@ -318,11 +400,21 @@ pub const STALLED: &str = "LOBPCG stalled";
 fn tol_override() -> Option<f64> {
     use std::sync::OnceLock;
     static T: OnceLock<Option<f64>> = OnceLock::new();
-    *T.get_or_init(|| std::env::var("NYX_EIG_TOL").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|t| *t > 0.0))
+    *T.get_or_init(|| {
+        std::env::var("NYX_EIG_TOL")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|t| *t > 0.0)
+    })
 }
 
 fn opts_of(tol: f64, block: usize) -> EigenOptions {
-    EigenOptions { tol: tol_override().unwrap_or(tol), block, ncv: 0, par_solve_min_n: 0 }
+    EigenOptions {
+        tol: tol_override().unwrap_or(tol),
+        block,
+        ncv: 0,
+        par_solve_min_n: 0,
+    }
 }
 
 /// Column-parallel solves for the complex stages: the old complex eigensolver spread the columns of a block over the pool for n > 5000. `NYX_PAR_SOLVE_MIN_N=<n>` changes
@@ -330,11 +422,20 @@ fn opts_of(tol: f64, block: usize) -> EigenOptions {
 fn par_solve_min_n_complex() -> usize {
     use std::sync::OnceLock;
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("NYX_PAR_SOLVE_MIN_N").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(5000))
+    *N.get_or_init(|| {
+        std::env::var("NYX_PAR_SOLVE_MIN_N")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(5000)
+    })
 }
 
 fn definiteness(spd: bool) -> Definiteness {
-    if spd { Definiteness::PositiveDefinite } else { Definiteness::General }
+    if spd {
+        Definiteness::PositiveDefinite
+    } else {
+        Definiteness::General
+    }
 }
 
 fn real_pairs(p: Pairs<f64>) -> EigPairs {
@@ -352,20 +453,58 @@ fn real_pairs(p: Pairs<f64>) -> EigPairs {
 
 /// Real symmetric pencil `A x = lambda M x` with `M` positive definite, eigenvalues nearest `sigma`; a shift at or below zero is taken to
 /// leave `A - sigma M` positive definite (Cholesky), otherwise LU is used. `project` removes a known null space from every operator result.
-pub fn eigs_sym(a: &RCsr, m: &RCsr, sigma: f64, nev: usize, opts: &EigOpts, project: Option<Projector<f64>>) -> Result<EigPairs, String> {
-    let p = eigs_near(a, m, sigma, nev, Symmetry::Hermitian, definiteness(sigma <= 0.0), &opts_of(opts.tol, opts.block), project)?;
+pub fn eigs_sym(
+    a: &RCsr,
+    m: &RCsr,
+    sigma: f64,
+    nev: usize,
+    opts: &EigOpts,
+    project: Option<Projector<f64>>,
+) -> Result<EigPairs, String> {
+    let p = eigs_near(
+        a,
+        m,
+        sigma,
+        nev,
+        Symmetry::Hermitian,
+        definiteness(sigma <= 0.0),
+        &opts_of(opts.tol, opts.block),
+        project,
+    )?;
     Ok(real_pairs(p))
 }
 
 /// Like [`eigs_sym`] for an indefinite `A - sigma M` (always LU).
-pub fn eigs_sym_indefinite(a: &RCsr, m: &RCsr, sigma: f64, nev: usize, opts: &EigOpts, project: Option<Projector<f64>>) -> Result<EigPairs, String> {
-    let p = eigs_near(a, m, sigma, nev, Symmetry::Hermitian, Definiteness::General, &opts_of(opts.tol, opts.block), project)?;
+pub fn eigs_sym_indefinite(
+    a: &RCsr,
+    m: &RCsr,
+    sigma: f64,
+    nev: usize,
+    opts: &EigOpts,
+    project: Option<Projector<f64>>,
+) -> Result<EigPairs, String> {
+    let p = eigs_near(
+        a,
+        m,
+        sigma,
+        nev,
+        Symmetry::Hermitian,
+        Definiteness::General,
+        &opts_of(opts.tol, opts.block),
+        project,
+    )?;
     Ok(real_pairs(p))
 }
 
 /// Real eigenvalues and real vectors of a real non-symmetric pencil (2D waveguide modes), in real arithmetic
 /// (see `arnoldi_real` for why the complex Krylov-Schur is not used here).
-pub fn eigs_general(a: &RCsr, b: &RCsr, sigma: f64, nev: usize, opts: &EigOpts) -> Result<EigPairs, String> {
+pub fn eigs_general(
+    a: &RCsr,
+    b: &RCsr,
+    sigma: f64,
+    nev: usize,
+    opts: &EigOpts,
+) -> Result<EigPairs, String> {
     crate::linalg::arnoldi_real::eigs_general(a, b, sigma, nev, opts)
 }
 
@@ -383,9 +522,30 @@ pub struct CEigPairs {
 }
 
 /// Complex pencil (PML, tilted crystals, Floquet phases), nearest the complex shift; `project` as in [`eigs_sym`].
-pub fn eigs_complex_projected(a: &CCsr, b: &CCsr, sigma: C64, nev: usize, tol: f64, max_dim: usize, project: Option<Projector<C64>>) -> Result<CEigPairs, String> {
-    let opts = EigenOptions { par_solve_min_n: par_solve_min_n_complex(), ..opts_of(tol, 0) };
-    let p = eigs_near_capped(a, b, sigma, nev, Symmetry::General, Definiteness::General, &opts, (max_dim > 0).then_some(max_dim), project)?;
+pub fn eigs_complex_projected(
+    a: &CCsr,
+    b: &CCsr,
+    sigma: C64,
+    nev: usize,
+    tol: f64,
+    max_dim: usize,
+    project: Option<Projector<C64>>,
+) -> Result<CEigPairs, String> {
+    let opts = EigenOptions {
+        par_solve_min_n: par_solve_min_n_complex(),
+        ..opts_of(tol, 0)
+    };
+    let p = eigs_near_capped(
+        a,
+        b,
+        sigma,
+        nev,
+        Symmetry::General,
+        Definiteness::General,
+        &opts,
+        (max_dim > 0).then_some(max_dim),
+        project,
+    )?;
     Ok(CEigPairs {
         values: p.values,
         vectors: p.vectors,
@@ -397,7 +557,14 @@ pub fn eigs_complex_projected(a: &CCsr, b: &CCsr, sigma: C64, nev: usize, tol: f
     })
 }
 
-pub fn eigs_complex(a: &CCsr, b: &CCsr, sigma: C64, nev: usize, tol: f64, max_dim: usize) -> Result<CEigPairs, String> {
+pub fn eigs_complex(
+    a: &CCsr,
+    b: &CCsr,
+    sigma: C64,
+    nev: usize,
+    tol: f64,
+    max_dim: usize,
+) -> Result<CEigPairs, String> {
     eigs_complex_projected(a, b, sigma, nev, tol, max_dim, None)
 }
 
@@ -407,16 +574,34 @@ pub fn eigs_complex(a: &CCsr, b: &CCsr, sigma: C64, nev: usize, tol: f64, max_di
 /// through the `2n x 2n` shift-and-invert companion operator `T [u; w] = [w; -P(sigma)^-1 (A2 u + P'(sigma) w)]`, factorising
 /// only the `n x n` matrix `P(sigma) = A0 + sigma A1 + sigma^2 A2` once (`A2` may be singular; zero-`theta` roots at infinity
 /// sit at the origin of `T` and are skipped).
-pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: usize, tol: f64) -> Result<CEigPairs, String> {
+pub fn eigs_quadratic_complex(
+    a0: &CCsr,
+    a1: &CCsr,
+    a2: &CCsr,
+    sigma: C64,
+    nev: usize,
+    tol: f64,
+) -> Result<CEigPairs, String> {
     let n = a0.nrows();
-    if n == 0 || a0.ncols() != n || a1.nrows() != n || a1.ncols() != n || a2.nrows() != n || a2.ncols() != n {
-        return Err("quadratic eigenproblem matrices must be square and of the same non-zero dimension".into());
+    if n == 0
+        || a0.ncols() != n
+        || a1.nrows() != n
+        || a1.ncols() != n
+        || a2.nrows() != n
+        || a2.ncols() != n
+    {
+        return Err(
+            "quadratic eigenproblem matrices must be square and of the same non-zero dimension"
+                .into(),
+        );
     }
     if nev == 0 || nev >= 2 * n {
         return Err("number of eigenvalues must be between 1 and 2n-1".into());
     }
     progress::check()?;
-    let _stage = progress::stage(format!("quadratic shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"));
+    let _stage = progress::stage(format!(
+        "quadratic shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"
+    ));
     let p_sigma = a0.add_scaled(a1, sigma).add_scaled(a2, sigma * sigma);
     let p_prime = a1.add_scaled(a2, C64::new(2.0, 0.0) * sigma);
     let mut fac = ShiftedFactorization::new(&p_sigma, None, Definiteness::General)
@@ -426,8 +611,11 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
         let _f = progress::stage(format!(
             "factorising the complex quadratic shifted matrix ({n} unknowns); this cannot be interrupted"
         ));
-        crate::par::on_factor_pool(|| fac.set_shift(C64::ZERO))
-            .map_err(|e| format!("sparse factorisation failed (singular quadratic pencil at the search shift?): {e}"))?;
+        crate::par::on_factor_pool(|| fac.set_shift(C64::ZERO)).map_err(|e| {
+            format!(
+                "sparse factorisation failed (singular quadratic pencil at the search shift?): {e}"
+            )
+        })?;
     }
     progress::check()?;
 
@@ -449,11 +637,18 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
         ..EpsOptions::general(nev)
     };
     let op = Guarded {
-        inner: QepShiftInvert { fac: &fac, a2, p_prime: &p_prime, min_n: par_solve_min_n_complex() },
+        inner: QepShiftInvert {
+            fac: &fac,
+            a2,
+            p_prime: &p_prime,
+            min_n: par_solve_min_n_complex(),
+        },
         project: None,
         _t: std::marker::PhantomData,
     };
-    let res = match catch_unwind(AssertUnwindSafe(|| krylov_schur(&op, None, warm_start.as_deref(), &eps))) {
+    let res = match catch_unwind(AssertUnwindSafe(|| {
+        krylov_schur(&op, None, warm_start.as_deref(), &eps)
+    })) {
         Ok(Ok(r)) => r,
         Ok(Err(EpsError::Cancelled)) => return Err(progress::CANCELLED.into()),
         Ok(Err(e)) => return Err(format!("the quadratic eigensolver failed: {e}")),
@@ -462,7 +657,10 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
     };
     if let Some(t) = ticket {
         if res.reason == EpsReason::Converged {
-            t.finish((0..res.values.len()).map(|i| res.vectors.col(i)), res.iterations);
+            t.finish(
+                (0..res.values.len()).map(|i| res.vectors.col(i)),
+                res.iterations,
+            );
         }
     }
 
@@ -484,7 +682,10 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
         a1.spmv(&u, &mut r1);
         a2.spmv(&u, &mut r2);
         let lam2 = lam * lam;
-        let num = (0..n).map(|k| (r0[k] + lam * r1[k] + lam2 * r2[k]).norm_sqr()).sum::<f64>().sqrt();
+        let num = (0..n)
+            .map(|k| (r0[k] + lam * r1[k] + lam2 * r2[k]).norm_sqr())
+            .sum::<f64>()
+            .sqrt();
         let den = norm2(&r0) + lam.norm() * norm2(&r1) + lam2.norm() * norm2(&r2) + 1e-300;
         pairs.push((lam, u, num / den));
     }
@@ -532,9 +733,11 @@ pub fn lobpcg_guarded(
     max_iter: usize,
     stall_guard: bool,
 ) -> Result<EigPairs, String> {
-    use crate::linalg::lobpcg::{LobpcgOptions, LobpcgReason, lobpcg};
+    use crate::linalg::lobpcg::{lobpcg, LobpcgOptions, LobpcgReason};
     let n = k.nrows();
-    let _stage = progress::stage(format!("LOBPCG eigensolver with multigrid preconditioner ({nev} modes, {n} unknowns)"));
+    let _stage = progress::stage(format!(
+        "LOBPCG eigensolver with multigrid preconditioner ({nev} modes, {n} unknowns)"
+    ));
     let opts = LobpcgOptions {
         block: nev + extra,
         tol,
@@ -581,11 +784,16 @@ impl<T: FaerScalar> ParShiftInvert<'_, T> {
         }
         // Always solve 1 column per call when column-parallel mode is enabled so `NYX_THREADS=1`
         // and `NYX_THREADS=N` execute the exact same triangular-solve kernel (`ADR 11`).
-        crate::par::for_chunks_mut(&mut y[..n * nrhs], n, crate::par::threads() > 1, |_, chunk| {
-            self.fac
-                .solve_block_in_place(chunk, 1)
-                .expect("ParShiftInvert solver must be factored before apply");
-        });
+        crate::par::for_chunks_mut(
+            &mut y[..n * nrhs],
+            n,
+            crate::par::threads() > 1,
+            |_, chunk| {
+                self.fac
+                    .solve_block_in_place(chunk, 1)
+                    .expect("ParShiftInvert solver must be factored before apply");
+            },
+        );
     }
 }
 
@@ -599,7 +807,8 @@ impl<T: FaerScalar> LinearOperator<T> for ParShiftInvert<'_, T> {
     fn apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) {
         let n = self.fac.dim();
         for c in 0..nrhs {
-            self.b.spmv(&x[c * n..(c + 1) * n], &mut y[c * n..(c + 1) * n]);
+            self.b
+                .spmv(&x[c * n..(c + 1) * n], &mut y[c * n..(c + 1) * n]);
         }
         self.solve_block(y, nrhs);
     }
@@ -630,11 +839,16 @@ impl QepShiftInvert<'_> {
         }
         // Always solve 1 column per call when column-parallel mode is enabled so `NYX_THREADS=1`
         // and `NYX_THREADS=N` execute the exact same triangular-solve kernel (`ADR 11`).
-        crate::par::for_chunks_mut(&mut rhs[..n * nrhs], n, crate::par::threads() > 1, |_, chunk| {
-            self.fac
-                .solve_block_in_place(chunk, 1)
-                .expect("QepShiftInvert solver must be factored before apply");
-        });
+        crate::par::for_chunks_mut(
+            &mut rhs[..n * nrhs],
+            n,
+            crate::par::threads() > 1,
+            |_, chunk| {
+                self.fac
+                    .solve_block_in_place(chunk, 1)
+                    .expect("QepShiftInvert solver must be factored before apply");
+            },
+        );
     }
 }
 

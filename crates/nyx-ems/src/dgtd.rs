@@ -22,15 +22,16 @@
 
 use crate::excitation::{Excitation, ExcitationSpec};
 use crate::ibc::{sheet2d_tangent_frame_3d, sorted3, EPS0, ETA0, MU0};
+use crate::mixed_ops::mixed_output_space;
 use crate::modes::{assemble_modes_with_bcs, solve_mode_pairs, EpsCell, C0};
 use crate::problem::{symmetry_facet_flags_mixed, Problem, Study};
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::fem::{geometry, CurvedTet};
 use femcore::fem_mixed::{
-    cell_corner_ref_coords, facet_lagrange_shape, facet_rule_mixed, lagrange_shape_into, quad_rule_mixed,
-    transfinite_quad_center, IsoparametricCell, LagrangeSpace,
+    cell_corner_ref_coords, facet_lagrange_shape, facet_rule_mixed, lagrange_ref_nodes, lagrange_shape_into,
+    quad_rule_mixed, transfinite_quad_center, IsoparametricCell, LagrangeSpace,
 };
-use femcore::fields::{local_bary, node_average, CellFields};
+use femcore::fields::{node_average_mixed, CellFields};
 use femcore::linalg::csr::{c, C};
 use femcore::linalg::matfree::Gll;
 use femcore::linalg::prom::s_to_z_and_y_checked;
@@ -43,16 +44,16 @@ use femcore::mesh::SimplexMesh;
 use femcore::props::PmlDir;
 use nyx_physics::decode::Params;
 use nyx_physics::{
-    cell_fields_of, discretise, discretise_mixed, Ctx, DrivenPortData, Error, Field, FieldFrame, Mesh,
-    MixedToSimplexProjector, Scalar, Solution, SolveResult,
+    cell_fields_of, discretise_mixed, Ctx, DrivenPortData, Error, Field, FieldFrame, Mesh, Scalar, Solution,
+    SolveResult,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 use std::time::Instant;
 
-/// Scalar key carrying serialized [`DgtdData`] on `ems` `dgtd` results (`ADR 144`).
-pub const DGTD_DATA_KEY: &str = "dgtd time-domain data";
+/// Scalar key and typed payload carrying [`DgtdData`] on `ems` `dgtd` results (`ADR 144`).
+pub use nyx_physics::{DgtdData, DgtdFluxSpectrum, DgtdTimeSeries, SolveExtensions, DGTD_DATA_KEY};
 
 /// Allowed choices for `flux` on `StudyDesc` `"dgtd"`.
 pub const DGTD_FLUX_CHOICES: [&str; 2] = ["upwind", "central"];
@@ -344,6 +345,10 @@ pub struct DgtdConfig {
     /// Minimum total nodal DOFs for `backend = "auto"` to offload uniform-step DGTD to a discrete GPU (`50_000` default).
     #[serde(default = "default_dgtd_gpu_min_dofs")]
     pub gpu_min_dofs: usize,
+    /// Opt-in recording of full volumetric nodal DFT arrays (`dft_e`, `dft_h`, size `n_freqs x total_dofs`).
+    /// Off by default (`ADR 155`) to avoid large CPU/GPU DFT storage when only port/flux/time monitors are needed.
+    #[serde(default)]
+    pub record_volume_dft: bool,
 }
 
 fn default_dgtd_gpu_min_dofs() -> usize {
@@ -372,6 +377,7 @@ impl Default for DgtdConfig {
             precision: crate::problem::TdPrecision::Auto,
             nonlinear: false,
             gpu_min_dofs: default_dgtd_gpu_min_dofs(),
+            record_volume_dft: false,
         }
     }
 }
@@ -519,6 +525,7 @@ pub fn decode_dgtd(sp: &Params, ctx: &Ctx) -> Result<DgtdConfig, Error> {
         crate::problem::TdPrecision::Auto
     };
     let nonlinear = sp.boolean("nonlinear")?;
+    let record_volume_dft = if sp.has("record_volume_dft") { sp.boolean("record_volume_dft")? } else { false };
 
     Ok(DgtdConfig {
         t_final,
@@ -540,96 +547,25 @@ pub fn decode_dgtd(sp: &Params, ctx: &Ctx) -> Result<DgtdConfig, Error> {
         precision,
         nonlinear,
         gpu_min_dofs: default_dgtd_gpu_min_dofs(),
+        record_volume_dft,
     })
 }
 
-/// Frequency-domain Poynting flux spectrum recorded by a [`DgtdFluxMonitorSpec`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DgtdFluxSpectrum {
-    pub name: String,
-    pub freqs_hz: Vec<f64>,
-    /// Unnormalized Parseval spectral energy flux $\frac{1}{2}\operatorname{Re}\int_\Gamma (\hat{\mathbf{E}}(\omega) \times \hat{\mathbf{H}}^*(\omega))\cdot\hat{\mathbf{n}}\,dS$ ($\text{W}\cdot\text{s}^2$).
-    #[serde(default)]
-    pub raw_flux_w_s2: Vec<f64>,
-    /// Time-averaged real Poynting flux $P(\omega) = \frac{1}{2}\operatorname{Re}\int_\Gamma (\mathbf{E}(\omega) \times \mathbf{H}^*(\omega))\cdot\hat{\mathbf{n}}\,dS$
-    /// normalized by the incident pulse spectrum $|\hat{s}(\omega)|^2$ (clamped to carrier peak $|\hat{s}_{\text{peak}}|^2$ for out-of-band nonlinear harmonics).
-    pub flux_w: Vec<f64>,
-    /// Complex tangential electric and magnetic field overlap integrals `[re, im]` normalized by $\hat{s}(\omega)$.
-    pub e_avg: Vec<[f64; 2]>,
-    pub h_avg: Vec<[f64; 2]>,
-}
-
-/// Time-series probe waveform recorded by `FieldTimeMonitor`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DgtdTimeSeries {
-    pub position: [f64; 3],
-    pub cell_index: usize,
-    pub e_t: Vec<[f64; 3]>,
-    pub h_t: Vec<[f64; 3]>,
-    /// Extracted cavity resonances `(f_0, Q)` when FDM analysis is requested.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub resonances: Vec<crate::fdtd::PronyResonance>,
-}
-
-impl DgtdTimeSeries {
-    /// Extracts damped resonances `(f_0, Q)` from a recorded field component (`0..=2` -> `Ex..Ez`,
-    /// `3..=5` -> `Hx..Hz`) sampled at uniform step `dt_s` via Mandelshtam–Taylor FDM.
-    pub fn extract_resonances_fdm(
-        &self,
-        dt_s: f64,
-        component: usize,
-        freq_range_hz: [f64; 2],
-        max_modes: usize,
-    ) -> Vec<crate::fdtd::PronyResonance> {
-        let trace: Vec<f64> = if component < 3 {
-            self.e_t.iter().map(|v| v[component]).collect()
-        } else {
-            self.h_t.iter().map(|v| v[(component - 3).min(2)]).collect()
-        };
-        crate::fdm::find_resonances_fdm(&trace, dt_s, freq_range_hz, max_modes)
-    }
-}
-
-/// Serialized time-domain diagnostics, LTS work statistics, energy history, and monitor outputs of `Study::Dgtd`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DgtdData {
-    pub basis_order: usize,
-    pub n_cells: usize,
-    pub total_dofs: usize,
-    pub dt_min_s: f64,
-    pub dt_max_s: f64,
-    pub h_min_m: f64,
-    pub h_max_m: f64,
-    pub n_lts_tiers: usize,
-    pub cells_per_tier: Vec<usize>,
-    pub n_macro_steps: usize,
-    pub n_finest_steps: usize,
-    /// Total element-stage RHS evaluations performed during `solve_dgtd`.
-    pub total_element_updates: u64,
-    /// Equivalent element-stage RHS evaluations that uniform global $\Delta t_0$ stepping would require.
-    pub equivalent_uniform_updates: u64,
-    /// Theoretical and measured LTS work speedup factor `equivalent_uniform_updates / total_element_updates`.
-    pub lts_work_speedup: f64,
-    pub solve_time_s: f64,
-    pub times_s: Vec<f64>,
-    pub energy_j: Vec<f64>,
-    pub pulse_spectrum: Vec<[f64; 2]>,
-    pub time_monitors: Vec<DgtdTimeSeries>,
-    pub flux_monitors: Vec<DgtdFluxSpectrum>,
-}
-
-impl DgtdData {
-    pub fn of(result: &SolveResult) -> Option<Self> {
-        result.scalars.iter().find(|(n, _)| n == DGTD_DATA_KEY).and_then(|(_, v)| match v {
-            Scalar::Text(t) => serde_json::from_str(t).ok(),
-            Scalar::Num(_) => None,
-        })
-    }
-
-    pub fn scalar(&self) -> (String, Scalar) {
-        let text = serde_json::to_string(self).unwrap_or_default();
-        (DGTD_DATA_KEY.to_string(), Scalar::Text(text))
-    }
+/// Extracts damped resonances `(f_0, Q)` from a recorded field component (`0..=2` -> `Ex..Ez`,
+/// `3..=5` -> `Hx..Hz`) sampled at uniform step `dt_s` via Mandelshtam–Taylor FDM.
+pub fn extract_dgtd_resonances_fdm(
+    ts: &DgtdTimeSeries,
+    dt_s: f64,
+    component: usize,
+    freq_range_hz: [f64; 2],
+    max_modes: usize,
+) -> Vec<crate::fdtd::PronyResonance> {
+    let trace: Vec<f64> = if component < 3 {
+        ts.e_t.iter().map(|v| v[component]).collect()
+    } else {
+        ts.h_t.iter().map(|v| v[(component - 3).min(2)]).collect()
+    };
+    crate::fdm::find_resonances_fdm(&trace, dt_s, freq_range_hz, max_modes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,11 +1143,24 @@ pub struct DgtdAssembly {
     pub tier_finer_border: Vec<Vec<usize>>,
     pub ports: Vec<DgtdPort>,
     pub dipoles: Vec<DgtdDipoleSource>,
+    /// CSR offsets (`len = cells.len() + 1`) indexing [`dipole_indices`](Self::dipole_indices) per cell.
+    pub dipole_offsets: Vec<usize>,
+    pub dipole_indices: Vec<usize>,
     pub probes: Vec<DgtdProbe>,
     pub flux_monitors: Vec<DgtdFluxMonitor>,
     pub symmetry_factor: f64,
     /// True when at least one non-PML cell has TPA-generated free-carrier FCA/FCD dynamics (`drude_carrier_step`).
     pub has_carrier_dynamics: bool,
+    pub compute_cell_fields: bool,
+}
+
+impl DgtdAssembly {
+    #[inline]
+    pub fn cell_dipoles(&self, cell_index: usize) -> impl Iterator<Item = &DgtdDipoleSource> {
+        let lo = self.dipole_offsets[cell_index];
+        let hi = self.dipole_offsets[cell_index + 1];
+        self.dipole_indices[lo..hi].iter().map(|&idx| &self.dipoles[idx])
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2954,31 +2903,56 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
         tier_finer_border[ell] = border.into_iter().collect();
     }
 
-    // 9. Point dipole sources
+    // 9. Point dipole sources & 10. FieldTimeMonitor probes via cell AABB BVH lookup
+    let has_dipoles = problem.excitations.iter().any(|spec| matches!(spec.excitation, Excitation::Dipole { .. }));
+    let cell_bvh = if has_dipoles || !config.probes.is_empty() {
+        let boxes: Vec<femcore::meshing::bvh3::Aabb3> = cells
+            .iter()
+            .map(|cell| {
+                let mut b = femcore::meshing::bvh3::Aabb3::EMPTY;
+                for &p in &cell.node_coords {
+                    let q = if dim == 2 { [p[0], p[1], 0.0] } else { p };
+                    b.grow(q);
+                }
+                b.pad(1e-5 * cell.h_scale.max(1e-12) + 1e-12)
+            })
+            .collect();
+        Some(femcore::meshing::bvh3::Bvh3::build(boxes))
+    } else {
+        None
+    };
+    let mut cand_cells: Vec<u32> = Vec::new();
+    let locate_or_nearest = |pos: [f64; 3], cand_cells: &mut Vec<u32>| -> (usize, [f64; 3]) {
+        if let Some(ref bvh) = cell_bvh {
+            cand_cells.clear();
+            let q_pos = if dim == 2 { [pos[0], pos[1], 0.0] } else { pos };
+            let query = femcore::meshing::bvh3::Aabb3::from_point(q_pos).pad(1e-12);
+            bvh.query_aabb(&query, cand_cells);
+            for &c_u32 in cand_cells.iter() {
+                let ci = c_u32 as usize;
+                if let Some(xi) = locate_point_in_cell(&mixed, ci, pos) {
+                    return (ci, xi);
+                }
+            }
+        }
+        let mut best_c = 0usize;
+        let mut best_d2 = f64::INFINITY;
+        for (c_idx, cell) in cells.iter().enumerate() {
+            for p3 in &cell.node_coords {
+                let d2 = dot3(sub3(pos, *p3), sub3(pos, *p3));
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_c = c_idx;
+                }
+            }
+        }
+        (best_c, ref_nodes_center(cells[best_c].cell_type))
+    };
+
     let mut dipoles = Vec::new();
     for spec in &problem.excitations {
         if let Excitation::Dipole { position, moment, magnetic } = &spec.excitation {
-            let mut found_cell = None;
-            for ci in 0..nc {
-                if let Some(xi) = locate_point_in_cell(&mixed, ci, *position) {
-                    found_cell = Some((ci, xi));
-                    break;
-                }
-            }
-            let (ci, xi) = found_cell.unwrap_or_else(|| {
-                let mut best_c = 0usize;
-                let mut best_d2 = f64::INFINITY;
-                for c_idx in 0..nc {
-                    for p3 in &cells[c_idx].node_coords {
-                        let d2 = dot3(sub3(*position, *p3), sub3(*position, *p3));
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                            best_c = c_idx;
-                        }
-                    }
-                }
-                (best_c, ref_nodes_center(cells[best_c].cell_type))
-            });
+            let (ci, xi) = locate_or_nearest(*position, &mut cand_cells);
             dg_shape_into(cells[ci].cell_type, basis_order, &gll, &xi, &mut vals_buf, &mut dxi_buf);
             let n_p = cells[ci].n_p;
             let mut lift_weights = Vec::new();
@@ -3009,30 +2983,26 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
         }
     }
 
+    let mut dipole_counts = vec![0usize; nc];
+    for dip in &dipoles {
+        dipole_counts[dip.cell_index] += 1;
+    }
+    let mut dipole_offsets = vec![0usize; nc + 1];
+    for ci in 0..nc {
+        dipole_offsets[ci + 1] = dipole_offsets[ci] + dipole_counts[ci];
+    }
+    let mut dipole_indices = vec![0usize; dipoles.len()];
+    let mut dipole_cursor = dipole_offsets[..nc].to_vec();
+    for (di, dip) in dipoles.iter().enumerate() {
+        let slot = dipole_cursor[dip.cell_index];
+        dipole_indices[slot] = di;
+        dipole_cursor[dip.cell_index] = slot + 1;
+    }
+
     // 10. FieldTimeMonitor probes
     let mut probes = Vec::with_capacity(config.probes.len());
     for &pos in &config.probes {
-        let mut found = None;
-        for ci in 0..nc {
-            if let Some(xi) = locate_point_in_cell(&mixed, ci, pos) {
-                found = Some((ci, xi));
-                break;
-            }
-        }
-        let (ci, xi) = found.unwrap_or_else(|| {
-            let mut best_c = 0usize;
-            let mut best_d2 = f64::INFINITY;
-            for c_idx in 0..nc {
-                for p3 in &cells[c_idx].node_coords {
-                    let d2 = dot3(sub3(pos, *p3), sub3(pos, *p3));
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_c = c_idx;
-                    }
-                }
-            }
-            (best_c, ref_nodes_center(cells[best_c].cell_type))
-        });
+        let (ci, xi) = locate_or_nearest(pos, &mut cand_cells);
         dg_shape_into(cells[ci].cell_type, basis_order, &gll, &xi, &mut vals_buf, &mut dxi_buf);
         let basis_weights = vals_buf.iter().copied().enumerate().filter(|&(_, v)| v.abs() > 1e-13).collect();
         probes.push(DgtdProbe { position: pos, cell_index: ci, basis_weights });
@@ -3079,10 +3049,13 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
         tier_finer_border,
         ports: solved_ports.into_iter().map(|sp| sp.port).collect(),
         dipoles,
+        dipole_offsets,
+        dipole_indices,
         probes,
         flux_monitors,
         symmetry_factor,
         has_carrier_dynamics,
+        compute_cell_fields: problem.compute_cell_fields,
     })
 }
 
@@ -3193,16 +3166,80 @@ pub struct DgtdSolve {
     pub fallback_warning: Option<String>,
 }
 
+const DGTD_STACK_DOF_MAX: usize = 64;
+
+thread_local! {
+    static DGTD_RHS_SCRATCH: std::cell::RefCell<(Vec<[f64; 3]>, Vec<[f64; 3]>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// Evaluates the time derivative $(\partial_t \mathbf{E}_K, \partial_t \mathbf{H}_K, \partial_t \mathbf{J}_{p,K}, \partial_t \mathbf{P}_{p,K})$
 /// for a single element `cell` at physical time `t_s`, reading neighbor states from `state` (with optional predicted override
 /// for coarse/fine LTS neighbor cells).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_cell_rhs(
     asm: &DgtdAssembly,
     cell: &DgtdCell,
     state: &DgtdState,
     neighbor_override: Option<&dyn Fn(usize, usize) -> ([f64; 3], [f64; 3])>,
     t_s: f64,
+    de_out: &mut [[f64; 3]],
+    dh_out: &mut [[f64; 3]],
+    dj_out: &mut [[f64; 3]],
+    dp_out: &mut [[f64; 3]],
+) {
+    let n_p = cell.n_p;
+    if n_p <= DGTD_STACK_DOF_MAX {
+        let mut stack_d = [[0.0; 3]; DGTD_STACK_DOF_MAX];
+        let mut stack_b = [[0.0; 3]; DGTD_STACK_DOF_MAX];
+        eval_cell_rhs_inner(
+            asm,
+            cell,
+            state,
+            neighbor_override,
+            t_s,
+            &mut stack_d[..n_p],
+            &mut stack_b[..n_p],
+            de_out,
+            dh_out,
+            dj_out,
+            dp_out,
+        );
+    } else {
+        DGTD_RHS_SCRATCH.with(|buf| {
+            let mut guard = buf.borrow_mut();
+            let (d, b) = &mut *guard;
+            d.fill([0.0; 3]);
+            d.resize(n_p, [0.0; 3]);
+            b.fill([0.0; 3]);
+            b.resize(n_p, [0.0; 3]);
+            eval_cell_rhs_inner(
+                asm,
+                cell,
+                state,
+                neighbor_override,
+                t_s,
+                &mut d[..n_p],
+                &mut b[..n_p],
+                de_out,
+                dh_out,
+                dj_out,
+                dp_out,
+            );
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_cell_rhs_inner(
+    asm: &DgtdAssembly,
+    cell: &DgtdCell,
+    state: &DgtdState,
+    neighbor_override: Option<&dyn Fn(usize, usize) -> ([f64; 3], [f64; 3])>,
+    t_s: f64,
+    rhs_d: &mut [[f64; 3]],
+    rhs_b: &mut [[f64; 3]],
     de_out: &mut [[f64; 3]],
     dh_out: &mut [[f64; 3]],
     dj_out: &mut [[f64; 3]],
@@ -3216,8 +3253,6 @@ fn eval_cell_rhs(
     let pol = asm.config.polarization;
 
     // 1. Volume curl: curl_h = D x H, curl_e = D x E
-    let mut rhs_d = vec![[0.0; 3]; n_p];
-    let mut rhs_b = vec![[0.0; 3]; n_p];
     for a in 0..n_p {
         let row = a * n_p;
         let (mut dxh_y, mut dxh_z) = (0.0, 0.0);
@@ -3410,21 +3445,18 @@ fn eval_cell_rhs(
         }
     }
 
-    // 3. Point dipole sources in this cell
-    for dip in &asm.dipoles {
-        if dip.cell_index == cell.cell_index {
-            for &(a, lw) in &dip.lift_weights {
-                let src =
-                    [lw * pulse_now * dip.moment[0], lw * pulse_now * dip.moment[1], lw * pulse_now * dip.moment[2]];
-                if dip.magnetic {
-                    rhs_b[a][0] -= src[0];
-                    rhs_b[a][1] -= src[1];
-                    rhs_b[a][2] -= src[2];
-                } else {
-                    rhs_d[a][0] -= src[0];
-                    rhs_d[a][1] -= src[1];
-                    rhs_d[a][2] -= src[2];
-                }
+    // 3. Point dipole sources in this cell (O(1) bucketed CSR lookup)
+    for dip in asm.cell_dipoles(cell.cell_index) {
+        for &(a, lw) in &dip.lift_weights {
+            let src = [lw * pulse_now * dip.moment[0], lw * pulse_now * dip.moment[1], lw * pulse_now * dip.moment[2]];
+            if dip.magnetic {
+                rhs_b[a][0] -= src[0];
+                rhs_b[a][1] -= src[1];
+                rhs_b[a][2] -= src[2];
+            } else {
+                rhs_d[a][0] -= src[0];
+                rhs_d[a][1] -= src[1];
+                rhs_d[a][2] -= src[2];
             }
         }
     }
@@ -4198,8 +4230,11 @@ pub fn solve_dgtd(asm: &DgtdAssembly) -> Result<DgtdSolve, String> {
     let n_freqs = asm.config.freqs_hz.len();
     let n_ports = asm.ports.len();
     let n_flux = asm.flux_monitors.len();
-    let mut dft_e = vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs];
-    let mut dft_h = vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs];
+    let (mut dft_e, mut dft_h) = if asm.config.record_volume_dft {
+        (vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs], vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs])
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut pulse_dft = vec![c(0.0, 0.0); n_freqs];
     let mut port_dft = vec![vec![(c(0.0, 0.0), c(0.0, 0.0)); n_ports]; n_freqs];
     let mut flux_e_dft: Vec<Vec<Vec<[C; 3]>>> = asm
@@ -4268,17 +4303,19 @@ pub fn solve_dgtd(asm: &DgtdAssembly) -> Result<DgtdSolve, String> {
             let ph = c(c_ang * dt_w, s_ang * dt_w);
             pulse_dft[fi] += ph * s_now;
 
-            let de_f = &mut dft_e[fi];
-            let dh_f = &mut dft_h[fi];
-            for d in 0..ndofs {
-                let ed = st.e[d];
-                let hd = st.h[d];
-                de_f[d][0] += ph * ed[0];
-                de_f[d][1] += ph * ed[1];
-                de_f[d][2] += ph * ed[2];
-                dh_f[d][0] += ph * hd[0];
-                dh_f[d][1] += ph * hd[1];
-                dh_f[d][2] += ph * hd[2];
+            if !dft_e.is_empty() {
+                let de_f = &mut dft_e[fi];
+                let dh_f = &mut dft_h[fi];
+                for d in 0..ndofs {
+                    let ed = st.e[d];
+                    let hd = st.h[d];
+                    de_f[d][0] += ph * ed[0];
+                    de_f[d][1] += ph * ed[1];
+                    de_f[d][2] += ph * ed[2];
+                    dh_f[d][0] += ph * hd[0];
+                    dh_f[d][1] += ph * hd[1];
+                    dh_f[d][2] += ph * hd[2];
+                }
             }
 
             // Port modal projections V_p(omega) and I_p(omega)
@@ -4734,20 +4771,19 @@ pub fn solve_dgtd(asm: &DgtdAssembly) -> Result<DgtdSolve, String> {
 /// Stage 3 of the DGTD solver (`ADR 9`, `ADR 144`): extracts broadband modal scattering matrices into
 /// [`DrivenPortData`], packages LTS and time-monitor outputs into [`DgtdData`], and projects frequency-domain
 /// DFT fields onto [`SolveResult`].
-pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<SolveResult, String> {
-    let simplex = discretise(mesh).map_err(|e| e.to_string())?;
-    let nc_s = simplex.n_cells();
-    let nv_s = simplex.n_points();
+pub fn dgtd_fields(_mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<SolveResult, String> {
     let out_order = problem_output_order(asm.basis_order);
-    let nd_s = simplex.n_dofs(out_order);
-    let nloc_s = simplex.nloc(out_order);
-    let bary = local_bary(simplex.dim, out_order);
+    let space = mixed_output_space(out_order);
+    let nc = asm.mixed.n_cells();
+    let stride = asm.mixed.max_lagrange_nloc(space);
+    let ref_table: [Vec<[f64; 3]>; 5] = [
+        lagrange_ref_nodes(CellType::Tri, space),
+        lagrange_ref_nodes(CellType::Quad, space),
+        lagrange_ref_nodes(CellType::Tet, space),
+        lagrange_ref_nodes(CellType::Prism, space),
+        lagrange_ref_nodes(CellType::Hex, space),
+    ];
 
-    let proj = if !asm.mixed.is_pure_simplex() {
-        Some(MixedToSimplexProjector::new(&asm.mixed, &simplex).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
     let gll = Gll::new(asm.basis_order);
     let mut vals_buf = Vec::new();
     let mut dxi_buf = Vec::new();
@@ -4769,48 +4805,56 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
             c(1.0, 0.0)
         };
 
-        let mut e_cell =
-            [vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s]];
-        let mut h_cell =
-            [vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s]];
+        let mut e_cell = [
+            vec![c(f64::NAN, f64::NAN); nc * stride],
+            vec![c(f64::NAN, f64::NAN); nc * stride],
+            vec![c(f64::NAN, f64::NAN); nc * stride],
+        ];
+        let mut h_cell = if asm.compute_cell_fields {
+            Some([
+                vec![c(f64::NAN, f64::NAN); nc * stride],
+                vec![c(f64::NAN, f64::NAN); nc * stride],
+                vec![c(f64::NAN, f64::NAN); nc * stride],
+            ])
+        } else {
+            None
+        };
 
-        for sc in 0..nc_s {
-            let orig_ci = proj.as_ref().map_or(sc, |p| p.parent_cell(sc));
-            let cell = &asm.cells[orig_ci];
+        for ci in 0..nc {
+            let cell = &asm.cells[ci];
             let base = cell.dof_offset;
-            let cv = simplex.cell(sc);
-            for (i, l) in bary.iter().enumerate() {
-                let mut x_pt = [0.0; 3];
-                for (a, &la) in l.iter().enumerate() {
-                    let p_v = simplex.point(cv[a] as usize);
-                    for k in 0..simplex.dim {
-                        x_pt[k] += la * p_v[k];
-                    }
-                }
-                let xi =
-                    locate_point_in_cell(&asm.mixed, orig_ci, x_pt).unwrap_or_else(|| ref_nodes_center(cell.cell_type));
-                dg_shape_into(cell.cell_type, asm.basis_order, &gll, &xi, &mut vals_buf, &mut dxi_buf);
+            let refs = &ref_table[cell.cell_type.code() as usize];
+            for (i, xi) in refs.iter().enumerate() {
+                dg_shape_into(cell.cell_type, asm.basis_order, &gll, xi, &mut vals_buf, &mut dxi_buf);
                 let mut eq = [c(0.0, 0.0); 3];
                 let mut hq = [c(0.0, 0.0); 3];
                 if let (Some(de_f), Some(dh_f)) = (sol.dft_e.get(fi), sol.dft_h.get(fi)) {
                     for (b, &wb) in vals_buf.iter().enumerate() {
                         for k in 0..3 {
                             eq[k] += de_f[base + b][k] * wb * inv_s;
-                            hq[k] += dh_f[base + b][k] * wb * inv_s;
+                            if h_cell.is_some() {
+                                hq[k] += dh_f[base + b][k] * wb * inv_s;
+                            }
                         }
                     }
                 } else {
                     for (b, &wb) in vals_buf.iter().enumerate() {
                         for k in 0..3 {
                             eq[k] += c(sol.final_state.e[base + b][k] * wb, 0.0);
-                            hq[k] += c(sol.final_state.h[base + b][k] * wb, 0.0);
+                            if h_cell.is_some() {
+                                hq[k] += c(sol.final_state.h[base + b][k] * wb, 0.0);
+                            }
                         }
                     }
                 }
-                let slot = sc * nloc_s + i;
+                let slot = ci * stride + i;
                 for k in 0..3 {
                     e_cell[k][slot] = eq[k];
-                    h_cell[k][slot] = hq[k];
+                }
+                if let Some(ref mut hc) = h_cell {
+                    for k in 0..3 {
+                        hc[k][slot] = hq[k];
+                    }
                 }
             }
         }
@@ -4827,23 +4871,15 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
         let (ex_re, ex_im) = split_re_im(&e_cell[0]);
         let (ey_re, ey_im) = split_re_im(&e_cell[1]);
         let (ez_re, ez_im) = split_re_im(&e_cell[2]);
-        let (hx_re, hx_im) = split_re_im(&h_cell[0]);
-        let (hy_re, hy_im) = split_re_im(&h_cell[1]);
-        let (hz_re, hz_im) = split_re_im(&h_cell[2]);
 
-        let mut ex_n_re = node_average(&simplex, &ex_re, 1, out_order);
-        let mut ex_n_im = node_average(&simplex, &ex_im, 1, out_order);
-        let mut ey_n_re = node_average(&simplex, &ey_re, 1, out_order);
-        let mut ey_n_im = node_average(&simplex, &ey_im, 1, out_order);
-        let mut ez_n_re = node_average(&simplex, &ez_re, 1, out_order);
-        let mut ez_n_im = node_average(&simplex, &ez_im, 1, out_order);
-        ex_n_re.truncate(nv_s);
-        ex_n_im.truncate(nv_s);
-        ey_n_re.truncate(nv_s);
-        ey_n_im.truncate(nv_s);
-        ez_n_re.truncate(nv_s);
-        ez_n_im.truncate(nv_s);
-        let mag: Vec<f64> = (0..nv_s)
+        let ex_n_re = node_average_mixed(&asm.mixed, &ex_re, 1, space);
+        let ex_n_im = node_average_mixed(&asm.mixed, &ex_im, 1, space);
+        let ey_n_re = node_average_mixed(&asm.mixed, &ey_re, 1, space);
+        let ey_n_im = node_average_mixed(&asm.mixed, &ey_im, 1, space);
+        let ez_n_re = node_average_mixed(&asm.mixed, &ez_re, 1, space);
+        let ez_n_im = node_average_mixed(&asm.mixed, &ez_im, 1, space);
+        let nd_out = ex_n_re.len();
+        let mag: Vec<f64> = (0..nd_out)
             .map(|i| {
                 (ex_n_re[i].powi(2)
                     + ex_n_im[i].powi(2)
@@ -4855,30 +4891,34 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
             })
             .collect();
         let peak = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-30);
-        let pad = |mut v: Vec<f64>| {
-            v.resize(nd_s, 0.0);
-            v
-        };
 
-        let mut cf = CellFields::new(&simplex, out_order);
-        cf.push_complex("Ex", "V/m", ex_re, ex_im);
-        cf.push_complex("Ey", "V/m", ey_re, ey_im);
-        cf.push_complex("Ez", "V/m", ez_re, ez_im);
-        cf.push_complex("Hx", "A/m", hx_re, hx_im);
-        cf.push_complex("Hy", "A/m", hy_re, hy_im);
-        cf.push_complex("Hz", "A/m", hz_re, hz_im);
+        let cell_fields = if let Some(ref hc) = h_cell {
+            let (hx_re, hx_im) = split_re_im(&hc[0]);
+            let (hy_re, hy_im) = split_re_im(&hc[1]);
+            let (hz_re, hz_im) = split_re_im(&hc[2]);
+            let mut cf = CellFields::new_mixed(&asm.mixed, out_order);
+            cf.push_complex("Ex", "V/m", ex_re, ex_im);
+            cf.push_complex("Ey", "V/m", ey_re, ey_im);
+            cf.push_complex("Ez", "V/m", ez_re, ez_im);
+            cf.push_complex("Hx", "A/m", hx_re, hx_im);
+            cf.push_complex("Hy", "A/m", hy_re, hy_im);
+            cf.push_complex("Hz", "A/m", hz_re, hz_im);
+            cell_fields_of(&cf)
+        } else {
+            Vec::new()
+        };
 
         solutions.push(Solution {
             label: format!("f = {:.4} GHz", freq_hz / 1e9),
             value: Some(freq_hz),
             eigenvalue: Some([freq_hz, 0.0]),
             fields: vec![
-                Field::scalar("|E|", "a.u.", pad(mag.iter().map(|v| v / peak).collect())),
-                Field::scalar("Re Ex", "a.u.", pad(ex_n_re.iter().map(|v| v / peak).collect())),
-                Field::scalar("Re Ey", "a.u.", pad(ey_n_re.iter().map(|v| v / peak).collect())),
-                Field::scalar("Re Ez", "a.u.", pad(ez_n_re.iter().map(|v| v / peak).collect())),
+                Field::scalar("|E|", "a.u.", mag.iter().map(|v| v / peak).collect()),
+                Field::scalar("Re Ex", "a.u.", ex_n_re.iter().map(|v| v / peak).collect()),
+                Field::scalar("Re Ey", "a.u.", ey_n_re.iter().map(|v| v / peak).collect()),
+                Field::scalar("Re Ez", "a.u.", ez_n_re.iter().map(|v| v / peak).collect()),
             ],
-            cell_fields: cell_fields_of(&cf),
+            cell_fields,
         });
     }
 
@@ -5021,7 +5061,6 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
         time_monitors,
         flux_monitors,
     };
-    scalars.push(dgtd_data.scalar());
 
     let pml_doms: Vec<i32> =
         asm.cells.iter().filter(|c| c.in_pml).map(|c| c.domain_label).collect::<BTreeSet<_>>().into_iter().collect();
@@ -5048,6 +5087,7 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
         solutions,
         scalars,
         mode_scalars: Vec::new(),
+        extensions: Some(SolveExtensions { eme: None, dgtd: Some(dgtd_data) }),
         log: vec![],
         diagnostics,
         error_budget: None,

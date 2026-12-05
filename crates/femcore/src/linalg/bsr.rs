@@ -33,7 +33,9 @@ impl<T: Scalar> Bsr<T> {
     /// stored entry is kept (zero-filled where the CSR has no entry).
     pub fn from_csr(a: &Csr<T>, b: usize) -> Result<Self, CsrError> {
         if b == 0 || !a.nrows().is_multiple_of(b) || !a.ncols().is_multiple_of(b) {
-            return Err(CsrError::BadIndptr("dimensions must be multiples of the block size"));
+            return Err(CsrError::BadIndptr(
+                "dimensions must be multiples of the block size",
+            ));
         }
         let (nbrows, nbcols) = (a.nrows() / b, a.ncols() / b);
         let mut indptr = Vec::with_capacity(nbrows + 1);
@@ -69,7 +71,14 @@ impl<T: Scalar> Bsr<T> {
             }
             indptr.push(indices.len());
         }
-        Ok(Self { nbrows, nbcols, b, indptr, indices, values })
+        Ok(Self {
+            nbrows,
+            nbcols,
+            b,
+            indptr,
+            indices,
+            values,
+        })
     }
 
     /// Back to CSR, dropping exact zeros.
@@ -120,7 +129,10 @@ impl<T: Scalar> Bsr<T> {
     fn block_row<const B: usize>(&self, ib: usize, x: &[T], y: &mut [T]) {
         let mut acc = [T::ZERO; B];
         let (lo, hi) = (self.indptr[ib], self.indptr[ib + 1]);
-        for (blk, &jb) in self.values[lo * B * B..hi * B * B].chunks_exact(B * B).zip(&self.indices[lo..hi]) {
+        for (blk, &jb) in self.values[lo * B * B..hi * B * B]
+            .chunks_exact(B * B)
+            .zip(&self.indices[lo..hi])
+        {
             let jb = jb as usize;
             let xs: &[T; B] = x[jb * B..jb * B + B].try_into().unwrap();
             for (a, row) in acc.iter_mut().zip(blk.chunks_exact(B)) {
@@ -196,9 +208,15 @@ impl<T: Scalar> SymCsr<T> {
         if a.nrows() != a.ncols() {
             return Err(CsrError::BadIndptr("matrix must be square"));
         }
-        let ok = if hermitian { a.is_hermitian(tol) } else { a.is_symmetric(tol) };
+        let ok = if hermitian {
+            a.is_hermitian(tol)
+        } else {
+            a.is_symmetric(tol)
+        };
         if !ok {
-            return Err(CsrError::BadIndptr("matrix is not symmetric/Hermitian to the requested tolerance"));
+            return Err(CsrError::BadIndptr(
+                "matrix is not symmetric/Hermitian to the requested tolerance",
+            ));
         }
         let n = a.nrows();
         let (mut indptr, mut indices, mut values) = (vec![0usize], Vec::new(), Vec::new());
@@ -212,7 +230,13 @@ impl<T: Scalar> SymCsr<T> {
             }
             indptr.push(indices.len());
         }
-        Ok(Self { n, hermitian, indptr, indices, values })
+        Ok(Self {
+            n,
+            hermitian,
+            indptr,
+            indices,
+            values,
+        })
     }
 
     pub fn to_csr(&self) -> Csr<T> {
@@ -255,7 +279,11 @@ impl<T: Scalar> SymCsr<T> {
                 let v = self.values[k];
                 acc += v * x[j];
                 if j != i {
-                    y[j] += if self.hermitian { v.conj() * xi } else { v * xi };
+                    y[j] += if self.hermitian {
+                        v.conj() * xi
+                    } else {
+                        v * xi
+                    };
                 }
             }
             y[i] += acc;
@@ -284,8 +312,17 @@ mod tests {
 
     fn close<T: Scalar>(a: &[T], b: &[T]) {
         let scale: f64 = b.iter().map(|v| v.modulus_sq()).sum::<f64>().sqrt();
-        let err: f64 = a.iter().zip(b).map(|(x, y)| (*x - *y).modulus_sq()).sum::<f64>().sqrt();
-        assert!(err <= 1e-13 * scale.max(1.0), "relative error {}", err / scale);
+        let err: f64 = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (*x - *y).modulus_sq())
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            err <= 1e-13 * scale.max(1.0),
+            "relative error {}",
+            err / scale
+        );
     }
 
     /// `A ⊗ B`-like block matrix: every nonzero of `a` becomes a dense `b×b` block.
@@ -297,7 +334,11 @@ mod tests {
                 for r in 0..b {
                     for c in 0..b {
                         // symmetric positive block pattern
-                        let w = if r == c { 2.0 + r as f64 } else { 0.25 * (1.0 + (r + c) as f64) };
+                        let w = if r == c {
+                            2.0 + r as f64
+                        } else {
+                            0.25 * (1.0 + (r + c) as f64)
+                        };
                         t.push((i * b + r, j as usize * b + c, v * w));
                     }
                 }
@@ -356,11 +397,18 @@ mod tests {
         close(&y2, &y1);
         // complex symmetric: A = L + i diag(d) (+ a complex off-diagonal pair)
         let n = a.nrows();
-        let d: Vec<_> = (0..n).map(|i| (i, i, C64::new(0.0, 0.1 * (i % 5) as f64))).collect();
+        let d: Vec<_> = (0..n)
+            .map(|i| (i, i, C64::new(0.0, 0.1 * (i % 5) as f64)))
+            .collect();
         let extra = [(0, 5, C64::new(0.3, -0.2)), (5, 0, C64::new(0.3, -0.2))];
         let mut all = d;
         all.extend_from_slice(&extra);
-        let ac = Csr::axpby(C64::ONE, &a.to_complex(), C64::ONE, &Csr::from_triplets(n, n, &all).unwrap());
+        let ac = Csr::axpby(
+            C64::ONE,
+            &a.to_complex(),
+            C64::ONE,
+            &Csr::from_triplets(n, n, &all).unwrap(),
+        );
         let sc = SymCsr::from_csr(&ac, false, 1e-14).unwrap();
         assert!(SymCsr::from_csr(&ac, true, 1e-14).is_err()); // complex symmetric is not Hermitian
         let xc = rand_vec::<C64>(n);
@@ -370,7 +418,12 @@ mod tests {
         close(&z2, &z1);
         // Hermitian
         let herm = [(0, 5, C64::new(0.3, -0.2)), (5, 0, C64::new(0.3, 0.2))];
-        let ah = Csr::axpby(C64::ONE, &a.to_complex(), C64::ONE, &Csr::from_triplets(n, n, &herm).unwrap());
+        let ah = Csr::axpby(
+            C64::ONE,
+            &a.to_complex(),
+            C64::ONE,
+            &Csr::from_triplets(n, n, &herm).unwrap(),
+        );
         let sh = SymCsr::from_csr(&ah, true, 1e-14).unwrap();
         assert_eq!(sh.to_csr(), ah);
         ah.spmv(&xc, &mut z1);

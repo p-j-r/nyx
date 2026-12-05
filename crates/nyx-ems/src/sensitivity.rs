@@ -896,7 +896,7 @@ fn cell_3d_nedelec_mass_dots(
                     gs[b][k] = geo.g[ci * 12 + b * 3 + k];
                 }
             }
-            let cdofs = &ned.cell_dofs[ci];
+            let cdofs = ned.cell_dofs(ci);
             let mut acc = c(0.0, 0.0);
             if mesh.cell_is_curved(ci) {
                 let ct = CurvedTet::new(mesh.cell_geometry_nodes(ci));
@@ -909,8 +909,8 @@ fn cell_3d_nedelec_mass_dots(
                     let mut ea = [c(0.0, 0.0); 3];
                     let mut eb = [c(0.0, 0.0); 3];
                     for s in 0..nb {
-                        let ca = vec_a[cdofs[s]];
-                        let cb = vec_b[cdofs[s]];
+                        let ca = vec_a[cdofs[s] as usize];
+                        let cb = vec_b[cdofs[s] as usize];
                         for k in 0..3 {
                             ea[k] += ca * w[s][k];
                             eb[k] += cb * w[s][k];
@@ -932,8 +932,8 @@ fn cell_3d_nedelec_mass_dots(
                     let mut ea = [c(0.0, 0.0); 3];
                     let mut eb = [c(0.0, 0.0); 3];
                     for s in 0..nb {
-                        let ca = vec_a[cdofs[s]];
-                        let cb = vec_b[cdofs[s]];
+                        let ca = vec_a[cdofs[s] as usize];
+                        let cb = vec_b[cdofs[s] as usize];
                         for k in 0..3 {
                             ea[k] += ca * w[s][k];
                             eb[k] += cb * w[s][k];
@@ -3022,8 +3022,8 @@ fn eme_sensitivity(
                 } else {
                     let mut d_lengths = vec![0.0; cascade.data.total_segments];
                     d_lengths[*segment] = 1.0;
-                    let (_, ds_term) =
-                        cascade.data.evaluate_terminal_s_and_grad(None, &d_lengths).map_err(Error::from_kernel)?;
+                    let (_, ds_term) = crate::eme::evaluate_eme_terminal_s_and_grad(&cascade.data, None, &d_lengths)
+                        .map_err(Error::from_kernel)?;
                     contract_ds(&ds_term)
                 };
                 gradients.push(vec![g]);
@@ -3070,7 +3070,8 @@ fn eme_sensitivity(
                             .map(|(sp, sm)| (sp.length_m - sm.length_m) * inv_2h)
                             .collect();
                         let (_, ds_term) =
-                            cascade.data.evaluate_terminal_s_and_grad(None, &d_lengths).map_err(Error::from_kernel)?;
+                            crate::eme::evaluate_eme_terminal_s_and_grad(&cascade.data, None, &d_lengths)
+                                .map_err(Error::from_kernel)?;
                         contract_ds(&ds_term)
                     }
                 } else {

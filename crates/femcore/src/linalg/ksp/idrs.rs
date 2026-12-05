@@ -22,7 +22,13 @@ pub struct IdrsOptions {
 
 impl Default for IdrsOptions {
     fn default() -> Self {
-        Self { tol: Tolerances::default(), s: 4, angle: 0.7, seed: 0x1D25, record_history: false }
+        Self {
+            tol: Tolerances::default(),
+            s: 4,
+            angle: 0.7,
+            seed: 0x1D25,
+            record_history: false,
+        }
     }
 }
 
@@ -33,7 +39,10 @@ pub struct Idrs<T: Scalar> {
 
 impl<T: Scalar> Idrs<T> {
     pub fn new(opts: IdrsOptions) -> Self {
-        Self { opts, _p: Default::default() }
+        Self {
+            opts,
+            _p: Default::default(),
+        }
     }
 
     pub fn solve<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
@@ -160,8 +169,16 @@ impl<T: Scalar> Idrs<T> {
             info.matvecs += 1;
             let (tt, tr) = (norm2(&t), dotc(&t, &r));
             let rn = norm2(&r);
-            let rho = if tt * rn > 0.0 { tr.modulus() / (tt * rn) } else { 0.0 };
-            let mut om = if tt > 0.0 { tr / T::from_f64(tt * tt) } else { T::ZERO };
+            let rho = if tt * rn > 0.0 {
+                tr.modulus() / (tt * rn)
+            } else {
+                0.0
+            };
+            let mut om = if tt > 0.0 {
+                tr / T::from_f64(tt * tt)
+            } else {
+                T::ZERO
+            };
             if rho < self.opts.angle && rho > 0.0 {
                 om = om.scale(self.opts.angle / rho);
             }

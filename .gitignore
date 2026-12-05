@@ -33,13 +33,6 @@ Thumbs.db
 .vscode/
 /.jj-workspaces/
 
-# C4 pages generated from the source by docs/architecture/c4/tools/build.sh (the spec, the model fragments and the tools stay tracked)
-/docs/architecture/c4/3-components/
-/docs/architecture/c4/4-code/
-/docs/architecture/c4/export/
-/docs/architecture/c4/viewer/
-/docs/architecture/c4/reports/
-
 # static project website build outputs
 /website/public/
 /website/site-prep/target/

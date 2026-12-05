@@ -35,7 +35,10 @@ impl Shape {
     /// The entry for `exe`, built on the one already in the file: the keys nyx owns (`type`, `command`, `args`) are set, every other key the
     /// user added (an `env` with their variables, say) is kept, and `env` is only added to Claude Code's entry when it is missing.
     pub(crate) fn entry_over(self, existing: Option<&Value>, exe: &Path) -> Value {
-        let mut m: Map<String, Value> = existing.and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut m: Map<String, Value> = existing
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
         if self != Shape::McpServers {
             m.insert("type".into(), json!("stdio"));
         }
@@ -89,7 +92,9 @@ pub fn hosts(env: &Env) -> Vec<Host> {
 
     // Claude Desktop: the installer and the Microsoft Store package keep their data in different places.
     let desktop_dir = match env.os {
-        Os::Windows => store_package_dir(env).or_else(|| env.appdata.clone().map(|a| a.join("Claude"))).unwrap_or_else(|| h.join("AppData").join("Roaming").join("Claude")),
+        Os::Windows => store_package_dir(env)
+            .or_else(|| env.appdata.clone().map(|a| a.join("Claude")))
+            .unwrap_or_else(|| h.join("AppData").join("Roaming").join("Claude")),
         Os::Mac => h.join("Library").join("Application Support").join("Claude"),
         Os::Linux => h.join(".config").join("Claude"),
     };
@@ -112,8 +117,17 @@ pub fn hosts(env: &Env) -> Vec<Host> {
     });
 
     let code_user = match env.os {
-        Os::Windows => env.appdata.clone().unwrap_or_else(|| h.join("AppData").join("Roaming")).join("Code").join("User"),
-        Os::Mac => h.join("Library").join("Application Support").join("Code").join("User"),
+        Os::Windows => env
+            .appdata
+            .clone()
+            .unwrap_or_else(|| h.join("AppData").join("Roaming"))
+            .join("Code")
+            .join("User"),
+        Os::Mac => h
+            .join("Library")
+            .join("Application Support")
+            .join("Code")
+            .join("User"),
         Os::Linux => h.join(".config").join("Code").join("User"),
     };
     v.push(Host {

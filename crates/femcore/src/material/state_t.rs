@@ -27,7 +27,9 @@ pub enum MaterialKind {
 impl MaterialKind {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "crystalline" | "single_crystal" | "single-crystal" | "crystal" => Some(Self::Crystalline),
+            "crystalline" | "single_crystal" | "single-crystal" | "crystal" => {
+                Some(Self::Crystalline)
+            }
             "polycrystalline" | "poly" | "ceramic" => Some(Self::Polycrystalline),
             "amorphous" | "glass" => Some(Self::Amorphous),
             "superconductor" | "superconducting" => Some(Self::Superconductor),
@@ -204,7 +206,9 @@ impl PointGroup {
             "-43m" => Some(Self::Td),
             "m-3m" | "m3m" | "4/m-32/m" => Some(Self::Oh),
             "isotropic" | "iso" => Some(Self::Isotropic),
-            "transverse_isotropic" | "transverse-isotropic" | "uniaxial" => Some(Self::TransverseIsotropic),
+            "transverse_isotropic" | "transverse-isotropic" | "uniaxial" => {
+                Some(Self::TransverseIsotropic)
+            }
             _ => None,
         }
     }
@@ -284,7 +288,9 @@ impl Serialize for PointGroup {
 impl<'de> Deserialize<'de> for PointGroup {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        Self::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown crystallographic point group '{s}'")))
+        Self::parse(&s).ok_or_else(|| {
+            serde::de::Error::custom(format!("unknown crystallographic point group '{s}'"))
+        })
     }
 }
 
@@ -295,7 +301,11 @@ fn default_t_ref() -> f64 {
 /// Einstein oscillator thermal shift helper `g(T) = theta_e / (exp(theta_e / T) - 1)`,
 /// smoothly saturating to `0` with `dg/dT -> 0` as `T -> 0+` (Third Law of Thermodynamics).
 pub fn einstein_thermal_coordinate(temperature_k: f64, theta_e_k: f64) -> f64 {
-    if !temperature_k.is_finite() || temperature_k <= 0.0 || !theta_e_k.is_finite() || theta_e_k <= 0.0 {
+    if !temperature_k.is_finite()
+        || temperature_k <= 0.0
+        || !theta_e_k.is_finite()
+        || theta_e_k <= 0.0
+    {
         return temperature_k.max(0.0);
     }
     let ratio = theta_e_k / temperature_k;
@@ -375,7 +385,11 @@ pub type ComponentClamp = (Option<&'static str>, TempClampInfo);
 pub type AxisClamp = (usize, TempClampInfo);
 
 /// Clamps `temperature_k` to `[lo, hi]` with sub-ULP rounding slack on unit conversions, returning clamping metadata when outside bounds.
-pub(crate) fn clamp_temp_range(temperature_k: f64, lo: f64, hi: f64) -> (f64, Option<TempClampInfo>) {
+pub(crate) fn clamp_temp_range(
+    temperature_k: f64,
+    lo: f64,
+    hi: f64,
+) -> (f64, Option<TempClampInfo>) {
     if temperature_k.is_nan() {
         return (temperature_k, None);
     }
@@ -383,7 +397,11 @@ pub(crate) fn clamp_temp_range(temperature_k: f64, lo: f64, hi: f64) -> (f64, Op
     let tol_hi = 1e-12 * hi.abs().max(1.0);
     let clamped_k = temperature_k.clamp(lo, hi);
     let clamp = if temperature_k < lo - tol_lo || temperature_k > hi + tol_hi {
-        Some(TempClampInfo { requested_k: temperature_k, clamped_k, bounds_k: [lo, hi] })
+        Some(TempClampInfo {
+            requested_k: temperature_k,
+            clamped_k,
+            bounds_k: [lo, hi],
+        })
     } else {
         None
     };
@@ -454,13 +472,22 @@ impl TempCurve {
     /// Evaluate the scalar quantity (in SI units) at `temperature_k` [K], returning clamping metadata when outside `T_range` / tabulated bounds.
     pub fn eval_checked(&self, temperature_k: f64) -> CheckedTempEval<f64> {
         match self {
-            Self::Constant { value } => CheckedTempEval { value: *value, clamp: None },
+            Self::Constant { value } => CheckedTempEval {
+                value: *value,
+                clamp: None,
+            },
             Self::Tabulated { t, values, .. } => {
                 if t.is_empty() || values.is_empty() {
-                    return CheckedTempEval { value: 0.0, clamp: None };
+                    return CheckedTempEval {
+                        value: 0.0,
+                        clamp: None,
+                    };
                 }
                 if temperature_k.is_nan() {
-                    return CheckedTempEval { value: f64::NAN, clamp: None };
+                    return CheckedTempEval {
+                        value: f64::NAN,
+                        clamp: None,
+                    };
                 }
                 let last = t.len().min(values.len()) - 1;
                 let (tc, clamp) = clamp_temp_range(temperature_k, t[0], t[last]);
@@ -482,12 +509,20 @@ impl TempCurve {
                 };
                 CheckedTempEval { value, clamp }
             }
-            Self::Log10Poly { t_range, coeffs, .. } => {
+            Self::Log10Poly {
+                t_range, coeffs, ..
+            } => {
                 if coeffs.is_empty() {
-                    return CheckedTempEval { value: 0.0, clamp: None };
+                    return CheckedTempEval {
+                        value: 0.0,
+                        clamp: None,
+                    };
                 }
                 if temperature_k.is_nan() {
-                    return CheckedTempEval { value: f64::NAN, clamp: None };
+                    return CheckedTempEval {
+                        value: f64::NAN,
+                        clamp: None,
+                    };
                 }
                 let lo = t_range[0].max(1e-6);
                 let hi = t_range[1].max(lo);
@@ -497,7 +532,10 @@ impl TempCurve {
                 for &c in coeffs.iter().rev() {
                     acc = acc * l + c;
                 }
-                CheckedTempEval { value: 10.0_f64.powf(acc), clamp }
+                CheckedTempEval {
+                    value: 10.0_f64.powf(acc),
+                    clamp,
+                }
             }
             Self::EinsteinShift {
                 ref_value,
@@ -508,7 +546,10 @@ impl TempCurve {
             } => {
                 let g_t = einstein_thermal_coordinate(temperature_k, *theta_e);
                 let g_ref = einstein_thermal_coordinate(*t_ref, *theta_e);
-                CheckedTempEval { value: ref_value + alpha * (g_t - g_ref), clamp: None }
+                CheckedTempEval {
+                    value: ref_value + alpha * (g_t - g_ref),
+                    clamp: None,
+                }
             }
         }
     }
@@ -547,9 +588,15 @@ impl TempCurve {
                 let i0 = idx.saturating_sub(1).min(last.saturating_sub(1));
                 let i1 = (i0 + 1).min(last);
                 let dt = t[i1] - t[i0];
-                if dt <= 0.0 { 0.0 } else { (values[i1] - values[i0]) / dt }
+                if dt <= 0.0 {
+                    0.0
+                } else {
+                    (values[i1] - values[i0]) / dt
+                }
             }
-            Self::Log10Poly { t_range, coeffs, .. } => {
+            Self::Log10Poly {
+                t_range, coeffs, ..
+            } => {
                 if coeffs.is_empty() {
                     return 0.0;
                 }
@@ -578,31 +625,57 @@ impl TempCurve {
     pub fn at_ref(&self) -> f64 {
         let t_ref = match self {
             Self::Constant { value } => return *value,
-            Self::Tabulated { t_ref, .. } | Self::Log10Poly { t_ref, .. } => t_ref.unwrap_or(293.15),
+            Self::Tabulated { t_ref, .. } | Self::Log10Poly { t_ref, .. } => {
+                t_ref.unwrap_or(293.15)
+            }
             Self::EinsteinShift { t_ref, .. } => *t_ref,
         };
         self.eval(t_ref)
     }
 
-    pub fn read(s: &mut Section, key: &str, dim: Dim, default_unit: Option<&str>) -> Result<Option<Self>, MaterialError> {
+    pub fn read(
+        s: &mut Section,
+        key: &str,
+        dim: Dim,
+        default_unit: Option<&str>,
+    ) -> Result<Option<Self>, MaterialError> {
         let Some(v) = s.value(key) else {
             return Ok(None);
         };
         if let toml::Value::Table(tbl) = v {
-            if tbl.contains_key("form") || tbl.contains_key("T") || tbl.contains_key("T_range") || tbl.contains_key("theta_e") {
-                let path = if s.path.is_empty() { key.to_string() } else { format!("{}.{key}", s.path) };
+            if tbl.contains_key("form")
+                || tbl.contains_key("T")
+                || tbl.contains_key("T_range")
+                || tbl.contains_key("theta_e")
+            {
+                let path = if s.path.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{}.{key}", s.path)
+                };
                 let mut sub = Section::new(&s.material, &path, tbl);
                 return Self::read_table(&mut sub, dim, default_unit).map(Some);
             }
         }
-        let unit = s.string(&format!("{key}_unit"))?.or_else(|| default_unit.map(str::to_string));
+        let unit = s
+            .string(&format!("{key}_unit"))?
+            .or_else(|| default_unit.map(str::to_string));
         let Some(val) = Self::parse_scalar_val(s, key, v, dim, unit.as_deref())? else {
-            return Err(s.err(key, "must be a number, a quantity string, or a temperature-curve table"));
+            return Err(s.err(
+                key,
+                "must be a number, a quantity string, or a temperature-curve table",
+            ));
         };
         Ok(Some(Self::Constant { value: val }))
     }
 
-    fn parse_scalar_val(s: &Section, key: &str, v: &toml::Value, dim: Dim, unit: Option<&str>) -> Result<Option<f64>, MaterialError> {
+    fn parse_scalar_val(
+        s: &Section,
+        key: &str,
+        v: &toml::Value,
+        dim: Dim,
+        unit: Option<&str>,
+    ) -> Result<Option<f64>, MaterialError> {
         match v {
             toml::Value::Float(f) => {
                 if !f.is_finite() {
@@ -611,12 +684,16 @@ impl TempCurve {
                 if dim == Dim::Dimensionless {
                     Ok(Some(*f))
                 } else if let Some(u) = unit {
-                    units::to_si(*f, u, dim).map(Some).map_err(|m| s.err(key, m))
+                    units::to_si(*f, u, dim)
+                        .map(Some)
+                        .map_err(|m| s.err(key, m))
                 } else {
                     Err(s.err(key, "needs a unit"))
                 }
             }
-            toml::Value::Integer(i) => Self::parse_scalar_val(s, key, &toml::Value::Float(*i as f64), dim, unit),
+            toml::Value::Integer(i) => {
+                Self::parse_scalar_val(s, key, &toml::Value::Float(*i as f64), dim, unit)
+            }
             toml::Value::String(text) => {
                 let (x, u) = units::split_quantity(text).map_err(|m| s.err(key, m))?;
                 let eff_u = if u.is_empty() { unit } else { Some(u.as_str()) };
@@ -630,12 +707,22 @@ impl TempCurve {
         }
     }
 
-    fn read_table(s: &mut Section, dim: Dim, default_unit: Option<&str>) -> Result<Self, MaterialError> {
-        let form = s
-            .string("form")?
-            .ok_or_else(|| s.err("form", "must specify form = \"tabulated_T\", \"log10_poly\", or \"einstein_shift\""))?;
+    fn read_table(
+        s: &mut Section,
+        dim: Dim,
+        default_unit: Option<&str>,
+    ) -> Result<Self, MaterialError> {
+        let form = s.string("form")?.ok_or_else(|| {
+            s.err(
+                "form",
+                "must specify form = \"tabulated_T\", \"log10_poly\", or \"einstein_shift\"",
+            )
+        })?;
         let source = read_sources(s, "source")?;
-        let unit_str = s.string("unit")?.or_else(|| s.string("values_unit").ok().flatten()).or_else(|| default_unit.map(str::to_string));
+        let unit_str = s
+            .string("unit")?
+            .or_else(|| s.string("values_unit").ok().flatten())
+            .or_else(|| default_unit.map(str::to_string));
         match form.as_str() {
             "tabulated_T" | "tabulated" => {
                 let t_unit = s.string("T_unit")?.unwrap_or_else(|| "K".to_string());
@@ -752,10 +839,21 @@ impl TempCurve {
                 }
                 return toml::Value::Float(*value);
             }
-            Self::Tabulated { t, values, t_ref, source } => {
+            Self::Tabulated {
+                t,
+                values,
+                t_ref,
+                source,
+            } => {
                 tbl.insert("form".into(), "tabulated_T".into());
-                tbl.insert("T".into(), toml::Value::Array(t.iter().copied().map(toml::Value::Float).collect()));
-                tbl.insert("values".into(), toml::Value::Array(values.iter().copied().map(toml::Value::Float).collect()));
+                tbl.insert(
+                    "T".into(),
+                    toml::Value::Array(t.iter().copied().map(toml::Value::Float).collect()),
+                );
+                tbl.insert(
+                    "values".into(),
+                    toml::Value::Array(values.iter().copied().map(toml::Value::Float).collect()),
+                );
                 if let Some(u) = unit {
                     tbl.insert("unit".into(), u.into());
                 }
@@ -766,13 +864,24 @@ impl TempCurve {
                     tbl.insert("source".into(), v);
                 }
             }
-            Self::Log10Poly { t_range, coeffs, t_ref, source } => {
+            Self::Log10Poly {
+                t_range,
+                coeffs,
+                t_ref,
+                source,
+            } => {
                 tbl.insert("form".into(), "log10_poly".into());
                 tbl.insert(
                     "T_range".into(),
-                    toml::Value::Array(vec![toml::Value::Float(t_range[0]), toml::Value::Float(t_range[1])]),
+                    toml::Value::Array(vec![
+                        toml::Value::Float(t_range[0]),
+                        toml::Value::Float(t_range[1]),
+                    ]),
                 );
-                tbl.insert("coeffs".into(), toml::Value::Array(coeffs.iter().copied().map(toml::Value::Float).collect()));
+                tbl.insert(
+                    "coeffs".into(),
+                    toml::Value::Array(coeffs.iter().copied().map(toml::Value::Float).collect()),
+                );
                 if let Some(u) = unit {
                     tbl.insert("unit".into(), u.into());
                 }
@@ -832,7 +941,9 @@ impl TempTensor {
     pub fn sources(&self) -> Vec<&Source> {
         match self {
             Self::Scalar(c) => c.sources().iter().collect(),
-            Self::Uniaxial { perp, par } => perp.sources().iter().chain(par.sources().iter()).collect(),
+            Self::Uniaxial { perp, par } => {
+                perp.sources().iter().chain(par.sources().iter()).collect()
+            }
         }
     }
 
@@ -854,7 +965,13 @@ impl TempTensor {
                 if let Some(info) = rpar.clamp {
                     clamps.push((Some("par"), info));
                 }
-                (TensorProp::Uniaxial { perp: rp.value, par: rpar.value }, clamps)
+                (
+                    TensorProp::Uniaxial {
+                        perp: rp.value,
+                        par: rpar.value,
+                    },
+                    clamps,
+                )
             }
         }
     }
@@ -864,7 +981,10 @@ impl TempTensor {
         match self {
             Self::Scalar(c) => {
                 let r = c.eval_checked(temperature_k);
-                (r.value, r.clamp.into_iter().map(|info| (None, info)).collect())
+                (
+                    r.value,
+                    r.clamp.into_iter().map(|info| (None, info)).collect(),
+                )
             }
             Self::Uniaxial { perp, par } => {
                 let rp = perp.eval_checked(temperature_k);
@@ -891,7 +1011,11 @@ impl TempTensor {
 
     /// Evaluates the `3x3` symmetric tensor in the global frame rotated by `euler_deg` at `temperature_k` [K],
     /// returning any out-of-range clamping events.
-    pub fn eval_matrix_global_checked(&self, temperature_k: f64, euler_deg: [f64; 3]) -> (super::M3, Vec<ComponentClamp>) {
+    pub fn eval_matrix_global_checked(
+        &self,
+        temperature_k: f64,
+        euler_deg: [f64; 3],
+    ) -> (super::M3, Vec<ComponentClamp>) {
         let (tp, clamps) = self.eval_tensor_checked(temperature_k);
         let m_cryst = tp.matrix();
         let m_glob = if euler_deg.iter().any(|a| a.abs() > 1e-12) {
@@ -927,15 +1051,26 @@ impl TempTensor {
         }
     }
 
-    pub fn read(s: &mut Section, key: &str, dim: Dim, default_unit: Option<&str>) -> Result<Option<Self>, MaterialError> {
+    pub fn read(
+        s: &mut Section,
+        key: &str,
+        dim: Dim,
+        default_unit: Option<&str>,
+    ) -> Result<Option<Self>, MaterialError> {
         let Some(v) = s.value(key) else {
             return Ok(None);
         };
         if let toml::Value::Table(tbl) = v {
             if tbl.contains_key("perp") && tbl.contains_key("par") && tbl.len() == 2 {
-                let base_path = if s.path.is_empty() { key.to_string() } else { format!("{}.{key}", s.path) };
+                let base_path = if s.path.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{}.{key}", s.path)
+                };
                 let mut sub = Section::new(&s.material, &base_path, tbl);
-                let unit = s.string(&format!("{key}_unit"))?.or_else(|| default_unit.map(str::to_string));
+                let unit = s
+                    .string(&format!("{key}_unit"))?
+                    .or_else(|| default_unit.map(str::to_string));
                 let perp = TempCurve::read(&mut sub, "perp", dim, unit.as_deref())?
                     .ok_or_else(|| sub.err("perp", "uniaxial temperature curve requires 'perp'"))?;
                 let par = TempCurve::read(&mut sub, "par", dim, unit.as_deref())?
@@ -977,7 +1112,12 @@ mod tests {
         // Near 0 K, slope dX/dT must approach zero (Third Law)
         let n_1k = c.eval(1.0);
         let n_10k = c.eval(10.0);
-        assert!((n_10k - n_1k).abs() < 1e-18, "slope near 0 K should be exponentially flat: {} vs {}", n_10k, n_1k);
+        assert!(
+            (n_10k - n_1k).abs() < 1e-18,
+            "slope near 0 K should be exponentially flat: {} vs {}",
+            n_10k,
+            n_1k
+        );
         assert!(c.eval(4.0) < c.eval(293.15));
     }
 
@@ -993,7 +1133,9 @@ unit = "J/(kg*K)"
 "#;
         let tbl: toml::Table = toml_text.parse().unwrap();
         let mut s = Section::new("test", "", &tbl);
-        let curve = TempCurve::read(&mut s, "cp", Dim::SpecificHeat, None).unwrap().unwrap();
+        let curve = TempCurve::read(&mut s, "cp", Dim::SpecificHeat, None)
+            .unwrap()
+            .unwrap();
         let cp_4 = curve.eval(4.0);
         let cp_300 = curve.eval(300.0);
         assert!(cp_4 > 0.01 && cp_4 < 1.0, "cp(4 K) = {cp_4}");
@@ -1005,12 +1147,20 @@ unit = "J/(kg*K)"
 
     #[test]
     fn centrosymmetric_point_groups_flagged_properly() {
-        assert!(PointGroup::parse("m-3m").unwrap().forbids_piezo_and_pockels());
-        assert!(PointGroup::parse("432").unwrap().forbids_piezo_and_pockels());
+        assert!(PointGroup::parse("m-3m")
+            .unwrap()
+            .forbids_piezo_and_pockels());
+        assert!(PointGroup::parse("432")
+            .unwrap()
+            .forbids_piezo_and_pockels());
         assert!(!PointGroup::parse("432").unwrap().is_centrosymmetric());
         assert!(!PointGroup::parse("3m").unwrap().forbids_piezo_and_pockels());
-        assert!(!PointGroup::parse("6mm").unwrap().forbids_piezo_and_pockels());
-        assert!(!PointGroup::parse("-43m").unwrap().forbids_piezo_and_pockels());
+        assert!(!PointGroup::parse("6mm")
+            .unwrap()
+            .forbids_piezo_and_pockels());
+        assert!(!PointGroup::parse("-43m")
+            .unwrap()
+            .forbids_piezo_and_pockels());
     }
 
     #[test]
@@ -1023,7 +1173,9 @@ unit = "J/(kg*K)"
         };
         let logp = TempCurve::Log10Poly {
             t_range: [4.0, 300.0],
-            coeffs: vec![-1.91844, -0.15973, 8.61013, -18.9964, 21.9661, -12.7328, 3.54322, -0.3797],
+            coeffs: vec![
+                -1.91844, -0.15973, 8.61013, -18.9964, 21.9661, -12.7328, 3.54322, -0.3797,
+            ],
             t_ref: Some(293.15),
             source: Vec::new(),
         };
@@ -1034,12 +1186,19 @@ unit = "J/(kg*K)"
             alpha: -0.25,
             source: Vec::new(),
         };
-        for (curve, pts) in [(&tab, &[90.0_f64, 220.0][..]), (&logp, &[15.0, 120.0][..]), (&ein, &[40.0, 250.0][..])] {
+        for (curve, pts) in [
+            (&tab, &[90.0_f64, 220.0][..]),
+            (&logp, &[15.0, 120.0][..]),
+            (&ein, &[40.0, 250.0][..]),
+        ] {
             for &t in pts {
                 let h = 1e-4 * t;
                 let fd = (curve.eval(t + h) - curve.eval(t - h)) / (2.0 * h);
                 let exact = curve.eval_deriv(t);
-                assert!((exact - fd).abs() <= 1e-7 * fd.abs().max(1.0), "t={t}: exact={exact} vs fd={fd}");
+                assert!(
+                    (exact - fd).abs() <= 1e-7 * fd.abs().max(1.0),
+                    "t={t}: exact={exact} vs fd={fd}"
+                );
             }
         }
         assert_eq!(tab.eval_deriv(20.0), 0.0);

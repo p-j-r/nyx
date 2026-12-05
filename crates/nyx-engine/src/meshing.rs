@@ -24,6 +24,7 @@ fn sweep_end_names(axis: geom::model::Axis) -> (&'static str, &'static str) {
 
 pub struct MeshedModel {
     mesh: Arc<Mesh>,
+    prepared: Arc<nyx_physics::PreparedMesh>,
     eval: Arc<Evaluated>,
     labels: LabelMap,
     /// the axis along which a swept 2D or 3D model was extruded (`None` when not swept)
@@ -38,6 +39,10 @@ pub struct MeshedModel {
     amr_adapted: bool,
     /// the solver view of the mesh (edges, P2 numbering), made on first use: what the plots read
     solver: std::sync::OnceLock<Arc<femcore::mesh::SimplexMesh>>,
+    /// cached native mixed-cell discretisation (no simplex splitting for Quad/Prism/Hex)
+    mixed: std::sync::OnceLock<Arc<femcore::mesh::MixedDiscretisation>>,
+    /// cached canonical BLAKE3 digest (`blake3:...`) of the solver mesh
+    canonical_blake3: std::sync::OnceLock<String>,
 }
 
 impl MeshedModel {
@@ -104,8 +109,11 @@ impl MeshedModel {
         } else {
             (None, None)
         };
+        let mesh = Arc::new(mesh);
+        let prepared = Arc::new(nyx_physics::PreparedMesh::new(mesh.clone()));
         Ok(MeshedModel {
-            mesh: Arc::new(mesh),
+            mesh,
+            prepared,
             eval,
             labels,
             sweep_axis,
@@ -114,6 +122,8 @@ impl MeshedModel {
             report: None,
             amr_adapted: false,
             solver: std::sync::OnceLock::new(),
+            mixed: std::sync::OnceLock::new(),
+            canonical_blake3: std::sync::OnceLock::new(),
         })
     }
 
@@ -161,12 +171,50 @@ impl MeshedModel {
         &self.mesh
     }
 
-    /// The mesh in the numbering the plots read (vertices, edges, P2 dofs): the exchange mesh cut into simplices, as every solve sees it.
-    /// What a front-end draws results on.
+    /// Immutable prepared mesh handle caching one-time validation and `Weak<MixedDiscretisation>`.
+    pub fn prepared(&self) -> &Arc<nyx_physics::PreparedMesh> {
+        &self.prepared
+    }
+
+    /// Pure-simplex solver view (`Tri` in 2D, `Tet` in 3D); panics on mixed meshes containing
+    /// `Quad`, `Prism`, or `Hex` cells (use [`MeshedModel::mixed_mesh`] instead).
     pub fn solver_mesh(&self) -> Arc<femcore::mesh::SimplexMesh> {
         self.solver
-            .get_or_init(|| Arc::new(self.mesh.discretise().expect("a mesh the mesher made can be discretised")))
+            .get_or_init(|| Arc::new(self.mesh.discretise().expect("solver_mesh requires a pure-simplex mesh")))
             .clone()
+    }
+
+    /// Wraps an already-built [`femcore::mesh::MixedDiscretisation`] as a [`MeshedModel`], tagging swept end caps along `sweep_axis` when `Some`.
+    pub fn from_mixed_swept(
+        mixed: femcore::mesh::MixedDiscretisation,
+        eval: Arc<Evaluated>,
+        labels: LabelMap,
+        sweep_axis: Option<geom::model::Axis>,
+    ) -> Result<MeshedModel, Error> {
+        let exchange = mixed.to_mesh().map_err(Error::Invalid)?;
+        let model = Self::from_exchange_swept(exchange, eval, labels, sweep_axis)?;
+        let _ = model.mixed.set(Arc::new(mixed));
+        Ok(model)
+    }
+
+    /// Cached native mixed-cell discretisation (`MixedDiscretisation`) preserving `Quad`, `Prism`, and `Hex` cells.
+    pub fn mixed_mesh(&self) -> Arc<femcore::mesh::MixedDiscretisation> {
+        self.mixed
+            .get_or_init(|| self.prepared.discretise_mixed().expect("a mesh the mesher made can be discretised"))
+            .clone()
+    }
+
+    /// Returns the mixed discretisation matching `result`.
+    pub fn result_mixed_mesh(&self, _result: &nyx_physics::SolveResult) -> Arc<femcore::mesh::MixedDiscretisation> {
+        self.mixed_mesh()
+    }
+
+    /// Canonical BLAKE3 digest (`blake3:...`) of the discretised mesh, cached on first demand.
+    pub fn canonical_blake3(&self) -> &str {
+        self.canonical_blake3.get_or_init(|| {
+            let mesh = self.mixed_mesh();
+            crate::vvuq_report::canonical_mixed_mesh_blake3(&mesh)
+        })
     }
 
     /// The geometry the mesh was made from, evaluated: what a front-end needs to name an entity it points at (selector suggestions).
@@ -487,7 +535,6 @@ impl FemcoreMesher {
         s: &MeshSettings,
         sizing: Option<&Sizing>,
     ) -> Result<MeshedModel, Error> {
-        use femcore::meshing::request::mesh_request_native;
         let req = build_mesh_request(s, sizing)?;
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
@@ -509,7 +556,7 @@ impl FemcoreMesher {
                         "outward absorbing layers have no inline CAD cells; use PmlMode::Auto or PmlMode::Structured",
                     ));
                 }
-                let use_structured_pml = pml_mode != PmlModeRequest::Inline && !ev.pml_regions().is_empty();
+                let mut use_structured_pml = pml_mode != PmlModeRequest::Inline && !ev.pml_regions().is_empty();
                 let pml_relax = if pml_mode == PmlModeRequest::Inline { 1.5 } else { 1.0 };
                 let labels = ev.label_map().map_err(|e| Error::invalid(e.to_string()))?;
                 let ls = resolve_sweep_layers(layers, &labels)?;
@@ -534,6 +581,41 @@ impl FemcoreMesher {
                 if use_structured_pml {
                     for p in ev.pml_regions() {
                         skip[p.region as usize] = true;
+                    }
+                }
+                if let Some(active) = &s.active_domains {
+                    let mut keep_ids = Vec::new();
+                    let mut all_ok = true;
+                    for pattern in active {
+                        match resolve_domains(&labels, pattern) {
+                            Ok(ids) => keep_ids.extend(ids),
+                            Err(_) => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_ok && !keep_ids.is_empty() {
+                        let mut keep_regions = Vec::new();
+                        for d in &labels.domains {
+                            if keep_ids.contains(&d.id) {
+                                keep_regions.push(d.region as usize);
+                            }
+                        }
+                        if !use_structured_pml || ev.pml_regions().is_empty() {
+                            for (r, slot) in skip.iter_mut().enumerate().take(nr) {
+                                if !keep_regions.contains(&r) {
+                                    *slot = true;
+                                }
+                            }
+                        } else if !ev.pml_regions().iter().any(|p| keep_regions.contains(&(p.region as usize))) {
+                            use_structured_pml = false;
+                            for (r, slot) in skip.iter_mut().enumerate().take(nr) {
+                                if !keep_regions.contains(&r) {
+                                    *slot = true;
+                                }
+                            }
+                        }
                     }
                 }
                 let sizes = femcore::meshing::geomdrive3::Sizes3 { region_h, skip };
@@ -574,7 +656,8 @@ impl FemcoreMesher {
         // the stage a job reports while it meshes (its log gets the mesher's laps below it)
         let _stage = femcore::progress::stage(format!("meshing the geometry (element size {} m)", s.h));
         let (mesh, labels, eval, _adapt, report, _warnings) =
-            mesh_request_native(geometry, &req).map_err(mesh_error)?;
+            femcore::meshing::request::mesh_request_native_active(geometry, &req, s.active_domains.as_deref())
+                .map_err(mesh_error)?;
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
             let ls = resolve_sweep_layers(layers, &labels)?;
@@ -597,8 +680,17 @@ impl MeshedModel {
         if let Some(s) = self.solver.get() {
             let _ = solver.set(s.clone());
         }
+        let mixed = std::sync::OnceLock::new();
+        if let Some(mx) = self.mixed.get() {
+            let _ = mixed.set(mx.clone());
+        }
+        let canonical_blake3 = std::sync::OnceLock::new();
+        if let Some(h) = self.canonical_blake3.get() {
+            let _ = canonical_blake3.set(h.clone());
+        }
         MeshedModel {
             mesh: self.mesh.clone(),
+            prepared: self.prepared.clone(),
             eval: self.eval.clone(),
             labels: self.labels.clone(),
             sweep_axis: self.sweep_axis,
@@ -607,6 +699,8 @@ impl MeshedModel {
             report: self.report.clone(),
             amr_adapted: self.amr_adapted,
             solver,
+            mixed,
+            canonical_blake3,
         }
     }
 
@@ -741,8 +835,11 @@ impl MeshedModel {
                 }
             }
         }
+        let mesh = Arc::new(mesh);
+        let prepared = Arc::new(nyx_physics::PreparedMesh::new(mesh.clone()));
         Ok(MeshedModel {
-            mesh: Arc::new(mesh),
+            mesh,
+            prepared,
             eval: self.eval,
             labels: self.labels,
             sweep_axis: self.sweep_axis,
@@ -751,6 +848,8 @@ impl MeshedModel {
             report: None,
             amr_adapted: self.amr_adapted,
             solver: std::sync::OnceLock::new(),
+            mixed: std::sync::OnceLock::new(),
+            canonical_blake3: std::sync::OnceLock::new(),
         })
     }
 
@@ -798,4 +897,28 @@ impl MeshedModel {
     pub fn boundary_names(&self) -> Vec<(i32, String)> {
         self.labels.boundaries.iter().map(|b| (b.id, b.name.clone())).collect()
     }
+}
+
+/// Resolves the snapshot's primary mixed discretisation and any per-physics own discretisations.
+pub(crate) fn snapshot_mixed_mesh(
+    model: &Arc<MeshedModel>,
+    results: &[(String, &nyx_physics::SolveResult)],
+    own_models: &std::collections::BTreeMap<String, Arc<MeshedModel>>,
+) -> (
+    Arc<femcore::mesh::MixedDiscretisation>,
+    std::collections::BTreeMap<String, Arc<femcore::mesh::MixedDiscretisation>>,
+) {
+    let mut own_mixed = std::collections::BTreeMap::new();
+    let mut primary = model.mixed_mesh();
+    for (code, res) in results {
+        if let Some(om) = own_models.get(code) {
+            own_mixed.insert(code.clone(), om.result_mixed_mesh(res));
+        } else {
+            let rm = model.result_mixed_mesh(res);
+            if !Arc::ptr_eq(&rm, &primary) {
+                primary = rm;
+            }
+        }
+    }
+    (primary, own_mixed)
 }

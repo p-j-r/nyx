@@ -49,7 +49,13 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { seconds: 30.0, memory_bytes: 256 << 20, depth: 100, calls: 20_000, output_bytes: 1 << 20 }
+        Limits {
+            seconds: 30.0,
+            memory_bytes: 256 << 20,
+            depth: 100,
+            calls: 20_000,
+            output_bytes: 1 << 20,
+        }
     }
 }
 
@@ -64,7 +70,10 @@ pub struct Options {
 
 impl Options {
     pub fn new(root: impl Into<PathBuf>) -> Options {
-        Options { root: root.into(), worker: None }
+        Options {
+            root: root.into(),
+            worker: None,
+        }
     }
 }
 
@@ -99,7 +108,9 @@ pub fn find_worker() -> Option<PathBuf> {
             }
         }
     }
-    dirs.into_iter().map(|d| d.join(&name)).find(|p| p.is_file())
+    dirs.into_iter()
+        .map(|d| d.join(&name))
+        .find(|p| p.is_file())
 }
 
 /// The folder the MCP server keeps its workspace in by default: `Documents/nyx_runs/mcp` of the person, else `$XDG_RUNTIME_DIR/nyx_runs/mcp`,
@@ -113,7 +124,10 @@ pub fn mcp_dir() -> PathBuf {
     if let Some(h) = home {
         return h.join("Documents").join("nyx_runs").join("mcp");
     }
-    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map(PathBuf::from) {
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
         #[cfg(unix)]
         let safe_rt = {
             use std::os::unix::fs::MetadataExt;
@@ -151,13 +165,20 @@ pub fn mcp_dir() -> PathBuf {
                 let _ = std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o700));
                 Some(primary)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::symlink_metadata(&primary) {
-                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid => {
-                    let _ = std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o700));
-                    Some(primary)
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match std::fs::symlink_metadata(&primary) {
+                    Ok(meta)
+                        if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid =>
+                    {
+                        let _ = std::fs::set_permissions(
+                            &primary,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                        Some(primary)
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             Err(_) => None,
         };
         if let Some(base) = trusted_base {
@@ -177,7 +198,12 @@ pub fn mcp_dir() -> PathBuf {
     {
         let user = std::env::var("USERNAME")
             .ok()
-            .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(32).collect::<String>())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(32)
+                    .collect::<String>()
+            })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("p{}", std::process::id()));
         let base = std::env::temp_dir().join(format!("nyx-u{user}-runs"));

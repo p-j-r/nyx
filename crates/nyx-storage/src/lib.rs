@@ -17,10 +17,11 @@ pub use reader::{
 pub use sweep::{atomic_rename, atomic_write_bytes, SkippedSweepPoint, SweepCheckpoint, SweepPoint};
 pub use writer::{
     append_solved_mode_in_place, init_nyx_packed_streaming, write_nyx_packed, write_nyx_v3, write_results_v4,
+    write_results_v4_view,
 };
 pub use xdmf::{
-    generate_direct_xdmf, generate_results_xdmf, viz_link_name, write_direct_xdmf, write_results_xdmf,
-    XdmfFieldRef, XdmfPhysicsGrid, XdmfSolutionGrid, XdmfTarget,
+    generate_direct_xdmf, generate_results_xdmf, generate_results_xdmf_mixed, viz_link_name, write_direct_xdmf,
+    write_results_xdmf, write_results_xdmf_mixed, XdmfFieldRef, XdmfPhysicsGrid, XdmfSolutionGrid, XdmfTarget,
 };
 
 /// Dataset storage layout for FEM cell and nodal fields.
@@ -104,6 +105,30 @@ impl ReadBudgetConfig {
     }
 }
 
+/// XDMF topology code for a linear 3-node triangle.
+pub const CELL_TYPE_TRI: u8 = 4;
+/// XDMF topology code for a linear 4-node quadrilateral.
+pub const CELL_TYPE_QUAD: u8 = 5;
+/// XDMF topology code for a linear 4-node tetrahedron.
+pub const CELL_TYPE_TET: u8 = 6;
+/// XDMF topology code for a linear 6-node triangular prism (wedge).
+pub const CELL_TYPE_PRISM: u8 = 8;
+/// XDMF topology code for a linear 8-node hexahedron.
+pub const CELL_TYPE_HEX: u8 = 9;
+
+/// Returns the number of corner vertices for an XDMF cell topology code, or `None` if unknown.
+#[inline]
+pub fn cell_type_n_verts(code: u8) -> Option<usize> {
+    match code {
+        CELL_TYPE_TRI => Some(3),
+        CELL_TYPE_QUAD => Some(4),
+        CELL_TYPE_TET => Some(4),
+        CELL_TYPE_PRISM => Some(6),
+        CELL_TYPE_HEX => Some(8),
+        _ => None,
+    }
+}
+
 /// Complete mesh topology, connectivity, coordinates, and optional curved-edge geometry.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshData {
@@ -125,6 +150,39 @@ pub struct MeshData {
     pub edge_node_points: Vec<[f64; 3]>,
     #[serde(default)]
     pub qp_edge_pairs: Vec<[u32; 2]>,
+    /// XDMF cell type codes (`CELL_TYPE_*`), non-empty only for native mixed-cell meshes.
+    #[serde(default)]
+    pub cell_types: Vec<u8>,
+    /// CSR offsets (`len = n_cells + 1`) into `cells` when [`Self::is_mixed`] is true.
+    #[serde(default)]
+    pub cell_offsets: Vec<u32>,
+    /// CSR offsets (`len = n_facets + 1`) into `facets` when [`Self::is_mixed`] is true.
+    #[serde(default)]
+    pub facet_offsets: Vec<u32>,
+    /// Curved quad-face center node keys (`canonical_quad_face`) for native mixed meshes.
+    #[serde(default)]
+    pub quad_face_node_keys: Vec<[u32; 4]>,
+    /// Curved quad-face center coordinates paired 1:1 with `quad_face_node_keys`.
+    #[serde(default)]
+    pub quad_face_node_points: Vec<[f64; 3]>,
+}
+
+impl MeshData {
+    /// True when the mesh stores variable-shape native mixed cells (`cell_types` populated).
+    #[inline]
+    pub fn is_mixed(&self) -> bool {
+        !self.cell_types.is_empty()
+    }
+
+    /// Number of cells in either pure-simplex or native mixed representation.
+    #[inline]
+    pub fn n_cells(&self) -> usize {
+        if self.is_mixed() {
+            self.cell_types.len()
+        } else {
+            self.cells_shape[0]
+        }
+    }
 }
 
 /// Name usable as an HDF5 link: `/` is the path separator; empty or `"."` is prefixed with `_`.
@@ -247,7 +305,266 @@ pub struct PhysicsResultRecord {
     pub dof_cells: Vec<u32>,
     /// Number of local DOFs per cell for `dof_cells`.
     pub cell_nloc: usize,
+    /// Optional per-physics mesh stored under `/results/<physics>/mesh` (`mesh_by_physics`, ADR 135 / SEC-08).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<MeshData>,
+    /// Optional serialized [`nyx_physics::SolveExtensions`] payload stored at `/results/<physics>/extensions_json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions_json: Option<Vec<u8>>,
     pub solutions: Vec<SolutionRecord>,
+}
+
+/// Borrowed scalar view used by [`write_results_v4_view`] for zero-copy HDF5 serialization.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScalarView<'a> {
+    Num(f64),
+    Text(&'a str),
+}
+
+/// Borrowed mesh view used by [`write_results_v4_view`] without cloning point/cell buffers.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshView<'a> {
+    pub cell_topology: &'a str,
+    pub element_family: &'a str,
+    pub element_degree: i64,
+    pub space_dimension: i64,
+    pub cell_labels: &'a [i32],
+    pub cells_shape: [usize; 2],
+    pub cells: &'a [u32],
+    pub facet_labels: &'a [i32],
+    pub facets_shape: [usize; 2],
+    pub facets: &'a [u32],
+    pub points_shape: [usize; 2],
+    pub points: &'a [f64],
+    pub edge_node_pairs: &'a [[u32; 2]],
+    pub edge_node_points: &'a [[f64; 3]],
+    pub qp_edge_pairs: &'a [[u32; 2]],
+    pub cell_types: &'a [u8],
+    pub cell_offsets: &'a [u32],
+    pub facet_offsets: &'a [u32],
+    pub quad_face_node_keys: &'a [[u32; 4]],
+    pub quad_face_node_points: &'a [[f64; 3]],
+}
+
+impl MeshView<'_> {
+    /// True when the borrowed mesh carries native mixed cell types/offsets.
+    #[inline]
+    pub fn is_mixed(&self) -> bool {
+        !self.cell_types.is_empty()
+    }
+}
+
+/// Borrowed provenance metadata view used by [`write_results_v4_view`].
+#[derive(Clone, Copy, Debug)]
+pub struct ProvenanceView<'a> {
+    pub writer: &'a str,
+    pub processes: i64,
+    pub nyx_version: &'a str,
+    pub git_commit: &'a str,
+    pub rustc_version: &'a str,
+    pub nyx_threads: i64,
+    pub nyx_factor_threads: i64,
+    pub validated_json: &'a [u8],
+    pub materials_json: &'a [u8],
+}
+
+/// Borrowed nodal field view used by [`write_results_v4_view`].
+#[derive(Clone, Copy, Debug)]
+pub struct FieldView<'a> {
+    pub name: &'a str,
+    pub unit: &'a str,
+    pub components: &'a [String],
+    pub values: &'a [f64],
+    pub sample_order: Option<u8>,
+}
+
+/// Borrowed cell-field component view used by [`write_results_v4_view`].
+#[derive(Clone, Copy, Debug)]
+pub struct CellFieldView<'a> {
+    pub name: &'a str,
+    pub unit: &'a str,
+    pub nloc: usize,
+    pub re: &'a [f64],
+    pub im: &'a [f64],
+    pub sample_order: Option<u8>,
+}
+
+/// Borrowed single-solution view used by [`write_results_v4_view`].
+#[derive(Clone, Debug)]
+pub struct SolutionView<'a> {
+    pub label: &'a str,
+    pub value: Option<f64>,
+    pub eigenvalue: Option<[f64; 2]>,
+    pub fields: Vec<FieldView<'a>>,
+    pub cell_fields: Vec<CellFieldView<'a>>,
+}
+
+/// Borrowed per-physics result view used by [`write_results_v4_view`].
+#[derive(Clone, Debug)]
+pub struct PhysicsResultView<'a> {
+    pub physics: &'a str,
+    pub study: &'a str,
+    pub order: u8,
+    pub dim: u8,
+    pub dofs: usize,
+    pub seconds: f64,
+    pub scalars: Vec<(&'a str, ScalarView<'a>)>,
+    pub log: &'a [String],
+    pub diagnostics_json: Option<&'a [u8]>,
+    pub error_budget_json: Option<&'a [u8]>,
+    pub mode_scalars_json: Option<&'a [u8]>,
+    pub extensions_json: Option<&'a [u8]>,
+    pub field_sample_order: Option<u8>,
+    pub dof_points: &'a [f64],
+    pub dof_cells: &'a [u32],
+    pub cell_nloc: usize,
+    pub mesh: Option<MeshView<'a>>,
+    pub solutions: Vec<SolutionView<'a>>,
+}
+
+/// Borrowed `nyx-results` v4 payload written by [`write_results_v4_view`].
+#[derive(Clone, Debug)]
+pub struct ResultsFileView<'a> {
+    pub project_json: &'a str,
+    pub mesh: MeshView<'a>,
+    pub mesh_dim: usize,
+    pub mesh_points_count: usize,
+    pub mesh_cells_count: usize,
+    pub fields_saved: bool,
+    pub provenance: ProvenanceView<'a>,
+    pub results: Vec<(&'a str, PhysicsResultView<'a>)>,
+}
+
+impl MeshData {
+    pub fn as_view(&self) -> MeshView<'_> {
+        MeshView {
+            cell_topology: &self.cell_topology,
+            element_family: &self.element_family,
+            element_degree: self.element_degree,
+            space_dimension: self.space_dimension,
+            cell_labels: &self.cell_labels,
+            cells_shape: self.cells_shape,
+            cells: &self.cells,
+            facet_labels: &self.facet_labels,
+            facets_shape: self.facets_shape,
+            facets: &self.facets,
+            points_shape: self.points_shape,
+            points: &self.points,
+            edge_node_pairs: &self.edge_node_pairs,
+            edge_node_points: &self.edge_node_points,
+            qp_edge_pairs: &self.qp_edge_pairs,
+            cell_types: &self.cell_types,
+            cell_offsets: &self.cell_offsets,
+            facet_offsets: &self.facet_offsets,
+            quad_face_node_keys: &self.quad_face_node_keys,
+            quad_face_node_points: &self.quad_face_node_points,
+        }
+    }
+}
+
+impl ProvenanceRecord {
+    pub fn as_view(&self) -> ProvenanceView<'_> {
+        ProvenanceView {
+            writer: &self.writer,
+            processes: self.processes,
+            nyx_version: &self.nyx_version,
+            git_commit: &self.git_commit,
+            rustc_version: &self.rustc_version,
+            nyx_threads: self.nyx_threads,
+            nyx_factor_threads: self.nyx_factor_threads,
+            validated_json: &self.validated_json,
+            materials_json: &self.materials_json,
+        }
+    }
+}
+
+impl FieldRecord {
+    pub fn as_view(&self) -> FieldView<'_> {
+        FieldView {
+            name: &self.name,
+            unit: &self.unit,
+            components: &self.components,
+            values: &self.values,
+            sample_order: self.sample_order,
+        }
+    }
+}
+
+impl CellFieldRecord {
+    pub fn as_view(&self) -> CellFieldView<'_> {
+        CellFieldView {
+            name: &self.name,
+            unit: &self.unit,
+            nloc: self.nloc,
+            re: &self.re,
+            im: &self.im,
+            sample_order: self.sample_order,
+        }
+    }
+}
+
+impl SolutionRecord {
+    pub fn as_view(&self) -> SolutionView<'_> {
+        SolutionView {
+            label: &self.label,
+            value: self.value,
+            eigenvalue: self.eigenvalue,
+            fields: self.fields.iter().map(FieldRecord::as_view).collect(),
+            cell_fields: self.cell_fields.iter().map(CellFieldRecord::as_view).collect(),
+        }
+    }
+}
+
+impl PhysicsResultRecord {
+    pub fn as_view(&self) -> PhysicsResultView<'_> {
+        PhysicsResultView {
+            physics: &self.physics,
+            study: &self.study,
+            order: self.order,
+            dim: self.dim,
+            dofs: self.dofs,
+            seconds: self.seconds,
+            scalars: self
+                .scalars
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_str(),
+                        match v {
+                            ScalarRecord::Num(x) => ScalarView::Num(*x),
+                            ScalarRecord::Text(t) => ScalarView::Text(t.as_str()),
+                        },
+                    )
+                })
+                .collect(),
+            log: &self.log,
+            diagnostics_json: self.diagnostics_json.as_deref(),
+            error_budget_json: self.error_budget_json.as_deref(),
+            mode_scalars_json: self.mode_scalars_json.as_deref(),
+            extensions_json: self.extensions_json.as_deref(),
+            field_sample_order: self.field_sample_order,
+            dof_points: &self.dof_points,
+            dof_cells: &self.dof_cells,
+            cell_nloc: self.cell_nloc,
+            mesh: self.mesh.as_ref().map(MeshData::as_view),
+            solutions: self.solutions.iter().map(SolutionRecord::as_view).collect(),
+        }
+    }
+}
+
+impl ResultsFileRecord {
+    pub fn as_view(&self) -> ResultsFileView<'_> {
+        ResultsFileView {
+            project_json: &self.project_json,
+            mesh: self.mesh.as_view(),
+            mesh_dim: self.mesh_dim,
+            mesh_points_count: self.mesh_points_count,
+            mesh_cells_count: self.mesh_cells_count,
+            fields_saved: self.fields_saved,
+            provenance: self.provenance.as_view(),
+            results: self.results.iter().map(|(c, r)| (c.as_str(), r.as_view())).collect(),
+        }
+    }
 }
 
 /// Complete `nyx-results` v4 file payload transferred across crate boundaries without solver/mesh types.

@@ -24,8 +24,8 @@ pub mod ads;
 pub mod amg;
 pub mod amg_elastic;
 pub mod ams;
-pub mod basis;
 pub mod arnoldi_real;
+pub mod basis;
 pub mod blr;
 #[cfg(feature = "extra-solvers")]
 pub mod bsr;
@@ -34,15 +34,18 @@ pub mod chebfsi;
 pub mod contour;
 pub mod csr;
 pub mod dense;
+#[cfg(feature = "gpu-linalg")]
 pub mod device;
 pub mod direct;
 pub mod driver;
 pub mod eps;
 pub mod equilibrate;
-pub mod prom;
 pub mod expm;
 pub mod faer_glue;
 pub mod gpu;
+pub mod gpu_ctx;
+#[cfg(feature = "gpu-linalg")]
+pub mod gpu_linalg;
 pub mod hmat2d;
 pub mod ilu;
 pub mod jd;
@@ -62,6 +65,7 @@ pub mod ordering;
 pub mod par;
 pub mod pc;
 pub mod problem;
+pub mod prom;
 pub mod rng;
 pub mod scalar;
 #[cfg(feature = "extra-solvers")]
@@ -71,11 +75,12 @@ pub mod snes;
 pub mod ts;
 pub mod vecops;
 
-pub use amg::{Amg, AmgF32, AmgOptions, AmgStats, SmootherKind};
+pub use amg::{Amg, AmgF32, AmgOptions, AmgStats, SmootherKind, CHEBYSHEV_AUTO_THRESHOLD};
 pub use ams::{
-    Ams, AmsF32, AmsFgmresOptions, AmsFgmresSolver, AmsFgmresStats, AmsOptions, AmsP2, AmsP2Options, AmsP2Topology,
-    assemble_shifted_curl_curl, solve_ams_fgmres_many, solve_ams_p2_fgmres_many,
+    assemble_shifted_curl_curl, solve_ams_fgmres_many, solve_ams_p2_fgmres_many, Ams, AmsF32,
+    AmsFgmresOptions, AmsFgmresSolver, AmsFgmresStats, AmsOptions, AmsP2, AmsP2Options,
+    AmsP2Topology,
 };
 pub use csr::Csr;
 pub use linop::{FnOperator, Identity, LinearOperator, Preconditioner};
-pub use scalar::{C64, Scalar};
+pub use scalar::{Scalar, C64};

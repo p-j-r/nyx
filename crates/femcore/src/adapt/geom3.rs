@@ -49,7 +49,11 @@ impl FacetGeometry {
         let mut fs: Vec<(&Face, &u32)> = w.patch_of.iter().collect();
         fs.sort_unstable();
         for (f, &p) in fs {
-            tris[p as usize].push([w.pts[f[0] as usize], w.pts[f[1] as usize], w.pts[f[2] as usize]]);
+            tris[p as usize].push([
+                w.pts[f[0] as usize],
+                w.pts[f[1] as usize],
+                w.pts[f[2] as usize],
+            ]);
         }
         let mut segs = vec![Vec::new(); w.curves.len()];
         let mut es: Vec<_> = w.curve_of.iter().collect();
@@ -69,7 +73,11 @@ impl FacetGeometry {
     }
 
     /// Use `f` to project every patch of boundary label `label`.
-    pub fn with_projector(mut self, label: i32, f: impl Fn([f64; 3]) -> [f64; 3] + Send + Sync + 'static) -> Self {
+    pub fn with_projector(
+        mut self,
+        label: i32,
+        f: impl Fn([f64; 3]) -> [f64; 3] + Send + Sync + 'static,
+    ) -> Self {
         let f: Projector = Arc::new(f);
         for p in 0..self.sigs.len() {
             if self.sigs[p] == Sig::Bnd(label) || self.face_ids[p] == Some(label) {
@@ -83,7 +91,9 @@ impl FacetGeometry {
     pub fn with_geometry(mut self, label: i32, geom: impl Geometry3 + Send + 'static) -> Self {
         let g: AnalyticOracle = Arc::new(geom);
         for p in 0..self.sigs.len() {
-            if matches!(self.sigs[p], Sig::Bnd(l) | Sig::Sheet(l) if l == label) || self.face_ids[p] == Some(label) {
+            if matches!(self.sigs[p], Sig::Bnd(l) | Sig::Sheet(l) if l == label)
+                || self.face_ids[p] == Some(label)
+            {
                 self.analytic[p] = Some(g.clone());
             }
         }
@@ -116,7 +126,8 @@ impl Geometry3 for FacetGeometry {
             let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let l2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
             let t = if l2 > 1e-300 {
-                (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1] + (p[2] - a[2]) * d[2]) / l2).clamp(0.0, 1.0)
+                (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1] + (p[2] - a[2]) * d[2]) / l2)
+                    .clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -134,11 +145,17 @@ impl Geometry3 for FacetGeometry {
     }
 
     fn surface_curvature(&self, surf: usize, p: [f64; 3]) -> Option<f64> {
-        self.analytic.get(surf)?.as_ref()?.surface_curvature(surf, p)
+        self.analytic
+            .get(surf)?
+            .as_ref()?
+            .surface_curvature(surf, p)
     }
 
     fn max_chord_distance(&self, surf: usize, a: [f64; 3], b: [f64; 3]) -> Option<f64> {
-        self.analytic.get(surf)?.as_ref()?.max_chord_distance(surf, a, b)
+        self.analytic
+            .get(surf)?
+            .as_ref()?
+            .max_chord_distance(surf, a, b)
     }
 }
 
@@ -185,11 +202,19 @@ pub fn closest_on_triangle(p: [f64; 3], t: &[[f64; 3]; 3]) -> [f64; 3] {
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return [b[0] + w * (c[0] - b[0]), b[1] + w * (c[1] - b[1]), b[2] + w * (c[2] - b[2])];
+        return [
+            b[0] + w * (c[0] - b[0]),
+            b[1] + w * (c[1] - b[1]),
+            b[2] + w * (c[2] - b[2]),
+        ];
     }
     let denom = 1.0 / (va + vb + vc);
     let (v, w) = (vb * denom, vc * denom);
-    [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w]
+    [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ]
 }
 
 /// Analytic [`Geometry3`] oracle for a sphere of given `centre` and `radius` (`F1.2`).
@@ -257,7 +282,11 @@ impl Geometry3 for SphereProjector {
         let ra = dot(da, da).sqrt();
         let rb = dot(db, db).sqrt();
         let l2 = dot(ab, ab);
-        let t_star = if l2 > 1e-300 { (-dot(da, ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let t_star = if l2 > 1e-300 {
+            (-dot(da, ab) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let eval_dev = |t: f64| -> f64 {
             let qt = [da[0] + t * ab[0], da[1] + t * ab[1], da[2] + t * ab[2]];
             let rq = dot(qt, qt).sqrt();
@@ -266,7 +295,8 @@ impl Geometry3 for SphereProjector {
                 0.0
             } else {
                 // Exact cancellation-free radial residual |(1-t)(ra^2 - r^2) + t(rb^2 - r^2) - t(1-t)|b-a|^2| / (|q-c| + r)
-                let num = (1.0 - t) * (ra - r) * (ra + r) + t * (rb - r) * (rb + r) - t * (1.0 - t) * l2;
+                let num =
+                    (1.0 - t) * (ra - r) * (ra + r) + t * (rb - r) * (rb + r) - t * (1.0 - t) * l2;
                 num.abs() / denom
             }
         };
@@ -300,7 +330,11 @@ where
     #[inline]
     fn scale_at(&self, p: [f64; 3], f0: f64) -> f64 {
         let pmax = p[0].abs().max(p[1].abs()).max(p[2].abs()).max(f0.abs());
-        if pmax > 0.0 { pmax } else { 1.0 }
+        if pmax > 0.0 {
+            pmax
+        } else {
+            1.0
+        }
     }
 
     fn grad_at(&self, p: [f64; 3], h: f64) -> [f64; 3] {
@@ -324,7 +358,11 @@ where
             if f0.abs() < 1e-14 * scale || g2 <= 1e-300 {
                 break;
             }
-            p = [p[0] - f0 * g[0] / g2, p[1] - f0 * g[1] / g2, p[2] - f0 * g[2] / g2];
+            p = [
+                p[0] - f0 * g[0] / g2,
+                p[1] - f0 * g[1] / g2,
+                p[2] - f0 * g[2] / g2,
+            ];
         }
         p
     }
@@ -365,9 +403,17 @@ where
         }
         let n = [g[0] / gn, g[1] / gn, g[2] / gn];
         // Build an orthonormal basis (t1, t2) of the tangent plane n^\perp.
-        let ref_axis = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let ref_axis = if n[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
         let proj = dot(ref_axis, n);
-        let raw_t1 = [ref_axis[0] - proj * n[0], ref_axis[1] - proj * n[1], ref_axis[2] - proj * n[2]];
+        let raw_t1 = [
+            ref_axis[0] - proj * n[0],
+            ref_axis[1] - proj * n[1],
+            ref_axis[2] - proj * n[2],
+        ];
         let t1_n = dot(raw_t1, raw_t1).sqrt();
         let t1 = [raw_t1[0] / t1_n, raw_t1[1] / t1_n, raw_t1[2] / t1_n];
         let t2 = [
@@ -393,7 +439,8 @@ where
                 mp[j] += h2;
                 mm[i] -= h2;
                 mm[j] -= h2;
-                let v = ((self.sdf)(&pp) - (self.sdf)(&pm) - (self.sdf)(&mp) + (self.sdf)(&mm)) / (4.0 * h2 * h2);
+                let v = ((self.sdf)(&pp) - (self.sdf)(&pm) - (self.sdf)(&mp) + (self.sdf)(&mm))
+                    / (4.0 * h2 * h2);
                 hess[i][j] = v;
                 hess[j][i] = v;
             }
@@ -417,7 +464,11 @@ where
     fn max_chord_distance(&self, _surf: usize, a: [f64; 3], b: [f64; 3]) -> Option<f64> {
         let mut best = 0.0_f64;
         for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let q = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])];
+            let q = [
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]),
+            ];
             let proj = self.project_point(q);
             best = best.max(d2(q, proj).sqrt());
         }
@@ -426,13 +477,18 @@ where
 }
 
 /// Projector onto the sphere of the given centre and radius.
-pub fn sphere_projector(centre: [f64; 3], radius: f64) -> impl Fn([f64; 3]) -> [f64; 3] + Send + Sync + 'static {
+pub fn sphere_projector(
+    centre: [f64; 3],
+    radius: f64,
+) -> impl Fn([f64; 3]) -> [f64; 3] + Send + Sync + 'static {
     let sp = SphereProjector::new(centre, radius);
     move |p| sp.project_point(p)
 }
 
 /// Projector onto the zero set of a smooth signed-distance-like function (Newton steps along the numerical gradient).
-pub fn sdf_projector3(sdf: impl Fn(&[f64; 3]) -> f64 + Send + Sync + 'static) -> impl Fn([f64; 3]) -> [f64; 3] + Send + Sync + 'static {
+pub fn sdf_projector3(
+    sdf: impl Fn(&[f64; 3]) -> f64 + Send + Sync + 'static,
+) -> impl Fn([f64; 3]) -> [f64; 3] + Send + Sync + 'static {
     let proj = SdfProjector::new(sdf);
     move |p| proj.project_point(p)
 }
@@ -462,14 +518,28 @@ mod tests {
         let g = FacetGeometry::from_work(&w);
         assert!(g.surface_normal(0, [0.0, 0.5, 0.5]).is_none());
         assert!(g.surface_curvature(0, [0.0, 0.5, 0.5]).is_none());
-        assert!(g.max_chord_distance(0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).is_none());
+        assert!(g
+            .max_chord_distance(0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .is_none());
         // a face vertex and a crease vertex of the box
-        let fv = (0..w.pts.len()).find(|&v| matches!(w.vclass[v], VClass3::Surface(_)) && w.pts[v][0] == 0.0).unwrap();
-        let VClass3::Surface(p) = w.vclass[fv] else { unreachable!() };
+        let fv = (0..w.pts.len())
+            .find(|&v| matches!(w.vclass[v], VClass3::Surface(_)) && w.pts[v][0] == 0.0)
+            .unwrap();
+        let VClass3::Surface(p) = w.vclass[fv] else {
+            unreachable!()
+        };
         let q = g.project_surface([-0.4, w.pts[fv][1], w.pts[fv][2]], p);
         assert!(q[0].abs() < 1e-15);
-        let cv = (0..w.pts.len()).find(|&v| matches!(w.vclass[v], VClass3::Crease(_)) && w.pts[v][0] == 0.0 && w.pts[v][1] == 0.0).unwrap();
-        let VClass3::Crease(c) = w.vclass[cv] else { unreachable!() };
+        let cv = (0..w.pts.len())
+            .find(|&v| {
+                matches!(w.vclass[v], VClass3::Crease(_))
+                    && w.pts[v][0] == 0.0
+                    && w.pts[v][1] == 0.0
+            })
+            .unwrap();
+        let VClass3::Crease(c) = w.vclass[cv] else {
+            unreachable!()
+        };
         let q = g.project_crease([0.3, 0.2, w.pts[cv][2]], c);
         assert!(q[0].abs() < 1e-15 && q[1].abs() < 1e-15);
     }
@@ -477,7 +547,9 @@ mod tests {
     #[test]
     fn sphere_and_sdf_projectors_agree() {
         let s = sphere_projector([0.5, 0.0, -1.0], 2.0);
-        let f = sdf_projector3(|p| ((p[0] - 0.5).powi(2) + p[1].powi(2) + (p[2] + 1.0).powi(2)).sqrt() - 2.0);
+        let f = sdf_projector3(|p| {
+            ((p[0] - 0.5).powi(2) + p[1].powi(2) + (p[2] + 1.0).powi(2)).sqrt() - 2.0
+        });
         for p in [[1.0, 1.0, 1.0], [-3.0, 0.2, 0.0], [0.5, 3.1, -2.0]] {
             let (a, b) = (s(p), f(p));
             assert!(d2(a, b) < 1e-16);
@@ -528,7 +600,11 @@ mod tests {
         let m = box_tet([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], [2, 2, 2]);
         let w = Work3::from_mesh(&m, &UniformSize(0.5), &TopoOptions3::default()).unwrap();
         let label = m.facet_label[0];
-        let pid = w.patches.iter().position(|p| p.sig == Sig::Bnd(label)).unwrap();
+        let pid = w
+            .patches
+            .iter()
+            .position(|p| p.sig == Sig::Bnd(label))
+            .unwrap();
         let fg = FacetGeometry::from_work(&w).with_geometry(label, sp);
         assert!((fg.surface_curvature(pid, pa).unwrap() - 1.0 / r).abs() < 1e-15);
     }

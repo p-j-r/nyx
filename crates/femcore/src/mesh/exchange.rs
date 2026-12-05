@@ -1,7 +1,7 @@
 //! The mesh a physics is given (`Physics::solve`): the one native cell mesh (`cells::CellMesh`) in 2D or in 3D, as plain data. It replaces
 //! `SimplexMesh` as the exchange type of the physics interface (ADR 32 phase 4 deliverable, ADR 41). Each solve turns it into the numbering of
-//! unknowns it assembles on with `Mesh::discretise` (edges, P2 dofs; non-simplex cells are cut into simplices without new vertices, as
-//! `SimplexMesh::from_cells_split` always did, so the numbers of every solution are unchanged).
+//! unknowns it assembles on: [`Mesh::discretise`] builds a strict pure-simplex [`SimplexMesh`] view (`Tri` in 2D, `Tet` in 3D) and refuses
+//! non-simplex cells (`Quad`, `Prism`, `Hex`) or `Quad4` facets, whereas [`Mesh::discretise_mixed`] builds [`MixedDiscretisation`] natively for all shapes.
 
 use crate::mesh::cells::{CellMesh, CellType};
 use crate::mesh::mixed::MixedDiscretisation;
@@ -55,8 +55,23 @@ impl Mesh {
 
     /// A simplex mesh from flat arrays (as `SimplexMesh::new`: coordinates `dim` per vertex, `dim + 1` vertices per cell, `dim` per facet, one
     /// number per cell and per facet). For small meshes written out in tests; panics when `dim` is not 2 or 3.
-    pub fn new(dim: usize, points: Vec<f64>, cells: Vec<u32>, cell_labels: Vec<i32>, facets: Vec<u32>, facet_labels: Vec<i32>) -> Mesh {
-        Mesh::from_solver_mesh(&SimplexMesh::new(dim, points, cells, cell_labels, facets, facet_labels)).expect("dimension 2 or 3")
+    pub fn new(
+        dim: usize,
+        points: Vec<f64>,
+        cells: Vec<u32>,
+        cell_labels: Vec<i32>,
+        facets: Vec<u32>,
+        facet_labels: Vec<i32>,
+    ) -> Mesh {
+        Mesh::from_solver_mesh(&SimplexMesh::new(
+            dim,
+            points,
+            cells,
+            cell_labels,
+            facets,
+            facet_labels,
+        ))
+        .expect("dimension 2 or 3")
     }
 
     /// 2 or 3.
@@ -84,7 +99,10 @@ impl Mesh {
     /// The first vertex and axis whose coordinate is NaN or infinite.
     pub fn first_non_finite(&self) -> Option<(usize, usize)> {
         fn find<const D: usize>(m: &CellMesh<D>) -> Option<(usize, usize)> {
-            m.points.iter().enumerate().find_map(|(i, p)| p.iter().position(|v| !v.is_finite()).map(|k| (i, k)))
+            m.points
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| p.iter().position(|v| !v.is_finite()).map(|k| (i, k)))
         }
         match self {
             Mesh::D2(m) => find(m),
@@ -100,7 +118,7 @@ impl Mesh {
         }
     }
 
-    /// The numbering of unknowns a kernel assembles on. Cells that are not simplices are cut (`SimplexMesh::from_cells_split`).
+    /// The numbering of unknowns a pure-simplex kernel assembles on. Refuses non-simplex cells (`Quad`, `Prism`, `Hex`) and `Quad4` facets.
     pub fn discretise(&self) -> Result<SimplexMesh, String> {
         match self {
             Mesh::D2(m) => SimplexMesh::from_cells(m),
@@ -123,11 +141,46 @@ mod tests {
 
     #[test]
     fn a_solver_mesh_survives_the_round_trip_through_the_exchange_mesh() {
-        for m in [crate::testkit::rect(1.0, 0.5, 5, 3), crate::testkit::block(1.0, 0.5, 0.4, 3, 2, 2)] {
+        for m in [
+            crate::testkit::rect(1.0, 0.5, 5, 3),
+            crate::testkit::block(1.0, 0.5, 0.4, 3, 2, 2),
+        ] {
             let back = Mesh::from_solver_mesh(&m).unwrap().discretise().unwrap();
-            assert_eq!((back.dim, &back.points, &back.cells), (m.dim, &m.points, &m.cells));
-            assert_eq!((&back.cell_labels, &back.facets, &back.facet_labels), (&m.cell_labels, &m.facets, &m.facet_labels));
+            assert_eq!(
+                (back.dim, &back.points, &back.cells),
+                (m.dim, &m.points, &m.cells)
+            );
+            assert_eq!(
+                (&back.cell_labels, &back.facets, &back.facet_labels),
+                (&m.cell_labels, &m.facets, &m.facet_labels)
+            );
             assert_eq!(back.edges(), m.edges());
         }
+    }
+
+    #[test]
+    fn discretise_refuses_non_simplex_cells() {
+        let mut qm = CellMesh::<2>::new();
+        qm.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        qm.push_cell(CellType::Quad, &[0, 1, 2, 3], 1);
+        qm.push_facet(&[0, 1], 1);
+        let err = Mesh::D2(qm).discretise().unwrap_err();
+        assert!(err.contains("Quad"), "unexpected error: {err}");
+
+        let mut hm = CellMesh::<3>::new();
+        hm.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        hm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        hm.push_facet(&[0, 1, 2, 3], 1);
+        let err3 = Mesh::D3(hm).discretise().unwrap_err();
+        assert!(err3.contains("Hex"), "unexpected error: {err3}");
     }
 }

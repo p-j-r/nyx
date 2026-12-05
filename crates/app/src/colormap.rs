@@ -19,7 +19,14 @@ pub enum Colormap {
 }
 
 impl Colormap {
-    pub const ALL: [Colormap; 6] = [Colormap::Viridis, Colormap::Cividis, Colormap::Turbo, Colormap::Inferno, Colormap::Coolwarm, Colormap::Gray];
+    pub const ALL: [Colormap; 6] = [
+        Colormap::Viridis,
+        Colormap::Cividis,
+        Colormap::Turbo,
+        Colormap::Inferno,
+        Colormap::Coolwarm,
+        Colormap::Gray,
+    ];
 
     /// Turbo is a rainbow: its lightness goes up and down, so equal steps of the value do not look like equal steps. It says so in its name.
     pub fn name(self) -> &'static str {
@@ -36,7 +43,11 @@ impl Colormap {
     /// Colour at `t` in [0, 1]. (The Turbo polynomial coefficients are the published ones, with all their digits.)
     #[allow(clippy::excessive_precision)]
     pub fn sample(self, t: f32) -> Color32 {
-        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let rgb = match self {
             Colormap::Viridis => lerp_table(&VIRIDIS, t),
             Colormap::Inferno => lerp_table(&INFERNO, t),
@@ -44,9 +55,18 @@ impl Colormap {
             Colormap::Coolwarm => lerp_table(&COOLWARM, t),
             Colormap::Gray => [t, t, t],
             Colormap::Turbo => {
-                let r = 0.13572138 + t * (4.6153926 + t * (-42.66032258 + t * (132.13108234 + t * (-152.94239396 + t * 59.28637943))));
-                let g = 0.09140261 + t * (2.19418839 + t * (4.84296658 + t * (-14.18503333 + t * (4.27729857 + t * 2.82956604))));
-                let b = 0.1066733 + t * (12.64194608 + t * (-60.58204836 + t * (110.36276771 + t * (-89.90310912 + t * 27.34824973))));
+                let r = 0.13572138
+                    + t * (4.6153926
+                        + t * (-42.66032258
+                            + t * (132.13108234 + t * (-152.94239396 + t * 59.28637943))));
+                let g = 0.09140261
+                    + t * (2.19418839
+                        + t * (4.84296658
+                            + t * (-14.18503333 + t * (4.27729857 + t * 2.82956604))));
+                let b = 0.1066733
+                    + t * (12.64194608
+                        + t * (-60.58204836
+                            + t * (110.36276771 + t * (-89.90310912 + t * 27.34824973))));
                 [r, g, b]
             }
         };
@@ -63,7 +83,11 @@ fn lerp_table(table: &[[f32; 3]], t: f32) -> [f32; 3] {
     let i = (x.floor() as usize).min(table.len() - 2);
     let f = x - i as f32;
     let (a, b) = (table[i], table[i + 1]);
-    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
+    [
+        a[0] + (b[0] - a[0]) * f,
+        a[1] + (b[1] - a[1]) * f,
+        a[2] + (b[2] - a[2]) * f,
+    ]
 }
 
 // sampled colour values (0.318 is a green component, not 1/pi)
@@ -137,10 +161,16 @@ mod tests {
     fn cividis_gets_lighter_with_the_value_and_viridis_too() {
         for m in [Colormap::Cividis, Colormap::Viridis, Colormap::Gray] {
             let l: Vec<f32> = (0..=40).map(|i| luma(m.sample(i as f32 / 40.0))).collect();
-            assert!(l.windows(2).all(|w| w[1] >= w[0] - 0.5), "{}: lightness is not monotone", m.name());
+            assert!(
+                l.windows(2).all(|w| w[1] >= w[0] - 0.5),
+                "{}: lightness is not monotone",
+                m.name()
+            );
         }
         // the rainbow is not: its lightness goes up and down, and its name says so
-        let t: Vec<f32> = (0..=40).map(|i| luma(Colormap::Turbo.sample(i as f32 / 40.0))).collect();
+        let t: Vec<f32> = (0..=40)
+            .map(|i| luma(Colormap::Turbo.sample(i as f32 / 40.0)))
+            .collect();
         assert!(!t.windows(2).all(|w| w[1] >= w[0] - 0.5));
         assert!(Colormap::Turbo.name().contains("rainbow"));
     }
@@ -149,7 +179,10 @@ mod tests {
     fn the_categorical_palette_is_the_validated_eight() {
         for mode in [Mode::Dark, Mode::Light] {
             for i in 0..8 {
-                assert_eq!(palette(i, mode), crate::theme::rgb(tokens::regions(mode)[i]));
+                assert_eq!(
+                    palette(i, mode),
+                    crate::theme::rgb(tokens::regions(mode)[i])
+                );
             }
             assert_eq!(palette(8, mode), palette(0, mode));
         }

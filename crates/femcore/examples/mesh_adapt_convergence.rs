@@ -6,11 +6,11 @@
 //! Error norms are recomputed here by quadrature on the output mesh, independently of the adaptation code.
 //! Usage: `cargo run --release --example adapt_convergence -- [max_target_elements=128000]`
 
-use femcore::adapt::drive::{AdaptOptions, adapt2};
+use femcore::adapt::drive::{adapt2, AdaptOptions};
 use femcore::adapt::field::BackgroundMetric2;
 use femcore::adapt::metric::*;
-use femcore::mesh::fixtures::{Field, Gaussian, ObliqueLayer, box_tri, rect_tri};
 use femcore::adapt::work::SimplexMesh;
+use femcore::mesh::fixtures::{box_tri, rect_tri, Field, Gaussian, ObliqueLayer};
 use femcore::mesh::quality::{edge_stats, mesh_quality};
 use std::time::Instant;
 
@@ -41,9 +41,13 @@ fn errors(m: &SimplexMesh<2>, f: &dyn Fn(&[f64; 2]) -> f64) -> (f64, f64) {
         let p: Vec<[f64; 2]> = v.iter().map(|&i| m.points[i as usize]).collect();
         let area = m.measure(c);
         for (l, w) in &r {
-            let x =
-                [l[0] * p[0][0] + l[1] * p[1][0] + l[2] * p[2][0], l[0] * p[0][1] + l[1] * p[1][1] + l[2] * p[2][1]];
-            let li = l[0] * vals[v[0] as usize] + l[1] * vals[v[1] as usize] + l[2] * vals[v[2] as usize];
+            let x = [
+                l[0] * p[0][0] + l[1] * p[1][0] + l[2] * p[2][0],
+                l[0] * p[0][1] + l[1] * p[1][1] + l[2] * p[2][1],
+            ];
+            let li = l[0] * vals[v[0] as usize]
+                + l[1] * vals[v[1] as usize]
+                + l[2] * vals[v[2] as usize];
             let e = li - f(&x);
             l2 += w * area * e * e;
             mx = mx.max(e.abs());
@@ -64,10 +68,15 @@ fn run(name: &str, field: &dyn Field<2>, hmin: f64, bg_n: usize, max_target: f64
     let vol = bg.vertex_volumes();
     let edges = bg.edges();
     let f = |x: &[f64; 2]| field.value(x);
-    for target in [500.0, 2000.0, 8000.0, 32000.0, 128000.0].into_iter().filter(|&t| t <= max_target) {
-        for (variant, p, grade_g) in
-            [("p=inf", f64::INFINITY, None), ("p=2", 2.0, None), ("p=2 graded", 2.0, Some(0.4))]
-        {
+    for target in [500.0, 2000.0, 8000.0, 32000.0, 128000.0]
+        .into_iter()
+        .filter(|&t| t <= max_target)
+    {
+        for (variant, p, grade_g) in [
+            ("p=inf", f64::INFINITY, None),
+            ("p=2", 2.0, None),
+            ("p=2 graded", 2.0, Some(0.4)),
+        ] {
             let opt = LpOptions {
                 p,
                 target_complexity: complexity_for_elements(target, 2),
@@ -85,7 +94,10 @@ fn run(name: &str, field: &dyn Field<2>, hmin: f64, bg_n: usize, max_target: f64
             let t = Instant::now();
             // runaway guard: six times the element count the (graded) field itself asks for
             let expected = elements_for_complexity(complexity(&lp.metrics, &vol), 2);
-            let ao = AdaptOptions { max_cells: Some((6.0 * expected) as usize), ..Default::default() };
+            let ao = AdaptOptions {
+                max_cells: Some((6.0 * expected) as usize),
+                ..Default::default()
+            };
             let a = adapt2(&start, &field_m, &ao).unwrap();
             let secs = t.elapsed().as_secs_f64();
             assert!(
@@ -97,7 +109,11 @@ fn run(name: &str, field: &dyn Field<2>, hmin: f64, bg_n: usize, max_target: f64
             let uni = box_tri([[0.0, 1.0], [0.0, 1.0]], k, k);
             let (l2, mx) = errors(&a.mesh, &f);
             let (ul2, umx) = errors(&uni, &f);
-            eprintln!("  [{target} {variant}] {} iterations | {}", a.report.iters.len(), a.report.phases.summary());
+            eprintln!(
+                "  [{target} {variant}] {} iterations | {}",
+                a.report.iters.len(),
+                a.report.phases.summary()
+            );
             let q = mesh_quality(&a.mesh, Some(&a.metrics));
             let e = edge_stats(&a.mesh, Some(&a.metrics));
             println!(
@@ -120,25 +136,38 @@ fn run(name: &str, field: &dyn Field<2>, hmin: f64, bg_n: usize, max_target: f64
 }
 
 fn main() {
-    let max_target: f64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(128000.0);
+    let max_target: f64 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(128000.0);
     println!("# P1 interpolation error vs element count (adapted vs uniform with the same number of triangles)");
     run(
         "anisotropic Gaussian, widths (0.12, 0.03)",
-        &Gaussian::<2> { centre: [0.5, 0.5], width: [0.12, 0.03] },
+        &Gaussian::<2> {
+            centre: [0.5, 0.5],
+            width: [0.12, 0.03],
+        },
         1e-4,
         400,
         max_target,
     );
     run(
         "oblique layer tanh((x + 0.5 y - 0.8)/0.01)",
-        &ObliqueLayer::<2> { normal: [1.0, 0.5], offset: 0.8 / 1.25f64.sqrt(), delta: 0.01 / 1.25f64.sqrt() },
+        &ObliqueLayer::<2> {
+            normal: [1.0, 0.5],
+            offset: 0.8 / 1.25f64.sqrt(),
+            delta: 0.01 / 1.25f64.sqrt(),
+        },
         1e-4,
         400,
         max_target,
     );
     run(
         "thin Gaussian ridge, widths (0.3, 0.005)",
-        &Gaussian::<2> { centre: [0.5, 0.4], width: [0.3, 0.005] },
+        &Gaussian::<2> {
+            centre: [0.5, 0.4],
+            width: [0.3, 0.005],
+        },
         1e-4,
         400,
         max_target,

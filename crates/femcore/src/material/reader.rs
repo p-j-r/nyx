@@ -59,7 +59,12 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
 
 impl<'a> Section<'a> {
     pub fn new(material: &str, path: &str, table: &'a toml::Table) -> Self {
-        Section { material: material.to_string(), path: path.to_string(), table, used: BTreeSet::new() }
+        Section {
+            material: material.to_string(),
+            path: path.to_string(),
+            table,
+            used: BTreeSet::new(),
+        }
     }
 
     pub fn err(&self, key: &str, message: impl Into<String>) -> MaterialError {
@@ -70,7 +75,11 @@ impl<'a> Section<'a> {
         } else {
             format!("{}.{}", self.path, key)
         };
-        MaterialError { material: self.material.clone(), path, message: message.into() }
+        MaterialError {
+            material: self.material.clone(),
+            path,
+            message: message.into(),
+        }
     }
 
     pub fn has(&self, key: &str) -> bool {
@@ -135,13 +144,21 @@ impl<'a> Section<'a> {
     pub fn numbers(&mut self, key: &str) -> Result<Option<Vec<f64>>, MaterialError> {
         match self.value(key) {
             None => Ok(None),
-            Some(toml::Value::Array(a)) => a.iter().map(|v| self.number_of(key, v)).collect::<Result<Vec<_>, _>>().map(Some),
+            Some(toml::Value::Array(a)) => a
+                .iter()
+                .map(|v| self.number_of(key, v))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
             Some(_) => Err(self.err(key, "must be a list of numbers, for example [1.0, 2.0]")),
         }
     }
 
     /// The unit declared next to `key` as `<key>_unit`, or the default of the table.
-    fn unit_for(&mut self, key: &str, default_unit: Option<&str>) -> Result<Option<String>, MaterialError> {
+    fn unit_for(
+        &mut self,
+        key: &str,
+        default_unit: Option<&str>,
+    ) -> Result<Option<String>, MaterialError> {
         let k = format!("{key}_unit");
         if let Some(u) = self.string(&k)? {
             return Ok(Some(u));
@@ -153,7 +170,13 @@ impl<'a> Section<'a> {
         units::to_si(x, unit, dim).map_err(|m| self.err(key, m))
     }
 
-    fn tree(&self, key: &str, v: &toml::Value, dim: Dim, unit: Option<&str>) -> Result<Tree, MaterialError> {
+    fn tree(
+        &self,
+        key: &str,
+        v: &toml::Value,
+        dim: Dim,
+        unit: Option<&str>,
+    ) -> Result<Tree, MaterialError> {
         match v {
             toml::Value::String(s) => {
                 let (x, u) = units::split_quantity(s).map_err(|m| self.err(key, m))?;
@@ -162,8 +185,14 @@ impl<'a> Section<'a> {
                 }
                 Ok(Tree::Num(self.convert(key, x, &u, dim)?))
             }
-            toml::Value::Integer(_) | toml::Value::Float(_) => self.bare(key, Self::num_of(v).unwrap(), dim, unit),
-            toml::Value::Array(a) => Ok(Tree::List(a.iter().map(|e| self.tree(key, e, dim, unit)).collect::<Result<_, _>>()?)),
+            toml::Value::Integer(_) | toml::Value::Float(_) => {
+                self.bare(key, Self::num_of(v).unwrap(), dim, unit)
+            }
+            toml::Value::Array(a) => Ok(Tree::List(
+                a.iter()
+                    .map(|e| self.tree(key, e, dim, unit))
+                    .collect::<Result<_, _>>()?,
+            )),
             toml::Value::Table(t) => {
                 if let Some(val) = t.get("value") {
                     let u = t.get("unit").and_then(|u| u.as_str()).or(unit);
@@ -185,7 +214,10 @@ impl<'a> Section<'a> {
                 }
                 Err(self.err(key, "a table here must be { value = ..., unit = \"...\" } or { perp = ..., par = ... }"))
             }
-            _ => Err(self.err(key, "must be a number, a quantity such as \"496.8 GPa\", or a list of them")),
+            _ => Err(self.err(
+                key,
+                "must be a number, a quantity such as \"496.8 GPa\", or a list of them",
+            )),
         }
     }
 
@@ -206,14 +238,26 @@ impl<'a> Section<'a> {
     }
 
     /// A quantity tree (number, list, or uniaxial pair) converted to SI.
-    pub fn quantities(&mut self, key: &str, dim: Dim, default_unit: Option<&str>) -> Result<Option<Tree>, MaterialError> {
-        let Some(v) = self.value(key) else { return Ok(None) };
+    pub fn quantities(
+        &mut self,
+        key: &str,
+        dim: Dim,
+        default_unit: Option<&str>,
+    ) -> Result<Option<Tree>, MaterialError> {
+        let Some(v) = self.value(key) else {
+            return Ok(None);
+        };
         let unit = self.unit_for(key, default_unit)?;
         self.tree(key, v, dim, unit.as_deref()).map(Some)
     }
 
     /// One quantity in SI.
-    pub fn quantity(&mut self, key: &str, dim: Dim, default_unit: Option<&str>) -> Result<Option<f64>, MaterialError> {
+    pub fn quantity(
+        &mut self,
+        key: &str,
+        dim: Dim,
+        default_unit: Option<&str>,
+    ) -> Result<Option<f64>, MaterialError> {
         match self.quantities(key, dim, default_unit)? {
             None => Ok(None),
             Some(Tree::Num(x)) => Ok(Some(x)),
@@ -225,7 +269,11 @@ impl<'a> Section<'a> {
         match self.value(key) {
             None => Ok(None),
             Some(toml::Value::Table(t)) => {
-                let path = if self.path.is_empty() { key.to_string() } else { format!("{}.{key}", self.path) };
+                let path = if self.path.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{}.{key}", self.path)
+                };
                 Ok(Some(Section::new(&self.material, &path, t)))
             }
             Some(_) => Err(self.err(key, format!("must be a table, written as [{key}]"))),
@@ -234,7 +282,11 @@ impl<'a> Section<'a> {
 
     /// Reports the first key nobody read, with the closest known key as a suggestion.
     pub fn finish(&self, known: &[&str]) -> Result<(), MaterialError> {
-        let unknown: Vec<&String> = self.table.keys().filter(|k| !self.used.contains(*k)).collect();
+        let unknown: Vec<&String> = self
+            .table
+            .keys()
+            .filter(|k| !self.used.contains(*k))
+            .collect();
         if unknown.is_empty() {
             return Ok(());
         }
@@ -245,7 +297,11 @@ impl<'a> Section<'a> {
             _ if known.is_empty() => String::new(),
             _ => format!("; known keys here: {}", known.join(", ")),
         };
-        let many = if unknown.len() > 1 { format!(" ({} unknown keys in all)", unknown.len()) } else { String::new() };
+        let many = if unknown.len() > 1 {
+            format!(" ({} unknown keys in all)", unknown.len())
+        } else {
+            String::new()
+        };
         Err(self.err("", format!("unknown key '{k}'{hint}{many}")))
     }
 }

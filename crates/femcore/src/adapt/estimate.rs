@@ -14,13 +14,15 @@
 //! interest (n_eff, a frequency, a peak value) changes by less than a tolerance between two cycles.
 #![allow(clippy::type_complexity)] // tuples of per-cell arrays read better inline than as one-use aliases
 
-use crate::meshing::geomdrive::{evaluate, mesh_geom_2d, GeomMeshOpts, MeshedGeom};
-use crate::mesh::SimplexMesh;
-use crate::adapt::metric::{complexity_for_elements, intersect, lp_metrics, map_eig, symmetrize, LpOptions, Sym};
-use crate::adapt::work::simplex_to_adapt;
 use crate::adapt::field::BackgroundMetric2;
-use crate::meshing::{adapt_to_field, adapt_to_metrics, geometry_floor, Adaptive};
+use crate::adapt::metric::{
+    complexity_for_elements, intersect, lp_metrics, map_eig, symmetrize, LpOptions, Sym,
+};
+use crate::adapt::work::simplex_to_adapt;
 use crate::adapt::PlotFields;
+use crate::mesh::SimplexMesh;
+use crate::meshing::geomdrive::{evaluate, mesh_geom_2d, GeomMeshOpts, MeshedGeom};
+use crate::meshing::{adapt_to_field, adapt_to_metrics, geometry_floor, Adaptive};
 
 use geom::model::FeatureList;
 use std::collections::HashMap;
@@ -46,7 +48,13 @@ pub struct Estimator {
 
 impl Default for Estimator {
     fn default() -> Self {
-        Estimator { fields: vec![], p: 2.0, hmin_fraction: 0.005, max_aspect: 20.0, combine: false }
+        Estimator {
+            fields: vec![],
+            p: 2.0,
+            hmin_fraction: 0.005,
+            max_aspect: 20.0,
+            combine: false,
+        }
     }
 }
 
@@ -55,7 +63,11 @@ impl Estimator {
     /// default first field, but it has a kink wherever the field changes sign and its recovered Hessian there is noise; the components
     /// are smooth.
     pub fn e_field() -> Self {
-        Estimator { fields: vec!["Ex".into(), "Ey".into(), "Ez".into()], combine: true, ..Estimator::default() }
+        Estimator {
+            fields: vec!["Ex".into(), "Ey".into(), "Ez".into()],
+            combine: true,
+            ..Estimator::default()
+        }
     }
 }
 
@@ -72,7 +84,10 @@ pub fn recovered_hessians(mesh: &SimplexMesh, u: &[f64]) -> Result<Vec<Sym<2>>, 
     }
     let n = mesh.n_points();
     if u.len() < n {
-        return Err(format!("a field of {} values on a mesh of {n} vertices", u.len()));
+        return Err(format!(
+            "a field of {} values on a mesh of {n} vertices",
+            u.len()
+        ));
     }
     // neighbours of every (vertex, label) through cells of that label
     let mut nbr: HashMap<(u32, i32), Vec<u32>> = HashMap::new();
@@ -117,16 +132,27 @@ pub fn recovered_hessians(mesh: &SimplexMesh, u: &[f64]) -> Result<Vec<Sym<2>>, 
             Some(prev) => intersect(&prev, &abs),
         });
     }
-    Ok(out.into_iter().map(|m| m.unwrap_or([[0.0; 2]; 2])).collect())
+    Ok(out
+        .into_iter()
+        .map(|m| m.unwrap_or([[0.0; 2]; 2]))
+        .collect())
 }
 
 /// Least-squares quadratic through the values at `patch` around `centre`; its Hessian, or `None` if the points do not determine a quadratic.
-fn fit_hessian(patch: &[u32], centre: u32, pt: &dyn Fn(u32) -> [f64; 2], u: &[f64]) -> Option<[[f64; 2]; 2]> {
+fn fit_hessian(
+    patch: &[u32],
+    centre: u32,
+    pt: &dyn Fn(u32) -> [f64; 2],
+    u: &[f64],
+) -> Option<[[f64; 2]; 2]> {
     if patch.len() < 6 {
         return None;
     }
     let c = pt(centre);
-    let scale = patch.iter().map(|&w| (pt(w)[0] - c[0]).hypot(pt(w)[1] - c[1])).fold(0.0, f64::max);
+    let scale = patch
+        .iter()
+        .map(|&w| (pt(w)[0] - c[0]).hypot(pt(w)[1] - c[1]))
+        .fold(0.0, f64::max);
     if scale <= 0.0 {
         return None;
     }
@@ -144,7 +170,8 @@ fn fit_hessian(patch: &[u32], centre: u32, pt: &dyn Fn(u32) -> [f64; 2], u: &[f6
     }
     // Gauss elimination with partial pivoting
     for col in 0..6 {
-        let piv = (col..6).max_by(|&i, &j| a[i][col].abs().partial_cmp(&a[j][col].abs()).unwrap())?;
+        let piv =
+            (col..6).max_by(|&i, &j| a[i][col].abs().partial_cmp(&a[j][col].abs()).unwrap())?;
         if a[piv][col].abs() < 1e-11 {
             return None;
         }
@@ -170,7 +197,13 @@ fn fit_hessian(patch: &[u32], centre: u32, pt: &dyn Fn(u32) -> [f64; 2], u: &[f6
 
 /// The metric the solution asks for at every vertex of the mesh of `g`, for about `target_cells` triangles, intersected with the floor of the
 /// geometry. Fields that are constant or linear (zero Hessian) ask for nothing.
-pub fn estimator_metrics<R: PlotFields>(g: &MeshedGeom, result: &R, est: &Estimator, opts: &GeomMeshOpts, target_cells: f64) -> Result<Vec<Sym<2>>, String> {
+pub fn estimator_metrics<R: PlotFields>(
+    g: &MeshedGeom,
+    result: &R,
+    est: &Estimator,
+    opts: &GeomMeshOpts,
+    target_cells: f64,
+) -> Result<Vec<Sym<2>>, String> {
     let mesh = &g.mesh;
     let n = mesh.n_points();
     let adapt_mesh = simplex_to_adapt::<2>(mesh)?;
@@ -183,17 +216,32 @@ pub fn estimator_metrics<R: PlotFields>(g: &MeshedGeom, result: &R, est: &Estima
         max_aspect: est.max_aspect,
         ..LpOptions::default()
     };
-    let mut asked: Vec<Sym<2>> = vec![[[1.0 / (opts.h * opts.h), 0.0], [0.0, 1.0 / (opts.h * opts.h)]]; n];
+    let mut asked: Vec<Sym<2>> = vec![
+        [
+            [1.0 / (opts.h * opts.h), 0.0],
+            [0.0, 1.0 / (opts.h * opts.h)]
+        ];
+        n
+    ];
     let mut used = 0;
     // `combine`: the sum over the components of |H| at every vertex, per solution
     let mut sum: Vec<Sym<2>> = vec![[[0.0; 2]; 2]; n];
     for sol in result.plot_fields() {
         let mut any = false;
-        let names: Vec<&str> = if est.fields.is_empty() { sol.first().map(|f| f.0.as_str()).into_iter().collect() } else { est.fields.iter().map(String::as_str).collect() };
+        let names: Vec<&str> = if est.fields.is_empty() {
+            sol.first().map(|f| f.0.as_str()).into_iter().collect()
+        } else {
+            est.fields.iter().map(String::as_str).collect()
+        };
         for name in names {
-            let Some(f) = sol.iter().find(|f| f.0 == name) else { continue };
+            let Some(f) = sol.iter().find(|f| f.0 == name) else {
+                continue;
+            };
             let hess = recovered_hessians(mesh, &f.1)?;
-            let norm: f64 = hess.iter().map(|h| h[0][0].abs().max(h[1][1].abs())).fold(0.0, f64::max);
+            let norm: f64 = hess
+                .iter()
+                .map(|h| h[0][0].abs().max(h[1][1].abs()))
+                .fold(0.0, f64::max);
             if !(norm > 1e-300 && norm.is_finite()) {
                 continue;
             }
@@ -226,10 +274,16 @@ pub fn estimator_metrics<R: PlotFields>(g: &MeshedGeom, result: &R, est: &Estima
         }
     }
     if used == 0 {
-        return Err("no result field with a usable Hessian: name the fields of the estimator".into());
+        return Err(
+            "no result field with a usable Hessian: name the fields of the estimator".into(),
+        );
     }
     let floor = geometry_floor(g, opts, &Adaptive::default())?;
-    Ok(asked.iter().zip(&floor).map(|(a, f)| intersect(a, f)).collect())
+    Ok(asked
+        .iter()
+        .zip(&floor)
+        .map(|(a, f)| intersect(a, f))
+        .collect())
 }
 
 /// Settings of the loop.
@@ -263,7 +317,15 @@ pub struct WarmStart {
 
 impl LoopSettings {
     pub fn new(h: f64) -> Self {
-        LoopSettings { opts: GeomMeshOpts::new(h), estimator: Estimator::default(), adapt: Adaptive::default(), max_cycles: 5, rel_tol: 1e-5, growth: 2.0, warm: None }
+        LoopSettings {
+            opts: GeomMeshOpts::new(h),
+            estimator: Estimator::default(),
+            adapt: Adaptive::default(),
+            max_cycles: 5,
+            rel_tol: 1e-5,
+            growth: 2.0,
+            warm: None,
+        }
     }
 }
 
@@ -300,7 +362,11 @@ pub fn solve_adaptively<R: PlotFields>(
     let mut geom = mesh_geom_2d(evaluate(list)?, &s.opts)?;
     let mut warm_used = false;
     if let Some(w) = &s.warm {
-        let field = BackgroundMetric2::new_graded(&simplex_to_adapt::<2>(&w.mesh)?, &w.metrics, s.adapt.grade);
+        let field = BackgroundMetric2::new_graded(
+            &simplex_to_adapt::<2>(&w.mesh)?,
+            &w.metrics,
+            s.adapt.grade,
+        );
         geom = adapt_to_field(geom, &field, &s.adapt)?.0;
         warm_used = true;
     }
@@ -312,17 +378,41 @@ pub fn solve_adaptively<R: PlotFields>(
     loop {
         let t = Instant::now();
         let (result, q) = solve(&geom)?;
-        let change = cycles.last().map(|c: &Cycle| (q - c.quantity).abs() / q.abs().max(1e-300));
-        cycles.push(Cycle { cells: geom.mesh.n_cells(), quantity: q, change, mesh_seconds, solve_seconds: t.elapsed().as_secs_f64() });
+        let change = cycles
+            .last()
+            .map(|c: &Cycle| (q - c.quantity).abs() / q.abs().max(1e-300));
+        cycles.push(Cycle {
+            cells: geom.mesh.n_cells(),
+            quantity: q,
+            change,
+            mesh_seconds,
+            solve_seconds: t.elapsed().as_secs_f64(),
+        });
         let done = change.is_some_and(|c| c < s.rel_tol);
         let last = done || k >= s.max_cycles;
         // cells wanted next; the over-delivery measured at the last adaptation is divided out
-        let wanted = if last { geom.mesh.n_cells() as f64 } else if warm_used { geom.mesh.n_cells() as f64 * s.growth.min(1.5) } else { cells0 * s.growth.powi(k as i32 + 1) };
+        let wanted = if last {
+            geom.mesh.n_cells() as f64
+        } else if warm_used {
+            geom.mesh.n_cells() as f64 * s.growth.min(1.5)
+        } else {
+            cells0 * s.growth.powi(k as i32 + 1)
+        };
         let requested = wanted / calib;
         let metrics = estimator_metrics(&geom, &result, &s.estimator, &s.opts, requested)?;
         if last {
-            let warm = WarmStart { mesh: geom.mesh.clone(), metrics, calibration: calib };
-            return Ok(LoopResult { geom, result, cycles, converged: done, warm });
+            let warm = WarmStart {
+                mesh: geom.mesh.clone(),
+                metrics,
+                calibration: calib,
+            };
+            return Ok(LoopResult {
+                geom,
+                result,
+                cycles,
+                converged: done,
+                warm,
+            });
         }
         k += 1;
         let t = Instant::now();
@@ -333,11 +423,35 @@ pub fn solve_adaptively<R: PlotFields>(
         if report.capped {
             // at the cap: solve once more on this mesh and stop
             let (result, q) = solve(&geom)?;
-            let change = cycles.last().map(|c| (q - c.quantity).abs() / q.abs().max(1e-300));
-            cycles.push(Cycle { cells: geom.mesh.n_cells(), quantity: q, change, mesh_seconds, solve_seconds: 0.0 });
-            let metrics = estimator_metrics(&geom, &result, &s.estimator, &s.opts, geom.mesh.n_cells() as f64)?;
-            let warm = WarmStart { mesh: geom.mesh.clone(), metrics, calibration: calib };
-            return Ok(LoopResult { geom, result, cycles, converged: false, warm });
+            let change = cycles
+                .last()
+                .map(|c| (q - c.quantity).abs() / q.abs().max(1e-300));
+            cycles.push(Cycle {
+                cells: geom.mesh.n_cells(),
+                quantity: q,
+                change,
+                mesh_seconds,
+                solve_seconds: 0.0,
+            });
+            let metrics = estimator_metrics(
+                &geom,
+                &result,
+                &s.estimator,
+                &s.opts,
+                geom.mesh.n_cells() as f64,
+            )?;
+            let warm = WarmStart {
+                mesh: geom.mesh.clone(),
+                metrics,
+                calibration: calib,
+            };
+            return Ok(LoopResult {
+                geom,
+                result,
+                cycles,
+                converged: false,
+                warm,
+            });
         }
     }
 }

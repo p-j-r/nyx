@@ -31,7 +31,12 @@ pub struct NewmarkParams {
 impl NewmarkParams {
     /// Newmark-β (`α_m = α_f = 0`).
     pub fn newmark(beta: f64, gamma: f64) -> Self {
-        Self { alpha_m: 0.0, alpha_f: 0.0, beta, gamma }
+        Self {
+            alpha_m: 0.0,
+            alpha_f: 0.0,
+            beta,
+            gamma,
+        }
     }
     /// `β = 1/4, γ = 1/2`: second order, energy conserving for the undamped homogeneous problem.
     pub fn average_acceleration() -> Self {
@@ -43,7 +48,12 @@ impl NewmarkParams {
         let alpha_f = rho_inf / (rho_inf + 1.0);
         let gamma = 0.5 - alpha_m + alpha_f;
         let beta = 0.25 * (1.0 - alpha_m + alpha_f).powi(2);
-        Self { alpha_m, alpha_f, beta, gamma }
+        Self {
+            alpha_m,
+            alpha_f,
+            beta,
+            gamma,
+        }
     }
 }
 
@@ -75,16 +85,30 @@ pub fn newmark_solve<T: FaerScalar>(
 ) -> Result<SecondOrderSolution<T>, TsError> {
     let n = u0.len();
     if v0.len() != n || m.nrows() != n || k.nrows() != n || c.is_some_and(|c| c.nrows() != n) {
-        return Err(TsError::InvalidArgument("dimension mismatch between M, C, K, u0 and v0"));
+        return Err(TsError::InvalidArgument(
+            "dimension mismatch between M, C, K, u0 and v0",
+        ));
     }
     if steps == 0 || !(t_end > t0) || output_every == 0 {
-        return Err(TsError::InvalidArgument("need steps > 0, t_end > t0 and output_every > 0"));
+        return Err(TsError::InvalidArgument(
+            "need steps > 0, t_end > t0 and output_every > 0",
+        ));
     }
     let started = Instant::now();
     let h = (t_end - t0) / steps as f64;
-    let NewmarkParams { alpha_m, alpha_f, beta, gamma } = params;
+    let NewmarkParams {
+        alpha_m,
+        alpha_f,
+        beta,
+        gamma,
+    } = params;
     // S = (1−αm) M + (1−αf) γ h C + (1−αf) β h² K
-    let mut s_mat = Csr::axpby(T::from_f64(1.0 - alpha_m), m, T::from_f64((1.0 - alpha_f) * beta * h * h), k);
+    let mut s_mat = Csr::axpby(
+        T::from_f64(1.0 - alpha_m),
+        m,
+        T::from_f64((1.0 - alpha_f) * beta * h * h),
+        k,
+    );
     if let Some(c) = c {
         s_mat = Csr::axpby(T::ONE, &s_mat, T::from_f64((1.0 - alpha_f) * gamma * h), c);
     }
@@ -110,8 +134,12 @@ pub fn newmark_solve<T: FaerScalar>(
     }
     mfac.solve_block_in_place(&mut a, 1)?;
 
-    let mut out =
-        SecondOrderSolution { t: vec![t0], u: vec![u.clone()], v: vec![v.clone()], stats: TsStats::default() };
+    let mut out = SecondOrderSolution {
+        t: vec![t0],
+        u: vec![u.clone()],
+        v: vec![v.clone()],
+        stats: TsStats::default(),
+    };
     let (mut u_pred, mut v_pred, mut rhs) = (vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n]);
     for step in 0..steps {
         let tn = t0 + step as f64 * h;

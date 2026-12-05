@@ -8,7 +8,14 @@ use std::collections::HashSet;
 
 /// Subdivides `[z0, z1]` into graded z-levels starting at step `dz0` near `z0` and `dz1` near `z1`,
 /// growing by `ratio` (typically `1.35`) per slab up to `h_max`.
-pub fn subdivide_z_interval(z0: f64, z1: f64, dz0: f64, dz1: f64, h_max: f64, ratio: f64) -> Vec<f64> {
+pub fn subdivide_z_interval(
+    z0: f64,
+    z1: f64,
+    dz0: f64,
+    dz1: f64,
+    h_max: f64,
+    ratio: f64,
+) -> Vec<f64> {
     let span = z1 - z0;
     if span <= 0.0 {
         return vec![z0];
@@ -50,14 +57,29 @@ pub fn subdivide_z_interval(z0: f64, z1: f64, dz0: f64, dz1: f64, h_max: f64, ra
     let last_idx = lo.len() - 1;
     lo.into_iter()
         .enumerate()
-        .map(|(i, d)| if i == 0 { z0 } else if i == last_idx { z1 } else { z0 + d })
+        .map(|(i, d)| {
+            if i == 0 {
+                z0
+            } else if i == last_idx {
+                z1
+            } else {
+                z0 + d
+            }
+        })
         .collect()
 }
 
 /// Subdivides `[z0, z1]` for `z_coarsen = true`: uses `ratio` (default `1.35x`) geometric progression inside
 /// `|z - z_sheet| <= 9.2 * h_sheet` (preserving near- and mid-field vertical resolution identically to
 /// `subdivide_z_interval`), then accelerates to `ratio.max(1.66)` in the far dielectric/vacuum bulk up to `h_max`.
-pub(super) fn subdivide_z_interval_far(z0: f64, z1: f64, dz0: f64, dz1: f64, h_max: f64, ratio: f64) -> Vec<f64> {
+pub(super) fn subdivide_z_interval_far(
+    z0: f64,
+    z1: f64,
+    dz0: f64,
+    dz1: f64,
+    h_max: f64,
+    ratio: f64,
+) -> Vec<f64> {
     let span = z1 - z0;
     if span <= 0.0 {
         return vec![z0];
@@ -81,12 +103,20 @@ pub(super) fn subdivide_z_interval_far(z0: f64, z1: f64, dz0: f64, dz1: f64, h_m
         if s0 <= s1 {
             let cur = *lo.last().unwrap();
             lo.push(cur + s0);
-            let r = if cur + s0 > 9.2 * d0_init { r_far } else { ratio };
+            let r = if cur + s0 > 9.2 * d0_init {
+                r_far
+            } else {
+                ratio
+            };
             s0 = (s0 * r).min(h_max);
         } else {
             let cur = *hi.last().unwrap();
             hi.push(cur - s1);
-            let r = if span - (cur - s1) > 9.2 * d1_init { r_far } else { ratio };
+            let r = if span - (cur - s1) > 9.2 * d1_init {
+                r_far
+            } else {
+                ratio
+            };
             s1 = (s1 * r).min(h_max);
         }
     }
@@ -104,7 +134,15 @@ pub(super) fn subdivide_z_interval_far(z0: f64, z1: f64, dz0: f64, dz1: f64, h_m
     let last_idx = lo.len() - 1;
     lo.into_iter()
         .enumerate()
-        .map(|(i, d)| if i == 0 { z0 } else if i == last_idx { z1 } else { z0 + d })
+        .map(|(i, d)| {
+            if i == 0 {
+                z0
+            } else if i == last_idx {
+                z1
+            } else {
+                z0 + d
+            }
+        })
         .collect()
 }
 
@@ -205,7 +243,8 @@ pub(super) fn coarsen_2d_once(
         if frozen_v[v_rem as usize] {
             continue;
         }
-        if collapse_pair_of[v_rem as usize].is_some() || collapse_pair_of[u_keep as usize].is_some() {
+        if collapse_pair_of[v_rem as usize].is_some() || collapse_pair_of[u_keep as usize].is_some()
+        {
             continue;
         }
 
@@ -311,7 +350,11 @@ pub(super) fn coarsen_2d_once(
                     *w = u_keep;
                 }
             }
-            let (p0, p1, p2) = (pts2[tv[0] as usize], pts2[tv[1] as usize], pts2[tv[2] as usize]);
+            let (p0, p1, p2) = (
+                pts2[tv[0] as usize],
+                pts2[tv[1] as usize],
+                pts2[tv[2] as usize],
+            );
             if tri_quality_ccw(p0, p1, p2) < min_tri_quality {
                 geom_ok = false;
                 break;
@@ -337,7 +380,10 @@ pub(super) fn coarsen_2d_once(
         map_v[v_rem as usize] = u_keep;
 
         let mut prism_ok = true;
-        for &ti in orig_v_tris[u_keep as usize].iter().chain(orig_v_tris[v_rem as usize].iter()) {
+        for &ti in orig_v_tris[u_keep as usize]
+            .iter()
+            .chain(orig_v_tris[v_rem as usize].iter())
+        {
             let tv = cur.tris[ti].0;
             let mut col_edge = None;
             let mut n_col_edges = 0usize;
@@ -355,14 +401,25 @@ pub(super) fn coarsen_2d_once(
                 prism_ok = false;
                 break;
             }
-            let (q0, q1, q2) = (pts2[tv[0] as usize], pts2[tv[1] as usize], pts2[tv[2] as usize]);
-            let h_tri = dist2(q0, q1).max(dist2(q1, q2)).max(dist2(q2, q0)).max(1e-12 * h_max_edge);
+            let (q0, q1, q2) = (
+                pts2[tv[0] as usize],
+                pts2[tv[1] as usize],
+                pts2[tv[2] as usize],
+            );
+            let h_tri = dist2(q0, q1)
+                .max(dist2(q1, q2))
+                .max(dist2(q2, q0))
+                .max(1e-12 * h_max_edge);
             // Enforce transition-tet `scaled_jacobian >= 0.08` on near-isotropic `dz_eff`
             // so sheared/degenerate collapses are rejected while preserving >= 3x bulk reduction.
-            let dz_eff = dz_slab.clamp(0.85 * h_tri, 1.15 * h_tri).max(1e-12 * h_max_edge);
+            let dz_eff = dz_slab
+                .clamp(0.85 * h_tri, 1.15 * h_tri)
+                .max(1e-12 * h_max_edge);
             if let Some((u_col, v_col, c_opp)) = col_edge {
                 let rc = rank_of(c_opp, &collapse_pair_of);
-                if !(rank_of(u_col, &collapse_pair_of) < rc && rank_of(v_col, &collapse_pair_of) < rc) {
+                if !(rank_of(u_col, &collapse_pair_of) < rc
+                    && rank_of(v_col, &collapse_pair_of) < rc)
+                {
                     prism_ok = false;
                     break;
                 }
@@ -371,8 +428,16 @@ pub(super) fn coarsen_2d_once(
                     prism_ok = false;
                     break;
                 }
-                let a_old = cross2_pts(pts2[u_col as usize], pts2[v_col as usize], pts2[c_opp as usize]);
-                let a_new = cross2_pts(pts2[u_col as usize], pts2[v_col as usize], pts2[c_top as usize]);
+                let a_old = cross2_pts(
+                    pts2[u_col as usize],
+                    pts2[v_col as usize],
+                    pts2[c_opp as usize],
+                );
+                let a_new = cross2_pts(
+                    pts2[u_col as usize],
+                    pts2[v_col as usize],
+                    pts2[c_top as usize],
+                );
                 if a_old.signum() * a_new <= 0.12 * a_old.abs() {
                     prism_ok = false;
                     break;
@@ -404,7 +469,11 @@ pub(super) fn coarsen_2d_once(
                 [pts2[x[1] as usize][0], pts2[x[1] as usize][1], 0.0],
                 [pts2[x[2] as usize][0], pts2[x[2] as usize][1], 0.0],
             ];
-            let (m0, m1, m2) = (map_v[x[0] as usize], map_v[x[1] as usize], map_v[x[2] as usize]);
+            let (m0, m1, m2) = (
+                map_v[x[0] as usize],
+                map_v[x[1] as usize],
+                map_v[x[2] as usize],
+            );
             let t = [
                 [pts2[m0 as usize][0], pts2[m0 as usize][1], dz_eff],
                 [pts2[m1 as usize][0], pts2[m1 as usize][1], dz_eff],
@@ -413,7 +482,11 @@ pub(super) fn coarsen_2d_once(
             let area_sign = cross2_pts([b[0][0], b[0][1]], [b[1][0], b[1][1]], [b[2][0], b[2][1]]);
             let area_mag = area_sign.abs();
             let sigma = area_sign.signum();
-            for [p0, p1, p2, p3] in [[b[0], b[1], b[2], t[2]], [b[0], b[1], t[2], t[1]], [b[0], t[0], t[1], t[2]]] {
+            for [p0, p1, p2, p3] in [
+                [b[0], b[1], b[2], t[2]],
+                [b[0], b[1], t[2], t[1]],
+                [b[0], t[0], t[1], t[2]],
+            ] {
                 let d3 = det3(sub3(p1, p0), sub3(p2, p0), sub3(p3, p0));
                 if sigma * d3 <= 1e-6 * area_mag * dz_eff
                     || tet_scaled_jacobian(p0, p1, p2, p3) < min_tet_scaled_jacobian
@@ -459,7 +532,9 @@ pub(super) fn coarsen_2d_once(
         work_v_tris[v_rem as usize].clear();
     }
 
-    let rank: Vec<(u8, usize, u8)> = (0..n2 as u32).map(|w| rank_of(w, &collapse_pair_of)).collect();
+    let rank: Vec<(u8, usize, u8)> = (0..n2 as u32)
+        .map(|w| rank_of(w, &collapse_pair_of))
+        .collect();
     let mut tri_collapse = vec![None; ntri];
     for (ti, &(tv, _)) in cur.tris.iter().enumerate() {
         for (i, j, k) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
@@ -479,6 +554,12 @@ pub(super) fn coarsen_2d_once(
         .filter_map(|(ti, t)| tri_alive[ti].then_some(t))
         .collect();
 
-    (Level2D { tris: next_tris }, SlabTransition { map_v, rank, tri_collapse })
+    (
+        Level2D { tris: next_tris },
+        SlabTransition {
+            map_v,
+            rank,
+            tri_collapse,
+        },
+    )
 }
-

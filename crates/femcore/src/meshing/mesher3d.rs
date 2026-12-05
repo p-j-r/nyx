@@ -57,6 +57,19 @@ pub trait Domain3: Sync {
     fn edge_on_crease(&self, _pa: [f64; 3], _pb: [f64; 3]) -> bool {
         false
     }
+    /// Classifies crease status and projects midpoint `mid` of `pa`-`pb` in a single domain query (`None` if on a non-curved crease or
+    /// no common model face).
+    fn classify_and_project_edge(
+        &self,
+        mid: [f64; 3],
+        pa: [f64; 3],
+        pb: [f64; 3],
+    ) -> Option<[f64; 3]> {
+        if self.edge_on_crease(pa, pb) {
+            return None;
+        }
+        self.project_edge(mid, pa, pb)
+    }
     /// The element size a model face asks for around `p` (`None`: no face asks, the sizes of the regions apply). ADR 83.
     fn size_at(&self, _p: [f64; 3]) -> Option<f64> {
         None
@@ -104,7 +117,8 @@ pub fn checked_lattice_dims(
         let cells_u128 = cells_f as u128;
         let pad_u128 = cells_u128 + 2; // one padding cell on each side keeps the lattice boundary outside the solid
         n_u128[k] = pad_u128;
-        n[k] = usize::try_from(pad_u128).map_err(|_| "lattice dimension exceeds usize".to_string())?;
+        n[k] =
+            usize::try_from(pad_u128).map_err(|_| "lattice dimension exceeds usize".to_string())?;
         hh[k] = ext / (cells_u128 as f64);
     }
     let total_cells = n_u128[0]
@@ -149,7 +163,12 @@ pub struct Spec3d {
 
 impl Spec3d {
     pub fn new(h: f64) -> Self {
-        Spec3d { h, alpha: 0.3, min_layers: 2.0, max_cells: None }
+        Spec3d {
+            h,
+            alpha: 0.3,
+            min_layers: 2.0,
+            max_cells: None,
+        }
     }
 
     pub fn with_max_cells(mut self, max_cells: usize) -> Self {
@@ -242,7 +261,8 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 fn det3(a: [f64; 3], b: [f64; 3], d: [f64; 3]) -> f64 {
-    a[0] * (b[1] * d[2] - b[2] * d[1]) - a[1] * (b[0] * d[2] - b[2] * d[0]) + a[2] * (b[0] * d[1] - b[1] * d[0])
+    a[0] * (b[1] * d[2] - b[2] * d[1]) - a[1] * (b[0] * d[2] - b[2] * d[0])
+        + a[2] * (b[0] * d[1] - b[1] * d[0])
 }
 
 fn mix64(mut x: u64) -> u64 {
@@ -268,14 +288,21 @@ fn split_prism(v: [V; 6], out: &mut Vec<[V; 4]>) {
         if q.contains(&m) {
             continue;
         }
-        let k = (0..4).min_by_key(|&i| (v[q[i]].canon_id, v[q[i]].id)).unwrap();
+        let k = (0..4)
+            .min_by_key(|&i| (v[q[i]].canon_id, v[q[i]].id))
+            .unwrap();
         let c = |j: usize| v[q[(k + j) % 4]].clone();
         out.push([v[m].clone(), c(0), c(1), c(2)]);
         out.push([v[m].clone(), c(0), c(2), c(3)]);
     }
     for tri in [[0usize, 1, 2], [3, 4, 5]] {
         if !tri.contains(&m) {
-            out.push([v[m].clone(), v[tri[0]].clone(), v[tri[1]].clone(), v[tri[2]].clone()]);
+            out.push([
+                v[m].clone(),
+                v[tri[0]].clone(),
+                v[tri[1]].clone(),
+                v[tri[2]].clone(),
+            ]);
         }
     }
 }
@@ -319,7 +346,11 @@ impl Lattice {
         let vi = v as usize;
         if vi >= self.n_corners {
             let c = vi - self.n_corners;
-            Some([c % self.n[0], (c / self.n[0]) % self.n[1], c / (self.n[0] * self.n[1])])
+            Some([
+                c % self.n[0],
+                (c / self.n[0]) % self.n[1],
+                c / (self.n[0] * self.n[1]),
+            ])
         } else {
             None
         }
@@ -337,13 +368,19 @@ impl Lattice {
             p
         } else {
             let [i, j, k] = self.center_ijk(v).unwrap();
-            [self.origin[0] + (i as f64 + 0.5) * self.h[0], self.origin[1] + (j as f64 + 0.5) * self.h[1], self.origin[2] + (k as f64 + 0.5) * self.h[2]]
+            [
+                self.origin[0] + (i as f64 + 0.5) * self.h[0],
+                self.origin[1] + (j as f64 + 0.5) * self.h[1],
+                self.origin[2] + (k as f64 + 0.5) * self.h[2],
+            ]
         }
     }
     /// Bitmask of periodic planes a lattice vertex lies on: bits `0..3` for child planes (`idx[a] == n[a] - 1`),
     /// bits `3..6` for parent planes (`idx[a] == 1`).
     fn plane_mask(&self, v: u32) -> u8 {
-        let Some(ijk) = self.corner_ijk(v) else { return 0 };
+        let Some(ijk) = self.corner_ijk(v) else {
+            return 0;
+        };
         let mut mask = 0u8;
         for a in 0..3 {
             if self.per_axis[a].is_some() {
@@ -358,7 +395,9 @@ impl Lattice {
     }
     /// Maps a child-plane corner (`idx[a] == n[a] - 1`) to its canonical parent-plane corner (`idx[a] = 1`) and returns the translation shift.
     fn parent_corner(&self, v: u32) -> (u32, [f64; 3]) {
-        let Some(mut ijk) = self.corner_ijk(v) else { return (v, [0.0; 3]) };
+        let Some(mut ijk) = self.corner_ijk(v) else {
+            return (v, [0.0; 3]);
+        };
         let mut shift = [0.0; 3];
         for a in 0..3 {
             if let Some((plo, phi)) = self.per_axis[a] {
@@ -374,14 +413,18 @@ impl Lattice {
     /// returns `(axis, is_child, parent_c0, parent_c1, shift)`.
     fn dual_crossing_periodic(&self, a: u32, b: u32) -> Option<(usize, bool, u32, u32, [f64; 3])> {
         let (ia, ib) = (self.center_ijk(a)?, self.center_ijk(b)?);
-        let axis = (0..3).find(|&k| ia[k].abs_diff(ib[k]) == 1 && (0..3).all(|m| m == k || ia[m] == ib[m]))?;
+        let axis = (0..3)
+            .find(|&k| ia[k].abs_diff(ib[k]) == 1 && (0..3).all(|m| m == k || ia[m] == ib[m]))?;
         let (plo, phi) = self.per_axis[axis]?;
         let lo_idx = ia[axis].min(ib[axis]);
         let mut p0 = ia;
         let mut p1 = ia;
         p0[axis] = 0;
         p1[axis] = 1;
-        let (c0, c1) = (self.center(p0[0], p0[1], p0[2]), self.center(p1[0], p1[1], p1[2]));
+        let (c0, c1) = (
+            self.center(p0[0], p0[1], p0[2]),
+            self.center(p1[0], p1[1], p1[2]),
+        );
         if lo_idx == 0 {
             Some((axis, false, c0, c1, [0.0; 3]))
         } else if lo_idx + 2 == self.n[axis] {
@@ -399,29 +442,87 @@ impl Lattice {
         let n = self.n;
         if vi < self.n_corners {
             let (nx, ny) = (n[0] + 1, n[1] + 1);
-            let (i, j, k) = ((vi % nx) as i64, ((vi / nx) % ny) as i64, (vi / (nx * ny)) as i64);
-            for (di, dj, dk) in [(-1i64, 0i64, 0i64), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+            let (i, j, k) = (
+                (vi % nx) as i64,
+                ((vi / nx) % ny) as i64,
+                (vi / (nx * ny)) as i64,
+            );
+            for (di, dj, dk) in [
+                (-1i64, 0i64, 0i64),
+                (1, 0, 0),
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+            ] {
                 let (a, b, c) = (i + di, j + dj, k + dk);
-                if a >= 0 && b >= 0 && c >= 0 && a <= n[0] as i64 && b <= n[1] as i64 && c <= n[2] as i64 {
+                if a >= 0
+                    && b >= 0
+                    && c >= 0
+                    && a <= n[0] as i64
+                    && b <= n[1] as i64
+                    && c <= n[2] as i64
+                {
                     out.push(self.corner(a as usize, b as usize, c as usize));
                 }
             }
-            for (di, dj, dk) in [(-1i64, -1i64, -1i64), (0, -1, -1), (-1, 0, -1), (0, 0, -1), (-1, -1, 0), (0, -1, 0), (-1, 0, 0), (0, 0, 0)] {
+            for (di, dj, dk) in [
+                (-1i64, -1i64, -1i64),
+                (0, -1, -1),
+                (-1, 0, -1),
+                (0, 0, -1),
+                (-1, -1, 0),
+                (0, -1, 0),
+                (-1, 0, 0),
+                (0, 0, 0),
+            ] {
                 let (a, b, c) = (i + di, j + dj, k + dk);
-                if a >= 0 && b >= 0 && c >= 0 && a < n[0] as i64 && b < n[1] as i64 && c < n[2] as i64 {
+                if a >= 0
+                    && b >= 0
+                    && c >= 0
+                    && a < n[0] as i64
+                    && b < n[1] as i64
+                    && c < n[2] as i64
+                {
                     out.push(self.center(a as usize, b as usize, c as usize));
                 }
             }
         } else {
             let c = vi - self.n_corners;
-            let (i, j, k) = ((c % n[0]) as i64, ((c / n[0]) % n[1]) as i64, (c / (n[0] * n[1])) as i64);
-            for (di, dj, dk) in [(-1i64, 0i64, 0i64), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+            let (i, j, k) = (
+                (c % n[0]) as i64,
+                ((c / n[0]) % n[1]) as i64,
+                (c / (n[0] * n[1])) as i64,
+            );
+            for (di, dj, dk) in [
+                (-1i64, 0i64, 0i64),
+                (1, 0, 0),
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+            ] {
                 let (a, b, cc) = (i + di, j + dj, k + dk);
-                if a >= 0 && b >= 0 && cc >= 0 && a < n[0] as i64 && b < n[1] as i64 && cc < n[2] as i64 {
+                if a >= 0
+                    && b >= 0
+                    && cc >= 0
+                    && a < n[0] as i64
+                    && b < n[1] as i64
+                    && cc < n[2] as i64
+                {
                     out.push(self.center(a as usize, b as usize, cc as usize));
                 }
             }
-            for (di, dj, dk) in [(0i64, 0i64, 0i64), (1, 0, 0), (0, 1, 0), (1, 1, 0), (0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 1)] {
+            for (di, dj, dk) in [
+                (0i64, 0i64, 0i64),
+                (1, 0, 0),
+                (0, 1, 0),
+                (1, 1, 0),
+                (0, 0, 1),
+                (1, 0, 1),
+                (0, 1, 1),
+                (1, 1, 1),
+            ] {
                 out.push(self.corner((i + di) as usize, (j + dj) as usize, (k + dk) as usize));
             }
         }
@@ -429,7 +530,11 @@ impl Lattice {
 }
 
 /// Runs `f(range)` on fixed-size blocks of `0..n` in parallel and returns the results in order.
-fn par_blocks<T: Send, F: Fn(std::ops::Range<usize>) -> T + Sync>(n: usize, min_block: usize, f: F) -> Vec<T> {
+fn par_blocks<T: Send, F: Fn(std::ops::Range<usize>) -> T + Sync>(
+    n: usize,
+    min_block: usize,
+    f: F,
+) -> Vec<T> {
     if n == 0 {
         return Vec::new();
     }
@@ -482,7 +587,13 @@ impl Surfaces<'_> {
     fn bisect(&self, s: usize, p0: [f64; 3], p1: [f64; 3]) -> Cut {
         let c0 = self.class(s, p0);
         let (mut lo, mut hi) = (0.0f64, 1.0f64);
-        let at = |t: f64| [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]), p0[2] + t * (p1[2] - p0[2])];
+        let at = |t: f64| {
+            [
+                p0[0] + t * (p1[0] - p0[0]),
+                p0[1] + t * (p1[1] - p0[1]),
+                p0[2] + t * (p1[2] - p0[2]),
+            ]
+        };
         for _ in 0..44 {
             let mid = 0.5 * (lo + hi);
             if self.class(s, at(mid)) == c0 {
@@ -492,7 +603,12 @@ impl Surfaces<'_> {
             }
         }
         let t = 0.5 * (lo + hi);
-        Cut { t, p: at(t), inside: at(lo), outside: at(hi) }
+        Cut {
+            t,
+            p: at(t),
+            inside: at(lo),
+            outside: at(hi),
+        }
     }
     /// Classes of a point found on a bracket: zero for every surface whose side changes across it (the surface it was found on, and any
     /// other that coincides there, such as the second boundary of an interface), the side for the others.
@@ -574,10 +690,13 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     };
 
     // 1. the region at every lattice vertex, and from it the class for every cutting surface: -1 inside, +1 outside
-    let mut reg_lat: Vec<i32> = par_blocks(nv, 20_000, |r| r.map(|v| sf.region(lat.pos(v as u32))).collect::<Vec<i32>>())
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut reg_lat: Vec<i32> = par_blocks(nv, 512, |r| {
+        r.map(|v| sf.region(lat.pos(v as u32)))
+            .collect::<Vec<i32>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     if has_periodic {
         for v in 0..lat.n_corners as u32 {
             let (p, _) = lat.parent_corner(v);
@@ -586,12 +705,14 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             }
         }
     }
-    let mut cls: Vec<Vec<i8>> = (0..ns).map(|s| reg_lat.iter().map(|&r| sf.sign(s, r)).collect()).collect();
+    let mut cls: Vec<Vec<i8>> = (0..ns)
+        .map(|s| reg_lat.iter().map(|&r| sf.sign(s, r)).collect())
+        .collect();
     lap("  mesh3d: classify vertices");
     crate::progress::check()?;
 
     // 2. warp vertices that are within alpha of an edge length of a surface onto it
-    let warps = par_blocks(nv, 20_000, |r| {
+    let warps = par_blocks(nv, 512, |r| {
         let mut out: Vec<(u32, [f64; 3], SurfaceSigns)> = vec![];
         let mut nb = Vec::with_capacity(14);
         for v in r {
@@ -599,7 +720,11 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             if has_periodic && lat.parent_corner(vu).0 != vu {
                 continue;
             }
-            let pmask = if has_periodic { (lat.plane_mask(vu) >> 3) & 0b111 } else { 0 };
+            let pmask = if has_periodic {
+                (lat.plane_mask(vu) >> 3) & 0b111
+            } else {
+                0
+            };
             let pv = lat.pos(vu);
             if pmask != 0 {
                 let mut pv_in = pv;
@@ -619,7 +744,9 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                 } else {
                     lat.neighbours(vu, &mut nb);
                     nb.retain(|&w| {
-                        let Some(w_ijk) = lat.corner_ijk(w) else { return false };
+                        let Some(w_ijk) = lat.corner_ijk(w) else {
+                            return false;
+                        };
                         (0..3).all(|a| (pmask & (1 << a)) == 0 || w_ijk[a] == 1)
                     });
                     let mut best: Option<(f64, Cut)> = None;
@@ -634,7 +761,11 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                             continue;
                         }
                         let elen = len3(sub3(pw_in, pv_in));
-                        let pa = [pv_in[0] + alpha * (pw_in[0] - pv_in[0]), pv_in[1] + alpha * (pw_in[1] - pv_in[1]), pv_in[2] + alpha * (pw_in[2] - pv_in[2])];
+                        let pa = [
+                            pv_in[0] + alpha * (pw_in[0] - pv_in[0]),
+                            pv_in[1] + alpha * (pw_in[1] - pv_in[1]),
+                            pv_in[2] + alpha * (pw_in[2] - pv_in[2]),
+                        ];
                         if sf.class(0, pa) != 1 {
                             let c = sf.bisect(0, pv_in, pw_in);
                             if c.t < alpha {
@@ -671,7 +802,11 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                 for s in 0..ns {
                     let (cv, cw) = (cls[s][v], cw_all(s));
                     if cw != cv {
-                        let pa = [pv[0] + alpha * (pw[0] - pv[0]), pv[1] + alpha * (pw[1] - pv[1]), pv[2] + alpha * (pw[2] - pv[2])];
+                        let pa = [
+                            pv[0] + alpha * (pw[0] - pv[0]),
+                            pv[1] + alpha * (pw[1] - pv[1]),
+                            pv[2] + alpha * (pw[2] - pv[2]),
+                        ];
                         if sf.class(s, pa) != cv {
                             let c = sf.bisect(s, pv, pw);
                             if c.t < alpha {
@@ -726,16 +861,40 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     // a warp that puts all four vertices of a lattice tetrahedron on one surface would leave a flat tetrahedron: undo the largest of the
     // warps in it, and repeat
     for _round in 0..6 {
-        let flat = par_blocks(n[0] * n[1] * n[2], 4_000, |range| {
+        let flat = par_blocks(n[0] * n[1] * n[2], 256, |range| {
             let mut undo: Vec<u32> = vec![];
             for c in range {
                 let (i, j, k) = (c % n[0], (c / n[0]) % n[1], c / (n[0] * n[1]));
                 let a = lat.center(i, j, k);
                 for axis in 0..3 {
                     let (b, corners): (u32, [u32; 4]) = match axis {
-                        0 if i + 1 < n[0] => (lat.center(i + 1, j, k), [lat.corner(i + 1, j, k), lat.corner(i + 1, j + 1, k), lat.corner(i + 1, j + 1, k + 1), lat.corner(i + 1, j, k + 1)]),
-                        1 if j + 1 < n[1] => (lat.center(i, j + 1, k), [lat.corner(i, j + 1, k), lat.corner(i + 1, j + 1, k), lat.corner(i + 1, j + 1, k + 1), lat.corner(i, j + 1, k + 1)]),
-                        2 if k + 1 < n[2] => (lat.center(i, j, k + 1), [lat.corner(i, j, k + 1), lat.corner(i + 1, j, k + 1), lat.corner(i + 1, j + 1, k + 1), lat.corner(i, j + 1, k + 1)]),
+                        0 if i + 1 < n[0] => (
+                            lat.center(i + 1, j, k),
+                            [
+                                lat.corner(i + 1, j, k),
+                                lat.corner(i + 1, j + 1, k),
+                                lat.corner(i + 1, j + 1, k + 1),
+                                lat.corner(i + 1, j, k + 1),
+                            ],
+                        ),
+                        1 if j + 1 < n[1] => (
+                            lat.center(i, j + 1, k),
+                            [
+                                lat.corner(i, j + 1, k),
+                                lat.corner(i + 1, j + 1, k),
+                                lat.corner(i + 1, j + 1, k + 1),
+                                lat.corner(i, j + 1, k + 1),
+                            ],
+                        ),
+                        2 if k + 1 < n[2] => (
+                            lat.center(i, j, k + 1),
+                            [
+                                lat.corner(i, j, k + 1),
+                                lat.corner(i + 1, j, k + 1),
+                                lat.corner(i + 1, j + 1, k + 1),
+                                lat.corner(i, j + 1, k + 1),
+                            ],
+                        ),
                         _ => continue,
                     };
                     for e in 0..4 {
@@ -743,8 +902,13 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                         if !v.iter().any(|w| warped.contains_key(w)) {
                             continue;
                         }
-                        let pp: Vec<[f64; 3]> = v.iter().map(|&w| warped.get(&w).copied().unwrap_or_else(|| lat.pos(w))).collect();
-                        let vol = det3(sub3(pp[1], pp[0]), sub3(pp[2], pp[0]), sub3(pp[3], pp[0])).abs() / 6.0;
+                        let pp: Vec<[f64; 3]> = v
+                            .iter()
+                            .map(|&w| warped.get(&w).copied().unwrap_or_else(|| lat.pos(w)))
+                            .collect();
+                        let vol = det3(sub3(pp[1], pp[0]), sub3(pp[2], pp[0]), sub3(pp[3], pp[0]))
+                            .abs()
+                            / 6.0;
                         if vol < 2e-3 * hmin * hmin * hmin {
                             // the warped vertex that moved furthest
                             let mut best: Option<(f64, u32)> = None;
@@ -828,7 +992,10 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                 }
                 let mut t = ijk;
                 t[a] = n[a] - 2;
-                let (c_lo, c_hi) = (lat.center(ijk[0], ijk[1], ijk[2]), lat.center(t[0], t[1], t[2]));
+                let (c_lo, c_hi) = (
+                    lat.center(ijk[0], ijk[1], ijk[2]),
+                    lat.center(t[0], t[1], t[2]),
+                );
                 if (cls[0][c_lo as usize] >= 0) != (cls[0][c_hi as usize] >= 0) {
                     for w in [c_lo, c_hi] {
                         warped.remove(&w);
@@ -866,11 +1033,26 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             *slot = cls[s][v as usize];
         }
         let pmask = if has_periodic { lat.plane_mask(v) } else { 0 };
-        let canon_id = if pmask != 0 { lat.parent_corner(v).0 as u64 } else { v as u64 };
-        V { id: v as u64, canon_id, plane_mask: pmask, p: pos_of(v), cl, reg: known_region(v) }
+        let canon_id = if pmask != 0 {
+            lat.parent_corner(v).0 as u64
+        } else {
+            v as u64
+        };
+        V {
+            id: v as u64,
+            canon_id,
+            plane_mask: pmask,
+            p: pos_of(v),
+            cl,
+            reg: known_region(v),
+        }
     };
-    let parts = par_blocks(n[0] * n[1] * n[2], 4_000, |range| {
-        let mut part = Part { inner: vec![], surf: vec![], cuts: vec![] };
+    let parts = par_blocks(n[0] * n[1] * n[2], 256, |range| {
+        let mut part = Part {
+            inner: vec![],
+            surf: vec![],
+            cuts: vec![],
+        };
         let mut pieces: Vec<[V; 4]> = vec![];
         let mut next: Vec<[V; 4]> = vec![];
         for c in range {
@@ -878,15 +1060,44 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             let a = lat.center(i, j, k);
             for axis in 0..3 {
                 let (b, corners): (u32, [u32; 4]) = match axis {
-                    0 if i + 1 < n[0] => (lat.center(i + 1, j, k), [lat.corner(i + 1, j, k), lat.corner(i + 1, j + 1, k), lat.corner(i + 1, j + 1, k + 1), lat.corner(i + 1, j, k + 1)]),
-                    1 if j + 1 < n[1] => (lat.center(i, j + 1, k), [lat.corner(i, j + 1, k), lat.corner(i + 1, j + 1, k), lat.corner(i + 1, j + 1, k + 1), lat.corner(i, j + 1, k + 1)]),
-                    2 if k + 1 < n[2] => (lat.center(i, j, k + 1), [lat.corner(i, j, k + 1), lat.corner(i + 1, j, k + 1), lat.corner(i + 1, j + 1, k + 1), lat.corner(i, j + 1, k + 1)]),
+                    0 if i + 1 < n[0] => (
+                        lat.center(i + 1, j, k),
+                        [
+                            lat.corner(i + 1, j, k),
+                            lat.corner(i + 1, j + 1, k),
+                            lat.corner(i + 1, j + 1, k + 1),
+                            lat.corner(i + 1, j, k + 1),
+                        ],
+                    ),
+                    1 if j + 1 < n[1] => (
+                        lat.center(i, j + 1, k),
+                        [
+                            lat.corner(i, j + 1, k),
+                            lat.corner(i + 1, j + 1, k),
+                            lat.corner(i + 1, j + 1, k + 1),
+                            lat.corner(i, j + 1, k + 1),
+                        ],
+                    ),
+                    2 if k + 1 < n[2] => (
+                        lat.center(i, j, k + 1),
+                        [
+                            lat.corner(i, j, k + 1),
+                            lat.corner(i + 1, j, k + 1),
+                            lat.corner(i + 1, j + 1, k + 1),
+                            lat.corner(i, j + 1, k + 1),
+                        ],
+                    ),
                     _ => continue,
                 };
                 for e in 0..4 {
                     let v = [a, b, corners[e], corners[(e + 1) % 4]];
                     // the solid: nothing inside, nothing to cut, or cut
-                    let c0 = [cls[0][v[0] as usize], cls[0][v[1] as usize], cls[0][v[2] as usize], cls[0][v[3] as usize]];
+                    let c0 = [
+                        cls[0][v[0] as usize],
+                        cls[0][v[1] as usize],
+                        cls[0][v[2] as usize],
+                        cls[0][v[3] as usize],
+                    ];
                     if c0.iter().all(|&x| x >= 0) {
                         continue;
                     }
@@ -906,7 +1117,11 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                         }
                     }
                     if !straddles {
-                        let region = v.iter().map(|&w| known_region(w)).find(|&r| r >= 0).unwrap_or(-1);
+                        let region = v
+                            .iter()
+                            .map(|&w| known_region(w))
+                            .find(|&r| r >= 0)
+                            .unwrap_or(-1);
                         part.inner.push((v, region));
                         continue;
                     }
@@ -943,9 +1158,18 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                     for t in &pieces {
                         let region = t.iter().map(|w| w.reg).find(|&r| r >= 0).unwrap_or(-1);
                         if t.iter().all(|w| w.id & TAG == 0) {
-                            part.inner.push(([t[0].id as u32, t[1].id as u32, t[2].id as u32, t[3].id as u32], region));
+                            part.inner.push((
+                                [
+                                    t[0].id as u32,
+                                    t[1].id as u32,
+                                    t[2].id as u32,
+                                    t[3].id as u32,
+                                ],
+                                region,
+                            ));
                         } else {
-                            part.surf.push(([t[0].id, t[1].id, t[2].id, t[3].id], region));
+                            part.surf
+                                .push(([t[0].id, t[1].id, t[2].id, t[3].id], region));
                         }
                     }
                 }
@@ -976,7 +1200,14 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     }
     // the same cut point made by two blocks may differ in the last bits (bisected from either end): keep the smallest, so that the choice does
     // not depend on how the lattice was divided into blocks, that is on the number of threads (ADR 11)
-    cut_list.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1[0].total_cmp(&b.1[0]).then_with(|| a.1[1].total_cmp(&b.1[1])).then_with(|| a.1[2].total_cmp(&b.1[2]))));
+    cut_list.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            a.1[0]
+                .total_cmp(&b.1[0])
+                .then_with(|| a.1[1].total_cmp(&b.1[1]))
+                .then_with(|| a.1[2].total_cmp(&b.1[2]))
+        })
+    });
     cut_list.dedup_by_key(|c| c.0);
     let n_cuts = cut_list.len();
     let mut remap = vec![u32::MAX; nv];
@@ -992,9 +1223,17 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             next_id += 1;
             points.push(pos_of(v as u32));
             vflag.push((0..ns).any(|s| cls[s][v] == 0));
-            let pmask = if has_periodic { lat.plane_mask(v as u32) } else { 0 };
+            let pmask = if has_periodic {
+                lat.plane_mask(v as u32)
+            } else {
+                0
+            };
             v_plane_mask.push(pmask);
-            v_canon_key.push(if pmask != 0 { lat.parent_corner(v as u32).0 as u64 } else { v as u64 });
+            v_canon_key.push(if pmask != 0 {
+                lat.parent_corner(v as u32).0 as u64
+            } else {
+                v as u64
+            });
         }
     }
     let n_lattice_used = next_id as usize;
@@ -1006,7 +1245,10 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     }
     let vid = |k: u64| -> u32 {
         if k & TAG != 0 {
-            n_lattice_used as u32 + cut_list.binary_search_by_key(&k, |c| c.0).expect("cut point present") as u32
+            n_lattice_used as u32
+                + cut_list
+                    .binary_search_by_key(&k, |c| c.0)
+                    .expect("cut point present") as u32
         } else {
             remap[k as usize]
         }
@@ -1015,12 +1257,21 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     crate::progress::check()?;
 
     // 5. cells (oriented) with their regions
-    let mut raw: Vec<([u32; 4], i32)> = Vec::with_capacity(parts.iter().map(|p| p.inner.len() + p.surf.len()).sum());
+    let mut raw: Vec<([u32; 4], i32)> =
+        Vec::with_capacity(parts.iter().map(|p| p.inner.len() + p.surf.len()).sum());
     // all whole tetrahedra, then all cut ones, each in lattice order: the order must not depend on how the lattice was divided into blocks
     // (that is, on the number of threads), or the numbering of cells would (ADR 11)
     for p in &parts {
         for (t, r) in &p.inner {
-            raw.push(([remap[t[0] as usize], remap[t[1] as usize], remap[t[2] as usize], remap[t[3] as usize]], *r));
+            raw.push((
+                [
+                    remap[t[0] as usize],
+                    remap[t[1] as usize],
+                    remap[t[2] as usize],
+                    remap[t[3] as usize],
+                ],
+                *r,
+            ));
         }
     }
     for p in &parts {
@@ -1030,7 +1281,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     }
     drop(parts);
     let pts = &points;
-    let blocks = par_blocks(raw.len(), 20_000, |range| {
+    let blocks = par_blocks(raw.len(), 512, |range| {
         let mut out: Vec<([u32; 4], i32)> = Vec::with_capacity(range.len());
         for c in range {
             let (mut t, mut region) = raw[c];
@@ -1055,14 +1306,15 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     // a few ulp away from a warped vertex; the cells between the two are slivers of zero volume. Welding the ends of every edge that is
     // shorter than `eps` removes them without touching a cell of ordinary size (ADR 52).
     let eps2 = (1e-8 * hmin).powi(2);
-    let close: Vec<Vec<(u32, u32)>> = par_blocks(cells.len(), 20_000, |r| {
+    let close: Vec<Vec<(u32, u32)>> = par_blocks(cells.len(), 512, |r| {
         let mut out = vec![];
         for c in r {
             let t = cells[c].0;
             for i in 0..4 {
                 for j in i + 1..4 {
                     let (a, b) = (points[t[i] as usize], points[t[j] as usize]);
-                    if (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2) < eps2 {
+                    if (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2) < eps2
+                    {
                         out.push((t[i].min(t[j]), t[i].max(t[j])));
                     }
                 }
@@ -1085,12 +1337,18 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                 if (ma & mb) == 0 {
                     continue;
                 }
-                let (Some(ta), Some(tb)) = (by_canon.get(&v_canon_key[a as usize]), by_canon.get(&v_canon_key[b as usize])) else {
+                let (Some(ta), Some(tb)) = (
+                    by_canon.get(&v_canon_key[a as usize]),
+                    by_canon.get(&v_canon_key[b as usize]),
+                ) else {
                     continue;
                 };
                 for &ua in ta {
                     for &ub in tb {
-                        if ua != ub && (v_plane_mask[ua as usize] & 0b111) == (v_plane_mask[ub as usize] & 0b111) {
+                        if ua != ub
+                            && (v_plane_mask[ua as usize] & 0b111)
+                                == (v_plane_mask[ub as usize] & 0b111)
+                        {
                             extra_pairs.push((ua.min(ub), ua.max(ub)));
                         }
                     }
@@ -1144,7 +1402,10 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             if has_periodic {
                 let mut parent_rep_pos: HashMap<u64, [f64; 3]> = HashMap::new();
                 for u in 0..trial_points.len() as u32 {
-                    if find(&mut rep, u) == u && v_plane_mask[u as usize] != 0 && (v_plane_mask[u as usize] & 0b111) == 0 {
+                    if find(&mut rep, u) == u
+                        && v_plane_mask[u as usize] != 0
+                        && (v_plane_mask[u as usize] & 0b111) == 0
+                    {
                         parent_rep_pos.insert(v_canon_key[u as usize], trial_points[u as usize]);
                     }
                 }
@@ -1229,9 +1490,9 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             continue;
         }
         for skip in 0..4 {
-            let f: Vec<u32> = (0..4).filter(|&i| i != skip).map(|i| t[i]).collect();
+            let f = [(skip + 1) & 3, (skip + 2) & 3, (skip + 3) & 3].map(|i| t[i]);
             if f.iter().all(|&v| vflag[v as usize]) {
-                let mut k = [f[0], f[1], f[2]];
+                let mut k = f;
                 k.sort_unstable();
                 keyed.push((k, c as u32, skip as u8));
             }
@@ -1256,7 +1517,12 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                     m += 1;
                 }
             }
-            let (a, b, cc, d) = (points[f[0] as usize], points[f[1] as usize], points[f[2] as usize], points[t[skip as usize] as usize]);
+            let (a, b, cc, d) = (
+                points[f[0] as usize],
+                points[f[1] as usize],
+                points[f[2] as usize],
+                points[t[skip as usize] as usize],
+            );
             // the normal (b - a) x (c - a) must point away from the opposite vertex
             if det3(sub3(b, a), sub3(cc, a), sub3(d, a)) > 0.0 {
                 f.swap(1, 2);
@@ -1267,20 +1533,39 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             let r = cells[keyed[i].1 as usize].1;
             facets.push((outward(&keyed[i]), Some(r as u32), None));
         } else if j - i == 2 {
-            let (r1, r2) = (cells[keyed[i].1 as usize].1, cells[keyed[i + 1].1 as usize].1);
+            let (r1, r2) = (
+                cells[keyed[i].1 as usize].1,
+                cells[keyed[i + 1].1 as usize].1,
+            );
             if r1 != r2 {
                 let first = if r1 < r2 { i } else { i + 1 };
-                facets.push((outward(&keyed[first]), Some(r1.min(r2) as u32), Some(r1.max(r2) as u32)));
+                facets.push((
+                    outward(&keyed[first]),
+                    Some(r1.min(r2) as u32),
+                    Some(r1.max(r2) as u32),
+                ));
             }
         }
         i = j;
     }
     drop(keyed);
-    let flabels: Vec<i32> = par_blocks(facets.len(), 5_000, |r| {
+    let flabels: Vec<i32> = par_blocks(facets.len(), 512, |r| {
         r.map(|f| {
             let (tri, a, b) = &facets[f];
-            let (p0, p1, p2) = (points[tri[0] as usize], points[tri[1] as usize], points[tri[2] as usize]);
-            dom.boundary_label([(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0], *a, *b)
+            let (p0, p1, p2) = (
+                points[tri[0] as usize],
+                points[tri[1] as usize],
+                points[tri[2] as usize],
+            );
+            dom.boundary_label(
+                [
+                    (p0[0] + p1[0] + p2[0]) / 3.0,
+                    (p0[1] + p1[1] + p2[1]) / 3.0,
+                    (p0[2] + p1[2] + p2[2]) / 3.0,
+                ],
+                *a,
+                *b,
+            )
         })
         .collect::<Vec<i32>>()
     })
@@ -1307,15 +1592,32 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
         }
     }
     for (t, r) in &cells {
-        mesh.push_cell(CellType::Tet, &t.map(|v| new_id[v as usize]), dom.region_label(*r as u32));
+        mesh.push_cell(
+            CellType::Tet,
+            &t.map(|v| new_id[v as usize]),
+            dom.region_label(*r as u32),
+        );
     }
     for ((tri, _, _), &l) in facets.iter().zip(&flabels) {
         mesh.push_facet(&tri.map(|v| new_id[v as usize]), l);
     }
-    let mut report = Report3d { lattice_vertices: nv, warped: n_warped, cut_points: n_cuts, cells: mesh.n_cells(), refined: 0, curve: None };
+    let mut report = Report3d {
+        lattice_vertices: nv,
+        warped: n_warped,
+        cut_points: n_cuts,
+        cells: mesh.n_cells(),
+        refined: 0,
+        curve: None,
+    };
 
     // 8. local refinement inside regions that ask for a finer element size
-    let local: Vec<(u32, f64)> = (0..nreg as u32).filter_map(|r| dom.region_size(r).filter(|&hb| hb > 0.0 && hb < 0.999 * spec.h).map(|hb| (r, hb))).collect();
+    let local: Vec<(u32, f64)> = (0..nreg as u32)
+        .filter_map(|r| {
+            dom.region_size(r)
+                .filter(|&hb| hb > 0.0 && hb < 0.999 * spec.h)
+                .map(|hb| (r, hb))
+        })
+        .collect();
     let faces = dom.asks_size_at();
     if local.is_empty() && !faces {
         crate::mesh::SimplexMesh::from_cells(&mesh)?.check()?;
@@ -1327,20 +1629,35 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             None => spec.h,
         };
         // the sizes of faces (ADR 83): graded away from the face
-        if faces { dom.size_at(p).map_or(s, |f| s.min(f)) } else { s }
-    };
-    let project = |mid: [f64; 3], pa: [f64; 3], pb: [f64; 3], _kind: super::refine3d::EdgeKind| -> [f64; 3] {
-        let len = len3(sub3(pb, pa));
-        match dom.project_edge(mid, pa, pb) {
-            Some(q) if len3(sub3(q, mid)) <= 0.5 * len => q,
-            _ => mid,
+        if faces {
+            dom.size_at(p).map_or(s, |f| s.min(f))
+        } else {
+            s
         }
     };
+    let project =
+        |mid: [f64; 3], pa: [f64; 3], pb: [f64; 3], _kind: super::refine3d::EdgeKind| -> [f64; 3] {
+            let len = len3(sub3(pb, pa));
+            match dom.project_edge(mid, pa, pb) {
+                Some(q) if len3(sub3(q, mid)) <= 0.5 * len => q,
+                _ => mid,
+            }
+        };
     let refine_cap = spec.max_cells.unwrap_or(60_000_000 / 12);
-    let (mesh, rr) = super::refine3d::refine_to_size_periodic(&mesh, &size, &project, 1.3, refine_cap, &periodic_axes)?;
+    let (mesh, rr) = super::refine3d::refine_to_size_periodic(
+        &mesh,
+        &size,
+        &project,
+        1.3,
+        refine_cap,
+        &periodic_axes,
+    )?;
     if let Some(mc) = spec.max_cells {
         if mesh.n_cells() > mc {
-            return Err(format!("3D mesh exceeds max_cells limit: cells={} > max_cells={mc}", mesh.n_cells()));
+            return Err(format!(
+                "3D mesh exceeds max_cells limit: cells={} > max_cells={mc}",
+                mesh.n_cells()
+            ));
         }
     }
     report.cells = rr.cells_after;
@@ -1354,13 +1671,21 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
 /// The region of a piece none of whose vertices is known to lie in one: the region at the centroid, else at points between the centroid
 /// and the corners. `-1` if all of them are in the void (a sliver outside the model).
 fn resolve_region(dom: &dyn Domain3, q: &[[f64; 3]; 4]) -> i32 {
-    let cen = [(q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4.0, (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4.0, (q[0][2] + q[1][2] + q[2][2] + q[3][2]) / 4.0];
+    let cen = [
+        (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4.0,
+        (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4.0,
+        (q[0][2] + q[1][2] + q[2][2] + q[3][2]) / 4.0,
+    ];
     if let Some(r) = dom.region_at(cen) {
         return r as i32;
     }
     for f in [0.25, 0.5, 0.75] {
         for p in q {
-            let x = [cen[0] + f * (p[0] - cen[0]), cen[1] + f * (p[1] - cen[1]), cen[2] + f * (p[2] - cen[2])];
+            let x = [
+                cen[0] + f * (p[0] - cen[0]),
+                cen[1] + f * (p[1] - cen[1]),
+                cen[2] + f * (p[2] - cen[2]),
+            ];
             if let Some(r) = dom.region_at(x) {
                 return r as i32;
             }
@@ -1392,7 +1717,12 @@ fn clip_piece(
         }
     }
     if ins.is_empty() && outs.is_empty() {
-        let vol6 = det3(sub3(t[1].p, t[0].p), sub3(t[2].p, t[0].p), sub3(t[3].p, t[0].p)).abs();
+        let vol6 = det3(
+            sub3(t[1].p, t[0].p),
+            sub3(t[2].p, t[0].p),
+            sub3(t[3].p, t[0].p),
+        )
+        .abs();
         let h_min = lat.h[0].min(lat.h[1]).min(lat.h[2]);
         if vol6 > 1e-6 * h_min * h_min * h_min {
             let cen = [
@@ -1415,7 +1745,9 @@ fn clip_piece(
     }
     let mut cut = |a: &V, b: &V| -> V {
         if s == 0 && (a.id & TAG == 0) && (b.id & TAG == 0) {
-            if let Some((axis, is_child, c0, c1, shift)) = lat.dual_crossing_periodic(a.id as u32, b.id as u32) {
+            if let Some((axis, is_child, c0, c1, shift)) =
+                lat.dual_crossing_periodic(a.id as u32, b.id as u32)
+            {
                 let mut cp = sf.bisect(0, lat.pos(c0), lat.pos(c1));
                 if (cp.t - 0.5).abs() <= 1e-5 {
                     let (plo, phi) = lat.per_axis[axis].unwrap();
@@ -1431,13 +1763,24 @@ fn clip_piece(
                         (cp.p, 1u8 << (axis + 3))
                     };
                     cuts.push((id, p, canon_id, pmask));
-                    return V { id, canon_id, plane_mask: pmask, p, cl, reg: -2 };
+                    return V {
+                        id,
+                        canon_id,
+                        plane_mask: pmask,
+                        p,
+                        cl,
+                        reg: -2,
+                    };
                 }
             }
         }
         let shared_planes = a.plane_mask & b.plane_mask;
         let shared_child = shared_planes & 0b111;
-        let (lo, hi) = if (a.canon_id, a.id) < (b.canon_id, b.id) { (a, b) } else { (b, a) };
+        let (lo, hi) = if (a.canon_id, a.id) < (b.canon_id, b.id) {
+            (a, b)
+        } else {
+            (b, a)
+        };
         let id = cut_id(lo.id, hi.id, s);
         let canon_id = if shared_planes != 0 && lo.canon_id != hi.canon_id {
             cut_id(lo.canon_id, hi.canon_id, s)
@@ -1455,7 +1798,8 @@ fn clip_piece(
             let mut p0 = sub3(lo.p, shift);
             let mut p1 = sub3(hi.p, shift);
             for k in 0..3 {
-                if ((shared_planes & ((1 << k) | (1 << (k + 3)))) != 0) && lat.per_axis[k].is_some() {
+                if ((shared_planes & ((1 << k) | (1 << (k + 3)))) != 0) && lat.per_axis[k].is_some()
+                {
                     let plo = lat.per_axis[k].unwrap().0;
                     p0[k] = plo + 1e-11 * lat.h[k];
                     p1[k] = plo + 1e-11 * lat.h[k];
@@ -1479,7 +1823,14 @@ fn clip_piece(
                 }
             }
             cuts.push((id, p, canon_id, shared_planes));
-            V { id, canon_id, plane_mask: shared_planes, p, cl, reg: -2 }
+            V {
+                id,
+                canon_id,
+                plane_mask: shared_planes,
+                p,
+                cl,
+                reg: -2,
+            }
         } else if shared_planes != 0 {
             let mut p0 = lo.p;
             let mut p1 = hi.p;
@@ -1503,12 +1854,26 @@ fn clip_piece(
                 }
             }
             cuts.push((id, c.p, canon_id, shared_planes));
-            V { id, canon_id, plane_mask: shared_planes, p: c.p, cl, reg: -2 }
+            V {
+                id,
+                canon_id,
+                plane_mask: shared_planes,
+                p: c.p,
+                cl,
+                reg: -2,
+            }
         } else {
             let c = sf.bisect(s, lo.p, hi.p);
             let cl = sf.cut_classes(&c);
             cuts.push((id, c.p, canon_id, shared_planes));
-            V { id, canon_id, plane_mask: shared_planes, p: c.p, cl, reg: -2 }
+            V {
+                id,
+                canon_id,
+                plane_mask: shared_planes,
+                p: c.p,
+                cl,
+                reg: -2,
+            }
         }
     };
     let mut tmp: Vec<[V; 4]> = vec![];
@@ -1522,7 +1887,11 @@ fn clip_piece(
             tmp.push([ins[0].clone(), c1, c2, ons[0].clone()]);
         }
         (1, 3) => {
-            let (c1, c2, c3) = (cut(&ins[0], &outs[0]), cut(&ins[0], &outs[1]), cut(&ins[0], &outs[2]));
+            let (c1, c2, c3) = (
+                cut(&ins[0], &outs[0]),
+                cut(&ins[0], &outs[1]),
+                cut(&ins[0], &outs[2]),
+            );
             tmp.push([ins[0].clone(), c1, c2, c3]);
         }
         (2, 1) => {
@@ -1540,11 +1909,21 @@ fn clip_piece(
                 cut(&ins[1], &outs[0]),
                 cut(&ins[1], &outs[1]),
             );
-            split_prism([ins[0].clone(), c11, c12, ins[1].clone(), c21, c22], &mut tmp);
+            split_prism(
+                [ins[0].clone(), c11, c12, ins[1].clone(), c21, c22],
+                &mut tmp,
+            );
         }
         (3, 1) => {
-            let (c1, c2, c3) = (cut(&ins[0], &outs[0]), cut(&ins[1], &outs[0]), cut(&ins[2], &outs[0]));
-            split_prism([ins[0].clone(), ins[1].clone(), ins[2].clone(), c1, c2, c3], &mut tmp);
+            let (c1, c2, c3) = (
+                cut(&ins[0], &outs[0]),
+                cut(&ins[1], &outs[0]),
+                cut(&ins[2], &outs[0]),
+            );
+            split_prism(
+                [ins[0].clone(), ins[1].clone(), ins[2].clone(), c1, c2, c3],
+                &mut tmp,
+            );
         }
         _ => unreachable!(),
     }
@@ -1559,19 +1938,49 @@ mod sec22_tests {
     fn sec22_lattice_dims_rejects_64bit_wrap_and_60m_cap() {
         assert_eq!(DEFAULT_MAX_LATTICE_TETS, 60_000_000);
         // Valid coarse lattice
-        let (n, _hh, _nc) = checked_lattice_dims([1.0, 1.0, 1.0], [0.25, 0.25, 0.25], [1.0; 3], DEFAULT_MAX_LATTICE_TETS).unwrap();
+        let (n, _hh, _nc) = checked_lattice_dims(
+            [1.0, 1.0, 1.0],
+            [0.25, 0.25, 0.25],
+            [1.0; 3],
+            DEFAULT_MAX_LATTICE_TETS,
+        )
+        .unwrap();
         assert_eq!(n, [6, 6, 6]);
 
         // Over 60M tet cap: 200^3 * 12 = 96M > 60M
-        let err_cap = checked_lattice_dims([1.0, 1.0, 1.0], [0.005, 0.005, 0.005], [1.0; 3], DEFAULT_MAX_LATTICE_TETS).unwrap_err();
+        let err_cap = checked_lattice_dims(
+            [1.0, 1.0, 1.0],
+            [0.005, 0.005, 0.005],
+            [1.0; 3],
+            DEFAULT_MAX_LATTICE_TETS,
+        )
+        .unwrap_err();
         assert!(err_cap.contains("60 million"), "got: {err_cap}");
 
         // Huge axis ratio that would wrap u64 multiplication `(2^22)^3 = 2^66` or float->usize saturation
-        let err_wrap = checked_lattice_dims([1.0, 1.0, 1.0], [1e-12, 1e-12, 1e-12], [1.0; 3], DEFAULT_MAX_LATTICE_TETS).unwrap_err();
-        assert!(err_wrap.contains("exceed") || err_wrap.contains("million"), "got: {err_wrap}");
+        let err_wrap = checked_lattice_dims(
+            [1.0, 1.0, 1.0],
+            [1e-12, 1e-12, 1e-12],
+            [1.0; 3],
+            DEFAULT_MAX_LATTICE_TETS,
+        )
+        .unwrap_err();
+        assert!(
+            err_wrap.contains("exceed") || err_wrap.contains("million"),
+            "got: {err_wrap}"
+        );
 
-        let err_mul = checked_lattice_dims([1000.0, 1000.0, 1000.0], [1e-4, 1e-4, 1e-4], [1.0; 3], DEFAULT_MAX_LATTICE_TETS).unwrap_err();
-        assert!(err_mul.contains("million") || err_mul.contains("overflow"), "got: {err_mul}");
+        let err_mul = checked_lattice_dims(
+            [1000.0, 1000.0, 1000.0],
+            [1e-4, 1e-4, 1e-4],
+            [1.0; 3],
+            DEFAULT_MAX_LATTICE_TETS,
+        )
+        .unwrap_err();
+        assert!(
+            err_mul.contains("million") || err_mul.contains("overflow"),
+            "got: {err_mul}"
+        );
     }
 }
 
@@ -1589,7 +1998,13 @@ mod tests {
 
     impl Domain3 for GridRegionsDomain {
         fn region_at(&self, p: [f64; 3]) -> Option<u32> {
-            if p[0] < 0.0 || p[0] > self.nx as f64 || p[1] < 0.0 || p[1] > self.ny as f64 || p[2] < 0.0 || p[2] > self.nz as f64 {
+            if p[0] < 0.0
+                || p[0] > self.nx as f64
+                || p[1] < 0.0
+                || p[1] > self.ny as f64
+                || p[2] < 0.0
+                || p[2] > self.nz as f64
+            {
                 return None;
             }
             let ix = (p[0].floor() as isize).clamp(0, self.nx as isize - 1) as usize;
@@ -1607,7 +2022,10 @@ mod tests {
             let ix = ru % self.nx;
             let iy = (ru / self.nx) % self.ny;
             let iz = ru / (self.nx * self.ny);
-            ([ix as f64, iy as f64, iz as f64], [(ix + 1) as f64, (iy + 1) as f64, (iz + 1) as f64])
+            (
+                [ix as f64, iy as f64, iz as f64],
+                [(ix + 1) as f64, (iy + 1) as f64, (iz + 1) as f64],
+            )
         }
 
         fn region_size(&self, _r: u32) -> Option<f64> {
@@ -1634,17 +2052,31 @@ mod tests {
     #[test]
     fn meshes_110_distinct_regions_without_surface_cap_truncation() {
         // 11 x 10 x 1 = 110 distinct regions (111 cutting surfaces > 64 inline cap).
-        let dom = GridRegionsDomain { nx: 11, ny: 10, nz: 1 };
-        let spec = Spec3d { h: 1.0, alpha: 0.3, min_layers: 0.0, max_cells: None };
+        let dom = GridRegionsDomain {
+            nx: 11,
+            ny: 10,
+            nz: 1,
+        };
+        let spec = Spec3d {
+            h: 1.0,
+            alpha: 0.3,
+            min_layers: 0.0,
+            max_cells: None,
+        };
         let (mesh, report) = mesh_3d(&dom, &spec).expect("meshing 110 regions must succeed");
         assert!(report.cells > 0);
         assert_eq!(mesh.n_cells(), report.cells);
 
         let sm = crate::mesh::SimplexMesh::from_cells(&mesh).expect("convert to SimplexMesh");
-        sm.check().expect("110-region mesh must pass integrity checks");
+        sm.check()
+            .expect("110-region mesh must pass integrity checks");
 
         let labels: BTreeSet<i32> = mesh.label.iter().copied().collect();
-        assert_eq!(labels.len(), 110, "expected all 110 distinct regions present in mesh");
+        assert_eq!(
+            labels.len(),
+            110,
+            "expected all 110 distinct regions present in mesh"
+        );
         for r in 1..=110i32 {
             assert!(labels.contains(&r), "missing region label {r}");
         }
@@ -1659,6 +2091,9 @@ mod tests {
             let p3 = mesh.points[vs[3] as usize];
             total_vol += det3(sub3(p1, p0), sub3(p2, p0), sub3(p3, p0)) / 6.0;
         }
-        assert!((total_vol - 110.0).abs() < 1e-6, "volume mismatch: {total_vol}");
+        assert!(
+            (total_vol - 110.0).abs() < 1e-6,
+            "volume mismatch: {total_vol}"
+        );
     }
 }

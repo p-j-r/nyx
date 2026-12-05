@@ -43,7 +43,11 @@ pub fn rect_tri(xs: &[f64], ys: &[f64]) -> SimplexMesh<2> {
 
 /// Uniform `nx x ny` cells over `[x0, x1] x [y0, y1]`.
 pub fn box_tri(b: [[f64; 2]; 2], nx: usize, ny: usize) -> SimplexMesh<2> {
-    let lin = |lo: f64, hi: f64, n: usize| (0..=n).map(|i| lo + (hi - lo) * i as f64 / n as f64).collect::<Vec<_>>();
+    let lin = |lo: f64, hi: f64, n: usize| {
+        (0..=n)
+            .map(|i| lo + (hi - lo) * i as f64 / n as f64)
+            .collect::<Vec<_>>()
+    };
     rect_tri(&lin(b[0][0], b[0][1], nx), &lin(b[1][0], b[1][1], ny))
 }
 
@@ -62,7 +66,14 @@ pub fn brick_tet(xs: &[f64], ys: &[f64], zs: &[f64]) -> SimplexMesh<3> {
     }
     let id = |i: usize, j: usize, k: usize| ((k * ny + j) * nx + i) as u32;
     // the six monotone paths from corner (0,0,0) to (1,1,1)
-    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    const PERMS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
     for k in 0..nz - 1 {
         for j in 0..ny - 1 {
             for i in 0..nx - 1 {
@@ -88,27 +99,66 @@ pub fn brick_tet(xs: &[f64], ys: &[f64], zs: &[f64]) -> SimplexMesh<3> {
     let mut pending: Vec<([u32; 4], i32)> = Vec::new();
     for k in 0..nz - 1 {
         for j in 0..ny - 1 {
-            pending.push(([id(0, j, k), id(0, j + 1, k), id(0, j + 1, k + 1), id(0, j, k + 1)], side_label(0, false)));
             pending.push((
-                [id(nx - 1, j, k), id(nx - 1, j + 1, k), id(nx - 1, j + 1, k + 1), id(nx - 1, j, k + 1)],
+                [
+                    id(0, j, k),
+                    id(0, j + 1, k),
+                    id(0, j + 1, k + 1),
+                    id(0, j, k + 1),
+                ],
+                side_label(0, false),
+            ));
+            pending.push((
+                [
+                    id(nx - 1, j, k),
+                    id(nx - 1, j + 1, k),
+                    id(nx - 1, j + 1, k + 1),
+                    id(nx - 1, j, k + 1),
+                ],
                 side_label(0, true),
             ));
         }
     }
     for k in 0..nz - 1 {
         for i in 0..nx - 1 {
-            pending.push(([id(i, 0, k), id(i + 1, 0, k), id(i + 1, 0, k + 1), id(i, 0, k + 1)], side_label(1, false)));
             pending.push((
-                [id(i, ny - 1, k), id(i + 1, ny - 1, k), id(i + 1, ny - 1, k + 1), id(i, ny - 1, k + 1)],
+                [
+                    id(i, 0, k),
+                    id(i + 1, 0, k),
+                    id(i + 1, 0, k + 1),
+                    id(i, 0, k + 1),
+                ],
+                side_label(1, false),
+            ));
+            pending.push((
+                [
+                    id(i, ny - 1, k),
+                    id(i + 1, ny - 1, k),
+                    id(i + 1, ny - 1, k + 1),
+                    id(i, ny - 1, k + 1),
+                ],
                 side_label(1, true),
             ));
         }
     }
     for j in 0..ny - 1 {
         for i in 0..nx - 1 {
-            pending.push(([id(i, j, 0), id(i + 1, j, 0), id(i + 1, j + 1, 0), id(i, j + 1, 0)], side_label(2, false)));
             pending.push((
-                [id(i, j, nz - 1), id(i + 1, j, nz - 1), id(i + 1, j + 1, nz - 1), id(i, j + 1, nz - 1)],
+                [
+                    id(i, j, 0),
+                    id(i + 1, j, 0),
+                    id(i + 1, j + 1, 0),
+                    id(i, j + 1, 0),
+                ],
+                side_label(2, false),
+            ));
+            pending.push((
+                [
+                    id(i, j, nz - 1),
+                    id(i + 1, j, nz - 1),
+                    id(i + 1, j + 1, nz - 1),
+                    id(i, j + 1, nz - 1),
+                ],
                 side_label(2, true),
             ));
         }
@@ -121,7 +171,11 @@ pub fn brick_tet(xs: &[f64], ys: &[f64], zs: &[f64]) -> SimplexMesh<3> {
 
 /// Uniform `nx x ny x nz` bricks over the box `b`.
 pub fn box_tet(b: [[f64; 2]; 3], n: [usize; 3]) -> SimplexMesh<3> {
-    let lin = |a: usize| (0..=n[a]).map(|i| b[a][0] + (b[a][1] - b[a][0]) * i as f64 / n[a] as f64).collect::<Vec<_>>();
+    let lin = |a: usize| {
+        (0..=n[a])
+            .map(|i| b[a][0] + (b[a][1] - b[a][0]) * i as f64 / n[a] as f64)
+            .collect::<Vec<_>>()
+    };
     brick_tet(&lin(0), &lin(1), &lin(2))
 }
 
@@ -149,7 +203,9 @@ impl<const D: usize> Field<D> for Gaussian<D> {
     }
     fn gradient(&self, x: &[f64; D]) -> [f64; D] {
         let f = self.value(x);
-        std::array::from_fn(|a| -2.0 * (x[a] - self.centre[a]) / (self.width[a] * self.width[a]) * f)
+        std::array::from_fn(|a| {
+            -2.0 * (x[a] - self.centre[a]) / (self.width[a] * self.width[a]) * f
+        })
     }
     fn hessian(&self, x: &[f64; D]) -> Sym<D> {
         let f = self.value(x);
@@ -255,8 +311,15 @@ mod tests {
 
     #[test]
     fn analytic_derivatives_match_finite_differences() {
-        let g = Gaussian::<2> { centre: [0.3, 0.6], width: [0.2, 0.05] };
-        let l = Layer::<3> { axis: 1, at: 0.4, delta: 0.1 };
+        let g = Gaussian::<2> {
+            centre: [0.3, 0.6],
+            width: [0.2, 0.05],
+        };
+        let l = Layer::<3> {
+            axis: 1,
+            at: 0.4,
+            delta: 0.1,
+        };
         let x2 = [0.35, 0.58];
         let x3 = [0.1, 0.45, 0.9];
         let h = 1e-5;
@@ -272,6 +335,9 @@ mod tests {
         let (mut p, mut q) = (x3, x3);
         p[1] += h;
         q[1] -= h;
-        assert!(((l.gradient(&p)[1] - l.gradient(&q)[1]) / (2.0 * h) - l.hessian(&x3)[1][1]).abs() < 1e-4);
+        assert!(
+            ((l.gradient(&p)[1] - l.gradient(&q)[1]) / (2.0 * h) - l.hessian(&x3)[1][1]).abs()
+                < 1e-4
+        );
     }
 }

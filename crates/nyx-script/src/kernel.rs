@@ -20,10 +20,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::local_pool::{on_print_sync, Checkout, Pool, PoolConfig, PoolError, ReplConfig, ResumeValue, TurnEvent};
+use crate::local_pool::{
+    on_print_sync, Checkout, Pool, PoolConfig, PoolError, ReplConfig, ResumeValue, TurnEvent,
+};
 use monty_types::{
-    CallArgs, DateTimeSource, ExcType, MontyException, MontyObject, MontyUuid, NameLookupResult, NamedValues, OsPolicy, ProcessTime, RandomSeed, RandomStart,
-    ResourceLimits, SleepMode,
+    CallArgs, DateTimeSource, ExcType, MontyException, MontyObject, MontyUuid, NameLookupResult,
+    NamedValues, OsPolicy, ProcessTime, RandomSeed, RandomStart, ResourceLimits, SleepMode,
 };
 use nyx_engine::Engine;
 use serde_json::{json, Value};
@@ -52,7 +54,9 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
 /// Parses a timeout in seconds into a [`Duration`] clamped to [`MAX_TIMEOUT`], rejecting non-finite or negative values.
 pub fn parse_timeout_secs(t: f64, field: &str) -> Result<Duration, String> {
     if !t.is_finite() || t < 0.0 {
-        return Err(format!("`{field}` must be a finite non-negative number of seconds, got {t}"));
+        return Err(format!(
+            "`{field}` must be a finite non-negative number of seconds, got {t}"
+        ));
     }
     let d = Duration::try_from_secs_f64(t)
         .map_err(|e| format!("`{field}` ({t} s) overflows Duration: {e}"))?;
@@ -61,7 +65,10 @@ pub fn parse_timeout_secs(t: f64, field: &str) -> Result<Duration, String> {
 
 /// Commands that discard the project or a part of it.
 pub fn is_destructive(name: &str) -> bool {
-    matches!(name, "project_new" | "project_load" | "project_open" | "store_open" | "open_results") || name.starts_with("remove_")
+    matches!(
+        name,
+        "project_new" | "project_load" | "project_open" | "store_open" | "open_results"
+    ) || name.starts_with("remove_")
 }
 
 /// Scans `src` for calls to destructive commands (`nyx.<cmd>(...)` or `nyx.call("<cmd>", ...)`).
@@ -113,7 +120,8 @@ pub fn destructive_commands(src: &str) -> Vec<String> {
 /// Commands that trigger outbound network requests (denied during sandboxed script execution).
 pub fn is_network_command(name: &str, args: &Value) -> bool {
     name == "fetch_material"
-        || (name == "search_remote_materials" && args.get("live").and_then(Value::as_bool) == Some(true))
+        || (name == "search_remote_materials"
+            && args.get("live").and_then(Value::as_bool) == Some(true))
 }
 
 /// What a script that is not finished is waiting for.
@@ -220,14 +228,31 @@ fn repl_config(engine: &Engine, limits: &Limits) -> Result<ReplConfig, String> {
 fn nyx_module(engine: &Engine) -> NamedValues {
     let mut names: Vec<String> = engine.catalog().into_iter().map(|c| c.name).collect();
     names.push("call".to_string());
-    let mut attrs: Vec<(MontyObject, MontyObject)> = names.iter().map(|n| (MontyObject::string(n.as_str()), MontyObject::function(n.as_str(), None))).collect();
+    let mut attrs: Vec<(MontyObject, MontyObject)> = names
+        .iter()
+        .map(|n| {
+            (
+                MontyObject::string(n.as_str()),
+                MontyObject::function(n.as_str(), None),
+            )
+        })
+        .collect();
     let aio = MontyObject::module(
         "nyx.aio",
         MontyUuid::from_u128(0x006e_7978_5f61_696f),
-        POLLABLE.iter().map(|n| (MontyObject::string(*n), MontyObject::async_function(format!("aio_{n}"), None))),
+        POLLABLE.iter().map(|n| {
+            (
+                MontyObject::string(*n),
+                MontyObject::async_function(format!("aio_{n}"), None),
+            )
+        }),
     );
     attrs.push((MontyObject::string("aio"), aio));
-    let module = MontyObject::module("nyx", MontyUuid::from_u128(0x6e79_785f_7363_7269_7074), attrs);
+    let module = MontyObject::module(
+        "nyx",
+        MontyUuid::from_u128(0x6e79_785f_7363_7269_7074),
+        attrs,
+    );
     let mut inputs = NamedValues::new();
     inputs.push("nyx", module);
     inputs
@@ -246,8 +271,14 @@ fn clean_exception(exc: &MontyException, script_name: &str) -> MontyException {
         .iter()
         .filter(|f| {
             f.filename != "<python-input-0>"
-                && !f.preview_line.as_deref().is_some_and(|l| l.contains("_nyx_host"))
-                && !f.frame_name.as_deref().is_some_and(|n| n.starts_with("_nyx_"))
+                && !f
+                    .preview_line
+                    .as_deref()
+                    .is_some_and(|l| l.contains("_nyx_host"))
+                && !f
+                    .frame_name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("_nyx_"))
         })
         .cloned()
         .map(|mut f| {
@@ -257,7 +288,8 @@ fn clean_exception(exc: &MontyException, script_name: &str) -> MontyException {
             f
         })
         .collect();
-    MontyException::with_traceback(exc.exc_type(), exc.message().map(str::to_owned), frames).with_data(exc.data().clone())
+    MontyException::with_traceback(exc.exc_type(), exc.message().map(str::to_owned), frames)
+        .with_data(exc.data().clone())
 }
 
 /// What the pool's error means to the person who wrote the script.
@@ -289,7 +321,10 @@ fn reply(name: &str, r: Result<Value, String>) -> ResumeValue {
 /// The command a call names, and its arguments as the engine's JSON (`nyx.call("cmd", {...})` names it first).
 fn command_of(name: &str, args: &CallArgs) -> Result<(String, Value), String> {
     if name == "call" {
-        let cmd = args.arg(0).and_then(|a| a.as_str().map(str::to_string)).ok_or("nyx.call needs the command name first")?;
+        let cmd = args
+            .arg(0)
+            .and_then(|a| a.as_str().map(str::to_string))
+            .ok_or("nyx.call needs the command name first")?;
         Ok((cmd, args_json(args, 1)?))
     } else {
         Ok((name.to_string(), args_json(args, 0)?))
@@ -305,21 +340,28 @@ fn start_poll(engine: &mut Engine, cmd: &str, a: &Value) -> Result<Option<Poll>,
         timeout,
     };
     match cmd {
-        "solve_run" | "convergence_check" | "mesh_build" | "export_results" | "open_results" | "circuit_sweep" => {
+        "solve_run" | "convergence_check" | "mesh_build" | "export_results" | "open_results"
+        | "circuit_sweep" => {
             if a.get("wait").and_then(Value::as_bool) == Some(false) {
                 return Ok(None);
             }
-            if cmd == "convergence_check" && a.get("dry_run").and_then(Value::as_bool) == Some(true) {
+            if cmd == "convergence_check" && a.get("dry_run").and_then(Value::as_bool) == Some(true)
+            {
                 return Ok(None);
             }
             let mut b = a.clone();
             b["wait"] = json!(false);
             let r = engine.call(cmd, &b).map_err(|e| e.to_string())?;
-            let job = r.get("job").and_then(Value::as_u64).ok_or_else(|| format!("{cmd} did not start a job: {r}"))?;
+            let job = r
+                .get("job")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("{cmd} did not start a job: {r}"))?;
             Ok(Some(mk_job(job, None)))
         }
         "job_wait" | "queue_wait" => {
-            let Some(job) = a.get("id").and_then(Value::as_u64) else { return Ok(None) }; // the engine says what is wrong with the arguments
+            let Some(job) = a.get("id").and_then(Value::as_u64) else {
+                return Ok(None);
+            }; // the engine says what is wrong with the arguments
             let timeout = match a.get("timeout_s") {
                 None | Some(Value::Null) => {
                     if cmd == "queue_wait" {
@@ -329,7 +371,10 @@ fn start_poll(engine: &mut Engine, cmd: &str, a: &Value) -> Result<Option<Poll>,
                 }
                 Some(v) => {
                     let Some(t) = v.as_f64() else {
-                        return Err("`timeout_s` must be a finite non-negative number of seconds".to_string());
+                        return Err(
+                            "`timeout_s` must be a finite non-negative number of seconds"
+                                .to_string(),
+                        );
                     };
                     Some(parse_timeout_secs(t, "timeout_s")?)
                 }
@@ -344,7 +389,9 @@ fn start_poll(engine: &mut Engine, cmd: &str, a: &Value) -> Result<Option<Poll>,
                 None | Some(Value::Null) => Ok(None),
                 Some(v) => {
                     let Some(t) = v.as_f64() else {
-                        return Err("`wait_s` must be a finite non-negative number of seconds".to_string());
+                        return Err(
+                            "`wait_s` must be a finite non-negative number of seconds".to_string()
+                        );
                     };
                     let dur = parse_timeout_secs(t, "wait_s")?;
                     if t > 0.0 {
@@ -367,38 +414,43 @@ fn start_poll(engine: &mut Engine, cmd: &str, a: &Value) -> Result<Option<Poll>,
 /// Asks the engine once whether the job or sweep has finished (applying its outcome when it has).
 fn poll_once(engine: &mut Engine, p: &Poll) -> Polled {
     match p.kind {
-        PollKind::Job(job) => match engine.call("job_wait", &json!({ "id": job, "timeout_s": 0.0 })) {
-            Ok(v) if v.get("waiting").and_then(Value::as_bool) == Some(true) => {
-                if let Some(t) = p.timeout {
-                    if p.started.elapsed() >= t {
-                        return Polled::Done(Ok(v));
+        PollKind::Job(job) => {
+            match engine.call("job_wait", &json!({ "id": job, "timeout_s": 0.0 })) {
+                Ok(v) if v.get("waiting").and_then(Value::as_bool) == Some(true) => {
+                    if let Some(t) = p.timeout {
+                        if p.started.elapsed() >= t {
+                            return Polled::Done(Ok(v));
+                        }
+                    } else if let Some(why) = engine.job_blocked(job) {
+                        return Polled::Done(Err(format!("job {job} cannot start: {why}")));
                     }
-                } else if let Some(why) = engine.job_blocked(job) {
-                    return Polled::Done(Err(format!("job {job} cannot start: {why}")));
-                }
-                Polled::Pending
-            }
-            Ok(v) => Polled::Done(Ok(v)),
-            Err(e) => Polled::Done(Err(e.to_string())),
-        },
-        PollKind::Sweep { sweep } => match engine.call("sweep_table", &json!({ "sweep": sweep, "wait_s": 0.0 })) {
-            Ok(v) => {
-                if v.get("complete").and_then(Value::as_bool) == Some(true)
-                    || p.timeout.is_some_and(|t| p.started.elapsed() >= t)
-                {
-                    Polled::Done(Ok(v))
-                } else {
                     Polled::Pending
                 }
+                Ok(v) => Polled::Done(Ok(v)),
+                Err(e) => Polled::Done(Err(e.to_string())),
             }
-            Err(e) => Polled::Done(Err(e.to_string())),
-        },
+        }
+        PollKind::Sweep { sweep } => {
+            match engine.call("sweep_table", &json!({ "sweep": sweep, "wait_s": 0.0 })) {
+                Ok(v) => {
+                    if v.get("complete").and_then(Value::as_bool) == Some(true)
+                        || p.timeout.is_some_and(|t| p.started.elapsed() >= t)
+                    {
+                        Polled::Done(Ok(v))
+                    } else {
+                        Polled::Pending
+                    }
+                }
+                Err(e) => Polled::Done(Err(e.to_string())),
+            }
+        }
     }
 }
 
 /// A Monty session that outlives a script.
 pub struct Kernel {
     pool: Pool,
+    check_pool: Pool,
     repl: ReplConfig,
     active_script_name: String,
     limits: Limits,
@@ -451,17 +503,24 @@ impl Kernel {
         let worker = opts.worker.clone().or_else(find_worker).ok_or_else(|| {
             "the script worker program `nyx-script-worker` was not found next to this program (build it with `cargo build --release -p nyx-script`, or name it in NYX_SCRIPT_WORKER)".to_string()
         })?;
-        let mut cfg = PoolConfig::subprocess(worker);
+        let mut cfg = PoolConfig::subprocess(worker.clone());
         cfg.min_processes = 0;
-        // the kernel's session and the throw-away one of `check`
-        cfg.max_processes = 2;
+        cfg.max_processes = 1;
         cfg.max_checkouts_per_worker = Some(1);
         // a hang the sandbox's own limits cannot see (the time between two commands, counted without the engine's answers)
         cfg.request_timeout = Some(feed_timeout.saturating_add(Duration::from_secs(10)));
         let pool = Pool::new(cfg).map_err(|e| explain(e, &limits, &repl.script_name))?;
+        let mut check_cfg = PoolConfig::subprocess(worker);
+        check_cfg.min_processes = 0;
+        check_cfg.max_processes = 1;
+        check_cfg.max_checkouts_per_worker = Some(64);
+        check_cfg.request_timeout = Some(feed_timeout.saturating_add(Duration::from_secs(10)));
+        let check_pool =
+            Pool::new(check_cfg).map_err(|e| explain(e, &limits, &repl.script_name))?;
         let active_script_name = repl.script_name.clone();
         Ok(Kernel {
             pool,
+            check_pool,
             repl,
             active_script_name,
             limits,
@@ -521,12 +580,21 @@ impl Kernel {
     }
 
     /// Feeds `src` to the session. It returns when the script is finished, or when `wait` is spent and it is waiting for a job.
-    pub fn run(&mut self, engine: &mut Engine, name: &str, src: &str, params: Option<&Value>, wait: Option<Duration>, allow_destructive: bool) -> Result<Step, String> {
+    pub fn run(
+        &mut self,
+        engine: &mut Engine,
+        name: &str,
+        src: &str,
+        params: Option<&Value>,
+        wait: Option<Duration>,
+        allow_destructive: bool,
+    ) -> Result<Step, String> {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         // a branch on a value of the point in a function given as a formula (S6): refused before anything runs, with the line. It reads this
         // script only: a function defined by an earlier script and given as a formula here is not seen
         trace::guard(name, src)?;
-        lint::check(name, src, engine).map_err(|e| format!("the script failed the static check:\n{e}"))?;
+        lint::check(name, src, engine)
+            .map_err(|e| format!("the script failed the static check:\n{e}"))?;
         if let Some(w) = self.waiting() {
             return Err(format!("a script is still running, waiting for {w}: continue it with script_wait, or abandon it with script_wait cancel"));
         }
@@ -559,7 +627,9 @@ impl Kernel {
             return Err("no script is running".to_string());
         }
         let deadline = wait.map(|w| Instant::now() + w);
-        let Some(mut s) = self.session.take() else { return Err("the script's session is gone".to_string()) };
+        let Some(mut s) = self.session.take() else {
+            return Err("the script's session is gone".to_string());
+        };
         let r = self.advance(&mut s, engine, Next::Resume, deadline);
         let r = self.settle_session(s, r);
         self.after(engine, &r);
@@ -568,7 +638,9 @@ impl Kernel {
 
     /// Abandons the script that is waiting: its job or sweep is cancelled and the session starts again from the last script that finished.
     pub fn cancel(&mut self, engine: &mut Engine) -> Result<(), String> {
-        let Some(p) = self.paused.take() else { return Err("no script is running".to_string()) };
+        let Some(p) = self.paused.take() else {
+            return Err("no script is running".to_string());
+        };
         if let Paused::Call(c) = &p {
             match c.kind {
                 PollKind::Job(job) => {
@@ -605,13 +677,19 @@ impl Kernel {
         Ok(())
     }
 
+    /// Returns the OS PIDs of idle workers in the stateless syntax/type-check pool (for verification).
+    pub fn check_worker_pids(&self) -> Vec<u32> {
+        self.check_pool.idle_worker_pids()
+    }
+
     /// Parses and type-checks `src` against the commands and the variables of the session and runs nothing that matters: the session it is
-    /// checked in is a copy of the kernel's, thrown away after.
+    /// checked in is a copy of the kernel's, reset and recycled in `check_pool`.
     pub fn check(&mut self, engine: &mut Engine, name: &str, src: &str) -> Result<(), String> {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         trace::guard(name, src)?;
-        lint::check(name, src, engine).map_err(|e| format!("the script failed the static check:\n{e}"))?;
-        let mut s = self.open_session(engine)?;
+        lint::check(name, src, engine)
+            .map_err(|e| format!("the script failed the static check:\n{e}"))?;
+        let mut s = self.open_session_in(true, engine)?;
         let mut on_print = printer!(self);
         // the check happens before the first instruction; a script that passes it is stopped at its first engine command, which `check`
         // never answers
@@ -632,30 +710,67 @@ impl Kernel {
     /// given as a formula, S6). The prelude makes no engine command, is not type-checked (the stub declares its names) and is a feed of its own,
     /// so the script's tracebacks keep the script's line numbers.
     fn open_session(&mut self, engine: &Engine) -> Result<Checkout, String> {
-        let mut c = self.pool.checkout(&self.repl).map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
+        self.open_session_in(false, engine)
+    }
+
+    fn open_session_in(
+        &mut self,
+        use_check_pool: bool,
+        engine: &Engine,
+    ) -> Result<Checkout, String> {
+        let pool = if use_check_pool {
+            &self.check_pool
+        } else {
+            &self.pool
+        };
+        let mut c = pool
+            .checkout(&self.repl)
+            .map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
         let mut on_print = printer!(self);
         if let Some(d) = &self.dump {
-            c.restore(d.clone(), vec![], &mut on_print).map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
-            if self.session.is_none() {
+            c.restore(d.clone(), vec![], &mut on_print)
+                .map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
+            if !use_check_pool && self.session.is_none() {
                 self.session_suspensions = 0;
             }
             return Ok(c);
         }
-        match c.feed(trace::prelude(engine), nyx_module(engine), vec![], true, &mut on_print).map_err(|e| explain(e, &self.limits, &self.active_script_name))? {
+        match c
+            .feed(
+                trace::prelude(engine),
+                nyx_module(engine),
+                vec![],
+                true,
+                &mut on_print,
+            )
+            .map_err(|e| explain(e, &self.limits, &self.active_script_name))?
+        {
             TurnEvent::Complete(_) => {}
             _ => return Err("internal error: the script prelude paused".to_string()),
         }
         self.dump = c.dump().ok();
-        if self.session.is_none() {
+        if !use_check_pool && self.session.is_none() {
             self.session_suspensions = 0;
         }
         Ok(c)
     }
 
-    fn start(&mut self, engine: &mut Engine, _name: &str, src: &str, params: &Value, deadline: Option<Instant>) -> Result<Step, String> {
+    fn start(
+        &mut self,
+        engine: &mut Engine,
+        _name: &str,
+        src: &str,
+        params: &Value,
+        deadline: Option<Instant>,
+    ) -> Result<Step, String> {
         self.calls = 0;
         let session_cap = session_suspension_cap(&self.limits) as u64;
-        if self.session.is_some() && self.session_suspensions.saturating_add(self.limits.calls as u64) >= session_cap {
+        if self.session.is_some()
+            && self
+                .session_suspensions
+                .saturating_add(self.limits.calls as u64)
+                >= session_cap
+        {
             if let Some(old) = self.session.take() {
                 let _ = old.terminate();
             }
@@ -694,7 +809,11 @@ impl Kernel {
                 let _ = s.terminate();
                 self.paused = None;
                 self.session_suspensions = 0;
-                let back = if self.dump.is_some() { "; the variables of the scripts that finished are back in a new worker" } else { "" };
+                let back = if self.dump.is_some() {
+                    "; the variables of the scripts that finished are back in a new worker"
+                } else {
+                    ""
+                };
                 Err(format!("{m}{back}"))
             }
         }
@@ -763,7 +882,13 @@ impl Kernel {
     // ---- the driver ----
 
     /// Answers pauses until the script completes, fails, or has to wait past `deadline`.
-    fn advance(&mut self, s: &mut Checkout, engine: &mut Engine, start: Next, deadline: Option<Instant>) -> Result<Step, Fail> {
+    fn advance(
+        &mut self,
+        s: &mut Checkout,
+        engine: &mut Engine,
+        start: Next,
+        deadline: Option<Instant>,
+    ) -> Result<Step, Fail> {
         let mut on_print = printer!(self);
         let mut next = start;
         loop {
@@ -774,35 +899,62 @@ impl Kernel {
                         max_nodes: 100_000,
                         max_bytes: 2 << 20,
                     };
-                    let value = from_object_with_limits(v.as_ref(), RETURN_LIMITS).map_err(Fail::Soft)?;
-                    return Ok(Step::Done(Outcome { value, printed: self.take_printed(), calls: self.calls }));
+                    let value =
+                        from_object_with_limits(v.as_ref(), RETURN_LIMITS).map_err(Fail::Soft)?;
+                    return Ok(Step::Done(Outcome {
+                        value,
+                        printed: self.take_printed(),
+                        calls: self.calls,
+                    }));
                 }
-                Next::Event(TurnEvent::FunctionCall { function_name, args, call_id, .. }) => {
+                Next::Event(TurnEvent::FunctionCall {
+                    function_name,
+                    args,
+                    call_id,
+                    ..
+                }) => {
                     self.calls += 1;
                     self.session_suspensions += 1;
                     if self.calls > self.limits.calls as u64 {
-                        return Err(Fail::Fatal(format!("call limit {} exceeded for this turn", self.limits.calls)));
+                        return Err(Fail::Fatal(format!(
+                            "call limit {} exceeded for this turn",
+                            self.limits.calls
+                        )));
                     }
                     match self.act(engine, &function_name, call_id, &args) {
-                        Act::Value(r) => Next::Event(s.resume(reply(&function_name, r), &mut on_print).map_err(|e| self.pool_fail(e))?),
-                        Act::Future => Next::Event(s.resume(ResumeValue::Future, &mut on_print).map_err(|e| self.pool_fail(e))?),
+                        Act::Value(r) => Next::Event(
+                            s.resume(reply(&function_name, r), &mut on_print)
+                                .map_err(|e| self.pool_fail(e))?,
+                        ),
+                        Act::Future => Next::Event(
+                            s.resume(ResumeValue::Future, &mut on_print)
+                                .map_err(|e| self.pool_fail(e))?,
+                        ),
                         Act::Poll(p) => Next::PollCall(p),
                     }
                 }
-                Next::Event(TurnEvent::ResolveFutures { pending_call_ids, .. }) => {
+                Next::Event(TurnEvent::ResolveFutures {
+                    pending_call_ids, ..
+                }) => {
                     self.session_suspensions += 1;
                     Next::Settle(pending_call_ids)
                 }
                 // a name nothing defines: Python's own NameError with the line
                 Next::Event(TurnEvent::NameLookup { .. }) => {
                     self.session_suspensions += 1;
-                    Next::Event(s.resume_name_lookup(NameLookupResult::Undefined, &mut on_print).map_err(|e| self.pool_fail(e))?)
+                    Next::Event(
+                        s.resume_name_lookup(NameLookupResult::Undefined, &mut on_print)
+                            .map_err(|e| self.pool_fail(e))?,
+                    )
                 }
                 // files, imports of modules that are not built in, the clock: refused. The sandbox raises PermissionError (with the path) or
                 // ModuleNotFoundError itself; the clock gets a sentence that says why.
                 Next::Event(TurnEvent::OsCall { function_name, .. }) => {
                     self.session_suspensions += 1;
-                    let clock = function_name.contains("time") || function_name.contains("date") || function_name.contains("now") || function_name.contains("today");
+                    let clock = function_name.contains("time")
+                        || function_name.contains("date")
+                        || function_name.contains("now")
+                        || function_name.contains("today");
                     let r = if clock {
                         refuse(ExcType::RuntimeError, "not available in nyx scripts: no clock (a run must give the same numbers every time)")
                     } else {
@@ -811,14 +963,20 @@ impl Kernel {
                     Next::Event(s.resume(r, &mut on_print).map_err(|e| self.pool_fail(e))?)
                 }
                 Next::PollCall(p) => match self.poll_until(engine, &p, deadline) {
-                    Some(r) => Next::Event(s.resume(reply(&p.cmd, r), &mut on_print).map_err(|e| self.pool_fail(e))?),
+                    Some(r) => Next::Event(
+                        s.resume(reply(&p.cmd, r), &mut on_print)
+                            .map_err(|e| self.pool_fail(e))?,
+                    ),
                     None => {
                         self.paused = Some(Paused::Call(p));
                         return Ok(Step::Running(self.progress()));
                     }
                 },
                 Next::Settle(ids) => match self.settle(engine, &ids, deadline) {
-                    Some(results) => Next::Event(s.resume_futures(results, &mut on_print).map_err(|e| self.pool_fail(e))?),
+                    Some(results) => Next::Event(
+                        s.resume_futures(results, &mut on_print)
+                            .map_err(|e| self.pool_fail(e))?,
+                    ),
                     None => {
                         self.paused = Some(Paused::Futures(ids));
                         return Ok(Step::Running(self.progress()));
@@ -834,7 +992,11 @@ impl Kernel {
     }
 
     fn progress(&self) -> Progress {
-        Progress { printed: self.take_printed(), calls: self.calls, waiting: self.waiting().unwrap_or_default() }
+        Progress {
+            printed: self.take_printed(),
+            calls: self.calls,
+            waiting: self.waiting().unwrap_or_default(),
+        }
     }
 
     /// One command of a script.
@@ -852,7 +1014,8 @@ impl Kernel {
             return self.value_or_future(is_aio, call_id, Err(e));
         }
         if is_network_command(&cmd, &a) {
-            let e = format!("{cmd}: outbound network access is refused in sandboxed script execution");
+            let e =
+                format!("{cmd}: outbound network access is refused in sandboxed script execution");
             return self.value_or_future(is_aio, call_id, Err(e));
         }
         match start_poll(engine, &cmd, &a) {
@@ -879,15 +1042,55 @@ impl Kernel {
     }
 
     /// Polls one job until it has finished, its own timeout passed, or `deadline` (`None` when it was not finished by then).
-    fn poll_until(&mut self, engine: &mut Engine, p: &Poll, deadline: Option<Instant>) -> Option<Result<Value, String>> {
+    fn poll_until(
+        &mut self,
+        engine: &mut Engine,
+        p: &Poll,
+        deadline: Option<Instant>,
+    ) -> Option<Result<Value, String>> {
         loop {
+            if let PollKind::Job(job) = p.kind {
+                if p.timeout.is_none() {
+                    if let Some(why) = engine.job_blocked(job) {
+                        return Some(Err(format!("job {job} cannot start: {why}")));
+                    }
+                }
+                let until_p = p.timeout.map(|t| p.started + t);
+                let next = match (until_p, deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let now = Instant::now();
+                let wait = next.map_or(Duration::from_millis(500), |t| {
+                    t.saturating_duration_since(now)
+                });
+                match engine.wait_timeout(job, wait) {
+                    Ok(v) if v.get("waiting").and_then(Value::as_bool) == Some(true) => {
+                        if let Some(t) = p.timeout {
+                            if p.started.elapsed() >= t {
+                                return Some(Ok(v));
+                            }
+                        } else if let Some(why) = engine.job_blocked(job) {
+                            return Some(Err(format!("job {job} cannot start: {why}")));
+                        }
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            return None;
+                        }
+                    }
+                    Ok(v) => return Some(Ok(v)),
+                    Err(e) => return Some(Err(e.to_string())),
+                }
+                continue;
+            }
             if let Polled::Done(r) = poll_once(engine, p) {
                 return Some(r);
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return None;
             }
-            let sleep_dur = deadline.map_or(POLL, |d| POLL.min(d.saturating_duration_since(Instant::now())));
+            let sleep_dur = deadline.map_or(POLL, |d| {
+                POLL.min(d.saturating_duration_since(Instant::now()))
+            });
             if !sleep_dur.is_zero() {
                 std::thread::sleep(sleep_dur);
             }
@@ -895,7 +1098,12 @@ impl Kernel {
     }
 
     /// Answers the futures that can be answered; waits until at least one can, or `deadline` (`None`).
-    fn settle(&mut self, engine: &mut Engine, ids: &[u32], deadline: Option<Instant>) -> Option<Vec<(u32, ResumeValue)>> {
+    fn settle(
+        &mut self,
+        engine: &mut Engine,
+        ids: &[u32],
+        deadline: Option<Instant>,
+    ) -> Option<Vec<(u32, ResumeValue)>> {
         loop {
             let mut out: Vec<(u32, ResumeValue)> = vec![];
             for id in ids {
@@ -912,7 +1120,10 @@ impl Kernel {
                         }
                         Polled::Pending => None,
                     },
-                    None => Some(("nyx.aio".to_string(), Err("this future is not known to the host".to_string()))),
+                    None => Some((
+                        "nyx.aio".to_string(),
+                        Err("this future is not known to the host".to_string()),
+                    )),
                 };
                 if let Some((cmd, r)) = done {
                     out.push((*id, reply(&cmd, r)));
@@ -924,7 +1135,9 @@ impl Kernel {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return None;
             }
-            let sleep_dur = deadline.map_or(POLL, |d| POLL.min(d.saturating_duration_since(Instant::now())));
+            let sleep_dur = deadline.map_or(POLL, |d| {
+                POLL.min(d.saturating_duration_since(Instant::now()))
+            });
             if !sleep_dur.is_zero() {
                 std::thread::sleep(sleep_dur);
             }
@@ -938,5 +1151,6 @@ impl Drop for Kernel {
             let _ = s.finish();
         }
         self.pool.close();
+        self.check_pool.close();
     }
 }

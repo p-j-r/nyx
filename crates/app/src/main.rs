@@ -70,7 +70,11 @@ fn main() -> eframe::Result {
         println!("target: {} ({})", prov.target_triple, prov.profile);
         println!("executable: {exe}");
         println!("origin: {}", origin.label());
-        println!("workspace: {} (source: {})", ws_root.display(), ws_src.as_str());
+        println!(
+            "workspace: {} (source: {})",
+            ws_root.display(),
+            ws_src.as_str()
+        );
         return Ok(());
     }
     if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
@@ -121,8 +125,16 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    if let Some(which) = args.first().map(String::as_str).filter(|a| matches!(*a, "check" | "run")) {
-        let done = if which == "check" { runfile::check(&args[1..]) } else { runfile::run(&args[1..]) };
+    if let Some(which) = args
+        .first()
+        .map(String::as_str)
+        .filter(|a| matches!(*a, "check" | "run"))
+    {
+        let done = if which == "check" {
+            runfile::check(&args[1..])
+        } else {
+            runfile::run(&args[1..])
+        };
         if let Err((code, msg)) = done {
             eprintln!("nyx: {msg}");
             std::process::exit(code);
@@ -142,7 +154,10 @@ fn main() -> eframe::Result {
     let mut size = [1400.0, 860.0];
     if let Some(i) = args.iter().position(|a| a == "--size") {
         if i + 1 < args.len() {
-            let v: Vec<f32> = args[i + 1].split('x').filter_map(|x| x.parse().ok()).collect();
+            let v: Vec<f32> = args[i + 1]
+                .split('x')
+                .filter_map(|x| x.parse().ok())
+                .collect();
             if v.len() == 2 {
                 size = [v[0], v[1]];
             }
@@ -213,7 +228,10 @@ fn main() -> eframe::Result {
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    let mut options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
     let wslg = shell::is_wsl();
     if wslg {
         // Explicit FIFO presentation with single-frame queue prevents stale swapchain/compositor borders on WSLg resize/maximize.
@@ -235,7 +253,8 @@ fn main() -> eframe::Result {
             if !script_has_scale {
                 apply_startup_window_geometry(cc, size, a.shell.last_zoom, script.is_none());
             } else {
-                cc.egui_ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+                cc.egui_ctx
+                    .send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
             }
             if wslg && script.is_none() {
                 if let Some(rs) = &cc.wgpu_render_state {
@@ -257,7 +276,11 @@ fn main() -> eframe::Result {
                 a.open_path(std::path::PathBuf::from(p));
             }
             if let Some(s) = &script {
-                a.script = s.split(';').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+                a.script = s
+                    .split(';')
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect();
             }
             a.maybe_start_auto_update_check(script.is_some());
             Ok(Box::new(a))
@@ -278,7 +301,9 @@ fn main() -> eframe::Result {
 fn configure_linux_backend(options: &mut eframe::NativeOptions, wslg: bool) -> &'static str {
     use winit::platform::wayland::EventLoopBuilderExtWayland;
     use winit::platform::x11::EventLoopBuilderExtX11;
-    let req = std::env::var("WINIT_UNIX_BACKEND").ok().map(|s| s.to_ascii_lowercase());
+    let req = std::env::var("WINIT_UNIX_BACKEND")
+        .ok()
+        .map(|s| s.to_ascii_lowercase());
     let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
     let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
         || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
@@ -313,15 +338,22 @@ fn apply_startup_window_geometry(
     scale: f32,
     allow_maximize: bool,
 ) {
-    let mon_logical = cc.winit_window().and_then(|w| w.current_monitor()).map(|m| {
-        let sf = m.scale_factor().max(0.5) as f32;
-        let sz = m.size();
-        [sz.width as f32 / sf, sz.height as f32 / sf]
-    });
+    let mon_logical = cc
+        .winit_window()
+        .and_then(|w| w.current_monitor())
+        .map(|m| {
+            let sf = m.scale_factor().max(0.5) as f32;
+            let sz = m.size();
+            [sz.width as f32 / sf, sz.height as f32 / sf]
+        });
     let (inner, min_inner, exceeds) =
         shell::compute_startup_window_size(req_logical, [900.0, 600.0], scale, mon_logical);
-    cc.egui_ctx.send_viewport_cmd(eframe::egui::ViewportCommand::MinInnerSize(min_inner.into()));
-    cc.egui_ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(inner.into()));
+    cc.egui_ctx
+        .send_viewport_cmd(eframe::egui::ViewportCommand::MinInnerSize(
+            min_inner.into(),
+        ));
+    cc.egui_ctx
+        .send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(inner.into()));
     if let Some(w) = cc.winit_window() {
         let _ = w.request_inner_size(winit::dpi::LogicalSize::new(inner[0], inner[1]));
         if let (Some(m), Ok(pos)) = (w.current_monitor(), w.outer_position()) {
@@ -340,20 +372,29 @@ fn apply_startup_window_geometry(
         }
         w.set_visible(true);
     }
-    cc.egui_ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+    cc.egui_ctx
+        .send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
     if allow_maximize {
-        cc.egui_ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+        cc.egui_ctx
+            .send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
         if exceeds {
-            cc.egui_ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Maximized(true));
+            cc.egui_ctx
+                .send_viewport_cmd(eframe::egui::ViewportCommand::Maximized(true));
         }
     }
 }
 
 /// The nyx mark as the icon of the window (title bar, taskbar, Alt+Tab): the same picture as the top bar, scaled once with a good filter.
 fn window_icon() -> Option<eframe::egui::IconData> {
-    let img = image::load_from_memory(include_bytes!("../../../docs/brand/nyx-mark.png")).ok()?.to_rgba8();
+    let img = image::load_from_memory(include_bytes!("../../../docs/brand/nyx-mark.png"))
+        .ok()?
+        .to_rgba8();
     let img = image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Lanczos3);
-    Some(eframe::egui::IconData { rgba: img.into_raw(), width: 256, height: 256 })
+    Some(eframe::egui::IconData {
+        rgba: img.into_raw(),
+        width: 256,
+        height: 256,
+    })
 }
 
 enum LockResult {
@@ -377,13 +418,19 @@ fn ensure_lock_workspace(workspace: &std::path::Path) -> Result<(), String> {
     match std::fs::symlink_metadata(workspace) {
         Ok(meta) => {
             if nyx_engine::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
-                return Err(format!("workspace {} is a symbolic link or non-directory", workspace.display()));
+                return Err(format!(
+                    "workspace {} is a symbolic link or non-directory",
+                    workspace.display()
+                ));
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
                 if meta.uid() != nyx_engine::path_guard::current_euid() {
-                    return Err(format!("workspace {} is owned by another user", workspace.display()));
+                    return Err(format!(
+                        "workspace {} is owned by another user",
+                        workspace.display()
+                    ));
                 }
             }
             Ok(())
@@ -399,7 +446,10 @@ fn validate_lock_file_path(lock_path: &std::path::Path) -> Result<(), String> {
     match std::fs::symlink_metadata(lock_path) {
         Ok(meta) => {
             if nyx_engine::path_guard::is_reparse_or_symlink(&meta) || !meta.is_file() {
-                return Err(format!("refusing symbolic link or non-regular file at {}", lock_path.display()));
+                return Err(format!(
+                    "refusing symbolic link or non-regular file at {}",
+                    lock_path.display()
+                ));
             }
             #[cfg(unix)]
             {
@@ -497,7 +547,10 @@ fn norm_exe_cmp(p: &std::path::Path) -> String {
 fn check_lock_exe_mismatch(lock_path: &std::path::Path) -> Option<(String, String)> {
     let bytes = nyx_engine::path_guard::read_verified_private_file(lock_path, 64 * 1024).ok()?;
     let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let holder = v.get("exe").and_then(|s| s.as_str()).filter(|s| !s.is_empty())?;
+    let holder = v
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())?;
     let current = std::env::current_exe().ok()?;
     if norm_exe_cmp(std::path::Path::new(holder)) != norm_exe_cmp(&current) {
         Some((holder.to_string(), current.display().to_string()))
@@ -538,7 +591,13 @@ fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -
         return LockResult::Failed(e);
     }
     // `FILE_SHARE_READ` (1) blocks another exclusive writer (os error 32) while letting a second binary read holder metadata.
-    match std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(1).open(&lock_path) {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(1)
+        .open(&lock_path)
+    {
         Ok(mut file) => {
             write_lock_lease(&mut file);
             LockResult::Acquired(WorkspaceLockGuard { _file: file })
@@ -573,7 +632,12 @@ fn process_matches_exe_basename(pid: u32, expected_basename: &str) -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handles: i32, process_id: u32) -> Handle;
-        fn QueryFullProcessImageNameW(process: Handle, flags: u32, exe_name: *mut u16, size: *mut u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
     }
     // SAFETY: Standard Win32 limited process query; handle is always closed when non-null, and buffer length is checked.
@@ -604,7 +668,8 @@ fn focus_existing_nyx_window() {
     type Bool = i32;
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn EnumWindows(cb: unsafe extern "system" fn(Hwnd, Lparam) -> Bool, lparam: Lparam) -> Bool;
+        fn EnumWindows(cb: unsafe extern "system" fn(Hwnd, Lparam) -> Bool, lparam: Lparam)
+            -> Bool;
         fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max_count: i32) -> i32;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
         fn IsIconic(hwnd: Hwnd) -> Bool;
@@ -644,7 +709,10 @@ fn focus_existing_nyx_window() {
         }
         1
     }
-    let mut state = SearchState { expected_exe: current_exe_basename(), found: None };
+    let mut state = SearchState {
+        expected_exe: current_exe_basename(),
+        found: None,
+    };
     // SAFETY: `state` lives on the stack for the synchronous duration of `EnumWindows`.
     unsafe {
         EnumWindows(enum_cb, (&mut state as *mut SearchState) as Lparam);
@@ -698,7 +766,10 @@ fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -
         Err(e) => return LockResult::Failed(format!("{}: {e}", lock_path.display())),
     };
     if !meta.is_file() || meta.uid() != nyx_engine::path_guard::current_euid() {
-        return LockResult::Failed(format!("{} has invalid file type or owner", lock_path.display()));
+        return LockResult::Failed(format!(
+            "{} has invalid file type or owner",
+            lock_path.display()
+        ));
     }
     if (meta.mode() & 0o7777) != 0o600 {
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
@@ -710,7 +781,8 @@ fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -
         return LockResult::Acquired(WorkspaceLockGuard { _file: file });
     }
     let err = std::io::Error::last_os_error();
-    if matches!(err.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN) {
+    if matches!(err.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN)
+    {
         handle_already_running(workspace, &lock_path, open_arg);
         return LockResult::AlreadyRunning;
     }
@@ -764,9 +836,16 @@ mod tests {
                 .arg(&outside)
                 .output()
                 .unwrap();
-            assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+            assert!(
+                st.status.success(),
+                "mklink failed: {}",
+                String::from_utf8_lossy(&st.stdout)
+            );
         }
-        assert!(matches!(acquire_workspace_lock(&dir, Some("demo.nyx")), LockResult::Failed(_)));
+        assert!(matches!(
+            acquire_workspace_lock(&dir, Some("demo.nyx")),
+            LockResult::Failed(_)
+        ));
 
         let _ = std::fs::remove_dir(&lock_path);
         let _ = std::fs::remove_file(&lock_path);
@@ -782,7 +861,11 @@ mod tests {
                 .arg(&outside)
                 .output()
                 .unwrap();
-            assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+            assert!(
+                st.status.success(),
+                "mklink failed: {}",
+                String::from_utf8_lossy(&st.stdout)
+            );
         }
         assert!(write_open_request(&dir, Some("demo.nyx"), None).is_err());
 
@@ -834,7 +917,8 @@ mod tests {
             .expect_err("second writer must fail with sharing violation");
         assert_eq!(second_write.raw_os_error(), Some(32));
 
-        let read_json = std::fs::read_to_string(&lock_path).expect("FILE_SHARE_READ must permit read");
+        let read_json =
+            std::fs::read_to_string(&lock_path).expect("FILE_SHARE_READ must permit read");
         let parsed: serde_json::Value = serde_json::from_str(&read_json).expect("valid lock JSON");
         assert_eq!(parsed["pid"].as_u64(), Some(std::process::id() as u64));
         assert!(parsed["exe"].as_str().is_some_and(|s| !s.is_empty()));
@@ -848,7 +932,10 @@ mod tests {
     fn process_matches_exe_basename_checks_current_process() {
         let me = current_exe_basename();
         assert!(process_matches_exe_basename(std::process::id(), &me));
-        assert!(!process_matches_exe_basename(std::process::id(), "totally-unrelated-app.exe"));
+        assert!(!process_matches_exe_basename(
+            std::process::id(),
+            "totally-unrelated-app.exe"
+        ));
         assert!(!process_matches_exe_basename(0, &me));
     }
 

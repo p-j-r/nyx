@@ -1,9 +1,9 @@
 ## Summary
-<!-- What changed and why? Reference any related issue or ADR. -->
+<!-- What changed and why? Reference any related issue or OKF card/decision in `docs/knowledge/`. -->
 
 ## Verification
-- [ ] `bash docs/architecture/check_code_to_adr.sh` passes (new files mapped in `docs/architecture/CODE_TO_ADR.md`)
-- [ ] `cargo fmt --check` passes on formatted crates (ADR 65)
+- [ ] `cargo test --release -p nyx-engine --locked --test layering` passes (workspace DAG & OKF `docs/knowledge/` check)
+- [ ] `cargo fmt --all -- --check` passes
 - [ ] `cargo clippy --release --workspace --all-targets --no-deps -- -D warnings` passes
 - [ ] Relevant `--release` tests pass (`tools/vvuq_ci.sh --tier 1` or `tools/vvuq_ci.ps1 -Tier 1`)
 - [ ] No unintended changes to golden baselines (`**/tests/golden/**`, `crates/geom/golden/**`)

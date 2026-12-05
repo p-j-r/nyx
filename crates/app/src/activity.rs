@@ -150,13 +150,18 @@ pub fn priority_word(p: u8) -> &'static str {
 impl App {
     /// The engine's queue as it is now.
     pub fn activity(&self) -> Activity {
-        let mut a = Activity::of(&self.engine.queue_list(None, None), self.engine.jobs().paused());
+        let mut a = Activity::of(
+            &self.engine.queue_list(None, None),
+            self.engine.jobs().paused(),
+        );
         let lookup_title = |wf_id: &str| {
-            self.shell
-                .open
-                .get(wf_id)
-                .map(|w| w.title())
-                .or_else(|| self.shell.entries.iter().find(|e| e.wf.id == wf_id).map(|e| e.wf.title.clone()))
+            self.shell.open.get(wf_id).map(|w| w.title()).or_else(|| {
+                self.shell
+                    .entries
+                    .iter()
+                    .find(|e| e.wf.id == wf_id)
+                    .map(|e| e.wf.title.clone())
+            })
         };
         if let Some(rc) = &self.shell.run {
             let wf_title = lookup_title(&rc.wf_id);
@@ -178,7 +183,8 @@ impl App {
                 let sweep_prefix = format!("Sweep {} point ", sw.id);
                 let mut matched_any = false;
                 for r in &mut a.rows {
-                    let is_sw = sw.points.iter().any(|p| p.job_id == Some(r.id)) || r.label.starts_with(&sweep_prefix);
+                    let is_sw = sw.points.iter().any(|p| p.job_id == Some(r.id))
+                        || r.label.starts_with(&sweep_prefix);
                     if is_sw {
                         matched_any = true;
                         r.wf_id = Some(sw.wf_id.clone());
@@ -224,14 +230,39 @@ impl App {
             .show(ui, |ui| {
                 // painted by hand: the top bar lays out right to left, which would put the glyph after the words
                 let font = egui::TextStyle::Body.resolve(ui.style());
-                let galley = ui.painter().layout_no_wrap(text.clone(), font, theme::text(&ctx));
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0 + 7.0 + galley.size().x, galley.size().y.max(14.0)), egui::Sense::hover());
-                kit::paint_glyph(ui, egui::pos2(rect.left() + 7.0, rect.center().y), if activity.is_idle() { State::Idle } else { activity.state() });
-                ui.painter().galley(egui::pos2(rect.left() + 21.0, rect.center().y - galley.size().y / 2.0), galley, theme::text(&ctx));
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(text.clone(), font, theme::text(&ctx));
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(14.0 + 7.0 + galley.size().x, galley.size().y.max(14.0)),
+                    egui::Sense::hover(),
+                );
+                kit::paint_glyph(
+                    ui,
+                    egui::pos2(rect.left() + 7.0, rect.center().y),
+                    if activity.is_idle() {
+                        State::Idle
+                    } else {
+                        activity.state()
+                    },
+                );
+                ui.painter().galley(
+                    egui::pos2(rect.left() + 21.0, rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    theme::text(&ctx),
+                );
             });
-        let r = ui.interact(out.response.rect, ui.scope_id().with("busy-chip"), egui::Sense::click());
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Queue: {text}")));
-        if r.on_hover_text("What runs and what waits, with cancel, priority and pause").clicked() {
+        let r = ui.interact(
+            out.response.rect,
+            ui.scope_id().with("busy-chip"),
+            egui::Sense::click(),
+        );
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Queue: {text}"))
+        });
+        if r.on_hover_text("What runs and what waits, with cancel, priority and pause")
+            .clicked()
+        {
             self.show_queue = !self.show_queue;
         }
     }
@@ -244,89 +275,141 @@ impl App {
         let activity = self.activity();
         let mut act: Vec<(Action, u64)> = vec![];
         let mut jump_to: Option<String> = None;
-        let tabbar_bottom_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("tabbar_bottom_y")).unwrap_or(78.0));
+        let tabbar_bottom_y = ctx.data(|d| {
+            d.get_temp::<f32>(egui::Id::unique("tabbar_bottom_y"))
+                .unwrap_or(78.0)
+        });
         let area = egui::Area::new(egui::Id::unique("queue-popover"))
             .order(egui::Order::Foreground)
             .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, tabbar_bottom_y + 4.0))
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).fill(theme::card(ctx)).stroke(Stroke::new(1.0, theme::edge(ctx))).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new("Queue").strong().size(16.0));
-                    ui.add_space(4.0);
-                    if activity.is_idle() {
-                        ui.label(kit::muted(ui, "Nothing is running or waiting."));
-                    }
-                    egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
-                    for r in &activity.rows {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if r.running {
-                                kit::status(ui, State::Running, "Running");
-                            } else {
-                                kit::status(ui, State::Waiting, format!("Waiting, number {}", r.position));
-                            }
-                            ui.label(RichText::new(&r.label).strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if r.cancel_requested {
-                                    ui.add_enabled_ui(false, |ui| ui.small_button("Stopping…"));
-                                } else if ui.small_button("Cancel").clicked() {
-                                    act.push((Action::Cancel, r.id));
-                                }
-                                if !r.running {
-                                    let mut p = r.priority;
-                                    egui::ComboBox::from_id_salt(("queue-priority", r.id)).selected_text(priority_word(p)).width(70.0).show_ui(ui, |ui| {
-                                        for q in 1..=3u8 {
-                                            ui.selectable_value(&mut p, q, priority_word(q));
+                egui::Frame::popup(ui.style())
+                    .fill(theme::card(ctx))
+                    .stroke(Stroke::new(1.0, theme::edge(ctx)))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(440.0);
+                        ui.label(RichText::new("Queue").strong().size(16.0));
+                        ui.add_space(4.0);
+                        if activity.is_idle() {
+                            ui.label(kit::muted(ui, "Nothing is running or waiting."));
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(340.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for r in &activity.rows {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if r.running {
+                                            kit::status(ui, State::Running, "Running");
+                                        } else {
+                                            kit::status(
+                                                ui,
+                                                State::Waiting,
+                                                format!("Waiting, number {}", r.position),
+                                            );
                                         }
+                                        ui.label(RichText::new(&r.label).strong());
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if r.cancel_requested {
+                                                    ui.add_enabled_ui(false, |ui| {
+                                                        ui.small_button("Stopping…")
+                                                    });
+                                                } else if ui.small_button("Cancel").clicked() {
+                                                    act.push((Action::Cancel, r.id));
+                                                }
+                                                if !r.running {
+                                                    let mut p = r.priority;
+                                                    egui::ComboBox::from_id_salt((
+                                                        "queue-priority",
+                                                        r.id,
+                                                    ))
+                                                    .selected_text(priority_word(p))
+                                                    .width(70.0)
+                                                    .show_ui(ui, |ui| {
+                                                        for q in 1..=3u8 {
+                                                            ui.selectable_value(
+                                                                &mut p,
+                                                                q,
+                                                                priority_word(q),
+                                                            );
+                                                        }
+                                                    });
+                                                    if p != r.priority {
+                                                        act.push((Action::Priority(p), r.id));
+                                                    }
+                                                }
+                                            },
+                                        );
                                     });
-                                    if p != r.priority {
-                                        act.push((Action::Priority(p), r.id));
+                                    if let Some(title) = &r.wf_title {
+                                        if let Some(wid) = &r.wf_id {
+                                            if ui
+                                                .link(RichText::new(title).strong())
+                                                .on_hover_text("Switch to this workflow")
+                                                .clicked()
+                                            {
+                                                jump_to = Some(wid.clone());
+                                            }
+                                        } else {
+                                            ui.label(RichText::new(title).strong());
+                                        }
                                     }
+                                    let mut detail: Vec<String> = vec![];
+                                    if r.running {
+                                        detail.push(if r.stage.is_empty() {
+                                            "starting".to_string()
+                                        } else {
+                                            r.stage.clone()
+                                        });
+                                        detail.push(fmt::seconds(r.seconds));
+                                        if r.cancel_requested {
+                                            detail.push(
+                                                "cancel requested, it stops at its next check"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                    if let Some(who) = asked_by(&r.owner) {
+                                        detail.push(who.into());
+                                    }
+                                    if !detail.is_empty() {
+                                        ui.label(kit::muted(ui, detail.join(" · ")));
+                                    }
+                                    ui.add_space(4.0);
                                 }
                             });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(if activity.paused {
+                                    "Resume the queue"
+                                } else {
+                                    "Pause the queue"
+                                })
+                                .on_hover_text(
+                                    "A paused queue starts nothing new; what runs finishes",
+                                )
+                                .clicked()
+                            {
+                                act.push((Action::Pause, 0));
+                            }
+                            if activity.paused {
+                                kit::status(ui, State::Waiting, "Paused: nothing new starts");
+                            }
                         });
-                        if let Some(title) = &r.wf_title {
-                            if let Some(wid) = &r.wf_id {
-                                if ui.link(RichText::new(title).strong()).on_hover_text("Switch to this workflow").clicked() {
-                                    jump_to = Some(wid.clone());
-                                }
-                            } else {
-                                ui.label(RichText::new(title).strong());
-                            }
-                        }
-                        let mut detail: Vec<String> = vec![];
-                        if r.running {
-                            detail.push(if r.stage.is_empty() { "starting".to_string() } else { r.stage.clone() });
-                            detail.push(fmt::seconds(r.seconds));
-                            if r.cancel_requested {
-                                detail.push("cancel requested, it stops at its next check".into());
-                            }
-                        }
-                        if let Some(who) = asked_by(&r.owner) {
-                            detail.push(who.into());
-                        }
-                        if !detail.is_empty() {
-                            ui.label(kit::muted(ui, detail.join(" · ")));
-                        }
-                        ui.add_space(4.0);
-                    }
                     });
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button(if activity.paused { "Resume the queue" } else { "Pause the queue" }).on_hover_text("A paused queue starts nothing new; what runs finishes").clicked() {
-                            act.push((Action::Pause, 0));
-                        }
-                        if activity.paused {
-                            kit::status(ui, State::Waiting, "Paused: nothing new starts");
-                        }
-                    });
-                });
             });
         // a click outside the popover (and not on the top bar / chip, where p.y <= tabbar_bottom_y) or Esc closes it
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let outside = ctx.input(|i| i.pointer.any_pressed())
             && !area.response.contains_pointer()
-            && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.y > tabbar_bottom_y);
+            && ctx
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| p.y > tabbar_bottom_y);
         for (what, id) in act {
             match what {
                 Action::Cancel => {
@@ -366,20 +449,31 @@ impl App {
     /// The stale band: one line in the activity tint with a glyph, the word and the reason, and a button to solve again when nothing else runs.
     /// Drawn above the result it is about (Results tab) and on the plot (viewport), so a stale field is never read as current.
     pub fn stale_band(&mut self, ui: &mut egui::Ui) {
-        let Some(why) = self.current.and_then(|i| self.stale_reason(i)) else { return };
+        let Some(why) = self.current.and_then(|i| self.stale_reason(i)) else {
+            return;
+        };
         let ctx = ui.ctx().clone();
         let mut again = false;
-        egui::Frame::new().fill(theme::warm(&ctx)).stroke(Stroke::new(1.0, theme::activity_text(&ctx))).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                kit::glyph(ui, State::Waiting);
-                ui.label(RichText::new("Stale").strong().color(theme::activity_text(&ctx)));
-                ui.label(RichText::new(format!("{why}.")).color(theme::text(&ctx)));
-                if self.busy.is_none() && ui.small_button("Solve again").clicked() {
-                    again = true;
-                }
+        egui::Frame::new()
+            .fill(theme::warm(&ctx))
+            .stroke(Stroke::new(1.0, theme::activity_text(&ctx)))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    kit::glyph(ui, State::Waiting);
+                    ui.label(
+                        RichText::new("Stale")
+                            .strong()
+                            .color(theme::activity_text(&ctx)),
+                    );
+                    ui.label(RichText::new(format!("{why}.")).color(theme::text(&ctx)));
+                    if self.busy.is_none() && ui.small_button("Solve again").clicked() {
+                        again = true;
+                    }
+                });
             });
-        });
         if again {
             self.shell_compute();
         }
@@ -411,7 +505,11 @@ impl App {
         if !self.is_previewing() {
             return;
         }
-        let Some(label) = self.current.and_then(|i| self.results.get(i)).and_then(|rv| rv.preview_label().map(str::to_string)) else {
+        let Some(label) = self
+            .current
+            .and_then(|i| self.results.get(i))
+            .and_then(|rv| rv.preview_label().map(str::to_string))
+        else {
             return;
         };
         let ctx = ui.ctx().clone();
@@ -424,7 +522,11 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(RichText::new(format!("Previewing: {label}")).strong().color(theme::accent(&ctx)));
+                    ui.label(
+                        RichText::new(format!("Previewing: {label}"))
+                            .strong()
+                            .color(theme::accent(&ctx)),
+                    );
                     if ui.small_button("Return to live").clicked() {
                         back = true;
                     }
@@ -440,7 +542,9 @@ impl App {
         if self.results[cur].is_preview() {
             return;
         }
-        let Some(physics) = self.results[cur].physics.clone() else { return };
+        let Some(physics) = self.results[cur].physics.clone() else {
+            return;
+        };
         if self.stale_reason(cur).is_some() {
             return;
         }
@@ -509,7 +613,10 @@ mod tests {
             entry(5, "cancelled", "Solving", 0, 1),
         ];
         let a = Activity::of(&list, false);
-        assert_eq!(a.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![3, 4, 2]);
+        assert_eq!(
+            a.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![3, 4, 2]
+        );
         assert_eq!(a.waiting(), 2);
         assert_eq!(a.state(), State::Running);
         assert!(!a.is_idle());
@@ -519,15 +626,31 @@ mod tests {
     #[test]
     fn the_chip_says_only_what_the_engine_reports() {
         let mut running = entry(3, "running", "Solving", 0, 1);
-        assert_eq!(Activity::of(std::slice::from_ref(&running), false).chip_text(), "Solving");
+        assert_eq!(
+            Activity::of(std::slice::from_ref(&running), false).chip_text(),
+            "Solving"
+        );
         running["stage"] = json!("factorising");
-        let list = vec![running.clone(), entry(4, "queued", "Sweep point 1", 1, 3), entry(5, "queued", "Sweep point 2", 2, 3)];
-        assert_eq!(Activity::of(&list, false).chip_text(), "Solving · factorising · 2 waiting");
+        let list = vec![
+            running.clone(),
+            entry(4, "queued", "Sweep point 1", 1, 3),
+            entry(5, "queued", "Sweep point 2", 2, 3),
+        ];
+        assert_eq!(
+            Activity::of(&list, false).chip_text(),
+            "Solving · factorising · 2 waiting"
+        );
         running["cancel_requested"] = json!(true);
-        assert_eq!(Activity::of(&[running], false).chip_text(), "Solving · stopping");
+        assert_eq!(
+            Activity::of(&[running], false).chip_text(),
+            "Solving · stopping"
+        );
         // nothing runs and the queue is paused: the chip says so; with jobs waiting it counts them
         assert_eq!(Activity::of(&[], true).chip_text(), "Queue paused");
-        assert_eq!(Activity::of(&[entry(4, "queued", "Solving", 1, 1)], true).chip_text(), "Queue paused · 1 waiting");
+        assert_eq!(
+            Activity::of(&[entry(4, "queued", "Solving", 1, 1)], true).chip_text(),
+            "Queue paused · 1 waiting"
+        );
         assert_eq!(Activity::of(&[], false).chip_text(), "Idle");
     }
 
@@ -597,7 +720,11 @@ mod tests {
         assert!(!act.is_idle());
         assert_eq!(act.rows[0].wf_id.as_deref(), Some("wf_sw"));
         assert_eq!(act.rows[0].wf_title.as_deref(), Some("Ring resonator"));
-        assert!(act.rows[0].label.contains("Sweep 1/2"), "got {}", act.rows[0].label);
+        assert!(
+            act.rows[0].label.contains("Sweep 1/2"),
+            "got {}",
+            act.rows[0].label
+        );
         assert!(act.chip_text().contains("Ring resonator"));
         assert!(act.chip_text().contains("Sweep 1/2"));
     }

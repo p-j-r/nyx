@@ -26,10 +26,19 @@ pub fn theta_solve<T: FaerScalar>(
 ) -> Result<Solution<T>, TsError> {
     let n = y0.len();
     if m.nrows() != n || k.nrows() != n {
-        return Err(TsError::InvalidArgument("dimension mismatch between M, K and y0"));
+        return Err(TsError::InvalidArgument(
+            "dimension mismatch between M, K and y0",
+        ));
     }
-    if steps == 0 || !(t_end > t0) || output_every == 0 || !(0.0..=1.0).contains(&theta) || theta == 0.0 {
-        return Err(TsError::InvalidArgument("need steps > 0, t_end > t0, output_every > 0 and 0 < θ ≤ 1"));
+    if steps == 0
+        || !(t_end > t0)
+        || output_every == 0
+        || !(0.0..=1.0).contains(&theta)
+        || theta == 0.0
+    {
+        return Err(TsError::InvalidArgument(
+            "need steps > 0, t_end > t0, output_every > 0 and 0 < θ ≤ 1",
+        ));
     }
     let started = Instant::now();
     let h = (t_end - t0) / steps as f64;
@@ -43,7 +52,11 @@ pub fn theta_solve<T: FaerScalar>(
     let (mut tmp, mut rhs) = (vec![T::ZERO; n], vec![T::ZERO; n]);
     force(t0, &mut f0);
     stats.forcing_evals += 1;
-    let mut out = Solution { t: vec![t0], y: vec![y.clone()], stats: TsStats::default() };
+    let mut out = Solution {
+        t: vec![t0],
+        y: vec![y.clone()],
+        stats: TsStats::default(),
+    };
     for step in 0..steps {
         let t1 = t0 + (step + 1) as f64 * h;
         force(t1, &mut f1);
@@ -51,7 +64,8 @@ pub fn theta_solve<T: FaerScalar>(
         m.spmv(&y, &mut rhs);
         k.spmv(&y, &mut tmp);
         for i in 0..n {
-            rhs[i] += -tmp[i].scale((1.0 - theta) * h) + (f1[i].scale(theta) + f0[i].scale(1.0 - theta)).scale(h);
+            rhs[i] += -tmp[i].scale((1.0 - theta) * h)
+                + (f1[i].scale(theta) + f0[i].scale(1.0 - theta)).scale(h);
         }
         fac.solve_block_in_place(&mut rhs, 1)?;
         y.copy_from_slice(&rhs);

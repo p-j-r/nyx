@@ -101,6 +101,34 @@ pub use uq_core::{outer_pbox, AleatoricEstimate, EpistemicInterval, PBoxEnvelope
 use nyx_physics::{Error, Mesh, SolveResult};
 use serde_json::{json, Value};
 
+/// Selects the [`femcore::fem_mixed::LagrangeSpace`] matching padded cell-field stride `nloc` on `mixed`.
+pub(crate) fn infer_cell_field_space(
+    mixed: &femcore::mesh::MixedDiscretisation,
+    nloc: usize,
+) -> Result<femcore::fem_mixed::LagrangeSpace, Error> {
+    use femcore::fem_mixed::LagrangeSpace;
+    for space in [LagrangeSpace::Order1, LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor] {
+        if mixed.max_lagrange_nloc(space) == nloc {
+            return Ok(space);
+        }
+    }
+    Err(Error::invalid(format!(
+        "{nloc} nodes per cell does not match Order1 ({}), Order2Serendipity ({}), or Order2Tensor ({}) on this {}D mesh",
+        mixed.max_lagrange_nloc(LagrangeSpace::Order1),
+        mixed.max_lagrange_nloc(LagrangeSpace::Order2Serendipity),
+        mixed.max_lagrange_nloc(LagrangeSpace::Order2Tensor),
+        mixed.dim
+    )))
+}
+
+/// Resolves the native [`femcore::mesh::MixedDiscretisation`] for `mesh`.
+pub(crate) fn resolve_result_mixed(
+    mesh: &Mesh,
+    _result: &SolveResult,
+) -> Result<femcore::mesh::MixedDiscretisation, Error> {
+    nyx_physics::discretise_mixed(mesh)
+}
+
 /// One analysis: a name, a test of whether it applies to a result, and the run, which returns plain JSON data.
 pub trait Analysis: Send + Sync {
     /// Short identifier (`polarization`).

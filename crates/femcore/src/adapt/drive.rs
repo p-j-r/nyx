@@ -4,10 +4,13 @@
 use super::field::MetricField;
 use super::geom::{Geometry2, PolylineGeometry};
 use super::metric::Sym;
-use super::ops::{all_edges, collapse_pass, elen, flip_pass, smooth_pass, split_pass, tri_quality, unresolved_frozen};
+use super::ops::{
+    all_edges, collapse_pass, elen, flip_pass, smooth_pass, split_pass, tri_quality,
+    unresolved_frozen,
+};
 use super::topo::{TopoOptions, Work2};
-use crate::adapt::work::SimplexMesh;
 use crate::adapt::timer::Phases;
+use crate::adapt::work::SimplexMesh;
 
 #[derive(Clone, Debug)]
 pub struct AdaptOptions {
@@ -106,8 +109,14 @@ fn stats(w: &Work2, iter: usize, ops: [usize; 4]) -> IterStats {
             continue;
         }
         let p = |i: usize| w.pts[tr[i] as usize];
-        let q =
-            tri_quality([p(0), p(1), p(2)], [&w.met[tr[0] as usize], &w.met[tr[1] as usize], &w.met[tr[2] as usize]]);
+        let q = tri_quality(
+            [p(0), p(1), p(2)],
+            [
+                &w.met[tr[0] as usize],
+                &w.met[tr[1] as usize],
+                &w.met[tr[2] as usize],
+            ],
+        );
         qmin = qmin.min(q);
         qsum += q;
         nt += 1;
@@ -128,7 +137,11 @@ fn stats(w: &Work2, iter: usize, ops: [usize; 4]) -> IterStats {
 }
 
 /// Adapt `mesh` to `field` with the polyline geometry of its own boundary and interfaces.
-pub fn adapt2(mesh: &SimplexMesh<2>, field: &dyn MetricField<2>, opt: &AdaptOptions) -> Result<Adapted, String> {
+pub fn adapt2(
+    mesh: &SimplexMesh<2>,
+    field: &dyn MetricField<2>,
+    opt: &AdaptOptions,
+) -> Result<Adapted, String> {
     adapt2_with(mesh, field, opt, PolylineGeometry::from_work)
 }
 
@@ -141,7 +154,9 @@ pub fn adapt2_with<G: Geometry2>(
     make_geom: impl FnOnce(&Work2) -> G,
 ) -> Result<Adapted, String> {
     let mut report = AdaptReport::default();
-    let mut w = report.phases.time("classify", || Work2::from_mesh(mesh, field, &opt.topo))?;
+    let mut w = report
+        .phases
+        .time("classify", || Work2::from_mesh(mesh, field, &opt.topo))?;
     let geom = make_geom(&w);
     for iter in 0..opt.max_iter {
         crate::progress::check()?;
@@ -150,11 +165,16 @@ pub fn adapt2_with<G: Geometry2>(
         for _ in 0..30 {
             crate::progress::check()?;
             // loose safety limit inside the split cascade (the first iteration overshoots legitimately)
-            if opt.max_cells.is_some_and(|m| w.n_alive() >= m.saturating_mul(20)) {
+            if opt
+                .max_cells
+                .is_some_and(|m| w.n_alive() >= m.saturating_mul(20))
+            {
                 report.capped = true;
                 break;
             }
-            let n = report.phases.time("split", || split_pass(&mut w, field, &geom, opt, iter < opt.sample_iters));
+            let n = report.phases.time("split", || {
+                split_pass(&mut w, field, &geom, opt, iter < opt.sample_iters)
+            });
             ns += n;
             if n == 0 {
                 break;
@@ -162,7 +182,9 @@ pub fn adapt2_with<G: Geometry2>(
             nf += report.phases.time("flip", || flip_pass(&mut w));
         }
         for _ in 0..10 {
-            let n = report.phases.time("collapse", || collapse_pass(&mut w, opt));
+            let n = report
+                .phases
+                .time("collapse", || collapse_pass(&mut w, opt));
             nc += n;
             if n == 0 {
                 break;
@@ -176,14 +198,23 @@ pub fn adapt2_with<G: Geometry2>(
             }
         }
         for _ in 0..opt.smooth_sweeps {
-            nm += report.phases.time("smooth", || smooth_pass(&mut w, field, &geom, opt));
+            nm += report
+                .phases
+                .time("smooth", || smooth_pass(&mut w, field, &geom, opt));
         }
         let st = stats(&w, iter, [ns, nc, nf, nm]);
         let done = (ns + nc) as f64 <= opt.converge_frac * st.n_triangles as f64;
         if std::env::var_os("FEMMESH_VERBOSE").is_some() {
             eprintln!(
                 "  iter {:2}: {:7} tris +{} -{} flips {} moves {} in-band {:.3} qmin {:.3}",
-                st.iter, st.n_triangles, st.splits, st.collapses, st.flips, st.moves, st.in_band, st.q_min
+                st.iter,
+                st.n_triangles,
+                st.splits,
+                st.collapses,
+                st.flips,
+                st.moves,
+                st.in_band,
+                st.q_min
             );
         }
         report.iters.push(st);
@@ -192,7 +223,10 @@ pub fn adapt2_with<G: Geometry2>(
             break;
         }
         if report.capped
-            || (iter >= 1 && opt.max_cells.is_some_and(|m| report.iters.last().is_some_and(|s| s.n_triangles > m)))
+            || (iter >= 1
+                && opt
+                    .max_cells
+                    .is_some_and(|m| report.iters.last().is_some_and(|s| s.n_triangles > m)))
         {
             report.capped = true;
             break;
@@ -200,11 +234,19 @@ pub fn adapt2_with<G: Geometry2>(
     }
     for _ in 0..opt.smooth_sweeps {
         report.phases.time("flip", || flip_pass(&mut w));
-        report.phases.time("smooth", || smooth_pass(&mut w, field, &geom, opt));
+        report
+            .phases
+            .time("smooth", || smooth_pass(&mut w, field, &geom, opt));
     }
     report.unresolved_frozen = unresolved_frozen(&w, opt.lmax);
-    w.check().map_err(|e| format!("internal error after adaptation: {e}"))?;
+    w.check()
+        .map_err(|e| format!("internal error after adaptation: {e}"))?;
     let (out, metrics) = w.to_mesh();
-    out.check().map_err(|e| format!("adapted mesh invalid: {e}"))?;
-    Ok(Adapted { mesh: out, metrics, report })
+    out.check()
+        .map_err(|e| format!("adapted mesh invalid: {e}"))?;
+    Ok(Adapted {
+        mesh: out,
+        metrics,
+        report,
+    })
 }

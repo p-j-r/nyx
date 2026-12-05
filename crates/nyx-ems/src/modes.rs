@@ -26,22 +26,20 @@
 use crate::ibc::{
     add_ibc_2d_waveguide, add_ibc_2d_waveguide_mixed, pec_edges_and_nodes_2d, pec_edges_and_nodes_2d_mixed,
 };
-use crate::mixed_ops::MixedCellMaterials;
+use crate::mixed_ops::{mixed_output_space, sample_mixed_cell_nodes, MixedCellMaterials};
 use crate::problem::{pec_edges_and_nodes_2d_with_symmetry, Problem, Study, SurfaceImpedanceBc, Symmetry};
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::edge_mixed::{eval_cell_basis_2d, nedelec_nloc, NedEvalScratch, NedMixed};
 use femcore::fem::*;
 use femcore::fem_mixed::{lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap};
-use femcore::fields::{local_bary, node_average, CellFields};
+use femcore::fields::{local_bary, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::{c, CCoo, Coo, RCsr as Csr};
 use femcore::linalg::driver::eigs_general;
 use femcore::linalg::driver::EigOpts;
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::TensorKind;
 use femcore::section::{local_component, local_tensor};
-use nyx_physics::{
-    cell_fields_of, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult,
-};
+use nyx_physics::{cell_fields_of, Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
 use std::time::Instant;
 
 pub use femcore::optical::C0;
@@ -558,6 +556,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
         dofs: mesh.n_dofs(problem.order),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     };
     Ok(result)
 }
@@ -597,21 +596,27 @@ pub fn solve_waveguide_mixed(
         return Err("at least one mode is needed".into());
     }
     let mats = MixedCellMaterials::from_problem(mixed, problem)?;
-    let tens: Vec<_> = mats.eps_phys_re.iter().map(local_tensor).collect();
-    for t in &tens {
+    let tens_prop = mats.eps_phys_re.map(local_tensor);
+    let has_out_of_plane = tens_prop.any(|t| {
         let scale = t[0][0].abs().max(t[1][1].abs()).max(t[2][2].abs()).max(1e-300);
-        if t[0][2].abs() > 1e-9 * scale || t[1][2].abs() > 1e-9 * scale {
-            return crate::modes_complex::solve_waveguide_complex_mixed(mesh, mixed, problem);
-        }
+        t[0][2].abs() > 1e-9 * scale || t[1][2].abs() > 1e-9 * scale
+    });
+    if has_out_of_plane {
+        return crate::modes_complex::solve_waveguide_complex_mixed(mesh, mixed, problem);
     }
-    let eps: Vec<EpsCell> =
-        tens.iter().map(|t| EpsCell { xx: t[0][0], xy: t[0][1], yy: t[1][1], zz: t[2][2] }).collect();
+    let eps: Vec<EpsCell> = (0..mixed.n_cells())
+        .map(|ci| {
+            let t = tens_prop.get_cell(&mixed.cell_labels, ci);
+            EpsCell { xx: t[0][0], xy: t[0][1], yy: t[1][1], zz: t[2][2] }
+        })
+        .collect();
+    let mur_phys = mats.mur_phys.to_cell_vec(&mixed.cell_labels);
 
     let (asm, ned, phi_map) = assemble_modes_mixed(
         mixed,
         freq,
         &eps,
-        &mats.mur_phys,
+        &mur_phys,
         problem.order,
         &problem.pec,
         &problem.surface_impedance,
@@ -626,7 +631,6 @@ pub fn solve_waveguide_mixed(
         return crate::modes_complex::solve_waveguide_complex_mixed(mesh, mixed, problem);
     }
 
-    let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, mixed).map_err(|e| e.to_string())?;
     let neff_c: Vec<_> = modes.neff.iter().map(|&(re, im)| c(re, im)).collect();
     let et_c: Vec<Vec<_>> = modes.et.iter().map(|v| v.iter().map(|&x| c(x, 0.0)).collect()).collect();
     let phi_c: Vec<Vec<_>> = modes.phi.iter().map(|v| v.iter().map(|&x| c(x, 0.0)).collect()).collect();
@@ -640,8 +644,7 @@ pub fn solve_waveguide_mixed(
     for j in 0..modes.neff.len() {
         let (re, im) = modes.neff[j];
         let txt = if im.abs() > 1e-9 * re.abs().max(1.0) { format!("{re:.6} {im:+.4}i") } else { format!("{re:.6}") };
-        let (fields, cell_fields) =
-            mode_fields_cells_mixed(mixed, &ned, &phi_map, &simplex, &proj, &modes, j, freq, problem.order);
+        let (fields, cell_fields) = mode_fields_cells_mixed(mixed, &ned, &phi_map, &modes, j, freq, problem.order);
         solutions.push(Solution {
             label: format!("mode {}: neff = {txt}", j + 1),
             fields,
@@ -684,6 +687,7 @@ pub fn solve_waveguide_mixed(
         dofs: phi_map.n_dofs,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -820,67 +824,62 @@ fn mode_fields_cells_mixed(
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
     phi_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     modes: &Modes,
     j: usize,
     freq: f64,
     order: usize,
 ) -> (Vec<Field>, CellFields) {
+    let space = mixed_output_space(order);
     let k0 = 2.0 * std::f64::consts::PI * freq / C0;
     let beta = (modes.neff[j].0 * k0, modes.neff[j].1 * k0);
     let ez_scale = if beta.0 != 0.0 { beta.0 } else { beta.1 };
-    let isos: Vec<IsoparametricCell> = (0..mixed.n_cells()).map(|ci| IsoparametricCell::from_mesh(mixed, ci)).collect();
     let mut scratch = NedEvalScratch::new();
     let mut w = Vec::new();
     let mut curl = Vec::new();
     let mut nv_s = Vec::new();
     let mut dxi_s = Vec::new();
 
-    let sampled = proj.sample_simplex_cell_nodes(mixed, order, |mc, xi| {
-        eval_cell_basis_2d(mixed, ned, mc, &isos[mc], xi, &mut scratch, &mut w, &mut curl);
-        lagrange_shape_into(isos[mc].cell_type, phi_map.space, xi, &mut nv_s, &mut dxi_s);
+    let (_, sampled) = sample_mixed_cell_nodes(mixed, space, [f64::NAN; 3], |mc, iso, refs, dst| {
         let cdofs = ned.cell_dofs(mc);
         let pd = phi_map.cell_dofs(mc);
-        let (mut x, mut y, mut pval) = (0.0, 0.0, 0.0);
-        for (s, &gd) in cdofs.iter().enumerate() {
-            let cf = modes.et[j][gd];
-            x += cf * w[s][0];
-            y += cf * w[s][1];
+        for (loc_i, xi) in refs.iter().enumerate() {
+            eval_cell_basis_2d(mixed, ned, mc, iso, xi, &mut scratch, &mut w, &mut curl);
+            lagrange_shape_into(iso.cell_type, phi_map.space, xi, &mut nv_s, &mut dxi_s);
+            let (mut x, mut y, mut pval) = (0.0, 0.0, 0.0);
+            for (s, &gd) in cdofs.iter().enumerate() {
+                let cf = modes.et[j][gd];
+                x += cf * w[s][0];
+                y += cf * w[s][1];
+            }
+            for (a, &gp) in pd.iter().enumerate() {
+                pval += modes.phi[j][gp] * nv_s[a];
+            }
+            dst[loc_i] = [x, y, ez_scale * pval];
         }
-        for (a, &gp) in pd.iter().enumerate() {
-            pval += modes.phi[j][gp] * nv_s[a];
-        }
-        [x, y, ez_scale * pval]
     });
 
     let etx: Vec<f64> = sampled.iter().map(|v| v[0]).collect();
     let ety: Vec<f64> = sampled.iter().map(|v| v[1]).collect();
     let ez_cell_raw: Vec<f64> = sampled.iter().map(|v| v[2]).collect();
-    let etn_c: Vec<f64> = (0..etx.len()).map(|i| etx[i].hypot(ety[i])).collect();
-    let ezn_c: Vec<f64> = ez_cell_raw.iter().map(|v| v.abs()).collect();
+    let etn_c: Vec<f64> =
+        (0..etx.len()).map(|i| if etx[i].is_finite() { etx[i].hypot(ety[i]) } else { f64::NAN }).collect();
+    let ezn_c: Vec<f64> = ez_cell_raw.iter().map(|&v| if v.is_finite() { v.abs() } else { f64::NAN }).collect();
 
-    let n = simplex.n_dofs(order);
-    let etn = node_average(simplex, &etn_c, 1, order);
-    let ezn = node_average(simplex, &ezn_c, 1, order);
-    let etxn = node_average(simplex, &etx, 1, order);
-    let etyn = node_average(simplex, &ety, 1, order);
-    let ez_nodal_signed = proj.project_lagrange_blocks(
-        mixed,
-        phi_map,
-        &modes.phi[j].iter().map(|&p| ez_scale * p).collect::<Vec<_>>(),
-        1,
-        order,
-    );
+    let etn = node_average_mixed(mixed, &etn_c, 1, space);
+    let ezn = node_average_mixed(mixed, &ezn_c, 1, space);
+    let etxn = node_average_mixed(mixed, &etx, 1, space);
+    let etyn = node_average_mixed(mixed, &ety, 1, space);
+    let ez_nodal_signed = node_average_mixed(mixed, &ez_cell_raw, 1, space);
+    let n = etn.len();
 
     let tot: Vec<f64> = (0..n).map(|i| etn[i].hypot(ezn[i])).collect();
-    let s = 1.0 / tot.iter().cloned().fold(0.0, f64::max).max(1e-300);
+    let s = 1.0 / tot.iter().copied().fold(0.0, f64::max).max(1e-300);
     let sc = |v: &[f64]| v.iter().map(|x| x * s).collect::<Vec<_>>();
-    let big = etxn.iter().chain(etyn.iter()).cloned().fold(0.0f64, |m, x| if x.abs() > m.abs() { x } else { m });
+    let big = etxn.iter().chain(etyn.iter()).copied().fold(0.0f64, |m, x| if x.abs() > m.abs() { x } else { m });
     let sg = if big < 0.0 { -1.0 } else { 1.0 };
     let f = |name: &str, v: Vec<f64>| Field::scalar(name, "a.u.", v);
     let (lat, nor, prop) = (local_component(0), local_component(1), local_component(2));
-    let mut cells = CellFields::new(simplex, order);
+    let mut cells = CellFields::new_mixed(mixed, order);
     cells.push_real(format!("E{}", lat.0), "a.u.", etx.iter().map(|x| x * s * sg * lat.1).collect());
     cells.push_real(format!("E{}", nor.0), "a.u.", ety.iter().map(|x| x * s * sg * nor.1).collect());
     cells.push_real(format!("E{}", prop.0), "a.u.", ez_cell_raw.iter().map(|x| x * s * sg * prop.1).collect());

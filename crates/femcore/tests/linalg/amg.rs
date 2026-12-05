@@ -4,14 +4,16 @@
 use crate::common;
 
 use common::*;
-use femcore::linalg::amg::{Amg, AmgOptions, shifted_laplacian_operator};
+use femcore::linalg::amg::{shifted_laplacian_operator, Amg, AmgOptions};
 use femcore::linalg::csr::{laplacian_2d, laplacian_3d};
 use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
-use femcore::linalg::ksp::{Cg, CgKind, CgOptions, Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances};
+use femcore::linalg::ksp::{
+    Cg, CgKind, CgOptions, Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances,
+};
 use femcore::linalg::linop::{Identity, Preconditioner};
 use femcore::linalg::rng::random_vector;
 use femcore::linalg::vecops;
-use femcore::linalg::{C64, Csr, Scalar};
+use femcore::linalg::{Csr, Scalar, C64};
 
 /// `L − k² + iσ·ramp`: complex symmetric Helmholtz-like matrix on an nx × ny grid.
 fn helmholtz(nx: usize, ny: usize, k2: f64, sigma: f64) -> Csr<C64> {
@@ -33,7 +35,11 @@ fn helmholtz(nx: usize, ny: usize, k2: f64, sigma: f64) -> Csr<C64> {
 fn residual_norm<T: Scalar>(a: &Csr<T>, x: &[T], b: &[T]) -> f64 {
     let mut ax = vec![T::ZERO; b.len()];
     a.spmv(x, &mut ax);
-    ax.iter().zip(b).map(|(p, q)| (*q - *p).modulus_sq()).sum::<f64>().sqrt()
+    ax.iter()
+        .zip(b)
+        .map(|(p, q)| (*q - *p).modulus_sq())
+        .sum::<f64>()
+        .sqrt()
 }
 
 #[test]
@@ -41,9 +47,17 @@ fn hierarchy_coarsens_with_bounded_complexity() {
     for a in [laplacian_2d(64, 64), laplacian_3d(16)] {
         let amg = Amg::new(&a, AmgOptions::default()).unwrap();
         let st = amg.stats();
-        assert!(st.level_sizes.windows(2).all(|w| w[1] < w[0]), "{:?}", st.level_sizes);
+        assert!(
+            st.level_sizes.windows(2).all(|w| w[1] < w[0]),
+            "{:?}",
+            st.level_sizes
+        );
         assert!(*st.level_sizes.last().unwrap() <= 150);
-        assert!(st.operator_complexity < 2.0, "operator complexity {}", st.operator_complexity);
+        assert!(
+            st.operator_complexity < 2.0,
+            "operator complexity {}",
+            st.operator_complexity
+        );
     }
 }
 
@@ -52,7 +66,14 @@ fn v_cycle_is_a_convergent_stationary_iteration_independent_of_the_grid() {
     let mut rates = Vec::new();
     for n in [32usize, 64, 128] {
         let a = laplacian_2d(n, n);
-        let amg = Amg::new(&a, AmgOptions { sweeps: 2, ..Default::default() }).unwrap();
+        let amg = Amg::new(
+            &a,
+            AmgOptions {
+                sweeps: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let b = random_vector::<f64>(n * n, 5);
         let mut x = vec![0.0; n * n];
         let mut r = b.clone();
@@ -68,8 +89,14 @@ fn v_cycle_is_a_convergent_stationary_iteration_independent_of_the_grid() {
         }
         rates.push((norm(&r) / r0).powf(0.1));
     }
-    assert!(rates.iter().all(|&r| r < 0.4), "convergence factors {rates:?}");
-    assert!(rates[2] < 1.5 * rates[0] + 0.05, "factors should not degrade with the grid: {rates:?}");
+    assert!(
+        rates.iter().all(|&r| r < 0.4),
+        "convergence factors {rates:?}"
+    );
+    assert!(
+        rates[2] < 1.5 * rates[0] + 0.05,
+        "factors should not degrade with the grid: {rates:?}"
+    );
 }
 
 #[test]
@@ -94,8 +121,14 @@ fn pcg_with_amg_has_grid_independent_iteration_counts() {
         let amg = Amg::new(&a, AmgOptions::default()).unwrap();
         let b = random_vector::<f64>(n * n, 7);
         let mut x = vec![0.0; n * n];
-        let info = Cg::new(CgOptions { tol: Tolerances { rtol: 1e-8, ..Default::default() }, ..Default::default() })
-            .solve(&a, &amg, &b, &mut x);
+        let info = Cg::new(CgOptions {
+            tol: Tolerances {
+                rtol: 1e-8,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .solve(&a, &amg, &b, &mut x);
         assert!(info.reason.is_converged());
         its.push(info.iterations);
     }
@@ -112,7 +145,10 @@ fn cocg_with_amg_solves_a_complex_symmetric_problem_in_few_iterations() {
         let b = random_vector::<C64>(n * n, 3);
         let mut x = vec![C64::ZERO; n * n];
         let opts = CgOptions {
-            tol: Tolerances { rtol: 1e-8, ..Default::default() },
+            tol: Tolerances {
+                rtol: 1e-8,
+                ..Default::default()
+            },
             kind: CgKind::Symmetric,
             ..Default::default()
         };
@@ -151,12 +187,28 @@ fn hermitian_option_gives_a_working_preconditioner_for_cg() {
     }
     let h = Csr::from_triplets(n * n, n * n, &t).unwrap();
     assert!(h.is_hermitian(1e-14));
-    let amg = Amg::new(&h, AmgOptions { hermitian: true, ..Default::default() }).unwrap();
+    let amg = Amg::new(
+        &h,
+        AmgOptions {
+            hermitian: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let b = random_vector::<C64>(n * n, 4);
     let mut x = vec![C64::ZERO; n * n];
-    let info = Cg::new(CgOptions { tol: Tolerances { rtol: 1e-8, ..Default::default() }, ..Default::default() })
-        .solve(&h, &amg, &b, &mut x);
-    assert!(info.reason.is_converged() && info.iterations <= 30, "{info:?}");
+    let info = Cg::new(CgOptions {
+        tol: Tolerances {
+            rtol: 1e-8,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .solve(&h, &amg, &b, &mut x);
+    assert!(
+        info.reason.is_converged() && info.iterations <= 30,
+        "{info:?}"
+    );
 }
 
 /// Exact solve of the shifted operator, the best case any approximation of it can reach.
@@ -184,7 +236,11 @@ fn shifted_laplacian_amg_is_as_good_as_an_exact_shifted_solve_and_far_better_tha
         f.set_shift(C64::ZERO).unwrap();
         let exact = ExactShifted(f);
         let b = random_vector::<C64>(n * n, 11);
-        let tol = Tolerances { rtol: 1e-8, max_it: 3000, ..Default::default() };
+        let tol = Tolerances {
+            rtol: 1e-8,
+            max_it: 3000,
+            ..Default::default()
+        };
         let opts = GmresOptions {
             tol,
             restart: 100,
@@ -200,7 +256,10 @@ fn shifted_laplacian_amg_is_as_good_as_an_exact_shifted_solve_and_far_better_tha
         };
         let (with_amg, x) = run(&amg);
         let (with_exact, _) = run(&exact);
-        assert!(with_amg.reason.is_converged() && with_exact.reason.is_converged(), "n={n}");
+        assert!(
+            with_amg.reason.is_converged() && with_exact.reason.is_converged(),
+            "n={n}"
+        );
         assert!(residual_norm(&a, &x, &b) < 1e-7 * norm(&b));
         assert!(
             with_amg.iterations as f64 <= 1.3 * with_exact.iterations as f64 + 5.0,
@@ -211,8 +270,17 @@ fn shifted_laplacian_amg_is_as_good_as_an_exact_shifted_solve_and_far_better_tha
         // No preconditioner: GMRES(100) does not get there within five times that many iterations.
         let budget = 5 * with_exact.iterations;
         let mut x0 = vec![C64::ZERO; n * n];
-        let plain = Gmres::new(GmresOptions { tol: Tolerances { max_it: budget, ..tol }, ..opts.clone() })
-            .solve(&a, &Identity, &b, &mut x0);
-        assert!(!plain.reason.is_converged(), "n={n}: plain GMRES converged within {budget} iterations");
+        let plain = Gmres::new(GmresOptions {
+            tol: Tolerances {
+                max_it: budget,
+                ..tol
+            },
+            ..opts.clone()
+        })
+        .solve(&a, &Identity, &b, &mut x0);
+        assert!(
+            !plain.reason.is_converged(),
+            "n={n}: plain GMRES converged within {budget} iterations"
+        );
     }
 }

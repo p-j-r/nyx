@@ -628,7 +628,8 @@ fn has_trusted_system_lib(names: &[&str]) -> bool {
         let Ok(dir_meta) = std::fs::metadata(dir) else {
             continue;
         };
-        if !dir_meta.is_dir() || dir_meta.uid() != 0 || (dir_meta.permissions().mode() & 0o022) != 0 {
+        if !dir_meta.is_dir() || dir_meta.uid() != 0 || (dir_meta.permissions().mode() & 0o022) != 0
+        {
             continue;
         }
         for name in names {
@@ -694,7 +695,13 @@ mod tests {
 \tlibGL.so.10 (libc6,x86-64) => /usr/lib/libGL.so.10\n\
 \tlibwayland-client.so.0 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libwayland-client.so.0\n";
         assert!(!parse_ldconfig_output(sample, &["libGL.so.1"]));
-        assert!(parse_ldconfig_output(sample, &["libGL.so.1", "libwayland-client.so.0"]));
-        assert!(!parse_ldconfig_output("libGL.so.1 no arrow here", &["libGL.so.1"]));
+        assert!(parse_ldconfig_output(
+            sample,
+            &["libGL.so.1", "libwayland-client.so.0"]
+        ));
+        assert!(!parse_ldconfig_output(
+            "libGL.so.1 no arrow here",
+            &["libGL.so.1"]
+        ));
     }
 }

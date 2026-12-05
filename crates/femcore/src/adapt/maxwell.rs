@@ -45,7 +45,12 @@ const CURVED_QUAD_DEGREE: usize = 6;
 const TET_FACES: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
 
 /// Barycentric reference gradients `grad_ref(lam_a)` on the standard 3D simplex (`xi_k = lam_{k+1}`).
-const G_REF: [V3; 4] = [[-1.0, -1.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+const G_REF: [V3; 4] = [
+    [-1.0, -1.0, -1.0],
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+];
 
 /// The 10 reference Lagrange nodes on a tetrahedron (4 vertices followed by 6 `TET_EDGES` midpoints).
 const P2_REF_NODES: [[f64; 4]; 10] = [
@@ -85,7 +90,10 @@ pub struct DomainSkipRule {
 
 impl DomainSkipRule {
     /// Constructs a skip rule from PML and anisotropic cell domain labels.
-    pub fn new(pml_labels: impl IntoIterator<Item = i32>, anisotropic_labels: impl IntoIterator<Item = i32>) -> Self {
+    pub fn new(
+        pml_labels: impl IntoIterator<Item = i32>,
+        anisotropic_labels: impl IntoIterator<Item = i32>,
+    ) -> Self {
         Self {
             pml_labels: pml_labels.into_iter().collect(),
             anisotropic_labels: anisotropic_labels.into_iter().collect(),
@@ -136,7 +144,11 @@ fn sub(a: V3, b: V3) -> V3 {
 
 #[inline]
 fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 #[inline]
@@ -159,7 +171,11 @@ fn cell_geometry(p: &[V3; 4]) -> Option<([V3; 4], f64)> {
     let g1 = cross(e2, e3).map(|x| x / six_v);
     let g2 = cross(e3, e1).map(|x| x / six_v);
     let g3 = cross(e1, e2).map(|x| x / six_v);
-    let g0 = [-(g1[0] + g2[0] + g3[0]), -(g1[1] + g2[1] + g3[1]), -(g1[2] + g2[2] + g3[2])];
+    let g0 = [
+        -(g1[0] + g2[0] + g3[0]),
+        -(g1[1] + g2[1] + g3[1]),
+        -(g1[2] + g2[2] + g3[2]),
+    ];
     let g = [g0, g1, g2, g3];
     if !g.iter().flatten().all(|x| x.is_finite()) {
         return None;
@@ -185,7 +201,11 @@ fn cnorm2(v: [C; 3]) -> f64 {
 /// Real vector times complex vector: `n x v` for a real `n`.
 #[inline]
 fn ccross(n: V3, v: [C; 3]) -> [C; 3] {
-    [v[2] * n[1] - v[1] * n[2], v[0] * n[2] - v[2] * n[0], v[1] * n[0] - v[0] * n[1]]
+    [
+        v[2] * n[1] - v[1] * n[2],
+        v[0] * n[2] - v[2] * n[0],
+        v[1] * n[0] - v[0] * n[1],
+    ]
 }
 
 #[inline]
@@ -196,7 +216,11 @@ fn cdot(n: V3, v: [C; 3]) -> C {
 /// `curl F` from the gradient tensor `grad[k][j] = d F_k / d x_j`.
 #[inline]
 fn curl_of(grad: &[[C; 3]; 3]) -> [C; 3] {
-    [grad[2][1] - grad[1][2], grad[0][2] - grad[2][0], grad[1][0] - grad[0][1]]
+    [
+        grad[2][1] - grad[1][2],
+        grad[0][2] - grad[2][0],
+        grad[1][0] - grad[0][1],
+    ]
 }
 
 #[inline]
@@ -317,7 +341,8 @@ fn pushforward_contravariant_curl_grad(
         for m in 0..3 {
             let mut s = C::new(0.0, 0.0);
             for p in 0..3 {
-                s += dc_ref_dxi[p][m] * (j_mat[i][p] * inv_det) + c_ref[p] * (h_jac[i][p][m] * inv_det);
+                s += dc_ref_dxi[p][m] * (j_mat[i][p] * inv_det)
+                    + c_ref[p] * (h_jac[i][p][m] * inv_det);
             }
             dh_dxi[i][m] = s - h_phys[i] * tr_m[m];
         }
@@ -423,7 +448,11 @@ pub fn eval_nedelec_tet_with_derivatives(
             let (a, b, cc) = (t[0], t[1], t[2]);
             for (p_idx, u_idx, v_idx) in [(cc, a, b), (a, b, cc)] {
                 let (nuv, cuv) = whitney_ref(u_idx, v_idx);
-                w_ref.push([lam[p_idx] * nuv[0], lam[p_idx] * nuv[1], lam[p_idx] * nuv[2]]);
+                w_ref.push([
+                    lam[p_idx] * nuv[0],
+                    lam[p_idx] * nuv[1],
+                    lam[p_idx] * nuv[2],
+                ]);
                 let mut dw = [[0.0; 4]; 3];
                 for p in 0..3 {
                     dw[p][p_idx] += nuv[p];
@@ -461,7 +490,8 @@ pub fn eval_nedelec_tet_with_derivatives(
         let wr = w_ref[s];
         let cr = c_ref[s];
         let w_phys: V3 = std::array::from_fn(|i| (0..3).map(|p| g[p + 1][i] * wr[p]).sum());
-        let h_phys: V3 = std::array::from_fn(|i| (0..3).map(|p| j_mat[i][p] * cr[p]).sum::<f64>() * inv_det);
+        let h_phys: V3 =
+            std::array::from_fn(|i| (0..3).map(|p| j_mat[i][p] * cr[p]).sum::<f64>() * inv_det);
 
         let dw_xi: [[C; 3]; 3] = std::array::from_fn(|p| {
             std::array::from_fn(|m| C::new(dw_dlam[s][p][m + 1] - dw_dlam[s][p][0], 0.0))
@@ -475,7 +505,8 @@ pub fn eval_nedelec_tet_with_derivatives(
         let cr_c = cr.map(|x| C::new(x, 0.0));
 
         let grad_w = pushforward_covariant_grad(&w_phys_c, &dw_xi, g, h_jac);
-        let grad_h = pushforward_contravariant_curl_grad(&h_phys_c, &cr_c, &dc_xi, j_mat, g, det, h_jac);
+        let grad_h =
+            pushforward_contravariant_curl_grad(&h_phys_c, &cr_c, &dc_xi, j_mat, g, det, h_jac);
         let cc_c = curl_of(&grad_h);
 
         w_out.push(w_phys);
@@ -484,7 +515,12 @@ pub fn eval_nedelec_tet_with_derivatives(
         cc_out.push([cc_c[0].re, cc_c[1].re, cc_c[2].re]);
     }
 
-    Ok(NedelecEval { w: w_out, curl: curl_out, div: div_out, curl_curl: cc_out })
+    Ok(NedelecEval {
+        w: w_out,
+        curl: curl_out,
+        div: div_out,
+        curl_curl: cc_out,
+    })
 }
 
 /// Self-contained complex Nedelec [`CurlField`] over a [`SimplexMesh`] (straight or [`CurvedTet`])
@@ -540,8 +576,15 @@ impl CurlField for NedelecTetField<'_> {
         let Some((j_mat, g, det, h_jac)) = self.cell_jacobian_data(cell, &lam) else {
             return ([C::new(0.0, 0.0); 3], [C::new(0.0, 0.0); 3]);
         };
-        let Ok(ev) = eval_nedelec_tet_with_derivatives(self.order, &lam, &j_mat, &g, det, &h_jac, &self.cell_keys[cell])
-        else {
+        let Ok(ev) = eval_nedelec_tet_with_derivatives(
+            self.order,
+            &lam,
+            &j_mat,
+            &g,
+            det,
+            &h_jac,
+            &self.cell_keys[cell],
+        ) else {
             return ([C::new(0.0, 0.0); 3], [C::new(0.0, 0.0); 3]);
         };
         let mut e = [C::new(0.0, 0.0); 3];
@@ -558,8 +601,16 @@ impl CurlField for NedelecTetField<'_> {
 
     fn sample_derivatives(&self, cell: usize, lam: [f64; 4]) -> Option<(C, [C; 3])> {
         let (j_mat, g, det, h_jac) = self.cell_jacobian_data(cell, &lam)?;
-        let ev =
-            eval_nedelec_tet_with_derivatives(self.order, &lam, &j_mat, &g, det, &h_jac, &self.cell_keys[cell]).ok()?;
+        let ev = eval_nedelec_tet_with_derivatives(
+            self.order,
+            &lam,
+            &j_mat,
+            &g,
+            det,
+            &h_jac,
+            &self.cell_keys[cell],
+        )
+        .ok()?;
         let mut div_e = C::new(0.0, 0.0);
         let mut cc_e = [C::new(0.0, 0.0); 3];
         for (s, &dof) in self.cell_dofs[cell].iter().enumerate() {
@@ -592,15 +643,30 @@ impl RefCellDerivativeCache {
             e_nodes[a] = e;
             c_nodes[a] = cu;
         }
-        Self { is_curved: false, alpha: 0.0, e_nodes, c_nodes, h_jac: [[[0.0; 3]; 3]; 3] }
+        Self {
+            is_curved: false,
+            alpha: 0.0,
+            e_nodes,
+            c_nodes,
+            h_jac: [[[0.0; 3]; 3]; 3],
+        }
     }
 
-    fn build_curved(field: &dyn CurlField, cell: usize, ct: &CurvedTet, det0_abs: f64) -> Option<Self> {
+    fn build_curved(
+        field: &dyn CurlField,
+        cell: usize,
+        ct: &CurvedTet,
+        det0_abs: f64,
+    ) -> Option<Self> {
         // Pull back onto interior nodes when quarter-point / degenerate vertices have vanishing det(J).
         let mut min_det_ratio = f64::INFINITY;
         for &lam in &P2_REF_NODES {
             let (_, det) = ct.jacobian(&lam);
-            let ratio = if det0_abs > 1e-300 { det.abs() / det0_abs } else { 0.0 };
+            let ratio = if det0_abs > 1e-300 {
+                det.abs() / det0_abs
+            } else {
+                0.0
+            };
             if !det.is_finite() {
                 min_det_ratio = 0.0;
                 break;
@@ -635,7 +701,13 @@ impl RefCellDerivativeCache {
             }
         }
         let h_jac = curved_tet_hessian(ct);
-        Some(Self { is_curved: true, alpha, e_nodes, c_nodes, h_jac })
+        Some(Self {
+            is_curved: true,
+            alpha,
+            e_nodes,
+            c_nodes,
+            h_jac,
+        })
     }
 
     fn eval_div_and_curl_curl(
@@ -675,10 +747,20 @@ impl RefCellDerivativeCache {
             let dc_xi = eval_p2_ref_dxi(&self.c_nodes, lam, self.alpha);
             // Reconstruct C_ref(lam) = J^{-1} * (det * H_phys)
             let c_ref: [C; 3] = std::array::from_fn(|p| {
-                (0..3).fold(C::new(0.0, 0.0), |acc, i| acc + h_phys[i] * (g[p + 1][i] * det))
+                (0..3).fold(C::new(0.0, 0.0), |acc, i| {
+                    acc + h_phys[i] * (g[p + 1][i] * det)
+                })
             });
             let grad_e = pushforward_covariant_grad(e_phys, &de_xi, g, &self.h_jac);
-            let grad_h = pushforward_contravariant_curl_grad(h_phys, &c_ref, &dc_xi, j_mat, g, det, &self.h_jac);
+            let grad_h = pushforward_contravariant_curl_grad(
+                h_phys,
+                &c_ref,
+                &dc_xi,
+                j_mat,
+                g,
+                det,
+                &self.h_jac,
+            );
             (div_of(&grad_e), curl_of(&grad_h))
         }
     }
@@ -702,13 +784,23 @@ fn validate_inputs(mesh: &SimplexMesh, opt: &MaxwellOptions) -> Result<(), Strin
     let np = mesh.n_points();
     let nf = mesh.n_facets();
     if mesh.cell_labels.len() != nc {
-        return Err(format!("{} cell_labels for {nc} cells", mesh.cell_labels.len()));
+        return Err(format!(
+            "{} cell_labels for {nc} cells",
+            mesh.cell_labels.len()
+        ));
     }
     if mesh.facet_labels.len() != nf {
-        return Err(format!("{} facet_labels for {nf} facets", mesh.facet_labels.len()));
+        return Err(format!(
+            "{} facet_labels for {nf} facets",
+            mesh.facet_labels.len()
+        ));
     }
     if opt.eps_r.len() != nc || opt.mu_r.len() != nc {
-        return Err(format!("{} permittivities and {} permeabilities for {nc} cells", opt.eps_r.len(), opt.mu_r.len()));
+        return Err(format!(
+            "{} permittivities and {} permeabilities for {nc} cells",
+            opt.eps_r.len(),
+            opt.mu_r.len()
+        ));
     }
     if !opt.k0_sq.is_finite() {
         return Err("k0_sq must be finite".into());
@@ -720,7 +812,9 @@ fn validate_inputs(mesh: &SimplexMesh, opt: &MaxwellOptions) -> Result<(), Strin
         let v = mesh.cell(c);
         for (i, &vi) in v.iter().enumerate() {
             if (vi as usize) >= np {
-                return Err(format!("cell {c} vertex {vi} out of bounds (n_points = {np})"));
+                return Err(format!(
+                    "cell {c} vertex {vi} out of bounds (n_points = {np})"
+                ));
             }
             if v[..i].contains(&vi) {
                 return Err(format!("cell {c} contains duplicate vertex {vi}"));
@@ -740,7 +834,9 @@ fn validate_inputs(mesh: &SimplexMesh, opt: &MaxwellOptions) -> Result<(), Strin
         let fv = mesh.facet(f);
         for (i, &vi) in fv.iter().enumerate() {
             if (vi as usize) >= np {
-                return Err(format!("facet {f} vertex {vi} out of bounds (n_points = {np})"));
+                return Err(format!(
+                    "facet {f} vertex {vi} out of bounds (n_points = {np})"
+                ));
             }
             if fv[..i].contains(&vi) {
                 return Err(format!("facet {f} contains duplicate vertex {vi}"));
@@ -751,7 +847,11 @@ fn validate_inputs(mesh: &SimplexMesh, opt: &MaxwellOptions) -> Result<(), Strin
 }
 
 /// The indicators `eta_T^2` of `field` on `mesh`.
-pub fn maxwell_indicators(mesh: &SimplexMesh, field: &dyn CurlField, opt: &MaxwellOptions) -> Result<Indicators, String> {
+pub fn maxwell_indicators(
+    mesh: &SimplexMesh,
+    field: &dyn CurlField,
+    opt: &MaxwellOptions,
+) -> Result<Indicators, String> {
     maxwell_indicators_with_sheets(mesh, field, opt, &|_| false)
 }
 
@@ -767,9 +867,19 @@ pub fn maxwell_indicators_with_sheets(
     validate_inputs(mesh, opt)?;
     let nc = mesh.n_cells();
     if nc == 0 {
-        return Ok(Indicators { eta2: Vec::new(), parts: [0.0; 4], total: 0.0 });
+        return Ok(Indicators {
+            eta2: Vec::new(),
+            parts: [0.0; 4],
+            total: 0.0,
+        });
     }
-    let pt = |v: u32| -> V3 { [mesh.points[3 * v as usize], mesh.points[3 * v as usize + 1], mesh.points[3 * v as usize + 2]] };
+    let pt = |v: u32| -> V3 {
+        [
+            mesh.points[3 * v as usize],
+            mesh.points[3 * v as usize + 1],
+            mesh.points[3 * v as usize + 2],
+        ]
+    };
     let cell_pts = |c: usize| -> [V3; 4] {
         let v = mesh.cell(c);
         [pt(v[0]), pt(v[1]), pt(v[2]), pt(v[3])]
@@ -850,7 +960,8 @@ pub fn maxwell_indicators_with_sheets(
                 let (div_e, cc_e) = if let Some(exact) = field.sample_derivatives(c, l4) {
                     exact
                 } else {
-                    let ref_cache = cache.get_or_insert_with(|| RefCellDerivativeCache::build_straight(field, c));
+                    let ref_cache = cache
+                        .get_or_insert_with(|| RefCellDerivativeCache::build_straight(field, c));
                     ref_cache.eval_div_and_curl_curl(&l4, &e, &h_curl, &dummy_j, &g_straight, 1.0)
                 };
                 let r = [
@@ -898,143 +1009,170 @@ pub fn maxwell_indicators_with_sheets(
     let mut keys: Vec<[u32; 3]> = faces.keys().copied().collect();
     keys.sort_unstable();
     // boundary/sheet facet labels by face (multiple coincident sheet/boundary labels allowed per face)
-    let mut facet_labels_by_face: HashMap<[u32; 3], Vec<i32>> = HashMap::with_capacity(mesh.n_facets());
+    let mut facet_labels_by_face: HashMap<[u32; 3], Vec<i32>> =
+        HashMap::with_capacity(mesh.n_facets());
     for f in 0..mesh.n_facets() {
         let v = mesh.facet(f);
         let mut k = [v[0], v[1], v[2]];
         k.sort_unstable();
-        facet_labels_by_face.entry(k).or_default().push(mesh.facet_labels[f]);
+        facet_labels_by_face
+            .entry(k)
+            .or_default()
+            .push(mesh.facet_labels[f]);
     }
 
     // jump terms: (cell, tangential part, normal part)
     let eval_face = |k: &[u32; 3]| -> Vec<(usize, f64, f64)> {
-            let cs = &faces[k];
-            let live = |cell: usize| !(opt.skip)(mesh.cell_labels[cell]);
-            let mut out = Vec::new();
-            if cs.len() == 2 {
-                if !live(cs[0].0) || !live(cs[1].0) {
-                    return out;
-                }
-                if facet_labels_by_face.get(k).is_some_and(|ls| ls.iter().any(|&l| skip_face(l))) {
-                    return out;
-                }
-            } else if cs.len() == 1 {
-                if !live(cs[0].0) {
-                    return out;
-                }
-                let natural = facet_labels_by_face.get(k).is_some_and(|ls| ls.iter().any(|&l| (opt.natural)(l)));
-                if !natural {
-                    return out;
-                }
-            } else {
+        let cs = &faces[k];
+        let live = |cell: usize| !(opt.skip)(mesh.cell_labels[cell]);
+        let mut out = Vec::new();
+        if cs.len() == 2 {
+            if !live(cs[0].0) || !live(cs[1].0) {
                 return out;
             }
-
-            let (a, b, c_pt) = (pt(k[0]), pt(k[1]), pt(k[2]));
-            let area_vec = cross(sub(b, a), sub(c_pt, a));
-            let twice_area = norm(area_vec);
-            let area = 0.5 * twice_area;
-            if !area.is_finite() || area <= 1e-300 {
+            if facet_labels_by_face
+                .get(k)
+                .is_some_and(|ls| ls.iter().any(|&l| skip_face(l)))
+            {
                 return out;
             }
-            let nrm = area_vec.map(|x| x / twice_area);
-            let in_cell = |lf: [usize; 3], l: &[f64]| -> [f64; 4] {
-                let mut lam = [0.0; 4];
-                lam[lf[0]] = l[0];
-                lam[lf[1]] = l[1];
-                lam[lf[2]] = l[2];
-                lam
-            };
-            let outward = |cell: usize, opp_slot: usize| -> V3 {
-                let opp = pt(mesh.cell(cell)[opp_slot]);
-                if dot(nrm, sub(opp, a)) > 0.0 {
-                    nrm.map(|x| -x)
-                } else {
-                    nrm
-                }
-            };
-
-            if cs.len() == 2 {
-                let ((c1, s1, lf1), (c2, _, lf2)) = (cs[0], cs[1]);
-                let n_straight = outward(c1, s1);
-                let ct1 = mesh.cell_is_curved(c1).then(|| CurvedTet::new(mesh.cell_geometry_nodes(c1)));
-                let ct2 = mesh.cell_is_curved(c2).then(|| CurvedTet::new(mesh.cell_geometry_nodes(c2)));
-                let h_f = if let Some(ref ct) = ct1 {
-                    let mut fp = [a, b, c_pt, [0.0; 3], [0.0; 3], [0.0; 3]];
-                    for (idx, (p, q)) in [(lf1[0], lf1[1]), (lf1[1], lf1[2]), (lf1[0], lf1[2])].into_iter().enumerate() {
-                        let (lo, hi) = (p.min(q), p.max(q));
-                        let e_slot = TET_EDGES.iter().position(|&e| e == (lo, hi)).unwrap_or(0);
-                        fp[3 + idx] = ct.x[4 + e_slot];
-                    }
-                    diameter(&fp)
-                } else {
-                    diameter(&[a, b, c_pt])
-                };
-                let (mut jt, mut jn) = (0.0, 0.0);
-                for (l, w) in face_rule.lam.iter().zip(&face_rule.w) {
-                    let lam1 = in_cell(lf1, l);
-                    let lam2 = in_cell(lf2, l);
-                    let (n_q, ds_q) = if let Some(ref ct) = ct1 {
-                        let d = ct.dx_dlam(&lam1);
-                        let cr = cross(sub(d[lf1[1]], d[lf1[0]]), sub(d[lf1[2]], d[lf1[0]]));
-                        let cl = norm(cr);
-                        if cl > 1e-300 && cl.is_finite() {
-                            let sgn = if dot(cr, n_straight) < 0.0 { -1.0 } else { 1.0 };
-                            ([sgn * cr[0] / cl, sgn * cr[1] / cl, sgn * cr[2] / cl], w * 0.5 * cl)
-                        } else {
-                            (n_straight, w * area)
-                        }
-                    } else if let Some(ref ct) = ct2 {
-                        let d = ct.dx_dlam(&lam2);
-                        let cr = cross(sub(d[lf2[1]], d[lf2[0]]), sub(d[lf2[2]], d[lf2[0]]));
-                        let cl = norm(cr);
-                        if cl > 1e-300 && cl.is_finite() {
-                            let sgn = if dot(cr, n_straight) < 0.0 { -1.0 } else { 1.0 };
-                            ([sgn * cr[0] / cl, sgn * cr[1] / cl, sgn * cr[2] / cl], w * 0.5 * cl)
-                        } else {
-                            (n_straight, w * area)
-                        }
-                    } else {
-                        (n_straight, w * area)
-                    };
-                    let (e1, h1) = field.sample(c1, lam1);
-                    let (e2, h2) = field.sample(c2, lam2);
-                    let hh = [0, 1, 2].map(|i| h1[i] / opt.mu_r[c1] - h2[i] / opt.mu_r[c2]);
-                    jt += ds_q * cnorm2(ccross(n_q, hh));
-                    let dn = cdot(n_q, e1) * opt.eps_r[c1] - cdot(n_q, e2) * opt.eps_r[c2];
-                    jn += ds_q * dn.norm_sqr();
-                }
-                out.push((c1, 0.5 * h_f * jt, 0.5 * h_f * jn));
-                out.push((c2, 0.5 * h_f * jt, 0.5 * h_f * jn));
-            } else {
-                let (c1, s1, lf1) = cs[0];
-                let n_straight = outward(c1, s1);
-                let ct1 = mesh.cell_is_curved(c1).then(|| CurvedTet::new(mesh.cell_geometry_nodes(c1)));
-                let h_f = diameter(&[a, b, c_pt]);
-                let mut jt = 0.0;
-                for (l, w) in face_rule.lam.iter().zip(&face_rule.w) {
-                    let lam1 = in_cell(lf1, l);
-                    let (n_q, ds_q) = if let Some(ref ct) = ct1 {
-                        let d = ct.dx_dlam(&lam1);
-                        let cr = cross(sub(d[lf1[1]], d[lf1[0]]), sub(d[lf1[2]], d[lf1[0]]));
-                        let cl = norm(cr);
-                        if cl > 1e-300 && cl.is_finite() {
-                            let sgn = if dot(cr, n_straight) < 0.0 { -1.0 } else { 1.0 };
-                            ([sgn * cr[0] / cl, sgn * cr[1] / cl, sgn * cr[2] / cl], w * 0.5 * cl)
-                        } else {
-                            (n_straight, w * area)
-                        }
-                    } else {
-                        (n_straight, w * area)
-                    };
-                    let (_, h1) = field.sample(c1, lam1);
-                    let hh = h1.map(|z| z / opt.mu_r[c1]);
-                    jt += ds_q * cnorm2(ccross(n_q, hh));
-                }
-                out.push((c1, h_f * jt, 0.0));
+        } else if cs.len() == 1 {
+            if !live(cs[0].0) {
+                return out;
             }
-            out
+            let natural = facet_labels_by_face
+                .get(k)
+                .is_some_and(|ls| ls.iter().any(|&l| (opt.natural)(l)));
+            if !natural {
+                return out;
+            }
+        } else {
+            return out;
+        }
+
+        let (a, b, c_pt) = (pt(k[0]), pt(k[1]), pt(k[2]));
+        let area_vec = cross(sub(b, a), sub(c_pt, a));
+        let twice_area = norm(area_vec);
+        let area = 0.5 * twice_area;
+        if !area.is_finite() || area <= 1e-300 {
+            return out;
+        }
+        let nrm = area_vec.map(|x| x / twice_area);
+        let in_cell = |lf: [usize; 3], l: &[f64]| -> [f64; 4] {
+            let mut lam = [0.0; 4];
+            lam[lf[0]] = l[0];
+            lam[lf[1]] = l[1];
+            lam[lf[2]] = l[2];
+            lam
         };
+        let outward = |cell: usize, opp_slot: usize| -> V3 {
+            let opp = pt(mesh.cell(cell)[opp_slot]);
+            if dot(nrm, sub(opp, a)) > 0.0 {
+                nrm.map(|x| -x)
+            } else {
+                nrm
+            }
+        };
+
+        if cs.len() == 2 {
+            let ((c1, s1, lf1), (c2, _, lf2)) = (cs[0], cs[1]);
+            let n_straight = outward(c1, s1);
+            let ct1 = mesh
+                .cell_is_curved(c1)
+                .then(|| CurvedTet::new(mesh.cell_geometry_nodes(c1)));
+            let ct2 = mesh
+                .cell_is_curved(c2)
+                .then(|| CurvedTet::new(mesh.cell_geometry_nodes(c2)));
+            let h_f = if let Some(ref ct) = ct1 {
+                let mut fp = [a, b, c_pt, [0.0; 3], [0.0; 3], [0.0; 3]];
+                for (idx, (p, q)) in [(lf1[0], lf1[1]), (lf1[1], lf1[2]), (lf1[0], lf1[2])]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (lo, hi) = (p.min(q), p.max(q));
+                    let e_slot = TET_EDGES.iter().position(|&e| e == (lo, hi)).unwrap_or(0);
+                    fp[3 + idx] = ct.x[4 + e_slot];
+                }
+                diameter(&fp)
+            } else {
+                diameter(&[a, b, c_pt])
+            };
+            let (mut jt, mut jn) = (0.0, 0.0);
+            for (l, w) in face_rule.lam.iter().zip(&face_rule.w) {
+                let lam1 = in_cell(lf1, l);
+                let lam2 = in_cell(lf2, l);
+                let (n_q, ds_q) = if let Some(ref ct) = ct1 {
+                    let d = ct.dx_dlam(&lam1);
+                    let cr = cross(sub(d[lf1[1]], d[lf1[0]]), sub(d[lf1[2]], d[lf1[0]]));
+                    let cl = norm(cr);
+                    if cl > 1e-300 && cl.is_finite() {
+                        let sgn = if dot(cr, n_straight) < 0.0 { -1.0 } else { 1.0 };
+                        (
+                            [sgn * cr[0] / cl, sgn * cr[1] / cl, sgn * cr[2] / cl],
+                            w * 0.5 * cl,
+                        )
+                    } else {
+                        (n_straight, w * area)
+                    }
+                } else if let Some(ref ct) = ct2 {
+                    let d = ct.dx_dlam(&lam2);
+                    let cr = cross(sub(d[lf2[1]], d[lf2[0]]), sub(d[lf2[2]], d[lf2[0]]));
+                    let cl = norm(cr);
+                    if cl > 1e-300 && cl.is_finite() {
+                        let sgn = if dot(cr, n_straight) < 0.0 { -1.0 } else { 1.0 };
+                        (
+                            [sgn * cr[0] / cl, sgn * cr[1] / cl, sgn * cr[2] / cl],
+                            w * 0.5 * cl,
+                        )
+                    } else {
+                        (n_straight, w * area)
+                    }
+                } else {
+                    (n_straight, w * area)
+                };
+                let (e1, h1) = field.sample(c1, lam1);
+                let (e2, h2) = field.sample(c2, lam2);
+                let hh = [0, 1, 2].map(|i| h1[i] / opt.mu_r[c1] - h2[i] / opt.mu_r[c2]);
+                jt += ds_q * cnorm2(ccross(n_q, hh));
+                let dn = cdot(n_q, e1) * opt.eps_r[c1] - cdot(n_q, e2) * opt.eps_r[c2];
+                jn += ds_q * dn.norm_sqr();
+            }
+            out.push((c1, 0.5 * h_f * jt, 0.5 * h_f * jn));
+            out.push((c2, 0.5 * h_f * jt, 0.5 * h_f * jn));
+        } else {
+            let (c1, s1, lf1) = cs[0];
+            let n_straight = outward(c1, s1);
+            let ct1 = mesh
+                .cell_is_curved(c1)
+                .then(|| CurvedTet::new(mesh.cell_geometry_nodes(c1)));
+            let h_f = diameter(&[a, b, c_pt]);
+            let mut jt = 0.0;
+            for (l, w) in face_rule.lam.iter().zip(&face_rule.w) {
+                let lam1 = in_cell(lf1, l);
+                let (n_q, ds_q) = if let Some(ref ct) = ct1 {
+                    let d = ct.dx_dlam(&lam1);
+                    let cr = cross(sub(d[lf1[1]], d[lf1[0]]), sub(d[lf1[2]], d[lf1[0]]));
+                    let cl = norm(cr);
+                    if cl > 1e-300 && cl.is_finite() {
+                        let sgn = if dot(cr, n_straight) < 0.0 { -1.0 } else { 1.0 };
+                        (
+                            [sgn * cr[0] / cl, sgn * cr[1] / cl, sgn * cr[2] / cl],
+                            w * 0.5 * cl,
+                        )
+                    } else {
+                        (n_straight, w * area)
+                    }
+                } else {
+                    (n_straight, w * area)
+                };
+                let (_, h1) = field.sample(c1, lam1);
+                let hh = h1.map(|z| z / opt.mu_r[c1]);
+                jt += ds_q * cnorm2(ccross(n_q, hh));
+            }
+            out.push((c1, h_f * jt, 0.0));
+        }
+        out
+    };
     let face_terms = crate::par::map_chunks(&keys, MAXWELL_EST_CHUNK, |kslice| {
         kslice.iter().flat_map(eval_face).collect::<Vec<_>>()
     });
@@ -1075,7 +1213,12 @@ pub struct EquidistributeOptions {
 /// factor 4 of `s`; the level `tau` is found by bisection so that the predicted number of cells, the sum of `(s / s_new)^3`, is the target.
 /// A vertex takes the smallest size asked by a cell that meets there. `floor` (a metric per vertex, for example the geometry floor) is
 /// intersected when given.
-pub fn indicator_metrics(mesh: &SimplexMesh, eta2: &[f64], opt: &EquidistributeOptions, floor: Option<&[Sym<3>]>) -> Result<Vec<Sym<3>>, String> {
+pub fn indicator_metrics(
+    mesh: &SimplexMesh,
+    eta2: &[f64],
+    opt: &EquidistributeOptions,
+    floor: Option<&[Sym<3>]>,
+) -> Result<Vec<Sym<3>>, String> {
     if mesh.dim != 3 {
         return Err("indicator_metrics requires a 3D mesh".into());
     }
@@ -1089,16 +1232,31 @@ pub fn indicator_metrics(mesh: &SimplexMesh, eta2: &[f64], opt: &EquidistributeO
             return Err(format!("{} floor metrics for {np} points", f.len()));
         }
     }
-    if !(opt.h_max > 0.0 && opt.h_max.is_finite() && opt.target_cells >= 1.0 && opt.target_cells.is_finite() && (0.0..=1.0).contains(&opt.h_min_fraction)) {
-        return Err("h_max and target_cells must be positive and finite, and h_min_fraction within 0 and 1".into());
+    if !(opt.h_max > 0.0
+        && opt.h_max.is_finite()
+        && opt.target_cells >= 1.0
+        && opt.target_cells.is_finite()
+        && (0.0..=1.0).contains(&opt.h_min_fraction))
+    {
+        return Err(
+            "h_max and target_cells must be positive and finite, and h_min_fraction within 0 and 1"
+                .into(),
+        );
     }
     let q = opt.order as f64 + 1.5;
-    let pt = |v: u32| -> V3 { [mesh.points[3 * v as usize], mesh.points[3 * v as usize + 1], mesh.points[3 * v as usize + 2]] };
+    let pt = |v: u32| -> V3 {
+        [
+            mesh.points[3 * v as usize],
+            mesh.points[3 * v as usize + 1],
+            mesh.points[3 * v as usize + 2],
+        ]
+    };
     // the size of a cell: the edge of the regular tetrahedron of its volume
     let size: Vec<f64> = (0..nc)
         .map(|c| {
             let v = mesh.cell(c);
-            let vol = cell_geometry(&[pt(v[0]), pt(v[1]), pt(v[2]), pt(v[3])]).map_or(0.0, |(_, vol)| vol);
+            let vol = cell_geometry(&[pt(v[0]), pt(v[1]), pt(v[2]), pt(v[3])])
+                .map_or(0.0, |(_, vol)| vol);
             (6.0 * 2f64.sqrt() * vol).cbrt()
         })
         .collect();
@@ -1108,7 +1266,11 @@ pub fn indicator_metrics(mesh: &SimplexMesh, eta2: &[f64], opt: &EquidistributeO
             return opt.h_max;
         }
         let eta = eta2[c].max(0.0).sqrt();
-        let ratio = if eta > 0.0 { (tau / eta).powf(1.0 / q) } else { 4.0 };
+        let ratio = if eta > 0.0 {
+            (tau / eta).powf(1.0 / q)
+        } else {
+            4.0
+        };
         (size[c] * ratio.clamp(0.25, 4.0)).clamp(h_min.min(opt.h_max), opt.h_max)
     };
     let predicted = |tau: f64| -> f64 {
@@ -1118,7 +1280,13 @@ pub fn indicator_metrics(mesh: &SimplexMesh, eta2: &[f64], opt: &EquidistributeO
             .sum()
     };
     // predicted is decreasing in tau
-    let max_eta = eta2.iter().copied().filter(|x| x.is_finite()).fold(0.0, f64::max).sqrt().max(1e-300);
+    let max_eta = eta2
+        .iter()
+        .copied()
+        .filter(|x| x.is_finite())
+        .fold(0.0, f64::max)
+        .sqrt()
+        .max(1e-300);
     let (mut lo, mut hi) = (max_eta * 1e-12, max_eta * 1e12);
     for _ in 0..200 {
         let mid = (lo * hi).sqrt();
@@ -1179,17 +1347,36 @@ mod tests {
     #[test]
     fn a_field_with_known_residual_gives_the_closed_form_indicators() {
         // E linear: curl E constant, curl curl E = 0, div E = 0 for this field, no jumps (single-valued field): eta_T^2 = h^2 k0^4 eps^2 ||E||^2
-        let m = crate::adapt::work::simplex_from_adapt(&box_tet([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], [2, 2, 2]));
+        let m = crate::adapt::work::simplex_from_adapt(&box_tet(
+            [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]],
+            [2, 2, 2],
+        ));
         let pts: Vec<[V3; 4]> = (0..m.n_cells())
             .map(|c| {
                 let v = m.cell(c);
-                std::array::from_fn(|i| [m.points[3 * v[i] as usize], m.points[3 * v[i] as usize + 1], m.points[3 * v[i] as usize + 2]])
+                std::array::from_fn(|i| {
+                    [
+                        m.points[3 * v[i] as usize],
+                        m.points[3 * v[i] as usize + 1],
+                        m.points[3 * v[i] as usize + 2],
+                    ]
+                })
             })
             .collect();
-        let f = Poly { k0_sq: 3.0, pts: pts.clone(), co: [1.0, 2.0, -0.5] };
+        let f = Poly {
+            k0_sq: 3.0,
+            pts: pts.clone(),
+            co: [1.0, 2.0, -0.5],
+        };
         let eps = vec![2.0; m.n_cells()];
         let mu = vec![1.0; m.n_cells()];
-        let opt = MaxwellOptions { k0_sq: 3.0, eps_r: &eps, mu_r: &mu, skip: &|_| false, natural: &|_| false };
+        let opt = MaxwellOptions {
+            k0_sq: 3.0,
+            eps_r: &eps,
+            mu_r: &mu,
+            skip: &|_| false,
+            natural: &|_| false,
+        };
         let ind = maxwell_indicators(&m, &f, &opt).unwrap();
         // closed form per cell: integrate |k0^2 eps E|^2 over the cell with the exact quadrature of the test (a quadratic integrand)
         for (c, p) in pts.iter().enumerate() {
@@ -1201,7 +1388,12 @@ mod tests {
                 let (e, _) = f.sample(c, [lam[0], lam[1], lam[2], lam[3]]);
                 s += w * vol * cnorm2(e) * (3.0f64 * 2.0).powi(2);
             }
-            assert!((ind.eta2[c] - h * h * s).abs() < 1e-10 * (1.0 + h * h * s), "cell {c}: {} vs {}", ind.eta2[c], h * h * s);
+            assert!(
+                (ind.eta2[c] - h * h * s).abs() < 1e-10 * (1.0 + h * h * s),
+                "cell {c}: {} vs {}",
+                ind.eta2[c],
+                h * h * s
+            );
         }
         assert!(ind.parts[1].abs() < 1e-18 && ind.parts[2] == 0.0 && ind.parts[3] == 0.0);
     }
@@ -1209,7 +1401,12 @@ mod tests {
     #[test]
     fn analytic_nedelec_basis_derivatives_match_exact_quadratic_and_curved_tet_calculus() {
         // Test both order 1 and order 2 on a genuinely curved tetrahedron against high-precision physical finite differences
-        let v = [[0.0, 0.0, 0.0], [1.0, 0.12, -0.05], [0.08, 1.0, 0.15], [-0.04, 0.18, 1.0]];
+        let v = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.12, -0.05],
+            [0.08, 1.0, 0.15],
+            [-0.04, 0.18, 1.0],
+        ];
         let mut x10 = CurvedTet::straight(v).x;
         let offsets = [
             [0.03, -0.02, 0.015],
@@ -1249,7 +1446,14 @@ mod tests {
 
         for order in [1usize, 2] {
             let nb = if order == 1 { 6 } else { 20 };
-            let coefs: Vec<C> = (0..nb).map(|s| c(((s * 29 + 7) % 13) as f64 / 13.0 - 0.5, ((s * 17 + 3) % 11) as f64 / 11.0 - 0.5)).collect();
+            let coefs: Vec<C> = (0..nb)
+                .map(|s| {
+                    c(
+                        ((s * 29 + 7) % 13) as f64 / 13.0 - 0.5,
+                        ((s * 17 + 3) % 11) as f64 / 11.0 - 0.5,
+                    )
+                })
+                .collect();
             let eval_at = |l: [f64; 4]| -> NedelecEval {
                 let j_mat = ct.jacobian_matrix(&l);
                 let (g, det) = ct.jacobian(&l);
@@ -1301,13 +1505,21 @@ mod tests {
     }
 
     #[test]
-    fn curved_tet_and_complex_field_piola_reconstruction_gives_exact_zero_error_for_constant_and_exact_residual() {
+    fn curved_tet_and_complex_field_piola_reconstruction_gives_exact_zero_error_for_constant_and_exact_residual(
+    ) {
         // Build a curved tetrahedral mesh by curving interior edges of a 2x2x2 box
-        let mut m = crate::adapt::work::simplex_from_adapt(&box_tet([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], [2, 2, 2]));
+        let mut m = crate::adapt::work::simplex_from_adapt(&box_tet(
+            [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]],
+            [2, 2, 2],
+        ));
         let mut curved_edges = Vec::new();
         for &(a, b) in m.edges() {
             let (pa, pb) = (m.point(a as usize), m.point(b as usize));
-            let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
+            let mid = [
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ];
             // Curve interior edges smoothly so boundary stays box-shaped while cells become genuine CurvedTets
             if mid.iter().all(|&x| x > 0.05 && x < 0.95) {
                 curved_edges.push(([a, b], [mid[0] + 0.02, mid[1] - 0.015, mid[2] + 0.01]));
@@ -1330,9 +1542,19 @@ mod tests {
             }
         }
         let e0 = [c(1.0, 2.0), c(-0.5, 1.0), c(0.3, -0.7)];
-        let opt = MaxwellOptions { k0_sq: 2.5, eps_r: &eps, mu_r: &mu, skip: &|_| false, natural: &|_| false };
+        let opt = MaxwellOptions {
+            k0_sq: 2.5,
+            eps_r: &eps,
+            mu_r: &mu,
+            skip: &|_| false,
+            natural: &|_| false,
+        };
         let ind_const = maxwell_indicators(&m, &ComplexConst(e0), &opt).unwrap();
-        assert!(ind_const.parts[1] < 1e-22, "div part should vanish on curved mesh: {}", ind_const.parts[1]);
+        assert!(
+            ind_const.parts[1] < 1e-22,
+            "div part should vanish on curved mesh: {}",
+            ind_const.parts[1]
+        );
         assert!(ind_const.parts[2] < 1e-22 && ind_const.parts[3] < 1e-22);
         let expected_vol_sum: f64 = (0..nc)
             .map(|ci| {
@@ -1377,8 +1599,21 @@ mod tests {
             cell_dofs.push(d);
         }
         let n_dofs = 2 * ne + 2 * n_faces;
-        let dofs: Vec<C> = (0..n_dofs).map(|i| c(((i * 37 + 5) % 19) as f64 / 19.0 - 0.5, ((i * 53 + 11) % 23) as f64 / 23.0 - 0.5)).collect();
-        let analytic_field = NedelecTetField { mesh: &m, order: 2, cell_dofs: &cell_dofs, cell_keys: &cell_keys, dofs: &dofs };
+        let dofs: Vec<C> = (0..n_dofs)
+            .map(|i| {
+                c(
+                    ((i * 37 + 5) % 19) as f64 / 19.0 - 0.5,
+                    ((i * 53 + 11) % 23) as f64 / 23.0 - 0.5,
+                )
+            })
+            .collect();
+        let analytic_field = NedelecTetField {
+            mesh: &m,
+            order: 2,
+            cell_dofs: &cell_dofs,
+            cell_keys: &cell_keys,
+            dofs: &dofs,
+        };
 
         // Wrapper exposing ONLY sample() (forcing sample_derivatives -> None) to verify 10-node curved Piola reconstruction
         struct SampleOnly<'a>(&'a dyn CurlField);
@@ -1391,7 +1626,8 @@ mod tests {
         let ind_recon = maxwell_indicators(&m, &SampleOnly(&analytic_field), &opt).unwrap();
         for p in 0..4 {
             assert!(
-                (ind_exact.parts[p] - ind_recon.parts[p]).abs() < 1e-10 * (1.0 + ind_exact.parts[p]),
+                (ind_exact.parts[p] - ind_recon.parts[p]).abs()
+                    < 1e-10 * (1.0 + ind_exact.parts[p]),
                 "part {p}: exact {} vs reconstructed {}",
                 ind_exact.parts[p],
                 ind_recon.parts[p]
@@ -1401,7 +1637,10 @@ mod tests {
 
     #[test]
     fn pml_and_anisotropic_domains_are_skipped_cleanly_even_with_sentinel_material_values() {
-        let mut m = crate::adapt::work::simplex_from_adapt(&box_tet([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], [2, 2, 2]));
+        let mut m = crate::adapt::work::simplex_from_adapt(&box_tet(
+            [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]],
+            [2, 2, 2],
+        ));
         let nc = m.n_cells();
         // Label cells by x-centroid: label 1 = isotropic live, label 2 = PML, label 3 = anisotropic
         for ci in 0..nc {
@@ -1432,14 +1671,24 @@ mod tests {
         struct PanickingIfSkippedSampled<'a>(&'a [i32]);
         impl CurlField for PanickingIfSkippedSampled<'_> {
             fn sample(&self, cell: usize, _lam: [f64; 4]) -> ([C; 3], [C; 3]) {
-                assert_eq!(self.0[cell], 1, "skipped cell {cell} (label {}) must never be sampled", self.0[cell]);
+                assert_eq!(
+                    self.0[cell], 1,
+                    "skipped cell {cell} (label {}) must never be sampled",
+                    self.0[cell]
+                );
                 ([c(1.0, -0.5), c(0.0, 0.0), c(0.0, 0.0)], [c(0.0, 0.0); 3])
             }
         }
 
         let skip_rule = DomainSkipRule::new([2], [3]);
         let skip_fn = |lab: i32| skip_rule.should_skip(lab);
-        let opt = MaxwellOptions { k0_sq: 4.0, eps_r: &eps, mu_r: &mu, skip: &skip_fn, natural: &|_| false };
+        let opt = MaxwellOptions {
+            k0_sq: 4.0,
+            eps_r: &eps,
+            mu_r: &mu,
+            skip: &skip_fn,
+            natural: &|_| false,
+        };
         let ind = maxwell_indicators(&m, &PanickingIfSkippedSampled(&m.cell_labels), &opt).unwrap();
 
         assert!(ind.total.is_finite() && ind.total > 0.0);
@@ -1447,13 +1696,27 @@ mod tests {
             if m.cell_labels[ci] == 1 {
                 assert!(ind.eta2[ci] > 0.0 && ind.eta2[ci].is_finite());
             } else {
-                assert_eq!(ind.eta2[ci], 0.0, "skipped cell {ci} must have zero indicator");
+                assert_eq!(
+                    ind.eta2[ci], 0.0,
+                    "skipped cell {ci} must have zero indicator"
+                );
             }
         }
 
         // All cells skipped => zero indicators, no error
-        let opt_all_skip = MaxwellOptions { k0_sq: 4.0, eps_r: &eps, mu_r: &mu, skip: &|_| true, natural: &|_| false };
-        let ind_all = maxwell_indicators(&m, &PanickingIfSkippedSampled(&m.cell_labels), &opt_all_skip).unwrap();
+        let opt_all_skip = MaxwellOptions {
+            k0_sq: 4.0,
+            eps_r: &eps,
+            mu_r: &mu,
+            skip: &|_| true,
+            natural: &|_| false,
+        };
+        let ind_all = maxwell_indicators(
+            &m,
+            &PanickingIfSkippedSampled(&m.cell_labels),
+            &opt_all_skip,
+        )
+        .unwrap();
         assert_eq!(ind_all.total, 0.0);
         assert!(ind_all.eta2.iter().all(|&x| x == 0.0));
     }
@@ -1469,14 +1732,25 @@ mod tests {
 
         // 1. Empty 3D mesh (0 cells)
         let empty = SimplexMesh::new(3, vec![], vec![], vec![], vec![], vec![]);
-        let opt_empty = MaxwellOptions { k0_sq: 1.0, eps_r: &[], mu_r: &[], skip: &|_| false, natural: &|_| false };
+        let opt_empty = MaxwellOptions {
+            k0_sq: 1.0,
+            eps_r: &[],
+            mu_r: &[],
+            skip: &|_| false,
+            natural: &|_| false,
+        };
         let ind_empty = maxwell_indicators(&empty, &ZeroField, &opt_empty).unwrap();
         assert!(ind_empty.eta2.is_empty());
         assert_eq!(ind_empty.total, 0.0);
         let met_empty = indicator_metrics(
             &empty,
             &ind_empty.eta2,
-            &EquidistributeOptions { order: 1, h_max: 1.0, h_min_fraction: 0.0, target_cells: 10.0 },
+            &EquidistributeOptions {
+                order: 1,
+                h_max: 1.0,
+                h_min_fraction: 0.0,
+                target_cells: 10.0,
+            },
             None,
         )
         .unwrap();
@@ -1493,14 +1767,25 @@ mod tests {
         );
         let eps1 = [1.0];
         let mu1 = [1.0];
-        let opt1 = MaxwellOptions { k0_sq: 1.0, eps_r: &eps1, mu_r: &mu1, skip: &|_| false, natural: &|_| true };
+        let opt1 = MaxwellOptions {
+            k0_sq: 1.0,
+            eps_r: &eps1,
+            mu_r: &mu1,
+            skip: &|_| false,
+            natural: &|_| true,
+        };
         let ind_cop = maxwell_indicators(&coplanar, &ZeroField, &opt1).unwrap();
         assert_eq!(ind_cop.eta2, vec![0.0]);
         assert_eq!(ind_cop.total, 0.0);
         let met_cop = indicator_metrics(
             &coplanar,
             &ind_cop.eta2,
-            &EquidistributeOptions { order: 1, h_max: 1.0, h_min_fraction: 0.0, target_cells: 10.0 },
+            &EquidistributeOptions {
+                order: 1,
+                h_max: 1.0,
+                h_min_fraction: 0.0,
+                target_cells: 10.0,
+            },
             None,
         )
         .unwrap();
@@ -1529,19 +1814,52 @@ mod tests {
         assert!(maxwell_indicators(&oob_cell, &ZeroField, &opt1).is_err());
 
         // 5. Wrong dimension / non-finite k0_sq / invalid live eps_r / mismatched floor length -> clean Err
-        let wrong_dim = SimplexMesh::new(2, vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0], vec![0, 1, 2], vec![1], vec![], vec![]);
+        let wrong_dim = SimplexMesh::new(
+            2,
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            vec![0, 1, 2],
+            vec![1],
+            vec![],
+            vec![],
+        );
         assert!(maxwell_indicators(&wrong_dim, &ZeroField, &opt1).is_err());
-        let opt_nan = MaxwellOptions { k0_sq: f64::NAN, eps_r: &eps1, mu_r: &mu1, skip: &|_| false, natural: &|_| false };
+        let opt_nan = MaxwellOptions {
+            k0_sq: f64::NAN,
+            eps_r: &eps1,
+            mu_r: &mu1,
+            skip: &|_| false,
+            natural: &|_| false,
+        };
         assert!(maxwell_indicators(&coplanar, &ZeroField, &opt_nan).is_err());
         let eps_bad = [0.0];
-        let opt_bad_eps = MaxwellOptions { k0_sq: 1.0, eps_r: &eps_bad, mu_r: &mu1, skip: &|_| false, natural: &|_| false };
+        let opt_bad_eps = MaxwellOptions {
+            k0_sq: 1.0,
+            eps_r: &eps_bad,
+            mu_r: &mu1,
+            skip: &|_| false,
+            natural: &|_| false,
+        };
         assert!(maxwell_indicators(&coplanar, &ZeroField, &opt_bad_eps).is_err());
-        assert!(indicator_metrics(&coplanar, &ind_cop.eta2, &EquidistributeOptions { order: 1, h_max: 1.0, h_min_fraction: 0.1, target_cells: 10.0 }, Some(&[])).is_err());
+        assert!(indicator_metrics(
+            &coplanar,
+            &ind_cop.eta2,
+            &EquidistributeOptions {
+                order: 1,
+                h_max: 1.0,
+                h_min_fraction: 0.1,
+                target_cells: 10.0
+            },
+            Some(&[])
+        )
+        .is_err());
     }
 
     #[test]
     fn equidistribution_hits_the_target_count_and_refines_where_the_error_is() {
-        let m = crate::adapt::work::simplex_from_adapt(&box_tet([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], [4, 4, 4]));
+        let m = crate::adapt::work::simplex_from_adapt(&box_tet(
+            [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]],
+            [4, 4, 4],
+        ));
         // an error concentrated near the origin
         let eta2: Vec<f64> = (0..m.n_cells())
             .map(|c| {
@@ -1550,12 +1868,23 @@ mod tests {
                 (-8.0 * x).exp()
             })
             .collect();
-        let opt = EquidistributeOptions { order: 1, h_max: 1.0, h_min_fraction: 0.02, target_cells: 2.0 * m.n_cells() as f64 };
+        let opt = EquidistributeOptions {
+            order: 1,
+            h_max: 1.0,
+            h_min_fraction: 0.02,
+            target_cells: 2.0 * m.n_cells() as f64,
+        };
         let met = indicator_metrics(&m, &eta2, &opt, None).unwrap();
         let h_at = |v: usize| (1.0 / met[v][0][0]).sqrt();
         // near the origin the size is smaller than far away
-        let near = (0..m.n_points()).filter(|&v| m.points[3 * v] < 0.01).map(h_at).fold(f64::INFINITY, f64::min);
-        let far = (0..m.n_points()).filter(|&v| m.points[3 * v] > 0.99).map(h_at).fold(f64::INFINITY, f64::min);
+        let near = (0..m.n_points())
+            .filter(|&v| m.points[3 * v] < 0.01)
+            .map(h_at)
+            .fold(f64::INFINITY, f64::min);
+        let far = (0..m.n_points())
+            .filter(|&v| m.points[3 * v] > 0.99)
+            .map(h_at)
+            .fold(f64::INFINITY, f64::min);
         assert!(near < far, "{near} {far}");
         assert!(indicator_metrics(&m, &eta2[1..], &opt, None).is_err());
     }
@@ -1563,7 +1892,10 @@ mod tests {
     #[test]
     fn interior_sheet_faces_are_skipped_without_zeroing_other_jumps() {
         // Two 1x1x1 cubes stacked along z (cell z < 1 vs z > 1) separated by interior facet label 77.
-        let m = crate::adapt::work::simplex_from_adapt(&box_tet([[0.0, 1.0], [0.0, 1.0], [0.0, 2.0]], [1, 1, 2]));
+        let m = crate::adapt::work::simplex_from_adapt(&box_tet(
+            [[0.0, 1.0], [0.0, 1.0], [0.0, 2.0]],
+            [1, 1, 2],
+        ));
         let pts = m.points.clone();
         let mut facets = m.facets.clone();
         let mut facet_labels = m.facet_labels.clone();
@@ -1571,34 +1903,62 @@ mod tests {
             let v = m.cell(c);
             for face in &TET_FACES {
                 let tri = [v[face[0]], v[face[1]], v[face[2]]];
-                if tri.iter().all(|&vi| (pts[3 * vi as usize + 2] - 1.0).abs() < 1e-12) {
+                if tri
+                    .iter()
+                    .all(|&vi| (pts[3 * vi as usize + 2] - 1.0).abs() < 1e-12)
+                {
                     facets.extend_from_slice(&tri);
                     facet_labels.push(77);
                 }
             }
         }
-        let mesh = SimplexMesh::new(3, pts, m.cells.clone(), m.cell_labels.clone(), facets, facet_labels);
+        let mesh = SimplexMesh::new(
+            3,
+            pts,
+            m.cells.clone(),
+            m.cell_labels.clone(),
+            facets,
+            facet_labels,
+        );
         struct ZJump(&'static [i32]);
         impl CurlField for ZJump {
             fn sample(&self, cell: usize, _lam: [f64; 4]) -> ([C; 3], [C; 3]) {
                 let s = if self.0[cell] > 0 { 1.0 } else { -1.0 };
-                ([C::new(0.0, 0.0), C::new(0.0, 0.0), C::new(s, 0.0)], [C::new(s, 0.0), C::new(0.0, 0.0), C::new(0.0, 0.0)])
+                (
+                    [C::new(0.0, 0.0), C::new(0.0, 0.0), C::new(s, 0.0)],
+                    [C::new(s, 0.0), C::new(0.0, 0.0), C::new(0.0, 0.0)],
+                )
             }
         }
         // Without sheet skipping, interior z=1 plane has big tangential H and normal D jumps; with skip_face(77), jumps vanish.
         let _ = &ZJump;
         let tags: Vec<i32> = (0..mesh.n_cells())
             .map(|c| {
-                let zc: f64 = mesh.cell(c).iter().map(|&v| 0.25 * mesh.points[3 * v as usize + 2]).sum();
-                if zc < 1.0 { -1 } else { 1 }
+                let zc: f64 = mesh
+                    .cell(c)
+                    .iter()
+                    .map(|&v| 0.25 * mesh.points[3 * v as usize + 2])
+                    .sum();
+                if zc < 1.0 {
+                    -1
+                } else {
+                    1
+                }
             })
             .collect();
         let tags_static: &'static [i32] = Box::leak(tags.into_boxed_slice());
         let eps = vec![1.0; mesh.n_cells()];
         let mu = vec![1.0; mesh.n_cells()];
-        let opt = MaxwellOptions { k0_sq: 0.0, eps_r: &eps, mu_r: &mu, skip: &|_| false, natural: &|_| false };
+        let opt = MaxwellOptions {
+            k0_sq: 0.0,
+            eps_r: &eps,
+            mu_r: &mu,
+            skip: &|_| false,
+            natural: &|_| false,
+        };
         let ind_all = maxwell_indicators(&mesh, &ZJump(tags_static), &opt).unwrap();
-        let ind_skip = maxwell_indicators_with_sheets(&mesh, &ZJump(tags_static), &opt, &|l| l == 77).unwrap();
+        let ind_skip =
+            maxwell_indicators_with_sheets(&mesh, &ZJump(tags_static), &opt, &|l| l == 77).unwrap();
         assert!(ind_all.parts[2] > 0.0 && ind_all.parts[3] > 0.0);
         assert!(ind_skip.parts[2] == 0.0 && ind_skip.parts[3] == 0.0);
     }

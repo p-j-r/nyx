@@ -34,8 +34,10 @@ ems = ["dep:nyx-ems"]
 hdf5 = ["dep:nyx-storage"]
 # zero-C stub for `H5Mode::Parallel` (`hdf5-pure` has no MPI-IO driver; `mode_available(H5Mode::Parallel)` returns false without C/MPI)
 phdf5 = ["hdf5"]
-# opt-in wgpu GPU compute acceleration for linear-algebra and time-domain EM studies (ADR 146)
+# opt-in wgpu GPU compute acceleration for time-domain EM studies (ADR 146)
 gpu = ["femcore/gpu", "nyx-ems?/gpu"]
+# opt-in device-abstracted & WGSL GPU sparse linear algebra (`femcore::linalg::{device, gpu_linalg}`)
+gpu-linalg = ["gpu", "femcore/gpu-linalg"]
 
 [dev-dependencies]
 bolero = "0.13"

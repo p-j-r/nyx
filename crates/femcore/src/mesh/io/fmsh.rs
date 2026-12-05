@@ -46,7 +46,9 @@ const SAFE_PREALLOC_CAP: usize = 65_536;
 
 #[inline]
 fn max_decomp_bytes(rem: usize) -> usize {
-    rem.saturating_mul(1 << 14).saturating_add(64).min(MAX_BLOCK_RAW_BYTES)
+    rem.saturating_mul(1 << 14)
+        .saturating_add(64)
+        .min(MAX_BLOCK_RAW_BYTES)
 }
 
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -71,7 +73,11 @@ pub fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -144,10 +150,20 @@ pub struct Field {
 
 impl Field {
     pub fn scalar_on_points(name: &str, data: Vec<f64>) -> Self {
-        Field { name: name.into(), location: Location::Point, components: 1, data }
+        Field {
+            name: name.into(),
+            location: Location::Point,
+            components: 1,
+            data,
+        }
     }
     pub fn scalar_on_cells(name: &str, data: Vec<f64>) -> Self {
-        Field { name: name.into(), location: Location::Cell, components: 1, data }
+        Field {
+            name: name.into(),
+            location: Location::Cell,
+            components: 1,
+            data,
+        }
     }
 }
 
@@ -168,7 +184,11 @@ pub struct Dataset<const D: usize> {
 fn put_block(out: &mut Vec<u8>, data: &[u8]) {
     let o0 = entropy::compress(data, Model::Order0);
     let o1 = entropy::compress(data, Model::Order1);
-    let (tag, best) = if o1.len() <= o0.len() { (2u8, &o1) } else { (1u8, &o0) };
+    let (tag, best) = if o1.len() <= o0.len() {
+        (2u8, &o1)
+    } else {
+        (1u8, &o0)
+    };
     if best.len() + 2 < data.len() {
         out.push(tag);
         put_varint(out, data.len() as u64);
@@ -204,7 +224,11 @@ fn get_block_bounded(r: &mut Reader, max_raw: usize) -> Result<Vec<u8>, String> 
             Ok(entropy::decompress(
                 body,
                 raw_len,
-                if tag == 1 { Model::Order0 } else { Model::Order1 },
+                if tag == 1 {
+                    Model::Order0
+                } else {
+                    Model::Order1
+                },
             ))
         }
         t => Err(format!("unknown block tag {t}")),
@@ -228,7 +252,9 @@ fn unplane(bytes: &[u8], n: usize) -> Result<Vec<u64>, String> {
     if bytes.len() != expected {
         return Err("byte-plane length mismatch".into());
     }
-    Ok((0..n).map(|i| u64::from_le_bytes(std::array::from_fn(|j| bytes[j * n + i]))).collect())
+    Ok((0..n)
+        .map(|i| u64::from_le_bytes(std::array::from_fn(|j| bytes[j * n + i])))
+        .collect())
 }
 
 fn put_f64s(out: &mut Vec<u8>, vals: &[f64]) {
@@ -329,7 +355,9 @@ fn get_f64s(r: &mut Reader, n: usize) -> Result<Vec<f64>, String> {
             if n > 0 && nt == 0 {
                 return Err("empty dictionary for non-empty array".into());
             }
-            let table_bytes = nt.checked_mul(8).ok_or("dictionary byte-plane size overflow")?;
+            let table_bytes = nt
+                .checked_mul(8)
+                .ok_or("dictionary byte-plane size overflow")?;
             let table = unplane(&get_block_bounded(r, table_bytes)?, nt)?;
             let stream = get_block_bounded(r, n.saturating_mul(10).max(64))?;
             if stream.len() < n {
@@ -339,7 +367,9 @@ fn get_f64s(r: &mut Reader, n: usize) -> Result<Vec<f64>, String> {
             let mut out = Vec::with_capacity(n);
             for _ in 0..n {
                 let k = s.varint_usize()?;
-                out.push(f64::from_bits(*table.get(k).ok_or("dictionary index out of range")?));
+                out.push(f64::from_bits(
+                    *table.get(k).ok_or("dictionary index out of range")?,
+                ));
             }
             if s.i != stream.len() {
                 return Err("trailing bytes in dictionary stream".into());
@@ -469,10 +499,15 @@ pub fn encode<const D: usize>(m: &CellMesh<D>) -> Vec<u8> {
 /// Encode a mesh with result steps. Uses v2 for straight meshes and v3 when `edge_nodes`,
 /// `qp_edges`, or `quad_face_nodes` are present. Panics if a field's length does not match its location.
 pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> {
-    let has_curved_meta = !m.edge_nodes.is_empty() || !m.qp_edges.is_empty() || !m.quad_face_nodes.is_empty();
+    let has_curved_meta =
+        !m.edge_nodes.is_empty() || !m.qp_edges.is_empty() || !m.quad_face_nodes.is_empty();
     let mut o = Vec::new();
     o.extend_from_slice(MAGIC);
-    o.push(if has_curved_meta { VERSION_V3 } else { VERSION_V2 });
+    o.push(if has_curved_meta {
+        VERSION_V3
+    } else {
+        VERSION_V2
+    });
     o.push(D as u8);
     put_varint(&mut o, m.n_points() as u64);
     put_varint(&mut o, m.n_cells() as u64);
@@ -517,7 +552,8 @@ pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> 
             for &(q, _) in &m.quad_face_nodes {
                 qf_conn.extend_from_slice(&q);
             }
-            let qf_off = offsets_of(&vec![4; m.quad_face_nodes.len()]).expect("quad_face_nodes offsets");
+            let qf_off =
+                offsets_of(&vec![4; m.quad_face_nodes.len()]).expect("quad_face_nodes offsets");
             put_conn(&mut o, &qf_conn, &qf_off);
             for a in 0..D {
                 let col: Vec<f64> = m.quad_face_nodes.iter().map(|&(_, p)| p[a]).collect();
@@ -529,9 +565,20 @@ pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> 
         o.extend_from_slice(&s.value.to_bits().to_le_bytes());
         put_varint(&mut o, s.fields.len() as u64);
         for f in &s.fields {
-            let count = if f.location == Location::Point { m.n_points() } else { m.n_cells() };
-            let expected = count.checked_mul(f.components).expect("field length overflow");
-            assert_eq!(f.data.len(), expected, "field {:?} has the wrong length", f.name);
+            let count = if f.location == Location::Point {
+                m.n_points()
+            } else {
+                m.n_cells()
+            };
+            let expected = count
+                .checked_mul(f.components)
+                .expect("field length overflow");
+            assert_eq!(
+                f.data.len(),
+                expected,
+                "field {:?} has the wrong length",
+                f.name
+            );
             assert!((1..=255).contains(&f.components));
             put_varint(&mut o, f.name.len() as u64);
             o.extend_from_slice(f.name.as_bytes());
@@ -581,16 +628,16 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
     );
     // Validate entity counts against remaining compressed bytes BEFORE allocating mesh/step arrays.
     let max_entities = max_decomp_bytes(r.remaining());
-    if np > max_entities
-        || nc > max_entities / 3
-        || nf > max_entities
-        || ns > r.remaining() / 9
-    {
+    if np > max_entities || nc > max_entities / 3 || nf > max_entities || ns > r.remaining() / 9 {
         return Err("implausible header entity count".into());
     }
-    let axes: Vec<Vec<f64>> = (0..D).map(|_| get_f64s(&mut r, np)).collect::<Result<_, _>>()?;
+    let axes: Vec<Vec<f64>> = (0..D)
+        .map(|_| get_f64s(&mut r, np))
+        .collect::<Result<_, _>>()?;
     let mut m = CellMesh::<D>::new();
-    m.points = (0..np).map(|i| std::array::from_fn(|a| axes[a][i])).collect();
+    m.points = (0..np)
+        .map(|i| std::array::from_fn(|a| axes[a][i]))
+        .collect();
     m.types = get_runs(&mut r, nc)?
         .into_iter()
         .map(|c| {
@@ -611,7 +658,8 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
     let fsizes: Vec<usize> = get_runs(&mut r, nf)?
         .into_iter()
         .map(|v| {
-            let sz = usize::try_from(v).map_err(|_| "negative or overflowing facet node count".to_string())?;
+            let sz = usize::try_from(v)
+                .map_err(|_| "negative or overflowing facet node count".to_string())?;
             if !(1..=16).contains(&sz) {
                 return Err(format!("invalid facet node count {sz}"));
             }
@@ -628,7 +676,9 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
         let n_en = r.varint_usize()?;
         if n_en > 0 {
             let en_conn = get_conn(&mut r, &vec![2; n_en], np)?;
-            let en_axes: Vec<Vec<f64>> = (0..D).map(|_| get_f64s(&mut r, n_en)).collect::<Result<_, _>>()?;
+            let en_axes: Vec<Vec<f64>> = (0..D)
+                .map(|_| get_f64s(&mut r, n_en))
+                .collect::<Result<_, _>>()?;
             m.edge_nodes = (0..n_en)
                 .map(|i| {
                     let a = en_conn[2 * i];
@@ -651,7 +701,9 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
         let n_qf = r.varint_usize()?;
         if n_qf > 0 {
             let qf_conn = get_conn(&mut r, &vec![4; n_qf], np)?;
-            let qf_axes: Vec<Vec<f64>> = (0..D).map(|_| get_f64s(&mut r, n_qf)).collect::<Result<_, _>>()?;
+            let qf_axes: Vec<Vec<f64>> = (0..D)
+                .map(|_| get_f64s(&mut r, n_qf))
+                .collect::<Result<_, _>>()?;
             m.quad_face_nodes = (0..n_qf)
                 .map(|i| {
                     let q = crate::mesh::cells::canonical_quad_face([
@@ -675,7 +727,8 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
         let mut fields = Vec::with_capacity(nfld.min(SAFE_PREALLOC_CAP));
         for _ in 0..nfld {
             let nl = r.varint_usize()?;
-            let name = String::from_utf8(r.bytes(nl)?.to_vec()).map_err(|_| "field name is not UTF-8")?;
+            let name =
+                String::from_utf8(r.bytes(nl)?.to_vec()).map_err(|_| "field name is not UTF-8")?;
             let location = match r.byte()? {
                 0 => Location::Point,
                 1 => Location::Cell,
@@ -690,7 +743,12 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
                 .checked_mul(components)
                 .ok_or("field element count overflow")?;
             let data = get_f64s(&mut r, total_vals)?;
-            fields.push(Field { name, location, components, data });
+            fields.push(Field {
+                name,
+                location,
+                components,
+                data,
+            });
         }
         steps.push(Step { value, fields });
     }
@@ -706,7 +764,11 @@ pub fn save<const D: usize>(path: &std::path::Path, m: &CellMesh<D>) -> std::io:
 }
 
 /// Write a mesh with result steps to a file.
-pub fn save_steps<const D: usize>(path: &std::path::Path, m: &CellMesh<D>, steps: &[Step]) -> std::io::Result<()> {
+pub fn save_steps<const D: usize>(
+    path: &std::path::Path,
+    m: &CellMesh<D>,
+    steps: &[Step],
+) -> std::io::Result<()> {
     std::fs::write(path, encode_steps(m, steps))
 }
 
@@ -743,7 +805,17 @@ mod tests {
 
     #[test]
     fn varint_and_zigzag_roundtrip() {
-        for v in [0i64, 1, -1, 63, -64, 1 << 40, -(1 << 40), i64::MAX, i64::MIN] {
+        for v in [
+            0i64,
+            1,
+            -1,
+            63,
+            -64,
+            1 << 40,
+            -(1 << 40),
+            i64::MAX,
+            i64::MIN,
+        ] {
             assert_eq!(unzigzag(zigzag(v)), v);
             let mut o = Vec::new();
             put_varint(&mut o, zigzag(v));
@@ -785,7 +857,12 @@ mod tests {
     #[test]
     fn special_floats_survive() {
         let mut m = CellMesh::<2>::new();
-        m.points = vec![[0.0, -0.0], [f64::MIN_POSITIVE, 1e300], [f64::INFINITY, f64::NAN], [0.1, 0.1]];
+        m.points = vec![
+            [0.0, -0.0],
+            [f64::MIN_POSITIVE, 1e300],
+            [f64::INFINITY, f64::NAN],
+            [0.1, 0.1],
+        ];
         m.push_cell(CellType::Tri, &[0, 1, 3], 1);
         same(&m, &decode::<2>(&encode(&m)).unwrap());
     }
@@ -810,7 +887,10 @@ mod tests {
     #[test]
     fn rejects_malicious_huge_counts_and_overflows_without_panic_or_oom() {
         // 1. Reader::bytes overflow (`self.i + usize::MAX`)
-        let mut rd = Reader { b: &[1, 2, 3], i: 2 };
+        let mut rd = Reader {
+            b: &[1, 2, 3],
+            i: 2,
+        };
         assert!(rd.bytes(usize::MAX).is_err());
 
         // 2. Overlong / overflowing 10-byte LEB128 varint (`0xFF * 9, 0x7F`)
@@ -902,7 +982,9 @@ mod tests {
     }
 
     fn lcg(seed: &mut u64) -> u64 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *seed >> 11
     }
 
@@ -912,7 +994,11 @@ mod tests {
         let a = CellMesh::from_simplex(&m);
         let enc = encode(&a);
         // plain binary arrays: 8 bytes per coordinate + 4 per index + 4 per label
-        let plain = a.n_points() * 16 + a.conn.len() * 4 + a.n_cells() * 4 + a.facet_conn.len() * 4 + a.n_facets() * 4;
+        let plain = a.n_points() * 16
+            + a.conn.len() * 4
+            + a.n_cells() * 4
+            + a.facet_conn.len() * 4
+            + a.n_facets() * 4;
         println!("fmsh {} B, plain binary {} B", enc.len(), plain);
         assert!(enc.len() * 8 < plain);
     }
@@ -927,16 +1013,30 @@ mod tests {
             }));
         }
         let plain = m.points.len() * 24;
-        assert!(encode(&m).len() < plain + plain / 100 + 64, "{} vs {plain}", encode(&m).len());
+        assert!(
+            encode(&m).len() < plain + plain / 100 + 64,
+            "{} vs {plain}",
+            encode(&m).len()
+        );
     }
 
     #[test]
     fn results_roundtrip_bit_exact() {
         let m = CellMesh::from_simplex(&box_tri([[0.0, 1.0], [0.0, 1.0]], 12, 10));
         let mut s = 5u64;
-        let rnd =
-            |s: &mut u64, n: usize| (0..n).map(|_| f64::from_bits(lcg(s) << 11 | (lcg(s) & 0x7FF))).collect::<Vec<_>>();
-        let mut special = vec![0.0, -0.0, f64::NAN, f64::INFINITY, f64::MIN_POSITIVE, 1.0 / 3.0];
+        let rnd = |s: &mut u64, n: usize| {
+            (0..n)
+                .map(|_| f64::from_bits(lcg(s) << 11 | (lcg(s) & 0x7FF)))
+                .collect::<Vec<_>>()
+        };
+        let mut special = vec![
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::MIN_POSITIVE,
+            1.0 / 3.0,
+        ];
         special.resize(m.n_points(), 2.5);
         let steps = vec![
             Step {
@@ -948,11 +1048,17 @@ mod tests {
                         components: 2,
                         data: rnd(&mut s, 2 * m.n_points()),
                     },
-                    Field::scalar_on_cells("area", (0..m.n_cells()).map(|c| m.measure(c)).collect()),
+                    Field::scalar_on_cells(
+                        "area",
+                        (0..m.n_cells()).map(|c| m.measure(c)).collect(),
+                    ),
                     Field::scalar_on_points("special", special),
                 ],
             },
-            Step { value: 0.5, fields: vec![Field::scalar_on_points("const", vec![1.0; m.n_points()])] },
+            Step {
+                value: 0.5,
+                fields: vec![Field::scalar_on_points("const", vec![1.0; m.n_points()])],
+            },
         ];
         let enc = encode_steps(&m, &steps);
         let d = decode_dataset::<2>(&enc).unwrap();
@@ -962,8 +1068,18 @@ mod tests {
             assert_eq!(a.value.to_bits(), b.value.to_bits());
             assert_eq!(a.fields.len(), b.fields.len());
             for (f, g) in a.fields.iter().zip(&b.fields) {
-                assert_eq!((&f.name, f.location, f.components), (&g.name, g.location, g.components));
-                assert!(f.data.iter().zip(&g.data).all(|(x, y)| x.to_bits() == y.to_bits()), "{}", f.name);
+                assert_eq!(
+                    (&f.name, f.location, f.components),
+                    (&g.name, g.location, g.components)
+                );
+                assert!(
+                    f.data
+                        .iter()
+                        .zip(&g.data)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{}",
+                    f.name
+                );
             }
         }
         // a constant field costs next to nothing
@@ -977,9 +1093,18 @@ mod tests {
     fn smooth_fields_compress_but_stay_exact() {
         let m = CellMesh::from_simplex(&box_tri([[0.0, 1.0], [0.0, 1.0]], 40, 40));
         let u: Vec<f64> = m.points.iter().map(|p| (3.0 * p[0]).sin() * p[1]).collect();
-        let enc = encode_steps(&m, &[Step { value: 0.0, fields: vec![Field::scalar_on_points("u", u.clone())] }]);
+        let enc = encode_steps(
+            &m,
+            &[Step {
+                value: 0.0,
+                fields: vec![Field::scalar_on_points("u", u.clone())],
+            }],
+        );
         let d = decode_dataset::<2>(&enc).unwrap();
-        assert!(u.iter().zip(&d.steps[0].fields[0].data).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(u
+            .iter()
+            .zip(&d.steps[0].fields[0].data)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
         assert!(enc.len() < encode(&m).len() + u.len() * 8);
     }
 

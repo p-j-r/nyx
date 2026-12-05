@@ -21,7 +21,7 @@ use femcore::fem::{geometry, shape, shape_gradients, AmgSystem, RefElement};
 use femcore::fem_mixed::{
     lagrange_ref_nodes, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
-use femcore::fields::{node_average, CellFields};
+use femcore::fields::{node_average, node_average_mixed, CellFields};
 use femcore::linalg::amg_elastic::AmgOptions;
 use femcore::linalg::csr::{c, CCsr, Csr, RCsr, C};
 use femcore::linalg::direct::{Definiteness, FactorBackend, ShiftedFactorization, ShiftedSolver};
@@ -37,9 +37,7 @@ use femcore::mesh::SimplexMesh;
 use femcore::progress;
 use femcore::props::LinearSolver;
 use femcore::section::{component_names, stress_name};
-use nyx_physics::{
-    cell_fields_of, CellField, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult,
-};
+use nyx_physics::{cell_fields_of, CellField, Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -1032,8 +1030,6 @@ fn static_fields_simplex(
 fn static_fields_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     order: usize,
     asm: &PiezoStaticAssembly,
     x_full: &[f64],
@@ -1047,51 +1043,22 @@ fn static_fields_mixed(
     let phi = &x_full[n_mech..];
     let space = dof_map.space;
     let nc = mixed.n_cells();
+    let stride = mixed.max_lagrange_nloc(space);
     let names = component_names(d);
 
-    let mut fields = vec![
-        proj.project_vector_field(mixed, dof_map, "u", "m", names, u, order),
-        proj.project_scalar_field(mixed, dof_map, "phi", "V", phi, order),
-    ];
-
-    let mut m_offsets = Vec::with_capacity(nc + 1);
-    m_offsets.push(0);
-    for mc in 0..nc {
-        m_offsets.push(m_offsets[mc] + dof_map.cell_dofs(mc).len());
-    }
-    let total_cell_nodes = *m_offsets.last().unwrap();
-    let mut cell_fields = Vec::new();
+    let u_comps: Vec<Vec<f64>> = (0..d).map(|k| u[k * n1..(k + 1) * n1].to_vec()).collect();
+    let mut fields = vec![Field::vector("u", "m", names, &u_comps), Field::scalar("phi", "V", phi.to_vec())];
+    let mut cells = CellFields::new_mixed(mixed, order);
 
     for (k, ax) in names.iter().enumerate() {
-        let mut uk_mixed = Vec::with_capacity(total_cell_nodes);
-        for mc in 0..nc {
-            for &gd in dof_map.cell_dofs(mc) {
-                uk_mixed.push(u[k * n1 + gd]);
-            }
-        }
-        cell_fields.push(proj.project_cell_field(
-            mixed,
-            space,
-            format!("u{ax}"),
-            "m",
-            &uk_mixed,
-            &[],
-            &m_offsets,
-            order,
-        ));
+        cells.push_real(format!("u{ax}"), "m", crate::solid::cell_values_mixed(dof_map, stride, &u_comps[k]));
     }
-    let mut phi_mixed = Vec::with_capacity(total_cell_nodes);
-    for mc in 0..nc {
-        for &gd in dof_map.cell_dofs(mc) {
-            phi_mixed.push(phi[gd]);
-        }
-    }
-    cell_fields.push(proj.project_cell_field(mixed, space, "phi", "V", &phi_mixed, &[], &m_offsets, order));
+    cells.push_real("phi", "V", crate::solid::cell_values_mixed(dof_map, stride, phi));
 
-    let mut s_all = Vec::with_capacity(total_cell_nodes);
-    let mut strain_all = Vec::with_capacity(total_cell_nodes);
-    let mut e_cell = vec![Vec::with_capacity(total_cell_nodes); d];
-    let mut d_cell = vec![Vec::with_capacity(total_cell_nodes); d];
+    let mut s_all = vec![[f64::NAN; 6]; nc * stride];
+    let mut strain_all = vec![[f64::NAN; 6]; nc * stride];
+    let mut e_cell = vec![vec![f64::NAN; nc * stride]; d];
+    let mut d_cell = vec![vec![f64::NAN; nc * stride]; d];
     let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut max_e = 0.0_f64;
 
@@ -1135,13 +1102,14 @@ fn static_fields_mixed(
             }
             let th_pt = asm.thermal.as_ref().map(|th| (&th.alpha[mc], th.t[cdofs[a]] - th.tref));
             let ev = eval_piezo_point(mat, d, plane, &g_u, &g_p, th_pt);
-            s_all.push(ev.stress);
-            strain_all.push(ev.strain_wafer);
+            let slot = mc * stride + a;
+            s_all[slot] = ev.stress;
+            strain_all[slot] = ev.strain_wafer;
             let emag = (0..d).map(|k| ev.e_field[k] * ev.e_field[k]).sum::<f64>().sqrt();
             max_e = max_e.max(emag);
             for k in 0..d {
-                e_cell[k].push(ev.e_field[k]);
-                d_cell[k].push(ev.d_field[k]);
+                e_cell[k][slot] = ev.e_field[k];
+                d_cell[k][slot] = ev.d_field[k];
             }
         }
     }
@@ -1149,37 +1117,49 @@ fn static_fields_mixed(
     let mut e_nodal = Vec::with_capacity(d);
     let mut d_nodal = Vec::with_capacity(d);
     for (k, ax) in names.iter().enumerate() {
-        let cf = proj.project_cell_field(mixed, space, format!("E{ax}"), "V/m", &e_cell[k], &[], &m_offsets, order);
-        e_nodal.push(node_average(simplex, &cf.re, 1, order));
-        cell_fields.push(cf);
+        e_nodal.push(node_average_mixed(mixed, &e_cell[k], 1, space));
+        cells.push_real(format!("E{ax}"), "V/m", std::mem::take(&mut e_cell[k]));
     }
     for (k, ax) in names.iter().enumerate() {
-        let cf = proj.project_cell_field(mixed, space, format!("D{ax}"), "C/m^2", &d_cell[k], &[], &m_offsets, order);
-        d_nodal.push(node_average(simplex, &cf.re, 1, order));
-        cell_fields.push(cf);
+        d_nodal.push(node_average_mixed(mixed, &d_cell[k], 1, space));
+        cells.push_real(format!("D{ax}"), "C/m^2", std::mem::take(&mut d_cell[k]));
     }
 
-    let vm_mixed: Vec<f64> = s_all.iter().map(von_mises).collect();
-    let vm_cf = proj.project_cell_field(mixed, space, "von Mises", "Pa", &vm_mixed, &[], &m_offsets, order);
-    let vm_nodal = node_average(simplex, &vm_cf.re, 1, order);
+    let mut vm_padded = vec![f64::NAN; nc * stride];
+    for mc in 0..nc {
+        let nloc = dof_map.cell_dofs(mc).len();
+        for a in 0..nloc {
+            vm_padded[mc * stride + a] = von_mises(&s_all[mc * stride + a]);
+        }
+    }
+    let vm_nodal = node_average_mixed(mixed, &vm_padded, 1, space);
     let vmax = vm_nodal.iter().cloned().fold(0.0, f64::max);
     fields.push(Field::scalar("von Mises", "Pa", vm_nodal));
-    cell_fields.push(vm_cf);
+    cells.push_real("von Mises", "Pa", vm_padded);
+
+    let extract_voigt = |all: &[[f64; 6]], idx: usize| -> Vec<f64> {
+        let mut out = vec![f64::NAN; nc * stride];
+        for mc in 0..nc {
+            let nloc = dof_map.cell_dofs(mc).len();
+            for a in 0..nloc {
+                out[mc * stride + a] = all[mc * stride + a][idx];
+            }
+        }
+        out
+    };
 
     let idxs: &[usize] = if d == 2 { &[0, 1, 3, 2] } else { &[0, 1, 2, 3, 4, 5] };
     for &idx in idxs {
         let sname = stress_name(d, idx);
-        let comp_mixed: Vec<f64> = s_all.iter().map(|x| x[idx]).collect();
-        let s_cf = proj.project_cell_field(mixed, space, sname, "Pa", &comp_mixed, &[], &m_offsets, order);
-        fields.push(Field::scalar(sname, "Pa", node_average(simplex, &s_cf.re, 1, order)));
-        cell_fields.push(s_cf);
+        let comp_padded = extract_voigt(&s_all, idx);
+        fields.push(Field::scalar(sname, "Pa", node_average_mixed(mixed, &comp_padded, 1, space)));
+        cells.push_real(sname, "Pa", comp_padded);
     }
 
     let strain_nodal: Vec<Vec<f64>> = (0..6)
         .map(|k| {
-            let comp_mixed: Vec<f64> = strain_all.iter().map(|x| x[k]).collect();
-            let s_cf = proj.project_cell_field(mixed, space, "S_tmp", "m/m", &comp_mixed, &[], &m_offsets, order);
-            node_average(simplex, &s_cf.re, 1, order)
+            let comp_padded = extract_voigt(&strain_all, k);
+            node_average_mixed(mixed, &comp_padded, 1, space)
         })
         .collect();
     fields.push(Field::vector("S", "m/m", &["xx", "yy", "zz", "xy", "yz", "xz"], &strain_nodal));
@@ -1187,7 +1167,7 @@ fn static_fields_mixed(
     fields.push(Field::vector("D", "C/m^2", names, &d_nodal));
 
     let umax = (0..n1).map(|i| (0..d).map(|k| u[k * n1 + i].powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max);
-    (fields, cell_fields, umax, vmax, max_e)
+    (fields, cell_fields_of(&cells), umax, vmax, max_e)
 }
 
 pub(crate) fn push_eigen_mode_fields_simplex(
@@ -1341,8 +1321,6 @@ pub(crate) fn push_eigen_mode_fields_simplex(
 pub(crate) fn push_eigen_mode_fields_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     order: usize,
     d: usize,
     n1: usize,
@@ -1353,110 +1331,54 @@ pub(crate) fn push_eigen_mode_fields_mixed(
     let names = component_names(d);
     let space = dof_map.space;
     let nc = mixed.n_cells();
-    let mut m_offsets = Vec::with_capacity(nc + 1);
-    m_offsets.push(0);
-    for mc in 0..nc {
-        m_offsets.push(m_offsets[mc] + dof_map.cell_dofs(mc).len());
-    }
-    let total_nodes = *m_offsets.last().unwrap();
+    let stride = mixed.max_lagrange_nloc(space);
     let mut fields = Vec::new();
-    let mut cell_fields = Vec::with_capacity(d + 1);
+    let mut cells = CellFields::new_mixed(mixed, order);
 
     if !complex_mode {
         let u_r: Vec<f64> = u_full.iter().map(|z| z.re).collect();
         let p_r: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
-        fields.push(proj.project_vector_field(mixed, dof_map, "u", "a.u.", names, &u_r, order));
-        fields.push(proj.project_scalar_field(mixed, dof_map, "phi", "a.u.", &p_r, order));
+        let u_comps: Vec<Vec<f64>> = (0..d).map(|k| u_r[k * n1..(k + 1) * n1].to_vec()).collect();
+        fields.push(Field::vector("u", "a.u.", names, &u_comps));
+        fields.push(Field::scalar("phi", "a.u.", p_r.clone()));
         for (comp, ax) in names.iter().enumerate() {
-            let mut c_u = Vec::with_capacity(total_nodes);
-            for mc in 0..nc {
-                for &gd in dof_map.cell_dofs(mc) {
-                    c_u.push(u_r[comp * n1 + gd]);
-                }
-            }
-            cell_fields.push(proj.project_cell_field(
-                mixed,
-                space,
-                format!("u{ax}"),
-                "a.u.",
-                &c_u,
-                &[],
-                &m_offsets,
-                order,
-            ));
+            cells.push_real(format!("u{ax}"), "a.u.", crate::solid::cell_values_mixed(dof_map, stride, &u_comps[comp]));
         }
-        let mut c_p = Vec::with_capacity(total_nodes);
-        for mc in 0..nc {
-            for &gd in dof_map.cell_dofs(mc) {
-                c_p.push(p_r[gd]);
-            }
-        }
-        cell_fields.push(proj.project_cell_field(mixed, space, "phi", "a.u.", &c_p, &[], &m_offsets, order));
+        cells.push_real("phi", "a.u.", crate::solid::cell_values_mixed(dof_map, stride, &p_r));
     } else {
-        let re_u_blocks: Vec<f64> = u_full.iter().map(|z| z.re).collect();
-        let im_u_blocks: Vec<f64> = u_full.iter().map(|z| z.im).collect();
-        let re_u_proj = proj.project_lagrange_blocks(mixed, dof_map, &re_u_blocks, d, order);
-        let im_u_proj = proj.project_lagrange_blocks(mixed, dof_map, &im_u_blocks, d, order);
-        let n_out = re_u_proj.len() / d;
-        let mag: Vec<f64> = (0..n_out)
-            .map(|a| {
-                (0..d).map(|k| re_u_proj[k * n_out + a].powi(2) + im_u_proj[k * n_out + a].powi(2)).sum::<f64>().sqrt()
-            })
-            .collect();
+        let mag: Vec<f64> =
+            (0..n1).map(|a| (0..d).map(|k| u_full[k * n1 + a].norm_sqr()).sum::<f64>().sqrt()).collect();
         fields.push(Field::scalar("|u|", "a.u.", mag));
         for (comp, ax) in names.iter().enumerate() {
-            fields.push(Field::scalar(
-                format!("Re u{ax}"),
-                "a.u.",
-                re_u_proj[comp * n_out..(comp + 1) * n_out].to_vec(),
-            ));
-            let (mut re_c, mut im_c) = (Vec::with_capacity(total_nodes), Vec::with_capacity(total_nodes));
-            for mc in 0..nc {
-                for &gd in dof_map.cell_dofs(mc) {
-                    re_c.push(re_u_blocks[comp * n1 + gd]);
-                    im_c.push(im_u_blocks[comp * n1 + gd]);
-                }
-            }
-            cell_fields.push(proj.project_cell_field(
-                mixed,
-                space,
-                format!("u{ax}"),
-                "a.u.",
-                &re_c,
-                &im_c,
-                &m_offsets,
-                order,
-            ));
+            let re_u: Vec<f64> = u_full[comp * n1..(comp + 1) * n1].iter().map(|z| z.re).collect();
+            let im_u: Vec<f64> = u_full[comp * n1..(comp + 1) * n1].iter().map(|z| z.im).collect();
+            fields.push(Field::scalar(format!("Re u{ax}"), "a.u.", re_u.clone()));
+            let re_c = crate::solid::cell_values_mixed(dof_map, stride, &re_u);
+            let im_c = crate::solid::cell_values_mixed(dof_map, stride, &im_u);
+            cells.push_complex(format!("u{ax}"), "a.u.", re_c, im_c);
         }
 
-        let re_p_blocks: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
-        let im_p_blocks: Vec<f64> = phi_full.iter().map(|z| z.im).collect();
-        let re_p_proj = proj.project_lagrange_blocks(mixed, dof_map, &re_p_blocks, 1, order);
-        let im_p_proj = proj.project_lagrange_blocks(mixed, dof_map, &im_p_blocks, 1, order);
-        let phi_mag: Vec<f64> = re_p_proj.iter().zip(&im_p_proj).map(|(&r, &i)| r.hypot(i)).collect();
+        let re_p: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
+        let im_p: Vec<f64> = phi_full.iter().map(|z| z.im).collect();
+        let phi_mag: Vec<f64> = re_p.iter().zip(&im_p).map(|(&r, &i)| r.hypot(i)).collect();
         fields.push(Field::scalar("|phi|", "a.u.", phi_mag));
-        fields.push(Field::scalar("Re phi", "a.u.", re_p_proj));
-        let (mut re_pc, mut im_pc) = (Vec::with_capacity(total_nodes), Vec::with_capacity(total_nodes));
-        for mc in 0..nc {
-            for &gd in dof_map.cell_dofs(mc) {
-                re_pc.push(re_p_blocks[gd]);
-                im_pc.push(im_p_blocks[gd]);
-            }
-        }
-        cell_fields.push(proj.project_cell_field(mixed, space, "phi", "a.u.", &re_pc, &im_pc, &m_offsets, order));
+        fields.push(Field::scalar("Re phi", "a.u.", re_p.clone()));
+        let re_pc = crate::solid::cell_values_mixed(dof_map, stride, &re_p);
+        let im_pc = crate::solid::cell_values_mixed(dof_map, stride, &im_p);
+        cells.push_complex("phi", "a.u.", re_pc, im_pc);
     }
 
     let u_re: Vec<f64> = u_full.iter().map(|z| z.re).collect();
     let phi_re: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
-    let mut strain_all = Vec::with_capacity(total_nodes);
-    let mut e_cell = vec![Vec::with_capacity(total_nodes); d];
+    let mut strain_all = vec![[f64::NAN; 6]; nc * stride];
+    let mut e_cell = vec![vec![f64::NAN; nc * stride]; d];
     let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for mc in 0..nc {
         let cdofs = dof_map.cell_dofs(mc);
         let ct = mixed.cell_type(mc);
         let iso = IsoparametricCell::from_mesh(mixed, mc);
         let ref_nodes = lagrange_ref_nodes(ct, space);
-        for xi in ref_nodes {
+        for (a, xi) in ref_nodes.iter().enumerate() {
             let jg = iso.eval_into(&xi[..d], &mut sn, &mut sdn);
             lagrange_shape_into(ct, space, &xi[..d], &mut vals, &mut dxi);
             let mut g_u = [[0.0; 3]; 3];
@@ -1470,33 +1392,34 @@ pub(crate) fn push_eigen_mode_fields_mixed(
                     }
                 }
             }
-            strain_all.push(if d == 3 {
+            let slot = mc * stride + a;
+            strain_all[slot] = if d == 3 {
                 [g_u[0][0], g_u[1][1], g_u[2][2], g_u[0][1] + g_u[1][0], g_u[1][2] + g_u[2][1], g_u[0][2] + g_u[2][0]]
             } else {
                 [g_u[0][0], 0.0, g_u[1][1], 0.0, 0.0, g_u[0][1] + g_u[1][0]]
-            });
+            };
             for k in 0..d {
-                e_cell[k].push(-g_p[k]);
+                e_cell[k][slot] = -g_p[k];
             }
         }
     }
     let strain_nodal: Vec<Vec<f64>> = (0..6)
         .map(|k| {
-            let comp_mixed: Vec<f64> = strain_all.iter().map(|x| x[k]).collect();
-            let s_cf = proj.project_cell_field(mixed, space, "S_tmp", "m/m", &comp_mixed, &[], &m_offsets, order);
-            node_average(simplex, &s_cf.re, 1, order)
+            let mut comp_padded = vec![f64::NAN; nc * stride];
+            for mc in 0..nc {
+                let nloc = dof_map.cell_dofs(mc).len();
+                for a in 0..nloc {
+                    comp_padded[mc * stride + a] = strain_all[mc * stride + a][k];
+                }
+            }
+            node_average_mixed(mixed, &comp_padded, 1, space)
         })
         .collect();
-    let e_nodal: Vec<Vec<f64>> = (0..d)
-        .map(|k| {
-            let e_cf = proj.project_cell_field(mixed, space, "E_tmp", "V/m", &e_cell[k], &[], &m_offsets, order);
-            node_average(simplex, &e_cf.re, 1, order)
-        })
-        .collect();
+    let e_nodal: Vec<Vec<f64>> = (0..d).map(|k| node_average_mixed(mixed, &e_cell[k], 1, space)).collect();
     fields.push(Field::vector("S", "m/m", &["xx", "yy", "zz", "xy", "yz", "xz"], &strain_nodal));
     fields.push(Field::vector("E", "V/m", names, &e_nodal));
 
-    (fields, cell_fields)
+    (fields, cell_fields_of(&cells))
 }
 
 /// Builds SPD `M_phi = K_pp + diag_add` from negated `-K_pp` (`k_pp_neg`).
@@ -2189,7 +2112,7 @@ pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult,
 }
 
 /// Solves a coupled piezoelectric static or eigenfrequency problem natively on [`MixedDiscretisation`].
-pub fn solve_piezo_mixed(raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Problem) -> Result<SolveResult, String> {
+pub fn solve_piezo_mixed(_raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Problem) -> Result<SolveResult, String> {
     if spec.prestress {
         return Err("unsupported: prestressed modal analysis with piezoelectric coupling is not supported".into());
     }
@@ -2199,7 +2122,6 @@ pub fn solve_piezo_mixed(raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Pr
     let d = mixed.dim;
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(mixed, space);
-    let (simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
 
     match &spec.study {
         crate::problem::Study::Static => {
@@ -2233,7 +2155,7 @@ pub fn solve_piezo_mixed(raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Pr
                 &ResolvedPmlDomains::default(),
             );
             let (fields, cell_fields, umax, vmax, max_e) =
-                static_fields_mixed(mixed, &dof_map, &simplex, &proj, order, &asm, &x_full, spec.plane);
+                static_fields_mixed(mixed, &dof_map, order, &asm, &x_full, spec.plane);
             let phi_slice = &x_full[asm.constraints.n_mech..];
             let phi_min = phi_slice.iter().cloned().fold(f64::INFINITY, f64::min);
             let phi_max = phi_slice.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -2281,7 +2203,7 @@ pub fn solve_piezo_mixed(raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Pr
                 cell_energies_mixed(mixed, &dof_map, &asm.mats, spec.plane, spec.thickness, u, p, &asm.resolved_pml)
             };
             let fields_fn = |u: &[C], p: &[C], complex_mode: bool| {
-                push_eigen_mode_fields_mixed(mixed, &dof_map, &simplex, &proj, order, d, n1, u, p, complex_mode)
+                push_eigen_mode_fields_mixed(mixed, &dof_map, order, d, n1, u, p, complex_mode)
             };
             Ok(build_eigen_result(order, d, &asm, &solved, t0, &energy_fn, &fields_fn))
         }

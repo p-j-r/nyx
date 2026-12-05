@@ -534,10 +534,58 @@ impl YeeGrid {
         periodic: [bool; 3],
     ) -> Result<Self, String> {
         spec.check_finite()?;
-        let simplex = nyx_physics::discretise(mesh).map_err(|e| e.to_string())?;
-        let is_2d = simplex.dim == 2;
+        let is_2d = mesh.dim() == 2;
         let dim = if is_2d { FdtdDim::TwoD { polarization: pol_2d } } else { FdtdDim::ThreeD };
-        let (mlo, mhi) = simplex.bbox();
+        let (mlo, mhi, dom_bounds) = {
+            let mut mlo = [f64::INFINITY; 3];
+            let mut mhi = [f64::NEG_INFINITY; 3];
+            let mut dom_bounds: std::collections::BTreeMap<i32, ([f64; 3], [f64; 3])> =
+                std::collections::BTreeMap::new();
+            match mesh {
+                femcore::mesh::Mesh::D2(cm) => {
+                    for p in &cm.points {
+                        mlo[0] = mlo[0].min(p[0]);
+                        mlo[1] = mlo[1].min(p[1]);
+                        mhi[0] = mhi[0].max(p[0]);
+                        mhi[1] = mhi[1].max(p[1]);
+                    }
+                    mlo[2] = 0.0;
+                    mhi[2] = 0.0;
+                    for ci in 0..cm.n_cells() {
+                        let entry =
+                            dom_bounds.entry(cm.label[ci]).or_insert(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
+                        for &v in cm.cell(ci) {
+                            let p = cm.points[v as usize];
+                            let wp = [p[0], 0.0, p[1]];
+                            for k in 0..3 {
+                                entry.0[k] = entry.0[k].min(wp[k]);
+                                entry.1[k] = entry.1[k].max(wp[k]);
+                            }
+                        }
+                    }
+                }
+                femcore::mesh::Mesh::D3(cm) => {
+                    for p in &cm.points {
+                        for k in 0..3 {
+                            mlo[k] = mlo[k].min(p[k]);
+                            mhi[k] = mhi[k].max(p[k]);
+                        }
+                    }
+                    for ci in 0..cm.n_cells() {
+                        let entry =
+                            dom_bounds.entry(cm.label[ci]).or_insert(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
+                        for &v in cm.cell(ci) {
+                            let wp = cm.points[v as usize];
+                            for k in 0..3 {
+                                entry.0[k] = entry.0[k].min(wp[k]);
+                                entry.1[k] = entry.1[k].max(wp[k]);
+                            }
+                        }
+                    }
+                }
+            }
+            (mlo, mhi, dom_bounds)
+        };
         let (lo, hi) = if let Some((blo, bhi)) = spec.bounds_override {
             (blo, bhi)
         } else if is_2d {
@@ -545,20 +593,6 @@ impl YeeGrid {
         } else {
             ([mlo[0], mlo[1], mlo[2]], [mhi[0], mhi[1], mhi[2]])
         };
-
-        let mut dom_bounds: std::collections::BTreeMap<i32, ([f64; 3], [f64; 3])> = std::collections::BTreeMap::new();
-        for ci in 0..simplex.n_cells() {
-            let lab = simplex.cell_labels[ci];
-            let entry = dom_bounds.entry(lab).or_insert(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
-            for &v in simplex.cell(ci) {
-                let p = simplex.point(v as usize);
-                let wp = if is_2d { [p[0], 0.0, p[1]] } else { [p[0], p[1], p[2]] };
-                for k in 0..3 {
-                    entry.0[k] = entry.0[k].min(wp[k]);
-                    entry.1[k] = entry.1[k].max(wp[k]);
-                }
-            }
-        }
 
         let mut axis_boxes: [Vec<AxisIndexBox>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut auto_snaps: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];

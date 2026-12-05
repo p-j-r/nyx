@@ -342,7 +342,12 @@ pub fn s_matrix_passivity_and_reciprocity(s_mat: &[Vec<C>]) -> (f64, f64) {
 pub fn s_to_z_and_y_checked(
     s_mat: &[Vec<C>],
     z0_ports: &[f64],
-) -> (PortMatrixPairs, PortMatrixPairs, PortMatrixPairs, NetworkConversionReport) {
+) -> (
+    PortMatrixPairs,
+    PortMatrixPairs,
+    PortMatrixPairs,
+    NetworkConversionReport,
+) {
     let p = s_mat.len();
     let sqrt_z0: Vec<f64> = z0_ports.iter().map(|&z| z.max(1e-30).sqrt()).collect();
     let inv_sqrt_z0: Vec<f64> = sqrt_z0.iter().map(|&sz| 1.0 / sz).collect();
@@ -397,7 +402,12 @@ pub fn y_to_z_and_s(
 pub fn y_to_z_and_s_checked(
     y_mat: &[Vec<C>],
     z0_ports: &[f64],
-) -> (PortMatrixPairs, PortMatrixPairs, PortMatrixPairs, NetworkConversionReport) {
+) -> (
+    PortMatrixPairs,
+    PortMatrixPairs,
+    PortMatrixPairs,
+    NetworkConversionReport,
+) {
     let p = y_mat.len();
     let sqrt_z0: Vec<f64> = z0_ports.iter().map(|&z| z.max(1e-30).sqrt()).collect();
 
@@ -501,7 +511,10 @@ impl SparseDrivenSolver {
     /// Creates a driven sparse solver, routing to general `LU` when `is_non_symmetric` is `true` (`FR-34`).
     pub fn new_with_symmetry(requested: &str, blr_tol: f64, is_non_symmetric: bool) -> Self {
         if requested == "blr" {
-            Self::Blr { solver: None, tol: blr_tol }
+            Self::Blr {
+                solver: None,
+                tol: blr_tol,
+            }
         } else if requested == "mixed" {
             Self::Mixed { solver: None }
         } else {
@@ -515,7 +528,11 @@ impl SparseDrivenSolver {
 
     pub fn update_matrix(&mut self, a_mat: &CCsr) -> Result<(), String> {
         match self {
-            Self::Direct { solver, force_general_lu, .. } => match solver.as_mut() {
+            Self::Direct {
+                solver,
+                force_general_lu,
+                ..
+            } => match solver.as_mut() {
                 Some(s) => s.update_matrix(a_mat),
                 None => {
                     let ds = if *force_general_lu {
@@ -529,13 +546,17 @@ impl SparseDrivenSolver {
             },
             Self::Blr { solver, tol } => match solver.as_mut() {
                 Some(s) => {
-                    s.replace_matrices(a_mat, None).map_err(|e| format!("BLR matrix update failed: {e}"))?;
+                    s.replace_matrices(a_mat, None)
+                        .map_err(|e| format!("BLR matrix update failed: {e}"))?;
                     crate::par::on_factor_pool(|| s.set_shift(c(0.0, 0.0)))
                         .map_err(|e| format!("BLR numeric factorisation failed: {e}"))?;
                     Ok(())
                 }
                 None => {
-                    let opts = BlrOptions { tol: *tol, ..BlrOptions::default() };
+                    let opts = BlrOptions {
+                        tol: *tol,
+                        ..BlrOptions::default()
+                    };
                     let mut blr = ShiftedBlrLu::new(a_mat, None, &opts)
                         .map_err(|e| format!("BLR symbolic analysis failed: {e}"))?;
                     crate::par::on_factor_pool(|| blr.set_shift(c(0.0, 0.0)))
@@ -558,11 +579,15 @@ impl SparseDrivenSolver {
     pub fn solve_many(&self, rhs_cols: &[Vec<C>]) -> Result<Vec<Vec<C>>, String> {
         match self {
             Self::Direct { solver, .. } | Self::Mixed { solver } => {
-                let s = solver.as_ref().ok_or("Direct solver has not been factorized yet")?;
+                let s = solver
+                    .as_ref()
+                    .ok_or("Direct solver has not been factorized yet")?;
                 Ok(s.solve_many(rhs_cols))
             }
             Self::Blr { solver, tol } => {
-                let s = solver.as_ref().ok_or("BLR solver has not been factorized yet")?;
+                let s = solver
+                    .as_ref()
+                    .ok_or("BLR solver has not been factorized yet")?;
                 if *tol <= 0.0 {
                     return Ok(s.solve_many(rhs_cols));
                 }
@@ -580,14 +605,22 @@ impl SparseDrivenSolver {
     }
 
     /// Multi-RHS solve checking the relative backward residual against `a_mat` and dynamic `rcond`.
-    pub fn solve_many_checked(&self, a_mat: &CCsr, rhs_cols: &[Vec<C>]) -> Result<(Vec<Vec<C>>, DirectSolveCheck), String> {
+    pub fn solve_many_checked(
+        &self,
+        a_mat: &CCsr,
+        rhs_cols: &[Vec<C>],
+    ) -> Result<(Vec<Vec<C>>, DirectSolveCheck), String> {
         match self {
             Self::Direct { solver, .. } | Self::Mixed { solver } => {
-                let s = solver.as_ref().ok_or("Direct solver has not been factorized yet")?;
+                let s = solver
+                    .as_ref()
+                    .ok_or("Direct solver has not been factorized yet")?;
                 Ok(s.solve_many_checked(a_mat, rhs_cols))
             }
             Self::Blr { solver, .. } => {
-                let s = solver.as_ref().ok_or("BLR solver has not been factorized yet")?;
+                let s = solver
+                    .as_ref()
+                    .ok_or("BLR solver has not been factorized yet")?;
                 let xs = self.solve_many(rhs_cols)?;
                 let algebraic_residual = backward_residual_many(a_mat, rhs_cols, &xs);
                 Ok((
@@ -608,20 +641,27 @@ impl SparseDrivenSolver {
 
     pub fn symbolic_count(&self) -> usize {
         match self {
-            Self::Direct { solver, .. } | Self::Mixed { solver } => solver.as_ref().map_or(0, |s| s.stats().symbolic_count),
+            Self::Direct { solver, .. } | Self::Mixed { solver } => {
+                solver.as_ref().map_or(0, |s| s.stats().symbolic_count)
+            }
             Self::Blr { solver, .. } => solver.as_ref().map_or(0, |s| s.stats().symbolic_count),
         }
     }
 
     pub fn backend_name(&self) -> String {
         match self {
-            Self::Direct { solver, requested, .. } => {
+            Self::Direct {
+                solver, requested, ..
+            } => {
                 let Some(s) = solver.as_ref() else {
                     return "None".to_string();
                 };
                 let b = format_factor_backend(s.stats().backend);
                 if requested == "lblt"
-                    && !matches!(s.stats().backend, FactorBackend::LbltNd | FactorBackend::LbltAmd)
+                    && !matches!(
+                        s.stats().backend,
+                        FactorBackend::LbltNd | FactorBackend::LbltAmd
+                    )
                 {
                     format!("{b} (fallback from lblt)")
                 } else {
@@ -635,9 +675,10 @@ impl SparseDrivenSolver {
                     "None".to_string()
                 }
             }
-            Self::Blr { solver, .. } => solver
-                .as_ref()
-                .map_or_else(|| "None".to_string(), |s| format_factor_backend(s.stats().backend).to_string()),
+            Self::Blr { solver, .. } => solver.as_ref().map_or_else(
+                || "None".to_string(),
+                |s| format_factor_backend(s.stats().backend).to_string(),
+            ),
         }
     }
 }
@@ -778,7 +819,11 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
             debug_assert_eq!(coords.len(), s);
             u_b.push(coords);
         }
-        let terms_hat_t = if op.is_symmetric() { Vec::new() } else { terms.iter().map(transpose_ccsr).collect() };
+        let terms_hat_t = if op.is_symmetric() {
+            Vec::new()
+        } else {
+            terms.iter().map(transpose_ccsr).collect()
+        };
 
         Self {
             op,
@@ -833,16 +878,28 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
         let nred = self.op.n_dofs();
         let is_sym = self.op.is_symmetric();
 
-        let b_row_drive: Vec<C> = self.b_drive_hat.iter().map(|bh| dot_real_complex(q_new, bh)).collect();
+        let b_row_drive: Vec<C> = self
+            .b_drive_hat
+            .iter()
+            .map(|bh| dot_real_complex(q_new, bh))
+            .collect();
         self.b_r_drive.push(b_row_drive);
         if self.has_distinct_recv {
-            let b_row_recv: Vec<C> = self.b_recv_hat.iter().map(|bh| dot_real_complex(q_new, bh)).collect();
+            let b_row_recv: Vec<C> = self
+                .b_recv_hat
+                .iter()
+                .map(|bh| dot_real_complex(q_new, bh))
+                .collect();
             self.b_r_recv.push(b_row_recv);
         }
 
         let q_new_c: Vec<C> = q_new.iter().map(|&x| c(x, 0.0)).collect();
         for m in 0..m_terms {
-            let ym = if terms[m].nnz() > 0 { terms[m].matvec(&q_new_c) } else { vec![c(0.0, 0.0); nred] };
+            let ym = if terms[m].nnz() > 0 {
+                terms[m].matvec(&q_new_c)
+            } else {
+                vec![c(0.0, 0.0); nred]
+            };
 
             let mut grown = vec![c(0.0, 0.0); r_new * r_new];
             for i in 0..r_old {
@@ -897,7 +954,11 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
 
     /// Splits a complex snapshot vector `z` into phase-aligned `Re(z)` and `Im(z)` and appends both to $\mathbf{Q}$.
     pub fn add_complex_snapshot(&mut self, z: &[C]) {
-        let big = z.iter().copied().fold(c(0.0, 0.0), |m, v| if v.norm_sqr() > m.norm_sqr() { v } else { m });
+        let big =
+            z.iter().copied().fold(
+                c(0.0, 0.0),
+                |m, v| if v.norm_sqr() > m.norm_sqr() { v } else { m },
+            );
         if big.norm_sqr() <= 1e-300 {
             return;
         }
@@ -908,12 +969,20 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
         self.add_real_vector(&im_v);
     }
 
-    fn ingest_anchor_block(&mut self, cols: &[Vec<C>], range: Option<Range<usize>>) -> Result<(), String> {
+    fn ingest_anchor_block(
+        &mut self,
+        cols: &[Vec<C>],
+        range: Option<Range<usize>>,
+    ) -> Result<(), String> {
         let n = self.op.n_dofs();
         let slice_cols: Vec<Vec<C>> = cols
             .iter()
             .filter_map(|col| {
-                let seg = if let Some(ref rg) = range { col[rg.clone()].to_vec() } else { col.clone() };
+                let seg = if let Some(ref rg) = range {
+                    col[rg.clone()].to_vec()
+                } else {
+                    col.clone()
+                };
                 let nrm = seg.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
                 (nrm > 1e-30 && nrm.is_finite()).then(|| {
                     let inv = 1.0 / nrm;
@@ -946,7 +1015,11 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
 
     /// Performs one full HDM numeric factorization at angular frequency `omega_a` (rad/s),
     /// solves for `Y`, `Y'`, and `Y''` on the same factorization, compresses via thin SVD, and expands $\mathbf{Q}$.
-    pub fn add_hermite_anchor<S: PromLinearSolver>(&mut self, omega_a: f64, solver: &mut S) -> Result<(), String> {
+    pub fn add_hermite_anchor<S: PromLinearSolver>(
+        &mut self,
+        omega_a: f64,
+        solver: &mut S,
+    ) -> Result<(), String> {
         let a_mat = self.op.assemble_matrix_at(omega_a);
         let p_ports = self.op.n_ports();
         let nred = self.op.n_dofs();
@@ -956,7 +1029,12 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
         for q in 0..p_ports {
             let g = self.op.port_gamma(q, omega_a);
             gammas.push(g);
-            rhs_0.push(self.b_drive_hat[q].iter().map(|&b| g.0 * b).collect::<Vec<C>>());
+            rhs_0.push(
+                self.b_drive_hat[q]
+                    .iter()
+                    .map(|&b| g.0 * b)
+                    .collect::<Vec<C>>(),
+            );
         }
 
         // 1. Value solve: A(omega_a) Y = RHS(omega_a)
@@ -984,7 +1062,9 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
             let a2_y0 = self.op.apply_matrix_deriv(omega_a, 2, &y0_cols[q]);
             let g2 = gammas[q].2;
             let b_hat = &self.b_drive_hat[q];
-            let col: Vec<C> = (0..nred).map(|i| g2 * b_hat[i] - c(2.0, 0.0) * a1_y1[i] - a2_y0[i]).collect();
+            let col: Vec<C> = (0..nred)
+                .map(|i| g2 * b_hat[i] - c(2.0, 0.0) * a1_y1[i] - a2_y0[i])
+                .collect();
             rhs_2.push(col);
         }
         let y2_cols = solver.solve_same_factor(&rhs_2)?;
@@ -1116,7 +1196,10 @@ where
     S: PromLinearSolver,
     F: FnMut(Range<usize>, &[f64], &ImageProm<'_, O>, &[Vec<Vec<C>>]) -> Result<(), String>,
 {
-    let omegas: Vec<f64> = freqs_hz.iter().map(|&f| 2.0 * std::f64::consts::PI * f).collect();
+    let omegas: Vec<f64> = freqs_hz
+        .iter()
+        .map(|&f| 2.0 * std::f64::consts::PI * f)
+        .collect();
     let bands = partition_prom_subbands(freqs_hz);
     let n_bands = bands.len().max(1);
     let total_max_solves = max_hdm_solves.max(1);
@@ -1137,8 +1220,11 @@ where
         let nb_pts = b_freqs.len();
         let remaining = total_max_solves.saturating_sub(hdm_solves).max(1);
         let bands_left = (n_bands - bi).max(1);
-        let max_solves_band =
-            if n_bands == 1 { total_max_solves } else { remaining.div_ceil(bands_left).max(3.min(remaining)) };
+        let max_solves_band = if n_bands == 1 {
+            total_max_solves
+        } else {
+            remaining.div_ceil(bands_left).max(3.min(remaining))
+        };
 
         let mut prom = ImageProm::new(op);
         let mut band_solves = 0usize;
@@ -1153,8 +1239,10 @@ where
             };
         base_indices.dedup();
 
-        let mut initial_anchors: Vec<(Option<usize>, f64)> =
-            base_indices.iter().map(|&idx| (Some(idx), b_freqs[idx])).collect();
+        let mut initial_anchors: Vec<(Option<usize>, f64)> = base_indices
+            .iter()
+            .map(|&idx| (Some(idx), b_freqs[idx]))
+            .collect();
         for &sf in seed_freqs_hz {
             if n_bands > 1 && (sf < b_freqs[0] - 1e-9 || sf > b_freqs[nb_pts - 1] + 1e-9) {
                 continue;
@@ -1172,7 +1260,10 @@ where
                 if !initial_anchors.iter().any(|&(oi, _)| oi == Some(best_k)) {
                     initial_anchors.push((Some(best_k), b_freqs[best_k]));
                 }
-            } else if !initial_anchors.iter().any(|&(_, f)| (f - sf).abs() <= 1e-9 * sf.max(1.0)) {
+            } else if !initial_anchors
+                .iter()
+                .any(|&(_, f)| (f - sf).abs() <= 1e-9 * sf.max(1.0))
+            {
                 initial_anchors.push((None, sf));
             }
         }
@@ -1224,7 +1315,10 @@ where
             }
             rom_sweep_seconds += t_sweep.elapsed().as_secs_f64();
 
-            if worst_res <= prom_tol || band_solves >= max_solves_band || hdm_solves >= total_max_solves {
+            if worst_res <= prom_tol
+                || band_solves >= max_solves_band
+                || hdm_solves >= total_max_solves
+            {
                 band_worst_res = worst_res;
                 band_res = cur_res;
                 break;
@@ -1268,7 +1362,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linalg::equilibrate::{ruiz_symmetric_terms, scale_symmetric, scale_vec, RuizTerm, DEFAULT_RUIZ_PASSES};
+    use crate::linalg::equilibrate::{
+        ruiz_symmetric_terms, scale_symmetric, scale_vec, RuizTerm, DEFAULT_RUIZ_PASSES,
+    };
 
     struct SyntheticQuadOp {
         n: usize,
@@ -1337,30 +1433,69 @@ mod tests {
         let k = coo_k.to_csr();
         let cc = coo_c.to_csr();
         let m = coo_m.to_csr();
-        let b0: Vec<f64> = (0..n).map(|i| if i == 0 { 1.0 } else if i == 1 { -0.3 } else { 0.0 }).collect();
+        let b0: Vec<f64> = (0..n)
+            .map(|i| {
+                if i == 0 {
+                    1.0
+                } else if i == 1 {
+                    -0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect();
         let b1_c: Vec<C> = (0..n)
-            .map(|i| if i == n - 1 { c(1.0, 0.25) } else if i == n - 2 { c(-0.2, 0.1) } else { c(0.0, 0.0) })
+            .map(|i| {
+                if i == n - 1 {
+                    c(1.0, 0.25)
+                } else if i == n - 2 {
+                    c(-0.2, 0.1)
+                } else {
+                    c(0.0, 0.0)
+                }
+            })
             .collect();
 
         let f_mid = 1.0e9;
         let w_mid = 2.0 * std::f64::consts::PI * f_mid;
         let d_ruiz = ruiz_symmetric_terms(
             n,
-            &[RuizTerm::Complex(&k, 1.0), RuizTerm::Complex(&cc, w_mid), RuizTerm::Complex(&m, w_mid * w_mid)],
+            &[
+                RuizTerm::Complex(&k, 1.0),
+                RuizTerm::Complex(&cc, w_mid),
+                RuizTerm::Complex(&m, w_mid * w_mid),
+            ],
             DEFAULT_RUIZ_PASSES,
         );
-        let terms_hat = vec![scale_symmetric(&k, &d_ruiz), scale_symmetric(&cc, &d_ruiz), scale_symmetric(&m, &d_ruiz)];
-        let b0_hat: Vec<C> = scale_vec(&b0, &d_ruiz).into_iter().map(|v| c(v, 0.0)).collect();
+        let terms_hat = vec![
+            scale_symmetric(&k, &d_ruiz),
+            scale_symmetric(&cc, &d_ruiz),
+            scale_symmetric(&m, &d_ruiz),
+        ];
+        let b0_hat: Vec<C> = scale_vec(&b0, &d_ruiz)
+            .into_iter()
+            .map(|v| c(v, 0.0))
+            .collect();
         let b1_hat: Vec<C> = b1_c.iter().zip(&d_ruiz).map(|(&bi, &di)| bi * di).collect();
 
-        let op = SyntheticQuadOp { n, p, d_ruiz: d_ruiz.clone(), terms_hat, b_hat: vec![b0_hat, b1_hat] };
-        let freqs: Vec<f64> = (0..25).map(|i| 0.8e9 + (0.4e9) * (i as f64) / 24.0).collect();
+        let op = SyntheticQuadOp {
+            n,
+            p,
+            d_ruiz: d_ruiz.clone(),
+            terms_hat,
+            b_hat: vec![b0_hat, b1_hat],
+        };
+        let freqs: Vec<f64> = (0..25)
+            .map(|i| 0.8e9 + (0.4e9) * (i as f64) / 24.0)
+            .collect();
 
         // Check 1-anchor (large residual) QR residual accuracy vs full-space exact residual without cancellation floor.
         {
             let mut op1_solver = SparseDrivenSolver::new("lblt", 0.0);
             let mut prom1 = ImageProm::new(&op);
-            prom1.add_hermite_anchor(2.0 * std::f64::consts::PI * freqs[0], &mut op1_solver).unwrap();
+            prom1
+                .add_hermite_anchor(2.0 * std::f64::consts::PI * freqs[0], &mut op1_solver)
+                .unwrap();
             let w_test = 2.0 * std::f64::consts::PI * freqs[freqs.len() - 1];
             let (xr_test, qr_res) = prom1.solve_reduced_and_residual(w_test).unwrap();
             let a_hat = op.assemble_matrix_at(w_test);
@@ -1369,8 +1504,12 @@ mod tests {
             for q in 0..p {
                 let g0 = op.port_gamma(q, w_test).0;
                 let rhs_q: Vec<C> = op.port_b_hat(q).into_iter().map(|b| b * g0).collect();
-                let x_hat_q: Vec<C> =
-                    prom1.reconstruct_unscaled(&xr_test[q]).iter().zip(&op.d_ruiz).map(|(&xi, &di)| xi / di).collect();
+                let x_hat_q: Vec<C> = prom1
+                    .reconstruct_unscaled(&xr_test[q])
+                    .iter()
+                    .zip(&op.d_ruiz)
+                    .map(|(&xi, &di)| xi / di)
+                    .collect();
                 let ax = a_hat.matvec(&x_hat_q);
                 for i in 0..n {
                     num2 += (ax[i] - rhs_q[i]).norm_sqr();
@@ -1422,26 +1561,46 @@ mod tests {
                     );
                 }
                 for (k_loc, xr_k) in xr_band.iter().enumerate() {
-                    prom_x_by_freq[band.start + k_loc] =
-                        xr_k.iter().map(|xrq| prom.reconstruct_unscaled(xrq)).collect();
+                    prom_x_by_freq[band.start + k_loc] = xr_k
+                        .iter()
+                        .map(|xrq| prom.reconstruct_unscaled(xrq))
+                        .collect();
                 }
                 Ok(())
             },
         )
         .unwrap();
-        assert!(summary.max_residual < 1e-13, "max_residual = {:.3e}", summary.max_residual);
-        assert!(summary.hdm_solves <= 10, "converged in {} anchors", summary.hdm_solves);
+        assert!(
+            summary.max_residual < 1e-13,
+            "max_residual = {:.3e}",
+            summary.max_residual
+        );
+        assert!(
+            summary.hdm_solves <= 10,
+            "converged in {} anchors",
+            summary.hdm_solves
+        );
 
         // Compare against exact full HDM solve at every sweep point.
         for (k_idx, &f) in freqs.iter().enumerate() {
             let w = 2.0 * std::f64::consts::PI * f;
             let a_hat = op.assemble_matrix_at(w);
             let hdm_solver = DirectSolver::new(&a_hat, false).unwrap();
-            let rhs: Vec<Vec<C>> =
-                (0..p).map(|q| op.port_b_hat(q).into_iter().map(|b| b * op.port_gamma(q, w).0).collect()).collect();
+            let rhs: Vec<Vec<C>> = (0..p)
+                .map(|q| {
+                    op.port_b_hat(q)
+                        .into_iter()
+                        .map(|b| b * op.port_gamma(q, w).0)
+                        .collect()
+                })
+                .collect();
             let x_hat_cols = hdm_solver.solve_many(&rhs);
             for q in 0..p {
-                let x_hdm: Vec<C> = x_hat_cols[q].iter().zip(&d_ruiz).map(|(&xi, &di)| xi * di).collect();
+                let x_hdm: Vec<C> = x_hat_cols[q]
+                    .iter()
+                    .zip(&d_ruiz)
+                    .map(|(&xi, &di)| xi * di)
+                    .collect();
                 let x_prom = &prom_x_by_freq[k_idx][q];
                 let mut err2 = 0.0;
                 let mut ref2 = 0.0;
@@ -1463,7 +1622,10 @@ mod tests {
         ];
         let z0 = [50.0, 75.0];
         let (s_arr, z_arr, y_arr) = y_to_z_and_s(&y, &z0);
-        let s_c: Vec<Vec<C>> = s_arr.iter().map(|r| r.iter().map(|&[re, im]| c(re, im)).collect()).collect();
+        let s_c: Vec<Vec<C>> = s_arr
+            .iter()
+            .map(|r| r.iter().map(|&[re, im]| c(re, im)).collect())
+            .collect();
         let (s2, z2, y2) = s_to_z_and_y(&s_c, &z0);
 
         for i in 0..2 {
@@ -1486,7 +1648,10 @@ mod tests {
     #[test]
     fn checked_port_conversions_and_passivity_report_ill_conditioning() {
         // S = [[1, 0], [0, -1]] makes (I - S) and (I + S) rank-deficient -> triggers explicit warnings.
-        let s_open = vec![vec![c(1.0, 0.0), c(0.0, 0.0)], vec![c(0.0, 0.0), c(-1.0, 0.0)]];
+        let s_open = vec![
+            vec![c(1.0, 0.0), c(0.0, 0.0)],
+            vec![c(0.0, 0.0), c(-1.0, 0.0)],
+        ];
         let (_s, _z, _y, rep) = s_to_z_and_y_checked(&s_open, &[50.0, 50.0]);
         assert!(
             rep.used_regularization || rep.singular_fallback || !rep.warning_messages.is_empty(),
@@ -1494,10 +1659,19 @@ mod tests {
         );
 
         // Non-passive and non-reciprocal 2x2 S-matrix triggers bounds clearly.
-        let s_active = vec![vec![c(0.2, 0.0), c(1.2, 0.0)], vec![c(0.4, 0.0), c(0.2, 0.0)]];
+        let s_active = vec![
+            vec![c(0.2, 0.0), c(1.2, 0.0)],
+            vec![c(0.4, 0.0), c(0.2, 0.0)],
+        ];
         let (sigma_max, recip_err) = s_matrix_passivity_and_reciprocity(&s_active);
-        assert!(sigma_max > 1.0, "expected non-passive sigma_max > 1, got {sigma_max}");
-        assert!(recip_err > 0.1, "expected non-reciprocal error > 0.1, got {recip_err}");
+        assert!(
+            sigma_max > 1.0,
+            "expected non-passive sigma_max > 1, got {sigma_max}"
+        );
+        assert!(
+            recip_err > 0.1,
+            "expected non-reciprocal error > 0.1, got {recip_err}"
+        );
     }
 
     #[test]
@@ -1505,7 +1679,13 @@ mod tests {
         let a = CCsr::from_triplets(
             3,
             3,
-            &[(0, 0, c(4.0, 0.5)), (1, 1, c(5.0, -0.2)), (2, 2, c(6.0, 0.1)), (0, 1, c(-1.0, 0.0)), (1, 0, c(-1.0, 0.0))],
+            &[
+                (0, 0, c(4.0, 0.5)),
+                (1, 1, c(5.0, -0.2)),
+                (2, 2, c(6.0, 0.1)),
+                (0, 1, c(-1.0, 0.0)),
+                (1, 0, c(-1.0, 0.0)),
+            ],
         )
         .unwrap();
         let mut solver = SparseDrivenSolver::new("auto", 0.0);
@@ -1513,6 +1693,10 @@ mod tests {
         let rhs = vec![vec![c(1.0, 0.0), c(0.0, 1.0), c(2.0, -1.0)]];
         let (xs, chk) = solver.solve_many_checked(&a, &rhs).unwrap();
         assert_eq!(xs.len(), 1);
-        assert!(chk.algebraic_residual < 1e-13, "sparse driven residual = {:e}", chk.algebraic_residual);
+        assert!(
+            chk.algebraic_residual < 1e-13,
+            "sparse driven residual = {:e}",
+            chk.algebraic_residual
+        );
     }
 }

@@ -18,7 +18,14 @@ fn cross(u: [f64; 2], v: [f64; 2]) -> f64 {
 /// `w[s]` and `curl[s]` for the local functions (3 Whitney signed to the global edge
 /// direction, then for order 2 the gradients of the three edge bubbles and two interior
 /// functions).
-pub fn edge_basis(l: &[f64], g: &[[f64; 2]; 3], sign: &[f64; 3], order: usize, w: &mut [[f64; 2]], curl: &mut [f64]) {
+pub fn edge_basis(
+    l: &[f64],
+    g: &[[f64; 2]; 3],
+    sign: &[f64; 3],
+    order: usize,
+    w: &mut [[f64; 2]],
+    curl: &mut [f64],
+) {
     for (s, &(a, b)) in PAIRS.iter().enumerate() {
         for k in 0..2 {
             w[s][k] = (l[a] * g[b][k] - l[b] * g[a][k]) * sign[s];
@@ -32,7 +39,12 @@ pub fn edge_basis(l: &[f64], g: &[[f64; 2]; 3], sign: &[f64; 3], order: usize, w
             }
             curl[3 + s] = 0.0;
         }
-        let wab = |a: usize, b: usize| [l[a] * g[b][0] - l[b] * g[a][0], l[a] * g[b][1] - l[b] * g[a][1]];
+        let wab = |a: usize, b: usize| {
+            [
+                l[a] * g[b][0] - l[b] * g[a][0],
+                l[a] * g[b][1] - l[b] * g[a][1],
+            ]
+        };
         let cab = |a: usize, b: usize| 2.0 * cross(g[a], g[b]);
         let w01 = wab(0, 1);
         let w12 = wab(1, 2);
@@ -75,6 +87,9 @@ pub fn cell_data(mesh: &SimplexMesh, order: usize) -> CellData {
 
 pub fn tri_g(geo: &Geometry, c: usize) -> [[f64; 2]; 3] {
     let b = c * 6;
-    [[geo.g[b], geo.g[b + 1]], [geo.g[b + 2], geo.g[b + 3]], [geo.g[b + 4], geo.g[b + 5]]]
+    [
+        [geo.g[b], geo.g[b + 1]],
+        [geo.g[b + 2], geo.g[b + 3]],
+        [geo.g[b + 4], geo.g[b + 5]],
+    ]
 }
-

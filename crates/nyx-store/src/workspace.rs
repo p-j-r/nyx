@@ -7,10 +7,10 @@
 //! housekeeping removes are the heavy artifacts of old failed runs, and of unstarred runs beyond the newest N when the person chose to
 //! keep only N (the default is to keep everything, as in the Settings screen).
 
+use crate::flow::WorkflowDir;
 use crate::model::*;
 use crate::runs::RunStatus;
 use crate::util::*;
-use crate::flow::WorkflowDir;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -126,7 +126,10 @@ pub struct Workspace {
 
 /// `Documents\nyx` of the user (the current folder when there is no home).
 pub fn default_root() -> PathBuf {
-    std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map(|h| PathBuf::from(h).join("Documents").join("nyx")).unwrap_or_else(|_| PathBuf::from("nyx"))
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(|h| PathBuf::from(h).join("Documents").join("nyx"))
+        .unwrap_or_else(|_| PathBuf::from("nyx"))
 }
 
 /// Where [`resolve_workspace_root_with`] found the active workspace path.
@@ -352,7 +355,10 @@ fn is_absolute_for_env(p: &Path, is_windows: bool) -> bool {
         }
         let s = p.to_string_lossy();
         let b = s.as_bytes();
-        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/'))
             || s.starts_with(r"\\")
     } else {
         p.to_string_lossy().starts_with('/')
@@ -368,9 +374,12 @@ pub fn user_config_path_with(env: &WorkspaceConfigEnv) -> Option<PathBuf> {
             .or_else(|| env.home.as_ref().map(|h| h.join("AppData").join("Roaming")))
             .map(|d| d.join("nyx").join("config.json"))
     } else if env.is_macos {
-        env.home
-            .as_ref()
-            .map(|h| h.join("Library").join("Application Support").join("nyx").join("config.json"))
+        env.home.as_ref().map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("nyx")
+                .join("config.json")
+        })
     } else {
         let base = env
             .xdg_config_home
@@ -389,23 +398,35 @@ pub fn user_config_path() -> Option<PathBuf> {
 
 /// Validates that `dir` is safe as a nyx workspace folder (absolute, non-root, non-poison, not a symlink/reparse point,
 /// owned by the current user on Unix, and not an installed nyx binary tree).
-pub fn validate_workspace_dir_with(dir: &Path, env: &WorkspaceConfigEnv) -> Result<PathBuf, String> {
+pub fn validate_workspace_dir_with(
+    dir: &Path,
+    env: &WorkspaceConfigEnv,
+) -> Result<PathBuf, String> {
     let raw = dir.to_string_lossy();
     if dir.as_os_str().is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("workspace path is empty or contains invalid control characters".into());
     }
     if !dir.is_absolute() {
-        return Err(format!("workspace path must be absolute: {}", dir.display()));
+        return Err(format!(
+            "workspace path must be absolute: {}",
+            dir.display()
+        ));
     }
     let norm = normalize_lexical(dir);
     let key = path_key(env.is_windows, &norm);
     if norm.parent().is_none() {
-        return Err(format!("refusing filesystem root as workspace: {}", norm.display()));
+        return Err(format!(
+            "refusing filesystem root as workspace: {}",
+            norm.display()
+        ));
     }
     if env.is_windows {
         let b = key.as_bytes();
         if b.len() <= 3 && b.get(1) == Some(&b':') {
-            return Err(format!("refusing drive root as workspace: {}", norm.display()));
+            return Err(format!(
+                "refusing drive root as workspace: {}",
+                norm.display()
+            ));
         }
     }
 
@@ -423,21 +444,33 @@ pub fn validate_workspace_dir_with(dir: &Path, env: &WorkspaceConfigEnv) -> Resu
     match std::fs::symlink_metadata(&norm) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
-                return Err(format!("refusing symbolic link or reparse point as workspace: {}", norm.display()));
+                return Err(format!(
+                    "refusing symbolic link or reparse point as workspace: {}",
+                    norm.display()
+                ));
             }
             if !meta.is_dir() {
-                return Err(format!("workspace path exists and is not a folder: {}", norm.display()));
+                return Err(format!(
+                    "workspace path exists and is not a folder: {}",
+                    norm.display()
+                ));
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};
                 let mode = meta.permissions().mode();
                 if (mode & 0o002) != 0 {
-                    return Err(format!("refusing world-writable folder as workspace: {}", norm.display()));
+                    return Err(format!(
+                        "refusing world-writable folder as workspace: {}",
+                        norm.display()
+                    ));
                 }
                 let euid = current_euid();
                 if meta.uid() != euid {
-                    return Err(format!("refusing folder owned by another user as workspace: {}", norm.display()));
+                    return Err(format!(
+                        "refusing folder owned by another user as workspace: {}",
+                        norm.display()
+                    ));
                 }
             }
         }
@@ -529,7 +562,11 @@ pub fn read_configured_workspace_with(env: &WorkspaceConfigEnv) -> Option<PathBu
     if cfg.format != USER_CONFIG_FORMAT {
         return None;
     }
-    let raw_dir = cfg.workspace_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let raw_dir = cfg
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
     validate_workspace_dir_with(Path::new(raw_dir), env).ok()
 }
 
@@ -627,18 +664,32 @@ impl Workspace {
     /// Opens (and creates) the workspace folder; a missing or unreadable `workspace.json` gives the default settings.
     pub fn open(root: &Path) -> Result<Workspace, String> {
         create_private_dir_all(root).map_err(|e| io_err(root, e))?;
-        let settings = std::fs::read_to_string(root.join("workspace.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Ok(Workspace { root: root.to_path_buf(), settings })
+        let settings = std::fs::read_to_string(root.join("workspace.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        Ok(Workspace {
+            root: root.to_path_buf(),
+            settings,
+        })
     }
 
     pub fn save_settings(&self) -> Result<(), String> {
         let p = self.root.join("workspace.json");
-        write_atomic(&p, serde_json::to_string_pretty(&self.settings).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| io_err(&p, e))
+        write_atomic(
+            &p,
+            serde_json::to_string_pretty(&self.settings)
+                .map_err(|e| e.to_string())?
+                .as_bytes(),
+        )
+        .map_err(|e| io_err(&p, e))
     }
 
     /// Every workflow folder with a readable manifest, newest id first. Only `workflow.json` is read.
     pub fn list(&self) -> Vec<Entry> {
-        let Ok(rd) = std::fs::read_dir(&self.root) else { return vec![] };
+        let Ok(rd) = std::fs::read_dir(&self.root) else {
+            return vec![];
+        };
         let mut v: Vec<Entry> = rd
             .filter_map(|e| e.ok())
             .filter(|e| e.path().join("workflow.json").is_file())
@@ -669,7 +720,9 @@ impl Workspace {
         for (i, e) in entries.iter().enumerate() {
             if running.contains(&e.wf.id) {
                 sec.running.push(i);
-            } else if e.wf.pinned || (e.wf.status == Status::Active && now - e.wf.touched_secs() <= window) {
+            } else if e.wf.pinned
+                || (e.wf.status == Status::Active && now - e.wf.touched_secs() <= window)
+            {
                 cand.push(i);
             } else {
                 sec.earlier.push(i);
@@ -677,16 +730,30 @@ impl Workspace {
         }
         // pinned first, then by recency, then wf.id descending for deterministic order on equal timestamps
         cand.sort_by(|&a, &b| {
-            (!entries[a].wf.pinned, std::cmp::Reverse(entries[a].wf.touched_secs()), std::cmp::Reverse(entries[a].wf.id.as_str()))
-                .cmp(&(!entries[b].wf.pinned, std::cmp::Reverse(entries[b].wf.touched_secs()), std::cmp::Reverse(entries[b].wf.id.as_str())))
+            (
+                !entries[a].wf.pinned,
+                std::cmp::Reverse(entries[a].wf.touched_secs()),
+                std::cmp::Reverse(entries[a].wf.id.as_str()),
+            )
+                .cmp(&(
+                    !entries[b].wf.pinned,
+                    std::cmp::Reverse(entries[b].wf.touched_secs()),
+                    std::cmp::Reverse(entries[b].wf.id.as_str()),
+                ))
         });
         let room = s.dashboard_cap.saturating_sub(sec.running.len());
         let (keep, fall) = cand.split_at(room.min(cand.len()));
         sec.recent = keep.to_vec();
         sec.earlier.extend_from_slice(fall);
         sec.earlier.sort_by(|&a, &b| {
-            (std::cmp::Reverse(entries[a].wf.touched_secs()), std::cmp::Reverse(entries[a].wf.id.as_str()))
-                .cmp(&(std::cmp::Reverse(entries[b].wf.touched_secs()), std::cmp::Reverse(entries[b].wf.id.as_str())))
+            (
+                std::cmp::Reverse(entries[a].wf.touched_secs()),
+                std::cmp::Reverse(entries[a].wf.id.as_str()),
+            )
+                .cmp(&(
+                    std::cmp::Reverse(entries[b].wf.touched_secs()),
+                    std::cmp::Reverse(entries[b].wf.id.as_str()),
+                ))
         });
         sec
     }
@@ -698,18 +765,31 @@ impl Workspace {
         let ids: Vec<String> = w.wf.experiments.iter().map(|e| e.id.clone()).collect();
         for eid in ids {
             let (rs, _) = w.runs(&eid);
-            let ok_unstarred: Vec<&crate::runs::RunRecord> = rs.iter().filter(|r| r.status == RunStatus::Ok && !r.star).collect();
+            let ok_unstarred: Vec<&crate::runs::RunRecord> = rs
+                .iter()
+                .filter(|r| r.status == RunStatus::Ok && !r.star)
+                .collect();
             let mut doomed: Vec<&str> = vec![];
             if let Some(n) = self.settings.keep_heavy {
                 let cut = ok_unstarred.len().saturating_sub(n);
                 doomed.extend(ok_unstarred[..cut].iter().map(|r| r.id.as_str()));
             }
             if let Some(days) = self.settings.failed_heavy_days {
-                doomed.extend(rs.iter().filter(|r| r.status != RunStatus::Ok && !r.star && parse_iso(&r.t).is_some_and(|t| now - t > days as i64 * 86_400)).map(|r| r.id.as_str()));
+                doomed.extend(
+                    rs.iter()
+                        .filter(|r| {
+                            r.status != RunStatus::Ok
+                                && !r.star
+                                && parse_iso(&r.t).is_some_and(|t| now - t > days as i64 * 86_400)
+                        })
+                        .map(|r| r.id.as_str()),
+                );
             }
             for rid in doomed {
                 let dir = w.run_dir(&eid, rid);
-                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
                 for f in rd.filter_map(|f| f.ok()) {
                     let p = f.path();
                     if p.file_name().is_some_and(|n| n == "log.txt") || !p.is_file() {
@@ -733,18 +813,39 @@ mod tests {
     fn entry(title: &str, age_days: i64, now: i64) -> Entry {
         let mut wf = Workflow::new(title, "gui");
         wf.touched = iso(now - age_days * 86_400);
-        Entry { dir: PathBuf::from(title), wf }
+        Entry {
+            dir: PathBuf::from(title),
+            wf,
+        }
     }
 
     #[test]
     fn dashboard_rules_hide_after_three_days_cap_pin_and_never_delete() {
         let now = 1_800_000_000;
-        let ws = Workspace { root: PathBuf::new(), settings: Settings { dashboard_cap: 3, ..Default::default() } };
-        let mut es = vec![entry("fresh", 0, now), entry("two days", 2, now), entry("old", 10, now), entry("done", 0, now), entry("pinned old", 40, now), entry("third", 1, now), entry("running old", 30, now)];
+        let ws = Workspace {
+            root: PathBuf::new(),
+            settings: Settings {
+                dashboard_cap: 3,
+                ..Default::default()
+            },
+        };
+        let mut es = vec![
+            entry("fresh", 0, now),
+            entry("two days", 2, now),
+            entry("old", 10, now),
+            entry("done", 0, now),
+            entry("pinned old", 40, now),
+            entry("third", 1, now),
+            entry("running old", 30, now),
+        ];
         es[3].wf.status = Status::Done;
         es[4].wf.pinned = true;
         let s = ws.sections(&es, &[es[6].wf.id.clone()], now);
-        let names = |v: &[usize]| v.iter().map(|&i| es[i].wf.title.as_str()).collect::<Vec<_>>();
+        let names = |v: &[usize]| {
+            v.iter()
+                .map(|&i| es[i].wf.title.as_str())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names(&s.running), ["running old"]);
         // cap 3 with one running leaves room for 2: the pinned one first, then the freshest
         assert_eq!(names(&s.recent), ["pinned old", "fresh"]);
@@ -752,10 +853,19 @@ mod tests {
         let mut earlier = names(&s.earlier);
         earlier.sort();
         assert_eq!(earlier, ["done", "old", "third", "two days"]);
-        assert_eq!(s.running.len() + s.recent.len() + s.earlier.len(), es.len(), "nothing is dropped");
+        assert_eq!(
+            s.running.len() + s.recent.len() + s.earlier.len(),
+            es.len(),
+            "nothing is dropped"
+        );
         // edge: exactly three days is still recent, a second more is not
         let e3 = entry("edge", 3, now);
-        assert_eq!(ws.sections(std::slice::from_ref(&e3), &[], now).recent.len(), 1);
+        assert_eq!(
+            ws.sections(std::slice::from_ref(&e3), &[], now)
+                .recent
+                .len(),
+            1
+        );
         assert_eq!(ws.sections(&[e3], &[], now + 1).earlier.len(), 1);
     }
 
@@ -792,7 +902,11 @@ mod tests {
         assert_eq!(reopened.settings.last_update_check_secs, None);
         assert_eq!(reopened.settings.theme, "dark");
         std::fs::write(root.join("workspace.json"), "{ broken").unwrap();
-        assert_eq!(Workspace::open(&root).unwrap().settings, Settings::default(), "a damaged settings file does not stop nyx");
+        assert_eq!(
+            Workspace::open(&root).unwrap().settings,
+            Settings::default(),
+            "a damaged settings file does not stop nyx"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -804,13 +918,30 @@ mod tests {
         let mut d = WorkflowDir::create(&root, "hk", "gui", &spec_json(5e-7, 4)).unwrap();
         let spec = d.read_spec("e1").unwrap();
         for i in 0..3 {
-            let r = d.record_run("e1", RunRecord { sec: 0.1, ..Default::default() }, &spec).unwrap();
+            let r = d
+                .record_run(
+                    "e1",
+                    RunRecord {
+                        sec: 0.1,
+                        ..Default::default()
+                    },
+                    &spec,
+                )
+                .unwrap();
             let dir = d.run_dir("e1", &r.id);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("results.h5"), vec![0u8; 100]).unwrap();
             std::fs::write(dir.join("log.txt"), "log").unwrap();
             if i == 0 {
-                d.patch_run("e1", &r.id, crate::runs::RunPatch { star: Some(true), ..Default::default() }).unwrap();
+                d.patch_run(
+                    "e1",
+                    &r.id,
+                    crate::runs::RunPatch {
+                        star: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
             }
         }
         let freed = ws.housekeeping(&mut d, now_secs()).unwrap();
@@ -828,7 +959,13 @@ mod tests {
     #[test]
     fn equal_timestamp_sections_sort_deterministically_by_id() {
         let now = 1_800_000_000;
-        let ws = Workspace { root: PathBuf::new(), settings: Settings { dashboard_cap: 10, ..Default::default() } };
+        let ws = Workspace {
+            root: PathBuf::new(),
+            settings: Settings {
+                dashboard_cap: 10,
+                ..Default::default()
+            },
+        };
         let mut a = entry("A", 0, now);
         a.wf.id = "0000001aa".into();
         let mut b = entry("B", 0, now);
@@ -855,8 +992,18 @@ mod tests {
         let personal = base.join("personal");
         let ws_p = Workspace::open(&personal).unwrap();
         ws_p.save_settings().unwrap();
-        assert_eq!(std::fs::metadata(&personal).unwrap().permissions().mode() & 0o7777, 0o700);
-        assert_eq!(std::fs::metadata(personal.join("workspace.json")).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&personal).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(personal.join("workspace.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
 
         let shared_parent = base.join("shared_parent");
         std::fs::create_dir(&shared_parent).unwrap();
@@ -864,8 +1011,18 @@ mod tests {
         let shared = shared_parent.join("ws");
         let ws_s = Workspace::open(&shared).unwrap();
         ws_s.save_settings().unwrap();
-        assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777, 0o2770);
-        assert_eq!(std::fs::metadata(shared.join("workspace.json")).unwrap().permissions().mode() & 0o7777, 0o660);
+        assert_eq!(
+            std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777,
+            0o2770
+        );
+        assert_eq!(
+            std::fs::metadata(shared.join("workspace.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o660
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -938,12 +1095,18 @@ mod tests {
         let root = tmp("cfg_prec");
         let mut env = sandbox_env(&root);
         let default_ws = env.home.as_ref().unwrap().join("Documents").join("nyx");
-        assert_eq!(resolve_workspace_root_with(&env), (default_ws.clone(), WorkspaceSource::Default));
+        assert_eq!(
+            resolve_workspace_root_with(&env),
+            (default_ws.clone(), WorkspaceSource::Default)
+        );
 
         let custom = root.join("projects").join("photonics");
         let cfg_p = write_configured_workspace_with(&env, Some(&custom)).unwrap();
         assert!(cfg_p.is_file());
-        assert_eq!(resolve_workspace_root_with(&env), (custom.clone(), WorkspaceSource::Config));
+        assert_eq!(
+            resolve_workspace_root_with(&env),
+            (custom.clone(), WorkspaceSource::Config)
+        );
 
         // Forward compatibility: extra fields in config.json are tolerated.
         std::fs::write(
@@ -956,25 +1119,40 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        assert_eq!(resolve_workspace_root_with(&env), (custom.clone(), WorkspaceSource::Config));
+        assert_eq!(
+            resolve_workspace_root_with(&env),
+            (custom.clone(), WorkspaceSource::Config)
+        );
 
         // NYX_NO_USER_CONFIG disables config.json.
         env.no_user_config = true;
-        assert_eq!(resolve_workspace_root_with(&env), (default_ws.clone(), WorkspaceSource::Default));
+        assert_eq!(
+            resolve_workspace_root_with(&env),
+            (default_ws.clone(), WorkspaceSource::Default)
+        );
         env.no_user_config = false;
 
         // Empty NYX_WORKSPACE is ignored; non-empty overrides config.json.
         env.nyx_workspace_env = Some(PathBuf::new());
-        assert_eq!(resolve_workspace_root_with(&env), (custom, WorkspaceSource::Config));
+        assert_eq!(
+            resolve_workspace_root_with(&env),
+            (custom, WorkspaceSource::Config)
+        );
         let override_ws = root.join("env_ws");
         env.nyx_workspace_env = Some(override_ws.clone());
-        assert_eq!(resolve_workspace_root_with(&env), (override_ws, WorkspaceSource::Env));
+        assert_eq!(
+            resolve_workspace_root_with(&env),
+            (override_ws, WorkspaceSource::Env)
+        );
         env.nyx_workspace_env = None;
 
         // Clearing config reverts to Default.
         write_configured_workspace_with(&env, None).unwrap();
         assert!(!cfg_p.exists());
-        assert_eq!(resolve_workspace_root_with(&env), (default_ws, WorkspaceSource::Default));
+        assert_eq!(
+            resolve_workspace_root_with(&env),
+            (default_ws, WorkspaceSource::Default)
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1024,7 +1202,11 @@ mod tests {
                 .arg(&target)
                 .output()
                 .unwrap();
-            assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+            assert!(
+                st.status.success(),
+                "mklink failed: {}",
+                String::from_utf8_lossy(&st.stdout)
+            );
         }
         assert!(validate_workspace_dir_with(&link, &env).is_err());
 
@@ -1035,12 +1217,17 @@ mod tests {
             serde_json::json!({ "format": 1, "workspace_dir": link.to_string_lossy() }).to_string(),
         )
         .unwrap();
-        assert_eq!(read_configured_workspace_with(&env), None, "tampered config must fail closed");
+        assert_eq!(
+            read_configured_workspace_with(&env),
+            None,
+            "tampered config must fail closed"
+        );
 
         // Wrong format version must also fail closed.
         std::fs::write(
             &cfg_p,
-            serde_json::json!({ "format": 99, "workspace_dir": target.to_string_lossy() }).to_string(),
+            serde_json::json!({ "format": 99, "workspace_dir": target.to_string_lossy() })
+                .to_string(),
         )
         .unwrap();
         assert_eq!(read_configured_workspace_with(&env), None);

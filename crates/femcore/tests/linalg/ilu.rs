@@ -12,7 +12,7 @@ use femcore::linalg::ksp::{Cg, CgKind, CgOptions, Gmres, GmresOptions, Tolerance
 use femcore::linalg::linop::{Identity, Preconditioner};
 use femcore::linalg::pc::Jacobi;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Csr, Scalar};
+use femcore::linalg::{Csr, Scalar, C64};
 
 fn convdiff(nx: usize, bx: f64, by: f64) -> Csr<f64> {
     // 5-point convection–diffusion on an nx × nx grid, h = 1/(nx+1), centred convection
@@ -49,9 +49,15 @@ fn cg_its<M: Preconditioner<f64>>(a: &Csr<f64>, m: &M) -> usize {
     let n = a.nrows();
     let b = random_vector::<f64>(n, 4);
     let mut x = vec![0.0; n];
-    let info =
-        Cg::new(CgOptions { tol: Tolerances { rtol: 1e-8, max_it: 5000, ..Default::default() }, ..Default::default() })
-            .solve(a, m, &b, &mut x);
+    let info = Cg::new(CgOptions {
+        tol: Tolerances {
+            rtol: 1e-8,
+            max_it: 5000,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .solve(a, m, &b, &mut x);
     assert!(info.reason.is_converged(), "{:?}", info.reason);
     info.iterations
 }
@@ -61,7 +67,11 @@ fn gmres_its<M: Preconditioner<f64>>(a: &Csr<f64>, m: &M) -> usize {
     let b = random_vector::<f64>(n, 5);
     let mut x = vec![0.0; n];
     let info = Gmres::new(GmresOptions {
-        tol: Tolerances { rtol: 1e-8, max_it: 3000, ..Default::default() },
+        tol: Tolerances {
+            rtol: 1e-8,
+            max_it: 3000,
+            ..Default::default()
+        },
         restart: 50,
         ..Default::default()
     })
@@ -91,10 +101,19 @@ fn ilu_with_enough_levels_is_exact_on_a_2d_grid() {
     let mut z = vec![0.0; n];
     f.solve(&b, &mut z);
     let r = apply_a(&a, &z);
-    let err = r.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&b);
+    let err = r
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| (p - q).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        / norm(&b);
     assert!(err < 1e-12, "{err}");
     // fill grows with k
-    let nz: Vec<usize> = [0, 1, 2, 3].iter().map(|&k| Ilu::ilu_k(&a, k).nnz()).collect();
+    let nz: Vec<usize> = [0, 1, 2, 3]
+        .iter()
+        .map(|&k| Ilu::ilu_k(&a, k).nnz())
+        .collect();
     assert!(nz.windows(2).all(|w| w[0] < w[1]), "{nz:?}");
     assert_eq!(nz[0], a.nnz());
 }
@@ -107,7 +126,10 @@ fn ic_iteration_counts_improve_with_fill() {
     let ic1 = cg_its(&a, &Ic::ic_k(&a, 1, true));
     let ic3 = cg_its(&a, &Ic::ic_k(&a, 3, true));
     eprintln!("CG its: Jacobi {jac}, IC(0) {ic0}, IC(1) {ic1}, IC(3) {ic3}");
-    assert!(ic0 < jac && ic1 <= ic0 && ic3 < ic1, "{jac} {ic0} {ic1} {ic3}");
+    assert!(
+        ic0 < jac && ic1 <= ic0 && ic3 < ic1,
+        "{jac} {ic0} {ic1} {ic3}"
+    );
     assert_eq!(Ic::ic_k(&a, 0, true).shift, 0.0);
     let _ = Identity;
 }
@@ -138,7 +160,13 @@ fn ilut_with_zero_droptol_and_big_fill_is_exact() {
     let mut z = vec![0.0; n];
     f.solve(&b, &mut z);
     let r = apply_a(&a, &z);
-    let err = r.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&b);
+    let err = r
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| (p - q).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        / norm(&b);
     assert!(err < 1e-11, "{err}");
 }
 
@@ -153,25 +181,48 @@ fn complex_symmetric_ic_drives_cocg_and_hermitian_ic_drives_cg() {
     let ic = Ic::ic_k(&sym, 1, false);
     let info = Cg::new(CgOptions {
         kind: CgKind::Symmetric,
-        tol: Tolerances { rtol: 1e-8, max_it: 500, ..Default::default() },
+        tol: Tolerances {
+            rtol: 1e-8,
+            max_it: 500,
+            ..Default::default()
+        },
         ..Default::default()
     })
     .solve(&sym, &ic, &b, &mut x);
-    assert!(info.reason.is_converged(), "{:?} after {}", info.reason, info.iterations);
+    assert!(
+        info.reason.is_converged(),
+        "{:?} after {}",
+        info.reason,
+        info.iterations
+    );
     let r = apply_a(&sym, &x);
-    let err = r.iter().zip(&b).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() / norm(&b);
+    let err = r
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| (*p - *q).norm_sqr())
+        .sum::<f64>()
+        .sqrt()
+        / norm(&b);
     assert!(err < 1e-5, "{err}");
     let plain = {
         let mut x2 = vec![C64::ZERO; n];
         Cg::new(CgOptions {
             kind: CgKind::Symmetric,
-            tol: Tolerances { rtol: 1e-8, max_it: 500, ..Default::default() },
+            tol: Tolerances {
+                rtol: 1e-8,
+                max_it: 500,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .solve(&sym, &Identity, &b, &mut x2)
         .iterations
     };
-    assert!(info.iterations * 2 < plain, "{} vs {plain}", info.iterations);
+    assert!(
+        info.iterations * 2 < plain,
+        "{} vs {plain}",
+        info.iterations
+    );
     // Hermitian: gauge-transformed Laplacian
     let herm_pairs = [(0usize, 1usize)];
     let _ = herm_pairs;
@@ -195,9 +246,15 @@ fn complex_symmetric_ic_drives_cocg_and_hermitian_ic_drives_cg() {
     assert!(h.is_hermitian(1e-14));
     let ich = Ic::ic_k(&h, 0, true);
     let mut xh = vec![C64::ZERO; n];
-    let info =
-        Cg::new(CgOptions { tol: Tolerances { rtol: 1e-8, max_it: 500, ..Default::default() }, ..Default::default() })
-            .solve(&h, &ich, &b, &mut xh);
+    let info = Cg::new(CgOptions {
+        tol: Tolerances {
+            rtol: 1e-8,
+            max_it: 500,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .solve(&h, &ich, &b, &mut xh);
     assert!(info.reason.is_converged(), "{:?}", info.reason);
 }
 
@@ -216,7 +273,12 @@ fn ic_falls_back_to_a_diagonal_shift_when_a_pivot_breaks_down() {
     }
     let a = Csr::from_triplets(n, n, &t).unwrap();
     let ic = Ic::ic_k(&a, 0, true);
-    assert!(ic.shift > 0.0 && ic.attempts > 1, "shift {} after {} attempts", ic.shift, ic.attempts);
+    assert!(
+        ic.shift > 0.0 && ic.attempts > 1,
+        "shift {} after {} attempts",
+        ic.shift,
+        ic.attempts
+    );
     // still a usable (finite) preconditioner
     let b = random_vector::<f64>(n, 2);
     let mut z = vec![0.0; n];

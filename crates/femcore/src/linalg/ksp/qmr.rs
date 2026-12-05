@@ -55,18 +55,32 @@ pub struct Qmr<T: Scalar> {
 /// symmetric `A`, `M`.
 enum Left<'a, T: Scalar> {
     Symmetric,
-    General { at: &'a dyn LinearOperator<T>, mt: &'a dyn Preconditioner<T> },
+    General {
+        at: &'a dyn LinearOperator<T>,
+        mt: &'a dyn Preconditioner<T>,
+    },
 }
 
 impl<T: Scalar> Qmr<T> {
     pub fn new(opts: QmrOptions) -> Self {
-        Self { opts, _p: Default::default() }
+        Self {
+            opts,
+            _p: Default::default(),
+        }
     }
 
     /// General systems. `at` must apply `Aᵀ` and `mt` must apply `M⁻ᵀ` (transposes, not adjoints; for a
     /// real matrix they coincide). `mt` has to be the exact transpose of `m`: the left Lanczos sequence
     /// is a Krylov sequence of `(M⁻¹A)ᵀ`, and any other operator breaks the biorthogonality.
-    pub fn solve<A, At, M, Mt>(&mut self, a: &A, at: &At, m: &M, mt: &Mt, b: &[T], x: &mut [T]) -> SolveInfo
+    pub fn solve<A, At, M, Mt>(
+        &mut self,
+        a: &A,
+        at: &At,
+        m: &M,
+        mt: &Mt,
+        b: &[T],
+        x: &mut [T],
+    ) -> SolveInfo
     where
         A: LinearOperator<T> + ?Sized,
         At: LinearOperator<T>,
@@ -173,7 +187,11 @@ impl<T: Scalar> Qmr<T> {
             }
             a.apply(&p, &mut pt);
             info.matvecs += 1;
-            let eps = if symmetric { dotu(&p, &pt) } else { dotu(&q, &pt) };
+            let eps = if symmetric {
+                dotu(&p, &pt)
+            } else {
+                dotu(&q, &pt)
+            };
             if eps == T::ZERO || !eps.is_finite() {
                 info.reason = ConvergedReason::DivergedBreakdown;
                 break;
@@ -201,7 +219,8 @@ impl<T: Scalar> Qmr<T> {
             };
             let theta = rho_next / (gamma_prev * beta.modulus());
             let gamma = 1.0 / (1.0 + theta * theta).sqrt();
-            let eta = -eta_prev * T::from_f64(rho * gamma * gamma) / (beta * T::from_f64(gamma_prev * gamma_prev));
+            let eta = -eta_prev * T::from_f64(rho * gamma * gamma)
+                / (beta * T::from_f64(gamma_prev * gamma_prev));
             if i == 1 {
                 for k in 0..n {
                     d[k] = eta * p[k];

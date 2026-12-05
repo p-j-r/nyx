@@ -96,6 +96,10 @@ pub struct Solution<T> {
 
 /// Root-mean-square norm of `e_i / (atol + rtol·|y_i|)`.
 pub(crate) fn scaled_rms<T: Scalar>(e: &[T], y: &[T], rtol: f64, atol: f64) -> f64 {
-    let s: f64 = e.iter().zip(y).map(|(&ei, &yi)| ei.modulus_sq() / (atol + rtol * yi.modulus()).powi(2)).sum();
+    let s: f64 = e
+        .iter()
+        .zip(y)
+        .map(|(&ei, &yi)| ei.modulus_sq() / (atol + rtol * yi.modulus()).powi(2))
+        .sum();
     (s / e.len().max(1) as f64).sqrt()
 }

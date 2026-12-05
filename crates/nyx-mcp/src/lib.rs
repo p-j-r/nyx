@@ -480,6 +480,7 @@ pub struct McpSession {
 }
 
 impl McpSession {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         name: &str,
         dir: PathBuf,
@@ -488,10 +489,22 @@ impl McpSession {
         queue: PathBuf,
         base_id: &str,
         now: Instant,
+        shared_library: Option<(
+            std::sync::Arc<nyx_engine::facade::material::Library>,
+            String,
+        )>,
     ) -> McpSession {
-        let mut engine = Engine::new();
+        let mut engine = match shared_library {
+            Some((lib, hash)) => Engine::with_base_library(lib, hash),
+            None => Engine::new(),
+        };
         engine.set_workspace(dir.clone(), true);
-        engine.set_owner("ai"); // its requests queue behind a person's at the same priority (ADR 87)
+        let owner = if name == "default" {
+            "ai".to_string()
+        } else {
+            format!("ai:{name}")
+        };
+        engine.set_owner(&owner); // its requests queue behind a person's at the same priority (ADR 87)
         engine.set_self_as_worker(true); // solves run in a child process: running out of memory fails the job, not the server (ADR 86)
         engine.lock_worker_isolation(); // refuse isolate=false, shared=false, and force=true from untrusted MCP scripts
         engine.set_history_file(&dir.join("solve_history.jsonl")); // what solves cost, for memory estimates
@@ -564,9 +577,14 @@ impl McpSession {
 pub struct Server {
     pub sessions: BTreeMap<String, McpSession>,
     session_idle_ttl: Duration,
+    shared_library: (
+        std::sync::Arc<nyx_engine::facade::material::Library>,
+        String,
+    ),
     dir: PathBuf,
     root: PathBuf,
     root_explicit: bool,
+    queue: PathBuf,
     read_only: bool,
     proto: &'static str,
     base_session_id: String,
@@ -633,24 +651,29 @@ impl Server {
         } else {
             Vec::new()
         };
-        sessions.insert(
-            "default".to_string(),
-            McpSession::new(
-                "default",
-                dir.clone(),
-                root.clone(),
-                default_extra_roots,
-                queue,
-                &base_session_id,
-                now,
-            ),
+        let default_sess = McpSession::new(
+            "default",
+            dir.clone(),
+            root.clone(),
+            default_extra_roots,
+            queue.clone(),
+            &base_session_id,
+            now,
+            None,
         );
+        let shared_library = (
+            default_sess.engine.base_library().clone(),
+            default_sess.engine.base_library_hash().to_string(),
+        );
+        sessions.insert("default".to_string(), default_sess);
         Server {
             sessions,
             session_idle_ttl,
+            shared_library,
             dir,
             root,
             root_explicit,
+            queue,
             read_only: false,
             proto: PROTOCOLS[0],
             base_session_id,
@@ -706,7 +729,7 @@ impl Server {
             } else {
                 s_dir.clone()
             };
-            let s_queue = s_dir.clone();
+            let s_queue = self.queue.clone();
             let sess = McpSession::new(
                 name,
                 s_dir,
@@ -715,6 +738,7 @@ impl Server {
                 s_queue,
                 &self.base_session_id,
                 now,
+                Some((self.shared_library.0.clone(), self.shared_library.1.clone())),
             );
             self.sessions.insert(name.to_string(), sess);
         }
@@ -1387,6 +1411,92 @@ impl Server {
         (v, is_error)
     }
 
+    /// Handles queued non-blocking requests (`api`, `ping`, `tools/list`, `initialize`, and idle `script_check`) between wait slices
+    /// without disturbing `pump_for` backlog ordering or any active waiting kernel.
+    pub fn drain_nonblocking_backlog(&mut self, waiting_session: &str) {
+        let n = self.backlog.len();
+        if n == 0 {
+            return;
+        }
+        let mut blocked_sessions: HashSet<String> = HashSet::new();
+        blocked_sessions.insert(waiting_session.to_string());
+        let old = std::mem::replace(&mut self.backlog, VecDeque::with_capacity(n));
+        for item in old {
+            let Incoming::Msg(v) = &item else {
+                self.backlog.push_back(item);
+                continue;
+            };
+            let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+            let Some(id_val) = v.get("id").filter(|i| !i.is_null() && !method.is_empty()) else {
+                self.backlog.push_back(item);
+                continue;
+            };
+            if let Some(k) = key_of(id_val) {
+                if self.cancelled.contains(&k) {
+                    continue;
+                }
+            }
+            if matches!(method, "ping" | "tools/list" | "initialize") {
+                if let Some(reply) = self.handle(v) {
+                    let _ = send(&reply);
+                }
+                continue;
+            }
+            if method == "tools/call" {
+                let params = v.get("params").unwrap_or(&Value::Null);
+                let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let sname = params
+                    .get("arguments")
+                    .and_then(|a| session_name(a).ok())
+                    .unwrap_or_else(|| "default".to_string());
+                if tool == "api" {
+                    let saved = (
+                        self.current.take(),
+                        self.token.take(),
+                        self.note.take(),
+                        std::mem::take(&mut self.suppress),
+                    );
+                    let reply = self.handle(v);
+                    self.current = saved.0;
+                    self.token = saved.1;
+                    self.note = saved.2;
+                    self.suppress = saved.3;
+                    if let Some(r) = reply {
+                        let _ = send(&r);
+                    }
+                    continue;
+                }
+                if tool == "script_check" {
+                    let kern_busy = self
+                        .sessions
+                        .get(&sname)
+                        .is_some_and(|s| s.kernel.as_ref().is_some_and(|k| k.waiting().is_some()));
+                    if !blocked_sessions.contains(&sname) && !kern_busy {
+                        let saved = (
+                            self.current.take(),
+                            self.token.take(),
+                            self.note.take(),
+                            std::mem::take(&mut self.suppress),
+                        );
+                        let reply = self.handle(v);
+                        self.current = saved.0;
+                        self.token = saved.1;
+                        self.note = saved.2;
+                        self.suppress = saved.3;
+                        if let Some(r) = reply {
+                            let _ = send(&r);
+                        }
+                        continue;
+                    }
+                }
+                if matches!(tool, "script_run" | "script_wait") {
+                    blocked_sessions.insert(sname);
+                }
+            }
+            self.backlog.push_back(item);
+        }
+    }
+
     /// Runs a script or continues the one that waits, for at most `wait`, in slices of `SLICE`. Between two slices the host's messages are looked at
     /// (`pump`): a newer `script_run` or `script_wait` or a cancellation ends the wait with the script still running (the job goes on in the
     /// engine's queue, the next `script_wait` picks it up). What was printed in every slice is kept, and a command is counted once.
@@ -1443,6 +1553,7 @@ impl Server {
                         p.printed = printed;
                         return Ok(Step::Running(p));
                     }
+                    self.drain_nonblocking_backlog(sname);
                     if now.duration_since(last_note) >= PROGRESS_EVERY {
                         last_note = now;
                         if let Some(t) = &self.token {
@@ -2114,6 +2225,22 @@ mod tests {
         .unwrap();
         let pumped_same = server.pump_for(Some("1"), Some("alpha"));
         assert!(pumped_same.newer, "same-session wait must still set newer");
+        assert_eq!(
+            server.sessions.get("alpha").expect("alpha").engine.owner(),
+            "ai:alpha"
+        );
+        // Non-blocking `api` queued behind another session's `script_run` drains between slices while `script_run` stays queued.
+        tx.send(Incoming::Msg(json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": { "name": "api", "arguments": { "topic": "commands" } }
+        })))
+        .unwrap();
+        let _ = server.pump_for(Some("1"), Some("alpha"));
+        let before = server.backlog.len();
+        server.drain_nonblocking_backlog("alpha");
+        assert_eq!(server.backlog.len(), before - 1);
 
         server.reset_session_after_panic("alpha");
         let alpha = server.sessions.get("alpha").unwrap();

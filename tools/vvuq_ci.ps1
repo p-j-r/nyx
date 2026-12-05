@@ -45,8 +45,11 @@ function Build-Workers {
 try {
     switch ($Tier) {
         1 {
-            Invoke-Checked "ADR 65 formatting (7 crates)" {
-                cargo fmt --check -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-analysis -p nyx-engine
+            Invoke-Checked "Workspace formatting (all 15 crates)" {
+                foreach ($pkg in @("geom","femcore","nyx-physics","nyx-dfs","nyx-sms","nyx-ems","nyx-analysis","nyx-store","nyx-storage","nyx-engine","nyx-connect","nyx-install","nyx-mcp","nyx-script","nyx")) {
+                    cargo fmt -p $pkg -- --check
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                }
             }
             if ($ExcludeNyx) {
                 Invoke-Checked "Clippy (--release, --exclude nyx)" {
@@ -61,10 +64,14 @@ try {
                 Build-Workers
             }
             Invoke-Checked "nyx-engine contracts, layering, security & vvuq_report gates" {
-                cargo test --release -p nyx-engine --test layering --test contracts --test geomdesc --test api_docs --test path_guard --test format --test h5 --test vvuq_phase5_report
+                cargo test --release -p nyx-engine --test layering --test contracts
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-engine --test it -- geomdesc:: api_docs:: path_guard:: format:: h5:: vvuq_phase5_report::
             }
             Invoke-Checked "femcore contracts" {
-                cargo test --release -p femcore --test contracts --test linalg_contract --test material_contract
+                cargo test --release -p femcore --test contracts
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p femcore --test it -- linalg_contract:: material_contract::
             }
             Invoke-Checked "Workspace crate contracts (9 crates)" {
                 cargo test --release -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-store -p nyx-mcp -p nyx-connect -p nyx-install --test contracts
@@ -83,39 +90,27 @@ try {
                 }
             }
             Invoke-Checked "P0/P1 soundness, SSRF & proptest regressions" {
-                cargo test --release -p nyx-analysis --test circuit_vvuq
+                cargo test --release -p nyx-analysis --test it -- circuit_vvuq:: macromodel_vf:: pce_sobol::
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                 cargo test --release -p nyx-engine --lib material_fetch
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                cargo test --release -p geom --test props --test gds
+                cargo test --release -p geom --test it -- props:: gds:: fuzz_gds::
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                cargo test --release -p nyx-sms --test finite_guard
+                cargo test --release -p nyx-sms --test it -- finite_guard:: prestressed_modal:: degenerate_subgradient:: piezo_adjoints::
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                foreach ($crate in @("nyx-dfs", "nyx-ems")) {
-                    if (Test-Path "crates/$crate/tests/finite_guard.rs") {
-                        cargo test --release -p $crate --test finite_guard
-                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    }
-                }
-                foreach ($target in @("fuzz_gds", "fuzz_nyx_storage", "fuzz_script_trace", "fuzz_path_and_archive", "fuzz_mcp_framing")) {
-                    $hit = Get-ChildItem -Path "crates" -Filter "$target.rs" -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
-                    if ($hit) {
-                        $pkg = Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $hit.FullName))
-                        cargo test --release -p $pkg --test $target
-                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    }
-                }
+                cargo test --release -p nyx-dfs --test it -- finite_guard:: heat_bdf2_order:: conduction_adjoint::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-ems --test it -- finite_guard:: degenerate_subgradient:: dispersive_qnm::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-storage --test it -- fuzz_nyx_storage::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-script --test it -- fuzz_script_trace::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-mcp --test it -- fuzz_mcp_framing::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                 cargo test --release -p femcore --test linalg -- nleigs
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                cargo test --release -p nyx-dfs --test heat_bdf2_order --test conduction_adjoint
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                cargo test --release -p nyx-sms --test prestressed_modal --test degenerate_subgradient --test piezo_adjoints
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                cargo test --release -p nyx-ems --test degenerate_subgradient --test dispersive_qnm
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
+                cargo test --release -p nyx-engine --test it -- fuzz_path_and_archive:: dwr_amr:: phase4_macromodel_pce::
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
         }
@@ -126,11 +121,8 @@ try {
             Invoke-Checked "Full workspace --release test suite (includes nyx-storage gates, examples & validation)" {
                 cargo test --release --workspace
             }
-            Invoke-Checked "Differential portable-kernels (--features portable-kernels)" {
-                cargo test --release -p femcore --features portable-kernels --test portable_kernels
-            }
-            Invoke-Checked "femcore linalg_contract (--features portable-kernels)" {
-                cargo test --release -p femcore --features portable-kernels --test linalg_contract
+            Invoke-Checked "Differential portable-kernels & linalg_contract (--features portable-kernels)" {
+                cargo test --release -p femcore --features portable-kernels --test it -- portable_kernels:: linalg_contract::
             }
             Invoke-Checked "femcore extra-solvers feature tests" {
                 cargo test --release -p femcore --features extra-solvers --lib --test linalg
@@ -144,72 +136,58 @@ try {
                 cargo test --release --workspace -- --ignored
             }
             Invoke-Checked "Windows NYX_THREADS={1,4} & NYX_FACTOR_THREADS={1,4} determinism matrix" {
+                # Self-spawning cross-thread tests run once (each manages its own NYX_THREADS / NYX_FACTOR_THREADS children).
+                cargo test --release -p geom --features parallel --test it -- arrangement:: determinism::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p femcore --test it -- periodic_mesh3d:: electro_amr:: rt_equilibration::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-dfs --test it -- qcap_solvers:: farfield_electro:: determinism::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-sms --test it -- determinism::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-ems --test it -- determinism::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-analysis --test it -- figure3d:: circuit_vvuq:: macromodel_vf::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-engine --test it -- squadds_engine_smoke:: dwr_amr:: vvuq_phase5_determinism::
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                # Non-self-spawning thread-count parity sweeps.
                 foreach ($nt in @("1", "4")) {
                     $env:NYX_THREADS = $nt
-                    cargo test --release -p geom --features parallel --test arrangement
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                     cargo test --release -p femcore --test linalg -- determinism
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p femcore --test periodic_mesh3d --test electro_amr --test rt_equilibration --test portable_kernels
+                    cargo test --release -p femcore --test it -- portable_kernels::
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p femcore --features portable-kernels --test portable_kernels
+                    cargo test --release -p femcore --features portable-kernels --test it -- portable_kernels::
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-dfs --test qcap_solvers --test farfield_electro
+                    cargo test --release -p nyx-ems --test it -- pml_mixed_curvilinear:: dispersive_qnm::
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-sms --test determinism
+                    cargo test --release -p nyx-analysis --test it -- uq_cqed:: pce_sobol::
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-ems --test pml_mixed_curvilinear
+                    cargo test --release -p nyx-sms --test it -- prestressed_modal::
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-analysis --test figure3d --test uq_cqed --test circuit_vvuq
+                    cargo test --release -p nyx-engine --test it -- vvuq_phase4_uq:: phase4_macromodel_pce::
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-engine --test squadds_engine_smoke --test vvuq_phase4_uq
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-sms --test prestressed_modal
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-ems --test dispersive_qnm
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    foreach ($crate in @("nyx-dfs", "nyx-ems", "nyx-engine")) {
-                        if (Test-Path "crates/$crate/tests/determinism.rs") {
-                            cargo test --release -p $crate --test determinism
-                            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                        }
-                    }
-                    if (Test-Path "crates/nyx-engine/tests/vvuq_phase5_determinism.rs") {
-                        cargo test --release -p nyx-engine --test vvuq_phase5_determinism
-                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    }
                 }
                 $env:NYX_THREADS = "4"
                 foreach ($ft in @("1", "4")) {
                     $env:NYX_FACTOR_THREADS = $ft
-                    cargo test --release -p nyx-ems --test golden -- golden_cavity_3d_box_v1 golden_bloch_3d_wire_v1 golden_driven_3d_prom_v1
+                    cargo test --release -p nyx-ems --test it -- golden::golden_cavity_3d_box_v1 golden::golden_bloch_3d_wire_v1 golden::golden_driven_3d_prom_v1
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    if (Test-Path "crates/nyx-ems/tests/determinism.rs") {
-                        cargo test --release -p nyx-ems --test determinism
-                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    }
-                    if (Test-Path "crates/nyx-engine/tests/vvuq_phase5_determinism.rs") {
-                        cargo test --release -p nyx-engine --test vvuq_phase5_determinism
-                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    }
                 }
             }
             Invoke-Checked "Full benchmarks/validation/ suites & R22 .fmsh oracle check" {
-                cargo test --release -p nyx-engine `
-                    --test validation_cqed_cross_code `
-                    --test validation_cqed_experiment `
-                    --test validation_cqed_tls_scqubits `
-                    --test validation_mems_piezo `
-                    --test validation_photonics `
-                    --test validation_thermal_nafems
+                cargo test --release -p nyx-engine --test it -- `
+                    validation_cqed_cross_code:: `
+                    validation_cqed_experiment:: `
+                    validation_cqed_tls_scqubits:: `
+                    validation_mems_piezo:: `
+                    validation_photonics:: `
+                    validation_thermal_nafems::
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                 cargo test --release -p femcore --test contracts -- mesh_fmsh_round_trip_and_version
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                cargo test --release -p nyx-ems --test golden -- golden_soi_wire_and_hybrid_frozen_solver_oracles_r22
+                cargo test --release -p nyx-ems --test it -- golden::golden_soi_wire_and_hybrid_frozen_solver_oracles_r22
             }
             if ($env:VVUQ_SKIP_TELEMETRY -ne "1") {
                 $py = Get-Command python -ErrorAction SilentlyContinue

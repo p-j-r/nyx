@@ -8,9 +8,9 @@
 //!   cargo run --release --example gemm_side_effect
 //!   cargo run --release --example gemm_side_effect --features portable-kernels   # control
 
-use femcore::linalg::C64;
 use femcore::linalg::basis::Basis;
 use femcore::linalg::rng::random_vector;
+use femcore::linalg::C64;
 use std::time::Instant;
 
 fn time_dots(v: &Basis<C64>, w: &[C64], k: usize) -> f64 {
@@ -28,7 +28,8 @@ fn main() {
     let (n, k) = (3000usize, 19usize);
     let mut v = Basis::<C64>::new(n, 2 * k);
     for j in 0..2 * k {
-        v.col_mut(j).copy_from_slice(&random_vector::<C64>(n, j as u64 + 1));
+        v.col_mut(j)
+            .copy_from_slice(&random_vector::<C64>(n, j as u64 + 1));
     }
     let w = random_vector::<C64>(n, 99);
     let before = time_dots(&v, &w, k);

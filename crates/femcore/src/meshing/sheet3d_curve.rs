@@ -149,8 +149,16 @@ pub fn project_sheet3d_curved_edges_periodic(
 
     // Collect existing tetrahedron edges so we only emit EdgeNodes on edges present in `mesh`.
     let n_cells = mesh.n_cells();
-    let cells: Vec<[u32; 4]> =
-        (0..n_cells).map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2], mesh.cell(c)[3]]).collect();
+    let cells: Vec<[u32; 4]> = (0..n_cells)
+        .map(|c| {
+            [
+                mesh.cell(c)[0],
+                mesh.cell(c)[1],
+                mesh.cell(c)[2],
+                mesh.cell(c)[3],
+            ]
+        })
+        .collect();
     let mut mesh_edges: HashMap<[u32; 2], ()> = HashMap::with_capacity(n_cells * 2);
     for c in &cells {
         for &(i, j) in EDGES.iter() {
@@ -162,8 +170,12 @@ pub fn project_sheet3d_curved_edges_periodic(
 
     let mut cand_map: BTreeMap<[u32; 2], [f64; 3]> = BTreeMap::new();
     for &(a, b, oe) in bnd_edges2 {
-        let Some(ed) = ov.edges.get(oe as usize) else { continue };
-        let Some(curve) = ov.curves.get(ed.curve as usize) else { continue };
+        let Some(ed) = ov.edges.get(oe as usize) else {
+            continue;
+        };
+        let Some(curve) = ov.curves.get(ed.curve as usize) else {
+            continue;
+        };
         if !matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. }) {
             continue;
         }
@@ -175,7 +187,11 @@ pub fn project_sheet3d_curved_edges_periodic(
         }
         let q2 = ov.project_edge(oe, mid2);
         let off2 = dist2(q2, mid2);
-        if !(off2 > MIN_OFFSET * len2 && off2 < MAX_OFFSET * len2 && q2[0].is_finite() && q2[1].is_finite()) {
+        if !(off2 > MIN_OFFSET * len2
+            && off2 < MAX_OFFSET * len2
+            && q2[0].is_finite()
+            && q2[1].is_finite())
+        {
             continue;
         }
 
@@ -183,7 +199,9 @@ pub fn project_sheet3d_curved_edges_periodic(
         // `[vid(a.min(b), s), vid(a.max(b), s + 1)]` (or transition rank-ordered diagonal) so every
         // curved prism wall has a vertical shear-free tensor-product Jacobian.
         for s in 0..nslab {
-            let Some(k) = slab_layer.get(s).copied().flatten() else { continue };
+            let Some(k) = slab_layer.get(s).copied().flatten() else {
+                continue;
+            };
             let (ls, lt) = (lvl_at(s), lvl_at(s + 1));
             let is_fine_slab = ls == 0 && lt == 0;
             let is_lat_slab = lat_edges.contains(&(oe, k));
@@ -202,13 +220,25 @@ pub fn project_sheet3d_curved_edges_periodic(
                     Some((a.min(b), a.max(b), s, s + 1))
                 }
             } else {
-                let (m, fp, cp) = if ls < lt { (ls, s, s + 1) } else { (lt, s + 1, s) };
+                let (m, fp, cp) = if ls < lt {
+                    (ls, s, s + 1)
+                } else {
+                    (lt, s + 1, s)
+                };
                 transitions.get(m).and_then(|tr| {
                     let ma = tr.map_v.get(a as usize).copied().unwrap_or(a);
                     let mb = tr.map_v.get(b as usize).copied().unwrap_or(b);
                     if ma == a && mb == b {
-                        let ra = tr.rank.get(a as usize).copied().unwrap_or((1, a as usize, 0));
-                        let rb = tr.rank.get(b as usize).copied().unwrap_or((1, b as usize, 0));
+                        let ra = tr
+                            .rank
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or((1, a as usize, 0));
+                        let rb = tr
+                            .rank
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or((1, b as usize, 0));
                         let (p, q) = if ra <= rb { (a, b) } else { (b, a) };
                         Some((p, q, fp, cp))
                     } else {
@@ -217,11 +247,17 @@ pub fn project_sheet3d_curved_edges_periodic(
                 })
             };
 
-            let Some((p, q, f_plane, c_plane)) = diag_spec else { continue };
+            let Some((p, q, f_plane, c_plane)) = diag_spec else {
+                continue;
+            };
             let (va_s, vb_s) = (vid(a, s), vid(b, s));
             let (va_t, vb_t) = (vid(a, s + 1), vid(b, s + 1));
             let (vp, vq) = (vid(p, f_plane), vid(q, c_plane));
-            if [va_s, vb_s, va_t, vb_t, vp, vq].contains(&u32::MAX) || va_s == vb_s || va_t == vb_t || vp == vq {
+            if [va_s, vb_s, va_t, vb_t, vp, vq].contains(&u32::MAX)
+                || va_s == vb_s
+                || va_t == vb_t
+                || vp == vq
+            {
                 continue;
             }
 
@@ -258,8 +294,10 @@ pub fn project_sheet3d_curved_edges_periodic(
     let mut cand: EdgeNodes = cand_map.into_iter().collect();
     let periodic_edge_parent = if !periodic.is_empty() && !cand.is_empty() {
         let mut periodic_target: Vec<[u32; 2]> = cand.iter().map(|&(e, _)| e).collect();
-        let all_dst: std::collections::HashSet<i32> =
-            periodic.iter().flat_map(|(_, dst, _)| dst.iter().copied()).collect();
+        let all_dst: std::collections::HashSet<i32> = periodic
+            .iter()
+            .flat_map(|(_, dst, _)| dst.iter().copied())
+            .collect();
         let mut dst_v: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for f in 0..mesh.n_facets() {
             if all_dst.contains(&mesh.facet_labels[f]) {
@@ -273,7 +311,8 @@ pub fn project_sheet3d_curved_edges_periodic(
         }
         periodic_target.sort_unstable();
         periodic_target.dedup();
-        let (_, pmap) = crate::meshing::curve3::periodic_edge_parent_map(mesh, &periodic_target, periodic);
+        let (_, pmap) =
+            crate::meshing::curve3::periodic_edge_parent_map(mesh, &periodic_target, periodic);
         // Ensure child periodic edges always start from exact parent `q + shift` even at tolerance cusps
         let mut cmap: BTreeMap<[u32; 2], [f64; 3]> = cand.into_iter().collect();
         for (&ce, &(pe, shift)) in &pmap {
@@ -324,7 +363,11 @@ pub fn apply_sheet3d_curved_edges(g: &mut MeshedGeom) -> CurveReport {
         return CurveReport::default();
     };
     let ov = &st.overlay;
-    if !ov.curves.iter().any(|c| matches!(c, Curve::Circle { .. } | Curve::Ellipse { .. })) {
+    if !ov
+        .curves
+        .iter()
+        .any(|c| matches!(c, Curve::Circle { .. } | Curve::Ellipse { .. }))
+    {
         return CurveReport::default();
     }
     let pml_doms: std::collections::HashSet<i32> = g
@@ -362,7 +405,11 @@ pub fn apply_sheet3d_curved_edges(g: &mut MeshedGeom) -> CurveReport {
     let mut stack_pts: Vec<[f64; 3]> = Vec::with_capacity(n3);
     let mut z_planes: Vec<f64> = Vec::new();
     for v3 in 0..n3 {
-        let pw = [g.mesh.points[3 * v3], g.mesh.points[3 * v3 + 1], g.mesh.points[3 * v3 + 2]];
+        let pw = [
+            g.mesh.points[3 * v3],
+            g.mesh.points[3 * v3 + 1],
+            g.mesh.points[3 * v3 + 2],
+        ];
         let ps = cx.iv(pw);
         stack_pts.push(ps);
         if phys_vert[v3] && !z_planes.iter().any(|&z| (z - ps[2]).abs() <= tol) {
@@ -429,7 +476,14 @@ pub fn apply_sheet3d_curved_edges(g: &mut MeshedGeom) -> CurveReport {
     }
 
     let (zp_fine, max_active_per_plane) = (0..nz)
-        .map(|zp| (zp, (0..n2).filter(|&v2| used_v[zp * n2 + v2] != u32::MAX).count()))
+        .map(|zp| {
+            (
+                zp,
+                (0..n2)
+                    .filter(|&v2| used_v[zp * n2 + v2] != u32::MAX)
+                    .count(),
+            )
+        })
         .max_by_key(|&(_, cnt)| cnt)
         .unwrap_or((0, 0));
 
@@ -453,7 +507,11 @@ pub fn apply_sheet3d_curved_edges(g: &mut MeshedGeom) -> CurveReport {
             let mut key = [fine_cols[0], fine_cols[1], fine_cols[2]];
             key.sort_unstable();
             if key[0] != key[1] && key[1] != key[2] && tri_set.insert(key) {
-                let (p0, p1, p2) = (pts2[key[0] as usize], pts2[key[1] as usize], pts2[key[2] as usize]);
+                let (p0, p1, p2) = (
+                    pts2[key[0] as usize],
+                    pts2[key[1] as usize],
+                    pts2[key[2] as usize],
+                );
                 let cen = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0];
                 if let Some(ov_c) = ov.locate(cen) {
                     tris2.push((key, ov_c as usize));
@@ -479,7 +537,10 @@ pub fn apply_sheet3d_curved_edges(g: &mut MeshedGeom) -> CurveReport {
     let mut edge2_sides: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
     for &(v, ov_c) in &tris2 {
         for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
-            edge2_sides.entry((a.min(b), a.max(b))).or_default().push(ov_c);
+            edge2_sides
+                .entry((a.min(b), a.max(b)))
+                .or_default()
+                .push(ov_c);
         }
     }
     let mut bnd_edges2: Vec<(u32, u32, u32)> = Vec::new();
@@ -496,7 +557,9 @@ pub fn apply_sheet3d_curved_edges(g: &mut MeshedGeom) -> CurveReport {
         let mut best: Option<(f64, u32)> = None;
         for pass in 0..2 {
             for (ei, ed) in ov.edges.iter().enumerate() {
-                if pass == 0 && !((ed.left == c0 && ed.right == c1) || (ed.left == c1 && ed.right == c0)) {
+                if pass == 0
+                    && !((ed.left == c0 && ed.right == c1) || (ed.left == c1 && ed.right == c0))
+                {
                     continue;
                 }
                 let d = dist2(ov.project_edge(ei as u32, mid), mid);
@@ -518,13 +581,18 @@ pub fn apply_sheet3d_curved_edges(g: &mut MeshedGeom) -> CurveReport {
     let mut slab_layer: Vec<Option<usize>> = Vec::with_capacity(nslab);
     for s in 0..nslab {
         let zm = 0.5 * (z_planes[s] + z_planes[s + 1]);
-        let layer_idx = st.layers.iter().position(|l| zm >= l.z0 - tol && zm <= l.z1 + tol);
+        let layer_idx = st
+            .layers
+            .iter()
+            .position(|l| zm >= l.z0 - tol && zm <= l.z1 + tol);
         slab_layer.push(layer_idx);
     }
 
     let level_of_zp: Vec<usize> = (0..nz)
         .map(|zp| {
-            let cnt = (0..n2).filter(|&v2| used_v[zp * n2 + v2] != u32::MAX).count();
+            let cnt = (0..n2)
+                .filter(|&v2| used_v[zp * n2 + v2] != u32::MAX)
+                .count();
             if cnt == max_active_per_plane {
                 0
             } else {
@@ -574,7 +642,14 @@ pub fn apply_sheet3d_curved_edges(g: &mut MeshedGeom) -> CurveReport {
             phys_facet_labels.push(g.mesh.facet_labels[f]);
         }
     }
-    let mut tmp_phys = SimplexMesh::new(3, g.mesh.points.clone(), phys_cells_flat, phys_labels, phys_facets_flat, phys_facet_labels);
+    let mut tmp_phys = SimplexMesh::new(
+        3,
+        g.mesh.points.clone(),
+        phys_cells_flat,
+        phys_labels,
+        phys_facets_flat,
+        phys_facet_labels,
+    );
     if !existing_qp.is_empty() {
         let kept_qp: Vec<[u32; 2]> = existing_qp
             .iter()

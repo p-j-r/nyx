@@ -11,16 +11,17 @@
 
 use crate::linalg::basis::BCHUNK;
 use crate::linalg::csr::{Csr, CsrError};
-use crate::linalg::dense::{Dense, hermitian_eig};
+use crate::linalg::dense::{hermitian_eig, Dense};
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::ksp::{
-    CgKind, CgNorm, CgOptions, ConvTest, ConvergedReason, GmresOptions, Orthogonalization, PcSide, SolveInfo,
+    CgKind, CgNorm, CgOptions, ConvTest, ConvergedReason, GmresOptions, Orthogonalization, PcSide,
+    SolveInfo,
 };
 use crate::linalg::linop::{Identity, LinearOperator, Preconditioner};
 use crate::linalg::lobpcg::{LobpcgError, LobpcgOptions, LobpcgReason};
 use crate::linalg::par;
 use crate::linalg::rng::random_vector;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{self, CHUNK};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -460,7 +461,13 @@ where
 }
 
 /// Fallible device-resident Conjugate Gradient / COCG returning `Err` on device failure instead of panicking.
-pub fn try_cg_vec<V, A, M>(a: &A, m: &M, b: &V, x: &mut V, opts: &CgOptions) -> Result<SolveInfo, String>
+pub fn try_cg_vec<V, A, M>(
+    a: &A,
+    m: &M,
+    b: &V,
+    x: &mut V,
+    opts: &CgOptions,
+) -> Result<SolveInfo, String>
 where
     V: Vector,
     A: DeviceLinearOperator<V> + ?Sized,
@@ -528,7 +535,11 @@ where
             CgNorm::Unpreconditioned => b.norm2(),
             CgNorm::Natural => dot(&zb, b).modulus().sqrt(),
         };
-        if snorm == 0.0 { dp } else { snorm }
+        if snorm == 0.0 {
+            dp
+        } else {
+            snorm
+        }
     } else {
         dp
     };
@@ -561,7 +572,11 @@ where
         } else {
             p.aypx(beta / betaold, &z);
         }
-        let dpi = if conj { a.try_apply_dotc(&p, &mut w)? } else { a.try_apply_dotu(&p, &mut w)? };
+        let dpi = if conj {
+            a.try_apply_dotc(&p, &mut w)?
+        } else {
+            a.try_apply_dotu(&p, &mut w)?
+        };
         info.matvecs += 1;
         betaold = beta;
         let sign_flip = i > 0 && (conj || opts.petsc_sign_test) && dpi.re() * dpi_old.re() < 0.0;
@@ -621,7 +636,13 @@ fn givens_vec<T: Scalar>(a: T, b: T) -> (f64, T) {
     (na / norm, (a.scale(1.0 / na) * b.conj()).scale(1.0 / norm))
 }
 
-fn orthogonalize_vec<V: Vector>(v: &[V], w: &mut V, k: usize, kind: Orthogonalization, h: &mut [V::Scalar]) -> f64 {
+fn orthogonalize_vec<V: Vector>(
+    v: &[V],
+    w: &mut V,
+    k: usize,
+    kind: Orthogonalization,
+    h: &mut [V::Scalar],
+) -> f64 {
     let cols: Vec<&V> = v.iter().take(k + 1).collect();
     match kind {
         Orthogonalization::ClassicalGramSchmidt => {
@@ -688,7 +709,13 @@ where
 }
 
 /// Fallible device-resident GMRES(m)/FGMRES returning `Err` on device failure instead of panicking.
-pub fn try_fgmres_vec<V, A, M>(a: &A, m: &M, b: &V, x: &mut V, opts: &GmresOptions) -> Result<SolveInfo, String>
+pub fn try_fgmres_vec<V, A, M>(
+    a: &A,
+    m: &M,
+    b: &V,
+    x: &mut V,
+    opts: &GmresOptions,
+) -> Result<SolveInfo, String>
 where
     V: Vector,
     A: DeviceLinearOperator<V> + ?Sized,
@@ -712,7 +739,11 @@ where
     let left = opts.side == PcSide::Left && !flexible;
 
     let mut v: Vec<V> = (0..restart + 1).map(|_| b.zeros_like()).collect();
-    let mut zb: Vec<V> = if flexible { (0..restart).map(|_| b.zeros_like()).collect() } else { Vec::new() };
+    let mut zb: Vec<V> = if flexible {
+        (0..restart).map(|_| b.zeros_like()).collect()
+    } else {
+        Vec::new()
+    };
     let mut r = b.zeros_like();
     let mut t = b.zeros_like();
     let mut u = b.zeros_like();
@@ -770,7 +801,11 @@ where
                 } else {
                     b.norm2()
                 };
-                if s == 0.0 { res } else { s }
+                if s == 0.0 {
+                    res
+                } else {
+                    s
+                }
             } else {
                 res
             };
@@ -778,7 +813,9 @@ where
             if opts.record_history {
                 info.history.push(res);
             }
-        } else if last_rnorm > 0.0 && (res - last_rnorm).abs() > BREAKDOWN_TOL * conv.rnorm0().max(f64::MIN_POSITIVE) {
+        } else if last_rnorm > 0.0
+            && (res - last_rnorm).abs() > BREAKDOWN_TOL * conv.rnorm0().max(f64::MIN_POSITIVE)
+        {
             info.reason = ConvergedReason::DivergedBreakdown;
             info.residual_norm = res;
             break;
@@ -965,7 +1002,9 @@ fn orth_column_vec<V: Vector>(v: &mut V, bv: &mut V, against: &[&Vec<(V, V)>]) -
 
 fn hermitise_dense<T: FaerScalar>(g: &Dense<T>, sign: f64) -> Dense<T> {
     let d = g.rows();
-    Dense::from_fn(d, d, |i, j| (g[(i, j)] + g[(j, i)].conj()).scale(0.5 * sign))
+    Dense::from_fn(d, d, |i, j| {
+        (g[(i, j)] + g[(j, i)].conj()).scale(0.5 * sign)
+    })
 }
 
 fn rotate_vec<V: Vector>(x: &mut [(V, V)], ax: &mut [V], q: &Dense<V::Scalar>, m: usize) {
@@ -1010,23 +1049,35 @@ where
 {
     let n = a.dim();
     if proto.len() != n {
-        return Err(LobpcgError::InvalidArgument("prototype vector length does not match operator dimension"));
+        return Err(LobpcgError::InvalidArgument(
+            "prototype vector length does not match operator dimension",
+        ));
     }
     if let Some(b_op) = b {
         if b_op.dim() != n {
-            return Err(LobpcgError::InvalidArgument("mass operator dimension does not match A"));
+            return Err(LobpcgError::InvalidArgument(
+                "mass operator dimension does not match A",
+            ));
         }
     }
     let m = opts.block.max(opts.nev);
     if opts.nev == 0 || 3 * m + constraints.len() >= n {
-        return Err(LobpcgError::InvalidArgument("need nev >= 1, a square operator and 3*block + constraints < n"));
+        return Err(LobpcgError::InvalidArgument(
+            "need nev >= 1, a square operator and 3*block + constraints < n",
+        ));
     }
-    let sign = if opts.which == crate::linalg::lobpcg::LobpcgWhich::Lowest { 1.0 } else { -1.0 };
+    let sign = if opts.which == crate::linalg::lobpcg::LobpcgWhich::Lowest {
+        1.0
+    } else {
+        -1.0
+    };
 
     let mut cons: Vec<(V, V)> = Vec::new();
     for y in constraints {
         if y.len() != n {
-            return Err(LobpcgError::InvalidArgument("constraint vector length mismatch"));
+            return Err(LobpcgError::InvalidArgument(
+                "constraint vector length mismatch",
+            ));
         }
         let mut v = y.clone();
         let mut bv = try_apply_b_vec(b, y)?;
@@ -1100,7 +1151,11 @@ where
             reason = LobpcgReason::Converged;
             break;
         }
-        let worst = active.iter().filter(|&&j| j < opts.nev).map(|&j| residual[j]).fold(0.0, f64::max);
+        let worst = active
+            .iter()
+            .filter(|&&j| j < opts.nev)
+            .map(|&j| residual[j])
+            .fold(0.0, f64::max);
         if worst < (1.0 - opts.stall_gain) * best_worst {
             best_worst = worst;
             since_improve = 0;
@@ -1117,13 +1172,16 @@ where
         for &j in &active {
             let mut wj = proto.zeros_like();
             match pc {
-                Some(p_op) => p_op.try_apply(&r[j], &mut wj).map_err(LobpcgError::DeviceError)?,
+                Some(p_op) => p_op
+                    .try_apply(&r[j], &mut wj)
+                    .map_err(LobpcgError::DeviceError)?,
                 None => wj.copy_from(&r[j]),
             }
             let mut bw = try_apply_b_vec(b, &wj)?;
             if orth_column_vec(&mut wj, &mut bw, &[&cons, &x, &w_basis]) {
                 let mut aw = proto.zeros_like();
-                a.try_apply(&wj, &mut aw).map_err(LobpcgError::DeviceError)?;
+                a.try_apply(&wj, &mut aw)
+                    .map_err(LobpcgError::DeviceError)?;
                 matvecs += 1;
                 w_basis.push((wj.clone(), bw.clone()));
                 w_dirs.push((wj, bw, aw));
@@ -1155,7 +1213,9 @@ where
         let g = hermitise_dense(&g, sign);
         let (w, q) = hermitian_eig(&g)?;
 
-        let cols: Vec<Vec<V::Scalar>> = (0..m).map(|c| (0..d).map(|i| q[(i, c)]).collect()).collect();
+        let cols: Vec<Vec<V::Scalar>> = (0..m)
+            .map(|c| (0..d).map(|i| q[(i, c)]).collect())
+            .collect();
         let combine = |vecs: &[&V], coef: &[V::Scalar], from: usize| -> V {
             let mut out = proto.zeros_like();
             for (k, v) in vecs.iter().enumerate().skip(from) {
@@ -1163,8 +1223,12 @@ where
             }
             out
         };
-        let bs_vecs: Vec<&V> =
-            x.iter().map(|e| &e.1).chain(w_dirs.iter().map(|e| &e.1)).chain(p_new.iter().map(|e| &e.1)).collect();
+        let bs_vecs: Vec<&V> = x
+            .iter()
+            .map(|e| &e.1)
+            .chain(w_dirs.iter().map(|e| &e.1))
+            .chain(p_new.iter().map(|e| &e.1))
+            .collect();
         let mut new_x = Vec::with_capacity(m);
         let mut new_ax = Vec::with_capacity(m);
         let mut new_p = Vec::new();
@@ -1187,7 +1251,12 @@ where
         x = new_x;
         ax = new_ax;
         let act_after = active;
-        p_dirs = new_p.into_iter().enumerate().filter(|(j, _)| act_after.contains(j)).map(|(_, p)| p).collect();
+        p_dirs = new_p
+            .into_iter()
+            .enumerate()
+            .filter(|(j, _)| act_after.contains(j))
+            .map(|(_, p)| p)
+            .collect();
     }
 
     let nev = opts.nev;
@@ -1430,10 +1499,14 @@ impl<T: Scalar> SellCSigma<T> {
     /// (`c >= 1`, `sigma >= c`, and `sigma % c == 0`).
     pub fn from_csr_with(csr: &Csr<T>, c: usize, sigma: usize) -> Result<Self, SellCSigmaError> {
         if c == 0 {
-            return Err(SellCSigmaError::InvalidParams("slice height C must be >= 1"));
+            return Err(SellCSigmaError::InvalidParams(
+                "slice height C must be >= 1",
+            ));
         }
         if sigma < c || !sigma.is_multiple_of(c) {
-            return Err(SellCSigmaError::InvalidParams("sigma must be a positive multiple of C"));
+            return Err(SellCSigmaError::InvalidParams(
+                "sigma must be a positive multiple of C",
+            ));
         }
         let nrows = csr.nrows();
         let ncols = csr.ncols();
@@ -1445,8 +1518,9 @@ impl<T: Scalar> SellCSigma<T> {
         let mut inv_perm = vec![0u32; nrows];
         for win_start in (0..nrows).step_by(sigma) {
             let win_end = (win_start + sigma).min(nrows);
-            let mut order: Vec<(usize, usize)> =
-                (win_start..win_end).map(|r| (csr.row(r).0.len(), r)).collect();
+            let mut order: Vec<(usize, usize)> = (win_start..win_end)
+                .map(|r| (csr.row(r).0.len(), r))
+                .collect();
             // Stable descending sort by row length; ties keep ascending row index.
             order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             for (offset, &(_, orig_r)) in order.iter().enumerate() {
@@ -1457,7 +1531,9 @@ impl<T: Scalar> SellCSigma<T> {
         }
 
         let n_slices = nrows.div_ceil(c);
-        let padded_rows = n_slices.checked_mul(c).ok_or(SellCSigmaError::DimensionTooLarge)?;
+        let padded_rows = n_slices
+            .checked_mul(c)
+            .ok_or(SellCSigmaError::DimensionTooLarge)?;
         let mut slice_ptr = Vec::with_capacity(n_slices + 1);
         slice_ptr.push(0usize);
         let mut row_lengths = vec![0u32; padded_rows];
@@ -1468,15 +1544,20 @@ impl<T: Scalar> SellCSigma<T> {
                 let sr = s * c + lane;
                 if sr < nrows {
                     let rl = csr.row(perm[sr] as usize).0.len();
-                    let rl_u32 = u32::try_from(rl).map_err(|_| SellCSigmaError::DimensionTooLarge)?;
+                    let rl_u32 =
+                        u32::try_from(rl).map_err(|_| SellCSigmaError::DimensionTooLarge)?;
                     row_lengths[sr] = rl_u32;
                     if rl > max_len {
                         max_len = rl;
                     }
                 }
             }
-            let added = max_len.checked_mul(c).ok_or(SellCSigmaError::DimensionTooLarge)?;
-            let next = slice_ptr[s].checked_add(added).ok_or(SellCSigmaError::DimensionTooLarge)?;
+            let added = max_len
+                .checked_mul(c)
+                .ok_or(SellCSigmaError::DimensionTooLarge)?;
+            let next = slice_ptr[s]
+                .checked_add(added)
+                .ok_or(SellCSigmaError::DimensionTooLarge)?;
             slice_ptr.push(next);
         }
 
@@ -1553,7 +1634,11 @@ impl<T: Scalar> SellCSigma<T> {
 
     /// Ratio of stored slots (including slice padding) to true nonzeros (`>= 1.0`, or `1.0` if empty).
     pub fn fill_overhead(&self) -> f64 {
-        if self.nnz == 0 { 1.0 } else { self.values.len() as f64 / self.nnz as f64 }
+        if self.nnz == 0 {
+            1.0
+        } else {
+            self.values.len() as f64 / self.nnz as f64
+        }
     }
 
     /// Deterministic parallel `y ← A x`, bit-for-bit identical to [`Csr::spmv`] across all thread counts.
@@ -1627,9 +1712,14 @@ impl fmt::Display for Csr64Error {
         match self {
             Self::BadIndptr(m) => write!(f, "invalid u64 indptr: {m}"),
             Self::LengthMismatch => write!(f, "indices/values length does not match u64 indptr"),
-            Self::RowOutOfRange { row, nrows } => write!(f, "row {row} out of range (nrows = {nrows})"),
+            Self::RowOutOfRange { row, nrows } => {
+                write!(f, "row {row} out of range (nrows = {nrows})")
+            }
             Self::ColumnOutOfRange { row, col, ncols } => {
-                write!(f, "column {col} out of range in row {row} (ncols = {ncols})")
+                write!(
+                    f,
+                    "column {col} out of range in row {row} (ncols = {ncols})"
+                )
             }
             Self::AllocationOverflow => write!(f, "matrix storage overflows host usize"),
             Self::DimensionMismatch => write!(f, "vector lengths do not match Csr64 dimensions"),
@@ -1659,7 +1749,9 @@ impl<T: Scalar> Csr64<T> {
         values: Vec<T>,
     ) -> Result<Self, Csr64Error> {
         let nrows_usize = usize::try_from(nrows).map_err(|_| Csr64Error::AllocationOverflow)?;
-        let expected_indptr = nrows_usize.checked_add(1).ok_or(Csr64Error::AllocationOverflow)?;
+        let expected_indptr = nrows_usize
+            .checked_add(1)
+            .ok_or(Csr64Error::AllocationOverflow)?;
         if indptr.len() != expected_indptr {
             return Err(Csr64Error::BadIndptr("length must be nrows + 1"));
         }
@@ -1679,32 +1771,54 @@ impl<T: Scalar> Csr64<T> {
             let hi = indptr[row + 1] as usize;
             for &c in &indices[lo..hi] {
                 if c >= ncols {
-                    return Err(Csr64Error::ColumnOutOfRange { row: row as u64, col: c, ncols });
+                    return Err(Csr64Error::ColumnOutOfRange {
+                        row: row as u64,
+                        col: c,
+                        ncols,
+                    });
                 }
             }
         }
-        Ok(Self { nrows, ncols, indptr, indices, values })
+        Ok(Self {
+            nrows,
+            ncols,
+            indptr,
+            indices,
+            values,
+        })
     }
 
     /// Builds a `Csr64` from `(row, col, value)` 64-bit triplets; duplicates are summed and
     /// columns are sorted in ascending order within every row.
     ///
     /// Memory is `O(nrows + triplets.len())` regardless of `ncols`, supporting `ncols > u32::MAX`.
-    pub fn from_triplets64(nrows: u64, ncols: u64, triplets: &[(u64, u64, T)]) -> Result<Self, Csr64Error> {
+    pub fn from_triplets64(
+        nrows: u64,
+        ncols: u64,
+        triplets: &[(u64, u64, T)],
+    ) -> Result<Self, Csr64Error> {
         let nrows_usize = usize::try_from(nrows).map_err(|_| Csr64Error::AllocationOverflow)?;
-        let count_len = nrows_usize.checked_add(1).ok_or(Csr64Error::AllocationOverflow)?;
+        let count_len = nrows_usize
+            .checked_add(1)
+            .ok_or(Csr64Error::AllocationOverflow)?;
         let mut count = vec![0usize; count_len];
         for &(r, c, _) in triplets {
             if r >= nrows {
                 return Err(Csr64Error::RowOutOfRange { row: r, nrows });
             }
             if c >= ncols {
-                return Err(Csr64Error::ColumnOutOfRange { row: r, col: c, ncols });
+                return Err(Csr64Error::ColumnOutOfRange {
+                    row: r,
+                    col: c,
+                    ncols,
+                });
             }
             count[r as usize + 1] += 1;
         }
         for i in 0..nrows_usize {
-            count[i + 1] = count[i + 1].checked_add(count[i]).ok_or(Csr64Error::AllocationOverflow)?;
+            count[i + 1] = count[i + 1]
+                .checked_add(count[i])
+                .ok_or(Csr64Error::AllocationOverflow)?;
         }
         let mut next = count.clone();
         let mut entries = vec![(0u64, T::ZERO); triplets.len()];
@@ -1898,7 +2012,8 @@ mod sec20_device_tests {
 
     #[test]
     fn sec20_device_trait_errors_propagate_without_panicking() {
-        let a = Csr::from_triplets(4, 4, &[(0, 0, 2.0), (1, 1, 2.0), (2, 2, 2.0), (3, 3, 2.0)]).unwrap();
+        let a = Csr::from_triplets(4, 4, &[(0, 0, 2.0), (1, 1, 2.0), (2, 2, 2.0), (3, 3, 2.0)])
+            .unwrap();
         let b = CpuVec::new(vec![1.0; 4]);
         let mut x = CpuVec::new(vec![0.0; 4]);
 
@@ -1910,11 +2025,17 @@ mod sec20_device_tests {
         assert_eq!(cg_info.reason, ConvergedReason::DivergedBreakdown);
 
         let fail_op = FailingOp(4);
-        assert!(try_fgmres_vec(&fail_op, &FailingPc, &b, &mut x, &GmresOptions::default()).is_err());
+        assert!(
+            try_fgmres_vec(&fail_op, &FailingPc, &b, &mut x, &GmresOptions::default()).is_err()
+        );
         let fg_info = fgmres_vec(&fail_op, &FailingPc, &b, &mut x, &GmresOptions::default());
         assert_eq!(fg_info.reason, ConvergedReason::DivergedBreakdown);
 
-        let opts = LobpcgOptions { block: 1, max_it: 4, ..LobpcgOptions::new(1) };
+        let opts = LobpcgOptions {
+            block: 1,
+            max_it: 4,
+            ..LobpcgOptions::new(1)
+        };
         let eig_res = lobpcg_vec(
             &fail_op,
             Option::<&FailingOp>::None,

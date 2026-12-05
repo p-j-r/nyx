@@ -25,9 +25,14 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use nyx_physics::{CellField, Discretisation, Error, FieldFrame, Mesh, SolveResult};
+use femcore::fem_mixed::{
+    facet_lagrange_shape, facet_rule_mixed, facet_vertices_to_cell_ref, lagrange_shape_into, LagrangeSpace,
+};
+use femcore::mesh::mixed::{cell_local_quad_faces, cell_local_tri_faces, FacetType, MixedDiscretisation, QUAD_EDGES};
+use femcore::transfer::{SourceMesh, TransferIndex, TransferOptions};
+use nyx_physics::{CellField, Error, FieldFrame, Mesh, SolveResult};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
@@ -329,31 +334,14 @@ impl FieldSelection {
     }
 }
 
-/// Interpolates the selected per-cell complex fields at any point of a cell of `discretise(mesh)`.
+/// Interpolates the selected per-cell complex fields at any point of a cell of `MixedDiscretisation`.
 pub struct CellSampler<'a> {
-    disc: Discretisation,
+    disc: MixedDiscretisation,
+    space: LagrangeSpace,
     nloc: usize,
     e: [&'a CellField; 3],
     h: Option<[&'a CellField; 3]>,
     value: Option<f64>,
-}
-
-fn shape_fn(nloc: usize, l: &[f64; 4], out: &mut [f64; 10]) -> usize {
-    if nloc == 4 {
-        out[..4].copy_from_slice(l);
-        return 4;
-    }
-    for i in 0..4 {
-        out[i] = l[i] * (2.0 * l[i] - 1.0);
-    }
-    let mut k = 4;
-    for i in 0..4 {
-        for j in i + 1..4 {
-            out[k] = 4.0 * l[i] * l[j];
-            k += 1;
-        }
-    }
-    10
 }
 
 impl<'a> CellSampler<'a> {
@@ -386,14 +374,9 @@ impl<'a> CellSampler<'a> {
             (Some(a), Some(b), Some(c)) => Some([a, b, c]),
             _ => None,
         };
-        let disc = nyx_physics::discretise(mesh)?;
+        let disc = crate::resolve_result_mixed(mesh, result)?;
         let nloc = e[0].nloc;
-        if nloc != 4 && nloc != 10 {
-            return Err(Error::invalid(format!(
-                "per-cell field '{}' has nloc {nloc}; P1 (4) or P2 (10) expected",
-                e[0].name
-            )));
-        }
+        let space = crate::infer_cell_field_space(&disc, nloc)?;
         let want = disc.n_cells() * nloc;
         for f in e.iter().chain(h.iter().flatten()) {
             if f.nloc != nloc || f.re.len() != want || !(f.im.is_empty() || f.im.len() == want) {
@@ -406,11 +389,11 @@ impl<'a> CellSampler<'a> {
                 )));
             }
         }
-        Ok(CellSampler { disc, nloc, e, h, value: sol.value })
+        Ok(CellSampler { disc, space, nloc, e, h, value: sol.value })
     }
 
     /// The discretised mesh the per-cell fields live on.
-    pub fn disc(&self) -> &Discretisation {
+    pub fn disc(&self) -> &MixedDiscretisation {
         &self.disc
     }
     pub fn has_h(&self) -> bool {
@@ -425,17 +408,28 @@ impl<'a> CellSampler<'a> {
         (self.e.iter().map(|f| f.name.clone()).collect(), self.h.iter().flatten().map(|f| f.name.clone()).collect())
     }
 
-    /// `(E, H)` in cell `cell` at barycentric coordinates `lam` (H is zero when the result carries none).
-    pub fn eval(&self, cell: usize, lam: &[f64; 4]) -> (CVec3, CVec3) {
-        let mut nf = [0.0; 10];
-        let n = shape_fn(self.nloc, lam, &mut nf);
+    /// `(E, H)` in cell `cell` at reference coordinates `xi` (H is zero when the result carries none).
+    pub fn eval(&self, cell: usize, xi: &[f64; 3]) -> (CVec3, CVec3) {
+        let mut nf = Vec::with_capacity(self.nloc);
+        let mut dxi = Vec::with_capacity(self.nloc);
+        self.eval_with_scratch(cell, xi, &mut nf, &mut dxi)
+    }
+
+    fn eval_with_scratch(
+        &self,
+        cell: usize,
+        xi: &[f64; 3],
+        nf: &mut Vec<f64>,
+        dxi: &mut Vec<[f64; 3]>,
+    ) -> (CVec3, CVec3) {
+        lagrange_shape_into(self.disc.cell_type(cell), self.space, xi, nf, dxi);
         let base = cell * self.nloc;
         let val = |f: &CellField| {
             let mut z = C64::ZERO;
-            for a in 0..n {
+            for (a, &na) in nf.iter().enumerate() {
                 let i = base + a;
-                z.re += nf[a] * f.re.get(i).copied().unwrap_or(0.0);
-                z.im += nf[a] * f.im.get(i).copied().unwrap_or(0.0);
+                z.re += na * f.re.get(i).copied().unwrap_or(0.0);
+                z.im += na * f.im.get(i).copied().unwrap_or(0.0);
             }
             z
         };
@@ -448,8 +442,7 @@ impl<'a> CellSampler<'a> {
     }
 
     fn vtx(&self, i: u32) -> [f64; 3] {
-        let p = self.disc.point(i as usize);
-        [p[0], p[1], p[2]]
+        self.disc.point3(i as usize)
     }
 }
 
@@ -528,130 +521,287 @@ const TRI_Q: [([f64; 3], f64); 7] = [
 
 const NONE: u32 = u32::MAX;
 
-fn face_key(v: [u32; 3]) -> [u32; 3] {
-    let mut k = v;
-    k.sort_unstable();
+fn face_key(v: &[u32]) -> [u32; 4] {
+    let mut k = [NONE; 4];
+    k[..v.len()].copy_from_slice(v);
+    k[..v.len()].sort_unstable();
     k
 }
 
-/// Local vertex triples of the four faces of a tetrahedron (face `k` is opposite vertex `k`).
-const TET_FACES: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
+fn quad4_rule_deg5() -> &'static femcore::fem_mixed::MixedFacetRule {
+    static RULE: std::sync::OnceLock<femcore::fem_mixed::MixedFacetRule> = std::sync::OnceLock::new();
+    RULE.get_or_init(|| facet_rule_mixed(FacetType::Quad4, 5))
+}
 
-/// Cells sharing every face (`NONE` for a missing second cell).
-fn face_map(m: &Discretisation) -> HashMap<[u32; 3], [u32; 2]> {
-    let mut map: HashMap<[u32; 3], [u32; 2]> = HashMap::with_capacity(m.n_cells() * 2);
+/// Cells sharing every 3D face (`NONE` for a missing second cell).
+fn face_map(m: &MixedDiscretisation) -> HashMap<[u32; 4], [u32; 2]> {
+    let mut map: HashMap<[u32; 4], [u32; 2]> = HashMap::with_capacity(m.n_cells() * 3);
+    let mut push = |fv: &[u32], c: u32| {
+        let e = map.entry(face_key(fv)).or_insert([NONE, NONE]);
+        if e[0] == NONE {
+            e[0] = c;
+        } else if e[1] == NONE {
+            e[1] = c;
+        }
+    };
     for c in 0..m.n_cells() {
+        let ct = m.cell_type(c);
         let v = m.cell(c);
-        for f in TET_FACES {
-            let e = map.entry(face_key([v[f[0]], v[f[1]], v[f[2]]])).or_insert([NONE, NONE]);
-            if e[0] == NONE {
-                e[0] = c as u32;
-            } else if e[1] == NONE {
-                e[1] = c as u32;
-            }
+        for tf in cell_local_tri_faces(ct) {
+            push(&[v[tf[0]], v[tf[1]], v[tf[2]]], c as u32);
+        }
+        for qf in cell_local_quad_faces(ct) {
+            push(&[v[qf[0]], v[qf[1]], v[qf[2]], v[qf[3]]], c as u32);
         }
     }
     map
 }
 
-fn local_positions(cell: &[u32], verts: &[u32; 3]) -> Option<[usize; 3]> {
-    let mut out = [0; 3];
-    for (k, v) in verts.iter().enumerate() {
-        out[k] = cell.iter().position(|x| x == v)?;
-    }
-    Some(out)
-}
-
 impl CellSampler<'_> {
-    /// Quadrature samples of triangle `verts` with normal `n`, the fields averaged over `cells`; returns the area.
-    fn push_face(&self, out: &mut Vec<SurfaceSample>, verts: [u32; 3], cells: &[usize], n: [f64; 3]) -> f64 {
-        let p = [self.vtx(verts[0]), self.vtx(verts[1]), self.vtx(verts[2])];
-        let flat_area = 0.5 * norm3(cross3(sub3(p[1], p[0]), sub3(p[2], p[0])));
-        let locs: Vec<(usize, [usize; 3])> =
-            cells.iter().filter_map(|&c| local_positions(self.disc.cell(c), &verts).map(|l| (c, l))).collect();
-        if locs.is_empty() || flat_area <= 0.0 {
+    fn eval_face_fields_at(
+        &self,
+        verts: &[u32],
+        cells: &[usize],
+        uv: [f64; 2],
+        nf: &mut Vec<f64>,
+        dxi: &mut Vec<[f64; 3]>,
+    ) -> (CVec3, CVec3) {
+        let inv = 1.0 / (cells.len() as f64);
+        let mut e = [C64::ZERO; 3];
+        let mut h = [C64::ZERO; 3];
+        for &c in cells {
+            let Some(xi) = facet_vertices_to_cell_ref(&self.disc, c, verts, uv) else {
+                continue;
+            };
+            let (ec, hc) = self.eval_with_scratch(c, &xi, nf, dxi);
+            for k in 0..3 {
+                e[k] += ec[k] * inv;
+                h[k] += hc[k] * inv;
+            }
+        }
+        (e, h)
+    }
+
+    /// Quadrature samples of face `verts` (`Tri3` or `Quad4`) with normal `n`, fields averaged over `cells`; returns the area.
+    fn push_face(&self, out: &mut Vec<SurfaceSample>, verts: &[u32], cells: &[usize], n: [f64; 3]) -> f64 {
+        let valid_cells: Vec<usize> = cells
+            .iter()
+            .copied()
+            .filter(|&c| facet_vertices_to_cell_ref(&self.disc, c, verts, [0.0, 0.0]).is_some())
+            .collect();
+        if valid_cells.is_empty() {
             return 0.0;
         }
-        let curved = self
-            .disc
-            .cell_is_curved(locs[0].0)
-            .then(|| (femcore::fem::CurvedTet::new(self.disc.cell_geometry_nodes(locs[0].0)), locs[0].1));
-        let inv = 1.0 / locs.len() as f64;
+        let mut nf = Vec::with_capacity(self.nloc);
+        let mut dxi = Vec::with_capacity(self.nloc);
         let mut area_acc = 0.0;
-        for (xi, wq) in TRI_Q {
-            let (x, area_q, n_q) = match &curved {
-                Some((ct, lf)) => {
-                    let mut lam4 = [0.0; 4];
-                    for i in 0..3 {
-                        lam4[lf[i]] = xi[i];
+
+        if verts.len() == 3 {
+            let p = [self.vtx(verts[0]), self.vtx(verts[1]), self.vtx(verts[2])];
+            let flat_area = 0.5 * norm3(cross3(sub3(p[1], p[0]), sub3(p[2], p[0])));
+            if flat_area <= 0.0 {
+                return 0.0;
+            }
+            let e01 = self.disc.edge_index(verts[0], verts[1]).and_then(|eid| self.disc.edge_node(eid));
+            let e02 = self.disc.edge_index(verts[0], verts[2]).and_then(|eid| self.disc.edge_node(eid));
+            let e12 = self.disc.edge_index(verts[1], verts[2]).and_then(|eid| self.disc.edge_node(eid));
+            let any_curved = e01.is_some() || e02.is_some() || e12.is_some();
+            let cnodes = if any_curved {
+                let mid = |opt: Option<[f64; 3]>, a: [f64; 3], b: [f64; 3]| {
+                    opt.unwrap_or([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])])
+                };
+                Some([p[0], p[1], p[2], mid(e01, p[0], p[1]), mid(e02, p[0], p[2]), mid(e12, p[1], p[2])])
+            } else {
+                None
+            };
+
+            for (lam, wq) in TRI_Q {
+                let uv = [lam[1], lam[2]];
+                let (x, area_q, n_q) = if let Some(nodes) = &cnodes {
+                    let (phi, dphi) = facet_lagrange_shape(FacetType::Tri3, LagrangeSpace::Order2Serendipity, &uv);
+                    let mut x = [0.0; 3];
+                    let mut t0 = [0.0; 3];
+                    let mut t1 = [0.0; 3];
+                    for (a, node) in nodes.iter().enumerate() {
+                        for k in 0..3 {
+                            x[k] += phi[a] * node[k];
+                            t0[k] += dphi[a][0] * node[k];
+                            t1[k] += dphi[a][1] * node[k];
+                        }
                     }
-                    let d = ct.dx_dlam(&lam4);
-                    let nr = cross3(sub3(d[lf[1]], d[lf[0]]), sub3(d[lf[2]], d[lf[0]]));
+                    let nr = cross3(t0, t1);
                     let nl = norm3(nr);
                     if nl > 1e-30 {
                         let mut nq = [nr[0] / nl, nr[1] / nl, nr[2] / nl];
                         if dot3(nq, n) < 0.0 {
                             nq = scale3(nq, -1.0);
                         }
-                        (ct.position(&lam4), 0.5 * nl, nq)
+                        (x, 0.5 * nl, nq)
                     } else {
-                        (ct.position(&lam4), flat_area, n)
+                        (x, flat_area, n)
                     }
-                }
-                None => {
+                } else {
                     let mut x = [0.0; 3];
                     for i in 0..3 {
                         for k in 0..3 {
-                            x[k] += xi[i] * p[i][k];
+                            x[k] += lam[i] * p[i][k];
                         }
                     }
                     (x, flat_area, n)
-                }
-            };
-            let mut e = [C64::ZERO; 3];
-            let mut h = [C64::ZERO; 3];
-            for &(c, loc) in &locs {
-                let mut lam = [0.0; 4];
-                for i in 0..3 {
-                    lam[loc[i]] = xi[i];
-                }
-                let (ec, hc) = self.eval(c, &lam);
-                for k in 0..3 {
-                    e[k] += ec[k] * inv;
-                    h[k] += hc[k] * inv;
-                }
+                };
+                let (e, h) = self.eval_face_fields_at(verts, &valid_cells, uv, &mut nf, &mut dxi);
+                let w = wq * area_q;
+                area_acc += w;
+                out.push(SurfaceSample { x, w, n: n_q, e, h });
             }
-            let w = wq * area_q;
-            area_acc += w;
-            out.push(SurfaceSample { x, w, n: n_q, e, h });
+            return area_acc;
         }
-        area_acc
+
+        if verts.len() == 4 {
+            let p = [self.vtx(verts[0]), self.vtx(verts[1]), self.vtx(verts[2]), self.vtx(verts[3])];
+            let flat_nr = cross3(sub3(p[2], p[0]), sub3(p[3], p[1]));
+            let flat_norm = norm3(flat_nr);
+            if flat_norm <= 0.0 {
+                return 0.0;
+            }
+            let flat_area = 0.5 * flat_norm;
+            let qf_id = self.disc.quad_face_index([verts[0], verts[1], verts[2], verts[3]]);
+            let qfn = qf_id.and_then(|id| self.disc.quad_face_node(id));
+            let emids = [
+                self.disc.edge_index(verts[0], verts[1]).and_then(|e| self.disc.edge_node(e)),
+                self.disc.edge_index(verts[1], verts[2]).and_then(|e| self.disc.edge_node(e)),
+                self.disc.edge_index(verts[2], verts[3]).and_then(|e| self.disc.edge_node(e)),
+                self.disc.edge_index(verts[3], verts[0]).and_then(|e| self.disc.edge_node(e)),
+            ];
+            let any_curved = qfn.is_some() || emids.iter().any(Option::is_some);
+            let (f_space, qnodes) = if any_curved {
+                let mut ns = p.to_vec();
+                for (k, &(i, j)) in QUAD_EDGES.iter().enumerate() {
+                    ns.push(emids[k].unwrap_or([
+                        0.5 * (p[i][0] + p[j][0]),
+                        0.5 * (p[i][1] + p[j][1]),
+                        0.5 * (p[i][2] + p[j][2]),
+                    ]));
+                }
+                if let Some(c) = qfn {
+                    ns.push(c);
+                    (LagrangeSpace::Order2Tensor, ns)
+                } else {
+                    (LagrangeSpace::Order2Serendipity, ns)
+                }
+            } else {
+                (LagrangeSpace::Order1, p.to_vec())
+            };
+
+            let rule = quad4_rule_deg5();
+            for (&uv, &wq) in rule.pts.iter().zip(&rule.w) {
+                let (phi, dphi) = facet_lagrange_shape(FacetType::Quad4, f_space, &uv);
+                let mut x = [0.0; 3];
+                let mut t0 = [0.0; 3];
+                let mut t1 = [0.0; 3];
+                for (a, node) in qnodes.iter().enumerate() {
+                    for k in 0..3 {
+                        x[k] += phi[a] * node[k];
+                        t0[k] += dphi[a][0] * node[k];
+                        t1[k] += dphi[a][1] * node[k];
+                    }
+                }
+                let nr = cross3(t0, t1);
+                let ds = norm3(nr);
+                let (ds_q, n_q) = if ds > 1e-30 {
+                    let mut nq = [nr[0] / ds, nr[1] / ds, nr[2] / ds];
+                    if dot3(nq, n) < 0.0 {
+                        nq = scale3(nq, -1.0);
+                    }
+                    (ds, nq)
+                } else {
+                    (0.25 * flat_area, n)
+                };
+                let (e, h) = self.eval_face_fields_at(verts, &valid_cells, uv, &mut nf, &mut dxi);
+                let w = wq * ds_q;
+                area_acc += w;
+                out.push(SurfaceSample { x, w, n: n_q, e, h });
+            }
+            return area_acc;
+        }
+
+        0.0
     }
 
-    /// The unit normal of triangle `verts` oriented so that it points away from `from`.
-    fn oriented_normal(&self, verts: [u32; 3], from: [f64; 3]) -> [f64; 3] {
-        let p = [self.vtx(verts[0]), self.vtx(verts[1]), self.vtx(verts[2])];
-        let n = unit3(cross3(sub3(p[1], p[0]), sub3(p[2], p[0]))).unwrap_or([0.0, 0.0, 1.0]);
-        let c =
-            scale3([p[0][0] + p[1][0] + p[2][0], p[0][1] + p[1][1] + p[2][1], p[0][2] + p[1][2] + p[2][2]], 1.0 / 3.0);
-        if dot3(n, sub3(c, from)) < 0.0 {
-            scale3(n, -1.0)
+    fn face_area_and_center(&self, verts: &[u32]) -> (f64, [f64; 3]) {
+        if verts.len() == 3 {
+            let p = [self.vtx(verts[0]), self.vtx(verts[1]), self.vtx(verts[2])];
+            let a = 0.5 * norm3(cross3(sub3(p[1], p[0]), sub3(p[2], p[0])));
+            let c = scale3(
+                [p[0][0] + p[1][0] + p[2][0], p[0][1] + p[1][1] + p[2][1], p[0][2] + p[1][2] + p[2][2]],
+                1.0 / 3.0,
+            );
+            (a, c)
+        } else if verts.len() == 4 {
+            let p = [self.vtx(verts[0]), self.vtx(verts[1]), self.vtx(verts[2]), self.vtx(verts[3])];
+            let a = 0.5 * norm3(cross3(sub3(p[2], p[0]), sub3(p[3], p[1])));
+            let c = scale3(
+                [
+                    p[0][0] + p[1][0] + p[2][0] + p[3][0],
+                    p[0][1] + p[1][1] + p[2][1] + p[3][1],
+                    p[0][2] + p[1][2] + p[2][2] + p[3][2],
+                ],
+                0.25,
+            );
+            (a, c)
         } else {
-            n
+            (0.0, [0.0; 3])
         }
     }
 
-    fn opposite_vertex(&self, cell: usize, verts: &[u32; 3]) -> [f64; 3] {
+    /// The unit normal of face `verts` (`Tri3` or `Quad4`) oriented so that it points away from `from`.
+    fn oriented_normal(&self, verts: &[u32], from: [f64; 3]) -> [f64; 3] {
+        let (n_raw, c) = if verts.len() == 3 {
+            let p = [self.vtx(verts[0]), self.vtx(verts[1]), self.vtx(verts[2])];
+            let n = unit3(cross3(sub3(p[1], p[0]), sub3(p[2], p[0]))).unwrap_or([0.0, 0.0, 1.0]);
+            let c = scale3(
+                [p[0][0] + p[1][0] + p[2][0], p[0][1] + p[1][1] + p[2][1], p[0][2] + p[1][2] + p[2][2]],
+                1.0 / 3.0,
+            );
+            (n, c)
+        } else {
+            let p = [self.vtx(verts[0]), self.vtx(verts[1]), self.vtx(verts[2]), self.vtx(verts[3])];
+            let n = unit3(cross3(sub3(p[2], p[0]), sub3(p[3], p[1]))).unwrap_or([0.0, 0.0, 1.0]);
+            let c = scale3(
+                [
+                    p[0][0] + p[1][0] + p[2][0] + p[3][0],
+                    p[0][1] + p[1][1] + p[2][1] + p[3][1],
+                    p[0][2] + p[1][2] + p[2][2] + p[3][2],
+                ],
+                0.25,
+            );
+            (n, c)
+        };
+        if dot3(n_raw, sub3(c, from)) < 0.0 {
+            scale3(n_raw, -1.0)
+        } else {
+            n_raw
+        }
+    }
+
+    fn cell_centroid(&self, cell: usize) -> [f64; 3] {
         let v = self.disc.cell(cell);
-        let o = v.iter().copied().find(|x| !verts.contains(x)).unwrap_or(v[0]);
-        self.vtx(o)
+        let mut cen = [0.0; 3];
+        let inv = 1.0 / (v.len().max(1) as f64);
+        for &vi in v {
+            let p = self.vtx(vi);
+            for k in 0..3 {
+                cen[k] += p[k] * inv;
+            }
+        }
+        cen
     }
 
     /// Mesh faces on the plane `x[axis] = pos` inside the rectangle `[lo, hi]` of `(u, v)`; returns (area, faces).
     #[allow(clippy::too_many_arguments)]
     fn plane_faces(
         &self,
-        fm: &HashMap<[u32; 3], [u32; 2]>,
+        fm: &HashMap<[u32; 4], [u32; 2]>,
         axis: usize,
         pos: f64,
         lo: [f64; 2],
@@ -662,31 +812,37 @@ impl CellSampler<'_> {
     ) -> (f64, usize) {
         let (iu, iv) = uv_axes(axis);
         let n = scale3(unit_axis(axis), n_sign);
-        let mut seen: HashSet<[u32; 3]> = HashSet::new();
+        let mut seen: HashSet<[u32; 4]> = HashSet::new();
         let (mut area, mut count) = (0.0, 0);
+        let mut check_face = |verts: &[u32]| {
+            if verts.iter().any(|&vi| (self.vtx(vi)[axis] - pos).abs() > tol) {
+                return;
+            }
+            let inv = 1.0 / (verts.len() as f64);
+            let cu: f64 = verts.iter().map(|&vi| self.vtx(vi)[iu] * inv).sum();
+            let cv: f64 = verts.iter().map(|&vi| self.vtx(vi)[iv] * inv).sum();
+            if cu < lo[0] - tol || cu > hi[0] + tol || cv < lo[1] - tol || cv > hi[1] + tol {
+                return;
+            }
+            let key = face_key(verts);
+            if !seen.insert(key) {
+                return;
+            }
+            let cells: Vec<usize> = fm
+                .get(&key)
+                .map(|e| e.iter().filter(|&&x| x != NONE).map(|&x| x as usize).collect())
+                .unwrap_or_default();
+            area += self.push_face(out, verts, &cells, n);
+            count += 1;
+        };
         for c in 0..self.disc.n_cells() {
+            let ct = self.disc.cell_type(c);
             let v = self.disc.cell(c);
-            for f in TET_FACES {
-                let verts = [v[f[0]], v[f[1]], v[f[2]]];
-                let p = [self.vtx(verts[0]), self.vtx(verts[1]), self.vtx(verts[2])];
-                if p.iter().any(|q| (q[axis] - pos).abs() > tol) {
-                    continue;
-                }
-                let cu = (p[0][iu] + p[1][iu] + p[2][iu]) / 3.0;
-                let cv = (p[0][iv] + p[1][iv] + p[2][iv]) / 3.0;
-                if cu < lo[0] - tol || cu > hi[0] + tol || cv < lo[1] - tol || cv > hi[1] + tol {
-                    continue;
-                }
-                let key = face_key(verts);
-                if !seen.insert(key) {
-                    continue;
-                }
-                let cells: Vec<usize> = fm
-                    .get(&key)
-                    .map(|e| e.iter().filter(|&&x| x != NONE).map(|&x| x as usize).collect())
-                    .unwrap_or_default();
-                area += self.push_face(out, verts, &cells, n);
-                count += 1;
+            for tf in cell_local_tri_faces(ct) {
+                check_face(&[v[tf[0]], v[tf[1]], v[tf[2]]]);
+            }
+            for qf in cell_local_quad_faces(ct) {
+                check_face(&[v[qf[0]], v[qf[1]], v[qf[2]], v[qf[3]]]);
             }
         }
         (area, count)
@@ -709,10 +865,12 @@ impl CellSampler<'_> {
         let pts = plane_grid_points(axis, pos, lo, hi, nuv);
         let mut outside = 0;
         let mut area = 0.0;
+        let mut nf = Vec::with_capacity(self.nloc);
+        let mut dxi = Vec::with_capacity(self.nloc);
         for (x, w) in pts {
             match loc.locate(x) {
-                Some((c, lam)) => {
-                    let (e, h) = self.eval(c, &lam);
+                Some((c, xi)) => {
+                    let (e, h) = self.eval_with_scratch(c, &xi, &mut nf, &mut dxi);
                     out.push(SurfaceSample { x, w, n, e, h });
                     area += w;
                 }
@@ -724,7 +882,7 @@ impl CellSampler<'_> {
 
     /// A default grid spacing: half the mean edge length of the mesh (the P2 node spacing).
     pub(crate) fn default_h(&self) -> f64 {
-        let edges = self.disc.edges();
+        let edges = &self.disc.edges;
         if edges.is_empty() {
             return 1.0;
         }
@@ -763,126 +921,24 @@ pub fn plane_grid_points(axis: usize, pos: f64, lo: [f64; 2], hi: [f64; 2], nuv:
     out
 }
 
-/// Point location in a tetrahedral mesh through a uniform grid of bins.
+/// Point location in a 3D [`MixedDiscretisation`] via [`TransferIndex`].
 pub(crate) struct Locator<'m> {
-    m: &'m Discretisation,
-    lo: [f64; 3],
-    size: [f64; 3],
-    dims: [usize; 3],
-    start: Vec<usize>,
-    items: Vec<u32>,
+    index: Option<TransferIndex<'m>>,
 }
 
 impl<'m> Locator<'m> {
-    pub(crate) fn new(m: &'m Discretisation) -> Locator<'m> {
-        let (lo, hi) = m.bbox();
-        let ext = [(hi[0] - lo[0]).max(1e-300), (hi[1] - lo[1]).max(1e-300), (hi[2] - lo[2]).max(1e-300)];
-        let nb = m.n_cells().max(1) as f64;
-        let s = (ext[0] * ext[1] * ext[2] / nb).cbrt().max(1e-300);
-        let dims = [0, 1, 2].map(|k| ((ext[k] / s).ceil() as usize).clamp(1, 512));
-        let size = [0, 1, 2].map(|k| ext[k] / dims[k] as f64);
-        let mut loc = Locator { m, lo, size, dims, start: Vec::new(), items: Vec::new() };
-        let nbins = dims[0] * dims[1] * dims[2];
-        let ranges: Vec<([usize; 3], [usize; 3])> = (0..m.n_cells()).map(|c| loc.cell_range(c)).collect();
-        let mut count = vec![0usize; nbins + 1];
-        for (a, b) in &ranges {
-            for k in a[2]..=b[2] {
-                for j in a[1]..=b[1] {
-                    for i in a[0]..=b[0] {
-                        count[loc.bin(i, j, k) + 1] += 1;
-                    }
-                }
-            }
+    pub(crate) fn new(m: &'m MixedDiscretisation) -> Locator<'m> {
+        if m.n_cells() == 0 {
+            return Locator { index: None };
         }
-        for i in 0..nbins {
-            count[i + 1] += count[i];
-        }
-        let mut cursor = count.clone();
-        let mut items = vec![0u32; count[nbins]];
-        for (c, (a, b)) in ranges.iter().enumerate() {
-            for k in a[2]..=b[2] {
-                for j in a[1]..=b[1] {
-                    for i in a[0]..=b[0] {
-                        let bi = loc.bin(i, j, k);
-                        items[cursor[bi]] = c as u32;
-                        cursor[bi] += 1;
-                    }
-                }
-            }
-        }
-        loc.start = count;
-        loc.items = items;
-        loc
+        let opts = TransferOptions { inside_tol: 1e-8, snap_rel: 0.0, ..Default::default() };
+        Locator { index: TransferIndex::new(SourceMesh::Mixed(m), &BTreeMap::new(), opts).ok() }
     }
 
-    fn bin(&self, i: usize, j: usize, k: usize) -> usize {
-        (k * self.dims[1] + j) * self.dims[0] + i
-    }
-
-    fn index(&self, x: f64, k: usize) -> usize {
-        let t = ((x - self.lo[k]) / self.size[k]).floor();
-        if t <= 0.0 {
-            0
-        } else {
-            (t as usize).min(self.dims[k] - 1)
-        }
-    }
-
-    fn cell_range(&self, c: usize) -> ([usize; 3], [usize; 3]) {
-        let mut a = [usize::MAX; 3];
-        let mut b = [0; 3];
-        for &v in self.m.cell(c) {
-            let p = self.m.point(v as usize);
-            for k in 0..3 {
-                let i = self.index(p[k], k);
-                a[k] = a[k].min(i);
-                b[k] = b[k].max(i);
-            }
-        }
-        (a, b)
-    }
-
-    fn bary(&self, c: usize, x: [f64; 3]) -> [f64; 4] {
-        let v = self.m.cell(c);
-        let p = |i: usize| {
-            let q = self.m.point(v[i] as usize);
-            [q[0], q[1], q[2]]
-        };
-        let p0 = p(0);
-        let (a, b, cc) = (sub3(p(1), p0), sub3(p(2), p0), sub3(p(3), p0));
-        let det = dot3(a, cross3(b, cc));
-        if det.abs() < 1e-300 {
-            return [f64::NEG_INFINITY; 4];
-        }
-        let r = sub3(x, p0);
-        let l1 = dot3(r, cross3(b, cc)) / det;
-        let l2 = dot3(a, cross3(r, cc)) / det;
-        let l3 = dot3(a, cross3(b, r)) / det;
-        [1.0 - l1 - l2 - l3, l1, l2, l3]
-    }
-
-    /// The cell containing `x` (the one with the largest smallest barycentric coordinate) and its barycentric
-    /// coordinates, clamped to the cell; `None` outside the mesh.
-    pub(crate) fn locate(&self, x: [f64; 3]) -> Option<(usize, [f64; 4])> {
-        let b = self.bin(self.index(x[0], 0), self.index(x[1], 1), self.index(x[2], 2));
-        let mut best: Option<(usize, [f64; 4], f64)> = None;
-        for &c in &self.items[self.start[b]..self.start[b + 1]] {
-            let lam = self.bary(c as usize, x);
-            let m = lam.iter().copied().fold(f64::INFINITY, f64::min);
-            if best.as_ref().is_none_or(|bb| m > bb.2) {
-                best = Some((c as usize, lam, m));
-            }
-        }
-        let (c, lam, m) = best?;
-        if m < -1e-8 {
-            return None;
-        }
-        let mut l = lam.map(|x| x.max(0.0));
-        let s: f64 = l.iter().sum();
-        if s > 0.0 {
-            l = l.map(|x| x / s);
-        }
-        Some((c, l))
+    /// The cell containing `x` and its reference coordinates `(xi, eta, zeta)`; `None` outside the mesh.
+    pub(crate) fn locate(&self, x: [f64; 3]) -> Option<(usize, [f64; 3])> {
+        let loc = self.index.as_ref()?.locate(&x, None)?;
+        Some((loc.cell, [loc.coords[0], loc.coords[1], loc.coords[2]]))
     }
 }
 
@@ -905,18 +961,15 @@ pub fn sample_surface(sampler: &CellSampler, spec: &SurfaceSpec) -> Result<Sampl
             let mut cen = [0.0; 3];
             let mut atot = 0.0;
             for &f in &facets {
-                let v = disc.facet(f);
-                let p = [sampler.vtx(v[0]), sampler.vtx(v[1]), sampler.vtx(v[2])];
-                let a = 0.5 * norm3(cross3(sub3(p[1], p[0]), sub3(p[2], p[0])));
+                let (a, c) = sampler.face_area_and_center(disc.facet(f));
                 for k in 0..3 {
-                    cen[k] += a * (p[0][k] + p[1][k] + p[2][k]) / 3.0;
+                    cen[k] += a * c[k];
                 }
                 atot += a;
             }
             let cen = scale3(cen, 1.0 / atot.max(1e-300));
             for &f in &facets {
-                let v = disc.facet(f);
-                let verts = [v[0], v[1], v[2]];
+                let verts = disc.facet(f);
                 let cells: Vec<usize> = fm
                     .get(&face_key(verts))
                     .map(|e| e.iter().filter(|&&x| x != NONE).map(|&x| x as usize).collect())
@@ -927,7 +980,7 @@ pub fn sample_surface(sampler: &CellSampler, spec: &SurfaceSpec) -> Result<Sampl
                 let in_cell = cells.iter().copied().find(|&c| inside.contains(&disc.cell_labels[c]));
                 let reference = in_cell.or((cells.len() == 1).then_some(cells[0]));
                 let n = match reference {
-                    Some(c) => sampler.oriented_normal(verts, sampler.opposite_vertex(c, &verts)),
+                    Some(c) => sampler.oriented_normal(verts, sampler.cell_centroid(c)),
                     None => sampler.oriented_normal(verts, cen),
                 };
                 out.area += sampler.push_face(&mut out.samples, verts, &cells, n);
@@ -941,17 +994,24 @@ pub fn sample_surface(sampler: &CellSampler, spec: &SurfaceSpec) -> Result<Sampl
                 if !set.contains(&disc.cell_labels[c]) {
                     continue;
                 }
+                let ct = disc.cell_type(c);
                 let v = disc.cell(c);
-                for (k, f) in TET_FACES.iter().enumerate() {
-                    let verts = [v[f[0]], v[f[1]], v[f[2]]];
+                let cen_c = sampler.cell_centroid(c);
+                let mut check_domain_face = |verts: &[u32]| {
                     let on_surface = fm.get(&face_key(verts)).is_none_or(|e| {
                         e.iter().all(|&o| o == NONE || o as usize == c || !set.contains(&disc.cell_labels[o as usize]))
                     });
                     if on_surface {
-                        let n = sampler.oriented_normal(verts, sampler.vtx(v[k]));
+                        let n = sampler.oriented_normal(verts, cen_c);
                         out.area += sampler.push_face(&mut out.samples, verts, &[c], n);
                         out.n_elements += 1;
                     }
+                };
+                for tf in cell_local_tri_faces(ct) {
+                    check_domain_face(&[v[tf[0]], v[tf[1]], v[tf[2]]]);
+                }
+                for qf in cell_local_quad_faces(ct) {
+                    check_domain_face(&[v[qf[0]], v[qf[1]], v[qf[2]], v[qf[3]]]);
                 }
             }
             if out.samples.is_empty() {
@@ -1435,7 +1495,7 @@ pub fn medium_from_params(params: &Value, solution_value: Option<f64>) -> Result
 pub fn surface_from_params(
     surface: Option<&Value>,
     result: &SolveResult,
-    disc: &Discretisation,
+    disc: &MixedDiscretisation,
 ) -> Result<SurfaceSpec, Error> {
     let s = match surface {
         None | Some(Value::Null) => {

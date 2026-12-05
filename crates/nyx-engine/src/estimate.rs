@@ -145,6 +145,7 @@ impl Writer {
 pub struct History {
     rows: Mutex<Vec<Row>>,
     file: Mutex<Option<PathBuf>>,
+    last_meta: Mutex<Option<(PathBuf, u64, Option<std::time::SystemTime>)>>,
     writer: Mutex<Option<Writer>>,
 }
 
@@ -163,18 +164,26 @@ impl History {
     /// Keeps the rows in `path` from now on and reads the ones it holds; a line that cannot be read is skipped.
     pub fn set_file(&self, path: &Path) {
         self.flush();
+        let meta_sig = std::fs::metadata(path).ok().map(|m| (path.to_path_buf(), m.len(), m.modified().ok()));
         let mut rows = vec![];
         if let Ok(text) = std::fs::read_to_string(path) {
             rows.extend(text.lines().filter_map(|l| serde_json::from_str::<Row>(l).ok()));
         }
         *self.rows.lock().expect("history") = rows;
         *self.file.lock().expect("history") = Some(path.to_path_buf());
+        *self.last_meta.lock().expect("history") = meta_sig;
     }
 
-    /// Reads the file again: another program (the queue worker of the workspace) appends rows to it too.
+    /// Reads the file again only when its file length or mtime changed: another program (the queue worker) appends rows to it too.
     pub fn reload(&self) {
         let file = self.file.lock().expect("history").clone();
         if let Some(p) = file {
+            if let Ok(m) = std::fs::metadata(&p) {
+                let sig = (p.clone(), m.len(), m.modified().ok());
+                if self.last_meta.lock().expect("history").as_ref() == Some(&sig) {
+                    return;
+                }
+            }
             self.set_file(&p);
         }
     }

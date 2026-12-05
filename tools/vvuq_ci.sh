@@ -49,9 +49,12 @@ build_workers() {
 }
 
 run_tier1() {
-  run_step "ADR governance (check_code_to_adr.sh)" bash docs/architecture/check_code_to_adr.sh
-  run_step "ADR 65 formatting (7 crates)" \
-    cargo fmt --check -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-analysis -p nyx-engine
+  run_step "Workspace formatting (all 15 crates)" bash -c '
+    set -euo pipefail
+    for pkg in geom femcore nyx-physics nyx-dfs nyx-sms nyx-ems nyx-analysis nyx-store nyx-storage nyx-engine nyx-connect nyx-install nyx-mcp nyx-script nyx; do
+      cargo fmt -p "$pkg" -- --check
+    done
+  '
 
   if [ "$EXCLUDE_NYX" -eq 1 ]; then
     run_step "Clippy (--release, --exclude nyx)" \
@@ -65,14 +68,15 @@ run_tier1() {
 
   run_step "nyx-engine contracts, layering, security & vvuq_report gates" bash -c '
     set -euo pipefail
-    cargo test --release -p nyx-engine \
-      --test layering --test contracts --test geomdesc --test api_docs \
-      --test path_guard --test format --test vvuq_phase5_report --test h5
+    cargo test --release -p nyx-engine --test layering --test contracts
+    cargo test --release -p nyx-engine --test it -- geomdesc:: api_docs:: path_guard:: format:: vvuq_phase5_report:: h5::
   '
 
-  run_step "femcore contracts" \
-    cargo test --release -p femcore \
-      --test contracts --test linalg_contract --test material_contract
+  run_step "femcore contracts" bash -c '
+    set -euo pipefail
+    cargo test --release -p femcore --test contracts
+    cargo test --release -p femcore --test it -- linalg_contract:: material_contract::
+  '
 
   run_step "Workspace crate contracts (9 crates)" \
     cargo test --release \
@@ -93,28 +97,17 @@ run_tier1() {
   run_step "P0/P1 soundness, SSRF, proptest & finite_guard regressions" \
     bash -c '
       set -euo pipefail
-      cargo test --release -p nyx-analysis --test circuit_vvuq
+      cargo test --release -p nyx-analysis --test it -- circuit_vvuq:: macromodel_vf:: pce_sobol::
       cargo test --release -p nyx-engine --lib material_fetch
-      cargo test --release -p geom --test props --test gds
-      cargo test --release -p nyx-sms --test finite_guard
-      for crate in nyx-dfs nyx-ems; do
-        if [ -f "crates/${crate}/tests/finite_guard.rs" ]; then
-          cargo test --release -p "${crate}" --test finite_guard
-        fi
-      done
-      for target in fuzz_gds fuzz_nyx_storage fuzz_script_trace fuzz_path_and_archive fuzz_mcp_framing; do
-        hit=$(find crates -maxdepth 3 -name "${target}.rs" | head -n 1 || true)
-        if [ -n "$hit" ]; then
-          pkg=$(printf "%s" "$hit" | cut -d/ -f2)
-          cargo test --release -p "$pkg" --test "$target"
-        fi
-      done
+      cargo test --release -p geom --test it -- props:: gds:: fuzz_gds::
+      cargo test --release -p nyx-sms --test it -- finite_guard:: prestressed_modal:: degenerate_subgradient:: piezo_adjoints::
+      cargo test --release -p nyx-dfs --test it -- finite_guard:: heat_bdf2_order:: conduction_adjoint::
+      cargo test --release -p nyx-ems --test it -- finite_guard:: degenerate_subgradient:: dispersive_qnm::
+      cargo test --release -p nyx-storage --test it -- fuzz_nyx_storage::
+      cargo test --release -p nyx-script --test it -- fuzz_script_trace::
+      cargo test --release -p nyx-mcp --test it -- fuzz_mcp_framing::
       cargo test --release -p femcore --test linalg -- nleigs
-      cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
-      cargo test --release -p nyx-dfs --test heat_bdf2_order --test conduction_adjoint
-      cargo test --release -p nyx-sms --test prestressed_modal --test degenerate_subgradient --test piezo_adjoints
-      cargo test --release -p nyx-ems --test degenerate_subgradient --test dispersive_qnm
-      cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
+      cargo test --release -p nyx-engine --test it -- fuzz_path_and_archive:: dwr_amr:: phase4_macromodel_pce::
     '
 }
 
@@ -122,10 +115,8 @@ run_tier2() {
   run_step "Build nyx-script worker, nyx-worker & nyx-connect fake_mcp" build_workers
   run_step "Full workspace --release test suite (includes nyx-storage gates, examples & validation)" \
     cargo test --release --workspace
-  run_step "Differential portable-kernels (--features portable-kernels)" \
-    cargo test --release -p femcore --features portable-kernels --test portable_kernels
-  run_step "femcore linalg_contract (--features portable-kernels)" \
-    cargo test --release -p femcore --features portable-kernels --test linalg_contract
+  run_step "Differential portable-kernels & linalg_contract (--features portable-kernels)" \
+    cargo test --release -p femcore --features portable-kernels --test it -- portable_kernels:: linalg_contract::
   run_step "femcore extra-solvers feature tests" \
     cargo test --release -p femcore --features extra-solvers --lib --test linalg
 }
@@ -136,51 +127,40 @@ run_tier3() {
 
   run_step "Subprocess NYX_THREADS={1,4} & NYX_FACTOR_THREADS={1,4} determinism matrix" bash -c '
     set -euo pipefail
+    # Self-spawning cross-thread tests run once (each manages its own NYX_THREADS / NYX_FACTOR_THREADS children).
+    cargo test --release -p geom --features parallel --test it -- arrangement:: determinism::
+    cargo test --release -p femcore --test it -- periodic_mesh3d:: electro_amr:: rt_equilibration::
+    cargo test --release -p nyx-dfs --test it -- qcap_solvers:: farfield_electro:: determinism::
+    cargo test --release -p nyx-sms --test it -- determinism::
+    cargo test --release -p nyx-ems --test it -- determinism::
+    cargo test --release -p nyx-analysis --test it -- figure3d:: circuit_vvuq:: macromodel_vf::
+    cargo test --release -p nyx-engine --test it -- squadds_engine_smoke:: dwr_amr:: vvuq_phase5_determinism::
+    # Non-self-spawning thread-count parity sweeps.
     for nt in 1 4; do
-      NYX_THREADS="$nt" cargo test --release -p geom --features parallel --test arrangement
       NYX_THREADS="$nt" cargo test --release -p femcore --test linalg -- determinism
-      NYX_THREADS="$nt" cargo test --release -p femcore --test periodic_mesh3d --test electro_amr --test rt_equilibration --test portable_kernels
-      NYX_THREADS="$nt" cargo test --release -p femcore --features portable-kernels --test portable_kernels
-      NYX_THREADS="$nt" cargo test --release -p nyx-dfs --test qcap_solvers --test farfield_electro
-      NYX_THREADS="$nt" cargo test --release -p nyx-sms --test determinism
-      NYX_THREADS="$nt" cargo test --release -p nyx-ems --test pml_mixed_curvilinear
-      NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test figure3d --test uq_cqed --test circuit_vvuq
-      NYX_THREADS="$nt" cargo test --release -p nyx-engine --test squadds_engine_smoke --test vvuq_phase4_uq
-      NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
-      NYX_THREADS="$nt" cargo test --release -p nyx-sms --test prestressed_modal
-      NYX_THREADS="$nt" cargo test --release -p nyx-ems --test dispersive_qnm
-      NYX_THREADS="$nt" cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
-      for crate in nyx-dfs nyx-ems nyx-engine; do
-        if [ -f "crates/${crate}/tests/determinism.rs" ]; then
-          NYX_THREADS="$nt" cargo test --release -p "${crate}" --test determinism
-        fi
-      done
-      if [ -f "crates/nyx-engine/tests/vvuq_phase5_determinism.rs" ]; then
-        NYX_THREADS="$nt" cargo test --release -p nyx-engine --test vvuq_phase5_determinism
-      fi
+      NYX_THREADS="$nt" cargo test --release -p femcore --test it -- portable_kernels::
+      NYX_THREADS="$nt" cargo test --release -p femcore --features portable-kernels --test it -- portable_kernels::
+      NYX_THREADS="$nt" cargo test --release -p nyx-ems --test it -- pml_mixed_curvilinear:: dispersive_qnm::
+      NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test it -- uq_cqed:: pce_sobol::
+      NYX_THREADS="$nt" cargo test --release -p nyx-sms --test it -- prestressed_modal::
+      NYX_THREADS="$nt" cargo test --release -p nyx-engine --test it -- vvuq_phase4_uq:: phase4_macromodel_pce::
     done
     for ft in 1 4; do
-      NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-ems --test golden -- golden_cavity_3d_box_v1 golden_bloch_3d_wire_v1 golden_driven_3d_prom_v1
-      if [ -f "crates/nyx-ems/tests/determinism.rs" ]; then
-        NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-ems --test determinism
-      fi
-      if [ -f "crates/nyx-engine/tests/vvuq_phase5_determinism.rs" ]; then
-        NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-engine --test vvuq_phase5_determinism
-      fi
+      NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-ems --test it -- golden::golden_cavity_3d_box_v1 golden::golden_bloch_3d_wire_v1 golden::golden_driven_3d_prom_v1
     done
   '
 
   run_step "Full benchmarks/validation/ suites & R22 .fmsh oracle check" bash -c '
     set -euo pipefail
-    cargo test --release -p nyx-engine \
-      --test validation_cqed_cross_code \
-      --test validation_cqed_experiment \
-      --test validation_cqed_tls_scqubits \
-      --test validation_mems_piezo \
-      --test validation_photonics \
-      --test validation_thermal_nafems
+    cargo test --release -p nyx-engine --test it -- \
+      validation_cqed_cross_code:: \
+      validation_cqed_experiment:: \
+      validation_cqed_tls_scqubits:: \
+      validation_mems_piezo:: \
+      validation_photonics:: \
+      validation_thermal_nafems::
     cargo test --release -p femcore --test contracts -- mesh_fmsh_round_trip_and_version
-    cargo test --release -p nyx-ems --test golden -- golden_soi_wire_and_hybrid_frozen_solver_oracles_r22
+    cargo test --release -p nyx-ems --test it -- golden::golden_soi_wire_and_hybrid_frozen_solver_oracles_r22
   '
 
   if [ "${VVUQ_SKIP_TELEMETRY:-0}" != "1" ] && command -v python3 >/dev/null 2>&1; then

@@ -127,7 +127,10 @@ pub struct CylPmlMesh2d {
 }
 
 /// Extrudes the circular boundary `r = R_in` of `phys` radially into `N_r` concentric rings of [`CellType::Quad`].
-pub fn build_pml_annulus_2d(phys: &SimplexMesh<2>, spec: &CylPmlSpec2d) -> Result<CylPmlMesh2d, String> {
+pub fn build_pml_annulus_2d(
+    phys: &SimplexMesh<2>,
+    spec: &CylPmlSpec2d,
+) -> Result<CylPmlMesh2d, String> {
     if !(spec.r_in > 0.0 && spec.r_in.is_finite()) {
         return Err("CylPmlSpec2d: r_in must be positive and finite".into());
     }
@@ -233,7 +236,8 @@ pub fn build_pml_annulus_2d(phys: &SimplexMesh<2>, spec: &CylPmlSpec2d) -> Resul
             let dz = p0[1] - c0[1];
             let r0 = dx.hypot(dz).max(1e-300);
             let id = out.points.len() as u32;
-            out.points.push([c0[0] + rk * (dx / r0), c0[1] + rk * (dz / r0)]);
+            out.points
+                .push([c0[0] + rk * (dx / r0), c0[1] + rk * (dz / r0)]);
             shell_vid.insert((v, k), id);
         }
     }
@@ -256,7 +260,10 @@ pub fn build_pml_annulus_2d(phys: &SimplexMesh<2>, spec: &CylPmlSpec2d) -> Resul
                 let rk = spec.r_in + offsets[k];
                 let uk = shell_vid[&(be.u, k)];
                 let vk = shell_vid[&(be.v, k)];
-                edge_nodes.push(([uk.min(vk), uk.max(vk)], [c0[0] + rk * dir[0], c0[1] + rk * dir[1]]));
+                edge_nodes.push((
+                    [uk.min(vk), uk.max(vk)],
+                    [c0[0] + rk * dir[0], c0[1] + rk * dir[1]],
+                ));
             }
         }
 
@@ -286,7 +293,10 @@ pub fn build_pml_annulus_2d(phys: &SimplexMesh<2>, spec: &CylPmlSpec2d) -> Resul
 
     for f in out.boundary_faces_ordered() {
         let fk = facet_key(&f);
-        if let Some(&bl) = outer_edge_label.get(&fk).or_else(|| phys_facet_label.get(&fk)) {
+        if let Some(&bl) = outer_edge_label
+            .get(&fk)
+            .or_else(|| phys_facet_label.get(&fk))
+        {
             out.push_facet(&f, bl);
         }
     }
@@ -372,7 +382,14 @@ pub struct CylPmlSpec3d {
 
 impl CylPmlSpec3d {
     /// Creates a full 3D cylindrical PML with identical `thickness` and `layers` on the barrel and both endcaps.
-    pub fn uniform(center: [f64; 3], axis: [f64; 3], r_in: f64, z_range: [f64; 2], thickness: f64, layers: usize) -> Self {
+    pub fn uniform(
+        center: [f64; 3],
+        axis: [f64; 3],
+        r_in: f64,
+        z_range: [f64; 2],
+        thickness: f64,
+        layers: usize,
+    ) -> Self {
         Self {
             center,
             axis,
@@ -473,7 +490,10 @@ fn norm3(a: [f64; 3]) -> f64 {
 }
 
 /// Builds a 3D structured cylindrical PML around `phys` (no pre-existing curved edges or interior sheets).
-pub fn build_pml_cylinder_3d(phys: &SimplexMesh<3>, spec: &CylPmlSpec3d) -> Result<CylPmlMesh3d, String> {
+pub fn build_pml_cylinder_3d(
+    phys: &SimplexMesh<3>,
+    spec: &CylPmlSpec3d,
+) -> Result<CylPmlMesh3d, String> {
     build_pml_cylinder_3d_with_edges_and_sheets(phys, spec, &[], &[])
 }
 
@@ -499,7 +519,11 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
     if !(ax_len > 1e-12 && ax_len.is_finite()) {
         return Err("CylPmlSpec3d: axis must be non-zero".into());
     }
-    let a_hat = [spec.axis[0] / ax_len, spec.axis[1] / ax_len, spec.axis[2] / ax_len];
+    let a_hat = [
+        spec.axis[0] / ax_len,
+        spec.axis[1] / ax_len,
+        spec.axis[2] / ax_len,
+    ];
     let (z_min, z_max) = (spec.z_range[0], spec.z_range[1]);
     if !(z_max > z_min && z_min.is_finite() && z_max.is_finite()) {
         return Err("CylPmlSpec3d: z_range must have z_max > z_min".into());
@@ -569,7 +593,11 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
         }
         // Ensure outward orientation from owning tet `cell_idx`.
         let cell_vs = phys.cell(cell_idx as usize);
-        let opp = cell_vs.iter().copied().find(|v| !vs.contains(v)).unwrap_or(vs[0]);
+        let opp = cell_vs
+            .iter()
+            .copied()
+            .find(|v| !vs.contains(v))
+            .unwrap_or(vs[0]);
         let (p0, p1, p2, po) = (
             phys.points[vs[0] as usize],
             phys.points[vs[1] as usize],
@@ -580,13 +608,18 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
         if dot3(n_tri, sub3(p0, po)) < 0.0 {
             vs.swap(1, 2);
         }
-        let n_out = cross3(sub3(phys.points[vs[1] as usize], p0), sub3(phys.points[vs[2] as usize], p0));
+        let n_out = cross3(
+            sub3(phys.points[vs[1] as usize], p0),
+            sub3(phys.points[vs[2] as usize], p0),
+        );
         let n_len = norm3(n_out).max(1e-300);
         let n_unit = [n_out[0] / n_len, n_out[1] / n_len, n_out[2] / n_len];
         let dec = vs.map(|v| decompose(phys.points[v as usize]));
 
-        let on_zmin = dec.iter().all(|d| (d.0 - z_min).abs() <= tol_abs) && dot3(n_unit, a_hat) < -0.5;
-        let on_zmax = dec.iter().all(|d| (d.0 - z_max).abs() <= tol_abs) && dot3(n_unit, a_hat) > 0.5;
+        let on_zmin =
+            dec.iter().all(|d| (d.0 - z_min).abs() <= tol_abs) && dot3(n_unit, a_hat) < -0.5;
+        let on_zmax =
+            dec.iter().all(|d| (d.0 - z_max).abs() <= tol_abs) && dot3(n_unit, a_hat) > 0.5;
         let on_barrel = dec.iter().all(|d| {
             (d.2 - spec.r_in).abs() <= tol_abs && d.0 >= z_min - tol_abs && d.0 <= z_max + tol_abs
         }) && dot3(n_unit, a_hat).abs() < 0.5;
@@ -995,7 +1028,9 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
             for (i, j) in [(0, 1), (1, 2), (2, 0)] {
                 let (u, v) = (tri[i], tri[j]);
                 let ekey = (u.min(v), u.max(v));
-                if !barrel_edge_info.contains_key(&ekey) || !seen_sheet_edges.insert((ekey.0, ekey.1, sheet_lab)) {
+                if !barrel_edge_info.contains_key(&ekey)
+                    || !seen_sheet_edges.insert((ekey.0, ekey.1, sheet_lab))
+                {
                     continue;
                 }
                 for kr in 0..spec.r_layers {
@@ -1024,7 +1059,10 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
         let fk = facet_key(&f);
         let all_phys = f.iter().all(|&v| (v as usize) < phys.n_points());
         let bl_opt = if all_phys {
-            phys_facet_label.get(&fk).copied().or_else(|| outer_face_label.get(&fk).copied())
+            phys_facet_label
+                .get(&fk)
+                .copied()
+                .or_else(|| outer_face_label.get(&fk).copied())
         } else {
             outer_face_label.get(&fk).copied().or(spec.outer_label)
         };
@@ -1053,7 +1091,11 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
             if chord_perp <= tol_abs {
                 continue;
             }
-            let sum_r = [0.5 * (ru_vec[0] + rv_vec[0]), 0.5 * (ru_vec[1] + rv_vec[1]), 0.5 * (ru_vec[2] + rv_vec[2])];
+            let sum_r = [
+                0.5 * (ru_vec[0] + rv_vec[0]),
+                0.5 * (ru_vec[1] + rv_vec[1]),
+                0.5 * (ru_vec[2] + rv_vec[2]),
+            ];
             let sum_nrm = norm3(sum_r);
             if sum_nrm <= 1e-30 {
                 continue;
@@ -1071,7 +1113,10 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
                 ];
                 let off = norm3(sub3(r_arc, sum_r));
                 if off > 1e-9 * chord_perp {
-                    uncurved_barrel_cand.push((key, [c_ax[0] + r_arc[0], c_ax[1] + r_arc[1], c_ax[2] + r_arc[2]]));
+                    uncurved_barrel_cand.push((
+                        key,
+                        [c_ax[0] + r_arc[0], c_ax[1] + r_arc[1], c_ax[2] + r_arc[2]],
+                    ));
                 }
             }
         }
@@ -1084,7 +1129,12 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
                     [cv[0], cv[1], cv[2], cv[3]]
                 })
                 .collect();
-            let _ = relax_against_phys_tets(&phys.points, &phys_tets, &edge_node_map, &mut uncurved_barrel_cand);
+            let _ = relax_against_phys_tets(
+                &phys.points,
+                &phys_tets,
+                &edge_node_map,
+                &mut uncurved_barrel_cand,
+            );
             for ([u, v], q0) in uncurved_barrel_cand {
                 edge_node_map.insert([u, v], q0);
                 let (_, r_vec0, _) = decompose(q0);
@@ -1093,23 +1143,42 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
         }
 
         let mut quad_face_map: BTreeMap<[u32; 4], [f64; 3]> = BTreeMap::new();
-        let rim_min_set: BTreeSet<(u32, u32)> = rim_min_edges.iter().map(|&(u, v, ..)| (u.min(v), u.max(v))).collect();
-        let rim_max_set: BTreeSet<(u32, u32)> = rim_max_edges.iter().map(|&(u, v, ..)| (u.min(v), u.max(v))).collect();
+        let rim_min_set: BTreeSet<(u32, u32)> = rim_min_edges
+            .iter()
+            .map(|&(u, v, ..)| (u.min(v), u.max(v)))
+            .collect();
+        let rim_max_set: BTreeSet<(u32, u32)> = rim_max_edges
+            .iter()
+            .map(|&(u, v, ..)| (u.min(v), u.max(v)))
+            .collect();
 
         // Lockstep radial propagation across `kr = 0..=N_r` (and axial `kz` on rim chains)!
         for (&(u, v), &r_vec0) in &barrel_edge_r0_mid {
-            let max_kr = if spec.radial_active() { spec.r_layers } else { 0 };
+            let max_kr = if spec.radial_active() {
+                spec.r_layers
+            } else {
+                0
+            };
             for kr in 0..=max_kr {
                 let scale = (spec.r_in + r_off[kr]) / spec.r_in;
                 let r_vec_k = [r_vec0[0] * scale, r_vec0[1] * scale, r_vec0[2] * scale];
 
                 // Active axial slab `kz = 0`:
-                if let (Some(&uk), Some(&vk)) = (shifted_cache.get(&(u, kr, 0)), shifted_cache.get(&(v, kr, 0))) {
-                    let z_mid = 0.5 * (dot3(out.points[uk as usize], a_hat) + dot3(out.points[vk as usize], a_hat));
+                if let (Some(&uk), Some(&vk)) = (
+                    shifted_cache.get(&(u, kr, 0)),
+                    shifted_cache.get(&(v, kr, 0)),
+                ) {
+                    let z_mid = 0.5
+                        * (dot3(out.points[uk as usize], a_hat)
+                            + dot3(out.points[vk as usize], a_hat));
                     let c_ax = axis_pt(z_mid);
                     edge_node_map.insert(
                         [uk.min(vk), uk.max(vk)],
-                        [c_ax[0] + r_vec_k[0], c_ax[1] + r_vec_k[1], c_ax[2] + r_vec_k[2]],
+                        [
+                            c_ax[0] + r_vec_k[0],
+                            c_ax[1] + r_vec_k[1],
+                            c_ax[2] + r_vec_k[2],
+                        ],
                     );
                 }
 
@@ -1117,13 +1186,19 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
                 if spec.z_min_active() && rim_min_set.contains(&(u, v)) {
                     for j in 1..=spec.z_min_layers {
                         let kz = -(j as isize);
-                        if let (Some(&uk), Some(&vk)) = (shifted_cache.get(&(u, kr, kz)), shifted_cache.get(&(v, kr, kz)))
-                        {
+                        if let (Some(&uk), Some(&vk)) = (
+                            shifted_cache.get(&(u, kr, kz)),
+                            shifted_cache.get(&(v, kr, kz)),
+                        ) {
                             let z_val = z_min - z_min_off[j];
                             let c_ax = axis_pt(z_val);
                             edge_node_map.insert(
                                 [uk.min(vk), uk.max(vk)],
-                                [c_ax[0] + r_vec_k[0], c_ax[1] + r_vec_k[1], c_ax[2] + r_vec_k[2]],
+                                [
+                                    c_ax[0] + r_vec_k[0],
+                                    c_ax[1] + r_vec_k[1],
+                                    c_ax[2] + r_vec_k[2],
+                                ],
                             );
                         }
                         // Curved barrel `Quad` face on `[kz_prev, kz]` at radius `r_k`!
@@ -1138,7 +1213,11 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
                             let c_ax = axis_pt(z_mid);
                             quad_face_map.insert(
                                 canonical_quad_face([u_a, v_a, v_b, u_b]),
-                                [c_ax[0] + r_vec_k[0], c_ax[1] + r_vec_k[1], c_ax[2] + r_vec_k[2]],
+                                [
+                                    c_ax[0] + r_vec_k[0],
+                                    c_ax[1] + r_vec_k[1],
+                                    c_ax[2] + r_vec_k[2],
+                                ],
                             );
                         }
                     }
@@ -1148,13 +1227,19 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
                 if spec.z_max_active() && rim_max_set.contains(&(u, v)) {
                     for j in 1..=spec.z_max_layers {
                         let kz = j as isize;
-                        if let (Some(&uk), Some(&vk)) = (shifted_cache.get(&(u, kr, kz)), shifted_cache.get(&(v, kr, kz)))
-                        {
+                        if let (Some(&uk), Some(&vk)) = (
+                            shifted_cache.get(&(u, kr, kz)),
+                            shifted_cache.get(&(v, kr, kz)),
+                        ) {
                             let z_val = z_max + z_max_off[j];
                             let c_ax = axis_pt(z_val);
                             edge_node_map.insert(
                                 [uk.min(vk), uk.max(vk)],
-                                [c_ax[0] + r_vec_k[0], c_ax[1] + r_vec_k[1], c_ax[2] + r_vec_k[2]],
+                                [
+                                    c_ax[0] + r_vec_k[0],
+                                    c_ax[1] + r_vec_k[1],
+                                    c_ax[2] + r_vec_k[2],
+                                ],
                             );
                         }
                         // Curved barrel `Quad` face on `[kz_prev, kz]` at radius `r_k`!
@@ -1169,7 +1254,11 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
                             let c_ax = axis_pt(z_mid);
                             quad_face_map.insert(
                                 canonical_quad_face([u_a, v_a, v_b, u_b]),
-                                [c_ax[0] + r_vec_k[0], c_ax[1] + r_vec_k[1], c_ax[2] + r_vec_k[2]],
+                                [
+                                    c_ax[0] + r_vec_k[0],
+                                    c_ax[1] + r_vec_k[1],
+                                    c_ax[2] + r_vec_k[2],
+                                ],
                             );
                         }
                     }
@@ -1208,7 +1297,8 @@ pub(crate) fn relax_against_phys_tets(
     }
     cand.sort_by_key(|x| x.0);
     cand.dedup_by_key(|x| x.0);
-    let idx_map: BTreeMap<[u32; 2], usize> = cand.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
+    let idx_map: BTreeMap<[u32; 2], usize> =
+        cand.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
     let mut level = vec![0u8; cand.len()];
 
     let touched_tets: Vec<(usize, [Option<usize>; 6])> = phys_tets
@@ -1246,10 +1336,21 @@ pub(crate) fn relax_against_phys_tets(
     }
     samples.extend(rule.lam.iter().map(|l| [l[0], l[1], l[2], l[3]]));
 
-    let scale_of = |lv: u8| if lv > MAX_HALVINGS { 0.0 } else { 0.5_f64.powi(lv as i32) };
+    let scale_of = |lv: u8| {
+        if lv > MAX_HALVINGS {
+            0.0
+        } else {
+            0.5_f64.powi(lv as i32)
+        }
+    };
     let tet_ratio = |ti: usize, ids: &[Option<usize>; 6], level: &[u8]| -> f64 {
         let t = phys_tets[ti];
-        let v = [pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize], pts[t[3] as usize]];
+        let v = [
+            pts[t[0] as usize],
+            pts[t[1] as usize],
+            pts[t[2] as usize],
+            pts[t[3] as usize],
+        ];
         let mut x = CurvedTet::straight(v).x;
         for (k, &(i, j)) in TET_E.iter().enumerate() {
             let pr = [t[i].min(t[j]), t[i].max(t[j])];
@@ -1302,7 +1403,11 @@ pub(crate) fn relax_against_phys_tets(
         }
         if s > 0.0 {
             let (pa, pb) = (pts[pr[0] as usize], pts[pr[1] as usize]);
-            let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
+            let mid = [
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ];
             kept.push((
                 pr,
                 [

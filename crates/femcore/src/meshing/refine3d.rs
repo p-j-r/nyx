@@ -48,7 +48,13 @@ fn shared_periodic_axes(bits_a: u8, bits_b: u8) -> u8 {
     (common | (common >> 3)) & 0b111
 }
 
-fn twin_with_child_mask(v: u32, target_child_mask: u8, parent_v: &[u32], plane_bits: &[u8], twins_of: &HashMap<u32, Vec<(u32, u8, P3)>>) -> u32 {
+fn twin_with_child_mask(
+    v: u32,
+    target_child_mask: u8,
+    parent_v: &[u32],
+    plane_bits: &[u8],
+    twins_of: &HashMap<u32, Vec<(u32, u8, P3)>>,
+) -> u32 {
     if (plane_bits[v as usize] & 0b111) == target_child_mask {
         return v;
     }
@@ -65,11 +71,29 @@ fn twin_with_child_mask(v: u32, target_child_mask: u8, parent_v: &[u32], plane_b
 
 /// Canonical key of an edge `(a, b)`: when both endpoints lie on the same periodic plane(s), reduces both endpoints along
 /// their shared periodic axes so periodic twin edges share the exact same tie-break key.
-fn edge_order_key(a: u32, b: u32, parent_v: &[u32], plane_bits: &[u8], twins_of: &HashMap<u32, Vec<(u32, u8, P3)>>) -> u64 {
+fn edge_order_key(
+    a: u32,
+    b: u32,
+    parent_v: &[u32],
+    plane_bits: &[u8],
+    twins_of: &HashMap<u32, Vec<(u32, u8, P3)>>,
+) -> u64 {
     let axes = shared_periodic_axes(plane_bits[a as usize], plane_bits[b as usize]);
     if axes != 0 {
-        let pa = twin_with_child_mask(a, (plane_bits[a as usize] & 0b111) & !axes, parent_v, plane_bits, twins_of);
-        let pb = twin_with_child_mask(b, (plane_bits[b as usize] & 0b111) & !axes, parent_v, plane_bits, twins_of);
+        let pa = twin_with_child_mask(
+            a,
+            (plane_bits[a as usize] & 0b111) & !axes,
+            parent_v,
+            plane_bits,
+            twins_of,
+        );
+        let pb = twin_with_child_mask(
+            b,
+            (plane_bits[b as usize] & 0b111) & !axes,
+            parent_v,
+            plane_bits,
+            twins_of,
+        );
         if pa != pb {
             return key(pa, pb);
         }
@@ -79,12 +103,21 @@ fn edge_order_key(a: u32, b: u32, parent_v: &[u32], plane_bits: &[u8], twins_of:
 
 /// The longest edge of a cell under a strict total order (length, then canonical vertex numbers), so two cells
 /// that share an edge (or periodic twin edges) always agree on which of two edges is longer.
-fn longest(cell: &[u32; 4], pts: &[P3], parent_v: &[u32], plane_bits: &[u8], twins_of: &HashMap<u32, Vec<(u32, u8, P3)>>) -> (u32, u32) {
+fn longest(
+    cell: &[u32; 4],
+    pts: &[P3],
+    parent_v: &[u32],
+    plane_bits: &[u8],
+    twins_of: &HashMap<u32, Vec<(u32, u8, P3)>>,
+) -> (u32, u32) {
     let mut best = (0u64, 0u64);
     let mut edge = (cell[0], cell[1]);
     for &(i, j) in &PAIRS {
         let (a, b) = (cell[i], cell[j]);
-        let l = (dist2(pts[a as usize], pts[b as usize]).to_bits() >> 8, edge_order_key(a, b, parent_v, plane_bits, twins_of));
+        let l = (
+            dist2(pts[a as usize], pts[b as usize]).to_bits() >> 8,
+            edge_order_key(a, b, parent_v, plane_bits, twins_of),
+        );
         if l > best {
             best = l;
             edge = (a, b);
@@ -97,7 +130,8 @@ fn volume6(p: [P3; 4]) -> f64 {
     let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
     let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
     let e3 = [p[3][0] - p[0][0], p[3][1] - p[0][1], p[3][2] - p[0][2]];
-    e1[0] * (e2[1] * e3[2] - e2[2] * e3[1]) - e1[1] * (e2[0] * e3[2] - e2[2] * e3[0]) + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0])
+    e1[0] * (e2[1] * e3[2] - e2[2] * e3[1]) - e1[1] * (e2[0] * e3[2] - e2[2] * e3[0])
+        + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0])
 }
 
 /// Refines `mesh` until no cell has an edge longer than `ratio` times `size(centroid)`.
@@ -124,15 +158,33 @@ pub fn refine_to_size_periodic(
     max_cells: usize,
     periodic_axes: &[PeriodicAxis3],
 ) -> Result<(CellMesh<3>, RefineReport), String> {
-    if mesh.types.iter().any(|&t| t != CellType::Tet) || (0..mesh.n_facets()).any(|f| mesh.facet(f).len() != 3) {
-        return Err("local refinement works on tetrahedral meshes with triangular boundary facets".into());
+    if mesh.types.iter().any(|&t| t != CellType::Tet)
+        || (0..mesh.n_facets()).any(|f| mesh.facet(f).len() != 3)
+    {
+        return Err(
+            "local refinement works on tetrahedral meshes with triangular boundary facets".into(),
+        );
     }
     let mut pts: Vec<P3> = mesh.points.clone();
-    let mut cells: Vec<[u32; 4]> = (0..mesh.n_cells()).map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2], mesh.cell(c)[3]]).collect();
+    let mut cells: Vec<[u32; 4]> = (0..mesh.n_cells())
+        .map(|c| {
+            [
+                mesh.cell(c)[0],
+                mesh.cell(c)[1],
+                mesh.cell(c)[2],
+                mesh.cell(c)[3],
+            ]
+        })
+        .collect();
     let mut labels = mesh.label.clone();
-    let mut facets: Vec<[u32; 3]> = (0..mesh.n_facets()).map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]]).collect();
+    let mut facets: Vec<[u32; 3]> = (0..mesh.n_facets())
+        .map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]])
+        .collect();
     let mut flabels = mesh.facet_label.clone();
-    let mut report = RefineReport { cells_before: cells.len(), ..Default::default() };
+    let mut report = RefineReport {
+        cells_before: cells.len(),
+        ..Default::default()
+    };
 
     let mut per_axis: [Option<(f64, f64)>; 3] = [None; 3];
     for pa in periodic_axes {
@@ -148,7 +200,10 @@ pub fn refine_to_size_periodic(
             bhi[k] = bhi[k].max(p[k]);
         }
     }
-    let extent = (0..3).map(|k| bhi[k] - blo[k]).fold(0.0f64, f64::max).max(1e-300);
+    let extent = (0..3)
+        .map(|k| bhi[k] - blo[k])
+        .fold(0.0f64, f64::max)
+        .max(1e-300);
     let tol = 1e-10 * extent;
 
     let classify_planes = |p: P3| -> (u8, P3) {
@@ -175,7 +230,11 @@ pub fn refine_to_size_periodic(
     if has_periodic {
         let cell_sz = 4.0 * tol;
         let gkey = |p: P3| -> [i64; 3] {
-            [(p[0] / cell_sz).floor() as i64, (p[1] / cell_sz).floor() as i64, (p[2] / cell_sz).floor() as i64]
+            [
+                (p[0] / cell_sz).floor() as i64,
+                (p[1] / cell_sz).floor() as i64,
+                (p[2] / cell_sz).floor() as i64,
+            ]
         };
         let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
         for (v, &p) in pts.iter().enumerate() {
@@ -192,7 +251,11 @@ pub fn refine_to_size_periodic(
                 continue;
             }
             let shift = shift_v[v];
-            let target = [pts[v][0] - shift[0], pts[v][1] - shift[1], pts[v][2] - shift[2]];
+            let target = [
+                pts[v][0] - shift[0],
+                pts[v][1] - shift[1],
+                pts[v][2] - shift[2],
+            ];
             let kt = gkey(target);
             let mut found = None;
             let mut best_d2 = f64::INFINITY;
@@ -224,7 +287,10 @@ pub fn refine_to_size_periodic(
         for v in 0..pts.len() {
             if plane_bits[v] != 0 {
                 let p = parent_v[v];
-                twins_of.entry(p).or_default().push((v as u32, plane_bits[v] & 0b111, shift_v[v]));
+                twins_of
+                    .entry(p)
+                    .or_default()
+                    .push((v as u32, plane_bits[v] & 0b111, shift_v[v]));
             }
         }
     }
@@ -243,7 +309,11 @@ pub fn refine_to_size_periodic(
         let base_mb = (plane_bits[e.1 as usize] & 0b111) & !axes;
         let pa0 = twin_with_child_mask(e.0, base_ma, parent_v, plane_bits, twins_of);
         let pb0 = twin_with_child_mask(e.1, base_mb, parent_v, plane_bits, twins_of);
-        let (pa0, pb0, base_ma, base_mb) = if pa0 <= pb0 { (pa0, pb0, base_ma, base_mb) } else { (pb0, pa0, base_mb, base_ma) };
+        let (pa0, pb0, base_ma, base_mb) = if pa0 <= pb0 {
+            (pa0, pb0, base_ma, base_mb)
+        } else {
+            (pb0, pa0, base_mb, base_ma)
+        };
         let mut out: Vec<(u32, u32, u8, P3)> = Vec::new();
         for sub in 0..8u8 {
             if (sub & !axes) != 0 {
@@ -336,11 +406,9 @@ pub fn refine_to_size_periodic(
             list.sort_unstable();
         }
     };
-    let insert_sorted = |list: &mut Vec<u32>, id: u32| {
-        match list.binary_search(&id) {
-            Ok(_) => {}
-            Err(pos) => list.insert(pos, id),
-        }
+    let insert_sorted = |list: &mut Vec<u32>, id: u32| match list.binary_search(&id) {
+        Ok(_) => {}
+        Err(pos) => list.insert(pos, id),
     };
 
     const SIZE_CHUNK: usize = 4096;
@@ -350,31 +418,32 @@ pub fn refine_to_size_periodic(
         let n_cells = cells.len();
         let n_chunks = n_cells.div_ceil(SIZE_CHUNK);
         let use_par = n_chunks > 1 && crate::par::threads() > 1;
-        let chunk_res: Vec<(Vec<usize>, Vec<usize>)> = crate::par::chunk_map(n_chunks, use_par, |ci| {
-            let c0 = ci * SIZE_CHUNK;
-            let c1 = (c0 + SIZE_CHUNK).min(n_cells);
-            let mut loc_marked = Vec::new();
-            let mut loc_ok = Vec::new();
-            for c in c0..c1 {
-                if cell_ok[c] {
-                    continue;
+        let chunk_res: Vec<(Vec<usize>, Vec<usize>)> =
+            crate::par::chunk_map(n_chunks, use_par, |ci| {
+                let c0 = ci * SIZE_CHUNK;
+                let c1 = (c0 + SIZE_CHUNK).min(n_cells);
+                let mut loc_marked = Vec::new();
+                let mut loc_ok = Vec::new();
+                for c in c0..c1 {
+                    if cell_ok[c] {
+                        continue;
+                    }
+                    let (a, b) = cell_longest[c];
+                    let t = cells[c].map(|v| pts[v as usize]);
+                    let cen = [
+                        (t[0][0] + t[1][0] + t[2][0] + t[3][0]) / 4.0,
+                        (t[0][1] + t[1][1] + t[2][1] + t[3][1]) / 4.0,
+                        (t[0][2] + t[1][2] + t[2][2] + t[3][2]) / 4.0,
+                    ];
+                    let s = ratio * size(cen);
+                    if dist2(pts[a as usize], pts[b as usize]) > s * s {
+                        loc_marked.push(c);
+                    } else {
+                        loc_ok.push(c);
+                    }
                 }
-                let (a, b) = cell_longest[c];
-                let t = cells[c].map(|v| pts[v as usize]);
-                let cen = [
-                    (t[0][0] + t[1][0] + t[2][0] + t[3][0]) / 4.0,
-                    (t[0][1] + t[1][1] + t[2][1] + t[3][1]) / 4.0,
-                    (t[0][2] + t[1][2] + t[2][2] + t[3][2]) / 4.0,
-                ];
-                let s = ratio * size(cen);
-                if dist2(pts[a as usize], pts[b as usize]) > s * s {
-                    loc_marked.push(c);
-                } else {
-                    loc_ok.push(c);
-                }
-            }
-            (loc_marked, loc_ok)
-        });
+                (loc_marked, loc_ok)
+            });
         let mut marked: Vec<usize> = Vec::new();
         for (loc_m, loc_o) in chunk_res {
             marked.extend(loc_m);
@@ -425,7 +494,9 @@ pub fn refine_to_size_periodic(
                 }
             };
             let overlaps = group.iter().any(|&(ga, gb, _, _)| {
-                around.get(&key(ga, gb)).is_some_and(|star| star.iter().any(|&s| claimed[s as usize]))
+                around
+                    .get(&key(ga, gb))
+                    .is_some_and(|star| star.iter().any(|&s| claimed[s as usize]))
             });
             if overlaps {
                 continue;
@@ -448,14 +519,25 @@ pub fn refine_to_size_periodic(
             let has_bfacets = facet_edges.get(&pk).is_some_and(|v| !v.is_empty());
             let kind = if has_bfacets {
                 EdgeKind::Boundary
-            } else if pstar.iter().any(|&s| labels[s as usize] != labels[pstar[0] as usize]) {
+            } else if pstar
+                .iter()
+                .any(|&s| labels[s as usize] != labels[pstar[0] as usize])
+            {
                 EdgeKind::Interface
             } else {
                 EdgeKind::Interior
             };
             let (ppa, ppb) = (pts[pa as usize], pts[pb as usize]);
-            let mid_p = [(ppa[0] + ppb[0]) / 2.0, (ppa[1] + ppb[1]) / 2.0, (ppa[2] + ppb[2]) / 2.0];
-            let mut mp = if kind == EdgeKind::Interior { mid_p } else { project(mid_p, ppa, ppb, kind) };
+            let mid_p = [
+                (ppa[0] + ppb[0]) / 2.0,
+                (ppa[1] + ppb[1]) / 2.0,
+                (ppa[2] + ppb[2]) / 2.0,
+            ];
+            let mut mp = if kind == EdgeKind::Interior {
+                mid_p
+            } else {
+                project(mid_p, ppa, ppb, kind)
+            };
             let shared_p_planes = plane_bits[pa as usize] & plane_bits[pb as usize];
             for (k, slot) in per_axis.iter().enumerate() {
                 if let Some((lo, hi)) = *slot {
@@ -469,7 +551,11 @@ pub fn refine_to_size_periodic(
             // the projection must keep every new cell positively oriented and not squash it across all twins
             let ok_all = |mp_cand: P3| -> bool {
                 group.iter().all(|&(ga, gb, mask, shift)| {
-                    let mut m = [mp_cand[0] + shift[0], mp_cand[1] + shift[1], mp_cand[2] + shift[2]];
+                    let mut m = [
+                        mp_cand[0] + shift[0],
+                        mp_cand[1] + shift[1],
+                        mp_cand[2] + shift[2],
+                    ];
                     for (k, slot) in per_axis.iter().enumerate() {
                         if let Some((_, hi)) = *slot {
                             if (mask & (1 << k)) != 0 {
@@ -554,7 +640,8 @@ pub fn refine_to_size_periodic(
                     labels.push(labels[s as usize]);
                     cell_ok[s as usize] = false;
                     cell_ok.push(false);
-                    cell_longest[s as usize] = longest(&c1, &pts, &parent_v, &plane_bits, &twins_of);
+                    cell_longest[s as usize] =
+                        longest(&c1, &pts, &parent_v, &plane_bits, &twins_of);
                     cell_longest.push(longest(&c2, &pts, &parent_v, &plane_bits, &twins_of));
 
                     let (u, v) = (opp[0], opp[1]);
@@ -665,12 +752,18 @@ mod tests {
             m.push_cell(CellType::Tet, &t, 1);
         }
         let bfaces = [
-            ([0, 2, 1], 1), ([0, 3, 2], 1), // z=0
-            ([4, 5, 6], 2), ([4, 6, 7], 2), // z=1
-            ([0, 1, 5], 3), ([0, 5, 4], 3), // y=0
-            ([3, 6, 2], 4), ([3, 7, 6], 4), // y=1
-            ([0, 4, 7], 5), ([0, 7, 3], 5), // x=0
-            ([1, 2, 6], 6), ([1, 6, 5], 6), // x=1
+            ([0, 2, 1], 1),
+            ([0, 3, 2], 1), // z=0
+            ([4, 5, 6], 2),
+            ([4, 6, 7], 2), // z=1
+            ([0, 1, 5], 3),
+            ([0, 5, 4], 3), // y=0
+            ([3, 6, 2], 4),
+            ([3, 7, 6], 4), // y=1
+            ([0, 4, 7], 5),
+            ([0, 7, 3], 5), // x=0
+            ([1, 2, 6], 6),
+            ([1, 6, 5], 6), // x=1
         ];
         for (f, lab) in bfaces {
             m.push_facet(&f, lab);
@@ -681,24 +774,45 @@ mod tests {
     #[test]
     fn persistent_incidence_refinement_preserves_conformity_and_periodic_twins() {
         let base = unit_cube_tet_mesh();
-        let periodic = [PeriodicAxis3 { axis: 0, lo: 0.0, hi: 1.0 }];
+        let periodic = [PeriodicAxis3 {
+            axis: 0,
+            lo: 0.0,
+            hi: 1.0,
+        }];
         let size = |p: P3| -> f64 {
-            if p[1] < 0.35 && p[2] < 0.35 { 0.25 } else { 0.8 }
+            if p[1] < 0.35 && p[2] < 0.35 {
+                0.25
+            } else {
+                0.8
+            }
         };
         let project = |mid: P3, _a: P3, _b: P3, _k: EdgeKind| mid;
-        let (refined1, rep1) = refine_to_size_periodic(&base, &size, &project, 1.3, 100_000, &periodic).unwrap();
-        let (refined2, rep2) = refine_to_size_periodic(&base, &size, &project, 1.3, 100_000, &periodic).unwrap();
+        let (refined1, rep1) =
+            refine_to_size_periodic(&base, &size, &project, 1.3, 100_000, &periodic).unwrap();
+        let (refined2, rep2) =
+            refine_to_size_periodic(&base, &size, &project, 1.3, 100_000, &periodic).unwrap();
         assert!(rep1.bisections > 0);
         assert_eq!(rep1.cells_after, rep2.cells_after);
         assert_eq!(refined1.points, refined2.points);
         assert_eq!(refined1.conn, refined2.conn);
 
         let sm = crate::mesh::SimplexMesh::from_cells(&refined1).unwrap();
-        sm.check().expect("refined mesh must remain strictly conforming");
+        sm.check()
+            .expect("refined mesh must remain strictly conforming");
 
         // Verify x=0 and x=1 periodic wall vertices match identically under +[1, 0, 0]
-        let mut x0: Vec<[f64; 2]> = refined1.points.iter().filter(|p| p[0].abs() < 1e-12).map(|p| [p[1], p[2]]).collect();
-        let mut x1: Vec<[f64; 2]> = refined1.points.iter().filter(|p| (p[0] - 1.0).abs() < 1e-12).map(|p| [p[1], p[2]]).collect();
+        let mut x0: Vec<[f64; 2]> = refined1
+            .points
+            .iter()
+            .filter(|p| p[0].abs() < 1e-12)
+            .map(|p| [p[1], p[2]])
+            .collect();
+        let mut x1: Vec<[f64; 2]> = refined1
+            .points
+            .iter()
+            .filter(|p| (p[0] - 1.0).abs() < 1e-12)
+            .map(|p| [p[1], p[2]])
+            .collect();
         x0.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
         x1.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
         assert_eq!(x0.len(), x1.len());

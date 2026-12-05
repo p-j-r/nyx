@@ -5,7 +5,10 @@
 //! installed (next to the executable in `fonts/`, or on the system); otherwise Segoe UI and Cascadia/Consolas are used, and finally egui's own fonts. No font is shipped with nyx (ADR 124 retired the serif italic of ADR 123).
 
 use crate::tokens::{self, Mode, Pair, Rgb};
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Theme, Visuals};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle,
+    Theme, Visuals,
+};
 use std::sync::Arc;
 
 /// A heading: the plain interface face, smaller than the size asked for (the sizes were chosen for a display italic; ADR 123).
@@ -24,7 +27,11 @@ pub fn is_dark(ctx: &egui::Context) -> bool {
 }
 
 pub fn mode(ctx: &egui::Context) -> Mode {
-    if is_dark(ctx) { Mode::Dark } else { Mode::Light }
+    if is_dark(ctx) {
+        Mode::Dark
+    } else {
+        Mode::Light
+    }
 }
 
 /// The value of a token in the look that is active.
@@ -48,11 +55,22 @@ pub fn raised(ctx: &egui::Context) -> Color32 {
 }
 /// Dividers and card outlines. Never the edge of a control: that is `edge`.
 pub fn line(ctx: &egui::Context) -> Color32 {
-    if look(ctx).high_contrast { edge(ctx) } else { role(ctx, tokens::SEPARATOR) }
+    if look(ctx).high_contrast {
+        edge(ctx)
+    } else {
+        role(ctx, tokens::SEPARATOR)
+    }
 }
 /// The edge of buttons, fields and checkboxes (3:1 against the page and the card).
 pub fn edge(ctx: &egui::Context) -> Color32 {
-    role(ctx, if look(ctx).high_contrast { tokens::CONTROL_EDGE_HIGH } else { tokens::CONTROL_EDGE })
+    role(
+        ctx,
+        if look(ctx).high_contrast {
+            tokens::CONTROL_EDGE_HIGH
+        } else {
+            tokens::CONTROL_EDGE
+        },
+    )
 }
 pub fn text(ctx: &egui::Context) -> Color32 {
     role(ctx, tokens::TEXT)
@@ -115,14 +133,22 @@ pub fn syntax_call(ctx: &egui::Context) -> Color32 {
 }
 
 /// Full semantic `TextFormat` for a `.nys` token class from `nyx_script::highlight`.
-pub fn syntax_format(ctx: &egui::Context, class: nyx_script::highlight::TokenClass, font: FontId) -> egui::TextFormat {
+pub fn syntax_format(
+    ctx: &egui::Context,
+    class: nyx_script::highlight::TokenClass,
+    font: FontId,
+) -> egui::TextFormat {
     use nyx_script::highlight::TokenClass as T;
     let (color, italics, underline) = match class {
         T::Keyword | T::Decorator => (syntax_keyword(ctx), false, Stroke::NONE),
         T::Singleton | T::Constant => (role(ctx, tokens::SYNTAX_CONSTANT), false, Stroke::NONE),
-        T::NyxNamespace | T::NyxCommand | T::NyxBuiltin | T::ClassDef => (role(ctx, tokens::SYNTAX_NYX_API), false, Stroke::NONE),
+        T::NyxNamespace | T::NyxCommand | T::NyxBuiltin | T::ClassDef => {
+            (role(ctx, tokens::SYNTAX_NYX_API), false, Stroke::NONE)
+        }
         T::BuiltinType => (role(ctx, tokens::SYNTAX_NYX_API), true, Stroke::NONE),
-        T::FunctionDef | T::FunctionCall | T::BuiltinFunction => (syntax_call(ctx), false, Stroke::NONE),
+        T::FunctionDef | T::FunctionCall | T::BuiltinFunction => {
+            (syntax_call(ctx), false, Stroke::NONE)
+        }
         T::Parameter => (role(ctx, tokens::SYNTAX_PARAMETER), false, Stroke::NONE),
         T::KeywordArg => (role(ctx, tokens::SYNTAX_PARAMETER), true, Stroke::NONE),
         T::Property => (role(ctx, tokens::SYNTAX_PROPERTY), false, Stroke::NONE),
@@ -137,7 +163,13 @@ pub fn syntax_format(ctx: &egui::Context, class: nyx_script::highlight::TokenCla
             (err, false, Stroke::new(1.0, err))
         }
     };
-    egui::TextFormat { font_id: font, color, italics, underline, ..Default::default() }
+    egui::TextFormat {
+        font_id: font,
+        color,
+        italics,
+        underline,
+        ..Default::default()
+    }
 }
 
 /// Syntax highlighting: subtle background highlight for lines with static-check or runtime errors.
@@ -372,7 +404,12 @@ pub fn rail_active_bg(ctx: &egui::Context) -> Color32 {
 /// Soft crisp elevation shadow for floating Overview and detached sub-cards.
 pub fn shadow_soft(ctx: &egui::Context) -> egui::Shadow {
     let alpha = if is_dark(ctx) { 110 } else { 42 };
-    egui::Shadow { offset: [0, 6], blur: 22, spread: 0, color: scrim(alpha) }
+    egui::Shadow {
+        offset: [0, 6],
+        blur: 22,
+        spread: 0,
+        color: scrim(alpha),
+    }
 }
 
 // Colours of figures: hues that belong to the picture (a Poincaré sphere, an axis triad, a chart series), not to a role of the shell. They are
@@ -380,7 +417,11 @@ pub fn shadow_soft(ctx: &egui::Context) -> egui::Shadow {
 
 /// The ink of the Poincaré sphere (its lines and outline): blue-grey, lighter in the dark look.
 pub fn sphere_ink(dark: bool) -> Color32 {
-    if dark { Color32::from_rgb(155, 183, 217) } else { Color32::from_rgb(59, 91, 130) }
+    if dark {
+        Color32::from_rgb(155, 183, 217)
+    } else {
+        Color32::from_rgb(59, 91, 130)
+    }
 }
 /// The translucent ball of the Poincaré sphere (the caller sets the opacity).
 pub fn sphere_body() -> Color32 {
@@ -392,11 +433,20 @@ pub fn on_marker() -> Color32 {
 }
 /// The x, y and z axes of the 3D triad (red, green, blue, the convention of every 3D tool).
 pub fn axis_colour(i: usize) -> Color32 {
-    [Color32::from_rgb(230, 80, 80), Color32::from_rgb(90, 200, 90), Color32::from_rgb(90, 140, 240)][i % 3]
+    [
+        Color32::from_rgb(230, 80, 80),
+        Color32::from_rgb(90, 200, 90),
+        Color32::from_rgb(90, 140, 240),
+    ][i % 3]
 }
 /// The series of a small chart after the accent: blue, orange, green, red (readable on the card in both looks).
 pub fn series(i: usize) -> Color32 {
-    [Color32::from_rgb(0x3A, 0x4A, 0x9B), Color32::from_rgb(0xC9, 0x7F, 0x1F), Color32::from_rgb(0x2F, 0x7A, 0x66), Color32::from_rgb(0x9B, 0x3A, 0x3A)][i % 4]
+    [
+        Color32::from_rgb(0x3A, 0x4A, 0x9B),
+        Color32::from_rgb(0xC9, 0x7F, 0x1F),
+        Color32::from_rgb(0x2F, 0x7A, 0x66),
+        Color32::from_rgb(0x9B, 0x3A, 0x3A),
+    ][i % 4]
 }
 
 /// The settings of the look that are not the light or dark colours.
@@ -415,7 +465,8 @@ fn look_id() -> egui::Id {
 
 /// The look that was installed last (`apply_look`).
 pub fn look(ctx: &egui::Context) -> Look {
-    ctx.data(|d| d.get_temp::<Look>(look_id())).unwrap_or_default()
+    ctx.data(|d| d.get_temp::<Look>(look_id()))
+        .unwrap_or_default()
 }
 
 pub fn reduce_motion(ctx: &egui::Context) -> bool {
@@ -424,7 +475,11 @@ pub fn reduce_motion(ctx: &egui::Context) -> bool {
 
 /// The mode of the canvas that is drawn: dark by default also in a light window, the mode of the look when `follow_theme`.
 pub fn canvas_mode(ctx: &egui::Context, follow_theme: bool) -> Mode {
-    if follow_theme { mode(ctx) } else { Mode::Dark }
+    if follow_theme {
+        mode(ctx)
+    } else {
+        Mode::Dark
+    }
 }
 
 /// Everything drawn on the canvas, in the colours of the canvas and not of the window (a light window can hold a dark canvas): the viewport and the
@@ -449,7 +504,15 @@ pub fn ink(ctx: &egui::Context, follow_theme: bool) -> Ink {
 
 pub fn ink_of(m: Mode) -> Ink {
     let (text, edge) = (rgb(tokens::TEXT.get(m)), rgb(tokens::TEXT.get(m)));
-    Ink { mode: m, bg: rgb(tokens::CANVAS.get(m)), text, muted: rgb(tokens::MUTED.get(m)), chip: rgb(tokens::CHIP.get(m)), line: text, edge: with_alpha(edge, 70) }
+    Ink {
+        mode: m,
+        bg: rgb(tokens::CANVAS.get(m)),
+        text,
+        muted: rgb(tokens::MUTED.get(m)),
+        chip: rgb(tokens::CHIP.get(m)),
+        line: text,
+        edge: with_alpha(edge, 70),
+    }
 }
 
 /// A colour with the given opacity (0 to 255), not premultiplied.
@@ -478,11 +541,20 @@ fn platform_high_contrast() -> bool {
         }
         #[link(name = "user32")]
         unsafe extern "system" {
-            fn SystemParametersInfoW(action: u32, param: u32, data: *mut HighContrastW, win_ini: u32) -> i32;
+            fn SystemParametersInfoW(
+                action: u32,
+                param: u32,
+                data: *mut HighContrastW,
+                win_ini: u32,
+            ) -> i32;
         }
         const SPI_GETHIGHCONTRAST: u32 = 0x0042;
         const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
-        let mut hc = HighContrastW { size: std::mem::size_of::<HighContrastW>() as u32, flags: 0, default_scheme: std::ptr::null_mut() };
+        let mut hc = HighContrastW {
+            size: std::mem::size_of::<HighContrastW>() as u32,
+            flags: 0,
+            default_scheme: std::ptr::null_mut(),
+        };
         // SAFETY: `hc` is a valid HIGHCONTRASTW with its size set; the call only writes into it.
         let ok = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.size, &mut hc, 0) };
         ok != 0 && hc.flags & HCF_HIGHCONTRASTON != 0
@@ -512,7 +584,9 @@ struct KeyboardNavState {
 /// so keyboard focus rings appear on keyboard traversal and do not linger after mouse clicks.
 pub fn keyboard_nav(ctx: &egui::Context) -> bool {
     let pass = ctx.cumulative_pass_nr();
-    let mut state = ctx.data(|d| d.get_temp::<KeyboardNavState>(keyboard_nav_id())).unwrap_or_default();
+    let mut state = ctx
+        .data(|d| d.get_temp::<KeyboardNavState>(keyboard_nav_id()))
+        .unwrap_or_default();
     if state.pass_nr != pass || state.pass_nr == 0 {
         let (key_nav, pointer_down) = ctx.input(|i| {
             let k = i.events.iter().any(|e| {
@@ -529,7 +603,10 @@ pub fn keyboard_nav(ctx: &egui::Context) -> bool {
                     }
                 )
             });
-            let p = i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }));
+            let p = i
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }));
             (k, p)
         });
         let mut active = state.active;
@@ -542,7 +619,10 @@ pub fn keyboard_nav(ctx: &egui::Context) -> bool {
         if active != state.active {
             sync_focus_stroke(ctx, active);
         }
-        state = KeyboardNavState { pass_nr: pass, active };
+        state = KeyboardNavState {
+            pass_nr: pass,
+            active,
+        };
         ctx.data_mut(|d| d.insert_temp(keyboard_nav_id(), state));
     }
     state.active
@@ -552,15 +632,25 @@ fn active_stroke(m: Mode, high: bool, keyboard_focus: bool) -> Stroke {
     if keyboard_focus {
         Stroke::new(2.0, rgb(tokens::ACCENT.get(m)))
     } else {
-        let edge_role = if high { tokens::CONTROL_EDGE_HIGH } else { tokens::CONTROL_EDGE };
+        let edge_role = if high {
+            tokens::CONTROL_EDGE_HIGH
+        } else {
+            tokens::CONTROL_EDGE
+        };
         Stroke::new(if high { 1.5 } else { 1.0 }, rgb(edge_role.get(m)))
     }
 }
 
 fn sync_focus_stroke(ctx: &egui::Context, keyboard_focus: bool) {
     let high = look(ctx).high_contrast;
-    ctx.set_visuals_of(Theme::Light, build_visuals_with_focus(Mode::Light, high, keyboard_focus));
-    ctx.set_visuals_of(Theme::Dark, build_visuals_with_focus(Mode::Dark, high, keyboard_focus));
+    ctx.set_visuals_of(
+        Theme::Light,
+        build_visuals_with_focus(Mode::Light, high, keyboard_focus),
+    );
+    ctx.set_visuals_of(
+        Theme::Dark,
+        build_visuals_with_focus(Mode::Dark, high, keyboard_focus),
+    );
 }
 
 /// Light visuals (what tests and the first frame use).
@@ -573,9 +663,30 @@ pub fn apply(ctx: &egui::Context) {
 /// every control has a 3:1 edge and dividers use the separator colour only.
 fn build_visuals_with_focus(m: Mode, high: bool, keyboard_focus: bool) -> Visuals {
     let g = |p: Pair| rgb(p.get(m));
-    let mut v = if m == Mode::Dark { Visuals::dark() } else { Visuals::light() };
-    let edge_role = if high { tokens::CONTROL_EDGE_HIGH } else { tokens::CONTROL_EDGE };
-    let (page, card, raised, line, edge, text, accent, tint) = (g(tokens::PAGE), g(tokens::CARD), g(tokens::RAISED), if high { g(edge_role) } else { g(tokens::SEPARATOR) }, g(edge_role), g(tokens::TEXT), g(tokens::ACCENT), g(tokens::TINT));
+    let mut v = if m == Mode::Dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    let edge_role = if high {
+        tokens::CONTROL_EDGE_HIGH
+    } else {
+        tokens::CONTROL_EDGE
+    };
+    let (page, card, raised, line, edge, text, accent, tint) = (
+        g(tokens::PAGE),
+        g(tokens::CARD),
+        g(tokens::RAISED),
+        if high {
+            g(edge_role)
+        } else {
+            g(tokens::SEPARATOR)
+        },
+        g(edge_role),
+        g(tokens::TEXT),
+        g(tokens::ACCENT),
+        g(tokens::TINT),
+    );
     v.panel_fill = page;
     v.window_fill = card;
     v.extreme_bg_color = card;
@@ -590,7 +701,13 @@ fn build_visuals_with_focus(m: Mode, high: bool, keyboard_focus: bool) -> Visual
     v.window_stroke = Stroke::new(1.0, line);
     v.window_corner_radius = CornerRadius::same(14);
     let r = CornerRadius::same(8);
-    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
         w.corner_radius = r;
         w.fg_stroke = Stroke::new(1.0, text);
     }
@@ -622,9 +739,17 @@ pub fn apply_mode(ctx: &egui::Context, dark: bool) {
 /// never switches on its own.
 pub fn apply_look(ctx: &egui::Context, look: Look) {
     ctx.data_mut(|d| d.insert_temp(look_id(), look));
-    let kb = ctx.data(|d| d.get_temp::<KeyboardNavState>(keyboard_nav_id())).is_some_and(|s| s.active);
-    ctx.set_visuals_of(Theme::Light, build_visuals_with_focus(Mode::Light, look.high_contrast, kb));
-    ctx.set_visuals_of(Theme::Dark, build_visuals_with_focus(Mode::Dark, look.high_contrast, kb));
+    let kb = ctx
+        .data(|d| d.get_temp::<KeyboardNavState>(keyboard_nav_id()))
+        .is_some_and(|s| s.active);
+    ctx.set_visuals_of(
+        Theme::Light,
+        build_visuals_with_focus(Mode::Light, look.high_contrast, kb),
+    );
+    ctx.set_visuals_of(
+        Theme::Dark,
+        build_visuals_with_focus(Mode::Dark, look.high_contrast, kb),
+    );
     let (dark, motion) = (look.dark, look.reduce_motion);
     // spacing and fonts belong to the style of each theme: set them on both, or a switch of theme would lose them
     ctx.all_styles_mut(|style| {
@@ -632,11 +757,25 @@ pub fn apply_look(ctx: &egui::Context, look: Look) {
         style.spacing.button_padding = egui::vec2(12.0, 5.0);
         style.spacing.interact_size.y = 28.0;
         style.animation_time = if motion { 0.0 } else { 1.0 / 12.0 };
-        style.text_styles.insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Heading, FontId::new(18.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Small, FontId::new(12.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace));
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(14.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(18.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(12.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(13.0, FontFamily::Monospace),
+        );
     });
     ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
 }
@@ -679,7 +818,9 @@ fn first_font(paths: &[&str]) -> Option<Vec<u8>> {
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let mut add = |name: &str, bytes: Vec<u8>, families: &[FontFamily], first: bool| {
-        fonts.font_data.insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .font_data
+            .insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
         for f in families {
             let list = fonts.families.entry(f.clone()).or_default();
             if first {
@@ -692,7 +833,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     if let Some(b) = first_font(&["Inter-Regular.ttf", "Inter.ttf", "segoeui.ttf"]) {
         add("ui", b, &[FontFamily::Proportional], true);
     }
-    if let Some(b) = first_font(&["JetBrainsMono-Regular.ttf", "JetBrainsMono.ttf", "CascadiaMono.ttf", "consola.ttf"]) {
+    if let Some(b) = first_font(&[
+        "JetBrainsMono-Regular.ttf",
+        "JetBrainsMono.ttf",
+        "CascadiaMono.ttf",
+        "consola.ttf",
+    ]) {
         add("mono", b, &[FontFamily::Monospace], true);
     }
     ctx.set_fonts(fonts);
@@ -707,7 +853,10 @@ mod tests {
         let ctx = egui::Context::default();
         apply(&ctx);
         assert_eq!(ctx.global_style().visuals.selection.stroke.width, 2.0);
-        assert_eq!(ctx.global_style().visuals.widgets.active.bg_stroke.width, 1.0);
+        assert_eq!(
+            ctx.global_style().visuals.widgets.active.bg_stroke.width,
+            1.0
+        );
 
         let mut tab_in = egui::RawInput::default();
         tab_in.events.push(egui::Event::Key {
@@ -721,7 +870,10 @@ mod tests {
             assert!(keyboard_nav(ui.ctx()));
         });
         out.textures_delta.clear();
-        assert_eq!(ctx.global_style().visuals.widgets.active.bg_stroke.width, 2.0);
+        assert_eq!(
+            ctx.global_style().visuals.widgets.active.bg_stroke.width,
+            2.0
+        );
 
         let mut click_in = egui::RawInput::default();
         click_in.events.push(egui::Event::PointerButton {
@@ -734,7 +886,10 @@ mod tests {
             assert!(!keyboard_nav(ui.ctx()));
         });
         out.textures_delta.clear();
-        assert_eq!(ctx.global_style().visuals.widgets.active.bg_stroke.width, 1.0);
+        assert_eq!(
+            ctx.global_style().visuals.widgets.active.bg_stroke.width,
+            1.0
+        );
     }
 
     #[test]
@@ -760,21 +915,51 @@ mod tests {
     fn syntax_format_covers_all_token_classes_in_both_modes() {
         use nyx_script::highlight::TokenClass as T;
         let all = [
-            T::Keyword, T::Singleton, T::NyxNamespace, T::NyxCommand, T::NyxBuiltin,
-            T::BuiltinFunction, T::BuiltinType, T::FunctionDef, T::FunctionCall, T::ClassDef,
-            T::Decorator, T::Parameter, T::KeywordArg, T::Property, T::Constant,
-            T::Variable, T::String, T::Docstring, T::Number, T::Operator,
-            T::Punctuation, T::Comment, T::Error,
+            T::Keyword,
+            T::Singleton,
+            T::NyxNamespace,
+            T::NyxCommand,
+            T::NyxBuiltin,
+            T::BuiltinFunction,
+            T::BuiltinType,
+            T::FunctionDef,
+            T::FunctionCall,
+            T::ClassDef,
+            T::Decorator,
+            T::Parameter,
+            T::KeywordArg,
+            T::Property,
+            T::Constant,
+            T::Variable,
+            T::String,
+            T::Docstring,
+            T::Number,
+            T::Operator,
+            T::Punctuation,
+            T::Comment,
+            T::Error,
         ];
         let ctx = egui::Context::default();
         let font = FontId::monospace(13.0);
         apply_mode(&ctx, false);
-        let light: Vec<_> = all.iter().map(|&c| syntax_format(&ctx, c, font.clone())).collect();
+        let light: Vec<_> = all
+            .iter()
+            .map(|&c| syntax_format(&ctx, c, font.clone()))
+            .collect();
         apply_mode(&ctx, true);
-        let dark: Vec<_> = all.iter().map(|&c| syntax_format(&ctx, c, font.clone())).collect();
+        let dark: Vec<_> = all
+            .iter()
+            .map(|&c| syntax_format(&ctx, c, font.clone()))
+            .collect();
         for (i, &cls) in all.iter().enumerate() {
-            assert_ne!(light[i].color, dark[i].color, "{cls:?} should differ between light and dark");
-            let want_italic = matches!(cls, T::Comment | T::Docstring | T::KeywordArg | T::BuiltinType);
+            assert_ne!(
+                light[i].color, dark[i].color,
+                "{cls:?} should differ between light and dark"
+            );
+            let want_italic = matches!(
+                cls,
+                T::Comment | T::Docstring | T::KeywordArg | T::BuiltinType
+            );
             assert_eq!(light[i].italics, want_italic, "{cls:?} light italics");
             assert_eq!(dark[i].italics, want_italic, "{cls:?} dark italics");
             if cls == T::Error {
@@ -793,7 +978,11 @@ mod tests {
         fn lin(c: Color32) -> [f64; 3] {
             [c.r(), c.g(), c.b()].map(|v| {
                 let v = f64::from(v) / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
             })
         }
         fn lum(c: Color32) -> f64 {
@@ -812,8 +1001,14 @@ mod tests {
                 let p = section_palette(&ctx, tone);
                 let ct = contrast(p.title_fg, p.header_bg);
                 let cb = contrast(p.badge_fg, p.badge_bg);
-                assert!(ct >= 4.5, "dark={dark} {tone:?}: title contrast {ct:.2}:1 < 4.5");
-                assert!(cb >= 4.5, "dark={dark} {tone:?}: badge contrast {cb:.2}:1 < 4.5");
+                assert!(
+                    ct >= 4.5,
+                    "dark={dark} {tone:?}: title contrast {ct:.2}:1 < 4.5"
+                );
+                assert!(
+                    cb >= 4.5,
+                    "dark={dark} {tone:?}: badge contrast {cb:.2}:1 < 4.5"
+                );
             }
         }
     }

@@ -26,7 +26,9 @@ pub fn dense_cholesky_solve_many(
 ) -> Result<Vec<Vec<f64>>, String> {
     use faer::dyn_stack::{MemBuffer, MemStack};
     use faer::linalg::cholesky::llt::factor::{cholesky_in_place, cholesky_in_place_scratch};
-    use faer::linalg::triangular_solve::{solve_lower_triangular_in_place, solve_upper_triangular_in_place};
+    use faer::linalg::triangular_solve::{
+        solve_lower_triangular_in_place, solve_upper_triangular_in_place,
+    };
 
     if n == 0 {
         return Ok(rhs_cols.to_vec());
@@ -40,11 +42,16 @@ pub fn dense_cholesky_solve_many(
     }
     for (c, rhs) in rhs_cols.iter().enumerate() {
         if rhs.len() != n {
-            return Err(format!("rhs[{c}] length {} does not match n={n}", rhs.len()));
+            return Err(format!(
+                "rhs[{c}] length {} does not match n={n}",
+                rhs.len()
+            ));
         }
     }
 
-    let max_diag = (0..n).map(|i| a_sym_row_major[i * n + i].abs()).fold(0.0_f64, f64::max);
+    let max_diag = (0..n)
+        .map(|i| a_sym_row_major[i * n + i].abs())
+        .fold(0.0_f64, f64::max);
     if !max_diag.is_finite() || max_diag == 0.0 {
         return Err("matrix diagonal is zero or non-finite in Cholesky solve".into());
     }
@@ -60,8 +67,15 @@ pub fn dense_cholesky_solve_many(
     });
     let par = dense_par_dim(n);
     {
-        let mut llt_mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(n, par, Default::default()));
-        let res = cholesky_in_place(a_fac.as_mut(), Default::default(), par, MemStack::new(&mut llt_mem), Default::default());
+        let mut llt_mem =
+            MemBuffer::new(cholesky_in_place_scratch::<f64>(n, par, Default::default()));
+        let res = cholesky_in_place(
+            a_fac.as_mut(),
+            Default::default(),
+            par,
+            MemStack::new(&mut llt_mem),
+            Default::default(),
+        );
         clear_upper_vector_state();
         res.map_err(|e| format!("dense Cholesky factorization failed (not SPD?): {e:?}"))?;
     }
@@ -76,7 +90,9 @@ pub fn dense_cholesky_solve_many(
     solve_upper_triangular_in_place(l.transpose(), x.as_mut(), par);
     clear_upper_vector_state();
 
-    Ok((0..nrhs).map(|c| (0..n).map(|i| x[(i, c)]).collect()).collect())
+    Ok((0..nrhs)
+        .map(|c| (0..n).map(|i| x[(i, c)]).collect())
+        .collect())
 }
 
 /// Configuration for building a 2D strong-admissibility [`HMatrix2d`].
@@ -96,7 +112,13 @@ pub struct HMatrix2dOptions {
 
 impl Default for HMatrix2dOptions {
     fn default() -> Self {
-        Self { leaf_size: 32, eta: 0.8, aca_tol: 1.0e-8, max_rank: 64, max_n: 50_000 }
+        Self {
+            leaf_size: 32,
+            eta: 0.8,
+            aca_tol: 1.0e-8,
+            max_rank: 64,
+            max_n: 50_000,
+        }
     }
 }
 
@@ -128,15 +150,42 @@ struct ClusterNode {
 
 #[derive(Clone, Copy)]
 enum BlockDesc {
-    DenseDiag { r0: usize, m: usize },
-    DenseOff { r0: usize, m: usize, c0: usize, n: usize },
-    LowRankOff { r0: usize, m: usize, c0: usize, n: usize },
+    DenseDiag {
+        r0: usize,
+        m: usize,
+    },
+    DenseOff {
+        r0: usize,
+        m: usize,
+        c0: usize,
+        n: usize,
+    },
+    LowRankOff {
+        r0: usize,
+        m: usize,
+        c0: usize,
+        n: usize,
+    },
 }
 
 enum HBlock {
-    DenseDiag { r0: usize, m: usize, data: Vec<f64> },
-    DenseOff { r0: usize, m: usize, c0: usize, n: usize, data: Vec<f64> },
-    LowRankOff { r0: usize, c0: usize, lr: LowRank<f64> },
+    DenseDiag {
+        r0: usize,
+        m: usize,
+        data: Vec<f64>,
+    },
+    DenseOff {
+        r0: usize,
+        m: usize,
+        c0: usize,
+        n: usize,
+        data: Vec<f64>,
+    },
+    LowRankOff {
+        r0: usize,
+        c0: usize,
+        lr: LowRank<f64>,
+    },
 }
 
 /// Symmetric 2D strong-admissibility hierarchical matrix (`tau <= sigma` stored once,
@@ -178,7 +227,15 @@ fn build_cluster_tree(
     }
     let diam = (bmax[0] - bmin[0]).hypot(bmax[1] - bmin[1]);
     let my_id = nodes.len();
-    nodes.push(ClusterNode { start, end, min: bmin, max: bmax, diam, left: None, right: None });
+    nodes.push(ClusterNode {
+        start,
+        end,
+        min: bmin,
+        max: bmax,
+        diam,
+        left: None,
+        right: None,
+    });
 
     let len = end - start;
     if len <= leaf_size.max(1) {
@@ -214,7 +271,10 @@ fn partition_sym(
             partition_sym(nodes, l, r, eta, out);
             partition_sym(nodes, r, r, eta, out);
         } else {
-            out.push(BlockDesc::DenseDiag { r0: tau.start, m: tau.end - tau.start });
+            out.push(BlockDesc::DenseDiag {
+                r0: tau.start,
+                m: tau.end - tau.start,
+            });
         }
         return;
     }
@@ -282,10 +342,18 @@ impl HMatrix2d {
         crate::progress::check()?;
         let n = boxes.len();
         if n > opts.max_n {
-            return Err(format!("HMatrix2d dimension {n} exceeds max_n={}", opts.max_n));
+            return Err(format!(
+                "HMatrix2d dimension {n} exceeds max_n={}",
+                opts.max_n
+            ));
         }
         if n == 0 {
-            return Ok(Self { n: 0, perm: Vec::new(), blocks: Vec::new(), diag: Vec::new() });
+            return Ok(Self {
+                n: 0,
+                perm: Vec::new(),
+                blocks: Vec::new(),
+                diag: Vec::new(),
+            });
         }
 
         let mut perm: Vec<usize> = (0..n).collect();
@@ -297,9 +365,23 @@ impl HMatrix2d {
         let blocks: Vec<HBlock> = chunk_map(descs.len(), par, |bi| {
             if crate::progress::is_cancelled() {
                 return match descs[bi] {
-                    BlockDesc::DenseDiag { r0, m } => HBlock::DenseDiag { r0, m, data: Vec::new() },
-                    BlockDesc::DenseOff { r0, m, c0, n: bn } => HBlock::DenseOff { r0, m, c0, n: bn, data: Vec::new() },
-                    BlockDesc::LowRankOff { r0, m, c0, n: bn } => HBlock::LowRankOff { r0, c0, lr: LowRank::zero(m, bn) },
+                    BlockDesc::DenseDiag { r0, m } => HBlock::DenseDiag {
+                        r0,
+                        m,
+                        data: Vec::new(),
+                    },
+                    BlockDesc::DenseOff { r0, m, c0, n: bn } => HBlock::DenseOff {
+                        r0,
+                        m,
+                        c0,
+                        n: bn,
+                        data: Vec::new(),
+                    },
+                    BlockDesc::LowRankOff { r0, m, c0, n: bn } => HBlock::LowRankOff {
+                        r0,
+                        c0,
+                        lr: LowRank::zero(m, bn),
+                    },
                 };
             }
             match descs[bi] {
@@ -325,10 +407,17 @@ impl HMatrix2d {
                             data[i * bn + j] = entry(gi, perm[c0 + j]);
                         }
                     }
-                    HBlock::DenseOff { r0, m, c0, n: bn, data }
+                    HBlock::DenseOff {
+                        r0,
+                        m,
+                        c0,
+                        n: bn,
+                        data,
+                    }
                 }
                 BlockDesc::LowRankOff { r0, m, c0, n: bn } => {
-                    let block_entry = |i: usize, j: usize| -> f64 { entry(perm[r0 + i], perm[c0 + j]) };
+                    let block_entry =
+                        |i: usize, j: usize| -> f64 { entry(perm[r0 + i], perm[c0 + j]) };
                     let lr = aca_partial(m, bn, &block_entry, opts.aca_tol, opts.max_rank);
                     HBlock::LowRankOff { r0, c0, lr }
                 }
@@ -345,7 +434,12 @@ impl HMatrix2d {
             }
         }
 
-        Ok(Self { n, perm, blocks, diag })
+        Ok(Self {
+            n,
+            perm,
+            blocks,
+            diag,
+        })
     }
 
     pub fn diagonal(&self) -> &[f64] {
@@ -365,16 +459,39 @@ impl HMatrix2d {
 
     /// Builds an inverse-diagonal Jacobi preconditioner vector safe against zero entries.
     pub fn jacobi_preconditioner(&self) -> Vec<f64> {
-        let dmax = self.diag.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0e-30);
+        let dmax = self
+            .diag
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f64, f64::max)
+            .max(1.0e-30);
         let thresh = 1.0e-14 * dmax;
-        self.diag.iter().map(|&d| if d.abs() > thresh { 1.0 / d } else { 1.0 / dmax }).collect()
+        self.diag
+            .iter()
+            .map(|&d| {
+                if d.abs() > thresh {
+                    1.0 / d
+                } else {
+                    1.0 / dmax
+                }
+            })
+            .collect()
     }
 
     /// Solves the SPD system `H x = rhs` via Jacobi-preconditioned Conjugate Gradient (`ksp::Cg`).
-    pub fn solve_cg(&self, rhs: &[f64], tol: f64, max_it: usize) -> Result<(Vec<f64>, usize, f64), String> {
+    pub fn solve_cg(
+        &self,
+        rhs: &[f64],
+        tol: f64,
+        max_it: usize,
+    ) -> Result<(Vec<f64>, usize, f64), String> {
         crate::progress::check()?;
         if rhs.len() != self.n {
-            return Err(format!("HMatrix2d::solve_cg rhs length {} != dim {}", rhs.len(), self.n));
+            return Err(format!(
+                "HMatrix2d::solve_cg rhs length {} != dim {}",
+                rhs.len(),
+                self.n
+            ));
         }
         if self.n == 0 {
             return Ok((Vec::new(), 0, 0.0));
@@ -394,9 +511,14 @@ impl HMatrix2d {
         let info = cg.solve(self, &pc, rhs, &mut x);
         if matches!(
             info.reason,
-            ConvergedReason::DivergedBreakdown | ConvergedReason::DivergedIndefiniteMat | ConvergedReason::DivergedNanOrInf
+            ConvergedReason::DivergedBreakdown
+                | ConvergedReason::DivergedIndefiniteMat
+                | ConvergedReason::DivergedNanOrInf
         ) {
-            return Err(format!("HMatrix2d CG diverged ({:?}, res={:.3e})", info.reason, info.residual_norm));
+            return Err(format!(
+                "HMatrix2d CG diverged ({:?}, res={:.3e})",
+                info.reason, info.residual_norm
+            ));
         }
         let bnorm = crate::linalg::vecops::norm2(rhs).max(1.0e-30);
         let rel_res = info.residual_norm / bnorm;
@@ -434,7 +556,13 @@ impl LinearOperator<f64> for HMatrix2d {
                         yr[i] += acc;
                     }
                 }
-                HBlock::DenseOff { r0, m, c0, n: bn, data } => {
+                HBlock::DenseOff {
+                    r0,
+                    m,
+                    c0,
+                    n: bn,
+                    data,
+                } => {
                     let xc = &x_p[*c0..*c0 + *bn];
                     for i in 0..*m {
                         let row = &data[i * *bn..(i + 1) * *bn];
@@ -483,7 +611,10 @@ impl LinearOperator<f64> for HMatrix2d {
 mod tests {
     use super::*;
 
-    fn synthetic_1_over_r_kernel(pts: &[[f64; 2]], h_cell: f64) -> impl Fn(usize, usize) -> f64 + '_ {
+    fn synthetic_1_over_r_kernel(
+        pts: &[[f64; 2]],
+        h_cell: f64,
+    ) -> impl Fn(usize, usize) -> f64 + '_ {
         // Discrete panel self-integral ~ 3.5 / (4*pi*h) keeps the 2D single-layer operator SPD across refinements
         let diag_reg = 3.5 / (4.0 * std::f64::consts::PI * h_cell);
         move |i: usize, j: usize| -> f64 {
@@ -510,7 +641,10 @@ mod tests {
                     let cx = (i as f64 + 0.5) * hx;
                     let cy = (j as f64 + 0.5) * hy;
                     pts.push([cx, cy]);
-                    boxes.push(([cx - 0.4 * hx, cy - 0.4 * hy], [cx + 0.4 * hx, cy + 0.4 * hy]));
+                    boxes.push((
+                        [cx - 0.4 * hx, cy - 0.4 * hy],
+                        [cx + 0.4 * hx, cy + 0.4 * hy],
+                    ));
                 }
             }
             (pts, boxes)
@@ -536,17 +670,38 @@ mod tests {
                 y_d[i] += dense[i * n + j] * x_probe[j];
             }
         }
-        let mv_err = y_h.iter().zip(&y_d).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt()
+        let mv_err = y_h
+            .iter()
+            .zip(&y_d)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt()
             / y_d.iter().map(|b| b * b).sum::<f64>().sqrt();
-        assert!(mv_err < 1.0e-6, "HMatrix2d N=256 matvec rel err = {mv_err:.3e}");
+        assert!(
+            mv_err < 1.0e-6,
+            "HMatrix2d N=256 matvec rel err = {mv_err:.3e}"
+        );
 
-        let rhs: Vec<f64> = (0..n).map(|i| 1.0 + 0.5 * ((i as f64) * 0.21).cos()).collect();
-        let sol_chol = dense_cholesky_solve_many(&dense, n, std::slice::from_ref(&rhs)).unwrap().pop().unwrap();
+        let rhs: Vec<f64> = (0..n)
+            .map(|i| 1.0 + 0.5 * ((i as f64) * 0.21).cos())
+            .collect();
+        let sol_chol = dense_cholesky_solve_many(&dense, n, std::slice::from_ref(&rhs))
+            .unwrap()
+            .pop()
+            .unwrap();
         let (sol_cg, _its, rel_res) = h256.solve_cg(&rhs, 1.0e-10, 500).unwrap();
         assert!(rel_res < 1.0e-9, "HMatrix2d CG residual = {rel_res:.3e}");
-        let sol_err = sol_cg.iter().zip(&sol_chol).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt()
+        let sol_err = sol_cg
+            .iter()
+            .zip(&sol_chol)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt()
             / sol_chol.iter().map(|b| b * b).sum::<f64>().sqrt();
-        assert!(sol_err < 1.0e-6, "HMatrix2d CG vs Cholesky rel err = {sol_err:.3e}");
+        assert!(
+            sol_err < 1.0e-6,
+            "HMatrix2d CG vs Cholesky rel err = {sol_err:.3e}"
+        );
 
         // 2. N = 1024 compression and accuracy
         let (pts1k, boxes1k) = make_grid(32, 32);
@@ -558,17 +713,27 @@ mod tests {
             h1k.storage_entries(),
             1024 * 1024
         );
-        let rhs1k: Vec<f64> = (0..1024).map(|i| 1.0 + 0.1 * ((i as f64) * 0.17).sin()).collect();
+        let rhs1k: Vec<f64> = (0..1024)
+            .map(|i| 1.0 + 0.1 * ((i as f64) * 0.17).sin())
+            .collect();
         let (sol1k, _, r1k) = h1k.solve_cg(&rhs1k, 1.0e-9, 500).unwrap();
         assert!(r1k < 1.0e-8 && sol1k.iter().all(|v| v.is_finite()));
 
         // 3. 0-ULP determinism: serial vs parallel chunk assembly & matvec/CG
-        let h_seq = HMatrix2d::build_with_parallel(&boxes256, &k256, HMatrix2dOptions::default(), false).unwrap();
+        let h_seq =
+            HMatrix2d::build_with_parallel(&boxes256, &k256, HMatrix2dOptions::default(), false)
+                .unwrap();
         let (s1, _, _) = h_seq.solve_cg(&rhs, 1.0e-10, 500).unwrap();
-        let h_par = HMatrix2d::build_with_parallel(&boxes256, &k256, HMatrix2dOptions::default(), true).unwrap();
+        let h_par =
+            HMatrix2d::build_with_parallel(&boxes256, &k256, HMatrix2dOptions::default(), true)
+                .unwrap();
         let (s4, _, _) = h_par.solve_cg(&rhs, 1.0e-10, 500).unwrap();
         for (i, (&a, &b)) in s1.iter().zip(&s4).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "HMatrix2d ULP mismatch at {i}: {a} vs {b}");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "HMatrix2d ULP mismatch at {i}: {a} vs {b}"
+            );
         }
     }
 }

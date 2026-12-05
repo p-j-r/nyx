@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+//! Consolidated integration tests for `femcore`.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod adapt3d;
+mod anisotropic;
+mod curved;
+mod electro_amr;
+mod expr_grammar;
+mod face_size;
+mod frame;
+mod geom_meshes;
+mod linalg_contract;
+mod material_bcs;
+mod material_contract;
+mod material_extends;
+mod material_import;
+mod material_library;
+mod material_range_and_uncertainty;
+mod materials;
+mod mesh3d;
+mod mesh3d_features;
+mod meshers;
+mod meshing;
+mod nonlinear_material;
+mod option15_joint_acceptance;
+mod periodic_mesh3d;
+mod pml_curvilinear;
+mod portable_kernels;
+mod ring_frame;
+mod rt_equilibration;
+mod sheet3d_curved_arcs;
+mod sheet3d_qcap;
+mod sheet_mesh3d;
+mod singularity_qp;
+mod topology_filter;
+mod vvuq_props;
+mod warm;

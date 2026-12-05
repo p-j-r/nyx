@@ -11,3 +11,5 @@ permissions:
 jobs:
   formal_release_gate:
     uses: ./.github/workflows/formal-ci.yml
+    with:
+      run_binary: true

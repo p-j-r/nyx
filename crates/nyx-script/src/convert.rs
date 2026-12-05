@@ -35,18 +35,29 @@ const NODE_OVERHEAD_BYTES: usize = 8;
 const MAX_PREALLOC: usize = 4096;
 
 #[inline]
-fn charge(nodes: &mut usize, bytes: &mut usize, extra_bytes: usize, lim: ConvertLimits) -> Result<(), String> {
+fn charge(
+    nodes: &mut usize,
+    bytes: &mut usize,
+    extra_bytes: usize,
+    lim: ConvertLimits,
+) -> Result<(), String> {
     *nodes = nodes
         .checked_add(1)
         .ok_or_else(|| format!("value exceeds maximum node count ({})", lim.max_nodes))?;
     if *nodes > lim.max_nodes {
-        return Err(format!("value exceeds maximum node count ({})", lim.max_nodes));
+        return Err(format!(
+            "value exceeds maximum node count ({})",
+            lim.max_nodes
+        ));
     }
     *bytes = bytes
         .checked_add(extra_bytes)
         .ok_or_else(|| format!("value exceeds maximum byte size ({} bytes)", lim.max_bytes))?;
     if *bytes > lim.max_bytes {
-        return Err(format!("value exceeds maximum byte size ({} bytes)", lim.max_bytes));
+        return Err(format!(
+            "value exceeds maximum byte size ({} bytes)",
+            lim.max_bytes
+        ));
     }
     Ok(())
 }
@@ -77,7 +88,10 @@ pub fn try_to_object(v: &Value, lim: ConvertLimits) -> Result<MontyObject, Strin
     loop {
         let mut child_id = if let Some((val, depth)) = cur.take() {
             if depth > lim.max_depth {
-                return Err(format!("value exceeds maximum nesting depth ({})", lim.max_depth));
+                return Err(format!(
+                    "value exceeds maximum nesting depth ({})",
+                    lim.max_depth
+                ));
             }
             match val {
                 Value::Null => {
@@ -97,7 +111,12 @@ pub fn try_to_object(v: &Value, lim: ConvertLimits) -> Result<MontyObject, Strin
                     graph.push(node)
                 }
                 Value::String(s) => {
-                    charge(&mut nodes, &mut bytes, NODE_OVERHEAD_BYTES.saturating_add(s.len()), lim)?;
+                    charge(
+                        &mut nodes,
+                        &mut bytes,
+                        NODE_OVERHEAD_BYTES.saturating_add(s.len()),
+                        lim,
+                    )?;
                     graph.push(MontyNode::String(s.clone()))
                 }
                 Value::Array(a) => {
@@ -106,10 +125,16 @@ pub fn try_to_object(v: &Value, lim: ConvertLimits) -> Result<MontyObject, Strin
                         graph.push(MontyNode::List(Vec::new()))
                     } else {
                         if a.len() > lim.max_nodes - nodes {
-                            return Err(format!("value exceeds maximum node count ({})", lim.max_nodes));
+                            return Err(format!(
+                                "value exceeds maximum node count ({})",
+                                lim.max_nodes
+                            ));
                         }
                         if depth + 1 > lim.max_depth {
-                            return Err(format!("value exceeds maximum nesting depth ({})", lim.max_depth));
+                            return Err(format!(
+                                "value exceeds maximum nesting depth ({})",
+                                lim.max_depth
+                            ));
                         }
                         frames.push(ToFrame::Array {
                             slice: a.as_slice(),
@@ -126,12 +151,23 @@ pub fn try_to_object(v: &Value, lim: ConvertLimits) -> Result<MontyObject, Strin
                     let mut iter = o.iter();
                     if let Some((k, first_v)) = iter.next() {
                         if o.len() > lim.max_nodes - nodes {
-                            return Err(format!("value exceeds maximum node count ({})", lim.max_nodes));
+                            return Err(format!(
+                                "value exceeds maximum node count ({})",
+                                lim.max_nodes
+                            ));
                         }
                         if depth + 1 > lim.max_depth {
-                            return Err(format!("value exceeds maximum nesting depth ({})", lim.max_depth));
+                            return Err(format!(
+                                "value exceeds maximum nesting depth ({})",
+                                lim.max_depth
+                            ));
                         }
-                        charge(&mut nodes, &mut bytes, NODE_OVERHEAD_BYTES.saturating_add(k.len()), lim)?;
+                        charge(
+                            &mut nodes,
+                            &mut bytes,
+                            NODE_OVERHEAD_BYTES.saturating_add(k.len()),
+                            lim,
+                        )?;
                         let k_id = graph.push(MontyNode::String(k.clone()));
                         frames.push(ToFrame::Object {
                             iter,
@@ -156,7 +192,12 @@ pub fn try_to_object(v: &Value, lim: ConvertLimits) -> Result<MontyObject, Strin
                     return unstable::object_from_graph(graph, child_id)
                         .map_err(|e| format!("failed to construct script value: {e}"));
                 }
-                Some(ToFrame::Array { slice, idx, ids, depth }) => {
+                Some(ToFrame::Array {
+                    slice,
+                    idx,
+                    ids,
+                    depth,
+                }) => {
                     ids.push(child_id);
                     if *idx < slice.len() {
                         let next_v = &slice[*idx];
@@ -164,7 +205,9 @@ pub fn try_to_object(v: &Value, lim: ConvertLimits) -> Result<MontyObject, Strin
                         cur = Some((next_v, *depth + 1));
                         break;
                     }
-                    let Some(ToFrame::Array { ids, .. }) = frames.pop() else { unreachable!() };
+                    let Some(ToFrame::Array { ids, .. }) = frames.pop() else {
+                        unreachable!()
+                    };
                     child_id = graph.push(MontyNode::List(ids));
                 }
                 Some(ToFrame::Object {
@@ -173,15 +216,24 @@ pub fn try_to_object(v: &Value, lim: ConvertLimits) -> Result<MontyObject, Strin
                     pending_key_id,
                     depth,
                 }) => {
-                    let k_id = pending_key_id.take().expect("pending_key_id set before value");
+                    let k_id = pending_key_id
+                        .take()
+                        .expect("pending_key_id set before value");
                     pairs.push((k_id, child_id));
                     if let Some((next_k, next_v)) = iter.next() {
-                        charge(&mut nodes, &mut bytes, NODE_OVERHEAD_BYTES.saturating_add(next_k.len()), lim)?;
+                        charge(
+                            &mut nodes,
+                            &mut bytes,
+                            NODE_OVERHEAD_BYTES.saturating_add(next_k.len()),
+                            lim,
+                        )?;
                         *pending_key_id = Some(graph.push(MontyNode::String(next_k.clone())));
                         cur = Some((next_v, *depth + 1));
                         break;
                     }
-                    let Some(ToFrame::Object { pairs, .. }) = frames.pop() else { unreachable!() };
+                    let Some(ToFrame::Object { pairs, .. }) = frames.pop() else {
+                        unreachable!()
+                    };
                     child_id = graph.push(MontyNode::Dict(pairs));
                 }
             }
@@ -214,8 +266,12 @@ enum FromFrame<'a> {
 }
 
 fn dict_key_str<'a>(k: ObjectRef<'a>) -> Result<&'a str, String> {
-    k.as_str()
-        .ok_or_else(|| format!("a dict key of type {} cannot be sent to the engine (keys are text)", k.type_name()))
+    k.as_str().ok_or_else(|| {
+        format!(
+            "a dict key of type {} cannot be sent to the engine (keys are text)",
+            k.type_name()
+        )
+    })
 }
 
 fn from_object_acc<'a>(
@@ -231,7 +287,10 @@ fn from_object_acc<'a>(
     loop {
         let mut val = if let Some((obj, depth)) = cur.take() {
             if depth > lim.max_depth {
-                return Err(format!("script value exceeds maximum nesting depth ({})", lim.max_depth));
+                return Err(format!(
+                    "script value exceeds maximum nesting depth ({})",
+                    lim.max_depth
+                ));
             }
             match unstable::node(obj) {
                 MontyNode::None => {
@@ -255,7 +314,12 @@ fn from_object_acc<'a>(
                         .ok_or_else(|| format!("{f} is not a JSON number"))?
                 }
                 MontyNode::String(s) => {
-                    charge(nodes, bytes, NODE_OVERHEAD_BYTES.saturating_add(s.len()), lim)?;
+                    charge(
+                        nodes,
+                        bytes,
+                        NODE_OVERHEAD_BYTES.saturating_add(s.len()),
+                        lim,
+                    )?;
                     Value::String(s.clone())
                 }
                 MontyNode::List(ids) | MontyNode::Tuple(ids) => {
@@ -264,10 +328,16 @@ fn from_object_acc<'a>(
                         Value::Array(Vec::new())
                     } else {
                         if ids.len() > lim.max_nodes - *nodes {
-                            return Err(format!("value exceeds maximum node count ({})", lim.max_nodes));
+                            return Err(format!(
+                                "value exceeds maximum node count ({})",
+                                lim.max_nodes
+                            ));
                         }
                         if depth + 1 > lim.max_depth {
-                            return Err(format!("script value exceeds maximum nesting depth ({})", lim.max_depth));
+                            return Err(format!(
+                                "script value exceeds maximum nesting depth ({})",
+                                lim.max_depth
+                            ));
                         }
                         frames.push(FromFrame::List {
                             ids,
@@ -285,14 +355,25 @@ fn from_object_acc<'a>(
                         Value::Object(serde_json::Map::new())
                     } else {
                         if pairs.len() > lim.max_nodes - *nodes {
-                            return Err(format!("value exceeds maximum node count ({})", lim.max_nodes));
+                            return Err(format!(
+                                "value exceeds maximum node count ({})",
+                                lim.max_nodes
+                            ));
                         }
                         if depth + 1 > lim.max_depth {
-                            return Err(format!("script value exceeds maximum nesting depth ({})", lim.max_depth));
+                            return Err(format!(
+                                "script value exceeds maximum nesting depth ({})",
+                                lim.max_depth
+                            ));
                         }
                         let (k_id, v_id) = pairs[0];
                         let key = dict_key_str(unstable::child(obj, k_id))?;
-                        charge(nodes, bytes, NODE_OVERHEAD_BYTES.saturating_add(key.len()), lim)?;
+                        charge(
+                            nodes,
+                            bytes,
+                            NODE_OVERHEAD_BYTES.saturating_add(key.len()),
+                            lim,
+                        )?;
                         frames.push(FromFrame::Dict {
                             pairs,
                             idx: 1,
@@ -304,7 +385,12 @@ fn from_object_acc<'a>(
                         continue;
                     }
                 }
-                _ => return Err(format!("a value of type {} cannot be sent to the engine", obj.type_name())),
+                _ => {
+                    return Err(format!(
+                        "a value of type {} cannot be sent to the engine",
+                        obj.type_name()
+                    ))
+                }
             }
         } else {
             unreachable!("current item must be set before completion step")
@@ -313,7 +399,12 @@ fn from_object_acc<'a>(
         loop {
             match frames.last_mut() {
                 None => return Ok(val),
-                Some(FromFrame::List { ids, idx, items, depth }) => {
+                Some(FromFrame::List {
+                    ids,
+                    idx,
+                    items,
+                    depth,
+                }) => {
                     items.push(val);
                     if *idx < ids.len() {
                         let next_id = ids[*idx];
@@ -321,7 +412,9 @@ fn from_object_acc<'a>(
                         cur = Some((unstable::child(root, next_id), *depth + 1));
                         break;
                     }
-                    let Some(FromFrame::List { items, .. }) = frames.pop() else { unreachable!() };
+                    let Some(FromFrame::List { items, .. }) = frames.pop() else {
+                        unreachable!()
+                    };
                     val = Value::Array(items);
                 }
                 Some(FromFrame::Dict {
@@ -337,12 +430,19 @@ fn from_object_acc<'a>(
                         let (k_id, v_id) = pairs[*idx];
                         *idx += 1;
                         let key = dict_key_str(unstable::child(root, k_id))?;
-                        charge(nodes, bytes, NODE_OVERHEAD_BYTES.saturating_add(key.len()), lim)?;
+                        charge(
+                            nodes,
+                            bytes,
+                            NODE_OVERHEAD_BYTES.saturating_add(key.len()),
+                            lim,
+                        )?;
                         *pending_key = Some(key.to_owned());
                         cur = Some((unstable::child(root, v_id), *depth + 1));
                         break;
                     }
-                    let Some(FromFrame::Dict { map, .. }) = frames.pop() else { unreachable!() };
+                    let Some(FromFrame::Dict { map, .. }) = frames.pop() else {
+                        unreachable!()
+                    };
                     val = Value::Object(map);
                 }
             }

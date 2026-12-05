@@ -226,16 +226,40 @@ pub struct TxProgress {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum JournalOp {
-    TempDir { path: String },
-    CreatedFile { path: String },
-    ReplacedFile { dest: String, backup: String },
-    MovedAsideFile { orig: String, renamed: String },
-    CreatedSymlinks { links: Vec<ManifestSymlink> },
-    EditedPath { edits: Vec<PathEdit> },
-    CreatedDesktop { entries: Vec<DesktopEntry> },
-    EditedFileAssoc { assocs: Vec<FileAssociation> },
-    ConnectedHosts { mcp_exe: String, ids: Vec<String> },
-    EditedWorkspaceConfig { path: String, previous_bytes: Option<Vec<u8>> },
+    TempDir {
+        path: String,
+    },
+    CreatedFile {
+        path: String,
+    },
+    ReplacedFile {
+        dest: String,
+        backup: String,
+    },
+    MovedAsideFile {
+        orig: String,
+        renamed: String,
+    },
+    CreatedSymlinks {
+        links: Vec<ManifestSymlink>,
+    },
+    EditedPath {
+        edits: Vec<PathEdit>,
+    },
+    CreatedDesktop {
+        entries: Vec<DesktopEntry>,
+    },
+    EditedFileAssoc {
+        assocs: Vec<FileAssociation>,
+    },
+    ConnectedHosts {
+        mcp_exe: String,
+        ids: Vec<String>,
+    },
+    EditedWorkspaceConfig {
+        path: String,
+        previous_bytes: Option<Vec<u8>>,
+    },
 }
 
 struct Journal {
@@ -1559,12 +1583,8 @@ pub fn run_status(
             });
         }
     }
-    let (_, sw) = collect_shadow_warnings(
-        Path::new(&manifest.bin_dir),
-        manifest.scope,
-        backend,
-        paths,
-    );
+    let (_, sw) =
+        collect_shadow_warnings(Path::new(&manifest.bin_dir), manifest.scope, backend, paths);
     report.warnings.extend(sw);
     Ok(report)
 }
@@ -1588,7 +1608,10 @@ pub fn run_doctor(
         Some((_, m)) => m.install_root.clone(),
         None => match opts.prefix.clone() {
             Some(p) => p.display().to_string(),
-            None => backend.default_install_root(scope, paths)?.display().to_string(),
+            None => backend
+                .default_install_root(scope, paths)?
+                .display()
+                .to_string(),
         },
     };
     let mut report = InstallReport::new("doctor", scope, root_str, false);
@@ -1665,8 +1688,7 @@ pub fn run_doctor(
     report.doctor_checks.extend(plat_checks);
 
     if let Some(m) = manifest_ref {
-        let (shadow, sw) =
-            collect_shadow_warnings(Path::new(&m.bin_dir), m.scope, backend, paths);
+        let (shadow, sw) = collect_shadow_warnings(Path::new(&m.bin_dir), m.scope, backend, paths);
         report.warnings.extend(sw);
         report.doctor_checks.push(DoctorCheck {
             name: "path_shadowing".into(),

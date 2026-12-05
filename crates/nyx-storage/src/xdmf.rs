@@ -56,7 +56,7 @@ pub fn generate_direct_xdmf(
         reject_xdmf_delimiters("ds_key", ds_key)?;
     }
 
-    let n_cells = mesh.cells_shape[0];
+    let n_cells = mesh.n_cells();
     let n_verts = mesh.cells_shape[1];
     let n_pts = mesh.points_shape[0];
     let dim = mesh.points_shape[1];
@@ -64,6 +64,8 @@ pub fn generate_direct_xdmf(
     let h5_esc = xml_escape(h5_filename);
     let topo_esc = xml_escape(&mesh.cell_topology);
     let phys_esc = xml_escape(physics);
+    let is_mixed = mesh.is_mixed();
+    let mixed_topo_len = mesh.cell_types.len() + mesh.cells.len();
 
     let mut xml = String::with_capacity(8192);
     xml.push_str("<?xml version=\"1.0\"?>\n");
@@ -72,11 +74,19 @@ pub fn generate_direct_xdmf(
 
     // 1. Base mesh grid
     xml.push_str("    <Grid Name=\"mesh\" GridType=\"Uniform\">\n");
-    xml.push_str(&format!("      <Topology TopologyType=\"{}\" NumberOfElements=\"{}\">\n", topo_esc, n_cells));
-    xml.push_str(&format!(
-        "        <DataItem Dimensions=\"{} {}\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">{}:/mesh/cells</DataItem>\n",
-        n_cells, n_verts, h5_esc
-    ));
+    if is_mixed {
+        xml.push_str(&format!("      <Topology TopologyType=\"Mixed\" NumberOfElements=\"{}\">\n", n_cells));
+        xml.push_str(&format!(
+            "        <DataItem Dimensions=\"{}\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">{}:/mesh/xdmf_topology</DataItem>\n",
+            mixed_topo_len, h5_esc
+        ));
+    } else {
+        xml.push_str(&format!("      <Topology TopologyType=\"{}\" NumberOfElements=\"{}\">\n", topo_esc, n_cells));
+        xml.push_str(&format!(
+            "        <DataItem Dimensions=\"{} {}\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">{}:/mesh/cells</DataItem>\n",
+            n_cells, n_verts, h5_esc
+        ));
+    }
     xml.push_str("      </Topology>\n");
     xml.push_str(&format!("      <Geometry GeometryType=\"{}\">\n", geom_type));
     xml.push_str(&format!(
@@ -101,14 +111,22 @@ pub fn generate_direct_xdmf(
         for h in headers {
             xml.push_str(&format!("      <Grid Name=\"mode_{}\" GridType=\"Uniform\">\n", h.mode_index));
             xml.push_str(&format!("        <Time Value=\"{:.16e}\"/>\n", h.eig_re));
-            xml.push_str(&format!(
-                "        <Topology TopologyType=\"{}\" NumberOfElements=\"{}\">\n",
-                topo_esc, n_cells
-            ));
-            xml.push_str(&format!(
-                "          <DataItem Dimensions=\"{} {}\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">{}:/mesh/cells</DataItem>\n",
-                n_cells, n_verts, h5_esc
-            ));
+            if is_mixed {
+                xml.push_str(&format!("        <Topology TopologyType=\"Mixed\" NumberOfElements=\"{}\">\n", n_cells));
+                xml.push_str(&format!(
+                    "          <DataItem Dimensions=\"{}\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">{}:/mesh/xdmf_topology</DataItem>\n",
+                    mixed_topo_len, h5_esc
+                ));
+            } else {
+                xml.push_str(&format!(
+                    "        <Topology TopologyType=\"{}\" NumberOfElements=\"{}\">\n",
+                    topo_esc, n_cells
+                ));
+                xml.push_str(&format!(
+                    "          <DataItem Dimensions=\"{} {}\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">{}:/mesh/cells</DataItem>\n",
+                    n_cells, n_verts, h5_esc
+                ));
+            }
             xml.push_str("        </Topology>\n");
             xml.push_str(&format!("        <Geometry GeometryType=\"{}\">\n", geom_type));
             xml.push_str(&format!(
@@ -233,6 +251,22 @@ pub fn generate_results_xdmf(
     physics: &[XdmfPhysicsGrid],
     target: XdmfTarget,
 ) -> Result<String> {
+    generate_results_xdmf_mixed(h5_filename, has_curved, mesh_n_points, mesh_n_cells, mesh_dim, physics, target, None)
+}
+
+/// Generates an XDMF 3.0 companion XML string, emitting `TopologyType="Mixed"` referencing `:/mesh/xdmf_topology`
+/// when `mixed_xdmf_topology_len` is `Some(len)` and `target == XdmfTarget::ParaViewStraight`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_results_xdmf_mixed(
+    h5_filename: &str,
+    has_curved: bool,
+    mesh_n_points: usize,
+    mesh_n_cells: usize,
+    mesh_dim: usize,
+    physics: &[XdmfPhysicsGrid],
+    target: XdmfTarget,
+    mixed_xdmf_topology_len: Option<usize>,
+) -> Result<String> {
     reject_xdmf_delimiters("h5_filename", h5_filename)?;
     for p in physics {
         reject_xdmf_delimiters("physics", &p.code)?;
@@ -257,25 +291,36 @@ pub fn generate_results_xdmf(
     for p in physics {
         let ord = if p.order == 2 { 2 } else { 1 };
         let base = format!("/results/{}", link_name(&p.code));
-        let (topo, n_cells, nloc, n_pts, cells_path, pts_path, cell_order) = match target {
+        let (topo, n_cells, dims_str, n_pts, cells_path, pts_path, cell_order) = match target {
             XdmfTarget::NyxOnly => (
                 results_topology(p.dim, ord),
                 p.n_cells,
-                p.cell_nloc,
+                format!("{} {}", p.n_cells, p.cell_nloc),
                 p.n_dofs,
                 format!("{base}/cells"),
                 format!("{base}/points"),
                 cell_order_text(p.dim, ord),
             ),
-            XdmfTarget::ParaViewStraight => (
-                results_topology(mesh_dim, 1),
-                mesh_n_cells,
-                mesh_dim + 1,
-                mesh_n_points,
-                "/mesh/cells".to_string(),
-                "/mesh/points".to_string(),
-                cell_order_text(mesh_dim, 1),
-            ),
+            XdmfTarget::ParaViewStraight => match mixed_xdmf_topology_len {
+                Some(tlen) => (
+                    "Mixed",
+                    mesh_n_cells,
+                    tlen.to_string(),
+                    mesh_n_points,
+                    "/mesh/xdmf_topology".to_string(),
+                    "/mesh/points".to_string(),
+                    cell_order_text(mesh_dim, 1),
+                ),
+                None => (
+                    results_topology(mesh_dim, 1),
+                    mesh_n_cells,
+                    format!("{mesh_n_cells} {}", mesh_dim + 1),
+                    mesh_n_points,
+                    "/mesh/cells".to_string(),
+                    "/mesh/points".to_string(),
+                    cell_order_text(mesh_dim, 1),
+                ),
+            },
         };
         reject_xdmf_delimiters("cells_path", &cells_path)?;
         reject_xdmf_delimiters("pts_path", &pts_path)?;
@@ -301,12 +346,10 @@ pub fn generate_results_xdmf(
                 let tv = if times_ok { s.value.unwrap_or(k as f64) } else { k as f64 };
                 xml.push_str(&format!("{pad}  <Time Value=\"{tv:e}\"/>\n"));
             }
-            xml.push_str(&format!(
-                "{pad}  <Topology TopologyType=\"{topo}\" NumberOfElements=\"{n_cells}\">\n"
-            ));
+            xml.push_str(&format!("{pad}  <Topology TopologyType=\"{topo}\" NumberOfElements=\"{n_cells}\">\n"));
             xml.push_str(&format!("{pad}    <Information Name=\"CellNodeOrder\" Value=\"{cell_order}\"/>\n"));
             xml.push_str(&format!(
-                "{pad}    <DataItem Dimensions=\"{n_cells} {nloc}\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">{h5_esc}:{}</DataItem>\n",
+                "{pad}    <DataItem Dimensions=\"{dims_str}\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">{h5_esc}:{}</DataItem>\n",
                 xml_escape_attr(&cells_path)
             ));
             xml.push_str(&format!("{pad}  </Topology>\n"));
@@ -364,11 +407,36 @@ pub fn write_results_xdmf(
     physics: &[XdmfPhysicsGrid],
     target: XdmfTarget,
 ) -> Result<PathBuf> {
+    write_results_xdmf_mixed(h5_path, has_curved, mesh_n_points, mesh_n_cells, mesh_dim, physics, target, None)
+}
+
+/// Atomically writes an XDMF 3.0 companion index next to `h5_path` (`<stem>.xdmf`), emitting
+/// `TopologyType="Mixed"` when `mixed_xdmf_topology_len` is `Some(len)` and `target == XdmfTarget::ParaViewStraight`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_xdmf_mixed(
+    h5_path: &Path,
+    has_curved: bool,
+    mesh_n_points: usize,
+    mesh_n_cells: usize,
+    mesh_dim: usize,
+    physics: &[XdmfPhysicsGrid],
+    target: XdmfTarget,
+    mixed_xdmf_topology_len: Option<usize>,
+) -> Result<PathBuf> {
     if mesh_n_cells == 0 || mesh_n_points == 0 {
         bail!("cannot write XDMF index for a results file with no saved mesh/fields");
     }
     let h5_filename = h5_path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow::anyhow!("bad file name"))?;
-    let xml = generate_results_xdmf(h5_filename, has_curved, mesh_n_points, mesh_n_cells, mesh_dim, physics, target)?;
+    let xml = generate_results_xdmf_mixed(
+        h5_filename,
+        has_curved,
+        mesh_n_points,
+        mesh_n_cells,
+        mesh_dim,
+        physics,
+        target,
+        mixed_xdmf_topology_len,
+    )?;
     let out = h5_path.with_extension("xdmf");
     atomic_write_bytes(&out, xml.as_bytes())?;
     Ok(out)
@@ -395,6 +463,7 @@ mod tests {
             edge_node_pairs: Vec::new(),
             edge_node_points: Vec::new(),
             qp_edge_pairs: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -435,13 +504,15 @@ mod tests {
             }],
         };
 
-        let ok = generate_results_xdmf("out.h5", false, 3, 1, 2, std::slice::from_ref(&grid), XdmfTarget::NyxOnly).unwrap();
+        let ok =
+            generate_results_xdmf("out.h5", false, 3, 1, 2, std::slice::from_ref(&grid), XdmfTarget::NyxOnly).unwrap();
         assert!(ok.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Xdmf Version=\"3.0\">\n"));
         assert!(!ok.contains("<!DOCTYPE"));
         assert!(!ok.contains("Xdmf.dtd"));
 
         for bad_h5 in ["a:b.h5", "a\nb.h5", "a\rb.h5"] {
-            assert!(generate_results_xdmf(bad_h5, false, 3, 1, 2, std::slice::from_ref(&grid), XdmfTarget::NyxOnly).is_err());
+            assert!(generate_results_xdmf(bad_h5, false, 3, 1, 2, std::slice::from_ref(&grid), XdmfTarget::NyxOnly)
+                .is_err());
         }
         for bad_code in ["ems:bad", "ems\nbad", "ems\rbad"] {
             let mut g = grid.clone();

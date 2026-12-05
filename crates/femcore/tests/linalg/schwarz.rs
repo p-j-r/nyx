@@ -11,8 +11,10 @@ use femcore::linalg::direct::Definiteness;
 use femcore::linalg::ksp::{Cg, CgKind, CgOptions, Gmres, GmresOptions, Tolerances};
 use femcore::linalg::linop::Preconditioner;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::schwarz::{Schwarz, SchwarzKind, SchwarzOptions, contiguous_partition, graph_partition};
-use femcore::linalg::{C64, Csr};
+use femcore::linalg::schwarz::{
+    contiguous_partition, graph_partition, Schwarz, SchwarzKind, SchwarzOptions,
+};
+use femcore::linalg::{Csr, C64};
 
 fn convdiff(nx: usize, bx: f64, by: f64) -> Csr<f64> {
     let h = 1.0 / (nx as f64 + 1.0);
@@ -42,9 +44,15 @@ fn cg_its<M: Preconditioner<f64>>(a: &Csr<f64>, m: &M) -> usize {
     let n = a.nrows();
     let b = random_vector::<f64>(n, 9);
     let mut x = vec![0.0; n];
-    let info =
-        Cg::new(CgOptions { tol: Tolerances { rtol: 1e-8, max_it: 2000, ..Default::default() }, ..Default::default() })
-            .solve(a, m, &b, &mut x);
+    let info = Cg::new(CgOptions {
+        tol: Tolerances {
+            rtol: 1e-8,
+            max_it: 2000,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .solve(a, m, &b, &mut x);
     assert!(info.reason.is_converged(), "{:?}", info.reason);
     info.iterations
 }
@@ -56,7 +64,11 @@ fn one_subdomain_is_a_direct_solver() {
     let s = Schwarz::new(
         &a,
         &vec![0; n],
-        &SchwarzOptions { overlap: 0, kind: SchwarzKind::Restricted, ..Default::default() },
+        &SchwarzOptions {
+            overlap: 0,
+            kind: SchwarzKind::Restricted,
+            ..Default::default()
+        },
     )
     .unwrap();
     let b = random_vector::<f64>(n, 1);
@@ -116,11 +128,30 @@ fn coarse_space_removes_the_dependence_on_the_number_of_subdomains() {
             ..Default::default()
         };
         one.push(cg_its(&a, &Schwarz::new(&a, &part, &base).unwrap()));
-        two.push(cg_its(&a, &Schwarz::new(&a, &part, &SchwarzOptions { coarse: true, ..base }).unwrap()));
+        two.push(cg_its(
+            &a,
+            &Schwarz::new(
+                &a,
+                &part,
+                &SchwarzOptions {
+                    coarse: true,
+                    ..base
+                },
+            )
+            .unwrap(),
+        ));
     }
-    eprintln!("CG iterations for 4/16/64 subdomains: one level {one:?}, two level {two:?} (n = {n})");
-    assert!(one[2] > 2 * one[0], "one-level iterations should grow with the number of subdomains: {one:?}");
-    assert!(two[2] * 10 <= two[0] * 18, "two-level iterations should stay about constant: {two:?}");
+    eprintln!(
+        "CG iterations for 4/16/64 subdomains: one level {one:?}, two level {two:?} (n = {n})"
+    );
+    assert!(
+        one[2] > 2 * one[0],
+        "one-level iterations should grow with the number of subdomains: {one:?}"
+    );
+    assert!(
+        two[2] * 10 <= two[0] * 18,
+        "two-level iterations should stay about constant: {two:?}"
+    );
     assert!(two[2] < one[2]);
 }
 
@@ -131,10 +162,23 @@ fn restricted_schwarz_with_gmres_on_convection_diffusion() {
     let part = graph_partition(&a, 9);
     let b = random_vector::<f64>(n, 5);
     let its = |kind: SchwarzKind, ov: usize| {
-        let s = Schwarz::new(&a, &part, &SchwarzOptions { overlap: ov, kind, ..Default::default() }).unwrap();
+        let s = Schwarz::new(
+            &a,
+            &part,
+            &SchwarzOptions {
+                overlap: ov,
+                kind,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let mut x = vec![0.0; n];
         let info = Gmres::new(GmresOptions {
-            tol: Tolerances { rtol: 1e-8, max_it: 2000, ..Default::default() },
+            tol: Tolerances {
+                rtol: 1e-8,
+                max_it: 2000,
+                ..Default::default()
+            },
             restart: 50,
             ..Default::default()
         })
@@ -142,13 +186,26 @@ fn restricted_schwarz_with_gmres_on_convection_diffusion() {
         assert!(info.reason.is_converged(), "{:?}", info.reason);
         let mut ax = vec![0.0; n];
         a.spmv(&x, &mut ax);
-        assert!(ax.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() < 1e-6 * norm(&b));
+        assert!(
+            ax.iter()
+                .zip(&b)
+                .map(|(p, q)| (p - q).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                < 1e-6 * norm(&b)
+        );
         info.iterations
     };
-    let (ras1, asm1, ras3) =
-        (its(SchwarzKind::Restricted, 1), its(SchwarzKind::Basic, 1), its(SchwarzKind::Restricted, 3));
+    let (ras1, asm1, ras3) = (
+        its(SchwarzKind::Restricted, 1),
+        its(SchwarzKind::Basic, 1),
+        its(SchwarzKind::Restricted, 3),
+    );
     eprintln!("GMRES(50) its: RAS(1) {ras1}, ASM(1) {asm1}, RAS(3) {ras3}");
-    assert!(ras1 <= asm1, "RAS should not need more iterations than ASM: {ras1} vs {asm1}");
+    assert!(
+        ras1 <= asm1,
+        "RAS should not need more iterations than ASM: {ras1} vs {asm1}"
+    );
     assert!(ras3 <= ras1);
 }
 
@@ -161,21 +218,42 @@ fn complex_symmetric_matrix_with_cocg() {
     let s = Schwarz::new(
         &a,
         &part,
-        &SchwarzOptions { overlap: 2, kind: SchwarzKind::Basic, coarse: true, ..Default::default() },
+        &SchwarzOptions {
+            overlap: 2,
+            kind: SchwarzKind::Basic,
+            coarse: true,
+            ..Default::default()
+        },
     )
     .unwrap();
     let b = random_vector::<C64>(n, 3);
     let mut x = vec![C64::ZERO; n];
     let info = Cg::new(CgOptions {
         kind: CgKind::Symmetric,
-        tol: Tolerances { rtol: 1e-8, max_it: 500, ..Default::default() },
+        tol: Tolerances {
+            rtol: 1e-8,
+            max_it: 500,
+            ..Default::default()
+        },
         ..Default::default()
     })
     .solve(&a, &s, &b, &mut x);
-    assert!(info.reason.is_converged(), "{:?} after {}", info.reason, info.iterations);
+    assert!(
+        info.reason.is_converged(),
+        "{:?} after {}",
+        info.reason,
+        info.iterations
+    );
     let mut ax = vec![C64::ZERO; n];
     a.spmv(&x, &mut ax);
-    assert!(ax.iter().zip(&b).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() < 1e-5 * norm(&b));
+    assert!(
+        ax.iter()
+            .zip(&b)
+            .map(|(p, q)| (*p - *q).norm_sqr())
+            .sum::<f64>()
+            .sqrt()
+            < 1e-5 * norm(&b)
+    );
 }
 
 #[test]
@@ -186,14 +264,28 @@ fn result_does_not_depend_on_the_number_of_workers() {
     let r = random_vector::<f64>(n, 2);
     let mut out = Vec::new();
     for w in [1usize, 2, 3, 7] {
-        let s = Schwarz::new(&a, &part, &SchwarzOptions { workers: w, overlap: 2, coarse: true, ..Default::default() })
-            .unwrap();
+        let s = Schwarz::new(
+            &a,
+            &part,
+            &SchwarzOptions {
+                workers: w,
+                overlap: 2,
+                coarse: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let mut z = vec![0.0; n];
         s.apply(&r, &mut z);
         out.push(z);
     }
     for z in &out[1..] {
-        assert!(z.iter().zip(&out[0]).all(|(a, b)| a.to_bits() == b.to_bits()), "worker count changed the result");
+        assert!(
+            z.iter()
+                .zip(&out[0])
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "worker count changed the result"
+        );
     }
 }
 

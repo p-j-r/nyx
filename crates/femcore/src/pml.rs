@@ -67,7 +67,13 @@ impl PmlJacobian {
         let one = c(1.0, 0.0);
         let zero = c(0.0, 0.0);
         let id = [[one, zero, zero], [zero, one, zero], [zero, zero, one]];
-        PmlJacobian { j: id, j_inv: id, det: one, s_theta: one, s_dist: 0.0 }
+        PmlJacobian {
+            j: id,
+            j_inv: id,
+            det: one,
+            s_theta: one,
+            s_dist: 0.0,
+        }
     }
 }
 
@@ -186,7 +192,11 @@ fn eval_raw_kappa_psi_1d(spec: &Pml, t: f64) -> (f64, f64) {
 #[inline]
 fn eval_profile_1d(spec: &Pml, t: f64) -> (C, C, f64) {
     let t = t.clamp(0.0, 1.0);
-    let alpha_max = if spec.cfs_alpha.is_finite() { spec.cfs_alpha.max(0.0) } else { 0.0 };
+    let alpha_max = if spec.cfs_alpha.is_finite() {
+        spec.cfs_alpha.max(0.0)
+    } else {
+        0.0
+    };
     if alpha_max == 0.0 {
         let m = spec.order.max(0.0);
         let tm = if spec.order == 0.0 { 1.0 } else { t.powf(m) };
@@ -198,7 +208,11 @@ fn eval_profile_1d(spec: &Pml, t: f64) -> (C, C, f64) {
                 } else {
                     1.0 + (kappa_max - 1.0) * tm
                 };
-                let int_tm = if spec.order == 0.0 { t } else { t.powf(m + 1.0) / (m + 1.0) };
+                let int_tm = if spec.order == 0.0 {
+                    t
+                } else {
+                    t.powf(m + 1.0) / (m + 1.0)
+                };
                 let int_re = if (kappa_max - 1.0).abs() == 0.0 {
                     spec.re * t
                 } else {
@@ -217,7 +231,11 @@ fn eval_profile_1d(spec: &Pml, t: f64) -> (C, C, f64) {
                 let int_im = if t == 0.0 {
                     0.0
                 } else {
-                    let t_pow = if spec.order == 0.0 { t } else { t.powf(m + 1.0) };
+                    let t_pow = if spec.order == 0.0 {
+                        t
+                    } else {
+                        t.powf(m + 1.0)
+                    };
                     -spec.strength * t_pow * rational_moment_integral(m, c_rat * t)
                 };
                 (c(s_re, -psi), c(int_re, int_im), psi)
@@ -252,7 +270,11 @@ fn eval_profile_1d(spec: &Pml, t: f64) -> (C, C, f64) {
         let m = spec.order.max(0.0);
         let (base_re, base_neg_psi_int) = match spec.profile {
             PmlProfile::KappaPolynomial { kappa_max } => {
-                let int_tm = if spec.order == 0.0 { t } else { t.powf(m + 1.0) / (m + 1.0) };
+                let int_tm = if spec.order == 0.0 {
+                    t
+                } else {
+                    t.powf(m + 1.0) / (m + 1.0)
+                };
                 let int_re = if (kappa_max - 1.0).abs() == 0.0 {
                     spec.re * t
                 } else {
@@ -266,7 +288,11 @@ fn eval_profile_1d(spec: &Pml, t: f64) -> (C, C, f64) {
                 let int_psi = if t == 0.0 {
                     0.0
                 } else {
-                    let t_pow = if spec.order == 0.0 { t } else { t.powf(m + 1.0) };
+                    let t_pow = if spec.order == 0.0 {
+                        t
+                    } else {
+                        t.powf(m + 1.0)
+                    };
                     spec.strength * t_pow * rational_moment_integral(m, c_rat * t)
                 };
                 (t / denom, int_psi)
@@ -365,7 +391,11 @@ fn eval_profile_1d_scaled(spec: &Pml, t: f64, freq_scale: C) -> (C, C, C) {
             } else {
                 1.0 + (kappa_max - 1.0) * tm
             };
-            let int_tm = if spec.order == 0.0 { t } else { t.powf(m + 1.0) / (m + 1.0) };
+            let int_tm = if spec.order == 0.0 {
+                t
+            } else {
+                t.powf(m + 1.0) / (m + 1.0)
+            };
             let int_re = if (kappa_max - 1.0).abs() == 0.0 {
                 spec.re * t
             } else {
@@ -373,7 +403,11 @@ fn eval_profile_1d_scaled(spec: &Pml, t: f64, freq_scale: C) -> (C, C, C) {
             };
             let psi_c = freq_scale * psi_r;
             let int_psi_c = freq_scale * (spec.strength * int_tm);
-            (c(s_re, 0.0) + minus_j * psi_c, c(int_re, 0.0) + minus_j * int_psi_c, psi_c)
+            (
+                c(s_re, 0.0) + minus_j * psi_c,
+                c(int_re, 0.0) + minus_j * int_psi_c,
+                psi_c,
+            )
         }
         PmlProfile::Rational { curvature } => {
             let c_rat = curvature.clamp(0.0, MAX_RATIONAL_CURVATURE);
@@ -385,12 +419,20 @@ fn eval_profile_1d_scaled(spec: &Pml, t: f64, freq_scale: C) -> (C, C, C) {
             let int_psi_r = if t == 0.0 {
                 0.0
             } else {
-                let t_pow = if spec.order == 0.0 { t } else { t.powf(m + 1.0) };
+                let t_pow = if spec.order == 0.0 {
+                    t
+                } else {
+                    t.powf(m + 1.0)
+                };
                 spec.strength * t_pow * rational_moment_integral(m, c_rat * t)
             };
             let psi_c = freq_scale * psi_r;
             let int_psi_c = freq_scale * int_psi_r;
-            (c(s_re, 0.0) + minus_j * psi_c, c(int_re, 0.0) + minus_j * int_psi_c, psi_c)
+            (
+                c(s_re, 0.0) + minus_j * psi_c,
+                c(int_re, 0.0) + minus_j * int_psi_c,
+                psi_c,
+            )
         }
     }
 }
@@ -585,7 +627,13 @@ fn evaluate_curvilinear_jacobian(
             } else {
                 (j_w, j_inv_w)
             };
-            PmlJacobian { j, j_inv, det, s_theta, s_dist }
+            PmlJacobian {
+                j,
+                j_inv,
+                det,
+                s_theta,
+                s_dist,
+            }
         }
 
         PmlCoord::Cylindrical {
@@ -698,10 +746,20 @@ fn evaluate_curvilinear_jacobian(
             } else {
                 (j_w, j_inv_w)
             };
-            PmlJacobian { j, j_inv, det, s_theta, s_dist }
+            PmlJacobian {
+                j,
+                j_inv,
+                det,
+                s_theta,
+                s_dist,
+            }
         }
 
-        PmlCoord::Spherical { center, r_in, thickness } => {
+        PmlCoord::Spherical {
+            center,
+            r_in,
+            thickness,
+        } => {
             if thickness <= 0.0 {
                 return PmlJacobian::identity();
             }
@@ -767,7 +825,13 @@ fn evaluate_curvilinear_jacobian(
             } else {
                 (j_w, j_inv_w)
             };
-            PmlJacobian { j, j_inv, det, s_theta: s_omega, s_dist: t }
+            PmlJacobian {
+                j,
+                j_inv,
+                det,
+                s_theta: s_omega,
+                s_dist: t,
+            }
         }
     }
 }
@@ -909,7 +973,9 @@ pub fn auto_scale_params(
     let ln_inv_r0 = (1.0 / r0).ln();
 
     let d_auto = 0.5 * lam_max;
-    let d = d_actual_opt.filter(|&v| v > 0.0 && v.is_finite()).unwrap_or(d_auto);
+    let d = d_actual_opt
+        .filter(|&v| v > 0.0 && v.is_finite())
+        .unwrap_or(d_auto);
     let d_over_lmax = (d / lam_max).max(1e-12);
     let d_over_lmin = (d / lam_min).max(1e-12);
     let four_pi_dlmax = 4.0 * std::f64::consts::PI * d_over_lmax;
@@ -918,13 +984,16 @@ pub fn auto_scale_params(
     let layer_grading = 2.0;
 
     if is_rational {
-        let c_rat = (1.0 - 1.0 / (4.0 * bar_kappa).clamp(6.666_666_666_666_667, 20.0)).clamp(0.85, 0.95);
+        let c_rat =
+            (1.0 - 1.0 / (4.0 * bar_kappa).clamp(6.666_666_666_666_667, 20.0)).clamp(0.85, 0.95);
         let phi_m = rational_moment_integral(m, c_rat).max(1e-12);
         let psi_max = (ln_inv_r0 / (four_pi_dlmax * phi_m)).clamp(0.25, 10.0);
         let kappa_max = 1.0 / (1.0 - c_rat);
         let ratio = (lam_max / lam_min).sqrt();
-        let layers_p2 = 6usize.max((6.0 * (d_over_lmin / 0.5).max(1.0) * ratio.min(2.0)).ceil() as usize);
-        let layers_p1 = 8usize.max((8.0 * (d_over_lmin / 0.5).max(1.0) * ratio.min(2.0)).ceil() as usize);
+        let layers_p2 =
+            6usize.max((6.0 * (d_over_lmin / 0.5).max(1.0) * ratio.min(2.0)).ceil() as usize);
+        let layers_p1 =
+            8usize.max((8.0 * (d_over_lmin / 0.5).max(1.0) * ratio.min(2.0)).ceil() as usize);
         return AutoScaleResult {
             d_auto,
             psi_max,
@@ -1059,7 +1128,10 @@ pub fn stretch(p: &Pml, dirs: [PmlDir; 2], centre: [f64; 2], lo: [f64; 2], hi: [
         };
         eval_profile_1d(p, t).0
     };
-    (one(dirs[0], centre[0], lo[0], hi[0]), one(dirs[1], centre[1], lo[1], hi[1]))
+    (
+        one(dirs[0], centre[0], lo[0], hi[0]),
+        one(dirs[1], centre[1], lo[1], hi[1]),
+    )
 }
 
 /// The complex radius `r~ = int s_r dr` (from the interface of the layer) of a point at radius `r` for a layer whose `x` direction is the
@@ -1071,16 +1143,24 @@ pub fn radial_coordinate(p: &Pml, r: f64, lo: f64, hi: f64) -> C {
         PmlDir::Off => c(r, 0.0),
         PmlDir::Plus => {
             let t = ((r - lo) / len).clamp(0.0, 1.0);
-            if matches!(p.profile, PmlProfile::KappaPolynomial { kappa_max } if (kappa_max - 1.0).abs() == 0.0) {
-                c(lo + p.re * (r - lo), -p.strength * len * t.powf(p.order + 1.0) / (p.order + 1.0))
+            if matches!(p.profile, PmlProfile::KappaPolynomial { kappa_max } if (kappa_max - 1.0).abs() == 0.0)
+            {
+                c(
+                    lo + p.re * (r - lo),
+                    -p.strength * len * t.powf(p.order + 1.0) / (p.order + 1.0),
+                )
             } else {
                 c(lo, 0.0) + eval_profile_1d(p, t).1 * len
             }
         }
         PmlDir::Minus => {
             let t = ((hi - r) / len).clamp(0.0, 1.0);
-            if matches!(p.profile, PmlProfile::KappaPolynomial { kappa_max } if (kappa_max - 1.0).abs() == 0.0) {
-                c(hi - p.re * (hi - r), p.strength * len * t.powf(p.order + 1.0) / (p.order + 1.0))
+            if matches!(p.profile, PmlProfile::KappaPolynomial { kappa_max } if (kappa_max - 1.0).abs() == 0.0)
+            {
+                c(
+                    hi - p.re * (hi - r),
+                    p.strength * len * t.powf(p.order + 1.0) / (p.order + 1.0),
+                )
             } else {
                 c(hi, 0.0) - eval_profile_1d(p, t).1 * len
             }
@@ -1091,7 +1171,10 @@ pub fn radial_coordinate(p: &Pml, r: f64, lo: f64, hi: f64) -> C {
 /// Complex stretch factors `(sx, sy, sz)` of every cell of a 2D or 3D mesh for the PML domains of
 /// `pml` (cells of other domains get 1). Evaluates at the cell centre against explicit `Pml::bounds`
 /// when provided, falling back to the bounding box of the domain's cells.
-pub fn cell_stretches(mesh: &SimplexMesh, pml: &std::collections::BTreeMap<i32, Pml>) -> Vec<[C; 3]> {
+pub fn cell_stretches(
+    mesh: &SimplexMesh,
+    pml: &std::collections::BTreeMap<i32, Pml>,
+) -> Vec<[C; 3]> {
     cell_stretches_by(mesh, pml, crate::section::mesh_pml_dirs)
 }
 
@@ -1105,7 +1188,9 @@ fn cell_stretches_by(
     for ci in 0..mesh.n_cells() {
         let l = mesh.cell_labels[ci];
         if pml.get(&l).is_some_and(Pml::is_active) {
-            let e = boxes.entry(l).or_insert(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
+            let e = boxes
+                .entry(l)
+                .or_insert(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
             for &v in mesh.cell(ci) {
                 let pt = mesh.point(v as usize);
                 for k in 0..d {
@@ -1134,7 +1219,9 @@ fn cell_stretches_by(
                                 (blo, bhi)
                             }
                         });
-                        if let Some((lo, hi)) = mesh_box.or_else(|| boxes.get(&mesh.cell_labels[ci]).copied()) {
+                        if let Some((lo, hi)) =
+                            mesh_box.or_else(|| boxes.get(&mesh.cell_labels[ci]).copied())
+                        {
                             for (k, dir) in dirs(p, d).into_iter().enumerate().take(d) {
                                 s[k] = stretch_one(p, dir, cen[k], lo[k], hi[k]);
                             }
@@ -1186,7 +1273,11 @@ pub struct IeJacobian {
 impl IeJacobian {
     #[inline]
     pub fn identity() -> Self {
-        Self { j_inv: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], det: 1.0, r_tilde: 1.0 }
+        Self {
+            j_inv: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            det: 1.0,
+            r_tilde: 1.0,
+        }
     }
 }
 
@@ -1256,7 +1347,11 @@ pub fn infer_ie_curvilinear_extents(pml: &mut Pml, pts_wafer: &[[f64; 3]], dim: 
     }
     match &mut pml.coord {
         PmlCoord::Cartesian => {}
-        PmlCoord::Spherical { center, r_in, thickness } => {
+        PmlCoord::Spherical {
+            center,
+            r_in,
+            thickness,
+        } => {
             if *thickness <= 0.0 {
                 let (mut r_lo, mut r_hi) = (f64::INFINITY, 0.0_f64);
                 for p in pts_wafer {
@@ -1270,14 +1365,27 @@ pub fn infer_ie_curvilinear_extents(pml: &mut Pml, pts_wafer: &[[f64; 3]], dim: 
                 }
             }
         }
-        PmlCoord::Cylindrical { center, axis, r_in, r_thickness, radial_on, axial, z_in, z_thickness } => {
+        PmlCoord::Cylindrical {
+            center,
+            axis,
+            r_in,
+            r_thickness,
+            radial_on,
+            axial,
+            z_in,
+            z_thickness,
+        } => {
             let a_hat = normalize_ie_axis(*axis, dim);
             let (mut r_lo, mut r_hi) = (f64::INFINITY, 0.0_f64);
             let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
             for p in pts_wafer {
                 let d = sub3_ie(*p, *center);
                 let zeta = dot3_ie(d, a_hat);
-                let rv = [d[0] - zeta * a_hat[0], d[1] - zeta * a_hat[1], d[2] - zeta * a_hat[2]];
+                let rv = [
+                    d[0] - zeta * a_hat[0],
+                    d[1] - zeta * a_hat[1],
+                    d[2] - zeta * a_hat[2],
+                ];
                 let r = norm3_ie(rv);
                 r_lo = r_lo.min(r);
                 r_hi = r_hi.max(r);
@@ -1346,7 +1454,13 @@ impl StaticIeDomain {
         matches!(
             (self.profile, self.pml.coord),
             (StaticIeProfile::Rational, PmlCoord::Spherical { .. })
-                | (StaticIeProfile::Rational, PmlCoord::Cylindrical { radial_on: true, .. })
+                | (
+                    StaticIeProfile::Rational,
+                    PmlCoord::Cylindrical {
+                        radial_on: true,
+                        ..
+                    }
+                )
         )
     }
 
@@ -1358,8 +1472,22 @@ impl StaticIeDomain {
                 ie_exponential_jacobian(&self.pml, self.pml.bounds, self.decay, x_wafer, dim, false)
             }
             StaticIeProfile::Rational => {
-                let base_jac = ie_rational_jacobian(&self.pml, self.pml.bounds, self.d_pole, x_wafer, dim, false);
-                eval_exact_rational_ie_jacobian(&self.pml, self.d_pole, x_wafer, dim, None, base_jac)
+                let base_jac = ie_rational_jacobian(
+                    &self.pml,
+                    self.pml.bounds,
+                    self.d_pole,
+                    x_wafer,
+                    dim,
+                    false,
+                );
+                eval_exact_rational_ie_jacobian(
+                    &self.pml,
+                    self.d_pole,
+                    x_wafer,
+                    dim,
+                    None,
+                    base_jac,
+                )
             }
         }
     }
@@ -1388,11 +1516,23 @@ impl StaticIeDomain {
                         dr_dxi[2] += sdn[a][2] * ra;
                     }
                     let g_mesh = jac_k.map_grad(dr_dxi);
-                    let g_wafer = if dim == 2 { [g_mesh[0], 0.0, g_mesh[1]] } else { g_mesh };
+                    let g_wafer = if dim == 2 {
+                        [g_mesh[0], 0.0, g_mesh[1]]
+                    } else {
+                        g_mesh
+                    };
                     let gn = norm3_ie(g_wafer);
-                    let r_hat_override = (gn > 1e-30).then(|| [g_wafer[0] / gn, g_wafer[1] / gn, g_wafer[2] / gn]);
+                    let r_hat_override =
+                        (gn > 1e-30).then(|| [g_wafer[0] / gn, g_wafer[1] / gn, g_wafer[2] / gn]);
                     let x_wafer = crate::section::wafer_point(&jac_k.x[..dim], dim);
-                    let base_jac = ie_rational_jacobian(&self.pml, self.pml.bounds, self.d_pole, x_wafer, dim, false);
+                    let base_jac = ie_rational_jacobian(
+                        &self.pml,
+                        self.pml.bounds,
+                        self.d_pole,
+                        x_wafer,
+                        dim,
+                        false,
+                    );
                     return eval_exact_rational_ie_jacobian(
                         &self.pml,
                         self.d_pole,
@@ -1402,7 +1542,12 @@ impl StaticIeDomain {
                         base_jac,
                     );
                 }
-                PmlCoord::Cylindrical { center, axis, radial_on: true, .. } => {
+                PmlCoord::Cylindrical {
+                    center,
+                    axis,
+                    radial_on: true,
+                    ..
+                } => {
                     let a_hat = normalize_ie_axis(axis, dim);
                     let mut r_eff = 0.0;
                     let mut dr_dxi = [0.0; 3];
@@ -1410,8 +1555,11 @@ impl StaticIeDomain {
                         let pw = crate::section::wafer_point(&node[..dim], dim);
                         let d_vec = sub3_ie(pw, center);
                         let zeta = dot3_ie(d_vec, a_hat);
-                        let r_vec =
-                            [d_vec[0] - zeta * a_hat[0], d_vec[1] - zeta * a_hat[1], d_vec[2] - zeta * a_hat[2]];
+                        let r_vec = [
+                            d_vec[0] - zeta * a_hat[0],
+                            d_vec[1] - zeta * a_hat[1],
+                            d_vec[2] - zeta * a_hat[2],
+                        ];
                         let ra = norm3_ie(r_vec);
                         r_eff += sn[a] * ra;
                         dr_dxi[0] += sdn[a][0] * ra;
@@ -1419,7 +1567,11 @@ impl StaticIeDomain {
                         dr_dxi[2] += sdn[a][2] * ra;
                     }
                     let g_mesh = jac_k.map_grad(dr_dxi);
-                    let g_wafer = if dim == 2 { [g_mesh[0], 0.0, g_mesh[1]] } else { g_mesh };
+                    let g_wafer = if dim == 2 {
+                        [g_mesh[0], 0.0, g_mesh[1]]
+                    } else {
+                        g_mesh
+                    };
                     let g_axial = dot3_ie(g_wafer, a_hat);
                     let g_perp = [
                         g_wafer[0] - g_axial * a_hat[0],
@@ -1427,9 +1579,17 @@ impl StaticIeDomain {
                         g_wafer[2] - g_axial * a_hat[2],
                     ];
                     let gn = norm3_ie(g_perp);
-                    let r_hat_override = (gn > 1e-30).then(|| [g_perp[0] / gn, g_perp[1] / gn, g_perp[2] / gn]);
+                    let r_hat_override =
+                        (gn > 1e-30).then(|| [g_perp[0] / gn, g_perp[1] / gn, g_perp[2] / gn]);
                     let x_wafer = crate::section::wafer_point(&jac_k.x[..dim], dim);
-                    let base_jac = ie_rational_jacobian(&self.pml, self.pml.bounds, self.d_pole, x_wafer, dim, false);
+                    let base_jac = ie_rational_jacobian(
+                        &self.pml,
+                        self.pml.bounds,
+                        self.d_pole,
+                        x_wafer,
+                        dim,
+                        false,
+                    );
                     return eval_exact_rational_ie_jacobian(
                         &self.pml,
                         self.d_pole,
@@ -1457,7 +1617,12 @@ impl StaticIeDomain {
     ) -> IeJacobian {
         let x_w = crate::section::wafer_point(&jg.x[..dim], dim);
         if !iso.curved {
-            if let PmlCoord::Spherical { center, r_in, thickness } = self.pml.coord {
+            if let PmlCoord::Spherical {
+                center,
+                r_in,
+                thickness,
+            } = self.pml.coord
+            {
                 if thickness > 0.0 {
                     let mut u = 0.0;
                     let mut g_m = [0.0; 3];
@@ -1480,25 +1645,35 @@ impl StaticIeDomain {
                     if u > 1e-15 * r_scale && c1 > 1e-15 * u {
                         let t = ((u - r_in) / thickness).clamp(0.0, 1.0);
                         let default_pole = if r_in > 0.0 { r_in } else { thickness };
-                        let (s_r, inv_sr, du_r, d_pole) =
-                            eval_ie_ray_1d(self.profile, t, thickness, self.pole_dist, default_pole, self.decay);
+                        let (s_r, inv_sr, du_r, d_pole) = eval_ie_ray_1d(
+                            self.profile,
+                            t,
+                            thickness,
+                            self.pole_dist,
+                            default_pole,
+                            self.decay,
+                        );
                         let r_tilde = (r_in + du_r).max(1e-12 * r_scale);
                         let q_rem = (1.0 - t).clamp(0.0, 1.0);
                         let (gamma, inv_gamma) = match self.profile {
                             StaticIeProfile::Rational => {
                                 let q_safe = q_rem.max(1e-12);
                                 let num = r_in * q_safe + d_pole * t;
-                                (num / (u * q_safe), (u * q_rem) / (r_in * q_rem + d_pole * t).max(1e-300))
+                                (
+                                    num / (u * q_safe),
+                                    (u * q_rem) / (r_in * q_rem + d_pole * t).max(1e-300),
+                                )
                             }
                             StaticIeProfile::Exponential => (r_tilde / u, u / r_tilde.max(1e-300)),
                         };
                         let ratio = c1 / u;
                         let sigma = (1.0 - ratio) * gamma + ratio * s_r;
-                        let inv_sigma = if self.profile == StaticIeProfile::Rational && q_rem <= 1e-6 {
-                            inv_sr / ratio.max(1e-300)
-                        } else {
-                            1.0 / sigma.max(1e-300)
-                        };
+                        let inv_sigma =
+                            if self.profile == StaticIeProfile::Rational && q_rem <= 1e-6 {
+                                inv_sr / ratio.max(1e-300)
+                            } else {
+                                1.0 / sigma.max(1e-300)
+                            };
                         let coeff = (inv_gamma - inv_sigma) / c1;
                         let mut j_inv_w = [[0.0; 3]; 3];
                         for p in 0..3 {
@@ -1515,7 +1690,11 @@ impl StaticIeDomain {
                                 r_tilde,
                             };
                         }
-                        return IeJacobian { j_inv: j_inv_w, det: gamma * gamma * sigma, r_tilde };
+                        return IeJacobian {
+                            j_inv: j_inv_w,
+                            det: gamma * gamma * sigma,
+                            r_tilde,
+                        };
                     }
                 }
             }
@@ -1551,8 +1730,14 @@ impl StaticIeDomain {
                             (((hi[a] - x_w[a]) / len).clamp(0.0, 1.0), pole)
                         }
                     };
-                    let (su, inv_su, du, _) =
-                        eval_ie_ray_1d(self.profile, t, len, self.pole_dist, default_pole, self.decay);
+                    let (su, inv_su, du, _) = eval_ie_ray_1d(
+                        self.profile,
+                        t,
+                        len,
+                        self.pole_dist,
+                        default_pole,
+                        self.decay,
+                    );
                     s_w[a] = su;
                     inv_w[a] = inv_su;
                     x_tilde[a] = match dirs[a] {
@@ -1565,30 +1750,62 @@ impl StaticIeDomain {
                 for a in 0..3 {
                     j_inv_w[a][a] = inv_w[a];
                 }
-                let det = if dim == 2 { s_w[0] * s_w[2] } else { s_w[0] * s_w[1] * s_w[2] };
+                let det = if dim == 2 {
+                    s_w[0] * s_w[2]
+                } else {
+                    s_w[0] * s_w[1] * s_w[2]
+                };
                 let r_tilde = if dim == 2 {
                     x_tilde[0].hypot(x_tilde[2])
                 } else {
                     norm3_ie(x_tilde)
                 }
                 .max(1e-12 * r_scale.max(1e-30));
-                let j_inv = if dim == 2 { permute_real_wafer_to_2d(j_inv_w) } else { j_inv_w };
-                IeJacobian { j_inv, det, r_tilde }
+                let j_inv = if dim == 2 {
+                    permute_real_wafer_to_2d(j_inv_w)
+                } else {
+                    j_inv_w
+                };
+                IeJacobian {
+                    j_inv,
+                    det,
+                    r_tilde,
+                }
             }
-            PmlCoord::Cylindrical { center, axis, r_in, r_thickness, radial_on, axial, z_in, z_thickness } => {
+            PmlCoord::Cylindrical {
+                center,
+                axis,
+                r_in,
+                r_thickness,
+                radial_on,
+                axial,
+                z_in,
+                z_thickness,
+            } => {
                 let a_hat = normalize_ie_axis(axis, dim);
                 let d_vec = sub3_ie(x_w, center);
                 let zeta = dot3_ie(d_vec, a_hat);
-                let r_vec = [d_vec[0] - zeta * a_hat[0], d_vec[1] - zeta * a_hat[1], d_vec[2] - zeta * a_hat[2]];
+                let r_vec = [
+                    d_vec[0] - zeta * a_hat[0],
+                    d_vec[1] - zeta * a_hat[1],
+                    d_vec[2] - zeta * a_hat[2],
+                ];
                 let r = norm3_ie(r_vec);
                 let r_scale = r_thickness.max(r_in.abs()).max(z_thickness).max(1e-30);
 
-                let (mut s_r, mut inv_sr, mut s_phi, mut inv_sphi, mut r_tilde_cyl) = (1.0, 1.0, 1.0, 1.0, r);
+                let (mut s_r, mut inv_sr, mut s_phi, mut inv_sphi, mut r_tilde_cyl) =
+                    (1.0, 1.0, 1.0, 1.0, r);
                 if radial_on && r_thickness > 0.0 && r >= r_in {
                     let t_r = ((r - r_in) / r_thickness).clamp(0.0, 1.0);
                     let default_pole = if r_in > 0.0 { r_in } else { r_thickness };
-                    let (sr_v, inv_sr_v, du_r, d_pole) =
-                        eval_ie_ray_1d(self.profile, t_r, r_thickness, self.pole_dist, default_pole, self.decay);
+                    let (sr_v, inv_sr_v, du_r, d_pole) = eval_ie_ray_1d(
+                        self.profile,
+                        t_r,
+                        r_thickness,
+                        self.pole_dist,
+                        default_pole,
+                        self.decay,
+                    );
                     s_r = sr_v;
                     inv_sr = inv_sr_v;
                     r_tilde_cyl = r_in + du_r;
@@ -1621,16 +1838,34 @@ impl StaticIeDomain {
                     };
                     if raw_tz >= 0.0 {
                         let t_z = raw_tz.clamp(0.0, 1.0);
-                        let default_pole = if z_in.abs() > 1e-12 * z_thickness { z_in.abs() } else { z_thickness };
-                        let (sz_v, inv_sz_v, du_z, _) =
-                            eval_ie_ray_1d(self.profile, t_z, z_thickness, self.pole_dist, default_pole, self.decay);
+                        let default_pole = if z_in.abs() > 1e-12 * z_thickness {
+                            z_in.abs()
+                        } else {
+                            z_thickness
+                        };
+                        let (sz_v, inv_sz_v, du_z, _) = eval_ie_ray_1d(
+                            self.profile,
+                            t_z,
+                            z_thickness,
+                            self.pole_dist,
+                            default_pole,
+                            self.decay,
+                        );
                         s_zeta = sz_v;
                         inv_szeta = inv_sz_v;
-                        zeta_tilde = if axial == PmlDir::Plus { z_in + du_z } else { z_in - du_z };
+                        zeta_tilde = if axial == PmlDir::Plus {
+                            z_in + du_z
+                        } else {
+                            z_in - du_z
+                        };
                     }
                 }
 
-                let r_hat = if r > 1e-30 { [r_vec[0] / r, r_vec[1] / r, r_vec[2] / r] } else { [0.0; 3] };
+                let r_hat = if r > 1e-30 {
+                    [r_vec[0] / r, r_vec[1] / r, r_vec[2] / r]
+                } else {
+                    [0.0; 3]
+                };
                 let mut j_inv_w = [[0.0; 3]; 3];
                 let dinv_r = inv_sr - inv_sphi;
                 for p in 0..3 {
@@ -1641,12 +1876,33 @@ impl StaticIeDomain {
                         j_inv_w[p][q] = inv_sphi * (id_pq - pa) + dinv_r * pr + inv_szeta * pa;
                     }
                 }
-                let det = if dim == 2 { s_r * s_phi } else { s_r * s_phi * s_zeta };
-                let r_tilde = if dim == 2 { r_tilde_cyl } else { r_tilde_cyl.hypot(zeta_tilde) }.max(1e-12 * r_scale);
-                let j_inv = if dim == 2 { permute_real_wafer_to_2d(j_inv_w) } else { j_inv_w };
-                IeJacobian { j_inv, det, r_tilde }
+                let det = if dim == 2 {
+                    s_r * s_phi
+                } else {
+                    s_r * s_phi * s_zeta
+                };
+                let r_tilde = if dim == 2 {
+                    r_tilde_cyl
+                } else {
+                    r_tilde_cyl.hypot(zeta_tilde)
+                }
+                .max(1e-12 * r_scale);
+                let j_inv = if dim == 2 {
+                    permute_real_wafer_to_2d(j_inv_w)
+                } else {
+                    j_inv_w
+                };
+                IeJacobian {
+                    j_inv,
+                    det,
+                    r_tilde,
+                }
             }
-            PmlCoord::Spherical { center, r_in, thickness } => {
+            PmlCoord::Spherical {
+                center,
+                r_in,
+                thickness,
+            } => {
                 if thickness <= 0.0 {
                     return IeJacobian::identity();
                 }
@@ -1658,8 +1914,14 @@ impl StaticIeDomain {
                 let r_scale = thickness.max(r_in.abs()).max(1e-30);
                 let t = ((big_r - r_in) / thickness).clamp(0.0, 1.0);
                 let default_pole = if r_in > 0.0 { r_in } else { thickness };
-                let (s_r, inv_sr, du_r, d_pole) =
-                    eval_ie_ray_1d(self.profile, t, thickness, self.pole_dist, default_pole, self.decay);
+                let (s_r, inv_sr, du_r, d_pole) = eval_ie_ray_1d(
+                    self.profile,
+                    t,
+                    thickness,
+                    self.pole_dist,
+                    default_pole,
+                    self.decay,
+                );
                 let r_tilde = (r_in + du_r).max(1e-12 * r_scale);
                 let (s_om, inv_som) = if big_r > 1e-15 * r_scale {
                     match self.profile {
@@ -1667,15 +1929,23 @@ impl StaticIeDomain {
                             let q = (1.0 - t).clamp(0.0, 1.0);
                             let q_safe = q.max(1e-12);
                             let num = r_in * q_safe + d_pole * t;
-                            (num / (big_r * q_safe), (big_r * q) / (r_in * q + d_pole * t).max(1e-300))
+                            (
+                                num / (big_r * q_safe),
+                                (big_r * q) / (r_in * q + d_pole * t).max(1e-300),
+                            )
                         }
-                        StaticIeProfile::Exponential => (r_tilde / big_r, big_r / r_tilde.max(1e-300)),
+                        StaticIeProfile::Exponential => {
+                            (r_tilde / big_r, big_r / r_tilde.max(1e-300))
+                        }
                     }
                 } else {
                     (s_r, inv_sr)
                 };
-                let r_hat =
-                    if big_r > 1e-30 { [r_vec[0] / big_r, r_vec[1] / big_r, r_vec[2] / big_r] } else { [0.0; 3] };
+                let r_hat = if big_r > 1e-30 {
+                    [r_vec[0] / big_r, r_vec[1] / big_r, r_vec[2] / big_r]
+                } else {
+                    [0.0; 3]
+                };
                 let mut j_inv_w = [[0.0; 3]; 3];
                 let dinv = inv_sr - inv_som;
                 for p in 0..3 {
@@ -1687,9 +1957,17 @@ impl StaticIeDomain {
                 }
                 if dim == 2 {
                     j_inv_w[1][1] = 1.0;
-                    return IeJacobian { j_inv: permute_real_wafer_to_2d(j_inv_w), det: s_r * s_om, r_tilde };
+                    return IeJacobian {
+                        j_inv: permute_real_wafer_to_2d(j_inv_w),
+                        det: s_r * s_om,
+                        r_tilde,
+                    };
                 }
-                IeJacobian { j_inv: j_inv_w, det: s_r * s_om * s_om, r_tilde }
+                IeJacobian {
+                    j_inv: j_inv_w,
+                    det: s_r * s_om * s_om,
+                    r_tilde,
+                }
             }
         }
     }
@@ -1708,7 +1986,11 @@ fn eval_exact_rational_ie_jacobian(
     let dp = d_pole.max(1e-30);
 
     match spec.coord {
-        PmlCoord::Spherical { center, r_in, thickness } => {
+        PmlCoord::Spherical {
+            center,
+            r_in,
+            thickness,
+        } => {
             if thickness <= 0.0 {
                 return fallback;
             }
@@ -1724,10 +2006,18 @@ fn eval_exact_rational_ie_jacobian(
             let s_r_re = dp / (thickness * om_t * om_t);
             let s_big_r = c(s_r_re, 0.0);
             let r_scale = thickness.max(r_in.abs()).max(1e-300);
-            let s_omega = if big_r > 1e-15 * r_scale { c((r_in + delta_r) / big_r, 0.0) } else { s_big_r };
+            let s_omega = if big_r > 1e-15 * r_scale {
+                c((r_in + delta_r) / big_r, 0.0)
+            } else {
+                s_big_r
+            };
             let r_hat = radial_override.and_then(|(_, rh)| rh).unwrap_or_else(|| {
                 if r_euclid > 1e-15 * r_scale {
-                    [r_vec[0] / r_euclid, r_vec[1] / r_euclid, r_vec[2] / r_euclid]
+                    [
+                        r_vec[0] / r_euclid,
+                        r_vec[1] / r_euclid,
+                        r_vec[2] / r_euclid,
+                    ]
                 } else {
                     [0.0, 0.0, 1.0]
                 }
@@ -1752,17 +2042,45 @@ fn eval_exact_rational_ie_jacobian(
             if dim == 2 {
                 j_w[1][1] = one;
                 j_inv_w[1][1] = one;
-                let (j, j_inv) = (permute_complex_wafer_to_2d(j_w), permute_complex_wafer_to_2d(j_inv_w));
-                return PmlJacobian { j, j_inv, det: s_big_r * s_omega, s_theta: s_omega, s_dist: t };
+                let (j, j_inv) = (
+                    permute_complex_wafer_to_2d(j_w),
+                    permute_complex_wafer_to_2d(j_inv_w),
+                );
+                return PmlJacobian {
+                    j,
+                    j_inv,
+                    det: s_big_r * s_omega,
+                    s_theta: s_omega,
+                    s_dist: t,
+                };
             }
 
-            PmlJacobian { j: j_w, j_inv: j_inv_w, det: s_big_r * s_omega * s_omega, s_theta: s_omega, s_dist: t }
+            PmlJacobian {
+                j: j_w,
+                j_inv: j_inv_w,
+                det: s_big_r * s_omega * s_omega,
+                s_theta: s_omega,
+                s_dist: t,
+            }
         }
-        PmlCoord::Cylindrical { center, axis, r_in, r_thickness, radial_on, axial, z_in, z_thickness } => {
+        PmlCoord::Cylindrical {
+            center,
+            axis,
+            r_in,
+            r_thickness,
+            radial_on,
+            axial,
+            z_in,
+            z_thickness,
+        } => {
             let a_hat = normalize_ie_axis(axis, dim);
             let d_vec = sub3_ie(x, center);
             let zeta = dot3_ie(d_vec, a_hat);
-            let r_vec = [d_vec[0] - zeta * a_hat[0], d_vec[1] - zeta * a_hat[1], d_vec[2] - zeta * a_hat[2]];
+            let r_vec = [
+                d_vec[0] - zeta * a_hat[0],
+                d_vec[1] - zeta * a_hat[1],
+                d_vec[2] - zeta * a_hat[2],
+            ];
             let r_euclid = norm3_ie(r_vec);
             let r = radial_override.map(|(re, _)| re).unwrap_or(r_euclid);
 
@@ -1774,7 +2092,11 @@ fn eval_exact_rational_ie_jacobian(
                 let sr_re = dp / (r_thickness * om_t * om_t);
                 s_r = c(sr_re, 0.0);
                 let r_scale = r_thickness.max(r_in.abs()).max(1e-300);
-                s_phi = if r > 1e-15 * r_scale { c((r_in + delta_r) / r, 0.0) } else { s_r };
+                s_phi = if r > 1e-15 * r_scale {
+                    c((r_in + delta_r) / r, 0.0)
+                } else {
+                    s_r
+                };
             }
 
             let (mut s_zeta, mut t_z) = (one, 0.0_f64);
@@ -1796,7 +2118,11 @@ fn eval_exact_rational_ie_jacobian(
             let r_scale = r_thickness.max(r_in.abs()).max(1e-300);
             let r_hat = radial_override.and_then(|(_, rh)| rh).unwrap_or_else(|| {
                 if r_euclid > 1e-15 * r_scale {
-                    [r_vec[0] / r_euclid, r_vec[1] / r_euclid, r_vec[2] / r_euclid]
+                    [
+                        r_vec[0] / r_euclid,
+                        r_vec[1] / r_euclid,
+                        r_vec[2] / r_euclid,
+                    ]
                 } else {
                     [0.0, 0.0, 0.0]
                 }
@@ -1823,19 +2149,36 @@ fn eval_exact_rational_ie_jacobian(
             }
 
             let s_dist = t_r.max(t_z);
-            let det = if dim == 2 { s_r * s_phi } else { s_r * s_phi * s_zeta };
+            let det = if dim == 2 {
+                s_r * s_phi
+            } else {
+                s_r * s_phi * s_zeta
+            };
             let (j, j_inv) = if dim == 2 {
-                (permute_complex_wafer_to_2d(j_w), permute_complex_wafer_to_2d(j_inv_w))
+                (
+                    permute_complex_wafer_to_2d(j_w),
+                    permute_complex_wafer_to_2d(j_inv_w),
+                )
             } else {
                 (j_w, j_inv_w)
             };
-            PmlJacobian { j, j_inv, det, s_theta: s_phi, s_dist }
+            PmlJacobian {
+                j,
+                j_inv,
+                det,
+                s_theta: s_phi,
+                s_dist,
+            }
         }
         PmlCoord::Cartesian => {
             let Some((lo, hi)) = spec.bounds else {
                 return fallback;
             };
-            let wafer_dirs = if dim == 2 { [spec.x, PmlDir::Off, spec.z] } else { [spec.x, spec.y, spec.z] };
+            let wafer_dirs = if dim == 2 {
+                [spec.x, PmlDir::Off, spec.z]
+            } else {
+                [spec.x, spec.y, spec.z]
+            };
             let mut s_diag = [one; 3];
             let mut t_max = 0.0_f64;
             const C_CART: f64 = 0.95;
@@ -1857,13 +2200,26 @@ fn eval_exact_rational_ie_jacobian(
                 j_w[a][a] = s_diag[a];
                 j_inv_w[a][a] = one / s_diag[a];
             }
-            let det = if dim == 2 { s_diag[0] * s_diag[2] } else { s_diag[0] * s_diag[1] * s_diag[2] };
+            let det = if dim == 2 {
+                s_diag[0] * s_diag[2]
+            } else {
+                s_diag[0] * s_diag[1] * s_diag[2]
+            };
             let (j, j_inv) = if dim == 2 {
-                (permute_complex_wafer_to_2d(j_w), permute_complex_wafer_to_2d(j_inv_w))
+                (
+                    permute_complex_wafer_to_2d(j_w),
+                    permute_complex_wafer_to_2d(j_inv_w),
+                )
             } else {
                 (j_w, j_inv_w)
             };
-            PmlJacobian { j, j_inv, det, s_theta: one, s_dist: t_max }
+            PmlJacobian {
+                j,
+                j_inv,
+                det,
+                s_theta: one,
+                s_dist: t_max,
+            }
         }
     }
 }
@@ -1978,7 +2334,11 @@ mod tests {
         let dx = [0.6, -0.35, 0.85]; // |dx| = 1.0977 > r_in = 0.8
         let x = [center[0] + dx[0], center[1] + dx[1], center[2] + dx[2]];
         let dx_rot = rot_vec(&q, dx);
-        let x_rot = [center[0] + dx_rot[0], center[1] + dx_rot[1], center[2] + dx_rot[2]];
+        let x_rot = [
+            center[0] + dx_rot[0],
+            center[1] + dx_rot[1],
+            center[2] + dx_rot[2],
+        ];
 
         // 1. Spherical PML with KappaPolynomial and Rational profiles
         for profile in [
@@ -1986,7 +2346,11 @@ mod tests {
             PmlProfile::Rational { curvature: 0.88 },
         ] {
             let spec = Pml {
-                coord: PmlCoord::Spherical { center, r_in: 0.8, thickness: 0.5 },
+                coord: PmlCoord::Spherical {
+                    center,
+                    r_in: 0.8,
+                    thickness: 0.5,
+                },
                 profile,
                 strength: 5.5,
                 order: 2.0,
@@ -1997,7 +2361,10 @@ mod tests {
             assert_j_times_jinv_is_identity(&j0);
             assert_j_times_jinv_is_identity(&j_rot);
             let back = conj_by_rot(&q, &j_rot.j);
-            assert!(mat_diff_max(&back, &j0.j) < 1e-13, "spherical Q^T J Q mismatch");
+            assert!(
+                mat_diff_max(&back, &j0.j) < 1e-13,
+                "spherical Q^T J Q mismatch"
+            );
             assert!(c_abs(j_rot.det - j0.det) < 1e-13);
             assert!(c_abs(j_rot.s_theta - j0.s_theta) < 1e-13);
             assert!((j_rot.s_dist - j0.s_dist).abs() < 1e-14);
@@ -2040,7 +2407,10 @@ mod tests {
         let jc_rot = pml_jacobian(&cyl_rot, None, x_rot, 3, false);
         assert_j_times_jinv_is_identity(&jc0);
         let back_c = conj_by_rot(&q, &jc_rot.j);
-        assert!(mat_diff_max(&back_c, &jc0.j) < 1e-13, "cylindrical Q^T J Q mismatch");
+        assert!(
+            mat_diff_max(&back_c, &jc0.j) < 1e-13,
+            "cylindrical Q^T J Q mismatch"
+        );
         assert!(c_abs(jc_rot.det - jc0.det) < 1e-13);
 
         // 3. Cartesian 90-degree rotation around z swaps x+ <-> y+
@@ -2066,13 +2436,20 @@ mod tests {
         let jx = pml_jacobian(&cart_x, None, pt_x, 3, false);
         let jy = pml_jacobian(&cart_y, None, pt_y, 3, false);
         let back_xy = conj_by_rot(&q90, &jy.j);
-        assert!(mat_diff_max(&back_xy, &jx.j) < 1e-14, "Cartesian 90-deg rotation mismatch");
+        assert!(
+            mat_diff_max(&back_xy, &jx.j) < 1e-14,
+            "Cartesian 90-deg rotation mismatch"
+        );
     }
 
     #[test]
     fn axisymmetric_spherical_pml_is_exact_and_regular_on_r_equals_zero_axis() {
         let spec = Pml {
-            coord: PmlCoord::Spherical { center: [0.0, 0.0, 0.5], r_in: 1.0, thickness: 0.4 },
+            coord: PmlCoord::Spherical {
+                center: [0.0, 0.0, 0.5],
+                r_in: 1.0,
+                thickness: 0.4,
+            },
             profile: PmlProfile::Rational { curvature: 0.9 },
             strength: 2.5,
             order: 2.0,
@@ -2141,14 +2518,30 @@ mod tests {
     fn auto_scale_params_matches_closed_form_calibration() {
         let lam_max = 1.55e-6;
         let lam_min = 1.55e-6 / 3.48; // Si in Air/SiO2/Si group
-        let res_open = auto_scale_params(lam_min, lam_max, Some(0.5 * lam_max), 2.0, 1e-6, false, false);
+        let res_open = auto_scale_params(
+            lam_min,
+            lam_max,
+            Some(0.5 * lam_max),
+            2.0,
+            1e-6,
+            false,
+            false,
+        );
         assert!((res_open.d_auto - 0.5 * lam_max).abs() < 1e-20);
         // psi_max = 3 * ln(1e6) / (2 * pi) = 6.596419553536108
         let want_psi = 3.0 * 1e6_f64.ln() / (2.0 * std::f64::consts::PI);
         let want_bar_kappa = 1e6_f64.ln() / (2.0 * std::f64::consts::PI);
         let want_kappa = 1.0 + 3.0 * (want_bar_kappa - 1.0);
-        assert!((res_open.psi_max - want_psi).abs() < 1e-12, "psi_max = {}", res_open.psi_max);
-        assert!((res_open.kappa_max - want_kappa).abs() < 1e-12, "kappa_max = {}", res_open.kappa_max);
+        assert!(
+            (res_open.psi_max - want_psi).abs() < 1e-12,
+            "psi_max = {}",
+            res_open.psi_max
+        );
+        assert!(
+            (res_open.kappa_max - want_kappa).abs() < 1e-12,
+            "kappa_max = {}",
+            res_open.kappa_max
+        );
         assert_eq!(res_open.order, 2.0);
         assert_eq!(res_open.layer_grading, 2.0);
         assert!(res_open.layers_p2 >= 8 && res_open.layers_p1 > res_open.layers_p2);
@@ -2160,7 +2553,15 @@ mod tests {
         assert_eq!(res_eig.layers_p1, 16);
 
         // Thick layer d = 1.2 * lam_max -> natural evanescent decay beats R0 so kappa_max == 1.0
-        let res_thick = auto_scale_params(lam_max, lam_max, Some(1.2 * lam_max), 2.0, 1e-6, false, false);
+        let res_thick = auto_scale_params(
+            lam_max,
+            lam_max,
+            Some(1.2 * lam_max),
+            2.0,
+            1e-6,
+            false,
+            false,
+        );
         assert_eq!(res_thick.kappa_max, 1.0);
     }
 
@@ -2168,7 +2569,11 @@ mod tests {
     fn ie_rational_and_exponential_jacobians_match_exact_mappings() {
         let (u0, d, d_pole) = (2.0, 0.5, 2.0);
         let spec = Pml {
-            coord: PmlCoord::Spherical { center: [0.0, 0.0, 0.0], r_in: u0, thickness: d },
+            coord: PmlCoord::Spherical {
+                center: [0.0, 0.0, 0.0],
+                r_in: u0,
+                thickness: d,
+            },
             ..Pml::default()
         };
         for &t in &[0.0, 0.25, 0.6, 0.9, 1.0] {
@@ -2256,7 +2661,16 @@ mod tests {
             alpha_order: 0.0,
         };
         let j_std = pml_jacobian(&std_sph, None, [0.06, -0.02, 0.03], 3, false);
-        let j_cfs0 = cfs_pml_jacobian(&std_sph, &cfs_zero, omega, eps0, None, [0.06, -0.02, 0.03], 3, false);
+        let j_cfs0 = cfs_pml_jacobian(
+            &std_sph,
+            &cfs_zero,
+            omega,
+            eps0,
+            None,
+            [0.06, -0.02, 0.03],
+            3,
+            false,
+        );
         assert_eq!(j_std.det.re.to_bits(), j_cfs0.det.re.to_bits());
         assert_eq!(j_std.det.im.to_bits(), j_cfs0.det.im.to_bits());
         for r in 0..3 {
@@ -2281,7 +2695,10 @@ mod tests {
             let sig = sigma_max * xi * xi;
             let alp = alpha_max * (1.0 - xi);
             let s_want = c(1.0, 0.0) + c(sig, 0.0) / c(alp, omega * eps0);
-            assert!(c_abs(s_got - s_want) < 1e-14, "xi={xi}: got={s_got:?}, want={s_want:?}");
+            assert!(
+                c_abs(s_got - s_want) < 1e-14,
+                "xi={xi}: got={s_got:?}, want={s_want:?}"
+            );
 
             // Check antiderivative against 4-panel 16-pt Gauss-Legendre
             let mut int_gl = c(0.0, 0.0);
@@ -2310,7 +2727,13 @@ mod tests {
         let gamma = 80.0_f64;
         let beta = 120.0_f64;
         let (_, int0) = cfs_stretch_1d(
-            &CfsPmlConfig { kappa_max: 1.0, sigma_max, alpha_max: 0.0, order: 2.0, alpha_order: 0.0 },
+            &CfsPmlConfig {
+                kappa_max: 1.0,
+                sigma_max,
+                alpha_max: 0.0,
+                order: 2.0,
+                alpha_order: 0.0,
+            },
             1.0,
             omega,
             eps0,

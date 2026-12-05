@@ -33,7 +33,7 @@
 use super::{ConvTest, ConvergedReason, SolveInfo, Tolerances};
 use crate::linalg::dense::Dense;
 use crate::linalg::linop::{LinearOperator, Preconditioner};
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{axpy, dotc, norm2, scale_real};
 
 #[derive(Debug, Clone)]
@@ -49,7 +49,13 @@ pub struct GcroDrOptions {
 
 impl Default for GcroDrOptions {
     fn default() -> Self {
-        Self { tol: Tolerances::default(), m: 30, k: 10, initial_guess_nonzero: false, record_history: false }
+        Self {
+            tol: Tolerances::default(),
+            m: 30,
+            k: 10,
+            initial_guess_nonzero: false,
+            record_history: false,
+        }
     }
 }
 
@@ -98,8 +104,17 @@ fn givens<T: Scalar>(a: T, b: T) -> (f64, T) {
 impl<T: Scalar> GcroDr<T> {
     pub fn new(opts: GcroDrOptions) -> Self {
         assert!(opts.m >= 2, "m must be at least 2");
-        assert!(opts.k < opts.m, "the recycled dimension k must be smaller than the cycle length m");
-        Self { opts, u: Vec::new(), c: Vec::new(), stale: false, stats: GcroDrStats::default() }
+        assert!(
+            opts.k < opts.m,
+            "the recycled dimension k must be smaller than the cycle length m"
+        );
+        Self {
+            opts,
+            u: Vec::new(),
+            c: Vec::new(),
+            stale: false,
+            stats: GcroDrStats::default(),
+        }
     }
 
     /// Dimension of the subspace currently kept for the next solve.
@@ -258,7 +273,7 @@ impl<T: Scalar> GcroDr<T> {
         }
 
         let mut its = 0usize;
-            'cycles: loop {
+        'cycles: loop {
             if crate::progress::is_cancelled() {
                 info.reason = ConvergedReason::DivergedBreakdown;
                 break;
@@ -427,7 +442,14 @@ impl<T: Scalar> GcroDr<T> {
     /// Replaces `(U, C)` by the `k` harmonic Ritz vectors of the cycle (see the module documentation).
     /// `v`: Arnoldi vectors `V_1..V_{j+1}`; `bmat[j]`: column `j` of `B = Cᴴ A V`; `hbar[j]`: column `j` of the
     /// *unrotated* `H̄` (length `j+2`); `j`: Arnoldi steps done; `kc`: current recycled dimension.
-    fn update_recycle(&mut self, v: &[Vec<T>], bmat: &[Vec<T>], hbar: &[Vec<T>], j: usize, kc: usize) {
+    fn update_recycle(
+        &mut self,
+        v: &[Vec<T>],
+        bmat: &[Vec<T>],
+        hbar: &[Vec<T>],
+        j: usize,
+        kc: usize,
+    ) {
         let n = v[0].len();
         let nc = kc + j; // columns of Ḡ
         let nr = kc + j + 1; // rows of Ḡ
@@ -439,7 +461,11 @@ impl<T: Scalar> GcroDr<T> {
             return;
         }
         // Û = U D
-        let dscale: Vec<f64> = self.u.iter().map(|u| 1.0 / norm2(u).max(f64::MIN_POSITIVE)).collect();
+        let dscale: Vec<f64> = self
+            .u
+            .iter()
+            .map(|u| 1.0 / norm2(u).max(f64::MIN_POSITIVE))
+            .collect();
         // Ḡ
         let mut g = Dense::<C64>::zeros(nr, nc);
         for i in 0..kc {
@@ -466,7 +492,9 @@ impl<T: Scalar> GcroDr<T> {
         for jj in 0..j {
             f[(kc + jj, kc + jj)] = C64::ONE;
         }
-        let Some(p) = harmonic_ritz_coefficients::<T>(&g, &f, want) else { return };
+        let Some(p) = harmonic_ritz_coefficients::<T>(&g, &f, want) else {
+            return;
+        };
         let knew = p.len();
         if knew == 0 {
             return;
@@ -542,7 +570,11 @@ impl<T: Scalar> GcroDr<T> {
 /// (linear in `κ(Ḡ)`) and QZ generalized eigendecomposition `(Q_Gᴴ F) g = μ R_G g` (`μ = 1/θ`) instead of
 /// normal-equations Cholesky so `κ(Ḡ) > 10⁷` never squares condition numbers. Returns `None` if `Ḡ` has no
 /// linearly independent columns or QZ fails.
-fn harmonic_ritz_coefficients<T: Scalar>(g: &Dense<C64>, f: &Dense<C64>, want: usize) -> Option<Vec<Vec<T>>> {
+fn harmonic_ritz_coefficients<T: Scalar>(
+    g: &Dense<C64>,
+    f: &Dense<C64>,
+    want: usize,
+) -> Option<Vec<Vec<T>>> {
     let nr = g.rows();
     let nc = g.cols();
     if nr == 0 || nc == 0 || want == 0 {
@@ -639,7 +671,10 @@ fn harmonic_ritz_coefficients<T: Scalar>(g: &Dense<C64>, f: &Dense<C64>, want: u
         if out.len() >= want {
             break;
         }
-        if used.iter().any(|u| (u.conj() - *mu).norm() <= 1e-8 * mu.norm().max(1e-300)) {
+        if used
+            .iter()
+            .any(|u| (u.conj() - *mu).norm() <= 1e-8 * mu.norm().max(1e-300))
+        {
             continue; // conjugate partner of a pair already taken
         }
         // rotate the phase so that the largest component is real

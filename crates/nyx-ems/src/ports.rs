@@ -20,6 +20,7 @@ use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::fem::{geometry, quad_rule, CurvedTet};
 use femcore::linalg::csr::{Coo, RCsr};
 use femcore::mesh::SimplexMesh;
+use femcore::props::CellRef;
 use nyx_physics::Discretisation;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::f64::consts::PI;
@@ -185,13 +186,13 @@ pub fn eval_triangle_tangential_basis_ordered(
     let n_out = [n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len];
 
     let bnd_dofs = ned.boundary_dofs(mesh, tri_sorted);
-    let cell_dofs = &ned.cell_dofs[ci];
+    let cell_dofs = ned.cell_dofs(ci);
     let local_slots: Vec<usize> = bnd_dofs
         .iter()
         .map(|&gd| {
             cell_dofs
                 .iter()
-                .position(|&cd| cd == gd)
+                .position(|&cd| cd as usize == gd)
                 .ok_or_else(|| format!("boundary dof {gd} does not belong to adjacent tetrahedron {ci}"))
         })
         .collect::<Result<Vec<usize>, String>>()?;
@@ -887,6 +888,33 @@ pub fn assemble_waveports_3d(
     f_min: f64,
     f_max: f64,
 ) -> Result<Vec<AssembledWavePort>, String> {
+    assemble_waveports_3d_ref(
+        mesh,
+        ned,
+        pec_labels,
+        pmc_labels,
+        ibc_bcs,
+        waveport_bcs,
+        CellRef::Slice(cell_eps_3d),
+        CellRef::Slice(cell_mur_3d),
+        f_min,
+        f_max,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_waveports_3d_ref(
+    mesh: &Discretisation,
+    ned: &Ned3,
+    pec_labels: &[i32],
+    pmc_labels: &[i32],
+    ibc_bcs: &[SurfaceImpedanceBc],
+    waveport_bcs: &[WavePortBc],
+    cell_eps_3d: CellRef<'_, [[f64; 3]; 3]>,
+    cell_mur_3d: CellRef<'_, f64>,
+    f_min: f64,
+    f_max: f64,
+) -> Result<Vec<AssembledWavePort>, String> {
     if waveport_bcs.is_empty() {
         return Ok(Vec::new());
     }
@@ -1035,7 +1063,7 @@ pub fn assemble_waveports_3d(
             }
 
             let ci = eval.0;
-            let t3 = &cell_eps_3d[ci];
+            let t3 = cell_eps_3d.get_cell(&mesh.cell_labels, ci);
             // Project 3D permittivity tensor onto (u_hat, v_hat, n_out)
             let project_eps = |a: [f64; 3], b: [f64; 3]| -> f64 {
                 let mut s = 0.0;
@@ -1052,7 +1080,7 @@ pub fn assemble_waveports_3d(
                 yy: project_eps(v_hat, v_hat),
                 zz: project_eps(n_out, n_out),
             });
-            mur_2d.push(cell_mur_3d[ci]);
+            mur_2d.push(*cell_mur_3d.get_cell(&mesh.cell_labels, ci));
             tri_weights.push(eval.4.clone());
         }
 

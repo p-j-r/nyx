@@ -32,6 +32,10 @@ impl Phases {
 
     /// One-line summary such as `eig 1.2 ms, scale 0.1 ms`.
     pub fn summary(&self) -> String {
-        self.entries.iter().map(|(n, s)| format!("{n} {:.3} ms", s * 1e3)).collect::<Vec<_>>().join(", ")
+        self.entries
+            .iter()
+            .map(|(n, s)| format!("{n} {:.3} ms", s * 1e3))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }

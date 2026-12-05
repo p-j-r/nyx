@@ -235,8 +235,14 @@ pub fn expand_windows_env_vars(raw: &str, paths: &HostPaths) -> String {
                 let replacement = match name.to_ascii_uppercase().as_str() {
                     "USERPROFILE" | "HOME" => paths.home.as_ref().map(|p| p.display().to_string()),
                     "APPDATA" => paths.appdata.as_ref().map(|p| p.display().to_string()),
-                    "LOCALAPPDATA" => paths.local_appdata.as_ref().map(|p| p.display().to_string()),
-                    "PROGRAMFILES" => paths.program_files.as_ref().map(|p| p.display().to_string()),
+                    "LOCALAPPDATA" => paths
+                        .local_appdata
+                        .as_ref()
+                        .map(|p| p.display().to_string()),
+                    "PROGRAMFILES" => paths
+                        .program_files
+                        .as_ref()
+                        .map(|p| p.display().to_string()),
                     "PROGRAMDATA" => paths.program_data.as_ref().map(|p| p.display().to_string()),
                     _ => None,
                 }
@@ -514,10 +520,7 @@ impl PlatformBackend for WindowsBackend {
         #[cfg(windows)]
         {
             let mut out = Vec::new();
-            for (use_hklm, scope) in [
-                (false, InstallScope::User),
-                (true, InstallScope::System),
-            ] {
+            for (use_hklm, scope) in [(false, InstallScope::User), (true, InstallScope::System)] {
                 if let Ok(Some((_, loc))) =
                     win32::query_registry_value(use_hklm, ARP_SUBKEY, "InstallLocation")
                 {
@@ -696,7 +699,8 @@ pub fn is_safe_reap_root(install_root: &Path) -> bool {
     }
     let b = trimmed.as_bytes();
     let is_drive_abs = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
-    let is_unc_abs = trimmed.starts_with(r"\\") && trimmed.split('\\').filter(|p| !p.is_empty()).count() >= 3;
+    let is_unc_abs =
+        trimmed.starts_with(r"\\") && trimmed.split('\\').filter(|p| !p.is_empty()).count() >= 3;
     if !is_drive_abs && !is_unc_abs {
         return false;
     }
@@ -719,9 +723,7 @@ pub fn is_safe_reap_root(install_root: &Path) -> bool {
         return false;
     }
 
-    let mut protected = vec![
-        std::env::temp_dir().to_string_lossy().into_owned(),
-    ];
+    let mut protected = vec![std::env::temp_dir().to_string_lossy().into_owned()];
     for key in [
         "SystemRoot",
         "ProgramFiles",
@@ -963,7 +965,10 @@ pub mod win32 {
         fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
         fn CloseHandle(h: *mut c_void) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
-        fn CreateDirectoryW(lp_path_name: *const u16, lp_security_attributes: *const SecurityAttributes) -> i32;
+        fn CreateDirectoryW(
+            lp_path_name: *const u16,
+            lp_security_attributes: *const SecurityAttributes,
+        ) -> i32;
         fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
         fn CreateProcessW(
             application: *const u16,
@@ -1194,9 +1199,8 @@ pub mod win32 {
         // SAFETY: `hkey` is an open registry key handle, `val_ptr` is null or NUL-terminated UTF-16
         // alive across the call, `&mut ty` and `&mut bytes` are valid aligned `u32` out-pointers,
         // and `lpData` is null for a size query.
-        let rc = unsafe {
-            RegQueryValueExW(hkey, val_ptr, null_mut(), &mut ty, null_mut(), &mut bytes)
-        };
+        let rc =
+            unsafe { RegQueryValueExW(hkey, val_ptr, null_mut(), &mut ty, null_mut(), &mut bytes) };
         if rc == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
@@ -1207,7 +1211,9 @@ pub mod win32 {
         let byte_cap = n_u16
             .checked_mul(2)
             .and_then(|b| u32::try_from(b).ok())
-            .ok_or_else(|| anyhow::anyhow!("registry value size overflows u32 for '{value_name}'"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("registry value size overflows u32 for '{value_name}'")
+            })?;
         let mut buf = vec![0u16; n_u16];
         let mut actual_bytes = byte_cap;
         // SAFETY: `buf` is uniquely owned and has `byte_cap` writable bytes matching `actual_bytes`;
@@ -2157,7 +2163,10 @@ pub mod win32 {
         let meta = std::fs::symlink_metadata(dir)
             .with_context(|| format!("inspecting '{}'", dir.display()))?;
         if crate::safety::is_symlink_or_reparse(&meta) || !meta.is_dir() {
-            bail!("refusing symlink, reparse point, or non-directory '{}'", dir.display());
+            bail!(
+                "refusing symlink, reparse point, or non-directory '{}'",
+                dir.display()
+            );
         }
         let w = wide_path(dir);
         let mut owner_sid: *mut c_void = null_mut();
@@ -2177,10 +2186,7 @@ pub mod win32 {
             )
         };
         if rc != 0 {
-            bail!(
-                "GetNamedSecurityInfoW failed ({rc}) on '{}'",
-                dir.display()
-            );
+            bail!("GetNamedSecurityInfoW failed ({rc}) on '{}'", dir.display());
         }
         let ok = !owner_sid.is_null()
             && unsafe {
@@ -2534,10 +2540,7 @@ mod tests {
             );
         }
         assert!(!is_safe_reap_root(&std::env::temp_dir()));
-        assert_eq!(
-            super::norm_win_path(r"C:\foo\..\Windows"),
-            r"c:\windows"
-        );
+        assert_eq!(super::norm_win_path(r"C:\foo\..\Windows"), r"c:\windows");
         assert_eq!(
             super::norm_win_path(r"C:\Users\Alice\.\AppData\..\Desktop\"),
             r"c:\users\alice\desktop"
@@ -2569,7 +2572,10 @@ mod tests {
 
         let sys32 = super::system32_path();
         assert!(
-            sys32.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32"),
+            sys32
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(r"\system32"),
             "expected System32 path, got {}",
             sys32.display()
         );

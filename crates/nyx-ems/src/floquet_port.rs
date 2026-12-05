@@ -23,6 +23,7 @@ use crate::modes::C0;
 use crate::problem::DiffractionPortBc;
 use femcore::fem::{build_face_to_cell_3d, geometry};
 use femcore::linalg::csr::{c, C};
+use femcore::props::CellRef;
 use nyx_physics::Discretisation;
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
@@ -194,6 +195,7 @@ fn face_rule() -> Vec<([f64; 3], f64)> {
 ///
 /// `periodic_shifts` are the `(shift vector, phase)` pairs of the Floquet-periodic boundaries (`k_t0 . shift = phase`);
 /// `eps`, `mur` are the real cell permittivity tensors and permeabilities; `f_max` sets the automatic order truncation.
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_floquet_ports_3d(
     mesh: &Discretisation,
     ned: &Ned3,
@@ -203,6 +205,31 @@ pub fn assemble_floquet_ports_3d(
     eps: &[[[f64; 3]; 3]],
     eps_im: &[[[f64; 3]; 3]],
     mur: &[f64],
+    f_max: f64,
+) -> Result<Vec<AssembledFloquetPort>, String> {
+    assemble_floquet_ports_3d_ref(
+        mesh,
+        ned,
+        ports,
+        pec_labels,
+        periodic_shifts,
+        CellRef::Slice(eps),
+        CellRef::Slice(eps_im),
+        CellRef::Slice(mur),
+        f_max,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_floquet_ports_3d_ref(
+    mesh: &Discretisation,
+    ned: &Ned3,
+    ports: &[DiffractionPortBc],
+    pec_labels: &[i32],
+    periodic_shifts: &[([f64; 3], f64)],
+    eps: CellRef<'_, [[f64; 3]; 3]>,
+    eps_im: CellRef<'_, [[f64; 3]; 3]>,
+    mur: CellRef<'_, f64>,
     f_max: f64,
 ) -> Result<Vec<AssembledFloquetPort>, String> {
     if ports.is_empty() {
@@ -275,7 +302,11 @@ pub fn assemble_floquet_ports_3d(
             for k in 0..3 {
                 n_acc[k] += 0.5 * nr[k];
             }
-            eps_vals.push((eps[ci], eps_im[ci], mur[ci]));
+            eps_vals.push((
+                *eps.get_cell(&mesh.cell_labels, ci),
+                *eps_im.get_cell(&mesh.cell_labels, ci),
+                *mur.get_cell(&mesh.cell_labels, ci),
+            ));
             cells.push(ci);
         }
         let nl = dot3(n_acc, n_acc).sqrt();
@@ -379,11 +410,13 @@ pub fn assemble_floquet_ports_3d(
                 lf[k] = v.iter().position(|&cv| cv == tv).ok_or("diffraction_port: triangle vertex not in its cell")?;
             }
             let bnd = ned.boundary_dofs(mesh, t);
-            let cd = &ned.cell_dofs[ci];
+            let cd = ned.cell_dofs(ci);
             let slots: Vec<usize> = bnd
                 .iter()
                 .map(|gd| {
-                    cd.iter().position(|d| d == gd).ok_or("diffraction_port: boundary dof not in its cell".to_string())
+                    cd.iter()
+                        .position(|&d| d as usize == *gd)
+                        .ok_or("diffraction_port: boundary dof not in its cell".to_string())
                 })
                 .collect::<Result<_, _>>()?;
             let gid = ned.key_pairs(mesh, ci);

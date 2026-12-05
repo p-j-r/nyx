@@ -6,7 +6,7 @@
 //! * entry and plumbing: `props` (the data of a problem that is not specific to one physics: materials per domain, Floquet pairs, linear solver),
 //!   `validate` (refuses NaN/infinity), `progress` (stage log, cancel), `par` (the shared thread pools)
 //! * meshes: `mesh` (the meshes: `SimplexMesh` and its numbering of unknowns, the native per-cell-type mesh `native` and `cells`, `view`, `io` for `.fmsh`, `quality`, `fixtures`)
-//! * meshing: `meshing` (geom models to meshes: `MeshPlan`, `geomdrive`, `mesher` 2D shapes to triangles, `mesher3d` and `refine3d` 3D solids to tetrahedra, structured PML `pml`, `pml3`, `pml_box`, `physics_size`, `validate`)
+//! * meshing: `meshing` (geom models to meshes: `MeshPlan`, `geomdrive`, `mesher` 2D shapes to triangles, `mesher3d` and `refine3d` 3D solids to tetrahedra, structured PML `pml`, `pml_box`, `physics_size`, `validate`)
 //! * adaptation: `adapt` (metric adaptation 2D and 3D, error estimators `estimate`, `estimate3`)
 //! * cross-mesh transfer: `transfer` (domain-filtered point location, sampling and conservative projection of fields between two meshes of
 //!   one geometry, boundary-facet transfer, active-domain sub-meshes; ADR 135)
@@ -27,33 +27,32 @@
 //! the machine code. `too_many_arguments` is allowed on the few assembly/solver entry points that take a full problem
 //! description (each marked where it applies).
 #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
-pub mod optical;
+pub mod adapt;
 pub mod edge;
 pub mod edge_mixed;
 pub mod expr;
 pub mod farfield;
-pub mod fieldexpr;
-pub mod formula;
 pub mod fem;
 pub mod fem_mixed;
-pub mod rt;
+pub mod fieldexpr;
 pub mod fields;
+pub mod formula;
+pub mod linalg;
 pub mod material;
-pub mod adapt;
 pub mod mesh;
 pub mod meshing;
+pub mod optical;
 pub mod par;
 pub mod periodic;
 pub mod pml;
-pub mod props;
 pub mod progress;
-pub mod warm;
+pub mod props;
+pub mod rt;
 pub mod section;
 pub mod testkit;
-pub mod linalg;
 pub mod topology;
 pub mod transfer;
 pub mod validate;
 pub mod vvuq;
+pub mod warm;
 pub use geom;
-
