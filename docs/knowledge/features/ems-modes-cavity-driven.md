@@ -36,3 +36,4 @@ decisions:
 - Hermite Tangential Galerkin + isometric-QR `ImageProm` (`rom.rs`, `driven.rs`) reuses octave sub-band factorizations.
 - Native mixed Nédélec (`edge_mixed`) preserves `||K G||_inf < 1e-13` and `C_4v` doublet degeneracy.
 - `cavity.rs` uses flattened `Ned3::cell_dofs`, two-phase bounded-partition static-pattern CSR assembly (`assemble_complex` / `assemble_complex_6`), and `&DomainTable` material evaluation.
+- `waveport` supports opt-in `tem: true` 2D Laplace TEM mode + `Z_0 = sqrt(L'/C')` extraction across disjoint port conductors, emits per-port `waveport_modes` JSON scalars, and reports detailed facet coplanarity diagnostics on non-planar port faces.

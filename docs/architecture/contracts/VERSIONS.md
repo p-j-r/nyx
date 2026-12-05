@@ -245,3 +245,4 @@ The file name carries the major version (`.v1.`). A breaking change adds `.v2.` 
 | engine_commands | `engine_commands.v1.json` | 1.53 | 2026-12-05 | additive (ADR 156): `set_coupled_loop` adds `picard_damping` and `brillouin` (`BrillouinLoopConfig` fields) and regenerates `docs/api/{README,set_coupled_loop}.md` |
 | physics_dfs | `physics_dfs.v1.json` | 1.11 | 2026-12-05 | additive (ADR 156): marks `dfs.Q_joule` (`heat_source`) export with `combine: "sum"` for multi-source heat superposition |
 | physics_ems | `physics_ems.v1.json` | 1.17 | 2026-12-05 | additive (ADR 156): marks `ems.Q_opt` (`heat_source`) export with `combine: "sum"` for multi-source heat superposition |
+| physics_ems | `physics_ems.v1.json` | 1.18 | 2026-12-05 | additive: `waveport` gains optional `tem` (`bool`, default `false`) for 2D electrostatic Laplace TEM mode + `Z_0 = sqrt(L'/C')` extraction and emits per-port `waveport_modes` diagnostics |

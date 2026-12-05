@@ -825,8 +825,22 @@ fn vertex_cell_permutation_dimensional_scaling_and_floquet_symmetry() {
             2,
         );
         pd.materials.default.insert("eps_r".into(), 1.0);
-        pd.waveports.push(WavePortBc { labels: vec![2], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
-        pd.waveports.push(WavePortBc { labels: vec![5], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
+        pd.waveports.push(WavePortBc {
+            labels: vec![2],
+            name: "p1".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: None,
+            tem: false,
+        });
+        pd.waveports.push(WavePortBc {
+            labels: vec![5],
+            name: "p2".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: None,
+            tem: false,
+        });
         pd
     };
     let s_b = DrivenPortData::of(&common::solve(&base, &make_wp(9.0e9)).unwrap()).unwrap().s_matrix.swap_remove(0);

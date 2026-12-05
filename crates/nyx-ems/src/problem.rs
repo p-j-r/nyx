@@ -470,6 +470,7 @@ pub struct WavePortBc {
     pub mode: usize,
     pub n_eff_guess: Option<f64>,
     pub z0_ohm: Option<f64>,
+    pub tem: bool,
 }
 
 /// Zero-thickness 2D material sheet boundary/interface condition (`"sheet_2d"`, ADR 137).
@@ -2641,7 +2642,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 } else {
                     None
                 };
-                waveports.push(WavePortBc { labels: r.labels, name, mode, n_eff_guess, z0_ohm });
+                let tem = if p.has("tem") { p.boolean("tem")? } else { false };
+                waveports.push(WavePortBc { labels: r.labels, name, mode, n_eff_guess, z0_ohm, tem });
             }
             "sheet_2d" => {
                 let mat_name = p.text("material")?;

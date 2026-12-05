@@ -293,8 +293,22 @@ fn golden_driven_3d_prom_v1() {
         2,
     );
     p.materials.default.insert("eps_r".into(), 1.0);
-    p.waveports.push(WavePortBc { labels: vec![2], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
-    p.waveports.push(WavePortBc { labels: vec![5], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
+    p.waveports.push(WavePortBc {
+        labels: vec![2],
+        name: "p1".into(),
+        mode: 1,
+        n_eff_guess: None,
+        z0_ohm: None,
+        tem: false,
+    });
+    p.waveports.push(WavePortBc {
+        labels: vec![5],
+        name: "p2".into(),
+        mode: 1,
+        n_eff_guess: None,
+        z0_ohm: None,
+        tem: false,
+    });
     let r = common::solve(&mesh, &p).unwrap();
     let data = DrivenPortData::of(&r).expect("DrivenPortData emitted");
     let mut rec = record(&r);

@@ -1402,8 +1402,8 @@ fn mixed_port_validation_and_waveport_symmetry_parity() {
     );
     p_wp.materials.default.insert("eps_r".into(), 1.0);
     p_wp.waveports = vec![
-        WavePortBc { labels: vec![2], name: "wp_in".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
-        WavePortBc { labels: vec![5], name: "wp_out".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+        WavePortBc { labels: vec![2], name: "wp_in".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+        WavePortBc { labels: vec![5], name: "wp_out".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
     ];
     let res_s = solve_driven(&wg_mesh, &p_wp).unwrap();
     let res_m = solve_driven_mixed(&wg_ex, &wg_mixed, &p_wp).unwrap();
@@ -1421,8 +1421,14 @@ fn mixed_port_validation_and_waveport_symmetry_parity() {
     assert!(s21.norm() > 0.98 && (s21 - s12).norm() < 1e-10, "mixed waveport S21={s21:?}, S12={s12:?}");
 
     // Non-coplanar waveport labels `[2, 3]` must be rejected on mixed just like simplex
-    p_wp.waveports =
-        vec![WavePortBc { labels: vec![2, 3], name: "bent".into(), mode: 1, n_eff_guess: None, z0_ohm: None }];
+    p_wp.waveports = vec![WavePortBc {
+        labels: vec![2, 3],
+        name: "bent".into(),
+        mode: 1,
+        n_eff_guess: None,
+        z0_ohm: None,
+        tem: false,
+    }];
     let ned_wg = femcore::edge_mixed::NedMixed::new(&wg_mixed, 1);
     let err_copl = assemble_waveports_3d_mixed(&wg_mixed, &ned_wg, &p_wp, 10e9, 10e9).unwrap_err();
     assert!(err_copl.contains("coplanar"), "expected coplanar error, got: {err_copl}");
@@ -1702,8 +1708,8 @@ fn driven_mixed_lu_and_monotonic_ams_gcrodr_match_direct() {
         );
         prob.materials.set(1, "eps_r", 1.0);
         prob.waveports = vec![
-            WavePortBc { labels: vec![2], name: "wp_in".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
-            WavePortBc { labels: vec![5], name: "wp_out".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+            WavePortBc { labels: vec![2], name: "wp_in".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+            WavePortBc { labels: vec![5], name: "wp_out".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
         ];
         solve_driven(&mesh, &prob).expect(solver_name)
     };

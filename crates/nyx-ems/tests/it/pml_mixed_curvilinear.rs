@@ -1110,7 +1110,14 @@ fn driven_3d_mixed_pml_prom_conserves_radiated_power_and_supports_subbands() {
             ..Default::default()
         },
     );
-    prob.waveports.push(WavePortBc { labels: vec![10], name: "P1".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
+    prob.waveports.push(WavePortBc {
+        labels: vec![10],
+        name: "P1".into(),
+        mode: 1,
+        n_eff_guess: None,
+        z0_ohm: None,
+        tem: false,
+    });
 
     let progress = Arc::new(femcore::progress::Progress::new());
     let res = run(&mesh, &prob, &progress).expect("3D mixed driven WR-90 PML PROM");

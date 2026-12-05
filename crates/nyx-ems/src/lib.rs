@@ -945,13 +945,14 @@ impl Physics for Ems {
             BcDesc {
                 kind: "waveport".into(),
                 name: "Waveguide boundary port".into(),
-                doc: "2D boundary-mode waveguide port on an exterior face in a 3D driven or EME study.".into(),
+                doc: "2D boundary-mode waveguide or electrostatic TEM port on an exterior face in a 3D driven, EME, or DGTD study.".into(),
                 applies: Applies::Boundary,
                 params: vec![
                     ParamDesc::text("name", "Port name", "", "unique port identifier").required(),
                     ParamDesc::integer("mode", "Mode index", 1, 1, "1-based index of the guided/TEM boundary mode"),
                     ParamDesc::number("n_eff_guess", "Effective index guess", "", 0.0, "optional target effective index for 2D boundary-mode selection (sorts propagating modes by |n_eff - n_eff_guess|)").range(Some(0.0), None),
-                    ParamDesc::number("z0_ohm", "Reference circuit impedance", "Ohm", 0.0, "optional circuit reference impedance Z_0 for DrivenPortData and S->Z/Y conversion (0 or null uses modal wave impedance)").range(Some(0.0), None),
+                    ParamDesc::number("z0_ohm", "Reference circuit impedance", "Ohm", 0.0, "optional circuit reference impedance Z_0 for DrivenPortData and S->Z/Y conversion (0 or null uses TEM Laplace Z_0 when tem=true or modal wave impedance otherwise)").range(Some(0.0), None),
+                    ParamDesc::boolean("tem", "TEM mode", false, "solve the 2D electrostatic Laplace problem between disjoint port conductors for a TEM / quasi-TEM mode and compute characteristic impedance Z_0 = sqrt(L'/C')"),
                 ],
             },
             BcDesc {
