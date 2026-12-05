@@ -67,6 +67,37 @@ where
     }
 }
 
+/// Fallible counterpart to [`for_chunks_mut`], returning the first chunk error in deterministic index order.
+pub fn try_for_chunks_mut<T, E, F>(
+    data: &mut [T],
+    chunk: usize,
+    parallel: bool,
+    f: F,
+) -> Result<(), E>
+where
+    T: Send,
+    E: Send,
+    F: Fn(usize, &mut [T]) -> Result<(), E> + Sync + Send,
+{
+    if parallel && data.len() > chunk {
+        use rayon::prelude::*;
+        ensure_pool();
+        let results: Vec<Result<(), E>> = data
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .map(|(i, c)| f(i, c))
+            .collect();
+        for res in results {
+            res?;
+        }
+        return Ok(());
+    }
+    for (i, c) in data.chunks_mut(chunk).enumerate() {
+        f(i, c)?;
+    }
+    Ok(())
+}
+
 /// Applies `f` to every item, in parallel when `parallel`. The items are independent (typically disjoint
 /// `&mut` slices of one output), so the result does not depend on the thread count.
 pub fn for_each_mut<X, F>(items: &mut [X], parallel: bool, f: F)

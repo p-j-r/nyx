@@ -41,8 +41,8 @@ pub struct BenchmarksReport {
 
 pub fn generate_benchmarks_json(repo: &Path, out_site: &Path) -> Result<(usize, usize), String> {
     let val_dir = repo.join("benchmarks/validation");
-    let entries = fs::read_dir(&val_dir)
-        .map_err(|e| format!("failed to read {}: {e}", val_dir.display()))?;
+    let entries =
+        fs::read_dir(&val_dir).map_err(|e| format!("failed to read {}: {e}", val_dir.display()))?;
 
     let mut json_files: Vec<_> = entries
         .filter_map(Result::ok)
@@ -182,7 +182,10 @@ fn filter_and_sanitize_suite(fname: &str, doc: &mut Value) -> Result<(), String>
         ) {
             continue;
         }
-        let serialized = obj.get(&k).and_then(|v| serde_json::to_string(v).ok()).unwrap_or_default();
+        let serialized = obj
+            .get(&k)
+            .and_then(|v| serde_json::to_string(v).ok())
+            .unwrap_or_default();
         if contains_denied(&k).is_some() || contains_denied(&serialized).is_some() {
             obj.remove(&k);
         }
@@ -205,7 +208,9 @@ fn extract_citations(doc: &Value) -> Vec<String> {
         let journal = cit.get("journal").and_then(Value::as_str).unwrap_or("");
         let year = cit.get("year").and_then(Value::as_u64).unwrap_or(0);
         let notes = cit.get("notes").and_then(Value::as_str).unwrap_or("");
-        out.push(format!("{authors}, \"{title}\", {journal} ({year}) — {notes}"));
+        out.push(format!(
+            "{authors}, \"{title}\", {journal} ({year}) — {notes}"
+        ));
     }
     out
 }

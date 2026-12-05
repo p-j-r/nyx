@@ -53,6 +53,8 @@ pub(crate) enum Pending {
         keys: BTreeMap<String, String>,
         project: Box<Project>,
         generation: u64,
+        upstream_used: Vec<String>,
+        warnings: Vec<String>,
     },
     /// a point of a sweep: its frozen project, solved for the table and recorded; it never replaces the engine's own results
     Point {
@@ -215,6 +217,55 @@ pub(crate) fn estimated_dofs_for_chain(project: &Project, chain: &[String], mesh
         total = total.saturating_add(est);
     }
     total
+}
+
+/// Estimates total DOFs across `chain` for arbitrary studies (used for `mesh_build` memory warnings).
+pub(crate) type UpstreamSeeds =
+    (Vec<(String, SolveResult)>, BTreeMap<String, Arc<MeshedModel>>, Vec<String>, Vec<String>);
+
+pub(crate) fn estimated_dofs_for_mesh(project: &Project, chain: &[String], mesh: &nyx_physics::Mesh) -> Option<usize> {
+    if chain.is_empty() {
+        return None;
+    }
+    let fast = estimated_dofs_for_chain(project, chain, mesh);
+    if fast != usize::MAX {
+        return Some(fast);
+    }
+    let n_v = mesh.n_points();
+    let n_c = mesh.n_cells();
+    let dim = mesh.dim().max(1);
+    let mut total = 0usize;
+    for code in chain {
+        let spec = project.spec(code)?;
+        let ord = spec.order.max(1) as usize;
+        let scalar_dofs = if ord <= 1 {
+            n_v
+        } else if dim <= 2 {
+            n_v.saturating_mul(2).saturating_add(n_c)
+        } else {
+            n_v.saturating_add(3usize.saturating_mul(n_c))
+        };
+        let est = match spec.physics.as_str() {
+            "dfs" => scalar_dofs,
+            "sms" => dim.saturating_mul(scalar_dofs),
+            "ems" => {
+                if dim <= 2 {
+                    if ord <= 1 {
+                        3usize.saturating_mul(n_c).saturating_add(n_v)
+                    } else {
+                        12usize.saturating_mul(n_c).saturating_add(n_v)
+                    }
+                } else if ord <= 1 {
+                    6usize.saturating_mul(n_c).saturating_add(n_v)
+                } else {
+                    20usize.saturating_mul(n_c).saturating_add(n_v)
+                }
+            }
+            _ => return None,
+        };
+        total = total.saturating_add(est);
+    }
+    Some(total)
 }
 
 pub(crate) fn can_use_local_fast_path(
@@ -566,6 +617,7 @@ impl Engine {
             return String::new(); // a cycle: solving refuses it, the key only has to terminate
         }
         stack.push(id.to_string());
+        let lib = self.library().ok();
         let mut from = std::collections::BTreeSet::new();
         for imp in me.study_imports(&spec.study.kind) {
             for other in &project.physics {
@@ -573,7 +625,7 @@ impl Engine {
                     && self
                         .registry
                         .get(&other.physics)
-                        .is_some_and(|q| q.study_exports(&other.study.kind).iter().any(|e| e.role == imp.role))
+                        .is_some_and(|q| q.spec_exports(other, lib.as_ref()).iter().any(|e| e.role == imp.role))
                 {
                     from.insert(other.physics.clone());
                 }
@@ -638,7 +690,8 @@ impl Engine {
         if spec.physics != id {
             return Err(Error::invalid(format!("the problem is for '{}', not '{id}'", spec.physics)));
         }
-        nyx_physics::validate_spec(p, &spec)?;
+        let resolved = crate::project::resolve_spec_param_exprs(&self.project.geometry, &spec)?;
+        nyx_physics::validate_spec(p, &resolved)?;
         match self.project.spec_mut(id) {
             Some(s) => *s = spec,
             None => {
@@ -700,6 +753,115 @@ impl Engine {
         });
         self.saved_results.insert(slot.to_string(), (stored.clone(), spec));
         Ok(out)
+    }
+
+    /// Collects non-stale upstream results already in `self.results` needed by `targets` (`P4-2`),
+    /// returning `(seed_done, seed_models, upstream_used, warnings)`.
+    pub(crate) fn collect_upstream_seeds(&self, project: &Project, targets: &[String]) -> UpstreamSeeds {
+        let target_set: std::collections::BTreeSet<&str> = targets.iter().map(String::as_str).collect();
+        let mut needed: Vec<(String, String, String)> = Vec::new(); // (upstream, downstream, role)
+        let mut seen_pairs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+        let mut frontier: Vec<String> = targets.to_vec();
+        let mut visited: std::collections::BTreeSet<String> = targets.iter().cloned().collect();
+        while let Some(cur) = frontier.pop() {
+            let (Some(sp), Some(p)) = (project.spec(&cur), self.registry.get(&cur)) else { continue };
+            for imp in p.study_imports(&sp.study.kind) {
+                for other in &project.physics {
+                    if other.physics == cur {
+                        continue;
+                    }
+                    if imp.role == "strain"
+                        && other.physics == "sms"
+                        && matches!(
+                            other.study.kind.as_str(),
+                            "eigenfrequency" | "modes" | "axisymmetric_eigenfrequency"
+                        )
+                    {
+                        continue;
+                    }
+                    let lib = self.library().ok();
+                    let exports = self
+                        .registry
+                        .get(&other.physics)
+                        .is_some_and(|q| q.spec_exports(other, lib.as_ref()).iter().any(|e| e.role == imp.role));
+                    if exports {
+                        if seen_pairs.insert((other.physics.clone(), cur.clone()))
+                            && !target_set.contains(other.physics.as_str())
+                        {
+                            needed.push((other.physics.clone(), cur.clone(), imp.role.clone()));
+                        }
+                        if visited.insert(other.physics.clone()) {
+                            frontier.push(other.physics.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let mut seed_done = Vec::new();
+        let mut seed_models = BTreeMap::new();
+        let mut upstream_used = Vec::new();
+        let mut warnings = Vec::new();
+        let mut handled: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (up, down, role) in needed {
+            if !handled.insert(up.clone()) {
+                continue;
+            }
+            if let Some(st) = self.results.get(&up) {
+                if !self.is_stale(&up) {
+                    seed_done.push((up.clone(), (*st.result).clone()));
+                    seed_models.insert(up.clone(), st.model.clone());
+                    upstream_used.push(up);
+                } else {
+                    warnings.push(format!(
+                        "physics '{down}' imports '{role}' from '{up}', whose stored result is stale; solving '{down}' without fresh '{up}' input (solve '{up}' first or pass physics=['{up}', '{down}'])"
+                    ));
+                }
+            } else {
+                warnings.push(format!(
+                    "physics '{down}' imports '{role}' from '{up}', which has no solved result in memory yet (solve '{up}' first or pass physics=['{up}', '{down}'])"
+                ));
+            }
+        }
+        (seed_done, seed_models, upstream_used, warnings)
+    }
+
+    #[cfg(feature = "hdf5")]
+    pub(crate) fn install_seeded_results(&mut self, stored: &crate::h5io::Stored) -> Result<(), Error> {
+        let ev = Arc::new(
+            geom::eval::Evaluator::new()
+                .eval(&self.project.geometry, geom::eval::Tier::Complex)
+                .map_err(|e| Error::invalid(format!("seed geometry eval failed: {e}")))?,
+        );
+        let labels = Arc::new(ev.label_map().map_err(|e| Error::invalid(format!("seed label map failed: {e}")))?);
+        let sweep_axis = self.project.mesh.sweep.as_ref().map(|_| self.project.mesh.resolved_sweep_axis());
+        let primary_md = stored
+            .mixed_mesh
+            .clone()
+            .unwrap_or_else(|| femcore::mesh::MixedDiscretisation::from_simplex_mesh(&stored.mesh).unwrap());
+        let primary_model =
+            Arc::new(MeshedModel::from_mixed_swept(primary_md, ev.clone(), (*labels).clone(), sweep_axis)?);
+        let mk = self.mesh_key();
+        let _ = self.model.get_or_insert_with(|| (mk, primary_model.clone()));
+        let keys = self.problem_keys();
+        for (code, res) in &stored.results {
+            let model = if let Some(own_md) = stored.mixed_meshes.get(code) {
+                Arc::new(MeshedModel::from_mixed_swept(own_md.clone(), ev.clone(), (*labels).clone(), sweep_axis)?)
+            } else {
+                primary_model.clone()
+            };
+            self.results.insert(
+                code.clone(),
+                Stored {
+                    result: Arc::new(res.clone()),
+                    key: keys.get(code).cloned().unwrap_or_default(),
+                    job: 0,
+                    at: Instant::now(),
+                    model,
+                    run: None,
+                },
+            );
+        }
+        Ok(())
     }
 
     // ----------------------------------------------------------------------------------------------------------------- jobs
@@ -840,6 +1002,29 @@ impl Engine {
         let isolate_locked = self.isolate_locked;
         let explicit = self.isolate_locked || opts.isolate == Some(true) || explicit_shared;
         let job_root = self.job_root();
+        let (seed_done, seed_models, upstream_used, seed_warnings) = s.collect_upstream_seeds(&project, &targets);
+        let seed_bundle = if !seed_done.is_empty() {
+            let primary_m = cached.clone().or_else(|| seed_models.values().next().cloned()).map(|m| m.mixed_mesh());
+            primary_m.map(|primary_mesh| {
+                let mut own_meshes = BTreeMap::new();
+                for (code, res) in &seed_done {
+                    if let Some(m) = seed_models.get(code) {
+                        let md = m.result_mixed_mesh(res);
+                        if project.has_own_mesh(code) || !crate::worker::same_mixed_mesh(&md, &primary_mesh) {
+                            own_meshes.insert(code.clone(), (*md).clone());
+                        }
+                    }
+                }
+                Arc::new(crate::worker::SeedBundle {
+                    project: project.clone(),
+                    primary_mesh: (*primary_mesh).clone(),
+                    own_meshes,
+                    results: seed_done.clone(),
+                })
+            })
+        } else {
+            None
+        };
         let remote = if self.isolate_locked || shared_q.is_some() || opts.isolate.unwrap_or(self.isolate_default) {
             let why_not = if self.worker.is_none() {
                 Some("this engine has no worker program (`Engine::set_worker`: nyx and nyx-mcp use themselves)")
@@ -862,6 +1047,7 @@ impl Engine {
                     retain_amr_data,
                     path_roots: self.path_roots.clone(),
                     job_root,
+                    seed: seed_bundle,
                 }),
                 (Some(why), _) if explicit => return Err(Error::invalid(format!("`isolate` is not possible: {why}"))),
                 _ => None,
@@ -952,7 +1138,7 @@ impl Engine {
                         let base = model.clone();
                         let need_cell_fields_for_post = !post_analyses.is_empty();
                         let run = |progress: Arc<femcore::progress::Progress>| {
-                            let out = crate::solve::run_chain_models_opts(
+                            let out = crate::solve::run_chain_models_seeded_opts(
                                 &registry,
                                 &project,
                                 base.clone(),
@@ -963,6 +1149,8 @@ impl Engine {
                                 save_fields,
                                 need_cell_fields_for_post,
                                 mesher.as_ref(),
+                                seed_done.clone(),
+                                seed_models.clone(),
                             );
                             (out.model, out.results, out.failed, out.models)
                         };
@@ -1009,6 +1197,7 @@ impl Engine {
                             let order: Vec<String> = crate::solve::project_solve_order(
                                 &registry,
                                 &project,
+                                None,
                                 &chain.iter().map(String::as_str).collect::<Vec<_>>(),
                             )
                             .unwrap_or_else(|_| chain.clone());
@@ -1068,8 +1257,17 @@ impl Engine {
         };
         match purpose {
             Purpose::Current => {
-                self.pending
-                    .insert(id, Pending::Solve { key, keys, project: Box::new(project), generation: self.generation });
+                self.pending.insert(
+                    id,
+                    Pending::Solve {
+                        key,
+                        keys,
+                        project: Box::new(project),
+                        generation: self.generation,
+                        upstream_used,
+                        warnings: seed_warnings,
+                    },
+                );
                 self.note_job_estimate(id, "solve", targets, estimate_slot);
                 self.note_shared(id, used_shared.then_some(shared_id));
             }
@@ -1136,6 +1334,7 @@ impl Engine {
             retain_amr_data: opts.retain_amr_data || self.project.mesh.retain_amr_data,
             path_roots: self.path_roots.clone(),
             job_root: None,
+            seed: None,
         };
         let item = crate::shared_queue::NewItem {
             owner: self.owner.clone(),
@@ -1360,16 +1559,24 @@ impl Engine {
         match (pending, outcome) {
             (Pending::Mesh { key, generation }, Ok(JobOutput::Mesh(m))) => {
                 let info = m.info();
-                let warnings = m.warnings();
+                let mut warnings = m.warnings();
                 if generation != self.generation {
                     return Err(Error::invalid(
                         "the project was replaced while the mesh was built; the mesh was dropped",
                     ));
                 }
                 let (cells, dim) = (m.mesh().n_cells() as u64, m.mesh().dim() as u8);
+                let targets = self.default_targets();
+                let est_dofs = estimated_dofs_for_mesh(&self.project, &targets, m.mesh());
+                if let Some(dofs) = est_dofs.filter(|&d| d > 100_000) {
+                    let est_gb = (dofs as f64) * 80.0e-6;
+                    warnings.push(format!(
+                        "large problem warning: estimated ~{dofs} DOFs; direct sparse LU typically uses ~{est_gb:.1} GB RAM (~80 kB/dof) — consider order=1, mixed_fp32, iterative solvers (ams_jd / amg_lobpcg), or symmetry planes"
+                    ));
+                }
                 let current = self.install_model(key, m);
                 // what a solve on this mesh is expected to cost, so a script can decide before it starts one (L3)
-                let cost = self.cost_json(&self.default_targets(), dim, cells);
+                let cost = self.cost_json(&targets, dim, cells);
                 Ok(json!({
                     "job": id,
                     "state": "done",
@@ -1377,14 +1584,15 @@ impl Engine {
                     "warnings": warnings,
                     "seconds": seconds,
                     "current": current,
-                    "cost": cost
+                    "cost": cost,
+                    "estimated_dofs": est_dofs
                 }))
             }
             (Pending::Solve { generation, .. }, Ok(JobOutput::Solved { .. })) if generation != self.generation => {
                 Err(Error::invalid("the project was replaced while this solve ran; its results were dropped"))
             }
             (
-                Pending::Solve { key, keys, project, .. },
+                Pending::Solve { key, keys, project, upstream_used, warnings, .. },
                 Ok(JobOutput::Solved {
                     model,
                     models,
@@ -1483,6 +1691,12 @@ impl Engine {
                 }
                 if let Some(w) = worker {
                     answer["worker"] = json!(w);
+                }
+                if !upstream_used.is_empty() {
+                    answer["upstream_used"] = json!(upstream_used);
+                }
+                if !warnings.is_empty() {
+                    answer["warnings"] = json!(warnings);
                 }
                 Ok(answer)
             }
@@ -1841,9 +2055,13 @@ fn apply_remote_done(
         }
     }
     // in the order they were solved, which the file does not keep
-    let order: Vec<String> =
-        crate::solve::project_solve_order(registry, project, &chain.iter().map(String::as_str).collect::<Vec<_>>())
-            .unwrap_or_else(|_| chain.to_vec());
+    let order: Vec<String> = crate::solve::project_solve_order(
+        registry,
+        project,
+        None,
+        &chain.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| chain.to_vec());
     let mut stored = done.results;
     stored.sort_by_key(|(code, _)| order.iter().position(|o| o == code).unwrap_or(usize::MAX));
     Ok((
@@ -2132,5 +2350,33 @@ mod tests {
         let k_false = e.problem_keys_for(&p_false);
         let k_true = e.problem_keys_for(&p_true);
         assert_ne!(k_false.get("dfs"), k_true.get("dfs"));
+    }
+
+    #[test]
+    fn estimated_dofs_for_mesh_tracks_small_and_large_threshold() {
+        let mut e = Engine::new();
+        e.call("project_new", &json!({ "title": "dof-est", "dim": 2, "h": 0.25 })).unwrap();
+        e.call("add_rect", &json!({ "name": "core", "min": [0.0, 0.0], "max": [1.0, 1.0] })).unwrap();
+        e.call("add_overlay", &json!({ "regions": [{ "name": "core", "input": "core" }] })).unwrap();
+        e.call("add_physics", &json!({ "physics": "ems", "study": "modes", "order": 2 })).unwrap();
+        e.call("set_material", &json!({ "physics": "ems", "region": "core", "material": { "eps_r": 1.0 } })).unwrap();
+
+        let small = e.call("mesh_build", &json!({})).unwrap();
+        let small_dofs = small["estimated_dofs"].as_u64().expect("estimated_dofs") as usize;
+        assert!(small_dofs <= 100_000, "expected <= 100_000 dofs, got {small_dofs}");
+        assert_eq!(small["warnings"].as_array().map(Vec::len), Some(0));
+
+        // Refine element size so 12*n_c + n_v > 100_000 and verify both the helper and warning.
+        e.call("set_mesh", &json!({ "h": 0.015 })).unwrap();
+        let large = e.call("mesh_build", &json!({})).unwrap();
+        let large_dofs = large["estimated_dofs"].as_u64().expect("estimated_dofs") as usize;
+        assert!(large_dofs > 100_000, "expected > 100_000 dofs, got {large_dofs}");
+        let mesh = e.model().expect("built mesh").mesh();
+        let chain = vec!["ems".to_string()];
+        assert_eq!(estimated_dofs_for_mesh(e.project(), &chain, mesh), Some(large_dofs));
+        let warnings = large["warnings"].as_array().expect("warnings array");
+        assert_eq!(warnings.len(), 1);
+        let msg = warnings[0].as_str().unwrap_or("");
+        assert!(msg.contains("large problem warning") && msg.contains("80 kB/dof"), "unexpected warning: {msg}");
     }
 }

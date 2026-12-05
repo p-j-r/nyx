@@ -146,6 +146,8 @@ pub struct AxiModes {
     pub matvecs: usize,
     pub order: usize,
     pub converged: bool,
+    /// nearest raw candidate real frequency (Hz) returned by the eigensolver even if filtered out (`P2-1`)
+    pub nearest_candidate_hz: Option<f64>,
 }
 
 /// Fields of one mode at a point in `(0 = r, 1 = z, 2 = theta)` order.
@@ -623,17 +625,25 @@ fn is_lossless_hermitian_pencil(asm: &AxiAssembly) -> bool {
 fn collect_valid_axisym_modes(
     pairs: &femcore::linalg::driver::CEigPairs,
     sigma_scale: f64,
+    f_target: f64,
+    nearest_raw: &mut Option<(f64, f64)>,
     free: &[usize],
     n_tot: usize,
 ) -> Vec<(C, Vec<C>, f64)> {
     let mut modes = Vec::new();
     for (i, lam) in pairs.values.iter().enumerate() {
+        let f_cand = lam.sqrt() * (C0 / (2.0 * std::f64::consts::PI));
+        let f = if f_cand.re < 0.0 { -f_cand } else { f_cand };
+        if f.re.is_finite() {
+            let dist = (f.re - f_target).abs();
+            if nearest_raw.is_none_or(|(bd, _)| dist < bd) {
+                *nearest_raw = Some((dist, f.re));
+            }
+        }
         let res_i = pairs.residuals.get(i).copied().unwrap_or(0.0);
         if !lam.is_finite() || lam.re <= 1e-6 * sigma_scale || res_i > 1e-5 {
             continue;
         }
-        let f = lam.sqrt() * (C0 / (2.0 * std::f64::consts::PI));
-        let f = if f.re < 0.0 { -f } else { f };
         let mut x = vec![c(0.0, 0.0); n_tot];
         for (a, &dof) in free.iter().enumerate() {
             x[dof] = pairs.vectors[i][a];
@@ -703,8 +713,18 @@ fn merge_axisym_modes(dst: &mut Vec<(C, Vec<C>, f64)>, incoming: Vec<(C, Vec<C>,
     }
 }
 
-/// Stage 2: the `nev` eigenpairs nearest `f_target` (Hz), sorted by ascending `f.re`.
+/// Stage 2: the `nev` eigenpairs nearest `f_target` (Hz), sorted by distance to `f_target` (ascending `Re(f)` tie-breaker).
 pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Result<AxiModes, String> {
+    solve_axisym_pairs_with_allow_empty(asm, f_target, nev, false)
+}
+
+/// Variant of [`solve_axisym_pairs`] that can return an empty [`AxiModes`] instead of an error when `allow_empty` is `true` (`P2-1`).
+pub fn solve_axisym_pairs_with_allow_empty(
+    asm: &AxiAssembly,
+    f_target: f64,
+    nev: usize,
+    allow_empty: bool,
+) -> Result<AxiModes, String> {
     let (m, order, free, n_tot) = (asm.m, asm.order, &asm.free, asm.n_tot);
     let n_free = free.len();
     if nev == 0 || n_free < 2 {
@@ -713,6 +733,7 @@ pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Resul
     let k0 = 2.0 * std::f64::consts::PI * f_target / C0;
     let sigma = k0 * k0;
     let scale = sigma.abs().max(1e-30);
+    let mut nearest_raw: Option<(f64, f64)> = None;
 
     let hermitian = is_lossless_hermitian_pencil(asm);
     let real_mats = (hermitian && asm.a.is_real() && asm.b.is_real()).then(|| (asm.a.real_part(), asm.b.real_part()));
@@ -767,7 +788,7 @@ pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Resul
     let ask0 = nev.min(n_free - 1);
     let (mut modes, mut restarts, mut matvecs, mut converged) = match run_eigs(sigma, ask0) {
         Ok(pairs) => {
-            let ms = collect_valid_axisym_modes(&pairs, scale, free, n_tot);
+            let ms = collect_valid_axisym_modes(&pairs, scale, f_target, &mut nearest_raw, free, n_tot);
             (ms, pairs.restarts, pairs.matvecs, pairs.converged)
         }
         Err(e) if e == femcore::progress::CANCELLED => return Err(e),
@@ -786,7 +807,7 @@ pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Resul
                 Ok(pr) => {
                     restarts += pr.restarts;
                     matvecs += pr.matvecs;
-                    let cand = collect_valid_axisym_modes(&pr, scale, free, n_tot);
+                    let cand = collect_valid_axisym_modes(&pr, scale, f_target, &mut nearest_raw, free, n_tot);
                     merge_axisym_modes(&mut modes, cand);
                     if pr.converged || modes.len() >= nev {
                         converged = true;
@@ -815,7 +836,8 @@ pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Resul
                 Ok(pr) => {
                     restarts += pr.restarts;
                     matvecs += pr.matvecs;
-                    let cand = collect_valid_axisym_modes(&pr, sigma_step.max(scale), free, n_tot);
+                    let cand =
+                        collect_valid_axisym_modes(&pr, sigma_step.max(scale), f_target, &mut nearest_raw, free, n_tot);
                     merge_axisym_modes(&mut modes, cand);
                     if pr.converged || modes.len() >= nev {
                         converged = true;
@@ -839,8 +861,17 @@ pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Resul
         (a.0.re - f_target).abs().total_cmp(&(b.0.re - f_target).abs()).then_with(|| a.0.re.total_cmp(&b.0.re))
     });
     modes.truncate(nev);
-    if modes.is_empty() {
-        return Err("no mode converged near the target frequency".into());
+    let nearest_candidate_hz = nearest_raw.map(|x| x.1);
+    if modes.is_empty() && !allow_empty {
+        let hint = match nearest_candidate_hz {
+            Some(fc) => {
+                let df = fc - f_target;
+                let rel_pct = 100.0 * df.abs() / f_target.max(1e-30);
+                format!(" (nearest candidate at {fc:.6e} Hz, delta = {df:+.3e} Hz / {rel_pct:.2}%)")
+            }
+            None => String::new(),
+        };
+        return Err(format!("no mode converged near the target frequency{hint}"));
     }
     Ok(AxiModes {
         m,
@@ -852,7 +883,34 @@ pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Resul
         matvecs,
         order,
         converged,
+        nearest_candidate_hz,
     })
+}
+
+fn push_axisym_mode_warnings(
+    diag: &mut crate::diag::EmsDiag,
+    log: &mut Vec<String>,
+    modes: &AxiModes,
+    f_search: f64,
+    requested_n_modes: usize,
+) {
+    if modes.freqs_c.is_empty() {
+        let msg = match modes.nearest_candidate_hz {
+            Some(fc) => {
+                let df = fc - f_search;
+                format!(
+                    "no axisymmetric modes converged near f_search = {f_search:.6e} Hz (nearest candidate at {fc:.6e} Hz, delta = {df:+.3e} Hz)"
+                )
+            }
+            None => format!("no axisymmetric modes converged near f_search = {f_search:.6e} Hz"),
+        };
+        diag.push_warning("no_modes_found", nyx_physics::DiagnosticSeverity::Warning, &msg);
+        log.push(format!("warning: {msg}"));
+    } else if modes.freqs_c.len() < requested_n_modes {
+        let msg = format!("requested {requested_n_modes} axisymmetric mode(s), found {}", modes.freqs_c.len());
+        diag.push_warning("fewer_modes_found", nyx_physics::DiagnosticSeverity::Warning, &msg);
+        log.push(format!("warning: {msg}"));
+    }
 }
 
 /// Power `P = 2 Int Re(conj(E_z) H_r - conj(E_r) H_z) dA` of mode `j` along `+theta`.
@@ -1022,11 +1080,11 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
         problem.cell_temperatures.as_deref(),
         &problem.pmc,
     )?;
-    let modes = solve_axisym_pairs(&asm, f_search, n_modes)?;
+    let modes = solve_axisym_pairs_with_allow_empty(&asm, f_search, n_modes, problem.axisym_allow_empty)?;
     let mut solutions = vec![];
     let mut scalars = vec![];
     let mut mode_scalars = vec![];
-    let q_opt_modes = if problem.has_loss() {
+    let q_opt_modes = if problem.has_loss() && !modes.freqs_c.is_empty() {
         Some(crate::heat_source::compute_2d_axisym_heat_source_simplex(mesh, problem, &mat, &modes)?)
     } else {
         None
@@ -1047,7 +1105,7 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
             fields,
             cell_fields: cell_fields_of(&cells),
             value: Some(f.re),
-            eigenvalue: lossy.then_some([f.re, f.im]),
+            eigenvalue: Some([f.re, f.im]),
         });
         if lossy {
             nyx_physics::push_mode_scalar(
@@ -1091,6 +1149,7 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
         if is_lossless_hermitian_pencil(&asm) { "shift_invert_hermitian" } else { "shift_invert_complex" };
     let mut diag = crate::diag::EmsDiag::new(solver_kind);
     diag.record_mode_residuals(solver_kind, modes.residuals.clone(), modes.converged, Some(modes.restarts));
+    push_axisym_mode_warnings(&mut diag, &mut log, &modes, f_search, n_modes);
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {
         physics: "ems".into(),
@@ -1129,12 +1188,12 @@ pub fn solve_axisymmetric_mixed(
     }
     let m = azimuthal_order as f64;
     let (asm, ned, phi_map) = assemble_axisym_mixed(mixed, problem, m, f_search)?;
-    let modes = solve_axisym_pairs(&asm, f_search, n_modes)?;
+    let modes = solve_axisym_pairs_with_allow_empty(&asm, f_search, n_modes, problem.axisym_allow_empty)?;
 
     let mut solutions = Vec::with_capacity(modes.freqs_c.len());
     let mut scalars = Vec::new();
     let mut mode_scalars = Vec::new();
-    let q_opt_modes = if problem.has_loss() {
+    let q_opt_modes = if problem.has_loss() && !modes.freqs_c.is_empty() {
         Some(crate::heat_source::compute_2d_axisym_heat_source_mixed(mixed, &ned, &phi_map, problem, &modes)?)
     } else {
         None
@@ -1155,7 +1214,7 @@ pub fn solve_axisymmetric_mixed(
             fields,
             cell_fields: cell_fields_of(&cells),
             value: Some(f.re),
-            eigenvalue: lossy.then_some([f.re, f.im]),
+            eigenvalue: Some([f.re, f.im]),
         });
         if lossy {
             nyx_physics::push_mode_scalar(
@@ -1200,6 +1259,7 @@ pub fn solve_axisymmetric_mixed(
         if is_lossless_hermitian_pencil(&asm) { "shift_invert_hermitian" } else { "shift_invert_complex" };
     let mut diag = crate::diag::EmsDiag::new(solver_kind);
     diag.record_mode_residuals(solver_kind, modes.residuals.clone(), modes.converged, Some(modes.restarts));
+    push_axisym_mode_warnings(&mut diag, &mut log, &modes, f_search, n_modes);
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {
         physics: "ems".into(),

@@ -1,7 +1,7 @@
 {
   "meta": {
     "schema_version": "1.0",
-    "nyx_version": "0.3.1",
+    "nyx_version": "0.5.0",
     "si_units_only": true,
     "wafer_frame": {
       "x": "lateral",
@@ -193,9 +193,10 @@
         },
         {
           "id": "phot_cav3d",
-          "label": "3D photonic crystal cavity, Mie resonator, or Bloch k-point sweep",
-          "description": "Full 3D curl-curl eigensolver with optional sweep_axis='Z' conformal prisms and curved=True.",
+          "label": "2D photonic-crystal bands, 3D cavity, Mie resonator, or Bloch sweep",
+          "description": "2D scalar TE/TM Bloch bands (ems::bloch_bands with k_path and v_g) or full 3D curl-curl eigensolver (ems::cavity with sweep_axis='Z', curved=True, exclude_static=True).",
           "recipe_ids": [
+            "ems_bloch_bands",
             "ems_cavity"
           ]
         }
@@ -901,7 +902,7 @@
           "params": {
             "auto_scale": true
           },
-          "note": "Structured absorbing layer for leaky/radiative or lossy waveguide modes."
+          "note": "Use add_pml_conditions(physics='ems', auto_scale=True) to attach structured PMLs to <Region>.pml_* pieces (do not pass a literal bounding box to add_pml.window or 'pml*' to add_condition). For radiating structures keep oxide >= 2 um and PML >= 1 um with >= 6 layers."
         },
         {
           "physics": "ems",
@@ -930,6 +931,8 @@
       ],
       "analyses": [
         "polarization",
+        "thermo_optic",
+        "mode_volume",
         "overlap_beam"
       ],
       "verification": "Always inspect analyse('polarization') to confirm TE0/TM0 class and run convergence_check(physics='ems', dry_run=True) before convergence_check(tolerance=1e-4, match='nearest').",
@@ -1105,7 +1108,9 @@
         "hamiltonian",
         "network",
         "tls_participation",
-        "uq_cqed"
+        "uq_cqed",
+        "mode_volume",
+        "farfield"
       ],
       "verification": "Check equipartition_error (< 1e-8) in analyse('epr'), use craig_bampton in analyse('hamiltonian') for fluxonium/SQUID/strongly anharmonic circuits, and run convergence_check(physics='ems', match='nearest').",
       "references": [
@@ -1114,6 +1119,58 @@
         "ADR 105",
         "ADR 106",
         "docs/SQUADDS_BENCHMARK_REPORT.md"
+      ]
+    },
+    {
+      "id": "ems_bloch_bands",
+      "domain": "photonics",
+      "title": "2D Photonic-Crystal TE/TM Band Structure (ems::bloch_bands)",
+      "when_to_pick": "Computing omega(kx, kz) photonic-crystal band diagrams, Hellmann-Feynman group velocities v_g, and full bandgap maps on a 2D (x, z) unit cell for TM (E_y) or TE (H_y) polarization without 3D extrusion artifacts.",
+      "when_not_to_pick": "Do not pick for fixed-frequency 3D grating Bloch indices n_B (use ems::bloch) or finite 3D defect cavities (use ems::cavity).",
+      "alternatives": [
+        "ems_bloch",
+        "ems_cavity"
+      ],
+      "dim": [
+        2
+      ],
+      "physics": "ems",
+      "study": "bloch_bands",
+      "order": 2,
+      "study_params": {
+        "polarization": "tm",
+        "kx": 0.0,
+        "kz": 0.0,
+        "ky": 0.0,
+        "n_modes": 6,
+        "f_search": 0.0,
+        "k_path": "",
+        "symmetry": "none"
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "curved": true,
+          "h": "pitch / 16"
+        },
+        "notes": "Use add_lattice to construct arrays and curved=True for circular rods/holes. Pass k_path as JSON list of [kx, kz, label] points to sweep high-symmetry BZ paths and extract bandgap summaries in milliseconds."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "periodic",
+          "on_example": "name(cell.left)",
+          "params": {
+            "dest": "name(cell.right)",
+            "phase": "kx*a"
+          },
+          "note": "Floquet-periodic wall pairs; phase accepts parameter expressions over kx/kz or k_path overrides."
+        }
+      ],
+      "analyses": [],
+      "verification": "Cross-check Gamma/X/M frequencies under mesh refinement and verify curved=True convergence on circular dielectric rods.",
+      "references": [
+        "crates/nyx-ems/src/bloch_bands.rs"
       ]
     },
     {
@@ -1843,9 +1900,10 @@
             "Si"
           ],
           "pml_mode": "auto",
-          "sweep_axis": "Z (for planar OMC slabs)"
+          "sweep_axis": "Z (for planar OMC slabs)",
+          "solver": "auto | amg_lobpcg | mixed_fp32"
         },
-        "notes": "Always restrict sms to solid domains via set_mesh(physics='sms', active_domains=[...]) when sharing geometry with air/vacuum EM domains. For planar 3D OMC slabs with thin acute slots, use sweep_axis='Z' conformal prisms instead of non-swept mesh_geom_3d."
+        "notes": "Always restrict sms to solid domains via set_mesh(physics='sms', active_domains=[...]) when sharing geometry with air/vacuum EM domains. For planar 3D OMC slabs with thin acute slots, use sweep_axis='Z' conformal prisms instead of non-swept mesh_geom_3d. Direct 3D shift-invert consumes ~80 kB/DOF: use symmetry BCs ('even'/'odd') on mirror planes or switch solver to 'amg_lobpcg' / 'mixed_fp32', and set min_freq_hz to drop rigid-body modes or damping='off' to omit intrinsic [viscoelastic] loss."
       },
       "conditions": [
         {
@@ -2692,9 +2750,9 @@
         "sms::eigenfrequency",
         "ems::cavity"
       ],
-      "combination": "Relying on curved=True outside ems::cavity / dfs / sheet3d, OR using non-swept mesh_geom_3d on thin acute (< 80 nm) patterned wafer slots",
-      "symptom": "Other physics ignore CurvedTet and see straight cells; non-swept mesh_geom_3d rounds acute 30/120 deg concave notches (~15% frequency softening) and can fail pure-solid split-wall periodicity.",
-      "fix": "Use conformal prism extrusion via set_mesh(sweep=[...], sweep_axis='Z') for planar wafer-frame photonic/phononic/OMC slabs; reserve curved=True for ems::cavity, dfs, and sheet3d curved boundaries.",
+      "combination": "Relying on curved=True outside ems / dfs / sms / sheet3d, OR using non-swept mesh_geom_3d on thin acute (< 80 nm) patterned wafer slots",
+      "symptom": "Unsupported studies fall back to straight cells; non-swept mesh_geom_3d rounds acute 30/120 deg concave notches (~15% frequency softening) and can fail pure-solid split-wall periodicity.",
+      "fix": "Use conformal prism extrusion via set_mesh(sweep=[...], sweep_axis='Z') for planar wafer-frame photonic/phononic/OMC slabs; curved=True accelerates 2D curved arcs (ems, dfs, sms), 2D-to-3D swept ems::cavity, and 3D ems::cavity / dfs / sheet3d boundaries.",
       "evidence": "AGENTS.md; docs/OMC_BUG_FEATURE_REQUESTS.md (BUG-OMC-3, FR-OMC-1)"
     },
     {

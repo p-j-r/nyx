@@ -4,7 +4,7 @@ use crate::linalg::arnoldi_real::{EigOpts, EigPairs};
 use crate::linalg::csr::{CCsr, Csr, RCsr};
 use crate::linalg::dense::Dense;
 use crate::linalg::direct::{
-    Definiteness, ShiftedFactorization, ShiftedSolver, SolverError, SolverUnwind,
+    Definiteness, ShiftedFactorization, ShiftedSolver, SingularRecovery, SolverError, SolverUnwind,
 };
 use crate::linalg::eps::{krylov_schur, EpsError, EpsOptions, EpsReason, Kind, Which};
 use crate::linalg::faer_glue::{generalized_eig_c64, FaerScalar};
@@ -518,20 +518,25 @@ pub fn eigs_near_mixed<T: LowPrecision>(
     let (p0_opt, need_detune) = match factor_res {
         Ok(()) => {
             progress::check()?;
-            let (p0, ratio_outlier) = eigs_near_with_solver_diag(
+            match eigs_near_with_solver_diag(
                 a, b, a_fro, b_fro, sigma, nev, sym, opts, None, project, &fac,
-            )?;
-            let sigma_hit = p0.values.first().is_some_and(|&v0| {
-                (v0 - sigma.to_c64()).norm() <= 1e-7 * v0.norm().max(char_eig).max(1e-30)
-            });
-            let detune = !p0.converged
-                && p0.values.len() < nev
-                && (ratio_outlier || sigma_hit)
-                && can_detune;
-            if !detune {
-                return Ok(p0);
+            ) {
+                Ok((p0, ratio_outlier)) => {
+                    let sigma_hit = p0.values.first().is_some_and(|&v0| {
+                        (v0 - sigma.to_c64()).norm() <= 1e-7 * v0.norm().max(char_eig).max(1e-30)
+                    });
+                    let detune = !p0.converged
+                        && p0.values.len() < nev
+                        && (ratio_outlier || sigma_hit)
+                        && can_detune;
+                    if !detune {
+                        return Ok(p0);
+                    }
+                    (Some(p0), true)
+                }
+                Err(e) if can_detune && e.to_ascii_lowercase().contains("singular") => (None, true),
+                Err(e) => return Err(e),
             }
-            (Some(p0), true)
         }
         Err(SolverError::Cancelled) => return Err(progress::CANCELLED.into()),
         Err(SolverError::Singular) if can_detune => (None, true),
@@ -597,6 +602,7 @@ fn eigs_near_capped<T: FaerScalar>(
     let mut fac = ShiftedFactorization::new(a, Some(b), definiteness)
         .map_err(|e| format!("sparse factorisation failed: {e}"))?;
     fac.ordering = fill_ordering(n);
+    fac.recovery = SingularRecovery::PerturbShift;
     fac.accept_perturbed_shift = true;
     let a_fro = a.frobenius();
     let b_fro = b.frobenius();
@@ -612,7 +618,14 @@ fn eigs_near_capped<T: FaerScalar>(
     let p0_opt = match factor_res {
         Ok(()) => {
             let effective_sigma = fac.factor_sigma();
-            let had_perturbation = fac.diagnostics().has_shift_perturbation();
+            let diag = fac.diagnostics();
+            let shift_delta = diag.shift_perturbation_re.hypot(diag.shift_perturbation_im);
+            if shift_delta > 1e-3 * sigma.modulus().max(1.0) {
+                let _w = progress::stage(format!(
+                    "shift-and-invert perturbed search shift by {shift_delta:.3e} due to near-singular pencil"
+                ));
+            }
+            let had_perturbation = diag.has_shift_perturbation();
             progress::check()?;
             let (mut p0, ratio_outlier) = eigs_near_with_solver_diag(
                 a,
@@ -876,6 +889,11 @@ fn eigs_near_with_solver_diag<T: FaerScalar>(
         Ok(Err(EpsError::Solver(e))) => {
             return Err(format!(
                 "shifted linear solve failed during eigensolve: {e}"
+            ))
+        }
+        Ok(Err(EpsError::Operator(m))) => {
+            return Err(format!(
+                "shift-and-invert eigensolver failed ({m}); adjust f_search or try solver='ams_jd'"
             ))
         }
         Ok(Err(e)) => return Err(format!("the eigensolver failed: {e}")),
@@ -1311,6 +1329,27 @@ pub fn eigs_sym_indefinite(
     Ok(real_pairs(p))
 }
 
+/// Mixed-precision (`f32` LU + GMRES-IR) variant of [`eigs_sym_indefinite`].
+pub fn eigs_sym_indefinite_mixed(
+    a: &RCsr,
+    m: &RCsr,
+    sigma: f64,
+    nev: usize,
+    opts: &EigOpts,
+    project: Option<Projector<f64>>,
+) -> Result<EigPairs, String> {
+    let p = eigs_near_mixed(
+        a,
+        m,
+        sigma,
+        nev,
+        Symmetry::Hermitian,
+        &opts_of(opts.tol, opts.block),
+        project,
+    )?;
+    Ok(real_pairs(p))
+}
+
 /// Real eigenvalues and real vectors of a real non-symmetric pencil (2D waveguide modes), in real arithmetic
 /// (see `arnoldi_real` for why the complex Krylov-Schur is not used here).
 pub fn eigs_general(
@@ -1361,6 +1400,31 @@ pub fn eigs_complex_projected(
         (max_dim > 0).then_some(max_dim),
         project,
     )?;
+    Ok(CEigPairs {
+        values: p.values,
+        vectors: p.vectors,
+        residuals: p.residuals,
+        dim: p.dim,
+        restarts: p.restarts,
+        matvecs: p.matvecs,
+        converged: p.converged,
+    })
+}
+
+/// Mixed-precision (`c32` LU + GMRES-IR) variant of [`eigs_complex_projected`].
+pub fn eigs_complex_projected_mixed(
+    a: &CCsr,
+    b: &CCsr,
+    sigma: C64,
+    nev: usize,
+    tol: f64,
+    project: Option<Projector<C64>>,
+) -> Result<CEigPairs, String> {
+    let opts = EigenOptions {
+        par_solve_min_n: par_solve_min_n_complex(),
+        ..opts_of(tol, 0)
+    };
+    let p = eigs_near_mixed(a, b, sigma, nev, Symmetry::General, &opts, project)?;
     Ok(CEigPairs {
         values: p.values,
         vectors: p.vectors,
@@ -1525,23 +1589,6 @@ pub fn eigs_quadratic_complex(
     let _stage = progress::stage(format!(
         "quadratic shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"
     ));
-    let p_sigma = a0.add_scaled(a1, sigma).add_scaled(a2, sigma * sigma);
-    let p_prime = a1.add_scaled(a2, C64::new(2.0, 0.0) * sigma);
-    let mut fac = ShiftedFactorization::new(&p_sigma, None, Definiteness::General)
-        .map_err(|e| format!("sparse factorisation failed: {e}"))?;
-    fac.ordering = fill_ordering(n);
-    {
-        let _f = progress::stage(format!(
-            "factorising the complex quadratic shifted matrix ({n} unknowns); this cannot be interrupted"
-        ));
-        crate::par::on_factor_pool(|| fac.set_shift(C64::ZERO)).map_err(|e| {
-            format!(
-                "sparse factorisation failed (singular quadratic pencil at the search shift?): {e}"
-            )
-        })?;
-    }
-    progress::check()?;
-
     let tol_eff = tol_override().unwrap_or(tol);
     let tol_inner = (tol_eff * 0.05).max(1e-14).min(tol_eff);
     let mut block = nev.min(8);
@@ -1562,51 +1609,125 @@ pub fn eigs_quadratic_complex(
         nev,
         ..EpsOptions::general(nev)
     };
-    let op = Guarded {
-        inner: QepShiftInvert {
-            fac: &fac,
-            a2,
-            p_prime: &p_prime,
-            min_n: par_solve_min_n_complex(),
-            err_slot: Mutex::new(None),
-        },
-        project: None,
-        _t: std::marker::PhantomData,
-    };
-    let res = match catch_unwind(AssertUnwindSafe(|| {
-        krylov_schur(&op, None, warm_start.as_deref(), &eps)
-    })) {
-        Ok(Ok(r)) => r,
-        Ok(Err(EpsError::Cancelled)) | Ok(Err(EpsError::Solver(SolverError::Cancelled))) => {
-            return Err(progress::CANCELLED.into());
-        }
-        Ok(Err(EpsError::Solver(e))) => {
-            return Err(format!("quadratic shifted linear solve failed: {e}"))
-        }
-        Ok(Err(e)) => return Err(format!("the quadratic eigensolver failed: {e}")),
-        Err(payload) if payload.is::<CancelUnwind>() => return Err(progress::CANCELLED.into()),
-        Err(payload) => match payload.downcast::<SolverUnwind>() {
-            Ok(su) => match su.0 {
-                SolverError::Cancelled => return Err(progress::CANCELLED.into()),
-                other => return Err(format!("quadratic shifted linear solve failed: {other}")),
-            },
-            Err(payload) => {
-                if let Some(err) = op.inner.take_error() {
-                    if err == SolverError::Cancelled {
-                        return Err(progress::CANCELLED.into());
-                    }
-                    return Err(format!("quadratic shifted linear solve failed: {err}"));
+    let scale = sigma.norm().max(1.0);
+    let cand_sigmas = [
+        sigma,
+        sigma + C64::new(1e-6 * scale, 1e-7 * scale),
+        sigma + C64::new(-1e-6 * scale, 1e-7 * scale),
+        sigma + C64::new(1e-4 * scale, 1e-5 * scale),
+        sigma + C64::new(-1e-4 * scale, 1e-5 * scale),
+    ];
+    let mut solved: Option<(C64, crate::linalg::eps::EigenResult<C64>)> = None;
+    let mut last_singular_err = String::new();
+    for (attempt, &eff_sigma) in cand_sigmas.iter().enumerate() {
+        let p_sigma = a0
+            .add_scaled(a1, eff_sigma)
+            .add_scaled(a2, eff_sigma * eff_sigma);
+        let p_prime = a1.add_scaled(a2, C64::new(2.0, 0.0) * eff_sigma);
+        let mut fac = ShiftedFactorization::new(&p_sigma, None, Definiteness::General)
+            .map_err(|e| format!("sparse factorisation failed: {e}"))?;
+        fac.ordering = fill_ordering(n);
+        fac.recovery = SingularRecovery::Disabled;
+        {
+            let _f = progress::stage(format!(
+                "factorising the complex quadratic shifted matrix ({n} unknowns); this cannot be interrupted"
+            ));
+            match crate::par::on_factor_pool(|| fac.set_shift(C64::ZERO)) {
+                Ok(()) => {}
+                Err(SolverError::Cancelled) => return Err(progress::CANCELLED.into()),
+                Err(SolverError::Singular) => {
+                    last_singular_err = "singular quadratic pencil at the search shift".to_string();
+                    continue;
                 }
-                resume_unwind(payload)
+                Err(e) => {
+                    return Err(format!(
+                        "sparse factorisation failed (quadratic pencil): {e}"
+                    ))
+                }
             }
-        },
-    };
-    if let Some(err) = op.inner.take_error() {
-        if err == SolverError::Cancelled {
-            return Err(progress::CANCELLED.into());
         }
-        return Err(format!("quadratic shifted linear solve failed: {err}"));
+        progress::check()?;
+        if attempt > 0 {
+            let _p = progress::stage(format!(
+                "quadratic eigensolver retrying at perturbed shift ({eff_sigma:?})"
+            ));
+        }
+        let op = Guarded {
+            inner: QepShiftInvert {
+                fac: &fac,
+                a2,
+                p_prime: &p_prime,
+                min_n: par_solve_min_n_complex(),
+                err_slot: Mutex::new(None),
+            },
+            project: None,
+            _t: std::marker::PhantomData,
+        };
+        let res = match catch_unwind(AssertUnwindSafe(|| {
+            krylov_schur(&op, None, warm_start.as_deref(), &eps)
+        })) {
+            Ok(Ok(r)) => r,
+            Ok(Err(EpsError::Cancelled)) | Ok(Err(EpsError::Solver(SolverError::Cancelled))) => {
+                return Err(progress::CANCELLED.into());
+            }
+            Ok(Err(EpsError::Solver(SolverError::Singular))) => {
+                last_singular_err = "singular quadratic pencil during eigensolve".to_string();
+                continue;
+            }
+            Ok(Err(EpsError::Solver(e))) => {
+                return Err(format!("quadratic shifted linear solve failed: {e}"))
+            }
+            Ok(Err(EpsError::Operator(m)))
+                if matches!(op.inner.take_error(), Some(SolverError::Singular))
+                    || m.to_ascii_lowercase().contains("singular") =>
+            {
+                last_singular_err = m;
+                continue;
+            }
+            Ok(Err(EpsError::Operator(m))) => {
+                return Err(format!("the quadratic eigensolver operator failed: {m}"))
+            }
+            Ok(Err(e)) => return Err(format!("the quadratic eigensolver failed: {e}")),
+            Err(payload) if payload.is::<CancelUnwind>() => return Err(progress::CANCELLED.into()),
+            Err(payload) => match payload.downcast::<SolverUnwind>() {
+                Ok(su) => match su.0 {
+                    SolverError::Cancelled => return Err(progress::CANCELLED.into()),
+                    SolverError::Singular => {
+                        last_singular_err =
+                            "singular quadratic pencil during eigensolve".to_string();
+                        continue;
+                    }
+                    other => return Err(format!("quadratic shifted linear solve failed: {other}")),
+                },
+                Err(payload) => {
+                    if let Some(err) = op.inner.take_error() {
+                        if err == SolverError::Cancelled {
+                            return Err(progress::CANCELLED.into());
+                        }
+                        return Err(format!("quadratic shifted linear solve failed: {err}"));
+                    }
+                    resume_unwind(payload)
+                }
+            },
+        };
+        if let Some(err) = op.inner.take_error() {
+            if err == SolverError::Cancelled {
+                return Err(progress::CANCELLED.into());
+            }
+            if err == SolverError::Singular {
+                last_singular_err = "singular quadratic pencil during eigensolve".to_string();
+                continue;
+            }
+            return Err(format!("quadratic shifted linear solve failed: {err}"));
+        }
+        solved = Some((eff_sigma, res));
+        break;
     }
+    let (eff_sigma, res) = solved.ok_or_else(|| {
+        format!(
+            "the quadratic eigensolver could not factorize a non-singular shift near search frequency ({last_singular_err}); try adjusting f_search"
+        )
+    })?;
 
     let (mut r0, mut r1, mut r2) = (vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n]);
     let mut pairs: Vec<(C64, Vec<C64>, f64)> = Vec::with_capacity(res.values.len());
@@ -1614,7 +1735,7 @@ pub fn eigs_quadratic_complex(
         if theta.norm() < 1e-15 {
             continue;
         }
-        let lam = sigma + C64::ONE / theta;
+        let lam = eff_sigma + C64::ONE / theta;
         let col = res.vectors.col(i);
         let u_raw = &col[..n];
         let unorm = norm2(u_raw);
@@ -1749,48 +1870,43 @@ impl<T: FaerScalar> ParShiftInvert<'_, T> {
             .take()
     }
 
-    fn solve_block(&self, y: &mut [T], nrhs: usize) {
+    fn solve_block(&self, y: &mut [T], nrhs: usize) -> Result<(), String> {
         let n = self.fac.dim();
         if self.min_n == 0 || nrhs <= 1 || n < self.min_n {
-            if let Err(err) = self.fac.solve_block_in_place(&mut y[..n * nrhs], nrhs) {
-                *self.err_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
-                resume_unwind(Box::new(SolverUnwind(err)));
-            }
-            return;
+            return self
+                .fac
+                .solve_block_in_place(&mut y[..n * nrhs], nrhs)
+                .map_err(|err| {
+                    let cancelled = err == SolverError::Cancelled;
+                    *self.err_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+                    if cancelled {
+                        progress::CANCELLED.into()
+                    } else {
+                        format!("ParShiftInvert solve failed: {err}")
+                    }
+                });
         }
         // Always solve 1 column per call when column-parallel mode is enabled so `NYX_THREADS=1`
         // and `NYX_THREADS=N` execute the exact same triangular-solve kernel (`ADR 11`).
-        crate::par::for_chunks_mut(
+        crate::par::try_for_chunks_mut(
             &mut y[..n * nrhs],
             n,
             crate::par::threads() > 1,
             |_, chunk| {
-                if self
-                    .err_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some()
-                {
-                    chunk.fill(T::ZERO);
-                    return;
-                }
-                if let Err(err) = self.fac.solve_block_in_place(chunk, 1) {
+                self.fac.solve_block_in_place(chunk, 1).map_err(|err| {
+                    let cancelled = err == SolverError::Cancelled;
                     self.err_slot
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert(err);
-                    chunk.fill(T::ZERO);
-                }
+                        .get_or_insert(err.clone());
+                    if cancelled {
+                        progress::CANCELLED.into()
+                    } else {
+                        format!("ParShiftInvert solve failed: {err}")
+                    }
+                })
             },
-        );
-        if let Some(err) = self
-            .err_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            resume_unwind(Box::new(SolverUnwind(err)));
-        }
+        )
     }
 }
 
@@ -1802,17 +1918,33 @@ impl<T: FaerScalar> LinearOperator<T> for ParShiftInvert<'_, T> {
         self.apply_block(x, y, 1)
     }
     fn apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) {
+        if let Err(e) = self.try_apply_block(x, y, nrhs) {
+            panic!("{e}");
+        }
+    }
+    fn apply_block_with_bx(&self, x: &[T], bx: &[T], y: &mut [T], nrhs: usize) {
+        if let Err(e) = self.try_apply_block_with_bx(x, bx, y, nrhs) {
+            panic!("{e}");
+        }
+    }
+    fn try_apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) -> Result<(), String> {
         let n = self.fac.dim();
         for c in 0..nrhs {
             self.b
                 .spmv(&x[c * n..(c + 1) * n], &mut y[c * n..(c + 1) * n]);
         }
-        self.solve_block(y, nrhs);
+        self.solve_block(y, nrhs)
     }
-    fn apply_block_with_bx(&self, _x: &[T], bx: &[T], y: &mut [T], nrhs: usize) {
+    fn try_apply_block_with_bx(
+        &self,
+        _x: &[T],
+        bx: &[T],
+        y: &mut [T],
+        nrhs: usize,
+    ) -> Result<(), String> {
         let n = self.fac.dim();
         y[..n * nrhs].copy_from_slice(&bx[..n * nrhs]);
-        self.solve_block(y, nrhs);
+        self.solve_block(y, nrhs)
     }
 }
 
@@ -1834,48 +1966,43 @@ impl QepShiftInvert<'_> {
             .take()
     }
 
-    fn solve_block(&self, rhs: &mut [C64], nrhs: usize) {
+    fn solve_block(&self, rhs: &mut [C64], nrhs: usize) -> Result<(), String> {
         let n = self.fac.dim();
         if self.min_n == 0 || nrhs <= 1 || n < self.min_n {
-            if let Err(err) = self.fac.solve_block_in_place(&mut rhs[..n * nrhs], nrhs) {
-                *self.err_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
-                resume_unwind(Box::new(SolverUnwind(err)));
-            }
-            return;
+            return self
+                .fac
+                .solve_block_in_place(&mut rhs[..n * nrhs], nrhs)
+                .map_err(|err| {
+                    let cancelled = err == SolverError::Cancelled;
+                    *self.err_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+                    if cancelled {
+                        progress::CANCELLED.into()
+                    } else {
+                        format!("QepShiftInvert solve failed: {err}")
+                    }
+                });
         }
         // Always solve 1 column per call when column-parallel mode is enabled so `NYX_THREADS=1`
         // and `NYX_THREADS=N` execute the exact same triangular-solve kernel (`ADR 11`).
-        crate::par::for_chunks_mut(
+        crate::par::try_for_chunks_mut(
             &mut rhs[..n * nrhs],
             n,
             crate::par::threads() > 1,
             |_, chunk| {
-                if self
-                    .err_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some()
-                {
-                    chunk.fill(C64::ZERO);
-                    return;
-                }
-                if let Err(err) = self.fac.solve_block_in_place(chunk, 1) {
+                self.fac.solve_block_in_place(chunk, 1).map_err(|err| {
+                    let cancelled = err == SolverError::Cancelled;
                     self.err_slot
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert(err);
-                    chunk.fill(C64::ZERO);
-                }
+                        .get_or_insert(err.clone());
+                    if cancelled {
+                        progress::CANCELLED.into()
+                    } else {
+                        format!("QepShiftInvert solve failed: {err}")
+                    }
+                })
             },
-        );
-        if let Some(err) = self
-            .err_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            resume_unwind(Box::new(SolverUnwind(err)));
-        }
+        )
     }
 }
 
@@ -1887,6 +2014,11 @@ impl LinearOperator<C64> for QepShiftInvert<'_> {
         self.apply_block(x, y, 1)
     }
     fn apply_block(&self, x: &[C64], y: &mut [C64], nrhs: usize) {
+        if let Err(e) = self.try_apply_block(x, y, nrhs) {
+            panic!("{e}");
+        }
+    }
+    fn try_apply_block(&self, x: &[C64], y: &mut [C64], nrhs: usize) -> Result<(), String> {
         let n = self.fac.dim();
         let n2 = 2 * n;
         let mut rhs = vec![C64::ZERO; n * nrhs];
@@ -1902,9 +2034,10 @@ impl LinearOperator<C64> for QepShiftInvert<'_> {
                 rc[i] = -(rc[i] + tmp[i]);
             }
         }
-        self.solve_block(&mut rhs, nrhs);
+        self.solve_block(&mut rhs, nrhs)?;
         for c in 0..nrhs {
             y[c * n2 + n..(c + 1) * n2].copy_from_slice(&rhs[c * n..(c + 1) * n]);
         }
+        Ok(())
     }
 }

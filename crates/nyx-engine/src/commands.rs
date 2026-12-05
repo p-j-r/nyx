@@ -59,7 +59,7 @@ fn expr_schema(doc: &str) -> Value {
 fn object(doc: &str) -> Value {
     json!({ "type": "object", "description": doc })
 }
-fn sensitivity_objective_schema() -> Value {
+fn leaf_sensitivity_objective_schema() -> Value {
     json!({
         "type": "object",
         "description": "scalar objective differentiated by discrete adjoint or modal sensitivity (`eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, or `field_power`)",
@@ -99,6 +99,52 @@ fn sensitivity_objective_schema() -> Value {
         },
         "required": ["kind"],
         "additionalProperties": false
+    })
+}
+
+fn sensitivity_objective_schema() -> Value {
+    json!({
+        "oneOf": [
+            leaf_sensitivity_objective_schema(),
+            {
+                "type": "object",
+                "description": "weighted linear combination sum_k w_k J_k of scalar or composite objectives",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["weighted_sum"] },
+                    "terms": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "weight": number("scalar weight w_k (default 1.0)"),
+                                "objective": { "type": "object", "description": "sub-objective (scalar or composite)" }
+                            },
+                            "required": ["objective"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["kind", "terms"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "description": "smooth log-sum-exp lower envelope m - (1/alpha) ln sum_k exp(-alpha (J_k - m)) for minimax / multi-frequency / dual-polarization design",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["smooth_min"] },
+                    "alpha": number("sharpness parameter alpha > 0 (default 20.0)"),
+                    "terms": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "object", "description": "sub-objective (scalar or composite)" }
+                    }
+                },
+                "required": ["kind", "terms"],
+                "additionalProperties": false
+            }
+        ],
+        "description": "scalar or composite objective (`weighted_sum`, `smooth_min`) differentiated by discrete adjoint or modal sensitivity"
     })
 }
 
@@ -186,7 +232,7 @@ fn post_analyses_schema() -> Value {
             "type": "object",
             "description": "one read-only post-solve analysis or field-reduction request",
             "properties": {
-                "analysis": text("shorthand analysis id to run via `analyse` (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, optomechanics)"),
+                "analysis": text("shorthand analysis id to run via `analyse` (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics)"),
                 "physics": text("three-letter physics code for shorthand `analysis`; defaults to the solved physics that supports the analysis"),
                 "params": object("optional parameters object for shorthand `analysis`"),
                 "cmd": text("explicit read-only post-solve command name (analyse, eme_sweep, integrate, confinement, extremum, probe, line_cut, overlap, result_info, result_field, list_analyses, field, field_op)"),
@@ -401,10 +447,12 @@ impl Engine {
                 schema(vec![("physics", phys()), ("study", text("study kind (see describe_physics)")), ("study_params", object("study parameters")), ("order", int("element order, default 1"))], &["physics"])),
             cmd("set_study", "Set the study of a physics", "", Edit,
                 schema(vec![("physics", phys()), ("kind", text("study kind")), ("params", object("study parameters")), ("order", int("element order"))], &["physics", "kind"])),
-            cmd("set_material", "Assign a material to a region", "A material by name (library or project: list_materials), a named material placed at an angle (`{\"material\": \"sapphire\", \"euler_deg\": [0, 57.6, 0]}`, Bunge angles in degrees), or inline scalar/tensor properties by descriptor name (`{\"E\": 1.7e11, \"nu\": 0.28}`, diagonal `{\"eps_r\": [9.4, 9.4, 11.6]}`, symmetric 6-vector `{\"eps_r\": [xx, yy, zz, xy, xz, yz]}`, or symmetric 3x3 matrix `{\"eps_r\": [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]}`).", Edit,
+            cmd("set_material", "Assign a material to a region", "A material by name (library or project: list_materials), a named material placed at an angle (`{\"material\": \"sapphire\", \"euler_deg\": [0, 57.6, 0]}`, Bunge Z-X-Z angles in degrees), or inline scalar/tensor properties by descriptor name (`{\"E\": 1.7e11, \"nu\": 0.28}`, diagonal `{\"eps_r\": [9.4, 9.4, 11.6]}`, symmetric 6-vector `{\"eps_r\": [xx, yy, zz, xy, xz, yz]}`, or symmetric 3x3 matrix `{\"eps_r\": [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]}`). In 2D waveguide cross-sections the wafer field frame is lateral `x`, normal `z`, propagation `+y` (left-handed): e.g. a [110] SOI wire on a (001) wafer uses `euler_deg: [45, 0, 0]`. Optical `[optical] dn_dT` is applied as a linear shift `dn_dT * (T - T_ref)`; photoelastic perturbations obey `Delta eps_r = -eps_r * (p : S) * eps_r`. Library materials with `[viscoelastic]` (e.g. `silicon`) yield finite intrinsic mechanical Q under `sms::eigenfrequency` unless `damping: \"off\"` is set, and `[residual_stress]` (e.g. `silicon_nitride`) activates with `prestress: true`.", Edit,
                 schema(vec![("physics", phys()), ("region", text("region name")), ("material", json!({ "oneOf": [{ "type": "string" }, { "type": "object" }], "description": "material name, { material, euler_deg }, or inline scalar/tensor property map (scalar, [xx, yy, zz], [xx, yy, zz, xy, xz, yz], or symmetric 3x3 matrix)" }))], &["physics", "region", "material"])),
             cmd("add_condition", "Add a boundary or domain condition", "`on` is a selector over the geometry (`outer & plane(x = 0)`), a boundary name or a region name.", Edit,
                 schema(vec![("physics", phys()), ("on", text("selector, boundary or region")), ("kind", text("condition kind (see describe_physics)")), ("params", object("condition parameters"))], &["physics", "on", "kind"])),
+            cmd("set_condition", "Add or update a boundary or domain condition", "Updates an existing condition (by `index`, or matching `kind` and `on`) or appends a new one when no matching condition exists.", Edit,
+                schema(vec![("physics", phys()), ("on", text("selector, boundary or region")), ("kind", text("condition kind (see describe_physics)")), ("params", object("condition parameters")), ("index", int("optional 0-based condition index to replace directly"))], &["physics", "on", "kind"])),
             cmd("remove_condition", "Remove a condition", "By its position (from 0) in the physics' list, as project_info shows.", Edit, schema(vec![("physics", phys()), ("index", int("position from 0"))], &["physics", "index"])),
             cmd("set_physics_params", "Set the options of a physics", "", Edit, schema(vec![("physics", phys()), ("params", object("physics options"))], &["physics", "params"])),
             cmd("remove_physics", "Remove a physics from the project", "", Edit, schema(vec![("physics", phys())], &["physics"])),
@@ -442,6 +490,25 @@ impl Engine {
                     ("layer_bbox", boolean("when true (default), return bbox over imported layers only; when false, return full top-cell bbox")),
                     ("lateral_pad", number("non-negative lateral buffer margin in metres added around the returned bbox, default 0")),
                 ], &["path", "layers"])),
+            cmd("add_lattice", "Add a 2D or 3D photonic-crystal lattice", "Expands into `Circle`/`Rect` (2D) or `Cylinder`/`Box` (3D when `height` is given) primitives and an optional `Union` feature without adding new `geom::Op` variants. Supports `hexagonal`, `square`, and `rectangular` grids with optional `omit` defects and per-site `shift` offsets.", Edit,
+                schema(vec![
+                    ("name", text("base feature name (and union name when union is true), default \"lattice\"")),
+                    ("kind", json!({ "type": "string", "enum": ["hexagonal", "square", "rectangular"], "description": "lattice type, default \"hexagonal\"" })),
+                    ("pitch", number("lattice constant a in metres (required for square/hexagonal; optional default for rectangular)")),
+                    ("pitch_x", number("x lattice constant in metres for rectangular lattices")),
+                    ("pitch_y", number("y (3D) or z (2D) lattice constant in metres for rectangular lattices")),
+                    ("nx", int("number of sites along the first lattice vector (>= 1)")),
+                    ("ny", int("number of sites along the second lattice vector (>= 1)")),
+                    ("origin", json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "origin [x0, y0] (3D) or [x0, z0] (2D) in metres, default [0, 0]" })),
+                    ("shape", json!({ "type": "string", "enum": ["circle", "rect"], "description": "site geometry: \"circle\" (default) or \"rect\"" })),
+                    ("radius", number("radius in metres when shape is \"circle\"")),
+                    ("size", json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "extent [wx, wy_or_wz] in metres when shape is \"rect\"" })),
+                    ("omit", json!({ "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }, "description": "optional [i, j] integer lattice indices to omit (e.g. L3 or W1 defects)" })),
+                    ("shift", json!({ "type": "array", "items": { "type": "object", "properties": { "ij": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }, "dx": { "type": "number" }, "dy": { "type": "number" } }, "required": ["ij"] }, "description": "optional per-site positional offsets { ij: [i, j], dx, dy } in metres" })),
+                    ("height", number("3D projects: extrusion height along +z in metres")),
+                    ("z0", number("3D projects: base z elevation in metres, default 0")),
+                    ("union", boolean("combine generated sites into one Union feature named `name`, default true")),
+                ], &["nx", "ny"])),
             cmd("add_chip_stack", "Add a 3D chip dielectric stack", "Constructs a 3D chip dielectric stack (`VacBot`, `Si`, `VacTop` boxes and `Overlay`) over a 2D `[xmin, ymin, xmax, ymax]` bounding box (explicitly given or inferred from existing 2D/sheet features in the project), expanded laterally by `lateral_pad >= 0`.", Edit,
                 schema(vec![
                     ("bbox", json!({ "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "optional unpadded 2D bounding box [xmin, ymin, xmax, ymax] in metres; omit to infer from existing 2D/sheet features" })),
@@ -463,8 +530,8 @@ impl Engine {
                     ("vac_top_region", text("region name of the top vacuum in Overlay, default \"VacTop\"")),
                     ("overlay", boolean("create or update the project's Overlay feature with the stack regions, default true")),
                 ], &[])),
-            cmd("set_mesh", "Set the mesh settings", "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.", Edit,
-                schema(vec![("h", number("global element size in metres")), ("adapt_scale", json!({ "type": ["number", "null"], "description": "adaptive meshing: the factor on the sizes the model asks for (smaller is finer); null is the simple mesher" })), ("adapt_grade", json!({ "type": ["number", "null"], "description": "adaptive / AMR metric gradation slope (> 0); null uses 0.4" })), ("adapt_max_cells", json!({ "type": ["integer", "null"], "minimum": 1, "description": "adaptive / AMR maximum cell count (>= 1); null uses 2000000" })), ("physics_sizing", boolean("size the elements from the waves of the physics (points per wavelength)")), ("points_per_wavelength", json!({ "type": ["number", "null"], "description": "points per shortest wavelength when physics_sizing is on; null: 12 for order 1, 6 for order 2" })), ("pml_mode", json!({ "type": ["string", "null"], "enum": ["auto", "structured", "inline", null], "description": "how absorbing layers are meshed: \"auto\" (default, structured native Quad/Prism/Hex layers when PML regions exist), \"structured\", or \"inline\" (legacy unstructured simplices)" })), ("structured_pml", json!({ "type": ["boolean", "null"], "description": "legacy boolean alias for pml_mode (true -> \"structured\", false -> \"inline\")" })), ("max_dev", json!({ "type": ["number", "null"], "description": "largest chord deviation from a curved edge or face, metres; null: h / 50 for the adaptive mesher and no limit for the simple 3D mesher" })), ("curved", boolean("3D: curved (quadratic) isoparametric geometry for cells on curved surfaces and fitted sheet arc rims (ems, dfs, and sheet3d), default false")),
+            cmd("set_mesh", "Set the mesh settings", "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.", Edit,
+                schema(vec![("h", number("global element size in metres")), ("adapt_scale", json!({ "type": ["number", "null"], "description": "adaptive meshing: the factor on the sizes the model asks for (smaller is finer); null is the simple mesher" })), ("adapt_grade", json!({ "type": ["number", "null"], "description": "adaptive / AMR metric gradation slope (> 0); null uses 0.4" })), ("adapt_max_cells", json!({ "type": ["integer", "null"], "minimum": 1, "description": "adaptive / AMR maximum cell count (>= 1); null uses 2000000" })), ("physics_sizing", boolean("size the elements from the waves of the physics (points per wavelength)")), ("points_per_wavelength", json!({ "type": ["number", "null"], "description": "points per shortest wavelength when physics_sizing is on; null: 12 for order 1, 6 for order 2" })), ("pml_mode", json!({ "type": ["string", "null"], "enum": ["auto", "structured", "inline", null], "description": "how absorbing layers are meshed: \"auto\" (default, structured native Quad/Prism/Hex layers when PML regions exist), \"structured\", or \"inline\" (legacy unstructured simplices)" })), ("structured_pml", json!({ "type": ["boolean", "null"], "description": "legacy boolean alias for pml_mode (true -> \"structured\", false -> \"inline\")" })), ("max_dev", json!({ "type": ["number", "null"], "description": "largest chord deviation from a curved edge or face, metres; null: h / 50 for the adaptive mesher and no limit for the simple 3D mesher" })), ("curved", boolean("curved (quadratic) isoparametric geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false")),
                     ("gap_cells", json!({ "type": ["number", "null"], "description": "3D sheet stack: target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets (positive number, e.g. 2.5); null disables automatic gap clamping" })),
                     ("z_coarsen", boolean("3D sheet stack: progressively coarsen the 2D sheet triangulation away from the conductor plane along z via conforming pure-tetrahedral transition slabs, default false")),
                     ("max_cells", json!({ "type": ["integer", "null"], "minimum": 1, "description": "maximum number of mesh cells allowed before aborting meshing (overrides the default 2,000,000 cap on adaptive meshing and enforces pre-allocation guard on 3D sheet stacks); null restores default" })),
@@ -543,13 +610,14 @@ impl Engine {
             cmd("sweep_table", "The table of a sweep", "Applies the points that have finished and returns one row per point: its label and edits, its state (`queued`, `running`, `done`, `skipped_invalid_geometry`, `cancelled`, `failed`), the numbers of each physics solved (eigenvalues, values, numeric scalars), the unknowns and cells, the seconds and the run it was recorded as, plus `skipped_invalid_geometry` counts and optional HDF5 `checkpoint_path` when running QMC/checkpointed sweeps. With `wait_s` it waits up to that many seconds for the points to finish (`complete` says whether they all have). Without `sweep` it lists the sweeps of this session.", Read,
                 schema(vec![("sweep", int("the sweep's number")), ("wait_s", number("longest wait in seconds, default 0"))], &[])),
             cmd("sweep_cancel", "Cancel the points of a sweep that have not finished", "Queued points never run; a running one stops at its next check.", Expensive, schema(vec![("sweep", int("the sweep's number"))], &["sweep"])),
-            cmd("sensitivity_run", "Compute discrete adjoint sensitivities", "Evaluates the scalar objective `J(p)` and its exact discrete adjoint, modal, or analytical Redheffer EME sensitivity gradient `dJ/dp` across named CAD parameters (`param_var`, via harmonic mesh-velocity extension), scalar material properties (`material_scalar`), EME segment lengths (`eme_segment_length`, via `dP_c/dL_c = -j beta_c P_c`), and Helmholtz-filtered SIMP/RAMP/optical cellwise densities (`topology_density`) without finite-difference solve loops (ADR 140, ADR 142).", Expensive,
+            cmd("sensitivity_run", "Compute discrete adjoint sensitivities", "Evaluates the scalar or composite (`weighted_sum`, `smooth_min`) objective `J(p)` and its exact discrete adjoint, modal, or analytical Redheffer EME sensitivity gradient `dJ/dp` across named CAD parameters (`param_var`, via harmonic mesh-velocity extension), scalar material properties (`material_scalar`), EME segment lengths (`eme_segment_length`, via `dP_c/dL_c = -j beta_c P_c`), and Helmholtz-filtered SIMP/RAMP/optical cellwise densities (`topology_density`) without finite-difference solve loops (ADR 140, ADR 142). Pass `fd_check` (`true` or `{ step, params? }`) to spot-check central finite differences against the adjoint gradient.", Expensive,
                 schema(vec![
                     ("physics", phys()),
                     ("objective", sensitivity_objective_schema()),
                     ("params", design_params_schema()),
                     ("shape_step_rel", number("optional relative CAD step size for harmonic boundary velocity extraction, default 1e-6")),
                     ("include_densities", boolean("include projected physical densities in the reply when topology parameters are present, default true")),
+                    ("fd_check", json!({ "oneOf": [{ "type": "boolean" }, { "type": "object", "properties": { "step": number("finite-difference perturbation step h > 0"), "params": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "optional 0-based flat parameter indices to finite-difference" } }, "additionalProperties": false }], "description": "optional central finite-difference spot-check against the adjoint gradient" })),
                 ], &["objective", "params"])),
             cmd("optimize_run", "Run gradient-based shape, material, or topology optimization", "Optimizes CAD geometry parameters, scalar material properties, EME propagation segment lengths (`eme_segment_length`), or unstructured Helmholtz-filtered cellwise topology densities using `lbfgs`, `ncg` (Polak-Ribiere+), or constrained `mma` (method of moving asymptotes) driven by exact discrete adjoint / analytical Redheffer gradients, optional Heaviside `beta` continuation stages, and modal eigenvector tracking (ADR 140, ADR 142). Stores the final solved result (attaching `topology_density` when present) and optionally writes a JSON checkpoint to `checkpoint_path`.", Expensive,
                 schema(vec![
@@ -572,7 +640,7 @@ impl Engine {
                     ("checkpoint_path", text("optional JSON file path for writing optimization history and final design checkpoint")),
                 ], &["objective", "params"])),
             cmd("poll_jobs", "Apply finished jobs", "Applies every job that has finished since the last call and returns what each came to.", Read, schema(vec![], &[])),
-            cmd("result_info", "Describe the results", "For each physics solved: the study, size, time, solutions with their values, fields (node-averaged, real) and `cell_fields` (the per-cell fields the reductions read: name, unit, complex or not), scalars, unconditional solver `diagnostics` and numerical `error_budget`, `stale` (whether what this result was made from has changed since: its own problem, the materials, the mesh or a physics it takes fields from) and `age_s` (seconds since it was stored), and `validated`: `{state, tier, reason, check?}` where `state` is `exploratory` (no mesh-convergence check with a tolerance has passed on this problem), `checked` (one did or flux bounds certified it) or `check_not_affordable` (not checked, and a check is expected not to fit this machine). A stale result is never checked; every answer that carries `stale` carries `validated`.", Read, schema(vec![("physics", phys())], &[])),
+            cmd("result_info", "Describe the results", "For each physics solved: the study, size, time, `time_convention: \"exp(+j*omega*t)\"` (`Im f > 0` indicates temporal decay), `degeneracy_groups` (`indices`, `center`, `spread_rel`, `multiplicity`), `warnings` (including degenerate-multiplet truncation alerts), structured `ports` (`names`, `freqs_hz`, `s_matrix` as `[re, im]` pairs, `s21_db`), solutions with unified `value`, `eigenvalue: [re, im]`, `Q` (`|Re| / (2 |Im|)`, or `null` when lossless), `n_g`, `multiplicity`, nodal `fields` (node-averaged, real) and `cell_fields` (per-cell complex/real fields the reductions read), scalars, unconditional solver `diagnostics` and numerical `error_budget`, `stale` (whether what this result was made from has changed since: its own problem, the materials, the mesh or a physics it takes fields from) and `age_s` (seconds since it was stored), and `validated`: `{state, tier, reason, check?}` where `state` is `exploratory` (no mesh-convergence check with a tolerance has passed on this problem), `checked` (one did or flux bounds certified it) or `check_not_affordable` (not checked, and a check is expected not to fit this machine). A stale result is never checked; every answer that carries `stale` carries `validated`.", Read, schema(vec![("physics", phys())], &[])),
             cmd("result_field", "Read a field", "The values of one field of one solution (sampled evenly when there are more than `max_values`), with `stale` and `age_s` of the result it was read from.", Read,
                 schema(vec![("physics", phys()), ("solution", int("solution number from 0, default 0")), ("field", text("field name")), ("max_values", int("default 2000"))], &["physics", "field"])),
             cmd("get_guide", "Read a nyx guide", "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), phononics-mems (solid mechanics, prestressed modal, MEMS, piezoelectric, thermal coupling), troubleshooting (errors).", Read,
@@ -732,7 +800,7 @@ impl Engine {
             ),
             cmd("results_file_info", "Describe an HDF5 results file", "The project title, the mesh size and for each physics the study, size, time, number of solutions, scalars, solver diagnostics and numerical error budget of a results file.", Read, schema(vec![("path", text("file path"))], &["path"])),
             cmd("open_results", "Open an HDF5 results file", "Makes the project of a results file the project, builds its mesh again (meshing is deterministic) and checks it is the stored mesh, then takes the stored results as the latest results, so every analysis, plot and export works on them as after a solve. Replaces the present project. Needs a build with HDF5 support. With `wait` false it starts a job (reading and meshing happen on it; the project is replaced when job_wait or poll_jobs applies it).", Edit, schema(vec![("path", text("file path, .h5")), ("wait", boolean("wait for it, default true"))], &["path"])),
-            cmd("list_analyses", "List the analyses", "The analyses of results (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, optomechanics), which solved physics each applies to and, per physics, whether its result is `stale`.", Read, schema(vec![], &[])),
+            cmd("list_analyses", "List the analyses", "The analyses of results (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics), which solved physics each applies to and, per physics, whether its result is `stale`.", Read, schema(vec![], &[])),
             cmd("eme_sweep", "Run an analytical EME sweep", "Evaluates an analytical post-solve Eigenmode Expansion sweep (`length`, `periodicity`, or `modes`) on the cached `EmeData` of a solved `eme` study without re-solving 2D cross-section eigenmodes. `length` sweeps the propagation length of segment `segment`, `periodicity` sweeps `PeriodicSubgrid` `subgrid` repetitions in O(log N) Redheffer star products, and `modes` sweeps modal truncation counts across cached interface overlaps. The reply carries `stale`, `age_s`, and `validated` of the result it was run on.", Read,
                 schema(vec![
                     ("physics", phys()),
@@ -745,8 +813,8 @@ impl Engine {
                 ], &["mode"])),
             cmd("stash_result", "Stash a solved result under a name", "Saves an in-memory snapshot of the latest solved result (and its problem spec) for `physics` under `name` so subsequent solves can overwrite `physics` (for example with another azimuthal order, wavevector, or backward effective-index target) and `analyse(\"optomechanics\", ...)` can pair them via `optical_slot`, `stokes_slot`, or `mechanical_slot`.", Edit,
                 schema(vec![("physics", phys()), ("name", text("slot name (1..64 ASCII alphanumeric, '_', or '-')"))], &["physics", "name"])),
-            cmd("analyse", "Analyse a result", "Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, or optomechanics. For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: \"drop\" | \"floating_schur\"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres), and passing `electrostatic_physics` (e.g. `\"dfs\"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), Wigner–Smith time-delay matrices (`wigner_smith`), Bode–Fano broadband matching bounds (`bode_fano`), and Touchstone v1.1 (`.sNp`) text from either `CircuitRom` or `DrivenPortData`. For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `optomechanics`, evaluates photoelastic (`g_pe_hz`), moving-boundary (`g_mb_hz`), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg`, `x_zpf_m`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting forward and backward (`scattering: \"backward\"`) Brillouin scattering in 2D waveguides and 2D axisymmetric whispering-gallery disks/rings with $2\\pi r$ weighting and azimuthal phase-matching ($m_p - m_s = M$) (ADR 141, ADR 148). The reply carries `stale`, `age_s`, and `validated` of the result it was run on.", Read,
-                schema(vec![("analysis", text("analysis id (list_analyses)")), ("physics", phys()), ("params", object("optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, terminations_ohm, active_ports, s21_ports, resonator_branch, touchstone_format, wigner_smith, bode_fano; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode, stokes_mode, mechanical_mode, scattering, axisymmetric, wavevector, check_phase_matching, q_mech, core_domains, interface_boundaries, acoustic_q; far_field/beam_overlap/epr options)"))], &["analysis", "physics"])),
+            cmd("analyse", "Analyse a result", "Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, or optomechanics. For `polarization`, degenerate eigenmodes on symmetric structures span an invariant subspace whose individual linear `psi_deg` angles (e.g. +-45 deg) reflect the solver's arbitrary basis choice (inspect `groups` for basis-independent metrics); for `axisymmetric_modes`, each row also carries `axisymmetric_class` (`pol`, `m`, `n_r`, `n_z`, `l_est`, `radial_e_fraction`, `azimuthal_fraction`). For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: \"drop\" | \"floating_schur\"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres), and passing `electrostatic_physics` (e.g. `\"dfs\"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), Wigner–Smith time-delay matrices (`wigner_smith`), Bode–Fano broadband matching bounds (`bode_fano`), and Touchstone v1.1 (`.sNp`) text from either `CircuitRom` or `DrivenPortData`. For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `farfield`, computes Stratton–Chu / equivalence far-field radiation patterns, directivity, RCS, and closed-surface Poynting-flux radiation Q estimates (`Q_rad_flux`, `Q_rad_farfield`, `P_rad_flux_w`, `U_stored_j`) for 3D PEC-box cavities. For `overlap_beam`, evaluates four-field Poynting coupling efficiency `eta` against `gaussian`, `thin_lens`, or `lp` beams on a `plane` (`axis`, `position`, `lo`, `hi`, `n` or `h`, `normal_sign`); `P_field_w = 0.5 Re int (E x H*) . n` is the real time-averaged Poynting flux for a unit-power waveport, so total coupling efficiency is `eta * P_field_w`. For `thermo_optic`, evaluates confinement factors `gamma`, group index `n_g` (via Poynting energy ratio), effective thermo-optic slope `dn_eff_dT_per_k`, `delta_n_eff`, and `d_lambda_dT_pm_per_k` (auto-importing solved `dfs` temperature fields or taking `delta_t_k`). For `mode_volume`, computes effective mode volume `v_eff_m3` / `v_eff_lambda_n3` (3D/axisymmetric) or effective area `a_eff_m2` (2D), `localisation_fraction`, and per-domain `confinement_by_domain`. For `optomechanics`, evaluates photoelastic (`g_pe_hz`), moving-boundary (`g_mb_hz`), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg`, `x_zpf_m`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting 2D waveguides (FSBS/BSBS), 2D axisymmetric WGM disks/rings ($2\\pi r$ weighting, $m_p - m_s = M$), and 3D swept/native cavities (ADR 141, ADR 148). Note that `optical_mode`, `stokes_mode`, and `mechanical_mode` are 1-based (`0` is rejected), while `optical_mode_index`, `stokes_mode_index`, and `mechanical_mode_index` are 0-based; pass `scan_modes: true` to scan all non-rigid mechanical modes (`> 1 kHz`). The reply carries `stale`, `age_s`, and `validated` of the result it was run on.", Read,
+                schema(vec![("analysis", text("analysis id (list_analyses)")), ("physics", phys()), ("params", object("optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, terminations_ohm, active_ports, s21_ports, resonator_branch, touchstone_format, wigner_smith, bode_fano; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; farfield: surface, radius_m, box, theta_deg, phi_deg, solution; overlap_beam: plane {axis, position, lo, hi, n, h, normal_sign}, beam {kind, waist_m, na, focus, direction, polarization, l, m, core_radius_m, n_core, n_clad}, mode, solution; thermo_optic: solution, n_g, delta_t_k, t_ref_k, temperature_field, delta_t_field, wavelength_m; mode_volume: solution, regions, excluded_domains, wavelength_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode (1-based) or optical_mode_index (0-based), stokes_mode (1-based) or stokes_mode_index (0-based), mechanical_mode (1-based) or mechanical_mode_index (0-based), scan_modes, scattering, axisymmetric, wavevector, check_phase_matching, q_mech, domain_materials, core_domains, interface_boundaries, acoustic_q; epr options)"))], &["analysis", "physics"])),
             cmd("figure", "Draw the modes or 3D fields of a result", "Writes a 2D or 3D figure of the latest result of a physics as SVG or PNG (the extension of `path` decides). 2D kinds (`gallery`, `components`) align each mode's phase and draw on the mesh section with region outlines and in-plane arrows. 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`) evaluate `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` so normal-field discontinuities across material interfaces stay sharp, render with Z-buffered/translucent orthographic projection (`camera`, `show_edges`), and support zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).", Read,
                 schema(vec![("physics", phys()), ("path", text("file to write, .svg or .png")),
                     ("kind", json!({ "type": "string", "enum": ["gallery", "components", "slice3d", "cutaway3d", "isosurface3d", "mesh3d"], "description": "figure layout: gallery (default), components, slice3d (3D planar slice), cutaway3d (3D clipped cutaway), isosurface3d (3D translucent marching-tets isosurfaces) or mesh3d (3D region/element surface view)" })),
@@ -1050,7 +1118,7 @@ impl Engine {
                 geometry::remove_param(&mut self.project.geometry, get_str(args, "name")?)?;
                 ok()
             }
-            "geometry_names" => geometry::names(&self.project.geometry),
+            "geometry_names" => self.geometry_names(),
             "list_physics" => Ok(json!(self.registry.ids().iter().map(|id| {
                 let p = self.registry.get(id).expect("listed");
                 json!({ "physics": id, "name": p.name(), "studies": p.studies().iter().map(|s| s.kind.clone()).collect::<Vec<_>>(), "in_project": self.project.spec(id).is_some() })
@@ -1079,6 +1147,33 @@ impl Engine {
                 ok()
             }
             "add_condition" => self.add_condition(args),
+            "set_condition" => {
+                let physics = get_str(args, "physics")?.to_string();
+                let bc = BcSpec {
+                    on: get_str(args, "on")?.into(),
+                    kind: get_str(args, "kind")?.into(),
+                    params: args.get("params").cloned().unwrap_or(Value::Null),
+                };
+                self.validate_condition(&physics, &bc)?;
+                let explicit_idx = match args.get("index").filter(|v| !v.is_null()) {
+                    Some(v) => Some(v.as_u64().ok_or_else(|| Error::invalid("`index` must be a whole number"))? as usize),
+                    None => None,
+                };
+                let spec = self.project.need_spec(&physics)?;
+                if let Some(i) = explicit_idx {
+                    if i >= spec.bcs.len() {
+                        return Err(Error::invalid(format!("there is no condition {i} (there are {})", spec.bcs.len())));
+                    }
+                    spec.bcs[i] = bc;
+                    Ok(json!({ "index": i, "replaced": true }))
+                } else if let Some(i) = spec.bcs.iter().position(|b| b.kind == bc.kind && b.on == bc.on) {
+                    spec.bcs[i] = bc;
+                    Ok(json!({ "index": i, "replaced": true }))
+                } else {
+                    spec.bcs.push(bc);
+                    Ok(json!({ "index": spec.bcs.len() - 1, "replaced": false }))
+                }
+            }
             "remove_condition" => {
                 let i = get_u64(args, "index")? as usize;
                 let spec = self.project.need_spec(get_str(args, "physics")?)?;
@@ -1110,11 +1205,9 @@ impl Engine {
                 ok()
             }
             "set_coupled_loop" => self.set_coupled_loop(args),
-            "check_project" => {
-                self.project.check(&self.registry)?;
-                ok()
-            }
+            "check_project" => self.check_project_cmd(),
             "import_gds" => self.import_gds(args),
+            "add_lattice" => self.add_lattice(args),
             "add_chip_stack" => self.add_chip_stack(args),
             "set_mesh" => self.set_mesh(args),
             "mesh_build" => {
@@ -1446,6 +1539,634 @@ impl Engine {
             "the geometry has no region '{region}' (the regions are: {}); add the overlay first",
             names.join(", ")
         )))
+    }
+
+    fn geometry_names(&self) -> R {
+        let mut v = geometry::names(&self.project.geometry)?;
+        let mut sweep_ends: Vec<String> = Vec::new();
+        if self.project.mesh.sweep.is_some() {
+            let (lo, hi) = crate::meshing::sweep_end_names(self.project.mesh.resolved_sweep_axis());
+            sweep_ends.push(lo.to_string());
+            sweep_ends.push(hi.to_string());
+        }
+        for ms in self.project.mesh_by_physics.values() {
+            if ms.sweep.is_some() {
+                let (lo, hi) = crate::meshing::sweep_end_names(ms.resolved_sweep_axis());
+                for s in [lo, hi] {
+                    if !sweep_ends.iter().any(|x| x == s) {
+                        sweep_ends.push(s.to_string());
+                    }
+                }
+            }
+        }
+        if !sweep_ends.is_empty() {
+            if let Some(arr) = v.get_mut("boundaries").and_then(Value::as_array_mut) {
+                for s in &sweep_ends {
+                    if !arr.iter().any(|x| x.as_str() == Some(s.as_str())) {
+                        arr.push(json!(s));
+                    }
+                }
+                let mut sorted: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                sorted.sort_unstable();
+                sorted.dedup();
+                *arr = sorted.into_iter().map(Value::String).collect();
+            }
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("sweep_ends".into(), json!(sweep_ends));
+            }
+        }
+        Ok(v)
+    }
+
+    fn validate_condition(&self, physics: &str, bc: &BcSpec) -> Result<(), Error> {
+        let p = crate::physics_for(&self.registry, physics)?;
+        let spec = self.project.spec(physics).ok_or_else(|| {
+            let have = self.project.physics.iter().map(|s| s.physics.as_str()).collect::<Vec<_>>().join(", ");
+            Error::invalid(format!(
+                "the project has no physics '{physics}' (it has: {}); add it first",
+                if have.is_empty() { "none" } else { &have }
+            ))
+        })?;
+        let kinds = p.bc_kinds();
+        let bc_desc = kinds.iter().find(|k| k.kind == bc.kind).ok_or_else(|| {
+            let names: Vec<String> = kinds.iter().map(|k| k.kind.clone()).collect();
+            let near = crate::apiref::nearest(&names, &bc.kind);
+            let mut msg = format!("{} has no condition '{}' (it has: {})", p.name(), bc.kind, names.join(", "));
+            if !near.is_empty() {
+                msg.push_str(&format!("; did you mean: {}?", near.join(", ")));
+            }
+            Error::Unsupported(msg)
+        })?;
+        if bc.on.trim().is_empty() {
+            return Err(Error::invalid(format!("condition '{}' does not say where it applies (`on`)", bc.kind)));
+        }
+        let resolved_study = crate::project::resolve_spec_param_exprs(&self.project.geometry, spec)
+            .map(|s| s.study.params)
+            .unwrap_or_else(|_| spec.study.params.clone());
+        let env = crate::project::build_param_env(&self.project.geometry, &resolved_study, &spec.params)?;
+        let resolved_bc = crate::project::resolve_bc_param_exprs(&env, bc, true)?;
+        nyx_physics::validate::check_params(&resolved_bc.params, &bc_desc.params, &format!("condition '{}'", bc.kind))?;
+
+        if self.project.geometry.features.is_empty() {
+            return Ok(());
+        }
+        let Ok(ev) = geom::eval::Evaluator::new().eval(&self.project.geometry, geom::eval::Tier::Complex) else {
+            return Ok(());
+        };
+        let Ok(labels) = ev.label_map() else {
+            return Ok(());
+        };
+
+        match bc_desc.applies {
+            nyx_physics::Applies::Domain => {
+                if labels.domains.is_empty() {
+                    return Ok(());
+                }
+                if let Err(err) = crate::meshing::resolve_domains(&labels, bc.on.trim()) {
+                    let dom_names: Vec<String> = labels.domains.iter().map(|d| d.name.clone()).collect();
+                    let near = crate::apiref::nearest(&dom_names, bc.on.trim());
+                    let msg = if near.is_empty() {
+                        err.to_string()
+                    } else {
+                        format!("{err}; did you mean: {}?", near.join(", "))
+                    };
+                    return Err(Error::invalid(msg));
+                }
+            }
+            nyx_physics::Applies::Boundary => {
+                let mesh = self.project.mesh_for(physics);
+                Self::validate_boundary_target(mesh, &ev, &labels, bc.on.trim())?;
+                if bc.kind == "periodic" {
+                    if let Some(dest) = bc.params.get("dest").and_then(Value::as_str) {
+                        Self::validate_boundary_target(mesh, &ev, &labels, dest.trim())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_boundary_target(
+        mesh: &MeshSettings,
+        ev: &geom::eval::Evaluated,
+        labels: &geom::labels::LabelMap,
+        s: &str,
+    ) -> Result<(), Error> {
+        if mesh.sweep.is_some() {
+            let (lo, hi) = crate::meshing::sweep_end_names(mesh.resolved_sweep_axis());
+            if s == lo || s == hi {
+                return Ok(());
+            }
+        } else if s == "ymin" || s == "ymax" {
+            return Err(Error::invalid("ymin and ymax are the ends of a model swept along y; this model is not swept"));
+        }
+        if !labels.boundary(s).is_empty() {
+            return Ok(());
+        }
+        if let Some((lhs, rhs)) = s.split_once('|') {
+            if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
+                let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
+                if !labels.boundary(&swapped).is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+        if ev.complex().sheet_names().iter().any(|sh| format!("{sh}:edge") == s) {
+            return Ok(());
+        }
+        let mut candidates: Vec<String> = labels.boundaries.iter().map(|b| b.name.clone()).collect();
+        for g in &labels.groups {
+            candidates.push(g.name.clone());
+        }
+        for sh in ev.complex().sheet_names() {
+            candidates.push(format!("{sh}:edge"));
+        }
+        if mesh.sweep.is_some() {
+            let (lo, hi) = crate::meshing::sweep_end_names(mesh.resolved_sweep_axis());
+            candidates.push(lo.into());
+            candidates.push(hi.into());
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        let suggest = |msg: String| -> Error {
+            let near = crate::apiref::nearest(&candidates, s);
+            if near.is_empty() {
+                Error::invalid(msg)
+            } else {
+                Error::invalid(format!("{msg} (did you mean: {}?)", near.join(", ")))
+            }
+        };
+
+        let sel = geom::select::Selector::parse(s).map_err(|e| suggest(format!("selector '{s}': {e}")))?;
+        let r = ev.resolve(&sel).map_err(|e| suggest(format!("selector '{s}': {e}")))?;
+        match r.set.kind {
+            geom::select::EntityKind::Regions => Ok(()),
+            geom::select::EntityKind::Vertices => {
+                Err(Error::invalid(format!("'{s}' selects vertices, which carry no condition")))
+            }
+            geom::select::EntityKind::Edges if ev.complex().dim == 3 => {
+                Err(Error::invalid(format!("'{s}' selects 3D edges, which carry no boundary face condition")))
+            }
+            _ => {
+                if r.set.ids.iter().any(|&e| labels.label_of_edge(e).is_some()) {
+                    Ok(())
+                } else {
+                    Err(suggest(format!("'{s}' selects no boundary of this model")))
+                }
+            }
+        }
+    }
+
+    fn add_lattice(&mut self, args: &Value) -> R {
+        let obj = args_obj(args)?;
+        let base_name = match obj.get("name").filter(|v| !v.is_null()) {
+            Some(v) => v.as_str().ok_or_else(|| Error::invalid("`name` must be text"))?.to_string(),
+            None => "lattice".to_string(),
+        };
+        let kind = match obj.get("kind").filter(|v| !v.is_null()) {
+            Some(v) => v.as_str().ok_or_else(|| Error::invalid("`kind` must be text"))?,
+            None => "hexagonal",
+        };
+        if !matches!(kind, "hexagonal" | "square" | "rectangular") {
+            return Err(Error::invalid(format!(
+                "add_lattice: unknown `kind` '{kind}' (expected \"hexagonal\", \"square\", or \"rectangular\")"
+            )));
+        }
+        let nx = get_u64(args, "nx")? as usize;
+        let ny = get_u64(args, "ny")? as usize;
+        if nx == 0 || ny == 0 {
+            return Err(Error::invalid("add_lattice: `nx` and `ny` must each be >= 1"));
+        }
+        if nx.saturating_mul(ny) > 10_000 {
+            return Err(Error::invalid("add_lattice supports at most 10000 lattice sites"));
+        }
+
+        let pos_num = |k: &str| -> Result<Option<f64>, Error> {
+            match obj.get(k).filter(|v| !v.is_null()) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|&x| x.is_finite() && x > 0.0)
+                    .map(Some)
+                    .ok_or_else(|| Error::invalid(format!("add_lattice: `{k}` must be a positive finite number"))),
+            }
+        };
+        let pitch = pos_num("pitch")?;
+        let pitch_x = pos_num("pitch_x")?;
+        let pitch_y = pos_num("pitch_y")?;
+        let (a1, a2): ([f64; 2], [f64; 2]) = match kind {
+            "square" => {
+                let a = pitch
+                    .or(pitch_x)
+                    .ok_or_else(|| Error::invalid("add_lattice: `pitch` is required for a square lattice"))?;
+                ([a, 0.0], [0.0, a])
+            }
+            "rectangular" => {
+                let px = pitch_x.or(pitch).ok_or_else(|| {
+                    Error::invalid("add_lattice: `pitch_x` (or `pitch`) is required for a rectangular lattice")
+                })?;
+                let py = pitch_y.or(pitch).ok_or_else(|| {
+                    Error::invalid("add_lattice: `pitch_y` (or `pitch`) is required for a rectangular lattice")
+                })?;
+                ([px, 0.0], [0.0, py])
+            }
+            _ => {
+                let a = pitch
+                    .or(pitch_x)
+                    .ok_or_else(|| Error::invalid("add_lattice: `pitch` is required for a hexagonal lattice"))?;
+                let py = pitch_y.unwrap_or_else(|| 0.5 * 3.0_f64.sqrt() * a);
+                ([a, 0.0], [0.5 * a, py])
+            }
+        };
+
+        let origin = match obj.get("origin").filter(|v| !v.is_null()) {
+            None => [0.0, 0.0],
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| Error::invalid("add_lattice: `origin` must be [x0, y0]"))?;
+                let x0 = arr[0]
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| Error::invalid("`origin[0]` must be finite"))?;
+                let y0 = arr[1]
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| Error::invalid("`origin[1]` must be finite"))?;
+                [x0, y0]
+            }
+        };
+
+        let shape = match obj.get("shape").filter(|v| !v.is_null()) {
+            Some(v) => v.as_str().ok_or_else(|| Error::invalid("`shape` must be \"circle\" or \"rect\""))?,
+            None => "circle",
+        };
+        let (radius, rect_size): (Option<f64>, Option<[f64; 2]>) = match shape {
+            "circle" => {
+                let r = pos_num("radius")?.ok_or_else(|| {
+                    Error::invalid("add_lattice: `radius` (> 0) is required when shape is \"circle\"")
+                })?;
+                (Some(r), None)
+            }
+            "rect" => {
+                let arr = obj.get("size").and_then(Value::as_array).filter(|a| a.len() == 2).ok_or_else(|| {
+                    Error::invalid("add_lattice: `size` = [wx, wy] is required when shape is \"rect\"")
+                })?;
+                let wx = arr[0]
+                    .as_f64()
+                    .filter(|&x| x.is_finite() && x > 0.0)
+                    .ok_or_else(|| Error::invalid("`size[0]` must be > 0"))?;
+                let wy = arr[1]
+                    .as_f64()
+                    .filter(|&x| x.is_finite() && x > 0.0)
+                    .ok_or_else(|| Error::invalid("`size[1]` must be > 0"))?;
+                (None, Some([wx, wy]))
+            }
+            other => {
+                return Err(Error::invalid(format!(
+                    "add_lattice: unknown `shape` '{other}' (expected \"circle\" or \"rect\")"
+                )));
+            }
+        };
+
+        let mut omit_set = std::collections::BTreeSet::new();
+        if let Some(omit_val) = obj.get("omit").filter(|v| !v.is_null()) {
+            let arr =
+                omit_val.as_array().ok_or_else(|| Error::invalid("add_lattice: `omit` must be an array of [i, j]"))?;
+            for item in arr {
+                let pair = item
+                    .as_array()
+                    .filter(|p| p.len() == 2)
+                    .ok_or_else(|| Error::invalid("add_lattice: each `omit` entry must be [i, j]"))?;
+                let ii = pair[0].as_i64().ok_or_else(|| Error::invalid("`omit` indices must be integers"))?;
+                let jj = pair[1].as_i64().ok_or_else(|| Error::invalid("`omit` indices must be integers"))?;
+                omit_set.insert((ii, jj));
+            }
+        }
+
+        let mut shifts = std::collections::BTreeMap::new();
+        if let Some(sh_val) = obj.get("shift").filter(|v| !v.is_null()) {
+            let arr = sh_val.as_array().ok_or_else(|| Error::invalid("add_lattice: `shift` must be an array"))?;
+            for item in arr {
+                let ij = item
+                    .get("ij")
+                    .and_then(Value::as_array)
+                    .filter(|p| p.len() == 2)
+                    .ok_or_else(|| Error::invalid("add_lattice: `shift[].ij` must be [i, j]"))?;
+                let ii = ij[0].as_i64().ok_or_else(|| Error::invalid("`shift[].ij` must contain integers"))?;
+                let jj = ij[1].as_i64().ok_or_else(|| Error::invalid("`shift[].ij` must contain integers"))?;
+                let dx = item.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+                let dy = item.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
+                if !dx.is_finite() || !dy.is_finite() {
+                    return Err(Error::invalid("add_lattice: `shift` dx/dy must be finite numbers"));
+                }
+                shifts.insert((ii, jj), [dx, dy]);
+            }
+        }
+
+        let dim = self.project.geometry.dim;
+        let height = pos_num("height")?;
+        let z0 = obj.get("z0").and_then(Value::as_f64).unwrap_or(0.0);
+        if !z0.is_finite() {
+            return Err(Error::invalid("add_lattice: `z0` must be finite"));
+        }
+        if dim == 2 && height.is_some() {
+            return Err(Error::invalid("add_lattice: `height` only applies to 3D projects (`dim = 3`)"));
+        }
+        if dim == 3 && height.is_none() {
+            return Err(Error::invalid("add_lattice: `height` (> 0) is required in a 3D project"));
+        }
+        let do_union = opt_bool(args, "union", true);
+
+        let mut sites: Vec<(usize, usize, f64, f64)> = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                if omit_set.contains(&(i as i64, j as i64)) {
+                    continue;
+                }
+                let [dx, dy] = shifts.get(&(i as i64, j as i64)).copied().unwrap_or([0.0, 0.0]);
+                let cx = origin[0] + (i as f64) * a1[0] + (j as f64) * a2[0] + dx;
+                let cy = origin[1] + (i as f64) * a1[1] + (j as f64) * a2[1] + dy;
+                sites.push((i, j, cx, cy));
+            }
+        }
+        if sites.is_empty() {
+            return Err(Error::invalid("add_lattice: all sites were omitted; at least one site is required"));
+        }
+
+        let snapshot = self.project.geometry.clone();
+        let build_res = (|| -> Result<Vec<String>, Error> {
+            let mut created = Vec::with_capacity(sites.len());
+            let single = sites.len() == 1;
+            for (i, j, cx, cy) in &sites {
+                let fname = if single && do_union { base_name.clone() } else { format!("{base_name}_c_{i}_{j}") };
+                let added = if dim == 2 {
+                    if let Some(r) = radius {
+                        geometry::add_feature(
+                            &mut self.project.geometry,
+                            "Circle",
+                            Some(&fname),
+                            &json!({ "center": [*cx, *cy], "r": r }),
+                        )?
+                    } else {
+                        let [wx, wz] = rect_size.unwrap();
+                        geometry::add_feature(
+                            &mut self.project.geometry,
+                            "Rect",
+                            Some(&fname),
+                            &json!({ "min": [cx - 0.5 * wx, cy - 0.5 * wz], "max": [cx + 0.5 * wx, cy + 0.5 * wz] }),
+                        )?
+                    }
+                } else if let Some(r) = radius {
+                    geometry::add_feature(
+                        &mut self.project.geometry,
+                        "Cylinder",
+                        Some(&fname),
+                        &json!({ "base": [*cx, *cy, z0], "axis": "Z", "r": r, "h": height.unwrap() }),
+                    )?
+                } else {
+                    let [wx, wy] = rect_size.unwrap();
+                    let h = height.unwrap();
+                    geometry::add_feature(
+                        &mut self.project.geometry,
+                        "Box",
+                        Some(&fname),
+                        &json!({
+                            "min": [cx - 0.5 * wx, cy - 0.5 * wy, z0],
+                            "max": [cx + 0.5 * wx, cy + 0.5 * wy, z0 + h],
+                        }),
+                    )?
+                };
+                created.push(added);
+            }
+            if created.len() > 1 && do_union {
+                let u_name = geometry::add_feature(
+                    &mut self.project.geometry,
+                    "Union",
+                    Some(&base_name),
+                    &json!({ "ids": created }),
+                )?;
+                Ok(vec![u_name])
+            } else {
+                Ok(created)
+            }
+        })();
+
+        match build_res {
+            Ok(out_names) => {
+                let final_name = if do_union { out_names.last().cloned().unwrap_or(base_name) } else { base_name };
+                Ok(json!({
+                    "name": final_name,
+                    "count": sites.len(),
+                    "features": out_names,
+                }))
+            }
+            Err(err) => {
+                self.project.geometry = snapshot;
+                Err(err)
+            }
+        }
+    }
+
+    fn check_project_cmd(&self) -> R {
+        self.project.check(&self.registry)?;
+        let mut warnings = Vec::new();
+        if let Some(ems) = self.project.spec("ems") {
+            let resolved_ems =
+                crate::project::resolve_spec_param_exprs(&self.project.geometry, ems).unwrap_or_else(|_| ems.clone());
+            let lambda0 = resolved_ems
+                .study
+                .params
+                .get("wavelength")
+                .and_then(Value::as_f64)
+                .filter(|&w| w > 0.0 && w.is_finite())
+                .or_else(|| {
+                    resolved_ems
+                        .study
+                        .params
+                        .get("freq")
+                        .or_else(|| resolved_ems.study.params.get("f_search"))
+                        .or_else(|| resolved_ems.study.params.get("f0"))
+                        .and_then(Value::as_f64)
+                        .filter(|&f| f > 0.0 && f.is_finite())
+                        .map(|f| femcore::optical::C0 / f)
+                });
+
+            let has_pml_op = self
+                .project
+                .geometry
+                .features
+                .iter()
+                .any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Pml { .. }));
+            let has_pml_bc = resolved_ems.bcs.iter().any(|b| b.kind == "pml");
+
+            if (has_pml_op || has_pml_bc) && !self.project.geometry.features.is_empty() {
+                if let Some(lam) = lambda0 {
+                    if let Ok(ev) = geom::eval::Evaluator::new().eval(&self.project.geometry, geom::eval::Tier::Complex)
+                    {
+                        if let Ok(labels) = ev.label_map() {
+                            let mut pml_doms = std::collections::BTreeSet::new();
+                            for bc in resolved_ems.bcs.iter().filter(|b| b.kind == "pml") {
+                                if let Ok(ids) = crate::meshing::resolve_domains(&labels, &bc.on) {
+                                    pml_doms.extend(ids);
+                                }
+                            }
+                            let lib = self.library().ok();
+                            struct LabelsOnly<'a>(&'a geom::labels::LabelMap);
+                            impl nyx_physics::LabelResolver for LabelsOnly<'_> {
+                                fn domains(&self, region: &str) -> Result<Vec<i32>, Error> {
+                                    crate::meshing::resolve_domains(self.0, region)
+                                }
+                                fn boundaries(&self, s: &str) -> Result<Vec<i32>, Error> {
+                                    Ok(self.0.boundary(s))
+                                }
+                            }
+                            let resolver = LabelsOnly(&labels);
+                            let mut ctx = nyx_physics::Ctx::new(&resolver);
+                            ctx.library = lib;
+                            ctx.wavelength = Some(lam);
+                            let props = self.registry.get("ems").map(|p| p.properties()).unwrap_or_default();
+                            let mats = nyx_physics::decode::materials_by_label(&resolved_ems, &ctx, &props).ok();
+
+                            let is_high_index = |id: i32, name: &str| -> bool {
+                                if let Some(m) = mats.as_ref() {
+                                    if let Some(er) = m.get(id, "eps_r") {
+                                        return er > 1.5;
+                                    }
+                                    if let Some(n) = m.get(id, "n") {
+                                        return n * n > 1.5;
+                                    }
+                                    if m.aniso.get(&id).and_then(|a| a.permittivity.as_ref()).is_some() {
+                                        return true;
+                                    }
+                                }
+                                let lc = name.to_ascii_lowercase();
+                                matches!(
+                                    lc.as_str(),
+                                    "core"
+                                        | "si"
+                                        | "silicon"
+                                        | "sin"
+                                        | "ln"
+                                        | "linbo3"
+                                        | "gaas"
+                                        | "inp"
+                                        | "waveguide"
+                                        | "wg"
+                                        | "cavity"
+                                        | "ring"
+                                        | "disk"
+                                )
+                            };
+
+                            // Gather region AABBs from 2D Complex or 3D BRep regions.
+                            let mut bboxes: std::collections::BTreeMap<i32, (String, geom::math::Aabb)> =
+                                std::collections::BTreeMap::new();
+                            for r in &ev.complex().regions {
+                                for d in labels.domains.iter().filter(|d| d.name == r.name) {
+                                    bboxes.insert(d.id, (d.name.clone(), r.bbox));
+                                }
+                            }
+
+                            let phys_bounds = bboxes
+                                .iter()
+                                .filter(|(id, _)| !pml_doms.contains(id))
+                                .map(|(_, (_, b))| *b)
+                                .fold(None::<geom::math::Aabb>, |acc, b| match acc {
+                                    None => Some(b),
+                                    Some(a) => Some(a.union(&b)),
+                                });
+
+                            let dim = self.project.geometry.dim;
+                            let axes: &[usize] = if dim == 2 { &[0, 2] } else { &[0, 1, 2] };
+                            let port_bcs_present = resolved_ems
+                                .bcs
+                                .iter()
+                                .any(|b| matches!(b.kind.as_str(), "waveport" | "lumped_port" | "diffraction_port"));
+
+                            let active_pml_sides: Vec<(usize, bool)> = if has_pml_op {
+                                let mut s_out = Vec::new();
+                                for f in &self.project.geometry.features {
+                                    if f.suppressed {
+                                        continue;
+                                    }
+                                    if let geom::model::Op::Pml { sides, .. } = &f.op {
+                                        if sides.is_empty() {
+                                            for &ax in axes {
+                                                s_out.push((ax, false));
+                                                s_out.push((ax, true));
+                                            }
+                                        } else {
+                                            for side in sides {
+                                                use geom::model::Side;
+                                                let pair = match side {
+                                                    Side::XMin => (0, false),
+                                                    Side::XMax => (0, true),
+                                                    Side::YMin => (1, false),
+                                                    Side::YMax => (1, true),
+                                                    Side::ZMin => (2, false),
+                                                    Side::ZMax => (2, true),
+                                                };
+                                                if axes.contains(&pair.0) {
+                                                    s_out.push(pair);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                s_out
+                            } else {
+                                Vec::new()
+                            };
+
+                            let min_req = 0.8 * lam;
+                            if let Some(pbox) = phys_bounds {
+                                for (&id, (name, cbox)) in &bboxes {
+                                    if pml_doms.contains(&id) || !is_high_index(id, name) {
+                                        continue;
+                                    }
+                                    let mut min_gap: Option<f64> = None;
+                                    for &(ax, is_max) in &active_pml_sides {
+                                        let gap =
+                                            if is_max { pbox.hi[ax] - cbox.hi[ax] } else { cbox.lo[ax] - pbox.lo[ax] };
+                                        if gap >= -1e-12 && (gap > 1e-12 || !port_bcs_present) {
+                                            min_gap = Some(min_gap.map_or(gap, |g| g.min(gap)));
+                                        }
+                                    }
+                                    for (&pid, (_, pm_box)) in bboxes.iter().filter(|(pid, _)| pml_doms.contains(pid)) {
+                                        let _ = pid;
+                                        let mut sep_sq = 0.0_f64;
+                                        for &ax in axes {
+                                            if pm_box.hi[ax] < cbox.lo[ax] {
+                                                let d = cbox.lo[ax] - pm_box.hi[ax];
+                                                sep_sq += d * d;
+                                            } else if cbox.hi[ax] < pm_box.lo[ax] {
+                                                let d = pm_box.lo[ax] - cbox.hi[ax];
+                                                sep_sq += d * d;
+                                            }
+                                        }
+                                        let d = sep_sq.sqrt();
+                                        if d > 1e-12 || !port_bcs_present {
+                                            min_gap = Some(min_gap.map_or(d, |g| g.min(d)));
+                                        }
+                                    }
+                                    if let Some(gap) = min_gap.filter(|&g| g < min_req) {
+                                        warnings.push(format!(
+                                            "PML proximity warning: high-index region '{name}' sits {:.3} um from the absorbing layer (< 0.8 * lambda_0 = {:.3} um); evanescent tails may reflect prematurely unless widened",
+                                            gap * 1e6,
+                                            min_req * 1e6
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(json!({ "ok": true, "warnings": warnings }))
     }
 
     fn add_condition(&mut self, args: &Value) -> R {
@@ -2051,15 +2772,136 @@ impl Engine {
             .filter(|(k, _)| physics.is_none_or(|p| p == k.as_str()))
             .map(|(k, v)| {
                 let r = &v.result;
+                let primary_vals: Vec<Option<f64>> = r
+                    .solutions
+                    .iter()
+                    .map(|s| s.eigenvalue.map(|e| e[0]).or(s.value).filter(|x| x.is_finite()))
+                    .collect();
+                let mut pairs: Vec<(f64, usize)> =
+                    primary_vals.iter().enumerate().filter_map(|(i, ov)| ov.map(|x| (x, i))).collect();
+                pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+                let mut clusters: Vec<Vec<(f64, usize)>> = Vec::new();
+                for (val, idx) in pairs {
+                    if let Some(cur) = clusters.last_mut() {
+                        let anchor = cur[0].0;
+                        let tol = 1e-4 * val.abs().max(anchor.abs()).max(1.0);
+                        if (val - anchor).abs() <= tol {
+                            cur.push((val, idx));
+                            continue;
+                        }
+                    }
+                    clusters.push(vec![(val, idx)]);
+                }
+
+                let mut multiplicity = vec![1usize; r.solutions.len()];
+                let mut degeneracy_groups = Vec::new();
+                for grp in &clusters {
+                    let mult = grp.len();
+                    for &(_, idx) in grp {
+                        multiplicity[idx] = mult;
+                    }
+                    if mult >= 2 {
+                        let mut idxs: Vec<usize> = grp.iter().map(|&(_, idx)| idx).collect();
+                        idxs.sort_unstable();
+                        let center = grp.iter().map(|&(v, _)| v).sum::<f64>() / (mult as f64);
+                        let max_dev = grp.iter().map(|&(v, _)| (v - center).abs()).fold(0.0_f64, f64::max);
+                        let spread_rel = max_dev / center.abs().max(1.0);
+                        degeneracy_groups.push(json!({
+                            "indices": idxs,
+                            "center": center,
+                            "spread_rel": spread_rel,
+                            "multiplicity": mult,
+                        }));
+                    }
+                }
+
+                let mut warnings: Vec<String> = r
+                    .diagnostics
+                    .as_ref()
+                    .map(|d| d.warnings.iter().map(|w| w.message.clone()).collect())
+                    .unwrap_or_default();
+                let is_eigen_study = (!r.solutions.is_empty() && r.solutions.iter().all(|s| s.eigenvalue.is_some()))
+                    || matches!(
+                        r.study.as_str(),
+                        "cavity" | "modes" | "modes_complex" | "axisymmetric_modes" | "bloch_bands" | "eigenfrequency"
+                    );
+                if is_eigen_study && r.solutions.len() >= 2 {
+                    let last = r.solutions.len() - 1;
+                    if multiplicity[last] >= 2 {
+                        warnings.push(format!(
+                            "highest requested mode (index {last}) lies inside a degenerate cluster of multiplicity {}; additional partner modes may be truncated — consider increasing n_modes",
+                            multiplicity[last]
+                        ));
+                    } else if let (Some(v_last), Some(v_prev)) = (primary_vals[last], primary_vals[last - 1]) {
+                        let tol = 1e-3 * v_last.abs().max(1.0);
+                        if (v_last - v_prev).abs() <= tol {
+                            warnings.push(format!(
+                                "highest requested mode (index {last}) is within 1e-3 relative of mode {}; increase n_modes to avoid splitting near-degenerate multiplets",
+                                last - 1
+                            ));
+                        }
+                    }
+                }
+
+                let ports_val = nyx_physics::DrivenPortData::of(r).map(|pd| {
+                    let s21_db: Value = if pd.ports.len() >= 2 {
+                        let vals: Vec<f64> = pd
+                            .s_matrix
+                            .iter()
+                            .filter_map(|mat| mat.get(1).and_then(|row| row.first()))
+                            .map(|&[re, im]| {
+                                let mag = (re * re + im * im).sqrt().max(1e-30);
+                                20.0 * mag.log10()
+                            })
+                            .collect();
+                        json!(vals)
+                    } else {
+                        Value::Null
+                    };
+                    json!({
+                        "names": pd.ports,
+                        "freqs_hz": pd.freqs_hz,
+                        "s_matrix": pd.s_matrix,
+                        "s21_db": s21_db,
+                    })
+                });
+
+                let n_sols = r.solutions.len();
+                let scalar_num = |key: &str| -> Option<f64> {
+                    r.scalars.iter().find(|(sk, _)| sk == key).and_then(|(_, sv)| match sv {
+                        nyx_physics::Scalar::Num(x) => Some(*x),
+                        nyx_physics::Scalar::Text(_) => None,
+                    })
+                };
+
                 json!({
                     "physics": k, "study": r.study, "order": r.order, "dim": r.dim, "dofs": r.dofs, "seconds": r.seconds,
+                    "time_convention": "exp(+j*omega*t)",
                     "stale": self.is_stale(k), "age_s": self.result_age(k), "validated": self.validated_json(k),
                     "diagnostics": r.diagnostics, "error_budget": r.error_budget,
-                    "solutions": r.solutions.iter().enumerate().map(|(i, s)| json!({
-                        "index": i, "label": s.label, "value": s.value, "eigenvalue": s.eigenvalue,
-                        "fields": s.fields.iter().map(|f| json!({ "name": f.name, "unit": f.unit, "components": f.components, "n": f.values.len() })).collect::<Vec<_>>(),
-                        "cell_fields": s.cell_fields.iter().map(|f| json!({ "name": f.name, "unit": f.unit, "complex": !f.im.is_empty() })).collect::<Vec<_>>(),
-                    })).collect::<Vec<_>>(),
+                    "degeneracy_groups": degeneracy_groups,
+                    "warnings": warnings,
+                    "ports": ports_val.unwrap_or(Value::Null),
+                    "solutions": r.solutions.iter().enumerate().map(|(i, s)| {
+                        let q_val: Option<f64> = s.eigenvalue.and_then(|[re, im]| {
+                            let thresh = 1e-15 * re.abs().max(1.0);
+                            (im.abs() > thresh).then(|| re.abs() / (2.0 * im.abs()))
+                        });
+                        let n_g_val: Option<f64> = scalar_num(&format!("n_g {}", i + 1))
+                            .or_else(|| if n_sols == 1 { scalar_num("n_g") } else { None });
+                        json!({
+                            "index": i,
+                            "label": s.label,
+                            "value": s.value,
+                            "eigenvalue": s.eigenvalue,
+                            "Q": q_val,
+                            "n_g": n_g_val,
+                            "multiplicity": multiplicity[i],
+                            "fields": s.fields.iter().map(|f| json!({ "name": f.name, "unit": f.unit, "components": f.components, "n": f.values.len() })).collect::<Vec<_>>(),
+                            "cell_fields": s.cell_fields.iter().map(|f| json!({ "name": f.name, "unit": f.unit, "complex": !f.im.is_empty() })).collect::<Vec<_>>(),
+                        })
+                    }).collect::<Vec<_>>(),
                     "scalars": r.scalars,
                 })
             })

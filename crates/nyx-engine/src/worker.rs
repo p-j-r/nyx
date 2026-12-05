@@ -27,6 +27,19 @@ use std::sync::Arc;
 /// Every line of the worker's standard output that is a message starts with this.
 pub const PREFIX: &str = "@nyx ";
 
+/// Pre-solved upstream results passed into an isolated worker via `seed_results.h5` (`P4-2`).
+#[derive(Clone)]
+pub(crate) struct SeedBundle {
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    pub project: Project,
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    pub primary_mesh: femcore::mesh::MixedDiscretisation,
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    pub own_meshes: BTreeMap<String, femcore::mesh::MixedDiscretisation>,
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    pub results: Vec<(String, SolveResult)>,
+}
+
 /// What a worker is asked to solve.
 #[derive(Clone)]
 pub(crate) struct RemoteSpec {
@@ -47,6 +60,8 @@ pub(crate) struct RemoteSpec {
     pub path_roots: Vec<PathBuf>,
     /// optional private staging root (such as `<workspace>/.tmp-jobs`) so worker `results.h5` sits on the workspace filesystem
     pub job_root: Option<PathBuf>,
+    /// optional upstream solved results to seed sequential solves (`seed_results.h5`)
+    pub seed: Option<Arc<SeedBundle>>,
 }
 
 /// The modes handed to a worker for a warm start (none for the first point, which only records).
@@ -307,6 +322,13 @@ fn serve_job(dir: &Path) -> Result<(), String> {
     } else if let Some(root) = job.get("path_root").and_then(Value::as_str) {
         e.set_path_root(Some(Path::new(root)))?;
     }
+    if job.get("seed_results").and_then(Value::as_bool) == Some(true) {
+        let seed_path = dir.join("seed_results.h5");
+        if seed_path.is_file() {
+            let stored = crate::h5io::read_results(&seed_path)?;
+            e.install_seeded_results(&stored).map_err(|err| err.to_string())?;
+        }
+    }
     if std::env::var("NYX_WORKER_DRILL").as_deref() == Ok("abort") {
         // a crash drill for the tests: the process dies the way one does when the allocator gives up, with no answer
         std::process::abort();
@@ -502,6 +524,7 @@ pub(crate) fn write_job_files_with_mode(dir: &Path, spec: &RemoteSpec, unix_mode
         "targets": spec.targets,
         "materials": spec.materials,
         "warm": spec.warm.is_some(),
+        "seed_results": spec.seed.is_some(),
         "save_fields": spec.save_fields,
         "retain_amr_data": spec.retain_amr_data,
         "post_analyses": spec.post_analyses,
@@ -511,6 +534,24 @@ pub(crate) fn write_job_files_with_mode(dir: &Path, spec: &RemoteSpec, unix_mode
     .to_string();
     crate::path_guard::write_private_file_with_mode(&dir.join("job.json"), job_bytes.as_bytes(), unix_mode)
         .map_err(|e| io("writing the job's description", e))?;
+    if let Some(seed) = &spec.seed {
+        let own_refs: BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
+            seed.own_meshes.iter().map(|(c, m)| (c.clone(), m)).collect();
+        let refs: Vec<(String, &SolveResult)> = seed.results.iter().map(|(c, r)| (c.clone(), r)).collect();
+        let seed_path = dir.join("seed_results.h5");
+        crate::h5io::write_results_mixed(
+            &seed_path,
+            &seed.project,
+            &seed.primary_mesh,
+            &own_refs,
+            &refs,
+            crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
+            true,
+            None,
+            None,
+        )
+        .map_err(Error::Solver)?;
+    }
     if let Some(input) = spec.warm.as_ref().and_then(|w| w.input.as_ref()) {
         crate::path_guard::write_private_file_with_mode(&dir.join("warm_in.bin"), input.as_slice(), unix_mode)
             .map_err(|e| io("writing the job's warm start", e))?;
@@ -949,6 +990,7 @@ mod tests {
             retain_amr_data: false,
             path_roots: Vec::new(),
             job_root: None,
+            seed: None,
         };
         write_job_files(&dir.0, &spec).unwrap();
         for name in ["project.nyx.json", "job.json"] {

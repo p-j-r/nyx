@@ -23,25 +23,7 @@ Optimizes CAD geometry parameters, scalar material properties, EME propagation s
 | `gtol` | number | no |  | relative gradient norm convergence threshold (> 0) for lbfgs and ncg, default 1e-6 |
 | `max_iters` | integer | no |  | maximum optimizer iterations per stage (>= 1), default 50 |
 | `move_limit` | number | no |  | fractional per-iteration box move limit (> 0) for mma, default 0.2 |
-| `objective` | object | yes |  | scalar objective differentiated by discrete adjoint or modal sensitivity (`eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, or `field_power`) |
-| `objective.domain` | text | no |  | region name or pattern for target_temperature or field_power |
-| `objective.freq_index` | integer | no |  | optional 0-based driven frequency index (omit to average across all sweep frequencies) |
-| `objective.in_port` | integer | no |  | 0-based excited input port index for transmission, splitter_balance, or field_power (default 0) |
-| `objective.inverse` | true or false | no |  | for quality_factor: differentiate loss tangent 1/Q instead of Q, default false |
-| `objective.kind` | text: `eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, `field_power` | yes |  | objective family |
-| `objective.mode` | integer | no |  | 0-based eigenmode index (default 0) |
-| `objective.out_port` | integer | no |  | 0-based output port index for transmission (default 1) |
-| `objective.out_ports` | list of integer | no |  | 0-based output port indices for splitter_balance |
-| `objective.p_norm` | number | no |  | optional smooth L_p peak norm exponent (>= 1) for target_temperature |
-| `objective.scale_hz` | number | no |  | optional normalization scale in Hz (> 0) for target_hz mismatch |
-| `objective.target` | number | no |  | optional target transmission or compliance value (switches to squared mismatch) |
-| `objective.target_f` | number | no |  | optional target capacitance in farads (switches to squared mismatch) |
-| `objective.target_hz` | number | no |  | optional target resonant frequency in Hz (switches objective to normalized squared mismatch) |
-| `objective.target_k` | number | no |  | optional target temperature in kelvin for squared tracking error |
-| `objective.target_neff` | number | no |  | optional target effective or Bloch index (switches objective to 0.5 * (neff - target_neff)^2) |
-| `objective.targets` | list of number | no |  | target power fractions per output port in splitter_balance |
-| `objective.term_i` | integer | no |  | 0-based row terminal index for capacitance C_{ij} (default 0) |
-| `objective.term_j` | integer | no |  | 0-based column terminal index for capacitance C_{ij} (default 0) |
+| `objective` | object | yes |  | scalar or composite objective (`weighted_sum`, `smooth_min`) differentiated by discrete adjoint or modal sensitivity |
 | `optimize` | object | no |  | optional OptimizeSpec object overriding default optimizer tolerances, constraints, or continuation stages |
 | `params` | list of object | yes |  | design parameters differentiated or optimized (`param_var`, `material_scalar`, `eme_segment_length`, or `topology_density`). each item: one scalar CAD, scalar material, EME segment-length, or cellwise topology-density design parameter |
 | `params[].beta` | number | no |  | Heaviside tanh projection sharpness beta (>= 0, default 1.0) |

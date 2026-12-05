@@ -97,6 +97,8 @@ impl Rng {
 fn max_dim_for(n: usize, nev: usize, opts: &EigOpts) -> usize {
     let cap = if opts.max_dim > 0 {
         opts.max_dim
+    } else if n > 40_000 {
+        (40_000_000 / n.max(1)).clamp(4 * nev + 24, 160)
     } else {
         (60_000_000 / n.max(1)).clamp(4 * nev + 24, 600)
     };
@@ -222,6 +224,8 @@ pub fn eigs_general(
     };
     let mut cycles = 0usize;
     let mut matvecs = 0usize;
+    let mut restarts = 0usize;
+    let max_restarts = if n > 40_000 { 24 } else { 8 };
     loop {
         cycles += 1;
         crate::progress::check()?;
@@ -362,13 +366,112 @@ pub fn eigs_general(
             out.vectors.push(x);
         }
         all_ok &= out.values.len() == nev;
-        if all_ok || e + p > max_dim {
-            out.converged = all_ok;
+        if all_ok {
+            out.converged = true;
             finish_residuals(&mut out);
-            if let (Some(t), true) = (ticket, all_ok) {
+            if let Some(t) = ticket {
                 t.finish(out.vectors.iter().map(Vec::as_slice), cycles);
             }
             return Ok(out);
+        }
+        if e + p > max_dim {
+            if restarts >= max_restarts || e <= 2 * p {
+                out.converged = false;
+                finish_residuals(&mut out);
+                return Ok(out);
+            }
+            restarts += 1;
+            // Explicit thick-Ritz restart: orthonormalize leading real Ritz coefficient vectors in `R^e`,
+            // linearly combine `(V, OV)` with zero extra triangular solves, and advance from residuals.
+            let keep_target = (2 * nev).max(nev + p).min(e.saturating_sub(p)).max(nev);
+            let mut coef_cols: Vec<Vec<f64>> = Vec::with_capacity(keep_target);
+            for &k in &idx {
+                if coef_cols.len() >= keep_target {
+                    break;
+                }
+                let (_, im) = ritz[k].value;
+                if im.abs() > 10.0 * opts.tol * ritz[k].value.0.hypot(im) {
+                    // Preserve real/imag subspace of wanted complex pair without splitting.
+                    let (yr, yi): (Vec<f64>, Vec<f64>) =
+                        ritz[k].vector.iter().map(|z| (z.0, z.1)).unzip();
+                    coef_cols.push(yr);
+                    if coef_cols.len() < keep_target {
+                        coef_cols.push(yi);
+                    }
+                    continue;
+                }
+                let big = ritz[k]
+                    .vector
+                    .iter()
+                    .copied()
+                    .fold((0.0f64, 0.0f64), |m, z| {
+                        if z.0.hypot(z.1) > m.0.hypot(m.1) {
+                            z
+                        } else {
+                            m
+                        }
+                    });
+                let mag = big.0.hypot(big.1).max(1e-300);
+                let (cr, ci) = (big.0 / mag, -big.1 / mag);
+                coef_cols.push(ritz[k].vector.iter().map(|z| z.0 * cr - z.1 * ci).collect());
+            }
+            let mut q_cols: Vec<Vec<f64>> = Vec::with_capacity(coef_cols.len());
+            for mut col in coef_cols {
+                let norm0: f64 = col.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if norm0 <= 1e-300 {
+                    continue;
+                }
+                for _ in 0..2 {
+                    for q in &q_cols {
+                        let d: f64 = q.iter().zip(&col).map(|(a, b)| a * b).sum();
+                        for (c_i, &q_i) in col.iter_mut().zip(q) {
+                            *c_i -= d * q_i;
+                        }
+                    }
+                }
+                let nrm: f64 = col.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if nrm > 1e-10 * norm0 && nrm > 0.0 {
+                    col.iter_mut().for_each(|x| *x /= nrm);
+                    q_cols.push(col);
+                }
+            }
+            if q_cols.is_empty() {
+                out.converged = false;
+                finish_residuals(&mut out);
+                return Ok(out);
+            }
+            let v_new: Vec<Vec<f64>> = q_cols.iter().map(|q| par_combine(&v[..e], q, n)).collect();
+            let ov_new: Vec<Vec<f64>> =
+                q_cols.iter().map(|q| par_combine(&ov[..e], q, n)).collect();
+            let k_kept = v_new.len();
+            let mut h_new = vec![vec![0.0; k_kept]; k_kept];
+            for j in 0..k_kept {
+                let col = par_dots(&v_new, &ov_new[j]);
+                for i in 0..k_kept {
+                    h_new[i][j] = col[i];
+                }
+            }
+            let mut next_cand: Vec<Vec<f64>> = Vec::with_capacity(p);
+            for c_idx in 0..k_kept {
+                if next_cand.len() >= p {
+                    break;
+                }
+                let mut r_vec = ov_new[c_idx].clone();
+                let coef_r: Vec<f64> = (0..k_kept).map(|i| h_new[i][c_idx]).collect();
+                par_subtract(&mut r_vec, &v_new, &coef_r);
+                let rn = dot(&r_vec, &r_vec).sqrt();
+                if rn > opts.tol {
+                    next_cand.push(r_vec);
+                }
+            }
+            if next_cand.is_empty() {
+                next_cand.push(ov_new[k_kept - 1].clone());
+            }
+            v = v_new;
+            ov = ov_new;
+            h = h_new;
+            cand = next_cand;
+            continue;
         }
         cand = (before..e).map(|j| ov[j].clone()).collect();
         if cand.is_empty() {
@@ -504,5 +607,39 @@ mod tests {
                 "par_subtract differs between 1 and 8 threads"
             );
         }
+    }
+
+    #[test]
+    fn eigs_general_restarts_cleanly_under_tight_max_dim() {
+        let n = 80usize;
+        let mut trips = Vec::new();
+        for i in 0..n {
+            trips.push((i, i, 2.0 + (i as f64) * 0.25));
+            if i + 1 < n {
+                trips.push((i, i + 1, -0.7));
+                trips.push((i + 1, i, -0.45));
+            }
+        }
+        let a = Csr::from_triplets(n, n, &trips).unwrap();
+        let b = Csr::from_triplets(n, n, &(0..n).map(|i| (i, i, 1.0)).collect::<Vec<_>>()).unwrap();
+        let opts = EigOpts {
+            tol: 1e-9,
+            max_dim: 24,
+            block: 2,
+        };
+        let p1 = in_pool(1, || {
+            eigs_general(&a, &b, 1.5, 4, &opts).expect("serial restarted arnoldi")
+        });
+        let p4 = in_pool(4, || {
+            eigs_general(&a, &b, 1.5, 4, &opts).expect("4-thread restarted arnoldi")
+        });
+        assert!(p1.converged);
+        assert_eq!(p1.values.len(), 4);
+        assert!(p1.residuals.iter().all(|&r| r < 1e-7));
+        assert_eq!(
+            p1.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            p4.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "restarted arnoldi_real must remain bit-identical across thread counts"
+        );
     }
 }

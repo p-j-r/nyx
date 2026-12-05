@@ -724,7 +724,7 @@ impl FemcoreMesher {
                     }
                 }
                 let sizes = femcore::meshing::geomdrive3::Sizes3 { region_h, skip };
-                let mesh = femcore::meshing::mesher::sweep_model_3d_axis(
+                let mesh = femcore::meshing::mesher::sweep_model_3d_axis_with_curved(
                     &ev,
                     &labels,
                     s.h * scale_factor,
@@ -733,6 +733,7 @@ impl FemcoreMesher {
                     &sizes,
                     &ls,
                     sweep_axis,
+                    s.curved,
                 )
                 .map_err(mesh_error)?;
                 let ev_arc = Arc::new(ev);
@@ -779,7 +780,14 @@ impl FemcoreMesher {
             // numbered in the order of their coordinates, so that opposite side walls of a periodic cell are cut the same way
             // and a Floquet condition can pair them (`sort_nodes`)
             sm = femcore::meshing::geomdrive::sort_nodes(&sm);
-            sm = femcore::meshing::mesher::extrude_axis_with_remap(&sm, &ls, 0.0, sweep_axis).map_err(mesh_error)?;
+            sm = femcore::meshing::mesher::extrude_axis_with_remap_periodic(
+                &sm,
+                &ls,
+                0.0,
+                sweep_axis,
+                Some((&eval, &labels)),
+            )
+            .map_err(mesh_error)?;
             let swept_report = update_report_for_2d_sweep(report, &sm, &labels);
             return Ok(MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis))?.with_report(swept_report));
         }

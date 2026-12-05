@@ -548,6 +548,7 @@ fn explicit_protected_facet_labels(spec: &Problem) -> BTreeSet<i32> {
     for bc in &spec.bcs {
         match bc.kind {
             BcKind::Fixed { .. }
+            | BcKind::Symmetry { .. }
             | BcKind::LowReflecting
             | BcKind::Ground
             | BcKind::Potential(_)
@@ -892,6 +893,9 @@ pub(crate) fn real_quad_norm(m1: &Csr, u: &[C], n1: usize, d: usize) -> f64 {
 
 pub fn solve_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
     let t0 = Instant::now();
+    crate::solid::check_labels_pub(mesh, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
     let asm = assemble_solid_pml(mesh, spec)?;
     let solved = solve_pml_modes(&asm)?;
     let r = pml_fields(mesh, &asm, &solved)?;
@@ -1024,6 +1028,8 @@ pub fn solve_solid_pml_mixed(
         return Err("PML needs the Eigenfrequency study".into());
     };
     crate::solid::mixed_check_boundary_labels(mixed, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
 
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(mixed, space);
@@ -1277,6 +1283,9 @@ pub struct PmlSolve {
 
 pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAssembly, String> {
     check_simplex_straight(mesh)?;
+    crate::solid::check_labels_pub(mesh, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
     let order = spec.order;
     let mut st = setup(mesh, spec)?;
     let (d, n1) = (st.d, st.n1);

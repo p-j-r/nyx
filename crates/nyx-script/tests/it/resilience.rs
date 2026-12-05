@@ -28,6 +28,7 @@ fn opts(root: &std::path::Path) -> Options {
     Options {
         root: root.to_path_buf(),
         worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        on_print: None,
     }
 }
 

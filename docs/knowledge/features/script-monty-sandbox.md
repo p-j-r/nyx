@@ -26,6 +26,7 @@ decisions:
 - Executes `.nys` Python-syntax scripts inside memory-bounded pure-Rust Monty worker processes (`local_pool` + OS Landlock/seccomp/Win32 mitigations; `nyx-script-worker` must sit next to caller).
 - Every command file-path argument is registered in `path_guard::PATH_ARGS` (`test/path_guard`) and confined against symlinks, reparse points, ADS, and traversal.
 - Outbound network commands (`fetch_material`, live search), `open`/`os`/`pathlib`, clock access, and destructive commands (unless explicitly permitted) are blocked inside scripts.
+- `Options::on_print` streams live print fragments synchronously and `host::run_with_params` seeds initial `params` (`nyx run --param/--params`).
 - Traced formulas prevent branch-on-symbolic-point (`if`/`while` on `p`).
 
 ## Known Limits

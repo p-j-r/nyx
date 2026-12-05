@@ -299,3 +299,68 @@ fn parallel_plate_cavity_dc_cohomology_warning_and_f_min_recovers_tm10_to_tm20()
         assert!((gj - gt).abs() <= 1e-9 * gt, "{got_json:?} vs {got:?}");
     }
 }
+
+#[test]
+fn cavity_exclude_static_mixed_fp32_ams_jd_and_symmetry_bc() {
+    use nyx_physics::{BcSpec, Ctx, Error, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec};
+    use serde_json::json;
+
+    let (a, b, d) = (0.04, 0.03, 0.02);
+    let mesh = common::block(a, b, d, 5, 4, 3);
+    let exact_full = cavity_modes(a, b, d, 20e9);
+    let exact_half = half_box_modes(a, b, d, 25e9);
+
+    // 1. solver = "mixed_fp32" and "ams_jd"
+    for solver_name in ["mixed_fp32", "ams_jd"] {
+        let mut p = spec(1, 0.9 * exact_full[0], 2);
+        p.cavity_solver = solver_name.into();
+        let r = common::solve(&mesh, &p).unwrap();
+        assert!(!r.solutions.is_empty(), "{solver_name}: no modes returned");
+        let f0 = r.solutions[0].value.unwrap();
+        assert!((f0 / exact_full[0] - 1.0).abs() < 3e-2, "{solver_name}: f0={f0:.4e} vs exact {:.4e}", exact_full[0]);
+    }
+
+    // 2. exclude_static = true filters DC modes on periodic phase=0 guide_cell
+    let guide_mesh = common::block(0.03, 0.01, 0.015, 4, 2, 2);
+    let f_te10 = 0.5 * C0 / 0.03;
+    let mut p_static = spec(1, 0.9 * f_te10, 2);
+    p_static.periodic = vec![Periodic { source: vec![2], dest: vec![5], phase: 0.0 }];
+    p_static.cavity_exclude_static = true;
+    let r_st = common::solve(&guide_mesh, &p_static).unwrap();
+    assert!(
+        r_st.solutions.iter().all(|s| s.value.unwrap() > 0.1 * f_te10),
+        "exclude_static must drop DC f~0 modes: {:?}",
+        r_st.solutions.iter().map(|s| s.value).collect::<Vec<_>>()
+    );
+
+    // 3. "symmetry" BC via ProblemSpec (`even` -> PMC matching half_box_modes, `odd` -> PEC matching exact_full)
+    struct BoxRes;
+    impl LabelResolver for BoxRes {
+        fn domains(&self, r: &str) -> Result<Vec<i32>, Error> {
+            match r {
+                "box" => Ok(vec![1]),
+                _ => Ok(vec![]),
+            }
+        }
+        fn boundaries(&self, b: &str) -> Result<Vec<i32>, Error> {
+            match b {
+                "top" => Ok(vec![4]),
+                _ => Ok(vec![]),
+            }
+        }
+    }
+    let ex = Mesh::from_solver_mesh(&mesh).unwrap();
+    let mut sp_even = ProblemSpec::new("ems", 2, "cavity");
+    sp_even.study.params = json!({ "n_modes": 3, "f_search": 0.9 * exact_half[0] });
+    sp_even.materials.insert("box".into(), MaterialAssign::Props([("eps_r".into(), 1.0), ("mu_r".into(), 1.0)].into()));
+    sp_even.bcs.push(BcSpec { kind: "symmetry".into(), on: "top".into(), params: json!({ "parity": "even" }) });
+    let r_even = nyx_ems::Ems.solve(&ex, &sp_even, &mut Ctx::new(&BoxRes)).unwrap();
+    assert!((r_even.solutions[0].value.unwrap() / exact_half[0] - 1.0).abs() < 3e-3);
+
+    let mut sp_odd = ProblemSpec::new("ems", 2, "cavity");
+    sp_odd.study.params = json!({ "n_modes": 2, "f_search": 0.9 * exact_full[0] });
+    sp_odd.materials.insert("box".into(), MaterialAssign::Props([("eps_r".into(), 1.0), ("mu_r".into(), 1.0)].into()));
+    sp_odd.bcs.push(BcSpec { kind: "symmetry".into(), on: "top".into(), params: json!({ "parity": "odd" }) });
+    let r_odd = nyx_ems::Ems.solve(&ex, &sp_odd, &mut Ctx::new(&BoxRes)).unwrap();
+    assert!((r_odd.solutions[0].value.unwrap() / exact_full[0] - 1.0).abs() < 3e-3);
+}

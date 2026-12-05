@@ -1,4 +1,4 @@
-# `nyx 0.3.1` Verified `.nys` Starter Recipes
+# `nyx 0.5.0` Verified `.nys` Starter Recipes
 
 Every code block below is verified against `nyx.exe check` (`exit 0`), uses strict SI units (`m`, `Hz`, `K`, `W`, `F`, `H`, `Ohm`), and encodes the solver-selection guardrails from `SKILL.md` and `resources/solver_matrix.json`.
 
@@ -250,6 +250,7 @@ nyx.set_param(name="h_core", value=220e-9)
 nyx.add_rect(name="clad", min=[-2.0e-6, -2.0e-6], max=[2.0e-6, 2.0e-6])
 nyx.add_rect(name="box", min=[-2.0e-6, -2.0e-6], max=[2.0e-6, 0.0])
 nyx.add_rect(name="core", min=["-w/2", 0.0], max=["w/2", "h_core"])
+nyx.add_rect(name="win", min=[-1.5e-6, -1.5e-6], max=[1.5e-6, 1.5e-6])
 nyx.add_overlay(
     regions=[
         {"name": "Air", "input": "clad"},
@@ -257,7 +258,7 @@ nyx.add_overlay(
         {"name": "Si", "input": "core"},
     ]
 )
-nyx.add_pml(window=[-1.5e-6, -1.5e-6, 1.5e-6, 1.5e-6], thickness=0.5e-6, layers=6)
+nyx.add_pml(window="win", thickness=0.5e-6, layers=6)
 
 nyx.add_physics(
     physics="ems",
@@ -268,7 +269,7 @@ nyx.add_physics(
 nyx.set_material(physics="ems", region="Si", material="silicon")
 nyx.set_material(physics="ems", region="BOX*", material="silica")
 nyx.set_material(physics="ems", region="Air*", material={"eps_r": 1.0})
-nyx.add_condition(physics="ems", on="pml*", kind="pml", params={"auto_scale": True})
+nyx.add_pml_conditions(physics="ems", auto_scale=True)
 
 nyx.set_mesh(h=2.0e-7, adapt_scale=0.6, physics_sizing=True, points_per_wavelength=6, pml_mode="auto")
 cost = nyx.mesh_build()
@@ -345,9 +346,9 @@ sbs = nyx.analyse(
         "mechanical_physics": "sms",
         "optical_slot": "pump",
         "stokes_slot": "stokes",
-        "optical_mode": 0,
-        "stokes_mode": 0,
-        "mechanical_mode": 0,
+        "optical_mode_index": 0,
+        "stokes_mode_index": 0,
+        "mechanical_mode_index": 0,
         "scattering": "backward",
         "q_mech": 1000.0,
     },

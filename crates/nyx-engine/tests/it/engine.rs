@@ -540,3 +540,520 @@ fn base_library_changes_invalidate_problem_key_and_set_project_clears_checks() {
     );
     let _ = std::fs::remove_dir_all(&lib_dir);
 }
+
+#[test]
+fn p6_dfs_ems_seeding_thermo_optic_and_mode_volume() {
+    let lib_dir = temp("p6-thermo-optic");
+    std::fs::write(
+        lib_dir.join("thermo_si.toml"),
+        "format = 2\nname = \"thermo_si\"\nreference_temperature = \"300 K\"\n[thermal]\nconductivity = \"148 W/(m*K)\"\n[optical]\nmodel = \"constant\"\nn = 3.48\ndn_dT = \"1.87e-4 1/K\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lib_dir.join("thermo_sio2.toml"),
+        "format = 2\nname = \"thermo_sio2\"\nreference_temperature = \"300 K\"\n[thermal]\nconductivity = \"1.4 W/(m*K)\"\n[optical]\nmodel = \"constant\"\nn = 1.44\ndn_dT = \"1.0e-5 1/K\"\n",
+    )
+    .unwrap();
+    let lib = femcore::material::Library::load_dir(&lib_dir).unwrap();
+
+    let build_waveguide = |temp_k: f64| -> Engine {
+        let mut e = Engine::new();
+        e.set_base_library(lib.clone());
+        call(&mut e, "project_new", json!({ "title": "thermo-wg", "dim": 2, "h": 0.12e-6 }));
+        call(&mut e, "add_rect", json!({ "name": "clad", "min": [-1.2e-6, -0.8e-6], "max": [1.2e-6, 0.8e-6] }));
+        call(&mut e, "add_rect", json!({ "name": "core", "min": [-0.25e-6, -0.11e-6], "max": [0.25e-6, 0.11e-6] }));
+        call(
+            &mut e,
+            "add_overlay",
+            json!({
+                "regions": [
+                    { "name": "clad", "input": "clad" },
+                    { "name": "core", "input": "core" }
+                ]
+            }),
+        );
+        call(&mut e, "add_physics", json!({ "physics": "dfs", "study": "heat_stationary", "order": 1 }));
+        call(&mut e, "set_material", json!({ "physics": "dfs", "region": "core", "material": "thermo_si" }));
+        call(&mut e, "set_material", json!({ "physics": "dfs", "region": "clad", "material": "thermo_sio2" }));
+        call(
+            &mut e,
+            "add_condition",
+            json!({ "physics": "dfs", "on": "outer", "kind": "temperature", "params": { "value": temp_k } }),
+        );
+
+        let freq = 299_792_458.0 / 1.55e-6;
+        call(
+            &mut e,
+            "add_physics",
+            json!({
+                "physics": "ems",
+                "study": "modes",
+                "order": 1,
+                "study_params": { "freq": freq, "n_target": 2.4, "n_modes": 1 }
+            }),
+        );
+        call(&mut e, "set_material", json!({ "physics": "ems", "region": "core", "material": "thermo_si" }));
+        call(&mut e, "set_material", json!({ "physics": "ems", "region": "clad", "material": "thermo_sio2" }));
+        call(&mut e, "add_condition", json!({ "physics": "ems", "on": "outer", "kind": "pec" }));
+        e
+    };
+
+    // Resolving dfs + ems together must not trigger a false dependency cycle.
+    let mut e = build_waveguide(320.0);
+    let chk = call(&mut e, "check_project", json!({}));
+    assert_eq!(chk["ok"], json!(true));
+
+    // Solving ems before dfs warns about missing upstream result and omits upstream_used.
+    let cold_ems = call(&mut e, "solve_run", json!({ "physics": "ems", "wait": true }));
+    assert!(cold_ems.get("upstream_used").is_none(), "unexpected upstream_used: {cold_ems}");
+    let warns = cold_ems["warnings"].as_array().expect("missing-upstream warning");
+    assert!(
+        warns.iter().any(|w| w.as_str().is_some_and(|s| s.contains("dfs"))),
+        "expected missing dfs warning, got {warns:?}"
+    );
+
+    // Solving dfs then ems sequentially transfers T and reports upstream_used: ["dfs"].
+    call(&mut e, "solve_run", json!({ "physics": "dfs", "wait": true }));
+    let seeded_ems = call(&mut e, "solve_run", json!({ "physics": "ems", "wait": true }));
+    assert_eq!(seeded_ems["upstream_used"], json!(["dfs"]));
+    assert!(seeded_ems.get("warnings").is_none(), "unexpected warnings: {seeded_ems}");
+
+    let to_rep = call(&mut e, "analyse", json!({ "analysis": "thermo_optic", "physics": "ems" }));
+    assert!(
+        (to_rep["wavelength_m"].as_f64().unwrap() - 1.55e-6).abs() < 1e-12,
+        "unexpected wavelength_m in thermo_optic: {to_rep}"
+    );
+    let dn_eff_dt = to_rep["dn_eff_dT_per_k"].as_f64().expect("dn_eff_dT_per_k");
+    assert!(dn_eff_dt.is_finite() && dn_eff_dt > 0.0, "expected positive dn_eff_dT, got {dn_eff_dt}");
+    assert!(to_rep["delta_n_eff"].as_f64().is_some_and(f64::is_finite));
+
+    // Compare against finite-difference n_eff between T=300 K and T=320 K.
+    let mut e300 = build_waveguide(300.0);
+    call(&mut e300, "solve_run", json!({ "physics": "dfs", "wait": true }));
+    call(&mut e300, "solve_run", json!({ "physics": "ems", "wait": true }));
+    let info300 = call(&mut e300, "result_info", json!({ "physics": "ems" }));
+    let info320 = call(&mut e, "result_info", json!({ "physics": "ems" }));
+    let eig0 = |info: &serde_json::Value| -> f64 {
+        info[0]["solutions"][0]["eigenvalue"][0]
+            .as_f64()
+            .or_else(|| info[0]["solutions"][0]["value"].as_f64())
+            .expect("mode n_eff")
+    };
+    let n300 = eig0(&info300);
+    let n320 = eig0(&info320);
+    let fd_dn_dt = (n320 - n300) / 20.0;
+    assert!(fd_dn_dt > 0.0, "higher T must raise effective index via positive dn/dT: {n300} -> {n320}");
+    let rel_diff = (dn_eff_dt - fd_dn_dt).abs() / fd_dn_dt.abs().max(1e-12);
+    assert!(rel_diff < 0.25, "perturbation dn_eff/dT ({dn_eff_dt:.3e}) should agree with finite diff ({fd_dn_dt:.3e})");
+
+    let mv = call(&mut e, "analyse", json!({ "analysis": "mode_volume", "physics": "ems" }));
+    let a_eff = mv["a_eff_m2"].as_f64().expect("a_eff_m2");
+    assert!(a_eff.is_finite() && a_eff > 0.0, "expected positive a_eff_m2, got {a_eff}");
+    assert!(mv["localisation_fraction"].as_f64().is_some_and(f64::is_finite));
+    let core_loc = mv["confinement_by_domain"]["core"].as_f64().expect("core confinement");
+    assert!(core_loc > 0.0 && core_loc <= 1.0, "unexpected core confinement: {core_loc}");
+
+    let _ = std::fs::remove_dir_all(&lib_dir);
+}
+
+#[test]
+fn p6_optomechanics_scan_modes_and_one_based_error() {
+    let mut e = Engine::new();
+    call(&mut e, "project_new", json!({ "title": "optomech-scan", "dim": 2, "h": 0.16e-6 }));
+    call(&mut e, "add_rect", json!({ "name": "core", "min": [0.0, 0.0], "max": [0.8e-6, 0.4e-6] }));
+    call(&mut e, "add_overlay", json!({ "regions": [{ "name": "core", "input": "core" }] }));
+
+    let freq = 299_792_458.0 / 1.55e-6;
+    call(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "modes",
+            "order": 1,
+            "study_params": { "freq": freq, "n_target": 3.0, "n_modes": 1 }
+        }),
+    );
+    call(&mut e, "set_material", json!({ "physics": "ems", "region": "core", "material": "silicon" }));
+    call(&mut e, "add_condition", json!({ "physics": "ems", "on": "outer", "kind": "pec" }));
+
+    // Unclamped free-free 2D beam produces rigid-body zero modes + elastic modes.
+    call(
+        &mut e,
+        "add_physics",
+        json!({ "physics": "sms", "study": "eigenfrequency", "order": 1, "study_params": { "n_modes": 6, "f_search": 1.0e8 } }),
+    );
+    call(&mut e, "set_material", json!({ "physics": "sms", "region": "core", "material": "silicon" }));
+
+    call(&mut e, "solve_run", json!({ "physics": "ems", "wait": true }));
+    call(&mut e, "solve_run", json!({ "physics": "sms", "wait": true }));
+
+    let bad = e
+        .call(
+            "analyse",
+            &json!({
+                "analysis": "optomechanics",
+                "physics": "sms",
+                "params": { "optical_physics": "ems", "optical_mode": 0 }
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(bad.contains("optical_mode_index"), "expected optical_mode_index hint, got: {bad}");
+
+    let scan = call(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "optomechanics",
+            "physics": "sms",
+            "params": { "optical_physics": "ems", "optical_mode": 1, "scan_modes": true }
+        }),
+    );
+    assert!(
+        scan["rigid_body_modes_skipped"].as_u64().is_some_and(|n| n >= 1),
+        "expected skipped rigid body modes: {scan}"
+    );
+    assert!(scan["modes"].as_array().is_some_and(|m| !m.is_empty()), "expected non-empty scanned modes: {scan}");
+}
+
+#[test]
+fn p6_eager_conditions_set_condition_and_pml_proximity_warning() {
+    let mut e = Engine::new();
+    call(&mut e, "project_new", json!({ "title": "cond-pml", "dim": 2, "h": 0.3e-6 }));
+    call(&mut e, "add_rect", json!({ "name": "domain", "min": [-2.0e-6, -1.0e-6], "max": [2.0e-6, 1.0e-6] }));
+    call(&mut e, "add_rect", json!({ "name": "core", "min": [0.9e-6, -0.25e-6], "max": [1.3e-6, 0.25e-6] }));
+    call(&mut e, "add_rect", json!({ "name": "pml_r", "min": [1.5e-6, -1.0e-6], "max": [2.0e-6, 1.0e-6] }));
+    call(
+        &mut e,
+        "add_overlay",
+        json!({
+            "regions": [
+                { "name": "clad", "input": "domain" },
+                { "name": "core", "input": "core" },
+                { "name": "pml_r", "input": "pml_r" }
+            ]
+        }),
+    );
+
+    let freq = 299_792_458.0 / 1.55e-6;
+    call(
+        &mut e,
+        "add_physics",
+        json!({ "physics": "ems", "study": "modes", "order": 1, "study_params": { "freq": freq, "n_target": 2.4, "n_modes": 1 } }),
+    );
+    call(&mut e, "set_material", json!({ "physics": "ems", "region": "core", "material": { "eps_r": 12.0 } }));
+    call(&mut e, "set_material", json!({ "physics": "ems", "region": "clad", "material": { "eps_r": 1.0 } }));
+    call(&mut e, "set_material", json!({ "physics": "ems", "region": "pml_r", "material": { "eps_r": 1.0 } }));
+    call(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": "pml_r", "kind": "pml", "params": { "x": "plus", "y": "off", "z": "off", "coord": "cartesian" } }),
+    );
+
+    let bad_kind =
+        e.call("add_condition", &json!({ "physics": "ems", "on": "outer", "kind": "pecc" })).unwrap_err().to_string();
+    assert!(bad_kind.contains("did you mean"), "expected kind typo suggestion: {bad_kind}");
+    let bad_on = e
+        .call(
+            "add_condition",
+            &json!({ "physics": "ems", "on": "coree", "kind": "pml", "params": { "x": "plus", "y": "off", "z": "off", "coord": "cartesian" } }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(bad_on.contains("did you mean"), "expected target typo suggestion: {bad_on}");
+
+    // Core sits 0.2 um from pml_r (< 0.8 * 1.55 um = 1.24 um) -> warning emitted.
+    let chk_close = call(&mut e, "check_project", json!({}));
+    let warns = chk_close["warnings"].as_array().expect("warnings array");
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("PML proximity warning") && s.contains("0.8 * lambda_0"))),
+        "expected PML proximity warning, got {warns:?}"
+    );
+
+    // Move core >= 1.5 um from pml_r -> warning disappears.
+    let mut e_far = Engine::new();
+    call(&mut e_far, "project_new", json!({ "title": "cond-pml-far", "dim": 2, "h": 0.3e-6 }));
+    call(&mut e_far, "add_rect", json!({ "name": "domain", "min": [-2.0e-6, -1.0e-6], "max": [2.0e-6, 1.0e-6] }));
+    call(&mut e_far, "add_rect", json!({ "name": "core", "min": [-0.6e-6, -0.25e-6], "max": [-0.1e-6, 0.25e-6] }));
+    call(&mut e_far, "add_rect", json!({ "name": "pml_r", "min": [1.5e-6, -1.0e-6], "max": [2.0e-6, 1.0e-6] }));
+    call(
+        &mut e_far,
+        "add_overlay",
+        json!({
+            "regions": [
+                { "name": "clad", "input": "domain" },
+                { "name": "core", "input": "core" },
+                { "name": "pml_r", "input": "pml_r" }
+            ]
+        }),
+    );
+    call(
+        &mut e_far,
+        "add_physics",
+        json!({ "physics": "ems", "study": "modes", "order": 1, "study_params": { "freq": freq, "n_target": 2.4, "n_modes": 1 } }),
+    );
+    call(&mut e_far, "set_material", json!({ "physics": "ems", "region": "core", "material": { "eps_r": 12.0 } }));
+    call(&mut e_far, "set_material", json!({ "physics": "ems", "region": "clad", "material": { "eps_r": 1.0 } }));
+    call(&mut e_far, "set_material", json!({ "physics": "ems", "region": "pml_r", "material": { "eps_r": 1.0 } }));
+    call(
+        &mut e_far,
+        "add_condition",
+        json!({ "physics": "ems", "on": "pml_r", "kind": "pml", "params": { "x": "plus", "y": "off", "z": "off", "coord": "cartesian" } }),
+    );
+    let chk_far = call(&mut e_far, "check_project", json!({}));
+    assert_eq!(chk_far["warnings"].as_array().map(Vec::len), Some(0));
+
+    // Preserve engine.rs:463-467 and test set_condition upsert by (kind, on) and index.
+    call(&mut e, "add_physics", json!({ "physics": "dfs", "study": "heat_stationary", "order": 1 }));
+    let ins = call(
+        &mut e,
+        "set_condition",
+        json!({ "physics": "dfs", "on": "outer", "kind": "temperature", "params": { "value": 300.0 } }),
+    );
+    assert_eq!(ins["index"], json!(0));
+    assert_eq!(ins["replaced"], json!(false));
+    let upd_same = call(
+        &mut e,
+        "set_condition",
+        json!({ "physics": "dfs", "on": "outer", "kind": "temperature", "params": { "value": 310.0 } }),
+    );
+    assert_eq!(upd_same["index"], json!(0));
+    assert_eq!(upd_same["replaced"], json!(true));
+    let upd_idx = call(
+        &mut e,
+        "set_condition",
+        json!({ "physics": "dfs", "on": "outer", "kind": "temperature", "index": 0, "params": { "value": 320.0 } }),
+    );
+    assert_eq!(upd_idx["index"], json!(0));
+    assert_eq!(upd_idx["replaced"], json!(true));
+    assert_eq!(e.project().spec("dfs").unwrap().bcs.len(), 1);
+
+    // Cross-physics BC kind accepted eagerly (`engine.rs:463-467` contract) and rejected at solve time.
+    let mut e_dfs = Engine::new();
+    call(&mut e_dfs, "project_new", json!({ "title": "dfs-ground", "dim": 2, "h": 0.2 }));
+    call(&mut e_dfs, "add_rect", json!({ "name": "body", "min": [0.0, 0.0], "max": [1.0, 1.0] }));
+    call(&mut e_dfs, "add_overlay", json!({ "regions": [{ "name": "body", "input": "body" }] }));
+    call(&mut e_dfs, "add_physics", json!({ "physics": "dfs", "study": "heat_stationary", "order": 1 }));
+    call(&mut e_dfs, "set_material", json!({ "physics": "dfs", "region": "body", "material": "silicon" }));
+    call(&mut e_dfs, "add_condition", json!({ "physics": "dfs", "on": "outer", "kind": "ground" }));
+    let solve_err = e_dfs.call("solve_run", &json!({ "physics": "dfs", "wait": true })).unwrap_err().to_string();
+    assert!(
+        solve_err.contains("not a heat-transfer boundary condition"),
+        "expected heat-transfer solve rejection, got: {solve_err}"
+    );
+}
+
+#[test]
+fn p6_geometry_names_sweep_ends_periodic_expr_and_add_lattice() {
+    assert_eq!(nyx_engine::geomdesc::all().len(), 27, "geom::Op descriptor count must stay 27");
+
+    // 3D swept unit cell with symbolic phase "kx * a" and hexagonal lattice macro.
+    let mut e = Engine::new();
+    call(&mut e, "project_new", json!({ "title": "bloch-expr", "dim": 3, "h": 0.16e-6 }));
+    call(&mut e, "set_param", json!({ "name": "a", "value": 0.4e-6 }));
+    call(&mut e, "set_param", json!({ "name": "kx", "value": 0.0 }));
+    call(&mut e, "add_box", json!({ "name": "cell", "min": [0.0, 0.0, 0.0], "max": [0.4e-6, 0.4e-6, 0.2e-6] }));
+    call(&mut e, "add_overlay", json!({ "regions": [{ "name": "cell", "input": "cell" }] }));
+    call(&mut e, "set_mesh", json!({ "sweep": [{ "thickness": 0.4e-6, "n": 2 }], "sweep_axis": "Y" }));
+
+    let gnames = call(&mut e, "geometry_names", json!({}));
+    assert_eq!(gnames["sweep_ends"], json!(["ymin", "ymax"]));
+    let bounds = gnames["boundaries"].as_array().unwrap();
+    assert!(bounds.iter().any(|b| b == "ymin"));
+    assert!(bounds.iter().any(|b| b == "ymax"));
+
+    let freq = 299_792_458.0 / 1.55e-6;
+    call(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "bloch",
+            "order": 1,
+            "study_params": { "freq": freq, "n_target": 2.0, "n_modes": 1 }
+        }),
+    );
+    call(&mut e, "set_material", json!({ "physics": "ems", "region": "cell", "material": { "eps_r": 4.0 } }));
+    call(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": "ymin", "kind": "periodic", "params": { "dest": "ymax", "phase": "kx * a" } }),
+    );
+    call(&mut e, "check_project", json!({}));
+    call(&mut e, "solve_run", json!({ "physics": "ems", "wait": true }));
+
+    let sw = call(
+        &mut e,
+        "sweep_run",
+        json!({
+            "name": "kx_band",
+            "physics": "ems",
+            "reuse": "warm",
+            "series": { "cmd": "set_param", "args": { "name": "kx" }, "field": "value", "values": [0.0, 1.0e5] }
+        }),
+    );
+    let sid = sw["sweep"].as_u64().unwrap();
+    let tbl = call(&mut e, "sweep_table", json!({ "sweep": sid, "wait_s": 30 }));
+    assert_eq!(tbl["complete"], json!(true));
+    assert_eq!(tbl["points"].as_array().map(Vec::len), Some(2));
+    let pjson = call(&mut e, "project_json", json!({}))["json"].as_str().unwrap().to_string();
+    assert!(pjson.contains("kx * a"), "symbolic periodic.phase must be preserved in project JSON");
+
+    // 2D hexagonal lattice macro with omit and shift.
+    let mut el = Engine::new();
+    call(&mut el, "project_new", json!({ "title": "lattice", "dim": 2, "h": 0.08e-6 }));
+    let lat = call(
+        &mut el,
+        "add_lattice",
+        json!({
+            "name": "holes",
+            "kind": "hexagonal",
+            "nx": 3,
+            "ny": 2,
+            "pitch": 0.4e-6,
+            "radius": 0.1e-6,
+            "omit": [[1, 1]],
+            "shift": [{ "ij": [1, 0], "dx": 0.02e-6, "dy": -0.01e-6 }]
+        }),
+    );
+    assert_eq!(lat["count"].as_u64(), Some(5));
+    call(&mut el, "add_overlay", json!({ "regions": [{ "name": "holes", "input": "holes" }] }));
+    let ln = call(&mut el, "geometry_names", json!({}));
+    assert!(ln["regions"].as_array().unwrap().iter().any(|r| r["name"] == "holes"));
+}
+
+#[test]
+fn p6_result_info_and_composite_sensitivity_fd_check() {
+    // 1. Degenerate square-cube 3D PEC cavity -> time_convention, Q: null, degeneracy_groups, truncation warning.
+    let mut ec = Engine::new();
+    call(&mut ec, "project_new", json!({ "title": "deg-cavity", "dim": 3, "h": 0.3 }));
+    call(&mut ec, "add_box", json!({ "name": "cav", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] }));
+    call(&mut ec, "add_overlay", json!({ "regions": [{ "name": "cav", "input": "cav" }] }));
+    call(
+        &mut ec,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "cavity",
+            "order": 1,
+            "study_params": { "f_search": 0.2e9, "n_modes": 2 }
+        }),
+    );
+    call(&mut ec, "set_material", json!({ "physics": "ems", "region": "cav", "material": { "eps_r": 1.0 } }));
+    call(&mut ec, "add_condition", json!({ "physics": "ems", "on": "outer", "kind": "pec" }));
+    call(&mut ec, "solve_run", json!({ "physics": "ems", "wait": true }));
+    let rinfo = call(&mut ec, "result_info", json!({ "physics": "ems" }));
+    assert_eq!(rinfo[0]["time_convention"], json!("exp(+j*omega*t)"));
+    assert_eq!(rinfo[0]["solutions"][0]["Q"], Value::Null);
+    assert!(
+        rinfo[0]["degeneracy_groups"].as_array().is_some_and(|g| !g.is_empty()),
+        "square cavity TE10/TE01 pair must form a degeneracy group: {rinfo}"
+    );
+    assert!(
+        rinfo[0]["warnings"]
+            .as_array()
+            .is_some_and(|ws| ws.iter().any(|w| w.as_str().is_some_and(|s| s.contains("degenerate cluster")))),
+        "n_modes=2 ending in degenerate cluster must emit truncation warning: {rinfo}"
+    );
+
+    // 2. 2-port 3D driven waveguide -> structured ports with s21_db.
+    let mut ep = Engine::new();
+    call(&mut ep, "project_new", json!({ "title": "2port", "dim": 3, "h": 0.008 }));
+    call(&mut ep, "add_box", json!({ "name": "wg", "min": [0.0, 0.0, 0.0], "max": [0.02286, 0.02, 0.01016] }));
+    call(&mut ep, "add_overlay", json!({ "regions": [{ "name": "wg", "input": "wg" }] }));
+    call(
+        &mut ep,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "driven",
+            "order": 1,
+            "study_params": { "f_min": 10.5e9, "f_max": 10.5e9, "n_points": 1 }
+        }),
+    );
+    call(&mut ep, "set_material", json!({ "physics": "ems", "region": "wg", "material": { "eps_r": 1.0 } }));
+    call(
+        &mut ep,
+        "add_condition",
+        json!({ "physics": "ems", "on": "outer & !(plane(y = 0) | plane(y = 0.02))", "kind": "pec" }),
+    );
+    call(
+        &mut ep,
+        "add_condition",
+        json!({ "physics": "ems", "on": "outer & plane(y = 0)", "kind": "waveport", "params": { "name": "p_in", "mode": 1 } }),
+    );
+    call(
+        &mut ep,
+        "add_condition",
+        json!({ "physics": "ems", "on": "outer & plane(y = 0.02)", "kind": "waveport", "params": { "name": "p_out", "mode": 1 } }),
+    );
+    call(&mut ep, "solve_run", json!({ "physics": "ems", "wait": true }));
+    let pinfo = call(&mut ep, "result_info", json!({ "physics": "ems" }));
+    assert_eq!(pinfo[0]["ports"]["names"].as_array().map(Vec::len), Some(2));
+    assert!(pinfo[0]["ports"]["s21_db"].as_array().is_some_and(|s| !s.is_empty()), "expected s21_db: {pinfo}");
+
+    // 3. Composite sensitivity (weighted_sum & smooth_min) + central fd_check.
+    let mut es = Engine::new();
+    call(&mut es, "project_new", json!({ "title": "comp-sens", "dim": 2, "h": 0.1e-6 }));
+    call(&mut es, "set_param", json!({ "name": "w", "value": 0.44e-6 }));
+    call(&mut es, "set_param", json!({ "name": "h_c", "value": 0.22e-6 }));
+    call(&mut es, "add_rect", json!({ "name": "clad", "min": [-1.0e-6, -0.8e-6], "max": [1.0e-6, 0.8e-6] }));
+    call(&mut es, "add_rect", json!({ "name": "core", "min": ["-w/2", "-h_c/2"], "max": ["w/2", "h_c/2"] }));
+    call(
+        &mut es,
+        "add_overlay",
+        json!({ "regions": [{ "name": "clad", "input": "clad" }, { "name": "core", "input": "core" }] }),
+    );
+    let freq = 299_792_458.0 / 1.55e-6;
+    call(
+        &mut es,
+        "add_physics",
+        json!({ "physics": "ems", "study": "modes", "order": 1, "study_params": { "freq": freq, "n_target": 2.4, "n_modes": 1 } }),
+    );
+    call(&mut es, "set_material", json!({ "physics": "ems", "region": "core", "material": { "eps_r": 12.1 } }));
+    call(&mut es, "set_material", json!({ "physics": "ems", "region": "clad", "material": { "eps_r": 2.1 } }));
+    call(&mut es, "add_condition", json!({ "physics": "ems", "on": "outer", "kind": "pec" }));
+
+    let params = json!([{ "kind": "param_var", "name": "w" }, { "kind": "param_var", "name": "h_c" }]);
+    let wsum = call(
+        &mut es,
+        "sensitivity_run",
+        json!({
+            "physics": "ems",
+            "objective": {
+                "kind": "weighted_sum",
+                "terms": [
+                    { "weight": 0.7, "objective": { "kind": "effective_index", "mode": 0 } },
+                    { "weight": 0.3, "objective": { "kind": "effective_index", "mode": 0, "target": 2.4 } }
+                ]
+            },
+            "params": params,
+            "fd_check": true
+        }),
+    );
+    let w_err = wsum["fd_check"]["max_rel_err"].as_f64().expect("weighted_sum fd_check max_rel_err");
+    assert!(w_err < 2e-2, "weighted_sum fd_check max_rel_err too high: {w_err}");
+
+    let smin = call(
+        &mut es,
+        "sensitivity_run",
+        json!({
+            "physics": "ems",
+            "objective": {
+                "kind": "smooth_min",
+                "alpha": 10.0,
+                "terms": [
+                    { "kind": "effective_index", "mode": 0 },
+                    { "kind": "effective_index", "mode": 0, "target": 2.4 }
+                ]
+            },
+            "params": params,
+            "fd_check": true
+        }),
+    );
+    let s_err = smin["fd_check"]["max_rel_err"].as_f64().expect("smooth_min fd_check max_rel_err");
+    assert!(s_err < 2e-2, "smooth_min fd_check max_rel_err too high: {s_err}");
+}

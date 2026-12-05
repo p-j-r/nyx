@@ -1,18 +1,18 @@
 ---
 name: nyx-solver-selection
 description: >-
-  Authoritative solver, study, mesh, boundary-condition, and post-solve analysis selection guide for nyx (v0.3.1).
+  Authoritative solver, study, mesh, boundary-condition, and post-solve analysis selection guide for nyx (v0.5.0).
   Use whenever designing, setting up, debugging, or verifying a nyx simulation across superconducting qubits and cQED
   (capacitance, inductance, EPR, Craig-Bampton quantization, S21/BBQ, TLS, UQ), integrated and free-space photonics
-  (2D waveguides, WGM rings/disks, 3D Bloch/photonic crystals, EME tapers/DBRs, driven multi-port/scattering, chi(2)/chi(3)
+  (2D waveguides, WGM rings/disks, 2D bloch_bands, 3D Bloch/photonic crystals, EME tapers/DBRs, driven multi-port/scattering, chi(2)/chi(3)
   nonlinear optics, DGTD, FDTD), optomechanics and Brillouin scattering (FSBS/BSBS, WGM, 3D OMC), solid mechanics/MEMS/piezoelectrics
   (static, PML anchor loss, Akhiezer Q_m, SAW/Lamb, driven mBVD), thermal/conduction, multiphysics loops, or discrete adjoint
   shape/material/topology optimization.
 ---
 
-# `nyx` Solver & Workflow Selection Guide (`nyx 0.3.1`)
+# `nyx` Solver & Workflow Selection Guide (`nyx 0.5.0`)
 
-Use this guide **before** writing a `.nys` script or calling MCP `script_run` to pick the exact `physics`, `study`, `order`, `set_mesh`, boundary conditions (`bc_kinds`), and `analyse` pipeline verified in `nyx 0.3.1`.
+Use this guide **before** writing a `.nys` script or calling MCP `script_run` to pick the exact `physics`, `study`, `order`, `set_mesh`, boundary conditions (`bc_kinds`), and `analyse` pipeline verified in `nyx 0.5.0`.
 
 **Universal conventions:**
 - **Strict SI units everywhere:** metres (`m`), hertz (`Hz`), kelvin (`K`), watts (`W`), farads (`F`), henries (`H`), ohms (`Ohm`), pascals (`Pa`), coulombs (`C`). Never pass unscaled `um`, `nm`, `GHz`, or `THz`.
@@ -40,10 +40,11 @@ Use this guide **before** writing a `.nys` script or calling MCP `script_run` to
 ### 1.2 Integrated & Free-Space Photonics
 | Task / Observable | Physics & Study | Key Settings & `bc_kinds` | Post-Solve `analyse(...)` |
 |---|---|---|---|
-| 2D waveguide modes ($n_{\text{eff}}$, TE/TM, loss, graphene, gyrotropy) | `ems::modes` (`order=2`, `dim=2`) | `freq`, `n_target`, `n_modes`, optional `symmetry`; `pml` for leaky/lossy, `sheet_2d` for graphene | `polarization`, `overlap_beam` |
-| Whispering-gallery microdisk / microring modes | `ems::axisymmetric_modes` (`order=2`, `dim=2`) | `(r, z)` half-plane `x = r`; `f_search`, `azimuthal_order` $m$; cylindrical `pml` | `polarization`, `optomechanics` |
-| 3D periodic SWG waveguide or leaky grating ($n_B, \alpha, n_g$) | `ems::bloch` (`order=2`, `dim=3`) | Fixed `freq`, `n_target`, `brillouin_zone`; `periodic` along `+y` + cladding `pml` | — (`share in <region>`, `n_g` scalars) |
-| 3D photonic crystal cavity / Mie resonator / $k$-point band sweep | `ems::cavity` (`order=2`, `dim=3`) | `sweep_axis="Z"` conformal prisms + `curved=True`; `periodic` / `pml` / `pmc` | `tls_participation` (if needed) |
+| 2D waveguide modes ($n_{\text{eff}}$, TE/TM, loss, graphene, gyrotropy) | `ems::modes` (`order=2`, `dim=2`) | `freq`, `n_target`, `n_modes`, `curved=True` for circular cores, optional `symmetry`; `pml` (`add_pml` + `add_pml_conditions`) for leaky/lossy, `sheet_2d` for graphene | `polarization`, `thermo_optic`, `mode_volume`, `overlap_beam` |
+| 2D photonic-crystal TE/TM band structure $\omega(\mathbf{k})$ | `ems::bloch_bands` (`order=2`, `dim=2`) | `polarization="tm"\|"te"`, `kx`, `kz`, optional out-of-plane `ky`, `k_path` sweep, `curved=True`, `periodic` BCs | — (`v_g` group velocity, bandgap map) |
+| Whispering-gallery microdisk / microring modes | `ems::axisymmetric_modes` (`order=2`, `dim=2`) | `(r, z)` half-plane `x = r`; `f_search`, `azimuthal_order` $m$, `curved=True`; cylindrical `pml` | `polarization` (`axisymmetric_class`), `mode_volume`, `optomechanics` |
+| 3D periodic SWG waveguide or leaky grating ($n_B, \alpha, n_g$) | `ems::bloch` (`order=2`, `dim=3`) | Fixed `freq`, `n_target`, `brillouin_zone`; `periodic` along `+y` + cladding `pml` (`oxide >= 2 um, PML >= 1 um, layers >= 6`) | — (`share in <region>`, `n_g` scalars) |
+| 3D photonic crystal cavity / Mie resonator / $k$-point band sweep | `ems::cavity` (`order=2`, `dim=3`) | `sweep_axis="Z"` conformal prisms + `curved=True`, `exclude_static=True`; `periodic` (`phase` expr) / `pml` / `pmc` / `symmetry` | `mode_volume`, `farfield` (`Q_rad_flux`), `tls_participation` |
 | Long $+y$ tapers, directional couplers, bends, $O(\log N)$ DBRs | `ems::eme` (`order=2`, `dim=3`) | `grid_kind="uniform"|"explicit"|"periodic_subgrid"|"json"`, `num_reps`, `bend_radius`; post-solve `eme_sweep` | `network` |
 | 3D multi-port S-params, diffraction gratings, beam/dipole scattering | `ems::driven` (`order=1..2`, `dim=3`) | `waveport`, `diffraction_port`, `plane_wave`, `gaussian_beam`, `astigmatic_gaussian_beam`, `thin_lens_beam`, `dipole`, `pml` | `network`, `farfield`, `overlap_beam` |
 | 2D nonlinear waveguide $\gamma, A_{\text{eff}}, n_{\text{eff}}(P)$ | `ems::nonlinear_modes` (`order=2`, `dim=2`) | Format-2 `[nonlinear]` TOML; `power_w` / `powers_w`, `mode_index` | — |
@@ -59,13 +60,13 @@ Use this guide **before** writing a `.nys` script or calling MCP `script_run` to
 | 2D waveguide FSBS ($q \approx 0$) | `ems::modes` (`n_target > 0`) | `sms::modes` (`wavevector=0`, `set_mesh(physics="sms", active_domains=["Si"])`) | `scattering="forward"`, `optical_physics="ems"`, `mechanical_physics="sms"` |
 | 2D waveguide BSBS ($q = \beta_p - \beta_s \approx 2\beta_p$) | `ems::modes` (`n_target > 0`; if non-reciprocal/tilted also solve `n_target < 0` + `stash_result(physics="ems", name="stokes")`) | `sms::modes` (`wavevector=q`, `active_domains=["Si"]`) | `scattering="backward"` (+ `stokes_slot="stokes"` when stashed) |
 | 2D axisymmetric WGM Brillouin ($m_p - m_s = M$) | `ems::axisymmetric_modes` (`azimuthal_order=m_p`; optional `m_s` stashed as `stokes`) | `sms::axisymmetric_eigenfrequency` (`azimuthal_order=M`, `active_domains=["Disk"]`) | `axisymmetric=True`, `check_phase_matching=True` ($2\pi r$ weighting) |
-| 3D OMC crystal cavity | `ems::cavity` (`sweep_axis="Z"`, `curved=True`) | `sms::eigenfrequency` (`sweep_axis="Z"`, `active_domains=["Si"]`) | Cross-mesh automatic; solved cavity frequency auto-used (ADR 148 / BUG-OMC-2) |
+| 3D OMC crystal cavity | `ems::cavity` (`sweep_axis="Z"`, `curved=True`) | `sms::eigenfrequency` (`sweep_axis="Z"`, `active_domains=["Si"]`, `min_freq_hz`, `symmetry` BC, `solver="amg_lobpcg"\|"mixed_fp32"`) | Cross-mesh automatic; solved cavity frequency auto-used (ADR 148 / BUG-OMC-2) |
 
 ### 1.4 Solid Mechanics, MEMS & Piezoelectrics
 | Task / Observable | Physics & Study | Key Settings & `bc_kinds` | Post-Solve `analyse(...)` |
 |---|---|---|---|
 | Static stress, deflection, thermomechanical warp, static piezo | `sms::static` (`order=2`) | `plane="strain"|"stress"`, `thermal="imported"`, `piezoelectric="auto"`; `fixed`, `load`, `infinite_element`, `potential`/`ground`/`conductor` | — |
-| 3D resonator modes, PML anchor loss, Akhiezer $Q_m$ | `sms::eigenfrequency` (`order=2`) | `pml(auto_scale=True, clamp_outer=True)`, `low_reflecting`, `periodic`, `fixed`, `ground`/`floating_potential` | — (signed $Q = \operatorname{Re}f / (2\operatorname{Im}f)$) |
+| 3D resonator modes, PML anchor loss, Akhiezer $Q_m$ | `sms::eigenfrequency` (`order=2`) | `pml(auto_scale=True, clamp_outer=True)`, `low_reflecting`, `periodic`, `symmetry`, `fixed`, `ground`/`floating_potential`, `prestress`, `damping`, `min_freq_hz`, `solver="auto"\|"amg_lobpcg"\|"mixed_fp32"` | — (signed $Q = \operatorname{Re}f / (2\operatorname{Im}f)$) |
 | Axisymmetric disk/ring anchor loss & `6mm` piezo | `sms::axisymmetric_eigenfrequency` (`order=2`, `dim=2`) | `(r, z)` half-plane `x = r`; `azimuthal_order`; cylindrical `pml` | — (`layer fraction N`, shares) |
 | 2.5D SAW / Lamb / elastic waveguide dispersion | `sms::modes` (`order=2`, `dim=2`) | `wavevector` $q$ along `+y`; substrate `pml`, `fixed`, `ground` | — |
 | Driven multi-port piezo $Y/Z/S$ & mBVD circuit | `sms::driven` (`order=2`, `dim=2|3`) | `piezoelectric="on"`, `prom_tol=1e-3`, `u_domains=["Piezo", ...]` when embedded in air; `terminal` / `conductor(role="terminal")` + `ground` | `piezo_resonator` (6-param mBVD, $k_t^2, k_{\text{eff}}^2, Q_s, Q_p$), `network` |
@@ -77,8 +78,8 @@ Use this guide **before** writing a `.nys` script or calling MCP `script_run` to
 | Transient heat transfer (BDF2) | `dfs::heat_transient` (`order=2`) | `t_end`, `n_out`, `t0`; unstretched graded diffusion padding (no `infinite_element` / `far_field`) |
 | Steady DC conduction & Joule heating | `dfs::conduction` (`order=2`) | `voltage`, `ground`, `current_density`; exports `dfs.Q_joule` (`heat_source`), imports `dfs.T` for $\sigma(T)$ |
 | Two-way Anderson self-consistent thermal loops | `set_coupled_loop(enabled=True, anderson_m=5, rtol=1e-6, max_iters=25)` | Electrothermal: `dfs::conduction` via `auxiliary={...}` $\leftrightarrow$ `dfs::heat_stationary`. Photothermal: `ems::driven` (`ems.Q_opt`) $\leftrightarrow$ `dfs::heat_stationary` (`dfs.T`) with `source_scale=P_in_W` |
-| One-way multiphysics chains | Automatic in `solve_run` dependency order (cross-mesh supported) | `dfs.T -> ems.temperature` (thermo-optic `modes`/`eme`), `dfs.V -> ems.potential` (gated graphene), `dfs.E -> ems.electric_field` (EO), `sms.S -> ems.strain` (photoelastic), `sms.E -> ems.electric_field` (piezo-EO), `dfs.T -> sms.temperature` (`thermal="imported"`) |
-| Adjoint sensitivities & inverse design | `sensitivity_run` / `optimize_run` | Params: `param_var`, `material_scalar`, `eme_segment_length`, `topology_density` (Helmholtz filter `filter_radius`, SIMP/RAMP). Optimizers: `lbfgs` / `ncg` (unconstrained) or `mma` + `volume_fraction` + `continuation_schedule` (`beta`) |
+| One-way multiphysics chains | Automatic in `solve_run` dependency order (uses active study's `study_exports`) | `dfs.T -> ems.temperature` (thermo-optic `modes`/`eme`, even when solved standalone), `dfs.V -> ems.potential` (gated graphene), `dfs.E -> ems.electric_field` (EO), `sms.S -> ems.strain` (`static`/`driven`), `sms.E -> ems.electric_field` (piezo-EO), `dfs.T -> sms.temperature` (`thermal="imported"`) |
+| Adjoint sensitivities & inverse design | `sensitivity_run` / `optimize_run` | Params: `param_var`, `material_scalar`, `eme_segment_length`, `topology_density` (Helmholtz `filter_radius`, SIMP/RAMP). Composite objectives (`weighted_sum`, `smooth_min`) & central-FD `fd_check`. Optimizers: `lbfgs` / `ncg` / `mma` + `volume_fraction` |
 
 ---
 
@@ -110,11 +111,12 @@ Use this guide **before** writing a `.nys` script or calling MCP `script_run` to
 - **Planar `(x, y)` patterned wafer slabs (photonic/phononic/OMC crystals, etched membranes):** Use **`set_mesh(sweep=[...], sweep_axis="Z")`** to extrude conformal prisms directly from exact 2D CDT edges. This preserves thin acute ($< 80\,\text{nm}$) concave notches where non-swept `mesh_geom_3d` softens mechanical frequencies by $\sim 15\%$.
 - **Waveguide cross-sections in `(x, z)` extruded along propagation axis `+y`:** Keep default **`sweep_axis="Y"`**.
 
-### 2.6 Exact `bc_kinds` & `analyse` Catalog Quick Reference (`nyx 0.3.1`)
+### 2.6 Exact `bc_kinds` & `analyse` Catalog Quick Reference (`nyx 0.5.0`)
 - **`dfs` `bc_kinds` (16):** `potential`, `voltage`, `ground`, `surface_charge`, `current_density`, `terminal`, `open`, `far_field`, `infinite_element`, `temperature`, `flux`, `convection`, `radiation`, `london_sheet`, `current_terminal`, `flux_loop`.
-- **`ems` `bc_kinds` (15):** `pml`, `periodic`, `pmc`, `pec`, `surface_impedance`, `lumped_jj`, `lumped_port`, `waveport`, `sheet_2d`, `diffraction_port`, `plane_wave`, `gaussian_beam`, `astigmatic_gaussian_beam`, `thin_lens_beam`, `dipole`.
-- **`sms` `bc_kinds` (12):** `fixed`, `load`, `low_reflecting`, `pml`, `infinite_element`, `periodic`, `ground`, `potential`, `surface_charge`, `floating_potential`, `terminal`, `conductor`.
-- **All 12 `analyse` IDs:** `polarization`, `capacitance_matrix`, `inductance_matrix`, `epr`, `hamiltonian`, `tls_participation`, `network`, `piezo_resonator`, `uq_cqed`, `farfield`, `overlap_beam`, `optomechanics`.
+- **`ems` `bc_kinds` (16):** `pml`, `periodic`, `pmc`, `pec`, `symmetry`, `surface_impedance`, `lumped_jj`, `lumped_port`, `waveport`, `sheet_2d`, `diffraction_port`, `plane_wave`, `gaussian_beam`, `astigmatic_gaussian_beam`, `thin_lens_beam`, `dipole`.
+- **`sms` `bc_kinds` (13):** `fixed`, `load`, `low_reflecting`, `pml`, `infinite_element`, `periodic`, `symmetry`, `ground`, `potential`, `surface_charge`, `floating_potential`, `terminal`, `conductor`.
+- **All 14 `analyse` IDs:** `polarization`, `capacitance_matrix`, `inductance_matrix`, `epr`, `hamiltonian`, `tls_participation`, `network`, `piezo_resonator`, `uq_cqed`, `farfield`, `overlap_beam`, `thermo_optic`, `mode_volume`, `optomechanics`.
+- **Photonic crystal convenience & sweep helpers:** Use `add_lattice` (hexagonal/square/rectangular with `omit`/`shift`), `set_condition` (replace-by-key or index), parameter expressions on `periodic.phase` / `kx` / `kz`, `result_info` (`time_convention`, `Q`, `n_g`, `multiplicity`, `degeneracy_groups`, `ports.s21_db`), and `mesh_build` (`estimated_dofs` warning above `100_000` DOFs).
 
 ---
 
@@ -130,12 +132,14 @@ Use this guide **before** writing a `.nys` script or calling MCP `script_run` to
 8. **Planar 3D cQED `ems::cavity` meshing discipline:** Keep **`z_coarsen=False`**, **omit `gap_cells`**, enforce a **$\ge 30\,\mu\text{m}$ unrefined exclusion box** around `rank1` `lumped_port`/`lumped_jj` sheets (prevents `krylov_schur` stall), and pin **`dz_min`** (`dz_pin` $\sim 3\text{–}5\,\mu\text{m}$), `max_z_slabs`, and `max_cells`.
 9. **cQED `chi_matrix_Hz` factor-of-2 convention:** Both `epr` and `hamiltonian` report the **FULL** dispersive shift $\chi_{mn} = (E_{11} - E_0) - f_{01,m} - f_{01,n}$ (equal to $2\chi_{\text{half}}$ in papers writing $\hat{H}/\hbar = \chi_{\text{half}} \hat{a}^\dagger \hat{a} \hat{\sigma}_z$).
 10. **Optical mode & Brillouin guards:**
-    - Lossy materials in `ems::modes` require `add_pml` (real solver refuses lossy media).
+    - Lossy materials in `ems::modes` require `add_pml` + `add_pml_conditions` (real solver refuses lossy media); for radiating gratings or low-$Q$ QNMs size oxide padding $\ge 2\,\mu\text{m}$ and PML $\ge 1\,\mu\text{m}$ with $\ge 6$ layers (`check_project` warns if a PML is within $0.8\lambda_0$).
+    - `overlap_beam` `P_field_w` is $\tfrac{1}{2}\operatorname{Re}\int (\mathbf{E}\times\mathbf{H}^*)\cdot\hat{n}\,\mathrm{d}A$ for a $1\,\text{W}$ waveport (`eta * P_field_w` is total coupling efficiency).
+    - `analyse("optomechanics")` `optical_mode`/`stokes_mode`/`mechanical_mode` are **1-based** (`0` is rejected), whereas `*_mode_index` are **0-based**. Rigid-body modes ($\le 1\,\text{kHz}$) are filtered automatically (or use `sms` `min_freq_hz`).
     - Anisotropic tensor permittivity crystals refuse `confinement(weight="eps_r")`; use `integrate` with the explicit `Re(E* . eps E)` contraction.
     - Non-reciprocal/gyrotropic or tilted-crystal BSBS refuses single-solve `scattering="backward"`; solve backward Stokes with `n_target < 0`, call `stash_result`, and pass `stokes_slot`.
-11. **Curved geometry scope:** `set_mesh(curved=True)` is consumed by `ems::cavity`, `dfs`, and `sheet3d` (other physics see straight cells); do not rely on `curved=True` in non-swept `mesh_geom_3d` for acute mechanical notches.
-12. **Windows CLI & sandbox guardrails:** `nyx.exe` is a Windows GUI-subsystem binary (ADR 123) — invoke via Python `subprocess.run(..., capture_output=True)` instead of shell `>` piping; `path_guard` restricts all script file I/O inside the active workspace directory.
-13. **Convergence discipline:** Inspect `mesh_build()` `cost` before solving, run `convergence_check(physics=..., dry_run=True)` first (an adaptive 2D mesh at `factor=0.6` grows $6\text{–}8\times$), and keep `scale_sizes=True` (default) when validating with `convergence_check(tolerance=...)`.
+11. **Curved geometry & 3D memory discipline:** `set_mesh(curved=True)` applies quadratic geometry to 2D curved arcs (`ems`, `dfs`, `sms`), 2D-to-3D swept cross-sections (`ems::cavity`), and 3D `ems::cavity`, `dfs`, and `sheet3d`. For 3D `sms::eigenfrequency`, direct shift-invert uses $\sim 80\,\text{kB/DOF}$ — use mirror `symmetry` BCs (`"even"`/`"odd"`) or switch `solver="amg_lobpcg"` / `"mixed_fp32"`.
+12. **Windows CLI & sandbox guardrails:** `nyx.exe` is a Windows GUI-subsystem binary (ADR 123) — invoke via Python `subprocess.run(..., capture_output=True)` instead of shell `>` piping; `path_guard` restricts all script file I/O inside the active workspace directory. Pass `--param KEY=VALUE` / `--params JSON` on `nyx run FILE.nys`.
+13. **Convergence discipline:** Inspect `mesh_build()` `cost` and `estimated_dofs` before solving, run `convergence_check(physics=..., dry_run=True)` first (an adaptive 2D mesh at `factor=0.6` grows $6\text{–}8\times$), and keep `scale_sizes=True` (default) when validating with `convergence_check(tolerance=...)`.
 
 ---
 

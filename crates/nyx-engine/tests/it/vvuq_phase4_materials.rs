@@ -345,6 +345,7 @@ wavelength_unit = "um"
 reference_temperature = "293.15 K"
 model = "constant"
 n = 2.0
+k = 1.0e-4
 dn_dT = "1.0e-4 1/K"
 dn_dT_range = [200.0, 400.0]
 source = { cite = "Verified unit test optical", verified = "2026-11-26" }

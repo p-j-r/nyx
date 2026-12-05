@@ -534,9 +534,14 @@ macro_rules! printer {
     ($k:expr) => {{
         let sink = $k.out.clone();
         let cap = $k.limits.output_bytes;
+        let cb = $k.opts.on_print.clone();
         on_print_sync(move |_stream, text| {
             let mut o = sink.lock().unwrap();
             push_bounded_output(&mut o, cap, text);
+            drop(o);
+            if let Some(ref f) = cb {
+                f(text);
+            }
         })
     }};
 }

@@ -760,6 +760,7 @@ impl Engine {
             return vec![];
         };
         let mut out = vec![active.clone()];
+        let lib = self.library().ok();
         if let Some(p) = self.registry.get(&active) {
             let imps = self.project.spec(&active).map_or_else(|| p.imports(), |sp| p.study_imports(&sp.study.kind));
             for imp in imps {
@@ -769,7 +770,7 @@ impl Engine {
                         && self
                             .registry
                             .get(&s.physics)
-                            .is_some_and(|q| q.study_exports(&s.study.kind).iter().any(|e| e.role == imp.role))
+                            .is_some_and(|q| q.spec_exports(s, lib.as_ref()).iter().any(|e| e.role == imp.role))
                     {
                         out.push(s.physics.clone());
                     }

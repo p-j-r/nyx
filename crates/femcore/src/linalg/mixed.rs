@@ -17,7 +17,7 @@
 use crate::linalg::csr::Csr;
 use crate::linalg::direct::{
     assemble, Definiteness, FactorBackend, FactorStats, ShiftedFactorization, ShiftedSolver,
-    SolverError, ThreadPolicy, Used,
+    SingularRecovery, SolverError, ThreadPolicy, Used,
 };
 use crate::linalg::faer_glue::{clear_upper_vector_state, FaerScalar};
 use crate::linalg::ksp::{Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances};
@@ -100,6 +100,8 @@ pub struct MixedPrecisionLu<T: LowPrecision> {
     pub tol: f64,
     /// Parallelism of the single-precision factorisation and solves (same defaults as [`ShiftedFactorization`]).
     pub threads: ThreadPolicy,
+    /// Singular recovery policy used if `exact_solve` escalates to double precision.
+    pub exact_recovery: SingularRecovery,
     state: RwLock<MixedState<T>>,
     stats: Mutex<MixedStats>,
     solve_count: AtomicUsize,
@@ -168,6 +170,7 @@ impl<T: LowPrecision> MixedPrecisionLu<T> {
             max_refine: 12,
             tol: 1e-13,
             threads: ThreadPolicy::default(),
+            exact_recovery: SingularRecovery::Auto,
             state: RwLock::new(MixedState::Empty),
             stats: Mutex::new(MixedStats::default()),
             solve_count: AtomicUsize::new(0),
@@ -269,6 +272,7 @@ impl<T: LowPrecision> MixedPrecisionLu<T> {
         // so peak resident memory never holds both simultaneously.
         *slot = MixedState::Empty;
         let mut f = ShiftedFactorization::new(&self.a, self.b.as_ref(), Definiteness::General)?;
+        f.recovery = self.exact_recovery;
         f.set_shift(self.sigma)?;
         f.solve_block_in_place(col, 1)?;
         *slot = MixedState::Exact(Box::new(f));

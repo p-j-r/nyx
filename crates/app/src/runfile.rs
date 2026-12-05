@@ -77,6 +77,7 @@ struct Opts {
     no_check: bool,
     full: bool,
     json: bool,
+    has_param_flags: bool,
     params: serde_json::Map<String, Value>,
     limits: nyx_script::Limits,
 }
@@ -116,6 +117,7 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
         no_check: false,
         full: false,
         json: false,
+        has_param_flags: false,
         params: serde_json::Map::new(),
         limits: nyx_script::Limits::default(),
     };
@@ -128,8 +130,10 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
             }
             o.workspace = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--param=") {
+            o.has_param_flags = true;
             parse_param_kv(v, &mut o.params)?;
         } else if let Some(v) = arg.strip_prefix("--params=") {
+            o.has_param_flags = true;
             parse_params_json(v, &mut o.params)?;
         } else if let Some(v) = arg.strip_prefix("--seconds=") {
             o.limits.seconds = v.parse().map_err(|_| usage("--seconds needs a number"))?;
@@ -156,11 +160,13 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
                 "--isolate" => o.isolate = true,
                 "--param" => {
                     i += 1;
+                    o.has_param_flags = true;
                     let kv = args.get(i).ok_or_else(|| usage("--param needs KEY=VAL"))?;
                     parse_param_kv(kv, &mut o.params)?;
                 }
                 "--params" => {
                     i += 1;
+                    o.has_param_flags = true;
                     let raw = args
                         .get(i)
                         .ok_or_else(|| usage("--params needs a JSON object"))?;
@@ -250,7 +256,7 @@ fn check_script(o: &Opts, text: &str) -> Result<(), Exit> {
             ),
         )
     })?;
-    println!("{}: parses and matches the nyx commands; nothing was run (a script's plan, which commands it sends and what they cost, depends on its results and is known only by running it)", o.file);
+    crate::outln!("{}: parses and matches the nyx commands; nothing was run (a script's plan, which commands it sends and what they cost, depends on its results and is known only by running it)", o.file);
     Ok(())
 }
 
@@ -264,10 +270,15 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
     if let Some(w) = &o.workspace {
         engine.set_workspace(std::path::PathBuf::from(w), !o.no_store);
     }
-    let opts = nyx_script::Options::new(script_root(o));
+    let mut opts = nyx_script::Options::new(script_root(o));
+    if !o.json {
+        opts.on_print = Some(std::sync::Arc::new(|chunk: &str| {
+            crate::write_stdout_str(chunk);
+        }));
+    }
+    let params_val = Value::Object(o.params.clone());
     let started = std::time::Instant::now();
     // a script that fails the static check is a wrong script (2, as for a bad command list); one that fails while running is a failed run (1)
-    let params_val = Value::Object(o.params.clone());
     let run_res = if o.params.is_empty() {
         nyx_script::host::run(&mut engine, &o.file, text, &o.limits, &opts)
     } else {
@@ -285,7 +296,7 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
                 1
             };
             if o.json {
-                println!(
+                crate::outln!(
                     "{}",
                     json!({
                         "status": "error",
@@ -295,9 +306,9 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
                         "seconds": started.elapsed().as_secs_f64(),
                     })
                 );
-            } else {
+            } else if opts.on_print.is_none() {
                 for l in &err.printed {
-                    println!("{l}");
+                    crate::outln!("{l}");
                 }
             }
             let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -305,21 +316,18 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
         }
     };
     if o.json {
-        println!(
+        crate::outln!(
             "{}",
             json!({ "value": out.value, "printed": out.printed, "calls": out.calls, "seconds": started.elapsed().as_secs_f64() })
         );
     } else {
-        for l in &out.printed {
-            println!("{l}");
-        }
         if !out.value.is_null() {
-            println!(
+            crate::outln!(
                 "{}",
                 serde_json::to_string_pretty(&out.value).unwrap_or_default()
             );
         }
-        println!(
+        crate::outln!(
             "{} engine commands in {:.2} s",
             out.calls,
             started.elapsed().as_secs_f64()
@@ -350,13 +358,13 @@ pub fn check(args: &[String]) -> Result<(), Exit> {
     }
     let r = engine.check_list(&text);
     if o.json {
-        println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+        crate::outln!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
     } else if r.ok() {
-        println!("{}: {} commands, hash {}", o.file, r.commands, r.hash);
+        crate::outln!("{}: {} commands, hash {}", o.file, r.commands, r.hash);
         for s in &r.steps {
-            println!("{:>4}  {:<18} {:<11} {}", s.line, s.cmd, s.kind, s.summary);
+            crate::outln!("{:>4}  {:<18} {:<11} {}", s.line, s.cmd, s.kind, s.summary);
         }
-        println!(
+        crate::outln!(
             "plan: {} mesh build(s) and {} solve job(s); nothing was meshed, solved or written (cost estimates are plan step Q2)",
             r.meshes, r.solves
         );
@@ -388,6 +396,9 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
     let text = read(&o.file)?;
     if is_script(&o.file) {
         return run_script(&o, &text);
+    }
+    if o.has_param_flags {
+        return Err(usage("--param and --params only apply to .nys scripts"));
     }
     let mut engine = Engine::new();
     engine.set_self_as_worker(o.isolate);
@@ -446,7 +457,7 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
                     v["error"] = json!({ "code": e.code(), "message": e.to_string() });
                 }
             }
-            println!("{v}");
+            crate::outln!("{v}");
             return;
         }
         let (status, reply) = match d.reply {
@@ -454,7 +465,7 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
             Err(e) => (format!("error {}", e.code()), e.to_string()),
         };
         let note = d.line.note.as_deref().unwrap_or("");
-        println!(
+        crate::outln!(
             "{:>4}  {:<18} {:>8.3} s  {}{}",
             d.line.number,
             d.line.cmd,
@@ -471,10 +482,10 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
         } else {
             format!("{}...", reply.chars().take(240).collect::<String>())
         };
-        println!("        {shown}");
+        crate::outln!("        {shown}");
     });
     if !o.json {
-        println!(
+        crate::outln!(
             "{} commands in {:.2} s",
             lines.len(),
             started.elapsed().as_secs_f64()

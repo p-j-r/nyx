@@ -14,10 +14,11 @@ use femcore::fem::check_boundary_labels;
 use femcore::fem::*;
 use femcore::fem_mixed::{assemble_mass_mixed, LagrangeSpace, MixedLagrangeDofMap};
 use femcore::linalg::csr::RCsr as Csr;
-use femcore::linalg::csr::{c, CCsr, C};
+use femcore::linalg::csr::{c, CCoo, CCsr, C};
+use femcore::linalg::driver::{dense_eigh, eigs_complex, eigs_complex_projected_mixed};
 use femcore::material::M6;
 use femcore::mesh::mixed::MixedDiscretisation;
-use nyx_physics::{cell_fields_of, Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
+use nyx_physics::{cell_fields_of, Discretisation, Field, FieldFrame, Mesh, Scalar, Solution, SolveResult};
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
 
@@ -190,6 +191,9 @@ pub fn solve_cross_section_mixed(
         return Err("a cross-section model needs a 2D mesh".into());
     }
     let t0 = Instant::now();
+    crate::solid::mixed_check_boundary_labels(mixed, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
     let (Study::Eigenfrequency { n_modes, f_search }
     | Study::AxisymmetricEigenfrequency { n_modes, f_search, .. }
     | Study::Modes { n_modes, f_search, .. }) = spec.study.clone()
@@ -197,7 +201,6 @@ pub fn solve_cross_section_mixed(
         return Err("the cross-section solid models need an eigenfrequency study".into());
     };
     let order = spec.order;
-    crate::solid::mixed_check_boundary_labels(mixed, &spec.bcs)?;
 
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(mixed, space);
@@ -222,11 +225,6 @@ pub fn solve_cross_section_mixed(
         }
     }
     let has_visc = crate::solid::has_any_viscosity(&eta6);
-    if has_visc && f_search <= 0.0 {
-        return Err(
-            "viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into()
-        );
-    }
     let rho = crate::solid::mixed_cell_rho(&spec.materials, mixed, &spec.inactive)?;
 
     let resolved = if spec.materials.has_pml() {
@@ -236,6 +234,10 @@ pub fn solve_cross_section_mixed(
     };
     let pml_cells: Vec<bool> =
         (0..mixed.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mixed.cell_labels[ci]))).collect();
+    let mut pml_domains: Vec<i32> =
+        (0..mixed.n_cells()).filter(|&ci| pml_cells[ci]).map(|ci| mixed.cell_labels[ci]).collect();
+    pml_domains.sort_unstable();
+    pml_domains.dedup();
 
     let mut fixed_set: BTreeSet<usize> =
         crate::solid::mixed_untouched_dofs(mixed, &dof_map, 3, &spec.inactive).into_iter().collect();
@@ -340,7 +342,7 @@ pub fn solve_cross_section_mixed(
         (None, None) => None,
     };
 
-    let (free, kf, mf, cf, cf_complex, red) = if !relations.is_empty() {
+    let (free, kf_raw, mf, cf, cf_complex_raw, red) = if !relations.is_empty() {
         let red = femcore::periodic::Reduction::try_build(n, &relations, &fixed)?;
         if n_modes < 1 || n_modes + 1 >= red.n_reduced() {
             return Err("number of modes must be between 1 and the number of free dofs".into());
@@ -361,6 +363,31 @@ pub fn solve_cross_section_mixed(
         let cf = if !has_visc_c { c_lrb_real.as_ref().map(|cl| cl.submatrix(&free, &free)) } else { None };
         let cf_complex = c_full.as_ref().map(|cf| cf.submatrix(&free, &free));
         (free, kf, mf, cf, cf_complex, None)
+    };
+
+    let has_intrinsic_loss = lrb_labels.is_empty() && resolved.is_none() && (has_sloss || has_visc);
+    let max_eta_s = eta_s.iter().copied().fold(0.0_f64, f64::max);
+    let want_pert = matches!(spec.damping, DampingMode::Auto | DampingMode::Perturbative)
+        && resolved.is_none()
+        && lrb_labels.is_empty()
+        && spec.periodic.is_empty()
+        && (has_sloss || has_visc)
+        && (spec.damping == DampingMode::Perturbative || (max_eta_s < 1e-2 && (!has_visc || f_search > 0.0)));
+    if has_visc && !want_pert && f_search <= 0.0 {
+        return Err(
+            "viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into()
+        );
+    }
+    let (kf, cf_complex, pert) = if want_pert {
+        let (kf_re, kf_im) = if has_sloss {
+            let (re, im) = split_hermitian_loss(&kf_raw);
+            (re, Some(im))
+        } else {
+            (kf_raw, None)
+        };
+        (kf_re, None, Some(CrossPertInfo { k_im_f: kf_im, c_visc_f: cf_complex_raw, damping: spec.damping }))
+    } else {
+        (kf_raw, cf_complex_raw, None)
     };
 
     let has_loss = pml_cells.iter().any(|&p| p) || !lrb_labels.is_empty() || has_sloss || has_visc;
@@ -387,11 +414,39 @@ pub fn solve_cross_section_mixed(
         red,
         diagnostics,
         is_piezo: false,
+        pml_domains,
+        min_freq_hz: spec.min_freq_hz,
+        eigen_solver: spec.eigen_solver.clone(),
+        has_intrinsic_loss,
+        pert,
     };
     let solved = solve_cross_section_modes(&asm)?;
     let result = cross_section_fields_mixed(mixed, &dof_map, &asm, &solved)?;
     let result = SolveResult { seconds: t0.elapsed().as_secs_f64(), ..result };
     Ok((result, solved.modes))
+}
+
+pub(crate) struct CrossPertInfo {
+    pub k_im_f: Option<CCsr>,
+    pub c_visc_f: Option<CCsr>,
+    pub damping: DampingMode,
+}
+
+fn split_hermitian_loss(a: &CCsr) -> (CCsr, CCsr) {
+    let n = a.nrows();
+    let mut re_coo = CCoo::new(n, n);
+    let mut im_coo = CCoo::new(n, n);
+    for r in 0..n {
+        for idx in a.indptr()[r]..a.indptr()[r + 1] {
+            let col = a.indices()[idx] as usize;
+            let v = a.values()[idx];
+            re_coo.push(r, col, c(0.5 * v.re, 0.5 * v.im));
+            re_coo.push(col, r, c(0.5 * v.re, -0.5 * v.im));
+            im_coo.push(r, col, c(0.5 * v.im, -0.5 * v.re));
+            im_coo.push(col, r, c(0.5 * v.im, 0.5 * v.re));
+        }
+    }
+    (re_coo.to_csr(), im_coo.to_csr())
 }
 
 /// Stage 1 of the cross-section solid kernels: stiffness, mass and (low-reflecting) damping on the free dofs, the
@@ -417,6 +472,11 @@ pub struct CrossAssembly {
     pub red: Option<femcore::periodic::Reduction>,
     pub(crate) diagnostics: Vec<String>,
     pub is_piezo: bool,
+    pub(crate) pml_domains: Vec<i32>,
+    pub(crate) min_freq_hz: f64,
+    pub(crate) eigen_solver: String,
+    pub(crate) has_intrinsic_loss: bool,
+    pub(crate) pert: Option<CrossPertInfo>,
 }
 
 pub fn assemble_cross_section(
@@ -428,6 +488,9 @@ pub fn assemble_cross_section(
     if mesh.dim != 2 {
         return Err("a cross-section model needs a 2D mesh".into());
     }
+    check_labels(mesh, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
     let (Study::Eigenfrequency { n_modes, f_search }
     | Study::AxisymmetricEigenfrequency { n_modes, f_search, .. }
     | Study::Modes { n_modes, f_search, .. }) = spec.study.clone()
@@ -435,7 +498,6 @@ pub fn assemble_cross_section(
         return Err("the cross-section solid models need an eigenfrequency study".into());
     };
     let order = spec.order;
-    check_labels(mesh, &spec.bcs)?;
     let mut c6 = crate::solid::problem_cell_stiffness(spec, &mesh.cell_labels)?;
     c6 = c6.iter().map(|c| femcore::section::plane_stiffness(c, 2)).collect();
     let is_axisym = matches!(kind, CrossSection::Axisymmetric(_));
@@ -445,19 +507,12 @@ pub fn assemble_cross_section(
         }
     }
     let eta_s = crate::solid::problem_cell_loss_factors(spec, &mesh.cell_labels);
-    let has_sloss = crate::solid::has_any_loss(&eta_s);
     let mut eta6 = crate::solid::problem_cell_viscosity(spec, &mesh.cell_labels)?;
     eta6 = eta6.iter().map(|e| femcore::section::plane_stiffness(e, 2)).collect();
     if is_axisym {
         for m in eta6.iter_mut() {
             *m = crate::axisym::average_about_axis(m, 1, 16);
         }
-    }
-    let has_visc = crate::solid::has_any_viscosity(&eta6);
-    if has_visc && f_search <= 0.0 {
-        return Err(
-            "viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into()
-        );
     }
     let rho = crate::solid::cell_rho(&spec.materials, mesh, &spec.inactive)?;
 
@@ -572,7 +627,7 @@ pub fn assemble_cross_section(
         (None, Some(cl)) => Some(cl),
         (None, None) => None,
     };
-    let (free, kf, mf, cf, cf_complex, red) = if !relations.is_empty() {
+    let (free, kf_raw, mf, cf, cf_complex_raw, red) = if !relations.is_empty() {
         let red = femcore::periodic::Reduction::try_build(n, &relations, &fixed)?;
         if n_modes < 1 || n_modes + 1 >= red.n_reduced() {
             return Err("number of modes must be between 1 and the number of free dofs".into());
@@ -593,6 +648,36 @@ pub fn assemble_cross_section(
         let cf = if !has_visc_c { c_lrb_real.as_ref().map(|cl| cl.submatrix(&free, &free)) } else { None };
         let cf_complex = c_full.as_ref().map(|cf| cf.submatrix(&free, &free));
         (free, kf, mf, cf, cf_complex, None)
+    };
+    let mut pml_domains: Vec<i32> =
+        (0..mesh.n_cells()).filter(|&ci| pml_cells[ci]).map(|ci| mesh.cell_labels[ci]).collect();
+    pml_domains.sort_unstable();
+    pml_domains.dedup();
+    let has_sloss = crate::solid::has_any_loss(&eta_s);
+    let has_visc = crate::solid::has_any_viscosity(&eta6);
+    let has_intrinsic_loss = lrb_labels.is_empty() && resolved.is_none() && (has_sloss || has_visc);
+    let max_eta_s = eta_s.iter().copied().fold(0.0_f64, f64::max);
+    let want_pert = matches!(spec.damping, DampingMode::Auto | DampingMode::Perturbative)
+        && resolved.is_none()
+        && lrb_labels.is_empty()
+        && spec.periodic.is_empty()
+        && (has_sloss || has_visc)
+        && (spec.damping == DampingMode::Perturbative || (max_eta_s < 1e-2 && (!has_visc || f_search > 0.0)));
+    if has_visc && !want_pert && f_search <= 0.0 {
+        return Err(
+            "viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into()
+        );
+    }
+    let (kf, cf_complex, pert) = if want_pert {
+        let (kf_re, kf_im) = if has_sloss {
+            let (re, im) = split_hermitian_loss(&kf_raw);
+            (re, Some(im))
+        } else {
+            (kf_raw, None)
+        };
+        (kf_re, None, Some(CrossPertInfo { k_im_f: kf_im, c_visc_f: cf_complex_raw, damping: spec.damping }))
+    } else {
+        (kf_raw, cf_complex_raw, None)
     };
     let has_loss = pml_cells.iter().any(|&p| p) || !lrb_labels.is_empty() || has_sloss || has_visc;
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
@@ -618,6 +703,11 @@ pub fn assemble_cross_section(
         red,
         diagnostics,
         is_piezo: false,
+        pml_domains,
+        min_freq_hz: spec.min_freq_hz,
+        eigen_solver: spec.eigen_solver.clone(),
+        has_intrinsic_loss,
+        pert,
     })
 }
 
@@ -633,35 +723,262 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
     let (CrossSection::Axisymmetric(m_az) | CrossSection::Waveguide(m_az)) = asm.kind;
     let (n_modes, f_search, free, n) = (asm.n_modes, asm.f_search, &asm.free, asm.n);
     let (kf, mf) = (&asm.kf, &asm.mf);
-    let sigma = if f_search > 0.0 { (2.0 * std::f64::consts::PI * f_search).powi(2) } else { -1.0 };
-    type Found = (Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize);
-    let (mut modes, vectors, solver_kind, raw_res, restarts, converged, kdim): Found =
-        if let Some(cf_c) = asm.cf_complex.as_ref() {
-            let q = crate::solid::solve_qep_normalized(kf, cf_c, mf, f_search, n_modes, 1e-10)?;
-            let modes = q.omegas.iter().enumerate().map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i)).collect();
-            (modes, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim)
-        } else if let Some(cf) = asm.cf.as_ref() {
-            let q = crate::solid::solve_qep_normalized(kf, &to_complex(cf), mf, f_search, n_modes, 1e-10)?;
-            let modes = q.omegas.iter().enumerate().map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i)).collect();
-            (modes, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim)
-        } else {
-            let pairs = femcore::linalg::driver::eigs_complex(kf, mf, c(sigma, 0.0), n_modes, 1e-9, 400)?;
-            let rg_res = crate::diag::rigal_gaches_complex_residuals(kf, mf, &pairs.values, &pairs.vectors);
-            let modes = pairs
-                .values
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
-                .map(|(i, l)| {
-                    let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
-                    if f.re < 0.0 {
-                        f = -f;
-                    }
-                    (f, i)
-                })
-                .collect();
-            (modes, pairs.vectors.clone(), "shift_invert_complex", rg_res, pairs.restarts, pairs.converged, pairs.dim)
+    let n_sys = kf.nrows();
+    let n_ask = if asm.min_freq_hz > 0.0 { (n_modes + 6).min(n_sys.saturating_sub(1)).max(n_modes) } else { n_modes };
+    let use_mixed_fp32 = asm.eigen_solver == "mixed_fp32";
+
+    let run_full_solve =
+        |k_use: &CCsr,
+         c_use: Option<&CCsr>,
+         f_shift: f64|
+         -> Result<(Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize), String> {
+            let sigma = if f_shift > 0.0 {
+                (2.0 * std::f64::consts::PI * f_shift).powi(2)
+            } else {
+                crate::solid::zero_search_negative_shift_with(k_use, mf, |v| v.norm())
+            };
+            if let Some(cf_c) = c_use {
+                let q = crate::solid::solve_qep_normalized(k_use, cf_c, mf, f_shift, n_ask, 1e-10)?;
+                let mut items: Vec<(C, usize)> = q
+                    .omegas
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i))
+                    .filter(|(f, _)| asm.min_freq_hz <= 0.0 || f.re >= asm.min_freq_hz)
+                    .collect();
+                crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_shift, |x| x.0.re);
+                Ok((items, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim))
+            } else {
+                let pairs = if use_mixed_fp32 {
+                    eigs_complex_projected_mixed(k_use, mf, c(sigma, 0.0), n_ask, 1e-9, None)?
+                } else {
+                    eigs_complex(k_use, mf, c(sigma, 0.0), n_ask, 1e-9, 400)?
+                };
+                let rg_res = crate::diag::rigal_gaches_complex_residuals(k_use, mf, &pairs.values, &pairs.vectors);
+                let mut items: Vec<(C, usize)> = pairs
+                    .values
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
+                    .filter_map(|(i, l)| {
+                        let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
+                        if f.re < 0.0 {
+                            f = -f;
+                        }
+                        if asm.min_freq_hz > 0.0 && f.re < asm.min_freq_hz {
+                            None
+                        } else {
+                            Some((f, i))
+                        }
+                    })
+                    .collect();
+                crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_shift, |x| x.0.re);
+                Ok((
+                    items,
+                    pairs.vectors.clone(),
+                    if use_mixed_fp32 { "mixed_fp32_complex" } else { "shift_invert_complex" },
+                    rg_res,
+                    pairs.restarts,
+                    pairs.converged,
+                    pairs.dim,
+                ))
+            }
         };
+
+    type Found = (Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize);
+    let mut solved_tuple: Found = if let Some(cf_c) = asm.cf_complex.as_ref() {
+        run_full_solve(kf, Some(cf_c), f_search)?
+    } else if let Some(cf) = asm.cf.as_ref() {
+        let cf_c = to_complex(cf);
+        run_full_solve(kf, Some(&cf_c), f_search)?
+    } else {
+        run_full_solve(kf, None, f_search)?
+    };
+
+    if let Some(ref pert) = asm.pert {
+        if !solved_tuple.0.is_empty() {
+            let dot_c = |a: &[C], b: &[C]| -> C { a.iter().zip(b).map(|(x, y)| x.conj() * *y).sum() };
+            let kept = &solved_tuple.0;
+            let raw_vecs = &solved_tuple.1;
+            let raw_res = &solved_tuple.3;
+            let omegas: Vec<f64> = kept.iter().map(|(f, _)| 2.0 * std::f64::consts::PI * f.re.max(0.0)).collect();
+
+            let mut pert_freqs: Vec<C> = Vec::with_capacity(kept.len());
+            let mut pert_vecs: Vec<Vec<C>> = Vec::with_capacity(kept.len());
+            let mut pert_res: Vec<f64> = Vec::with_capacity(kept.len());
+            let mut pos = 0usize;
+            while pos < kept.len() {
+                let w0 = omegas[pos];
+                let mut end = pos + 1;
+                while end < kept.len() {
+                    let wi = omegas[end];
+                    if (wi - w0).abs() / w0.max(wi).max(1.0) >= 1e-3 {
+                        break;
+                    }
+                    end += 1;
+                }
+                let r = end - pos;
+                let mut q_basis: Vec<Vec<C>> = Vec::with_capacity(r);
+                let mut mq_basis: Vec<Vec<C>> = Vec::with_capacity(r);
+                for &(_, vec_idx) in &kept[pos..end] {
+                    let mut v = raw_vecs[vec_idx].clone();
+                    for _pass in 0..2 {
+                        for (qb, mqb) in q_basis.iter().zip(&mq_basis) {
+                            let ov = mqb.iter().zip(&v).map(|(mqi, vi)| mqi.conj() * *vi).sum::<C>();
+                            for (x, qv) in v.iter_mut().zip(qb) {
+                                *x -= ov * *qv;
+                            }
+                        }
+                    }
+                    let mut mv = mf.matvec(&v);
+                    let norm = dot_c(&v, &mv).re.max(0.0).sqrt();
+                    if norm > 1e-30 {
+                        let inv = 1.0 / norm;
+                        v.iter_mut().for_each(|x| *x *= inv);
+                        mv.iter_mut().for_each(|x| *x *= inv);
+                        q_basis.push(v);
+                        mq_basis.push(mv);
+                    }
+                }
+                let rc = q_basis.len();
+                if rc == 0 {
+                    pos = end;
+                    continue;
+                }
+                let kq: Vec<Vec<C>> = q_basis.iter().map(|q| kf.matvec(q)).collect();
+                let k_diag: Vec<f64> = q_basis.iter().zip(&kq).map(|(q, kqv)| dot_c(q, kqv).re).collect();
+                let omega_bar = omegas[pos..end].iter().sum::<f64>() / r as f64;
+                let ki_q: Option<Vec<Vec<C>>> =
+                    pert.k_im_f.as_ref().map(|a| q_basis.iter().map(|q| a.matvec(q)).collect());
+                let cv_q: Option<Vec<Vec<C>>> =
+                    pert.c_visc_f.as_ref().map(|a| q_basis.iter().map(|q| a.matvec(q)).collect());
+
+                let mut d_mat = vec![c(0.0, 0.0); rc * rc];
+                for a in 0..rc {
+                    for b in 0..rc {
+                        let mut val = c(0.0, 0.0);
+                        if let Some(ref kqv) = ki_q {
+                            val += dot_c(&q_basis[a], &kqv[b]);
+                        }
+                        if let Some(ref cqv) = cv_q {
+                            val += dot_c(&q_basis[a], &cqv[b]) * omega_bar;
+                        }
+                        d_mat[a * rc + b] = val;
+                    }
+                }
+                for a in 0..rc {
+                    for b in 0..=a {
+                        let avg = (d_mat[a * rc + b] + d_mat[b * rc + a].conj()) * 0.5;
+                        d_mat[a * rc + b] = avg;
+                        d_mat[b * rc + a] = avg.conj();
+                    }
+                }
+                let k_mean = k_diag.iter().sum::<f64>() / rc as f64;
+                let k_spread = k_diag.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                    - k_diag.iter().copied().fold(f64::INFINITY, f64::min);
+                let use_subspace_diag = rc > 1 && k_spread <= 1e-5 * k_mean.abs().max(1.0);
+                if use_subspace_diag {
+                    let mut lift = vec![0.0; 4 * rc * rc];
+                    for a in 0..rc {
+                        for b in 0..rc {
+                            let e = d_mat[a * rc + b];
+                            lift[a * (2 * rc) + b] = e.re;
+                            lift[a * (2 * rc) + (rc + b)] = -e.im;
+                            lift[(rc + a) * (2 * rc) + b] = e.im;
+                            lift[(rc + a) * (2 * rc) + (rc + b)] = e.re;
+                        }
+                    }
+                    let (evals_2, evecs_2) = dense_eigh(&lift, 2 * rc)?;
+                    let mut z_basis: Vec<Vec<C>> = Vec::with_capacity(rc);
+                    let mut z_deltas: Vec<f64> = Vec::with_capacity(rc);
+                    for (ev_i, &delta_val) in evals_2.iter().enumerate() {
+                        let v2 = &evecs_2[ev_i];
+                        let mut z: Vec<C> = (0..rc).map(|b| c(v2[b], v2[rc + b])).collect();
+                        for prev in &z_basis {
+                            let overlap = dot_c(prev, &z);
+                            for (za, pb) in z.iter_mut().zip(prev) {
+                                *za -= overlap * *pb;
+                            }
+                        }
+                        let znorm = z.iter().map(|a| a.norm_sqr()).sum::<f64>().sqrt();
+                        if znorm > 0.2 {
+                            let inv = 1.0 / znorm;
+                            z.iter_mut().for_each(|a| *a *= inv);
+                            z_basis.push(z);
+                            z_deltas.push(delta_val);
+                            if z_basis.len() == rc {
+                                break;
+                            }
+                        }
+                    }
+                    for a in 0..z_basis.len() {
+                        let mut rot = vec![c(0.0, 0.0); n_sys];
+                        for (b, qb) in q_basis.iter().enumerate() {
+                            let w = z_basis[a][b];
+                            if w != c(0.0, 0.0) {
+                                for i in 0..n_sys {
+                                    rot[i] += w * qb[i];
+                                }
+                            }
+                        }
+                        let k_eff = dot_c(&rot, &kf.matvec(&rot)).re;
+                        let mut f = c(k_eff.max(0.0), z_deltas[a]).sqrt() / (2.0 * std::f64::consts::PI);
+                        if f.re < 0.0 {
+                            f = -f;
+                        }
+                        pert_freqs.push(f);
+                        pert_vecs.push(rot);
+                        pert_res.push(raw_res.get(kept[pos + a].1).copied().unwrap_or(0.0));
+                    }
+                } else {
+                    for a in 0..rc {
+                        let delta = d_mat[a * rc + a].re;
+                        let mut f = c(k_diag[a].max(0.0), delta).sqrt() / (2.0 * std::f64::consts::PI);
+                        if f.re < 0.0 {
+                            f = -f;
+                        }
+                        pert_freqs.push(f);
+                        pert_vecs.push(q_basis[a].clone());
+                        pert_res.push(raw_res.get(kept[pos + a].1).copied().unwrap_or(0.0));
+                    }
+                }
+                pos = end;
+            }
+
+            let min_q = pert_freqs
+                .iter()
+                .filter(|f| f.re > 0.0 && f.im.abs() > 0.0)
+                .map(|f| f.re / (2.0 * f.im.abs()))
+                .fold(f64::INFINITY, f64::min);
+            if pert.damping == DampingMode::Auto && min_q < 100.0 {
+                let kf_full = if let Some(ref kim) = pert.k_im_f {
+                    CCsr::axpby(c(1.0, 0.0), kf, c(0.0, 1.0), kim)
+                } else {
+                    kf.clone()
+                };
+                let f_eff = if f_search > 0.0 {
+                    f_search
+                } else {
+                    pert_freqs.iter().map(|f| f.re).filter(|&x| x > 0.0).fold(f64::INFINITY, f64::min).max(1.0)
+                };
+                solved_tuple = run_full_solve(&kf_full, pert.c_visc_f.as_ref(), f_eff)?;
+            } else {
+                let mut pairs_idx: Vec<(C, usize)> = pert_freqs.into_iter().enumerate().map(|(i, f)| (f, i)).collect();
+                pairs_idx.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
+                solved_tuple = (
+                    pairs_idx,
+                    pert_vecs,
+                    if use_mixed_fp32 { "mixed_fp32_pert_rayleigh" } else { "pert_rayleigh" },
+                    pert_res,
+                    solved_tuple.4,
+                    solved_tuple.5,
+                    solved_tuple.6,
+                );
+            }
+        }
+    }
+
+    let (mut modes, vectors, solver_kind, raw_res, restarts, converged, kdim) = solved_tuple;
     modes.sort_by(|a, b| a.0.re.partial_cmp(&b.0.re).unwrap());
     let mut out_freqs: Vec<C> = vec![];
     let mut out_vectors: Vec<Vec<C>> = vec![];
@@ -774,7 +1091,8 @@ pub fn cross_section_fields(
         CrossSection::Waveguide(_) => 1.0,
     };
 
-    for (j, &fz) in modes.freqs.iter().enumerate() {
+    for (j, &fz_raw) in modes.freqs.iter().enumerate() {
+        let fz = if !has_loss { c(fz_raw.re, 0.0) } else { fz_raw };
         let freq = fz.re;
         let is_amplifying = fz.im < -AMPLIFYING_IM_TOL * fz.re.abs().max(1e-30);
         if is_amplifying {
@@ -1064,7 +1382,8 @@ fn cross_section_fields_mixed(
 
     let stride = mixed.max_lagrange_nloc(dof_map.space);
 
-    for (j, &fz) in modes.freqs.iter().enumerate() {
+    for (j, &fz_raw) in modes.freqs.iter().enumerate() {
+        let fz = if !has_loss { c(fz_raw.re, 0.0) } else { fz_raw };
         let freq = fz.re;
         let is_amplifying = fz.im < -AMPLIFYING_IM_TOL * fz.re.abs().max(1e-30);
         if is_amplifying {
@@ -1324,6 +1643,22 @@ fn finish_cross_section_log(
     if asm.fixed.is_empty() {
         log.push("no fixed boundary: the lowest modes may be rigid-body-like".into());
     }
+    if matches!(asm.kind, CrossSection::Waveguide(_)) && solved.modes.freqs.iter().any(|f| f.re < 1.0) {
+        log.push(
+            "modes: rigid-body mode(s) with f < 1 Hz detected; set min_freq_hz > 0 or add fixed/symmetry constraints"
+                .into(),
+        );
+    }
+    if asm.has_intrinsic_loss {
+        log.push(
+            "intrinsic material loss_factor/cryo_qm_floor or viscosity active (set damping='off' to treat materials as lossless)"
+                .into(),
+        );
+    }
+    scalars.push(
+        FieldFrame { lateral: 0, normal: 2, propagation: 1, left_handed: true, outside: asm.pml_domains.clone() }
+            .scalar(),
+    );
     if unstable_count > 0 || (has_interior && any_pml) {
         scalars.push(("unstable_modes".into(), Scalar::Num(unstable_count as f64)));
     }
@@ -1466,7 +1801,11 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
                     ConductorRole::Terminal => unreachable!(),
                 }
             }
-            BcKind::Fixed { .. } | BcKind::Load(_) | BcKind::LowReflecting | BcKind::SurfaceCharge(_) => {}
+            BcKind::Fixed { .. }
+            | BcKind::Symmetry { .. }
+            | BcKind::Load(_)
+            | BcKind::LowReflecting
+            | BcKind::SurfaceCharge(_) => {}
         }
     }
 
@@ -1639,6 +1978,11 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         red: red_out,
         diagnostics: inp.diagnostics,
         is_piezo: true,
+        pml_domains: Vec::new(),
+        min_freq_hz: spec.min_freq_hz,
+        eigen_solver: spec.eigen_solver.clone(),
+        has_intrinsic_loss: false,
+        pert: None,
     };
     let csolve = CrossSolve {
         modes: CrossModes {
@@ -1678,6 +2022,8 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
     };
     let order = spec.order;
     check_labels(mesh, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
     let (_by_dom, mats) = crate::piezo_mat::resolve_piezo_mats_simplex(mesh, spec, true)?;
     let resolved = if spec.materials.has_pml() {
         Some(ResolvedPmlDomains::from_simplex(mesh, spec, false, f_search)?)
@@ -1793,6 +2139,8 @@ fn solve_waveguide_piezo_mixed(
     };
     let order = spec.order;
     crate::solid::mixed_check_boundary_labels(mixed, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
 
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(mixed, space);
@@ -1909,6 +2257,8 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
     };
     let order = spec.order;
     check_labels(mesh, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
     let (_by_dom, mut mats) = crate::piezo_mat::resolve_piezo_mats_simplex(mesh, spec, true)?;
     let mut diagnostics = crate::axisym::average_axisym_piezo_mats(&mut mats, &mesh.cell_labels)?;
     let resolved = if spec.materials.has_pml() {
@@ -2009,6 +2359,8 @@ fn solve_axisymmetric_piezo_mixed(
     };
     let order = spec.order;
     crate::solid::mixed_check_boundary_labels(mixed, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
 
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(mixed, space);

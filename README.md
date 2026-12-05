@@ -3,7 +3,7 @@
 A desktop application for finite-element photonics and phononics (waveguide modes, effective index, polarization, vibration modes, anchor loss,
 cavities, heat and electrostatics), written in Rust. The numerics are pure Rust (`femcore`, three physics crates on top of it); no Python is needed to
 build or run anything (tests and CI use Python 3.12 with `h5py` and `numpy` to check the results files against a second HDF5 reader). There are three ways to drive one engine: the **window**, **scripts** (`*.nys`, Python syntax) and an **MCP server** for AI hosts.
-Every action is an engine command with a JSON Schema (114 of them, one page each in [`docs/api`](docs/api)), so the three front-ends do the same things.
+Every action is an engine command with a JSON Schema (one page each in [`docs/api`](docs/api)), so the three front-ends do the same things.
 
 ```
 crates/geom           geometry kernel: parametric wafer-frame models, named regions, selectors
@@ -59,8 +59,7 @@ bash tools/package_dist.sh                          # release programs in dist/<
   minutes (egui, wgpu, faer).
 * Results files (`results.h5`, cargo feature `hdf5`, on by default) use 100% pure-Rust `hdf5-pure` + `zlib-rs` (ADR 107): **no external `HDF5_DIR`,
   C library, or `hdf5.dll` is required** to build or run. 
-* A nyx install is `nyx`, `nyx-worker` (solves in a child process) and `nyx-script-worker` (runs scripts) side by side, plus `nyx-mcp`, `nyx-connect`
-  (AI hosts), and `nyx-uninstall`. `cargo build --release -p nyx-script` before `cargo test -p nyx-mcp`.
+* A nyx install is `nyx`, `nyx-worker` (solves in a child process, built by `cargo build --release -p nyx-engine`) and `nyx-script-worker` (runs scripts, built by `-p nyx-script`) side by side, plus `nyx-mcp`, `nyx-connect` (AI hosts), and `nyx-uninstall`. For full headless CLI + worker + script builds run `cargo build --release -p nyx -p nyx-script -p nyx-engine` (and `-p nyx-mcp -p nyx-connect` if needed; build `-p nyx-script` before `cargo test -p nyx-mcp`).
 * Cross-OS release bundles (`.zip`, self-extracting `nyx-setup`, `.nyxpack`, and macOS `.dmg`) are built by `nyx-pack` locally or via
   [`.github/workflows/release.yml`](.github/workflows/release.yml) on Windows, Linux, and macOS (`arm64` + `x86_64`).
 * Several checkouts or workspaces on one machine can share a build directory by setting `CARGO_TARGET_DIR`; `CLAUDE.md` has the conventions and the checks.
@@ -72,7 +71,7 @@ means; every source file of `femcore` starts with a short description of what it
 
 **The window** (`nyx`, or `nyx FILE` to open one). File > New workflow (Ctrl+N) and Open (Ctrl+O), Edit > Search or run anything (Ctrl+K), a Dashboard,
 Settings, Run > Compute (F5) and Stop (Esc), Help > About nyx and licences. The Study, Physics and Materials tabs are drawn from the descriptors of the
-physics. A project holds the geometry (one `geom` model, regions and boundaries named, selectors such as `outer & plane(x = 0)`), materials per domain
+physics. A project holds the geometry (one `geom` model, regions and boundaries named, selectors such as `outer & plane(x = 0)` — see [`docs/ux/selectors.md`](docs/ux/selectors.md)), materials per domain
 (a library plus the project's own), one problem per physics, and mesh settings. A 3D project is the 2D section swept along y. `nyx --size 1400x860 --script
 "..."` drives the window from the command line (for screenshots).
 
@@ -80,7 +79,7 @@ physics. A project holds the geometry (one `geom` model, regions and boundaries 
 
 ```
 nyx --batch model.nyx.json [--physics ems,sms]   # solve without a window; prints the summary and the stage log
-nyx check FILE.nys ; nyx run FILE.nys [--workspace DIR]   # scripts (a script may only use the one folder it is given)
+nyx check FILE.nys ; nyx run FILE.nys [--workspace DIR] [--param K=V ...] [--params JSON]   # scripts (live print streaming; quiet exit on EPIPE)
 nyx api list ; nyx api show COMMAND [--json]     # the command reference, same text as docs/api
 nyx queue submit WORKSPACE PROJECT.nyx.json [PHYSICS...] [--priority 1|2|3] [--hold]   # the queue shared by several programs
 ```
@@ -189,4 +188,4 @@ shapes; several solutions become a temporal collection. A test resolves every re
 
 ## Where to read next
 
-[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) (what the program does), [`docs/knowledge/index.md`](docs/knowledge/index.md) (crate DAG, decisions, feature cards), [`docs/architecture/contracts/README.md`](docs/architecture/contracts/README.md) (interface contracts), [`docs/api`](docs/api) (every command), [`ACCESSIBILITY.md`](ACCESSIBILITY.md) (accessibility provisions, known limits, and barrier reporting), and [`CLAUDE.md`](CLAUDE.md) (layout, build, conventions and the version-control rules for work in this repository).
+[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) (what the program does), [`docs/ux/selectors.md`](docs/ux/selectors.md) (selector grammar), [`docs/MATERIALS.md`](docs/MATERIALS.md) (material TOML schema, anisotropy & coupled tensors), [`docs/knowledge/index.md`](docs/knowledge/index.md) (crate DAG, decisions, feature cards), [`docs/architecture/contracts/README.md`](docs/architecture/contracts/README.md) (interface contracts), [`docs/api`](docs/api) (every command), [`ACCESSIBILITY.md`](ACCESSIBILITY.md) (accessibility provisions, known limits, and barrier reporting), and [`CLAUDE.md`](CLAUDE.md) (layout, build, conventions and the version-control rules for work in this repository).

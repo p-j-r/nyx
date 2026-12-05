@@ -658,7 +658,7 @@ fn build_piezo_constraints(
                     }
                 }
             }
-            BcKind::Fixed { .. } | BcKind::Load(_) | BcKind::LowReflecting => {}
+            BcKind::Fixed { .. } | BcKind::Symmetry { .. } | BcKind::Load(_) | BcKind::LowReflecting => {}
         }
     }
 
@@ -1726,6 +1726,7 @@ fn thermal_load_piezo_mixed(
 fn check_static_mech_support(spec: &Problem, has_exp_robin: bool) -> Result<(), String> {
     let has_mech_fixed = spec.bcs.iter().any(|bc| match bc.kind {
         BcKind::Fixed { fixed, .. } => fixed.iter().any(|&f| f),
+        BcKind::Symmetry { .. } => true,
         _ => false,
     });
     if !has_mech_fixed && !has_exp_robin && spec.infinite_elements.is_empty() {
@@ -1742,6 +1743,8 @@ pub fn assemble_piezo_static_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resu
     }
     check_labels_simplex(mesh, spec)?;
     check_static_mech_support(spec, false)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
 
     let d = mesh.dim;
     let order = spec.order;
@@ -1857,6 +1860,8 @@ pub fn assemble_piezo_static_mixed(
 
     let ie_domains = ResolvedIeDomains::from_mixed(mixed, spec);
     check_static_mech_support(spec, ie_domains.has_exponential_robin())?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
 
     let (by_dom, mats) = resolve_piezo_mats_mixed(mixed, spec, false)?;
     let ie_clamped = ie_domains.outer_clamped_dofs(mixed, dof_map, spec);
@@ -2759,6 +2764,8 @@ pub fn assemble_piezo_eigen_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resul
         return Err("assemble_piezo_eigen requires Study::Eigenfrequency".into());
     };
     check_labels_simplex(mesh, spec)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
 
     let d = mesh.dim;
     let order = spec.order;
@@ -2938,6 +2945,8 @@ pub fn assemble_piezo_eigen_mixed(
         return Err("assemble_piezo_eigen_mixed requires Study::Eigenfrequency".into());
     };
     mixed_check_boundary_labels(mixed, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
 
     let d = mixed.dim;
     let n1 = dof_map.n_dofs;
@@ -3146,6 +3155,8 @@ pub(crate) fn assemble_piezo_driven_simplex(mesh: &SimplexMesh, spec: &Problem) 
     crate::problem::check_simplex_straight(mesh)?;
     let f_ref = spec.study.reference_freq();
     check_labels_simplex(mesh, spec)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
 
     let d = mesh.dim;
     let order = spec.order;
@@ -3282,6 +3293,8 @@ pub(crate) fn assemble_piezo_driven_mixed(
 ) -> Result<PiezoDrivenFull, String> {
     let f_ref = spec.study.reference_freq();
     mixed_check_boundary_labels(mixed, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
 
     let d = mixed.dim;
     let n1 = dof_map.n_dofs;

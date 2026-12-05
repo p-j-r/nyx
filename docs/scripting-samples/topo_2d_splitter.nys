@@ -1,0 +1,90 @@
+# topo_2d_splitter.nys -- 2D effective-index planar photonic Y-splitter topology optimization (P10-6, P10-7).
+#
+# Uses a single-layer swept slab (n = 1 along z) with ems::driven + Helmholtz-filtered topology_density
+# and constrained MMA + Heaviside beta continuation, plus a composite weighted_sum / smooth_min objective.
+# Run with:  nyx run docs/scripting-samples/topo_2d_splitter.nys --workspace .
+
+nyx.project_new(dim=3, title="2D Effective-Index Y-Splitter Topology", h=0.0085)
+
+nyx.add_box(name="in_wg", min=[-0.010, 0.0, 0.0], max=[0.010, 0.008, 0.010])
+nyx.add_box(name="core_box", min=[-0.022, 0.008, 0.0], max=[0.022, 0.020, 0.010])
+nyx.add_box(name="out_l", min=[-0.022, 0.020, 0.0], max=[-0.002, 0.028, 0.010])
+nyx.add_box(name="out_r", min=[0.002, 0.020, 0.0], max=[0.022, 0.028, 0.010])
+nyx.add_overlay(
+    regions=[
+        {"name": "in_wg", "input": "in_wg"},
+        {"name": "design", "input": "core_box"},
+        {"name": "out_l", "input": "out_l"},
+        {"name": "out_r", "input": "out_r"},
+    ]
+)
+
+# 1-layer planar extrusion along +y segments keeps effective-index 2D-like cost minimal
+nyx.set_mesh(
+    h=0.007,
+    sweep=[
+        {"thickness": 0.008, "n": 2},
+        {"thickness": 0.012, "n": 3},
+        {"thickness": 0.008, "n": 2},
+    ],
+)
+
+nyx.add_physics(
+    physics="ems",
+    study="driven",
+    order=1,
+    study_params={"f_min": 10.5e9, "f_max": 10.5e9, "n_points": 1, "prom_tol": 0.0},
+)
+for reg in ["in_wg", "design", "out_l", "out_r"]:
+    nyx.set_material(physics="ems", region=reg, material={"eps_r": 1.0})
+
+nyx.add_condition(physics="ems", on="boundary(region(in_wg)) & plane(y = 0.0)", kind="waveport", params={"name": "p_in", "mode": 1})
+nyx.add_condition(physics="ems", on="boundary(region(out_l)) & plane(y = 0.028)", kind="waveport", params={"name": "p_out1", "mode": 1})
+nyx.add_condition(physics="ems", on="boundary(region(out_r)) & plane(y = 0.028)", kind="waveport", params={"name": "p_out2", "mode": 1})
+
+obj = {
+    "kind": "weighted_sum",
+    "terms": [
+        {
+            "weight": 1.0,
+            "objective": {
+                "kind": "splitter_balance",
+                "in_port": 0,
+                "out_ports": [1, 2],
+                "targets": [0.45, 0.45],
+                "freq_index": 0,
+            },
+        },
+        {
+            "weight": 0.2,
+            "objective": {"kind": "transmission", "in_port": 0, "out_port": 1, "target": 0.45, "freq_index": 0},
+        },
+    ],
+}
+
+design_params = [
+    {
+        "kind": "topology_density",
+        "domain": "design",
+        "filter_radius": 0.009,
+        "simp_penalty": 1.0,
+        "beta": 1.0,
+        "eta": 0.5,
+        "val_min": 1.0,
+        "val_max": 4.0,
+    }
+]
+
+out = nyx.optimize_run(
+    physics="ems",
+    algorithm="mma",
+    sense="minimize",
+    move_limit=0.25,
+    xtol=1e-5,
+    objective=obj,
+    params=design_params,
+    constraints=[{"kind": "volume_fraction", "param_index": 0, "max_fraction": 0.55}],
+    continuation_schedule=[{"beta": 1.0, "max_iters": 4}, {"beta": 3.0, "max_iters": 4}],
+)
+print("J0 -> Jf:", out["initial_objective"], "->", out["final_objective"], "VF:", out["volume_fractions"])
+out

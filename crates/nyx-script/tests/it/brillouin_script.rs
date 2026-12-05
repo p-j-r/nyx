@@ -121,6 +121,7 @@ for idx in range(2, 7):
     let opts = Options {
         root: root.clone(),
         worker: Some(worker()),
+        on_print: None,
     };
     let out = host::run(&mut eng, "brillouin_oracle_c.nys", script, &limits, &opts)
         .expect("run .nys script");

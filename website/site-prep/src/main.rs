@@ -62,8 +62,7 @@ fn run() -> Result<(), String> {
     let role_count = tokens::generate_tokens_scss(&args.repo, &out_site)?;
     let mat_count = materials::generate_materials_json(&args.repo, &out_site)?;
     let ex_count = examples::generate_examples_json(&args.repo, &out_site)?;
-    let (suite_count, target_count) =
-        benchmarks::generate_benchmarks_json(&args.repo, &out_site)?;
+    let (suite_count, target_count) = benchmarks::generate_benchmarks_json(&args.repo, &out_site)?;
     let (cmd_count, catalog_hash) = api::generate_api_json(&args.repo, &out_site)?;
 
     // Always scan generated output files; when --check is passed, also scan all authored

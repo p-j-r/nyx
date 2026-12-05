@@ -685,9 +685,11 @@ pub(crate) fn solve_ems_cavity_with_amr(
     }
 
     let p = crate::physics_for(registry, "ems")?;
-    let spec = project
+    let spec_raw = project
         .spec("ems")
         .ok_or_else(|| Error::invalid("the project has no problem for 'ems'; add the physics first"))?;
+    let resolved_spec = crate::project::resolve_spec_param_exprs(&project.geometry, spec_raw)?;
+    let spec = &resolved_spec;
     nyx_physics::validate_spec(p, spec)?;
 
     let rel_tol = project.mesh.adapt_rel_tol.unwrap_or(1.0e-3);
@@ -914,9 +916,11 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
     }
 
     let p = crate::physics_for(registry, "ems")?;
-    let spec = project
+    let spec_raw = project
         .spec("ems")
         .ok_or_else(|| Error::invalid("the project has no problem for 'ems'; add the physics first"))?;
+    let resolved_spec = crate::project::resolve_spec_param_exprs(&project.geometry, spec_raw)?;
+    let spec = &resolved_spec;
     nyx_physics::validate_spec(p, spec)?;
 
     let rel_tol = project.mesh.adapt_rel_tol.unwrap_or(1.0e-3);
@@ -1061,7 +1065,13 @@ pub(crate) fn solve_sms_with_amr(
     let has_upstream = !done.is_empty()
         && sms_phys.study_imports(&spec.study.kind).iter().any(|imp| {
             done.iter().any(|(c, r)| {
-                registry.get(c).is_some_and(|q| q.study_exports(&r.study).iter().any(|e| e.role == imp.role))
+                registry.get(c).is_some_and(|q| {
+                    project
+                        .spec(c)
+                        .map_or_else(|| q.study_exports(&r.study), |s| q.spec_exports(s, Some(library)))
+                        .iter()
+                        .any(|e| e.role == imp.role)
+                })
             })
         });
     let is_dwr_study = matches!(spec.study.kind.as_str(), "axisymmetric_eigenfrequency" | "eigenfrequency" | "modes");

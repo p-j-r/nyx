@@ -381,6 +381,29 @@
     },
     {
       "applies": "boundary",
+      "doc": "Electromagnetic mirror symmetry on any boundary plane: 'even' imposes PMC (tangential E even, normal E odd; H_y = 0 in TE) and 'odd' imposes PEC (tangential E odd, tangential E = 0; E_y = 0 in TM).",
+      "kind": "symmetry",
+      "name": "Mirror symmetry plane",
+      "params": [
+        {
+          "doc": "'even' (PMC mirror wall) or 'odd' (PEC mirror wall)",
+          "kind": {
+            "default": "even",
+            "options": [
+              "even",
+              "odd"
+            ],
+            "type": "choice"
+          },
+          "label": "Field parity",
+          "name": "parity",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "applies": "boundary",
       "doc": "Kinetic-inductance and surface-resistance sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `material` is given, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
       "kind": "surface_impedance",
       "name": "Superconducting / resistive surface impedance",
@@ -2085,6 +2108,32 @@
         "unit": "a.u."
       }
     ],
+    "bloch_bands": [
+      {
+        "components": [],
+        "doc": "magnitude of the electric field, scaled to a maximum of 1",
+        "name": "|E|",
+        "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real",
+        "name": "Re Ex",
+        "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "real part of the y component (2D axisymmetric: azimuthal)",
+        "name": "Re Ey",
+        "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "real part of the surface-normal component",
+        "name": "Re Ez",
+        "unit": "a.u."
+      }
+    ],
     "cavity": [
       {
         "components": [],
@@ -3088,6 +3137,40 @@
                 "params": {
                   "additionalProperties": false,
                   "properties": {},
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Electromagnetic mirror symmetry on any boundary plane: 'even' imposes PMC (tangential E even, normal E odd; H_y = 0 in TE) and 'odd' imposes PEC (tangential E odd, tangential E = 0; E_y = 0 in TM).",
+              "properties": {
+                "kind": {
+                  "const": "symmetry"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "parity": {
+                      "default": "even",
+                      "description": "Field parity. 'even' (PMC mirror wall) or 'odd' (PEC mirror wall)",
+                      "enum": [
+                        "even",
+                        "odd"
+                      ],
+                      "type": "string"
+                    }
+                  },
                   "required": [],
                   "type": "object"
                 }
@@ -4640,6 +4723,11 @@
               "params": {
                 "additionalProperties": false,
                 "properties": {
+                  "allow_empty": {
+                    "default": false,
+                    "description": "Allow empty result. return an empty solutions list with a warning instead of an error when no modes converge near f_search",
+                    "type": "boolean"
+                  },
                   "azimuthal_order": {
                     "default": 0,
                     "description": "Azimuthal order. the field goes as exp(-j m theta); m > 0 runs along +y",
@@ -4686,6 +4774,11 @@
                     "description": "Dispersive QNM solver. solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization",
                     "type": "boolean"
                   },
+                  "exclude_static": {
+                    "default": false,
+                    "description": "Exclude zero-frequency static modes. filter out near-zero-frequency curl-free/DC static modes (f < 1e-6 * f_search) before taking n_modes",
+                    "type": "boolean"
+                  },
                   "f_min": {
                     "default": 0.0,
                     "description": "Minimum frequency [Hz]. optional minimum frequency cutoff in Hz to filter static DC / low-frequency modes (0 or null keeps all modes)",
@@ -4726,6 +4819,17 @@
                     "maximum": 0.94,
                     "minimum": 0.01,
                     "type": "number"
+                  },
+                  "solver": {
+                    "default": "auto",
+                    "description": "Eigensolver backend. 3D cavity eigensolver backend ('auto', 'direct', 'ams_jd' Jacobi-Davidson preconditioned by AMS, or 'mixed_fp32' mixed-precision shift-invert)",
+                    "enum": [
+                      "auto",
+                      "direct",
+                      "ams_jd",
+                      "mixed_fp32"
+                    ],
+                    "type": "string"
                   },
                   "symmetry": {
                     "default": "none",
@@ -4808,6 +4912,83 @@
                   "freq",
                   "n_target"
                 ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "2D (x, z) scalar Helmholtz photonic-crystal Bloch band structure omega(kx, kz) for TM (E_y) or TE (H_y) polarization, supporting curved P2 elements, optional out-of-plane wavevector ky, Hellmann-Feynman group velocity v_g, and full k_path gap maps.",
+            "properties": {
+              "kind": {
+                "const": "bloch_bands"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "f_search": {
+                    "default": 0.0,
+                    "description": "Search frequency [Hz]. target frequency in Hz (0 finds the lowest bands near omega = 0)",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "k_path": {
+                    "default": "",
+                    "description": "k-point sweep path JSON. optional JSON array of [kx, kz], [kx, kz, label], or {\"kx\": ..., \"kz\": ..., \"label\": ...} points for a full band-structure sweep and gap search",
+                    "type": "string"
+                  },
+                  "kx": {
+                    "default": 0.0,
+                    "description": "Wavevector kx [rad/m]. Bloch wavevector component along wafer x",
+                    "type": "number"
+                  },
+                  "ky": {
+                    "default": 0.0,
+                    "description": "Out-of-plane wavevector ky [rad/m]. optional out-of-plane wavevector component along y (eliminates 3D slab spurious modes)",
+                    "type": "number"
+                  },
+                  "kz": {
+                    "default": 0.0,
+                    "description": "Wavevector kz [rad/m]. Bloch wavevector component along wafer z",
+                    "type": "number"
+                  },
+                  "n_modes": {
+                    "default": 6,
+                    "description": "Number of bands. number of frequency bands computed at each k-point",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "polarization": {
+                    "default": "tm",
+                    "description": "2D polarization. 2D scalar Helmholtz polarization: 'tm' (out-of-plane E_y) or 'te' (out-of-plane H_y)",
+                    "enum": [
+                      "tm",
+                      "te"
+                    ],
+                    "type": "string"
+                  },
+                  "symmetry": {
+                    "default": "none",
+                    "description": "Midplane symmetry. auto-detect exterior facets on x = 0 and/or z = 0 and apply PEC or PMC symmetry (on x >= 0, z >= 0: TE0 is pec_x_pmc_z, TM0 is pmc_x_pec_z)",
+                    "enum": [
+                      "none",
+                      "pec_x",
+                      "pmc_x",
+                      "pec_z",
+                      "pmc_z",
+                      "pec_x_pmc_z",
+                      "pmc_x_pec_z",
+                      "pmc_x_pmc_z",
+                      "pec_x_pec_z"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [],
                 "type": "object"
               }
             },
@@ -5788,6 +5969,17 @@
           "name": "n_modes",
           "required": false,
           "unit": ""
+        },
+        {
+          "doc": "return an empty solutions list with a warning instead of an error when no modes converge near f_search",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Allow empty result",
+          "name": "allow_empty",
+          "required": false,
+          "unit": ""
         }
       ]
     },
@@ -5822,6 +6014,34 @@
           "name": "f_search",
           "required": true,
           "unit": "Hz"
+        },
+        {
+          "doc": "3D cavity eigensolver backend ('auto', 'direct', 'ams_jd' Jacobi-Davidson preconditioned by AMS, or 'mixed_fp32' mixed-precision shift-invert)",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "direct",
+              "ams_jd",
+              "mixed_fp32"
+            ],
+            "type": "choice"
+          },
+          "label": "Eigensolver backend",
+          "name": "solver",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "filter out near-zero-frequency curl-free/DC static modes (f < 1e-6 * f_search) before taking n_modes",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Exclude zero-frequency static modes",
+          "name": "exclude_static",
+          "required": false,
+          "unit": ""
         },
         {
           "doc": "optional minimum frequency cutoff in Hz to filter static DC / low-frequency modes (0 or null keeps all modes)",
@@ -5961,6 +6181,127 @@
           },
           "label": "Brillouin zone",
           "name": "brillouin_zone",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "auto-detect exterior facets on x = 0 and/or z = 0 and apply PEC or PMC symmetry (on x >= 0, z >= 0: TE0 is pec_x_pmc_z, TM0 is pmc_x_pec_z)",
+          "kind": {
+            "default": "none",
+            "options": [
+              "none",
+              "pec_x",
+              "pmc_x",
+              "pec_z",
+              "pmc_z",
+              "pec_x_pmc_z",
+              "pmc_x_pec_z",
+              "pmc_x_pmc_z",
+              "pec_x_pec_z"
+            ],
+            "type": "choice"
+          },
+          "label": "Midplane symmetry",
+          "name": "symmetry",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "dims": "two",
+      "doc": "2D (x, z) scalar Helmholtz photonic-crystal Bloch band structure omega(kx, kz) for TM (E_y) or TE (H_y) polarization, supporting curved P2 elements, optional out-of-plane wavevector ky, Hellmann-Feynman group velocity v_g, and full k_path gap maps.",
+      "kind": "bloch_bands",
+      "name": "2D Bloch band structure",
+      "params": [
+        {
+          "doc": "2D scalar Helmholtz polarization: 'tm' (out-of-plane E_y) or 'te' (out-of-plane H_y)",
+          "kind": {
+            "default": "tm",
+            "options": [
+              "tm",
+              "te"
+            ],
+            "type": "choice"
+          },
+          "label": "2D polarization",
+          "name": "polarization",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "Bloch wavevector component along wafer x",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Wavevector kx",
+          "name": "kx",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "doc": "Bloch wavevector component along wafer z",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Wavevector kz",
+          "name": "kz",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "doc": "optional out-of-plane wavevector component along y (eliminates 3D slab spurious modes)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Out-of-plane wavevector ky",
+          "name": "ky",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "doc": "number of frequency bands computed at each k-point",
+          "kind": {
+            "default": 6,
+            "max": null,
+            "min": 1,
+            "type": "integer"
+          },
+          "label": "Number of bands",
+          "name": "n_modes",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "target frequency in Hz (0 finds the lowest bands near omega = 0)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Search frequency",
+          "name": "f_search",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "optional JSON array of [kx, kz], [kx, kz, label], or {\"kx\": ..., \"kz\": ..., \"label\": ...} points for a full band-structure sweep and gap search",
+          "kind": {
+            "default": "",
+            "type": "text"
+          },
+          "label": "k-point sweep path JSON",
+          "name": "k_path",
           "required": false,
           "unit": ""
         },

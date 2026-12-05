@@ -49,6 +49,25 @@ pub trait LinearOperator<T: Scalar> {
         self.apply_block(x, y, nrhs)
     }
 
+    /// Fallible [`apply_block`](Self::apply_block) so shift-and-invert operators can report solver
+    /// failures without unwinding across worker threads.
+    fn try_apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) -> Result<(), String> {
+        self.apply_block(x, y, nrhs);
+        Ok(())
+    }
+
+    /// Fallible [`apply_block_with_bx`](Self::apply_block_with_bx).
+    fn try_apply_block_with_bx(
+        &self,
+        x: &[T],
+        bx: &[T],
+        y: &mut [T],
+        nrhs: usize,
+    ) -> Result<(), String> {
+        self.apply_block_with_bx(x, bx, y, nrhs);
+        Ok(())
+    }
+
     /// Optional Frobenius norm `‖A‖_F` when the operator is backed by an explicit matrix.
     fn frobenius_norm(&self) -> Option<f64> {
         None
@@ -73,6 +92,18 @@ impl<T: Scalar, O: LinearOperator<T> + ?Sized> LinearOperator<T> for &O {
     }
     fn apply_block_with_bx(&self, x: &[T], bx: &[T], y: &mut [T], nrhs: usize) {
         (**self).apply_block_with_bx(x, bx, y, nrhs)
+    }
+    fn try_apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) -> Result<(), String> {
+        (**self).try_apply_block(x, y, nrhs)
+    }
+    fn try_apply_block_with_bx(
+        &self,
+        x: &[T],
+        bx: &[T],
+        y: &mut [T],
+        nrhs: usize,
+    ) -> Result<(), String> {
+        (**self).try_apply_block_with_bx(x, bx, y, nrhs)
     }
     fn frobenius_norm(&self) -> Option<f64> {
         (**self).frobenius_norm()

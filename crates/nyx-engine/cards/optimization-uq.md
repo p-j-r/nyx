@@ -3,8 +3,8 @@
 Choose the right uncertainty, sensitivity, or reduced-order workflow for your physics goal.
 
 ## 1. Discrete Adjoints & Goal-Oriented AMR
-- Finite-difference sweeps scale as O(N_params) solves and suffer cancellation noise; discrete adjoints (`adjoint` analysis) differentiate the assembled FEM residual (`lambda^T dR/dp`) for **all** parameters in one back-substitution.
-- Supported `objective` kinds: `eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, `field_power`.
+- Finite-difference sweeps scale as O(N_params) solves and suffer cancellation noise; discrete adjoints (`sensitivity_run`, `optimize_run`) differentiate the assembled FEM residual (`lambda^T dR/dp`) for **all** parameters in one back-substitution.
+- Supported leaf `objective` kinds: `eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, `field_power`; compose multi-term / minimax goals with `weighted_sum` and `smooth_min`, and verify with `fd_check: true` (or `{step, params?}`).
 - For localized singularities, corners, or S_21 sensitivities, enable goal-oriented Dual-Weighted Residual (DWR) adaptation in `set_mesh`:
   `adapt_passes: 2`, `adapt_goal: "s21"` (or `"eigenvalue"`, `"compliance"`, `"flux"`), `retain_amr_data: true`.
 

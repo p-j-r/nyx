@@ -79,8 +79,31 @@
       "params": []
     },
     {
+      "applies": "boundary",
+      "doc": "Elastic mirror symmetry on an axis-aligned boundary plane (x, y, or z normal): 'even' fixes normal displacement (u_n = 0) and 'odd' fixes tangential displacement (u_t = 0).",
+      "kind": "symmetry",
+      "name": "Mirror symmetry plane",
+      "params": [
+        {
+          "doc": "even: u_n = 0 (symmetric displacement); odd: u_t = 0 (antisymmetric displacement)",
+          "kind": {
+            "default": "even",
+            "options": [
+              "even",
+              "odd"
+            ],
+            "type": "choice"
+          },
+          "label": "Symmetry parity",
+          "name": "parity",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
       "applies": "domain",
-      "doc": "Absorbing layer by curvilinear complex coordinate stretching in the region (eigenfrequency studies).",
+      "doc": "Absorbing layer by curvilinear complex coordinate stretching in the region (supports eigenfrequency, axisymmetric_eigenfrequency, waveguide modes, and driven studies).",
       "kind": "pml",
       "name": "Perfectly matched layer",
       "params": [
@@ -1415,7 +1438,41 @@
             },
             {
               "additionalProperties": false,
-              "description": "Absorbing layer by curvilinear complex coordinate stretching in the region (eigenfrequency studies).",
+              "description": "Elastic mirror symmetry on an axis-aligned boundary plane (x, y, or z normal): 'even' fixes normal displacement (u_n = 0) and 'odd' fixes tangential displacement (u_t = 0).",
+              "properties": {
+                "kind": {
+                  "const": "symmetry"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "parity": {
+                      "default": "even",
+                      "description": "Symmetry parity. even: u_n = 0 (symmetric displacement); odd: u_t = 0 (antisymmetric displacement)",
+                      "enum": [
+                        "even",
+                        "odd"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Absorbing layer by curvilinear complex coordinate stretching in the region (supports eigenfrequency, axisymmetric_eigenfrequency, waveguide modes, and driven studies).",
               "properties": {
                 "kind": {
                   "const": "pml"
@@ -2358,7 +2415,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Vibration modes. With absorbing layers or low-reflecting boundaries the frequencies are complex (signed Q = Re f / (2 Im f)).",
+            "description": "Vibration modes. With absorbing layers, low-reflecting boundaries, or intrinsic material loss/viscosity (under damping='auto'/'perturbative'/'full'), the frequencies are complex (signed Q = Re f / (2 Im f)).",
             "properties": {
               "kind": {
                 "const": "eigenfrequency"
@@ -2366,9 +2423,26 @@
               "params": {
                 "additionalProperties": false,
                 "properties": {
+                  "damping": {
+                    "default": "auto",
+                    "description": "Damping mode. auto: real solve + Rayleigh cluster perturbation when weakly damped (falls back to full if Q < 100); perturbative: first-order Rayleigh perturbation; full: full complex/QEP solve; off: ignore material loss_factor/cryo_qm_floor/viscosity",
+                    "enum": [
+                      "auto",
+                      "perturbative",
+                      "full",
+                      "off"
+                    ],
+                    "type": "string"
+                  },
                   "f_search": {
                     "default": 0.0,
                     "description": "Search around [Hz]. 0 finds the lowest modes",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "min_freq_hz": {
+                    "default": 0.0,
+                    "description": "Minimum frequency [Hz]. exclude modes below this frequency threshold (helps skip 0 Hz rigid-body modes)",
                     "minimum": 0.0,
                     "type": "number"
                   },
@@ -2382,6 +2456,18 @@
                     "default": false,
                     "description": "Prestressed modal. include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
                     "type": "boolean"
+                  },
+                  "solver": {
+                    "default": "auto",
+                    "description": "Eigensolver. eigensolver backend (amg_lobpcg: low-memory AMG-preconditioned LOBPCG; mixed_fp32: fp32-factored shift-invert GMRES-IR)",
+                    "enum": [
+                      "auto",
+                      "direct",
+                      "iterative",
+                      "amg_lobpcg",
+                      "mixed_fp32"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [],
@@ -2395,7 +2481,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Vibration modes of a body of revolution; the mesh is the (r, z) half plane with x = r, and the displacement goes as exp(-j m theta). With absorbing layers the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a resonator mode from a layer mode. Every mode also carries 'f re N (Hz)' and 'f im N (Hz)' as numbers and its energy shares outside the layers: 'radial share N', 'axial share N', 'azimuthal share N' and 'share in <region> N'. At m = 0 the torsional modes (azimuthal displacement only, azimuthal share 1) are solved together with the radial and axial ones. The modes returned are the converged eigenpairs nearest f_search: their number can be smaller or larger than n_modes.",
+            "description": "Vibration modes of a body of revolution; the mesh is the (r, z) half plane with x = r, and the displacement goes as exp(-j m theta). With absorbing layers or material loss, the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a resonator mode from a layer mode. Every mode also carries 'f re N (Hz)' and 'f im N (Hz)' as numbers and its energy shares outside the layers: 'radial share N', 'axial share N', 'azimuthal share N' and 'share in <region> N'. At m = 0 the torsional modes (azimuthal displacement only, azimuthal share 1) are solved together with the radial and axial ones. The modes returned are the converged eigenpairs nearest f_search: their number can be smaller or larger than n_modes.",
             "properties": {
               "kind": {
                 "const": "axisymmetric_eigenfrequency"
@@ -2410,9 +2496,26 @@
                     "minimum": -100000,
                     "type": "integer"
                   },
+                  "damping": {
+                    "default": "auto",
+                    "description": "Damping mode. auto: real solve + Rayleigh cluster perturbation when weakly damped (falls back to full if Q < 100); perturbative: first-order Rayleigh perturbation; full: full complex/QEP solve; off: ignore material loss_factor/cryo_qm_floor/viscosity",
+                    "enum": [
+                      "auto",
+                      "perturbative",
+                      "full",
+                      "off"
+                    ],
+                    "type": "string"
+                  },
                   "f_search": {
                     "default": 0.0,
                     "description": "Search around [Hz]. 0 finds the lowest modes",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "min_freq_hz": {
+                    "default": 0.0,
+                    "description": "Minimum frequency [Hz]. exclude modes below this frequency threshold (helps skip 0 Hz rigid-body modes)",
                     "minimum": 0.0,
                     "type": "number"
                   },
@@ -2421,6 +2524,18 @@
                     "description": "Number of modes",
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  "solver": {
+                    "default": "auto",
+                    "description": "Eigensolver. eigensolver backend (amg_lobpcg: low-memory AMG-preconditioned LOBPCG; mixed_fp32: fp32-factored shift-invert GMRES-IR)",
+                    "enum": [
+                      "auto",
+                      "direct",
+                      "iterative",
+                      "amg_lobpcg",
+                      "mixed_fp32"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [],
@@ -2434,7 +2549,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Elastic waveguide modes on the 2D (x, z) cross-section; the displacement has three components (ux, uz, uy) and goes as exp(-j q y) with longitudinal wavevector q. With absorbing layers or low-reflecting boundaries the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a guided mode from a layer mode. Every mode outputs the fields '|u|', 'Re ux', 'Re uz', 'Re uy', '|uy|' and the scalars 'f re N (Hz)', 'f im N (Hz)', 'QN' (with loss), 'layer fraction N', 'lateral share N', 'vertical share N', 'longitudinal share N' and 'share in <region> N'.",
+            "description": "Elastic waveguide modes on the 2D (x, z) cross-section; the displacement has three components (ux, uz, uy) and goes as exp(-j q y) with longitudinal wavevector q. With absorbing layers, low-reflecting boundaries, or material loss/viscosity, the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a guided mode from a layer mode. Every mode outputs the fields '|u|', 'Re ux', 'Re uz', 'Re uy', '|uy|' and the scalars 'f re N (Hz)', 'f im N (Hz)', 'QN' (with loss), 'layer fraction N', 'lateral share N', 'vertical share N', 'longitudinal share N' and 'share in <region> N'.",
             "properties": {
               "kind": {
                 "const": "modes"
@@ -2442,9 +2557,26 @@
               "params": {
                 "additionalProperties": false,
                 "properties": {
+                  "damping": {
+                    "default": "auto",
+                    "description": "Damping mode. auto: real solve + Rayleigh cluster perturbation when weakly damped (falls back to full if Q < 100); perturbative: first-order Rayleigh perturbation; full: full complex/QEP solve; off: ignore material loss_factor/cryo_qm_floor/viscosity",
+                    "enum": [
+                      "auto",
+                      "perturbative",
+                      "full",
+                      "off"
+                    ],
+                    "type": "string"
+                  },
                   "f_search": {
                     "default": 0.0,
                     "description": "Search around [Hz]. 0 finds the lowest modes",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "min_freq_hz": {
+                    "default": 0.0,
+                    "description": "Minimum frequency [Hz]. exclude modes below this frequency threshold (helps skip 0 Hz rigid-body modes)",
                     "minimum": 0.0,
                     "type": "number"
                   },
@@ -2458,6 +2590,18 @@
                     "default": false,
                     "description": "Prestressed modal. include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
                     "type": "boolean"
+                  },
+                  "solver": {
+                    "default": "auto",
+                    "description": "Eigensolver. eigensolver backend (amg_lobpcg: low-memory AMG-preconditioned LOBPCG; mixed_fp32: fp32-factored shift-invert GMRES-IR)",
+                    "enum": [
+                      "auto",
+                      "direct",
+                      "iterative",
+                      "amg_lobpcg",
+                      "mixed_fp32"
+                    ],
+                    "type": "string"
                   },
                   "wavevector": {
                     "default": 0.0,
@@ -2584,7 +2728,7 @@
     },
     {
       "dims": "both",
-      "doc": "Vibration modes. With absorbing layers or low-reflecting boundaries the frequencies are complex (signed Q = Re f / (2 Im f)).",
+      "doc": "Vibration modes. With absorbing layers, low-reflecting boundaries, or intrinsic material loss/viscosity (under damping='auto'/'perturbative'/'full'), the frequencies are complex (signed Q = Re f / (2 Im f)).",
       "kind": "eigenfrequency",
       "name": "Eigenfrequencies",
       "params": [
@@ -2624,12 +2768,60 @@
           "name": "prestress",
           "required": false,
           "unit": ""
+        },
+        {
+          "doc": "auto: real solve + Rayleigh cluster perturbation when weakly damped (falls back to full if Q < 100); perturbative: first-order Rayleigh perturbation; full: full complex/QEP solve; off: ignore material loss_factor/cryo_qm_floor/viscosity",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "perturbative",
+              "full",
+              "off"
+            ],
+            "type": "choice"
+          },
+          "label": "Damping mode",
+          "name": "damping",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "exclude modes below this frequency threshold (helps skip 0 Hz rigid-body modes)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Minimum frequency",
+          "name": "min_freq_hz",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "eigensolver backend (amg_lobpcg: low-memory AMG-preconditioned LOBPCG; mixed_fp32: fp32-factored shift-invert GMRES-IR)",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "direct",
+              "iterative",
+              "amg_lobpcg",
+              "mixed_fp32"
+            ],
+            "type": "choice"
+          },
+          "label": "Eigensolver",
+          "name": "solver",
+          "required": false,
+          "unit": ""
         }
       ]
     },
     {
       "dims": "two",
-      "doc": "Vibration modes of a body of revolution; the mesh is the (r, z) half plane with x = r, and the displacement goes as exp(-j m theta). With absorbing layers the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a resonator mode from a layer mode. Every mode also carries 'f re N (Hz)' and 'f im N (Hz)' as numbers and its energy shares outside the layers: 'radial share N', 'axial share N', 'azimuthal share N' and 'share in <region> N'. At m = 0 the torsional modes (azimuthal displacement only, azimuthal share 1) are solved together with the radial and axial ones. The modes returned are the converged eigenpairs nearest f_search: their number can be smaller or larger than n_modes.",
+      "doc": "Vibration modes of a body of revolution; the mesh is the (r, z) half plane with x = r, and the displacement goes as exp(-j m theta). With absorbing layers or material loss, the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a resonator mode from a layer mode. Every mode also carries 'f re N (Hz)' and 'f im N (Hz)' as numbers and its energy shares outside the layers: 'radial share N', 'axial share N', 'azimuthal share N' and 'share in <region> N'. At m = 0 the torsional modes (azimuthal displacement only, azimuthal share 1) are solved together with the radial and axial ones. The modes returned are the converged eigenpairs nearest f_search: their number can be smaller or larger than n_modes.",
       "kind": "axisymmetric_eigenfrequency",
       "name": "Axisymmetric eigenfrequencies",
       "params": [
@@ -2671,12 +2863,60 @@
           "name": "azimuthal_order",
           "required": false,
           "unit": ""
+        },
+        {
+          "doc": "auto: real solve + Rayleigh cluster perturbation when weakly damped (falls back to full if Q < 100); perturbative: first-order Rayleigh perturbation; full: full complex/QEP solve; off: ignore material loss_factor/cryo_qm_floor/viscosity",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "perturbative",
+              "full",
+              "off"
+            ],
+            "type": "choice"
+          },
+          "label": "Damping mode",
+          "name": "damping",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "exclude modes below this frequency threshold (helps skip 0 Hz rigid-body modes)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Minimum frequency",
+          "name": "min_freq_hz",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "eigensolver backend (amg_lobpcg: low-memory AMG-preconditioned LOBPCG; mixed_fp32: fp32-factored shift-invert GMRES-IR)",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "direct",
+              "iterative",
+              "amg_lobpcg",
+              "mixed_fp32"
+            ],
+            "type": "choice"
+          },
+          "label": "Eigensolver",
+          "name": "solver",
+          "required": false,
+          "unit": ""
         }
       ]
     },
     {
       "dims": "two",
-      "doc": "Elastic waveguide modes on the 2D (x, z) cross-section; the displacement has three components (ux, uz, uy) and goes as exp(-j q y) with longitudinal wavevector q. With absorbing layers or low-reflecting boundaries the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a guided mode from a layer mode. Every mode outputs the fields '|u|', 'Re ux', 'Re uz', 'Re uy', '|uy|' and the scalars 'f re N (Hz)', 'f im N (Hz)', 'QN' (with loss), 'layer fraction N', 'lateral share N', 'vertical share N', 'longitudinal share N' and 'share in <region> N'.",
+      "doc": "Elastic waveguide modes on the 2D (x, z) cross-section; the displacement has three components (ux, uz, uy) and goes as exp(-j q y) with longitudinal wavevector q. With absorbing layers, low-reflecting boundaries, or material loss/viscosity, the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a guided mode from a layer mode. Every mode outputs the fields '|u|', 'Re ux', 'Re uz', 'Re uy', '|uy|' and the scalars 'f re N (Hz)', 'f im N (Hz)', 'QN' (with loss), 'layer fraction N', 'lateral share N', 'vertical share N', 'longitudinal share N' and 'share in <region> N'.",
       "kind": "modes",
       "name": "Waveguide modes",
       "params": [
@@ -2727,6 +2967,54 @@
           },
           "label": "Prestressed modal",
           "name": "prestress",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "auto: real solve + Rayleigh cluster perturbation when weakly damped (falls back to full if Q < 100); perturbative: first-order Rayleigh perturbation; full: full complex/QEP solve; off: ignore material loss_factor/cryo_qm_floor/viscosity",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "perturbative",
+              "full",
+              "off"
+            ],
+            "type": "choice"
+          },
+          "label": "Damping mode",
+          "name": "damping",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "exclude modes below this frequency threshold (helps skip 0 Hz rigid-body modes)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Minimum frequency",
+          "name": "min_freq_hz",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "eigensolver backend (amg_lobpcg: low-memory AMG-preconditioned LOBPCG; mixed_fp32: fp32-factored shift-invert GMRES-IR)",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "direct",
+              "iterative",
+              "amg_lobpcg",
+              "mixed_fp32"
+            ],
+            "type": "choice"
+          },
+          "label": "Eigensolver",
+          "name": "solver",
           "required": false,
           "unit": ""
         }

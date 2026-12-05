@@ -424,7 +424,14 @@ except RuntimeError as e:
     let v = &a["value"];
     assert_eq!(
         v["names"],
-        json!(["n_modes", "f_search", "azimuthal_order"]),
+        json!([
+            "n_modes",
+            "f_search",
+            "azimuthal_order",
+            "damping",
+            "min_freq_hz",
+            "solver"
+        ]),
         "{v}"
     );
     assert_eq!(v["solved"], "sms", "{v}");
