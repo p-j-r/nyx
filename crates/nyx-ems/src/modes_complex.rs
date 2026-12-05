@@ -637,8 +637,8 @@ pub fn mode_fields_complex(mesh: &Discretisation, modes: &ModesC, j: usize, freq
     mode_fields_complex_cells(mesh, modes, j, freq, order).0
 }
 
-/// Stage 3: `mode_fields_complex` and, next to them, the complex components `Ex`, `Ez`, `Ey` at the local dofs of every
-/// cell, in the phase of the plot fields and with their scale (the node average of the real parts is `Re E..`).
+/// Stage 3: `mode_fields_complex` and, next to them, the complex components `Ex`, `Ez`, `Ey` (a.u.) and `Hx`, `Hz`, `Hy` (A/m)
+/// at the local dofs of every cell, in the phase of the plot fields and with their scale.
 pub fn mode_fields_complex_cells(
     mesh: &Discretisation,
     modes: &ModesC,
@@ -646,7 +646,19 @@ pub fn mode_fields_complex_cells(
     freq: f64,
     order: usize,
 ) -> (Vec<Field>, CellFields) {
-    let k0 = 2.0 * std::f64::consts::PI * freq / C0;
+    mode_fields_complex_cells_with_mu(mesh, modes, j, freq, order, None)
+}
+
+fn mode_fields_complex_cells_with_mu(
+    mesh: &Discretisation,
+    modes: &ModesC,
+    j: usize,
+    freq: f64,
+    order: usize,
+    mur: Option<&[f64]>,
+) -> (Vec<Field>, CellFields) {
+    let omega = (2.0 * std::f64::consts::PI * freq).max(1e-300);
+    let k0 = omega / C0;
     let (nc, nloc) = (mesh.n_cells(), mesh.nloc(order));
     let geo = geometry(mesh);
     let cd = cell_data(mesh, order);
@@ -657,23 +669,47 @@ pub fn mode_fields_complex_cells(
     let mut ex = vec![c(0.0, 0.0); nc * nloc];
     let mut ey = vec![c(0.0, 0.0); nc * nloc];
     let mut ez = vec![c(0.0, 0.0); nc * nloc];
+    let mut hx = vec![c(0.0, 0.0); nc * nloc];
+    let mut hz = vec![c(0.0, 0.0); nc * nloc];
+    let mut hy = vec![c(0.0, 0.0); nc * nloc];
     let beta = modes.neff[j] * k0;
     let jb = c(0.0, 1.0) * beta;
     let mut pd = Vec::new();
     for ci in 0..nc {
         let g = tri_g(&geo, ci);
+        let gb = ci * 6;
         mesh.cell_dofs(ci, order, &mut pd);
+        let mu_r = mur.map_or(1.0, |m| m[ci]);
+        let inv_om_mu = 1.0 / (omega * MU0 * mu_r);
         for (a, l) in lam.iter().enumerate() {
             edge_basis(l, &g, &cd.sign[ci], order, &mut w, &mut curl);
-            let (mut x, mut y) = (c(0.0, 0.0), c(0.0, 0.0));
+            let (_, dn) = shape(l, order);
+            let (mut x, mut y, mut curl_2d) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
             for s in 0..nloc_e {
                 let cf = modes.et[j][cd.gdofs[ci][s]];
                 x += cf * w[s][0];
                 y += cf * w[s][1];
+                curl_2d += cf * curl[s];
             }
-            ex[ci * nloc + a] = x;
-            ey[ci * nloc + a] = y;
-            ez[ci * nloc + a] = jb * modes.phi[j][pd[a]];
+            let (mut dphi_dx, mut dphi_dz) = (c(0.0, 0.0), c(0.0, 0.0));
+            for b_i in 0..pd.len() {
+                let pf = modes.phi[j][pd[b_i]];
+                let mut gx = 0.0;
+                let mut gz = 0.0;
+                for k in 0..3 {
+                    gx += dn[b_i * 3 + k] * geo.g[gb + k * 2];
+                    gz += dn[b_i * 3 + k] * geo.g[gb + k * 2 + 1];
+                }
+                dphi_dx += pf * gx;
+                dphi_dz += pf * gz;
+            }
+            let idx = ci * nloc + a;
+            ex[idx] = x;
+            ey[idx] = y;
+            ez[idx] = jb * modes.phi[j][pd[a]];
+            hx[idx] = beta * (y + dphi_dz) * inv_om_mu;
+            hz[idx] = -beta * (x + dphi_dx) * inv_om_mu;
+            hy[idx] = -c(0.0, 1.0) * curl_2d * inv_om_mu;
         }
     }
     let big =
@@ -695,6 +731,7 @@ pub fn mode_fields_complex_cells(
     let tot: Vec<f64> = (0..n).map(|i| etn[i].hypot(ezn[i])).collect();
     let s = 1.0 / tot.iter().cloned().fold(0.0, f64::max).max(1e-300);
     let f = |name: &str, v: Vec<f64>| Field::scalar(name, "a.u.", v.iter().map(|x| x * s).collect());
+    let fh = |name: &str, v: Vec<f64>| Field::scalar(name, "A/m", v.iter().map(|x| x * s).collect());
     let (lat, nor, prop) = (local_component(0), local_component(1), local_component(2));
     let signed = |c: &[C], sign: f64| -> Vec<f64> { avg(&re(c)).iter().map(|x| x * sign).collect() };
     let mut cells = CellFields::new(mesh, order);
@@ -707,6 +744,17 @@ pub fn mode_fields_complex_cells(
             rotated.iter().map(|z| z.im).collect(),
         );
     }
+    for (comp, v, sign) in [(lat, &hx, lat.1), (nor, &hz, nor.1), (prop, &hy, prop.1)] {
+        let rotated: Vec<C> = v.iter().map(|z| *z * rot * s * sign).collect();
+        cells.push_complex(
+            format!("H{}", comp.0),
+            "A/m",
+            rotated.iter().map(|z| z.re).collect(),
+            rotated.iter().map(|z| z.im).collect(),
+        );
+    }
+    let hmag_c: Vec<f64> =
+        (0..nc * nloc).map(|i| (hx[i].norm_sqr() + hy[i].norm_sqr() + hz[i].norm_sqr()).sqrt()).collect();
     let fields = vec![
         f("|E|", tot.clone()),
         f("|Exz|", etn),
@@ -714,6 +762,10 @@ pub fn mode_fields_complex_cells(
         f(&format!("Re E{}", lat.0), signed(&ex, lat.1)),
         f(&format!("Re E{}", nor.0), signed(&ey, nor.1)),
         f(&format!("Re E{}", prop.0), signed(&ez, prop.1)),
+        fh("|H|", avg(&hmag_c)),
+        fh(&format!("Re H{}", lat.0), signed(&hx, lat.1)),
+        fh(&format!("Re H{}", nor.0), signed(&hz, nor.1)),
+        fh(&format!("Re H{}", prop.0), signed(&hy, prop.1)),
     ];
     (fields, cells)
 }
@@ -862,10 +914,12 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
     } else {
         None
     };
+    let mur_phys = problem.materials.cell_values(mesh, "mu_r", Some(1.0))?;
     for j in 0..modes.neff.len() {
         let z = modes.neff[j];
         let txt = format!("{:.6} {:+.3e}i", z.re, z.im);
-        let (mut fields, cell_fields) = mode_fields_complex_cells(mesh, &modes, j, freq, problem.order);
+        let (mut fields, cell_fields) =
+            mode_fields_complex_cells_with_mu(mesh, &modes, j, freq, problem.order, Some(&mur_phys));
         if let Some(ref qs) = q_opt_modes {
             fields.push(Field::scalar("Q_opt", "W/m^3", qs[j].0.clone()));
         }
@@ -1571,6 +1625,8 @@ pub fn solve_waveguide_complex_mixed(
     } else {
         None
     };
+    let mats_f = MixedCellMaterials::from_problem(mixed, problem)?;
+    let mur_phys = mats_f.mur_phys.to_cell_vec(&mixed.cell_labels);
     let mut solutions = Vec::with_capacity(modes.neff.len());
     let mut scalars = Vec::new();
     let mut mode_scalars = Vec::new();
@@ -1578,7 +1634,7 @@ pub fn solve_waveguide_complex_mixed(
         let z = modes.neff[j];
         let txt = format!("{:.6} {:+.3e}i", z.re, z.im);
         let (mut fields, cell_fields) =
-            mode_fields_complex_cells_mixed(mixed, &ned, &phi_map, &modes, j, freq, problem.order);
+            mode_fields_complex_cells_mixed(mixed, &ned, &phi_map, &mur_phys, &modes, j, freq, problem.order);
         if let Some(ref qs) = q_opt_modes {
             fields.push(Field::scalar("Q_opt", "W/m^3", qs[j].0.clone()));
         }
@@ -1843,42 +1899,58 @@ fn mode_fields_complex_cells_mixed(
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
     phi_map: &MixedLagrangeDofMap,
+    mur_phys: &[f64],
     modes: &ModesC,
     j: usize,
     freq: f64,
     order: usize,
 ) -> (Vec<Field>, CellFields) {
     let space = mixed_output_space(order);
-    let k0 = 2.0 * std::f64::consts::PI * freq / C0;
-    let jb = c(0.0, 1.0) * (modes.neff[j] * k0);
+    let omega = (2.0 * std::f64::consts::PI * freq).max(1e-300);
+    let k0 = omega / C0;
+    let beta = modes.neff[j] * k0;
+    let jb = c(0.0, 1.0) * beta;
     let mut scratch = NedEvalScratch::new();
     let mut w = Vec::new();
     let mut curl = Vec::new();
     let mut nv_s = Vec::new();
     let mut dxi_s = Vec::new();
 
-    let (_, sampled) = sample_mixed_cell_nodes(mixed, space, [c(f64::NAN, f64::NAN); 3], |mc, iso, refs, dst| {
+    let (_, sampled) = sample_mixed_cell_nodes(mixed, space, [[c(f64::NAN, f64::NAN); 3]; 2], |mc, iso, refs, dst| {
         let cdofs = ned.cell_dofs(mc);
         let pd = phi_map.cell_dofs(mc);
+        let inv_om_mu = 1.0 / (omega * MU0 * mur_phys[mc]);
         for (loc_i, xi) in refs.iter().enumerate() {
-            eval_cell_basis_2d(mixed, ned, mc, iso, xi, &mut scratch, &mut w, &mut curl);
+            let jac = eval_cell_basis_2d(mixed, ned, mc, iso, xi, &mut scratch, &mut w, &mut curl);
             lagrange_shape_into(iso.cell_type, phi_map.space, xi, &mut nv_s, &mut dxi_s);
-            let (mut x, mut y, mut pval) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
+            let (mut x, mut y, mut curl_2d) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
             for (s, &gd) in cdofs.iter().enumerate() {
                 let cf = modes.et[j][gd];
                 x += cf * w[s][0];
                 y += cf * w[s][1];
+                curl_2d += cf * curl[s];
             }
+            let (mut pval, mut dphi_dx, mut dphi_dz) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
             for (a, &gp) in pd.iter().enumerate() {
-                pval += modes.phi[j][gp] * nv_s[a];
+                let pf = modes.phi[j][gp];
+                pval += pf * nv_s[a];
+                let g3 = jac.map_grad(dxi_s[a]);
+                dphi_dx += pf * g3[0];
+                dphi_dz += pf * g3[1];
             }
-            dst[loc_i] = [x, y, jb * pval];
+            let hx = beta * (y + dphi_dz) * inv_om_mu;
+            let hz = -beta * (x + dphi_dx) * inv_om_mu;
+            let hy = -c(0.0, 1.0) * curl_2d * inv_om_mu;
+            dst[loc_i] = [[x, y, jb * pval], [hx, hz, hy]];
         }
     });
 
-    let ex: Vec<C> = sampled.iter().map(|v| v[0]).collect();
-    let ey: Vec<C> = sampled.iter().map(|v| v[1]).collect();
-    let ez: Vec<C> = sampled.iter().map(|v| v[2]).collect();
+    let ex: Vec<C> = sampled.iter().map(|v| v[0][0]).collect();
+    let ey: Vec<C> = sampled.iter().map(|v| v[0][1]).collect();
+    let ez: Vec<C> = sampled.iter().map(|v| v[0][2]).collect();
+    let hx: Vec<C> = sampled.iter().map(|v| v[1][0]).collect();
+    let hz: Vec<C> = sampled.iter().map(|v| v[1][1]).collect();
+    let hy: Vec<C> = sampled.iter().map(|v| v[1][2]).collect();
 
     let big = ex
         .iter()
@@ -1900,6 +1972,7 @@ fn mode_fields_complex_cells_mixed(
     let tot: Vec<f64> = (0..n).map(|i| etn[i].hypot(ezn[i])).collect();
     let s = 1.0 / tot.iter().copied().fold(0.0, f64::max).max(1e-300);
     let f = |name: &str, v: Vec<f64>| Field::scalar(name, "a.u.", v.iter().map(|x| x * s).collect());
+    let fh = |name: &str, v: Vec<f64>| Field::scalar(name, "A/m", v.iter().map(|x| x * s).collect());
     let (lat, nor, prop) = (local_component(0), local_component(1), local_component(2));
     let signed = |c_arr: &[C], sign: f64| -> Vec<f64> { avg(&re(c_arr)).iter().map(|x| x * sign).collect() };
 
@@ -1914,6 +1987,26 @@ fn mode_fields_complex_cells_mixed(
             rotated.iter().map(|z| z.im).collect(),
         );
     }
+    for (comp, v, sign) in [(lat, &hx, lat.1), (nor, &hz, nor.1), (prop, &hy, prop.1)] {
+        let rotated: Vec<C> =
+            v.iter().map(|&z| if z.is_finite() { z * rot * s * sign } else { c(f64::NAN, f64::NAN) }).collect();
+        cells.push_complex(
+            format!("H{}", comp.0),
+            "A/m",
+            rotated.iter().map(|z| z.re).collect(),
+            rotated.iter().map(|z| z.im).collect(),
+        );
+    }
+    let hmag_c: Vec<f64> =
+        (0..hx.len())
+            .map(|i| {
+                if hx[i].is_finite() {
+                    (hx[i].norm_sqr() + hy[i].norm_sqr() + hz[i].norm_sqr()).sqrt()
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect();
     let fields = vec![
         f("|E|", tot),
         f("|Exz|", etn),
@@ -1921,6 +2014,10 @@ fn mode_fields_complex_cells_mixed(
         f(&format!("Re E{}", lat.0), signed(&ex, lat.1)),
         f(&format!("Re E{}", nor.0), signed(&ey, nor.1)),
         f(&format!("Re E{}", prop.0), signed(&ez, prop.1)),
+        fh("|H|", avg(&hmag_c)),
+        fh(&format!("Re H{}", lat.0), signed(&hx, lat.1)),
+        fh(&format!("Re H{}", nor.0), signed(&hz, nor.1)),
+        fh(&format!("Re H{}", prop.0), signed(&hy, prop.1)),
     ];
     (fields, cells)
 }

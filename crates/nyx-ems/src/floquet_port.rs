@@ -57,8 +57,8 @@ pub struct AssembledFloquetPort {
     pub area: f64,
     /// Phase origin of the harmonics (minimum corner of the face).
     pub origin: [f64; 3],
-    /// Real relative permittivity and permeability of the (homogeneous) port medium.
-    pub eps_r: f64,
+    /// Complex relative permittivity $\varepsilon_r = \varepsilon' - i\varepsilon''$ (`exp(+i omega t)` convention) and permeability of the homogeneous port medium.
+    pub eps_r: C,
     pub mu_r: f64,
     /// Bloch transverse wavevector from the periodic phases (1/m).
     pub kt0: [f64; 2],
@@ -66,33 +66,47 @@ pub struct AssembledFloquetPort {
 }
 
 impl AssembledFloquetPort {
-    /// Port-medium wavenumber $k(\omega) = \omega\sqrt{\varepsilon_r\mu_r}/c_0$.
+    /// Port-medium wavenumber $k(\omega) = \omega\sqrt{\varepsilon_r\mu_r}/c_0$ (with $\operatorname{Im} k \le 0$).
     #[inline]
-    pub fn k(&self, omega: f64) -> f64 {
-        omega * (self.eps_r * self.mu_r).sqrt() / C0
+    pub fn k(&self, omega: f64) -> C {
+        let mut n = (self.eps_r * self.mu_r).sqrt();
+        if n.im > 0.0 || (n.im == 0.0 && n.re < 0.0) {
+            n = -n;
+        }
+        n * (omega / C0)
     }
 
     /// $(\beta, \beta', \beta'')$ of harmonic `h` at `omega` ($\operatorname{Im}\beta \le 0$; guarded away from the Wood anomaly).
     pub fn beta(&self, h: usize, omega: f64) -> (C, C, C) {
         let hm = &self.harmonics[h];
-        let n = (self.eps_r * self.mu_r).sqrt();
-        let k = omega * n / C0;
+        let mut n = (self.eps_r * self.mu_r).sqrt();
+        if n.im > 0.0 || (n.im == 0.0 && n.re < 0.0) {
+            n = -n;
+        }
+        let k = n * (omega / C0);
         let dk = n / C0;
         let kt2 = hm.kt[0] * hm.kt[0] + hm.kt[1] * hm.kt[1];
-        let b2 = k * k - kt2;
-        let floor = 1e-9 * k.max(1e-300);
-        let beta = if b2 >= 0.0 { c(b2.sqrt().max(floor), 0.0) } else { c(0.0, -(-b2).sqrt().max(floor)) };
-        let dbeta = c(k * dk, 0.0) / beta;
-        let d2beta = (c(dk * dk, 0.0) - dbeta * dbeta) / beta;
+        let b2 = k * k - c(kt2, 0.0);
+        let floor = 1e-9 * k.norm().max(1e-300);
+        let mut beta = b2.sqrt();
+        if beta.im > 0.0 || (beta.im == 0.0 && beta.re < 0.0) {
+            beta = -beta;
+        }
+        if beta.norm() < floor {
+            beta = if b2.re >= 0.0 { c(floor, 0.0) } else { c(0.0, -floor) };
+        }
+        let dbeta = (k * dk) / beta;
+        let d2beta = (dk * dk - dbeta * dbeta) / beta;
         (beta, dbeta, d2beta)
     }
 
-    /// Whether harmonic `h` propagates at `omega`.
+    /// Whether harmonic `h` propagates at `omega` (above cutoff with positive real modal admittance).
     #[inline]
     pub fn propagating(&self, h: usize, omega: f64) -> bool {
         let hm = &self.harmonics[h];
         let k = self.k(omega);
-        k * k - (hm.kt[0] * hm.kt[0] + hm.kt[1] * hm.kt[1]) > 1e-10 * k * k
+        let kt2 = hm.kt[0] * hm.kt[0] + hm.kt[1] * hm.kt[1];
+        (k * k).re - kt2 > 1e-10 * k.norm_sqr() && self.admittance(h, omega).re > 0.0
     }
 
     /// DtN coefficient $(\gamma_h, \gamma_h', \gamma_h'')$ at `omega`.
@@ -103,8 +117,8 @@ impl AssembledFloquetPort {
         if self.harmonics[h].te {
             (i * b * inv_mu, i * b1 * inv_mu, i * b2 * inv_mu)
         } else {
-            // gamma = i (n^2 / (c^2 mu)) w^2 / beta
-            let s = self.eps_r * self.mu_r / (C0 * C0) * inv_mu;
+            // gamma = i (eps_r / c^2) omega^2 / beta
+            let s = self.eps_r / (C0 * C0);
             let w = c(omega, 0.0);
             let r0 = w * w / b;
             let r1 = w * 2.0 / b - w * w * b1 / (b * b);
@@ -120,32 +134,30 @@ impl AssembledFloquetPort {
         self.gamma(h, omega).0 / c(0.0, omega * MU0)
     }
 
-    /// Power-wave excitation multiplier $g = 2\gamma_h\sqrt{2/\operatorname{Re}Y_h}$ and its derivatives (zero when evanescent).
+    /// Power-wave excitation multiplier $g = 2\gamma_h\sqrt{2/\operatorname{Re}Y_h}$ and its derivatives wrt real `omega` (zero when evanescent).
     pub fn excitation(&self, h: usize, omega: f64) -> (f64, C, C, C) {
         if !self.propagating(h, omega) {
             return (f64::INFINITY, c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
         }
-        let (b, b1, b2) = self.beta(h, omega);
-        let (b, b1, b2) = (b.re, b1.re, b2.re);
-        let (hv, h1, h2) = if self.harmonics[h].te {
-            let s = 2.0 * MU0 / self.mu_r;
-            (s * omega * b, s * (b + omega * b1), s * (2.0 * b1 + omega * b2))
-        } else {
-            let s = 2.0 * MU0 * self.eps_r * self.mu_r / (C0 * C0 * self.mu_r);
-            let w = omega;
-            let q0 = w * w * w / b;
-            let q1 = 3.0 * w * w / b - w * w * w * b1 / (b * b);
-            let q2 = 6.0 * w / b - 6.0 * w * w * b1 / (b * b) + 2.0 * w * w * w * b1 * b1 / (b * b * b)
-                - w * w * w * b2 / (b * b);
-            (s * q0, s * q1, s * q2)
-        };
-        let g = hv.max(1e-300);
-        let sq = g.sqrt();
-        let dsq = 0.5 * h1 / sq;
-        let d2sq = 0.5 * h2 / sq - 0.25 * h1 * h1 / (g * sq);
-        let y = self.admittance(h, omega).re.max(1e-300);
-        // 1 W peak-phasor convention: z_wave = 1 / Re Y; `s` above already carries the factor of 2
-        (1.0 / y, c(0.0, 2.0 * sq), c(0.0, 2.0 * dsq), c(0.0, 2.0 * d2sq))
+        let (g0, g1, g2) = self.gamma(h, omega);
+        let iw = c(0.0, omega * MU0);
+        let iw2 = c(0.0, omega * omega * MU0);
+        let iw3 = c(0.0, omega * omega * omega * MU0);
+        let y0 = g0 / iw;
+        let y1 = (g1 * omega - g0) / iw2;
+        let y2 = (g2 * (omega * omega) - g1 * (2.0 * omega) + g0 * 2.0) / iw3;
+        let u = y0.re.max(1e-300);
+        let u1 = y1.re;
+        let u2 = y2.re;
+        // q(omega) = sqrt(2 / Re Y_h(omega)) = sqrt(2) * u^(-1/2)
+        let q0 = (2.0 / u).sqrt();
+        let q1 = -0.5 * q0 * u1 / u;
+        let q2 = q0 * (-0.5 * u2 / u + 0.75 * (u1 / u) * (u1 / u));
+        let ex0 = g0 * (2.0 * q0);
+        let ex1 = (g1 * q0 + g0 * q1) * 2.0;
+        let ex2 = (g2 * q0 + g1 * (2.0 * q1) + g0 * q2) * 2.0;
+        // 1 W peak-phasor convention: z_wave = 1 / Re Y_h
+        (1.0 / u, ex0, ex1, ex2)
     }
 
     /// Name of the channel of harmonic `h` (`port:(m,n)TE`).
@@ -337,25 +349,29 @@ pub(crate) fn assemble_floquet_ports_3d_ref(
             ));
         }
         let (e0, ei0, m0) = eps_vals[0];
-        let eps_r = e0[axes_t[0]][axes_t[0]];
+        let eps_re = e0[axes_t[0]][axes_t[0]];
+        let eps_im_loss = ei0[axes_t[0]][axes_t[0]];
         for (e, ei, m) in &eps_vals {
-            let iso = (0..3).all(|a| {
-                (0..3).all(|b| (e[a][b] - if a == b { eps_r } else { 0.0 }).abs() <= 1e-9 * eps_r.abs().max(1.0))
+            let iso_re = (0..3).all(|a| {
+                (0..3).all(|b| (e[a][b] - if a == b { eps_re } else { 0.0 }).abs() <= 1e-9 * eps_re.abs().max(1.0))
             });
-            if !iso
-                || (m - m0).abs() > 1e-9
-                || ei.iter().flatten().any(|v| v.abs() > 1e-12)
-                || ei0.iter().flatten().any(|v| v.abs() > 1e-12)
-            {
+            let iso_im = (0..3).all(|a| {
+                (0..3).all(|b| {
+                    (ei[a][b] - if a == b { eps_im_loss } else { 0.0 }).abs()
+                        <= 1e-9 * eps_im_loss.abs().max(eps_re.abs()).max(1.0)
+                })
+            });
+            if !iso_re || !iso_im || (m - m0).abs() > 1e-9 {
                 return Err(format!(
-                    "diffraction_port '{}' requires a homogeneous, isotropic, lossless medium adjacent to the port face",
+                    "diffraction_port '{}' requires a homogeneous, isotropic medium adjacent to the port face",
                     bc.name
                 ));
             }
         }
-        if !(eps_r > 0.0 && m0 > 0.0) {
-            return Err(format!("diffraction_port '{}' needs a positive port-medium eps_r and mu_r", bc.name));
+        if m0 <= 0.0 || (eps_re <= 0.0 && eps_im_loss <= 0.0) {
+            return Err(format!("diffraction_port '{}' needs a valid passive port-medium eps_r and mu_r > 0", bc.name));
         }
+        let eps_r = c(eps_re, -eps_im_loss);
         // ---- Bloch vector from the periodic phases (least squares on k_t . s_t = phase)
         let (mut a11, mut a12, mut a22, mut r1, mut r2) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for (s, ph) in periodic_shifts {
@@ -380,7 +396,7 @@ pub(crate) fn assemble_floquet_ports_3d_ref(
             return Err(format!("diffraction_port '{}': no periodic pair is transverse to the port face", bc.name));
         };
         // ---- harmonic set
-        let k_max = 2.0 * PI * f_max * (eps_r * m0).sqrt() / C0;
+        let k_max = 2.0 * PI * f_max * (eps_r.norm() * m0).sqrt() / C0;
         let auto = |lat: f64, kt: f64| -> i32 { (((k_max + kt.abs()) * lat / (2.0 * PI)).floor() as i32 + 1).max(1) };
         let m_max = bc.m_max.unwrap_or_else(|| auto(lattice[0], kt0[0])).max(0);
         let n_max = bc.n_max.unwrap_or_else(|| auto(lattice[1], kt0[1])).max(0);

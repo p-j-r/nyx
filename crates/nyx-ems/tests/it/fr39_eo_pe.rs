@@ -155,8 +155,7 @@ fn xcut_tfln_electro_optic_modulator_vpi_l_vs_analytical_overlap() {
         let (eps_xx, eps_yy, eps_zz) = if is_core { (eps_e, eps_o, eps_o) } else { (eps_clad, eps_clad, eps_clad) };
         for q in 0..re.w.len() {
             let (mut ex, mut ey, mut ez) = (0.0_f64, 0.0_f64, 0.0_f64);
-            for a in 0..nloc {
-                let na = re.n[q][a];
+            for (a, &na) in re.n[q].iter().enumerate().take(nloc) {
                 let idx = ci * nloc + a;
                 ex += na * cf_ex.re[idx];
                 ey += na * cf_ey.re[idx];

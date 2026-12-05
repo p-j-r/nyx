@@ -293,7 +293,7 @@ pub fn compute_3d_heat_source_simplex_ext(
     }
 
     // Direct IBC surface dissipation: q_surf = 0.5 * g_eff * |E_|||^2
-    let any_ibc_loss = surface_impedance.iter().any(|b| b.r_s > 0.0);
+    let any_ibc_loss = surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy);
     let any_sheet2d = !sheet_2d.is_empty();
     if any_ibc_loss || any_sheet2d {
         let face_to_cell = build_face_to_cell_3d(mesh);
@@ -311,7 +311,8 @@ pub fn compute_3d_heat_source_simplex_ext(
             for bc in surface_impedance {
                 let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { f_ibc_default };
                 let omega_ref = 2.0 * PI * f_ref;
-                let (_, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, omega_ref);
+                let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
+                let (_, g_eff) = ibc_parallel_params(r_s, l_k_sq, omega_ref);
                 for f in 0..mesh.n_facets() {
                     if !bc.labels.contains(&mesh.facet_labels[f]) {
                         continue;
@@ -626,7 +627,7 @@ pub fn compute_3d_heat_source_mixed_ext(
     }
 
     // Direct IBC and `sheet_2d` facets on MixedDiscretisation
-    if surface_impedance.iter().any(|b| b.r_s > 0.0) || !sheet_2d.is_empty() {
+    if surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy) || !sheet_2d.is_empty() {
         let mut facet_to_cell: HashMap<usize, usize> = HashMap::new();
         let mut tri_map: HashMap<[u32; 3], usize> = HashMap::new();
         let mut quad_map: HashMap<[u32; 4], usize> = HashMap::new();
@@ -691,7 +692,8 @@ pub fn compute_3d_heat_source_mixed_ext(
         }
         for bc in surface_impedance {
             let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { f_ibc_default };
-            let (_, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, 2.0 * PI * f_ref);
+            let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
+            let (_, g_eff) = ibc_parallel_params(r_s, l_k_sq, 2.0 * PI * f_ref);
             for f in 0..mixed.n_facets() {
                 if !bc.labels.contains(&mixed.facet_labels[f]) {
                     continue;
@@ -954,7 +956,7 @@ pub fn compute_2d_waveguide_heat_source_simplex(
     }
 
     // 1D boundary/sheet `surface_impedance` dissipation in 2D waveguide cross-sections
-    if problem.surface_impedance.iter().any(|b| b.r_s > 0.0) {
+    if problem.surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy) {
         let mut edge_to_cell: BTreeMap<(u32, u32), (usize, usize, usize)> = BTreeMap::new();
         for ci in 0..nc {
             let cv = mesh.cell(ci);
@@ -974,11 +976,12 @@ pub fn compute_2d_waveguide_heat_source_simplex(
         const GP: [f64; 3] = [0.112_701_665_379_258_3, 0.5, 0.887_298_334_620_741_7];
         const GW: [f64; 3] = [5.0 / 18.0, 4.0 / 9.0, 5.0 / 18.0];
         for bc in &problem.surface_impedance {
-            if bc.r_s <= 0.0 {
+            if !bc.is_lossy() {
                 continue;
             }
             let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { freq_hz };
-            let (_, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, 2.0 * PI * f_ref);
+            let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
+            let (_, g_eff) = ibc_parallel_params(r_s, l_k_sq, 2.0 * PI * f_ref);
             if g_eff <= 0.0 {
                 continue;
             }
@@ -1235,7 +1238,7 @@ pub fn compute_2d_waveguide_heat_source_mixed(
         }
     }
 
-    let has_ibc_loss = problem.surface_impedance.iter().any(|b| b.r_s > 0.0);
+    let has_ibc_loss = problem.surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy);
     if has_ibc_loss || !problem.sheet_2d.is_empty() {
         let mut edge_to_cell: HashMap<(u32, u32), usize> = HashMap::with_capacity(mixed.n_edges());
         for ci in 0..mixed.n_cells() {
@@ -1260,11 +1263,12 @@ pub fn compute_2d_waveguide_heat_source_mixed(
         if has_ibc_loss {
             let mut seen_ibc = BTreeSet::new();
             for bc in &problem.surface_impedance {
-                if bc.r_s <= 0.0 {
+                if !bc.is_lossy() {
                     continue;
                 }
                 let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { freq_hz };
-                let (_, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, 2.0 * PI * f_ref);
+                let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
+                let (_, g_eff) = ibc_parallel_params(r_s, l_k_sq, 2.0 * PI * f_ref);
                 if g_eff <= 0.0 {
                     continue;
                 }
@@ -1546,7 +1550,7 @@ pub fn compute_2d_axisym_heat_source_simplex(
         let f_mode0 = modes.freqs.first().copied().unwrap_or(0.0);
 
         for bc in &problem.surface_impedance {
-            if bc.lossless || bc.r_s <= 0.0 {
+            if !bc.is_lossy() {
                 continue;
             }
             let f_eval = if bc.f_ref > 0.0 { bc.f_ref } else { f_mode0 };
@@ -1584,8 +1588,10 @@ pub fn compute_2d_axisym_heat_source_simplex(
                     for j in 0..n_modes {
                         let f_hz = if modes.freqs[j] > 0.0 { modes.freqs[j] } else { f_eval };
                         let omega = (2.0 * PI * f_hz).max(1e-300);
-                        let f_ref_omega = (2.0 * PI * if bc.f_ref > 0.0 { bc.f_ref } else { f_hz }).max(1e-300);
-                        let (_, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, f_ref_omega);
+                        let f_ref_hz = if bc.f_ref > 0.0 { bc.f_ref } else { f_hz };
+                        let f_ref_omega = (2.0 * PI * f_ref_hz).max(1e-300);
+                        let (r_s, l_k_sq) = bc.eval_zs_at(f_ref_hz);
+                        let (_, g_eff) = ibc_parallel_params(r_s, l_k_sq, f_ref_omega);
                         let fl = ctx.fields(&modes.vectors[j], modes.m, omega, mat, ci, &l);
                         let eu = fl.e[0] * tau[0] + fl.e[1] * tau[1];
                         let ev = fl.e[2];
@@ -1836,7 +1842,7 @@ pub fn compute_2d_axisym_heat_source_mixed(
         let f_mode0 = modes.freqs.first().copied().unwrap_or(0.0);
 
         for bc in &problem.surface_impedance {
-            if bc.lossless || bc.r_s <= 0.0 {
+            if !bc.is_lossy() {
                 continue;
             }
             for f in 0..mixed.n_facets() {
@@ -1885,8 +1891,10 @@ pub fn compute_2d_axisym_heat_source_mixed(
                     let dpsi_dr_weights: Vec<[f64; 3]> = dxi.iter().map(|g| jac.map_grad(*g)).collect();
                     for j in 0..n_modes {
                         let f_hz = if modes.freqs[j] > 0.0 { modes.freqs[j] } else { f_mode0 };
-                        let f_ref_omega = (2.0 * PI * if bc.f_ref > 0.0 { bc.f_ref } else { f_hz }).max(1e-300);
-                        let (_, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, f_ref_omega);
+                        let f_ref_hz = if bc.f_ref > 0.0 { bc.f_ref } else { f_hz };
+                        let f_ref_omega = (2.0 * PI * f_ref_hz).max(1e-300);
+                        let (r_s, l_k_sq) = bc.eval_zs_at(f_ref_hz);
+                        let (_, g_eff) = ibc_parallel_params(r_s, l_k_sq, f_ref_omega);
                         let (mut er, mut ez, mut psi, mut dpsi_dr) =
                             (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
                         for (s, &gd) in cdofs.iter().enumerate() {
