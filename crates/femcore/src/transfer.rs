@@ -1263,6 +1263,19 @@ pub fn project_scalar_conservative(
     order: usize,
     mass: MassKind,
 ) -> Result<Projection, TransferError> {
+    project_scalar_conservative_weighted(source, field, target, order, mass, false)
+}
+
+/// Like [`project_scalar_conservative`], optionally weighting quadrature measures by `2 * pi * |r|`
+/// when `radial_weight` is `true` (axisymmetric `(r, z)` domains conserving total Watts instead of `W/m`).
+pub fn project_scalar_conservative_weighted(
+    source: &TransferIndex,
+    field: &SourceField,
+    target: &TransferIndex,
+    order: usize,
+    mass: MassKind,
+    radial_weight: bool,
+) -> Result<Projection, TransferError> {
     let SourceMesh::Simplex(tm) = target.src else {
         return Err(TransferError::Unsupported("a conservative projection onto a mixed-cell target".into()));
     };
@@ -1290,14 +1303,28 @@ pub fn project_scalar_conservative(
         for c in ci * chunk..((ci + 1) * chunk).min(nsc) {
             let dom = source.cell_domain[c] as usize;
             let pts: Vec<([f64; 4], f64)> = match source.src {
-                SourceMesh::Simplex(m) => cell_rule(m, c, &straight, &collapsed),
+                SourceMesh::Simplex(m) => cell_rule(m, c, &straight, &collapsed)
+                    .into_iter()
+                    .map(|(co, w)| {
+                        let w_eff = if radial_weight {
+                            w * 2.0 * std::f64::consts::PI * target_point(m, c, &co[..=d])[0].abs()
+                        } else {
+                            w
+                        };
+                        (co, w_eff)
+                    })
+                    .collect(),
                 SourceMesh::Mixed(_) => {
                     let cell = &source.iso[c];
                     let rule = quad_rule_mixed(cell.cell_type, if cell.curved { 6 } else { 4 });
                     rule.pts
                         .iter()
                         .zip(&rule.w)
-                        .map(|(xi, w)| ([xi[0], xi[1], xi[2], 0.0], w * cell.eval(&xi[..]).det.abs()))
+                        .map(|(xi, w)| {
+                            let ev = cell.eval(&xi[..]);
+                            let r_fac = if radial_weight { 2.0 * std::f64::consts::PI * ev.x[0].abs() } else { 1.0 };
+                            ([xi[0], xi[1], xi[2], 0.0], w * ev.det.abs() * r_fac)
+                        })
                         .collect()
                 }
             };
@@ -1383,6 +1410,11 @@ pub fn project_scalar_conservative(
             let mut me = vec![0.0; nloc * nloc];
             let mut vol = 0.0;
             for (lam, w) in cell_rule(tm, c, &straight, &collapsed) {
+                let w = if radial_weight {
+                    w * 2.0 * std::f64::consts::PI * target_point(tm, c, &lam[..=d])[0].abs()
+                } else {
+                    w
+                };
                 let (nn, _) = shape(&lam[..=d], order);
                 vol += w;
                 for a in 0..nloc {
@@ -1405,6 +1437,11 @@ pub fn project_scalar_conservative(
         for &c in &cells {
             tm.cell_dofs(c, order, &mut dofs);
             for ((lam, w), qv) in cell_rule(tm, c, &straight, &collapsed).iter().zip(&qvals[c]) {
+                let w = if radial_weight {
+                    w * 2.0 * std::f64::consts::PI * target_point(tm, c, &lam[..=d])[0].abs()
+                } else {
+                    *w
+                };
                 let (nn, _) = shape(&lam[..=d], order);
                 for (a, &g) in dofs.iter().enumerate() {
                     rhs[local[g] as usize] += w * qv * nn[a];
@@ -1451,6 +1488,11 @@ pub fn project_scalar_conservative(
                 cell_values[c * nloc + a] = q[local[g] as usize];
             }
             for (lam, w) in cell_rule(tm, c, &straight, &collapsed) {
+                let w = if radial_weight {
+                    w * 2.0 * std::f64::consts::PI * target_point(tm, c, &lam[..=d])[0].abs()
+                } else {
+                    w
+                };
                 let (nn, _) = shape(&lam[..=d], order);
                 tint += w * nn.iter().zip(&dofs).map(|(nv, &g)| nv * q[local[g] as usize]).sum::<f64>();
             }

@@ -1153,6 +1153,89 @@ pub(crate) fn eval_potential_edge_2d(
     }
 }
 
+/// Evaluates an imported scalar temperature field (`P2`, `P1`, or cellwise) or per-cell transferred temperature
+/// on a 3D triangle `tri` at barycentric coordinates `l2`, without confusing cellwise arrays (`len == nc`) with vertex IDs.
+#[inline]
+pub(crate) fn eval_temp_tri_3d(
+    mesh: &Discretisation,
+    tri: [u32; 3],
+    l2: &[f64],
+    owner_cell: Option<usize>,
+    temp: Option<&[f64]>,
+    cell_temps: Option<&[f64]>,
+) -> Option<f64> {
+    let nv = mesh.n_points();
+    let ne = mesh.n_edges();
+    let nc = mesh.n_cells();
+    if let Some(arr) = temp {
+        if (ne > 0 && arr.len() == nv + ne) || arr.len() == nv {
+            return eval_potential_tri_3d(mesh, tri, l2, Some(arr));
+        }
+        if arr.len() == nc {
+            if let Some(ci) = owner_cell {
+                return arr.get(ci).copied();
+            }
+        }
+    }
+    owner_cell.and_then(|ci| cell_temps.and_then(|ct| ct.get(ci).copied()))
+}
+
+/// Evaluates an imported scalar temperature field (`P2`, `P1`, or cellwise) or per-cell transferred temperature
+/// on a 2D mesh edge `(va, vb)` at `(l0, l1)`.
+#[inline]
+pub(crate) fn eval_temp_edge_2d(
+    mesh: &Discretisation,
+    va: u32,
+    vb: u32,
+    l0: f64,
+    l1: f64,
+    owner_cell: Option<usize>,
+    temp: Option<&[f64]>,
+    cell_temps: Option<&[f64]>,
+) -> Option<f64> {
+    let nv = mesh.n_points();
+    let ne = mesh.n_edges();
+    let nc = mesh.n_cells();
+    if let Some(arr) = temp {
+        if (ne > 0 && arr.len() == nv + ne) || arr.len() == nv {
+            return eval_potential_edge_2d(mesh, va, vb, l0, l1, Some(arr));
+        }
+        if arr.len() == nc {
+            if let Some(ci) = owner_cell {
+                return arr.get(ci).copied();
+            }
+        }
+    }
+    owner_cell.and_then(|ci| cell_temps.and_then(|ct| ct.get(ci).copied()))
+}
+
+/// Evaluates an imported scalar temperature field (nodal `nv` / `nv + ne` or cellwise `nc`) or per-cell
+/// transferred temperature on a `MixedDiscretisation` facet with shape weights `fvals` and corner vertices `fv`.
+#[inline]
+pub(crate) fn eval_temp_facet_mixed(
+    mesh: &MixedDiscretisation,
+    fvals: &[f64],
+    fv: &[u32],
+    owner_cell: Option<usize>,
+    temp: Option<&[f64]>,
+    cell_temps: Option<&[f64]>,
+) -> Option<f64> {
+    let nv = mesh.n_points();
+    let ne = mesh.n_edges();
+    let nc = mesh.n_cells();
+    if let Some(arr) = temp {
+        if arr.len() == nv || (ne > 0 && arr.len() == nv + ne) {
+            return Some(fvals.iter().zip(fv).map(|(&sh, &vid)| sh * arr[vid as usize]).sum::<f64>());
+        }
+        if arr.len() == nc {
+            if let Some(ci) = owner_cell {
+                return arr.get(ci).copied();
+            }
+        }
+    }
+    owner_cell.and_then(|ci| cell_temps.and_then(|ct| ct.get(ci).copied()))
+}
+
 /// Assembles penetrable 3D `sheet_2d` boundary/interface conditions (`ADR 137`) into an existing [`IbcJjAssembly3D`]:
 /// $$a_{2\text{D}}(\mathbf{w}, \mathbf{E}) = +i\omega\mu_0 \int_{\Gamma_{2\text{D}}} \mathbf{w}_t \cdot (\boldsymbol{\sigma}_{2\text{D}}(\mathbf{x})\,\mathbf{E}_t)\,\mathrm{d}S.$$
 /// Deduplicates interior/exterior facets by sorted vertex triple, leaves all Nédélec DOFs free (never added to `ibc_tris`
@@ -1164,6 +1247,22 @@ pub fn assemble_sheet2d_3d(
     pec_labels: &[i32],
     sheet_bcs: &[Sheet2dBc],
     imported_potential: Option<&[f64]>,
+    f0: f64,
+    ij: &mut IbcJjAssembly3D,
+) -> Result<bool, String> {
+    assemble_sheet2d_3d_with_temp(mesh, ned, pec_labels, sheet_bcs, imported_potential, None, None, f0, ij)
+}
+
+/// Like [`assemble_sheet2d_3d`], also evaluating spatially varying `temperature_field` / `cell_temperatures` on `sheet_2d` facets.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_sheet2d_3d_with_temp(
+    mesh: &Discretisation,
+    ned: &Ned3,
+    pec_labels: &[i32],
+    sheet_bcs: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
     f0: f64,
     ij: &mut IbcJjAssembly3D,
 ) -> Result<bool, String> {
@@ -1213,6 +1312,7 @@ pub fn assemble_sheet2d_3d(
             }
             let (_, n_hat, bnd_dofs, weights, psi_q) =
                 eval_triangle_tangential_basis(mesh, ned, &geo, &face_to_cell, key)?;
+            let owner_cell = face_to_cell.get(&key).map(|&(ci, _)| ci);
             let (u_hat, v_hat, n_canon) = sheet2d_tangent_frame_3d(n_hat);
             let nb = bnd_dofs.len();
             let mut loc_k = vec![0.0_f64; nb * nb];
@@ -1223,7 +1323,9 @@ pub fn assemble_sheet2d_3d(
             for (q, &wq) in weights.iter().enumerate() {
                 let l2 = &quad2.lam[q];
                 let local_v = eval_potential_tri_3d(mesh, key, l2, imported_potential);
-                let sig = bc.eval_tensor_at(f_ref, None, local_v)?;
+                let local_t =
+                    eval_temp_tri_3d(mesh, key, l2, owner_cell, temperature_field, cell_temperatures);
+                let sig = bc.eval_tensor_at(f_ref, local_t, local_v)?;
                 if q == 0 {
                     sigma_rep = sig;
                 }
@@ -1850,6 +1952,36 @@ pub fn add_sheet2d_2d_waveguide(
     b_coo: &mut CCoo,
     a1_coo: &mut CCoo,
 ) -> Result<bool, String> {
+    add_sheet2d_2d_waveguide_with_temp(
+        mesh,
+        order,
+        freq,
+        pec_labels,
+        sheet_bcs,
+        imported_potential,
+        None,
+        None,
+        a_coo,
+        b_coo,
+        a1_coo,
+    )
+}
+
+/// Like [`add_sheet2d_2d_waveguide`], also evaluating spatially varying `temperature_field` / `cell_temperatures` on `sheet_2d` facets.
+#[allow(clippy::too_many_arguments)]
+pub fn add_sheet2d_2d_waveguide_with_temp(
+    mesh: &Discretisation,
+    order: usize,
+    freq: f64,
+    pec_labels: &[i32],
+    sheet_bcs: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
+    a_coo: &mut CCoo,
+    b_coo: &mut CCoo,
+    a1_coo: &mut CCoo,
+) -> Result<bool, String> {
     if sheet_bcs.is_empty() {
         return Ok(false);
     }
@@ -1909,7 +2041,17 @@ pub fn add_sheet2d_2d_waveguide(
                 l2[la] = l1[0];
                 l2[lb] = l1[1];
                 let local_v = eval_potential_edge_2d(mesh, v_cell[la], v_cell[lb], l1[0], l1[1], imported_potential);
-                let sig = bc.eval_tensor_at(f_eval, None, local_v)?;
+                let local_t = eval_temp_edge_2d(
+                    mesh,
+                    v_cell[la],
+                    v_cell[lb],
+                    l1[0],
+                    l1[1],
+                    Some(ci),
+                    temperature_field,
+                    cell_temperatures,
+                );
+                let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
                 let i_om_mu0 = c(0.0, omega * MU0);
                 let a_tt = i_om_mu0 * sig[0][0];
                 let a_ty = i_om_mu0 * sig[0][1];
@@ -1962,6 +2104,22 @@ pub fn add_sheet2d_2d_axisym(
     pec_labels: &[i32],
     sheet_bcs: &[Sheet2dBc],
     imported_potential: Option<&[f64]>,
+    a_coo: &mut CCoo,
+) -> Result<(), String> {
+    add_sheet2d_2d_axisym_with_temp(mesh, order, f_search, pec_labels, sheet_bcs, imported_potential, None, None, a_coo)
+}
+
+/// Like [`add_sheet2d_2d_axisym`], also evaluating spatially varying `temperature_field` / `cell_temperatures`.
+#[allow(clippy::too_many_arguments)]
+pub fn add_sheet2d_2d_axisym_with_temp(
+    mesh: &Discretisation,
+    order: usize,
+    f_search: f64,
+    pec_labels: &[i32],
+    sheet_bcs: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
     a_coo: &mut CCoo,
 ) -> Result<(), String> {
     if sheet_bcs.is_empty() {
@@ -2021,7 +2179,17 @@ pub fn add_sheet2d_2d_axisym(
                 l2[lb] = l1[1];
                 let r: f64 = (0..3).map(|k| l2[k] * mesh.point(v_cell[k] as usize)[0]).sum();
                 let local_v = eval_potential_edge_2d(mesh, v_cell[la], v_cell[lb], l1[0], l1[1], imported_potential);
-                let sig = bc.eval_tensor_at(f_eval, None, local_v)?;
+                let local_t = eval_temp_edge_2d(
+                    mesh,
+                    v_cell[la],
+                    v_cell[lb],
+                    l1[0],
+                    l1[1],
+                    Some(ci),
+                    temperature_field,
+                    cell_temperatures,
+                );
+                let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
                 let i_om_mu0 = c(0.0, omega_search * MU0);
                 let a_tt = i_om_mu0 * sig[0][0];
                 let a_ty = i_om_mu0 * sig[0][1];
@@ -2324,6 +2492,38 @@ pub fn add_sheet2d_2d_waveguide_mixed(
     b_coo: &mut CCoo,
     a1_coo: &mut CCoo,
 ) -> Result<bool, String> {
+    add_sheet2d_2d_waveguide_mixed_with_temp(
+        mesh,
+        ned,
+        phi_map,
+        freq,
+        pec_labels,
+        sheet_bcs,
+        imported_potential,
+        None,
+        None,
+        a_coo,
+        b_coo,
+        a1_coo,
+    )
+}
+
+/// Like [`add_sheet2d_2d_waveguide_mixed`], also evaluating spatially varying `temperature_field` / `cell_temperatures`.
+#[allow(clippy::too_many_arguments)]
+pub fn add_sheet2d_2d_waveguide_mixed_with_temp(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    phi_map: &MixedLagrangeDofMap,
+    freq: f64,
+    pec_labels: &[i32],
+    sheet_bcs: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
+    a_coo: &mut CCoo,
+    b_coo: &mut CCoo,
+    a1_coo: &mut CCoo,
+) -> Result<bool, String> {
     if sheet_bcs.is_empty() {
         return Ok(false);
     }
@@ -2387,7 +2587,8 @@ pub fn add_sheet2d_2d_waveguide_mixed(
                         None
                     }
                 });
-                let sig = bc.eval_tensor_at(f_eval, None, local_v)?;
+                let local_t = eval_temp_facet_mixed(mesh, &fn1, &fv, Some(ci), temperature_field, cell_temperatures);
+                let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
                 let i_om_mu0 = c(0.0, omega * MU0);
                 let a_tt = i_om_mu0 * sig[0][0];
                 let a_ty = i_om_mu0 * sig[0][1];
@@ -2441,6 +2642,34 @@ pub fn add_sheet2d_2d_axisym_mixed(
     pec_labels: &[i32],
     sheet_bcs: &[Sheet2dBc],
     imported_potential: Option<&[f64]>,
+    a_coo: &mut CCoo,
+) -> Result<(), String> {
+    add_sheet2d_2d_axisym_mixed_with_temp(
+        mesh,
+        ned,
+        phi_map,
+        f_search,
+        pec_labels,
+        sheet_bcs,
+        imported_potential,
+        None,
+        None,
+        a_coo,
+    )
+}
+
+/// Like [`add_sheet2d_2d_axisym_mixed`], also evaluating spatially varying `temperature_field` / `cell_temperatures`.
+#[allow(clippy::too_many_arguments)]
+pub fn add_sheet2d_2d_axisym_mixed_with_temp(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    phi_map: &MixedLagrangeDofMap,
+    f_search: f64,
+    pec_labels: &[i32],
+    sheet_bcs: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
     a_coo: &mut CCoo,
 ) -> Result<(), String> {
     if sheet_bcs.is_empty() {
@@ -2506,7 +2735,8 @@ pub fn add_sheet2d_2d_axisym_mixed(
                         None
                     }
                 });
-                let sig = bc.eval_tensor_at(f_eval, None, local_v)?;
+                let local_t = eval_temp_facet_mixed(mesh, &fn1, &fv, Some(ci), temperature_field, cell_temperatures);
+                let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
                 let i_om_mu0 = c(0.0, omega_search * MU0);
                 let a_tt = i_om_mu0 * sig[0][0];
                 let a_ty = i_om_mu0 * sig[0][1];

@@ -550,7 +550,7 @@ impl Physics for Dfs {
             FieldLink::new("dfs.V", "potential"),
             FieldLink::new("dfs.E", "electric_field"),
             FieldLink::new("dfs.B", "magnetic_field"),
-            FieldLink::new("dfs.Q_joule", "heat_source"),
+            FieldLink::new("dfs.Q_joule", "heat_source").with_combine(nyx_physics::CombineOp::Sum),
         ]
     }
 
@@ -566,7 +566,7 @@ impl Physics for Dfs {
             "conduction" => vec![
                 FieldLink::new("dfs.V", "potential"),
                 FieldLink::new("dfs.E", "electric_field"),
-                FieldLink::new("dfs.Q_joule", "heat_source"),
+                FieldLink::new("dfs.Q_joule", "heat_source").with_combine(nyx_physics::CombineOp::Sum),
             ],
             "heat_stationary" | "heat_transient" => vec![FieldLink::new("dfs.T", "temperature")],
             "magnetostatic" => vec![FieldLink::new("dfs.B", "magnetic_field")],
@@ -619,64 +619,111 @@ impl Physics for Dfs {
 }
 
 fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -> Result<(), Error> {
-    if ctx.transferred_inputs.is_empty() {
+    if ctx.transferred_inputs.is_empty() && ctx.transferred_input_lists.is_empty() {
         return Ok(());
     }
+    let build_target_simplex = || -> Result<Discretisation, Error> {
+        if mesh.is_pure_simplex() {
+            discretise(mesh)
+        } else {
+            let mixed = discretise_mixed(mesh)?;
+            let (simplex, _) = MixedToSimplexProjector::from_mesh(mesh, &mixed)?;
+            Ok(simplex)
+        }
+    };
+    let project_one = |tf: &nyx_physics::TransferredField, tgt_idx: &femcore::transfer::TransferIndex| -> Result<Vec<f64>, Error> {
+        let src_disc_owned;
+        let src_disc: &Discretisation = match &tf.discretisation {
+            Some(d) => d.as_ref(),
+            None => {
+                src_disc_owned = discretise(&tf.mesh)?;
+                &src_disc_owned
+            }
+        };
+        let src_idx = femcore::transfer::TransferIndex::new(
+            femcore::transfer::SourceMesh::Simplex(src_disc),
+            &tf.domain_names,
+            femcore::transfer::TransferOptions::default(),
+        )
+        .map_err(|e| Error::from_kernel(e.to_string()))?;
+        let src_field = femcore::transfer::SourceField::Nodal {
+            values: &tf.values,
+            ncomp: tf.components.max(1),
+            order: tf.order,
+        };
+        let proj = femcore::transfer::project_scalar_conservative(
+            &src_idx,
+            &src_field,
+            tgt_idx,
+            problem.order,
+            femcore::transfer::MassKind::Consistent,
+        )
+        .map_err(|e| Error::from_kernel(e.to_string()))?;
+        if proj.cell_values.iter().any(|v| !v.is_finite()) {
+            return Err(Error::NonFinite(
+                "conservatively projected 'heat_source' field contains NaN or infinity".into(),
+            ));
+        }
+        Ok(proj.cell_values)
+    };
+
     if matches!(problem.study, Study::HeatStationary | Study::HeatTransient { .. }) {
-        if let Some(tf) = ctx.transferred_inputs.get("heat_source") {
-            if !tf.is_same_mesh(mesh) {
-                let src_disc_owned;
-                let src_disc: &Discretisation = match &tf.discretisation {
-                    Some(d) => d.as_ref(),
-                    None => {
-                        src_disc_owned = discretise(&tf.mesh)?;
-                        &src_disc_owned
+        if let Some(tlist) = ctx.transferred_input_lists.get("heat_source").filter(|v| !v.is_empty()) {
+            let mut cross: Vec<(&nyx_physics::TransferredField, f64)> = Vec::new();
+            for (tf, scale) in tlist {
+                if !scale.is_finite() {
+                    return Err(Error::NonFinite("imported 'heat_source' scale is non-finite".into()));
+                }
+                if tf.is_same_mesh(mesh) {
+                    if tf.values.iter().any(|v| !v.is_finite()) {
+                        return Err(Error::NonFinite("imported 'heat_source' field contains NaN or infinity".into()));
                     }
-                };
-                let src_idx = femcore::transfer::TransferIndex::new(
-                    femcore::transfer::SourceMesh::Simplex(src_disc),
-                    &tf.domain_names,
-                    femcore::transfer::TransferOptions::default(),
-                )
-                .map_err(|e| Error::from_kernel(e.to_string()))?;
-                let src_field = femcore::transfer::SourceField::Nodal {
-                    values: &tf.values,
-                    ncomp: tf.components.max(1),
-                    order: tf.order,
-                };
-                let tgt_disc: Discretisation = if mesh.is_pure_simplex() {
-                    discretise(mesh)?
+                    problem.heat_source_extra.push((tf.values.clone(), *scale));
                 } else {
-                    let mixed = discretise_mixed(mesh)?;
-                    let (simplex, _) = MixedToSimplexProjector::from_mesh(mesh, &mixed)?;
-                    simplex
-                };
+                    cross.push((tf, *scale));
+                }
+            }
+            if !cross.is_empty() {
+                let tgt_disc = build_target_simplex()?;
                 let tgt_idx = femcore::transfer::TransferIndex::new(
                     femcore::transfer::SourceMesh::Simplex(&tgt_disc),
                     &problem.domain_names,
                     femcore::transfer::TransferOptions::default(),
                 )
                 .map_err(|e| Error::from_kernel(e.to_string()))?;
-                let proj = femcore::transfer::project_scalar_conservative(
-                    &src_idx,
-                    &src_field,
-                    &tgt_idx,
-                    problem.order,
-                    femcore::transfer::MassKind::Consistent,
+                let mut acc: Option<Vec<f64>> = None;
+                for (tf, scale) in cross {
+                    let cv = project_one(tf, &tgt_idx)?;
+                    match &mut acc {
+                        None => acc = Some(cv.into_iter().map(|v| v * scale).collect()),
+                        Some(sum) => {
+                            for (a, &v) in sum.iter_mut().zip(&cv) {
+                                *a += v * scale;
+                            }
+                        }
+                    }
+                }
+                problem.heat_source_cell_nodes = acc;
+            }
+        } else if let Some(tf) = ctx.transferred_inputs.get("heat_source") {
+            if !tf.is_same_mesh(mesh) {
+                let tgt_disc = build_target_simplex()?;
+                let tgt_idx = femcore::transfer::TransferIndex::new(
+                    femcore::transfer::SourceMesh::Simplex(&tgt_disc),
+                    &problem.domain_names,
+                    femcore::transfer::TransferOptions::default(),
                 )
                 .map_err(|e| Error::from_kernel(e.to_string()))?;
-                if proj.cell_values.iter().any(|v| !v.is_finite()) {
-                    return Err(Error::NonFinite(
-                        "conservatively projected 'heat_source' field contains NaN or infinity".into(),
-                    ));
-                }
-                problem.heat_source_cell_nodes = Some(proj.cell_values);
+                problem.heat_source_cell_nodes = Some(project_one(tf, &tgt_idx)?);
+                // Legacy single-source call also mirrored DOF-sampled values into `ctx.inputs`: clear to avoid double-counting.
+                problem.heat_source = None;
+                problem.heat_source_extra.clear();
             }
         }
     } else if matches!(problem.study, Study::Conduction) {
         if let Some(tf) = ctx.transferred_inputs.get("temperature") {
-            if !tf.is_same_mesh(mesh) && mesh.is_pure_simplex() {
-                let tgt_disc = discretise(mesh)?;
+            if !tf.is_same_mesh(mesh) {
+                let tgt_disc = build_target_simplex()?;
                 let sampled = tf.sample_cell_nodes(&tgt_disc, &problem.domain_names, 2)?;
                 let fallback = ctx.temperature.unwrap_or(293.15);
                 let mut tcn = sampled.values;

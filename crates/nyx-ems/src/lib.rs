@@ -1228,12 +1228,24 @@ impl Physics for Ems {
     }
 
     fn exports(&self) -> Vec<FieldLink> {
-        vec![FieldLink::new("ems.E", "optical_field"), FieldLink::new("ems.Q_opt", "heat_source")]
+        vec![
+            FieldLink::new("ems.E", "optical_field"),
+            FieldLink::new("ems.Q_opt", "heat_source").with_combine(nyx_physics::CombineOp::Sum),
+        ]
     }
 
     fn study_exports(&self, study: &str) -> Vec<FieldLink> {
         match study {
-            "bloch" | "axisymmetric_modes" | "eme" | "nonlinear_driven" | "nonlinear_modes" | "dgtd" | "fdtd" => {
+            "modes" | "cavity" => vec![
+                FieldLink::new("ems.E", "optical_field").with_default_solution(nyx_physics::DefaultSolution::First),
+                FieldLink::new("ems.Q_opt", "heat_source")
+                    .with_default_solution(nyx_physics::DefaultSolution::First)
+                    .with_combine(nyx_physics::CombineOp::Sum),
+            ],
+            "bloch" | "axisymmetric_modes" => vec![
+                FieldLink::new("ems.E", "optical_field").with_default_solution(nyx_physics::DefaultSolution::First),
+            ],
+            "eme" | "nonlinear_driven" | "nonlinear_modes" | "dgtd" | "fdtd" => {
                 vec![FieldLink::new("ems.E", "optical_field")]
             }
             _ => self.exports(),
@@ -1247,6 +1259,14 @@ impl Physics for Ems {
             FieldLink::new("ems.electric_field", "electric_field"),
             FieldLink::new("ems.strain", "strain"),
         ]
+    }
+
+    fn study_imports(&self, study: &str) -> Vec<FieldLink> {
+        if study == "fdtd" {
+            vec![]
+        } else {
+            self.imports()
+        }
     }
 
     fn validate(&self, spec: &ProblemSpec, mesh: &Mesh) -> Result<(), Error> {

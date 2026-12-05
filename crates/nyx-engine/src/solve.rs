@@ -36,12 +36,34 @@ pub struct CoupledSolveOutput {
     pub rel_residual: f64,
 }
 
-/// The field a physics exports under `role`, taken from its last solution.
-fn exported<'r>(registry: &Registry, physics: &str, result: &'r SolveResult, role: &str) -> Option<&'r Field> {
+fn select_solution<'r>(
+    result: &'r SolveResult,
+    slot: nyx_physics::DefaultSolution,
+) -> Option<&'r nyx_physics::Solution> {
+    match slot {
+        nyx_physics::DefaultSolution::First => result.solutions.first(),
+        nyx_physics::DefaultSolution::Last => result.solutions.last(),
+    }
+}
+
+fn exported_entry<'r>(
+    registry: &Registry,
+    physics: &str,
+    result: &'r SolveResult,
+    role: &str,
+) -> Option<(nyx_physics::FieldLink, &'r nyx_physics::Solution, &'r Field)> {
     let p = registry.get(physics)?;
-    let link = p.exports().into_iter().find(|l| l.role == role)?;
-    let name = link.field.split_once('.').map(|(_, n)| n).unwrap_or(&link.field).to_string();
-    result.solutions.last()?.field(&name)
+    let links = if result.study.is_empty() { p.exports() } else { p.study_exports(&result.study) };
+    let link = links.into_iter().find(|l| l.role == role)?;
+    let sol = select_solution(result, link.default_solution)?;
+    let name = link.field.split_once('.').map(|(_, n)| n).unwrap_or(&link.field);
+    let field = sol.field(name)?;
+    Some((link, sol, field))
+}
+
+/// The field a physics exports under `role`, taken from its study's default solution slot (`First` or `Last`).
+fn exported<'r>(registry: &Registry, physics: &str, result: &'r SolveResult, role: &str) -> Option<&'r Field> {
+    exported_entry(registry, physics, result, role).map(|(_, _, f)| f)
 }
 
 /// A kernel knows the regions by number and names a scalar of one region `... domain <number> ...` (`share in domain 3 1`); the model knows
@@ -64,31 +86,6 @@ pub(crate) fn name_domains(result: &mut SolveResult, model: &MeshedModel) {
 }
 
 // ------------------------------------------------------------------------------------------------------------ per-physics meshes
-
-thread_local! {
-    /// The mesh each physics solved so far in the running chain was solved on (set by the chain around each solve; read by
-    /// `build_solve_ctx`, which also serves the AMR loops of `amr.rs`). Empty outside a chain: imports then take the same-mesh path.
-    static CHAIN_MODELS: RefCell<BTreeMap<String, Arc<MeshedModel>>> = const { RefCell::new(BTreeMap::new()) };
-}
-
-/// Restores the previous chain models when dropped.
-pub(crate) struct ChainModelsGuard(Option<BTreeMap<String, Arc<MeshedModel>>>);
-
-impl Drop for ChainModelsGuard {
-    fn drop(&mut self) {
-        if let Some(prev) = self.0.take() {
-            CHAIN_MODELS.with(|c| *c.borrow_mut() = prev);
-        }
-    }
-}
-
-pub(crate) fn install_chain_models(models: BTreeMap<String, Arc<MeshedModel>>) -> ChainModelsGuard {
-    ChainModelsGuard(Some(CHAIN_MODELS.with(|c| std::mem::replace(&mut *c.borrow_mut(), models))))
-}
-
-fn chain_model(physics: &str) -> Option<Arc<MeshedModel>> {
-    CHAIN_MODELS.with(|c| c.borrow().get(physics).cloned())
-}
 
 /// Meshes made for physics of their own, by key, while some result or chain still holds them.
 fn mesh_cache() -> &'static Mutex<BTreeMap<String, Weak<MeshedModel>>> {
@@ -189,6 +186,7 @@ struct ExtraCoupledInput<'a> {
     role: &'a str,
     owner: &'a str,
     field: Field,
+    cell_fields: Vec<nyx_physics::CellField>,
     src_model: &'a Arc<MeshedModel>,
     order: usize,
 }
@@ -202,6 +200,7 @@ fn solve_spec_with_inputs(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     extra_inputs: &[ExtraCoupledInput<'_>],
 ) -> Result<SolveResult, Error> {
     if progress.is_cancelled() {
@@ -210,7 +209,7 @@ fn solve_spec_with_inputs(
     let p = physics_for(registry, &spec.physics)?;
     validate_spec(p, spec)?;
     p.validate(spec, model.mesh())?;
-    let mut ctx = build_solve_ctx(registry, model, p, spec, library, progress, done)?;
+    let mut ctx = build_solve_ctx(registry, model, p, spec, library, progress, done, chain_models)?;
     for ex in extra_inputs {
         if ex.role == "temperature" {
             let (mut sum, mut count) = (0.0_f64, 0usize);
@@ -227,6 +226,9 @@ fn solve_spec_with_inputs(
         let same = std::ptr::eq(Arc::as_ptr(ex.src_model), model as *const MeshedModel)
             || femcore::transfer::same_simplex_mesh(&ex.src_model.solver_mesh(), &model.solver_mesh());
         if same {
+            if ex.role == "heat_source" {
+                ctx.input_lists.entry(ex.role.to_string()).or_default().push((ex.field.values.clone(), 1.0));
+            }
             ctx.inputs.insert(ex.role.to_string(), ex.field.values.clone());
         } else {
             let tf = TransferredField {
@@ -239,7 +241,7 @@ fn solve_spec_with_inputs(
                 order: ex.order.clamp(1, 2),
                 components: ex.field.components.len().max(1),
                 values: ex.field.values.clone(),
-                cell_fields: Vec::new(),
+                cell_fields: ex.cell_fields.clone(),
             };
             let target_order = (spec.order as usize).clamp(1, 2);
             let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
@@ -252,6 +254,9 @@ fn solve_spec_with_inputs(
                     p.id(),
                     ex.owner
                 )));
+            }
+            if ex.role == "heat_source" {
+                ctx.transferred_input_lists.entry(ex.role.to_string()).or_default().push((tf.clone(), 1.0));
             }
             ctx.inputs.insert(ex.role.to_string(), sampled.values);
             ctx.transferred_inputs.insert(ex.role.to_string(), tf);
@@ -281,6 +286,7 @@ pub fn solve_coupled(
     done_before: &[(String, SolveResult)],
 ) -> Result<CoupledSolveOutput, Error> {
     let shared = Arc::new(model.shallow_clone());
+    let empty_models = BTreeMap::new();
     solve_coupled_models(
         registry,
         project,
@@ -292,6 +298,7 @@ pub fn solve_coupled(
         library,
         progress,
         done_before,
+        &empty_models,
     )
 }
 
@@ -309,6 +316,7 @@ pub(crate) fn solve_coupled_models(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done_before: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
 ) -> Result<CoupledSolveOutput, Error> {
     if cfg.max_iters < 1 {
         return Err(Error::invalid("coupled_loop.max_iters must be >= 1"));
@@ -320,18 +328,33 @@ pub(crate) fn solve_coupled_models(
         return Err(Error::invalid("coupled_loop.source_scale must be a non-negative finite number"));
     }
 
+    let mut loop_models = chain_models.clone();
+    loop_models.insert(source_spec.physics.clone(), src_model.clone());
+    loop_models.insert(heat_spec.physics.clone(), heat_model.clone());
+
     let src_view = project_view(project, &source_spec.physics);
     let heat_view = project_view(project, &heat_spec.physics);
 
     // 1. Baseline thermal solve (zero imported heat source) to establish physical initial state T^(0).
-    let heat_init =
-        solve_spec_with_inputs(registry, &heat_view, heat_model, heat_spec, library, progress, done_before, &[])?;
-    let t0_field = exported(registry, &heat_spec.physics, &heat_init, "temperature").ok_or_else(|| {
-        Error::invalid(format!(
-            "coupled thermal problem '{}' ('{}') did not export a 'temperature' field",
-            heat_spec.physics, heat_spec.study.kind
-        ))
-    })?;
+    let heat_init = solve_spec_with_inputs(
+        registry,
+        &heat_view,
+        heat_model,
+        heat_spec,
+        library,
+        progress,
+        done_before,
+        &loop_models,
+        &[],
+    )?;
+    let (_, init_sol, t0_field) = exported_entry(registry, &heat_spec.physics, &heat_init, "temperature")
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "coupled thermal problem '{}' ('{}') did not export a 'temperature' field",
+                heat_spec.physics, heat_spec.study.kind
+            ))
+        })?;
+    let init_t_cell_fields = init_sol.cell_fields.clone();
     let t0 = &t0_field.values;
     if t0.is_empty() || t0.iter().any(|v| !v.is_finite()) {
         return Err(Error::NonFinite("initial thermal field T^(0) is empty or non-finite".into()));
@@ -390,6 +413,7 @@ pub(crate) fn solve_coupled_models(
             role: "temperature",
             owner: &heat_spec.physics,
             field: Field::scalar(&t_name, &t_unit, t_cur.clone()),
+            cell_fields: init_t_cell_fields.clone(),
             src_model: heat_model,
             order: heat_order,
         };
@@ -401,6 +425,7 @@ pub(crate) fn solve_coupled_models(
             library,
             progress,
             done_before,
+            &loop_models,
             &[temp_extra],
         ) {
             Ok(r) => r,
@@ -411,10 +436,13 @@ pub(crate) fn solve_coupled_models(
             }
         };
 
-        let (q_name, q_order, mut q_imp) = match exported(registry, &source_spec.physics, &src_res, "heat_source") {
-            Some(qf) => (qf.name.clone(), src_res.field_sample_order(), qf.values.clone()),
-            None => ("Q_opt".to_string(), 1usize, vec![0.0; src_model.solver_mesh().n_points()]),
-        };
+        let (q_name, q_order, mut q_imp, q_cell_fields) =
+            match exported_entry(registry, &source_spec.physics, &src_res, "heat_source") {
+                Some((_, s_sol, qf)) => {
+                    (qf.name.clone(), src_res.field_sample_order(), qf.values.clone(), s_sol.cell_fields.clone())
+                }
+                None => ("Q_opt".to_string(), 1usize, vec![0.0; src_model.solver_mesh().n_points()], Vec::new()),
+            };
         if (cfg.source_scale - 1.0).abs() > 0.0 {
             for qv in &mut q_imp {
                 *qv *= cfg.source_scale;
@@ -424,6 +452,7 @@ pub(crate) fn solve_coupled_models(
             role: "heat_source",
             owner: &source_spec.physics,
             field: Field::scalar(q_name, "W/m^3", q_imp),
+            cell_fields: q_cell_fields,
             src_model,
             order: q_order,
         };
@@ -436,6 +465,7 @@ pub(crate) fn solve_coupled_models(
             library,
             progress,
             done_before,
+            &loop_models,
             &[heat_extra],
         ) {
             Ok(r) => r,
@@ -694,21 +724,19 @@ fn run_chain_core(
             model.clone()
         };
 
-        let coupled_res = {
-            let _chain = install_chain_models(models.clone());
-            solve_coupled_models(
-                registry,
-                project,
-                &src_model,
-                &heat_model,
-                src_spec,
-                heat_spec,
-                cfg,
-                library,
-                &progress,
-                &done,
-            )
-        };
+        let coupled_res = solve_coupled_models(
+            registry,
+            project,
+            &src_model,
+            &heat_model,
+            src_spec,
+            heat_spec,
+            cfg,
+            library,
+            &progress,
+            &done,
+            &models,
+        );
         match coupled_res {
             Ok(mut out) => {
                 if !retain_amr_data {
@@ -774,7 +802,6 @@ fn run_chain_core(
         let view = project_view(project, &id);
         let view: &Project = &view;
         let step = {
-            let _chain = install_chain_models(models.clone());
             let use_electro_amr = amr && crate::amr::project_uses_electro_amr(view, targets);
             let use_ems_amr = amr && crate::amr::project_uses_ems_cavity_amr(view, targets);
             let use_ems_driven_amr = amr && crate::amr::project_uses_ems_driven_amr(view, targets);
@@ -787,6 +814,7 @@ fn run_chain_core(
                     library,
                     &progress,
                     &done,
+                    &models,
                     retain_amr_data,
                 )
             } else if id == "ems" && use_ems_amr {
@@ -797,6 +825,7 @@ fn run_chain_core(
                     library,
                     &progress,
                     &done,
+                    &models,
                     retain_amr_data,
                 )
             } else if id == "ems" && use_ems_driven_amr {
@@ -807,6 +836,7 @@ fn run_chain_core(
                     library,
                     &progress,
                     &done,
+                    &models,
                     retain_amr_data,
                 )
             } else if id == "sms" && use_sms_amr {
@@ -817,10 +847,11 @@ fn run_chain_core(
                     library,
                     &progress,
                     &done,
+                    &models,
                     retain_amr_data,
                 )
             } else {
-                solve_one_single(registry, view, &target, &id, library, &progress, &done).map(|mut r| {
+                solve_one_single(registry, view, &target, &id, library, &progress, &done, &models).map(|mut r| {
                     if !retain_amr_data {
                         nyx_physics::ElectroAmrData::strip_from(&mut r);
                         nyx_physics::CellErrorIndicator::strip_from(&mut r);
@@ -858,16 +889,76 @@ pub(crate) fn build_solve_ctx<'a>(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
 ) -> Result<Ctx<'a>, Error> {
     let mut ctx = Ctx::new(model);
     ctx.progress = progress.clone();
     ctx.library = Some(library.clone());
     ctx.wavelength = crate::materials::study_wavelength(p, spec);
     ctx.frequency = crate::materials::study_frequency(p, spec);
-    for imp in p.imports() {
-        let Some((owner, result, field)) =
-            done.iter().find_map(|(o, r)| exported(registry, o, r, &imp.role).map(|f| (o, r, f)))
-        else {
+    for imp in p.study_imports(&spec.study.kind) {
+        let matches: Vec<_> = done
+            .iter()
+            .filter_map(|(o, r)| exported_entry(registry, o, r, &imp.role).map(|(link, sol, f)| (o, r, link, sol, f)))
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        let use_sum = imp.combine == nyx_physics::CombineOp::Sum
+            || matches.iter().any(|(_, _, link, _, _)| link.combine == nyx_physics::CombineOp::Sum);
+        let target_order = (spec.order as usize).clamp(1, 2);
+
+        if use_sum {
+            ctx.input_lists.entry(imp.role.clone()).or_default();
+            for (owner, result, _link, sol, field) in matches {
+                let values = field.values.clone();
+                let other = chain_models.get(owner).filter(|sm| {
+                    !std::ptr::eq(Arc::as_ptr(sm), model as *const MeshedModel)
+                        && !femcore::transfer::same_simplex_mesh(&sm.solver_mesh(), &model.solver_mesh())
+                });
+                let Some(sm) = other else {
+                    ctx.input_lists.entry(imp.role.clone()).or_default().push((values.clone(), 1.0));
+                    ctx.inputs.entry(imp.role.clone()).or_insert(values);
+                    continue;
+                };
+                let tf = TransferredField {
+                    physics: owner.clone(),
+                    field: field.name.clone(),
+                    mesh: sm.mesh().clone(),
+                    discretisation: Some(sm.solver_mesh()),
+                    domain_names: sm.domain_name_map(),
+                    boundary_names: sm.boundary_name_map(),
+                    order: result.field_sample_order(),
+                    components: field.components.len().max(1),
+                    values,
+                    cell_fields: sol.cell_fields.clone(),
+                };
+                let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
+                let allow_partial = imp.role == "heat_source" || p.id() == "ems" || p.id() == "dfs";
+                if sampled.missing > 0 && (!allow_partial || sampled.found.iter().all(|&ok| !ok)) {
+                    return Err(Error::invalid(format!(
+                        "the {} imported from '{owner}' ({}) cannot be transferred to the mesh of '{}': {} of its nodes lie in regions '{owner}' was not solved on (check `active_domains` of the two meshes)",
+                        imp.role,
+                        field.name,
+                        p.id(),
+                        sampled.missing
+                    )));
+                }
+                {
+                    let _installed = femcore::progress::install(progress);
+                    femcore::progress::note(format!(
+                        "{}: '{}' of '{owner}' transferred from its own mesh by region name ({} nodes snapped to their region)",
+                        imp.role, field.name, sampled.snapped
+                    ));
+                }
+                ctx.transferred_input_lists.entry(imp.role.clone()).or_default().push((tf.clone(), 1.0));
+                ctx.inputs.entry(imp.role.clone()).or_insert(sampled.values);
+                ctx.transferred_inputs.entry(imp.role.clone()).or_insert(tf);
+            }
+            continue;
+        }
+
+        let Some(&(owner, result, ref _link, sol, field)) = matches.last() else {
             continue;
         };
         let values = field.values.clone();
@@ -884,7 +975,7 @@ pub(crate) fn build_solve_ctx<'a>(
             }
         }
         // the zero-cost path: the exporter was solved on this very mesh (or the chain does not say otherwise)
-        let other = chain_model(owner).filter(|sm| {
+        let other = chain_models.get(owner).filter(|sm| {
             !std::ptr::eq(Arc::as_ptr(sm), model as *const MeshedModel)
                 && !femcore::transfer::same_simplex_mesh(&sm.solver_mesh(), &model.solver_mesh())
         });
@@ -902,9 +993,8 @@ pub(crate) fn build_solve_ctx<'a>(
             order: result.field_sample_order(),
             components: field.components.len().max(1),
             values,
-            cell_fields: result.solutions.last().map(|s| s.cell_fields.clone()).unwrap_or_default(),
+            cell_fields: sol.cell_fields.clone(),
         };
-        let target_order = (spec.order as usize).clamp(1, 2);
         let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
         let allow_partial = imp.role == "heat_source" || p.id() == "ems" || p.id() == "dfs";
         if sampled.missing > 0 && (!allow_partial || sampled.found.iter().all(|&ok| !ok)) {
@@ -938,6 +1028,7 @@ pub(crate) fn solve_one_single(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
 ) -> Result<SolveResult, Error> {
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
@@ -960,5 +1051,5 @@ pub(crate) fn solve_one_single(
             ));
         }
     }
-    solve_spec_with_inputs(registry, project, model, spec, library, progress, done, &[])
+    solve_spec_with_inputs(registry, project, model, spec, library, progress, done, chain_models, &[])
 }

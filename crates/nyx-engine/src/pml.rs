@@ -761,11 +761,18 @@ impl Engine {
         };
         let mut out = vec![active.clone()];
         if let Some(p) = self.registry.get(&active) {
-            for imp in p.imports() {
+            let imps = self
+                .project
+                .spec(&active)
+                .map_or_else(|| p.imports(), |sp| p.study_imports(&sp.study.kind));
+            for imp in imps {
                 for s in &self.project.physics {
                     if s.physics != active
                         && !out.contains(&s.physics)
-                        && self.registry.get(&s.physics).is_some_and(|q| q.exports().iter().any(|e| e.role == imp.role))
+                        && self
+                            .registry
+                            .get(&s.physics)
+                            .is_some_and(|q| q.study_exports(&s.study.kind).iter().any(|e| e.role == imp.role))
                     {
                         out.push(s.physics.clone());
                     }

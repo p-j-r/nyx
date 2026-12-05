@@ -1022,6 +1022,7 @@ impl Engine {
                 let id = get_str(args, "physics")?.to_string();
                 self.project.need_spec(&id)?;
                 self.project.physics.retain(|s| s.physics != id);
+                self.project.mesh_by_physics.remove(&id);
                 if self.project.active.as_deref() == Some(&id) {
                     self.project.active = self.project.physics.first().map(|s| s.physics.clone());
                 }

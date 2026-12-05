@@ -20,7 +20,8 @@
 use crate::cavity::{basis3_keyed, safe_curved_jacobian, Ned3, CURVED_QUAD_DEGREE};
 use crate::ibc::{
     build_face_to_cells_3d, collect_sheet2d_edges_2d_mixed, collect_sheet2d_edges_2d_simplex, eval_potential_edge_2d,
-    eval_potential_tri_3d, ibc_parallel_params, sheet2d_tangent_frame_3d, sorted3, PerturbativeIbcTri, EPS0, ETA0, MU0,
+    eval_potential_tri_3d, eval_temp_edge_2d, eval_temp_facet_mixed, eval_temp_tri_3d, ibc_parallel_params,
+    sheet2d_tangent_frame_3d, sorted3, PerturbativeIbcTri, EPS0, ETA0, MU0,
 };
 use crate::modes::C0;
 use crate::ports::eval_triangle_tangential_basis_ordered;
@@ -342,7 +343,7 @@ pub fn compute_3d_heat_source_simplex_ext(
                     if !seen_sh.insert(key) {
                         continue;
                     }
-                    let (_, _, n_hat, bnd_dofs, weights, psi_q) =
+                    let (ci_owner, _, n_hat, bnd_dofs, weights, psi_q) =
                         eval_triangle_tangential_basis_ordered(mesh, ned, &geo, &face_to_cell, key)?;
                     let (u_hat, v_hat, _) = sheet2d_tangent_frame_3d(n_hat);
                     let p0 = mesh.point(key[0] as usize);
@@ -352,7 +353,7 @@ pub fn compute_3d_heat_source_simplex_ext(
                         let pq = &psi_q[q];
                         let l2 = &quad2.lam[q];
                         let local_v = eval_potential_tri_3d(mesh, key, l2, imported_potential);
-                        let local_t = eval_potential_tri_3d(mesh, key, l2, temperature_field);
+                        let local_t = eval_temp_tri_3d(mesh, key, l2, Some(ci_owner), temperature_field, None);
                         let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
                         let mut e_par = [c(0.0, 0.0); 3];
                         for (k_slot, &gd) in bnd_dofs.iter().enumerate() {
@@ -780,10 +781,7 @@ pub fn compute_3d_heat_source_mixed_ext(
                         (pot.len() >= mixed.n_points())
                             .then(|| fvals.iter().zip(fv).map(|(&sh, &vid)| sh * pot[vid as usize]).sum::<f64>())
                     });
-                    let local_t = temperature_field.and_then(|tf| {
-                        (tf.len() >= mixed.n_points())
-                            .then(|| fvals.iter().zip(fv).map(|(&sh, &vid)| sh * tf[vid as usize]).sum::<f64>())
-                    });
+                    let local_t = eval_temp_facet_mixed(mixed, &fvals, fv, Some(mc), temperature_field, None);
                     let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
                     eval_cell_basis_3d(mixed, ned, mc, &iso, &xi, &mut scratch, &mut w, &mut cu);
                     let mut eq = [c(0.0, 0.0); 3];
@@ -1069,8 +1067,16 @@ pub fn compute_2d_waveguide_heat_source_simplex(
                     lam[lb] = l1;
                     let local_v =
                         eval_potential_edge_2d(mesh, cv[la], cv[lb], l0, l1, problem.imported_potential.as_deref());
-                    let local_t =
-                        eval_potential_edge_2d(mesh, cv[la], cv[lb], l0, l1, problem.temperature_field.as_deref());
+                    let local_t = eval_temp_edge_2d(
+                        mesh,
+                        cv[la],
+                        cv[lb],
+                        l0,
+                        l1,
+                        Some(ci),
+                        problem.sheet2d_temperature(),
+                        problem.cell_temperatures.as_deref(),
+                    );
                     let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
                     edge_basis(&lam, &g, &cd.sign[ci], order, &mut w, &mut curl);
                     let (nv_s, _) = shape(&lam, order);
@@ -1232,7 +1238,8 @@ pub fn compute_2d_waveguide_heat_source_mixed(
         }
     }
 
-    if !problem.sheet_2d.is_empty() {
+    let has_ibc_loss = problem.surface_impedance.iter().any(|b| b.r_s > 0.0);
+    if has_ibc_loss || !problem.sheet_2d.is_empty() {
         let mut edge_to_cell: HashMap<(u32, u32), usize> = HashMap::with_capacity(mixed.n_edges());
         for ci in 0..mixed.n_cells() {
             let cv = mixed.cell(ci);
@@ -1245,79 +1252,167 @@ pub fn compute_2d_waveguide_heat_source_mixed(
                 edge_to_cell.entry((cv[i].min(cv[j]), cv[i].max(cv[j]))).or_insert(ci);
             }
         }
-        let mut seen_edges: BTreeSet<(u32, u32)> = (0..mixed.n_facets())
+        let pec_set: BTreeSet<(u32, u32)> = (0..mixed.n_facets())
             .filter(|&f| problem.pec.contains(&mixed.facet_labels[f]))
             .map(|f| {
                 let fv = mixed.facet(f);
                 (fv[0].min(fv[1]), fv[0].max(fv[1]))
             })
             .collect();
-        for bc in &problem.sheet_2d {
-            let f_eval = if bc.f_ref > 0.0 { bc.f_ref } else { freq_hz };
-            for key in collect_sheet2d_edges_2d_mixed(mixed, bc, &mut seen_edges) {
-                let Some(&mc) = edge_to_cell.get(&key) else { continue };
-                let fv = [key.0, key.1];
-                let iso = IsoparametricCell::from_mesh(mixed, mc);
-                let cv = mixed.cell(mc);
-                let corners_ref = cell_corner_ref_coords(iso.cell_type);
-                let Some(la) = cv.iter().position(|&v| v == fv[0]) else { continue };
-                let Some(lb) = cv.iter().position(|&v| v == fv[1]) else { continue };
-                let frule = facet_rule_mixed(FacetType::Edge2, if iso.curved { 6 } else { 4 });
-                let cdofs = ned.cell_dofs(mc);
-                let pd = phi_map.cell_dofs(mc);
-                let p0 = mixed.point(fv[0] as usize);
-                let p1 = mixed.point(fv[1] as usize);
-                let dx = p1[0] - p0[0];
-                let dz = p1[1] - p0[1];
-                let len = dx.hypot(dz);
-                if len <= 1e-30 {
+
+        if has_ibc_loss {
+            let mut seen_ibc = BTreeSet::new();
+            for bc in &problem.surface_impedance {
+                if bc.r_s <= 0.0 {
                     continue;
                 }
-                let sign = if dx > 1e-12 || (dx.abs() <= 1e-12 && dz >= 0.0) { 1.0 } else { -1.0 };
-                let tau = [sign * dx / len, sign * dz / len];
-                for (xi_f, &wf) in frule.pts.iter().zip(&frule.w) {
-                    let (fn1, _) = femcore::fem_mixed::facet_lagrange_shape(
-                        FacetType::Edge2,
-                        femcore::fem_mixed::LagrangeSpace::Order1,
-                        xi_f,
-                    );
-                    let xi_cell = [
-                        fn1[0] * corners_ref[la][0] + fn1[1] * corners_ref[lb][0],
-                        fn1[0] * corners_ref[la][1] + fn1[1] * corners_ref[lb][1],
-                    ];
-                    let local_v = problem.imported_potential.as_deref().and_then(|pot| {
-                        (pot.len() >= mixed.n_points())
-                            .then_some(fn1[0] * pot[fv[0] as usize] + fn1[1] * pot[fv[1] as usize])
-                    });
-                    let local_t = problem.temperature_field.as_deref().and_then(|tf| {
-                        (tf.len() >= mixed.n_points())
-                            .then_some(fn1[0] * tf[fv[0] as usize] + fn1[1] * tf[fv[1] as usize])
-                    });
-                    let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
-                    eval_cell_basis_2d(mixed, ned, mc, &iso, &xi_cell, &mut scratch, &mut w, &mut curl);
-                    lagrange_shape_into(iso.cell_type, phi_map.space, &xi_cell, &mut nv_sh, &mut dxi_sh);
-                    let ds = wf * len;
-                    for j in 0..n_modes {
-                        let beta = neff[j] * k0;
-                        let j_beta = c(0.0, 1.0) * beta;
-                        let (mut ex, mut ez, mut phi_q) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
-                        for (s, &gd) in cdofs.iter().enumerate() {
-                            let cf = et[j][gd];
-                            ex += cf * w[s][0];
-                            ez += cf * w[s][1];
+                let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { freq_hz };
+                let (_, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, 2.0 * PI * f_ref);
+                if g_eff <= 0.0 {
+                    continue;
+                }
+                for f in 0..mixed.n_facets() {
+                    if !bc.labels.contains(&mixed.facet_labels[f]) {
+                        continue;
+                    }
+                    let fv_raw = mixed.facet(f);
+                    let key = (fv_raw[0].min(fv_raw[1]), fv_raw[0].max(fv_raw[1]));
+                    if pec_set.contains(&key) || !seen_ibc.insert(key) {
+                        continue;
+                    }
+                    let Some(&mc) = edge_to_cell.get(&key) else { continue };
+                    let fv = [key.0, key.1];
+                    let iso = IsoparametricCell::from_mesh(mixed, mc);
+                    let cv = mixed.cell(mc);
+                    let corners_ref = cell_corner_ref_coords(iso.cell_type);
+                    let Some(la) = cv.iter().position(|&v| v == fv[0]) else { continue };
+                    let Some(lb) = cv.iter().position(|&v| v == fv[1]) else { continue };
+                    let frule = facet_rule_mixed(FacetType::Edge2, if iso.curved { 6 } else { 4 });
+                    let cdofs = ned.cell_dofs(mc);
+                    let pd = phi_map.cell_dofs(mc);
+                    let p0 = mixed.point(fv[0] as usize);
+                    let p1 = mixed.point(fv[1] as usize);
+                    let dx = p1[0] - p0[0];
+                    let dz = p1[1] - p0[1];
+                    let len = dx.hypot(dz);
+                    if len <= 1e-30 {
+                        continue;
+                    }
+                    let t_hat = [dx / len, dz / len];
+                    for (xi_f, &wf) in frule.pts.iter().zip(&frule.w) {
+                        let (fn1, _) = femcore::fem_mixed::facet_lagrange_shape(
+                            FacetType::Edge2,
+                            femcore::fem_mixed::LagrangeSpace::Order1,
+                            xi_f,
+                        );
+                        let xi_cell = [
+                            fn1[0] * corners_ref[la][0] + fn1[1] * corners_ref[lb][0],
+                            fn1[0] * corners_ref[la][1] + fn1[1] * corners_ref[lb][1],
+                        ];
+                        eval_cell_basis_2d(mixed, ned, mc, &iso, &xi_cell, &mut scratch, &mut w, &mut curl);
+                        lagrange_shape_into(iso.cell_type, phi_map.space, &xi_cell, &mut nv_sh, &mut dxi_sh);
+                        let ds = wf * len;
+                        for j in 0..n_modes {
+                            let beta = neff[j] * k0;
+                            let j_beta = c(0.0, 1.0) * beta;
+                            let (mut ex, mut ez, mut phi_q) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
+                            for (s, &gd) in cdofs.iter().enumerate() {
+                                let cf = et[j][gd];
+                                ex += cf * w[s][0];
+                                ez += cf * w[s][1];
+                            }
+                            for (a, &gp) in pd.iter().enumerate() {
+                                phi_q += phi[j][gp] * nv_sh[a];
+                            }
+                            let e_tan = ex * t_hat[0] + ez * t_hat[1];
+                            let ey = j_beta * phi_q;
+                            let q_line = 0.5 * g_eff * (e_tan.norm_sqr() + ey.norm_sqr());
+                            p_loss_raw[j] += ds * q_line;
+                            if (fv[0] as usize) < nv_s {
+                                b_modes[j][fv[0] as usize] += ds * q_line * fn1[0];
+                            }
+                            if (fv[1] as usize) < nv_s {
+                                b_modes[j][fv[1] as usize] += ds * q_line * fn1[1];
+                            }
                         }
-                        for (a, &gp) in pd.iter().enumerate() {
-                            phi_q += phi[j][gp] * nv_sh[a];
-                        }
-                        let eu = ex * tau[0] + ez * tau[1];
-                        let ev = j_beta * phi_q;
-                        let q_line = eval_sheet2d_loss_uv(&sig, eu, ev);
-                        p_loss_raw[j] += ds * q_line;
-                        if (fv[0] as usize) < nv_s {
-                            b_modes[j][fv[0] as usize] += ds * q_line * fn1[0];
-                        }
-                        if (fv[1] as usize) < nv_s {
-                            b_modes[j][fv[1] as usize] += ds * q_line * fn1[1];
+                    }
+                }
+            }
+        }
+
+        if !problem.sheet_2d.is_empty() {
+            let mut seen_edges = pec_set;
+            for bc in &problem.sheet_2d {
+                let f_eval = if bc.f_ref > 0.0 { bc.f_ref } else { freq_hz };
+                for key in collect_sheet2d_edges_2d_mixed(mixed, bc, &mut seen_edges) {
+                    let Some(&mc) = edge_to_cell.get(&key) else { continue };
+                    let fv = [key.0, key.1];
+                    let iso = IsoparametricCell::from_mesh(mixed, mc);
+                    let cv = mixed.cell(mc);
+                    let corners_ref = cell_corner_ref_coords(iso.cell_type);
+                    let Some(la) = cv.iter().position(|&v| v == fv[0]) else { continue };
+                    let Some(lb) = cv.iter().position(|&v| v == fv[1]) else { continue };
+                    let frule = facet_rule_mixed(FacetType::Edge2, if iso.curved { 6 } else { 4 });
+                    let cdofs = ned.cell_dofs(mc);
+                    let pd = phi_map.cell_dofs(mc);
+                    let p0 = mixed.point(fv[0] as usize);
+                    let p1 = mixed.point(fv[1] as usize);
+                    let dx = p1[0] - p0[0];
+                    let dz = p1[1] - p0[1];
+                    let len = dx.hypot(dz);
+                    if len <= 1e-30 {
+                        continue;
+                    }
+                    let sign = if dx > 1e-12 || (dx.abs() <= 1e-12 && dz >= 0.0) { 1.0 } else { -1.0 };
+                    let tau = [sign * dx / len, sign * dz / len];
+                    for (xi_f, &wf) in frule.pts.iter().zip(&frule.w) {
+                        let (fn1, _) = femcore::fem_mixed::facet_lagrange_shape(
+                            FacetType::Edge2,
+                            femcore::fem_mixed::LagrangeSpace::Order1,
+                            xi_f,
+                        );
+                        let xi_cell = [
+                            fn1[0] * corners_ref[la][0] + fn1[1] * corners_ref[lb][0],
+                            fn1[0] * corners_ref[la][1] + fn1[1] * corners_ref[lb][1],
+                        ];
+                        let local_v = problem.imported_potential.as_deref().and_then(|pot| {
+                            (pot.len() >= mixed.n_points())
+                                .then_some(fn1[0] * pot[fv[0] as usize] + fn1[1] * pot[fv[1] as usize])
+                        });
+                        let local_t = eval_temp_facet_mixed(
+                            mixed,
+                            &fn1,
+                            &fv,
+                            Some(mc),
+                            problem.sheet2d_temperature(),
+                            problem.cell_temperatures.as_deref(),
+                        );
+                        let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
+                        eval_cell_basis_2d(mixed, ned, mc, &iso, &xi_cell, &mut scratch, &mut w, &mut curl);
+                        lagrange_shape_into(iso.cell_type, phi_map.space, &xi_cell, &mut nv_sh, &mut dxi_sh);
+                        let ds = wf * len;
+                        for j in 0..n_modes {
+                            let beta = neff[j] * k0;
+                            let j_beta = c(0.0, 1.0) * beta;
+                            let (mut ex, mut ez, mut phi_q) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
+                            for (s, &gd) in cdofs.iter().enumerate() {
+                                let cf = et[j][gd];
+                                ex += cf * w[s][0];
+                                ez += cf * w[s][1];
+                            }
+                            for (a, &gp) in pd.iter().enumerate() {
+                                phi_q += phi[j][gp] * nv_sh[a];
+                            }
+                            let eu = ex * tau[0] + ez * tau[1];
+                            let ev = j_beta * phi_q;
+                            let q_line = eval_sheet2d_loss_uv(&sig, eu, ev);
+                            p_loss_raw[j] += ds * q_line;
+                            if (fv[0] as usize) < nv_s {
+                                b_modes[j][fv[0] as usize] += ds * q_line * fn1[0];
+                            }
+                            if (fv[1] as usize) < nv_s {
+                                b_modes[j][fv[1] as usize] += ds * q_line * fn1[1];
+                            }
                         }
                     }
                 }

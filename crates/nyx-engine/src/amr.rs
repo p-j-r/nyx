@@ -9,6 +9,7 @@
 
 use crate::meshing::{build_mesh_request, MeshedModel};
 use crate::project::Project;
+use std::collections::BTreeMap;
 use femcore::adapt::dwr::{dwr_indicator_metrics_2d, dwr_indicator_metrics_3d};
 use femcore::adapt::electro::{
     electro_metrics_3d, electro_overlay_metrics_2d, project_indicators_to_overlay_2d, ElectroMetric2dOptions,
@@ -181,7 +182,17 @@ pub(crate) fn solve_dfs_with_amr(
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
-    solve_dfs_with_amr_opts(registry, project, initial_model, library, progress, done, project.mesh.retain_amr_data)
+    let empty = BTreeMap::new();
+    solve_dfs_with_amr_opts(
+        registry,
+        project,
+        initial_model,
+        library,
+        progress,
+        done,
+        &empty,
+        project.mesh.retain_amr_data,
+    )
 }
 
 pub(crate) fn solve_dfs_with_amr_opts(
@@ -191,13 +202,23 @@ pub(crate) fn solve_dfs_with_amr_opts(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
     let spec = project
         .spec("dfs")
         .ok_or_else(|| Error::invalid("the project has no problem for 'dfs'; add the physics first"))?;
     let Some(amr) = parse_electro_amr_params(spec) else {
-        let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "dfs", library, progress, done)?;
+        let mut r = crate::solve::solve_one_single(
+            registry,
+            project,
+            &initial_model,
+            "dfs",
+            library,
+            progress,
+            done,
+            chain_models,
+        )?;
         if !retain_amr_data {
             ElectroAmrData::strip_from(&mut r);
         }
@@ -269,7 +290,16 @@ pub(crate) fn solve_dfs_with_amr_opts(
                 amr.passes,
                 current_model.mesh().n_cells()
             ));
-            crate::solve::solve_one_single(registry, project, &current_model, "dfs", library, progress, done)?
+            crate::solve::solve_one_single(
+                registry,
+                project,
+                &current_model,
+                "dfs",
+                library,
+                progress,
+                done,
+                chain_models,
+            )?
         };
         let amr_ind = ElectroAmrData::of(&result);
         if !retain_amr_data {
@@ -621,6 +651,7 @@ pub(crate) fn solve_ems_cavity_with_amr(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
     use femcore::adapt::maxwell::{
@@ -637,7 +668,16 @@ pub(crate) fn solve_ems_cavity_with_amr(
         || !initial_model.mesh().is_pure_simplex()
         || initial_model.mesh().dim() != 3
     {
-        let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done)?;
+        let mut r = crate::solve::solve_one_single(
+            registry,
+            project,
+            &initial_model,
+            "ems",
+            library,
+            progress,
+            done,
+            chain_models,
+        )?;
         finalize_amr_indicators(&mut r, None, effective_retain)?;
         return Ok((initial_model, r));
     }
@@ -664,7 +704,7 @@ pub(crate) fn solve_ems_cavity_with_amr(
             return Err(Error::Cancelled);
         }
         p.validate(spec, current_model.mesh())?;
-        let ctx = crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done)?;
+        let ctx = crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done, chain_models)?;
         let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
         let problem = nyx_ems::decode(spec, &ctx)?;
         let sm_cur = current_model.solver_mesh();
@@ -817,9 +857,11 @@ pub(crate) fn solve_ems_cavity_with_amr(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
-    let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done)?;
+    let mut r =
+        crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done, chain_models)?;
     finalize_amr_indicators(&mut r, None, retain_amr_data || project.mesh.retain_amr_data)?;
     Ok((initial_model, r))
 }
@@ -833,6 +875,7 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
     use femcore::linalg::csr::C;
@@ -847,7 +890,16 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
         || !initial_model.mesh().is_pure_simplex()
         || initial_model.mesh().dim() != 3
     {
-        let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done)?;
+        let mut r = crate::solve::solve_one_single(
+            registry,
+            project,
+            &initial_model,
+            "ems",
+            library,
+            progress,
+            done,
+            chain_models,
+        )?;
         finalize_amr_indicators(&mut r, None, effective_retain)?;
         return Ok((initial_model, r));
     }
@@ -879,9 +931,18 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
             let _s = femcore::progress::stage(format!(
                 "Maxwell driven DWR AMR pass {pass_idx}/{passes}: solving on {n_cells} tetrahedra"
             ));
-            crate::solve::solve_one_single(registry, project, &current_model, "ems", library, progress, done)?
+            crate::solve::solve_one_single(
+                registry,
+                project,
+                &current_model,
+                "ems",
+                library,
+                progress,
+                done,
+                chain_models,
+            )?
         };
-        let ctx = crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done)?;
+        let ctx = crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done, chain_models)?;
         let problem = nyx_ems::decode(spec, &ctx)?;
         let asm = nyx_ems::assemble_emw_driven(&sm_cur, &problem).map_err(Error::from_kernel)?;
         let f_rep = problem.study.reference_freq();
@@ -947,9 +1008,11 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
-    let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done)?;
+    let mut r =
+        crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done, chain_models)?;
     finalize_amr_indicators(&mut r, None, retain_amr_data || project.mesh.retain_amr_data)?;
     Ok((initial_model, r))
 }
@@ -962,6 +1025,7 @@ pub(crate) fn solve_sms_with_amr(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
     use femcore::adapt::estimate::{estimator_metrics as estimator_metrics_2d, Estimator};
@@ -971,13 +1035,15 @@ pub(crate) fn solve_sms_with_amr(
     let effective_retain = retain_amr_data || project.mesh.retain_amr_data;
     let passes = project.mesh.adapt_passes.unwrap_or(1);
     let sms_phys = crate::physics_for(registry, "sms")?;
-    let has_upstream = !done.is_empty()
-        && sms_phys.imports().iter().any(|imp| {
-            done.iter().any(|(c, _)| registry.get(c).is_some_and(|q| q.exports().iter().any(|e| e.role == imp.role)))
-        });
     let spec = project
         .spec("sms")
         .ok_or_else(|| Error::invalid("the project has no problem for 'sms'; add the physics first"))?;
+    let has_upstream = !done.is_empty()
+        && sms_phys.study_imports(&spec.study.kind).iter().any(|imp| {
+            done.iter().any(|(c, r)| {
+                registry.get(c).is_some_and(|q| q.study_exports(&r.study).iter().any(|e| e.role == imp.role))
+            })
+        });
     let is_dwr_study = matches!(spec.study.kind.as_str(), "axisymmetric_eigenfrequency" | "eigenfrequency" | "modes");
     let use_dwr = cfg!(feature = "sms")
         && is_dwr_study
@@ -991,7 +1057,16 @@ pub(crate) fn solve_sms_with_amr(
         || project.mesh.sweep.is_some()
         || (!initial_model.mesh().is_pure_simplex() && !allow_structured_2d_dwr)
     {
-        let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "sms", library, progress, done)?;
+        let mut r = crate::solve::solve_one_single(
+            registry,
+            project,
+            &initial_model,
+            "sms",
+            library,
+            progress,
+            done,
+            chain_models,
+        )?;
         finalize_amr_indicators(&mut r, None, effective_retain)?;
         return Ok((initial_model, r));
     }
@@ -1016,12 +1091,30 @@ pub(crate) fn solve_sms_with_amr(
             let _s = femcore::progress::stage(format!(
                 "structural mechanics AMR pass {pass_idx}/{passes}: solving on {n_cells} cells"
             ));
-            crate::solve::solve_one_single(registry, project, &current_model, "sms", library, progress, done)?
+            crate::solve::solve_one_single(
+                registry,
+                project,
+                &current_model,
+                "sms",
+                library,
+                progress,
+                done,
+                chain_models,
+            )?
         };
         let sm_cur = current_model.solver_mesh();
         #[cfg(feature = "sms")]
         let dwr_ind = if use_dwr {
-            let ctx = crate::solve::build_solve_ctx(registry, &current_model, sms_phys, spec, library, progress, done)?;
+            let ctx = crate::solve::build_solve_ctx(
+                registry,
+                &current_model,
+                sms_phys,
+                spec,
+                library,
+                progress,
+                done,
+                chain_models,
+            )?;
             let problem = nyx_sms::decode(spec, &ctx)?;
             Some(
                 nyx_sms::dwr::compute_sms_dwr_indicator(&sm_cur, &problem, &result, goal_str)

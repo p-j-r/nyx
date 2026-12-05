@@ -355,6 +355,37 @@ pub fn assemble_axisym_with_bcs_and_sheets(
     imported_potential: Option<&[f64]>,
     pmc_labels: &[i32],
 ) -> Result<AxiAssembly, String> {
+    assemble_axisym_with_bcs_and_sheets_with_temp(
+        mesh,
+        mat,
+        m,
+        order,
+        f_search,
+        pec_labels,
+        ibc_bcs,
+        sheet_bcs,
+        imported_potential,
+        None,
+        None,
+        pmc_labels,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_axisym_with_bcs_and_sheets_with_temp(
+    mesh: &Discretisation,
+    mat: &AxiMaterial,
+    m: f64,
+    order: usize,
+    f_search: f64,
+    pec_labels: &[i32],
+    ibc_bcs: &[SurfaceImpedanceBc],
+    sheet_bcs: &[crate::problem::Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
+    pmc_labels: &[i32],
+) -> Result<AxiAssembly, String> {
     if mesh.has_curved() {
         return Err(
             "curved meshes are not supported by simplex axisymmetric kernels; use mixed/isoparametric path or a straight mesh"
@@ -451,7 +482,17 @@ pub fn assemble_axisym_with_bcs_and_sheets(
     }
 
     add_ibc_2d_axisym(mesh, order, f_search, pec_labels, ibc_bcs, &mut a_coo)?;
-    crate::ibc::add_sheet2d_2d_axisym(mesh, order, f_search, pec_labels, sheet_bcs, imported_potential, &mut a_coo)?;
+    crate::ibc::add_sheet2d_2d_axisym_with_temp(
+        mesh,
+        order,
+        f_search,
+        pec_labels,
+        sheet_bcs,
+        imported_potential,
+        temperature_field,
+        cell_temperatures,
+        &mut a_coo,
+    )?;
     let a_full: CCsr = a_coo.to_csr();
     let b_full: CCsr = b_coo.to_csr();
 
@@ -719,7 +760,7 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
         return Err("at least one mode is needed".into());
     }
     let mat = AxiMaterial::from_problem_at_freq(mesh, problem, f_search)?;
-    let asm = assemble_axisym_with_bcs_and_sheets(
+    let asm = assemble_axisym_with_bcs_and_sheets_with_temp(
         mesh,
         &mat,
         azimuthal_order as f64,
@@ -729,6 +770,8 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
         &problem.surface_impedance,
         &problem.sheet_2d,
         problem.imported_potential.as_deref(),
+        problem.sheet2d_temperature(),
+        problem.cell_temperatures.as_deref(),
         &problem.pmc,
     )?;
     let modes = solve_axisym_pairs(&asm, f_search, n_modes)?;
@@ -1014,7 +1057,7 @@ pub fn assemble_axisym_mixed(
     }
 
     add_ibc_2d_axisym_mixed(mesh, &ned, &phi_map, f_search, &problem.pec, &problem.surface_impedance, &mut a_coo)?;
-    crate::ibc::add_sheet2d_2d_axisym_mixed(
+    crate::ibc::add_sheet2d_2d_axisym_mixed_with_temp(
         mesh,
         &ned,
         &phi_map,
@@ -1022,6 +1065,8 @@ pub fn assemble_axisym_mixed(
         &problem.pec,
         &problem.sheet_2d,
         problem.imported_potential.as_deref(),
+        problem.sheet2d_temperature(),
+        problem.cell_temperatures.as_deref(),
         &mut a_coo,
     )?;
     let a_full = a_coo.to_csr();

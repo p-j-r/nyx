@@ -524,6 +524,27 @@ impl Physics for Sms {
         vec![FieldLink::new("sms.temperature", "temperature")]
     }
 
+    fn study_exports(&self, study: &str) -> Vec<FieldLink> {
+        match study {
+            "static" | "driven" => vec![
+                FieldLink::new("sms.u", "displacement"),
+                FieldLink::new("sms.S", "strain"),
+                FieldLink::new("sms.E", "electric_field"),
+            ],
+            "eigenfrequency" => vec![
+                FieldLink::new("sms.u", "displacement").with_default_solution(nyx_physics::DefaultSolution::First),
+                FieldLink::new("sms.S", "strain").with_default_solution(nyx_physics::DefaultSolution::First),
+                FieldLink::new("sms.E", "electric_field").with_default_solution(nyx_physics::DefaultSolution::First),
+            ],
+            "modes" | "axisymmetric_eigenfrequency" => vec![],
+            _ => self.exports(),
+        }
+    }
+
+    fn study_imports(&self, _study: &str) -> Vec<FieldLink> {
+        self.imports()
+    }
+
     fn validate(&self, spec: &ProblemSpec, mesh: &Mesh) -> Result<(), Error> {
         if !(1..=2).contains(&spec.order) {
             return Err(Error::Unsupported(format!("sms supports element order 1 and 2, not {}", spec.order)));

@@ -2384,7 +2384,7 @@ fn mirror_upper_c(n: usize, ke: &mut [C]) {
     }
 }
 
-fn assemble_pml_viscous_simplex(
+pub(crate) fn assemble_pml_viscous_simplex(
     mesh: &SimplexMesh,
     eta6: &[M6],
     order: usize,
@@ -2437,7 +2437,7 @@ fn assemble_pml_viscous_simplex(
                         }
                     }
                     let x_w = wafer_point(&x_phys[..d], d);
-                    let (jac, loss) = resolved_pml.eval_jacobian(dom, x_w, d, false);
+                    let (jac, _loss) = resolved_pml.eval_jacobian(dom, x_w, d, false);
                     for a in 0..nloc {
                         for i in 0..d {
                             let mut acc = c(0.0, 0.0);
@@ -2447,8 +2447,8 @@ fn assemble_pml_viscous_simplex(
                             gc[a * d + i] = acc;
                         }
                     }
-                    let w_k = jac.det * (re_pml.w[q] * vol_thk) * loss;
-                    accumulate_viscous_qp_complex(&dm, ns, d, nloc, &gc, w_k, &mut bc, &mut ke);
+                    let w_eta = jac.det * (re_pml.w[q] * vol_thk);
+                    accumulate_viscous_qp_complex(&dm, ns, d, nloc, &gc, w_eta, &mut bc, &mut ke);
                 }
             } else {
                 for q in 0..re.w.len() {
@@ -2478,7 +2478,7 @@ fn assemble_pml_viscous_simplex(
     all.to_csr()
 }
 
-fn assemble_pml_viscous_mixed(
+pub(crate) fn assemble_pml_viscous_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
     eta6: &[M6],
@@ -2536,9 +2536,9 @@ fn assemble_pml_viscous_mixed(
                     let gp = jg.map_grad(dxi[a]);
                     grad[a * d..a * d + d].copy_from_slice(&gp[..d]);
                 }
-                let w_k = if in_pml {
+                let w_eta = if in_pml {
                     let x_w = wafer_point(&jg.x[..d], d);
-                    let (jac, loss) = resolved_pml.eval_jacobian(dom, x_w, d, false);
+                    let (jac, _loss) = resolved_pml.eval_jacobian(dom, x_w, d, false);
                     for a in 0..nloc {
                         for i in 0..d {
                             let mut acc = c(0.0, 0.0);
@@ -2548,14 +2548,14 @@ fn assemble_pml_viscous_mixed(
                             gc[a * d + i] = acc;
                         }
                     }
-                    jac.det * (wq * jg.det.abs() * thk) * loss
+                    jac.det * (wq * jg.det.abs() * thk)
                 } else {
                     for a in 0..nloc * d {
                         gc[a] = c(grad[a], 0.0);
                     }
                     c(wq * jg.det.abs() * thk, 0.0)
                 };
-                accumulate_viscous_qp_complex(&dm, ns, d, nloc, &gc, w_k, &mut bc, &mut ke);
+                accumulate_viscous_qp_complex(&dm, ns, d, nloc, &gc, w_eta, &mut bc, &mut ke);
             }
             mirror_upper_c(nd, &mut ke);
             full.clear();

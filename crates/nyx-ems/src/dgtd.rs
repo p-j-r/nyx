@@ -2135,10 +2135,34 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
             [[e_im, 0.0, 0.0], [0.0, e_im, 0.0], [0.0, 0.0, e_im]]
         };
 
-        // Thermo-optic evaluation if active
+        // Thermo-optic evaluation if active (supports cross-mesh cell_temperatures, same-mesh cellwise/nodal temperature_field, and fallback)
         if let Some(td) = problem.thermo_optic_domains.get(&dom) {
-            let tc =
-                problem.cell_temperatures.as_ref().and_then(|v| v.get(ci).copied()).or(problem.fallback_temperature);
+            let nv = mixed.n_points();
+            let tc = problem
+                .cell_temperatures
+                .as_ref()
+                .and_then(|v| v.get(ci).copied())
+                .or_else(|| {
+                    problem.temperature_field.as_ref().and_then(|tf| {
+                        if tf.len() == nc {
+                            tf.get(ci).copied()
+                        } else if tf.len() >= nv && nv > 0 {
+                            let cv = mixed.cell(ci);
+                            let mut sum = 0.0;
+                            let mut cnt = 0usize;
+                            for &v in cv {
+                                if let Some(&tv) = tf.get(v as usize) {
+                                    sum += tv;
+                                    cnt += 1;
+                                }
+                            }
+                            (cnt > 0).then(|| sum / (cnt as f64))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .or(problem.fallback_temperature);
             if let Some(tk) = tc.filter(|&t| t > 0.0 && t.is_finite()) {
                 if let Some((re, im)) = td.eval_at(tk)? {
                     eps_re = re;
@@ -2292,18 +2316,22 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
                     (cnt > 0).then(|| sum / (cnt as f64))
                 });
                 let local_temp = problem
-                    .temperature_field
-                    .as_ref()
+                    .sheet2d_temperature()
                     .and_then(|tf| {
-                        let mut sum = 0.0;
-                        let mut cnt = 0usize;
-                        for &v in verts {
-                            if let Some(&tv) = tf.get(v as usize) {
-                                sum += tv;
-                                cnt += 1;
+                        let nv = mixed.n_points();
+                        if tf.len() == nv || (mixed.n_edges() > 0 && tf.len() == nv + mixed.n_edges()) {
+                            let mut sum = 0.0;
+                            let mut cnt = 0usize;
+                            for &v in verts {
+                                if let Some(&tv) = tf.get(v as usize) {
+                                    sum += tv;
+                                    cnt += 1;
+                                }
                             }
+                            (cnt > 0).then(|| sum / (cnt as f64))
+                        } else {
+                            None
                         }
-                        (cnt > 0).then(|| sum / (cnt as f64))
                     })
                     .or(problem.fallback_temperature);
                 let s_c = sh.eval_tensor_at(f_ref, local_temp, local_pot)?;
