@@ -419,6 +419,9 @@ pub(crate) fn summarise_native_mesh(
 
     let mut warnings = base_warnings.to_vec();
     if dim == 3 {
+        let use_structured = plan.pml.is_structured(!eval.pml_regions().is_empty());
+        let honors_min_layers =
+            crate::meshing::uses_prismatic_stack_mesher(eval, plan, use_structured);
         for rule in eval.size_rules() {
             let name = eval
                 .list
@@ -426,7 +429,9 @@ pub(crate) fn summarise_native_mesh(
                 .iter()
                 .find(|f| f.id == rule.feature)
                 .map_or(String::new(), |f| f.name.clone());
-            if rule.min_layers.is_some() {
+            if rule.min_layers.is_some()
+                && (!honors_min_layers || rule.entities.kind != geom::select::EntityKind::Regions)
+            {
                 warnings.push(format!(
                     "size rule '{name}': min_layers has no effect in the 3D lattice mesher and is ignored"
                 ));
@@ -438,6 +443,13 @@ pub(crate) fn summarise_native_mesh(
                 warnings.push(format!(
                     "size rule '{name}': max_deviation applies to curved faces or edges, not to regions or vertices, and is ignored here"
                 ));
+            }
+        }
+        if let Mesh::D3(cm) = mesh {
+            for w in crate::meshing::geomdrive3::collect_3d_mesh_audit_warnings(cm, eval, labels, &[]) {
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
             }
         }
     }

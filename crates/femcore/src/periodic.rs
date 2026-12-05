@@ -44,8 +44,72 @@ fn group_vertices(mesh: &SimplexMesh, labels: &[i32]) -> (Vec<usize>, Vec<u32>) 
     (facets, verts.into_iter().collect())
 }
 
+/// Returns the declared CAD periodic translation vector for `p` when `(p.source, p.dest)` matches
+/// an evaluated `Op::Periodic` pair on `ev` (negated if `source` and `dest` are reversed).
+pub fn cad_periodic_translation(
+    ev: &geom::eval::Evaluated,
+    labels: &geom::labels::LabelMap,
+    p: &Periodic,
+) -> Option<Vec<f64>> {
+    let dim = ev.list.dim as usize;
+    let src_set: BTreeSet<i32> = p.source.iter().copied().collect();
+    let dst_set: BTreeSet<i32> = p.dest.iter().copied().collect();
+    if src_set.is_empty() || dst_set.is_empty() {
+        return None;
+    }
+    let labels_of_entities = |ids: &[u32]| -> BTreeSet<i32> {
+        ids.iter().filter_map(|&e| labels.label_of_edge(e)).collect()
+    };
+    let proj = |t: [f64; 3], sign: f64| -> Vec<f64> {
+        if dim == 2 {
+            vec![sign * t[0], sign * t[2]]
+        } else {
+            vec![sign * t[0], sign * t[1], sign * t[2]]
+        }
+    };
+    for pp in ev.periodic_pairs() {
+        let pp_a = labels_of_entities(&pp.a.ids);
+        let pp_b = labels_of_entities(&pp.b.ids);
+        if pp_a == src_set && pp_b == dst_set {
+            return Some(proj(pp.translation, 1.0));
+        }
+        if pp_b == src_set && pp_a == dst_set {
+            return Some(proj(pp.translation, -1.0));
+        }
+        if src_set.is_subset(&pp_a) && dst_set.is_subset(&pp_b) {
+            return Some(proj(pp.translation, 1.0));
+        }
+        if src_set.is_subset(&pp_b) && dst_set.is_subset(&pp_a) {
+            return Some(proj(pp.translation, -1.0));
+        }
+    }
+    None
+}
+
+/// Matches periodic boundary vertices using the declared CAD `PeriodicPair::translation` on `ev`
+/// when available, falling back to [`match_vertices`] otherwise.
+pub fn match_vertices_for_eval(
+    mesh: &SimplexMesh,
+    p: &Periodic,
+    ev: &geom::eval::Evaluated,
+    labels: &geom::labels::LabelMap,
+) -> Result<Match, String> {
+    let cad_t = cad_periodic_translation(ev, labels, p);
+    match_vertices_with_translation(mesh, p, cad_t.as_deref())
+}
+
 /// Matches the vertices of the source boundaries to those of the destination boundaries.
 pub fn match_vertices(mesh: &SimplexMesh, p: &Periodic) -> Result<Match, String> {
+    match_vertices_with_translation(mesh, p, None)
+}
+
+/// Matches the vertices of the source boundaries to those of the destination boundaries, using an
+/// explicit CAD `translation` vector when supplied rather than inferring `shift` solely from vertex centroids.
+pub fn match_vertices_with_translation(
+    mesh: &SimplexMesh,
+    p: &Periodic,
+    translation: Option<&[f64]>,
+) -> Result<Match, String> {
     let d = mesh.dim;
     let (src_facets, sv) = group_vertices(mesh, &p.source);
     let (_, dv) = group_vertices(mesh, &p.dest);
@@ -55,19 +119,50 @@ pub fn match_vertices(mesh: &SimplexMesh, p: &Periodic) -> Result<Match, String>
     if sv.len() != dv.len() {
         return Err(format!("the periodic boundaries have different numbers of vertices ({} and {}): their meshes must match", sv.len(), dv.len()));
     }
-    let centroid = |vs: &[u32]| -> Vec<f64> {
-        let mut c0 = vec![0.0; d];
-        for &v in vs {
-            for k in 0..d {
-                c0[k] += mesh.point(v as usize)[k] / vs.len() as f64;
-            }
-        }
-        c0
-    };
-    let (cs, cd) = (centroid(&sv), centroid(&dv));
-    let shift: Vec<f64> = (0..d).map(|k| cd[k] - cs[k]).collect();
     let (lo, hi) = mesh.bbox();
     let extent = (0..d).map(|k| hi[k] - lo[k]).fold(0.0, f64::max).max(1e-300);
+    let shift: Vec<f64> = if let Some(tr) = translation.filter(|t| t.len() == d && t.iter().all(|x| x.is_finite())) {
+        tr.to_vec()
+    } else {
+        let centroid = |vs: &[u32]| -> Vec<f64> {
+            let mut c0 = vec![0.0; d];
+            for &v in vs {
+                for k in 0..d {
+                    c0[k] += mesh.point(v as usize)[k] / vs.len() as f64;
+                }
+            }
+            c0
+        };
+        let bounds_of = |vs: &[u32]| -> (Vec<f64>, Vec<f64>) {
+            let mut blo = vec![f64::INFINITY; d];
+            let mut bhi = vec![f64::NEG_INFINITY; d];
+            for &v in vs {
+                let pt = mesh.point(v as usize);
+                for k in 0..d {
+                    blo[k] = blo[k].min(pt[k]);
+                    bhi[k] = bhi[k].max(pt[k]);
+                }
+            }
+            (blo, bhi)
+        };
+        let (cs, cd) = (centroid(&sv), centroid(&dv));
+        let ((los, his), (lod, hid)) = (bounds_of(&sv), bounds_of(&dv));
+        (0..d)
+            .map(|k| {
+                let c_shift = cd[k] - cs[k];
+                let lo_shift = lod[k] - los[k];
+                let hi_shift = hid[k] - his[k];
+                let box_shift = 0.5 * (lo_shift + hi_shift);
+                if (hi_shift - lo_shift).abs() <= 1e-12 * extent
+                    && (box_shift - c_shift).abs() <= 1e-9 * extent
+                {
+                    box_shift
+                } else {
+                    c_shift
+                }
+            })
+            .collect()
+    };
     let tol = 1e-6 * extent;
     let cell = 4.0 * tol;
     let key = |p: &[f64]| -> Vec<i64> { p.iter().map(|x| (x / cell).floor() as i64).collect() };
