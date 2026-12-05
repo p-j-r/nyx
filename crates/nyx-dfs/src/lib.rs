@@ -628,52 +628,60 @@ impl Physics for Dfs {
 }
 
 fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -> Result<(), Error> {
+    use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+    use femcore::transfer::{
+        project_scalar_conservative, MassKind, SourceField, SourceMesh, TransferIndex, TransferOptions,
+    };
+
     if ctx.transferred_inputs.is_empty() {
         return Ok(());
     }
     if matches!(problem.study, Study::HeatStationary | Study::HeatTransient { .. }) {
         if let Some(tf) = ctx.transferred_inputs.get("heat_source") {
             if !tf.is_same_mesh(mesh) {
-                let src_disc_owned;
-                let src_disc: &Discretisation = match &tf.discretisation {
-                    Some(d) => d.as_ref(),
-                    None => {
-                        src_disc_owned = discretise(&tf.mesh)?;
-                        &src_disc_owned
+                let src_mixed = tf.source_mixed()?;
+                let ncomp = tf.components.max(1);
+                let (src_space, src_dm) = if tf.order <= 1 {
+                    (LagrangeSpace::Order1, MixedLagrangeDofMap::new(&src_mixed, LagrangeSpace::Order1))
+                } else {
+                    let dm_ser = MixedLagrangeDofMap::new(&src_mixed, LagrangeSpace::Order2Serendipity);
+                    if tf.values.len() == dm_ser.n_dofs * ncomp {
+                        (LagrangeSpace::Order2Serendipity, dm_ser)
+                    } else {
+                        let dm_ten = MixedLagrangeDofMap::new(&src_mixed, LagrangeSpace::Order2Tensor);
+                        if tf.values.len() == dm_ten.n_dofs * ncomp {
+                            (LagrangeSpace::Order2Tensor, dm_ten)
+                        } else {
+                            (LagrangeSpace::Order2Serendipity, dm_ser)
+                        }
                     }
                 };
-                let src_idx = femcore::transfer::TransferIndex::new(
-                    femcore::transfer::SourceMesh::Simplex(src_disc),
-                    &tf.domain_names,
-                    femcore::transfer::TransferOptions::default(),
-                )
-                .map_err(|e| Error::from_kernel(e.to_string()))?;
-                let src_field = femcore::transfer::SourceField::Nodal {
-                    values: &tf.values,
-                    ncomp: tf.components.max(1),
-                    order: tf.order,
-                };
-                let tgt_disc: Discretisation = if mesh.is_pure_simplex() {
-                    discretise(mesh)?
+                let src_idx =
+                    TransferIndex::new(SourceMesh::Mixed(&src_mixed), &tf.domain_names, TransferOptions::default())
+                        .map_err(|e| Error::from_kernel(e.to_string()))?;
+                let src_field = SourceField::MixedNodal { dofs: &src_dm, space: src_space, values: &tf.values, ncomp };
+                let use_simplex_tgt = mesh.is_pure_simplex() && !problem.has_infinite_element();
+                let proj = if use_simplex_tgt {
+                    let tgt_disc = discretise(mesh)?;
+                    let tgt_idx = TransferIndex::new(
+                        SourceMesh::Simplex(&tgt_disc),
+                        &problem.domain_names,
+                        TransferOptions::default(),
+                    )
+                    .map_err(|e| Error::from_kernel(e.to_string()))?;
+                    project_scalar_conservative(&src_idx, &src_field, &tgt_idx, problem.order, MassKind::Consistent)
+                        .map_err(|e| Error::from_kernel(e.to_string()))?
                 } else {
-                    let mixed = discretise_mixed(mesh)?;
-                    let (simplex, _) = MixedToSimplexProjector::from_mesh(mesh, &mixed)?;
-                    simplex
+                    let tgt_mixed = discretise_mixed(mesh)?;
+                    let tgt_idx = TransferIndex::new(
+                        SourceMesh::Mixed(&tgt_mixed),
+                        &problem.domain_names,
+                        TransferOptions::default(),
+                    )
+                    .map_err(|e| Error::from_kernel(e.to_string()))?;
+                    project_scalar_conservative(&src_idx, &src_field, &tgt_idx, problem.order, MassKind::Consistent)
+                        .map_err(|e| Error::from_kernel(e.to_string()))?
                 };
-                let tgt_idx = femcore::transfer::TransferIndex::new(
-                    femcore::transfer::SourceMesh::Simplex(&tgt_disc),
-                    &problem.domain_names,
-                    femcore::transfer::TransferOptions::default(),
-                )
-                .map_err(|e| Error::from_kernel(e.to_string()))?;
-                let proj = femcore::transfer::project_scalar_conservative(
-                    &src_idx,
-                    &src_field,
-                    &tgt_idx,
-                    problem.order,
-                    femcore::transfer::MassKind::Consistent,
-                )
-                .map_err(|e| Error::from_kernel(e.to_string()))?;
                 if proj.cell_values.iter().any(|v| !v.is_finite()) {
                     return Err(Error::NonFinite(
                         "conservatively projected 'heat_source' field contains NaN or infinity".into(),
@@ -684,9 +692,16 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
         }
     } else if matches!(problem.study, Study::Conduction) {
         if let Some(tf) = ctx.transferred_inputs.get("temperature") {
-            if !tf.is_same_mesh(mesh) && mesh.is_pure_simplex() {
-                let tgt_disc = discretise(mesh)?;
-                let sampled = tf.sample_cell_nodes(&tgt_disc, &problem.domain_names, 2)?;
+            if !tf.is_same_mesh(mesh) {
+                let sampled = if mesh.is_pure_simplex() {
+                    let tgt_disc = discretise(mesh)?;
+                    tf.sample_cell_nodes(&tgt_disc, &problem.domain_names, 2)?
+                } else {
+                    let tgt_mixed = discretise_mixed(mesh)?;
+                    let space =
+                        if problem.order <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
+                    tf.sample_cell_nodes_mixed(&tgt_mixed, &problem.domain_names, space)?
+                };
                 let fallback = ctx.temperature.unwrap_or(293.15);
                 let mut tcn = sampled.values;
                 for (val, &ok) in tcn.iter_mut().zip(&sampled.found) {

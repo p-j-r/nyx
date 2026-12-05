@@ -681,6 +681,32 @@ impl MixedDiscretisation {
         self.facet_types[f]
     }
 
+    /// Whether each boundary/interface facet lies on the exterior (`true` when owned by one cell).
+    pub fn exterior_facets(&self) -> Vec<bool> {
+        let face_key = |vs: &[u32]| -> [u32; 4] {
+            let mut key = [u32::MAX; 4];
+            let k = vs.len().min(4);
+            key[..k].copy_from_slice(&vs[..k]);
+            key[..k].sort_unstable();
+            key
+        };
+        let mut count: std::collections::HashMap<[u32; 4], u32> =
+            std::collections::HashMap::with_capacity(self.n_cells().saturating_mul(3));
+        for c in 0..self.n_cells() {
+            let cell = self.cell(c);
+            for f in self.cell_type(c).faces() {
+                let mut vs = [0u32; 4];
+                for (k, &idx) in f.iter().enumerate() {
+                    vs[k] = cell[idx as usize];
+                }
+                *count.entry(face_key(&vs[..f.len()])).or_insert(0) += 1;
+            }
+        }
+        (0..self.n_facets())
+            .map(|f| count.get(&face_key(self.facet(f))).copied().unwrap_or(0) == 1)
+            .collect()
+    }
+
     /// Global edge IDs of cell `c` in [`cell_local_edges`] order.
     #[inline]
     pub fn cell_edge_ids(&self, c: usize) -> &[u32] {
@@ -1435,5 +1461,10 @@ mod tests {
         let mut bad = md3.clone();
         bad.points[0] = f64::NAN;
         assert!(bad.check().is_err());
+
+        assert_eq!(md3.exterior_facets(), vec![true, true]);
+        cm3.push_facet(&[5, 9, 6], 3);
+        let md3_int = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        assert_eq!(md3_int.exterior_facets(), vec![true, true, false]);
     }
 }

@@ -16,19 +16,19 @@
 use crate::common::{
     assemble_boundary_load_mixed, assemble_boundary_mass_mixed, assemble_farfield_robin_mixed,
     assemble_ie_outer_robin_mixed, assemble_laplace_ie_mixed, boundary_measure_mixed, build_facet_to_cell_mixed,
-    cell_gradient, cell_values_mixed, check_boundary_labels_mixed, classify_ie_outer_facets_mixed, components,
-    farfield_centroid_mixed, mesh_has_curved_edges, minmax, norm_of, quad_seg_high, resolve_ie_domains_mixed,
-    sample_mixed_gradients_on_simplex, ResolvedIeDomain,
+    cell_gradient, cell_values_at_nodes_mixed, cell_values_mixed, check_boundary_labels_mixed,
+    classify_ie_outer_facets_mixed, components, farfield_centroid_mixed, mesh_has_curved_edges, minmax, norm_of,
+    quad_seg_high, resolve_ie_domains_mixed, sample_mixed_gradients_at_nodes, ResolvedIeDomain,
 };
 use crate::diag::DfsDiag;
 use crate::problem::{BcKind, Problem, Study};
 use femcore::edge_mixed::{build_ams_p1_from_masks, eval_cell_basis_3d, NedEvalScratch, NedMixed};
 use femcore::fem::*;
 use femcore::fem_mixed::{
-    cell_corner_ref_coords, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, quad_rule_mixed,
-    IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
+    cell_corner_ref_coords, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_ref_nodes,
+    quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
-use femcore::fields::{local_bary, node_average, CellFields};
+use femcore::fields::{local_bary, node_average, node_average_mixed, CellFields};
 use femcore::linalg::ams::{solve_ams_fgmres_many, AmsFgmresOptions};
 use femcore::linalg::csr::{Coo, RCsr as Csr};
 use femcore::linalg::driver::{backward_residual_many, dense_eigh, DirectSolver};
@@ -40,7 +40,7 @@ use femcore::props::LinearSolver;
 use femcore::vvuq::{SourceField, UniformSource};
 use nyx_physics::{
     cell_fields_of, discretise, discretise_mixed, DiagnosticSeverity, Discretisation, Field, InductanceMatrixData,
-    Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult,
+    Mesh, Scalar, Solution, SolveResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -2079,14 +2079,11 @@ pub fn solve_magnetostatics(mesh: &Discretisation, spec: &Problem) -> Result<Sol
 fn cross_section_fields_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     order: usize,
     az_mixed: &[f64],
 ) -> (Vec<Field>, CellFields) {
-    let az_simplex = proj.project_lagrange_blocks(mixed, dof_map, az_mixed, 1, order);
     let ones = vec![1.0; mixed.n_cells()];
-    let grad_az = sample_mixed_gradients_on_simplex(mixed, dof_map, proj, az_mixed, None, &ones, order);
+    let grad_az = sample_mixed_gradients_at_nodes(mixed, dof_map, az_mixed, None, &ones);
     let mut bcell = vec![0.0; grad_az.len()];
     for p in 0..(grad_az.len() / 2) {
         let dax = grad_az[2 * p];
@@ -2094,12 +2091,12 @@ fn cross_section_fields_mixed(
         bcell[2 * p] = -daz;
         bcell[2 * p + 1] = dax;
     }
-    let b_avg = node_average(simplex, &bcell, 2, order);
+    let b_avg = node_average_mixed(mixed, &bcell, 2, dof_map.space);
     let bc = components(&b_avg, 2);
     let names = femcore::section::component_names(2);
-    let fields = vec![Field::scalar("A", "T m", az_simplex.clone()), Field::vector("B", "T", names, &bc)];
-    let mut cf = CellFields::new(simplex, order);
-    cf.push_real("A", "T m", cell_values_at_nodes(simplex, &az_simplex, order));
+    let fields = vec![Field::scalar("A", "T m", az_mixed.to_vec()), Field::vector("B", "T", names, &bc)];
+    let mut cf = CellFields::new_mixed(mixed, order);
+    cf.push_real("A", "T m", cell_values_at_nodes_mixed(mixed, dof_map, az_mixed));
     cf.push_components("B", names, "T", &bcell);
     (fields, cf)
 }
@@ -2115,7 +2112,6 @@ fn solve_cross_section_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult,
     }
     let order = spec.order;
     let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
-    let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, &mixed).map_err(|e| e.to_string())?;
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(&mixed, space);
 
@@ -2299,7 +2295,7 @@ fn solve_cross_section_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult,
     let mut solutions = Vec::with_capacity(n_exc);
     let mut scalars = Vec::new();
     for p in 0..n_exc {
-        let (fields, cell_fields) = cross_section_fields_mixed(&mixed, &dof_map, &simplex, &proj, order, &az_all[p]);
+        let (fields, cell_fields) = cross_section_fields_mixed(&mixed, &dof_map, order, &az_all[p]);
         if p == 0 {
             let bn = norm_of(&components(&fields[1].values, 2));
             let w_m = 0.5 * l_mat[0][0] * excitations[0].amplitude.powi(2);
@@ -2426,57 +2422,66 @@ fn assemble_curl_robin_3d_mixed(
 fn mixed_3d_fields_mixed(
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     order: usize,
     a_edges: &[f64],
     ie_map: &BTreeMap<i32, ResolvedIeDomain>,
 ) -> (Vec<Field>, CellFields) {
-    let iso_cells: Vec<IsoparametricCell> =
-        (0..mixed.n_cells()).map(|c| IsoparametricCell::from_mesh(mixed, c)).collect();
+    let space = if order <= 1 {
+        femcore::fem_mixed::LagrangeSpace::Order1
+    } else {
+        femcore::fem_mixed::LagrangeSpace::Order2Serendipity
+    };
+    let stride = mixed.max_lagrange_nloc(space);
+    let n_cells = mixed.n_cells();
+    let mut a_mag_cell = vec![f64::NAN; n_cells * stride];
+    let mut b_cell = vec![f64::NAN; n_cells * stride * 3];
+
     let mut scratch = NedEvalScratch::default();
     let mut w_out = Vec::new();
     let mut curl_out = Vec::new();
 
-    let samples: Vec<(f64, [f64; 3])> = proj.sample_simplex_cell_nodes(mixed, order, |mc, xi| {
-        let jac_k = eval_cell_basis_3d(mixed, ned, mc, &iso_cells[mc], xi, &mut scratch, &mut w_out, &mut curl_out);
+    for mc in 0..n_cells {
+        let ct = mixed.cell_types[mc];
+        let iso = IsoparametricCell::from_mesh(mixed, mc);
+        let ref_nodes = lagrange_ref_nodes(ct, space);
+        let ie = ie_map.get(&mixed.cell_labels[mc]);
         let dofs = ned.cell_dofs(mc);
-        let mut aval = [0.0; 3];
-        let mut bval = [0.0; 3];
-        for (s, &gd) in dofs.iter().enumerate() {
-            let coef = a_edges[gd];
-            for k in 0..3 {
-                aval[k] += coef * w_out[s][k];
-                bval[k] += coef * curl_out[s][k];
-            }
-        }
-        if let Some(ie) = ie_map.get(&mixed.cell_labels[mc]) {
-            let jac_ie = ie.eval_jacobian(jac_k.x, 3);
-            let inv_det = 1.0 / jac_ie.det.re.abs().max(1e-30);
-            let mut b_ie = [0.0; 3];
-            for i in 0..3 {
-                for m in 0..3 {
-                    b_ie[i] += jac_ie.j[i][m].re * bval[m] * inv_det;
+        for (ln, xi) in ref_nodes.iter().enumerate() {
+            let jac_k = eval_cell_basis_3d(mixed, ned, mc, &iso, xi, &mut scratch, &mut w_out, &mut curl_out);
+            let mut aval = [0.0; 3];
+            let mut bval = [0.0; 3];
+            for (s, &gd) in dofs.iter().enumerate() {
+                let coef = a_edges[gd];
+                for k in 0..3 {
+                    aval[k] += coef * w_out[s][k];
+                    bval[k] += coef * curl_out[s][k];
                 }
             }
-            bval = b_ie;
+            if let Some(ie) = ie {
+                let jac_ie = ie.eval_jacobian(jac_k.x, 3);
+                let inv_det = 1.0 / jac_ie.det.re.abs().max(1e-30);
+                let mut b_ie = [0.0; 3];
+                for i in 0..3 {
+                    for m in 0..3 {
+                        b_ie[i] += jac_ie.j[i][m].re * bval[m] * inv_det;
+                    }
+                }
+                bval = b_ie;
+            }
+            let slot = mc * stride + ln;
+            a_mag_cell[slot] = dot3(aval, aval).sqrt();
+            b_cell[slot * 3] = bval[0];
+            b_cell[slot * 3 + 1] = bval[1];
+            b_cell[slot * 3 + 2] = bval[2];
         }
-        (dot3(aval, aval).sqrt(), bval)
-    });
-
-    let mut a_mag_cell = Vec::with_capacity(samples.len());
-    let mut b_cell = Vec::with_capacity(samples.len() * 3);
-    for (amag, b) in samples {
-        a_mag_cell.push(amag);
-        b_cell.extend_from_slice(&b);
     }
 
-    let a_nodal = node_average(simplex, &a_mag_cell, 1, order);
-    let b_nodal = node_average(simplex, &b_cell, 3, order);
+    let a_nodal = node_average_mixed(mixed, &a_mag_cell, 1, space);
+    let b_nodal = node_average_mixed(mixed, &b_cell, 3, space);
     let bc = components(&b_nodal, 3);
     let names = femcore::section::component_names(3);
     let fields = vec![Field::scalar("A", "T m", a_nodal), Field::vector("B", "T", names, &bc)];
-    let mut cf = CellFields::new(simplex, order);
+    let mut cf = CellFields::new_mixed(mixed, order);
     cf.push_real("A", "T m", a_mag_cell);
     cf.push_components("B", names, "T", &b_cell);
     (fields, cf)
@@ -2497,7 +2502,6 @@ fn solve_mixed_3d_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     }
     let order = spec.order;
     let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
-    let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, &mixed).map_err(|e| e.to_string())?;
     let ned = NedMixed::new(&mixed, 1);
 
     check_boundary_labels_mixed(
@@ -2842,7 +2846,7 @@ fn solve_mixed_3d_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let mut scalars = Vec::new();
     for p in 0..n_exc {
         let a_edges = &u_all[p][..n_edges];
-        let (fields, cell_fields) = mixed_3d_fields_mixed(&mixed, &ned, &simplex, &proj, order, a_edges, &ie_map);
+        let (fields, cell_fields) = mixed_3d_fields_mixed(&mixed, &ned, order, a_edges, &ie_map);
         if p == 0 {
             let bn = norm_of(&components(&fields[1].values, 3));
             let w_m = 0.5 * l_mat[0][0] * excitations[0].amplitude.powi(2);

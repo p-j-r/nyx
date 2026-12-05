@@ -51,6 +51,15 @@ fn assert_json_value_close(path: &str, want: &Value, got: &Value, scale: f64, to
                 assert_json_value_close(&format!("{path}.{k}"), &a[k], &b[k], sc, tol, errs);
             }
         }
+        (Value::String(a), Value::String(b)) => {
+            if a != b {
+                if let (Ok(va), Ok(vb)) = (serde_json::from_str::<Value>(a), serde_json::from_str::<Value>(b)) {
+                    assert_json_value_close(path, &va, &vb, scale, tol, errs);
+                } else {
+                    errs.push(format!("{path}: wanted {want}, got {got}"));
+                }
+            }
+        }
         _ if want == got => {}
         _ => errs.push(format!("{path}: wanted {want}, got {got}")),
     }

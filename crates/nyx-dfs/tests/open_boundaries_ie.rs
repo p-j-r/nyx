@@ -1157,3 +1157,176 @@ fn pure_nedelec_3d_magnetostatics_ams_fgmres_matches_direct_solver() {
         "simplex AMS-FGMRES inductance {l_s_iter} differs from Direct {l_s_dir}"
     );
 }
+
+// =================================================================================================
+// 6. Stage 3B-2c-1: Native Mixed Field & CellField Outputs (No Simplex Projection)
+// =================================================================================================
+
+#[test]
+fn native_mixed_fields_and_cell_fields_avoid_simplex_projection() {
+    use femcore::fem_mixed::{lagrange_nloc, LagrangeSpace, MixedLagrangeDofMap};
+    use femcore::fields::node_average_mixed;
+    use nyx_physics::{discretise_mixed, CellField, Solution};
+
+    fn cf_of<'a>(sol: &'a Solution, name: &str) -> &'a CellField {
+        sol.cell_fields.iter().find(|cf| cf.name == name).unwrap_or_else(|| panic!("missing CellField {name}"))
+    }
+
+    // 1. Electrostatics on 2D native Quad mesh (P1)
+    let mesh_quad = build_annular_quad_ie_mesh(0.5, 1.0, 1.5, 12, 2, 2, false, false);
+    let mixed_q = discretise_mixed(&mesh_quad).expect("discretise 2D quad mesh");
+    let dm_q = MixedLagrangeDofMap::new(&mixed_q, LagrangeSpace::Order1);
+    let stride_q = mixed_q.max_lagrange_nloc(LagrangeSpace::Order1);
+    let mut spec_es = electrostatics_problem(
+        1,
+        vec![
+            Bc { labels: vec![BND_INNER], kind: BcKind::Potential(1.0) },
+            Bc { labels: vec![BND_OUTER], kind: BcKind::Ground },
+        ],
+    );
+    spec_es.compute_cell_fields = true;
+    let res_es = solve_electrostatics_mixed(&mesh_quad, &spec_es).expect("mixed electrostatics");
+    assert_eq!(res_es.dofs, dm_q.n_dofs);
+    let sol_es = &res_es.solutions[0];
+    let v_es = sol_es.field("V").expect("V field");
+    let e_es = sol_es.field("E").expect("E field");
+    assert_eq!(v_es.values.len(), dm_q.n_dofs);
+    assert_eq!(e_es.values.len(), mixed_q.dim * dm_q.n_dofs);
+    assert!(v_es.values.iter().all(|x| x.is_finite()) && e_es.values.iter().all(|x| x.is_finite()));
+    let expected_cf_q = mixed_q.n_cells() * stride_q;
+    for name in ["V", "Ex", "Ez"] {
+        let cf = cf_of(sol_es, name);
+        assert_eq!(cf.re.len(), expected_cf_q, "electro CellField {name} length");
+        assert!(cf.re.iter().all(|x| x.is_finite()));
+    }
+    let avg_ex = node_average_mixed(&mixed_q, &cf_of(sol_es, "Ex").re, 1, LagrangeSpace::Order1);
+    let avg_ez = node_average_mixed(&mixed_q, &cf_of(sol_es, "Ez").re, 1, LagrangeSpace::Order1);
+    let ex_comp = e_es.component(0);
+    let ez_comp = e_es.component(1);
+    let max_diff_e = avg_ex
+        .iter()
+        .zip(&ex_comp)
+        .chain(avg_ez.iter().zip(&ez_comp))
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(max_diff_e < 1e-12, "electrostatics node_average_mixed drift {max_diff_e:.3e}");
+
+    // 2. Heat stationary on 3D native Prism mesh (P1)
+    let mesh_prism = build_spherical_prism_ie_mesh(1.0, 1.5, 2.0, 2, 2, 1, false);
+    let mixed_p = discretise_mixed(&mesh_prism).expect("discretise 3D prism mesh");
+    let dm_p = MixedLagrangeDofMap::new(&mixed_p, LagrangeSpace::Order1);
+    let stride_p = mixed_p.max_lagrange_nloc(LagrangeSpace::Order1);
+    let mut spec_heat = heat_stationary_problem(
+        1,
+        300.0,
+        vec![
+            Bc { labels: vec![BND_INNER], kind: BcKind::Temperature(350.0) },
+            Bc { labels: vec![BND_OUTER], kind: BcKind::Temperature(300.0) },
+        ],
+    );
+    spec_heat.materials.set(DOM_PHYS, "k", 100.0);
+    spec_heat.materials.set(DOM_IE, "k", 100.0);
+    spec_heat.compute_cell_fields = true;
+    let res_heat = solve_heat_mixed(&mesh_prism, &spec_heat).expect("mixed heat");
+    assert_eq!(res_heat.dofs, dm_p.n_dofs);
+    let sol_heat = &res_heat.solutions[0];
+    let t_f = sol_heat.field("T").expect("T field");
+    let q_f = sol_heat.field("q").expect("q field");
+    assert_eq!(t_f.values.len(), dm_p.n_dofs);
+    assert_eq!(q_f.values.len(), mixed_p.dim * dm_p.n_dofs);
+    let expected_cf_p = mixed_p.n_cells() * stride_p;
+    for name in ["T", "qx", "qy", "qz"] {
+        let cf = cf_of(sol_heat, name);
+        assert_eq!(cf.re.len(), expected_cf_p, "heat CellField {name} length");
+        assert!(cf.re.iter().all(|x| x.is_finite()));
+    }
+
+    // 3. Conduction on 2D native Quad mesh (P1)
+    let mut spec_cond = Problem::new(Study::Conduction, 1);
+    spec_cond.materials.set(DOM_PHYS, "sigma", 1.0e6);
+    spec_cond.materials.set(DOM_IE, "sigma", 1.0e6);
+    spec_cond.bcs = vec![
+        Bc { labels: vec![BND_INNER], kind: BcKind::Potential(1.0) },
+        Bc { labels: vec![BND_OUTER], kind: BcKind::Ground },
+    ];
+    spec_cond.compute_cell_fields = true;
+    let res_cond = nyx_dfs::solve_conduction_mixed(&mesh_quad, &spec_cond).expect("mixed conduction");
+    assert_eq!(res_cond.dofs, dm_q.n_dofs);
+    let sol_cond = &res_cond.solutions[0];
+    assert_eq!(sol_cond.field("V").expect("V field").values.len(), dm_q.n_dofs);
+    assert_eq!(sol_cond.field("J").expect("J field").values.len(), mixed_q.dim * dm_q.n_dofs);
+    assert!(sol_cond.field("V").unwrap().values.iter().all(|x| x.is_finite()));
+    assert!(sol_cond.field("J").unwrap().values.iter().all(|x| x.is_finite()));
+    assert!(!sol_cond.cell_fields.is_empty());
+    for cf in &sol_cond.cell_fields {
+        assert_eq!(cf.re.len(), expected_cf_q, "conduction CellField {} length", cf.name);
+        assert!(cf.re.iter().all(|x| x.is_finite()), "conduction CellField {} non-finite", cf.name);
+    }
+
+    // 4a. Magnetostatics cross_section on 2D native Quad mesh
+    let mut spec_cs = magnetostatics_problem(
+        "cross_section",
+        vec![
+            Bc {
+                labels: vec![BND_INNER],
+                kind: BcKind::CurrentTerminal { name: "wire".into(), current: 1.0, direction: [0.0, 1.0, 0.0] },
+            },
+            Bc { labels: vec![BND_OUTER], kind: BcKind::Ground },
+        ],
+    );
+    spec_cs.compute_cell_fields = true;
+    let res_cs = solve_magnetostatics_mixed(&mesh_quad, &spec_cs).expect("mixed cross_section");
+    assert_eq!(res_cs.dofs, dm_q.n_dofs);
+    let sol_cs = &res_cs.solutions[0];
+    assert_eq!(sol_cs.field("A").expect("A field").values.len(), dm_q.n_dofs);
+    assert_eq!(sol_cs.field("B").expect("B field").values.len(), mixed_q.dim * dm_q.n_dofs);
+    for cf in &sol_cs.cell_fields {
+        assert_eq!(cf.re.len(), expected_cf_q, "cross_section CellField {} length", cf.name);
+        assert!(cf.re.iter().all(|x| x.is_finite()));
+    }
+
+    // 4b. Magnetostatics mixed_3d on hybrid 3D Tet+Prism mesh (checks NaN padding on Tet slots 4..6)
+    let mesh_hybrid = build_equatorial_loop_magneto_mesh(0.4, 1.0, &[1.4, 1.8], None);
+    let mixed_h = discretise_mixed(&mesh_hybrid).expect("discretise Tet+Prism mesh");
+    let dm_h = MixedLagrangeDofMap::new(&mixed_h, LagrangeSpace::Order1);
+    let stride_h = mixed_h.max_lagrange_nloc(LagrangeSpace::Order1);
+    assert_eq!(stride_h, 6, "Tet+Prism mesh must use Prism stride 6");
+    assert!(
+        mixed_h.cell_types.contains(&CellType::Tet) && mixed_h.cell_types.contains(&CellType::Prism),
+        "hybrid test mesh must contain both Tet and Prism cells"
+    );
+    let mut spec_3d = magnetostatics_problem(
+        "mixed_3d",
+        vec![
+            Bc { labels: vec![BND_INNER], kind: BcKind::LondonSheet { l_k_sq: 5.0e-5 } },
+            Bc { labels: vec![BND_INNER], kind: BcKind::FluxLoop { name: "loop".into(), flux_wb: 1.0 } },
+            Bc { labels: vec![BND_OUTER], kind: BcKind::Ground },
+        ],
+    );
+    spec_3d.compute_cell_fields = true;
+    let res_3d = solve_magnetostatics_mixed(&mesh_hybrid, &spec_3d).expect("mixed_3d hybrid");
+    let sol_3d = &res_3d.solutions[0];
+    let a_3d = sol_3d.field("A").expect("A field");
+    let b_3d = sol_3d.field("B").expect("B field");
+    assert_eq!(a_3d.values.len(), dm_h.n_dofs);
+    assert_eq!(b_3d.values.len(), 3 * dm_h.n_dofs);
+    assert!(a_3d.values.iter().all(|x| x.is_finite()) && b_3d.values.iter().all(|x| x.is_finite()));
+    let expected_cf_h = mixed_h.n_cells() * stride_h;
+    for name in ["A", "Bx", "By", "Bz"] {
+        let cf = cf_of(sol_3d, name);
+        assert_eq!(cf.re.len(), expected_cf_h, "mixed_3d CellField {name} length");
+        for mc in 0..mixed_h.n_cells() {
+            let nloc = lagrange_nloc(mixed_h.cell_types[mc], LagrangeSpace::Order1);
+            for k in 0..nloc {
+                assert!(cf.re[mc * stride_h + k].is_finite(), "cell {mc} slot {k} must be finite");
+            }
+            for k in nloc..stride_h {
+                assert!(cf.re[mc * stride_h + k].is_nan(), "Tet trailing slot {k} on cell {mc} must be NaN");
+            }
+        }
+    }
+    let avg_bx = node_average_mixed(&mixed_h, &cf_of(sol_3d, "Bx").re, 1, LagrangeSpace::Order1);
+    let bx_comp = b_3d.component(0);
+    let max_diff_b = avg_bx.iter().zip(&bx_comp).map(|(&a, &b)| (a - b).abs()).fold(0.0_f64, f64::max);
+    assert!(max_diff_b < 1e-12, "mixed_3d node_average_mixed drift {max_diff_b:.3e}");
+}

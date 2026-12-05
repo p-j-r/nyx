@@ -8,8 +8,8 @@
 //! `solve_conduction` runs them.
 
 use crate::common::{
-    assemble_boundary_load_mixed, cell_values_mixed, check_boundary_labels_mixed, components, mesh_has_curved_edges,
-    minmax, plane_tensors,
+    assemble_boundary_load_mixed, cell_values_at_nodes_mixed, cell_values_mixed, check_boundary_labels_mixed,
+    components, mesh_has_curved_edges, minmax, plane_tensors, sample_mixed_gradients_at_nodes,
 };
 use crate::diag::{solve_spd_checked, solve_spd_mixed_checked, DfsDiag};
 use crate::problem::{BcKind, Problem, Study};
@@ -17,15 +17,14 @@ use femcore::fem::*;
 use femcore::fem_mixed::{
     assemble_mass_mixed, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
-use femcore::fields::{gradients_at_nodes, local_bary, node_average, CellFields};
+use femcore::fields::{gradients_at_nodes, local_bary, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::driver::DirectSolver;
 use femcore::material::{self, M3};
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::Materials;
 use nyx_physics::{
-    cell_fields_of, discretise, discretise_mixed, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar,
-    Solution, SolveResult,
+    cell_fields_of, discretise, discretise_mixed, Discretisation, Field, Mesh, Scalar, Solution, SolveResult,
 };
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -450,20 +449,23 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
     let t0 = Instant::now();
     let order = spec.order;
     let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
-    let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, &mixed).map_err(|e| e.to_string())?;
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(&mixed, space);
+    let stride = mixed.max_lagrange_nloc(space);
     let dim = mixed.dim;
     check_boundary_labels_mixed(&mixed, spec.bcs.iter().flat_map(|b| b.labels.iter().copied()))?;
 
     let base_sigma = cell_sigma_tensors_mixed(&mixed, &spec.materials)?;
     let _ = cell_values_mixed(&spec.materials, &mixed, "sigma", Some(0.0))?;
-    let has_temp_sigma = !spec.sigma_curves.is_empty() && spec.temperature_field.is_some();
+    let tcn_opt = spec
+        .temperature_cell_nodes
+        .as_deref()
+        .filter(|cv| !spec.sigma_curves.is_empty() && cv.len() == mixed.n_cells() * stride);
+    let has_temp_sigma = !spec.sigma_curves.is_empty() && tcn_opt.is_none() && spec.temperature_field.is_some();
     let tf = spec.temperature_field.as_deref().unwrap_or(&[]);
 
-    // Prolongate simplex nodal temperature onto mixed DOFs if present
+    // Prolongate P1 nodal temperature onto mixed DOFs if present
     let t_mixed_opt: Option<Vec<f64>> = has_temp_sigma.then(|| {
-        let coords = dof_map.dof_coordinates(&mixed);
         let nv = mixed.n_points();
         if tf.len() == dof_map.n_dofs {
             tf.to_vec()
@@ -475,7 +477,6 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
                     tm[nv + e] = 0.5 * (tf[a as usize] + tf[b as usize]);
                 }
             }
-            let _ = coords;
             tm
         } else {
             vec![tf.first().copied().unwrap_or(293.15); dof_map.n_dofs]
@@ -501,7 +502,14 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
             for (xi, &wq_ref) in qrule.pts.iter().zip(&qrule.w) {
                 let jac = iso.eval_into(xi, &mut sn, &mut sdn);
                 lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
-                let tk_opt = t_mixed_opt.as_ref().map(|tm| vals.iter().zip(cdofs).map(|(&na, &d)| na * tm[d]).sum());
+                let tk_opt = tcn_opt
+                    .map(|cv| {
+                        let row = &cv[c * stride..(c + 1) * stride];
+                        vals[..nloc].iter().zip(&row[..nloc]).map(|(&na, &tv)| na * tv).sum()
+                    })
+                    .or_else(|| {
+                        t_mixed_opt.as_ref().map(|tm| vals[..nloc].iter().zip(cdofs).map(|(&na, &d)| na * tm[d]).sum())
+                    });
                 let sig = eval_sigma_at_simplex_point(dim, dom, &base_sigma[c], spec, tk_opt);
                 let wq = wq_ref * jac.det.abs();
                 let grads: Vec<[f64; 3]> = dxi.iter().map(|&g_ref| jac.map_grad(g_ref)).collect();
@@ -564,9 +572,7 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
     let log: Vec<String> = note.into_iter().collect();
     let (diagnostics, error_budget) = diag.finish();
 
-    // Project V to simplex and compute conservative Q_joule on mixed + simplex
-    let v_simplex = proj.project_lagrange_blocks(&mixed, &dof_map, &v_mixed, 1, order);
-    let (v_min, v_max) = minmax(&v_simplex);
+    let (v_min, v_max) = minmax(&v_mixed);
 
     let mut b_mixed = vec![0.0; n];
     let mut p_joule = 0.0;
@@ -580,11 +586,21 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
             let iso = IsoparametricCell::from_mesh(&mixed, c);
             let qrule = quad_rule_mixed(ct, (2 * order).max(2));
             let cdofs = dof_map.cell_dofs(c);
+            let nloc_c = cdofs.len();
             let dom = mixed.cell_labels[c];
             for (xi, &wq_ref) in qrule.pts.iter().zip(&qrule.w) {
                 let jac = iso.eval_into(xi, &mut sn, &mut sdn);
                 lagrange_shape_into(ct, space, xi, &mut vals_s, &mut dxi);
-                let tk_opt = t_mixed_opt.as_ref().map(|tm| vals_s.iter().zip(cdofs).map(|(&na, &d)| na * tm[d]).sum());
+                let tk_opt = tcn_opt
+                    .map(|cv| {
+                        let row = &cv[c * stride..(c + 1) * stride];
+                        vals_s[..nloc_c].iter().zip(&row[..nloc_c]).map(|(&na, &tv)| na * tv).sum()
+                    })
+                    .or_else(|| {
+                        t_mixed_opt
+                            .as_ref()
+                            .map(|tm| vals_s[..nloc_c].iter().zip(cdofs).map(|(&na, &d)| na * tm[d]).sum())
+                    });
                 let sig = eval_sigma_at_simplex_point(dim, dom, &base_sigma[c], spec, tk_opt);
                 let grads: Vec<[f64; 3]> = dxi.iter().map(|&g_ref| jac.map_grad(g_ref)).collect();
                 let mut gv = [0.0; 3];
@@ -617,34 +633,19 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
             chk_mixed.algebraic_residual
         ));
     }
-    let q_simplex_raw = proj.project_lagrange_blocks(&mixed, &dof_map, &q_mixed_nodal, 1, order);
-    // Rescale projected simplex Q_joule so simplex integral matches exact mixed P_joule
-    let m1_simp = assemble_mass(&simplex, order, &vec![1.0; simplex.n_cells()]);
-    let int_simp: f64 = m1_simp.matvec(&q_simplex_raw).iter().sum();
-    let q_scale = if int_simp > 1e-30 && p_joule > 0.0 { p_joule / int_simp } else { 1.0 };
-    let q_simplex: Vec<f64> = q_simplex_raw.into_iter().map(|x| x * q_scale).collect();
 
     let scale_neg = vec![-1.0; mixed.n_cells()];
-    let e_cell =
-        crate::common::sample_mixed_gradients_on_simplex(&mixed, &dof_map, &proj, &v_mixed, None, &scale_neg, order);
-    let j_cell = crate::common::sample_mixed_gradients_on_simplex(
-        &mixed,
-        &dof_map,
-        &proj,
-        &v_mixed,
-        Some(&base_sigma),
-        &scale_neg,
-        order,
-    );
-    let e_nodal = node_average(&simplex, &e_cell, dim, order);
-    let j_nodal = node_average(&simplex, &j_cell, dim, order);
+    let e_cell = sample_mixed_gradients_at_nodes(&mixed, &dof_map, &v_mixed, None, &scale_neg);
+    let j_cell = sample_mixed_gradients_at_nodes(&mixed, &dof_map, &v_mixed, Some(&base_sigma), &scale_neg);
+    let e_nodal = node_average_mixed(&mixed, &e_cell, dim, space);
+    let j_nodal = node_average_mixed(&mixed, &j_cell, dim, space);
     let ec = components(&e_nodal, dim);
     let jc = components(&j_nodal, dim);
     let names = femcore::section::component_names(dim);
     let cell_fields = if spec.compute_cell_fields {
-        let q_cell = cell_values_at_nodes(&simplex, &q_simplex, order);
-        let mut cf = CellFields::new(&simplex, order);
-        cf.push_real("V", "V", cell_values_at_nodes(&simplex, &v_simplex, order));
+        let q_cell = cell_values_at_nodes_mixed(&mixed, &dof_map, &q_mixed_nodal);
+        let mut cf = CellFields::new_mixed(&mixed, order);
+        cf.push_real("V", "V", cell_values_at_nodes_mixed(&mixed, &dof_map, &v_mixed));
         cf.push_components("E", names, "V/m", &e_cell);
         cf.push_components("J", names, "A/m^2", &j_cell);
         cf.push_real("Q_joule", "W/m^3", q_cell);
@@ -654,10 +655,10 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
     };
 
     let fields = vec![
-        Field::scalar("V", "V", v_simplex),
+        Field::scalar("V", "V", v_mixed),
         Field::vector("E", "V/m", names, &ec),
         Field::vector("J", "A/m^2", names, &jc),
-        Field::scalar("Q_joule", "W/m^3", q_simplex),
+        Field::scalar("Q_joule", "W/m^3", q_mixed_nodal),
     ];
 
     Ok(SolveResult {
