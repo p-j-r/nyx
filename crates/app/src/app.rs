@@ -1181,8 +1181,14 @@ impl App {
             }
             let name = self.physics_name(id);
             last_secs = result.seconds;
+            let rmesh = self
+                .doc
+                .model
+                .as_ref()
+                .map(|m| m.result_mixed_mesh(&result))
+                .unwrap_or_else(|| mesh.clone());
             let rv = crate::spans::span("result_view", || {
-                ResultView::new(name, Some(id.clone()), result.clone(), &mesh)
+                ResultView::new(name, Some(id.clone()), result.clone(), &rmesh)
             });
             // the polarization is computed beside the frame and arrives through the channel (`feedback.rs`): the cost grows with the cells
             // (8 to 9 ms at 9,500 cells in 3D, 41 ms for the 8,000 cells of the silicon-on-sapphire example) and the frame has 33 ms
@@ -1447,9 +1453,15 @@ impl App {
     pub fn result_csv(&self) -> Option<String> {
         let (i, mesh) = (self.current?, self.doc.mesh.clone()?);
         let rv = &self.results[i];
+        let mesh = self
+            .doc
+            .model
+            .as_ref()
+            .map(|m| m.result_mixed_mesh(&rv.result))
+            .unwrap_or(mesh);
         let sol = rv.solution();
         let order = rv.result.order as usize;
-        let co = mesh.dof_coordinates(order);
+        let co = mesh.dof_coordinates_lagrange(order);
         let d = mesh.dim;
         let mut s = String::new();
         s += &format!("% {} | {} | {}\n", rv.name, sol.label, self.doc.source);
@@ -1461,7 +1473,7 @@ impl App {
             s += &format!(",{} [{}]", f.name, f.unit);
         }
         s += "\n";
-        for n in 0..mesh.n_dofs(order) {
+        for n in 0..mesh.n_dofs_lagrange(order) {
             let mut row: Vec<String> = (0..d).map(|k| format!("{:.12e}", co[n * d + k])).collect();
             for f in &sol.fields {
                 row.push(format!("{:.12e}", f.values()[n]));
@@ -1754,7 +1766,13 @@ impl App {
                             self.solved_projects.insert(phys.clone(), proj_snap.clone());
                         }
                         let name = self.physics_name(phys);
-                        let rv = ResultView::new(name, Some(phys.clone()), r.clone(), &mesh);
+                        let rmesh = self
+                            .doc
+                            .model
+                            .as_ref()
+                            .map(|m| m.result_mixed_mesh(r))
+                            .unwrap_or_else(|| mesh.clone());
+                        let rv = ResultView::new(name, Some(phys.clone()), r.clone(), &rmesh);
                         if active.as_deref() == Some(phys.as_str()) {
                             active_res = Some(r.clone());
                         }
@@ -2223,7 +2241,7 @@ impl App {
                         m.n_points(),
                         m.n_cells(),
                         order,
-                        m.n_dofs(order)
+                        m.n_dofs_lagrange(order)
                     ));
                 } else if let Some(v) = &self.doc.view {
                     ui.weak(format!(

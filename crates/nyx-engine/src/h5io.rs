@@ -377,6 +377,23 @@ pub fn write_results_mode_with_full_provenance(
     write_results_mode_with_physics_meshes(p, md, pr, m, &empty, r, ch, mt)
 }
 #[allow(clippy::too_many_arguments)]
+pub fn write_results_mode_mixed(
+    p: &Path,
+    md: H5Mode,
+    pr: &Project,
+    m: &MixedDiscretisation,
+    own_meshes: &BTreeMap<String, &MixedDiscretisation>,
+    r: &[(String, &SolveResult)],
+    ch: Option<&Checks>,
+    mt: Option<&Mats>,
+) -> Result<bool, String> {
+    if md == H5Mode::Parallel {
+        return Err(NO_PARALLEL.into());
+    }
+    write_results_mixed(p, pr, m, own_meshes, r, FieldStorageLayout::L2ShuffleLzfPacked, true, ch, mt).map(|()| true)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn write_results_mode_with_physics_meshes(
     p: &Path,
     md: H5Mode,
@@ -737,7 +754,9 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
         let sm = md.to_mesh()?.discretise()?;
         (sm, Some(md))
     } else {
-        (pod_to_simplex_mesh(rec.mesh), None)
+        let sm = pod_to_simplex_mesh(rec.mesh);
+        let md = if sm.n_cells() > 0 { Some(MixedDiscretisation::from_simplex_mesh(&sm)?) } else { None };
+        (sm, md)
     };
     let mut meshes = BTreeMap::new();
     let mut mixed_meshes = BTreeMap::new();
@@ -751,7 +770,11 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                     meshes.insert(k.clone(), pmd.to_mesh()?.discretise()?);
                     mixed_meshes.insert(k.clone(), pmd);
                 } else {
-                    meshes.insert(k.clone(), pod_to_simplex_mesh(pm));
+                    let sm = pod_to_simplex_mesh(pm);
+                    if sm.n_cells() > 0 {
+                        mixed_meshes.insert(k.clone(), MixedDiscretisation::from_simplex_mesh(&sm)?);
+                    }
+                    meshes.insert(k.clone(), sm);
                 }
             }
             let solutions = r
@@ -843,10 +866,17 @@ pub fn write_xdmf(
     write_xdmf_confined(h5_path, mesh, results, &[])
 }
 
-/// Like [`write_xdmf`], validating the derived `.xdmf` sidecar against `path_roots` when non-empty and delegating to `nyx-storage`.
-pub(crate) fn write_xdmf_confined(
+/// Writes an XDMF 3.0 companion index for a [`MixedDiscretisation`] results file.
+pub fn write_xdmf_mixed(
     h5_path: &Path,
-    mesh: &SimplexMesh,
+    mesh: &MixedDiscretisation,
+    results: &[(String, &SolveResult)],
+) -> Result<std::path::PathBuf, String> {
+    write_xdmf_mixed_confined(h5_path, mesh, results, &[])
+}
+
+fn prepare_xdmf_paths_and_validate(
+    h5_path: &Path,
     results: &[(String, &SolveResult)],
     path_roots: &[std::path::PathBuf],
 ) -> Result<std::path::PathBuf, String> {
@@ -872,7 +902,17 @@ pub(crate) fn write_xdmf_confined(
             }
         }
     }
-    let checked_h5 = out.with_file_name(&h5name);
+    Ok(out.with_file_name(&h5name))
+}
+
+/// Like [`write_xdmf`], validating the derived `.xdmf` sidecar against `path_roots` when non-empty and delegating to `nyx-storage`.
+pub(crate) fn write_xdmf_confined(
+    h5_path: &Path,
+    mesh: &SimplexMesh,
+    results: &[(String, &SolveResult)],
+    path_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let checked_h5 = prepare_xdmf_paths_and_validate(h5_path, results, path_roots)?;
     let grids: Vec<XdmfPhysicsGrid> = results
         .iter()
         .map(|(code, r)| {
@@ -909,6 +949,62 @@ pub(crate) fn write_xdmf_confined(
         mesh.dim,
         &grids,
         XdmfTarget::NyxOnly,
+    )
+    .map_err(s_err)
+}
+
+/// Like [`write_xdmf_mixed`], validating the derived `.xdmf` sidecar against `path_roots` when non-empty.
+pub(crate) fn write_xdmf_mixed_confined(
+    h5_path: &Path,
+    mesh: &MixedDiscretisation,
+    results: &[(String, &SolveResult)],
+    path_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let checked_h5 = prepare_xdmf_paths_and_validate(h5_path, results, path_roots)?;
+    let pure_simplex = mesh.is_pure_simplex() && mesh.quad_face_nodes.is_empty();
+    let grids: Vec<XdmfPhysicsGrid> = results
+        .iter()
+        .map(|(code, r)| {
+            let ord = r.field_sample_order();
+            let space = if ord <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
+            let solutions = r
+                .solutions
+                .iter()
+                .map(|s| {
+                    let fields = s
+                        .fields
+                        .iter()
+                        .map(|f| XdmfFieldRef { name: f.name.clone(), components: f.components.clone() })
+                        .collect();
+                    XdmfSolutionGrid { value: s.value, fields }
+                })
+                .collect();
+            XdmfPhysicsGrid {
+                code: code.clone(),
+                study: r.study.clone(),
+                dim: mesh.dim,
+                order: ord,
+                n_cells: mesh.n_cells(),
+                n_dofs: mesh.n_dofs_lagrange(ord),
+                cell_nloc: mesh.max_lagrange_nloc(space),
+                solutions,
+            }
+        })
+        .collect();
+    let (target, mixed_topo_len) = if pure_simplex {
+        (XdmfTarget::NyxOnly, None)
+    } else {
+        (XdmfTarget::ParaViewStraight, Some(mesh.cell_types.len() + mesh.cell_conn.len()))
+    };
+    nyx_storage::write_results_xdmf_mixed(
+        &checked_h5,
+        mesh.has_curved(),
+        mesh.n_points(),
+        mesh.n_cells(),
+        mesh.dim,
+        &grids,
+        target,
+        mixed_topo_len,
     )
     .map_err(s_err)
 }

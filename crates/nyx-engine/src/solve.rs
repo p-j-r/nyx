@@ -232,8 +232,10 @@ fn solve_spec_with_inputs_opts(
                 ctx.temperature = Some(sum / count as f64);
             }
         }
+        let tgt_mixed = model.mixed_mesh();
+        let src_mixed = ex.src_model.mixed_mesh();
         let same = std::ptr::eq(Arc::as_ptr(ex.src_model), model as *const MeshedModel)
-            || femcore::transfer::same_simplex_mesh(&ex.src_model.solver_mesh(), &model.solver_mesh());
+            || femcore::transfer::same_mixed_mesh(&src_mixed, &tgt_mixed);
         if same {
             ctx.inputs.insert(ex.role.to_string(), ex.field.values.clone());
         } else {
@@ -241,7 +243,8 @@ fn solve_spec_with_inputs_opts(
                 physics: ex.owner.to_string(),
                 field: ex.field.name.clone(),
                 mesh: ex.src_model.mesh().clone(),
-                discretisation: Some(ex.src_model.solver_mesh()),
+                discretisation: None,
+                mixed_discretisation: Some(src_mixed),
                 domain_names: ex.src_model.domain_name_map(),
                 boundary_names: ex.src_model.boundary_name_map(),
                 order: ex.order.clamp(1, 2),
@@ -250,7 +253,12 @@ fn solve_spec_with_inputs_opts(
                 cell_fields: Vec::new(),
             };
             let target_order = (spec.order as usize).clamp(1, 2);
-            let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
+            let target_space = if target_order <= 1 {
+                femcore::fem_mixed::LagrangeSpace::Order1
+            } else {
+                femcore::fem_mixed::LagrangeSpace::Order2Serendipity
+            };
+            let sampled = tf.sample_dofs_mixed(&tgt_mixed, &model.domain_name_map(), target_space)?;
             if sampled.missing > 0 && sampled.found.iter().all(|&ok| !ok) {
                 return Err(Error::invalid(format!(
                     "the {} imported from '{}' ({}) cannot be transferred to the mesh of '{}': none of its nodes lie in regions '{}' was solved on (check `active_domains` of the two meshes)",
@@ -460,7 +468,7 @@ fn solve_coupled_models_opts(
 
         let (q_name, q_order, mut q_imp) = match exported(registry, &source_spec.physics, &src_res, "heat_source") {
             Some(qf) => (qf.name.clone(), src_res.field_sample_order(), qf.values.clone()),
-            None => ("Q_opt".to_string(), 1usize, vec![0.0; src_model.solver_mesh().n_points()]),
+            None => ("Q_opt".to_string(), 1usize, vec![0.0; src_model.mixed_mesh().n_points()]),
         };
         if (cfg.source_scale - 1.0).abs() > 0.0 {
             for qv in &mut q_imp {
@@ -1044,19 +1052,22 @@ pub(crate) fn build_solve_ctx<'a>(
             }
         }
         // the zero-cost path: the exporter was solved on this very mesh (or the chain does not say otherwise)
+        let tgt_mixed = model.mixed_mesh();
         let other = chain_model(owner).filter(|sm| {
             !std::ptr::eq(Arc::as_ptr(sm), model as *const MeshedModel)
-                && !femcore::transfer::same_simplex_mesh(&sm.solver_mesh(), &model.solver_mesh())
+                && !femcore::transfer::same_mixed_mesh(&sm.result_mixed_mesh(result), &tgt_mixed)
         });
         let Some(sm) = other else {
             ctx.inputs.insert(imp.role.clone(), values);
             continue;
         };
+        let src_mixed = sm.result_mixed_mesh(result);
         let tf = TransferredField {
             physics: owner.clone(),
             field: field.name.clone(),
             mesh: sm.mesh().clone(),
-            discretisation: Some(sm.solver_mesh()),
+            discretisation: None,
+            mixed_discretisation: Some(src_mixed),
             domain_names: sm.domain_name_map(),
             boundary_names: sm.boundary_name_map(),
             order: result.field_sample_order(),
@@ -1065,7 +1076,12 @@ pub(crate) fn build_solve_ctx<'a>(
             cell_fields: result.solutions.last().map(|s| s.cell_fields.clone()).unwrap_or_default(),
         };
         let target_order = (spec.order as usize).clamp(1, 2);
-        let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
+        let target_space = if target_order <= 1 {
+            femcore::fem_mixed::LagrangeSpace::Order1
+        } else {
+            femcore::fem_mixed::LagrangeSpace::Order2Serendipity
+        };
+        let sampled = tf.sample_dofs_mixed(&tgt_mixed, &model.domain_name_map(), target_space)?;
         let allow_partial = imp.role == "heat_source" || p.id() == "ems" || p.id() == "dfs";
         if sampled.missing > 0 && (!allow_partial || sampled.found.iter().all(|&ok| !ok)) {
             return Err(Error::invalid(format!(

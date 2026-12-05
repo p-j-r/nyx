@@ -21,7 +21,7 @@ pub use writer::{
 };
 pub use xdmf::{
     generate_direct_xdmf, generate_results_xdmf, generate_results_xdmf_mixed, viz_link_name, write_direct_xdmf,
-    write_results_xdmf, XdmfFieldRef, XdmfPhysicsGrid, XdmfSolutionGrid, XdmfTarget,
+    write_results_xdmf, write_results_xdmf_mixed, XdmfFieldRef, XdmfPhysicsGrid, XdmfSolutionGrid, XdmfTarget,
 };
 
 /// Dataset storage layout for FEM cell and nodal fields.

@@ -1755,7 +1755,7 @@ impl App {
                     .model
                     .as_deref()
                     .map(|md| md.canonical_blake3().to_string())
-                    .unwrap_or_else(|| nyx_engine::vvuq_report::canonical_mesh_blake3(m));
+                    .unwrap_or_else(|| nyx_engine::vvuq_report::canonical_mixed_mesh_blake3(m));
                 (Some(hash), Some(m.n_cells() as u64))
             })
             .unwrap_or((None, None))

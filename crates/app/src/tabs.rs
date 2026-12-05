@@ -1283,18 +1283,6 @@ impl App {
                         }
                     ));
                     if let Some(model) = self.doc.model.clone() {
-                        let native_cells = model.mesh().n_cells();
-                        let simplex_cells = self
-                            .doc
-                            .mesh
-                            .as_ref()
-                            .map(|mm| mm.n_cells())
-                            .unwrap_or(v.n_cells);
-                        if native_cells != simplex_cells {
-                            ui.weak(format!(
-                            "{native_cells} native exchange cells ({simplex_cells} split simplices for visualization/solving)"
-                        ));
-                        }
                         if let Some(r) = model.report() {
                             if !r.element_counts.is_empty() {
                                 let breakdown: Vec<String> = r

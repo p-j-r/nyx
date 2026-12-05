@@ -184,6 +184,19 @@ impl MeshedModel {
             .clone()
     }
 
+    /// Wraps an already-built [`femcore::mesh::MixedDiscretisation`] as a [`MeshedModel`], tagging swept end caps along `sweep_axis` when `Some`.
+    pub fn from_mixed_swept(
+        mixed: femcore::mesh::MixedDiscretisation,
+        eval: Arc<Evaluated>,
+        labels: LabelMap,
+        sweep_axis: Option<geom::model::Axis>,
+    ) -> Result<MeshedModel, Error> {
+        let exchange = mixed.to_mesh().map_err(Error::Invalid)?;
+        let model = Self::from_exchange_swept(exchange, eval, labels, sweep_axis)?;
+        let _ = model.mixed.set(Arc::new(mixed));
+        Ok(model)
+    }
+
     /// Cached native mixed-cell discretisation (`MixedDiscretisation`) preserving `Quad`, `Prism`, and `Hex` cells.
     pub fn mixed_mesh(&self) -> Arc<femcore::mesh::MixedDiscretisation> {
         self.mixed
@@ -191,11 +204,25 @@ impl MeshedModel {
             .clone()
     }
 
-    /// Canonical BLAKE3 digest (`blake3:...`) of the solver mesh, cached on first demand.
+    /// Returns the [`femcore::mesh::MixedDiscretisation`] matching `result`'s stored field/cell-field sizes:
+    /// native `self.mixed_mesh()` for pure-simplex or native mixed results, falling back to wrapped
+    /// `self.solver_mesh()` only for pre-Stage-3B-2c simplex-projected solver results on mixed meshes.
+    pub fn result_mixed_mesh(&self, result: &nyx_physics::SolveResult) -> Arc<femcore::mesh::MixedDiscretisation> {
+        let mixed = self.mixed_mesh();
+        if mixed.is_pure_simplex() || result_matches_mixed(&mixed, result) {
+            return mixed;
+        }
+        Arc::new(
+            femcore::mesh::MixedDiscretisation::from_simplex_mesh(&self.solver_mesh())
+                .expect("a solver mesh the mesher made wraps as MixedDiscretisation"),
+        )
+    }
+
+    /// Canonical BLAKE3 digest (`blake3:...`) of the discretised mesh, cached on first demand.
     pub fn canonical_blake3(&self) -> &str {
         self.canonical_blake3.get_or_init(|| {
-            let mesh = self.solver_mesh();
-            crate::vvuq_report::canonical_mesh_blake3(&mesh)
+            let mesh = self.mixed_mesh();
+            crate::vvuq_report::canonical_mixed_mesh_blake3(&mesh)
         })
     }
 
@@ -879,4 +906,65 @@ impl MeshedModel {
     pub fn boundary_names(&self) -> Vec<(i32, String)> {
         self.labels.boundaries.iter().map(|b| (b.id, b.name.clone())).collect()
     }
+}
+
+fn result_matches_mixed(mixed: &femcore::mesh::MixedDiscretisation, result: &nyx_physics::SolveResult) -> bool {
+    use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+    for sol in &result.solutions {
+        for cf in &sol.cell_fields {
+            let ord = cf.sample_order.unwrap_or(result.order) as usize;
+            let spaces = if ord <= 1 {
+                &[LagrangeSpace::Order1][..]
+            } else {
+                &[LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor][..]
+            };
+            if cf.re.len() != mixed.n_cells() * cf.nloc
+                || !spaces.iter().any(|&sp| cf.nloc == mixed.max_lagrange_nloc(sp))
+            {
+                return false;
+            }
+        }
+        for f in &sol.fields {
+            let nc = f.components.len().max(1);
+            if !f.values.len().is_multiple_of(nc) {
+                return false;
+            }
+            let nd = f.values.len() / nc;
+            let ord = f.sample_order.unwrap_or(result.order) as usize;
+            let spaces = if ord <= 1 {
+                &[LagrangeSpace::Order1][..]
+            } else {
+                &[LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor][..]
+            };
+            if !spaces.iter().any(|&sp| nd == MixedLagrangeDofMap::new(mixed, sp).n_dofs) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Resolves the snapshot's primary mixed discretisation and any per-physics own discretisations,
+/// staying consistent with pre-3B-2c simplex-projected solver results until all solvers emit native mixed fields.
+pub(crate) fn snapshot_mixed_mesh(
+    model: &Arc<MeshedModel>,
+    results: &[(String, &nyx_physics::SolveResult)],
+    own_models: &std::collections::BTreeMap<String, Arc<MeshedModel>>,
+) -> (
+    Arc<femcore::mesh::MixedDiscretisation>,
+    std::collections::BTreeMap<String, Arc<femcore::mesh::MixedDiscretisation>>,
+) {
+    let mut own_mixed = std::collections::BTreeMap::new();
+    let mut primary = model.mixed_mesh();
+    for (code, res) in results {
+        if let Some(om) = own_models.get(code) {
+            own_mixed.insert(code.clone(), om.result_mixed_mesh(res));
+        } else {
+            let rm = model.result_mixed_mesh(res);
+            if !Arc::ptr_eq(&rm, &primary) {
+                primary = rm;
+            }
+        }
+    }
+    (primary, own_mixed)
 }

@@ -629,6 +629,50 @@ fn invert_iso_cell(
     tol: f64,
     max_iter: usize,
 ) -> Option<[f64; 3]> {
+    if !cell.curved && cell.cell_type == CellType::Tri && dim == 2 {
+        let x0 = cell.nodes[0];
+        let e1 = sub(&cell.nodes[1], &x0);
+        let e2 = sub(&cell.nodes[2], &x0);
+        let r = sub(p, &x0);
+        let det = e1[0] * e2[1] - e1[1] * e2[0];
+        if !(det.is_finite() && det.abs() > 1e-300) {
+            return None;
+        }
+        return Some([
+            (r[0] * e2[1] - r[1] * e2[0]) / det,
+            (e1[0] * r[1] - e1[1] * r[0]) / det,
+            0.0,
+        ]);
+    }
+    if !cell.curved && cell.cell_type == CellType::Tet && dim == 3 {
+        let x0 = cell.nodes[0];
+        let e1 = sub(&cell.nodes[1], &x0);
+        let e2 = sub(&cell.nodes[2], &x0);
+        let e3 = sub(&cell.nodes[3], &x0);
+        let r = sub(p, &x0);
+        let det = dot(&e1, &cross(&e2, &e3));
+        if !(det.is_finite() && det.abs() > 1e-300) {
+            return None;
+        }
+        return Some([
+            dot(&r, &cross(&e2, &e3)) / det,
+            dot(&e1, &cross(&r, &e3)) / det,
+            dot(&e1, &cross(&e2, &r)) / det,
+        ]);
+    }
+    let coord_scale = cell
+        .nodes
+        .iter()
+        .map(|q| q[0].abs().max(q[1].abs()).max(q[2].abs()))
+        .fold(1.0_f64, f64::max);
+    let cell_h = cell
+        .nodes
+        .iter()
+        .skip(1)
+        .map(|q| norm(&sub(q, &cell.nodes[0])))
+        .fold(0.0_f64, f64::max)
+        .max(1e-300);
+    let eff_tol = tol.max((32.0 * f64::EPSILON * (coord_scale / cell_h)).min(1e-10));
     let mut xi = ref_centre(cell.cell_type);
     let (mut n, mut dn) = (Vec::new(), Vec::new());
     for _ in 0..max_iter {
@@ -641,7 +685,7 @@ fn invert_iso_cell(
         if !xi.iter().all(|x| x.is_finite() && x.abs() < 1e3) {
             return None;
         }
-        if d.iter().map(|x| x.abs()).fold(0.0, f64::max) <= tol {
+        if d.iter().map(|x| x.abs()).fold(0.0, f64::max) <= eff_tol {
             return Some(xi);
         }
     }
@@ -1030,6 +1074,18 @@ impl<'a> TransferIndex<'a> {
                     )));
                 }
                 fit("mixed per-cell field", values.len(), nc * nloc)?;
+                // Only check active slots 0..cloc per cell; trailing padding slots may be poisoned.
+                for c in 0..nc {
+                    let cloc = crate::fem_mixed::lagrange_nloc(m.cell_type(c), *space);
+                    let base = c * *nloc;
+                    if let Some(a) = (0..cloc).position(|a| !values[base + a].is_finite()) {
+                        return Err(TransferError::NonFinite(format!(
+                            "source value {}",
+                            base + a
+                        )));
+                    }
+                }
+                return Ok(());
             }
             (SourceField::Nodal { .. } | SourceField::Cell { .. }, SourceMesh::Mixed(_)) => {
                 return Err(TransferError::Unsupported(
@@ -1437,6 +1493,52 @@ impl<'a> TransferIndex<'a> {
             found,
             snapped: active.snapped,
             missing: active.missing,
+        })
+    }
+
+    /// `field` at the dofs of a native [`MixedDiscretisation`]: the mean of per-cell node samples over the cells
+    /// around each dof that found a value.
+    pub fn sample_dofs_mixed(
+        &self,
+        field: &SourceField,
+        target: &MixedDiscretisation,
+        target_names: &BTreeMap<i32, String>,
+        space: LagrangeSpace,
+    ) -> Result<Sampled, TransferError> {
+        let s = self.sample_cell_nodes_mixed(field, target, target_names, space)?;
+        let dm = MixedLagrangeDofMap::new(target, space);
+        let stride = target.max_lagrange_nloc(space);
+        let (ncomp, n) = (s.ncomp, dm.n_dofs);
+        let mut acc = vec![0.0; n * ncomp];
+        let mut cnt = vec![0usize; n];
+        for c in 0..target.n_cells() {
+            for (a, &dof) in dm.cell_dofs(c).iter().enumerate() {
+                let i = c * stride + a;
+                if !s.found[i] {
+                    continue;
+                }
+                cnt[dof] += 1;
+                for k in 0..ncomp {
+                    acc[dof * ncomp + k] += s.values[i * ncomp + k];
+                }
+            }
+        }
+        let mut missing = 0;
+        for dof in 0..n {
+            if cnt[dof] > 0 {
+                for k in 0..ncomp {
+                    acc[dof * ncomp + k] /= cnt[dof] as f64;
+                }
+            } else {
+                missing += 1;
+            }
+        }
+        Ok(Sampled {
+            ncomp,
+            values: acc,
+            found: cnt.iter().map(|&k| k > 0).collect(),
+            snapped: s.snapped,
+            missing,
         })
     }
 
@@ -3394,5 +3496,80 @@ mod tests {
             .unwrap();
         assert_eq!(bhit_t.missing, 0);
         assert!(bhit_t.values[0].is_finite());
+
+        // sample_dofs_mixed matches exact polynomial nodal DOFs on 3D Hex + Prism + Tet
+        let mut names_3d_all = BTreeMap::new();
+        names_3d_all.insert(1, "Si".into());
+        names_3d_all.insert(2, "Ox".into());
+        names_3d_all.insert(3, "Air".into());
+        let dm3_all = MixedLagrangeDofMap::new(&md3, LagrangeSpace::Order2Serendipity);
+        let u3_all: Vec<f64> = (0..dm3_all.n_dofs)
+            .map(|d| f3(co3[d * 3], co3[d * 3 + 1], co3[d * 3 + 2]))
+            .collect();
+        let sf3_nodal = SourceField::MixedNodal {
+            dofs: &dm3_all,
+            space: LagrangeSpace::Order2Serendipity,
+            values: &u3_all,
+            ncomp: 1,
+        };
+        let idx3_all = TransferIndex::new(
+            SourceMesh::Mixed(&md3),
+            &names_3d_all,
+            TransferOptions::default(),
+        )
+        .unwrap();
+        let sd3 = idx3_all
+            .sample_dofs_mixed(
+                &sf3_nodal,
+                &md3,
+                &names_3d_all,
+                LagrangeSpace::Order2Serendipity,
+            )
+            .unwrap();
+        assert_eq!(sd3.missing, 0);
+        assert_eq!(sd3.values.len(), dm3_all.n_dofs);
+        for (got, want) in sd3.values.iter().zip(&u3_all) {
+            assert!((got - want).abs() < 1e-11, "got {got}, want {want}");
+        }
+
+        // Pure-simplex parity against sample_dofs
+        let sm_p = crate::testkit::rect(1.0, 0.5, 4, 3);
+        let md_p = MixedDiscretisation::from_simplex_mesh(&sm_p).unwrap();
+        let co_p = sm_p.dof_coordinates(2);
+        let u_p: Vec<f64> = co_p.chunks_exact(2).map(|p| f2(p[0], p[1])).collect();
+        let mut pnames = BTreeMap::new();
+        pnames.insert(1, "Si".into());
+        let idx_sp = TransferIndex::new(
+            SourceMesh::Simplex(&sm_p),
+            &pnames,
+            TransferOptions::default(),
+        )
+        .unwrap();
+        let sf_sp = SourceField::Nodal {
+            values: &u_p,
+            ncomp: 1,
+            order: 2,
+        };
+        let ref_dofs = idx_sp.sample_dofs(&sf_sp, &sm_p, &pnames, 2).unwrap();
+        let idx_mp = TransferIndex::new(
+            SourceMesh::Mixed(&md_p),
+            &pnames,
+            TransferOptions::default(),
+        )
+        .unwrap();
+        let dm_mp = MixedLagrangeDofMap::new(&md_p, LagrangeSpace::Order2Serendipity);
+        let sf_mp = SourceField::MixedNodal {
+            dofs: &dm_mp,
+            space: LagrangeSpace::Order2Serendipity,
+            values: &u_p,
+            ncomp: 1,
+        };
+        let mix_dofs = idx_mp
+            .sample_dofs_mixed(&sf_mp, &md_p, &pnames, LagrangeSpace::Order2Serendipity)
+            .unwrap();
+        assert_eq!(mix_dofs.values.len(), ref_dofs.values.len());
+        for (g, w) in mix_dofs.values.iter().zip(&ref_dofs.values) {
+            assert!((g - w).abs() < 1e-14);
+        }
     }
 }

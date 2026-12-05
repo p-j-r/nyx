@@ -250,7 +250,7 @@ impl StoreLink {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<&femcore::mesh::SimplexMesh>,
+        mesh: Option<&femcore::mesh::MixedDiscretisation>,
     ) -> Result<RunRecord, Error> {
         self.record_with_options(project, outcome, seconds, log, mesh, true, &[])
     }
@@ -263,7 +263,7 @@ impl StoreLink {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<&femcore::mesh::SimplexMesh>,
+        mesh: Option<&femcore::mesh::MixedDiscretisation>,
         fields_saved: bool,
         post_analyses: &[serde_json::Value],
     ) -> Result<RunRecord, Error> {
@@ -277,7 +277,7 @@ impl StoreLink {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<&femcore::mesh::SimplexMesh>,
+        mesh: Option<&femcore::mesh::MixedDiscretisation>,
         fields_saved: bool,
         post_analyses: &[serde_json::Value],
         staged_h5: Option<&Path>,
@@ -294,7 +294,7 @@ impl StoreLink {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<&femcore::mesh::SimplexMesh>,
+        mesh: Option<&femcore::mesh::MixedDiscretisation>,
         reuse: Option<&serde_json::Value>,
     ) -> Result<RunRecord, Error> {
         self.record_frozen(project, outcome, seconds, log, mesh, reuse, true, &[], None)
@@ -308,7 +308,7 @@ impl StoreLink {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<&femcore::mesh::SimplexMesh>,
+        mesh: Option<&femcore::mesh::MixedDiscretisation>,
         reuse: Option<&serde_json::Value>,
         fields_saved: bool,
         post_analyses: &[serde_json::Value],
@@ -323,7 +323,7 @@ impl StoreLink {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<&femcore::mesh::SimplexMesh>,
+        mesh: Option<&femcore::mesh::MixedDiscretisation>,
         reuse: Option<&serde_json::Value>,
         fields_saved: bool,
         post_analyses: &[serde_json::Value],
@@ -339,7 +339,7 @@ impl StoreLink {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<&femcore::mesh::SimplexMesh>,
+        mesh: Option<&femcore::mesh::MixedDiscretisation>,
         reuse: Option<&serde_json::Value>,
         fields_saved: bool,
         post_analyses: &[serde_json::Value],
@@ -363,7 +363,7 @@ impl StoreLink {
             material_hashes: (!material_hashes.is_empty()).then_some(material_hashes),
             physics: active_physics.map(str::to_string),
             study: active_physics.and_then(|code| project.spec(code)).map(|s| s.study.kind.clone()),
-            mesh_hash: mesh.map(crate::vvuq_report::canonical_mesh_blake3),
+            mesh_hash: mesh.map(crate::vvuq_report::canonical_mixed_mesh_blake3),
             mesh_cells: mesh.map(|m| m.n_cells() as u64),
             ..Default::default()
         };
@@ -425,10 +425,12 @@ impl StoreLink {
                         std::fs::hard_link(src, &path).or_else(|_| std::fs::rename(src, &path)).is_ok()
                     });
                     if !placed {
-                        crate::h5io::write_results_with_full_provenance(
+                        let own = BTreeMap::new();
+                        crate::h5io::write_results_mixed(
                             &path,
                             project,
                             mesh,
+                            &own,
                             &refs,
                             crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
                             fields_saved,
@@ -438,7 +440,7 @@ impl StoreLink {
                         .map_err(Error::invalid)?;
                     }
                     if fields_saved {
-                        let x = crate::h5io::write_xdmf(&path, mesh, &refs).map_err(Error::invalid)?;
+                        let x = crate::h5io::write_xdmf_mixed(&path, mesh, &refs).map_err(Error::invalid)?;
                         extra.push(Artifact {
                             kind: "result".into(),
                             path: format!("runs/{id}/results.xdmf"),
@@ -606,7 +608,7 @@ mod tests {
         p.mesh.h = 0.25;
         let (mut link, _) = (super::StoreLink::create(&ws, &p, "ai").unwrap(), ());
         link.script = Some(("demo.nys".into(), "nyx.project_info()".into()));
-        let mesh = femcore::mesh::SimplexMesh::new(
+        let sm = femcore::mesh::SimplexMesh::new(
             2,
             vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             vec![0, 1, 2],
@@ -614,6 +616,7 @@ mod tests {
             vec![0, 1, 1, 2, 2, 0],
             vec![1, 1, 1],
         );
+        let mesh = femcore::mesh::MixedDiscretisation::from_simplex_mesh(&sm).unwrap();
         let res = nyx_physics::SolveResult {
             physics: "dfs".into(),
             study: "electrostatic".into(),
@@ -641,7 +644,7 @@ mod tests {
         assert!(r_full.artifacts.iter().any(|a| a.kind == "script" && a.path.ends_with(".nys")));
         assert_eq!(r_full.physics.as_deref(), Some("dfs"));
         assert_eq!(r_full.study.as_deref(), Some("electrostatic"));
-        assert_eq!(r_full.mesh_hash.as_deref(), Some(crate::vvuq_report::canonical_mesh_blake3(&mesh).as_str()));
+        assert_eq!(r_full.mesh_hash.as_deref(), Some(crate::vvuq_report::canonical_mixed_mesh_blake3(&mesh).as_str()));
         assert_eq!(r_full.mesh_cells, Some(mesh.n_cells() as u64));
         if cfg!(feature = "hdf5") {
             assert!(r_full.artifacts.iter().any(|a| a.path.ends_with("/results.xdmf")));

@@ -326,6 +326,7 @@ fn cross_mesh_si_waveguide_optomechanics_vs_fd_oracle_and_unified_mesh() {
                     field: "S".into(),
                     mesh: sms_model.mesh().clone(),
                     discretisation: Some(sms_model.solver_mesh()),
+                    mixed_discretisation: Some(sms_model.mixed_mesh()),
                     domain_names: sms_model.domain_name_map(),
                     boundary_names: sms_model.boundary_name_map(),
                     order: 2,

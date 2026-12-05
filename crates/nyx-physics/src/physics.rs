@@ -45,8 +45,10 @@ pub struct TransferredField {
     pub field: String,
     /// the mesh the field was solved on
     pub mesh: Arc<Mesh>,
-    /// the simplex discretisation of `mesh` the values number (the engine shares the cached one; `None` makes one on demand)
+    /// the simplex discretisation of `mesh` the values number (until Stage 3C removal)
     pub discretisation: Option<Arc<crate::Discretisation>>,
+    /// native mixed discretisation of `mesh` (`None` builds/resolves on demand)
+    pub mixed_discretisation: Option<Arc<crate::MixedDiscretisation>>,
     /// canonical domain and boundary names of `mesh` (the `geom` names of `LabelMap`), by label
     pub domain_names: BTreeMap<i32, String>,
     pub boundary_names: BTreeMap<i32, String>,
@@ -71,6 +73,65 @@ impl TransferredField {
             Some(d) => Ok(d.clone()),
             None => Ok(Arc::new(crate::discretise(&self.mesh)?)),
         }
+    }
+
+    fn infer_mixed_source_space(
+        &self,
+        src: &crate::MixedDiscretisation,
+    ) -> (femcore::fem_mixed::LagrangeSpace, femcore::fem_mixed::MixedLagrangeDofMap) {
+        use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+        if self.order <= 1 {
+            let dm = MixedLagrangeDofMap::new(src, LagrangeSpace::Order1);
+            return (LagrangeSpace::Order1, dm);
+        }
+        let ncomp = self.components.max(1);
+        let dm_ser = MixedLagrangeDofMap::new(src, LagrangeSpace::Order2Serendipity);
+        if self.values.len() == dm_ser.n_dofs * ncomp {
+            return (LagrangeSpace::Order2Serendipity, dm_ser);
+        }
+        let dm_ten = MixedLagrangeDofMap::new(src, LagrangeSpace::Order2Tensor);
+        if self.values.len() == dm_ten.n_dofs * ncomp {
+            return (LagrangeSpace::Order2Tensor, dm_ten);
+        }
+        (LagrangeSpace::Order2Serendipity, dm_ser)
+    }
+
+    fn matches_mixed(&self, m: &crate::MixedDiscretisation) -> bool {
+        use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+        let ncomp = self.components.max(1);
+        if !self.values.is_empty() {
+            let spaces = if self.order <= 1 {
+                &[LagrangeSpace::Order1][..]
+            } else {
+                &[LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor][..]
+            };
+            if spaces.iter().any(|&sp| self.values.len() == MixedLagrangeDofMap::new(m, sp).n_dofs * ncomp) {
+                return true;
+            }
+        }
+        if let Some(cf) = self.cell_fields.first() {
+            let spaces = if self.order <= 1 {
+                &[LagrangeSpace::Order1][..]
+            } else {
+                &[LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor][..]
+            };
+            return cf.re.len() == m.n_cells() * cf.nloc && spaces.iter().any(|&sp| cf.nloc == m.max_lagrange_nloc(sp));
+        }
+        true
+    }
+
+    /// Returns the source [`crate::MixedDiscretisation`], reusing `self.mixed_discretisation` when provided or
+    /// resolving cleanly across native mixed and pre-3B-2c simplex-projected results.
+    pub fn source_mixed(&self) -> Result<Arc<crate::MixedDiscretisation>, Error> {
+        if let Some(m) = &self.mixed_discretisation {
+            return Ok(m.clone());
+        }
+        let m = crate::discretise_mixed(&self.mesh)?;
+        if m.is_pure_simplex() || self.matches_mixed(&m) {
+            return Ok(Arc::new(m));
+        }
+        let simp = self.source()?;
+        crate::MixedDiscretisation::from_simplex_mesh(&simp).map(Arc::new).map_err(Error::invalid)
     }
 
     /// The field at the local nodes of every cell of `target` (`nloc(order)` per cell, `components` interleaved), each node read only in
@@ -102,6 +163,71 @@ impl TransferredField {
             .map_err(|e| Error::invalid(e.to_string()))?;
         let field = SourceField::Nodal { values: &self.values, ncomp: self.components.max(1), order: self.order };
         index.sample_dofs(&field, target, target_domains, order).map_err(|e| Error::invalid(e.to_string()))
+    }
+
+    /// The field at the padded local Lagrange nodes of every cell of native [`crate::MixedDiscretisation`] `target`,
+    /// filtered by canonical domain.
+    pub fn sample_cell_nodes_mixed(
+        &self,
+        target: &crate::MixedDiscretisation,
+        target_domains: &BTreeMap<i32, String>,
+        space: femcore::fem_mixed::LagrangeSpace,
+    ) -> Result<femcore::transfer::Sampled, Error> {
+        use femcore::transfer::{SourceField, SourceMesh, TransferIndex, TransferOptions};
+        let src = self.source_mixed()?;
+        let (src_space, src_dm) = self.infer_mixed_source_space(&src);
+        let index = TransferIndex::new(SourceMesh::Mixed(&src), &self.domain_names, TransferOptions::default())
+            .map_err(|e| Error::invalid(e.to_string()))?;
+        let field = SourceField::MixedNodal {
+            dofs: &src_dm,
+            space: src_space,
+            values: &self.values,
+            ncomp: self.components.max(1),
+        };
+        index.sample_cell_nodes_mixed(&field, target, target_domains, space).map_err(|e| Error::invalid(e.to_string()))
+    }
+
+    /// The field at the Lagrange DOFs of native [`crate::MixedDiscretisation`] `target`, filtered by canonical domain.
+    pub fn sample_dofs_mixed(
+        &self,
+        target: &crate::MixedDiscretisation,
+        target_domains: &BTreeMap<i32, String>,
+        space: femcore::fem_mixed::LagrangeSpace,
+    ) -> Result<femcore::transfer::Sampled, Error> {
+        use femcore::transfer::{SourceField, SourceMesh, TransferIndex, TransferOptions};
+        let src = self.source_mixed()?;
+        let (src_space, src_dm) = self.infer_mixed_source_space(&src);
+        let index = TransferIndex::new(SourceMesh::Mixed(&src), &self.domain_names, TransferOptions::default())
+            .map_err(|e| Error::invalid(e.to_string()))?;
+        let field = SourceField::MixedNodal {
+            dofs: &src_dm,
+            space: src_space,
+            values: &self.values,
+            ncomp: self.components.max(1),
+        };
+        index.sample_dofs_mixed(&field, target, target_domains, space).map_err(|e| Error::invalid(e.to_string()))
+    }
+
+    /// The field at degree-`degree` mixed quadrature points of every cell of native [`crate::MixedDiscretisation`] `target`,
+    /// filtered by canonical domain.
+    pub fn sample_quadrature_mixed(
+        &self,
+        target: &crate::MixedDiscretisation,
+        target_domains: &BTreeMap<i32, String>,
+        degree: usize,
+    ) -> Result<femcore::transfer::MixedQuadratureSampled, Error> {
+        use femcore::transfer::{SourceField, SourceMesh, TransferIndex, TransferOptions};
+        let src = self.source_mixed()?;
+        let (src_space, src_dm) = self.infer_mixed_source_space(&src);
+        let index = TransferIndex::new(SourceMesh::Mixed(&src), &self.domain_names, TransferOptions::default())
+            .map_err(|e| Error::invalid(e.to_string()))?;
+        let field = SourceField::MixedNodal {
+            dofs: &src_dm,
+            space: src_space,
+            values: &self.values,
+            ncomp: self.components.max(1),
+        };
+        index.sample_quadrature_mixed(&field, target, target_domains, degree).map_err(|e| Error::invalid(e.to_string()))
     }
 }
 
@@ -228,5 +354,162 @@ pub trait Physics: Send + Sync {
         _req: &SensitivityRequest,
     ) -> Result<SensitivityReport, Error> {
         Err(Error::Unsupported(format!("physics '{}' does not implement adjoint sensitivities", self.id())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::fem_mixed::{cell_measure_mixed, quad_rule_mixed, LagrangeSpace};
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::mesh::MixedDiscretisation;
+
+    fn mixed_3d_block_cm() -> CellMesh<3> {
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],  // 0
+            [1.0, 0.0, 0.0],  // 1
+            [1.0, 1.0, 0.0],  // 2
+            [0.0, 1.0, 0.0],  // 3
+            [0.0, 0.0, 1.0],  // 4
+            [1.0, 0.0, 1.0],  // 5
+            [1.0, 1.0, 1.0],  // 6
+            [0.0, 1.0, 1.0],  // 7
+            [2.0, 0.0, 0.0],  // 8
+            [2.0, 0.0, 1.0],  // 9
+            [-1.0, 0.0, 0.0], // 10
+            [-1.0, 1.0, 0.0], // 11
+        ];
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm.push_cell(CellType::Tet, &[0, 11, 10, 4], 1);
+        cm.push_facet(&[0, 3, 2, 1], 10);
+        cm.push_facet(&[4, 5, 6, 7], 11);
+        cm
+    }
+
+    #[test]
+    fn transferred_field_mixed_sampling_and_legacy_fallback() {
+        let f_lin = |x: f64, y: f64, z: f64| 2.0 * x - 3.0 * y + 4.0 * z + 1.5;
+
+        let src_cm = mixed_3d_block_cm();
+        let src_md = MixedDiscretisation::from_cell_mesh(&src_cm).unwrap();
+        let src_coords = src_md.dof_coordinates_lagrange(1);
+        let values: Vec<f64> = (0..src_md.n_dofs_lagrange(1))
+            .map(|i| f_lin(src_coords[3 * i], src_coords[3 * i + 1], src_coords[3 * i + 2]))
+            .collect();
+        let mut src_domains = BTreeMap::new();
+        src_domains.insert(1, "si".into());
+        src_domains.insert(2, "ox".into());
+
+        let tf = TransferredField {
+            physics: "dfs".into(),
+            field: "T".into(),
+            mesh: Arc::new(Mesh::D3(src_cm)),
+            discretisation: None,
+            mixed_discretisation: Some(Arc::new(src_md.clone())),
+            domain_names: src_domains,
+            boundary_names: BTreeMap::new(),
+            order: 1,
+            components: 1,
+            values,
+            cell_fields: vec![],
+        };
+
+        // Target mesh with finer subdivided Hex + Prism + Tet on matching domain names (shifted labels)
+        let tgt_cm = mixed_3d_block_cm();
+        let tgt_md = MixedDiscretisation::from_cell_mesh(&tgt_cm).unwrap();
+        let mut tgt_domains = BTreeMap::new();
+        tgt_domains.insert(1, "si".into());
+        tgt_domains.insert(2, "ox".into());
+
+        let dof_samp = tf.sample_dofs_mixed(&tgt_md, &tgt_domains, LagrangeSpace::Order1).unwrap();
+        assert_eq!(dof_samp.missing, 0);
+        assert!(dof_samp.found.iter().all(|&b| b));
+        let tgt_coords = tgt_md.dof_coordinates_lagrange(1);
+        for i in 0..tgt_md.n_dofs_lagrange(1) {
+            let want = f_lin(tgt_coords[3 * i], tgt_coords[3 * i + 1], tgt_coords[3 * i + 2]);
+            assert!((dof_samp.values[i] - want).abs() < 1e-11, "dof {i}: {} vs {want}", dof_samp.values[i]);
+        }
+
+        let cn_samp = tf.sample_cell_nodes_mixed(&tgt_md, &tgt_domains, LagrangeSpace::Order1).unwrap();
+        assert_eq!(cn_samp.missing, 0);
+        let nloc = tgt_md.max_lagrange_nloc(LagrangeSpace::Order1);
+        for c in 0..tgt_md.n_cells() {
+            let cell = tgt_md.cell(c);
+            for (a, &v) in cell.iter().enumerate() {
+                let slot = c * nloc + a;
+                assert!(cn_samp.found[slot]);
+                let p = &tgt_cm.points[v as usize];
+                let want = f_lin(p[0], p[1], p[2]);
+                assert!((cn_samp.values[slot] - want).abs() < 1e-11);
+            }
+        }
+
+        // Quadrature integral of f_lin over region 1 (Hex volume 1 + Tet volume 1/6)
+        // Hex [0,1]^3: integral(2x - 3y + 4z + 1.5) = 1 - 1.5 + 2 + 1.5 = 3.0
+        // Tet [0:(0,0,0), 11:(-1,1,0), 10:(-1,0,0), 4:(0,0,1)], vol=1/6, centroid=(-0.5, 0.25, 0.25):
+        //   f(centroid) = -1 - 0.75 + 1 + 1.5 = 0.75, integral = 0.75 / 6 = 0.125
+        let q_samp = tf.sample_quadrature_mixed(&tgt_md, &tgt_domains, 4).unwrap();
+        assert_eq!(q_samp.sampled.missing, 0);
+        assert!(q_samp.sampled.found.iter().all(|&b| b));
+        let mut int_dom1 = 0.0_f64;
+        for c in 0..tgt_md.n_cells() {
+            if tgt_md.cell_labels[c] != 1 {
+                continue;
+            }
+            let rule = quad_rule_mixed(tgt_md.cell_type(c), 4);
+            let vol = cell_measure_mixed(&tgt_md, c);
+            let ref_vol: f64 = rule.w.iter().sum();
+            let scale = vol / ref_vol;
+            let start = q_samp.cell_offsets[c];
+            for (q, &wq) in rule.w.iter().enumerate() {
+                int_dom1 += scale * wq * q_samp.sampled.values[start + q];
+            }
+        }
+        assert!((int_dom1 - 3.125).abs() < 1e-11, "int_dom1 = {int_dom1}");
+
+        // Pre-3B-2c fallback: pure simplex Mesh with only discretisation populated
+        let simp_mesh = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 1.0, 2).unwrap().mesh;
+        let mut simp_cm = CellMesh::<3>::new();
+        simp_cm.points = (0..simp_mesh.n_points())
+            .map(|i| {
+                let p = simp_mesh.point(i);
+                [p[0], p[1], p[2]]
+            })
+            .collect();
+        for c in 0..simp_mesh.n_cells() {
+            let v = simp_mesh.cell(c);
+            simp_cm.push_cell(CellType::Tet, v, simp_mesh.cell_labels[c]);
+        }
+        for f in 0..simp_mesh.n_facets() {
+            let fv = simp_mesh.facet(f);
+            simp_cm.push_facet(fv, simp_mesh.facet_labels[f]);
+        }
+        let sc = simp_mesh.dof_coordinates(1);
+        let svals: Vec<f64> =
+            (0..simp_mesh.n_dofs(1)).map(|i| f_lin(sc[3 * i], sc[3 * i + 1], sc[3 * i + 2])).collect();
+        let s_doms: BTreeMap<i32, String> = simp_mesh.domain_labels().into_iter().map(|l| (l, "blk".into())).collect();
+        let tf_legacy = TransferredField {
+            physics: "dfs".into(),
+            field: "T".into(),
+            mesh: Arc::new(Mesh::D3(simp_cm.clone())),
+            discretisation: Some(Arc::new(simp_mesh)),
+            mixed_discretisation: None,
+            domain_names: s_doms.clone(),
+            boundary_names: BTreeMap::new(),
+            order: 1,
+            components: 1,
+            values: svals,
+            cell_fields: vec![],
+        };
+        let simp_md = MixedDiscretisation::from_cell_mesh(&simp_cm).unwrap();
+        let back = tf_legacy.sample_dofs_mixed(&simp_md, &s_doms, LagrangeSpace::Order1).unwrap();
+        assert_eq!(back.missing, 0);
+        let sdc = simp_md.dof_coordinates_lagrange(1);
+        for i in 0..simp_md.n_dofs_lagrange(1) {
+            let want = f_lin(sdc[3 * i], sdc[3 * i + 1], sdc[3 * i + 2]);
+            assert!((back.values[i] - want).abs() < 1e-11);
+        }
     }
 }

@@ -11,7 +11,7 @@
 use crate::engine::Engine;
 use crate::project::Project;
 use crate::validated::{Check, Validated, ValidationTier};
-use femcore::mesh::SimplexMesh;
+use femcore::mesh::{FacetType, MixedDiscretisation, SimplexMesh};
 use nyx_physics::{
     audit_active_materials, canonical_json, Ctx, DiagnosticSeverity, DiagnosticWarning, Error, LabelResolver,
     MaterialAssign, NumericalErrorBudget, SolverDiagnostics,
@@ -122,6 +122,127 @@ pub fn canonical_mesh_blake3(mesh: &SimplexMesh) -> String {
     h.finalize_prefixed()
 }
 
+/// Streams a canonical [`MixedDiscretisation`] directly into BLAKE3 without splitting structured cells:
+/// pure-simplex meshes hash identically to [`canonical_mesh_blake3`], while mixed meshes hash their
+/// full cell/facet type and CSR topology plus curved quad-face nodes.
+pub fn canonical_mixed_mesh_blake3(mesh: &MixedDiscretisation) -> String {
+    let mut h = nyx_store::util::Blake3Hasher::new();
+    if mesh.is_pure_simplex() && mesh.quad_face_nodes.is_empty() {
+        h.update(b"nyx-simplex-mesh-v1\0");
+        h.update(&(mesh.dim as u64).to_le_bytes());
+
+        h.update(&(mesh.points.len() as u64).to_le_bytes());
+        for &x in &mesh.points {
+            h.update(&x.to_le_bytes());
+        }
+
+        h.update(&(mesh.cell_conn.len() as u64).to_le_bytes());
+        for &c in &mesh.cell_conn {
+            h.update(&c.to_le_bytes());
+        }
+
+        h.update(&(mesh.cell_labels.len() as u64).to_le_bytes());
+        for &l in &mesh.cell_labels {
+            h.update(&l.to_le_bytes());
+        }
+
+        h.update(&(mesh.facet_conn.len() as u64).to_le_bytes());
+        for &f in &mesh.facet_conn {
+            h.update(&f.to_le_bytes());
+        }
+
+        h.update(&(mesh.facet_labels.len() as u64).to_le_bytes());
+        for &l in &mesh.facet_labels {
+            h.update(&l.to_le_bytes());
+        }
+    } else {
+        h.update(b"nyx-mixed-mesh-v1\0");
+        h.update(&(mesh.dim as u64).to_le_bytes());
+
+        h.update(&(mesh.points.len() as u64).to_le_bytes());
+        for &x in &mesh.points {
+            h.update(&x.to_le_bytes());
+        }
+
+        h.update(&(mesh.cell_types.len() as u64).to_le_bytes());
+        for ct in &mesh.cell_types {
+            h.update(&[ct.code()]);
+        }
+
+        h.update(&(mesh.cell_offsets.len() as u64).to_le_bytes());
+        for &o in &mesh.cell_offsets {
+            h.update(&(o as u64).to_le_bytes());
+        }
+
+        h.update(&(mesh.cell_conn.len() as u64).to_le_bytes());
+        for &c in &mesh.cell_conn {
+            h.update(&c.to_le_bytes());
+        }
+
+        h.update(&(mesh.cell_labels.len() as u64).to_le_bytes());
+        for &l in &mesh.cell_labels {
+            h.update(&l.to_le_bytes());
+        }
+
+        h.update(&(mesh.facet_types.len() as u64).to_le_bytes());
+        for ft in &mesh.facet_types {
+            let code: u8 = match ft {
+                FacetType::Edge2 => 0,
+                FacetType::Tri3 => 1,
+                FacetType::Quad4 => 2,
+            };
+            h.update(&[code]);
+        }
+
+        h.update(&(mesh.facet_offsets.len() as u64).to_le_bytes());
+        for &o in &mesh.facet_offsets {
+            h.update(&(o as u64).to_le_bytes());
+        }
+
+        h.update(&(mesh.facet_conn.len() as u64).to_le_bytes());
+        for &f in &mesh.facet_conn {
+            h.update(&f.to_le_bytes());
+        }
+
+        h.update(&(mesh.facet_labels.len() as u64).to_le_bytes());
+        for &l in &mesh.facet_labels {
+            h.update(&l.to_le_bytes());
+        }
+    }
+
+    let curved = mesh.edge_node_list();
+    h.update(&(curved.len() as u64).to_le_bytes());
+    for ([a, b], pos) in curved {
+        h.update(&a.to_le_bytes());
+        h.update(&b.to_le_bytes());
+        for c in pos {
+            h.update(&c.to_le_bytes());
+        }
+    }
+
+    let qp = mesh.qp_edge_list();
+    h.update(&(qp.len() as u64).to_le_bytes());
+    for [a, b] in qp {
+        h.update(&a.to_le_bytes());
+        h.update(&b.to_le_bytes());
+    }
+
+    if !(mesh.is_pure_simplex() && mesh.quad_face_nodes.is_empty()) {
+        let qfaces = mesh.quad_face_node_list();
+        h.update(&(qfaces.len() as u64).to_le_bytes());
+        for (q, pos) in qfaces {
+            for v in q {
+                h.update(&v.to_le_bytes());
+            }
+            for c in pos {
+                h.update(&c.to_le_bytes());
+            }
+        }
+    }
+
+    h.finalize_prefixed()
+}
+
 /// Build and runtime provenance captured via `build.rs` env vars (with clean fallbacks).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildMetadata {
@@ -187,6 +308,22 @@ impl MeshCheckSummary {
         Self {
             ok: check.is_ok(),
             error: check.err().map(|e| e.to_string()),
+            dim: mesh.dim,
+            n_points: mesh.n_points(),
+            n_cells: mesh.n_cells(),
+            n_facets: mesh.n_facets(),
+            n_edges: mesh.n_edges(),
+            n_curved_edges: mesh.edge_node_list().len(),
+            n_qp_edges: mesh.qp_edge_list().len(),
+        }
+    }
+
+    /// Evaluates [`MixedDiscretisation::check()`] and summarizes native mixed mesh counts and integrity status.
+    pub fn from_mixed(mesh: &MixedDiscretisation) -> Self {
+        let check = mesh.check();
+        Self {
+            ok: check.is_ok(),
+            error: check.err(),
             dim: mesh.dim,
             n_points: mesh.n_points(),
             n_cells: mesh.n_cells(),
@@ -886,8 +1023,8 @@ impl Engine {
     pub fn vvuq_report(&self, results_h5: Option<&Path>) -> Result<VvuqReportV1, Error> {
         let project_blake3 = canonical_project_blake3(&self.project);
         let (mesh_blake3, mesh_check) = if let Some(model) = self.model() {
-            let mesh = model.solver_mesh();
-            (Some(model.canonical_blake3().to_string()), Some(MeshCheckSummary::from_mesh(&mesh)))
+            let mesh = model.mixed_mesh();
+            (Some(model.canonical_blake3().to_string()), Some(MeshCheckSummary::from_mixed(&mesh)))
         } else {
             (None, None)
         };
@@ -1027,5 +1164,55 @@ impl Engine {
             reply["results_h5_path"] = json!(hp.to_string_lossy());
         }
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::mesh::cells::{CellMesh, CellType};
+
+    #[test]
+    fn canonical_mixed_mesh_blake3_matches_simplex_and_handles_hex_prism_tet() {
+        let simp = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.8, 2).unwrap().mesh;
+        let simp_md = MixedDiscretisation::from_simplex_mesh(&simp).unwrap();
+        assert_eq!(
+            canonical_mixed_mesh_blake3(&simp_md),
+            canonical_mesh_blake3(&simp),
+            "pure-simplex MixedDiscretisation must match SimplexMesh canonical hash bit-for-bit"
+        );
+        let sum_simp = MeshCheckSummary::from_mixed(&simp_md);
+        assert!(sum_simp.ok);
+        assert_eq!(sum_simp.n_cells, simp.n_cells());
+        assert_eq!(sum_simp.dim, 3);
+
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [1.3, 0.3, 2.0],
+        ];
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm.push_cell(CellType::Tet, &[5, 9, 6, 10], 1);
+        cm.push_facet(&[0, 3, 2, 1], 10);
+        cm.push_facet(&[5, 9, 10], 11);
+
+        let mix_md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let h_mix = canonical_mixed_mesh_blake3(&mix_md);
+        assert!(h_mix.starts_with("b3:"));
+        assert_ne!(h_mix, canonical_mixed_mesh_blake3(&simp_md));
+
+        let sum_mix = MeshCheckSummary::from_mixed(&mix_md);
+        assert!(sum_mix.ok, "unexpected error: {:?}", sum_mix.error);
+        assert_eq!((sum_mix.dim, sum_mix.n_points, sum_mix.n_cells, sum_mix.n_facets), (3, 11, 3, 2));
     }
 }

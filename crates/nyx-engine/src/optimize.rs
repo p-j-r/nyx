@@ -12,7 +12,7 @@ use crate::geometry;
 use crate::meshing::MeshedModel;
 use crate::physics_for;
 use crate::store_link::RunOutcome;
-use femcore::fem::geometry as simplex_geometry;
+use femcore::fem_mixed::{cell_measure_mixed, lagrange_nloc, LagrangeSpace};
 use femcore::linalg::opt::{lbfgs, mma, nonlinear_cg, MinOptions, MmaEval, MmaOptions, StopReason};
 use femcore::progress::Progress;
 use femcore::topology::{compute_shape_velocity, displace_mesh, HelmholtzFilter, ShapeVelocityField};
@@ -407,7 +407,7 @@ impl Engine {
 
         // Build parameter slots, initial vector `x0`, box bounds `[xmin, xmax]`, cached Helmholtz filters,
         // and base harmonic shape velocities.
-        let simplex0 = base_model.solver_mesh();
+        let mixed0 = base_model.mixed_mesh();
         let mut slots: Vec<ParamSlot> = Vec::with_capacity(params.len());
         let mut x0: Vec<f64> = Vec::new();
         let mut xmin: Vec<f64> = Vec::new();
@@ -539,7 +539,7 @@ impl Engine {
                         )));
                     }
                     let filter = Arc::new(
-                        HelmholtzFilter::new(&simplex0, *filter_radius, Some(&dom_labels))
+                        HelmholtzFilter::new_mixed(&mixed0, *filter_radius, Some(&dom_labels))
                             .map_err(Error::from_kernel)?,
                     );
                     let nc = filter.n_design_cells();
@@ -736,9 +736,14 @@ impl Engine {
                         }
                     }
                     // Guard against element inversion during aggressive line-search trial steps.
-                    let simp = cur_mesh.discretise().map_err(Error::Invalid)?;
-                    let g = simplex_geometry(&simp);
-                    if g.vol.iter().any(|&v| !v.is_finite() || v <= 1e-30) {
+                    let mixed = cur_mesh.discretise_mixed().map_err(Error::Invalid)?;
+                    mixed
+                        .check()
+                        .map_err(|e| Error::invalid(format!("trial step inverted or collapsed a mesh element: {e}")))?;
+                    if (0..mixed.n_cells()).any(|c| {
+                        let m = cell_measure_mixed(&mixed, c);
+                        !m.is_finite() || m <= 1e-30
+                    }) {
                         return Err(Error::invalid("trial step inverted or collapsed a mesh element"));
                     }
                     (Some(cur_mesh), None, base_velocities.clone())
@@ -1108,9 +1113,9 @@ impl Engine {
                 solved.scalars.push(("opt_iterations".into(), Scalar::Num(total_iters as f64)));
 
                 if has_topology {
-                    let simp = final_model.solver_mesh();
-                    let n_cells = simp.n_cells();
-                    let nloc = simp.dim + 1;
+                    let mixed = final_model.mixed_mesh();
+                    let n_cells = mixed.n_cells();
+                    let nloc = mixed.max_lagrange_nloc(LagrangeSpace::Order1);
                     let mut cell_rho = vec![0.0f64; n_cells];
                     for slot in &slots {
                         if let ParamSlot::Topology { param_idx, filter, .. } = slot {
@@ -1123,9 +1128,12 @@ impl Engine {
                             }
                         }
                     }
-                    let mut expanded = Vec::with_capacity(n_cells * nloc);
-                    for &r in &cell_rho {
-                        expanded.extend(std::iter::repeat_n(r, nloc));
+                    let mut expanded = vec![0.0f64; n_cells * nloc];
+                    for (c, &r) in cell_rho.iter().enumerate() {
+                        let cloc = lagrange_nloc(mixed.cell_type(c), LagrangeSpace::Order1);
+                        for slot in &mut expanded[c * nloc..c * nloc + cloc] {
+                            *slot = r;
+                        }
                     }
                     let cf = CellField {
                         name: "topology_density".into(),
@@ -1151,6 +1159,7 @@ impl Engine {
 
                 let elapsed = t0.elapsed().as_secs_f64();
                 let key = self.problem_key(&target).unwrap_or_default();
+                let final_rec_mesh = final_model.result_mixed_mesh(&solved);
                 let results_vec = vec![solved];
                 if let Some(link) = self.link.as_mut() {
                     link.script = self.script.clone();
@@ -1163,7 +1172,7 @@ impl Engine {
                         RunOutcome::Solved(&results_vec),
                         elapsed,
                         &log_lines,
-                        Some(&final_model.solver_mesh()),
+                        Some(&final_rec_mesh),
                         true,
                         &[],
                     ) {

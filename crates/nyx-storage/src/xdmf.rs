@@ -407,11 +407,36 @@ pub fn write_results_xdmf(
     physics: &[XdmfPhysicsGrid],
     target: XdmfTarget,
 ) -> Result<PathBuf> {
+    write_results_xdmf_mixed(h5_path, has_curved, mesh_n_points, mesh_n_cells, mesh_dim, physics, target, None)
+}
+
+/// Atomically writes an XDMF 3.0 companion index next to `h5_path` (`<stem>.xdmf`), emitting
+/// `TopologyType="Mixed"` when `mixed_xdmf_topology_len` is `Some(len)` and `target == XdmfTarget::ParaViewStraight`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_xdmf_mixed(
+    h5_path: &Path,
+    has_curved: bool,
+    mesh_n_points: usize,
+    mesh_n_cells: usize,
+    mesh_dim: usize,
+    physics: &[XdmfPhysicsGrid],
+    target: XdmfTarget,
+    mixed_xdmf_topology_len: Option<usize>,
+) -> Result<PathBuf> {
     if mesh_n_cells == 0 || mesh_n_points == 0 {
         bail!("cannot write XDMF index for a results file with no saved mesh/fields");
     }
     let h5_filename = h5_path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow::anyhow!("bad file name"))?;
-    let xml = generate_results_xdmf(h5_filename, has_curved, mesh_n_points, mesh_n_cells, mesh_dim, physics, target)?;
+    let xml = generate_results_xdmf_mixed(
+        h5_filename,
+        has_curved,
+        mesh_n_points,
+        mesh_n_cells,
+        mesh_dim,
+        physics,
+        target,
+        mixed_xdmf_topology_len,
+    )?;
     let out = h5_path.with_extension("xdmf");
     atomic_write_bytes(&out, xml.as_bytes())?;
     Ok(out)

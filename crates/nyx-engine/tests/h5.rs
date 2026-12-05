@@ -1311,13 +1311,15 @@ fn extensions_eme_and_dgtd_round_trip_v4_h5_with_and_without_save_fields() {
     }
 }
 
-#[test]
-fn mixed_cell_mesh_round_trips_native_without_simplex_splitting() {
+fn native_mixed_3d_fixture() -> (
+    femcore::mesh::MixedDiscretisation,
+    femcore::mesh::cells::CellMesh<3>,
+    nyx_physics::SolveResult,
+    nyx_engine::project::Project,
+) {
     use femcore::mesh::cells::{CellMesh, CellType};
     use femcore::mesh::MixedDiscretisation;
-    use hdf5_pure::File;
     use nyx_physics::{CellField, Field, Solution, SolveResult};
-    use std::collections::BTreeMap;
 
     let mut cm = CellMesh::<3>::new();
     cm.points = vec![
@@ -1378,11 +1380,18 @@ fn mixed_cell_mesh_round_trips_native_without_simplex_splitting() {
         }],
         ..Default::default()
     };
+    (md, cm, res, e.project().clone())
+}
 
+#[test]
+fn mixed_cell_mesh_round_trips_native_without_simplex_splitting() {
+    use std::collections::BTreeMap;
+
+    let (md, cm, res, project) = native_mixed_3d_fixture();
     let p = tmp("native-mixed-3d.h5");
     nyx_engine::h5io::write_results_mixed(
         &p,
-        e.project(),
+        &project,
         &md,
         &BTreeMap::new(),
         &[("ems".to_string(), &res)],
@@ -1409,4 +1418,30 @@ fn mixed_cell_mesh_round_trips_native_without_simplex_splitting() {
     assert_eq!(rt_md.to_cell_mesh::<3>().unwrap(), cm);
     assert_eq!(stored.results[0].1, res);
     let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn native_mixed_3d_xdmf_writes_mixed_topology() {
+    use std::collections::BTreeMap;
+
+    let (md, _cm, res, project) = native_mixed_3d_fixture();
+    let p = tmp("native-mixed-3d-xdmf.h5");
+    let entries = [("ems".to_string(), &res)];
+    nyx_engine::h5io::write_results_mixed(
+        &p,
+        &project,
+        &md,
+        &BTreeMap::new(),
+        &entries,
+        FieldStorageLayout::L2ShuffleLzfPacked,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    let xdmf_path = nyx_engine::h5io::write_xdmf_mixed(&p, &md, &entries).unwrap();
+    let xdmf = std::fs::read_to_string(&xdmf_path).unwrap();
+    assert!(xdmf.contains("TopologyType=\"Mixed\""), "expected TopologyType=\"Mixed\" in XDMF:\n{xdmf}");
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(&xdmf_path);
 }

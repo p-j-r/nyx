@@ -1369,7 +1369,10 @@ impl Engine {
                 }),
             ) => {
                 let (cells, dim) = (model.mesh().n_cells() as u64, model.mesh().dim() as u8);
-                let mesh = model.solver_mesh();
+                let mesh = {
+                    let refs: Vec<(String, &SolveResult)> = results.iter().map(|r| (r.physics.clone(), r)).collect();
+                    crate::meshing::snapshot_mixed_mesh(&model, &refs, &models).0
+                };
                 let solved_on = model.clone();
                 self.install_model(key, model);
                 // a job that finishes after the project changed, or after a newer job of the same physics, must not replace a result that is
@@ -1530,7 +1533,7 @@ impl Engine {
                 // newer one, or cancelled in the queue) never ran, so it leaves no record
                 let never_ran = matches!(e, Error::Cancelled) && log.is_empty() && seconds == 0.0;
                 if !never_ran {
-                    let mesh = self.model.as_ref().map(|(_, m)| m.solver_mesh());
+                    let mesh = self.model.as_ref().map(|(_, m)| m.mixed_mesh());
                     let _ = self.record(&project, RunOutcome::Failed(&e), seconds, &log, mesh);
                 }
                 Err(e)
@@ -1609,7 +1612,7 @@ impl Engine {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<Arc<femcore::mesh::SimplexMesh>>,
+        mesh: Option<Arc<femcore::mesh::MixedDiscretisation>>,
     ) -> Value {
         self.record_with_options(project, outcome, seconds, log, mesh, true, &[])
     }
@@ -1621,7 +1624,7 @@ impl Engine {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<Arc<femcore::mesh::SimplexMesh>>,
+        mesh: Option<Arc<femcore::mesh::MixedDiscretisation>>,
         fields_saved: bool,
         post_analyses: &[Value],
     ) -> Value {
@@ -1635,7 +1638,7 @@ impl Engine {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<Arc<femcore::mesh::SimplexMesh>>,
+        mesh: Option<Arc<femcore::mesh::MixedDiscretisation>>,
         fields_saved: bool,
         post_analyses: &[Value],
         staged_h5: Option<&std::path::Path>,
@@ -1776,10 +1779,16 @@ fn apply_remote_done(
     let mut own_models: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
     if done.fields_saved {
         if let Some(m) = &done.mesh {
-            if !crate::worker::same_mesh(m, &model.solver_mesh()) {
-                if crate::amr::project_uses_amr(project, chain) && m.dim == model.solver_mesh().dim {
+            let made = model.mixed_mesh();
+            let matches_native = crate::worker::same_mixed_mesh(m, &made);
+            let matches_pre_3b2c = !matches_native
+                && !made.is_pure_simplex()
+                && femcore::mesh::MixedDiscretisation::from_simplex_mesh(&model.solver_mesh())
+                    .is_ok_and(|fb| crate::worker::same_mixed_mesh(m, &fb));
+            if !matches_native && !matches_pre_3b2c {
+                if crate::amr::project_uses_amr(project, chain) && m.dim == made.dim {
                     model = Arc::new(
-                        MeshedModel::new_swept(
+                        MeshedModel::from_mixed_swept(
                             m.clone(),
                             model.evaluated().clone(),
                             model.labels().clone(),
@@ -1797,7 +1806,8 @@ fn apply_remote_done(
         for (code, m) in done.meshes {
             let sweep_axis =
                 project.mesh_for(&code).sweep.as_ref().map(|_| project.mesh_for(&code).resolved_sweep_axis());
-            let own_model = MeshedModel::new_swept(m, model.evaluated().clone(), model.labels().clone(), sweep_axis)?;
+            let own_model =
+                MeshedModel::from_mixed_swept(m, model.evaluated().clone(), model.labels().clone(), sweep_axis)?;
             own_models.insert(code, Arc::new(own_model));
         }
     }

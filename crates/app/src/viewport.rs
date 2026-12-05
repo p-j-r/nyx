@@ -11,7 +11,7 @@ use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo,
 };
-use nyx_engine::facade::{Display, SimplexMesh, ViewMesh};
+use nyx_engine::facade::{CellType, Display, MixedDiscretisation, ViewMesh};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -227,7 +227,7 @@ pub struct Viewport {
     /// 3D surface opacity (`0.0..=1.0`, default `1.0`)
     pub surface_alpha: f32,
     /// optional interior volume mesh & nodal values for cross-section slicing on the clip plane
-    pub slice_mesh: Option<Arc<SimplexMesh>>,
+    pub slice_mesh: Option<Arc<MixedDiscretisation>>,
     pub slice_values: Option<Arc<Vec<f32>>>,
     /// deformation exaggeration scale badge & undeformed wireframe toggle
     pub deformation_scale: Option<f32>,
@@ -1461,6 +1461,108 @@ impl Viewport {
         out
     }
 
+    fn mixed_cell_corners_and_edges(ct: CellType) -> Option<(usize, &'static [[usize; 2]])> {
+        const TET_EDGES: [[usize; 2]; 6] = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]];
+        const PRISM_EDGES: [[usize; 2]; 9] = [
+            [0, 1],
+            [1, 2],
+            [2, 0],
+            [3, 4],
+            [4, 5],
+            [5, 3],
+            [0, 3],
+            [1, 4],
+            [2, 5],
+        ];
+        const HEX_EDGES: [[usize; 2]; 12] = [
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 0],
+            [4, 5],
+            [5, 6],
+            [6, 7],
+            [7, 4],
+            [0, 4],
+            [1, 5],
+            [2, 6],
+            [3, 7],
+        ];
+        match ct {
+            CellType::Tet => Some((4, &TET_EDGES)),
+            CellType::Prism => Some((6, &PRISM_EDGES)),
+            CellType::Hex => Some((8, &HEX_EDGES)),
+            _ => None,
+        }
+    }
+
+    fn slice_mixed_cell_polygon(
+        sm: &MixedDiscretisation,
+        cell_idx: usize,
+        sm_pts: &[[f32; 3]],
+        sm_ds: &[f32],
+        ax: usize,
+    ) -> Option<Vec<([f32; 3], f32, usize, usize)>> {
+        let (n_corners, edges) = Self::mixed_cell_corners_and_edges(sm.cell_type(cell_idx))?;
+        let vs = sm.cell(cell_idx);
+        if vs.len() < n_corners {
+            return None;
+        }
+        let corners = &vs[..n_corners];
+        let has_neg = corners.iter().any(|&v| sm_ds[v as usize] < 0.0);
+        let has_pos = corners.iter().any(|&v| sm_ds[v as usize] >= 0.0);
+        if !has_neg || !has_pos {
+            return None;
+        }
+        let mut max_edge_sq = 0.0_f32;
+        for &[eu, ev] in edges {
+            let pu = sm_pts[corners[eu] as usize];
+            let pv = sm_pts[corners[ev] as usize];
+            let dx = pu[0] - pv[0];
+            let dy = pu[1] - pv[1];
+            let dz = pu[2] - pv[2];
+            max_edge_sq = max_edge_sq.max(dx * dx + dy * dy + dz * dz);
+        }
+        let eps_sq = (1e-10 * max_edge_sq).max(1e-24);
+        let mut poly: Vec<([f32; 3], f32, usize, usize)> = Vec::with_capacity(6);
+        for &[eu, ev] in edges {
+            let u = corners[eu] as usize;
+            let v = corners[ev] as usize;
+            if (sm_ds[u] < 0.0) == (sm_ds[v] < 0.0) {
+                continue;
+            }
+            let t = sm_ds[u] / (sm_ds[u] - sm_ds[v]);
+            let (pu, pv) = (sm_pts[u], sm_pts[v]);
+            let pt = [
+                pu[0] + t * (pv[0] - pu[0]),
+                pu[1] + t * (pv[1] - pu[1]),
+                pu[2] + t * (pv[2] - pu[2]),
+            ];
+            if poly.iter().any(|(q, _, _, _)| {
+                let dx = pt[0] - q[0];
+                let dy = pt[1] - q[1];
+                let dz = pt[2] - q[2];
+                dx * dx + dy * dy + dz * dz <= eps_sq
+            }) {
+                continue;
+            }
+            poly.push((pt, t, u, v));
+        }
+        if poly.len() < 3 {
+            return None;
+        }
+        let (a1, a2) = ((ax + 1) % 3, (ax + 2) % 3);
+        let inv_k = 1.0 / (poly.len() as f32);
+        let c1: f32 = poly.iter().map(|(p, _, _, _)| p[a1]).sum::<f32>() * inv_k;
+        let c2: f32 = poly.iter().map(|(p, _, _, _)| p[a2]).sum::<f32>() * inv_k;
+        poly.sort_by(|(pa, _, _, _), (pb, _, _, _)| {
+            let ang_a = (pa[a2] - c2).atan2(pa[a1] - c1);
+            let ang_b = (pb[a2] - c2).atan2(pb[a1] - c1);
+            ang_a.total_cmp(&ang_b)
+        });
+        Some(poly)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rebuild_clip_mesh(
         &mut self,
@@ -1471,7 +1573,7 @@ impl Viewport {
         cut: f32,
         invert: bool,
         span: f32,
-        slice_mesh: Option<Arc<SimplexMesh>>,
+        slice_mesh: Option<Arc<MixedDiscretisation>>,
         slice_paint: Option<(&Paint, Option<usize>, &Ink)>,
     ) {
         let mut out_pts = pts.to_vec();
@@ -1557,63 +1659,26 @@ impl Viewport {
                     .collect();
                 let sm_ds: Vec<f32> = sm_pts.iter().map(|p| p[ax] - cut).collect();
                 for c in 0..sm.n_cells() {
-                    let vs = [
-                        sm.cells[4 * c] as usize,
-                        sm.cells[4 * c + 1] as usize,
-                        sm.cells[4 * c + 2] as usize,
-                        sm.cells[4 * c + 3] as usize,
-                    ];
-                    let mut neg = [0usize; 4];
-                    let mut pos = [0usize; 4];
-                    let (mut nn, mut np_cnt) = (0, 0);
-                    for &v in &vs {
-                        if sm_ds[v] < 0.0 {
-                            neg[nn] = v;
-                            nn += 1;
-                        } else {
-                            pos[np_cnt] = v;
-                            np_cnt += 1;
-                        }
-                    }
-                    if nn == 0 || np_cnt == 0 {
+                    let Some(poly) = Self::slice_mixed_cell_polygon(&sm, c, &sm_pts, &sm_ds, ax)
+                    else {
                         continue;
-                    }
+                    };
                     let lab = sm.cell_labels[c];
-                    let base = regions::fill(paint.style(lab), ink.mode);
+                    let base_col = regions::fill(paint.style(lab), ink.mode);
                     let col = if iso.is_some() && paint.slot(lab) != iso {
-                        dim(base, ink.bg)
+                        dim(base_col, ink.bg)
                     } else {
-                        base
+                        base_col
                     };
-                    let mut edge_pt = |u: usize, v: usize| -> u32 {
-                        let t = sm_ds[u] / (sm_ds[u] - sm_ds[v]);
-                        let idx = out_pts.len() as u32;
-                        out_pts.push(lerp_p(sm_pts[u], sm_pts[v], t));
-                        idx
-                    };
-                    if nn == 1 || np_cnt == 1 {
-                        let (a, b0, b1, b2) = if nn == 1 {
-                            (neg[0], pos[0], pos[1], pos[2])
-                        } else {
-                            (pos[0], neg[0], neg[1], neg[2])
-                        };
-                        let (p0, p1, p2) = (edge_pt(a, b0), edge_pt(a, b1), edge_pt(a, b2));
-                        out_tris.push([p0, p1, p2]);
+                    let base = out_pts.len() as u32;
+                    for (pt, _, _, _) in &poly {
+                        out_pts.push(*pt);
+                    }
+                    for i in 1..(poly.len() - 1) {
+                        out_tris.push([base, base + i as u32, base + i as u32 + 1]);
                         out_colors.push(col);
                         out_orig.push(None);
                         out_dom.push(Some(lab));
-                    } else {
-                        let (p0, p1, p2, p3) = (
-                            edge_pt(neg[0], pos[0]),
-                            edge_pt(neg[1], pos[0]),
-                            edge_pt(neg[1], pos[1]),
-                            edge_pt(neg[0], pos[1]),
-                        );
-                        out_tris.push([p0, p1, p2]);
-                        out_tris.push([p0, p2, p3]);
-                        out_colors.extend([col, col]);
-                        out_orig.extend([None, None]);
-                        out_dom.extend([Some(lab), Some(lab)]);
                     }
                 }
             }
@@ -1735,58 +1800,22 @@ impl Viewport {
                     .collect();
                 let sm_ds: Vec<f32> = sm_pts.iter().map(|p| p[ax] - cut).collect();
                 for c in 0..sm.n_cells() {
-                    let vs = [
-                        sm.cells[4 * c] as usize,
-                        sm.cells[4 * c + 1] as usize,
-                        sm.cells[4 * c + 2] as usize,
-                        sm.cells[4 * c + 3] as usize,
-                    ];
-                    let mut neg = [0usize; 4];
-                    let mut pos = [0usize; 4];
-                    let (mut nn, mut np_cnt) = (0, 0);
-                    for &v in &vs {
-                        if sm_ds[v] < 0.0 {
-                            neg[nn] = v;
-                            nn += 1;
-                        } else {
-                            pos[np_cnt] = v;
-                            np_cnt += 1;
-                        }
-                    }
-                    if nn == 0 || np_cnt == 0 {
+                    let Some(poly) = Self::slice_mixed_cell_polygon(sm, c, &sm_pts, &sm_ds, ax)
+                    else {
                         continue;
-                    }
+                    };
                     let lab = sm.cell_labels[c];
-                    let mut edge_pt = |u: usize, v: usize| -> u32 {
-                        let t = sm_ds[u] / (sm_ds[u] - sm_ds[v]);
-                        let idx = out_pts.len() as u32;
-                        out_pts.push(lerp_p(sm_pts[u], sm_pts[v], t));
-                        let val = sv[u] + t * (sv[v] - sv[u]);
+                    let base = out_pts.len() as u32;
+                    for (pt, t, u, v) in &poly {
+                        out_pts.push(*pt);
+                        let val = sv[*u] + *t * (sv[*v] - sv[*u]);
                         out_vals.push(val);
                         out_colors.push(cmap.sample((val - lo) / span));
-                        idx
-                    };
-                    if nn == 1 || np_cnt == 1 {
-                        let (a, b0, b1, b2) = if nn == 1 {
-                            (neg[0], pos[0], pos[1], pos[2])
-                        } else {
-                            (pos[0], neg[0], neg[1], neg[2])
-                        };
-                        let (p0, p1, p2) = (edge_pt(a, b0), edge_pt(a, b1), edge_pt(a, b2));
-                        out_tris.push([p0, p1, p2]);
+                    }
+                    for i in 1..(poly.len() - 1) {
+                        out_tris.push([base, base + i as u32, base + i as u32 + 1]);
                         out_orig.push(None);
                         out_dom.push(Some(lab));
-                    } else {
-                        let (p0, p1, p2, p3) = (
-                            edge_pt(neg[0], pos[0]),
-                            edge_pt(neg[1], pos[0]),
-                            edge_pt(neg[1], pos[1]),
-                            edge_pt(neg[0], pos[1]),
-                        );
-                        out_tris.push([p0, p1, p2]);
-                        out_tris.push([p0, p2, p3]);
-                        out_orig.extend([None, None]);
-                        out_dom.extend([Some(lab), Some(lab)]);
                     }
                 }
             }
@@ -2621,7 +2650,8 @@ mod tests {
     #[test]
     fn picking_finds_boundaries_in_2d_and_3d() {
         let p = femcore::meshing::geomdrive::plate(2.0, 1.0, 0.5).unwrap();
-        let view = ViewMesh::from_simplex(&p.mesh);
+        let pm = MixedDiscretisation::from_simplex_mesh(&p.mesh).unwrap();
+        let view = ViewMesh::from_mixed(&pm);
         let mut cam = Camera::default();
         cam.fit(view.bbox, Vec2::new(800.0, 600.0), false, 0.0);
         let c = Pos2::new(400.0, 300.0);
@@ -2646,7 +2676,8 @@ mod tests {
         assert_eq!(pick_boundary(&sc, &view, far), None);
 
         let b = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.5, 2).unwrap();
-        let v3 = ViewMesh::from_simplex(&b.mesh);
+        let bm = MixedDiscretisation::from_simplex_mesh(&b.mesh).unwrap();
+        let v3 = ViewMesh::from_mixed(&bm);
         let mut cam = Camera::default();
         cam.fit(v3.bbox, Vec2::new(800.0, 600.0), true, 0.0);
         // looking from above (pitch 90 deg) the nearest facet at the centre is the top face (z = lz)
@@ -2661,11 +2692,12 @@ mod tests {
     #[test]
     fn label_anchors_sit_on_the_boundaries() {
         let p = femcore::meshing::geomdrive::plate(2.0, 1.0, 0.5).unwrap();
-        let view = ViewMesh::from_simplex(&p.mesh);
+        let pm = MixedDiscretisation::from_simplex_mesh(&p.mesh).unwrap();
+        let view = ViewMesh::from_mixed(&pm);
         let a = label_anchors(&view);
         let mut labels: Vec<i32> = a.iter().map(|x| x.0).collect();
         labels.sort();
-        assert_eq!(labels, p.mesh.boundary_labels());
+        assert_eq!(labels, pm.boundary_labels());
         // the boundary of x = 0 is anchored at x = 0, the boundary of x = lx at x = lx
         let at = |l: i32| a.iter().find(|x| x.0 == l).unwrap().1;
         assert!(at(p.xmin[0])[0].abs() < 1e-6 && (at(p.xmax[0])[0] - 2.0).abs() < 1e-6);
@@ -2841,7 +2873,8 @@ mod region_tests {
     #[test]
     fn clip_and_interior_slice_generates_cut_cavity_tris() {
         let b = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.5, 2).unwrap();
-        let view = ViewMesh::from_simplex(&b.mesh);
+        let bm = Arc::new(MixedDiscretisation::from_simplex_mesh(&b.mesh).unwrap());
+        let view = ViewMesh::from_mixed(&bm);
         let mut vp = Viewport {
             clip_axis: Some(0),
             clip_offset: 0.5,
@@ -2862,7 +2895,7 @@ mod region_tests {
             0.5,
             false,
             1.0,
-            Some(Arc::new(b.mesh.clone())),
+            Some(bm),
             Some((&paint, None, &ink)),
         );
         assert!(!vp.clip_tris.is_empty());
@@ -2882,9 +2915,149 @@ mod region_tests {
     }
 
     #[test]
+    fn clip_and_interior_slice_mixed_hex_prism_tet() {
+        let mut cm = femcore::mesh::cells::CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],  // 0
+            [1.0, 0.0, 0.0],  // 1
+            [1.0, 1.0, 0.0],  // 2
+            [0.0, 1.0, 0.0],  // 3
+            [0.0, 0.0, 1.0],  // 4
+            [1.0, 0.0, 1.0],  // 5
+            [1.0, 1.0, 1.0],  // 6
+            [0.0, 1.0, 1.0],  // 7
+            [2.0, 0.0, 0.0],  // 8
+            [2.0, 0.0, 1.0],  // 9
+            [-1.0, 0.0, 0.0], // 10
+            [-1.0, 1.0, 0.0], // 11
+        ];
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm.push_cell(CellType::Tet, &[0, 11, 10, 4], 3);
+        cm.push_facet(&[0, 3, 2, 1], 10);
+        cm.push_facet(&[4, 5, 6, 7], 11);
+        let mm = Arc::new(MixedDiscretisation::from_cell_mesh(&cm).unwrap());
+        let view = ViewMesh::from_mixed(&mm);
+
+        let mut vp = Viewport {
+            clip_axis: Some(2),
+            clip_offset: 0.5,
+            ..Default::default()
+        };
+        let paint = regions::assign(&view.boundary_labels, |l| l.to_string(), false);
+        let ink = crate::theme::ink_of(Mode::Dark);
+        let colors: Vec<Color32> = view
+            .tri_label
+            .iter()
+            .map(|&l| regions::fill(paint.style(l), ink.mode))
+            .collect();
+        vp.rebuild_clip_mesh(
+            &view.points,
+            &view.tris,
+            &colors,
+            2,
+            0.5,
+            false,
+            2.0,
+            Some(mm.clone()),
+            Some((&paint, None, &ink)),
+        );
+
+        let tri_area_xy = |t: [u32; 3]| -> f32 {
+            let a = vp.clip_pts[t[0] as usize];
+            let b = vp.clip_pts[t[1] as usize];
+            let c = vp.clip_pts[t[2] as usize];
+            0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs()
+        };
+        let mut area_by_dom = [0.0_f32; 4];
+        let mut slice_tris = 0usize;
+        for (idx, &tri) in vp.clip_tris.iter().enumerate() {
+            if let Some(dom) = vp.clip_slice_domain[idx] {
+                assert!(vp.clip_orig_tri[idx].is_none());
+                slice_tris += 1;
+                area_by_dom[dom as usize] += tri_area_xy(tri);
+            }
+        }
+        assert_eq!(
+            slice_tris, 4,
+            "expected 4 slice tris (2 hex + 1 prism + 1 tet), got {slice_tris}"
+        );
+        assert!(
+            (area_by_dom[1] - 1.0).abs() < 1e-4,
+            "hex slice area {}",
+            area_by_dom[1]
+        );
+        assert!(
+            (area_by_dom[2] - 0.5).abs() < 1e-4,
+            "prism slice area {}",
+            area_by_dom[2]
+        );
+        assert!(
+            (area_by_dom[3] - 0.125).abs() < 1e-4,
+            "tet slice area {}",
+            area_by_dom[3]
+        );
+
+        // Linear field slice test via rebuild_clip_field
+        let eval_lin = |x: f32, y: f32, z: f32| -> f32 { 2.0 * x - 3.0 * y + 5.0 * z + 1.0 };
+        let nodal_vals: Vec<f32> = (0..mm.n_points())
+            .map(|i| {
+                eval_lin(
+                    mm.points[3 * i] as f32,
+                    mm.points[3 * i + 1] as f32,
+                    mm.points[3 * i + 2] as f32,
+                )
+            })
+            .collect();
+        vp.slice_mesh = Some(mm);
+        vp.slice_values = Some(Arc::new(nodal_vals));
+        let cmap = crate::colormap::Colormap::Viridis;
+        let view_vals: Vec<f32> = view
+            .points
+            .iter()
+            .map(|p| eval_lin(p[0], p[1], p[2]))
+            .collect();
+        let vert_colors: Vec<Color32> = view_vals
+            .iter()
+            .map(|&v| cmap.sample((v + 10.0) / 20.0))
+            .collect();
+        vp.rebuild_clip_field(
+            &view.points,
+            &view.tris,
+            &view_vals,
+            &vert_colors,
+            2,
+            0.5,
+            false,
+            2.0,
+            -10.0,
+            20.0,
+            cmap,
+        );
+        let mut checked_slice_verts = 0usize;
+        for (idx, &tri) in vp.clip_tris.iter().enumerate() {
+            if vp.clip_slice_domain[idx].is_some() {
+                for &vi in &tri {
+                    let p = vp.clip_pts[vi as usize];
+                    let v = vp.clip_vert_vals[vi as usize];
+                    assert!((p[2] - 0.5).abs() < 1e-4, "slice z = {}", p[2]);
+                    assert!(
+                        (v - eval_lin(p[0], p[1], p[2])).abs() < 1e-4,
+                        "interpolated field {v} vs exact {}",
+                        eval_lin(p[0], p[1], p[2])
+                    );
+                    checked_slice_verts += 1;
+                }
+            }
+        }
+        assert!(checked_slice_verts > 0);
+    }
+
+    #[test]
     fn scene_pick_all_orders_front_to_back_for_cycling() {
         let b = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.5, 2).unwrap();
-        let v3 = ViewMesh::from_simplex(&b.mesh);
+        let bm = MixedDiscretisation::from_simplex_mesh(&b.mesh).unwrap();
+        let v3 = ViewMesh::from_mixed(&bm);
         let mut cam = Camera::default();
         cam.fit(v3.bbox, Vec2::new(800.0, 600.0), true, 0.0);
         cam.pitch = std::f32::consts::FRAC_PI_2;

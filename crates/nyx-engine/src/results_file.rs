@@ -56,14 +56,13 @@ pub(crate) fn write_snapshot_confined(
                 }
             }
         }
-        let mesh = snapshot.model.solver_mesh();
-        let own_solver_meshes: std::collections::BTreeMap<String, std::sync::Arc<femcore::mesh::SimplexMesh>> =
-            snapshot.own_models.iter().map(|(c, m)| (c.clone(), m.solver_mesh())).collect();
-        let own_mesh_refs: std::collections::BTreeMap<String, &femcore::mesh::SimplexMesh> =
-            own_solver_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
+        let (mesh, own_mixed_meshes) =
+            crate::meshing::snapshot_mixed_mesh(&snapshot.model, &refs, &snapshot.own_models);
+        let own_mesh_refs: std::collections::BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
+            own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
         let mode = if parallel { crate::h5io::H5Mode::Parallel } else { crate::h5io::H5Mode::Serial };
         let _ = atomic;
-        let root = crate::h5io::write_results_mode_with_physics_meshes(
+        let root = crate::h5io::write_results_mode_mixed(
             p,
             mode,
             &snapshot.project,
@@ -81,7 +80,7 @@ pub(crate) fn write_snapshot_confined(
                 json!({ "path": path_str, "writer": "parallel", "written_by_this_process": false, "physics": physics }),
             );
         }
-        let xdmf = crate::h5io::write_xdmf_confined(p, &mesh, &refs, path_roots).map_err(Error::invalid)?;
+        let xdmf = crate::h5io::write_xdmf_mixed_confined(p, &mesh, &refs, path_roots).map_err(Error::invalid)?;
         Ok(
             json!({ "path": path_str, "xdmf": xdmf, "bytes": crate::h5io::file_bytes(p), "physics": physics, "writer": if parallel { "parallel" } else { "serial" } }),
         )
@@ -137,21 +136,20 @@ pub(crate) fn read_and_mesh(
         let model = if !stored.fields_saved {
             model
         } else {
-            let made = model.solver_mesh();
-            let s = &stored.mesh;
-            if made.dim != s.dim
-                || made.points != s.points
-                || made.cells != s.cells
-                || made.cell_labels != s.cell_labels
-                || made.facets != s.facets
-                || made.facet_labels != s.facet_labels
-                || made.edge_node_list() != s.edge_node_list()
-                || made.qp_edge_list() != s.qp_edge_list()
-            {
+            let made = model.mixed_mesh();
+            let s = stored.mixed_mesh.ok_or_else(|| {
+                Error::invalid(format!("{path}: results file is missing a stored mesh despite fields_saved=true"))
+            })?;
+            let matches_native = crate::worker::same_mixed_mesh(&s, &made);
+            let matches_pre_3b2c = !matches_native
+                && !made.is_pure_simplex()
+                && femcore::mesh::MixedDiscretisation::from_simplex_mesh(&model.solver_mesh())
+                    .is_ok_and(|fb| crate::worker::same_mixed_mesh(&s, &fb));
+            if !matches_native && !matches_pre_3b2c {
                 if s.n_cells() > 0 && crate::amr::project_has_amr(&project) && made.dim == s.dim {
                     std::sync::Arc::new(
-                        crate::meshing::MeshedModel::new_swept(
-                            stored.mesh,
+                        crate::meshing::MeshedModel::from_mixed_swept(
+                            s,
                             model.evaluated().clone(),
                             model.labels().clone(),
                             project.mesh.sweep.as_ref().map(|_| project.mesh.resolved_sweep_axis()),

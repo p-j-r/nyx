@@ -841,7 +841,11 @@ impl Engine {
                 reuse = reuse_of;
                 pt_fields_saved = fields_saved;
                 pt_post_analyses = post_analyses;
-                let mesh = model.solver_mesh();
+                let mesh = {
+                    let refs: Vec<(String, &nyx_physics::SolveResult)> =
+                        results.iter().map(|r| (r.physics.clone(), r)).collect();
+                    crate::meshing::snapshot_mixed_mesh(&model, &refs, &std::collections::BTreeMap::new()).0
+                };
                 for r in &results {
                     log.extend(r.log.iter().map(|l| format!("{}: {l}", r.physics)));
                 }
@@ -945,7 +949,7 @@ impl Engine {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<std::sync::Arc<femcore::mesh::SimplexMesh>>,
+        mesh: Option<std::sync::Arc<femcore::mesh::MixedDiscretisation>>,
         reuse: Option<&Value>,
         fields_saved: bool,
         post_analyses: &[Value],
@@ -960,7 +964,7 @@ impl Engine {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<std::sync::Arc<femcore::mesh::SimplexMesh>>,
+        mesh: Option<std::sync::Arc<femcore::mesh::MixedDiscretisation>>,
         reuse: Option<&Value>,
         fields_saved: bool,
         post_analyses: &[Value],
@@ -1079,10 +1083,9 @@ fn run_streaming_qmc_job(
                         &sample_eng.project.mesh,
                         sizing.as_ref(),
                     )?);
-                    // Validate Exchange Mesh AND SimplexMesh integrity before accepting geometry.
+                    // Validate Exchange Mesh AND MixedDiscretisation integrity before accepting geometry.
                     nyx_physics::check_mesh(m.mesh())?;
-                    let simplex = m.mesh().discretise().map_err(Error::Invalid)?;
-                    simplex.check().map_err(|e| Error::invalid(format!("SimplexMesh::check failed: {e}")))?;
+                    m.prepared().check_and_mixed()?;
                     stages.put_mesh(&mesh_key, &m);
                     m
                 }

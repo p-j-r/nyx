@@ -81,9 +81,9 @@ pub(crate) struct RemoteDone {
     #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
     pub results: Vec<(String, SolveResult)>,
     #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
-    pub mesh: Option<femcore::mesh::SimplexMesh>,
+    pub mesh: Option<femcore::mesh::MixedDiscretisation>,
     #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
-    pub meshes: BTreeMap<String, femcore::mesh::SimplexMesh>,
+    pub meshes: BTreeMap<String, femcore::mesh::MixedDiscretisation>,
     /// why the chain stopped, when a physics failed after others were solved or before any was
     pub failed: Option<Error>,
     pub run: WorkerRun,
@@ -352,15 +352,14 @@ fn serve_job(dir: &Path) -> Result<(), String> {
     let has_results = match e.results_snapshot() {
         Ok(s) => {
             let refs: Vec<(String, &SolveResult)> = s.results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
-            let own_solver_meshes: BTreeMap<String, Arc<femcore::mesh::SimplexMesh>> =
-                s.own_models.iter().map(|(c, m)| (c.clone(), m.solver_mesh())).collect();
-            let own_mesh_refs: BTreeMap<String, &femcore::mesh::SimplexMesh> =
-                own_solver_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
+            let (primary_mesh, own_mixed_meshes) = crate::meshing::snapshot_mixed_mesh(&s.model, &refs, &s.own_models);
+            let own_mesh_refs: BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
+                own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
             let h5_path = dir.join("results.h5");
-            crate::h5io::write_results_with_physics_meshes(
+            crate::h5io::write_results_mixed(
                 &h5_path,
                 &s.project,
-                &s.model.solver_mesh(),
+                &primary_mesh,
                 &own_mesh_refs,
                 &refs,
                 crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
@@ -710,7 +709,12 @@ pub(crate) fn read_done(d: &Value, dir: &Path, progress: Option<&Arc<Progress>>)
         let _s = femcore::progress::stage("reading the results of the worker");
         let stored = crate::h5io::read_results(&dir.join("results.h5")).map_err(Error::Solver)?;
         let fs = d.get("fields_saved").and_then(Value::as_bool).unwrap_or(stored.fields_saved);
-        (stored.results, fs.then_some(stored.mesh), if fs { stored.meshes } else { BTreeMap::new() }, fs)
+        (
+            stored.results,
+            if fs { stored.mixed_mesh } else { None },
+            if fs { stored.mixed_meshes } else { BTreeMap::new() },
+            fs,
+        )
     } else {
         (vec![], None, BTreeMap::new(), d.get("fields_saved").and_then(Value::as_bool).unwrap_or(true))
     };
@@ -792,15 +796,9 @@ pub(crate) fn run_remote(_spec: &RemoteSpec, _progress: &Arc<Progress>) -> Resul
     ))
 }
 
-/// True when the mesh a worker stored is the mesh the parent holds (meshing is deterministic, ADR 55): the check that parent and worker solved
-/// the same problem.
-pub(crate) fn same_mesh(a: &femcore::mesh::SimplexMesh, b: &femcore::mesh::SimplexMesh) -> bool {
-    a.dim == b.dim
-        && a.points == b.points
-        && a.cells == b.cells
-        && a.cell_labels == b.cell_labels
-        && a.facets == b.facets
-        && a.facet_labels == b.facet_labels
+/// True when the native mixed mesh a worker stored matches the parent's (meshing is deterministic, ADR 55).
+pub(crate) fn same_mixed_mesh(a: &femcore::mesh::MixedDiscretisation, b: &femcore::mesh::MixedDiscretisation) -> bool {
+    femcore::transfer::same_mixed_mesh(a, b)
 }
 
 #[cfg(test)]

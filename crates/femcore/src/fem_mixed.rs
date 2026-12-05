@@ -1129,8 +1129,17 @@ pub fn eval_facet_jacobian(
     f: usize,
     xi: &[f64; 2],
 ) -> ([f64; 3], f64, [f64; 3]) {
-    let ft = mesh.facet_type(f);
-    let fv = mesh.facet(f);
+    eval_facet_jacobian_verts(mesh, mesh.facet_type(f), mesh.facet(f), xi)
+}
+
+/// Evaluates position `x`, surface/arc measure factor `ds`, and unit normal `n_hat` on a facet given its
+/// [`FacetType`] and corner vertex IDs `fv` (works for both boundary facets and interior interface faces).
+pub fn eval_facet_jacobian_verts(
+    mesh: &MixedDiscretisation,
+    ft: FacetType,
+    fv: &[u32],
+    xi: &[f64; 2],
+) -> ([f64; 3], f64, [f64; 3]) {
     let corners: Vec<[f64; 3]> = fv.iter().map(|&v| mesh.point3(v as usize)).collect();
     match ft {
         FacetType::Edge2 => {

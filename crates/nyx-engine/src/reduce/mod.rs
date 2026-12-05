@@ -42,11 +42,14 @@
 //! mesh gives `inside: false` and a null value, not an error; a point on the face between cells is read in the cell with the lowest number.
 
 use crate::engine::Engine;
-use femcore::fem::shape;
+use femcore::fem_mixed::{cell_measure_mixed, lagrange_shape_into, LagrangeSpace, MixedLagrangeDofMap};
 use femcore::fieldexpr::{Fun, Op, Tree, MAX_POWER};
+use femcore::fields::mixed_lagrange_space_for_stride;
 use femcore::formula::{self, Names};
 use femcore::linalg::csr::C;
-use femcore::mesh::SimplexMesh;
+use femcore::mesh::cells::CellType;
+use femcore::mesh::mixed::FacetType;
+use femcore::mesh::MixedDiscretisation;
 use nyx_physics::{Error, LabelResolver, SolveResult};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -109,9 +112,16 @@ enum Kind {
     Const(Vec<f64>),
     /// a component of the normal of the facet being integrated (set per facet by the boundary integral, 0 elsewhere)
     Normal(usize),
-    /// a field solved on another mesh, sampled directly at the degree-4 quadrature points (`quad_re[c * nq + q]`) and at the local nodes
-    /// (`node_re[c * nloc + a]`) of every cell of the primary mesh (ADR 135); `*_im` empty for a real field
-    Transferred { quad_re: Vec<f64>, quad_im: Vec<f64>, node_re: Vec<f64>, node_im: Vec<f64>, order: usize },
+    /// a field solved on another mesh, sampled directly at the degree-4 quadrature points (`quad_re[quad_offsets[c] + q]`)
+    /// and at the padded local nodes (`node_re[c * nloc + a]`) of every cell of the primary mesh (ADR 135); `*_im` empty for a real field
+    Transferred {
+        quad_offsets: Vec<usize>,
+        quad_re: Vec<f64>,
+        quad_im: Vec<f64>,
+        node_re: Vec<f64>,
+        node_im: Vec<f64>,
+        order: usize,
+    },
 }
 
 struct Leaf {
@@ -131,19 +141,22 @@ enum SideSpec {
     Axis(usize, bool),
 }
 
-/// A face of a boundary: its vertices (the first `dim` used) and the cells next to it as (cell, local number of its vertex opposite the face).
+/// A face of a boundary: its shape, cyclic corner vertices, and the adjacent cell(s).
 struct Face {
-    v: [u32; 3],
-    cells: Vec<(usize, usize)>,
+    ftype: FacetType,
+    v: [u32; 4],
+    cells: Vec<usize>,
 }
 
 /// The leaves of one request resolved against the stored results, and the mesh they live on.
 pub(crate) struct Prep {
     leaves: Vec<Leaf>,
     model: Arc<MeshedModel>,
-    mesh: Arc<SimplexMesh>,
+    mesh: Arc<MixedDiscretisation>,
     order: usize,
+    space: LagrangeSpace,
     nloc: usize,
+    dof_map: Option<MixedLagrangeDofMap>,
     physics: Vec<String>,
     /// some leaf was solved on another mesh and was transferred onto this one (ADR 135), with the nodes snapped to their region and the
     /// nodes whose region the other mesh does not have (read as 0)
@@ -164,8 +177,8 @@ fn slot(specs: &mut Vec<Spec>, s: Spec) -> usize {
     }
 }
 
-fn same_mesh(a: &SimplexMesh, b: &SimplexMesh) -> bool {
-    femcore::transfer::same_simplex_mesh(a, b)
+fn same_mesh(a: &MixedDiscretisation, b: &MixedDiscretisation) -> bool {
+    femcore::transfer::same_mixed_mesh(a, b)
 }
 
 /// A leaf computed on the mesh of its own result moved onto the primary mesh of the request (ADR 135): a field is sampled directly at the
@@ -177,11 +190,12 @@ fn transfer_leaf(
     kind: Kind,
     sol: &nyx_physics::Solution,
     src_model: &MeshedModel,
-    src_mesh: &SimplexMesh,
+    src_mesh: &MixedDiscretisation,
     src_order: usize,
+    src_space: LagrangeSpace,
     base_model: &MeshedModel,
-    base_mesh: &SimplexMesh,
-    base_order: usize,
+    base_mesh: &MixedDiscretisation,
+    base_space: LagrangeSpace,
     stats: &mut (usize, usize),
 ) -> Result<Kind, Error> {
     use femcore::transfer::{canonical_name, SourceField, SourceMesh, TransferIndex, TransferOptions};
@@ -191,29 +205,32 @@ fn transfer_leaf(
     }
     let src_names = src_model.domain_name_map();
     let base_names = base_model.domain_name_map();
-    let index =
-        TransferIndex::new(SourceMesh::Simplex(src_mesh), &src_names, TransferOptions::default()).map_err(err)?;
-    let mut both = |field: SourceField| -> Result<(Vec<f64>, Vec<f64>), Error> {
-        let q = index.sample_quadrature(&field, base_mesh, &base_names, 4).map_err(err)?;
-        let n = index.sample_cell_nodes(&field, base_mesh, &base_names, base_order).map_err(err)?;
-        stats.0 += q.snapped;
-        stats.1 += q.missing;
-        Ok((q.values, n.values))
+    let index = TransferIndex::new(SourceMesh::Mixed(src_mesh), &src_names, TransferOptions::default()).map_err(err)?;
+    let mut both = |field: SourceField| -> Result<(Vec<usize>, Vec<f64>, Vec<f64>), Error> {
+        let q = index.sample_quadrature_mixed(&field, base_mesh, &base_names, 4).map_err(err)?;
+        let n = index.sample_cell_nodes_mixed(&field, base_mesh, &base_names, base_space).map_err(err)?;
+        stats.0 += q.sampled.snapped;
+        stats.1 += q.sampled.missing;
+        Ok((q.cell_offsets, q.sampled.values, n.values))
     };
     match kind {
         Kind::Cell(i) => {
             let f = sol.cell_fields.get(i).ok_or_else(|| Error::invalid("a cell field of the result is missing"))?;
-            let (quad_re, node_re) = both(SourceField::Cell { values: &f.re, order: src_order })?;
+            let (quad_offsets, quad_re, node_re) =
+                both(SourceField::MixedCell { space: src_space, nloc: f.nloc, values: &f.re })?;
             let (quad_im, node_im) = if f.im.is_empty() {
                 (vec![], vec![])
             } else {
-                both(SourceField::Cell { values: &f.im, order: src_order })?
+                let (_, qi, ni) = both(SourceField::MixedCell { space: src_space, nloc: f.nloc, values: &f.im })?;
+                (qi, ni)
             };
-            Ok(Kind::Transferred { quad_re, quad_im, node_re, node_im, order: src_order })
+            Ok(Kind::Transferred { quad_offsets, quad_re, quad_im, node_re, node_im, order: src_order })
         }
         Kind::Dof(vals) => {
-            let (quad_re, node_re) = both(SourceField::Nodal { values: &vals, ncomp: 1, order: src_order })?;
-            Ok(Kind::Transferred { quad_re, quad_im: vec![], node_re, node_im: vec![], order: src_order })
+            let src_dm = MixedLagrangeDofMap::new(src_mesh, src_space);
+            let (quad_offsets, quad_re, node_re) =
+                both(SourceField::MixedNodal { dofs: &src_dm, space: src_space, values: &vals, ncomp: 1 })?;
+            Ok(Kind::Transferred { quad_offsets, quad_re, quad_im: vec![], node_re, node_im: vec![], order: src_order })
         }
         Kind::Const(v) => {
             let d = base_mesh.dim;
@@ -236,7 +253,7 @@ fn transfer_leaf(
 }
 
 #[inline]
-fn cell_vol(mesh: &SimplexMesh, c: usize) -> f64 {
+fn cell_vol_simplex(mesh: &MixedDiscretisation, c: usize) -> f64 {
     let v = mesh.cell(c);
     let x0 = mesh.point(v[0] as usize);
     if mesh.dim == 2 {
@@ -256,6 +273,16 @@ fn cell_vol(mesh: &SimplexMesh, c: usize) -> f64 {
         let c02 = m1[0] * m2[1] - m1[1] * m2[0];
         let det = m0[0] * c00 + m0[1] * c01 + m0[2] * c02;
         det.abs() / 6.0
+    }
+}
+
+#[allow(dead_code)]
+#[inline]
+fn cell_vol(mesh: &MixedDiscretisation, c: usize) -> f64 {
+    if matches!(mesh.cell_type(c), CellType::Tri | CellType::Tet) && !mesh.cell_is_curved(c) {
+        cell_vol_simplex(mesh, c)
+    } else {
+        cell_measure_mixed(mesh, c)
     }
 }
 
@@ -598,7 +625,7 @@ impl Engine {
         s: &Spec,
         wavelength: Option<f64>,
         model: &Arc<MeshedModel>,
-        mesh: &SimplexMesh,
+        mesh: &MixedDiscretisation,
     ) -> Result<(Vec<f64>, String), Error> {
         let p = crate::physics_for(&self.registry, &s.physics)?;
         let spec = self.project.spec(&s.physics).ok_or_else(|| {
@@ -627,7 +654,7 @@ impl Engine {
         };
         if let (Some((_, i, j)), Some(kind)) = (component, kind) {
             // the tensor the solver used, in wafer axes (x, y, z) with the crystal orientation applied; an isotropic material is `v I`
-            let t = m.cell_tensor(mesh, kind, desc.default).map_err(Error::invalid)?;
+            let t = m.cell_tensor_labels(&mesh.cell_labels, kind, desc.default).map_err(Error::invalid)?;
             return Ok((t.iter().map(|c| c[i][j]).collect(), desc.unit.clone()));
         }
         let tensor = |a: &femcore::material::Anisotropy| match s.name.as_str() {
@@ -642,7 +669,7 @@ impl Engine {
                 n = s.name
             ));
         }
-        let v = m.cell_values(mesh, &s.name, desc.default).map_err(Error::invalid)?;
+        let v = m.cell_values_labels(&mesh.cell_labels, &s.name, desc.default).map_err(Error::invalid)?;
         Ok((v, desc.unit.clone()))
     }
 
@@ -659,7 +686,7 @@ impl Engine {
 
     /// Resolves the leaves against the stored results.
     pub(crate) fn prepare(&self, specs: &[Spec]) -> Result<Prep, Error> {
-        let mut base: Option<(Arc<MeshedModel>, Arc<SimplexMesh>, usize)> = None;
+        let mut base: Option<(Arc<MeshedModel>, Arc<MixedDiscretisation>, usize, LagrangeSpace)> = None;
         let mut leaves = Vec::with_capacity(specs.len());
         let mut physics: Vec<String> = vec![];
         let mut cross = false;
@@ -688,21 +715,29 @@ impl Engine {
                     s.solution
                 ))
             })?;
-            let mesh = stored.model.solver_mesh();
+            let mesh = stored.model.result_mixed_mesh(res);
             let order = res.field_sample_order();
-            let nloc = mesh.nloc(order);
+            let infer_default_space = || -> LagrangeSpace {
+                if let Some(cf) = sol.cell_fields.first() {
+                    mixed_lagrange_space_for_stride(&mesh, order, cf.nloc)
+                } else if order <= 1 {
+                    LagrangeSpace::Order1
+                } else {
+                    LagrangeSpace::Order2Serendipity
+                }
+            };
             // the first leaf fixes the primary mesh; a leaf of a result solved on another mesh is transferred onto it (ADR 135)
             let foreign = match &base {
-                Some((m, b, _)) => !Arc::ptr_eq(m, &stored.model) && !same_mesh(b, &mesh),
+                Some((m, b, _, _)) => !Arc::ptr_eq(m, &stored.model) && !same_mesh(b, &mesh),
                 None => false,
             };
-            let (kind, complex, unit) = match &s.what {
-                What::Coord(a) => (Kind::Coord(*a), false, "m".to_string()),
-                What::Normal(a) => (Kind::Normal(*a), false, String::new()),
+            let (kind, space, complex, unit) = match &s.what {
+                What::Coord(a) => (Kind::Coord(*a), infer_default_space(), false, "m".to_string()),
+                What::Normal(a) => (Kind::Normal(*a), infer_default_space(), false, String::new()),
                 What::Region => {
                     // a region indicator is read on the primary mesh directly
                     let (rmodel, rmesh) = match (&base, foreign) {
-                        (Some((m, b, _)), true) => (m.clone(), b.clone()),
+                        (Some((m, b, _, _)), true) => (m.clone(), b.clone()),
                         _ => (stored.model.clone(), mesh.clone()),
                     };
                     let labels = rmodel.domains(&s.name)?;
@@ -711,15 +746,17 @@ impl Engine {
                     if !v.contains(&1.0) {
                         return invalid(format!("the region '{}' has no cells", s.name));
                     }
-                    (Kind::Const(v), false, String::new())
+                    (Kind::Const(v), infer_default_space(), false, String::new())
                 }
                 What::Material(wavelength) => {
                     let (v, unit) = self.material_values(s, *wavelength, &stored.model, &mesh)?;
-                    (Kind::Const(v), false, unit)
+                    (Kind::Const(v), infer_default_space(), false, unit)
                 }
                 What::Field => {
                     if let Some(i) = sol.cell_fields.iter().position(|f| f.name == s.name) {
                         let f = &sol.cell_fields[i];
+                        let sp = mixed_lagrange_space_for_stride(&mesh, order, f.nloc);
+                        let nloc = mesh.max_lagrange_nloc(sp);
                         if f.nloc != nloc
                             || f.re.len() != mesh.n_cells() * nloc
                             || (!f.im.is_empty() && f.im.len() != f.re.len())
@@ -733,18 +770,29 @@ impl Engine {
                                 nloc
                             ));
                         }
-                        (Kind::Cell(i), !f.im.is_empty(), f.unit.clone())
+                        (Kind::Cell(i), sp, !f.im.is_empty(), f.unit.clone())
                     } else if let Some((_, unit, vals)) = sol.flat_fields().into_iter().find(|(n, _, _)| *n == s.name) {
-                        if vals.len() != mesh.n_dofs(order) {
+                        let sp = if order <= 1 {
+                            LagrangeSpace::Order1
+                        } else {
+                            let n_ser = MixedLagrangeDofMap::new(&mesh, LagrangeSpace::Order2Serendipity).n_dofs;
+                            if vals.len() == n_ser {
+                                LagrangeSpace::Order2Serendipity
+                            } else {
+                                LagrangeSpace::Order2Tensor
+                            }
+                        };
+                        let nd = MixedLagrangeDofMap::new(&mesh, sp).n_dofs;
+                        if vals.len() != nd {
                             return invalid(format!(
                                 "the field '{}' of '{}' has {} values for {} dofs",
                                 s.name,
                                 s.physics,
                                 vals.len(),
-                                mesh.n_dofs(order)
+                                nd
                             ));
                         }
-                        (Kind::Dof(vals), false, unit)
+                        (Kind::Dof(vals), sp, false, unit)
                     } else {
                         return invalid(format!(
                             "'{}' has no field '{}' in solution {} (the fields are: {})",
@@ -757,19 +805,19 @@ impl Engine {
                 }
             };
             match &base {
-                None => base = Some((stored.model.clone(), mesh, order)),
-                Some((m, b, o)) => {
+                None => base = Some((stored.model.clone(), mesh, order, space)),
+                Some((m, b, o, sp)) => {
                     if foreign {
                         let kind = if matches!(s.what, What::Region) {
                             kind
                         } else {
-                            transfer_leaf(kind, sol, &stored.model, &mesh, order, m, b, *o, &mut stats)?
+                            transfer_leaf(kind, sol, &stored.model, &mesh, order, space, m, b, *sp, &mut stats)?
                         };
                         cross = true;
                         leaves.push(Leaf { res: res.clone(), sol: s.solution, kind, complex, unit });
                         continue;
                     }
-                    if *o != order {
+                    if *o != order || *sp != space {
                         return invalid(format!(
                             "'{}' is solved at order {order} and an earlier field at order {o}; an expression reads fields of one order",
                             s.physics
@@ -779,9 +827,11 @@ impl Engine {
             }
             leaves.push(Leaf { res: res.clone(), sol: s.solution, kind, complex, unit });
         }
-        let (model, mesh, order) = base.ok_or_else(|| Error::invalid("the expression reads no field"))?;
-        let nloc = mesh.nloc(order);
-        Ok(Prep { leaves, model, mesh, order, nloc, physics, cross_mesh: cross.then_some(stats) })
+        let (model, mesh, order, space) = base.ok_or_else(|| Error::invalid("the expression reads no field"))?;
+        let nloc = mesh.max_lagrange_nloc(space);
+        let need_dof_map = leaves.iter().any(|l| matches!(l.kind, Kind::Dof(_)));
+        let dof_map = need_dof_map.then(|| MixedLagrangeDofMap::new(&mesh, space));
+        Ok(Prep { leaves, model, mesh, order, space, nloc, dof_map, physics, cross_mesh: cross.then_some(stats) })
     }
 
     /// Parses expressions that share one leaf table (each a handle, a name or a number), resolved against the stored results.
@@ -1316,25 +1366,38 @@ impl Engine {
             "op": op, "value": v, "cell": c, "node": a, "point": p.node_point(c, a), "region": Self::region_arg(args),
             "at": "the nodes of the cells (not between them)",
         });
-        if let Some((iv, ic, ilam)) = found.interior {
-            let ipoint = p.bary_point(ic, &ilam);
+        if let Some((iv, ic, ixi)) = found.interior {
+            let ipoint = p.ref_point(ic, &ixi);
             let rel_diff = (iv - v).abs() / iv.abs().max(v.abs()).max(1.0e-30);
+            let bary_or_ref: Vec<f64> = match p.mesh.cell_type(ic) {
+                CellType::Tri => vec![1.0 - ixi[0] - ixi[1], ixi[0], ixi[1]],
+                CellType::Tet => vec![1.0 - ixi[0] - ixi[1] - ixi[2], ixi[0], ixi[1], ixi[2]],
+                _ => ixi.to_vec(),
+            };
             if use_interior {
                 out["nodal_value"] = json!(v);
                 out["value"] = json!(iv);
                 out["cell"] = json!(ic);
                 out["node"] = Value::Null;
                 out["point"] = json!(ipoint);
-                out["barycentric"] = json!(ilam);
+                if matches!(p.mesh.cell_type(ic), CellType::Tri | CellType::Tet) {
+                    out["barycentric"] = json!(bary_or_ref);
+                } else {
+                    out["ref_coords"] = json!(bary_or_ref);
+                }
                 out["at"] = json!("P2 interior (sub-sampled and Newton-refined over candidate cells)");
             } else {
-                out["interior_extremum"] = json!({
-                    "value": iv,
-                    "cell": ic,
-                    "barycentric": ilam,
-                    "point": ipoint,
-                    "rel_diff": rel_diff,
-                });
+                let mut ie = serde_json::Map::new();
+                ie.insert("value".into(), json!(iv));
+                ie.insert("cell".into(), json!(ic));
+                if matches!(p.mesh.cell_type(ic), CellType::Tri | CellType::Tet) {
+                    ie.insert("barycentric".into(), json!(bary_or_ref));
+                } else {
+                    ie.insert("ref_coords".into(), json!(bary_or_ref));
+                }
+                ie.insert("point".into(), json!(ipoint));
+                ie.insert("rel_diff".into(), json!(rel_diff));
+                out["interior_extremum"] = Value::Object(ie);
                 let sev = if rel_diff > 1.0e-4 {
                     nyx_physics::DiagnosticSeverity::Warning
                 } else {
@@ -1361,14 +1424,14 @@ impl Engine {
         let real = tree.is_real_valued(&flags);
         let (mut re, mut im, mut inside, mut cells) = (vec![], vec![], vec![], vec![]);
         let mut local = vec![C::new(0.0, 0.0); p.leaves.len() * nloc];
-        let mut dofs = vec![];
         let mut work = Vec::with_capacity(p.leaves.len());
+        let (mut sh, mut dxi) = (Vec::with_capacity(27), Vec::with_capacity(27));
         for pt in points {
-            match locate(&p.mesh, &loc, pt) {
+            match locate(&loc, pt) {
                 Some(l) => {
-                    p.gather(l.cell, &mut dofs, &mut local);
-                    let (n, _) = shape(&l.lam, p.order);
-                    let v = p.at_point(tree, &local, &n, None, &mut work);
+                    p.gather(l.cell, &mut local);
+                    lagrange_shape_into(p.mesh.cell_type(l.cell), p.space, &l.xi, &mut sh, &mut dxi);
+                    let v = p.at_point(tree, &local, &sh, None, &mut work);
                     re.push(json!(v.re));
                     im.push(json!(v.im));
                     inside.push(true);

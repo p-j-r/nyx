@@ -1707,3 +1707,388 @@ fn batch_integrate_12_modes_4_regions_4_expressions_under_15_ms() {
     assert_eq!(got["solutions"].as_array().unwrap().len(), 12);
     assert!(best_ms < 15.0, "expected < 15 ms for 12x4x4 batch integrate, took {best_ms:.3} ms");
 }
+
+// ------------------------------------------------------------------------------------------------------ native mixed-mesh reductions (Stage 3B-2b-3)
+
+fn mixed_poly(p: &[f64]) -> (f64, f64) {
+    let (x, y, z) = if p.len() == 2 { (p[0], 0.0, p[1]) } else { (p[0], p[1], p[2]) };
+    let val = 1.0 + 2.0 * x + 0.5 * y - 3.0 * z + 0.5 * x * x + x * z - z * z;
+    let bump = if p.len() == 2 {
+        10.0 - ((x - 0.37).powi(2) + (z - 0.63).powi(2))
+    } else {
+        10.0 - ((x - 0.37).powi(2) + (y - 0.63).powi(2) + (z - 0.41).powi(2))
+    };
+    (val, bump)
+}
+
+struct MixedFld {
+    id: &'static str,
+}
+
+impl Physics for MixedFld {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+    fn name(&self) -> &'static str {
+        "Mixed Field stand-in"
+    }
+    fn studies(&self) -> Vec<StudyDesc> {
+        vec![StudyDesc {
+            kind: "poly".into(),
+            name: "Polynomial".into(),
+            doc: "".into(),
+            dims: Dims::Both,
+            params: vec![],
+        }]
+    }
+    fn bc_kinds(&self) -> Vec<BcDesc> {
+        vec![]
+    }
+    fn properties(&self) -> Vec<PropDesc> {
+        vec![]
+    }
+    fn params(&self) -> Vec<ParamDesc> {
+        vec![]
+    }
+    fn fields(&self, _study: &str) -> Vec<FieldDesc> {
+        vec![FieldDesc::new("T", "K", &[], "")]
+    }
+    fn exports(&self) -> Vec<FieldLink> {
+        vec![]
+    }
+    fn imports(&self) -> Vec<FieldLink> {
+        vec![]
+    }
+    fn validate(&self, _s: &ProblemSpec, _m: &Mesh) -> Result<(), Error> {
+        Ok(())
+    }
+    fn sizing(&self, _s: &ProblemSpec, _library: Option<&Arc<femcore::material::Library>>) -> Sizing {
+        Sizing::default()
+    }
+    fn solve(&self, mesh: &Mesh, spec: &ProblemSpec, _ctx: &mut Ctx) -> Result<SolveResult, Error> {
+        use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+
+        let md = discretise_mixed(mesh)?;
+        let order = spec.order as usize;
+        let space = if order <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
+        let dm = MixedLagrangeDofMap::new(&md, space);
+        let nloc = md.max_lagrange_nloc(space);
+        let dim = md.dim;
+        let coords = md.dof_coordinates_lagrange(order);
+        assert_eq!(coords.len(), dm.n_dofs * dim);
+
+        let mut p_re = Vec::with_capacity(md.n_cells() * nloc);
+        let mut bump_re = Vec::with_capacity(md.n_cells() * nloc);
+        let mut one_re = Vec::with_capacity(md.n_cells() * nloc);
+        for c in 0..md.n_cells() {
+            let cdofs = dm.cell_dofs(c);
+            for a in 0..nloc {
+                if a < cdofs.len() {
+                    let d = cdofs[a];
+                    let (pv, bv) = mixed_poly(&coords[dim * d..dim * (d + 1)]);
+                    p_re.push(pv);
+                    bump_re.push(bv);
+                    one_re.push(1.0);
+                } else {
+                    // Poison padding slots with NaN to ensure mixed readers never touch 0..nloc past cloc.
+                    p_re.push(f64::NAN);
+                    bump_re.push(f64::NAN);
+                    one_re.push(f64::NAN);
+                }
+            }
+        }
+        let t_vals: Vec<f64> = (0..dm.n_dofs).map(|d| mixed_poly(&coords[dim * d..dim * (d + 1)]).0).collect();
+        let cf = |name: &str, re: Vec<f64>| CellField {
+            name: name.into(),
+            unit: "a.u.".into(),
+            nloc,
+            re,
+            im: vec![],
+            sample_order: Some(spec.order),
+        };
+        Ok(SolveResult {
+            physics: self.id.into(),
+            study: "poly".into(),
+            order: spec.order,
+            dim: dim as u8,
+            dofs: dm.n_dofs,
+            seconds: 0.0,
+            solutions: vec![Solution {
+                label: "only".into(),
+                fields: vec![Field {
+                    name: "T".into(),
+                    unit: "K".into(),
+                    components: vec![],
+                    values: t_vals,
+                    sample_order: Some(spec.order),
+                }],
+                cell_fields: vec![cf("p", p_re), cf("bump", bump_re), cf("one", one_re)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+}
+
+struct MixedReduceMesher;
+
+impl Mesher for MixedReduceMesher {
+    fn mesh(
+        &self,
+        geometry: &nyx_engine::facade::geom::model::FeatureList,
+        settings: &MeshSettings,
+        sizing: Option<&Sizing>,
+    ) -> Result<MeshedModel, Error> {
+        use femcore::mesh::cells::{CellMesh, CellType};
+
+        let base = FemcoreMesher.mesh(geometry, settings, sizing)?;
+        let eval = base.evaluated().clone();
+        let labels = base.labels().clone();
+        let d1 = labels.domain("r1").ok_or_else(|| Error::Invalid("missing domain r1".into()))?;
+        let d2 = labels.domain("r2").ok_or_else(|| Error::Invalid("missing domain r2".into()))?;
+
+        if geometry.dim == 2 {
+            let b_bot = labels
+                .boundary("full.bottom")
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::Invalid("missing full.bottom boundary".into()))?;
+            let mut cm = CellMesh::<2>::new();
+            cm.points = vec![
+                [0.0, 0.0], // 0
+                [1.0, 0.0], // 1
+                [1.0, 1.0], // 2
+                [0.0, 1.0], // 3
+                [2.0, 0.0], // 4
+                [2.0, 1.0], // 5
+            ];
+            cm.push_cell(CellType::Quad, &[0, 1, 2, 3], d1);
+            cm.push_cell(CellType::Tri, &[1, 4, 5], d2);
+            cm.push_cell(CellType::Tri, &[1, 5, 2], d2);
+            cm.push_facet(&[0, 1], b_bot);
+            return MeshedModel::from_exchange(Mesh::D2(cm), eval, labels, false);
+        }
+
+        let b_zmin = labels
+            .boundary("full.zmin")
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("missing full.zmin boundary".into()))?;
+        let mut cm = CellMesh::<3>::new();
+        if settings.h >= 0.08 {
+            // Coarse mesh: Hex (r1) + Prism (r2) + Tet (r2)
+            cm.points = vec![
+                [0.0, 0.0, 0.0], // 0
+                [1.0, 0.0, 0.0], // 1
+                [1.0, 1.0, 0.0], // 2
+                [0.0, 1.0, 0.0], // 3
+                [0.0, 0.0, 1.0], // 4
+                [1.0, 0.0, 1.0], // 5
+                [1.0, 1.0, 1.0], // 6
+                [0.0, 1.0, 1.0], // 7
+                [2.0, 0.0, 0.0], // 8
+                [2.0, 0.0, 1.0], // 9
+                [1.3, 0.3, 2.0], // 10
+            ];
+            cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], d1);
+            cm.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], d2);
+            cm.push_cell(CellType::Tet, &[5, 9, 6, 10], d2);
+            cm.push_facet(&[0, 3, 2, 1], b_zmin);
+        } else {
+            // Refined mesh covering the exact same volume for cross-mesh transfer tests
+            cm.points = vec![
+                [0.0, 0.0, 0.0], // 0
+                [0.5, 0.0, 0.0], // 1
+                [0.5, 1.0, 0.0], // 2
+                [0.0, 1.0, 0.0], // 3
+                [0.0, 0.0, 1.0], // 4
+                [0.5, 0.0, 1.0], // 5
+                [0.5, 1.0, 1.0], // 6
+                [0.0, 1.0, 1.0], // 7
+                [1.0, 0.0, 0.0], // 8
+                [1.0, 1.0, 0.0], // 9
+                [1.0, 0.0, 1.0], // 10
+                [1.0, 1.0, 1.0], // 11
+                [2.0, 0.0, 0.0], // 12
+                [2.0, 0.0, 1.0], // 13
+                [1.3, 0.3, 2.0], // 14
+            ];
+            cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], d1);
+            cm.push_cell(CellType::Hex, &[1, 8, 9, 2, 5, 10, 11, 6], d1);
+            cm.push_cell(CellType::Prism, &[8, 12, 9, 10, 13, 11], d2);
+            cm.push_cell(CellType::Tet, &[10, 13, 11, 14], d2);
+            cm.push_facet(&[0, 3, 2, 1], b_zmin);
+            cm.push_facet(&[1, 2, 9, 8], b_zmin);
+        }
+        MeshedModel::from_exchange(Mesh::D3(cm), eval, labels, false)
+    }
+}
+
+#[test]
+fn mixed_2d_tri_quad_nan_padded_reductions_and_edge2_boundary() {
+    let mut r = Registry::new();
+    r.register(Arc::new(MixedFld { id: "fld" })).unwrap();
+    let mut e = Engine::with(r, Arc::new(MixedReduceMesher));
+    call(&mut e, "project_new", json!({ "dim": 2, "h": 0.2 }));
+    call(&mut e, "add_rect", json!({ "name": "full", "min": [0.0, 0.0], "max": [2.0, 1.0] }));
+    call(&mut e, "add_rect", json!({ "name": "right", "min": [1.0, 0.0], "max": [2.0, 1.0] }));
+    call(
+        &mut e,
+        "add_overlay",
+        json!({ "regions": [{ "name": "r1", "input": "full" }, { "name": "r2", "input": "right" }] }),
+    );
+    call(&mut e, "add_physics", json!({ "physics": "fld", "study": "poly", "order": 2 }));
+    call(&mut e, "solve_run", json!({}));
+
+    let i1 = call(&mut e, "integrate", json!({ "expr": "p", "physics": "fld", "region": "r1" }));
+    close(num(&i1["value"]), 7.0 / 12.0, 1e-12);
+    close(num(&i1["measure"]), 1.0, 1e-12);
+
+    let i2 = call(&mut e, "integrate", json!({ "expr": "p", "physics": "fld", "region": "r2" }));
+    close(num(&i2["value"]), 49.0 / 12.0, 1e-12);
+    close(num(&i2["measure"]), 1.0, 1e-12);
+
+    let ib = call(&mut e, "integrate", json!({ "expr": "p", "physics": "fld", "boundary": "full.bottom" }));
+    close(num(&ib["value"]), 13.0 / 6.0, 1e-12);
+    close(num(&ib["measure"]), 1.0, 1e-12);
+
+    let pr = call(
+        &mut e,
+        "probe",
+        json!({ "expr": "p", "physics": "fld", "points": [[0.25, 0.75], [1.7, 0.3], [1.2, 0.8]] }),
+    );
+    assert_eq!(pr["inside"], json!([true, true, true]));
+    let vals = pr["values"].as_array().unwrap();
+    close(num(&vals[0]), mixed_poly(&[0.25, 0.75]).0, 1e-11);
+    close(num(&vals[1]), mixed_poly(&[1.7, 0.3]).0, 1e-11);
+    close(num(&vals[2]), mixed_poly(&[1.2, 0.8]).0, 1e-11);
+
+    let lc = call(
+        &mut e,
+        "line_cut",
+        json!({ "expr": "p", "physics": "fld", "from": [0.1, 0.4], "to": [1.9, 0.4], "n": 5 }),
+    );
+    let s = lc["s"].as_array().unwrap();
+    let lvals = lc["values"].as_array().unwrap();
+    assert_eq!(s.len(), 5);
+    for k in 0..5 {
+        let t = k as f64 / 4.0;
+        let x = 0.1 + t * (1.9 - 0.1);
+        close(num(&lvals[k]), mixed_poly(&[x, 0.4]).0, 1e-11);
+    }
+
+    let ex = call(&mut e, "extremum", json!({ "expr": "bump", "physics": "fld", "op": "max", "interior": true }));
+    assert!(num(&ex["value"]) > 9.99, "expected interior-refined peak ~10.0, got {}", ex["value"]);
+    assert!(ex["at"].as_str().is_some_and(|s| s.contains("P2 interior")), "got {:?}", ex["at"]);
+}
+
+#[test]
+fn mixed_3d_hex_prism_tet_nan_padded_quad4_boundary_and_cross_mesh_transfer() {
+    let mut r = Registry::new();
+    r.register(Arc::new(MixedFld { id: "fla" })).unwrap();
+    r.register(Arc::new(MixedFld { id: "flb" })).unwrap();
+    let mut e = Engine::with(r, Arc::new(MixedReduceMesher));
+    call(&mut e, "project_new", json!({ "dim": 3, "h": 0.12 }));
+    call(&mut e, "add_box", json!({ "name": "full", "min": [0.0, 0.0, 0.0], "max": [2.0, 1.0, 1.0] }));
+    call(&mut e, "add_box", json!({ "name": "right", "min": [1.0, 0.0, 0.0], "max": [2.0, 1.0, 1.0] }));
+    call(
+        &mut e,
+        "add_overlay",
+        json!({ "regions": [{ "name": "r1", "input": "full" }, { "name": "r2", "input": "right" }] }),
+    );
+    call(&mut e, "add_physics", json!({ "physics": "fla", "study": "poly", "order": 2 }));
+    call(&mut e, "add_physics", json!({ "physics": "flb", "study": "poly", "order": 2 }));
+    call(&mut e, "set_mesh", json!({ "physics": "flb", "h": 0.05 }));
+    call(&mut e, "solve_run", json!({ "physics": ["fla", "flb"] }));
+
+    // Volume integral over Hex (r1) and Prism + Tet (r2), verifying NaN padding slots never contaminate results
+    let i1 = call(&mut e, "integrate", json!({ "expr": "p", "physics": "fla", "region": "r1" }));
+    close(num(&i1["value"]), 5.0 / 6.0, 1e-12);
+    close(num(&i1["measure"]), 1.0, 1e-12);
+
+    let i2 = call(&mut e, "integrate", json!({ "expr": "p", "physics": "fla", "region": "r2" }));
+    close(num(&i2["measure"]), 0.5 + 1.0 / 6.0, 1e-12);
+
+    // Quad4 boundary integration at z = 0 on r1
+    let ib = call(&mut e, "integrate", json!({ "expr": "p", "physics": "fla", "boundary": "full.zmin" }));
+    close(num(&ib["value"]), 29.0 / 12.0, 1e-12);
+    close(num(&ib["measure"]), 1.0, 1e-12);
+
+    // Probe inside Hex, Prism, and Tet cells
+    let pr = call(
+        &mut e,
+        "probe",
+        json!({
+            "expr": "p",
+            "physics": "fla",
+            "points": [[0.25, 0.75, 0.4], [1.2, 0.2, 0.6], [1.3, 0.3, 1.5]]
+        }),
+    );
+    assert_eq!(pr["inside"], json!([true, true, true]));
+    let pvals = pr["values"].as_array().unwrap();
+    close(num(&pvals[0]), mixed_poly(&[0.25, 0.75, 0.4]).0, 1e-11);
+    close(num(&pvals[1]), mixed_poly(&[1.2, 0.2, 0.6]).0, 1e-11);
+    close(num(&pvals[2]), mixed_poly(&[1.3, 0.3, 1.5]).0, 1e-11);
+
+    // Line cut crossing Hex and Prism
+    let lc = call(
+        &mut e,
+        "line_cut",
+        json!({ "expr": "p", "physics": "fla", "from": [0.2, 0.15, 0.5], "to": [1.6, 0.15, 0.5], "n": 4 }),
+    );
+    let ls = lc["s"].as_array().unwrap();
+    let lvals = lc["values"].as_array().unwrap();
+    assert_eq!(ls.len(), 4);
+    for k in 0..4 {
+        let t = k as f64 / 3.0;
+        let x = 0.2 + t * (1.6 - 0.2);
+        close(num(&lvals[k]), mixed_poly(&[x, 0.15, 0.5]).0, 1e-11);
+    }
+
+    // Extremum with interior refinement on 3D Hex (peak 10.0 at (0.37, 0.63, 0.41))
+    let ex = call(&mut e, "extremum", json!({ "expr": "bump", "physics": "fla", "op": "max", "interior": true }));
+    assert!(num(&ex["value"]) > 9.99, "expected interior-refined peak ~10.0, got {}", ex["value"]);
+    assert!(ex["at"].as_str().is_some_and(|s| s.contains("P2 interior")), "got {:?}", ex["at"]);
+
+    // Cross-mesh transfer leaf: integrate(fla.p + flb.p), probe, and extremum
+    let x_expr = json!({
+        "op": "add",
+        "args": [
+            { "field": "p", "physics": "fla" },
+            { "field": "p", "physics": "flb" }
+        ]
+    });
+    let xi1 = call(&mut e, "integrate", json!({ "expr": x_expr, "region": "r1" }));
+    assert_eq!(xi1["cross_mesh_transfer"], json!(true));
+    assert_eq!(xi1["cross_mesh"]["missing_points"], json!(0));
+    close(num(&xi1["value"]), 2.0 * (5.0 / 6.0), 1e-11);
+
+    let xi2 = call(&mut e, "integrate", json!({ "expr": x_expr, "region": "r2" }));
+    assert_eq!(xi2["cross_mesh_transfer"], json!(true));
+    assert_eq!(xi2["cross_mesh"]["missing_points"], json!(0));
+    close(num(&xi2["value"]), 2.0 * num(&i2["value"]), 1e-11);
+
+    let xpr = call(&mut e, "probe", json!({ "expr": x_expr, "points": [[0.25, 0.75, 0.4], [1.3, 0.3, 1.5]] }));
+    assert_eq!(xpr["cross_mesh_transfer"], json!(true));
+    let xpv = xpr["values"].as_array().unwrap();
+    close(num(&xpv[0]), 2.0 * mixed_poly(&[0.25, 0.75, 0.4]).0, 1e-10);
+    close(num(&xpv[1]), 2.0 * mixed_poly(&[1.3, 0.3, 1.5]).0, 1e-10);
+
+    let xex = call(
+        &mut e,
+        "extremum",
+        json!({
+            "expr": {
+                "op": "add",
+                "args": [
+                    { "field": "bump", "physics": "fla" },
+                    { "field": "bump", "physics": "flb" }
+                ]
+            },
+            "op": "max",
+            "interior": true
+        }),
+    );
+    assert_eq!(xex["cross_mesh_transfer"], json!(true));
+    assert!(num(&xex["value"]) > 19.8, "cross-mesh bump peak = {}", xex["value"]);
+}

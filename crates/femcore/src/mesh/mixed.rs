@@ -760,6 +760,69 @@ impl MixedDiscretisation {
             .map(|i| self.quad_face_nodes[i].1)
     }
 
+    /// Curved edges as `(sorted vertex pair, node position)`, sorted by vertex pair.
+    pub fn edge_node_list(&self) -> Vec<([u32; 2], [f64; 3])> {
+        let mut v: Vec<([u32; 2], [f64; 3])> = self
+            .edge_nodes
+            .iter()
+            .filter_map(|&(e, p)| self.edges.get(e as usize).map(|&(a, b)| ([a, b], p)))
+            .collect();
+        v.sort_by_key(|e| e.0);
+        v
+    }
+
+    /// Quarter-point edges as sorted vertex pairs, sorted lexicographically.
+    pub fn qp_edge_list(&self) -> Vec<[u32; 2]> {
+        let mut v: Vec<[u32; 2]> = self
+            .qp_edges
+            .iter()
+            .filter_map(|&e| self.edges.get(e as usize).map(|&(a, b)| [a, b]))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Curved quad-face center nodes as `(canonical cyclic quad vertices, node position)`, sorted by vertices.
+    pub fn quad_face_node_list(&self) -> Vec<([u32; 4], [f64; 3])> {
+        let mut v: Vec<([u32; 4], [f64; 3])> = self
+            .quad_face_nodes
+            .iter()
+            .filter_map(|&(id, p)| {
+                if self.dim == 3 {
+                    self.quad_faces.get(id as usize).map(|&q| (q, p))
+                } else {
+                    let vs = self.cell(id as usize);
+                    (vs.len() == 4).then(|| (canonical_quad_face([vs[0], vs[1], vs[2], vs[3]]), p))
+                }
+            })
+            .collect();
+        v.sort_by_key(|q| q.0);
+        v
+    }
+
+    /// Scalar Lagrange DOF count at `order` (`Order1` when `order <= 1`, else `Order2Serendipity`).
+    pub fn n_dofs_lagrange(&self, order: usize) -> usize {
+        if order <= 1 {
+            self.n_points()
+        } else {
+            crate::fem_mixed::MixedLagrangeDofMap::new(
+                self,
+                crate::fem_mixed::LagrangeSpace::Order2Serendipity,
+            )
+            .n_dofs
+        }
+    }
+
+    /// Flattened Lagrange DOF coordinates at `order` (`n_dofs * dim`).
+    pub fn dof_coordinates_lagrange(&self, order: usize) -> Vec<f64> {
+        let space = if order <= 1 {
+            crate::fem_mixed::LagrangeSpace::Order1
+        } else {
+            crate::fem_mixed::LagrangeSpace::Order2Serendipity
+        };
+        crate::fem_mixed::MixedLagrangeDofMap::new(self, space).dof_coordinates(self)
+    }
+
     /// Whether any edge or quad face in the mesh carries curved geometry nodes.
     #[inline]
     pub fn has_curved(&self) -> bool {
@@ -1109,6 +1172,71 @@ impl MixedDiscretisation {
         }
         Ok(())
     }
+
+    /// Structural, conformity, coordinate-finiteness, positive-measure, and curved/non-simplex
+    /// Jacobian integrity check (native mixed equivalent of `SimplexMesh::check()`).
+    pub fn check(&self) -> Result<(), String> {
+        if self.dim != 2 && self.dim != 3 {
+            return Err(format!("unsupported mesh dimension {}", self.dim));
+        }
+        if self.points.is_empty() || !self.points.len().is_multiple_of(self.dim) {
+            return Err("mesh points are empty or have invalid length".into());
+        }
+        if self.n_cells() == 0 {
+            return Err("mesh has no cells".into());
+        }
+        if let Some((idx, &val)) = self.points.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(format!(
+                "non-finite point coordinate at scalar index {idx}: {val}"
+            ));
+        }
+        for &(eid, pos) in &self.edge_nodes {
+            if pos.iter().any(|v| !v.is_finite()) {
+                return Err(format!("non-finite curved edge node on edge {eid}"));
+            }
+        }
+        for &(qid, pos) in &self.quad_face_nodes {
+            if pos.iter().any(|v| !v.is_finite()) {
+                return Err(format!("non-finite curved quad-face node on id {qid}"));
+            }
+        }
+        self.validate_conforming()?;
+        if self.dim == 2 {
+            let cm = self.to_cell_mesh::<2>()?;
+            check_mixed_cells_geometry(&cm, self)?;
+        } else {
+            let cm = self.to_cell_mesh::<3>()?;
+            check_mixed_cells_geometry(&cm, self)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_mixed_cells_geometry<const D: usize>(
+    cm: &CellMesh<D>,
+    mixed: &MixedDiscretisation,
+) -> Result<(), String> {
+    for c in 0..cm.n_cells() {
+        let m = cm.measure(c);
+        if !(m.is_finite() && m > 0.0) {
+            return Err(format!(
+                "cell {c} ({:?}): non-positive measure {m:e}",
+                cm.types[c]
+            ));
+        }
+        if !mixed.cell_is_qp(c)
+            && (mixed.cell_is_curved(c) || !matches!(cm.types[c], CellType::Tri | CellType::Tet))
+        {
+            let sj = crate::meshing::pml_geom::mixed_cell_scaled_jacobian_min(cm, mixed, c);
+            if !(sj.is_finite() && sj > 0.0) {
+                return Err(format!(
+                    "cell {c} ({:?}): inverted (min scaled Jacobian {sj:e})",
+                    cm.types[c]
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1294,5 +1422,18 @@ mod tests {
         );
         let back3 = md3.to_cell_mesh::<3>().unwrap();
         assert_eq!(back3, cm3);
+        md2.check().unwrap();
+        md3.check().unwrap();
+        assert_eq!(md3.edge_node_list().len(), 2);
+        assert_eq!(md3.qp_edge_list(), vec![[5, 9]]);
+        assert_eq!(md3.quad_face_node_list().len(), 1);
+        assert_eq!(md3.n_dofs_lagrange(1), md3.n_points());
+        assert_eq!(
+            md3.dof_coordinates_lagrange(2).len(),
+            md3.n_dofs_lagrange(2) * 3
+        );
+        let mut bad = md3.clone();
+        bad.points[0] = f64::NAN;
+        assert!(bad.check().is_err());
     }
 }

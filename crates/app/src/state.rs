@@ -6,7 +6,7 @@
 
 use nyx_engine::analysis::ModeAnalysis;
 use nyx_engine::facade::physics::SolveResult;
-use nyx_engine::facade::{Display, SimplexMesh, ViewMesh};
+use nyx_engine::facade::{Display, MixedDiscretisation, ViewMesh};
 use nyx_engine::MeshedModel;
 use std::sync::Arc;
 
@@ -48,7 +48,7 @@ pub struct Doc {
     /// the engine's meshed model: the exchange mesh, the names of regions and boundaries
     pub model: Option<Arc<MeshedModel>>,
     /// the mesh in the numbering the plots read
-    pub mesh: Option<Arc<SimplexMesh>>,
+    pub mesh: Option<Arc<MixedDiscretisation>>,
     pub view: Option<Arc<ViewMesh>>,
     pub source: String,
     pub mesh_error: Option<String>,
@@ -64,8 +64,8 @@ impl Doc {
     }
 
     pub fn set_model(&mut self, model: Arc<MeshedModel>, source: &str) {
-        let mesh = model.solver_mesh();
-        self.view = Some(Arc::new(ViewMesh::from_simplex(&mesh)));
+        let mesh = model.mixed_mesh();
+        self.view = Some(Arc::new(ViewMesh::from_mixed(&mesh)));
         self.mesh = Some(mesh);
         self.model = Some(model);
         self.source = source.into();
@@ -326,10 +326,10 @@ impl ResultView {
         name: String,
         physics: Option<String>,
         result: Arc<SolveResult>,
-        mesh: &SimplexMesh,
+        mesh: &MixedDiscretisation,
     ) -> Self {
         let dim = result.dim as usize;
-        let display = Display::new(mesh, result.order as usize);
+        let display = Display::from_mixed(mesh, result.field_sample_order());
         let sols: Vec<ViewSolution> = (0..result.solutions.len())
             .map(|sol_idx| view_solution(&result, sol_idx, &result.study, dim))
             .collect();

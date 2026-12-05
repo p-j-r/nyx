@@ -2048,21 +2048,13 @@ impl App {
             format!("Mesh · error: {err}")
         } else {
             match &self.doc.mesh {
-                Some(m) => {
-                    let native_cells = self.doc.model.as_ref().map(|mm| mm.mesh().n_cells());
-                    let simplex_cells = m.n_cells();
-                    if let Some(nc) = native_cells.filter(|&nc| nc != simplex_cells) {
-                        format!("Mesh · {}D · {} points · {} native ({} simplex) cells · {} boundary facets", m.dim, m.n_points(), nc, simplex_cells, m.n_facets())
-                    } else {
-                        format!(
-                            "Mesh · {}D · {} points · {} cells · {} boundary facets",
-                            m.dim,
-                            m.n_points(),
-                            simplex_cells,
-                            m.n_facets()
-                        )
-                    }
-                }
+                Some(m) => format!(
+                    "Mesh · {}D · {} points · {} cells · {} boundary facets",
+                    m.dim,
+                    m.n_points(),
+                    m.n_cells(),
+                    m.n_facets()
+                ),
                 None => "Mesh · not built yet".into(),
             }
         };

@@ -3984,7 +3984,7 @@ mod tests {
         )
         .unwrap();
         e.call("mesh_build", &serde_json::json!({})).unwrap();
-        let mesh = e.model().unwrap().solver_mesh();
+        let mesh = e.model().unwrap().mixed_mesh();
         let mut st = State::default();
         st.refresh(&e.project().geometry);
         let v = st.preview.clone().expect("a 2D model has a preview");
