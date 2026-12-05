@@ -14,7 +14,7 @@ use nyx_physics::{Error, LabelResolver, Mesh, Sizing};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-fn sweep_end_names(axis: geom::model::Axis) -> (&'static str, &'static str) {
+pub(crate) fn sweep_end_names(axis: geom::model::Axis) -> (&'static str, &'static str) {
     match axis {
         geom::model::Axis::X => ("xmin", "xmax"),
         geom::model::Axis::Y => ("ymin", "ymax"),
@@ -260,7 +260,7 @@ impl MeshedModel {
     }
 }
 
-fn resolve_domains(labels: &LabelMap, pattern: &str) -> Result<Vec<i32>, Error> {
+pub(crate) fn resolve_domains(labels: &LabelMap, pattern: &str) -> Result<Vec<i32>, Error> {
     let mut v: Vec<i32> = vec![];
     for item in pattern.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let before = v.len();

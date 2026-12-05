@@ -265,7 +265,7 @@ impl Physics for Ems {
                     ParamDesc::boolean(
                         "exclude_static",
                         "Exclude zero-frequency static modes",
-                        true,
+                        false,
                         "filter out near-zero-frequency curl-free/DC static modes (f < 1e-6 * f_search) before taking n_modes",
                     ),
                     ParamDesc::boolean("dispersive", "Dispersive QNM solver", false, "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization"),

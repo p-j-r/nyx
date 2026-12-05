@@ -8,14 +8,16 @@ use crate::meshing::MeshedModel;
 use femcore::material::{isotropic_stiffness, rotate_m6_textbook, stiffness_global, Anisotropy, Library, M6};
 use femcore::optical::C0;
 use nyx_analysis::{
-    fit_pce, network_with_params, optomechanics_with_stokes_meshes, tls_participation_quasi_electrostatic,
-    uq_cqed_with_companion_and_params, Analysis, BeamOverlapAnalysis, CapacitanceMatrixAnalysis, EprAnalysis,
-    FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis, ModeAnalysis, NetworkAnalysis,
-    OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec,
-    PiezoResonatorAnalysis, PolarizationAnalysis, TlsParticipationAnalysis, UqCqedAnalysis,
+    fit_pce, network_with_params, optomechanics_scan_modes, optomechanics_with_stokes_meshes,
+    tls_participation_quasi_electrostatic, uq_cqed_with_companion_and_params, Analysis, BeamOverlapAnalysis,
+    CapacitanceMatrixAnalysis, EprAnalysis, FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis,
+    ModeAnalysis, ModeVolumeAnalysis, NetworkAnalysis, OptomechanicsAnalysis, OptomechanicsDomainMat,
+    OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec, PiezoResonatorAnalysis, PolarizationAnalysis,
+    ThermoOpticAnalysis, TlsParticipationAnalysis, UqCqedAnalysis,
 };
 use nyx_physics::{
-    CapacitanceMatrixData, CircuitRom, Ctx, Error, LabelResolver, ProblemSpec, Registry, SolveResult, TransferredField,
+    CapacitanceMatrixData, CircuitRom, Ctx, Error, LabelResolver, MaterialAssign, ProblemSpec, Registry, SolveResult,
+    TransferredField,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -42,6 +44,49 @@ fn infer_spec_opt_freq_hz(spec: &ProblemSpec) -> Option<f64> {
         .or_else(|| spec.params.get("f_search"))
         .and_then(Value::as_f64)
         .filter(|f| *f > 0.0 && f.is_finite())
+}
+
+fn sample_dfs_temperature_for_model(
+    dfs_model: &MeshedModel,
+    dfs_res: &SolveResult,
+    target_model: &MeshedModel,
+    target_result: &SolveResult,
+) -> Option<Vec<f64>> {
+    let t_vals = extract_dfs_temperature_values(dfs_res)?;
+    let dfs_mixed = dfs_model.result_mixed_mesh(dfs_res);
+    let target_mixed = target_model.result_mixed_mesh(target_result);
+    let same_mesh = femcore::transfer::same_mixed_mesh(&dfs_mixed, &target_mixed);
+    let target_order = target_result.field_sample_order();
+    let target_space = if target_order <= 1 {
+        femcore::fem_mixed::LagrangeSpace::Order1
+    } else {
+        femcore::fem_mixed::LagrangeSpace::Order2Serendipity
+    };
+    let target_ndof = femcore::fem_mixed::MixedLagrangeDofMap::new(&target_mixed, target_space).n_dofs;
+    if same_mesh && (t_vals.len() == target_ndof || t_vals.len() == target_mixed.n_points()) {
+        return Some(t_vals);
+    }
+    let tf = TransferredField {
+        physics: "dfs".into(),
+        field: "temperature".into(),
+        mesh: dfs_model.mesh().clone(),
+        discretisation: None,
+        mixed_discretisation: Some(dfs_mixed),
+        domain_names: dfs_model.domain_name_map(),
+        boundary_names: dfs_model.boundary_name_map(),
+        order: dfs_res.field_sample_order(),
+        components: 1,
+        values: t_vals,
+        cell_fields: vec![],
+    };
+    if let Ok(sampled) =
+        tf.sample_dofs_mixed(&target_mixed, &target_model.domain_name_map(), femcore::fem_mixed::LagrangeSpace::Order1)
+    {
+        if !sampled.values.is_empty() && sampled.found.iter().any(|&ok| ok) {
+            return Some(sampled.values);
+        }
+    }
+    None
 }
 
 fn extract_dfs_temperature_values(dfs_res: &SolveResult) -> Option<Vec<f64>> {
@@ -89,44 +134,7 @@ pub(crate) fn populate_optomechanics_options_from_specs(
 
     if opts.temperature_field.is_none() && opts.temperature_k.is_none() {
         if let Some((dfs_model, dfs_res)) = dfs_pair {
-            if let Some(t_vals) = extract_dfs_temperature_values(dfs_res) {
-                let dfs_mixed = dfs_model.result_mixed_mesh(dfs_res);
-                let mech_mixed = mech_model.result_mixed_mesh(mech_result);
-                let same_mesh = femcore::transfer::same_mixed_mesh(&dfs_mixed, &mech_mixed);
-                let target_order = mech_result.field_sample_order();
-                let target_space = if target_order <= 1 {
-                    femcore::fem_mixed::LagrangeSpace::Order1
-                } else {
-                    femcore::fem_mixed::LagrangeSpace::Order2Serendipity
-                };
-                let target_ndof = femcore::fem_mixed::MixedLagrangeDofMap::new(&mech_mixed, target_space).n_dofs;
-                if same_mesh && t_vals.len() == target_ndof {
-                    opts.temperature_field = Some(t_vals);
-                } else {
-                    let tf = TransferredField {
-                        physics: "dfs".into(),
-                        field: "temperature".into(),
-                        mesh: dfs_model.mesh().clone(),
-                        discretisation: None,
-                        mixed_discretisation: Some(dfs_mixed),
-                        domain_names: dfs_model.domain_name_map(),
-                        boundary_names: dfs_model.boundary_name_map(),
-                        order: dfs_res.field_sample_order(),
-                        components: 1,
-                        values: t_vals,
-                        cell_fields: vec![],
-                    };
-                    if let Ok(sampled) = tf.sample_dofs_mixed(
-                        &mech_mixed,
-                        &mech_model.domain_name_map(),
-                        femcore::fem_mixed::LagrangeSpace::Order1,
-                    ) {
-                        if !sampled.values.is_empty() && sampled.found.iter().any(|&ok| ok) {
-                            opts.temperature_field = Some(sampled.values);
-                        }
-                    }
-                }
-            }
+            opts.temperature_field = sample_dfs_temperature_for_model(dfs_model, dfs_res, mech_model, mech_result);
         }
     }
 
@@ -303,6 +311,8 @@ pub fn analyses() -> Vec<Box<dyn Analysis>> {
         Box::new(UqCqedAnalysis),
         Box::new(FarFieldAnalysis),
         Box::new(BeamOverlapAnalysis),
+        Box::new(ThermoOpticAnalysis),
+        Box::new(ModeVolumeAnalysis),
         Box::new(OptomechanicsAnalysis),
     ]
 }
@@ -707,7 +717,14 @@ impl Engine {
                 result.study
             )));
         }
-        let mut v = a.run_with_params(model.mesh(), &result, params)?;
+        let enriched_params;
+        let effective_params = if matches!(analysis, "thermo_optic" | "mode_volume") {
+            enriched_params = self.populate_optical_post_params(analysis, physics, &model, &result, params);
+            &enriched_params
+        } else {
+            params
+        };
+        let mut v = a.run_with_params(model.mesh(), &result, effective_params)?;
         if let Some(o) = v.as_object_mut() {
             o.insert("analysis".into(), json!(analysis));
             o.insert("physics".into(), json!(physics));
@@ -1029,15 +1046,26 @@ impl Engine {
         );
 
         let stokes_pair = stokes_slot.as_ref().map(|(_, sm, sr, _)| (sm.mesh().as_ref(), sr.as_ref()));
-        let rep = optomechanics_with_stokes_meshes(
-            opt_model.mesh(),
-            &opt_result,
-            stokes_pair,
-            mech_model.mesh(),
-            &mech_result,
-            &opts,
-        )?;
-        let mut v = rep.to_json();
+        let mut v = if opts.scan_modes {
+            optomechanics_scan_modes(
+                opt_model.mesh(),
+                &opt_result,
+                stokes_pair,
+                mech_model.mesh(),
+                &mech_result,
+                &opts,
+            )?
+        } else {
+            optomechanics_with_stokes_meshes(
+                opt_model.mesh(),
+                &opt_result,
+                stokes_pair,
+                mech_model.mesh(),
+                &mech_result,
+                &opts,
+            )?
+            .to_json()
+        };
         let combined_stale = self.is_stale(&opt_phys) || self.is_stale(&mech_phys);
         let validated = if opt_phys != mech_phys {
             self.validated_of(&[opt_phys.clone(), mech_phys.clone()])
@@ -1324,6 +1352,172 @@ impl Engine {
 
         let report = fit_pce(&params, &samples, &values, &opts)?;
         serde_json::to_value(&report).map_err(|e| Error::invalid(format!("serialize PceReport: {e}")))
+    }
+
+    fn populate_optical_post_params(
+        &self,
+        analysis: &str,
+        physics: &str,
+        model: &MeshedModel,
+        result: &SolveResult,
+        params: &Value,
+    ) -> Value {
+        let mut obj = params.as_object().cloned().unwrap_or_default();
+
+        let dn_entry = obj.entry("domain_names").or_insert_with(|| json!({}));
+        if let Some(dn_map) = dn_entry.as_object_mut() {
+            for (id, name) in model.domain_name_map() {
+                dn_map.entry(id.to_string()).or_insert_with(|| json!(name));
+            }
+        }
+
+        let spec_opt = self.project.spec(physics);
+        let sol_idx = obj.get("solution").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let is_freq_eig =
+            matches!(result.study.as_str(), "cavity" | "axisymmetric_modes" | "bloch_bands" | "eigenfrequency");
+        let inferred_lam = obj
+            .get("wavelength_m")
+            .and_then(Value::as_f64)
+            .or_else(|| obj.get("wavelength_um").and_then(Value::as_f64).map(|u| u * 1.0e-6))
+            .or_else(|| result.scalar("wavelength"))
+            .or_else(|| {
+                is_freq_eig
+                    .then(|| result.solutions.get(sol_idx))
+                    .flatten()
+                    .and_then(|s| s.eigenvalue.map(|e| e[0]).or(s.value))
+                    .filter(|f| *f > 0.0 && f.is_finite())
+                    .map(|f| C0 / f)
+            })
+            .or_else(|| {
+                spec_opt.and_then(|s| {
+                    s.study
+                        .params
+                        .get("wavelength")
+                        .and_then(Value::as_f64)
+                        .filter(|w| *w > 0.0 && w.is_finite())
+                        .or_else(|| infer_spec_opt_freq_hz(s).map(|f| C0 / f))
+                })
+            });
+        if !obj.contains_key("wavelength_m") && !obj.contains_key("wavelength_um") {
+            if let Some(lam) = inferred_lam.filter(|w| w.is_finite() && *w > 0.0) {
+                obj.insert("wavelength_m".into(), json!(lam));
+            }
+        }
+
+        let lib = self.library().ok();
+        let mut mat_ref_temp: Option<f64> = None;
+        if let Some(spec) = spec_opt {
+            let mut pml_domains = BTreeSet::new();
+            for bc in &spec.bcs {
+                if bc.kind == "pml" {
+                    if let Ok(ids) = LabelResolver::domains(model, &bc.on) {
+                        pml_domains.extend(ids);
+                    }
+                }
+            }
+            let t_eval = obj
+                .get("t_ref_k")
+                .and_then(Value::as_f64)
+                .or_else(|| spec.params.get("temperature").and_then(Value::as_f64))
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .unwrap_or(293.15);
+
+            let mut dn_dt_by_id: std::collections::BTreeMap<i32, f64> = std::collections::BTreeMap::new();
+            for (region, assign) in &spec.materials {
+                let Ok(ids) = LabelResolver::domains(model, region) else { continue };
+                match assign {
+                    MaterialAssign::Named(name) | MaterialAssign::Oriented { material: name, .. } => {
+                        if let Some(lib_ref) = lib.as_ref() {
+                            if let Ok(mat) = lib_ref.require(name) {
+                                if let Some(opt) = mat.optical.as_ref() {
+                                    mat_ref_temp.get_or_insert(opt.reference_temperature);
+                                    let lam = inferred_lam.unwrap_or(1.55e-6);
+                                    let slope = match (
+                                        opt.nk(0, lam, Some(t_eval + 0.5)),
+                                        opt.nk(0, lam, Some(t_eval - 0.5)),
+                                    ) {
+                                        (Ok(hi), Ok(lo)) => hi.0 - lo.0,
+                                        _ => opt.axes.model(0).dn_dt,
+                                    };
+                                    for id in ids {
+                                        dn_dt_by_id.insert(id, slope);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    MaterialAssign::Props(m) => {
+                        if let Some(&slope) = m.get("dn_dT").or_else(|| m.get("dn_dt")) {
+                            for id in ids {
+                                dn_dt_by_id.insert(id, slope);
+                            }
+                        }
+                    }
+                    MaterialAssign::PropsTensor(_) => {}
+                }
+            }
+
+            let mut ctx = Ctx::new(model);
+            ctx.library = lib;
+            ctx.temperature = Some(t_eval);
+            ctx.wavelength = inferred_lam;
+            let props = self.registry.get(physics).map(|p| p.properties()).unwrap_or_default();
+            if let Ok(mats) = nyx_physics::decode::materials_by_label(spec, &ctx, &props) {
+                let dm_entry = obj.entry("domain_materials").or_insert_with(|| json!({}));
+                if let Some(dm_map) = dm_entry.as_object_mut() {
+                    for d in &model.labels().domains {
+                        let eps_r = if let Some(t) = mats.aniso.get(&d.id).and_then(|an| an.permittivity.as_ref()) {
+                            let an = &mats.aniso[&d.id];
+                            let g = femcore::material::tensor_global(t, an.euler_deg);
+                            (g[0][0] + g[1][1] + g[2][2]) / 3.0
+                        } else {
+                            mats.get(d.id, "eps_r").or_else(|| mats.get(d.id, "n").map(|n| n * n)).unwrap_or(1.0)
+                        };
+                        let dn_dt = dn_dt_by_id.get(&d.id).copied().unwrap_or(0.0);
+                        let is_pml = pml_domains.contains(&d.id);
+                        let entry = dm_map.entry(d.name.clone()).or_insert_with(|| json!({}));
+                        if let Some(mobj) = entry.as_object_mut() {
+                            mobj.entry("eps_r").or_insert_with(|| json!(eps_r));
+                            if dn_dt != 0.0 {
+                                mobj.entry("dn_dT").or_insert_with(|| json!(dn_dt));
+                            }
+                            if is_pml {
+                                mobj.entry("is_pml").or_insert_with(|| json!(true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if analysis == "thermo_optic" {
+            if !obj.contains_key("t_ref_k") {
+                if let Some(tref) = spec_opt
+                    .and_then(|s| s.params.get("temperature").and_then(Value::as_f64))
+                    .or(mat_ref_temp)
+                    .filter(|t| t.is_finite() && *t > 0.0)
+                {
+                    obj.insert("t_ref_k".into(), json!(tref));
+                }
+            }
+            let has_temp_override = obj.contains_key("temperature_field")
+                || obj.contains_key("delta_t_field")
+                || obj.contains_key("delta_t_k");
+            if !has_temp_override {
+                if let Some(dfs_slot) = self.results.get("dfs") {
+                    if let Some(sampled) = sample_dfs_temperature_for_model(
+                        dfs_slot.model.as_ref(),
+                        dfs_slot.result.as_ref(),
+                        model,
+                        result,
+                    ) {
+                        obj.insert("temperature_field".into(), json!(sampled));
+                    }
+                }
+            }
+        }
+
+        Value::Object(obj)
     }
 }
 

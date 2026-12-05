@@ -2081,15 +2081,7 @@ pub fn assemble_emw_eigen(mesh: &Discretisation, problem: &Problem) -> Result<Em
 pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
     let (kc, mc, g_red, g_h, sigma, n_modes) = (&asm.kc, &asm.mc, &asm.g_red, &asm.g_h, asm.sigma, asm.n_modes);
     let use_mixed_fp32 = asm.solver == "mixed_fp32";
-    let n_extra_static = if asm.exclude_static {
-        if !asm.periodic_node_relations.is_empty() {
-            3
-        } else {
-            1
-        }
-    } else {
-        0
-    };
+    let n_extra_static = if asm.exclude_static && !asm.periodic_node_relations.is_empty() { 3 } else { 0 };
     let mut tl = Instant::now();
     // eigenvalue lambda = k0^2: K x = lambda M x
     let mut freqs: Vec<(C, usize)> = vec![];
@@ -2151,7 +2143,8 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
                 freqs.push((c(f.re, 0.0), i));
             }
             if freqs.len() > n_modes {
-                freqs.sort_by(|a, b| (a.0.re - asm.f0).abs().total_cmp(&(b.0.re - asm.f0).abs()));
+                let f0_sq = asm.f0 * asm.f0;
+                freqs.sort_by(|a, b| (a.0.re * a.0.re - f0_sq).abs().total_cmp(&(b.0.re * b.0.re - f0_sq).abs()));
                 freqs.truncate(n_modes);
             }
             vectors = unscaled;
@@ -2226,7 +2219,8 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
                 freqs.push((f, i));
             }
             if freqs.len() > n_modes {
-                freqs.sort_by(|a, b| (a.0.re - asm.f0).abs().total_cmp(&(b.0.re - asm.f0).abs()));
+                let f0_sq = asm.f0 * asm.f0;
+                freqs.sort_by(|a, b| (a.0.re * a.0.re - f0_sq).abs().total_cmp(&(b.0.re * b.0.re - f0_sq).abs()));
                 freqs.truncate(n_modes);
             }
             vectors = unscaled;
@@ -2276,7 +2270,8 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
             freqs.push((c(f_re, 0.0), i));
         }
         if freqs.len() > n_modes {
-            freqs.sort_by(|a, b| (a.0.re - asm.f0).abs().total_cmp(&(b.0.re - asm.f0).abs()));
+            let f0_sq = asm.f0 * asm.f0;
+            freqs.sort_by(|a, b| (a.0.re * a.0.re - f0_sq).abs().total_cmp(&(b.0.re * b.0.re - f0_sq).abs()));
             freqs.truncate(n_modes);
         }
         vectors = pairs.vectors.iter().map(|v| v.iter().map(|&x| c(x, 0.0)).collect()).collect();
@@ -2342,7 +2337,8 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
             freqs.push((f, i));
         }
         if freqs.len() > n_modes {
-            freqs.sort_by(|a, b| (a.0.re - asm.f0).abs().total_cmp(&(b.0.re - asm.f0).abs()));
+            let f0_sq = asm.f0 * asm.f0;
+            freqs.sort_by(|a, b| (a.0.re * a.0.re - f0_sq).abs().total_cmp(&(b.0.re * b.0.re - f0_sq).abs()));
             freqs.truncate(n_modes);
         }
         vectors = pairs.vectors.clone();

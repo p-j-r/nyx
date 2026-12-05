@@ -59,7 +59,7 @@ fn expr_schema(doc: &str) -> Value {
 fn object(doc: &str) -> Value {
     json!({ "type": "object", "description": doc })
 }
-fn sensitivity_objective_schema() -> Value {
+fn leaf_sensitivity_objective_schema() -> Value {
     json!({
         "type": "object",
         "description": "scalar objective differentiated by discrete adjoint or modal sensitivity (`eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, or `field_power`)",
@@ -99,6 +99,52 @@ fn sensitivity_objective_schema() -> Value {
         },
         "required": ["kind"],
         "additionalProperties": false
+    })
+}
+
+fn sensitivity_objective_schema() -> Value {
+    json!({
+        "oneOf": [
+            leaf_sensitivity_objective_schema(),
+            {
+                "type": "object",
+                "description": "weighted linear combination sum_k w_k J_k of scalar or composite objectives",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["weighted_sum"] },
+                    "terms": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "weight": number("scalar weight w_k (default 1.0)"),
+                                "objective": { "type": "object", "description": "sub-objective (scalar or composite)" }
+                            },
+                            "required": ["objective"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["kind", "terms"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "description": "smooth log-sum-exp lower envelope m - (1/alpha) ln sum_k exp(-alpha (J_k - m)) for minimax / multi-frequency / dual-polarization design",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["smooth_min"] },
+                    "alpha": number("sharpness parameter alpha > 0 (default 20.0)"),
+                    "terms": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "object", "description": "sub-objective (scalar or composite)" }
+                    }
+                },
+                "required": ["kind", "terms"],
+                "additionalProperties": false
+            }
+        ],
+        "description": "scalar or composite objective (`weighted_sum`, `smooth_min`) differentiated by discrete adjoint or modal sensitivity"
     })
 }
 
@@ -400,6 +446,8 @@ impl Engine {
                 schema(vec![("physics", phys()), ("region", text("region name")), ("material", json!({ "oneOf": [{ "type": "string" }, { "type": "object" }], "description": "material name, { material, euler_deg }, or inline scalar/tensor property map (scalar, [xx, yy, zz], [xx, yy, zz, xy, xz, yz], or symmetric 3x3 matrix)" }))], &["physics", "region", "material"])),
             cmd("add_condition", "Add a boundary or domain condition", "`on` is a selector over the geometry (`outer & plane(x = 0)`), a boundary name or a region name.", Edit,
                 schema(vec![("physics", phys()), ("on", text("selector, boundary or region")), ("kind", text("condition kind (see describe_physics)")), ("params", object("condition parameters"))], &["physics", "on", "kind"])),
+            cmd("set_condition", "Add or update a boundary or domain condition", "Updates an existing condition (by `index`, or matching `kind` and `on`) or appends a new one when no matching condition exists.", Edit,
+                schema(vec![("physics", phys()), ("on", text("selector, boundary or region")), ("kind", text("condition kind (see describe_physics)")), ("params", object("condition parameters")), ("index", int("optional 0-based condition index to replace directly"))], &["physics", "on", "kind"])),
             cmd("remove_condition", "Remove a condition", "By its position (from 0) in the physics' list, as project_info shows.", Edit, schema(vec![("physics", phys()), ("index", int("position from 0"))], &["physics", "index"])),
             cmd("set_physics_params", "Set the options of a physics", "", Edit, schema(vec![("physics", phys()), ("params", object("physics options"))], &["physics", "params"])),
             cmd("remove_physics", "Remove a physics from the project", "", Edit, schema(vec![("physics", phys())], &["physics"])),
@@ -437,6 +485,25 @@ impl Engine {
                     ("layer_bbox", boolean("when true (default), return bbox over imported layers only; when false, return full top-cell bbox")),
                     ("lateral_pad", number("non-negative lateral buffer margin in metres added around the returned bbox, default 0")),
                 ], &["path", "layers"])),
+            cmd("add_lattice", "Add a 2D or 3D photonic-crystal lattice", "Expands into `Circle`/`Rect` (2D) or `Cylinder`/`Box` (3D when `height` is given) primitives and an optional `Union` feature without adding new `geom::Op` variants. Supports `hexagonal`, `square`, and `rectangular` grids with optional `omit` defects and per-site `shift` offsets.", Edit,
+                schema(vec![
+                    ("name", text("base feature name (and union name when union is true), default \"lattice\"")),
+                    ("kind", json!({ "type": "string", "enum": ["hexagonal", "square", "rectangular"], "description": "lattice type, default \"hexagonal\"" })),
+                    ("pitch", number("lattice constant a in metres (required for square/hexagonal; optional default for rectangular)")),
+                    ("pitch_x", number("x lattice constant in metres for rectangular lattices")),
+                    ("pitch_y", number("y (3D) or z (2D) lattice constant in metres for rectangular lattices")),
+                    ("nx", int("number of sites along the first lattice vector (>= 1)")),
+                    ("ny", int("number of sites along the second lattice vector (>= 1)")),
+                    ("origin", json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "origin [x0, y0] (3D) or [x0, z0] (2D) in metres, default [0, 0]" })),
+                    ("shape", json!({ "type": "string", "enum": ["circle", "rect"], "description": "site geometry: \"circle\" (default) or \"rect\"" })),
+                    ("radius", number("radius in metres when shape is \"circle\"")),
+                    ("size", json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "extent [wx, wy_or_wz] in metres when shape is \"rect\"" })),
+                    ("omit", json!({ "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }, "description": "optional [i, j] integer lattice indices to omit (e.g. L3 or W1 defects)" })),
+                    ("shift", json!({ "type": "array", "items": { "type": "object", "properties": { "ij": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }, "dx": { "type": "number" }, "dy": { "type": "number" } }, "required": ["ij"] }, "description": "optional per-site positional offsets { ij: [i, j], dx, dy } in metres" })),
+                    ("height", number("3D projects: extrusion height along +z in metres")),
+                    ("z0", number("3D projects: base z elevation in metres, default 0")),
+                    ("union", boolean("combine generated sites into one Union feature named `name`, default true")),
+                ], &["nx", "ny"])),
             cmd("add_chip_stack", "Add a 3D chip dielectric stack", "Constructs a 3D chip dielectric stack (`VacBot`, `Si`, `VacTop` boxes and `Overlay`) over a 2D `[xmin, ymin, xmax, ymax]` bounding box (explicitly given or inferred from existing 2D/sheet features in the project), expanded laterally by `lateral_pad >= 0`.", Edit,
                 schema(vec![
                     ("bbox", json!({ "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "optional unpadded 2D bounding box [xmin, ymin, xmax, ymax] in metres; omit to infer from existing 2D/sheet features" })),
@@ -538,13 +605,14 @@ impl Engine {
             cmd("sweep_table", "The table of a sweep", "Applies the points that have finished and returns one row per point: its label and edits, its state (`queued`, `running`, `done`, `skipped_invalid_geometry`, `cancelled`, `failed`), the numbers of each physics solved (eigenvalues, values, numeric scalars), the unknowns and cells, the seconds and the run it was recorded as, plus `skipped_invalid_geometry` counts and optional HDF5 `checkpoint_path` when running QMC/checkpointed sweeps. With `wait_s` it waits up to that many seconds for the points to finish (`complete` says whether they all have). Without `sweep` it lists the sweeps of this session.", Read,
                 schema(vec![("sweep", int("the sweep's number")), ("wait_s", number("longest wait in seconds, default 0"))], &[])),
             cmd("sweep_cancel", "Cancel the points of a sweep that have not finished", "Queued points never run; a running one stops at its next check.", Expensive, schema(vec![("sweep", int("the sweep's number"))], &["sweep"])),
-            cmd("sensitivity_run", "Compute discrete adjoint sensitivities", "Evaluates the scalar objective `J(p)` and its exact discrete adjoint, modal, or analytical Redheffer EME sensitivity gradient `dJ/dp` across named CAD parameters (`param_var`, via harmonic mesh-velocity extension), scalar material properties (`material_scalar`), EME segment lengths (`eme_segment_length`, via `dP_c/dL_c = -j beta_c P_c`), and Helmholtz-filtered SIMP/RAMP/optical cellwise densities (`topology_density`) without finite-difference solve loops (ADR 140, ADR 142).", Expensive,
+            cmd("sensitivity_run", "Compute discrete adjoint sensitivities", "Evaluates the scalar or composite (`weighted_sum`, `smooth_min`) objective `J(p)` and its exact discrete adjoint, modal, or analytical Redheffer EME sensitivity gradient `dJ/dp` across named CAD parameters (`param_var`, via harmonic mesh-velocity extension), scalar material properties (`material_scalar`), EME segment lengths (`eme_segment_length`, via `dP_c/dL_c = -j beta_c P_c`), and Helmholtz-filtered SIMP/RAMP/optical cellwise densities (`topology_density`) without finite-difference solve loops (ADR 140, ADR 142). Pass `fd_check` (`true` or `{ step, params? }`) to spot-check central finite differences against the adjoint gradient.", Expensive,
                 schema(vec![
                     ("physics", phys()),
                     ("objective", sensitivity_objective_schema()),
                     ("params", design_params_schema()),
                     ("shape_step_rel", number("optional relative CAD step size for harmonic boundary velocity extraction, default 1e-6")),
                     ("include_densities", boolean("include projected physical densities in the reply when topology parameters are present, default true")),
+                    ("fd_check", json!({ "oneOf": [{ "type": "boolean" }, { "type": "object", "properties": { "step": number("finite-difference perturbation step h > 0"), "params": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "optional 0-based flat parameter indices to finite-difference" } }, "additionalProperties": false }], "description": "optional central finite-difference spot-check against the adjoint gradient" })),
                 ], &["objective", "params"])),
             cmd("optimize_run", "Run gradient-based shape, material, or topology optimization", "Optimizes CAD geometry parameters, scalar material properties, EME propagation segment lengths (`eme_segment_length`), or unstructured Helmholtz-filtered cellwise topology densities using `lbfgs`, `ncg` (Polak-Ribiere+), or constrained `mma` (method of moving asymptotes) driven by exact discrete adjoint / analytical Redheffer gradients, optional Heaviside `beta` continuation stages, and modal eigenvector tracking (ADR 140, ADR 142). Stores the final solved result (attaching `topology_density` when present) and optionally writes a JSON checkpoint to `checkpoint_path`.", Expensive,
                 schema(vec![
@@ -955,7 +1023,7 @@ impl Engine {
                 geometry::remove_param(&mut self.project.geometry, get_str(args, "name")?)?;
                 ok()
             }
-            "geometry_names" => geometry::names(&self.project.geometry),
+            "geometry_names" => self.geometry_names(),
             "list_physics" => Ok(json!(self.registry.ids().iter().map(|id| {
                 let p = self.registry.get(id).expect("listed");
                 json!({ "physics": id, "name": p.name(), "studies": p.studies().iter().map(|s| s.kind.clone()).collect::<Vec<_>>(), "in_project": self.project.spec(id).is_some() })
@@ -984,14 +1052,43 @@ impl Engine {
                 ok()
             }
             "add_condition" => {
+                let physics = get_str(args, "physics")?.to_string();
                 let bc = BcSpec {
                     on: get_str(args, "on")?.into(),
                     kind: get_str(args, "kind")?.into(),
                     params: args.get("params").cloned().unwrap_or(Value::Null),
                 };
-                let spec = self.project.need_spec(get_str(args, "physics")?)?;
+                self.validate_condition(&physics, &bc)?;
+                let spec = self.project.need_spec(&physics)?;
                 spec.bcs.push(bc);
                 Ok(json!({ "index": spec.bcs.len() - 1 }))
+            }
+            "set_condition" => {
+                let physics = get_str(args, "physics")?.to_string();
+                let bc = BcSpec {
+                    on: get_str(args, "on")?.into(),
+                    kind: get_str(args, "kind")?.into(),
+                    params: args.get("params").cloned().unwrap_or(Value::Null),
+                };
+                self.validate_condition(&physics, &bc)?;
+                let explicit_idx = match args.get("index").filter(|v| !v.is_null()) {
+                    Some(v) => Some(v.as_u64().ok_or_else(|| Error::invalid("`index` must be a whole number"))? as usize),
+                    None => None,
+                };
+                let spec = self.project.need_spec(&physics)?;
+                if let Some(i) = explicit_idx {
+                    if i >= spec.bcs.len() {
+                        return Err(Error::invalid(format!("there is no condition {i} (there are {})", spec.bcs.len())));
+                    }
+                    spec.bcs[i] = bc;
+                    Ok(json!({ "index": i, "replaced": true }))
+                } else if let Some(i) = spec.bcs.iter().position(|b| b.kind == bc.kind && b.on == bc.on) {
+                    spec.bcs[i] = bc;
+                    Ok(json!({ "index": i, "replaced": true }))
+                } else {
+                    spec.bcs.push(bc);
+                    Ok(json!({ "index": spec.bcs.len() - 1, "replaced": false }))
+                }
             }
             "remove_condition" => {
                 let i = get_u64(args, "index")? as usize;
@@ -1024,11 +1121,9 @@ impl Engine {
                 ok()
             }
             "set_coupled_loop" => self.set_coupled_loop(args),
-            "check_project" => {
-                self.project.check(&self.registry)?;
-                ok()
-            }
+            "check_project" => self.check_project_cmd(),
             "import_gds" => self.import_gds(args),
+            "add_lattice" => self.add_lattice(args),
             "add_chip_stack" => self.add_chip_stack(args),
             "set_mesh" => self.set_mesh(args),
             "mesh_build" => {
@@ -1360,6 +1455,634 @@ impl Engine {
             "the geometry has no region '{region}' (the regions are: {}); add the overlay first",
             names.join(", ")
         )))
+    }
+
+    fn geometry_names(&self) -> R {
+        let mut v = geometry::names(&self.project.geometry)?;
+        let mut sweep_ends: Vec<String> = Vec::new();
+        if self.project.mesh.sweep.is_some() {
+            let (lo, hi) = crate::meshing::sweep_end_names(self.project.mesh.resolved_sweep_axis());
+            sweep_ends.push(lo.to_string());
+            sweep_ends.push(hi.to_string());
+        }
+        for ms in self.project.mesh_by_physics.values() {
+            if ms.sweep.is_some() {
+                let (lo, hi) = crate::meshing::sweep_end_names(ms.resolved_sweep_axis());
+                for s in [lo, hi] {
+                    if !sweep_ends.iter().any(|x| x == s) {
+                        sweep_ends.push(s.to_string());
+                    }
+                }
+            }
+        }
+        if !sweep_ends.is_empty() {
+            if let Some(arr) = v.get_mut("boundaries").and_then(Value::as_array_mut) {
+                for s in &sweep_ends {
+                    if !arr.iter().any(|x| x.as_str() == Some(s.as_str())) {
+                        arr.push(json!(s));
+                    }
+                }
+                let mut sorted: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                sorted.sort_unstable();
+                sorted.dedup();
+                *arr = sorted.into_iter().map(Value::String).collect();
+            }
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("sweep_ends".into(), json!(sweep_ends));
+            }
+        }
+        Ok(v)
+    }
+
+    fn validate_condition(&self, physics: &str, bc: &BcSpec) -> Result<(), Error> {
+        let p = crate::physics_for(&self.registry, physics)?;
+        let spec = self.project.spec(physics).ok_or_else(|| {
+            let have = self.project.physics.iter().map(|s| s.physics.as_str()).collect::<Vec<_>>().join(", ");
+            Error::invalid(format!(
+                "the project has no physics '{physics}' (it has: {}); add it first",
+                if have.is_empty() { "none" } else { &have }
+            ))
+        })?;
+        let kinds = p.bc_kinds();
+        let bc_desc = kinds.iter().find(|k| k.kind == bc.kind).ok_or_else(|| {
+            let names: Vec<String> = kinds.iter().map(|k| k.kind.clone()).collect();
+            let near = crate::apiref::nearest(&names, &bc.kind);
+            let mut msg = format!("{} has no condition '{}' (it has: {})", p.name(), bc.kind, names.join(", "));
+            if !near.is_empty() {
+                msg.push_str(&format!("; did you mean: {}?", near.join(", ")));
+            }
+            Error::Unsupported(msg)
+        })?;
+        if bc.on.trim().is_empty() {
+            return Err(Error::invalid(format!("condition '{}' does not say where it applies (`on`)", bc.kind)));
+        }
+        let resolved_study = crate::project::resolve_spec_param_exprs(&self.project.geometry, spec)
+            .map(|s| s.study.params)
+            .unwrap_or_else(|_| spec.study.params.clone());
+        let env = crate::project::build_param_env(&self.project.geometry, &resolved_study, &spec.params)?;
+        let resolved_bc = crate::project::resolve_bc_param_exprs(&env, bc, true)?;
+        nyx_physics::validate::check_params(&resolved_bc.params, &bc_desc.params, &format!("condition '{}'", bc.kind))?;
+
+        if self.project.geometry.features.is_empty() {
+            return Ok(());
+        }
+        let Ok(ev) = geom::eval::Evaluator::new().eval(&self.project.geometry, geom::eval::Tier::Complex) else {
+            return Ok(());
+        };
+        let Ok(labels) = ev.label_map() else {
+            return Ok(());
+        };
+
+        match bc_desc.applies {
+            nyx_physics::Applies::Domain => {
+                if labels.domains.is_empty() {
+                    return Ok(());
+                }
+                if let Err(err) = crate::meshing::resolve_domains(&labels, bc.on.trim()) {
+                    let dom_names: Vec<String> = labels.domains.iter().map(|d| d.name.clone()).collect();
+                    let near = crate::apiref::nearest(&dom_names, bc.on.trim());
+                    let msg = if near.is_empty() {
+                        err.to_string()
+                    } else {
+                        format!("{err}; did you mean: {}?", near.join(", "))
+                    };
+                    return Err(Error::invalid(msg));
+                }
+            }
+            nyx_physics::Applies::Boundary => {
+                let mesh = self.project.mesh_for(physics);
+                Self::validate_boundary_target(mesh, &ev, &labels, bc.on.trim())?;
+                if bc.kind == "periodic" {
+                    if let Some(dest) = bc.params.get("dest").and_then(Value::as_str) {
+                        Self::validate_boundary_target(mesh, &ev, &labels, dest.trim())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_boundary_target(
+        mesh: &MeshSettings,
+        ev: &geom::eval::Evaluated,
+        labels: &geom::labels::LabelMap,
+        s: &str,
+    ) -> Result<(), Error> {
+        if mesh.sweep.is_some() {
+            let (lo, hi) = crate::meshing::sweep_end_names(mesh.resolved_sweep_axis());
+            if s == lo || s == hi {
+                return Ok(());
+            }
+        } else if s == "ymin" || s == "ymax" {
+            return Err(Error::invalid("ymin and ymax are the ends of a model swept along y; this model is not swept"));
+        }
+        if !labels.boundary(s).is_empty() {
+            return Ok(());
+        }
+        if let Some((lhs, rhs)) = s.split_once('|') {
+            if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
+                let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
+                if !labels.boundary(&swapped).is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+        if ev.complex().sheet_names().iter().any(|sh| format!("{sh}:edge") == s) {
+            return Ok(());
+        }
+        let mut candidates: Vec<String> = labels.boundaries.iter().map(|b| b.name.clone()).collect();
+        for g in &labels.groups {
+            candidates.push(g.name.clone());
+        }
+        for sh in ev.complex().sheet_names() {
+            candidates.push(format!("{sh}:edge"));
+        }
+        if mesh.sweep.is_some() {
+            let (lo, hi) = crate::meshing::sweep_end_names(mesh.resolved_sweep_axis());
+            candidates.push(lo.into());
+            candidates.push(hi.into());
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        let suggest = |msg: String| -> Error {
+            let near = crate::apiref::nearest(&candidates, s);
+            if near.is_empty() {
+                Error::invalid(msg)
+            } else {
+                Error::invalid(format!("{msg} (did you mean: {}?)", near.join(", ")))
+            }
+        };
+
+        let sel = geom::select::Selector::parse(s).map_err(|e| suggest(format!("selector '{s}': {e}")))?;
+        let r = ev.resolve(&sel).map_err(|e| suggest(format!("selector '{s}': {e}")))?;
+        match r.set.kind {
+            geom::select::EntityKind::Regions => Ok(()),
+            geom::select::EntityKind::Vertices => {
+                Err(Error::invalid(format!("'{s}' selects vertices, which carry no condition")))
+            }
+            geom::select::EntityKind::Edges if ev.complex().dim == 3 => {
+                Err(Error::invalid(format!("'{s}' selects 3D edges, which carry no boundary face condition")))
+            }
+            _ => {
+                if r.set.ids.iter().any(|&e| labels.label_of_edge(e).is_some()) {
+                    Ok(())
+                } else {
+                    Err(suggest(format!("'{s}' selects no boundary of this model")))
+                }
+            }
+        }
+    }
+
+    fn add_lattice(&mut self, args: &Value) -> R {
+        let obj = args_obj(args)?;
+        let base_name = match obj.get("name").filter(|v| !v.is_null()) {
+            Some(v) => v.as_str().ok_or_else(|| Error::invalid("`name` must be text"))?.to_string(),
+            None => "lattice".to_string(),
+        };
+        let kind = match obj.get("kind").filter(|v| !v.is_null()) {
+            Some(v) => v.as_str().ok_or_else(|| Error::invalid("`kind` must be text"))?,
+            None => "hexagonal",
+        };
+        if !matches!(kind, "hexagonal" | "square" | "rectangular") {
+            return Err(Error::invalid(format!(
+                "add_lattice: unknown `kind` '{kind}' (expected \"hexagonal\", \"square\", or \"rectangular\")"
+            )));
+        }
+        let nx = get_u64(args, "nx")? as usize;
+        let ny = get_u64(args, "ny")? as usize;
+        if nx == 0 || ny == 0 {
+            return Err(Error::invalid("add_lattice: `nx` and `ny` must each be >= 1"));
+        }
+        if nx.saturating_mul(ny) > 10_000 {
+            return Err(Error::invalid("add_lattice supports at most 10000 lattice sites"));
+        }
+
+        let pos_num = |k: &str| -> Result<Option<f64>, Error> {
+            match obj.get(k).filter(|v| !v.is_null()) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|&x| x.is_finite() && x > 0.0)
+                    .map(Some)
+                    .ok_or_else(|| Error::invalid(format!("add_lattice: `{k}` must be a positive finite number"))),
+            }
+        };
+        let pitch = pos_num("pitch")?;
+        let pitch_x = pos_num("pitch_x")?;
+        let pitch_y = pos_num("pitch_y")?;
+        let (a1, a2): ([f64; 2], [f64; 2]) = match kind {
+            "square" => {
+                let a = pitch
+                    .or(pitch_x)
+                    .ok_or_else(|| Error::invalid("add_lattice: `pitch` is required for a square lattice"))?;
+                ([a, 0.0], [0.0, a])
+            }
+            "rectangular" => {
+                let px = pitch_x.or(pitch).ok_or_else(|| {
+                    Error::invalid("add_lattice: `pitch_x` (or `pitch`) is required for a rectangular lattice")
+                })?;
+                let py = pitch_y.or(pitch).ok_or_else(|| {
+                    Error::invalid("add_lattice: `pitch_y` (or `pitch`) is required for a rectangular lattice")
+                })?;
+                ([px, 0.0], [0.0, py])
+            }
+            _ => {
+                let a = pitch
+                    .or(pitch_x)
+                    .ok_or_else(|| Error::invalid("add_lattice: `pitch` is required for a hexagonal lattice"))?;
+                let py = pitch_y.unwrap_or_else(|| 0.5 * 3.0_f64.sqrt() * a);
+                ([a, 0.0], [0.5 * a, py])
+            }
+        };
+
+        let origin = match obj.get("origin").filter(|v| !v.is_null()) {
+            None => [0.0, 0.0],
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| Error::invalid("add_lattice: `origin` must be [x0, y0]"))?;
+                let x0 = arr[0]
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| Error::invalid("`origin[0]` must be finite"))?;
+                let y0 = arr[1]
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| Error::invalid("`origin[1]` must be finite"))?;
+                [x0, y0]
+            }
+        };
+
+        let shape = match obj.get("shape").filter(|v| !v.is_null()) {
+            Some(v) => v.as_str().ok_or_else(|| Error::invalid("`shape` must be \"circle\" or \"rect\""))?,
+            None => "circle",
+        };
+        let (radius, rect_size): (Option<f64>, Option<[f64; 2]>) = match shape {
+            "circle" => {
+                let r = pos_num("radius")?.ok_or_else(|| {
+                    Error::invalid("add_lattice: `radius` (> 0) is required when shape is \"circle\"")
+                })?;
+                (Some(r), None)
+            }
+            "rect" => {
+                let arr = obj.get("size").and_then(Value::as_array).filter(|a| a.len() == 2).ok_or_else(|| {
+                    Error::invalid("add_lattice: `size` = [wx, wy] is required when shape is \"rect\"")
+                })?;
+                let wx = arr[0]
+                    .as_f64()
+                    .filter(|&x| x.is_finite() && x > 0.0)
+                    .ok_or_else(|| Error::invalid("`size[0]` must be > 0"))?;
+                let wy = arr[1]
+                    .as_f64()
+                    .filter(|&x| x.is_finite() && x > 0.0)
+                    .ok_or_else(|| Error::invalid("`size[1]` must be > 0"))?;
+                (None, Some([wx, wy]))
+            }
+            other => {
+                return Err(Error::invalid(format!(
+                    "add_lattice: unknown `shape` '{other}' (expected \"circle\" or \"rect\")"
+                )));
+            }
+        };
+
+        let mut omit_set = std::collections::BTreeSet::new();
+        if let Some(omit_val) = obj.get("omit").filter(|v| !v.is_null()) {
+            let arr =
+                omit_val.as_array().ok_or_else(|| Error::invalid("add_lattice: `omit` must be an array of [i, j]"))?;
+            for item in arr {
+                let pair = item
+                    .as_array()
+                    .filter(|p| p.len() == 2)
+                    .ok_or_else(|| Error::invalid("add_lattice: each `omit` entry must be [i, j]"))?;
+                let ii = pair[0].as_i64().ok_or_else(|| Error::invalid("`omit` indices must be integers"))?;
+                let jj = pair[1].as_i64().ok_or_else(|| Error::invalid("`omit` indices must be integers"))?;
+                omit_set.insert((ii, jj));
+            }
+        }
+
+        let mut shifts = std::collections::BTreeMap::new();
+        if let Some(sh_val) = obj.get("shift").filter(|v| !v.is_null()) {
+            let arr = sh_val.as_array().ok_or_else(|| Error::invalid("add_lattice: `shift` must be an array"))?;
+            for item in arr {
+                let ij = item
+                    .get("ij")
+                    .and_then(Value::as_array)
+                    .filter(|p| p.len() == 2)
+                    .ok_or_else(|| Error::invalid("add_lattice: `shift[].ij` must be [i, j]"))?;
+                let ii = ij[0].as_i64().ok_or_else(|| Error::invalid("`shift[].ij` must contain integers"))?;
+                let jj = ij[1].as_i64().ok_or_else(|| Error::invalid("`shift[].ij` must contain integers"))?;
+                let dx = item.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+                let dy = item.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
+                if !dx.is_finite() || !dy.is_finite() {
+                    return Err(Error::invalid("add_lattice: `shift` dx/dy must be finite numbers"));
+                }
+                shifts.insert((ii, jj), [dx, dy]);
+            }
+        }
+
+        let dim = self.project.geometry.dim;
+        let height = pos_num("height")?;
+        let z0 = obj.get("z0").and_then(Value::as_f64).unwrap_or(0.0);
+        if !z0.is_finite() {
+            return Err(Error::invalid("add_lattice: `z0` must be finite"));
+        }
+        if dim == 2 && height.is_some() {
+            return Err(Error::invalid("add_lattice: `height` only applies to 3D projects (`dim = 3`)"));
+        }
+        if dim == 3 && height.is_none() {
+            return Err(Error::invalid("add_lattice: `height` (> 0) is required in a 3D project"));
+        }
+        let do_union = opt_bool(args, "union", true);
+
+        let mut sites: Vec<(usize, usize, f64, f64)> = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                if omit_set.contains(&(i as i64, j as i64)) {
+                    continue;
+                }
+                let [dx, dy] = shifts.get(&(i as i64, j as i64)).copied().unwrap_or([0.0, 0.0]);
+                let cx = origin[0] + (i as f64) * a1[0] + (j as f64) * a2[0] + dx;
+                let cy = origin[1] + (i as f64) * a1[1] + (j as f64) * a2[1] + dy;
+                sites.push((i, j, cx, cy));
+            }
+        }
+        if sites.is_empty() {
+            return Err(Error::invalid("add_lattice: all sites were omitted; at least one site is required"));
+        }
+
+        let snapshot = self.project.geometry.clone();
+        let build_res = (|| -> Result<Vec<String>, Error> {
+            let mut created = Vec::with_capacity(sites.len());
+            let single = sites.len() == 1;
+            for (i, j, cx, cy) in &sites {
+                let fname = if single && do_union { base_name.clone() } else { format!("{base_name}_c_{i}_{j}") };
+                let added = if dim == 2 {
+                    if let Some(r) = radius {
+                        geometry::add_feature(
+                            &mut self.project.geometry,
+                            "Circle",
+                            Some(&fname),
+                            &json!({ "center": [*cx, *cy], "r": r }),
+                        )?
+                    } else {
+                        let [wx, wz] = rect_size.unwrap();
+                        geometry::add_feature(
+                            &mut self.project.geometry,
+                            "Rect",
+                            Some(&fname),
+                            &json!({ "min": [cx - 0.5 * wx, cy - 0.5 * wz], "max": [cx + 0.5 * wx, cy + 0.5 * wz] }),
+                        )?
+                    }
+                } else if let Some(r) = radius {
+                    geometry::add_feature(
+                        &mut self.project.geometry,
+                        "Cylinder",
+                        Some(&fname),
+                        &json!({ "base": [*cx, *cy, z0], "axis": "Z", "r": r, "h": height.unwrap() }),
+                    )?
+                } else {
+                    let [wx, wy] = rect_size.unwrap();
+                    let h = height.unwrap();
+                    geometry::add_feature(
+                        &mut self.project.geometry,
+                        "Box",
+                        Some(&fname),
+                        &json!({
+                            "min": [cx - 0.5 * wx, cy - 0.5 * wy, z0],
+                            "max": [cx + 0.5 * wx, cy + 0.5 * wy, z0 + h],
+                        }),
+                    )?
+                };
+                created.push(added);
+            }
+            if created.len() > 1 && do_union {
+                let u_name = geometry::add_feature(
+                    &mut self.project.geometry,
+                    "Union",
+                    Some(&base_name),
+                    &json!({ "ids": created }),
+                )?;
+                Ok(vec![u_name])
+            } else {
+                Ok(created)
+            }
+        })();
+
+        match build_res {
+            Ok(out_names) => {
+                let final_name = if do_union { out_names.last().cloned().unwrap_or(base_name) } else { base_name };
+                Ok(json!({
+                    "name": final_name,
+                    "count": sites.len(),
+                    "features": out_names,
+                }))
+            }
+            Err(err) => {
+                self.project.geometry = snapshot;
+                Err(err)
+            }
+        }
+    }
+
+    fn check_project_cmd(&self) -> R {
+        self.project.check(&self.registry)?;
+        let mut warnings = Vec::new();
+        if let Some(ems) = self.project.spec("ems") {
+            let resolved_ems =
+                crate::project::resolve_spec_param_exprs(&self.project.geometry, ems).unwrap_or_else(|_| ems.clone());
+            let lambda0 = resolved_ems
+                .study
+                .params
+                .get("wavelength")
+                .and_then(Value::as_f64)
+                .filter(|&w| w > 0.0 && w.is_finite())
+                .or_else(|| {
+                    resolved_ems
+                        .study
+                        .params
+                        .get("freq")
+                        .or_else(|| resolved_ems.study.params.get("f_search"))
+                        .or_else(|| resolved_ems.study.params.get("f0"))
+                        .and_then(Value::as_f64)
+                        .filter(|&f| f > 0.0 && f.is_finite())
+                        .map(|f| femcore::optical::C0 / f)
+                });
+
+            let has_pml_op = self
+                .project
+                .geometry
+                .features
+                .iter()
+                .any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Pml { .. }));
+            let has_pml_bc = resolved_ems.bcs.iter().any(|b| b.kind == "pml");
+
+            if (has_pml_op || has_pml_bc) && !self.project.geometry.features.is_empty() {
+                if let Some(lam) = lambda0 {
+                    if let Ok(ev) = geom::eval::Evaluator::new().eval(&self.project.geometry, geom::eval::Tier::Complex)
+                    {
+                        if let Ok(labels) = ev.label_map() {
+                            let mut pml_doms = std::collections::BTreeSet::new();
+                            for bc in resolved_ems.bcs.iter().filter(|b| b.kind == "pml") {
+                                if let Ok(ids) = crate::meshing::resolve_domains(&labels, &bc.on) {
+                                    pml_doms.extend(ids);
+                                }
+                            }
+                            let lib = self.library().ok();
+                            struct LabelsOnly<'a>(&'a geom::labels::LabelMap);
+                            impl nyx_physics::LabelResolver for LabelsOnly<'_> {
+                                fn domains(&self, region: &str) -> Result<Vec<i32>, Error> {
+                                    crate::meshing::resolve_domains(self.0, region)
+                                }
+                                fn boundaries(&self, s: &str) -> Result<Vec<i32>, Error> {
+                                    Ok(self.0.boundary(s))
+                                }
+                            }
+                            let resolver = LabelsOnly(&labels);
+                            let mut ctx = nyx_physics::Ctx::new(&resolver);
+                            ctx.library = lib;
+                            ctx.wavelength = Some(lam);
+                            let props = self.registry.get("ems").map(|p| p.properties()).unwrap_or_default();
+                            let mats = nyx_physics::decode::materials_by_label(&resolved_ems, &ctx, &props).ok();
+
+                            let is_high_index = |id: i32, name: &str| -> bool {
+                                if let Some(m) = mats.as_ref() {
+                                    if let Some(er) = m.get(id, "eps_r") {
+                                        return er > 1.5;
+                                    }
+                                    if let Some(n) = m.get(id, "n") {
+                                        return n * n > 1.5;
+                                    }
+                                    if m.aniso.get(&id).and_then(|a| a.permittivity.as_ref()).is_some() {
+                                        return true;
+                                    }
+                                }
+                                let lc = name.to_ascii_lowercase();
+                                matches!(
+                                    lc.as_str(),
+                                    "core"
+                                        | "si"
+                                        | "silicon"
+                                        | "sin"
+                                        | "ln"
+                                        | "linbo3"
+                                        | "gaas"
+                                        | "inp"
+                                        | "waveguide"
+                                        | "wg"
+                                        | "cavity"
+                                        | "ring"
+                                        | "disk"
+                                )
+                            };
+
+                            // Gather region AABBs from 2D Complex or 3D BRep regions.
+                            let mut bboxes: std::collections::BTreeMap<i32, (String, geom::math::Aabb)> =
+                                std::collections::BTreeMap::new();
+                            for r in &ev.complex().regions {
+                                for d in labels.domains.iter().filter(|d| d.name == r.name) {
+                                    bboxes.insert(d.id, (d.name.clone(), r.bbox));
+                                }
+                            }
+
+                            let phys_bounds = bboxes
+                                .iter()
+                                .filter(|(id, _)| !pml_doms.contains(id))
+                                .map(|(_, (_, b))| *b)
+                                .fold(None::<geom::math::Aabb>, |acc, b| match acc {
+                                    None => Some(b),
+                                    Some(a) => Some(a.union(&b)),
+                                });
+
+                            let dim = self.project.geometry.dim;
+                            let axes: &[usize] = if dim == 2 { &[0, 2] } else { &[0, 1, 2] };
+                            let port_bcs_present = resolved_ems
+                                .bcs
+                                .iter()
+                                .any(|b| matches!(b.kind.as_str(), "waveport" | "lumped_port" | "diffraction_port"));
+
+                            let active_pml_sides: Vec<(usize, bool)> = if has_pml_op {
+                                let mut s_out = Vec::new();
+                                for f in &self.project.geometry.features {
+                                    if f.suppressed {
+                                        continue;
+                                    }
+                                    if let geom::model::Op::Pml { sides, .. } = &f.op {
+                                        if sides.is_empty() {
+                                            for &ax in axes {
+                                                s_out.push((ax, false));
+                                                s_out.push((ax, true));
+                                            }
+                                        } else {
+                                            for side in sides {
+                                                use geom::model::Side;
+                                                let pair = match side {
+                                                    Side::XMin => (0, false),
+                                                    Side::XMax => (0, true),
+                                                    Side::YMin => (1, false),
+                                                    Side::YMax => (1, true),
+                                                    Side::ZMin => (2, false),
+                                                    Side::ZMax => (2, true),
+                                                };
+                                                if axes.contains(&pair.0) {
+                                                    s_out.push(pair);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                s_out
+                            } else {
+                                Vec::new()
+                            };
+
+                            let min_req = 0.8 * lam;
+                            if let Some(pbox) = phys_bounds {
+                                for (&id, (name, cbox)) in &bboxes {
+                                    if pml_doms.contains(&id) || !is_high_index(id, name) {
+                                        continue;
+                                    }
+                                    let mut min_gap: Option<f64> = None;
+                                    for &(ax, is_max) in &active_pml_sides {
+                                        let gap =
+                                            if is_max { pbox.hi[ax] - cbox.hi[ax] } else { cbox.lo[ax] - pbox.lo[ax] };
+                                        if gap >= -1e-12 && (gap > 1e-12 || !port_bcs_present) {
+                                            min_gap = Some(min_gap.map_or(gap, |g| g.min(gap)));
+                                        }
+                                    }
+                                    for (&pid, (_, pm_box)) in bboxes.iter().filter(|(pid, _)| pml_doms.contains(pid)) {
+                                        let _ = pid;
+                                        let mut sep_sq = 0.0_f64;
+                                        for &ax in axes {
+                                            if pm_box.hi[ax] < cbox.lo[ax] {
+                                                let d = cbox.lo[ax] - pm_box.hi[ax];
+                                                sep_sq += d * d;
+                                            } else if cbox.hi[ax] < pm_box.lo[ax] {
+                                                let d = pm_box.lo[ax] - cbox.hi[ax];
+                                                sep_sq += d * d;
+                                            }
+                                        }
+                                        let d = sep_sq.sqrt();
+                                        if d > 1e-12 || !port_bcs_present {
+                                            min_gap = Some(min_gap.map_or(d, |g| g.min(d)));
+                                        }
+                                    }
+                                    if let Some(gap) = min_gap.filter(|&g| g < min_req) {
+                                        warnings.push(format!(
+                                            "PML proximity warning: high-index region '{name}' sits {:.3} um from the absorbing layer (< 0.8 * lambda_0 = {:.3} um); evanescent tails may reflect prematurely unless widened",
+                                            gap * 1e6,
+                                            min_req * 1e6
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(json!({ "ok": true, "warnings": warnings }))
     }
 
     fn set_mesh(&mut self, args: &Value) -> R {
@@ -1777,15 +2500,136 @@ impl Engine {
             .filter(|(k, _)| physics.is_none_or(|p| p == k.as_str()))
             .map(|(k, v)| {
                 let r = &v.result;
+                let primary_vals: Vec<Option<f64>> = r
+                    .solutions
+                    .iter()
+                    .map(|s| s.eigenvalue.map(|e| e[0]).or(s.value).filter(|x| x.is_finite()))
+                    .collect();
+                let mut pairs: Vec<(f64, usize)> =
+                    primary_vals.iter().enumerate().filter_map(|(i, ov)| ov.map(|x| (x, i))).collect();
+                pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+                let mut clusters: Vec<Vec<(f64, usize)>> = Vec::new();
+                for (val, idx) in pairs {
+                    if let Some(cur) = clusters.last_mut() {
+                        let anchor = cur[0].0;
+                        let tol = 1e-4 * val.abs().max(anchor.abs()).max(1.0);
+                        if (val - anchor).abs() <= tol {
+                            cur.push((val, idx));
+                            continue;
+                        }
+                    }
+                    clusters.push(vec![(val, idx)]);
+                }
+
+                let mut multiplicity = vec![1usize; r.solutions.len()];
+                let mut degeneracy_groups = Vec::new();
+                for grp in &clusters {
+                    let mult = grp.len();
+                    for &(_, idx) in grp {
+                        multiplicity[idx] = mult;
+                    }
+                    if mult >= 2 {
+                        let mut idxs: Vec<usize> = grp.iter().map(|&(_, idx)| idx).collect();
+                        idxs.sort_unstable();
+                        let center = grp.iter().map(|&(v, _)| v).sum::<f64>() / (mult as f64);
+                        let max_dev = grp.iter().map(|&(v, _)| (v - center).abs()).fold(0.0_f64, f64::max);
+                        let spread_rel = max_dev / center.abs().max(1.0);
+                        degeneracy_groups.push(json!({
+                            "indices": idxs,
+                            "center": center,
+                            "spread_rel": spread_rel,
+                            "multiplicity": mult,
+                        }));
+                    }
+                }
+
+                let mut warnings: Vec<String> = r
+                    .diagnostics
+                    .as_ref()
+                    .map(|d| d.warnings.iter().map(|w| w.message.clone()).collect())
+                    .unwrap_or_default();
+                let is_eigen_study = (!r.solutions.is_empty() && r.solutions.iter().all(|s| s.eigenvalue.is_some()))
+                    || matches!(
+                        r.study.as_str(),
+                        "cavity" | "modes" | "modes_complex" | "axisymmetric_modes" | "bloch_bands" | "eigenfrequency"
+                    );
+                if is_eigen_study && r.solutions.len() >= 2 {
+                    let last = r.solutions.len() - 1;
+                    if multiplicity[last] >= 2 {
+                        warnings.push(format!(
+                            "highest requested mode (index {last}) lies inside a degenerate cluster of multiplicity {}; additional partner modes may be truncated — consider increasing n_modes",
+                            multiplicity[last]
+                        ));
+                    } else if let (Some(v_last), Some(v_prev)) = (primary_vals[last], primary_vals[last - 1]) {
+                        let tol = 1e-3 * v_last.abs().max(1.0);
+                        if (v_last - v_prev).abs() <= tol {
+                            warnings.push(format!(
+                                "highest requested mode (index {last}) is within 1e-3 relative of mode {}; increase n_modes to avoid splitting near-degenerate multiplets",
+                                last - 1
+                            ));
+                        }
+                    }
+                }
+
+                let ports_val = nyx_physics::DrivenPortData::of(r).map(|pd| {
+                    let s21_db: Value = if pd.ports.len() >= 2 {
+                        let vals: Vec<f64> = pd
+                            .s_matrix
+                            .iter()
+                            .filter_map(|mat| mat.get(1).and_then(|row| row.first()))
+                            .map(|&[re, im]| {
+                                let mag = (re * re + im * im).sqrt().max(1e-30);
+                                20.0 * mag.log10()
+                            })
+                            .collect();
+                        json!(vals)
+                    } else {
+                        Value::Null
+                    };
+                    json!({
+                        "names": pd.ports,
+                        "freqs_hz": pd.freqs_hz,
+                        "s_matrix": pd.s_matrix,
+                        "s21_db": s21_db,
+                    })
+                });
+
+                let n_sols = r.solutions.len();
+                let scalar_num = |key: &str| -> Option<f64> {
+                    r.scalars.iter().find(|(sk, _)| sk == key).and_then(|(_, sv)| match sv {
+                        nyx_physics::Scalar::Num(x) => Some(*x),
+                        nyx_physics::Scalar::Text(_) => None,
+                    })
+                };
+
                 json!({
                     "physics": k, "study": r.study, "order": r.order, "dim": r.dim, "dofs": r.dofs, "seconds": r.seconds,
+                    "time_convention": "exp(+j*omega*t)",
                     "stale": self.is_stale(k), "age_s": self.result_age(k), "validated": self.validated_json(k),
                     "diagnostics": r.diagnostics, "error_budget": r.error_budget,
-                    "solutions": r.solutions.iter().enumerate().map(|(i, s)| json!({
-                        "index": i, "label": s.label, "value": s.value, "eigenvalue": s.eigenvalue,
-                        "fields": s.fields.iter().map(|f| json!({ "name": f.name, "unit": f.unit, "components": f.components, "n": f.values.len() })).collect::<Vec<_>>(),
-                        "cell_fields": s.cell_fields.iter().map(|f| json!({ "name": f.name, "unit": f.unit, "complex": !f.im.is_empty() })).collect::<Vec<_>>(),
-                    })).collect::<Vec<_>>(),
+                    "degeneracy_groups": degeneracy_groups,
+                    "warnings": warnings,
+                    "ports": ports_val.unwrap_or(Value::Null),
+                    "solutions": r.solutions.iter().enumerate().map(|(i, s)| {
+                        let q_val: Option<f64> = s.eigenvalue.and_then(|[re, im]| {
+                            let thresh = 1e-15 * re.abs().max(1.0);
+                            (im.abs() > thresh).then(|| re.abs() / (2.0 * im.abs()))
+                        });
+                        let n_g_val: Option<f64> = scalar_num(&format!("n_g {}", i + 1))
+                            .or_else(|| if n_sols == 1 { scalar_num("n_g") } else { None });
+                        json!({
+                            "index": i,
+                            "label": s.label,
+                            "value": s.value,
+                            "eigenvalue": s.eigenvalue,
+                            "Q": q_val,
+                            "n_g": n_g_val,
+                            "multiplicity": multiplicity[i],
+                            "fields": s.fields.iter().map(|f| json!({ "name": f.name, "unit": f.unit, "components": f.components, "n": f.values.len() })).collect::<Vec<_>>(),
+                            "cell_fields": s.cell_fields.iter().map(|f| json!({ "name": f.name, "unit": f.unit, "complex": !f.im.is_empty() })).collect::<Vec<_>>(),
+                        })
+                    }).collect::<Vec<_>>(),
                     "scalars": r.scalars,
                 })
             })

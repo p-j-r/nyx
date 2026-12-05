@@ -2333,7 +2333,7 @@ pub fn solve_driven_with_options(
                     asm.order,
                 )?;
                 sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
-                if *fk == out.rep_freq_idx || p_loss_opt.is_none() {
+                if p_loss_opt.is_none() {
                     p_loss_opt = Some(p_loss_w);
                 }
             }
@@ -2704,7 +2704,7 @@ pub fn solve_driven_mixed_with_options(
                     asm.order,
                 )?;
                 sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
-                if *fk == out.rep_freq_idx || p_loss_opt.is_none() {
+                if p_loss_opt.is_none() {
                     p_loss_opt = Some(p_loss_w);
                 }
             }

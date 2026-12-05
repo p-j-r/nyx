@@ -588,7 +588,8 @@ impl Project {
                 return Err(Error::invalid(format!("the project has two problems for '{}'", s.physics)));
             }
             let p = crate::physics_for(registry, &s.physics)?;
-            nyx_physics::validate_spec(p, s)?;
+            let resolved = resolve_spec_param_exprs(geometry, s)?;
+            nyx_physics::validate_spec(p, &resolved)?;
         }
         if let Some(a) = &self.active {
             if self.spec(a).is_none() {
@@ -600,4 +601,92 @@ impl Project {
         }
         Ok(())
     }
+}
+
+/// Builds a `geom::expr::Env` seeded with `geometry.params`, overridden by finite numeric entries
+/// in `spec_params` and `study_params` (so `sweep_run` study sweeps override geometry defaults).
+pub(crate) fn build_param_env(
+    geometry: &FeatureList,
+    study_params: &serde_json::Value,
+    spec_params: &serde_json::Value,
+) -> Result<geom::expr::Env, Error> {
+    let mut env = geom::expr::Env::default();
+    for p in &geometry.params {
+        let v = env.eval(&p.value, &format!("parameter '{}'", p.name)).map_err(|e| Error::invalid(e.to_string()))?;
+        env.vars.push((p.name.clone(), v));
+    }
+    let mut insert = |name: String, val: f64| {
+        if let Some(slot) = env.vars.iter_mut().find(|(n, _)| *n == name) {
+            slot.1 = val;
+        } else {
+            env.vars.push((name, val));
+        }
+    };
+    for src in [spec_params, study_params] {
+        if let Some(obj) = src.as_object() {
+            for (k, v) in obj {
+                if let Some(f) = v.as_f64().filter(|x| x.is_finite()) {
+                    insert(k.clone(), f);
+                }
+            }
+        }
+    }
+    Ok(env)
+}
+
+fn eval_expr_with_env(env: &geom::expr::Env, expr_str: &str, what: &str, allow_unbound: bool) -> Result<f64, Error> {
+    match geom::expr::eval_text(expr_str, &|n| env.get(n)) {
+        Ok(v) => Ok(v),
+        Err(_) if allow_unbound => geom::expr::eval_text(expr_str, &|n| Some(env.get(n).unwrap_or(1.0)))
+            .map_err(|e| Error::invalid(format!("{what}: {e}"))),
+        Err(e) => Err(Error::invalid(format!("{what}: {e}"))),
+    }
+}
+
+/// Resolves string parameter expressions inside a single [`nyx_physics::BcSpec`] (such as
+/// `periodic.params.phase = "kx * a"`).
+pub(crate) fn resolve_bc_param_exprs(
+    env: &geom::expr::Env,
+    bc: &nyx_physics::BcSpec,
+    allow_unbound: bool,
+) -> Result<nyx_physics::BcSpec, Error> {
+    if bc.kind != "periodic" {
+        return Ok(bc.clone());
+    }
+    let Some(obj) = bc.params.as_object() else {
+        return Ok(bc.clone());
+    };
+    let Some(expr_str) = obj.get("phase").and_then(serde_json::Value::as_str) else {
+        return Ok(bc.clone());
+    };
+    let v = eval_expr_with_env(env, expr_str, "condition 'periodic' phase", allow_unbound)?;
+    let mut out = bc.clone();
+    if let Some(m) = out.params.as_object_mut() {
+        m.insert("phase".into(), serde_json::json!(v));
+    }
+    Ok(out)
+}
+
+/// Evaluates parameter expressions in `spec` (`study.params` `kx`/`ky`/`kz` and `periodic` BC `phase`)
+/// into a resolved clone without mutating the symbolic expressions stored in the project.
+pub(crate) fn resolve_spec_param_exprs(geometry: &FeatureList, spec: &ProblemSpec) -> Result<ProblemSpec, Error> {
+    let mut env = build_param_env(geometry, &spec.study.params, &spec.params)?;
+    let mut out = spec.clone();
+    if let Some(obj) = out.study.params.as_object_mut() {
+        for key in ["kx", "ky", "kz"] {
+            if let Some(expr_str) = obj.get(key).and_then(serde_json::Value::as_str).map(str::to_string) {
+                let v = eval_expr_with_env(&env, &expr_str, &format!("study '{}' {key}", out.study.kind), false)?;
+                obj.insert(key.to_string(), serde_json::json!(v));
+                if let Some(slot) = env.vars.iter_mut().find(|(n, _)| n == key) {
+                    slot.1 = v;
+                } else {
+                    env.vars.push((key.to_string(), v));
+                }
+            }
+        }
+    }
+    for bc in &mut out.bcs {
+        *bc = resolve_bc_param_exprs(&env, bc, false)?;
+    }
+    Ok(out)
 }

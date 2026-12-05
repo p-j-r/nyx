@@ -2176,7 +2176,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     } else {
         "auto".into()
     };
-    let cavity_exclude_static = if sd.kind == "cavity" { sp.boolean("exclude_static")? } else { true };
+    let cavity_exclude_static = if sd.kind == "cavity" { sp.boolean("exclude_static")? } else { false };
     let axisym_allow_empty = if sd.kind == "axisymmetric_modes" { sp.boolean("allow_empty")? } else { false };
 
     let dispersive_qnm = if sd.kind == "cavity" && sp.boolean("dispersive")? {

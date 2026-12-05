@@ -1286,6 +1286,7 @@ fn run_streaming_qmc_job(
                 retain_amr_data,
                 path_roots: path_roots.clone(),
                 job_root: job_root.clone(),
+                seed: None,
             };
             let done = crate::worker::run_remote(&spec, &progress)?;
             if done.failed.is_none() && !done.results.is_empty() {
@@ -1305,6 +1306,7 @@ fn run_streaming_qmc_job(
             let order: Vec<String> = crate::solve::project_solve_order(
                 &registry,
                 &sample_eng.project,
+                Some(&library),
                 &chain.iter().map(String::as_str).collect::<Vec<_>>(),
             )
             .unwrap_or_else(|_| chain.clone());
@@ -1360,6 +1362,7 @@ fn run_streaming_qmc_job(
                 let order: Vec<String> = crate::solve::project_solve_order(
                     &registry,
                     &sample_eng.project,
+                    Some(&library),
                     &chain.iter().map(String::as_str).collect::<Vec<_>>(),
                 )
                 .unwrap_or_else(|_| chain.clone());

@@ -21,6 +21,7 @@ use nyx_physics::{
     OptimizeSense, OptimizeSpec, ProblemSpec, PropValue, Scalar, SensitivityObjective, SensitivityReport,
     SensitivityRequest, SolveResult, TrackedModeBasis,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -142,10 +143,167 @@ fn parse_optimize_spec(args: &Value) -> Result<OptimizeSpec, Error> {
     Ok(opt)
 }
 
-fn parse_objective_and_params(args: &Value) -> Result<(SensitivityObjective, Vec<DesignParam>), Error> {
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+enum WeightedSumTag {
+    #[serde(rename = "weighted_sum")]
+    WeightedSum,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+enum SmoothMinTag {
+    #[serde(rename = "smooth_min")]
+    SmoothMin,
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+struct WeightedTerm {
+    #[serde(default = "default_one")]
+    weight: f64,
+    objective: CompositeObjective,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum CompositeObjective {
+    WeightedSum {
+        #[allow(dead_code)]
+        kind: WeightedSumTag,
+        terms: Vec<WeightedTerm>,
+    },
+    SmoothMin {
+        #[allow(dead_code)]
+        kind: SmoothMinTag,
+        #[serde(default)]
+        alpha: Option<f64>,
+        terms: Vec<CompositeObjective>,
+    },
+    Leaf(SensitivityObjective),
+}
+
+impl CompositeObjective {
+    fn validate(&self, params: &[DesignParam]) -> Result<(), Error> {
+        match self {
+            CompositeObjective::WeightedSum { terms, .. } => {
+                if terms.is_empty() {
+                    return Err(Error::invalid("`weighted_sum` objective requires non-empty `terms`"));
+                }
+                for t in terms {
+                    if !t.weight.is_finite() {
+                        return Err(Error::invalid("`weighted_sum` term weight must be finite"));
+                    }
+                    t.objective.validate(params)?;
+                }
+                Ok(())
+            }
+            CompositeObjective::SmoothMin { alpha, terms, .. } => {
+                if terms.is_empty() {
+                    return Err(Error::invalid("`smooth_min` objective requires non-empty `terms`"));
+                }
+                let a = alpha.unwrap_or(20.0);
+                if !(a.is_finite() && a > 0.0) {
+                    return Err(Error::invalid("`smooth_min` `alpha` must be a positive finite number"));
+                }
+                for t in terms {
+                    t.validate(params)?;
+                }
+                Ok(())
+            }
+            CompositeObjective::Leaf(leaf) => SensitivityRequest::new(leaf.clone(), params.to_vec()).validate_finite(),
+        }
+    }
+}
+
+fn combine_reports(
+    reports: Vec<SensitivityReport>,
+    weights: &[f64],
+    objective_value: f64,
+) -> Result<SensitivityReport, Error> {
+    let mut iter = reports.into_iter().zip(weights.iter().copied());
+    let (mut acc, w0) = iter.next().ok_or_else(|| Error::invalid("composite objective produced zero sub-reports"))?;
+    acc.objective = objective_value;
+    for g in &mut acc.flat_gradient {
+        *g *= w0;
+    }
+    for block in &mut acc.gradients {
+        for g in block {
+            *g *= w0;
+        }
+    }
+    for (rep, wk) in iter {
+        if rep.flat_gradient.len() != acc.flat_gradient.len() || rep.gradients.len() != acc.gradients.len() {
+            return Err(Error::Solver("composite sub-objectives returned mismatched gradient dimensions".into()));
+        }
+        for (dst, &src) in acc.flat_gradient.iter_mut().zip(&rep.flat_gradient) {
+            *dst += wk * src;
+        }
+        for (dblock, sblock) in acc.gradients.iter_mut().zip(&rep.gradients) {
+            if dblock.len() != sblock.len() {
+                return Err(Error::Solver(
+                    "composite sub-objectives returned mismatched gradient block lengths".into(),
+                ));
+            }
+            for (dst, &src) in dblock.iter_mut().zip(sblock) {
+                *dst += wk * src;
+            }
+        }
+        for (k, v) in rep.aux_scalars {
+            acc.aux_scalars.entry(k).or_insert(v);
+        }
+        acc.log.extend(rep.log);
+    }
+    acc.check_finite()?;
+    Ok(acc)
+}
+
+fn eval_composite_with<F>(obj: &CompositeObjective, eval_leaf: &mut F) -> Result<SensitivityReport, Error>
+where
+    F: FnMut(&SensitivityObjective) -> Result<SensitivityReport, Error>,
+{
+    match obj {
+        CompositeObjective::Leaf(leaf) => {
+            let r = eval_leaf(leaf)?;
+            r.check_finite()?;
+            Ok(r)
+        }
+        CompositeObjective::WeightedSum { terms, .. } => {
+            let mut reps = Vec::with_capacity(terms.len());
+            let mut weights = Vec::with_capacity(terms.len());
+            let mut obj_sum = 0.0_f64;
+            for t in terms {
+                let r = eval_composite_with(&t.objective, eval_leaf)?;
+                obj_sum += t.weight * r.objective;
+                reps.push(r);
+                weights.push(t.weight);
+            }
+            combine_reports(reps, &weights, obj_sum)
+        }
+        CompositeObjective::SmoothMin { alpha, terms, .. } => {
+            let a = alpha.unwrap_or(20.0);
+            let mut reps = Vec::with_capacity(terms.len());
+            for t in terms {
+                reps.push(eval_composite_with(t, eval_leaf)?);
+            }
+            let m = reps.iter().map(|r| r.objective).fold(f64::INFINITY, f64::min);
+            let exps: Vec<f64> = reps.iter().map(|r| (-a * (r.objective - m)).exp()).collect();
+            let sum_exp: f64 = exps.iter().sum();
+            if !(sum_exp.is_finite() && sum_exp > 0.0) {
+                return Err(Error::NonFinite("smooth_min log-sum-exp denominator is non-finite".into()));
+            }
+            let obj_val = m - (sum_exp.ln() / a);
+            let weights: Vec<f64> = exps.into_iter().map(|e| e / sum_exp).collect();
+            combine_reports(reps, &weights, obj_val)
+        }
+    }
+}
+
+fn parse_objective_and_params(args: &Value) -> Result<(CompositeObjective, Vec<DesignParam>), Error> {
     let obj_val =
         args.get("objective").filter(|v| !v.is_null()).ok_or_else(|| Error::invalid("`objective` is required"))?;
-    let objective: SensitivityObjective =
+    let objective: CompositeObjective =
         serde_json::from_value(obj_val.clone()).map_err(|e| Error::invalid(format!("`objective`: {e}")))?;
     let params_val = args
         .get("params")
@@ -246,7 +404,7 @@ impl Engine {
             }
             if let Some(src_p) = self.registry.get(&sp.physics) {
                 let exports_needed =
-                    src_p.study_exports(&sp.study.kind).iter().any(|ex| target_roles.contains(&ex.role));
+                    src_p.spec_exports(sp, Some(library)).iter().any(|ex| target_roles.contains(&ex.role));
                 if exports_needed {
                     upstream_ids.push(sp.physics.as_str());
                 }
@@ -258,7 +416,7 @@ impl Engine {
 
         let mut all_ids = upstream_ids.clone();
         all_ids.push(physics_id);
-        let order = crate::solve::project_solve_order(&self.registry, &self.project, &all_ids)?;
+        let order = crate::solve::project_solve_order(&self.registry, &self.project, Some(library), &all_ids)?;
         let upstream: Vec<String> = order.into_iter().filter(|id| id != physics_id).collect();
         if upstream.is_empty() {
             return Ok((Vec::new(), BTreeMap::new()));
@@ -301,48 +459,296 @@ impl Engine {
         let target = self.resolve_target_physics(args)?;
         self.project.check(&self.registry)?;
         let (objective, params) = parse_objective_and_params(args)?;
-        let mut req = SensitivityRequest::new(objective, params);
-        req.validate_finite()?;
+        objective.validate(&params)?;
 
         let step_rel = args.get("shape_step_rel").and_then(Value::as_f64);
         let include_densities = args.get("include_densities").and_then(Value::as_bool).unwrap_or(true);
+        let fd_opt = args.get("fd_check").filter(|v| !v.is_null() && !matches!(v, Value::Bool(false))).cloned();
 
         let model = self.ensure_physics_model(&target)?;
         let library = self.library()?;
         let progress = Progress::new();
         let (done, chain_models) = self.upstream_done_for(&target, &library, &progress)?;
 
-        for param in &req.params {
+        let mut shape_velocities = BTreeMap::new();
+        for param in &params {
             if let DesignParam::ParamVar { name, .. } = param {
-                if !req.shape_velocities.contains_key(name) {
+                if !shape_velocities.contains_key(name) {
                     let vel =
                         compute_shape_velocity(&self.project.geometry, model.evaluated(), model.mesh(), name, step_rel)
                             .map_err(Error::invalid)?;
-                    req.shape_velocities.insert(name.clone(), vel);
+                    shape_velocities.insert(name.clone(), vel);
                 }
             }
         }
 
         let p = physics_for(&self.registry, &target)?;
-        let spec = self
+        let spec_raw = self
             .project
             .spec(&target)
             .ok_or_else(|| Error::invalid(format!("the project has no problem for '{target}'")))?;
-        validate_spec(p, spec)?;
-        let report = {
-            let mut ctx = crate::solve::build_solve_ctx(
-                &self.registry,
-                &model,
-                p,
-                spec,
-                &library,
-                &progress,
-                &done,
-                &chain_models,
-            )?;
-            p.sensitivity(model.mesh(), spec, &mut ctx, &req)?
+        let spec = crate::project::resolve_spec_param_exprs(&self.project.geometry, spec_raw)?;
+        validate_spec(p, &spec)?;
+
+        let eval_at = |mesh_ref: &nyx_physics::Mesh,
+                       resolver: &MeshedModel,
+                       spec_cur: &ProblemSpec,
+                       params_cur: &[DesignParam],
+                       vels: &BTreeMap<String, ShapeVelocityField>|
+         -> Result<SensitivityReport, Error> {
+            eval_composite_with(&objective, &mut |leaf| {
+                let mut req = SensitivityRequest::new(leaf.clone(), params_cur.to_vec());
+                req.shape_velocities = vels.clone();
+                let mut ctx = crate::solve::build_solve_ctx(
+                    &self.registry,
+                    resolver,
+                    p,
+                    spec_cur,
+                    &library,
+                    &progress,
+                    &done,
+                    &chain_models,
+                )?;
+                p.sensitivity(mesh_ref, spec_cur, &mut ctx, &req)
+            })
         };
-        report.check_finite()?;
+
+        let report = eval_at(model.mesh(), &model, &spec, &params, &shape_velocities)?;
+
+        let fd_json = if let Some(fd_val) = fd_opt {
+            let (explicit_step, explicit_indices): (Option<f64>, Option<Vec<usize>>) = match &fd_val {
+                Value::Bool(true) => (None, None),
+                Value::Object(map) => {
+                    let s = match map.get("step").filter(|v| !v.is_null()) {
+                        Some(v) => Some(
+                            v.as_f64()
+                                .filter(|&x| x.is_finite() && x > 0.0)
+                                .ok_or_else(|| Error::invalid("`fd_check.step` must be a positive finite number"))?,
+                        ),
+                        None => None,
+                    };
+                    let idx_list = match map.get("params").filter(|v| !v.is_null()) {
+                        Some(v) => {
+                            let arr = v.as_array().ok_or_else(|| {
+                                Error::invalid("`fd_check.params` must be an array of 0-based indices")
+                            })?;
+                            let mut out_idx = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                let i = item.as_u64().ok_or_else(|| {
+                                    Error::invalid("`fd_check.params` must contain non-negative integers")
+                                })? as usize;
+                                if i >= report.flat_gradient.len() {
+                                    return Err(Error::invalid(format!(
+                                        "`fd_check.params` index {i} out of bounds (n_design_vars = {})",
+                                        report.flat_gradient.len()
+                                    )));
+                                }
+                                out_idx.push(i);
+                            }
+                            Some(out_idx)
+                        }
+                        None => None,
+                    };
+                    (s, idx_list)
+                }
+                _ => return Err(Error::invalid("`fd_check` must be boolean or an object { step?, params? }")),
+            };
+
+            let mut base_spec_fd = spec.clone();
+            let mixed0 = model.mixed_mesh();
+            #[cfg(feature = "ems")]
+            let base_eme_lengths: Vec<f64> =
+                if params.iter().any(|prm| matches!(prm, DesignParam::EmeSegmentLength { .. })) {
+                    let ctx0 = crate::solve::build_solve_ctx(
+                        &self.registry,
+                        &model,
+                        p,
+                        &base_spec_fd,
+                        &library,
+                        &progress,
+                        &done,
+                        &chain_models,
+                    )?;
+                    nyx_ems::eme_nominal_segment_lengths(model.mesh(), &base_spec_fd, &ctx0)?
+                } else {
+                    Vec::new()
+                };
+            #[cfg(not(feature = "ems"))]
+            let base_eme_lengths: Vec<f64> = Vec::new();
+
+            #[derive(Clone)]
+            enum FdTarget {
+                ParamVar { name: String, base: f64, label: String },
+                MaterialScalar { region: String, property: String, base: f64, label: String },
+                EmeSegmentLength { segment: usize, base: f64, label: String },
+                TopologyEntry { param_idx: usize, local_idx: usize, base: f64, label: String },
+            }
+
+            let mut targets_map: Vec<FdTarget> = Vec::with_capacity(report.flat_gradient.len());
+            let mut scalar_indices: Vec<usize> = Vec::new();
+            for (p_idx, prm) in params.iter().enumerate() {
+                match prm {
+                    DesignParam::ParamVar { name, .. } => {
+                        let base = model
+                            .evaluated()
+                            .scene()
+                            .env
+                            .get(name)
+                            .ok_or_else(|| Error::invalid(format!("geometry parameter '{name}' does not exist")))?;
+                        scalar_indices.push(targets_map.len());
+                        targets_map.push(FdTarget::ParamVar { name: name.clone(), base, label: name.clone() });
+                    }
+                    DesignParam::MaterialScalar { region, property, .. } => {
+                        let base =
+                            read_and_promote_material_scalar(p, &mut base_spec_fd, &model, &library, region, property)?;
+                        scalar_indices.push(targets_map.len());
+                        targets_map.push(FdTarget::MaterialScalar {
+                            region: region.clone(),
+                            property: property.clone(),
+                            base,
+                            label: format!("{region}.{property}"),
+                        });
+                    }
+                    DesignParam::EmeSegmentLength { segment, .. } => {
+                        let base = *base_eme_lengths.get(*segment).ok_or_else(|| {
+                            Error::invalid(format!("eme_segment_length segment {segment} out of range"))
+                        })?;
+                        scalar_indices.push(targets_map.len());
+                        targets_map.push(FdTarget::EmeSegmentLength {
+                            segment: *segment,
+                            base,
+                            label: format!("eme_segment[{segment}]"),
+                        });
+                    }
+                    DesignParam::TopologyDensity { domain, initial_density, densities, .. } => {
+                        let dom_labels = model.domains(domain)?;
+                        let n_dom = mixed0.cell_labels.iter().filter(|l| dom_labels.contains(l)).count();
+                        let vec0: Vec<f64> = if densities.is_empty() {
+                            vec![initial_density.unwrap_or(0.5); n_dom]
+                        } else {
+                            densities.clone()
+                        };
+                        for (li, &v0) in vec0.iter().enumerate() {
+                            targets_map.push(FdTarget::TopologyEntry {
+                                param_idx: p_idx,
+                                local_idx: li,
+                                base: v0,
+                                label: format!("{domain}[{li}]"),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let chosen: Vec<usize> = match explicit_indices {
+                Some(list) => list,
+                None if !scalar_indices.is_empty() => scalar_indices,
+                None => (0..targets_map.len().min(5)).collect(),
+            };
+
+            let eval_obj_scalar = |t: &FdTarget, trial_val: f64| -> Result<f64, Error> {
+                let mut sp = base_spec_fd.clone();
+                let mut prms = params.clone();
+                match t {
+                    FdTarget::ParamVar { name, base, .. } => {
+                        let delta = trial_val - *base;
+                        let vel = shape_velocities
+                            .get(name)
+                            .ok_or_else(|| Error::invalid(format!("missing shape velocity for '{name}'")))?;
+                        let displaced = displace_mesh(model.mesh(), delta, vel).map_err(Error::invalid)?;
+                        Ok(eval_at(&displaced, &model, &sp, &prms, &shape_velocities)?.objective)
+                    }
+                    FdTarget::MaterialScalar { region, property, .. } => {
+                        set_spec_material_scalar(&mut sp, region, property, trial_val);
+                        Ok(eval_at(model.mesh(), &model, &sp, &prms, &shape_velocities)?.objective)
+                    }
+                    FdTarget::EmeSegmentLength { segment, .. } => {
+                        #[cfg(not(feature = "ems"))]
+                        {
+                            let _ = segment;
+                            return Err(Error::Unsupported(
+                                "eme_segment_length requires nyx-engine built with `ems`".into(),
+                            ));
+                        }
+                        #[cfg(feature = "ems")]
+                        {
+                            let ov = vec![(*segment, trial_val)];
+                            let mut ctx = crate::solve::build_solve_ctx(
+                                &self.registry,
+                                &model,
+                                p,
+                                &sp,
+                                &library,
+                                &progress,
+                                &done,
+                                &chain_models,
+                            )?;
+                            nyx_ems::eme_set_spec_segment_lengths(&mut sp, &ctx, &base_eme_lengths, &ov)?;
+                            let _ = &mut ctx;
+                            Ok(eval_at(model.mesh(), &model, &sp, &prms, &shape_velocities)?.objective)
+                        }
+                    }
+                    FdTarget::TopologyEntry { param_idx, local_idx, .. } => {
+                        if let DesignParam::TopologyDensity { domain, initial_density, densities, .. } =
+                            &mut prms[*param_idx]
+                        {
+                            if densities.is_empty() {
+                                let dom_labels = model.domains(domain)?;
+                                let n_dom = mixed0.cell_labels.iter().filter(|l| dom_labels.contains(l)).count();
+                                *densities = vec![initial_density.unwrap_or(0.5); n_dom];
+                            }
+                            densities[*local_idx] = trial_val;
+                        }
+                        Ok(eval_at(model.mesh(), &model, &sp, &prms, &shape_velocities)?.objective)
+                    }
+                }
+            };
+
+            let mut entries = Vec::with_capacity(chosen.len());
+            let mut max_rel_err = 0.0_f64;
+            for idx in chosen {
+                let target_item = targets_map.get(idx).ok_or_else(|| {
+                    Error::invalid(format!("fd_check index {idx} unavailable (mapped {})", targets_map.len()))
+                })?;
+                let (base, label) = match target_item {
+                    FdTarget::ParamVar { base, label, .. }
+                    | FdTarget::MaterialScalar { base, label, .. }
+                    | FdTarget::EmeSegmentLength { base, label, .. }
+                    | FdTarget::TopologyEntry { base, label, .. } => (*base, label.clone()),
+                };
+                let h = explicit_step.unwrap_or_else(|| {
+                    let scale = base.abs();
+                    if scale > 0.0 {
+                        1e-4 * scale
+                    } else {
+                        1e-5
+                    }
+                });
+                let jp = eval_obj_scalar(target_item, base + h)?;
+                let jm = eval_obj_scalar(target_item, base - h)?;
+                let fd = (jp - jm) / (2.0 * h);
+                let adj = report.flat_gradient[idx];
+                let abs_err = (adj - fd).abs();
+                let rel_err = abs_err / adj.abs().max(fd.abs()).max(1e-12);
+                max_rel_err = max_rel_err.max(rel_err);
+                entries.push(json!({
+                    "index": idx,
+                    "param": label,
+                    "step": h,
+                    "adjoint": adj,
+                    "fd": fd,
+                    "abs_err": abs_err,
+                    "rel_err": rel_err,
+                }));
+            }
+            Some(json!({
+                "step": explicit_step,
+                "max_rel_err": max_rel_err,
+                "entries": entries,
+            }))
+        } else {
+            None
+        };
 
         let mut out = json!({
             "physics": target,
@@ -358,6 +764,9 @@ impl Engine {
         });
         if include_densities && !report.projected_densities.is_empty() {
             out["projected_densities"] = json!(report.projected_densities);
+        }
+        if let Some(fd) = fd_json {
+            out["fd_check"] = fd;
         }
         Ok(out)
     }
@@ -375,8 +784,7 @@ impl Engine {
         }
 
         let (objective, mut params) = parse_objective_and_params(args)?;
-        let probe_req = SensitivityRequest::new(objective.clone(), params.clone());
-        probe_req.validate_finite()?;
+        objective.validate(&params)?;
         let opt_spec = parse_optimize_spec(args)?;
 
         let remesh = args.get("remesh").and_then(Value::as_bool).unwrap_or(false);
@@ -407,11 +815,11 @@ impl Engine {
         let library = self.library()?;
         let progress = Progress::new();
         let (done, chain_models) = self.upstream_done_for(&target, &library, &progress)?;
-        let mut base_spec = self
+        let base_spec_raw = self
             .project
             .spec(&target)
-            .ok_or_else(|| Error::invalid(format!("the project has no problem for '{target}'")))?
-            .clone();
+            .ok_or_else(|| Error::invalid(format!("the project has no problem for '{target}'")))?;
+        let mut base_spec = crate::project::resolve_spec_param_exprs(&self.project.geometry, base_spec_raw)?;
 
         // Build parameter slots, initial vector `x0`, box bounds `[xmin, xmax]`, cached Helmholtz filters,
         // and base harmonic shape velocities.
@@ -690,12 +1098,9 @@ impl Engine {
                         *slot_l = val;
                     }
                 }
-                let rep = nyx_ems::evaluate_eme_length_sensitivity_from_data(
-                    edata,
-                    &objective,
-                    &params_cand,
-                    Some(&cand_lengths),
-                )?;
+                let rep = eval_composite_with(&objective, &mut |leaf| {
+                    nyx_ems::evaluate_eme_length_sensitivity_from_data(edata, leaf, &params_cand, Some(&cand_lengths))
+                })?;
                 rep.check_finite()?;
                 last_good_report = Some((x_cand.to_vec(), params_stage.to_vec(), rep.clone()));
                 return Ok(rep);
@@ -764,7 +1169,7 @@ impl Engine {
                 Some(m) => m.as_ref(),
                 None => base_model.as_ref(),
             };
-            let rep = {
+            let rep = eval_composite_with(&objective, &mut |leaf| {
                 let mut ctx = crate::solve::build_solve_ctx(
                     &registry,
                     resolver_model,
@@ -782,13 +1187,13 @@ impl Engine {
                 #[cfg(not(feature = "ems"))]
                 let _ = (&base_eme_lengths, &eme_overrides);
 
-                let mut req = SensitivityRequest::new(objective.clone(), params_cand);
-                req.shape_velocities = shape_vels;
+                let mut req = SensitivityRequest::new(leaf.clone(), params_cand.clone());
+                req.shape_velocities = shape_vels.clone();
                 req.topology_filters = topology_filters.clone();
                 req.reference_modes = tracked_modes.clone();
 
-                p_phys.sensitivity(cand_mesh_ref, &spec_cand, &mut ctx, &req)?
-            };
+                p_phys.sensitivity(cand_mesh_ref, &spec_cand, &mut ctx, &req)
+            })?;
             rep.check_finite()?;
             if rep.flat_gradient.len() != n_vars {
                 return Err(Error::Solver(format!(
