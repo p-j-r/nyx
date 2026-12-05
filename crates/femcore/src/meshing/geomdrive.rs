@@ -1257,14 +1257,37 @@ pub fn sort_nodes(m: &SimplexMesh) -> SimplexMesh {
         .flat_map(|&i| m.points[i * d..(i + 1) * d].iter().copied())
         .collect();
     let map = |v: &[u32]| v.iter().map(|&i| new_of[i as usize]).collect::<Vec<u32>>();
-    SimplexMesh::new(
+    let mut out = SimplexMesh::new(
         d,
         points,
         map(&m.cells),
         m.cell_labels.clone(),
         map(&m.facets),
         m.facet_labels.clone(),
-    )
+    );
+    if m.has_curved() {
+        let remapped_en: Vec<([u32; 2], [f64; 3])> = m
+            .edge_node_list()
+            .into_iter()
+            .map(|([a, b], p)| {
+                let (na, nb) = (new_of[a as usize], new_of[b as usize]);
+                ([na.min(nb), na.max(nb)], p)
+            })
+            .collect();
+        out.set_edge_nodes(&remapped_en);
+    }
+    if m.has_qp() {
+        let remapped_qp: Vec<[u32; 2]> = m
+            .qp_edge_list()
+            .into_iter()
+            .map(|[a, b]| {
+                let (na, nb) = (new_of[a as usize], new_of[b as usize]);
+                [na.min(nb), na.max(nb)]
+            })
+            .collect();
+        out.set_qp_edges(&remapped_qp);
+    }
+    out
 }
 
 #[cfg(test)]

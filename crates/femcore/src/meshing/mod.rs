@@ -14,6 +14,7 @@
 pub mod adapt3d;
 pub mod bvh3;
 pub mod cdt3d;
+pub mod curve2;
 pub mod curve3;
 pub mod geomdrive;
 pub mod geomdrive3;
@@ -301,7 +302,7 @@ pub(crate) fn mesh_evaluated_with_pml_report(
         simple_opts.max_cells = Some(effective_simple_max_cells(None));
     }
     let start = mesh_geom_2d_with_skip(ev, &simple_opts, &skip)?;
-    let (g, report) = match plan.mesher {
+    let (mut g, report) = match plan.mesher {
         Mesher::Simple => (start, None),
         Mesher::Adaptive(a) => {
             let metrics = a_priori_metrics(&start, &plan.opts, &a)?;
@@ -309,6 +310,9 @@ pub(crate) fn mesh_evaluated_with_pml_report(
             (g, Some(r))
         }
     };
+    if plan.opts.curved {
+        crate::meshing::curve2::curve_boundary_edges_2d(&mut g);
+    }
     if use_structured {
         let (g, pml_rep) = structured_pml_with_curved(g, plan.opts.curved)?;
         Ok((g, report, Some(pml_rep)))
@@ -363,7 +367,7 @@ pub(crate) fn mesh_evaluated_native_inner_with_active(
         simple_opts.max_cells = Some(effective_simple_max_cells(None));
     }
     let start = mesh_geom_2d_with_skip(ev, &simple_opts, &skip)?;
-    let (g, adapt) = match plan.mesher {
+    let (mut g, adapt) = match plan.mesher {
         Mesher::Simple => (start, None),
         Mesher::Adaptive(a) => {
             let metrics = a_priori_metrics(&start, &plan.opts, &a)?;
@@ -371,6 +375,9 @@ pub(crate) fn mesh_evaluated_native_inner_with_active(
             (g, Some(r))
         }
     };
+    if plan.opts.curved {
+        crate::meshing::curve2::curve_boundary_edges_2d(&mut g);
+    }
     if use_structured {
         let (labels, eval, warnings) = (g.labels.clone(), g.eval.clone(), g.warnings.clone());
         match structured_pml_native_with_curved(g, plan.opts.curved)? {
@@ -561,6 +568,10 @@ fn mesh_waves_2d_phys(
             (g, Some(r))
         }
     };
+    let mut g = g;
+    if plan.opts.curved {
+        crate::meshing::curve2::curve_boundary_edges_2d(&mut g);
+    }
     Ok((g, report, use_structured))
 }
 
@@ -1770,22 +1781,31 @@ fn try_morph_mesh_owned(
         return Err(ev);
     }
 
-    let want_curve = dim == 3 && (prev_mesh.mesh.has_curved() || plan.opts.curved);
+    let want_curve = (dim == 2 || dim == 3) && (prev_mesh.mesh.has_curved() || plan.opts.curved);
     if want_curve {
-        let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
-        let skip = pml_skip_mask(&ev, use_structured);
-        let Ok(dom) = geomdrive3::GeomDomain3::new_with(
-            &ev,
-            &new_labels,
-            plan.opts.h,
-            &Sizes3 {
-                region_h: vec![],
-                skip,
-            },
-        ) else {
-            return Err(ev);
-        };
-        curve3::curve_solver_mesh_with_complex3(&mut mesh, &dom, ev.complex3(), Some(&new_labels));
+        if dim == 2 {
+            crate::meshing::curve2::project_curved_edges_2d(&ev, &new_labels, &mut mesh);
+        } else {
+            let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
+            let skip = pml_skip_mask(&ev, use_structured);
+            let Ok(dom) = geomdrive3::GeomDomain3::new_with(
+                &ev,
+                &new_labels,
+                plan.opts.h,
+                &Sizes3 {
+                    region_h: vec![],
+                    skip,
+                },
+            ) else {
+                return Err(ev);
+            };
+            curve3::curve_solver_mesh_with_complex3(
+                &mut mesh,
+                &dom,
+                ev.complex3(),
+                Some(&new_labels),
+            );
+        }
     }
 
     let Ok(cells) = Mesh::from_solver_mesh(&mesh) else {

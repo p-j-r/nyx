@@ -876,10 +876,10 @@ impl SimplexMesh {
     pub fn has_curved(&self) -> bool {
         !self.edge_nodes.is_empty()
     }
-    /// Whether one of the edges of cell `c` is curved (3D only).
+    /// Whether one of the edges of cell `c` is curved (2D or 3D).
     pub fn cell_is_curved(&self, c: usize) -> bool {
         !self.edge_nodes.is_empty()
-            && self.dim == 3
+            && (self.dim == 2 || self.dim == 3)
             && self
                 .cell_edge_ids(c)
                 .iter()

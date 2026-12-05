@@ -1130,14 +1130,39 @@ pub fn extrude_axis_with_remap(
     sweep_start: f64,
     axis: geom::model::Axis,
 ) -> Result<SimplexMesh, String> {
+    extrude_axis_with_remap_periodic(m2, layers, sweep_start, axis, None)
+}
+
+/// Like [`extrude_axis_with_remap`], synchronizing lifted 3D curved edges across periodic twins when
+/// 2D `Evaluated` + `LabelMap` are supplied.
+pub fn extrude_axis_with_remap_periodic(
+    m2: &SimplexMesh,
+    layers: &[RemappedLayer],
+    sweep_start: f64,
+    axis: geom::model::Axis,
+    ev_labels: Option<(&geom::eval::Evaluated, &geom::labels::LabelMap)>,
+) -> Result<SimplexMesh, String> {
     let perm = geom::scene::axis_perm(axis.index());
-    extrude_with(m2, layers, sweep_start, |p, sweep_coord| {
+    let place = |p: [f64; 2], sweep_coord: f64| {
         let mut q = [0.0; 3];
         q[perm[0]] = p[0];
         q[perm[1]] = p[1];
         q[perm[2]] = sweep_coord;
         q
-    })
+    };
+    let periodic3: Vec<(Vec<i32>, Vec<i32>, [f64; 3])> = match ev_labels {
+        Some((ev, labels)) => crate::meshing::curve2::periodic_pairs_from_eval_2d(ev, labels)
+            .into_iter()
+            .map(|(src, dst, s2)| {
+                let mut s3 = [0.0; 3];
+                s3[perm[0]] = s2[0];
+                s3[perm[1]] = s2[1];
+                (src, dst, s3)
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    extrude_with(m2, layers, sweep_start, place, &periodic3)
 }
 
 fn extrude_with(
@@ -1145,6 +1170,7 @@ fn extrude_with(
     layers: &[RemappedLayer],
     z0: f64,
     place: impl Fn([f64; 2], f64) -> [f64; 3],
+    periodic3: &[(Vec<i32>, Vec<i32>, [f64; 3])],
 ) -> Result<SimplexMesh, String> {
     if m2.dim != 2 {
         return Err("only 2D meshes can be extruded".into());
@@ -1229,7 +1255,37 @@ fn extrude_with(
             facet_labels.push(m2.facet_labels[f]);
         }
     }
-    let mesh = SimplexMesh::new(3, points, cells, cell_labels, facets, facet_labels);
+    let mut mesh = SimplexMesh::new(3, points, cells, cell_labels, facets, facet_labels);
+    if m2.has_curved() {
+        let en2: Vec<([u32; 2], [f64; 2])> = m2
+            .edge_node_list()
+            .into_iter()
+            .map(|(pr, p)| (pr, [p[0], p[1]]))
+            .collect();
+        let mut cand = crate::meshing::curve2::lift_2d_edge_nodes_to_swept_3d(
+            &en2,
+            &z,
+            &|v2, k| id(v2, k),
+            &place,
+        );
+        if !cand.is_empty() {
+            let cells_arr: Vec<[u32; 4]> = mesh.cells.as_chunks::<4>().0.to_vec();
+            let cand_keys: Vec<[u32; 2]> = cand.iter().map(|&(e, _)| e).collect();
+            let (_, pmap) =
+                crate::meshing::curve3::periodic_edge_parent_map(&mesh, &cand_keys, periodic3);
+            crate::meshing::curve3::relax_edge_nodes_periodic_with_qp(
+                &|v| {
+                    let p = mesh.point(v as usize);
+                    [p[0], p[1], p[2]]
+                },
+                &cells_arr,
+                &mut cand,
+                &pmap,
+                &[],
+            );
+            mesh.set_edge_nodes(&cand);
+        }
+    }
     mesh.check()?;
     Ok(mesh)
 }
@@ -1262,6 +1318,8 @@ pub fn sweep_model_3d(
 /// `sort_nodes`, extrudes conformal Dompierre prisms from the model's minimum coordinate along `axis`, assigns cell domain labels from
 /// `l.fill` / remap / `Evaluated::classify`, and tags outer, cap, and material-interface facets via `GeomDomain3::boundary_label` so all
 /// 3D selectors and periodic pairs work directly.
+/// Sweeps a 3D `geom` model along `axis` (`X`, `Y`, or `Z`) through `layers`, delegating to
+/// [`sweep_model_3d_axis_with_curved`] with `curved = false`.
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_model_3d_axis(
     ev: &geom::eval::Evaluated,
@@ -1272,6 +1330,37 @@ pub fn sweep_model_3d_axis(
     sizes: &crate::meshing::geomdrive3::Sizes3,
     layers: &[RemappedLayer],
     axis: geom::model::Axis,
+) -> Result<SimplexMesh, String> {
+    sweep_model_3d_axis_with_curved(
+        ev,
+        labels,
+        h_global,
+        max_dev,
+        min_angle_deg,
+        sizes,
+        layers,
+        axis,
+        false,
+    )
+}
+
+/// Sweeps a 3D `geom` model along `axis` (`X`, `Y`, or `Z`) through `layers`: extracts the combined 2D cross-section
+/// arrangement across all layer midpoints in the `geom::scene::axis_perm` sweep frame, triangulates it with local `Size` rules and
+/// `sort_nodes`, extrudes conformal Dompierre prisms from the model's minimum coordinate along `axis`, assigns cell domain labels from
+/// `l.fill` / remap / `Evaluated::classify`, and tags outer, cap, and material-interface facets via `GeomDomain3::boundary_label` so all
+/// 3D selectors and periodic pairs work directly. When `curved` is true, curves circular/elliptical overlay edges or `Complex3` boundaries
+/// and lifts them across swept Dompierre slabs with periodic twin synchronization.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_model_3d_axis_with_curved(
+    ev: &geom::eval::Evaluated,
+    labels: &geom::labels::LabelMap,
+    h_global: f64,
+    max_dev: Option<f64>,
+    min_angle_deg: f64,
+    sizes: &crate::meshing::geomdrive3::Sizes3,
+    layers: &[RemappedLayer],
+    axis: geom::model::Axis,
+    curved: bool,
 ) -> Result<SimplexMesh, String> {
     use crate::meshing::geomdrive::sort_nodes;
     use crate::meshing::geomdrive3::GeomDomain3;
@@ -1483,7 +1572,17 @@ pub fn sweep_model_3d_axis(
             .chain(edge_h)
             .fold(h_global, f64::min)
             .max(1e-12 * h_global);
-        mesh_chains(
+        let ov_periodic: Vec<(Vec<i32>, Vec<i32>, [f64; 2])> = ov_pair_sets
+            .iter()
+            .map(|(a, b, t2)| {
+                (
+                    a.iter().map(|&ei| (ei + 1) as i32).collect(),
+                    b.iter().map(|&ei| (ei + 1) as i32).collect(),
+                    *t2,
+                )
+            })
+            .collect();
+        let mut m2_branch = mesh_chains(
             &chains,
             &fills,
             &MeshParams {
@@ -1501,7 +1600,11 @@ pub fn sweep_model_3d_axis(
                 cell_active[c as usize].then_some(c as i32 + 1)
             },
         )?
-        .0
+        .0;
+        if curved {
+            crate::meshing::curve2::project_overlay_edges_2d(ov, &mut m2_branch, &ov_periodic);
+        }
+        m2_branch
     } else {
         let cx = ev.complex();
         let mut us = Vec::new();
@@ -1868,7 +1971,47 @@ pub fn sweep_model_3d_axis(
         i = j;
     }
 
-    let mesh = SimplexMesh::new(3, points, cells, cell_labels, facets, facet_labels);
+    let mut mesh = SimplexMesh::new(3, points, cells, cell_labels, facets, facet_labels);
+    if curved {
+        if m2.has_curved() {
+            let en2: Vec<([u32; 2], [f64; 2])> = m2
+                .edge_node_list()
+                .into_iter()
+                .map(|(pr, p)| (pr, [p[0], p[1]]))
+                .collect();
+            let mut cand = crate::meshing::curve2::lift_2d_edge_nodes_to_swept_3d(
+                &en2,
+                &sweep_planes,
+                &vid,
+                &|q2, sc| place(q2[0], q2[1], sc),
+            );
+            if !cand.is_empty() {
+                let cells_arr: Vec<[u32; 4]> = mesh.cells.as_chunks::<4>().0.to_vec();
+                let cand_keys: Vec<[u32; 2]> = cand.iter().map(|&(e, _)| e).collect();
+                let periodic = crate::meshing::curve3::periodic_pairs_from_eval(ev, labels);
+                let (_, pmap) =
+                    crate::meshing::curve3::periodic_edge_parent_map(&mesh, &cand_keys, &periodic);
+                crate::meshing::curve3::relax_edge_nodes_periodic_with_qp(
+                    &|v| {
+                        let p = mesh.point(v as usize);
+                        [p[0], p[1], p[2]]
+                    },
+                    &cells_arr,
+                    &mut cand,
+                    &pmap,
+                    &[],
+                );
+                mesh.set_edge_nodes(&cand);
+            }
+        } else {
+            crate::meshing::curve3::curve_solver_mesh_with_complex3(
+                &mut mesh,
+                &dom,
+                ev.complex3(),
+                Some(labels),
+            );
+        }
+    }
     mesh.check()?;
     Ok(mesh)
 }
@@ -2444,6 +2587,68 @@ mod tests {
         assert!(
             err_wrap.contains("overflow") || err_wrap.contains("exceed"),
             "got: {err_wrap}"
+        );
+    }
+
+    #[test]
+    fn sweep_model_3d_curved_periodic_rod_preserves_curved_edges_and_twins() {
+        use std::collections::BTreeMap;
+        let mut m = geom::model::Model::new_3d();
+        let a = 1.0;
+        let bx = m.box_("air", (0.0, -0.2, 0.0), (a, 0.2, a));
+        let rod_profile = m.circle("rod_profile", (0.5 * a, 0.5 * a), 0.25);
+        let cyl = m.extrude_along("rod", geom::model::Axis::Y, rod_profile, -0.2, 0.2);
+        m.overlay(&[("air", bx), ("rod", cyl)]);
+        m.periodic(
+            "px",
+            geom::select::Selector::parse("plane(x = 0)").unwrap(),
+            geom::select::Selector::parse("plane(x = 1)").unwrap(),
+            (a, 0.0, 0.0),
+        );
+        m.periodic(
+            "pz",
+            geom::select::Selector::parse("plane(z = 0)").unwrap(),
+            geom::select::Selector::parse("plane(z = 1)").unwrap(),
+            (0.0, 0.0, a),
+        );
+
+        let ev = geom::eval::Evaluator::new()
+            .eval(&m.list, geom::eval::Tier::Complex)
+            .unwrap();
+        let labels = geom::labels::compile(&ev).unwrap();
+        let sizes = crate::meshing::geomdrive3::Sizes3::default();
+        let layers = vec![(
+            Layer {
+                thickness: 0.4,
+                n: 2,
+                domain_offset: 0,
+                fill: None,
+            },
+            BTreeMap::new(),
+        )];
+        let mesh = sweep_model_3d_axis_with_curved(
+            &ev,
+            &labels,
+            0.16,
+            None,
+            25.0,
+            &sizes,
+            &layers,
+            geom::model::Axis::Y,
+            true,
+        )
+        .unwrap();
+        assert!(
+            mesh.has_curved(),
+            "expected curved mid-edge nodes on swept curved rod"
+        );
+        let cs = crate::meshing::request::CurvedSummary::from_mesh(&mesh)
+            .expect("CurvedSummary present on swept curved rod");
+        assert!(cs.edges > 0 && cs.cells > 0);
+        assert!(
+            cs.min_scaled_jacobian >= crate::meshing::curve3::MIN_SCALED_JACOBIAN,
+            "min_scaled_jacobian {} below threshold",
+            cs.min_scaled_jacobian
         );
     }
 }

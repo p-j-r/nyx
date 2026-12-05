@@ -619,7 +619,7 @@ impl FemcoreMesher {
                     }
                 }
                 let sizes = femcore::meshing::geomdrive3::Sizes3 { region_h, skip };
-                let mesh = femcore::meshing::mesher::sweep_model_3d_axis(
+                let mesh = femcore::meshing::mesher::sweep_model_3d_axis_with_curved(
                     &ev,
                     &labels,
                     s.h * scale_factor,
@@ -628,6 +628,7 @@ impl FemcoreMesher {
                     &sizes,
                     &ls,
                     sweep_axis,
+                    s.curved,
                 )
                 .map_err(mesh_error)?;
                 let ev_arc = Arc::new(ev);
@@ -643,14 +644,31 @@ impl FemcoreMesher {
                         .map_err(mesh_error)?
                     {
                         femcore::meshing::pml_geom3::Native3::Unchanged(g, _) => {
-                            MeshedModel::new_swept(g.mesh, g.eval, g.labels, Some(sweep_axis))
+                            let rep = femcore::meshing::request::summarise_swept_mesh(
+                                &Mesh::from_solver_mesh(&g.mesh).map_err(Error::Invalid)?,
+                                &g.labels,
+                                &g.eval,
+                                s.curved,
+                                &g.warnings,
+                            );
+                            Ok(MeshedModel::new_swept(g.mesh, g.eval, g.labels, Some(sweep_axis))?.with_report(rep))
                         }
                         femcore::meshing::pml_geom3::Native3::Cells(cells, _) => {
-                            MeshedModel::from_exchange_swept(Mesh::D3(cells), ev_arc, labels, Some(sweep_axis))
+                            let ex = Mesh::D3(cells);
+                            let rep =
+                                femcore::meshing::request::summarise_swept_mesh(&ex, &labels, &ev_arc, s.curved, &[]);
+                            Ok(MeshedModel::from_exchange_swept(ex, ev_arc, labels, Some(sweep_axis))?.with_report(rep))
                         }
                     };
                 }
-                return MeshedModel::new_swept(mesh, ev_arc, labels, Some(sweep_axis));
+                let rep = femcore::meshing::request::summarise_swept_mesh(
+                    &Mesh::from_solver_mesh(&mesh).map_err(Error::Invalid)?,
+                    &labels,
+                    &ev_arc,
+                    s.curved,
+                    &[],
+                );
+                return Ok(MeshedModel::new_swept(mesh, ev_arc, labels, Some(sweep_axis))?.with_report(rep));
             }
         }
         // the stage a job reports while it meshes (its log gets the mesher's laps below it)
@@ -665,8 +683,22 @@ impl FemcoreMesher {
             // numbered in the order of their coordinates, so that opposite side walls of a periodic cell are cut the same way
             // and a Floquet condition can pair them (`sort_nodes`)
             sm = femcore::meshing::geomdrive::sort_nodes(&sm);
-            sm = femcore::meshing::mesher::extrude_axis_with_remap(&sm, &ls, 0.0, sweep_axis).map_err(mesh_error)?;
-            return MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis));
+            sm = femcore::meshing::mesher::extrude_axis_with_remap_periodic(
+                &sm,
+                &ls,
+                0.0,
+                sweep_axis,
+                Some((&eval, &labels)),
+            )
+            .map_err(mesh_error)?;
+            let rep = femcore::meshing::request::summarise_swept_mesh(
+                &Mesh::from_solver_mesh(&sm).map_err(Error::Invalid)?,
+                &labels,
+                &eval,
+                s.curved,
+                &report.warnings,
+            );
+            return Ok(MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis))?.with_report(rep));
         }
         Ok(MeshedModel::from_exchange_swept(mesh, eval, labels, None)?.with_report(report))
     }
