@@ -14,59 +14,10 @@
 
 use crate::modes::{AnalysisOptions, ModeInput};
 use crate::polarization::{Cx, Sample, TimeConvention};
-use femcore::fem::CurvedTet;
 use femcore::fem_mixed::{lagrange_nloc, lagrange_shape, quad_rule_mixed, quad_rules_mixed_table, IsoparametricCell};
 use femcore::mesh::cells::CellType;
 use femcore::optical::fine_rule;
-use nyx_physics::{CellField, Discretisation, Error, FieldFrame, Mesh, Solution, SolveResult};
-
-/// Returns the [`CurvedTet`] geometry of cell `c` when any edge of cell `c` carries a curved mid-edge node.
-pub(crate) fn tet_curved_ct(disc: &Discretisation, c: usize) -> Option<CurvedTet> {
-    disc.cell_is_curved(c).then(|| CurvedTet::new(disc.cell_geometry_nodes(c)))
-}
-
-/// Returns the 6-node 2D quadratic triangle control points `[v0, v1, v2, m01, m02, m12]` if cell `c` has any curved edge.
-pub(crate) fn curved_tri_nodes(disc: &Discretisation, c: usize) -> Option<[[f64; 2]; 6]> {
-    if disc.dim != 2 || !disc.has_curved() {
-        return None;
-    }
-    let ids = disc.cell_edge_ids(c);
-    let e_mids = [disc.edge_node(ids[0] as usize), disc.edge_node(ids[1] as usize), disc.edge_node(ids[2] as usize)];
-    if e_mids.iter().all(Option::is_none) {
-        return None;
-    }
-    let v = disc.cell(c);
-    let p2 = |i: usize| -> [f64; 2] {
-        let vi = v[i] as usize;
-        [disc.points[vi * 2], disc.points[vi * 2 + 1]]
-    };
-    let (v0, v1, v2) = (p2(0), p2(1), p2(2));
-    let mid = |opt: Option<[f64; 3]>, a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
-        opt.map_or([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])], |m| [m[0], m[1]])
-    };
-    Some([v0, v1, v2, mid(e_mids[0], v0, v1), mid(e_mids[1], v0, v2), mid(e_mids[2], v1, v2)])
-}
-
-/// Evaluates `0.5 * |det J_2d(lam)|` for a 6-node quadratic triangle (so reference quadrature weights sum to curved area).
-pub(crate) fn curved_tri_area_at(p: &[[f64; 2]; 6], lam: &[f64; 3]) -> f64 {
-    let mut d = [[0.0; 2]; 3];
-    for a in 0..3 {
-        let s = 4.0 * lam[a] - 1.0;
-        d[a][0] += s * p[a][0];
-        d[a][1] += s * p[a][1];
-    }
-    for (e, &(i, j)) in [(0usize, 1usize), (0, 2), (1, 2)].iter().enumerate() {
-        for k in 0..2 {
-            d[i][k] += 4.0 * lam[j] * p[3 + e][k];
-            d[j][k] += 4.0 * lam[i] * p[3 + e][k];
-        }
-    }
-    let j11 = d[1][0] - d[0][0];
-    let j21 = d[1][1] - d[0][1];
-    let j12 = d[2][0] - d[0][0];
-    let j22 = d[2][1] - d[0][1];
-    0.5 * (j11 * j22 - j12 * j21).abs()
-}
+use nyx_physics::{CellField, Error, FieldFrame, Mesh, Solution, SolveResult};
 
 /// The modes of a result, ready for `analyze_modes`, and the options that go with them.
 pub struct PolarizationInput {

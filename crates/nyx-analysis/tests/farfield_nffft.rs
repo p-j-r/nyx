@@ -6,7 +6,8 @@
 //! waist-mismatch overlap), the LP01 fiber mode against its Gaussian approximation, and thread-count determinism.
 
 use nyx_analysis::farfield::{
-    sample_surface, CVec3, CellSampler, Equivalence, FieldSelection, Medium, Radiator, SurfaceSpec, C0, C64, EPS0, MU0,
+    sample_surface, surface_flux, CVec3, CellSampler, Equivalence, FieldSelection, Medium, Radiator, SurfaceSpec, C0,
+    C64, EPS0, MU0,
 };
 use nyx_analysis::{
     beam_overlap, beam_plane_samples, solve_lp_mode, Analysis, Beam, BeamOverlapAnalysis, BeamShape, FarFieldAnalysis,
@@ -383,4 +384,155 @@ fn results_are_bitwise_independent_of_thread_count() {
         a["D_max"],
         ov(1)["eta"]
     );
+}
+
+#[test]
+fn mixed_hex_prism_tet_sample_surface_and_flux() {
+    use femcore::fem_mixed::{lagrange_nloc, LagrangeSpace};
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::mesh::mixed::MixedDiscretisation;
+
+    let mut cm = CellMesh::<3>::new();
+    cm.points = vec![
+        [0.0, 0.0, 0.0],   // 0
+        [0.5, 0.0, 0.0],   // 1
+        [0.5, 1.0, 0.0],   // 2
+        [0.0, 1.0, 0.0],   // 3
+        [0.0, 0.0, 1.0],   // 4
+        [0.5, 0.0, 1.0],   // 5
+        [0.5, 1.0, 1.0],   // 6
+        [0.0, 1.0, 1.0],   // 7
+        [1.0, 0.0, 0.0],   // 8
+        [1.0, 1.0, 0.0],   // 9
+        [1.0, 0.0, 1.0],   // 10
+        [1.0, 1.0, 1.0],   // 11
+        [0.75, 0.25, 1.5], // 12
+    ];
+    cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+    cm.push_cell(CellType::Prism, &[1, 8, 9, 5, 10, 11], 1);
+    cm.push_cell(CellType::Prism, &[1, 9, 2, 5, 11, 6], 1);
+    cm.push_cell(CellType::Tet, &[5, 10, 11, 12], 2);
+    cm.push_cell(CellType::Tet, &[5, 11, 6, 12], 2);
+    let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+    md.validate_conforming().unwrap();
+
+    let stride = md.max_lagrange_nloc(LagrangeSpace::Order1);
+    assert_eq!(stride, 8);
+    let nc = md.n_cells();
+    let e0 = 2.0_f64;
+    let eta0 = MU0 * C0;
+    let h0 = e0 / eta0;
+    let fill = |val: f64| -> Vec<f64> {
+        let mut v = vec![f64::NAN; nc * stride];
+        for c in 0..nc {
+            let nloc = lagrange_nloc(md.cell_type(c), LagrangeSpace::Order1);
+            for a in 0..nloc {
+                v[c * stride + a] = val;
+            }
+        }
+        v
+    };
+    let result = SolveResult {
+        physics: "ems".into(),
+        study: "driven".into(),
+        dim: 3,
+        order: 1,
+        solutions: vec![Solution {
+            value: Some(C0),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc: stride,
+                    re: fill(e0),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc: stride,
+                    re: fill(0.0),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc: stride,
+                    re: fill(0.0),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Hx".into(),
+                    unit: "A/m".into(),
+                    nloc: stride,
+                    re: fill(0.0),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Hy".into(),
+                    unit: "A/m".into(),
+                    nloc: stride,
+                    re: fill(h0),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Hz".into(),
+                    unit: "A/m".into(),
+                    nloc: stride,
+                    re: fill(0.0),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let mesh = Mesh::D3(cm);
+    let sel = FieldSelection::with_prefix(0, "");
+    let sampler = CellSampler::new(&mesh, &result, &sel).unwrap();
+
+    // 1. Domains boundary of Hex+Prism [0, 1]^3 (contains both Quad4 and Tri3 faces)
+    let dom_surf = sample_surface(&sampler, &SurfaceSpec::Domains { inside: vec![1] }).unwrap();
+    assert!((dom_surf.area - 6.0).abs() < 1e-12, "area = {}", dom_surf.area);
+    assert!(surface_flux(&dom_surf.samples).abs() < 1e-12);
+
+    // 2. Box faces sampling on [0, 1]^3
+    let box_surf = sample_surface(
+        &sampler,
+        &SurfaceSpec::Box {
+            lo: [0.0, 0.0, 0.0],
+            hi: [1.0, 1.0, 1.0],
+            sampling: nyx_analysis::Sampling::Faces,
+            h: None,
+        },
+    )
+    .unwrap();
+    assert!((box_surf.area - 6.0).abs() < 1e-12, "box area = {}", box_surf.area);
+    assert!(surface_flux(&box_surf.samples).abs() < 1e-12);
+
+    // 3. Plane grid locating through Hex + Prism + Tet mixed regions
+    let pl_surf = sample_surface(
+        &sampler,
+        &SurfaceSpec::Plane {
+            axis: 2,
+            position: 0.5,
+            normal_sign: 1.0,
+            lo: Some([0.1, 0.1]),
+            hi: Some([0.9, 0.9]),
+            sampling: nyx_analysis::Sampling::Grid,
+            h: Some(0.1),
+        },
+    )
+    .unwrap();
+    let want_area = 0.64;
+    let want_flux = 0.5 * want_area * e0 * h0;
+    assert!((pl_surf.area - want_area).abs() < 1e-12);
+    assert!((surface_flux(&pl_surf.samples) - want_flux).abs() < 1e-12 * want_flux);
 }
