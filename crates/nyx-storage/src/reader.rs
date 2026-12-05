@@ -1457,6 +1457,79 @@ pub fn read_results_v4_summary(path: &Path, budget: ReadBudgetConfig) -> Result<
     Ok(ResultsSummaryRecord { project, dim, points, cells, results, materials_json })
 }
 
+fn read_v4_mesh_group(
+    m: &Group,
+    budget: &ReadBudgetConfig,
+    total_read_bytes: &mut u64,
+) -> Result<(MeshData, usize, usize, usize)> {
+    let pts = m.dataset("points").map_err(|x| anyhow!("HDF5 points: {x}"))?;
+    let pts_shape = check_v4_budget(&pts, 8, budget, "points")?;
+    let dim = pts_shape.get(1).copied().ok_or_else(|| anyhow!("bad points shape"))? as usize;
+
+    let ds_cells = m.dataset("cells").map_err(|x| anyhow!("HDF5 cells: {x}"))?;
+    let c_shape = check_v4_budget(&ds_cells, 4, budget, "cells")?;
+    let ds_cl = m.dataset("cell_labels").map_err(|x| anyhow!("HDF5 cell labels: {x}"))?;
+    check_v4_budget(&ds_cl, 4, budget, "cell labels")?;
+    let ds_facets = m.dataset("facets").map_err(|x| anyhow!("HDF5 facets: {x}"))?;
+    let f_shape = check_v4_budget(&ds_facets, 4, budget, "facets")?;
+    let ds_fl = m.dataset("facet_labels").map_err(|x| anyhow!("HDF5 facet labels: {x}"))?;
+    check_v4_budget(&ds_fl, 4, budget, "facet labels")?;
+
+    let points = pts.read_f64().map_err(|x| anyhow!("HDF5 points: {x}"))?;
+    add_v4_total_bytes(total_read_bytes, (points.len() as u64) * 8, budget, "points")?;
+    let cells = ds_cells.read_u32().map_err(|x| anyhow!("HDF5 cells: {x}"))?;
+    add_v4_total_bytes(total_read_bytes, (cells.len() as u64) * 4, budget, "cells")?;
+    let cell_labels = ds_cl.read_i32().map_err(|x| anyhow!("HDF5 cell labels: {x}"))?;
+    add_v4_total_bytes(total_read_bytes, (cell_labels.len() as u64) * 4, budget, "cell labels")?;
+    let facets = ds_facets.read_u32().map_err(|x| anyhow!("HDF5 facets: {x}"))?;
+    add_v4_total_bytes(total_read_bytes, (facets.len() as u64) * 4, budget, "facets")?;
+    let facet_labels = ds_fl.read_i32().map_err(|x| anyhow!("HDF5 facet labels: {x}"))?;
+    add_v4_total_bytes(total_read_bytes, (facet_labels.len() as u64) * 4, budget, "facet labels")?;
+
+    let mut edge_node_pairs = Vec::new();
+    let mut edge_node_points = Vec::new();
+    if let (Ok(p), Ok(q)) = (m.dataset("edge_node_pairs"), m.dataset("edge_node_points")) {
+        check_v4_budget(&p, 4, budget, "edge node pairs")?;
+        check_v4_budget(&q, 8, budget, "edge node points")?;
+        let pairs = p.read_u32().map_err(|x| anyhow!("HDF5 edge node pairs: {x}"))?;
+        add_v4_total_bytes(total_read_bytes, (pairs.len() as u64) * 4, budget, "edge node pairs")?;
+        let pos = q.read_f64().map_err(|x| anyhow!("HDF5 edge node points: {x}"))?;
+        add_v4_total_bytes(total_read_bytes, (pos.len() as u64) * 8, budget, "edge node points")?;
+        edge_node_pairs = pairs.as_chunks::<2>().0.to_vec();
+        edge_node_points = pos.as_chunks::<3>().0.to_vec();
+    }
+    let mut qp_edge_pairs = Vec::new();
+    if let Ok(qp_ds) = m.dataset("qp_edge_pairs") {
+        check_v4_budget(&qp_ds, 4, budget, "qp edge pairs")?;
+        let qp_raw = qp_ds.read_u32().map_err(|x| anyhow!("HDF5 qp edge pairs: {x}"))?;
+        add_v4_total_bytes(total_read_bytes, (qp_raw.len() as u64) * 4, budget, "qp edge pairs")?;
+        qp_edge_pairs = qp_raw.as_chunks::<2>().0.to_vec();
+    }
+    let points_shape = shape_2d(&pts_shape, "points")?;
+    let cells_shape = shape_2d(&c_shape, "cells")?;
+    let facets_shape = shape_2d(&f_shape, "facets")?;
+    let n_pts = points_shape[0];
+    let n_c = cells_shape[0];
+    let mesh = MeshData {
+        cell_topology: if dim == 2 { "Triangle".into() } else { "Tetrahedron".into() },
+        element_family: "Lagrange".into(),
+        element_degree: 1,
+        space_dimension: dim as i64,
+        cell_labels,
+        cells_shape,
+        cells,
+        facet_labels,
+        facets_shape,
+        facets,
+        points_shape,
+        points,
+        edge_node_pairs,
+        edge_node_points,
+        qp_edge_pairs,
+    };
+    Ok((mesh, dim, n_pts, n_c))
+}
+
 /// Reads a `nyx-results` v3/v4 file back in streaming mode with [`ReadBudgetConfig`] bounds.
 pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsFileRecord> {
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -1470,72 +1543,7 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
 
     let (mesh, mesh_dim, mesh_points_count, mesh_cells_count) = if fields_saved {
         let m = file.group("mesh").map_err(|x| anyhow!("HDF5 mesh group: {x}"))?;
-        let pts = m.dataset("points").map_err(|x| anyhow!("HDF5 points: {x}"))?;
-        let pts_shape = check_v4_budget(&pts, 8, &budget, "points")?;
-        let dim = pts_shape.get(1).copied().ok_or_else(|| anyhow!("bad points shape"))? as usize;
-
-        let ds_cells = m.dataset("cells").map_err(|x| anyhow!("HDF5 cells: {x}"))?;
-        let c_shape = check_v4_budget(&ds_cells, 4, &budget, "cells")?;
-        let ds_cl = m.dataset("cell_labels").map_err(|x| anyhow!("HDF5 cell labels: {x}"))?;
-        check_v4_budget(&ds_cl, 4, &budget, "cell labels")?;
-        let ds_facets = m.dataset("facets").map_err(|x| anyhow!("HDF5 facets: {x}"))?;
-        let f_shape = check_v4_budget(&ds_facets, 4, &budget, "facets")?;
-        let ds_fl = m.dataset("facet_labels").map_err(|x| anyhow!("HDF5 facet labels: {x}"))?;
-        check_v4_budget(&ds_fl, 4, &budget, "facet labels")?;
-
-        let points = pts.read_f64().map_err(|x| anyhow!("HDF5 points: {x}"))?;
-        add_v4_total_bytes(&mut total_read_bytes, (points.len() as u64) * 8, &budget, "points")?;
-        let cells = ds_cells.read_u32().map_err(|x| anyhow!("HDF5 cells: {x}"))?;
-        add_v4_total_bytes(&mut total_read_bytes, (cells.len() as u64) * 4, &budget, "cells")?;
-        let cell_labels = ds_cl.read_i32().map_err(|x| anyhow!("HDF5 cell labels: {x}"))?;
-        add_v4_total_bytes(&mut total_read_bytes, (cell_labels.len() as u64) * 4, &budget, "cell labels")?;
-        let facets = ds_facets.read_u32().map_err(|x| anyhow!("HDF5 facets: {x}"))?;
-        add_v4_total_bytes(&mut total_read_bytes, (facets.len() as u64) * 4, &budget, "facets")?;
-        let facet_labels = ds_fl.read_i32().map_err(|x| anyhow!("HDF5 facet labels: {x}"))?;
-        add_v4_total_bytes(&mut total_read_bytes, (facet_labels.len() as u64) * 4, &budget, "facet labels")?;
-
-        let mut edge_node_pairs = Vec::new();
-        let mut edge_node_points = Vec::new();
-        if let (Ok(p), Ok(q)) = (m.dataset("edge_node_pairs"), m.dataset("edge_node_points")) {
-            check_v4_budget(&p, 4, &budget, "edge node pairs")?;
-            check_v4_budget(&q, 8, &budget, "edge node points")?;
-            let pairs = p.read_u32().map_err(|x| anyhow!("HDF5 edge node pairs: {x}"))?;
-            add_v4_total_bytes(&mut total_read_bytes, (pairs.len() as u64) * 4, &budget, "edge node pairs")?;
-            let pos = q.read_f64().map_err(|x| anyhow!("HDF5 edge node points: {x}"))?;
-            add_v4_total_bytes(&mut total_read_bytes, (pos.len() as u64) * 8, &budget, "edge node points")?;
-            edge_node_pairs = pairs.as_chunks::<2>().0.to_vec();
-            edge_node_points = pos.as_chunks::<3>().0.to_vec();
-        }
-        let mut qp_edge_pairs = Vec::new();
-        if let Ok(qp_ds) = m.dataset("qp_edge_pairs") {
-            check_v4_budget(&qp_ds, 4, &budget, "qp edge pairs")?;
-            let qp_raw = qp_ds.read_u32().map_err(|x| anyhow!("HDF5 qp edge pairs: {x}"))?;
-            add_v4_total_bytes(&mut total_read_bytes, (qp_raw.len() as u64) * 4, &budget, "qp edge pairs")?;
-            qp_edge_pairs = qp_raw.as_chunks::<2>().0.to_vec();
-        }
-        let points_shape = shape_2d(&pts_shape, "points")?;
-        let cells_shape = shape_2d(&c_shape, "cells")?;
-        let facets_shape = shape_2d(&f_shape, "facets")?;
-        let n_pts = points_shape[0];
-        let n_c = cells_shape[0];
-        let mesh = MeshData {
-            cell_topology: if dim == 2 { "Triangle".into() } else { "Tetrahedron".into() },
-            element_family: "Lagrange".into(),
-            element_degree: 1,
-            space_dimension: dim as i64,
-            cell_labels,
-            cells_shape,
-            cells,
-            facet_labels,
-            facets_shape,
-            facets,
-            points_shape,
-            points,
-            edge_node_pairs,
-            edge_node_points,
-            qp_edge_pairs,
-        };
-        (mesh, dim, n_pts, n_c)
+        read_v4_mesh_group(&m, &budget, &mut total_read_bytes)?
     } else {
         let d = match opt_attr_i64(&root_attrs, "mesh_dim") {
             2 | 3 => opt_attr_i64(&root_attrs, "mesh_dim"),
@@ -1598,8 +1606,14 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
             dof_points: Vec::new(),
             dof_cells: Vec::new(),
             cell_nloc: 0,
+            mesh: None,
             solutions: Vec::with_capacity(sol_cap),
         };
+        if g_fields_saved {
+            if let Ok(pm_grp) = g.group("mesh") {
+                r.mesh = Some(read_v4_mesh_group(&pm_grp, &budget, &mut total_read_bytes)?.0);
+            }
+        }
 
         let packed_cf = if g_fields_saved {
             if let Ok(ds_packed) = g.dataset("cell_fields_packed") {

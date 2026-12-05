@@ -100,9 +100,10 @@ pub fn init_thread_pool() -> usize {
 pub mod facade {
     /// The mesh as the plots read it (vertices, edges, P2 dofs), the surface that is drawn and the nodal fields drawn on it.
     pub use femcore::fields::Display;
+    /// Evaluation of a feature list (what the geometry editor previews).
+    pub use femcore::material;
     pub use femcore::mesh::view::ViewMesh;
     pub use femcore::mesh::SimplexMesh;
-    /// Evaluation of a feature list (what the geometry editor previews).
     pub use femcore::meshing::geomdrive;
     pub use femcore::meshing::request::PmlModeRequest;
     pub use femcore::progress::Progress;

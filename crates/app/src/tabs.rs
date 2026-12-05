@@ -962,28 +962,61 @@ impl App {
         DisplayUnits::from_settings(&s.length_unit, &s.frequency_unit)
     }
 
+    pub(crate) fn cached_geom_eval(&self) -> crate::app::GeomEvalCache {
+        {
+            let cache = self.geom_eval_cache.borrow();
+            if let Some(c) = cache.as_ref().filter(|c| c.geom == self.geom_edit) {
+                return c.clone();
+            }
+        }
+        #[cfg(test)]
+        self.geom_eval_count.set(self.geom_eval_count.get() + 1);
+        let ev = nyx_engine::facade::geomdrive::evaluate(&self.geom_edit).ok();
+        let min_x = ev.as_ref().map(|e| e.bounds().lo[0]);
+        let domains: Vec<(i32, String)> = ev
+            .as_ref()
+            .and_then(|e| e.label_map().ok())
+            .map(|lm| {
+                lm.domains
+                    .into_iter()
+                    .filter(|d| {
+                        matches!(
+                            d.kind,
+                            nyx_engine::facade::geom::model::RegionKind::Material
+                                | nyx_engine::facade::geom::model::RegionKind::Pml
+                        )
+                    })
+                    .map(|d| (d.id, d.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut regions: Vec<(String, String)> = Vec::new();
+        for (_, n) in &domains {
+            let base = n.split('.').next().unwrap_or(n).to_string();
+            if !regions.iter().any(|(b, _)| *b == base) {
+                let key = material_key(&base, &domains);
+                regions.push((base, key));
+            }
+        }
+        let entry = crate::app::GeomEvalCache {
+            geom: self.geom_edit.clone(),
+            domains,
+            regions,
+            min_x,
+        };
+        *self.geom_eval_cache.borrow_mut() = Some(entry.clone());
+        entry
+    }
+
+    pub(crate) fn cached_geom_min_x(&self) -> Option<f64> {
+        self.cached_geom_eval().min_x
+    }
+
     /// All evaluated (id, name) region domains in the current geometry, falling back to `self.domain_names`.
-    fn all_domain_entries(&self) -> Vec<(i32, String)> {
-        let from_geom: Vec<(i32, String)> =
-            nyx_engine::facade::geomdrive::evaluate(&self.geom_edit)
-                .ok()
-                .and_then(|ev| ev.label_map().ok())
-                .map(|lm| {
-                    lm.domains
-                        .into_iter()
-                        .filter(|d| {
-                            matches!(
-                                d.kind,
-                                nyx_engine::facade::geom::model::RegionKind::Material
-                                    | nyx_engine::facade::geom::model::RegionKind::Pml
-                            )
-                        })
-                        .map(|d| (d.id, d.name))
-                        .collect()
-                })
-                .unwrap_or_default();
-        if !from_geom.is_empty() {
-            from_geom
+    pub(crate) fn all_domain_entries(&self) -> Vec<(i32, String)> {
+        let cached = self.cached_geom_eval();
+        if !cached.domains.is_empty() {
+            cached.domains
         } else {
             self.domain_names.clone()
         }
@@ -1389,29 +1422,11 @@ impl App {
 
     /// The regions of the model by base name (the absorbing pieces `name.pml_*` belong to `name`), with the key a material is stored under.
     pub(crate) fn material_regions(&self) -> Vec<(String, String)> {
-        let from_geom: Vec<(i32, String)> =
-            nyx_engine::facade::geomdrive::evaluate(&self.geom_edit)
-                .ok()
-                .and_then(|ev| ev.label_map().ok())
-                .map(|lm| {
-                    lm.domains
-                        .into_iter()
-                        .filter(|d| {
-                            matches!(
-                                d.kind,
-                                nyx_engine::facade::geom::model::RegionKind::Material
-                                    | nyx_engine::facade::geom::model::RegionKind::Pml
-                            )
-                        })
-                        .map(|d| (d.id, d.name))
-                        .collect()
-                })
-                .unwrap_or_default();
-        let all = if !from_geom.is_empty() {
-            &from_geom
-        } else {
-            &self.domain_names
-        };
+        let cached = self.cached_geom_eval();
+        if !cached.domains.is_empty() {
+            return cached.regions;
+        }
+        let all = &self.domain_names;
         let mut seen: Vec<(String, String)> = vec![];
         for (_, n) in all {
             let base = n.split('.').next().unwrap_or(n).to_string();
@@ -3594,11 +3609,7 @@ impl App {
                             .as_ref()
                             .map(|p| p.bbox.0[0] as f64)
                             .or_else(|| self.doc.view.as_ref().map(|v| v.bbox.0[0] as f64))
-                            .or_else(|| {
-                                nyx_engine::facade::geomdrive::evaluate(&self.geom_edit)
-                                    .ok()
-                                    .map(|ev| ev.bounds().lo[0])
-                            });
+                            .or_else(|| self.cached_geom_min_x());
                         if min_x.is_some_and(|x| x < -1e-9) {
                             kit::card(
                                 ui,
@@ -4426,7 +4437,7 @@ impl App {
                 }
 
                 // Static deformation controls with 1× true scale & undeformed outline (M3)
-                if rv.sols.iter().any(|s| s.disp.is_some()) {
+                if rv.has_disp {
                     ui.label("deformation scale");
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().slider_width =
@@ -4495,10 +4506,10 @@ impl App {
                         rv.sols
                             .get(sol)
                             .and_then(|s| s.fields.get(rv.field))
-                            .filter(|f| f.values.len() >= mesh_n_points)
+                            .filter(|f| f.values().len() >= mesh_n_points)
                             .map(|f| {
                                 Arc::new(
-                                    f.values[..mesh_n_points]
+                                    f.values()[..mesh_n_points]
                                         .iter()
                                         .map(|&x| x as f32)
                                         .collect(),
@@ -4595,31 +4606,14 @@ impl App {
             Some(&dofs_badge),
             |ui| {
                 // Transient heat undershoot hint (J4)
-                if rv.result.study == "heat_transient" && rv.sols.len() > 1 {
-                    let min_t = |s: &ViewSolution| -> Option<f64> {
-                        s.fields.iter().find(|f| f.name == "T").and_then(|f| {
-                            f.values
-                                .iter()
-                                .copied()
-                                .filter(|x| x.is_finite())
-                                .reduce(f64::min)
-                        })
-                    };
-                    if let Some(t0_min) = min_t(&rv.sols[0]) {
-                        if let Some(later_min) =
-                            rv.sols[1..].iter().filter_map(min_t).reduce(f64::min)
-                        {
-                            if later_min < t0_min - 0.5 {
-                                ui.label(
-                            RichText::new(format!(
-                                "Note: T_min ({later_min:.2} K) dips below initial T ({t0_min:.2} K) — finer time steps (larger n_out) or mesh refinement reduce discrete undershoot."
-                            ))
-                            .small()
-                            .color(theme::activity_text(ui.ctx())),
-                        );
-                            }
-                        }
-                    }
+                if let Some((later_min, t0_min)) = rv.heat_undershoot() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Note: T_min ({later_min:.2} K) dips below initial T ({t0_min:.2} K) — finer time steps (larger n_out) or mesh refinement reduce discrete undershoot."
+                        ))
+                        .small()
+                        .color(theme::activity_text(ui.ctx())),
+                    );
                 }
 
                 // Partition scalars into: mode summaries (L3), polarisation shares (L3), raw JSON metadata (I2), and main summary grid (I2, J2)
@@ -5473,7 +5467,7 @@ impl App {
         for (i, s) in rv.sols.iter().enumerate() {
             if let Some(f) = s.fields.iter().find(|f| f.name == fname) {
                 let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                for &v in &f.values {
+                for &v in f.values() {
                     lo = lo.min(v);
                     hi = hi.max(v);
                 }

@@ -393,3 +393,50 @@ fn isolated_worker_save_fields_false_runs_post_analyses_and_keeps_100k_tet_resul
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn per_physics_mesh_solves_when_isolation_is_locked() {
+    let mut here = open("04_thermal_bar");
+    let fine_h = here.project().mesh.h * 0.5;
+    here.call("set_mesh", &json!({ "physics": "sms", "h": fine_h })).unwrap();
+    here.call("solve_run", &json!({ "isolate": false, "physics": ["dfs", "sms"] })).unwrap();
+
+    let mut locked = open("04_thermal_bar");
+    locked.call("set_mesh", &json!({ "physics": "sms", "h": fine_h })).unwrap();
+    locked.lock_worker_isolation();
+    let reply = locked.call("solve_run", &json!({ "isolate": true, "physics": ["dfs", "sms"] })).unwrap();
+    assert!(reply["worker"].is_object(), "expected worker execution under isolate_locked: {reply}");
+
+    let sms_cells_here = here.result_model("sms").unwrap().mesh().n_cells();
+    let sms_cells_locked = locked.result_model("sms").unwrap().mesh().n_cells();
+    let main_cells_locked = locked.model().unwrap().mesh().n_cells();
+    assert_eq!(sms_cells_here, sms_cells_locked);
+    assert!(
+        sms_cells_locked > main_cells_locked,
+        "sms own mesh ({sms_cells_locked}) should be finer than main ({main_cells_locked})"
+    );
+
+    for code in ["dfs", "sms"] {
+        let (a, stale_a) = here.result(code).unwrap();
+        let (b, stale_b) = locked.result(code).unwrap();
+        assert!(!stale_a && !stale_b);
+        same_numbers(a, b, code);
+    }
+
+    // Also verify minimal material closure omits unused bundled materials while keeping project overrides and extends ancestors.
+    let mut mat_eng = open("15_soi_wire");
+    let lib = mat_eng.library().unwrap();
+    let closure = nyx_engine::worker::material_texts_for_project(mat_eng.project(), &lib);
+    assert!(!closure.is_empty());
+    assert!(
+        closure.len() < lib.len(),
+        "expected minimal material closure ({}) < full library ({})",
+        closure.len(),
+        lib.len()
+    );
+    mat_eng.call("add_material", &json!({ "name": "custom_si", "toml": "extends = \"silicon\"\n[thermal]\nconductivity = \"111 W/(m*K)\"\n" })).unwrap();
+    let custom_lib = mat_eng.library().unwrap();
+    let custom_closure = nyx_engine::worker::material_texts_for_project(mat_eng.project(), &custom_lib);
+    assert!(custom_closure.contains_key("custom_si") && custom_closure.contains_key("silicon"), "{custom_closure:?}");
+    assert!(custom_closure.len() < custom_lib.len());
+}

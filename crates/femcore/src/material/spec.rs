@@ -25,6 +25,7 @@ use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Current primary version of the material file format (`format = 2`).
 pub const FORMAT: i64 = 2;
@@ -1462,12 +1463,51 @@ fn put_tensor(t: &mut toml::Table, key: &str, v: Option<&TensorProp>, unit: Opti
     }
 }
 
-/// A folder of material files, loaded at run time. Materials are found by file name (without `.toml`), ignoring case.
+/// Immutable shared material snapshot (`materials/*.toml`) with pre-resolved `extends` tables.
+/// Wrapped in `Arc<BaseLibrary>` inside layered [`Library`] overlays so per-project or per-session overlays do not clone base entries.
+#[derive(Clone, Debug, Default)]
+pub struct BaseLibrary {
+    pub(crate) materials: BTreeMap<String, MaterialSpec>,
+    pub(crate) tables: BTreeMap<String, toml::Table>,
+}
+
+impl BaseLibrary {
+    /// Materializes any layered [`Library`] into an immutable shared [`Arc<BaseLibrary>`].
+    pub fn from_library(lib: Library) -> Arc<Self> {
+        lib.into_base()
+    }
+
+    /// Creates a layered [`Library`] borrowing `self` with zero entry clones.
+    pub fn to_library(self: &Arc<Self>) -> Library {
+        Library::from_base(Arc::clone(self))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&MaterialSpec> {
+        self.materials.get(&name.to_ascii_lowercase())
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.materials.keys().cloned().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.materials.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.materials.is_empty()
+    }
+}
+
+/// A folder of material files, loaded at run time, with optional shared immutable [`BaseLibrary`] backing.
+/// Materials are found by file name (without `.toml`), ignoring case.
 /// A file may start from another material of the library with `extends = "name"` (see `merge_over`).
 #[derive(Clone, Debug, Default)]
 pub struct Library {
+    base: Option<Arc<BaseLibrary>>,
+    /// Overlay entries added above `base` (overlay overrides `base` on matching lowercase key).
     materials: BTreeMap<String, MaterialSpec>,
-    /// the tables after `extends` was resolved, which later files and `read` extend in turn
+    /// Resolved tables after `extends`, which later files and `read` extend in turn.
     tables: BTreeMap<String, toml::Table>,
 }
 
@@ -1550,8 +1590,50 @@ impl Library {
             }
         }
         let (mut materials, mut tables) = (BTreeMap::new(), BTreeMap::new());
-        resolve_raw_into(&raw, None, &mut materials, &mut tables, &mut errors, true);
-        (Library { materials, tables }, errors)
+        resolve_raw_into(
+            &raw,
+            None,
+            None,
+            &mut materials,
+            &mut tables,
+            &mut errors,
+            true,
+        );
+        (
+            Library {
+                base: None,
+                materials,
+                tables,
+            },
+            errors,
+        )
+    }
+
+    /// Creates an empty overlay [`Library`] backed by `base` without cloning any base materials or TOML tables.
+    pub fn from_base(base: Arc<BaseLibrary>) -> Library {
+        Library {
+            base: Some(base),
+            materials: BTreeMap::new(),
+            tables: BTreeMap::new(),
+        }
+    }
+
+    /// Converts this [`Library`] into an immutable shared [`Arc<BaseLibrary>`] without cloning when un-overlaid.
+    pub fn into_base(self) -> Arc<BaseLibrary> {
+        match self.base {
+            Some(b) if self.materials.is_empty() && self.tables.is_empty() => b,
+            Some(b) => {
+                let mut materials = b.materials.clone();
+                let mut tables = b.tables.clone();
+                materials.extend(self.materials);
+                tables.extend(self.tables);
+                Arc::new(BaseLibrary { materials, tables })
+            }
+            None => Arc::new(BaseLibrary {
+                materials: self.materials,
+                tables: self.tables,
+            }),
+        }
     }
 
     /// Reads material text that may use `extends`, looking the base up in this library (for a file outside the library folder,
@@ -1598,6 +1680,7 @@ impl Library {
         resolve_raw_into(
             &raw,
             Some(&self.tables),
+            self.base.as_deref(),
             &mut lib.materials,
             &mut lib.tables,
             &mut errors,
@@ -1626,10 +1709,15 @@ impl Library {
                     path: "extends".into(),
                     message: "must be the name of a library material in quotes".into(),
                 })?;
+                let bkey = base.to_ascii_lowercase();
                 let bt = self
                     .tables
-                    .get(&base.to_ascii_lowercase())
-                    .ok_or_else(|| missing_base(fallback_name, base, self.tables.keys()))?;
+                    .get(&bkey)
+                    .or_else(|| self.base.as_ref().and_then(|bl| bl.tables.get(&bkey)))
+                    .ok_or_else(|| {
+                        let all_names = self.names();
+                        missing_base(fallback_name, base, all_names.iter())
+                    })?;
                 merge_over(bt, &table)
             }
         };
@@ -1638,7 +1726,10 @@ impl Library {
     }
 
     pub fn get(&self, name: &str) -> Option<&MaterialSpec> {
-        self.materials.get(&name.to_ascii_lowercase())
+        let key = name.to_ascii_lowercase();
+        self.materials
+            .get(&key)
+            .or_else(|| self.base.as_ref().and_then(|b| b.materials.get(&key)))
     }
 
     /// Like `get`, with an error that lists the available names.
@@ -1651,15 +1742,33 @@ impl Library {
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.materials.keys().cloned().collect()
+        match &self.base {
+            None => self.materials.keys().cloned().collect(),
+            Some(b) if self.materials.is_empty() => b.materials.keys().cloned().collect(),
+            Some(b) => {
+                let mut set: BTreeSet<&String> = b.materials.keys().collect();
+                set.extend(self.materials.keys());
+                set.into_iter().cloned().collect()
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.materials.len()
+        match &self.base {
+            None => self.materials.len(),
+            Some(b) if self.materials.is_empty() => b.materials.len(),
+            Some(b) => {
+                self.materials.len()
+                    + b.materials
+                        .keys()
+                        .filter(|k| !self.materials.contains_key(*k))
+                        .count()
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.materials.is_empty()
+        self.materials.is_empty() && self.base.as_ref().is_none_or(|b| b.materials.is_empty())
     }
 }
 
@@ -1691,6 +1800,7 @@ fn missing_base<'a>(
 fn resolve_raw_into(
     raw: &BTreeMap<String, (String, toml::Table)>,
     base_tables: Option<&BTreeMap<String, toml::Table>>,
+    base_lib: Option<&BaseLibrary>,
     materials: &mut BTreeMap<String, MaterialSpec>,
     tables: &mut BTreeMap<String, toml::Table>,
     errors: &mut Vec<MaterialError>,
@@ -1699,7 +1809,14 @@ fn resolve_raw_into(
     let mut resolved_cache = BTreeMap::new();
     for key in raw.keys() {
         let stem = &raw[key].0;
-        let merged = resolve_entry(key, raw, base_tables, &mut Vec::new(), &mut resolved_cache);
+        let merged = resolve_entry(
+            key,
+            raw,
+            base_tables,
+            base_lib,
+            &mut Vec::new(),
+            &mut resolved_cache,
+        );
         let result = merged.and_then(|t| {
             let extends = raw[key]
                 .1
@@ -1735,6 +1852,7 @@ fn resolve_entry(
     key: &str,
     raw: &BTreeMap<String, (String, toml::Table)>,
     base_tables: Option<&BTreeMap<String, toml::Table>>,
+    base_lib: Option<&BaseLibrary>,
     stack: &mut Vec<String>,
     done: &mut BTreeMap<String, toml::Table>,
 ) -> Result<toml::Table, MaterialError> {
@@ -1755,10 +1873,15 @@ fn resolve_entry(
         .as_str()
         .ok_or_else(|| err("must be the name of a library material in quotes".into()))?;
     let bkey = base.to_ascii_lowercase();
+    let lookup_base = |k: &str| {
+        base_tables
+            .and_then(|m| m.get(k))
+            .or_else(|| base_lib.and_then(|bl| bl.tables.get(k)))
+    };
 
-    let base_table = if bkey == key && base_tables.is_some_and(|bt| bt.contains_key(&bkey)) {
+    let base_table = if bkey == key && lookup_base(&bkey).is_some() {
         // An overlay entry with the same name as a base library material can extend that base entry.
-        base_tables.unwrap()[&bkey].clone()
+        lookup_base(&bkey).expect("checked above").clone()
     } else {
         stack.push(key.to_string());
         if stack.contains(&bkey) {
@@ -1768,10 +1891,10 @@ fn resolve_entry(
             return Err(err(format!("the extends chain forms a loop: {}. A material cannot start from itself, directly or through others", chain.join(" -> "))));
         }
         if raw.contains_key(&bkey) {
-            let res = resolve_entry(&bkey, raw, base_tables, stack, done);
+            let res = resolve_entry(&bkey, raw, base_tables, base_lib, stack, done);
             stack.pop();
             res.map_err(|e| err(format!("its base \"{base}\" has a problem: {}", e.message)))?
-        } else if let Some(bt) = base_tables.and_then(|m| m.get(&bkey)) {
+        } else if let Some(bt) = lookup_base(&bkey) {
             stack.pop();
             bt.clone()
         } else {
@@ -1779,6 +1902,9 @@ fn resolve_entry(
             let mut all_names: BTreeSet<String> = raw.keys().cloned().collect();
             if let Some(bt) = base_tables {
                 all_names.extend(bt.keys().cloned());
+            }
+            if let Some(bl) = base_lib {
+                all_names.extend(bl.tables.keys().cloned());
             }
             return Err(missing_base(stem, base, all_names.iter()));
         }
@@ -2152,6 +2278,39 @@ mod tests {
             (eta_sol[5][5] - 0.25e-3).abs() < 1e-12,
             "solver xz eta = {}",
             eta_sol[5][5]
+        );
+    }
+
+    #[test]
+    fn layered_library_shares_base_arc_and_resolves_cross_layer_extends() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let base = BaseLibrary::from_library(Library::load_dir(&dir).unwrap());
+        let n0 = base.len();
+        assert!(n0 > 10);
+        let layered = base.to_library();
+        assert_eq!(Arc::strong_count(&base), 2);
+        let mut over = BTreeMap::new();
+        over.insert(
+            "custom_si".into(),
+            "extends = \"silicon\"\n[thermal]\nconductivity = \"99 W/(m*K)\"\n".into(),
+        );
+        over.insert(
+            "silicon".into(),
+            "extends = \"silicon\"\n[thermal]\nconductivity = \"123 W/(m*K)\"\n".into(),
+        );
+        let merged = layered.with_texts(&over).unwrap();
+        assert_eq!(Arc::strong_count(&base), 3);
+        assert_eq!(merged.len(), n0 + 1);
+        assert!(merged.get("custom_si").is_some());
+        assert_eq!(
+            merged
+                .get("silicon")
+                .unwrap()
+                .thermal
+                .conductivity
+                .as_ref()
+                .and_then(|c| c.as_scalar()),
+            Some(123.0)
         );
     }
 }

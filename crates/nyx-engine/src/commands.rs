@@ -920,22 +920,9 @@ impl Engine {
             }
             "set_problem" => {
                 let id = get_str(args, "physics")?.to_string();
-                let p = crate::physics_for(&self.registry, &id)?;
                 let spec: ProblemSpec = serde_json::from_value(args.get("problem").cloned().unwrap_or(Value::Null))
                     .map_err(|e| Error::invalid(format!("`problem` is not a problem: {e}")))?;
-                if spec.physics != id {
-                    return Err(Error::invalid(format!("the problem is for '{}', not '{id}'", spec.physics)));
-                }
-                nyx_physics::validate_spec(p, &spec)?;
-                match self.project.spec_mut(&id) {
-                    Some(s) => *s = spec,
-                    None => {
-                        self.project.physics.push(spec);
-                        if self.project.active.is_none() {
-                            self.project.active = Some(id);
-                        }
-                    }
-                }
+                self.set_problem_typed(&id, spec)?;
                 ok()
             }
             "update_feature" => {

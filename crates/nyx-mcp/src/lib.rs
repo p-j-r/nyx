@@ -488,8 +488,15 @@ impl McpSession {
         queue: PathBuf,
         base_id: &str,
         now: Instant,
+        shared_library: Option<(
+            std::sync::Arc<nyx_engine::facade::material::Library>,
+            String,
+        )>,
     ) -> McpSession {
-        let mut engine = Engine::new();
+        let mut engine = match shared_library {
+            Some((lib, hash)) => Engine::with_base_library(lib, hash),
+            None => Engine::new(),
+        };
         engine.set_workspace(dir.clone(), true);
         let owner = if name == "default" {
             "ai".to_string()
@@ -569,6 +576,10 @@ impl McpSession {
 pub struct Server {
     pub sessions: BTreeMap<String, McpSession>,
     session_idle_ttl: Duration,
+    shared_library: (
+        std::sync::Arc<nyx_engine::facade::material::Library>,
+        String,
+    ),
     dir: PathBuf,
     root: PathBuf,
     root_explicit: bool,
@@ -639,21 +650,25 @@ impl Server {
         } else {
             Vec::new()
         };
-        sessions.insert(
-            "default".to_string(),
-            McpSession::new(
-                "default",
-                dir.clone(),
-                root.clone(),
-                default_extra_roots,
-                queue.clone(),
-                &base_session_id,
-                now,
-            ),
+        let default_sess = McpSession::new(
+            "default",
+            dir.clone(),
+            root.clone(),
+            default_extra_roots,
+            queue.clone(),
+            &base_session_id,
+            now,
+            None,
         );
+        let shared_library = (
+            default_sess.engine.base_library().clone(),
+            default_sess.engine.base_library_hash().to_string(),
+        );
+        sessions.insert("default".to_string(), default_sess);
         Server {
             sessions,
             session_idle_ttl,
+            shared_library,
             dir,
             root,
             root_explicit,
@@ -722,6 +737,7 @@ impl Server {
                 s_queue,
                 &self.base_session_id,
                 now,
+                Some((self.shared_library.0.clone(), self.shared_library.1.clone())),
             );
             self.sessions.insert(name.to_string(), sess);
         }

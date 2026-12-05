@@ -731,6 +731,12 @@ impl Pool {
         Ok(Checkout::create(worker, Arc::clone(&self.inner), repl))
     }
 
+    /// Returns the OS process IDs currently sitting idle in this pool.
+    pub fn idle_worker_pids(&self) -> Vec<u32> {
+        let state = lock_ignore_poison(&self.inner.state);
+        state.idle.iter().map(|w| w.child.id()).collect()
+    }
+
     /// Stops accepting checkouts and gracefully shuts down all idle workers.
     pub fn close(&self) {
         let idle = {

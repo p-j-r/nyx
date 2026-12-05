@@ -69,56 +69,57 @@ pub fn canonical_project_blake3(project: &Project) -> String {
 /// Computes the canonical BLAKE3 digest (`b3:<32 hex>`) of a solver [`SimplexMesh`] across
 /// dimension, coordinates, cell connectivity/labels, facet connectivity/labels, curved mid-edge
 /// nodes, and Barsoum quarter-point edge indices.
+/// Streams a canonical [`SimplexMesh`] directly into BLAKE3 without intermediate allocations:
+/// dimension, coordinates, cell connectivity/labels, facet connectivity/labels, curved mid-edge
+/// nodes, and Barsoum quarter-point edge indices.
 pub fn canonical_mesh_blake3(mesh: &SimplexMesh) -> String {
-    let mut buf = Vec::with_capacity(
-        32 + mesh.points.len() * 8 + mesh.cells.len() * 4 + mesh.cell_labels.len() * 4 + mesh.facets.len() * 4,
-    );
-    buf.extend_from_slice(b"nyx-simplex-mesh-v1\0");
-    buf.extend_from_slice(&(mesh.dim as u64).to_le_bytes());
+    let mut h = nyx_store::util::Blake3Hasher::new();
+    h.update(b"nyx-simplex-mesh-v1\0");
+    h.update(&(mesh.dim as u64).to_le_bytes());
 
-    buf.extend_from_slice(&(mesh.points.len() as u64).to_le_bytes());
+    h.update(&(mesh.points.len() as u64).to_le_bytes());
     for &x in &mesh.points {
-        buf.extend_from_slice(&x.to_le_bytes());
+        h.update(&x.to_le_bytes());
     }
 
-    buf.extend_from_slice(&(mesh.cells.len() as u64).to_le_bytes());
+    h.update(&(mesh.cells.len() as u64).to_le_bytes());
     for &c in &mesh.cells {
-        buf.extend_from_slice(&c.to_le_bytes());
+        h.update(&c.to_le_bytes());
     }
 
-    buf.extend_from_slice(&(mesh.cell_labels.len() as u64).to_le_bytes());
+    h.update(&(mesh.cell_labels.len() as u64).to_le_bytes());
     for &l in &mesh.cell_labels {
-        buf.extend_from_slice(&l.to_le_bytes());
+        h.update(&l.to_le_bytes());
     }
 
-    buf.extend_from_slice(&(mesh.facets.len() as u64).to_le_bytes());
+    h.update(&(mesh.facets.len() as u64).to_le_bytes());
     for &f in &mesh.facets {
-        buf.extend_from_slice(&f.to_le_bytes());
+        h.update(&f.to_le_bytes());
     }
 
-    buf.extend_from_slice(&(mesh.facet_labels.len() as u64).to_le_bytes());
+    h.update(&(mesh.facet_labels.len() as u64).to_le_bytes());
     for &l in &mesh.facet_labels {
-        buf.extend_from_slice(&l.to_le_bytes());
+        h.update(&l.to_le_bytes());
     }
 
     let curved = mesh.edge_node_list();
-    buf.extend_from_slice(&(curved.len() as u64).to_le_bytes());
+    h.update(&(curved.len() as u64).to_le_bytes());
     for ([a, b], pos) in curved {
-        buf.extend_from_slice(&a.to_le_bytes());
-        buf.extend_from_slice(&b.to_le_bytes());
+        h.update(&a.to_le_bytes());
+        h.update(&b.to_le_bytes());
         for c in pos {
-            buf.extend_from_slice(&c.to_le_bytes());
+            h.update(&c.to_le_bytes());
         }
     }
 
     let qp = mesh.qp_edge_list();
-    buf.extend_from_slice(&(qp.len() as u64).to_le_bytes());
+    h.update(&(qp.len() as u64).to_le_bytes());
     for [a, b] in qp {
-        buf.extend_from_slice(&a.to_le_bytes());
-        buf.extend_from_slice(&b.to_le_bytes());
+        h.update(&a.to_le_bytes());
+        h.update(&b.to_le_bytes());
     }
 
-    nyx_store::util::hash_bytes(&buf)
+    h.finalize_prefixed()
 }
 
 /// Build and runtime provenance captured via `build.rs` env vars (with clean fallbacks).
@@ -881,7 +882,7 @@ impl Engine {
         let project_blake3 = canonical_project_blake3(&self.project);
         let (mesh_blake3, mesh_check) = if let Some(model) = self.model() {
             let mesh = model.solver_mesh();
-            (Some(canonical_mesh_blake3(&mesh)), Some(MeshCheckSummary::from_mesh(&mesh)))
+            (Some(model.canonical_blake3().to_string()), Some(MeshCheckSummary::from_mesh(&mesh)))
         } else {
             (None, None)
         };

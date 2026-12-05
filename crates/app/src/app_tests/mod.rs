@@ -3230,3 +3230,57 @@ fn e2e_gui_ergonomics_shortcuts_and_calm_affordances() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn idle_frames_avoid_csg_eval_and_undo_spec_serialization() {
+    let root = std::env::temp_dir().join(format!("nyx-idle-perf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let mut a = app();
+    wait_idle(&mut a, 30);
+    a.attach_workspace(root.clone());
+    let ex_path = examples::list()[example("15_soi_wire")].path.clone();
+    a.new_draft("IdlePerf", crate::shell::Start::Example(ex_path));
+    wait_idle(&mut a, 30);
+
+    // Warm up Materials tab + idle snapshot so caches are primed.
+    gui_click_text(&mut a, "Materials");
+    let _ = gui_frame(&mut a, Default::default());
+    let _ = gui_frame(&mut a, Default::default());
+    let _ = a.all_domain_entries();
+    let _ = a.material_regions();
+    let ctx = a.ctx.clone();
+    a.record_undo_snapshot(&ctx);
+
+    // Clean idle frames must perform zero CSG evaluations and zero undo JSON serializations.
+    a.geom_eval_count.set(0);
+    a.undo_spec_json_count.set(0);
+    for _ in 0..5 {
+        let _ = gui_frame(&mut a, Default::default());
+        assert!(!a.all_domain_entries().is_empty());
+        assert!(!a.material_regions().is_empty());
+        a.record_undo_snapshot(&ctx);
+    }
+    assert_eq!(
+        a.geom_eval_count.get(),
+        0,
+        "clean idle frames must not re-run geomdrive::evaluate"
+    );
+    assert_eq!(
+        a.undo_spec_json_count.get(),
+        0,
+        "clean idle frames must not serialize spec_json for undo"
+    );
+
+    // An actual edit via set_problem must invalidate the undo snapshot gate.
+    let spec = a.engine.project().spec("ems").unwrap().clone();
+    a.set_problem("ems", &spec);
+    a.record_undo_snapshot(&ctx);
+    assert_eq!(
+        a.undo_spec_json_count.get(),
+        1,
+        "set_problem edit must invalidate the undo snapshot gate"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

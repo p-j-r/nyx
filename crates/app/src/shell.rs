@@ -103,6 +103,7 @@ pub struct OpenWf {
     pub undo: HashMap<String, Vec<String>>,
     pub redo: HashMap<String, Vec<String>>,
     pub undo_head: Option<String>,
+    pub undo_head_key: Option<String>,
     /// Nyx v0.5 calm instrument shell state (`calm.rs`)
     pub drawer_open: bool,
     pub drawer_tucked: bool,
@@ -156,6 +157,7 @@ impl OpenWf {
             undo: HashMap::new(),
             redo: HashMap::new(),
             undo_head: None,
+            undo_head_key: None,
             drawer_open: true,
             drawer_tucked: false,
             overview_open: false,
@@ -701,6 +703,8 @@ impl App {
         self.show_results = false;
         self.geom_edit = self.engine.project().geometry.clone();
         self.mesh_edit = self.engine.project().mesh.clone();
+        self.edit_revision = self.edit_revision.wrapping_add(1);
+        self.undo_last_checked = None;
         self.geom_ui = Default::default();
         self.feedback.reset();
         self.bc_labels.clear();
@@ -997,10 +1001,12 @@ impl App {
                     self.adopt_project();
                     let h = spec_key(&spec);
                     let spec_now = self.spec_json().unwrap_or(spec);
+                    let head_key = spec_key(&spec_now);
                     let mut restored_cache = HashMap::new();
                     if let Some(w) = self.shell.open.get_mut(wid) {
                         w.last_hash = h;
                         w.load_error = None;
+                        w.undo_head_key = Some(head_key);
                         w.undo_head = Some(spec_now);
                         restored_cache = w.study_params_cache.get(eid).cloned().unwrap_or_default();
                     }
@@ -1031,8 +1037,9 @@ impl App {
                 let h = spec_key(&spec_now);
                 let mut restored_cache = HashMap::new();
                 if let Some(w) = self.shell.open.get_mut(wid) {
-                    w.last_hash = h;
+                    w.last_hash = h.clone();
                     w.load_error = None;
+                    w.undo_head_key = (!spec_now.is_empty()).then_some(h);
                     w.undo_head = (!spec_now.is_empty()).then_some(spec_now);
                     w.notes = w.dir.as_ref().map(|d| d.notes()).unwrap_or_default();
                     restored_cache = w.study_params_cache.get(eid).cloned().unwrap_or_default();
@@ -1246,32 +1253,63 @@ impl App {
         if self.shell.page != Page::Workflow(wid.clone()) {
             return;
         }
-        if self
+        let Some(has_head) = self
             .shell
             .open
             .get(&wid)
-            .is_none_or(|w| w.load_error.is_some() || w.exp != eid)
+            .filter(|w| w.load_error.is_none() && w.exp == eid)
+            .map(|w| w.undo_head.is_some())
+        else {
+            return;
+        };
+        if has_head
+            && self
+                .undo_last_checked
+                .as_ref()
+                .is_some_and(|(cw, ce, rev, geom, mesh)| {
+                    cw == &wid
+                        && ce == &eid
+                        && *rev == self.edit_revision
+                        && geom == &self.geom_edit
+                        && mesh == &self.mesh_edit
+                })
         {
             return;
         }
+        #[cfg(test)]
+        self.undo_spec_json_count
+            .set(self.undo_spec_json_count.get() + 1);
         let Ok(spec) = self.spec_json() else { return };
+        self.undo_last_checked = Some((
+            wid.clone(),
+            eid.clone(),
+            self.edit_revision,
+            self.geom_edit.clone(),
+            self.mesh_edit.clone(),
+        ));
         let Some(w) = self.shell.open.get_mut(&wid) else {
             return;
         };
-        match w.undo_head.as_deref() {
+        let next_key = spec_key(&spec);
+        match w.undo_head.take() {
             None => {
                 w.undo_head = Some(spec);
+                w.undo_head_key = Some(next_key);
             }
             Some(prev) => {
-                if spec_key(&spec) != spec_key(prev) {
-                    let prev_owned = prev.to_string();
+                let prev_key = w.undo_head_key.take().unwrap_or_else(|| spec_key(&prev));
+                if next_key != prev_key {
                     let stack = w.undo.entry(eid.clone()).or_default();
-                    stack.push(prev_owned);
+                    stack.push(prev);
                     while stack.len() > 50 {
                         stack.remove(0);
                     }
                     w.redo.entry(eid).or_default().clear();
                     w.undo_head = Some(spec);
+                    w.undo_head_key = Some(next_key);
+                } else {
+                    w.undo_head = Some(prev);
+                    w.undo_head_key = Some(prev_key);
                 }
             }
         }
@@ -1304,6 +1342,7 @@ impl App {
             if let Some(cur_spec) = cur {
                 w.redo.entry(eid.clone()).or_default().push(cur_spec);
             }
+            w.undo_head_key = Some(spec_key(&prev));
             w.undo_head = Some(prev.clone());
             prev
         };
@@ -1356,6 +1395,7 @@ impl App {
                     u.remove(0);
                 }
             }
+            w.undo_head_key = Some(spec_key(&next));
             w.undo_head = Some(next.clone());
             next
         };
@@ -1430,7 +1470,8 @@ impl App {
                             self.rules_dirty = true;
                             let h = spec_key(&text);
                             if let Some(w) = self.shell.open.get_mut(&wid) {
-                                w.last_hash = h;
+                                w.last_hash = h.clone();
+                                w.undo_head_key = Some(h);
                                 w.undo_head = Some(text);
                             }
                             self.shell.loaded = Some((wid.clone(), eid));
@@ -1598,9 +1639,11 @@ impl App {
         let id = id.to_string();
         let spec = self.spec_json().unwrap_or_default();
         if let Some(w) = self.shell.open.get_mut(&id) {
+            let h = spec_key(&spec);
             w.spec0 = spec.clone();
             w.draft_spec = spec.clone();
-            w.last_hash = spec_key(&spec);
+            w.last_hash = h.clone();
+            w.undo_head_key = (!spec.is_empty()).then_some(h);
             w.undo_head = (!spec.is_empty()).then_some(spec);
         }
         self.shell.loaded = Some((id.clone(), "e1".into()));
@@ -1702,6 +1745,22 @@ impl App {
         }
     }
 
+    fn doc_mesh_hash_and_cells(&self) -> (Option<String>, Option<u64>) {
+        self.doc
+            .mesh
+            .as_deref()
+            .map(|m| {
+                let hash = self
+                    .doc
+                    .model
+                    .as_deref()
+                    .map(|md| md.canonical_blake3().to_string())
+                    .unwrap_or_else(|| nyx_engine::vvuq_report::canonical_mesh_blake3(m));
+                (Some(hash), Some(m.n_cells() as u64))
+            })
+            .unwrap_or((None, None))
+    }
+
     /// A solve finished well: writes its run record (the context `rc` was taken when the solve was taken) and keeps the log with it. Returns the run.
     pub fn record_ok(
         &mut self,
@@ -1711,17 +1770,7 @@ impl App {
     ) -> Option<LiveRun> {
         let (wf_id, exp) = (rc.wf_id.clone(), rc.exp.clone());
         let (_, study) = Self::physics_and_study_of(&rc.spec_json);
-        let (mesh_hash, mesh_cells) = self
-            .doc
-            .mesh
-            .as_deref()
-            .map(|m| {
-                (
-                    Some(nyx_engine::vvuq_report::canonical_mesh_blake3(m)),
-                    Some(m.n_cells() as u64),
-                )
-            })
-            .unwrap_or((None, None));
+        let (mesh_hash, mesh_cells) = self.doc_mesh_hash_and_cells();
         let rec = RunRecord {
             sec: res.seconds,
             status: RunStatus::Ok,
@@ -1812,17 +1861,7 @@ impl App {
             return;
         };
         let (physics, study) = Self::physics_and_study_of(&rc.spec_json);
-        let (mesh_hash, mesh_cells) = self
-            .doc
-            .mesh
-            .as_deref()
-            .map(|m| {
-                (
-                    Some(nyx_engine::vvuq_report::canonical_mesh_blake3(m)),
-                    Some(m.n_cells() as u64),
-                )
-            })
-            .unwrap_or((None, None));
+        let (mesh_hash, mesh_cells) = self.doc_mesh_hash_and_cells();
         let rec = RunRecord {
             sec: rc.started.elapsed().as_secs_f64(),
             status,

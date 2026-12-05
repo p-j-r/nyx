@@ -247,6 +247,9 @@ pub struct PhysicsResultRecord {
     pub dof_cells: Vec<u32>,
     /// Number of local DOFs per cell for `dof_cells`.
     pub cell_nloc: usize,
+    /// Optional per-physics mesh stored under `/results/<physics>/mesh` (`mesh_by_physics`, ADR 135 / SEC-08).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<MeshData>,
     pub solutions: Vec<SolutionRecord>,
 }
 

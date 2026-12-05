@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 pub struct Snapshot {
     pub project: crate::project::Project,
     pub model: std::sync::Arc<crate::meshing::MeshedModel>,
+    pub own_models: std::collections::BTreeMap<String, std::sync::Arc<crate::meshing::MeshedModel>>,
     pub results: Vec<(String, std::sync::Arc<nyx_physics::SolveResult>)>,
     pub checks: std::collections::BTreeMap<String, crate::validated::Check>,
     pub materials: std::collections::BTreeMap<String, crate::provenance::MaterialProvenance>,
@@ -56,13 +57,18 @@ pub(crate) fn write_snapshot_confined(
             }
         }
         let mesh = snapshot.model.solver_mesh();
+        let own_solver_meshes: std::collections::BTreeMap<String, std::sync::Arc<femcore::mesh::SimplexMesh>> =
+            snapshot.own_models.iter().map(|(c, m)| (c.clone(), m.solver_mesh())).collect();
+        let own_mesh_refs: std::collections::BTreeMap<String, &femcore::mesh::SimplexMesh> =
+            own_solver_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
         let mode = if parallel { crate::h5io::H5Mode::Parallel } else { crate::h5io::H5Mode::Serial };
         let _ = atomic;
-        let root = crate::h5io::write_results_mode_with_full_provenance(
+        let root = crate::h5io::write_results_mode_with_physics_meshes(
             p,
             mode,
             &snapshot.project,
             &mesh,
+            &own_mesh_refs,
             &refs,
             Some(&snapshot.checks),
             Some(&snapshot.materials),
@@ -199,9 +205,15 @@ impl Engine {
     pub fn results_snapshot(&self) -> Result<Snapshot, Error> {
         let model = self.model().ok_or_else(|| Error::invalid("there is no mesh; solve first"))?.clone();
         let mut results = vec![];
+        let mut own_models = std::collections::BTreeMap::new();
         for s in &self.project.physics {
             if let Some((r, _)) = self.result(&s.physics) {
                 results.push((s.physics.clone(), r.clone()));
+                if self.project.has_own_mesh(&s.physics) {
+                    if let Some(m) = self.result_model(&s.physics) {
+                        own_models.insert(s.physics.clone(), m.clone());
+                    }
+                }
             }
         }
         if results.is_empty() {
@@ -214,7 +226,14 @@ impl Engine {
             .unwrap_or_else(|| {
                 crate::provenance::resolve_materials_for_project(&self.project, Some(self.base_library()))
             });
-        Ok(Snapshot { project: self.project.clone(), model, results, checks: self.checks.clone(), materials })
+        Ok(Snapshot {
+            project: self.project.clone(),
+            model,
+            own_models,
+            results,
+            checks: self.checks.clone(),
+            materials,
+        })
     }
 
     /// Writes the project, the mesh and the latest result of every solved physics into an HDF5 file, and waits for it. With `parallel` the file

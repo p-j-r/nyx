@@ -38,6 +38,8 @@ pub struct MeshedModel {
     amr_adapted: bool,
     /// the solver view of the mesh (edges, P2 numbering), made on first use: what the plots read
     solver: std::sync::OnceLock<Arc<femcore::mesh::SimplexMesh>>,
+    /// cached canonical BLAKE3 digest (`blake3:...`) of the solver mesh
+    canonical_blake3: std::sync::OnceLock<String>,
 }
 
 impl MeshedModel {
@@ -114,6 +116,7 @@ impl MeshedModel {
             report: None,
             amr_adapted: false,
             solver: std::sync::OnceLock::new(),
+            canonical_blake3: std::sync::OnceLock::new(),
         })
     }
 
@@ -167,6 +170,14 @@ impl MeshedModel {
         self.solver
             .get_or_init(|| Arc::new(self.mesh.discretise().expect("a mesh the mesher made can be discretised")))
             .clone()
+    }
+
+    /// Canonical BLAKE3 digest (`blake3:...`) of the solver mesh, cached on first demand.
+    pub fn canonical_blake3(&self) -> &str {
+        self.canonical_blake3.get_or_init(|| {
+            let mesh = self.solver_mesh();
+            crate::vvuq_report::canonical_mesh_blake3(&mesh)
+        })
     }
 
     /// The geometry the mesh was made from, evaluated: what a front-end needs to name an entity it points at (selector suggestions).
@@ -597,6 +608,10 @@ impl MeshedModel {
         if let Some(s) = self.solver.get() {
             let _ = solver.set(s.clone());
         }
+        let canonical_blake3 = std::sync::OnceLock::new();
+        if let Some(h) = self.canonical_blake3.get() {
+            let _ = canonical_blake3.set(h.clone());
+        }
         MeshedModel {
             mesh: self.mesh.clone(),
             eval: self.eval.clone(),
@@ -607,6 +622,7 @@ impl MeshedModel {
             report: self.report.clone(),
             amr_adapted: self.amr_adapted,
             solver,
+            canonical_blake3,
         }
     }
 
@@ -751,6 +767,7 @@ impl MeshedModel {
             report: None,
             amr_adapted: self.amr_adapted,
             solver: std::sync::OnceLock::new(),
+            canonical_blake3: std::sync::OnceLock::new(),
         })
     }
 

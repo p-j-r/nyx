@@ -682,6 +682,32 @@ fn serialize_scalar_records(scalars: &[(String, ScalarRecord)]) -> String {
     serde_json::Value::Array(items).to_string()
 }
 
+fn write_v4_mesh_datasets(m: &mut GroupBuilder, mesh: &MeshData, d: usize, layout: FieldStorageLayout) -> Result<()> {
+    if mesh.edge_node_pairs.len() != mesh.edge_node_points.len() {
+        bail!(
+            "MeshData curved edge mismatch: {} pairs vs {} points",
+            mesh.edge_node_pairs.len(),
+            mesh.edge_node_points.len()
+        );
+    }
+    fill_v4_f64(m.create_dataset("points"), &mesh.points, d, layout);
+    fill_v4_u32(m.create_dataset("cells"), &mesh.cells, d + 1, layout);
+    fill_v4_i32(m.create_dataset("cell_labels"), &mesh.cell_labels, 0, layout);
+    fill_v4_u32(m.create_dataset("facets"), &mesh.facets, d, layout);
+    fill_v4_i32(m.create_dataset("facet_labels"), &mesh.facet_labels, 0, layout);
+    if !mesh.edge_node_pairs.is_empty() {
+        let pairs: Vec<u32> = mesh.edge_node_pairs.iter().flat_map(|e| *e).collect();
+        let pos: Vec<f64> = mesh.edge_node_points.iter().flat_map(|e| *e).collect();
+        fill_v4_u32(m.create_dataset("edge_node_pairs"), &pairs, 2, layout);
+        fill_v4_f64(m.create_dataset("edge_node_points"), &pos, 3, layout);
+    }
+    if !mesh.qp_edge_pairs.is_empty() {
+        let qp_pairs: Vec<u32> = mesh.qp_edge_pairs.iter().flat_map(|e| *e).collect();
+        fill_v4_u32(m.create_dataset("qp_edge_pairs"), &qp_pairs, 2, layout);
+    }
+    Ok(())
+}
+
 /// Writes a full `nyx-results` v4 HDF5 file (`I32(4)` version, `/project`, `/provenance`, `/mesh`, `/results`)
 /// atomically via a temporary staging file + rename without timestamp attributes (0-byte-diff reproducibility).
 pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldStorageLayout) -> Result<()> {
@@ -715,30 +741,8 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
 
     let d = record.mesh_dim;
     if record.fields_saved {
-        let mesh = &record.mesh;
-        if mesh.edge_node_pairs.len() != mesh.edge_node_points.len() {
-            bail!(
-                "MeshData curved edge mismatch: {} pairs vs {} points",
-                mesh.edge_node_pairs.len(),
-                mesh.edge_node_points.len()
-            );
-        }
         let mut m = fb.create_group("mesh");
-        fill_v4_f64(m.create_dataset("points"), &mesh.points, d, layout);
-        fill_v4_u32(m.create_dataset("cells"), &mesh.cells, d + 1, layout);
-        fill_v4_i32(m.create_dataset("cell_labels"), &mesh.cell_labels, 0, layout);
-        fill_v4_u32(m.create_dataset("facets"), &mesh.facets, d, layout);
-        fill_v4_i32(m.create_dataset("facet_labels"), &mesh.facet_labels, 0, layout);
-        if !mesh.edge_node_pairs.is_empty() {
-            let pairs: Vec<u32> = mesh.edge_node_pairs.iter().flat_map(|e| *e).collect();
-            let pos: Vec<f64> = mesh.edge_node_points.iter().flat_map(|e| *e).collect();
-            fill_v4_u32(m.create_dataset("edge_node_pairs"), &pairs, 2, layout);
-            fill_v4_f64(m.create_dataset("edge_node_points"), &pos, 3, layout);
-        }
-        if !mesh.qp_edge_pairs.is_empty() {
-            let qp_pairs: Vec<u32> = mesh.qp_edge_pairs.iter().flat_map(|e| *e).collect();
-            fill_v4_u32(m.create_dataset("qp_edge_pairs"), &qp_pairs, 2, layout);
-        }
+        write_v4_mesh_datasets(&mut m, &record.mesh, d, layout)?;
         fb.add_group(m.finish());
     }
 
@@ -761,6 +765,12 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
         if record.fields_saved {
             fill_v4_f64(g.create_dataset("points"), &r.dof_points, d, layout);
             fill_v4_u32(g.create_dataset("cells"), &r.dof_cells, r.cell_nloc, layout);
+            if let Some(pm) = &r.mesh {
+                let pm_d = (pm.space_dimension as usize).max(1);
+                let mut mg = g.create_group("mesh");
+                write_v4_mesh_datasets(&mut mg, pm, pm_d, layout)?;
+                g.add_group(mg.finish());
+            }
         }
         g.set_attr("cell_order", text_attr_checked(cell_order_text(d, ord))?);
 

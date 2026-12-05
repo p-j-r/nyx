@@ -184,3 +184,42 @@ d
 
     let _ = std::fs::remove_dir_all(&r);
 }
+
+#[test]
+fn check_worker_reuses_pid_without_leaking_state() {
+    let mut e = Engine::new();
+    let (mut k, r) = kernel(&e, Limits::default());
+
+    k.check(
+        &mut e,
+        "check1.nys",
+        "leaked_var = 41 + 1\nnyx.project_info()\n",
+    )
+    .unwrap();
+    let pids1 = k.check_worker_pids();
+    assert_eq!(
+        pids1.len(),
+        1,
+        "expected 1 warm check worker, got {pids1:?}"
+    );
+
+    // Second check resets and reuses the same check_pool worker PID, so `leaked_var` must not exist
+    // (Monty catches undefined variable during static type check / NameError).
+    let err = k
+        .check(&mut e, "check2.nys", "y = leaked_var + 1\n")
+        .unwrap_err();
+    assert!(
+        err.contains("leaked_var") || err.contains("NameError") || err.contains("unresolved"),
+        "expected undefined variable failure across checks, got: {err}"
+    );
+
+    k.check(&mut e, "check3.nys", "z = 123\nnyx.project_info()\n")
+        .unwrap();
+    let pids2 = k.check_worker_pids();
+    assert_eq!(
+        pids2, pids1,
+        "check_pool must reuse the same worker PID across checks"
+    );
+
+    let _ = std::fs::remove_dir_all(&r);
+}

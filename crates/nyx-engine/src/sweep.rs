@@ -316,7 +316,7 @@ impl Engine {
     /// reaches this engine.
     pub(crate) fn scratch(&self) -> Engine {
         let mut e = Engine::with(self.registry.clone(), self.mesher.clone());
-        e.set_base_library_arc(self.base_library().clone());
+        e.set_base_library_with_hash(self.base_library().clone(), self.base_library_hash().to_string());
         e.project = self.project.clone();
         e.owner = self.owner.clone();
         e.memory_wait_timeout = self.memory_wait_timeout;
@@ -826,7 +826,7 @@ impl Engine {
                     dofs.insert(r.physics.clone(), json!(r.dofs));
                 }
                 let cells = model.mesh().n_cells();
-                let mesh_hash = crate::vvuq_report::canonical_mesh_blake3(&mesh);
+                let mesh_hash = model.canonical_blake3().to_string();
                 if let Some(r) = results.last() {
                     for (k, v) in crate::store_link::metrics_of(r) {
                         metrics.insert(k, json!(v));
@@ -1105,7 +1105,7 @@ fn run_streaming_qmc_job(
         );
 
         let cells = solved_model.mesh().n_cells();
-        let mesh_hash = crate::vvuq_report::canonical_mesh_blake3(&solved_model.solver_mesh());
+        let mesh_hash = solved_model.canonical_blake3().to_string();
         let mut numbers = Map::new();
         let mut dofs = Map::new();
         for r in &results {

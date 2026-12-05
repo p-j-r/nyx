@@ -54,6 +54,7 @@ pub struct ResultsFileInfo {
 }
 pub struct Stored {
     pub mesh: SimplexMesh,
+    pub meshes: BTreeMap<String, SimplexMesh>,
     pub project: String,
     pub results: Vec<(String, SolveResult)>,
     pub fields_saved: bool,
@@ -118,6 +119,26 @@ fn mesh_to_pod(m: &SimplexMesh, save: bool) -> MeshData {
     }
 }
 
+fn pod_to_simplex_mesh(d: &MeshData) -> SimplexMesh {
+    let mut mesh = SimplexMesh::new(
+        d.space_dimension as usize,
+        d.points.clone(),
+        d.cells.clone(),
+        d.cell_labels.clone(),
+        d.facets.clone(),
+        d.facet_labels.clone(),
+    );
+    if !d.edge_node_pairs.is_empty() {
+        mesh.set_edge_nodes(
+            &d.edge_node_pairs.iter().copied().zip(d.edge_node_points.iter().copied()).collect::<Vec<_>>(),
+        );
+    }
+    if !d.qp_edge_pairs.is_empty() {
+        mesh.set_qp_edges(&d.qp_edge_pairs);
+    }
+    mesh
+}
+
 pub fn write_results(p: &Path, pr: &Project, m: &SimplexMesh, r: &[(String, &SolveResult)]) -> Result<(), String> {
     write_results_with_full_provenance(p, pr, m, r, FieldStorageLayout::L2ShuffleLzfPacked, true, None, None)
 }
@@ -149,10 +170,25 @@ pub fn write_results_mode_with_full_provenance(
     ch: Option<&Checks>,
     mt: Option<&Mats>,
 ) -> Result<bool, String> {
+    let empty = BTreeMap::new();
+    write_results_mode_with_physics_meshes(p, md, pr, m, &empty, r, ch, mt)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_mode_with_physics_meshes(
+    p: &Path,
+    md: H5Mode,
+    pr: &Project,
+    m: &SimplexMesh,
+    own_meshes: &BTreeMap<String, &SimplexMesh>,
+    r: &[(String, &SolveResult)],
+    ch: Option<&Checks>,
+    mt: Option<&Mats>,
+) -> Result<bool, String> {
     if md == H5Mode::Parallel {
         return Err(NO_PARALLEL.into());
     }
-    write_results_with_full_provenance(p, pr, m, r, FieldStorageLayout::L2ShuffleLzfPacked, true, ch, mt).map(|()| true)
+    write_results_with_physics_meshes(p, pr, m, own_meshes, r, FieldStorageLayout::L2ShuffleLzfPacked, true, ch, mt)
+        .map(|()| true)
 }
 pub fn write_results_with_layout(
     p: &Path,
@@ -196,6 +232,22 @@ pub fn write_results_with_full_provenance(
     checks: Option<&Checks>,
     materials: Option<&Mats>,
 ) -> Result<(), String> {
+    let empty = BTreeMap::new();
+    write_results_with_physics_meshes(path, project, mesh, &empty, results, layout, save_fields, checks, materials)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_with_physics_meshes(
+    path: &Path,
+    project: &Project,
+    mesh: &SimplexMesh,
+    own_meshes: &BTreeMap<String, &SimplexMesh>,
+    results: &[(String, &SolveResult)],
+    layout: FieldStorageLayout,
+    save_fields: bool,
+    checks: Option<&Checks>,
+    materials: Option<&Mats>,
+) -> Result<(), String> {
     let owned;
     let mats = match materials {
         Some(m) => m,
@@ -204,20 +256,22 @@ pub fn write_results_with_full_provenance(
             &owned
         }
     };
-    let nc = mesh.n_cells();
     let rec_results = results
         .iter()
         .map(|(code, r)| {
+            let phys_mesh = own_meshes.get(code).copied().unwrap_or(mesh);
+            let pnc = phys_mesh.n_cells();
             let ord = r.field_sample_order();
             let (dof_points, dof_cells, cell_nloc) = if !save_fields {
                 (Vec::new(), Vec::new(), 0)
             } else {
-                let (nloc, mut conn, mut dofs) = (mesh.nloc(ord), Vec::with_capacity(nc * mesh.nloc(ord)), Vec::new());
-                for c in 0..nc {
-                    mesh.cell_dofs(c, ord, &mut dofs);
+                let (nloc, mut conn, mut dofs) =
+                    (phys_mesh.nloc(ord), Vec::with_capacity(pnc * phys_mesh.nloc(ord)), Vec::new());
+                for c in 0..pnc {
+                    phys_mesh.cell_dofs(c, ord, &mut dofs);
                     conn.extend(dofs.iter().take(nloc).map(|&i| i as u32));
                 }
-                (mesh.dof_coordinates(ord), conn, nloc)
+                (phys_mesh.dof_coordinates(ord), conn, nloc)
             };
             let solutions = r
                 .solutions
@@ -273,6 +327,7 @@ pub fn write_results_with_full_provenance(
                     dof_points,
                     dof_cells,
                     cell_nloc,
+                    mesh: save_fields.then(|| own_meshes.get(code).map(|pm| mesh_to_pod(pm, true))).flatten(),
                     solutions,
                 },
             ))
@@ -294,7 +349,7 @@ pub fn write_results_with_full_provenance(
         mesh: mesh_to_pod(mesh, save_fields),
         mesh_dim: mesh.dim,
         mesh_points_count: mesh.n_points(),
-        mesh_cells_count: nc,
+        mesh_cells_count: mesh.n_cells(),
         fields_saved: save_fields,
         provenance,
         results: rec_results,
@@ -340,27 +395,15 @@ pub fn read_results(path: &Path) -> Result<Stored, String> {
 }
 pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result<Stored, String> {
     let rec = nyx_storage::read_results_v4(path, budget).map_err(s_err)?;
-    let d = &rec.mesh;
-    let mut mesh = SimplexMesh::new(
-        d.space_dimension as usize,
-        d.points.clone(),
-        d.cells.clone(),
-        d.cell_labels.clone(),
-        d.facets.clone(),
-        d.facet_labels.clone(),
-    );
-    if !d.edge_node_pairs.is_empty() {
-        mesh.set_edge_nodes(
-            &d.edge_node_pairs.iter().copied().zip(d.edge_node_points.iter().copied()).collect::<Vec<_>>(),
-        );
-    }
-    if !d.qp_edge_pairs.is_empty() {
-        mesh.set_qp_edges(&d.qp_edge_pairs);
-    }
+    let mesh = pod_to_simplex_mesh(&rec.mesh);
+    let mut meshes = BTreeMap::new();
     let results = rec
         .results
         .into_iter()
         .map(|(k, r)| {
+            if let Some(pm) = &r.mesh {
+                meshes.insert(k.clone(), pod_to_simplex_mesh(pm));
+            }
             let solutions = r
                 .solutions
                 .into_iter()
@@ -419,6 +462,7 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
         .collect::<Result<Vec<_>, String>>()?;
     Ok(Stored {
         mesh,
+        meshes,
         project: rec.project_json,
         results,
         fields_saved: rec.fields_saved,

@@ -203,6 +203,23 @@ pub struct App {
     pub(crate) is_wslg: bool,
     /// Pending inspector tab jump requested from the viewport right-click context menu.
     pub(crate) vp_jump_tab: Option<Tab>,
+    /// Cached `geomdrive::evaluate(&self.geom_edit)` summary so idle frames avoid re-evaluating CSG.
+    pub(crate) geom_eval_cache: std::cell::RefCell<Option<GeomEvalCache>>,
+    #[cfg(test)]
+    pub(crate) geom_eval_count: std::cell::Cell<u64>,
+    /// Monotonic edit counter incremented on project mutations to skip idle `spec_json()` undo polling.
+    pub(crate) edit_revision: u64,
+    pub(crate) undo_last_checked: Option<(String, String, u64, FeatureList, MeshSettings)>,
+    #[cfg(test)]
+    pub(crate) undo_spec_json_count: std::cell::Cell<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GeomEvalCache {
+    pub geom: FeatureList,
+    pub domains: Vec<(i32, String)>,
+    pub regions: Vec<(String, String)>,
+    pub min_x: Option<f64>,
 }
 
 impl App {
@@ -313,6 +330,13 @@ impl App {
             repaint_burst: 0,
             is_wslg: crate::shell::is_wsl(),
             vp_jump_tab: None,
+            geom_eval_cache: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            geom_eval_count: std::cell::Cell::new(0),
+            edit_revision: 0,
+            undo_last_checked: None,
+            #[cfg(test)]
+            undo_spec_json_count: std::cell::Cell::new(0),
         };
         app.engine.set_owner("gui"); // a person's requests run before an agent's (ADR 87)
         app.refresh_connect();
@@ -357,7 +381,10 @@ impl App {
     /// Runs an engine command and reports its error in the status bar. `None` after an error.
     pub fn cmd(&mut self, name: &str, args: Value) -> Option<Value> {
         match self.engine.call(name, &args) {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                self.edit_revision = self.edit_revision.wrapping_add(1);
+                Some(v)
+            }
             Err(e) => {
                 self.set_error(format!("{name}: {e}"));
                 None
@@ -386,6 +413,8 @@ impl App {
     pub fn adopt(&mut self) {
         self.geom_edit = self.engine.project().geometry.clone();
         self.mesh_edit = self.engine.project().mesh.clone();
+        self.edit_revision = self.edit_revision.wrapping_add(1);
+        self.undo_last_checked = None;
         self.feedback.reset();
         self.geometry_dirty = false;
         self.picking = None;
@@ -1435,7 +1464,7 @@ impl App {
         for n in 0..mesh.n_dofs(order) {
             let mut row: Vec<String> = (0..d).map(|k| format!("{:.12e}", co[n * d + k])).collect();
             for f in &sol.fields {
-                row.push(format!("{:.12e}", f.values[n]));
+                row.push(format!("{:.12e}", f.values()[n]));
             }
             s += &row.join(",");
             s += "\n";
@@ -2459,10 +2488,10 @@ impl App {
                             rv.sols
                                 .get(sol)
                                 .and_then(|s| s.fields.get(rv.field))
-                                .filter(|f| f.values.len() >= mesh_n_points)
+                                .filter(|f| f.values().len() >= mesh_n_points)
                                 .map(|f| {
                                     Arc::new(
-                                        f.values[..mesh_n_points]
+                                        f.values()[..mesh_n_points]
                                             .iter()
                                             .map(|&x| x as f32)
                                             .collect(),
@@ -2927,12 +2956,14 @@ impl App {
 
     /// Replaces the problem of a physics by `spec` (the Physics and Study tabs edit a copy and hand it back here).
     pub fn set_problem(&mut self, physics: &str, spec: &nyx_engine::facade::physics::ProblemSpec) {
-        let v = serde_json::to_value(spec).unwrap_or(Value::Null);
-        if self
-            .cmd("set_problem", json!({ "physics": physics, "problem": v }))
-            .is_some()
-        {
-            self.rules_dirty = true;
+        match self.engine.set_problem_typed(physics, spec.clone()) {
+            Ok(()) => {
+                self.edit_revision = self.edit_revision.wrapping_add(1);
+                self.rules_dirty = true;
+            }
+            Err(e) => {
+                self.set_error(format!("set_problem: {e}"));
+            }
         }
     }
 

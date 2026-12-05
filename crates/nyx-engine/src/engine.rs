@@ -170,8 +170,17 @@ impl Engine {
         let mut e = Engine::with(crate::registry(), Arc::new(FemcoreMesher));
         e.isolable = true;
         let (lib, notes) = crate::materials::load_library(&crate::materials::default_dirs());
-        e.set_base_library_arc(Arc::new(lib));
+        e.set_base_library_arc(Arc::new(femcore::material::BaseLibrary::from_library(lib).to_library()));
         e.library_notes = notes;
+        e
+    }
+
+    /// Creates an engine sharing a pre-loaded base material library and hash without re-reading
+    /// `materials/*.toml` from disk or re-hashing them.
+    pub fn with_base_library(base_library: Arc<femcore::material::Library>, base_library_hash: String) -> Engine {
+        let mut e = Engine::with(crate::registry(), Arc::new(FemcoreMesher));
+        e.isolable = true;
+        e.set_base_library_with_hash(base_library, base_library_hash);
         e
     }
 
@@ -355,8 +364,17 @@ impl Engine {
         }
     }
 
-    pub(crate) fn base_library(&self) -> &Arc<femcore::material::Library> {
+    pub fn base_library(&self) -> &Arc<femcore::material::Library> {
         &self.base_library
+    }
+
+    pub fn base_library_hash(&self) -> &str {
+        &self.base_library_hash
+    }
+
+    pub fn set_base_library_with_hash(&mut self, library: Arc<femcore::material::Library>, hash: String) {
+        self.base_library_hash = hash;
+        self.base_library = library;
     }
 
     pub(crate) fn set_base_library_arc(&mut self, library: Arc<femcore::material::Library>) {
@@ -526,6 +544,25 @@ impl Engine {
         self.link = None;
         self.last_results_h5 = None;
         self.stages.clear();
+    }
+
+    /// Validates and replaces or inserts the problem spec of `id` without JSON round-tripping.
+    pub fn set_problem_typed(&mut self, id: &str, spec: nyx_physics::ProblemSpec) -> Result<(), Error> {
+        let p = crate::physics_for(&self.registry, id)?;
+        if spec.physics != id {
+            return Err(Error::invalid(format!("the problem is for '{}', not '{id}'", spec.physics)));
+        }
+        nyx_physics::validate_spec(p, &spec)?;
+        match self.project.spec_mut(id) {
+            Some(s) => *s = spec,
+            None => {
+                self.project.physics.push(spec);
+                if self.project.active.is_none() {
+                    self.project.active = Some(id.to_string());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The mesh if one has been built for the current geometry and settings.
@@ -710,8 +747,6 @@ impl Engine {
                 Some("this engine has no worker program (`Engine::set_worker`: nyx and nyx-mcp use themselves)")
             } else if !self.isolable {
                 Some("this engine has a registry or mesher of its own, which a worker process cannot rebuild")
-            } else if !project.mesh_by_physics.is_empty() {
-                Some("a project with per-physics meshes (`mesh_by_physics`) is solved in this process")
             } else if cfg!(not(feature = "hdf5")) {
                 Some("this build has no HDF5 support, which the worker needs to hand its results back")
             } else {
@@ -721,7 +756,7 @@ impl Engine {
                 (None, Some(worker)) => Some(crate::worker::RemoteSpec {
                     worker,
                     project_json: project.to_json(),
-                    materials: crate::worker::material_texts(&library),
+                    materials: crate::worker::material_texts_for_project(&project, &library),
                     targets: targets.clone(),
                     warm: None,
                     save_fields,
@@ -807,7 +842,7 @@ impl Engine {
                     None => None,
                 };
                 let mut warm_done: Option<crate::reuse::WarmDone> = None;
-                let mut own_models: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
+                let own_models: BTreeMap<String, Arc<MeshedModel>>;
                 let (results, failed, worker, fields_saved, post_out) = match &remote {
                     None => {
                         let base = model.clone();
@@ -899,9 +934,10 @@ impl Engine {
                                 calls: done.warm_calls.clone(),
                             });
                         }
-                        let (next_model, r, f, w, fs, pa) =
+                        let (next_model, own_m, r, f, w, fs, pa) =
                             apply_remote_done(done, model, &registry, &project, &chain, &progress)?;
                         model = next_model;
+                        own_models = own_m;
                         (r, f, w, fs, pa)
                     }
                 };
@@ -1593,13 +1629,24 @@ fn apply_remote_done(
     project: &Project,
     chain: &[String],
     progress: &Arc<femcore::progress::Progress>,
-) -> Result<(Arc<MeshedModel>, Vec<SolveResult>, Option<Error>, Option<crate::jobs::WorkerRun>, bool, Vec<Value>), Error>
-{
+) -> Result<
+    (
+        Arc<MeshedModel>,
+        BTreeMap<String, Arc<MeshedModel>>,
+        Vec<SolveResult>,
+        Option<Error>,
+        Option<crate::jobs::WorkerRun>,
+        bool,
+        Vec<Value>,
+    ),
+    Error,
+> {
     {
         // the last word of the log: what the process cost (the log shown is the worker's, mirrored, until now)
         let _installed = femcore::progress::install(progress);
         femcore::progress::note(format!("worker process: {}", worker_words(&done.run)));
     }
+    let mut own_models: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
     if done.fields_saved {
         if let Some(m) = &done.mesh {
             if !crate::worker::same_mesh(m, &model.solver_mesh()) {
@@ -1620,6 +1667,12 @@ fn apply_remote_done(
                 }
             }
         }
+        for (code, m) in done.meshes {
+            let sweep_axis =
+                project.mesh_for(&code).sweep.as_ref().map(|_| project.mesh_for(&code).resolved_sweep_axis());
+            let own_model = MeshedModel::new_swept(m, model.evaluated().clone(), model.labels().clone(), sweep_axis)?;
+            own_models.insert(code, Arc::new(own_model));
+        }
     }
     // in the order they were solved, which the file does not keep
     let order: Vec<String> =
@@ -1629,6 +1682,7 @@ fn apply_remote_done(
     stored.sort_by_key(|(code, _)| order.iter().position(|o| o == code).unwrap_or(usize::MAX));
     Ok((
         model,
+        own_models,
         stored.into_iter().map(|(_, r)| r).collect(),
         done.failed,
         Some(done.run),
@@ -1838,20 +1892,14 @@ impl SharedSolve {
                             bytes: done.warm_out.clone().map(Arc::new),
                             calls: done.warm_calls.clone(),
                         });
-                        let (next_model, results, failed, worker, fields_saved, post_out) = match apply_remote_done(
-                            done,
-                            model,
-                            &self.registry,
-                            &self.project,
-                            &self.chain,
-                            progress,
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => return PollStep::done(Err(e)),
-                        };
+                        let (next_model, own_models, results, failed, worker, fields_saved, post_out) =
+                            match apply_remote_done(done, model, &self.registry, &self.project, &self.chain, progress) {
+                                Ok(v) => v,
+                                Err(e) => return PollStep::done(Err(e)),
+                            };
                         return PollStep::done(finish_solved(
                             next_model,
-                            BTreeMap::new(),
+                            own_models,
                             results,
                             failed,
                             worker,
