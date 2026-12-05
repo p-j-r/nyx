@@ -37,6 +37,9 @@ pub const HBAR: f64 = 1.054_571_817e-34;
 /// Boltzmann constant $k_B$ ($\text{J}/\text{K}$, CODATA 2018 exact).
 pub const KB: f64 = 1.380_649e-23;
 
+/// Mechanical frequency ceiling (Hz) at or below which an eigenmode is treated as a rigid-body mode (`P9-6`).
+pub const RIGID_BODY_FREQ_THRESHOLD_HZ: f64 = 1.0e3;
+
 /// Textbook Voigt `(xx, yy, zz, yz, xz, xy)` index pairs in `(0=x, 1=y, 2=z)`.
 const TEXTBOOK_VOIGT_PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)];
 
@@ -194,6 +197,8 @@ pub struct OptomechanicsOptions {
     pub temperature_k: Option<f64>,
     /// Optional nodal/cellwise temperature field $T(\mathbf{x})$ ($\text{K}$) on `mech_mesh` for acoustic kinetic-energy-weighted $T_{\text{eff}}$.
     pub temperature_field: Option<Vec<f64>>,
+    /// When `true`, scans all mechanical solutions in `mech_result` and returns a ranked summary table (`P9-3`).
+    pub scan_modes: bool,
 }
 
 impl Default for OptomechanicsOptions {
@@ -225,6 +230,7 @@ impl Default for OptomechanicsOptions {
             domain_materials_by_id: BTreeMap::new(),
             temperature_k: None,
             temperature_field: None,
+            scan_modes: false,
         }
     }
 }
@@ -307,6 +313,38 @@ fn parse_m6_value(v: &Value, name: &str) -> Result<M6, Error> {
     Err(Error::invalid(format!("{name}: expected {{\"p11\": ..., \"p12\": ..., \"p44\": ...}} or 6x6 matrix")))
 }
 
+fn parse_mode_index_pair(
+    obj: &serde_json::Map<String, Value>,
+    one_based_key: &str,
+    zero_based_key: &str,
+) -> Result<Option<usize>, Error> {
+    let v1 = obj.get(one_based_key).filter(|v| !v.is_null());
+    let v0 = obj.get(zero_based_key).filter(|v| !v.is_null());
+    match (v1, v0) {
+        (Some(_), Some(_)) => Err(Error::invalid(format!(
+            "parameters '{one_based_key}' (1-based) and '{zero_based_key}' (0-based) are mutually exclusive"
+        ))),
+        (Some(v), None) => {
+            let idx = v.as_u64().ok_or_else(|| {
+                Error::invalid(format!("parameter '{one_based_key}' must be a positive 1-based integer (>= 1)"))
+            })?;
+            if idx == 0 {
+                return Err(Error::invalid(format!(
+                    "parameter '{one_based_key}' is 1-based (got 0); pass >= 1 or use 0-based '{zero_based_key}'"
+                )));
+            }
+            Ok(Some((idx - 1) as usize))
+        }
+        (None, Some(v)) => {
+            let idx = v.as_u64().ok_or_else(|| {
+                Error::invalid(format!("parameter '{zero_based_key}' must be a non-negative 0-based integer (>= 0)"))
+            })?;
+            Ok(Some(idx as usize))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 impl OptomechanicsOptions {
     /// Parses [`OptomechanicsOptions`] from a JSON parameter object.
     pub fn from_params(params: &Value) -> Result<Self, Error> {
@@ -314,30 +352,17 @@ impl OptomechanicsOptions {
         let Some(obj) = params.as_object() else {
             return Ok(opts);
         };
-        if let Some(v) = obj.get("optical_mode").or_else(|| obj.get("optical_mode_index")).filter(|v| !v.is_null()) {
-            let idx = v.as_u64().ok_or_else(|| Error::invalid("parameter 'optical_mode' must be a positive integer"))?
-                as usize;
-            opts.optical_mode_index = if obj.contains_key("optical_mode") { idx.saturating_sub(1) } else { idx };
+        if let Some(idx) = parse_mode_index_pair(obj, "optical_mode", "optical_mode_index")? {
+            opts.optical_mode_index = idx;
         }
-        if let Some(v) = obj.get("stokes_mode").or_else(|| obj.get("stokes_mode_index")).filter(|v| !v.is_null()) {
-            let idx =
-                v.as_u64().ok_or_else(|| Error::invalid("parameter 'stokes_mode' must be a non-negative integer"))?
-                    as usize;
-            if obj.contains_key("stokes_mode") {
-                if idx > 0 {
-                    opts.stokes_mode_index = Some(idx - 1);
-                }
-            } else {
-                opts.stokes_mode_index = Some(idx);
-            }
+        if let Some(idx) = parse_mode_index_pair(obj, "stokes_mode", "stokes_mode_index")? {
+            opts.stokes_mode_index = Some(idx);
         }
-        if let Some(v) =
-            obj.get("mechanical_mode").or_else(|| obj.get("mechanical_mode_index")).filter(|v| !v.is_null())
-        {
-            let idx =
-                v.as_u64().ok_or_else(|| Error::invalid("parameter 'mechanical_mode' must be a positive integer"))?
-                    as usize;
-            opts.mechanical_mode_index = if obj.contains_key("mechanical_mode") { idx.saturating_sub(1) } else { idx };
+        if let Some(idx) = parse_mode_index_pair(obj, "mechanical_mode", "mechanical_mode_index")? {
+            opts.mechanical_mode_index = idx;
+        }
+        if let Some(v) = obj.get("scan_modes").filter(|v| !v.is_null()) {
+            opts.scan_modes = v.as_bool().ok_or_else(|| Error::invalid("parameter 'scan_modes' must be a boolean"))?;
         }
         if let Some(v) = obj.get("length_m").or_else(|| obj.get("length_y_m")).filter(|v| !v.is_null()) {
             let l = v
@@ -531,10 +556,20 @@ impl OptomechanicsOptions {
 pub struct OptomechanicsReport {
     /// 1-based optical pump mode index.
     pub optical_mode: usize,
+    /// 0-based optical pump mode index.
+    pub optical_mode_index: usize,
     /// 1-based optical Stokes mode index.
     pub stokes_mode: usize,
+    /// 0-based optical Stokes mode index.
+    pub stokes_mode_index: usize,
     /// 1-based mechanical mode index.
     pub mechanical_mode: usize,
+    /// 0-based mechanical mode index.
+    pub mechanical_mode_index: usize,
+    /// True when mechanical frequency is at or below [`RIGID_BODY_FREQ_THRESHOLD_HZ`] (rigid-body mode).
+    pub is_rigid_body: bool,
+    /// Diagnostic warning (for example rigid-body mode suppression).
+    pub warning: Option<String>,
     /// Optical pump mode frequency $f_{\text{pump}}$ ($\text{Hz}$).
     pub optical_freq_hz: f64,
     /// Optical Stokes mode frequency $f_{\text{stokes}}$ ($\text{Hz}$).
@@ -629,8 +664,12 @@ impl OptomechanicsReport {
     pub fn to_json(&self) -> Value {
         let mut v = json!({
             "optical_mode": self.optical_mode,
+            "optical_mode_index": self.optical_mode_index,
             "stokes_mode": self.stokes_mode,
+            "stokes_mode_index": self.stokes_mode_index,
             "mechanical_mode": self.mechanical_mode,
+            "mechanical_mode_index": self.mechanical_mode_index,
+            "is_rigid_body": self.is_rigid_body,
             "optical_freq_hz": self.optical_freq_hz,
             "stokes_freq_hz": self.stokes_freq_hz,
             "mechanical_freq_hz": self.mechanical_freq_hz,
@@ -710,6 +749,9 @@ impl OptomechanicsReport {
             }
             if let Some(nth) = self.n_th_phonons {
                 o.insert("n_th_phonons".into(), json!(nth));
+            }
+            if let Some(ref warn) = self.warning {
+                o.insert("warning".into(), json!(warn));
             }
         }
         v
@@ -865,21 +907,21 @@ fn infer_optical_freq_hz(
 }
 
 fn infer_mechanical_freq_hz(mech_result: &SolveResult, mech_sol: &Solution, mode_idx: usize) -> Result<f64, Error> {
-    if let Some(f) = mech_sol.value.filter(|&f| f > 0.0 && f.is_finite()) {
+    if let Some(f) = mech_sol.value.filter(|&f| f >= 0.0 && f.is_finite()) {
         return Ok(f);
     }
-    if let Some([re, _]) = mech_sol.eigenvalue.filter(|e| e[0] > 0.0 && e[0].is_finite()) {
+    if let Some([re, _]) = mech_sol.eigenvalue.filter(|e| e[0] >= 0.0 && e[0].is_finite()) {
         return Ok(re);
     }
     let key_re = format!("f re {}", mode_idx + 1);
     let key_f = format!("f{}", mode_idx + 1);
     if let Some(f) =
-        mech_result.scalar(&key_re).or_else(|| mech_result.scalar(&key_f)).filter(|&f| f > 0.0 && f.is_finite())
+        mech_result.scalar(&key_re).or_else(|| mech_result.scalar(&key_f)).filter(|&f| f >= 0.0 && f.is_finite())
     {
         return Ok(f);
     }
     Err(Error::invalid(format!(
-        "mechanical solution {} has no positive eigenfrequency (expected an eigenfrequency, modes, or driven study)",
+        "mechanical solution {} has no non-negative eigenfrequency (expected an eigenfrequency, modes, or driven study)",
         mode_idx + 1
     )))
 }
@@ -1652,7 +1694,8 @@ fn optomechanics_with_stokes_meshes_core(
     if !(m_eff > 0.0 && m_eff.is_finite()) {
         return Err(Error::invalid("modal effective mass m_eff is zero or non-finite"));
     }
-    let x_zpf = (HBAR / (2.0 * m_eff * omega_mech)).sqrt();
+    let is_rigid_body = f_mech <= RIGID_BODY_FREQ_THRESHOLD_HZ;
+    let x_zpf = if !is_rigid_body && omega_mech > 0.0 { (HBAR / (2.0 * m_eff * omega_mech)).sqrt() } else { 0.0 };
 
     // 3. Build cross-mesh transfer & boundary indices over MixedDiscretisation
     let is_cross_mesh = !same_mixed_mesh(&opt_disc, &mech_disc)
@@ -2347,29 +2390,45 @@ fn optomechanics_with_stokes_meshes_core(
     };
 
     let (q_mech, q_from_loss) = infer_q_mech(mech_result, opts.mechanical_mode_index, opts);
-    let gamma_b_rad_s = (q_from_loss && q_mech > 0.0).then_some(omega_mech / q_mech);
+    let gamma_b_rad_s = (!is_rigid_body && q_from_loss && q_mech > 0.0).then_some(omega_mech / q_mech);
     let gamma_b_hz = gamma_b_rad_s.map(|g| g / (2.0 * PI));
     let w_ref = if w_el_tot > 0.0 { w_el_tot } else { 0.25 * omega_mech * omega_mech * m_eff_phys };
-    let q_visc = (w_ref > 0.0 && d_mat_tot > 0.0)
+    let q_visc = (!is_rigid_body && w_ref > 0.0 && d_mat_tot > 0.0)
         .then(|| 2.0 * omega_mech * w_ref / d_mat_tot)
         .filter(|&q| q > 0.0 && q.is_finite());
     let f_visc = q_visc.and_then(|qv| q_from_loss.then(|| (q_mech / qv).clamp(0.0, 1.0)));
     let t_eff_k = if t_eff_den > 0.0 { Some(t_eff_num / t_eff_den) } else { opts.temperature_k };
-    let n_th_phonons = t_eff_k.map(|t| bose_einstein_occupation(omega_mech, t));
+    let n_th_phonons = if is_rigid_body || omega_mech <= 0.0 {
+        None
+    } else {
+        t_eff_k.map(|t| bose_einstein_occupation(omega_mech, t))
+    };
 
     let vg1 = infer_v_g(opt_result, opt_sol, opts.optical_mode_index, opts);
     let vg2 = infer_v_g(stokes_result, stokes_sol, stokes_idx, opts).or(vg1);
     let l_eff = if is_axisym { 2.0 * PI * r_eff_m.unwrap_or(1.0) } else { ly };
 
-    let (sbs_gain_w_inv_m_inv, sbs_gain_pe_w_inv_m_inv, sbs_gain_mb_w_inv_m_inv) = match (vg1, vg2) {
-        (Some(v1), Some(v2)) if dim == 2 && v1 > 0.0 && v2 > 0.0 && l_eff > 0.0 => {
-            // Exact coupled-mode SBS peak gain G_B = 4 Q_m L |g_0|^2 / (hbar * omega * Omega_m * |v_gp * v_gs|),
-            // reducing identically to Boyd Eq. (9.3.18) / Agrawal Eq. (9.1.7) and Wiederhecker et al. (2019).
-            let pref = (4.0 * q_mech * l_eff) / (HBAR * omega_geom * omega_mech * v1 * v2);
-            (Some(pref * g_0_c.norm_sqr()), Some(pref * g_pe_c.norm_sqr()), Some(pref * g_mb_c.norm_sqr()))
+    let (sbs_gain_w_inv_m_inv, sbs_gain_pe_w_inv_m_inv, sbs_gain_mb_w_inv_m_inv) = if is_rigid_body || omega_mech <= 0.0
+    {
+        (None, None, None)
+    } else {
+        match (vg1, vg2) {
+            (Some(v1), Some(v2)) if dim == 2 && v1 > 0.0 && v2 > 0.0 && l_eff > 0.0 => {
+                // Exact coupled-mode SBS peak gain G_B = 4 Q_m L |g_0|^2 / (hbar * omega * Omega_m * |v_gp * v_gs|),
+                // reducing identically to Boyd Eq. (9.3.18) / Agrawal Eq. (9.1.7) and Wiederhecker et al. (2019).
+                let pref = (4.0 * q_mech * l_eff) / (HBAR * omega_geom * omega_mech * v1 * v2);
+                (Some(pref * g_0_c.norm_sqr()), Some(pref * g_pe_c.norm_sqr()), Some(pref * g_mb_c.norm_sqr()))
+            }
+            _ => (None, None, None),
         }
-        _ => (None, None, None),
     };
+    let warning = is_rigid_body.then(|| {
+        format!(
+            "mechanical mode {} (0-based {}) has rigid-body-like frequency f_mech = {f_mech:.3e} Hz (<= {RIGID_BODY_FREQ_THRESHOLD_HZ:.0e} Hz); zero-point coupling and SBS gain are suppressed (set min_freq_hz > 0 or add boundary constraints)",
+            opts.mechanical_mode_index + 1,
+            opts.mechanical_mode_index,
+        )
+    });
 
     let (q_pe_um2_inv, q_mb_um2_inv) = if dim == 2 && l_eff > 0.0 && int_u2_vol > 0.0 {
         let area_u2 = int_u2_vol / l_eff;
@@ -2394,8 +2453,13 @@ fn optomechanics_with_stokes_meshes_core(
 
     let report = OptomechanicsReport {
         optical_mode: opts.optical_mode_index + 1,
+        optical_mode_index: opts.optical_mode_index,
         stokes_mode: stokes_idx + 1,
+        stokes_mode_index: stokes_idx,
         mechanical_mode: opts.mechanical_mode_index + 1,
+        mechanical_mode_index: opts.mechanical_mode_index,
+        is_rigid_body,
+        warning,
         optical_freq_hz: f_pump,
         stokes_freq_hz: f_stokes,
         mechanical_freq_hz: f_mech,
@@ -2873,6 +2937,70 @@ pub fn optomechanics_applies(result: &SolveResult) -> bool {
     matches!(result.physics.as_str(), "ems" | "sms") && !result.solutions.is_empty()
 }
 
+/// Scans every mechanical solution in `mech_result` for a fixed optical/Stokes mode and returns a ranked summary (`P9-3`).
+pub fn optomechanics_scan_modes(
+    opt_mesh: &Mesh,
+    opt_result: &SolveResult,
+    stokes: Option<(&Mesh, &SolveResult)>,
+    mech_mesh: &Mesh,
+    mech_result: &SolveResult,
+    opts: &OptomechanicsOptions,
+) -> Result<Value, Error> {
+    if mech_result.solutions.is_empty() {
+        return Err(Error::invalid("mechanical result contains no solutions to scan"));
+    }
+    let mut modes = Vec::with_capacity(mech_result.solutions.len());
+    let mut rigid_body_skipped = 0usize;
+    let mut best_gain: Option<(f64, Value)> = None;
+    let mut best_g0: Option<(f64, Value)> = None;
+    for m_idx in 0..mech_result.solutions.len() {
+        let mut o = opts.clone();
+        o.mechanical_mode_index = m_idx;
+        let rep = optomechanics_with_stokes_meshes(opt_mesh, opt_result, stokes, mech_mesh, mech_result, &o)?;
+        if rep.is_rigid_body {
+            rigid_body_skipped += 1;
+        }
+        let row = json!({
+            "mechanical_mode": rep.mechanical_mode,
+            "mechanical_mode_index": rep.mechanical_mode_index,
+            "mechanical_freq_hz": rep.mechanical_freq_hz,
+            "is_rigid_body": rep.is_rigid_body,
+            "g_om_hz_per_m": rep.g_om_hz_per_m,
+            "g_pe_hz": rep.g_pe_hz,
+            "g_mb_hz": rep.g_mb_hz,
+            "g_0_hz": rep.g_0_hz,
+            "g_0_abs_hz": rep.g_0_abs_hz,
+            "sbs_gain_w_inv_m_inv": rep.sbs_gain_w_inv_m_inv,
+            "sbs_gain_pe_w_inv_m_inv": rep.sbs_gain_pe_w_inv_m_inv,
+            "sbs_gain_mb_w_inv_m_inv": rep.sbs_gain_mb_w_inv_m_inv,
+            "q_mech": rep.q_mech,
+            "warning": rep.warning,
+        });
+        if !rep.is_rigid_body {
+            if let Some(gb) = rep.sbs_gain_w_inv_m_inv.filter(|g| g.is_finite()) {
+                if best_gain.as_ref().is_none_or(|(b, _)| gb > *b) {
+                    best_gain = Some((gb, row.clone()));
+                }
+            }
+            if best_g0.as_ref().is_none_or(|(b, _)| rep.g_0_abs_hz > *b) {
+                best_g0 = Some((rep.g_0_abs_hz, row.clone()));
+            }
+        }
+        modes.push(row);
+    }
+    let best_mode = best_gain.or(best_g0).map(|(_, v)| v).unwrap_or(Value::Null);
+    Ok(json!({
+        "analysis": "optomechanics",
+        "scan_modes": true,
+        "optical_mode": opts.optical_mode_index + 1,
+        "optical_mode_index": opts.optical_mode_index,
+        "n_modes": modes.len(),
+        "rigid_body_modes_skipped": rigid_body_skipped,
+        "best_mode": best_mode,
+        "modes": modes,
+    }))
+}
+
 /// The cross-mesh cavity optomechanics and Brillouin coupling analysis behind [`Analysis`].
 pub struct OptomechanicsAnalysis;
 
@@ -2906,12 +3034,18 @@ impl Analysis for OptomechanicsAnalysis {
             let mech_res: SolveResult = serde_json::from_value(mech_res_val.clone())
                 .map_err(|e| Error::invalid(format!("invalid 'mechanical_result' in params: {e}")))?;
             let stokes_pair = stokes_res.as_ref().map(|r| (mesh, r));
+            if opts.scan_modes {
+                return optomechanics_scan_modes(mesh, result, stokes_pair, mesh, &mech_res, &opts);
+            }
             return Ok(optomechanics_with_stokes_meshes(mesh, result, stokes_pair, mesh, &mech_res, &opts)?.to_json());
         }
         if let Some(opt_res_val) = params.get("optical_result").filter(|v| !v.is_null()) {
             let opt_res: SolveResult = serde_json::from_value(opt_res_val.clone())
                 .map_err(|e| Error::invalid(format!("invalid 'optical_result' in params: {e}")))?;
             let stokes_pair = stokes_res.as_ref().map(|r| (mesh, r));
+            if opts.scan_modes {
+                return optomechanics_scan_modes(mesh, &opt_res, stokes_pair, mesh, result, &opts);
+            }
             return Ok(optomechanics_with_stokes_meshes(mesh, &opt_res, stokes_pair, mesh, result, &opts)?.to_json());
         }
         Err(Error::invalid(
@@ -3183,5 +3317,170 @@ mod tests {
         assert!((rep3.m_eff_kg - want_meff3).abs() < 1e-12 * want_meff3);
         assert!((rep3.g_om_pe_rad_s_per_m - want_g_pe3).abs() < 1e-12 * want_g_pe3.abs());
         assert!((rep3.g_om_mb_rad_s_per_m - want_g_mb3).abs() < 1e-12 * want_g_mb3.abs());
+    }
+
+    #[test]
+    fn rejects_zero_one_based_mode_indices_and_accepts_zero_based_aliases() {
+        for key in ["optical_mode", "stokes_mode", "mechanical_mode"] {
+            let err = OptomechanicsOptions::from_params(&json!({ key: 0 })).unwrap_err().to_string();
+            assert!(
+                err.contains("1-based") && err.contains(&format!("{key}_index")),
+                "unexpected error for {key}=0: {err}"
+            );
+        }
+        let err_mix = OptomechanicsOptions::from_params(&json!({ "mechanical_mode": 1, "mechanical_mode_index": 0 }))
+            .unwrap_err()
+            .to_string();
+        assert!(err_mix.contains("mutually exclusive"), "got: {err_mix}");
+
+        let o1 = OptomechanicsOptions::from_params(&json!({
+            "optical_mode": 2,
+            "stokes_mode": 3,
+            "mechanical_mode": 4
+        }))
+        .unwrap();
+        let o0 = OptomechanicsOptions::from_params(&json!({
+            "optical_mode_index": 1,
+            "stokes_mode_index": 2,
+            "mechanical_mode_index": 3
+        }))
+        .unwrap();
+        assert_eq!(o1.optical_mode_index, 1);
+        assert_eq!(o1.stokes_mode_index, Some(2));
+        assert_eq!(o1.mechanical_mode_index, 3);
+        assert_eq!(o1.optical_mode_index, o0.optical_mode_index);
+        assert_eq!(o1.stokes_mode_index, o0.stokes_mode_index);
+        assert_eq!(o1.mechanical_mode_index, o0.mechanical_mode_index);
+    }
+
+    #[test]
+    fn rigid_body_mode_flag_suppresses_divergent_sbs_gain_and_scan_modes_ranks_physical() {
+        let mut p11 = [[0.0_f64; 6]; 6];
+        p11[0][0] = 0.1;
+        let l = 1.0e-6;
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![[0.0, 0.0], [l, 0.0], [l, l], [0.0, l]];
+        cm2.push_cell(CellType::Quad, &[0, 1, 2, 3], 1);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        let stride = md2.max_lagrange_nloc(LagrangeSpace::Order1);
+        let nc = md2.n_cells();
+        let mut ex = vec![0.0; nc * stride];
+        let mut ux = vec![0.0; nc * stride];
+        for ci in 0..nc {
+            for (a, &vi) in md2.cell(ci).iter().enumerate() {
+                ex[ci * stride + a] = 1.0e5;
+                ux[ci * stride + a] = 1.0e-3 * md2.point(vi as usize)[0];
+            }
+        }
+        let z = vec![0.0; nc * stride];
+        let opt_res = SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                value: Some(2.4),
+                eigenvalue: Some([2.4, 0.0]),
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: ex,
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ey".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let make_mech_sol = |f_hz: f64| Solution {
+            value: Some(f_hz),
+            eigenvalue: Some([f_hz, 0.0]),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: ux.clone(),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: z.clone(),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: z.clone(),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+            ],
+            ..Default::default()
+        };
+        let mech_res = SolveResult {
+            physics: "sms".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![make_mech_sol(5.0), make_mech_sol(10.0e9)],
+            ..Default::default()
+        };
+        let mut opts = OptomechanicsOptions {
+            length_m: 1.0,
+            optical_freq_hz: Some(200.0e12),
+            opt_domain_names: [(1, "Core".into())].into_iter().collect(),
+            mech_domain_names: [(1, "Core".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        opts.domain_materials.insert(
+            "Core".into(),
+            OptomechanicsDomainMat {
+                eps_r: iso_tensor(12.0),
+                photoelastic: Some(p11),
+                rho: 2330.0,
+                ..Default::default()
+            },
+        );
+        let mesh = Mesh::D2(cm2);
+
+        // Mode 0 is rigid-body (5 Hz <= 1e3 Hz): flagged and SBS gain is suppressed (None)
+        let rep0 = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_res, &opts).unwrap();
+        assert!(rep0.is_rigid_body);
+        assert!(rep0.warning.is_some());
+        assert!(rep0.sbs_gain_w_inv_m_inv.is_none());
+        assert_eq!(rep0.x_zpf_m, 0.0);
+
+        // Scan modes ranks physical mode 1 above rigid-body mode 0
+        let scan = optomechanics_scan_modes(&mesh, &opt_res, None, &mesh, &mech_res, &opts).unwrap();
+        assert_eq!(scan["n_modes"].as_u64(), Some(2));
+        assert_eq!(scan["rigid_body_modes_skipped"].as_u64(), Some(1));
+        assert_eq!(scan["best_mode"]["mechanical_mode_index"].as_u64(), Some(1));
+        assert_eq!(scan["best_mode"]["mechanical_mode"].as_u64(), Some(2));
+        assert!(scan["best_mode"]["sbs_gain_w_inv_m_inv"].as_f64().is_some_and(|g| g > 0.0 && g.is_finite()));
     }
 }

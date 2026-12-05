@@ -24,6 +24,7 @@ pub mod farfield;
 pub mod figure;
 pub mod hamiltonian;
 pub mod macromodel;
+pub mod mode_volume;
 pub mod modes;
 pub mod modeview;
 pub mod network;
@@ -35,6 +36,7 @@ pub mod polarization;
 pub mod raster;
 pub mod samples;
 pub mod section;
+pub mod thermo_optic;
 pub mod tls;
 pub mod uq;
 pub mod uq_core;
@@ -72,22 +74,24 @@ pub use macromodel::{
     emit_spice_subcircuit, emit_verilog_a, eval_macromodel_s, fit_s_macromodel, verify_spice_subcircuit_s_matrix,
     MacromodelOptions, MacromodelReport, PassivityReport, PoleResidue,
 };
+pub use mode_volume::{mode_volume_applies, mode_volume_with_params, ModeVolumeAnalysis};
 pub use modes::{analyze_modes, AnalysisOptions, GroupReport, ModeAnalysis, ModeInput, ModeRow, ResolveAxis, Resolved};
 pub use network::{
     network, network_applies, network_with_params, BbqMode, NetworkAnalysis, NetworkReport, QepMode, S21CircleFit,
 };
 pub use optomechanics::{
-    average_photoelastic_about_z, compute_brillouin_phonon_heating, optomechanics_applies, optomechanics_with_meshes,
-    optomechanics_with_stokes_meshes, track_mode_index, BrillouinHeatingField, BrillouinHeatingParams,
-    OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, OptomechanicsReport, ScatteringDirection,
-    HBAR, KB,
+    average_photoelastic_about_z, compute_brillouin_phonon_heating, optomechanics_applies, optomechanics_scan_modes,
+    optomechanics_with_meshes, optomechanics_with_stokes_meshes, track_mode_index, BrillouinHeatingField,
+    BrillouinHeatingParams, OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, OptomechanicsReport,
+    ScatteringDirection, HBAR, KB, RIGID_BODY_FREQ_THRESHOLD_HZ,
 };
 pub use pce::{eval_pce, fit_pce, PceDistribution, PceOptions, PceParamSpec, PceReport};
 pub use piezo_resonator::{
     mbvd_admittance, piezo_resonator_applies, piezo_resonator_with_params, PiezoModeMetrics, PiezoResonatorAnalysis,
     PiezoResonatorReport,
 };
-pub use samples::{polarization_input, PolarizationInput};
+pub use samples::{classify_axisymmetric_modes, polarization_input, AxisymmetricModeClass, PolarizationInput};
+pub use thermo_optic::{thermo_optic_applies, thermo_optic_with_params, ThermoOpticAnalysis};
 pub use tls::{
     tls_participation, tls_participation_applies, tls_participation_quasi_electrostatic, tls_participation_with_params,
     tls_r0_plateau_check, QuasiElectrostaticTlsMode, R0PlateauCheck, TlsParticipationAnalysis, TlsReport,
@@ -172,6 +176,8 @@ impl Analysis for PolarizationAnalysis {
 
     fn run(&self, mesh: &Mesh, result: &SolveResult) -> Result<Value, Error> {
         let a = polarization(mesh, result)?;
+        let axisym =
+            if result.study == "axisymmetric_modes" { classify_axisymmetric_modes(mesh, result).ok() } else { None };
         let report = |m: &polarization::ModeReport| {
             json!({
                 "class": m.class.label(), "s": m.sphere, "dop": m.dop, "chi_deg": m.chi_deg, "psi_deg": m.psi_deg,
@@ -183,10 +189,26 @@ impl Analysis for PolarizationAnalysis {
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                json!({
+                let mut row = json!({
                     "mode": i + 1, "label": r.label, "value": [r.neff.0, r.neff.1],
                     "report": r.report.as_ref().map(report), "group": r.group.map(|g| g + 1)
-                })
+                });
+                if let (Some(cls), Some(obj)) = (axisym.as_ref().and_then(|v| v.get(i)), row.as_object_mut()) {
+                    obj.insert(
+                        "axisymmetric_class".into(),
+                        json!({
+                            "pol": cls.pol,
+                            "m": cls.m,
+                            "n_r": cls.n_r,
+                            "n_z": cls.n_z,
+                            "l_est": cls.l_est,
+                            "radial_e_fraction": cls.radial_e_fraction,
+                            "azimuthal_fraction": cls.azimuthal_fraction,
+                            "label": cls.label,
+                        }),
+                    );
+                }
+                row
             })
             .collect();
         let groups: Vec<Value> = a
@@ -199,6 +221,15 @@ impl Analysis for PolarizationAnalysis {
                 })
             })
             .collect();
-        Ok(json!({ "value_label": a.value_label, "rows": rows, "groups": groups, "table": a.table() }))
+        let mut out = json!({ "value_label": a.value_label, "rows": rows, "groups": groups, "table": a.table() });
+        if !a.groups.is_empty() {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "note".into(),
+                    json!("degenerate eigenmodes span an invariant subspace: individual psi_deg linear orientation angles (e.g. +-45 deg) reflect the solver's arbitrary basis choice for symmetric structures; use groups / resolved pair for basis-independent polarization"),
+                );
+            }
+        }
+        Ok(out)
     }
 }
