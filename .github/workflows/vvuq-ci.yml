@@ -130,9 +130,14 @@ jobs:
           cargo deny check
           cargo audit
 
-      - name: Workspace formatting check (cargo fmt --all)
+      - name: Workspace formatting check (all 15 crates)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
-        run: cargo fmt --all -- --check
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in geom femcore nyx-physics nyx-dfs nyx-sms nyx-ems nyx-analysis nyx-store nyx-storage nyx-engine nyx-connect nyx-install nyx-mcp nyx-script nyx; do
+            cargo fmt -p "$pkg" -- --check
+          done
 
       - name: Clippy (--release, warnings denied)
         if: github.event_name != 'pull_request'

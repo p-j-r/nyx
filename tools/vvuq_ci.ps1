@@ -45,8 +45,11 @@ function Build-Workers {
 try {
     switch ($Tier) {
         1 {
-            Invoke-Checked "Workspace formatting (cargo fmt --all)" {
-                cargo fmt --all -- --check
+            Invoke-Checked "Workspace formatting (all 15 crates)" {
+                foreach ($pkg in @("geom","femcore","nyx-physics","nyx-dfs","nyx-sms","nyx-ems","nyx-analysis","nyx-store","nyx-storage","nyx-engine","nyx-connect","nyx-install","nyx-mcp","nyx-script","nyx")) {
+                    cargo fmt -p $pkg -- --check
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                }
             }
             if ($ExcludeNyx) {
                 Invoke-Checked "Clippy (--release, --exclude nyx)" {

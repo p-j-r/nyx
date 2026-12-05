@@ -49,8 +49,12 @@ build_workers() {
 }
 
 run_tier1() {
-  run_step "Workspace formatting (cargo fmt --all)" \
-    cargo fmt --all -- --check
+  run_step "Workspace formatting (all 15 crates)" bash -c '
+    set -euo pipefail
+    for pkg in geom femcore nyx-physics nyx-dfs nyx-sms nyx-ems nyx-analysis nyx-store nyx-storage nyx-engine nyx-connect nyx-install nyx-mcp nyx-script nyx; do
+      cargo fmt -p "$pkg" -- --check
+    done
+  '
 
   if [ "$EXCLUDE_NYX" -eq 1 ]; then
     run_step "Clippy (--release, --exclude nyx)" \
