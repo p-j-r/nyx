@@ -351,6 +351,11 @@ pub(crate) struct PreparedTls2d {
     pub(crate) sa_eps2_en2: f64,
     pub(crate) sa_epar2: f64,
     pub(crate) h_edge_mean_m: f64,
+    pub(crate) h_corner_edge_m: Option<f64>,
+    pub(crate) d_film_default: f64,
+    pub(crate) min_gap_m: Option<f64>,
+    pub(crate) has_singular_corner: bool,
+    pub(crate) has_qp_enrichment: bool,
     pub(crate) n_cells: usize,
 }
 
@@ -376,6 +381,40 @@ impl PreparedTls2d {
             is_plateau_stable: true,
         });
 
+        let d_film = p.d.unwrap_or(self.d_film_default);
+        let edge_scale_m = match self.min_gap_m {
+            Some(g) => (5.0 * d_film).min(0.15 * g).max(d_film),
+            None => 5.0 * d_film,
+        };
+        let h_check_m = self.h_corner_edge_m.map_or(self.h_edge_mean_m, |hc| self.h_edge_mean_m.min(hc));
+        let edge_singularity_underresolved =
+            self.has_singular_corner && !self.has_qp_enrichment && h_check_m > edge_scale_m;
+
+        let mut conv = json!({
+            "dim": 2,
+            "mode": "exact_boundary_2d",
+            "n_cells": self.n_cells,
+            "d_film_m": d_film,
+            "r0_m": 0.0,
+            "h_edge_mean_m": self.h_edge_mean_m,
+            "i_edge": 0.0,
+            "edge_singularity_underresolved": edge_singularity_underresolved,
+        });
+        if let Some(hc) = self.h_corner_edge_m {
+            conv["h_corner_edge_m"] = json!(hc);
+        }
+        if let Some(gap) = self.min_gap_m {
+            conv["min_gap_m"] = json!(gap);
+        }
+        if edge_singularity_underresolved {
+            conv["warning"] = json!(format!(
+                "2D interface mesh (h_edge_mean = {:.3e} m, h_corner = {:.3e} m > {:.3e} m) under-resolves the conductor corner/edge singularity; add corner/gap size refinement or increase adapt_passes for converged TLS participation",
+                self.h_edge_mean_m,
+                h_check_m,
+                edge_scale_m
+            ));
+        }
+
         TlsReport {
             solution: p.solution,
             u_elec_j: self.u_elec_j,
@@ -395,14 +434,7 @@ impl PreparedTls2d {
             p_ma_edge: 0.0,
             p_ms_edge: 0.0,
             p_sa_edge: 0.0,
-            convergence_check: json!({
-                "dim": 2,
-                "mode": "exact_boundary_2d",
-                "n_cells": self.n_cells,
-                "r0_m": 0.0,
-                "h_edge_mean_m": self.h_edge_mean_m,
-                "i_edge": 0.0,
-            }),
+            convergence_check: conv,
             r0_plateau_check,
         }
     }
@@ -488,6 +520,8 @@ fn prepare_tls_2d(
     let mut iface_cnt = 0usize;
     let mut all_len_sum = 0.0;
     let mut all_cnt = 0usize;
+    let mut cond_edges: Vec<(u32, u32, f64, [f64; 2])> = Vec::new();
+    let mut sa_edges: Vec<(u32, u32, f64)> = Vec::new();
 
     for (&(v0, v1), cells) in &edge_to_cells {
         let p0 = disc.point(v0 as usize);
@@ -511,6 +545,7 @@ fn prepare_tls_2d(
             }
             iface_len_sum += len;
             iface_cnt += 1;
+            cond_edges.push((v0, v1, len, tau));
             for &(ci, [la, lb]) in cells {
                 let eps_c = cell_eps[ci];
                 let mut int_en2 = 0.0;
@@ -551,6 +586,7 @@ fn prepare_tls_2d(
             if let Some((c_vac, [la, lb], eps_vac)) = vac_side {
                 iface_len_sum += len;
                 iface_cnt += 1;
+                sa_edges.push((v0, v1, len));
                 let mut int_en2 = 0.0;
                 let mut int_epar2 = 0.0;
                 for (q, l1) in f_rule.lam.iter().enumerate() {
@@ -581,6 +617,121 @@ fn prepare_tls_2d(
         0.0
     };
 
+    // Infer 2D conductor thickness (when finite-thickness strips are meshed) and SA gap width,
+    // and detect whether any conductor edge terminates or turns sharply inside the cross-section.
+    let mut cond_adj: HashMap<u32, Vec<(u32, f64, [f64; 2])>> = HashMap::new();
+    for &(v0, v1, len, tau) in &cond_edges {
+        cond_adj.entry(v0).or_default().push((v1, len, tau));
+        cond_adj.entry(v1).or_default().push((v0, len, [-tau[0], -tau[1]]));
+    }
+    let mut sa_adj: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
+    for (ei, &(v0, v1, _)) in sa_edges.iter().enumerate() {
+        sa_adj.entry(v0).or_default().push((v1, ei));
+        sa_adj.entry(v1).or_default().push((v0, ei));
+    }
+
+    let is_on_outer_bbox_pt = |v: u32| -> bool {
+        let p = disc.point(v as usize);
+        let on_x = (p[0] - lo[0]).abs() < bbox_tol || (p[0] - hi[0]).abs() < bbox_tol;
+        let on_z = (p[1] - lo[1]).abs() < bbox_tol || (p[1] - hi[1]).abs() < bbox_tol;
+        on_x || on_z
+    };
+    let mut singular_corner_max_sum = 0.0;
+    let mut singular_corner_cnt = 0usize;
+    for (&v, inc) in &cond_adj {
+        if is_on_outer_bbox_pt(v) {
+            continue;
+        }
+        let is_singular = sa_adj.contains_key(&v)
+            || inc.len() == 1
+            || (inc.len() >= 2 && inc[1..].iter().any(|&(_, _, ti)| inc[0].2[0] * ti[0] + inc[0].2[1] * ti[1] > -0.95));
+        if is_singular {
+            let mut max_inc_len = 0.0_f64;
+            for &(_, elen, _) in inc {
+                max_inc_len = max_inc_len.max(elen);
+            }
+            if let Some(sa_inc) = sa_adj.get(&v) {
+                for &(_, ei) in sa_inc {
+                    max_inc_len = max_inc_len.max(sa_edges[ei].2);
+                }
+            }
+            if max_inc_len > 0.0 {
+                singular_corner_max_sum += max_inc_len;
+                singular_corner_cnt += 1;
+            }
+        }
+    }
+    let has_singular_corner = singular_corner_cnt > 0;
+    let h_corner_edge_m = (singular_corner_cnt > 0).then(|| singular_corner_max_sum / (singular_corner_cnt as f64));
+
+    let mut inferred_d_film: Option<f64> = None;
+    let mut visited_cond: BTreeSet<u32> = BTreeSet::new();
+    for &start_v in cond_adj.keys() {
+        if !visited_cond.insert(start_v) {
+            continue;
+        }
+        let mut stack = vec![start_v];
+        let mut x_lo = f64::INFINITY;
+        let mut x_hi = f64::NEG_INFINITY;
+        let mut z_lo = f64::INFINITY;
+        let mut z_hi = f64::NEG_INFINITY;
+        while let Some(u) = stack.pop() {
+            let pu = disc.point(u as usize);
+            x_lo = x_lo.min(pu[0]);
+            x_hi = x_hi.max(pu[0]);
+            z_lo = z_lo.min(pu[1]);
+            z_hi = z_hi.max(pu[1]);
+            if let Some(nbrs) = cond_adj.get(&u) {
+                for &(w, _, _) in nbrs {
+                    if visited_cond.insert(w) {
+                        stack.push(w);
+                    }
+                }
+            }
+        }
+        let dx = (x_hi - x_lo).max(0.0);
+        let dz = (z_hi - z_lo).max(0.0);
+        let thin = dx.min(dz);
+        let wide = dx.max(dz);
+        if thin > 0.0 && thin < 0.25 * wide {
+            inferred_d_film = Some(inferred_d_film.map_or(thin, |cur| cur.min(thin)));
+        }
+    }
+
+    let mut min_gap_m: Option<f64> = None;
+    let mut visited_sa_edges = vec![false; sa_edges.len()];
+    for ei in 0..sa_edges.len() {
+        if visited_sa_edges[ei] {
+            continue;
+        }
+        visited_sa_edges[ei] = true;
+        let (v0, v1, l0) = sa_edges[ei];
+        let mut chain_len = l0;
+        let mut touches_cond = cond_adj.contains_key(&v0) || cond_adj.contains_key(&v1);
+        let mut stack = vec![v0, v1];
+        while let Some(u) = stack.pop() {
+            if cond_adj.contains_key(&u) {
+                touches_cond = true;
+            }
+            if let Some(nbrs) = sa_adj.get(&u) {
+                for &(w, ej) in nbrs {
+                    if !visited_sa_edges[ej] {
+                        visited_sa_edges[ej] = true;
+                        chain_len += sa_edges[ej].2;
+                        stack.push(w);
+                    }
+                }
+            }
+        }
+        if touches_cond && chain_len > 0.0 {
+            min_gap_m = Some(min_gap_m.map_or(chain_len, |cur| cur.min(chain_len)));
+        }
+    }
+
+    let d_film_default =
+        meta.sheet_thickness_m.values().copied().find(|&t| t > 0.0).or(inferred_d_film).unwrap_or(100.0e-9);
+    let has_qp_enrichment = ef.order >= 2 && !disc.qp_edge_list().is_empty();
+
     Ok(PreparedTls2d {
         u_elec_j,
         c_e,
@@ -591,6 +742,11 @@ fn prepare_tls_2d(
         sa_eps2_en2,
         sa_epar2,
         h_edge_mean_m,
+        h_corner_edge_m,
+        d_film_default,
+        min_gap_m,
+        has_singular_corner,
+        has_qp_enrichment,
         n_cells: nc,
     })
 }
@@ -1175,6 +1331,7 @@ pub(crate) struct PreparedTls3d {
     pub(crate) perimeter_len_m: f64,
     pub(crate) h_edge_mean_m: f64,
     pub(crate) is_p1_field: bool,
+    pub(crate) has_qp_enrichment: bool,
     pub(crate) u_tube_j: f64,
     pub(crate) i_edge: f64,
     pub(crate) ma_ext_eps2_en2: f64,
@@ -1261,8 +1418,10 @@ impl PreparedTls3d {
         let p_total = p_ma + p_ms + p_sa;
         let q_tls = if loss_tan_total > 0.0 { 1.0 / loss_tan_total } else { f64::INFINITY };
 
-        let edge_singularity_underresolved =
-            self.is_p1_field && !self.has_resolved_3d_step && self.has_perimeter && self.h_edge_mean_m > 5.0 * d_film;
+        let edge_singularity_underresolved = !self.has_qp_enrichment
+            && !self.has_resolved_3d_step
+            && self.has_perimeter
+            && self.h_edge_mean_m > 5.0 * d_film;
 
         let mut conv = json!({
             "dim": 3,
@@ -1280,8 +1439,9 @@ impl PreparedTls3d {
             conv["trench_depth_m"] = json!(htr);
         }
         if edge_singularity_underresolved {
+            let field_desc = if self.is_p1_field { "P1" } else { "Un-enriched P2" };
             conv["warning"] = json!(format!(
-                "P1 electric field on coarse sheet perimeter (h_edge_mean = {:.3e} m > 5 * d_film = {:.3e} m) under-resolves the r^(-1/2) edge singularity; use P2 quarter_point (AF-2) or tls_participation_quasi_electrostatic for calibrated absolute Q_TLS / T1_TLS",
+                "{field_desc} electric field on coarse sheet perimeter (h_edge_mean = {:.3e} m > 5 * d_film = {:.3e} m) under-resolves the r^(-1/2) edge singularity; use P2 quarter_point (AF-2) or tls_participation_quasi_electrostatic for calibrated absolute Q_TLS / T1_TLS",
                 self.h_edge_mean_m,
                 5.0 * d_film
             ));
@@ -1567,6 +1727,7 @@ fn integrate_tls_3d(
             perimeter_len_m: perim.total_perim_len,
             h_edge_mean_m: perim.h_edge_mean,
             is_p1_field,
+            has_qp_enrichment: !is_p1_field && !disc.qp_edge_list().is_empty(),
             u_tube_j: u_tube_val,
             i_edge: i_edge_val,
             ma_ext_eps2_en2,
@@ -2113,7 +2274,9 @@ mod tests {
         assert_eq!(rep_p1.convergence_check["edge_singularity_underresolved"], json!(true));
         assert!(rep_p1.convergence_check["warning"].as_str().is_some());
 
-        // 2. Check P2 quasi-electrostatic modal field superposition (`order == 2` -> `edge_singularity_underresolved == false`)
+        // 2. Check P2 quasi-electrostatic modal field superposition:
+        //    un-enriched coarse P2 (`h_edge_mean > 5 * d_film`, no quarter-point edges) also flags `true`,
+        //    whereas resolved film thickness (`5 * d_film >= h_edge_mean`) or quarter-point enriched P2 reports `false`.
         let res_p2 = SolveResult {
             physics: "dfs".into(),
             study: "electrostatic".into(),
@@ -2135,7 +2298,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(modes.len(), 3);
-        assert_eq!(modes[0].report.convergence_check["edge_singularity_underresolved"], json!(false));
+        assert_eq!(modes[0].report.convergence_check["edge_singularity_underresolved"], json!(true));
+        assert!(modes[0].report.convergence_check["warning"].as_str().unwrap().contains("Un-enriched P2"));
+
+        let rep_p2_resolved = tls_participation_with_params(&mesh, &res_p2, &json!({ "d": 5.0e-6 })).unwrap();
+        assert_eq!(rep_p2_resolved.convergence_check["edge_singularity_underresolved"], json!(false));
+
+        if let Some(tri) = found_mid_tri {
+            let mut sm_qp = sm.clone();
+            let e = [tri[0].min(tri[1]), tri[0].max(tri[1])];
+            let p0 = pt3(&sm_qp, e[0]);
+            let p1 = pt3(&sm_qp, e[1]);
+            let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2])];
+            sm_qp.set_edge_nodes(&[(e, mid)]);
+            sm_qp.set_qp_edges(&[e]);
+            let mesh_qp = Mesh::from_solver_mesh(&sm_qp).unwrap();
+            let rep_qp = tls_participation_with_params(&mesh_qp, &res_p2, &json!({ "d": 200.0e-9 })).unwrap();
+            assert_eq!(rep_qp.convergence_check["edge_singularity_underresolved"], json!(false));
+        }
 
         // Unit terminal [1.0, 0.0] matches direct tls_participation_with_params(solution = 0) bit-for-bit
         let direct_0 = tls_participation_with_params(&mesh, &res_p2, &json!({ "solution": 0, "d": 200.0e-9 })).unwrap();
@@ -2263,5 +2443,137 @@ mod tests {
         // Edges (5, 6) and (4, 6) stay in `perim.bvh`!
         assert!(!perim.has_resolved_3d_step);
         assert_eq!(perim.bvh.len(), 2, "expected only the 2 unresolved edges to remain in perimeter BVH");
+    }
+
+    #[test]
+    fn ux_s7_1_2d_cpw_edge_singularity_underresolved_coarse_vs_refined() {
+        use femcore::meshing::geomdrive::{evaluate, mesh_geom_2d, GeomMeshOpts};
+        use geom::expr::Expr;
+        use geom::model::{Model, RegionKind};
+        use geom::select::Selector;
+
+        let build_2d_cpw = |h_global: f64, h_corner: Option<f64>| -> (Mesh, SolveResult) {
+            let mut m = Model::new_2d();
+            let sub = m.rect("substrate", (-25.0e-6, -20.0e-6), (25.0e-6, 0.0));
+            let vac = m.rect("vacuum", (-25.0e-6, 0.0), (25.0e-6, 20.0e-6));
+            let trace_l = m.rect("trace_l", (-5.0e-6, 0.0), (-3.8e-6, 100.0e-9));
+            let trace_m = m.rect("trace_m", (-3.8e-6, 0.0), (3.8e-6, 100.0e-9));
+            let trace_r = m.rect("trace_r", (3.8e-6, 0.0), (5.0e-6, 100.0e-9));
+            let gnd_l_far = m.rect("gnd_l_far", (-25.0e-6, 0.0), (-12.2e-6, 100.0e-9));
+            let gnd_l_tip = m.rect("gnd_l_tip", (-12.2e-6, 0.0), (-11.0e-6, 100.0e-9));
+            let gnd_r_tip = m.rect("gnd_r_tip", (11.0e-6, 0.0), (12.2e-6, 100.0e-9));
+            let gnd_r_far = m.rect("gnd_r_far", (12.2e-6, 0.0), (25.0e-6, 100.0e-9));
+            m.overlay_full(
+                &[
+                    ("substrate", sub, RegionKind::Material, None),
+                    ("vacuum", vac, RegionKind::Material, None),
+                    ("trace_l", trace_l, RegionKind::Hole, None),
+                    ("trace_m", trace_m, RegionKind::Hole, None),
+                    ("trace_r", trace_r, RegionKind::Hole, None),
+                    ("gnd_l_far", gnd_l_far, RegionKind::Hole, None),
+                    ("gnd_l_tip", gnd_l_tip, RegionKind::Hole, None),
+                    ("gnd_r_tip", gnd_r_tip, RegionKind::Hole, None),
+                    ("gnd_r_far", gnd_r_far, RegionKind::Hole, None),
+                ],
+                &[],
+            );
+            if let Some(hc) = h_corner {
+                for bnd in [
+                    "trace_l.left",
+                    "trace_l.top",
+                    "trace_r.right",
+                    "trace_r.top",
+                    "gnd_l_tip.right",
+                    "gnd_l_tip.top",
+                    "gnd_r_tip.left",
+                    "gnd_r_tip.top",
+                ] {
+                    m.size(
+                        &format!("sz_{}", bnd.replace('.', "_")),
+                        Selector::Name(bnd.into()),
+                        Some(Expr::Num(hc)),
+                        None,
+                        None,
+                    );
+                }
+                m.size(
+                    "sz_sa_gap",
+                    Selector::Interface("substrate".into(), Some("vacuum".into())),
+                    Some(Expr::Num(hc * 3.0)),
+                    None,
+                    None,
+                );
+            }
+            let g = mesh_geom_2d(evaluate(&m.list).unwrap(), &GeomMeshOpts::new(h_global)).unwrap();
+            let sub_dom = g.domain("substrate").unwrap();
+            let vac_dom = g.domain("vacuum").unwrap();
+            let mut cond_labs = Vec::new();
+            for f in 0..g.mesh.n_facets() {
+                let fv = g.mesh.facet(f);
+                let p0 = g.mesh.point(fv[0] as usize);
+                let p1 = g.mesh.point(fv[1] as usize);
+                let xm = 0.5 * (p0[0] + p1[0]);
+                let zm = 0.5 * (p0[1] + p1[1]);
+                let lab = g.mesh.facet_labels[f];
+                if (-1e-9..=101e-9).contains(&zm)
+                    && (xm.abs() <= 5.001e-6 || xm.abs() >= 10.999e-6)
+                    && !cond_labs.contains(&lab)
+                {
+                    cond_labs.push(lab);
+                }
+            }
+            let nc = g.mesh.n_cells();
+            let meta = TlsMeta {
+                domain_eps_r: [(sub_dom, 11.45), (vac_dom, 1.0)].into_iter().collect(),
+                conductor_labels: cond_labs,
+                ..Default::default()
+            };
+            let sol = Solution {
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: 6,
+                        re: vec![1.0e5; nc * 6],
+                        im: Vec::new(),
+                        sample_order: None,
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: 6,
+                        re: vec![2.0e5; nc * 6],
+                        im: Vec::new(),
+                        sample_order: None,
+                    },
+                ],
+                ..Default::default()
+            };
+            let res = SolveResult {
+                physics: "dfs".into(),
+                study: "electrostatic".into(),
+                dim: 2,
+                order: 2,
+                solutions: vec![sol],
+                scalars: vec![meta.scalar()],
+                ..Default::default()
+            };
+            (Mesh::from_solver_mesh(&g.mesh).unwrap(), res)
+        };
+
+        // Coarse unadapted 2D CPW (`adapt_passes = 1`, `h = 3 um`, `d = 100 nm`, `gap = 6 um`) -> underresolved = true
+        let (mesh_coarse, res_coarse) = build_2d_cpw(3.0e-6, None);
+        let rep_coarse = tls_participation_with_params(&mesh_coarse, &res_coarse, &Value::Null).unwrap();
+        let jc = rep_coarse.to_json();
+        assert_eq!(jc["edge_singularity_underresolved"], json!(true), "coarse 2D CPW JSON: {jc}");
+        assert_eq!(rep_coarse.convergence_check["edge_singularity_underresolved"], json!(true));
+        assert!(jc["warning"].as_str().is_some());
+
+        // Corner-refined 2D CPW (`h_corner = 40 nm`, `h_global = 3.5 um` on wide ground plane) -> underresolved = false
+        let (mesh_fine, res_fine) = build_2d_cpw(3.5e-6, Some(40.0e-9));
+        let rep_fine = tls_participation_with_params(&mesh_fine, &res_fine, &Value::Null).unwrap();
+        let jf = rep_fine.to_json();
+        assert_eq!(jf["edge_singularity_underresolved"], json!(false), "corner-refined 2D CPW JSON: {jf}");
+        assert!(jf.get("warning").is_none());
     }
 }
