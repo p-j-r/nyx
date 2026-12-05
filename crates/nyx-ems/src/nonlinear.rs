@@ -37,8 +37,8 @@ use crate::driven::{assemble_emw_driven, DrivenAssembly};
 use crate::ibc::{EPS0, MU0};
 use crate::modes::C0;
 use crate::modes_complex::{
-    assemble_modes_complex_with_bcs_and_symmetry_and_sheets, mode_fields_complex_cells, solve_mode_pairs_complex,
-    ModeAssemblyC, ModesC,
+    assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp, mode_fields_complex_cells,
+    solve_mode_pairs_complex, ModeAssemblyC, ModesC,
 };
 use crate::problem::{Problem, Study};
 use femcore::edge::{cell_data, edge_basis, tri_g};
@@ -458,6 +458,10 @@ fn clone_problem_at_freq(problem: &Problem, freq_hz: f64) -> Result<Problem, Str
     let temp_k = problem.fallback_temperature;
     if (freq_hz - orig_freq).abs() > 1e-12 * orig_freq.max(1.0) && lambda_m <= 3e-4 {
         for (&dom, td) in &problem.thermo_optic_domains {
+            if let Some(p_td) = p.thermo_optic_domains.get_mut(&dom) {
+                p_td.wavelength_m = Some(lambda_m);
+                p_td.frequency_hz = Some(freq_hz);
+            }
             if td.spec.optical.is_some() {
                 let eps_cryst = td.spec.optical_permittivity(lambda_m, temp_k, [0.0; 3]).map_err(|e| e.to_string())?;
                 let eps_glob =
@@ -2962,20 +2966,48 @@ pub fn assemble_nonlinear_modes(mesh: &Discretisation, problem: &Problem) -> Res
         return Err("nonlinear_modes optical power must be non-negative".into());
     }
 
-    let (eps_cells, mu_cells) = cell_materials(mesh, &problem.materials)?;
-    let mode_asm = assemble_modes_complex_with_bcs_and_symmetry_and_sheets(
-        mesh,
-        spec.freq,
-        &eps_cells,
-        &mu_cells,
-        problem.order,
-        &problem.pec,
-        &problem.surface_impedance,
-        &problem.sheet_2d,
-        problem.imported_potential.as_deref(),
-        &problem.pmc,
-        problem.symmetry,
-    )?;
+    let (mut eps_cells, mu_cells) = cell_materials(mesh, &problem.materials)?;
+    let mode_asm = if problem.has_cell_material_perturbation() {
+        let eo_pe = problem.domain_eo_pe_global();
+        let tens = problem.cell_complex_permittivity(mesh)?;
+        let axes = [0usize, 2, 1];
+        for ci in 0..mesh.n_cells() {
+            let dom = mesh.cell_labels[ci];
+            if problem.thermo_optic_domains.contains_key(&dom) || eo_pe.contains_key(&dom) {
+                let mut eps_w = [[c(0.0, 0.0); 3]; 3];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        eps_w[i][j] = c(tens[ci].0[i][j], -tens[ci].1[i][j]);
+                    }
+                }
+                let mut eps_loc = [[c(0.0, 0.0); 3]; 3];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        eps_loc[i][j] = eps_w[axes[i]][axes[j]];
+                    }
+                }
+                eps_cells[ci] = femcore::optical::EpsC::from_matrix(&eps_loc);
+            }
+        }
+        let pml_table = crate::mixed_ops::EmPmlTable::from_simplex(mesh, &problem.materials, spec.freq, true, false);
+        crate::modes_complex::assemble_modes_complex_quad_pml(mesh, problem, spec.freq, &pml_table)?
+    } else {
+        assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp(
+            mesh,
+            spec.freq,
+            &eps_cells,
+            &mu_cells,
+            problem.order,
+            &problem.pec,
+            &problem.surface_impedance,
+            &problem.sheet_2d,
+            problem.imported_potential.as_deref(),
+            problem.sheet2d_temperature(),
+            problem.cell_temperatures.as_deref(),
+            &problem.pmc,
+            problem.symmetry,
+        )?
+    };
 
     let pml_cells: Vec<bool> = (0..mesh.n_cells())
         .map(|ci| problem.materials.pml.get(&mesh.cell_labels[ci]).is_some_and(femcore::props::Pml::is_active))

@@ -1,6 +1,6 @@
 {
   "command_count": 127,
-  "catalog_hash": "b3:606b8f98d4886ce5f6493d0d42f20fa6",
+  "catalog_hash": "b3:1911d6af5a3f386a9056b8f8885f2c1f",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -5912,8 +5912,8 @@
       "category": "Physics & Materials",
       "access": "edit",
       "summary": "Configure two-way Anderson coupled loop",
-      "description": "Configures or disables an explicit opt-in two-way Anderson-accelerated self-consistent coupled loop (`femcore::linalg::snes::anderson`, default history depth `m = 5`) for photothermal (`ems` <-> `dfs` `heat_stationary`) or electrothermal (`dfs` `conduction` `auxiliary` <-> `dfs` `heat_stationary`) convergence (`||T^{k+1} - T^k||_inf / max(1, ||T^k||_inf) <= rtol`). Pass `enabled: false` to clear.",
-      "signature": "set_coupled_loop([anderson_m: integer], [auxiliary: object or null], [enabled: true or false], [max_iters: integer], [rtol: number], [source_scale: number])",
+      "description": "Configures or disables an explicit opt-in two-way Anderson-accelerated self-consistent coupled loop (`femcore::linalg::snes::anderson`, default history depth `m = 5`) for photothermal (`ems` <-> `dfs` `heat_stationary`), electrothermal (`dfs` `conduction` `auxiliary` <-> `dfs` `heat_stationary`), or Brillouin-thermal (`ems` + `sms` <-> `dfs` `heat_stationary`) convergence (`||T^{k+1} - T^k||_inf / max(1, ||T^k||_inf) <= rtol`). Pass `enabled: false` to clear.",
+      "signature": "set_coupled_loop([anderson_m: integer], [auxiliary: object or null], [brillouin: object or null], [enabled: true or false], [max_iters: integer], [picard_damping: number or null], [rtol: number], [source_scale: number])",
       "arguments": [
         {
           "name": "anderson_m",
@@ -5930,6 +5930,13 @@
           "description": "optional auxiliary source ProblemSpec (e.g. dfs conduction problem for intra-physics electrothermal V <-> T coupling); null clears auxiliary"
         },
         {
+          "name": "brillouin",
+          "type": "object or null",
+          "required": false,
+          "default": null,
+          "description": "optional Brillouin phonon-heating coupling object ({ pump_power_w, stokes_power_w, optical_mode, stokes_mode, mechanical_mode, scattering, length_m, q_mech_override, f_visc_override, anti_stokes, track_mode }) for ems + sms <-> dfs self-consistent heating; null clears"
+        },
+        {
           "name": "enabled",
           "type": "true or false",
           "required": false,
@@ -5942,6 +5949,13 @@
           "required": false,
           "default": null,
           "description": "maximum outer Anderson iterations (>= 1), default 25"
+        },
+        {
+          "name": "picard_damping",
+          "type": "number or null",
+          "required": false,
+          "default": null,
+          "description": "optional relaxation damping factor beta in (0, 1] used for automatic damped-Picard fallback when Anderson stalls; null clears"
         },
         {
           "name": "rtol",

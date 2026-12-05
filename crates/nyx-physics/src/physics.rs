@@ -123,6 +123,10 @@ pub struct Ctx<'a> {
     /// imported fields by role that were solved on another mesh (per-physics meshing, ADR 135), with that mesh; empty when every physics of
     /// the chain shares one mesh. `inputs` still holds the same roles sampled on this solve's mesh
     pub transferred_inputs: BTreeMap<String, TransferredField>,
+    /// all imported fields per role with exporter scale factors (used by multi-source `CombineOp::Sum` importers such as `heat_source`)
+    pub input_lists: BTreeMap<String, Vec<(Vec<f64>, f64)>>,
+    /// all cross-mesh imported fields per role with exporter scale factors (multi-source `CombineOp::Sum`, ADR 135)
+    pub transferred_input_lists: BTreeMap<String, Vec<(TransferredField, f64)>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -136,6 +140,8 @@ impl<'a> Ctx<'a> {
             temperature: None,
             inputs: BTreeMap::new(),
             transferred_inputs: BTreeMap::new(),
+            input_lists: BTreeMap::new(),
+            transferred_input_lists: BTreeMap::new(),
         }
     }
 

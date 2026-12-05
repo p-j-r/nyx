@@ -6,6 +6,7 @@
 //! The checks use plain messages: symmetry, positive definiteness (stability), consistency with the declared class, derived entries.
 
 use super::reader::{MaterialError, Section, Tree};
+use super::state_t::{TempClampInfo, TempCurve};
 use super::units::Dim;
 use super::M6;
 use serde::{Deserialize, Serialize};
@@ -336,12 +337,29 @@ pub struct Elastic {
     /// where the stiffness comes from
     #[serde(default)]
     pub source: Vec<super::source::Source>,
+    /// Dimensionless structural loss factor $\eta_s \ge 0$ (`C* = C (1 + i \eta_s)` under `e^{+i\omega t}`, format 2 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_factor: Option<f64>,
+    /// Optional cryogenic mechanical quality factor floor $Q_m > 0$ contributing `1 / Q_m` to structural loss (format 2 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cryo_qm_floor: Option<f64>,
+    /// Dimensionless temperature-dependent stiffness scaling multiplier $c(T) > 0$ (`c_T`, format 2 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_t: Option<TempCurve>,
 }
 
 impl Elastic {
     pub fn from_matrix(c: M6) -> Result<Elastic, String> {
         check_matrix(&c, None)?;
-        Ok(Elastic { c, class: None, exact_constants: false, source: Vec::new() })
+        Ok(Elastic {
+            c,
+            class: None,
+            exact_constants: false,
+            source: Vec::new(),
+            loss_factor: None,
+            cryo_qm_floor: None,
+            c_t: None,
+        })
     }
 
     /// Class and independent constants in Pa, for example `(Class::Cubic, [("c11", 165.7e9), ...])`.
@@ -354,7 +372,15 @@ impl Elastic {
         }
         let c = class.expand(&|n| get(n).unwrap_or(0.0));
         check_matrix(&c, Some(class))?;
-        Ok(Elastic { c, class: Some(class), exact_constants: true, source: Vec::new() })
+        Ok(Elastic {
+            c,
+            class: Some(class),
+            exact_constants: true,
+            source: Vec::new(),
+            loss_factor: None,
+            cryo_qm_floor: None,
+            c_t: None,
+        })
     }
 
     /// Isotropic from Young's modulus and Poisson's ratio.
@@ -372,6 +398,31 @@ impl Elastic {
 
     pub fn compliance(&self) -> M6 {
         invert6(&self.c).unwrap_or([[f64::NAN; 6]; 6])
+    }
+
+    /// Evaluates the dimensionless temperature stiffness multiplier `c(T)` at `temp_k` (K),
+    /// returning `(1.0, None)` when `c_T` or `temp_k` is absent.
+    pub fn stiffness_scale_checked(&self, temp_k: Option<f64>) -> (f64, Option<TempClampInfo>) {
+        match (temp_k, &self.c_t) {
+            (Some(t), Some(curve)) => {
+                let checked = curve.eval_checked(t);
+                let s = if checked.value.is_finite() && checked.value > 0.0 { checked.value } else { 1.0 };
+                (s, checked.clamp)
+            }
+            _ => (1.0, None),
+        }
+    }
+
+    /// Evaluates `c(T)` without clamping metadata.
+    pub fn stiffness_scale_at(&self, temp_k: Option<f64>) -> f64 {
+        self.stiffness_scale_checked(temp_k).0
+    }
+
+    /// Combined structural loss factor $\eta_{s,\text{eff}} = \eta_s + 1/Q_{m,\text{floor}}$ (`>= 0`).
+    pub fn effective_loss_factor(&self) -> f64 {
+        let eta_s = self.loss_factor.unwrap_or(0.0).max(0.0);
+        let cryo = self.cryo_qm_floor.filter(|&q| q.is_finite() && q > 0.0).map_or(0.0, |q| 1.0 / q);
+        eta_s + cryo
     }
 
     /// The highest-symmetry class whose constants reproduce the matrix (to 1e-6 of its largest entry).
@@ -542,7 +593,15 @@ impl Elastic {
                 invert6(&sm).ok_or_else(|| s.err("", "the compliance matrix is singular, so no stiffness exists"))?
             };
             check_matrix(&cm, Some(class)).map_err(|m| s.err("", m))?;
-            Elastic { c: cm, class: Some(class), exact_constants: letter == 'c', source: Vec::new() }
+            Elastic {
+                c: cm,
+                class: Some(class),
+                exact_constants: letter == 'c',
+                source: Vec::new(),
+                loss_factor: None,
+                cryo_qm_floor: None,
+                c_t: None,
+            }
         } else {
             let (key, dim, u) = if s.has("matrix") { ("matrix", Dim::Pressure, unit.as_deref()) } else { ("compliance", Dim::Compliance, cunit.as_deref()) };
             let tree = s.quantities(key, dim, u)?.unwrap();
@@ -553,12 +612,39 @@ impl Elastic {
                 invert6(&m).ok_or_else(|| s.err(key, "the compliance matrix is singular, so no stiffness exists"))?
             };
             check_matrix(&c, class).map_err(|m| s.err(key, m))?;
-            Elastic { c, class, exact_constants: false, source: Vec::new() }
+            Elastic {
+                c,
+                class,
+                exact_constants: false,
+                source: Vec::new(),
+                loss_factor: None,
+                cryo_qm_floor: None,
+                c_t: None,
+            }
         };
         if let Some(c) = class {
             el.class = Some(c);
         }
         el.source = super::source::read_sources(s, "source")?;
+        if let Some(eta_s) = s.quantity("loss_factor", Dim::Dimensionless, None)? {
+            if !eta_s.is_finite() || eta_s < 0.0 {
+                return Err(s.err("loss_factor", format!("structural loss_factor must be finite and >= 0 (found {eta_s})")));
+            }
+            el.loss_factor = Some(eta_s);
+        }
+        if let Some(q) = s.quantity("cryo_qm_floor", Dim::Dimensionless, None)? {
+            if !q.is_finite() || q <= 0.0 {
+                return Err(s.err("cryo_qm_floor", format!("cryo_qm_floor must be finite and > 0 (found {q})")));
+            }
+            el.cryo_qm_floor = Some(q);
+        }
+        if let Some(ct) = TempCurve::read(s, "c_T", Dim::Dimensionless, None)? {
+            let sref = ct.at_ref();
+            if !sref.is_finite() || sref <= 0.0 {
+                return Err(s.err("c_T", format!("c_T reference scaling factor must be finite and > 0 (found {sref})")));
+            }
+            el.c_t = Some(ct);
+        }
         Ok(el)
     }
 
@@ -591,6 +677,15 @@ impl Elastic {
                 let rows: Vec<toml::Value> = (0..6).map(|i| toml::Value::Array((i..6).map(|j| f(self.c[i][j])).collect())).collect();
                 t.insert("matrix".into(), toml::Value::Array(rows));
             }
+        }
+        if let Some(eta_s) = self.loss_factor {
+            t.insert("loss_factor".into(), toml::Value::Float(eta_s));
+        }
+        if let Some(q) = self.cryo_qm_floor {
+            t.insert("cryo_qm_floor".into(), toml::Value::Float(q));
+        }
+        if let Some(ref ct) = self.c_t {
+            t.insert("c_T".into(), ct.to_toml(None));
         }
         t
     }

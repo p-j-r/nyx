@@ -37,6 +37,8 @@ pub struct PiezoCellMat {
     pub eps_im: M3,
     /// Kelvin-Voigt structural viscosity `eta` (Pa*s), solver Voigt (3D) or `plane_stiffness` (2D).
     pub eta: M6,
+    /// Dimensionless structural + cryogenic floor loss factor $\eta_{s,\text{eff}} = \eta_s + 1/Q_m \ge 0$.
+    pub eta_s_eff: f64,
     /// Mass density `rho` (`kg/m^3`), zero on mechanically inactive domains.
     pub rho: f64,
     /// True if domain participates in mechanical stiffness/mass/coupling (`!inactive`).
@@ -429,7 +431,8 @@ pub fn resolve_domain_mats_with_u_domains(
             (er, ei)
         };
 
-        out.insert(dom, PiezoCellMat { c6, e, eps_re, eps_im, eta, rho, mech_active, elec_active });
+        let eta_s_eff = if mech_active { an.map_or(0.0, material::Anisotropy::effective_loss_factor) } else { 0.0 };
+        out.insert(dom, PiezoCellMat { c6, e, eps_re, eps_im, eta, eta_s_eff, rho, mech_active, elec_active });
     }
     Ok(out)
 }
@@ -457,8 +460,37 @@ pub fn resolve_piezo_mats_simplex(
                 .into(),
         );
     }
-    let cells = mesh.cell_labels.iter().map(|l| by_dom[l]).collect();
+    let mut cells: Vec<PiezoCellMat> = mesh.cell_labels.iter().map(|l| by_dom[l]).collect();
+    apply_piezo_temp_curves(spec, &mesh.cell_labels, mesh.dim, &mut cells)?;
     Ok((by_dom, cells))
+}
+
+fn apply_piezo_temp_curves(
+    spec: &Problem,
+    cell_labels: &[i32],
+    dim: usize,
+    cells: &mut [PiezoCellMat],
+) -> Result<(), String> {
+    if spec.temperature_cells.is_none() || !spec.has_temp_curves() {
+        return Ok(());
+    }
+    if !spec.stiffness_curves.is_empty() || spec.materials.aniso.values().any(|a| a.stiffness_t.is_some()) {
+        let c6_cells = crate::solid::problem_cell_stiffness(spec, cell_labels)?;
+        for (cell, c_raw) in cells.iter_mut().zip(&c6_cells) {
+            if cell.mech_active {
+                cell.c6 = plane_stiffness(c_raw, dim);
+            }
+        }
+    }
+    if !spec.viscosity_curves.is_empty() || spec.materials.aniso.values().any(|a| a.viscosity_t.is_some()) {
+        let eta_cells = crate::solid::problem_cell_viscosity(spec, cell_labels)?;
+        for (cell, eta_raw) in cells.iter_mut().zip(&eta_cells) {
+            if cell.mech_active {
+                cell.eta = plane_stiffness(eta_raw, dim);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolves per-cell [`PiezoCellMat`] entries for a [`MixedDiscretisation`] and validates domain data.
@@ -486,7 +518,8 @@ pub fn resolve_piezo_mats_mixed(
                 .into(),
         );
     }
-    let cells = mixed.cell_labels.iter().map(|l| by_dom[l]).collect();
+    let mut cells: Vec<PiezoCellMat> = mixed.cell_labels.iter().map(|l| by_dom[l]).collect();
+    apply_piezo_temp_curves(spec, &mixed.cell_labels, mixed.dim, &mut cells)?;
     Ok((by_dom, cells))
 }
 

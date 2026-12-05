@@ -2015,6 +2015,7 @@
       "role": "optical_field"
     },
     {
+      "combine": "sum",
       "field": "ems.Q_opt",
       "role": "heat_source"
     }

@@ -677,7 +677,7 @@
   },
   {
     "access": "edit",
-    "description": "Configures or disables an explicit opt-in two-way Anderson-accelerated self-consistent coupled loop (`femcore::linalg::snes::anderson`, default history depth `m = 5`) for photothermal (`ems` <-> `dfs` `heat_stationary`) or electrothermal (`dfs` `conduction` `auxiliary` <-> `dfs` `heat_stationary`) convergence (`||T^{k+1} - T^k||_inf / max(1, ||T^k||_inf) <= rtol`). Pass `enabled: false` to clear.",
+    "description": "Configures or disables an explicit opt-in two-way Anderson-accelerated self-consistent coupled loop (`femcore::linalg::snes::anderson`, default history depth `m = 5`) for photothermal (`ems` <-> `dfs` `heat_stationary`), electrothermal (`dfs` `conduction` `auxiliary` <-> `dfs` `heat_stationary`), or Brillouin-thermal (`ems` + `sms` <-> `dfs` `heat_stationary`) convergence (`||T^{k+1} - T^k||_inf / max(1, ||T^k||_inf) <= rtol`). Pass `enabled: false` to clear.",
     "name": "set_coupled_loop",
     "schema": {
       "additionalProperties": false,
@@ -693,6 +693,13 @@
             "null"
           ]
         },
+        "brillouin": {
+          "description": "optional Brillouin phonon-heating coupling object ({ pump_power_w, stokes_power_w, optical_mode, stokes_mode, mechanical_mode, scattering, length_m, q_mech_override, f_visc_override, anti_stokes, track_mode }) for ems + sms <-> dfs self-consistent heating; null clears",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "enabled": {
           "description": "when false, clears coupled_loop so solve_run enforces acyclic one-way chains; default true",
           "type": "boolean"
@@ -700,6 +707,13 @@
         "max_iters": {
           "description": "maximum outer Anderson iterations (>= 1), default 25",
           "type": "integer"
+        },
+        "picard_damping": {
+          "description": "optional relaxation damping factor beta in (0, 1] used for automatic damped-Picard fallback when Anderson stalls; null clears",
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "rtol": {
           "description": "relative L_inf temperature convergence tolerance (> 0), default 1e-6",
