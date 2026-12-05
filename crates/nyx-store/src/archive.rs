@@ -421,6 +421,10 @@ pub fn export<W: Write + Seek>(w: &WorkflowDir, opt: &ExportOptions, out: W) -> 
         .compression_level(Some(6))
         .last_modified_time(zip::DateTime::default())
         .unix_permissions(0o644);
+    let stored_opt = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .last_modified_time(zip::DateTime::default())
+        .unix_permissions(0o644);
     for (name, src) in sources {
         match src {
             ExportSource::Bytes(data) => {
@@ -432,7 +436,13 @@ pub fn export<W: Write + Seek>(w: &WorkflowDir, opt: &ExportOptions, out: W) -> 
                 let (exp_size, exp_hash) = expected
                     .get(&name)
                     .ok_or_else(|| format!("missing manifest entry for {name}"))?;
-                let o = base_opt.large_file(*exp_size >= u32::MAX as u64);
+                let lower = name.to_ascii_lowercase();
+                let file_opt = if lower.ends_with(".h5") || lower.ends_with(".hdf5") {
+                    stored_opt
+                } else {
+                    base_opt
+                };
+                let o = file_opt.large_file(*exp_size >= u32::MAX as u64);
                 z.start_file(name, o).map_err(|e| e.to_string())?;
                 let mut f = std::fs::File::open(&path).map_err(|e| io_err(&path, e))?;
                 let mut hasher = blake3::Hasher::new();

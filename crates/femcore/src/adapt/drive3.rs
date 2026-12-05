@@ -7,7 +7,7 @@ use super::geom3::{FacetGeometry, Geometry3};
 use super::metric::Sym;
 use super::ops3::{
     all_edges_of, collapse_pass, edge_removal_pass, elen, flip_pass, smooth_pass, split_pass,
-    surface_flip_pass, tet_q, unresolved_frozen, AdaptOptions3,
+    surface_flip_pass_with_geom, tet_q, unresolved_frozen, AdaptOptions3,
 };
 use super::topo3::{TaggedTopo3, TopoOptions3, Work3};
 use crate::adapt::work::SimplexMesh;
@@ -128,7 +128,9 @@ fn adapt3_run_loop<G: Geometry3>(
             if opt.edge_removal {
                 n += report.phases.time("edge removal", || edge_removal_pass(w));
                 verify(w, "edge removal", iter)?;
-                n += report.phases.time("surface flip", || surface_flip_pass(w));
+                n += report.phases.time("surface flip", || {
+                    surface_flip_pass_with_geom(w, Some(geom))
+                });
                 verify(w, "surface flip", iter)?;
             }
             nf += n;

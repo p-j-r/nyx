@@ -414,27 +414,44 @@ impl Engine {
         let mut xmax: Vec<f64> = Vec::new();
         let mut base_velocities: BTreeMap<String, ShapeVelocityField> = BTreeMap::new();
         let mut topology_filters: BTreeMap<usize, Arc<HelmholtzFilter>> = BTreeMap::new();
+        #[cfg_attr(not(feature = "ems"), allow(unused_mut))]
         let mut base_eme_lengths: Vec<f64> = Vec::new();
+        #[cfg(feature = "ems")]
         let mut cached_eme_data: Option<nyx_ems::EmeData> = None;
+        #[cfg(feature = "ems")]
         let pure_eme_lengths =
             !params.is_empty() && params.iter().all(|p| matches!(p, DesignParam::EmeSegmentLength { .. }));
         if params.iter().any(|p| matches!(p, DesignParam::EmeSegmentLength { .. })) {
-            if target != "ems" {
-                return Err(Error::invalid(format!(
-                    "eme_segment_length applies only to physics 'ems' (study 'eme'), not '{target}'"
-                )));
-            }
-            let _chain = crate::solve::install_chain_models(chain_models.clone());
-            let mut ctx0 =
-                crate::solve::build_solve_ctx(&registry, &base_model, p_phys, &base_spec, &library, &progress, &done)?;
-            base_eme_lengths = nyx_ems::eme_nominal_segment_lengths(base_model.mesh(), &base_spec, &ctx0)?;
-            if pure_eme_lengths {
-                // Solve the 2D cross-section eigenmodes & interface overlaps ONCE: subsequent optimizer steps evaluate
-                // Redheffer star products & analytical dP/dL tangents directly from `EmeData` in microseconds!
-                let solved0 = p_phys.solve(base_model.mesh(), &base_spec, &mut ctx0)?;
-                if let Some(edata) = nyx_ems::EmeData::of(&solved0) {
-                    base_eme_lengths = edata.segment_lengths();
-                    cached_eme_data = Some(edata);
+            #[cfg(not(feature = "ems"))]
+            return Err(Error::Unsupported(
+                "eme_segment_length requires nyx-engine built with the `ems` physics feature".into(),
+            ));
+            #[cfg(feature = "ems")]
+            {
+                if target != "ems" {
+                    return Err(Error::invalid(format!(
+                        "eme_segment_length applies only to physics 'ems' (study 'eme'), not '{target}'"
+                    )));
+                }
+                let _chain = crate::solve::install_chain_models(chain_models.clone());
+                let mut ctx0 = crate::solve::build_solve_ctx(
+                    &registry,
+                    &base_model,
+                    p_phys,
+                    &base_spec,
+                    &library,
+                    &progress,
+                    &done,
+                )?;
+                base_eme_lengths = nyx_ems::eme_nominal_segment_lengths(base_model.mesh(), &base_spec, &ctx0)?;
+                if pure_eme_lengths {
+                    // Solve the 2D cross-section eigenmodes & interface overlaps ONCE: subsequent optimizer steps evaluate
+                    // Redheffer star products & analytical dP/dL tangents directly from `EmeData` in microseconds!
+                    let solved0 = p_phys.solve(base_model.mesh(), &base_spec, &mut ctx0)?;
+                    if let Some(edata) = nyx_ems::EmeData::of(&solved0) {
+                        base_eme_lengths = edata.segment_lengths();
+                        cached_eme_data = Some(edata);
+                    }
                 }
             }
         }
@@ -657,6 +674,7 @@ impl Engine {
                 }
             }
 
+            #[cfg(feature = "ems")]
             if let Some(ref edata) = cached_eme_data {
                 let mut cand_lengths = base_eme_lengths.clone();
                 for &(seg, val) in &eme_overrides {
@@ -675,9 +693,9 @@ impl Engine {
                 return Ok(rep);
             }
 
-            // Build candidate mesh + shape velocities (`remesh: false` smoothly morphs `base_model.mesh()`).
-            type CandGeom = (nyx_physics::Mesh, Option<Arc<MeshedModel>>, BTreeMap<String, ShapeVelocityField>);
-            let (cand_mesh_holder, cand_model_opt, shape_vels): CandGeom = if remesh {
+            // Build candidate mesh + shape velocities (`remesh: false` borrows `base_model.mesh()` when no shape parameter moved).
+            type CandGeom = (Option<nyx_physics::Mesh>, Option<Arc<MeshedModel>>, BTreeMap<String, ShapeVelocityField>);
+            let (cand_mesh_owned, cand_model_opt, shape_vels): CandGeom = if remesh {
                 let mut geom_cand = base_geometry.clone();
                 for slot in &slots {
                     if let ParamSlot::ParamVar { name, offset, .. } = slot {
@@ -697,27 +715,37 @@ impl Engine {
                     }
                 }
                 let mesh_clone = (**m.mesh()).clone();
-                (mesh_clone, Some(Arc::new(m)), vels)
+                (Some(mesh_clone), Some(Arc::new(m)), vels)
             } else {
-                let mut cur_mesh = (**base_model.mesh()).clone();
-                for slot in &slots {
-                    if let ParamSlot::ParamVar { name, offset, base_val, .. } = slot {
-                        let delta = x_cand[*offset] - *base_val;
-                        if delta.abs() > 0.0 {
-                            if let Some(vel) = base_velocities.get(name) {
-                                cur_mesh = displace_mesh(&cur_mesh, delta, vel).map_err(Error::invalid)?;
+                let any_shape_moved = slots.iter().any(|slot| match slot {
+                    ParamSlot::ParamVar { offset, base_val, .. } => (x_cand[*offset] - *base_val).abs() > 0.0,
+                    _ => false,
+                });
+                if !any_shape_moved || base_velocities.is_empty() {
+                    (None, None, base_velocities.clone())
+                } else {
+                    let mut cur_mesh = (**base_model.mesh()).clone();
+                    for slot in &slots {
+                        if let ParamSlot::ParamVar { name, offset, base_val, .. } = slot {
+                            let delta = x_cand[*offset] - *base_val;
+                            if delta.abs() > 0.0 {
+                                if let Some(vel) = base_velocities.get(name) {
+                                    cur_mesh = displace_mesh(&cur_mesh, delta, vel).map_err(Error::invalid)?;
+                                }
                             }
                         }
                     }
+                    // Guard against element inversion during aggressive line-search trial steps.
+                    let simp = cur_mesh.discretise().map_err(Error::Invalid)?;
+                    let g = simplex_geometry(&simp);
+                    if g.vol.iter().any(|&v| !v.is_finite() || v <= 1e-30) {
+                        return Err(Error::invalid("trial step inverted or collapsed a mesh element"));
+                    }
+                    (Some(cur_mesh), None, base_velocities.clone())
                 }
-                // Guard against element inversion during aggressive line-search trial steps.
-                let simp = cur_mesh.discretise().map_err(Error::Invalid)?;
-                let g = simplex_geometry(&simp);
-                if g.vol.iter().any(|&v| !v.is_finite() || v <= 1e-30) {
-                    return Err(Error::invalid("trial step inverted or collapsed a mesh element"));
-                }
-                (cur_mesh, None, base_velocities.clone())
             };
+            let cand_mesh_ref: &nyx_physics::Mesh =
+                cand_mesh_owned.as_ref().unwrap_or_else(|| base_model.mesh().as_ref());
 
             let resolver_model: &MeshedModel = match &cand_model_opt {
                 Some(m) => m.as_ref(),
@@ -734,16 +762,19 @@ impl Engine {
                     &progress,
                     &done,
                 )?;
+                #[cfg(feature = "ems")]
                 if !eme_overrides.is_empty() {
                     nyx_ems::eme_set_spec_segment_lengths(&mut spec_cand, &ctx, &base_eme_lengths, &eme_overrides)?;
                 }
+                #[cfg(not(feature = "ems"))]
+                let _ = (&base_eme_lengths, &eme_overrides);
 
                 let mut req = SensitivityRequest::new(objective.clone(), params_cand);
                 req.shape_velocities = shape_vels;
                 req.topology_filters = topology_filters.clone();
                 req.reference_modes = tracked_modes.clone();
 
-                p_phys.sensitivity(&cand_mesh_holder, &spec_cand, &mut ctx, &req)?
+                p_phys.sensitivity(cand_mesh_ref, &spec_cand, &mut ctx, &req)?
             };
             rep.check_finite()?;
             if rep.flat_gradient.len() != n_vars {
@@ -1020,6 +1051,7 @@ impl Engine {
                 }
             }
         }
+        #[cfg(feature = "ems")]
         if !final_eme_overrides.is_empty() {
             let _chain = crate::solve::install_chain_models(chain_models.clone());
             let ctx_tmp = crate::solve::build_solve_ctx(
@@ -1038,6 +1070,8 @@ impl Engine {
                 &final_eme_overrides,
             )?;
         }
+        #[cfg(not(feature = "ems"))]
+        let _ = &final_eme_overrides;
         if apply_project && has_spec_slots {
             if let Some(sp) = self.project.spec_mut(&target) {
                 *sp = updated_spec.clone();

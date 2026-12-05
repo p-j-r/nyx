@@ -199,6 +199,8 @@ pub struct App {
     last_ppp: Option<f32>,
     last_dark: Option<bool>,
     repaint_burst: u8,
+    /// Cached `shell::is_wsl()` flag so swapchain/pointer repaint workarounds stay gated to WSLg.
+    pub(crate) is_wslg: bool,
     /// Pending inspector tab jump requested from the viewport right-click context menu.
     pub(crate) vp_jump_tab: Option<Tab>,
 }
@@ -309,6 +311,7 @@ impl App {
             last_ppp: None,
             last_dark: None,
             repaint_burst: 0,
+            is_wslg: crate::shell::is_wsl(),
             vp_jump_tab: None,
         };
         app.engine.set_owner("gui"); // a person's requests run before an agent's (ADR 87)
@@ -2974,15 +2977,8 @@ impl App {
         }
     }
 
-    /// Requests a repaint immediately on pointer button events and triggers a multi-frame repaint burst after surface state transitions.
+    /// Requests a repaint immediately on pointer button events and triggers a multi-frame repaint burst after surface state transitions (WSLg only).
     pub(crate) fn track_surface_and_pointer(&mut self, ctx: &egui::Context, advance_burst: bool) {
-        if ctx.input(|i| {
-            i.events
-                .iter()
-                .any(|e| matches!(e, egui::Event::PointerButton { .. }))
-        }) {
-            ctx.request_repaint();
-        }
         if let Some(mon_sz) = ctx.input(|i| i.viewport().monitor_size) {
             let native = ctx.native_pixels_per_point().unwrap_or(1.0);
             let next_phys = (
@@ -2994,6 +2990,16 @@ impl App {
                 self.shell.display_phys = Some(next_phys);
                 self.sync_look(ctx);
             }
+        }
+        if !self.is_wslg {
+            return;
+        }
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::PointerButton { .. }))
+        }) {
+            ctx.request_repaint();
         }
         let (inner_rect, maximized) = ctx.input(|i| {
             let vp = i.viewport();

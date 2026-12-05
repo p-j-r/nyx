@@ -46,20 +46,20 @@ pub(crate) fn write_snapshot_confined(
         let refs: Vec<(String, &nyx_physics::SolveResult)> =
             snapshot.results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
         let p = confined.as_path();
+        if path_roots.is_empty() {
+            if let Ok(meta) = std::fs::symlink_metadata(p) {
+                if crate::path_guard::is_reparse_or_symlink(&meta) {
+                    return Err(Error::invalid(format!(
+                        "{path_str}: refusing to write results through a symbolic link"
+                    )));
+                }
+            }
+        }
         let mesh = snapshot.model.solver_mesh();
         let mode = if parallel { crate::h5io::H5Mode::Parallel } else { crate::h5io::H5Mode::Serial };
-        let atomic = atomic && !parallel;
-        let mut temp_guard = if atomic {
-            let (tmp, file) =
-                crate::path_guard::create_exclusive_temp(p).map_err(|e| Error::invalid(format!("{path_str}: {e}")))?;
-            drop(file);
-            Some(crate::path_guard::TempFileGuard::new(tmp))
-        } else {
-            None
-        };
-        let target = temp_guard.as_ref().map(|g| g.path()).unwrap_or(p);
+        let _ = atomic;
         let root = crate::h5io::write_results_mode_with_full_provenance(
-            target,
+            p,
             mode,
             &snapshot.project,
             &mesh,
@@ -68,11 +68,6 @@ pub(crate) fn write_snapshot_confined(
             Some(&snapshot.materials),
         )
         .map_err(Error::invalid)?;
-        if let Some(ref mut guard) = temp_guard {
-            crate::path_guard::rename_replace(guard.path(), p)
-                .map_err(|e| Error::invalid(format!("{path_str}: {e}")))?;
-            guard.disarm();
-        }
         let physics = snapshot.results.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>();
         if !root {
             // another process of an MPI run writes the XDMF file and reports

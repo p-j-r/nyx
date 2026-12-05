@@ -20,6 +20,7 @@ use crate::linalg::csr::{Coo, RCsr as Csr};
 use crate::linalg::driver::DirectSolver;
 use crate::mesh::SimplexMesh;
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 // ------------------------------------------------------------------ quadrature
 
@@ -298,10 +299,7 @@ fn gauss_legendre_01(n: usize) -> Vec<(f64, f64)> {
     out
 }
 
-/// A quadrature rule on the reference tetrahedron that is exact to at least `degree`, built by collapsing the unit cube (Duffy
-/// transform) with Gauss-Legendre points: `n = (degree + 3) / 2` points per direction, `n^3` points in all, weights summing to 1 like
-/// those of `quad_rule`. Used on curved cells, where the integrand is a rational function and a high degree is wanted.
-pub fn quad_rule_collapsed(degree: usize) -> Quad {
+fn compute_quad_rule_collapsed(degree: usize) -> Quad {
     let n = (degree + 3).div_ceil(2).max(2);
     let g = gauss_legendre_01(n);
     let (mut lam, mut w) = (vec![], vec![]);
@@ -316,6 +314,21 @@ pub fn quad_rule_collapsed(degree: usize) -> Quad {
         }
     }
     Quad { lam, w }
+}
+
+pub(crate) fn quad_rule_collapsed_8() -> &'static Quad {
+    static Q8: OnceLock<Quad> = OnceLock::new();
+    Q8.get_or_init(|| compute_quad_rule_collapsed(8))
+}
+
+/// A quadrature rule on the reference tetrahedron that is exact to at least `degree`, built by collapsing the unit cube (Duffy
+/// transform) with Gauss-Legendre points: `n = (degree + 3) / 2` points per direction, `n^3` points in all, weights summing to 1 like
+/// those of `quad_rule`. Used on curved cells, where the integrand is a rational function and a high degree is wanted.
+pub fn quad_rule_collapsed(degree: usize) -> Quad {
+    if degree == 8 {
+        return quad_rule_collapsed_8().clone();
+    }
+    compute_quad_rule_collapsed(degree)
 }
 
 /// The local vertex pairs of a tetrahedron in the order of its edge numbering (and of the geometry nodes 4 to 9 of [`CurvedTet`]).

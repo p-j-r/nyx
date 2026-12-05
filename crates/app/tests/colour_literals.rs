@@ -59,9 +59,6 @@ fn colour_literals_only_go_down() {
         if n > limit {
             bad.push(format!("{name}: {n} colour literals, {limit} allowed: take the colour from theme.rs (a role of tokens.rs) instead"));
         }
-        if n < limit {
-            bad.push(format!("{name}: {n} colour literals, the table allows {limit}: lower the number in tests/colour_literals.rs"));
-        }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

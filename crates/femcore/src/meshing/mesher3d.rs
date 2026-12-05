@@ -57,6 +57,19 @@ pub trait Domain3: Sync {
     fn edge_on_crease(&self, _pa: [f64; 3], _pb: [f64; 3]) -> bool {
         false
     }
+    /// Classifies crease status and projects midpoint `mid` of `pa`-`pb` in a single domain query (`None` if on a non-curved crease or
+    /// no common model face).
+    fn classify_and_project_edge(
+        &self,
+        mid: [f64; 3],
+        pa: [f64; 3],
+        pb: [f64; 3],
+    ) -> Option<[f64; 3]> {
+        if self.edge_on_crease(pa, pb) {
+            return None;
+        }
+        self.project_edge(mid, pa, pb)
+    }
     /// The element size a model face asks for around `p` (`None`: no face asks, the sizes of the regions apply). ADR 83.
     fn size_at(&self, _p: [f64; 3]) -> Option<f64> {
         None
@@ -677,7 +690,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     };
 
     // 1. the region at every lattice vertex, and from it the class for every cutting surface: -1 inside, +1 outside
-    let mut reg_lat: Vec<i32> = par_blocks(nv, 20_000, |r| {
+    let mut reg_lat: Vec<i32> = par_blocks(nv, 512, |r| {
         r.map(|v| sf.region(lat.pos(v as u32)))
             .collect::<Vec<i32>>()
     })
@@ -699,7 +712,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     crate::progress::check()?;
 
     // 2. warp vertices that are within alpha of an edge length of a surface onto it
-    let warps = par_blocks(nv, 20_000, |r| {
+    let warps = par_blocks(nv, 512, |r| {
         let mut out: Vec<(u32, [f64; 3], SurfaceSigns)> = vec![];
         let mut nb = Vec::with_capacity(14);
         for v in r {
@@ -848,7 +861,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     // a warp that puts all four vertices of a lattice tetrahedron on one surface would leave a flat tetrahedron: undo the largest of the
     // warps in it, and repeat
     for _round in 0..6 {
-        let flat = par_blocks(n[0] * n[1] * n[2], 4_000, |range| {
+        let flat = par_blocks(n[0] * n[1] * n[2], 256, |range| {
             let mut undo: Vec<u32> = vec![];
             for c in range {
                 let (i, j, k) = (c % n[0], (c / n[0]) % n[1], c / (n[0] * n[1]));
@@ -1034,7 +1047,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             reg: known_region(v),
         }
     };
-    let parts = par_blocks(n[0] * n[1] * n[2], 4_000, |range| {
+    let parts = par_blocks(n[0] * n[1] * n[2], 256, |range| {
         let mut part = Part {
             inner: vec![],
             surf: vec![],
@@ -1268,7 +1281,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     }
     drop(parts);
     let pts = &points;
-    let blocks = par_blocks(raw.len(), 20_000, |range| {
+    let blocks = par_blocks(raw.len(), 512, |range| {
         let mut out: Vec<([u32; 4], i32)> = Vec::with_capacity(range.len());
         for c in range {
             let (mut t, mut region) = raw[c];
@@ -1293,7 +1306,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     // a few ulp away from a warped vertex; the cells between the two are slivers of zero volume. Welding the ends of every edge that is
     // shorter than `eps` removes them without touching a cell of ordinary size (ADR 52).
     let eps2 = (1e-8 * hmin).powi(2);
-    let close: Vec<Vec<(u32, u32)>> = par_blocks(cells.len(), 20_000, |r| {
+    let close: Vec<Vec<(u32, u32)>> = par_blocks(cells.len(), 512, |r| {
         let mut out = vec![];
         for c in r {
             let t = cells[c].0;
@@ -1477,9 +1490,9 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             continue;
         }
         for skip in 0..4 {
-            let f: Vec<u32> = (0..4).filter(|&i| i != skip).map(|i| t[i]).collect();
+            let f = [(skip + 1) & 3, (skip + 2) & 3, (skip + 3) & 3].map(|i| t[i]);
             if f.iter().all(|&v| vflag[v as usize]) {
-                let mut k = [f[0], f[1], f[2]];
+                let mut k = f;
                 k.sort_unstable();
                 keyed.push((k, c as u32, skip as u8));
             }
@@ -1536,7 +1549,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
         i = j;
     }
     drop(keyed);
-    let flabels: Vec<i32> = par_blocks(facets.len(), 5_000, |r| {
+    let flabels: Vec<i32> = par_blocks(facets.len(), 512, |r| {
         r.map(|f| {
             let (tri, a, b) = &facets[f];
             let (p0, p1, p2) = (

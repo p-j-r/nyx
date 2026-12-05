@@ -813,11 +813,6 @@ pub(crate) fn create_exclusive_temp_with_mode(
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique temporary file"))
 }
 
-/// Creates a randomized exclusive sibling temp file next to `target` using `create_new(true)`.
-pub(crate) fn create_exclusive_temp(target: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
-    create_exclusive_temp_with_mode(target, None)
-}
-
 /// Renames `tmp` over `target`, briefly retrying transient Windows sharing/permission locks.
 pub(crate) fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
     for attempt in 0..=20 {

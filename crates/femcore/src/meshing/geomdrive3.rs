@@ -941,6 +941,35 @@ impl Domain3 for GeomDomain3<'_> {
         }
         false
     }
+    fn classify_and_project_edge(
+        &self,
+        mid: [f64; 3],
+        pa: [f64; 3],
+        pb: [f64; 3],
+    ) -> Option<[f64; 3]> {
+        if let Some(q) = self.curved_crease_projection(mid, pa, pb) {
+            return Some(q);
+        }
+        let len = Self::dist3(pa, pb);
+        let tol = 1e-6 * len;
+        let cx = self.ev.complex();
+        let query = Aabb3::from_point(pa).union(&Aabb3::from_point(pb)).pad(tol);
+        let mut cands = Vec::new();
+        self.face_bvh.query_aabb(&query, &mut cands);
+        let mut first: Option<[f64; 3]> = None;
+        for id in cands {
+            let i = id as usize;
+            if self.face_distance(i, pa, tol) <= tol && self.face_distance(i, pb, tol) <= tol {
+                let q = cx.facet_project(id, mid);
+                match first {
+                    None => first = Some(q),
+                    Some(f) if Self::dist3(q, f) > tol => return None,
+                    Some(_) => {}
+                }
+            }
+        }
+        first
+    }
     fn periodic_axes(&self) -> Vec<PeriodicAxis3> {
         self.periodic_axes.clone()
     }

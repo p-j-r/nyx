@@ -494,7 +494,7 @@ fn apply_v4_numeric_filter(ds: &mut DatasetBuilder, len: usize, rows: usize, col
         }
         FieldStorageLayout::L2ShuffleLzfPacked if len >= 128 => {
             let chunks = v4_chunk_dims(rows, cols);
-            ds.with_chunks(&chunks).with_shuffle().with_deflate(DeflateLevel::Three);
+            ds.with_chunks(&chunks).with_shuffle().with_lzf();
         }
         _ => {}
     }

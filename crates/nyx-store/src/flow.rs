@@ -263,14 +263,17 @@ fn platform_pid_ns_inode() -> u64 {
     0
 }
 
-/// Returns the current process's host, boot session, user, and PID-namespace identity.
+/// Returns the current process's host, boot session, user, and PID-namespace identity (cached once per process).
 pub fn current_host_identity() -> HostIdentity {
-    HostIdentity {
-        host_id: platform_host_id(),
-        boot_id: platform_boot_id(),
-        uid: platform_uid(),
-        pid_ns_inode: platform_pid_ns_inode(),
-    }
+    static IDENTITY: OnceLock<HostIdentity> = OnceLock::new();
+    IDENTITY
+        .get_or_init(|| HostIdentity {
+            host_id: platform_host_id(),
+            boot_id: platform_boot_id(),
+            uid: platform_uid(),
+            pid_ns_inode: platform_pid_ns_inode(),
+        })
+        .clone()
 }
 
 /// Metadata stored inside `<workflow_root>/workflow.lock`.
@@ -327,7 +330,29 @@ pub fn is_pid_alive(pid: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn is_pid_alive(pid: u32) -> bool {
-    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
+    if pid == 0 {
+        return false;
+    }
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(after_comm) = stat.rfind(')') {
+            if let Some(state_ch) = stat[after_comm + 1..].trim_start().chars().next() {
+                return !matches!(state_ch, 'Z' | 'X' | 'x');
+            }
+        }
+        return true;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 probes existence of `pid_i32` without delivering a signal.
+    let rc = unsafe { kill(pid_i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    matches!(std::io::Error::last_os_error().raw_os_error(), Some(1))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]

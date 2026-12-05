@@ -2088,13 +2088,23 @@ impl App {
                 });
         }
         self.render_bottom_toasts(&ctx);
+        let needs_fast_repaint = self.shell.run.is_some()
+            || self.job.is_some()
+            || !self.exports.is_empty()
+            || (self.shell.loaded.is_some()
+                && (self.geometry_dirty
+                    || ctx.input(|i| !i.events.is_empty() || i.pointer.any_down())));
         if self.shell.last_tick.elapsed() > Duration::from_millis(1200) {
             self.shell.last_tick = Instant::now();
             if !ctx.input(|i| i.pointer.any_down()) && self.shell.run.is_none() {
                 self.flush();
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(1200));
+        if needs_fast_repaint {
+            ctx.request_repaint_after(Duration::from_millis(1200));
+        } else if self.shell.open.values().any(|w| w.workflow_lock.is_some()) {
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
     }
 
     fn refresh_workflow_locks(&mut self) {
@@ -2136,7 +2146,12 @@ impl App {
             return;
         };
         let focused = ctx.input(|i| i.focused);
-        if !focused && self.shell.last_open_req_poll.elapsed() < Duration::from_secs(1) {
+        let interval = if focused {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(5)
+        };
+        if self.shell.last_open_req_poll.elapsed() < interval {
             return;
         }
         self.shell.last_open_req_poll = Instant::now();

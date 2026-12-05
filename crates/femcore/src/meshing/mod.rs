@@ -336,8 +336,8 @@ pub(crate) fn mesh_for_sizing_with_pml_report(
     if use_structured {
         eff_sz.pml_relax = 1.0;
     }
+    let labels = ev.label_map().map_err(|e| e.to_string())?;
     let expanded = {
-        let labels = ev.label_map().map_err(|e| e.to_string())?;
         let names: Vec<&str> = labels.domains.iter().map(|d| d.name.as_str()).collect();
         sizing.expand_wildcards(&names)
     };
@@ -345,22 +345,7 @@ pub(crate) fn mesh_for_sizing_with_pml_report(
     if ev.list.dim == 3 {
         return mesh_3d_plan(ev, plan, Some((sizing, &eff_sz)));
     }
-    let labels = ev.label_map().map_err(|e| e.to_string())?;
-    let resolve = |n: &str| labels.domain(n);
-    let pml: std::collections::HashSet<i32> = ev
-        .pml_regions()
-        .iter()
-        .map(|p| labels.domains[p.region as usize].id)
-        .collect();
-    let is_pml = |d: i32| pml.contains(&d);
-    mesh_waves_2d(
-        list,
-        plan,
-        &|m: &SimplexMesh| physics_size::vertex_sizes_for(sizing, &resolve, m, &is_pml, &eff_sz),
-        &|m: &SimplexMesh, ceiling: f64| {
-            physics_size::metrics_for::<2>(sizing, &resolve, m, &is_pml, &eff_sz, ceiling)
-        },
-    )
+    mesh_waves_2d(ev, &labels, plan, sizing, &eff_sz)
 }
 
 /// Meshes a model for study `Sizing` directly into an uncut [`Mesh`] (`Quad`/`Prism`/`Hex` preserved
@@ -403,8 +388,8 @@ pub(crate) fn mesh_for_sizing_native_inner(
     if use_structured {
         eff_sz.pml_relax = 1.0;
     }
+    let labels = ev.label_map().map_err(|e| e.to_string())?;
     let expanded = {
-        let labels = ev.label_map().map_err(|e| e.to_string())?;
         let names: Vec<&str> = labels.domains.iter().map(|d| d.name.as_str()).collect();
         sizing.expand_wildcards(&names)
     };
@@ -413,36 +398,19 @@ pub(crate) fn mesh_for_sizing_native_inner(
             mesh_3d_plan_native(ev, plan, Some((&expanded, &eff_sz)))?;
         return Ok((m, labels, eval, adapt, pml_rep, warnings, eff_sz));
     }
-    let labels = ev.label_map().map_err(|e| e.to_string())?;
-    let resolve = |n: &str| labels.domain(n);
-    let pml: std::collections::HashSet<i32> = ev
-        .pml_regions()
-        .iter()
-        .map(|p| labels.domains[p.region as usize].id)
-        .collect();
-    let is_pml = |d: i32| pml.contains(&d);
-    let (m, labels_out, eval_out, adapt, pml_rep, warnings) = mesh_waves_2d_native(
-        list,
-        plan,
-        &|m: &SimplexMesh| physics_size::vertex_sizes_for(&expanded, &resolve, m, &is_pml, &eff_sz),
-        &|m: &SimplexMesh, ceiling: f64| {
-            physics_size::metrics_for::<2>(&expanded, &resolve, m, &is_pml, &eff_sz, ceiling)
-        },
-    )?;
+    let (m, labels_out, eval_out, adapt, pml_rep, warnings) =
+        mesh_waves_2d_native(ev, &labels, plan, &expanded, &eff_sz)?;
     Ok((m, labels_out, eval_out, adapt, pml_rep, warnings, eff_sz))
 }
 
-type VertexSizesFn<'a> = &'a dyn Fn(&SimplexMesh) -> Result<Vec<f64>, String>;
-type MetricsFn<'a> = &'a dyn Fn(&SimplexMesh, f64) -> Result<Vec<Sym<2>>, String>;
-
 fn mesh_waves_2d_phys(
-    list: &FeatureList,
+    ev0: Evaluated,
+    labels: &LabelMap,
     plan: &MeshPlan,
-    vertex_sizes: VertexSizesFn,
-    wave_metrics: MetricsFn,
+    sizing: &Sizing,
+    eff_sz: &PhysicsSizing,
 ) -> Result<(MeshedGeom, Option<AdaptReport>, bool), String> {
     let mut opts = plan.opts.clone();
-    let ev0 = evaluate(list)?;
     let use_structured = plan.pml.is_structured(!ev0.pml_regions().is_empty());
     let skip = pml_skip_mask(&ev0, use_structured);
     let (g, report) = match plan.mesher {
@@ -450,21 +418,36 @@ fn mesh_waves_2d_phys(
             if opts.max_cells.is_none() {
                 opts.max_cells = Some(effective_simple_max_cells(None));
             }
-            let probe = mesh_geom_2d_with_skip(ev0, &opts, &skip)?;
-            let hmin = vertex_sizes(&probe.mesh)?
-                .into_iter()
+            let want = wave_sizes_by_region(&ev0, labels, sizing, eff_sz)?;
+            let hmin = want
+                .iter()
+                .enumerate()
+                .filter(|&(r, _)| !skip.get(r).copied().unwrap_or(false))
+                .map(|(_, &h)| h)
                 .fold(f64::INFINITY, f64::min);
             if hmin < opts.h {
                 opts.h = hmin;
-                (mesh_geom_2d_with_skip(evaluate(list)?, &opts, &skip)?, None)
-            } else {
-                (probe, None)
             }
+            (mesh_geom_2d_with_skip(ev0, &opts, &skip)?, None)
         }
         Mesher::Adaptive(a) => {
+            let resolve = |n: &str| labels.domain(n);
+            let pml: std::collections::HashSet<i32> = ev0
+                .pml_regions()
+                .iter()
+                .map(|p| labels.domains[p.region as usize].id)
+                .collect();
+            let is_pml = |d: i32| pml.contains(&d);
             let start = mesh_geom_2d_with_skip(ev0, &opts, &skip)?;
             let geo = a_priori_metrics(&start, &opts, &a)?;
-            let phys = wave_metrics(&start.mesh, opts.h)?;
+            let phys = physics_size::metrics_for::<2>(
+                sizing,
+                &resolve,
+                &start.mesh,
+                &is_pml,
+                eff_sz,
+                opts.h,
+            )?;
             let metrics: Vec<Sym<2>> = geo
                 .iter()
                 .zip(&phys)
@@ -485,12 +468,13 @@ fn mesh_waves_2d_phys(
 }
 
 fn mesh_waves_2d(
-    list: &FeatureList,
+    ev0: Evaluated,
+    labels: &LabelMap,
     plan: &MeshPlan,
-    vertex_sizes: VertexSizesFn,
-    wave_metrics: MetricsFn,
+    sizing: &Sizing,
+    eff_sz: &PhysicsSizing,
 ) -> Result<(MeshedGeom, Option<AdaptReport>, Option<PmlReport>), String> {
-    let (g, report, use_structured) = mesh_waves_2d_phys(list, plan, vertex_sizes, wave_metrics)?;
+    let (g, report, use_structured) = mesh_waves_2d_phys(ev0, labels, plan, sizing, eff_sz)?;
     if use_structured {
         let (g, pml_rep) = structured_pml_with_curved(g, plan.opts.curved)?;
         Ok((g, report, Some(pml_rep)))
@@ -500,12 +484,13 @@ fn mesh_waves_2d(
 }
 
 fn mesh_waves_2d_native(
-    list: &FeatureList,
+    ev0: Evaluated,
+    labels: &LabelMap,
     plan: &MeshPlan,
-    vertex_sizes: VertexSizesFn,
-    wave_metrics: MetricsFn,
+    sizing: &Sizing,
+    eff_sz: &PhysicsSizing,
 ) -> Result<NativeRawTuple, String> {
-    let (g, report, use_structured) = mesh_waves_2d_phys(list, plan, vertex_sizes, wave_metrics)?;
+    let (g, report, use_structured) = mesh_waves_2d_phys(ev0, labels, plan, sizing, eff_sz)?;
     if use_structured {
         let (labels, eval, warnings) = (g.labels.clone(), g.eval.clone(), g.warnings.clone());
         match structured_pml_native_with_curved(g, plan.opts.curved)? {

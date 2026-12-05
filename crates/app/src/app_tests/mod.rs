@@ -2549,7 +2549,9 @@ fn single_frame_pointer_clicks_surface_repaints_and_zoom_shortcuts_work() {
     );
     wait_idle(&mut a, 30);
 
-    // Surface resize / dark theme transition triggers a multi-frame repaint burst
+    // Native hosts skip the WSLg swapchain repaint burst; WSLg triggers a multi-frame burst on resize.
+    let was_wslg = a.is_wslg;
+    a.is_wslg = false;
     let mut raw_resize = egui::RawInput::default();
     raw_resize
         .viewports
@@ -2560,6 +2562,9 @@ fn single_frame_pointer_clicks_surface_repaints_and_zoom_shortcuts_work() {
         egui::vec2(1280.0, 720.0),
     ));
     let _ = run_full_frame(&mut a, raw_resize);
+    assert_eq!(a.repaint_burst, 0);
+
+    a.is_wslg = true;
     let mut raw_max = egui::RawInput::default();
     raw_max
         .viewports
@@ -2574,6 +2579,7 @@ fn single_frame_pointer_clicks_surface_repaints_and_zoom_shortcuts_work() {
     for _ in 0..3 {
         let _ = run_full_frame(&mut a, egui::RawInput::default());
     }
+    a.is_wslg = was_wslg;
 
     // Ctrl+= shortcut zooms and saves to workspace.json cleanly
     let mut raw_zoom = egui::RawInput::default();

@@ -36,7 +36,6 @@ fn pack_install_batch_script_mcp_and_uninstall_preserve_user_data() {
     for stem in [
         "nyx",
         "nyx-mcp",
-        "nyx-worker",
         "nyx-script-worker",
         "nyx-connect",
         "nyx-setup",
