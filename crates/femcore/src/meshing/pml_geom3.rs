@@ -10,13 +10,12 @@
 
 use crate::adapt::work::simplex_to_adapt;
 use crate::mesh::cells::CellMesh;
+use crate::mesh::mixed::MixedDiscretisation;
 use crate::mesh::{Mesh, SimplexMesh};
 use crate::meshing::adapt3d::FaceTable;
 use crate::meshing::geomdrive::MeshedGeom;
 use crate::meshing::pml_box::{build_pml_with_sheets, propagate_cartesian_edge_nodes, PmlSpec};
-use crate::meshing::pml_common::{
-    canonical_quad_face, facet_key, validate_pml_ray_invariance, FacetKey,
-};
+use crate::meshing::pml_common::{facet_key, validate_pml_ray_invariance, FacetKey};
 use crate::meshing::pml_cyl::{
     build_pml_cylinder_3d_with_edges_and_sheets, CylPmlSpec3d, CylRegionRole,
 };
@@ -36,7 +35,7 @@ pub enum Native3 {
 }
 
 /// Replaces or extrudes the absorbing layers of a meshed 3D model, storing the uncut `CellMesh<3>` in
-/// `MeshedGeom::cells` and splitting `MeshedGeom::mesh` into tetrahedra for legacy simplex callers.
+/// `MeshedGeom::cells` and the physical simplex core in `MeshedGeom::mesh`.
 pub fn structured_pml_3d(g: MeshedGeom) -> Result<(MeshedGeom, PmlReport), String> {
     let curved = g.mesh.has_curved();
     structured_pml_3d_with_curved(g, curved)
@@ -49,14 +48,14 @@ pub fn structured_pml_3d_with_curved(
 ) -> Result<(MeshedGeom, PmlReport), String> {
     let curved = curved || g.mesh.has_curved();
     let (ev, labels, warnings) = (g.eval.clone(), g.labels.clone(), g.warnings.clone());
-    match structured_pml_3d_native_with_curved(g, curved)? {
-        Native3::Unchanged(g, report) => Ok((g, report)),
-        Native3::Cells(cells, report) => {
-            let mesh = split_3d_cells_preserving_curved_quads(&cells)?;
-            mesh.check()?;
+    match structured_pml_3d_native_with_curved_inner(g, curved)? {
+        (Native3::Unchanged(g, report), _) => Ok((g, report)),
+        (Native3::Cells(cells, report), Some(phys_mesh)) => {
+            phys_mesh.check()?;
+            MixedDiscretisation::from_cell_mesh(&cells)?.check()?;
             Ok((
                 MeshedGeom {
-                    mesh,
+                    mesh: phys_mesh,
                     cells: Some(Mesh::D3(cells)),
                     labels,
                     eval: ev,
@@ -65,6 +64,7 @@ pub fn structured_pml_3d_with_curved(
                 report,
             ))
         }
+        (Native3::Cells(_, _), None) => unreachable!(),
     }
 }
 
@@ -80,13 +80,20 @@ pub fn structured_pml_3d_native_with_curved(
     g: MeshedGeom,
     curved: bool,
 ) -> Result<Native3, String> {
+    structured_pml_3d_native_with_curved_inner(g, curved).map(|(native, _)| native)
+}
+
+fn structured_pml_3d_native_with_curved_inner(
+    g: MeshedGeom,
+    curved: bool,
+) -> Result<(Native3, Option<SimplexMesh>), String> {
     let curved = curved || g.mesh.has_curved();
     let ev = g.eval.clone();
     validate_pml_ray_invariance(&ev)?;
     let pieces = ev.pml_regions();
     if pieces.is_empty() {
         let n = g.mesh.n_cells();
-        return Ok(Native3::Unchanged(g, PmlReport::empty(n)));
+        return Ok((Native3::Unchanged(g, PmlReport::empty(n)), None));
     }
     if g.mesh.dim != 3 {
         return Err("3D structured absorbing layers are built for 3D meshes".into());
@@ -205,7 +212,7 @@ pub fn structured_pml_3d_native_with_curved(
             layers3: [[n_layers, n_layers]; 3],
             min_pml_scaled_jacobian,
         };
-        return Ok(Native3::Cells(built.mesh, report));
+        return Ok((Native3::Cells(built.mesh, report), Some(phys)));
     }
 
     // ------------------------------------------------------------------ 2. 3D Cylindrical Shells / Endcaps / Rim Annuli
@@ -385,7 +392,7 @@ pub fn structured_pml_3d_native_with_curved(
             layers3,
             min_pml_scaled_jacobian,
         };
-        return Ok(Native3::Cells(built.mesh, report));
+        return Ok((Native3::Cells(built.mesh, report), Some(phys)));
     }
 
     // ------------------------------------------------------------------ 3. 3D Cartesian Box
@@ -502,113 +509,7 @@ pub fn structured_pml_3d_native_with_curved(
         layers3: spec.layers,
         min_pml_scaled_jacobian,
     };
-    Ok(Native3::Cells(built.mesh, report))
-}
-
-/// Splits an uncut 3D `CellMesh<3>` into a positively-oriented `SimplexMesh`, projecting split diagonals
-/// of curved `Prism`/`Hex` quad faces to match their isoparametric face centers so thin curved shells
-/// stay non-inverted even on legacy simplex views.
-#[allow(clippy::chunks_exact_to_as_chunks)]
-fn split_3d_cells_preserving_curved_quads(cm: &CellMesh<3>) -> Result<SimplexMesh, String> {
-    let (mut mesh, _) = SimplexMesh::from_cells_split(cm)?;
-    for t in mesh.cells.chunks_exact_mut(4) {
-        let p = |v: u32| {
-            [
-                mesh.points[3 * v as usize],
-                mesh.points[3 * v as usize + 1],
-                mesh.points[3 * v as usize + 2],
-            ]
-        };
-        let (a, b, c, d) = (p(t[0]), p(t[1]), p(t[2]), p(t[3]));
-        let (u, v, w) = (sub3(b, a), sub3(c, a), sub3(d, a));
-        if dot3(u, cross3(v, w)) < 0.0 {
-            t.swap(2, 3);
-        }
-    }
-    let mut mesh = SimplexMesh::new(
-        3,
-        mesh.points.clone(),
-        mesh.cells.clone(),
-        mesh.cell_labels.clone(),
-        mesh.facets.clone(),
-        mesh.facet_labels.clone(),
-    );
-    if !cm.edge_nodes.is_empty() {
-        let mut edge_map: BTreeMap<[u32; 2], [f64; 3]> = cm
-            .edge_nodes
-            .iter()
-            .map(|&([a, b], p)| ([a.min(b), a.max(b)], p))
-            .collect();
-        let edge_delta = |u: u32, v: u32, emap: &BTreeMap<[u32; 2], [f64; 3]>| -> [f64; 3] {
-            let key = [u.min(v), u.max(v)];
-            let Some(&q) = emap.get(&key) else {
-                return [0.0; 3];
-            };
-            let (pu, pv) = (cm.points[u as usize], cm.points[v as usize]);
-            [
-                q[0] - 0.5 * (pu[0] + pv[0]),
-                q[1] - 0.5 * (pu[1] + pv[1]),
-                q[2] - 0.5 * (pu[2] + pv[2]),
-            ]
-        };
-        let mut seen_quads: BTreeSet<[u32; 4]> = BTreeSet::new();
-        let mut diag_additions: Vec<([u32; 2], [f64; 3])> = Vec::new();
-        for c in 0..cm.n_cells() {
-            let vs = cm.cell(c);
-            for f in cm.types[c].faces() {
-                if f.len() != 4 {
-                    continue;
-                }
-                let q = [
-                    vs[f[0] as usize],
-                    vs[f[1] as usize],
-                    vs[f[2] as usize],
-                    vs[f[3] as usize],
-                ];
-                let cq = canonical_quad_face(q);
-                if !seen_quads.insert(cq) {
-                    continue;
-                }
-                let d01 = edge_delta(q[0], q[1], &edge_map);
-                let d12 = edge_delta(q[1], q[2], &edge_map);
-                let d23 = edge_delta(q[2], q[3], &edge_map);
-                let d30 = edge_delta(q[3], q[0], &edge_map);
-                let dc = [
-                    0.5 * (d01[0] + d12[0] + d23[0] + d30[0]),
-                    0.5 * (d01[1] + d12[1] + d23[1] + d30[1]),
-                    0.5 * (d01[2] + d12[2] + d23[2] + d30[2]),
-                ];
-                if dot3(dc, dc) <= 1e-30 {
-                    continue;
-                }
-                for (da, db) in [(q[0], q[2]), (q[1], q[3])] {
-                    let dk = (da.min(db), da.max(db));
-                    if mesh.edges().binary_search(&dk).is_ok()
-                        && !edge_map.contains_key(&[dk.0, dk.1])
-                    {
-                        let (pa, pb) = (cm.points[da as usize], cm.points[db as usize]);
-                        diag_additions.push((
-                            [dk.0, dk.1],
-                            [
-                                0.5 * (pa[0] + pb[0]) + dc[0],
-                                0.5 * (pa[1] + pb[1]) + dc[1],
-                                0.5 * (pa[2] + pb[2]) + dc[2],
-                            ],
-                        ));
-                    }
-                }
-            }
-        }
-        for (k, p) in diag_additions {
-            edge_map.insert(k, p);
-        }
-        let nodes: Vec<([u32; 2], [f64; 3])> = edge_map.into_iter().collect();
-        mesh.set_edge_nodes(&nodes);
-        if !cm.qp_edges.is_empty() {
-            mesh.set_qp_edges(&cm.qp_edges);
-        }
-    }
-    Ok(mesh)
+    Ok((Native3::Cells(built.mesh, report), Some(phys)))
 }
 
 /// Populates exterior boundary facets, interior `Op::Sheet` facets (`Tri3` and `Quad4`), and interior

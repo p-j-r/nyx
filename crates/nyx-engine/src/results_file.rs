@@ -141,11 +141,7 @@ pub(crate) fn read_and_mesh(
                 Error::invalid(format!("{path}: results file is missing a stored mesh despite fields_saved=true"))
             })?;
             let matches_native = crate::worker::same_mixed_mesh(&s, &made);
-            let matches_pre_3b2c = !matches_native
-                && !made.is_pure_simplex()
-                && femcore::mesh::MixedDiscretisation::from_simplex_mesh(&model.solver_mesh())
-                    .is_ok_and(|fb| crate::worker::same_mixed_mesh(&s, &fb));
-            if !matches_native && !matches_pre_3b2c {
+            if !matches_native {
                 if s.n_cells() > 0 && crate::amr::project_has_amr(&project) && made.dim == s.dim {
                     std::sync::Arc::new(
                         crate::meshing::MeshedModel::from_mixed_swept(

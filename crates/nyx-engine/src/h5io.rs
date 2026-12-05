@@ -751,7 +751,7 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
     let rec = nyx_storage::read_results_v4(path, budget).map_err(s_err)?;
     let (mesh, mixed_mesh) = if rec.mesh.is_mixed() {
         let md = mixed_mesh_from_data(&rec.mesh)?;
-        let sm = md.to_mesh()?.discretise()?;
+        let sm = SimplexMesh::new(md.dim, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         (sm, Some(md))
     } else {
         let sm = pod_to_simplex_mesh(rec.mesh);
@@ -767,7 +767,10 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
             if let Some(pm) = r.mesh {
                 if pm.is_mixed() {
                     let pmd = mixed_mesh_from_data(&pm)?;
-                    meshes.insert(k.clone(), pmd.to_mesh()?.discretise()?);
+                    meshes.insert(
+                        k.clone(),
+                        SimplexMesh::new(pmd.dim, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+                    );
                     mixed_meshes.insert(k.clone(), pmd);
                 } else {
                     let sm = pod_to_simplex_mesh(pm);

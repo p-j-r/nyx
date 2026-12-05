@@ -1781,11 +1781,7 @@ fn apply_remote_done(
         if let Some(m) = &done.mesh {
             let made = model.mixed_mesh();
             let matches_native = crate::worker::same_mixed_mesh(m, &made);
-            let matches_pre_3b2c = !matches_native
-                && !made.is_pure_simplex()
-                && femcore::mesh::MixedDiscretisation::from_simplex_mesh(&model.solver_mesh())
-                    .is_ok_and(|fb| crate::worker::same_mixed_mesh(m, &fb));
-            if !matches_native && !matches_pre_3b2c {
+            if !matches_native {
                 if crate::amr::project_uses_amr(project, chain) && m.dim == made.dim {
                     model = Arc::new(
                         MeshedModel::from_mixed_swept(

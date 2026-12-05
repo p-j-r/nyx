@@ -5,8 +5,8 @@
 //! triangles in 3D) with a boundary number each (1-based), and all distinct edges. Unknown numbering: P1 unknowns are the
 //! vertices; P2 unknowns are the vertices followed by one per edge (its midpoint), in the sorted order of the edges.
 //! `rectangle` numbers its boundaries 1 x=0, 2 y=0, 3 y=ly, 4 x=lx; `block` 1 x=0, 2 y=0, 3 z=0, 4 z=lz, 5 y=ly,
-//! 6 x=lx. Meshes given as lists of cells may contain quadrilaterals, hexahedra and prisms; `from_cells_split` cuts
-//! them into simplices without new vertices (`SplitMode::Minimal`).
+//! 6 x=lx. [`SimplexMesh::from_cells`] validates and views strictly pure-simplex `CellMesh` inputs (`Tri` in 2D,
+//! `Tet` in 3D); meshes containing `Quad`, `Prism`, or `Hex` cells use [`MixedDiscretisation::from_cell_mesh`].
 
 pub mod cells;
 pub mod exchange;
@@ -22,62 +22,6 @@ use crate::mesh::cells::CellMesh as NativeCells;
 pub use exchange::Mesh;
 pub use mixed::{FacetType, MixedDiscretisation};
 use std::collections::BTreeSet;
-
-/// How hexahedra, prisms and boundary quadrilaterals are cut into simplices in 3D.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum SplitMode {
-    /// Cut along the face diagonal that starts at the lowest-numbered vertex of each quadrilateral
-    /// face, and cone each cell from its lowest-numbered vertex (Dompierre et al.): 6 tetrahedra per
-    /// hexahedron, 3 per prism, no new vertices. Neighbouring cells always agree on shared faces
-    /// because the rule depends only on the global vertex numbers. This keeps the dof count of the
-    /// original mesh and gives much better conditioned systems.
-    #[default]
-    Minimal,
-    /// A vertex at the centre of every quadrilateral face and of every cell: 24 tetrahedra per
-    /// hexahedron, 14 per prism. Symmetric, but about five times as many unknowns and poorer elements.
-    Star,
-}
-
-/// Two triangles of a quadrilateral given in cyclic order, cut along the diagonal from its
-/// lowest-numbered vertex.
-fn quad_tris(cyc: [u32; 4]) -> [[u32; 3]; 2] {
-    let m = (0..4).min_by_key(|&i| cyc[i]).unwrap();
-    let c = |k: usize| cyc[(m + k) % 4];
-    [[c(0), c(1), c(2)], [c(0), c(2), c(3)]]
-}
-
-/// What `from_cells` had to do to make a mesh usable by the simplex solvers.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SplitReport {
-    pub quads: usize,
-    pub hexes: usize,
-    pub prisms: usize,
-    pub boundary_quads: usize,
-    pub cells_after: usize,
-}
-
-impl SplitReport {
-    pub fn is_empty(&self) -> bool {
-        self.quads + self.hexes + self.prisms + self.boundary_quads == 0
-    }
-    pub fn describe(&self) -> String {
-        let mut parts = vec![];
-        if self.quads > 0 {
-            parts.push(format!("{} quadrilaterals into triangles", self.quads));
-        }
-        if self.hexes > 0 {
-            parts.push(format!("{} hexahedra into tetrahedra", self.hexes));
-        }
-        if self.prisms > 0 {
-            parts.push(format!("{} prisms into tetrahedra", self.prisms));
-        }
-        format!(
-            "split {} ({} simplex cells in all)",
-            parts.join(", "),
-            self.cells_after
-        )
-    }
-}
 
 /// Structural, geometric, or edge-endpoint defect detected by [`SimplexMesh::check`].
 #[derive(Clone, Debug, PartialEq)]
@@ -1221,36 +1165,31 @@ impl SimplexMesh {
         c
     }
 
-    /// Mesh from a mixed-cell mesh (`mesh::cells::CellMesh`). Domain and boundary numbers are 1-based in both and stay as they are.
+    /// Build a [`SimplexMesh`] from a strictly pure-simplex [`CellMesh`](crate::mesh::cells::CellMesh).
     ///
-    /// Cells that are not simplices are split into simplices so the solvers can use them:
-    /// quadrilaterals into two triangles (along the shorter diagonal), and in 3D hexahedra and
-    /// prisms into tetrahedra (`SplitMode`). The original vertices keep their indices; new vertices are appended.
-    /// Straight-sided cells are reproduced exactly. Cells come out grouped by shape in the order of first appearance
-    /// (cells, then boundary facets), each group in the order of the input.
+    /// Accepts `CellType::Tri` + 2-node facets in 2D and `CellType::Tet` + 3-node facets in 3D,
+    /// preserving 1-based domain/boundary labels, `edge_nodes`, and `qp_edges`. Non-simplex cells
+    /// (`Quad`, `Prism`, `Hex`) and 4-node `Quad4` boundary facets are refused; use
+    /// [`MixedDiscretisation::from_cell_mesh`] for native mixed meshes.
     pub fn from_cells<const D: usize>(nm: &NativeCells<D>) -> Result<Self, String> {
-        Self::from_cells_split(nm).map(|(m, _)| m)
-    }
-
-    pub fn from_cells_split<const D: usize>(
-        nm: &NativeCells<D>,
-    ) -> Result<(Self, SplitReport), String> {
-        Self::from_cells_split_with(nm, SplitMode::default())
-    }
-
-    pub fn from_cells_split_with<const D: usize>(
-        nm: &NativeCells<D>,
-        mode: SplitMode,
-    ) -> Result<(Self, SplitReport), String> {
         use crate::mesh::cells::CellType;
         let d = D;
         if d != 2 && d != 3 {
             return Err(format!("mesh dimension {d} is not supported"));
         }
         let n_pts = nm.n_points();
+        let expected_cell = if d == 2 { CellType::Tri } else { CellType::Tet };
+        let mut cells = Vec::with_capacity(nm.n_cells() * (d + 1));
+        let mut cell_labels = Vec::with_capacity(nm.n_cells());
         for c in 0..nm.n_cells() {
+            let ct = nm.types[c];
+            if ct != expected_cell {
+                return Err(format!(
+                    "SimplexMesh::from_cells requires pure {expected_cell:?} cells in {d}D; cell {c} is {ct:?} (use MixedDiscretisation::from_cell_mesh or Mesh::discretise_mixed for non-simplex meshes)"
+                ));
+            }
             let vs = nm.cell(c);
-            if vs.len() != nm.types[c].nv() {
+            if vs.len() != ct.nv() {
                 return Err(format!("cell {c}: wrong node count {}", vs.len()));
             }
             if let Some(&v) = vs.iter().find(|&&v| (v as usize) >= n_pts) {
@@ -1258,245 +1197,41 @@ impl SimplexMesh {
                     "cell {c}: vertex {v} out of range (n_points = {n_pts})"
                 ));
             }
+            cells.extend_from_slice(vs);
+            cell_labels.push(nm.label[c]);
         }
+
+        let mut facets = Vec::with_capacity(nm.n_facets() * d);
+        let mut facet_labels = Vec::with_capacity(nm.n_facets());
         for f in 0..nm.n_facets() {
             let fv = nm.facet(f);
+            if fv.len() != d {
+                return Err(format!(
+                    "SimplexMesh::from_cells requires {d}-node simplex facets in {d}D; facet {f} has {} nodes (use MixedDiscretisation::from_cell_mesh or Mesh::discretise_mixed for mixed facets)",
+                    fv.len()
+                ));
+            }
             if let Some(&v) = fv.iter().find(|&&v| (v as usize) >= n_pts) {
                 return Err(format!(
                     "facet {f}: vertex {v} out of range (n_points = {n_pts})"
                 ));
             }
+            facets.extend_from_slice(fv);
+            facet_labels.push(nm.facet_label[f]);
         }
-        let mut report = SplitReport::default();
-        let mut points: Vec<f64> = nm.points.iter().flat_map(|p| p.iter().copied()).collect();
-        let (mut cells, mut cell_labels) = (vec![], vec![]);
-        let (mut facets, mut facet_labels) = (vec![], vec![]);
-        let orient_tet = |pts: &[f64], mut tet: [u32; 4]| -> [u32; 4] {
-            let p = |v: u32| {
-                [
-                    pts[v as usize * 3],
-                    pts[v as usize * 3 + 1],
-                    pts[v as usize * 3 + 2],
-                ]
-            };
-            let (p0, p1, p2, p3) = (p(tet[0]), p(tet[1]), p(tet[2]), p(tet[3]));
-            let (u, v, w) = (
-                [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
-                [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
-                [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]],
+
+        if !nm.quad_face_nodes.is_empty() {
+            return Err(
+                "SimplexMesh::from_cells does not support quad_face_nodes (use MixedDiscretisation::from_cell_mesh)"
+                    .into(),
             );
-            let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0])
-                + u[2] * (v[0] * w[1] - v[1] * w[0]);
-            if det < 0.0 {
-                tet.swap(2, 3);
-            }
-            tet
-        };
-        let cell_kind = |c: usize| match nm.types[c] {
-            CellType::Tri => "tri",
-            CellType::Quad => "quad",
-            CellType::Tet => "tet",
-            CellType::Prism => "prism",
-            CellType::Hex => "hex",
-        };
-        let facet_kind = |f: usize| match nm.facet(f).len() {
-            2 => "edg",
-            3 => "tri",
-            _ => "quad",
-        };
-        // shapes in the order of first appearance, cells first
-        let mut kinds: Vec<&str> = vec![];
-        for k in (0..nm.n_cells())
-            .map(cell_kind)
-            .chain((0..nm.n_facets()).map(facet_kind))
-        {
-            if !kinds.contains(&k) {
-                kinds.push(k);
-            }
-        }
-        // the quadrilateral and hexahedron vertices in tensor-product order (i + 2 j + 4 k), which the cuts below use
-        let tensor_quad = |v: &[u32]| [v[0], v[1], v[3], v[2]];
-        let tensor_hex = |v: &[u32]| [v[0], v[1], v[3], v[2], v[4], v[5], v[7], v[6]];
-        let mut centers: std::collections::HashMap<[u32; 4], u32> =
-            std::collections::HashMap::new();
-        let mut center_of = |points: &mut Vec<f64>, q: [u32; 4]| -> u32 {
-            let mut key = q;
-            key.sort_unstable();
-            if let Some(&c) = centers.get(&key) {
-                return c;
-            }
-            let id = (points.len() / 3) as u32;
-            let mut c = [0.0; 3];
-            for &v in &q {
-                for k in 0..3 {
-                    c[k] += points[v as usize * 3 + k] / 4.0;
-                }
-            }
-            points.extend_from_slice(&c);
-            centers.insert(key, id);
-            id
-        };
-        // faces of the reference cells in tensor-product vertex order [p00, p10, p01, p11]
-        const HEX_FACES: [[usize; 4]; 6] = [
-            [0, 2, 4, 6],
-            [1, 3, 5, 7],
-            [0, 1, 4, 5],
-            [2, 3, 6, 7],
-            [0, 1, 2, 3],
-            [4, 5, 6, 7],
-        ];
-        const PRISM_QUADS: [[usize; 4]; 3] = [[0, 1, 3, 4], [1, 2, 4, 5], [0, 2, 3, 5]];
-        for kind in kinds {
-            match (d, kind) {
-                (2, "tri") | (3, "tet") => {
-                    for c in (0..nm.n_cells()).filter(|&c| cell_kind(c) == kind) {
-                        cells.extend_from_slice(nm.cell(c));
-                        cell_labels.push(nm.label[c]);
-                    }
-                }
-                (2, "quad") => {
-                    for c in (0..nm.n_cells()).filter(|&c| cell_kind(c) == kind) {
-                        let vs = nm.cell(c);
-                        for mut tr in quad_tris([vs[0], vs[1], vs[2], vs[3]]) {
-                            let (ax, ay) =
-                                (points[tr[0] as usize * 2], points[tr[0] as usize * 2 + 1]);
-                            let (bx, by) =
-                                (points[tr[1] as usize * 2], points[tr[1] as usize * 2 + 1]);
-                            let (cx, cy) =
-                                (points[tr[2] as usize * 2], points[tr[2] as usize * 2 + 1]);
-                            if (bx - ax) * (cy - ay) - (cx - ax) * (by - ay) < 0.0 {
-                                tr.swap(1, 2);
-                            }
-                            cells.extend_from_slice(&tr);
-                            cell_labels.push(nm.label[c]);
-                        }
-                        report.quads += 1;
-                    }
-                }
-                (2, "edg") | (3, "tri") => {
-                    for f in (0..nm.n_facets()).filter(|&f| facet_kind(f) == kind) {
-                        facets.extend_from_slice(nm.facet(f));
-                        facet_labels.push(nm.facet_label[f]);
-                    }
-                }
-                (3, "quad") => {
-                    for f in (0..nm.n_facets()).filter(|&f| facet_kind(f) == kind) {
-                        let q = tensor_quad(nm.facet(f));
-                        let cyc = [q[0], q[1], q[3], q[2]];
-                        if mode == SplitMode::Minimal {
-                            for tr in quad_tris(cyc) {
-                                facets.extend_from_slice(&tr);
-                                facet_labels.push(nm.facet_label[f]);
-                            }
-                        } else {
-                            let c = center_of(&mut points, q);
-                            for k in 0..4 {
-                                facets.extend_from_slice(&[c, cyc[k], cyc[(k + 1) % 4]]);
-                                facet_labels.push(nm.facet_label[f]);
-                            }
-                        }
-                        report.boundary_quads += 1;
-                    }
-                }
-                (3, "hex") | (3, "prism") => {
-                    let hex = kind == "hex";
-                    for c in (0..nm.n_cells()).filter(|&c| cell_kind(c) == kind) {
-                        let rv: Vec<u32> = if hex {
-                            tensor_hex(nm.cell(c)).to_vec()
-                        } else {
-                            nm.cell(c).to_vec()
-                        };
-                        let r = &rv[..];
-                        let label = nm.label[c];
-                        if mode == SplitMode::Minimal {
-                            // cone from the lowest-numbered vertex over the faces that do not contain it
-                            let v0 = (0..r.len()).min_by_key(|&k| r[k]).unwrap();
-                            let mut far: Vec<[u32; 3]> = vec![];
-                            let quad_faces: Vec<[usize; 4]> = if hex {
-                                HEX_FACES.to_vec()
-                            } else {
-                                PRISM_QUADS.to_vec()
-                            };
-                            for f in &quad_faces {
-                                if !f.contains(&v0) {
-                                    far.extend(quad_tris([r[f[0]], r[f[1]], r[f[3]], r[f[2]]]));
-                                }
-                            }
-                            if !hex {
-                                for tri in [[0usize, 1, 2], [3, 4, 5]] {
-                                    if !tri.contains(&v0) {
-                                        far.push([r[tri[0]], r[tri[1]], r[tri[2]]]);
-                                    }
-                                }
-                            }
-                            for tr in far {
-                                cells.extend_from_slice(&orient_tet(
-                                    &points,
-                                    [r[v0], tr[0], tr[1], tr[2]],
-                                ));
-                                cell_labels.push(label);
-                            }
-                            if hex {
-                                report.hexes += 1;
-                            } else {
-                                report.prisms += 1;
-                            }
-                            continue;
-                        }
-                        let nv = r.len();
-                        let mut cc = [0.0; 3];
-                        for &v in r {
-                            for k in 0..3 {
-                                cc[k] += points[v as usize * 3 + k] / nv as f64;
-                            }
-                        }
-                        let cid = (points.len() / 3) as u32;
-                        points.extend_from_slice(&cc);
-                        let mut tris: Vec<[u32; 3]> = vec![];
-                        let quad_faces: Vec<[usize; 4]> = if hex {
-                            HEX_FACES.to_vec()
-                        } else {
-                            PRISM_QUADS.to_vec()
-                        };
-                        for f in &quad_faces {
-                            let q = [r[f[0]], r[f[1]], r[f[2]], r[f[3]]];
-                            let c = center_of(&mut points, q);
-                            let cyc = [q[0], q[1], q[3], q[2]];
-                            for k in 0..4 {
-                                tris.push([c, cyc[k], cyc[(k + 1) % 4]]);
-                            }
-                        }
-                        if !hex {
-                            tris.push([r[0], r[1], r[2]]);
-                            tris.push([r[3], r[4], r[5]]);
-                        }
-                        for tr in tris {
-                            cells.extend_from_slice(&orient_tet(
-                                &points,
-                                [cid, tr[0], tr[1], tr[2]],
-                            ));
-                            cell_labels.push(label);
-                        }
-                        if hex {
-                            report.hexes += 1;
-                        } else {
-                            report.prisms += 1;
-                        }
-                    }
-                }
-                (_, other) => {
-                    return Err(format!(
-                        "unsupported element shape '{other}' in a {d}D mesh"
-                    ))
-                }
-            }
         }
         if cells.is_empty() || facets.is_empty() {
             return Err("the mesh has no cells or no boundary elements".into());
         }
-        report.cells_after = cells.len() / (d + 1);
+
+        let points: Vec<f64> = nm.points.iter().flat_map(|p| p.iter().copied()).collect();
         let mut mesh = SimplexMesh::new(d, points, cells, cell_labels, facets, facet_labels);
-        // Retain all curved edges and quarter-point edges whose endpoints remain an edge in `mesh` (even when outer PML cells were split).
         if !nm.edge_nodes.is_empty() {
             let nodes: Vec<([u32; 2], [f64; 3])> = nm
                 .edge_nodes
@@ -1512,7 +1247,7 @@ impl SimplexMesh {
                 mesh.set_qp_edges(&nm.qp_edges);
             }
         }
-        Ok((mesh, report))
+        Ok(mesh)
     }
 }
 
@@ -1704,5 +1439,54 @@ mod tests {
         let (e4, ce4) = build_edges_with_threads(2, &cells, nv, 4);
         assert_eq!(e1, e4);
         assert_eq!(ce1, ce4);
+    }
+
+    #[test]
+    fn from_cells_accepts_pure_simplex_and_refuses_mixed() {
+        use crate::mesh::cells::{CellMesh, CellType};
+
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        cm2.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        cm2.push_facet(&[0, 1], 1);
+        let sm2 = SimplexMesh::from_cells(&cm2).unwrap();
+        assert_eq!(sm2.n_cells(), 1);
+        assert_eq!(sm2.n_facets(), 1);
+
+        let mut qm2 = CellMesh::<2>::new();
+        qm2.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        qm2.push_cell(CellType::Quad, &[0, 1, 2, 3], 1);
+        qm2.push_facet(&[0, 1], 1);
+        let err2 = SimplexMesh::from_cells(&qm2).unwrap_err();
+        assert!(err2.contains("Quad"), "expected Quad error, got: {err2}");
+
+        let mut pm3 = CellMesh::<3>::new();
+        pm3.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        pm3.push_cell(CellType::Prism, &[0, 1, 2, 3, 4, 5], 1);
+        pm3.push_facet(&[0, 1, 2], 1);
+        let err3 = SimplexMesh::from_cells(&pm3).unwrap_err();
+        assert!(err3.contains("Prism"), "expected Prism error, got: {err3}");
+
+        let mut fq3 = CellMesh::<3>::new();
+        fq3.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        fq3.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+        fq3.push_facet(&[0, 1, 2, 3], 1);
+        let err_f = SimplexMesh::from_cells(&fq3).unwrap_err();
+        assert!(
+            err_f.contains("3-node simplex facets"),
+            "expected facet node error, got: {err_f}"
+        );
     }
 }

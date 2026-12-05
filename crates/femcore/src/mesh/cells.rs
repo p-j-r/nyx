@@ -8,11 +8,6 @@
 //!   top quad above them.
 //! * `Prism`: nodes 0..2 are the base triangle, nodes 3..5 the top triangle above them, with
 //!   `(0,1,2,3)` right-handed (the opposite handedness of the VTK wedge).
-//!
-//! [`CellMesh::split_to_simplices`] is the fallback that lets today's simplex-only solvers run on
-//! a mixed mesh. It is conforming because the diagonal of every quad face is a function of the
-//! face's global vertex ids alone (the diagonal through its smallest id), and every hex or prism is
-//! split as a cone from its smallest-id vertex.
 
 use std::collections::HashMap;
 

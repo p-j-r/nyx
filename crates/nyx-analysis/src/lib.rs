@@ -120,41 +120,12 @@ pub(crate) fn infer_cell_field_space(
     )))
 }
 
-/// Resolves the [`femcore::mesh::MixedDiscretisation`] matching `result`'s stored fields,
-/// preferring native `discretise_mixed` and falling back to split simplex discretisation only for
-/// legacy pre-mixed results whose cell/DOF arrays match `mesh.discretise()`.
+/// Resolves the native [`femcore::mesh::MixedDiscretisation`] for `mesh`.
 pub(crate) fn resolve_result_mixed(
     mesh: &Mesh,
-    result: &SolveResult,
+    _result: &SolveResult,
 ) -> Result<femcore::mesh::MixedDiscretisation, Error> {
-    use femcore::mesh::cells::CellType;
-    let mixed = nyx_physics::discretise_mixed(mesh)?;
-    if !mixed.is_pure_simplex() {
-        if let Some(sol) = result.solutions.first() {
-            let matches_mixed = if let Some(cf) = sol.cell_fields.first() {
-                cf.nloc > 0 && cf.re.len() == mixed.n_cells() * cf.nloc
-            } else if let Some(f) = sol.fields.first() {
-                let ord = f.sample_order.map(|o| o as usize).unwrap_or_else(|| result.field_sample_order());
-                let comps = f.components.len().max(1);
-                let n1 = mixed.n_points();
-                let n2s = n1 + mixed.n_edges();
-                let n2t = if mixed.dim == 2 {
-                    n2s + mixed.cell_types.iter().filter(|&&t| t == CellType::Quad).count()
-                } else {
-                    n2s + mixed.n_quad_faces() + mixed.cell_types.iter().filter(|&&t| t == CellType::Hex).count()
-                };
-                let expected = if ord <= 1 { n1 } else { n2s };
-                f.values.len() == expected * comps || (ord > 1 && f.values.len() == n2t * comps)
-            } else {
-                true
-            };
-            if !matches_mixed {
-                let simp = nyx_physics::discretise(mesh)?;
-                return femcore::mesh::MixedDiscretisation::from_simplex_mesh(&simp).map_err(Error::invalid);
-            }
-        }
-    }
-    Ok(mixed)
+    nyx_physics::discretise_mixed(mesh)
 }
 
 /// One analysis: a name, a test of whether it applies to a result, and the run, which returns plain JSON data.

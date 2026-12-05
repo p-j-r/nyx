@@ -487,10 +487,10 @@ fn test_sphere_capacitance_native_prism_rational_ie_p1_and_p2() {
 
     // Verify interface potential at r = R_in = 2R equals V_exact(2R) = 0.5 V with zero tangential locking
     let v_p1 = &res_p1.solutions[0].fields[0].values;
-    let sm_p1 = mesh_p1.discretise().unwrap();
+    let md_p1 = mesh_p1.discretise_mixed().unwrap();
     let mut max_if_err_p1 = 0.0_f64;
-    for i in 0..sm_p1.n_points() {
-        let p = sm_p1.point(i);
+    for i in 0..md_p1.n_points() {
+        let p = md_p1.point(i);
         let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
         if (r - r_ie_in).abs() < 1e-4 {
             max_if_err_p1 = max_if_err_p1.max((v_p1[i] - 0.5).abs());
@@ -602,10 +602,10 @@ fn test_monopole_and_dipole_native_quad_prism_hex_rational_ie() {
 
     // Also check L2 relative error of V(r, theta) against (R1 / r) * cos(theta) in the physical annulus [R1, R_in]
     let v_quad = &res_quad.solutions[0].fields[0].values;
-    let sm_quad = mesh_quad.discretise().unwrap();
+    let md_quad = mesh_quad.discretise_mixed().unwrap();
     let (mut l2_diff_sq, mut l2_ref_sq) = (0.0, 0.0);
-    for i in 0..sm_quad.n_points() {
-        let p = sm_quad.point(i);
+    for i in 0..md_quad.n_points() {
+        let p = md_quad.point(i);
         let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
         if r <= r_in + 1e-6 {
             let v_ex = (r1 / r) * (p[0] / r);
@@ -701,10 +701,10 @@ fn test_monopole_and_dipole_native_quad_prism_hex_rational_ie() {
         solve_electrostatics_mixed(&mesh_prism_dip_ref, &spec_dip3_ref).expect("3D Prism dipole reference solve");
     let v_dip3_ref = &res_dip3_ref.solutions[0].fields[0].values;
 
-    let sm_dip3 = mesh_prism_dip.discretise().unwrap();
+    let md_dip3 = mesh_prism_dip.discretise_mixed().unwrap();
     let (mut diff_sq, mut ref_sq) = (0.0, 0.0);
-    for i in 0..sm_dip3.n_points() {
-        let p = sm_dip3.point(i);
+    for i in 0..md_dip3.n_points() {
+        let p = md_dip3.point(i);
         let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
         if r <= r_in + 1e-4 {
             diff_sq += (v_dip3[i] - v_dip3_ref[i]).powi(2);
@@ -758,10 +758,10 @@ fn test_heat_stationary_farfield_robin_and_rational_ie() {
 
     let res_ff = solve_heat_mixed(&mesh, &spec_ff).expect("heat_stationary far_field solve");
     let t_ff = &res_ff.solutions[0].fields[0].values;
-    let sm = mesh.discretise().unwrap();
+    let md = mesh.discretise_mixed().unwrap();
     let mut max_err_ff = 0.0_f64;
-    for i in 0..sm.n_points() {
-        let p = sm.point(i);
+    for i in 0..md.n_points() {
+        let p = md.point(i);
         let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
         let t_exact = t_inf + (t_hot - t_inf) * (r1 / r);
         let rel = (t_ff[i] - t_exact).abs() / (t_hot - t_inf);
@@ -788,8 +788,8 @@ fn test_heat_stationary_farfield_robin_and_rational_ie() {
     let res_ie = solve_heat_mixed(&mesh, &spec_ie).expect("heat_stationary Rational IE solve");
     let t_ie = &res_ie.solutions[0].fields[0].values;
     let mut max_err_ie = 0.0_f64;
-    for i in 0..sm.n_points() {
-        let p = sm.point(i);
+    for i in 0..md.n_points() {
+        let p = md.point(i);
         let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
         if r <= r_in + 1e-5 {
             let t_exact = t_inf + (t_hot - t_inf) * (r1 / r);
@@ -822,6 +822,16 @@ fn build_equatorial_loop_magneto_mesh(
     r_loop_out: f64,
     extra_phys_radii: &[f64],
     r_ie_out: Option<f64>,
+) -> Mesh {
+    build_equatorial_loop_magneto_mesh_mode(r_core, r_loop_out, extra_phys_radii, r_ie_out, false)
+}
+
+fn build_equatorial_loop_magneto_mesh_mode(
+    r_core: f64,
+    r_loop_out: f64,
+    extra_phys_radii: &[f64],
+    r_ie_out: Option<f64>,
+    pure_simplex: bool,
 ) -> Mesh {
     let n_lat = 8; // even so j = 4 is exact equator z = 0
     let n_lon = 16;
@@ -890,7 +900,7 @@ fn build_equatorial_loop_magneto_mesh(
 
     for k in 0..n_tot {
         let dom = if k < n_phys { DOM_PHYS } else { DOM_IE };
-        if k < 2 {
+        if pure_simplex || k < 2 {
             for &[s0, s1, s2] in &tris {
                 let mut pairs = [
                     (s0, vid(k, s0), vid(k + 1, s0)),
@@ -1142,7 +1152,9 @@ fn pure_nedelec_3d_magnetostatics_ams_fgmres_matches_direct_solver() {
     );
 
     // 2. Pure-simplex Discretisation (n_sverts == 0)
-    let simplex = mesh_mixed.discretise().expect("discretise to simplex");
+    assert!(mesh_mixed.discretise().is_err());
+    let mesh_tet = build_equatorial_loop_magneto_mesh_mode(0.4, 1.0, &[1.2, 1.5, 1.8], None, true);
+    let simplex = mesh_tet.discretise().expect("discretise pure-tet mesh to simplex");
     let res_s_dir = nyx_dfs::solve_magnetostatics(&simplex, &spec_dir).expect("simplex direct solve");
     let res_s_iter = nyx_dfs::solve_magnetostatics(&simplex, &spec_iter).expect("simplex AMS-FGMRES solve");
     assert_eq!(

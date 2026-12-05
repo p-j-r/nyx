@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! (Moved from femcore with the solid kernel, whose uniaxial bar is the oracle.)
-//! Meshes with quadrilaterals, hexahedra and prisms are split into simplices; the result must be
-//! conforming, fill the same volume and solve exactly for linear fields.
+//! Native mixed-cell solid verification (`Quad` in 2D, `Hex`/`Prism`/`Hex+Prism` in 3D) and
+//! strict refusal of non-simplex cells in `SimplexMesh::from_cells` and `Mesh::discretise`.
 mod common;
-use femcore::mesh::{SimplexMesh, SplitMode};
-use nyx_sms::*;
-
 use femcore::mesh::cells::{CellMesh as NativeCells, CellType};
+use femcore::mesh::{Mesh, MixedDiscretisation, SimplexMesh};
+use nyx_sms::*;
 use std::collections::HashMap;
 
 // The fixtures below are written in tensor-product vertex order (i + 2 j + 4 k), the way structured generators number the corners of
@@ -182,38 +180,23 @@ fn prism_block(nx: usize, ny: usize, nz: usize, lx: f64, ly: f64, lz: f64) -> Ce
     }
 }
 
-fn volume(m: &SimplexMesh) -> f64 {
-    let g = femcore::fem::geometry(m);
-    g.vol.iter().sum()
-}
-
-/// Every face of a cell is shared by one or two cells; faces used once are exactly the boundary facets.
-fn assert_conforming(m: &SimplexMesh) {
-    let mut faces: HashMap<[u32; 3], usize> = HashMap::new();
-    for c in 0..m.n_cells() {
-        let v = m.cell(c);
-        for skip in 0..4 {
-            let mut f: Vec<u32> = (0..4).filter(|&i| i != skip).map(|i| v[i]).collect();
-            f.sort_unstable();
-            *faces.entry([f[0], f[1], f[2]]).or_insert(0) += 1;
-        }
-    }
-    assert!(faces.values().all(|&n| n <= 2), "a face is shared by more than two cells");
-    let mut boundary: Vec<[u32; 3]> = faces.iter().filter(|(_, &n)| n == 1).map(|(f, _)| *f).collect();
-    let mut given: Vec<[u32; 3]> = (0..m.n_facets())
-        .map(|f| {
-            let mut v = m.facet(f).to_vec();
-            v.sort_unstable();
-            [v[0], v[1], v[2]]
-        })
-        .collect();
-    boundary.sort();
-    given.sort();
-    assert_eq!(boundary, given, "the boundary of the split cells differs from the boundary facets");
+fn check_native_mixed_and_refuse_simplex<const D: usize>(
+    cm: &NativeCells<D>,
+    volume_expected: f64,
+) -> (Mesh, MixedDiscretisation) {
+    assert!(SimplexMesh::from_cells(cm).is_err(), "non-simplex CellMesh<{D}> must fail SimplexMesh::from_cells");
+    let total_vol: f64 = (0..cm.n_cells()).map(|c| cm.measure(c)).sum();
+    assert!((total_vol - volume_expected).abs() < 1e-12 * volume_expected, "volume {total_vol} vs {volume_expected}");
+    let md = MixedDiscretisation::from_cell_mesh(cm).unwrap();
+    md.check().unwrap();
+    md.validate_conforming().unwrap();
+    let mesh = md.to_mesh().unwrap();
+    assert!(mesh.discretise().is_err(), "non-simplex Mesh must fail Mesh::discretise");
+    (mesh, md)
 }
 
 #[test]
-fn quads_become_triangles_and_solve_exactly() {
+fn quads_solve_natively_and_refuse_simplex_split() {
     let (nx, ny) = (6usize, 3usize);
     let vid = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
     let mut points = vec![];
@@ -240,11 +223,11 @@ fn quads_become_triangles_and_solve_exactly() {
     }
     let nq = nx * ny;
     let nm = CellMesh { sdim: 2, points, types: vec![et("quad", 4, quad, vec![1; nq]), et("edg", 2, edg, ed)] };
-    let (m, rep) = SimplexMesh::from_cells_split(&native::<2>(&nm)).unwrap();
-    assert_eq!((rep.quads, m.n_cells()), (nq, 2 * nq));
-    assert!((volume(&m) - 0.2).abs() < 1e-14);
-    assert_eq!(m.boundary_labels(), vec![1, 2, 3, 4]);
-    // uniaxial plane stress: ux = sigma x / E, exact in P2
+    let cm = native::<2>(&nm);
+    assert_eq!(cm.n_cells(), nq);
+    let (mesh, mixed) = check_native_mixed_and_refuse_simplex(&cm, 0.2);
+    assert_eq!(mixed.boundary_labels(), vec![1, 2, 3, 4]);
+    // uniaxial plane stress: ux = sigma x / E, exact in Order2Serendipity
     let mut spec = Problem::new(Study::Static, 2);
     spec.plane = Plane::Stress;
     spec.materials.default.insert("E".into(), 1e9);
@@ -254,16 +237,15 @@ fn quads_become_triangles_and_solve_exactly() {
         Bc { labels: vec![2], kind: BcKind::Fixed { fixed: [false, false, true], values: [0.0; 3] } },
         Bc { labels: vec![4], kind: BcKind::Load([1e6, 0.0, 0.0]) },
     ];
-    let r = solve_solid(&m, &spec).unwrap();
+    let r = solve_solid_mixed(&mesh, &mixed, &spec).unwrap();
     let ux = &r.solutions[0].flat("ux").unwrap();
-    let x = m.dof_coordinates(2);
+    let x = mixed.dof_coordinates_lagrange(2);
     let exact: Vec<f64> = (0..ux.len()).map(|i| 1e6 * x[2 * i] / 1e9).collect();
     assert!(common::maxdiff(ux, &exact) < 1e-12);
 }
 
-fn uniaxial_3d(m: &SimplexMesh, volume_expected: f64) {
-    assert!((volume(m) - volume_expected).abs() < 1e-12 * volume_expected);
-    assert_conforming(m);
+fn uniaxial_3d_mixed(cm: &NativeCells<3>, volume_expected: f64) -> MixedDiscretisation {
+    let (mesh, mixed) = check_native_mixed_and_refuse_simplex(cm, volume_expected);
     let mut spec = Problem::new(Study::Static, 2);
     spec.materials.default.insert("E".into(), 1e9);
     spec.materials.default.insert("nu".into(), 0.0);
@@ -273,43 +255,34 @@ fn uniaxial_3d(m: &SimplexMesh, volume_expected: f64) {
         Bc { labels: vec![5], kind: BcKind::Fixed { fixed: [false, false, true], values: [0.0; 3] } },
         Bc { labels: vec![2], kind: BcKind::Load([1e6, 0.0, 0.0]) },
     ];
-    let r = solve_solid(m, &spec).unwrap();
+    let r = solve_solid_mixed(&mesh, &mixed, &spec).unwrap();
     let ux = &r.solutions[0].flat("ux").unwrap();
-    let x = m.dof_coordinates(2);
+    let x = mixed.dof_coordinates_lagrange(2);
     let exact: Vec<f64> = (0..ux.len()).map(|i| 1e6 * x[3 * i] / 1e9).collect();
     assert!(common::maxdiff(ux, &exact) < 1e-12, "{}", common::maxdiff(ux, &exact));
+    mixed
 }
 
 #[test]
-fn hexahedra_are_split_conformingly() {
+fn hexahedra_solve_natively_and_refuse_simplex_split() {
     let nm = hex_block(3, 2, 2, 1.0, 0.4, 0.3);
-    // star split: vertices at face and cell centres, 24 tetrahedra per hexahedron
-    let (m, rep) = SimplexMesh::from_cells_split_with(&native::<3>(&nm), SplitMode::Star).unwrap();
-    assert_eq!((rep.hexes, rep.boundary_quads, m.n_cells()), (12, 2 * (2 * 2 + 3 * 2 + 3 * 2), 12 * 24));
-    uniaxial_3d(&m, 1.0 * 0.4 * 0.3);
-    assert_eq!(m.boundary_labels(), vec![1, 2, 3, 4, 5, 6]);
-    // minimal split: no new vertices, 6 tetrahedra per hexahedron, 2 triangles per boundary quad
-    let (m, rep) = SimplexMesh::from_cells_split_with(&native::<3>(&nm), SplitMode::Minimal).unwrap();
-    assert_eq!((rep.hexes, m.n_cells(), m.n_facets(), m.n_points()), (12, 12 * 6, 2 * 32, nm.n_points()));
-    uniaxial_3d(&m, 1.0 * 0.4 * 0.3);
-    assert_eq!(m.boundary_labels(), vec![1, 2, 3, 4, 5, 6]);
+    let cm = native::<3>(&nm);
+    assert_eq!((cm.n_cells(), cm.n_facets(), cm.n_points()), (12, 2 * (2 * 2 + 3 * 2 + 3 * 2), nm.n_points()));
+    let mixed = uniaxial_3d_mixed(&cm, 1.0 * 0.4 * 0.3);
+    assert_eq!(mixed.boundary_labels(), vec![1, 2, 3, 4, 5, 6]);
 }
 
 #[test]
-fn prisms_are_split_conformingly() {
+fn prisms_solve_natively_and_refuse_simplex_split() {
     let nm = prism_block(2, 2, 2, 1.0, 0.4, 0.3);
-    let (m, rep) = SimplexMesh::from_cells_split_with(&native::<3>(&nm), SplitMode::Star).unwrap();
-    assert_eq!((rep.prisms, m.n_cells()), (16, 16 * 14));
-    uniaxial_3d(&m, 1.0 * 0.4 * 0.3);
-    let (m, rep) = SimplexMesh::from_cells_split_with(&native::<3>(&nm), SplitMode::Minimal).unwrap();
-    assert_eq!((rep.prisms, m.n_cells(), m.n_points()), (16, 16 * 3, nm.n_points()));
-    uniaxial_3d(&m, 1.0 * 0.4 * 0.3);
+    let cm = native::<3>(&nm);
+    assert_eq!((cm.n_cells(), cm.n_points()), (16, nm.n_points()));
+    let mixed = uniaxial_3d_mixed(&cm, 1.0 * 0.4 * 0.3);
+    assert_eq!(mixed.boundary_labels(), vec![1, 2, 3, 4, 5, 6]);
 }
 
 #[test]
-fn minimal_split_conforms_for_any_vertex_numbering() {
-    // the diagonal rule uses only global vertex numbers, so a scrambled numbering of the same
-    // hexahedral block must still give a conforming split that fills the same volume
+fn mixed_hex_block_conforms_for_any_vertex_numbering() {
     let nm = hex_block(3, 3, 2, 1.0, 1.0, 0.6);
     let n = nm.n_points() as u32;
     for seed in [1u64, 7, 99, 12345] {
@@ -329,15 +302,14 @@ fn minimal_split_conforms_for_any_vertex_numbering() {
             .map(|t| et(&t.name, t.nep, t.elem.iter().map(|&v| perm[v as usize]).collect(), t.dom.clone()))
             .collect();
         let sc = CellMesh { sdim: 3, points, types };
-        let (m, _) = SimplexMesh::from_cells_split_with(&native::<3>(&sc), SplitMode::Minimal).unwrap();
-        assert_eq!(m.n_cells(), 18 * 6);
-        assert!((volume(&m) - 0.6).abs() < 1e-12, "seed {seed}");
-        assert_conforming(&m);
+        let cm = native::<3>(&sc);
+        assert_eq!(cm.n_cells(), 18);
+        let _ = check_native_mixed_and_refuse_simplex(&cm, 0.6);
     }
 }
 
 #[test]
-fn hexahedra_and_prisms_sharing_quad_faces_conform() {
+fn hexahedra_and_prisms_sharing_quad_faces_conform_and_solve_natively() {
     // a hex block on the left (x in [0, 1]) and a prism block on the right (x in [1, 2])
     let h = hex_block(2, 2, 2, 1.0, 0.4, 0.3);
     let p = prism_block(2, 2, 2, 1.0, 0.4, 0.3);
@@ -389,9 +361,14 @@ fn hexahedra_and_prisms_sharing_quad_faces_conform() {
     let pp = p.ty("prism").unwrap();
     types.push(et("prism", 6, pp.elem.iter().map(|v| map[v]).collect(), vec![2; pp.len()]));
     let nm = CellMesh { sdim: 3, points, types };
-    let (m, rep) = SimplexMesh::from_cells_split(&native::<3>(&nm)).unwrap();
-    assert_eq!((rep.hexes, rep.prisms), (8, 16));
-    assert!((volume(&m) - 2.0 * 0.4 * 0.3).abs() < 1e-12);
-    assert_conforming(&m);
-    assert_eq!(m.domain_labels(), vec![1, 2]);
+    let cm = native::<3>(&nm);
+    assert_eq!(
+        (
+            cm.types.iter().filter(|&&t| t == CellType::Hex).count(),
+            cm.types.iter().filter(|&&t| t == CellType::Prism).count(),
+        ),
+        (8, 16)
+    );
+    let mixed = uniaxial_3d_mixed(&cm, 2.0 * 0.4 * 0.3);
+    assert_eq!(mixed.domain_labels(), vec![1, 2]);
 }

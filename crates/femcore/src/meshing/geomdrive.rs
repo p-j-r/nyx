@@ -105,6 +105,14 @@ impl MeshedGeom {
         }
     }
 
+    /// The native mixed discretisation view of this meshed model (without splitting any non-simplex cells).
+    pub fn discretise_mixed(&self) -> Result<crate::mesh::MixedDiscretisation, String> {
+        match &self.cells {
+            Some(m) => m.discretise_mixed(),
+            None => crate::mesh::MixedDiscretisation::from_simplex_mesh(&self.mesh),
+        }
+    }
+
     /// The domain label of a region.
     pub fn domain(&self, region: &str) -> Option<i32> {
         self.labels.domain(region)

@@ -96,42 +96,13 @@ impl TransferredField {
         (LagrangeSpace::Order2Serendipity, dm_ser)
     }
 
-    fn matches_mixed(&self, m: &crate::MixedDiscretisation) -> bool {
-        use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
-        let ncomp = self.components.max(1);
-        if !self.values.is_empty() {
-            let spaces = if self.order <= 1 {
-                &[LagrangeSpace::Order1][..]
-            } else {
-                &[LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor][..]
-            };
-            if spaces.iter().any(|&sp| self.values.len() == MixedLagrangeDofMap::new(m, sp).n_dofs * ncomp) {
-                return true;
-            }
-        }
-        if let Some(cf) = self.cell_fields.first() {
-            let spaces = if self.order <= 1 {
-                &[LagrangeSpace::Order1][..]
-            } else {
-                &[LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor][..]
-            };
-            return cf.re.len() == m.n_cells() * cf.nloc && spaces.iter().any(|&sp| cf.nloc == m.max_lagrange_nloc(sp));
-        }
-        true
-    }
-
     /// Returns the source [`crate::MixedDiscretisation`], reusing `self.mixed_discretisation` when provided or
-    /// resolving cleanly across native mixed and pre-3B-2c simplex-projected results.
+    /// discretising `self.mesh` natively.
     pub fn source_mixed(&self) -> Result<Arc<crate::MixedDiscretisation>, Error> {
         if let Some(m) = &self.mixed_discretisation {
             return Ok(m.clone());
         }
-        let m = crate::discretise_mixed(&self.mesh)?;
-        if m.is_pure_simplex() || self.matches_mixed(&m) {
-            return Ok(Arc::new(m));
-        }
-        let simp = self.source()?;
-        crate::MixedDiscretisation::from_simplex_mesh(&simp).map(Arc::new).map_err(Error::invalid)
+        crate::discretise_mixed(&self.mesh).map(Arc::new)
     }
 
     /// The field at the local nodes of every cell of `target` (`nloc(order)` per cell, `components` interleaved), each node read only in

@@ -358,6 +358,17 @@ fn label_areas(mesh: &femcore::mesh::SimplexMesh) -> std::collections::BTreeMap<
         .collect()
 }
 
+fn mixed_label_areas(
+    md: &femcore::mesh::MixedDiscretisation,
+) -> std::collections::BTreeMap<i32, f64> {
+    let cm = md.to_cell_mesh::<2>().unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    for c in 0..cm.n_cells() {
+        *out.entry(cm.label[c]).or_insert(0.0) += cm.measure(c);
+    }
+    out
+}
+
 fn structured(plan: MeshPlan) -> MeshPlan {
     MeshPlan {
         pml: femcore::meshing::PmlMode::Structured,
@@ -379,10 +390,13 @@ fn structured_layers_have_the_labels_areas_and_walls_of_the_inline_ones() {
     let st = mesh_model(&m.list, &structured(MeshPlan::simple(0.25))).unwrap();
     // Default `MeshPlan::simple` (`PmlMode::Auto`) selects structured layers automatically
     let auto_st = mesh_model(&m.list, &MeshPlan::simple(0.25)).unwrap();
-    assert_eq!(auto_st.mesh.cells, st.mesh.cells);
+    let st_md = st.discretise_mixed().unwrap();
+    let auto_md = auto_st.discretise_mixed().unwrap();
+    st_md.check().unwrap();
+    assert_eq!(auto_md.cell_conn, st_md.cell_conn);
     // the same names mean the same numbers, and each piece fills the same area
     assert_eq!(st.labels, inline.labels);
-    let (ai, as_) = (label_areas(&inline.mesh), label_areas(&st.mesh));
+    let (ai, as_) = (label_areas(&inline.mesh), mixed_label_areas(&st_md));
     assert_eq!(
         ai.keys().collect::<Vec<_>>(),
         as_.keys().collect::<Vec<_>>()
@@ -399,21 +413,18 @@ fn structured_layers_have_the_labels_areas_and_walls_of_the_inline_ones() {
             && st.pml_materials(3.0).len() == inline.pml_materials(3.0).len()
     );
     // every outer edge has exactly one facet, interior edges none, and the facets carry the labels of the inline mesh's walls
-    let fc = |mesh: &femcore::mesh::SimplexMesh| {
-        let mut count = std::collections::HashMap::new();
-        for c in 0..mesh.n_cells() {
-            let v = mesh.cell(c);
-            for k in 0..3 {
-                let (a, b) = (v[k].min(v[(k + 1) % 3]), v[k].max(v[(k + 1) % 3]));
-                *count.entry((a, b)).or_insert(0usize) += 1;
-            }
+    let mut count = std::collections::HashMap::new();
+    for c in 0..st_md.n_cells() {
+        let v = st_md.cell(c);
+        let nv = v.len();
+        for k in 0..nv {
+            let (a, b) = (v[k].min(v[(k + 1) % nv]), v[k].max(v[(k + 1) % nv]));
+            *count.entry((a, b)).or_insert(0usize) += 1;
         }
-        count
-    };
-    let count = fc(&st.mesh);
+    }
     let mut seen = BTreeSet::new();
-    for f in 0..st.mesh.n_facets() {
-        let v = st.mesh.facet(f);
+    for f in 0..st_md.n_facets() {
+        let v = st_md.facet(f);
         let key = (v[0].min(v[1]), v[0].max(v[1]));
         assert_eq!(count[&key], 1, "a facet on an interior edge");
         assert!(seen.insert(key), "a facet twice");
@@ -424,22 +435,22 @@ fn structured_layers_have_the_labels_areas_and_walls_of_the_inline_ones() {
         "an outer edge without a facet"
     );
     assert_eq!(
-        labels(&st.mesh).1,
+        st_md.boundary_labels().into_iter().collect::<BTreeSet<_>>(),
         labels(&inline.mesh).1,
         "the same boundary numbers"
     );
     // four layers across the thickness on the right: the x coordinates beyond the window are 4 distinct values
-    let mut xs: Vec<f64> = (0..st.mesh.n_points())
-        .map(|i| st.mesh.points[2 * i])
+    let mut xs: Vec<f64> = (0..st_md.n_points())
+        .map(|i| st_md.points[2 * i])
         .filter(|&x| x > 1.5 + 1e-9)
         .collect();
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     xs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     assert_eq!(xs.len(), 4, "{xs:?}");
     assert!((xs[3] - 2.0).abs() < 1e-12);
-    // no cell is inverted
-    let q = mesh_quality_of(&st.mesh);
-    assert!(q > 0.0, "worst cell quality {q}");
+    // no cell has non-positive area
+    let st_cm = st_md.to_cell_mesh::<2>().unwrap();
+    assert!((0..st_cm.n_cells()).all(|c| st_cm.measure(c) > 0.0));
 }
 
 #[test]
@@ -447,17 +458,22 @@ fn structured_layers_follow_an_adaptive_window() {
     let m = boxed_pml();
     let plan = structured(MeshPlan::adaptive(0.25, 0.5));
     let st = mesh_model(&m.list, &plan).unwrap();
+    let st_md = st.discretise_mixed().unwrap();
+    st_md.check().unwrap();
     let inline = mesh_model(&m.list, &inline_pml(MeshPlan::adaptive(0.25, 0.5))).unwrap();
-    assert_eq!(labels(&st.mesh).0, labels(&inline.mesh).0);
-    let (ai, as_) = (label_areas(&inline.mesh), label_areas(&st.mesh));
+    assert_eq!(
+        st_md.domain_labels().into_iter().collect::<BTreeSet<_>>(),
+        labels(&inline.mesh).0
+    );
+    let (ai, as_) = (label_areas(&inline.mesh), mixed_label_areas(&st_md));
     for (l, a) in &ai {
         assert!((a - as_[l]).abs() < 1e-8, "label {l}: {a} vs {}", as_[l]);
     }
     // the physical window kept its refinement; the layers are one quad column per boundary edge, so there are far fewer layer cells
     assert!(
-        st.mesh.n_cells() <= inline.mesh.n_cells(),
+        st_md.n_cells() <= inline.mesh.n_cells(),
         "{} vs {}",
-        st.mesh.n_cells(),
+        st_md.n_cells(),
         inline.mesh.n_cells()
     );
 }
@@ -628,8 +644,12 @@ fn native_structured_layers_keep_their_quadrilaterals_and_split_to_the_simplex_m
         report.physical_cells,
         "the window stays triangles"
     );
-    // the cut mesh is the native one with each quadrilateral in two
-    assert_eq!(split.mesh.n_cells(), tris.len() + 2 * quads.len());
+    // `split.mesh` holds the physical triangle core while the uncut mixed view holds triangles + layer quads without splitting
+    assert_eq!(split.mesh.n_cells(), tris.len());
+    let mixed = split.discretise_mixed().unwrap();
+    mixed.check().unwrap();
+    assert_eq!(mixed.n_cells(), tris.len() + quads.len());
+    assert!(split.into_exchange_mesh().unwrap().discretise().is_err());
     // the layer quadrilaterals have positive area (native order is counter-clockwise: 0, 1, 2, 3) and the labels geom gave the pieces
     for &q in &quads {
         let v = cells.cell(q);
@@ -648,7 +668,7 @@ fn native_structured_layers_keep_their_quadrilaterals_and_split_to_the_simplex_m
             area > 0.0,
             "quadrilateral {q} has area {area} (counter-clockwise)"
         );
-        assert!(split.mesh.cell_labels.contains(&cells.label[q]));
+        assert!(mixed.cell_labels.contains(&cells.label[q]));
     }
 }
 

@@ -20,7 +20,7 @@ use femcore::meshing::{mesh_model, MeshPlan};
 use geom::expr::Expr;
 use geom::model::Model;
 use geom::select::Selector;
-use nyx_dfs::{solve_electrostatics, Bc, BcKind, Dfs, Problem, Study, EPS0};
+use nyx_dfs::{solve_electrostatics, solve_electrostatics_mixed, Bc, BcKind, Dfs, Problem, Study, EPS0};
 use nyx_physics::{CapacitanceMatrixData, Ctx, Error, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,11 +30,11 @@ const TERM_LABEL: i32 = 1;
 const OUTER_LABEL: i32 = 2;
 const TOP_BOT_LABEL: i32 = 3;
 
-/// Builds a 3D conforming mesh of the region between an inner conducting sphere of radius `r_sphere`
+/// Builds a 3D native hexahedral mesh of the region between an inner conducting sphere of radius `r_sphere`
 /// (boundary label `TERM_LABEL = 1`, with isoparametric P2 mid-edge nodes projected onto `r = r_sphere`)
 /// and an outer cube `[-l_box, l_box]^3` (`l_box = 2 * r_sphere`, lateral walls label `OUTER_LABEL = 2`,
 /// top/bottom `z = +/- l_box` walls label `TOP_BOT_LABEL = 3`).
-fn build_sphere_in_box_mesh(r_sphere: f64, l_box: f64, n_side: usize, n_rad: usize) -> SimplexMesh {
+fn build_sphere_in_box_mesh(r_sphere: f64, l_box: f64, n_side: usize, n_rad: usize) -> Mesh {
     // 1. Enumerate unique surface nodes on the 6 faces of the integer cube [0..=n_side]^3
     let m = n_side;
     let mut grid_to_surf: BTreeMap<(usize, usize, usize), usize> = BTreeMap::new();
@@ -131,25 +131,30 @@ fn build_sphere_in_box_mesh(r_sphere: f64, l_box: f64, n_side: usize, n_rad: usi
         cm.push_facet(&[vid(n_rad, s0), vid(n_rad, s1), vid(n_rad, s2), vid(n_rad, s3)], out_lab);
     }
 
-    let (mut mesh, _) = SimplexMesh::from_cells_split(&cm).unwrap();
-
-    // Project mid-edge geometry nodes of inner-sphere edges (both vertices in 0..n_s) onto r = r_sphere
-    let mut edge_nodes = Vec::new();
-    for &(u, v) in mesh.edges() {
-        if (u as usize) < n_s && (v as usize) < n_s {
-            let pu = mesh.point(u as usize);
-            let pv = mesh.point(v as usize);
-            let mx = 0.5 * (pu[0] + pv[0]);
-            let my = 0.5 * (pu[1] + pv[1]);
-            let mz = 0.5 * (pu[2] + pv[2]);
-            let mr = (mx * mx + my * my + mz * mz).sqrt();
-            if mr > 1.0e-18 {
-                let sc = r_sphere / mr;
-                edge_nodes.push(([u, v], [mx * sc, my * sc, mz * sc]));
-            }
+    // Project mid-edge geometry nodes of inner-sphere surface edges (vertices in 0..n_s) onto r = r_sphere
+    let mut inner_edges = BTreeSet::new();
+    for &(_is_z, [s0, s1, s2, s3]) in &quads {
+        for (u, v) in [(s0, s1), (s1, s2), (s2, s3), (s3, s0)] {
+            let (u, v) = (u as u32, v as u32);
+            inner_edges.insert([u.min(v), u.max(v)]);
         }
     }
-    mesh.set_edge_nodes(&edge_nodes);
+    let mut edge_nodes = Vec::with_capacity(inner_edges.len());
+    for [u, v] in inner_edges {
+        let pu = cm.points[u as usize];
+        let pv = cm.points[v as usize];
+        let mx = 0.5 * (pu[0] + pv[0]);
+        let my = 0.5 * (pu[1] + pv[1]);
+        let mz = 0.5 * (pu[2] + pv[2]);
+        let mr = (mx * mx + my * my + mz * mz).sqrt();
+        if mr > 1.0e-18 {
+            let sc = r_sphere / mr;
+            edge_nodes.push(([u, v], [mx * sc, my * sc, mz * sc]));
+        }
+    }
+    cm.set_edge_nodes(edge_nodes);
+    let mesh = Mesh::D3(cm);
+    assert!(mesh.discretise().is_err(), "Hex sphere mesh must be refused by strict pure-simplex discretise");
     mesh
 }
 
@@ -243,7 +248,7 @@ fn isolated_sphere_and_disk_in_tight_2r_box_achieve_sub_025_percent_error_and_th
                 kind: BcKind::FarField { order: 2, decay_power: 1.0, center: None },
             },
         ];
-        let res = solve_electrostatics(&mesh, &prob).unwrap();
+        let res = solve_electrostatics_mixed(&mesh, &prob).unwrap();
         let cap = CapacitanceMatrixData::of(&res).unwrap();
         let mut bits: Vec<u64> = vec![cap.maxwell_matrix_f[0][0].to_bits()];
         for &v in res.solutions[0].fields[0].values.iter().step_by(11) {
@@ -266,7 +271,7 @@ fn isolated_sphere_and_disk_in_tight_2r_box_achieve_sub_025_percent_error_and_th
         Bc { labels: vec![TERM_LABEL], kind: BcKind::Terminal("sphere".into()) },
         Bc { labels: vec![TOP_BOT_LABEL], kind: BcKind::Ground },
     ];
-    let res_sphere_neumann = solve_electrostatics(&sphere_mesh, &prob_sphere_neumann).unwrap();
+    let res_sphere_neumann = solve_electrostatics_mixed(&sphere_mesh, &prob_sphere_neumann).unwrap();
     let c_sphere_neumann = CapacitanceMatrixData::of(&res_sphere_neumann).unwrap().maxwell_matrix_f[0][0];
     let err_sphere_neumann = (c_sphere_neumann - c_sphere_exact).abs() / c_sphere_exact;
 
@@ -280,7 +285,7 @@ fn isolated_sphere_and_disk_in_tight_2r_box_achieve_sub_025_percent_error_and_th
             kind: BcKind::FarField { order: 1, decay_power: 1.0, center: None },
         },
     ];
-    let res_sphere_ff1 = solve_electrostatics(&sphere_mesh, &prob_sphere_ff1).unwrap();
+    let res_sphere_ff1 = solve_electrostatics_mixed(&sphere_mesh, &prob_sphere_ff1).unwrap();
     let c_sphere_ff1 = CapacitanceMatrixData::of(&res_sphere_ff1).unwrap().maxwell_matrix_f[0][0];
     let err_sphere_ff1 = (c_sphere_ff1 - c_sphere_exact).abs() / c_sphere_exact;
 
@@ -294,7 +299,7 @@ fn isolated_sphere_and_disk_in_tight_2r_box_achieve_sub_025_percent_error_and_th
             kind: BcKind::FarField { order: 2, decay_power: 1.0, center: None },
         },
     ];
-    let res_sphere_ff2 = solve_electrostatics(&sphere_mesh, &prob_sphere_ff2).unwrap();
+    let res_sphere_ff2 = solve_electrostatics_mixed(&sphere_mesh, &prob_sphere_ff2).unwrap();
     let c_sphere_ff2 = CapacitanceMatrixData::of(&res_sphere_ff2).unwrap().maxwell_matrix_f[0][0];
     let err_sphere_ff2 = (c_sphere_ff2 - c_sphere_exact).abs() / c_sphere_exact;
 
@@ -408,7 +413,7 @@ fn isolated_sphere_and_disk_in_tight_2r_box_achieve_sub_025_percent_error_and_th
             kind: BcKind::FarField { order: 2, decay_power: 1.0, center: Some([0.0, 0.0, 0.0]) },
         },
     ];
-    let res_2t = solve_electrostatics(&sphere_mesh, &prob_2t).unwrap();
+    let res_2t = solve_electrostatics_mixed(&sphere_mesh, &prob_2t).unwrap();
     let cap_2t = CapacitanceMatrixData::of(&res_2t).unwrap();
     let sym_err = (cap_2t.maxwell_matrix_f[0][1] - cap_2t.maxwell_matrix_f[1][0]).abs() / cap_2t.maxwell_matrix_f[0][0];
     assert!(sym_err < 1.0e-14, "symmetry error {sym_err:e} exceeds 1e-14");

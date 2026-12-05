@@ -183,7 +183,7 @@ pub fn compute_min_pml_scaled_jacobian<const D: usize>(
 }
 
 /// Replaces or extrudes the absorbing layers of a meshed model (`2D` or `3D`), keeping the uncut
-/// `CellMesh` in `MeshedGeom::cells` and splitting `MeshedGeom::mesh` for legacy simplex callers.
+/// `CellMesh` in `MeshedGeom::cells` and the physical simplex core in `MeshedGeom::mesh`.
 pub fn structured_pml(g: MeshedGeom) -> Result<(MeshedGeom, PmlReport), String> {
     structured_pml_with_curved(g, false)
 }
@@ -199,14 +199,14 @@ pub fn structured_pml_with_curved(
     let ev = g.eval.clone();
     let labels = g.labels.clone();
     let warnings = g.warnings.clone();
-    match structured_pml_native_with_curved(g, curved)? {
-        Native::Unchanged(g, report) => Ok((g, report)),
-        Native::Cells(cells, report) => {
-            let (mesh, _) = SimplexMesh::from_cells_split(&cells)?;
-            mesh.check()?;
+    match structured_pml_native_with_curved_inner(g, curved)? {
+        (Native::Unchanged(g, report), _) => Ok((g, report)),
+        (Native::Cells(cells, report), Some(phys_mesh)) => {
+            phys_mesh.check()?;
+            MixedDiscretisation::from_cell_mesh(&cells)?.check()?;
             Ok((
                 MeshedGeom {
-                    mesh,
+                    mesh: phys_mesh,
                     cells: Some(Mesh::D2(cells)),
                     labels,
                     eval: ev,
@@ -215,6 +215,7 @@ pub fn structured_pml_with_curved(
                 report,
             ))
         }
+        (Native::Cells(_, _), None) => unreachable!(),
     }
 }
 
@@ -236,12 +237,19 @@ pub fn structured_pml_native(g: MeshedGeom) -> Result<Native, String> {
 /// Builds uncut 2D mixed `Tri` + `Quad` structured absorbing layers across Cartesian, Cylindrical
 /// Annulus, and Axisymmetric Spherical Semicircle topologies (both `Outward` and `Inward`).
 pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<Native, String> {
+    structured_pml_native_with_curved_inner(g, curved).map(|(native, _)| native)
+}
+
+fn structured_pml_native_with_curved_inner(
+    g: MeshedGeom,
+    curved: bool,
+) -> Result<(Native, Option<SimplexMesh>), String> {
     let ev = g.eval.clone();
     validate_pml_ray_invariance(&ev)?;
     let pieces = ev.pml_regions();
     if pieces.is_empty() {
         let n = g.mesh.n_cells();
-        return Ok(Native::Unchanged(g, PmlReport::empty(n)));
+        return Ok((Native::Unchanged(g, PmlReport::empty(n)), None));
     }
     if g.mesh.dim != 2 {
         return Err("2D structured absorbing layers require a 2D mesh".into());
@@ -415,7 +423,7 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
             layers3: [[0; 2]; 3],
             min_pml_scaled_jacobian,
         };
-        return Ok(Native::Cells(built.mesh, report));
+        return Ok((Native::Cells(built.mesh, report), Some(phys)));
     }
 
     // ------------------------------------------------------------------ 2. 2D Planar Cylindrical Annulus
@@ -504,7 +512,7 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
             layers3: [[0; 2]; 3],
             min_pml_scaled_jacobian,
         };
-        return Ok(Native::Cells(built.mesh, report));
+        return Ok((Native::Cells(built.mesh, report), Some(phys)));
     }
 
     // ------------------------------------------------------------------ 3. 2D Cartesian & 2D Axisymmetric Cylindrical
@@ -646,7 +654,7 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
         layers3: [[0; 2]; 3],
         min_pml_scaled_jacobian,
     };
-    Ok(Native::Cells(built.mesh, report))
+    Ok((Native::Cells(built.mesh, report), Some(phys)))
 }
 
 fn single_cell_owners(cm: &CellMesh<2>) -> BTreeMap<[u32; 4], u32> {

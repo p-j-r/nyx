@@ -17,4 +17,4 @@ Meshes remain natively mixed (`Tri`/`Quad` in 2D; `Tet`/`Prism`/`Hex` in 3D, wit
 ## Constraints & Rules
 - Enforce exact discrete de Rham cohomology (`||K G||_inf < 1e-13`), lockstep curvilinear shells, and `Evaluated::validate_pml_ray_invariance`.
 - Physical vertex and cell IDs must stay unchanged when structured PML layers are appended.
-- In Phase 3, `MixedToSimplexProjector` and public `femcore::mesh::SimplexMesh` are retired once all solvers, `nyx-analysis`, `h5io`, and `app` read native `CellMesh`/`MixedDiscretisation` directly (retaining only private `adapt::work::Work2/Work3`).
+- Phase 3 is complete: `MixedToSimplexProjector`, `SimplexMesh::from_cells_split*`, `SplitMode`, and `SplitReport` are retired; `nyx-dfs`, `nyx-sms`, `nyx-ems`, `nyx-analysis`, and `h5io` read and write native `CellMesh`/`MixedDiscretisation` directly, while `SimplexMesh::from_cells` / `Mesh::discretise` strictly accept pure `Tri`/`Tet` meshes for simplex-only algorithms (`cdt3d`, `adapt`, `dwr`, `sensitivity`, `eme`, `fdtd`, `nonlinear`, `qnm`, and simplex fast paths).

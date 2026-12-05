@@ -176,11 +176,11 @@ impl MeshedModel {
         &self.prepared
     }
 
-    /// The mesh in the numbering the plots read (vertices, edges, P2 dofs): the exchange mesh cut into simplices, as every solve sees it.
-    /// What a front-end draws results on.
+    /// Pure-simplex solver view (`Tri` in 2D, `Tet` in 3D); panics on mixed meshes containing
+    /// `Quad`, `Prism`, or `Hex` cells (use [`MeshedModel::mixed_mesh`] instead).
     pub fn solver_mesh(&self) -> Arc<femcore::mesh::SimplexMesh> {
         self.solver
-            .get_or_init(|| Arc::new(self.mesh.discretise().expect("a mesh the mesher made can be discretised")))
+            .get_or_init(|| Arc::new(self.mesh.discretise().expect("solver_mesh requires a pure-simplex mesh")))
             .clone()
     }
 
@@ -204,18 +204,9 @@ impl MeshedModel {
             .clone()
     }
 
-    /// Returns the [`femcore::mesh::MixedDiscretisation`] matching `result`'s stored field/cell-field sizes:
-    /// native `self.mixed_mesh()` for pure-simplex or native mixed results, falling back to wrapped
-    /// `self.solver_mesh()` only for pre-Stage-3B-2c simplex-projected solver results on mixed meshes.
-    pub fn result_mixed_mesh(&self, result: &nyx_physics::SolveResult) -> Arc<femcore::mesh::MixedDiscretisation> {
-        let mixed = self.mixed_mesh();
-        if mixed.is_pure_simplex() || result_matches_mixed(&mixed, result) {
-            return mixed;
-        }
-        Arc::new(
-            femcore::mesh::MixedDiscretisation::from_simplex_mesh(&self.solver_mesh())
-                .expect("a solver mesh the mesher made wraps as MixedDiscretisation"),
-        )
+    /// Returns the mixed discretisation matching `result`.
+    pub fn result_mixed_mesh(&self, _result: &nyx_physics::SolveResult) -> Arc<femcore::mesh::MixedDiscretisation> {
+        self.mixed_mesh()
     }
 
     /// Canonical BLAKE3 digest (`blake3:...`) of the discretised mesh, cached on first demand.
@@ -908,44 +899,7 @@ impl MeshedModel {
     }
 }
 
-fn result_matches_mixed(mixed: &femcore::mesh::MixedDiscretisation, result: &nyx_physics::SolveResult) -> bool {
-    use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
-    for sol in &result.solutions {
-        for cf in &sol.cell_fields {
-            let ord = cf.sample_order.unwrap_or(result.order) as usize;
-            let spaces = if ord <= 1 {
-                &[LagrangeSpace::Order1][..]
-            } else {
-                &[LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor][..]
-            };
-            if cf.re.len() != mixed.n_cells() * cf.nloc
-                || !spaces.iter().any(|&sp| cf.nloc == mixed.max_lagrange_nloc(sp))
-            {
-                return false;
-            }
-        }
-        for f in &sol.fields {
-            let nc = f.components.len().max(1);
-            if !f.values.len().is_multiple_of(nc) {
-                return false;
-            }
-            let nd = f.values.len() / nc;
-            let ord = f.sample_order.unwrap_or(result.order) as usize;
-            let spaces = if ord <= 1 {
-                &[LagrangeSpace::Order1][..]
-            } else {
-                &[LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor][..]
-            };
-            if !spaces.iter().any(|&sp| nd == MixedLagrangeDofMap::new(mixed, sp).n_dofs) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Resolves the snapshot's primary mixed discretisation and any per-physics own discretisations,
-/// staying consistent with pre-3B-2c simplex-projected solver results until all solvers emit native mixed fields.
+/// Resolves the snapshot's primary mixed discretisation and any per-physics own discretisations.
 pub(crate) fn snapshot_mixed_mesh(
     model: &Arc<MeshedModel>,
     results: &[(String, &nyx_physics::SolveResult)],

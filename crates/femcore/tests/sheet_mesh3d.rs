@@ -415,8 +415,26 @@ fn suspended_airbridge_sheet_preserved_under_structured_pml_for_both_z_coarsen_m
         let vac_dom = g.domain("vacuum").unwrap();
         let sub_dom = g.domain("substrate").unwrap();
 
-        // Build tet face incidence map and check strictly positive tet volumes
+        // Check full mixed mesh (Tet + Prism + Hex) has strictly positive measures and exact full volume
+        let md = g.discretise_mixed().unwrap();
+        md.check().unwrap();
+        let cm = md.to_cell_mesh::<3>().unwrap();
         let mut total_vol = 0.0;
+        for c in 0..cm.n_cells() {
+            let vol = cm.measure(c);
+            assert!(
+                vol > 0.0,
+                "z_coarsen={z_coarsen}: non-positive cell {c} ({:?}) vol={vol:e}",
+                cm.types[c]
+            );
+            total_vol += vol;
+        }
+        assert!(
+            (total_vol - total_vol_expected).abs() < 1e-10 * total_vol_expected,
+            "z_coarsen={z_coarsen}: vol {total_vol:e} vs {total_vol_expected:e}"
+        );
+
+        // Build physical tet face incidence map and check strictly positive physical tet volumes
         let mut tet_faces: HashMap<[u32; 3], Vec<i32>> = HashMap::new();
         for c in 0..g.mesh.n_cells() {
             let v = g.mesh.cell(c);
@@ -439,7 +457,6 @@ fn suspended_airbridge_sheet_preserved_under_structured_pml_for_both_z_coarsen_m
                 det > 0.0,
                 "z_coarsen={z_coarsen}: non-positive tet {c} det={det:e}"
             );
-            total_vol += det / 6.0;
             for skip in 0..4 {
                 let mut f = [0u32; 3];
                 let mut k = 0;
@@ -453,10 +470,6 @@ fn suspended_airbridge_sheet_preserved_under_structured_pml_for_both_z_coarsen_m
                 tet_faces.entry(f).or_default().push(g.mesh.cell_labels[c]);
             }
         }
-        assert!(
-            (total_vol - total_vol_expected).abs() < 1e-10 * total_vol_expected,
-            "z_coarsen={z_coarsen}: vol {total_vol:e} vs {total_vol_expected:e}"
-        );
 
         // Verify suspended `airbridge` (`la == lb == vac_dom`) facets survived `structured_pml = true` intact
         let bridge_labs = g.boundary("airbridge");

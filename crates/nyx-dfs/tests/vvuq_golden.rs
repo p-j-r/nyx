@@ -17,6 +17,57 @@ fn golden_dir() -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
 }
 
+/// Test-local Dompierre minimal hex->tet split so frozen `es3d_curved_coax` goldens stay bit-comparable.
+fn split_hex_shell_to_tets(cm: &CellMesh<3>) -> SimplexMesh {
+    const HEX_FACES: [[usize; 4]; 6] =
+        [[0, 2, 4, 6], [1, 3, 5, 7], [0, 1, 4, 5], [2, 3, 6, 7], [0, 1, 2, 3], [4, 5, 6, 7]];
+    let quad_tris = |cyc: [u32; 4]| -> [[u32; 3]; 2] {
+        let m = (0..4).min_by_key(|&i| cyc[i]).unwrap();
+        let c = |k: usize| cyc[(m + k) % 4];
+        [[c(0), c(1), c(2)], [c(0), c(2), c(3)]]
+    };
+    let orient_tet = |pts: &[f64], mut tet: [u32; 4]| -> [u32; 4] {
+        let p = |v: u32| [pts[v as usize * 3], pts[v as usize * 3 + 1], pts[v as usize * 3 + 2]];
+        let (p0, p1, p2, p3) = (p(tet[0]), p(tet[1]), p(tet[2]), p(tet[3]));
+        let (u, v, w) = (
+            [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+            [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+            [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]],
+        );
+        let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0])
+            + u[2] * (v[0] * w[1] - v[1] * w[0]);
+        if det < 0.0 {
+            tet.swap(2, 3);
+        }
+        tet
+    };
+    let points: Vec<f64> = cm.points.iter().flat_map(|p| p.iter().copied()).collect();
+    let (mut cells, mut cell_labels) = (Vec::new(), Vec::new());
+    for c in 0..cm.n_cells() {
+        assert_eq!(cm.types[c], CellType::Hex);
+        let vs = cm.cell(c);
+        let r = [vs[0], vs[1], vs[3], vs[2], vs[4], vs[5], vs[7], vs[6]];
+        let v0 = (0..r.len()).min_by_key(|&k| r[k]).unwrap();
+        for f in &HEX_FACES {
+            if !f.contains(&v0) {
+                for tr in quad_tris([r[f[0]], r[f[1]], r[f[3]], r[f[2]]]) {
+                    cells.extend_from_slice(&orient_tet(&points, [r[v0], tr[0], tr[1], tr[2]]));
+                    cell_labels.push(cm.label[c]);
+                }
+            }
+        }
+    }
+    let (mut facets, mut facet_labels) = (Vec::new(), Vec::new());
+    for f in 0..cm.n_facets() {
+        let fv = cm.facet(f);
+        for tr in quad_tris([fv[0], fv[1], fv[2], fv[3]]) {
+            facets.extend_from_slice(&tr);
+            facet_labels.push(cm.facet_label[f]);
+        }
+    }
+    SimplexMesh::new(3, points, cells, cell_labels, facets, facet_labels)
+}
+
 fn assert_json_value_close(path: &str, want: &Value, got: &Value, scale: f64, tol: f64, errs: &mut Vec<String>) {
     match (want, got) {
         (Value::Number(a), Value::Number(b)) => {
@@ -138,7 +189,8 @@ fn build_curved_spherical_shell_golden(r_in: f64, r_out: f64, m: usize, n_r: usi
         cm.push_facet(&[vid(0, s0), vid(0, s3), vid(0, s2), vid(0, s1)], 1);
         cm.push_facet(&[vid(n_r, s0), vid(n_r, s1), vid(n_r, s2), vid(n_r, s3)], 2);
     }
-    let mut sm = SimplexMesh::from_cells(&cm).unwrap();
+    assert!(SimplexMesh::from_cells(&cm).is_err());
+    let mut sm = split_hex_shell_to_tets(&cm);
     let mut en = Vec::new();
     for &(va, vb) in sm.edges() {
         let pa = sm.point(va as usize);

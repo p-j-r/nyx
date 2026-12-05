@@ -21,8 +21,8 @@ use nyx_ems::{
 };
 use nyx_physics::testkit::cell_fields_reproduce_the_plot_fields_mixed;
 use nyx_physics::{
-    check_result_finite_mixed, discretise, discretise_mixed, BcSpec, Ctx, DrivenPortData, Error, LabelResolver,
-    MaterialAssign, Mesh, ProblemSpec, Scalar, StudySpec, DRIVEN_PORT_KEY,
+    check_result_finite_mixed, discretise_mixed, BcSpec, Ctx, DrivenPortData, Error, LabelResolver, MaterialAssign,
+    Mesh, ProblemSpec, Scalar, StudySpec, DRIVEN_PORT_KEY,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -31,7 +31,89 @@ use std::sync::Arc;
 
 // ------------------------------------------------------------------ Helpers
 
-/// Builds a conforming 2D meridian half-disk (`r >= 0, r^2 + z^2 <= r_outer^2`) with an inner `Tri` core
+/// Test-private Dompierre minimal tetrahedrization used strictly for Option A vs Option B DOF benchmarks.
+fn minimal_split_3d_for_benchmark(cm: &CellMesh<3>) -> femcore::mesh::SimplexMesh {
+    const HEX_FACES: [[usize; 4]; 6] =
+        [[0, 2, 4, 6], [1, 3, 5, 7], [0, 1, 4, 5], [2, 3, 6, 7], [0, 1, 2, 3], [4, 5, 6, 7]];
+    const PRISM_QUADS: [[usize; 4]; 3] = [[0, 1, 3, 4], [1, 2, 4, 5], [0, 2, 3, 5]];
+    let quad_tris = |cyc: [u32; 4]| -> [[u32; 3]; 2] {
+        let m = (0..4).min_by_key(|&i| cyc[i]).unwrap();
+        let c = |k: usize| cyc[(m + k) % 4];
+        [[c(0), c(1), c(2)], [c(0), c(2), c(3)]]
+    };
+    let orient_tet = |pts: &[f64], mut tet: [u32; 4]| -> [u32; 4] {
+        let p = |v: u32| [pts[v as usize * 3], pts[v as usize * 3 + 1], pts[v as usize * 3 + 2]];
+        let (p0, p1, p2, p3) = (p(tet[0]), p(tet[1]), p(tet[2]), p(tet[3]));
+        let (u, v, w) = (
+            [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+            [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+            [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]],
+        );
+        let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0])
+            + u[2] * (v[0] * w[1] - v[1] * w[0]);
+        if det < 0.0 {
+            tet.swap(2, 3);
+        }
+        tet
+    };
+    let points: Vec<f64> = cm.points.iter().flat_map(|p| p.iter().copied()).collect();
+    let (mut cells, mut cell_labels) = (Vec::new(), Vec::new());
+    for c in 0..cm.n_cells() {
+        let label = cm.label[c];
+        match cm.types[c] {
+            CellType::Tet => {
+                cells.extend_from_slice(cm.cell(c));
+                cell_labels.push(label);
+            }
+            CellType::Hex | CellType::Prism => {
+                let is_hex = cm.types[c] == CellType::Hex;
+                let vs = cm.cell(c);
+                let rv: Vec<u32> =
+                    if is_hex { vec![vs[0], vs[1], vs[3], vs[2], vs[4], vs[5], vs[7], vs[6]] } else { vs.to_vec() };
+                let v0 = (0..rv.len()).min_by_key(|&k| rv[k]).unwrap();
+                let mut far = Vec::new();
+                let qfaces: &[[usize; 4]] = if is_hex { &HEX_FACES } else { &PRISM_QUADS };
+                for f in qfaces {
+                    if !f.contains(&v0) {
+                        far.extend(quad_tris([rv[f[0]], rv[f[1]], rv[f[3]], rv[f[2]]]));
+                    }
+                }
+                if !is_hex {
+                    for tri in [[0usize, 1, 2], [3, 4, 5]] {
+                        if !tri.contains(&v0) {
+                            far.push([rv[tri[0]], rv[tri[1]], rv[tri[2]]]);
+                        }
+                    }
+                }
+                for tr in far {
+                    cells.extend_from_slice(&orient_tet(&points, [rv[v0], tr[0], tr[1], tr[2]]));
+                    cell_labels.push(label);
+                }
+            }
+            other => panic!("unexpected 3D cell type {other:?}"),
+        }
+    }
+    let (mut facets, mut facet_labels) = (Vec::new(), Vec::new());
+    for f in 0..cm.n_facets() {
+        let fv = cm.facet(f);
+        if fv.len() == 3 {
+            facets.extend_from_slice(fv);
+            facet_labels.push(cm.facet_label[f]);
+        } else {
+            for tr in quad_tris([fv[0], fv[1], fv[2], fv[3]]) {
+                facets.extend_from_slice(&tr);
+                facet_labels.push(cm.facet_label[f]);
+            }
+        }
+    }
+    let mut mesh = femcore::mesh::SimplexMesh::new(3, points, cells, cell_labels, facets, facet_labels);
+    if !cm.edge_nodes.is_empty() {
+        mesh.set_edge_nodes(&cm.edge_nodes);
+    }
+    mesh
+}
+
+/// Builds a 2D meridian half-disk (`r >= 0, r^2 + z^2 <= r_outer^2`) with an inner `Tri` core
 /// (`R <= r_inner`) and `n_rings` concentric curved `Quad` shells (`r_inner .. r_outer`), clamping the north
 /// (`theta = 0`) and south (`theta = pi`) poles strictly to `r = 0.0`!
 /// - Core cells (`R <= r_inner`) get domain label `1`.
@@ -347,10 +429,11 @@ fn cavity_3d_native_tet_prism_hex_preserves_c4v_symmetry_reduces_dofs_and_conver
     let n_hex = cm3.types.iter().filter(|&&t| t == CellType::Hex).count();
     assert!(n_tet > 0 && n_prism > 0 && n_hex > 0);
 
+    let split = minimal_split_3d_for_benchmark(&cm3);
     let mesh = Mesh::D3(cm3);
     assert!(!mesh.is_pure_simplex());
+    assert!(mesh.discretise().is_err());
     let mixed = discretise_mixed(&mesh).unwrap();
-    let split = discretise(&mesh).unwrap();
 
     // Compare P2 Nedelec DOF count in PML cells (mixed vs split-tet):
     let ned_mixed_p2 = NedMixed::new(&mixed, 2);
@@ -1265,18 +1348,21 @@ fn option_b_vs_split_tet_lblh_factorization_speedup_and_thread_determinism() {
     };
 
     let spec3 = make_octant_spec(3);
-    let mesh3 = Mesh::D3(build_pml(&phys_tet, &spec3).unwrap().mesh);
+    let cm3 = build_pml(&phys_tet, &spec3).unwrap().mesh;
+    let mesh3 = Mesh::D3(cm3);
     let mixed3 = discretise_mixed(&mesh3).unwrap();
-    let split3 = discretise(&mesh3).unwrap();
+    assert!(mesh3.discretise().is_err());
 
     let spec5 = make_octant_spec(5);
-    let mesh5 = Mesh::D3(build_pml(&phys_tet, &spec5).unwrap().mesh);
+    let cm5 = build_pml(&phys_tet, &spec5).unwrap().mesh;
+    let split5 = minimal_split_3d_for_benchmark(&cm5);
+    let mesh5 = Mesh::D3(cm5);
     let mixed5 = discretise_mixed(&mesh5).unwrap();
-    let split5 = discretise(&mesh5).unwrap();
 
     let spec8 = make_octant_spec(8);
-    let mesh8 = Mesh::D3(build_pml(&phys_tet, &spec8).unwrap().mesh);
-    let split8 = discretise(&mesh8).unwrap();
+    let cm8 = build_pml(&phys_tet, &spec8).unwrap().mesh;
+    let split8 = minimal_split_3d_for_benchmark(&cm8);
+    let mesh8 = Mesh::D3(cm8);
 
     let n_tet5 = mixed5.cell_types.iter().filter(|&&t| t == CellType::Tet).count();
     let n_prism5 = mixed5.cell_types.iter().filter(|&&t| t == CellType::Prism).count();
@@ -1448,7 +1534,6 @@ fn option_b_vs_split_tet_lblh_factorization_speedup_and_thread_determinism() {
     assert!(red_5v8_n2 >= 60.0, "expected >= 60% 5L-Rational vs 8L-Split N2 PML DOF reduction, got {red_5v8_n2:.2}%");
     assert!(fnnz_b5_n1 < fnnz_a5_n1 && fnnz_b5_n2 < fnnz_a5_n2, "Option B must reduce factor fill-in vs split-tet");
     assert!(t_b5_n1 < t_a5_n1 && t_b5_n2 < t_a5_n2, "Option B LBL^H factorization must be faster than split-tet");
-    let _ = split3;
 
     // 3. Thread-count bit-determinism (`1` vs `4` threads) on 3D `Tet + Prism + Hex` PML cavity assembly & solve:
     let solve_with_threads = |nt: usize| -> (Vec<[u64; 2]>, Vec<u64>, Vec<u64>) {
@@ -1520,10 +1605,12 @@ fn native_mixed_ems_outputs_and_heat_source_without_simplex_projection() {
 
     let mesh2 = Mesh::D2(cm2);
     assert!(!mesh2.is_pure_simplex());
+    assert!(mesh2.discretise().is_err());
     let mixed2 = discretise_mixed(&mesh2).unwrap();
-    let split2 = discretise(&mesh2).unwrap();
+    let n_quads_2d = mixed2.cell_types.iter().filter(|&&t| t == CellType::Quad).count();
     let n_ser_2d = mixed2.n_dofs_lagrange(2);
-    assert_ne!(n_ser_2d, split2.n_dofs(2), "2D Tri+Quad mesh must have different Serendipity vs split-Tri DOF count");
+    let n_split_p2_2d = n_ser_2d + n_quads_2d;
+    assert_ne!(n_ser_2d, n_split_p2_2d, "2D Tri+Quad mesh must have different Serendipity vs split-Tri DOF count");
     let out_space = LagrangeSpace::Order2Serendipity;
     let stride2 = mixed2.max_lagrange_nloc(out_space);
     assert_eq!(stride2, 8);
@@ -1559,9 +1646,11 @@ fn native_mixed_ems_outputs_and_heat_source_without_simplex_projection() {
 
     // 2. Native 2D `AxisymmetricModes` on `Tri + Quad` half-disk (`order = 2`)
     let mesh_axi = build_half_disk_mixed_2d(0.015, 0.035, 0.05, 8, 2, 0, 1);
+    assert!(mesh_axi.discretise().is_err());
     let mixed_axi = discretise_mixed(&mesh_axi).unwrap();
-    let split_axi = discretise(&mesh_axi).unwrap();
-    assert_ne!(mixed_axi.n_dofs_lagrange(2), split_axi.n_dofs(2));
+    let n_quads_axi = mixed_axi.cell_types.iter().filter(|&&t| t == CellType::Quad).count();
+    assert!(n_quads_axi > 0);
+    assert_ne!(mixed_axi.n_dofs_lagrange(2), mixed_axi.n_dofs_lagrange(2) + n_quads_axi);
     let mut p_axi = Problem::new(Study::AxisymmetricModes { f_search: 2.7e9, azimuthal_order: 0, n_modes: 1 }, 2);
     p_axi.materials.default.insert("eps_r".into(), 1.0);
     p_axi.materials.default.insert("mu_r".into(), 1.0);

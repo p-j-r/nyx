@@ -535,22 +535,58 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
     }
 
     // Prepare 3D temperature and potential transfer evaluators (cross-mesh FR-44 or same-mesh)
-    let temp_src_disc_owned: Option<std::sync::Arc<Discretisation>> =
-        if let Some(ref tt) = problem.transferred_temperature {
-            match &tt.0.discretisation {
-                Some(d) => Some(d.clone()),
-                None => Some(std::sync::Arc::new(discretise(&tt.0.mesh).map_err(|e| e.to_string())?)),
-            }
+    enum TransferredSrcMesh {
+        Simplex(std::sync::Arc<Discretisation>),
+        Mixed {
+            mixed: std::sync::Arc<femcore::mesh::MixedDiscretisation>,
+            space: femcore::fem_mixed::LagrangeSpace,
+            dofs: femcore::fem_mixed::MixedLagrangeDofMap,
+        },
+    }
+
+    fn prepare_transferred_src(tf: &nyx_physics::TransferredField) -> Result<TransferredSrcMesh, String> {
+        if !tf.mesh.is_pure_simplex() {
+            let mixed = tf.source_mixed().map_err(|e| e.to_string())?;
+            let (space, dofs) = tf.infer_mixed_source_space(&mixed);
+            Ok(TransferredSrcMesh::Mixed { mixed, space, dofs })
         } else {
-            None
-        };
-    let temp_idx_and_field: Option<(TransferIndex<'_>, SourceField<'_>)> = if let (Some(ref tt), Some(ref sd)) =
-        (&problem.transferred_temperature, &temp_src_disc_owned)
+            let disc = match &tf.discretisation {
+                Some(d) => d.clone(),
+                None => std::sync::Arc::new(discretise(&tf.mesh).map_err(|e| e.to_string())?),
+            };
+            Ok(TransferredSrcMesh::Simplex(disc))
+        }
+    }
+
+    fn build_transferred_src<'a>(
+        tf: &'a nyx_physics::TransferredField,
+        src: &'a TransferredSrcMesh,
+    ) -> Result<(TransferIndex<'a>, SourceField<'a>, usize, usize), String> {
+        let ncomp = tf.components.max(1);
+        match src {
+            TransferredSrcMesh::Simplex(sd) => {
+                let idx =
+                    TransferIndex::new(SourceMesh::Simplex(sd.as_ref()), &tf.domain_names, TransferOptions::default())
+                        .map_err(|e| e.to_string())?;
+                let sf = SourceField::Nodal { values: &tf.values, ncomp, order: tf.order.clamp(1, 2) };
+                Ok((idx, sf, sd.dim, ncomp))
+            }
+            TransferredSrcMesh::Mixed { mixed, space, dofs } => {
+                let idx =
+                    TransferIndex::new(SourceMesh::Mixed(mixed.as_ref()), &tf.domain_names, TransferOptions::default())
+                        .map_err(|e| e.to_string())?;
+                let sf = SourceField::MixedNodal { dofs, space: *space, values: &tf.values, ncomp };
+                Ok((idx, sf, mixed.dim, ncomp))
+            }
+        }
+    }
+
+    let temp_src_owned =
+        problem.transferred_temperature.as_ref().map(|tt| prepare_transferred_src(&tt.0)).transpose()?;
+    let temp_idx_and_field: Option<(TransferIndex<'_>, SourceField<'_>)> = if let (Some(ref tt), Some(ref src)) =
+        (&problem.transferred_temperature, &temp_src_owned)
     {
-        let idx = TransferIndex::new(SourceMesh::Simplex(sd.as_ref()), &tt.0.domain_names, TransferOptions::default())
-            .map_err(|e| e.to_string())?;
-        let sf =
-            SourceField::Nodal { values: &tt.0.values, ncomp: tt.0.components.max(1), order: tt.0.order.clamp(1, 2) };
+        let (idx, sf, _, _) = build_transferred_src(&tt.0, src)?;
         Some((idx, sf))
     } else if let Some(ref tf_vec) = problem.temperature_field {
         if !tf_vec.is_empty() {
@@ -579,25 +615,18 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
         None
     };
 
-    let pot_src_disc_owned: Option<std::sync::Arc<Discretisation>> = if let Some(ref tp) = problem.transferred_potential
-    {
-        match &tp.0.discretisation {
-            Some(d) => Some(d.clone()),
-            None => Some(std::sync::Arc::new(discretise(&tp.0.mesh).map_err(|e| e.to_string())?)),
+    let pot_src_owned = if let Some(ref tp) = problem.transferred_potential {
+        if !problem.sheet_2d.is_empty() {
+            Some(prepare_transferred_src(&tp.0)?)
+        } else {
+            None
         }
     } else {
         None
     };
     let pot_idx_and_field: Option<(TransferIndex<'_>, SourceField<'_>)> = if !problem.sheet_2d.is_empty() {
-        if let (Some(ref tp), Some(ref sd)) = (&problem.transferred_potential, &pot_src_disc_owned) {
-            let idx =
-                TransferIndex::new(SourceMesh::Simplex(sd.as_ref()), &tp.0.domain_names, TransferOptions::default())
-                    .map_err(|e| e.to_string())?;
-            let sf = SourceField::Nodal {
-                values: &tp.0.values,
-                ncomp: tp.0.components.max(1),
-                order: tp.0.order.clamp(1, 2),
-            };
+        if let (Some(ref tp), Some(ref src)) = (&problem.transferred_potential, &pot_src_owned) {
+            let (idx, sf, _, _) = build_transferred_src(&tp.0, src)?;
             Some((idx, sf))
         } else if let Some(ref pv) = problem.imported_potential {
             if !pv.is_empty() {
@@ -626,20 +655,13 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
     let has_eo_dom = eo_pe_domains.values().any(|(r, _)| r.is_some());
     let has_pe_dom = eo_pe_domains.values().any(|(_, p)| p.is_some());
 
-    let elec_src_disc_owned: Option<std::sync::Arc<Discretisation>> = if has_eo_dom {
-        if let Some(ref te) = problem.transferred_electric_field {
-            match &te.0.discretisation {
-                Some(d) => Some(d.clone()),
-                None => Some(std::sync::Arc::new(discretise(&te.0.mesh).map_err(|e| e.to_string())?)),
-            }
-        } else {
-            None
-        }
+    let elec_src_owned = if has_eo_dom {
+        problem.transferred_electric_field.as_ref().map(|te| prepare_transferred_src(&te.0)).transpose()?
     } else {
         None
     };
     let mut elec_owned_cells: Vec<[f64; 3]> = Vec::new();
-    if has_eo_dom && elec_src_disc_owned.is_none() {
+    if has_eo_dom && elec_src_owned.is_none() {
         if let Some(ref ef_vec) = problem.electric_field {
             if ef_vec.len() == 3 * d3.n_cells() && ef_vec.len() != 3 * d3.n_points() {
                 elec_owned_cells =
@@ -648,13 +670,9 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
         }
     }
     let elec_idx_and_src: Option<(TransferIndex<'_>, VecSliceSource<'_, 3>)> = if has_eo_dom {
-        if let (Some(ref te), Some(ref sd)) = (&problem.transferred_electric_field, &elec_src_disc_owned) {
-            let idx =
-                TransferIndex::new(SourceMesh::Simplex(sd.as_ref()), &te.0.domain_names, TransferOptions::default())
-                    .map_err(|e| e.to_string())?;
-            let ncomp = te.0.components.max(1);
-            let sf = SourceField::Nodal { values: &te.0.values, ncomp, order: te.0.order.clamp(1, 2) };
-            Some((idx, VecSliceSource::Nodal { sf, src_dim: sd.dim, ncomp }))
+        if let (Some(ref te), Some(ref src)) = (&problem.transferred_electric_field, &elec_src_owned) {
+            let (idx, sf, src_dim, ncomp) = build_transferred_src(&te.0, src)?;
+            Some((idx, VecSliceSource::Nodal { sf, src_dim, ncomp }))
         } else if !elec_owned_cells.is_empty() {
             let idx = TransferIndex::new(SourceMesh::Simplex(&d3), &problem.domain_names, TransferOptions::default())
                 .map_err(|e| e.to_string())?;
@@ -693,20 +711,13 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
         None
     };
 
-    let strain_src_disc_owned: Option<std::sync::Arc<Discretisation>> = if has_pe_dom {
-        if let Some(ref ts) = problem.transferred_strain {
-            match &ts.0.discretisation {
-                Some(d) => Some(d.clone()),
-                None => Some(std::sync::Arc::new(discretise(&ts.0.mesh).map_err(|e| e.to_string())?)),
-            }
-        } else {
-            None
-        }
+    let strain_src_owned = if has_pe_dom {
+        problem.transferred_strain.as_ref().map(|ts| prepare_transferred_src(&ts.0)).transpose()?
     } else {
         None
     };
     let mut strain_owned_cells: Vec<[f64; 6]> = Vec::new();
-    if has_pe_dom && strain_src_disc_owned.is_none() {
+    if has_pe_dom && strain_src_owned.is_none() {
         if let Some(ref sf_vec) = problem.strain_field {
             if sf_vec.len() == 6 * d3.n_cells() && sf_vec.len() != 6 * d3.n_points() {
                 strain_owned_cells = (0..d3.n_cells())
@@ -725,13 +736,9 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
         }
     }
     let strain_idx_and_src: Option<(TransferIndex<'_>, VecSliceSource<'_, 6>)> = if has_pe_dom {
-        if let (Some(ref ts), Some(ref sd)) = (&problem.transferred_strain, &strain_src_disc_owned) {
-            let idx =
-                TransferIndex::new(SourceMesh::Simplex(sd.as_ref()), &ts.0.domain_names, TransferOptions::default())
-                    .map_err(|e| e.to_string())?;
-            let ncomp = ts.0.components.max(1);
-            let sf = SourceField::Nodal { values: &ts.0.values, ncomp, order: ts.0.order.clamp(1, 2) };
-            Some((idx, VecSliceSource::Nodal { sf, src_dim: sd.dim, ncomp }))
+        if let (Some(ref ts), Some(ref src)) = (&problem.transferred_strain, &strain_src_owned) {
+            let (idx, sf, src_dim, ncomp) = build_transferred_src(&ts.0, src)?;
+            Some((idx, VecSliceSource::Nodal { sf, src_dim, ncomp }))
         } else if !strain_owned_cells.is_empty() {
             let idx = TransferIndex::new(SourceMesh::Simplex(&d3), &problem.domain_names, TransferOptions::default())
                 .map_err(|e| e.to_string())?;

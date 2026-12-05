@@ -1,7 +1,7 @@
 //! The mesh a physics is given (`Physics::solve`): the one native cell mesh (`cells::CellMesh`) in 2D or in 3D, as plain data. It replaces
 //! `SimplexMesh` as the exchange type of the physics interface (ADR 32 phase 4 deliverable, ADR 41). Each solve turns it into the numbering of
-//! unknowns it assembles on with `Mesh::discretise` (edges, P2 dofs; non-simplex cells are cut into simplices without new vertices, as
-//! `SimplexMesh::from_cells_split` always did, so the numbers of every solution are unchanged).
+//! unknowns it assembles on: [`Mesh::discretise`] builds a strict pure-simplex [`SimplexMesh`] view (`Tri` in 2D, `Tet` in 3D) and refuses
+//! non-simplex cells (`Quad`, `Prism`, `Hex`) or `Quad4` facets, whereas [`Mesh::discretise_mixed`] builds [`MixedDiscretisation`] natively for all shapes.
 
 use crate::mesh::cells::{CellMesh, CellType};
 use crate::mesh::mixed::MixedDiscretisation;
@@ -118,7 +118,7 @@ impl Mesh {
         }
     }
 
-    /// The numbering of unknowns a kernel assembles on. Cells that are not simplices are cut (`SimplexMesh::from_cells_split`).
+    /// The numbering of unknowns a pure-simplex kernel assembles on. Refuses non-simplex cells (`Quad`, `Prism`, `Hex`) and `Quad4` facets.
     pub fn discretise(&self) -> Result<SimplexMesh, String> {
         match self {
             Mesh::D2(m) => SimplexMesh::from_cells(m),
@@ -156,5 +156,31 @@ mod tests {
             );
             assert_eq!(back.edges(), m.edges());
         }
+    }
+
+    #[test]
+    fn discretise_refuses_non_simplex_cells() {
+        let mut qm = CellMesh::<2>::new();
+        qm.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        qm.push_cell(CellType::Quad, &[0, 1, 2, 3], 1);
+        qm.push_facet(&[0, 1], 1);
+        let err = Mesh::D2(qm).discretise().unwrap_err();
+        assert!(err.contains("Quad"), "unexpected error: {err}");
+
+        let mut hm = CellMesh::<3>::new();
+        hm.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        hm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        hm.push_facet(&[0, 1, 2, 3], 1);
+        let err3 = Mesh::D3(hm).discretise().unwrap_err();
+        assert!(err3.contains("Hex"), "unexpected error: {err3}");
     }
 }

@@ -419,13 +419,19 @@ fn structured_layers_have_the_labels_volumes_and_walls_of_the_inline_ones() {
     let st = mesh_model(&m.list, &structured(MeshPlan::simple(0.5))).unwrap();
     // Default `MeshPlan::simple` (`PmlMode::Auto`) selects structured layers automatically
     let auto_st = mesh_model(&m.list, &MeshPlan::simple(0.5)).unwrap();
-    assert_eq!(auto_st.mesh.cells, st.mesh.cells);
+    let st_md = st.discretise_mixed().unwrap();
+    st_md.check().unwrap();
+    st_md.validate_conforming().unwrap();
+    assert_eq!(
+        auto_st.discretise_mixed().unwrap().cell_conn,
+        st_md.cell_conn
+    );
     assert_eq!(
         st.labels, inline.labels,
         "the same names mean the same numbers"
     );
     assert_conforming(&st.mesh);
-    let (vi, vs) = (volumes(&inline.mesh), volumes(&st.mesh));
+    let (vi, vs) = (volumes(&inline.mesh), mixed_volumes(&st_md));
     assert_eq!(vi.keys().collect::<Vec<_>>(), vs.keys().collect::<Vec<_>>());
     for (l, v) in &vi {
         assert!(
@@ -445,7 +451,7 @@ fn structured_layers_have_the_labels_volumes_and_walls_of_the_inline_ones() {
     assert!(outer.len() >= 6);
     for l in &outer {
         assert!(
-            (0..st.mesh.n_facets()).any(|f| st.mesh.facet_labels[f] == *l),
+            (0..st_md.n_facets()).any(|f| st_md.facet_labels[f] == *l),
             "no facet carries the boundary {l}"
         );
     }
@@ -516,6 +522,15 @@ fn structured_layers_keep_the_physical_vertex_and_cell_numbers_and_have_the_aske
         .unwrap();
 }
 
+fn mixed_volumes(md: &femcore::mesh::MixedDiscretisation) -> std::collections::BTreeMap<i32, f64> {
+    let cm = md.to_cell_mesh::<3>().unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    for c in 0..cm.n_cells() {
+        *out.entry(cm.label[c]).or_insert(0.0) += cm.measure(c);
+    }
+    out
+}
+
 #[test]
 fn structured_layers_follow_an_adapted_physical_mesh() {
     let mut m = Model::new_3d();
@@ -527,11 +542,14 @@ fn structured_layers_follow_an_adapted_physical_mesh() {
     let plan = structured(MeshPlan::adaptive(0.6, 0.6));
     let g = mesh_model(&m.list, &plan).unwrap();
     assert_conforming(&g.mesh);
-    let v = volumes(&g.mesh);
+    let md = g.discretise_mixed().unwrap();
+    md.validate_conforming().unwrap();
+    md.check().unwrap();
+    let v = mixed_volumes(&md);
     assert!(rel(v.values().sum::<f64>(), 64.0) < 1e-9, "{v:?}");
     let ball_l = g.domain("ball").unwrap();
     let err = rel(v[&ball_l], 4.0 / 3.0 * PI * 0.6f64.powi(3));
-    println!("ball volume error {err:.3e}, {} cells", g.mesh.n_cells());
+    println!("ball volume error {err:.3e}, {} cells", md.n_cells());
     assert!(err < 0.15, "{err}");
     // the vertices of the ball surface are on the sphere (the oracle), whatever the coarse sampling does to the volume
     let iface = g.boundary("air|ball")[0];
@@ -564,7 +582,10 @@ fn layers_can_replace_the_inline_pieces_of_a_mesh_made_the_ordinary_way() {
     let (st, report) = femcore::meshing::pml_geom::structured_pml(inline.clone()).unwrap();
     assert!(report.dropped_cells > 0 && report.layer_quads > 0);
     assert_eq!(report.layers3, [[2, 2], [2, 2], [2, 2]]);
-    let (vi, vs) = (volumes(&inline.mesh), volumes(&st.mesh));
+    let md = st.discretise_mixed().unwrap();
+    md.validate_conforming().unwrap();
+    md.check().unwrap();
+    let (vi, vs) = (volumes(&inline.mesh), mixed_volumes(&md));
     for (l, v) in &vi {
         assert!(
             (v - vs[l]).abs() < 1e-9 * 64.0,
@@ -586,12 +607,13 @@ fn mesh_hash(plan: MeshPlan) -> u64 {
     m.overlay(&[("air", air), ("ball", ball)]);
     m.pml("pml", win, &[], 0.5, 2.0, 2.0);
     let g = mesh_model(&m.list, &plan).unwrap();
+    let md = g.discretise_mixed().unwrap();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    g.mesh.points.iter().for_each(|x| x.to_bits().hash(&mut h));
-    g.mesh.cells.hash(&mut h);
-    g.mesh.cell_labels.hash(&mut h);
-    g.mesh.facets.hash(&mut h);
-    g.mesh.facet_labels.hash(&mut h);
+    md.points.iter().for_each(|x| x.to_bits().hash(&mut h));
+    md.cell_conn.hash(&mut h);
+    md.cell_labels.hash(&mut h);
+    md.facet_conn.hash(&mut h);
+    md.facet_labels.hash(&mut h);
     h.finish()
 }
 

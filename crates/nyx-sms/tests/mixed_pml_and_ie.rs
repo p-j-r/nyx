@@ -609,6 +609,46 @@ fn static_infinite_elements_match_analytical_3d_kelvin_1_over_r_stiffness_at_p1_
     assert!(err.contains("pml"), "expected error instructing user to use 'pml', got: {err}");
 }
 
+fn split_2d_quads_to_tris(cm: &CellMesh<2>) -> (SimplexMesh, usize) {
+    let points: Vec<f64> = cm.points.iter().flat_map(|p| p.iter().copied()).collect();
+    let mut cells = Vec::new();
+    let mut cell_labels = Vec::new();
+    let mut n_quads = 0usize;
+    let push_ccw_tri = |mut tr: [u32; 3], pts: &[f64], out: &mut Vec<u32>| {
+        let (ax, ay) = (pts[tr[0] as usize * 2], pts[tr[0] as usize * 2 + 1]);
+        let (bx, by) = (pts[tr[1] as usize * 2], pts[tr[1] as usize * 2 + 1]);
+        let (cx, cy) = (pts[tr[2] as usize * 2], pts[tr[2] as usize * 2 + 1]);
+        if (bx - ax) * (cy - ay) - (cx - ax) * (by - ay) < 0.0 {
+            tr.swap(1, 2);
+        }
+        out.extend_from_slice(&tr);
+    };
+    for c in 0..cm.n_cells() {
+        let vs = cm.cell(c);
+        match cm.types[c] {
+            CellType::Tri => {
+                cells.extend_from_slice(vs);
+                cell_labels.push(cm.label[c]);
+            }
+            CellType::Quad => {
+                n_quads += 1;
+                let m = (0..4).min_by_key(|&i| vs[i]).unwrap();
+                let cyc = |k: usize| vs[(m + k) % 4];
+                for tr in [[cyc(0), cyc(1), cyc(2)], [cyc(0), cyc(2), cyc(3)]] {
+                    push_ccw_tri(tr, &points, &mut cells);
+                    cell_labels.push(cm.label[c]);
+                }
+            }
+            other => panic!("unexpected 2D cell type {other:?}"),
+        }
+    }
+    let mut facets = Vec::new();
+    for f in 0..cm.n_facets() {
+        facets.extend_from_slice(cm.facet(f));
+    }
+    (SimplexMesh::new(2, points, cells, cell_labels, facets, cm.facet_label.clone()), n_quads)
+}
+
 #[test]
 fn mixed_cell_lamb_wave_pml_matches_or_beats_split_simplex_with_fewer_dofs_and_axisym_spherical_r0_works() {
     // 1. 2D Lamb-wave resonator strip (`Tri` physical core + structured `Quad` lateral PMLs via `build_pml::<2>`):
@@ -623,8 +663,9 @@ fn mixed_cell_lamb_wave_pml_matches_or_beats_split_simplex_with_fewer_dofs_and_a
     let built_2d = build_pml(&phys_2d, &pspec).unwrap();
     let mixed_mesh = Mesh::D2(built_2d.mesh.clone());
     assert!(!mixed_mesh.is_pure_simplex());
-    let (split_simplex, rep) = SimplexMesh::from_cells_split(&built_2d.mesh).unwrap();
-    assert!(rep.quads > 0);
+    assert!(mixed_mesh.discretise().is_err());
+    let (split_simplex, n_quads) = split_2d_quads_to_tris(&built_2d.mesh);
+    assert!(n_quads > 0);
 
     let mut prob = Problem::new(Study::Eigenfrequency { n_modes: 4, f_search: 6.5e6 }, 2);
     prob.plane = Plane::Strain;
