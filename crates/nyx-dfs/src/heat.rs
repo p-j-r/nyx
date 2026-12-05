@@ -6,20 +6,22 @@
 //! Three stages (ADR 9): `assemble_heat`, `solve_heat_states`, `heat_fields`; `solve_heat` runs them.
 
 use crate::common::{
-    assemble_boundary_load_field, assemble_boundary_load_mixed, assemble_boundary_mass_mixed,
-    assemble_farfield_robin_mixed, assemble_ie_outer_robin_mixed, assemble_laplace_ie_mixed, assemble_source_field,
-    assemble_source_mixed, cell_tensor_gradient, cell_tensor_mixed, cell_values_at_nodes_mixed, cell_values_mixed,
-    check_boundary_labels_mixed, classify_ie_outer_facets_mixed, components, dirichlet_constraints_field,
-    farfield_centroid_mixed, mesh_has_curved_edges, minmax, plane_tensors, plane_tensors_mixed,
-    resolve_ie_domains_mixed, sample_mixed_gradients_at_nodes,
+    assemble_boundary_load_field, assemble_boundary_load_mixed_weighted, assemble_boundary_mass_mixed_weighted,
+    assemble_farfield_robin_mixed_weighted, assemble_ie_outer_robin_mixed, assemble_ie_outer_robin_mixed_weighted,
+    assemble_laplace_ie_mixed, assemble_laplace_ie_mixed_weighted, assemble_mass_mixed_weighted, assemble_source_field,
+    assemble_source_mixed_weighted, axi_weight, cell_tensor_gradient, cell_tensor_mixed, cell_values_at_nodes_mixed,
+    cell_values_mixed, check_boundary_labels_mixed, classify_ie_outer_facets_mixed, components,
+    dirichlet_constraints_field, farfield_centroid_mixed_weighted, integrate_boundary_scalar_mixed,
+    mesh_has_curved_edges, minmax, plane_tensors, plane_tensors_mixed, resolve_ie_domains_mixed,
+    sample_mixed_gradients_at_nodes, validate_axisymmetric_mixed,
 };
 use crate::diag::{amg_solve_free_checked, solve_spd_checked, solve_spd_mixed_checked, DfsDiag};
 use crate::problem::{BcKind, Problem, Study, SIGMA_SB};
 use femcore::expr::eval_at;
 use femcore::fem::*;
 use femcore::fem_mixed::{
-    assemble_mass_mixed, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_shape_into,
-    quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
+    eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_shape_into, quad_rule_mixed,
+    IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
 use femcore::fields::{gradients_at_nodes, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::RCsr as Csr;
@@ -29,7 +31,7 @@ use femcore::linalg::snes::{newton, LineSearch, NewtonOptions};
 use femcore::linalg::ts::bdf::{bdf_solve, BdfOptions};
 use femcore::material::M3;
 use femcore::mesh::mixed::MixedDiscretisation;
-use femcore::props::{LinearSolver, TensorKind};
+use femcore::props::{LinearSolver, Materials, TensorKind};
 use femcore::vvuq::{SourceField, UniformSource};
 use nyx_physics::{
     cell_fields_of, discretise, discretise_mixed, CellField, Discretisation, Field, Mesh, Scalar, Solution, SolveResult,
@@ -57,9 +59,99 @@ fn check_transient_heat_guards(spec: &Problem) -> Result<(), String> {
 
 fn reject_curved_simplex(mesh: &Discretisation) -> Result<(), String> {
     if mesh.has_curved() {
-        return Err("unsupported: heat transfer does not support curved simplex edge nodes (R32)".into());
+        return Err("unsupported: heat transfer does not support 3D curved simplex edge nodes (R32)".into());
     }
     Ok(())
+}
+
+fn domain_prop_or(materials: &Materials, dom: i32, primary: &str, alias: &str, fallback: f64) -> f64 {
+    if let Some(dmap) = materials.domains.get(&dom) {
+        if let Some(&v) = dmap.get(primary).or_else(|| dmap.get(alias)) {
+            return v;
+        }
+    }
+    materials.default.get(primary).or_else(|| materials.default.get(alias)).copied().unwrap_or(fallback)
+}
+
+fn resolve_cell_perfusion(cell_labels: &[i32], spec: &Problem) -> Result<(Vec<f64>, Vec<f64>, bool), String> {
+    let nc = cell_labels.len();
+    let mut wb = Vec::with_capacity(nc);
+    let mut wb_tb = Vec::with_capacity(nc);
+    let mut any_pos = false;
+    let mut checked = BTreeMap::<i32, (f64, f64)>::new();
+    for &dom in cell_labels {
+        let (w, wt) = if let Some(&pair) = checked.get(&dom) {
+            pair
+        } else {
+            let w = domain_prop_or(&spec.materials, dom, "w_b", "perfusion", spec.perfusion);
+            if !w.is_finite() || w < 0.0 {
+                return Err(format!("domain {dom} blood perfusion w_b = {w} must be >= 0"));
+            }
+            let tb = spec.materials.get(dom, "t_blood").unwrap_or(spec.t_blood);
+            if !tb.is_finite() {
+                return Err(format!("domain {dom} blood temperature t_blood = {tb} must be finite"));
+            }
+            if w > 0.0 {
+                any_pos = true;
+            }
+            let pair = (w, w * tb);
+            checked.insert(dom, pair);
+            pair
+        };
+        wb.push(w);
+        wb_tb.push(wt);
+    }
+    Ok((wb, wb_tb, any_pos))
+}
+
+fn push_flux_power_map(scalars: &mut Vec<(String, Scalar)>, flux_by_label: BTreeMap<i32, f64>) {
+    if flux_by_label.is_empty() {
+        return;
+    }
+    let mut total = 0.0;
+    for (lab, p_lab) in flux_by_label {
+        total += p_lab;
+        scalars.push((format!("P_in {lab} (W)"), Scalar::Num(p_lab)));
+    }
+    scalars.push(("P_in (W)".into(), Scalar::Num(total)));
+}
+
+fn append_flux_power_scalars_simplex(scalars: &mut Vec<(String, Scalar)>, mesh: &Discretisation, spec: &Problem) {
+    if !spec.study.is_heat_stationary() {
+        return;
+    }
+    let mut by_lab = BTreeMap::<i32, f64>::new();
+    for bc in &spec.bcs {
+        if let BcKind::Flux(q0) = bc.kind {
+            for &lab in &bc.labels {
+                let meas: f64 =
+                    (0..mesh.n_facets()).filter(|&f| mesh.facet_labels[f] == lab).map(|f| facet_measure(mesh, f)).sum();
+                *by_lab.entry(lab).or_insert(0.0) += q0 * meas;
+            }
+        }
+    }
+    push_flux_power_map(scalars, by_lab);
+}
+
+fn append_flux_power_scalars_mixed(
+    scalars: &mut Vec<(String, Scalar)>,
+    mixed: &MixedDiscretisation,
+    spec: &Problem,
+    axisymmetric: bool,
+) {
+    if !spec.study.is_heat_stationary() {
+        return;
+    }
+    let mut by_lab = BTreeMap::<i32, f64>::new();
+    for bc in &spec.bcs {
+        if let BcKind::Flux(q0) = bc.kind {
+            for &lab in &bc.labels {
+                let p_lab = integrate_boundary_scalar_mixed(mixed, &[lab], q0, axisymmetric);
+                *by_lab.entry(lab).or_insert(0.0) += p_lab;
+            }
+        }
+    }
+    push_flux_power_map(scalars, by_lab);
 }
 
 /// Options controlling transient BDF2 time integration in [`solve_heat_states_with_source`] and
@@ -574,7 +666,17 @@ pub fn assemble_heat_with_source<const D: usize, S: SourceField<D>>(
     spec: &Problem,
     source: &S,
 ) -> Result<HeatSystem, String> {
-    reject_curved_simplex(mesh)?;
+    if spec.study.is_axisymmetric() {
+        return Err(
+            "assemble_heat does not support axisymmetric_heat_stationary directly; use solve_heat or solve_heat_mixed"
+                .into(),
+        );
+    }
+    if mesh.dim != 2 {
+        reject_curved_simplex(mesh)?;
+    } else if mesh.has_curved() {
+        return Err("unsupported: heat transfer simplex assembly does not support 2D curved edge nodes directly; use solve_heat or solve_heat_mixed".into());
+    }
     check_transient_heat_guards(spec)?;
     if !source.is_uniform() && mesh.dim != D {
         return Err(format!("SourceField<{D}> called on {}D mesh", mesh.dim));
@@ -623,6 +725,10 @@ pub fn assemble_heat_with_source<const D: usize, S: SourceField<D>>(
         assemble_laplace(mesh, order, &k_scalar)
     };
 
+    let (wb, wb_tb, has_perfusion) = resolve_cell_perfusion(&mesh.cell_labels, spec)?;
+    if has_perfusion {
+        k = k.add_scaled(&assemble_mass(mesh, order, &wb), 1.0);
+    }
     let n = k.nrows();
     let k_vol_diag = k.diagonal();
     let mut warnings = Vec::new();
@@ -637,6 +743,12 @@ pub fn assemble_heat_with_source<const D: usize, S: SourceField<D>>(
         let extra = q.iter().any(|&x| x != 0.0).then_some(q.as_slice());
         assemble_source_field::<D, S>(mesh, order, source, 0.0, extra)?
     };
+    if has_perfusion && wb_tb.iter().any(|&v| v != 0.0) {
+        let fp = assemble_source(mesh, order, &wb_tb);
+        for (fi, &pi) in f.iter_mut().zip(&fp) {
+            *fi += pi;
+        }
+    }
     assemble_imported_heat_loads_simplex(mesh, order, spec, &mut f)?;
     let mut tfix: BTreeMap<i32, f64> = BTreeMap::new();
     let mut dirichlet_labels: BTreeSet<i32> = BTreeSet::new();
@@ -778,9 +890,9 @@ pub fn assemble_heat_with_source<const D: usize, S: SourceField<D>>(
         }
     }
 
-    let is_singular_neumann = fixed.is_empty() && !has_convection && !has_radiation;
-    if matches!(spec.study, Study::HeatStationary) && is_singular_neumann {
-        return Err("heat transfer needs a fixed-temperature, convection, or radiation boundary (an all-insulated body has no unique solution)".into());
+    let is_singular_neumann = fixed.is_empty() && !has_convection && !has_radiation && !has_perfusion;
+    if spec.study.is_heat_stationary() && is_singular_neumann {
+        return Err("heat transfer needs a fixed-temperature, convection, or radiation boundary (or nonzero perfusion w_b; an all-insulated body with w_b = 0 has no unique solution)".into());
     }
     Ok(HeatSystem { k, f, ktensor, fixed, vals, has_convection, warnings })
 }
@@ -909,6 +1021,7 @@ fn assemble_imported_cell_heat_source_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
     cv: &[f64],
+    axisymmetric: bool,
 ) -> Result<Vec<f64>, String> {
     let space = dof_map.space;
     let stride = mixed.max_lagrange_nloc(space);
@@ -929,14 +1042,15 @@ fn assemble_imported_cell_heat_source_mixed(
     for c in 0..nc {
         let ct = mixed.cell_type(c);
         let iso = IsoparametricCell::from_mesh(mixed, c);
-        let qrule = quad_rule_mixed(ct, (2 * order).max(2));
+        let deg = if iso.curved || axisymmetric { (2 * order + 4).max(8) } else { (2 * order).max(2) };
+        let qrule = quad_rule_mixed(ct, deg);
         let cdofs = dof_map.cell_dofs(c);
         let nloc_c = cdofs.len();
         let row = &cv[c * stride..c * stride + nloc_c];
         for (xi, &wq_ref) in qrule.pts.iter().zip(&qrule.w) {
             let jac = iso.eval_into(xi, &mut sn, &mut sdn);
             lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
-            let wq = wq_ref * jac.det.abs();
+            let wq = wq_ref * jac.det.abs() * axi_weight(jac.x, axisymmetric);
             let q_qp: f64 = vals[..nloc_c].iter().zip(row).map(|(&na, &qv)| na * qv).sum();
             for (a, &gd) in cdofs.iter().enumerate() {
                 f[gd] += wq * q_qp * vals[a];
@@ -950,15 +1064,16 @@ fn assemble_imported_heat_source_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
     hs: &[f64],
+    axisymmetric: bool,
 ) -> Result<Vec<f64>, String> {
     let n = dof_map.n_dofs;
     let nv = mixed.n_points();
     let nc = mixed.n_cells();
     if hs.len() == n {
-        let m1 = assemble_mass_mixed(mixed, dof_map, &vec![1.0; nc]);
+        let m1 = assemble_mass_mixed_weighted(mixed, dof_map, &vec![1.0; nc], axisymmetric);
         Ok(m1.matvec(hs))
     } else if hs.len() == nc {
-        Ok(assemble_source_mixed(mixed, dof_map, hs))
+        Ok(assemble_source_mixed_weighted(mixed, dof_map, hs, axisymmetric))
     } else if hs.len() == nv {
         let mut qm = vec![0.0; n];
         qm[..nv].copy_from_slice(&hs[..nv]);
@@ -967,7 +1082,7 @@ fn assemble_imported_heat_source_mixed(
                 qm[nv + e] = 0.5 * (hs[a as usize] + hs[b as usize]);
             }
         }
-        let m1 = assemble_mass_mixed(mixed, dof_map, &vec![1.0; nc]);
+        let m1 = assemble_mass_mixed_weighted(mixed, dof_map, &vec![1.0; nc], axisymmetric);
         Ok(m1.matvec(&qm))
     } else {
         Err(format!(
@@ -1233,9 +1348,17 @@ fn solve_nonlinear_heat_states_simplex<const D: usize, S: SourceField<D>>(
     let re = RefElement::new(dim, order, deg);
     let geo = geometry(mesh);
 
-    // Base linear matrix on free DOFs when k is constant, or linear Robin boundary matrix when k(T) varies
-    let k_lin_full =
-        if has_k_curve { assemble_linear_boundary_robin_simplex(mesh, spec, &sys.ktensor) } else { sys.k.clone() };
+    // Base linear matrix on free DOFs when k is constant, or linear Robin + perfusion matrix when k(T) varies
+    let k_lin_full = if has_k_curve {
+        let mut kl = assemble_linear_boundary_robin_simplex(mesh, spec, &sys.ktensor);
+        let (wb, _, has_perf) = resolve_cell_perfusion(&mesh.cell_labels, spec)?;
+        if has_perf {
+            kl = kl.add_scaled(&assemble_mass(mesh, order, &wb), 1.0);
+        }
+        kl
+    } else {
+        sys.k.clone()
+    };
     let k_lin_ff = k_lin_full.submatrix(&free, &free);
     let k_lin_fx = k_lin_full.submatrix(&free, &sys.fixed);
 
@@ -2100,8 +2223,13 @@ fn solve_nonlinear_heat_states_simplex<const D: usize, S: SourceField<D>>(
             ));
             Ok((HeatStates { times, temps: out, log }, diag))
         }
-        Study::Electrostatic | Study::Conduction | Study::Magnetostatic { .. } => {
-            Err("heat transfer supports the stationary and transient studies".into())
+        Study::Electrostatic
+        | Study::AxisymmetricElectrostatic
+        | Study::Conduction
+        | Study::AxisymmetricConduction
+        | Study::AxisymmetricHeatStationary
+        | Study::Magnetostatic { .. } => {
+            Err("heat transfer simplex solver supports heat_stationary and heat_transient".into())
         }
     }
 }
@@ -2161,8 +2289,15 @@ fn assemble_heat_forcing_and_dirichlet_at<const D: usize, S: SourceField<D>>(
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
     let order = spec.order;
     let q = spec.materials.cell_values(mesh, "Q", Some(0.0))?;
+    let (_, wb_tb, has_perfusion) = resolve_cell_perfusion(&mesh.cell_labels, spec)?;
     let extra = q.iter().any(|&x| x != 0.0).then_some(q.as_slice());
     let mut f = assemble_source_field::<D, S>(mesh, order, source, t, extra)?;
+    if has_perfusion && wb_tb.iter().any(|&v| v != 0.0) {
+        let fp = assemble_source(mesh, order, &wb_tb);
+        for (fi, &pi) in f.iter_mut().zip(&fp) {
+            *fi += pi;
+        }
+    }
     assemble_imported_heat_loads_simplex(mesh, order, spec, &mut f)?;
     for bc in &spec.bcs {
         let l_opt = match &bc.kind {
@@ -2246,10 +2381,11 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
             diag_out.push_warning(&w.code, w.severity, w.message.clone());
         }
     };
+    let (_, _, has_perfusion) = resolve_cell_perfusion(&mesh.cell_labels, spec)?;
     match &spec.study {
         Study::HeatStationary => {
-            if sys.fixed.is_empty() && !sys.has_convection && !spec.has_radiation() {
-                return Err("heat transfer needs a fixed-temperature, convection, or radiation boundary (an all-insulated body has no unique solution)".into());
+            if sys.fixed.is_empty() && !sys.has_convection && !spec.has_radiation() && !has_perfusion {
+                return Err("heat transfer needs a fixed-temperature, convection, or radiation boundary (or nonzero perfusion w_b; an all-insulated body with w_b = 0 has no unique solution)".into());
             }
             let tol = if spec.tol > 0.0 { spec.tol } else { 1e-10 };
             let (t, note, mut diag) =
@@ -2263,7 +2399,8 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
             if *t_end <= 0.0 || *n_out < 1 {
                 return Err("end time must be positive and at least one output time is needed".into());
             }
-            let is_singular_neumann = sys.fixed.is_empty() && !sys.has_convection && !spec.has_radiation();
+            let is_singular_neumann =
+                sys.fixed.is_empty() && !sys.has_convection && !spec.has_radiation() && !has_perfusion;
             let rho = spec.materials.cell_values(mesh, "rho", Some(1.0))?;
             let cp = spec.materials.cell_values(mesh, "Cp", Some(1.0))?;
             let rcp: Vec<f64> = rho.iter().zip(&cp).map(|(a, b)| a * b).collect();
@@ -2923,8 +3060,13 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                 Ok((HeatStates { times, temps: out, log }, diag))
             }
         }
-        Study::Electrostatic | Study::Conduction | Study::Magnetostatic { .. } => {
-            Err("heat transfer supports the stationary and transient studies".into())
+        Study::Electrostatic
+        | Study::AxisymmetricElectrostatic
+        | Study::Conduction
+        | Study::AxisymmetricConduction
+        | Study::AxisymmetricHeatStationary
+        | Study::Magnetostatic { .. } => {
+            Err("heat transfer simplex solver supports heat_stationary and heat_transient".into())
         }
     }
 }
@@ -2980,6 +3122,10 @@ pub fn solve_heat_bdf2_with_source<const D: usize, S: SourceField<D>>(
 }
 
 pub fn solve_heat(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
+    if spec.study.is_axisymmetric() || (mesh.dim == 2 && mesh.has_curved()) {
+        let m = Mesh::from_solver_mesh(mesh).map_err(|e| e.to_string())?;
+        return solve_heat_mixed(&m, spec);
+    }
     let t0 = Instant::now();
     let order = spec.order;
     let sys = assemble_heat(mesh, spec)?;
@@ -2998,13 +3144,15 @@ pub fn solve_heat(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, 
         };
         solutions.push(Solution { label, fields, cell_fields, value, ..Default::default() });
     }
+    let mut scalars = vec![("T min (K)".into(), Scalar::Num(lo)), ("T max (K)".into(), Scalar::Num(hi))];
+    append_flux_power_scalars_simplex(&mut scalars, mesh, spec);
     Ok(SolveResult {
         physics: "dfs".into(),
         study: spec.study.kind().into(),
         order: order as u8,
         dim: mesh.dim as u8,
         solutions,
-        scalars: vec![("T min (K)".into(), Scalar::Num(lo)), ("T max (K)".into(), Scalar::Num(hi))],
+        scalars,
         mode_scalars: Vec::new(),
         log: st.log,
         seconds: t0.elapsed().as_secs_f64(),
@@ -3045,16 +3193,20 @@ fn heat_fields_mixed(
     (fields, cell_fields)
 }
 
-/// Solves stationary or transient heat transfer natively on a mixed mesh (`Quad`, `Prism`, `Hex`)
-/// and/or with domain-applied static Infinite Elements (`BcKind::InfiniteElement`), preserving the
-/// pure-simplex fast path when `mesh.is_pure_simplex() && !spec.has_infinite_element()`.
+/// Solves stationary, axisymmetric stationary, or transient heat transfer natively on mixed
+/// (`Tri`/`Quad`/`Prism`/`Hex`), 2D curved simplex (`Tri6`), axisymmetric `(r, z)`, and Infinite Element meshes,
+/// preserving the pure-simplex fast path when Cartesian straight simplices without IE are solved.
 pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, String> {
+    if !spec.study.is_heat() {
+        return Err("heat transfer supports stationary, axisymmetric stationary, and transient studies".into());
+    }
     check_transient_heat_guards(spec)?;
+    let axisymmetric = spec.study.is_axisymmetric();
     if mesh.is_pure_simplex() {
-        if mesh_has_curved_edges(mesh) {
-            return Err("unsupported: heat transfer does not support curved simplex edge nodes (R32)".into());
+        if mesh.dim() != 2 && mesh_has_curved_edges(mesh) {
+            return Err("unsupported: heat transfer does not support 3D curved simplex edge nodes (R32)".into());
         }
-        if !spec.has_infinite_element() {
+        if !spec.has_infinite_element() && !axisymmetric && !(mesh.dim() == 2 && mesh_has_curved_edges(mesh)) {
             let d = discretise(mesh).map_err(|e| e.to_string())?;
             return solve_heat(&d, spec);
         }
@@ -3063,6 +3215,9 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let t0 = Instant::now();
     let order = spec.order;
     let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
+    if axisymmetric {
+        validate_axisymmetric_mixed(&mixed)?;
+    }
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(&mixed, space);
 
@@ -3087,27 +3242,47 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let k_scalar: Vec<f64> = ktensor.iter().map(|t| t[0][0]).collect();
     let has_aniso_k = spec.materials.has_tensor(TensorKind::Conductivity);
 
-    let mut k =
-        assemble_laplace_ie_mixed(&mixed, &dof_map, &k_scalar, has_aniso_k.then_some(ktensor.as_slice()), &ie_map);
+    let mut k = assemble_laplace_ie_mixed_weighted(
+        &mixed,
+        &dof_map,
+        &k_scalar,
+        has_aniso_k.then_some(ktensor.as_slice()),
+        &ie_map,
+        axisymmetric,
+    );
+    let (wb, wb_tb, has_perfusion) = resolve_cell_perfusion(&mixed.cell_labels, spec)?;
+    if has_perfusion {
+        k = k.add_scaled(&assemble_mass_mixed_weighted(&mixed, &dof_map, &wb, axisymmetric), 1.0);
+    }
     let n = dof_map.n_dofs;
     let k_vol_diag = k.diagonal();
     let mut warnings = Vec::new();
     let q = cell_values_mixed(&spec.materials, &mixed, "Q", Some(0.0))?;
-    let mut f = if q.iter().any(|&x| x != 0.0) { assemble_source_mixed(&mixed, &dof_map, &q) } else { vec![0.0; n] };
+    let mut f = if q.iter().any(|&x| x != 0.0) {
+        assemble_source_mixed_weighted(&mixed, &dof_map, &q, axisymmetric)
+    } else {
+        vec![0.0; n]
+    };
+    if has_perfusion && wb_tb.iter().any(|&v| v != 0.0) {
+        let fp = assemble_source_mixed_weighted(&mixed, &dof_map, &wb_tb, axisymmetric);
+        for (fi, &pi) in f.iter_mut().zip(&fp) {
+            *fi += pi;
+        }
+    }
     if let Some(ref cv) = spec.heat_source_cell_nodes {
-        let f_imp = assemble_imported_cell_heat_source_mixed(&mixed, &dof_map, cv)?;
+        let f_imp = assemble_imported_cell_heat_source_mixed(&mixed, &dof_map, cv, axisymmetric)?;
         for (fi, &bi) in f.iter_mut().zip(&f_imp) {
             *fi += bi;
         }
     }
     if let Some(ref hs) = spec.heat_source {
-        let f_imp = assemble_imported_heat_source_mixed(&mixed, &dof_map, hs)?;
+        let f_imp = assemble_imported_heat_source_mixed(&mixed, &dof_map, hs, axisymmetric)?;
         for (fi, &bi) in f.iter_mut().zip(&f_imp) {
             *fi += bi;
         }
     }
     for (hs, scale) in &spec.heat_source_extra {
-        let f_imp = assemble_imported_heat_source_mixed(&mixed, &dof_map, hs)?;
+        let f_imp = assemble_imported_heat_source_mixed(&mixed, &dof_map, hs, axisymmetric)?;
         for (fi, &bi) in f.iter_mut().zip(&f_imp) {
             *fi += bi * *scale;
         }
@@ -3136,13 +3311,16 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
                     tfix.insert(lab, *t);
                 }
                 BcKind::Flux(q0) => {
-                    let l = assemble_boundary_load_mixed(&mixed, &dof_map, &[lab], *q0);
+                    let l = assemble_boundary_load_mixed_weighted(&mixed, &dof_map, &[lab], *q0, axisymmetric);
                     f.iter_mut().zip(&l).for_each(|(a, b)| *a += b);
                 }
                 BcKind::Convection { h, text } => {
                     has_convection |= *h != 0.0;
-                    k = k.add_scaled(&assemble_boundary_mass_mixed(&mixed, &dof_map, &[lab], *h), 1.0);
-                    let l = assemble_boundary_load_mixed(&mixed, &dof_map, &[lab], h * text);
+                    k = k.add_scaled(
+                        &assemble_boundary_mass_mixed_weighted(&mixed, &dof_map, &[lab], *h, axisymmetric),
+                        1.0,
+                    );
+                    let l = assemble_boundary_load_mixed_weighted(&mixed, &dof_map, &[lab], h * text, axisymmetric);
                     f.iter_mut().zip(&l).for_each(|(a, b)| *a += b);
                 }
                 BcKind::Radiation { emissivity, view_factor, .. } => {
@@ -3160,9 +3338,18 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
         if let BcKind::FarField { order: ff_order, decay_power, center } = &bc.kind {
             let ff_labs: Vec<i32> = bc.labels.iter().copied().filter(|l| !tfix.contains_key(l)).collect();
             if !ff_labs.is_empty() {
-                let c = center.unwrap_or_else(|| farfield_centroid_mixed(&mixed, &ref_labels));
-                let k_far =
-                    assemble_farfield_robin_mixed(&mixed, &dof_map, &ff_labs, *ff_order, *decay_power, c, 1.0, k_perm);
+                let c = center.unwrap_or_else(|| farfield_centroid_mixed_weighted(&mixed, &ref_labels, axisymmetric));
+                let k_far = assemble_farfield_robin_mixed_weighted(
+                    &mixed,
+                    &dof_map,
+                    &ff_labs,
+                    *ff_order,
+                    *decay_power,
+                    c,
+                    1.0,
+                    k_perm,
+                    axisymmetric,
+                );
                 let ones = vec![1.0; n];
                 let row_sums = k_far.matvec(&ones);
                 if row_sums.iter().any(|&v| v > 0.0) {
@@ -3193,7 +3380,15 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
 
     let (ie_rat_facets, ie_exp_facets) = classify_ie_outer_facets_mixed(&mixed, &ie_map);
     if !ie_exp_facets.is_empty() {
-        let k_ie_rob = assemble_ie_outer_robin_mixed(&mixed, &dof_map, &ie_exp_facets, &ie_map, 1.0, k_perm);
+        let k_ie_rob = assemble_ie_outer_robin_mixed_weighted(
+            &mixed,
+            &dof_map,
+            &ie_exp_facets,
+            &ie_map,
+            1.0,
+            k_perm,
+            axisymmetric,
+        );
         let ones = vec![1.0; n];
         let row_sums = k_ie_rob.matvec(&ones);
         if row_sums.iter().any(|&v| v > 0.0) {
@@ -3232,14 +3427,15 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
         }
     }
 
-    let is_singular_neumann = fixed.is_empty() && !has_convection && !has_radiation;
-    if matches!(spec.study, Study::HeatStationary) && is_singular_neumann {
-        return Err("heat transfer needs a fixed-temperature, convection, or radiation boundary (an all-insulated body has no unique solution)".into());
+    let is_singular_neumann = fixed.is_empty() && !has_convection && !has_radiation && !has_perfusion;
+    if spec.study.is_heat_stationary() && is_singular_neumann {
+        return Err("heat transfer needs a fixed-temperature, convection, or radiation boundary (or nonzero perfusion w_b; an all-insulated body with w_b = 0 has no unique solution)".into());
     }
 
     if spec.is_nonlinear_heat() {
         let mut res =
             solve_nonlinear_heat_mixed_impl(t0, &mixed, &dof_map, &ie_map, spec, &k, &f, &ktensor, &fixed, &vals)?;
+        append_flux_power_scalars_mixed(&mut res.scalars, &mixed, spec, axisymmetric);
         if !warnings.is_empty() {
             if let Some(ref mut d) = res.diagnostics {
                 for w in &warnings {
@@ -3254,7 +3450,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let mut log = Vec::new();
     let mut diag = DfsDiag::new("direct_chol");
     let (times, temps_mixed) = match &spec.study {
-        Study::HeatStationary => {
+        Study::HeatStationary | Study::AxisymmetricHeatStationary => {
             let coords = dof_map.dof_coordinates(&mixed);
             let (t_sol, note, d0) = solve_spd_mixed_checked(spec.solver, mixed.dim, &coords, &k, &f, &fixed, &vals)?;
             diag = d0;
@@ -3268,7 +3464,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
             let rho = cell_values_mixed(&spec.materials, &mixed, "rho", Some(1.0))?;
             let cp = cell_values_mixed(&spec.materials, &mixed, "Cp", Some(1.0))?;
             let rcp: Vec<f64> = rho.iter().zip(&cp).map(|(a, b)| a * b).collect();
-            let m = assemble_mass_mixed(&mixed, &dof_map, &rcp);
+            let m = assemble_mass_mixed_weighted(&mixed, &dof_map, &rcp, axisymmetric);
             let times: Vec<f64> = (0..=*n_out).map(|j| t_end * j as f64 / *n_out as f64).collect();
             let free = free_dofs(n, &fixed);
             let kff = k.submatrix(&free, &free);
@@ -3483,7 +3679,11 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
                 (times, out)
             }
         }
-        Study::Electrostatic | Study::Conduction | Study::Magnetostatic { .. } => {
+        Study::Electrostatic
+        | Study::AxisymmetricElectrostatic
+        | Study::Conduction
+        | Study::AxisymmetricConduction
+        | Study::Magnetostatic { .. } => {
             return Err("heat transfer supports the stationary and transient studies".into());
         }
     };
@@ -3507,13 +3707,15 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
         solutions.push(Solution { label, fields, cell_fields, value, ..Default::default() });
     }
 
+    let mut scalars = vec![("T min (K)".into(), Scalar::Num(lo)), ("T max (K)".into(), Scalar::Num(hi))];
+    append_flux_power_scalars_mixed(&mut scalars, &mixed, spec, axisymmetric);
     Ok(SolveResult {
         physics: "dfs".into(),
         study: spec.study.kind().into(),
         order: order as u8,
         dim: mixed.dim as u8,
         solutions,
-        scalars: vec![("T min (K)".into(), Scalar::Num(lo)), ("T max (K)".into(), Scalar::Num(hi))],
+        scalars,
         mode_scalars: Vec::new(),
         log,
         seconds: t0.elapsed().as_secs_f64(),
@@ -3541,6 +3743,7 @@ fn solve_nonlinear_heat_mixed_impl(
     let order = spec.order;
     let space = dof_map.space;
     let n = dof_map.n_dofs;
+    let axisymmetric = spec.study.is_axisymmetric();
     let free = free_dofs(n, fixed);
     let n_free = free.len();
     let mut inv_free = vec![usize::MAX; n];
@@ -3566,12 +3769,16 @@ fn solve_nonlinear_heat_mixed_impl(
     }
     let has_rad = !rad_facets.is_empty();
     let has_k_curve = !spec.k_curves.is_empty();
+    let (wb, _, has_perfusion) = resolve_cell_perfusion(&mixed.cell_labels, spec)?;
 
-    // Linear boundary matrix when k(T) varies, else full k_base
+    // Linear boundary + perfusion matrix when k(T) varies, else full k_base
     let k_lin_full = if has_k_curve {
         let zeros = vec![0.0; mixed.n_cells()];
-        let k0_vol = assemble_laplace_ie_mixed(mixed, dof_map, &zeros, None, ie_map);
+        let k0_vol = assemble_laplace_ie_mixed_weighted(mixed, dof_map, &zeros, None, ie_map, axisymmetric);
         let mut kb = k0_vol;
+        if has_perfusion {
+            kb = kb.add_scaled(&assemble_mass_mixed_weighted(mixed, dof_map, &wb, axisymmetric), 1.0);
+        }
         let mut tfix_set = BTreeSet::new();
         for bc in &spec.bcs {
             for &lab in &bc.labels {
@@ -3580,7 +3787,10 @@ fn solve_nonlinear_heat_mixed_impl(
                         tfix_set.insert(lab);
                     }
                     BcKind::Convection { h, .. } if *h != 0.0 => {
-                        kb = kb.add_scaled(&assemble_boundary_mass_mixed(mixed, dof_map, &[lab], *h), 1.0);
+                        kb = kb.add_scaled(
+                            &assemble_boundary_mass_mixed_weighted(mixed, dof_map, &[lab], *h, axisymmetric),
+                            1.0,
+                        );
                     }
                     _ => {}
                 }
@@ -3592,8 +3802,9 @@ fn solve_nonlinear_heat_mixed_impl(
             if let BcKind::FarField { order: ff_order, decay_power, center } = &bc.kind {
                 let ff_labs: Vec<i32> = bc.labels.iter().copied().filter(|l| !tfix_set.contains(l)).collect();
                 if !ff_labs.is_empty() {
-                    let c = center.unwrap_or_else(|| farfield_centroid_mixed(mixed, &ref_labels));
-                    let k_far = assemble_farfield_robin_mixed(
+                    let c =
+                        center.unwrap_or_else(|| farfield_centroid_mixed_weighted(mixed, &ref_labels, axisymmetric));
+                    let k_far = assemble_farfield_robin_mixed_weighted(
                         mixed,
                         dof_map,
                         &ff_labs,
@@ -3602,6 +3813,7 @@ fn solve_nonlinear_heat_mixed_impl(
                         c,
                         1.0,
                         k_perm,
+                        axisymmetric,
                     );
                     kb = kb.add_scaled(&k_far, 1.0);
                 }
@@ -3609,7 +3821,15 @@ fn solve_nonlinear_heat_mixed_impl(
         }
         let (_, ie_exp_facets) = classify_ie_outer_facets_mixed(mixed, ie_map);
         if !ie_exp_facets.is_empty() {
-            let k_ie_rob = assemble_ie_outer_robin_mixed(mixed, dof_map, &ie_exp_facets, ie_map, 1.0, k_perm);
+            let k_ie_rob = assemble_ie_outer_robin_mixed_weighted(
+                mixed,
+                dof_map,
+                &ie_exp_facets,
+                ie_map,
+                1.0,
+                k_perm,
+                axisymmetric,
+            );
             kb = kb.add_scaled(&k_ie_rob, 1.0);
         }
         kb
@@ -3690,7 +3910,8 @@ fn solve_nonlinear_heat_mixed_impl(
             for c in 0..mixed.n_cells() {
                 let ct = mixed.cell_type(c);
                 let iso = IsoparametricCell::from_mesh(mixed, c);
-                let rule = quad_rule_mixed(ct, (2 * order).max(2));
+                let qdeg = if iso.curved || axisymmetric { (2 * order + 4).max(8) } else { (2 * order).max(2) };
+                let rule = quad_rule_mixed(ct, qdeg);
                 let cdofs = dof_map.cell_dofs(c);
                 let dom = mixed.cell_labels[c];
                 for (xi, &wq_ref) in rule.pts.iter().zip(&rule.w) {
@@ -3718,7 +3939,7 @@ fn solve_nonlinear_heat_mixed_impl(
                             flux[i] += kc[i][j] * gt[j];
                         }
                     }
-                    let wq = wq_ref * jac.det.abs();
+                    let wq = wq_ref * jac.det.abs() * axi_weight(jac.x, axisymmetric);
                     for (a, &gd) in cdofs.iter().enumerate() {
                         let ra = inv_free[gd];
                         if ra != usize::MAX {
@@ -3732,21 +3953,21 @@ fn solve_nonlinear_heat_mixed_impl(
                 }
             }
         }
-        let fdeg = 2 * order + 4;
+        let fdeg = if axisymmetric || mixed.has_curved() { (2 * order + 4).max(8) } else { 2 * order + 4 };
         let mut fdofs = Vec::new();
         for &(fi, alpha, t_amb4, _) in &rad_facets {
             let ft = mixed.facet_type(fi);
             let frule = facet_rule_mixed(ft, fdeg);
             dof_map.facet_dofs(mixed, fi, &mut fdofs);
             for (xi, &wq_ref) in frule.pts.iter().zip(&frule.w) {
-                let (_, ds, _) = eval_facet_jacobian(mixed, fi, xi);
+                let (x_q, ds, _) = eval_facet_jacobian(mixed, fi, xi);
                 let (nv, _) = facet_lagrange_shape(ft, space, xi);
                 let tq: f64 = nv.iter().zip(&fdofs).map(|(&na, &gd)| na * t_full[gd]).sum();
                 if !tq.is_finite() || tq < 0.0 {
                     out.fill(f64::NAN);
                     return;
                 }
-                let wq = wq_ref * ds * alpha * (tq.powi(4) - t_amb4);
+                let wq = wq_ref * ds * alpha * (tq.powi(4) - t_amb4) * axi_weight(x_q, axisymmetric);
                 for (a, &gd) in fdofs.iter().enumerate() {
                     let ra = inv_free[gd];
                     if ra != usize::MAX {
@@ -3775,7 +3996,8 @@ fn solve_nonlinear_heat_mixed_impl(
             for c in 0..mixed.n_cells() {
                 let ct = mixed.cell_type(c);
                 let iso = IsoparametricCell::from_mesh(mixed, c);
-                let rule = quad_rule_mixed(ct, (2 * order).max(2));
+                let qdeg = if iso.curved || axisymmetric { (2 * order + 4).max(8) } else { (2 * order).max(2) };
+                let rule = quad_rule_mixed(ct, qdeg);
                 let cdofs = dof_map.cell_dofs(c);
                 let nloc = cdofs.len();
                 let dom = mixed.cell_labels[c];
@@ -3805,7 +4027,7 @@ fn solve_nonlinear_heat_mixed_impl(
                             dflux[i] += dkc[i][j] * gt[j];
                         }
                     }
-                    let wq = wq_ref * jac.det.abs();
+                    let wq = wq_ref * jac.det.abs() * axi_weight(jac.x, axisymmetric);
                     for a in 0..nloc {
                         let ra = inv_free[cdofs[a]];
                         if ra == usize::MAX {
@@ -3840,17 +4062,17 @@ fn solve_nonlinear_heat_mixed_impl(
                 }
             }
         }
-        let fdeg = 2 * order + 4;
+        let fdeg = if axisymmetric || mixed.has_curved() { (2 * order + 4).max(8) } else { 2 * order + 4 };
         let mut fdofs = Vec::new();
         for &(fi, alpha, _, _) in &rad_facets {
             let ft = mixed.facet_type(fi);
             let frule = facet_rule_mixed(ft, fdeg);
             dof_map.facet_dofs(mixed, fi, &mut fdofs);
             for (xi, &wq_ref) in frule.pts.iter().zip(&frule.w) {
-                let (_, ds, _) = eval_facet_jacobian(mixed, fi, xi);
+                let (x_q, ds, _) = eval_facet_jacobian(mixed, fi, xi);
                 let (nv, _) = facet_lagrange_shape(ft, space, xi);
                 let tq: f64 = nv.iter().zip(&fdofs).map(|(&na, &gd)| na * t_full[gd]).sum();
-                let wq = wq_ref * ds * 4.0 * alpha * tq.max(0.0).powi(3);
+                let wq = wq_ref * ds * 4.0 * alpha * tq.max(0.0).powi(3) * axi_weight(x_q, axisymmetric);
                 for (a, &ga) in fdofs.iter().enumerate() {
                     let ra = inv_free[ga];
                     if ra == usize::MAX {
@@ -3870,7 +4092,7 @@ fn solve_nonlinear_heat_mixed_impl(
     let mut log = Vec::new();
     let mut diag = DfsDiag::new("snes_newton");
     let (times, temps_mixed) = match &spec.study {
-        Study::HeatStationary => {
+        Study::HeatStationary | Study::AxisymmetricHeatStationary => {
             let mut ref_sum = 0.0;
             let mut ref_cnt = 0usize;
             for &v in vals {
@@ -3894,8 +4116,11 @@ fn solve_nonlinear_heat_mixed_impl(
                     if alpha > 0.0 {
                         let h0 = 4.0 * alpha * t_ref_init.powi(3);
                         let q0 = alpha * (3.0 * t_ref_init.powi(4) + t_ambient.powi(4));
-                        k_init = k_init.add_scaled(&assemble_boundary_mass_mixed(mixed, dof_map, &bc.labels, h0), 1.0);
-                        let l0 = assemble_boundary_load_mixed(mixed, dof_map, &bc.labels, q0);
+                        k_init = k_init.add_scaled(
+                            &assemble_boundary_mass_mixed_weighted(mixed, dof_map, &bc.labels, h0, axisymmetric),
+                            1.0,
+                        );
+                        let l0 = assemble_boundary_load_mixed_weighted(mixed, dof_map, &bc.labels, q0, axisymmetric);
                         for (fi, &li) in f_init.iter_mut().zip(&l0) {
                             *fi += li;
                         }
@@ -3970,7 +4195,7 @@ fn solve_nonlinear_heat_mixed_impl(
             let cp_const = cell_values_mixed(&spec.materials, mixed, "Cp", Some(1.0))?;
             let has_cp_curve = !spec.cp_curves.is_empty();
             let rcp: Vec<f64> = rho.iter().zip(&cp_const).map(|(a, b)| a * b).collect();
-            let m_const = assemble_mass_mixed(mixed, dof_map, &rcp);
+            let m_const = assemble_mass_mixed_weighted(mixed, dof_map, &rcp, axisymmetric);
             let mff = m_const.submatrix(&free, &free);
 
             let times: Vec<f64> = (0..=*n_out).map(|j| t_end * j as f64 / *n_out as f64).collect();
@@ -4026,7 +4251,8 @@ fn solve_nonlinear_heat_mixed_impl(
                         for c in 0..mixed.n_cells() {
                             let ct = mixed.cell_type(c);
                             let iso = IsoparametricCell::from_mesh(mixed, c);
-                            let rule = quad_rule_mixed(ct, (2 * order).max(2));
+                            let qdeg = if iso.curved { (2 * order + 4).max(8) } else { (2 * order).max(2) };
+                            let rule = quad_rule_mixed(ct, qdeg);
                             let cdofs = dof_map.cell_dofs(c);
                             let dom = mixed.cell_labels[c];
                             let rho_c = rho[c];
@@ -4082,7 +4308,8 @@ fn solve_nonlinear_heat_mixed_impl(
                         for c in 0..mixed.n_cells() {
                             let ct = mixed.cell_type(c);
                             let iso = IsoparametricCell::from_mesh(mixed, c);
-                            let rule = quad_rule_mixed(ct, (2 * order).max(2));
+                            let qdeg = if iso.curved { (2 * order + 4).max(8) } else { (2 * order).max(2) };
+                            let rule = quad_rule_mixed(ct, qdeg);
                             let cdofs = dof_map.cell_dofs(c);
                             let dom = mixed.cell_labels[c];
                             let rho_c = rho[c];
@@ -4242,7 +4469,11 @@ fn solve_nonlinear_heat_mixed_impl(
                 (times, out)
             }
         }
-        Study::Electrostatic | Study::Conduction | Study::Magnetostatic { .. } => {
+        Study::Electrostatic
+        | Study::AxisymmetricElectrostatic
+        | Study::Conduction
+        | Study::AxisymmetricConduction
+        | Study::Magnetostatic { .. } => {
             return Err("heat transfer supports the stationary and transient studies".into());
         }
     };

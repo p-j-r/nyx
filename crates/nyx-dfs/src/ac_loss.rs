@@ -7,8 +7,9 @@
 //! when `max_c tan_delta_eff(c) > 1e-2`), and the safe dielectric quality factor matrix `Q_ij = omega |C_ij| / |G_ij|`.
 
 use crate::common::{
-    assemble_farfield_robin_mixed, assemble_ie_outer_robin_mixed, assemble_laplace_ie_mixed,
-    classify_ie_outer_facets_mixed, farfield_centroid_mixed, plane_tensors, plane_tensors_mixed, ResolvedIeDomain,
+    assemble_farfield_robin_mixed_weighted, assemble_ie_outer_robin_mixed_weighted, assemble_laplace_ie_mixed_weighted,
+    classify_ie_outer_facets_mixed, farfield_centroid_mixed_weighted, plane_tensors, plane_tensors_mixed,
+    ResolvedIeDomain,
 };
 use crate::electro::{
     assemble_electrostatics, assemble_laplace_curved_3d, assemble_laplace_tensor_curved_3d, prepare_electro_mesh,
@@ -222,21 +223,37 @@ fn add_farfield_loss_boundary_mixed(
             }
         }
     }
+    let axisymmetric = spec.study.is_axisymmetric();
     let ref_labels: Vec<i32> = volt_labels.keys().copied().collect();
     let (lo, hi) = mixed.bbox();
-    let default_origin = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+    let default_origin = if axisymmetric {
+        [0.0, 0.5 * (lo[1] + hi[1]), 0.0]
+    } else {
+        [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])]
+    };
     for bc in &spec.bcs {
         match &bc.kind {
-            BcKind::Open { origin } if mixed.dim == 3 => {
+            BcKind::Open { origin } if mixed.dim == 3 || axisymmetric => {
                 let r0 = origin.unwrap_or(default_origin);
-                let k_open = assemble_farfield_robin_mixed(mixed, dof_map, &bc.labels, 1, 1.0, r0, 1.0, loss_perm);
+                let k_open = assemble_farfield_robin_mixed_weighted(
+                    mixed,
+                    dof_map,
+                    &bc.labels,
+                    1,
+                    1.0,
+                    r0,
+                    1.0,
+                    loss_perm,
+                    axisymmetric,
+                );
                 k_cond = k_cond.add_scaled(&k_open, 1.0);
             }
             BcKind::FarField { order: ff_order, decay_power, center } => {
                 let ff_labs: Vec<i32> = bc.labels.iter().copied().filter(|l| !volt_labels.contains_key(l)).collect();
                 if !ff_labs.is_empty() {
-                    let c = center.unwrap_or_else(|| farfield_centroid_mixed(mixed, &ref_labels));
-                    let k_far = assemble_farfield_robin_mixed(
+                    let c =
+                        center.unwrap_or_else(|| farfield_centroid_mixed_weighted(mixed, &ref_labels, axisymmetric));
+                    let k_far = assemble_farfield_robin_mixed_weighted(
                         mixed,
                         dof_map,
                         &ff_labs,
@@ -245,6 +262,7 @@ fn add_farfield_loss_boundary_mixed(
                         c,
                         1.0,
                         loss_perm,
+                        axisymmetric,
                     );
                     k_cond = k_cond.add_scaled(&k_far, 1.0);
                 }
@@ -254,7 +272,15 @@ fn add_farfield_loss_boundary_mixed(
     }
     let (_, ie_exp_facets) = classify_ie_outer_facets_mixed(mixed, ie_map);
     if !ie_exp_facets.is_empty() {
-        let k_ie_rob = assemble_ie_outer_robin_mixed(mixed, dof_map, &ie_exp_facets, ie_map, 1.0, loss_perm);
+        let k_ie_rob = assemble_ie_outer_robin_mixed_weighted(
+            mixed,
+            dof_map,
+            &ie_exp_facets,
+            ie_map,
+            1.0,
+            loss_perm,
+            axisymmetric,
+        );
         k_cond = k_cond.add_scaled(&k_ie_rob, 1.0);
     }
     k_cond
@@ -267,10 +293,11 @@ pub(crate) fn assemble_cond_loss_matrix_mixed(
     spec: &Problem,
     freq_hz: Option<f64>,
 ) -> Result<(Option<Csr>, f64), String> {
+    let axisymmetric = spec.study.is_axisymmetric();
     let omega = freq_hz.filter(|&f| f > 0.0 && f.is_finite()).map_or(0.0, |f| 2.0 * PI * f);
     let (max_tan_delta_eff, cond_coeff_opt, loss_tensors_opt) = eval_cell_loss_params(spec, &mixed.cell_labels, omega);
     if let Some(cond_coeff) = cond_coeff_opt {
-        let k_cond = assemble_laplace_ie_mixed(mixed, dof_map, &cond_coeff, None, ie_map);
+        let k_cond = assemble_laplace_ie_mixed_weighted(mixed, dof_map, &cond_coeff, None, ie_map, axisymmetric);
         let k_cond = add_farfield_loss_boundary_mixed(
             mixed,
             dof_map,
@@ -286,7 +313,7 @@ pub(crate) fn assemble_cond_loss_matrix_mixed(
     };
     let t_plane = plane_tensors_mixed(mixed, loss_tensors);
     let dummy_coeff = vec![0.0; mixed.n_cells()];
-    let k_cond = assemble_laplace_ie_mixed(mixed, dof_map, &dummy_coeff, Some(&t_plane), ie_map);
+    let k_cond = assemble_laplace_ie_mixed_weighted(mixed, dof_map, &dummy_coeff, Some(&t_plane), ie_map, axisymmetric);
     let k_cond =
         add_farfield_loss_boundary_mixed(mixed, dof_map, ie_map, spec, FarFieldPermittivity::Tensor(&t_plane), k_cond);
     Ok((Some(k_cond), max_tan_delta_eff))

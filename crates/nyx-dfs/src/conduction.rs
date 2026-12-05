@@ -8,15 +8,14 @@
 //! `solve_conduction` runs them.
 
 use crate::common::{
-    assemble_boundary_load_mixed, cell_values_at_nodes_mixed, cell_values_mixed, check_boundary_labels_mixed,
-    components, mesh_has_curved_edges, minmax, plane_tensors, sample_mixed_gradients_at_nodes,
+    assemble_boundary_load_mixed_weighted, assemble_mass_mixed_weighted, axi_weight, cell_values_at_nodes_mixed,
+    cell_values_mixed, check_boundary_labels_mixed, components, mesh_has_curved_edges, minmax, plane_tensors,
+    sample_mixed_gradients_at_nodes, validate_axisymmetric_mixed,
 };
 use crate::diag::{solve_spd_checked, solve_spd_mixed_checked, DfsDiag};
 use crate::problem::{BcKind, Problem, Study};
 use femcore::fem::*;
-use femcore::fem_mixed::{
-    assemble_mass_mixed, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
-};
+use femcore::fem_mixed::{lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap};
 use femcore::fields::{gradients_at_nodes, local_bary, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::driver::DirectSolver;
@@ -118,7 +117,7 @@ fn eval_sigma_at_simplex_point(dim: usize, dom: i32, base_sigma: &M3, spec: &Pro
 /// Stage 1: assembles `K_sigma`, `f`, and Dirichlet constraints for `Study::Conduction` on a `SimplexMesh`.
 pub fn assemble_conduction(mesh: &Discretisation, spec: &Problem) -> Result<ConductionAssembly, String> {
     if mesh.has_curved() {
-        return Err("unsupported: steady conduction does not support curved simplex edge nodes (R32)".into());
+        return Err("unsupported: steady conduction simplex assembly does not support curved edge nodes directly (R32); use solve_conduction or solve_conduction_mixed in 2D".into());
     }
     if !matches!(spec.study, Study::Conduction) {
         return Err("assemble_conduction requires Study::Conduction".into());
@@ -403,8 +402,12 @@ fn conduction_fields_inner(
     Ok((fields, cf, p_joule))
 }
 
-/// Runs all three stages of steady electrical conduction (`Study::Conduction`) on a `SimplexMesh`.
+/// Runs all three stages of steady electrical conduction (`Study::Conduction` or `Study::AxisymmetricConduction`) on a `SimplexMesh`.
 pub fn solve_conduction(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
+    if spec.study.is_axisymmetric() || (mesh.dim == 2 && mesh.has_curved()) {
+        let m = Mesh::from_solver_mesh(mesh).map_err(|e| e.to_string())?;
+        return solve_conduction_mixed(&m, spec);
+    }
     let t0 = Instant::now();
     let order = spec.order;
     let asm = assemble_conduction(mesh, spec)?;
@@ -436,19 +439,29 @@ pub fn solve_conduction(mesh: &Discretisation, spec: &Problem) -> Result<SolveRe
     })
 }
 
-/// Solves `Study::Conduction` natively on a mixed mesh (`Quad`, `Prism`, `Hex`), delegating pure-simplex meshes to [`solve_conduction`].
+/// Solves `Study::Conduction` or `Study::AxisymmetricConduction` natively on mixed (`Tri`/`Quad`/`Prism`/`Hex`),
+/// 2D curved simplex (`Tri6`), and axisymmetric meshes, delegating straight Cartesian simplices to [`solve_conduction`].
 pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, String> {
+    if !spec.study.is_conduction() {
+        return Err("solve_conduction_mixed requires Study::Conduction or Study::AxisymmetricConduction".into());
+    }
+    let axisymmetric = spec.study.is_axisymmetric();
     if mesh.is_pure_simplex() {
-        if mesh_has_curved_edges(mesh) {
-            return Err("unsupported: steady conduction does not support curved simplex edge nodes (R32)".into());
+        if mesh.dim() != 2 && mesh_has_curved_edges(mesh) {
+            return Err("unsupported: steady conduction does not support 3D curved simplex edge nodes (R32)".into());
         }
-        let d = discretise(mesh).map_err(|e| e.to_string())?;
-        return solve_conduction(&d, spec);
+        if !axisymmetric && !(mesh.dim() == 2 && mesh_has_curved_edges(mesh)) {
+            let d = discretise(mesh).map_err(|e| e.to_string())?;
+            return solve_conduction(&d, spec);
+        }
     }
 
     let t0 = Instant::now();
     let order = spec.order;
     let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
+    if axisymmetric {
+        validate_axisymmetric_mixed(&mixed)?;
+    }
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(&mixed, space);
     let stride = mixed.max_lagrange_nloc(space);
@@ -493,7 +506,8 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
         for c in range {
             let ct = mixed.cell_type(c);
             let iso = IsoparametricCell::from_mesh(&mixed, c);
-            let qrule = quad_rule_mixed(ct, (2 * order).max(2));
+            let qdeg = if iso.curved || axisymmetric { (2 * order + 4).max(8) } else { (2 * order).max(2) };
+            let qrule = quad_rule_mixed(ct, qdeg);
             let cdofs = dof_map.cell_dofs(c);
             let nloc = cdofs.len();
             ke.clear();
@@ -511,7 +525,7 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
                         t_mixed_opt.as_ref().map(|tm| vals[..nloc].iter().zip(cdofs).map(|(&na, &d)| na * tm[d]).sum())
                     });
                 let sig = eval_sigma_at_simplex_point(dim, dom, &base_sigma[c], spec, tk_opt);
-                let wq = wq_ref * jac.det.abs();
+                let wq = wq_ref * jac.det.abs() * axi_weight(jac.x, axisymmetric);
                 let grads: Vec<[f64; 3]> = dxi.iter().map(|&g_ref| jac.map_grad(g_ref)).collect();
                 for a in 0..nloc {
                     let mut sg = [0.0; 3];
@@ -546,7 +560,7 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
                 }
                 BcKind::CurrentDensity(jn) => {
                     if *jn != 0.0 {
-                        let l = assemble_boundary_load_mixed(&mixed, &dof_map, &[lab], *jn);
+                        let l = assemble_boundary_load_mixed_weighted(&mixed, &dof_map, &[lab], *jn, axisymmetric);
                         f.iter_mut().zip(&l).for_each(|(a, b)| *a += b);
                     }
                 }
@@ -585,7 +599,8 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
         for c in 0..mixed.n_cells() {
             let ct = mixed.cell_type(c);
             let iso = IsoparametricCell::from_mesh(&mixed, c);
-            let qrule = quad_rule_mixed(ct, (2 * order).max(2));
+            let qdeg = if iso.curved || axisymmetric { (2 * order + 4).max(8) } else { (2 * order).max(2) };
+            let qrule = quad_rule_mixed(ct, qdeg);
             let cdofs = dof_map.cell_dofs(c);
             let nloc_c = cdofs.len();
             let dom = mixed.cell_labels[c];
@@ -628,7 +643,7 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
                     }
                 }
                 q_dens = q_dens.max(0.0);
-                let wq = wq_ref * jac.det.abs();
+                let wq = wq_ref * jac.det.abs() * axi_weight(jac.x, axisymmetric);
                 p_joule += wq * q_dens;
                 for (a, &gd) in cdofs.iter().enumerate() {
                     b_mixed[gd] += wq * q_dens * vals_s[a];
@@ -636,7 +651,7 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
             }
         }
     }
-    let m1_mixed = assemble_mass_mixed(&mixed, &dof_map, &vec![1.0; mixed.n_cells()]);
+    let m1_mixed = assemble_mass_mixed_weighted(&mixed, &dof_map, &vec![1.0; mixed.n_cells()], axisymmetric);
     let m1_mixed_solver = DirectSolver::new(&m1_mixed, true)?;
     let (q_mixed_nodal, chk_mixed) = m1_mixed_solver.try_solve_checked(&m1_mixed, &b_mixed)?;
     if !chk_mixed.algebraic_residual.is_finite() || chk_mixed.algebraic_residual > 1e-3 {
@@ -675,10 +690,10 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
 
     Ok(SolveResult {
         physics: "dfs".into(),
-        study: "conduction".into(),
+        study: spec.study.kind().into(),
         order: order as u8,
         dim: dim as u8,
-        solutions: vec![Solution { label: "conduction".into(), fields, cell_fields, ..Default::default() }],
+        solutions: vec![Solution { label: spec.study.kind().into(), fields, cell_fields, ..Default::default() }],
         scalars: vec![
             ("V min (V)".into(), Scalar::Num(v_min)),
             ("V max (V)".into(), Scalar::Num(v_max)),

@@ -89,6 +89,40 @@ pub(crate) fn norm_of(comps: &[Vec<f64>]) -> Vec<f64> {
     (0..comps[0].len()).map(|i| comps.iter().map(|c| c[i] * c[i]).sum::<f64>().sqrt()).collect()
 }
 
+#[inline]
+pub(crate) fn axi_weight(x_q: [f64; 3], axisymmetric: bool) -> f64 {
+    if axisymmetric {
+        2.0 * std::f64::consts::PI * x_q[0].max(0.0)
+    } else {
+        1.0
+    }
+}
+
+/// Validates that `mesh` is a 2D `(r, z)` meridian mesh with all vertices and edge mid-nodes
+/// satisfying `r = x[0] >= -1.0e-12`.
+pub(crate) fn validate_axisymmetric_mixed(mesh: &MixedDiscretisation) -> Result<(), String> {
+    if mesh.dim != 2 {
+        return Err(format!("axisymmetric study requires a 2D (r, z) mesh, got {}D", mesh.dim));
+    }
+    for v in 0..mesh.n_points() {
+        let r = mesh.point3(v)[0];
+        if !r.is_finite() || r < -1.0e-12 {
+            return Err(format!(
+                "axisymmetric study requires non-negative radial coordinates r = x[0] >= -1e-12 (vertex {v} has r = {r:.3e})"
+            ));
+        }
+    }
+    for &(e, pos) in &mesh.edge_nodes {
+        let r = pos[0];
+        if !r.is_finite() || r < -1.0e-12 {
+            return Err(format!(
+                "axisymmetric study requires non-negative radial coordinates r = x[0] >= -1e-12 (edge {e} node has r = {r:.3e})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn minmax(v: &[f64]) -> (f64, f64) {
     v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)))
 }
