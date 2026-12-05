@@ -24,7 +24,121 @@ use std::time::{Duration, Instant};
 
 /// The most points one explicit `points` / `series` request may make: a sweep is a queue of jobs, not a way to start ten thousand.
 pub const MAX_POINTS: usize = 500;
+/// Strict byte budget (64 MiB) for the in-RAM 2D sweep preview cache (`SweepPreviewCache`).
+pub(crate) const SWEEP_PREVIEW_MAX_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_QMC_SEED: u64 = 0x4E59_585F_514D_4304;
+
+/// Cached `(model, results)` payload for a single 2D sweep point preview.
+pub type SweepPreviewPayload =
+    (Arc<crate::meshing::MeshedModel>, std::collections::BTreeMap<String, Arc<nyx_physics::SolveResult>>);
+
+#[derive(Clone)]
+pub(crate) struct SweepPreviewEntry {
+    pub model: Arc<crate::meshing::MeshedModel>,
+    pub results: std::collections::BTreeMap<String, Arc<nyx_physics::SolveResult>>,
+    pub bytes: usize,
+}
+
+/// Bounded FIFO/LRU cache of 2D sweep point solutions keyed by `(sweep_id, point_index)`.
+/// Never stores 3D or 2.5D-swept results (`solver_mesh().dim() == 3`), preventing memory bloat.
+#[derive(Default)]
+pub(crate) struct SweepPreviewCache {
+    entries: std::collections::BTreeMap<(u64, usize), SweepPreviewEntry>,
+    order: std::collections::VecDeque<(u64, usize)>,
+    total_bytes: usize,
+}
+
+impl SweepPreviewCache {
+    pub fn insert(
+        &mut self,
+        key: (u64, usize),
+        model: Arc<crate::meshing::MeshedModel>,
+        results: std::collections::BTreeMap<String, Arc<nyx_physics::SolveResult>>,
+    ) {
+        if model.solver_mesh().dim != 2 || results.is_empty() {
+            return;
+        }
+        let bytes = estimate_preview_bytes(&model, &results);
+        if bytes > SWEEP_PREVIEW_MAX_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+            self.order.retain(|k| *k != key);
+        }
+        while self.total_bytes + bytes > SWEEP_PREVIEW_MAX_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                self.total_bytes = 0;
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.total_bytes += bytes;
+        self.entries.insert(key, SweepPreviewEntry { model, results, bytes });
+        self.order.push_back(key);
+    }
+
+    pub fn get(&self, key: (u64, usize)) -> Option<SweepPreviewPayload> {
+        self.entries.get(&key).map(|e| (e.model.clone(), e.results.clone()))
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+pub(crate) fn estimate_preview_bytes(
+    model: &crate::meshing::MeshedModel,
+    results: &std::collections::BTreeMap<String, Arc<nyx_physics::SolveResult>>,
+) -> usize {
+    let mesh = model.solver_mesh();
+    let mesh_bytes = mesh.points.len() * std::mem::size_of::<[f64; 3]>()
+        + mesh.cells.len() * (std::mem::size_of::<Vec<u32>>() + 16)
+        + mesh.facets.len() * (std::mem::size_of::<Vec<u32>>() + 12)
+        + 1024;
+    let field_bytes: usize = results
+        .values()
+        .map(|r| {
+            let sol_bytes: usize = r
+                .solutions
+                .iter()
+                .map(|s| {
+                    let f: usize = s.fields.iter().map(|f| f.values.len() * 8).sum();
+                    let cf: usize = s.cell_fields.iter().map(|c| (c.re.len() + c.im.len()) * 8).sum();
+                    f + cf + 256
+                })
+                .sum();
+            sol_bytes + 512
+        })
+        .sum();
+    mesh_bytes + field_bytes
+}
+
+impl Engine {
+    /// Returns cached 2D sweep preview `(model, results)` for `(sweep, index)` if still within the 64 MiB LRU cache.
+    pub fn sweep_point_preview(&self, sweep: u64, index: usize) -> Option<SweepPreviewPayload> {
+        self.sweep_previews.get((sweep, index))
+    }
+
+    /// Clears all cached 2D sweep previews.
+    pub fn clear_sweep_previews(&mut self) {
+        self.sweep_previews.clear();
+    }
+}
 
 pub(crate) struct Point {
     pub label: String,
@@ -859,6 +973,10 @@ impl Engine {
                             fields_saved,
                             &pt_post_analyses,
                         );
+                        if fields_saved && model.solver_mesh().dim == 2 && !results.is_empty() {
+                            let map = results.into_iter().map(|r| (r.physics.clone(), Arc::new(r))).collect();
+                            self.sweep_previews.insert((sweep, index), model, map);
+                        }
                         ("done", None, run, numbers, dofs, Some(cells), Some(mesh_hash))
                     }
                 }
@@ -1295,4 +1413,78 @@ fn schema_has_path_arg(schema: &Value) -> bool {
 
 fn sweep_id(args: &Value) -> Result<u64, Error> {
     args.get("sweep").and_then(Value::as_u64).ok_or_else(|| Error::invalid("`sweep` is required and a whole number"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meshing::Mesher;
+
+    #[test]
+    fn sweep_preview_cache_enforces_byte_budget_and_skips_3d() {
+        let g2 = {
+            let mut m = geom::model::Model::new_2d();
+            let r = m.rect("box", (0.0, 0.0), (1.0, 1.0));
+            m.overlay(&[("plate", r)]);
+            m.list
+        };
+        let model2d = Arc::new(
+            crate::meshing::FemcoreMesher
+                .mesh(&g2, &crate::project::MeshSettings { h: 0.5, ..Default::default() }, None)
+                .unwrap(),
+        );
+        let g3 = {
+            let mut m = geom::model::Model::new_3d();
+            let b = m.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+            m.overlay(&[("block", b)]);
+            m.list
+        };
+        let model3d = Arc::new(
+            crate::meshing::FemcoreMesher
+                .mesh(&g3, &crate::project::MeshSettings { h: 0.5, ..Default::default() }, None)
+                .unwrap(),
+        );
+
+        let mut cache = SweepPreviewCache::default();
+        let make_res = |n_floats: usize| {
+            let mut map = std::collections::BTreeMap::new();
+            let mut r = nyx_physics::SolveResult {
+                physics: "ems".into(),
+                study: "modes".into(),
+                order: 1,
+                dim: 2,
+                ..Default::default()
+            };
+            r.solutions.push(nyx_physics::Solution {
+                label: "m1".into(),
+                fields: vec![nyx_physics::Field {
+                    name: "|E|".into(),
+                    unit: "V/m".into(),
+                    components: vec![],
+                    values: vec![1.0; n_floats],
+                    sample_order: None,
+                }],
+                value: None,
+                eigenvalue: None,
+                cell_fields: vec![],
+            });
+            map.insert("ems".to_string(), Arc::new(r));
+            map
+        };
+
+        // 3D models must never enter the preview cache
+        cache.insert((1, 0), model3d, make_res(100));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+
+        // Insert 3 x 25 MiB entries -> total > 64 MiB -> oldest (1, 0) evicted
+        let floats_25mb = (25 * 1024 * 1024) / 8;
+        cache.insert((1, 0), model2d.clone(), make_res(floats_25mb));
+        cache.insert((1, 1), model2d.clone(), make_res(floats_25mb));
+        cache.insert((1, 2), model2d, make_res(floats_25mb));
+        assert!(cache.total_bytes() <= SWEEP_PREVIEW_MAX_BYTES, "bytes={}", cache.total_bytes());
+        assert!(cache.get((1, 0)).is_none(), "oldest entry should be evicted");
+        assert!(cache.get((1, 1)).is_some());
+        assert!(cache.get((1, 2)).is_some());
+    }
 }

@@ -1008,6 +1008,76 @@ pub fn render_viewport_hud(app: &mut App, ui: &mut egui::Ui, canvas_rect: egui::
     let max_w = (canvas_rect.width() - 24.0).max(200.0);
     let pos = Pos2::new(canvas_rect.center().x, canvas_rect.bottom() - 12.0);
     let ok_runs = w.runs.iter().filter(|r| r.status == RunStatus::Ok).count();
+    let is_3d = app.doc.dim() == 3 || app.current.and_then(|i| app.results.get(i)).is_some_and(|rv| rv.result.dim == 3);
+    let clip_active_now = if app.show_results {
+        app.current.and_then(|i| app.results.get(i)).is_some_and(|rv| rv.clip_axis.is_some())
+    } else {
+        app.mesh_clip_axis.is_some()
+    };
+
+    if is_3d && app.slice_hud_open {
+        let mut ax = if app.show_results {
+            app.current.and_then(|i| app.results.get(i)).and_then(|rv| rv.clip_axis)
+        } else {
+            app.mesh_clip_axis
+        };
+        let mut off = if app.show_results {
+            app.current.and_then(|i| app.results.get(i)).map_or(1.0, |rv| rv.clip_offset)
+        } else {
+            app.mesh_clip_offset
+        };
+        let mut inv = if app.show_results {
+            app.current.and_then(|i| app.results.get(i)).is_some_and(|rv| rv.clip_invert)
+        } else {
+            app.mesh_clip_invert
+        };
+        egui::Area::new(Id::unique(("calm_slice_hud", &w.id)))
+            .order(egui::Order::Foreground)
+            .sense(Sense::click_and_drag())
+            .anchor(
+                Align2::CENTER_BOTTOM,
+                [pos.x - ctx.content_rect().center().x, pos.y - 44.0 - ctx.content_rect().bottom()],
+            )
+            .show(&ctx, |ui| {
+                ui.set_max_width(max_w);
+                egui::Frame::new()
+                    .fill(theme::hud_fill(&ctx))
+                    .stroke(Stroke::new(1.0, theme::edge(&ctx)))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(theme::shadow_soft(&ctx))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.weak("Slice");
+                            for (opt, lbl) in [(None, "Off"), (Some(0u8), "X"), (Some(1u8), "Y"), (Some(2u8), "Z")] {
+                                if ui.selectable_label(ax == opt, lbl).clicked() {
+                                    ax = opt;
+                                }
+                            }
+                            if ax.is_some() {
+                                ui.separator();
+                                ui.spacing_mut().slider_width = 110.0;
+                                ui.add(egui::Slider::new(&mut off, 0.0..=1.0).fixed_decimals(2));
+                                ui.checkbox(&mut inv, "Flip");
+                            }
+                        });
+                    });
+            });
+        if app.show_results {
+            if let Some(i) = app.current {
+                if let Some(rv) = app.results.get_mut(i) {
+                    rv.clip_axis = ax;
+                    rv.clip_offset = off;
+                    rv.clip_invert = inv;
+                }
+            }
+        } else {
+            app.mesh_clip_axis = ax;
+            app.mesh_clip_offset = off;
+            app.mesh_clip_invert = inv;
+        }
+    }
 
     egui::Area::new(Id::unique(("calm_vp_hud", &w.id)))
         .order(egui::Order::Middle)
@@ -1057,6 +1127,13 @@ pub fn render_viewport_hud(app: &mut App, ui: &mut egui::Ui, canvas_rect: egui::
                                 .clicked()
                         {
                             app.show_numbers = !app.show_numbers;
+                        }
+                        if is_3d
+                            && kit::hud_toggle(ui, app.slice_hud_open || clip_active_now, "Slice", hud_h - 10.0)
+                                .on_hover_text("Interactive 3D section plane (X, Y, Z)")
+                                .clicked()
+                        {
+                            app.slice_hud_open = !app.slice_hud_open;
                         }
                         if (has_result || !w.runs.is_empty())
                             && kit::hud_toggle(ui, w.split_results, "Split", hud_h - 10.0)
@@ -1181,5 +1258,25 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn slice_hud_syncs_3d_mesh_clip_without_panicking() {
+        let ctx = egui::Context::default();
+        let mut a = App::with_context(ctx.clone());
+        a.new_project("ems", true, "3D");
+        a.rebuild_mesh();
+        a.slice_hud_open = true;
+        a.mesh_clip_axis = Some(2);
+        a.mesh_clip_offset = 0.5;
+        let mut w = OpenWf::new("w3".into());
+        let mut acts = vec![];
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let stage = egui::Rect::from_min_size(Pos2::new(60.0, 48.0), Vec2::new(900.0, 620.0));
+            render_viewport_hud(&mut a, ui, stage, &mut w, &mut acts);
+        });
+        out.textures_delta.clear();
+        assert_eq!(a.mesh_clip_axis, Some(2));
+        assert!((a.mesh_clip_offset - 0.5).abs() < 1e-6);
     }
 }

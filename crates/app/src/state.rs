@@ -5,10 +5,18 @@
 //! engine; the window edits it through engine commands.
 
 use nyx_engine::analysis::ModeAnalysis;
-use nyx_engine::facade::physics::SolveResult;
-use nyx_engine::facade::{Display, SimplexMesh, ViewMesh};
+use nyx_engine::facade::physics::{Solution, SolveResult};
+use nyx_engine::facade::{node_average, Display, SimplexMesh, ViewMesh};
 use nyx_engine::MeshedModel;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a globally unique non-zero monotonic generation ID for viewport & cache keys.
+pub fn next_gen() -> u64 {
+    NEXT_GEN.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -36,13 +44,14 @@ impl Tab {
 }
 
 /// The mesh on show and what we know about its origin.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Doc {
     /// the engine's meshed model: the exchange mesh, the names of regions and boundaries
     pub model: Option<Arc<MeshedModel>>,
     /// the mesh in the numbering the plots read
     pub mesh: Option<Arc<SimplexMesh>>,
     pub view: Option<Arc<ViewMesh>>,
+    pub mesh_gen: u64,
     pub source: String,
     pub mesh_error: Option<String>,
 }
@@ -57,7 +66,18 @@ impl Doc {
         self.view = Some(Arc::new(ViewMesh::from_simplex(&mesh)));
         self.mesh = Some(mesh);
         self.model = Some(model);
+        self.mesh_gen = next_gen();
         self.source = source.into();
+        self.mesh_error = None;
+    }
+
+    /// Replaces the displayed mesh with a sweep/run preview mesh while preserving edit buffers in `App`.
+    pub fn set_preview_mesh(&mut self, mesh: Arc<SimplexMesh>, model: Option<Arc<MeshedModel>>) {
+        self.view = Some(Arc::new(ViewMesh::from_simplex(&mesh)));
+        self.mesh = Some(mesh);
+        self.model = model;
+        self.mesh_gen = next_gen();
+        self.source = "preview".into();
         self.mesh_error = None;
     }
 
@@ -66,6 +86,7 @@ impl Doc {
         self.model = None;
         self.mesh = None;
         self.view = None;
+        self.mesh_gen = next_gen();
         self.mesh_error = Some(err.into());
     }
 
@@ -74,6 +95,7 @@ impl Doc {
         self.model = None;
         self.mesh = None;
         self.view = None;
+        self.mesh_gen = next_gen();
         self.mesh_error = None;
     }
 }
@@ -89,12 +111,35 @@ pub struct CanvasHover {
     pub clicked_boundary: Option<i32>,
 }
 
+/// Which complex/scalar component a flattened field entry represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldPart {
+    Mag,
+    Re,
+    Im,
+}
+
+/// Where a `ResultView` came from: either the engine's live solution or a non-mutating sweep/run preview.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ResultOrigin {
+    #[default]
+    Live,
+    Preview {
+        label: String,
+        run_id: Option<String>,
+    },
+}
+
 /// A field in the flat form the window reads: scalars keep their name, a vector `E` is `|E|`, `Ex`, `Ez`.
 #[derive(Clone, Debug)]
 pub struct ViewField {
     pub name: String,
     pub unit: String,
     pub values: Vec<f64>,
+    pub family: String,
+    pub component: String,
+    pub part: FieldPart,
+    pub imag_pair: Option<usize>,
 }
 
 /// One solution of a result in the form the window reads.
@@ -110,8 +155,173 @@ pub struct ViewSolution {
     pub neff: Option<(f64, f64)>,
 }
 
-fn view_solution(s: &nyx_engine::facade::physics::Solution, study: &str, dim: usize) -> ViewSolution {
-    let fields = s.flat_fields().into_iter().map(|(name, unit, values)| ViewField { name, unit, values }).collect();
+fn classify_field_name(name: &str) -> (String, String, FieldPart) {
+    let (part, rest) = if let Some(s) = name.strip_prefix("Re ") {
+        (FieldPart::Re, s)
+    } else if let Some(s) = name.strip_prefix("Im ") {
+        (FieldPart::Im, s)
+    } else {
+        (FieldPart::Mag, name)
+    };
+    if let Some(inner) = rest.strip_prefix('|').and_then(|s| s.strip_suffix('|')) {
+        return (inner.to_string(), "|·|".to_string(), part);
+    }
+    if let Some(comp) = rest.strip_suffix(['x', 'y', 'z']).and_then(|fam| {
+        let valid_fam = fam.len() == 1 || (fam.len() == 2 && fam.chars().all(|c| c.is_ascii_uppercase()));
+        if valid_fam {
+            let c = &rest[fam.len()..];
+            Some((fam.to_string(), c.to_string()))
+        } else {
+            None
+        }
+    }) {
+        return (comp.0, comp.1, part);
+    }
+    (rest.to_string(), rest.to_string(), part)
+}
+
+fn prolong_p1_to_p2(mesh: &SimplexMesh, mut p1: Vec<f64>) -> Vec<f64> {
+    let nv = mesh.n_points();
+    if p1.len() < nv {
+        return p1;
+    }
+    p1.resize(nv + mesh.n_edges(), 0.0);
+    for (edge_idx, &(a, b)) in mesh.edges().iter().enumerate() {
+        p1[nv + edge_idx] = 0.5 * (p1[a as usize] + p1[b as usize]);
+    }
+    p1
+}
+
+fn project_cell_component(mesh: &SimplexMesh, vals: &[f64], cf_order: usize, disp_order: usize) -> Vec<f64> {
+    let nodal = node_average(mesh, vals, 1, cf_order);
+    if cf_order == 1 && disp_order == 2 {
+        prolong_p1_to_p2(mesh, nodal)
+    } else {
+        nodal
+    }
+}
+
+fn link_imag_pairs(fields: &mut [ViewField]) {
+    for i in 0..fields.len() {
+        if fields[i].part != FieldPart::Re {
+            continue;
+        }
+        let pair = (0..fields.len()).find(|&j| {
+            fields[j].part == FieldPart::Im
+                && fields[j].family == fields[i].family
+                && fields[j].component == fields[i].component
+                && fields[j].values.len() == fields[i].values.len()
+        });
+        fields[i].imag_pair = pair;
+    }
+}
+
+fn synthesize_projected_norms(fields: &mut Vec<ViewField>, min_dofs: usize) {
+    let mut families: Vec<(String, String, usize)> = Vec::new();
+    for (idx, f) in fields.iter().enumerate() {
+        if matches!(f.component.as_str(), "x" | "y" | "z") && !families.iter().any(|(fam, _, _)| fam == &f.family) {
+            families.push((f.family.clone(), f.unit.clone(), idx));
+        }
+    }
+    let mut offset = 0usize;
+    for (fam, unit, first_idx) in families {
+        let mag_name = format!("|{fam}|");
+        if fields.iter().any(|f| f.name == mag_name) {
+            continue;
+        }
+        let mut comp_sq: Option<Vec<f64>> = None;
+        let mut comp_count = 0usize;
+        for axis in ["x", "y", "z"] {
+            let Some(base_f) = fields.iter().find(|f| f.family == fam && f.component == axis && f.part != FieldPart::Im) else {
+                continue;
+            };
+            if base_f.values.len() < min_dofs {
+                continue;
+            }
+            let im_f = fields
+                .iter()
+                .find(|f| f.family == fam && f.component == axis && f.part == FieldPart::Im && f.values.len() == base_f.values.len());
+            let acc = comp_sq.get_or_insert_with(|| vec![0.0; base_f.values.len()]);
+            if acc.len() != base_f.values.len() {
+                continue;
+            }
+            comp_count += 1;
+            for (k, slot) in acc.iter_mut().enumerate() {
+                let re = base_f.values[k];
+                let im = im_f.map_or(0.0, |imv| imv.values[k]);
+                *slot += re * re + im * im;
+            }
+        }
+        if comp_count >= 2 {
+            if let Some(mut sq) = comp_sq {
+                for v in &mut sq {
+                    *v = v.sqrt();
+                }
+                fields.insert(
+                    first_idx + offset,
+                    ViewField {
+                        name: mag_name,
+                        unit,
+                        values: sq,
+                        family: fam,
+                        component: "|·|".into(),
+                        part: FieldPart::Mag,
+                        imag_pair: None,
+                    },
+                );
+                offset += 1;
+            }
+        }
+    }
+}
+
+fn view_solution(mesh: &SimplexMesh, s: &Solution, study: &str, dim: usize, result_order: u8, disp_order: usize) -> ViewSolution {
+    let mut fields: Vec<ViewField> = s
+        .flat_fields()
+        .into_iter()
+        .map(|(name, unit, values)| {
+            let (family, component, part) = classify_field_name(&name);
+            ViewField { name, unit, values, family, component, part, imag_pair: None }
+        })
+        .collect();
+
+    let min_dofs = mesh.n_dofs(disp_order);
+    let nc = mesh.n_cells();
+    for cf in &s.cell_fields {
+        let cf_order = cf.effective_order(result_order);
+        if nc == 0 || cf.nloc == 0 || cf.nloc != mesh.nloc(cf_order) || cf.re.len() != nc * cf.nloc {
+            continue;
+        }
+        let has_im = !cf.im.is_empty() && cf.im.len() == nc * cf.nloc;
+        let push_if_absent = |fields: &mut Vec<ViewField>, name: String, raw: &[f64]| {
+            if fields.iter().any(|f| f.name == name) {
+                return;
+            }
+            let values = project_cell_component(mesh, raw, cf_order, disp_order);
+            if values.len() < min_dofs {
+                return;
+            }
+            let (family, component, part) = classify_field_name(&name);
+            fields.push(ViewField { name, unit: cf.unit.clone(), values, family, component, part, imag_pair: None });
+        };
+
+        if cf.name.starts_with("Re ") || cf.name.starts_with("Im ") {
+            push_if_absent(&mut fields, cf.name.clone(), &cf.re);
+        } else if has_im {
+            let re_name = format!("Re {}", cf.name);
+            let im_name = format!("Im {}", cf.name);
+            if !fields.iter().any(|f| f.name == re_name || f.name == cf.name) {
+                push_if_absent(&mut fields, re_name, &cf.re);
+            }
+            push_if_absent(&mut fields, im_name, &cf.im);
+        } else if !fields.iter().any(|f| f.name == cf.name || f.name == format!("Re {}", cf.name)) {
+            push_if_absent(&mut fields, cf.name.clone(), &cf.re);
+        }
+    }
+
+    synthesize_projected_norms(&mut fields, min_dofs);
+    link_imag_pairs(&mut fields);
+
     // the displacement of a real study is the vector field `u`; a complex-frequency mode has the real parts of its components
     let disp = if let Some(u) = s.field("u") {
         Some(u.values.clone())
@@ -148,10 +358,15 @@ pub struct ResultView {
     pub display: Display,
     pub sol: usize,
     pub field: usize,
+    pub phase_rad: f32,
+    pub origin: ResultOrigin,
     pub manual_range: Option<(f32, f32)>,
     pub warp: f32,
     pub auto_warp: f32,
-    pub values_cache: Option<(usize, usize, Arc<Vec<f32>>)>,
+    pub result_gen: u64,
+    pub values_gen: u64,
+    pub disp_gen: u64,
+    pub values_cache: Option<(usize, usize, u32, Arc<Vec<f32>>)>,
     pub disp_cache: Option<(usize, Arc<Vec<f32>>)>,
     /// polarization of the modes (Stokes parameters, Poincare sphere); an analysis is computed from a result, it is not part of it
     pub analysis: Option<ModeAnalysis>,
@@ -167,13 +382,22 @@ pub struct ResultView {
     pub surface_alpha: f32,
     /// draw undeformed wireframe outline beneath deformed field
     pub show_undeformed: bool,
+    /// `Study::Driven` S-parameter plot mode (`false` = `|S_ij|` dB, `true` = phase deg) and optional `(i, j)` filter
+    pub sparam_phase: bool,
+    pub sparam_pair: Option<(usize, usize)>,
 }
 
 impl ResultView {
     pub fn new(name: String, physics: Option<String>, result: Arc<SolveResult>, mesh: &SimplexMesh) -> Self {
         let dim = result.dim as usize;
-        let display = Display::new(mesh, result.order as usize);
-        let sols: Vec<ViewSolution> = result.solutions.iter().map(|s| view_solution(s, &result.study, dim)).collect();
+        let disp_order = result.field_sample_order();
+        let res_order = result.order.clamp(1, 2);
+        let display = Display::new(mesh, disp_order);
+        let sols: Vec<ViewSolution> = result
+            .solutions
+            .iter()
+            .map(|s| view_solution(mesh, s, &result.study, dim, res_order, disp_order))
+            .collect();
         // deformation scale such that the largest displacement is 10 % of the model size
         let mut auto_warp = 0.0;
         if let Some(d) = sols.iter().filter_map(|s| s.disp.as_ref()).next() {
@@ -194,9 +418,14 @@ impl ResultView {
             display,
             sol: 0,
             field,
+            phase_rad: 0.0,
+            origin: ResultOrigin::Live,
             manual_range: None,
             warp: if has_disp { auto_warp } else { 0.0 },
             auto_warp,
+            result_gen: next_gen(),
+            values_gen: next_gen(),
+            disp_gen: next_gen(),
             values_cache: None,
             disp_cache: None,
             analysis: None,
@@ -207,6 +436,8 @@ impl ResultView {
             clip_invert: false,
             surface_alpha: 1.0,
             show_undeformed: false,
+            sparam_phase: false,
+            sparam_pair: None,
         }
     }
 
@@ -214,18 +445,87 @@ impl ResultView {
         &self.sols[self.sol.min(self.sols.len() - 1)]
     }
 
+    pub fn is_preview(&self) -> bool {
+        matches!(self.origin, ResultOrigin::Preview { .. })
+    }
+
+    pub fn preview_label(&self) -> Option<&str> {
+        match &self.origin {
+            ResultOrigin::Preview { label, .. } => Some(label.as_str()),
+            ResultOrigin::Live => None,
+        }
+    }
+
+    /// Evaluates the currently selected field at display nodes, applying harmonic phase `cos(φ)*Re - sin(φ)*Im` when paired.
     pub fn field_values(&mut self) -> Arc<Vec<f32>> {
+        if self.sols.is_empty() {
+            return Arc::new(Vec::new());
+        }
         let sol = self.sol.min(self.sols.len() - 1);
         let nf = self.sols[sol].fields.len();
-        let field = self.field.min(nf.saturating_sub(1));
-        if let Some((s, f, v)) = &self.values_cache {
-            if *s == sol && *f == field {
+        if nf == 0 {
+            return Arc::new(Vec::new());
+        }
+        let field = self.field.min(nf - 1);
+        let phase_bits = self.phase_rad.to_bits();
+        if let Some((s, f, pb, v)) = &self.values_cache {
+            if *s == sol && *f == field && *pb == phase_bits {
                 return v.clone();
             }
         }
-        let v = Arc::new(self.display.pick(&self.sols[sol].fields[field].values));
-        self.values_cache = Some((sol, field, v.clone()));
+        let s = &self.sols[sol];
+        let re_f = &s.fields[field];
+        let v = if self.phase_rad.abs() > 1e-6 {
+            if let Some(im_idx) = re_f.imag_pair {
+                if let Some(im_f) = s.fields.get(im_idx) {
+                    let (sin_p, cos_p) = (self.phase_rad.sin() as f64, self.phase_rad.cos() as f64);
+                    let picked: Vec<f32> = self
+                        .display
+                        .dofs
+                        .iter()
+                        .map(|&d| {
+                            let r = re_f.values.get(d).copied().unwrap_or(0.0);
+                            let im = im_f.values.get(d).copied().unwrap_or(0.0);
+                            (cos_p * r - sin_p * im) as f32
+                        })
+                        .collect();
+                    Arc::new(picked)
+                } else {
+                    Arc::new(self.display.pick(&re_f.values))
+                }
+            } else {
+                Arc::new(self.display.pick(&re_f.values))
+            }
+        } else {
+            Arc::new(self.display.pick(&re_f.values))
+        };
+        self.values_gen = next_gen();
+        self.values_cache = Some((sol, field, phase_bits, v.clone()));
         v
+    }
+
+    /// Evaluates P1 vertex values for 3D interior cutting/slicing with the same harmonic phase evaluation as `field_values`.
+    pub fn vertex_slice_values(&self, mesh_n_points: usize) -> Option<Arc<Vec<f32>>> {
+        if mesh_n_points == 0 {
+            return None;
+        }
+        let sol = self.sol.min(self.sols.len().saturating_sub(1));
+        let s = self.sols.get(sol)?;
+        let re_f = s.fields.get(self.field)?;
+        if re_f.values.len() < mesh_n_points {
+            return None;
+        }
+        if self.phase_rad.abs() > 1e-6 {
+            if let Some(im_f) = re_f.imag_pair.and_then(|j| s.fields.get(j)).filter(|im| im.values.len() >= mesh_n_points) {
+                let (sin_p, cos_p) = (self.phase_rad.sin() as f64, self.phase_rad.cos() as f64);
+                return Some(Arc::new(
+                    (0..mesh_n_points)
+                        .map(|k| (cos_p * re_f.values[k] - sin_p * im_f.values[k]) as f32)
+                        .collect(),
+                ));
+            }
+        }
+        Some(Arc::new(re_f.values[..mesh_n_points].iter().map(|&x| x as f32).collect()))
     }
 
     /// Displacement of each display point (3 values each) of the current solution.
@@ -245,6 +545,7 @@ impl ResultView {
             }
         }
         let v = Arc::new(out);
+        self.disp_gen = next_gen();
         self.disp_cache = Some((sol, v.clone()));
         Some(v)
     }
@@ -252,6 +553,28 @@ impl ResultView {
     pub fn range(&mut self) -> (f32, f32) {
         if let Some(r) = self.manual_range {
             return r;
+        }
+        if self.phase_rad.abs() > 1e-6 {
+            let sol = self.sol.min(self.sols.len() - 1);
+            let s = &self.sols[sol];
+            if let Some(re_f) = s.fields.get(self.field) {
+                if let Some(im_f) = re_f.imag_pair.and_then(|j| s.fields.get(j)) {
+                    let max_mag = self
+                        .display
+                        .dofs
+                        .iter()
+                        .map(|&d| {
+                            let r = re_f.values.get(d).copied().unwrap_or(0.0);
+                            let im = im_f.values.get(d).copied().unwrap_or(0.0);
+                            r.hypot(im)
+                        })
+                        .fold(0.0f64, f64::max);
+                    if max_mag.is_finite() && max_mag > 0.0 {
+                        let m = max_mag as f32;
+                        return (-m, m);
+                    }
+                }
+            }
         }
         let v = self.field_values();
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -378,5 +701,77 @@ mod tests {
     fn canvas_hover_defaults_to_none() {
         let h = CanvasHover::default();
         assert_eq!(h, CanvasHover { hovered_feature: None, selected_feature: None, hovered_domain: None, hovered_boundary: None, clicked_domain: None, clicked_boundary: None });
+    }
+
+    #[test]
+    fn cell_fields_project_with_p1_to_p2_prolongation_and_phase_eval() {
+        use nyx_engine::facade::physics::{CellField, Field, Solution};
+        let mesh = SimplexMesh::new(
+            2,
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            vec![0, 1, 2],
+            vec![1],
+            vec![0, 1, 1, 2, 2, 0],
+            vec![1, 1, 1],
+        );
+
+        // P2 scalar field `|E|` sets `field_sample_order() == 2` while cell fields remain P1 (`nloc == 3`, `sample_order: Some(1)`).
+        let n_p2 = mesh.n_dofs(2);
+        let e_field = Field::scalar("|E|", "V/m", vec![1.0; n_p2]).with_sample_order(2);
+        let cf_hx = CellField {
+            name: "Hx".into(),
+            unit: "A/m".into(),
+            nloc: 3,
+            re: vec![2.0, 4.0, 6.0],
+            im: vec![8.0, 10.0, 12.0],
+            sample_order: Some(1),
+        };
+        let cf_hy = CellField {
+            name: "Hy".into(),
+            unit: "A/m".into(),
+            nloc: 3,
+            re: vec![0.0, 0.0, 0.0],
+            im: vec![0.0, 0.0, 0.0],
+            sample_order: Some(1),
+        };
+        let mut result = SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            order: 2,
+            dim: 2,
+            dofs: n_p2,
+            seconds: 0.01,
+            solutions: vec![Solution {
+                label: "mode 1".into(),
+                fields: vec![e_field],
+                value: Some(1.0),
+                eigenvalue: Some([2.4, 0.0]),
+                cell_fields: vec![cf_hx, cf_hy],
+            }],
+            ..Default::default()
+        };
+        result.order = 2;
+
+        let mut rv = ResultView::new("Modes".into(), Some("ems".into()), Arc::new(result), &mesh);
+        assert_eq!(rv.display.dofs.len(), n_p2);
+        let fields = &rv.sols[0].fields;
+        let idx_mag_h = fields.iter().position(|f| f.name == "|H|").expect("synthesized |H|");
+        let idx_re_hx = fields.iter().position(|f| f.name == "Re Hx").expect("projected Re Hx");
+        let idx_im_hx = fields.iter().position(|f| f.name == "Im Hx").expect("projected Im Hx");
+        assert_eq!(fields[idx_re_hx].imag_pair, Some(idx_im_hx));
+        assert_eq!(fields[idx_re_hx].values.len(), n_p2);
+        // P1->P2 edge midpoint between v0=2.0 and v1=4.0 is 3.0.
+        let e01 = mesh.edge_index(0, 1);
+        assert!((fields[idx_re_hx].values[mesh.n_points() + e01] - 3.0).abs() < 1e-12);
+        assert!(fields[idx_mag_h].values[0] > 0.0);
+
+        // Phase scrubbing at 90 degrees evaluates `cos(90°)*Re - sin(90°)*Im = -Im`.
+        rv.field = idx_re_hx;
+        rv.phase_rad = std::f32::consts::FRAC_PI_2;
+        let vals = rv.field_values();
+        let pos_v0 = rv.display.dofs.iter().position(|&d| d == 0).unwrap();
+        assert!((vals[pos_v0] - (-8.0)).abs() < 1e-4, "got {}", vals[pos_v0]);
+        let (rlo, rhi) = rv.range();
+        assert!((rlo + rhi).abs() < 1e-4 && rhi > 12.0);
     }
 }

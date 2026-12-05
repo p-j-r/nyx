@@ -138,6 +138,8 @@ pub struct Engine {
     pub(crate) last_results_h5: Option<(String, PathBuf)>,
     /// bounded LRU cache of solved circuit quantization handles (`circuit_quantize` / `inspect` / `export`)
     pub(crate) circuit_runs: crate::circuit::CircuitRunCache,
+    /// bounded 64 MiB LRU cache of solved 2D sweep points (`(sweep_id, index)`) for instant click-to-preview
+    pub(crate) sweep_previews: crate::sweep::SweepPreviewCache,
 }
 
 /// What a worker reported, in words for the log of the run.
@@ -216,6 +218,7 @@ impl Engine {
             script: None,
             last_results_h5: None,
             circuit_runs: Default::default(),
+            sweep_previews: Default::default(),
         }
     }
 
@@ -526,6 +529,7 @@ impl Engine {
         self.link = None;
         self.last_results_h5 = None;
         self.stages.clear();
+        self.sweep_previews.clear();
     }
 
     /// The mesh if one has been built for the current geometry and settings.
