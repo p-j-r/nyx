@@ -84,7 +84,11 @@ fn mesh_args(m: &MeshSettings) -> Value {
 
 /// The commands that rebuild `p` (the geometry as `set_geometry` when `geometry_json`).
 fn build(p: &Project, geometry_json: bool) -> Result<Vec<Cmd>, Error> {
-    let mut c: Vec<Cmd> = vec![("project_new".into(), json!({ "title": p.title, "dim": p.geometry.dim }))];
+    let mut new_args = json!({ "title": p.title, "dim": p.geometry.dim });
+    if p.ephemeral {
+        new_args["ephemeral"] = json!(true);
+    }
+    let mut c: Vec<Cmd> = vec![("project_new".into(), new_args)];
     let desc = geometry::describe(&p.geometry);
     if geometry_json {
         c.push((
@@ -98,7 +102,11 @@ fn build(p: &Project, geometry_json: bool) -> Result<Vec<Cmd>, Error> {
         for f in desc["features"].as_array().into_iter().flatten() {
             let kind = f["kind"].as_str().ok_or_else(|| Error::invalid("a feature without a kind"))?;
             let mut args = f["args"].as_object().cloned().unwrap_or_default();
-            args.insert("name".into(), f["name"].clone());
+            if kind == "Tag" {
+                args.insert("feature_name".into(), f["name"].clone());
+            } else {
+                args.insert("name".into(), f["name"].clone());
+            }
             c.push((geomdesc::tool_name(kind), Value::Object(args)));
             if f["suppressed"].as_bool() == Some(true) {
                 c.push(("suppress_feature".into(), json!({ "name": f["name"] })));

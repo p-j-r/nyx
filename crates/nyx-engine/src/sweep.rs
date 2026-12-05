@@ -515,7 +515,7 @@ impl Engine {
         let cells: Vec<std::sync::Arc<crate::reuse::WarmCell>> =
             (0..n_pts).map(|_| crate::reuse::WarmCell::new()).collect();
         // a host that records (the MCP server) gets its workflow before the first run, as a solve does
-        if self.auto_store && self.link.is_none() && self.workspace.is_some() {
+        if self.should_auto_store() {
             self.save_to_workspace(None)?;
         }
         self.next_sweep += 1;
@@ -581,7 +581,7 @@ impl Engine {
         checkpoint_lzf: bool,
     ) -> Result<Value, Error> {
         let resolved_targets = targets.unwrap_or_else(|| self.default_targets());
-        if self.auto_store && self.link.is_none() && self.workspace.is_some() {
+        if self.should_auto_store() {
             self.save_to_workspace(None)?;
         }
         self.next_sweep += 1;
