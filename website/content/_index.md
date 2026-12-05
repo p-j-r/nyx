@@ -1,11 +1,11 @@
 +++
 title = "nyx — Advanced Research Tools for future generations of computing technologies"
-description = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."
+description = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, *.nys scripts, headless batch CLI, or an MCP server."
 
 [extra]
 hero_title = "Advanced Research Tools for future generations of computing technologies"
-hero_subtitle = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."
-hero_lead = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."
+hero_subtitle = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, *.nys scripts, headless batch CLI, or an MCP server."
+hero_lead = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, *.nys scripts, headless batch CLI, or an MCP server."
 bibtex = """@software{robin_nyx_2026,
   author  = {Robin, Paul Joseph},
   title   = {{nyx}: Finite-Element Simulation for Photonics, Phononics, Piezoelectrics, and Superconducting Quantum Circuits},
@@ -18,7 +18,7 @@ bibtex = """@software{robin_nyx_2026,
 plate_id = "PLATE 01.1"
 image = "figures/soi_wire_modes.png"
 badge = "PHOTONICS · 15_soi_wire"
-title = "SOI Wire Waveguide · Vector Nédélec(2)+P2 (`15_soi_wire`)"
+title = "SOI Wire Waveguide · Vector Nédélec(2)+P2 (15_soi_wire)"
 caption = "500 × 300 nm silicon wire at 1550 nm in the wafer frame: TE0 (neff = 2.671811, ng = 4.1969, 94.5% power in Si) and TM0 (neff = 2.333849, ng = 4.6294, 85.1% in Si)."
 alt = "Vector P2 optical mode gallery of a 500 by 300 nm silicon-on-insulator waveguide showing TE0 and TM0 electric field distributions at 1550 nm."
 command = "nyx --batch examples/15_soi_wire.nyx.json"
@@ -35,7 +35,7 @@ solver_log = [
 plate_id = "PLATE 01.2"
 image = "figures/wgm_cyl_pml.png"
 badge = "OPEN RADIATION · CYLINDRICAL PML"
-title = "Whispering-Gallery Cylinder · Axisymmetric PML (`18_wgm_cylindrical_pml`)"
+title = "Whispering-Gallery Cylinder · Axisymmetric PML (18_wgm_cylindrical_pml)"
 caption = "5-layer structured quadrilateral cylindrical PML annulus around a 1.2 µm core: max algebraic residual 8.716e-14 across 4 eigenmodes in 0.38 s."
 alt = "Four-mode gallery of a high-index dielectric cylinder surrounded by an outward cylindrical PML annulus."
 command = "nyx run render_site_figures.nys --workspace ./run  # 18_wgm_cylindrical_pml"
@@ -52,7 +52,7 @@ solver_log = [
 plate_id = "PLATE 01.3"
 image = "figures/anchor_loss_modes.png"
 badge = "SOLID MECHANICS · ANCHOR LOSS"
-title = "MEMS Cantilever on Elastic PML Substrate (`11_anchor_loss`)"
+title = "MEMS Cantilever on Elastic PML Substrate (11_anchor_loss)"
 caption = "Cartesian 5-layer elastic PML separating high-Q flexural modes (183.703 Hz, Q = 14,444.6) from leaky continuous substrate-PML modes (Q = 1.46–1.61)."
 alt = "Six-panel deformed elastic eigenfrequency gallery of a beam clamped to a Cartesian PML substrate."
 command = "nyx run render_site_figures.nys --workspace ./run  # 11_anchor_loss"
@@ -101,16 +101,16 @@ solver_log = [
 
 ## One engine, four front-ends
 
-Every action in `nyx` calls the same versioned catalog of **123 JSON-Schema commands** (`nyx api list`), keeping results identical across four ways to run:
+Every action in `nyx` calls the same versioned catalog of **127 JSON-Schema commands** (`nyx api list`), keeping results identical across four ways to run:
 
 1. **The desktop window** (`nyx`, built on `eframe`/`egui` with `wgpu` rendering and live field probing).
-2. **Typed Monty scripts** (`*.nys`, Python syntax executed in an isolated `nyx-script-worker` sandbox).
+2. **Typed scripts** (`*.nys`, Python syntax executed in an isolated `nyx-script-worker` sandbox).
 3. **Headless CLI & shared queue** (`nyx --batch`, `nyx check`, `nyx run`, `nyx queue submit`).
 4. **AI host integration** (`nyx-mcp` and `nyx-connect` for Antigravity, Claude Code, Claude Desktop, Cursor, VS Code, and Windsurf).
 
 ## Core physics & verification pillars
 
 - **Electromagnetic waves (`nyx-ems`):** Full-vector Nédélec(2)+P2 waveguide modes ($\exp(-j \beta y)$ in the wafer frame), axisymmetric rings, Floquet–Bloch lattices, driven multi-port Loewner/PROM sweeps, surface-impedance sheets, and 3D cavities with gradient projection and curved tetrahedra.
-- **Solid mechanics (`nyx-sms`):** Linear anisotropic elasticity, 2.5D elastic waveguide modes ($\exp(-j q y)$), axisymmetric eigenfrequencies with `r = 0` regularity, Kelvin–Voigt/Akhiezer damping, low-reflecting boundaries, and Cartesian/cylindrical/spherical Perfectly Matched Layers ($Q = \mathrm{Re}\,f / (2 |\mathrm{Im}\,f|)$).
+- **Solid mechanics (`nyx-sms`):** Linear anisotropic elasticity, 2.5D elastic waveguide modes ($\exp(-j q y)$), axisymmetric eigenfrequencies with `r = 0` regularity, Kelvin–Voigt/Akhiezer damping, low-reflecting boundaries, and Cartesian/cylindrical/spherical Perfectly Matched Layers ($Q = \mathrm{Re}\\,f / (2 |\mathrm{Im}\\,f|)$).
 - **Diffusion & static fields (`nyx-dfs`):** P1/P2 electrostatics (2D/3D plus 3-layer planar `planar_bem`), stationary and transient heat transfer (exact matrix exponential for small problems, BDF2 with algebraic multigrid above `2,500` free unknowns), magnetostatics, and AC surface loss.
 - **Verification & cQED analysis (`nyx-analysis` & `femcore::vvuq`):** Equilibrated $H(\mathrm{div})$ Raviart–Thomas Prager–Synge dual bounds, Stokes/Poincaré polarisation classification, Craig–Bampton circuit quantisation, Schur-complement Black-Box Quantisation, Taubin $S\_{21}$ circle fits, and ASME V&V 20 validation suites.

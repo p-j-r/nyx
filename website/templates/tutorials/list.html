@@ -4,118 +4,236 @@
 {% block description %}{{ section.description | default(value=config.description) }}{% endblock description %}
 
 {% block content %}
-<div class="container">
-  <header class="page-head">
-    <div class="kicker">
-      <span class="kicker-rule" aria-hidden="true"></span>
-      <span>{{ section.extra.kicker | default(value="GUIDED WORKFLOWS · DESKTOP GUI & MONTY SCRIPTS") }}</span>
+{% set total_count = section.pages | length %}
+{% set_global core_count = 0 %}
+{% set_global app_count = 0 %}
+{% for guide in section.pages %}
+  {% if guide.extra.kind is defined and guide.extra.kind == "application_note" %}
+    {% set_global app_count = app_count + 1 %}
+  {% else %}
+    {% set_global core_count = core_count + 1 %}
+  {% endif %}
+{% endfor %}
+
+<div class="container" data-filter-root>
+  <header class="page-head tutorials-head">
+    <div class="tutorials-head-top">
+      <div>
+        <div class="kicker">
+          <span class="kicker-rule" aria-hidden="true"></span>
+          <span>{{ section.extra.kicker | default(value="GUIDED WORKFLOWS · DESKTOP GUI & *.NYS SCRIPTS") }}</span>
+        </div>
+        <h1>{{ section.title }} &amp; App Notes</h1>
+        {% if section.description %}
+          <p class="lead">{{ section.description }}</p>
+        {% endif %}
+      </div>
+      <div class="tutorials-head-meta tabular">
+        <span>{{ core_count }} Core Workflows · {{ app_count }} Device App Notes</span>
+        <span class="tutorials-filter-count" data-filter-count aria-live="polite">{{ total_count }} / {{ total_count }}</span>
+      </div>
     </div>
-    <h1>{{ section.title }}</h1>
-    {% if section.description %}
-      <p class="lead">{{ section.description }}</p>
+
+    {% if total_count > 0 %}
+      <div class="filter-pills" role="group" aria-label="Filter tutorials and application notes by topic">
+        <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="all" aria-pressed="true">All · {{ total_count }}</button>
+        {% if core_count > 0 %}
+          <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="core" aria-pressed="false">Core 01–{% if core_count < 10 %}0{% endif %}{{ core_count }}</button>
+        {% endif %}
+        {% if app_count > 0 %}
+          <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="app-note" aria-pressed="false">App Notes</button>
+        {% endif %}
+        <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="photonics" aria-pressed="false">Photonics</button>
+        <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="optomechanics" aria-pressed="false">Optomechanics</button>
+        <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="cqed" aria-pressed="false">cQED</button>
+        <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="mems" aria-pressed="false">MEMS</button>
+      </div>
     {% endif %}
   </header>
 
-  {% if section.content %}
-    <div class="prose" style="margin-bottom: 2rem;">
-      {{ section.content | safe }}
-    </div>
-  {% endif %}
+  {% if total_count > 0 %}
+    {% if core_count > 0 %}
+      <section class="tutorials-band" data-filter-section>
+        <div class="section-head tutorials-band-head">
+          <div class="kicker" style="margin-bottom: 0;">
+            <span class="kicker-rule" aria-hidden="true"></span>
+            <span>CORE WORKFLOW TUTORIALS · 01–{% if core_count < 10 %}0{% endif %}{{ core_count }}</span>
+          </div>
+          <span class="section-index">Side-by-side GUI tabs &amp; *.nys scripts</span>
+        </div>
 
-  {% if section.pages | length > 0 %}
-    <div class="kicker" style="margin-bottom: 0.75rem;">
-      <span class="kicker-rule" aria-hidden="true"></span>
-      <span>CORE WORKFLOW TUTORIALS · 01–07</span>
-    </div>
-    <div>
-      {% for guide in section.pages %}
-        {% if guide.extra.kind is not defined or guide.extra.kind != "application_note" %}
-          <article class="note-list-item">
-            <div class="note-list-index tabular">
-              <div>TUTORIAL {% if loop.index < 10 %}0{% endif %}{{ loop.index }}</div>
-              {% if guide.extra.tabs %}
-                <div>{{ guide.extra.tabs }}</div>
-              {% endif %}
-              <div>{{ guide.reading_time }} min read</div>
-            </div>
-            <div>
-              {% if guide.extra.kicker %}
-                <div class="kicker" style="margin-bottom: 0.35rem;">
-                  <span>{{ guide.extra.kicker }}</span>
-                </div>
-              {% endif %}
-              <h2 style="margin-bottom: 0.45rem;">
-                <a href="{{ guide.permalink }}" style="text-decoration: none; color: var(--color-text);">{{ guide.title }}</a>
-              </h2>
-              {% if guide.description %}
-                <p style="color: var(--color-muted); max-width: 68ch; margin-bottom: 0.65rem;">{{ guide.description }}</p>
-              {% endif %}
-              <div style="display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center;">
-                <a class="btn btn-mono" href="{{ guide.permalink }}">Start tutorial →</a>
-                {% if guide.extra.commands %}
-                  {% for cmd_name in guide.extra.commands | split(pat=" · ") %}
-                    <span class="chip">{{ cmd_name }}</span>
-                  {% endfor %}
-                {% endif %}
-              </div>
-            </div>
-          </article>
-        {% endif %}
-      {% endfor %}
-    </div>
-
-    {% set_global has_app_notes = false %}
-    {% for guide in section.pages %}
-      {% if guide.extra.kind is defined and guide.extra.kind == "application_note" %}
-        {% set_global has_app_notes = true %}
-      {% endif %}
-    {% endfor %}
-
-    {% if has_app_notes %}
-      <div class="kicker" style="margin-top: 2.5rem; margin-bottom: 0.75rem;">
-        <span class="kicker-rule" aria-hidden="true"></span>
-        <span>APPLICATION NOTES · BENCHMARK REPRODUCTIONS</span>
-      </div>
-      <div>
-        {% for guide in section.pages %}
-          {% if guide.extra.kind is defined and guide.extra.kind == "application_note" %}
-            <article class="note-list-item">
-              <div class="note-list-index tabular">
-                <div>APP NOTE {{ guide.extra.app_number | default(value="01") }}</div>
-                {% if guide.extra.tabs %}
-                  <div>{{ guide.extra.tabs }}</div>
-                {% endif %}
-                <div>{{ guide.reading_time }} min read</div>
-              </div>
-              <div>
-                {% if guide.extra.kicker %}
-                  <div class="kicker" style="margin-bottom: 0.35rem;">
-                    <span>{{ guide.extra.kicker }}</span>
-                  </div>
-                {% endif %}
-                <h2 style="margin-bottom: 0.45rem;">
-                  <a href="{{ guide.permalink }}" style="text-decoration: none; color: var(--color-text);">{{ guide.title }}</a>
-                </h2>
-                {% if guide.description %}
-                  <p style="color: var(--color-muted); max-width: 68ch; margin-bottom: 0.65rem;">{{ guide.description }}</p>
-                {% endif %}
-                <div style="display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center;">
-                  <a class="btn btn-mono" href="{{ guide.permalink }}">Read application note →</a>
-                  {% if guide.extra.commands %}
-                    {% for cmd_name in guide.extra.commands | split(pat=" · ") %}
-                      <span class="chip">{{ cmd_name }}</span>
-                    {% endfor %}
+        <div class="tutorial-list">
+          <div class="tutorial-list-inner">
+            {% set_global core_idx = 0 %}
+            {% for guide in section.pages %}
+              {% if guide.extra.kind is not defined or guide.extra.kind != "application_note" %}
+                {% set_global core_idx = core_idx + 1 %}
+                {% set extra_topics = "" %}
+                {% if guide.extra.topics is defined %}
+                  {% if guide.extra.topics is string %}
+                    {% set extra_topics = guide.extra.topics %}
+                  {% else %}
+                    {% set extra_topics = guide.extra.topics | join(sep=" ") %}
                   {% endif %}
-                </div>
-              </div>
-            </article>
-          {% endif %}
-        {% endfor %}
-      </div>
+                {% endif %}
+                {% set blob = (guide.title ~ " " ~ guide.description | default(value="") ~ " " ~ guide.extra.kicker | default(value="") ~ " " ~ extra_topics) | lower %}
+                {% set_global topics = "core" %}
+                {% if "photonic" in blob or "waveguide" in blob or "stokes" in blob or "pml" in blob %}
+                  {% set_global topics = topics ~ " photonics" %}
+                {% endif %}
+                {% if "optomechanic" in blob or "brillouin" in blob or "phononic" in blob %}
+                  {% set_global topics = topics ~ " optomechanics" %}
+                {% endif %}
+                {% if "fluxonium" in blob or "cqed" in blob or "superconducting" in blob or "qubit" in blob %}
+                  {% set_global topics = topics ~ " cqed" %}
+                {% endif %}
+                {% if "mems" in blob or "elastic" in blob or "piezoelectric" in blob or "pml" in blob %}
+                  {% set_global topics = topics ~ " mems" %}
+                {% endif %}
+
+                <article class="tutorial-row" data-filter-item data-topic="{{ topics }}" data-search="{{ guide.title }} {{ guide.description | default(value='') }} {{ guide.extra.commands | default(value='') }}">
+                  <div class="tutorial-row-meta tabular">
+                    <div class="tutorial-row-num">TUTORIAL {% if core_idx < 10 %}0{% endif %}{{ core_idx }}</div>
+                    <div class="tutorial-row-sub">
+                      {% if guide.extra.tabs %}{{ guide.extra.tabs | split(pat=" · ") | first }} · {% endif %}{{ guide.reading_time }} min
+                    </div>
+                  </div>
+
+                  <div class="tutorial-row-body">
+                    <h2 class="tutorial-row-title">
+                      <a href="{{ guide.permalink }}">{{ guide.title }}</a>
+                    </h2>
+                    {% if guide.description %}
+                      <p class="tutorial-row-desc">{{ guide.description }}</p>
+                    {% endif %}
+                    {% if guide.extra.commands %}
+                      <div class="tutorial-row-chips">
+                        {% for cmd_name in guide.extra.commands | split(pat=" · ") %}
+                          {% if loop.index <= 4 %}
+                            <span class="chip">{{ cmd_name }}</span>
+                          {% endif %}
+                        {% endfor %}
+                      </div>
+                    {% endif %}
+                  </div>
+
+                  <div class="tutorial-row-action">
+                    <a class="btn btn-mono tutorial-start-btn{% if guide.weight == 7 %} is-featured{% endif %}"
+                       href="{{ guide.permalink }}"
+                       aria-label="Start Tutorial {{ core_idx }}: {{ guide.title }}">Start <span aria-hidden="true">→</span></a>
+                  </div>
+                </article>
+              {% endif %}
+            {% endfor %}
+          </div>
+        </div>
+      </section>
     {% endif %}
+
+    {% if app_count > 0 %}
+      <section class="tutorials-band tutorials-band--last" data-filter-section>
+        <div class="section-head tutorials-band-head">
+          <div class="kicker" style="margin-bottom: 0;">
+            <span class="kicker-rule" aria-hidden="true"></span>
+            <span>DEVICE APPLICATION NOTES · {{ app_count }} PUBLISHED BENCHMARKS</span>
+          </div>
+          <span class="section-index">Published device reproductions · Validated figures</span>
+        </div>
+
+        <div class="grid-2 app-note-grid">
+          {% for guide in section.pages %}
+            {% if guide.extra.kind is defined and guide.extra.kind == "application_note" %}
+              {% set app_num = guide.extra.app_number | default(value="01") %}
+              {% if guide.extra.preview_image is defined %}
+                {% set thumb = guide.extra.preview_image %}
+              {% elif app_num == "01" %}
+                {% set thumb = "figures/app_omc_snowflake_bands.png" %}
+              {% elif app_num == "02" %}
+                {% set thumb = "figures/app_brillouin_ring.png" %}
+              {% elif app_num == "03" %}
+                {% set thumb = "figures/app_xmon_coupled_modes.png" %}
+              {% elif app_num == "04" %}
+                {% set thumb = "figures/app_fluxonium_spectrum_convergence.png" %}
+              {% else %}
+                {% set thumb = "" %}
+              {% endif %}
+              {% set extra_topics = "" %}
+              {% if guide.extra.topics is defined %}
+                {% if guide.extra.topics is string %}
+                  {% set extra_topics = guide.extra.topics %}
+                {% else %}
+                  {% set extra_topics = guide.extra.topics | join(sep=" ") %}
+                {% endif %}
+              {% endif %}
+              {% set blob = (guide.title ~ " " ~ guide.description | default(value="") ~ " " ~ guide.extra.kicker | default(value="") ~ " " ~ extra_topics) | lower %}
+              {% set_global topics = "app-note" %}
+              {% if "optomechanic" in blob or "brillouin" in blob or "phononic" in blob %}
+                {% set_global topics = topics ~ " optomechanics photonics" %}
+              {% elif "photonic" in blob %}
+                {% set_global topics = topics ~ " photonics" %}
+              {% endif %}
+              {% if "fluxonium" in blob or "xmon" in blob or "qubit" in blob or "cqed" in blob or "superconducting" in blob or "transmon" in blob or "squadds" in blob %}
+                {% set_global topics = topics ~ " cqed" %}
+              {% endif %}
+              {% if "mems" in blob or "anchor" in blob %}
+                {% set_global topics = topics ~ " mems" %}
+              {% endif %}
+
+              <article class="card app-note-card" data-filter-item data-topic="{{ topics }}" data-search="{{ guide.title }} {{ guide.description | default(value='') }} {{ guide.extra.paper | default(value='') }}">
+                {% if thumb != "" %}
+                  <a class="app-note-media" href="{{ guide.permalink }}" tabindex="-1" aria-hidden="true">
+                    <span class="app-note-plate">
+                      {% set img_meta = get_image_metadata(path=thumb, allow_missing=true) %}
+                      {% if img_meta %}
+                        {% set thumb_webp = resize_image(path=thumb, width=900, op="fit_width", format="webp", quality=82) %}
+                        <picture>
+                          <source type="image/webp" srcset="{{ thumb_webp.url }}">
+                          <img src="{{ get_url(path=thumb) }}"
+                               alt=""
+                               width="{{ img_meta.width }}"
+                               height="{{ img_meta.height }}"
+                               loading="lazy"
+                               decoding="async">
+                        </picture>
+                      {% else %}
+                        <img src="{{ get_url(path=thumb) }}" alt="" loading="lazy" decoding="async">
+                      {% endif %}
+                    </span>
+                  </a>
+                {% endif %}
+
+                <div class="app-note-body">
+                  <div class="app-note-kicker">{{ guide.extra.kicker | default(value="APPLICATION NOTE " ~ app_num) }}</div>
+                  <h2 class="app-note-title">
+                    <a href="{{ guide.permalink }}">{{ guide.title }}</a>
+                  </h2>
+                  {% if guide.description %}
+                    <p class="app-note-desc">{{ guide.description }}</p>
+                  {% endif %}
+                  <div class="app-note-foot tabular">
+                    <span>{% if guide.extra.reading_time is defined %}{{ guide.extra.reading_time }}{% else %}{{ guide.reading_time }} min{% endif %} read</span>
+                    <a class="app-note-cta" href="{{ guide.permalink }}">Read note <span aria-hidden="true">→</span></a>
+                  </div>
+                </div>
+              </article>
+            {% endif %}
+          {% endfor %}
+        </div>
+      </section>
+    {% endif %}
+
+    <div class="empty-state" data-filter-empty hidden>
+      No tutorials or application notes match the selected filter.
+    </div>
   {% else %}
     <div class="empty-state">
       No tutorials published yet.
+    </div>
+  {% endif %}
+
+  {% if section.content %}
+    <div class="tutorials-intro-note">
+      {{ section.content | safe }}
     </div>
   {% endif %}
 </div>
