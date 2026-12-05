@@ -75,6 +75,9 @@ pub(crate) struct MeshParams {
     pub max_cells: Option<usize>,
     /// paired 2D periodic boundary chain parts mirrored after Ruppert refinement
     pub periodic_edges: Vec<PeriodicEdge2>,
+    /// boundary labels corresponding to embedded zero-thickness 2D `Op::Sheet` chains whose interior
+    /// constrained edges (`edge_count == 2`) should also be emitted into `facets` / `facet_labels`
+    pub sheet_labels: HashSet<i32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1210,6 +1213,40 @@ pub(crate) fn mesh_chains_with_seeds(
         facets.extend_from_slice(&[a, b]);
         facet_labels.push(lab);
     }
+    if !mp.sheet_labels.is_empty() {
+        let mut interior_edges: Vec<(u32, u32)> = edge_count
+            .iter()
+            .filter(|(_, &n)| n == 2)
+            .map(|(e, _)| *e)
+            .collect();
+        interior_edges.sort_unstable();
+        for (a, b) in interior_edges {
+            let pa = [points[2 * a as usize], points[2 * a as usize + 1]];
+            let pb = [points[2 * b as usize], points[2 * b as usize + 1]];
+            let mid = [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0];
+            seg_bvh.candidates_within(mid, search_r, &mut cand_idxs);
+            let mut best: Option<(f64, usize, i32)> = None;
+            for &si in &cand_idxs {
+                let s = &seg_bvh.segs[si];
+                if !mp.sheet_labels.contains(&s.label) {
+                    continue;
+                }
+                let d = dist_point_segment(mid, s.a, s.b);
+                if d < search_r
+                    && dist_point_segment(pa, s.a, s.b) < search_r
+                    && dist_point_segment(pb, s.a, s.b) < search_r
+                    && best
+                        .is_none_or(|(bd, bp, _)| d < bd - tol || (d <= bd + tol && s.part >= bp))
+                {
+                    best = Some((d, s.part, s.label));
+                }
+            }
+            if let Some((_, _, lab)) = best {
+                facets.extend_from_slice(&[a, b]);
+                facet_labels.push(lab);
+            }
+        }
+    }
     let nc = cell_labels.len();
     debug_assert_eq!(nc * 3, cells.len());
     let report = MeshChainsReport {
@@ -1880,6 +1917,7 @@ pub fn sweep_model_3d_axis_with_curved(
                 strict_mesh: true,
                 max_cells: None,
                 periodic_edges,
+                sheet_labels: HashSet::new(),
             },
             &|cen| {
                 let c = ov.locate(cen)?;
@@ -2064,6 +2102,7 @@ pub fn sweep_model_3d_axis_with_curved(
                 strict_mesh: true,
                 max_cells: None,
                 periodic_edges,
+                sheet_labels: HashSet::new(),
             },
             &locate_grid,
         )?
@@ -2437,6 +2476,7 @@ mod tests {
                 strict_mesh: true,
                 max_cells: None,
                 periodic_edges: Vec::new(),
+                sheet_labels: HashSet::new(),
             };
             mesh_chains(&chains, &fills, &mp, &|p| {
                 if p[0] < 0.0 || p[0] > 1.0 || p[1] < 0.0 || p[1] > 1.0 {
@@ -3040,6 +3080,7 @@ mod tests {
                 dst_part: 1,
                 shift: [1.0, 0.0],
             }],
+            sheet_labels: HashSet::new(),
         };
         let (m, rep) = mesh_chains(&chains, &[], &mp, &|p| {
             (p[0] > 0.0 && p[0] < 1.0 && p[1] > 0.0 && p[1] < 1.0).then_some(1)

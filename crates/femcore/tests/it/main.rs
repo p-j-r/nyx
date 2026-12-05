@@ -33,6 +33,7 @@ mod pml_curvilinear;
 mod portable_kernels;
 mod ring_frame;
 mod rt_equilibration;
+mod sheet2d_qp_and_quad;
 mod sheet3d_curved_arcs;
 mod sheet3d_qcap;
 mod sheet_mesh3d;

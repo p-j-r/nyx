@@ -45,7 +45,7 @@ impl PolylineGeometry {
     ) -> Self {
         let f: Projector = std::sync::Arc::new(f);
         for c in 0..self.sigs.len() {
-            if self.sigs[c] == Sig::Bnd(label) {
+            if matches!(self.sigs[c], Sig::Bnd(l) | Sig::Sheet(l) if l == label) {
                 self.over[c] = Some(f.clone());
             }
         }

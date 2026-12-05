@@ -294,7 +294,11 @@ impl CurvedSummary {
                 .iter()
                 .map(|&c| {
                     if m.dim == 2 {
-                        crate::meshing::curve2::scaled_jacobian_min_2d(m, c)
+                        if m.cell_is_qp(c) {
+                            crate::meshing::curve2::scaled_jacobian_min_interior_2d(m, c)
+                        } else {
+                            crate::meshing::curve2::scaled_jacobian_min_2d(m, c)
+                        }
                     } else if m.cell_is_qp(c) {
                         crate::meshing::curve3::scaled_jacobian_min_interior_q8(m, c)
                     } else {
@@ -583,12 +587,18 @@ pub(crate) fn summarise_native_mesh(
                                     })
                                 };
                                 let m = [mid(0, 1), mid(1, 2), mid(2, 0)];
-                                crate::meshing::curve2::certify_curved_tri_bernstein(
-                                    &v,
-                                    &m,
-                                    crate::meshing::curve3::MIN_SCALED_JACOBIAN,
-                                )
-                                .1
+                                if md.cell_is_qp(c) {
+                                    crate::meshing::curve2::scaled_jacobian_min_interior_2d_tri(
+                                        &v, &m,
+                                    )
+                                } else {
+                                    crate::meshing::curve2::certify_curved_tri_bernstein(
+                                        &v,
+                                        &m,
+                                        crate::meshing::curve3::MIN_SCALED_JACOBIAN,
+                                    )
+                                    .1
+                                }
                             } else {
                                 mixed_cell_scaled_jacobian_min(cm, &md, c)
                             }

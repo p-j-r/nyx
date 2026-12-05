@@ -4,13 +4,17 @@
 //! exact 6-coefficient triangular Bernstein scaled-Jacobian certification, periodic twin locking,
 //! and swept 3D Dompierre edge-node lifting (`P1-2`, `P2-5`, `P3-5`, `P3-6`).
 
-use crate::mesh::SimplexMesh;
+use crate::fem_mixed::{quad_rule_mixed, IsoparametricCell};
+use crate::mesh::cells::{CellMesh, CellType};
+use crate::mesh::mixed::MixedDiscretisation;
+use crate::mesh::{Mesh, SimplexMesh};
 pub use crate::meshing::curve3::MIN_SCALED_JACOBIAN;
 use crate::meshing::curve3::{
     bernstein_is_finite_pos_det, bernstein_scalar_guard, BernsteinGuardVerdict, CurveReport,
     EdgeNodes,
 };
 use crate::meshing::geomdrive::MeshedGeom;
+use crate::meshing::singularity::{QuarterPointReport, DEFAULT_QUARTER_POINT_XI};
 use geom::complex::Complex;
 use geom::curve::Curve;
 use geom::eval::Evaluated;
@@ -26,6 +30,12 @@ const TRI_EDGES: [(usize, usize); 3] = [(0, 1), (1, 2), (2, 0)];
 const REF_TRI_VERTS: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 pub type PeriodicEdgeParents2 = HashMap<[u32; 2], ([u32; 2], [f64; 2])>;
+type PeriodicVertexParents2 = Vec<Option<(u32, [f64; 2])>>;
+type TwinChildrenMap2 = HashMap<[u32; 2], Vec<([u32; 2], [f64; 2])>>;
+type BadEdgeChecker2<'a> = &'a mut dyn FnMut(
+    &BTreeMap<[u32; 2], [f64; 2]>,
+    &BTreeSet<[u32; 2]>,
+) -> (BTreeSet<[u32; 2]>, usize, f64);
 
 #[inline]
 fn pair(a: u32, b: u32) -> [u32; 2] {
@@ -205,11 +215,10 @@ pub fn certify_curved_tri_bernstein(
     check_bernstein_subtri(v, m, det_s, &REF_TRI_VERTS, threshold, MAX_BERNSTEIN_DEPTH)
 }
 
-/// Certified scaled-Jacobian lower bound of 2D triangle `c` in `mesh` (`>= 1.0` when straight).
-pub fn scaled_jacobian_min_2d(mesh: &SimplexMesh, c: usize) -> f64 {
-    if mesh.dim != 2 {
-        return 1.0;
-    }
+fn tri6_vertices_and_midpoints(
+    mesh: &SimplexMesh,
+    c: usize,
+) -> ([[f64; 2]; 3], [[f64; 2]; 3], bool) {
     let cv = mesh.cell(c);
     let v = [
         pt2_mesh(mesh, cv[0]),
@@ -231,10 +240,54 @@ pub fn scaled_jacobian_min_2d(mesh: &SimplexMesh, c: usize) -> f64 {
             curved = true;
         }
     }
+    (v, m, curved)
+}
+
+/// Certified scaled-Jacobian lower bound of 2D triangle `c` in `mesh` (`>= 1.0` when straight).
+pub fn scaled_jacobian_min_2d(mesh: &SimplexMesh, c: usize) -> f64 {
+    if mesh.dim != 2 {
+        return 1.0;
+    }
+    let (v, m, curved) = tri6_vertices_and_midpoints(mesh, c);
     if !curved {
         return 1.0;
     }
     certify_curved_tri_bernstein(&v, &m, MIN_SCALED_JACOBIAN).1
+}
+
+/// Minimum `det(J) / det(J_straight)` of a quadratic 2D triangle `(v, m)` evaluated at all 16
+/// strictly interior points of the degree-8 symmetric Dunavant rule (`quad_rule(2, 8)`).
+///
+/// Used for Barsoum quarter-point 2D triangles where `det(J) = 0` at the singular rim vertex.
+pub fn scaled_jacobian_min_interior_2d_tri(v: &[[f64; 2]; 3], m: &[[f64; 2]; 3]) -> f64 {
+    let det_s =
+        (v[1][0] - v[0][0]) * (v[2][1] - v[0][1]) - (v[2][0] - v[0][0]) * (v[1][1] - v[0][1]);
+    if !det_s.is_finite() || det_s.abs() <= 1e-300 {
+        return 0.0;
+    }
+    let q8 = crate::fem::quad_rule(2, 8);
+    let mut min_q = f64::INFINITY;
+    for lam in &q8.lam {
+        let d = eval_tri6_det(v, m, &[lam[0], lam[1], lam[2]]);
+        let ratio = d / det_s;
+        if !ratio.is_finite() {
+            return 0.0;
+        }
+        min_q = min_q.min(ratio);
+    }
+    min_q
+}
+
+/// Interior degree-8 Gauss scaled-Jacobian ratio of 2D triangle `c` in `mesh` (`1.0` when straight).
+pub fn scaled_jacobian_min_interior_2d(mesh: &SimplexMesh, c: usize) -> f64 {
+    if mesh.dim != 2 {
+        return 1.0;
+    }
+    let (v, m, curved) = tri6_vertices_and_midpoints(mesh, c);
+    if !curved {
+        return 1.0;
+    }
+    scaled_jacobian_min_interior_2d_tri(&v, &m)
 }
 
 /// Resolves 2D periodic edge pairs from `Evaluated` into `(src_labels, dst_labels, shift_xz)`.
@@ -278,10 +331,19 @@ pub(crate) fn periodic_edge_parent_map_2d(
     target_edges: &[[u32; 2]],
     periodic: &[(Vec<i32>, Vec<i32>, [f64; 2])],
 ) -> PeriodicEdgeParents2 {
-    let mut edge_map = HashMap::new();
+    periodic_parent_maps_2d(mesh, target_edges, periodic).1
+}
+
+fn periodic_parent_maps_2d(
+    mesh: &SimplexMesh,
+    target_edges: &[[u32; 2]],
+    periodic: &[(Vec<i32>, Vec<i32>, [f64; 2])],
+) -> (PeriodicVertexParents2, PeriodicEdgeParents2) {
     let nv = mesh.n_points();
+    let mut v_parent = vec![None; nv];
+    let mut edge_map = HashMap::new();
     if periodic.is_empty() || nv == 0 || mesh.dim != 2 {
-        return edge_map;
+        return (v_parent, edge_map);
     }
     let (lo, hi) = mesh.bbox();
     let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-300);
@@ -350,6 +412,32 @@ pub(crate) fn periodic_edge_parent_map_2d(
     }
 
     for (vmap, shift) in &pair_maps {
+        for (&dv, &sv) in vmap {
+            if dv != sv && v_parent[dv as usize].is_none() {
+                let mut cur = sv;
+                let mut total_shift = *shift;
+                let mut hops = 0usize;
+                while hops < pair_maps.len().min(6) {
+                    let mut advanced = false;
+                    for (vmap2, shift2) in &pair_maps {
+                        if let Some(&nxt) = vmap2.get(&cur) {
+                            if nxt != cur {
+                                cur = nxt;
+                                total_shift[0] += shift2[0];
+                                total_shift[1] += shift2[1];
+                                advanced = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !advanced {
+                        break;
+                    }
+                    hops += 1;
+                }
+                v_parent[dv as usize] = Some((cur, total_shift));
+            }
+        }
         for &ce in target_edges {
             let ke = pair(ce[0], ce[1]);
             if edge_map.contains_key(&ke) {
@@ -384,7 +472,7 @@ pub(crate) fn periodic_edge_parent_map_2d(
             }
         }
     }
-    edge_map
+    (v_parent, edge_map)
 }
 
 struct CurvedGeomEdge2 {
@@ -905,6 +993,548 @@ pub(crate) fn lift_2d_edge_nodes_to_swept_3d(
     cand.into_iter().collect()
 }
 
+fn rim_vertices_from_facets_2d(
+    n_points: usize,
+    facets: impl Iterator<Item = ([u32; 2], i32)>,
+    sheet_labels: &[i32],
+    dirichlet_labels: &[i32],
+) -> Vec<bool> {
+    let sheet_set: HashSet<i32> = sheet_labels.iter().copied().collect();
+    let excl_set: HashSet<i32> = dirichlet_labels
+        .iter()
+        .copied()
+        .filter(|l| !sheet_set.contains(l))
+        .collect();
+    let mut deg = vec![0usize; n_points];
+    let mut blocked = vec![false; n_points];
+    for (vs, lab) in facets {
+        let in_sheet = sheet_set.contains(&lab);
+        let in_excl = excl_set.contains(&lab);
+        for v in vs {
+            let uv = v as usize;
+            if uv < n_points {
+                if in_sheet {
+                    deg[uv] += 1;
+                }
+                if in_excl {
+                    blocked[uv] = true;
+                }
+            }
+        }
+    }
+    (0..n_points)
+        .map(|v| deg[v] % 2 == 1 && !blocked[v])
+        .collect()
+}
+
+/// Identifies open singular rim vertices on a 2D [`SimplexMesh`] for labeled zero-thickness 2D sheet
+/// facets: endpoints touched by an odd number of `sheet_labels` facets and not lying on any facet in
+/// `dirichlet_labels`.
+pub fn sheet_rim_vertices_2d(
+    mesh: &SimplexMesh,
+    sheet_labels: &[i32],
+    dirichlet_labels: &[i32],
+) -> Vec<bool> {
+    if mesh.dim != 2 || sheet_labels.is_empty() {
+        return vec![false; mesh.n_points()];
+    }
+    let facets = (0..mesh.n_facets()).map(|f| {
+        let fv = mesh.facet(f);
+        ([fv[0], fv[1]], mesh.facet_labels[f])
+    });
+    rim_vertices_from_facets_2d(mesh.n_points(), facets, sheet_labels, dirichlet_labels)
+}
+
+/// Identifies open singular rim vertices on a 2D [`CellMesh<2>`] for labeled zero-thickness 2D sheet
+/// facets: endpoints touched by an odd number of `sheet_labels` facets and not lying on any facet in
+/// `dirichlet_labels`.
+pub fn sheet_rim_vertices_d2(
+    cm: &CellMesh<2>,
+    sheet_labels: &[i32],
+    dirichlet_labels: &[i32],
+) -> Vec<bool> {
+    if sheet_labels.is_empty() {
+        return vec![false; cm.n_points()];
+    }
+    let facets = (0..cm.n_facets()).filter_map(|f| {
+        let fv = cm.facet(f);
+        (fv.len() == 2).then(|| ([fv[0], fv[1]], cm.facet_label[f]))
+    });
+    rim_vertices_from_facets_2d(cm.n_points(), facets, sheet_labels, dirichlet_labels)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_quarter_point_2d_core(
+    points: &[[f64; 2]],
+    unique_edges: &[[u32; 2]],
+    rim_verts: &[bool],
+    xi_qp: f64,
+    edge_map: &mut BTreeMap<[u32; 2], [f64; 2]>,
+    existing_qp: &[[u32; 2]],
+    v_parent: &[Option<(u32, [f64; 2])>],
+    periodic_edge_parent: &PeriodicEdgeParents2,
+    check_bad_edges: BadEdgeChecker2<'_>,
+) -> (QuarterPointReport, BTreeSet<[u32; 2]>) {
+    let mut report = QuarterPointReport::default();
+    let nv = points.len();
+    if rim_verts.len() != nv {
+        return (report, BTreeSet::new());
+    }
+    for &old in existing_qp {
+        edge_map.remove(&pair(old[0], old[1]));
+    }
+    let xi_base = if xi_qp.is_finite() {
+        xi_qp.clamp(0.25, 0.50)
+    } else {
+        DEFAULT_QUARTER_POINT_XI
+    };
+    report.rim_vertices = rim_verts.iter().filter(|&&r| r).count();
+    if report.rim_vertices == 0 || (xi_base - 0.50).abs() <= 1e-12 {
+        return (report, BTreeSet::new());
+    }
+
+    // Detect existing curved edges touching any rim vertex so the curved-rim sagitta guard can
+    // clamp `xi_eff` upward when a curved edge meets `v_rim` (while preserving those `edge_nodes`).
+    let mut touches_curved_rim = vec![false; nv];
+    let mut max_rim_sagitta = vec![0.0f64; nv];
+    for (&[a, b], &q) in edge_map.iter() {
+        let (ua, ub) = (a as usize, b as usize);
+        if ua >= nv || ub >= nv || !(rim_verts[ua] || rim_verts[ub]) {
+            continue;
+        }
+        let len = dist2_pt(points[ua], points[ub]);
+        let delta = dist2_pt(q, mid2(points[ua], points[ub]));
+        if delta > 1e-12 * len {
+            if rim_verts[ua] {
+                touches_curved_rim[ua] = true;
+                max_rim_sagitta[ua] = max_rim_sagitta[ua].max(delta);
+            }
+            if rim_verts[ub] {
+                touches_curved_rim[ub] = true;
+                max_rim_sagitta[ub] = max_rim_sagitta[ub].max(delta);
+            }
+        }
+    }
+
+    let mut min_transverse_h = vec![f64::INFINITY; nv];
+    for &[a, b] in unique_edges {
+        let (ua, ub) = (a as usize, b as usize);
+        if rim_verts[ua] ^ rim_verts[ub] {
+            let v_rim = if rim_verts[ua] { ua } else { ub };
+            let len = dist2_pt(points[ua], points[ub]);
+            if len > 1e-30 {
+                min_transverse_h[v_rim] = min_transverse_h[v_rim].min(len);
+            }
+        }
+    }
+
+    if !v_parent.is_empty() {
+        let mut parent_curv = touches_curved_rim.clone();
+        let mut parent_sag = max_rim_sagitta.clone();
+        let mut parent_h = min_transverse_h.clone();
+        for (v, opt) in v_parent.iter().enumerate() {
+            if let Some((pv, _)) = *opt {
+                let pvi = pv as usize;
+                parent_curv[pvi] |= touches_curved_rim[v];
+                parent_sag[pvi] = parent_sag[pvi].max(max_rim_sagitta[v]);
+                parent_h[pvi] = parent_h[pvi].min(min_transverse_h[v]);
+            }
+        }
+        for (v, opt) in v_parent.iter().enumerate() {
+            let pvi = opt.map_or(v, |(pv, _)| pv as usize);
+            touches_curved_rim[v] = parent_curv[pvi];
+            max_rim_sagitta[v] = parent_sag[pvi];
+            min_transverse_h[v] = parent_h[pvi];
+        }
+    }
+
+    let mut qp_edges: BTreeSet<[u32; 2]> = BTreeSet::new();
+    let mut clamped_set: BTreeSet<[u32; 2]> = BTreeSet::new();
+    for &[a, b] in unique_edges {
+        let (ua, ub) = (a as usize, b as usize);
+        let key = pair(a, b);
+        if !(rim_verts[ua] ^ rim_verts[ub]) || edge_map.contains_key(&key) {
+            continue;
+        }
+        let (v_rim, p_rim, p_other) = if rim_verts[ua] {
+            (ua, points[ua], points[ub])
+        } else {
+            (ub, points[ub], points[ua])
+        };
+        let h_edge = dist2_pt(p_rim, p_other);
+        if h_edge <= 1e-30 {
+            continue;
+        }
+        let mut xi_eff = xi_base;
+        if touches_curved_rim[v_rim] {
+            let delta = max_rim_sagitta[v_rim];
+            let h_y = h_edge.min(min_transverse_h[v_rim]).max(1e-30);
+            // Enforce strict inequality: 4 * xi_eff - 1 > 2 * delta / h_y + 0.05
+            let xi_min = 0.25 * (1.0 + 2.0 * (delta / h_y) + 0.051);
+            if xi_min >= 0.499 {
+                report.unshifted_edges += 1;
+                continue;
+            }
+            if xi_eff < xi_min {
+                xi_eff = xi_min.clamp(0.25, 0.50);
+                clamped_set.insert(key);
+            }
+        }
+        let xi_eff = xi_eff.clamp(0.25, 0.50);
+        let qpt = [
+            (1.0 - xi_eff) * p_rim[0] + xi_eff * p_other[0],
+            (1.0 - xi_eff) * p_rim[1] + xi_eff * p_other[1],
+        ];
+        edge_map.insert(key, qpt);
+        qp_edges.insert(key);
+    }
+
+    let mut twin_children: TwinChildrenMap2 = HashMap::new();
+    for (&ce, &(pe, shift)) in periodic_edge_parent {
+        twin_children.entry(pe).or_default().push((ce, shift));
+        if qp_edges.contains(&pe) && !edge_map.contains_key(&ce) {
+            if let Some(&pq) = edge_map.get(&pe) {
+                edge_map.insert(ce, [pq[0] + shift[0], pq[1] + shift[1]]);
+                qp_edges.insert(ce);
+                if clamped_set.contains(&pe) {
+                    clamped_set.insert(ce);
+                }
+            }
+        } else if qp_edges.contains(&ce) && !qp_edges.contains(&pe) && qp_edges.remove(&ce) {
+            edge_map.remove(&ce);
+            clamped_set.remove(&ce);
+            report.unshifted_edges += 1;
+        }
+    }
+
+    if qp_edges.is_empty() {
+        return (report, qp_edges);
+    }
+
+    let (mut qp_cells, mut min_sj) = (0usize, 1.0f64);
+    for _pass in 0..4 {
+        let (mut bad_edges, n_cells, sj) = check_bad_edges(edge_map, &qp_edges);
+        qp_cells = n_cells;
+        min_sj = sj;
+        if bad_edges.is_empty() {
+            break;
+        }
+        let seeds: Vec<[u32; 2]> = bad_edges.iter().copied().collect();
+        for k in seeds {
+            let root = periodic_edge_parent.get(&k).map_or(k, |&(pe, _)| pe);
+            bad_edges.insert(root);
+            if let Some(children) = twin_children.get(&root) {
+                for &(ce, _) in children {
+                    bad_edges.insert(ce);
+                }
+            }
+        }
+        for k in &bad_edges {
+            if qp_edges.remove(k) {
+                edge_map.remove(k);
+                clamped_set.remove(k);
+                report.unshifted_edges += 1;
+            }
+        }
+        if qp_edges.is_empty() {
+            qp_cells = 0;
+            min_sj = 1.0;
+            break;
+        }
+    }
+
+    report.shifted_edges = qp_edges.len();
+    report.clamped_curved_edges = clamped_set.len();
+    report.qp_cells = qp_cells;
+    report.min_interior_jacobian_ratio = if min_sj.is_finite() { min_sj } else { 1.0 };
+    (report, qp_edges)
+}
+
+/// Applies 2D Barsoum quarter-point mid-edge geometry nodes (`edge_nodes` and `qp_edges`) toward
+/// precomputed singular vertices `rim_verts` on `mesh`. Existing curved `edge_nodes` are preserved.
+pub fn apply_quarter_point_nodes_2d(
+    mesh: &mut SimplexMesh,
+    rim_verts: &[bool],
+    xi_qp: f64,
+) -> QuarterPointReport {
+    apply_quarter_point_nodes_2d_periodic(mesh, rim_verts, xi_qp, &[])
+}
+
+/// Periodic-aware [`apply_quarter_point_nodes_2d`], keeping 2D periodic boundary twin pairs
+/// congruent (`q_child = q_parent + shift`) and synchronizing unshifts across twins.
+pub fn apply_quarter_point_nodes_2d_periodic(
+    mesh: &mut SimplexMesh,
+    rim_verts: &[bool],
+    xi_qp: f64,
+    periodic: &[(Vec<i32>, Vec<i32>, [f64; 2])],
+) -> QuarterPointReport {
+    if mesh.dim != 2 || rim_verts.len() != mesh.n_points() {
+        return QuarterPointReport::default();
+    }
+    let points: Vec<[f64; 2]> = (0..mesh.n_points())
+        .map(|i| pt2_mesh(mesh, i as u32))
+        .collect();
+    let unique_edges: Vec<[u32; 2]> = mesh.edges().iter().map(|&(a, b)| pair(a, b)).collect();
+    let cand_edges: Vec<[u32; 2]> = unique_edges
+        .iter()
+        .copied()
+        .filter(|&[a, b]| rim_verts[a as usize] ^ rim_verts[b as usize])
+        .collect();
+    let (v_parent, periodic_edge_parent) = periodic_parent_maps_2d(mesh, &cand_edges, periodic);
+    let existing_qp = mesh.qp_edge_list();
+    let mut edge_map: BTreeMap<[u32; 2], [f64; 2]> = mesh
+        .edge_node_list()
+        .into_iter()
+        .map(|(pr, p)| (pair(pr[0], pr[1]), [p[0], p[1]]))
+        .collect();
+
+    let tris: Vec<[u32; 3]> = (0..mesh.n_cells())
+        .map(|c| {
+            let cv = mesh.cell(c);
+            [cv[0], cv[1], cv[2]]
+        })
+        .collect();
+    let mut check_bad = |em: &BTreeMap<[u32; 2], [f64; 2]>,
+                         qps: &BTreeSet<[u32; 2]>|
+     -> (BTreeSet<[u32; 2]>, usize, f64) {
+        let mut bad = BTreeSet::new();
+        let mut qp_cells = 0usize;
+        let mut min_sj = f64::INFINITY;
+        for &[v0, v1, v2] in &tris {
+            let ekeys = [pair(v0, v1), pair(v1, v2), pair(v2, v0)];
+            if !ekeys.iter().any(|k| qps.contains(k)) {
+                continue;
+            }
+            qp_cells += 1;
+            let tv = [
+                points[v0 as usize],
+                points[v1 as usize],
+                points[v2 as usize],
+            ];
+            let tm = [
+                em.get(&ekeys[0])
+                    .copied()
+                    .unwrap_or_else(|| mid2(tv[0], tv[1])),
+                em.get(&ekeys[1])
+                    .copied()
+                    .unwrap_or_else(|| mid2(tv[1], tv[2])),
+                em.get(&ekeys[2])
+                    .copied()
+                    .unwrap_or_else(|| mid2(tv[2], tv[0])),
+            ];
+            let sj = scaled_jacobian_min_interior_2d_tri(&tv, &tm);
+            min_sj = min_sj.min(sj);
+            if !sj.is_finite() || sj <= 1e-12 {
+                for &k in &ekeys {
+                    if qps.contains(&k) {
+                        bad.insert(k);
+                    }
+                }
+            }
+        }
+        (bad, qp_cells, if min_sj.is_finite() { min_sj } else { 1.0 })
+    };
+
+    let (report, qp_edges) = apply_quarter_point_2d_core(
+        &points,
+        &unique_edges,
+        rim_verts,
+        xi_qp,
+        &mut edge_map,
+        &existing_qp,
+        &v_parent,
+        &periodic_edge_parent,
+        &mut check_bad,
+    );
+    let en3: EdgeNodes = edge_map
+        .into_iter()
+        .map(|(k, p)| (k, [p[0], p[1], 0.0]))
+        .collect();
+    mesh.set_edge_nodes(&en3);
+    let qp_vec: Vec<[u32; 2]> = qp_edges.into_iter().collect();
+    mesh.set_qp_edges(&qp_vec);
+    report
+}
+
+/// Shifts P2 mid-edge nodes (`edge_nodes` and `qp_edges`) of a 2D [`SimplexMesh`] toward open
+/// singular rim vertices of `sheet_labels` facets (endpoints with odd sheet facet incidence that do
+/// not lie on any facet in `dirichlet_labels`), preserving any existing curved `edge_nodes`.
+pub fn apply_quarter_point_2d(
+    mesh: &mut SimplexMesh,
+    sheet_labels: &[i32],
+    dirichlet_labels: &[i32],
+    xi_qp: f64,
+) -> QuarterPointReport {
+    let rim_verts = sheet_rim_vertices_2d(mesh, sheet_labels, dirichlet_labels);
+    apply_quarter_point_nodes_2d(mesh, &rim_verts, xi_qp)
+}
+
+/// Periodic-aware [`apply_quarter_point_2d`], keeping 2D periodic boundary twin pairs congruent.
+pub fn apply_quarter_point_2d_periodic(
+    mesh: &mut SimplexMesh,
+    sheet_labels: &[i32],
+    dirichlet_labels: &[i32],
+    xi_qp: f64,
+    periodic: &[(Vec<i32>, Vec<i32>, [f64; 2])],
+) -> QuarterPointReport {
+    let rim_verts = sheet_rim_vertices_2d(mesh, sheet_labels, dirichlet_labels);
+    apply_quarter_point_nodes_2d_periodic(mesh, &rim_verts, xi_qp, periodic)
+}
+
+/// Native [`Mesh::D2`] counterpart to [`apply_quarter_point_2d`]: detects open rim vertices of
+/// `sheet_labels` facets (excluding `dirichlet_labels`), shifts mid-edge nodes (`cm.edge_nodes` and
+/// `cm.qp_edges`) to `xi_qp` toward the rim while preserving existing curved `edge_nodes`, and
+/// validates interior degree-8 Jacobian positivity across touching `Tri` and `Quad` cells.
+pub fn apply_quarter_point_d2(
+    mesh: &mut Mesh,
+    sheet_labels: &[i32],
+    dirichlet_labels: &[i32],
+    xi_qp: f64,
+) -> QuarterPointReport {
+    let Mesh::D2(cm) = mesh else {
+        return QuarterPointReport::default();
+    };
+    let rim_verts = sheet_rim_vertices_d2(cm, sheet_labels, dirichlet_labels);
+    let points = cm.points.clone();
+    let mut edge_set = BTreeSet::new();
+    let mut tris = Vec::new();
+    let mut quads = Vec::new();
+    for c in 0..cm.n_cells() {
+        let vs = cm.cell(c);
+        match cm.types[c] {
+            CellType::Tri => {
+                tris.push([vs[0], vs[1], vs[2]]);
+                for &(i, j) in &[(0, 1), (1, 2), (2, 0)] {
+                    edge_set.insert(pair(vs[i], vs[j]));
+                }
+            }
+            CellType::Quad => {
+                quads.push([vs[0], vs[1], vs[2], vs[3]]);
+                for &(i, j) in &[(0, 1), (1, 2), (2, 3), (3, 0)] {
+                    edge_set.insert(pair(vs[i], vs[j]));
+                }
+            }
+            _ => {}
+        }
+    }
+    let unique_edges: Vec<[u32; 2]> = edge_set.into_iter().collect();
+    let existing_qp = cm.qp_edges.clone();
+    let mut edge_map: BTreeMap<[u32; 2], [f64; 2]> = cm
+        .edge_nodes
+        .iter()
+        .map(|&(pr, p)| (pair(pr[0], pr[1]), p))
+        .collect();
+    let q_quad8 = (!quads.is_empty()).then(|| quad_rule_mixed(CellType::Quad, 8));
+    let mut check_bad = |em: &BTreeMap<[u32; 2], [f64; 2]>,
+                         qps: &BTreeSet<[u32; 2]>|
+     -> (BTreeSet<[u32; 2]>, usize, f64) {
+        let mut bad = BTreeSet::new();
+        let mut qp_cells = 0usize;
+        let mut min_sj = f64::INFINITY;
+        for &[v0, v1, v2] in &tris {
+            let ekeys = [pair(v0, v1), pair(v1, v2), pair(v2, v0)];
+            if !ekeys.iter().any(|k| qps.contains(k)) {
+                continue;
+            }
+            qp_cells += 1;
+            let tv = [
+                points[v0 as usize],
+                points[v1 as usize],
+                points[v2 as usize],
+            ];
+            let tm = [
+                em.get(&ekeys[0])
+                    .copied()
+                    .unwrap_or_else(|| mid2(tv[0], tv[1])),
+                em.get(&ekeys[1])
+                    .copied()
+                    .unwrap_or_else(|| mid2(tv[1], tv[2])),
+                em.get(&ekeys[2])
+                    .copied()
+                    .unwrap_or_else(|| mid2(tv[2], tv[0])),
+            ];
+            let sj = scaled_jacobian_min_interior_2d_tri(&tv, &tm);
+            min_sj = min_sj.min(sj);
+            if !sj.is_finite() || sj <= 1e-12 {
+                for &k in &ekeys {
+                    if qps.contains(&k) {
+                        bad.insert(k);
+                    }
+                }
+            }
+        }
+        if let Some(ref qq) = q_quad8 {
+            let mut touched_quad = false;
+            let mut tmp_cm = CellMesh::<2>::new();
+            for &[v0, v1, v2, v3] in &quads {
+                let ekeys = [pair(v0, v1), pair(v1, v2), pair(v2, v3), pair(v3, v0)];
+                if ekeys.iter().any(|k| qps.contains(k)) {
+                    touched_quad = true;
+                    break;
+                }
+            }
+            if touched_quad {
+                tmp_cm.points = points.clone();
+                for &q in &quads {
+                    tmp_cm.push_cell(CellType::Quad, &q, 1);
+                }
+                tmp_cm.set_edge_nodes(em.iter().map(|(&k, &v)| (k, v)));
+                tmp_cm.qp_edges = qps.iter().copied().collect();
+                if let Ok(md) = MixedDiscretisation::from_cell_mesh(&tmp_cm) {
+                    let mut scratch_n = Vec::with_capacity(9);
+                    let mut scratch_dn = Vec::with_capacity(9);
+                    for (qi, &[v0, v1, v2, v3]) in quads.iter().enumerate() {
+                        let ekeys = [pair(v0, v1), pair(v1, v2), pair(v2, v3), pair(v3, v0)];
+                        if !ekeys.iter().any(|k| qps.contains(k)) {
+                            continue;
+                        }
+                        qp_cells += 1;
+                        let iso = IsoparametricCell::from_mesh(&md, qi);
+                        let mut cell_min = f64::INFINITY;
+                        for xi in &qq.pts {
+                            let je = iso.eval_into(xi, &mut scratch_n, &mut scratch_dn);
+                            let n0 = je.j[0][0].hypot(je.j[1][0]);
+                            let n1 = je.j[0][1].hypot(je.j[1][1]);
+                            let denom = n0 * n1;
+                            let ratio = if je.det.is_finite() && denom > 1e-300 {
+                                je.det / denom
+                            } else {
+                                -1.0
+                            };
+                            cell_min = cell_min.min(ratio);
+                        }
+                        min_sj = min_sj.min(cell_min);
+                        if !cell_min.is_finite() || cell_min <= 1e-12 {
+                            for &k in &ekeys {
+                                if qps.contains(&k) {
+                                    bad.insert(k);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (bad, qp_cells, if min_sj.is_finite() { min_sj } else { 1.0 })
+    };
+
+    let empty_edge_parent = HashMap::new();
+    let (report, qp_edges) = apply_quarter_point_2d_core(
+        &points,
+        &unique_edges,
+        &rim_verts,
+        xi_qp,
+        &mut edge_map,
+        &existing_qp,
+        &[],
+        &empty_edge_parent,
+        &mut check_bad,
+    );
+    cm.set_edge_nodes(edge_map);
+    cm.qp_edges = qp_edges.into_iter().collect();
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,5 +1677,68 @@ mod tests {
             curved.min_scaled_jacobian,
             MIN_SCALED_JACOBIAN
         );
+    }
+
+    #[test]
+    fn quarter_point_2d_vertex_det_vanishes_and_native_summary_validates() {
+        let mut m = Model::new_2d();
+        let air = m.rect("air", (0.0, 0.0), (2.0, 2.0));
+        let seg = m.segment("seg", (0.5, 1.0), (1.5, 1.0));
+        m.sheet("strip", seg, 0.0);
+        m.overlay(&[("air", air)]);
+        let ev = Evaluator::new().eval(&m.list, Tier::Complex).unwrap();
+        let mut g = crate::meshing::mesh_evaluated(ev, &MeshPlan::simple(0.25)).unwrap();
+        let sheet_labs = g.labels.boundary("strip");
+        let rep = apply_quarter_point_2d(&mut g.mesh, &sheet_labs, &[], DEFAULT_QUARTER_POINT_XI);
+        assert_eq!(rep.rim_vertices, 2);
+        assert!(rep.shifted_edges > 0 && rep.qp_cells > 0);
+        assert!(rep.min_interior_jacobian_ratio > 0.0);
+
+        // Verify singular vertex det(J) vanishes when a cell has both rim-adjacent edges shifted,
+        // while interior degree-8 Gauss ratio remains strictly positive.
+        let rim = sheet_rim_vertices_2d(&g.mesh, &sheet_labs, &[]);
+        let mut checked_vertex = false;
+        for c in 0..g.mesh.n_cells() {
+            if !g.mesh.cell_is_qp(c) {
+                continue;
+            }
+            assert!(scaled_jacobian_min_interior_2d(&g.mesh, c) > 0.0);
+            let cv = g.mesh.cell(c);
+            let (tv, tm, _) = tri6_vertices_and_midpoints(&g.mesh, c);
+            for local_v in 0..3 {
+                if rim[cv[local_v] as usize] {
+                    let mut lam = [0.0; 3];
+                    lam[local_v] = 1.0;
+                    // On any triangle with both edges from `local_v` shifted to xi = 0.25, det J(rim) = 0
+                    let e_a = pair(cv[local_v], cv[(local_v + 1) % 3]);
+                    let e_b = pair(cv[local_v], cv[(local_v + 2) % 3]);
+                    let qp_list = g.mesh.qp_edge_list();
+                    if qp_list.contains(&e_a) && qp_list.contains(&e_b) {
+                        assert!(eval_tri6_det(&tv, &tm, &lam).abs() < 1e-12);
+                        checked_vertex = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            checked_vertex,
+            "expected at least one triangle with 2 QP edges at a rim tip"
+        );
+
+        let mut d2 = Mesh::from_solver_mesh(&g.mesh).unwrap();
+        let d2_rep = apply_quarter_point_d2(&mut d2, &sheet_labs, &[], DEFAULT_QUARTER_POINT_XI);
+        assert_eq!(d2_rep.shifted_edges, rep.shifted_edges);
+        let plan = MeshPlan::simple(0.25);
+        let mrep = crate::meshing::request::summarise_native_mesh(
+            &d2,
+            &g.labels,
+            &g.eval,
+            &plan,
+            None,
+            None,
+            &[],
+            &[],
+        );
+        assert!(mrep.curved.unwrap().min_scaled_jacobian > 0.0);
     }
 }

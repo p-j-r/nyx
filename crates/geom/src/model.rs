@@ -1106,6 +1106,21 @@ impl Model {
         let pts = pts.iter().cloned().map(e2).collect();
         self.push(name, Op::Polygon { pts, names: edge_names.iter().map(|s| s.to_string()).collect() })
     }
+    /// Open 1D line-segment profile for a zero-thickness 2D `Op::Sheet`.
+    pub fn segment(
+        &mut self,
+        name: &str,
+        p0: (impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>),
+    ) -> FeatureId {
+        self.push(name, Op::Polygon { pts: vec![e2(p0), e2(p1)], names: vec!["s0".to_string()] })
+    }
+    /// Open 1D polyline profile (`pts.len() >= 2`) for a zero-thickness 2D `Op::Sheet`.
+    pub fn polyline<A: Into<Expr> + Clone, B: Into<Expr> + Clone>(&mut self, name: &str, pts: &[(A, B)]) -> FeatureId {
+        let names = (0..pts.len().saturating_sub(1)).map(|i| format!("s{i}")).collect();
+        let pts = pts.iter().cloned().map(e2).collect();
+        self.push(name, Op::Polygon { pts, names })
+    }
     pub fn polygons(&mut self, name: &str, polygons: Vec<Vec<[Expr; 2]>>, holes: Vec<Vec<[Expr; 2]>>) -> FeatureId {
         self.push(
             name,

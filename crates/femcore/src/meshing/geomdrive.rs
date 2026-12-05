@@ -1042,6 +1042,7 @@ pub fn mesh_geom_2d_with_skip(
         b_extent,
     );
     let mut chains = Vec::with_capacity(ev.edges().len());
+    let mut sheet_labels = std::collections::HashSet::new();
     for (i, ed) in ev.edges().iter().enumerate() {
         let Some(pts) = chain_pts_by_edge[i].take() else {
             continue;
@@ -1049,6 +1050,9 @@ pub fn mesh_geom_2d_with_skip(
         let label = labels
             .label_of_edge(i as u32)
             .ok_or_else(|| format!("edge '{}' has no boundary label", ed.name))?;
+        if ed.is_sheet() {
+            sheet_labels.insert(label);
+        }
         chains.push(Chain {
             pts,
             label,
@@ -1131,6 +1135,7 @@ pub fn mesh_geom_2d_with_skip(
             strict_mesh: opts.strict_mesh,
             max_cells: opts.max_cells,
             periodic_edges,
+            sheet_labels,
         },
         &domain_at,
     )?;

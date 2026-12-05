@@ -38,9 +38,48 @@ fn bary(p: &[f64]) -> Vec<f64> {
     v
 }
 
+fn push_tri_orbit2(lam: &mut Vec<Vec<f64>>, w: &mut Vec<f64>, a: f64, weight: f64) {
+    let c = 1.0 - 2.0 * a;
+    for p in [[a, a, c], [a, c, a], [c, a, a]] {
+        lam.push(p.to_vec());
+        w.push(weight);
+    }
+}
+
+fn push_tri_orbit3(lam: &mut Vec<Vec<f64>>, w: &mut Vec<f64>, b: f64, c: f64, weight: f64) {
+    let d = 1.0 - b - c;
+    for p in [
+        [b, c, d],
+        [b, d, c],
+        [c, b, d],
+        [c, d, b],
+        [d, b, c],
+        [d, c, b],
+    ] {
+        lam.push(p.to_vec());
+        w.push(weight);
+    }
+}
+
+fn tri_quad_duffy(degree: usize) -> Quad {
+    let n = (degree + 3).div_ceil(2).max(2);
+    let g = gauss_legendre_01(n);
+    let mut lam = Vec::with_capacity(n * n);
+    let mut w = Vec::with_capacity(n * n);
+    for &(u, wu) in &g {
+        for &(v, wv) in &g {
+            let l1 = u;
+            let l2 = (1.0 - u) * v;
+            lam.push(vec![1.0 - l1 - l2, l1, l2]);
+            w.push(2.0 * wu * wv * (1.0 - u));
+        }
+    }
+    Quad { lam, w }
+}
+
 pub fn quad_rule(dim: usize, degree: usize) -> Quad {
-    match (dim, degree <= 2) {
-        (2, true) => Quad {
+    match dim {
+        2 if degree <= 2 => Quad {
             lam: [
                 [1.0 / 6.0, 1.0 / 6.0],
                 [2.0 / 3.0, 1.0 / 6.0],
@@ -51,7 +90,7 @@ pub fn quad_rule(dim: usize, degree: usize) -> Quad {
             .collect(),
             w: vec![1.0 / 3.0; 3],
         },
-        (2, false) => {
+        2 if degree <= 4 => {
             // degree 4, 6 points (Dunavant)
             let (a1, a2) = (0.445948490915965, 0.091576213509771);
             let (w1, w2) = (0.223381589678011, 0.109951743655322);
@@ -68,7 +107,64 @@ pub fn quad_rule(dim: usize, degree: usize) -> Quad {
                 w: vec![w1, w1, w1, w2, w2, w2],
             }
         }
-        (3, true) => {
+        2 if degree <= 6 => {
+            // degree 6, 12 points (symmetric positive-weight Dunavant)
+            let (mut lam, mut w) = (Vec::with_capacity(12), Vec::with_capacity(12));
+            push_tri_orbit2(
+                &mut lam,
+                &mut w,
+                0.249_286_745_170_910_43,
+                0.116_786_275_726_379_37,
+            );
+            push_tri_orbit2(
+                &mut lam,
+                &mut w,
+                0.063_089_014_491_502_23,
+                0.050_844_906_370_206_82,
+            );
+            push_tri_orbit3(
+                &mut lam,
+                &mut w,
+                0.310_352_451_033_784_4,
+                0.053_145_049_844_816_945,
+                0.082_851_075_618_373_57,
+            );
+            Quad { lam, w }
+        }
+        2 if degree <= 8 => {
+            // degree 8, 16 points (symmetric positive-weight Dunavant)
+            let (mut lam, mut w) = (Vec::with_capacity(16), Vec::with_capacity(16));
+            lam.push(vec![1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]);
+            w.push(0.144_315_607_677_787_17);
+            push_tri_orbit2(
+                &mut lam,
+                &mut w,
+                0.459_292_588_292_723_2,
+                0.095_091_634_267_284_62,
+            );
+            push_tri_orbit2(
+                &mut lam,
+                &mut w,
+                0.170_569_307_751_760_2,
+                0.103_217_370_534_718_24,
+            );
+            push_tri_orbit2(
+                &mut lam,
+                &mut w,
+                0.050_547_228_317_030_98,
+                0.032_458_497_623_198_08,
+            );
+            push_tri_orbit3(
+                &mut lam,
+                &mut w,
+                0.263_112_829_634_638_1,
+                0.008_394_777_409_957_605,
+                0.027_230_314_174_434_993,
+            );
+            Quad { lam, w }
+        }
+        2 => tri_quad_duffy(degree),
+        3 if degree <= 2 => {
             let (a, b) = (0.1381966011250105, 0.5854101966249685);
             let p = [[a, a, a], [b, a, a], [a, b, a], [a, a, b]];
             Quad {
@@ -76,7 +172,7 @@ pub fn quad_rule(dim: usize, degree: usize) -> Quad {
                 w: vec![0.25; 4],
             }
         }
-        (3, false) => {
+        3 => {
             // degree 4, 14 points (Walkington / Keast type symmetric rule)
             let (a1, a2) = (0.0927352503108912, 0.3108859192633006);
             let b1 = 0.4544962958743504;
@@ -131,6 +227,26 @@ pub fn facet_rule(facet_dim: usize) -> Quad {
         }
     } else {
         quad_rule(2, 4)
+    }
+}
+
+/// Rule on a boundary facet supporting arbitrary polynomial exactness `degree`
+/// (1D Gauss-Legendre on edges: 3-pt deg 5, 4-pt deg 7, 5-pt deg 9; 2D triangle rules via [`quad_rule`]).
+pub fn facet_rule_degree(facet_dim: usize, degree: usize) -> Quad {
+    match facet_dim {
+        1 => {
+            if matches!(degree, 4 | 5) {
+                return facet_rule(1);
+            }
+            let n = (degree + 1).div_ceil(2).max(1);
+            let pts = gauss_legendre_01(n);
+            Quad {
+                lam: pts.iter().map(|&(t, _)| vec![1.0 - t, t]).collect(),
+                w: pts.iter().map(|&(_, wt)| wt).collect(),
+            }
+        }
+        2 => quad_rule(2, degree),
+        _ => panic!("unsupported facet dimension {facet_dim}"),
     }
 }
 
@@ -1555,31 +1671,114 @@ mod tests {
         fn fact(n: usize) -> f64 {
             (1..=n).map(|x| x as f64).product()
         }
-        for (dim, deg) in [(2, 2), (2, 4), (3, 2), (3, 4)] {
+        for (dim, deg) in [
+            (2, 2),
+            (2, 4),
+            (2, 5),
+            (2, 6),
+            (2, 7),
+            (2, 8),
+            (2, 10),
+            (3, 2),
+            (3, 4),
+        ] {
             let q = quad_rule(dim, deg);
-            for a in 0..=deg {
-                for b in 0..=deg - a {
-                    let c = deg - a - b;
-                    let val: f64 = q
-                        .lam
-                        .iter()
-                        .zip(&q.w)
-                        .map(|(l, w)| {
-                            w * l[0].powi(a as i32) * l[1].powi(b as i32) * l[2].powi(c as i32)
-                        })
-                        .sum();
-                    let exact = if dim == 2 {
-                        2.0 * fact(a) * fact(b) * fact(c) / fact(a + b + c + 2)
-                    } else {
-                        6.0 * fact(a) * fact(b) * fact(c) / fact(a + b + c + 3)
-                    };
+            let wsum: f64 = q.w.iter().sum();
+            assert!(
+                (wsum - 1.0).abs() < 1e-14,
+                "dim {dim} deg {deg} wsum {wsum}"
+            );
+            for (qi, &wq) in q.w.iter().enumerate() {
+                assert!(wq > 0.0, "dim {dim} deg {deg} pt {qi} non-positive w={wq}");
+                for &lk in &q.lam[qi] {
                     assert!(
-                        (val - exact).abs() < 1e-12,
-                        "dim {dim} deg {deg} ({a},{b},{c}): {val} vs {exact}"
+                        lk > 0.0 && lk < 1.0,
+                        "dim {dim} deg {deg} pt {qi} lam out of (0,1): {:?}",
+                        q.lam[qi]
                     );
                 }
             }
+            for tot in 0..=deg {
+                for a in 0..=tot {
+                    for b in 0..=tot - a {
+                        let c = tot - a - b;
+                        let val: f64 = q
+                            .lam
+                            .iter()
+                            .zip(&q.w)
+                            .map(|(l, w)| {
+                                w * l[0].powi(a as i32) * l[1].powi(b as i32) * l[2].powi(c as i32)
+                            })
+                            .sum();
+                        let exact = if dim == 2 {
+                            2.0 * fact(a) * fact(b) * fact(c) / fact(a + b + c + 2)
+                        } else {
+                            6.0 * fact(a) * fact(b) * fact(c) / fact(a + b + c + 3)
+                        };
+                        assert!(
+                            (val - exact).abs() < 1e-12,
+                            "dim {dim} deg {deg} ({a},{b},{c}): {val} vs {exact}"
+                        );
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn higher_order_2d_rules_symmetry_and_1d_facets() {
+        let q6 = quad_rule(2, 6);
+        let q8 = quad_rule(2, 8);
+        assert_eq!(q6.w.len(), 12);
+        assert_eq!(q8.w.len(), 16);
+        assert_eq!(quad_rule(2, 5).w.len(), 12);
+        assert_eq!(quad_rule(2, 7).w.len(), 16);
+        // Symmetry: swapping barycentric coordinates produces identical multiset of weights.
+        for q in [&q6, &q8] {
+            for (i, l) in q.lam.iter().enumerate() {
+                for perm in [[l[0], l[2], l[1]], [l[1], l[0], l[2]], [l[2], l[1], l[0]]] {
+                    let j = q
+                        .lam
+                        .iter()
+                        .position(|m| {
+                            (m[0] - perm[0]).abs() < 1e-13
+                                && (m[1] - perm[1]).abs() < 1e-13
+                                && (m[2] - perm[2]).abs() < 1e-13
+                        })
+                        .expect("symmetric orbit partner missing");
+                    assert!((q.w[i] - q.w[j]).abs() < 1e-14);
+                }
+            }
+        }
+        // Degree <= 4 remains bit-identical between calls and expected counts.
+        let q2 = quad_rule(2, 2);
+        let q4 = quad_rule(2, 4);
+        assert_eq!(q2.w.len(), 3);
+        assert_eq!(q4.w.len(), 6);
+        assert_eq!(q2.w, vec![1.0 / 3.0; 3]);
+
+        // 1D facet quadrature up to 5-point Gauss-Legendre (degree 9).
+        assert_eq!(facet_rule_degree(1, 5).w, facet_rule(1).w);
+        assert_eq!(facet_rule_degree(1, 5).lam, facet_rule(1).lam);
+        for (deg, expected_n) in [(1, 1), (3, 2), (5, 3), (7, 4), (9, 5)] {
+            let fq = facet_rule_degree(1, deg);
+            assert_eq!(fq.w.len(), expected_n);
+            for d in 0..=deg {
+                let val: f64 = fq
+                    .lam
+                    .iter()
+                    .zip(&fq.w)
+                    .map(|(l, &w)| w * l[1].powi(d as i32))
+                    .sum();
+                let exact = 1.0 / (d as f64 + 1.0);
+                assert!(
+                    (val - exact).abs() < 1e-13,
+                    "1D GL deg {deg} term t^{d}: {val} vs {exact}"
+                );
+            }
+        }
+        assert_eq!(facet_rule_degree(2, 6).w.len(), 12);
+        assert_eq!(facet_rule_degree(2, 8).w.len(), 16);
     }
 
     #[test]

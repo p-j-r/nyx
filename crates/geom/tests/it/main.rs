@@ -21,6 +21,7 @@ mod props3d;
 mod refusals;
 mod regressions_phase0;
 mod selectors;
+mod sheet_2d;
 mod stack3d;
 mod stepb;
 mod sweep_axes;

@@ -76,6 +76,7 @@ struct KEdge {
     left: Option<usize>,
     right: Option<usize>,
     owners: Vec<Owner>,
+    sheets: Vec<usize>,
 }
 
 const LINE_THETA_STEP: f64 = 1e-4;
@@ -809,18 +810,24 @@ pub fn arrange_with(
         }
     }
 
+    let is_open_wire: Vec<bool> =
+        prims.iter().map(|p| matches!(p.shape, crate::prim::LShape::Polyline { .. })).collect();
+
     // Refuse degenerate zero-thickness / sub-snapping-tolerance sliver primitives (`thick <= 2 * tol`).
     {
         let o = scene_center;
         let mut acc: Vec<(f64, f64)> = vec![(0.0, 0.0); prims.len()];
         for sg in &segs {
+            if is_open_wire[sg.prim as usize] {
+                continue;
+            }
             let c = &curves.list[sg.cid as usize];
             let g = c.green(sg.a, sg.b, o);
             acc[sg.prim as usize].0 += if sg.in_left { g } else { -g };
             acc[sg.prim as usize].1 += sg.raw_len;
         }
         for (pi, &(a2, per)) in acc.iter().enumerate() {
-            if per <= 0.0 {
+            if per <= 0.0 || is_open_wire[pi] {
                 continue;
             }
             let thick = a2.abs() / per;
@@ -900,7 +907,8 @@ pub fn arrange_with(
         let (si, sj) = (&segs[i], &segs[j]);
         let adjacent = si.prim == sj.prim
             && (j == i + 1
-                || (prims[si.prim as usize].segs.len() > 2
+                || (!is_open_wire[si.prim as usize]
+                    && prims[si.prim as usize].segs.len() > 2
                     && i + prims[si.prim as usize].segs.len() - 1 == j
                     && segs[i].role == 0));
         if adjacent {
@@ -1221,12 +1229,39 @@ pub fn arrange_with(
         }
         let left = classify(&|i| bl[i]);
         let right = classify(&|i| br[i]);
+        let mut matched_sheets = Vec::new();
+        if scene.dim == 2 && !scene.sheets.is_empty() {
+            let owns_prim = |pi: usize| s.owners.iter().any(|o| o.prim as usize == pi);
+            let owns_wire = s.owners.iter().any(|o| is_open_wire[o.prim as usize]);
+            for (shi, sh) in scene.sheets.iter().enumerate() {
+                let closed_bnd =
+                    sh.expr.eval(&|i| !is_open_wire[i] && bl[i]) != sh.expr.eval(&|i| !is_open_wire[i] && br[i]);
+                let wire_hit = owns_wire && {
+                    let wire_true = sh.expr.eval(&|i| if is_open_wire[i] { owns_prim(i) } else { bl[i] || br[i] });
+                    let wire_false = sh.expr.eval(&|i| if is_open_wire[i] { false } else { bl[i] || br[i] });
+                    wire_true && !wire_false
+                };
+                if closed_bnd || wire_hit {
+                    matched_sheets.push(shi);
+                }
+            }
+        }
         for &p in &cands {
             bl[p] = false;
             br[p] = false;
         }
-        if left != right {
-            kept.push(KEdge { cid: s.cid, t0: s.t0, t1: s.t1, v0: s.v0, v1: s.v1, left, right, owners: s.owners });
+        if left != right || (!matched_sheets.is_empty() && (left.is_some() || right.is_some())) {
+            kept.push(KEdge {
+                cid: s.cid,
+                t0: s.t0,
+                t1: s.t1,
+                v0: s.v0,
+                v1: s.v1,
+                left,
+                right,
+                owners: s.owners,
+                sheets: matched_sheets,
+            });
         }
     }
 
@@ -1271,7 +1306,13 @@ pub fn arrange_with(
         } else {
             (b.t0 - a.t1).abs() <= pt
         };
-        if a.cid == b.cid && a.left == b.left && a.right == b.right && consecutive && okeys[x] == okeys[y] {
+        if a.cid == b.cid
+            && a.left == b.left
+            && a.right == b.right
+            && a.sheets == b.sheets
+            && consecutive
+            && okeys[x] == okeys[y]
+        {
             alive[y] = false;
             let b_span = b.t1 - b.t0;
             let b_v1 = b.v1;
@@ -1598,7 +1639,15 @@ fn finish(
             }
             return Err(GeomError("internal error: a boundary loop changes region".into()));
         }
-        cycles.push(Cyc { region: r, edges: list, area: 0.5 * a2 });
+        let is_pure_slit = list.iter().all(|&(e, _)| kept[e as usize].left == kept[e as usize].right) && {
+            let mut es: Vec<u32> = list.iter().map(|&(e, _)| e).collect();
+            es.sort_unstable();
+            let (pairs, rem) = es.as_chunks::<2>();
+            rem.is_empty() && pairs.iter().all(|w| w[0] == w[1])
+        };
+        if !is_pure_slit {
+            cycles.push(Cyc { region: r, edges: list, area: 0.5 * a2 });
+        }
     }
 
     // regions that exist: all declared ones, and generated (Pml) ones only when they have area
@@ -1663,36 +1712,45 @@ fn finish(
                 Prov { feature: p.feature, instance: p.name.clone(), role: p.segs[o.role as usize].role.clone() }
             })
             .collect();
+        for &shi in &k.sheets {
+            let sh = &scene.sheets[shi];
+            prov.push(Prov { feature: sh.feature, instance: sh.name.clone(), role: "sheet".to_string() });
+        }
         prov.sort();
         prov.dedup();
         let (left, right) = (k.left.and_then(|r| fin[r]), k.right.and_then(|r| fin[r]));
-        // auto-name: interfaces between two regions are `A|B` (sorted); boundaries use the first origin on the region's side
-        let name = match (left, right) {
-            (Some(a), Some(b)) => {
-                let (mut x, mut y) = (regions[a as usize].name.clone(), regions[b as usize].name.clone());
-                if x > y {
-                    std::mem::swap(&mut x, &mut y);
-                }
-                format!("{x}|{y}")
-            }
-            _ => {
-                let inside_left = left.is_some();
-                // the region on the inside owns the name: prefer pieces of its own shapes, then pieces whose interior faces it
-                let own_leaves = &leaves[k.left.or(k.right).unwrap_or(0)];
-                let mut best: Option<(u8, u32, String, String)> = None;
-                for o in &k.owners {
-                    let p = &prims[o.prim as usize];
-                    let rank =
-                        u8::from(!own_leaves.contains(&(o.prim as usize))) * 2 + u8::from(o.in_left != inside_left);
-                    let cand = (rank, p.feature, p.name.clone(), p.segs[o.role as usize].role.clone());
-                    if best.as_ref().is_none_or(|b| cand < *b) {
-                        best = Some(cand);
+        // auto-name: 2D sheets use the sheet feature name; interfaces between two regions are `A|B` (sorted);
+        // boundaries use the first origin on the region's side
+        let name = if let Some(&shi) = k.sheets.last() {
+            scene.sheets[shi].name.clone()
+        } else {
+            match (left, right) {
+                (Some(a), Some(b)) => {
+                    let (mut x, mut y) = (regions[a as usize].name.clone(), regions[b as usize].name.clone());
+                    if x > y {
+                        std::mem::swap(&mut x, &mut y);
                     }
+                    format!("{x}|{y}")
                 }
-                let b = best.unwrap();
-                match scene.naming {
-                    NameScheme::Feature => format!("{}.{}", b.2, b.3),
-                    _ => format!("{}.{}", regions[left.or(right).unwrap() as usize].name, b.3),
+                _ => {
+                    let inside_left = left.is_some();
+                    // the region on the inside owns the name: prefer pieces of its own shapes, then pieces whose interior faces it
+                    let own_leaves = &leaves[k.left.or(k.right).unwrap_or(0)];
+                    let mut best: Option<(u8, u32, String, String)> = None;
+                    for o in &k.owners {
+                        let p = &prims[o.prim as usize];
+                        let rank =
+                            u8::from(!own_leaves.contains(&(o.prim as usize))) * 2 + u8::from(o.in_left != inside_left);
+                        let cand = (rank, p.feature, p.name.clone(), p.segs[o.role as usize].role.clone());
+                        if best.as_ref().is_none_or(|b| cand < *b) {
+                            best = Some(cand);
+                        }
+                    }
+                    let b = best.unwrap();
+                    match scene.naming {
+                        NameScheme::Feature => format!("{}.{}", b.2, b.3),
+                        _ => format!("{}.{}", regions[left.or(right).unwrap() as usize].name, b.3),
+                    }
                 }
             }
         };
@@ -1724,7 +1782,7 @@ fn finish(
 
     if scene.naming == NameScheme::Numbered {
         let mut count = vec![0usize; regions.len()];
-        for ed in edges.iter_mut().filter(|e| e.left.is_none() || e.right.is_none()) {
+        for ed in edges.iter_mut().filter(|e| !e.is_sheet() && (e.left.is_none() || e.right.is_none())) {
             let r = ed.left.or(ed.right).unwrap() as usize;
             count[r] += 1;
             ed.name = format!("{}.{}", regions[r].name, count[r]);
