@@ -258,9 +258,7 @@ impl NyxReader {
         context: &str,
     ) -> Result<u64> {
         let elems = self.check_dataset_budget(ds, elem_bytes)?;
-        let bytes = elems
-            .checked_mul(elem_bytes)
-            .ok_or_else(|| anyhow!("dataset byte size overflow at {context}"))?;
+        let bytes = elems.checked_mul(elem_bytes).ok_or_else(|| anyhow!("dataset byte size overflow at {context}"))?;
         self.account_bytes(total_bytes, bytes, context)?;
         Ok(elems)
     }
@@ -306,16 +304,10 @@ impl NyxReader {
             let n_solutions = self.validate_n_solutions(raw_n, 0, &phys_path)?;
             self.check_dataset_budget_tracked(&ds_eig, 8, total_bytes, &packed_eig_path)?;
             let raw = ds_eig.read_f64()?;
-            let need = n_solutions
-                .checked_mul(2)
-                .ok_or_else(|| anyhow!("n_solutions * 2 overflow at {}", packed_eig_path))?;
+            let need =
+                n_solutions.checked_mul(2).ok_or_else(|| anyhow!("n_solutions * 2 overflow at {}", packed_eig_path))?;
             if raw.len() < need {
-                bail!(
-                    "{} length {} < n_solutions * 2 ({})",
-                    packed_eig_path,
-                    raw.len(),
-                    need
-                );
+                bail!("{} length {} < n_solutions * 2 ({})", packed_eig_path, raw.len(), need);
             }
             let labels_opt: Option<Vec<String>> =
                 attr_str(&phys_attrs, "mode_labels_json").ok().and_then(|j| serde_json::from_str(&j).ok());
@@ -334,12 +326,7 @@ impl NyxReader {
                     .unwrap_or_else(|| format!("mode_{k}"));
                 let hdr_bytes = (std::mem::size_of::<ModeHeader>() as u64).saturating_add(label.len() as u64);
                 self.account_bytes(total_bytes, hdr_bytes, &packed_eig_path)?;
-                headers.push(ModeHeader {
-                    mode_index: k,
-                    eig_re: raw[k * 2],
-                    eig_im: raw[k * 2 + 1],
-                    label,
-                });
+                headers.push(ModeHeader { mode_index: k, eig_re: raw[k * 2], eig_im: raw[k * 2 + 1], label });
             }
             return Ok(headers);
         }
@@ -546,8 +533,7 @@ impl NyxReader {
         if let Ok(ds) = self.file.dataset(&packed_path) {
             let shape = ds.shape()?;
             if shape.len() == 5 {
-                let (row_elems, row_bytes) =
-                    packed_5d_slice_bytes(&shape, mode_idx, self.budget.max_dataset_bytes)?;
+                let (row_elems, row_bytes) = packed_5d_slice_bytes(&shape, mode_idx, self.budget.max_dataset_bytes)?;
                 self.account_bytes(total_bytes, row_bytes, &packed_path)?;
                 if row_elems == 0 {
                     return Ok(Vec::new());
@@ -594,19 +580,16 @@ impl NyxReader {
                 self.check_dataset_budget_tracked(&ds_im, 8, total_bytes, &im_path)?;
                 ds_im.read_f64()?
             } else {
-                let im_bytes = (re.len() as u64)
-                    .checked_mul(8)
-                    .ok_or_else(|| anyhow!("{}: im byte size overflow", im_path))?;
+                let im_bytes =
+                    (re.len() as u64).checked_mul(8).ok_or_else(|| anyhow!("{}: im byte size overflow", im_path))?;
                 self.account_bytes(total_bytes, im_bytes, &im_path)?;
                 vec![0.0; re.len()]
             };
             if re.len() != im.len() {
                 bail!("{}/{}: re.len() {} != im.len() {}", cf_path, cname, re.len(), im.len());
             }
-            let inter_elems = re
-                .len()
-                .checked_mul(2)
-                .ok_or_else(|| anyhow!("{}/{}: interleaved length overflow", cf_path, cname))?;
+            let inter_elems =
+                re.len().checked_mul(2).ok_or_else(|| anyhow!("{}/{}: interleaved length overflow", cf_path, cname))?;
             out.try_reserve(inter_elems)
                 .map_err(|e| anyhow!("{}/{}: allocation failed for {} elements: {}", cf_path, cname, inter_elems, e))?;
             for (&r, &i) in re.iter().zip(im.iter()) {
@@ -734,14 +717,17 @@ impl NyxReader {
                     self.check_dataset_budget_tracked(&ds_im, 8, total_bytes, &im_ctx)?;
                     ds_im.read_f64()?
                 } else {
-                    let im_bytes = (re.len() as u64)
-                        .checked_mul(8)
-                        .ok_or_else(|| anyhow!("{}: im byte size overflow", im_ctx))?;
+                    let im_bytes =
+                        (re.len() as u64).checked_mul(8).ok_or_else(|| anyhow!("{}: im byte size overflow", im_ctx))?;
                     self.account_bytes(total_bytes, im_bytes, &im_ctx)?;
                     vec![0.0; re.len()]
                 };
                 if re.len() != im.len() {
-                    bail!("{phys_path}/solution_{k}/cell_fields/{cf_key}: re.len() {} != im.len() {}", re.len(), im.len());
+                    bail!(
+                        "{phys_path}/solution_{k}/cell_fields/{cf_key}: re.len() {} != im.len() {}",
+                        re.len(),
+                        im.len()
+                    );
                 }
                 cell_fields.insert(cf_key, (c_name, c_unit, c_nloc, re, im));
             }
@@ -848,8 +834,8 @@ pub(crate) fn account_budget_bytes(
     max_total_result_bytes: u64,
     context: &str,
 ) -> Result<()> {
-    let next = crate::budget_core::account_budget_bytes_core(*total_bytes, add_bytes, max_total_result_bytes)
-        .map_err(|e| match e {
+    let next = crate::budget_core::account_budget_bytes_core(*total_bytes, add_bytes, max_total_result_bytes).map_err(
+        |e| match e {
             crate::budget_core::BudgetErr::Overflow => anyhow!("cumulative result byte count overflow at {context}"),
             crate::budget_core::BudgetErr::ExceedsBudget => {
                 let over = total_bytes.saturating_add(add_bytes);
@@ -860,7 +846,8 @@ pub(crate) fn account_budget_bytes(
                 )
             }
             _ => anyhow!("cumulative result budget error at {context}"),
-        })?;
+        },
+    )?;
     *total_bytes = next;
     Ok(())
 }
@@ -929,9 +916,8 @@ fn shape_5d(shape: &[u64]) -> Result<[usize; 5]> {
 }
 
 fn packed_shape_from_tail(flat_len: u64, tail: &[i64]) -> Result<([usize; 5], bool)> {
-    let tail4: [i64; 4] = tail
-        .try_into()
-        .map_err(|_| anyhow!("invalid logical_shape_tail length {}: expected 4", tail.len()))?;
+    let tail4: [i64; 4] =
+        tail.try_into().map_err(|_| anyhow!("invalid logical_shape_tail length {}: expected 4", tail.len()))?;
     let _ = usize::try_from(flat_len).map_err(|_| anyhow!("packed flat_len overflows usize"))?;
     let (dims, needs_nsol) = crate::budget_core::packed_shape_from_tail_core(flat_len, tail4).map_err(|e| match e {
         crate::budget_core::BudgetErr::NegativeDimension => {
@@ -978,9 +964,8 @@ fn packed_1d_slice_range(
     mode_idx: usize,
     max_dataset_bytes: u64,
 ) -> Result<(u64, u64, u64)> {
-    let tail4: [i64; 4] = tail
-        .try_into()
-        .map_err(|_| anyhow!("invalid logical_shape_tail length {}: expected 4", tail.len()))?;
+    let tail4: [i64; 4] =
+        tail.try_into().map_err(|_| anyhow!("invalid logical_shape_tail length {}: expected 4", tail.len()))?;
     let mode_u64 = u64::try_from(mode_idx).map_err(|_| anyhow!("mode_idx overflows u64"))?;
     crate::budget_core::packed_1d_slice_range_core(flat_len, tail4, mode_u64, max_dataset_bytes).map_err(|e| match e {
         crate::budget_core::BudgetErr::NegativeDimension => {
@@ -1136,7 +1121,9 @@ fn v2_ohdr_hardlink_oids(file: &File, ohdr_phys_addr: u64) -> HashMap<String, u6
                         if let Some(name_bytes) = lp.checked_add(name_len).and_then(|e| body.get(lp..e)) {
                             let target_pos = lp + name_len;
                             if link_type == 0 {
-                                if let Some(target_raw) = body.get(target_pos..).and_then(|s| read_uint_le(s, offset_width)) {
+                                if let Some(target_raw) =
+                                    body.get(target_pos..).and_then(|s| read_uint_le(s, offset_width))
+                                {
                                     if !is_undefined_offset(target_raw, offset_width) {
                                         if let Some(phys) = base_addr.checked_add(target_raw) {
                                             if let Ok(name) = std::str::from_utf8(name_bytes) {
@@ -1231,14 +1218,8 @@ fn walk_group_checked(
         for sub_name in grp.groups()? {
             let child_oid = child_oids.get(&sub_name).copied();
             let sub = grp.group(&sub_name)?;
-            local_bytes = local_bytes.saturating_add(walk_group_checked(
-                reader,
-                &sub,
-                child_oid,
-                depth + 1,
-                total_bytes,
-                state,
-            )?);
+            local_bytes =
+                local_bytes.saturating_add(walk_group_checked(reader, &sub, child_oid, depth + 1, total_bytes, state)?);
         }
         Ok(local_bytes)
     })();
@@ -1306,7 +1287,8 @@ fn check_v4_budget(ds: &Dataset, elem_bytes: u64, budget: &ReadBudgetConfig, nam
         .iter()
         .try_fold(1u64, |acc, &d| acc.checked_mul(d))
         .ok_or_else(|| anyhow!("HDF5 {name}: dataset shape overflow ({shape:?})"))?;
-    let bytes = elems.checked_mul(elem_bytes).ok_or_else(|| anyhow!("HDF5 {name}: dataset byte size overflow ({shape:?})"))?;
+    let bytes =
+        elems.checked_mul(elem_bytes).ok_or_else(|| anyhow!("HDF5 {name}: dataset byte size overflow ({shape:?})"))?;
     if bytes > budget.max_dataset_bytes {
         bail!("HDF5 {name}: dataset size {bytes} B exceeds read budget {} B", budget.max_dataset_bytes);
     }
@@ -1333,7 +1315,10 @@ fn check_v4_packed_budget(ds: &Dataset, elem_bytes: u64, budget: &ReadBudgetConf
         .try_fold(elem_bytes, |acc, &d| acc.checked_mul(d))
         .ok_or_else(|| anyhow!("HDF5 {name}: dataset byte size overflow ({shape:?})"))?;
     if total_bytes > budget.max_total_result_bytes {
-        bail!("HDF5 {name}: total dataset size {total_bytes} B exceeds read budget {} B", budget.max_total_result_bytes);
+        bail!(
+            "HDF5 {name}: total dataset size {total_bytes} B exceeds read budget {} B",
+            budget.max_total_result_bytes
+        );
     }
     Ok(shape)
 }
@@ -1341,7 +1326,11 @@ fn check_v4_packed_budget(ds: &Dataset, elem_bytes: u64, budget: &ReadBudgetConf
 fn add_v4_total_bytes(total: &mut u64, bytes: u64, budget: &ReadBudgetConfig, name: &str) -> Result<()> {
     *total = total.checked_add(bytes).ok_or_else(|| anyhow!("HDF5 {name}: cumulative read byte count overflow"))?;
     if *total > budget.max_total_result_bytes {
-        bail!("HDF5 {name}: cumulative result size {} B exceeds read budget {} B", *total, budget.max_total_result_bytes);
+        bail!(
+            "HDF5 {name}: cumulative result size {} B exceeds read budget {} B",
+            *total,
+            budget.max_total_result_bytes
+        );
     }
     Ok(())
 }
@@ -1354,7 +1343,12 @@ fn read_v4_text(g: &Group, name: &str, budget: &ReadBudgetConfig, total: &mut u6
     String::from_utf8(bytes).map_err(|x| anyhow!("HDF5 {name}: {x}"))
 }
 
-fn read_v4_optional_bytes(g: &Group, name: &str, budget: &ReadBudgetConfig, total: &mut u64) -> Result<Option<Vec<u8>>> {
+fn read_v4_optional_bytes(
+    g: &Group,
+    name: &str,
+    budget: &ReadBudgetConfig,
+    total: &mut u64,
+) -> Result<Option<Vec<u8>>> {
     let Ok(ds) = g.dataset(name) else {
         return Ok(None);
     };
@@ -1669,7 +1663,8 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                     let ds_attrs = ds.attrs().map_err(|x| anyhow!("HDF5 {n}: {x}"))?;
                     let values = ds.read_f64().map_err(|x| anyhow!("HDF5 {n}: {x}"))?;
                     add_v4_total_bytes(&mut total_read_bytes, (values.len() as u64) * 8, &budget, &n)?;
-                    let sample_order = ds_attrs.get("sample_order").and_then(|v| v.as_i64()).filter(|&o| o > 0).map(|o| o as u8);
+                    let sample_order =
+                        ds_attrs.get("sample_order").and_then(|v| v.as_i64()).filter(|&o| o > 0).map(|o| o as u8);
                     s.fields.push(FieldRecord {
                         name: opt_attr_str(&ds_attrs, "name").unwrap_or_else(|| n.clone()),
                         unit: opt_attr_str(&ds_attrs, "unit").unwrap_or_default(),
@@ -1682,7 +1677,8 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                 }
 
                 if let Some((ref ds_packed, ref meta, field_len, ri)) = packed_cf {
-                    let row = ds_packed.read_f64_rows(k as u64, 1).map_err(|x| anyhow!("HDF5 cell_fields_packed: {x}"))?;
+                    let row =
+                        ds_packed.read_f64_rows(k as u64, 1).map_err(|x| anyhow!("HDF5 cell_fields_packed: {x}"))?;
                     for (c_idx, cm) in meta.iter().enumerate() {
                         let (re, im) = if ri == 1 {
                             let comp = &row[c_idx * field_len..(c_idx + 1) * field_len];
@@ -1731,7 +1727,8 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                             }
                             Err(_) => Vec::new(),
                         };
-                        let sample_order = fgp_attrs.get("sample_order").and_then(|v| v.as_i64()).filter(|&o| o > 0).map(|o| o as u8);
+                        let sample_order =
+                            fgp_attrs.get("sample_order").and_then(|v| v.as_i64()).filter(|&o| o > 0).map(|o| o as u8);
                         s.cell_fields.push(CellFieldRecord {
                             name: opt_attr_str(&fgp_attrs, "name").unwrap_or_else(|| n.clone()),
                             unit: opt_attr_str(&fgp_attrs, "unit").unwrap_or_default(),
@@ -1886,10 +1883,8 @@ mod tests {
         assert!(err.contains("max_solutions"), "unexpected packed bomb error: {err}");
 
         let over_custom = build_packed_bytes(50, 50)?;
-        let r_cap = NyxReader::from_bytes(
-            over_custom,
-            ReadBudgetConfig { max_solutions: 16, ..ReadBudgetConfig::default() },
-        )?;
+        let r_cap =
+            NyxReader::from_bytes(over_custom, ReadBudgetConfig { max_solutions: 16, ..ReadBudgetConfig::default() })?;
         let err_cap = r_cap.scan_mode_headers("ems").err().ok_or_else(|| anyhow!("expected error"))?.to_string();
         assert!(err_cap.contains("max_solutions"), "unexpected custom max_solutions error: {err_cap}");
 
@@ -1911,11 +1906,8 @@ mod tests {
     fn scan_mode_headers_enforces_cumulative_byte_budget() -> Result<()> {
         let packed = build_packed_bytes(10, 10)?;
         // 10 * 2 * 8 = 160 B for eigenvalues alone, plus ModeHeader accounting
-        let budget = ReadBudgetConfig {
-            max_dataset_bytes: 1024,
-            max_total_result_bytes: 120,
-            ..ReadBudgetConfig::default()
-        };
+        let budget =
+            ReadBudgetConfig { max_dataset_bytes: 1024, max_total_result_bytes: 120, ..ReadBudgetConfig::default() };
         let r = NyxReader::from_bytes(packed, budget)?;
         let err = r.scan_mode_headers("ems").err().ok_or_else(|| anyhow!("expected error"))?.to_string();
         assert!(err.contains("cumulative result size"), "unexpected header budget error: {err}");
@@ -1926,26 +1918,21 @@ mod tests {
     fn read_mode_cell_fields_and_v3_summary_enforce_cumulative_byte_budget() -> Result<()> {
         // 4 components * (64 re + 64 im) * 8 bytes = 4096 B total; each individual dataset is 512 B.
         let bytes_with_im = build_legacy_v3_bytes(2, 2, 4, 64, true)?;
-        let budget = ReadBudgetConfig {
-            max_dataset_bytes: 1024,
-            max_total_result_bytes: 2048,
-            ..ReadBudgetConfig::default()
-        };
+        let budget =
+            ReadBudgetConfig { max_dataset_bytes: 1024, max_total_result_bytes: 2048, ..ReadBudgetConfig::default() };
         let r = NyxReader::from_bytes(bytes_with_im, budget)?;
         let err_cf = r.read_mode_cell_fields("ems", 0).err().ok_or_else(|| anyhow!("expected error"))?.to_string();
         assert!(err_cf.contains("cumulative result size"), "unexpected cell_fields budget error: {err_cf}");
 
-        let err_sum = r
-            .read_nyx_v3_summary_for_physics("ems", true)
-            .err()
-            .ok_or_else(|| anyhow!("expected error"))?
-            .to_string();
+        let err_sum =
+            r.read_nyx_v3_summary_for_physics("ems", true).err().ok_or_else(|| anyhow!("expected error"))?.to_string();
         assert!(err_sum.contains("cumulative result size"), "unexpected summary budget error: {err_sum}");
 
         // Without `im` dataset: synthetic zero-im still counts toward cumulative `re.len() * 2 * 8` budget.
         let bytes_no_im = build_legacy_v3_bytes(1, 1, 4, 64, false)?;
         let r_no_im = NyxReader::from_bytes(bytes_no_im, budget)?;
-        let err_no_im = r_no_im.read_mode_cell_fields("ems", 0).err().ok_or_else(|| anyhow!("expected error"))?.to_string();
+        let err_no_im =
+            r_no_im.read_mode_cell_fields("ems", 0).err().ok_or_else(|| anyhow!("expected error"))?.to_string();
         assert!(err_no_im.contains("cumulative result size"), "unexpected no-im budget error: {err_no_im}");
         Ok(())
     }

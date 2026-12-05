@@ -47,49 +47,141 @@ fn push_2d_boundary_facets(cm: &mut CellMesh<2>, nx: usize, ny: usize) {
 }
 
 fn push_3d_prism_boundary_facets(cm: &mut CellMesh<3>, nx: usize, ny: usize, nz: usize) {
-    let idx = |ix: usize, iy: usize, iz: usize| -> u32 { ((iz * (ny + 1) + iy) * (nx + 1) + ix) as u32 };
+    let idx =
+        |ix: usize, iy: usize, iz: usize| -> u32 { ((iz * (ny + 1) + iy) * (nx + 1) + ix) as u32 };
     for iy in 0..ny {
         for ix in 0..nx {
-            let (a, b, c, d) = (idx(ix, iy, 0), idx(ix + 1, iy, 0), idx(ix + 1, iy + 1, 0), idx(ix, iy + 1, 0));
+            let (a, b, c, d) = (
+                idx(ix, iy, 0),
+                idx(ix + 1, iy, 0),
+                idx(ix + 1, iy + 1, 0),
+                idx(ix, iy + 1, 0),
+            );
             cm.push_facet(&[a, c, b], 1);
             cm.push_facet(&[a, d, c], 1);
-            let (a, b, c, d) = (idx(ix, iy, nz), idx(ix + 1, iy, nz), idx(ix + 1, iy + 1, nz), idx(ix, iy + 1, nz));
+            let (a, b, c, d) = (
+                idx(ix, iy, nz),
+                idx(ix + 1, iy, nz),
+                idx(ix + 1, iy + 1, nz),
+                idx(ix, iy + 1, nz),
+            );
             cm.push_facet(&[a, b, c], 2);
             cm.push_facet(&[a, c, d], 2);
         }
     }
     for iz in 0..nz {
         for ix in 0..nx {
-            cm.push_facet(&[idx(ix, 0, iz), idx(ix + 1, 0, iz), idx(ix + 1, 0, iz + 1), idx(ix, 0, iz + 1)], 3);
-            cm.push_facet(&[idx(ix, ny, iz), idx(ix, ny, iz + 1), idx(ix + 1, ny, iz + 1), idx(ix + 1, ny, iz)], 4);
+            cm.push_facet(
+                &[
+                    idx(ix, 0, iz),
+                    idx(ix + 1, 0, iz),
+                    idx(ix + 1, 0, iz + 1),
+                    idx(ix, 0, iz + 1),
+                ],
+                3,
+            );
+            cm.push_facet(
+                &[
+                    idx(ix, ny, iz),
+                    idx(ix, ny, iz + 1),
+                    idx(ix + 1, ny, iz + 1),
+                    idx(ix + 1, ny, iz),
+                ],
+                4,
+            );
         }
     }
     for iz in 0..nz {
         for iy in 0..ny {
-            cm.push_facet(&[idx(0, iy, iz), idx(0, iy, iz + 1), idx(0, iy + 1, iz + 1), idx(0, iy + 1, iz)], 5);
-            cm.push_facet(&[idx(nx, iy, iz), idx(nx, iy + 1, iz), idx(nx, iy + 1, iz + 1), idx(nx, iy, iz + 1)], 6);
+            cm.push_facet(
+                &[
+                    idx(0, iy, iz),
+                    idx(0, iy, iz + 1),
+                    idx(0, iy + 1, iz + 1),
+                    idx(0, iy + 1, iz),
+                ],
+                5,
+            );
+            cm.push_facet(
+                &[
+                    idx(nx, iy, iz),
+                    idx(nx, iy + 1, iz),
+                    idx(nx, iy + 1, iz + 1),
+                    idx(nx, iy, iz + 1),
+                ],
+                6,
+            );
         }
     }
 }
 
 fn push_3d_boundary_quad_facets(cm: &mut CellMesh<3>, nx: usize, ny: usize, nz: usize) {
-    let idx = |ix: usize, iy: usize, iz: usize| -> u32 { ((iz * (ny + 1) + iy) * (nx + 1) + ix) as u32 };
+    let idx =
+        |ix: usize, iy: usize, iz: usize| -> u32 { ((iz * (ny + 1) + iy) * (nx + 1) + ix) as u32 };
     for iy in 0..ny {
         for ix in 0..nx {
-            cm.push_facet(&[idx(ix, iy, 0), idx(ix, iy + 1, 0), idx(ix + 1, iy + 1, 0), idx(ix + 1, iy, 0)], 1);
-            cm.push_facet(&[idx(ix, iy, nz), idx(ix + 1, iy, nz), idx(ix + 1, iy + 1, nz), idx(ix, iy + 1, nz)], 2);
+            cm.push_facet(
+                &[
+                    idx(ix, iy, 0),
+                    idx(ix, iy + 1, 0),
+                    idx(ix + 1, iy + 1, 0),
+                    idx(ix + 1, iy, 0),
+                ],
+                1,
+            );
+            cm.push_facet(
+                &[
+                    idx(ix, iy, nz),
+                    idx(ix + 1, iy, nz),
+                    idx(ix + 1, iy + 1, nz),
+                    idx(ix, iy + 1, nz),
+                ],
+                2,
+            );
         }
     }
     for iz in 0..nz {
         for ix in 0..nx {
-            cm.push_facet(&[idx(ix, 0, iz), idx(ix + 1, 0, iz), idx(ix + 1, 0, iz + 1), idx(ix, 0, iz + 1)], 3);
-            cm.push_facet(&[idx(ix, ny, iz), idx(ix, ny, iz + 1), idx(ix + 1, ny, iz + 1), idx(ix + 1, ny, iz)], 4);
+            cm.push_facet(
+                &[
+                    idx(ix, 0, iz),
+                    idx(ix + 1, 0, iz),
+                    idx(ix + 1, 0, iz + 1),
+                    idx(ix, 0, iz + 1),
+                ],
+                3,
+            );
+            cm.push_facet(
+                &[
+                    idx(ix, ny, iz),
+                    idx(ix, ny, iz + 1),
+                    idx(ix + 1, ny, iz + 1),
+                    idx(ix + 1, ny, iz),
+                ],
+                4,
+            );
         }
     }
     for iz in 0..nz {
         for iy in 0..ny {
-            cm.push_facet(&[idx(0, iy, iz), idx(0, iy, iz + 1), idx(0, iy + 1, iz + 1), idx(0, iy + 1, iz)], 5);
-            cm.push_facet(&[idx(nx, iy, iz), idx(nx, iy + 1, iz), idx(nx, iy + 1, iz + 1), idx(nx, iy, iz + 1)], 6);
+            cm.push_facet(
+                &[
+                    idx(0, iy, iz),
+                    idx(0, iy, iz + 1),
+                    idx(0, iy + 1, iz + 1),
+                    idx(0, iy + 1, iz),
+                ],
+                5,
+            );
+            cm.push_facet(
+                &[
+                    idx(nx, iy, iz),
+                    idx(nx, iy + 1, iz),
+                    idx(nx, iy + 1, iz + 1),
+                    idx(nx, iy, iz + 1),
+                ],
+                6,
+            );
         }
     }
 }
@@ -102,19 +194,32 @@ fn triplets_to_dense(nrows: usize, ncols: usize, tris: &[(usize, usize, f64)]) -
     d
 }
 
-fn arb_triplets(nrows: usize, ncols: usize, len: usize) -> impl Strategy<Value = Vec<(usize, usize, f64)>> {
-    prop::collection::vec(
-        (0..nrows, 0..ncols, (-16i32..=16).prop_map(|k| f64::from(k) * 0.25)),
-        0..=len,
-    )
-}
-
-fn arb_c64_triplets(nrows: usize, ncols: usize, len: usize) -> impl Strategy<Value = Vec<(usize, usize, C64)>> {
+fn arb_triplets(
+    nrows: usize,
+    ncols: usize,
+    len: usize,
+) -> impl Strategy<Value = Vec<(usize, usize, f64)>> {
     prop::collection::vec(
         (
             0..nrows,
             0..ncols,
-            (-8i32..=8, -8i32..=8).prop_map(|(re, im)| C64::new(f64::from(re) * 0.25, f64::from(im) * 0.25)),
+            (-16i32..=16).prop_map(|k| f64::from(k) * 0.25),
+        ),
+        0..=len,
+    )
+}
+
+fn arb_c64_triplets(
+    nrows: usize,
+    ncols: usize,
+    len: usize,
+) -> impl Strategy<Value = Vec<(usize, usize, C64)>> {
+    prop::collection::vec(
+        (
+            0..nrows,
+            0..ncols,
+            (-8i32..=8, -8i32..=8)
+                .prop_map(|(re, im)| C64::new(f64::from(re) * 0.25, f64::from(im) * 0.25)),
         ),
         0..=len,
     )
@@ -166,7 +271,13 @@ fn arb_ast() -> impl Strategy<Value = Ast> {
         prop_oneof![
             inner.clone().prop_map(|a| Ast::Neg(Box::new(a))),
             (
-                prop_oneof![Just(Op::Add), Just(Op::Sub), Just(Op::Mul), Just(Op::And), Just(Op::Or)],
+                prop_oneof![
+                    Just(Op::Add),
+                    Just(Op::Sub),
+                    Just(Op::Mul),
+                    Just(Op::And),
+                    Just(Op::Or)
+                ],
                 inner.clone(),
                 inner.clone(),
             )
@@ -174,22 +285,49 @@ fn arb_ast() -> impl Strategy<Value = Ast> {
             (inner.clone(), inner.clone()).prop_map(|(a, b)| Ast::Bin(
                 Op::Div,
                 Box::new(a),
-                Box::new(Ast::Bin(Op::Add, Box::new(Ast::Num(1.0)), Box::new(Ast::Fun1(Fun::Abs2, Box::new(b))))),
+                Box::new(Ast::Bin(
+                    Op::Add,
+                    Box::new(Ast::Num(1.0)),
+                    Box::new(Ast::Fun1(Fun::Abs2, Box::new(b)))
+                )),
             )),
             (
-                prop_oneof![Just(Fun::Sin), Just(Fun::Cos), Just(Fun::Abs), Just(Fun::Abs2), Just(Fun::Tanh), Just(Fun::Step), Just(Fun::Not)],
+                prop_oneof![
+                    Just(Fun::Sin),
+                    Just(Fun::Cos),
+                    Just(Fun::Abs),
+                    Just(Fun::Abs2),
+                    Just(Fun::Tanh),
+                    Just(Fun::Step),
+                    Just(Fun::Not)
+                ],
                 inner.clone(),
             )
                 .prop_map(|(f, a)| Ast::Fun1(f, Box::new(a))),
-            (prop_oneof![Just(Fun2::Min), Just(Fun2::Max)], inner.clone(), inner.clone())
+            (
+                prop_oneof![Just(Fun2::Min), Just(Fun2::Max)],
+                inner.clone(),
+                inner.clone()
+            )
                 .prop_map(|(f, a, b)| Ast::Fun2(f, Box::new(a), Box::new(b))),
             (
-                prop_oneof![Just(Cmp::Lt), Just(Cmp::Le), Just(Cmp::Gt), Just(Cmp::Ge), Just(Cmp::Eq), Just(Cmp::Ne)],
+                prop_oneof![
+                    Just(Cmp::Lt),
+                    Just(Cmp::Le),
+                    Just(Cmp::Gt),
+                    Just(Cmp::Ge),
+                    Just(Cmp::Eq),
+                    Just(Cmp::Ne)
+                ],
                 inner.clone(),
                 inner.clone(),
             )
                 .prop_map(|(c, a, b)| Ast::Cmp(c, Box::new(a), Box::new(b))),
-            (inner.clone(), inner.clone(), inner).prop_map(|(c, a, b)| Ast::Where(Box::new(c), Box::new(a), Box::new(b))),
+            (inner.clone(), inner.clone(), inner).prop_map(|(c, a, b)| Ast::Where(
+                Box::new(c),
+                Box::new(a),
+                Box::new(b)
+            )),
         ]
     })
 }
@@ -224,7 +362,12 @@ fn ast_to_str(ast: &Ast) -> String {
             };
             format!("({} {sym} {})", ast_to_str(a), ast_to_str(b))
         }
-        Ast::Where(c, a, b) => format!("where({}, {}, {})", ast_to_str(c), ast_to_str(a), ast_to_str(b)),
+        Ast::Where(c, a, b) => format!(
+            "where({}, {}, {})",
+            ast_to_str(c),
+            ast_to_str(a),
+            ast_to_str(b)
+        ),
     }
 }
 
@@ -254,8 +397,15 @@ fn tree_to_formula(t: &Tree) -> String {
         }
         Tree::Call(Fun::Not, a) => format!("(not {})", tree_to_formula(a)),
         Tree::Call(f, a) => format!("{}({})", f.name(), tree_to_formula(a)),
-        Tree::Call2(Fun2::Pow, a, b) => format!("({} ^ {})", tree_to_formula(a), tree_to_formula(b)),
-        Tree::Call2(f, a, b) => format!("{}({}, {})", f.name(), tree_to_formula(a), tree_to_formula(b)),
+        Tree::Call2(Fun2::Pow, a, b) => {
+            format!("({} ^ {})", tree_to_formula(a), tree_to_formula(b))
+        }
+        Tree::Call2(f, a, b) => format!(
+            "{}({}, {})",
+            f.name(),
+            tree_to_formula(a),
+            tree_to_formula(b)
+        ),
         Tree::Pow(a, n) => format!("({} ^ {n})", tree_to_formula(a)),
         Tree::Cmp(c, a, b) => {
             let sym = match c {
@@ -268,7 +418,12 @@ fn tree_to_formula(t: &Tree) -> String {
             };
             format!("({} {sym} {})", tree_to_formula(a), tree_to_formula(b))
         }
-        Tree::Where(c, a, b) => format!("where({}, {}, {})", tree_to_formula(c), tree_to_formula(a), tree_to_formula(b)),
+        Tree::Where(c, a, b) => format!(
+            "where({}, {}, {})",
+            tree_to_formula(c),
+            tree_to_formula(a),
+            tree_to_formula(b)
+        ),
     }
 }
 

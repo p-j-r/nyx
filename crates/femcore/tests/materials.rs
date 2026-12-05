@@ -7,7 +7,16 @@ use femcore::material::*;
 use std::path::Path;
 
 fn library() -> Library {
-    Library::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials")).unwrap_or_else(|e| panic!("{}", e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("\n")))
+    Library::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials"))
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                e.iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        })
 }
 
 fn parse(body: &str) -> Result<MaterialSpec, MaterialError> {
@@ -25,7 +34,12 @@ fn close6(a: &[[f64; 6]; 6], b: &[[f64; 6]; 6], tol: f64) {
     let s = a.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
     for i in 0..6 {
         for j in 0..6 {
-            assert!((a[i][j] - b[i][j]).abs() <= tol * s, "entry {i}{j}: {} vs {}", a[i][j], b[i][j]);
+            assert!(
+                (a[i][j] - b[i][j]).abs() <= tol * s,
+                "entry {i}{j}: {} vs {}",
+                a[i][j],
+                b[i][j]
+            );
         }
     }
 }
@@ -99,15 +113,35 @@ fn library_stiffness_agrees_with_the_in_code_data_it_replaces() {
     let (st, eps, k, alpha, rho) = sapphire();
     let s = lib.get("sapphire").unwrap();
     for euler in [[0.0; 3], [17.0, 33.0, 71.0]] {
-        close6(&s.elastic.as_ref().unwrap().global(euler), &stiffness_global(&st, euler), 1e-12);
-        close6(&lib.get("silicon").unwrap().elastic.as_ref().unwrap().global(euler), &stiffness_global(&silicon(), euler), 2e-3);
+        close6(
+            &s.elastic.as_ref().unwrap().global(euler),
+            &stiffness_global(&st, euler),
+            1e-12,
+        );
+        close6(
+            &lib.get("silicon")
+                .unwrap()
+                .elastic
+                .as_ref()
+                .unwrap()
+                .global(euler),
+            &stiffness_global(&silicon(), euler),
+            2e-3,
+        );
     }
     assert_eq!(s.density, Some(rho));
     let a = s.anisotropy([0.0; 3]);
-    for (got, want) in [(a.permittivity.unwrap(), eps), (a.conductivity.unwrap(), k), (a.expansion.unwrap(), alpha)] {
+    for (got, want) in [
+        (a.permittivity.unwrap(), eps),
+        (a.conductivity.unwrap(), k),
+        (a.expansion.unwrap(), alpha),
+    ] {
         let (g, w) = (got.matrix(), want.matrix());
         for i in 0..3 {
-            assert!((g[i][i] - w[i][i]).abs() <= 0.1 * w[i][i].abs(), "{g:?} vs {w:?}");
+            assert!(
+                (g[i][i] - w[i][i]).abs() <= 0.1 * w[i][i].abs(),
+                "{g:?} vs {w:?}"
+            );
         }
     }
 }
@@ -135,12 +169,28 @@ fn silica_matches_malitson() {
 fn sapphire_ordinary_and_extraordinary() {
     let lib = library();
     let o = lib.get("sapphire").unwrap().optical.as_ref().unwrap();
-    let (no, ne) = (o.nk(0, 0.5893e-6, None).unwrap().0, o.nk(2, 0.5893e-6, None).unwrap().0);
-    assert!((no - 1.7682).abs() < 5e-4 && (ne - 1.7600).abs() < 5e-4, "{no} {ne}");
+    let (no, ne) = (
+        o.nk(0, 0.5893e-6, None).unwrap().0,
+        o.nk(2, 0.5893e-6, None).unwrap().0,
+    );
+    assert!(
+        (no - 1.7682).abs() < 5e-4 && (ne - 1.7600).abs() < 5e-4,
+        "{no} {ne}"
+    );
     assert!(no > ne, "sapphire is a negative uniaxial crystal");
-    assert_eq!(o.nk(0, 1.55e-6, None).unwrap().0, o.nk(1, 1.55e-6, None).unwrap().0, "x and y are both ordinary");
-    let (no, ne) = (o.nk(0, 1.55e-6, None).unwrap().0, o.nk(2, 1.55e-6, None).unwrap().0);
-    assert!((no - 1.7462).abs() < 1e-3 && (ne - 1.7383).abs() < 1e-3, "{no} {ne}");
+    assert_eq!(
+        o.nk(0, 1.55e-6, None).unwrap().0,
+        o.nk(1, 1.55e-6, None).unwrap().0,
+        "x and y are both ordinary"
+    );
+    let (no, ne) = (
+        o.nk(0, 1.55e-6, None).unwrap().0,
+        o.nk(2, 1.55e-6, None).unwrap().0,
+    );
+    assert!(
+        (no - 1.7462).abs() < 1e-3 && (ne - 1.7383).abs() < 1e-3,
+        "{no} {ne}"
+    );
 }
 
 #[test]
@@ -151,7 +201,10 @@ fn silicon_table_reproduces_li_and_the_thermo_optic_shift() {
     let warm = o.nk(0, 1.55e-6, Some(303.15)).unwrap().0;
     assert!((warm - (3.4757 + 1.87e-4 * 10.0)).abs() < 1e-12);
     let ng = o.group_index(0, 1.55e-6, None).unwrap();
-    assert!(ng > 3.5 && ng < 3.7, "group index of silicon near 1.55 um is about 3.6, got {ng}");
+    assert!(
+        ng > 3.5 && ng < 3.7,
+        "group index of silicon near 1.55 um is about 3.6, got {ng}"
+    );
 }
 
 #[test]
@@ -164,9 +217,21 @@ fn nothing_extrapolates_silently() {
     }
     let silica = lib.get("silica").unwrap().optical.as_ref().unwrap();
     assert!(silica.nk(0, 0.2e-6, None).is_err() && silica.nk(0, 7e-6, None).is_err());
-    let e = lib.get("silica").unwrap().optical_permittivity(8e-6, None, [0.0; 3]).unwrap_err().to_string();
-    assert!(e.contains("material 'silica'") && e.contains("outside the range"), "{e}");
-    assert!(lib.get("silicon").unwrap().optical_permittivity(1.55e-6, None, [0.0; 3]).is_ok());
+    let e = lib
+        .get("silica")
+        .unwrap()
+        .optical_permittivity(8e-6, None, [0.0; 3])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("material 'silica'") && e.contains("outside the range"),
+        "{e}"
+    );
+    assert!(lib
+        .get("silicon")
+        .unwrap()
+        .optical_permittivity(1.55e-6, None, [0.0; 3])
+        .is_ok());
 }
 
 #[test]
@@ -178,9 +243,16 @@ fn rotated_sapphire_permittivity_follows_the_optic_axis() {
     let (no, ne) = (o.nk(0, l, None).unwrap().0, o.nk(2, l, None).unwrap().0);
     // crystal z (optic axis) lies along global -y after a 90 degree rotation about x
     let eps = s.optical_permittivity(l, None, [0.0, 90.0, 0.0]).unwrap();
-    assert!((eps[1][1].re - ne * ne).abs() < 1e-12 && (eps[2][2].re - no * no).abs() < 1e-12 && (eps[0][0].re - no * no).abs() < 1e-12);
+    assert!(
+        (eps[1][1].re - ne * ne).abs() < 1e-12
+            && (eps[2][2].re - no * no).abs() < 1e-12
+            && (eps[0][0].re - no * no).abs() < 1e-12
+    );
     assert!(eps[0][1].norm() < 1e-12 && eps[1][2].norm() < 1e-12);
-    assert!(eps[0][0].im == 0.0, "lossless material has no imaginary part");
+    assert!(
+        eps[0][0].im == 0.0,
+        "lossless material has no imaginary part"
+    );
 }
 
 #[test]
@@ -206,7 +278,10 @@ fn cauchy_and_linear_table() {
 const SI_CUBIC: &str = "class = \"cubic\"\nunit = \"GPa\"\nc11 = 165.7\nc12 = 63.9\nc44 = 79.6\n";
 
 fn elastic(body: &str) -> Elastic {
-    parse(&format!("[elastic]\n{body}")).unwrap_or_else(|e| panic!("{e}")).elastic.unwrap()
+    parse(&format!("[elastic]\n{body}"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .elastic
+        .unwrap()
 }
 
 #[test]
@@ -230,10 +305,29 @@ fn compliance_matrix_and_constants() {
     let s = c.compliance();
     // cubic compliance constants in 1/TPa
     let t = |x: f64| x * 1e12;
-    let by_const = elastic(&format!("class = \"cubic\"\ncompliance_unit = \"1/TPa\"\ns11 = {}\ns12 = {}\ns44 = {}\n", t(s[0][0]), t(s[0][1]), t(s[3][3])));
+    let by_const = elastic(&format!(
+        "class = \"cubic\"\ncompliance_unit = \"1/TPa\"\ns11 = {}\ns12 = {}\ns44 = {}\n",
+        t(s[0][0]),
+        t(s[0][1]),
+        t(s[3][3])
+    ));
     close6(&by_const.c, &c.c, 1e-9);
-    let rows: Vec<String> = s.iter().map(|r| format!("[{}]", r.iter().map(|x| format!("{:e}", x)).collect::<Vec<_>>().join(", "))).collect();
-    let by_matrix = elastic(&format!("compliance_unit = \"1/Pa\"\ncompliance = [{}]\n", rows.join(",\n")));
+    let rows: Vec<String> = s
+        .iter()
+        .map(|r| {
+            format!(
+                "[{}]",
+                r.iter()
+                    .map(|x| format!("{:e}", x))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect();
+    let by_matrix = elastic(&format!(
+        "compliance_unit = \"1/Pa\"\ncompliance = [{}]\n",
+        rows.join(",\n")
+    ));
     close6(&by_matrix.c, &c.c, 1e-9);
 }
 
@@ -242,7 +336,10 @@ fn trigonal_compliance_constants_carry_the_shear_factors() {
     // s56 = 2 s14 and s66 = 2 (s11 - s12) hold for the engineering compliance; the loader must derive them
     let c = library().get("sapphire").unwrap().elastic.clone().unwrap();
     let s = c.compliance();
-    assert!((s[4][5] - 2.0 * s[0][3]).abs() < 1e-9 * s[0][0].abs() && (s[5][5] - 2.0 * (s[0][0] - s[0][1])).abs() < 1e-9 * s[0][0].abs());
+    assert!(
+        (s[4][5] - 2.0 * s[0][3]).abs() < 1e-9 * s[0][0].abs()
+            && (s[5][5] - 2.0 * (s[0][0] - s[0][1])).abs() < 1e-9 * s[0][0].abs()
+    );
     let body = format!(
         "class = \"trigonal\"\ncompliance_unit = \"1/Pa\"\ns11 = {:e}\ns12 = {:e}\ns13 = {:e}\ns14 = {:e}\ns33 = {:e}\ns44 = {:e}\n",
         s[0][0], s[0][1], s[0][2], s[0][3], s[2][2], s[3][3]
@@ -272,7 +369,9 @@ fn monoclinic_and_triclinic_have_13_and_21_constants() {
     assert!(names.contains(&"c15") && !names.contains(&"c16"));
     assert!(Class::Monoclinic(Unique::Z).constants().contains(&"c16"));
     let mut body = String::from("class = \"monoclinic\"\nunit = \"GPa\"\n");
-    for (n, v) in names.iter().zip([200.0, 60.0, 55.0, 5.0, 180.0, 50.0, 4.0, 160.0, 3.0, 40.0, 2.0, 45.0, 50.0]) {
+    for (n, v) in names.iter().zip([
+        200.0, 60.0, 55.0, 5.0, 180.0, 50.0, 4.0, 160.0, 3.0, 40.0, 2.0, 45.0, 50.0,
+    ]) {
         body.push_str(&format!("{n} = {v}\n"));
     }
     let m = elastic(&body);
@@ -287,7 +386,10 @@ fn approx_json(a: &serde_json::Value, b: &serde_json::Value, path: &str) {
     match (a, b) {
         (Number(x), Number(y)) => {
             let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
-            assert!((x - y).abs() <= 1e-12 * x.abs().max(y.abs()), "{path}: {x} vs {y}");
+            assert!(
+                (x - y).abs() <= 1e-12 * x.abs().max(y.abs()),
+                "{path}: {x} vs {y}"
+            );
         }
         (Array(x), Array(y)) => {
             assert_eq!(x.len(), y.len(), "{path}");
@@ -296,7 +398,11 @@ fn approx_json(a: &serde_json::Value, b: &serde_json::Value, path: &str) {
             }
         }
         (Object(x), Object(y)) => {
-            assert_eq!(x.keys().collect::<std::collections::BTreeSet<_>>(), y.keys().collect::<std::collections::BTreeSet<_>>(), "{path}");
+            assert_eq!(
+                x.keys().collect::<std::collections::BTreeSet<_>>(),
+                y.keys().collect::<std::collections::BTreeSet<_>>(),
+                "{path}"
+            );
             for (k, v) in x {
                 approx_json(v, &y[k], &format!("{path}.{k}"));
             }
@@ -312,9 +418,17 @@ fn every_library_material_round_trips_file_to_matrix_and_back() {
         let m = lib.get(&name).unwrap();
         let text = m.to_toml();
         let back = MaterialSpec::from_toml(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        approx_json(&serde_json::to_value(m).unwrap(), &serde_json::to_value(&back).unwrap(), &name);
+        approx_json(
+            &serde_json::to_value(m).unwrap(),
+            &serde_json::to_value(&back).unwrap(),
+            &name,
+        );
         // and the written text reads to the same text again
-        assert_eq!(back.to_toml(), MaterialSpec::from_toml(&back.to_toml()).unwrap().to_toml(), "{name}");
+        assert_eq!(
+            back.to_toml(),
+            MaterialSpec::from_toml(&back.to_toml()).unwrap().to_toml(),
+            "{name}"
+        );
     }
 }
 
@@ -331,31 +445,51 @@ fn a_matrix_only_file_writes_back_as_a_matrix() {
 
 #[test]
 fn missing_or_wrong_format_is_explained() {
-    let e = MaterialSpec::from_toml("name = \"x\"\n").unwrap_err().to_string();
+    let e = MaterialSpec::from_toml("name = \"x\"\n")
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("format = 1"), "{e}");
-    let e = MaterialSpec::from_toml("format = 7\n").unwrap_err().to_string();
-    assert!(e.contains("format 7") && e.contains("reads format 1"), "{e}");
-    let e = MaterialSpec::from_toml("format = 1\nthis is not toml").unwrap_err().to_string();
+    let e = MaterialSpec::from_toml("format = 7\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("format 7") && e.contains("reads format 1"),
+        "{e}"
+    );
+    let e = MaterialSpec::from_toml("format = 1\nthis is not toml")
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("not valid TOML"), "{e}");
 }
 
 #[test]
 fn typos_are_reported_with_a_suggestion() {
     let e = err("densty = \"1 kg/m^3\"\n");
-    assert!(e.contains("unknown key 'densty'") && e.contains("did you mean 'density'"), "{e}");
-    let e = err("[elastic]\nclass = \"cubic\"\nunit = \"GPa\"\nc11 = 1\nc12 = 0.2\nc44 = 0.3\nc13 = 5\n");
+    assert!(
+        e.contains("unknown key 'densty'") && e.contains("did you mean 'density'"),
+        "{e}"
+    );
+    let e = err(
+        "[elastic]\nclass = \"cubic\"\nunit = \"GPa\"\nc11 = 1\nc12 = 0.2\nc44 = 0.3\nc13 = 5\n",
+    );
     assert!(e.contains("c13") && e.contains("must equal c12"), "{e}");
 }
 
 #[test]
 fn units_are_never_assumed() {
     let e = err("[elastic]\nclass = \"cubic\"\nc11 = 165.7\nc12 = 63.9\nc44 = 79.6\n");
-    assert!(e.contains("[elastic.c11]") && e.contains("no unit") && e.contains("GPa"), "{e}");
+    assert!(
+        e.contains("[elastic.c11]") && e.contains("no unit") && e.contains("GPa"),
+        "{e}"
+    );
     let e = err("density = \"3 GPa\"\n");
     assert!(e.contains("density") && e.contains("does not fit"), "{e}");
     let e = err("density = 2329\n");
     assert!(e.contains("no unit"), "{e}");
-    assert!(parse("density = 2329\ndensity_unit = \"kg/m^3\"\n").is_ok(), "a unit may be declared next to the value");
+    assert!(
+        parse("density = 2329\ndensity_unit = \"kg/m^3\"\n").is_ok(),
+        "a unit may be declared next to the value"
+    );
     let e = err("[optical]\nmodel = \"sellmeier\"\nrange = [1, 2]\nB = [1]\nC = [0.1]\n");
     assert!(e.contains("wavelength_unit"), "{e}");
 }
@@ -363,7 +497,10 @@ fn units_are_never_assumed() {
 #[test]
 fn class_needs_all_its_constants() {
     let e = err("[elastic]\nclass = \"cubic\"\nunit = \"GPa\"\nc11 = 165.7\nc12 = 63.9\n");
-    assert!(e.contains("class 'cubic' needs the constants c11, c12, c44") && e.contains("missing: c44"), "{e}");
+    assert!(
+        e.contains("class 'cubic' needs the constants c11, c12, c44") && e.contains("missing: c44"),
+        "{e}"
+    );
     let e = err("[elastic]\nunit = \"GPa\"\nc11 = 1\n");
     assert!(e.contains("need a class"), "{e}");
     let e = err("[elastic]\nunit = \"GPa\"\nclass = \"cubic\"\nmatrix = []\nc11 = 1\n");
@@ -373,13 +510,19 @@ fn class_needs_all_its_constants() {
 #[test]
 fn asymmetric_matrix_is_named_entry_by_entry() {
     let e = err("[elastic]\nunit = \"GPa\"\nmatrix = [[200,60,60,0,0,0],[61,200,60,0,0,0],[60,60,200,0,0,0],[0,0,0,80,0,0],[0,0,0,0,80,0],[0,0,0,0,0,80]]\n");
-    assert!(e.contains("not symmetric") && e.contains("c12 = 60 GPa") && e.contains("c21 = 61 GPa"), "{e}");
+    assert!(
+        e.contains("not symmetric") && e.contains("c12 = 60 GPa") && e.contains("c21 = 61 GPa"),
+        "{e}"
+    );
 }
 
 #[test]
 fn unstable_stiffness_is_refused() {
     let e = err("[elastic]\nclass = \"cubic\"\nunit = \"GPa\"\nc11 = 10\nc12 = 60\nc44 = 5\n");
-    assert!(e.contains("not positive definite") && e.contains("c11 > |c12|"), "{e}");
+    assert!(
+        e.contains("not positive definite") && e.contains("c11 > |c12|"),
+        "{e}"
+    );
     let e = err("[elastic]\nunit = \"GPa\"\nE = 70\nnu = 0.6\n");
     assert!(e.contains("Poisson") && e.contains("-1 to 0.5"), "{e}");
     let e = err("[elastic]\nunit = \"GPa\"\nmatrix = [[200,60,60,0,0,0],[200,60,0,0,0],[200,0,0,0],[80,0,0],[80,0],[-80]]\n");
@@ -389,29 +532,42 @@ fn unstable_stiffness_is_refused() {
 #[test]
 fn declared_class_must_match_the_matrix() {
     let e = err("[elastic]\nclass = \"cubic\"\nunit = \"GPa\"\nmatrix = [[165.7,63.9,63.9,0,0,0],[160,63.9,0,0,0],[165.7,0,0,0],[79.6,0,0],[79.6,0],[79.6]]\n");
-    assert!(e.contains("symmetry of the declared class 'cubic'") && e.contains("c22"), "{e}");
+    assert!(
+        e.contains("symmetry of the declared class 'cubic'") && e.contains("c22"),
+        "{e}"
+    );
     let e = err("[elastic]\nclass = \"hexagonal\"\nunit = \"GPa\"\nc11 = 160\nc12 = 60\nc13 = 50\nc33 = 180\nc44 = 40\nc66 = 70\n");
-    assert!(e.contains("c66") && e.contains("(c11 - c12)/2") && e.contains("50 GPa"), "{e}");
+    assert!(
+        e.contains("c66") && e.contains("(c11 - c12)/2") && e.contains("50 GPa"),
+        "{e}"
+    );
 }
 
 #[test]
 fn tensors_are_checked_in_plain_words() {
     let e = err("[electrical]\npermittivity = [2.0, -1.0, 3.0]\n");
-    assert!(e.contains("relative permittivity must be positive in every direction"), "{e}");
+    assert!(
+        e.contains("relative permittivity must be positive in every direction"),
+        "{e}"
+    );
     let e = err("[electrical]\npermittivity = [1.0, 2.0]\n");
     assert!(e.contains("2 entries") && e.contains("1 value"), "{e}");
     let e = err("[electrical]\npermittivity = [[1.0, 0.2, 0], [0.3, 1.0, 0], [0, 0, 1]]\n");
     assert!(e.contains("not symmetric"), "{e}");
     let e = err("[thermal]\nconductivity = [1.0, 2.0, 3.0]\n");
     assert!(e.contains("no unit"), "{e}");
-    assert!(parse("[thermal]\nexpansion = [-1e-6, 2e-6, 2e-6]\nexpansion_unit = \"1/K\"\n").is_ok(), "negative expansion is physical");
+    assert!(
+        parse("[thermal]\nexpansion = [-1e-6, 2e-6, 2e-6]\nexpansion_unit = \"1/K\"\n").is_ok(),
+        "negative expansion is physical"
+    );
     let e = err("[electrical]\npermeability = -1\n");
     assert!(e.contains("permeability must be positive"), "{e}");
 }
 
 #[test]
 fn optical_models_are_validated() {
-    let e = err("[optical]\nwavelength_unit = \"um\"\nmodel = \"sellmeier\"\nB = [1.0]\nC = [0.01]\n");
+    let e =
+        err("[optical]\nwavelength_unit = \"um\"\nmodel = \"sellmeier\"\nB = [1.0]\nC = [0.01]\n");
     assert!(e.contains("needs a validity range"), "{e}");
     let e = err("[optical]\nwavelength_unit = \"um\"\nrange = [0.1, 2.0]\nmodel = \"sellmeier\"\nB = [1.0]\nC = [0.25]\n");
     assert!(e.contains("resonance at 0.5"), "{e}");
@@ -420,44 +576,65 @@ fn optical_models_are_validated() {
     let e = err("[optical]\nwavelength_unit = \"um\"\nmodel = \"tabulated\"\ndata = [[1.0, 1.5], [0.9, 1.4]]\n");
     assert!(e.contains("wavelengths must increase"), "{e}");
     let e = err("[optical]\nwavelength_unit = \"um\"\nrange = [0.5, 3.0]\nmodel = \"tabulated\"\ndata = [[1.0, 1.5], [2.0, 1.4]]\n");
-    assert!(e.contains("wider than the table") && e.contains("extrapolate"), "{e}");
+    assert!(
+        e.contains("wider than the table") && e.contains("extrapolate"),
+        "{e}"
+    );
     assert!(parse("[optical]\nwavelength_unit = \"um\"\nrange = [0.5, 3.0]\nmodel = \"tabulated\"\nextrapolate = \"linear\"\ndata = [[1.0, 1.5], [2.0, 1.4]]\n").is_ok());
     let e = err("[optical]\nmodel = \"bogus\"\n");
     assert!(e.contains("unknown model 'bogus'"), "{e}");
     let e = err("[optical]\nmodel = \"constant\"\nn = 1.5\n[optical.ordinary]\nmodel = \"constant\"\nn = 1.5\n");
     assert!(e.contains("cannot be combined"), "{e}");
     let e = err("[optical.ordinary]\nmodel = \"constant\"\nn = 1.5\n");
-    assert!(e.contains("both [optical.ordinary] and [optical.extraordinary]"), "{e}");
+    assert!(
+        e.contains("both [optical.ordinary] and [optical.extraordinary]"),
+        "{e}"
+    );
 }
 
 #[test]
 fn library_reports_every_broken_file() {
     let dir = std::env::temp_dir().join(format!("nyx-materials-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("good.toml"), "format = 1\ndensity = \"1 kg/m^3\"\n").unwrap();
+    std::fs::write(
+        dir.join("good.toml"),
+        "format = 1\ndensity = \"1 kg/m^3\"\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("bad1.toml"), "format = 1\ndensty = 1\n").unwrap();
     std::fs::write(dir.join("bad2.toml"), "name = \"x\"\n").unwrap();
     let errs = Library::load_dir(&dir).unwrap_err();
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(errs.len(), 2);
-    assert!(errs.iter().any(|e| e.material.contains("bad1")) && errs.iter().any(|e| e.material.contains("bad2")));
+    assert!(
+        errs.iter().any(|e| e.material.contains("bad1"))
+            && errs.iter().any(|e| e.material.contains("bad2"))
+    );
 }
 
 #[test]
 fn every_toml_example_of_the_guide_reads() {
-    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/MATERIALS.md"))
-        .unwrap()
-        .replace("\r\n", "\n");
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/MATERIALS.md"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
     let mut n = 0;
     for block in text.split("```toml").skip(1) {
         let body = block.split("```").next().unwrap();
         if let Some(rest) = body.strip_prefix(" extends\n") {
             // an example that starts from a library material
-            library().read(rest, "guide").unwrap_or_else(|e| panic!("{e}\n{rest}"));
+            library()
+                .read(rest, "guide")
+                .unwrap_or_else(|e| panic!("{e}\n{rest}"));
             n += 1;
             continue;
         }
-        let full = if body.trim_start().starts_with("format") { body.to_string() } else { format!("format = 1\n{body}") };
+        let full = if body.trim_start().starts_with("format") {
+            body.to_string()
+        } else {
+            format!("format = 1\n{body}")
+        };
         MaterialSpec::from_toml(&full).unwrap_or_else(|e| panic!("{e}\n{body}"));
         n += 1;
     }

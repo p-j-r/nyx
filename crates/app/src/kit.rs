@@ -3,10 +3,25 @@
 //! Small widgets of the shell: cards, chips, buttons in the brand style, sparklines and modal sheets.
 
 use crate::theme;
-use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, Response, RichText, Sense, Stroke, Ui, Vec2, Role, WidgetInfo};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Margin, Response, RichText, Role, Sense, Stroke, Ui, Vec2,
+    WidgetInfo,
+};
 
-pub fn card<R>(ui: &mut Ui, fill: Color32, stroke: Color32, pad: i8, f: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(pad)).show(ui, |ui| ui.vertical(f).inner).inner
+pub fn card<R>(
+    ui: &mut Ui,
+    fill: Color32,
+    stroke: Color32,
+    pad: i8,
+    f: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(pad))
+        .show(ui, |ui| ui.vertical(f).inner)
+        .inner
 }
 
 /// A white card with the line colour.
@@ -20,9 +35,19 @@ pub fn primary(ui: &mut Ui, text: impl Into<String>) -> Response {
     let ctx = ui.ctx().clone();
     let kb = theme::keyboard_nav(&ctx);
     let (c, fg) = (theme::accent(&ctx), theme::on_accent(&ctx));
-    let resp = ui.add(egui::Button::new(RichText::new(text.into()).color(fg).strong()).fill(c).stroke(Stroke::NONE).min_size(Vec2::new(0.0, 32.0)));
+    let resp = ui.add(
+        egui::Button::new(RichText::new(text.into()).color(fg).strong())
+            .fill(c)
+            .stroke(Stroke::NONE)
+            .min_size(Vec2::new(0.0, 32.0)),
+    );
     if kb && resp.has_focus() {
-        ui.painter().rect_stroke(resp.rect.expand(2.0), 10.0, Stroke::new(2.0, c), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(
+            resp.rect.expand(2.0),
+            10.0,
+            Stroke::new(2.0, c),
+            egui::StrokeKind::Outside,
+        );
     }
     resp
 }
@@ -34,9 +59,15 @@ pub fn primary_enabled(ui: &mut Ui, enabled: bool, text: impl Into<String>) -> R
 /// A white card; returns the response of the whole card (for clicks).
 pub fn plain_card_r(ui: &mut Ui, f: impl FnOnce(&mut Ui)) -> Response {
     let (fill, line) = (theme::card(ui.ctx()), theme::line(ui.ctx()));
-    egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, line)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(14)).show(ui, |ui| {
-        ui.vertical(f);
-    }).response
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, line))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.vertical(f);
+        })
+        .response
 }
 
 /// Outlined button.
@@ -84,7 +115,11 @@ pub fn sub_toggle(ui: &mut Ui, on: bool, text: impl Into<String>) -> Response {
 pub fn hud_toggle(ui: &mut Ui, on: bool, text: impl Into<String>, min_h: f32) -> Response {
     let ctx = ui.ctx().clone();
     let (fill, fg, stroke) = if on {
-        (theme::accent(&ctx), theme::on_accent(&ctx), theme::accent(&ctx))
+        (
+            theme::accent(&ctx),
+            theme::on_accent(&ctx),
+            theme::accent(&ctx),
+        )
     } else {
         (theme::card(&ctx), theme::text(&ctx), theme::edge(&ctx))
     };
@@ -109,7 +144,12 @@ pub fn kv_row(ui: &mut Ui, label: &str, value: &str) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(12.5).color(theme::muted(&ctx)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(value).monospace().size(12.5).color(theme::text(&ctx)));
+            ui.label(
+                RichText::new(value)
+                    .monospace()
+                    .size(12.5)
+                    .color(theme::text(&ctx)),
+            );
         });
     });
 }
@@ -123,14 +163,28 @@ fn paint_shaded_header(
 ) -> Response {
     let hdr = egui::Frame::new()
         .fill(pal.header_bg)
-        .corner_radius(CornerRadius { nw: 11, ne: 11, sw: 0, se: 0 })
-        .inner_margin(Margin { left: 13, right: 10, top: 7, bottom: 7 })
+        .corner_radius(CornerRadius {
+            nw: 11,
+            ne: 11,
+            sw: 0,
+            se: 0,
+        })
+        .inner_margin(Margin {
+            left: 13,
+            right: 10,
+            top: 7,
+            bottom: 7,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if let Some(open) = chevron {
-                    ui.label(RichText::new(if open { "▾" } else { "▸" }).size(12.5).color(pal.title_fg));
+                    ui.label(
+                        RichText::new(if open { "▾" } else { "▸" })
+                            .size(12.5)
+                            .color(pal.title_fg),
+                    );
                 }
                 ui.label(RichText::new(title).size(13.5).strong().color(pal.title_fg));
                 if let Some(b) = badge.filter(|s| !s.is_empty()) {
@@ -140,7 +194,12 @@ fn paint_shaded_header(
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(7, 2))
                             .show(ui, |ui| {
-                                ui.add(egui::Label::new(RichText::new(b).size(11.5).color(pal.badge_fg)).selectable(false));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(b).size(11.5).color(pal.badge_fg),
+                                    )
+                                    .selectable(false),
+                                );
                             });
                     });
                 }
@@ -149,10 +208,18 @@ fn paint_shaded_header(
     let hr = hdr.response.rect;
     ui.painter().rect_filled(
         egui::Rect::from_min_max(hr.min, egui::pos2(hr.left() + 3.5, hr.bottom())),
-        CornerRadius { nw: 10, sw: 0, ne: 0, se: 0 },
+        CornerRadius {
+            nw: 10,
+            sw: 0,
+            ne: 0,
+            se: 0,
+        },
         pal.bar,
     );
-    ui.painter().line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, pal.outline));
+    ui.painter().line_segment(
+        [hr.left_bottom(), hr.right_bottom()],
+        Stroke::new(1.0, pal.outline),
+    );
     hdr.response
 }
 
@@ -206,7 +273,11 @@ pub fn shaded_section_collapsible<R>(
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let badge = if summary.is_empty() { None } else { Some(summary) };
+            let badge = if summary.is_empty() {
+                None
+            } else {
+                Some(summary)
+            };
             let hdr_resp = paint_shaded_header(ui, pal, title, badge, Some(open));
             let hdr_hit = ui
                 .interact(hdr_resp.rect, open_id.with("hdr"), Sense::click())
@@ -214,7 +285,12 @@ pub fn shaded_section_collapsible<R>(
             if hdr_hit.hovered() {
                 ui.painter().rect_stroke(
                     hdr_resp.rect,
-                    CornerRadius { nw: 11, ne: 11, sw: 0, se: 0 },
+                    CornerRadius {
+                        nw: 11,
+                        ne: 11,
+                        sw: 0,
+                        se: 0,
+                    },
                     Stroke::new(1.0, pal.bar),
                     egui::StrokeKind::Inside,
                 );
@@ -246,21 +322,45 @@ pub fn shaded_section_collapsible<R>(
 /// Outlined button in the danger colour (Cancel).
 pub fn danger(ui: &mut Ui, text: impl Into<String>) -> Response {
     let c = theme::danger(ui.ctx());
-    ui.add(egui::Button::new(RichText::new(text.into()).color(c)).stroke(Stroke::new(1.0, c)).min_size(Vec2::new(0.0, 30.0)))
+    ui.add(
+        egui::Button::new(RichText::new(text.into()).color(c))
+            .stroke(Stroke::new(1.0, c))
+            .min_size(Vec2::new(0.0, 30.0)),
+    )
 }
 
 /// A selectable pill: plum when on.
 pub fn pill(ui: &mut Ui, on: bool, text: impl Into<String>) -> Response {
     let ctx = ui.ctx().clone();
-    let (fill, fg, stroke) = if on { (theme::accent(&ctx), theme::on_accent(&ctx), theme::accent(&ctx)) } else { (theme::card(&ctx), theme::text(&ctx), theme::edge(&ctx)) };
-    ui.add(egui::Button::new(RichText::new(text.into()).color(fg)).fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(CornerRadius::same(8)))
+    let (fill, fg, stroke) = if on {
+        (
+            theme::accent(&ctx),
+            theme::on_accent(&ctx),
+            theme::accent(&ctx),
+        )
+    } else {
+        (theme::card(&ctx), theme::text(&ctx), theme::edge(&ctx))
+    };
+    ui.add(
+        egui::Button::new(RichText::new(text.into()).color(fg))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(8)),
+    )
 }
 
 /// A small rounded label such as a tag.
 pub fn chip(ui: &mut Ui, text: impl Into<String>) -> Response {
     let ctx = ui.ctx().clone();
-    let t = RichText::new(text.into()).size(12.5).color(theme::muted(&ctx));
-    egui::Frame::new().fill(theme::raised(&ctx)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(9, 3)).show(ui, |ui| ui.label(t)).response
+    let t = RichText::new(text.into())
+        .size(12.5)
+        .color(theme::muted(&ctx));
+    egui::Frame::new()
+        .fill(theme::raised(&ctx))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(9, 3))
+        .show(ui, |ui| ui.label(t))
+        .response
 }
 
 /// A non-editable, fixed metadata chip (visually recessed compared to interactive chips).
@@ -278,13 +378,22 @@ pub fn readonly_chip(ui: &mut Ui, text: &str) -> Response {
 
 /// A chip with a colour (status chip in the top bar, badges on the open-file screen).
 pub fn badge(ui: &mut Ui, fill: Color32, fg: Color32, text: impl Into<String>) {
-    egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(12, 5)).show(ui, |ui| ui.label(RichText::new(text.into()).color(fg)));
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(12, 5))
+        .show(ui, |ui| ui.label(RichText::new(text.into()).color(fg)));
 }
 
 /// "RUNNING" style section label with an optional grey hint after it.
 pub fn label_caps(ui: &mut Ui, text: &str, hint: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(text.to_uppercase()).size(12.5).strong().extra_letter_spacing(1.2));
+        ui.label(
+            RichText::new(text.to_uppercase())
+                .size(12.5)
+                .strong()
+                .extra_letter_spacing(1.2),
+        );
         if !hint.is_empty() {
             ui.label(RichText::new(hint).color(theme::muted(ui.ctx())));
         }
@@ -343,11 +452,23 @@ pub fn paint_glyph(ui: &Ui, c: egui::Pos2, state: State) {
     match state {
         State::Done => {
             let col = theme::success(ctx);
-            p.add(egui::Shape::line(vec![c + Vec2::new(-4.5, 0.5), c + Vec2::new(-1.5, 3.5), c + Vec2::new(4.5, -3.5)], Stroke::new(2.0, col)));
+            p.add(egui::Shape::line(
+                vec![
+                    c + Vec2::new(-4.5, 0.5),
+                    c + Vec2::new(-1.5, 3.5),
+                    c + Vec2::new(4.5, -3.5),
+                ],
+                Stroke::new(2.0, col),
+            ));
         }
         State::Running => {
             // an amber fill alone is 1.6:1 on a white card: the outline in the dark amber carries the shape
-            p.circle(c, 5.0, theme::activity(ctx), Stroke::new(1.5, theme::activity_text(ctx)));
+            p.circle(
+                c,
+                5.0,
+                theme::activity(ctx),
+                Stroke::new(1.5, theme::activity_text(ctx)),
+            );
         }
         State::Waiting => {
             p.circle_stroke(c, 4.5, Stroke::new(2.0, theme::activity_text(ctx)));
@@ -355,7 +476,10 @@ pub fn paint_glyph(ui: &Ui, c: egui::Pos2, state: State) {
         State::Failed => {
             let col = theme::danger(ctx);
             for (a, b) in [((-4.0, -4.0), (4.0, 4.0)), ((-4.0, 4.0), (4.0, -4.0))] {
-                p.line_segment([c + Vec2::new(a.0, a.1), c + Vec2::new(b.0, b.1)], Stroke::new(2.0, col));
+                p.line_segment(
+                    [c + Vec2::new(a.0, a.1), c + Vec2::new(b.0, b.1)],
+                    Stroke::new(2.0, col),
+                );
             }
         }
         State::Idle => {
@@ -364,7 +488,14 @@ pub fn paint_glyph(ui: &Ui, c: egui::Pos2, state: State) {
         State::Checked => {
             let col = theme::success(ctx);
             p.circle_stroke(c, 6.0, Stroke::new(1.5, col));
-            p.add(egui::Shape::line(vec![c + Vec2::new(-3.0, 0.5), c + Vec2::new(-1.0, 2.5), c + Vec2::new(3.0, -2.5)], Stroke::new(1.5, col)));
+            p.add(egui::Shape::line(
+                vec![
+                    c + Vec2::new(-3.0, 0.5),
+                    c + Vec2::new(-1.0, 2.5),
+                    c + Vec2::new(3.0, -2.5),
+                ],
+                Stroke::new(1.5, col),
+            ));
         }
         State::Exploratory => {
             // the ring whole and the left half of the disc filled: "partly there", told without a colour
@@ -381,7 +512,10 @@ pub fn paint_glyph(ui: &Ui, c: egui::Pos2, state: State) {
         State::NotAffordable => {
             let col = theme::activity_text(ctx);
             p.circle_stroke(c, 6.0, Stroke::new(1.5, col));
-            p.line_segment([c + Vec2::new(-4.2, 4.2), c + Vec2::new(4.2, -4.2)], Stroke::new(1.5, col));
+            p.line_segment(
+                [c + Vec2::new(-4.2, 4.2), c + Vec2::new(4.2, -4.2)],
+                Stroke::new(1.5, col),
+            );
         }
     }
 }
@@ -411,11 +545,19 @@ pub fn tabs(ui: &mut Ui, labels: &[&str], on: usize) -> Option<usize> {
         ui.spacing_mut().item_spacing.x = 16.0;
         for (i, l) in labels.iter().enumerate() {
             let sel = i == on;
-            let t = RichText::new(*l).size(14.5).color(if sel { theme::text(&ctx) } else { theme::muted(&ctx) });
-            let r = ui.add(egui::Label::new(if sel { t.strong() } else { t }).sense(Sense::click()));
+            let t = RichText::new(*l).size(14.5).color(if sel {
+                theme::text(&ctx)
+            } else {
+                theme::muted(&ctx)
+            });
+            let r =
+                ui.add(egui::Label::new(if sel { t.strong() } else { t }).sense(Sense::click()));
             if sel {
                 let y = r.rect.bottom() + 4.0;
-                ui.painter().line_segment([egui::pos2(r.rect.left(), y), egui::pos2(r.rect.right(), y)], Stroke::new(2.0, theme::accent(&ctx)));
+                ui.painter().line_segment(
+                    [egui::pos2(r.rect.left(), y), egui::pos2(r.rect.right(), y)],
+                    Stroke::new(2.0, theme::accent(&ctx)),
+                );
             }
             if r.clicked() {
                 hit = Some(i);
@@ -440,7 +582,9 @@ fn state_badge_colors(ctx: &egui::Context, state: State) -> (Color32, Color32) {
     match state {
         State::Done | State::Checked => (theme::raised(ctx), theme::success(ctx)),
         State::Failed => (theme::raised(ctx), theme::danger(ctx)),
-        State::Running | State::Waiting | State::NotAffordable => (theme::warm(ctx), theme::activity_text(ctx)),
+        State::Running | State::Waiting | State::NotAffordable => {
+            (theme::warm(ctx), theme::activity_text(ctx))
+        }
         State::Idle | State::Exploratory => (theme::raised(ctx), theme::muted(ctx)),
     }
 }
@@ -455,7 +599,11 @@ pub fn tabs_with_badges(ui: &mut egui::Ui, items: &[TabItem<'_>], active: usize)
         ui.spacing_mut().item_spacing.x = 14.0;
         for (i, item) in items.iter().enumerate() {
             let sel = i == active;
-            let label_color = if sel { theme::text(&ctx) } else { theme::muted(&ctx) };
+            let label_color = if sel {
+                theme::text(&ctx)
+            } else {
+                theme::muted(&ctx)
+            };
             let text_rt = RichText::new(item.label).size(14.5).color(label_color);
             let text_rt = if sel { text_rt.strong() } else { text_rt };
             let group = ui.horizontal(|ui| {
@@ -468,19 +616,34 @@ pub fn tabs_with_badges(ui: &mut egui::Ui, items: &[TabItem<'_>], active: usize)
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(5, 1))
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(badge).size(11.5).color(fg)).selectable(false));
+                            ui.add(
+                                egui::Label::new(RichText::new(badge).size(11.5).color(fg))
+                                    .selectable(false),
+                            );
                         });
                 }
             });
             let rect = group.response.rect;
-            let mut resp = ui.interact(rect, ui.make_persistent_id(("tab_badge", i, item.label)), Sense::click());
+            let mut resp = ui.interact(
+                rect,
+                ui.make_persistent_id(("tab_badge", i, item.label)),
+                Sense::click(),
+            );
             resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, sel, item.label));
             if sel {
                 let y = rect.bottom() + 4.0;
-                ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(2.0, theme::accent(&ctx)));
+                ui.painter().line_segment(
+                    [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                    Stroke::new(2.0, theme::accent(&ctx)),
+                );
             }
             if kb && ctx.input(|inp| inp.focused) && ctx.memory(|m| m.has_focus(resp.id)) {
-                ui.painter().rect_stroke(rect.expand(2.0), 6.0, Stroke::new(2.0, theme::accent(&ctx)), egui::StrokeKind::Outside);
+                ui.painter().rect_stroke(
+                    rect.expand(2.0),
+                    6.0,
+                    Stroke::new(2.0, theme::accent(&ctx)),
+                    egui::StrokeKind::Outside,
+                );
             }
             if !item.tooltip.is_empty() {
                 resp = resp.on_hover_text(item.tooltip);
@@ -505,28 +668,55 @@ pub struct TabHit {
 /// The width of a tab of `text_w` points of title (the same sum `tab` allocates).
 fn tab_width_of(text_w: f32, has_state: bool, closable: bool) -> f32 {
     let (pad, gap, close_w) = (10.0, 6.0, 24.0);
-    pad + if has_state { 14.0 + gap } else { 0.0 } + text_w + if closable { gap + close_w + 2.0 } else { pad }
+    pad + if has_state { 14.0 + gap } else { 0.0 }
+        + text_w
+        + if closable { gap + close_w + 2.0 } else { pad }
 }
 
 /// How wide `tab` draws this title, so a bar can decide which tabs fit before it draws any.
 pub fn tab_width(ui: &Ui, title: &str, has_state: bool, closable: bool) -> f32 {
     let font = egui::TextStyle::Button.resolve(ui.style());
-    tab_width_of(ui.painter().layout_no_wrap(title.to_string(), font, ui.visuals().text_color()).size().x, has_state, closable)
+    tab_width_of(
+        ui.painter()
+            .layout_no_wrap(title.to_string(), font, ui.visuals().text_color())
+            .size()
+            .x,
+        has_state,
+        closable,
+    )
 }
 
-pub fn tab(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, title: &str, selected: bool, state: Option<State>, closable: bool) -> TabHit {
+pub fn tab(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    title: &str,
+    selected: bool,
+    state: Option<State>,
+    closable: bool,
+) -> TabHit {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(id);
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let col = if selected { theme::accent(&ctx) } else { theme::text(&ctx) };
+    let col = if selected {
+        theme::accent(&ctx)
+    } else {
+        theme::text(&ctx)
+    };
     let galley = ui.painter().layout_no_wrap(title.to_string(), font, col);
     let (pad, gap, h) = (10.0, 6.0, 28.0);
     let glyph_w = if state.is_some() { 14.0 + gap } else { 0.0 };
     let close_w = if closable { 24.0 } else { 0.0 };
     let w = tab_width_of(galley.size().x, state.is_some(), closable);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    let close_rect = egui::Rect::from_min_size(egui::pos2(rect.right() - 2.0 - close_w, rect.center().y - 12.0), Vec2::splat(24.0));
-    let select_rect = if closable { egui::Rect::from_min_max(rect.min, egui::pos2(close_rect.left(), rect.max.y)) } else { rect };
+    let close_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 2.0 - close_w, rect.center().y - 12.0),
+        Vec2::splat(24.0),
+    );
+    let select_rect = if closable {
+        egui::Rect::from_min_max(rect.min, egui::pos2(close_rect.left(), rect.max.y))
+    } else {
+        rect
+    };
     let select = ui.interact(select_rect, id.with("select"), Sense::click());
     let close = closable.then(|| ui.interact(close_rect, id.with("close"), Sense::click()));
     select.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, title));
@@ -534,35 +724,67 @@ pub fn tab(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, title: &str,
         c.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Close {title}")));
     }
     let hovered = select.hovered() || close.as_ref().is_some_and(|c| c.hovered());
-    let fill = if selected { theme::tint(&ctx) } else if hovered { theme::raised(&ctx) } else { Color32::TRANSPARENT };
+    let fill = if selected {
+        theme::tint(&ctx)
+    } else if hovered {
+        theme::raised(&ctx)
+    } else {
+        Color32::TRANSPARENT
+    };
     let p = ui.painter();
     p.rect_filled(rect, 8.0, fill);
     if selected {
-        p.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left() + 6.0, rect.bottom() - 2.0), egui::pos2(rect.right() - 6.0, rect.bottom())), 1.0, theme::accent(&ctx));
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 6.0, rect.bottom() - 2.0),
+                egui::pos2(rect.right() - 6.0, rect.bottom()),
+            ),
+            1.0,
+            theme::accent(&ctx),
+        );
     }
     let mut x = rect.left() + pad;
     if let Some(s) = state {
         paint_glyph(ui, egui::pos2(x + 7.0, rect.center().y), s);
         x += glyph_w;
     }
-    ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, col);
+    ui.painter().galley(
+        egui::pos2(x, rect.center().y - galley.size().y / 2.0),
+        galley,
+        col,
+    );
     if let Some(c) = &close {
         let cc = close_rect.center();
-        let colr = if c.hovered() { theme::text(&ctx) } else { theme::muted(&ctx) };
+        let colr = if c.hovered() {
+            theme::text(&ctx)
+        } else {
+            theme::muted(&ctx)
+        };
         if c.hovered() {
-            ui.painter().rect_filled(close_rect.shrink(2.0), 6.0, theme::raised(&ctx));
+            ui.painter()
+                .rect_filled(close_rect.shrink(2.0), 6.0, theme::raised(&ctx));
         }
         for (a, b) in [((-4.0, -4.0), (4.0, 4.0)), ((-4.0, 4.0), (4.0, -4.0))] {
-            ui.painter().line_segment([cc + Vec2::new(a.0, a.1), cc + Vec2::new(b.0, b.1)], Stroke::new(1.5, colr));
+            ui.painter().line_segment(
+                [cc + Vec2::new(a.0, a.1), cc + Vec2::new(b.0, b.1)],
+                Stroke::new(1.5, colr),
+            );
         }
     }
     // the focus ring: egui draws a focused control with the active visuals; the tab is drawn by hand, so it draws the same ring
     // only when keyboard navigation is active, avoiding lingering rings after pointer clicks.
     let kb = theme::keyboard_nav(&ctx);
     let select_focused = ctx.memory(|m| m.has_focus(select.id));
-    let close_focused = close.as_ref().is_some_and(|c| ctx.memory(|m| m.has_focus(c.id)));
+    let close_focused = close
+        .as_ref()
+        .is_some_and(|c| ctx.memory(|m| m.has_focus(c.id)));
     if kb && ctx.input(|i| i.focused) && (select_focused || close_focused) {
-        ui.painter().rect_stroke(rect, 8.0, Stroke::new(2.0, theme::accent(&ctx)), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(2.0, theme::accent(&ctx)),
+            egui::StrokeKind::Inside,
+        );
     }
     TabHit { select, close }
 }
@@ -583,17 +805,30 @@ pub fn title(text: impl Into<String>, size: f32) -> RichText {
 pub fn sparkline(ui: &mut Ui, values: &[f64], color: Color32, size: Vec2) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     if values.len() < 2 {
-        ui.painter().line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, theme::line(ui.ctx())));
+        ui.painter().line_segment(
+            [rect.left_center(), rect.right_center()],
+            Stroke::new(1.0, theme::line(ui.ctx())),
+        );
         return;
     }
-    let (lo, hi) = values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
+    let (lo, hi) = values
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| {
+            (l.min(*v), h.max(*v))
+        });
     let span = (hi - lo).max(1e-300);
     let pts: Vec<egui::Pos2> = values
         .iter()
         .enumerate()
-        .map(|(i, v)| egui::pos2(rect.left() + rect.width() * i as f32 / (values.len() - 1) as f32, rect.bottom() - 3.0 - (rect.height() - 6.0) * ((v - lo) / span) as f32))
+        .map(|(i, v)| {
+            egui::pos2(
+                rect.left() + rect.width() * i as f32 / (values.len() - 1) as f32,
+                rect.bottom() - 3.0 - (rect.height() - 6.0) * ((v - lo) / span) as f32,
+            )
+        })
         .collect();
-    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, color)));
+    ui.painter()
+        .add(egui::Shape::line(pts, Stroke::new(2.0, color)));
 }
 
 /// A determinate progress bar in plum on a pale track; `None` shows a sliding block (no percentage reported).
@@ -601,7 +836,12 @@ pub fn bar(ui: &mut Ui, fraction: Option<f32>, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
     // an outlined track: the empty part of a bar is part of the information
     ui.painter().rect_filled(rect, 4.0, theme::raised(ui.ctx()));
-    ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, theme::edge(ui.ctx())), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, theme::edge(ui.ctx())),
+        egui::StrokeKind::Inside,
+    );
     let color = theme::accent(ui.ctx());
     match fraction {
         Some(f) => {
@@ -613,13 +853,24 @@ pub fn bar(ui: &mut Ui, fraction: Option<f32>, width: f32) {
             if theme::reduce_motion(ui.ctx()) {
                 // reduced motion: a still block in the middle, no animation and no repaint
                 let w = rect.width() * 0.25;
-                ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(rect.center().x - w / 2.0, rect.top()), Vec2::new(w, rect.height())), 4.0, color);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.center().x - w / 2.0, rect.top()),
+                        Vec2::new(w, rect.height()),
+                    ),
+                    4.0,
+                    color,
+                );
                 return;
             }
             let t = ui.input(|i| i.time) as f32;
             let w = rect.width() * 0.25;
             let x = rect.left() + (rect.width() - w) * (0.5 + 0.5 * (t * 2.0).sin());
-            ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(w, rect.height())), 4.0, color);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(w, rect.height())),
+                4.0,
+                color,
+            );
             ui.ctx().request_repaint();
         }
     }
@@ -632,42 +883,65 @@ pub fn modal(ctx: &egui::Context, id: &str, width: f32, f: impl FnOnce(&mut Ui))
 }
 
 /// Like [`modal`], and also returns the inner vertical scroll offset so callers can detect or react to scrolling.
-pub fn modal_scrolled(ctx: &egui::Context, id: &str, width: f32, f: impl FnOnce(&mut Ui)) -> (bool, f32) {
+pub fn modal_scrolled(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    f: impl FnOnce(&mut Ui),
+) -> (bool, f32) {
     let screen = ctx.content_rect();
     let mut close = false;
     let open_key = egui::Id::unique((id, "open_frame"));
     let frame_nr = ctx.cumulative_frame_nr();
-    let first_open = ctx.data(|d| d.get_temp::<u64>(open_key)).is_none_or(|p| frame_nr > p + 1);
+    let first_open = ctx
+        .data(|d| d.get_temp::<u64>(open_key))
+        .is_none_or(|p| frame_nr > p + 1);
     let mut scroll_y = 0.0;
-    egui::Area::new(egui::Id::unique((id, "backdrop"))).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-        let r = ui.allocate_response(screen.size(), Sense::click());
-        ui.painter().rect_filled(screen, 0.0, theme::scrim(110));
-        if r.clicked() {
-            close = true;
-        }
-    });
-    let frame = egui::Frame::new().fill(theme::card(ctx)).stroke(Stroke::new(1.0, theme::line(ctx))).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(22)).shadow(egui::Shadow { offset: [0, 8], blur: 40, spread: 0, color: theme::scrim(70) });
-    egui::Area::new(egui::Id::unique((id, "sheet"))).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-        // an anchored area is only offered the size it had last frame, so a sheet could never grow past its first (sizing) frame: offer the height of the window
-        ui.set_max_height(screen.height() - 40.0);
-        frame.show(ui, |ui| {
-            ui.set_width(width.min(screen.width() - 60.0));
-            // every sheet can be closed by name, not only by the Esc key or a click outside (a control, so it is also reachable by keyboard)
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.button("Close  Esc").clicked() {
-                    close = true;
-                }
-            });
-            let mut scroll = egui::ScrollArea::vertical()
-                .id_salt((id, "scroll"))
-                .max_height(screen.height() - 120.0)
-                .auto_shrink([false, true]);
-            if first_open {
-                scroll = scroll.vertical_scroll_offset(0.0);
+    egui::Area::new(egui::Id::unique((id, "backdrop")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let r = ui.allocate_response(screen.size(), Sense::click());
+            ui.painter().rect_filled(screen, 0.0, theme::scrim(110));
+            if r.clicked() {
+                close = true;
             }
-            scroll_y = scroll.show(ui, f).state.clamped_offset().y;
         });
-    });
+    let frame = egui::Frame::new()
+        .fill(theme::card(ctx))
+        .stroke(Stroke::new(1.0, theme::line(ctx)))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(22))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 40,
+            spread: 0,
+            color: theme::scrim(70),
+        });
+    egui::Area::new(egui::Id::unique((id, "sheet")))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            // an anchored area is only offered the size it had last frame, so a sheet could never grow past its first (sizing) frame: offer the height of the window
+            ui.set_max_height(screen.height() - 40.0);
+            frame.show(ui, |ui| {
+                ui.set_width(width.min(screen.width() - 60.0));
+                // every sheet can be closed by name, not only by the Esc key or a click outside (a control, so it is also reachable by keyboard)
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if ui.button("Close  Esc").clicked() {
+                        close = true;
+                    }
+                });
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt((id, "scroll"))
+                    .max_height(screen.height() - 120.0)
+                    .auto_shrink([false, true]);
+                if first_open {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                scroll_y = scroll.show(ui, f).state.clamped_offset().y;
+            });
+        });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
@@ -688,9 +962,24 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let items = [
-            TabItem { label: "Geometry", badge: None, badge_tone: State::Idle, tooltip: "Edit geometry" },
-            TabItem { label: "Conditions", badge: Some("●4"), badge_tone: State::Done, tooltip: "4 active conditions" },
-            TabItem { label: "Results", badge: Some("!"), badge_tone: State::Failed, tooltip: "Results error" },
+            TabItem {
+                label: "Geometry",
+                badge: None,
+                badge_tone: State::Idle,
+                tooltip: "Edit geometry",
+            },
+            TabItem {
+                label: "Conditions",
+                badge: Some("●4"),
+                badge_tone: State::Done,
+                tooltip: "4 active conditions",
+            },
+            TabItem {
+                label: "Results",
+                badge: Some("!"),
+                badge_tone: State::Failed,
+                tooltip: "Results error",
+            },
         ];
         let mut clicked = None;
         let mut out = ctx.run_ui(Default::default(), |ui| {
@@ -767,15 +1056,29 @@ mod tests {
         for dark in [false, true] {
             theme::apply_mode(&ctx, dark);
             let mut out = ctx.run_ui(Default::default(), |ui| {
-                shaded_section(ui, theme::SectionTone::Geometry, "Geometry & Parameters", Some("2D"), |ui| {
-                    kv_row(ui, "Width", "500 nm");
-                    let _ = secondary_accent(ui, "Build mesh");
-                    let _ = sub_toggle(ui, true, "Sweep ↗");
-                    let _ = hud_toggle(ui, false, "Regions", 24.0);
-                });
-                shaded_section_collapsible(ui, "test_col", theme::SectionTone::Verification, "Checks", "Passed", true, |ui| {
-                    ui.label("All verified");
-                });
+                shaded_section(
+                    ui,
+                    theme::SectionTone::Geometry,
+                    "Geometry & Parameters",
+                    Some("2D"),
+                    |ui| {
+                        kv_row(ui, "Width", "500 nm");
+                        let _ = secondary_accent(ui, "Build mesh");
+                        let _ = sub_toggle(ui, true, "Sweep ↗");
+                        let _ = hud_toggle(ui, false, "Regions", 24.0);
+                    },
+                );
+                shaded_section_collapsible(
+                    ui,
+                    "test_col",
+                    theme::SectionTone::Verification,
+                    "Checks",
+                    "Passed",
+                    true,
+                    |ui| {
+                        ui.label("All verified");
+                    },
+                );
             });
             out.textures_delta.clear();
         }

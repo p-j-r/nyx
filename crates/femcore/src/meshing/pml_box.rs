@@ -115,7 +115,11 @@ impl<const D: usize> PmlSpec<D> {
         if n == 0 {
             return off;
         }
-        let q = if n > 1 { self.grading.powf(1.0 / (n as f64 - 1.0)) } else { 1.0 };
+        let q = if n > 1 {
+            self.grading.powf(1.0 / (n as f64 - 1.0))
+        } else {
+            1.0
+        };
         let total: f64 = (0..n).map(|k| q.powi(k as i32)).sum();
         let w0 = t / total;
         for k in 0..n {
@@ -241,7 +245,10 @@ fn orient<const D: usize>(t: CellType, v: &mut [u32], pts: &[[f64; D]]) {
 /// Errors if the physical boundary is not made of facets lying on the faces of its bounding box,
 /// or if an edge or corner of the box needed for an active layer is not a vertex chain of the
 /// physical mesh.
-pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Result<PmlMesh<D>, String> {
+pub fn build_pml<const D: usize>(
+    phys: &SimplexMesh<D>,
+    spec: &PmlSpec<D>,
+) -> Result<PmlMesh<D>, String> {
     if !(D == 2 || D == 3) {
         return Err("only D = 2 and D = 3 are supported".into());
     }
@@ -252,7 +259,10 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
         return Err("label_stride must be positive".into());
     }
     let bbox = spec.interface_box.unwrap_or_else(|| phys.bbox());
-    let size = (0..D).map(|a| bbox[a][1] - bbox[a][0]).fold(0.0, f64::max).max(1e-30);
+    let size = (0..D)
+        .map(|a| bbox[a][1] - bbox[a][0])
+        .fold(0.0, f64::max)
+        .max(1e-30);
     let tol = spec.tol * size;
     let on_plane = |p: &[f64; D], a: usize, s: usize| (p[a] - bbox[a][s]).abs() <= tol;
     let all_sides_active = (0..D).all(|a| spec.active(a, 0) && spec.active(a, 1));
@@ -308,8 +318,16 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
         }
     }
 
-    let offsets: Vec<[Vec<f64>; 2]> = (0..D).map(|a| [spec.layer_offsets(a, 0), spec.layer_offsets(a, 1)]).collect();
-    let mut b = Builder { phys, out: CellMesh::new(), lookup: BTreeMap::new(), offsets, bbox };
+    let offsets: Vec<[Vec<f64>; 2]> = (0..D)
+        .map(|a| [spec.layer_offsets(a, 0), spec.layer_offsets(a, 1)])
+        .collect();
+    let mut b = Builder {
+        phys,
+        out: CellMesh::new(),
+        lookup: BTreeMap::new(),
+        offsets,
+        bbox,
+    };
     b.out = CellMesh::from_simplex(phys);
     b.out.facet_offsets = vec![0];
     b.out.facet_conn.clear();
@@ -327,14 +345,22 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
         let q_scale = 1e9 / size;
         let sym_key = |v: u32| -> ([i64; D], u32) {
             let p = phys.points[v as usize];
-            (std::array::from_fn(|a| ((p[a] - bbox[a][0]) * q_scale).round() as i64), v)
+            (
+                std::array::from_fn(|a| ((p[a] - bbox[a][0]) * q_scale).round() as i64),
+                v,
+            )
         };
         let n_codes = 3usize.pow(D as u32);
         let mut ordered_codes: Vec<[i8; D]> = (0..n_codes)
             .map(PmlSpec::<D>::region_code)
             .filter(|c| c.iter().any(|&x| x != 0))
             .collect();
-        ordered_codes.sort_by_key(|c| (c.iter().filter(|&&x| x != 0).count(), PmlSpec::<D>::region_index(c)));
+        ordered_codes.sort_by_key(|c| {
+            (
+                c.iter().filter(|&&x| x != 0).count(),
+                PmlSpec::<D>::region_index(c),
+            )
+        });
         for code in ordered_codes {
             let axes: Vec<usize> = (0..D).filter(|&a| code[a] != 0).collect();
             let side = |a: usize| if code[a] < 0 { 0 } else { 1 };
@@ -352,7 +378,10 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
                 vs_set.into_iter().collect()
             } else {
                 (0..phys.n_points() as u32)
-                    .filter(|&v| axes.iter().all(|&a| on_plane(&phys.points[v as usize], a, side(a))))
+                    .filter(|&v| {
+                        axes.iter()
+                            .all(|&a| on_plane(&phys.points[v as usize], a, side(a)))
+                    })
                     .collect()
             };
             base_vs.sort_by_key(|&v| sym_key(v));
@@ -369,11 +398,19 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
                     layer_tuples.push(idx);
                 }
             }
-            layer_tuples.sort_by(|a, b| a.iter().sum::<usize>().cmp(&b.iter().sum::<usize>()).then_with(|| a.cmp(b)));
+            layer_tuples.sort_by(|a, b| {
+                a.iter()
+                    .sum::<usize>()
+                    .cmp(&b.iter().sum::<usize>())
+                    .then_with(|| a.cmp(b))
+            });
             for idx in layer_tuples {
                 for &bv in &base_vs {
-                    let steps: Vec<(usize, usize, usize)> =
-                        axes.iter().enumerate().map(|(i, &a)| (a, side(a), idx[i])).collect();
+                    let steps: Vec<(usize, usize, usize)> = axes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &a)| (a, side(a), idx[i]))
+                        .collect();
                     let _ = b.shifted(bv, &steps);
                 }
             }
@@ -382,11 +419,13 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
 
     let mut regions: BTreeMap<usize, PmlRegion<D>> = BTreeMap::new();
     let mut note = |code: [i8; D], bbox_pts: &[[f64; D]], material: i32, label: i32| {
-        let r = regions.entry(PmlSpec::<D>::region_index(&code)).or_insert_with(|| PmlRegion {
-            code,
-            bbox: [[f64::INFINITY, f64::NEG_INFINITY]; D],
-            labels: Vec::new(),
-        });
+        let r = regions
+            .entry(PmlSpec::<D>::region_index(&code))
+            .or_insert_with(|| PmlRegion {
+                code,
+                bbox: [[f64::INFINITY, f64::NEG_INFINITY]; D],
+                labels: Vec::new(),
+            });
         let bb = bbox_of(bbox_pts);
         for a in 0..D {
             r.bbox[a][0] = r.bbox[a][0].min(bb[a][0]);
@@ -435,7 +474,8 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
                         CellType::Prism
                     };
                     b.push(t, &nodes, label);
-                    let pts: Vec<[f64; D]> = nodes.iter().map(|&v| b.out.points[v as usize]).collect();
+                    let pts: Vec<[f64; D]> =
+                        nodes.iter().map(|&v| b.out.points[v as usize]).collect();
                     note(code, &pts, *mat, label);
                 }
             }
@@ -446,7 +486,10 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
         // chain of physical vertices along the free axis
         let free: Vec<usize> = (0..D).filter(|&a| code[a] == 0).collect();
         let mut chain: Vec<u32> = (0..phys.n_points() as u32)
-            .filter(|&v| axes.iter().all(|&a| on_plane(&phys.points[v as usize], a, side(a))))
+            .filter(|&v| {
+                axes.iter()
+                    .all(|&a| on_plane(&phys.points[v as usize], a, side(a)))
+            })
             .collect();
         if free.is_empty() {
             if chain.len() != 1 {
@@ -458,7 +501,10 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
         } else {
             let t = free[0];
             chain.sort_by(|&p, &q| {
-                phys.points[p as usize][t].partial_cmp(&phys.points[q as usize][t]).unwrap().then(p.cmp(&q))
+                phys.points[p as usize][t]
+                    .partial_cmp(&phys.points[q as usize][t])
+                    .unwrap()
+                    .then(p.cmp(&q))
             });
             if chain.len() < 2 {
                 return Err(format!("box edge {code:?} has fewer than two vertices"));
@@ -469,15 +515,20 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
         let material_of = |vs: &[u32]| -> i32 {
             bfacets
                 .iter()
-                .find(|(fv, fa, fs, _)| *fa == first && *fs == side(first) && vs.iter().all(|v| fv.contains(v)))
+                .find(|(fv, fa, fs, _)| {
+                    *fa == first && *fs == side(first) && vs.iter().all(|v| fv.contains(v))
+                })
                 .map(|x| x.3)
                 .unwrap_or(0)
         };
         // layer index ranges over the stretched axes
         let dims: Vec<usize> = axes.iter().map(|&a| spec.layers[a][side(a)]).collect();
         let n_blocks: usize = dims.iter().product();
-        let bases: Vec<Vec<u32>> =
-            if free.is_empty() { vec![vec![chain[0]]] } else { chain.windows(2).map(|w| vec![w[0], w[1]]).collect() };
+        let bases: Vec<Vec<u32>> = if free.is_empty() {
+            vec![vec![chain[0]]]
+        } else {
+            chain.windows(2).map(|w| vec![w[0], w[1]]).collect()
+        };
         for base in bases {
             let mat = material_of(&base);
             if !(0..spec.label_stride).contains(&mat) {
@@ -510,13 +561,24 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
                     ]
                 };
                 for bits in order {
-                    let (bv, off) = if free.is_empty() { (base[0], 0) } else { (base[bits[0]], 1) };
-                    let steps: Vec<(usize, usize, usize)> =
-                        axes.iter().enumerate().map(|(i, &a)| (a, side(a), idx[i] + bits[off + i])).collect();
+                    let (bv, off) = if free.is_empty() {
+                        (base[0], 0)
+                    } else {
+                        (base[bits[0]], 1)
+                    };
+                    let steps: Vec<(usize, usize, usize)> = axes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &a)| (a, side(a), idx[i] + bits[off + i]))
+                        .collect();
                     nodes.push(b.shifted(bv, &steps));
                 }
                 let pts: Vec<[f64; D]> = nodes.iter().map(|&v| b.out.points[v as usize]).collect();
-                let t = if D == 2 { CellType::Quad } else { CellType::Hex };
+                let t = if D == 2 {
+                    CellType::Quad
+                } else {
+                    CellType::Hex
+                };
                 b.push(t, &nodes, label);
                 note(code, &pts, mat, label);
             }
@@ -576,7 +638,10 @@ pub fn build_pml_with_sheets(
     }
 
     let bbox = built.interface;
-    let size = (0..3).map(|a| bbox[a][1] - bbox[a][0]).fold(0.0, f64::max).max(1e-30);
+    let size = (0..3)
+        .map(|a| bbox[a][1] - bbox[a][0])
+        .fold(0.0, f64::max)
+        .max(1e-30);
     let tol = spec.tol * size;
     let on_plane = |p: &[f64; 3], a: usize, s: usize| (p[a] - bbox[a][s]).abs() <= tol;
     let offsets: [[Vec<f64>; 2]; 3] = [
@@ -675,10 +740,18 @@ pub fn build_pml_with_sheets(
                         };
                         let mut q = [u0, v0, v1, u1];
                         let cq = canonical_quad_face(q);
-                        if pml_quad_counts.get(&cq).copied() == Some(2) && seen_quads.insert((cq, sheet_lab)) {
+                        if pml_quad_counts.get(&cq).copied() == Some(2)
+                            && seen_quads.insert((cq, sheet_lab))
+                        {
                             let n_q = cross3(
-                                sub3(built.mesh.points[q[1] as usize], built.mesh.points[q[0] as usize]),
-                                sub3(built.mesh.points[q[3] as usize], built.mesh.points[q[0] as usize]),
+                                sub3(
+                                    built.mesh.points[q[1] as usize],
+                                    built.mesh.points[q[0] as usize],
+                                ),
+                                sub3(
+                                    built.mesh.points[q[3] as usize],
+                                    built.mesh.points[q[0] as usize],
+                                ),
                             );
                             if dot3(n_q, n_sheet) < 0.0 {
                                 q = [v0, u0, u1, v1];
@@ -715,10 +788,18 @@ pub fn build_pml_with_sheets(
                         };
                         let mut q = [q0, q1, q2, q3];
                         let cq = canonical_quad_face(q);
-                        if pml_quad_counts.get(&cq).copied() == Some(2) && seen_quads.insert((cq, sheet_lab)) {
+                        if pml_quad_counts.get(&cq).copied() == Some(2)
+                            && seen_quads.insert((cq, sheet_lab))
+                        {
                             let n_q = cross3(
-                                sub3(built.mesh.points[q[1] as usize], built.mesh.points[q[0] as usize]),
-                                sub3(built.mesh.points[q[3] as usize], built.mesh.points[q[0] as usize]),
+                                sub3(
+                                    built.mesh.points[q[1] as usize],
+                                    built.mesh.points[q[0] as usize],
+                                ),
+                                sub3(
+                                    built.mesh.points[q[3] as usize],
+                                    built.mesh.points[q[0] as usize],
+                                ),
                             );
                             if dot3(n_q, n_sheet) < 0.0 {
                                 q = [q1, q0, q3, q2];
@@ -748,11 +829,15 @@ pub fn propagate_cartesian_edge_nodes(
         return;
     }
     let bbox = spec.interface_box.unwrap_or_else(|| phys.bbox());
-    let size = (0..3).map(|a| bbox[a][1] - bbox[a][0]).fold(0.0_f64, f64::max).max(1e-30);
+    let size = (0..3)
+        .map(|a| bbox[a][1] - bbox[a][0])
+        .fold(0.0_f64, f64::max)
+        .max(1e-30);
     let tol = (spec.tol * size).max(1e-12);
     let on_plane = |p: &[f64; 3], a: usize, s: usize| (p[a] - bbox[a][s]).abs() <= tol;
-    let offsets: Vec<[Vec<f64>; 2]> =
-        (0..3).map(|a| [spec.layer_offsets(a, 0), spec.layer_offsets(a, 1)]).collect();
+    let offsets: Vec<[Vec<f64>; 2]> = (0..3)
+        .map(|a| [spec.layer_offsets(a, 0), spec.layer_offsets(a, 1)])
+        .collect();
     let mut pt_lookup: BTreeMap<[u64; 3], u32> = BTreeMap::new();
     for (vi, p) in built.mesh.points.iter().enumerate() {
         pt_lookup.insert(key_bits(p), vi as u32);
@@ -777,8 +862,10 @@ pub fn propagate_cartesian_edge_nodes(
         pt_lookup.get(&key_bits(&p)).copied().map(|id| (id, delta))
     };
 
-    let mut edge_map: std::collections::BTreeMap<[u32; 2], [f64; 3]> = std::collections::BTreeMap::new();
-    let mut quad_face_map: std::collections::BTreeMap<[u32; 4], [f64; 3]> = std::collections::BTreeMap::new();
+    let mut edge_map: std::collections::BTreeMap<[u32; 2], [f64; 3]> =
+        std::collections::BTreeMap::new();
+    let mut quad_face_map: std::collections::BTreeMap<[u32; 4], [f64; 3]> =
+        std::collections::BTreeMap::new();
 
     for &([u0, v0], q0) in phys_edge_nodes {
         let (u, v) = (u0.min(v0), u0.max(v0));
@@ -794,9 +881,17 @@ pub fn propagate_cartesian_edge_nodes(
                     if let (Some((uk, du)), Some((vk, _))) =
                         (shifted_vid(u, &[(a, s, k)]), shifted_vid(v, &[(a, s, k)]))
                     {
-                        edge_map.insert([uk.min(vk), uk.max(vk)], [q0[0] + du[0], q0[1] + du[1], q0[2] + du[2]]);
+                        edge_map.insert(
+                            [uk.min(vk), uk.max(vk)],
+                            [q0[0] + du[0], q0[1] + du[1], q0[2] + du[2]],
+                        );
                     }
-                    if let (Some((u_prev, du_prev)), Some((v_prev, _)), Some((uk, du_k)), Some((vk, _))) = (
+                    if let (
+                        Some((u_prev, du_prev)),
+                        Some((v_prev, _)),
+                        Some((uk, du_k)),
+                        Some((vk, _)),
+                    ) = (
                         shifted_vid(u, &[(a, s, k - 1)]),
                         shifted_vid(v, &[(a, s, k - 1)]),
                         shifted_vid(u, &[(a, s, k)]),
@@ -821,8 +916,10 @@ pub fn propagate_cartesian_edge_nodes(
         built.mesh.set_quad_face_nodes(quad_face_map);
     }
     if !phys_qp_edges.is_empty() {
-        let mut qp: Vec<[u32; 2]> =
-            phys_qp_edges.iter().map(|&[a, b]| [a.min(b), a.max(b)]).collect();
+        let mut qp: Vec<[u32; 2]> = phys_qp_edges
+            .iter()
+            .map(|&[a, b]| [a.min(b), a.max(b)])
+            .collect();
         qp.sort_unstable();
         qp.dedup();
         built.mesh.qp_edges = qp;
@@ -832,7 +929,12 @@ pub fn propagate_cartesian_edge_nodes(
 // ---- the nyx Pml description of a PML mesh (was mesh::interop) ----
 /// The `Pml` of every domain label of a PML mesh, keyed by label, to merge into `ProblemSpec::optical_pml`.
 /// `strength`, `order` and `re` are the stretch parameters of `Pml`.
-pub fn pml_domains<const D: usize>(pml: &PmlMesh<D>, strength: f64, order: f64, re: f64) -> std::collections::BTreeMap<i32, crate::props::Pml> {
+pub fn pml_domains<const D: usize>(
+    pml: &PmlMesh<D>,
+    strength: f64,
+    order: f64,
+    re: f64,
+) -> std::collections::BTreeMap<i32, crate::props::Pml> {
     let dir = |c: i8| match c {
         0 => crate::props::PmlDir::Off,
         c if c > 0 => crate::props::PmlDir::Plus,
@@ -840,11 +942,32 @@ pub fn pml_domains<const D: usize>(pml: &PmlMesh<D>, strength: f64, order: f64, 
     };
     let mut out = std::collections::BTreeMap::new();
     for r in &pml.regions {
-        let axis = |a: usize| if a < D { dir(r.code[a]) } else { crate::props::PmlDir::Off };
+        let axis = |a: usize| {
+            if a < D {
+                dir(r.code[a])
+            } else {
+                crate::props::PmlDir::Off
+            }
+        };
         for &(_, label) in &r.labels {
             // a 2D mesh is the x-z cross-section: its second axis is z
-            let (y, z) = if D == 2 { (crate::props::PmlDir::Off, axis(1)) } else { (axis(1), axis(2)) };
-            out.insert(label, crate::props::Pml { x: axis(0), y, z, strength, order, re, ..Default::default() });
+            let (y, z) = if D == 2 {
+                (crate::props::PmlDir::Off, axis(1))
+            } else {
+                (axis(1), axis(2))
+            };
+            out.insert(
+                label,
+                crate::props::Pml {
+                    x: axis(0),
+                    y,
+                    z,
+                    strength,
+                    order,
+                    re,
+                    ..Default::default()
+                },
+            );
         }
     }
     out
@@ -908,7 +1031,10 @@ mod tests {
         // faces: (8 + 8 + 5 + 5) edges x 3 layers, corners 4 x 9
         assert_eq!(c[&CellType::Quad], (8 + 8 + 5 + 5) * 3 + 4 * 9);
         assert!((p.mesh.total_measure() - 3.0 * 2.0).abs() < 1e-12);
-        assert_eq!(p.mesh.n_points(), phys.n_points() + count_new_vertices_2d(8, 5, 3));
+        assert_eq!(
+            p.mesh.n_points(),
+            phys.n_points() + count_new_vertices_2d(8, 5, 3)
+        );
         // outer boundary: every boundary face of the whole mesh is on the 4 outer sides
         let bk = p.mesh.boundary_keys();
         assert_eq!(bk.len(), 2 * (8 + 6) + 2 * (5 + 6));
@@ -950,7 +1076,11 @@ mod tests {
                     assert!((w - 1.0).abs() < 1e-12, "{:?} {:?}", r.code, r.bbox);
                 } else {
                     assert!((w - 0.25).abs() < 1e-12);
-                    let edge = if r.code[a] < 0 { r.bbox[a][1] } else { r.bbox[a][0] };
+                    let edge = if r.code[a] < 0 {
+                        r.bbox[a][1]
+                    } else {
+                        r.bbox[a][0]
+                    };
                     assert!((edge - if r.code[a] < 0 { 0.0 } else { 1.0 }).abs() < 1e-12);
                 }
             }
@@ -999,7 +1129,12 @@ mod tests {
         // two materials: left half label 1, right half label 2; a structure crossing the top PML
         let mut phys = box_tri([[0.0, 2.0], [0.0, 1.0]], 8, 4);
         for c in 0..phys.n_cells() {
-            let cx: f64 = phys.cell(c).iter().map(|&v| phys.points[v as usize][0]).sum::<f64>() / 3.0;
+            let cx: f64 = phys
+                .cell(c)
+                .iter()
+                .map(|&v| phys.points[v as usize][0])
+                .sum::<f64>()
+                / 3.0;
             phys.cell_label[c] = if cx < 1.0 { 1 } else { 2 };
         }
         let spec = PmlSpec::<2>::uniform(0.5, 2);
@@ -1010,14 +1145,34 @@ mod tests {
         assert_eq!(top.labels[0].0, 1);
         assert_eq!(top.labels[1].0, 2);
         // left strip only sees material 1, right strip only 2
-        assert_eq!(p.regions.iter().find(|r| r.code == [-1, 0]).unwrap().labels.len(), 1);
-        assert_eq!(p.regions.iter().find(|r| r.code == [-1, 0]).unwrap().labels[0].0, 1);
-        assert_eq!(p.regions.iter().find(|r| r.code == [1, 0]).unwrap().labels[0].0, 2);
+        assert_eq!(
+            p.regions
+                .iter()
+                .find(|r| r.code == [-1, 0])
+                .unwrap()
+                .labels
+                .len(),
+            1
+        );
+        assert_eq!(
+            p.regions.iter().find(|r| r.code == [-1, 0]).unwrap().labels[0].0,
+            1
+        );
+        assert_eq!(
+            p.regions.iter().find(|r| r.code == [1, 0]).unwrap().labels[0].0,
+            2
+        );
         // each cell above x < 1 carries the PML copy of material 1
         for c in p.n_physical_cells..p.mesh.n_cells() {
             let (code, mat) = spec.decode(p.mesh.label[c]).unwrap();
             if code == [0, 1] {
-                let cx: f64 = p.mesh.cell(c).iter().map(|&v| p.mesh.points[v as usize][0]).sum::<f64>() / 4.0;
+                let cx: f64 = p
+                    .mesh
+                    .cell(c)
+                    .iter()
+                    .map(|&v| p.mesh.points[v as usize][0])
+                    .sum::<f64>()
+                    / 4.0;
                 assert_eq!(mat, if cx < 1.0 { 1 } else { 2 });
             }
         }
@@ -1044,12 +1199,25 @@ mod tests {
         let mut m = box_tri([[0.0, 2.0], [0.0, 2.0]], 4, 4);
         let keep: Vec<usize> = (0..m.n_cells())
             .filter(|&c| {
-                let cx: f64 = m.cell(c).iter().map(|&v| m.points[v as usize][0]).sum::<f64>() / 3.0;
-                let cy: f64 = m.cell(c).iter().map(|&v| m.points[v as usize][1]).sum::<f64>() / 3.0;
+                let cx: f64 = m
+                    .cell(c)
+                    .iter()
+                    .map(|&v| m.points[v as usize][0])
+                    .sum::<f64>()
+                    / 3.0;
+                let cy: f64 = m
+                    .cell(c)
+                    .iter()
+                    .map(|&v| m.points[v as usize][1])
+                    .sum::<f64>()
+                    / 3.0;
                 !(cx > 1.0 && cy > 1.0)
             })
             .collect();
-        let mut l = SimplexMesh::<2> { points: m.points.clone(), ..Default::default() };
+        let mut l = SimplexMesh::<2> {
+            points: m.points.clone(),
+            ..Default::default()
+        };
         for c in keep {
             l.push_cell(m.cell(c), 1);
         }
@@ -1102,7 +1270,10 @@ mod tests {
         let s = p.mesh.split_to_simplices().unwrap();
         s.check().unwrap();
         assert!((s.total_measure() - 1.8f64.powi(3)).abs() < 1e-11);
-        assert_eq!(s.n_cells(), phys.n_cells() + 3 * c[&CellType::Prism] + 6 * c[&CellType::Hex]);
+        assert_eq!(
+            s.n_cells(),
+            phys.n_cells() + 3 * c[&CellType::Prism] + 6 * c[&CellType::Hex]
+        );
     }
 
     #[test]
@@ -1122,4 +1293,3 @@ mod tests {
         assert!((p.mesh.total_measure() - 3.0 * 1.0 * 1.25).abs() < 1e-11);
     }
 }
-

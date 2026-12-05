@@ -24,7 +24,9 @@ use crate::mesh::SimplexMesh;
 use crate::meshing::adapt3d::adapt_to_metrics3;
 use crate::meshing::geomdrive::MeshedGeom;
 use crate::meshing::physics_size::PhysicsSizing;
-pub use crate::meshing::sheet3d::{build_sized_overlay_mesh_2d, extrude_overlay_2d, extrude_overlay_2d_with_plan};
+pub use crate::meshing::sheet3d::{
+    build_sized_overlay_mesh_2d, extrude_overlay_2d, extrude_overlay_2d_with_plan,
+};
 use crate::meshing::{Adaptive, MeshPlan, Sizing};
 use geom::complex::{Complex, EdgeGeom};
 use geom::curve::Curve;
@@ -74,7 +76,8 @@ impl<'a> OverlayOracle2<'a> {
 
         let seg_matches_edge = |segs: &[(V2, V2)], ei: u32| -> bool {
             segs.iter().any(|&(pa, pb)| {
-                dist2(ov.project_edge(ei, pa), pa) <= end_tol && dist2(ov.project_edge(ei, pb), pb) <= end_tol
+                dist2(ov.project_edge(ei, pa), pa) <= end_tol
+                    && dist2(ov.project_edge(ei, pb), pb) <= end_tol
             })
         };
 
@@ -91,7 +94,11 @@ impl<'a> OverlayOracle2<'a> {
                                     || (ed.left == Some(rb) && ed.right == Some(ra))
                             })
                             .collect();
-                        let matched: Vec<u32> = v.iter().copied().filter(|&ei| seg_matches_edge(segs, ei)).collect();
+                        let matched: Vec<u32> = v
+                            .iter()
+                            .copied()
+                            .filter(|&ei| seg_matches_edge(segs, ei))
+                            .collect();
                         if !matched.is_empty() {
                             v = matched;
                         }
@@ -109,7 +116,9 @@ impl<'a> OverlayOracle2<'a> {
                             let owners = &chain_owners[ci];
                             for (ei, ed) in ov.edges.iter().enumerate() {
                                 let touches_owner = owners.is_empty()
-                                    || owners.iter().any(|&r| ed.left == Some(r) || ed.right == Some(r));
+                                    || owners
+                                        .iter()
+                                        .any(|&r| ed.left == Some(r) || ed.right == Some(r));
                                 if touches_owner && seg_matches_edge(segs, ei as u32) {
                                     out.push(ei as u32);
                                 }
@@ -122,7 +131,11 @@ impl<'a> OverlayOracle2<'a> {
             })
             .collect();
 
-        OverlayOracle2 { ov, cands, base: PolylineGeometry::from_work(w) }
+        OverlayOracle2 {
+            ov,
+            cands,
+            base: PolylineGeometry::from_work(w),
+        }
     }
 
     /// Mesh vertex indices of `m2` that coincide with `ov.vertices` in `(x, y)` (pinned as `Corner`).
@@ -137,7 +150,12 @@ impl<'a> OverlayOracle2<'a> {
         for gv in &ov.vertices {
             let q = [gv.p[0], gv.p[1]];
             let best = (0..m2.n_points())
-                .map(|i| (i, (m2.points[2 * i] - q[0]).hypot(m2.points[2 * i + 1] - q[1])))
+                .map(|i| {
+                    (
+                        i,
+                        (m2.points[2 * i] - q[0]).hypot(m2.points[2 * i + 1] - q[1]),
+                    )
+                })
                 .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             if let Some((i, d)) = best {
                 if d <= tol {
@@ -210,7 +228,11 @@ pub fn extract_overlay_sheet_features(cx: &Complex) -> Option<OverlaySheetFeatur
     for &oe in &rim_ov_edges {
         let ed = &ov.edges[oe as usize];
         let curve = &ov.curves[ed.curve as usize];
-        let nsub = if matches!(curve, Curve::Line { .. }) { 1 } else { 16 };
+        let nsub = if matches!(curve, Curve::Line { .. }) {
+            1
+        } else {
+            16
+        };
         for k in 0..nsub {
             let ta = ed.t0 + (ed.t1 - ed.t0) * (k as f64 / nsub as f64);
             let tb = ed.t0 + (ed.t1 - ed.t0) * ((k + 1) as f64 / nsub as f64);
@@ -253,7 +275,11 @@ pub fn extract_overlay_sheet_features(cx: &Complex) -> Option<OverlaySheetFeatur
         }
     }
 
-    Some(OverlaySheetFeatures { rim_segments, corners, plane_axes })
+    Some(OverlaySheetFeatures {
+        rim_segments,
+        corners,
+        plane_axes,
+    })
 }
 
 /// Adapts a 2D overlay triangulation `m2` over `ov` (`st.overlay`) to vertex metrics `metrics`,
@@ -269,7 +295,11 @@ pub fn adapt_overlay_2d(
         return Err("adapt_overlay_2d requires a 2D overlay mesh".into());
     }
     if metrics.len() != m2.n_points() {
-        return Err(format!("{} metrics for {} overlay vertices", metrics.len(), m2.n_points()));
+        return Err(format!(
+            "{} metrics for {} overlay vertices",
+            metrics.len(),
+            m2.n_points()
+        ));
     }
     let old = simplex_to_adapt::<2>(m2)?;
     let field = BackgroundMetric2::new_graded(&old, metrics, a.grade);
@@ -297,7 +327,10 @@ fn adapt_overlay_2d_with_adapt_mesh(
     field: &dyn MetricField<2>,
     a: &Adaptive,
 ) -> Result<(SimplexMesh, AdaptReport), String> {
-    let mut opts = AdaptOptions { max_cells: a.max_cells, ..AdaptOptions::default() };
+    let mut opts = AdaptOptions {
+        max_cells: a.max_cells,
+        ..AdaptOptions::default()
+    };
     opts.topo.corner_angle_deg = 75.0;
     opts.topo.fixed_vertices = OverlayOracle2::pinned_vertices(ov, m2);
     let result = adapt2_with(old, field, &opts, |w| OverlayOracle2::from_work(ov, w))?;
@@ -341,7 +374,11 @@ pub fn sheet_rim_vertices_3d(mesh: &SimplexMesh, sheet_labels: &[i32]) -> Vec<bo
 /// Adapts a 3D [`MeshedGeom`] containing interior 2D `Op::Sheet` boundaries (`l0 == l1` or `l0 != l1`)
 /// to per-vertex metrics `metrics`, preserving `Sig::Sheet` patches, projecting `z = const` rim creases
 /// onto exact `Complex::edges3`, and emitting each sheet facet once without duplicating interface facets.
-pub fn adapt_sheet_full_3d(g: MeshedGeom, metrics: &[Sym<3>], a: &Adaptive) -> Result<(MeshedGeom, AdaptReport), String> {
+pub fn adapt_sheet_full_3d(
+    g: MeshedGeom,
+    metrics: &[Sym<3>],
+    a: &Adaptive,
+) -> Result<(MeshedGeom, AdaptReport), String> {
     adapt_to_metrics3(g, metrics, a)
 }
 

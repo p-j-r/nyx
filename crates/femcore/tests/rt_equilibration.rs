@@ -14,9 +14,9 @@
 #![allow(clippy::needless_range_loop)]
 
 use femcore::fem::{
-    assemble_boundary_mass, assemble_laplace, assemble_laplace_tensor, assemble_parallel, boundary_dofs,
-    dirichlet_constraints, facet_rule, free_dofs, geometry, quad_rule, quad_rule_collapsed, shape, shape_gradients,
-    CurvedTet, RefElement,
+    assemble_boundary_mass, assemble_laplace, assemble_laplace_tensor, assemble_parallel,
+    boundary_dofs, dirichlet_constraints, facet_rule, free_dofs, geometry, quad_rule,
+    quad_rule_collapsed, shape, shape_gradients, CurvedTet, RefElement,
 };
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::driver::{dense_eigh, DirectSolver};
@@ -24,8 +24,8 @@ use femcore::material::M3;
 use femcore::mesh::SimplexMesh;
 use femcore::meshing::{mesh_model, MeshPlan};
 use femcore::rt::{
-    equilibrate_electro_flux_bounds, equilibrate_flux_patches, eval_rt_piola, rt_nloc, CellPermittivity,
-    EquilibratedFluxResult, RobinBoundary,
+    equilibrate_electro_flux_bounds, equilibrate_flux_patches, eval_rt_piola, rt_nloc,
+    CellPermittivity, EquilibratedFluxResult, RobinBoundary,
 };
 use geom::expr::Expr;
 use geom::model::Model;
@@ -51,7 +51,12 @@ fn assemble_laplace_curved_3d_test(mesh: &SimplexMesh, order: usize, coeff: &[f6
             if mesh.cell_is_curved(c) {
                 let ct = CurvedTet::new(mesh.cell_geometry_nodes(c));
                 for q in 0..cquad.w.len() {
-                    let lam = [cquad.lam[q][0], cquad.lam[q][1], cquad.lam[q][2], cquad.lam[q][3]];
+                    let lam = [
+                        cquad.lam[q][0],
+                        cquad.lam[q][1],
+                        cquad.lam[q][2],
+                        cquad.lam[q][3],
+                    ];
                     let (gq, det) = ct.jacobian(&lam);
                     let dn = &cshapes[q];
                     for a in 0..nloc {
@@ -106,9 +111,13 @@ fn solve_primal_terminals(
 ) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let n = k.nrows();
     let n_term = term_labels.len();
-    let bg_dofs: BTreeSet<usize> = boundary_dofs(mesh, ground_labels, order).into_iter().collect();
-    let term_dofs: Vec<BTreeSet<usize>> =
-        term_labels.iter().map(|labs| boundary_dofs(mesh, labs, order).into_iter().collect()).collect();
+    let bg_dofs: BTreeSet<usize> = boundary_dofs(mesh, ground_labels, order)
+        .into_iter()
+        .collect();
+    let term_dofs: Vec<BTreeSet<usize>> = term_labels
+        .iter()
+        .map(|labs| boundary_dofs(mesh, labs, order).into_iter().collect())
+        .collect();
 
     let mut all_fixed = bg_dofs.clone();
     for td in &term_dofs {
@@ -121,7 +130,13 @@ fn solve_primal_terminals(
         .map(|j| {
             fixed
                 .iter()
-                .map(|&d| if term_dofs[j].contains(&d) && !bg_dofs.contains(&d) { 1.0 } else { 0.0 })
+                .map(|&d| {
+                    if term_dofs[j].contains(&d) && !bg_dofs.contains(&d) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                })
                 .collect()
         })
         .collect();
@@ -188,7 +203,12 @@ fn assert_loewner_le(a: &[Vec<f64>], b: &[Vec<f64>], tol: f64, label: &str) {
 #[test]
 fn rt0_and_rt1_piola_gauss_theorem_on_skewed_2d_and_3d_simplices() {
     // 2D skewed triangle (test both positive and negative det J vertex orderings)
-    let tri_pos: [[f64; 3]; 4] = [[0.1, -0.2, 0.0], [1.4, 0.3, 0.0], [-0.3, 1.1, 0.0], [0.0; 3]];
+    let tri_pos: [[f64; 3]; 4] = [
+        [0.1, -0.2, 0.0],
+        [1.4, 0.3, 0.0],
+        [-0.3, 1.1, 0.0],
+        [0.0; 3],
+    ];
     let tri_neg = [tri_pos[0], tri_pos[2], tri_pos[1], [0.0; 3]];
     for pts in [tri_pos, tri_neg] {
         let j = [
@@ -231,7 +251,10 @@ fn rt0_and_rt1_piola_gauss_theorem_on_skewed_2d_and_3d_simplices() {
                         let fn_val = pvec[r][0] * nx + pvec[r][1] * ny;
                         if r >= 6 {
                             // RT_1 bubble functions must vanish identically on every edge
-                            assert!(fn_val.abs() < 1.0e-15, "2D RT_1 bubble trace non-zero: {fn_val:e}");
+                            assert!(
+                                fn_val.abs() < 1.0e-15,
+                                "2D RT_1 bubble trace non-zero: {fn_val:e}"
+                            );
                         }
                         bnd_int[r] += len * frule.w[fi] * fn_val;
                     }
@@ -249,7 +272,12 @@ fn rt0_and_rt1_piola_gauss_theorem_on_skewed_2d_and_3d_simplices() {
     }
 
     // 3D skewed tetrahedron (test both positive and negative det J vertex orderings)
-    let tet_pos: [[f64; 3]; 4] = [[0.1, -0.2, 0.05], [1.3, 0.1, -0.1], [0.2, 1.1, 0.3], [-0.1, 0.2, 0.9]];
+    let tet_pos: [[f64; 3]; 4] = [
+        [0.1, -0.2, 0.05],
+        [1.3, 0.1, -0.1],
+        [0.2, 1.1, 0.3],
+        [-0.1, 0.2, 0.9],
+    ];
     let tet_neg = [tet_pos[0], tet_pos[2], tet_pos[1], tet_pos[3]];
     for pts in [tet_pos, tet_neg] {
         let mut j = [[0.0; 3]; 3];
@@ -288,7 +316,11 @@ fn rt0_and_rt1_piola_gauss_theorem_on_skewed_2d_and_3d_simplices() {
                 ];
                 let norm = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
                 let area = 0.5 * norm;
-                let s = if cr[0] * (popp[0] - p0[0]) + cr[1] * (popp[1] - p0[1]) + cr[2] * (popp[2] - p0[2]) < 0.0 {
+                let s = if cr[0] * (popp[0] - p0[0])
+                    + cr[1] * (popp[1] - p0[1])
+                    + cr[2] * (popp[2] - p0[2])
+                    < 0.0
+                {
                     1.0
                 } else {
                     -1.0
@@ -301,9 +333,13 @@ fn rt0_and_rt1_piola_gauss_theorem_on_skewed_2d_and_3d_simplices() {
                     lam[slots[2]] = mu[2];
                     eval_rt_piola(3, order, &j, det, &lam, &mut pvec, &mut pdiv);
                     for r in 0..nrt {
-                        let fn_val = pvec[r][0] * n_out[0] + pvec[r][1] * n_out[1] + pvec[r][2] * n_out[2];
+                        let fn_val =
+                            pvec[r][0] * n_out[0] + pvec[r][1] * n_out[1] + pvec[r][2] * n_out[2];
                         if r >= 12 {
-                            assert!(fn_val.abs() < 1.0e-15, "3D RT_1 bubble trace non-zero: {fn_val:e}");
+                            assert!(
+                                fn_val.abs() < 1.0e-15,
+                                "3D RT_1 bubble trace non-zero: {fn_val:e}"
+                            );
                         }
                         bnd_int[r] += area * frule.w[fi] * fn_val;
                     }
@@ -350,7 +386,9 @@ fn parallel_plate_2d_and_3d_layered_dielectric_and_tensor_are_exact() {
         .unwrap();
 
         let sheet_mask = vec![false; mesh_2d.n_facets()];
-        let jump = eq.interior_non_sheet_normal_jump_l2(&mesh_2d, &sheet_mask, 0).unwrap();
+        let jump = eq
+            .interior_non_sheet_normal_jump_l2(&mesh_2d, &sheet_mask, 0)
+            .unwrap();
         assert!(
             jump < 1.0e-12 * c_exact_2d / lz.sqrt(),
             "2D order={order} dielectric interface normal flux jump = {jump:e}"
@@ -413,7 +451,9 @@ fn parallel_plate_2d_and_3d_layered_dielectric_and_tensor_are_exact() {
         .unwrap();
 
         let sheet_mask = vec![false; mesh_3d.n_facets()];
-        let jump = eq.interior_non_sheet_normal_jump_l2(&mesh_3d, &sheet_mask, 0).unwrap();
+        let jump = eq
+            .interior_non_sheet_normal_jump_l2(&mesh_3d, &sheet_mask, 0)
+            .unwrap();
         assert!(
             jump < 1.0e-12 * c_exact_3d / (bx * by).sqrt(),
             "3D order={order} interface normal flux jump = {jump:e}"
@@ -459,7 +499,10 @@ fn build_delaunay_coax_2d_and_3d(
     let outer = m.circle("diel", (0.0, 0.0), r_out);
     let inner = m.circle("core", (0.0, 0.0), r_in);
     m.overlay_full(
-        &[("diel", outer, RegionKind::Material, None), ("core", inner, RegionKind::Hole, None)],
+        &[
+            ("diel", outer, RegionKind::Material, None),
+            ("core", inner, RegionKind::Hole, None),
+        ],
         &[],
     );
     let mut opts = GeomMeshOpts::new(h2d);
@@ -483,7 +526,12 @@ fn build_delaunay_coax_2d_and_3d(
         }
     }
 
-    let layers = vec![Layer { thickness: lz, n: 2, domain_offset: 0, fill: None }];
+    let layers = vec![Layer {
+        thickness: lz,
+        n: 2,
+        domain_offset: 0,
+        fill: None,
+    }];
     let mut m3 = extrude_y(&g2.mesh, &layers, 0.0).unwrap();
     let tol_a = 1e-3 * r_in;
     let tol_b = 1e-3 * r_out;
@@ -533,7 +581,12 @@ fn refine_2d_red(mesh: &SimplexMesh) -> SimplexMesh {
         let v = mesh.cell(c);
         let (v0, v1, v2) = (v[0], v[1], v[2]);
         let (m01, m12, m20) = (mid(v0, v1), mid(v1, v2), mid(v2, v0));
-        for tri in [[v0, m01, m20], [m01, v1, m12], [m20, m12, v2], [m01, m12, m20]] {
+        for tri in [
+            [v0, m01, m20],
+            [m01, v1, m12],
+            [m20, m12, v2],
+            [m01, m12, m20],
+        ] {
             cells.extend_from_slice(&tri);
             cell_labels.push(mesh.cell_labels[c]);
         }
@@ -569,16 +622,26 @@ fn coaxial_cylinder_2d_and_3d_strict_loewner_bracketing_and_midpoint_gain() {
     let mesh_2d_fine = refine_2d_red(&refine_2d_red(&refine_2d_red(&mesh_2d)));
     let eps_2d_fine = vec![eps_val; mesh_2d_fine.n_cells()];
     let k_2d_fine = assemble_laplace(&mesh_2d_fine, 2, &eps_2d_fine);
-    let (_, cup_2d_fine) =
-        solve_primal_terminals(&mesh_2d_fine, 2, &k_2d_fine, std::slice::from_ref(&inner_labs), &outer_labs);
+    let (_, cup_2d_fine) = solve_primal_terminals(
+        &mesh_2d_fine,
+        2,
+        &k_2d_fine,
+        std::slice::from_ref(&inner_labs),
+        &outer_labs,
+    );
     let c_exact_2d_poly = cup_2d_fine[0][0];
 
     // 1. 2D coaxial capacitor (`order = 1` RT_0 and `order = 2` RT_1): exact Loewner bracketing & `> 2.5x` C^mid gain!
     let eps_2d = vec![eps_val; mesh_2d.n_cells()];
     for order in [1usize, 2] {
         let k = assemble_laplace(&mesh_2d, order, &eps_2d);
-        let (v_all, c_up) =
-            solve_primal_terminals(&mesh_2d, order, &k, std::slice::from_ref(&inner_labs), &outer_labs);
+        let (v_all, c_up) = solve_primal_terminals(
+            &mesh_2d,
+            order,
+            &k,
+            std::slice::from_ref(&inner_labs),
+            &outer_labs,
+        );
         let eq = equilibrate_electro_flux_bounds(
             &mesh_2d,
             order,
@@ -589,7 +652,11 @@ fn coaxial_cylinder_2d_and_3d_strict_loewner_bracketing_and_midpoint_gain() {
             Some(&c_up),
         )
         .unwrap();
-        let (clow, cmid, cup) = (eq.c_lower_matrix[0][0], eq.c_mid_matrix[0][0], eq.c_upper_matrix[0][0]);
+        let (clow, cmid, cup) = (
+            eq.c_lower_matrix[0][0],
+            eq.c_mid_matrix[0][0],
+            eq.c_upper_matrix[0][0],
+        );
         eprintln!(
             "2D coax order={order}: clow={clow:.8e}, cmid={cmid:.8e}, cup={cup:.8e}, exact_poly={c_exact_2d_poly:.8e}"
         );
@@ -611,8 +678,13 @@ fn coaxial_cylinder_2d_and_3d_strict_loewner_bracketing_and_midpoint_gain() {
     let eps_3d = vec![eps_val; mesh_3d.n_cells()];
     for order in [1usize, 2] {
         let k = assemble_laplace_curved_3d_test(&mesh_3d, order, &eps_3d);
-        let (v_all, c_up) =
-            solve_primal_terminals(&mesh_3d, order, &k, std::slice::from_ref(&inner_labs), &outer_labs);
+        let (v_all, c_up) = solve_primal_terminals(
+            &mesh_3d,
+            order,
+            &k,
+            std::slice::from_ref(&inner_labs),
+            &outer_labs,
+        );
         let eq = equilibrate_electro_flux_bounds(
             &mesh_3d,
             order,
@@ -623,7 +695,11 @@ fn coaxial_cylinder_2d_and_3d_strict_loewner_bracketing_and_midpoint_gain() {
             Some(&c_up),
         )
         .unwrap();
-        let (clow, cmid, cup) = (eq.c_lower_matrix[0][0], eq.c_mid_matrix[0][0], eq.c_upper_matrix[0][0]);
+        let (clow, cmid, cup) = (
+            eq.c_lower_matrix[0][0],
+            eq.c_mid_matrix[0][0],
+            eq.c_upper_matrix[0][0],
+        );
         eprintln!(
             "3D curved coax order={order}: clow={clow:.8e}, cmid={cmid:.8e}, cup={cup:.8e}, exact={c_exact_3d:.8e}"
         );
@@ -641,23 +717,48 @@ fn coaxial_cylinder_2d_and_3d_strict_loewner_bracketing_and_midpoint_gain() {
     }
 }
 
-fn build_3d_two_sheet_capacitor(global_h: f64, edge_h: f64) -> (SimplexMesh, Vec<f64>, Vec<i32>, Vec<i32>, Vec<i32>) {
+fn build_3d_two_sheet_capacitor(
+    global_h: f64,
+    edge_h: f64,
+) -> (SimplexMesh, Vec<f64>, Vec<i32>, Vec<i32>, Vec<i32>) {
     let pt = |x: f64, y: f64| [Expr::Num(x), Expr::Num(y)];
     let mut m = Model::new_3d();
     let sub = m.box_("sub", (-160e-6, -160e-6, -100e-6), (160e-6, 160e-6, 0.0));
     let vac = m.box_("vac", (-160e-6, -160e-6, 0.0), (160e-6, 160e-6, 100e-6));
 
     // Symmetric two-pad coplanar transmon capacitor at z = 0 (`Si` eps_r = 11.45 below, `VacTop` eps_r = 1.0 above)
-    let p1_outer = vec![pt(-90e-6, -60e-6), pt(-15e-6, -60e-6), pt(-15e-6, 60e-6), pt(-90e-6, 60e-6)];
-    let p2_outer = vec![pt(15e-6, -60e-6), pt(90e-6, -60e-6), pt(90e-6, 60e-6), pt(15e-6, 60e-6)];
+    let p1_outer = vec![
+        pt(-90e-6, -60e-6),
+        pt(-15e-6, -60e-6),
+        pt(-15e-6, 60e-6),
+        pt(-90e-6, 60e-6),
+    ];
+    let p2_outer = vec![
+        pt(15e-6, -60e-6),
+        pt(90e-6, -60e-6),
+        pt(90e-6, 60e-6),
+        pt(15e-6, 60e-6),
+    ];
     let p1 = m.polygons("p1_poly", vec![p1_outer], vec![]);
     let p2 = m.polygons("p2_poly", vec![p2_outer], vec![]);
     m.sheet("pad1", p1, 0.0);
     m.sheet("pad2", p2, 0.0);
     m.overlay(&[("substrate", sub), ("vacuum", vac)]);
 
-    m.size("s_p1", Selector::parse("pad1:edge").unwrap(), Some(Expr::Num(edge_h)), None, None);
-    m.size("s_p2", Selector::parse("pad2:edge").unwrap(), Some(Expr::Num(edge_h)), None, None);
+    m.size(
+        "s_p1",
+        Selector::parse("pad1:edge").unwrap(),
+        Some(Expr::Num(edge_h)),
+        None,
+        None,
+    );
+    m.size(
+        "s_p2",
+        Selector::parse("pad2:edge").unwrap(),
+        Some(Expr::Num(edge_h)),
+        None,
+        None,
+    );
 
     let g = mesh_model(&m.list, &MeshPlan::simple(global_h)).unwrap();
     let sub_dom = g.domain("substrate").unwrap();
@@ -692,7 +793,13 @@ fn interior_3d_sheet_capacitor_splits_half_stars_brackets_loewner_and_cuts_error
     // (guaranteed tight `[C^low_fine, C^up_fine]` bracket!)
     let (mesh_ref, eps_ref, p1_ref, p2_ref, out_ref) = build_3d_two_sheet_capacitor(22e-6, 4.5e-6);
     let k_ref = assemble_laplace(&mesh_ref, 2, &eps_ref);
-    let (v_ref, cup_ref) = solve_primal_terminals(&mesh_ref, 2, &k_ref, &[p1_ref.clone(), p2_ref.clone()], &out_ref);
+    let (v_ref, cup_ref) = solve_primal_terminals(
+        &mesh_ref,
+        2,
+        &k_ref,
+        &[p1_ref.clone(), p2_ref.clone()],
+        &out_ref,
+    );
     let mut dir_ref = out_ref.clone();
     dir_ref.extend_from_slice(&p1_ref);
     dir_ref.extend_from_slice(&p2_ref);
@@ -730,7 +837,8 @@ fn interior_3d_sheet_capacitor_splits_half_stars_brackets_loewner_and_cuts_error
 
     for order in [1usize, 2] {
         let k_c = assemble_laplace(&mesh_c, order, &eps_c);
-        let (v_c, cup_c) = solve_primal_terminals(&mesh_c, order, &k_c, &[p1_c.clone(), p2_c.clone()], &out_c);
+        let (v_c, cup_c) =
+            solve_primal_terminals(&mesh_c, order, &k_c, &[p1_c.clone(), p2_c.clone()], &out_c);
         let eq = equilibrate_electro_flux_bounds(
             &mesh_c,
             order,
@@ -748,14 +856,27 @@ fn interior_3d_sheet_capacitor_splits_half_stars_brackets_loewner_and_cuts_error
             "order={order}: expected interior sheet vertices to split into half-stars, got n_sheet_splits = 0"
         );
         // 2. Non-zero conductor charge supported (`C^low` strictly positive definite, NEVER zero!)
-        assert!(eq.c_lower_matrix[0][0] > 10.0e-15, "order={order}: C^low_00 = {:e}", eq.c_lower_matrix[0][0]);
+        assert!(
+            eq.c_lower_matrix[0][0] > 10.0e-15,
+            "order={order}: C^low_00 = {:e}",
+            eq.c_lower_matrix[0][0]
+        );
         // 3. Exact divergence-free global flux and continuous normal flux across `Si|VacTop` dielectric interface
         let div_scale = eq.c_upper_matrix[0][0] / (320e-6 * 320e-6 * 200e-6_f64).sqrt();
         let jump_scale = eq.c_upper_matrix[0][0] / 320e-6;
-        assert!(eq.max_div_l2 < 1.0e-11 * div_scale, "order={order}: max_div_l2 = {:e} (scale={div_scale:e})", eq.max_div_l2);
+        assert!(
+            eq.max_div_l2 < 1.0e-11 * div_scale,
+            "order={order}: max_div_l2 = {:e} (scale={div_scale:e})",
+            eq.max_div_l2
+        );
         for term in 0..2 {
-            let jump = eq.interior_non_sheet_normal_jump_l2(&mesh_c, &sheet_mask_c, term).unwrap();
-            assert!(jump < 1.0e-12 * jump_scale, "order={order} term={term}: Si|VacTop normal flux jump = {jump:e}");
+            let jump = eq
+                .interior_non_sheet_normal_jump_l2(&mesh_c, &sheet_mask_c, term)
+                .unwrap();
+            assert!(
+                jump < 1.0e-12 * jump_scale,
+                "order={order} term={term}: Si|VacTop normal flux jump = {jump:e}"
+            );
         }
         eprintln!(
             "3D sheet order={order}: C00=[{:.4} fF, {:.4} fF] (mid={:.4} fF, ref={:.4} fF), C01=[{:.4} fF, {:.4} fF] (mid={:.4} fF, ref={:.4} fF)",
@@ -769,9 +890,24 @@ fn interior_3d_sheet_capacitor_splits_half_stars_brackets_loewner_and_cuts_error
             c_exact[0][1] * 1e15,
         );
         // 4. Full 2x2 Loewner matrix bracketing: C^low_coarse <= C^low_ref <= C^exact <= C^up_ref <= C^up_coarse
-        assert_loewner_le(&eq.c_lower_matrix, &eq_ref.c_upper_matrix, 1.0e-10, &format!("order={order} C^low <= C^exact_up"));
-        assert_loewner_le(&eq.c_lower_matrix, c_exact, 1.0e-10, &format!("order={order} C^low <= C^exact"));
-        assert_loewner_le(c_exact, &eq.c_upper_matrix, 1.0e-10, &format!("order={order} C^exact <= C^up"));
+        assert_loewner_le(
+            &eq.c_lower_matrix,
+            &eq_ref.c_upper_matrix,
+            1.0e-10,
+            &format!("order={order} C^low <= C^exact_up"),
+        );
+        assert_loewner_le(
+            &eq.c_lower_matrix,
+            c_exact,
+            1.0e-10,
+            &format!("order={order} C^low <= C^exact"),
+        );
+        assert_loewner_le(
+            c_exact,
+            &eq.c_upper_matrix,
+            1.0e-10,
+            &format!("order={order} C^exact <= C^up"),
+        );
         assert!(
             eq.c_upper_matrix[0][0] - eq.c_lower_matrix[0][0] > 4.0 * ref_half_gap,
             "coarse bracket should cleanly enclose fine reference bracket"
@@ -959,14 +1095,19 @@ fn robin_farfield_spherical_shell_bracketing_and_quarter_point_guard() {
     )
     .unwrap();
     assert!(
-        eq_rob.c_lower_matrix[0][0] > 0.0 && eq_rob.c_lower_matrix[0][0] <= eq_rob.c_upper_matrix[0][0],
+        eq_rob.c_lower_matrix[0][0] > 0.0
+            && eq_rob.c_lower_matrix[0][0] <= eq_rob.c_upper_matrix[0][0],
         "Robin spherical shell bracket invalid: low={:e}, up={:e}",
         eq_rob.c_lower_matrix[0][0],
         eq_rob.c_upper_matrix[0][0]
     );
     // Relative bracket width on 4-layer P2 spherical shell with Robin BC is < 3%
-    let rel_gap = (eq_rob.c_upper_matrix[0][0] - eq_rob.c_lower_matrix[0][0]) / eq_rob.c_mid_matrix[0][0];
-    assert!(rel_gap < 0.03, "Robin spherical shell bracket too wide: rel_gap = {rel_gap:.4}");
+    let rel_gap =
+        (eq_rob.c_upper_matrix[0][0] - eq_rob.c_lower_matrix[0][0]) / eq_rob.c_mid_matrix[0][0];
+    assert!(
+        rel_gap < 0.03,
+        "Robin spherical shell bracket too wide: rel_gap = {rel_gap:.4}"
+    );
 
     // 2. Cross-Feature Compatibility Rule 3: exact Barsoum quarter-point CurvedTet (`xi = 0.25` -> `det J = 0` at vertex 0)
     //    must be rejected cleanly with an explanatory error message!
@@ -995,7 +1136,10 @@ fn robin_farfield_spherical_shell_bracketing_and_quarter_point_guard() {
         None,
     )
     .expect_err("quarter-point CurvedTet with det(J)=0 must be rejected by H(div) equilibration");
-    assert!(err.contains("quarter-point"), "unexpected error message: {err}");
+    assert!(
+        err.contains("quarter-point"),
+        "unexpected error message: {err}"
+    );
 }
 
 fn run_sheet_equilibration_bits() -> Vec<u64> {
@@ -1016,7 +1160,13 @@ fn run_sheet_equilibration_bits() -> Vec<u64> {
     )
     .unwrap();
     let mut bits = Vec::new();
-    for m in [&eq.c_lower_matrix, &eq.c_mid_matrix, &eq.w_flux_matrix, &eq.q_pairing_matrix, &eq.c_error_bound_matrix] {
+    for m in [
+        &eq.c_lower_matrix,
+        &eq.c_mid_matrix,
+        &eq.w_flux_matrix,
+        &eq.q_pairing_matrix,
+        &eq.c_error_bound_matrix,
+    ] {
         for r in m {
             for &x in r {
                 bits.push(x.to_bits());
@@ -1034,7 +1184,11 @@ fn nyx_threads_bit_determinism_across_subprocess_thread_counts() {
     if let Ok(mode) = std::env::var("NYX_RT_DET_CHILD") {
         assert!(!mode.is_empty());
         let bits = run_sheet_equilibration_bits();
-        let line: String = bits.iter().map(|b| format!("{b:016x}")).collect::<Vec<_>>().join(",");
+        let line: String = bits
+            .iter()
+            .map(|b| format!("{b:016x}"))
+            .collect::<Vec<_>>()
+            .join(",");
         println!("NYX_RT_BITS:{line}");
         return;
     }
@@ -1049,7 +1203,11 @@ fn nyx_threads_bit_determinism_across_subprocess_thread_counts() {
             .env("NYX_RT_DET_CHILD", "1")
             .output()
             .expect("failed to spawn child test process");
-        assert!(out.status.success(), "child NYX_THREADS={nt} failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "child NYX_THREADS={nt} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stdout = String::from_utf8(out.stdout).unwrap();
         stdout
             .lines()
@@ -1060,5 +1218,8 @@ fn nyx_threads_bit_determinism_across_subprocess_thread_counts() {
 
     let bits_1 = run_with_threads("1");
     let bits_4 = run_with_threads("4");
-    assert_eq!(bits_1, bits_4, "RT_1 equilibration outputs differed between NYX_THREADS=1 and NYX_THREADS=4");
+    assert_eq!(
+        bits_1, bits_4,
+        "RT_1 equilibration outputs differed between NYX_THREADS=1 and NYX_THREADS=4"
+    );
 }

@@ -7,11 +7,13 @@ use crate::common;
 
 use common::*;
 use femcore::linalg::csr::{laplacian_1d, laplacian_2d, laplacian_3d, mass_1d};
-use femcore::linalg::direct::{Definiteness, ShiftInvertOperator, ShiftedFactorization, ShiftedSolver};
-use femcore::linalg::eps::{EpsOptions, Which, krylov_schur};
+use femcore::linalg::direct::{
+    Definiteness, ShiftInvertOperator, ShiftedFactorization, ShiftedSolver,
+};
+use femcore::linalg::eps::{krylov_schur, EpsOptions, Which};
 use femcore::linalg::mixed::MixedPrecisionLu;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Csr};
+use femcore::linalg::{Csr, C64};
 use std::time::Instant;
 
 fn convdiff(nx: usize) -> Csr<f64> {
@@ -50,7 +52,13 @@ fn real_system_is_solved_to_double_precision() {
     let (mut xm, mut xe) = (b.clone(), b.clone());
     mixed.solve_block_in_place(&mut xm, 3).unwrap();
     exact.solve_block_in_place(&mut xe, 3).unwrap();
-    let err = xm.iter().zip(&xe).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&xe);
+    let err = xm
+        .iter()
+        .zip(&xe)
+        .map(|(p, q)| (p - q).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        / norm(&xe);
     let st = mixed.mixed_stats();
     eprintln!(
         "real convection-diffusion: error vs double {err:.2e}, {} refinement steps for 3 solves",
@@ -69,7 +77,9 @@ fn complex_shifted_pencil_with_a_shift_and_a_mass_matrix() {
         C64::new(1.0, 0.0),
         &Csr::identity(n),
         C64::new(0.0, 0.2),
-        &laplacian_2d(40, 40).to_complex().map(|v| v * C64::new(0.01, 0.0)),
+        &laplacian_2d(40, 40)
+            .to_complex()
+            .map(|v| v * C64::new(0.01, 0.0)),
     );
     let sigma = C64::new(1.3, 0.4);
     let mut mixed = MixedPrecisionLu::new(&a, Some(&b)).unwrap();
@@ -80,7 +90,13 @@ fn complex_shifted_pencil_with_a_shift_and_a_mass_matrix() {
     let (mut xm, mut xe) = (rhs.clone(), rhs.clone());
     mixed.solve_block_in_place(&mut xm, 1).unwrap();
     exact.solve_block_in_place(&mut xe, 1).unwrap();
-    let err = xm.iter().zip(&xe).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() / norm(&xe);
+    let err = xm
+        .iter()
+        .zip(&xe)
+        .map(|(p, q)| (*p - *q).norm_sqr())
+        .sum::<f64>()
+        .sqrt()
+        / norm(&xe);
     assert!(err < 1e-11, "{err}");
     assert_eq!(mixed.mixed_stats().fallback_solves, 0);
 }
@@ -108,7 +124,13 @@ fn nearly_singular_shift_triggers_gmres_ir_and_extreme_shift_falls_back() {
     for i in 0..n {
         ax[i] -= lam * (1.0 + 1e-9) * x[i];
     }
-    let res = ax.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&b);
+    let res = ax
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| (p - q).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        / norm(&b);
     // reference: what a double-precision LU achieves on the same matrix (backward stable: residual ~ ε‖A‖‖x‖/‖b‖ ~ 1e-7 at κ = 1e9)
     let sh = Csr::axpby(1.0, &a, -lam * (1.0 + 1e-9), &Csr::identity(n));
     let mut exact = ShiftedFactorization::new(&sh, None, Definiteness::General).unwrap();
@@ -117,8 +139,17 @@ fn nearly_singular_shift_triggers_gmres_ir_and_extreme_shift_falls_back() {
     exact.solve_block_in_place(&mut xe, 1).unwrap();
     let mut r2 = vec![0.0; n];
     sh.spmv(&xe, &mut r2);
-    let res_exact = r2.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&b);
-    assert!(res <= 10.0 * res_exact + 1e-12, "mixed residual {res:e} vs double {res_exact:e}");
+    let res_exact = r2
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| (p - q).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        / norm(&b);
+    assert!(
+        res <= 10.0 * res_exact + 1e-12,
+        "mixed residual {res:e} vs double {res_exact:e}"
+    );
 
     // When refinement is disallowed or precision cannot rescue an extreme shift, `Low` is dropped
     // and double-precision fallback takes over.
@@ -155,8 +186,17 @@ fn gmres_ir_rescues_ill_conditioned_system_before_fallback() {
     exact.set_shift(0.0).unwrap();
     let mut xe = b.clone();
     exact.solve_block_in_place(&mut xe, 1).unwrap();
-    let rel_diff = xm.iter().zip(&xe).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&xe);
-    assert!(rel_diff < 1e-6, "mixed GMRES-IR vs exact diff {rel_diff:e} (stats={st:?})");
+    let rel_diff = xm
+        .iter()
+        .zip(&xe)
+        .map(|(p, q)| (p - q).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        / norm(&xe);
+    assert!(
+        rel_diff < 1e-6,
+        "mixed GMRES-IR vs exact diff {rel_diff:e} (stats={st:?})"
+    );
 }
 
 #[test]
@@ -171,7 +211,12 @@ fn shift_and_invert_eigensolve_with_the_mixed_solver_matches_the_exact_one() {
         o.tol = 1e-10;
         o.ncv = Some(30);
         let r = krylov_schur(solver, None, None, &o).unwrap();
-        let mut v: Vec<f64> = r.values.iter().take(4).map(|t| sigma + 1.0 / t.re).collect();
+        let mut v: Vec<f64> = r
+            .values
+            .iter()
+            .take(4)
+            .map(|t| sigma + 1.0 / t.re)
+            .collect();
         v.sort_by(f64::total_cmp);
         v
     };

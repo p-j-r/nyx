@@ -9,10 +9,13 @@ use std::path::PathBuf;
 use nyx_engine::Engine;
 use nyx_script::{host, trace, Limits, Options};
 
-
 fn root() -> PathBuf {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!("nyx-trace-test-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!(
+        "nyx-trace-test-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -21,8 +24,20 @@ fn root() -> PathBuf {
 fn run(src: &str) -> Result<nyx_script::Outcome, String> {
     let r = root();
     let mut e = Engine::new();
-    let o = Options { root: r.clone(), worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))) };
-    let out = host::run(&mut e, "test.nys", src, &Limits { seconds: 60.0, ..Limits::default() }, &o);
+    let o = Options {
+        root: r.clone(),
+        worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+    };
+    let out = host::run(
+        &mut e,
+        "test.nys",
+        src,
+        &Limits {
+            seconds: 60.0,
+            ..Limits::default()
+        },
+        &o,
+    );
     let _ = std::fs::remove_dir_all(&r);
     out
 }
@@ -123,20 +138,39 @@ errors = [
         // the text of a JSON number is its shortest round-trip form: equal text is equal bits (a complex value is a pair)
         let label = pair[0].as_str().unwrap();
         let (a, b) = (pair[1].to_string(), pair[2].to_string());
-        assert!(a != "0.0" && a != "[0.0,0.0]", "{label}: the integral is {a}");
+        assert!(
+            a != "0.0" && a != "[0.0,0.0]",
+            "{label}: the integral is {a}"
+        );
         assert_eq!(a, b, "{label}: traced against written");
     }
     assert_eq!(v["pairs"].as_array().unwrap().len(), 10);
-    assert_eq!(v["calls"], 1, "the function ran once for the command, not at every element");
+    assert_eq!(
+        v["calls"], 1,
+        "the function ran once for the command, not at every element"
+    );
     assert_eq!(v["weight"][0], v["weight"][1], "confinement weight");
     assert_eq!(v["probe"][0], v["probe"][1], "probe");
     assert_eq!(v["line"][0], v["line"][1], "line_cut");
     assert_eq!(v["forms"][0], v["forms"][2], "nyx.call");
     assert_eq!(v["forms"][1], v["forms"][2], "a positional dict");
     assert_eq!(v["text"], "((2 * Ex) - 1)");
-    let errors: Vec<&str> = v["errors"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect();
-    assert!(errors[0].contains("takes one argument, the point"), "{}", errors[0]);
-    assert!(errors[1].contains("no_such_name") && errors[1].contains("integrate"), "{}", errors[1]);
+    let errors: Vec<&str> = v["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    assert!(
+        errors[0].contains("takes one argument, the point"),
+        "{}",
+        errors[0]
+    );
+    assert!(
+        errors[1].contains("no_such_name") && errors[1].contains("integrate"),
+        "{}",
+        errors[1]
+    );
     assert!(errors[2].contains("not a number here"), "{}", errors[2]);
     assert!(errors[3].contains("where("), "{}", errors[3]);
     assert!(errors[4].contains("not a number here"), "{}", errors[4]);
@@ -159,27 +193,43 @@ fn the_text_keeps_operand_order_and_parenthesises_every_operation() {
 ]
 "#;
     let out = run(src).unwrap();
-    let t: Vec<&str> = out.value.as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    let t: Vec<&str> = out
+        .value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
     assert_eq!(t[0], "(1 - ((Ex ^ 2) / (-x)))");
     assert_eq!(t[1], "where((z > 0), sqrt(Ex), 0)");
     assert_eq!(t[2], "((2 * Ex) + (Ex * 2))");
     assert_eq!(t[3], "(((1e-07 * Ex) - (2.5e+20 / x)) + 5)");
     assert_eq!(t[4], "(((`Re Ex` + E.z) + (abs(u) ^ 3)) + (2 ^ x))");
-    assert_eq!(t[5], "(((material(\"rho\") * region(\"Si\")) + min(x, 1.5)) - 0.1)");
+    assert_eq!(
+        t[5],
+        "(((material(\"rho\") * region(\"Si\")) + min(x, 1.5)) - 0.1)"
+    );
     assert_eq!(t[6], "7");
 }
 
 // ------------------------------------------------------------------------------------------------------------------------ the rule
 
 fn refused(src: &str, line: usize) {
-    let e = trace::guard("test.nys", src).expect_err(&format!("this script should be refused:\n{src}"));
-    assert!(e.contains(&format!("test.nys:{line}:")), "line {line} expected: {e}");
+    let e =
+        trace::guard("test.nys", src).expect_err(&format!("this script should be refused:\n{src}"));
+    assert!(
+        e.contains(&format!("test.nys:{line}:")),
+        "line {line} expected: {e}"
+    );
     assert!(e.contains("where(cond, a, b)"), "{e}");
 }
 
 #[test]
 fn a_branch_on_a_value_of_the_point_is_refused_with_its_line() {
-    refused("def f(p):\n    if p[\"Ex\"]:\n        return 1\n    return 2\nnyx.integrate(expr=f)", 2);
+    refused(
+        "def f(p):\n    if p[\"Ex\"]:\n        return 1\n    return 2\nnyx.integrate(expr=f)",
+        2,
+    );
     refused("nyx.integrate(expr=lambda p: 1 if p.x > 0 else 2)", 1);
     refused("def h(q):\n    return q.x if q.x > 0 else 0\ndef f(p):\n    return h(p[\"E\"])\nnyx.integrate(expr=f)", 2);
     refused("def f(p):\n    e = p[\"E\"]\n    a = e.x\n    if a:\n        return 1\n    return 2\nnyx.integrate(expr=f)", 4);
@@ -188,9 +238,15 @@ fn a_branch_on_a_value_of_the_point_is_refused_with_its_line() {
     refused("nyx.integrate(expr=lambda p: not p.x)", 1);
     refused("nyx.integrate(expr=lambda p: p.x != 0)", 1);
     refused("nyx.probe(expr=[lambda p: p.x < 1], points=[[0, 0]])", 1);
-    refused("import math\nnyx.integrate(expr=lambda p: math.sqrt(p.x))", 2);
+    refused(
+        "import math\nnyx.integrate(expr=lambda p: math.sqrt(p.x))",
+        2,
+    );
     refused("nyx.integrate(expr=lambda p: min(p.x, 1))", 1);
-    refused("nyx.integrate(expr=lambda p: sum([v for v in [p.x, p.z] if v]))", 1);
+    refused(
+        "nyx.integrate(expr=lambda p: sum([v for v in [p.x, p.z] if v]))",
+        1,
+    );
     refused("def f(p):\n    a, b = p.x, 1\n    assert b\n    for v in [a]:\n        if v:\n            pass\n    return a\nnyx.integrate(expr=f)", 5);
     refused("x = trace(lambda p: 1 if p.x else 2)", 1);
     refused("def f(p, k):\n    g = lambda v: v\n    def inner():\n        return 1 if p.x else 2\n    return inner()\nnyx.integrate(expr=f)", 4);
@@ -217,11 +273,18 @@ fn a_branch_on_something_else_is_allowed_as_in_jax() {
 fn check_refuses_a_branch_and_runs_nothing_and_knows_the_formula_functions() {
     let r = root();
     let mut e = Engine::new();
-    let o = Options { root: r.clone(), worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))) };
+    let o = Options {
+        root: r.clone(),
+        worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+    };
     let bad = "nyx.project_new(dim=2)\nnyx.integrate(expr=lambda p: p[\"Ex\"] if p.x else 0)\n";
     let err = host::check(&mut e, "test.nys", bad, &Limits::default(), &o).unwrap_err();
-    assert!(err.contains("test.nys:2:") && err.contains("where("), "{err}");
+    assert!(
+        err.contains("test.nys:2:") && err.contains("where("),
+        "{err}"
+    );
     let good = "nyx.integrate(expr=lambda p: where(gt(p.z, 0), sqrt(abs2(p[\"Ex\"])) + exp(p.x) * material(\"rho\"), region(\"Si\")), physics=\"ems\")\nx = trace(lambda p: dot(p[\"E\"], conj(p[\"E\"])))\n";
-    host::check(&mut e, "test.nys", good, &Limits::default(), &o).unwrap_or_else(|m| panic!("the stub should know the formula functions: {m}"));
+    host::check(&mut e, "test.nys", good, &Limits::default(), &o)
+        .unwrap_or_else(|m| panic!("the stub should know the formula functions: {m}"));
     let _ = std::fs::remove_dir_all(&r);
 }

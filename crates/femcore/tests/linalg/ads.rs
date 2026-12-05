@@ -7,10 +7,10 @@ use common::*;
 use femcore::linalg::ads::{Ads, AdsOptions};
 use femcore::linalg::ksp::{Cg, CgKind, CgOptions, Tolerances};
 use femcore::linalg::linop::{Identity, Preconditioner};
-use femcore::linalg::maxwell::{FaceElementCube, nedelec_cube, raviart_thomas_cube};
+use femcore::linalg::maxwell::{nedelec_cube, raviart_thomas_cube, FaceElementCube};
 use femcore::linalg::pc::Jacobi;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Csr};
+use femcore::linalg::{Csr, C64};
 
 /// `Dᵀ W D + β M_f`.
 fn face_matrix(f: &FaceElementCube, beta: f64) -> Csr<f64> {
@@ -21,7 +21,16 @@ fn build_ads(n: usize, beta: f64) -> (Csr<f64>, Ads<f64>) {
     let e = nedelec_cube(n);
     let f = raviart_thomas_cube(n);
     let a = face_matrix(&f, beta);
-    let ads = Ads::new(&a, &f.curl, &e.gradient, &e.edge_vectors, &e.mass, &f.pi, &AdsOptions::default()).unwrap();
+    let ads = Ads::new(
+        &a,
+        &f.curl,
+        &e.gradient,
+        &e.edge_vectors,
+        &e.mass,
+        &f.pi,
+        &AdsOptions::default(),
+    )
+    .unwrap();
     (a, ads)
 }
 
@@ -29,12 +38,24 @@ fn cg_iterations<M: Preconditioner<f64>>(a: &Csr<f64>, m: &M) -> (usize, bool, f
     let n = a.nrows();
     let b = random_vector::<f64>(n, 11);
     let mut x = vec![0.0; n];
-    let info =
-        Cg::new(CgOptions { tol: Tolerances { rtol: 1e-8, max_it: 3000, ..Default::default() }, ..Default::default() })
-            .solve(a, m, &b, &mut x);
+    let info = Cg::new(CgOptions {
+        tol: Tolerances {
+            rtol: 1e-8,
+            max_it: 3000,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .solve(a, m, &b, &mut x);
     let mut ax = vec![0.0; n];
     a.spmv(&x, &mut ax);
-    let res = ax.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&b);
+    let res = ax
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| (p - q).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        / norm(&b);
     (info.iterations, info.reason.is_converged(), res)
 }
 
@@ -44,7 +65,10 @@ fn pcg_with_ads_is_nearly_independent_of_the_mesh_while_jacobi_degrades() {
     for n in [4usize, 8, 12] {
         let (a, ads) = build_ads(n, 1.0);
         let (it, ok, res) = cg_iterations(&a, &ads);
-        assert!(ok && res < 1e-6, "ADS-PCG failed for n = {n} (residual {res})");
+        assert!(
+            ok && res < 1e-6,
+            "ADS-PCG failed for n = {n} (residual {res})"
+        );
         ads_its.push(it);
         let (it, ok, _) = cg_iterations(&a, &Jacobi::new(&a));
         assert!(ok);
@@ -56,7 +80,10 @@ fn pcg_with_ads_is_nearly_independent_of_the_mesh_while_jacobi_degrades() {
         *ads_its.last().unwrap() as f64 <= 1.8 * ads_its[0] as f64 + 6.0,
         "iterations grow with the mesh: {ads_its:?}"
     );
-    assert!(*jac_its.last().unwrap() >= 3 * ads_its.last().unwrap(), "Jacobi {jac_its:?} vs ADS {ads_its:?}");
+    assert!(
+        *jac_its.last().unwrap() >= 3 * ads_its.last().unwrap(),
+        "Jacobi {jac_its:?} vs ADS {ads_its:?}"
+    );
 }
 
 #[test]
@@ -89,21 +116,50 @@ fn the_preconditioner_is_symmetric_and_positive() {
 fn complex_symmetric_face_matrix_with_cocg() {
     let e = nedelec_cube(8);
     let f = raviart_thomas_cube(8);
-    let a: Csr<C64> = Csr::axpby(C64::ONE, &f.div_stiffness.to_complex(), C64::new(1.0, 0.4), &f.mass.to_complex());
-    let ads = Ads::new(&a, &f.curl, &e.gradient, &e.edge_vectors, &e.mass, &f.pi, &AdsOptions::default()).unwrap();
+    let a: Csr<C64> = Csr::axpby(
+        C64::ONE,
+        &f.div_stiffness.to_complex(),
+        C64::new(1.0, 0.4),
+        &f.mass.to_complex(),
+    );
+    let ads = Ads::new(
+        &a,
+        &f.curl,
+        &e.gradient,
+        &e.edge_vectors,
+        &e.mass,
+        &f.pi,
+        &AdsOptions::default(),
+    )
+    .unwrap();
     let n = a.nrows();
     let b = random_vector::<C64>(n, 3);
     let mut x = vec![C64::ZERO; n];
     let info = Cg::new(CgOptions {
-        tol: Tolerances { rtol: 1e-8, max_it: 500, ..Default::default() },
+        tol: Tolerances {
+            rtol: 1e-8,
+            max_it: 500,
+            ..Default::default()
+        },
         kind: CgKind::Symmetric,
         ..Default::default()
     })
     .solve(&a, &ads, &b, &mut x);
-    assert!(info.reason.is_converged(), "{:?} after {}", info.reason, info.iterations);
+    assert!(
+        info.reason.is_converged(),
+        "{:?} after {}",
+        info.reason,
+        info.iterations
+    );
     assert!(info.iterations <= 60, "{}", info.iterations);
     let mut ax = vec![C64::ZERO; n];
     a.spmv(&x, &mut ax);
-    let res = ax.iter().zip(&b).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() / norm(&b);
+    let res = ax
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| (*p - *q).norm_sqr())
+        .sum::<f64>()
+        .sqrt()
+        / norm(&b);
     assert!(res < 1e-6, "{res}");
 }

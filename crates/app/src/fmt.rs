@@ -6,7 +6,14 @@
 
 /// "1 run", "2 runs", "0 runs": the noun gets an "s" unless the count is one.
 pub fn plural(n: usize, noun: &str) -> String {
-    format!("{n} {}", if n == 1 { noun.to_string() } else { format!("{noun}s") })
+    format!(
+        "{n} {}",
+        if n == 1 {
+            noun.to_string()
+        } else {
+            format!("{noun}s")
+        }
+    )
 }
 
 /// The text cut to `max` characters with an ellipsis; text that fits is returned as it is.
@@ -14,7 +21,12 @@ pub fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
-    s.chars().take(max.saturating_sub(1)).collect::<String>().trim_end().to_string() + "…"
+    s.chars()
+        .take(max.saturating_sub(1))
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+        + "…"
 }
 
 /// The text cut with an ellipsis until `measure` (its width in points) says it fits in `max`; text that fits is returned as it is.
@@ -27,14 +39,24 @@ pub fn ellipsize_to_width(s: &str, max: f32, measure: impl Fn(&str) -> f32) -> S
     let (mut lo, mut hi) = (0usize, chars.len());
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        let t: String = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
+        let t: String = chars[..mid]
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+            + "…";
         if measure(&t) <= max {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+    chars[..lo]
+        .iter()
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+        + "…"
 }
 
 /// A time that has passed: "0.4 s", "12 s", "1:05", "1:02:09" (seconds below ten show a decimal; a minute and more show minutes and seconds).
@@ -59,7 +81,9 @@ pub fn si(v: f64, unit: &str) -> String {
     if v == 0.0 || !v.is_finite() {
         return format!("{v} {unit}").replace("inf", "∞");
     }
-    const PREFIXES: [&str; 17] = ["y", "z", "a", "f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P", "E", "Z", "Y"];
+    const PREFIXES: [&str; 17] = [
+        "y", "z", "a", "f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P", "E", "Z", "Y",
+    ];
     let mut exp = ((v.abs().log10() / 3.0).floor() as i32).clamp(-8, 8);
     loop {
         let m = v / 10f64.powi(3 * exp);
@@ -70,7 +94,11 @@ pub fn si(v: f64, unit: &str) -> String {
             exp += 1; // 999.97 rounds to 1000: use the next prefix
             continue;
         }
-        let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text };
+        let text = if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            text
+        };
         return format!("{text} {}{unit}", PREFIXES[(exp + 8) as usize]);
     }
 }
@@ -139,7 +167,11 @@ fn format_in_unit(scaled: f64, unit: &str) -> String {
     }
     let digits = (3 - scaled.abs().log10().floor() as i32).max(0) as usize;
     let text = format!("{scaled:.digits$}");
-    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text };
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text
+    };
     format!("{text} {unit}")
 }
 
@@ -178,8 +210,16 @@ pub fn share_pct(v: f64) -> String {
     if pct > 0.0 && pct < 0.01 {
         return "< 0.01 %".into();
     }
-    let text = if pct.abs() >= 10.0 { format!("{pct:.1}") } else { format!("{pct:.2}") };
-    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text };
+    let text = if pct.abs() >= 10.0 {
+        format!("{pct:.1}")
+    } else {
+        format!("{pct:.2}")
+    };
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text
+    };
     format!("{text} %")
 }
 
@@ -373,20 +413,71 @@ fn split_unit(key: &str) -> Option<(&str, &'static str)> {
         "kg" => Some("kg"),
         "rad" => Some("rad"),
         _ => {
-            const SINGLE_UNITS: [(&str, &str); 8] = [("m", "m"), ("s", "s"), ("k", "K"), ("w", "W"), ("v", "V"), ("n", "N"), ("j", "J"), ("a", "A")];
+            const SINGLE_UNITS: [(&str, &str); 8] = [
+                ("m", "m"),
+                ("s", "s"),
+                ("k", "K"),
+                ("w", "W"),
+                ("v", "V"),
+                ("n", "N"),
+                ("j", "J"),
+                ("a", "A"),
+            ];
             const METRIC_PREFIXES: [&str; 22] = [
-                "max_", "min_", "mean_", "avg_", "total_", "rms_", "peak_", "net_", "freq_", "time_", "power_", "energy_", "force_", "temp_",
-                "temperature_", "voltage_", "potential_", "current_", "disp_", "displacement_", "wavelength_", "charge_",
+                "max_",
+                "min_",
+                "mean_",
+                "avg_",
+                "total_",
+                "rms_",
+                "peak_",
+                "net_",
+                "freq_",
+                "time_",
+                "power_",
+                "energy_",
+                "force_",
+                "temp_",
+                "temperature_",
+                "voltage_",
+                "potential_",
+                "current_",
+                "disp_",
+                "displacement_",
+                "wavelength_",
+                "charge_",
             ];
             const METRIC_STEMS: [&str; 20] = [
-                "max", "min", "mean", "avg", "total", "rms", "peak", "net", "freq", "frequency", "time", "power", "energy", "force", "temp",
-                "temperature", "voltage", "potential", "current", "displacement",
+                "max",
+                "min",
+                "mean",
+                "avg",
+                "total",
+                "rms",
+                "peak",
+                "net",
+                "freq",
+                "frequency",
+                "time",
+                "power",
+                "energy",
+                "force",
+                "temp",
+                "temperature",
+                "voltage",
+                "potential",
+                "current",
+                "displacement",
             ];
-            let is_metric = METRIC_PREFIXES.iter().any(|p| stem.starts_with(p)) || METRIC_STEMS.contains(&stem);
+            let is_metric =
+                METRIC_PREFIXES.iter().any(|p| stem.starts_with(p)) || METRIC_STEMS.contains(&stem);
             if !is_metric {
                 return None;
             }
-            SINGLE_UNITS.iter().find(|(w, _)| *w == last).map(|(_, u)| *u)
+            SINGLE_UNITS
+                .iter()
+                .find(|(w, _)| *w == last)
+                .map(|(_, u)| *u)
         }
     };
     unit.map(|u| (stem, u))
@@ -400,7 +491,10 @@ pub fn unit_of(key: &str) -> Option<&'static str> {
 
 /// "max_von_mises_pa" as "Max von Mises [Pa]": first word capitalised, a few names spelled right, the unit in brackets.
 pub fn key_label(key: &str) -> String {
-    let clean = key.strip_prefix("parameter_").filter(|s| !s.is_empty()).unwrap_or(key);
+    let clean = key
+        .strip_prefix("parameter_")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(key);
     let (stem, unit) = match split_unit(key) {
         Some((s, u)) => (s, Some(u)),
         None => (clean, None),
@@ -460,7 +554,10 @@ pub fn key_label(key: &str) -> String {
 }
 
 fn is_length_param(key: &str) -> bool {
-    let k = key.strip_prefix("parameter_").filter(|s| !s.is_empty()).unwrap_or(key);
+    let k = key
+        .strip_prefix("parameter_")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(key);
     if k.starts_with("share_in_")
         || k.contains("_share")
         || k.contains("_fraction")
@@ -471,15 +568,36 @@ fn is_length_param(key: &str) -> bool {
     {
         return false;
     }
-    ["width", "height", "thick", "diam", "wavelength", "layer", "box", "gap", "radius", "pitch", "period"].iter().any(|w| k.contains(w))
+    [
+        "width",
+        "height",
+        "thick",
+        "diam",
+        "wavelength",
+        "layer",
+        "box",
+        "gap",
+        "radius",
+        "pitch",
+        "period",
+    ]
+    .iter()
+    .any(|w| k.contains(w))
         || k.starts_with('l')
         || matches!(k, "w" | "t" | "h" | "r" | "d" | "g")
-        || ["w_", "h_", "t_", "r_", "d_", "g_"].iter().any(|p| k.starts_with(p))
+        || ["w_", "h_", "t_", "r_", "d_", "g_"]
+            .iter()
+            .any(|p| k.starts_with(p))
 }
 
 fn is_freq_param(key: &str) -> bool {
-    let k = key.strip_prefix("parameter_").filter(|s| !s.is_empty()).unwrap_or(key);
-    matches!(k, "freq" | "frequency" | "f_search") || k.starts_with("freq_") || k.starts_with("frequency_")
+    let k = key
+        .strip_prefix("parameter_")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(key);
+    matches!(k, "freq" | "frequency" | "f_search")
+        || k.starts_with("freq_")
+        || k.starts_with("frequency_")
 }
 
 fn format_scalar(v: f64) -> String {
@@ -559,7 +677,13 @@ mod tests {
         assert_eq!(ellipsize_to_width("0123456789", 100.0, m), "0123456789");
         // 8 characters and the ellipsis fit in 90
         assert_eq!(ellipsize_to_width("0123456789ab", 90.0, m), "01234567…");
-        assert!(m(&ellipsize_to_width("a very long workflow title indeed", 150.0, m)) <= 150.0);
+        assert!(
+            m(&ellipsize_to_width(
+                "a very long workflow title indeed",
+                150.0,
+                m
+            )) <= 150.0
+        );
         // nothing fits: the ellipsis alone
         assert_eq!(ellipsize_to_width("abc def", 5.0, m), "…");
     }
@@ -627,8 +751,17 @@ mod tests {
         let u = DisplayUnits::from_settings("um", "GHz");
         assert_eq!(u.length, LengthUnit::Um);
         assert_eq!(u.frequency, FreqUnit::GHz);
-        assert_eq!(DisplayUnits::from_settings("µm", "THz"), DisplayUnits { length: LengthUnit::Um, frequency: FreqUnit::THz });
-        assert_eq!(DisplayUnits::from_settings("auto", ""), DisplayUnits::default());
+        assert_eq!(
+            DisplayUnits::from_settings("µm", "THz"),
+            DisplayUnits {
+                length: LengthUnit::Um,
+                frequency: FreqUnit::THz
+            }
+        );
+        assert_eq!(
+            DisplayUnits::from_settings("auto", ""),
+            DisplayUnits::default()
+        );
 
         assert_eq!(length_with(1.55e-6, LengthUnit::Nm), "1550 nm");
         assert_eq!(length_with(1.55e-6, LengthUnit::Um), "1.55 µm");
@@ -680,13 +813,19 @@ mod tests {
         assert_eq!(physics_sub_label("dfs", "heat_stationary"), "Heat transfer");
         assert_eq!(physics_sub_label("dfs", "heat_transient"), "Heat transfer");
         assert_eq!(physics_sub_label("dfs", "magnetostatic"), "Magnetostatics");
-        assert_eq!(physics_sub_label("dfs", "conduction"), "Electrical conduction");
+        assert_eq!(
+            physics_sub_label("dfs", "conduction"),
+            "Electrical conduction"
+        );
         assert_eq!(physics_sub_label("dfs", "other"), "Diffusion");
         assert_eq!(physics_sub_label("ems", "modes"), "EM waves");
         assert_eq!(physics_sub_label("sms", "static"), "Solid mechanics");
         assert_eq!(human_study_name("ems", "modes"), "Waveguide modes");
         assert_eq!(human_study_name("sms", "eigenfrequency"), "Eigenfrequency");
-        assert_eq!(human_study_name("dfs", "heat_stationary"), "Heat transfer, stationary");
+        assert_eq!(
+            human_study_name("dfs", "heat_stationary"),
+            "Heat transfer, stationary"
+        );
     }
 
     #[test]

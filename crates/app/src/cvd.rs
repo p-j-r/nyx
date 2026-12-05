@@ -25,9 +25,21 @@ impl Kind {
 
     fn matrix(self) -> [[f32; 3]; 3] {
         match self {
-            Kind::Protan => [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]],
-            Kind::Deutan => [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]],
-            Kind::Tritan => [[1.255528, -0.076749, -0.178779], [-0.078411, 0.930809, 0.147602], [0.004733, 0.691367, 0.303900]],
+            Kind::Protan => [
+                [0.152286, 1.052583, -0.204868],
+                [0.114503, 0.786281, 0.099216],
+                [-0.003882, -0.048116, 1.051998],
+            ],
+            Kind::Deutan => [
+                [0.367322, 0.860646, -0.227968],
+                [0.280085, 0.672501, 0.047413],
+                [-0.011820, 0.042940, 0.968881],
+            ],
+            Kind::Tritan => [
+                [1.255528, -0.076749, -0.178779],
+                [-0.078411, 0.930809, 0.147602],
+                [0.004733, 0.691367, 0.303900],
+            ],
         }
     }
 }
@@ -43,7 +55,11 @@ fn to_linear(c: u8) -> f32 {
 
 fn to_srgb(l: f32) -> u8 {
     let l = l.clamp(0.0, 1.0);
-    let s = if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    let s = if l <= 0.0031308 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
     (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
@@ -72,13 +88,25 @@ mod tests {
         for kind in [Kind::Protan, Kind::Deutan, Kind::Tritan] {
             for g in [0u8, 90, 200, 255] {
                 let s = simulate([g, g, g], kind);
-                assert!(s.iter().all(|c| (*c as i32 - g as i32).abs() <= 2), "{kind:?} {g}: {s:?}");
+                assert!(
+                    s.iter().all(|c| (*c as i32 - g as i32).abs() <= 2),
+                    "{kind:?} {g}: {s:?}"
+                );
             }
         }
         // a red and a green of one lightness are far apart for normal vision and close for a deuteranope
         let (red, green) = ([200u8, 50, 30], [30u8, 125, 60]);
-        let dist = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).map(|(x, y)| (*x as f32 - y as f32).powi(2)).sum::<f32>().sqrt();
-        assert!(dist(simulate(red, Kind::Deutan), simulate(green, Kind::Deutan)) < dist(red, green) * 0.6);
+        let dist = |a: [u8; 3], b: [u8; 3]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (*x as f32 - y as f32).powi(2))
+                .sum::<f32>()
+                .sqrt()
+        };
+        assert!(
+            dist(simulate(red, Kind::Deutan), simulate(green, Kind::Deutan))
+                < dist(red, green) * 0.6
+        );
     }
 
     #[test]

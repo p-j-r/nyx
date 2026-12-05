@@ -110,7 +110,10 @@ pub struct SpherePmlMesh2d {
 
 /// Extrudes the outer semicircle `R = R_in` (`r >= 0`) of `phys` radially into `N_R` rings of [`CellType::Quad`],
 /// clamping polar vertices strictly to `r = 0.0` and tagging extruded `r = 0` axial segments with the symmetry axis label.
-pub fn build_pml_semicircle_2d(phys: &SimplexMesh<2>, spec: &SpherePmlSpec2d) -> Result<SpherePmlMesh2d, String> {
+pub fn build_pml_semicircle_2d(
+    phys: &SimplexMesh<2>,
+    spec: &SpherePmlSpec2d,
+) -> Result<SpherePmlMesh2d, String> {
     if !(spec.r_in > 0.0 && spec.r_in.is_finite() && spec.center_z.is_finite()) {
         return Err("SpherePmlSpec2d: r_in must be positive and center_z finite".into());
     }
@@ -215,8 +218,14 @@ pub fn build_pml_semicircle_2d(phys: &SimplexMesh<2>, spec: &SpherePmlSpec2d) ->
         return Err("no exterior edges found on semicircle R = r_in".into());
     }
 
-    let north_sym_label = north_axis_best.map(|x| x.1).or(spec.axis_label_north).or(south_axis_best.map(|x| x.1));
-    let south_sym_label = south_axis_best.map(|x| x.1).or(spec.axis_label_south).or(north_axis_best.map(|x| x.1));
+    let north_sym_label = north_axis_best
+        .map(|x| x.1)
+        .or(spec.axis_label_north)
+        .or(south_axis_best.map(|x| x.1));
+    let south_sym_label = south_axis_best
+        .map(|x| x.1)
+        .or(spec.axis_label_south)
+        .or(north_axis_best.map(|x| x.1));
 
     let offsets = spec.layer_offsets();
     let mut out = CellMesh::<2>::from_simplex(phys);
@@ -272,7 +281,11 @@ pub fn build_pml_semicircle_2d(phys: &SimplexMesh<2>, spec: &SpherePmlSpec2d) ->
 
     let mut boundary_label_map: BTreeMap<FacetKey, i32> = phys_facet_label;
     for &(vp, is_north) in &pole_verts {
-        let sym_opt = if is_north { north_sym_label } else { south_sym_label };
+        let sym_opt = if is_north {
+            north_sym_label
+        } else {
+            south_sym_label
+        };
         if let Some(sym_lab) = sym_opt {
             for k in 0..spec.layers {
                 let a = shell_vid[&(vp, k)];
@@ -300,7 +313,10 @@ pub fn build_pml_semicircle_2d(phys: &SimplexMesh<2>, spec: &SpherePmlSpec2d) ->
                 let rk = spec.r_in + offsets[k];
                 let uk = shell_vid[&(ae.u, k)];
                 let vk = shell_vid[&(ae.v, k)];
-                edge_nodes.push(([uk.min(vk), uk.max(vk)], [(rk * dir_r).max(0.0), z0 + rk * dir_z]));
+                edge_nodes.push((
+                    [uk.min(vk), uk.max(vk)],
+                    [(rk * dir_r).max(0.0), z0 + rk * dir_z],
+                ));
             }
         }
 
@@ -442,7 +458,10 @@ fn norm3(a: [f64; 3]) -> f64 {
 }
 
 /// Sweeps the spherical boundary `R = R_in` of `phys` radially into `N_R` concentric shells of [`CellType::Prism`].
-pub fn build_pml_sphere_3d(phys: &SimplexMesh<3>, spec: &SpherePmlSpec3d) -> Result<SpherePmlMesh3d, String> {
+pub fn build_pml_sphere_3d(
+    phys: &SimplexMesh<3>,
+    spec: &SpherePmlSpec3d,
+) -> Result<SpherePmlMesh3d, String> {
     build_pml_sphere_3d_with_edges(phys, spec, &[])
 }
 
@@ -557,7 +576,8 @@ pub fn build_pml_sphere_3d_with_edges(
             let r0 = norm3(d).max(1e-300);
             let s = rk / r0;
             let id = out.points.len() as u32;
-            out.points.push([c0[0] + s * d[0], c0[1] + s * d[1], c0[2] + s * d[2]]);
+            out.points
+                .push([c0[0] + s * d[0], c0[1] + s * d[1], c0[2] + s * d[2]]);
             shell_vid.insert((v, k), id);
         }
     }
@@ -581,7 +601,10 @@ pub fn build_pml_sphere_3d_with_edges(
 
     for f in out.boundary_faces_ordered() {
         let fk = facet_key(&f);
-        if let Some(&bl) = outer_face_label.get(&fk).or_else(|| phys_facet_label.get(&fk)) {
+        if let Some(&bl) = outer_face_label
+            .get(&fk)
+            .or_else(|| phys_facet_label.get(&fk))
+        {
             out.push_facet(&f, bl);
         }
     }
@@ -613,7 +636,8 @@ pub fn build_pml_sphere_3d_with_edges(
                     let s = spec.r_in / mnrm;
                     let q_rel = [s * m_rel[0], s * m_rel[1], s * m_rel[2]];
                     if norm3(sub3(q_rel, m_rel)) > 1e-9 * chord {
-                        uncurved_cand.push((key, [c0[0] + q_rel[0], c0[1] + q_rel[1], c0[2] + q_rel[2]]));
+                        uncurved_cand
+                            .push((key, [c0[0] + q_rel[0], c0[1] + q_rel[1], c0[2] + q_rel[2]]));
                     }
                 }
             }
@@ -626,7 +650,12 @@ pub fn build_pml_sphere_3d_with_edges(
                     [cv[0], cv[1], cv[2], cv[3]]
                 })
                 .collect();
-            let _ = relax_against_phys_tets(&phys.points, &phys_tets, &edge_node_map, &mut uncurved_cand);
+            let _ = relax_against_phys_tets(
+                &phys.points,
+                &phys_tets,
+                &edge_node_map,
+                &mut uncurved_cand,
+            );
             for ([u, v], q0) in uncurved_cand {
                 edge_node_map.insert([u, v], q0);
                 surf_edge_rel0.insert((u, v), sub3(q0, c0));
@@ -641,7 +670,11 @@ pub fn build_pml_sphere_3d_with_edges(
                 let vk = shell_vid[&(v, k)];
                 edge_node_map.insert(
                     [uk.min(vk), uk.max(vk)],
-                    [c0[0] + scale * rel0[0], c0[1] + scale * rel0[1], c0[2] + scale * rel0[2]],
+                    [
+                        c0[0] + scale * rel0[0],
+                        c0[1] + scale * rel0[1],
+                        c0[2] + scale * rel0[2],
+                    ],
                 );
                 if k < spec.layers {
                     let u1 = shell_vid[&(u, k + 1)];
@@ -649,7 +682,11 @@ pub fn build_pml_sphere_3d_with_edges(
                     let s_mid = (spec.r_in + 0.5 * (offsets[k] + offsets[k + 1])) / spec.r_in;
                     quad_face_map.insert(
                         canonical_quad_face([uk, vk, v1, u1]),
-                        [c0[0] + s_mid * rel0[0], c0[1] + s_mid * rel0[1], c0[2] + s_mid * rel0[2]],
+                        [
+                            c0[0] + s_mid * rel0[0],
+                            c0[1] + s_mid * rel0[1],
+                            c0[2] + s_mid * rel0[2],
+                        ],
                     );
                 }
             }

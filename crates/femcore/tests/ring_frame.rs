@@ -4,4 +4,3 @@
 //! carries power along +theta, i.e. +y (and m < 0 along -y). The elastic ring tests (frame of the model axes, frozen frequencies, torsion,
 //! the sign of theta, the average about the ring axis) moved to `nyx-sms/tests/ring_frame.rs` with the solid kernel.
 mod common;
-

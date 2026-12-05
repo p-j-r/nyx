@@ -16,14 +16,21 @@ fn worker() -> PathBuf {
 fn root(name: &str) -> PathBuf {
     // tests run in parallel: one folder each
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!("nyx-script-test-{name}-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!(
+        "nyx-script-test-{name}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
 }
 
 fn opts(root: &std::path::Path) -> Options {
-    Options { root: root.to_path_buf(), worker: Some(worker()) }
+    Options {
+        root: root.to_path_buf(),
+        worker: Some(worker()),
+    }
 }
 
 fn run(src: &str) -> Result<nyx_script::Outcome, String> {
@@ -76,7 +83,11 @@ fn every_command_of_the_catalog_is_in_the_stub_and_the_stub_is_valid_python() {
     let mut e = Engine::new();
     let pyi = stubs::nyx_pyi(&e);
     for c in e.catalog() {
-        assert!(pyi.contains(&format!("def {}(self", c.name)), "{} is not in the stub", c.name);
+        assert!(
+            pyi.contains(&format!("def {}(self", c.name)),
+            "{} is not in the stub",
+            c.name
+        );
     }
     // a script using a few of them passes the type check against it (the check reads the stub, so a stub that was not valid Python would fail here)
     let r = root("stub");
@@ -102,9 +113,20 @@ fn a_misspelled_command_or_argument_fails_before_anything_runs() {
     }
     // `run` checks first: the engine must not have been touched by the failing script
     let before = e.call("project_info", &Value::Null).unwrap();
-    let err = host::run(&mut e, "t.nys", "nyx.set_param(name='w', value=1)\nnyx.nope()", &Limits::default(), &o).unwrap_err();
+    let err = host::run(
+        &mut e,
+        "t.nys",
+        "nyx.set_param(name='w', value=1)\nnyx.nope()",
+        &Limits::default(),
+        &o,
+    )
+    .unwrap_err();
     assert!(err.contains("nope"), "{err}");
-    assert_eq!(e.call("project_info", &Value::Null).unwrap(), before, "a script that fails the static check changed the project");
+    assert_eq!(
+        e.call("project_info", &Value::Null).unwrap(),
+        before,
+        "a script that fails the static check changed the project"
+    );
     let _ = std::fs::remove_dir_all(&r);
 }
 
@@ -113,7 +135,14 @@ fn check_runs_no_command() {
     let mut e = Engine::new();
     let r = root("check2");
     let before = e.call("project_info", &Value::Null).unwrap();
-    host::check(&mut e, "t.nys", "nyx.project_new(dim=3, title='must not happen')\nnyx.set_param(name='w', value=1)", &Limits::default(), &opts(&r)).unwrap();
+    host::check(
+        &mut e,
+        "t.nys",
+        "nyx.project_new(dim=3, title='must not happen')\nnyx.set_param(name='w', value=1)",
+        &Limits::default(),
+        &opts(&r),
+    )
+    .unwrap();
     assert_eq!(e.call("project_info", &Value::Null).unwrap(), before);
     let _ = std::fs::remove_dir_all(&r);
 }
@@ -125,7 +154,17 @@ fn a_loop_that_never_ends_is_stopped_and_the_engine_goes_on() {
     let mut e = Engine::new();
     let r = root("loop");
     let t = std::time::Instant::now();
-    let err = host::run(&mut e, "t.nys", "while True:\n    pass\n", &Limits { seconds: 1.0, ..Limits::default() }, &opts(&r)).unwrap_err();
+    let err = host::run(
+        &mut e,
+        "t.nys",
+        "while True:\n    pass\n",
+        &Limits {
+            seconds: 1.0,
+            ..Limits::default()
+        },
+        &opts(&r),
+    )
+    .unwrap_err();
     assert!(t.elapsed().as_secs_f64() < 10.0, "took {:?}", t.elapsed());
     assert!(err.contains("imit") || err.contains("Timeout"), "{err}");
     e.call("project_new", &json!({ "dim": 2 })).unwrap();
@@ -137,25 +176,53 @@ fn a_loop_that_never_ends_is_stopped_and_the_engine_goes_on() {
 fn allocating_without_bound_ends_the_worker_not_the_engine() {
     let mut e = Engine::new();
     let r = root("memory");
-    for src in ["x = [0]\nwhile True:\n    x = x + x\n", "s = 'x'\nwhile True:\n    s = s + s\n", "len([0] * 10**12)"] {
-        let limits = Limits { memory_bytes: 64 << 20, seconds: 20.0, ..Limits::default() };
+    for src in [
+        "x = [0]\nwhile True:\n    x = x + x\n",
+        "s = 'x'\nwhile True:\n    s = s + s\n",
+        "len([0] * 10**12)",
+    ] {
+        let limits = Limits {
+            memory_bytes: 64 << 20,
+            seconds: 20.0,
+            ..Limits::default()
+        };
         let err = host::run(&mut e, "t.nys", src, &limits, &opts(&r)).unwrap_err();
         assert!(err.to_lowercase().contains("memory"), "{src}: {err}");
     }
     // this process is still here and the engine still answers
-    e.call("project_new", &json!({ "dim": 2, "title": "still alive" })).unwrap();
-    assert_eq!(e.call("project_info", &Value::Null).unwrap()["title"], "still alive");
+    e.call("project_new", &json!({ "dim": 2, "title": "still alive" }))
+        .unwrap();
+    assert_eq!(
+        e.call("project_info", &Value::Null).unwrap()["title"],
+        "still alive"
+    );
     let _ = std::fs::remove_dir_all(&r);
 }
 
 #[test]
 fn too_many_commands_deep_recursion_and_a_print_flood_are_stopped() {
-    let e = run_with("for i in range(1000):\n    nyx.project_info()\n", &Limits { calls: 50, ..Limits::default() }).unwrap_err();
-    assert!(e.contains("50") || e.to_lowercase().contains("suspension") || e.to_lowercase().contains("commands"), "{e}");
+    let e = run_with(
+        "for i in range(1000):\n    nyx.project_info()\n",
+        &Limits {
+            calls: 50,
+            ..Limits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("50")
+            || e.to_lowercase().contains("suspension")
+            || e.to_lowercase().contains("commands"),
+        "{e}"
+    );
     let e = run("def f(n):\n    return f(n + 1)\nf(0)\n").unwrap_err();
     assert!(e.contains("RecursionError"), "{e}");
     // output is capped, not fatal: the script ends by its time limit, with at most the cap printed
-    let l = Limits { seconds: 2.0, output_bytes: 10_000, ..Limits::default() };
+    let l = Limits {
+        seconds: 2.0,
+        output_bytes: 10_000,
+        ..Limits::default()
+    };
     let _ = run_with("while True:\n    print('x' * 1000)\n", &l);
 }
 
@@ -179,8 +246,12 @@ fn a_script_cannot_open_a_file_or_import_what_is_not_built_in() {
 fn the_clock_is_refused_and_random_is_seeded() {
     let e = run("import time\ntime.time()").unwrap_err();
     assert!(e.contains("no clock"), "{e}");
-    let a = run("import random\n[random.random() for _ in range(3)]").unwrap().value;
-    let b = run("import random\n[random.random() for _ in range(3)]").unwrap().value;
+    let a = run("import random\n[random.random() for _ in range(3)]")
+        .unwrap()
+        .value;
+    let b = run("import random\n[random.random() for _ in range(3)]")
+        .unwrap()
+        .value;
     assert_eq!(a, b, "random must give the same numbers in every run");
     // CPython's random.seed(0) sequence
     assert_eq!(a[0], json!(0.8444218515250481));
@@ -193,13 +264,29 @@ fn the_path_guard_keeps_a_scripts_files_in_its_folder() {
     let mut e = Engine::new();
     let o = opts(&r);
     // inside: a relative path is taken from the root
-    host::run(&mut e, "t.nys", "nyx.project_new(dim=2, title='g')\nnyx.project_save(path='model.nyx.json')", &Limits::default(), &o).unwrap();
+    host::run(
+        &mut e,
+        "t.nys",
+        "nyx.project_new(dim=2, title='g')\nnyx.project_save(path='model.nyx.json')",
+        &Limits::default(),
+        &o,
+    )
+    .unwrap();
     assert!(r.join("model.nyx.json").exists());
     // outside: refused, nothing written, the script can say why
-    for path in [outside.join("x.nyx.json").to_string_lossy().replace('\\', "/"), "../escaped.nyx.json".to_string()] {
+    for path in [
+        outside
+            .join("x.nyx.json")
+            .to_string_lossy()
+            .replace('\\', "/"),
+        "../escaped.nyx.json".to_string(),
+    ] {
         let src = format!("nyx.project_save(path={path:?})");
         let err = host::run(&mut e, "t.nys", &src, &Limits::default(), &o).unwrap_err();
-        assert!(err.contains("project_save") && err.contains("path"), "{err}");
+        assert!(
+            err.contains("project_save") && err.contains("path"),
+            "{err}"
+        );
     }
     assert!(!outside.join("x.nyx.json").exists());
     assert!(!r.parent().unwrap().join("escaped.nyx.json").exists());
@@ -213,7 +300,12 @@ fn the_path_guard_keeps_a_scripts_files_in_its_folder() {
 
 /// TE0 and TM0 of the strip, from the polarization rows
 fn modes(e: &mut Engine) -> (f64, f64) {
-    let pol = e.call("analyse", &json!({ "analysis": "polarization", "physics": "ems" })).unwrap();
+    let pol = e
+        .call(
+            "analyse",
+            &json!({ "analysis": "polarization", "physics": "ems" }),
+        )
+        .unwrap();
     let (mut te, mut tm) = (None, None);
     for row in pol["rows"].as_array().unwrap() {
         let class = row["report"]["class"].as_str().unwrap();
@@ -235,13 +327,31 @@ fn a_script_gives_the_same_numbers_as_the_same_commands() {
         c("project_new", json!({ "dim": 2, "title": "parity" }));
         c("set_param", json!({ "name": "w", "value": 5e-7 }));
         c("set_param", json!({ "name": "t", "value": 2.2e-7 }));
-        c("add_rect", json!({ "name": "box", "min": [-2.0e-6, -2.0e-6], "max": [2.0e-6, 0.0] }));
-        c("add_rect", json!({ "name": "clad", "min": [-2.0e-6, 0.0], "max": [2.0e-6, 2.0e-6] }));
-        c("add_rect", json!({ "name": "core", "min": ["-w/2", 0.0], "max": ["w/2", "t"] }));
-        c("add_overlay", json!({ "regions": [{ "name": "BOX", "input": "box" }, { "name": "Clad", "input": "clad" }, { "name": "Si", "input": "core" }] }));
-        c("add_physics", json!({ "physics": "ems", "study": "modes", "study_params": { "freq": 299792458.0 / 1.55e-6, "n_target": 2.9, "n_modes": 4 } }));
+        c(
+            "add_rect",
+            json!({ "name": "box", "min": [-2.0e-6, -2.0e-6], "max": [2.0e-6, 0.0] }),
+        );
+        c(
+            "add_rect",
+            json!({ "name": "clad", "min": [-2.0e-6, 0.0], "max": [2.0e-6, 2.0e-6] }),
+        );
+        c(
+            "add_rect",
+            json!({ "name": "core", "min": ["-w/2", 0.0], "max": ["w/2", "t"] }),
+        );
+        c(
+            "add_overlay",
+            json!({ "regions": [{ "name": "BOX", "input": "box" }, { "name": "Clad", "input": "clad" }, { "name": "Si", "input": "core" }] }),
+        );
+        c(
+            "add_physics",
+            json!({ "physics": "ems", "study": "modes", "study_params": { "freq": 299792458.0 / 1.55e-6, "n_target": 2.9, "n_modes": 4 } }),
+        );
         for (region, material) in [("BOX", "silica"), ("Clad", "silica"), ("Si", "silicon")] {
-            c("set_material", json!({ "physics": "ems", "region": region, "material": material }));
+            c(
+                "set_material",
+                json!({ "physics": "ems", "region": region, "material": material }),
+            );
         }
         c("set_mesh", json!({ "h": 4e-7, "adapt_scale": 0.4 }));
         c("solve_run", json!({ "physics": "ems", "wait": true }));
@@ -274,9 +384,25 @@ for row in pol["rows"]:
         tm = row["value"][0]
 {"te": te, "tm": tm}
 "#;
-    let out = run_with(src, &Limits { seconds: 60.0, ..Limits::default() }).unwrap();
-    assert_eq!(out.value["te"].as_f64().unwrap().to_bits(), te.to_bits(), "TE0 differs: script {} direct {te}", out.value["te"]);
-    assert_eq!(out.value["tm"].as_f64().unwrap().to_bits(), tm.to_bits(), "TM0 differs");
+    let out = run_with(
+        src,
+        &Limits {
+            seconds: 60.0,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        out.value["te"].as_f64().unwrap().to_bits(),
+        te.to_bits(),
+        "TE0 differs: script {} direct {te}",
+        out.value["te"]
+    );
+    assert_eq!(
+        out.value["tm"].as_f64().unwrap().to_bits(),
+        tm.to_bits(),
+        "TM0 differs"
+    );
 }
 
 /// A run made by a script keeps the script's text, with its hash in the file name, beside its results.
@@ -299,7 +425,11 @@ nyx.store_runs()
 "#;
     let mut e = Engine::new();
     let out = host::run(&mut e, "recorded.nys", src, &Limits::default(), &opts(&r)).unwrap();
-    assert!(out.value.to_string().contains("script"), "the run lists a script artifact: {}", out.value);
+    assert!(
+        out.value.to_string().contains("script"),
+        "the run lists a script artifact: {}",
+        out.value
+    );
     let mut found = Vec::new();
     let mut stack = vec![r.clone()];
     while let Some(d) = stack.pop() {
@@ -307,7 +437,12 @@ nyx.store_runs()
             let p = f.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.file_name().unwrap().to_string_lossy().starts_with("script-") {
+            } else if p
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("script-")
+            {
                 found.push(p);
             }
         }
@@ -317,8 +452,14 @@ nyx.store_runs()
     assert_eq!(text, src);
     // the file name holds the hash of the text: `script-` + 32 hex digits (blake3, as the store hashes everything) + `.nys`
     let name = found[0].file_name().unwrap().to_string_lossy().to_string();
-    let hash = name.strip_prefix("script-").and_then(|n| n.strip_suffix(".nys")).unwrap_or("");
-    assert!(hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+    let hash = name
+        .strip_prefix("script-")
+        .and_then(|n| n.strip_suffix(".nys"))
+        .unwrap_or("");
+    assert!(
+        hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+        "{name}"
+    );
     let _ = std::fs::remove_dir_all(&r);
 }
 
@@ -328,25 +469,61 @@ nyx.store_runs()
 #[test]
 #[ignore = "five minutes: the full strip sweep"]
 fn the_strip_sweep_sample_gives_the_numbers_of_the_same_commands() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/scripting-samples/strip_sweep.nys");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/scripting-samples/strip_sweep.nys");
     let src = std::fs::read_to_string(&path).unwrap();
     let mut e = Engine::new();
     let r = root("sample");
-    let out = host::run(&mut e, "strip_sweep.nys", &src, &Limits { seconds: 600.0, ..Limits::default() }, &opts(&r)).unwrap();
+    let out = host::run(
+        &mut e,
+        "strip_sweep.nys",
+        &src,
+        &Limits {
+            seconds: 600.0,
+            ..Limits::default()
+        },
+        &opts(&r),
+    )
+    .unwrap();
     let rows = out.value.as_array().unwrap();
     assert_eq!(rows.len(), 4, "{out:?}");
 
     // Replay the exact same workflow with direct `Engine::call` commands for 0-ULP parity on any OS/arch.
     let mut direct = Engine::new();
     let call = |eng: &mut Engine, name: &str, args: Value| -> Value {
-        eng.call(name, &args).unwrap_or_else(|err| panic!("{name}: {err}"))
+        eng.call(name, &args)
+            .unwrap_or_else(|err| panic!("{name}: {err}"))
     };
-    call(&mut direct, "project_new", json!({ "dim": 2, "title": "SOI strip width sweep" }));
-    call(&mut direct, "set_param", json!({ "name": "w", "value": 500e-9 }));
-    call(&mut direct, "set_param", json!({ "name": "t", "value": 220e-9 }));
-    call(&mut direct, "add_rect", json!({ "name": "box", "min": [-2.0e-6, -2.0e-6], "max": [2.0e-6, 0.0] }));
-    call(&mut direct, "add_rect", json!({ "name": "clad", "min": [-2.0e-6, 0.0], "max": [2.0e-6, 2.0e-6] }));
-    call(&mut direct, "add_rect", json!({ "name": "core", "min": ["-w/2", 0.0], "max": ["w/2", "t"] }));
+    call(
+        &mut direct,
+        "project_new",
+        json!({ "dim": 2, "title": "SOI strip width sweep" }),
+    );
+    call(
+        &mut direct,
+        "set_param",
+        json!({ "name": "w", "value": 500e-9 }),
+    );
+    call(
+        &mut direct,
+        "set_param",
+        json!({ "name": "t", "value": 220e-9 }),
+    );
+    call(
+        &mut direct,
+        "add_rect",
+        json!({ "name": "box", "min": [-2.0e-6, -2.0e-6], "max": [2.0e-6, 0.0] }),
+    );
+    call(
+        &mut direct,
+        "add_rect",
+        json!({ "name": "clad", "min": [-2.0e-6, 0.0], "max": [2.0e-6, 2.0e-6] }),
+    );
+    call(
+        &mut direct,
+        "add_rect",
+        json!({ "name": "core", "min": ["-w/2", 0.0], "max": ["w/2", "t"] }),
+    );
     call(
         &mut direct,
         "add_overlay",
@@ -358,18 +535,38 @@ fn the_strip_sweep_sample_gives_the_numbers_of_the_same_commands() {
         json!({ "physics": "ems", "study": "modes", "study_params": { "freq": 299_792_458.0 / 1.55e-6, "n_target": 2.9, "n_modes": 4 } }),
     );
     for (region, material) in [("BOX", "silica"), ("Clad", "silica"), ("Si", "silicon")] {
-        call(&mut direct, "set_material", json!({ "physics": "ems", "region": region, "material": material }));
+        call(
+            &mut direct,
+            "set_material",
+            json!({ "physics": "ems", "region": region, "material": material }),
+        );
     }
 
     let mut h = 200e-9;
-    call(&mut direct, "set_mesh", json!({ "h": h, "adapt_scale": 0.4 }));
-    call(&mut direct, "solve_run", json!({ "physics": "ems", "wait": true }));
+    call(
+        &mut direct,
+        "set_mesh",
+        json!({ "h": h, "adapt_scale": 0.4 }),
+    );
+    call(
+        &mut direct,
+        "solve_run",
+        json!({ "physics": "ems", "wait": true }),
+    );
     let (mut prev_te, _) = modes(&mut direct);
     let mut converged = false;
     while h > 25e-9 {
         h /= 2.0;
-        call(&mut direct, "set_mesh", json!({ "h": h, "adapt_scale": 0.4 }));
-        call(&mut direct, "solve_run", json!({ "physics": "ems", "wait": true }));
+        call(
+            &mut direct,
+            "set_mesh",
+            json!({ "h": h, "adapt_scale": 0.4 }),
+        );
+        call(
+            &mut direct,
+            "solve_run",
+            json!({ "physics": "ems", "wait": true }),
+        );
         let (cur_te, _) = modes(&mut direct);
         let d = (cur_te - prev_te).abs();
         prev_te = cur_te;
@@ -379,7 +576,11 @@ fn the_strip_sweep_sample_gives_the_numbers_of_the_same_commands() {
         }
     }
     assert!(converged, "direct replay failed to converge");
-    call(&mut direct, "set_mesh", json!({ "h": h * 2.0, "adapt_scale": 0.4 }));
+    call(
+        &mut direct,
+        "set_mesh",
+        json!({ "h": h * 2.0, "adapt_scale": 0.4 }),
+    );
 
     let physical_ref = [
         (400_u64, 2.22497_f64, 1.69023_f64),
@@ -388,18 +589,40 @@ fn the_strip_sweep_sample_gives_the_numbers_of_the_same_commands() {
         (700, 2.63912, 1.87189),
     ];
     for (row, (w, ref_te, ref_tm)) in rows.iter().zip(physical_ref) {
-        call(&mut direct, "set_param", json!({ "name": "w", "value": (w as f64) * 1e-9 }));
-        call(&mut direct, "solve_run", json!({ "physics": "ems", "wait": true }));
+        call(
+            &mut direct,
+            "set_param",
+            json!({ "name": "w", "value": (w as f64) * 1e-9 }),
+        );
+        call(
+            &mut direct,
+            "solve_run",
+            json!({ "physics": "ems", "wait": true }),
+        );
         let (te, tm) = modes(&mut direct);
         assert_eq!(row["w_nm"], w);
         let s_te = row["te0"].as_f64().unwrap();
         let s_tm = row["tm0"].as_f64().unwrap();
-        assert_eq!(s_te.to_bits(), te.to_bits(), "TE0 at {w} nm differs between script ({s_te}) and direct ({te})");
-        assert_eq!(s_tm.to_bits(), tm.to_bits(), "TM0 at {w} nm differs between script ({s_tm}) and direct ({tm})");
+        assert_eq!(
+            s_te.to_bits(),
+            te.to_bits(),
+            "TE0 at {w} nm differs between script ({s_te}) and direct ({te})"
+        );
+        assert_eq!(
+            s_tm.to_bits(),
+            tm.to_bits(),
+            "TM0 at {w} nm differs between script ({s_tm}) and direct ({tm})"
+        );
         // `strip_sweep.nys` converges `h` to `TOL = 2e-3`; check physical SOI dispersion within `5e-4`
         // while keeping strict 0-ULP `to_bits()` parity between script and direct engine commands above.
-        assert!((s_te - ref_te).abs() < 5e-4, "TE0 at {w} nm drifted from physical reference: {s_te} vs {ref_te}");
-        assert!((s_tm - ref_tm).abs() < 5e-4, "TM0 at {w} nm drifted from physical reference: {s_tm} vs {ref_tm}");
+        assert!(
+            (s_te - ref_te).abs() < 5e-4,
+            "TE0 at {w} nm drifted from physical reference: {s_te} vs {ref_te}"
+        );
+        assert!(
+            (s_tm - ref_tm).abs() < 5e-4,
+            "TM0 at {w} nm drifted from physical reference: {s_tm} vs {ref_tm}"
+        );
     }
     let _ = std::fs::remove_dir_all(&r);
 }

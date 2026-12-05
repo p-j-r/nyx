@@ -71,7 +71,10 @@ nyx.analyse(analysis="capacitance_matrix", physics="dfs")
 
     let root = temp_root("e2e");
     let mut e = Engine::new();
-    let opts = Options { root: root.clone(), worker: Some(worker()) };
+    let opts = Options {
+        root: root.clone(),
+        worker: Some(worker()),
+    };
     let limits = Limits::default();
     host::check(&mut e, "af_e2e.nys", script, &limits, &opts)
         .expect("Monty static check must accept all AF-1..AF-6 commands and kwargs");
@@ -79,11 +82,27 @@ nyx.analyse(analysis="capacitance_matrix", physics="dfs")
     let out = host::run(&mut e, "af_e2e.nys", script, &limits, &opts).unwrap();
     let v = &out.value;
     assert_eq!(v["terminals"], serde_json::json!(["c1", "c2"]));
-    assert!(v["maxwell_lower_matrix_F"].is_array(), "missing Prager-Synge lower matrix: {v}");
-    assert!(v["maxwell_upper_matrix_F"].is_array(), "missing Prager-Synge upper matrix: {v}");
-    assert!(v["conductance_matrix_S"].is_array(), "missing 13 GHz conductance matrix: {v}");
-    assert!(v["q_dielectric_matrix"].is_array(), "missing 13 GHz Q matrix: {v}");
-    assert_eq!(v["adapt_history"].as_array().unwrap().len(), 2, "expected 2 AMR passes: {v}");
+    assert!(
+        v["maxwell_lower_matrix_F"].is_array(),
+        "missing Prager-Synge lower matrix: {v}"
+    );
+    assert!(
+        v["maxwell_upper_matrix_F"].is_array(),
+        "missing Prager-Synge upper matrix: {v}"
+    );
+    assert!(
+        v["conductance_matrix_S"].is_array(),
+        "missing 13 GHz conductance matrix: {v}"
+    );
+    assert!(
+        v["q_dielectric_matrix"].is_array(),
+        "missing 13 GHz Q matrix: {v}"
+    );
+    assert_eq!(
+        v["adapt_history"].as_array().unwrap().len(),
+        2,
+        "expected 2 AMR passes: {v}"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -125,15 +144,24 @@ nyx.pml_diagnostics()
 
     let root = temp_root("pml_e2e");
     let mut e = Engine::new();
-    let opts = Options { root: root.clone(), worker: Some(worker()) };
+    let opts = Options {
+        root: root.clone(),
+        worker: Some(worker()),
+    };
     let limits = Limits::default();
     host::check(&mut e, "pml_e2e.nys", script, &limits, &opts)
         .expect("Monty static check must accept add_absorbing_layer, set_mesh(pml_mode=...), add_pml_conditions, and pml_diagnostics");
 
     let out = host::run(&mut e, "pml_e2e.nys", script, &limits, &opts).unwrap();
     let v = &out.value;
-    assert!(v["element_counts"]["quad"].as_u64().unwrap_or(0) > 0, "expected structured Quad elements: {v}");
-    assert!(v["min_pml_scaled_jacobian"].as_f64().unwrap_or(0.0) > 0.5, "expected positive PML Jacobian: {v}");
+    assert!(
+        v["element_counts"]["quad"].as_u64().unwrap_or(0) > 0,
+        "expected structured Quad elements: {v}"
+    );
+    assert!(
+        v["min_pml_scaled_jacobian"].as_f64().unwrap_or(0.0) > 0.5,
+        "expected positive PML Jacobian: {v}"
+    );
     assert_eq!(v["s_dist_bounds"], serde_json::json!([0.0, 1.0]), "{v}");
 
     let _ = std::fs::remove_dir_all(&root);

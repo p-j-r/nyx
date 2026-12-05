@@ -31,7 +31,10 @@ pub struct Cocr<T: Scalar> {
 
 impl<T: Scalar> Cocr<T> {
     pub fn new(opts: CocrOptions) -> Self {
-        Self { opts, _p: Default::default() }
+        Self {
+            opts,
+            _p: Default::default(),
+        }
     }
 
     pub fn solve<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(

@@ -30,7 +30,10 @@ pub fn validate_pml_ray_invariance(ev: &Evaluated) -> Result<(), String> {
     let tol = (1e-5 * ev.bounds().diagonal()).max(1e-12);
 
     // 1. Validate Spherical PMLs
-    let spherical: Vec<_> = pml.iter().filter(|p| p.coord == PmlCoordKind::Spherical).collect();
+    let spherical: Vec<_> = pml
+        .iter()
+        .filter(|p| p.coord == PmlCoordKind::Spherical)
+        .collect();
     if !spherical.is_empty() {
         let p0 = spherical[0];
         let center = p0.center;
@@ -53,7 +56,9 @@ pub fn validate_pml_ray_invariance(ev: &Evaluated) -> Result<(), String> {
                 let d_max = [sb.lo[0], sb.hi[0]]
                     .into_iter()
                     .flat_map(|x| {
-                        [sb.lo[1], sb.hi[1]].into_iter().map(move |y| (x - center[0]).hypot(y - center[1]))
+                        [sb.lo[1], sb.hi[1]]
+                            .into_iter()
+                            .map(move |y| (x - center[0]).hypot(y - center[1]))
                     })
                     .fold(0.0_f64, f64::max);
                 d_max >= r_slice - tol
@@ -62,8 +67,12 @@ pub fn validate_pml_ray_invariance(ev: &Evaluated) -> Result<(), String> {
         let mut non_radial_2d = false;
         if dim == 2 && parents.len() > 1 {
             for (ei, e) in cx.edges.iter().enumerate() {
-                let (Some(l), Some(r)) = (e.left, e.right) else { continue };
-                if cx.regions[l as usize].kind == RegionKind::Pml || cx.regions[r as usize].kind == RegionKind::Pml {
+                let (Some(l), Some(r)) = (e.left, e.right) else {
+                    continue;
+                };
+                if cx.regions[l as usize].kind == RegionKind::Pml
+                    || cx.regions[r as usize].kind == RegionKind::Pml
+                {
                     continue;
                 }
                 let (c_curve, t0, t1) = cx.curve_of(ei as u32);
@@ -114,7 +123,10 @@ pub fn validate_pml_ray_invariance(ev: &Evaluated) -> Result<(), String> {
     }
 
     // 2. Validate Cylindrical PMLs
-    let cylindrical: Vec<_> = pml.iter().filter(|p| p.coord == PmlCoordKind::Cylindrical && p.r_in > 0.0).collect();
+    let cylindrical: Vec<_> = pml
+        .iter()
+        .filter(|p| p.coord == PmlCoordKind::Cylindrical && p.r_in > 0.0)
+        .collect();
     if !cylindrical.is_empty() {
         let p0 = cylindrical[0];
         let center = p0.center;
@@ -124,15 +136,19 @@ pub fn validate_pml_ray_invariance(ev: &Evaluated) -> Result<(), String> {
             if p0.axis[1].abs() > 0.9 {
                 let mut non_radial_2d = false;
                 for (ei, e) in cx.edges.iter().enumerate() {
-                    let (Some(l), Some(r)) = (e.left, e.right) else { continue };
-                    if cx.regions[l as usize].kind == RegionKind::Pml || cx.regions[r as usize].kind == RegionKind::Pml
+                    let (Some(l), Some(r)) = (e.left, e.right) else {
+                        continue;
+                    };
+                    if cx.regions[l as usize].kind == RegionKind::Pml
+                        || cx.regions[r as usize].kind == RegionKind::Pml
                     {
                         continue;
                     }
                     let (c_curve, t0, t1) = cx.curve_of(ei as u32);
                     let p_start = cx.wv([c_curve.eval(t0)[0], c_curve.eval(t0)[1], 0.0]);
                     let p_end = cx.wv([c_curve.eval(t1)[0], c_curve.eval(t1)[1], 0.0]);
-                    let d_start = ((p_start[0] - center[0]).hypot(p_start[2] - center[2]) - r_in).abs();
+                    let d_start =
+                        ((p_start[0] - center[0]).hypot(p_start[2] - center[2]) - r_in).abs();
                     let d_end = ((p_end[0] - center[0]).hypot(p_end[2] - center[2]) - r_in).abs();
                     if d_start <= tol || d_end <= tol {
                         let p_hit = if d_start <= tol { p_start } else { p_end };
@@ -178,8 +194,14 @@ pub fn validate_pml_ray_invariance(ev: &Evaluated) -> Result<(), String> {
                 .collect();
 
             if !barrel_edges.is_empty() {
-                let z_min = cylindrical.iter().map(|p| p.z_range[0]).fold(f64::INFINITY, f64::min);
-                let z_max = cylindrical.iter().map(|p| p.z_range[1]).fold(f64::NEG_INFINITY, f64::max);
+                let z_min = cylindrical
+                    .iter()
+                    .map(|p| p.z_range[0])
+                    .fold(f64::INFINITY, f64::min);
+                let z_max = cylindrical
+                    .iter()
+                    .map(|p| p.z_range[1])
+                    .fold(f64::NEG_INFINITY, f64::max);
                 for l in &st.layers {
                     if l.z1 <= z_min + tol || l.z0 >= z_max - tol {
                         continue;
@@ -211,7 +233,10 @@ pub fn validate_pml_ray_invariance(ev: &Evaluated) -> Result<(), String> {
                     let mid = curve.eval(0.5 * (oe.t0 + oe.t1));
                     let r_dir = sub2(mid, c2);
                     let d = r_dir[0].hypot(r_dir[1]).max(1e-30);
-                    let p2 = [mid[0] - 4.0 * tol * r_dir[0] / d, mid[1] - 4.0 * tol * r_dir[1] / d];
+                    let p2 = [
+                        mid[0] - 4.0 * tol * r_dir[0] / d,
+                        mid[1] - 4.0 * tol * r_dir[1] / d,
+                    ];
                     let hit = s.expr.eval(&|pi| scene.prims[pi].sdf_near(p2, 0.0) < 0.0);
                     if hit {
                         n_in += 1;
@@ -221,7 +246,10 @@ pub fn validate_pml_ray_invariance(ev: &Evaluated) -> Result<(), String> {
                 }
                 for k in 0..72 {
                     let th = std::f64::consts::TAU * (k as f64 + 0.5) / 72.0;
-                    let p2 = [c2[0] + (r_in - 4.0 * tol) * th.cos(), c2[1] + (r_in - 4.0 * tol) * th.sin()];
+                    let p2 = [
+                        c2[0] + (r_in - 4.0 * tol) * th.cos(),
+                        c2[1] + (r_in - 4.0 * tol) * th.sin(),
+                    ];
                     let hit = s.expr.eval(&|pi| scene.prims[pi].sdf_near(p2, 0.0) < 0.0);
                     if hit {
                         n_in += 1;

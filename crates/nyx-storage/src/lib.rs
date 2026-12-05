@@ -19,8 +19,8 @@ pub use writer::{
     append_solved_mode_in_place, init_nyx_packed_streaming, write_nyx_packed, write_nyx_v3, write_results_v4,
 };
 pub use xdmf::{
-    generate_direct_xdmf, generate_results_xdmf, viz_link_name, write_direct_xdmf, write_results_xdmf,
-    XdmfFieldRef, XdmfPhysicsGrid, XdmfSolutionGrid, XdmfTarget,
+    generate_direct_xdmf, generate_results_xdmf, viz_link_name, write_direct_xdmf, write_results_xdmf, XdmfFieldRef,
+    XdmfPhysicsGrid, XdmfSolutionGrid, XdmfTarget,
 };
 
 /// Dataset storage layout for FEM cell and nodal fields.

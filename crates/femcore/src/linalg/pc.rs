@@ -18,7 +18,12 @@ impl<T: Scalar> Jacobi<T> {
 
     /// From the diagonal alone, for operators that are never assembled (see [`crate::linalg::matfree`]).
     pub fn from_diagonal(diag: Vec<T>) -> Self {
-        Self { inv: diag.into_iter().map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d }).collect() }
+        Self {
+            inv: diag
+                .into_iter()
+                .map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d })
+                .collect(),
+        }
     }
 }
 

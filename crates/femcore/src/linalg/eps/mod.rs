@@ -20,7 +20,7 @@ pub use krylov_schur::krylov_schur;
 
 use crate::linalg::basis::Basis;
 use crate::linalg::dense::DenseError;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 
 /// Which eigenvalues of the operator handed to the solver to compute (SLEPc `EPSWhich`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

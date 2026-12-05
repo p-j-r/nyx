@@ -45,8 +45,19 @@ impl Os {
 
 impl Env {
     pub fn detect() -> Result<Env, String> {
-        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let home = var("USERPROFILE").or_else(|| var("HOME")).ok_or("cannot find the home folder (USERPROFILE or HOME)")?;
-        Ok(Env { home, appdata: var("APPDATA"), local_appdata: var("LOCALAPPDATA"), os: Os::current() })
+        let var = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let home = var("USERPROFILE")
+            .or_else(|| var("HOME"))
+            .ok_or("cannot find the home folder (USERPROFILE or HOME)")?;
+        Ok(Env {
+            home,
+            appdata: var("APPDATA"),
+            local_appdata: var("LOCALAPPDATA"),
+            os: Os::current(),
+        })
     }
 }

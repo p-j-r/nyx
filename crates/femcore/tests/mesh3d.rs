@@ -12,11 +12,16 @@ use std::f64::consts::PI;
 fn det6(p: [[f64; 3]; 4]) -> f64 {
     let s = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let (u, v, w) = (s(p[1], p[0]), s(p[2], p[0]), s(p[3], p[0]));
-    u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0])
+    u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0])
+        + u[2] * (v[0] * w[1] - v[1] * w[0])
 }
 
 fn pt(m: &femcore::mesh::SimplexMesh, v: u32) -> [f64; 3] {
-    [m.points[3 * v as usize], m.points[3 * v as usize + 1], m.points[3 * v as usize + 2]]
+    [
+        m.points[3 * v as usize],
+        m.points[3 * v as usize + 1],
+        m.points[3 * v as usize + 2],
+    ]
 }
 
 /// Volume of the cells of every domain label; every cell must be positively oriented.
@@ -37,10 +42,22 @@ fn areas(g: &MeshedGeom) -> HashMap<i32, f64> {
     let m = &g.mesh;
     let mut out: HashMap<i32, f64> = HashMap::new();
     for f in 0..m.n_facets() {
-        let (a, b, c) = (pt(m, m.facets[3 * f]), pt(m, m.facets[3 * f + 1]), pt(m, m.facets[3 * f + 2]));
-        let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
-        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-        *out.entry(m.facet_labels[f]).or_default() += 0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let (a, b, c) = (
+            pt(m, m.facets[3 * f]),
+            pt(m, m.facets[3 * f + 1]),
+            pt(m, m.facets[3 * f + 2]),
+        );
+        let (u, v) = (
+            [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+            [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+        );
+        let n = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        *out.entry(m.facet_labels[f]).or_default() +=
+            0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
     }
     out
 }
@@ -62,17 +79,28 @@ fn assert_conforming(g: &MeshedGeom) {
             faces.entry(key(f[0], f[1], f[2])).or_default().push(c);
         }
     }
-    assert!(faces.values().all(|v| v.len() <= 2), "a face is shared by more than two cells");
+    assert!(
+        faces.values().all(|v| v.len() <= 2),
+        "a face is shared by more than two cells"
+    );
     let mut expected: Vec<[u32; 3]> = faces
         .iter()
         .filter(|(_, v)| v.len() == 1 || m.cell_labels[v[0]] != m.cell_labels[v[1]])
         .map(|(k, _)| *k)
         .collect();
     expected.sort_unstable();
-    let mut got: Vec<[u32; 3]> = (0..m.n_facets()).map(|f| key(m.facets[3 * f], m.facets[3 * f + 1], m.facets[3 * f + 2])).collect();
+    let mut got: Vec<[u32; 3]> = (0..m.n_facets())
+        .map(|f| key(m.facets[3 * f], m.facets[3 * f + 1], m.facets[3 * f + 2]))
+        .collect();
     got.sort_unstable();
-    assert_eq!(got, expected, "the boundary facets are not the faces of the void and of the interfaces");
-    assert!(m.cell_labels.iter().all(|&l| l >= 1) && m.facet_labels.iter().all(|&l| l >= 1), "labels are 1-based");
+    assert_eq!(
+        got, expected,
+        "the boundary facets are not the faces of the void and of the interfaces"
+    );
+    assert!(
+        m.cell_labels.iter().all(|&l| l >= 1) && m.facet_labels.iter().all(|&l| l >= 1),
+        "labels are 1-based"
+    );
 }
 
 fn rel(a: f64, b: f64) -> f64 {
@@ -100,15 +128,29 @@ fn a_sphere_in_a_box_is_meshed_with_two_domains_and_the_model_labels() {
     // the lattice follows the box exactly; the ball is piecewise linear
     assert!(rel(v[&air] + v[&ball], 64.0) < 1e-9, "{v:?}");
     let v_ball = 4.0 / 3.0 * PI * r.powi(3);
-    println!("sphere in box: {} cells, volume error {:.2e}", g.mesh.n_cells(), rel(v[&ball], v_ball));
-    assert!(rel(v[&ball], v_ball) < 0.025, "ball volume {} vs {v_ball}", v[&ball]);
+    println!(
+        "sphere in box: {} cells, volume error {:.2e}",
+        g.mesh.n_cells(),
+        rel(v[&ball], v_ball)
+    );
+    assert!(
+        rel(v[&ball], v_ball) < 0.025,
+        "ball volume {} vs {v_ball}",
+        v[&ball]
+    );
     let a = areas(&g);
     let iface = g.boundary("air|ball");
     assert_eq!(iface.len(), 1);
     let area = a[&iface[0]];
-    assert!(rel(area, 4.0 * PI * r * r) < 0.03, "sphere area {area} vs {}", 4.0 * PI * r * r);
+    assert!(
+        rel(area, 4.0 * PI * r * r) < 0.03,
+        "sphere area {area} vs {}",
+        4.0 * PI * r * r
+    );
     // the six faces of the box have their own labels and their exact area
-    for name in ["air.xmin", "air.xmax", "air.ymin", "air.ymax", "air.zmin", "air.zmax"] {
+    for name in [
+        "air.xmin", "air.xmax", "air.ymin", "air.ymax", "air.zmin", "air.zmax",
+    ] {
         let l = g.boundary(name);
         assert_eq!(l.len(), 1, "{name}");
         assert!(rel(a[&l[0]], 16.0) < 1e-9, "{name}: {}", a[&l[0]]);
@@ -125,10 +167,16 @@ fn a_sphere_in_a_box_is_meshed_with_two_domains_and_the_model_labels() {
         }
         for k in 0..3 {
             let p = pt(m, m.facets[3 * f + k]);
-            worst = worst.max((((p[0] - 2.0).powi(2) + (p[1] - 2.0).powi(2) + (p[2] - 2.0).powi(2)).sqrt() - r).abs());
+            worst = worst.max(
+                (((p[0] - 2.0).powi(2) + (p[1] - 2.0).powi(2) + (p[2] - 2.0).powi(2)).sqrt() - r)
+                    .abs(),
+            );
         }
     }
-    assert!(worst < 1e-9, "a vertex of the interface is {worst} off the sphere");
+    assert!(
+        worst < 1e-9,
+        "a vertex of the interface is {worst} off the sphere"
+    );
 }
 
 #[test]
@@ -155,14 +203,29 @@ fn a_torus_matches_its_closed_form_volume_and_area() {
     let v = volumes(&g);
     let (ring_l, vac_l) = (g.domain("ring").unwrap(), g.domain("vacuum").unwrap());
     let v_torus = 2.0 * PI * PI * big * small * small;
-    println!("torus: volume error {:.2e}, area error {:.2e}", rel(v[&ring_l], v_torus), rel(areas(&g)[&g.boundary("ring|vacuum")[0]], 4.0 * PI * PI * big * small));
-    assert!(rel(v[&ring_l], v_torus) < 0.03, "torus volume {} vs {v_torus}", v[&ring_l]);
+    println!(
+        "torus: volume error {:.2e}, area error {:.2e}",
+        rel(v[&ring_l], v_torus),
+        rel(
+            areas(&g)[&g.boundary("ring|vacuum")[0]],
+            4.0 * PI * PI * big * small
+        )
+    );
+    assert!(
+        rel(v[&ring_l], v_torus) < 0.03,
+        "torus volume {} vs {v_torus}",
+        v[&ring_l]
+    );
     assert!(rel(v[&ring_l] + v[&vac_l], 64.0) < 1e-9);
     let a = areas(&g);
     let surf = g.boundary("ring|vacuum");
     assert_eq!(surf.len(), 1);
     let s_torus = 4.0 * PI * PI * big * small;
-    assert!(rel(a[&surf[0]], s_torus) < 0.04, "torus area {} vs {s_torus}", a[&surf[0]]);
+    assert!(
+        rel(a[&surf[0]], s_torus) < 0.04,
+        "torus area {} vs {s_torus}",
+        a[&surf[0]]
+    );
     // the vertices of the surface are on the torus
     let mesh = &g.mesh;
     for f in 0..mesh.n_facets() {
@@ -188,7 +251,10 @@ fn a_cavity_in_a_hole_host_has_one_domain_and_one_boundary() {
     let a = areas(&g);
     assert!(rel(v[&1], 4.0 / 3.0 * PI * 0.05f64.powi(3)) < 0.02, "{v:?}");
     assert!(rel(a[&1], 4.0 * PI * 0.05f64.powi(2)) < 0.03, "{a:?}");
-    assert!(g.mesh.exterior_facets().iter().all(|&e| e), "every facet of a cavity touches the void");
+    assert!(
+        g.mesh.exterior_facets().iter().all(|&e| e),
+        "every facet of a cavity touches the void"
+    );
 }
 
 #[test]
@@ -197,7 +263,13 @@ fn a_size_rule_on_a_region_refines_it_and_keeps_the_surface_exact() {
     let host = m.box_("air", (0.0, 0.0, 0.0), (4.0, 4.0, 4.0));
     let ball = m.sphere("ball", (2.0, 2.0, 2.0), 0.9);
     m.overlay(&[("air", host), ("ball", ball)]);
-    m.size("fine ball", Selector::parse("region(ball)").unwrap(), Some(0.15.into()), None, None);
+    m.size(
+        "fine ball",
+        Selector::parse("region(ball)").unwrap(),
+        Some(0.15.into()),
+        None,
+        None,
+    );
     let coarse = {
         let mut c = m.list.clone();
         c.features.retain(|f| f.name != "fine ball");
@@ -206,7 +278,12 @@ fn a_size_rule_on_a_region_refines_it_and_keeps_the_surface_exact() {
     let fine = mesh_model(&m.list, &MeshPlan::simple(0.5)).unwrap();
     assert_conforming(&fine);
     let count = |g: &MeshedGeom, l: i32| g.mesh.cell_labels.iter().filter(|&&x| x == l).count();
-    assert!(count(&fine, 2) > 4 * count(&coarse, 2), "{} vs {}", count(&fine, 2), count(&coarse, 2));
+    assert!(
+        count(&fine, 2) > 4 * count(&coarse, 2),
+        "{} vs {}",
+        count(&fine, 2),
+        count(&coarse, 2)
+    );
     let v = volumes(&fine);
     assert!(rel(v[&1] + v[&2], 64.0) < 1e-9, "{v:?}");
     assert!(rel(v[&2], 4.0 / 3.0 * PI * 0.9f64.powi(3)) < 0.01, "{v:?}");
@@ -227,5 +304,8 @@ fn the_adaptive_mesher_and_structured_pml_work_in_3d_and_the_2d_only_options_are
     let mut plan = MeshPlan::simple(0.3);
     plan.pml = femcore::meshing::PmlMode::Structured;
     let plain = mesh_model(&m.list, &MeshPlan::simple(0.3)).unwrap();
-    assert_eq!(mesh_model(&m.list, &plan).unwrap().mesh.n_cells(), plain.mesh.n_cells());
+    assert_eq!(
+        mesh_model(&m.list, &plan).unwrap().mesh.n_cells(),
+        plain.mesh.n_cells()
+    );
 }

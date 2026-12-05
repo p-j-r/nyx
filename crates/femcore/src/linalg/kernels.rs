@@ -9,7 +9,7 @@
 //!
 //! No kernel uses FMA, so results are also identical across CPUs.
 
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 
 /// Lanes per accumulator group in the dot kernels.
 const LANES: usize = 4;
@@ -36,7 +36,15 @@ pub trait Kernels: Sized + Copy {
     /// `portable-kernels` feature is on (see [`crate::linalg::faer_glue`]). The portable form is the
     /// definition; the GEMM may differ in the last bits (FMA, blocking) but, being applied per
     /// fixed row tile on one thread, never depends on the thread count.
-    fn k_tile_mult(src: &[Self], len: usize, nrows: usize, q: &[Self], ldq: usize, ncols: usize, out: &mut [Self]);
+    fn k_tile_mult(
+        src: &[Self],
+        len: usize,
+        nrows: usize,
+        q: &[Self],
+        ldq: usize,
+        ncols: usize,
+        out: &mut [Self],
+    );
 }
 
 #[cfg_attr(not(any(test, feature = "portable-kernels")), allow(dead_code))]
@@ -107,7 +115,12 @@ fn combine_generic<T: Scalar>(data: &[T], n: usize, s: usize, c: &[T], w: &mut [
     let col = |j: usize| &data[j * n + s..j * n + s + len];
     let mut j = 0;
     while j + 4 <= c.len() {
-        let (c0, c1, c2, c3) = (c[j].scale(sign), c[j + 1].scale(sign), c[j + 2].scale(sign), c[j + 3].scale(sign));
+        let (c0, c1, c2, c3) = (
+            c[j].scale(sign),
+            c[j + 1].scale(sign),
+            c[j + 2].scale(sign),
+            c[j + 3].scale(sign),
+        );
         let (v0, v1, v2, v3) = (col(j), col(j + 1), col(j + 2), col(j + 3));
         for i in 0..len {
             // Fixed association order: ((w + c0 v0) + c1 v1) + ... would serialise the dependency
@@ -182,13 +195,18 @@ mod tests {
 
     fn rv<T: Scalar>(n: usize, seed: u64) -> Vec<T> {
         let mut r = SplitMix64::new(seed);
-        (0..n).map(|_| T::from_parts(r.next_signed(), r.next_signed())).collect()
+        (0..n)
+            .map(|_| T::from_parts(r.next_signed(), r.next_signed()))
+            .collect()
     }
 
     fn check<T: Scalar>() {
         for &n in &[0usize, 1, 3, 4, 5, 17, 1000] {
             let (x, y) = (rv::<T>(n, 1), rv::<T>(n, 2));
-            let want_c = x.iter().zip(&y).fold(T::ZERO, |a, (p, q)| a + p.conj() * *q);
+            let want_c = x
+                .iter()
+                .zip(&y)
+                .fold(T::ZERO, |a, (p, q)| a + p.conj() * *q);
             let want_u = x.iter().zip(&y).fold(T::ZERO, |a, (p, q)| a + *p * *q);
             assert!((T::k_dotc(&x, &y) - want_c).modulus() < 1e-12 * (1.0 + want_c.modulus()));
             assert!((T::k_dotu(&x, &y) - want_u).modulus() < 1e-12 * (1.0 + want_u.modulus()));

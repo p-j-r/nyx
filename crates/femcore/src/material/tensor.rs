@@ -16,7 +16,10 @@ pub enum TensorProp {
     Scalar(f64),
     Diagonal([f64; 3]),
     /// `perp` in the crystal xy plane, `par` along the crystal z axis
-    Uniaxial { perp: f64, par: f64 },
+    Uniaxial {
+        perp: f64,
+        par: f64,
+    },
     /// xx, yy, zz, yz, xz, xy
     Symmetric([f64; 6]),
 }
@@ -37,8 +40,12 @@ impl TensorProp {
         match *self {
             TensorProp::Scalar(v) => [[v, 0.0, 0.0], [0.0, v, 0.0], [0.0, 0.0, v]],
             TensorProp::Diagonal([x, y, z]) => [[x, 0.0, 0.0], [0.0, y, 0.0], [0.0, 0.0, z]],
-            TensorProp::Uniaxial { perp, par } => [[perp, 0.0, 0.0], [0.0, perp, 0.0], [0.0, 0.0, par]],
-            TensorProp::Symmetric([xx, yy, zz, yz, xz, xy]) => [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]],
+            TensorProp::Uniaxial { perp, par } => {
+                [[perp, 0.0, 0.0], [0.0, perp, 0.0], [0.0, 0.0, par]]
+            }
+            TensorProp::Symmetric([xx, yy, zz, yz, xz, xy]) => {
+                [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]
+            }
         }
     }
 
@@ -60,7 +67,14 @@ impl TensorProp {
             TensorProp::Scalar(v) => super::Tensor::Diagonal { x: v, y: v, z: v },
             TensorProp::Diagonal([x, y, z]) => super::Tensor::Diagonal { x, y, z },
             TensorProp::Uniaxial { perp, par } => super::Tensor::Uniaxial { perp, par },
-            TensorProp::Symmetric([xx, yy, zz, yz, xz, xy]) => super::Tensor::Symmetric { xx, yy, zz, xy, yz, xz },
+            TensorProp::Symmetric([xx, yy, zz, yz, xz, xy]) => super::Tensor::Symmetric {
+                xx,
+                yy,
+                zz,
+                xy,
+                yz,
+                xz,
+            },
         }
     }
 
@@ -68,7 +82,9 @@ impl TensorProp {
     pub fn check(&self, req: Requirement, label: &str) -> Result<(), String> {
         let m = self.matrix();
         if m.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(format!("the {label} contains a value that is not a finite number"));
+            return Err(format!(
+                "the {label} contains a value that is not a finite number"
+            ));
         }
         let e = self.principal_values();
         let tiny = 1e-12 * e[2].abs().max(e[0].abs()).max(f64::MIN_POSITIVE);
@@ -89,7 +105,10 @@ impl TensorProp {
         };
         match tree {
             Tree::Num(x) => Ok(TensorProp::Scalar(*x)),
-            Tree::Uniaxial(perp, par) => Ok(TensorProp::Uniaxial { perp: *perp, par: *par }),
+            Tree::Uniaxial(perp, par) => Ok(TensorProp::Uniaxial {
+                perp: *perp,
+                par: *par,
+            }),
             Tree::List(l) => {
                 let flat: Option<Vec<f64>> = l.iter().map(num).collect();
                 match (flat, l.len()) {
@@ -123,8 +142,16 @@ impl TensorProp {
     }
 
     /// Reads `key` of the section, converts to SI, checks the requirement.
-    pub fn read(s: &mut Section, key: &str, dim: Dim, req: Requirement, label: &str) -> Result<Option<TensorProp>, MaterialError> {
-        let Some(tree) = s.quantities(key, dim, None)? else { return Ok(None) };
+    pub fn read(
+        s: &mut Section,
+        key: &str,
+        dim: Dim,
+        req: Requirement,
+        label: &str,
+    ) -> Result<Option<TensorProp>, MaterialError> {
+        let Some(tree) = s.quantities(key, dim, None)? else {
+            return Ok(None);
+        };
         let t = Self::from_tree(s, key, &tree)?;
         t.check(req, label).map_err(|m| s.err(key, m))?;
         Ok(Some(t))
@@ -172,11 +199,7 @@ pub fn rotate_axial_vector(g: &[f64; 3], r: &M3) -> [f64; 3] {
 /// $(G_\times)_{xy} = -g_z$, $(G_\times)_{yx} = +g_z$, $(G_\times)_{xz} = +g_y$,
 /// $(G_\times)_{zx} = -g_y$, $(G_\times)_{yz} = -g_x$, $(G_\times)_{zy} = +g_x$.
 pub fn skew_from_axial(g: &[f64; 3]) -> M3 {
-    [
-        [0.0, -g[2], g[1]],
-        [g[2], 0.0, -g[0]],
-        [-g[1], g[0], 0.0],
-    ]
+    [[0.0, -g[2], g[1]], [g[2], 0.0, -g[0]], [-g[1], g[0], 0.0]]
 }
 
 /// Extract the axial vector $\mathbf{g} = (g_x, g_y, g_z)$ from the skew-symmetric part
@@ -213,7 +236,10 @@ pub fn read_axial_vec3(s: &mut Section, key: &str) -> Result<Option<[f64; 3]>, M
             }
             Ok(Some([gx, gy, gz]))
         }
-        _ => Err(s.err(key, "must be a 3-element axial vector [gx, gy, gz] or a scalar gz")),
+        _ => Err(s.err(
+            key,
+            "must be a 3-element axial vector [gx, gy, gz] or a scalar gz",
+        )),
     }
 }
 
@@ -224,7 +250,9 @@ mod tests {
     #[test]
     fn negative_permittivity_is_refused_in_words() {
         let t = TensorProp::Diagonal([2.0, -1.0, 3.0]);
-        let e = t.check(Requirement::PositiveDefinite, "permittivity").unwrap_err();
+        let e = t
+            .check(Requirement::PositiveDefinite, "permittivity")
+            .unwrap_err();
         assert!(e.contains("permittivity") && e.contains("positive"), "{e}");
         assert!(t.check(Requirement::SymmetricOnly, "expansion").is_ok());
     }

@@ -6,16 +6,24 @@
 //! `cargo run --release --example ordering_study`
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::perm::PermRef;
+use faer::sparse::linalg::cholesky::{
+    factorize_symbolic_cholesky, CholeskySymbolicParams, SymmetricOrdering,
+};
 use faer::sparse::SparseColMatRef;
 use faer::sparse::SymbolicSparseColMatRef;
-use faer::sparse::linalg::cholesky::{CholeskySymbolicParams, SymmetricOrdering, factorize_symbolic_cholesky};
 use faer::{Par, Side};
-use femcore::linalg::Csr;
 use femcore::linalg::csr::{laplacian_2d, laplacian_3d};
+use femcore::linalg::Csr;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-fn bfs_levels(adj: &[Vec<u32>], nodes: &[usize], mark: &mut [u32], id: u32, start: usize) -> Vec<Vec<usize>> {
+fn bfs_levels(
+    adj: &[Vec<u32>],
+    nodes: &[usize],
+    mark: &mut [u32],
+    id: u32,
+    start: usize,
+) -> Vec<Vec<usize>> {
     let mut seen = std::collections::HashSet::new();
     let mut levels: Vec<Vec<usize>> = vec![vec![start]];
     seen.insert(start);
@@ -38,7 +46,13 @@ fn bfs_levels(adj: &[Vec<u32>], nodes: &[usize], mark: &mut [u32], id: u32, star
 }
 
 /// Appends an elimination order of `nodes` (subdomains first, separator last).
-fn nested_dissection(adj: &[Vec<u32>], nodes: Vec<usize>, mark: &mut [u32], next_id: &mut u32, out: &mut Vec<usize>) {
+fn nested_dissection(
+    adj: &[Vec<u32>],
+    nodes: Vec<usize>,
+    mark: &mut [u32],
+    next_id: &mut u32,
+    out: &mut Vec<usize>,
+) {
     if nodes.len() <= 100 {
         out.extend(nodes);
         return;
@@ -99,11 +113,25 @@ fn study(name: &str, a: &Csr<f64>) {
         }
         col_ptr.push(row_idx.len() as u32);
     }
-    let adj: Vec<Vec<u32>> =
-        (0..n).map(|i| a.row(i).0.iter().copied().filter(|&c| c as usize != i).collect()).collect();
+    let adj: Vec<Vec<u32>> = (0..n)
+        .map(|i| {
+            a.row(i)
+                .0
+                .iter()
+                .copied()
+                .filter(|&c| c as usize != i)
+                .collect()
+        })
+        .collect();
     let mut order = Vec::with_capacity(n);
     let t = Instant::now();
-    nested_dissection(&adj, (0..n).collect(), &mut vec![0u32; n], &mut 0, &mut order);
+    nested_dissection(
+        &adj,
+        (0..n).collect(),
+        &mut vec![0u32; n],
+        &mut 0,
+        &mut order,
+    );
     let t_nd = t.elapsed().as_secs_f64();
     assert_eq!(order.len(), n);
     // PermRef: forward[new] = old
@@ -115,11 +143,18 @@ fn study(name: &str, a: &Csr<f64>) {
     let pattern = SymbolicSparseColMatRef::new_checked(n, n, &col_ptr, None, &row_idx);
     let run = |label: &str, ord: SymmetricOrdering<'_, u32>| {
         let t = Instant::now();
-        let sym = factorize_symbolic_cholesky(pattern, Side::Lower, ord, CholeskySymbolicParams::default()).unwrap();
+        let sym = factorize_symbolic_cholesky(
+            pattern,
+            Side::Lower,
+            ord,
+            CholeskySymbolicParams::default(),
+        )
+        .unwrap();
         let t_sym = t.elapsed().as_secs_f64();
         let mut lvals = vec![0.0f64; sym.len_val()];
         let mat = SparseColMatRef::new(pattern, &vals);
-        let mut mem = MemBuffer::new(sym.factorize_numeric_llt_scratch::<f64>(Par::Seq, Default::default()));
+        let mut mem =
+            MemBuffer::new(sym.factorize_numeric_llt_scratch::<f64>(Par::Seq, Default::default()));
         let t = Instant::now();
         sym.factorize_numeric_llt::<f64>(
             &mut lvals,

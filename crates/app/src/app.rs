@@ -75,7 +75,11 @@ pub enum Msg {
     /// the trial mesh of an edit (the number in the tuple is the edit it was made for, `Feedback::generation`)
     Size(Result<nyx_engine::preview::SizePreview, String>),
     /// the polarization of a result, with the result it was computed from
-    Polarization { physics: String, result: Arc<SolveResult>, analysis: Result<nyx_engine::analysis::ModeAnalysis, String> },
+    Polarization {
+        physics: String,
+        result: Arc<SolveResult>,
+        analysis: Result<nyx_engine::analysis::ModeAnalysis, String>,
+    },
 }
 
 pub struct App {
@@ -147,7 +151,8 @@ pub struct App {
     /// the last convergence check: its answer, whether one is running, and the settings of the next
     pub convergence: Option<Value>,
     /// the validated state of a physics as the engine last said it (the plot asks every frame; the state changes only with a solve, a check or an edit)
-    pub validated_cache: std::cell::RefCell<Option<(std::time::Instant, String, nyx_engine::validated::Validated)>>,
+    pub validated_cache:
+        std::cell::RefCell<Option<(std::time::Instant, String, nyx_engine::validated::Validated)>>,
     /// the results files being written on engine jobs (job id, path): they do not make the window busy, a failure is shown when they end
     pub exports: HashMap<u64, String>,
     /// run metadata `(wf_id, exp, rid, target)` for async `results.h5` export byte-size patching (`Y6`)
@@ -201,7 +206,10 @@ pub struct App {
 impl App {
     #[allow(dead_code)]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::new_in_workspace(cc, nyx_engine::facade::store::workspace::resolve_workspace_root())
+        Self::new_in_workspace(
+            cc,
+            nyx_engine::facade::store::workspace::resolve_workspace_root(),
+        )
     }
 
     pub fn new_in_workspace(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
@@ -307,7 +315,14 @@ impl App {
         app.refresh_connect();
         let first = examples::list().into_iter().next();
         let started = match first {
-            Some(e) => app.engine.call("project_open", &json!({ "path": e.path.to_str().unwrap_or_default() })).map(|_| ()).map_err(|e| e.to_string()),
+            Some(e) => app
+                .engine
+                .call(
+                    "project_open",
+                    &json!({ "path": e.path.to_str().unwrap_or_default() }),
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
             None => examples::blank(&mut app.engine, "dfs", false),
         };
         if let Err(e) = started {
@@ -350,12 +365,18 @@ impl App {
     /// The code of the active physics, if the project has one.
     pub fn active(&self) -> Option<String> {
         let p = self.engine.project();
-        p.active.clone().or_else(|| p.physics.first().map(|s| s.physics.clone()))
+        p.active
+            .clone()
+            .or_else(|| p.physics.first().map(|s| s.physics.clone()))
     }
 
     /// The display name of a physics from its descriptor.
     pub fn physics_name(&self, id: &str) -> String {
-        self.engine.registry().get(id).map(|p| p.name().to_string()).unwrap_or_else(|| id.to_string())
+        self.engine
+            .registry()
+            .get(id)
+            .map(|p| p.name().to_string())
+            .unwrap_or_else(|| id.to_string())
     }
 
     /// The window's copies of what is edited (geometry, mesh settings) are taken from the engine's project: after a project was opened or made.
@@ -380,7 +401,9 @@ impl App {
                 return false;
             }
         }
-        if self.mesh_edit != self.engine.project().mesh && !(self.mesh_edit.h > 0.0 && self.mesh_edit.h.is_finite()) {
+        if self.mesh_edit != self.engine.project().mesh
+            && !(self.mesh_edit.h > 0.0 && self.mesh_edit.h.is_finite())
+        {
             self.session_signals.record_validation_error();
             self.set_error("mesh: the element size must be a positive finite number");
             return false;
@@ -411,9 +434,18 @@ impl App {
 
     /// A job was submitted to the engine. With nothing running it is the running job; otherwise it waits in the queue behind it.
     pub(crate) fn started(&mut self, id: u64, kind: JobKind, label: String, cancellable: bool) {
-        let job = WinJob { id, kind, label, cancellable };
+        let job = WinJob {
+            id,
+            kind,
+            label,
+            cancellable,
+        };
         if self.job.is_some() {
-            self.status = format!("{} is queued behind the running job ({} waiting)", job.label, self.waiting.len() + 1);
+            self.status = format!(
+                "{} is queued behind the running job ({} waiting)",
+                job.label,
+                self.waiting.len() + 1
+            );
             self.error = None;
             self.waiting.push(job);
         } else {
@@ -423,7 +455,11 @@ impl App {
 
     /// `job` is the running job: the busy label, the progress handle and the run it will record.
     fn make_front(&mut self, job: WinJob) {
-        let progress = self.engine.jobs().progress(job.id).unwrap_or_else(Progress::new);
+        let progress = self
+            .engine
+            .jobs()
+            .progress(job.id)
+            .unwrap_or_else(Progress::new);
         self.busy = Some((job.label, Instant::now()));
         self.job = Some((job.id, progress, job.cancellable));
         self.job_kind = Some(job.kind);
@@ -461,7 +497,10 @@ impl App {
         }
         // an engine job: it shows in the job list, reports its two solves as stages and can be cancelled; behind a running job it waits in the
         // queue and replaces a check that has not started
-        let opts = QueueOpts { supersede: true, ..Default::default() };
+        let opts = QueueOpts {
+            supersede: true,
+            ..Default::default()
+        };
         let quantities: Vec<String> = self
             .conv_quantities
             .split(',')
@@ -480,13 +519,27 @@ impl App {
             ..Default::default()
         };
         if self.active_load_error().is_some() {
-            self.set_error("This workflow failed to load; fix or restore it before checking convergence.");
+            self.set_error(
+                "This workflow failed to load; fix or restore it before checking convergence.",
+            );
             return;
         }
-        match self.engine.start_convergence_limited(&active, self.conv_factor, Some(self.conv_tol), &matching, &opts, limits) {
+        match self.engine.start_convergence_limited(
+            &active,
+            self.conv_factor,
+            Some(self.conv_tol),
+            &matching,
+            &opts,
+            limits,
+        ) {
             Ok(id) => {
                 self.waiting.retain(|w| w.kind != JobKind::Convergence);
-                self.started(id, JobKind::Convergence, "Checking convergence".into(), true);
+                self.started(
+                    id,
+                    JobKind::Convergence,
+                    "Checking convergence".into(),
+                    true,
+                );
             }
             Err(e) => self.set_error(format!("convergence: {e}")),
         }
@@ -586,14 +639,19 @@ impl App {
                             }
                             if now.materials != solved.materials
                                 || now.strict_material_range != solved.strict_material_range
-                                || now.spec(id).map(|s| &s.materials) != solved.spec(id).map(|s| &s.materials)
+                                || now.spec(id).map(|s| &s.materials)
+                                    != solved.spec(id).map(|s| &s.materials)
                             {
                                 return Some("Materials changed since this solve");
                             }
-                            if now.spec(id).map(|s| (&s.bcs, &s.params)) != solved.spec(id).map(|s| (&s.bcs, &s.params)) {
+                            if now.spec(id).map(|s| (&s.bcs, &s.params))
+                                != solved.spec(id).map(|s| (&s.bcs, &s.params))
+                            {
                                 return Some("Conditions changed since this solve");
                             }
-                            if now.spec(id).map(|s| (&s.study, s.order)) != solved.spec(id).map(|s| (&s.study, s.order)) {
+                            if now.spec(id).map(|s| (&s.study, s.order))
+                                != solved.spec(id).map(|s| (&s.study, s.order))
+                            {
                                 return Some("Study changed since this solve");
                             }
                         }
@@ -602,7 +660,10 @@ impl App {
                 }
             }
         }
-        match (self.geom_edit != self.engine.project().geometry, self.mesh_edit != self.engine.project().mesh) {
+        match (
+            self.geom_edit != self.engine.project().geometry,
+            self.mesh_edit != self.engine.project().mesh,
+        ) {
             (true, true) => Some("Geometry and Mesh edits are not applied yet"),
             (true, false) => Some("Geometry edits are not applied yet"),
             (false, true) => Some("Mesh settings edits are not applied yet"),
@@ -642,8 +703,15 @@ impl App {
             }
             None => (String::new(), 0.0),
         };
-        let job_s = self.busy.as_ref().map(|(_, t)| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() % 100000.0).unwrap_or(0.0);
+        let job_s = self
+            .busy
+            .as_ref()
+            .map(|(_, t)| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() % 100000.0)
+            .unwrap_or(0.0);
         let _ = writeln!(
             g.0,
             "{t:.3},{dt:.2},{ui_ms:.2},{viewport_ms:.2},{},{kind},{stage},{stage_s:.2},{job_s:.2},{},{},{}",
@@ -674,7 +742,14 @@ impl App {
     /// True (and a message in the status bar) when a job is running and a new one cannot start.
     pub(crate) fn refuse_while_busy(&mut self) -> bool {
         if let Some((what, _)) = &self.busy {
-            self.status = format!("Busy ({what}): wait for it to finish{}", if self.job.as_ref().is_some_and(|j| j.2) { " or cancel it" } else { "" });
+            self.status = format!(
+                "Busy ({what}): wait for it to finish{}",
+                if self.job.as_ref().is_some_and(|j| j.2) {
+                    " or cancel it"
+                } else {
+                    ""
+                }
+            );
             return true;
         }
         false
@@ -689,7 +764,10 @@ impl App {
             return;
         }
         if !self.push_edits() {
-            let msg = self.error.clone().unwrap_or_else(|| "Invalid geometry or mesh settings".into());
+            let msg = self
+                .error
+                .clone()
+                .unwrap_or_else(|| "Invalid geometry or mesh settings".into());
             self.doc.set_mesh_error(msg);
             self.session_signals.record_mesh_error();
             self.results.clear();
@@ -742,7 +820,11 @@ impl App {
     }
 
     pub fn open_path(&mut self, path: PathBuf) {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         if ext == "json" {
             if self.busy.is_some() {
                 self.queued = Some(Queued::Open(path));
@@ -760,7 +842,11 @@ impl App {
                 self.queued = Some(Queued::Open(path));
                 return;
             }
-            let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Results").to_string();
+            let title = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Results")
+                .to_string();
             self.new_draft(&title, crate::shell::Start::Results(path));
             return;
         }
@@ -772,7 +858,9 @@ impl App {
             self.open_nys_file(path);
             return;
         }
-        self.set_error(format!("Don't know how to open '.{ext}' files (supported: .nyx.json, .nyx, .nys, .h5)"));
+        self.set_error(format!(
+            "Don't know how to open '.{ext}' files (supported: .nyx.json, .nyx, .nys, .h5)"
+        ));
     }
 
     /// Solves the active physics (with the physics it takes fields from), meshing first when the geometry or mesh settings changed.
@@ -787,7 +875,12 @@ impl App {
             return;
         }
         self.sync_rules();
-        if let Some(((i, e), _)) = self.rule_errors.iter().map(|(k, v)| ((*k, v.clone()), ())).min_by_key(|((k, _), _)| *k) {
+        if let Some(((i, e), _)) = self
+            .rule_errors
+            .iter()
+            .map(|(k, v)| ((*k, v.clone()), ()))
+            .min_by_key(|((k, _), _)| *k)
+        {
             self.session_signals.record_validation_error();
             self.set_error(format!("Condition {}: {e}", i + 1));
             return;
@@ -801,7 +894,10 @@ impl App {
             return;
         };
         // behind a running job the solve waits in the engine's queue; a Compute that has not started yet is replaced by this one
-        let opts = QueueOpts { supersede: true, ..Default::default() };
+        let opts = QueueOpts {
+            supersede: true,
+            ..Default::default()
+        };
         match self.engine.start_solve_with(None, &opts) {
             Ok(id) => {
                 self.waiting.retain(|w| w.kind != JobKind::Solve);
@@ -828,7 +924,11 @@ impl App {
             match msg {
                 Msg::NysDone(res) => self.take_nys_done(res),
                 Msg::Size(out) => self.take_size(generation, out),
-                Msg::Polarization { physics, result, analysis } => self.take_polarization(&physics, &result, analysis),
+                Msg::Polarization {
+                    physics,
+                    result,
+                    analysis,
+                } => self.take_polarization(&physics, &result, analysis),
             }
         }
         let finished = crate::spans::span("engine_poll", || self.engine.poll());
@@ -852,7 +952,10 @@ impl App {
                                         .find(|r| r.id == rid)
                                         .map(|r| r.artifacts)
                                         .unwrap_or_default();
-                                    if let Some(a) = arts.iter_mut().find(|a| a.kind == "result" || a.path.ends_with(".h5")) {
+                                    if let Some(a) = arts
+                                        .iter_mut()
+                                        .find(|a| a.kind == "result" || a.path.ends_with(".h5"))
+                                    {
                                         a.bytes = bytes;
                                     } else {
                                         arts.push(nyx_engine::facade::store::runs::Artifact {
@@ -861,7 +964,10 @@ impl App {
                                             bytes,
                                         });
                                     }
-                                    let patch = nyx_engine::facade::store::runs::RunPatch { artifacts: Some(arts), ..Default::default() };
+                                    let patch = nyx_engine::facade::store::runs::RunPatch {
+                                        artifacts: Some(arts),
+                                        ..Default::default()
+                                    };
                                     if d.patch_run(&exp, &rid, patch).is_ok() {
                                         if w.exp == exp {
                                             w.reload_runs();
@@ -900,13 +1006,21 @@ impl App {
             match (kind, outcome) {
                 (Some(JobKind::Mesh), Ok(_)) => {
                     self.take_model();
-                    let (c, f) = self.doc.mesh.as_ref().map(|m| (m.n_cells(), m.n_facets())).unwrap_or((0, 0));
-                    self.status = format!("Mesh built: {c} cells, {f} boundary facets ({took:.2} s)");
+                    let (c, f) = self
+                        .doc
+                        .mesh
+                        .as_ref()
+                        .map(|m| (m.n_cells(), m.n_facets()))
+                        .unwrap_or((0, 0));
+                    self.status =
+                        format!("Mesh built: {c} cells, {f} boundary facets ({took:.2} s)");
                     self.geometry_dirty = false;
                 }
                 (Some(JobKind::Mesh), Err(nyx_engine::facade::physics::Error::Cancelled)) => {
                     self.error = None;
-                    self.status = format!("Mesh build cancelled after {took:.1} s; the previous mesh is unchanged");
+                    self.status = format!(
+                        "Mesh build cancelled after {took:.1} s; the previous mesh is unchanged"
+                    );
                 }
                 (Some(JobKind::Mesh), Err(e)) => {
                     let msg = format!("Geometry: {e}");
@@ -929,7 +1043,10 @@ impl App {
                     self.note_check_in_run();
                     self.status = format!("Convergence checked ({took:.1} s)");
                 }
-                (Some(JobKind::Convergence), Err(nyx_engine::facade::physics::Error::Cancelled)) => {
+                (
+                    Some(JobKind::Convergence),
+                    Err(nyx_engine::facade::physics::Error::Cancelled),
+                ) => {
                     self.error = None;
                     self.status = format!("Convergence check cancelled after {took:.1} s");
                 }
@@ -945,15 +1062,27 @@ impl App {
                     self.shell.opening_run = None;
                     self.set_error(e.to_string());
                 }
-                (Some(JobKind::Solve), Ok(summary)) => self.take_solved_with_log(&summary, &job_log),
+                (Some(JobKind::Solve), Ok(summary)) => {
+                    self.take_solved_with_log(&summary, &job_log)
+                }
                 (Some(JobKind::Solve), Err(nyx_engine::facade::physics::Error::Cancelled)) => {
                     self.error = None;
-                    self.record_end(nyx_engine::facade::store::runs::RunStatus::Cancelled, None, &job_log);
-                    self.status = format!("Solve cancelled after {took:.1} s; the previous results are unchanged");
+                    self.record_end(
+                        nyx_engine::facade::store::runs::RunStatus::Cancelled,
+                        None,
+                        &job_log,
+                    );
+                    self.status = format!(
+                        "Solve cancelled after {took:.1} s; the previous results are unchanged"
+                    );
                 }
                 (Some(JobKind::Solve), Err(e)) => {
                     self.session_signals.record_solve_error();
-                    self.record_end(nyx_engine::facade::store::runs::RunStatus::Failed, Some(e.to_string()), &job_log);
+                    self.record_end(
+                        nyx_engine::facade::store::runs::RunStatus::Failed,
+                        Some(e.to_string()),
+                        &job_log,
+                    );
                     self.set_error(e.to_string())
                 }
                 (None, _) => {}
@@ -969,7 +1098,9 @@ impl App {
 
     /// Takes the mesh the engine has now (a new mesh clears the results of the old one).
     fn take_model(&mut self) {
-        let Some(m) = self.engine.model().cloned() else { return };
+        let Some(m) = self.engine.model().cloned() else {
+            return;
+        };
         if self.doc.model.as_ref().is_some_and(|d| Arc::ptr_eq(d, &m)) {
             return;
         }
@@ -984,11 +1115,21 @@ impl App {
 
     pub(crate) fn take_solved_with_log(&mut self, summary: &Value, job_log: &[String]) {
         crate::spans::span("take_model", || self.take_model());
-        let Some(mesh) = self.doc.mesh.clone() else { return };
+        let Some(mesh) = self.doc.mesh.clone() else {
+            return;
+        };
         // a job that finished after the project changed again, or after a newer job, can come back with results the engine did not keep (`stored`
         // false): they are not shown and not recorded as the run on screen
-        let all: Vec<&Value> = summary["results"].as_array().into_iter().flatten().collect();
-        let solved: Vec<String> = all.iter().filter(|r| r["stored"] != json!(false)).filter_map(|r| r["physics"].as_str().map(str::to_string)).collect();
+        let all: Vec<&Value> = summary["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        let solved: Vec<String> = all
+            .iter()
+            .filter(|r| r["stored"] != json!(false))
+            .filter_map(|r| r["physics"].as_str().map(str::to_string))
+            .collect();
         if solved.is_empty() && !all.is_empty() {
             self.shell.run = None;
             self.status = "A solve finished after the model changed again; its result was not kept (solve again)".into();
@@ -999,14 +1140,18 @@ impl App {
         let mut live: Option<Arc<SolveResult>> = None;
         let proj_snap = self.engine.project().clone();
         for id in &solved {
-            let Some((result, stale)) = self.engine.result(id) else { continue };
+            let Some((result, stale)) = self.engine.result(id) else {
+                continue;
+            };
             let result = result.clone();
             if !stale {
                 self.solved_projects.insert(id.clone(), proj_snap.clone());
             }
             let name = self.physics_name(id);
             last_secs = result.seconds;
-            let rv = crate::spans::span("result_view", || ResultView::new(name, Some(id.clone()), result.clone(), &mesh));
+            let rv = crate::spans::span("result_view", || {
+                ResultView::new(name, Some(id.clone()), result.clone(), &mesh)
+            });
             // the polarization is computed beside the frame and arrives through the channel (`feedback.rs`): the cost grows with the cells
             // (8 to 9 ms at 9,500 cells in 3D, 41 ms for the 8,000 cells of the silicon-on-sapphire example) and the frame has 33 ms
             self.start_polarization(id);
@@ -1019,14 +1164,25 @@ impl App {
             // the run record is written on a later frame (`run_deferred`): file writes, 9 to 17 ms, are not part of showing the result
             self.shell.live_run = None;
             if let Some(rc) = self.shell.run.take() {
-                self.defer(crate::shell::Deferred::Record { rc, result: r, job_log: job_log.to_vec() });
+                self.defer(crate::shell::Deferred::Record {
+                    rc,
+                    result: r,
+                    job_log: job_log.to_vec(),
+                });
             }
         }
         // the result on show is the active physics' one
-        if let Some(i) = active.and_then(|a| self.results.iter().position(|r| r.physics.as_deref() == Some(a.as_str()))) {
+        if let Some(i) = active.and_then(|a| {
+            self.results
+                .iter()
+                .position(|r| r.physics.as_deref() == Some(a.as_str()))
+        }) {
             self.current = Some(i);
         }
-        let name = self.current.map(|i| self.results[i].name.clone()).unwrap_or_default();
+        let name = self
+            .current
+            .map(|i| self.results[i].name.clone())
+            .unwrap_or_default();
         self.status = format!("{name}: solved in {last_secs:.2} s");
         self.tab = Tab::Results;
         self.last_signal_tab = Tab::Results;
@@ -1082,16 +1238,30 @@ impl App {
         let prev_err_count = self.rule_errors.len();
         self.rule_errors.clear();
         self.bc_labels.clear();
-        let Some(model) = self.doc.model.clone() else { return };
+        let Some(model) = self.doc.model.clone() else {
+            return;
+        };
         self.domain_names = model.regions();
         let Some(active) = self.active() else { return };
-        let Some(spec) = self.engine.project().spec(&active).cloned() else { return };
+        let Some(spec) = self.engine.project().spec(&active).cloned() else {
+            return;
+        };
         use nyx_engine::facade::physics::LabelResolver;
         for (i, bc) in spec.bcs.iter().enumerate() {
-            let applies_to_domain = self.engine.registry().get(&active).is_some_and(|p| p.bc_kinds().iter().any(|k| k.kind == bc.kind && k.applies == nyx_engine::facade::physics::Applies::Domain));
-            let r = if applies_to_domain { LabelResolver::domains(model.as_ref(), &bc.on) } else { LabelResolver::boundaries(model.as_ref(), &bc.on) };
+            let applies_to_domain = self.engine.registry().get(&active).is_some_and(|p| {
+                p.bc_kinds().iter().any(|k| {
+                    k.kind == bc.kind && k.applies == nyx_engine::facade::physics::Applies::Domain
+                })
+            });
+            let r = if applies_to_domain {
+                LabelResolver::domains(model.as_ref(), &bc.on)
+            } else {
+                LabelResolver::boundaries(model.as_ref(), &bc.on)
+            };
             match r {
-                Ok(l) => self.bc_labels.push(if applies_to_domain { vec![] } else { l }),
+                Ok(l) => self
+                    .bc_labels
+                    .push(if applies_to_domain { vec![] } else { l }),
                 Err(e) => {
                     self.bc_labels.push(vec![]);
                     self.rule_errors.insert(i, e.to_string());
@@ -1111,7 +1281,10 @@ impl App {
             return;
         }
         let path = if as_new || self.project_path.is_none() {
-            rfd::FileDialog::new().add_filter("nyx project (JSON)", &["json"]).set_file_name("project.nyx.json").save_file()
+            rfd::FileDialog::new()
+                .add_filter("nyx project (JSON)", &["json"])
+                .set_file_name("project.nyx.json")
+                .save_file()
         } else {
             self.project_path.clone()
         };
@@ -1119,12 +1292,17 @@ impl App {
         if !self.push_edits() {
             return;
         }
-        if self.cmd("project_save", json!({ "path": path.to_str().unwrap_or_default() })).is_some() {
+        if self
+            .cmd(
+                "project_save",
+                json!({ "path": path.to_str().unwrap_or_default() }),
+            )
+            .is_some()
+        {
             self.status = format!("Saved {}", path.display());
             self.project_path = Some(path);
         }
     }
-
 
     /// File > Export as script: the project as a script that rebuilds it (`project_script`, ADR 94), written where an agent finds it by name, the
     /// MCP server's `scripts` folder. The window's buffered edits are pushed first, as Save does, so the script is what the person sees.
@@ -1136,17 +1314,52 @@ impl App {
         if !self.push_edits() {
             return;
         }
-        let Some(r) = self.cmd("project_script", json!({})) else { return };
-        let (Some(text), form) = (r["script"].as_str(), r["form"].as_str().unwrap_or("commands")) else { return };
+        let Some(r) = self.cmd("project_script", json!({})) else {
+            return;
+        };
+        let (Some(text), form) = (
+            r["script"].as_str(),
+            r["form"].as_str().unwrap_or("commands"),
+        ) else {
+            return;
+        };
         // a name an agent can give to `script_run path=...`: letters, digits, - and _
-        let stem: String = self.engine.project().title.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '_' }).collect();
-        let stem = if stem.trim_matches('_').is_empty() { "project".to_string() } else { stem.trim_matches('_').chars().take(60).collect() };
+        let stem: String = self
+            .engine
+            .project()
+            .title
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = if stem.trim_matches('_').is_empty() {
+            "project".to_string()
+        } else {
+            stem.trim_matches('_').chars().take(60).collect()
+        };
         let dir = nyx_script::mcp_dir().join("scripts");
         let _ = std::fs::create_dir_all(&dir);
-        let Some(path) = rfd::FileDialog::new().add_filter("nyx script", &["nys"]).set_directory(&dir).set_file_name(format!("{stem}.nys")).save_file() else { return };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("nyx script", &["nys"])
+            .set_directory(&dir)
+            .set_file_name(format!("{stem}.nys"))
+            .save_file()
+        else {
+            return;
+        };
         match std::fs::write(&path, text) {
             Ok(()) => {
-                let how = if form == "commands" { "" } else { " (one block, not command by command)" };
+                let how = if form == "commands" {
+                    ""
+                } else {
+                    " (one block, not command by command)"
+                };
                 self.status = format!("Exported {}{how}. An agent runs it with script_run path \"{stem}\" and allow_destructive.", path.display());
             }
             Err(e) => self.set_error(format!("Could not write the file: {e}")),
@@ -1158,7 +1371,13 @@ impl App {
             self.queued = Some(Queued::Open(path.to_path_buf()));
             return;
         }
-        if self.cmd("project_open", json!({ "path": path.to_str().unwrap_or_default() })).is_some() {
+        if self
+            .cmd(
+                "project_open",
+                json!({ "path": path.to_str().unwrap_or_default() }),
+            )
+            .is_some()
+        {
             self.convergence = None;
             self.study_params_cache.clear();
             self.solved_projects.clear();
@@ -1174,7 +1393,13 @@ impl App {
             self.set_error("There are no examples: the `examples` folder was not found next to the program (set NYX_EXAMPLES).");
             return;
         };
-        if self.cmd("project_open", json!({ "path": e.path.to_str().unwrap_or_default() })).is_some() {
+        if self
+            .cmd(
+                "project_open",
+                json!({ "path": e.path.to_str().unwrap_or_default() }),
+            )
+            .is_some()
+        {
             self.convergence = None;
             self.study_params_cache.clear();
             self.solved_projects.clear();
@@ -1220,7 +1445,13 @@ impl App {
             self.set_error("Nothing to export: solve something first.");
             return;
         };
-        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("results.csv").save_file() else { return };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CSV", &["csv"])
+            .set_file_name("results.csv")
+            .save_file()
+        else {
+            return;
+        };
         match std::fs::write(&path, s) {
             Ok(()) => self.status = format!("Exported {}", path.display()),
             Err(e) => self.set_error(format!("Could not write the file: {e}")),
@@ -1237,7 +1468,13 @@ impl App {
             "svg" => (a.sphere_svg(480.0), "SVG", "poincare_sphere.svg"),
             _ => (a.csv(), "CSV", "polarization.csv"),
         };
-        let Some(path) = rfd::FileDialog::new().add_filter(filter, &[kind]).set_file_name(name).save_file() else { return };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter, &[kind])
+            .set_file_name(name)
+            .save_file()
+        else {
+            return;
+        };
         match std::fs::write(&path, text) {
             Ok(()) => self.status = format!("Exported {}", path.display()),
             Err(e) => self.set_error(format!("Could not write the file: {e}")),
@@ -1295,12 +1532,18 @@ impl App {
             return ws.root.clone();
         }
         if let Ok(base) = nyx_engine::path_guard::private_runtime_base() {
-            if let Ok(unsaved) = nyx_engine::path_guard::ensure_private_subpath(&base, &["nyx_runs", "unsaved"], 0o700) {
+            if let Ok(unsaved) = nyx_engine::path_guard::ensure_private_subpath(
+                &base,
+                &["nyx_runs", "unsaved"],
+                0o700,
+            ) {
                 return unsaved;
             }
             return base;
         }
-        let fallback = nyx_engine::shared_queue::default_workspace().join("nyx_runs").join("unsaved");
+        let fallback = nyx_engine::shared_queue::default_workspace()
+            .join("nyx_runs")
+            .join("unsaved");
         let _ = std::fs::create_dir_all(&fallback);
         fallback
     }
@@ -1311,18 +1554,28 @@ impl App {
         if let Ok(spec) = self.spec_json() {
             let _ = eng.call("project_load", &json!({ "json": spec }));
         }
-        let name = self.nys.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("script.nys");
+        let name = self
+            .nys
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("script.nys");
         let code = self.nys.code.trim_start_matches('\u{feff}');
         let opts = nyx_script::Options::new(self.nys_root());
         match nyx_script::host::check(&mut eng, name, code, &nyx_script::Limits::default(), &opts) {
             Ok(()) => {
-                self.nys.check_msg = Some(Ok("Static check passed: syntax and nyx commands are valid.".into()));
-                self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
+                self.nys.check_msg = Some(Ok(
+                    "Static check passed: syntax and nyx commands are valid.".into(),
+                ));
+                self.nys.error_lines =
+                    crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
             }
             Err(e) => {
                 self.session_signals.record_script_check_error();
                 self.nys.check_msg = Some(Err(e));
-                self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
+                self.nys.error_lines =
+                    crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
             }
         }
     }
@@ -1345,9 +1598,18 @@ impl App {
             return;
         }
         let _ = self.push_edits();
-        let spec = self.spec_json().unwrap_or_else(|_| self.engine.project().to_json());
+        let spec = self
+            .spec_json()
+            .unwrap_or_else(|_| self.engine.project().to_json());
         let code = self.nys.code.trim_start_matches('\u{feff}').to_string();
-        let name = self.nys.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("script.nys").to_string();
+        let name = self
+            .nys
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("script.nys")
+            .to_string();
         let root = self.nys_root();
         let ws_root = self
             .shell
@@ -1374,8 +1636,17 @@ impl App {
             eng.set_owner("gui");
             let _ = eng.call("project_load", &json!({ "json": spec }));
             let opts = nyx_script::Options::new(root);
-            let mut pols: Vec<(String, Arc<SolveResult>, nyx_engine::analysis::ModeAnalysis)> = vec![];
-            let res = nyx_script::host::run_with_destructive(&mut eng, &name, &code, &nyx_script::Limits::default(), &opts, confirmed_destructive).map(|out| {
+            let mut pols: Vec<(String, Arc<SolveResult>, nyx_engine::analysis::ModeAnalysis)> =
+                vec![];
+            let res = nyx_script::host::run_with_destructive(
+                &mut eng,
+                &name,
+                &code,
+                &nyx_script::Limits::default(),
+                &opts,
+                confirmed_destructive,
+            )
+            .map(|out| {
                 let model = eng.model().cloned();
                 let mut results = vec![];
                 for s in &eng.project().physics {
@@ -1400,7 +1671,14 @@ impl App {
             });
             let _ = tx.send((0, Msg::NysDone(res)));
             for (physics, result, analysis) in pols {
-                let _ = tx.send((0, Msg::Polarization { physics, result, analysis: Ok(analysis) }));
+                let _ = tx.send((
+                    0,
+                    Msg::Polarization {
+                        physics,
+                        result,
+                        analysis: Ok(analysis),
+                    },
+                ));
             }
             ctx.request_repaint();
         });
@@ -1412,7 +1690,8 @@ impl App {
             Err(e) => {
                 self.session_signals.record_script_run_error();
                 self.nys.output = Some(Err(e.clone()));
-                self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
+                self.nys.error_lines =
+                    crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
                 self.set_error(e);
             }
             Ok(out) => {
@@ -1450,7 +1729,11 @@ impl App {
                         self.push_result(rv);
                     }
                 }
-                if let Some(i) = active.as_ref().and_then(|a| self.results.iter().position(|r| r.physics.as_deref() == Some(a.as_str()))) {
+                if let Some(i) = active.as_ref().and_then(|a| {
+                    self.results
+                        .iter()
+                        .position(|r| r.physics.as_deref() == Some(a.as_str()))
+                }) {
                     self.current = Some(i);
                 }
                 let record_wf = out.target_wf.or_else(|| match &self.shell.page {
@@ -1462,8 +1745,15 @@ impl App {
                         if self.shell.loaded.as_ref().map(|l| &l.0) == Some(&wid) {
                             self.flush();
                         }
-                        if let Some(r) = active_res.or_else(|| out.results.first().map(|(_, r)| r.clone())) {
-                            let eid = self.shell.open.get(&wid).map(|w| w.exp.clone()).unwrap_or_else(|| "e1".into());
+                        if let Some(r) =
+                            active_res.or_else(|| out.results.first().map(|(_, r)| r.clone()))
+                        {
+                            let eid = self
+                                .shell
+                                .open
+                                .get(&wid)
+                                .map(|w| w.exp.clone())
+                                .unwrap_or_else(|| "e1".into());
                             let spec = self.spec_json().unwrap_or(project_json);
                             let params = crate::shell::params_of(&spec);
                             let rc = crate::shell::RunCtx {
@@ -1481,10 +1771,17 @@ impl App {
                 if !out.value.is_null() {
                     lines.push(serde_json::to_string_pretty(&out.value).unwrap_or_default());
                 }
-                lines.push(format!("{} engine commands in {:.2} s", out.calls, out.seconds));
+                lines.push(format!(
+                    "{} engine commands in {:.2} s",
+                    out.calls, out.seconds
+                ));
                 self.nys.output = Some(Ok(lines.join("\n")));
-                self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
-                self.status = format!("Script finished: {} engine commands in {:.2} s", out.calls, out.seconds);
+                self.nys.error_lines =
+                    crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
+                self.status = format!(
+                    "Script finished: {} engine commands in {:.2} s",
+                    out.calls, out.seconds
+                );
             }
         }
     }
@@ -1519,7 +1816,6 @@ impl App {
         }
     }
 
-
     // ------------------------------------------------------------- layout
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -1527,7 +1823,10 @@ impl App {
             ui.menu_button("File", |ui| {
                 if ui.button("New... (Ctrl+N)").clicked() {
                     ui.close();
-                    self.new_dialog = Some(NewDialog { physics: self.active().unwrap_or_else(|| "dfs".into()), three_d: false });
+                    self.new_dialog = Some(NewDialog {
+                        physics: self.active().unwrap_or_else(|| "dfs".into()),
+                        three_d: false,
+                    });
                 }
                 if ui.button("Open... (Ctrl+O)").clicked() {
                     ui.close();
@@ -1582,7 +1881,9 @@ impl App {
             });
             ui.menu_button("Help", |ui| {
                 ui.label("F5 computes the active physics.");
-                ui.label("Pick boundaries on the mesh: Physics tab > a condition > 'Pick on mesh'.");
+                ui.label(
+                    "Pick boundaries on the mesh: Physics tab > a condition > 'Pick on mesh'.",
+                );
                 ui.label("The numerics are Rust (femcore); no Python is needed.");
                 ui.separator();
                 if ui.button("Send feedback...").clicked() {
@@ -1601,7 +1902,10 @@ impl App {
     /// Re-reads what Claude Code's and Claude Desktop's config files say about nyx.
     pub(crate) fn refresh_connect(&mut self) {
         self.connect_status = match (Env::detect(), &self.mcp_server) {
-            (Ok(env), Some(server)) => nyx_connect::list(&env, server).into_iter().filter(|h| h.status != Status::NotInstalled).collect(),
+            (Ok(env), Some(server)) => nyx_connect::list(&env, server)
+                .into_iter()
+                .filter(|h| h.status != Status::NotInstalled)
+                .collect(),
             _ => vec![],
         };
     }
@@ -1614,7 +1918,10 @@ impl App {
         ui.weak("Registers the nyx MCP server with the app, so Claude can set up and solve simulations here.");
         ui.separator();
         let Some(server) = self.mcp_server.clone() else {
-            ui.colored_label(crate::theme::activity_text(ui.ctx()), "nyx-mcp was not found next to nyx.");
+            ui.colored_label(
+                crate::theme::activity_text(ui.ctx()),
+                "nyx-mcp was not found next to nyx.",
+            );
             ui.weak("Build it (cargo build --release -p nyx-mcp) or point to it:");
             if ui.button("Locate nyx-mcp...").clicked() {
                 ui.close();
@@ -1626,7 +1933,10 @@ impl App {
             return;
         };
         let Ok(env) = Env::detect() else {
-            ui.colored_label(crate::theme::danger(ui.ctx()), "cannot find the home folder");
+            ui.colored_label(
+                crate::theme::danger(ui.ctx()),
+                "cannot find the home folder",
+            );
             return;
         };
         if self.connect_status.is_empty() {
@@ -1638,26 +1948,47 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(host.name).strong());
                 match &status {
-                    Status::Connected => ui.colored_label(crate::theme::success(ui.ctx()), "connected"),
-                    Status::Stale { .. } => ui.colored_label(crate::theme::activity_text(ui.ctx()), "points to another nyx-mcp"),
-                    Status::Unreadable { .. } => ui.colored_label(crate::theme::danger(ui.ctx()), "config unreadable"),
+                    Status::Connected => {
+                        ui.colored_label(crate::theme::success(ui.ctx()), "connected")
+                    }
+                    Status::Stale { .. } => ui.colored_label(
+                        crate::theme::activity_text(ui.ctx()),
+                        "points to another nyx-mcp",
+                    ),
+                    Status::Unreadable { .. } => {
+                        ui.colored_label(crate::theme::danger(ui.ctx()), "config unreadable")
+                    }
                     Status::NotConnected | Status::NotInstalled => ui.weak("not connected"),
                 };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let unreadable = matches!(status, Status::Unreadable { .. });
                     if status == Status::Connected {
                         if ui.button("Disconnect").clicked() {
-                            self.connect_note = Some(match nyx_connect::disconnect(&env, host.id) {
-                                Ok(_) => format!("{}: disconnected.", host.name),
-                                Err(e) => e,
-                            });
+                            self.connect_note =
+                                Some(match nyx_connect::disconnect(&env, host.id) {
+                                    Ok(_) => format!("{}: disconnected.", host.name),
+                                    Err(e) => e,
+                                });
                             self.refresh_connect();
                         }
-                    } else if ui.add_enabled(!unreadable, egui::Button::new(if matches!(status, Status::Stale { .. }) { "Reconnect" } else { "Connect" })).clicked() {
-                        self.connect_note = Some(match nyx_connect::connect(&env, host.id, &server) {
-                            Ok(_) => format!("{}: connected. {}", host.name, host.after_connect),
-                            Err(e) => e,
-                        });
+                    } else if ui
+                        .add_enabled(
+                            !unreadable,
+                            egui::Button::new(if matches!(status, Status::Stale { .. }) {
+                                "Reconnect"
+                            } else {
+                                "Connect"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.connect_note =
+                            Some(match nyx_connect::connect(&env, host.id, &server) {
+                                Ok(_) => {
+                                    format!("{}: connected. {}", host.name, host.after_connect)
+                                }
+                                Err(e) => e,
+                            });
                         self.refresh_connect();
                     }
                 });
@@ -1666,7 +1997,11 @@ impl App {
                 ui.weak(shorten_home_path(&host.config))
                     .on_hover_text(host.config.display().to_string());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Copy").on_hover_text("Copy config path").clicked() {
+                    if ui
+                        .small_button("Copy")
+                        .on_hover_text("Copy config path")
+                        .clicked()
+                    {
                         let full = host.config.display().to_string();
                         ui.ctx().copy_text(full.clone());
                         self.connect_note = Some(format!("Copied {full}"));
@@ -1687,7 +2022,11 @@ impl App {
             ui.weak(format!("Server: {}", shorten_home_path(&server)))
                 .on_hover_text(server.display().to_string());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Copy").on_hover_text("Copy server path").clicked() {
+                if ui
+                    .small_button("Copy")
+                    .on_hover_text("Copy server path")
+                    .clicked()
+                {
                     let full = server.display().to_string();
                     ui.ctx().copy_text(full.clone());
                     self.connect_note = Some(format!("Copied {full}"));
@@ -1714,9 +2053,17 @@ impl App {
 
     /// The File > New window: physics, 2D or 3D; Create starts a blank project.
     fn new_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.new_dialog.take() else { return };
+        let Some(mut d) = self.new_dialog.take() else {
+            return;
+        };
         let (mut open, mut create, mut cancel) = (true, false, false);
-        let ids: Vec<String> = self.engine.registry().ids().iter().map(|s| s.to_string()).collect();
+        let ids: Vec<String> = self
+            .engine
+            .registry()
+            .ids()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         egui::Window::new("New simulation").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             egui::Grid::new("new_sim").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label("Physics");
@@ -1746,7 +2093,11 @@ impl App {
             });
         });
         if create {
-            let what = format!("{}, {}", self.physics_name(&d.physics), if d.three_d { "3D" } else { "2D" });
+            let what = format!(
+                "{}, {}",
+                self.physics_name(&d.physics),
+                if d.three_d { "3D" } else { "2D" }
+            );
             self.new_project(&d.physics, d.three_d, &what);
         } else if open && !cancel {
             self.new_dialog = Some(d);
@@ -1828,11 +2179,25 @@ impl App {
                     ui.colored_label(crate::theme::danger(ui.ctx()), format!("Mesh error: {err}"));
                     return;
                 }
-                let order = self.active().and_then(|a| self.engine.project().spec(&a).map(|s| s.order as usize)).unwrap_or(2);
+                let order = self
+                    .active()
+                    .and_then(|a| self.engine.project().spec(&a).map(|s| s.order as usize))
+                    .unwrap_or(2);
                 if let Some(m) = &self.doc.mesh {
-                    ui.weak(format!("{}  |  {}D  |  {} points  {} cells  |  P{} nodes: {}", self.doc.source, m.dim, m.n_points(), m.n_cells(), order, m.n_dofs(order)));
+                    ui.weak(format!(
+                        "{}  |  {}D  |  {} points  {} cells  |  P{} nodes: {}",
+                        self.doc.source,
+                        m.dim,
+                        m.n_points(),
+                        m.n_cells(),
+                        order,
+                        m.n_dofs(order)
+                    ));
                 } else if let Some(v) = &self.doc.view {
-                    ui.weak(format!("{}  |  {}D  |  view only, {} cells", self.doc.source, v.dim, v.n_cells));
+                    ui.weak(format!(
+                        "{}  |  {}D  |  view only, {} cells",
+                        self.doc.source, v.dim, v.n_cells
+                    ));
                 }
             });
         });
@@ -1849,11 +2214,24 @@ impl App {
         use nyx_engine::facade::physics::{LabelResolver, MaterialAssign};
         use std::collections::BTreeMap;
         if view.dim == 3 {
-            let labels = if view.boundary_labels.is_empty() { &view.tri_label } else { &view.boundary_labels };
+            let labels = if view.boundary_labels.is_empty() {
+                &view.tri_label
+            } else {
+                &view.boundary_labels
+            };
             return assign(labels, |l| l.to_string(), false);
         }
-        let labels = if view.domain_labels.is_empty() { &view.tri_label } else { &view.domain_labels };
-        let name_of = |l: i32| self.domain_names.iter().find(|(i, _)| *i == l).map_or_else(|| l.to_string(), |(_, n)| n.clone());
+        let labels = if view.domain_labels.is_empty() {
+            &view.tri_label
+        } else {
+            &view.domain_labels
+        };
+        let name_of = |l: i32| {
+            self.domain_names
+                .iter()
+                .find(|(i, _)| *i == l)
+                .map_or_else(|| l.to_string(), |(_, n)| n.clone())
+        };
         let by_material = self.shell.settings().region_colouring != "region";
         let mut materials: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut layers: BTreeMap<i32, f64> = BTreeMap::new();
@@ -1898,10 +2276,17 @@ impl App {
             }
         }
         let key: HashMap<i32, String> = match (by_material, self.doc.model.as_ref()) {
-            (true, Some(model)) => keys_by_material(&self.domain_names, &materials, |p| LabelResolver::domains(model.as_ref(), p).unwrap_or_default()),
+            (true, Some(model)) => keys_by_material(&self.domain_names, &materials, |p| {
+                LabelResolver::domains(model.as_ref(), p).unwrap_or_default()
+            }),
             _ => HashMap::new(),
         };
-        assign_with_pml(labels, |l| key.get(&l).cloned().unwrap_or_else(|| name_of(l)), true, &layers)
+        assign_with_pml(
+            labels,
+            |l| key.get(&l).cloned().unwrap_or_else(|| name_of(l)),
+            true,
+            &layers,
+        )
     }
 
     fn domains_for_feature(&self, feat_id: u64) -> Vec<i32> {
@@ -1939,11 +2324,19 @@ impl App {
             .domain_names
             .get(&dom_id)
             .map(String::as_str)
-            .or_else(|| self.domain_names.iter().find(|(id, _)| *id == dom_id).map(|(_, n)| n.as_str()))?;
+            .or_else(|| {
+                self.domain_names
+                    .iter()
+                    .find(|(id, _)| *id == dom_id)
+                    .map(|(_, n)| n.as_str())
+            })?;
         let base = dom_name.split('.').next().unwrap_or(dom_name);
         for f in &self.geom_edit.features {
             if let Op::Overlay { regions, .. } = &f.op {
-                if let Some(r) = regions.iter().find(|r| r.name == dom_name || r.name == base) {
+                if let Some(r) = regions
+                    .iter()
+                    .find(|r| r.name == dom_name || r.name == base)
+                {
                     return Some(r.input as u64);
                 }
             }
@@ -1964,18 +2357,36 @@ impl App {
                 bc_colors.insert(l, crate::colormap::palette(i + 3, ink.mode));
             }
         }
-        let selected: Vec<i32> = if self.picking.is_some() { self.picked.clone() } else { vec![] };
+        let selected: Vec<i32> = if self.picking.is_some() {
+            self.picked.clone()
+        } else {
+            vec![]
+        };
         let picking = self.picking.is_some();
         let cmap = self.colormap;
-        let (show_edges, show_numbers, show_results) = (self.show_edges, self.show_numbers, self.show_results);
+        let (show_edges, show_numbers, show_results) =
+            (self.show_edges, self.show_numbers, self.show_results);
         // while the geometry is being edited the exact model is drawn, not the mesh of an earlier version
-        let editing_geom = self.tab == Tab::Geometry && (self.geometry_dirty || self.geom_edit != self.engine.project().geometry);
-        let edit_geom_err = if editing_geom { self.geom_ui.error().map(str::to_string) } else { None };
+        let editing_geom = self.tab == Tab::Geometry
+            && (self.geometry_dirty || self.geom_edit != self.engine.project().geometry);
+        let edit_geom_err = if editing_geom {
+            self.geom_ui.error().map(str::to_string)
+        } else {
+            None
+        };
         let mesh_err = self.doc.mesh_error.clone();
         let blocked_err = edit_geom_err.or(mesh_err);
-        let preview = if editing_geom && blocked_err.is_none() { self.geom_ui.preview.clone() } else { None };
+        let preview = if editing_geom && blocked_err.is_none() {
+            self.geom_ui.preview.clone()
+        } else {
+            None
+        };
         let show_results = show_results && preview.is_none() && blocked_err.is_none();
-        let view = if blocked_err.is_some() { None } else { preview.or_else(|| self.doc.view.clone()) };
+        let view = if blocked_err.is_some() {
+            None
+        } else {
+            preview.or_else(|| self.doc.view.clone())
+        };
 
         // Drive transient / mode animation playback regardless of which inspector tab is open (`J4`)
         if show_results {
@@ -1985,12 +2396,15 @@ impl App {
                     if rv.playing && nsol > 1 {
                         let step_ms = 180u64;
                         let now = Instant::now();
-                        if rv.last_step.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(step_ms)) {
+                        if rv.last_step.is_none_or(|t| {
+                            now.duration_since(t) >= std::time::Duration::from_millis(step_ms)
+                        }) {
                             rv.sol = (rv.sol + 1) % nsol;
                             rv.values_cache = None;
                             rv.last_step = Some(now);
                         }
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(step_ms));
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(step_ms));
                     }
                 }
             }
@@ -2001,11 +2415,20 @@ impl App {
         if editing_geom {
             let gd = self.geom_ui.domain_names_vec();
             let gb = self.geom_ui.boundary_names_vec();
-            self.vp.domain_names = if gd.is_empty() { self.domain_names.iter().cloned().collect() } else { gd.into_iter().collect() };
+            self.vp.domain_names = if gd.is_empty() {
+                self.domain_names.iter().cloned().collect()
+            } else {
+                gd.into_iter().collect()
+            };
             self.vp.boundary_names = gb.into_iter().collect();
         } else if let Some(model) = &self.doc.model {
             self.vp.domain_names = self.domain_names.iter().cloned().collect();
-            self.vp.boundary_names = model.labels().boundaries.iter().map(|b| (b.id, b.name.clone())).collect();
+            self.vp.boundary_names = model
+                .labels()
+                .boundaries
+                .iter()
+                .map(|b| (b.id, b.name.clone()))
+                .collect();
         } else {
             self.vp.domain_names = self.domain_names.iter().cloned().collect();
             self.vp.boundary_names.clear();
@@ -2028,20 +2451,40 @@ impl App {
             if let Some(i) = self.current {
                 if let Some(rv) = self.results.get(i) {
                     let sol = rv.sol.min(rv.sols.len().saturating_sub(1));
-                    let slice_vals = if rv.result.dim == 3 && rv.clip_axis.is_some() && mesh_n_points > 0 {
-                        rv.sols
-                            .get(sol)
-                            .and_then(|s| s.fields.get(rv.field))
-                            .filter(|f| f.values.len() >= mesh_n_points)
-                            .map(|f| Arc::new(f.values[..mesh_n_points].iter().map(|&x| x as f32).collect()))
+                    let slice_vals =
+                        if rv.result.dim == 3 && rv.clip_axis.is_some() && mesh_n_points > 0 {
+                            rv.sols
+                                .get(sol)
+                                .and_then(|s| s.fields.get(rv.field))
+                                .filter(|f| f.values.len() >= mesh_n_points)
+                                .map(|f| {
+                                    Arc::new(
+                                        f.values[..mesh_n_points]
+                                            .iter()
+                                            .map(|&x| x as f32)
+                                            .collect(),
+                                    )
+                                })
+                        } else {
+                            None
+                        };
+                    self.vp.clip_axis = if rv.result.dim == 3 {
+                        rv.clip_axis
                     } else {
                         None
                     };
-                    self.vp.clip_axis = if rv.result.dim == 3 { rv.clip_axis } else { None };
                     self.vp.clip_offset = rv.clip_offset;
                     self.vp.clip_invert = rv.clip_invert;
-                    self.vp.surface_alpha = if rv.result.dim == 3 { rv.surface_alpha } else { 1.0 };
-                    self.vp.slice_mesh = if rv.result.dim == 3 && rv.clip_axis.is_some() { self.doc.mesh.clone() } else { None };
+                    self.vp.surface_alpha = if rv.result.dim == 3 {
+                        rv.surface_alpha
+                    } else {
+                        1.0
+                    };
+                    self.vp.slice_mesh = if rv.result.dim == 3 && rv.clip_axis.is_some() {
+                        self.doc.mesh.clone()
+                    } else {
+                        None
+                    };
                     self.vp.slice_values = slice_vals;
                     self.vp.show_undeformed = rv.show_undeformed;
                     self.vp.deformation_scale = (rv.warp != 0.0).then_some(rv.warp);
@@ -2056,13 +2499,20 @@ impl App {
             self.vp.deformation_scale = None;
         }
 
-        let stale = if show_results { self.current.and_then(|i| self.stale_reason(i)) } else { None };
+        let stale = if show_results {
+            self.current.and_then(|i| self.stale_reason(i))
+        } else {
+            None
+        };
         let out = match (self.current, view) {
             (Some(i), Some(view)) if show_results => {
                 let rv = &mut self.results[i];
                 let values = rv.field_values();
                 let range = rv.range();
-                let warp = rv.displacement().filter(|_| rv.warp != 0.0).map(|d| (d, rv.warp));
+                let warp = rv
+                    .displacement()
+                    .filter(|_| rv.warp != 0.0)
+                    .map(|d| (d, rv.warp));
                 let sol = rv.sol.min(rv.sols.len() - 1);
                 let nf = rv.sols[sol].fields.len();
                 let f = &rv.sols[sol].fields[rv.field.min(nf - 1)];
@@ -2087,7 +2537,19 @@ impl App {
             }
             (_, Some(view)) => {
                 let paint = self.region_paint(&view);
-                self.vp.show(ui, Content::Mesh { view: &view, bc_colors: &bc_colors, selected: &selected, show_edges, show_numbers, paint: &paint }, picking, &ink)
+                self.vp.show(
+                    ui,
+                    Content::Mesh {
+                        view: &view,
+                        bc_colors: &bc_colors,
+                        selected: &selected,
+                        show_edges,
+                        show_numbers,
+                        paint: &paint,
+                    },
+                    picking,
+                    &ink,
+                )
             }
             _ => self.vp.show(ui, Content::Empty, false, &ink),
         };
@@ -2111,35 +2573,95 @@ impl App {
             let ctx = ui.ctx().clone();
             let rect = out.rect.shrink(14.0);
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                crate::kit::card(ui, crate::theme::card(&ctx), crate::theme::danger(&ctx), 12, |ui| {
-                    ui.label(RichText::new("Geometry / mesh error").strong().color(crate::theme::danger(&ctx)));
-                    ui.label(err);
-                });
+                crate::kit::card(
+                    ui,
+                    crate::theme::card(&ctx),
+                    crate::theme::danger(&ctx),
+                    12,
+                    |ui| {
+                        ui.label(
+                            RichText::new("Geometry / mesh error")
+                                .strong()
+                                .color(crate::theme::danger(&ctx)),
+                        );
+                        ui.label(err);
+                    },
+                );
             });
         } else if let Some(why) = stale {
             // on the plot itself, so a stale field is never read as current; the button to solve again is in the Results tab and its panel.
             // A small chip in the style of the trust chip (an amber ring and the word), not a filled amber band over the data; the reason is its tooltip (ADR 123)
             let ctx = ui.ctx().clone();
             let at = out.rect.left_top() + egui::vec2(10.0, 10.0);
-            let galley = ui.painter().layout_no_wrap("Stale".to_string(), egui::FontId::proportional(14.0), crate::theme::text(&ctx));
-            let rect = egui::Rect::from_min_size(at, egui::vec2(galley.size().x + 36.0, galley.size().y + 8.0));
-            ui.painter().rect(rect, 4.0, crate::theme::card(&ctx), egui::Stroke::new(1.0, crate::theme::edge(&ctx)), egui::StrokeKind::Inside);
-            crate::kit::paint_glyph(ui, rect.left_center() + egui::vec2(14.0, 0.0), crate::kit::State::Waiting);
-            ui.painter().galley(rect.left_top() + egui::vec2(28.0, 4.0), galley, crate::theme::text(&ctx));
-            let _ = ui.interact(rect, egui::Id::unique("nyx-stale-chip"), egui::Sense::hover()).on_hover_text(format!("Stale: {why}. Compute again to refresh this field."));
+            let galley = ui.painter().layout_no_wrap(
+                "Stale".to_string(),
+                egui::FontId::proportional(14.0),
+                crate::theme::text(&ctx),
+            );
+            let rect = egui::Rect::from_min_size(
+                at,
+                egui::vec2(galley.size().x + 36.0, galley.size().y + 8.0),
+            );
+            ui.painter().rect(
+                rect,
+                4.0,
+                crate::theme::card(&ctx),
+                egui::Stroke::new(1.0, crate::theme::edge(&ctx)),
+                egui::StrokeKind::Inside,
+            );
+            crate::kit::paint_glyph(
+                ui,
+                rect.left_center() + egui::vec2(14.0, 0.0),
+                crate::kit::State::Waiting,
+            );
+            ui.painter().galley(
+                rect.left_top() + egui::vec2(28.0, 4.0),
+                galley,
+                crate::theme::text(&ctx),
+            );
+            let _ = ui
+                .interact(
+                    rect,
+                    egui::Id::unique("nyx-stale-chip"),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(format!(
+                    "Stale: {why}. Compute again to refresh this field."
+                ));
         } else if show_results {
             // the trust state of the field on show (P6): a chip on the plot, in the colours of the window, so it reads on either canvas and does not
             // depend on the side panel being wide enough to show the same line
-            if let Some(physics) = self.current.and_then(|i| self.results.get(i)).and_then(|r| r.physics.clone()) {
+            if let Some(physics) = self
+                .current
+                .and_then(|i| self.results.get(i))
+                .and_then(|r| r.physics.clone())
+            {
                 let v = self.validated_of(&physics);
                 let state = crate::activity::validation_state(v.state);
                 let ctx = ui.ctx().clone();
                 let at = out.rect.left_top() + egui::vec2(10.0, 10.0);
-                let galley = ui.painter().layout_no_wrap(state.word().to_string(), egui::FontId::proportional(14.0), crate::theme::text(&ctx));
-                let rect = egui::Rect::from_min_size(at, egui::vec2(galley.size().x + 36.0, galley.size().y + 8.0));
-                ui.painter().rect(rect, 4.0, crate::theme::card(&ctx), egui::Stroke::new(1.0, crate::theme::edge(&ctx)), egui::StrokeKind::Inside);
+                let galley = ui.painter().layout_no_wrap(
+                    state.word().to_string(),
+                    egui::FontId::proportional(14.0),
+                    crate::theme::text(&ctx),
+                );
+                let rect = egui::Rect::from_min_size(
+                    at,
+                    egui::vec2(galley.size().x + 36.0, galley.size().y + 8.0),
+                );
+                ui.painter().rect(
+                    rect,
+                    4.0,
+                    crate::theme::card(&ctx),
+                    egui::Stroke::new(1.0, crate::theme::edge(&ctx)),
+                    egui::StrokeKind::Inside,
+                );
                 crate::kit::paint_glyph(ui, rect.left_center() + egui::vec2(14.0, 0.0), state);
-                ui.painter().galley(rect.left_top() + egui::vec2(28.0, 4.0), galley, crate::theme::text(&ctx));
+                ui.painter().galley(
+                    rect.left_top() + egui::vec2(28.0, 4.0),
+                    galley,
+                    crate::theme::text(&ctx),
+                );
             }
         }
         if let (Some(label), Some(i)) = (out.picked, self.picking) {
@@ -2149,7 +2671,12 @@ impl App {
                 self.picked.push(label);
                 self.picked.sort();
             }
-            self.suggestions = self.doc.model.as_ref().map(|m| m.suggest(&self.picked)).unwrap_or_default();
+            self.suggestions = self
+                .doc
+                .model
+                .as_ref()
+                .map(|m| m.suggest(&self.picked))
+                .unwrap_or_default();
             // the simplest selector that picks exactly this set becomes the condition's; otherwise the person chooses
             if let Some(first) = self.suggestions.first().cloned() {
                 self.set_condition_on(i, &first);
@@ -2190,7 +2717,10 @@ impl App {
                 ui.close();
                 return;
             }
-            let snap = ui.ctx().data(|d| d.get_temp::<VpCtxSnap>(snap_id)).unwrap_or_default();
+            let snap = ui
+                .ctx()
+                .data(|d| d.get_temp::<VpCtxSnap>(snap_id))
+                .unwrap_or_default();
             let mut jump: Option<Tab> = None;
             let mut park_req: Option<String> = None;
             let mut unpark_req: Option<String> = None;
@@ -2210,7 +2740,11 @@ impl App {
                     Some(n) => format!("Region: {n} (#{dom_id})"),
                     None => format!("Region #{dom_id}"),
                 };
-                ui.label(RichText::new(header).size(12.0).color(crate::theme::muted(&vp_ctx)));
+                ui.label(
+                    RichText::new(header)
+                        .size(12.0)
+                        .color(crate::theme::muted(&vp_ctx)),
+                );
                 if ui.button("Assign material…").clicked() {
                     jump = Some(Tab::Materials);
                     ui.close();
@@ -2224,7 +2758,10 @@ impl App {
                         ui.close();
                     }
                 }
-                if let Some(base) = raw_name.as_deref().map(|s| s.split('.').next().unwrap_or(s).to_string()) {
+                if let Some(base) = raw_name
+                    .as_deref()
+                    .map(|s| s.split('.').next().unwrap_or(s).to_string())
+                {
                     let mat_regs = self.material_regions();
                     if mat_regs.iter().any(|(b, _)| b == &base) {
                         let parked = crate::calm::parked_region_names_app(self);
@@ -2255,12 +2792,18 @@ impl App {
                     Some(n) => format!("Boundary: {n} (#{bid})"),
                     None => format!("Boundary #{bid}"),
                 };
-                ui.label(RichText::new(header).size(12.0).color(crate::theme::muted(&vp_ctx)));
+                ui.label(
+                    RichText::new(header)
+                        .size(12.0)
+                        .color(crate::theme::muted(&vp_ctx)),
+                );
                 if ui.button("Assign condition…").clicked() {
                     jump = Some(Tab::Physics);
                     ui.close();
                 }
-                let sel_text = b_name.map(str::to_string).unwrap_or_else(|| format!("id({bid})"));
+                let sel_text = b_name
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("id({bid})"));
                 if ui.button("Copy boundary selector").clicked() {
                     ui.ctx().copy_text(sel_text);
                     ui.close();
@@ -2287,7 +2830,10 @@ impl App {
                 ui.close();
             }
             let has_res = !self.results.is_empty();
-            if ui.add_enabled(has_res, egui::Button::new("Show Field Map")).clicked() {
+            if ui
+                .add_enabled(has_res, egui::Button::new("Show Field Map"))
+                .clicked()
+            {
                 self.show_results = true;
                 ui.close();
             }
@@ -2367,7 +2913,9 @@ impl App {
     /// Sets the selector of condition `i` of the active physics (an edit of the problem through `set_problem`).
     pub fn set_condition_on(&mut self, i: usize, on: &str) {
         let Some(active) = self.active() else { return };
-        let Some(mut spec) = self.engine.project().spec(&active).cloned() else { return };
+        let Some(mut spec) = self.engine.project().spec(&active).cloned() else {
+            return;
+        };
         if let Some(bc) = spec.bcs.get_mut(i) {
             bc.on = on.to_string();
             self.set_problem(&active, &spec);
@@ -2377,7 +2925,10 @@ impl App {
     /// Replaces the problem of a physics by `spec` (the Physics and Study tabs edit a copy and hand it back here).
     pub fn set_problem(&mut self, physics: &str, spec: &nyx_engine::facade::physics::ProblemSpec) {
         let v = serde_json::to_value(spec).unwrap_or(Value::Null);
-        if self.cmd("set_problem", json!({ "physics": physics, "problem": v })).is_some() {
+        if self
+            .cmd("set_problem", json!({ "physics": physics, "problem": v }))
+            .is_some()
+        {
             self.rules_dirty = true;
         }
     }
@@ -2386,7 +2937,13 @@ impl App {
         let (mut zoom_in, mut zoom_out, mut zoom_reset) = (false, false, false);
         ctx.input_mut(|i| {
             i.events.retain(|e| {
-                if let egui::Event::Key { key, pressed: true, modifiers, .. } = e {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = e
+                {
                     if modifiers.command && !modifiers.alt {
                         match key {
                             egui::Key::Plus | egui::Key::Equals => {
@@ -2419,7 +2976,11 @@ impl App {
 
     /// Requests a repaint immediately on pointer button events and triggers a multi-frame repaint burst after surface state transitions.
     pub(crate) fn track_surface_and_pointer(&mut self, ctx: &egui::Context, advance_burst: bool) {
-        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. }))) {
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::PointerButton { .. }))
+        }) {
             ctx.request_repaint();
         }
         if let Some(mon_sz) = ctx.input(|i| i.viewport().monitor_size) {
@@ -2440,8 +3001,12 @@ impl App {
         });
         let ppp = ctx.pixels_per_point();
         let dark = crate::theme::is_dark(ctx);
-        let surface_changed = (self.last_inner_rect.is_some() && inner_rect.is_some() && self.last_inner_rect != inner_rect)
-            || (self.last_maximized.is_some() && maximized.is_some() && self.last_maximized != maximized)
+        let surface_changed = (self.last_inner_rect.is_some()
+            && inner_rect.is_some()
+            && self.last_inner_rect != inner_rect)
+            || (self.last_maximized.is_some()
+                && maximized.is_some()
+                && self.last_maximized != maximized)
             || self.last_ppp.is_some_and(|p| (p - ppp).abs() > 1e-4)
             || self.last_dark.is_some_and(|d| d != dark);
         if let Some(r) = inner_rect {
@@ -2473,7 +3038,13 @@ impl App {
         }
         let c = ctx.clone();
         crate::spans::span("script", || self.script_step(&c));
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
         if let Some(p) = dropped.into_iter().next() {
             self.open_path(p);
         }
@@ -2482,23 +3053,48 @@ impl App {
 
     pub(crate) fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_kb = ctx.egui_wants_keyboard_input();
-        let (f5, esc, ctrl_shift_r, alt1, alt2, alt3, alt4, alt5, alt6, alt7, alt_o, alt_s, ctrl_b, ctrl_shift_l, ctrl_m) = ctx.input_mut(|i| (
-            i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
-            i.key_pressed(egui::Key::Escape),
-            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::R),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num1),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num2),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num3),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num4),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num5),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num6),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num7),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::O),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::S),
-            !wants_kb && i.consume_key(egui::Modifiers::COMMAND, egui::Key::B),
-            !wants_kb && i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::L),
-            !wants_kb && i.consume_key(egui::Modifiers::COMMAND, egui::Key::M),
-        ));
+        let (
+            f5,
+            esc,
+            ctrl_shift_r,
+            alt1,
+            alt2,
+            alt3,
+            alt4,
+            alt5,
+            alt6,
+            alt7,
+            alt_o,
+            alt_s,
+            ctrl_b,
+            ctrl_shift_l,
+            ctrl_m,
+        ) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
+                i.key_pressed(egui::Key::Escape),
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::R,
+                ),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::Num1),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::Num2),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::Num3),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::Num4),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::Num5),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::Num6),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::Num7),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::O),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::S),
+                !wants_kb && i.consume_key(egui::Modifiers::COMMAND, egui::Key::B),
+                !wants_kb
+                    && i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::L,
+                    ),
+                !wants_kb && i.consume_key(egui::Modifiers::COMMAND, egui::Key::M),
+            )
+        });
         if f5 {
             self.shell_compute();
         }
@@ -2570,17 +3166,17 @@ impl App {
         self.track_surface_and_pointer(ui.ctx(), true);
         self.sync_look(ui.ctx());
         self.handle_zoom_shortcuts(ui.ctx());
-        ui.ctx().layer_painter(egui::LayerId::background()).rect_filled(
-            ui.ctx().content_rect(),
-            0.0,
-            crate::theme::page(ui.ctx()),
-        );
+        ui.ctx()
+            .layer_painter(egui::LayerId::background())
+            .rect_filled(ui.ctx().content_rect(), 0.0, crate::theme::page(ui.ctx()));
         crate::spans::span("queue_panel", || self.queue_panel(ui.ctx()));
         if self.shell.active() {
             egui::Panel::top("shell_menubar").show(ui, |ui| self.bar_ui(ui));
             crate::spans::span("shell_ui", || self.shell_ui(ui));
             let cur_tab = match &self.shell.page {
-                crate::shell::Page::Workflow(id) => self.shell.open.get(id).map(|w| w.tab).unwrap_or(self.tab),
+                crate::shell::Page::Workflow(id) => {
+                    self.shell.open.get(id).map(|w| w.tab).unwrap_or(self.tab)
+                }
                 _ => self.last_signal_tab,
             };
             if cur_tab != self.last_signal_tab {
@@ -2598,7 +3194,10 @@ impl App {
             self.sheets_ui(ui.ctx());
         }
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {
-            self.new_dialog = Some(NewDialog { physics: self.active().unwrap_or_else(|| "dfs".into()), three_d: false });
+            self.new_dialog = Some(NewDialog {
+                physics: self.active().unwrap_or_else(|| "dfs".into()),
+                three_d: false,
+            });
         }
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
             self.open_dialog();
@@ -2613,13 +3212,25 @@ impl App {
             ui.add_space(2.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("inspector").default_size(400.0).size_range(320.0..=700.0).resizable(true).show(ui, |ui| self.inspector(ui));
-        if self.bottom_open && self.show_results && self.current.is_some_and(|i| self.results[i].sols.len() > 1) {
-            egui::Panel::bottom("results_panel").default_size(190.0).resizable(true).show(ui, |ui| self.results_panel(ui));
+        egui::Panel::left("inspector")
+            .default_size(400.0)
+            .size_range(320.0..=700.0)
+            .resizable(true)
+            .show(ui, |ui| self.inspector(ui));
+        if self.bottom_open
+            && self.show_results
+            && self.current.is_some_and(|i| self.results[i].sols.len() > 1)
+        {
+            egui::Panel::bottom("results_panel")
+                .default_size(190.0)
+                .resizable(true)
+                .show(ui, |ui| self.results_panel(ui));
         }
         self.new_dialog_ui(ui.ctx());
         let t_vp = Instant::now();
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.viewport_ui(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.viewport_ui(ui));
         if self.tab != self.last_signal_tab {
             self.last_signal_tab = self.tab;
             self.session_signals.record_tab_switch();
@@ -2630,8 +3241,16 @@ impl App {
         }
         if std::env::var_os("NYX_FRAME_LOG").is_some() {
             // diagnostics: time (s, wrapping every 1000) of the frame, our own layout and drawing code, whole viewport, state
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() % 1000.0).unwrap_or(0.0);
-            eprintln!("FRAME t={now:.3} ui_ms={ui_ms:.2} viewport_ms={:.2} busy={} show_results={}", t_vp.elapsed().as_secs_f64() * 1e3, self.busy.is_some(), self.show_results);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() % 1000.0)
+                .unwrap_or(0.0);
+            eprintln!(
+                "FRAME t={now:.3} ui_ms={ui_ms:.2} viewport_ms={:.2} busy={} show_results={}",
+                t_vp.elapsed().as_secs_f64() * 1e3,
+                self.busy.is_some(),
+                self.show_results
+            );
             self.frame_csv(ui_ms, t_vp.elapsed().as_secs_f64() * 1e3);
         }
     }
@@ -2660,7 +3279,10 @@ pub(crate) fn shorten_home_path(path: &std::path::Path) -> String {
     let count = s.chars().count();
     if count > MAX_CHARS {
         let head: String = s.chars().take(12).collect();
-        let tail: String = s.chars().skip(count.saturating_sub(MAX_CHARS - 13)).collect();
+        let tail: String = s
+            .chars()
+            .skip(count.saturating_sub(MAX_CHARS - 13))
+            .collect();
         s = format!("{head}…{tail}");
     }
     s
@@ -2760,4 +3382,3 @@ fn mesh_settings_args(m: &MeshSettings) -> Value {
 #[cfg(test)]
 #[path = "app_tests/mod.rs"]
 mod tests;
-

@@ -112,7 +112,13 @@ impl Progress {
     /// Shows the state of work done in another process (a worker, productivity plan P4): the stage it is in and for how long, the fraction
     /// done and its log so far replace what this `Progress` holds. The parent of a worker calls it for every status line the worker sends,
     /// so a front-end reads one `Progress` whether the solve runs in this process or in a child.
-    pub fn mirror(&self, stage: &str, stage_seconds: f64, fraction: Option<f64>, log: Option<Vec<String>>) {
+    pub fn mirror(
+        &self,
+        stage: &str,
+        stage_seconds: f64,
+        fraction: Option<f64>,
+        log: Option<Vec<String>>,
+    ) {
         let mut g = self.lock_inner();
         g.stack.clear();
         if !stage.is_empty() {
@@ -212,7 +218,11 @@ pub fn stage(text: impl Into<String>) -> Stage {
         return Stage {
             p: None,
             line: None,
-            local: if profile_env() { Some((text.into(), Instant::now())) } else { None },
+            local: if profile_env() {
+                Some((text.into(), Instant::now()))
+            } else {
+                None
+            },
         };
     };
     let text: String = text.into();
@@ -224,7 +234,11 @@ pub fn stage(text: impl Into<String>) -> Stage {
         depth
     };
     let line = p.push(depth, format!("{text} ..."));
-    Stage { p: Some(p), line, local: None }
+    Stage {
+        p: Some(p),
+        line,
+        local: None,
+    }
 }
 
 impl Drop for Stage {
@@ -235,7 +249,9 @@ impl Drop for Stage {
         let Some(p) = self.p.take() else { return };
         let (text, secs, depth) = {
             let mut g = p.lock_inner();
-            let Some((text, t)) = g.stack.pop() else { return };
+            let Some((text, t)) = g.stack.pop() else {
+                return;
+            };
             g.fraction = None;
             (text, t.elapsed().as_secs_f64(), g.stack.len())
         };
@@ -321,7 +337,10 @@ mod tests {
         }
         let log = p.log();
         // in the order things happened: the stage, its sub-stage, the note inside it
-        assert!(log[0].starts_with("outer: ") && log[0].contains(" s"), "{log:?}");
+        assert!(
+            log[0].starts_with("outer: ") && log[0].contains(" s"),
+            "{log:?}"
+        );
         assert!(log[1].starts_with("  inner: "), "{log:?}");
         assert!(log[2].starts_with("    a note"), "{log:?}");
         assert!(!is_cancelled());

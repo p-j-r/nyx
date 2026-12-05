@@ -5,7 +5,8 @@
 use geom::math::{dist2, sub3, Aabb, V2, V3};
 
 pub(super) fn det3(a: V3, b: V3, c: V3) -> f64 {
-    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
 }
 
 pub(super) fn norm3(a: V3) -> f64 {
@@ -30,7 +31,12 @@ pub(super) fn tet_scaled_jacobian(p0: V3, p1: V3, p2: V3, p3: V3) -> f64 {
     let l13 = norm3(sub3(p3, p1));
     let l23 = norm3(sub3(p3, p2));
     let mut min_j = f64::INFINITY;
-    for prod in [l01 * l02 * l03, l01 * l12 * l13, l02 * l12 * l23, l03 * l13 * l23] {
+    for prod in [
+        l01 * l02 * l03,
+        l01 * l12 * l13,
+        l02 * l12 * l23,
+        l03 * l13 * l23,
+    ] {
         if !(prod > 0.0) {
             return 0.0;
         }
@@ -95,7 +101,11 @@ pub(super) fn seg_seg_closest(a0: V2, a1: V2, b0: V2, b1: V2) -> (f64, V2, V2) {
     let c4 = cross2_pts(b0, b1, a1);
     if c1 * c2 < 0.0 && c3 * c4 < 0.0 {
         let denom = c1 - c2;
-        let s = if denom.abs() > 0.0 { (c1 / denom).clamp(0.0, 1.0) } else { 0.5 };
+        let s = if denom.abs() > 0.0 {
+            (c1 / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let p = [b0[0] + s * (b1[0] - b0[0]), b0[1] + s * (b1[1] - b0[1])];
         return (0.0, p, p);
     }
@@ -118,7 +128,15 @@ pub(super) fn seg_seg_closest(a0: V2, a1: V2, b0: V2, b1: V2) -> (f64, V2, V2) {
 /// Computes the facing overlap centerline `(m0, m1, d_min)` between two rim subsegments `(a0, a1)` and `(b0, b1)`
 /// with outward-into-dielectric unit normals `na`, `nb`. Returns `None` if the segments do not face each other
 /// within `d_max`.
-pub(super) fn facing_overlap_centerline(a0: V2, a1: V2, na: V2, b0: V2, b1: V2, nb: V2, d_max: f64) -> Option<(V2, V2, f64)> {
+pub(super) fn facing_overlap_centerline(
+    a0: V2,
+    a1: V2,
+    na: V2,
+    b0: V2,
+    b1: V2,
+    nb: V2,
+    d_max: f64,
+) -> Option<(V2, V2, f64)> {
     let dot_nn = na[0] * nb[0] + na[1] * nb[1];
     if dot_nn >= 0.25 {
         return None;
@@ -201,7 +219,12 @@ impl Bvh2 {
         Self { items, nodes }
     }
 
-    pub(super) fn build_rec(items: &mut [BvhItem2], start: usize, end: usize, nodes: &mut Vec<BvhNode2>) -> usize {
+    pub(super) fn build_rec(
+        items: &mut [BvhItem2],
+        start: usize,
+        end: usize,
+        nodes: &mut Vec<BvhNode2>,
+    ) -> usize {
         let mut bbox = Aabb::EMPTY;
         let mut min_h = f64::INFINITY;
         let mut c_lo = [f64::INFINITY; 2];
@@ -217,7 +240,11 @@ impl Bvh2 {
             c_hi[1] = c_hi[1].max(cy);
         }
         let idx = nodes.len();
-        nodes.push(BvhNode2 { bbox, min_h, kind: BvhKind2::Leaf { start, end } });
+        nodes.push(BvhNode2 {
+            bbox,
+            min_h,
+            kind: BvhKind2::Leaf { start, end },
+        });
         if end - start <= 8 {
             return idx;
         }
@@ -234,7 +261,12 @@ impl Bvh2 {
         idx
     }
 
-    pub(super) fn for_each_within_box(&self, query: &Aabb, margin: f64, mut visit: impl FnMut(usize)) {
+    pub(super) fn for_each_within_box(
+        &self,
+        query: &Aabb,
+        margin: f64,
+        mut visit: impl FnMut(usize),
+    ) {
         if self.nodes.is_empty() {
             return;
         }
@@ -263,7 +295,13 @@ impl Bvh2 {
         }
     }
 
-    pub(super) fn min_graded(&self, p: V2, grade: f64, mut best_h: f64, mut eval_leaf: impl FnMut(usize, f64, f64) -> f64) -> f64 {
+    pub(super) fn min_graded(
+        &self,
+        p: V2,
+        grade: f64,
+        mut best_h: f64,
+        mut eval_leaf: impl FnMut(usize, f64, f64) -> f64,
+    ) -> f64 {
         if self.nodes.is_empty() {
             return best_h;
         }
@@ -285,8 +323,10 @@ impl Bvh2 {
                     }
                 }
                 BvhKind2::Branch { left, right } => {
-                    let lb_l = self.nodes[left].min_h + grade * box_dist2(&self.nodes[left].bbox, p);
-                    let lb_r = self.nodes[right].min_h + grade * box_dist2(&self.nodes[right].bbox, p);
+                    let lb_l =
+                        self.nodes[left].min_h + grade * box_dist2(&self.nodes[left].bbox, p);
+                    let lb_r =
+                        self.nodes[right].min_h + grade * box_dist2(&self.nodes[right].bbox, p);
                     if lb_l <= lb_r {
                         if lb_r < best_h {
                             stack[sp] = right;
@@ -312,7 +352,11 @@ impl Bvh2 {
         best_h
     }
 
-    pub(super) fn nearest_id(&self, p: V2, mut eval_dist: impl FnMut(usize) -> Option<f64>) -> Option<(f64, u32)> {
+    pub(super) fn nearest_id(
+        &self,
+        p: V2,
+        mut eval_dist: impl FnMut(usize) -> Option<f64>,
+    ) -> Option<(f64, u32)> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -342,7 +386,8 @@ impl Bvh2 {
                 BvhKind2::Branch { left, right } => {
                     let dl = box_dist2(&self.nodes[left].bbox, p);
                     let dr = box_dist2(&self.nodes[right].bbox, p);
-                    let keep = |d: f64, best: Option<(f64, u32)>| best.is_none_or(|(bd, _)| d <= bd);
+                    let keep =
+                        |d: f64, best: Option<(f64, u32)>| best.is_none_or(|(bd, _)| d <= bd);
                     if dl <= dr {
                         if keep(dr, best) {
                             stack[sp] = right;

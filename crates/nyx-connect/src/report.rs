@@ -44,14 +44,19 @@ pub fn list_report(server: &Path, hosts: &[HostInfo]) -> Value {
     let mut m = head("list");
     m.insert("server".into(), json!(server.to_string_lossy()));
     m.insert("server_found".into(), json!(server.is_file()));
-    m.insert("hosts".into(), Value::Array(hosts.iter().map(host_json).collect()));
+    m.insert(
+        "hosts".into(),
+        Value::Array(hosts.iter().map(host_json).collect()),
+    );
     Value::Object(m)
 }
 
 /// One row of a `change` report.
 pub fn change_row(host: &str, result: &Result<Done, String>) -> Value {
     match result {
-        Ok(d) => json!({ "host": host, "ok": true, "changed": d.changed, "config": d.config.to_string_lossy(), "backup": d.backup.as_ref().map(|b| b.to_string_lossy().into_owned()) }),
+        Ok(d) => {
+            json!({ "host": host, "ok": true, "changed": d.changed, "config": d.config.to_string_lossy(), "backup": d.backup.as_ref().map(|b| b.to_string_lossy().into_owned()) })
+        }
         Err(e) => json!({ "host": host, "ok": false, "error": e }),
     }
 }

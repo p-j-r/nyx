@@ -4,9 +4,9 @@
 //! and where the time goes (`cargo run --release --example ts_bench`).
 use femcore::linalg::csr::laplacian_2d;
 use femcore::linalg::direct::Definiteness;
-use femcore::linalg::ts::bdf::{BdfOptions, bdf_solve};
-use femcore::linalg::ts::newmark::{NewmarkParams, newmark_solve};
-use femcore::linalg::{Csr, rng::random_vector};
+use femcore::linalg::ts::bdf::{bdf_solve, BdfOptions};
+use femcore::linalg::ts::newmark::{newmark_solve, NewmarkParams};
+use femcore::linalg::{rng::random_vector, Csr};
 
 fn main() {
     if std::env::args().any(|a| a == "reuse") {
@@ -18,8 +18,21 @@ fn main() {
     let (m, k) = (Csr::<f64>::identity(n), laplacian_2d(nx, ny));
     let y0 = random_vector::<f64>(n, 1);
     for rtol in [1e-3, 1e-6] {
-        let opts = BdfOptions { definiteness: Definiteness::PositiveDefinite, ..BdfOptions::new(rtol, 1e-8) };
-        let sol = bdf_solve(&m, &k, &mut |_, f| f.fill(0.0), 0.0, 10.0, &y0, &[10.0], &opts).unwrap();
+        let opts = BdfOptions {
+            definiteness: Definiteness::PositiveDefinite,
+            ..BdfOptions::new(rtol, 1e-8)
+        };
+        let sol = bdf_solve(
+            &m,
+            &k,
+            &mut |_, f| f.fill(0.0),
+            0.0,
+            10.0,
+            &y0,
+            &[10.0],
+            &opts,
+        )
+        .unwrap();
         let s = &sol.stats;
         println!(
             "BDF rtol {rtol:e}: {} steps ({} rejected), {} factorisations ({:.3} s), {} solves ({:.3} s), total {:.3} s, steps/order {:?}",
@@ -61,7 +74,10 @@ fn main() {
 pub fn reuse_study() {
     let n3 = 40;
     let n = n3 * n3 * n3;
-    let (m, k) = (Csr::<f64>::identity(n), femcore::linalg::csr::laplacian_3d(n3));
+    let (m, k) = (
+        Csr::<f64>::identity(n),
+        femcore::linalg::csr::laplacian_3d(n3),
+    );
     let y0 = random_vector::<f64>(n, 1);
     for reuse in [0.0, 0.3] {
         let opts = BdfOptions {
@@ -69,7 +85,17 @@ pub fn reuse_study() {
             reuse_tolerance: reuse,
             ..BdfOptions::new(1e-5, 1e-8)
         };
-        let sol = bdf_solve(&m, &k, &mut |_, f| f.fill(0.0), 0.0, 10.0, &y0, &[10.0], &opts).unwrap();
+        let sol = bdf_solve(
+            &m,
+            &k,
+            &mut |_, f| f.fill(0.0),
+            0.0,
+            10.0,
+            &y0,
+            &[10.0],
+            &opts,
+        )
+        .unwrap();
         let s = &sol.stats;
         println!(
             "3-D BDF reuse {reuse}: {} steps, {} factorisations ({:.2} s), total {:.2} s",

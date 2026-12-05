@@ -42,7 +42,11 @@ pub struct Dense<T> {
 
 impl<T: Scalar> Dense<T> {
     pub fn zeros(rows: usize, cols: usize) -> Self {
-        Self { rows, cols, data: vec![T::ZERO; rows * cols] }
+        Self {
+            rows,
+            cols,
+            data: vec![T::ZERO; rows * cols],
+        }
     }
     pub fn identity(n: usize) -> Self {
         let mut m = Self::zeros(n, n);
@@ -132,7 +136,10 @@ pub fn hermitian_eig<T: FaerScalar>(a: &Dense<T>) -> Result<(Vec<f64>, Dense<T>)
 /// Solves the small dense complex system `A x = b` by Gaussian elimination with partial pivoting
 /// (used for tiny projected systems such as the deflation Gram matrices; `A` is `n × n`).
 /// Returns `None` if `A` is numerically singular.
-pub fn solve_small(a: &Dense<crate::linalg::scalar::C64>, b: &[crate::linalg::scalar::C64]) -> Option<Vec<crate::linalg::scalar::C64>> {
+pub fn solve_small(
+    a: &Dense<crate::linalg::scalar::C64>,
+    b: &[crate::linalg::scalar::C64],
+) -> Option<Vec<crate::linalg::scalar::C64>> {
     let n = a.rows();
     assert!(a.cols() == n && b.len() == n);
     let mut m = a.clone();

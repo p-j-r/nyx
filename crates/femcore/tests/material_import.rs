@@ -2,7 +2,10 @@
 // Copyright (C) 2026 p-j-r
 //! Offline verification of the pure-Rust importers (`femcore::material::import`) for refractiveindex.info, AFLOW, Materials Project and NumBAT.
 
-use femcore::material::import::{catalog_entry, import_to_toml, resolve_url, strip_jsonc_comments, ImportFormat, ImportOptions, REMOTE_CATALOG};
+use femcore::material::import::{
+    catalog_entry, import_to_toml, resolve_url, strip_jsonc_comments, ImportFormat, ImportOptions,
+    REMOTE_CATALOG,
+};
 use femcore::material::{Dispersion, Library, MaterialSpec, PointGroup};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -43,11 +46,18 @@ fn remote_catalog_entries_have_unique_ids_valid_urls_and_known_bases() {
     for entry in REMOTE_CATALOG {
         assert!(ids.insert(entry.id), "duplicate catalog id {}", entry.id);
         assert!(catalog_entry(entry.id).is_some());
-        assert!(matches!(entry.domain, "photonics" | "phononics" | "superconducting"));
+        assert!(matches!(
+            entry.domain,
+            "photonics" | "phononics" | "superconducting"
+        ));
         let u = resolve_url(entry.format, entry.target).unwrap();
         assert!(u.starts_with("https://"), "{u}");
         if let Some(ext) = entry.extends {
-            assert!(base_lib.get(ext).is_some(), "{} extends missing base {ext}", entry.id);
+            assert!(
+                base_lib.get(ext).is_some(),
+                "{} extends missing base {ext}",
+                entry.id
+            );
         }
     }
     assert!(REMOTE_CATALOG.len() >= 20);
@@ -64,10 +74,34 @@ DATA:
     wavelength_range: 0.97 17
     coefficients: 4.372514 5.466742 0.4431307 0.02429960 0.8746453 1.957522 36.9166
 "#;
-    let out = import_to_toml(ImportFormat::RefractiveIndexInfo, skauli, &ImportOptions { name: "gaas_test", description: None, extends: None, source_url: None }).unwrap();
+    let out = import_to_toml(
+        ImportFormat::RefractiveIndexInfo,
+        skauli,
+        &ImportOptions {
+            name: "gaas_test",
+            description: None,
+            extends: None,
+            source_url: None,
+        },
+    )
+    .unwrap();
     let spec = MaterialSpec::from_toml(&out).unwrap();
-    assert!((spec.optical.as_ref().unwrap().nk(0, 1.55e-6, None).unwrap().0 - 3.3702).abs() < 1e-3);
-    assert!(spec.source[0].flags_uncertainty() && spec.source[0].doi.as_deref() == Some("10.1063/1.1621740"));
+    assert!(
+        (spec
+            .optical
+            .as_ref()
+            .unwrap()
+            .nk(0, 1.55e-6, None)
+            .unwrap()
+            .0
+            - 3.3702)
+            .abs()
+            < 1e-3
+    );
+    assert!(
+        spec.source[0].flags_uncertainty()
+            && spec.source[0].doi.as_deref() == Some("10.1063/1.1621740")
+    );
 
     // 2) formula 7 (Edwards 5 coefficients -> padded to 6) + CONDITIONS after DATA + extends = "silicon"
     let edwards = r#"
@@ -83,13 +117,27 @@ CONDITIONS:
     let out = import_to_toml(
         ImportFormat::RefractiveIndexInfo,
         edwards,
-        &ImportOptions { name: "si_edwards", description: None, extends: Some("silicon"), source_url: None },
+        &ImportOptions {
+            name: "si_edwards",
+            description: None,
+            extends: Some("silicon"),
+            source_url: None,
+        },
     )
     .unwrap();
     let merged = lib().read(&out, "si_edwards").unwrap();
-    let n5 = merged.optical.as_ref().unwrap().nk(0, 5.0e-6, None).unwrap().0;
+    let n5 = merged
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 5.0e-6, None)
+        .unwrap()
+        .0;
     assert!((n5 - 3.4223).abs() < 5e-3, "{n5}");
-    assert_eq!(merged.optical.as_ref().unwrap().reference_temperature, 299.0);
+    assert_eq!(
+        merged.optical.as_ref().unwrap().reference_temperature,
+        299.0
+    );
 }
 
 #[test]
@@ -112,7 +160,17 @@ fn aflow_afux_keyed_json_symmetrizes_and_warns_about_0k_dft() {
             ]
         }
     }"#;
-    let out = import_to_toml(ImportFormat::Aflow, aflow, &ImportOptions { name: "sic_aflow", description: None, extends: None, source_url: None }).unwrap();
+    let out = import_to_toml(
+        ImportFormat::Aflow,
+        aflow,
+        &ImportOptions {
+            name: "sic_aflow",
+            description: None,
+            extends: None,
+            source_url: None,
+        },
+    )
+    .unwrap();
     let spec = MaterialSpec::from_toml(&out).unwrap();
     assert!(spec.source[0].flags_uncertainty());
     assert!(spec.notes.as_deref().unwrap().contains("0 K DFT"));
@@ -145,10 +203,23 @@ fn materials_project_json_imports_ieee_elasticity_and_dielectric() {
             }
         }]
     }"#;
-    let out = import_to_toml(ImportFormat::MaterialsProject, mp, &ImportOptions { name: "si_mp", description: None, extends: None, source_url: None }).unwrap();
+    let out = import_to_toml(
+        ImportFormat::MaterialsProject,
+        mp,
+        &ImportOptions {
+            name: "si_mp",
+            description: None,
+            extends: None,
+            source_url: None,
+        },
+    )
+    .unwrap();
     let spec = MaterialSpec::from_toml(&out).unwrap();
     assert!((spec.elastic.unwrap().c[0][0] - 159e9).abs() < 1e6);
-    assert_eq!(spec.electrical.permittivity.unwrap().as_scalar(), Some(12.1));
+    assert_eq!(
+        spec.electrical.permittivity.unwrap().as_scalar(),
+        Some(12.1)
+    );
 }
 
 #[test]
@@ -169,9 +240,22 @@ fn numbat_jsonc_strips_comments_and_ignores_placeholder_dois() {
         "eta_11": 5.9e-3
     }"#;
     assert!(!strip_jsonc_comments(numbat).contains("// Name"));
-    let out = import_to_toml(ImportFormat::Numbat, numbat, &ImportOptions { name: "si_numbat", description: None, extends: None, source_url: None }).unwrap();
+    let out = import_to_toml(
+        ImportFormat::Numbat,
+        numbat,
+        &ImportOptions {
+            name: "si_numbat",
+            description: None,
+            extends: None,
+            source_url: None,
+        },
+    )
+    .unwrap();
     let spec = MaterialSpec::from_toml(&out).unwrap();
-    assert!(spec.source[0].doi.is_none(), "placeholder xx.xxxx must not become a DOI");
+    assert!(
+        spec.source[0].doi.is_none(),
+        "placeholder xx.xxxx must not become a DOI"
+    );
     assert_eq!(spec.density, Some(2331.0));
     assert!(spec.notes.as_deref().unwrap().contains("p_11=-0.094"));
     assert!(spec.photoelastic.is_some());
@@ -193,13 +277,26 @@ DATA:
       1.00 0.0001
       2.00 0.0
 "#;
-    let out = import_to_toml(ImportFormat::RefractiveIndexInfo, rii, &ImportOptions { name: "ln_rii", description: None, extends: None, source_url: None }).unwrap();
+    let out = import_to_toml(
+        ImportFormat::RefractiveIndexInfo,
+        rii,
+        &ImportOptions {
+            name: "ln_rii",
+            description: None,
+            extends: None,
+            source_url: None,
+        },
+    )
+    .unwrap();
     let spec = MaterialSpec::from_toml(&out).unwrap();
     assert!(out.starts_with("format = 2") || out.contains("\nformat = 2"));
     let opt = spec.optical.as_ref().unwrap();
     let (n, k, _, _) = opt.nk(0, 1.0e-6, None).unwrap();
     assert!(n > 2.2 && (k - 1e-4).abs() < 1e-12);
-    assert!(matches!(opt.axes.model(0).dispersion, Dispersion::RiiFormula4 { .. }));
+    assert!(matches!(
+        opt.axes.model(0).dispersion,
+        Dispersion::RiiFormula4 { .. }
+    ));
 
     let mp = r#"{
         "data": [{
@@ -212,9 +309,29 @@ DATA:
             "piezoelectric": { "total": [[0,0,0,0,-0.48,0],[0,0,0,-0.48,0,0],[-0.58,-0.58,1.55,0,0,0]] }
         }]
     }"#;
-    let mp_toml = import_to_toml(ImportFormat::MaterialsProject, mp, &ImportOptions { name: "aln_mp", description: None, extends: None, source_url: None }).unwrap();
+    let mp_toml = import_to_toml(
+        ImportFormat::MaterialsProject,
+        mp,
+        &ImportOptions {
+            name: "aln_mp",
+            description: None,
+            extends: None,
+            source_url: None,
+        },
+    )
+    .unwrap();
     let mp_spec = MaterialSpec::from_toml(&mp_toml).unwrap();
     assert_eq!(mp_spec.point_group, Some(PointGroup::C6v));
-    assert_eq!(mp_spec.dielectric.as_ref().unwrap().eps_inf.as_ref().unwrap().matrix()[2][2], 4.8);
+    assert_eq!(
+        mp_spec
+            .dielectric
+            .as_ref()
+            .unwrap()
+            .eps_inf
+            .as_ref()
+            .unwrap()
+            .matrix()[2][2],
+        4.8
+    );
     assert!((mp_spec.piezoelectric.as_ref().unwrap().matrix[2][2] - 1.55).abs() < 1e-12);
 }

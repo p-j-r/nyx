@@ -16,7 +16,10 @@ use std::time::Instant;
 fn time<T>(name: &str, f: impl FnOnce() -> (T, usize)) {
     let t = Instant::now();
     let (_, cells) = f();
-    println!("{name:28} {:9.3} s {cells:9} cells", t.elapsed().as_secs_f64());
+    println!(
+        "{name:28} {:9.3} s {cells:9} cells",
+        t.elapsed().as_secs_f64()
+    );
 }
 
 fn main() {
@@ -44,9 +47,14 @@ fn main() {
         (0, g.mesh.n_cells())
     });
     // the one PML generator on a tetrahedral block (it exists before ADR 52 and gains from the removal of a quadratic copy)
-    let block = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.025, 40).unwrap().mesh;
+    let block = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.025, 40)
+        .unwrap()
+        .mesh;
     time("add_pml_3d on a 40^3 block", || {
-        let spec = femcore::meshing::pml_box::PmlSpec::<3> { outer_label: Some(1), ..femcore::meshing::pml_box::PmlSpec::<3>::uniform(0.1, 3) };
+        let spec = femcore::meshing::pml_box::PmlSpec::<3> {
+            outer_label: Some(1),
+            ..femcore::meshing::pml_box::PmlSpec::<3>::uniform(0.1, 3)
+        };
         let pb = femcore::meshing::pml3::add_pml_3d(&block, &spec, 3.0, 2.0, 1.0).unwrap();
         (0, pb.mesh.n_cells())
     });
@@ -55,8 +63,19 @@ fn main() {
     let old = simplex_to_adapt::<3>(&start).unwrap();
     time("adapt3 block graded", || {
         let field = |x: &[f64; 3]| isotropic::<3>(0.04 + 0.2 * x[0]);
-        let out = adapt3(&old, &field, &TopoOptions3::default(), &AdaptOptions3::default()).unwrap();
-        println!("  adapt3: {} iterations, converged {}, qmin {:.3}", out.report.iters.len(), out.report.converged, out.report.iters.last().map_or(0.0, |s| s.q_min));
+        let out = adapt3(
+            &old,
+            &field,
+            &TopoOptions3::default(),
+            &AdaptOptions3::default(),
+        )
+        .unwrap();
+        println!(
+            "  adapt3: {} iterations, converged {}, qmin {:.3}",
+            out.report.iters.len(),
+            out.report.converged,
+            out.report.iters.last().map_or(0.0, |s| s.q_min)
+        );
         (0, out.mesh.n_cells())
     });
 }

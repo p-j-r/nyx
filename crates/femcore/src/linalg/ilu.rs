@@ -95,7 +95,12 @@ fn symbolic_levels<T: Scalar>(a: &Csr<T>, k: u32) -> Pattern {
 }
 
 fn row_norm<T: Scalar>(a: &Csr<T>, i: usize) -> f64 {
-    a.row(i).1.iter().map(|v| v.modulus_sq()).sum::<f64>().sqrt()
+    a.row(i)
+        .1
+        .iter()
+        .map(|v| v.modulus_sq())
+        .sum::<f64>()
+        .sqrt()
 }
 
 impl<T: Scalar> Ilu<T> {
@@ -245,7 +250,14 @@ impl<T: Scalar> Ilu<T> {
         }
     }
 
-    fn push_row(&mut self, i: usize, lpat: &[(u32, u32)], upat: &[(u32, u32)], w: &[T], scale: f64) {
+    fn push_row(
+        &mut self,
+        i: usize,
+        lpat: &[(u32, u32)],
+        upat: &[(u32, u32)],
+        w: &[T],
+        scale: f64,
+    ) {
         for &(c, _) in lpat {
             self.l_idx.push(c);
             self.l_val.push(w[c as usize]);
@@ -255,7 +267,11 @@ impl<T: Scalar> Ilu<T> {
         let floor = 1e-10 * scale;
         if d.modulus() < floor {
             // keep the sign/phase if there is one
-            d = if d.modulus() > 0.0 { d.scale(floor / d.modulus()) } else { T::from_f64(floor) };
+            d = if d.modulus() > 0.0 {
+                d.scale(floor / d.modulus())
+            } else {
+                T::from_f64(floor)
+            };
             self.perturbed_pivots += 1;
         }
         self.diag.push(d);
@@ -331,7 +347,10 @@ impl<T: Scalar> Ic<T> {
                 return f;
             }
             alpha = if alpha == 0.0 { 1e-3 } else { alpha * 2.0 };
-            assert!(alpha < 1e6, "incomplete Cholesky failed even with a large diagonal shift");
+            assert!(
+                alpha < 1e6,
+                "incomplete Cholesky failed even with a large diagonal shift"
+            );
         }
     }
 
@@ -374,7 +393,11 @@ impl<T: Scalar> Ic<T> {
                 for p in me.ptr[j]..me.ptr[j + 1] {
                     let m = me.idx[p] as usize;
                     if stamp[m] == i {
-                        let ljm = if hermitian { me.val[p].conj() } else { me.val[p] };
+                        let ljm = if hermitian {
+                            me.val[p].conj()
+                        } else {
+                            me.val[p]
+                        };
                         s -= w[m] * ljm;
                     }
                 }
@@ -386,7 +409,11 @@ impl<T: Scalar> Ic<T> {
                     sum_bil += lij * lij;
                 }
             }
-            let d2 = if hermitian { T::from_f64(aii.re() - sum_sq) } else { aii - sum_bil };
+            let d2 = if hermitian {
+                T::from_f64(aii.re() - sum_sq)
+            } else {
+                aii - sum_bil
+            };
             let dii = if hermitian {
                 let r = d2.re();
                 if r <= 1e-14 * aii.re().abs().max(f64::MIN_POSITIVE) {
@@ -426,11 +453,20 @@ impl<T: Scalar> Ic<T> {
         }
         // Lᴴ z = y : column sweep (the rows of L are the columns of Lᴴ)
         for i in (0..n).rev() {
-            z[i] = z[i] / if self.hermitian { self.diag[i].conj() } else { self.diag[i] };
+            z[i] = z[i]
+                / if self.hermitian {
+                    self.diag[i].conj()
+                } else {
+                    self.diag[i]
+                };
             let zi = z[i];
             for p in self.ptr[i]..self.ptr[i + 1] {
                 let j = self.idx[p] as usize;
-                let l = if self.hermitian { self.val[p].conj() } else { self.val[p] };
+                let l = if self.hermitian {
+                    self.val[p].conj()
+                } else {
+                    self.val[p]
+                };
                 z[j] -= l * zi;
             }
         }

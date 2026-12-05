@@ -24,7 +24,7 @@ use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, S
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::ksp::{ConvergedReason, Gmres, GmresOptions, PcSide, Tolerances};
 use crate::linalg::linop::{FnOperator, Identity, LinearOperator, Preconditioner};
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{dotc, norm2};
 use std::cell::RefCell;
 
@@ -48,7 +48,10 @@ pub enum Reason {
 
 impl Reason {
     pub fn is_converged(self) -> bool {
-        matches!(self, Reason::ConvergedRtol | Reason::ConvergedAtol | Reason::ConvergedStep)
+        matches!(
+            self,
+            Reason::ConvergedRtol | Reason::ConvergedAtol | Reason::ConvergedStep
+        )
     }
 }
 
@@ -86,7 +89,10 @@ pub enum LineSearch {
 
 impl Default for LineSearch {
     fn default() -> Self {
-        LineSearch::Backtracking { c: 1e-4, alpha_min: 1e-10 }
+        LineSearch::Backtracking {
+            c: 1e-4,
+            alpha_min: 1e-10,
+        }
     }
 }
 
@@ -157,7 +163,11 @@ fn backtrack<T: Scalar>(
             f(trial, ftrial);
             *fevals += 1;
             let nn = norm2(ftrial);
-            if nn.is_finite() { Some((1.0, nn, 0)) } else { None }
+            if nn.is_finite() {
+                Some((1.0, nn, 0))
+            } else {
+                None
+            }
         }
         LineSearch::Backtracking { c, alpha_min } => {
             let phi0 = fnorm * fnorm;
@@ -175,9 +185,17 @@ fn backtrack<T: Scalar>(
                     return None;
                 }
                 // minimiser of the quadratic through φ(0), φ'(0) = −2φ0 (in ‖F‖² units) and φ(α)
-                let phi_a = if nn.is_finite() { nn * nn } else { f64::INFINITY };
+                let phi_a = if nn.is_finite() {
+                    nn * nn
+                } else {
+                    f64::INFINITY
+                };
                 let denom = phi_a - phi0 + 2.0 * phi0 * alpha;
-                let next = if denom > 0.0 && phi_a.is_finite() { phi0 * alpha * alpha / denom } else { 0.1 * alpha };
+                let next = if denom > 0.0 && phi_a.is_finite() {
+                    phi0 * alpha * alpha / denom
+                } else {
+                    0.1 * alpha
+                };
                 alpha = next.clamp(0.1 * alpha, 0.5 * alpha).max(alpha_min * 0.5);
                 bt += 1;
             }
@@ -194,9 +212,17 @@ pub fn newton<T: FaerScalar>(
 ) -> Result<NonlinearResult<T>, SolverError> {
     let n = x0.len();
     let mut x = x0.to_vec();
-    let (mut fx, mut trial, mut ftrial, mut d) =
-        (vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n]);
-    let mut tr = Tracker::<T> { norms: Vec::new(), fevals: 0, _p: Default::default() };
+    let (mut fx, mut trial, mut ftrial, mut d) = (
+        vec![T::ZERO; n],
+        vec![T::ZERO; n],
+        vec![T::ZERO; n],
+        vec![T::ZERO; n],
+    );
+    let mut tr = Tracker::<T> {
+        norms: Vec::new(),
+        fevals: 0,
+        _p: Default::default(),
+    };
     f(&x, &mut fx);
     tr.fevals += 1;
     let mut fnorm = norm2(&fx);
@@ -235,14 +261,23 @@ pub fn newton<T: FaerScalar>(
         for (di, fi) in d.iter_mut().zip(&fx) {
             *di = -*fi;
         }
-        fac.as_ref().ok_or(SolverError::NotFactored)?.solve_block_in_place(&mut d, 1)?;
+        fac.as_ref()
+            .ok_or(SolverError::NotFactored)?
+            .solve_block_in_place(&mut d, 1)?;
         if d.iter().any(|v| !v.is_finite()) {
             reason = Some(Reason::DivergedLinearSolve);
             break;
         }
-        let Some((alpha, new_norm, bt)) =
-            backtrack(f, &x, &d, fnorm, opts.line_search, &mut trial, &mut ftrial, &mut tr.fevals)
-        else {
+        let Some((alpha, new_norm, bt)) = backtrack(
+            f,
+            &x,
+            &d,
+            fnorm,
+            opts.line_search,
+            &mut trial,
+            &mut ftrial,
+            &mut tr.fevals,
+        ) else {
             reason = Some(if ftrial.iter().any(|v| !v.is_finite()) {
                 Reason::DivergedFunctionNorm
             } else {
@@ -259,11 +294,16 @@ pub fn newton<T: FaerScalar>(
         tr.norms.push(fnorm);
         reason = converged(fnorm, f0, opts.rtol, opts.atol);
         if reason.is_none() && step <= opts.stol * norm2(&x).max(f64::MIN_POSITIVE) {
-            reason =
-                Some(if fnorm <= opts.rtol.sqrt() * f0 { Reason::ConvergedStep } else { Reason::DivergedStagnation });
+            reason = Some(if fnorm <= opts.rtol.sqrt() * f0 {
+                Reason::ConvergedStep
+            } else {
+                Reason::DivergedStagnation
+            });
         }
     }
-    let (fz, sy) = fac.as_ref().map_or((0, 0), |ff| (ff.stats().numeric_count, ff.stats().symbolic_count));
+    let (fz, sy) = fac.as_ref().map_or((0, 0), |ff| {
+        (ff.stats().numeric_count, ff.stats().symbolic_count)
+    });
     Ok(NonlinearResult {
         x,
         reason: reason.unwrap(),
@@ -326,11 +366,19 @@ pub fn jfnk<T: Scalar>(
 ) -> NonlinearResult<T> {
     let n = x0.len();
     let mut x = x0.to_vec();
-    let (mut fx, mut trial, mut ftrial, mut d) =
-        (vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n]);
+    let (mut fx, mut trial, mut ftrial, mut d) = (
+        vec![T::ZERO; n],
+        vec![T::ZERO; n],
+        vec![T::ZERO; n],
+        vec![T::ZERO; n],
+    );
     let f_cell = RefCell::new(&mut *f);
     let fevals_cell = RefCell::new(0usize);
-    let mut tr = Tracker::<T> { norms: Vec::new(), fevals: 0, _p: Default::default() };
+    let mut tr = Tracker::<T> {
+        norms: Vec::new(),
+        fevals: 0,
+        _p: Default::default(),
+    };
     (f_cell.borrow_mut())(&x, &mut fx);
     *fevals_cell.borrow_mut() += 1;
     let mut fnorm = norm2(&fx);
@@ -386,7 +434,12 @@ pub fn jfnk<T: Scalar>(
         let op = FnOperator::new(n, jv);
         let rhs: Vec<T> = fx.iter().map(|&v| -v).collect();
         let mut gm = Gmres::<T>::new(GmresOptions {
-            tol: Tolerances { rtol: eta, atol: 1e-50, max_it: opts.max_linear_it, ..Default::default() },
+            tol: Tolerances {
+                rtol: eta,
+                atol: 1e-50,
+                max_it: opts.max_linear_it,
+                ..Default::default()
+            },
             restart: opts.restart,
             // right preconditioning: the Krylov residual is the *true* linear residual, which is what the
             // forcing term `η` (inexact-Newton theory) refers to
@@ -396,8 +449,10 @@ pub fn jfnk<T: Scalar>(
         d.fill(T::ZERO);
         let info = gm.solve(&op, pcr, &rhs, &mut d);
         linear_its += info.iterations;
-        if matches!(info.reason, ConvergedReason::DivergedBreakdown | ConvergedReason::DivergedNanOrInf)
-            || d.iter().any(|v| !v.is_finite())
+        if matches!(
+            info.reason,
+            ConvergedReason::DivergedBreakdown | ConvergedReason::DivergedNanOrInf
+        ) || d.iter().any(|v| !v.is_finite())
         {
             reason = Some(Reason::DivergedLinearSolve);
             break;
@@ -405,7 +460,16 @@ pub fn jfnk<T: Scalar>(
         let mut fe = 0usize;
         let ls = {
             let mut fb = |a: &[T], b: &mut [T]| (f_cell.borrow_mut())(a, b);
-            backtrack(&mut fb, &x, &d, fnorm, opts.line_search, &mut trial, &mut ftrial, &mut fe)
+            backtrack(
+                &mut fb,
+                &x,
+                &d,
+                fnorm,
+                opts.line_search,
+                &mut trial,
+                &mut ftrial,
+                &mut fe,
+            )
         };
         *fevals_cell.borrow_mut() += fe;
         let Some((alpha, new_norm, bt)) = ls else {
@@ -458,13 +522,30 @@ pub struct FixedPointOptions {
 
 impl Default for FixedPointOptions {
     fn default() -> Self {
-        Self { rtol: 1e-8, atol: 1e-50, max_it: 500, beta: 1.0, depth: 0 }
+        Self {
+            rtol: 1e-8,
+            atol: 1e-50,
+            max_it: 500,
+            beta: 1.0,
+            depth: 0,
+        }
     }
 }
 
 /// Picard iteration `x ← x + β (G(x) − x)`.
-pub fn picard<T: Scalar>(g: &mut dyn FnMut(&[T], &mut [T]), x0: &[T], opts: &FixedPointOptions) -> NonlinearResult<T> {
-    anderson(g, x0, &FixedPointOptions { depth: 0, ..opts.clone() })
+pub fn picard<T: Scalar>(
+    g: &mut dyn FnMut(&[T], &mut [T]),
+    x0: &[T],
+    opts: &FixedPointOptions,
+) -> NonlinearResult<T> {
+    anderson(
+        g,
+        x0,
+        &FixedPointOptions {
+            depth: 0,
+            ..opts.clone()
+        },
+    )
 }
 
 /// Anderson acceleration of `x ← G(x)` (type II, depth `opts.depth`); depth 0 is Picard. The residual
@@ -540,7 +621,10 @@ pub fn anderson<T: Scalar>(
                     keep.push(j);
                 }
             }
-            let rhs: Vec<T> = q.iter().map(|qi| crate::linalg::vecops::dotc(qi, &fk)).collect();
+            let rhs: Vec<T> = q
+                .iter()
+                .map(|qi| crate::linalg::vecops::dotc(qi, &fk))
+                .collect();
             // back substitution on the kept columns
             let k = keep.len();
             let mut gamma = vec![T::ZERO; m];
@@ -652,10 +736,18 @@ fn cubic_backtrack<T: Scalar>(
         f(trial, ftrial);
         *fevals += 1;
         let nn = norm2(ftrial);
-        return if nn.is_finite() { Some((1.0, nn, 0)) } else { None };
+        return if nn.is_finite() {
+            Some((1.0, nn, 0))
+        } else {
+            None
+        };
     }
     let phi0 = 0.5 * fnorm * fnorm;
-    let dphi0 = if slope.is_finite() && slope < -1e-12 * phi0 { slope } else { -2.0 * phi0 };
+    let dphi0 = if slope.is_finite() && slope < -1e-12 * phi0 {
+        slope
+    } else {
+        -2.0 * phi0
+    };
     let mut alpha = 1.0_f64;
     let mut prev: Option<(f64, f64)> = None;
     let mut bt = 0usize;
@@ -664,7 +756,11 @@ fn cubic_backtrack<T: Scalar>(
         f(trial, ftrial);
         *fevals += 1;
         let nn = norm2(ftrial);
-        let phi_curr = if nn.is_finite() { 0.5 * nn * nn } else { f64::INFINITY };
+        let phi_curr = if nn.is_finite() {
+            0.5 * nn * nn
+        } else {
+            f64::INFINITY
+        };
         if nn.is_finite() && phi_curr <= phi0 + c * alpha * dphi0 {
             return Some((alpha, nn, bt));
         }
@@ -690,17 +786,29 @@ fn cubic_backtrack<T: Scalar>(
                     let a = (r_c - r_p) / da;
                     let b = (-alpha_prev * r_c + alpha * r_p) / da;
                     if a.abs() <= 1e-30 * (b.abs() + dphi0.abs()) {
-                        if b > 0.0 { -dphi0 / (2.0 * b) } else { 0.5 * alpha }
+                        if b > 0.0 {
+                            -dphi0 / (2.0 * b)
+                        } else {
+                            0.5 * alpha
+                        }
                     } else {
                         let disc = b * b - 3.0 * a * dphi0;
-                        if disc >= 0.0 { (-b + disc.sqrt()) / (3.0 * a) } else { 0.5 * alpha }
+                        if disc >= 0.0 {
+                            (-b + disc.sqrt()) / (3.0 * a)
+                        } else {
+                            0.5 * alpha
+                        }
                     }
                 } else {
                     0.5 * alpha
                 }
             }
         };
-        let clamped = if next.is_finite() { next.clamp(0.1 * alpha, 0.5 * alpha) } else { 0.5 * alpha };
+        let clamped = if next.is_finite() {
+            next.clamp(0.1 * alpha, 0.5 * alpha)
+        } else {
+            0.5 * alpha
+        };
         prev = Some((alpha, phi_curr));
         alpha = clamped.max(alpha_min * 0.5);
         bt += 1;
@@ -721,8 +829,13 @@ pub fn newton_krylov<T: Scalar>(
 ) -> NonlinearResult<T> {
     let n = x0.len();
     let mut x = x0.to_vec();
-    let (mut fx, mut trial, mut ftrial, mut d, mut jd) =
-        (vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n]);
+    let (mut fx, mut trial, mut ftrial, mut d, mut jd) = (
+        vec![T::ZERO; n],
+        vec![T::ZERO; n],
+        vec![T::ZERO; n],
+        vec![T::ZERO; n],
+        vec![T::ZERO; n],
+    );
     let f_cell = RefCell::new(&mut *f);
     let fevals_cell = RefCell::new(0usize);
     let mut norms = Vec::new();
@@ -743,7 +856,11 @@ pub fn newton_krylov<T: Scalar>(
     };
     let ident = Identity;
     let pcr: &dyn Preconditioner<T> = pc.unwrap_or(&ident);
-    let fd_eps = if opts.fd_eps > 0.0 && opts.fd_eps.is_finite() { opts.fd_eps } else { f64::EPSILON.sqrt() };
+    let fd_eps = if opts.fd_eps > 0.0 && opts.fd_eps.is_finite() {
+        opts.fd_eps
+    } else {
+        f64::EPSILON.sqrt()
+    };
 
     while reason.is_none() {
         if iterations >= opts.max_it {
@@ -781,7 +898,12 @@ pub fn newton_krylov<T: Scalar>(
             let op = FnOperator::new(n, &jv);
             let rhs: Vec<T> = fx.iter().map(|&v| -v).collect();
             let mut gm = Gmres::<T>::new(GmresOptions {
-                tol: Tolerances { rtol: eta, atol: 1e-50, max_it: opts.max_linear_it, ..Default::default() },
+                tol: Tolerances {
+                    rtol: eta,
+                    atol: 1e-50,
+                    max_it: opts.max_linear_it,
+                    ..Default::default()
+                },
                 restart: opts.restart.max(2),
                 side: PcSide::Right,
                 ..Default::default()
@@ -789,8 +911,10 @@ pub fn newton_krylov<T: Scalar>(
             d.fill(T::ZERO);
             let info = gm.solve(&op, pcr, &rhs, &mut d);
             linear_its += info.iterations;
-            let ok = !matches!(info.reason, ConvergedReason::DivergedBreakdown | ConvergedReason::DivergedNanOrInf)
-                && d.iter().all(|v| v.is_finite());
+            let ok = !matches!(
+                info.reason,
+                ConvergedReason::DivergedBreakdown | ConvergedReason::DivergedNanOrInf
+            ) && d.iter().all(|v| v.is_finite());
             let sl = if ok && opts.use_line_search {
                 jv(&d, &mut jd);
                 dotc(&fx, &jd).re()
@@ -840,8 +964,11 @@ pub fn newton_krylov<T: Scalar>(
         norms.push(fnorm);
         reason = converged(fnorm, f0, opts.rtol, opts.atol);
         if reason.is_none() && step <= opts.stol * norm2(&x).max(f64::MIN_POSITIVE) {
-            reason =
-                Some(if fnorm <= opts.rtol.sqrt() * f0 { Reason::ConvergedStep } else { Reason::DivergedStagnation });
+            reason = Some(if fnorm <= opts.rtol.sqrt() * f0 {
+                Reason::ConvergedStep
+            } else {
+                Reason::DivergedStagnation
+            });
         }
     }
 
@@ -922,11 +1049,18 @@ pub fn real_split_to_complex(u: &[f64], layout: RealSplitLayout, out: &mut [C64]
 ///
 /// where `A = df_dz` and `B = df_dzbar` (if `None`, `B = 0`, giving the standard Cauchy–Riemann
 /// real-equivalent block matrix for holomorphic `F`).
-pub fn wirtinger_real_matrix(df_dz: &Csr<C64>, df_dzbar: Option<&Csr<C64>>, layout: RealSplitLayout) -> Csr<f64> {
+pub fn wirtinger_real_matrix(
+    df_dz: &Csr<C64>,
+    df_dzbar: Option<&Csr<C64>>,
+    layout: RealSplitLayout,
+) -> Csr<f64> {
     let n = df_dz.nrows();
     assert_eq!(df_dz.ncols(), n, "df_dz must be square");
     if let Some(b) = df_dzbar {
-        assert!(b.nrows() == n && b.ncols() == n, "df_dzbar must match df_dz dimension");
+        assert!(
+            b.nrows() == n && b.ncols() == n,
+            "df_dzbar must match df_dz dimension"
+        );
     }
     let idx_re = |i: usize| match layout {
         RealSplitLayout::Blocked => i,
@@ -984,7 +1118,12 @@ pub struct WirtingerPreconditioner<P> {
 
 impl<P: Preconditioner<f64>> WirtingerPreconditioner<P> {
     pub fn new(n: usize, layout: RealSplitLayout, real_pc: P) -> Self {
-        Self { n, layout, real_pc, scratch: RefCell::new((vec![0.0; 2 * n], vec![0.0; 2 * n])) }
+        Self {
+            n,
+            layout,
+            real_pc,
+            scratch: RefCell::new((vec![0.0; 2 * n], vec![0.0; 2 * n])),
+        }
     }
 
     pub fn dim(&self) -> usize {
@@ -1024,9 +1163,18 @@ pub struct WirtingerOperatorPreconditioner<O> {
 impl<O: LinearOperator<f64>> WirtingerOperatorPreconditioner<O> {
     pub fn new(layout: RealSplitLayout, real_op: O) -> Self {
         let dim2 = real_op.dim();
-        assert_eq!(dim2 % 2, 0, "WirtingerOperatorPreconditioner requires an even 2n operator dimension");
+        assert_eq!(
+            dim2 % 2,
+            0,
+            "WirtingerOperatorPreconditioner requires an even 2n operator dimension"
+        );
         let n = dim2 / 2;
-        Self { n, layout, real_op, scratch: RefCell::new((vec![0.0; dim2], vec![0.0; dim2])) }
+        Self {
+            n,
+            layout,
+            real_op,
+            scratch: RefCell::new((vec![0.0; dim2], vec![0.0; dim2])),
+        }
     }
 
     pub fn dim(&self) -> usize {
@@ -1121,17 +1269,33 @@ mod tests {
             &mut f_atan,
             &x0_atan,
             None,
-            &NewtonKrylovOptions { rtol: 1e-11, max_it: 40, ..Default::default() },
+            &NewtonKrylovOptions {
+                rtol: 1e-11,
+                max_it: 40,
+                ..Default::default()
+            },
         );
-        assert!(res_atan.converged(), "atan newton_krylov failed: {:?}", res_atan.reason);
-        assert!(res_atan.backtracks > 0, "expected cubic backtracking to engage");
-        assert!(res_atan.x.iter().all(|v| v.abs() < 1e-9), "solution {:?}", res_atan.x);
+        assert!(
+            res_atan.converged(),
+            "atan newton_krylov failed: {:?}",
+            res_atan.reason
+        );
+        assert!(
+            res_atan.backtracks > 0,
+            "expected cubic backtracking to engage"
+        );
+        assert!(
+            res_atan.x.iter().all(|v| v.abs() < 1e-9),
+            "solution {:?}",
+            res_atan.x
+        );
 
         // 2) Nonlinear 1D cubic PDE L u + u^3 - g = 0: compare unpreconditioned vs LU-preconditioned.
         let m = 80;
         let lap = laplacian_1d(m);
-        let ustar: Vec<f64> =
-            (1..=m).map(|j| 2.0 * (std::f64::consts::PI * j as f64 / (m as f64 + 1.0)).sin()).collect();
+        let ustar: Vec<f64> = (1..=m)
+            .map(|j| 2.0 * (std::f64::consts::PI * j as f64 / (m as f64 + 1.0)).sin())
+            .collect();
         let mut g = vec![0.0; m];
         lap.spmv(&ustar, &mut g);
         for i in 0..m {
@@ -1144,10 +1308,23 @@ mod tests {
             }
         };
         let x0: Vec<f64> = ustar.iter().map(|&v| 0.5 * v).collect();
-        let opts = NewtonKrylovOptions { rtol: 1e-10, max_linear_it: 200, ..Default::default() };
+        let opts = NewtonKrylovOptions {
+            rtol: 1e-10,
+            max_linear_it: 200,
+            ..Default::default()
+        };
         let plain = newton_krylov(&mut f_cubic, &x0, None, &opts);
-        assert!(plain.converged(), "unpreconditioned newton_krylov failed: {:?}", plain.reason);
-        let err_plain = plain.x.iter().zip(&ustar).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(
+            plain.converged(),
+            "unpreconditioned newton_krylov failed: {:?}",
+            plain.reason
+        );
+        let err_plain = plain
+            .x
+            .iter()
+            .zip(&ustar)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
         assert!(err_plain < 1e-8, "err_plain = {err_plain:e}");
 
         // Approximate Jacobian at x0 as real LU preconditioner.
@@ -1156,8 +1333,17 @@ mod tests {
         let mut fac = ShiftedFactorization::new(&j0, None, Definiteness::General).unwrap();
         fac.set_shift(0.0).unwrap();
         let precond = newton_krylov(&mut f_cubic, &x0, Some(&LuPc(&fac)), &opts);
-        assert!(precond.converged(), "preconditioned newton_krylov failed: {:?}", precond.reason);
-        let err_pc = precond.x.iter().zip(&ustar).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(
+            precond.converged(),
+            "preconditioned newton_krylov failed: {:?}",
+            precond.reason
+        );
+        let err_pc = precond
+            .x
+            .iter()
+            .zip(&ustar)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
         assert!(err_pc < 1e-8, "err_pc = {err_pc:e}");
         assert!(
             precond.linear_iterations * 2 < plain.linear_iterations,
@@ -1171,10 +1357,15 @@ mod tests {
     fn wirtinger_real_split_preconditioner_and_non_holomorphic_kerr_solve() {
         let n = 24;
         // 1) Verify wirtinger_real_matrix reproduces A v + B conj(v) for both Blocked and Interleaved layouts.
-        let a_c: Csr<C64> =
-            Csr::axpby(C64::new(1.0, 0.2), &laplacian_1d(n).to_complex(), C64::new(0.5, -0.3), &Csr::identity(n));
-        let b_diag: Vec<(usize, usize, C64)> =
-            (0..n).map(|i| (i, i, C64::new(0.2 + 0.01 * i as f64, -0.15))).collect();
+        let a_c: Csr<C64> = Csr::axpby(
+            C64::new(1.0, 0.2),
+            &laplacian_1d(n).to_complex(),
+            C64::new(0.5, -0.3),
+            &Csr::identity(n),
+        );
+        let b_diag: Vec<(usize, usize, C64)> = (0..n)
+            .map(|i| (i, i, C64::new(0.2 + 0.01 * i as f64, -0.15)))
+            .collect();
         let b_c = Csr::from_triplets(n, n, &b_diag).unwrap();
         let v = random_vector::<C64>(n, 301);
         let v_conj: Vec<C64> = v.iter().map(|z| z.conj()).collect();
@@ -1191,15 +1382,28 @@ mod tests {
             complex_to_real_split(&v, layout, &mut vr);
             j_real.spmv(&vr, &mut yr);
             real_split_to_complex(&yr, layout, &mut yc);
-            let max_diff = yc.iter().zip(&expected).map(|(p, q)| (*p - *q).norm()).fold(0.0, f64::max);
-            assert!(max_diff < 1e-13, "layout {layout:?}: Wirtinger matrix mismatch {max_diff:e}");
+            let max_diff = yc
+                .iter()
+                .zip(&expected)
+                .map(|(p, q)| (*p - *q).norm())
+                .fold(0.0, f64::max);
+            assert!(
+                max_diff < 1e-13,
+                "layout {layout:?}: Wirtinger matrix mismatch {max_diff:e}"
+            );
         }
 
         // 2) Test WirtingerPreconditioner<P> and WirtingerOperatorPreconditioner<O> as Preconditioner<C64>
         //    driving newton_krylov::<C64> on a complex-analytic cubic system.
         let kappa = C64::new(0.8, 0.4);
-        let ustar: Vec<C64> =
-            (0..n).map(|i| C64::new(0.5 * ((i + 1) as f64 / n as f64).sin(), 0.25 * (i as f64 / n as f64))).collect();
+        let ustar: Vec<C64> = (0..n)
+            .map(|i| {
+                C64::new(
+                    0.5 * ((i + 1) as f64 / n as f64).sin(),
+                    0.25 * (i as f64 / n as f64),
+                )
+            })
+            .collect();
         let mut rhs = vec![C64::ZERO; n];
         a_c.spmv(&ustar, &mut rhs);
         for i in 0..n {
@@ -1211,15 +1415,32 @@ mod tests {
                 out[i] += kappa * u[i] * u[i] * u[i] - rhs[i];
             }
         };
-        let x0: Vec<C64> = ustar.iter().map(|&z| z.scale(0.5) + C64::new(0.05, -0.02)).collect();
+        let x0: Vec<C64> = ustar
+            .iter()
+            .map(|&z| z.scale(0.5) + C64::new(0.05, -0.02))
+            .collect();
         let j_real_holo = wirtinger_real_matrix(&a_c, None, RealSplitLayout::Interleaved);
-        let mut fac_holo = ShiftedFactorization::new(&j_real_holo, None, Definiteness::General).unwrap();
+        let mut fac_holo =
+            ShiftedFactorization::new(&j_real_holo, None, Definiteness::General).unwrap();
         fac_holo.set_shift(0.0).unwrap();
         let w_pc = WirtingerPreconditioner::new(n, RealSplitLayout::Interleaved, LuPc(&fac_holo));
-        let opts = NewtonKrylovOptions { rtol: 1e-10, max_linear_it: 200, ..Default::default() };
+        let opts = NewtonKrylovOptions {
+            rtol: 1e-10,
+            max_linear_it: 200,
+            ..Default::default()
+        };
         let res_holo = newton_krylov(&mut f_holo, &x0, Some(&w_pc), &opts);
-        assert!(res_holo.converged(), "WirtingerPreconditioner newton_krylov failed: {:?}", res_holo.reason);
-        let err_holo = res_holo.x.iter().zip(&ustar).map(|(p, q)| (*p - *q).norm()).fold(0.0, f64::max);
+        assert!(
+            res_holo.converged(),
+            "WirtingerPreconditioner newton_krylov failed: {:?}",
+            res_holo.reason
+        );
+        let err_holo = res_holo
+            .x
+            .iter()
+            .zip(&ustar)
+            .map(|(p, q)| (*p - *q).norm())
+            .fold(0.0, f64::max);
         assert!(err_holo < 1e-8, "err_holo = {err_holo:e}");
 
         // Also test WirtingerOperatorPreconditioner wrapping a LinearOperator<f64>.
@@ -1251,13 +1472,21 @@ mod tests {
         };
         // Wirtinger derivatives of gamma |z|^2 z = gamma z^2 conj(z) at x0:
         // dF/dz = A + 2 gamma |z|^2 I,  dF/dzbar = gamma z^2 I.
-        let d_dz: Vec<(usize, usize, C64)> =
-            (0..n).map(|i| (i, i, gamma * C64::new(2.0 * x0[i].norm_sqr(), 0.0))).collect();
-        let d_dzbar: Vec<(usize, usize, C64)> = (0..n).map(|i| (i, i, gamma * x0[i] * x0[i])).collect();
-        let df_dz = Csr::axpby(C64::ONE, &a_c, C64::ONE, &Csr::from_triplets(n, n, &d_dz).unwrap());
+        let d_dz: Vec<(usize, usize, C64)> = (0..n)
+            .map(|i| (i, i, gamma * C64::new(2.0 * x0[i].norm_sqr(), 0.0)))
+            .collect();
+        let d_dzbar: Vec<(usize, usize, C64)> =
+            (0..n).map(|i| (i, i, gamma * x0[i] * x0[i])).collect();
+        let df_dz = Csr::axpby(
+            C64::ONE,
+            &a_c,
+            C64::ONE,
+            &Csr::from_triplets(n, n, &d_dz).unwrap(),
+        );
         let df_dzbar = Csr::from_triplets(n, n, &d_dzbar).unwrap();
         let j_kerr_real = wirtinger_real_matrix(&df_dz, Some(&df_dzbar), RealSplitLayout::Blocked);
-        let mut fac_kerr = ShiftedFactorization::new(&j_kerr_real, None, Definiteness::General).unwrap();
+        let mut fac_kerr =
+            ShiftedFactorization::new(&j_kerr_real, None, Definiteness::General).unwrap();
         fac_kerr.set_shift(0.0).unwrap();
 
         let res_kerr = newton_krylov_wirtinger(
@@ -1265,10 +1494,23 @@ mod tests {
             &x0,
             RealSplitLayout::Blocked,
             Some(&LuPc(&fac_kerr)),
-            &NewtonKrylovOptions { rtol: 1e-11, max_linear_it: 150, ..Default::default() },
+            &NewtonKrylovOptions {
+                rtol: 1e-11,
+                max_linear_it: 150,
+                ..Default::default()
+            },
         );
-        assert!(res_kerr.converged(), "Kerr newton_krylov_wirtinger failed: {:?}", res_kerr.reason);
-        let err_kerr = res_kerr.x.iter().zip(&ustar).map(|(p, q)| (*p - *q).norm()).fold(0.0, f64::max);
+        assert!(
+            res_kerr.converged(),
+            "Kerr newton_krylov_wirtinger failed: {:?}",
+            res_kerr.reason
+        );
+        let err_kerr = res_kerr
+            .x
+            .iter()
+            .zip(&ustar)
+            .map(|(p, q)| (*p - *q).norm())
+            .fold(0.0, f64::max);
         assert!(err_kerr < 1e-9, "Kerr solution error = {err_kerr:e}");
     }
 }

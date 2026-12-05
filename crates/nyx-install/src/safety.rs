@@ -57,7 +57,10 @@ pub fn fill_csprng(buf: &mut [u8]) -> Result<()> {
             )
         };
         if status < 0 {
-            bail!("BCryptGenRandom failed with NTSTATUS 0x{:08X}", status as u32);
+            bail!(
+                "BCryptGenRandom failed with NTSTATUS 0x{:08X}",
+                status as u32
+            );
         }
         Ok(())
     }
@@ -97,8 +100,7 @@ pub fn fill_csprng(buf: &mut [u8]) -> Result<()> {
             }
         }
         use std::io::Read;
-        let mut f =
-            File::open("/dev/urandom").context("opening /dev/urandom for random bytes")?;
+        let mut f = File::open("/dev/urandom").context("opening /dev/urandom for random bytes")?;
         f.read_exact(buf)
             .context("reading random bytes from /dev/urandom")?;
         Ok(())
@@ -200,12 +202,14 @@ pub fn create_private_temp_file(
             Ok(file) => return Ok((file, TempFileGuard::new(path))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("creating temp file '{}'", path.display()));
+                return Err(e).with_context(|| format!("creating temp file '{}'", path.display()));
             }
         }
     }
-    bail!("exhausted attempts creating private temp file in '{}'", dir.display());
+    bail!(
+        "exhausted attempts creating private temp file in '{}'",
+        dir.display()
+    );
 }
 
 /// Writes `bytes` to a newly created private CSPRNG temp file in `dir` via its open handle.
@@ -298,7 +302,10 @@ pub fn verify_dir_no_symlinks_and_aligned(install_root: &Path, target_dir: &Path
     {
         use std::os::unix::fs::PermissionsExt;
         if (meta_root.permissions().mode() & 0o002) != 0 {
-            bail!("refusing world-writable install root '{}'", norm_root.display());
+            bail!(
+                "refusing world-writable install root '{}'",
+                norm_root.display()
+            );
         }
     }
     verify_canon_alignment(&norm_root, true)?;
@@ -326,7 +333,10 @@ pub fn verify_dir_no_symlinks_and_aligned(install_root: &Path, target_dir: &Path
             {
                 use std::os::unix::fs::PermissionsExt;
                 if (m.permissions().mode() & 0o002) != 0 {
-                    bail!("refusing world-writable target directory '{}'", cur.display());
+                    bail!(
+                        "refusing world-writable target directory '{}'",
+                        cur.display()
+                    );
                 }
             }
         }
@@ -599,7 +609,10 @@ fn walk_and_validate_ancestors(
                             }
                         }
                         let target_meta = std::fs::metadata(&cur).with_context(|| {
-                            format!("dangling or unreadable ancestor symlink '{}'", cur.display())
+                            format!(
+                                "dangling or unreadable ancestor symlink '{}'",
+                                cur.display()
+                            )
                         })?;
                         if !target_meta.is_dir() {
                             bail!("ancestor '{}' is not a directory", cur.display());
@@ -731,10 +744,16 @@ fn keys_overlap(ka: &str, kb: &str) -> bool {
     if ka == kb {
         return true;
     }
-    if ka.strip_prefix(kb).is_some_and(|rest| rest.starts_with('/') || kb.ends_with('/')) {
+    if ka
+        .strip_prefix(kb)
+        .is_some_and(|rest| rest.starts_with('/') || kb.ends_with('/'))
+    {
         return true;
     }
-    if kb.strip_prefix(ka).is_some_and(|rest| rest.starts_with('/') || ka.ends_with('/')) {
+    if kb
+        .strip_prefix(ka)
+        .is_some_and(|rest| rest.starts_with('/') || ka.ends_with('/'))
+    {
         return true;
     }
     false
@@ -829,8 +848,7 @@ pub fn validate_install_root_with_workspace(
     let forbidden = build_forbidden_roots(home, local_appdata, program_files);
     check_not_forbidden(&norm, os, &forbidden)?;
 
-    let (norm_exists, deepest_existing, uncreated_tail) =
-        walk_and_validate_ancestors(&norm, true)?;
+    let (norm_exists, deepest_existing, uncreated_tail) = walk_and_validate_ancestors(&norm, true)?;
 
     if !deepest_existing.as_os_str().is_empty() {
         let canon_deepest = verify_canon_alignment(&deepest_existing, norm_exists)?;
@@ -1067,10 +1085,7 @@ mod tests {
     }
 
     fn make_test_dir(tag: &str) -> CleanupDir {
-        let dir = std::env::temp_dir().join(format!(
-            "nyx-safety-{tag}-{}",
-            csprng_hex(8).unwrap()
-        ));
+        let dir = std::env::temp_dir().join(format!("nyx-safety-{tag}-{}", csprng_hex(8).unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         CleanupDir(dir)
     }
@@ -1282,7 +1297,10 @@ mod tests {
         }
 
         let summary = safe_remove_manifest_files(&manifest, false, false).unwrap();
-        assert!(!good_p.exists(), "unmodified manifest file should be removed");
+        assert!(
+            !good_p.exists(),
+            "unmodified manifest file should be removed"
+        );
         assert!(
             dir_instead.exists(),
             "non-regular/unhashable dir entry must be skipped when !force"
@@ -1306,8 +1324,7 @@ mod tests {
                 "unhashable 0o000 file must not be deleted when !force"
             );
             assert!(summary.skipped_modified.contains(&unhashable_p));
-            let _ =
-                std::fs::set_permissions(&unhashable_p, std::fs::Permissions::from_mode(0o644));
+            let _ = std::fs::set_permissions(&unhashable_p, std::fs::Permissions::from_mode(0o644));
         }
 
         if sym_created {

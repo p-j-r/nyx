@@ -76,7 +76,8 @@ pub fn discover_all_installations(
     let os = backend.os();
     let mut candidates: Vec<(InstallScope, PathBuf)> = Vec::new();
     if let Some(p) = prefix {
-        let root = if os == TargetOs::Macos && p.extension().and_then(|e| e.to_str()) != Some("app") {
+        let root = if os == TargetOs::Macos && p.extension().and_then(|e| e.to_str()) != Some("app")
+        {
             p.join("Nyx.app")
         } else {
             p.to_path_buf()
@@ -253,7 +254,13 @@ pub fn analyze_path_conflicts(
             None => {
                 // On Windows, if installing User and target will be appended to HKCU, any entry already in HKLM or HKCU precedes it.
                 // On Unix, ~/.local/bin is prepended to PATH, so only warn about entries already ahead or note cargo install.
-                os == TargetOs::Windows || matches!(bin.origin, BinaryOrigin::CargoInstall | BinaryOrigin::CargoBuildTree | BinaryOrigin::Installed { .. })
+                os == TargetOs::Windows
+                    || matches!(
+                        bin.origin,
+                        BinaryOrigin::CargoInstall
+                            | BinaryOrigin::CargoBuildTree
+                            | BinaryOrigin::Installed { .. }
+                    )
             }
         };
         if precedes_target {

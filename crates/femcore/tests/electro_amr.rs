@@ -5,32 +5,42 @@
 
 use femcore::adapt::electro::{
     combine_goal_oriented, electro_goal_indicators, electro_metrics_3d, electro_overlay_metrics_2d,
-    electro_term_indicators, project_indicators_to_overlay_2d, ElectroEstimatorOptions, ElectroMetric2dOptions,
-    ElectroMetric3dOptions, Permittivity, DEFAULT_EPS_FLOOR, EPS0,
+    electro_term_indicators, project_indicators_to_overlay_2d, ElectroEstimatorOptions,
+    ElectroMetric2dOptions, ElectroMetric3dOptions, Permittivity, DEFAULT_EPS_FLOOR, EPS0,
 };
 use femcore::adapt::metric::sizes;
 use femcore::fem::{
     assemble_boundary_mass, assemble_laplace, build_face_to_cell_3d, build_face_to_cells_3d,
     dirichlet_constraints, facet_measure, solve_spd, CurvedTet, TET_EDGES,
 };
-use femcore::props::LinearSolver;
 use femcore::material::M3;
 use femcore::mesh::SimplexMesh;
 use femcore::meshing::sheet3d_amr::{
-    adapt_overlay_2d, adapt_sheet_full_3d, build_overlay_mesh_2d, extract_overlay_sheet_features, extrude_overlay_2d,
-    sheet_rim_vertices_3d,
+    adapt_overlay_2d, adapt_sheet_full_3d, build_overlay_mesh_2d, extract_overlay_sheet_features,
+    extrude_overlay_2d, sheet_rim_vertices_3d,
 };
 use femcore::meshing::{mesh_model, Adaptive, MeshPlan};
+use femcore::props::LinearSolver;
 use geom::expr::Expr;
 use geom::model::Model;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 fn tri_area3(pts: &[f64], t: &[u32]) -> f64 {
-    let p = |v: u32| [pts[3 * v as usize], pts[3 * v as usize + 1], pts[3 * v as usize + 2]];
+    let p = |v: u32| {
+        [
+            pts[3 * v as usize],
+            pts[3 * v as usize + 1],
+            pts[3 * v as usize + 2],
+        ]
+    };
     let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
     let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    let cr = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let cr = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
     0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt()
 }
 
@@ -61,7 +71,17 @@ fn solve_terminals_capacitance(
             }
         }
         let (fixed, vals) = dirichlet_constraints(mesh, &volt, order);
-        let (u, _) = solve_spd(mesh, order, 1, LinearSolver::Auto, &k, &zero_rhs, &fixed, &vals).unwrap();
+        let (u, _) = solve_spd(
+            mesh,
+            order,
+            1,
+            LinearSolver::Auto,
+            &k,
+            &zero_rhs,
+            &fixed,
+            &vals,
+        )
+        .unwrap();
         sols.push(u);
     }
 
@@ -77,13 +97,18 @@ fn solve_terminals_capacitance(
 
 #[test]
 fn face_to_cell_3d_and_face_to_cells_3d_sorted_local_indices() {
-    let m = femcore::meshing::geomdrive::block(1.0, 2.0, 3.0, 0.45, 3).unwrap().mesh;
+    let m = femcore::meshing::geomdrive::block(1.0, 2.0, 3.0, 0.45, 3)
+        .unwrap()
+        .mesh;
     let one = build_face_to_cell_3d(&m);
     let all = build_face_to_cells_3d(&m);
     assert_eq!(one.len(), all.len());
 
     for (key, cs) in &all {
-        assert!(key[0] < key[1] && key[1] < key[2], "key not sorted: {key:?}");
+        assert!(
+            key[0] < key[1] && key[1] < key[2],
+            "key not sorted: {key:?}"
+        );
         assert!((1..=2).contains(&cs.len()));
         if cs.len() == 2 {
             assert!(cs[0].0 < cs[1].0, "cell indices must be ascending");
@@ -91,24 +116,42 @@ fn face_to_cell_3d_and_face_to_cells_3d_sorted_local_indices() {
         assert_eq!(one[key], cs[0]);
         for &(ci, lf) in cs {
             let v = m.cell(ci);
-            assert_eq!([v[lf[0]], v[lf[1]], v[lf[2]]], *key, "local indices must map to sorted key");
+            assert_eq!(
+                [v[lf[0]], v[lf[1]], v[lf[2]]],
+                *key,
+                "local indices must map to sorted key"
+            );
         }
     }
 }
 
 #[test]
 fn estimator_exact_linear_and_curved_isoparametric_zero_residual_and_tensor_identity() {
-    let mut m = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.4, 3).unwrap().mesh;
+    let mut m = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.4, 3)
+        .unwrap()
+        .mesh;
     // Curve interior edges smoothly while keeping all elements valid (`CurvedTet`)
     let mut edge_nodes = Vec::new();
     for &(a, b) in m.edges() {
         let pa = m.point(a as usize);
         let pb = m.point(b as usize);
-        let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
-        let len = ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2) + (pb[2] - pa[2]).powi(2)).sqrt();
+        let mid = [
+            0.5 * (pa[0] + pb[0]),
+            0.5 * (pa[1] + pb[1]),
+            0.5 * (pa[2] + pb[2]),
+        ];
+        let len =
+            ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2) + (pb[2] - pa[2]).powi(2)).sqrt();
         let interior = mid.iter().all(|&c| c > 0.15 && c < 0.85);
         if interior {
-            edge_nodes.push(([a, b], [mid[0] + 0.03 * len, mid[1] - 0.02 * len, mid[2] + 0.025 * len]));
+            edge_nodes.push((
+                [a, b],
+                [
+                    mid[0] + 0.03 * len,
+                    mid[1] - 0.02 * len,
+                    mid[2] + 0.025 * len,
+                ],
+            ));
         }
     }
     assert!(!edge_nodes.is_empty());
@@ -121,7 +164,9 @@ fn estimator_exact_linear_and_curved_isoparametric_zero_residual_and_tensor_iden
                 let p = m.point(cv[i] as usize);
                 [p[0], p[1], p[2]]
             });
-            let det0 = CurvedTet::straight(v4).jacobian(&[0.25, 0.25, 0.25, 0.25]).1;
+            let det0 = CurvedTet::straight(v4)
+                .jacobian(&[0.25, 0.25, 0.25, 0.25])
+                .1;
             let ct = CurvedTet::new(m.cell_geometry_nodes(c));
             for &(i, j) in TET_EDGES.iter() {
                 let mut lam = [0.0; 4];
@@ -143,7 +188,11 @@ fn estimator_exact_linear_and_curved_isoparametric_zero_residual_and_tensor_iden
     for (ei, &(a, b)) in m.edges().iter().enumerate() {
         let pos = m.edge_node(ei).unwrap_or_else(|| {
             let (pa, pb) = (m.point(a as usize), m.point(b as usize));
-            [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])]
+            [
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ]
         });
         u_p2.push(eval_lin(pos));
     }
@@ -152,8 +201,16 @@ fn estimator_exact_linear_and_curved_isoparametric_zero_residual_and_tensor_iden
     let all_dirichlet = vec![true; m.n_facets()];
     let opt_s = ElectroEstimatorOptions::new(2, Permittivity::Scalar(&eps_scalar), &all_dirichlet);
     let ind_s = electro_term_indicators(&m, std::slice::from_ref(&u_p2), &opt_s).unwrap();
-    assert!(ind_s.vol_part[0] < 1e-34, "curved isoparametric linear field must have zero div residual, got {:e}", ind_s.vol_part[0]);
-    assert!(ind_s.jump_part[0] < 1e-34, "curved isoparametric linear field must have zero jump residual, got {:e}", ind_s.jump_part[0]);
+    assert!(
+        ind_s.vol_part[0] < 1e-34,
+        "curved isoparametric linear field must have zero div residual, got {:e}",
+        ind_s.vol_part[0]
+    );
+    assert!(
+        ind_s.jump_part[0] < 1e-34,
+        "curved isoparametric linear field must have zero jump residual, got {:e}",
+        ind_s.jump_part[0]
+    );
     assert_eq!(ind_s.robin_part[0], 0.0);
 
     // Scalar vs isotropic Tensor bit-identity on a non-linear field `V = x^2 + 0.5 y^2 + z^3`
@@ -164,12 +221,15 @@ fn estimator_exact_linear_and_curved_isoparametric_zero_residual_and_tensor_iden
         .collect();
     let no_dirichlet = vec![false; m.n_facets()];
     let robin_w = vec![2.5 * EPS0; m.n_facets()];
-    let mut opt1 = ElectroEstimatorOptions::new(2, Permittivity::Scalar(&eps_scalar), &no_dirichlet);
+    let mut opt1 =
+        ElectroEstimatorOptions::new(2, Permittivity::Scalar(&eps_scalar), &no_dirichlet);
     opt1.robin_alpha = Some(&robin_w);
     let res1 = electro_term_indicators(&m, std::slice::from_ref(&u_nonlin), &opt1).unwrap();
 
-    let eps_tensor: Vec<M3> = vec![[[3.9, 0.0, 0.0], [0.0, 3.9, 0.0], [0.0, 0.0, 3.9]]; m.n_cells()];
-    let mut opt2 = ElectroEstimatorOptions::new(2, Permittivity::Tensor(&eps_tensor), &no_dirichlet);
+    let eps_tensor: Vec<M3> =
+        vec![[[3.9, 0.0, 0.0], [0.0, 3.9, 0.0], [0.0, 0.0, 3.9]]; m.n_cells()];
+    let mut opt2 =
+        ElectroEstimatorOptions::new(2, Permittivity::Tensor(&eps_tensor), &no_dirichlet);
     opt2.robin_alpha = Some(&robin_w);
     let res2 = electro_term_indicators(&m, std::slice::from_ref(&u_nonlin), &opt2).unwrap();
 
@@ -188,14 +248,23 @@ fn estimator_exact_linear_and_curved_isoparametric_zero_residual_and_tensor_iden
     // `n . (eps0 eps_r grad V) = +2 eps0`, while on bottom `z = 0` (`n = -z`), make `z = 0` and side walls Dirichlet,
     // and check Robin on `z = 1` (`V = 2.0`): `2 eps0 + alpha * 2 = 0` needs negative alpha, so test `V(z) = 2.0 - z`:
     // at `z = 1`, `V = 1.0`, `dV/dz = -1.0` => `n . D_grad = -2 eps0`, so `alpha = +2 eps0` cancels identically!
-    let m_flat = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.5, 3).unwrap().mesh;
-    let u_rob: Vec<f64> = m_flat.dof_coordinates(1).chunks(3).map(|p| 2.0 - p[2]).collect();
+    let m_flat = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.5, 3)
+        .unwrap()
+        .mesh;
+    let u_rob: Vec<f64> = m_flat
+        .dof_coordinates(1)
+        .chunks(3)
+        .map(|p| 2.0 - p[2])
+        .collect();
     let mut dir_mask = vec![true; m_flat.n_facets()];
     let mut rob_alpha = vec![0.0; m_flat.n_facets()];
     let mut n_top = 0usize;
     for f in 0..m_flat.n_facets() {
         let fv = m_flat.facet(f);
-        if fv.iter().all(|&vi| (m_flat.point(vi as usize)[2] - 1.0).abs() < 1e-12) {
+        if fv
+            .iter()
+            .all(|&vi| (m_flat.point(vi as usize)[2] - 1.0).abs() < 1e-12)
+        {
             dir_mask[f] = false;
             rob_alpha[f] = 2.0 * EPS0;
             n_top += 1;
@@ -206,7 +275,11 @@ fn estimator_exact_linear_and_curved_isoparametric_zero_residual_and_tensor_iden
     let mut opt_rob = ElectroEstimatorOptions::new(1, Permittivity::Scalar(&eps2), &dir_mask);
     opt_rob.robin_alpha = Some(&rob_alpha);
     let ind_rob = electro_term_indicators(&m_flat, std::slice::from_ref(&u_rob), &opt_rob).unwrap();
-    assert!(ind_rob.robin_part[0] < 1e-36, "matched Robin BC must give zero residual, got {:e}", ind_rob.robin_part[0]);
+    assert!(
+        ind_rob.robin_part[0] < 1e-36,
+        "matched Robin BC must give zero residual, got {:e}",
+        ind_rob.robin_part[0]
+    );
     let _ = (assemble_boundary_mass, facet_measure);
 }
 
@@ -232,11 +305,19 @@ fn estimator_dielectric_interface_jump_and_dirichlet_sheet_exclusion() {
     let g = mesh_model(&m.list, &MeshPlan::simple(0.35)).unwrap();
     let mesh = &g.mesh;
     let sub_dom = g.domain("sub").unwrap();
-    let eps_r: Vec<f64> = mesh.cell_labels.iter().map(|&d| if d == sub_dom { 11.7 } else { 1.0 }).collect();
+    let eps_r: Vec<f64> = mesh
+        .cell_labels
+        .iter()
+        .map(|&d| if d == sub_dom { 11.7 } else { 1.0 })
+        .collect();
 
     // Potential `V(z) = |z|` has `dV/dz = +1` above z=0 (`eps_r = 1`) and `dV/dz = -1` below z=0 (`eps_r = 11.7`),
     // so normal flux jump across z=0 is `|1 * (+1) - 11.7 * (-1)| = 12.7` everywhere at z = 0.
-    let u: Vec<f64> = mesh.dof_coordinates(1).chunks(3).map(|p| p[2].abs()).collect();
+    let u: Vec<f64> = mesh
+        .dof_coordinates(1)
+        .chunks(3)
+        .map(|p| p[2].abs())
+        .collect();
 
     let pad_labs: BTreeSet<i32> = g.boundary("pad").into_iter().collect();
     assert!(!pad_labs.is_empty());
@@ -289,15 +370,23 @@ fn goal_oriented_cauchy_schwarz_weights_and_eps_floor() {
 
 #[test]
 fn overlay_2d_metrics_corner_ball_prevents_anisotropic_collision_and_clamps_hmin() {
-    let m2 = femcore::meshing::geomdrive::plate(1.0, 1.0, 0.05).unwrap().mesh;
+    let m2 = femcore::meshing::geomdrive::plate(1.0, 1.0, 0.05)
+        .unwrap()
+        .mesh;
     // L-shaped 90-degree corner at (0.5, 0.5) formed by two orthogonal rim segments
     let rim_segs = [([0.5, 0.5], [0.9, 0.5]), ([0.5, 0.5], [0.5, 0.9])];
     let corners = [[0.5, 0.5]];
     let eta2_2d: Vec<f64> = (0..m2.n_cells())
         .map(|t| {
             let v = m2.cell(t);
-            let cx = (m2.point(v[0] as usize)[0] + m2.point(v[1] as usize)[0] + m2.point(v[2] as usize)[0]) / 3.0;
-            let cy = (m2.point(v[0] as usize)[1] + m2.point(v[1] as usize)[1] + m2.point(v[2] as usize)[1]) / 3.0;
+            let cx = (m2.point(v[0] as usize)[0]
+                + m2.point(v[1] as usize)[0]
+                + m2.point(v[2] as usize)[0])
+                / 3.0;
+            let cy = (m2.point(v[0] as usize)[1]
+                + m2.point(v[1] as usize)[1]
+                + m2.point(v[2] as usize)[1])
+                / 3.0;
             let d = (cx - 0.5).hypot(cy - 0.5);
             (-12.0 * d).exp()
         })
@@ -316,12 +405,18 @@ fn overlay_2d_metrics_corner_ball_prevents_anisotropic_collision_and_clamps_hmin
     for (vi, m_vi) in met.iter().enumerate().take(m2.n_points()) {
         let p = m2.point(vi);
         let (hs, _) = sizes(m_vi);
-        assert!(hs[0] >= h_min * (1.0 - 1e-9) && hs[1] <= 0.2 * (1.0 + 1e-9), "clamps violated: {hs:?}");
+        assert!(
+            hs[0] >= h_min * (1.0 - 1e-9) && hs[1] <= 0.2 * (1.0 + 1e-9),
+            "clamps violated: {hs:?}"
+        );
         assert!(hs[1] / hs[0] <= 20.0 * (1.0 + 1e-9));
         let d_corner = (p[0] - 0.5).hypot(p[1] - 0.5);
         if d_corner < 0.03 {
             // Inside the inner corner ball, metric must be strictly isotropic!
-            assert!((hs[1] / hs[0] - 1.0).abs() < 1e-6, "corner vertex {p:?} remained anisotropic: {hs:?}");
+            assert!(
+                (hs[1] / hs[0] - 1.0).abs() < 1e-6,
+                "corner vertex {p:?} remained anisotropic: {hs:?}"
+            );
             checked_corner = true;
         }
         if (p[0] - 0.8).abs() < 0.05 && (p[1] - 0.5).abs() < 0.03 && hs[1] / hs[0] > 1.5 {
@@ -329,7 +424,10 @@ fn overlay_2d_metrics_corner_ball_prevents_anisotropic_collision_and_clamps_hmin
         }
     }
     assert!(checked_corner, "expected vertices near (0.5, 0.5)");
-    assert!(saw_aniso_away, "expected anisotropic stretching along straight rim away from corner");
+    assert!(
+        saw_aniso_away,
+        "expected anisotropic stretching along straight rim away from corner"
+    );
 }
 
 #[test]
@@ -344,7 +442,12 @@ fn overlay_oracle_and_sheet_2d_z_multipass_amr_converges_and_preserves_circles()
         let disk = m.circle("disk_prim", (-55e-6, 0.0), 40e-6);
         let pad = m.polygons(
             "pad_prim",
-            vec![vec![pt(15e-6, -40e-6), pt(95e-6, -40e-6), pt(95e-6, 40e-6), pt(15e-6, 40e-6)]],
+            vec![vec![
+                pt(15e-6, -40e-6),
+                pt(95e-6, -40e-6),
+                pt(95e-6, 40e-6),
+                pt(15e-6, 40e-6),
+            ]],
             vec![],
         );
         m.sheet("disk", disk, 0.0);
@@ -379,7 +482,10 @@ fn overlay_oracle_and_sheet_2d_z_multipass_amr_converges_and_preserves_circles()
             if on_r {
                 let p = mesh.point(vi);
                 let r = (p[0] - (-55e-6)).hypot(p[1] - 0.0);
-                assert!((r - 40e-6).abs() < 1e-10, "pass {pass}: disk rim vertex {p:?} off R=40um (r={r:e})");
+                assert!(
+                    (r - 40e-6).abs() < 1e-10,
+                    "pass {pass}: disk rim vertex {p:?} off R=40um (r={r:e})"
+                );
                 assert!(p[2].abs() < 1e-12);
                 n_rim_disk += 1;
             }
@@ -387,7 +493,11 @@ fn overlay_oracle_and_sheet_2d_z_multipass_amr_converges_and_preserves_circles()
         assert!(n_rim_disk >= 6);
 
         let sub_dom = g.domain("substrate").unwrap();
-        let eps_r: Vec<f64> = mesh.cell_labels.iter().map(|&d| if d == sub_dom { 11.7 } else { 1.0 }).collect();
+        let eps_r: Vec<f64> = mesh
+            .cell_labels
+            .iter()
+            .map(|&d| if d == sub_dom { 11.7 } else { 1.0 })
+            .collect();
         let pad_labs = g.boundary("pad");
         let mut gnd_labs = g.boundary("sub.bottom");
         gnd_labs.extend(g.boundary("vac.top"));
@@ -397,23 +507,33 @@ fn overlay_oracle_and_sheet_2d_z_multipass_amr_converges_and_preserves_circles()
         let mut all_dir: BTreeSet<i32> = gnd_labs.iter().copied().collect();
         all_dir.extend(disk_labs.iter().copied());
         all_dir.extend(pad_labs.iter().copied());
-        let dir_mask: Vec<bool> = mesh.facet_labels.iter().map(|l| all_dir.contains(l)).collect();
+        let dir_mask: Vec<bool> = mesh
+            .facet_labels
+            .iter()
+            .map(|l| all_dir.contains(l))
+            .collect();
 
         let est_opt = ElectroEstimatorOptions::new(2, Permittivity::Scalar(&eps_r), &dir_mask);
-        let goal = electro_goal_indicators(mesh, &sols, &cmat, DEFAULT_EPS_FLOOR, &est_opt).unwrap();
+        let goal =
+            electro_goal_indicators(mesh, &sols, &cmat, DEFAULT_EPS_FLOOR, &est_opt).unwrap();
         totals.push(goal.total);
         c00_hist.push(cmat[0][0]);
         c01_hist.push(-cmat[0][1]);
 
         if pass < 3 {
-            let eta2_2d = project_indicators_to_overlay_2d(mesh, &m2, &goal.eta2, feats.plane_axes).unwrap();
+            let eta2_2d =
+                project_indicators_to_overlay_2d(mesh, &m2, &goal.eta2, feats.plane_axes).unwrap();
             let mut mopt = ElectroMetric2dOptions::new(2, h_init, 0.05, 1.5 * m2.n_cells() as f64);
             mopt.rim_segments = &feats.rim_segments;
             mopt.corners = &feats.corners;
             let met2 = electro_overlay_metrics_2d(&m2, &eta2_2d, &mopt, None).unwrap();
             let ev_ref = femcore::meshing::geomdrive::evaluate(&model.list).unwrap();
             let ov_ref = &ev_ref.complex().stack.as_ref().unwrap().overlay;
-            let a = Adaptive { scale: 1.0, grade: 0.35, max_cells: Some(50_000) };
+            let a = Adaptive {
+                scale: 1.0,
+                grade: 0.35,
+                max_cells: Some(50_000),
+            };
             let (m2_next, _) = adapt_overlay_2d(ov_ref, &m2, &met2, &a).unwrap();
             // Pinned overlay corners of `pad` must remain exact vertices of `m2_next`
             for &[cx, cy] in &[
@@ -425,7 +545,10 @@ fn overlay_oracle_and_sheet_2d_z_multipass_amr_converges_and_preserves_circles()
                 let min_d = (0..m2_next.n_points())
                     .map(|i| (m2_next.point(i)[0] - cx).hypot(m2_next.point(i)[1] - cy))
                     .fold(f64::INFINITY, f64::min);
-                assert!(min_d < 1e-12, "overlay corner ({cx:e}, {cy:e}) drifted by {min_d:e}");
+                assert!(
+                    min_d < 1e-12,
+                    "overlay corner ({cx:e}, {cy:e}) drifted by {min_d:e}"
+                );
             }
             m2 = m2_next;
         }
@@ -439,7 +562,10 @@ fn overlay_oracle_and_sheet_2d_z_multipass_amr_converges_and_preserves_circles()
     // Relative step on final pass is smaller than on first pass
     let d_first = (c00_hist[1] - c00_hist[0]).abs() / c00_hist[1];
     let d_last = (c00_hist[3] - c00_hist[2]).abs() / c00_hist[3];
-    assert!(d_last < d_first, "capacitance changes should contract: d_first={d_first:e}, d_last={d_last:e}");
+    assert!(
+        d_last < d_first,
+        "capacitance changes should contract: d_first={d_first:e}, d_last={d_last:e}"
+    );
 }
 
 #[test]
@@ -454,7 +580,12 @@ fn full_3d_interior_sheet_adapt3_preserves_l0_eq_l1_and_l0_ne_l1_sheets_and_crea
     let disk = m.circle("disk_prim", (-45e-6, 0.0), 35e-6);
     let pad = m.polygons(
         "pad_prim",
-        vec![vec![pt(10e-6, -30e-6), pt(70e-6, -30e-6), pt(70e-6, 30e-6), pt(10e-6, 30e-6)]],
+        vec![vec![
+            pt(10e-6, -30e-6),
+            pt(70e-6, -30e-6),
+            pt(70e-6, 30e-6),
+            pt(10e-6, 30e-6),
+        ]],
         vec![],
     );
     m.sheet("disk_iface", disk, 0.0);
@@ -498,7 +629,10 @@ fn full_3d_interior_sheet_adapt3_preserves_l0_eq_l1_and_l0_ne_l1_sheets_and_crea
             let fv = mesh.facet(f);
             let mut key = [fv[0], fv[1], fv[2]];
             key.sort_unstable();
-            assert!(seen_facets.insert(key), "pass {pass}: duplicate facet {key:?} in mesh.facets!");
+            assert!(
+                seen_facets.insert(key),
+                "pass {pass}: duplicate facet {key:?} in mesh.facets!"
+            );
         }
 
         // `pad_float` (`l0 == l1`): every facet shared by 2 `vac_dom` tets, exact area, exact z = 50 um
@@ -508,7 +642,11 @@ fn full_3d_interior_sheet_adapt3_preserves_l0_eq_l1_and_l0_ne_l1_sheets_and_crea
                 pad_area += tri_area3(&mesh.points, tri);
                 let mut key = [tri[0], tri[1], tri[2]];
                 key.sort_unstable();
-                assert_eq!(tet_faces[&key], vec![vac_dom, vac_dom], "pad_float must keep l0 == l1 == vac_dom");
+                assert_eq!(
+                    tet_faces[&key],
+                    vec![vac_dom, vac_dom],
+                    "pad_float must keep l0 == l1 == vac_dom"
+                );
                 for &vi in tri {
                     assert!((mesh.point(vi as usize)[2] - 50e-6).abs() < 1e-12);
                 }
@@ -554,13 +692,24 @@ fn full_3d_interior_sheet_adapt3_preserves_l0_eq_l1_and_l0_ne_l1_sheets_and_crea
             if is_r {
                 let p = mesh.point(vi);
                 let r = (p[0] - (-45e-6)).hypot(p[1]);
-                assert!((r - 35e-6).abs() < 1e-10, "pass {pass}: disk_iface rim vertex {p:?} off circle (r={r:e})");
-                assert!(p[2].abs() < 1e-11, "pass {pass}: disk_iface rim z drifted: {:e}", p[2]);
+                assert!(
+                    (r - 35e-6).abs() < 1e-10,
+                    "pass {pass}: disk_iface rim vertex {p:?} off circle (r={r:e})"
+                );
+                assert!(
+                    p[2].abs() < 1e-11,
+                    "pass {pass}: disk_iface rim z drifted: {:e}",
+                    p[2]
+                );
             }
         }
 
         // Solve P1 electrostatics and adapt in full 3D
-        let eps_r: Vec<f64> = mesh.cell_labels.iter().map(|&d| if d == sub_dom { 11.7 } else { 1.0 }).collect();
+        let eps_r: Vec<f64> = mesh
+            .cell_labels
+            .iter()
+            .map(|&d| if d == sub_dom { 11.7 } else { 1.0 })
+            .collect();
         let mut gnd_labs = g.boundary("sub.bottom");
         gnd_labs.extend(g.boundary("vac.top"));
         let term_labs = vec![disk_labs.clone(), pad_labs.clone()];
@@ -569,9 +718,14 @@ fn full_3d_interior_sheet_adapt3_preserves_l0_eq_l1_and_l0_ne_l1_sheets_and_crea
         let mut all_dir: BTreeSet<i32> = gnd_labs.iter().copied().collect();
         all_dir.extend(disk_labs.iter().copied());
         all_dir.extend(pad_labs.iter().copied());
-        let dir_mask: Vec<bool> = mesh.facet_labels.iter().map(|l| all_dir.contains(l)).collect();
+        let dir_mask: Vec<bool> = mesh
+            .facet_labels
+            .iter()
+            .map(|l| all_dir.contains(l))
+            .collect();
         let est_opt = ElectroEstimatorOptions::new(1, Permittivity::Scalar(&eps_r), &dir_mask);
-        let goal = electro_goal_indicators(mesh, &sols, &cmat, DEFAULT_EPS_FLOOR, &est_opt).unwrap();
+        let goal =
+            electro_goal_indicators(mesh, &sols, &cmat, DEFAULT_EPS_FLOOR, &est_opt).unwrap();
         totals.push(goal.total);
 
         if pass < 2 {
@@ -581,13 +735,20 @@ fn full_3d_interior_sheet_adapt3_preserves_l0_eq_l1_and_l0_ne_l1_sheets_and_crea
             let mut opt3 = ElectroMetric3dOptions::new(1, 45e-6, 0.08, 1.8 * mesh.n_cells() as f64);
             opt3.rim_vertices = Some(&rim_all);
             let met3 = electro_metrics_3d(mesh, &goal.eta2, &opt3, None).unwrap();
-            let a = Adaptive { scale: 1.0, grade: 0.4, max_cells: Some(80_000) };
+            let a = Adaptive {
+                scale: 1.0,
+                grade: 0.4,
+                max_cells: Some(80_000),
+            };
             let (g_next, _) = adapt_sheet_full_3d(g, &met3, &a).unwrap();
             g = g_next;
         }
     }
 
-    assert!(totals[2] < totals[0], "full_3d AMR indicator must decrease across passes: {totals:?}");
+    assert!(
+        totals[2] < totals[0],
+        "full_3d AMR indicator must decrease across passes: {totals:?}"
+    );
 }
 
 fn compute_thread_determinism_digest() -> String {
@@ -597,12 +758,22 @@ fn compute_thread_determinism_digest() -> String {
     let vac = m.box_("vac", (-100e-6, -100e-6, 0.0), (100e-6, 100e-6, 60e-6));
     let p1 = m.polygons(
         "p1",
-        vec![vec![pt(-60e-6, -30e-6), pt(-10e-6, -30e-6), pt(-10e-6, 30e-6), pt(-60e-6, 30e-6)]],
+        vec![vec![
+            pt(-60e-6, -30e-6),
+            pt(-10e-6, -30e-6),
+            pt(-10e-6, 30e-6),
+            pt(-60e-6, 30e-6),
+        ]],
         vec![],
     );
     let p2 = m.polygons(
         "p2",
-        vec![vec![pt(10e-6, -30e-6), pt(60e-6, -30e-6), pt(60e-6, 30e-6), pt(10e-6, 30e-6)]],
+        vec![vec![
+            pt(10e-6, -30e-6),
+            pt(60e-6, -30e-6),
+            pt(60e-6, 30e-6),
+            pt(10e-6, 30e-6),
+        ]],
         vec![],
     );
     m.sheet("c0", p1, 0.0);
@@ -617,21 +788,36 @@ fn compute_thread_determinism_digest() -> String {
     let mesh = &g.mesh;
 
     let sub_dom = g.domain("substrate").unwrap();
-    let eps_r: Vec<f64> = mesh.cell_labels.iter().map(|&d| if d == sub_dom { 11.7 } else { 1.0 }).collect();
+    let eps_r: Vec<f64> = mesh
+        .cell_labels
+        .iter()
+        .map(|&d| if d == sub_dom { 11.7 } else { 1.0 })
+        .collect();
     let c0_labs = g.boundary("c0");
     let c1_labs = g.boundary("c1");
     let mut gnd_labs = g.boundary("sub.bottom");
     gnd_labs.extend(g.boundary("vac.top"));
-    let (sols, cmat) = solve_terminals_capacitance(mesh, 2, &eps_r, &[c0_labs.clone(), c1_labs.clone()], &gnd_labs);
+    let (sols, cmat) = solve_terminals_capacitance(
+        mesh,
+        2,
+        &eps_r,
+        &[c0_labs.clone(), c1_labs.clone()],
+        &gnd_labs,
+    );
 
     let mut all_dir: BTreeSet<i32> = gnd_labs.into_iter().collect();
     all_dir.extend(c0_labs);
     all_dir.extend(c1_labs);
-    let dir_mask: Vec<bool> = mesh.facet_labels.iter().map(|l| all_dir.contains(l)).collect();
+    let dir_mask: Vec<bool> = mesh
+        .facet_labels
+        .iter()
+        .map(|l| all_dir.contains(l))
+        .collect();
     let est_opt = ElectroEstimatorOptions::new(2, Permittivity::Scalar(&eps_r), &dir_mask);
     let goal = electro_goal_indicators(mesh, &sols, &cmat, DEFAULT_EPS_FLOOR, &est_opt).unwrap();
 
-    let eta2_2d = project_indicators_to_overlay_2d(mesh, &m2, &goal.eta2, feats.plane_axes).unwrap();
+    let eta2_2d =
+        project_indicators_to_overlay_2d(mesh, &m2, &goal.eta2, feats.plane_axes).unwrap();
     let mut mopt = ElectroMetric2dOptions::new(2, 18e-6, 0.05, 1.5 * m2.n_cells() as f64);
     mopt.rim_segments = &feats.rim_segments;
     mopt.corners = &feats.corners;
@@ -679,7 +865,11 @@ fn thread_determinism_nyx_threads_1_vs_4_bit_identical() {
             .args(["--exact", "thread_determinism_worker_entry", "--nocapture"])
             .output()
             .expect("failed to spawn worker test process");
-        assert!(out.status.success(), "worker failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "worker failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stdout = String::from_utf8(out.stdout).unwrap();
         stdout
             .lines()
@@ -690,5 +880,8 @@ fn thread_determinism_nyx_threads_1_vs_4_bit_identical() {
 
     let d1 = run_with_threads(1);
     let d4 = run_with_threads(4);
-    assert_eq!(d1, d4, "NYX_THREADS=1 and NYX_THREADS=4 estimator/metric outputs must be bit-identical!");
+    assert_eq!(
+        d1, d4,
+        "NYX_THREADS=1 and NYX_THREADS=4 estimator/metric outputs must be bit-identical!"
+    );
 }

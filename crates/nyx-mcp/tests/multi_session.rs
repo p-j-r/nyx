@@ -45,7 +45,13 @@ impl Host {
             .expect("spawn nyx-mcp");
         let tx = child.stdin.take().unwrap();
         let rx = BufReader::new(child.stdout.take().unwrap());
-        let mut h = Host { child, tx, rx, next: 1, dir };
+        let mut h = Host {
+            child,
+            tx,
+            rx,
+            next: 1,
+            dir,
+        };
         let _ = h.request(
             "initialize",
             json!({
@@ -54,7 +60,12 @@ impl Host {
                 "clientInfo": { "name": "test", "version": "0" }
             }),
         );
-        writeln!(h.tx, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).unwrap();
+        writeln!(
+            h.tx,
+            "{}",
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+        )
+        .unwrap();
         h.tx.flush().unwrap();
         h
     }
@@ -62,7 +73,12 @@ impl Host {
     fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next;
         self.next += 1;
-        writeln!(self.tx, "{}", json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).unwrap();
+        writeln!(
+            self.tx,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+        )
+        .unwrap();
         self.tx.flush().unwrap();
         let mut line = String::new();
         self.rx.read_line(&mut line).unwrap();
@@ -101,11 +117,20 @@ fn failure(r: &Value) -> String {
 #[test]
 fn tools_schema_exposes_session_and_cqed_topic() {
     let mut h = Host::start();
-    let tools = h.request("tools/list", json!({}))["result"]["tools"].as_array().unwrap().clone();
+    let tools = h.request("tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
     for tool_name in ["script_run", "script_wait", "script_check"] {
         let t = tools.iter().find(|t| t["name"] == tool_name).unwrap();
-        assert_eq!(t["inputSchema"]["properties"]["session"]["type"], "string", "{tool_name}");
-        assert_eq!(t["inputSchema"]["properties"]["session"]["default"], "default", "{tool_name}");
+        assert_eq!(
+            t["inputSchema"]["properties"]["session"]["type"], "string",
+            "{tool_name}"
+        );
+        assert_eq!(
+            t["inputSchema"]["properties"]["session"]["default"], "default",
+            "{tool_name}"
+        );
     }
     let api_tool = tools.iter().find(|t| t["name"] == "api").unwrap();
     let topics: Vec<&str> = api_tool["inputSchema"]["properties"]["topic"]["enum"]
@@ -114,7 +139,10 @@ fn tools_schema_exposes_session_and_cqed_topic() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(topics.contains(&"cqed"), "api topic enum should include cqed: {topics:?}");
+    assert!(
+        topics.contains(&"cqed"),
+        "api topic enum should include cqed: {topics:?}"
+    );
 }
 
 #[test]
@@ -174,18 +202,30 @@ fn interleaved_sessions_maintain_independent_engines_repl_globals_and_scoped_res
     );
 
     // reset_session on s1 clears s1's REPL globals while preserving s1's engine project AND leaving s2 untouched
-    let rst1 = ok(&h.tool("script_run", json!({ "session": "s1", "reset_session": true })));
+    let rst1 = ok(&h.tool(
+        "script_run",
+        json!({ "session": "s1", "reset_session": true }),
+    ));
     assert_eq!(rst1["ok"], json!(true));
     assert_eq!(rst1["reset_session"], json!(true));
 
     // In s1, x is now undefined, but proj_s1 is still in s1's engine
-    let err_s1 = failure(&h.tool("script_check", json!({ "session": "s1", "source": "x + 1" })));
+    let err_s1 = failure(&h.tool(
+        "script_check",
+        json!({ "session": "s1", "source": "x + 1" }),
+    ));
     assert!(err_s1.contains("x"), "{err_s1}");
-    let s1_proj = ok(&h.tool("script_run", json!({ "session": "s1", "source": "nyx.project_info()['title']" })));
+    let s1_proj = ok(&h.tool(
+        "script_run",
+        json!({ "session": "s1", "source": "nyx.project_info()['title']" }),
+    ));
     assert_eq!(s1_proj["value"], json!("proj_s1"));
 
     // In s2, x and f(v) and proj_s2 are all still intact!
-    assert_eq!(ok(&h.tool("script_check", json!({ "session": "s2", "source": "f(x)" })))["status"], json!("ok"));
+    assert_eq!(
+        ok(&h.tool("script_check", json!({ "session": "s2", "source": "f(x)" })))["status"],
+        json!("ok")
+    );
     let s2_still = ok(&h.tool(
         "script_run",
         json!({
@@ -202,7 +242,10 @@ fn invalid_session_names_are_rejected() {
     for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "bad space"] {
         for tool in ["script_run", "script_wait", "script_check"] {
             let err = failure(&h.tool(tool, json!({ "session": bad, "source": "1" })));
-            assert!(err.contains("invalid session name"), "{tool} with {bad:?}: {err}");
+            assert!(
+                err.contains("invalid session name"),
+                "{tool} with {bad:?}: {err}"
+            );
         }
     }
 }
@@ -213,21 +256,39 @@ fn session_limit_returns_jsonrpc_32002_when_exceeded() {
     let mut h = Host::start();
 
     // "default" already counts as session #1; fill up to MAX_SESSIONS (= 32).
-    assert_eq!(ok(&h.tool("script_check", json!({ "session": "s1", "source": "1 + 1" })))["status"], json!("ok"));
+    assert_eq!(
+        ok(&h.tool(
+            "script_check",
+            json!({ "session": "s1", "source": "1 + 1" })
+        ))["status"],
+        json!("ok")
+    );
     for i in 2..32 {
-        let r = ok(&h.tool("script_run", json!({ "session": format!("s{i}"), "reset_session": true })));
+        let r = ok(&h.tool(
+            "script_run",
+            json!({ "session": format!("s{i}"), "reset_session": true }),
+        ));
         assert_eq!(r["ok"], json!(true));
     }
 
     for tool in ["script_check", "script_run"] {
-        let resp = h.request("tools/call", json!({ "name": tool, "arguments": { "session": "s32", "source": "1 + 1" } }));
+        let resp = h.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": { "session": "s32", "source": "1 + 1" } }),
+        );
         assert_eq!(resp["error"]["code"], json!(-32002), "{resp}");
         let msg = resp["error"]["message"].as_str().unwrap_or("");
         assert!(msg.contains("SESSION_LIMIT_EXCEEDED"), "{resp}");
     }
 
     // Existing session remains usable.
-    assert_eq!(ok(&h.tool("script_check", json!({ "session": "s1", "source": "2 + 2" })))["status"], json!("ok"));
+    assert_eq!(
+        ok(&h.tool(
+            "script_check",
+            json!({ "session": "s1", "source": "2 + 2" })
+        ))["status"],
+        json!("ok")
+    );
 }
 
 #[test]
@@ -259,12 +320,26 @@ fn sessions_confine_paths_default_and_named_and_refuse_unisolated_solve() {
     // Create valid project JSON files in ~/Documents (forbidden), ~/Documents/nyx (default allowed),
     // and ~/Documents/nyx_runs/mcp (default allowed).
     let mut tmp_eng = nyx_engine::Engine::new();
-    tmp_eng.call("project_new", &json!({ "dim": 2, "title": "secret_docs" })).unwrap();
+    tmp_eng
+        .call("project_new", &json!({ "dim": 2, "title": "secret_docs" }))
+        .unwrap();
     std::fs::write(docs.join("secret.nyx.json"), tmp_eng.project().to_json()).unwrap();
-    tmp_eng.call("project_new", &json!({ "dim": 2, "title": "allowed_ws" })).unwrap();
-    std::fs::write(docs_nyx.join("allowed_ws.nyx.json"), tmp_eng.project().to_json()).unwrap();
-    tmp_eng.call("project_new", &json!({ "dim": 2, "title": "allowed_mcp" })).unwrap();
-    std::fs::write(docs_mcp.join("allowed_mcp.nyx.json"), tmp_eng.project().to_json()).unwrap();
+    tmp_eng
+        .call("project_new", &json!({ "dim": 2, "title": "allowed_ws" }))
+        .unwrap();
+    std::fs::write(
+        docs_nyx.join("allowed_ws.nyx.json"),
+        tmp_eng.project().to_json(),
+    )
+    .unwrap();
+    tmp_eng
+        .call("project_new", &json!({ "dim": 2, "title": "allowed_mcp" }))
+        .unwrap();
+    std::fs::write(
+        docs_mcp.join("allowed_mcp.nyx.json"),
+        tmp_eng.project().to_json(),
+    )
+    .unwrap();
 
     // 1. Default invocation (no --dir, no --root) with isolated HOME/USERPROFILE:
     let mut child = Command::new(env!("CARGO_BIN_EXE_nyx-mcp"))
@@ -293,12 +368,26 @@ fn sessions_confine_paths_default_and_named_and_refuse_unisolated_solve() {
             "clientInfo": { "name": "test", "version": "0" }
         }),
     );
-    writeln!(h_default.tx, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).unwrap();
+    writeln!(
+        h_default.tx,
+        "{}",
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .unwrap();
     h_default.tx.flush().unwrap();
 
-    let secret_path = docs.join("secret.nyx.json").to_string_lossy().replace('\\', "/");
-    let allowed_ws_path = docs_nyx.join("allowed_ws.nyx.json").to_string_lossy().replace('\\', "/");
-    let allowed_mcp_path = docs_mcp.join("allowed_mcp.nyx.json").to_string_lossy().replace('\\', "/");
+    let secret_path = docs
+        .join("secret.nyx.json")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let allowed_ws_path = docs_nyx
+        .join("allowed_ws.nyx.json")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let allowed_mcp_path = docs_mcp
+        .join("allowed_mcp.nyx.json")
+        .to_string_lossy()
+        .replace('\\', "/");
 
     // "default" without --root CANNOT read ~/Documents/secret.nyx.json
     let err = failure(&h_default.tool(
@@ -309,7 +398,9 @@ fn sessions_confine_paths_default_and_named_and_refuse_unisolated_solve() {
         }),
     ));
     assert!(
-        err.to_lowercase().contains("outside") || err.to_lowercase().contains("folder") || err.to_lowercase().contains("not allowed"),
+        err.to_lowercase().contains("outside")
+            || err.to_lowercase().contains("folder")
+            || err.to_lowercase().contains("not allowed"),
         "default must refuse ~/Documents/secret.nyx.json: {err}"
     );
 
@@ -361,7 +452,9 @@ fn sessions_confine_paths_default_and_named_and_refuse_unisolated_solve() {
             }),
         ));
         assert!(
-            err.to_lowercase().contains("outside") || err.to_lowercase().contains("folder") || err.to_lowercase().contains("not allowed"),
+            err.to_lowercase().contains("outside")
+                || err.to_lowercase().contains("folder")
+                || err.to_lowercase().contains("not allowed"),
             "named session s1 must refuse {label}: {err}"
         );
     }
@@ -385,7 +478,11 @@ fn sessions_confine_paths_default_and_named_and_refuse_unisolated_solve() {
     let explicit_home = base.join("explicit_home");
     std::fs::create_dir_all(&explicit_root).unwrap();
     std::fs::create_dir_all(&explicit_home).unwrap();
-    std::fs::write(explicit_root.join("shared.nyx.json"), tmp_eng.project().to_json()).unwrap();
+    std::fs::write(
+        explicit_root.join("shared.nyx.json"),
+        tmp_eng.project().to_json(),
+    )
+    .unwrap();
 
     let mut child2 = Command::new(env!("CARGO_BIN_EXE_nyx-mcp"))
         .arg("--root")
@@ -415,7 +512,12 @@ fn sessions_confine_paths_default_and_named_and_refuse_unisolated_solve() {
             "clientInfo": { "name": "test", "version": "0" }
         }),
     );
-    writeln!(h_root.tx, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).unwrap();
+    writeln!(
+        h_root.tx,
+        "{}",
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .unwrap();
     h_root.tx.flush().unwrap();
 
     let r_shared = ok(&h_root.tool(
@@ -427,8 +529,14 @@ fn sessions_confine_paths_default_and_named_and_refuse_unisolated_solve() {
         }),
     ));
     assert_eq!(r_shared["value"], json!("allowed_mcp"));
-    assert!(explicit_root.join(".nyx_mcp").is_dir(), "--root without --dir must store MCP dir at <root>/.nyx_mcp");
-    assert!(!explicit_home.join("Documents").exists(), "--root without --dir must never touch ~/Documents");
+    assert!(
+        explicit_root.join(".nyx_mcp").is_dir(),
+        "--root without --dir must store MCP dir at <root>/.nyx_mcp"
+    );
+    assert!(
+        !explicit_home.join("Documents").exists(),
+        "--root without --dir must never touch ~/Documents"
+    );
     // Out-of-root error sanitization must not leak the host home directory path.
     let err_no_leak = failure(&h_root.tool(
         "script_run",
@@ -439,8 +547,14 @@ fn sessions_confine_paths_default_and_named_and_refuse_unisolated_solve() {
         }),
     ));
     let home_str = explicit_home.to_string_lossy();
-    assert!(!err_no_leak.contains(home_str.as_ref()), "host home leaked in error: {err_no_leak}");
-    assert!(err_no_leak.contains("<restricted>"), "expected <restricted> in sanitized error: {err_no_leak}");
+    assert!(
+        !err_no_leak.contains(home_str.as_ref()),
+        "host home leaked in error: {err_no_leak}"
+    );
+    assert!(
+        err_no_leak.contains("<restricted>"),
+        "expected <restricted> in sanitized error: {err_no_leak}"
+    );
 }
 
 #[test]
@@ -451,11 +565,20 @@ fn reserved_con_batch_cap_read_only_and_multi_slice_print_truncation() {
     // 1. Windows reserved stem "con" (and case/extension variants) rejected for scripts & sessions.
     for bad in ["con", "CON", "con.nys", ".dot"] {
         let err_path = failure(&h.tool("script_run", json!({ "path": bad })));
-        assert!(err_path.contains("script name") || err_path.contains("reserved"), "{bad}: {err_path}");
+        assert!(
+            err_path.contains("script name") || err_path.contains("reserved"),
+            "{bad}: {err_path}"
+        );
         let err_save = failure(&h.tool("script_run", json!({ "source": "1", "save_as": bad })));
-        assert!(err_save.contains("script name") || err_save.contains("reserved"), "{bad}: {err_save}");
+        assert!(
+            err_save.contains("script name") || err_save.contains("reserved"),
+            "{bad}: {err_save}"
+        );
         let err_sess = failure(&h.tool("script_run", json!({ "session": bad, "source": "1" })));
-        assert!(err_sess.contains("invalid session name"), "{bad}: {err_sess}");
+        assert!(
+            err_sess.contains("invalid session name"),
+            "{bad}: {err_sess}"
+        );
     }
 
     // 2. JSON-RPC batch > 32 and empty batch rejected with -32600.
@@ -495,25 +618,72 @@ for _ in range(40):
     print('B' * 1000)
 'done'
 ";
-    let res = ok(&h.tool("script_run", json!({ "source": src, "allow_destructive": true, "wait_s": 60 })));
+    let res = ok(&h.tool(
+        "script_run",
+        json!({ "source": src, "allow_destructive": true, "wait_s": 60 }),
+    ));
     assert_eq!(res["status"], json!("done"), "{res}");
-    let printed: Vec<&str> = res["printed"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let printed: Vec<&str> = res["printed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
     let trunc_notes: Vec<&&str> = printed.iter().filter(|l| l.contains("truncated")).collect();
-    assert_eq!(trunc_notes.len(), 1, "expected a single truncation note across slices: {printed:?}");
-    let content_bytes: usize = printed.iter().filter(|l| !l.contains("truncated")).map(|l| l.len()).sum();
-    assert!(content_bytes <= nyx_mcp::MCP_OUTPUT_BYTES, "content_bytes {content_bytes} exceeded limit");
+    assert_eq!(
+        trunc_notes.len(),
+        1,
+        "expected a single truncation note across slices: {printed:?}"
+    );
+    let content_bytes: usize = printed
+        .iter()
+        .filter(|l| !l.contains("truncated"))
+        .map(|l| l.len())
+        .sum();
+    assert!(
+        content_bytes <= nyx_mcp::MCP_OUTPUT_BYTES,
+        "content_bytes {content_bytes} exceeded limit"
+    );
 
     // Also verify cumulative print limit holds across script_run (wait_s=0) + script_wait slices.
-    let res_pause = ok(&h.tool("script_run", json!({ "source": src, "allow_destructive": true, "wait_s": 0 })));
+    let res_pause = ok(&h.tool(
+        "script_run",
+        json!({ "source": src, "allow_destructive": true, "wait_s": 0 }),
+    ));
     assert_eq!(res_pause["status"], json!("running"), "{res_pause}");
     let res_cont = ok(&h.tool("script_wait", json!({ "wait_s": 60 })));
     assert_eq!(res_cont["status"], json!("done"), "{res_cont}");
-    let p1: Vec<&str> = res_pause["printed"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-    let p2: Vec<&str> = res_cont["printed"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-    let notes_total = p1.iter().chain(p2.iter()).filter(|l| l.contains("truncated")).count();
-    assert_eq!(notes_total, 1, "expected one truncation note across script_run + script_wait");
-    let bytes_total: usize = p1.iter().chain(p2.iter()).filter(|l| !l.contains("truncated")).map(|l| l.len()).sum();
-    assert!(bytes_total <= nyx_mcp::MCP_OUTPUT_BYTES, "bytes_total {bytes_total} exceeded limit");
+    let p1: Vec<&str> = res_pause["printed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let p2: Vec<&str> = res_cont["printed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let notes_total = p1
+        .iter()
+        .chain(p2.iter())
+        .filter(|l| l.contains("truncated"))
+        .count();
+    assert_eq!(
+        notes_total, 1,
+        "expected one truncation note across script_run + script_wait"
+    );
+    let bytes_total: usize = p1
+        .iter()
+        .chain(p2.iter())
+        .filter(|l| !l.contains("truncated"))
+        .map(|l| l.len())
+        .sum();
+    assert!(
+        bytes_total <= nyx_mcp::MCP_OUTPUT_BYTES,
+        "bytes_total {bytes_total} exceeded limit"
+    );
 
     drop(h);
 
@@ -535,7 +705,13 @@ for _ in range(40):
         .expect("spawn nyx-mcp --read-only");
     let ro_tx = ro_child.stdin.take().unwrap();
     let ro_rx = BufReader::new(ro_child.stdout.take().unwrap());
-    let mut h_ro = Host { child: ro_child, tx: ro_tx, rx: ro_rx, next: 1, dir: ro_dir };
+    let mut h_ro = Host {
+        child: ro_child,
+        tx: ro_tx,
+        rx: ro_rx,
+        next: 1,
+        dir: ro_dir,
+    };
     let _ = h_ro.request(
         "initialize",
         json!({
@@ -544,20 +720,43 @@ for _ in range(40):
             "clientInfo": { "name": "test", "version": "0" }
         }),
     );
-    writeln!(h_ro.tx, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).unwrap();
+    writeln!(
+        h_ro.tx,
+        "{}",
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .unwrap();
     h_ro.tx.flush().unwrap();
 
-    let ro_ok = ok(&h_ro.tool("script_run", json!({ "source": "nyx.project_info()['title']" })));
+    let ro_ok = ok(&h_ro.tool(
+        "script_run",
+        json!({ "source": "nyx.project_info()['title']" }),
+    ));
     assert_eq!(ro_ok["value"], json!("Untitled"));
 
     for (label, args) in [
         ("save_as", json!({ "source": "1 + 1", "save_as": "saved" })),
-        ("allow_destructive", json!({ "source": "1 + 1", "allow_destructive": true })),
-        ("set_param", json!({ "source": "nyx.set_param(name='w', value=1e-6)" })),
+        (
+            "allow_destructive",
+            json!({ "source": "1 + 1", "allow_destructive": true }),
+        ),
+        (
+            "set_param",
+            json!({ "source": "nyx.set_param(name='w', value=1e-6)" }),
+        ),
         ("project_new", json!({ "source": "nyx.project_new(dim=2)" })),
-        ("figure", json!({ "source": "nyx.figure(physics='ems', path='out.png')" })),
-        ("nyx.call", json!({ "source": "nyx.call('set_param', name='w', value=1e-6)" })),
-        ("getattr", json!({ "source": "getattr(nyx, 'set_param')(name='w', value=1e-6)" })),
+        (
+            "figure",
+            json!({ "source": "nyx.figure(physics='ems', path='out.png')" }),
+        ),
+        (
+            "nyx.call",
+            json!({ "source": "nyx.call('set_param', name='w', value=1e-6)" }),
+        ),
+        (
+            "getattr",
+            json!({ "source": "getattr(nyx, 'set_param')(name='w', value=1e-6)" }),
+        ),
     ] {
         let err = failure(&h_ro.tool("script_run", args));
         assert!(err.to_lowercase().contains("read-only"), "{label}: {err}");
@@ -576,7 +775,10 @@ for _ in range(40):
         .expect("run nyx-mcp --help with XDG_RUNTIME_DIR");
     let help_xdg = String::from_utf8_lossy(&out_xdg.stdout);
     let want_xdg = xdg_dir.join("nyx_runs").join("mcp");
-    assert!(help_xdg.contains(&want_xdg.display().to_string()), "expected XDG_RUNTIME_DIR mcp dir in: {help_xdg}");
+    assert!(
+        help_xdg.contains(&want_xdg.display().to_string()),
+        "expected XDG_RUNTIME_DIR mcp dir in: {help_xdg}"
+    );
 
     let fb_tmp = std::env::temp_dir().join(format!("nyx_fb_tmp_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&fb_tmp);
@@ -593,8 +795,14 @@ for _ in range(40):
         .expect("run nyx-mcp --help without home or XDG_RUNTIME_DIR");
     let help_fb = String::from_utf8_lossy(&out_fallback.stdout);
     let bare_shared = fb_tmp.join("nyx_runs").join("mcp");
-    assert!(!help_fb.contains(&bare_shared.display().to_string()), "must never fall back to shared bare temp dir: {help_fb}");
-    assert!(help_fb.contains("nyx-u") && help_fb.contains("-runs"), "expected UID/user-isolated temp fallback in: {help_fb}");
+    assert!(
+        !help_fb.contains(&bare_shared.display().to_string()),
+        "must never fall back to shared bare temp dir: {help_fb}"
+    );
+    assert!(
+        help_fb.contains("nyx-u") && help_fb.contains("-runs"),
+        "expected UID/user-isolated temp fallback in: {help_fb}"
+    );
     let _ = std::fs::remove_dir_all(&xdg_dir);
     let _ = std::fs::remove_dir_all(&fb_tmp);
 
@@ -612,9 +820,21 @@ for _ in range(40):
 
     #[cfg(windows)]
     {
-        for link in [sym_dir.join("scripts"), sym_dir.join("sessions").join("evil")] {
-            let st = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&sym_target).output().unwrap();
-            assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+        for link in [
+            sym_dir.join("scripts"),
+            sym_dir.join("sessions").join("evil"),
+        ] {
+            let st = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&sym_target)
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "mklink failed: {}",
+                String::from_utf8_lossy(&st.stdout)
+            );
         }
     }
     #[cfg(unix)]
@@ -633,18 +853,38 @@ for _ in range(40):
         .expect("spawn nyx-mcp for symlink test");
     let sym_tx = sym_child.stdin.take().unwrap();
     let sym_rx = BufReader::new(sym_child.stdout.take().unwrap());
-    let mut h_sym = Host { child: sym_child, tx: sym_tx, rx: sym_rx, next: 1, dir: sym_dir.clone() };
+    let mut h_sym = Host {
+        child: sym_child,
+        tx: sym_tx,
+        rx: sym_rx,
+        next: 1,
+        dir: sym_dir.clone(),
+    };
     let _ = h_sym.request(
         "initialize",
         json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
     );
-    writeln!(h_sym.tx, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).unwrap();
+    writeln!(
+        h_sym.tx,
+        "{}",
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .unwrap();
     h_sym.tx.flush().unwrap();
 
     let err_scripts = failure(&h_sym.tool("script_run", json!({ "path": "foo" })));
-    assert!(err_scripts.contains("symlink"), "symlinked scripts_dir must be refused: {err_scripts}");
-    let resp_sess = h_sym.tool("script_run", json!({ "session": "evil", "source": "1 + 1" }));
-    assert!(resp_sess.get("error").is_some(), "symlinked sessions/<name> must be refused: {resp_sess}");
+    assert!(
+        err_scripts.contains("symlink"),
+        "symlinked scripts_dir must be refused: {err_scripts}"
+    );
+    let resp_sess = h_sym.tool(
+        "script_run",
+        json!({ "session": "evil", "source": "1 + 1" }),
+    );
+    assert!(
+        resp_sess.get("error").is_some(),
+        "symlinked sessions/<name> must be refused: {resp_sess}"
+    );
     drop(h_sym);
     let _ = std::fs::remove_dir_all(&sym_base);
 }

@@ -8,12 +8,17 @@
 //! Matrices follow `examples/lu_scaling.rs` of nyx as described in the port list: a complex
 //! symmetric 2-D problem (LU) and a real SPD 3-D problem (Cholesky and, for comparison, LU).
 
-use femcore::linalg::csr::{Csr, laplacian_2d, laplacian_3d};
+use femcore::linalg::csr::{laplacian_2d, laplacian_3d, Csr};
 use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
-use femcore::linalg::{C64, Scalar};
+use femcore::linalg::{Scalar, C64};
 use std::time::Instant;
 
-fn report<T: femcore::linalg::faer_glue::FaerScalar>(label: &str, a: &Csr<T>, def: Definiteness, shifts: &[T]) {
+fn report<T: femcore::linalg::faer_glue::FaerScalar>(
+    label: &str,
+    a: &Csr<T>,
+    def: Definiteness,
+    shifts: &[T],
+) {
     let t0 = Instant::now();
     let mut f = ShiftedFactorization::new(a, None, def).expect("setup");
     let setup = t0.elapsed().as_secs_f64();
@@ -47,13 +52,35 @@ fn main() {
     let n2d: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(250);
     let n3d: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(40);
 
-    let a2 = Csr::axpby(C64::ONE, &laplacian_2d(n2d, n2d).to_complex(), C64::new(0.0, 0.3), &Csr::identity(n2d * n2d));
-    let shifts_c: Vec<C64> = (0..4).map(|i| C64::new(0.5 + 0.1 * i as f64, 0.01)).collect();
-    report("2-D complex symmetric, LU", &a2, Definiteness::General, &shifts_c);
+    let a2 = Csr::axpby(
+        C64::ONE,
+        &laplacian_2d(n2d, n2d).to_complex(),
+        C64::new(0.0, 0.3),
+        &Csr::identity(n2d * n2d),
+    );
+    let shifts_c: Vec<C64> = (0..4)
+        .map(|i| C64::new(0.5 + 0.1 * i as f64, 0.01))
+        .collect();
+    report(
+        "2-D complex symmetric, LU",
+        &a2,
+        Definiteness::General,
+        &shifts_c,
+    );
 
     let a3 = laplacian_3d(n3d);
     let shifts_r: Vec<f64> = (0..4).map(|i| -0.1 - 0.05 * i as f64).collect();
-    report("3-D real SPD, Cholesky", &a3, Definiteness::PositiveDefinite, &shifts_r);
-    report("3-D real SPD, LU (same matrix)", &a3, Definiteness::General, &shifts_r);
+    report(
+        "3-D real SPD, Cholesky",
+        &a3,
+        Definiteness::PositiveDefinite,
+        &shifts_r,
+    );
+    report(
+        "3-D real SPD, LU (same matrix)",
+        &a3,
+        Definiteness::General,
+        &shifts_r,
+    );
     let _ = <f64 as Scalar>::ONE;
 }

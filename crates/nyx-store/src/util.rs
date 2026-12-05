@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Seconds since 1970-01-01 UTC.
 pub fn now_secs() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian (Hinnant's algorithm).
@@ -38,17 +41,36 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 pub fn iso(secs: i64) -> String {
     let (y, m, d) = civil(secs.div_euclid(86_400));
     let r = secs.rem_euclid(86_400);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", r / 3600, r % 3600 / 60, r % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        r / 3600,
+        r % 3600 / 60,
+        r % 60
+    )
 }
 
 /// Seconds of an `iso` string (`None` when it is not one).
 pub fn parse_iso(s: &str) -> Option<i64> {
     let b = s.as_bytes();
-    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
         return None;
     }
     let n = |a: usize, z: usize| s.get(a..z)?.parse::<i64>().ok();
-    let (y, mo, d, h, mi, se) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
+    let (y, mo, d, h, mi, se) = (
+        n(0, 4)?,
+        n(5, 7)?,
+        n(8, 10)?,
+        n(11, 13)?,
+        n(14, 16)?,
+        n(17, 19)?,
+    );
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
         return None;
     }
@@ -58,7 +80,13 @@ pub fn parse_iso(s: &str) -> Option<i64> {
 /// "2 h ago", "yesterday", "3 weeks ago" for a time `then` seen from `now`.
 pub fn ago(then: i64, now: i64) -> String {
     let s = (now - then).max(0);
-    let plural = |n: i64, unit: &str| if n == 1 { format!("{n} {unit} ago") } else { format!("{n} {unit}s ago") };
+    let plural = |n: i64, unit: &str| {
+        if n == 1 {
+            format!("{n} {unit} ago")
+        } else {
+            format!("{n} {unit}s ago")
+        }
+    };
     match s {
         0..=59 => "just now".into(),
         60..=3599 => format!("{} min ago", s / 60),
@@ -66,7 +94,13 @@ pub fn ago(then: i64, now: i64) -> String {
         86_400..=172_799 => "yesterday".into(),
         172_800..=1_209_599 => format!("{} days ago", s / 86_400),
         1_210_000..=2_591_999 => plural(s / 604_800, "week"),
-        2_592_000..=31_535_999 => if s < 5_184_000 { "last month".into() } else { plural(s / 2_592_000, "month") },
+        2_592_000..=31_535_999 => {
+            if s < 5_184_000 {
+                "last month".into()
+            } else {
+                plural(s / 2_592_000, "month")
+            }
+        }
         _ => plural(s / 31_536_000, "year"),
     }
 }
@@ -87,9 +121,19 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// A short id: 7 base32 characters of the time in seconds (so sorting ids sorts by creation) and 2 of entropy.
 pub fn short_id() -> String {
     let t = now_secs().max(0) as u64;
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
     let c = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let h = blake3::hash(&[&nanos.to_le_bytes()[..], &c.to_le_bytes(), &(std::process::id() as u64).to_le_bytes()].concat());
+    let h = blake3::hash(
+        &[
+            &nanos.to_le_bytes()[..],
+            &c.to_le_bytes(),
+            &(std::process::id() as u64).to_le_bytes(),
+        ]
+        .concat(),
+    );
     let e = u16::from_le_bytes([h.as_bytes()[0], h.as_bytes()[1]]) as u64 & 1023;
     format!("{}{}", b32(t, 7), b32(e, 2))
 }
@@ -117,7 +161,8 @@ pub fn random_token() -> String {
         h.write_u128(nanos);
         let r1 = h.finish().to_le_bytes();
         let r2 = RandomState::new().build_hasher().finish().to_le_bytes();
-        let digest = blake3::hash(&[&r1[..], &r2[..], &c.to_le_bytes(), &nanos.to_le_bytes()].concat());
+        let digest =
+            blake3::hash(&[&r1[..], &r2[..], &c.to_le_bytes(), &nanos.to_le_bytes()].concat());
         bytes.copy_from_slice(&digest.as_bytes()[..16]);
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -141,7 +186,11 @@ pub fn slug(s: &str) -> String {
     }
     let out: String = out.trim_end_matches('-').chars().take(40).collect();
     let out = out.trim_end_matches('-').to_string();
-    if out.is_empty() { "workflow".into() } else { out }
+    if out.is_empty() {
+        "workflow".into()
+    } else {
+        out
+    }
 }
 
 /// `b3:` and 32 hex digits of the BLAKE3 hash of a stream, read in fixed 64 KiB chunks.
@@ -176,7 +225,11 @@ fn is_shared_group_context(path: &Path) -> bool {
         return true;
     }
     use std::os::unix::fs::PermissionsExt;
-    let mut cur = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    let mut cur = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
     loop {
         match std::fs::metadata(cur) {
             Ok(meta) if meta.is_dir() => return (meta.permissions().mode() & 0o2000) != 0,
@@ -195,12 +248,20 @@ fn is_shared_group_context(path: &Path) -> bool {
 
 #[cfg(unix)]
 fn dir_mode_for(path: &Path) -> u32 {
-    if is_shared_group_context(path) { 0o2770 } else { 0o700 }
+    if is_shared_group_context(path) {
+        0o2770
+    } else {
+        0o700
+    }
 }
 
 #[cfg(unix)]
 fn file_mode_for(path: &Path) -> u32 {
-    if is_shared_group_context(path) { 0o660 } else { 0o600 }
+    if is_shared_group_context(path) {
+        0o660
+    } else {
+        0o600
+    }
 }
 
 /// Creates `dir` and any missing parents with adaptive permissions (`0o700` personal, `0o2770` when shared-group `S_ISGID` or `NYX_SHARED_GROUP=1`).
@@ -242,7 +303,10 @@ pub fn create_private_dir_exclusive(dir: &Path) -> std::io::Result<()> {
     {
         let mode = dir_mode_for(dir);
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new().recursive(false).mode(mode).create(dir)?;
+        std::fs::DirBuilder::new()
+            .recursive(false)
+            .mode(mode)
+            .create(dir)?;
         if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)) {
             let _ = std::fs::remove_dir(dir);
             return Err(e);
@@ -325,7 +389,10 @@ pub(crate) fn open_private_append(path: &Path) -> std::io::Result<std::fs::File>
             Err(e) => return Err(e),
         }
     }
-    std::fs::OpenOptions::new().create(true).append(true).open(path)
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
 }
 
 /// Removes a temporary staging file on drop unless disarmed after a successful atomic rename.
@@ -356,15 +423,17 @@ impl Drop for StagingFileGuard {
 
 /// Ensures `target_path`'s parent exists with adaptive private dir permissions and opens an exclusive
 /// randomized sibling staging file (`<name>.tmp.<pid>.<rand>`) wrapped in a drop-cleanup guard.
-pub fn open_exclusive_staging(target_path: &Path) -> std::io::Result<(StagingFileGuard, std::fs::File)> {
+pub fn open_exclusive_staging(
+    target_path: &Path,
+) -> std::io::Result<(StagingFileGuard, std::fs::File)> {
     if let Some(dir) = target_path.parent() {
         if !dir.as_os_str().is_empty() {
             create_private_dir_all(dir)?;
         }
     }
-    let file_name = target_path
-        .file_name()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing target file name"))?;
+    let file_name = target_path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing target file name")
+    })?;
     let pid = std::process::id();
     for _ in 0..64 {
         let suffix = format!(".tmp.{pid}.{}", random_token());
@@ -494,7 +563,10 @@ pub(crate) mod tests {
         write_atomic(&path, b"first").unwrap();
         write_atomic(&path, b"second").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
-        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         assert_eq!(entries, ["manifest.json"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -530,7 +602,11 @@ pub(crate) mod tests {
                 }
             }
         }
-        assert_eq!(nibble_mask, u16::MAX, "all 16 hex digits must appear across sample");
+        assert_eq!(
+            nibble_mask,
+            u16::MAX,
+            "all 16 hex digits must appear across sample"
+        );
         assert!(
             ones * 100 >= total_bits * 35 && ones * 100 <= total_bits * 65,
             "unexpected bit popcount ratio: {ones}/{total_bits}"
@@ -576,13 +652,20 @@ pub(crate) mod tests {
         let staged_path = {
             let (guard, file) = open_exclusive_staging(&target).unwrap();
             let p = guard.path().to_path_buf();
-            assert!(p.file_name().unwrap().to_string_lossy().contains(&format!(".tmp.{}.", std::process::id())));
+            assert!(p
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&format!(".tmp.{}.", std::process::id())));
             assert!(p.exists());
             drop(file);
             drop(guard);
             p
         };
-        assert!(!staged_path.exists(), "StagingFileGuard must remove dropped staging file");
+        assert!(
+            !staged_path.exists(),
+            "StagingFileGuard must remove dropped staging file"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -596,57 +679,143 @@ pub(crate) mod tests {
 
         let base = std::env::temp_dir().join(format!("nyx-store-perms-{}", random_token()));
         create_private_dir_all(&base).unwrap();
-        assert_eq!(std::fs::metadata(&base).unwrap().permissions().mode() & 0o7777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&base).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
 
         // 1. Personal mode defaults: 0o700 dirs / 0o600 files
         let personal_nested = base.join("personal/sub");
         create_private_dir_all(&personal_nested).unwrap();
-        assert_eq!(std::fs::metadata(base.join("personal")).unwrap().permissions().mode() & 0o7777, 0o700);
-        assert_eq!(std::fs::metadata(&personal_nested).unwrap().permissions().mode() & 0o7777, 0o700);
+        assert_eq!(
+            std::fs::metadata(base.join("personal"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&personal_nested)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
 
         let personal_file = personal_nested.join("manifest.json");
         write_atomic(&personal_file, b"{}").unwrap();
-        assert_eq!(std::fs::metadata(&personal_file).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&personal_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
 
         let personal_excl = personal_nested.join("workflow.lock");
         open_exclusive_private_file(&personal_excl).unwrap();
-        assert_eq!(std::fs::metadata(&personal_excl).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&personal_excl)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
 
         // 2. S_ISGID parent directory adapts to 0o2770 dirs / 0o660 files (o=0)
         let setgid_root = base.join("shared_setgid");
         std::fs::create_dir(&setgid_root).unwrap();
         std::fs::set_permissions(&setgid_root, std::fs::Permissions::from_mode(0o2770)).unwrap();
-        assert_ne!(std::fs::metadata(&setgid_root).unwrap().permissions().mode() & 0o2000, 0);
+        assert_ne!(
+            std::fs::metadata(&setgid_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o2000,
+            0
+        );
 
         let shared_nested = setgid_root.join("wf/specs");
         create_private_dir_all(&shared_nested).unwrap();
-        assert_eq!(std::fs::metadata(setgid_root.join("wf")).unwrap().permissions().mode() & 0o7777, 0o2770);
-        assert_eq!(std::fs::metadata(&shared_nested).unwrap().permissions().mode() & 0o7777, 0o2770);
+        assert_eq!(
+            std::fs::metadata(setgid_root.join("wf"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o2770
+        );
+        assert_eq!(
+            std::fs::metadata(&shared_nested)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o2770
+        );
 
         let shared_file = shared_nested.join("spec.nyx.json");
         write_atomic(&shared_file, b"{}").unwrap();
-        assert_eq!(std::fs::metadata(&shared_file).unwrap().permissions().mode() & 0o7777, 0o660);
+        assert_eq!(
+            std::fs::metadata(&shared_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o660
+        );
 
         let shared_excl = setgid_root.join("workflow.lock");
         open_exclusive_private_file(&shared_excl).unwrap();
-        assert_eq!(std::fs::metadata(&shared_excl).unwrap().permissions().mode() & 0o7777, 0o660);
+        assert_eq!(
+            std::fs::metadata(&shared_excl)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o660
+        );
 
         let chmod_target = shared_nested.join("repaired.json");
         std::fs::write(&chmod_target, b"{}").unwrap();
         std::fs::set_permissions(&chmod_target, std::fs::Permissions::from_mode(0o644)).unwrap();
         set_private_file_mode(&chmod_target).unwrap();
-        assert_eq!(std::fs::metadata(&chmod_target).unwrap().permissions().mode() & 0o7777, 0o660);
+        assert_eq!(
+            std::fs::metadata(&chmod_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o660
+        );
 
         // 3. NYX_SHARED_GROUP=1 adapts even under non-setgid parent
         let _env_on = EnvVarGuard::set("NYX_SHARED_GROUP", Some("1"));
         let env_nested = base.join("env_shared/sub");
         create_private_dir_all(&env_nested).unwrap();
-        assert_eq!(std::fs::metadata(base.join("env_shared")).unwrap().permissions().mode() & 0o7777, 0o2770);
-        assert_eq!(std::fs::metadata(&env_nested).unwrap().permissions().mode() & 0o7777, 0o2770);
+        assert_eq!(
+            std::fs::metadata(base.join("env_shared"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o2770
+        );
+        assert_eq!(
+            std::fs::metadata(&env_nested).unwrap().permissions().mode() & 0o7777,
+            0o2770
+        );
 
         let env_file = env_nested.join("workspace.json");
         write_atomic(&env_file, b"{}").unwrap();
-        assert_eq!(std::fs::metadata(&env_file).unwrap().permissions().mode() & 0o7777, 0o660);
+        assert_eq!(
+            std::fs::metadata(&env_file).unwrap().permissions().mode() & 0o7777,
+            0o660
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

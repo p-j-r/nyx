@@ -6,9 +6,9 @@
 //! their smallest corner scaled Jacobian. These are computed straight from the coordinates so they
 //! can serve as an independent check of the code that produced the mesh.
 
-use crate::adapt::metric::{Sym, det, identity, length};
+use crate::adapt::metric::{det, identity, length, Sym};
+use crate::adapt::work::{simplex_signed_measure, SimplexMesh};
 use crate::mesh::cells::{CellMesh, CellType};
-use crate::adapt::work::{SimplexMesh, simplex_signed_measure};
 
 /// Mean-ratio quality of a simplex with vertices `p` (`D + 1` points), optionally in the metric
 /// obtained by averaging the vertex metrics. Negative for inverted simplices.
@@ -61,7 +61,10 @@ pub struct QualityStats {
 
 impl QualityStats {
     fn from_samples(it: impl Iterator<Item = f64>) -> Self {
-        let mut s = QualityStats { min: f64::INFINITY, ..Default::default() };
+        let mut s = QualityStats {
+            min: f64::INFINITY,
+            ..Default::default()
+        };
         let mut sum = 0.0;
         for q in it {
             s.n += 1;
@@ -76,7 +79,10 @@ impl QualityStats {
 }
 
 /// Mean-ratio statistics of a simplex mesh, with an optional vertex metric field.
-pub fn mesh_quality<const D: usize>(mesh: &SimplexMesh<D>, metrics: Option<&[Sym<D>]>) -> QualityStats {
+pub fn mesh_quality<const D: usize>(
+    mesh: &SimplexMesh<D>,
+    metrics: Option<&[Sym<D>]>,
+) -> QualityStats {
     QualityStats::from_samples((0..mesh.n_cells()).map(|c| {
         let vs = mesh.cell(c);
         let mut p = [[0.0; D]; 4];
@@ -115,8 +121,20 @@ pub struct EdgeStats {
 pub fn edge_stats<const D: usize>(mesh: &SimplexMesh<D>, metrics: Option<&[Sym<D>]>) -> EdgeStats {
     use crate::adapt::metric::edge_length;
     let id = identity::<D>();
-    let mut s = EdgeStats { min: f64::INFINITY, ..Default::default() };
-    let bounds = [0.3, 0.6, std::f64::consts::FRAC_1_SQRT_2, 0.9, 1.3, std::f64::consts::SQRT_2, 2.0, 5.0];
+    let mut s = EdgeStats {
+        min: f64::INFINITY,
+        ..Default::default()
+    };
+    let bounds = [
+        0.3,
+        0.6,
+        std::f64::consts::FRAC_1_SQRT_2,
+        0.9,
+        1.3,
+        std::f64::consts::SQRT_2,
+        2.0,
+        5.0,
+    ];
     let (mut sum, mut band) = (0.0, 0usize);
     for e in mesh.edges() {
         let (a, b) = (e[0] as usize, e[1] as usize);
@@ -160,7 +178,11 @@ fn corner_triples(t: CellType) -> &'static [[u8; 3]] {
                 let (a, b, c) = (v(n[0]), v(n[1]), v(n[2]));
                 let d = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
                     + a[2] * (b[0] * c[1] - b[1] * c[0]);
-                if d > 0.0 { *n } else { [n[0], n[2], n[1]] }
+                if d > 0.0 {
+                    *n
+                } else {
+                    [n[0], n[2], n[1]]
+                }
             })
             .collect()
     };
@@ -176,11 +198,40 @@ fn corner_triples(t: CellType) -> &'static [[u8; 3]] {
                 [1., 1., 1.],
                 [0., 1., 1.],
             ];
-            build(&[[1, 3, 4], [0, 2, 5], [1, 3, 6], [0, 2, 7], [0, 5, 7], [1, 4, 6], [2, 5, 7], [3, 4, 6]], &pts)
+            build(
+                &[
+                    [1, 3, 4],
+                    [0, 2, 5],
+                    [1, 3, 6],
+                    [0, 2, 7],
+                    [0, 5, 7],
+                    [1, 4, 6],
+                    [2, 5, 7],
+                    [3, 4, 6],
+                ],
+                &pts,
+            )
         }),
         CellType::Prism => PRISM.get_or_init(|| {
-            let pts = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [0., 1., 1.]];
-            build(&[[1, 2, 3], [0, 2, 4], [0, 1, 5], [0, 4, 5], [1, 3, 5], [2, 3, 4]], &pts)
+            let pts = [
+                [0., 0., 0.],
+                [1., 0., 0.],
+                [0., 1., 0.],
+                [0., 0., 1.],
+                [1., 0., 1.],
+                [0., 1., 1.],
+            ];
+            build(
+                &[
+                    [1, 2, 3],
+                    [0, 2, 4],
+                    [0, 1, 5],
+                    [0, 4, 5],
+                    [1, 3, 5],
+                    [2, 3, 4],
+                ],
+                &pts,
+            )
         }),
         _ => &[],
     }
@@ -239,7 +290,12 @@ mod tests {
         let h = 3f64.sqrt() / 2.0;
         let t = [[0.0, 0.0], [1.0, 0.0], [0.5, h]];
         assert!((simplex_quality::<2>(&t, None) - 1.0).abs() < 1e-14);
-        let tet = [[1.0, 1.0, 1.0], [-1.0, 1.0, -1.0], [1.0, -1.0, -1.0], [-1.0, -1.0, 1.0]];
+        let tet = [
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+        ];
         assert!((simplex_quality::<3>(&tet, None) - 1.0).abs() < 1e-14);
     }
 
@@ -279,7 +335,14 @@ mod tests {
         m.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
         assert!((cell_scaled_jacobian_min(&m, 0) - 1.0).abs() < 1e-14);
         let mut p = CellMesh::<3>::new();
-        p.points = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [0., 1., 1.]];
+        p.points = vec![
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [0., 0., 1.],
+            [1., 0., 1.],
+            [0., 1., 1.],
+        ];
         p.push_cell(CellType::Prism, &[0, 1, 2, 3, 4, 5], 1);
         let q = cell_scaled_jacobian_min(&p, 0);
         assert!(q > 0.7 && q <= 1.0, "{q}");

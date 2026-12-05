@@ -81,8 +81,21 @@ pub enum CellType {
 const TRI_FACES: &[&[u8]] = &[&[0, 1], &[1, 2], &[2, 0]];
 const QUAD_FACES: &[&[u8]] = &[&[0, 1], &[1, 2], &[2, 3], &[3, 0]];
 const TET_FACES: &[&[u8]] = &[&[1, 2, 3], &[0, 3, 2], &[0, 1, 3], &[0, 2, 1]];
-const PRISM_FACES: &[&[u8]] = &[&[0, 2, 1], &[3, 4, 5], &[0, 1, 4, 3], &[1, 2, 5, 4], &[2, 0, 3, 5]];
-const HEX_FACES: &[&[u8]] = &[&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
+const PRISM_FACES: &[&[u8]] = &[
+    &[0, 2, 1],
+    &[3, 4, 5],
+    &[0, 1, 4, 3],
+    &[1, 2, 5, 4],
+    &[2, 0, 3, 5],
+];
+const HEX_FACES: &[&[u8]] = &[
+    &[0, 3, 2, 1],
+    &[4, 5, 6, 7],
+    &[0, 1, 5, 4],
+    &[1, 2, 6, 5],
+    &[2, 3, 7, 6],
+    &[3, 0, 4, 7],
+];
 
 impl CellType {
     /// Number of nodes.
@@ -179,7 +192,11 @@ pub fn canonical_quad_face(q: [u32; 4]) -> [u32; 4] {
 impl<const D: usize> CellMesh<D> {
     /// Empty mesh with the offset arrays primed.
     pub fn new() -> Self {
-        CellMesh { offsets: vec![0], facet_offsets: vec![0], ..Default::default() }
+        CellMesh {
+            offsets: vec![0],
+            facet_offsets: vec![0],
+            ..Default::default()
+        }
     }
 
     /// Number of cells.
@@ -213,7 +230,10 @@ impl<const D: usize> CellMesh<D> {
     /// appears **exactly once** in `facet_conn` / `facet_label` (and `SimplexMesh::facets` / `facet_labels`)
     /// with its 1-based boundary label, shared conformally by the lower and upper tetrahedra.
     pub fn sheet_facets(&self, label: i32) -> Vec<&[u32]> {
-        (0..self.n_facets()).filter(|&f| self.facet_label[f] == label).map(|f| self.facet(f)).collect()
+        (0..self.n_facets())
+            .filter(|&f| self.facet_label[f] == label)
+            .map(|f| self.facet(f))
+            .collect()
     }
 
     /// Append a cell.
@@ -242,7 +262,10 @@ impl<const D: usize> CellMesh<D> {
     /// Sets the curved edges: pairs are put in ascending vertex order, the list is sorted by pair, and when an edge is given twice
     /// the last position wins.
     pub fn set_edge_nodes(&mut self, nodes: impl IntoIterator<Item = ([u32; 2], [f64; D])>) {
-        let mut v: Vec<([u32; 2], [f64; D])> = nodes.into_iter().map(|([a, b], p)| ([a.min(b), a.max(b)], p)).collect();
+        let mut v: Vec<([u32; 2], [f64; D])> = nodes
+            .into_iter()
+            .map(|([a, b], p)| ([a.min(b), a.max(b)], p))
+            .collect();
         v.sort_by_key(|e| e.0);
         let mut out: Vec<([u32; 2], [f64; D])> = Vec::with_capacity(v.len());
         for e in v {
@@ -257,13 +280,19 @@ impl<const D: usize> CellMesh<D> {
     /// Position of the mid-edge node of the edge `a`-`b`, `None` when the edge is straight.
     pub fn edge_node(&self, a: u32, b: u32) -> Option<[f64; D]> {
         let key = [a.min(b), a.max(b)];
-        self.edge_nodes.binary_search_by_key(&key, |e| e.0).ok().map(|i| self.edge_nodes[i].1)
+        self.edge_nodes
+            .binary_search_by_key(&key, |e| e.0)
+            .ok()
+            .map(|i| self.edge_nodes[i].1)
     }
 
     /// Sets the curved quad-face center nodes: cyclic quadruples are canonicalised with [`canonical_quad_face`], sorted, and when a face
     /// is given twice the last position wins.
     pub fn set_quad_face_nodes(&mut self, nodes: impl IntoIterator<Item = ([u32; 4], [f64; D])>) {
-        let mut v: Vec<([u32; 4], [f64; D])> = nodes.into_iter().map(|(q, p)| (canonical_quad_face(q), p)).collect();
+        let mut v: Vec<([u32; 4], [f64; D])> = nodes
+            .into_iter()
+            .map(|(q, p)| (canonical_quad_face(q), p))
+            .collect();
         v.sort_by_key(|e| e.0);
         let mut out: Vec<([u32; 4], [f64; D])> = Vec::with_capacity(v.len());
         for e in v {
@@ -278,12 +307,16 @@ impl<const D: usize> CellMesh<D> {
     /// Position of the curved center node of the quad `q` (given in cyclic order), `None` when not listed.
     pub fn quad_face_node(&self, q: [u32; 4]) -> Option<[f64; D]> {
         let key = canonical_quad_face(q);
-        self.quad_face_nodes.binary_search_by_key(&key, |e| e.0).ok().map(|i| self.quad_face_nodes[i].1)
+        self.quad_face_nodes
+            .binary_search_by_key(&key, |e| e.0)
+            .ok()
+            .map(|i| self.quad_face_nodes[i].1)
     }
 
     /// Drops the curved edges and quad-face centers that do not belong to any cell (after the connectivity changed). Never adds one.
     pub fn retain_existing_edge_nodes(&mut self) {
-        if self.edge_nodes.is_empty() && self.qp_edges.is_empty() && self.quad_face_nodes.is_empty() {
+        if self.edge_nodes.is_empty() && self.qp_edges.is_empty() && self.quad_face_nodes.is_empty()
+        {
             return;
         }
         let mut exist: std::collections::HashSet<[u32; 2]> = std::collections::HashSet::new();
@@ -294,8 +327,31 @@ impl<const D: usize> CellMesh<D> {
                 CellType::Tri => &[(0, 1), (0, 2), (1, 2)],
                 CellType::Quad => &[(0, 1), (1, 2), (2, 3), (3, 0)],
                 CellType::Tet => &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
-                CellType::Prism => &[(0, 1), (0, 2), (1, 2), (3, 4), (3, 5), (4, 5), (0, 3), (1, 4), (2, 5)],
-                CellType::Hex => &[(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)],
+                CellType::Prism => &[
+                    (0, 1),
+                    (0, 2),
+                    (1, 2),
+                    (3, 4),
+                    (3, 5),
+                    (4, 5),
+                    (0, 3),
+                    (1, 4),
+                    (2, 5),
+                ],
+                CellType::Hex => &[
+                    (0, 1),
+                    (1, 2),
+                    (2, 3),
+                    (3, 0),
+                    (4, 5),
+                    (5, 6),
+                    (6, 7),
+                    (7, 4),
+                    (0, 4),
+                    (1, 5),
+                    (2, 6),
+                    (3, 7),
+                ],
             };
             for &(i, j) in pairs {
                 exist.insert([vs[i].min(vs[j]), vs[i].max(vs[j])]);
@@ -358,8 +414,12 @@ impl<const D: usize> CellMesh<D> {
 
     /// Faces that belong to exactly one cell, sorted.
     pub fn boundary_keys(&self) -> Vec<FacetKey> {
-        let mut v: Vec<FacetKey> =
-            self.face_cells().into_iter().filter(|(_, cs)| cs.len() == 1).map(|(k, _)| k).collect();
+        let mut v: Vec<FacetKey> = self
+            .face_cells()
+            .into_iter()
+            .filter(|(_, cs)| cs.len() == 1)
+            .map(|(k, _)| k)
+            .collect();
         v.sort_unstable();
         v
     }
@@ -388,14 +448,17 @@ impl<const D: usize> CellMesh<D> {
         match self.types[c] {
             CellType::Tri => simplex_signed_measure::<D>(&[p(0), p(1), p(2)]),
             CellType::Quad => {
-                simplex_signed_measure::<D>(&[p(0), p(1), p(2)]) + simplex_signed_measure::<D>(&[p(0), p(2), p(3)])
+                simplex_signed_measure::<D>(&[p(0), p(1), p(2)])
+                    + simplex_signed_measure::<D>(&[p(0), p(2), p(3)])
             }
             CellType::Tet => simplex_signed_measure::<D>(&[p(0), p(1), p(2), p(3)]),
             CellType::Prism | CellType::Hex => {
                 let mut tets = Vec::new();
                 split_cell3(self.types[c], vs, &self.points, &mut tets);
                 let pt = |v: u32| self.points[v as usize];
-                tets.iter().map(|t| simplex_signed_measure::<D>(&[pt(t[0]), pt(t[1]), pt(t[2]), pt(t[3])])).sum()
+                tets.iter()
+                    .map(|t| simplex_signed_measure::<D>(&[pt(t[0]), pt(t[1]), pt(t[2]), pt(t[3])]))
+                    .sum()
             }
         }
     }
@@ -424,13 +487,19 @@ impl<const D: usize> CellMesh<D> {
             }
             let m = self.measure(c);
             if !(m > 0.0) {
-                return Err(format!("cell {c} ({:?}): non-positive measure {m:e}", self.types[c]));
+                return Err(format!(
+                    "cell {c} ({:?}): non-positive measure {m:e}",
+                    self.types[c]
+                ));
             }
             // the measure of a split prism / hex ignores inversion, the corner Jacobians do not
             if !matches!(self.types[c], CellType::Tri | CellType::Tet) {
                 let sj = crate::mesh::quality::cell_scaled_jacobian_min(self, c);
                 if !(sj > 0.0) {
-                    return Err(format!("cell {c} ({:?}): inverted (min scaled Jacobian {sj:e})", self.types[c]));
+                    return Err(format!(
+                        "cell {c} ({:?}): inverted (min scaled Jacobian {sj:e})",
+                        self.types[c]
+                    ));
                 }
             }
         }
@@ -487,7 +556,10 @@ impl<const D: usize> CellMesh<D> {
 
     /// Split into a pure simplex mesh (triangles / tetrahedra), preserving cell and facet labels.
     pub fn split_to_simplices(&self) -> Result<crate::adapt::work::SimplexMesh<D>, String> {
-        let mut out = crate::adapt::work::SimplexMesh::<D> { points: self.points.clone(), ..Default::default() };
+        let mut out = crate::adapt::work::SimplexMesh::<D> {
+            points: self.points.clone(),
+            ..Default::default()
+        };
         for c in 0..self.n_cells() {
             let vs = self.cell(c);
             let lab = self.label[c];
@@ -544,8 +616,11 @@ fn split_cell3<const D: usize>(t: CellType, vs: &[u32], pts: &[[f64; D]], out: &
             continue;
         }
         let g: Vec<u32> = f.iter().map(|&l| vs[l as usize]).collect();
-        let tris: Vec<[u32; 3]> =
-            if g.len() == 3 { vec![[g[0], g[1], g[2]]] } else { split_quad(&[g[0], g[1], g[2], g[3]]).to_vec() };
+        let tris: Vec<[u32; 3]> = if g.len() == 3 {
+            vec![[g[0], g[1], g[2]]]
+        } else {
+            split_quad(&[g[0], g[1], g[2], g[3]]).to_vec()
+        };
         for tr in tris {
             let mut tet = [apex, tr[0], tr[1], tr[2]];
             let p = |v: u32| pts[v as usize];
@@ -598,8 +673,14 @@ mod tests {
     #[test]
     fn prism_splits_into_three_tets() {
         let mut m = CellMesh::<3>::new();
-        m.points =
-            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0], [1.0, 0.0, 2.0], [0.0, 1.0, 2.0]];
+        m.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 2.0],
+            [1.0, 0.0, 2.0],
+            [0.0, 1.0, 2.0],
+        ];
         m.push_cell(CellType::Prism, &[0, 1, 2, 3, 4, 5], 1);
         m.check().unwrap();
         let s = m.split_to_simplices().unwrap();
@@ -674,7 +755,14 @@ mod tests {
     #[test]
     fn quads_split_conformingly() {
         let mut m = CellMesh::<2>::new();
-        m.points = vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, 1.0]];
+        m.points = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 1.0],
+            [2.0, 1.0],
+        ];
         m.push_cell(CellType::Quad, &[0, 1, 4, 3], 1);
         m.push_cell(CellType::Quad, &[1, 2, 5, 4], 1);
         m.push_facet(&[0, 1], 9);

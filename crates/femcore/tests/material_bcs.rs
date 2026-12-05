@@ -11,7 +11,15 @@ use std::path::Path;
 
 fn library() -> Library {
     Library::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials"))
-        .unwrap_or_else(|e| panic!("{}", e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("\n")))
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                e.iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        })
 }
 
 #[test]
@@ -43,9 +51,17 @@ fn superconducting_units_and_validation() {
     assert!((sc_def.effective_gap_0() - 1.7638 * K_B * 1.2).abs() < 1e-15 * K_B);
 
     // Missing or non-positive tc is rejected with a clear message
-    let e_missing = MaterialSpec::from_toml("format = 2\n[superconducting]\nsigma_n = \"1e7 S/m\"\n").unwrap_err().to_string();
-    assert!(e_missing.contains("tc") && e_missing.contains("missing"), "{e_missing}");
-    let e_neg = MaterialSpec::from_toml("format = 2\n[superconducting]\ntc = \"-1 K\"\n").unwrap_err().to_string();
+    let e_missing =
+        MaterialSpec::from_toml("format = 2\n[superconducting]\nsigma_n = \"1e7 S/m\"\n")
+            .unwrap_err()
+            .to_string();
+    assert!(
+        e_missing.contains("tc") && e_missing.contains("missing"),
+        "{e_missing}"
+    );
+    let e_neg = MaterialSpec::from_toml("format = 2\n[superconducting]\ntc = \"-1 K\"\n")
+        .unwrap_err()
+        .to_string();
     assert!(e_neg.contains("positive"), "{e_neg}");
 }
 
@@ -63,17 +79,26 @@ fn bcs_gap_accuracy_and_limits() {
         let t_ratio = 0.05 * k as f64;
         let temp = t_ratio * tc;
         let d = bcs_gap(tc, None, temp).unwrap();
-        assert!(d > 0.0 && d <= prev, "non-monotonic at t={t_ratio}: {d} vs {prev}");
+        assert!(
+            d > 0.0 && d <= prev,
+            "non-monotonic at t={t_ratio}: {d} vs {prev}"
+        );
         prev = d;
     }
 
     let d_half = bcs_gap(tc, None, 0.5 * tc).unwrap() / d0;
-    assert!((d_half - 0.9569).abs() < 5e-4, "Delta(0.5 T_c)/Delta(0) = {d_half}");
+    assert!(
+        (d_half - 0.9569).abs() < 5e-4,
+        "Delta(0.5 T_c)/Delta(0) = {d_half}"
+    );
 
     let t_near = 0.9999;
     let d_near = bcs_gap(tc, None, t_near * tc).unwrap() / d0;
     let gl_want = 1.7367 * (1.0 - t_near).sqrt();
-    assert!((d_near - gl_want).abs() < 2e-3 * gl_want, "near Tc: {d_near} vs {gl_want}");
+    assert!(
+        (d_near - gl_want).abs() < 2e-3 * gl_want,
+        "near Tc: {d_near} vs {gl_want}"
+    );
 }
 
 #[test]
@@ -105,7 +130,10 @@ fn zimmermann_agrees_with_mattis_bardeen_dirty_limit() {
         (got_ratio - want_ratio).abs() < 2e-4 * want_ratio,
         "MB dirty limit sigma_2/sigma_n: got {got_ratio}, want {want_ratio}"
     );
-    assert!(mb_zero.sigma.re / sigma_2_mb < 1e-15, "zero sub-gap loss at T -> 0");
+    assert!(
+        mb_zero.sigma.re / sigma_2_mb < 1e-15,
+        "zero sub-gap loss at T -> 0"
+    );
 
     for t_frac in [0.01, 0.3, 0.5, 0.7, 0.85] {
         let temp = t_frac * tc;
@@ -142,7 +170,9 @@ fn zimmermann_agrees_with_mattis_bardeen_dirty_limit() {
             zim_dirty.sigma
         );
         let delta_t = mb.delta_j;
-        let want_s2 = sigma_n * (PI * delta_t / (HBAR * omega)) * ((delta_t + 0.5 * HBAR * omega) / (2.0 * K_B * temp)).tanh();
+        let want_s2 = sigma_n
+            * (PI * delta_t / (HBAR * omega))
+            * ((delta_t + 0.5 * HBAR * omega) / (2.0 * K_B * temp)).tanh();
         let got_s2 = -mb.sigma.im;
         assert!(
             (got_s2 - want_s2).abs() <= 1e-3 * want_s2,
@@ -213,8 +243,16 @@ fn park_2026_niobium_film_models_and_subgap_mk_loss() {
     let thin = bcs_surface_impedance(&nb, freq, t_base, d, FilmModel::ThinLimit).unwrap();
 
     assert!(kerr.lambda_eff > 45e-9 && kerr.lambda_eff < 60e-9);
-    assert!(kerr.r_s >= 8e-9, "subgap r_res floor guarantees finite R_s at 10 mK: {}", kerr.r_s);
-    assert!(kerr.sigma.re > 0.0, "dynes + x_qp guarantee finite sigma_1 at 10 mK: {}", kerr.sigma.re);
+    assert!(
+        kerr.r_s >= 8e-9,
+        "subgap r_res floor guarantees finite R_s at 10 mK: {}",
+        kerr.r_s
+    );
+    assert!(
+        kerr.sigma.re > 0.0,
+        "dynes + x_qp guarantee finite sigma_1 at 10 mK: {}",
+        kerr.sigma.re
+    );
     assert!(kerr.l_k_sq > two_sided.l_k_sq && two_sided.l_k_sq > thin.l_k_sq && thin.l_k_sq > 0.0);
 
     // Verify series-to-parallel equivalence across T / T_c
@@ -245,10 +283,25 @@ fn all_shipped_superconducting_materials_evaluate() {
                 sc.film_model.unwrap_or(FilmModel::Kerr),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(ev.l_k_sq > 0.0 && ev.l_k_sq.is_finite(), "{name}: l_k_sq={}", ev.l_k_sq);
-            assert!(ev.lambda_eff > 0.0 && ev.lambda_eff.is_finite(), "{name}: lambda_eff={}", ev.lambda_eff);
-            assert!(ev.r_s >= 0.0 && ev.r_s.is_finite(), "{name}: r_s={}", ev.r_s);
+            assert!(
+                ev.l_k_sq > 0.0 && ev.l_k_sq.is_finite(),
+                "{name}: l_k_sq={}",
+                ev.l_k_sq
+            );
+            assert!(
+                ev.lambda_eff > 0.0 && ev.lambda_eff.is_finite(),
+                "{name}: lambda_eff={}",
+                ev.lambda_eff
+            );
+            assert!(
+                ev.r_s >= 0.0 && ev.r_s.is_finite(),
+                "{name}: r_s={}",
+                ev.r_s
+            );
         }
     }
-    assert!(count >= 5, "expected at least 5 superconducting materials, got {count}");
+    assert!(
+        count >= 5,
+        "expected at least 5 superconducting materials, got {count}"
+    );
 }

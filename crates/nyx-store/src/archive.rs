@@ -34,7 +34,12 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_entries: 20_000, max_file: 2 << 30, max_total: 4 << 30, max_ratio: 1000 }
+        Limits {
+            max_entries: 20_000,
+            max_file: 2 << 30,
+            max_total: 4 << 30,
+            max_ratio: 1000,
+        }
     }
 }
 
@@ -57,7 +62,10 @@ struct ArchiveManifest {
 
 // ---------------------------------------------------------------------------------------------------------- names
 
-const RESERVED: &[&str] = &["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
+const RESERVED: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
 
 /// `Ok` when `name` is a plain relative path that cannot leave the folder it is extracted into, on any platform.
 pub fn check_name(name: &str) -> Result<(), String> {
@@ -65,7 +73,12 @@ pub fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > 240 {
         return bad("empty or too long");
     }
-    if name.contains('\\') || name.starts_with('/') || name.contains(':') || name.contains('\0') || name.chars().any(|c| c.is_control()) {
+    if name.contains('\\')
+        || name.starts_with('/')
+        || name.contains(':')
+        || name.contains('\0')
+        || name.chars().any(|c| c.is_control())
+    {
         return bad("not a plain relative path");
     }
     for part in name.split('/') {
@@ -75,7 +88,12 @@ pub fn check_name(name: &str) -> Result<(), String> {
         if part.len() > 120 || part.ends_with('.') || part.ends_with(' ') {
             return bad("component too long or ends with a dot or space");
         }
-        let stem = part.split('.').next().unwrap_or("").trim_end_matches(' ').to_lowercase();
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ')
+            .to_lowercase();
         if RESERVED.contains(&stem.as_str()) {
             return bad("reserved name");
         }
@@ -84,12 +102,22 @@ pub fn check_name(name: &str) -> Result<(), String> {
 }
 
 fn simple(s: &str, first: char) -> bool {
-    s.starts_with(first) && s.len() <= 40 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    s.starts_with(first)
+        && s.len() <= 40
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn simple_file(s: &str, exts: &[&str]) -> bool {
-    let Some((stem, ext)) = s.rsplit_once('.') else { return false };
-    !stem.is_empty() && stem.len() <= 80 && stem.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) && exts.contains(&ext)
+    let Some((stem, ext)) = s.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.len() <= 80
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && exts.contains(&ext)
 }
 
 /// The layout nyx writes; nothing else is accepted from a `.nyx` file.
@@ -97,13 +125,23 @@ pub fn allowed(name: &str) -> bool {
     let p: Vec<&str> = name.split('/').collect();
     match p.as_slice() {
         [MANIFEST] | ["workflow.json"] | ["history.jsonl"] | ["notes.md"] | [".gitignore"] => true,
-        ["specs", f] => f.ends_with(".nyx.json") && f.len() < 100 && f.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')),
+        ["specs", f] => {
+            f.ends_with(".nyx.json")
+                && f.len() < 100
+                && f.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        }
         ["analysis", f] => simple_file(f, &["rhai", "py", "md", "txt", "json", "csv"]),
         [e, "experiment.nyx.json"] | [e, "runs.jsonl"] => simple(e, 'e'),
         [e, "runs", r, f] => {
             simple(e, 'e')
                 && simple(r, 'r')
-                && simple_file(f, &["txt", "h5", "hdf5", "json", "csv", "mesh", "png", "nys", "xdmf"])
+                && simple_file(
+                    f,
+                    &[
+                        "txt", "h5", "hdf5", "json", "csv", "mesh", "png", "nys", "xdmf",
+                    ],
+                )
         }
         _ => false,
     }
@@ -127,7 +165,11 @@ fn is_heavy(name: &str) -> bool {
 // ---------------------------------------------------------------------------------------------------------- export
 
 /// Files an export of `level` would contain (relative name, path on disk), sorted by name. `only` restricts to some experiments.
-fn plan(w: &WorkflowDir, level: ShareLevel, only: Option<&[String]>) -> Result<Vec<(String, PathBuf)>, String> {
+fn plan(
+    w: &WorkflowDir,
+    level: ShareLevel,
+    only: Option<&[String]>,
+) -> Result<Vec<(String, PathBuf)>, String> {
     let keep = |eid: &str| only.is_none_or(|o| o.iter().any(|x| x == eid));
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
     for f in ["history.jsonl", "notes.md", ".gitignore"] {
@@ -147,7 +189,11 @@ fn plan(w: &WorkflowDir, level: ShareLevel, only: Option<&[String]>) -> Result<V
         if let Ok(rd) = std::fs::read_dir(&runs_dir) {
             for run in rd.filter_map(|r| r.ok()).filter(|r| r.path().is_dir()) {
                 let rid = run.file_name().to_string_lossy().to_string();
-                for f in std::fs::read_dir(run.path()).map_err(|e| io_err(&run.path(), e))?.filter_map(|f| f.ok()).filter(|f| f.path().is_file()) {
+                for f in std::fs::read_dir(run.path())
+                    .map_err(|e| io_err(&run.path(), e))?
+                    .filter_map(|f| f.ok())
+                    .filter(|f| f.path().is_file())
+                {
                     let name = format!("{}/runs/{rid}/{}", e.id, f.file_name().to_string_lossy());
                     let wanted = match level {
                         ShareLevel::Recipe => !is_heavy(&name),
@@ -161,14 +207,28 @@ fn plan(w: &WorkflowDir, level: ShareLevel, only: Option<&[String]>) -> Result<V
             }
         }
     }
-    let ids: Vec<&str> = w.wf.experiments.iter().filter(|e| keep(&e.id)).map(|e| e.id.as_str()).collect();
-    hashes.extend(w.history().into_iter().filter(|v| ids.contains(&v.experiment.as_str())).flat_map(|v| [Some(v.spec_hash), v.prev_hash]).flatten());
+    let ids: Vec<&str> =
+        w.wf.experiments
+            .iter()
+            .filter(|e| keep(&e.id))
+            .map(|e| e.id.as_str())
+            .collect();
+    hashes.extend(
+        w.history()
+            .into_iter()
+            .filter(|v| ids.contains(&v.experiment.as_str()))
+            .flat_map(|v| [Some(v.spec_hash), v.prev_hash])
+            .flatten(),
+    );
     hashes.sort();
     hashes.dedup();
     for h in hashes {
         let p = w.frozen_path(&h);
         if p.is_file() {
-            files.insert(format!("specs/{}", p.file_name().unwrap().to_string_lossy()), p);
+            files.insert(
+                format!("specs/{}", p.file_name().unwrap().to_string_lossy()),
+                p,
+            );
         }
     }
     let an = w.root.join("analysis");
@@ -185,9 +245,16 @@ fn plan(w: &WorkflowDir, level: ShareLevel, only: Option<&[String]>) -> Result<V
 
 /// Sizes in bytes of the files each level would contain (uncompressed; the zip is smaller), for the Share screen.
 pub fn sizes(w: &WorkflowDir, only: Option<&[String]>) -> Result<[(ShareLevel, u64); 3], String> {
-    let mut out = [(ShareLevel::Recipe, 0), (ShareLevel::Results, 0), (ShareLevel::Meshes, 0)];
+    let mut out = [
+        (ShareLevel::Recipe, 0),
+        (ShareLevel::Results, 0),
+        (ShareLevel::Meshes, 0),
+    ];
     for o in out.iter_mut() {
-        o.1 = plan(w, o.0, only)?.iter().map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
+        o.1 = plan(w, o.0, only)?
+            .iter()
+            .map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
     }
     Ok(out)
 }
@@ -198,7 +265,12 @@ pub fn strip_paths(xml: &str) -> Result<(String, usize), String> {
         match v {
             serde_json::Value::String(s) => {
                 let b = s.as_bytes();
-                let abs = s.starts_with('/') || s.starts_with("\\\\") || (b.len() > 2 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && b[0].is_ascii_alphabetic());
+                let abs = s.starts_with('/')
+                    || s.starts_with("\\\\")
+                    || (b.len() > 2
+                        && b[1] == b':'
+                        && (b[2] == b'\\' || b[2] == b'/')
+                        && b[0].is_ascii_alphabetic());
                 if abs {
                     *s = s.rsplit(['/', '\\']).next().unwrap_or("").to_string();
                     *n += 1;
@@ -209,18 +281,31 @@ pub fn strip_paths(xml: &str) -> Result<(String, usize), String> {
             _ => {}
         }
     }
-        let mut v: serde_json::Value = serde_json::from_str(xml).map_err(|e| format!("not a nyx project: {e}"))?;
-        let mut n = 0;
-        walk(&mut v, &mut n);
-        if n == 0 {
-            return Ok((xml.to_string(), 0));
-        }
-        Ok((serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?, n))
+    let mut v: serde_json::Value =
+        serde_json::from_str(xml).map_err(|e| format!("not a nyx project: {e}"))?;
+    let mut n = 0;
+    walk(&mut v, &mut n);
+    if n == 0 {
+        return Ok((xml.to_string(), 0));
+    }
+    Ok((
+        serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?,
+        n,
+    ))
 }
 
 /// How many personal paths an export would strip (for the "check before sending" panel).
 pub fn count_personal_paths(w: &WorkflowDir) -> usize {
-    plan(w, ShareLevel::Recipe, None).map(|p| p.iter().filter(|(n, _)| n.ends_with(".nyx.json")).filter_map(|(_, f)| std::fs::read_to_string(f).ok()).filter_map(|x| strip_paths(&x).ok()).map(|(_, n)| n).sum()).unwrap_or(0)
+    plan(w, ShareLevel::Recipe, None)
+        .map(|p| {
+            p.iter()
+                .filter(|(n, _)| n.ends_with(".nyx.json"))
+                .filter_map(|(_, f)| std::fs::read_to_string(f).ok())
+                .filter_map(|x| strip_paths(&x).ok())
+                .map(|(_, n)| n)
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 pub struct ExportOptions<'a> {
@@ -244,7 +329,9 @@ fn hash_stream<R: Read>(mut r: R, buf: &mut [u8]) -> std::io::Result<(u64, Strin
         if n == 0 {
             break;
         }
-        total = total.checked_add(n as u64).ok_or_else(|| std::io::Error::other("file size overflowed u64"))?;
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| std::io::Error::other("file size overflowed u64"))?;
         hasher.update(&buf[..n]);
     }
     Ok((total, format!("b3:{}", &hasher.finalize().to_hex()[..32])))
@@ -276,29 +363,64 @@ pub fn export<W: Write + Seek>(w: &WorkflowDir, opt: &ExportOptions, out: W) -> 
     wf.pinned = false;
     wf.scripts_approved = false;
     wf.share = opt.level;
-    sources.push(("workflow.json".into(), ExportSource::Bytes(serde_json::to_string_pretty(&wf).map_err(|e| e.to_string())?.into_bytes())));
+    sources.push((
+        "workflow.json".into(),
+        ExportSource::Bytes(
+            serde_json::to_string_pretty(&wf)
+                .map_err(|e| e.to_string())?
+                .into_bytes(),
+        ),
+    ));
     sources.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut buf = vec![0u8; STREAM_BUF_LEN];
     let mut files = Vec::with_capacity(sources.len());
     for (name, src) in &sources {
         let entry = match src {
-            ExportSource::Bytes(d) => FileEntry { path: name.clone(), size: d.len() as u64, hash: hash_bytes(d) },
+            ExportSource::Bytes(d) => FileEntry {
+                path: name.clone(),
+                size: d.len() as u64,
+                hash: hash_bytes(d),
+            },
             ExportSource::File(path) => {
                 let f = std::fs::File::open(path).map_err(|e| io_err(path, e))?;
                 let (size, hash) = hash_stream(f, &mut buf).map_err(|e| io_err(path, e))?;
-                FileEntry { path: name.clone(), size, hash }
+                FileEntry {
+                    path: name.clone(),
+                    size,
+                    hash,
+                }
             }
         };
         files.push(entry);
     }
-    let expected: BTreeMap<String, (u64, String)> = files.iter().map(|fe| (fe.path.clone(), (fe.size, fe.hash.clone()))).collect();
-    let am = ArchiveManifest { format: FORMAT, kind: "nyx-archive".into(), level: opt.level, nyx_version: env!("CARGO_PKG_VERSION").into(), files };
-    sources.push((MANIFEST.into(), ExportSource::Bytes(serde_json::to_string_pretty(&am).map_err(|e| e.to_string())?.into_bytes())));
+    let expected: BTreeMap<String, (u64, String)> = files
+        .iter()
+        .map(|fe| (fe.path.clone(), (fe.size, fe.hash.clone())))
+        .collect();
+    let am = ArchiveManifest {
+        format: FORMAT,
+        kind: "nyx-archive".into(),
+        level: opt.level,
+        nyx_version: env!("CARGO_PKG_VERSION").into(),
+        files,
+    };
+    sources.push((
+        MANIFEST.into(),
+        ExportSource::Bytes(
+            serde_json::to_string_pretty(&am)
+                .map_err(|e| e.to_string())?
+                .into_bytes(),
+        ),
+    ));
     sources.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut z = zip::ZipWriter::new(out);
-    let base_opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(6)).last_modified_time(zip::DateTime::default()).unix_permissions(0o644);
+    let base_opt = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(6))
+        .last_modified_time(zip::DateTime::default())
+        .unix_permissions(0o644);
     for (name, src) in sources {
         match src {
             ExportSource::Bytes(data) => {
@@ -307,7 +429,9 @@ pub fn export<W: Write + Seek>(w: &WorkflowDir, opt: &ExportOptions, out: W) -> 
                 z.write_all(&data).map_err(|e| e.to_string())?;
             }
             ExportSource::File(path) => {
-                let (exp_size, exp_hash) = expected.get(&name).ok_or_else(|| format!("missing manifest entry for {name}"))?;
+                let (exp_size, exp_hash) = expected
+                    .get(&name)
+                    .ok_or_else(|| format!("missing manifest entry for {name}"))?;
                 let o = base_opt.large_file(*exp_size >= u32::MAX as u64);
                 z.start_file(name, o).map_err(|e| e.to_string())?;
                 let mut f = std::fs::File::open(&path).map_err(|e| io_err(&path, e))?;
@@ -318,7 +442,9 @@ pub fn export<W: Write + Seek>(w: &WorkflowDir, opt: &ExportOptions, out: W) -> 
                     if n == 0 {
                         break;
                     }
-                    written = written.checked_add(n as u64).ok_or_else(|| io_err(&path, "file size overflowed u64"))?;
+                    written = written
+                        .checked_add(n as u64)
+                        .ok_or_else(|| io_err(&path, "file size overflowed u64"))?;
                     hasher.update(&buf[..n]);
                     z.write_all(&buf[..n]).map_err(|e| e.to_string())?;
                 }
@@ -347,7 +473,9 @@ pub fn export_file(w: &WorkflowDir, opt: &ExportOptions, path: &Path) -> Result<
         let mut writer = std::io::BufWriter::new(file);
         export(w, opt, &mut writer)?;
         writer.flush().map_err(|e| io_err(&tmp, e))?;
-        let file = writer.into_inner().map_err(|e| io_err(&tmp, e.into_error()))?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| io_err(&tmp, e.into_error()))?;
         file.metadata().map_err(|e| io_err(&tmp, e))?.len()
     };
     rename_replace(&tmp, path).map_err(|e| io_err(path, e))?;
@@ -398,7 +526,10 @@ fn is_symlink_entry<R: Read>(f: &zip::read::ZipFile<'_, R>) -> bool {
 }
 
 fn count_non_empty_lines(bytes: &[u8]) -> usize {
-    bytes.split(|c| *c == b'\n').filter(|l| !l.is_empty()).count()
+    bytes
+        .split(|c| *c == b'\n')
+        .filter(|l| !l.is_empty())
+        .count()
 }
 
 #[derive(Default)]
@@ -453,12 +584,25 @@ fn stream_entry<R: Read>(
     total: &mut u64,
     buf: &mut [u8],
 ) -> Result<StreamedEntry, StreamStop> {
-    let StreamSpec { name, file_bytes, lim, file_cap, capture_cap, count_lines } = spec;
-    let eff_comp = f.compressed_size().clamp(RATIO_MIN_COMPRESSED, file_bytes.max(RATIO_MIN_COMPRESSED));
+    let StreamSpec {
+        name,
+        file_bytes,
+        lim,
+        file_cap,
+        capture_cap,
+        count_lines,
+    } = spec;
+    let eff_comp = f
+        .compressed_size()
+        .clamp(RATIO_MIN_COMPRESSED, file_bytes.max(RATIO_MIN_COMPRESSED));
     let mut hasher = blake3::Hasher::new();
     let mut n_file = 0u64;
     let mut captured = capture_cap.map(|_| Vec::new());
-    let mut line_counter = if count_lines { Some(LineCounter::default()) } else { None };
+    let mut line_counter = if count_lines {
+        Some(LineCounter::default())
+    } else {
+        None
+    };
     let mut capture_overflowed = false;
 
     loop {
@@ -467,20 +611,35 @@ fn stream_entry<R: Read>(
             break;
         }
         let chunk = &buf[..n];
-        n_file = n_file.checked_add(n as u64).ok_or_else(|| StreamStop::Limit(format!("'{name}' overflowed size limit")))?;
-        *total = total.checked_add(n as u64).ok_or_else(|| StreamStop::Limit(format!("more than {} bytes in all", lim.max_total)))?;
+        n_file = n_file
+            .checked_add(n as u64)
+            .ok_or_else(|| StreamStop::Limit(format!("'{name}' overflowed size limit")))?;
+        *total = total.checked_add(n as u64).ok_or_else(|| {
+            StreamStop::Limit(format!("more than {} bytes in all", lim.max_total))
+        })?;
 
         if n_file > lim.max_file {
-            return Err(StreamStop::Limit(format!("'{name}' is {n_file} bytes; the limit per file is {}", lim.max_file)));
+            return Err(StreamStop::Limit(format!(
+                "'{name}' is {n_file} bytes; the limit per file is {}",
+                lim.max_file
+            )));
         }
         if n_file > file_cap {
-            return Err(StreamStop::Limit(format!("'{name}' is larger than the {file_cap} byte limit")));
+            return Err(StreamStop::Limit(format!(
+                "'{name}' is larger than the {file_cap} byte limit"
+            )));
         }
         if *total > lim.max_total {
-            return Err(StreamStop::Limit(format!("more than {} bytes in all", lim.max_total)));
+            return Err(StreamStop::Limit(format!(
+                "more than {} bytes in all",
+                lim.max_total
+            )));
         }
         if n_file > RATIO_MIN_BYTES && n_file / eff_comp > lim.max_ratio {
-            return Err(StreamStop::Limit(format!("'{name}' is compressed more than {}:1", lim.max_ratio)));
+            return Err(StreamStop::Limit(format!(
+                "'{name}' is compressed more than {}:1",
+                lim.max_ratio
+            )));
         }
 
         hasher.update(chunk);
@@ -496,7 +655,9 @@ fn stream_entry<R: Read>(
                     *out = Vec::new();
                     capture_overflowed = true;
                 } else {
-                    return Err(StreamStop::Limit(format!("'{name}' is larger than the {cap} byte metadata limit")));
+                    return Err(StreamStop::Limit(format!(
+                        "'{name}' is larger than the {cap} byte metadata limit"
+                    )));
                 }
             }
         }
@@ -520,10 +681,21 @@ fn stream_entry<R: Read>(
     })
 }
 
-fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim: &Limits) -> (Inspection, Option<ParsedArchive>) {
-    let mut ins = Inspection { file_bytes, ..Default::default() };
+fn inspect_zip<R: Read + Seek>(
+    z: &mut zip::ZipArchive<R>,
+    file_bytes: u64,
+    lim: &Limits,
+) -> (Inspection, Option<ParsedArchive>) {
+    let mut ins = Inspection {
+        file_bytes,
+        ..Default::default()
+    };
     if z.len() > lim.max_entries {
-        ins.problems.push(format!("{} entries; the limit is {}", z.len(), lim.max_entries));
+        ins.problems.push(format!(
+            "{} entries; the limit is {}",
+            z.len(),
+            lim.max_entries
+        ));
         return (ins, None);
     }
 
@@ -549,7 +721,8 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
             }
         };
         if is_symlink_entry(&f) || f.encrypted() {
-            ins.problems.push(format!("'{name}' is a link or encrypted"));
+            ins.problems
+                .push(format!("'{name}' is a link or encrypted"));
             return (ins, None);
         }
         if f.is_dir() {
@@ -560,7 +733,8 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
             return (ins, None);
         }
         if !allowed(&name) {
-            ins.problems.push(format!("'{name}' is not a file a nyx workflow contains"));
+            ins.problems
+                .push(format!("'{name}' is not a file a nyx workflow contains"));
             return (ins, None);
         }
         if !zip_seen.insert(name.to_ascii_lowercase()) {
@@ -568,22 +742,35 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
             return (ins, None);
         }
         if f.size() > lim.max_file {
-            ins.problems.push(format!("'{name}' is {} bytes; the limit per file is {}", f.size(), lim.max_file));
+            ins.problems.push(format!(
+                "'{name}' is {} bytes; the limit per file is {}",
+                f.size(),
+                lim.max_file
+            ));
             return (ins, None);
         }
-        let eff_comp = f.compressed_size().clamp(RATIO_MIN_COMPRESSED, file_bytes.max(RATIO_MIN_COMPRESSED));
+        let eff_comp = f
+            .compressed_size()
+            .clamp(RATIO_MIN_COMPRESSED, file_bytes.max(RATIO_MIN_COMPRESSED));
         if f.size() > RATIO_MIN_BYTES && f.size() / eff_comp > lim.max_ratio {
-            ins.problems.push(format!("'{name}' is compressed more than {}:1", lim.max_ratio));
+            ins.problems.push(format!(
+                "'{name}' is compressed more than {}:1",
+                lim.max_ratio
+            ));
             return (ins, None);
         }
-        if (file_bytes > 0 && f.compressed_size() > file_bytes) || (f.size() > 0 && f.compressed_size() == 0) {
-            ins.problems.push(format!("'{name}' has an invalid compressed size header"));
+        if (file_bytes > 0 && f.compressed_size() > file_bytes)
+            || (f.size() > 0 && f.compressed_size() == 0)
+        {
+            ins.problems
+                .push(format!("'{name}' has an invalid compressed size header"));
             return (ins, None);
         }
         header_total = match header_total.checked_add(f.size()) {
             Some(t) if t <= lim.max_total => t,
             _ => {
-                ins.problems.push(format!("more than {} bytes in all", lim.max_total));
+                ins.problems
+                    .push(format!("more than {} bytes in all", lim.max_total));
                 return (ins, None);
             }
         };
@@ -595,7 +782,8 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
     }
 
     let Some(m_idx) = manifest_idx else {
-        ins.problems.push(format!("no readable {MANIFEST}: missing from archive"));
+        ins.problems
+            .push(format!("no readable {MANIFEST}: missing from archive"));
         return (ins, None);
     };
 
@@ -638,14 +826,21 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
         }
     };
     if manifest.kind != "nyx-archive" || manifest.format > FORMAT {
-        ins.problems.push(format!("made with a newer nyx (format {}); this one reads format {FORMAT}", manifest.format));
+        ins.problems.push(format!(
+            "made with a newer nyx (format {}); this one reads format {FORMAT}",
+            manifest.format
+        ));
         return (ins, None);
     }
     ins.level = Some(manifest.level);
     ins.nyx_version = manifest.nyx_version.clone();
 
     if manifest.files.len() > lim.max_entries {
-        ins.problems.push(format!("{} entries in manifest; the limit is {}", manifest.files.len(), lim.max_entries));
+        ins.problems.push(format!(
+            "{} entries in manifest; the limit is {}",
+            manifest.files.len(),
+            lim.max_entries
+        ));
         return (ins, None);
     }
 
@@ -656,7 +851,8 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
     let mut manifest_total = 0u64;
     for fe in &manifest.files {
         if fe.path == MANIFEST {
-            ins.problems.push(format!("'{MANIFEST}' cannot be listed in manifest"));
+            ins.problems
+                .push(format!("'{MANIFEST}' cannot be listed in manifest"));
             return (ins, None);
         }
         if let Err(e) = check_name(&fe.path) {
@@ -664,21 +860,29 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
             return (ins, None);
         }
         if !allowed(&fe.path) {
-            ins.problems.push(format!("'{}' is not a file a nyx workflow contains", fe.path));
+            ins.problems.push(format!(
+                "'{}' is not a file a nyx workflow contains",
+                fe.path
+            ));
             return (ins, None);
         }
         if !exact.insert(fe.path.clone()) || !seen.insert(fe.path.to_ascii_lowercase()) {
-            ins.problems.push(format!("'{}' appears twice in manifest", fe.path));
+            ins.problems
+                .push(format!("'{}' appears twice in manifest", fe.path));
             return (ins, None);
         }
         if fe.size > lim.max_file {
-            ins.problems.push(format!("'{}' is {} bytes; the limit per file is {}", fe.path, fe.size, lim.max_file));
+            ins.problems.push(format!(
+                "'{}' is {} bytes; the limit per file is {}",
+                fe.path, fe.size, lim.max_file
+            ));
             return (ins, None);
         }
         manifest_total = match manifest_total.checked_add(fe.size) {
             Some(t) if t <= lim.max_total => t,
             _ => {
-                ins.problems.push(format!("more than {} bytes in all", lim.max_total));
+                ins.problems
+                    .push(format!("more than {} bytes in all", lim.max_total));
                 return (ins, None);
             }
         };
@@ -690,26 +894,33 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
     for name in zip_entries.keys() {
         if !manifest_map.contains_key(name) {
             intact = false;
-            ins.problems.push(format!("'{name}' is in the file but not in its list"));
+            ins.problems
+                .push(format!("'{name}' is in the file but not in its list"));
         }
     }
 
     for fe in manifest_map.values() {
         let Some(&idx) = zip_entries.get(&fe.path) else {
             intact = false;
-            ins.problems.push(format!("'{}' is listed but missing", fe.path));
+            ins.problems
+                .push(format!("'{}' is listed but missing", fe.path));
             continue;
         };
         let mut f = match z.by_index_with_options(idx, read_options()) {
             Ok(f) => f,
             Err(e) => {
                 intact = false;
-                ins.problems.push(format!("'{}' does not match its checksum: {e}", fe.path));
+                ins.problems
+                    .push(format!("'{}' does not match its checksum: {e}", fe.path));
                 continue;
             }
         };
         let (cap_limit, capture_cap, count_lines) = match fe.path.as_str() {
-            "workflow.json" => (WORKFLOW_CAP.min(lim.max_file), Some(WORKFLOW_CAP as usize), false),
+            "workflow.json" => (
+                WORKFLOW_CAP.min(lim.max_file),
+                Some(WORKFLOW_CAP as usize),
+                false,
+            ),
             "history.jsonl" => (lim.max_file, Some(HISTORY_CAP as usize), true),
             _ => (lim.max_file, None, false),
         };
@@ -729,13 +940,15 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
             }
             Err(StreamStop::Io(e)) => {
                 intact = false;
-                ins.problems.push(format!("'{}' does not match its checksum: {e}", fe.path));
+                ins.problems
+                    .push(format!("'{}' does not match its checksum: {e}", fe.path));
                 continue;
             }
         };
         if streamed.bytes != fe.size || streamed.hash != fe.hash {
             intact = false;
-            ins.problems.push(format!("'{}' does not match its checksum", fe.path));
+            ins.problems
+                .push(format!("'{}' does not match its checksum", fe.path));
             continue;
         }
         if fe.path == "workflow.json" {
@@ -747,10 +960,12 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
                 ins.runs = wf.run_count();
                 ins.summary = wf.summary();
                 if wf.nyx > FORMAT {
-                    ins.problems.push(format!("made with a newer nyx (format {})", wf.nyx));
+                    ins.problems
+                        .push(format!("made with a newer nyx (format {})", wf.nyx));
                 }
             } else {
-                ins.problems.push("workflow.json is not a nyx workflow".into());
+                ins.problems
+                    .push("workflow.json is not a nyx workflow".into());
             }
         }
         if fe.path == "history.jsonl" {
@@ -766,7 +981,13 @@ fn inspect_zip<R: Read + Seek>(z: &mut zip::ZipArchive<R>, file_bytes: u64, lim:
     }
     ins.unpacked_bytes = total;
     ins.intact = intact && ins.problems.is_empty();
-    let parsed = if ins.intact { Some(ParsedArchive { files: manifest_map }) } else { None };
+    let parsed = if ins.intact {
+        Some(ParsedArchive {
+            files: manifest_map,
+        })
+    } else {
+        None
+    };
     (ins, parsed)
 }
 
@@ -783,8 +1004,12 @@ pub fn inspect(path: &Path, lim: &Limits) -> Inspection {
     let mut z = match zip::ZipArchive::new(f) {
         Ok(z) => z,
         Err(e) => {
-            let mut ins = Inspection { file_bytes, ..Default::default() };
-            ins.problems.push(io_err(path, format!("not a .nyx file: {e}")));
+            let mut ins = Inspection {
+                file_bytes,
+                ..Default::default()
+            };
+            ins.problems
+                .push(io_err(path, format!("not a .nyx file: {e}")));
             return ins;
         }
     };
@@ -811,7 +1036,8 @@ impl Drop for TempDirGuard {
 pub fn import(path: &Path, workspace: &Path, lim: &Limits) -> Result<WorkflowDir, String> {
     let f = std::fs::File::open(path).map_err(|e| io_err(path, e))?;
     let file_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut z = zip::ZipArchive::new(f).map_err(|e| io_err(path, format!("not a .nyx file: {e}")))?;
+    let mut z =
+        zip::ZipArchive::new(f).map_err(|e| io_err(path, format!("not a .nyx file: {e}")))?;
     let (ins, parsed) = inspect_zip(&mut z, file_bytes, lim);
     let Some(mut parsed) = parsed.filter(|_| ins.problems.is_empty() && ins.intact) else {
         let why = if ins.problems.is_empty() {
@@ -833,20 +1059,29 @@ pub fn import(path: &Path, workspace: &Path, lim: &Limits) -> Result<WorkflowDir
             }
         })
         .transpose()?
-        .ok_or_else(|| io_err(workspace, "could not allocate unique import staging directory"))?;
+        .ok_or_else(|| {
+            io_err(
+                workspace,
+                "could not allocate unique import staging directory",
+            )
+        })?;
     let mut tmp_guard = TempDirGuard(Some(tmp.clone()));
 
     let mut total = 0u64;
     let mut seen = std::collections::HashSet::new();
     let mut buf = vec![0u8; STREAM_BUF_LEN];
     for i in 0..z.len() {
-        let mut f = z.by_index_with_options(i, read_options()).map_err(|e| e.to_string())?;
+        let mut f = z
+            .by_index_with_options(i, read_options())
+            .map_err(|e| e.to_string())?;
         let symlink = is_symlink_entry(&f);
         let encrypted = f.encrypted();
         let is_dir = f.is_dir();
         let name = f.name().map_err(|e| e.to_string())?.into_owned();
         if symlink || encrypted {
-            return Err(format!("'{name}' is a link or encrypted; the file was not opened"));
+            return Err(format!(
+                "'{name}' is a link or encrypted; the file was not opened"
+            ));
         }
         if is_dir {
             continue;
@@ -856,12 +1091,16 @@ pub fn import(path: &Path, workspace: &Path, lim: &Limits) -> Result<WorkflowDir
         }
         check_name(&name)?;
         if !allowed(&name) {
-            return Err(format!("'{name}' is not a file a nyx workflow contains; the file was not opened"));
+            return Err(format!(
+                "'{name}' is not a file a nyx workflow contains; the file was not opened"
+            ));
         }
         if !seen.insert(name.to_ascii_lowercase()) {
             return Err(format!("'{name}' appears twice; the file was not opened"));
         }
-        let fe = parsed.files.remove(&name).ok_or_else(|| format!("'{name}' is not listed in {MANIFEST}; the file was not opened"))?;
+        let fe = parsed.files.remove(&name).ok_or_else(|| {
+            format!("'{name}' is not listed in {MANIFEST}; the file was not opened")
+        })?;
 
         let dest = tmp.join(&name);
         if let Some(d) = dest.parent() {
@@ -871,22 +1110,37 @@ pub fn import(path: &Path, workspace: &Path, lim: &Limits) -> Result<WorkflowDir
         let mut out = open_exclusive_private_file(&dest).map_err(|e| io_err(&dest, e))?;
         let mut hasher = blake3::Hasher::new();
         let mut n_file = 0u64;
-        let eff_comp = f.compressed_size().clamp(RATIO_MIN_COMPRESSED, file_bytes.max(RATIO_MIN_COMPRESSED));
+        let eff_comp = f
+            .compressed_size()
+            .clamp(RATIO_MIN_COMPRESSED, file_bytes.max(RATIO_MIN_COMPRESSED));
         loop {
             let n = f.read(&mut buf).map_err(|e| io_err(&dest, e))?;
             if n == 0 {
                 break;
             }
-            n_file = n_file.checked_add(n as u64).ok_or_else(|| format!("'{name}' overflowed size; the file was not opened"))?;
-            total = total.checked_add(n as u64).ok_or_else(|| format!("more than {} bytes in all; the file was not opened", lim.max_total))?;
+            n_file = n_file
+                .checked_add(n as u64)
+                .ok_or_else(|| format!("'{name}' overflowed size; the file was not opened"))?;
+            total = total.checked_add(n as u64).ok_or_else(|| {
+                format!(
+                    "more than {} bytes in all; the file was not opened",
+                    lim.max_total
+                )
+            })?;
             if n_file > lim.max_file || n_file > fe.size {
                 return Err(format!("'{name}' is larger than its header said ({n_file} > limit per file {}); the file was not opened", lim.max_file));
             }
             if total > lim.max_total {
-                return Err(format!("more than {} bytes in all; the file was not opened", lim.max_total));
+                return Err(format!(
+                    "more than {} bytes in all; the file was not opened",
+                    lim.max_total
+                ));
             }
             if n_file > RATIO_MIN_BYTES && n_file / eff_comp > lim.max_ratio {
-                return Err(format!("'{name}' is compressed more than {}:1; the file was not opened", lim.max_ratio));
+                return Err(format!(
+                    "'{name}' is compressed more than {}:1; the file was not opened",
+                    lim.max_ratio
+                ));
             }
             hasher.update(&buf[..n]);
             out.write_all(&buf[..n]).map_err(|e| io_err(&dest, e))?;
@@ -894,7 +1148,9 @@ pub fn import(path: &Path, workspace: &Path, lim: &Limits) -> Result<WorkflowDir
         out.flush().map_err(|e| io_err(&dest, e))?;
         let hash = format!("b3:{}", &hasher.finalize().to_hex()[..32]);
         if n_file != fe.size || hash != fe.hash {
-            return Err(format!("'{name}' does not match its checksum; the file was not opened"));
+            return Err(format!(
+                "'{name}' does not match its checksum; the file was not opened"
+            ));
         }
     }
     if !parsed.files.is_empty() {
@@ -922,12 +1178,23 @@ mod tests {
     use crate::runs::RunRecord;
 
     fn workflow(ws: &Path) -> WorkflowDir {
-        let mut d = WorkflowDir::create(ws, "SOI TE modes sweep", "gui", &spec_json(5e-7, 4)).unwrap();
+        let mut d =
+            WorkflowDir::create(ws, "SOI TE modes sweep", "gui", &spec_json(5e-7, 4)).unwrap();
         d.set_tags(vec!["soi".into(), "te modes".into()]).unwrap();
         d.set_notes("width sweep").unwrap();
         let spec = d.read_spec("e1").unwrap();
         for i in 0..3 {
-            let r = d.record_run("e1", RunRecord { sec: 0.1, metrics: [("neff_re".to_string(), 2.4 + 0.01 * i as f64)].into(), ..Default::default() }, &spec).unwrap();
+            let r = d
+                .record_run(
+                    "e1",
+                    RunRecord {
+                        sec: 0.1,
+                        metrics: [("neff_re".to_string(), 2.4 + 0.01 * i as f64)].into(),
+                        ..Default::default()
+                    },
+                    &spec,
+                )
+                .unwrap();
             let dir = d.run_dir("e1", &r.id);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("log.txt"), "stage log").unwrap();
@@ -940,11 +1207,18 @@ mod tests {
 
     fn names(bytes: &[u8]) -> Vec<String> {
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-        (0..z.len()).map(|i| z.by_index(i).unwrap().name().unwrap().into_owned()).collect()
+        (0..z.len())
+            .map(|i| z.by_index(i).unwrap().name().unwrap().into_owned())
+            .collect()
     }
 
     fn opt(level: ShareLevel) -> ExportOptions<'static> {
-        ExportOptions { level, only: None, strip_paths: true, exclude: &[] }
+        ExportOptions {
+            level,
+            only: None,
+            strip_paths: true,
+            exclude: &[],
+        }
     }
 
     #[test]
@@ -961,8 +1235,16 @@ mod tests {
         let mut sorted = n.clone();
         sorted.sort();
         assert_eq!(n, sorted, "sorted order");
-        assert!(n.iter().any(|x| x == "e1/runs.jsonl") && n.iter().any(|x| x == "workflow.json") && n.iter().any(|x| x == "analysis/dispersion.rhai") && n.iter().any(|x| x.ends_with("/log.txt")));
-        assert!(!n.iter().any(|x| x.ends_with(".h5")), "recipe has no heavy files: {n:?}");
+        assert!(
+            n.iter().any(|x| x == "e1/runs.jsonl")
+                && n.iter().any(|x| x == "workflow.json")
+                && n.iter().any(|x| x == "analysis/dispersion.rhai")
+                && n.iter().any(|x| x.ends_with("/log.txt"))
+        );
+        assert!(
+            !n.iter().any(|x| x.ends_with(".h5")),
+            "recipe has no heavy files: {n:?}"
+        );
         let r = export_bytes(&d, &opt(ShareLevel::Results)).unwrap();
         assert_eq!(names(&r).iter().filter(|x| x.ends_with(".h5")).count(), 3);
         assert!(r.len() > a.len());
@@ -972,7 +1254,16 @@ mod tests {
         let mut d2 = WorkflowDir::open(&d.root).unwrap();
         d2.fork("e1", "second").unwrap();
         let only = vec!["e1".to_string()];
-        let sub = export_bytes(&d2, &ExportOptions { level: ShareLevel::Recipe, only: Some(&only), strip_paths: true, exclude: &[] }).unwrap();
+        let sub = export_bytes(
+            &d2,
+            &ExportOptions {
+                level: ShareLevel::Recipe,
+                only: Some(&only),
+                strip_paths: true,
+                exclude: &[],
+            },
+        )
+        .unwrap();
         assert!(!names(&sub).iter().any(|x| x.starts_with("e2/")));
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -987,13 +1278,19 @@ mod tests {
         let ins = inspect(&file, &Limits::default());
         assert!(ins.problems.is_empty(), "{:?}", ins.problems);
         assert!(ins.intact);
-        assert_eq!((ins.title.as_str(), ins.experiments, ins.runs, ins.versions), ("SOI TE modes sweep", 1, 3, 1));
+        assert_eq!(
+            (ins.title.as_str(), ins.experiments, ins.runs, ins.versions),
+            ("SOI TE modes sweep", 1, 3, 1)
+        );
         assert_eq!(ins.scripts, ["analysis/dispersion.rhai"]);
         assert_eq!(ins.level, Some(ShareLevel::Recipe));
 
         let inbox = tmp("inbox");
         let mut got = import(&file, &inbox, &Limits::default()).unwrap();
-        assert_ne!(got.wf.id, d.wf.id, "a new id, so the original is never overwritten");
+        assert_ne!(
+            got.wf.id, d.wf.id,
+            "a new id, so the original is never overwritten"
+        );
         assert_eq!(got.wf.origin, "imported");
         assert!(!got.wf.scripts_approved);
         assert_eq!(got.runs("e1").0.len(), 3);
@@ -1003,8 +1300,15 @@ mod tests {
         assert!(!got.digest_is_stale());
         // and it can be shared on: the second export of the import has the same files
         got.touch().unwrap();
-        assert_eq!(names(&export_bytes(&got, &opt(ShareLevel::Recipe)).unwrap()), names(&std::fs::read(&file).unwrap()));
-        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1, "no temporary folder is left behind");
+        assert_eq!(
+            names(&export_bytes(&got, &opt(ShareLevel::Recipe)).unwrap()),
+            names(&std::fs::read(&file).unwrap())
+        );
+        assert_eq!(
+            std::fs::read_dir(&inbox).unwrap().count(),
+            1,
+            "no temporary folder is left behind"
+        );
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&inbox);
     }
@@ -1028,7 +1332,8 @@ mod tests {
         let run_dir = d.run_dir("e1", &rec.id);
         std::fs::create_dir_all(&run_dir).unwrap();
 
-        let nys_bytes = b"nyx.project_new(dim=2, title='prov')\nnyx.solve_run(wait=True)\n".to_vec();
+        let nys_bytes =
+            b"nyx.project_new(dim=2, title='prov')\nnyx.solve_run(wait=True)\n".to_vec();
         let nys_hash = hash_bytes(&nys_bytes);
         let nys_name = format!("script-{}.nys", nys_hash.trim_start_matches("b3:"));
         let xdmf_bytes = b"<?xml version=\"1.0\"?>\n<Xdmf Version=\"3.0\"><Domain><Information Name=\"Note\" Value=\"nyx\"/></Domain></Xdmf>\n".to_vec();
@@ -1047,8 +1352,14 @@ mod tests {
         // Recipe keeps lightweight script provenance (.nys) and log.txt, while excluding heavy results (.h5 + .xdmf)
         let recipe_zip = export_bytes(&d, &opt(ShareLevel::Recipe)).unwrap();
         let recipe_names = names(&recipe_zip);
-        assert!(recipe_names.contains(&rel_nys), "Recipe must preserve .nys provenance: {recipe_names:?}");
-        assert!(!recipe_names.contains(&rel_xdmf), "Recipe must exclude heavy .xdmf index without .h5: {recipe_names:?}");
+        assert!(
+            recipe_names.contains(&rel_nys),
+            "Recipe must preserve .nys provenance: {recipe_names:?}"
+        );
+        assert!(
+            !recipe_names.contains(&rel_xdmf),
+            "Recipe must exclude heavy .xdmf index without .h5: {recipe_names:?}"
+        );
         assert!(!recipe_names.iter().any(|n| n.ends_with("/results.h5")));
 
         // Results keeps .nys, .h5, and .xdmf with exact BLAKE3 manifest hashes and intact round-trip
@@ -1061,10 +1372,21 @@ mod tests {
         let zip_file = std::fs::File::open(&file).unwrap();
         let mut z = zip::ZipArchive::new(zip_file).unwrap();
         let mut m_bytes = Vec::new();
-        z.by_name(MANIFEST).unwrap().read_to_end(&mut m_bytes).unwrap();
+        z.by_name(MANIFEST)
+            .unwrap()
+            .read_to_end(&mut m_bytes)
+            .unwrap();
         let manifest: ArchiveManifest = serde_json::from_slice(&m_bytes).unwrap();
-        let nys_entry = manifest.files.iter().find(|f| f.path == rel_nys).expect("nys in manifest");
-        let xdmf_entry = manifest.files.iter().find(|f| f.path == rel_xdmf).expect("xdmf in manifest");
+        let nys_entry = manifest
+            .files
+            .iter()
+            .find(|f| f.path == rel_nys)
+            .expect("nys in manifest");
+        let xdmf_entry = manifest
+            .files
+            .iter()
+            .find(|f| f.path == rel_xdmf)
+            .expect("xdmf in manifest");
         assert_eq!(nys_entry.hash, nys_hash);
         assert_eq!(xdmf_entry.hash, hash_bytes(&xdmf_bytes));
 
@@ -1098,7 +1420,8 @@ mod tests {
 
     fn build(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
         for (n, d) in entries {
             z.start_file(*n, o).unwrap();
             z.write_all(d).unwrap();
@@ -1114,7 +1437,11 @@ mod tests {
         std::fs::create_dir_all(&inbox).unwrap();
         let r = import(&f, &inbox, lim);
         if r.is_err() {
-            assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0, "a refused file leaves nothing behind");
+            assert_eq!(
+                std::fs::read_dir(&inbox).unwrap().count(),
+                0,
+                "a refused file leaves nothing behind"
+            );
         }
         let _ = std::fs::remove_dir_all(&ws);
         r
@@ -1122,17 +1449,43 @@ mod tests {
 
     #[test]
     fn zip_slip_and_odd_names_are_refused() {
-        for bad in ["../evil.txt", "e1/../../evil.txt", "/etc/passwd", "C:/evil.txt", "e1\\runs.jsonl", "e1/runs/r1_a/con.txt", "..", "a//b", "nul.txt", "e1/runs.jsonl "] {
+        for bad in [
+            "../evil.txt",
+            "e1/../../evil.txt",
+            "/etc/passwd",
+            "C:/evil.txt",
+            "e1\\runs.jsonl",
+            "e1/runs/r1_a/con.txt",
+            "..",
+            "a//b",
+            "nul.txt",
+            "e1/runs.jsonl ",
+        ] {
             assert!(check_name(bad).is_err(), "{bad} must be refused");
             let bytes = build(&[(bad, b"x".to_vec())]);
-            let err = try_open(&bytes, &Limits::default()).err().unwrap_or_else(|| panic!("{bad} was accepted"));
-            assert!(err.contains("unsafe") || err.contains("not a file") || err.contains("not opened"), "{bad}: {err}");
+            let err = try_open(&bytes, &Limits::default())
+                .err()
+                .unwrap_or_else(|| panic!("{bad} was accepted"));
+            assert!(
+                err.contains("unsafe") || err.contains("not a file") || err.contains("not opened"),
+                "{bad}: {err}"
+            );
         }
         assert!(check_name("con .txt").is_err(), "con .txt must be refused");
-        assert!(check_name("NUL   .json").is_err(), "NUL   .json must be refused");
+        assert!(
+            check_name("NUL   .json").is_err(),
+            "NUL   .json must be refused"
+        );
         assert!(check_name("e1/runs/r0001_abc/log.txt").is_ok());
         // names that are fine as paths but not part of a workflow are refused too
-        for odd in ["evil.exe", "e1/evil.dll", "specs/../x.nyx.json", "e1/runs/r1_a/x.exe", "workflow.json.bak", "analysis/run.bat"] {
+        for odd in [
+            "evil.exe",
+            "e1/evil.dll",
+            "specs/../x.nyx.json",
+            "e1/runs/r1_a/x.exe",
+            "workflow.json.bak",
+            "analysis/run.bat",
+        ] {
             assert!(!allowed(odd), "{odd}");
         }
         // case-insensitive duplicates would overwrite each other on Windows
@@ -1146,31 +1499,88 @@ mod tests {
         let d = workflow(&ws);
         let good = export_bytes(&d, &opt(ShareLevel::Recipe)).unwrap();
         assert!(try_open(&good, &Limits::default()).is_ok());
-        assert!(try_open(&good, &Limits { max_entries: 3, ..Default::default() }).unwrap_err().contains("entries"));
-        assert!(try_open(&good, &Limits { max_file: 10, ..Default::default() }).unwrap_err().contains("limit per file"));
-        assert!(try_open(&good, &Limits { max_total: 100, ..Default::default() }).unwrap_err().contains("in all"));
+        assert!(try_open(
+            &good,
+            &Limits {
+                max_entries: 3,
+                ..Default::default()
+            }
+        )
+        .unwrap_err()
+        .contains("entries"));
+        assert!(try_open(
+            &good,
+            &Limits {
+                max_file: 10,
+                ..Default::default()
+            }
+        )
+        .unwrap_err()
+        .contains("limit per file"));
+        assert!(try_open(
+            &good,
+            &Limits {
+                max_total: 100,
+                ..Default::default()
+            }
+        )
+        .unwrap_err()
+        .contains("in all"));
         // a zip bomb: 8 MiB of zeros is a tiny file; the ratio cap refuses it
         let bomb = build(&[("notes.md", vec![0u8; 8 << 20])]);
         assert!(bomb.len() < 20_000);
-        assert!(try_open(&bomb, &Limits { max_ratio: 100, ..Default::default() }).unwrap_err().contains("compressed more than"));
+        assert!(try_open(
+            &bomb,
+            &Limits {
+                max_ratio: 100,
+                ..Default::default()
+            }
+        )
+        .unwrap_err()
+        .contains("compressed more than"));
         // a changed byte inside a stored file is not an intact file
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(good.clone())).unwrap();
-        let mut entries: Vec<(String, Vec<u8>)> = (0..z.len()).map(|i| { let mut f = z.by_index(i).unwrap(); let mut b = vec![]; f.read_to_end(&mut b).unwrap(); (f.name().unwrap().into_owned(), b) }).collect();
+        let mut entries: Vec<(String, Vec<u8>)> = (0..z.len())
+            .map(|i| {
+                let mut f = z.by_index(i).unwrap();
+                let mut b = vec![];
+                f.read_to_end(&mut b).unwrap();
+                (f.name().unwrap().into_owned(), b)
+            })
+            .collect();
         for e in entries.iter_mut() {
             if e.0 == "notes.md" {
                 e.1 = b"tampered".to_vec();
             }
         }
-        let refs: Vec<(&str, Vec<u8>)> = entries.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        let refs: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.clone()))
+            .collect();
         let err = try_open(&build(&refs), &Limits::default()).unwrap_err();
         assert!(err.contains("checksum"), "{err}");
         // not a zip at all
         assert!(try_open(b"hello", &Limits::default()).is_err());
         // a file from a newer format
-        let mut m: serde_json::Value = serde_json::from_slice(&entries.iter().find(|e| e.0 == MANIFEST).unwrap().1).unwrap();
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&entries.iter().find(|e| e.0 == MANIFEST).unwrap().1).unwrap();
         m["format"] = 99.into();
-        let refs2: Vec<(&str, Vec<u8>)> = entries.iter().map(|(n, b)| (n.as_str(), if n == MANIFEST { serde_json::to_vec(&m).unwrap() } else { b.clone() })).collect();
-        assert!(try_open(&build(&refs2), &Limits::default()).unwrap_err().contains("newer nyx"));
+        let refs2: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(n, b)| {
+                (
+                    n.as_str(),
+                    if n == MANIFEST {
+                        serde_json::to_vec(&m).unwrap()
+                    } else {
+                        b.clone()
+                    },
+                )
+            })
+            .collect();
+        assert!(try_open(&build(&refs2), &Limits::default())
+            .unwrap_err()
+            .contains("newer nyx"));
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -1186,7 +1596,14 @@ mod tests {
             .collect()
     }
 
-    fn patch_zip64_sizes(zip: &mut [u8], entry_name: &str, new_uncomp: Option<u64>, new_comp: Option<u64>, patch_lfh: bool, patch_cd: bool) {
+    fn patch_zip64_sizes(
+        zip: &mut [u8],
+        entry_name: &str,
+        new_uncomp: Option<u64>,
+        new_comp: Option<u64>,
+        patch_lfh: bool,
+        patch_cd: bool,
+    ) {
         let name_bytes = entry_name.as_bytes();
         let mut pos = 0usize;
         while pos + 4 <= zip.len() {
@@ -1196,7 +1613,9 @@ mod tests {
                 let extra_len = u16::from_le_bytes([zip[pos + 28], zip[pos + 29]]) as usize;
                 let name_start = pos + 30;
                 let extra_start = name_start + fname_len;
-                if extra_start + extra_len <= zip.len() && &zip[name_start..extra_start] == name_bytes {
+                if extra_start + extra_len <= zip.len()
+                    && &zip[name_start..extra_start] == name_bytes
+                {
                     let mut cur = extra_start;
                     while cur + 4 <= extra_start + extra_len {
                         let tag = u16::from_le_bytes([zip[cur], zip[cur + 1]]);
@@ -1217,7 +1636,9 @@ mod tests {
                 let extra_len = u16::from_le_bytes([zip[pos + 30], zip[pos + 31]]) as usize;
                 let name_start = pos + 46;
                 let extra_start = name_start + fname_len;
-                if extra_start + extra_len <= zip.len() && &zip[name_start..extra_start] == name_bytes {
+                if extra_start + extra_len <= zip.len()
+                    && &zip[name_start..extra_start] == name_bytes
+                {
                     let mut cur = extra_start;
                     while cur + 4 <= extra_start + extra_len {
                         let tag = u16::from_le_bytes([zip[cur], zip[cur + 1]]);
@@ -1238,7 +1659,14 @@ mod tests {
         }
     }
 
-    fn patch_zip32_sizes(zip: &mut [u8], entry_name: &str, new_uncomp: Option<u32>, new_comp: Option<u32>, patch_lfh: bool, patch_cd: bool) {
+    fn patch_zip32_sizes(
+        zip: &mut [u8],
+        entry_name: &str,
+        new_uncomp: Option<u32>,
+        new_comp: Option<u32>,
+        patch_lfh: bool,
+        patch_cd: bool,
+    ) {
         let name_bytes = entry_name.as_bytes();
         let mut pos = 0usize;
         while pos + 4 <= zip.len() {
@@ -1246,7 +1674,9 @@ mod tests {
             if patch_lfh && sig == [0x50, 0x4b, 0x03, 0x04] && pos + 30 <= zip.len() {
                 let fname_len = u16::from_le_bytes([zip[pos + 26], zip[pos + 27]]) as usize;
                 let name_start = pos + 30;
-                if name_start + fname_len <= zip.len() && &zip[name_start..name_start + fname_len] == name_bytes {
+                if name_start + fname_len <= zip.len()
+                    && &zip[name_start..name_start + fname_len] == name_bytes
+                {
                     if let Some(c) = new_comp {
                         zip[pos + 18..pos + 22].copy_from_slice(&c.to_le_bytes());
                     }
@@ -1257,7 +1687,9 @@ mod tests {
             } else if patch_cd && sig == [0x50, 0x4b, 0x01, 0x02] && pos + 46 <= zip.len() {
                 let fname_len = u16::from_le_bytes([zip[pos + 28], zip[pos + 29]]) as usize;
                 let name_start = pos + 46;
-                if name_start + fname_len <= zip.len() && &zip[name_start..name_start + fname_len] == name_bytes {
+                if name_start + fname_len <= zip.len()
+                    && &zip[name_start..name_start + fname_len] == name_bytes
+                {
                     if let Some(c) = new_comp {
                         zip[pos + 20..pos + 24].copy_from_slice(&c.to_le_bytes());
                     }
@@ -1276,8 +1708,14 @@ mod tests {
         let d = workflow(&ws);
         let good = export_bytes(&d, &opt(ShareLevel::Recipe)).unwrap();
         let entries = unpack_entries(&good);
-        let base_manifest: ArchiveManifest = serde_json::from_slice(&entries.iter().find(|e| e.0 == MANIFEST).unwrap().1).unwrap();
-        let target_fe = base_manifest.files.iter().find(|f| f.path == "notes.md").unwrap().clone();
+        let base_manifest: ArchiveManifest =
+            serde_json::from_slice(&entries.iter().find(|e| e.0 == MANIFEST).unwrap().1).unwrap();
+        let target_fe = base_manifest
+            .files
+            .iter()
+            .find(|f| f.path == "notes.md")
+            .unwrap()
+            .clone();
 
         // Exact duplicate amplification in manifest.files
         let mut exact_dup = base_manifest.clone();
@@ -1285,18 +1723,53 @@ mod tests {
             exact_dup.files.push(target_fe.clone());
         }
         let m_bytes = serde_json::to_vec(&exact_dup).unwrap();
-        let refs: Vec<(&str, Vec<u8>)> = entries.iter().map(|(n, b)| (n.as_str(), if n == MANIFEST { m_bytes.clone() } else { b.clone() })).collect();
+        let refs: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(n, b)| {
+                (
+                    n.as_str(),
+                    if n == MANIFEST {
+                        m_bytes.clone()
+                    } else {
+                        b.clone()
+                    },
+                )
+            })
+            .collect();
         let err = try_open(&build(&refs), &Limits::default()).unwrap_err();
         assert!(err.contains("twice") && err.contains("not opened"), "{err}");
 
         // Case-only duplicate in manifest.files (use allowed path with mixed case)
-        let script_fe = base_manifest.files.iter().find(|f| f.path == "analysis/dispersion.rhai").unwrap().clone();
+        let script_fe = base_manifest
+            .files
+            .iter()
+            .find(|f| f.path == "analysis/dispersion.rhai")
+            .unwrap()
+            .clone();
         let mut ci_dup = base_manifest.clone();
-        ci_dup.files.push(FileEntry { path: "analysis/DISPERSION.rhai".into(), ..script_fe });
+        ci_dup.files.push(FileEntry {
+            path: "analysis/DISPERSION.rhai".into(),
+            ..script_fe
+        });
         let m_ci_bytes = serde_json::to_vec(&ci_dup).unwrap();
-        let refs_ci: Vec<(&str, Vec<u8>)> = entries.iter().map(|(n, b)| (n.as_str(), if n == MANIFEST { m_ci_bytes.clone() } else { b.clone() })).collect();
+        let refs_ci: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(n, b)| {
+                (
+                    n.as_str(),
+                    if n == MANIFEST {
+                        m_ci_bytes.clone()
+                    } else {
+                        b.clone()
+                    },
+                )
+            })
+            .collect();
         let err_ci = try_open(&build(&refs_ci), &Limits::default()).unwrap_err();
-        assert!(err_ci.contains("twice") && err_ci.contains("not opened"), "{err_ci}");
+        assert!(
+            err_ci.contains("twice") && err_ci.contains("not opened"),
+            "{err_ci}"
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1318,32 +1791,77 @@ mod tests {
         let bomb_zip64_raw = zw.finish().unwrap().into_inner();
 
         let mut bomb_half_max = bomb_zip64_raw.clone();
-        patch_zip64_sizes(&mut bomb_half_max, "notes.md", None, Some(u64::MAX / 2), true, true);
-        let err_bomb = try_open(&bomb_half_max, &Limits { max_ratio: 100, ..Default::default() }).unwrap_err();
+        patch_zip64_sizes(
+            &mut bomb_half_max,
+            "notes.md",
+            None,
+            Some(u64::MAX / 2),
+            true,
+            true,
+        );
+        let err_bomb = try_open(
+            &bomb_half_max,
+            &Limits {
+                max_ratio: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert!(err_bomb.contains("compressed more than"), "{err_bomb}");
 
         let mut bomb_u64_max = bomb_zip64_raw;
-        patch_zip64_sizes(&mut bomb_u64_max, "notes.md", None, Some(u64::MAX), true, true);
-        assert!(try_open(&bomb_u64_max, &Limits { max_ratio: 100, ..Default::default() }).is_err());
+        patch_zip64_sizes(
+            &mut bomb_u64_max,
+            "notes.md",
+            None,
+            Some(u64::MAX),
+            true,
+            true,
+        );
+        assert!(try_open(
+            &bomb_u64_max,
+            &Limits {
+                max_ratio: 100,
+                ..Default::default()
+            }
+        )
+        .is_err());
 
         // 2. Valid archive with ZIP64 compressed_size forged to u64::MAX and (u64::MAX / 2) on notes.md
         let mut zw_norm = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (n, b) in &entries {
             let opt = if n == "notes.md" {
-                zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).large_file(true)
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .large_file(true)
             } else {
-                zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
             };
             zw_norm.start_file(n, opt).unwrap();
             zw_norm.write_all(b).unwrap();
         }
         let norm_zip64 = zw_norm.finish().unwrap().into_inner();
         let mut forged_max = norm_zip64.clone();
-        patch_zip64_sizes(&mut forged_max, "notes.md", None, Some(u64::MAX), true, true);
+        patch_zip64_sizes(
+            &mut forged_max,
+            "notes.md",
+            None,
+            Some(u64::MAX),
+            true,
+            true,
+        );
         assert!(try_open(&forged_max, &Limits::default()).is_err());
 
         let mut forged_huge = norm_zip64;
-        patch_zip64_sizes(&mut forged_huge, "notes.md", None, Some(u64::MAX / 2), true, true);
+        patch_zip64_sizes(
+            &mut forged_huge,
+            "notes.md",
+            None,
+            Some(u64::MAX / 2),
+            true,
+            true,
+        );
         assert!(try_open(&forged_huge, &Limits::default()).is_err());
 
         // 3. Valid archive with compressed_size forged to 0 on non-empty notes.md
@@ -1368,7 +1886,8 @@ mod tests {
                 *b = bomb_payload.clone();
             }
         }
-        let mut m: ArchiveManifest = serde_json::from_slice(&entries.iter().find(|e| e.0 == MANIFEST).unwrap().1).unwrap();
+        let mut m: ArchiveManifest =
+            serde_json::from_slice(&entries.iter().find(|e| e.0 == MANIFEST).unwrap().1).unwrap();
         for fe in &mut m.files {
             if fe.path == "notes.md" {
                 fe.size = 100;
@@ -1381,11 +1900,17 @@ mod tests {
                 *b = m_bytes.clone();
             }
         }
-        let refs: Vec<(&str, Vec<u8>)> = entries.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        let refs: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.clone()))
+            .collect();
         let mut zip_bytes = build(&refs);
         patch_zip32_sizes(&mut zip_bytes, "notes.md", Some(100), None, true, true);
 
-        let tight = Limits { max_file: 64 * 1024, ..Default::default() };
+        let tight = Limits {
+            max_file: 64 * 1024,
+            ..Default::default()
+        };
         let nyx_path = ws.join("small_hdr_bomb.nyx");
         std::fs::write(&nyx_path, &zip_bytes).unwrap();
         let ins = inspect(&nyx_path, &tight);
@@ -1401,18 +1926,41 @@ mod tests {
         let d = workflow(&ws);
         let good = export_bytes(&d, &opt(ShareLevel::Recipe)).unwrap();
         let entries = unpack_entries(&good);
-        let base_manifest: ArchiveManifest = serde_json::from_slice(&entries.iter().find(|e| e.0 == MANIFEST).unwrap().1).unwrap();
+        let base_manifest: ArchiveManifest =
+            serde_json::from_slice(&entries.iter().find(|e| e.0 == MANIFEST).unwrap().1).unwrap();
 
         // 1. Disallowed path even when listed in manifest with matching BLAKE3 hash
         let evil_bytes = b"MZ".to_vec();
         let mut m_evil = base_manifest.clone();
-        m_evil.files.push(FileEntry { path: "evil.exe".into(), size: evil_bytes.len() as u64, hash: hash_bytes(&evil_bytes) });
+        m_evil.files.push(FileEntry {
+            path: "evil.exe".into(),
+            size: evil_bytes.len() as u64,
+            hash: hash_bytes(&evil_bytes),
+        });
         let m_evil_bytes = serde_json::to_vec(&m_evil).unwrap();
-        let mut evil_entries: Vec<(String, Vec<u8>)> = entries.iter().map(|(n, b)| (n.clone(), if n == MANIFEST { m_evil_bytes.clone() } else { b.clone() })).collect();
+        let mut evil_entries: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .map(|(n, b)| {
+                (
+                    n.clone(),
+                    if n == MANIFEST {
+                        m_evil_bytes.clone()
+                    } else {
+                        b.clone()
+                    },
+                )
+            })
+            .collect();
         evil_entries.push(("evil.exe".into(), evil_bytes));
-        let refs_evil: Vec<(&str, Vec<u8>)> = evil_entries.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        let refs_evil: Vec<(&str, Vec<u8>)> = evil_entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.clone()))
+            .collect();
         let err_evil = try_open(&build(&refs_evil), &Limits::default()).unwrap_err();
-        assert!(err_evil.contains("not a file a nyx workflow contains"), "{err_evil}");
+        assert!(
+            err_evil.contains("not a file a nyx workflow contains"),
+            "{err_evil}"
+        );
 
         // 2. Symlink entry inside ZIP even when listed in manifest with matching BLAKE3 hash
         let link_target = "/etc/passwd";
@@ -1425,10 +1973,16 @@ mod tests {
         }
         let m_sym_bytes = serde_json::to_vec(&m_sym).unwrap();
         let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
         for (n, b) in &entries {
             if n == "notes.md" {
-                zw.add_symlink("notes.md", link_target, zip::write::SimpleFileOptions::default()).unwrap();
+                zw.add_symlink(
+                    "notes.md",
+                    link_target,
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
             } else if n == MANIFEST {
                 zw.start_file(n, o).unwrap();
                 zw.write_all(&m_sym_bytes).unwrap();
@@ -1454,7 +2008,10 @@ mod tests {
         let written = export_file(&d, &opt(ShareLevel::Results), &out_file).unwrap();
         assert_eq!(written, bytes.len() as u64);
         assert_eq!(std::fs::read(&out_file).unwrap(), bytes);
-        let dir_entries: Vec<_> = std::fs::read_dir(&out_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let dir_entries: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         assert_eq!(dir_entries, ["out.nyx"]);
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1484,14 +2041,20 @@ mod tests {
         create_private_dir_all(&pre_stale).unwrap();
         let imported = import(&file, &inbox, &Limits::default()).unwrap();
         assert!(imported.root.is_dir());
-        assert!(pre_stale.is_dir(), "pre-existing .import-stale must not be touched");
+        assert!(
+            pre_stale.is_dir(),
+            "pre-existing .import-stale must not be touched"
+        );
         let import_dirs: Vec<_> = std::fs::read_dir(&inbox)
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with(".import-") && n != ".import-stale")
             .collect();
-        assert!(import_dirs.is_empty(), "leftover .import-<token> dirs: {import_dirs:?}");
+        assert!(
+            import_dirs.is_empty(),
+            "leftover .import-<token> dirs: {import_dirs:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1510,14 +2073,45 @@ mod tests {
         let wf = workflow(&src_ws);
         let personal_nyx = base.join("personal_exports/out.nyx");
         export_file(&wf, &opt(ShareLevel::Recipe), &personal_nyx).unwrap();
-        assert_eq!(std::fs::metadata(personal_nyx.parent().unwrap()).unwrap().permissions().mode() & 0o7777, 0o700);
-        assert_eq!(std::fs::metadata(&personal_nyx).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::metadata(personal_nyx.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&personal_nyx)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
 
         let personal_inbox = base.join("personal_inbox");
         let imp_p = import(&personal_nyx, &personal_inbox, &Limits::default()).unwrap();
-        assert_eq!(std::fs::metadata(&imp_p.root).unwrap().permissions().mode() & 0o7777, 0o700);
-        assert_eq!(std::fs::metadata(imp_p.manifest_path()).unwrap().permissions().mode() & 0o7777, 0o600);
-        assert_eq!(std::fs::metadata(imp_p.root.join("notes.md")).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&imp_p.root).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(imp_p.manifest_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(imp_p.root.join("notes.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
 
         let shared_root = base.join("shared_root");
         std::fs::create_dir(&shared_root).unwrap();
@@ -1525,14 +2119,41 @@ mod tests {
 
         let shared_nyx = shared_root.join("exports/out.nyx");
         export_file(&wf, &opt(ShareLevel::Recipe), &shared_nyx).unwrap();
-        assert_eq!(std::fs::metadata(shared_nyx.parent().unwrap()).unwrap().permissions().mode() & 0o7777, 0o2770);
-        assert_eq!(std::fs::metadata(&shared_nyx).unwrap().permissions().mode() & 0o7777, 0o660);
+        assert_eq!(
+            std::fs::metadata(shared_nyx.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o2770
+        );
+        assert_eq!(
+            std::fs::metadata(&shared_nyx).unwrap().permissions().mode() & 0o7777,
+            0o660
+        );
 
         let shared_inbox = shared_root.join("inbox");
         let imp_s = import(&shared_nyx, &shared_inbox, &Limits::default()).unwrap();
-        assert_eq!(std::fs::metadata(&imp_s.root).unwrap().permissions().mode() & 0o7777, 0o2770);
-        assert_eq!(std::fs::metadata(imp_s.manifest_path()).unwrap().permissions().mode() & 0o7777, 0o660);
-        assert_eq!(std::fs::metadata(imp_s.root.join("notes.md")).unwrap().permissions().mode() & 0o7777, 0o660);
+        assert_eq!(
+            std::fs::metadata(&imp_s.root).unwrap().permissions().mode() & 0o7777,
+            0o2770
+        );
+        assert_eq!(
+            std::fs::metadata(imp_s.manifest_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o660
+        );
+        assert_eq!(
+            std::fs::metadata(imp_s.root.join("notes.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o660
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1540,7 +2161,14 @@ mod tests {
 
 /// The scripts a share would carry (relative names under `analysis/`).
 pub fn scripts_of(w: &WorkflowDir) -> Vec<String> {
-    plan(w, ShareLevel::Recipe, None).map(|p| p.into_iter().map(|(n, _)| n).filter(|n| is_script(n)).collect()).unwrap_or_default()
+    plan(w, ShareLevel::Recipe, None)
+        .map(|p| {
+            p.into_iter()
+                .map(|(n, _)| n)
+                .filter(|n| is_script(n))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1556,9 +2184,23 @@ mod exclude_tests {
         std::fs::write(d.root.join("analysis/a.py"), "print(1)").unwrap();
         assert_eq!(scripts_of(&d), ["analysis/a.py"]);
         let ex = vec!["analysis/a.py".to_string()];
-        let b = export_bytes(&d, &ExportOptions { level: ShareLevel::Recipe, only: None, strip_paths: true, exclude: &ex }).unwrap();
+        let b = export_bytes(
+            &d,
+            &ExportOptions {
+                level: ShareLevel::Recipe,
+                only: None,
+                strip_paths: true,
+                exclude: &ex,
+            },
+        )
+        .unwrap();
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(b)).unwrap();
-        assert!((0..z.len()).all(|i| !z.by_index(i).unwrap().name().unwrap().starts_with("analysis/")));
+        assert!((0..z.len()).all(|i| !z
+            .by_index(i)
+            .unwrap()
+            .name()
+            .unwrap()
+            .starts_with("analysis/")));
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

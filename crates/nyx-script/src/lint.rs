@@ -17,7 +17,11 @@ use serde_json::Value;
 
 /// 1-based source line number for a UTF-8 byte offset.
 fn line_of(src: &str, offset: usize) -> usize {
-    src[..offset.min(src.len())].bytes().filter(|&b| b == b'\n').count() + 1
+    src[..offset.min(src.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1
 }
 
 /// Levenshtein edit distance between two strings (character-level).
@@ -38,7 +42,10 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 /// Closest candidate in `candidates` (lowercase distance primary, exact distance tie-breaker).
-fn closest<'a>(needle: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<(&'a str, usize)> {
+fn closest<'a>(
+    needle: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<(&'a str, usize)> {
     let needle_low = needle.to_lowercase();
     let mut best: Option<(&'a str, usize, usize)> = None;
     for cand in candidates {
@@ -59,8 +66,16 @@ fn closest<'a>(needle: &str, candidates: impl IntoIterator<Item = &'a str>) -> O
 /// Returns `None` if no string enum applies or if an unconstrained `"string"` branch exists.
 fn string_enum(schema: &Value) -> Option<Vec<String>> {
     if let Some(arr) = schema.get("enum").and_then(Value::as_array) {
-        let choices: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
-        return if choices.is_empty() { None } else { Some(choices) };
+        let choices: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        return if choices.is_empty() {
+            None
+        } else {
+            Some(choices)
+        };
     }
     if let Some(alts) = schema.get("oneOf").and_then(Value::as_array) {
         let mut choices = Vec::new();
@@ -72,7 +87,11 @@ fn string_enum(schema: &Value) -> Option<Vec<String>> {
                 choices.extend(arr.iter().filter_map(Value::as_str).map(str::to_string));
             }
         }
-        return if choices.is_empty() { None } else { Some(choices) };
+        return if choices.is_empty() {
+            None
+        } else {
+            Some(choices)
+        };
     }
     None
 }
@@ -105,7 +124,14 @@ impl Linter<'_> {
         }
     }
 
-    fn check_enum(&mut self, cmd: &str, param: &str, param_schema: &Value, val: &str, offset: usize) {
+    fn check_enum(
+        &mut self,
+        cmd: &str,
+        param: &str,
+        param_schema: &Value,
+        val: &str,
+        offset: usize,
+    ) {
         if self.in_try_body > 0 {
             return;
         }
@@ -123,14 +149,24 @@ impl Linter<'_> {
         let hint = closest(val, choices.iter().map(String::as_str))
             .map(|(best, _)| format!("; did you mean '{best}'?"))
             .unwrap_or_default();
-        let valid = choices.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", ");
+        let valid = choices
+            .iter()
+            .map(|c| format!("'{c}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
         self.push(format!(
             "{}:{line}: invalid value '{val}' for `{param}` in `nyx.{cmd}`{hint} (expected one of: {valid})",
             self.name
         ));
     }
 
-    fn check_unknown_kwarg(&mut self, cmd: &str, kw: &str, props: Option<&serde_json::Map<String, Value>>, offset: usize) {
+    fn check_unknown_kwarg(
+        &mut self,
+        cmd: &str,
+        kw: &str,
+        props: Option<&serde_json::Map<String, Value>>,
+        offset: usize,
+    ) {
         let line = line_of(self.src, offset);
         let hint = props
             .and_then(|p| closest(kw, p.keys().map(String::as_str)))
@@ -142,7 +178,14 @@ impl Linter<'_> {
         ));
     }
 
-    fn check_call(&mut self, cmd: &str, is_aio: bool, is_call_wrapper: bool, arguments: &Arguments, offset: usize) {
+    fn check_call(
+        &mut self,
+        cmd: &str,
+        is_aio: bool,
+        is_call_wrapper: bool,
+        arguments: &Arguments,
+        offset: usize,
+    ) {
         let Some(desc) = self.catalog.get(cmd) else {
             let line = line_of(self.src, offset);
             let prefix = if is_aio { "aio." } else { "" };
@@ -150,12 +193,19 @@ impl Linter<'_> {
                 .filter(|(_, dist)| *dist <= 3)
                 .map(|(best, _)| format!("; did you mean `nyx.{prefix}{best}`?"))
                 .unwrap_or_default();
-            self.push(format!("{}:{line}: unknown command `nyx.{prefix}{cmd}`{hint}", self.name));
+            self.push(format!(
+                "{}:{line}: unknown command `nyx.{prefix}{cmd}`{hint}",
+                self.name
+            ));
             return;
         };
 
         let props = desc.schema.get("properties").and_then(Value::as_object);
-        let allow_additional = desc.schema.get("additionalProperties").and_then(Value::as_bool) == Some(true);
+        let allow_additional = desc
+            .schema
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            == Some(true);
         let has_kw_splat = arguments.keywords.iter().any(|k| k.arg.is_none());
 
         for k in &arguments.keywords {
@@ -166,7 +216,13 @@ impl Linter<'_> {
             let k_offset = k.range.start().to_usize();
             if let Some(param_schema) = props.and_then(|p| p.get(param)) {
                 if let Expr::StringLiteral(s) = &k.value {
-                    self.check_enum(cmd, param, param_schema, s.value.to_str(), s.range().start().to_usize());
+                    self.check_enum(
+                        cmd,
+                        param,
+                        param_schema,
+                        s.value.to_str(),
+                        s.range().start().to_usize(),
+                    );
                 }
             } else if !allow_additional && !has_kw_splat {
                 self.check_unknown_kwarg(cmd, param, props, k_offset);
@@ -186,7 +242,13 @@ impl Linter<'_> {
                     let k_offset = key_lit.range().start().to_usize();
                     if let Some(param_schema) = props.and_then(|p| p.get(param)) {
                         if let Expr::StringLiteral(val_lit) = &item.value {
-                            self.check_enum(cmd, param, param_schema, val_lit.value.to_str(), val_lit.range().start().to_usize());
+                            self.check_enum(
+                                cmd,
+                                param,
+                                param_schema,
+                                val_lit.value.to_str(),
+                                val_lit.range().start().to_usize(),
+                            );
                         }
                     } else if !allow_additional && !has_dict_splat {
                         self.check_unknown_kwarg(cmd, param, props, k_offset);
@@ -228,14 +290,22 @@ impl<'a> Visitor<'a> for Linter<'_> {
                         let attr = outer.attr.as_str();
                         if attr == "call" {
                             if let Some(Expr::StringLiteral(s)) = c.arguments.args.first() {
-                                self.check_call(s.value.to_str(), false, true, &c.arguments, offset);
+                                self.check_call(
+                                    s.value.to_str(),
+                                    false,
+                                    true,
+                                    &c.arguments,
+                                    offset,
+                                );
                             }
                         } else if attr != "aio" {
                             self.check_call(attr, false, false, &c.arguments, offset);
                         }
                     }
                 } else if let Expr::Attribute(inner) = &*outer.value {
-                    if matches!(&*inner.value, Expr::Name(n) if n.id.as_str() == "nyx") && inner.attr.as_str() == "aio" {
+                    if matches!(&*inner.value, Expr::Name(n) if n.id.as_str() == "nyx")
+                        && inner.attr.as_str() == "aio"
+                    {
                         self.check_call(outer.attr.as_str(), true, false, &c.arguments, offset);
                     }
                 }
@@ -253,9 +323,17 @@ pub fn check(name: &str, src: &str, engine: &Engine) -> Result<(), String> {
         return Ok(());
     };
     let catalog = engine.catalog();
-    let by_name: HashMap<&str, &CommandDesc> = catalog.iter().map(|c| (c.name.as_str(), c)).collect();
+    let by_name: HashMap<&str, &CommandDesc> =
+        catalog.iter().map(|c| (c.name.as_str(), c)).collect();
     let cmd_names: Vec<&str> = catalog.iter().map(|c| c.name.as_str()).collect();
-    let mut linter = Linter { name, src, catalog: &by_name, cmd_names: &cmd_names, in_try_body: 0, problems: Vec::new() };
+    let mut linter = Linter {
+        name,
+        src,
+        catalog: &by_name,
+        cmd_names: &cmd_names,
+        in_try_body: 0,
+        problems: Vec::new(),
+    };
     for stmt in &parsed.syntax().body {
         linter.visit_stmt(stmt);
     }

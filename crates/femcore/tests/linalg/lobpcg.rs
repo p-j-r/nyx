@@ -9,8 +9,8 @@ use common::*;
 use femcore::linalg::amg::{Amg, AmgOptions};
 use femcore::linalg::csr::{laplacian_1d, laplacian_2d, mass_1d};
 use femcore::linalg::linop::Preconditioner;
-use femcore::linalg::lobpcg::{LobpcgOptions, LobpcgReason, LobpcgWhich, lobpcg};
-use femcore::linalg::{C64, Csr, Scalar};
+use femcore::linalg::lobpcg::{lobpcg, LobpcgOptions, LobpcgReason, LobpcgWhich};
+use femcore::linalg::{Csr, Scalar, C64};
 use std::f64::consts::PI;
 
 fn fe_spectrum(n: usize) -> Vec<f64> {
@@ -23,7 +23,9 @@ fn fe_spectrum(n: usize) -> Vec<f64> {
 }
 
 fn sine(n: usize, k: usize) -> Vec<f64> {
-    (1..=n).map(|j| (k as f64 * PI * j as f64 / (n as f64 + 1.0)).sin()).collect()
+    (1..=n)
+        .map(|j| (k as f64 * PI * j as f64 / (n as f64 + 1.0)).sin())
+        .collect()
 }
 
 struct AmgPc(Amg<f64>);
@@ -39,8 +41,25 @@ fn lowest_modes_of_the_2d_laplacian_with_an_amg_preconditioner() {
     let a = laplacian_2d(nx, ny);
     let exact = laplacian_2d_eigenvalues(nx, ny);
     let pc = AmgPc(Amg::new(&a, AmgOptions::default()).unwrap());
-    let r = lobpcg(&a, None, Some(&pc), None, &[], &LobpcgOptions { tol: 1e-9, ..LobpcgOptions::new(8) }).unwrap();
-    assert_eq!(r.reason, LobpcgReason::Converged, "{:?} after {} its", r.reason, r.iterations);
+    let r = lobpcg(
+        &a,
+        None,
+        Some(&pc),
+        None,
+        &[],
+        &LobpcgOptions {
+            tol: 1e-9,
+            ..LobpcgOptions::new(8)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.reason,
+        LobpcgReason::Converged,
+        "{:?} after {} its",
+        r.reason,
+        r.iterations
+    );
     for (g, w) in r.values.iter().zip(&exact) {
         assert!((g - w).abs() < 1e-9, "{g} vs {w}");
     }
@@ -48,14 +67,32 @@ fn lowest_modes_of_the_2d_laplacian_with_an_amg_preconditioner() {
     // B-orthonormal (here Euclidean) vectors
     for i in 0..8 {
         for j in 0..=i {
-            let d: f64 = r.vectors[i].iter().zip(&r.vectors[j]).map(|(p, q)| p * q).sum();
+            let d: f64 = r.vectors[i]
+                .iter()
+                .zip(&r.vectors[j])
+                .map(|(p, q)| p * q)
+                .sum();
             assert!((d - if i == j { 1.0 } else { 0.0 }).abs() < 1e-8);
         }
     }
     // the preconditioner matters
-    let plain =
-        lobpcg(&a, None, None, None, &[], &LobpcgOptions { tol: 1e-9, max_it: 2000, ..LobpcgOptions::new(8) }).unwrap();
-    eprintln!("2-D Laplacian: {} iterations with AMG, {} without ({:?})", r.iterations, plain.iterations, plain.reason);
+    let plain = lobpcg(
+        &a,
+        None,
+        None,
+        None,
+        &[],
+        &LobpcgOptions {
+            tol: 1e-9,
+            max_it: 2000,
+            ..LobpcgOptions::new(8)
+        },
+    )
+    .unwrap();
+    eprintln!(
+        "2-D Laplacian: {} iterations with AMG, {} without ({:?})",
+        r.iterations, plain.iterations, plain.reason
+    );
     assert!(r.iterations * 3 < plain.iterations || plain.reason != LobpcgReason::Converged);
 }
 
@@ -64,9 +101,26 @@ fn generalised_finite_element_problem_and_complex_hermitian() {
     let n = 400;
     let a = laplacian_1d(n);
     let b = mass_1d(n, 1.0);
-    let r = lobpcg(&a, Some(&b), None, None, &[], &LobpcgOptions { tol: 1e-8, max_it: 3000, ..LobpcgOptions::new(5) })
-        .unwrap();
-    assert_eq!(r.reason, LobpcgReason::Converged, "{:?} after {}", r.reason, r.iterations);
+    let r = lobpcg(
+        &a,
+        Some(&b),
+        None,
+        None,
+        &[],
+        &LobpcgOptions {
+            tol: 1e-8,
+            max_it: 3000,
+            ..LobpcgOptions::new(5)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.reason,
+        LobpcgReason::Converged,
+        "{:?} after {}",
+        r.reason,
+        r.iterations
+    );
     for (g, w) in r.values.iter().zip(fe_spectrum(n)) {
         assert!((g - w).abs() < 1e-8 * w.max(1.0), "{g} vs {w}");
     }
@@ -83,9 +137,26 @@ fn generalised_finite_element_problem_and_complex_hermitian() {
     }
     let h = Csr::from_triplets(m, m, &t).unwrap();
     assert!(h.is_hermitian(1e-14));
-    let rc =
-        lobpcg(&h, None, None, None, &[], &LobpcgOptions { tol: 1e-9, max_it: 4000, ..LobpcgOptions::new(4) }).unwrap();
-    assert_eq!(rc.reason, LobpcgReason::Converged, "{:?} after {}", rc.reason, rc.iterations);
+    let rc = lobpcg(
+        &h,
+        None,
+        None,
+        None,
+        &[],
+        &LobpcgOptions {
+            tol: 1e-9,
+            max_it: 4000,
+            ..LobpcgOptions::new(4)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rc.reason,
+        LobpcgReason::Converged,
+        "{:?} after {}",
+        rc.reason,
+        rc.iterations
+    );
     for (g, w) in rc.values.iter().zip(laplacian_1d_eigenvalues(m)) {
         assert!((g - w).abs() < 1e-8, "{g} vs {w}");
     }
@@ -96,9 +167,26 @@ fn constraints_deflate_known_modes() {
     let n = 300;
     let a = laplacian_1d(n);
     let known: Vec<Vec<f64>> = (1..=3).map(|k| sine(n, k)).collect();
-    let r = lobpcg(&a, None, None, None, &known, &LobpcgOptions { tol: 1e-9, max_it: 3000, ..LobpcgOptions::new(4) })
-        .unwrap();
-    assert_eq!(r.reason, LobpcgReason::Converged, "{:?} after {}", r.reason, r.iterations);
+    let r = lobpcg(
+        &a,
+        None,
+        None,
+        None,
+        &known,
+        &LobpcgOptions {
+            tol: 1e-9,
+            max_it: 3000,
+            ..LobpcgOptions::new(4)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.reason,
+        LobpcgReason::Converged,
+        "{:?} after {}",
+        r.reason,
+        r.iterations
+    );
     let ev = laplacian_1d_eigenvalues(n);
     for (g, w) in r.values.iter().zip(&ev[3..7]) {
         assert!((g - w).abs() < 1e-8, "{g} vs {w}");
@@ -123,7 +211,12 @@ fn highest_eigenvalues_soft_locking_and_the_stall_test() {
         None,
         None,
         &[],
-        &LobpcgOptions { which: LobpcgWhich::Highest, tol: 1e-8, max_it: 3000, ..LobpcgOptions::new(3) },
+        &LobpcgOptions {
+            which: LobpcgWhich::Highest,
+            tol: 1e-8,
+            max_it: 3000,
+            ..LobpcgOptions::new(3)
+        },
     )
     .unwrap();
     assert_eq!(hi.reason, LobpcgReason::Converged, "{:?}", hi.reason);
@@ -137,12 +230,20 @@ fn highest_eigenvalues_soft_locking_and_the_stall_test() {
         None,
         None,
         &[],
-        &LobpcgOptions { tol: 1e-8, max_it: 4000, block: 10, ..LobpcgOptions::new(8) },
+        &LobpcgOptions {
+            tol: 1e-8,
+            max_it: 4000,
+            block: 10,
+            ..LobpcgOptions::new(8)
+        },
     )
     .unwrap();
     assert_eq!(r.reason, LobpcgReason::Converged);
     let min_active = *r.active_history.iter().min().unwrap();
-    eprintln!("active columns: start {}, minimum {min_active}, {} iterations", r.active_history[0], r.iterations);
+    eprintln!(
+        "active columns: start {}, minimum {min_active}, {} iterations",
+        r.active_history[0], r.iterations
+    );
     assert!(min_active < r.active_history[0]);
     // stall: an unreachable tolerance ends with Stalled (or max_it), not an endless loop
     let st = lobpcg(
@@ -151,7 +252,12 @@ fn highest_eigenvalues_soft_locking_and_the_stall_test() {
         None,
         None,
         &[],
-        &LobpcgOptions { tol: 1e-17, max_it: 3000, stall_window: 15, ..LobpcgOptions::new(3) },
+        &LobpcgOptions {
+            tol: 1e-17,
+            max_it: 3000,
+            stall_window: 15,
+            ..LobpcgOptions::new(3)
+        },
     )
     .unwrap();
     assert_ne!(st.reason, LobpcgReason::Converged);

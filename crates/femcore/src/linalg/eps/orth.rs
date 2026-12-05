@@ -51,8 +51,16 @@ impl<T: Scalar> OrthWork<T> {
         Self {
             n,
             b,
-            u: if weighted { vec![T::ZERO; n * b] } else { Vec::new() },
-            bx: if weighted { vec![T::ZERO; n * b] } else { Vec::new() },
+            u: if weighted {
+                vec![T::ZERO; n * b]
+            } else {
+                Vec::new()
+            },
+            bx: if weighted {
+                vec![T::ZERO; n * b]
+            } else {
+                Vec::new()
+            },
             h: vec![T::ZERO; max_k * b],
             h2: vec![T::ZERO; max_k * b],
             n0: vec![0.0; b],
@@ -165,7 +173,11 @@ fn intra_block<T: Scalar>(
             for _pass in 0..2 {
                 for i in 0..c {
                     let wi = &prev[i * n..(i + 1) * n];
-                    let g = if weighted { dotc(wi, ucur) } else { dotc(wi, cur) };
+                    let g = if weighted {
+                        dotc(wi, ucur)
+                    } else {
+                        dotc(wi, cur)
+                    };
                     axpy(-g, wi, cur);
                     if weighted {
                         axpy(-g, &uprev[i * n..(i + 1) * n], ucur);
@@ -174,7 +186,11 @@ fn intra_block<T: Scalar>(
                 }
             }
         }
-        let nsq = if weighted { dotc(cur, ucur).re() } else { norm2_sq(cur) };
+        let nsq = if weighted {
+            dotc(cur, ucur).re()
+        } else {
+            norm2_sq(cur)
+        };
         let nrm = nsq.max(0.0).sqrt();
         if nrm.is_nan() || nrm <= 100.0 * f64::EPSILON * scale0 || !nrm.is_finite() {
             // Breakdown: continue with a fresh vector orthogonal to everything so far.
@@ -226,7 +242,9 @@ fn replace_column<T: Scalar>(
                 if k > 0 {
                     head.dots(k, ux, &mut h[..k]);
                 }
-                (0..c).map(|i| dotc(&prev[i * n..(i + 1) * n], ux)).collect()
+                (0..c)
+                    .map(|i| dotc(&prev[i * n..(i + 1) * n], ux))
+                    .collect()
             };
             if k > 0 {
                 head.sub_combination(k, &h[..k], x);

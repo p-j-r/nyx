@@ -5,8 +5,8 @@ use crate::common;
 
 use common::*;
 use femcore::linalg::csr::{laplacian_1d, laplacian_2d, mass_1d};
-use femcore::linalg::eps::{EpsOptions, EpsReason, Which, krylov_schur};
-use femcore::linalg::{C64, Csr, LinearOperator, Scalar};
+use femcore::linalg::eps::{krylov_schur, EpsOptions, EpsReason, Which};
+use femcore::linalg::{Csr, LinearOperator, Scalar, C64};
 
 /// Every returned pair satisfies the contract: unit vectors with true residual
 /// `‖Ax − λx‖ ≤ slack·tol·|λ|`, and (for Hermitian problems) mutually orthogonal.
@@ -22,14 +22,29 @@ fn check_pairs<T: Scalar>(
     for i in 0..values.len() {
         let x = vecs.col(i);
         if b.is_none() {
-            assert!((norm(x) - 1.0).abs() < 1e-10, "vector {i} not unit: {}", norm(x));
+            assert!(
+                (norm(x) - 1.0).abs() < 1e-10,
+                "vector {i} not unit: {}",
+                norm(x)
+            );
         }
         let r = true_residual(a, b, values[i], x);
-        assert!(r <= slack * tol * values[i].norm(), "pair {i}: residual {r} vs tol·|λ| = {}", tol * values[i].norm());
+        assert!(
+            r <= slack * tol * values[i].norm(),
+            "pair {i}: residual {r} vs tol·|λ| = {}",
+            tol * values[i].norm()
+        );
         if orthogonal {
             for j in 0..i {
-                let d = x.iter().zip(vecs.col(j)).fold(T::ZERO, |s, (p, q)| s + q.conj() * *p);
-                assert!(d.modulus() < 1e-7, "vectors {i},{j} not orthogonal: {}", d.modulus());
+                let d = x
+                    .iter()
+                    .zip(vecs.col(j))
+                    .fold(T::ZERO, |s, (p, q)| s + q.conj() * *p);
+                assert!(
+                    d.modulus() < 1e-7,
+                    "vectors {i},{j} not orthogonal: {}",
+                    d.modulus()
+                );
             }
         }
     }
@@ -41,15 +56,29 @@ fn laplacian_1d_real_largest_and_smallest() {
     let a = laplacian_1d(n);
     let exact = laplacian_1d_eigenvalues(n);
     for (which, nev, targets) in [
-        (Which::LargestMagnitude, 5usize, (0..5).map(|i| exact[n - 1 - i]).collect::<Vec<_>>()),
+        (
+            Which::LargestMagnitude,
+            5usize,
+            (0..5).map(|i| exact[n - 1 - i]).collect::<Vec<_>>(),
+        ),
         (Which::SmallestReal, 4, exact[..4].to_vec()),
     ] {
-        let opts = EpsOptions { which, tol: 1e-10, max_it: Some(5000), ..EpsOptions::hermitian(nev) };
+        let opts = EpsOptions {
+            which,
+            tol: 1e-10,
+            max_it: Some(5000),
+            ..EpsOptions::hermitian(nev)
+        };
         let res = krylov_schur(&a, None, None, &opts).unwrap();
         assert_eq!(res.reason, EpsReason::Converged, "{which:?}");
         assert!(res.nconv >= nev);
         for i in 0..nev {
-            assert!((res.values[i].re - targets[i]).abs() < 1e-9, "{which:?} {i}: {} vs {}", res.values[i], targets[i]);
+            assert!(
+                (res.values[i].re - targets[i]).abs() < 1e-9,
+                "{which:?} {i}: {} vs {}",
+                res.values[i],
+                targets[i]
+            );
             assert_eq!(res.values[i].im, 0.0);
         }
         check_pairs(&a, None, &res.values[..nev], &res.vectors, 1e-10, 5.0, true);
@@ -79,7 +108,11 @@ fn complex_hermitian_gauge_laplacian() {
     let a = gauge_laplacian(n, 0.7);
     assert!(a.is_hermitian(1e-15) && !a.is_symmetric(1e-3));
     let exact = laplacian_1d_eigenvalues(n);
-    let opts = EpsOptions { tol: 1e-10, max_it: Some(5000), ..EpsOptions::hermitian(4) };
+    let opts = EpsOptions {
+        tol: 1e-10,
+        max_it: Some(5000),
+        ..EpsOptions::hermitian(4)
+    };
     let res = krylov_schur(&a, None, None, &opts).unwrap();
     assert_eq!(res.reason, EpsReason::Converged);
     for i in 0..4 {
@@ -99,7 +132,10 @@ fn assert_valid_top_spectrum(got: &[f64], exact: &[f64], tol: f64) {
     }
     let lowest = got.iter().cloned().fold(f64::INFINITY, f64::min);
     for &e in exact.iter().filter(|&&e| e > lowest + 100.0 * tol) {
-        assert!(got.iter().any(|g| (g - e).abs() < tol), "missed distinct eigenvalue {e} (lowest returned {lowest})");
+        assert!(
+            got.iter().any(|g| (g - e).abs() < tol),
+            "missed distinct eigenvalue {e} (lowest returned {lowest})"
+        );
     }
 }
 
@@ -110,7 +146,10 @@ fn degenerate_spectrum_single_vector_is_never_wrong() {
     let (nx, ny) = (24, 24);
     let a = laplacian_2d(nx, ny);
     let exact = laplacian_2d_eigenvalues(nx, ny);
-    let opts = EpsOptions { tol: 1e-10, ..EpsOptions::hermitian(6) };
+    let opts = EpsOptions {
+        tol: 1e-10,
+        ..EpsOptions::hermitian(6)
+    };
     let res = krylov_schur(&a, None, None, &opts).unwrap();
     assert_eq!(res.reason, EpsReason::Converged);
     let got: Vec<f64> = res.values.iter().map(|v| v.re).collect();
@@ -126,11 +165,20 @@ fn block_variant_finds_every_copy_of_degenerate_eigenvalues() {
     // The six largest including multiplicity: pairs (λ_ij, λ_ji) are doubly degenerate.
     let want: Vec<f64> = (0..6).map(|i| exact[n - 1 - i]).collect();
     for b in [2usize, 3] {
-        let opts = EpsOptions { tol: 1e-10, block_size: b, ..EpsOptions::hermitian(6) };
+        let opts = EpsOptions {
+            tol: 1e-10,
+            block_size: b,
+            ..EpsOptions::hermitian(6)
+        };
         let res = krylov_schur(&a, None, None, &opts).unwrap();
         assert_eq!(res.reason, EpsReason::Converged, "b={b}");
         for i in 0..6 {
-            assert!((res.values[i].re - want[i]).abs() < 1e-8, "b={b} i={i}: {} vs {}", res.values[i].re, want[i]);
+            assert!(
+                (res.values[i].re - want[i]).abs() < 1e-8,
+                "b={b} i={i}: {} vs {}",
+                res.values[i].re,
+                want[i]
+            );
         }
         check_pairs(&a, None, &res.values[..6], &res.vectors, 1e-10, 5.0, true);
     }
@@ -147,22 +195,40 @@ fn generalised_hermitian_with_mass_weighted_inner_product() {
             6.0 * (1.0 - c) / (2.0 + c)
         })
         .collect();
-    let op = DenseOp { n, a: dense_b_inv_a(&a, &m) };
+    let op = DenseOp {
+        n,
+        a: dense_b_inv_a(&a, &m),
+    };
     let w: &dyn LinearOperator<f64> = &m;
-    let opts = EpsOptions { which: Which::LargestMagnitude, tol: 1e-11, ..EpsOptions::hermitian(4) };
+    let opts = EpsOptions {
+        which: Which::LargestMagnitude,
+        tol: 1e-11,
+        ..EpsOptions::hermitian(4)
+    };
     let res = krylov_schur(&op, Some(w), None, &opts).unwrap();
     assert_eq!(res.reason, EpsReason::Converged);
     for i in 0..4 {
         assert!((res.values[i].re - exact[n - 1 - i]).abs() < 1e-8, "{i}");
     }
-    check_pairs(&a, Some(&m), &res.values[..4], &res.vectors, 1e-11, 20.0, false);
+    check_pairs(
+        &a,
+        Some(&m),
+        &res.values[..4],
+        &res.vectors,
+        1e-11,
+        20.0,
+        false,
+    );
     // Hermitian vectors are returned M-orthonormal (mass-normalised modes), not 2-norm unit.
     let mut mx = vec![0.0; n];
     for i in 0..4 {
         m.spmv(res.vector(i), &mut mx);
         for j in 0..=i {
             let d: f64 = mx.iter().zip(res.vector(j)).map(|(p, q)| p * q).sum();
-            assert!((d - if i == j { 1.0 } else { 0.0 }).abs() < 1e-8, "M-orthonormality {i},{j}: {d}");
+            assert!(
+                (d - if i == j { 1.0 } else { 0.0 }).abs() < 1e-8,
+                "M-orthonormality {i},{j}: {d}"
+            );
         }
     }
     assert!(res.b_products > 0);
@@ -171,7 +237,12 @@ fn generalised_hermitian_with_mass_weighted_inner_product() {
 /// `tridiag(-1, 2 + iγ, -1)` is complex symmetric (not Hermitian) with spectrum
 /// `λ_k(L) + iγ`, so its eigenvalues are known exactly.
 fn complex_symmetric_shifted(n: usize, gamma: f64) -> Csr<C64> {
-    Csr::axpby(C64::ONE, &laplacian_1d(n).to_complex(), C64::new(0.0, gamma), &Csr::identity(n))
+    Csr::axpby(
+        C64::ONE,
+        &laplacian_1d(n).to_complex(),
+        C64::new(0.0, gamma),
+        &Csr::identity(n),
+    )
 }
 
 #[test]
@@ -181,12 +252,20 @@ fn general_kind_complex_symmetric() {
     let a = complex_symmetric_shifted(n, gamma);
     assert!(a.is_symmetric(0.0) && !a.is_hermitian(1e-3));
     let exact = laplacian_1d_eigenvalues(n);
-    let opts = EpsOptions { tol: 1e-10, max_it: Some(2000), ..EpsOptions::general(4) };
+    let opts = EpsOptions {
+        tol: 1e-10,
+        max_it: Some(2000),
+        ..EpsOptions::general(4)
+    };
     let res = krylov_schur(&a, None, None, &opts).unwrap();
     assert_eq!(res.reason, EpsReason::Converged);
     for i in 0..4 {
         let want = C64::new(exact[n - 1 - i], gamma);
-        assert!((res.values[i] - want).norm() < 1e-8, "{i}: {} vs {want}", res.values[i]);
+        assert!(
+            (res.values[i] - want).norm() < 1e-8,
+            "{i}: {} vs {want}",
+            res.values[i]
+        );
     }
     check_pairs(&a, None, &res.values[..4], &res.vectors, 1e-10, 10.0, false);
 }
@@ -209,9 +288,15 @@ fn general_kind_nonnormal_with_known_real_spectrum() {
     }
     let a = Csr::from_triplets(n, n, &t).unwrap();
     let s = (1.0 - c * c).sqrt();
-    let exact: Vec<f64> =
-        (1..=n).map(|k| 2.0 - 2.0 * s * (k as f64 * std::f64::consts::PI / (n as f64 + 1.0)).cos()).collect();
-    let opts = EpsOptions { which: Which::LargestReal, tol: 1e-9, max_it: Some(3000), ..EpsOptions::general(3) };
+    let exact: Vec<f64> = (1..=n)
+        .map(|k| 2.0 - 2.0 * s * (k as f64 * std::f64::consts::PI / (n as f64 + 1.0)).cos())
+        .collect();
+    let opts = EpsOptions {
+        which: Which::LargestReal,
+        tol: 1e-9,
+        max_it: Some(3000),
+        ..EpsOptions::general(3)
+    };
     let res = krylov_schur(&a, None, None, &opts).unwrap();
     assert_eq!(res.reason, EpsReason::Converged);
     for i in 0..3 {
@@ -229,8 +314,13 @@ fn general_kind_block_variant_and_history() {
     let n = 150;
     let a = complex_symmetric_shifted(n, 0.2);
     let exact = laplacian_1d_eigenvalues(n);
-    let opts =
-        EpsOptions { tol: 1e-9, block_size: 2, record_history: true, max_it: Some(3000), ..EpsOptions::general(4) };
+    let opts = EpsOptions {
+        tol: 1e-9,
+        block_size: 2,
+        record_history: true,
+        max_it: Some(3000),
+        ..EpsOptions::general(4)
+    };
     let res = krylov_schur(&a, None, None, &opts).unwrap();
     assert_eq!(res.reason, EpsReason::Converged);
     assert_eq!(res.history.len(), res.iterations);
@@ -256,7 +346,10 @@ fn breakdown_in_invariant_subspace_continues() {
     let n = 40;
     let t: Vec<_> = (0..n).map(|i| (i, i, [1.0, 2.0, 3.0][i % 3])).collect();
     let a = Csr::from_triplets(n, n, &t).unwrap();
-    let opts = EpsOptions { tol: 1e-10, ..EpsOptions::hermitian(3) };
+    let opts = EpsOptions {
+        tol: 1e-10,
+        ..EpsOptions::hermitian(3)
+    };
     let res = krylov_schur(&a, None, None, &opts).unwrap();
     assert_eq!(res.reason, EpsReason::Converged);
     let got: Vec<f64> = res.values.iter().take(3).map(|v| v.re).collect();
@@ -275,13 +368,19 @@ fn krylov_schur_cancels_at_restart_boundary_and_logs_progress() {
     let a = laplacian_1d(n);
     let p = Progress::new();
     let _g = progress::install(&p);
-    let opts = EpsOptions { which: Which::SmallestReal, tol: 1e-10, block_size: 2, ..EpsOptions::hermitian(2) };
+    let opts = EpsOptions {
+        which: Which::SmallestReal,
+        tol: 1e-10,
+        block_size: 2,
+        ..EpsOptions::hermitian(2)
+    };
     let res = krylov_schur(&a, None, None, &opts).unwrap();
     assert_eq!(res.reason, EpsReason::Converged);
     assert!(res.ncv >= 2 + 3 * 2);
     let log = p.log();
     assert!(
-        log.iter().any(|l| l.contains("Krylov-Schur restart 1:") && l.contains("matvecs")),
+        log.iter()
+            .any(|l| l.contains("Krylov-Schur restart 1:") && l.contains("matvecs")),
         "expected progress note in log, got {log:?}"
     );
 

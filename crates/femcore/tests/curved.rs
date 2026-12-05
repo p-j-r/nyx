@@ -8,20 +8,42 @@ use femcore::mesh::cells::{CellMesh, CellType};
 use femcore::mesh::{Mesh, SimplexMesh};
 
 fn tet() -> [[f64; 3]; 4] {
-    [[0.1, -0.2, 0.05], [1.3, 0.1, -0.1], [0.2, 1.1, 0.3], [-0.1, 0.2, 0.9]]
+    [
+        [0.1, -0.2, 0.05],
+        [1.3, 0.1, -0.1],
+        [0.2, 1.1, 0.3],
+        [-0.1, 0.2, 0.9],
+    ]
 }
 
 #[test]
 fn a_curved_tet_with_midpoint_nodes_is_the_straight_tet() {
     let v = tet();
     let ct = CurvedTet::straight(v);
-    let mesh = SimplexMesh::new(3, v.iter().flatten().copied().collect(), vec![0, 1, 2, 3], vec![1], vec![1, 2, 3], vec![1]);
+    let mesh = SimplexMesh::new(
+        3,
+        v.iter().flatten().copied().collect(),
+        vec![0, 1, 2, 3],
+        vec![1],
+        vec![1, 2, 3],
+        vec![1],
+    );
     let geo = geometry(&mesh);
-    for lam in [[0.25; 4], [0.7, 0.1, 0.1, 0.1], [0.0, 0.5, 0.3, 0.2], [0.1, 0.2, 0.3, 0.4]] {
+    for lam in [
+        [0.25; 4],
+        [0.7, 0.1, 0.1, 0.1],
+        [0.0, 0.5, 0.3, 0.2],
+        [0.1, 0.2, 0.3, 0.4],
+    ] {
         let (g, det) = ct.jacobian(&lam);
         for a in 0..4 {
             for k in 0..3 {
-                assert!((g[a][k] - geo.g[a * 3 + k]).abs() < 1e-13, "gradient {a} {k} at {lam:?}: {} vs {}", g[a][k], geo.g[a * 3 + k]);
+                assert!(
+                    (g[a][k] - geo.g[a * 3 + k]).abs() < 1e-13,
+                    "gradient {a} {k} at {lam:?}: {} vs {}",
+                    g[a][k],
+                    geo.g[a * 3 + k]
+                );
             }
         }
         assert!((det.abs() / 6.0 - geo.vol[0]).abs() < 1e-14);
@@ -43,15 +65,32 @@ fn the_collapsed_rule_integrates_monomials_exactly() {
     }
     for degree in [2usize, 4, 6, 8] {
         let q = quad_rule_collapsed(degree);
-        assert!((q.w.iter().sum::<f64>() - 1.0).abs() < 1e-14, "weights sum, degree {degree}");
+        assert!(
+            (q.w.iter().sum::<f64>() - 1.0).abs() < 1e-14,
+            "weights sum, degree {degree}"
+        );
         assert!(q.w.iter().all(|&w| w > 0.0));
         for a in 0..=degree {
             for b in 0..=degree - a {
                 for c in 0..=degree - a - b {
                     let d = degree - a - b - c;
-                    let exact = fact(a) * fact(b) * fact(c) * fact(d) * 6.0 / fact(a + b + c + d + 3);
-                    let got: f64 = q.lam.iter().zip(&q.w).map(|(l, w)| w * l[0].powi(a as i32) * l[1].powi(b as i32) * l[2].powi(c as i32) * l[3].powi(d as i32)).sum();
-                    assert!((got - exact).abs() < 1e-12 * exact.max(1e-3), "degree {degree} monomial {a}{b}{c}{d}: {got} vs {exact}");
+                    let exact =
+                        fact(a) * fact(b) * fact(c) * fact(d) * 6.0 / fact(a + b + c + d + 3);
+                    let got: f64 = q
+                        .lam
+                        .iter()
+                        .zip(&q.w)
+                        .map(|(l, w)| {
+                            w * l[0].powi(a as i32)
+                                * l[1].powi(b as i32)
+                                * l[2].powi(c as i32)
+                                * l[3].powi(d as i32)
+                        })
+                        .sum();
+                    assert!(
+                        (got - exact).abs() < 1e-12 * exact.max(1e-3),
+                        "degree {degree} monomial {a}{b}{c}{d}: {got} vs {exact}"
+                    );
                 }
             }
         }
@@ -65,7 +104,14 @@ fn the_jacobian_matches_finite_differences_of_the_position() {
     let v = tet();
     let mut x = CurvedTet::straight(v).x;
     // displace the edge nodes by hand
-    let d = [[0.03, -0.02, 0.01], [-0.01, 0.04, 0.02], [0.02, 0.01, -0.03], [0.0, -0.03, 0.02], [0.03, 0.03, 0.0], [-0.02, 0.0, 0.04]];
+    let d = [
+        [0.03, -0.02, 0.01],
+        [-0.01, 0.04, 0.02],
+        [0.02, 0.01, -0.03],
+        [0.0, -0.03, 0.02],
+        [0.03, 0.03, 0.0],
+        [-0.02, 0.0, 0.04],
+    ];
     for e in 0..6 {
         for k in 0..3 {
             x[4 + e][k] += d[e][k];
@@ -86,7 +132,11 @@ fn the_jacobian_matches_finite_differences_of_the_position() {
         let (pp, pm) = (ct.position(&lp), ct.position(&lm));
         for i in 0..3 {
             let fd = (pp[i] - pm[i]) / (2.0 * h);
-            assert!((jm[i][k] - fd).abs() < 1e-8, "J[{i}][{k}] = {} vs {fd}", jm[i][k]);
+            assert!(
+                (jm[i][k] - fd).abs() < 1e-8,
+                "J[{i}][{k}] = {} vs {fd}",
+                jm[i][k]
+            );
         }
     }
     // gradients of the barycentric functions invert the map: sum_a grad lambda_a (x_a . e) ... checked through g_k . dx/dxi_j = delta_kj
@@ -105,13 +155,22 @@ fn the_jacobian_matches_finite_differences_of_the_position() {
 
 #[test]
 fn the_volume_of_a_tet_with_a_quadratic_edge_follows_the_closed_form() {
-    let v = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let v = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
     // unit tetrahedron with the node of edge 0-1 moved by 0.05: the map has x_i += 4 s l0 l1, so J gets the entry 4 s (l0 - l1) in column 0
     // of one row. In rows 1 and 2 the matrix stays triangular (det J = 1 exactly); in row 0 the determinant is 1 + 4 s (l0 - l1), whose
     // integral over the cell is zero because l0 and l1 have the same mean. The volume is 1/6 in all three directions.
     // Correction of the comment above: for y or z the determinant is 1 - 4 s l1, whose integral is (1 - s) / 6; for x it is 1 / 6.
     let s = 0.05;
-    for (k, want) in [(0usize, 1.0 / 6.0), (1, (1.0 - s) / 6.0), (2, (1.0 - s) / 6.0)] {
+    for (k, want) in [
+        (0usize, 1.0 / 6.0),
+        (1, (1.0 - s) / 6.0),
+        (2, (1.0 - s) / 6.0),
+    ] {
         let mut x = CurvedTet::straight(v).x;
         x[4][k] += s;
         let vol = CurvedTet::new(x).volume();
@@ -122,12 +181,22 @@ fn the_volume_of_a_tet_with_a_quadratic_edge_follows_the_closed_form() {
 #[test]
 fn edge_nodes_survive_the_exchange_mesh_and_an_empty_list_is_the_straight_mesh() {
     // two tetrahedra sharing a face; the edge 0-1 is curved
-    let pts = vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let pts = vec![
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+    ];
     let mut cm = CellMesh::<3>::new();
     cm.points = pts.chunks(3).map(|p| [p[0], p[1], p[2]]).collect();
     cm.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
     cm.push_cell(CellType::Tet, &[1, 4, 2, 3], 1);
-    for f in [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1], [1, 4, 2], [4, 3, 2], [1, 3, 4]] {
+    for f in [
+        [1, 2, 3],
+        [0, 3, 2],
+        [0, 1, 3],
+        [0, 2, 1],
+        [1, 4, 2],
+        [4, 3, 2],
+        [1, 3, 4],
+    ] {
         cm.push_facet(&f, 1);
     }
     let plain = SimplexMesh::from_cells(&cm).unwrap();
@@ -142,7 +211,11 @@ fn edge_nodes_survive_the_exchange_mesh_and_an_empty_list_is_the_straight_mesh()
     assert!(s.cell_is_curved(1), "cell 1 has the edge 3-4");
     let nodes = s.cell_geometry_nodes(0);
     assert_eq!(nodes[4], [0.5, 0.0, 0.03]);
-    assert_eq!(nodes[5], [0.0, 0.5, 0.0], "a straight edge gives its midpoint");
+    assert_eq!(
+        nodes[5],
+        [0.0, 0.5, 0.0],
+        "a straight edge gives its midpoint"
+    );
     // round trip through the exchange mesh keeps the list
     let back = Mesh::from_solver_mesh(&s).unwrap();
     let Mesh::D3(b) = &back else { panic!("3D") };
@@ -155,7 +228,10 @@ fn edge_nodes_survive_the_exchange_mesh_and_an_empty_list_is_the_straight_mesh()
     assert!(b.edge_nodes.is_empty());
     // an entry for an edge that does not exist is dropped by the solver mesh and by `retain_existing_edge_nodes`
     cm.set_edge_nodes([([0u32, 4], [0.5, 0.5, 0.5])]);
-    assert!(SimplexMesh::from_cells(&cm).unwrap().edge_node_list().is_empty());
+    assert!(SimplexMesh::from_cells(&cm)
+        .unwrap()
+        .edge_node_list()
+        .is_empty());
     cm.retain_existing_edge_nodes();
     assert!(cm.edge_nodes.is_empty());
 }
@@ -168,7 +244,9 @@ fn sphere_volume_error(h: f64, curved: bool) -> f64 {
     let g = femcore::meshing::geomdrive3::sphere_cavity_with(1.0, &opts).unwrap();
     let m = &g.mesh;
     assert_eq!(m.has_curved(), curved);
-    let vol: f64 = (0..m.n_cells()).map(|c| CurvedTet::new(m.cell_geometry_nodes(c)).volume()).sum();
+    let vol: f64 = (0..m.n_cells())
+        .map(|c| CurvedTet::new(m.cell_geometry_nodes(c)).volume())
+        .sum();
     (vol / (4.0 / 3.0 * std::f64::consts::PI) - 1.0).abs()
 }
 
@@ -181,19 +259,35 @@ fn the_volume_of_a_meshed_sphere_converges_at_third_order_with_curved_edges() {
     // the rates between the finest two sizes
     let rate = |e: &[f64]| (e[1] / e[2]).ln() / (hs[1] / hs[2]).ln();
     assert!(curved[2] < 1e-3, "curved error at h = r/4: {}", curved[2]);
-    assert!(curved[2] < straight[2] / 5.0, "curved {curved:?} vs straight {straight:?}");
-    assert!(rate(&curved) > 2.5, "curved rate {}: {curved:?}", rate(&curved));
-    assert!(rate(&straight) < 2.6, "straight rate {}: {straight:?}", rate(&straight));
+    assert!(
+        curved[2] < straight[2] / 5.0,
+        "curved {curved:?} vs straight {straight:?}"
+    );
+    assert!(
+        rate(&curved) > 2.5,
+        "curved rate {}: {curved:?}",
+        rate(&curved)
+    );
+    assert!(
+        rate(&straight) < 2.6,
+        "straight rate {}: {straight:?}",
+        rate(&straight)
+    );
 }
 
 #[test]
 fn the_curved_edges_do_not_depend_on_the_number_of_threads() {
     let make = |threads: usize| {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
         pool.install(|| {
             let mut opts = femcore::meshing::geomdrive::GeomMeshOpts::new(0.3);
             opts.curved = true;
-            femcore::meshing::geomdrive3::sphere_cavity_with(1.0, &opts).unwrap().mesh
+            femcore::meshing::geomdrive3::sphere_cavity_with(1.0, &opts)
+                .unwrap()
+                .mesh
         })
     };
     let (a, b) = (make(1), make(5));
@@ -239,7 +333,11 @@ fn sheet3d_circular_disk_curved_mid_edge_nodes_converge_area_and_stay_positive_j
     assert!(g.mesh.has_curved());
     let cs = rep.curved.unwrap();
     assert!(cs.edges > 0 && cs.cells > 0);
-    assert!(cs.min_scaled_jacobian > 0.1, "min_scaled_jacobian = {}", cs.min_scaled_jacobian);
+    assert!(
+        cs.min_scaled_jacobian > 0.1,
+        "min_scaled_jacobian = {}",
+        cs.min_scaled_jacobian
+    );
 }
 
 #[test]
@@ -268,8 +366,13 @@ fn r33_curved_creases_project_onto_exact_curves_while_straight_creases_stay_stra
         !dom0.edge_on_crease(a, b),
         "circular cone-cap crease must NOT be suppressed as an unprojectable crease"
     );
-    let q = dom0.project_edge(mid, a, b).expect("must project curved crease midpoint");
-    assert!((q[0].hypot(q[1]) - 0.5).abs() < 1e-12 && (q[2] - 1.0).abs() < 1e-12, "got {q:?}");
+    let q = dom0
+        .project_edge(mid, a, b)
+        .expect("must project curved crease midpoint");
+    assert!(
+        (q[0].hypot(q[1]) - 0.5).abs() < 1e-12 && (q[2] - 1.0).abs() < 1e-12,
+        "got {q:?}"
+    );
 
     // Straight host box corner edge remains uncurved
     let ba = [-1.4, -1.4, -0.4];
@@ -277,7 +380,9 @@ fn r33_curved_creases_project_onto_exact_curves_while_straight_creases_stay_stra
     let bmid = [-1.4, -1.4, 0.5];
     if !dom0.edge_on_crease(ba, bb) {
         if let Some(bq) = dom0.project_edge(bmid, ba, bb) {
-            let off = ((bq[0] - bmid[0]).powi(2) + (bq[1] - bmid[1]).powi(2) + (bq[2] - bmid[2]).powi(2)).sqrt();
+            let off =
+                ((bq[0] - bmid[0]).powi(2) + (bq[1] - bmid[1]).powi(2) + (bq[2] - bmid[2]).powi(2))
+                    .sqrt();
             assert!(off < 1e-12);
         }
     }
@@ -290,7 +395,11 @@ fn r33_curved_creases_project_onto_exact_curves_while_straight_creases_stay_stra
     let c_in = m_cyl.circle("c_in", (0.0, 0.0), 0.4);
     let outer_cyl = m_cyl.extrude_along("outer_cyl", geom::model::Axis::Z, c_out, 0.0, 1.0);
     let inner_cyl = m_cyl.extrude_along("inner_cyl", geom::model::Axis::Z, c_in, 0.0, 0.5);
-    m_cyl.overlay(&[("Host", host1), ("OuterCyl", outer_cyl), ("InnerCyl", inner_cyl)]);
+    m_cyl.overlay(&[
+        ("Host", host1),
+        ("OuterCyl", outer_cyl),
+        ("InnerCyl", inner_cyl),
+    ]);
 
     let ev1 = evaluate(&m_cyl.list).unwrap();
     let labels1 = ev1.label_map().unwrap();
@@ -300,9 +409,17 @@ fn r33_curved_creases_project_onto_exact_curves_while_straight_creases_stay_stra
         let p0 = [r_c, 0.0, z_c];
         let p1 = [r_c * 0.25f64.cos(), r_c * 0.25f64.sin(), z_c];
         let pmid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), z_c];
-        assert!(!dom1.edge_on_crease(p0, p1), "{label} circular crease must not be suppressed");
-        let q = dom1.project_edge(pmid, p0, p1).expect("curved crease projection");
-        assert!((q[0].hypot(q[1]) - r_c).abs() < 1e-12 && (q[2] - z_c).abs() < 1e-12, "{label} got {q:?}");
+        assert!(
+            !dom1.edge_on_crease(p0, p1),
+            "{label} circular crease must not be suppressed"
+        );
+        let q = dom1
+            .project_edge(pmid, p0, p1)
+            .expect("curved crease projection");
+        assert!(
+            (q[0].hypot(q[1]) - r_c).abs() < 1e-12 && (q[2] - z_c).abs() < 1e-12,
+            "{label} got {q:?}"
+        );
     }
 
     let mut opts = GeomMeshOpts::new(0.20);
@@ -321,7 +438,10 @@ fn r33_curved_creases_project_onto_exact_curves_while_straight_creases_stay_stra
             let rv = pv[0].hypot(pv[1]);
             if (ru - 0.4).abs() < 1e-5 && (rv - 0.4).abs() < 1e-5 {
                 let rn = node[0].hypot(node[1]);
-                assert!((rn - 0.4).abs() < 1e-5, "interior z=0.5 crease node radius {rn} vs 0.4");
+                assert!(
+                    (rn - 0.4).abs() < 1e-5,
+                    "interior z=0.5 crease node radius {rn} vs 0.4"
+                );
                 inner_rim_hits += 1;
             }
         }
@@ -330,16 +450,29 @@ fn r33_curved_creases_project_onto_exact_curves_while_straight_creases_stay_stra
             let rv = pv[0].hypot(pv[1]);
             if (ru - 0.8).abs() < 1e-5 && (rv - 0.8).abs() < 1e-5 {
                 let rn = node[0].hypot(node[1]);
-                assert!((rn - 0.8).abs() < 1e-5, "outer z=1.0 crease node radius {rn} vs 0.8");
+                assert!(
+                    (rn - 0.8).abs() < 1e-5,
+                    "outer z=1.0 crease node radius {rn} vs 0.8"
+                );
                 outer_rim_hits += 1;
             }
         }
     }
-    assert!(inner_rim_hits > 0 || outer_rim_hits > 0, "expected curved mid-edge nodes along cylinder-cap creases");
+    assert!(
+        inner_rim_hits > 0 || outer_rim_hits > 0,
+        "expected curved mid-edge nodes along cylinder-cap creases"
+    );
     // Ensure BOTH cylindrical walls (`r = 0.4` interior and `r = 0.8` outer) carry curved nodes
-    let has_r04 = edge_map.iter().any(|(_, n)| (n[0].hypot(n[1]) - 0.4).abs() < 1e-5 && n[2] >= -1e-6 && n[2] <= 0.5 + 1e-6);
-    let has_r08 = edge_map.iter().any(|(_, n)| (n[0].hypot(n[1]) - 0.8).abs() < 1e-5 && n[2] >= -1e-6 && n[2] <= 1.0 + 1e-6);
-    assert!(has_r04 && has_r08, "expected curved wall nodes on both inner (r=0.4) and outer (r=0.8) cylinders");
+    let has_r04 = edge_map
+        .iter()
+        .any(|(_, n)| (n[0].hypot(n[1]) - 0.4).abs() < 1e-5 && n[2] >= -1e-6 && n[2] <= 0.5 + 1e-6);
+    let has_r08 = edge_map
+        .iter()
+        .any(|(_, n)| (n[0].hypot(n[1]) - 0.8).abs() < 1e-5 && n[2] >= -1e-6 && n[2] <= 1.0 + 1e-6);
+    assert!(
+        has_r04 && has_r08,
+        "expected curved wall nodes on both inner (r=0.4) and outer (r=0.8) cylinders"
+    );
     for c in 0..g.mesh.n_cells() {
         if g.mesh.cell_is_curved(c) {
             let sj = femcore::meshing::curve3::scaled_jacobian_min(&g.mesh, c);

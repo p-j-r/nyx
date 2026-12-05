@@ -74,7 +74,11 @@ pub const MORRISON_LEWIS_TABLE: [(f64, f64); 18] = [
 /// `eps_1` and `eps_2`, even reflection symmetry in `z` makes `dV/dz = 0` on the dielectric complement
 /// outside the sheet, so the Laplace corner eigenvalue is invariant under `eps_1 / eps_2 > 0`.
 pub fn morrison_lewis_exponent(omega_rad: f64, eps_ratio: f64) -> f64 {
-    let _ = if eps_ratio.is_finite() && eps_ratio > 0.0 { eps_ratio } else { 1.0 };
+    let _ = if eps_ratio.is_finite() && eps_ratio > 0.0 {
+        eps_ratio
+    } else {
+        1.0
+    };
     if !omega_rad.is_finite() {
         return 0.5;
     }
@@ -86,7 +90,11 @@ pub fn morrison_lewis_exponent(omega_rad: f64, eps_ratio: f64) -> f64 {
         let (w0, a0) = win[0];
         let (w1, a1) = win[1];
         if w <= w1 {
-            let t = if (w1 - w0).abs() > 1e-15 { (w - w0) / (w1 - w0) } else { 0.0 };
+            let t = if (w1 - w0).abs() > 1e-15 {
+                (w - w0) / (w1 - w0)
+            } else {
+                0.0
+            };
             return a0 + t * (a1 - a0);
         }
     }
@@ -115,7 +123,11 @@ pub fn corner_grading_h(d: f64, h_edge: f64, alpha: f64) -> f64 {
     if d >= r_c {
         return h_edge;
     }
-    let alpha_clamped = if alpha.is_finite() { alpha.clamp(0.05, 1.0) } else { 0.5 };
+    let alpha_clamped = if alpha.is_finite() {
+        alpha.clamp(0.05, 1.0)
+    } else {
+        0.5
+    };
     let exponent = (1.0 - alpha_clamped / (CORNER_GRADING_P + 0.5)).clamp(0.0, 1.0);
     let raw = h_edge * (d / r_c).powf(exponent);
     raw.max(h_min).min(h_edge)
@@ -200,7 +212,10 @@ pub fn coupled_corner_dz(base_dz: f64, corners: &[SheetCorner]) -> f64 {
 ///
 /// Returns `Some(omega)` for vertices lying on the 1D sheet boundary (`0 < omega < 2*pi`), and `None` for
 /// vertices strictly outside the sheet or strictly in the smooth 2D interior of the sheet (`omega == 2*pi`).
-pub fn measure_sheet_corner_angles_m2(m2: &SimplexMesh, sheet_covered_cells: &[bool]) -> Vec<Option<f64>> {
+pub fn measure_sheet_corner_angles_m2(
+    m2: &SimplexMesh,
+    sheet_covered_cells: &[bool],
+) -> Vec<Option<f64>> {
     if m2.dim != 2 {
         return vec![];
     }
@@ -225,9 +240,18 @@ pub fn measure_sheet_corner_angles_m2(m2: &SimplexMesh, sheet_covered_cells: &[b
             *edge_sheet_count.entry(key).or_insert(0) += 1;
         }
         let p = [
-            [m2.points[2 * v[0] as usize], m2.points[2 * v[0] as usize + 1]],
-            [m2.points[2 * v[1] as usize], m2.points[2 * v[1] as usize + 1]],
-            [m2.points[2 * v[2] as usize], m2.points[2 * v[2] as usize + 1]],
+            [
+                m2.points[2 * v[0] as usize],
+                m2.points[2 * v[0] as usize + 1],
+            ],
+            [
+                m2.points[2 * v[1] as usize],
+                m2.points[2 * v[1] as usize + 1],
+            ],
+            [
+                m2.points[2 * v[2] as usize],
+                m2.points[2 * v[2] as usize + 1],
+            ],
         ];
         for k in 0..3 {
             let a = p[k];
@@ -255,7 +279,10 @@ pub fn measure_sheet_corner_angles_m2(m2: &SimplexMesh, sheet_covered_cells: &[b
 
     (0..nv)
         .map(|v| {
-            if has_sheet[v] && (on_rim[v] || has_non_sheet[v] || angle_sum[v] < TAU - 1e-5) && angle_sum[v] > 1e-6 {
+            if has_sheet[v]
+                && (on_rim[v] || has_non_sheet[v] || angle_sum[v] < TAU - 1e-5)
+                && angle_sum[v] > 1e-6
+            {
                 Some(angle_sum[v].min(TAU))
             } else {
                 None
@@ -315,9 +342,14 @@ pub fn measure_overlay_sheet_corners(cx: &Complex, z_s: f64) -> Vec<Option<f64>>
             let mut has_non_sheet_sector = false;
             for m in 0..k {
                 let next = (m + 1) % k;
-                let dtheta = if m + 1 < k { rv[next].0 - rv[m].0 } else { rv[0].0 + TAU - rv[m].0 };
+                let dtheta = if m + 1 < k {
+                    rv[next].0 - rv[m].0
+                } else {
+                    rv[0].0 + TAU - rv[m].0
+                };
                 let cell_opt = rv[m].1.or(rv[next].2);
-                let is_sheet = cell_opt.is_some_and(|c| cell_sheet.get(c as usize).copied().unwrap_or(false));
+                let is_sheet =
+                    cell_opt.is_some_and(|c| cell_sheet.get(c as usize).copied().unwrap_or(false));
                 if is_sheet {
                     omega += dtheta;
                     has_sheet_sector = true;
@@ -363,7 +395,13 @@ pub fn collect_overlay_sheet_corners(
         }
         let alpha = morrison_lewis_exponent(omega_rad, eps_ratio);
         let p = ov.vertices[v].p;
-        let sc = SheetCorner { vertex: v, pos: [p[0], p[1]], omega_rad, alpha, h_edge };
+        let sc = SheetCorner {
+            vertex: v,
+            pos: [p[0], p[1]],
+            omega_rad,
+            alpha,
+            h_edge,
+        };
         if sc.is_sharp() {
             corners.push(sc);
         }
@@ -490,7 +528,11 @@ pub fn apply_quarter_point_nodes_periodic(
     if mesh.dim != 3 || rim_verts.len() != mesh.n_points() {
         return report;
     }
-    let xi_base = if xi_qp.is_finite() { xi_qp.clamp(0.25, 0.50) } else { DEFAULT_QUARTER_POINT_XI };
+    let xi_base = if xi_qp.is_finite() {
+        xi_qp.clamp(0.25, 0.50)
+    } else {
+        DEFAULT_QUARTER_POINT_XI
+    };
     report.rim_vertices = rim_verts.iter().filter(|&&r| r).count();
     if report.rim_vertices == 0 || (xi_base - 0.50).abs() <= 1e-12 {
         mesh.set_qp_edges(&[]);
@@ -516,7 +558,11 @@ pub fn apply_quarter_point_nodes_periodic(
             return;
         }
         let (pa, pb) = (pt(ua), pt(ub));
-        let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
+        let mid = [
+            0.5 * (pa[0] + pb[0]),
+            0.5 * (pa[1] + pb[1]),
+            0.5 * (pa[2] + pb[2]),
+        ];
         let delta = q_opt.map_or(0.0, |q| dist3(q, mid));
         touches_curved_rim[ua] = true;
         touches_curved_rim[ub] = true;
@@ -533,7 +579,11 @@ pub fn apply_quarter_point_nodes_periodic(
         let (ua, ub) = (a as usize, b as usize);
         if rim_verts[ua] && rim_verts[ub] {
             let (pa, pb) = (pt(ua), pt(ub));
-            let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
+            let mid = [
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ];
             if dist3(q, mid) > 1e-12 * dist3(pa, pb) {
                 record_curved_rim_edge(a, b, Some(q));
             }
@@ -559,7 +609,8 @@ pub fn apply_quarter_point_nodes_periodic(
 
     type TwinChildrenMap = HashMap<[u32; 2], Vec<([u32; 2], [f64; 3])>>;
     // Build periodic twin correspondence across vertices & candidate QP edges
-    let (v_parent, periodic_edge_parent) = periodic_edge_parent_map(mesh, &candidate_qp_keys, periodic);
+    let (v_parent, periodic_edge_parent) =
+        periodic_edge_parent_map(mesh, &candidate_qp_keys, periodic);
     let mut twin_children: TwinChildrenMap = HashMap::new();
     for (&ce, &(pe, shift)) in &periodic_edge_parent {
         twin_children.entry(pe).or_default().push((ce, shift));
@@ -599,7 +650,11 @@ pub fn apply_quarter_point_nodes_periodic(
         if !(rim_verts[ua] ^ rim_verts[ub]) || edge_map.contains_key(&key) {
             continue;
         }
-        let (v_rim, p_rim, p_other) = if rim_verts[ua] { (ua, pt(ua), pt(ub)) } else { (ub, pt(ub), pt(ua)) };
+        let (v_rim, p_rim, p_other) = if rim_verts[ua] {
+            (ua, pt(ua), pt(ub))
+        } else {
+            (ub, pt(ub), pt(ua))
+        };
         let h_edge = dist3(p_rim, p_other);
         if h_edge <= 1e-30 {
             continue;
@@ -656,7 +711,9 @@ pub fn apply_quarter_point_nodes_periodic(
         return report;
     }
 
-    let sync_mesh = |mesh: &mut SimplexMesh, edge_map: &BTreeMap<[u32; 2], [f64; 3]>, qp_edges: &BTreeSet<[u32; 2]>| {
+    let sync_mesh = |mesh: &mut SimplexMesh,
+                     edge_map: &BTreeMap<[u32; 2], [f64; 3]>,
+                     qp_edges: &BTreeSet<[u32; 2]>| {
         let nodes_vec: Vec<([u32; 2], [f64; 3])> = edge_map.iter().map(|(&k, &v)| (k, v)).collect();
         mesh.set_edge_nodes(&nodes_vec);
         let qp_vec: Vec<[u32; 2]> = qp_edges.iter().copied().collect();

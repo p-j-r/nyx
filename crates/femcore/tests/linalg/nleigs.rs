@@ -7,16 +7,16 @@ use crate::common;
 use common::*;
 use femcore::linalg::contour::Ellipse;
 use femcore::linalg::csr::laplacian_1d;
-use femcore::linalg::dense::{Dense, solve_small};
+use femcore::linalg::dense::{solve_small, Dense};
 use femcore::linalg::faer_glue::generalized_eig_c64;
 use femcore::linalg::linop::LinearOperator;
-use femcore::linalg::nep::{BeynOptions, NepTerm, NonlinearEigenProblem, beyn_contour};
+use femcore::linalg::nep::{beyn_contour, BeynOptions, NepTerm, NonlinearEigenProblem};
 use femcore::linalg::nleigs::{
-    NleigsOperator, NleigsOptions, NullspaceDeflation, SaddleMassTerm, build_interpolant, curl_curl_saddle_point_nep,
-    nleigs, ray_samples,
+    build_interpolant, curl_curl_saddle_point_nep, nleigs, ray_samples, NleigsOperator,
+    NleigsOptions, NullspaceDeflation, SaddleMassTerm,
 };
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Csr};
+use femcore::linalg::{Csr, C64};
 
 fn c(re: f64, im: f64) -> C64 {
     C64::new(re, im)
@@ -69,20 +69,34 @@ fn drude(n: usize, wp: f64, gamma: f64) -> (NonlinearEigenProblem, Vec<C64>) {
     let l = laplacian_1d(n).to_complex();
     let id: Csr<C64> = Csr::identity(n);
     let p = NonlinearEigenProblem::new(vec![
-        NepTerm { matrix: l, f: Box::new(|_| C64::ONE) },
-        NepTerm { matrix: id, f: Box::new(move |z| -z * z + c(wp * wp, 0.0) * z / (z + c(0.0, gamma))) },
+        NepTerm {
+            matrix: l,
+            f: Box::new(|_| C64::ONE),
+        },
+        NepTerm {
+            matrix: id,
+            f: Box::new(move |z| -z * z + c(wp * wp, 0.0) * z / (z + c(0.0, gamma))),
+        },
     ])
     .unwrap();
     let mut all = Vec::new();
     for mu in laplacian_1d_eigenvalues(n) {
         // λ³ + iγλ² − (μ + ω_p²)λ − iγμ = 0
-        all.extend(roots(&[c(0.0, -gamma * mu), c(-(mu + wp * wp), 0.0), c(0.0, gamma), C64::ONE]));
+        all.extend(roots(&[
+            c(0.0, -gamma * mu),
+            c(-(mu + wp * wp), 0.0),
+            c(0.0, gamma),
+            C64::ONE,
+        ]));
     }
     (p, all)
 }
 
 fn inside(all: &[C64], region: &Ellipse) -> Vec<C64> {
-    all.iter().copied().filter(|z| region.contains(*z)).collect()
+    all.iter()
+        .copied()
+        .filter(|z| region.contains(*z))
+        .collect()
 }
 
 /// `L − λ I + i √λ I`: radiation-type condition; scalar equation `μ − λ + i√λ = 0`, `√λ = (i + √(4μ−1))/2`,
@@ -91,8 +105,14 @@ fn sqrt_problem(n: usize) -> (NonlinearEigenProblem, Vec<C64>) {
     let l = laplacian_1d(n).to_complex();
     let id: Csr<C64> = Csr::identity(n);
     let p = NonlinearEigenProblem::new(vec![
-        NepTerm { matrix: l, f: Box::new(|_| C64::ONE) },
-        NepTerm { matrix: id, f: Box::new(|z| -z + C64::new(0.0, 1.0) * z.sqrt()) },
+        NepTerm {
+            matrix: l,
+            f: Box::new(|_| C64::ONE),
+        },
+        NepTerm {
+            matrix: id,
+            f: Box::new(|z| -z + C64::new(0.0, 1.0) * z.sqrt()),
+        },
     ])
     .unwrap();
     let all = laplacian_1d_eigenvalues(n)
@@ -106,21 +126,39 @@ fn sqrt_problem(n: usize) -> (NonlinearEigenProblem, Vec<C64>) {
 #[test]
 fn rational_interpolation_of_entire_branch_and_pole_functions() {
     let id: Csr<C64> = Csr::identity(2);
-    let mk = |f: Box<dyn Fn(C64) -> C64>| NonlinearEigenProblem::new(vec![NepTerm { matrix: id.clone(), f }]).unwrap();
+    let mk = |f: Box<dyn Fn(C64) -> C64>| {
+        NonlinearEigenProblem::new(vec![NepTerm {
+            matrix: id.clone(),
+            f,
+        }])
+        .unwrap()
+    };
     let disc = Ellipse::circle(c(3.0, 0.0), 2.5);
     // entire: polynomial (all poles at infinity) interpolation converges geometrically
-    let (it, err) = build_interpolant(&mk(Box::new(|z| (-z).exp())), &disc, &[], 1e-12, 80, 400).unwrap();
+    let (it, err) =
+        build_interpolant(&mk(Box::new(|z| (-z).exp())), &disc, &[], 1e-12, 80, 400).unwrap();
     assert!(err < 1e-11, "exp: {err} at degree {}", it.degree());
     // a pole outside the region: the rational basis handles it with a modest degree, a polynomial would need far more
     let pole = c(-1.0, 0.5);
     let f_pole = move |z: C64| C64::ONE / (z - pole);
-    let (it, err) = build_interpolant(&mk(Box::new(f_pole)), &disc, &[pole], 1e-12, 80, 400).unwrap();
-    assert!(err < 1e-10 && it.degree() <= 24, "pole: {err} at degree {}", it.degree());
+    let (it, err) =
+        build_interpolant(&mk(Box::new(f_pole)), &disc, &[pole], 1e-12, 80, 400).unwrap();
+    assert!(
+        err < 1e-10 && it.degree() <= 24,
+        "pole: {err} at degree {}",
+        it.degree()
+    );
     let (itp, errp) = build_interpolant(&mk(Box::new(f_pole)), &disc, &[], 1e-12, 24, 400).unwrap();
-    assert!(errp > 100.0 * err, "polynomial {errp} vs rational {err} (degrees {} / {})", itp.degree(), it.degree());
+    assert!(
+        errp > 100.0 * err,
+        "polynomial {errp} vs rational {err} (degrees {} / {})",
+        itp.degree(),
+        it.degree()
+    );
     // branch point at 0 with the cut along the negative axis
     let cut = ray_samples(C64::ZERO, c(-1.0, 0.0), 1e-3, 1e4, 60);
-    let (it, err) = build_interpolant(&mk(Box::new(|z| z.sqrt())), &disc, &cut, 1e-10, 80, 400).unwrap();
+    let (it, err) =
+        build_interpolant(&mk(Box::new(|z| z.sqrt())), &disc, &cut, 1e-10, 80, 400).unwrap();
     assert!(err < 1e-8, "sqrt: {err} at degree {}", it.degree());
 }
 
@@ -135,46 +173,85 @@ fn the_dense_linearisation_has_the_nonlinear_eigenvalues_and_the_operator_matche
     let (a, b) = op.dense_pencil();
     // eigenvalues of the pencil (relative to the region's centre) inside the region are the true ones
     let (vals, _) = generalized_eig_c64(&b, &a).unwrap();
-    let want: Vec<C64> = all.iter().copied().filter(|z| region.contains(*z)).collect();
+    let want: Vec<C64> = all
+        .iter()
+        .copied()
+        .filter(|z| region.contains(*z))
+        .collect();
     assert!(!want.is_empty(), "test region contains no eigenvalue");
     for w in &want {
-        let d = vals.iter().map(|v| (*v + region.center - *w).norm()).fold(f64::INFINITY, f64::min);
-        assert!(d < 1e-8, "eigenvalue {w} missing from the pencil (closest {d:e})");
+        let d = vals
+            .iter()
+            .map(|v| (*v + region.center - *w).norm())
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            d < 1e-8,
+            "eigenvalue {w} missing from the pencil (closest {d:e})"
+        );
     }
     // the matrix-free operator equals (B − sA)⁻¹ A v
     let n = op.dim();
     let v = random_vector::<C64>(n, 3);
     let mut y = vec![C64::ZERO; n];
     op.apply(&v, &mut y);
-    let av: Vec<C64> = (0..n).map(|i| (0..n).fold(C64::ZERO, |sum, j| sum + a[(i, j)] * v[j])).collect();
+    let av: Vec<C64> = (0..n)
+        .map(|i| (0..n).fold(C64::ZERO, |sum, j| sum + a[(i, j)] * v[j]))
+        .collect();
     let sp = s - region.center; // the pencil is expressed relative to the centre
     let m = Dense::from_fn(n, n, |i, j| b[(i, j)] - sp * a[(i, j)]);
     let want_y = solve_small(&m, &av).unwrap();
-    let err = y.iter().zip(&want_y).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() / norm(&want_y);
+    let err = y
+        .iter()
+        .zip(&want_y)
+        .map(|(p, q)| (*p - *q).norm_sqr())
+        .sum::<f64>()
+        .sqrt()
+        / norm(&want_y);
     assert!(err < 1e-9, "operator vs dense: {err}");
 }
 
 #[test]
 fn nleigs_finds_all_quadratic_eigenvalues_in_a_region() {
     let (p, all) = damped(60, 0.3, 0.02);
-    let region = Ellipse { center: c(-0.15, 0.4), a: 0.12, b: 0.18 };
+    let region = Ellipse {
+        center: c(-0.15, 0.4),
+        a: 0.12,
+        b: 0.18,
+    };
     let want = inside(&all, &region);
     assert!(want.len() >= 6, "{}", want.len());
-    let r = nleigs(&p, &NleigsOptions { nev: want.len() + 6, ..NleigsOptions::new(region, 0) }).unwrap();
+    let r = nleigs(
+        &p,
+        &NleigsOptions {
+            nev: want.len() + 6,
+            ..NleigsOptions::new(region, 0)
+        },
+    )
+    .unwrap();
     assert_same_sets(&r.values, &want, 1e-8);
     assert!(r.residuals.iter().all(|&x| x < 1e-10), "{:?}", r.residuals);
-    println!("damped: degree {}, {} matvecs, {} restarts", r.degree, r.matvecs, r.restarts);
+    println!(
+        "damped: degree {}, {} matvecs, {} restarts",
+        r.degree, r.matvecs, r.restarts
+    );
 }
 
 #[test]
 fn nleigs_handles_the_pole_of_a_dispersive_medium() {
     let (p, all) = drude(40, 1.0, 0.2);
-    let region = Ellipse { center: c(1.3, -0.06), a: 0.2, b: 0.15 };
+    let region = Ellipse {
+        center: c(1.3, -0.06),
+        a: 0.2,
+        b: 0.15,
+    };
     let want = inside(&all, &region);
     assert!(want.len() >= 6);
     // the only singularity of the f_t is the pole at −iγ
-    let opts =
-        NleigsOptions { singularities: vec![c(0.0, -0.2)], nev: want.len() + 6, ..NleigsOptions::new(region, 0) };
+    let opts = NleigsOptions {
+        singularities: vec![c(0.0, -0.2)],
+        nev: want.len() + 6,
+        ..NleigsOptions::new(region, 0)
+    };
     let r = nleigs(&p, &opts).unwrap();
     assert_same_sets(&r.values, &want, 1e-8);
     assert!(r.residuals.iter().all(|&x| x < 1e-10), "{:?}", r.residuals);
@@ -190,7 +267,11 @@ fn nleigs_handles_the_pole_of_a_dispersive_medium() {
 #[test]
 fn nleigs_handles_a_square_root_branch_cut() {
     let (p, all) = sqrt_problem(50);
-    let region = Ellipse { center: c(2.5, 1.0), a: 2.0, b: 1.2 };
+    let region = Ellipse {
+        center: c(2.5, 1.0),
+        a: 2.0,
+        b: 1.2,
+    };
     let want = inside(&all, &region);
     assert!(want.len() >= 5, "{}", want.len());
     let opts = NleigsOptions {
@@ -217,23 +298,55 @@ fn nleigs_and_beyn_agree_on_a_delay_problem() {
     let l = laplacian_1d(n).to_complex();
     let id: Csr<C64> = Csr::identity(n);
     let p = NonlinearEigenProblem::new(vec![
-        NepTerm { matrix: l, f: Box::new(|_| C64::ONE) },
-        NepTerm { matrix: id, f: Box::new(|z| -z + (-z).exp()) },
+        NepTerm {
+            matrix: l,
+            f: Box::new(|_| C64::ONE),
+        },
+        NepTerm {
+            matrix: id,
+            f: Box::new(|z| -z + (-z).exp()),
+        },
     ])
     .unwrap();
-    let region = Ellipse { center: c(1.0, 0.0), a: 1.5, b: 1.0 };
-    let beyn = beyn_contour(&p, &BeynOptions { nodes: 64, ..BeynOptions::new(region) }).unwrap();
+    let region = Ellipse {
+        center: c(1.0, 0.0),
+        a: 1.5,
+        b: 1.0,
+    };
+    let beyn = beyn_contour(
+        &p,
+        &BeynOptions {
+            nodes: 64,
+            ..BeynOptions::new(region)
+        },
+    )
+    .unwrap();
     assert!(beyn.values.len() >= 3, "{:?}", beyn.values);
-    let r = nleigs(&p, &NleigsOptions { nev: beyn.values.len() + 6, ..NleigsOptions::new(region, 0) }).unwrap();
+    let r = nleigs(
+        &p,
+        &NleigsOptions {
+            nev: beyn.values.len() + 6,
+            ..NleigsOptions::new(region, 0)
+        },
+    )
+    .unwrap();
     assert_same_sets(&r.values, &beyn.values, 1e-7);
 }
 
 #[test]
 fn toar_basis_rank_stays_compact_on_high_degree_problem() {
     let (p, all) = sqrt_problem(60);
-    let region = Ellipse { center: c(1.6, 1.0), a: 0.6, b: 0.45 };
+    let region = Ellipse {
+        center: c(1.6, 1.0),
+        a: 0.6,
+        b: 0.45,
+    };
     let want = inside(&all, &region);
-    assert!(want.len() >= 3 && want.len() <= 12, "unexpected count {}", want.len());
+    assert!(
+        want.len() >= 3 && want.len() <= 12,
+        "unexpected count {}",
+        want.len()
+    );
     let nev = want.len() + 4;
     let ncv = (2 * nev).max(nev + 16).max(32);
     let opts = NleigsOptions {
@@ -244,7 +357,10 @@ fn toar_basis_rank_stays_compact_on_high_degree_problem() {
         ..NleigsOptions::new(region, 0)
     };
     let r = nleigs(&p, &opts).unwrap();
-    assert!(r.toar_compressed, "NLEIGS must use compact TOAR representation");
+    assert!(
+        r.toar_compressed,
+        "NLEIGS must use compact TOAR representation"
+    );
     // Uncompressed Krylov–Schur uses ncv * d vectors; TOAR stays bounded near O(ncv + d)
     assert!(
         r.basis_rank <= ncv + r.degree + 2,
@@ -259,7 +375,11 @@ fn toar_basis_rank_stays_compact_on_high_degree_problem() {
         ncv * r.degree
     );
     assert_same_sets(&r.values, &want, 1e-8);
-    assert!(r.residuals.iter().all(|&x| x < 1e-10), "max residual {:?}", r.residuals);
+    assert!(
+        r.residuals.iter().all(|&x| x < 1e-10),
+        "max residual {:?}",
+        r.residuals
+    );
 }
 
 #[test]
@@ -316,7 +436,10 @@ fn nleigs_deflates_curl_curl_nullspace_projector_and_saddle_point() {
         }
         let mut kg = vec![C64::ZERO; n];
         k_csr.spmv(&gv, &mut kg);
-        assert!(kg.iter().all(|z| z.norm() < 1e-13), "K*G must vanish identically");
+        assert!(
+            kg.iter().all(|z| z.norm() < 1e-13),
+            "K*G must vanish identically"
+        );
     }
 
     // (a) Homogeneous Drude medium with Projector deflation; region intentionally includes z = 0
@@ -325,10 +448,15 @@ fn nleigs_deflates_curl_curl_nullspace_projector_and_saddle_point() {
     let gamma_proj = 0.9;
     let m0 = Csr::<C64>::identity(n);
     let p_hom = NonlinearEigenProblem::new(vec![
-        NepTerm { matrix: k_csr.clone(), f: Box::new(|_| C64::ONE) },
+        NepTerm {
+            matrix: k_csr.clone(),
+            f: Box::new(|_| C64::ONE),
+        },
         NepTerm {
             matrix: m0.clone(),
-            f: Box::new(move |z| -z * z + C64::new(wp * wp, 0.0) * z / (z - C64::new(0.0, gamma_proj))),
+            f: Box::new(move |z| {
+                -z * z + C64::new(wp * wp, 0.0) * z / (z - C64::new(0.0, gamma_proj))
+            }),
         },
     ])
     .unwrap();
@@ -337,12 +465,21 @@ fn nleigs_deflates_curl_curl_nullspace_projector_and_saddle_point() {
     assert!(!region_with_zero.contains(c(0.0, gamma_proj)));
     let mut opts_proj = NleigsOptions::new(region_with_zero, 8);
     opts_proj.singularities = vec![c(0.0, gamma_proj)];
-    opts_proj.nullspace_deflation = Some(NullspaceDeflation::projector(g.clone(), m0.clone()).unwrap());
+    opts_proj.nullspace_deflation =
+        Some(NullspaceDeflation::projector(g.clone(), m0.clone()).unwrap());
     opts_proj.min_abs_lambda = Some(0.1);
     let r_proj = nleigs(&p_hom, &opts_proj).unwrap();
     assert!(!r_proj.values.is_empty(), "expected physical Drude modes");
-    assert!(r_proj.values.iter().all(|z| z.norm() > 0.2), "spurious z=0 leaked through projector: {:?}", r_proj.values);
-    assert!(r_proj.residuals.iter().all(|&x| x < 1e-10), "max residual {:?}", r_proj.residuals);
+    assert!(
+        r_proj.values.iter().all(|z| z.norm() > 0.2),
+        "spurious z=0 leaked through projector: {:?}",
+        r_proj.values
+    );
+    assert!(
+        r_proj.residuals.iter().all(|&x| x < 1e-10),
+        "max residual {:?}",
+        r_proj.residuals
+    );
 
     // (b) Inhomogeneous 2-material Drude + dielectric with curl_curl_saddle_point_nep (G bridges interface)
     let gamma = 0.08;
@@ -360,10 +497,20 @@ fn nleigs_deflates_curl_curl_nullspace_projector_and_saddle_point() {
     let gt = {
         let t = g.transpose();
         let vals: Vec<C64> = t.values().iter().map(|v| v.conj()).collect();
-        Csr::try_new(t.nrows(), t.ncols(), t.indptr().to_vec(), t.indices().to_vec(), vals).unwrap()
+        Csr::try_new(
+            t.nrows(),
+            t.ncols(),
+            t.indptr().to_vec(),
+            t.indices().to_vec(),
+            vals,
+        )
+        .unwrap()
     };
     let saddle = curl_curl_saddle_point_nep(
-        vec![NepTerm { matrix: k_csr.clone(), f: Box::new(|_| C64::ONE) }],
+        vec![NepTerm {
+            matrix: k_csr.clone(),
+            f: Box::new(|_| C64::ONE),
+        }],
         vec![
             SaddleMassTerm {
                 matrix: m_diel.clone(),
@@ -373,10 +520,13 @@ fn nleigs_deflates_curl_curl_nullspace_projector_and_saddle_point() {
             SaddleMassTerm {
                 matrix: m_drude.clone(),
                 f_mass: Box::new(move |z| {
-                    let eps = C64::ONE - C64::new(wp * wp, 0.0) / (z * z - C64::new(0.0, gamma) * z);
+                    let eps =
+                        C64::ONE - C64::new(wp * wp, 0.0) / (z * z - C64::new(0.0, gamma) * z);
                     -z * z * eps
                 }),
-                f_div: Box::new(move |z| C64::ONE - C64::new(wp * wp, 0.0) / (z * z - C64::new(0.0, gamma) * z)),
+                f_div: Box::new(move |z| {
+                    C64::ONE - C64::new(wp * wp, 0.0) / (z * z - C64::new(0.0, gamma) * z)
+                }),
             },
         ],
         &g,
@@ -386,8 +536,14 @@ fn nleigs_deflates_curl_curl_nullspace_projector_and_saddle_point() {
     )
     .unwrap();
     let p_phys = NonlinearEigenProblem::new(vec![
-        NepTerm { matrix: k_csr, f: Box::new(|_| C64::ONE) },
-        NepTerm { matrix: m_diel, f: Box::new(|z| -z * z) },
+        NepTerm {
+            matrix: k_csr,
+            f: Box::new(|_| C64::ONE),
+        },
+        NepTerm {
+            matrix: m_diel,
+            f: Box::new(|z| -z * z),
+        },
         NepTerm {
             matrix: m_drude,
             f: Box::new(move |z| {
@@ -401,14 +557,40 @@ fn nleigs_deflates_curl_curl_nullspace_projector_and_saddle_point() {
     let mut opts_saddle = NleigsOptions::new(region_saddle, 8);
     opts_saddle.singularities = vec![C64::ZERO, c(0.0, gamma)];
     let r_sad = nleigs(&saddle, &opts_saddle).unwrap();
-    assert!(!r_sad.values.is_empty(), "expected inhomogeneous saddle-point modes");
+    assert!(
+        !r_sad.values.is_empty(),
+        "expected inhomogeneous saddle-point modes"
+    );
     for (lam, vec_full) in r_sad.values.iter().zip(&r_sad.vectors) {
-        let p_norm: f64 = vec_full[n..].iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
-        assert!(p_norm < 1e-11, "Lagrange multiplier p must vanish identically, got {p_norm}");
+        let p_norm: f64 = vec_full[n..]
+            .iter()
+            .map(|v| v.norm_sqr())
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            p_norm < 1e-11,
+            "Lagrange multiplier p must vanish identically, got {p_norm}"
+        );
         let phys_res = p_phys.relative_residual(*lam, &vec_full[..n]);
-        assert!(phys_res < 1e-10, "physical residual {phys_res} >= 1e-10 at {lam}");
+        assert!(
+            phys_res < 1e-10,
+            "physical residual {phys_res} >= 1e-10 at {lam}"
+        );
     }
-    let beyn = beyn_contour(&saddle, &BeynOptions { nodes: 64, ..BeynOptions::new(region_saddle) }).unwrap();
-    assert_eq!(r_sad.values.len(), beyn.values.len(), "nleigs {:?} vs beyn {:?}", r_sad.values, beyn.values);
+    let beyn = beyn_contour(
+        &saddle,
+        &BeynOptions {
+            nodes: 64,
+            ..BeynOptions::new(region_saddle)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r_sad.values.len(),
+        beyn.values.len(),
+        "nleigs {:?} vs beyn {:?}",
+        r_sad.values,
+        beyn.values
+    );
     assert_same_sets(&r_sad.values, &beyn.values, 1e-9);
 }

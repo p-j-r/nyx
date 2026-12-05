@@ -50,7 +50,11 @@ pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub type Edge = [u32; 2];
 
 pub fn ekey(a: u32, b: u32) -> Edge {
-    if a < b { [a, b] } else { [b, a] }
+    if a < b {
+        [a, b]
+    } else {
+        [b, a]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,7 +94,11 @@ pub struct TopoOptions {
 
 impl Default for TopoOptions {
     fn default() -> Self {
-        TopoOptions { corner_angle_deg: 40.0, frozen_labels: Vec::new(), fixed_vertices: Vec::new() }
+        TopoOptions {
+            corner_angle_deg: 40.0,
+            frozen_labels: Vec::new(),
+            fixed_vertices: Vec::new(),
+        }
     }
 }
 
@@ -136,10 +144,16 @@ pub fn tri_area(p: &[[f64; 2]], t: &[u32; 3]) -> f64 {
 
 impl Work2 {
     /// Build from a mesh; the vertex metrics are `field` evaluated at the vertices.
-    pub fn from_mesh(mesh: &SimplexMesh<2>, field: &dyn MetricField<2>, opt: &TopoOptions) -> Result<Work2, String> {
-        mesh.check().map_err(|e| format!("input mesh invalid: {e}"))?;
-        let tris: Vec<[u32; 3]> =
-            (0..mesh.n_cells()).map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2]]).collect();
+    pub fn from_mesh(
+        mesh: &SimplexMesh<2>,
+        field: &dyn MetricField<2>,
+        opt: &TopoOptions,
+    ) -> Result<Work2, String> {
+        mesh.check()
+            .map_err(|e| format!("input mesh invalid: {e}"))?;
+        let tris: Vec<[u32; 3]> = (0..mesh.n_cells())
+            .map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2]])
+            .collect();
         let mut w = Work2 {
             pts: mesh.points.clone(),
             met: mesh.points.iter().map(|p| field.at(p)).collect(),
@@ -195,8 +209,13 @@ impl Work2 {
                     let (a, b) = (other(&es[0]), other(&es[1]));
                     let d1 = [w.pts[v][0] - w.pts[a][0], w.pts[v][1] - w.pts[a][1]];
                     let d2 = [w.pts[b][0] - w.pts[v][0], w.pts[b][1] - w.pts[v][1]];
-                    let c = (d1[0] * d2[0] + d1[1] * d2[1]) / (d1[0].hypot(d1[1]) * d2[0].hypot(d2[1]));
-                    if c >= cos_lim { VClass::Chain(0) } else { VClass::Corner }
+                    let c =
+                        (d1[0] * d2[0] + d1[1] * d2[1]) / (d1[0].hypot(d1[1]) * d2[0].hypot(d2[1]));
+                    if c >= cos_lim {
+                        VClass::Chain(0)
+                    } else {
+                        VClass::Corner
+                    }
                 }
                 _ => VClass::Corner,
             };
@@ -221,7 +240,9 @@ impl Work2 {
                     if matches!(w.vclass[end as usize], VClass::Chain(_)) {
                         w.vclass[end as usize] = VClass::Chain(id);
                         for &n in &vedges[end as usize] {
-                            if let std::collections::hash_map::Entry::Vacant(v) = w.chain_of.entry(n) {
+                            if let std::collections::hash_map::Entry::Vacant(v) =
+                                w.chain_of.entry(n)
+                            {
                                 v.insert(id);
                                 stack.push(n);
                             }
@@ -282,7 +303,11 @@ impl Work2 {
                 }
             }
         }
-        Snap { vstart, vlist, edges }
+        Snap {
+            vstart,
+            vlist,
+            edges,
+        }
     }
 
     /// Internal consistency: positive areas, manifold edges, every boundary and interface edge
@@ -295,7 +320,8 @@ impl Work2 {
             }
         }
         for (e, ts) in &snap.edges {
-            let constrained = ts[1] < 0 || self.tlabel[ts[0] as usize] != self.tlabel[ts[1] as usize];
+            let constrained =
+                ts[1] < 0 || self.tlabel[ts[0] as usize] != self.tlabel[ts[1] as usize];
             if constrained != self.chain_of.contains_key(e) {
                 return Err(format!(
                     "edge {e:?}: constrained={constrained} but chain entry {}",
@@ -312,7 +338,11 @@ impl Work2 {
             if snap.star(v as u32).is_empty() {
                 continue;
             }
-            let n = self.chain_of.keys().filter(|e| e[0] as usize == v || e[1] as usize == v).count();
+            let n = self
+                .chain_of
+                .keys()
+                .filter(|e| e[0] as usize == v || e[1] as usize == v)
+                .count();
             let ok = match c {
                 VClass::Interior => n == 0,
                 VClass::Chain(_) => n == 2,
@@ -350,22 +380,40 @@ impl Work2 {
         let snap = self.snapshot();
         for (t, tr) in self.tris.iter().enumerate() {
             if self.talive[t] {
-                out.push_cell(&[newid[tr[0] as usize], newid[tr[1] as usize], newid[tr[2] as usize]], self.tlabel[t]);
+                out.push_cell(
+                    &[
+                        newid[tr[0] as usize],
+                        newid[tr[1] as usize],
+                        newid[tr[2] as usize],
+                    ],
+                    self.tlabel[t],
+                );
             }
         }
         for (e, ts) in &snap.edges {
             if ts[1] >= 0 {
                 continue;
             }
-            let label = self.chain_of.get(e).and_then(|&c| match self.chains[c as usize].sig {
-                Sig::Bnd(l) if l != i32::MIN => Some(l),
-                _ => None,
-            });
+            let label = self
+                .chain_of
+                .get(e)
+                .and_then(|&c| match self.chains[c as usize].sig {
+                    Sig::Bnd(l) if l != i32::MIN => Some(l),
+                    _ => None,
+                });
             if let Some(l) = label {
                 // keep the orientation of the owning triangle (counter-clockwise, outward)
                 let tr = self.tris[ts[0] as usize];
-                let k = (0..3).find(|&k| ekey(tr[(k + 1) % 3], tr[(k + 2) % 3]) == *e).unwrap();
-                out.push_facet(&[newid[tr[(k + 1) % 3] as usize], newid[tr[(k + 2) % 3] as usize]], l);
+                let k = (0..3)
+                    .find(|&k| ekey(tr[(k + 1) % 3], tr[(k + 2) % 3]) == *e)
+                    .unwrap();
+                out.push_facet(
+                    &[
+                        newid[tr[(k + 1) % 3] as usize],
+                        newid[tr[(k + 2) % 3] as usize],
+                    ],
+                    l,
+                );
             }
         }
         (out, mets)
@@ -384,7 +432,11 @@ mod tests {
         let w = Work2::from_mesh(&m, &UniformSize(0.2), &TopoOptions::default()).unwrap();
         w.check().unwrap();
         let corners = w.vclass.iter().filter(|c| **c == VClass::Corner).count();
-        let chain = w.vclass.iter().filter(|c| matches!(c, VClass::Chain(_))).count();
+        let chain = w
+            .vclass
+            .iter()
+            .filter(|c| matches!(c, VClass::Chain(_)))
+            .count();
         assert_eq!(corners, 4);
         assert_eq!(chain, 4 * 3);
         assert_eq!(w.chains.len(), 4);
@@ -401,9 +453,17 @@ mod tests {
         assert_eq!(mets.len(), m.n_points());
         assert_eq!(back.points, m.points);
         assert_eq!(back.cells, m.cells);
-        let mut a: Vec<_> = (0..m.n_facets()).map(|f| (crate::adapt::work::facet_key(m.facet(f)), m.facet_label[f])).collect();
-        let mut b: Vec<_> =
-            (0..back.n_facets()).map(|f| (crate::adapt::work::facet_key(back.facet(f)), back.facet_label[f])).collect();
+        let mut a: Vec<_> = (0..m.n_facets())
+            .map(|f| (crate::adapt::work::facet_key(m.facet(f)), m.facet_label[f]))
+            .collect();
+        let mut b: Vec<_> = (0..back.n_facets())
+            .map(|f| {
+                (
+                    crate::adapt::work::facet_key(back.facet(f)),
+                    back.facet_label[f],
+                )
+            })
+            .collect();
         a.sort();
         b.sort();
         assert_eq!(a, b);
@@ -413,25 +473,43 @@ mod tests {
     fn interface_chain_and_tjunctions() {
         let mut m = box_tri([[0.0, 2.0], [0.0, 1.0]], 8, 4);
         for c in 0..m.n_cells() {
-            let cx: f64 = m.cell(c).iter().map(|&v| m.points[v as usize][0]).sum::<f64>() / 3.0;
+            let cx: f64 = m
+                .cell(c)
+                .iter()
+                .map(|&v| m.points[v as usize][0])
+                .sum::<f64>()
+                / 3.0;
             m.cell_label[c] = if cx < 1.0 { 1 } else { 2 };
         }
         let w = Work2::from_mesh(&m, &UniformSize(0.2), &TopoOptions::default()).unwrap();
         w.check().unwrap();
-        let iface: Vec<usize> = (0..w.chains.len()).filter(|&c| matches!(w.chains[c].sig, Sig::Iface(1, 2))).collect();
+        let iface: Vec<usize> = (0..w.chains.len())
+            .filter(|&c| matches!(w.chains[c].sig, Sig::Iface(1, 2)))
+            .collect();
         assert_eq!(iface.len(), 1);
         // interface vertices: 3 interior ones slide, the two ends meet the boundary: corners
-        let on_if: Vec<VClass> =
-            (0..w.pts.len()).filter(|&v| (w.pts[v][0] - 1.0).abs() < 1e-12).map(|v| w.vclass[v]).collect();
+        let on_if: Vec<VClass> = (0..w.pts.len())
+            .filter(|&v| (w.pts[v][0] - 1.0).abs() < 1e-12)
+            .map(|v| w.vclass[v])
+            .collect();
         assert_eq!(on_if.len(), 5);
         assert_eq!(on_if.iter().filter(|c| **c == VClass::Corner).count(), 2);
-        assert_eq!(on_if.iter().filter(|c| **c == VClass::Chain(iface[0] as u32)).count(), 3);
+        assert_eq!(
+            on_if
+                .iter()
+                .filter(|c| **c == VClass::Chain(iface[0] as u32))
+                .count(),
+            3
+        );
     }
 
     #[test]
     fn frozen_labels_mark_chains() {
         let m = box_tri([[0.0, 1.0], [0.0, 1.0]], 3, 3);
-        let opt = TopoOptions { frozen_labels: vec![side_label(0, false)], ..Default::default() };
+        let opt = TopoOptions {
+            frozen_labels: vec![side_label(0, false)],
+            ..Default::default()
+        };
         let w = Work2::from_mesh(&m, &UniformSize(0.3), &opt).unwrap();
         assert_eq!(w.chains.iter().filter(|c| c.frozen).count(), 1);
     }

@@ -72,13 +72,15 @@ fn current() -> Value {
 
 #[test]
 fn the_script_api_matches_its_exemplar() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/architecture/contracts/script_api.v1.json");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/architecture/contracts/script_api.v1.json");
     let now = current();
     if std::env::var_os("NYX_WRITE_CONTRACT").is_some() {
         std::fs::write(&path, serde_json::to_string_pretty(&now).unwrap() + "\n").unwrap();
         return;
     }
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e} (NYX_WRITE_CONTRACT=1 writes it)", path.display()));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e} (NYX_WRITE_CONTRACT=1 writes it)", path.display()));
     let exemplar: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(exemplar, now, "the script API changed: bump the version in VERSIONS.md and rewrite the exemplar with NYX_WRITE_CONTRACT=1");
 }

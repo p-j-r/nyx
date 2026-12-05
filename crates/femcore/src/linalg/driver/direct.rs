@@ -1,5 +1,8 @@
 use crate::linalg::csr::Csr;
-use crate::linalg::direct::{Definiteness, FactorBackend, FactorDiagnostics, FactorStats, ShiftedFactorization, ShiftedSolver, Used};
+use crate::linalg::direct::{
+    Definiteness, FactorBackend, FactorDiagnostics, FactorStats, ShiftedFactorization,
+    ShiftedSolver, Used,
+};
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::mixed::{LowPrecision, MixedPrecisionLu};
 use crate::linalg::scalar::Scalar;
@@ -23,7 +26,13 @@ pub struct DirectSolveCheck {
 }
 
 /// Computes `||A x - b||_2 / (a_fro * ||x||_2 + ||b||_2)` using a single `SpMV` into scratch `ax`.
-pub fn backward_residual_with_fro<T: Scalar>(a: &Csr<T>, a_fro: f64, b: &[T], x: &[T], ax: &mut [T]) -> f64 {
+pub fn backward_residual_with_fro<T: Scalar>(
+    a: &Csr<T>,
+    a_fro: f64,
+    b: &[T],
+    x: &[T],
+    ax: &mut [T],
+) -> f64 {
     if !x.iter().all(|v| v.is_finite()) || !b.iter().all(|v| v.is_finite()) {
         return f64::INFINITY;
     }
@@ -95,7 +104,10 @@ fn direct_solver_kind(stats: &FactorStats, diag: &FactorDiagnostics) -> &'static
         match stats.backend {
             FactorBackend::CholeskyAmd | FactorBackend::CholeskyNd => "direct_chol",
             FactorBackend::LbltAmd | FactorBackend::LbltNd => "direct_lbl",
-            FactorBackend::LuColamd | FactorBackend::LuAmd | FactorBackend::LuNd | FactorBackend::BlrNd => "direct_lu",
+            FactorBackend::LuColamd
+            | FactorBackend::LuAmd
+            | FactorBackend::LuNd
+            | FactorBackend::BlrNd => "direct_lu",
             FactorBackend::None => match stats.used {
                 Used::Cholesky => "direct_chol",
                 Used::Lu => "direct_lu",
@@ -168,13 +180,20 @@ impl<T: FaerScalar> DirectSolver<T> {
         let mut fac = ShiftedFactorization::new(
             a,
             None,
-            if spd { Definiteness::PositiveDefinite } else { Definiteness::General },
+            if spd {
+                Definiteness::PositiveDefinite
+            } else {
+                Definiteness::General
+            },
         )
         .map_err(|e| format!("sparse factorisation failed: {e}"))?;
         fac.ordering = fill_ordering(n);
         crate::par::on_factor_pool(|| fac.set_shift(T::ZERO))
             .map_err(|e| format!("sparse factorisation failed (singular matrix?): {e}"))?;
-        Ok(DirectSolver { backend: DirectBackend::Exact(Box::new(fac)), n })
+        Ok(DirectSolver {
+            backend: DirectBackend::Exact(Box::new(fac)),
+            n,
+        })
     }
 
     /// Factorises a non-symmetric sparse matrix directly with general COLAMD `LU` (`FR-34`),
@@ -196,7 +215,10 @@ impl<T: FaerScalar> DirectSolver<T> {
         fac.force_general_lu = true;
         crate::par::on_factor_pool(|| fac.set_shift(T::ZERO))
             .map_err(|e| format!("sparse factorisation failed (singular matrix?): {e}"))?;
-        Ok(DirectSolver { backend: DirectBackend::Exact(Box::new(fac)), n })
+        Ok(DirectSolver {
+            backend: DirectBackend::Exact(Box::new(fac)),
+            n,
+        })
     }
 
     /// Factorises a sparse matrix using single-precision `LU` with double-precision Carson–Higham GMRES-IR refinement,
@@ -314,10 +336,12 @@ impl<T: FaerScalar> DirectSolver<T> {
         if bs.len() <= 1 || self.n <= 5_000 || crate::par::threads() <= 1 {
             return bs.iter().map(|b| self.solve(b)).collect();
         }
-        crate::par::map_chunks(bs, 1, |cols| cols.iter().map(|b| self.solve(b)).collect::<Vec<Vec<T>>>())
-            .into_iter()
-            .flatten()
-            .collect()
+        crate::par::map_chunks(bs, 1, |cols| {
+            cols.iter().map(|b| self.solve(b)).collect::<Vec<Vec<T>>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Solves for several right-hand sides and checks the worst backward residual across RHS, triggering
@@ -334,7 +358,10 @@ impl<T: FaerScalar> DirectSolver<T> {
         let diagnostics = self.diagnostics();
         let (is_shift_invert, mixed_kind) = match &self.backend {
             DirectBackend::Exact(fac) => (fac.is_shift_invert_pencil(), None),
-            DirectBackend::Mixed { solver, shift_invert } => (
+            DirectBackend::Mixed {
+                solver,
+                shift_invert,
+            } => (
                 *shift_invert,
                 Some(if solver.used_fallback() {
                     "mixed_lu_fallback"
@@ -345,7 +372,11 @@ impl<T: FaerScalar> DirectSolver<T> {
         };
         let trigger_rcond = !is_shift_invert
             && (diagnostics.is_anomalous_pivot_growth() || !eps_alg.is_finite() || eps_alg > 1e-8);
-        let rcond_estimate = if trigger_rcond { self.rcond_estimate() } else { None };
+        let rcond_estimate = if trigger_rcond {
+            self.rcond_estimate()
+        } else {
+            None
+        };
         DirectSolveCheck {
             algebraic_residual: eps_alg,
             rcond_estimate,

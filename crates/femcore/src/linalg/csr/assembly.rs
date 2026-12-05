@@ -31,12 +31,30 @@ pub type CCoo = Triplets<C64>;
 
 impl<T: Scalar> Triplets<T> {
     pub fn new(nrows: usize, ncols: usize) -> Self {
-        assert!(nrows <= u32::MAX as usize && ncols <= u32::MAX as usize, "Triplets dimensions ({nrows}, {ncols}) overflow u32");
-        Triplets { nrows, ncols, rows: vec![], cols: vec![], vals: vec![] }
+        assert!(
+            nrows <= u32::MAX as usize && ncols <= u32::MAX as usize,
+            "Triplets dimensions ({nrows}, {ncols}) overflow u32"
+        );
+        Triplets {
+            nrows,
+            ncols,
+            rows: vec![],
+            cols: vec![],
+            vals: vec![],
+        }
     }
     pub fn with_capacity(nrows: usize, ncols: usize, cap: usize) -> Self {
-        assert!(nrows <= u32::MAX as usize && ncols <= u32::MAX as usize, "Triplets dimensions ({nrows}, {ncols}) overflow u32");
-        Triplets { nrows, ncols, rows: Vec::with_capacity(cap), cols: Vec::with_capacity(cap), vals: Vec::with_capacity(cap) }
+        assert!(
+            nrows <= u32::MAX as usize && ncols <= u32::MAX as usize,
+            "Triplets dimensions ({nrows}, {ncols}) overflow u32"
+        );
+        Triplets {
+            nrows,
+            ncols,
+            rows: Vec::with_capacity(cap),
+            cols: Vec::with_capacity(cap),
+            vals: Vec::with_capacity(cap),
+        }
     }
     pub fn nrows(&self) -> usize {
         self.nrows
@@ -55,7 +73,12 @@ impl<T: Scalar> Triplets<T> {
     }
     #[inline]
     pub fn push(&mut self, r: usize, c: usize, v: T) {
-        assert!(r < self.nrows && c < self.ncols, "Triplets::push ({r}, {c}) out of bounds ({}, {})", self.nrows, self.ncols);
+        assert!(
+            r < self.nrows && c < self.ncols,
+            "Triplets::push ({r}, {c}) out of bounds ({}, {})",
+            self.nrows,
+            self.ncols
+        );
         let r_u32 = u32::try_from(r).expect("Triplets row index overflows u32");
         let c_u32 = u32::try_from(c).expect("Triplets column index overflows u32");
         self.rows.push(r_u32);
@@ -82,7 +105,10 @@ impl<T: Scalar> Triplets<T> {
     }
     /// Adds the dense block `local[a*cols.len() + b]` at `(rows[a], cols[b])`; exact zeros are skipped.
     pub fn push_block(&mut self, rows: &[usize], cols: &[usize], local: &[T]) {
-        let expected = rows.len().checked_mul(cols.len()).expect("push_block block size overflow");
+        let expected = rows
+            .len()
+            .checked_mul(cols.len())
+            .expect("push_block block size overflow");
         assert_eq!(local.len(), expected);
         for (a, &r) in rows.iter().enumerate() {
             for (b, &cc) in cols.iter().enumerate() {
@@ -97,7 +123,10 @@ impl<T: Scalar> Triplets<T> {
     pub fn to_csr(&self) -> Csr<T> {
         let n = self.nrows;
         let nnz = self.rows.len();
-        assert!(nnz == self.cols.len() && nnz == self.vals.len(), "Triplets buffer length mismatch");
+        assert!(
+            nnz == self.cols.len() && nnz == self.vals.len(),
+            "Triplets buffer length mismatch"
+        );
         let mut count = vec![0usize; n.checked_add(1).expect("Triplets nrows overflow")];
         for &r in &self.rows {
             let ru = r as usize;
@@ -123,7 +152,11 @@ impl<T: Scalar> Triplets<T> {
             row.clear();
             for &k in &order[count[r]..count[r + 1]] {
                 let col = self.cols[k];
-                assert!((col as usize) < self.ncols, "Triplets col index {col} >= {}", self.ncols);
+                assert!(
+                    (col as usize) < self.ncols,
+                    "Triplets col index {col} >= {}",
+                    self.ncols
+                );
                 row.push((col, self.vals[k]));
             }
             row.sort_unstable_by_key(|e| e.0);
@@ -210,12 +243,23 @@ impl<T: Scalar> Csr<T> {
     }
     pub fn from_diag(d: &[T]) -> Self {
         let n = d.len();
-        assert!(n <= u32::MAX as usize, "Csr::from_diag dimension {n} overflows u32");
-        let indices: Vec<u32> = (0..n).map(|i| u32::try_from(i).expect("u32 index")).collect();
+        assert!(
+            n <= u32::MAX as usize,
+            "Csr::from_diag dimension {n} overflows u32"
+        );
+        let indices: Vec<u32> = (0..n)
+            .map(|i| u32::try_from(i).expect("u32 index"))
+            .collect();
         Self::try_new(n, n, (0..=n).collect(), indices, d.to_vec()).expect("valid diagonal CSR")
     }
     /// From `usize` column indices (rows sorted by the caller); panics on an inconsistent matrix, which is a bug of the caller.
-    pub fn from_raw(nrows: usize, ncols: usize, indptr: Vec<usize>, indices: Vec<usize>, values: Vec<T>) -> Self {
+    pub fn from_raw(
+        nrows: usize,
+        ncols: usize,
+        indptr: Vec<usize>,
+        indices: Vec<usize>,
+        values: Vec<T>,
+    ) -> Self {
         let u32_indices: Vec<u32> = indices
             .into_iter()
             .map(|c| u32::try_from(c).expect("Csr::from_raw column index overflows u32"))
@@ -264,7 +308,10 @@ impl<T: Scalar> Csr<T> {
     }
     /// Rows `rows` and columns `cols` (index lists in the given order); entries whose column is not in `cols` are dropped.
     pub fn submatrix(&self, rows: &[usize], cols: &[usize]) -> Csr<T> {
-        assert!(cols.len() <= u32::MAX as usize, "Csr::submatrix column count overflows u32");
+        assert!(
+            cols.len() <= u32::MAX as usize,
+            "Csr::submatrix column count overflows u32"
+        );
         let mut map = vec![u32::MAX; self.ncols];
         for (j, &c) in cols.iter().enumerate() {
             map[c] = u32::try_from(j).expect("u32 index");
@@ -300,7 +347,10 @@ impl<T: Scalar> Csr<T> {
             .iter()
             .try_fold(0usize, |acc, b| acc.checked_add(b.ncols))
             .expect("Csr::block_diag ncols overflow");
-        assert!(ncols <= u32::MAX as usize, "Csr::block_diag ncols {ncols} overflows u32");
+        assert!(
+            ncols <= u32::MAX as usize,
+            "Csr::block_diag ncols {ncols} overflows u32"
+        );
         let mut indptr = vec![0usize];
         let (mut indices, mut values) = (Vec::new(), Vec::new());
         let mut co = 0usize;
@@ -309,7 +359,10 @@ impl<T: Scalar> Csr<T> {
             for r in 0..b.nrows {
                 let (cs, vs) = b.row(r);
                 for (&cc, &v) in cs.iter().zip(vs) {
-                    indices.push(cc.checked_add(co_u32).expect("Csr::block_diag index overflow"));
+                    indices.push(
+                        cc.checked_add(co_u32)
+                            .expect("Csr::block_diag index overflow"),
+                    );
                     values.push(v);
                 }
                 indptr.push(indices.len());
@@ -341,7 +394,8 @@ impl<T: Scalar> Csr<T> {
     }
     /// Symmetrised copy `(A + A^T)/2`.
     pub fn symmetrized(&self) -> Csr<T> {
-        self.add_scaled(&self.transpose(), T::ONE).scaled(T::from_f64(0.5))
+        self.add_scaled(&self.transpose(), T::ONE)
+            .scaled(T::from_f64(0.5))
     }
     /// Entrywise conjugate (identity for real matrices).
     pub fn conj(&self) -> Csr<T> {

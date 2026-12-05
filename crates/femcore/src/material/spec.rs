@@ -8,7 +8,8 @@
 
 use super::bcs::{bcs_surface_impedance, BcsEval, FilmModel, Superconducting};
 use super::coupled::{
-    resolve_piezo_legendre_duals, Dielectric, ElectroOptic, Interfaces, Photoelastic, Piezoelectric, Viscoelastic,
+    resolve_piezo_legendre_duals, Dielectric, ElectroOptic, Interfaces, Photoelastic,
+    Piezoelectric, Viscoelastic,
 };
 use super::elastic::Elastic;
 use super::nonlinear::{Nonlinear, CHI2_KEYS, CHI3_KEYS, NONLINEAR_KEYS, QPM_KEYS};
@@ -213,7 +214,24 @@ pub const TOP_KEYS_V1: &[&str] = &[
     "optical",
 ];
 
-pub const ELASTIC_KEYS: &[&str] = &["source", "unit", "compliance_unit", "class", "unique_axis", "matrix", "compliance", "E", "nu", "lambda", "mu", "K", "G", "c11", "c12", "c44"];
+pub const ELASTIC_KEYS: &[&str] = &[
+    "source",
+    "unit",
+    "compliance_unit",
+    "class",
+    "unique_axis",
+    "matrix",
+    "compliance",
+    "E",
+    "nu",
+    "lambda",
+    "mu",
+    "K",
+    "G",
+    "c11",
+    "c12",
+    "c44",
+];
 pub const THERMAL_KEYS: &[&str] = &[
     "source",
     "conductivity",
@@ -231,11 +249,24 @@ pub const THERMAL_KEYS: &[&str] = &[
     "contraction",
     "contraction_unit",
 ];
-pub const ELECTRICAL_KEYS: &[&str] = &["source", "permittivity", "permeability", "conductivity", "conductivity_unit"];
+pub const ELECTRICAL_KEYS: &[&str] = &[
+    "source",
+    "permittivity",
+    "permeability",
+    "conductivity",
+    "conductivity_unit",
+];
 
-fn positive(s: &Section, key: &str, v: Option<f64>, what: &str) -> Result<Option<f64>, MaterialError> {
+fn positive(
+    s: &Section,
+    key: &str,
+    v: Option<f64>,
+    what: &str,
+) -> Result<Option<f64>, MaterialError> {
     match v {
-        Some(x) if !x.is_finite() || x <= 0.0 => Err(s.err(key, format!("{what} must be positive (found {x})"))),
+        Some(x) if !x.is_finite() || x <= 0.0 => {
+            Err(s.err(key, format!("{what} must be positive (found {x})")))
+        }
         other => Ok(other),
     }
 }
@@ -243,7 +274,11 @@ fn positive(s: &Section, key: &str, v: Option<f64>, what: &str) -> Result<Option
 fn is_temp_curve_value(v: &toml::Value) -> bool {
     match v {
         toml::Value::Table(t) => {
-            if t.contains_key("form") || t.contains_key("T") || t.contains_key("T_range") || t.contains_key("theta_e") {
+            if t.contains_key("form")
+                || t.contains_key("T")
+                || t.contains_key("T_range")
+                || t.contains_key("theta_e")
+            {
                 return true;
             }
             if t.contains_key("perp") && t.contains_key("par") && t.len() == 2 {
@@ -260,9 +295,16 @@ fn m3_to_tensor(m: &M3) -> Tensor {
     let diag = m[0][1].abs() < 1e-12 && m[0][2].abs() < 1e-12 && m[1][2].abs() < 1e-12;
     if diag {
         if (m[0][0] - m[1][1]).abs() < 1e-12 * m[0][0].abs().max(1.0) {
-            Tensor::Uniaxial { perp: m[0][0], par: m[2][2] }
+            Tensor::Uniaxial {
+                perp: m[0][0],
+                par: m[2][2],
+            }
         } else {
-            Tensor::Diagonal { x: m[0][0], y: m[1][1], z: m[2][2] }
+            Tensor::Diagonal {
+                x: m[0][0],
+                y: m[1][1],
+                z: m[2][2],
+            }
         }
     } else {
         Tensor::Symmetric {
@@ -289,8 +331,15 @@ impl MaterialSpec {
     }
 
     /// Reads a material from a parsed table (already merged with its base if it had `extends`).
-    pub fn from_table(table: &toml::Table, fallback_name: &str) -> Result<MaterialSpec, MaterialError> {
-        let name = table.get("name").and_then(|v| v.as_str()).unwrap_or(fallback_name).to_string();
+    pub fn from_table(
+        table: &toml::Table,
+        fallback_name: &str,
+    ) -> Result<MaterialSpec, MaterialError> {
+        let name = table
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(fallback_name)
+            .to_string();
         let mut s = Section::new(&name, "", table);
         if let Some(base) = table.get("extends") {
             let base = base.as_str().unwrap_or("?");
@@ -303,9 +352,24 @@ impl MaterialSpec {
         let fmt = match s.value("format") {
             Some(toml::Value::Integer(1)) => FORMAT_V1,
             Some(toml::Value::Integer(2)) => FORMAT,
-            Some(toml::Value::Integer(n)) => return Err(s.err("format", format!("this file is format {n}, but this version of nyx reads format 1 or 2"))),
-            Some(_) => return Err(s.err("format", "must be a whole number; write format = 2 (or format = 1)")),
-            None => return Err(s.err("format", "is missing; the first line of a material file is format = 2 (or format = 1)")),
+            Some(toml::Value::Integer(n)) => {
+                return Err(s.err(
+                    "format",
+                    format!("this file is format {n}, but this version of nyx reads format 1 or 2"),
+                ))
+            }
+            Some(_) => {
+                return Err(s.err(
+                    "format",
+                    "must be a whole number; write format = 2 (or format = 1)",
+                ))
+            }
+            None => {
+                return Err(s.err(
+                    "format",
+                    "is missing; the first line of a material file is format = 2 (or format = 1)",
+                ))
+            }
         };
         s.string("name")?;
         let description = s.string("description")?;
@@ -326,17 +390,29 @@ impl MaterialSpec {
         };
         let crystal_setting = match s.string("crystal_setting")? {
             Some(ref text) => Some(CrystalSetting::parse(text).ok_or_else(|| {
-                s.err("crystal_setting", format!("unknown crystal_setting '{text}'; expected \"IEEE-1987\" or \"IRE-1949\""))
+                s.err(
+                    "crystal_setting",
+                    format!(
+                        "unknown crystal_setting '{text}'; expected \"IEEE-1987\" or \"IRE-1949\""
+                    ),
+                )
             })?),
             None => None,
         };
         let raw_rt = s.quantity("reference_temperature", Dim::Temperature, None)?;
-        let reference_temperature = positive(&s, "reference_temperature", raw_rt, "reference_temperature")?;
+        let reference_temperature =
+            positive(&s, "reference_temperature", raw_rt, "reference_temperature")?;
         let t_ref = reference_temperature.unwrap_or(293.15);
 
         let density = s.quantity("density", Dim::Density, None)?;
         let density = positive(&s, "density", density, "the density")?;
-        let residual_stress = TensorProp::read(&mut s, "residual_stress", Dim::Pressure, Requirement::SymmetricOnly, "residual_stress")?;
+        let residual_stress = TensorProp::read(
+            &mut s,
+            "residual_stress",
+            Dim::Pressure,
+            Requirement::SymmetricOnly,
+            "residual_stress",
+        )?;
 
         let elastic = match s.sub("elastic")? {
             None => None,
@@ -351,17 +427,29 @@ impl MaterialSpec {
         if let Some(mut t) = s.sub("thermal")? {
             thermal.source = read_sources(&mut t, "source")?;
             if t.value("conductivity").is_some_and(is_temp_curve_value) {
-                let curve = TempTensor::read(&mut t, "conductivity", Dim::ThermalConductivity, None)?.unwrap();
+                let curve =
+                    TempTensor::read(&mut t, "conductivity", Dim::ThermalConductivity, None)?
+                        .unwrap();
                 let val = curve.eval_tensor(t_ref);
-                val.check(Requirement::PositiveDefinite, "thermal conductivity").map_err(|m| t.err("conductivity", m))?;
+                val.check(Requirement::PositiveDefinite, "thermal conductivity")
+                    .map_err(|m| t.err("conductivity", m))?;
                 thermal.conductivity = Some(val);
                 thermal.conductivity_t = Some(curve);
             } else {
-                thermal.conductivity = TensorProp::read(&mut t, "conductivity", Dim::ThermalConductivity, Requirement::PositiveDefinite, "thermal conductivity")?;
+                thermal.conductivity = TensorProp::read(
+                    &mut t,
+                    "conductivity",
+                    Dim::ThermalConductivity,
+                    Requirement::PositiveDefinite,
+                    "thermal conductivity",
+                )?;
             }
-            if let Some(curve) = TempTensor::read(&mut t, "conductivity_T", Dim::ThermalConductivity, None)? {
+            if let Some(curve) =
+                TempTensor::read(&mut t, "conductivity_T", Dim::ThermalConductivity, None)?
+            {
                 let val = curve.eval_tensor(t_ref);
-                val.check(Requirement::PositiveDefinite, "thermal.conductivity_T").map_err(|m| t.err("conductivity_T", m))?;
+                val.check(Requirement::PositiveDefinite, "thermal.conductivity_T")
+                    .map_err(|m| t.err("conductivity_T", m))?;
                 if thermal.conductivity.is_none() {
                     thermal.conductivity = Some(val);
                 }
@@ -369,10 +457,14 @@ impl MaterialSpec {
             }
 
             if t.value("specific_heat").is_some_and(is_temp_curve_value) {
-                let curve = TempCurve::read(&mut t, "specific_heat", Dim::SpecificHeat, None)?.unwrap();
+                let curve =
+                    TempCurve::read(&mut t, "specific_heat", Dim::SpecificHeat, None)?.unwrap();
                 let v = curve.eval(t_ref);
                 if !v.is_finite() || v <= 0.0 {
-                    return Err(t.err("specific_heat", format!("specific_heat({t_ref} K) must be positive (found {v})")));
+                    return Err(t.err(
+                        "specific_heat",
+                        format!("specific_heat({t_ref} K) must be positive (found {v})"),
+                    ));
                 }
                 thermal.specific_heat = Some(v);
                 thermal.specific_heat_t = Some(curve);
@@ -380,10 +472,15 @@ impl MaterialSpec {
                 let cp = t.quantity("specific_heat", Dim::SpecificHeat, None)?;
                 thermal.specific_heat = positive(&t, "specific_heat", cp, "the specific heat")?;
             }
-            if let Some(curve) = TempCurve::read(&mut t, "specific_heat_T", Dim::SpecificHeat, None)? {
+            if let Some(curve) =
+                TempCurve::read(&mut t, "specific_heat_T", Dim::SpecificHeat, None)?
+            {
                 let v = curve.eval(t_ref);
                 if !v.is_finite() || v <= 0.0 {
-                    return Err(t.err("specific_heat_T", format!("specific_heat_T({t_ref} K) must be positive (found {v})")));
+                    return Err(t.err(
+                        "specific_heat_T",
+                        format!("specific_heat_T({t_ref} K) must be positive (found {v})"),
+                    ));
                 }
                 if thermal.specific_heat.is_none() {
                     thermal.specific_heat = Some(v);
@@ -394,72 +491,130 @@ impl MaterialSpec {
             if t.value("expansion").is_some_and(is_temp_curve_value) {
                 let curve = TempTensor::read(&mut t, "expansion", Dim::PerKelvin, None)?.unwrap();
                 let val = curve.eval_tensor(t_ref);
-                val.check(Requirement::SymmetricOnly, "thermal expansion").map_err(|m| t.err("expansion", m))?;
+                val.check(Requirement::SymmetricOnly, "thermal expansion")
+                    .map_err(|m| t.err("expansion", m))?;
                 thermal.expansion = Some(val);
                 thermal.expansion_t = Some(curve);
             } else {
-                thermal.expansion = TensorProp::read(&mut t, "expansion", Dim::PerKelvin, Requirement::SymmetricOnly, "thermal expansion")?;
+                thermal.expansion = TensorProp::read(
+                    &mut t,
+                    "expansion",
+                    Dim::PerKelvin,
+                    Requirement::SymmetricOnly,
+                    "thermal expansion",
+                )?;
             }
             if let Some(curve) = TempTensor::read(&mut t, "expansion_T", Dim::PerKelvin, None)? {
                 let val = curve.eval_tensor(t_ref);
-                val.check(Requirement::SymmetricOnly, "thermal.expansion_T").map_err(|m| t.err("expansion_T", m))?;
+                val.check(Requirement::SymmetricOnly, "thermal.expansion_T")
+                    .map_err(|m| t.err("expansion_T", m))?;
                 if thermal.expansion.is_none() {
                     thermal.expansion = Some(val);
                 }
                 thermal.expansion_t = Some(curve);
             }
 
-            thermal.contraction = TempTensor::read(&mut t, "contraction", Dim::Dimensionless, None)?;
+            thermal.contraction =
+                TempTensor::read(&mut t, "contraction", Dim::Dimensionless, None)?;
             t.finish(THERMAL_KEYS)?;
         }
 
         let mut electrical = Electrical::default();
         if let Some(mut t) = s.sub("electrical")? {
             electrical.source = read_sources(&mut t, "source")?;
-            electrical.permittivity = TensorProp::read(&mut t, "permittivity", Dim::Dimensionless, Requirement::PositiveDefinite, "relative permittivity")?;
+            electrical.permittivity = TensorProp::read(
+                &mut t,
+                "permittivity",
+                Dim::Dimensionless,
+                Requirement::PositiveDefinite,
+                "relative permittivity",
+            )?;
             let mu = t.number("permeability")?;
-            electrical.permeability = positive(&t, "permeability", mu, "the relative permeability")?;
+            electrical.permeability =
+                positive(&t, "permeability", mu, "the relative permeability")?;
             if t.value("conductivity").is_some_and(is_temp_curve_value) {
-                let curve = TempTensor::read(&mut t, "conductivity", Dim::ElectricalConductivity, None)?.unwrap();
+                let curve =
+                    TempTensor::read(&mut t, "conductivity", Dim::ElectricalConductivity, None)?
+                        .unwrap();
                 let val = curve.eval_tensor(t_ref);
-                val.check(Requirement::NonNegative, "electrical conductivity").map_err(|m| t.err("conductivity", m))?;
+                val.check(Requirement::NonNegative, "electrical conductivity")
+                    .map_err(|m| t.err("conductivity", m))?;
                 electrical.conductivity = Some(val);
                 electrical.conductivity_t = Some(curve);
             } else {
-                electrical.conductivity = TensorProp::read(&mut t, "conductivity", Dim::ElectricalConductivity, Requirement::NonNegative, "electrical conductivity")?;
+                electrical.conductivity = TensorProp::read(
+                    &mut t,
+                    "conductivity",
+                    Dim::ElectricalConductivity,
+                    Requirement::NonNegative,
+                    "electrical conductivity",
+                )?;
             }
             if electrical.conductivity.is_none() {
                 if t.value("sigma").is_some_and(is_temp_curve_value) {
-                    let curve = TempTensor::read(&mut t, "sigma", Dim::ElectricalConductivity, None)?.unwrap();
+                    let curve =
+                        TempTensor::read(&mut t, "sigma", Dim::ElectricalConductivity, None)?
+                            .unwrap();
                     let val = curve.eval_tensor(t_ref);
-                    val.check(Requirement::NonNegative, "electrical conductivity").map_err(|m| t.err("sigma", m))?;
+                    val.check(Requirement::NonNegative, "electrical conductivity")
+                        .map_err(|m| t.err("sigma", m))?;
                     electrical.conductivity = Some(val);
                     electrical.conductivity_t = Some(curve);
                 } else {
-                    electrical.conductivity = TensorProp::read(&mut t, "sigma", Dim::ElectricalConductivity, Requirement::NonNegative, "electrical conductivity")?;
+                    electrical.conductivity = TensorProp::read(
+                        &mut t,
+                        "sigma",
+                        Dim::ElectricalConductivity,
+                        Requirement::NonNegative,
+                        "electrical conductivity",
+                    )?;
                 }
             }
-            if let Some(curve) = TempTensor::read(&mut t, "conductivity_T", Dim::ElectricalConductivity, None)? {
+            if let Some(curve) =
+                TempTensor::read(&mut t, "conductivity_T", Dim::ElectricalConductivity, None)?
+            {
                 let val = curve.eval_tensor(t_ref);
-                val.check(Requirement::NonNegative, "electrical.conductivity_T").map_err(|m| t.err("conductivity_T", m))?;
+                val.check(Requirement::NonNegative, "electrical.conductivity_T")
+                    .map_err(|m| t.err("conductivity_T", m))?;
                 if electrical.conductivity.is_none() {
                     electrical.conductivity = Some(val);
                 }
                 electrical.conductivity_t = Some(curve);
             }
-            if let Some(curve) = TempTensor::read(&mut t, "sigma_T", Dim::ElectricalConductivity, None)? {
+            if let Some(curve) =
+                TempTensor::read(&mut t, "sigma_T", Dim::ElectricalConductivity, None)?
+            {
                 let val = curve.eval_tensor(t_ref);
-                val.check(Requirement::NonNegative, "electrical.sigma_T").map_err(|m| t.err("sigma_T", m))?;
+                val.check(Requirement::NonNegative, "electrical.sigma_T")
+                    .map_err(|m| t.err("sigma_T", m))?;
                 if electrical.conductivity.is_none() {
                     electrical.conductivity = Some(val);
                 }
                 electrical.conductivity_t = Some(curve);
             }
-            electrical.loss_tangent = TensorProp::read(&mut t, "loss_tangent", Dim::Dimensionless, Requirement::NonNegative, "dielectric loss tangent")?;
+            electrical.loss_tangent = TensorProp::read(
+                &mut t,
+                "loss_tangent",
+                Dim::Dimensionless,
+                Requirement::NonNegative,
+                "dielectric loss tangent",
+            )?;
             if electrical.loss_tangent.is_none() {
-                electrical.loss_tangent = TensorProp::read(&mut t, "tan_delta", Dim::Dimensionless, Requirement::NonNegative, "dielectric loss tangent")?;
+                electrical.loss_tangent = TensorProp::read(
+                    &mut t,
+                    "tan_delta",
+                    Dim::Dimensionless,
+                    Requirement::NonNegative,
+                    "dielectric loss tangent",
+                )?;
             }
-            electrical.permeability_tensor = TensorProp::read(&mut t, "mu_r", Dim::Dimensionless, Requirement::PositiveDefinite, "relative permeability tensor")?;
+            electrical.permeability_tensor = TensorProp::read(
+                &mut t,
+                "mu_r",
+                Dim::Dimensionless,
+                Requirement::PositiveDefinite,
+                "relative permeability tensor",
+            )?;
             electrical.gyrotropy = super::tensor::read_axial_vec3(&mut t, "gyrotropy")?;
             electrical.gyrotropy_im = super::tensor::read_axial_vec3(&mut t, "gyrotropy_im")?;
             electrical.mu_gyrotropy = super::tensor::read_axial_vec3(&mut t, "mu_gyrotropy")?;
@@ -487,15 +642,43 @@ impl MaterialSpec {
             t.finish(ELECTRICAL_PARSE_KEYS)?;
         }
 
-        let dielectric = s.sub("dielectric")?.map(|mut d| Dielectric::read(&mut d)).transpose()?;
-        let superconducting = s.sub("superconducting")?.map(|mut sc| Superconducting::read(&mut sc)).transpose()?;
-        let piezoelectric = s.sub("piezoelectric")?.map(|mut pz| Piezoelectric::read(&mut pz, point_group)).transpose()?;
-        let photoelastic = s.sub("photoelastic")?.map(|mut pe| Photoelastic::read(&mut pe, point_group)).transpose()?;
-        let electro_optic = s.sub("electro_optic")?.map(|mut eo| ElectroOptic::read(&mut eo, point_group)).transpose()?;
-        let viscoelastic = s.sub("viscoelastic")?.map(|mut ve| Viscoelastic::read(&mut ve, point_group)).transpose()?;
-        let interfaces = s.sub("interfaces")?.map(|mut iface| Interfaces::read(&mut iface)).transpose()?.unwrap_or_default();
-        let sheet_2d = s.sub("sheet_2d")?.map(|mut sh| Sheet2d::read(&mut sh)).transpose()?;
-        let nonlinear = s.sub("nonlinear")?.map(|mut nl| Nonlinear::read(&mut nl, point_group)).transpose()?;
+        let dielectric = s
+            .sub("dielectric")?
+            .map(|mut d| Dielectric::read(&mut d))
+            .transpose()?;
+        let superconducting = s
+            .sub("superconducting")?
+            .map(|mut sc| Superconducting::read(&mut sc))
+            .transpose()?;
+        let piezoelectric = s
+            .sub("piezoelectric")?
+            .map(|mut pz| Piezoelectric::read(&mut pz, point_group))
+            .transpose()?;
+        let photoelastic = s
+            .sub("photoelastic")?
+            .map(|mut pe| Photoelastic::read(&mut pe, point_group))
+            .transpose()?;
+        let electro_optic = s
+            .sub("electro_optic")?
+            .map(|mut eo| ElectroOptic::read(&mut eo, point_group))
+            .transpose()?;
+        let viscoelastic = s
+            .sub("viscoelastic")?
+            .map(|mut ve| Viscoelastic::read(&mut ve, point_group))
+            .transpose()?;
+        let interfaces = s
+            .sub("interfaces")?
+            .map(|mut iface| Interfaces::read(&mut iface))
+            .transpose()?
+            .unwrap_or_default();
+        let sheet_2d = s
+            .sub("sheet_2d")?
+            .map(|mut sh| Sheet2d::read(&mut sh))
+            .transpose()?;
+        let nonlinear = s
+            .sub("nonlinear")?
+            .map(|mut nl| Nonlinear::read(&mut nl, point_group))
+            .transpose()?;
 
         if let Some(pg) = point_group.filter(|pg| pg.forbids_piezo_and_pockels()) {
             if piezoelectric.is_some() {
@@ -552,7 +735,11 @@ impl MaterialSpec {
 
         if fmt == FORMAT_V1 {
             // Retain v1 surface compatibility while still permitting [superconducting] from sibling branch
-            let v1_plus: Vec<&str> = TOP_KEYS_V1.iter().copied().chain(std::iter::once("superconducting")).collect();
+            let v1_plus: Vec<&str> = TOP_KEYS_V1
+                .iter()
+                .copied()
+                .chain(std::iter::once("superconducting"))
+                .collect();
             s.finish(&v1_plus)?;
         } else {
             s.finish(TOP_KEYS)?;
@@ -592,8 +779,16 @@ impl MaterialSpec {
 
     /// Reads a file; the file name (without `.toml`) is the name if the file has none.
     pub fn load(path: &Path) -> Result<MaterialSpec, MaterialError> {
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unnamed").to_string();
-        let text = std::fs::read_to_string(path).map_err(|e| MaterialError { material: stem.clone(), path: String::new(), message: format!("cannot read {}: {e}", path.display()) })?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unnamed")
+            .to_string();
+        let text = std::fs::read_to_string(path).map_err(|e| MaterialError {
+            material: stem.clone(),
+            path: String::new(),
+            message: format!("cannot read {}: {e}", path.display()),
+        })?;
         Self::from_toml_named(&text, &stem).map_err(|mut e| {
             if e.material != stem {
                 e.material = format!("{} (file {stem}.toml)", e.material);
@@ -631,7 +826,12 @@ impl MaterialSpec {
         if let Some(d) = self.density {
             t.insert("density".into(), format!("{d} kg/m^3").into());
         }
-        put_tensor(&mut t, "residual_stress", self.residual_stress.as_ref(), Some("Pa"));
+        put_tensor(
+            &mut t,
+            "residual_stress",
+            self.residual_stress.as_ref(),
+            Some("Pa"),
+        );
         if let Some(e) = &self.elastic {
             t.insert("elastic".into(), toml::Value::Table(e.write()));
         }
@@ -639,7 +839,12 @@ impl MaterialSpec {
         if let Some(v) = write_sources(&self.thermal.source) {
             th.insert("source".into(), v);
         }
-        put_tensor(&mut th, "conductivity", self.thermal.conductivity.as_ref(), Some("W/(m*K)"));
+        put_tensor(
+            &mut th,
+            "conductivity",
+            self.thermal.conductivity.as_ref(),
+            Some("W/(m*K)"),
+        );
         if let Some(ct) = &self.thermal.conductivity_t {
             th.insert("conductivity_T".into(), ct.to_toml(Some("W/(m*K)")));
         }
@@ -649,7 +854,12 @@ impl MaterialSpec {
         if let Some(cpt) = &self.thermal.specific_heat_t {
             th.insert("specific_heat_T".into(), cpt.to_toml(Some("J/(kg*K)")));
         }
-        put_tensor(&mut th, "expansion", self.thermal.expansion.as_ref(), Some("1/K"));
+        put_tensor(
+            &mut th,
+            "expansion",
+            self.thermal.expansion.as_ref(),
+            Some("1/K"),
+        );
         if let Some(at) = &self.thermal.expansion_t {
             th.insert("expansion_T".into(), at.to_toml(Some("1/K")));
         }
@@ -663,15 +873,30 @@ impl MaterialSpec {
         if let Some(v) = write_sources(&self.electrical.source) {
             el.insert("source".into(), v);
         }
-        put_tensor(&mut el, "permittivity", self.electrical.permittivity.as_ref(), None);
+        put_tensor(
+            &mut el,
+            "permittivity",
+            self.electrical.permittivity.as_ref(),
+            None,
+        );
         if let Some(m) = self.electrical.permeability {
             el.insert("permeability".into(), toml::Value::Float(m));
         }
-        put_tensor(&mut el, "conductivity", self.electrical.conductivity.as_ref(), Some("S/m"));
+        put_tensor(
+            &mut el,
+            "conductivity",
+            self.electrical.conductivity.as_ref(),
+            Some("S/m"),
+        );
         if let Some(st) = &self.electrical.conductivity_t {
             el.insert("conductivity_T".into(), st.to_toml(Some("S/m")));
         }
-        put_tensor(&mut el, "loss_tangent", self.electrical.loss_tangent.as_ref(), None);
+        put_tensor(
+            &mut el,
+            "loss_tangent",
+            self.electrical.loss_tangent.as_ref(),
+            None,
+        );
         if !el.is_empty() {
             t.insert("electrical".into(), toml::Value::Table(el));
         }
@@ -742,18 +967,31 @@ impl MaterialSpec {
         if dl_c.is_some() {
             return dl_c;
         }
-        let dl_f = self.dielectric.as_ref().and_then(|d| d.eps_free.as_ref()).map(TensorProp::matrix);
+        let dl_f = self
+            .dielectric
+            .as_ref()
+            .and_then(|d| d.eps_free.as_ref())
+            .map(TensorProp::matrix);
         if let (Some(ef), Some(el), Some(pz)) = (dl_f, &self.elastic, &self.piezoelectric) {
             if let Ok((ec, _, _, _)) = resolve_piezo_legendre_duals(&el.c, pz, None, Some(&ef)) {
                 return Some(ec);
             }
         }
-        dl_f.or_else(|| self.electrical.permittivity.as_ref().map(TensorProp::matrix))
+        dl_f.or_else(|| {
+            self.electrical
+                .permittivity
+                .as_ref()
+                .map(TensorProp::matrix)
+        })
     }
 
     /// Free (constant-stress) static/microwave relative permittivity `eps^T` in the crystal frame.
     pub fn permittivity_free(&self) -> Option<M3> {
-        let dl_f = self.dielectric.as_ref().and_then(|d| d.eps_free.as_ref()).map(TensorProp::matrix);
+        let dl_f = self
+            .dielectric
+            .as_ref()
+            .and_then(|d| d.eps_free.as_ref())
+            .map(TensorProp::matrix);
         if dl_f.is_some() {
             return dl_f;
         }
@@ -786,8 +1024,14 @@ impl MaterialSpec {
                 .and_then(|d| d.eps_clamped.as_ref().or(d.eps_r.as_ref()))
                 .or(self.electrical.permittivity.as_ref())
                 .map(TensorProp::matrix);
-            let ef = self.dielectric.as_ref().and_then(|d| d.eps_free.as_ref()).map(TensorProp::matrix);
-            if let Ok((_, _, _, cd_voigt)) = resolve_piezo_legendre_duals(&el.c, pz, ec.as_ref(), ef.as_ref()) {
+            let ef = self
+                .dielectric
+                .as_ref()
+                .and_then(|d| d.eps_free.as_ref())
+                .map(TensorProp::matrix);
+            if let Ok((_, _, _, cd_voigt)) =
+                resolve_piezo_legendre_duals(&el.c, pz, ec.as_ref(), ef.as_ref())
+            {
                 return Some(cd_voigt);
             }
         }
@@ -805,18 +1049,34 @@ impl MaterialSpec {
     ) -> Option<((M3, M3), Vec<super::state_t::ComponentClamp>)> {
         let mut clamps = Vec::new();
         let (mut re_cryst, mut im_cryst) = if let Some(dl) = &self.dielectric {
-            if let Some(((re, im), c)) = dl.complex_permittivity_checked(freq_hz, temp_k, e_field_v_per_m, prefer_free) {
+            if let Some(((re, im), c)) =
+                dl.complex_permittivity_checked(freq_hz, temp_k, e_field_v_per_m, prefer_free)
+            {
                 clamps = c;
                 (re, im)
             } else {
-                let re = if prefer_free { self.permittivity_free()? } else { self.permittivity_clamped()? };
+                let re = if prefer_free {
+                    self.permittivity_free()?
+                } else {
+                    self.permittivity_clamped()?
+                };
                 (re, [[0.0; 3]; 3])
             }
         } else {
-            let re = if prefer_free { self.permittivity_free()? } else { self.permittivity_clamped()? };
+            let re = if prefer_free {
+                self.permittivity_free()?
+            } else {
+                self.permittivity_clamped()?
+            };
             (re, [[0.0; 3]; 3])
         };
-        if prefer_free && self.dielectric.as_ref().and_then(|d| d.eps_free.as_ref()).is_none() {
+        if prefer_free
+            && self
+                .dielectric
+                .as_ref()
+                .and_then(|d| d.eps_free.as_ref())
+                .is_none()
+        {
             if let Some(free_re) = self.permittivity_free() {
                 re_cryst = free_re;
             }
@@ -838,7 +1098,10 @@ impl MaterialSpec {
             }
         }
         let r = rotation(euler_deg);
-        Some(((rotate_tensor(&re_cryst, &r), rotate_tensor(&im_cryst, &r)), clamps))
+        Some((
+            (rotate_tensor(&re_cryst, &r), rotate_tensor(&im_cryst, &r)),
+            clamps,
+        ))
     }
 
     /// Evaluates global-frame microwave complex permittivity `(eps_re, eps_im_loss)` where
@@ -851,8 +1114,14 @@ impl MaterialSpec {
         prefer_free: bool,
         euler_deg: [f64; 3],
     ) -> Option<(M3, M3)> {
-        self.complex_microwave_permittivity_checked(freq_hz, temp_k, e_field_v_per_m, prefer_free, euler_deg)
-            .map(|(v, _)| v)
+        self.complex_microwave_permittivity_checked(
+            freq_hz,
+            temp_k,
+            e_field_v_per_m,
+            prefer_free,
+            euler_deg,
+        )
+        .map(|(v, _)| v)
     }
 
     /// Evaluates thermal conductivity `k(T)` (W/(m*K)) at `temp_k` with clamping metadata.
@@ -872,7 +1141,10 @@ impl MaterialSpec {
     }
 
     /// Evaluates specific heat `c_p(T)` (J/(kg*K)) at `temp_k` with optional clamping metadata.
-    pub fn specific_heat_at_checked(&self, temp_k: Option<f64>) -> Option<(f64, Option<super::state_t::TempClampInfo>)> {
+    pub fn specific_heat_at_checked(
+        &self,
+        temp_k: Option<f64>,
+    ) -> Option<(f64, Option<super::state_t::TempClampInfo>)> {
         match (temp_k, &self.thermal.specific_heat_t) {
             (Some(t), Some(curve)) => {
                 let checked = curve.eval_checked(t);
@@ -910,13 +1182,18 @@ impl MaterialSpec {
     ) -> Option<(TensorProp, Vec<super::state_t::ComponentClamp>)> {
         match (temp_k, &self.electrical.conductivity_t) {
             (Some(t), Some(curve)) => Some(curve.eval_tensor_checked(t)),
-            _ => self.electrical.conductivity.clone().map(|v| (v, Vec::new())),
+            _ => self
+                .electrical
+                .conductivity
+                .clone()
+                .map(|v| (v, Vec::new())),
         }
     }
 
     /// Evaluates electrical conductivity `sigma(T)` (S/m) at `temp_k`, defaulting to reference temperature.
     pub fn electrical_conductivity_at(&self, temp_k: Option<f64>) -> Option<TensorProp> {
-        self.electrical_conductivity_at_checked(temp_k).map(|(v, _)| v)
+        self.electrical_conductivity_at_checked(temp_k)
+            .map(|(v, _)| v)
     }
 
     /// Convenience BCS surface impedance evaluator using `[superconducting]` defaults when omitted.
@@ -956,11 +1233,12 @@ impl MaterialSpec {
             message: "this material has no [sheet_2d] section".into(),
         })?;
         let omega = 2.0 * std::f64::consts::PI * freq_hz;
-        sh.eval_tensor(omega, temp_k, mu_c_j, b_0_t).map_err(|message| MaterialError {
-            material: self.name.clone(),
-            path: "sheet_2d".into(),
-            message,
-        })
+        sh.eval_tensor(omega, temp_k, mu_c_j, b_0_t)
+            .map_err(|message| MaterialError {
+                material: self.name.clone(),
+                path: "sheet_2d".into(),
+                message,
+            })
     }
 
     /// The material in the `Anisotropy` form placed with Bunge angles in degrees.
@@ -1010,7 +1288,11 @@ impl MaterialSpec {
                 .as_ref()
                 .or(self.electrical.conductivity.as_ref())
                 .map(TensorProp::to_legacy),
-            electrical_conductivity: self.electrical.conductivity.as_ref().map(TensorProp::to_legacy),
+            electrical_conductivity: self
+                .electrical
+                .conductivity
+                .as_ref()
+                .map(TensorProp::to_legacy),
             permittivity: perm_cryst.map(|m| m3_to_tensor(&m)),
             expansion: self.thermal.expansion.as_ref().map(TensorProp::to_legacy),
             euler_deg,
@@ -1078,16 +1360,43 @@ impl MaterialSpec {
         put("mu_r", self.electrical.permeability);
         put(
             "eps_r",
-            self.electrical.permittivity.as_ref().and_then(TensorProp::as_scalar).or_else(|| {
-                self.dielectric
-                    .as_ref()
-                    .and_then(|d| d.eps_clamped.as_ref().or(d.eps_free.as_ref()).or(d.eps_r.as_ref()))
-                    .and_then(TensorProp::as_scalar)
-            }),
+            self.electrical
+                .permittivity
+                .as_ref()
+                .and_then(TensorProp::as_scalar)
+                .or_else(|| {
+                    self.dielectric
+                        .as_ref()
+                        .and_then(|d| {
+                            d.eps_clamped
+                                .as_ref()
+                                .or(d.eps_free.as_ref())
+                                .or(d.eps_r.as_ref())
+                        })
+                        .and_then(TensorProp::as_scalar)
+                }),
         );
-        put("sigma", self.electrical.conductivity.as_ref().and_then(TensorProp::as_scalar));
-        put("k", self.thermal.conductivity.as_ref().and_then(TensorProp::as_scalar));
-        put("alpha", self.thermal.expansion.as_ref().and_then(TensorProp::as_scalar));
+        put(
+            "sigma",
+            self.electrical
+                .conductivity
+                .as_ref()
+                .and_then(TensorProp::as_scalar),
+        );
+        put(
+            "k",
+            self.thermal
+                .conductivity
+                .as_ref()
+                .and_then(TensorProp::as_scalar),
+        );
+        put(
+            "alpha",
+            self.thermal
+                .expansion
+                .as_ref()
+                .and_then(TensorProp::as_scalar),
+        );
         if let Some(e) = &self.elastic {
             if e.detect_class() == super::Class::Isotropic {
                 let (lam, mu) = (e.c[0][1], 0.5 * (e.c[0][0] - e.c[0][1]));
@@ -1125,12 +1434,22 @@ impl MaterialSpec {
             message: "this material has no [optical] section, so it has no refractive index; add one (for example model = \"constant\", n = 1.45)".into(),
         })?;
         o.permittivity_global_checked(lambda_m, temp_k, euler_deg)
-            .map_err(|e: OpticsError| MaterialError { material: self.name.clone(), path: "optical".into(), message: e.to_string() })
+            .map_err(|e: OpticsError| MaterialError {
+                material: self.name.clone(),
+                path: "optical".into(),
+                message: e.to_string(),
+            })
     }
 
     /// Relative permittivity tensor at a wavelength (m) and temperature (K) in the frame of a crystal rotated by Bunge angles.
-    pub fn optical_permittivity(&self, lambda_m: f64, temp_k: Option<f64>, euler_deg: [f64; 3]) -> Result<[[Complex64; 3]; 3], MaterialError> {
-        self.optical_permittivity_checked(lambda_m, temp_k, euler_deg).map(|(eps, _)| eps)
+    pub fn optical_permittivity(
+        &self,
+        lambda_m: f64,
+        temp_k: Option<f64>,
+        euler_deg: [f64; 3],
+    ) -> Result<[[Complex64; 3]; 3], MaterialError> {
+        self.optical_permittivity_checked(lambda_m, temp_k, euler_deg)
+            .map(|(eps, _)| eps)
     }
 }
 
@@ -1154,12 +1473,18 @@ pub struct Library {
 
 /// The library names closest to `name`: all that tie for the smallest edit distance, which must be at most 3.
 fn nearest<'a>(name: &str, names: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
-    let scored: Vec<(usize, &String)> = names.map(|n| (super::reader::edit_distance(name, n), n)).collect();
+    let scored: Vec<(usize, &String)> = names
+        .map(|n| (super::reader::edit_distance(name, n), n))
+        .collect();
     let best = scored.iter().map(|(d, _)| *d).min().unwrap_or(usize::MAX);
     if best > 3 {
         return Vec::new();
     }
-    scored.into_iter().filter(|(d, _)| *d == best).map(|(_, n)| n).collect()
+    scored
+        .into_iter()
+        .filter(|(d, _)| *d == best)
+        .map(|(_, n)| n)
+        .collect()
 }
 
 impl Library {
@@ -1196,11 +1521,19 @@ impl Library {
         files.sort();
         let (mut raw, mut errors) = (BTreeMap::new(), Vec::new());
         for f in files {
-            let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+            let stem = f
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
             let text = match std::fs::read_to_string(&f) {
                 Ok(t) => t,
                 Err(e) => {
-                    errors.push(MaterialError { material: stem, path: String::new(), message: format!("cannot read {}: {e}", f.display()) });
+                    errors.push(MaterialError {
+                        material: stem,
+                        path: String::new(),
+                        message: format!("cannot read {}: {e}", f.display()),
+                    });
                     continue;
                 }
             };
@@ -1209,7 +1542,11 @@ impl Library {
                 Ok(t) => {
                     raw.insert(stem.to_ascii_lowercase(), (stem, t));
                 }
-                Err(e) => errors.push(MaterialError { material: stem, path: String::new(), message: format!("the file is not valid TOML: {e}") }),
+                Err(e) => errors.push(MaterialError {
+                    material: stem,
+                    path: String::new(),
+                    message: format!("the file is not valid TOML: {e}"),
+                }),
             }
         }
         let (mut materials, mut tables) = (BTreeMap::new(), BTreeMap::new());
@@ -1226,7 +1563,10 @@ impl Library {
     /// A copy of the library with more materials given as TOML text by name (user overlays or project materials).
     /// `extends` dependencies among `texts` and into `self` are resolved regardless of filename/key order.
     /// All texts with problems are reported together.
-    pub fn with_texts(&self, texts: &BTreeMap<String, String>) -> Result<Library, Vec<MaterialError>> {
+    pub fn with_texts(
+        &self,
+        texts: &BTreeMap<String, String>,
+    ) -> Result<Library, Vec<MaterialError>> {
         let (lib, errors) = self.with_texts_lossy(texts);
         if errors.is_empty() {
             Ok(lib)
@@ -1236,7 +1576,10 @@ impl Library {
     }
 
     /// Like `with_texts`, but keeps `self` and all valid entries from `texts` even when some entries fail to parse or validate.
-    pub fn with_texts_lossy(&self, texts: &BTreeMap<String, String>) -> (Library, Vec<MaterialError>) {
+    pub fn with_texts_lossy(
+        &self,
+        texts: &BTreeMap<String, String>,
+    ) -> (Library, Vec<MaterialError>) {
         let mut lib = self.clone();
         let (mut raw, mut errors) = (BTreeMap::new(), Vec::new());
         for (name, text) in texts {
@@ -1252,12 +1595,23 @@ impl Library {
                 }),
             }
         }
-        resolve_raw_into(&raw, Some(&self.tables), &mut lib.materials, &mut lib.tables, &mut errors, false);
+        resolve_raw_into(
+            &raw,
+            Some(&self.tables),
+            &mut lib.materials,
+            &mut lib.tables,
+            &mut errors,
+            false,
+        );
         (lib, errors)
     }
 
     /// `read`, with the table after `extends` was resolved.
-    pub fn read_table(&self, text: &str, fallback_name: &str) -> Result<(MaterialSpec, toml::Table), MaterialError> {
+    pub fn read_table(
+        &self,
+        text: &str,
+        fallback_name: &str,
+    ) -> Result<(MaterialSpec, toml::Table), MaterialError> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let table: toml::Table = text.parse().map_err(|e: toml::de::Error| MaterialError {
             material: fallback_name.to_string(),
@@ -1267,8 +1621,15 @@ impl Library {
         let merged = match table.get("extends") {
             None => table,
             Some(b) => {
-                let base = b.as_str().ok_or_else(|| MaterialError { material: fallback_name.to_string(), path: "extends".into(), message: "must be the name of a library material in quotes".into() })?;
-                let bt = self.tables.get(&base.to_ascii_lowercase()).ok_or_else(|| missing_base(fallback_name, base, self.tables.keys()))?;
+                let base = b.as_str().ok_or_else(|| MaterialError {
+                    material: fallback_name.to_string(),
+                    path: "extends".into(),
+                    message: "must be the name of a library material in quotes".into(),
+                })?;
+                let bt = self
+                    .tables
+                    .get(&base.to_ascii_lowercase())
+                    .ok_or_else(|| missing_base(fallback_name, base, self.tables.keys()))?;
                 merge_over(bt, &table)
             }
         };
@@ -1302,9 +1663,24 @@ impl Library {
     }
 }
 
-fn missing_base<'a>(who: &str, base: &str, names: impl Iterator<Item = &'a String> + Clone) -> MaterialError {
+fn missing_base<'a>(
+    who: &str,
+    base: &str,
+    names: impl Iterator<Item = &'a String> + Clone,
+) -> MaterialError {
     let close = nearest(&base.to_ascii_lowercase(), names.clone());
-    let hint = if close.is_empty() { String::new() } else { format!("; did you mean {}?", close.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(" or ")) };
+    let hint = if close.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; did you mean {}?",
+            close
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        )
+    };
     MaterialError {
         material: who.to_string(),
         path: "extends".into(),
@@ -1325,10 +1701,16 @@ fn resolve_raw_into(
         let stem = &raw[key].0;
         let merged = resolve_entry(key, raw, base_tables, &mut Vec::new(), &mut resolved_cache);
         let result = merged.and_then(|t| {
-            let extends = raw[key].1.get("extends").and_then(|v| v.as_str()).map(str::to_string);
+            let extends = raw[key]
+                .1
+                .get("extends")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let spec = MaterialSpec::from_table(&t, stem).map_err(|mut e| {
                 if let Some(b) = extends {
-                    e.message.push_str(&format!(" (this material extends \"{b}\"; the combined result is checked)"));
+                    e.message.push_str(&format!(
+                        " (this material extends \"{b}\"; the combined result is checked)"
+                    ));
                 }
                 if from_files && e.material != *stem {
                     e.material = format!("{} (file {stem}.toml)", e.material);
@@ -1364,8 +1746,14 @@ fn resolve_entry(
         done.insert(key.to_string(), table.clone());
         return Ok(table.clone());
     };
-    let err = |m: String| MaterialError { material: stem.clone(), path: "extends".into(), message: m };
-    let base = base.as_str().ok_or_else(|| err("must be the name of a library material in quotes".into()))?;
+    let err = |m: String| MaterialError {
+        material: stem.clone(),
+        path: "extends".into(),
+        message: m,
+    };
+    let base = base
+        .as_str()
+        .ok_or_else(|| err("must be the name of a library material in quotes".into()))?;
     let bkey = base.to_ascii_lowercase();
 
     let base_table = if bkey == key && base_tables.is_some_and(|bt| bt.contains_key(&bkey)) {
@@ -1401,11 +1789,26 @@ fn resolve_entry(
 }
 
 fn is_elastic_rep_key(k: &str) -> bool {
-    if matches!(k, "matrix" | "compliance" | "class" | "unique_axis" | "E" | "nu" | "lambda" | "mu" | "K" | "G") {
+    if matches!(
+        k,
+        "matrix"
+            | "compliance"
+            | "class"
+            | "unique_axis"
+            | "E"
+            | "nu"
+            | "lambda"
+            | "mu"
+            | "K"
+            | "G"
+    ) {
         return true;
     }
     let b = k.as_bytes();
-    b.len() == 3 && (b[0] == b'c' || b[0] == b's') && (b'1'..=b'6').contains(&b[1]) && (b'1'..=b'6').contains(&b[2])
+    b.len() == 3
+        && (b[0] == b'c' || b[0] == b's')
+        && (b'1'..=b'6').contains(&b[1])
+        && (b'1'..=b'6').contains(&b[2])
 }
 
 fn strip_unit_if_unqualified(out: &mut toml::Table, over: &toml::Table, k: &str) {
@@ -1435,12 +1838,34 @@ fn merge_subtable(section: &str, base: &toml::Table, over: &toml::Table) -> toml
         // Reset conflicting optical model keys when changing model or axis structure
         let model_changed = over.get("model").is_some_and(|m| r.get("model") != Some(m));
         if model_changed {
-            for k in ["n", "k", "eps", "A", "B", "C", "lambda0", "coefficients", "data", "interpolation", "extrapolate", "frequency_unit", "eps_inf", "plasma_frequency", "damping", "drude_weight", "oscillators"] {
+            for k in [
+                "n",
+                "k",
+                "eps",
+                "A",
+                "B",
+                "C",
+                "lambda0",
+                "coefficients",
+                "data",
+                "interpolation",
+                "extrapolate",
+                "frequency_unit",
+                "eps_inf",
+                "plasma_frequency",
+                "damping",
+                "drude_weight",
+                "oscillators",
+            ] {
                 r.remove(k);
             }
         }
         let iso_over = over.contains_key("model");
-        let axes_over = over.contains_key("ordinary") || over.contains_key("extraordinary") || over.contains_key("x") || over.contains_key("y") || over.contains_key("z");
+        let axes_over = over.contains_key("ordinary")
+            || over.contains_key("extraordinary")
+            || over.contains_key("x")
+            || over.contains_key("y")
+            || over.contains_key("z");
         if iso_over && section == "optical" {
             for k in ["ordinary", "extraordinary", "x", "y", "z"] {
                 r.remove(k);
@@ -1454,18 +1879,41 @@ fn merge_subtable(section: &str, base: &toml::Table, over: &toml::Table) -> toml
 
     if section == "piezoelectric" {
         let form_changed = over.get("form").is_some_and(|f| r.get("form") != Some(f));
-        let rep_changed = over.contains_key("matrix") || over.keys().any(|k| k.starts_with('e') || k.starts_with('d'));
+        let rep_changed = over.contains_key("matrix")
+            || over
+                .keys()
+                .any(|k| k.starts_with('e') || k.starts_with('d'));
         if form_changed || rep_changed {
             r.remove("matrix");
-            r.retain(|k, _| !((k.starts_with('e') || k.starts_with('d')) && k.len() == 3 && k.as_bytes()[1].is_ascii_digit()));
+            r.retain(|k, _| {
+                !((k.starts_with('e') || k.starts_with('d'))
+                    && k.len() == 3
+                    && k.as_bytes()[1].is_ascii_digit())
+            });
         }
     }
 
-    if matches!(section, "photoelastic" | "viscoelastic" | "electro_optic" | "electro_optic.clamped" | "electro_optic.free") {
-        let rep_changed = over.contains_key("matrix") || over.keys().any(|k| k.len() == 3 && (k.starts_with('p') || k.starts_with('r')) || (k.len() == 5 && k.starts_with("eta")));
+    if matches!(
+        section,
+        "photoelastic"
+            | "viscoelastic"
+            | "electro_optic"
+            | "electro_optic.clamped"
+            | "electro_optic.free"
+    ) {
+        let rep_changed = over.contains_key("matrix")
+            || over.keys().any(|k| {
+                k.len() == 3 && (k.starts_with('p') || k.starts_with('r'))
+                    || (k.len() == 5 && k.starts_with("eta"))
+            });
         if rep_changed {
             r.remove("matrix");
-            r.retain(|k, _| !((k.starts_with('p') || k.starts_with('r')) && k.len() == 3 && k.as_bytes()[1].is_ascii_digit()) && !k.starts_with("eta"));
+            r.retain(|k, _| {
+                !((k.starts_with('p') || k.starts_with('r'))
+                    && k.len() == 3
+                    && k.as_bytes()[1].is_ascii_digit())
+                    && !k.starts_with("eta")
+            });
         }
     }
 
@@ -1501,10 +1949,14 @@ fn merge_subtable(section: &str, base: &toml::Table, over: &toml::Table) -> toml
 
     if section == "nonlinear.chi2" {
         let rep_changed = over.contains_key("matrix")
-            || over.keys().any(|k| k.len() == 3 && k.starts_with('d') && k.as_bytes()[1].is_ascii_digit());
+            || over
+                .keys()
+                .any(|k| k.len() == 3 && k.starts_with('d') && k.as_bytes()[1].is_ascii_digit());
         if rep_changed {
             r.remove("matrix");
-            r.retain(|k, _| !(k.len() == 3 && k.starts_with('d') && k.as_bytes()[1].is_ascii_digit()));
+            r.retain(|k, _| {
+                !(k.len() == 3 && k.starts_with('d') && k.as_bytes()[1].is_ascii_digit())
+            });
         }
     }
 
@@ -1525,7 +1977,10 @@ fn merge_subtable(section: &str, base: &toml::Table, over: &toml::Table) -> toml
             if ot.get("form").is_some() && bt.get("form") != ot.get("form") {
                 r.insert(k.clone(), v.clone());
             } else {
-                r.insert(k.clone(), toml::Value::Table(merge_subtable(&sub_path, bt, ot)));
+                r.insert(
+                    k.clone(),
+                    toml::Value::Table(merge_subtable(&sub_path, bt, ot)),
+                );
             }
         } else {
             r.insert(k.clone(), v.clone());
@@ -1542,8 +1997,14 @@ fn merge_subtable(section: &str, base: &toml::Table, over: &toml::Table) -> toml
 /// The merged table carries `max(base.format, over.format)` so a legacy `format = 1` child extending a
 /// `format = 2` library material inherits all library sections without schema-key rejection.
 pub fn merge_over(base: &toml::Table, over: &toml::Table) -> toml::Table {
-    let base_fmt = base.get("format").and_then(|v| v.as_integer()).unwrap_or(FORMAT_V1);
-    let over_fmt = over.get("format").and_then(|v| v.as_integer()).unwrap_or(base_fmt);
+    let base_fmt = base
+        .get("format")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(FORMAT_V1);
+    let over_fmt = over
+        .get("format")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(base_fmt);
 
     if over_fmt == FORMAT_V1 {
         let mut r = base.clone();
@@ -1558,7 +2019,10 @@ pub fn merge_over(base: &toml::Table, over: &toml::Table) -> toml::Table {
                 r.remove("density_unit");
             }
         }
-        r.insert("format".into(), toml::Value::Integer(base_fmt.max(over_fmt)));
+        r.insert(
+            "format".into(),
+            toml::Value::Integer(base_fmt.max(over_fmt)),
+        );
         return r;
     }
 
@@ -1576,7 +2040,10 @@ pub fn merge_over(base: &toml::Table, over: &toml::Table) -> toml::Table {
         }
         strip_unit_if_unqualified(&mut r, over, k);
     }
-    r.insert("format".into(), toml::Value::Integer(base_fmt.max(over_fmt)));
+    r.insert(
+        "format".into(),
+        toml::Value::Integer(base_fmt.max(over_fmt)),
+    );
     r
 }
 
@@ -1645,8 +2112,18 @@ mod tests {
         // Weis & Gaylord (1985) 3m symmetry in textbook Voigt (xx, yy, zz, yz, xz, xy):
         // e15 == e24 == 3.7638, e16 == -e22, e14 == 0
         assert!((e[0][4] - 3.7638).abs() < 1e-3, "e15 = {}", e[0][4]);
-        assert!((e[0][4] - e[1][3]).abs() < 1e-12, "e15 vs e24: {} vs {}", e[0][4], e[1][3]);
-        assert!((e[0][5] + e[1][1]).abs() < 1e-12, "e16 vs -e22: {} vs {}", e[0][5], -e[1][1]);
+        assert!(
+            (e[0][4] - e[1][3]).abs() < 1e-12,
+            "e15 vs e24: {} vs {}",
+            e[0][4],
+            e[1][3]
+        );
+        assert!(
+            (e[0][5] + e[1][1]).abs() < 1e-12,
+            "e16 vs -e22: {} vs {}",
+            e[0][5],
+            -e[1][1]
+        );
         assert!(e[0][3].abs() < 1e-12, "spurious e14 = {}", e[0][3]);
 
         // Both C^E and C^D are in textbook Voigt (C44 = C[3][3] = C[4][4])
@@ -1661,8 +2138,20 @@ mod tests {
         let eta_tb = aln.anisotropy([0.0, 0.0, 0.0]).viscosity.unwrap();
         let eta_sol = super::super::rotate_m6_global(&eta_tb, [0.0, 0.0, 0.0]);
         // AlN: eta11=0.80 mPa*s, eta12=0.25 mPa*s -> eta66 (xy) = 0.275 mPa*s, eta44=eta55 (yz,xz) = 0.25 mPa*s
-        assert!((eta_sol[3][3] - 0.275e-3).abs() < 1e-12, "solver xy eta = {}", eta_sol[3][3]);
-        assert!((eta_sol[4][4] - 0.25e-3).abs() < 1e-12, "solver yz eta = {}", eta_sol[4][4]);
-        assert!((eta_sol[5][5] - 0.25e-3).abs() < 1e-12, "solver xz eta = {}", eta_sol[5][5]);
+        assert!(
+            (eta_sol[3][3] - 0.275e-3).abs() < 1e-12,
+            "solver xy eta = {}",
+            eta_sol[3][3]
+        );
+        assert!(
+            (eta_sol[4][4] - 0.25e-3).abs() < 1e-12,
+            "solver yz eta = {}",
+            eta_sol[4][4]
+        );
+        assert!(
+            (eta_sol[5][5] - 0.25e-3).abs() < 1e-12,
+            "solver xz eta = {}",
+            eta_sol[5][5]
+        );
     }
 }

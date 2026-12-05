@@ -49,7 +49,10 @@ pub(crate) fn parse_cgroup_v1_cfs(quota_str: &str, period_str: &str) -> Option<u
 
 /// Parses Slurm (`SLURM_CPUS_PER_TASK`) and PBS (`PBS_NCPUS`), taking the minimum valid positive limit.
 pub(crate) fn parse_scheduler_cpus(slurm: Option<&str>, pbs: Option<&str>) -> Option<usize> {
-    let parse_pos = |s: Option<&str>| s.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 1);
+    let parse_pos = |s: Option<&str>| {
+        s.and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+    };
     match (parse_pos(slurm), parse_pos(pbs)) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) | (None, Some(a)) => Some(a),
@@ -67,8 +70,12 @@ pub(crate) fn resolve_effective_threads(
     slurm_cpus: Option<&str>,
     pbs_ncpus: Option<&str>,
 ) -> usize {
-    let env_n = nyx_threads.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 1);
-    let mut cap = env_n.unwrap_or_else(|| available.max(1)).clamp(1, MAX_THREADS);
+    let env_n = nyx_threads
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1);
+    let mut cap = env_n
+        .unwrap_or_else(|| available.max(1))
+        .clamp(1, MAX_THREADS);
     if let Some(n) = affinity_count.filter(|&n| n >= 1) {
         cap = cap.min(n);
     }
@@ -120,7 +127,11 @@ fn read_linux_cgroup_limits() -> (Option<usize>, Option<usize>) {
                 let rel = rel.trim().trim_start_matches('/');
                 if !rel.is_empty() {
                     let path = format!("/sys/fs/cgroup/{rel}/cpu.max");
-                    if let Some(n) = std::fs::read_to_string(path).ok().as_deref().and_then(parse_cgroup_v2_cpu_max) {
+                    if let Some(n) = std::fs::read_to_string(path)
+                        .ok()
+                        .as_deref()
+                        .and_then(parse_cgroup_v2_cpu_max)
+                    {
                         v2_min = Some(v2_min.map_or(n, |cur| cur.min(n)));
                     }
                 }
@@ -146,7 +157,9 @@ fn read_linux_cgroup_limits() -> (Option<usize>, Option<usize>) {
 /// scheduler allocations (`SLURM_CPUS_PER_TASK` / `PBS_NCPUS`), and [`MAX_THREADS`] (`>= 1`).
 pub fn effective_threads() -> usize {
     let nyx = std::env::var("NYX_THREADS").ok();
-    let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
     let slurm = std::env::var("SLURM_CPUS_PER_TASK").ok();
     let pbs = std::env::var("PBS_NCPUS").ok();
 
@@ -185,7 +198,10 @@ pub fn threads() -> usize {
     *N.get_or_init(|| {
         let n = effective_threads();
         // the global pool can only be built once; if something else built it first, rayon's own size applies
-        let _ = rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("nyx-pool-{i}")).build_global();
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("nyx-pool-{i}"))
+            .build_global();
         n
     })
 }
@@ -202,7 +218,14 @@ pub fn threads_up_to(cap: usize) -> usize {
 /// overrides the default of `min(threads, 8)`.
 pub fn factor_threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("NYX_FACTOR_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(8).min(threads()))
+    *N.get_or_init(|| {
+        std::env::var("NYX_FACTOR_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(8)
+            .min(threads())
+    })
 }
 
 /// Runs `f` (a sparse factorisation) on the factorisation pool: faer takes the number of threads of the pool it is called in.
@@ -212,12 +235,17 @@ pub fn on_factor_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     if n >= threads() {
         return f();
     }
-    match POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("nyx-factor-{i}")).build().ok()) {
+    match POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("nyx-factor-{i}"))
+            .build()
+            .ok()
+    }) {
         Some(pool) => pool.install(f),
         None => f(),
     }
 }
-
 
 /// Chunk length used by default.
 pub const CHUNK: usize = 512;
@@ -281,7 +309,11 @@ where
 pub use crate::linalg::par::{chunk_map, for_chunks_mut, for_each_mut, worth_parallel};
 
 /// Evaluates `f` on fixed `chunk`-sized slices of `data` on the shared worker pool, returning results in chunk order.
-pub fn map_chunks<T: Sync, R: Send, F: Fn(&[T]) -> R + Sync>(data: &[T], chunk: usize, f: F) -> Vec<R> {
+pub fn map_chunks<T: Sync, R: Send, F: Fn(&[T]) -> R + Sync>(
+    data: &[T],
+    chunk: usize,
+    f: F,
+) -> Vec<R> {
     let c = chunk.max(1);
     if data.is_empty() {
         return Vec::new();
@@ -314,7 +346,11 @@ mod tests {
         let f = |i: usize| ((i as f64) * 0.618).sin() * 1e-3 + 1.0 / (1.0 + i as f64);
         let r1 = sum_range(n, CHUNK, 1, f);
         for t in [2, 3, 4, 7, 16] {
-            assert_eq!(r1.to_bits(), sum_range(n, CHUNK, t, f).to_bits(), "threads {t}");
+            assert_eq!(
+                r1.to_bits(),
+                sum_range(n, CHUNK, t, f).to_bits(),
+                "threads {t}"
+            );
         }
     }
 
@@ -355,19 +391,52 @@ mod tests {
         assert!((1..=MAX_THREADS).contains(&effective_threads()));
 
         // Affinity wins when smallest
-        assert_eq!(resolve_effective_threads(None, 64, Some(6), Some("max 100000"), None, Some("16"), None), 6);
+        assert_eq!(
+            resolve_effective_threads(
+                None,
+                64,
+                Some(6),
+                Some("max 100000"),
+                None,
+                Some("16"),
+                None
+            ),
+            6
+        );
         // cgroup v2 wins over affinity and NYX_THREADS
         assert_eq!(
-            resolve_effective_threads(Some("16"), 64, Some(8), Some("300000 100000"), None, Some("12"), Some("10")),
+            resolve_effective_threads(
+                Some("16"),
+                64,
+                Some(8),
+                Some("300000 100000"),
+                None,
+                Some("12"),
+                Some("10")
+            ),
             3
         );
         // cgroup v1 wins cleanly and sub-core quota floors to >= 1
         assert_eq!(
-            resolve_effective_threads(None, 64, Some(8), None, Some(("50000", "100000")), Some("4"), None),
+            resolve_effective_threads(
+                None,
+                64,
+                Some(8),
+                None,
+                Some(("50000", "100000")),
+                Some("4"),
+                None
+            ),
             1
         );
         // Slurm / PBS win cleanly and NYX_THREADS cannot exceed MAX_THREADS
-        assert_eq!(resolve_effective_threads(Some("64"), 64, None, None, None, None, None), MAX_THREADS);
-        assert_eq!(resolve_effective_threads(Some("64"), 64, None, None, None, Some("5"), Some("9")), 5);
+        assert_eq!(
+            resolve_effective_threads(Some("64"), 64, None, None, None, None, None),
+            MAX_THREADS
+        );
+        assert_eq!(
+            resolve_effective_threads(Some("64"), 64, None, None, None, Some("5"), Some("9")),
+            5
+        );
     }
 }

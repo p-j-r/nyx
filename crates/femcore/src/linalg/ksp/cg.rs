@@ -1,4 +1,4 @@
-use super::{ConvTest, ConvergedReason, SolveInfo, Tolerances, ensure_len};
+use super::{ensure_len, ConvTest, ConvergedReason, SolveInfo, Tolerances};
 use crate::linalg::linop::{LinearOperator, Preconditioner, Scaling};
 use crate::linalg::scalar::Scalar;
 use crate::linalg::vecops;
@@ -54,7 +54,13 @@ pub struct Cg<T: Scalar> {
 
 impl<T: Scalar> Cg<T> {
     pub fn new(opts: CgOptions) -> Self {
-        Self { opts, r: Vec::new(), z: Vec::new(), p: Vec::new(), w: Vec::new() }
+        Self {
+            opts,
+            r: Vec::new(),
+            z: Vec::new(),
+            p: Vec::new(),
+            w: Vec::new(),
+        }
     }
 
     /// Solves `A x = b`. `x` is the initial guess if `opts.initial_guess_nonzero`, and is
@@ -73,7 +79,13 @@ impl<T: Scalar> Cg<T> {
         }
         let Self { opts, r, z, p, w } = self;
         let conj = opts.kind == CgKind::Hermitian;
-        let dot = |u: &[T], v: &[T]| if conj { vecops::dotc(u, v) } else { vecops::dotu(u, v) };
+        let dot = |u: &[T], v: &[T]| {
+            if conj {
+                vecops::dotc(u, v)
+            } else {
+                vecops::dotu(u, v)
+            }
+        };
         let mut conv = ConvTest::new(opts.tol);
         let mut info = SolveInfo {
             iterations: 0,
@@ -110,7 +122,14 @@ impl<T: Scalar> Cg<T> {
         // Initial z, beta = zᴴr (or zᵀr), monitored norm.
         let (mut beta, mut dp) = if identity {
             let rr = vecops::norm2_sq(r);
-            (if conj { T::from_f64(rr) } else { vecops::dotu(r, r) }, monitored(opts.norm, T::from_f64(rr), rr, rr))
+            (
+                if conj {
+                    T::from_f64(rr)
+                } else {
+                    vecops::dotu(r, r)
+                },
+                monitored(opts.norm, T::from_f64(rr), rr, rr),
+            )
         } else {
             match &diag {
                 Some(d) => {
@@ -135,7 +154,11 @@ impl<T: Scalar> Cg<T> {
                 CgNorm::Unpreconditioned => vecops::norm2(b),
                 CgNorm::Natural => dot(&zb, b).modulus().sqrt(),
             };
-            if snorm == 0.0 { dp } else { snorm }
+            if snorm == 0.0 {
+                dp
+            } else {
+                snorm
+            }
         } else {
             dp
         };
@@ -167,10 +190,15 @@ impl<T: Scalar> Cg<T> {
             } else {
                 vecops::aypx(beta / betaold, zv, p);
             }
-            let dpi = if conj { a.apply_dotc(p, w) } else { a.apply_dotu(p, w) };
+            let dpi = if conj {
+                a.apply_dotc(p, w)
+            } else {
+                a.apply_dotu(p, w)
+            };
             info.matvecs += 1;
             betaold = beta;
-            let sign_flip = i > 0 && (conj || opts.petsc_sign_test) && dpi.re() * dpi_old.re() < 0.0;
+            let sign_flip =
+                i > 0 && (conj || opts.petsc_sign_test) && dpi.re() * dpi_old.re() < 0.0;
             if dpi == T::ZERO || sign_flip {
                 info.reason = if conj || opts.petsc_sign_test {
                     ConvergedReason::DivergedIndefiniteMat

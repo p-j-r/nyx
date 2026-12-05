@@ -8,7 +8,16 @@ use femcore::material::*;
 use std::path::Path;
 
 fn library() -> Library {
-    Library::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials")).unwrap_or_else(|e| panic!("{}", e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("\n")))
+    Library::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials"))
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                e.iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        })
 }
 
 fn parse(body: &str) -> MaterialSpec {
@@ -77,11 +86,19 @@ fn every_library_file_and_table_has_a_source() {
                 check_sources(&format!("{name}: [nonlinear]"), &nl.source);
             }
             if let Some(c2) = &nl.chi2 {
-                let srcs = if c2.source.is_empty() { &nl.source } else { &c2.source };
+                let srcs = if c2.source.is_empty() {
+                    &nl.source
+                } else {
+                    &c2.source
+                };
                 check_sources(&format!("{name}: [nonlinear.chi2]"), srcs);
             }
             if let Some(c3) = &nl.chi3 {
-                let srcs = if c3.source.is_empty() { &nl.source } else { &c3.source };
+                let srcs = if c3.source.is_empty() {
+                    &nl.source
+                } else {
+                    &c3.source
+                };
                 check_sources(&format!("{name}: [nonlinear.chi3]"), srcs);
             }
         }
@@ -117,17 +134,37 @@ fn sources_survive_writing_and_reading() {
         let m = lib.get(&name).unwrap();
         let back = MaterialSpec::from_toml(&m.to_toml()).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(back.source, m.source, "{name}");
-        assert_eq!(back.elastic.as_ref().map(|e| e.source.clone()), m.elastic.as_ref().map(|e| e.source.clone()), "{name}");
+        assert_eq!(
+            back.elastic.as_ref().map(|e| e.source.clone()),
+            m.elastic.as_ref().map(|e| e.source.clone()),
+            "{name}"
+        );
         assert_eq!(back.thermal.source, m.thermal.source, "{name}");
-        assert_eq!(back.optical.as_ref().map(|o| o.source.clone()), m.optical.as_ref().map(|o| o.source.clone()), "{name}");
-        assert_eq!(back.superconducting.as_ref().map(|s| s.source.clone()), m.superconducting.as_ref().map(|s| s.source.clone()), "{name}");
-        assert_eq!(back.nonlinear.as_ref().map(|n| n.source.clone()), m.nonlinear.as_ref().map(|n| n.source.clone()), "{name}");
+        assert_eq!(
+            back.optical.as_ref().map(|o| o.source.clone()),
+            m.optical.as_ref().map(|o| o.source.clone()),
+            "{name}"
+        );
+        assert_eq!(
+            back.superconducting.as_ref().map(|s| s.source.clone()),
+            m.superconducting.as_ref().map(|s| s.source.clone()),
+            "{name}"
+        );
+        assert_eq!(
+            back.nonlinear.as_ref().map(|n| n.source.clone()),
+            m.nonlinear.as_ref().map(|n| n.source.clone()),
+            "{name}"
+        );
     }
 }
 
 #[test]
 fn source_entries_are_validated() {
-    let bad = |s: &str| MaterialSpec::from_toml(&format!("format = 1\nsource = {s}\n")).unwrap_err().to_string();
+    let bad = |s: &str| {
+        MaterialSpec::from_toml(&format!("format = 1\nsource = {s}\n"))
+            .unwrap_err()
+            .to_string()
+    };
     assert!(bad("{ cite = \"x\", verified = \"04-11-2026\" }").contains("YYYY-MM-DD"));
     assert!(bad("{ cite = \"x\", url = \"ftp://x\" }").contains("http"));
     assert!(bad("{ cite = \"x\", doi = \"https://doi.org/10.1/x\" }").contains("start with 10."));
@@ -143,21 +180,68 @@ fn source_entries_are_validated() {
 fn library_values_that_were_corrected_after_checking() {
     let lib = library();
     let si = lib.get("silicon").unwrap().elastic.as_ref().unwrap().c;
-    assert_eq!((si[0][0], si[0][1], si[3][3]), (165.6e9, 63.9e9, 79.5e9), "Hopcroft 2010");
+    assert_eq!(
+        (si[0][0], si[0][1], si[3][3]),
+        (165.6e9, 63.9e9, 79.5e9),
+        "Hopcroft 2010"
+    );
     let sap = lib.get("sapphire").unwrap().elastic.as_ref().unwrap().c;
-    assert_eq!((sap[0][0], sap[0][1], sap[0][2], sap[0][3], sap[2][2], sap[3][3]), (496.8e9, 163.6e9, 110.9e9, -23.5e9, 498.1e9, 147.4e9), "Wachtman 1960");
+    assert_eq!(
+        (sap[0][0], sap[0][1], sap[0][2], sap[0][3], sap[2][2], sap[3][3]),
+        (496.8e9, 163.6e9, 110.9e9, -23.5e9, 498.1e9, 147.4e9),
+        "Wachtman 1960"
+    );
     let silica = lib.get("silica").unwrap().legacy_scalars();
-    assert!((silica["E"] - 72.7e9).abs() < 1e-6 * 72.7e9 && silica["nu"] == 0.16 && silica["rho"] == 2201.0 && silica["Cp"] == 770.0 && silica["k"] == 1.38, "Corning 7980: {silica:?}");
+    assert!(
+        (silica["E"] - 72.7e9).abs() < 1e-6 * 72.7e9
+            && silica["nu"] == 0.16
+            && silica["rho"] == 2201.0
+            && silica["Cp"] == 770.0
+            && silica["k"] == 1.38,
+        "Corning 7980: {silica:?}"
+    );
 }
 
 // ----- published dispersion values -----
 
 /// Rows (wavelength um, n, k) of the Rakic Lorentz-Drude tables of the refractiveindex.info database (CC0), nearest rows to 0.5, 1, 1.55 and 3 um.
 const RAKIC: &[(&str, [(f64, f64, f64); 4])] = &[
-    ("gold", [(0.49712, 0.81015, 1.8730), (0.99662, 0.25469, 5.9622), (1.5424, 0.57185, 9.6168), (2.9938, 1.7542, 18.725)]),
-    ("silver", [(0.50321, 0.13208, 2.7927), (1.0013, 0.21994, 6.4341), (1.5431, 0.39685, 10.126), (3.0107, 1.2442, 19.905)]),
-    ("copper", [(0.50054, 0.84204, 2.3418), (1.0075, 0.25557, 6.5372), (1.5520, 0.47077, 10.467), (2.9979, 1.5778, 20.200)]),
-    ("aluminium", [(0.49815, 0.75416, 5.8785), (1.0005, 1.4765, 9.2887), (1.5536, 1.5399, 15.368), (2.9935, 4.3326, 29.332)]),
+    (
+        "gold",
+        [
+            (0.49712, 0.81015, 1.8730),
+            (0.99662, 0.25469, 5.9622),
+            (1.5424, 0.57185, 9.6168),
+            (2.9938, 1.7542, 18.725),
+        ],
+    ),
+    (
+        "silver",
+        [
+            (0.50321, 0.13208, 2.7927),
+            (1.0013, 0.21994, 6.4341),
+            (1.5431, 0.39685, 10.126),
+            (3.0107, 1.2442, 19.905),
+        ],
+    ),
+    (
+        "copper",
+        [
+            (0.50054, 0.84204, 2.3418),
+            (1.0075, 0.25557, 6.5372),
+            (1.5520, 0.47077, 10.467),
+            (2.9979, 1.5778, 20.200),
+        ],
+    ),
+    (
+        "aluminium",
+        [
+            (0.49815, 0.75416, 5.8785),
+            (1.0005, 1.4765, 9.2887),
+            (1.5536, 1.5399, 15.368),
+            (2.9935, 4.3326, 29.332),
+        ],
+    ),
 ];
 
 #[test]
@@ -167,8 +251,14 @@ fn metals_reproduce_the_published_lorentz_drude_tables() {
         let o = lib.get(name).unwrap().optical.as_ref().unwrap();
         for (l, n, k) in rows {
             let (nn, kk, ..) = o.nk(0, l * 1e-6, None).unwrap();
-            assert!((nn - n).abs() <= 5e-4 * n.max(0.1), "{name} n at {l} um: {nn} vs {n}");
-            assert!((kk - k).abs() <= 5e-4 * k, "{name} k at {l} um: {kk} vs {k}");
+            assert!(
+                (nn - n).abs() <= 5e-4 * n.max(0.1),
+                "{name} n at {l} um: {nn} vs {n}"
+            );
+            assert!(
+                (kk - k).abs() <= 5e-4 * k,
+                "{name} k at {l} um: {kk} vs {k}"
+            );
         }
     }
 }
@@ -179,7 +269,11 @@ fn metals_refuse_wavelengths_outside_the_fit() {
     let au = lib.get("gold").unwrap().optical.as_ref().unwrap();
     assert!(au.nk(0, 0.2e-6, None).is_err() && au.nk(0, 10e-6, None).is_err());
     // the complex index follows n - jk, so the permittivity of a metal has a negative real part and a negative imaginary part
-    let e = lib.get("gold").unwrap().optical_permittivity(1.0e-6, None, [0.0; 3]).unwrap();
+    let e = lib
+        .get("gold")
+        .unwrap()
+        .optical_permittivity(1.0e-6, None, [0.0; 3])
+        .unwrap();
     assert!(e[0][0].re < 0.0 && e[0][0].im < 0.0, "{:?}", e[0][0]);
 }
 
@@ -191,7 +285,11 @@ fn silicon_nitride_and_lithium_niobate() {
     let sn_el = sn_spec.elastic.as_ref().unwrap();
     assert_eq!(sn_el.detect_class(), Class::Isotropic);
     let sn_scalars = sn_spec.legacy_scalars();
-    assert!((sn_scalars["E"] - 290.0e9).abs() < 1e-6 * 290.0e9 && (sn_scalars["nu"] - 0.27).abs() < 1e-12 && sn_scalars["rho"] == 3100.0);
+    assert!(
+        (sn_scalars["E"] - 290.0e9).abs() < 1e-6 * 290.0e9
+            && (sn_scalars["nu"] - 0.27).abs() < 1e-12
+            && sn_scalars["rho"] == 3100.0
+    );
     let sn = sn_spec.optical.as_ref().unwrap();
     let n = sn.nk(0, 1.55e-6, None).unwrap().0;
     assert!((n - 1.9963).abs() < 5e-4, "{n}");
@@ -202,13 +300,26 @@ fn silicon_nitride_and_lithium_niobate() {
     assert_eq!(ln_el.class, Some(Class::Trigonal));
     assert_eq!(ln_el.detect_class(), Class::Trigonal);
     assert_eq!(
-        (ln_el.c[0][0], ln_el.c[0][1], ln_el.c[0][2], ln_el.c[0][3], ln_el.c[2][2], ln_el.c[3][3]),
+        (
+            ln_el.c[0][0],
+            ln_el.c[0][1],
+            ln_el.c[0][2],
+            ln_el.c[0][3],
+            ln_el.c[2][2],
+            ln_el.c[3][3]
+        ),
         (203.0e9, 57.3e9, 75.2e9, 8.5e9, 242.4e9, 59.5e9),
         "Weis and Gaylord 1985"
     );
     let ln = ln_spec.optical.as_ref().unwrap();
-    let (no, ne) = (ln.nk(0, 1.55e-6, None).unwrap().0, ln.nk(2, 1.55e-6, None).unwrap().0);
-    assert!((no - 2.2111).abs() < 1e-3 && (ne - 2.1379).abs() < 1e-3, "{no} {ne}");
+    let (no, ne) = (
+        ln.nk(0, 1.55e-6, None).unwrap().0,
+        ln.nk(2, 1.55e-6, None).unwrap().0,
+    );
+    assert!(
+        (no - 2.2111).abs() < 1e-3 && (ne - 2.1379).abs() < 1e-3,
+        "{no} {ne}"
+    );
     assert!(no > ne, "lithium niobate is a negative uniaxial crystal");
 }
 
@@ -228,7 +339,10 @@ fn drude_matches_the_free_electron_formula() {
         let eps = 2.0 - wp * wp / (num_complex::Complex64::new(w * w, 0.0) - j * (g * w));
         let n = eps.sqrt();
         let (nn, kk, ..) = o.nk(0, l, None).unwrap();
-        assert!((nn - n.re).abs() < 1e-9 * n.norm() && (kk + n.im).abs() < 1e-9 * n.norm() && kk >= 0.0, "{l}");
+        assert!(
+            (nn - n.re).abs() < 1e-9 * n.norm() && (kk + n.im).abs() < 1e-9 * n.norm() && kk >= 0.0,
+            "{l}"
+        );
         let got = o.permittivity_diag(l, None).unwrap()[0];
         assert!((got - eps).norm() < 1e-9 * eps.norm());
     }
@@ -254,8 +368,14 @@ fn frequency_units_are_equivalent() {
     let thz = 1.602_176_634e-19 / 6.626_070_15e-34 / 1e12;
     let b = ev("THz", thz);
     let c = ev("rad/s", 1.602_176_634e-19 / 1.054_571_817e-34);
-    assert!((a.0 - b.0).abs() < 1e-6 * a.0 && (a.1 - b.1).abs() < 1e-6 * a.1, "{a:?} {b:?}");
-    assert!((a.0 - c.0).abs() < 1e-9 * a.0 && (a.1 - c.1).abs() < 1e-9 * a.1, "{a:?} {c:?}");
+    assert!(
+        (a.0 - b.0).abs() < 1e-6 * a.0 && (a.1 - b.1).abs() < 1e-6 * a.1,
+        "{a:?} {b:?}"
+    );
+    assert!(
+        (a.0 - c.0).abs() < 1e-9 * a.0 && (a.1 - c.1).abs() < 1e-9 * a.1,
+        "{a:?} {c:?}"
+    );
 }
 
 #[test]
@@ -266,7 +386,12 @@ fn herzberger_does_not_depend_on_the_wavelength_unit() {
     for l in [0.45e-6, 0.7e-6, 0.95e-6] {
         let (a, b) = (um.nk(0, l, None).unwrap(), nm.nk(0, l, None).unwrap());
         assert!((a.0 - b.0).abs() < 1e-12, "{l}: {} vs {}", a.0, b.0);
-        assert!((a.2 - b.2).abs() < 1e-6 * a.2.abs(), "derivative per metre: {} vs {}", a.2, b.2);
+        assert!(
+            (a.2 - b.2).abs() < 1e-6 * a.2.abs(),
+            "derivative per metre: {} vs {}",
+            a.2,
+            b.2
+        );
     }
 }
 
@@ -283,18 +408,31 @@ fn derivatives_of_the_new_models_match_finite_differences() {
         let (_, _, dn, dk) = o.nk(0, l, None).unwrap();
         let (p, m) = (o.nk(0, l + h, None).unwrap(), o.nk(0, l - h, None).unwrap());
         let (fdn, fdk) = ((p.0 - m.0) / (2.0 * h), (p.1 - m.1) / (2.0 * h));
-        assert!((dn - fdn).abs() <= 1e-4 * fdn.abs().max(1e3), "{body}: dn {dn} vs {fdn}");
-        assert!((dk - fdk).abs() <= 1e-4 * fdk.abs().max(1e3), "{body}: dk {dk} vs {fdk}");
+        assert!(
+            (dn - fdn).abs() <= 1e-4 * fdn.abs().max(1e3),
+            "{body}: dn {dn} vs {fdn}"
+        );
+        assert!(
+            (dk - fdk).abs() <= 1e-4 * fdk.abs().max(1e3),
+            "{body}: dk {dk} vs {fdk}"
+        );
     }
 }
 
 #[test]
 fn new_models_need_their_range_and_units_and_say_so() {
-    let err = |body: &str| MaterialSpec::from_toml(&format!("format = 1\n{body}")).unwrap_err().to_string();
+    let err = |body: &str| {
+        MaterialSpec::from_toml(&format!("format = 1\n{body}"))
+            .unwrap_err()
+            .to_string()
+    };
     let e = err("[optical]\nwavelength_unit = \"um\"\nmodel = \"drude\"\nfrequency_unit = \"eV\"\nplasma_frequency = 9\ndamping = 0.05\n");
     assert!(e.contains("needs a validity range"), "{e}");
     let e = err("[optical]\nwavelength_unit = \"um\"\nrange = [0.5, 2]\nmodel = \"drude\"\nplasma_frequency = 9\ndamping = 0.05\n");
-    assert!(e.contains("frequency_unit") && e.contains("required"), "{e}");
+    assert!(
+        e.contains("frequency_unit") && e.contains("required"),
+        "{e}"
+    );
     let e = err("[optical]\nwavelength_unit = \"um\"\nrange = [0.5, 2]\nmodel = \"drude\"\nfrequency_unit = \"eV\"\nplasma_frequency = 9\n");
     assert!(e.contains("damping") && e.contains("missing"), "{e}");
     let e = err("[optical]\nwavelength_unit = \"um\"\nrange = [0.5, 2]\nmodel = \"drude\"\nfrequency_unit = \"furlong\"\nplasma_frequency = 9\ndamping = 0.1\n");
@@ -315,7 +453,10 @@ fn every_library_material_has_a_comparative_description() {
         let m = lib.get(&name).unwrap();
         assert_eq!(m.format, 2, "{name} should be migrated to format = 2");
         let d = m.description.as_deref().unwrap_or("").trim();
-        assert!(d.len() >= 40, "{name} description is missing or too short: {d:?}");
+        assert!(
+            d.len() >= 40,
+            "{name} description is missing or too short: {d:?}"
+        );
     }
 }
 
@@ -324,51 +465,183 @@ fn author_process_and_cryogenic_variants_reflect_published_differences() {
     let lib = library();
 
     // Photonics author variants
-    let si_li = lib.get("silicon").unwrap().optical.as_ref().unwrap().nk(0, 1.55e-6, None).unwrap();
-    let si_salz = lib.get("silicon_salzberg").unwrap().optical.as_ref().unwrap().nk(0, 1.55e-6, None).unwrap();
-    let si_palik_vis = lib.get("silicon_palik").unwrap().optical.as_ref().unwrap().nk(0, 0.40e-6, None).unwrap();
-    let si_palik_ir = lib.get("silicon_palik").unwrap().optical.as_ref().unwrap().nk(0, 1.55e-6, None).unwrap();
-    assert!((si_li.0 - 3.4757).abs() < 1e-4 && (si_salz.0 - 3.4777).abs() < 5e-4, "{si_li:?} vs {si_salz:?}");
-    assert!(si_palik_vis.1 > 0.3 && si_palik_ir.1 == 0.0, "{si_palik_vis:?} {si_palik_ir:?}");
+    let si_li = lib
+        .get("silicon")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 1.55e-6, None)
+        .unwrap();
+    let si_salz = lib
+        .get("silicon_salzberg")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 1.55e-6, None)
+        .unwrap();
+    let si_palik_vis = lib
+        .get("silicon_palik")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 0.40e-6, None)
+        .unwrap();
+    let si_palik_ir = lib
+        .get("silicon_palik")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 1.55e-6, None)
+        .unwrap();
+    assert!(
+        (si_li.0 - 3.4757).abs() < 1e-4 && (si_salz.0 - 3.4777).abs() < 5e-4,
+        "{si_li:?} vs {si_salz:?}"
+    );
+    assert!(
+        si_palik_vis.1 > 0.3 && si_palik_ir.1 == 0.0,
+        "{si_palik_vis:?} {si_palik_ir:?}"
+    );
 
     // Gold Rakić vs Johnson & Christy
-    let au_rakic = lib.get("gold").unwrap().optical.as_ref().unwrap().nk(0, 0.80e-6, None).unwrap();
-    let au_jc = lib.get("gold_johnson").unwrap().optical.as_ref().unwrap().nk(0, 0.80e-6, None).unwrap();
-    assert!(au_jc.0 < au_rakic.0 && au_jc.1 > 4.5 && au_rakic.1 > 4.5, "{au_rakic:?} vs {au_jc:?}");
+    let au_rakic = lib
+        .get("gold")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 0.80e-6, None)
+        .unwrap();
+    let au_jc = lib
+        .get("gold_johnson")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 0.80e-6, None)
+        .unwrap();
+    assert!(
+        au_jc.0 < au_rakic.0 && au_jc.1 > 4.5 && au_rakic.1 > 4.5,
+        "{au_rakic:?} vs {au_jc:?}"
+    );
 
     // LPCVD vs PECVD SiNx
-    let sin_lpcvd = lib.get("silicon_nitride").unwrap().optical.as_ref().unwrap().nk(0, 1.55e-6, None).unwrap().0;
-    let sin_pecvd = lib.get("silicon_nitride_pecvd").unwrap().optical.as_ref().unwrap().nk(0, 1.55e-6, None).unwrap().0;
-    let sin_philipp = lib.get("silicon_nitride_philipp").unwrap().optical.as_ref().unwrap().nk(0, 0.633e-6, None).unwrap().0;
-    assert!(sin_pecvd > sin_lpcvd && (sin_philipp - 2.011).abs() < 5e-3, "{sin_lpcvd} {sin_pecvd} {sin_philipp}");
+    let sin_lpcvd = lib
+        .get("silicon_nitride")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 1.55e-6, None)
+        .unwrap()
+        .0;
+    let sin_pecvd = lib
+        .get("silicon_nitride_pecvd")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 1.55e-6, None)
+        .unwrap()
+        .0;
+    let sin_philipp = lib
+        .get("silicon_nitride_philipp")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 0.633e-6, None)
+        .unwrap()
+        .0;
+    assert!(
+        sin_pecvd > sin_lpcvd && (sin_philipp - 2.011).abs() < 5e-3,
+        "{sin_lpcvd} {sin_pecvd} {sin_philipp}"
+    );
 
     // Congruent LiNbO3 vs MgO:CLN + trigonal mechanics
     let ln = lib.get("lithium_niobate").unwrap();
     let ln_mgo = lib.get("lithium_niobate_mgo").unwrap();
     assert_eq!(ln.elastic.as_ref().unwrap().detect_class(), Class::Trigonal);
-    assert!(ln_mgo.optical.as_ref().unwrap().nk(2, 1.55e-6, None).unwrap().0 < ln.optical.as_ref().unwrap().nk(2, 1.55e-6, None).unwrap().0);
+    assert!(
+        ln_mgo
+            .optical
+            .as_ref()
+            .unwrap()
+            .nk(2, 1.55e-6, None)
+            .unwrap()
+            .0
+            < ln.optical.as_ref().unwrap().nk(2, 1.55e-6, None).unwrap().0
+    );
 
     // GaAs Skauli vs Papatryfonos bandgap absorption
-    let gaas_ir = lib.get("gallium_arsenide").unwrap().optical.as_ref().unwrap().nk(0, 1.55e-6, None).unwrap().0;
-    let gaas_vis = lib.get("gallium_arsenide_papatryfonos").unwrap().optical.as_ref().unwrap().nk(0, 0.55e-6, None).unwrap();
-    assert!((gaas_ir - 3.3702).abs() < 1e-3 && gaas_vis.1 > 0.25, "{gaas_ir} {gaas_vis:?}");
+    let gaas_ir = lib
+        .get("gallium_arsenide")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 1.55e-6, None)
+        .unwrap()
+        .0;
+    let gaas_vis = lib
+        .get("gallium_arsenide_papatryfonos")
+        .unwrap()
+        .optical
+        .as_ref()
+        .unwrap()
+        .nk(0, 0.55e-6, None)
+        .unwrap();
+    assert!(
+        (gaas_ir - 3.3702).abs() < 1e-3 && gaas_vis.1 > 0.25,
+        "{gaas_ir} {gaas_vis:?}"
+    );
 
     // Single-crystal AlN vs sputtered PiezoMUMPs vs Sc0.30Al0.70N
     let aln = lib.get("aluminum_nitride").unwrap();
     let aln_p = lib.get("aluminum_nitride_piezomumps").unwrap();
     let scaln = lib.get("scaln_30").unwrap();
     assert!(aln.elastic.as_ref().unwrap().c[2][2] > scaln.elastic.as_ref().unwrap().c[2][2]);
-    assert_eq!(aln_p.elastic.as_ref().unwrap().detect_class(), Class::Isotropic);
+    assert_eq!(
+        aln_p.elastic.as_ref().unwrap().detect_class(),
+        Class::Isotropic
+    );
     assert!((aln_p.legacy_scalars()["E"] - 330e9).abs() < 1e3);
 
     // Cryogenic shifts: Si stiffens + lowers index, Sapphire stiffens, Silica anomalously softens, OFHC Cu jumps to >600 W/(m*K)
     let si_4k = lib.get("silicon_4k").unwrap();
-    assert!(si_4k.elastic.as_ref().unwrap().c[0][0] > lib.get("silicon").unwrap().elastic.as_ref().unwrap().c[0][0]);
-    assert!(si_4k.optical.as_ref().unwrap().nk(0, 1.55e-6, None).unwrap().0 < 3.455);
-    assert!(lib.get("silica_4k").unwrap().elastic.as_ref().unwrap().c[0][0] < lib.get("silica").unwrap().elastic.as_ref().unwrap().c[0][0]);
-    assert!(lib.get("sapphire_4k").unwrap().elastic.as_ref().unwrap().c[0][0] > lib.get("sapphire").unwrap().elastic.as_ref().unwrap().c[0][0]);
+    assert!(
+        si_4k.elastic.as_ref().unwrap().c[0][0]
+            > lib.get("silicon").unwrap().elastic.as_ref().unwrap().c[0][0]
+    );
+    assert!(
+        si_4k
+            .optical
+            .as_ref()
+            .unwrap()
+            .nk(0, 1.55e-6, None)
+            .unwrap()
+            .0
+            < 3.455
+    );
+    assert!(
+        lib.get("silica_4k").unwrap().elastic.as_ref().unwrap().c[0][0]
+            < lib.get("silica").unwrap().elastic.as_ref().unwrap().c[0][0]
+    );
+    assert!(
+        lib.get("sapphire_4k").unwrap().elastic.as_ref().unwrap().c[0][0]
+            > lib.get("sapphire").unwrap().elastic.as_ref().unwrap().c[0][0]
+    );
     assert!(lib.get("copper_4k").unwrap().legacy_scalars()["k"] > 600.0);
-    assert!(lib.get("niobium_sc").unwrap().notes.as_deref().unwrap_or("").contains("Tc ="));
+    assert!(lib
+        .get("niobium_sc")
+        .unwrap()
+        .notes
+        .as_deref()
+        .unwrap_or("")
+        .contains("Tc ="));
 }
 
 #[test]
@@ -378,13 +651,24 @@ fn piezo_inheritance_thermodynamic_consistency_and_piezomumps_d15() {
     // 1. lithium_niobate_4k overrides eps_clamped cleanly without inheriting room-temp eps_free
     let lno4k = lib.get("lithium_niobate_4k").unwrap();
     assert!(lno4k.dielectric.as_ref().unwrap().eps_free.is_none());
-    let ec = lno4k.dielectric.as_ref().unwrap().eps_clamped.as_ref().unwrap().matrix();
+    let ec = lno4k
+        .dielectric
+        .as_ref()
+        .unwrap()
+        .eps_clamped
+        .as_ref()
+        .unwrap()
+        .matrix();
     assert!((ec[0][0] - 44.3).abs() < 1e-12 && (ec[2][2] - 26.5).abs() < 1e-12);
 
     // 2. PiezoMUMPs d15 has canonical negative sign (-3.6 pC/N)
     let mumps = lib.get("aluminum_nitride_piezomumps").unwrap();
     let pz = mumps.piezoelectric.as_ref().unwrap();
-    assert!((pz.matrix[0][4] + 3.6e-12).abs() < 1e-16, "expected d15 = -3.6e-12, got {}", pz.matrix[0][4]);
+    assert!(
+        (pz.matrix[0][4] + 3.6e-12).abs() < 1e-16,
+        "expected d15 = -3.6e-12, got {}",
+        pz.matrix[0][4]
+    );
 
     // 3. Inconsistent eps_free vs eps_clamped + d e^T / eps_0 (> 5%) is rejected on load
     let bad = r#"
@@ -406,5 +690,8 @@ e33 = "1.5 C/m^2"
 source = { cite = "synthetic test" }
 "#;
     let err = MaterialSpec::from_toml(bad).unwrap_err();
-    assert!(err.message.contains("thermodynamic"), "unexpected error: {err}");
+    assert!(
+        err.message.contains("thermodynamic"),
+        "unexpected error: {err}"
+    );
 }

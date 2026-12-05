@@ -14,7 +14,9 @@ thread_local! {
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NYX_FRAME_LOG").is_ok_and(|p| p.to_lowercase().ends_with(".csv")))
+    *ON.get_or_init(|| {
+        std::env::var("NYX_FRAME_LOG").is_ok_and(|p| p.to_lowercase().ends_with(".csv"))
+    })
 }
 
 /// Runs `f` and, when the frame log is on, adds `name` with the milliseconds it took to this frame's spans (the same name twice in a frame adds up).
@@ -37,5 +39,11 @@ pub fn span<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
 
 /// The spans of this frame as `name=ms;name=ms`, and the list is emptied for the next frame.
 pub fn take() -> String {
-    SPANS.with(|s| s.borrow_mut().drain(..).map(|(n, ms)| format!("{n}={ms:.2}")).collect::<Vec<_>>().join(";"))
+    SPANS.with(|s| {
+        s.borrow_mut()
+            .drain(..)
+            .map(|(n, ms)| format!("{n}={ms:.2}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    })
 }

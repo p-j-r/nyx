@@ -21,7 +21,9 @@ use geom::model::Model;
 use geom::select::Selector;
 
 fn to_expr_ring(ring: &[V2]) -> Vec<[Expr; 2]> {
-    ring.iter().map(|p| [Expr::Num(p[0]), Expr::Num(p[1])]).collect()
+    ring.iter()
+        .map(|p| [Expr::Num(p[0]), Expr::Num(p[1])])
+        .collect()
 }
 
 fn discretized_circle(r: f64, n: usize, ccw: bool) -> Vec<V2> {
@@ -90,9 +92,21 @@ fn build_concentric_3d_model(arc_tol: f64) -> Model {
     c2_outer.push([5.0e-6, -128.08e-6]);
 
     let mut m = Model::new_3d();
-    let vac_top = m.box_("vac_top", (-0.00016208, -0.00018958, 0.0), (0.00016208, 0.00018958, 0.001));
-    let vac_bot = m.box_("vac_bot", (-0.00016208, -0.00018958, -0.00135), (0.00016208, 0.00018958, -0.00035));
-    let si_sub = m.box_("si_sub", (-0.00016208, -0.00018958, -0.00035), (0.00016208, 0.00018958, 0.0));
+    let vac_top = m.box_(
+        "vac_top",
+        (-0.00016208, -0.00018958, 0.0),
+        (0.00016208, 0.00018958, 0.001),
+    );
+    let vac_bot = m.box_(
+        "vac_bot",
+        (-0.00016208, -0.00018958, -0.00135),
+        (0.00016208, 0.00018958, -0.00035),
+    );
+    let si_sub = m.box_(
+        "si_sub",
+        (-0.00016208, -0.00018958, -0.00035),
+        (0.00016208, 0.00018958, 0.0),
+    );
 
     let c0_box = vec![
         [-0.00016208, -0.00018958],
@@ -131,10 +145,34 @@ fn build_concentric_3d_model(arc_tol: f64) -> Model {
     m.sheet("c2", p2, 0.0);
 
     m.overlay(&[("VacTop", vac_top), ("VacBot", vac_bot), ("Si", si_sub)]);
-    m.size("sz_c1", Selector::parse("name(c1)").unwrap(), Some(Expr::Num(9.230483429295996e-06)), None, None);
-    m.size("sz_c1e", Selector::parse("c1:edge").unwrap(), Some(Expr::Num(5.429696134879997e-06)), None, None);
-    m.size("sz_c2", Selector::parse("name(c2)").unwrap(), Some(Expr::Num(3.431672259133796e-05)), None, None);
-    m.size("sz_c2e", Selector::parse("c2:edge").unwrap(), Some(Expr::Num(2.018630740666939e-05)), None, None);
+    m.size(
+        "sz_c1",
+        Selector::parse("name(c1)").unwrap(),
+        Some(Expr::Num(9.230483429295996e-06)),
+        None,
+        None,
+    );
+    m.size(
+        "sz_c1e",
+        Selector::parse("c1:edge").unwrap(),
+        Some(Expr::Num(5.429696134879997e-06)),
+        None,
+        None,
+    );
+    m.size(
+        "sz_c2",
+        Selector::parse("name(c2)").unwrap(),
+        Some(Expr::Num(3.431672259133796e-05)),
+        None,
+        None,
+    );
+    m.size(
+        "sz_c2e",
+        Selector::parse("c2:edge").unwrap(),
+        Some(Expr::Num(2.018630740666939e-05)),
+        None,
+        None,
+    );
     m
 }
 
@@ -145,18 +183,27 @@ fn repro_concentric_meshes_cleanly_and_projects_curved_edgenodes_with_valid_jaco
     let mut plan = MeshPlan::simple(0.0001725);
     plan.opts.curved = true;
 
-    let (mut g, _) =
-        mesh_sheet_stack_3d(ev, &plan, None).expect("mesh_sheet_stack_3d must succeed without c0:edge workaround");
+    let (mut g, _) = mesh_sheet_stack_3d(ev, &plan, None)
+        .expect("mesh_sheet_stack_3d must succeed without c0:edge workaround");
     let report = apply_sheet3d_curved_edges(&mut g);
 
-    assert!(report.curved_edges > 0, "must emit curved EdgeNodes on concentric circular rims");
-    assert!(report.curved_cells > 0, "must curve tetrahedra adjacent to circular rims");
+    assert!(
+        report.curved_edges > 0,
+        "must emit curved EdgeNodes on concentric circular rims"
+    );
+    assert!(
+        report.curved_cells > 0,
+        "must curve tetrahedra adjacent to circular rims"
+    );
     assert!(
         report.min_scaled_jacobian >= MIN_SCALED_JACOBIAN,
         "min_scaled_jacobian ({}) must be >= {MIN_SCALED_JACOBIAN}",
         report.min_scaled_jacobian
     );
-    assert!(g.mesh.has_curved(), "SimplexMesh::has_curved() must be true after set_edge_nodes");
+    assert!(
+        g.mesh.has_curved(),
+        "SimplexMesh::has_curved() must be true after set_edge_nodes"
+    );
 
     // Verify that BOTH horizontal z-plane edges AND Dompierre diagonal edges are curved
     let mut n_horz = 0usize;
@@ -172,19 +219,28 @@ fn repro_concentric_meshes_cleanly_and_projects_curved_edgenodes_with_valid_jaco
                     .iter()
                     .map(|&rt| (r_mid - rt).abs())
                     .fold(f64::INFINITY, f64::min);
-                assert!(err_r < 25e-9, "z=0 curved mid-edge node radius {r_mid:e} off by {err_r:e}");
+                assert!(
+                    err_r < 25e-9,
+                    "z=0 curved mid-edge node radius {r_mid:e} off by {err_r:e}"
+                );
             }
         } else {
             n_diag += 1;
         }
     }
     assert!(n_horz > 0, "must curve horizontal edges on active z_planes");
-    assert!(n_diag > 0, "must curve Dompierre diagonal edges across curved vertical walls");
+    assert!(
+        n_diag > 0,
+        "must curve Dompierre diagonal edges across curved vertical walls"
+    );
 
     for c in 0..g.mesh.n_cells() {
         if g.mesh.cell_is_curved(c) {
             let sj = scaled_jacobian_min(&g.mesh, c);
-            assert!(sj > MIN_SCALED_JACOBIAN, "cell {c} scaled_jacobian_min = {sj} <= {MIN_SCALED_JACOBIAN}");
+            assert!(
+                sj > MIN_SCALED_JACOBIAN,
+                "cell {c} scaled_jacobian_min = {sj} <= {MIN_SCALED_JACOBIAN}"
+            );
         }
     }
 }
@@ -199,9 +255,21 @@ fn z_coarsen_guards_unused_vertices_and_curved_tets_recover_exact_cylinder_volum
     let r_hole = 60e-6;
     let disk_ring = discretized_circle(r_inner, 64, true);
     let hole_ring = discretized_circle(r_hole, 64, true);
-    let outer_box = vec![[-100e-6, -100e-6], [100e-6, -100e-6], [100e-6, 100e-6], [-100e-6, 100e-6]];
+    let outer_box = vec![
+        [-100e-6, -100e-6],
+        [100e-6, -100e-6],
+        [100e-6, 100e-6],
+        [-100e-6, 100e-6],
+    ];
 
-    let p_inner = m.polygons_with_arcs("p_inner", vec![to_expr_ring(&disk_ring)], vec![], 500e-9, 0.0, 50e-9);
+    let p_inner = m.polygons_with_arcs(
+        "p_inner",
+        vec![to_expr_ring(&disk_ring)],
+        vec![],
+        500e-9,
+        0.0,
+        50e-9,
+    );
     let p_outer = m.polygons_with_arcs(
         "p_outer",
         vec![to_expr_ring(&outer_box)],
@@ -226,13 +294,23 @@ fn z_coarsen_guards_unused_vertices_and_curved_tets_recover_exact_cylinder_volum
     assert!(report.curved_edges > 0);
     assert!(report.min_scaled_jacobian >= MIN_SCALED_JACOBIAN);
     for ([u, v], q) in g.mesh.edge_node_list() {
-        assert!(u < n_pts && v < n_pts, "invalid vertex index in EdgeNodes: [{u}, {v}] vs n_pts={n_pts}");
+        assert!(
+            u < n_pts && v < n_pts,
+            "invalid vertex index in EdgeNodes: [{u}, {v}] vs n_pts={n_pts}"
+        );
         assert!(q.iter().all(|x| x.is_finite()));
     }
 
     // Explicitly verify `project_sheet3d_curved_edges` skips `u32::MAX` entries in `used_v` without panicking
     let cx = g.eval.complex();
-    let dummy_m2 = SimplexMesh::new(2, vec![0.0, 0.0, 40e-6, 0.0], vec![], vec![], vec![], vec![]);
+    let dummy_m2 = SimplexMesh::new(
+        2,
+        vec![0.0, 0.0, 40e-6, 0.0],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
     let mut dummy_mesh = g.mesh.clone();
     let empty_rep = project_sheet3d_curved_edges(
         cx,
@@ -242,7 +320,10 @@ fn z_coarsen_guards_unused_vertices_and_curved_tets_recover_exact_cylinder_volum
         &[u32::MAX; 6],
         &[Some(0), Some(1)],
         &[1, 0, 1],
-        &[Sheet3dTransitionRef { map_v: &[0, 0], rank: &[(0, 0, 0), (0, 0, 1)] }],
+        &[Sheet3dTransitionRef {
+            map_v: &[0, 0],
+            rank: &[(0, 0, 0), (0, 0, 1)],
+        }],
         &mut dummy_mesh,
     );
     assert_eq!(empty_rep.curved_edges, 0);
@@ -252,7 +333,9 @@ fn z_coarsen_guards_unused_vertices_and_curved_tets_recover_exact_cylinder_volum
     for c in 0..g.mesh.n_cells() {
         if g.mesh.cell_is_curved(c) {
             let ct = CurvedTet::new(g.mesh.cell_geometry_nodes(c));
-            let det_s = CurvedTet::straight([ct.x[0], ct.x[1], ct.x[2], ct.x[3]]).jacobian(&[0.25; 4]).1;
+            let det_s = CurvedTet::straight([ct.x[0], ct.x[1], ct.x[2], ct.x[3]])
+                .jacobian(&[0.25; 4])
+                .1;
             for (lam, &w) in rule.lam.iter().zip(rule.w.iter()) {
                 let (_, det) = ct.jacobian(&[lam[0], lam[1], lam[2], lam[3]]);
                 assert!(det.is_finite() && w.is_finite());
@@ -274,11 +357,24 @@ fn r33_periodic_sheet3d_curved_edges_stay_congruent_between_twins() {
 
     let period_z = 200e-6;
     let mut m = Model::new_3d();
-    let box_bot = m.box_("bot_box", (-120e-6, -120e-6, -0.5 * period_z), (120e-6, 120e-6, 0.0));
-    let box_top = m.box_("top_box", (-120e-6, -120e-6, 0.0), (120e-6, 120e-6, 0.5 * period_z));
+    let box_bot = m.box_(
+        "bot_box",
+        (-120e-6, -120e-6, -0.5 * period_z),
+        (120e-6, 120e-6, 0.0),
+    );
+    let box_top = m.box_(
+        "top_box",
+        (-120e-6, -120e-6, 0.0),
+        (120e-6, 120e-6, 0.5 * period_z),
+    );
     let cyl_hole = discretized_circle(55e-6, 64, true);
     let core_disk = discretized_circle(35e-6, 48, true);
-    let pad_box = vec![[-120e-6, -120e-6], [120e-6, -120e-6], [120e-6, 120e-6], [-120e-6, 120e-6]];
+    let pad_box = vec![
+        [-120e-6, -120e-6],
+        [120e-6, -120e-6],
+        [120e-6, 120e-6],
+        [-120e-6, 120e-6],
+    ];
     let p_sheet = m.polygons_with_arcs(
         "p_sheet",
         vec![to_expr_ring(&pad_box)],
@@ -300,7 +396,13 @@ fn r33_periodic_sheet3d_curved_edges_stay_congruent_between_twins() {
     // Extrude a dielectric core cylinder across BOTH Z-layers so `z = -period_z/2` and `z = +period_z/2`
     // caps both contain curved circular edges that must match identically under periodic translation.
     let cyl_c = m.circle("cyl_c", (0.0, 0.0), 75e-6);
-    let pillar = m.extrude_along("pillar", geom::model::Axis::Z, cyl_c, -0.5 * period_z, 0.5 * period_z);
+    let pillar = m.extrude_along(
+        "pillar",
+        geom::model::Axis::Z,
+        cyl_c,
+        -0.5 * period_z,
+        0.5 * period_z,
+    );
     m.overlay(&[("Bot", box_bot), ("Top", box_top), ("Pillar", pillar)]);
     let pz_src = Selector::parse(&format!("outer & plane(z = {:e})", -0.5 * period_z)).unwrap();
     let pz_dst = Selector::parse(&format!("outer & plane(z = {:e})", 0.5 * period_z)).unwrap();
@@ -314,9 +416,21 @@ fn r33_periodic_sheet3d_curved_edges_stay_congruent_between_twins() {
     assert!(rep.curved_edges > 0);
     assert!(rep.min_scaled_jacobian > MIN_SCALED_JACOBIAN);
 
-    let src = g.select(&format!("outer & plane(z = {:e})", -0.5 * period_z)).unwrap();
-    let dst = g.select(&format!("outer & plane(z = {:e})", 0.5 * period_z)).unwrap();
-    let matched = match_vertices(&g.mesh, &Periodic { source: src, dest: dst, phase: 0.0 }).unwrap();
+    let src = g
+        .select(&format!("outer & plane(z = {:e})", -0.5 * period_z))
+        .unwrap();
+    let dst = g
+        .select(&format!("outer & plane(z = {:e})", 0.5 * period_z))
+        .unwrap();
+    let matched = match_vertices(
+        &g.mesh,
+        &Periodic {
+            source: src,
+            dest: dst,
+            phase: 0.0,
+        },
+    )
+    .unwrap();
     let edge_map: HashMap<[u32; 2], [f64; 3]> = g.mesh.edge_node_list().into_iter().collect();
     let mut src_verts: BTreeSet<u32> = BTreeSet::new();
     for &f in &matched.src_facets {
@@ -328,14 +442,17 @@ fn r33_periodic_sheet3d_curved_edges_stay_congruent_between_twins() {
             let ta = matched.map[a];
             let tb = matched.map[b];
             let key_dst = [ta.min(tb), ta.max(tb)];
-            let q_dst = edge_map
-                .get(&key_dst)
-                .unwrap_or_else(|| panic!("periodic dst edge {key_dst:?} missing curved EdgeNode for src ({a}, {b})"));
+            let q_dst = edge_map.get(&key_dst).unwrap_or_else(|| {
+                panic!("periodic dst edge {key_dst:?} missing curved EdgeNode for src ({a}, {b})")
+            });
             assert!((q_dst[0] - q_src[0]).abs() < 1e-13);
             assert!((q_dst[1] - q_src[1]).abs() < 1e-13);
             assert!((q_dst[2] - (q_src[2] + period_z)).abs() < 1e-13);
             synced_periodic_curved += 1;
         }
     }
-    assert!(synced_periodic_curved > 0, "expected curved edges on periodic twin faces z = +/- period_z/2");
+    assert!(
+        synced_periodic_curved > 0,
+        "expected curved edges on periodic twin faces z = +/- period_z/2"
+    );
 }

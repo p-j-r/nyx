@@ -78,7 +78,16 @@ fn semver_parsing_and_ordering() {
     let with_meta = SemVer::parse("0.3.1+git.deadbeef").unwrap();
     assert_eq!(with_meta, v031);
 
-    for bad in ["", "v", "0.3", "0.3.0.1", "0.3.-1", "0.3.0-", "0.3.0+", "not-a-ver"] {
+    for bad in [
+        "",
+        "v",
+        "0.3",
+        "0.3.0.1",
+        "0.3.-1",
+        "0.3.0-",
+        "0.3.0+",
+        "not-a-ver",
+    ] {
         assert!(SemVer::parse(bad).is_err(), "should reject '{bad}'");
     }
 }
@@ -128,9 +137,12 @@ fn verify_zip_sha256_detects_mismatch_with_exit_code_5() {
     let good_hash = sha256_hex(payload);
     let good_sums = format!("{good_hash}  nyx-0.3.1-x86_64-pc-windows-msvc.zip\n");
 
-    let verified =
-        verify_zip_sha256(guard.path(), &good_sums, "nyx-0.3.1-x86_64-pc-windows-msvc.zip")
-            .expect("matching digest should succeed");
+    let verified = verify_zip_sha256(
+        guard.path(),
+        &good_sums,
+        "nyx-0.3.1-x86_64-pc-windows-msvc.zip",
+    )
+    .expect("matching digest should succeed");
     assert_eq!(verified, good_hash);
 
     let wrong_sums =

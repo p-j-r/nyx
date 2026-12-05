@@ -23,17 +23,42 @@ use serde_json::Value;
 /// The arguments of the engine commands that take a formula: a function (or a symbolic value) given for one of them is traced.
 pub const FORMULA_ARGS: &[&str] = &["expr", "a", "b", "fields", "weight"];
 /// One value in, the formula function of the same name out (`abs` is Python's own, through `__abs__`).
-pub const FUNCS_1: &[&str] = &["sqrt", "exp", "sin", "cos", "arg", "log", "log10", "tan", "sinh", "cosh", "tanh", "atan", "step", "re", "im", "conj", "abs2", "norm", "norm2"];
+pub const FUNCS_1: &[&str] = &[
+    "sqrt", "exp", "sin", "cos", "arg", "log", "log10", "tan", "sinh", "cosh", "tanh", "atan",
+    "step", "re", "im", "conj", "abs2", "norm", "norm2",
+];
 /// Two values in: the name in a script, the name in the formula.
-pub const FUNCS_2: &[(&str, &str)] = &[("atan2", "atan2"), ("minimum", "min"), ("maximum", "max"), ("dot", "dot"), ("inner", "inner"), ("cross", "cross")];
+pub const FUNCS_2: &[(&str, &str)] = &[
+    ("atan2", "atan2"),
+    ("minimum", "min"),
+    ("maximum", "max"),
+    ("dot", "dot"),
+    ("inner", "inner"),
+    ("cross", "cross"),
+];
 /// Conditions for `where`: the name in a script, the operator in the formula.
-pub const CONDS: &[(&str, &str)] = &[("lt", "<"), ("gt", ">"), ("le", "<="), ("ge", ">="), ("eq", "=="), ("ne", "!="), ("land", "and"), ("lor", "or")];
+pub const CONDS: &[(&str, &str)] = &[
+    ("lt", "<"),
+    ("gt", ">"),
+    ("le", "<="),
+    ("ge", ">="),
+    ("eq", "=="),
+    ("ne", "!="),
+    ("land", "and"),
+    ("lor", "or"),
+];
 
 const NO_BRANCH: &str = "write where(cond, a, b) with the conditions lt, gt, le, ge, eq, ne, land, lor, lnot (a function given as a formula runs once, not at every point)";
 
 /// Names a script gets besides `nyx`: for the stub.
 fn all_names() -> Vec<(String, usize)> {
-    let mut v: Vec<(String, usize)> = vec![("where".into(), 3), ("material".into(), 1), ("region".into(), 1), ("trace".into(), 1), ("lnot".into(), 1)];
+    let mut v: Vec<(String, usize)> = vec![
+        ("where".into(), 3),
+        ("material".into(), 1),
+        ("region".into(), 1),
+        ("trace".into(), 1),
+        ("lnot".into(), 1),
+    ];
     v.extend(FUNCS_1.iter().map(|n| (n.to_string(), 1)));
     v.extend(FUNCS_2.iter().map(|(n, _)| (n.to_string(), 2)));
     v.extend(CONDS.iter().map(|(n, _)| (n.to_string(), 2)));
@@ -45,10 +70,14 @@ pub fn prelude(engine: &Engine) -> String {
     let mut s = String::from(include_str!("prelude.nys"));
     s.push_str("\n\n");
     for n in FUNCS_1 {
-        s.push_str(&format!("def {n}(x):\n    return _nyx_fn(\"{n}\", x)\n\n\n"));
+        s.push_str(&format!(
+            "def {n}(x):\n    return _nyx_fn(\"{n}\", x)\n\n\n"
+        ));
     }
     for (n, f) in FUNCS_2 {
-        s.push_str(&format!("def {n}(a, b):\n    return _nyx_fn(\"{f}\", a, b)\n\n\n"));
+        s.push_str(&format!(
+            "def {n}(a, b):\n    return _nyx_fn(\"{f}\", a, b)\n\n\n"
+        ));
     }
     for (n, op) in CONDS {
         s.push_str(&format!("def {n}(a, b):\n    return Sym(\"(\" + _nyx_t(a) + \" {op} \" + _nyx_t(b) + \")\")\n\n\n"));
@@ -57,7 +86,9 @@ pub fn prelude(engine: &Engine) -> String {
     // the commands that wait for a job, as futures (kernel.rs): `await asyncio.gather(nyx.aio.solve_run(...), ...)`
     s.push_str("class _NyxAio:\n");
     for n in crate::kernel::POLLABLE {
-        s.push_str(&format!("    def {n}(self, *a, **kw):\n        return _nyx_host.aio.{n}(*a, **kw)\n\n"));
+        s.push_str(&format!(
+            "    def {n}(self, *a, **kw):\n        return _nyx_host.aio.{n}(*a, **kw)\n\n"
+        ));
     }
     s.push_str("\nclass _Nyx:\n    def __init__(self):\n        self.aio = _NyxAio()\n\n");
     s.push_str("    def call(self, *a, **kw):\n        if len(a) == 0:\n            return _nyx_host.call(**_nyx_kw(kw))\n        return _nyx_host.call(a[0], *_nyx_pos(a[1:]), **_nyx_kw(kw))\n\n");
@@ -70,7 +101,10 @@ pub fn prelude(engine: &Engine) -> String {
         if takes_formula {
             s.push_str(&format!("    def {n}(self, *a, **kw):\n        return _nyx_host.{n}(*_nyx_pos(a), **_nyx_kw(kw))\n\n", n = c.name));
         } else {
-            s.push_str(&format!("    def {n}(self, *a, **kw):\n        return _nyx_host.{n}(*a, **kw)\n\n", n = c.name));
+            s.push_str(&format!(
+                "    def {n}(self, *a, **kw):\n        return _nyx_host.{n}(*a, **kw)\n\n",
+                n = c.name
+            ));
         }
     }
     s.push_str("\nnyx = _Nyx()\n");
@@ -99,7 +133,11 @@ pub fn stub() -> String {
 
 /// What a branch on the point would look like to a reader of the error.
 fn problem(name: &str, src: &str, offset: usize, what: &str) -> String {
-    let line = src[..offset.min(src.len())].bytes().filter(|&b| b == b'\n').count() + 1;
+    let line = src[..offset.min(src.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1;
     format!("{name}:{line}: {what} on a value of the point cannot be traced: {NO_BRANCH}")
 }
 
@@ -115,7 +153,12 @@ enum Body<'a> {
 }
 
 fn param_names(p: &Parameters) -> Vec<&str> {
-    let mut v: Vec<&str> = p.posonlyargs.iter().chain(p.args.iter()).map(|a| a.parameter.name.as_str()).collect();
+    let mut v: Vec<&str> = p
+        .posonlyargs
+        .iter()
+        .chain(p.args.iter())
+        .map(|a| a.parameter.name.as_str())
+        .collect();
     if let Some(a) = &p.vararg {
         v.push(a.name.as_str());
     }
@@ -225,7 +268,11 @@ impl Scan<'_, '_> {
     fn comp(&mut self, c: &Comprehension) {
         self.flow(&[&c.target], &c.iter);
         for cond in &c.ifs {
-            self.test(cond, cond.range().start().to_usize(), "a condition in a comprehension");
+            self.test(
+                cond,
+                cond.range().start().to_usize(),
+                "a condition in a comprehension",
+            );
         }
     }
 }
@@ -280,21 +327,43 @@ impl<'a> Visitor<'a> for Scan<'a, '_> {
             Expr::Generator(c) => c.generators.iter().for_each(|g| self.comp(g)),
             Expr::Call(c) => {
                 if let Expr::Attribute(a) = &*c.func {
-                    if matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "math") && c.arguments.args.iter().any(|x| mentions(x, &self.tainted)) {
+                    if matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "math")
+                        && c.arguments.args.iter().any(|x| mentions(x, &self.tainted))
+                    {
                         self.report(at, &format!("`math.{}`", a.attr));
                     }
                 }
                 if let Expr::Name(n) = &*c.func {
                     let f = n.id.as_str();
-                    if (f == "min" || f == "max") && c.arguments.args.iter().any(|x| mentions(x, &self.tainted)) {
+                    if (f == "min" || f == "max")
+                        && c.arguments.args.iter().any(|x| mentions(x, &self.tainted))
+                    {
                         self.report(at, &format!("`{f}()`"));
                     }
                     if self.defs.contains_key(f) {
-                        let pos: Vec<usize> = c.arguments.args.iter().enumerate().filter(|(_, x)| mentions(x, &self.tainted)).map(|(i, _)| i).collect();
-                        let kws: Vec<String> =
-                            c.arguments.keywords.iter().filter(|k| mentions(&k.value, &self.tainted)).filter_map(|k| k.arg.as_ref().map(|a| a.to_string())).collect();
-                        let star = c.arguments.args.iter().any(|x| matches!(x, Expr::Starred(_)) && mentions(x, &self.tainted))
-                            || c.arguments.keywords.iter().any(|k| k.arg.is_none() && mentions(&k.value, &self.tainted));
+                        let pos: Vec<usize> = c
+                            .arguments
+                            .args
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, x)| mentions(x, &self.tainted))
+                            .map(|(i, _)| i)
+                            .collect();
+                        let kws: Vec<String> = c
+                            .arguments
+                            .keywords
+                            .iter()
+                            .filter(|k| mentions(&k.value, &self.tainted))
+                            .filter_map(|k| k.arg.as_ref().map(|a| a.to_string()))
+                            .collect();
+                        let star =
+                            c.arguments.args.iter().any(|x| {
+                                matches!(x, Expr::Starred(_)) && mentions(x, &self.tainted)
+                            }) || c
+                                .arguments
+                                .keywords
+                                .iter()
+                                .any(|k| k.arg.is_none() && mentions(&k.value, &self.tainted));
                         if !pos.is_empty() || !kws.is_empty() || star {
                             self.calls.push((f.to_string(), pos, kws, star));
                         }
@@ -319,12 +388,18 @@ fn roots<'a>(body: &'a [Stmt], defs: &HashMap<String, Vec<&'a StmtFunctionDef>>)
             match e {
                 Expr::Name(n) => {
                     for f in self.defs.get(n.id.as_str()).into_iter().flatten() {
-                        self.out.push(Func { params: param_names(&f.parameters), body: Body::Stmts(&f.body) });
+                        self.out.push(Func {
+                            params: param_names(&f.parameters),
+                            body: Body::Stmts(&f.body),
+                        });
                     }
                 }
                 Expr::Lambda(l) => {
                     let params = l.parameters.as_deref().map(param_names).unwrap_or_default();
-                    self.out.push(Func { params, body: Body::Expr(&l.body) });
+                    self.out.push(Func {
+                        params,
+                        body: Body::Expr(&l.body),
+                    });
                 }
                 Expr::List(l) => l.elts.iter().for_each(|x| self.arg(x)),
                 Expr::Tuple(l) => l.elts.iter().for_each(|x| self.arg(x)),
@@ -364,10 +439,13 @@ pub fn guard(name: &str, src: &str) -> Result<(), String> {
     let mut problems: Vec<String> = vec![];
     // functions of the script that receive the point, with the parameters that carry it
     let mut carried: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut work: Vec<(Func, HashSet<String>)> = roots(body, &defs).into_iter().map(|f| {
-        let t = f.params.iter().map(|p| p.to_string()).collect();
-        (f, t)
-    }).collect();
+    let mut work: Vec<(Func, HashSet<String>)> = roots(body, &defs)
+        .into_iter()
+        .map(|f| {
+            let t = f.params.iter().map(|p| p.to_string()).collect();
+            (f, t)
+        })
+        .collect();
     let mut rounds = 0;
     while let Some((f, start)) = work.pop() {
         rounds += 1;
@@ -376,7 +454,15 @@ pub fn guard(name: &str, src: &str) -> Result<(), String> {
                 "{name}: helper call trace exceeded 500 rounds (recursive or overly deep helper calls)"
             ));
         }
-        let mut scan = Scan { src, script: name, tainted: start, problems: vec![], calls: vec![], changed: true, defs: &defs };
+        let mut scan = Scan {
+            src,
+            script: name,
+            tainted: start,
+            problems: vec![],
+            calls: vec![],
+            changed: true,
+            defs: &defs,
+        };
         while scan.changed {
             scan.changed = false;
             scan.calls.clear();
@@ -398,13 +484,23 @@ pub fn guard(name: &str, src: &str) -> Result<(), String> {
                 if star {
                     grow.extend(names.iter().map(|n| n.to_string()));
                 }
-                grow.extend(pos.iter().filter_map(|&i| names.get(i)).map(|n| n.to_string()));
+                grow.extend(
+                    pos.iter()
+                        .filter_map(|&i| names.get(i))
+                        .map(|n| n.to_string()),
+                );
                 grow.extend(kws.iter().filter(|k| names.contains(&k.as_str())).cloned());
                 let have = carried.entry(callee.clone()).or_default();
                 let before = have.len();
                 have.extend(grow);
                 if have.len() > before {
-                    work.push((Func { params: names, body: Body::Stmts(&d.body) }, have.clone()));
+                    work.push((
+                        Func {
+                            params: names,
+                            body: Body::Stmts(&d.body),
+                        },
+                        have.clone(),
+                    ));
                 }
             }
         }

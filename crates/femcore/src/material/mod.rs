@@ -27,17 +27,19 @@ pub mod tensor;
 pub mod units;
 
 pub use bcs::{
-    bcs_gap, bcs_surface_impedance, surface_impedance_from_params, BcsEval, FilmModel, Superconducting,
-    BCS_GAP_RATIO, EV_TO_J, HBAR, K_B, MU0,
+    bcs_gap, bcs_surface_impedance, surface_impedance_from_params, BcsEval, FilmModel,
+    Superconducting, BCS_GAP_RATIO, EV_TO_J, HBAR, K_B, MU0,
 };
 pub use coupled::{
-    Dielectric, ElectroOptic, InterfaceLayer, Interfaces, Photoelastic, PiezoForm, Piezoelectric, Viscoelastic, EPSILON_0,
+    Dielectric, ElectroOptic, InterfaceLayer, Interfaces, Photoelastic, PiezoForm, Piezoelectric,
+    Viscoelastic, EPSILON_0,
 };
 pub use elastic::{Class, Elastic, Unique};
 pub use nonlinear::{
-    chi2_d_global, d_rank3_to_voigt, d_voigt_to_rank3, drude_carrier_step, eval_chi2_polarization_time,
-    eval_chi2_tangent_time, eval_chi3_envelope_time, eval_chi3_kerr_time, validate_chi2_point_group, Chi2, Chi3,
-    Nonlinear, QpmSpec, C0_NL, CHI2_KEYS, CHI3_KEYS, NONLINEAR_KEYS, QPM_KEYS,
+    chi2_d_global, d_rank3_to_voigt, d_voigt_to_rank3, drude_carrier_step,
+    eval_chi2_polarization_time, eval_chi2_tangent_time, eval_chi3_envelope_time,
+    eval_chi3_kerr_time, validate_chi2_point_group, Chi2, Chi3, Nonlinear, QpmSpec, C0_NL,
+    CHI2_KEYS, CHI3_KEYS, NONLINEAR_KEYS, QPM_KEYS,
 };
 pub use optics::{AxisModel, Dispersion, Gyrotropy, Optical, OpticsError};
 pub use reader::MaterialError;
@@ -45,12 +47,15 @@ pub use sheet2d::{
     chemical_potential_from_gate_potential, gate_oxide_capacitance, kubo_graphene_interband,
     kubo_graphene_isotropic, kubo_graphene_tensor, sheet2d_fresnel_normal_tra,
     tm_plasmon_wavenumber_nonretarded, tm_plasmon_wavenumber_retarded_symmetric, Sheet2d,
-    Sheet2dModel, Sheet2dPole, DEFAULT_GRAPHENE_VF, E_CHARGE, EPS0 as SHEET2D_EPS0,
-    ETA0 as SHEET2D_ETA0, GRAPHENE_SIGMA0, SHEET_2D_KEYS,
+    Sheet2dModel, Sheet2dPole, DEFAULT_GRAPHENE_VF, EPS0 as SHEET2D_EPS0, ETA0 as SHEET2D_ETA0,
+    E_CHARGE, GRAPHENE_SIGMA0, SHEET_2D_KEYS,
 };
 pub use source::Source;
 pub use spec::{merge_over, Library, MaterialSpec};
-pub use state_t::{AxisClamp, CheckedTempEval, ComponentClamp, CrystalSetting, MaterialKind, PointGroup, TempClampInfo, TempCurve, TempTensor, TEMP_CURVE_KEYS};
+pub use state_t::{
+    AxisClamp, CheckedTempEval, ComponentClamp, CrystalSetting, MaterialKind, PointGroup,
+    TempClampInfo, TempCurve, TempTensor, TEMP_CURVE_KEYS,
+};
 pub use tensor::{axial_from_skew, det3, rotate_axial_vector, skew_from_axial, TensorProp};
 
 pub type M3 = [[f64; 3]; 3];
@@ -59,12 +64,39 @@ pub type M6 = [[f64; 6]; 6];
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // a stiffness is made once per material, not per cell
 pub enum Stiffness {
-    Cubic { c11: f64, c12: f64, c44: f64 },
+    Cubic {
+        c11: f64,
+        c12: f64,
+        c44: f64,
+    },
     /// transversely isotropic about the crystal z axis
-    Hexagonal { c11: f64, c12: f64, c13: f64, c33: f64, c44: f64 },
+    Hexagonal {
+        c11: f64,
+        c12: f64,
+        c13: f64,
+        c33: f64,
+        c44: f64,
+    },
     /// classes 3m and -3m (sapphire, LiNbO3): c14 = -c24 = c56, c66 = (c11 - c12) / 2
-    Trigonal { c11: f64, c12: f64, c13: f64, c14: f64, c33: f64, c44: f64 },
-    Orthotropic { c11: f64, c22: f64, c33: f64, c12: f64, c13: f64, c23: f64, c44: f64, c55: f64, c66: f64 },
+    Trigonal {
+        c11: f64,
+        c12: f64,
+        c13: f64,
+        c14: f64,
+        c33: f64,
+        c44: f64,
+    },
+    Orthotropic {
+        c11: f64,
+        c22: f64,
+        c33: f64,
+        c12: f64,
+        c13: f64,
+        c23: f64,
+        c44: f64,
+        c55: f64,
+        c66: f64,
+    },
     /// any symmetric 6x6 matrix in the textbook Voigt order (xx, yy, zz, yz, xz, xy) and the crystal frame, in Pa (upper triangle is read)
     General(M6),
 }
@@ -96,7 +128,13 @@ impl Stiffness {
                     }
                 }
             }
-            Stiffness::Hexagonal { c11, c12, c13, c33, c44 } => {
+            Stiffness::Hexagonal {
+                c11,
+                c12,
+                c13,
+                c33,
+                c44,
+            } => {
                 set(0, 0, c11);
                 set(1, 1, c11);
                 set(2, 2, c33);
@@ -107,7 +145,14 @@ impl Stiffness {
                 set(4, 4, c44);
                 set(5, 5, 0.5 * (c11 - c12));
             }
-            Stiffness::Trigonal { c11, c12, c13, c14, c33, c44 } => {
+            Stiffness::Trigonal {
+                c11,
+                c12,
+                c13,
+                c14,
+                c33,
+                c44,
+            } => {
                 set(0, 0, c11);
                 set(1, 1, c11);
                 set(2, 2, c33);
@@ -128,7 +173,17 @@ impl Stiffness {
                     }
                 }
             }
-            Stiffness::Orthotropic { c11, c22, c33, c12, c13, c23, c44, c55, c66 } => {
+            Stiffness::Orthotropic {
+                c11,
+                c22,
+                c33,
+                c12,
+                c13,
+                c23,
+                c44,
+                c55,
+                c66,
+            } => {
                 set(0, 0, c11);
                 set(1, 1, c22);
                 set(2, 2, c33);
@@ -147,8 +202,34 @@ impl Stiffness {
     pub fn constants_mut(&mut self) -> Vec<(&'static str, &mut f64)> {
         match self {
             Stiffness::Cubic { c11, c12, c44 } => vec![("c11", c11), ("c12", c12), ("c44", c44)],
-            Stiffness::Hexagonal { c11, c12, c13, c33, c44 } => vec![("c11", c11), ("c12", c12), ("c13", c13), ("c33", c33), ("c44", c44)],
-            Stiffness::Trigonal { c11, c12, c13, c14, c33, c44 } => vec![("c11", c11), ("c12", c12), ("c13", c13), ("c14", c14), ("c33", c33), ("c44", c44)],
+            Stiffness::Hexagonal {
+                c11,
+                c12,
+                c13,
+                c33,
+                c44,
+            } => vec![
+                ("c11", c11),
+                ("c12", c12),
+                ("c13", c13),
+                ("c33", c33),
+                ("c44", c44),
+            ],
+            Stiffness::Trigonal {
+                c11,
+                c12,
+                c13,
+                c14,
+                c33,
+                c44,
+            } => vec![
+                ("c11", c11),
+                ("c12", c12),
+                ("c13", c13),
+                ("c14", c14),
+                ("c33", c33),
+                ("c44", c44),
+            ],
             Stiffness::General(m) => {
                 let mut v = Vec::new();
                 for (i, row) in m.iter_mut().enumerate() {
@@ -160,8 +241,28 @@ impl Stiffness {
                 }
                 v
             }
-            Stiffness::Orthotropic { c11, c22, c33, c12, c13, c23, c44, c55, c66 } => {
-                vec![("c11", c11), ("c22", c22), ("c33", c33), ("c12", c12), ("c13", c13), ("c23", c23), ("c44", c44), ("c55", c55), ("c66", c66)]
+            Stiffness::Orthotropic {
+                c11,
+                c22,
+                c33,
+                c12,
+                c13,
+                c23,
+                c44,
+                c55,
+                c66,
+            } => {
+                vec![
+                    ("c11", c11),
+                    ("c22", c22),
+                    ("c33", c33),
+                    ("c12", c12),
+                    ("c13", c13),
+                    ("c23", c23),
+                    ("c44", c44),
+                    ("c55", c55),
+                    ("c66", c66),
+                ]
             }
         }
     }
@@ -171,9 +272,23 @@ impl Stiffness {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Tensor {
     /// `perp` in the crystal xy plane, `par` along the crystal z axis
-    Uniaxial { perp: f64, par: f64 },
-    Diagonal { x: f64, y: f64, z: f64 },
-    Symmetric { xx: f64, yy: f64, zz: f64, xy: f64, yz: f64, xz: f64 },
+    Uniaxial {
+        perp: f64,
+        par: f64,
+    },
+    Diagonal {
+        x: f64,
+        y: f64,
+        z: f64,
+    },
+    Symmetric {
+        xx: f64,
+        yy: f64,
+        zz: f64,
+        xy: f64,
+        yz: f64,
+        xz: f64,
+    },
 }
 
 impl Tensor {
@@ -188,14 +303,35 @@ impl Tensor {
         match *self {
             Tensor::Uniaxial { perp, par } => [[perp, 0.0, 0.0], [0.0, perp, 0.0], [0.0, 0.0, par]],
             Tensor::Diagonal { x, y, z } => [[x, 0.0, 0.0], [0.0, y, 0.0], [0.0, 0.0, z]],
-            Tensor::Symmetric { xx, yy, zz, xy, yz, xz } => [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]],
+            Tensor::Symmetric {
+                xx,
+                yy,
+                zz,
+                xy,
+                yz,
+                xz,
+            } => [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]],
         }
     }
     pub fn constants_mut(&mut self) -> Vec<(&'static str, &mut f64)> {
         match self {
             Tensor::Uniaxial { perp, par } => vec![("⊥", perp), ("∥ (z)", par)],
             Tensor::Diagonal { x, y, z } => vec![("x", x), ("y", y), ("z", z)],
-            Tensor::Symmetric { xx, yy, zz, xy, yz, xz } => vec![("xx", xx), ("yy", yy), ("zz", zz), ("xy", xy), ("yz", yz), ("xz", xz)],
+            Tensor::Symmetric {
+                xx,
+                yy,
+                zz,
+                xy,
+                yz,
+                xz,
+            } => vec![
+                ("xx", xx),
+                ("yy", yy),
+                ("zz", zz),
+                ("xy", xy),
+                ("yz", yz),
+                ("xz", xz),
+            ],
         }
     }
 }
@@ -257,7 +393,10 @@ impl Anisotropy {
     /// Returns `true` when this domain has a non-zero skew-symmetric electric or magnetic gyrotropic vector.
     pub fn is_non_symmetric(&self) -> bool {
         let nz = |v: Option<[f64; 3]>| v.is_some_and(|g| g.iter().any(|&x| x != 0.0));
-        nz(self.gyrotropy) || nz(self.gyrotropy_im) || nz(self.mu_gyrotropy) || nz(self.mu_gyrotropy_im)
+        nz(self.gyrotropy)
+            || nz(self.gyrotropy_im)
+            || nz(self.mu_gyrotropy)
+            || nz(self.mu_gyrotropy_im)
     }
 
     /// Evaluates the electric gyrotropy axial vector $(\mathbf{g}_{\text{re}}, \mathbf{g}_{\text{im}})$
@@ -339,7 +478,11 @@ fn mul3(a: &M3, b: &M3) -> M3 {
 }
 
 pub fn rotate_tensor(t: &M3, r: &M3) -> M3 {
-    let rt = [[r[0][0], r[1][0], r[2][0]], [r[0][1], r[1][1], r[2][1]], [r[0][2], r[1][2], r[2][2]]];
+    let rt = [
+        [r[0][0], r[1][0], r[2][0]],
+        [r[0][1], r[1][1], r[2][1]],
+        [r[0][2], r[1][2], r[2][2]],
+    ];
     mul3(&mul3(r, t), &rt)
 }
 
@@ -416,7 +559,11 @@ pub fn rotate_m6_textbook(m: &M6, euler_deg: [f64; 3]) -> M6 {
 /// (textbook Voigt columns `xx, yy, zz, yz, xz, xy`) into the global frame in solver Voigt column order
 /// `(xx, yy, zz, xy, yz, xz)`.
 pub fn piezo_e_global(e_textbook: &[[f64; 6]; 3], euler_deg: [f64; 3]) -> [[f64; 6]; 3] {
-    let pz = Piezoelectric { source: Vec::new(), form: PiezoForm::StressCharge, matrix: *e_textbook };
+    let pz = Piezoelectric {
+        source: Vec::new(),
+        form: PiezoForm::StressCharge,
+        matrix: *e_textbook,
+    };
     let rot_textbook = pz.rotate(&rotation(euler_deg));
     let mut out = [[0.0; 6]; 3];
     for row in 0..3 {
@@ -475,16 +622,36 @@ pub fn is_positive_definite(c: &M6) -> bool {
 /// Typical room-temperature crystal data for the material library (GPa converted to Pa).
 pub fn sapphire() -> (Stiffness, Tensor, Tensor, Tensor, f64) {
     (
-        Stiffness::Trigonal { c11: 496.8e9, c12: 163.6e9, c13: 110.9e9, c14: -23.5e9, c33: 498.1e9, c44: 147.4e9 },
-        Tensor::Uniaxial { perp: 9.4, par: 11.6 },
-        Tensor::Uniaxial { perp: 23.0, par: 25.2 },
-        Tensor::Uniaxial { perp: 5.0e-6, par: 5.3e-6 },
+        Stiffness::Trigonal {
+            c11: 496.8e9,
+            c12: 163.6e9,
+            c13: 110.9e9,
+            c14: -23.5e9,
+            c33: 498.1e9,
+            c44: 147.4e9,
+        },
+        Tensor::Uniaxial {
+            perp: 9.4,
+            par: 11.6,
+        },
+        Tensor::Uniaxial {
+            perp: 23.0,
+            par: 25.2,
+        },
+        Tensor::Uniaxial {
+            perp: 5.0e-6,
+            par: 5.3e-6,
+        },
         3980.0,
     )
 }
 
 pub fn silicon() -> Stiffness {
-    Stiffness::Cubic { c11: 165.7e9, c12: 63.9e9, c44: 79.6e9 }
+    Stiffness::Cubic {
+        c11: 165.7e9,
+        c12: 63.9e9,
+        c44: 79.6e9,
+    }
 }
 
 #[cfg(test)]
@@ -496,11 +663,23 @@ mod tests {
         let (e, nu) = (200e9, 0.3);
         let lam = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
         let mu = e / (2.0 * (1.0 + nu));
-        let c = stiffness_global(&Stiffness::Cubic { c11: lam + 2.0 * mu, c12: lam, c44: mu }, [17.0, 33.0, 71.0]);
+        let c = stiffness_global(
+            &Stiffness::Cubic {
+                c11: lam + 2.0 * mu,
+                c12: lam,
+                c44: mu,
+            },
+            [17.0, 33.0, 71.0],
+        );
         let iso = isotropic_stiffness(e, nu);
         for i in 0..6 {
             for j in 0..6 {
-                assert!((c[i][j] - iso[i][j]).abs() < 1e-12 * iso[0][0], "{i}{j}: {} vs {}", c[i][j], iso[i][j]);
+                assert!(
+                    (c[i][j] - iso[i][j]).abs() < 1e-12 * iso[0][0],
+                    "{i}{j}: {} vs {}",
+                    c[i][j],
+                    iso[i][j]
+                );
             }
         }
     }
@@ -518,15 +697,25 @@ mod tests {
         }
         // but not under a 60 degree rotation
         let c = stiffness_global(&s, [60.0, 0.0, 0.0]);
-        let diff = (0..6).flat_map(|i| (0..6).map(move |j| (i, j))).map(|(i, j)| (a[i][j] - c[i][j]).abs()).fold(0.0, f64::max);
-        assert!(diff > 1e9, "a 60 degree rotation must change the trigonal stiffness, diff {diff}");
+        let diff = (0..6)
+            .flat_map(|i| (0..6).map(move |j| (i, j)))
+            .map(|(i, j)| (a[i][j] - c[i][j]).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            diff > 1e9,
+            "a 60 degree rotation must change the trigonal stiffness, diff {diff}"
+        );
         assert!(is_positive_definite(&a));
     }
 
     #[test]
     fn rotation_matrix_is_orthogonal() {
         let r = rotation([30.0, 50.0, 70.0]);
-        let rt = [[r[0][0], r[1][0], r[2][0]], [r[0][1], r[1][1], r[2][1]], [r[0][2], r[1][2], r[2][2]]];
+        let rt = [
+            [r[0][0], r[1][0], r[2][0]],
+            [r[0][1], r[1][1], r[2][1]],
+            [r[0][2], r[1][2], r[2][2]],
+        ];
         let p = mul3(&r, &rt);
         for i in 0..3 {
             for j in 0..3 {
@@ -537,8 +726,19 @@ mod tests {
 
     #[test]
     fn tensor_rotation_swaps_axes() {
-        let t = tensor_global(&Tensor::Diagonal { x: 1.0, y: 2.0, z: 3.0 }, [90.0, 0.0, 0.0]);
-        assert!((t[0][0] - 2.0).abs() < 1e-14 && (t[1][1] - 1.0).abs() < 1e-14 && (t[2][2] - 3.0).abs() < 1e-14);
+        let t = tensor_global(
+            &Tensor::Diagonal {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+            [90.0, 0.0, 0.0],
+        );
+        assert!(
+            (t[0][0] - 2.0).abs() < 1e-14
+                && (t[1][1] - 1.0).abs() < 1e-14
+                && (t[2][2] - 3.0).abs() < 1e-14
+        );
     }
 
     #[test]
@@ -559,7 +759,12 @@ mod tests {
         let e_rot = piezo_e_global(&e_tb, [37.5, 0.0, 0.0]);
         for i in 0..3 {
             for j in 0..6 {
-                assert!((e0[i][j] - e_rot[i][j]).abs() < 1e-14, "{i}{j}: {} vs {}", e0[i][j], e_rot[i][j]);
+                assert!(
+                    (e0[i][j] - e_rot[i][j]).abs() < 1e-14,
+                    "{i}{j}: {} vs {}",
+                    e0[i][j],
+                    e_rot[i][j]
+                );
             }
         }
     }
@@ -568,14 +773,30 @@ mod tests {
     fn anisotropy_electrical_conductivity_is_additive_and_backward_compatible() {
         let legacy_json = r#"{"stiffness":null,"conductivity":{"Uniaxial":{"perp":23.0,"par":25.0}},"permittivity":null,"expansion":null,"euler_deg":[0.0,0.0,0.0]}"#;
         let dec: Anisotropy = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(dec.conductivity, Some(Tensor::Uniaxial { perp: 23.0, par: 25.0 }));
+        assert_eq!(
+            dec.conductivity,
+            Some(Tensor::Uniaxial {
+                perp: 23.0,
+                par: 25.0
+            })
+        );
         assert_eq!(dec.electrical_conductivity, None);
         let re_enc = serde_json::to_string(&dec).unwrap();
-        assert!(!re_enc.contains("electrical_conductivity"), "None must be omitted: {re_enc}");
+        assert!(
+            !re_enc.contains("electrical_conductivity"),
+            "None must be omitted: {re_enc}"
+        );
 
         let both = Anisotropy {
-            conductivity: Some(Tensor::Uniaxial { perp: 23.0, par: 25.0 }),
-            electrical_conductivity: Some(Tensor::Diagonal { x: 1e-4, y: 1e-4, z: 3e-4 }),
+            conductivity: Some(Tensor::Uniaxial {
+                perp: 23.0,
+                par: 25.0,
+            }),
+            electrical_conductivity: Some(Tensor::Diagonal {
+                x: 1e-4,
+                y: 1e-4,
+                z: 3e-4,
+            }),
             ..Default::default()
         };
         let enc_both = serde_json::to_string(&both).unwrap();

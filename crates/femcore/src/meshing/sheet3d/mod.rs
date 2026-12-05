@@ -61,10 +61,15 @@ fn extrude_overlay_2d_inner(
     warnings: Vec<String>,
 ) -> Result<MeshedGeom, String> {
     if ev.list.dim != 3 || m2.dim != 2 {
-        return Err("extrude_overlay_2d requires a 3D Evaluated model and a 2D overlay mesh".into());
+        return Err(
+            "extrude_overlay_2d requires a 3D Evaluated model and a 2D overlay mesh".into(),
+        );
     }
     let cx = ev.complex();
-    let st = cx.stack.as_ref().ok_or("3D sheet mesher requires a prismatic layer stack")?;
+    let st = cx
+        .stack
+        .as_ref()
+        .ok_or("3D sheet mesher requires a prismatic layer stack")?;
     let ov = &st.overlay;
     let tol = cx.tol;
     let h_global = sz.h_global;
@@ -89,23 +94,44 @@ fn extrude_overlay_2d_inner(
     }
     let pt2 = |v: u32| -> V2 { [m2.points[2 * v as usize], m2.points[2 * v as usize + 1]] };
     let canon_sides = |a: Option<u32>, b: Option<u32>| -> (Option<u32>, Option<u32>) {
-        if a <= b { (a, b) } else { (b, a) }
+        if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        }
     };
     let mut ov_edges_by_pair: HashMap<(Option<u32>, Option<u32>), Vec<usize>> = HashMap::new();
     for (ei, ed) in ov.edges.iter().enumerate() {
-        ov_edges_by_pair.entry(canon_sides(ed.left, ed.right)).or_default().push(ei);
+        ov_edges_by_pair
+            .entry(canon_sides(ed.left, ed.right))
+            .or_default()
+            .push(ei);
     }
     let mut ov_pair_bvh: HashMap<(Option<u32>, Option<u32>), Bvh2> = HashMap::new();
     for (&pair_k, list) in &ov_edges_by_pair {
         if list.len() > 16 {
             let bvh = Bvh2::build(
-                list.iter().map(|&ei| BvhItem2 { id: ei, bbox: ov.edges[ei].bbox, min_h: 0.0 }).collect(),
+                list.iter()
+                    .map(|&ei| BvhItem2 {
+                        id: ei,
+                        bbox: ov.edges[ei].bbox,
+                        min_h: 0.0,
+                    })
+                    .collect(),
             );
             ov_pair_bvh.insert(pair_k, bvh);
         }
     }
     let all_ov_edge_bvh = Bvh2::build(
-        ov.edges.iter().enumerate().map(|(ei, ed)| BvhItem2 { id: ei, bbox: ed.bbox, min_h: 0.0 }).collect(),
+        ov.edges
+            .iter()
+            .enumerate()
+            .map(|(ei, ed)| BvhItem2 {
+                id: ei,
+                bbox: ed.bbox,
+                min_h: 0.0,
+            })
+            .collect(),
     );
 
     let mut bnd_edges2: Vec<(u32, u32, u32)> = Vec::new();
@@ -134,20 +160,28 @@ fn extrude_overlay_2d_inner(
         } else {
             None
         }
-        .or_else(|| all_ov_edge_bvh.nearest_id(mid, |ei| Some(dist2(ov.project_edge(ei as u32, mid), mid))));
+        .or_else(|| {
+            all_ov_edge_bvh.nearest_id(mid, |ei| Some(dist2(ov.project_edge(ei as u32, mid), mid)))
+        });
         if let Some((_, oe)) = best {
             bnd_edges2.push((a, b, oe));
         }
     }
 
     let scene_sheets = &ev.scene().sheets;
-    let has_thick_or_etch = scene_sheets.iter().any(|s| s.thickness > 0.0 || s.etch_depth > 0.0);
+    let has_thick_or_etch = scene_sheets
+        .iter()
+        .any(|s| s.thickness > 0.0 || s.etch_depth > 0.0);
 
     // Build graded z-slabs across every 3D layer
     let sheet_dz_at_raw = |z_query: f64, default_h: f64| -> Option<f64> {
         let mut has_sheet = false;
         let mut dz = default_h;
-        let mut sheet_cells = if infer_dz_from_m2 { vec![false; ov.regions.len()] } else { Vec::new() };
+        let mut sheet_cells = if infer_dz_from_m2 {
+            vec![false; ov.regions.len()]
+        } else {
+            Vec::new()
+        };
         for (fi, f) in cx.faces.iter().enumerate() {
             if let FaceGeom::Cap { cell, z: fz } = f.geom {
                 if (fz - z_query).abs() <= tol && f.is_sheet() {
@@ -161,7 +195,9 @@ fn extrude_overlay_2d_inner(
         }
         for (ei, e3) in cx.edges3.iter().enumerate() {
             if let EdgeGeom::Horizontal { edge, z: ez } = e3.geom {
-                if (ez - z_query).abs() <= tol && e3.faces.iter().any(|&fi| cx.faces[fi as usize].is_sheet()) {
+                if (ez - z_query).abs() <= tol
+                    && e3.faces.iter().any(|&fi| cx.faces[fi as usize].is_sheet())
+                {
                     has_sheet = true;
                     dz = dz.min(edge3_h[ei]).min(ov_edge_h[edge as usize]);
                 }
@@ -236,13 +272,25 @@ fn extrude_overlay_2d_inner(
             && (l.is_conductor_cavity.iter().any(|&b| b)
                 || scene_sheets.iter().any(|sh| {
                     (sh.thickness > 0.0 && l.z0 >= sh.z - tol && l.z1 <= sh.z + sh.thickness + tol)
-                        || (sh.etch_depth > 0.0 && l.z0 >= sh.z - sh.etch_depth - tol && l.z1 <= sh.z + tol)
+                        || (sh.etch_depth > 0.0
+                            && l.z0 >= sh.z - sh.etch_depth - tol
+                            && l.z1 <= sh.z + tol)
                 }));
         let sdz0 = sheet_dz_at(l.z0, h_layer);
         let sdz1 = sheet_dz_at(l.z1, h_layer);
         let dz0 = sdz0.unwrap_or(h_layer);
         let dz1 = sdz1.unwrap_or(h_layer);
-        active_layers.push((k, l.z0, l.z1, dz0, dz1, sdz0.is_some(), sdz1.is_some(), h_layer, is_thin_sheet_slab));
+        active_layers.push((
+            k,
+            l.z0,
+            l.z1,
+            dz0,
+            dz1,
+            sdz0.is_some(),
+            sdz1.is_some(),
+            h_layer,
+            is_thin_sheet_slab,
+        ));
     }
     if active_layers.is_empty() {
         return Err("the 3D model has no active layers to mesh".into());
@@ -261,41 +309,57 @@ fn extrude_overlay_2d_inner(
     let build_layer_zs = |alpha: f64, preserve_sheet_dz: bool| -> Vec<(usize, Vec<f64>)> {
         active_layers
             .iter()
-            .map(|&(k, z0, z1, dz0, dz1, has_s0, has_s1, h_layer, is_thin_sheet_slab)| {
-                if is_thin_sheet_slab {
-                    return (k, vec![z0, z1]);
-                }
-                let (d0, d1, hl, rt) = if alpha <= 1.0 {
-                    (dz0, dz1, h_layer, z_ratio)
-                } else if preserve_sheet_dz {
-                    let span = (z1 - z0).max(0.0);
-                    let bulk_alpha = if !has_s0 && !has_s1 { alpha * alpha } else { alpha };
-                    let d0_eff = if has_s0 { dz0.min(span) } else { (dz0 * bulk_alpha).min(span) };
-                    let d1_eff = if has_s1 { dz1.min(span) } else { (dz1 * bulk_alpha).min(span) };
-                    let hl_eff = (h_layer * bulk_alpha).min(span);
-                    let rt_eff = (z_ratio * alpha.powf(0.45)).min(8.0);
-                    (d0_eff, d1_eff, hl_eff, rt_eff)
-                } else {
-                    let span = (z1 - z0).max(0.0);
-                    (
-                        (dz0 * alpha).min(span),
-                        (dz1 * alpha).min(span),
-                        (h_layer * alpha).min(span),
-                        (z_ratio + 0.15 * (alpha - 1.0)).min(8.0),
-                    )
-                };
-                let zs = if plan.opts.z_coarsen {
-                    subdivide_z_interval_far(z0, z1, d0, d1, hl, rt)
-                } else {
-                    subdivide_z_interval(z0, z1, d0, d1, hl, rt)
-                };
-                (k, zs)
-            })
+            .map(
+                |&(k, z0, z1, dz0, dz1, has_s0, has_s1, h_layer, is_thin_sheet_slab)| {
+                    if is_thin_sheet_slab {
+                        return (k, vec![z0, z1]);
+                    }
+                    let (d0, d1, hl, rt) = if alpha <= 1.0 {
+                        (dz0, dz1, h_layer, z_ratio)
+                    } else if preserve_sheet_dz {
+                        let span = (z1 - z0).max(0.0);
+                        let bulk_alpha = if !has_s0 && !has_s1 {
+                            alpha * alpha
+                        } else {
+                            alpha
+                        };
+                        let d0_eff = if has_s0 {
+                            dz0.min(span)
+                        } else {
+                            (dz0 * bulk_alpha).min(span)
+                        };
+                        let d1_eff = if has_s1 {
+                            dz1.min(span)
+                        } else {
+                            (dz1 * bulk_alpha).min(span)
+                        };
+                        let hl_eff = (h_layer * bulk_alpha).min(span);
+                        let rt_eff = (z_ratio * alpha.powf(0.45)).min(8.0);
+                        (d0_eff, d1_eff, hl_eff, rt_eff)
+                    } else {
+                        let span = (z1 - z0).max(0.0);
+                        (
+                            (dz0 * alpha).min(span),
+                            (dz1 * alpha).min(span),
+                            (h_layer * alpha).min(span),
+                            (z_ratio + 0.15 * (alpha - 1.0)).min(8.0),
+                        )
+                    };
+                    let zs = if plan.opts.z_coarsen {
+                        subdivide_z_interval_far(z0, z1, d0, d1, hl, rt)
+                    } else {
+                        subdivide_z_interval(z0, z1, d0, d1, hl, rt)
+                    };
+                    (k, zs)
+                },
+            )
             .collect()
     };
     let mut per_layer_zs = build_layer_zs(1.0, true);
     if let Some(max_slabs) = plan.opts.max_z_slabs {
-        let count_slabs = |v: &[(usize, Vec<f64>)]| -> usize { v.iter().map(|(_, zs)| zs.len().saturating_sub(1)).sum() };
+        let count_slabs = |v: &[(usize, Vec<f64>)]| -> usize {
+            v.iter().map(|(_, zs)| zs.len().saturating_sub(1)).sum()
+        };
         if count_slabs(&per_layer_zs) > max_slabs {
             // Try preserving exact near-sheet `dz` first by increasing far-field `h_layer` & geometric growth `z_ratio`
             let mut preserve_ok = false;
@@ -352,7 +416,8 @@ fn extrude_overlay_2d_inner(
                     for zi in 1..(zs.len() - 1) {
                         // Prefer dropping bulk planes over the first near-sheet plane
                         let near_sheet = (has_s0 && zi == 1) || (has_s1 && zi + 2 == zs.len());
-                        let merged_step = (zs[zi + 1] - zs[zi - 1]) * if near_sheet { 1e6 } else { 1.0 };
+                        let merged_step =
+                            (zs[zi + 1] - zs[zi - 1]) * if near_sheet { 1e6 } else { 1.0 };
                         if best_drop.is_none_or(|b| merged_step < b.0) {
                             best_drop = Some((merged_step, li, zi));
                         }
@@ -392,10 +457,19 @@ fn extrude_overlay_2d_inner(
 
     // Build lookup tables for horizontal cap faces (including 2D sheets) and vertical lateral faces
     let mut face_label: Vec<i32> = (0..nf as u32)
-        .map(|fi| labels.label_of_edge(fi).ok_or_else(|| format!("face '{}' has no boundary label", cx.facet_name(fi))))
+        .map(|fi| {
+            labels
+                .label_of_edge(fi)
+                .ok_or_else(|| format!("face '{}' has no boundary label", cx.facet_name(fi)))
+        })
         .collect::<Result<Vec<i32>, String>>()?;
     let face_normal: Vec<V3> = (0..nf as u32)
-        .map(|fi| cx.facet_normals(fi).into_iter().next().unwrap_or([0.0, 0.0, 1.0]))
+        .map(|fi| {
+            cx.facet_normals(fi)
+                .into_iter()
+                .next()
+                .unwrap_or([0.0, 0.0, 1.0])
+        })
         .collect();
 
     let mut cap_at: HashMap<(u32, usize), usize> = HashMap::new();
@@ -458,7 +532,11 @@ fn extrude_overlay_2d_inner(
             let cell2 = (4.0 * tol2).max(1e-12);
             let clamp_coord = |v: f64| -> i64 {
                 let q = (v / cell2).floor();
-                if q.is_finite() { q.clamp(-1e12, 1e12) as i64 } else { 0 }
+                if q.is_finite() {
+                    q.clamp(-1e12, 1e12) as i64
+                } else {
+                    0
+                }
             };
             let gkey = |p: V2| -> (i64, i64) { (clamp_coord(p[0]), clamp_coord(p[1])) };
             let mut direct_parent: Vec<Option<u32>> = vec![None; n2];
@@ -507,7 +585,9 @@ fn extrude_overlay_2d_inner(
                             if let Some(bucket) = grid.get(&(kt.0 + dx, kt.1 + dy)) {
                                 for &sv in bucket {
                                     let ps = pt2(sv);
-                                    if (ps[0] - target[0]).abs() <= tol2 && (ps[1] - target[1]).abs() <= tol2 {
+                                    if (ps[0] - target[0]).abs() <= tol2
+                                        && (ps[1] - target[1]).abs() <= tol2
+                                    {
                                         let d = dist2(ps, target);
                                         if best.is_none_or(|(bd, _)| d < bd) {
                                             best = Some((d, sv));
@@ -548,11 +628,13 @@ fn extrude_overlay_2d_inner(
     };
 
     if !plan.opts.z_coarsen {
-        let max_cells = eff_max_cells.unwrap_or_else(crate::meshing::mesher::effective_max_extrusion_tets);
+        let max_cells =
+            eff_max_cells.unwrap_or_else(crate::meshing::mesher::effective_max_extrusion_tets);
         let mut projected_tets: u128 = 0;
         for &layer_opt in &slab_layer {
             if let Some(k) = layer_opt {
-                projected_tets = projected_tets.saturating_add(3u128.saturating_mul(active_tris_per_layer[k] as u128));
+                projected_tets = projected_tets
+                    .saturating_add(3u128.saturating_mul(active_tris_per_layer[k] as u128));
             }
         }
         if projected_tets > max_cells as u128 {
@@ -649,7 +731,11 @@ fn extrude_overlay_2d_inner(
         }
 
         for &(a, b, oe) in &bnd_edges2 {
-            let (a, b) = if dompierre_rank[a as usize] <= dompierre_rank[b as usize] { (a, b) } else { (b, a) };
+            let (a, b) = if dompierre_rank[a as usize] <= dompierre_rank[b as usize] {
+                (a, b)
+            } else {
+                (b, a)
+            };
             for (s, &layer_opt) in slab_layer.iter().enumerate().take(nslab) {
                 let Some(k) = layer_opt else { continue };
                 if let Some(&fi) = lat_at.get(&(oe, k)) {
@@ -677,8 +763,11 @@ fn extrude_overlay_2d_inner(
                 "sheet3d facet-label bijection failed (z_coarsen=false): active boundary label(s) {missing_active:?} have 0 emitted facets"
             ));
         }
-        let mut orphan_emitted: Vec<i32> =
-            emitted_labels.iter().copied().filter(|l| !registered_labels.contains(l)).collect();
+        let mut orphan_emitted: Vec<i32> = emitted_labels
+            .iter()
+            .copied()
+            .filter(|l| !registered_labels.contains(l))
+            .collect();
         orphan_emitted.sort_unstable();
         if !orphan_emitted.is_empty() {
             return Err(format!(
@@ -698,7 +787,8 @@ fn extrude_overlay_2d_inner(
         // then extrude structured PML layers in lockstep so PML `edge_nodes` are never overwritten!
         if plan.opts.curved {
             let level_zero = vec![0usize; nz];
-            let periodic_twins = crate::meshing::curve3::periodic_pairs_from_eval(&g.eval, &g.labels);
+            let periodic_twins =
+                crate::meshing::curve3::periodic_pairs_from_eval(&g.eval, &g.labels);
             crate::meshing::sheet3d_curve::project_sheet3d_curved_edges_periodic(
                 g.eval.complex(),
                 m2,
@@ -733,7 +823,8 @@ fn extrude_overlay_2d_inner(
 
     // Build canonical cap equivalence signature per face:
     // (face name, region pair, pinned boundary id if pinned, sorted group indices)
-    let pinned_by_id: HashMap<i32, bool> = labels.boundaries.iter().map(|b| (b.id, b.pinned)).collect();
+    let pinned_by_id: HashMap<i32, bool> =
+        labels.boundaries.iter().map(|b| (b.id, b.pinned)).collect();
     let mut groups_by_id: HashMap<i32, Vec<usize>> = HashMap::new();
     for (gi, g) in labels.groups.iter().enumerate() {
         for &lab in &g.labels {
@@ -746,10 +837,18 @@ fn extrude_overlay_2d_inner(
     }
     let face_pinned: Vec<Option<i32>> = face_label
         .iter()
-        .map(|&lab| if pinned_by_id.get(&lab).copied().unwrap_or(false) { Some(lab) } else { None })
+        .map(|&lab| {
+            if pinned_by_id.get(&lab).copied().unwrap_or(false) {
+                Some(lab)
+            } else {
+                None
+            }
+        })
         .collect();
-    let face_groups: Vec<Vec<usize>> =
-        face_label.iter().map(|lab| groups_by_id.get(lab).cloned().unwrap_or_default()).collect();
+    let face_groups: Vec<Vec<usize>> = face_label
+        .iter()
+        .map(|lab| groups_by_id.get(lab).cloned().unwrap_or_default())
+        .collect();
     let cap_sig_eq = |i0: usize, i1: usize| -> bool {
         cx.faces[i0].name == cx.faces[i1].name
             && cx.faces[i0].first == cx.faces[i1].first
@@ -783,8 +882,12 @@ fn extrude_overlay_2d_inner(
                 if sheet_plane_info.iter().any(|x| x.0 == zp) {
                     return false;
                 }
-                let f0 = cap_at.get(&(c0 as u32, zp)).filter(|&&fi| !cx.faces[fi].is_sheet());
-                let f1 = cap_at.get(&(c1 as u32, zp)).filter(|&&fi| !cx.faces[fi].is_sheet());
+                let f0 = cap_at
+                    .get(&(c0 as u32, zp))
+                    .filter(|&&fi| !cx.faces[fi].is_sheet());
+                let f1 = cap_at
+                    .get(&(c1 as u32, zp))
+                    .filter(|&&fi| !cx.faces[fi].is_sheet());
                 match (f0, f1) {
                     (None, None) => false,
                     (Some(&i0), Some(&i1)) => !cap_sig_eq(i0, i1),
@@ -854,12 +957,14 @@ fn extrude_overlay_2d_inner(
     };
 
     {
-        let max_cells = eff_max_cells.unwrap_or_else(crate::meshing::mesher::effective_max_extrusion_tets);
+        let max_cells =
+            eff_max_cells.unwrap_or_else(crate::meshing::mesher::effective_max_extrusion_tets);
         let mut min_uncoarsened_tets: u128 = 0;
         for (s, &layer_opt) in slab_layer.iter().enumerate() {
             if let Some(k) = layer_opt {
                 if level_of_zp[s] == 0 && level_of_zp[s + 1] == 0 {
-                    min_uncoarsened_tets = min_uncoarsened_tets.saturating_add(3u128.saturating_mul(active_tris_per_layer[k] as u128));
+                    min_uncoarsened_tets = min_uncoarsened_tets
+                        .saturating_add(3u128.saturating_mul(active_tris_per_layer[k] as u128));
                 }
             }
         }
@@ -876,7 +981,12 @@ fn extrude_overlay_2d_inner(
     let mut tris0 = Vec::with_capacity(ntri2);
     for (ti, &ov_c) in tri_ov_cell.iter().enumerate().take(ntri2) {
         let mut v = [m2.cell(ti)[0], m2.cell(ti)[1], m2.cell(ti)[2]];
-        if cross2_pts(pts2[v[0] as usize], pts2[v[1] as usize], pts2[v[2] as usize]) < 0.0 {
+        if cross2_pts(
+            pts2[v[0] as usize],
+            pts2[v[1] as usize],
+            pts2[v[2] as usize],
+        ) < 0.0
+        {
             v.swap(1, 2);
         }
         tris0.push((v, ov_c));
@@ -924,7 +1034,11 @@ fn extrude_overlay_2d_inner(
                 dz_slab_min = dz_slab_min.min((z_planes[s + 1] - z_planes[s]).abs());
             }
         }
-        let dz_slab = if dz_slab_min.is_finite() && dz_slab_min > 0.0 { dz_slab_min } else { h_target };
+        let dz_slab = if dz_slab_min.is_finite() && dz_slab_min > 0.0 {
+            dz_slab_min
+        } else {
+            h_target
+        };
         let (next_lvl, tr) = coarsen_2d_once(
             &levels_2d[m],
             &pts2,
@@ -942,7 +1056,9 @@ fn extrude_overlay_2d_inner(
 
     // Clamp `level_of_zp` if coarsening plateaued early (identical triangle count)
     let mut effective_max = max_lvl;
-    while effective_max > 0 && levels_2d[effective_max].tris.len() == levels_2d[effective_max - 1].tris.len() {
+    while effective_max > 0
+        && levels_2d[effective_max].tris.len() == levels_2d[effective_max - 1].tris.len()
+    {
         effective_max -= 1;
     }
     for v in &mut level_of_zp {
@@ -971,14 +1087,24 @@ fn extrude_overlay_2d_inner(
                 cell_has_tri[ov_c] = true;
             }
         }
-        type CapSigKey = (usize, String, Option<u32>, Option<u32>, Option<i32>, Vec<usize>);
+        type CapSigKey = (
+            usize,
+            String,
+            Option<u32>,
+            Option<u32>,
+            Option<i32>,
+            Vec<usize>,
+        );
         let mut by_comp_sig: std::collections::BTreeMap<CapSigKey, Vec<(u32, usize)>> =
             std::collections::BTreeMap::new();
         for (&(cell, czp), &fi) in &cap_at {
             if czp != zp || cx.faces[fi].is_sheet() {
                 continue;
             }
-            let comp = comp_of_cell.get(cell as usize).copied().unwrap_or(cell as usize);
+            let comp = comp_of_cell
+                .get(cell as usize)
+                .copied()
+                .unwrap_or(cell as usize);
             let key = (
                 comp,
                 cx.faces[fi].name.clone(),
@@ -1010,13 +1136,17 @@ fn extrude_overlay_2d_inner(
         }
     }
     if !label_remap.is_empty() {
-        let mut absorbed_entities: std::collections::BTreeMap<i32, Vec<u32>> = std::collections::BTreeMap::new();
+        let mut absorbed_entities: std::collections::BTreeMap<i32, Vec<u32>> =
+            std::collections::BTreeMap::new();
         labels.boundaries.retain(|b| {
             if level0_ids.contains(&b.id) {
                 return true;
             }
             if let Some(&target) = label_remap.get(&b.id) {
-                absorbed_entities.entry(target).or_default().extend(b.entities.iter().copied());
+                absorbed_entities
+                    .entry(target)
+                    .or_default()
+                    .extend(b.entities.iter().copied());
                 false
             } else {
                 true
@@ -1049,7 +1179,8 @@ fn extrude_overlay_2d_inner(
     }
 
     {
-        let max_cells = eff_max_cells.unwrap_or_else(crate::meshing::mesher::effective_max_extrusion_tets);
+        let max_cells =
+            eff_max_cells.unwrap_or_else(crate::meshing::mesher::effective_max_extrusion_tets);
         let mut projected_tets: u128 = 0;
         for (s, &layer_opt) in slab_layer.iter().enumerate() {
             let Some(k) = layer_opt else { continue };
@@ -1066,7 +1197,8 @@ fn extrude_overlay_2d_inner(
                 let tr = &transitions[m];
                 for (ti, &(_, ov_c)) in levels_2d[m].tris.iter().enumerate() {
                     if l.region_of[ov_c].is_some_and(|r| meshable[r as usize]) {
-                        projected_tets = projected_tets.saturating_add(if tr.tri_collapse[ti].is_some() { 2 } else { 3 });
+                        projected_tets = projected_tets
+                            .saturating_add(if tr.tri_collapse[ti].is_some() { 2 } else { 3 });
                     }
                 }
             }
@@ -1096,7 +1228,11 @@ fn extrude_overlay_2d_inner(
                 }
             }
         } else {
-            let (m, f_plane, c_plane) = if ls < lt { (ls, s, s + 1) } else { (lt, s + 1, s) };
+            let (m, f_plane, c_plane) = if ls < lt {
+                (ls, s, s + 1)
+            } else {
+                (lt, s + 1, s)
+            };
             let tr = &transitions[m];
             for &(v, ov_c) in &levels_2d[m].tris {
                 let Some(r) = l.region_of[ov_c] else { continue };
@@ -1162,7 +1298,11 @@ fn extrude_overlay_2d_inner(
                 }
             }
         } else {
-            let (m, f_plane, c_plane) = if ls < lt { (ls, s, s + 1) } else { (lt, s + 1, s) };
+            let (m, f_plane, c_plane) = if ls < lt {
+                (ls, s, s + 1)
+            } else {
+                (lt, s + 1, s)
+            };
             let tr = &transitions[m];
             for (ti, &(v, ov_c)) in levels_2d[m].tris.iter().enumerate() {
                 let Some(r) = l.region_of[ov_c] else { continue };
@@ -1225,16 +1365,32 @@ fn extrude_overlay_2d_inner(
             if let Some(&fi) = lat_at.get(&(oe, k)) {
                 let (ls, lt) = (level_of_zp[s], level_of_zp[s + 1]);
                 let (p, q, f_plane, c_plane) = if ls == lt {
-                    let (p0, p1) =
-                        if dompierre_rank[a as usize] <= dompierre_rank[b as usize] { (a, b) } else { (b, a) };
+                    let (p0, p1) = if dompierre_rank[a as usize] <= dompierre_rank[b as usize] {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
                     (p0, p1, s, s + 1)
                 } else {
-                    let (m, fp, cp) = if ls < lt { (ls, s, s + 1) } else { (lt, s + 1, s) };
+                    let (m, fp, cp) = if ls < lt {
+                        (ls, s, s + 1)
+                    } else {
+                        (lt, s + 1, s)
+                    };
                     let tr = &transitions[m];
-                    let (p, q) = if tr.rank[a as usize] <= tr.rank[b as usize] { (a, b) } else { (b, a) };
+                    let (p, q) = if tr.rank[a as usize] <= tr.rank[b as usize] {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
                     (p, q, fp, cp)
                 };
-                let (bp, bq, tp, tq) = (vid(p, f_plane), vid(q, f_plane), vid(p, c_plane), vid(q, c_plane));
+                let (bp, bq, tp, tq) = (
+                    vid(p, f_plane),
+                    vid(q, f_plane),
+                    vid(p, c_plane),
+                    vid(q, c_plane),
+                );
                 if [bp, bq, tp, tq].iter().all(|&w| w != u32::MAX) {
                     push_oriented_tri([bp, bq, tq], fi);
                     push_oriented_tri([bp, tq, tp], fi);
@@ -1258,7 +1414,11 @@ fn extrude_overlay_2d_inner(
             "sheet3d facet-label bijection failed (z_coarsen=true): active boundary label(s) {missing_active:?} have 0 emitted facets"
         ));
     }
-    let mut orphan_emitted: Vec<i32> = emitted_labels.iter().copied().filter(|l| !registered_labels.contains(l)).collect();
+    let mut orphan_emitted: Vec<i32> = emitted_labels
+        .iter()
+        .copied()
+        .filter(|l| !registered_labels.contains(l))
+        .collect();
     orphan_emitted.sort_unstable();
     if !orphan_emitted.is_empty() {
         return Err(format!(
@@ -1277,13 +1437,14 @@ fn extrude_overlay_2d_inner(
     // Cross-Feature Compatibility Rule 4: curve & quarter-point enrich the physical interior FIRST,
     // then extrude structured PML layers in lockstep so PML `edge_nodes` are never overwritten!
     if plan.opts.curved {
-        let transition_refs: Vec<crate::meshing::sheet3d_curve::Sheet3dTransitionRef<'_>> = transitions
-            .iter()
-            .map(|tr| crate::meshing::sheet3d_curve::Sheet3dTransitionRef {
-                map_v: &tr.map_v,
-                rank: &tr.rank,
-            })
-            .collect();
+        let transition_refs: Vec<crate::meshing::sheet3d_curve::Sheet3dTransitionRef<'_>> =
+            transitions
+                .iter()
+                .map(|tr| crate::meshing::sheet3d_curve::Sheet3dTransitionRef {
+                    map_v: &tr.map_v,
+                    rank: &tr.rank,
+                })
+                .collect();
         let periodic_twins = crate::meshing::curve3::periodic_pairs_from_eval(&g.eval, &g.labels);
         crate::meshing::sheet3d_curve::project_sheet3d_curved_edges_periodic(
             g.eval.complex(),
@@ -1316,7 +1477,17 @@ pub fn extrude_overlay_2d_with_plan(
 ) -> Result<MeshedGeom, String> {
     let labels = ev.label_map().map_err(|e| e.to_string())?;
     let sz = compute_sheet3d_sizing(&ev, &labels, plan, waves)?;
-    let mut g = extrude_overlay_2d_inner(ev, labels, m2, plan, &sz, waves, sheet_dz_override, true, Vec::new())?;
+    let mut g = extrude_overlay_2d_inner(
+        ev,
+        labels,
+        m2,
+        plan,
+        &sz,
+        waves,
+        sheet_dz_override,
+        true,
+        Vec::new(),
+    )?;
     if plan.pml.is_structured(!g.eval.pml_regions().is_empty()) {
         g = crate::meshing::pml_geom3::structured_pml_3d_with_curved(g, plan.opts.curved)?.0;
     }
@@ -1340,13 +1511,21 @@ pub fn mesh_sheet_stack_3d_with_pml(
     ev: Evaluated,
     plan: &MeshPlan,
     waves: Option<(&Sizing, &PhysicsSizing)>,
-) -> Result<(MeshedGeom, Option<AdaptReport>, Option<crate::meshing::PmlReport>), String> {
+) -> Result<
+    (
+        MeshedGeom,
+        Option<AdaptReport>,
+        Option<crate::meshing::PmlReport>,
+    ),
+    String,
+> {
     let labels = ev.label_map().map_err(|e| e.to_string())?;
     let sz = compute_sheet3d_sizing(&ev, &labels, plan, waves)?;
     let (m2, warnings) = build_overlay_mesh_2d_with_sizing(&ev, plan, &sz)?;
     let mut g = extrude_overlay_2d_inner(ev, labels, &m2, plan, &sz, waves, None, false, warnings)?;
     let pml_rep = if plan.pml.is_structured(!g.eval.pml_regions().is_empty()) {
-        let (g2, rep) = crate::meshing::pml_geom3::structured_pml_3d_with_curved(g, plan.opts.curved)?;
+        let (g2, rep) =
+            crate::meshing::pml_geom3::structured_pml_3d_with_curved(g, plan.opts.curved)?;
         g = g2;
         Some(rep)
     } else {
@@ -1367,15 +1546,29 @@ pub fn mesh_sheet_stack_3d_native(
     let (m2, warnings) = build_overlay_mesh_2d_with_sizing(&ev, plan, &sz)?;
     let g = extrude_overlay_2d_inner(ev, labels, &m2, plan, &sz, waves, None, false, warnings)?;
     if plan.pml.is_structured(!g.eval.pml_regions().is_empty()) {
-        let (labels_out, eval_out, warnings_out) = (g.labels.clone(), g.eval.clone(), g.warnings.clone());
-        match crate::meshing::pml_geom3::structured_pml_3d_native_with_curved(g, plan.opts.curved)? {
+        let (labels_out, eval_out, warnings_out) =
+            (g.labels.clone(), g.eval.clone(), g.warnings.clone());
+        match crate::meshing::pml_geom3::structured_pml_3d_native_with_curved(g, plan.opts.curved)?
+        {
             crate::meshing::pml_geom3::Native3::Unchanged(g_unch, rep) => {
                 let m = g_unch.into_exchange_mesh()?;
-                Ok((m, g_unch.labels, g_unch.eval, None, Some(rep), g_unch.warnings))
+                Ok((
+                    m,
+                    g_unch.labels,
+                    g_unch.eval,
+                    None,
+                    Some(rep),
+                    g_unch.warnings,
+                ))
             }
-            crate::meshing::pml_geom3::Native3::Cells(cells, rep) => {
-                Ok((crate::mesh::Mesh::D3(cells), labels_out, eval_out, None, Some(rep), warnings_out))
-            }
+            crate::meshing::pml_geom3::Native3::Cells(cells, rep) => Ok((
+                crate::mesh::Mesh::D3(cells),
+                labels_out,
+                eval_out,
+                None,
+                Some(rep),
+                warnings_out,
+            )),
         }
     } else {
         let m = g.into_exchange_mesh()?;
@@ -1450,15 +1643,37 @@ mod tests {
             );
             let gnd = m.polygons(
                 "gnd_poly",
-                vec![vec![pt2(-half, -half), pt2(half, -half), pt2(half, half), pt2(-half, half)]],
-                vec![vec![pt2(-140e-6, -140e-6), pt2(140e-6, -140e-6), pt2(140e-6, 210e-6), pt2(-140e-6, 210e-6)]],
+                vec![vec![
+                    pt2(-half, -half),
+                    pt2(half, -half),
+                    pt2(half, half),
+                    pt2(-half, half),
+                ]],
+                vec![vec![
+                    pt2(-140e-6, -140e-6),
+                    pt2(140e-6, -140e-6),
+                    pt2(140e-6, 210e-6),
+                    pt2(-140e-6, 210e-6),
+                ]],
             );
             m.sheet("cross", cross, 0.0);
             m.sheet("claw", claw, 0.0);
             m.sheet("ground_plane", gnd, 0.0);
             m.overlay(&[("vacuum", vac), ("substrate", sub)]);
-            m.size("sz_cross", Selector::parse("cross:edge").unwrap(), Some(Expr::Num(10e-6)), None, None);
-            m.size("sz_claw", Selector::parse("claw:edge").unwrap(), Some(Expr::Num(8e-6)), None, None);
+            m.size(
+                "sz_cross",
+                Selector::parse("cross:edge").unwrap(),
+                Some(Expr::Num(10e-6)),
+                None,
+                None,
+            );
+            m.size(
+                "sz_claw",
+                Selector::parse("claw:edge").unwrap(),
+                Some(Expr::Num(8e-6)),
+                None,
+                None,
+            );
             evaluate(&m.list).unwrap()
         };
 
@@ -1479,7 +1694,10 @@ mod tests {
             let labs = g_on.select(sel).unwrap();
             assert!(!labs.is_empty(), "selector '{sel}' resolved empty");
             for lab in labs {
-                assert!(emitted.contains(&lab), "selector '{sel}' label {lab} missing from facet_labels");
+                assert!(
+                    emitted.contains(&lab),
+                    "selector '{sel}' label {lab} missing from facet_labels"
+                );
             }
         }
         // Strictly positive tet volumes across 100% of cells
@@ -1489,8 +1707,15 @@ mod tests {
                 let s = g_on.mesh.point(id as usize);
                 [s[0], s[1], s[2]]
             };
-            let d = det3(sub3(p(v[1]), p(v[0])), sub3(p(v[2]), p(v[0])), sub3(p(v[3]), p(v[0])));
-            assert!(d > 0.0 && d.is_finite(), "non-positive tet volume at cell {c}: {d:e}");
+            let d = det3(
+                sub3(p(v[1]), p(v[0])),
+                sub3(p(v[2]), p(v[0])),
+                sub3(p(v[3]), p(v[0])),
+            );
+            assert!(
+                d > 0.0 && d.is_finite(),
+                "non-positive tet volume at cell {c}: {d:e}"
+            );
         }
         // Deep-stack 3D tet reduction
         assert!(
@@ -1513,16 +1738,22 @@ mod tests {
         let n_arc = 16usize;
         let mut pa = vec![pt2(-50e-6, -6e-6), pt2(-40e-6, -6e-6), pt2(-40e-6, -3e-6)];
         for i in 0..=n_arc {
-            let th = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (i as f64) / (n_arc as f64);
+            let th =
+                -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (i as f64) / (n_arc as f64);
             pa.push(pt2(36e-6 + r * th.cos(), -1e-6 + r * th.sin()));
         }
         pa.push(pt2(-40e-6, 1e-6));
         pa.push(pt2(-40e-6, 6e-6));
         pa.push(pt2(-50e-6, 6e-6));
 
-        let mut pb = vec![pt2(50e-6, 10e-6), pt2(40e-6, 10e-6), pt2(40e-6, 1e-6 + g + w)];
+        let mut pb = vec![
+            pt2(50e-6, 10e-6),
+            pt2(40e-6, 10e-6),
+            pt2(40e-6, 1e-6 + g + w),
+        ];
         for i in 0..=n_arc {
-            let th = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (i as f64) / (n_arc as f64);
+            let th =
+                std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (i as f64) / (n_arc as f64);
             pb.push(pt2(-36e-6 + r * th.cos(), 1e-6 + g + r + r * th.sin()));
         }
         pb.push(pt2(40e-6, 1e-6 + g));
@@ -1543,7 +1774,10 @@ mod tests {
         plan.opts.singular_edges = Some("quarter_point".into());
         let labels = ev.label_map().unwrap();
         let sz = compute_sheet3d_sizing(&ev, &labels, &plan, None).unwrap();
-        assert!(!sz.gap_seeds.is_empty(), "expected deterministic centerline gap seeds for 2 um gap");
+        assert!(
+            !sz.gap_seeds.is_empty(),
+            "expected deterministic centerline gap seeds for 2 um gap"
+        );
         let (m2, _) = build_overlay_mesh_2d_with_sizing(&ev, &plan, &sz).unwrap();
 
         // Audit m2 directly: zero dielectric triangles may have vertices touching both cap_a and cap_b rims with 0 interior vertices
@@ -1581,7 +1815,10 @@ mod tests {
                 n_bridging += 1;
             }
         }
-        assert_eq!(n_bridging, 0, "found {n_bridging} cross-terminal bridging triangles across 2 um gap");
+        assert_eq!(
+            n_bridging, 0,
+            "found {n_bridging} cross-terminal bridging triangles across 2 um gap"
+        );
 
         // Also verify the exact 6-finger filleted IDC geometry from bug4_sheet3d_narrow_gap_steiner_locking
         let mut m6 = Model::new_3d();
@@ -1597,7 +1834,8 @@ mod tests {
             let yc = -15e-6 + (k as f64) * pitch;
             bus_a.push(pt2(-60e-6, yc - r));
             for i in 0..=n_arc6 {
-                let th = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (i as f64) / (n_arc6 as f64);
+                let th = -std::f64::consts::FRAC_PI_2
+                    + std::f64::consts::PI * (i as f64) / (n_arc6 as f64);
                 bus_a.push(pt2(48e-6 + r * th.cos(), yc + r * th.sin()));
             }
             bus_a.push(pt2(-60e-6, yc + r));
@@ -1608,7 +1846,8 @@ mod tests {
             let yc = -15e-6 + (w + g) + (k as f64) * pitch;
             bus_b.push(pt2(60e-6, yc + r));
             for i in 0..=n_arc6 {
-                let th = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (i as f64) / (n_arc6 as f64);
+                let th = std::f64::consts::FRAC_PI_2
+                    + std::f64::consts::PI * (i as f64) / (n_arc6 as f64);
                 bus_b.push(pt2(-48e-6 + r * th.cos(), yc + r * th.sin()));
             }
             bus_b.push(pt2(60e-6, yc - r));
@@ -1655,7 +1894,9 @@ mod tests {
         let (m2_6, warns6) = build_overlay_mesh_2d_with_sizing(&ev6, &plan6, &sz6).unwrap();
         let (g6, _) = mesh_sheet_stack_3d(ev6, &plan6, None).unwrap();
         // Inspect z planes and bridging on bug4 geometry
-        let mut zs: Vec<i64> = (0..g6.mesh.n_points()).map(|i| (g6.mesh.point(i)[2] * 1e9).round() as i64).collect();
+        let mut zs: Vec<i64> = (0..g6.mesh.n_points())
+            .map(|i| (g6.mesh.point(i)[2] * 1e9).round() as i64)
+            .collect();
         zs.sort_unstable();
         zs.dedup();
         let st6 = g6.eval.complex().stack.as_ref().unwrap();
@@ -1702,9 +1943,18 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n_bridge6, 0, "6-finger filleted IDC had {n_bridge6} cross-terminal bridging triangles");
-        assert_eq!(n_ab_edges6, 0, "6-finger filleted IDC had {n_ab_edges6} direct cross-terminal edges");
-        assert!(warns6.is_empty(), "unexpected 2D refinement warnings on 6-finger IDC: {warns6:?}");
+        assert_eq!(
+            n_bridge6, 0,
+            "6-finger filleted IDC had {n_bridge6} cross-terminal bridging triangles"
+        );
+        assert_eq!(
+            n_ab_edges6, 0,
+            "6-finger filleted IDC had {n_ab_edges6} direct cross-terminal edges"
+        );
+        assert!(
+            warns6.is_empty(),
+            "unexpected 2D refinement warnings on 6-finger IDC: {warns6:?}"
+        );
         // Verify near-sheet dz = 2 um is preserved under max_z_slabs = 12 (no vertical stretching to 50 um)
         assert!(
             zs.contains(&2000) && zs.contains(&-2000),
@@ -1717,8 +1967,15 @@ mod tests {
                 let s = g6.mesh.point(id as usize);
                 [s[0], s[1], s[2]]
             };
-            let d = det3(sub3(p(v[1]), p(v[0])), sub3(p(v[2]), p(v[0])), sub3(p(v[3]), p(v[0])));
-            assert!(d > 0.0 && d.is_finite(), "non-positive tet volume at cell {c}: {d:e}");
+            let d = det3(
+                sub3(p(v[1]), p(v[0])),
+                sub3(p(v[2]), p(v[0])),
+                sub3(p(v[3]), p(v[0])),
+            );
+            assert!(
+                d > 0.0 && d.is_finite(),
+                "non-positive tet volume at cell {c}: {d:e}"
+            );
         }
     }
 
@@ -1726,25 +1983,69 @@ mod tests {
     fn fr31_interior_mesh_inside_inner_vac_box_is_invariant_to_outer_box_extent() {
         let build_2d = |r_outer: f64| -> SimplexMesh {
             let mut m = Model::new_3d();
-            let vac_out = m.box_("vac_out", (-r_outer, -r_outer, -300e-6), (r_outer, r_outer, 300e-6));
-            let vac_in = m.box_("inner_vac_box", (-250e-6, -250e-6, -200e-6), (250e-6, 250e-6, 200e-6));
-            let sub = m.box_("sub_box", (-150e-6, -150e-6, -150e-6), (150e-6, 150e-6, 0.0));
+            let vac_out = m.box_(
+                "vac_out",
+                (-r_outer, -r_outer, -300e-6),
+                (r_outer, r_outer, 300e-6),
+            );
+            let vac_in = m.box_(
+                "inner_vac_box",
+                (-250e-6, -250e-6, -200e-6),
+                (250e-6, 250e-6, 200e-6),
+            );
+            let sub = m.box_(
+                "sub_box",
+                (-150e-6, -150e-6, -150e-6),
+                (150e-6, 150e-6, 0.0),
+            );
             let p1 = m.polygons(
                 "p1",
-                vec![vec![pt2(-80e-6, -40e-6), pt2(-10e-6, -40e-6), pt2(-10e-6, 40e-6), pt2(-80e-6, 40e-6)]],
+                vec![vec![
+                    pt2(-80e-6, -40e-6),
+                    pt2(-10e-6, -40e-6),
+                    pt2(-10e-6, 40e-6),
+                    pt2(-80e-6, 40e-6),
+                ]],
                 vec![],
             );
             let p2 = m.polygons(
                 "p2",
-                vec![vec![pt2(10e-6, -40e-6), pt2(80e-6, -40e-6), pt2(80e-6, 40e-6), pt2(10e-6, 40e-6)]],
+                vec![vec![
+                    pt2(10e-6, -40e-6),
+                    pt2(80e-6, -40e-6),
+                    pt2(80e-6, 40e-6),
+                    pt2(10e-6, 40e-6),
+                ]],
                 vec![],
             );
             m.sheet("pad1", p1, 0.0);
             m.sheet("pad2", p2, 0.0);
-            m.overlay(&[("vac_out", vac_out), ("inner_vac_box", vac_in), ("sub", sub)]);
-            m.size("sz_p1", Selector::parse("pad1:edge").unwrap(), Some(Expr::Num(15e-6)), None, None);
-            m.size("sz_p2", Selector::parse("pad2:edge").unwrap(), Some(Expr::Num(15e-6)), None, None);
-            m.size("sz_in", Selector::parse("region(inner_vac_box)").unwrap(), Some(Expr::Num(60e-6)), None, None);
+            m.overlay(&[
+                ("vac_out", vac_out),
+                ("inner_vac_box", vac_in),
+                ("sub", sub),
+            ]);
+            m.size(
+                "sz_p1",
+                Selector::parse("pad1:edge").unwrap(),
+                Some(Expr::Num(15e-6)),
+                None,
+                None,
+            );
+            m.size(
+                "sz_p2",
+                Selector::parse("pad2:edge").unwrap(),
+                Some(Expr::Num(15e-6)),
+                None,
+                None,
+            );
+            m.size(
+                "sz_in",
+                Selector::parse("region(inner_vac_box)").unwrap(),
+                Some(Expr::Num(60e-6)),
+                None,
+                None,
+            );
 
             let ev = evaluate(&m.list).unwrap();
             let plan = MeshPlan::simple(120e-6);

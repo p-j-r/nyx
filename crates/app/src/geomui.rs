@@ -5,12 +5,12 @@
 //! the list is evaluated when it changes (about a millisecond for a typical model); meshing stays behind the Build button.
 
 use eframe::egui::{self, ComboBox, RichText, Stroke, TextEdit, Ui};
-use nyx_engine::facade::ViewMesh;
 use nyx_engine::facade::geom::eval::Evaluated;
 use nyx_engine::facade::geom::expr::{Env, Expr};
 use nyx_engine::facade::geom::labels::LabelMap;
 use nyx_engine::facade::geom::model::*;
 use nyx_engine::facade::geom::select::Selector;
+use nyx_engine::facade::ViewMesh;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -130,13 +130,23 @@ impl State {
             self.error = Some(e.to_string());
             return;
         }
-        match nyx_engine::facade::geomdrive::evaluate(list).and_then(|ev| ev.label_map().map(|lm| (ev, lm)).map_err(|e| e.to_string())) {
+        match nyx_engine::facade::geomdrive::evaluate(list)
+            .and_then(|ev| ev.label_map().map(|lm| (ev, lm)).map_err(|e| e.to_string()))
+        {
             Ok((ev, lm)) => {
                 self.warnings = ev.warnings.clone();
                 self.preview = preview(&ev, &lm).map(Arc::new);
                 self.ev = Some(ev);
-                self.domains = lm.domains.iter().map(|d| (d.name.clone(), d.id, d.kind)).collect();
-                self.boundaries = lm.boundaries.iter().map(|b| (b.name.clone(), b.id)).collect();
+                self.domains = lm
+                    .domains
+                    .iter()
+                    .map(|d| (d.name.clone(), d.id, d.kind))
+                    .collect();
+                self.boundaries = lm
+                    .boundaries
+                    .iter()
+                    .map(|b| (b.name.clone(), b.id))
+                    .collect();
             }
             Err(e) => self.error = Some(e),
         }
@@ -153,12 +163,18 @@ impl State {
 
     /// Evaluated `(domain_id, name)` entries from the current geometry preview.
     pub fn domain_names_vec(&self) -> Vec<(i32, String)> {
-        self.domains.iter().map(|(n, id, _)| (*id, n.clone())).collect()
+        self.domains
+            .iter()
+            .map(|(n, id, _)| (*id, n.clone()))
+            .collect()
     }
 
     /// Evaluated `(boundary_id, name)` entries from the current geometry preview.
     pub fn boundary_names_vec(&self) -> Vec<(i32, String)> {
-        self.boundaries.iter().map(|(n, id)| (*id, n.clone())).collect()
+        self.boundaries
+            .iter()
+            .map(|(n, id)| (*id, n.clone()))
+            .collect()
     }
 
     /// The current geometry validation or evaluation error, if any.
@@ -196,15 +212,20 @@ fn preview(ev: &Evaluated, lm: &LabelMap) -> Option<ViewMesh> {
     }
     let dm = ev.tessellate(diag / 400.0);
     if ev.list.dim == 3 {
-        let points: Vec<[f32; 3]> = dm.points.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+        let points: Vec<[f32; 3]> = dm
+            .points
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
         let cx = ev.complex();
         let mut tris = Vec::new();
         let mut tri_label = Vec::new();
         for (t, &f_idx) in dm.tris.iter().zip(&dm.tri_face) {
-            let is_visible = cx
-                .faces
-                .get(f_idx as usize)
-                .is_some_and(|fa| (fa.first.is_none() != fa.second.is_none()) || fa.is_sheet() || fa.is_conductor_cavity());
+            let is_visible = cx.faces.get(f_idx as usize).is_some_and(|fa| {
+                (fa.first.is_none() != fa.second.is_none())
+                    || fa.is_sheet()
+                    || fa.is_conductor_cavity()
+            });
             if !is_visible {
                 continue;
             }
@@ -247,8 +268,17 @@ fn preview(ev: &Evaluated, lm: &LabelMap) -> Option<ViewMesh> {
     if ev.list.dim != 2 {
         return None;
     }
-    let mut points: Vec<[f32; 3]> = dm.points.iter().map(|p| [p[0] as f32, p[2] as f32, 0.0]).collect();
-    let domain = |r: u32| lm.domains.get(r as usize).filter(|d| matches!(d.kind, RegionKind::Material | RegionKind::Pml)).map(|d| d.id);
+    let mut points: Vec<[f32; 3]> = dm
+        .points
+        .iter()
+        .map(|p| [p[0] as f32, p[2] as f32, 0.0])
+        .collect();
+    let domain = |r: u32| {
+        lm.domains
+            .get(r as usize)
+            .filter(|d| matches!(d.kind, RegionKind::Material | RegionKind::Pml))
+            .map(|d| d.id)
+    };
     let (mut tris, mut tri_label) = (vec![], vec![]);
     for (t, &r) in dm.tris.iter().zip(&dm.tri_face) {
         if let Some(d) = domain(r) {
@@ -269,7 +299,9 @@ fn preview(ev: &Evaluated, lm: &LabelMap) -> Option<ViewMesh> {
         if p.mode != PmlGrowMode::Outward {
             continue;
         }
-        let Some(dom_id) = domain(p.region) else { continue };
+        let Some(dom_id) = domain(p.region) else {
+            continue;
+        };
         let d_vis = if p.thickness > 0.0 && p.thickness.is_finite() {
             p.thickness
         } else {
@@ -350,7 +382,20 @@ fn preview(ev: &Evaluated, lm: &LabelMap) -> Option<ViewMesh> {
     boundary_labels.dedup();
     let (lo, hi) = points_bbox(&points)?;
     let n_cells = tris.len();
-    Some(ViewMesh { dim: 2, points, tris, tri_label, segs, seg_label, domain_labels, boundary_labels, n_cells, bbox: (lo, hi), types: vec!["geometry".into()], view_only: None })
+    Some(ViewMesh {
+        dim: 2,
+        points,
+        tris,
+        tri_label,
+        segs,
+        seg_label,
+        domain_labels,
+        boundary_labels,
+        n_cells,
+        bbox: (lo, hi),
+        types: vec!["geometry".into()],
+        view_only: None,
+    })
 }
 
 fn points_bbox(points: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
@@ -410,7 +455,8 @@ fn expand_si_in_expr(src: &str) -> String {
             continue;
         }
         // Number: digits or leading '.' followed by a digit
-        let is_num_start = b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit));
+        let is_num_start =
+            b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit));
         if is_num_start {
             let start = i;
             let mut has_dot = false;
@@ -451,7 +497,10 @@ fn expand_si_in_expr(src: &str) -> String {
                 let mut matched = false;
                 for (unit, exp) in SUFFIXES {
                     if let Some(after) = rest.strip_prefix(unit) {
-                        let next_ident = after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                        let next_ident = after
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
                         if !next_ident {
                             out.push_str(exp);
                             i = j + unit.len();
@@ -542,9 +591,15 @@ fn expr_edit_with_error(
 ) -> bool {
     let id = ui.make_persistent_id(salt);
     let focused = ui.memory(|m| m.has_focus(id));
-    let cached = if focused { ui.data_mut(|d| d.get_temp::<String>(id)) } else { None };
+    let cached = if focused {
+        ui.data_mut(|d| d.get_temp::<String>(id))
+    } else {
+        None
+    };
     let mut text = cached.clone().unwrap_or_else(|| match e {
-        Expr::Num(v) if integer_hint && v.fract() == 0.0 && v.abs() < 1e12 => format!("{}", *v as i64),
+        Expr::Num(v) if integer_hint && v.fract() == 0.0 && v.abs() < 1e12 => {
+            format!("{}", *v as i64)
+        }
         _ => e.source(),
     });
     if focused && cached.is_none() {
@@ -583,7 +638,11 @@ fn expr_edit_with_error(
                 )
             };
             if let Some(err) = inline_err {
-                ui.label(RichText::new(err).small().color(crate::theme::danger(ui.ctx())));
+                ui.label(
+                    RichText::new(err)
+                        .small()
+                        .color(crate::theme::danger(ui.ctx())),
+                );
             }
             resp
         })
@@ -592,7 +651,8 @@ fn expr_edit_with_error(
     let mut changed = false;
     if r.changed() {
         let expanded = expand_si_in_expr(&text);
-        *e = match crate::tabs::parse_si_f64(&text).or_else(|| crate::tabs::parse_si_f64(&expanded)) {
+        *e = match crate::tabs::parse_si_f64(&text).or_else(|| crate::tabs::parse_si_f64(&expanded))
+        {
             Some(v) => Expr::Num(v),
             None => Expr::Text(expanded),
         };
@@ -606,7 +666,12 @@ fn expr_edit_with_error(
     changed
 }
 
-fn eval_expr_error(e: &Expr, label: &str, chk: Option<FieldCheck<'_>>, allow_auto: bool) -> Option<String> {
+fn eval_expr_error(
+    e: &Expr,
+    label: &str,
+    chk: Option<FieldCheck<'_>>,
+    allow_auto: bool,
+) -> Option<String> {
     let chk = chk?;
     if allow_auto && matches!(e, Expr::Text(t) if t.trim() == "auto") {
         return None;
@@ -622,10 +687,22 @@ fn eval_expr_error(e: &Expr, label: &str, chk: Option<FieldCheck<'_>>, allow_aut
     let lower = ferr.to_lowercase();
     let lbl = label.to_lowercase();
     let matched = match lbl.as_str() {
-        "min (x, z)" | "min (x, y, z)" => lower.contains("min corner") || lower.contains("width") || lower.contains("height") || lower.contains("extent"),
-        "max (x, z)" | "max (x, y, z)" => lower.contains("max corner") || lower.contains("width") || lower.contains("height") || lower.contains("extent"),
+        "min (x, z)" | "min (x, y, z)" => {
+            lower.contains("min corner")
+                || lower.contains("width")
+                || lower.contains("height")
+                || lower.contains("extent")
+        }
+        "max (x, z)" | "max (x, y, z)" => {
+            lower.contains("max corner")
+                || lower.contains("width")
+                || lower.contains("height")
+                || lower.contains("extent")
+        }
         "corner radius" => lower.contains("corner radius"),
-        "radius" => lower.contains("radius") && !lower.contains("minor") && !lower.contains("major"),
+        "radius" => {
+            lower.contains("radius") && !lower.contains("minor") && !lower.contains("major")
+        }
         "radius at base" => lower.contains("bottom radius") || lower.contains("non-negative radii"),
         "radius at top" => lower.contains("top radius") || lower.contains("non-negative radii"),
         "major radius" => lower.contains("major radius"),
@@ -645,7 +722,9 @@ fn eval_expr_error(e: &Expr, label: &str, chk: Option<FieldCheck<'_>>, allow_aut
         "simplify tolerance" => lower.contains("simplify_tol"),
         "min hole area" => lower.contains("min_hole_area"),
         "element size" => lower.contains("h > 0") || lower.contains("none of h"),
-        "largest chord deviation" => lower.contains("max_deviation > 0") || lower.contains("none of h"),
+        "largest chord deviation" => {
+            lower.contains("max_deviation > 0") || lower.contains("none of h")
+        }
         "layers across thin parts" => lower.contains("min_layers") || lower.contains("none of h"),
         _ => false,
     };
@@ -653,10 +732,20 @@ fn eval_expr_error(e: &Expr, label: &str, chk: Option<FieldCheck<'_>>, allow_aut
 }
 
 /// A selector as text: edits that parse replace the selector, others are shown in red and leave it as it was.
-fn selector_edit(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, s: &mut Selector, ev: Option<&Evaluated>) -> bool {
+fn selector_edit(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    s: &mut Selector,
+    ev: Option<&Evaluated>,
+) -> bool {
     let id = ui.make_persistent_id(salt);
     let focused = ui.memory(|m| m.has_focus(id));
-    let mut text = if focused { ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| s.to_string()) } else { s.to_string() };
+    let mut text = if focused {
+        ui.data_mut(|d| d.get_temp::<String>(id))
+            .unwrap_or_else(|| s.to_string())
+    } else {
+        s.to_string()
+    };
     let r = ui.add(
         TextEdit::singleline(&mut text)
             .id(id)
@@ -682,8 +771,13 @@ fn selector_edit(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, s: &
     }
     if let Some(ev) = ev {
         match ev.resolve(s) {
-            Ok(r) if r.set.ids.is_empty() => ui.colored_label(crate::theme::danger(ui.ctx()), "selects nothing"),
-            Ok(r) => ui.label(RichText::new(format!("{} {:?}", r.set.ids.len(), r.set.kind).to_lowercase()).weak()),
+            Ok(r) if r.set.ids.is_empty() => {
+                ui.colored_label(crate::theme::danger(ui.ctx()), "selects nothing")
+            }
+            Ok(r) => ui.label(
+                RichText::new(format!("{} {:?}", r.set.ids.len(), r.set.kind).to_lowercase())
+                    .weak(),
+            ),
             Err(e) => ui.colored_label(crate::theme::danger(ui.ctx()), e.to_string()),
         };
     }
@@ -710,13 +804,27 @@ fn row_wrapped(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> bool) -> b
     .inner
 }
 
-fn exprs<const N: usize>(ui: &mut Ui, label: &str, unit: &str, v: &mut [Expr; N], chk: Option<FieldCheck<'_>>) -> bool {
+fn exprs<const N: usize>(
+    ui: &mut Ui,
+    label: &str,
+    unit: &str,
+    v: &mut [Expr; N],
+    chk: Option<FieldCheck<'_>>,
+) -> bool {
     let err = v.iter().find_map(|e| eval_expr_error(e, label, chk, false));
     row_wrapped(ui, label, |ui| {
         let mut c = false;
         for (i, e) in v.iter_mut().enumerate() {
             let field_err = eval_expr_error(e, label, chk, false);
-            c |= expr_edit_with_error(ui, (label, i), e, field_err.as_deref().or(if i == 0 { err.as_deref() } else { None }), false);
+            c |= expr_edit_with_error(
+                ui,
+                (label, i),
+                e,
+                field_err
+                    .as_deref()
+                    .or(if i == 0 { err.as_deref() } else { None }),
+                false,
+            );
         }
         if !unit.is_empty() {
             ui.label(RichText::new(unit).weak().small());
@@ -725,8 +833,16 @@ fn exprs<const N: usize>(ui: &mut Ui, label: &str, unit: &str, v: &mut [Expr; N]
     })
 }
 
-fn exprs_xz(ui: &mut Ui, label: &str, unit: &str, v: &mut [Expr; 3], chk: Option<FieldCheck<'_>>) -> bool {
-    let err = [0usize, 2].into_iter().find_map(|i| eval_expr_error(&v[i], label, chk, false));
+fn exprs_xz(
+    ui: &mut Ui,
+    label: &str,
+    unit: &str,
+    v: &mut [Expr; 3],
+    chk: Option<FieldCheck<'_>>,
+) -> bool {
+    let err = [0usize, 2]
+        .into_iter()
+        .find_map(|i| eval_expr_error(&v[i], label, chk, false));
     row_wrapped(ui, label, |ui| {
         let mut c = false;
         for (pos, idx) in [0usize, 2].into_iter().enumerate() {
@@ -735,7 +851,9 @@ fn exprs_xz(ui: &mut Ui, label: &str, unit: &str, v: &mut [Expr; 3], chk: Option
                 ui,
                 (label, idx),
                 &mut v[idx],
-                field_err.as_deref().or(if pos == 0 { err.as_deref() } else { None }),
+                field_err
+                    .as_deref()
+                    .or(if pos == 0 { err.as_deref() } else { None }),
                 false,
             );
         }
@@ -750,7 +868,15 @@ fn one(ui: &mut Ui, label: &str, unit: &str, e: &mut Expr, chk: Option<FieldChec
     one_opts(ui, label, unit, e, chk, false, false)
 }
 
-fn one_opts(ui: &mut Ui, label: &str, unit: &str, e: &mut Expr, chk: Option<FieldCheck<'_>>, allow_auto: bool, integer_hint: bool) -> bool {
+fn one_opts(
+    ui: &mut Ui,
+    label: &str,
+    unit: &str,
+    e: &mut Expr,
+    chk: Option<FieldCheck<'_>>,
+    allow_auto: bool,
+    integer_hint: bool,
+) -> bool {
     let err = eval_expr_error(e, label, chk, allow_auto);
     row_wrapped(ui, label, |ui| {
         let c = expr_edit_with_error(ui, label, e, err.as_deref(), integer_hint);
@@ -761,15 +887,26 @@ fn one_opts(ui: &mut Ui, label: &str, unit: &str, e: &mut Expr, chk: Option<Fiel
     })
 }
 
-fn feature_combo(ui: &mut Ui, label: &str, id: &mut FeatureId, prior: &[(FeatureId, String)]) -> bool {
+fn feature_combo(
+    ui: &mut Ui,
+    label: &str,
+    id: &mut FeatureId,
+    prior: &[(FeatureId, String)],
+) -> bool {
     row(ui, label, |ui| {
-        let shown = prior.iter().find(|(i, _)| i == id).map(|(_, n)| n.as_str()).unwrap_or("(none)");
+        let shown = prior
+            .iter()
+            .find(|(i, _)| i == id)
+            .map(|(_, n)| n.as_str())
+            .unwrap_or("(none)");
         let mut c = false;
-        ComboBox::from_id_salt(("feat_combo", label)).selected_text(shown).show_ui(ui, |ui| {
-            for (i, n) in prior {
-                c |= ui.selectable_value(id, *i, n).changed();
-            }
-        });
+        ComboBox::from_id_salt(("feat_combo", label))
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                for (i, n) in prior {
+                    c |= ui.selectable_value(id, *i, n).changed();
+                }
+            });
         c
     })
 }
@@ -784,7 +921,13 @@ fn axis_combo(ui: &mut Ui, label: &str, a: &mut Axis, axes: &[Axis]) -> bool {
     })
 }
 
-fn optional(ui: &mut Ui, label: &str, unit: &str, e: &mut Option<Expr>, chk: Option<FieldCheck<'_>>) -> bool {
+fn optional(
+    ui: &mut Ui,
+    label: &str,
+    unit: &str,
+    e: &mut Option<Expr>,
+    chk: Option<FieldCheck<'_>>,
+) -> bool {
     row_wrapped(ui, label, |ui| {
         let mut on = e.is_some();
         let mut c = ui.checkbox(&mut on, "").changed();
@@ -802,7 +945,12 @@ fn optional(ui: &mut Ui, label: &str, unit: &str, e: &mut Option<Expr>, chk: Opt
     })
 }
 
-fn id_list(ui: &mut Ui, label: &str, ids: &mut Vec<FeatureId>, prior: &[(FeatureId, String)]) -> bool {
+fn id_list(
+    ui: &mut Ui,
+    label: &str,
+    ids: &mut Vec<FeatureId>,
+    prior: &[(FeatureId, String)],
+) -> bool {
     let mut c = false;
     ui.label(RichText::new(label).weak());
     let mut rm = None;
@@ -819,8 +967,15 @@ fn id_list(ui: &mut Ui, label: &str, ids: &mut Vec<FeatureId>, prior: &[(Feature
         c = true;
     }
     let can_add = prior.iter().any(|(i, _)| !ids.contains(i)) || !prior.is_empty();
-    if ui.add_enabled(can_add, egui::Button::new("+").small()).clicked() {
-        if let Some((i, _)) = prior.iter().find(|(i, _)| !ids.contains(i)).or_else(|| prior.last()) {
+    if ui
+        .add_enabled(can_add, egui::Button::new("+").small())
+        .clicked()
+    {
+        if let Some((i, _)) = prior
+            .iter()
+            .find(|(i, _)| !ids.contains(i))
+            .or_else(|| prior.last())
+        {
             ids.push(*i);
             c = true;
         }
@@ -924,7 +1079,10 @@ fn next_polygon_point(pts: &[[Expr; 2]], env: &Env) -> [Expr; 2] {
         let dz = first[1] - last[1];
         let len = dx.hypot(dz);
         let (nx, nz) = if len > 1e-12 * span {
-            (0.5 * (first[0] + last[0]) + 0.15 * dz, 0.5 * (first[1] + last[1]) - 0.15 * dx)
+            (
+                0.5 * (first[0] + last[0]) + 0.15 * dz,
+                0.5 * (first[1] + last[1]) - 0.15 * dx,
+            )
         } else {
             (last[0] + 0.2 * span, last[1] + 0.1 * span)
         };
@@ -933,7 +1091,10 @@ fn next_polygon_point(pts: &[[Expr; 2]], env: &Env) -> [Expr; 2] {
         if (candidate[0] - last[0]).hypot(candidate[1] - last[1]) > 1e-12 * span {
             return [Expr::Num(candidate[0]), Expr::Num(candidate[1])];
         }
-        return [Expr::Num(round4(last[0] + 0.2 * span)), Expr::Num(round4(last[1] + 0.1 * span))];
+        return [
+            Expr::Num(round4(last[0] + 0.2 * span)),
+            Expr::Num(round4(last[1] + 0.1 * span)),
+        ];
     }
     [Expr::Num(0.1), Expr::Num(0.1)]
 }
@@ -953,16 +1114,32 @@ fn parse_polygon_points(text: &str) -> Result<Vec<[Expr; 2]>, String> {
         } else if trimmed.contains('\t') {
             trimmed.split('\t').collect()
         } else {
-            let parts: Vec<&str> = trimmed.split([',', ' ', '\t']).map(str::trim).filter(|s| !s.is_empty()).collect();
+            let parts: Vec<&str> = trimmed
+                .split([',', ' ', '\t'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
             if parts.len() == 2 {
                 return_or_push(&mut out, parts[0], parts[1], idx + 1)?;
                 continue;
             }
-            return Err(format!("line {}: expected 2 coordinates (x z), found {}", idx + 1, parts.len()));
+            return Err(format!(
+                "line {}: expected 2 coordinates (x z), found {}",
+                idx + 1,
+                parts.len()
+            ));
         };
-        let cols: Vec<&str> = cols.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect();
+        let cols: Vec<&str> = cols
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
         if cols.len() != 2 {
-            return Err(format!("line {}: expected 2 coordinates (x z), found {}", idx + 1, cols.len()));
+            return Err(format!(
+                "line {}: expected 2 coordinates (x z), found {}",
+                idx + 1,
+                cols.len()
+            ));
         }
         return_or_push(&mut out, cols[0], cols[1], idx + 1)?;
     }
@@ -972,10 +1149,17 @@ fn parse_polygon_points(text: &str) -> Result<Vec<[Expr; 2]>, String> {
     Ok(out)
 }
 
-fn return_or_push(out: &mut Vec<[Expr; 2]>, sx: &str, sz: &str, line_no: usize) -> Result<(), String> {
+fn return_or_push(
+    out: &mut Vec<[Expr; 2]>,
+    sx: &str,
+    sz: &str,
+    line_no: usize,
+) -> Result<(), String> {
     let parse_one = |s: &str| -> Result<Expr, String> {
         let expanded = expand_si_in_expr(s);
-        if let Some(v) = crate::tabs::parse_si_f64(s).or_else(|| crate::tabs::parse_si_f64(&expanded)) {
+        if let Some(v) =
+            crate::tabs::parse_si_f64(s).or_else(|| crate::tabs::parse_si_f64(&expanded))
+        {
             Ok(Expr::Num(v))
         } else if nyx_engine::facade::geom::expr::eval_text(&expanded, &|_| None).is_ok() {
             Ok(Expr::Text(expanded))
@@ -1028,7 +1212,11 @@ fn op_form(
             c |= exprs(ui, "center (x, z)", "[m]", center, chk);
             c |= one(ui, "radius", "[m]", r, chk);
         }
-        Op::Ellipse { center, radii, angle_deg } => {
+        Op::Ellipse {
+            center,
+            radii,
+            angle_deg,
+        } => {
             c |= exprs(ui, "center (x, z)", "[m]", center, chk);
             c |= exprs(ui, "radii", "[m]", radii, chk);
             c |= one(ui, "angle (deg)", "[deg]", angle_deg, chk);
@@ -1051,10 +1239,16 @@ fn op_form(
                     let ez = eval_expr_error(&p[1], "point", chk, false);
                     c |= expr_edit_with_error(ui, ("pt", k, 0), &mut p[0], ex.as_deref(), false);
                     c |= expr_edit_with_error(ui, ("pt", k, 1), &mut p[1], ez.as_deref(), false);
-                    if ui.add_enabled(k > 0, egui::Button::new("↑").small()).clicked() {
+                    if ui
+                        .add_enabled(k > 0, egui::Button::new("↑").small())
+                        .clicked()
+                    {
                         swap = Some(k);
                     }
-                    if ui.add_enabled(k + 1 < n_pts, egui::Button::new("↓").small()).clicked() {
+                    if ui
+                        .add_enabled(k + 1 < n_pts, egui::Button::new("↓").small())
+                        .clicked()
+                    {
                         swap = Some(k + 1);
                     }
                     let rm_btn = ui
@@ -1089,16 +1283,36 @@ fn op_form(
                 // Area / orientation validity hint
                 let eval_pts: Option<Vec<[f64; 2]>> = pts
                     .iter()
-                    .map(|p| Some([st.eval_env.eval(&p[0], "").ok()?, st.eval_env.eval(&p[1], "").ok()?]))
+                    .map(|p| {
+                        Some([
+                            st.eval_env.eval(&p[0], "").ok()?,
+                            st.eval_env.eval(&p[1], "").ok()?,
+                        ])
+                    })
                     .collect();
                 if let Some(ep) = eval_pts {
                     let area = signed_polygon_area(&ep);
-                    let max_coord = ep.iter().map(|q| q[0].abs().max(q[1].abs())).fold(0.0_f64, f64::max).max(1e-12);
+                    let max_coord = ep
+                        .iter()
+                        .map(|q| q[0].abs().max(q[1].abs()))
+                        .fold(0.0_f64, f64::max)
+                        .max(1e-12);
                     if area.abs() <= 1e-12 * max_coord * max_coord {
-                        ui.label(RichText::new("zero area / collinear").small().color(crate::theme::danger(ui.ctx())));
+                        ui.label(
+                            RichText::new("zero area / collinear")
+                                .small()
+                                .color(crate::theme::danger(ui.ctx())),
+                        );
                     } else {
                         let orient = if area > 0.0 { "CCW" } else { "CW" };
-                        ui.label(RichText::new(format!("area {}, {orient}", crate::fmt::si(area.abs(), "m²"))).weak().small());
+                        ui.label(
+                            RichText::new(format!(
+                                "area {}, {orient}",
+                                crate::fmt::si(area.abs(), "m²")
+                            ))
+                            .weak()
+                            .small(),
+                        );
                     }
                 }
             });
@@ -1126,14 +1340,30 @@ fn op_form(
                         }
                     }
                     if let Some(err) = st.poly_paste_err.get(&fid) {
-                        ui.label(RichText::new(err).small().color(crate::theme::danger(ui.ctx())));
+                        ui.label(
+                            RichText::new(err)
+                                .small()
+                                .color(crate::theme::danger(ui.ctx())),
+                        );
                     }
                 });
             });
         }
-        Op::Polygons { polygons, holes, simplify_tol, min_hole_area, arc_tol } => {
+        Op::Polygons {
+            polygons,
+            holes,
+            simplify_tol,
+            min_hole_area,
+            arc_tol,
+        } => {
             ui.label(RichText::new("Imported or scripted shapes with holes").weak());
-            ui.label(RichText::new("Load large polygon batches via GDS/SVG/DXF/CSV import or .nys scripting.").weak().small());
+            ui.label(
+                RichText::new(
+                    "Load large polygon batches via GDS/SVG/DXF/CSV import or .nys scripting.",
+                )
+                .weak()
+                .small(),
+            );
             c |= one(ui, "simplify tolerance", "[m]", simplify_tol, chk);
             c |= one(ui, "min hole area", "[m²]", min_hole_area, chk);
             c |= one(ui, "arc tolerance", "[m]", arc_tol, chk);
@@ -1141,33 +1371,45 @@ fn op_form(
             let mut rm_poly = None;
             let mut rm_hole = None;
             let n_polys = polygons.len();
-            egui::Grid::new(("poly_batch_rings", fid)).num_columns(4).spacing([8.0, 2.0]).show(ui, |ui| {
-                ui.label(RichText::new("ring").weak().small());
-                ui.label(RichText::new("vertices").weak().small());
-                ui.label(RichText::new("first corner").weak().small());
-                ui.label("");
-                ui.end_row();
-                for (i, ring) in polygons.iter().enumerate() {
-                    ui.label(format!("outer #{i}"));
-                    ui.label(format!("{}", ring.len()));
-                    let first = ring.first().map(|p| format!("({}, {})", p[0].source(), p[1].source())).unwrap_or_default();
-                    ui.label(RichText::new(first).weak().monospace());
-                    if ui.add_enabled(n_polys > 1, egui::Button::new("✕").small()).clicked() {
-                        rm_poly = Some(i);
-                    }
+            egui::Grid::new(("poly_batch_rings", fid))
+                .num_columns(4)
+                .spacing([8.0, 2.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("ring").weak().small());
+                    ui.label(RichText::new("vertices").weak().small());
+                    ui.label(RichText::new("first corner").weak().small());
+                    ui.label("");
                     ui.end_row();
-                }
-                for (i, ring) in holes.iter().enumerate() {
-                    ui.label(format!("hole #{i}"));
-                    ui.label(format!("{}", ring.len()));
-                    let first = ring.first().map(|p| format!("({}, {})", p[0].source(), p[1].source())).unwrap_or_default();
-                    ui.label(RichText::new(first).weak().monospace());
-                    if ui.small_button("✕").clicked() {
-                        rm_hole = Some(i);
+                    for (i, ring) in polygons.iter().enumerate() {
+                        ui.label(format!("outer #{i}"));
+                        ui.label(format!("{}", ring.len()));
+                        let first = ring
+                            .first()
+                            .map(|p| format!("({}, {})", p[0].source(), p[1].source()))
+                            .unwrap_or_default();
+                        ui.label(RichText::new(first).weak().monospace());
+                        if ui
+                            .add_enabled(n_polys > 1, egui::Button::new("✕").small())
+                            .clicked()
+                        {
+                            rm_poly = Some(i);
+                        }
+                        ui.end_row();
                     }
-                    ui.end_row();
-                }
-            });
+                    for (i, ring) in holes.iter().enumerate() {
+                        ui.label(format!("hole #{i}"));
+                        ui.label(format!("{}", ring.len()));
+                        let first = ring
+                            .first()
+                            .map(|p| format!("({}, {})", p[0].source(), p[1].source()))
+                            .unwrap_or_default();
+                        ui.label(RichText::new(first).weak().monospace());
+                        if ui.small_button("✕").clicked() {
+                            rm_hole = Some(i);
+                        }
+                        ui.end_row();
+                    }
+                });
             if let Some(i) = rm_poly {
                 polygons.remove(i);
                 c = true;
@@ -1202,32 +1444,58 @@ fn op_form(
             c |= exprs(ui, "center (x, y, z)", "[m]", center, chk);
             c |= one(ui, "radius", "[m]", r, chk);
         }
-        Op::Cone { base, axis, r0, r1, h } => {
+        Op::Cone {
+            base,
+            axis,
+            r0,
+            r1,
+            h,
+        } => {
             c |= exprs(ui, "base (x, y, z)", "[m]", base, chk);
             c |= axis_combo(ui, "axis", axis, &[Axis::X, Axis::Y, Axis::Z]);
             c |= one(ui, "radius at base", "[m]", r0, chk);
             c |= one(ui, "radius at top", "[m]", r1, chk);
             c |= one(ui, "height", "[m]", h, chk);
         }
-        Op::Revolve { profile, axis, center } => {
+        Op::Revolve {
+            profile,
+            axis,
+            center,
+        } => {
             c |= feature_combo(ui, "profile", profile, prior);
             c |= axis_combo(ui, "axis", axis, &[Axis::X, Axis::Y, Axis::Z]);
             c |= exprs(ui, "center (x, y, z)", "[m]", center, chk);
         }
-        Op::Torus { center, axis, major, minor } => {
+        Op::Torus {
+            center,
+            axis,
+            major,
+            minor,
+        } => {
             c |= exprs(ui, "center (x, y, z)", "[m]", center, chk);
             c |= axis_combo(ui, "axis", axis, &[Axis::X, Axis::Y, Axis::Z]);
             c |= one(ui, "major radius", "[m]", major, chk);
             c |= one(ui, "minor radius", "[m]", minor, chk);
         }
-        Op::Extrude { profile, axis, from, to, taper_deg } => {
+        Op::Extrude {
+            profile,
+            axis,
+            from,
+            to,
+            taper_deg,
+        } => {
             c |= feature_combo(ui, "profile", profile, prior);
             c |= axis_combo(ui, "along", axis, &[Axis::X, Axis::Y, Axis::Z]);
             c |= one(ui, "from", "[m]", from, chk);
             c |= one(ui, "to", "[m]", to, chk);
             c |= optional(ui, "taper (deg)", "[deg]", taper_deg, chk);
         }
-        Op::Sweep { profile, spine, up, closed } => {
+        Op::Sweep {
+            profile,
+            spine,
+            up,
+            closed,
+        } => {
             c |= feature_combo(ui, "profile", profile, prior);
             ui.label(format!("{} spine segment(s)", spine.len()));
             c |= ui.checkbox(closed, "closed loop").changed();
@@ -1235,13 +1503,22 @@ fn op_form(
                 c |= exprs(ui, "up (x, y, z)", "", u, chk);
             }
         }
-        Op::Loft { sections, axis, interp } => {
+        Op::Loft {
+            sections,
+            axis,
+            interp,
+        } => {
             ui.label(format!("{} section(s) ({interp:?})", sections.len()));
             if let Some(ax) = axis {
                 c |= axis_combo(ui, "along", ax, &[Axis::X, Axis::Y, Axis::Z]);
             }
         }
-        Op::Sheet { input, z, thickness, etch_depth } => {
+        Op::Sheet {
+            input,
+            z,
+            thickness,
+            etch_depth,
+        } => {
             c |= feature_combo(ui, "2D profile", input, prior);
             c |= one(ui, "z", "[m]", z, chk);
             c |= one(ui, "thickness", "[m]", thickness, chk);
@@ -1272,15 +1549,25 @@ fn op_form(
                 }
                 if ui.small_button("+ rotate").clicked() {
                     let default_axis = if dim == 2 { Axis::Y } else { Axis::Z };
-                    steps.push(TStep::Rotate { axis: default_axis, deg: Expr::Num(90.0), about: zero3() });
+                    steps.push(TStep::Rotate {
+                        axis: default_axis,
+                        deg: Expr::Num(90.0),
+                        about: zero3(),
+                    });
                     c = true;
                 }
                 if ui.small_button("+ mirror").clicked() {
-                    steps.push(TStep::Mirror { axis: Axis::X, at: Expr::Num(0.0) });
+                    steps.push(TStep::Mirror {
+                        axis: Axis::X,
+                        at: Expr::Num(0.0),
+                    });
                     c = true;
                 }
                 if ui.small_button("+ scale").clicked() {
-                    steps.push(TStep::Scale { factor: Expr::Num(2.0), about: zero3() });
+                    steps.push(TStep::Scale {
+                        factor: Expr::Num(2.0),
+                        about: zero3(),
+                    });
                     c = true;
                 }
             });
@@ -1291,12 +1578,18 @@ fn op_form(
             let linear = matches!(kind, PatternKind::Linear { .. });
             ui.horizontal(|ui| {
                 if ui.selectable_label(linear, "linear").clicked() && !linear {
-                    *kind = PatternKind::Linear { step: [Expr::Num(1.0), Expr::Num(0.0), Expr::Num(0.0)] };
+                    *kind = PatternKind::Linear {
+                        step: [Expr::Num(1.0), Expr::Num(0.0), Expr::Num(0.0)],
+                    };
                     c = true;
                 }
                 if ui.selectable_label(!linear, "polar").clicked() && linear {
                     let default_axis = if dim == 2 { Axis::Y } else { Axis::Z };
-                    *kind = PatternKind::Polar { axis: default_axis, center: zero3(), total_deg: Expr::Num(360.0) };
+                    *kind = PatternKind::Polar {
+                        axis: default_axis,
+                        center: zero3(),
+                        total_deg: Expr::Num(360.0),
+                    };
                     c = true;
                 }
             });
@@ -1308,7 +1601,11 @@ fn op_form(
                         c |= exprs(ui, "step (x, y, z)", "[m]", step, chk);
                     }
                 }
-                PatternKind::Polar { axis, center, total_deg } => {
+                PatternKind::Polar {
+                    axis,
+                    center,
+                    total_deg,
+                } => {
                     if dim == 2 {
                         if *axis != Axis::Y {
                             *axis = Axis::Y;
@@ -1327,11 +1624,21 @@ fn op_form(
         Op::Union { ids } | Op::Intersect { ids } => c |= id_list(ui, "of", ids, prior),
         Op::Difference { a, b } => {
             c |= feature_combo(ui, "start from", a, prior);
-            let minus_prior: Vec<(FeatureId, String)> = prior.iter().filter(|(id, _)| id != a).cloned().collect();
+            let minus_prior: Vec<(FeatureId, String)> =
+                prior.iter().filter(|(id, _)| id != a).cloned().collect();
             c |= id_list(ui, "minus", b, &minus_prior);
         }
-        Op::Overlay { regions, pins, naming } => {
-            ui.label(RichText::new("Regions in painting order: where several contain a point, the last one wins.").weak());
+        Op::Overlay {
+            regions,
+            pins,
+            naming,
+        } => {
+            ui.label(
+                RichText::new(
+                    "Regions in painting order: where several contain a point, the last one wins.",
+                )
+                .weak(),
+            );
             let mut rm = None;
             let mut swap = None;
             let n = regions.len();
@@ -1339,24 +1646,50 @@ fn op_form(
                 ui.push_id(k, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let rid = ui.make_persistent_id("region_name");
-                        let resp = ui.add(TextEdit::singleline(&mut r.name).id(rid).min_size(egui::vec2(88.0, 28.0)).desired_width(100.0));
+                        let resp = ui.add(
+                            TextEdit::singleline(&mut r.name)
+                                .id(rid)
+                                .min_size(egui::vec2(88.0, 28.0))
+                                .desired_width(100.0),
+                        );
                         crate::tabs::select_all_on_focus_gain(ui.ctx(), &resp, &r.name);
                         c |= resp.changed();
-                        let shown = prior.iter().find(|(i, _)| *i == r.input).map(|(_, n)| n.as_str()).unwrap_or("(none)");
-                        ComboBox::from_id_salt("input").selected_text(shown).show_ui(ui, |ui| {
-                            for (i, nm) in prior {
-                                c |= ui.selectable_value(&mut r.input, *i, nm).changed();
-                            }
-                        });
-                        ComboBox::from_id_salt("kind").selected_text(kind_name(r.kind)).show_ui(ui, |ui| {
-                            for kd in [RegionKind::Material, RegionKind::Hole, RegionKind::Pml, RegionKind::Void] {
-                                c |= ui.selectable_value(&mut r.kind, kd, kind_name(kd)).changed();
-                            }
-                        });
-                        if ui.add_enabled(k > 0, egui::Button::new("↑").small()).clicked() {
+                        let shown = prior
+                            .iter()
+                            .find(|(i, _)| *i == r.input)
+                            .map(|(_, n)| n.as_str())
+                            .unwrap_or("(none)");
+                        ComboBox::from_id_salt("input")
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                for (i, nm) in prior {
+                                    c |= ui.selectable_value(&mut r.input, *i, nm).changed();
+                                }
+                            });
+                        ComboBox::from_id_salt("kind")
+                            .selected_text(kind_name(r.kind))
+                            .show_ui(ui, |ui| {
+                                for kd in [
+                                    RegionKind::Material,
+                                    RegionKind::Hole,
+                                    RegionKind::Pml,
+                                    RegionKind::Void,
+                                ] {
+                                    c |= ui
+                                        .selectable_value(&mut r.kind, kd, kind_name(kd))
+                                        .changed();
+                                }
+                            });
+                        if ui
+                            .add_enabled(k > 0, egui::Button::new("↑").small())
+                            .clicked()
+                        {
                             swap = Some(k);
                         }
-                        if ui.add_enabled(k + 1 < n, egui::Button::new("↓").small()).clicked() {
+                        if ui
+                            .add_enabled(k + 1 < n, egui::Button::new("↓").small())
+                            .clicked()
+                        {
                             swap = Some(k + 1);
                         }
                         if n > 1 && ui.small_button("✕").clicked() {
@@ -1376,20 +1709,32 @@ fn op_form(
             if ui.small_button("+ region").clicked() {
                 if let Some((i, nm)) = prior.last() {
                     let name = unique_region_name(regions, nm);
-                    regions.push(RegionDef { name, input: *i, kind: RegionKind::Material, pinned_id: None });
+                    regions.push(RegionDef {
+                        name,
+                        input: *i,
+                        kind: RegionKind::Material,
+                        pinned_id: None,
+                    });
                     c = true;
                 }
             }
             row_wrapped(ui, "boundary names after", |ui| {
                 let mut ch = false;
-                for (v, label) in [(NameScheme::Feature, "the shape"), (NameScheme::Region, "the region"), (NameScheme::Numbered, "region and number")] {
+                for (v, label) in [
+                    (NameScheme::Feature, "the shape"),
+                    (NameScheme::Region, "the region"),
+                    (NameScheme::Numbered, "region and number"),
+                ] {
                     ch |= ui.selectable_value(naming, v, label).changed();
                 }
                 c |= ch;
                 ch
             });
             if !pins.is_empty() {
-                ui.weak(format!("{} boundary label pin(s) kept from an older project", pins.len()));
+                ui.weak(format!(
+                    "{} boundary label pin(s) kept from an older project",
+                    pins.len()
+                ));
             }
         }
         Op::Pml {
@@ -1407,11 +1752,17 @@ fn op_form(
         } => {
             row_wrapped(ui, "growth mode", |ui| {
                 let mut ch = false;
-                if ui.selectable_value(mode, PmlGrowMode::Outward, "outward (exterior)").changed() {
+                if ui
+                    .selectable_value(mode, PmlGrowMode::Outward, "outward (exterior)")
+                    .changed()
+                {
                     *window = None;
                     ch = true;
                 }
-                if ui.selectable_value(mode, PmlGrowMode::Inward, "inward (window)").changed() {
+                if ui
+                    .selectable_value(mode, PmlGrowMode::Inward, "inward (window)")
+                    .changed()
+                {
                     if window.is_none() {
                         *window = prior.last().map(|(i, _)| *i);
                     }
@@ -1440,11 +1791,20 @@ fn op_form(
                     c = true;
                 }
             }
-            if matches!(*coord, PmlCoordKind::Auto | PmlCoordKind::Cartesian) || *mode == PmlGrowMode::Inward {
+            if matches!(*coord, PmlCoordKind::Auto | PmlCoordKind::Cartesian)
+                || *mode == PmlGrowMode::Inward
+            {
                 let side_choices: &[Side] = if dim == 2 {
                     &[Side::XMin, Side::XMax, Side::ZMin, Side::ZMax]
                 } else {
-                    &[Side::XMin, Side::XMax, Side::YMin, Side::YMax, Side::ZMin, Side::ZMax]
+                    &[
+                        Side::XMin,
+                        Side::XMax,
+                        Side::YMin,
+                        Side::YMax,
+                        Side::ZMin,
+                        Side::ZMax,
+                    ]
                 };
                 row_wrapped(ui, "sides (none: all)", |ui| {
                     let mut ch = false;
@@ -1468,7 +1828,11 @@ fn op_form(
             c |= optional(ui, "layer grading", "", layer_grading, chk);
             c |= one(ui, "grading order", "", grading, chk);
             if matches!(*coord, PmlCoordKind::Cylindrical | PmlCoordKind::Spherical) {
-                let ctr_label = if dim == 2 { "center (x, z)" } else { "center (x, y, z)" };
+                let ctr_label = if dim == 2 {
+                    "center (x, z)"
+                } else {
+                    "center (x, y, z)"
+                };
                 row_wrapped(ui, ctr_label, |ui| {
                     let mut on = center.is_some();
                     let mut ch = ui.checkbox(&mut on, "").changed();
@@ -1505,7 +1869,10 @@ fn op_form(
             row_wrapped(ui, "regions (none: all)", |ui| {
                 let reg_id = ui.make_persistent_id(("pml_regions", fid));
                 let focused = ui.memory(|m| m.has_focus(reg_id));
-                let buf = st.pml_regions_buf.entry(fid).or_insert_with(|| regions.join(", "));
+                let buf = st
+                    .pml_regions_buf
+                    .entry(fid)
+                    .or_insert_with(|| regions.join(", "));
                 if !focused {
                     let joined = regions.join(", ");
                     if *buf != joined {
@@ -1515,7 +1882,11 @@ fn op_form(
                 let resp = ui.add(TextEdit::singleline(buf).id(reg_id).desired_width(200.0));
                 let ch = resp.changed();
                 if ch {
-                    *regions = buf.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                    *regions = buf
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
                 }
                 if resp.lost_focus() {
                     *buf = regions.join(", ");
@@ -1524,7 +1895,11 @@ fn op_form(
                 ch
             });
         }
-        Op::Cut { normal, offset, keep } => {
+        Op::Cut {
+            normal,
+            offset,
+            keep,
+        } => {
             if dim == 2 {
                 c |= exprs_xz(ui, "plane normal (x, z)", "", normal, chk);
             } else {
@@ -1532,13 +1907,21 @@ fn op_form(
             }
             c |= one(ui, "offset", "[m]", offset, chk);
             row_wrapped(ui, "keep", |ui| {
-                let a = ui.selectable_value(keep, Keep::Above, "side the normal points to").changed();
-                let b = ui.selectable_value(keep, Keep::Below, "the other side").changed();
+                let a = ui
+                    .selectable_value(keep, Keep::Above, "side the normal points to")
+                    .changed();
+                let b = ui
+                    .selectable_value(keep, Keep::Below, "the other side")
+                    .changed();
                 c |= a | b;
                 a | b
             });
         }
-        Op::Periodic { sel_a, sel_b, translation } => {
+        Op::Periodic {
+            sel_a,
+            sel_b,
+            translation,
+        } => {
             c |= row(ui, "face A", |ui| selector_edit(ui, "face_a", sel_a, ev));
             c |= row(ui, "face B", |ui| selector_edit(ui, "face_b", sel_b, ev));
             if dim == 2 {
@@ -1547,15 +1930,30 @@ fn op_form(
                 c |= exprs(ui, "translation A to B (x, y, z)", "[m]", translation, chk);
             }
         }
-        Op::Size { sel, h, max_deviation, min_layers } => {
-            c |= row(ui, "applies to", |ui| selector_edit(ui, "size_sel", sel, ev));
+        Op::Size {
+            sel,
+            h,
+            max_deviation,
+            min_layers,
+        } => {
+            c |= row(ui, "applies to", |ui| {
+                selector_edit(ui, "size_sel", sel, ev)
+            });
             c |= optional(ui, "element size", "[m]", h, chk);
             c |= optional(ui, "largest chord deviation", "[m]", max_deviation, chk);
             c |= optional(ui, "layers across thin parts", "", min_layers, chk);
         }
         Op::Tag { sel, name } => {
             c |= row(ui, "applies to", |ui| selector_edit(ui, "tag_sel", sel, ev));
-            c |= row(ui, "tag", |ui| ui.add(TextEdit::singleline(name).id(ui.make_persistent_id("tag_name")).min_size(egui::vec2(104.0, 28.0)).desired_width(120.0)).changed());
+            c |= row(ui, "tag", |ui| {
+                ui.add(
+                    TextEdit::singleline(name)
+                        .id(ui.make_persistent_id("tag_name"))
+                        .min_size(egui::vec2(104.0, 28.0))
+                        .desired_width(120.0),
+                )
+                .changed()
+            });
         }
     }
     c
@@ -1563,9 +1961,28 @@ fn op_form(
 
 /// The kinds the Add menu offers, grouped.
 const GROUPS: [(&str, &[&str]); 5] = [
-    ("Profiles", &["Rect", "RoundedRect", "Circle", "Ellipse", "Polygon", "Polygons"]),
-    ("Solids", &["Box", "Cylinder", "Cone", "Sphere", "Torus", "Extrude", "Revolve", "Sweep", "Loft", "Sheet"]),
-    ("Combine", &["Union", "Difference", "Intersect", "Transform", "Pattern"]),
+    (
+        "Profiles",
+        &[
+            "Rect",
+            "RoundedRect",
+            "Circle",
+            "Ellipse",
+            "Polygon",
+            "Polygons",
+        ],
+    ),
+    (
+        "Solids",
+        &[
+            "Box", "Cylinder", "Cone", "Sphere", "Torus", "Extrude", "Revolve", "Sweep", "Loft",
+            "Sheet",
+        ],
+    ),
+    (
+        "Combine",
+        &["Union", "Difference", "Intersect", "Transform", "Pattern"],
+    ),
     ("Regions", &["Overlay"]),
     ("Simulation", &["Pml", "Size", "Tag", "Cut", "Periodic"]),
 ];
@@ -1575,7 +1992,15 @@ fn e2(a: f64, b: f64) -> [Expr; 2] {
 }
 
 fn is_post_op(op: &Op) -> bool {
-    matches!(op, Op::Overlay { .. } | Op::Pml { .. } | Op::Size { .. } | Op::Tag { .. } | Op::Cut { .. } | Op::Periodic { .. })
+    matches!(
+        op,
+        Op::Overlay { .. }
+            | Op::Pml { .. }
+            | Op::Size { .. }
+            | Op::Tag { .. }
+            | Op::Cut { .. }
+            | Op::Periodic { .. }
+    )
 }
 
 fn round_clean(v: f64) -> f64 {
@@ -1589,7 +2014,9 @@ fn round_clean(v: f64) -> f64 {
 /// Prerequisite explanation when `default_op` returns `None`.
 fn prerequisite_hint(kind: &str) -> &'static str {
     match kind {
-        "Union" | "Intersect" | "Difference" | "Loft" => "Needs at least two earlier shapes — add another shape first",
+        "Union" | "Intersect" | "Difference" | "Loft" => {
+            "Needs at least two earlier shapes — add another shape first"
+        }
         "Extrude" | "Revolve" | "Sweep" | "Sheet" => "Needs an earlier 2D profile feature first",
         "Transform" | "Pattern" => "Needs an earlier shape feature to transform or repeat",
         _ => "Prerequisites for this feature are not met yet",
@@ -1599,18 +2026,33 @@ fn prerequisite_hint(kind: &str) -> &'static str {
 /// A new feature of the given kind with plausible values derived from the evaluated model bounds (when available),
 /// referring to the latest earlier shape features where it needs inputs.
 fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>) -> Option<Op> {
-    let pos = list.features.iter().position(|f| is_post_op(&f.op)).unwrap_or(list.features.len());
-    let shapes: Vec<FeatureId> = list.features[..pos].iter().filter(|f| !is_post_op(&f.op)).map(|f| f.id).collect();
+    let pos = list
+        .features
+        .iter()
+        .position(|f| is_post_op(&f.op))
+        .unwrap_or(list.features.len());
+    let shapes: Vec<FeatureId> = list.features[..pos]
+        .iter()
+        .filter(|f| !is_post_op(&f.op))
+        .map(|f| f.id)
+        .collect();
     let last = shapes.last().copied();
     let before = shapes.iter().rev().nth(1).copied();
     let three = |v: f64| [Expr::Num(v), Expr::Num(v), Expr::Num(v)];
-    let bounds = ev.map(|e| e.bounds()).filter(|b| !b.is_empty() && b.diagonal().is_finite() && b.diagonal() > 0.0);
+    let bounds = ev
+        .map(|e| e.bounds())
+        .filter(|b| !b.is_empty() && b.diagonal().is_finite() && b.diagonal() > 0.0);
     let (cx, cy, cz, dx, dy, dz, scale) = match bounds {
         Some(b) => {
             let dx = (b.hi[0] - b.lo[0]).max(0.0);
             let dy = (b.hi[1] - b.lo[1]).max(0.0);
             let dz = (b.hi[2] - b.lo[2]).max(0.0);
-            let scale = if list.dim == 2 { dx.max(dz) } else { dx.max(dy).max(dz) }.max(1e-12);
+            let scale = if list.dim == 2 {
+                dx.max(dz)
+            } else {
+                dx.max(dy).max(dz)
+            }
+            .max(1e-12);
             (
                 round_clean(0.5 * (b.lo[0] + b.hi[0])),
                 round_clean(0.5 * (b.lo[1] + b.hi[1])),
@@ -1628,133 +2070,288 @@ fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>) -> Option<
     let hz = round_clean(0.25 * if dz > 0.0 { dz } else { scale });
     let has_bounds = bounds.is_some();
     let r_def = round_clean(0.2 * scale);
-    let tol_def = if has_bounds && scale < 1e-4 { round_clean(scale * 1e-3) } else { 50e-9 };
+    let tol_def = if has_bounds && scale < 1e-4 {
+        round_clean(scale * 1e-3)
+    } else {
+        50e-9
+    };
 
     Some(match kind {
         "Rect" => {
             if has_bounds {
-                Op::Rect { min: e2(round_clean(cx - hx), round_clean(cz - hz)), max: e2(round_clean(cx + hx), round_clean(cz + hz)) }
+                Op::Rect {
+                    min: e2(round_clean(cx - hx), round_clean(cz - hz)),
+                    max: e2(round_clean(cx + hx), round_clean(cz + hz)),
+                }
             } else {
-                Op::Rect { min: e2(0.0, 0.0), max: e2(1.0, 1.0) }
+                Op::Rect {
+                    min: e2(0.0, 0.0),
+                    max: e2(1.0, 1.0),
+                }
             }
         }
         "RoundedRect" => {
             if has_bounds {
                 let cr = round_clean(0.2 * hx.min(hz));
-                Op::RoundedRect { min: e2(round_clean(cx - hx), round_clean(cz - hz)), max: e2(round_clean(cx + hx), round_clean(cz + hz)), r: Expr::Num(cr) }
+                Op::RoundedRect {
+                    min: e2(round_clean(cx - hx), round_clean(cz - hz)),
+                    max: e2(round_clean(cx + hx), round_clean(cz + hz)),
+                    r: Expr::Num(cr),
+                }
             } else {
-                Op::RoundedRect { min: e2(0.0, 0.0), max: e2(1.0, 1.0), r: Expr::Num(0.1) }
+                Op::RoundedRect {
+                    min: e2(0.0, 0.0),
+                    max: e2(1.0, 1.0),
+                    r: Expr::Num(0.1),
+                }
             }
         }
         "Circle" => {
             if has_bounds {
-                Op::Circle { center: e2(cx, cz), r: Expr::Num(r_def) }
+                Op::Circle {
+                    center: e2(cx, cz),
+                    r: Expr::Num(r_def),
+                }
             } else {
-                Op::Circle { center: e2(0.5, 0.5), r: Expr::Num(0.25) }
+                Op::Circle {
+                    center: e2(0.5, 0.5),
+                    r: Expr::Num(0.25),
+                }
             }
         }
         "Ellipse" => {
             if has_bounds {
-                Op::Ellipse { center: e2(cx, cz), radii: e2(round_clean(0.3 * scale), round_clean(0.15 * scale)), angle_deg: Expr::Num(0.0) }
+                Op::Ellipse {
+                    center: e2(cx, cz),
+                    radii: e2(round_clean(0.3 * scale), round_clean(0.15 * scale)),
+                    angle_deg: Expr::Num(0.0),
+                }
             } else {
-                Op::Ellipse { center: e2(0.5, 0.5), radii: e2(0.4, 0.2), angle_deg: Expr::Num(0.0) }
+                Op::Ellipse {
+                    center: e2(0.5, 0.5),
+                    radii: e2(0.4, 0.2),
+                    angle_deg: Expr::Num(0.0),
+                }
             }
         }
         "Polygon" => {
             if has_bounds {
                 Op::Polygon {
-                    pts: vec![e2(round_clean(cx - hx), round_clean(cz - hz)), e2(round_clean(cx + hx), round_clean(cz - hz)), e2(cx, round_clean(cz + hz))],
+                    pts: vec![
+                        e2(round_clean(cx - hx), round_clean(cz - hz)),
+                        e2(round_clean(cx + hx), round_clean(cz - hz)),
+                        e2(cx, round_clean(cz + hz)),
+                    ],
                     names: vec![],
                 }
             } else {
-                Op::Polygon { pts: vec![e2(0.0, 0.0), e2(1.0, 0.0), e2(0.5, 1.0)], names: vec![] }
+                Op::Polygon {
+                    pts: vec![e2(0.0, 0.0), e2(1.0, 0.0), e2(0.5, 1.0)],
+                    names: vec![],
+                }
             }
         }
         "Polygons" => {
             if has_bounds {
                 Op::Polygons {
-                    polygons: vec![vec![e2(round_clean(cx - hx), round_clean(cz - hz)), e2(round_clean(cx + hx), round_clean(cz - hz)), e2(cx, round_clean(cz + hz))]],
+                    polygons: vec![vec![
+                        e2(round_clean(cx - hx), round_clean(cz - hz)),
+                        e2(round_clean(cx + hx), round_clean(cz - hz)),
+                        e2(cx, round_clean(cz + hz)),
+                    ]],
                     holes: vec![],
                     simplify_tol: Expr::Num(tol_def),
                     min_hole_area: Expr::Num(0.0),
                     arc_tol: Expr::Num(0.0),
                 }
             } else {
-                Op::Polygons { polygons: vec![vec![e2(0.0, 0.0), e2(1.0, 0.0), e2(0.5, 1.0)]], holes: vec![], simplify_tol: Expr::Num(50e-9), min_hole_area: Expr::Num(0.0), arc_tol: Expr::Num(0.0) }
+                Op::Polygons {
+                    polygons: vec![vec![e2(0.0, 0.0), e2(1.0, 0.0), e2(0.5, 1.0)]],
+                    holes: vec![],
+                    simplify_tol: Expr::Num(50e-9),
+                    min_hole_area: Expr::Num(0.0),
+                    arc_tol: Expr::Num(0.0),
+                }
             }
         }
         "Box" => {
             if has_bounds {
                 Op::Box {
-                    min: [Expr::Num(round_clean(cx - hx)), Expr::Num(round_clean(cy - hy)), Expr::Num(round_clean(cz - hz))],
-                    max: [Expr::Num(round_clean(cx + hx)), Expr::Num(round_clean(cy + hy)), Expr::Num(round_clean(cz + hz))],
+                    min: [
+                        Expr::Num(round_clean(cx - hx)),
+                        Expr::Num(round_clean(cy - hy)),
+                        Expr::Num(round_clean(cz - hz)),
+                    ],
+                    max: [
+                        Expr::Num(round_clean(cx + hx)),
+                        Expr::Num(round_clean(cy + hy)),
+                        Expr::Num(round_clean(cz + hz)),
+                    ],
                 }
             } else {
-                Op::Box { min: three(0.0), max: three(1.0) }
+                Op::Box {
+                    min: three(0.0),
+                    max: three(1.0),
+                }
             }
         }
         "Cylinder" => {
             if has_bounds {
-                Op::Cylinder { base: [Expr::Num(cx), Expr::Num(cy), Expr::Num(round_clean(cz - hz))], axis: Axis::Z, r: Expr::Num(r_def), h: Expr::Num(round_clean(2.0 * hz)) }
+                Op::Cylinder {
+                    base: [
+                        Expr::Num(cx),
+                        Expr::Num(cy),
+                        Expr::Num(round_clean(cz - hz)),
+                    ],
+                    axis: Axis::Z,
+                    r: Expr::Num(r_def),
+                    h: Expr::Num(round_clean(2.0 * hz)),
+                }
             } else {
-                Op::Cylinder { base: [Expr::Num(0.5), Expr::Num(0.5), Expr::Num(0.0)], axis: Axis::Z, r: Expr::Num(0.25), h: Expr::Num(1.0) }
+                Op::Cylinder {
+                    base: [Expr::Num(0.5), Expr::Num(0.5), Expr::Num(0.0)],
+                    axis: Axis::Z,
+                    r: Expr::Num(0.25),
+                    h: Expr::Num(1.0),
+                }
             }
         }
         "Cone" => {
             if has_bounds {
-                Op::Cone { base: [Expr::Num(cx), Expr::Num(cy), Expr::Num(round_clean(cz - hz))], axis: Axis::Z, r0: Expr::Num(round_clean(0.25 * scale)), r1: Expr::Num(round_clean(0.1 * scale)), h: Expr::Num(round_clean(2.0 * hz)) }
+                Op::Cone {
+                    base: [
+                        Expr::Num(cx),
+                        Expr::Num(cy),
+                        Expr::Num(round_clean(cz - hz)),
+                    ],
+                    axis: Axis::Z,
+                    r0: Expr::Num(round_clean(0.25 * scale)),
+                    r1: Expr::Num(round_clean(0.1 * scale)),
+                    h: Expr::Num(round_clean(2.0 * hz)),
+                }
             } else {
-                Op::Cone { base: [Expr::Num(0.5), Expr::Num(0.5), Expr::Num(0.0)], axis: Axis::Z, r0: Expr::Num(0.3), r1: Expr::Num(0.1), h: Expr::Num(1.0) }
+                Op::Cone {
+                    base: [Expr::Num(0.5), Expr::Num(0.5), Expr::Num(0.0)],
+                    axis: Axis::Z,
+                    r0: Expr::Num(0.3),
+                    r1: Expr::Num(0.1),
+                    h: Expr::Num(1.0),
+                }
             }
         }
         "Sphere" => {
             if has_bounds {
-                Op::Sphere { center: [Expr::Num(cx), Expr::Num(cy), Expr::Num(cz)], r: Expr::Num(r_def) }
+                Op::Sphere {
+                    center: [Expr::Num(cx), Expr::Num(cy), Expr::Num(cz)],
+                    r: Expr::Num(r_def),
+                }
             } else {
-                Op::Sphere { center: three(0.5), r: Expr::Num(0.25) }
+                Op::Sphere {
+                    center: three(0.5),
+                    r: Expr::Num(0.25),
+                }
             }
         }
         "Torus" => {
             if has_bounds {
-                Op::Torus { center: [Expr::Num(cx), Expr::Num(cy), Expr::Num(cz)], axis: Axis::Z, major: Expr::Num(round_clean(0.3 * scale)), minor: Expr::Num(round_clean(0.1 * scale)) }
+                Op::Torus {
+                    center: [Expr::Num(cx), Expr::Num(cy), Expr::Num(cz)],
+                    axis: Axis::Z,
+                    major: Expr::Num(round_clean(0.3 * scale)),
+                    minor: Expr::Num(round_clean(0.1 * scale)),
+                }
             } else {
-                Op::Torus { center: three(0.5), axis: Axis::Z, major: Expr::Num(0.3), minor: Expr::Num(0.1) }
+                Op::Torus {
+                    center: three(0.5),
+                    axis: Axis::Z,
+                    major: Expr::Num(0.3),
+                    minor: Expr::Num(0.1),
+                }
             }
         }
-        "Extrude" => Op::Extrude { profile: last?, axis: Axis::Y, from: Expr::Num(0.0), to: Expr::Num(round_clean(scale)), taper_deg: None },
-        "Revolve" => Op::Revolve { profile: last?, axis: Axis::Z, center: zero3() },
+        "Extrude" => Op::Extrude {
+            profile: last?,
+            axis: Axis::Y,
+            from: Expr::Num(0.0),
+            to: Expr::Num(round_clean(scale)),
+            taper_deg: None,
+        },
+        "Revolve" => Op::Revolve {
+            profile: last?,
+            axis: Axis::Z,
+            center: zero3(),
+        },
         "Sweep" => Op::Sweep {
             profile: last?,
-            spine: vec![SpineSeg::line((0.0, 0.0, 0.0), (0.0, 0.0, if has_bounds { round_clean(scale) } else { 1.0 }))],
+            spine: vec![SpineSeg::line(
+                (0.0, 0.0, 0.0),
+                (0.0, 0.0, if has_bounds { round_clean(scale) } else { 1.0 }),
+            )],
             up: None,
             closed: false,
         },
         "Loft" => Op::Loft {
             sections: vec![
                 LoftSection::at(before?, (0.0, 0.0, 0.0)),
-                LoftSection::at(last?, (0.0, 0.0, if has_bounds { round_clean(scale) } else { 1.0 })),
+                LoftSection::at(
+                    last?,
+                    (0.0, 0.0, if has_bounds { round_clean(scale) } else { 1.0 }),
+                ),
             ],
             axis: Some(Axis::Z),
             interp: LoftInterp::CatmullRom,
         },
-        "Sheet" => Op::Sheet { input: last?, z: Expr::Num(if has_bounds { cz } else { 0.0 }), thickness: Expr::Num(0.0), etch_depth: Expr::Num(0.0) },
-        "Union" => Op::Union { ids: vec![before?, last?] },
-        "Intersect" => Op::Intersect { ids: vec![before?, last?] },
-        "Difference" => Op::Difference { a: before?, b: vec![last?] },
-        "Transform" => Op::Transform { input: last?, steps: vec![TStep::Translate(zero3())] },
+        "Sheet" => Op::Sheet {
+            input: last?,
+            z: Expr::Num(if has_bounds { cz } else { 0.0 }),
+            thickness: Expr::Num(0.0),
+            etch_depth: Expr::Num(0.0),
+        },
+        "Union" => Op::Union {
+            ids: vec![before?, last?],
+        },
+        "Intersect" => Op::Intersect {
+            ids: vec![before?, last?],
+        },
+        "Difference" => Op::Difference {
+            a: before?,
+            b: vec![last?],
+        },
+        "Transform" => Op::Transform {
+            input: last?,
+            steps: vec![TStep::Translate(zero3())],
+        },
         "Pattern" => Op::Pattern {
             input: last?,
-            kind: PatternKind::Linear { step: [Expr::Num(if has_bounds { round_clean(0.5 * scale) } else { 1.0 }), Expr::Num(0.0), Expr::Num(0.0)] },
+            kind: PatternKind::Linear {
+                step: [
+                    Expr::Num(if has_bounds {
+                        round_clean(0.5 * scale)
+                    } else {
+                        1.0
+                    }),
+                    Expr::Num(0.0),
+                    Expr::Num(0.0),
+                ],
+            },
             n: Expr::Num(3.0),
         },
         "Overlay" => {
-            let regions = list
-                .features[..pos]
+            let regions = list.features[..pos]
                 .iter()
                 .filter(|f| !is_post_op(&f.op))
-                .map(|f| RegionDef { name: f.name.clone(), input: f.id, kind: RegionKind::Material, pinned_id: None })
+                .map(|f| RegionDef {
+                    name: f.name.clone(),
+                    input: f.id,
+                    kind: RegionKind::Material,
+                    pinned_id: None,
+                })
                 .collect();
-            Op::Overlay { regions, pins: vec![], naming: NameScheme::Feature }
+            Op::Overlay {
+                regions,
+                pins: vec![],
+                naming: NameScheme::Feature,
+            }
         }
         "Pml" => Op::Pml {
             window: None,
@@ -1769,12 +2366,28 @@ fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>) -> Option<
             axis: None,
             layer_grading: Some(Expr::Num(2.0)),
         },
-        "Size" => Op::Size { sel: Selector::parse("outer").ok()?, h: Some(Expr::Num(round_clean(0.1 * scale))), max_deviation: None, min_layers: None },
-        "Tag" => Op::Tag { sel: Selector::parse("outer").ok()?, name: "tag".into() },
-        "Cut" => Op::Cut { normal: [Expr::Num(1.0), Expr::Num(0.0), Expr::Num(0.0)], offset: Expr::Num(if has_bounds { cx } else { 0.0 }), keep: Keep::Above },
+        "Size" => Op::Size {
+            sel: Selector::parse("outer").ok()?,
+            h: Some(Expr::Num(round_clean(0.1 * scale))),
+            max_deviation: None,
+            min_layers: None,
+        },
+        "Tag" => Op::Tag {
+            sel: Selector::parse("outer").ok()?,
+            name: "tag".into(),
+        },
+        "Cut" => Op::Cut {
+            normal: [Expr::Num(1.0), Expr::Num(0.0), Expr::Num(0.0)],
+            offset: Expr::Num(if has_bounds { cx } else { 0.0 }),
+            keep: Keep::Above,
+        },
         "Periodic" => {
             let (lo_x, hi_x, span_x) = match bounds {
-                Some(b) if b.hi[0] > b.lo[0] => (round_clean(b.lo[0]), round_clean(b.hi[0]), round_clean(b.hi[0] - b.lo[0])),
+                Some(b) if b.hi[0] > b.lo[0] => (
+                    round_clean(b.lo[0]),
+                    round_clean(b.hi[0]),
+                    round_clean(b.hi[0] - b.lo[0]),
+                ),
                 _ => (0.0, 1.0, 1.0),
             };
             Op::Periodic {
@@ -1788,7 +2401,19 @@ fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>) -> Option<
 }
 
 fn is_3d_kind(kind: &str) -> bool {
-    matches!(kind, "Box" | "Cylinder" | "Cone" | "Sphere" | "Torus" | "Extrude" | "Revolve" | "Sweep" | "Loft" | "Sheet")
+    matches!(
+        kind,
+        "Box"
+            | "Cylinder"
+            | "Cone"
+            | "Sphere"
+            | "Torus"
+            | "Extrude"
+            | "Revolve"
+            | "Sweep"
+            | "Loft"
+            | "Sheet"
+    )
 }
 
 /// Short glyph badge for an `Op` variant. Exhaustive across all 27 variants.
@@ -1827,42 +2452,142 @@ fn op_glyph(op: &Op) -> &'static str {
 /// Concise human-readable summary for all 27 `Op` variants.
 fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
     let v = |e: &Expr| e.source();
-    let nm = |id: FeatureId| names.get(&id).map(String::as_str).unwrap_or("?").to_string();
+    let nm = |id: FeatureId| {
+        names
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or("?")
+            .to_string()
+    };
     match op {
-        Op::Rect { min, max } => format!("({}, {}) to ({}, {})", v(&min[0]), v(&min[1]), v(&max[0]), v(&max[1])),
-        Op::RoundedRect { min, max, r } => format!("({}, {}) to ({}, {}), r {}", v(&min[0]), v(&min[1]), v(&max[0]), v(&max[1]), v(r)),
+        Op::Rect { min, max } => format!(
+            "({}, {}) to ({}, {})",
+            v(&min[0]),
+            v(&min[1]),
+            v(&max[0]),
+            v(&max[1])
+        ),
+        Op::RoundedRect { min, max, r } => format!(
+            "({}, {}) to ({}, {}), r {}",
+            v(&min[0]),
+            v(&min[1]),
+            v(&max[0]),
+            v(&max[1]),
+            v(r)
+        ),
         Op::Circle { center, r } => format!("r {} at ({}, {})", v(r), v(&center[0]), v(&center[1])),
-        Op::Ellipse { center, radii, angle_deg } => {
+        Op::Ellipse {
+            center,
+            radii,
+            angle_deg,
+        } => {
             if *angle_deg == Expr::Num(0.0) {
-                format!("({}, {}) at ({}, {})", v(&radii[0]), v(&radii[1]), v(&center[0]), v(&center[1]))
+                format!(
+                    "({}, {}) at ({}, {})",
+                    v(&radii[0]),
+                    v(&radii[1]),
+                    v(&center[0]),
+                    v(&center[1])
+                )
             } else {
-                format!("({}, {}) at ({}, {}), {}°", v(&radii[0]), v(&radii[1]), v(&center[0]), v(&center[1]), v(angle_deg))
+                format!(
+                    "({}, {}) at ({}, {}), {}°",
+                    v(&radii[0]),
+                    v(&radii[1]),
+                    v(&center[0]),
+                    v(&center[1]),
+                    v(angle_deg)
+                )
             }
         }
         Op::Polygon { pts, .. } => crate::fmt::plural(pts.len(), "point"),
-        Op::Polygons { polygons, holes, .. } => {
+        Op::Polygons {
+            polygons, holes, ..
+        } => {
             if holes.is_empty() {
                 crate::fmt::plural(polygons.len(), "ring")
             } else {
-                format!("{}, {}", crate::fmt::plural(polygons.len(), "ring"), crate::fmt::plural(holes.len(), "hole"))
+                format!(
+                    "{}, {}",
+                    crate::fmt::plural(polygons.len(), "ring"),
+                    crate::fmt::plural(holes.len(), "hole")
+                )
             }
         }
-        Op::Box { min, max } => format!("({}, {}, {}) to ({}, {}, {})", v(&min[0]), v(&min[1]), v(&min[2]), v(&max[0]), v(&max[1]), v(&max[2])),
-        Op::Cylinder { base, axis, r, h } => format!("r {}, h {} along {} at ({}, {}, {})", v(r), v(h), axis.name(), v(&base[0]), v(&base[1]), v(&base[2])),
-        Op::Cone { axis, r0, r1, h, .. } => format!("r {}→{}, h {} along {}", v(r0), v(r1), v(h), axis.name()),
-        Op::Sphere { center, r } => format!("r {} at ({}, {}, {})", v(r), v(&center[0]), v(&center[1]), v(&center[2])),
-        Op::Torus { center, axis, major, minor } => format!("R {}, r {} along {} at ({}, {}, {})", v(major), v(minor), axis.name(), v(&center[0]), v(&center[1]), v(&center[2])),
-        Op::Extrude { profile, axis, from, to, taper_deg } => {
-            let base = format!("{} along {}: {} to {}", nm(*profile), axis.name(), v(from), v(to));
+        Op::Box { min, max } => format!(
+            "({}, {}, {}) to ({}, {}, {})",
+            v(&min[0]),
+            v(&min[1]),
+            v(&min[2]),
+            v(&max[0]),
+            v(&max[1]),
+            v(&max[2])
+        ),
+        Op::Cylinder { base, axis, r, h } => format!(
+            "r {}, h {} along {} at ({}, {}, {})",
+            v(r),
+            v(h),
+            axis.name(),
+            v(&base[0]),
+            v(&base[1]),
+            v(&base[2])
+        ),
+        Op::Cone {
+            axis, r0, r1, h, ..
+        } => format!("r {}→{}, h {} along {}", v(r0), v(r1), v(h), axis.name()),
+        Op::Sphere { center, r } => format!(
+            "r {} at ({}, {}, {})",
+            v(r),
+            v(&center[0]),
+            v(&center[1]),
+            v(&center[2])
+        ),
+        Op::Torus {
+            center,
+            axis,
+            major,
+            minor,
+        } => format!(
+            "R {}, r {} along {} at ({}, {}, {})",
+            v(major),
+            v(minor),
+            axis.name(),
+            v(&center[0]),
+            v(&center[1]),
+            v(&center[2])
+        ),
+        Op::Extrude {
+            profile,
+            axis,
+            from,
+            to,
+            taper_deg,
+        } => {
+            let base = format!(
+                "{} along {}: {} to {}",
+                nm(*profile),
+                axis.name(),
+                v(from),
+                v(to)
+            );
             match taper_deg {
                 Some(t) => format!("{base}, taper {}°", v(t)),
                 None => base,
             }
         }
         Op::Revolve { profile, axis, .. } => format!("{} about {}", nm(*profile), axis.name()),
-        Op::Sweep { profile, spine, .. } => format!("{} along {} seg(s)", nm(*profile), spine.len()),
-        Op::Loft { sections, interp, .. } => format!("{} sections ({interp:?})", sections.len()),
-        Op::Sheet { input, z, thickness, .. } => {
+        Op::Sweep { profile, spine, .. } => {
+            format!("{} along {} seg(s)", nm(*profile), spine.len())
+        }
+        Op::Loft {
+            sections, interp, ..
+        } => format!("{} sections ({interp:?})", sections.len()),
+        Op::Sheet {
+            input,
+            z,
+            thickness,
+            ..
+        } => {
             if *thickness == Expr::Num(0.0) {
                 format!("{} at z = {}", nm(*input), v(z))
             } else {
@@ -1914,19 +2639,33 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             if b.is_empty() {
                 format!("{} − (none)", nm(*a))
             } else {
-                format!("{} − {}", nm(*a), b.iter().map(|&id| nm(id)).collect::<Vec<_>>().join(", "))
+                format!(
+                    "{} − {}",
+                    nm(*a),
+                    b.iter().map(|&id| nm(id)).collect::<Vec<_>>().join(", ")
+                )
             }
         }
         Op::Overlay { regions, .. } => {
             if regions.is_empty() {
                 "0 regions".into()
             } else if regions.len() <= 4 {
-                regions.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
+                regions
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             } else {
                 crate::fmt::plural(regions.len(), "region")
             }
         }
-        Op::Pml { mode, coord, thickness, layers, .. } => {
+        Op::Pml {
+            mode,
+            coord,
+            thickness,
+            layers,
+            ..
+        } => {
             let m = match mode {
                 PmlGrowMode::Inward => "inward",
                 PmlGrowMode::Outward => "outward",
@@ -1939,15 +2678,30 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             };
             format!("{m}, {c}, t={}, n={}", v(thickness), v(layers))
         }
-        Op::Cut { normal, offset, keep } => {
+        Op::Cut {
+            normal,
+            offset,
+            keep,
+        } => {
             let k = match keep {
                 Keep::Above => "above",
                 Keep::Below => "below",
             };
-            format!("n=({}, {}, {}), d={}, {k}", v(&normal[0]), v(&normal[1]), v(&normal[2]), v(offset))
+            format!(
+                "n=({}, {}, {}), d={}, {k}",
+                v(&normal[0]),
+                v(&normal[1]),
+                v(&normal[2]),
+                v(offset)
+            )
         }
         Op::Periodic { sel_a, sel_b, .. } => format!("{sel_a} ↔ {sel_b}"),
-        Op::Size { sel, h, max_deviation, min_layers } => {
+        Op::Size {
+            sel,
+            h,
+            max_deviation,
+            min_layers,
+        } => {
             let mut parts = Vec::new();
             if let Some(h) = h {
                 parts.push(format!("h={}", v(h)));
@@ -1971,10 +2725,20 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
 /// Returns true when a feature is missing a required operand or has a broken reference.
 fn needs_operand(op: &Op, prior_ids: &HashSet<FeatureId>) -> bool {
     match op {
-        Op::Union { ids } | Op::Intersect { ids } => ids.len() < 2 || ids.iter().any(|id| !prior_ids.contains(id)),
-        Op::Difference { a, b } => !prior_ids.contains(a) || b.is_empty() || b.iter().any(|id| !prior_ids.contains(id)),
-        Op::Overlay { regions, .. } => regions.is_empty() || regions.iter().any(|r| !prior_ids.contains(&r.input)),
-        Op::Pml { mode: PmlGrowMode::Inward, window, .. } => window.is_none_or(|w| !prior_ids.contains(&w)),
+        Op::Union { ids } | Op::Intersect { ids } => {
+            ids.len() < 2 || ids.iter().any(|id| !prior_ids.contains(id))
+        }
+        Op::Difference { a, b } => {
+            !prior_ids.contains(a) || b.is_empty() || b.iter().any(|id| !prior_ids.contains(id))
+        }
+        Op::Overlay { regions, .. } => {
+            regions.is_empty() || regions.iter().any(|r| !prior_ids.contains(&r.input))
+        }
+        Op::Pml {
+            mode: PmlGrowMode::Inward,
+            window,
+            ..
+        } => window.is_none_or(|w| !prior_ids.contains(&w)),
         _ => op.inputs().iter().any(|id| !prior_ids.contains(id)),
     }
 }
@@ -1996,7 +2760,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-fn closest_candidates<'a>(query: &str, pool: impl IntoIterator<Item = &'a str>, limit: usize) -> Vec<String> {
+fn closest_candidates<'a>(
+    query: &str,
+    pool: impl IntoIterator<Item = &'a str>,
+    limit: usize,
+) -> Vec<String> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Vec::new();
@@ -2008,22 +2776,40 @@ fn closest_candidates<'a>(query: &str, pool: impl IntoIterator<Item = &'a str>, 
             continue;
         }
         let il = item.to_lowercase();
-        let bonus = if il.starts_with(&q) || il.contains(&q) || q.contains(&il) { 0 } else { 100 };
+        let bonus = if il.starts_with(&q) || il.contains(&q) || q.contains(&il) {
+            0
+        } else {
+            100
+        };
         scored.push((bonus + edit_distance(&q, &il), item));
     }
     scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    scored.into_iter().take(limit).map(|(_, s)| s.to_string()).collect()
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, s)| s.to_string())
+        .collect()
 }
 
 /// Extracts quoted unknown token from a selector/region warning like `feature 'x': 'cor' matches nothing`.
 fn extract_missing_token(w: &str) -> Option<&str> {
-    let rest = if let Some((_, after)) = w.split_once("': ") { after } else { w };
+    let rest = if let Some((_, after)) = w.split_once("': ") {
+        after
+    } else {
+        w
+    };
     let after_q = rest.strip_prefix('\'')?;
     let end = after_q.find('\'')?;
     Some(&after_q[..end])
 }
 
-fn apply_suggestion(op: &mut Op, missing: &str, cand: &str, ev: Option<&Evaluated>, region_only: bool) -> bool {
+fn apply_suggestion(
+    op: &mut Op,
+    missing: &str,
+    cand: &str,
+    ev: Option<&Evaluated>,
+    region_only: bool,
+) -> bool {
     let parse_sel = || {
         if region_only {
             Selector::parse(&format!("region({cand})")).or_else(|_| Selector::parse(cand))
@@ -2040,8 +2826,10 @@ fn apply_suggestion(op: &mut Op, missing: &str, cand: &str, ev: Option<&Evaluate
         }
         Op::Periodic { sel_a, sel_b, .. } => {
             if let Ok(s) = parse_sel() {
-                let a_empty = ev.is_some_and(|e| e.resolve(sel_a).is_ok_and(|r| r.set.ids.is_empty()));
-                let b_empty = ev.is_some_and(|e| e.resolve(sel_b).is_ok_and(|r| r.set.ids.is_empty()));
+                let a_empty =
+                    ev.is_some_and(|e| e.resolve(sel_a).is_ok_and(|r| r.set.ids.is_empty()));
+                let b_empty =
+                    ev.is_some_and(|e| e.resolve(sel_b).is_ok_and(|r| r.set.ids.is_empty()));
                 if a_empty || sel_a.to_string().contains(missing) {
                     *sel_a = s;
                     return true;
@@ -2075,7 +2863,10 @@ fn format_id_range(ids: &[i32]) -> String {
     if contiguous {
         format!("{}..{}", ids[0], ids[ids.len() - 1])
     } else if ids.len() <= 5 {
-        ids.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")
+        ids.iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
     } else {
         format!("{}, {}, …, {}", ids[0], ids[1], ids[ids.len() - 1])
     }
@@ -2100,7 +2891,10 @@ fn feature_list_to_nys(list: &FeatureList) -> String {
         }
         s.push_str(&format!("nyx.{cmd}({})\n", parts.join(", ")));
         if f.suppressed {
-            s.push_str(&format!("nyx.suppress_feature(name={:?}, suppressed=True)\n", f.name));
+            s.push_str(&format!(
+                "nyx.suppress_feature(name={:?}, suppressed=True)\n",
+                f.name
+            ));
         }
         for t in &f.tags {
             s.push_str(&format!("nyx.tag_feature(name={:?}, tag={t:?})\n", f.name));
@@ -2115,11 +2909,18 @@ fn json_to_py(v: &serde_json::Value) -> String {
         serde_json::Value::Bool(b) => if *b { "True" } else { "False" }.into(),
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::Value::Array(a) => format!("[{}]", a.iter().map(json_to_py).collect::<Vec<_>>().join(", ")),
+        serde_json::Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(json_to_py).collect::<Vec<_>>().join(", ")
+        ),
         serde_json::Value::Object(o) => format!(
             "{{{}}}",
             o.iter()
-                .map(|(k, val)| format!("{}: {}", serde_json::to_string(k).unwrap_or_default(), json_to_py(val)))
+                .map(|(k, val)| format!(
+                    "{}: {}",
+                    serde_json::to_string(k).unwrap_or_default(),
+                    json_to_py(val)
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -2175,7 +2976,12 @@ pub(crate) fn duplicate_feature(list: &mut FeatureList, k: usize) -> Option<Feat
     if matches!(src.op, Op::Overlay { .. }) {
         return None;
     }
-    let new_id = list.features.iter().map(|f| f.id).max().map_or(1, |m| m + 1);
+    let new_id = list
+        .features
+        .iter()
+        .map(|f| f.id)
+        .max()
+        .map_or(1, |m| m + 1);
     let mut name = format!("{}_copy", src.name);
     let mut idx = 2usize;
     while list.features.iter().any(|f| f.name == name) {
@@ -2218,7 +3024,10 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("Removed '{}'", removed.name)).color(crate::theme::activity_text(&ctx)));
+                    ui.label(
+                        RichText::new(format!("Removed '{}'", removed.name))
+                            .color(crate::theme::activity_text(&ctx)),
+                    );
                     if ui.small_button("Undo").clicked() {
                         let insert_at = idx.min(list.features.len());
                         list.features.insert(insert_at, removed);
@@ -2235,7 +3044,11 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     let mut feature_warnings: HashMap<FeatureId, Vec<String>> = HashMap::new();
     let mut unmatched_warnings: Vec<String> = Vec::new();
     for w in &st.warnings {
-        if let Some(f) = list.features.iter().find(|f| w.contains(&format!("'{}'", f.name))) {
+        if let Some(f) = list
+            .features
+            .iter()
+            .find(|f| w.contains(&format!("'{}'", f.name)))
+        {
             feature_warnings.entry(f.id).or_default().push(w.clone());
         } else {
             let _ = &feature_names;
@@ -2254,64 +3067,81 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
         );
     });
     let mut rm = None;
-    let usage_counts: Vec<usize> = list.params.iter().map(|p| param_usage_count(list, &p.name)).collect();
+    let usage_counts: Vec<usize> = list
+        .params
+        .iter()
+        .map(|p| param_usage_count(list, &p.name))
+        .collect();
     ui.push_id("geom_params", |ui| {
-        egui::Grid::new("geom_params").num_columns(6).min_col_width(0.0).spacing([6.0, 4.0]).show(ui, |ui| {
-            for (k, p) in list.params.iter_mut().enumerate() {
-                let nid = ui.make_persistent_id(("param_name", k));
-                let nr = ui.add(
-                    TextEdit::singleline(&mut p.name)
-                        .id(nid)
-                        .min_size(egui::vec2(72.0, 28.0))
-                        .desired_width(82.0)
-                        .clip_text(false),
-                );
-                crate::tabs::select_all_on_focus_gain(ui.ctx(), &nr, &p.name);
-                ui.label("=");
-                let param_err = match st.values.get(k).map(|(_, v)| v) {
-                    Some(Err(e)) => Some(e.as_str()),
-                    _ => None,
-                };
-                expr_edit_with_error(ui, ("param_val", k), &mut p.value, param_err, false);
-                ui.scope(|ui| {
-                    ui.set_min_width(84.0);
-                    match st.values.get(k).map(|(_, v)| v) {
-                        Some(Ok(_)) if matches!(p.value, Expr::Num(_)) => {}
-                        Some(Ok(x)) => {
-                            let readout = format!("= {}", crate::fmt::si(*x, "m"));
-                            ui.label(RichText::new(readout).weak().monospace()).on_hover_text(format!("{x:.9e}"));
+        egui::Grid::new("geom_params")
+            .num_columns(6)
+            .min_col_width(0.0)
+            .spacing([6.0, 4.0])
+            .show(ui, |ui| {
+                for (k, p) in list.params.iter_mut().enumerate() {
+                    let nid = ui.make_persistent_id(("param_name", k));
+                    let nr = ui.add(
+                        TextEdit::singleline(&mut p.name)
+                            .id(nid)
+                            .min_size(egui::vec2(72.0, 28.0))
+                            .desired_width(82.0)
+                            .clip_text(false),
+                    );
+                    crate::tabs::select_all_on_focus_gain(ui.ctx(), &nr, &p.name);
+                    ui.label("=");
+                    let param_err = match st.values.get(k).map(|(_, v)| v) {
+                        Some(Err(e)) => Some(e.as_str()),
+                        _ => None,
+                    };
+                    expr_edit_with_error(ui, ("param_val", k), &mut p.value, param_err, false);
+                    ui.scope(|ui| {
+                        ui.set_min_width(84.0);
+                        match st.values.get(k).map(|(_, v)| v) {
+                            Some(Ok(_)) if matches!(p.value, Expr::Num(_)) => {}
+                            Some(Ok(x)) => {
+                                let readout = format!("= {}", crate::fmt::si(*x, "m"));
+                                ui.label(RichText::new(readout).weak().monospace())
+                                    .on_hover_text(format!("{x:.9e}"));
+                            }
+                            Some(Err(_)) => {}
+                            None => {}
                         }
-                        Some(Err(_)) => {}
-                        None => {}
+                    });
+                    let uses = usage_counts.get(k).copied().unwrap_or(0);
+                    let badge_text = if uses == 0 {
+                        "unused".to_string()
+                    } else {
+                        format!("used by {}", crate::fmt::plural(uses, "feature"))
+                    };
+                    crate::kit::chip(ui, badge_text);
+                    if ui.small_button("✕").clicked() {
+                        rm = Some(k);
                     }
-                });
-                let uses = usage_counts.get(k).copied().unwrap_or(0);
-                let badge_text = if uses == 0 {
-                    "unused".to_string()
-                } else {
-                    format!("used by {}", crate::fmt::plural(uses, "feature"))
-                };
-                crate::kit::chip(ui, badge_text);
-                if ui.small_button("✕").clicked() {
-                    rm = Some(k);
+                    ui.end_row();
                 }
-                ui.end_row();
-            }
-        });
+            });
     });
     if let Some(k) = rm {
         list.params.remove(k);
     }
     if ui.small_button("+ parameter").clicked() {
         let n = list.params.len() + 1;
-        list.params.push(Param { name: format!("p{n}"), value: Expr::Num(1.0) });
+        list.params.push(Param {
+            name: format!("p{n}"),
+            value: Expr::Num(1.0),
+        });
     }
 
     // ---- features
     ui.add_space(6.0);
     ui.label(RichText::new("Features").strong());
-    let heads: Vec<(FeatureId, String, bool)> = list.features.iter().map(|f| (f.id, f.name.clone(), is_post_op(&f.op))).collect();
-    let name_map: HashMap<FeatureId, String> = heads.iter().map(|(id, n, _)| (*id, n.clone())).collect();
+    let heads: Vec<(FeatureId, String, bool)> = list
+        .features
+        .iter()
+        .map(|f| (f.id, f.name.clone(), is_post_op(&f.op)))
+        .collect();
+    let name_map: HashMap<FeatureId, String> =
+        heads.iter().map(|(id, n, _)| (*id, n.clone())).collect();
     let used: Vec<FeatureId> = list.features.iter().flat_map(|f| f.op.inputs()).collect();
     let used_by_shape: HashSet<FeatureId> = list
         .features
@@ -2320,10 +3150,19 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
         .flat_map(|f| f.op.inputs())
         .collect();
     // Transitive set of feature IDs used by Overlay (or Pml window)
-    let overlay_idx = list.features.iter().position(|f| matches!(f.op, Op::Overlay { .. }));
+    let overlay_idx = list
+        .features
+        .iter()
+        .position(|f| matches!(f.op, Op::Overlay { .. }));
     let overlay_regions: Vec<(usize, String, FeatureId)> = overlay_idx
         .and_then(|i| match &list.features[i].op {
-            Op::Overlay { regions, .. } => Some(regions.iter().enumerate().map(|(ri, r)| (ri, r.name.clone(), r.input)).collect()),
+            Op::Overlay { regions, .. } => Some(
+                regions
+                    .iter()
+                    .enumerate()
+                    .map(|(ri, r)| (ri, r.name.clone(), r.input))
+                    .collect(),
+            ),
             _ => None,
         })
         .unwrap_or_default();
@@ -2365,15 +3204,25 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
         let f_is_overlay = matches!(f.op, Op::Overlay { .. });
         let f_is_post = is_post_op(&f.op);
         let missing_op = needs_operand(&f.op, &prior_ids);
-        let feat_err = st.error.as_deref().filter(|e| e.contains(&format!("'{f_name}'"))).map(str::to_string);
+        let feat_err = st
+            .error
+            .as_deref()
+            .filter(|e| e.contains(&format!("'{f_name}'")))
+            .map(str::to_string);
         let f_summary = summary(&f.op, &name_map);
         let f_glyph = op_glyph(&f.op);
         let f_warnings = feature_warnings.get(&f_id).cloned().unwrap_or_default();
 
         let header_id = ui.make_persistent_id(("feature_header", f_id));
-        let force_open = st.last_added == Some(f_id) || st.expand_next == Some(f_id) || st.scroll_to_feature == Some(f_id);
+        let force_open = st.last_added == Some(f_id)
+            || st.expand_next == Some(f_id)
+            || st.scroll_to_feature == Some(f_id);
         let default_open = n_features <= 4 || force_open;
-        let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), header_id, default_open);
+        let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            header_id,
+            default_open,
+        );
         if force_open {
             cs.set_open(true);
         }
@@ -2382,11 +3231,20 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
         let ext_sel = st.ext_selected_feature == Some(f_id);
         let self_sel = st.selected_feature == Some(f_id);
         let (card_fill, card_stroke) = if feat_err.is_some() {
-            (crate::theme::card(&ctx), Stroke::new(1.5, crate::theme::danger(&ctx)))
+            (
+                crate::theme::card(&ctx),
+                Stroke::new(1.5, crate::theme::danger(&ctx)),
+            )
         } else if ext_sel || self_sel {
-            (crate::theme::tint(&ctx), Stroke::new(1.5, crate::theme::accent(&ctx)))
+            (
+                crate::theme::tint(&ctx),
+                Stroke::new(1.5, crate::theme::accent(&ctx)),
+            )
         } else {
-            (crate::theme::card(&ctx), Stroke::new(1.0, crate::theme::line(&ctx)))
+            (
+                crate::theme::card(&ctx),
+                Stroke::new(1.0, crate::theme::line(&ctx)),
+            )
         };
 
         let frame_resp = egui::Frame::new()
@@ -2400,11 +3258,20 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                 let line1_resp = ui
                     .horizontal(|ui| {
                         cs.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
-                        let badge_col = if f_suppressed { crate::theme::muted(&ctx) } else { crate::theme::accent(&ctx) };
+                        let badge_col = if f_suppressed {
+                            crate::theme::muted(&ctx)
+                        } else {
+                            crate::theme::accent(&ctx)
+                        };
                         ui.label(RichText::new(f_glyph).color(badge_col).strong());
-                        let name_color = if f_suppressed { crate::theme::muted(&ctx) } else { crate::theme::text(&ctx) };
+                        let name_color = if f_suppressed {
+                            crate::theme::muted(&ctx)
+                        } else {
+                            crate::theme::text(&ctx)
+                        };
                         let name_resp = ui.add(
-                            egui::Label::new(RichText::new(&f_name).strong().color(name_color)).sense(egui::Sense::click()),
+                            egui::Label::new(RichText::new(&f_name).strong().color(name_color))
+                                .sense(egui::Sense::click()),
                         );
                         if name_resp.clicked() {
                             cs.toggle(ui);
@@ -2419,7 +3286,12 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                                 .corner_radius(6)
                                 .inner_margin(egui::Margin::symmetric(6, 1))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("error").small().color(crate::theme::danger(&ctx))).on_hover_text(err);
+                                    ui.label(
+                                        RichText::new("error")
+                                            .small()
+                                            .color(crate::theme::danger(&ctx)),
+                                    )
+                                    .on_hover_text(err);
                                 });
                         } else if missing_op {
                             egui::Frame::new()
@@ -2427,37 +3299,76 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                                 .corner_radius(6)
                                 .inner_margin(egui::Margin::symmetric(6, 1))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("needs operand").small().color(crate::theme::activity_text(&ctx)));
+                                    ui.label(
+                                        RichText::new("needs operand")
+                                            .small()
+                                            .color(crate::theme::activity_text(&ctx)),
+                                    );
                                 });
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").on_hover_text("Remove feature").clicked() {
+                            if ui
+                                .small_button("✕")
+                                .on_hover_text("Remove feature")
+                                .clicked()
+                            {
                                 remove = Some(k);
                             }
-                            if ui.add_enabled(k + 1 < n_features, egui::Button::new("↓").small()).on_hover_text("Move down").clicked() {
+                            if ui
+                                .add_enabled(k + 1 < n_features, egui::Button::new("↓").small())
+                                .on_hover_text("Move down")
+                                .clicked()
+                            {
                                 move_by = Some((k, 1));
                             }
-                            if ui.add_enabled(k > 0, egui::Button::new("↑").small()).on_hover_text("Move up").clicked() {
+                            if ui
+                                .add_enabled(k > 0, egui::Button::new("↑").small())
+                                .on_hover_text("Move up")
+                                .clicked()
+                            {
                                 move_by = Some((k, -1));
                             }
                             let mut on = !f.suppressed;
-                            if ui.checkbox(&mut on, "").on_hover_text("Active / suppressed").changed() {
+                            if ui
+                                .checkbox(&mut on, "")
+                                .on_hover_text("Active / suppressed")
+                                .changed()
+                            {
                                 f.suppressed = !on;
                             }
                             ui.menu_button("⋯", |ui| {
-                                if ui.add_enabled(!f_is_overlay, egui::Button::new("Duplicate feature")).clicked() {
+                                if ui
+                                    .add_enabled(
+                                        !f_is_overlay,
+                                        egui::Button::new("Duplicate feature"),
+                                    )
+                                    .clicked()
+                                {
                                     duplicate = Some(k);
                                     ui.close();
                                 }
-                                if ui.button(if f_suppressed { "Enable feature" } else { "Suppress feature" }).clicked() {
+                                if ui
+                                    .button(if f_suppressed {
+                                        "Enable feature"
+                                    } else {
+                                        "Suppress feature"
+                                    })
+                                    .clicked()
+                                {
                                     toggle_suppress = Some(k);
                                     ui.close();
                                 }
-                                if ui.add_enabled(k > 0, egui::Button::new("Move up")).clicked() {
+                                if ui
+                                    .add_enabled(k > 0, egui::Button::new("Move up"))
+                                    .clicked()
+                                {
                                     move_by = Some((k, -1));
                                     ui.close();
                                 }
-                                if ui.add_enabled(k + 1 < n_features, egui::Button::new("Move down")).clicked() {
+                                if ui
+                                    .add_enabled(k + 1 < n_features, egui::Button::new("Move down"))
+                                    .clicked()
+                                {
                                     move_by = Some((k, 1));
                                     ui.close();
                                 }
@@ -2508,13 +3419,21 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                     }
                     if matches!(
                         f.op,
-                        Op::Union { .. } | Op::Intersect { .. } | Op::Difference { .. } | Op::Transform { .. } | Op::Pattern { .. }
+                        Op::Union { .. }
+                            | Op::Intersect { .. }
+                            | Op::Difference { .. }
+                            | Op::Transform { .. }
+                            | Op::Pattern { .. }
                     ) && !f_suppressed
                         && !overlay_used.contains(&f_id)
                     {
                         let inputs = f.op.inputs();
                         for (ri, rname, rin) in &overlay_regions {
-                            if inputs.contains(rin) && ui.small_button(format!("Use {f_name} in region {rname}?")).clicked() {
+                            if inputs.contains(rin)
+                                && ui
+                                    .small_button(format!("Use {f_name} in region {rname}?"))
+                                    .clicked()
+                            {
                                 replace_overlay_region = Some((*ri, f_id));
                             }
                         }
@@ -2524,23 +3443,39 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                 for w in &f_warnings {
                     ui.horizontal_wrapped(|ui| {
                         ui.add_space(22.0);
-                        ui.colored_label(crate::theme::activity_text(&ctx), RichText::new(w).small());
+                        ui.colored_label(
+                            crate::theme::activity_text(&ctx),
+                            RichText::new(w).small(),
+                        );
                         if w.contains("matches nothing") || w.contains("no region with that name") {
                             if let Some(missing) = extract_missing_token(w) {
                                 let region_only = w.contains("no region with that name");
                                 let cands = if region_only {
-                                    closest_candidates(missing, domain_pool.iter().map(String::as_str), 3)
+                                    closest_candidates(
+                                        missing,
+                                        domain_pool.iter().map(String::as_str),
+                                        3,
+                                    )
                                 } else {
                                     closest_candidates(
                                         missing,
-                                        domain_pool.iter().chain(boundary_pool.iter()).map(String::as_str),
+                                        domain_pool
+                                            .iter()
+                                            .chain(boundary_pool.iter())
+                                            .map(String::as_str),
                                         3,
                                     )
                                 };
                                 for cand in cands {
                                     if ui.small_button(format!("Use '{cand}'?")).clicked() {
                                         let ev_ref = st.ev.as_ref();
-                                        let _ = apply_suggestion(&mut f.op, missing, &cand, ev_ref, region_only);
+                                        let _ = apply_suggestion(
+                                            &mut f.op,
+                                            missing,
+                                            &cand,
+                                            ev_ref,
+                                            region_only,
+                                        );
                                     }
                                 }
                             }
@@ -2579,19 +3514,35 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
             });
 
         frame_resp.response.container_context_menu(|ui| {
-            if ui.add_enabled(!f_is_overlay, egui::Button::new("Duplicate feature")).clicked() {
+            if ui
+                .add_enabled(!f_is_overlay, egui::Button::new("Duplicate feature"))
+                .clicked()
+            {
                 duplicate = Some(k);
                 ui.close();
             }
-            if ui.button(if f_suppressed { "Enable feature" } else { "Suppress feature" }).clicked() {
+            if ui
+                .button(if f_suppressed {
+                    "Enable feature"
+                } else {
+                    "Suppress feature"
+                })
+                .clicked()
+            {
                 toggle_suppress = Some(k);
                 ui.close();
             }
-            if ui.add_enabled(k > 0, egui::Button::new("Move up")).clicked() {
+            if ui
+                .add_enabled(k > 0, egui::Button::new("Move up"))
+                .clicked()
+            {
                 move_by = Some((k, -1));
                 ui.close();
             }
-            if ui.add_enabled(k + 1 < n_features, egui::Button::new("Move down")).clicked() {
+            if ui
+                .add_enabled(k + 1 < n_features, egui::Button::new("Move down"))
+                .clicked()
+            {
                 move_by = Some((k, 1));
                 ui.close();
             }
@@ -2616,7 +3567,12 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
         if let Some(ov_i) = overlay_idx {
             if let Op::Overlay { regions, .. } = &mut list.features[ov_i].op {
                 let name = unique_region_name(regions, &f_name);
-                regions.push(RegionDef { name, input: f_id, kind: RegionKind::Material, pinned_id: None });
+                regions.push(RegionDef {
+                    name,
+                    input: f_id,
+                    kind: RegionKind::Material,
+                    pinned_id: None,
+                });
             }
         }
     }
@@ -2647,7 +3603,10 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     if let Some(k) = remove {
         let id = list.features[k].id;
         if used.contains(&id) {
-            st.notice = Some(format!("'{}' is used by another feature; remove or change that one first", list.features[k].name));
+            st.notice = Some(format!(
+                "'{}' is used by another feature; remove or change that one first",
+                list.features[k].name
+            ));
             notice_set = true;
         } else {
             let removed = list.features.remove(k);
@@ -2667,7 +3626,10 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     }
 
     // ---- + add feature menu
-    let has_overlay = list.features.iter().any(|f| matches!(f.op, Op::Overlay { .. }));
+    let has_overlay = list
+        .features
+        .iter()
+        .any(|f| matches!(f.op, Op::Overlay { .. }));
     let was_open = st.add_menu_open;
     st.add_menu_open = false;
     let mut visible_groups: Vec<(&str, Vec<&str>)> = Vec::new();
@@ -2689,56 +3651,59 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
 
     let mut add: Option<&str> = None;
     ui.horizontal(|ui| {
-        ComboBox::from_id_salt("add_feature").height(adaptive_h).selected_text("+ add feature").show_ui(ui, |ui| {
-            st.add_menu_open = true;
-            if !was_open {
-                st.add_menu_gen += 1;
-                st.feature_search.clear();
-            }
-            let search_resp = ui.add(
-                TextEdit::singleline(&mut st.feature_search)
-                    .hint_text("Type to find a feature…")
-                    .desired_width(180.0),
-            );
-            if !was_open {
-                search_resp.request_focus();
-            }
-            ui.separator();
-            // Recompute filtered groups inside popup after search edit
-            let mut groups_now: Vec<(&str, Vec<&str>)> = Vec::new();
-            for (group, kinds) in GROUPS {
-                let items: Vec<&str> = kinds
-                    .iter()
-                    .copied()
-                    .filter(|k| list.dim == 3 || !is_3d_kind(k))
-                    .filter(|k| !(*k == "Overlay" && has_overlay))
-                    .filter(|k| kind_matches_search(k, &st.feature_search))
-                    .collect();
-                if !items.is_empty() {
-                    groups_now.push((group, items));
+        ComboBox::from_id_salt("add_feature")
+            .height(adaptive_h)
+            .selected_text("+ add feature")
+            .show_ui(ui, |ui| {
+                st.add_menu_open = true;
+                if !was_open {
+                    st.add_menu_gen += 1;
+                    st.feature_search.clear();
                 }
-            }
-            egui::ScrollArea::vertical()
-                .id_salt(("add_feature_items", st.add_menu_gen))
-                .max_height((adaptive_h - 44.0).max(80.0))
-                .show(ui, |ui| {
-                    if groups_now.is_empty() {
-                        ui.weak("No matching features");
+                let search_resp = ui.add(
+                    TextEdit::singleline(&mut st.feature_search)
+                        .hint_text("Type to find a feature…")
+                        .desired_width(180.0),
+                );
+                if !was_open {
+                    search_resp.request_focus();
+                }
+                ui.separator();
+                // Recompute filtered groups inside popup after search edit
+                let mut groups_now: Vec<(&str, Vec<&str>)> = Vec::new();
+                for (group, kinds) in GROUPS {
+                    let items: Vec<&str> = kinds
+                        .iter()
+                        .copied()
+                        .filter(|k| list.dim == 3 || !is_3d_kind(k))
+                        .filter(|k| !(*k == "Overlay" && has_overlay))
+                        .filter(|k| kind_matches_search(k, &st.feature_search))
+                        .collect();
+                    if !items.is_empty() {
+                        groups_now.push((group, items));
                     }
-                    for (group, items) in groups_now {
-                        ui.label(RichText::new(group).weak());
-                        for kind in items {
-                            let ok = default_op(kind, list, st.ev.as_ref()).is_some();
-                            let resp = ui
-                                .add_enabled(ok, egui::Button::selectable(false, kind))
-                                .on_disabled_hover_text(prerequisite_hint(kind));
-                            if resp.clicked() {
-                                add = Some(kind);
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt(("add_feature_items", st.add_menu_gen))
+                    .max_height((adaptive_h - 44.0).max(80.0))
+                    .show(ui, |ui| {
+                        if groups_now.is_empty() {
+                            ui.weak("No matching features");
+                        }
+                        for (group, items) in groups_now {
+                            ui.label(RichText::new(group).weak());
+                            for kind in items {
+                                let ok = default_op(kind, list, st.ev.as_ref()).is_some();
+                                let resp = ui
+                                    .add_enabled(ok, egui::Button::selectable(false, kind))
+                                    .on_disabled_hover_text(prerequisite_hint(kind));
+                                if resp.clicked() {
+                                    add = Some(kind);
+                                }
                             }
                         }
-                    }
-                });
-        });
+                    });
+            });
     });
     if !st.add_menu_open && was_open {
         st.feature_search.clear();
@@ -2746,18 +3711,40 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
 
     if let Some(kind) = add {
         if let Some(op) = default_op(kind, list, st.ev.as_ref()) {
-            let id = list.features.iter().map(|f| f.id).max().map_or(1, |m| m + 1);
+            let id = list
+                .features
+                .iter()
+                .map(|f| f.id)
+                .max()
+                .map_or(1, |m| m + 1);
             let mut n = list.features.len() + 1;
             let lower = kind.to_lowercase();
-            while list.features.iter().any(|f| f.name == format!("{lower}_{n}")) {
+            while list
+                .features
+                .iter()
+                .any(|f| f.name == format!("{lower}_{n}"))
+            {
                 n += 1;
             }
             let pos = if is_post_op(&op) {
                 list.features.len()
             } else {
-                list.features.iter().position(|f| is_post_op(&f.op)).unwrap_or(list.features.len())
+                list.features
+                    .iter()
+                    .position(|f| is_post_op(&f.op))
+                    .unwrap_or(list.features.len())
             };
-            list.features.insert(pos, Feature { id, name: format!("{lower}_{n}"), op, suppressed: false, origin: Origin::Gui, tags: vec![] });
+            list.features.insert(
+                pos,
+                Feature {
+                    id,
+                    name: format!("{lower}_{n}"),
+                    op,
+                    suppressed: false,
+                    origin: Origin::Gui,
+                    tags: vec![],
+                },
+            );
             st.last_added = Some(id);
             st.just_added = Some(id);
             st.expand_next = Some(id);
@@ -2907,9 +3894,17 @@ mod tests {
             let _ = (r, c);
             for (_, kinds) in GROUPS {
                 for kind in kinds.iter().filter(|k| dim == 3 || !is_3d_kind(k)) {
-                    let op = default_op(kind, &list, None).unwrap_or_else(|| panic!("no default for {kind}"));
+                    let op = default_op(kind, &list, None)
+                        .unwrap_or_else(|| panic!("no default for {kind}"));
                     let id = list.features.iter().map(|f| f.id).max().unwrap() + 1;
-                    list.features.push(Feature { id, name: format!("{}_{id}", kind.to_lowercase()), op, suppressed: false, origin: Origin::Gui, tags: vec![] });
+                    list.features.push(Feature {
+                        id,
+                        name: format!("{}_{id}", kind.to_lowercase()),
+                        op,
+                        suppressed: false,
+                        origin: Origin::Gui,
+                        tags: vec![],
+                    });
                 }
             }
             list.validate().unwrap_or_else(|e| panic!("{dim}D: {e}"));
@@ -2926,36 +3921,68 @@ mod tests {
         let b = m.rect("core", (-0.25, 0.0), (0.25, 0.3));
         m.overlay(&[("clad", a), ("Si", b)]);
         let mut list = FeatureList::new(2);
-        for (name, min, max) in [("clad", (-1.0, -1.0), (1.0, 1.0)), ("core", (-0.25, 0.0), (0.25, 0.3))] {
+        for (name, min, max) in [
+            ("clad", (-1.0, -1.0), (1.0, 1.0)),
+            ("core", (-0.25, 0.0), (0.25, 0.3)),
+        ] {
             let mut op = default_op("Rect", &list, None).unwrap();
             if let Op::Rect { min: lo, max: hi } = &mut op {
                 *lo = e2(min.0, min.1);
                 *hi = e2(max.0, max.1);
             }
             let id = list.features.len() as u32 + 1;
-            list.features.push(Feature { id, name: name.into(), op, suppressed: false, origin: Origin::Gui, tags: vec![] });
+            list.features.push(Feature {
+                id,
+                name: name.into(),
+                op,
+                suppressed: false,
+                origin: Origin::Gui,
+                tags: vec![],
+            });
         }
         let mut op = default_op("Overlay", &list, None).unwrap();
         if let Op::Overlay { regions, .. } = &mut op {
             regions[1].name = "Si".into();
         }
-        list.features.push(Feature { id: 3, name: "overlay".into(), op, suppressed: false, origin: Origin::Gui, tags: vec![] });
-        list.features.iter_mut().for_each(|f| f.origin = Origin::Gui);
+        list.features.push(Feature {
+            id: 3,
+            name: "overlay".into(),
+            op,
+            suppressed: false,
+            origin: Origin::Gui,
+            tags: vec![],
+        });
+        list.features
+            .iter_mut()
+            .for_each(|f| f.origin = Origin::Gui);
         let mut want = m.list.clone();
-        want.features.iter_mut().for_each(|f| f.origin = Origin::Gui);
+        want.features
+            .iter_mut()
+            .for_each(|f| f.origin = Origin::Gui);
         assert_eq!(list, want);
         let mut st = State::default();
         st.refresh(&list);
         assert!(st.error.is_none(), "{:?}", st.error);
-        assert_eq!(st.domains.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["clad", "Si"]);
+        assert_eq!(
+            st.domains.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(),
+            ["clad", "Si"]
+        );
     }
 
     /// The preview of a model carries the same numbers the mesh will: one domain per material region, one boundary label per edge.
     #[test]
     fn the_preview_is_numbered_like_the_mesh_and_selectors_report_their_hits() {
-        let path = crate::examples::list().into_iter().find(|x| x.path.to_string_lossy().contains("15_soi")).expect("the SOI wire example").path;
+        let path = crate::examples::list()
+            .into_iter()
+            .find(|x| x.path.to_string_lossy().contains("15_soi"))
+            .expect("the SOI wire example")
+            .path;
         let mut e = nyx_engine::Engine::new();
-        e.call("project_open", &serde_json::json!({ "path": path.to_str().unwrap() })).unwrap();
+        e.call(
+            "project_open",
+            &serde_json::json!({ "path": path.to_str().unwrap() }),
+        )
+        .unwrap();
         e.call("mesh_build", &serde_json::json!({})).unwrap();
         let mesh = e.model().unwrap().solver_mesh();
         let mut st = State::default();
@@ -2963,12 +3990,28 @@ mod tests {
         let v = st.preview.clone().expect("a 2D model has a preview");
         assert_eq!(v.domain_labels, mesh.domain_labels());
         // the preview also draws the interfaces between regions, which the mesh has no boundary facets on
-        assert!(mesh.boundary_labels().iter().all(|l| v.boundary_labels.contains(l)));
-        assert!(!v.boundary_labels.contains(&0), "preview boundary_labels must not include 0");
+        assert!(mesh
+            .boundary_labels()
+            .iter()
+            .all(|l| v.boundary_labels.contains(l)));
+        assert!(
+            !v.boundary_labels.contains(&0),
+            "preview boundary_labels must not include 0"
+        );
         assert!(v.tris.len() > 5 && v.segs.len() > 5);
         let ev = st.ev.as_ref().unwrap();
-        assert!(!ev.resolve(&Selector::parse("outer").unwrap()).unwrap().set.ids.is_empty());
-        assert!(ev.resolve(&Selector::parse("plane(z = 123)").unwrap()).unwrap().set.ids.is_empty());
+        assert!(!ev
+            .resolve(&Selector::parse("outer").unwrap())
+            .unwrap()
+            .set
+            .ids
+            .is_empty());
+        assert!(ev
+            .resolve(&Selector::parse("plane(z = 123)").unwrap())
+            .unwrap()
+            .set
+            .ids
+            .is_empty());
     }
 
     #[test]
@@ -2976,11 +4019,17 @@ mod tests {
         let mut m = Model::new_2d();
         m.param("w", 0.5);
         let mut list = m.list;
-        list.params.push(Param { name: "half".into(), value: Expr::Text("w/2".into()) });
+        list.params.push(Param {
+            name: "half".into(),
+            value: Expr::Text("w/2".into()),
+        });
         let mut st = State::default();
         st.refresh(&list);
         assert_eq!(st.values[1].1, Ok(0.25));
-        list.params.push(Param { name: "bad".into(), value: Expr::Text("zz+1".into()) });
+        list.params.push(Param {
+            name: "bad".into(),
+            value: Expr::Text("zz+1".into()),
+        });
         st.refresh(&list);
         assert!(st.values[2].1.is_err());
     }
@@ -2998,7 +4047,17 @@ mod tests {
         assert!(st.ev.is_some());
 
         // Break validation (duplicate feature name)
-        let r2 = Feature { id: 3, name: "plate_box".into(), op: Op::Rect { min: e2(0.0, 0.0), max: e2(0.5, 0.5) }, suppressed: false, origin: Origin::Gui, tags: vec![] };
+        let r2 = Feature {
+            id: 3,
+            name: "plate_box".into(),
+            op: Op::Rect {
+                min: e2(0.0, 0.0),
+                max: e2(0.5, 0.5),
+            },
+            suppressed: false,
+            origin: Origin::Gui,
+            tags: vec![],
+        };
         list.features.insert(1, r2);
         st.refresh(&list);
         assert!(st.error().is_some());
@@ -3020,27 +4079,52 @@ mod tests {
             let mut list = plate_list();
             assert_eq!(list.features[0].id, 1);
             assert_eq!(list.features[1].id, 2);
-            let op = default_op(kind, &list, None).unwrap_or_else(|| panic!("expected default for {kind}"));
-            assert!(!op.inputs().contains(&2), "{kind} referenced Overlay id 2: {:?}", op.inputs());
+            let op = default_op(kind, &list, None)
+                .unwrap_or_else(|| panic!("expected default for {kind}"));
+            assert!(
+                !op.inputs().contains(&2),
+                "{kind} referenced Overlay id 2: {:?}",
+                op.inputs()
+            );
             let pos = if is_post_op(&op) {
                 list.features.len()
             } else {
-                list.features.iter().position(|f| is_post_op(&f.op)).unwrap_or(list.features.len())
+                list.features
+                    .iter()
+                    .position(|f| is_post_op(&f.op))
+                    .unwrap_or(list.features.len())
             };
-            list.features.insert(pos, Feature { id: 3, name: format!("{}_3", kind.to_lowercase()), op, suppressed: false, origin: Origin::Gui, tags: vec![] });
+            list.features.insert(
+                pos,
+                Feature {
+                    id: 3,
+                    name: format!("{}_3", kind.to_lowercase()),
+                    op,
+                    suppressed: false,
+                    origin: Origin::Gui,
+                    tags: vec![],
+                },
+            );
             list.validate().unwrap_or_else(|e| panic!("{kind}: {e}"));
         }
 
         // 2-input ops refuse when only 1 shape + 1 Overlay exist (never fall back to Overlay id 2)
         for kind in ["Union", "Intersect", "Difference"] {
             let list = plate_list();
-            assert!(default_op(kind, &list, None).is_none(), "{kind} should return None with < 2 shapes");
+            assert!(
+                default_op(kind, &list, None).is_none(),
+                "{kind} should return None with < 2 shapes"
+            );
         }
 
         // With 2 shapes + 1 Overlay, 2-input ops reference only shape IDs and validate cleanly
         for kind in ["Union", "Intersect", "Difference"] {
             let mut list = plate_list();
-            let pos0 = list.features.iter().position(|f| is_post_op(&f.op)).unwrap();
+            let pos0 = list
+                .features
+                .iter()
+                .position(|f| is_post_op(&f.op))
+                .unwrap();
             list.features.insert(
                 pos0,
                 Feature {
@@ -3052,11 +4136,30 @@ mod tests {
                     tags: vec![],
                 },
             );
-            let op = default_op(kind, &list, None).unwrap_or_else(|| panic!("expected default for {kind} with 2 shapes"));
-            assert!(!op.inputs().contains(&2), "{kind} referenced Overlay id 2: {:?}", op.inputs());
+            let op = default_op(kind, &list, None)
+                .unwrap_or_else(|| panic!("expected default for {kind} with 2 shapes"));
+            assert!(
+                !op.inputs().contains(&2),
+                "{kind} referenced Overlay id 2: {:?}",
+                op.inputs()
+            );
             assert_eq!(op.inputs().len(), 2);
-            let pos = list.features.iter().position(|f| is_post_op(&f.op)).unwrap_or(list.features.len());
-            list.features.insert(pos, Feature { id: 4, name: format!("{}_4", kind.to_lowercase()), op, suppressed: false, origin: Origin::Gui, tags: vec![] });
+            let pos = list
+                .features
+                .iter()
+                .position(|f| is_post_op(&f.op))
+                .unwrap_or(list.features.len());
+            list.features.insert(
+                pos,
+                Feature {
+                    id: 4,
+                    name: format!("{}_4", kind.to_lowercase()),
+                    op,
+                    suppressed: false,
+                    origin: Origin::Gui,
+                    tags: vec![],
+                },
+            );
             list.validate().unwrap_or_else(|e| panic!("{kind}: {e}"));
         }
     }
@@ -3093,14 +4196,20 @@ mod tests {
         m.overlay(&[("Si", r)]);
         let mut st = State::default();
         st.refresh(&m.list);
-        assert!(st.nys_code.is_empty(), "nys_code should be generated lazily");
+        assert!(
+            st.nys_code.is_empty(),
+            "nys_code should be generated lazily"
+        );
         let c = default_op("Circle", &m.list, st.ev.as_ref()).unwrap();
         if let Op::Circle { r, .. } = c {
             let rv = match r {
                 Expr::Num(v) => v,
                 _ => panic!("expected numeric radius"),
             };
-            assert!(rv < 1e-5, "expected sub-micron scale-aware radius, got {rv}");
+            assert!(
+                rv < 1e-5,
+                "expected sub-micron scale-aware radius, got {rv}"
+            );
         }
 
         // 3D preview should succeed cleanly
@@ -3109,7 +4218,10 @@ mod tests {
         m3.overlay(&[("air", b)]);
         let mut st3 = State::default();
         st3.refresh(&m3.list);
-        let p3 = st3.preview.clone().expect("3D model should produce a preview");
+        let p3 = st3
+            .preview
+            .clone()
+            .expect("3D model should produce a preview");
         assert_eq!(p3.dim, 3);
         assert!(!p3.tris.is_empty());
     }
@@ -3118,17 +4230,38 @@ mod tests {
     fn polygon_paste_and_next_point_offset_and_unique_region_name() {
         let pts = vec![e2(0.0, 0.0), e2(1.0, 0.0), e2(0.5, 1.0)];
         let next = next_polygon_point(&pts, &Env::default());
-        assert_ne!(next, pts[2], "new vertex should not duplicate the last vertex");
+        assert_ne!(
+            next, pts[2],
+            "new vertex should not duplicate the last vertex"
+        );
         let parsed = parse_polygon_points("0 0\n1um 0\n0.5um, 1um\n").unwrap();
         assert_eq!(parsed.len(), 3);
-        let existing = vec![RegionDef { name: "core_region".into(), input: 1, kind: RegionKind::Material, pinned_id: None }];
+        let existing = vec![RegionDef {
+            name: "core_region".into(),
+            input: 1,
+            kind: RegionKind::Material,
+            pinned_id: None,
+        }];
         assert_eq!(unique_region_name(&existing, "core"), "core_region_2");
 
         let mut st = State::default();
         assert!(st.last_removed_feature().is_none());
-        let dummy = Feature { id: 9, name: "tmp".into(), op: Op::Rect { min: e2(0.0, 0.0), max: e2(1.0, 1.0) }, suppressed: false, origin: Origin::Gui, tags: vec![] };
+        let dummy = Feature {
+            id: 9,
+            name: "tmp".into(),
+            op: Op::Rect {
+                min: e2(0.0, 0.0),
+                max: e2(1.0, 1.0),
+            },
+            suppressed: false,
+            origin: Origin::Gui,
+            tags: vec![],
+        };
         st.undo_removed = Some((0, dummy));
-        assert_eq!(st.last_removed_feature().map(|f| f.name.as_str()), Some("tmp"));
+        assert_eq!(
+            st.last_removed_feature().map(|f| f.name.as_str()),
+            Some("tmp")
+        );
         assert_eq!(format_id_range(&[5, 6, 7, 8]), "5..8");
         assert_eq!(format_id_range(&[5, 7, 9]), "5, 7, 9");
     }
@@ -3137,11 +4270,36 @@ mod tests {
     fn view_as_json_apply_validates_and_2d_rotate_defaults_to_y() {
         let mut m = Model::new_2d();
         let r = m.rect("r", (0.0, 0.0), (1.0, 1.0));
-        m.push("rot", Op::Transform { input: r, steps: vec![TStep::Rotate { axis: Axis::Y, deg: Expr::Num(45.0), about: zero3() }] });
-        m.push("pol", Op::Pattern { input: r, kind: PatternKind::Polar { axis: Axis::Y, center: zero3(), total_deg: Expr::Num(180.0) }, n: Expr::Num(3.0) });
+        m.push(
+            "rot",
+            Op::Transform {
+                input: r,
+                steps: vec![TStep::Rotate {
+                    axis: Axis::Y,
+                    deg: Expr::Num(45.0),
+                    about: zero3(),
+                }],
+            },
+        );
+        m.push(
+            "pol",
+            Op::Pattern {
+                input: r,
+                kind: PatternKind::Polar {
+                    axis: Axis::Y,
+                    center: zero3(),
+                    total_deg: Expr::Num(180.0),
+                },
+                n: Expr::Num(3.0),
+            },
+        );
         m.overlay(&[("r", r)]);
         let mut st = State::default();
         st.refresh(&m.list);
-        assert!(st.error().is_none(), "2D Rotate/Polar about Axis::Y should evaluate cleanly: {:?}", st.error());
+        assert!(
+            st.error().is_none(),
+            "2D Rotate/Polar about Axis::Y should evaluate cleanly: {:?}",
+            st.error()
+        );
     }
 }

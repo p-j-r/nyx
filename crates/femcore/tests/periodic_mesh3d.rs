@@ -16,7 +16,11 @@ use geom::select::Selector;
 use std::collections::BTreeSet;
 
 fn pt(m: &SimplexMesh, v: u32) -> [f64; 3] {
-    [m.points[3 * v as usize], m.points[3 * v as usize + 1], m.points[3 * v as usize + 2]]
+    [
+        m.points[3 * v as usize],
+        m.points[3 * v as usize + 1],
+        m.points[3 * v as usize + 2],
+    ]
 }
 
 fn sorted3(mut t: [u32; 3]) -> [u32; 3] {
@@ -33,7 +37,11 @@ fn sorted3(mut t: [u32; 3]) -> [u32; 3] {
 fn corrugated_grating(lambda: f64, h_si: f64) -> geom::model::FeatureList {
     let mut m = Model::new_3d();
     let clad = m.box_("clad", (-1.0e-6, 0.0, -0.8e-6), (1.0e-6, lambda, 0.8e-6));
-    let core = m.box_("core", (-0.225e-6, 0.0, -0.11e-6), (0.225e-6, lambda, 0.11e-6));
+    let core = m.box_(
+        "core",
+        (-0.225e-6, 0.0, -0.11e-6),
+        (0.225e-6, lambda, 0.11e-6),
+    );
     let teeth = m.box_(
         "teeth",
         (0.225e-6, 0.18 * lambda, -0.11e-6),
@@ -56,16 +64,28 @@ fn corrugated_grating(lambda: f64, h_si: f64) -> geom::model::FeatureList {
 /// Verifies vertex-for-vertex (< 1e-13 * extent), edge-for-edge, and triangle-for-triangle congruence
 /// between the `source` and `dest` boundaries of a periodic pair, including the exact `face_id[&sorted3(vt)]`
 /// lookup required by `nyx-ems::cavity::ned_relations` (order 2).
-fn assert_periodic_congruence(g: &MeshedGeom, src_sel: &str, dst_sel: &str, expected_shift: [f64; 3]) {
+fn assert_periodic_congruence(
+    g: &MeshedGeom,
+    src_sel: &str,
+    dst_sel: &str,
+    expected_shift: [f64; 3],
+) {
     let m = &g.mesh;
     let source = g.select(src_sel).unwrap();
     let dest = g.select(dst_sel).unwrap();
     assert!(!source.is_empty() && !dest.is_empty());
 
     let (lo, hi) = m.bbox();
-    let extent = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f64, f64::max).max(1e-300);
+    let extent = (0..3)
+        .map(|k| hi[k] - lo[k])
+        .fold(0.0f64, f64::max)
+        .max(1e-300);
 
-    let per = Periodic { source: source.clone(), dest: dest.clone(), phase: 0.0 };
+    let per = Periodic {
+        source: source.clone(),
+        dest: dest.clone(),
+        phase: 0.0,
+    };
     let matched = match_vertices(m, &per).expect("match_vertices must succeed on periodic 3D mesh");
 
     for k in 0..3 {
@@ -119,7 +139,11 @@ fn assert_periodic_congruence(g: &MeshedGeom, src_sel: &str, dst_sel: &str, expe
     for &fc in &matched.src_facets {
         let v = m.facet(fc);
         let vs = [v[0], v[1], v[2]];
-        let vt = [matched.map[&vs[0]], matched.map[&vs[1]], matched.map[&vs[2]]];
+        let vt = [
+            matched.map[&vs[0]],
+            matched.map[&vs[1]],
+            matched.map[&vs[2]],
+        ];
         for (i, j) in [(0, 1), (1, 2), (0, 2)] {
             let edge_key = (vt[i].min(vt[j]), vt[i].max(vt[j]));
             assert!(
@@ -164,8 +188,16 @@ fn corrugated_grating_periodic_faces_match_across_20_pitches() {
 fn periodic_boundary_rivara_bisection_and_adaptive_3d_keep_congruence() {
     // 1. Fine local sizing (h_si = 45 nm < lattice h_axis = 75 nm) forces Rivara bisections directly on the periodic faces
     let lambda = 370e-9;
-    let coarse = mesh_model(&corrugated_grating(lambda, 0.25e-6), &MeshPlan::simple(0.30e-6)).unwrap();
-    let fine = mesh_model(&corrugated_grating(lambda, 0.045e-6), &MeshPlan::simple(0.30e-6)).unwrap();
+    let coarse = mesh_model(
+        &corrugated_grating(lambda, 0.25e-6),
+        &MeshPlan::simple(0.30e-6),
+    )
+    .unwrap();
+    let fine = mesh_model(
+        &corrugated_grating(lambda, 0.045e-6),
+        &MeshPlan::simple(0.30e-6),
+    )
+    .unwrap();
     let si_core = fine.domain("Si_Core").unwrap();
     let count_core = |g: &MeshedGeom| g.mesh.cell_labels.iter().filter(|&&l| l == si_core).count();
     assert!(
@@ -184,7 +216,11 @@ fn periodic_boundary_rivara_bisection_and_adaptive_3d_keep_congruence() {
     );
 
     // 2. Adaptive 3D meshing freezes periodic boundary faces (`periodic_labels` includes `EntityKind::Faces`)
-    let adapted = mesh_model(&corrugated_grating(lambda, 0.12e-6), &MeshPlan::adaptive(0.35e-6, 0.7)).unwrap();
+    let adapted = mesh_model(
+        &corrugated_grating(lambda, 0.12e-6),
+        &MeshPlan::adaptive(0.35e-6, 0.7),
+    )
+    .unwrap();
     assert_periodic_congruence(
         &adapted,
         "outer & plane(y = 0)",
@@ -228,7 +264,11 @@ fn push_mesh_bits(buf: &mut Vec<u8>, m: &SimplexMesh) {
 
 fn push_periodic_match_bits(buf: &mut Vec<u8>, g: &MeshedGeom, src_sel: &str, dst_sel: &str) {
     let m = &g.mesh;
-    let per = Periodic { source: g.select(src_sel).unwrap(), dest: g.select(dst_sel).unwrap(), phase: 0.0 };
+    let per = Periodic {
+        source: g.select(src_sel).unwrap(),
+        dest: g.select(dst_sel).unwrap(),
+        phase: 0.0,
+    };
     let matched = match_vertices(m, &per).unwrap();
     for s in matched.shift {
         buf.extend_from_slice(&s.to_bits().to_le_bytes());
@@ -266,15 +306,33 @@ fn periodic_3d_meshing_is_deterministic_across_thread_counts() {
         let ev_lat = evaluate(&list_lat).unwrap();
         let g_lat = mesh_geom_3d(ev_lat, &GeomMeshOpts::new(0.28e-6)).unwrap();
         push_mesh_bits(&mut buf, &g_lat.mesh);
-        push_periodic_match_bits(&mut buf, &g_lat, "outer & plane(y = 0)", &format!("outer & plane(y = {lambda:e})"));
+        push_periodic_match_bits(
+            &mut buf,
+            &g_lat,
+            "outer & plane(y = 0)",
+            &format!("outer & plane(y = {lambda:e})"),
+        );
 
         // 2. Rivara bisection on periodic boundaries via `mesh_model(..., Simple)`
-        let g_riv = mesh_model(&corrugated_grating(lambda, 0.065e-6), &MeshPlan::simple(0.30e-6)).unwrap();
+        let g_riv = mesh_model(
+            &corrugated_grating(lambda, 0.065e-6),
+            &MeshPlan::simple(0.30e-6),
+        )
+        .unwrap();
         push_mesh_bits(&mut buf, &g_riv.mesh);
-        push_periodic_match_bits(&mut buf, &g_riv, "outer & plane(y = 0)", &format!("outer & plane(y = {lambda:e})"));
+        push_periodic_match_bits(
+            &mut buf,
+            &g_riv,
+            "outer & plane(y = 0)",
+            &format!("outer & plane(y = {lambda:e})"),
+        );
 
         // 3. Adaptive 3D periodic meshing
-        let g_adp = mesh_model(&corrugated_grating(lambda, 0.12e-6), &MeshPlan::adaptive(0.35e-6, 0.7)).unwrap();
+        let g_adp = mesh_model(
+            &corrugated_grating(lambda, 0.12e-6),
+            &MeshPlan::adaptive(0.35e-6, 0.7),
+        )
+        .unwrap();
         push_mesh_bits(&mut buf, &g_adp.mesh);
 
         // 4. Curved periodic cylinder cell exercising `curve3` parallel edge projection + periodic twin sync
@@ -282,9 +340,17 @@ fn periodic_3d_meshing_is_deterministic_across_thread_counts() {
         let mut copts = GeomMeshOpts::new(0.24e-6);
         copts.curved = true;
         let g_curv = mesh_geom_3d(ev_curv, &copts).unwrap();
-        assert!(g_curv.mesh.has_curved(), "expected curved edges on periodic cylinder cell");
+        assert!(
+            g_curv.mesh.has_curved(),
+            "expected curved edges on periodic cylinder cell"
+        );
         push_mesh_bits(&mut buf, &g_curv.mesh);
-        push_periodic_match_bits(&mut buf, &g_curv, "outer & plane(y = 0)", &format!("outer & plane(y = {lambda:e})"));
+        push_periodic_match_bits(
+            &mut buf,
+            &g_curv,
+            "outer & plane(y = 0)",
+            &format!("outer & plane(y = {lambda:e})"),
+        );
 
         std::fs::write(out_path, buf).unwrap();
         return;
@@ -292,9 +358,16 @@ fn periodic_3d_meshing_is_deterministic_across_thread_counts() {
 
     let exe = std::env::current_exe().unwrap();
     let run_with_threads = |nt: &str| -> Vec<u8> {
-        let out_file = std::env::temp_dir().join(format!("nyx-periodic3d-det-{}-t{nt}.bin", std::process::id()));
+        let out_file = std::env::temp_dir().join(format!(
+            "nyx-periodic3d-det-{}-t{nt}.bin",
+            std::process::id()
+        ));
         let status = std::process::Command::new(&exe)
-            .args(["--exact", "periodic_3d_meshing_is_deterministic_across_thread_counts", "--nocapture"])
+            .args([
+                "--exact",
+                "periodic_3d_meshing_is_deterministic_across_thread_counts",
+                "--nocapture",
+            ])
             .env("NYX_THREADS", nt)
             .env("NYX_PERIODIC3D_OUT", &out_file)
             .status()
@@ -308,5 +381,8 @@ fn periodic_3d_meshing_is_deterministic_across_thread_counts() {
     let b1 = run_with_threads("1");
     let b4 = run_with_threads("4");
     assert!(!b1.is_empty());
-    assert_eq!(b1, b4, "periodic 3D mesh must be 0-ULP bit-identical for NYX_THREADS=1 and 4");
+    assert_eq!(
+        b1, b4,
+        "periodic 3D mesh must be 0-ULP bit-identical for NYX_THREADS=1 and 4"
+    );
 }

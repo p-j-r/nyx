@@ -55,8 +55,23 @@ impl Mesh {
 
     /// A simplex mesh from flat arrays (as `SimplexMesh::new`: coordinates `dim` per vertex, `dim + 1` vertices per cell, `dim` per facet, one
     /// number per cell and per facet). For small meshes written out in tests; panics when `dim` is not 2 or 3.
-    pub fn new(dim: usize, points: Vec<f64>, cells: Vec<u32>, cell_labels: Vec<i32>, facets: Vec<u32>, facet_labels: Vec<i32>) -> Mesh {
-        Mesh::from_solver_mesh(&SimplexMesh::new(dim, points, cells, cell_labels, facets, facet_labels)).expect("dimension 2 or 3")
+    pub fn new(
+        dim: usize,
+        points: Vec<f64>,
+        cells: Vec<u32>,
+        cell_labels: Vec<i32>,
+        facets: Vec<u32>,
+        facet_labels: Vec<i32>,
+    ) -> Mesh {
+        Mesh::from_solver_mesh(&SimplexMesh::new(
+            dim,
+            points,
+            cells,
+            cell_labels,
+            facets,
+            facet_labels,
+        ))
+        .expect("dimension 2 or 3")
     }
 
     /// 2 or 3.
@@ -84,7 +99,10 @@ impl Mesh {
     /// The first vertex and axis whose coordinate is NaN or infinite.
     pub fn first_non_finite(&self) -> Option<(usize, usize)> {
         fn find<const D: usize>(m: &CellMesh<D>) -> Option<(usize, usize)> {
-            m.points.iter().enumerate().find_map(|(i, p)| p.iter().position(|v| !v.is_finite()).map(|k| (i, k)))
+            m.points
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| p.iter().position(|v| !v.is_finite()).map(|k| (i, k)))
         }
         match self {
             Mesh::D2(m) => find(m),
@@ -123,10 +141,19 @@ mod tests {
 
     #[test]
     fn a_solver_mesh_survives_the_round_trip_through_the_exchange_mesh() {
-        for m in [crate::testkit::rect(1.0, 0.5, 5, 3), crate::testkit::block(1.0, 0.5, 0.4, 3, 2, 2)] {
+        for m in [
+            crate::testkit::rect(1.0, 0.5, 5, 3),
+            crate::testkit::block(1.0, 0.5, 0.4, 3, 2, 2),
+        ] {
             let back = Mesh::from_solver_mesh(&m).unwrap().discretise().unwrap();
-            assert_eq!((back.dim, &back.points, &back.cells), (m.dim, &m.points, &m.cells));
-            assert_eq!((&back.cell_labels, &back.facets, &back.facet_labels), (&m.cell_labels, &m.facets, &m.facet_labels));
+            assert_eq!(
+                (back.dim, &back.points, &back.cells),
+                (m.dim, &m.points, &m.cells)
+            );
+            assert_eq!(
+                (&back.cell_labels, &back.facets, &back.facet_labels),
+                (&m.cell_labels, &m.facets, &m.facet_labels)
+            );
             assert_eq!(back.edges(), m.edges());
         }
     }

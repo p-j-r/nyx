@@ -100,7 +100,10 @@ pub fn collect_third_party_licenses(
     let manifest_path = repo_root.join("Cargo.toml");
     let run_metadata = |offline: bool| -> Result<std::process::Output> {
         let mut cmd = Command::new(&cargo);
-        cmd.arg("metadata").arg("--format-version").arg("1").arg("--locked");
+        cmd.arg("metadata")
+            .arg("--format-version")
+            .arg("1")
+            .arg("--locked");
         if offline {
             cmd.arg("--offline");
         }

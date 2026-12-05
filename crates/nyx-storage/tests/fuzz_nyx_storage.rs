@@ -43,9 +43,7 @@ fn sample_mesh() -> MeshData {
         facets_shape: [2, 3],
         facets: vec![0, 1, 2, 1, 3, 4],
         points_shape: [5, 3],
-        points: vec![
-            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        ],
+        points: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
         edge_node_pairs: Vec::new(),
         edge_node_points: Vec::new(),
         qp_edge_pairs: Vec::new(),
@@ -60,13 +58,8 @@ fn build_seed_bytes(layout: FieldStorageLayout) -> Vec<u8> {
         ModeHeader { mode_index: 1, eig_re: 2.1, eig_im: 0.02, label: "mode_1".into() },
         ModeHeader { mode_index: 2, eig_re: 2.8, eig_im: 0.03, label: "mode_2".into() },
     ];
-    let components = vec![PackedComponentMeta {
-        name: "Ex".into(),
-        unit: "V/m".into(),
-        nloc: 4,
-        has_im: true,
-        sample_order: None,
-    }];
+    let components =
+        vec![PackedComponentMeta { name: "Ex".into(), unit: "V/m".into(), nloc: 4, has_im: true, sample_order: None }];
     let n_vals = headers.len() * components.len() * mesh.cells_shape[0] * mesh.cells_shape[1] * 2;
     let packed = (0..n_vals).map(|i| (i as f64) * 0.125).collect::<Vec<_>>();
     write_nyx_packed(
@@ -93,10 +86,7 @@ fn build_v3_seed_bytes() -> Vec<u8> {
     let solutions = (0..3usize)
         .map(|k| {
             let mut cell_fields = BTreeMap::new();
-            cell_fields.insert(
-                "00_Ex".into(),
-                ("Ex".into(), "V/m".into(), 4, vec![k as f64; 8], vec![0.5; 8]),
-            );
+            cell_fields.insert("00_Ex".into(), ("Ex".into(), "V/m".into(), 4, vec![k as f64; 8], vec![0.5; 8]));
             let mut fields = BTreeMap::new();
             fields.insert("00_V".into(), ("V".into(), "V".into(), "[]".into(), vec![k as f64; 5]));
             let mut viz_fields = BTreeMap::new();
@@ -198,36 +188,33 @@ fn fuzz_nyx_storage_arbitrary_bytes_no_panic() {
 fn fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic() {
     let corpus = seed_corpus();
     let mut work = Vec::new();
-    bolero::check!()
-        .with_type::<MutationOp>()
-        .with_iterations(512)
-        .for_each(|op: &MutationOp| {
-            let base = &corpus[(op.layout_idx as usize) % corpus.len()];
-            work.clear();
-            work.extend_from_slice(base);
-            if work.is_empty() {
-                return;
-            }
-            let pos = (op.offset as usize) % work.len();
-            if op.use_patch {
-                let end = (pos + op.patch_bytes.len()).min(work.len());
-                let len = end - pos;
-                work[pos..end].copy_from_slice(&op.patch_bytes[..len]);
-            } else {
-                work[pos] ^= op.xor_mask;
-            }
-            if op.do_truncate {
-                let len = (op.truncate_to as usize) % (work.len() + 1);
-                work.truncate(len);
-            }
-            let budget = ReadBudgetConfig {
-                max_dataset_bytes: u64::from(op.max_dataset_kb.max(1)) * 1024,
-                max_total_result_bytes: u64::from(op.max_dataset_kb.max(1)) * 2048,
-                max_group_depth: usize::from(op.max_depth % 16),
-                max_solutions: usize::from(op.max_solutions % 8),
-            };
-            exercise_reader(&work, budget, usize::from(op.mode_idx % 6));
-        });
+    bolero::check!().with_type::<MutationOp>().with_iterations(512).for_each(|op: &MutationOp| {
+        let base = &corpus[(op.layout_idx as usize) % corpus.len()];
+        work.clear();
+        work.extend_from_slice(base);
+        if work.is_empty() {
+            return;
+        }
+        let pos = (op.offset as usize) % work.len();
+        if op.use_patch {
+            let end = (pos + op.patch_bytes.len()).min(work.len());
+            let len = end - pos;
+            work[pos..end].copy_from_slice(&op.patch_bytes[..len]);
+        } else {
+            work[pos] ^= op.xor_mask;
+        }
+        if op.do_truncate {
+            let len = (op.truncate_to as usize) % (work.len() + 1);
+            work.truncate(len);
+        }
+        let budget = ReadBudgetConfig {
+            max_dataset_bytes: u64::from(op.max_dataset_kb.max(1)) * 1024,
+            max_total_result_bytes: u64::from(op.max_dataset_kb.max(1)) * 2048,
+            max_group_depth: usize::from(op.max_depth % 16),
+            max_solutions: usize::from(op.max_solutions % 8),
+        };
+        exercise_reader(&work, budget, usize::from(op.mode_idx % 6));
+    });
 }
 
 #[test]
@@ -249,11 +236,9 @@ fn regression_read_budget_and_max_solutions_strict_enforcement() {
         "max_solutions = 2 must reject a 3-solution v3 file"
     );
 
-    let v3_tiny_total = NyxReader::from_bytes(
-        v3_bytes.clone(),
-        ReadBudgetConfig { max_total_result_bytes: 16, ..tight_budget() },
-    )
-    .expect("open v3 header");
+    let v3_tiny_total =
+        NyxReader::from_bytes(v3_bytes.clone(), ReadBudgetConfig { max_total_result_bytes: 16, ..tight_budget() })
+            .expect("open v3 header");
     assert!(
         v3_tiny_total.read_nyx_v3_summary_for_physics("ems", false).is_err(),
         "max_total_result_bytes = 16 must reject v3 summary"
@@ -270,10 +255,7 @@ fn regression_read_budget_and_max_solutions_strict_enforcement() {
 
         let capped_sol = ReadBudgetConfig { max_solutions: 2, ..tight_budget() };
         let capped_reader = NyxReader::from_bytes(bytes.clone(), capped_sol).expect("open packed header");
-        assert!(
-            capped_reader.scan_mode_headers("ems").is_err(),
-            "max_solutions = 2 must reject a 3-mode packed file"
-        );
+        assert!(capped_reader.scan_mode_headers("ems").is_err(), "max_solutions = 2 must reject a 3-mode packed file");
     }
 
     for bytes in seed_corpus() {
@@ -282,9 +264,6 @@ fn regression_read_budget_and_max_solutions_strict_enforcement() {
         assert!(tiny_reader.read_mesh().is_err(), "max_dataset_bytes = 8 must reject mesh");
 
         let shallow = ReadBudgetConfig { max_group_depth: 0, ..tight_budget() };
-        assert!(
-            fuzz_walk_untrusted(bytes, shallow).is_err(),
-            "max_group_depth = 0 must reject nested groups"
-        );
+        assert!(fuzz_walk_untrusted(bytes, shallow).is_err(), "max_group_depth = 0 must reject nested groups");
     }
 }

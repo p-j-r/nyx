@@ -116,8 +116,14 @@ fn model_v2() -> Value {
         "k_data".into(),
         json!({ "type": "array", "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } }, "minItems": 2, "description": "optional separate extinction table [wavelength, k] paired with an analytical n dispersion model" }),
     );
-    props.insert("dn_dT_einstein_theta".into(), quantity("Einstein temperature Theta_E [K] saturating dn/dT -> 0 as T -> 0 K"));
-    props.insert("dn_dT_einstein_theta_unit".into(), json!({ "type": "string" }));
+    props.insert(
+        "dn_dT_einstein_theta".into(),
+        quantity("Einstein temperature Theta_E [K] saturating dn/dT -> 0 as T -> 0 K"),
+    );
+    props.insert(
+        "dn_dT_einstein_theta_unit".into(),
+        json!({ "type": "string" }),
+    );
     props.insert("dn_dT_range".into(), json!({ "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "valid temperature interval [T_min, T_max] for thermo-optic shifting" }));
     props.insert("dn_dT_range_unit".into(), json!({ "type": "string" }));
     json!({
@@ -143,8 +149,14 @@ fn elastic_props() -> serde_json::Map<String, Value> {
     elastic_props.insert("nu".into(), json!({ "type": "number", "exclusiveMinimum": -1, "exclusiveMaximum": 0.5, "description": "Poisson's ratio" }));
     for i in 1..=6 {
         for j in i..=6 {
-            elastic_props.insert(format!("c{i}{j}"), quantity("independent stiffness constant of the class"));
-            elastic_props.insert(format!("s{i}{j}"), quantity("independent compliance constant of the class"));
+            elastic_props.insert(
+                format!("c{i}{j}"),
+                quantity("independent stiffness constant of the class"),
+            );
+            elastic_props.insert(
+                format!("s{i}{j}"),
+                quantity("independent compliance constant of the class"),
+            );
         }
     }
     elastic_props
@@ -221,19 +233,40 @@ pub fn material_schema_v1() -> Value {
 fn thermal_v2_schema() -> Value {
     let mut p = serde_json::Map::new();
     p.insert("source".into(), source_ref());
-    p.insert("conductivity".into(), temp_tensor_or_curve("thermal conductivity, W/(m K)"));
+    p.insert(
+        "conductivity".into(),
+        temp_tensor_or_curve("thermal conductivity, W/(m K)"),
+    );
     p.insert("conductivity_unit".into(), json!({ "type": "string" }));
-    p.insert("conductivity_T".into(), temp_tensor_or_curve("explicit k(T) curve, W/(m K)"));
+    p.insert(
+        "conductivity_T".into(),
+        temp_tensor_or_curve("explicit k(T) curve, W/(m K)"),
+    );
     p.insert("conductivity_T_unit".into(), json!({ "type": "string" }));
-    p.insert("specific_heat".into(), temp_scalar_or_curve("specific heat, J/(kg K)"));
+    p.insert(
+        "specific_heat".into(),
+        temp_scalar_or_curve("specific heat, J/(kg K)"),
+    );
     p.insert("specific_heat_unit".into(), json!({ "type": "string" }));
-    p.insert("specific_heat_T".into(), temp_scalar_or_curve("explicit c_p(T) curve, J/(kg K)"));
+    p.insert(
+        "specific_heat_T".into(),
+        temp_scalar_or_curve("explicit c_p(T) curve, J/(kg K)"),
+    );
     p.insert("specific_heat_T_unit".into(), json!({ "type": "string" }));
-    p.insert("expansion".into(), temp_tensor_or_curve("thermal expansion alpha, 1/K"));
+    p.insert(
+        "expansion".into(),
+        temp_tensor_or_curve("thermal expansion alpha, 1/K"),
+    );
     p.insert("expansion_unit".into(), json!({ "type": "string" }));
-    p.insert("expansion_T".into(), temp_tensor_or_curve("explicit alpha(T) curve, 1/K"));
+    p.insert(
+        "expansion_T".into(),
+        temp_tensor_or_curve("explicit alpha(T) curve, 1/K"),
+    );
     p.insert("expansion_T_unit".into(), json!({ "type": "string" }));
-    p.insert("contraction".into(), temp_tensor_or_curve("integrated thermal contraction (L(T) - L_ref)/L_ref"));
+    p.insert(
+        "contraction".into(),
+        temp_tensor_or_curve("integrated thermal contraction (L(T) - L_ref)/L_ref"),
+    );
     p.insert("contraction_unit".into(), json!({ "type": "string" }));
     json!({ "type": "object", "additionalProperties": false, "properties": p })
 }
@@ -241,16 +274,43 @@ fn thermal_v2_schema() -> Value {
 fn dielectric_schema() -> Value {
     let mut p = serde_json::Map::new();
     p.insert("source".into(), source_ref());
-    p.insert("eps_r".into(), tensor("static/microwave relative permittivity alias"));
-    p.insert("eps_clamped".into(), tensor("constant-strain microwave relative permittivity eps^S / eps_0"));
-    p.insert("eps_free".into(), tensor("constant-stress static relative permittivity eps^T / eps_0"));
-    p.insert("eps_inf".into(), tensor("high-frequency clamped electronic permittivity eps_inf"));
-    p.insert("eps_T".into(), temp_tensor_or_curve("temperature-dependent relative permittivity"));
-    p.insert("loss_tangent".into(), tensor("bulk microwave loss tangent tan(delta) >= 0"));
-    p.insert("loss_ref_freq".into(), quantity("reference frequency for bulk loss tangent, Hz"));
+    p.insert(
+        "eps_r".into(),
+        tensor("static/microwave relative permittivity alias"),
+    );
+    p.insert(
+        "eps_clamped".into(),
+        tensor("constant-strain microwave relative permittivity eps^S / eps_0"),
+    );
+    p.insert(
+        "eps_free".into(),
+        tensor("constant-stress static relative permittivity eps^T / eps_0"),
+    );
+    p.insert(
+        "eps_inf".into(),
+        tensor("high-frequency clamped electronic permittivity eps_inf"),
+    );
+    p.insert(
+        "eps_T".into(),
+        temp_tensor_or_curve("temperature-dependent relative permittivity"),
+    );
+    p.insert(
+        "loss_tangent".into(),
+        tensor("bulk microwave loss tangent tan(delta) >= 0"),
+    );
+    p.insert(
+        "loss_ref_freq".into(),
+        quantity("reference frequency for bulk loss tangent, Hz"),
+    );
     p.insert("loss_ref_freq_unit".into(), json!({ "type": "string" }));
-    p.insert("tls_tan_delta_0".into(), json!({ "type": "number", "minimum": 0 }));
-    p.insert("tls_e_crit".into(), quantity("critical saturation field E_c for TLS dielectric loss, V/m"));
+    p.insert(
+        "tls_tan_delta_0".into(),
+        json!({ "type": "number", "minimum": 0 }),
+    );
+    p.insert(
+        "tls_e_crit".into(),
+        quantity("critical saturation field E_c for TLS dielectric loss, V/m"),
+    );
     p.insert("tls_e_crit_unit".into(), json!({ "type": "string" }));
     json!({ "type": "object", "additionalProperties": false, "properties": p })
 }
@@ -258,26 +318,59 @@ fn dielectric_schema() -> Value {
 fn superconducting_schema() -> Value {
     let mut p = serde_json::Map::new();
     p.insert("source".into(), source_ref());
-    p.insert("tc".into(), quantity("superconducting critical temperature T_c, K"));
+    p.insert(
+        "tc".into(),
+        quantity("superconducting critical temperature T_c, K"),
+    );
     p.insert("tc_unit".into(), json!({ "type": "string" }));
-    p.insert("gap_0".into(), quantity("zero-temperature BCS energy gap Delta(0), J or ueV"));
+    p.insert(
+        "gap_0".into(),
+        quantity("zero-temperature BCS energy gap Delta(0), J or ueV"),
+    );
     p.insert("gap_0_unit".into(), json!({ "type": "string" }));
-    p.insert("lambda_L".into(), quantity("clean-limit London penetration depth, m or nm"));
+    p.insert(
+        "lambda_L".into(),
+        quantity("clean-limit London penetration depth, m or nm"),
+    );
     p.insert("lambda_L_unit".into(), json!({ "type": "string" }));
-    p.insert("xi_0".into(), quantity("Pippard/BCS coherence length, m or nm"));
+    p.insert(
+        "xi_0".into(),
+        quantity("Pippard/BCS coherence length, m or nm"),
+    );
     p.insert("xi_0_unit".into(), json!({ "type": "string" }));
-    p.insert("mean_free_path".into(), quantity("electron mean free path ell, m or nm"));
+    p.insert(
+        "mean_free_path".into(),
+        quantity("electron mean free path ell, m or nm"),
+    );
     p.insert("mean_free_path_unit".into(), json!({ "type": "string" }));
-    p.insert("sigma_n".into(), quantity("normal-state conductivity sigma_n, S/m"));
+    p.insert(
+        "sigma_n".into(),
+        quantity("normal-state conductivity sigma_n, S/m"),
+    );
     p.insert("sigma_n_unit".into(), json!({ "type": "string" }));
-    p.insert("dynes_gamma".into(), quantity("Dynes sub-gap pair-breaking broadening Gamma, J or ueV"));
+    p.insert(
+        "dynes_gamma".into(),
+        quantity("Dynes sub-gap pair-breaking broadening Gamma, J or ueV"),
+    );
     p.insert("dynes_gamma_unit".into(), json!({ "type": "string" }));
-    p.insert("r_res".into(), quantity("non-BCS residual sheet resistance R_res, Ohm/sq"));
+    p.insert(
+        "r_res".into(),
+        quantity("non-BCS residual sheet resistance R_res, Ohm/sq"),
+    );
     p.insert("r_res_unit".into(), json!({ "type": "string" }));
-    p.insert("x_qp_floor".into(), json!({ "type": "number", "minimum": 0 }));
-    p.insert("nominal_thickness".into(), quantity("default film thickness, m or nm"));
+    p.insert(
+        "x_qp_floor".into(),
+        json!({ "type": "number", "minimum": 0 }),
+    );
+    p.insert(
+        "nominal_thickness".into(),
+        quantity("default film thickness, m or nm"),
+    );
     p.insert("nominal_thickness_unit".into(), json!({ "type": "string" }));
-    p.insert("film_model".into(), json!({ "enum": ["kerr", "two_sided", "thin_limit"] }));
+    p.insert(
+        "film_model".into(),
+        json!({ "enum": ["kerr", "two_sided", "thin_limit"] }),
+    );
     json!({ "type": "object", "additionalProperties": false, "required": ["tc"], "properties": p })
 }
 
@@ -285,9 +378,15 @@ fn sheet2d_schema() -> Value {
     let mut p = serde_json::Map::new();
     p.insert("source".into(), source_ref());
     p.insert("model".into(), json!({ "enum": ["kubo_graphene", "kubo", "anisotropic", "drude_lorentz_2d", "constant", "tabulated"], "default": "kubo_graphene" }));
-    p.insert("mu_c".into(), quantity("chemical potential (Fermi level) mu_c, eV or J"));
+    p.insert(
+        "mu_c".into(),
+        quantity("chemical potential (Fermi level) mu_c, eV or J"),
+    );
     p.insert("mu_c_unit".into(), json!({ "type": "string" }));
-    p.insert("tau".into(), quantity("carrier momentum relaxation time tau, ps, fs or s"));
+    p.insert(
+        "tau".into(),
+        quantity("carrier momentum relaxation time tau, ps, fs or s"),
+    );
     p.insert("tau_unit".into(), json!({ "type": "string" }));
     p.insert("gamma".into(), quantity("phenomenological scattering rate Gamma = hbar/(2*tau) (eV/meV) or gamma = 1/tau (THz/rad/s)"));
     p.insert("gamma_unit".into(), json!({ "type": "string" }));
@@ -296,38 +395,68 @@ fn sheet2d_schema() -> Value {
     p.insert("temperature".into(), quantity("reference temperature T, K"));
     p.insert("temperature_unit".into(), json!({ "type": "string" }));
     p.insert("T_range".into(), json!({ "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "valid temperature range [T_min, T_max] in K" }));
-    p.insert("v_f".into(), quantity("Dirac Fermi velocity v_F, m/s (default 1.0e6 m/s)"));
+    p.insert(
+        "v_f".into(),
+        quantity("Dirac Fermi velocity v_F, m/s (default 1.0e6 m/s)"),
+    );
     p.insert("v_f_unit".into(), json!({ "type": "string" }));
-    p.insert("b_0".into(), quantity("out-of-plane static magnetic bias B_0, T"));
+    p.insert(
+        "b_0".into(),
+        quantity("out-of-plane static magnetic bias B_0, T"),
+    );
     p.insert("b_0_unit".into(), json!({ "type": "string" }));
-    p.insert("n_layers".into(), json!({ "type": "number", "exclusiveMinimum": 0, "default": 1.0 }));
+    p.insert(
+        "n_layers".into(),
+        json!({ "type": "number", "exclusiveMinimum": 0, "default": 1.0 }),
+    );
     p.insert("theta_deg".into(), json!({ "type": "number", "description": "in-plane rotation angle of principal axes (u, v) in degrees" }));
     p.insert("theta_rad".into(), json!({ "type": "number", "description": "in-plane rotation angle of principal axes (u, v) in radians" }));
     p.insert("sigma_uu_re".into(), json!({ "description": "principal-axis u sheet conductivity real part, S or array for tabulated" }));
     p.insert("sigma_uu_im".into(), json!({ "description": "principal-axis u sheet conductivity imaginary part, S or array for tabulated" }));
     p.insert("sigma_vv_re".into(), json!({ "description": "principal-axis v sheet conductivity real part, S or array for tabulated" }));
     p.insert("sigma_vv_im".into(), json!({ "description": "principal-axis v sheet conductivity imaginary part, S or array for tabulated" }));
-    p.insert("sigma_unit".into(), json!({ "type": "string", "default": "S" }));
+    p.insert(
+        "sigma_unit".into(),
+        json!({ "type": "string", "default": "S" }),
+    );
     p.insert("frequency_unit".into(), json!({ "type": "string" }));
     p.insert("poles_u".into(), json!({ "type": "array", "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }, "description": "rows [omega_0, gamma, weight] along principal axis u" }));
     p.insert("poles_v".into(), json!({ "type": "array", "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }, "description": "rows [omega_0, gamma, weight] along principal axis v" }));
-    p.insert("omega".into(), json!({ "type": "array", "items": { "type": "number" } }));
-    p.insert("data".into(), json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" } } }));
-    p.insert("data_uu".into(), json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" } } }));
-    p.insert("data_vv".into(), json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" } } }));
+    p.insert(
+        "omega".into(),
+        json!({ "type": "array", "items": { "type": "number" } }),
+    );
+    p.insert(
+        "data".into(),
+        json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" } } }),
+    );
+    p.insert(
+        "data_uu".into(),
+        json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" } } }),
+    );
+    p.insert(
+        "data_vv".into(),
+        json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" } } }),
+    );
     json!({ "type": "object", "additionalProperties": false, "properties": p })
 }
 
 fn qpm_schema() -> Value {
     let mut p = serde_json::Map::new();
     p.insert("sign".into(), json!({ "type": "number", "enum": [-1.0, 1.0], "default": 1.0, "description": "ferroelectric domain poling sign (+1 or -1)" }));
-    p.insert("Lambda_qpm".into(), quantity("spatial periodic poling period Lambda_qpm, um or m"));
+    p.insert(
+        "Lambda_qpm".into(),
+        quantity("spatial periodic poling period Lambda_qpm, um or m"),
+    );
     p.insert("Lambda_qpm_unit".into(), json!({ "type": "string" }));
     p.insert("period".into(), quantity("alias for Lambda_qpm"));
     p.insert("period_unit".into(), json!({ "type": "string" }));
     p.insert("axis".into(), json!({ "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" }, "default": [0.0, 1.0, 0.0], "description": "QPM grating wavevector direction in global wafer coordinates" }));
     p.insert("duty_cycle".into(), json!({ "type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0, "default": 0.5, "description": "positive-domain duty cycle D in (0, 1)" }));
-    p.insert("phase_offset".into(), quantity("coordinate offset along axis where the +sign half-period starts"));
+    p.insert(
+        "phase_offset".into(),
+        quantity("coordinate offset along axis where the +sign half-period starts"),
+    );
     p.insert("phase_offset_unit".into(), json!({ "type": "string" }));
     json!({ "type": "object", "additionalProperties": false, "properties": p })
 }
@@ -335,7 +464,10 @@ fn qpm_schema() -> Value {
 fn chi2_schema() -> Value {
     let mut p = serde_json::Map::new();
     p.insert("source".into(), source_ref());
-    p.insert("wavelength".into(), quantity("reference optical wavelength of d_iJ measurement"));
+    p.insert(
+        "wavelength".into(),
+        quantity("reference optical wavelength of d_iJ measurement"),
+    );
     p.insert("wavelength_unit".into(), json!({ "type": "string" }));
     p.insert("unit".into(), json!({ "type": "string", "description": "unit of bare d_iJ numbers, for example \"pm/V\" or \"m/V\"" }));
     p.insert("kleinman".into(), json!({ "type": "boolean", "default": false, "description": "apply Kleinman permutation symmetry when expanding named d_iJ entries" }));
@@ -344,7 +476,10 @@ fn chi2_schema() -> Value {
     p.insert("qpm".into(), qpm_schema());
     for i in 1..=3 {
         for j in 1..=6 {
-            p.insert(format!("d{i}{j}"), quantity("second-order nonlinear optical tensor entry d_iJ, pm/V or m/V"));
+            p.insert(
+                format!("d{i}{j}"),
+                quantity("second-order nonlinear optical tensor entry d_iJ, pm/V or m/V"),
+            );
         }
     }
     json!({ "type": "object", "additionalProperties": false, "properties": p })
@@ -353,23 +488,55 @@ fn chi2_schema() -> Value {
 fn chi3_schema() -> Value {
     let mut p = serde_json::Map::new();
     p.insert("source".into(), source_ref());
-    p.insert("wavelength".into(), quantity("reference optical wavelength of chi^(3) / TPA parameters"));
+    p.insert(
+        "wavelength".into(),
+        quantity("reference optical wavelength of chi^(3) / TPA parameters"),
+    );
     p.insert("wavelength_unit".into(), json!({ "type": "string" }));
-    p.insert("n_2".into(), quantity("nonlinear Kerr refractive index n_2, m^2/W or cm^2/W"));
+    p.insert(
+        "n_2".into(),
+        quantity("nonlinear Kerr refractive index n_2, m^2/W or cm^2/W"),
+    );
     p.insert("n_2_unit".into(), json!({ "type": "string" }));
     p.insert("unit".into(), json!({ "type": "string", "description": "unit of bare chi3_ijkl numbers, for example \"m^2/V^2\" or \"pm^2/V^2\"" }));
-    p.insert("chi3_xxxx".into(), quantity("diagonal third-order susceptibility chi^(3)_xxxx, m^2/V^2"));
-    p.insert("chi3_xxyy".into(), quantity("cross-polarized susceptibility chi^(3)_xxyy, m^2/V^2"));
-    p.insert("chi3_xyxy".into(), quantity("cross-polarized susceptibility chi^(3)_xyxy, m^2/V^2"));
-    p.insert("chi3_xyyx".into(), quantity("conjugate cross-polarized susceptibility chi^(3)_xyyx, m^2/V^2"));
+    p.insert(
+        "chi3_xxxx".into(),
+        quantity("diagonal third-order susceptibility chi^(3)_xxxx, m^2/V^2"),
+    );
+    p.insert(
+        "chi3_xxyy".into(),
+        quantity("cross-polarized susceptibility chi^(3)_xxyy, m^2/V^2"),
+    );
+    p.insert(
+        "chi3_xyxy".into(),
+        quantity("cross-polarized susceptibility chi^(3)_xyxy, m^2/V^2"),
+    );
+    p.insert(
+        "chi3_xyyx".into(),
+        quantity("conjugate cross-polarized susceptibility chi^(3)_xyyx, m^2/V^2"),
+    );
     p.insert("b_over_a".into(), json!({ "type": "number", "description": "Maker-Terhune cross-polarization ratio B/A (default 1.0 for electronic Kleinman symmetry)" }));
-    p.insert("beta_tpa".into(), quantity("two-photon absorption coefficient beta_TPA >= 0, m/W or cm/GW"));
+    p.insert(
+        "beta_tpa".into(),
+        quantity("two-photon absorption coefficient beta_TPA >= 0, m/W or cm/GW"),
+    );
     p.insert("beta_tpa_unit".into(), json!({ "type": "string" }));
-    p.insert("sigma_fca".into(), quantity("free-carrier absorption cross-section sigma_FCA >= 0, m^2 or cm^2"));
+    p.insert(
+        "sigma_fca".into(),
+        quantity("free-carrier absorption cross-section sigma_FCA >= 0, m^2 or cm^2"),
+    );
     p.insert("sigma_fca_unit".into(), json!({ "type": "string" }));
-    p.insert("k_fcd".into(), quantity("signed free-carrier dispersion coefficient k_FCD (Delta n = k_FCD * N_c), m^3 or cm^3"));
+    p.insert(
+        "k_fcd".into(),
+        quantity(
+            "signed free-carrier dispersion coefficient k_FCD (Delta n = k_FCD * N_c), m^3 or cm^3",
+        ),
+    );
     p.insert("k_fcd_unit".into(), json!({ "type": "string" }));
-    p.insert("tau_c".into(), quantity("effective free-carrier recombination lifetime tau_c >= 0, ns, ps or s"));
+    p.insert(
+        "tau_c".into(),
+        quantity("effective free-carrier recombination lifetime tau_c >= 0, ns, ps or s"),
+    );
     p.insert("tau_c_unit".into(), json!({ "type": "string" }));
     json!({ "type": "object", "additionalProperties": false, "properties": p })
 }
@@ -377,7 +544,10 @@ fn chi3_schema() -> Value {
 fn nonlinear_schema() -> Value {
     let mut p = serde_json::Map::new();
     p.insert("source".into(), source_ref());
-    p.insert("wavelength".into(), quantity("default reference optical wavelength for [nonlinear]"));
+    p.insert(
+        "wavelength".into(),
+        quantity("default reference optical wavelength for [nonlinear]"),
+    );
     p.insert("wavelength_unit".into(), json!({ "type": "string" }));
     p.insert("T_range".into(), json!({ "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "valid temperature range [T_min, T_max]" }));
     p.insert("T_unit".into(), json!({ "type": "string", "default": "K" }));
@@ -392,25 +562,52 @@ fn defs_v2_schema() -> Value {
     let mut iface_p = serde_json::Map::new();
     iface_p.insert("source".into(), source_ref());
     iface_p.insert("oxide".into(), json!({ "type": "string" }));
-    iface_p.insert("thickness".into(), quantity("native oxide layer thickness, nm"));
+    iface_p.insert(
+        "thickness".into(),
+        quantity("native oxide layer thickness, nm"),
+    );
     iface_p.insert("thickness_unit".into(), json!({ "type": "string" }));
-    iface_p.insert("eps_r".into(), json!({ "type": "number", "exclusiveMinimum": 0 }));
-    iface_p.insert("tan_delta_tls_0".into(), json!({ "type": "number", "minimum": 0 }));
-    iface_p.insert("e_crit".into(), quantity("TLS critical saturation electric field, V/m"));
+    iface_p.insert(
+        "eps_r".into(),
+        json!({ "type": "number", "exclusiveMinimum": 0 }),
+    );
+    iface_p.insert(
+        "tan_delta_tls_0".into(),
+        json!({ "type": "number", "minimum": 0 }),
+    );
+    iface_p.insert(
+        "e_crit".into(),
+        quantity("TLS critical saturation electric field, V/m"),
+    );
     iface_p.insert("e_crit_unit".into(), json!({ "type": "string" }));
 
     let mut tc_p = serde_json::Map::new();
-    tc_p.insert("form".into(), json!({ "enum": ["tabulated_T", "log10_poly", "einstein_shift"] }));
+    tc_p.insert(
+        "form".into(),
+        json!({ "enum": ["tabulated_T", "log10_poly", "einstein_shift"] }),
+    );
     tc_p.insert("source".into(), source_ref());
-    tc_p.insert("T".into(), json!({ "type": "array", "items": { "type": "number" } }));
+    tc_p.insert(
+        "T".into(),
+        json!({ "type": "array", "items": { "type": "number" } }),
+    );
     tc_p.insert("T_unit".into(), json!({ "type": "string" }));
-    tc_p.insert("T_range".into(), json!({ "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } }));
+    tc_p.insert(
+        "T_range".into(),
+        json!({ "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } }),
+    );
     tc_p.insert("values".into(), json!({ "type": "array" }));
     tc_p.insert("values_unit".into(), json!({ "type": "string" }));
-    tc_p.insert("coeffs".into(), json!({ "type": "array", "items": { "type": "number" } }));
+    tc_p.insert(
+        "coeffs".into(),
+        json!({ "type": "array", "items": { "type": "number" } }),
+    );
     tc_p.insert("ref_value".into(), quantity("value at t_ref"));
     tc_p.insert("t_ref".into(), quantity("reference temperature"));
-    tc_p.insert("theta_e".into(), quantity("Einstein characteristic temperature [K]"));
+    tc_p.insert(
+        "theta_e".into(),
+        quantity("Einstein characteristic temperature [K]"),
+    );
     tc_p.insert("alpha".into(), json!({ "type": "number" }));
     tc_p.insert("unit".into(), json!({ "type": "string" }));
 
@@ -440,24 +637,39 @@ pub fn material_schema() -> Value {
     optical_props.insert("range".into(), json!({ "type": "array", "minItems": 2, "maxItems": 2, "description": "validity range [min, max] in wavelength_unit; required for formula models" }));
     optical_props.insert("reference_temperature".into(), json!({ "type": ["string", "number"], "description": "temperature the models hold at, default 293.15 K" }));
     for axis in ["ordinary", "extraordinary", "x", "y", "z"] {
-        optical_props.insert(axis.into(), json!({ "$ref": "#/$defs/model", "description": "model along this crystal axis" }));
+        optical_props.insert(
+            axis.into(),
+            json!({ "$ref": "#/$defs/model", "description": "model along this crystal axis" }),
+        );
     }
 
     let mut piezo_props = serde_json::Map::new();
     piezo_props.insert("source".into(), source_ref());
-    piezo_props.insert("form".into(), json!({ "enum": ["stress_charge", "strain_charge"] }));
+    piezo_props.insert(
+        "form".into(),
+        json!({ "enum": ["stress_charge", "strain_charge"] }),
+    );
     piezo_props.insert("unit".into(), json!({ "type": "string", "description": "C/m^2 for stress_charge (e), pC/N or pm/V for strain_charge (d)" }));
     piezo_props.insert("matrix".into(), json!({ "type": "array", "description": "3x6 coupling matrix in textbook Voigt (1=xx..6=xy)" }));
     for i in 1..=3 {
         for j in 1..=6 {
-            piezo_props.insert(format!("e{i}{j}"), quantity("stress-charge piezoelectric entry, C/m^2"));
-            piezo_props.insert(format!("d{i}{j}"), quantity("strain-charge piezoelectric entry, pC/N or m/V"));
+            piezo_props.insert(
+                format!("e{i}{j}"),
+                quantity("stress-charge piezoelectric entry, C/m^2"),
+            );
+            piezo_props.insert(
+                format!("d{i}{j}"),
+                quantity("strain-charge piezoelectric entry, pC/N or m/V"),
+            );
         }
     }
 
     let mut pe_props = serde_json::Map::new();
     pe_props.insert("source".into(), source_ref());
-    pe_props.insert("wavelength".into(), quantity("reference optical wavelength"));
+    pe_props.insert(
+        "wavelength".into(),
+        quantity("reference optical wavelength"),
+    );
     pe_props.insert("wavelength_unit".into(), json!({ "type": "string" }));
     pe_props.insert("matrix".into(), json!({ "type": "array", "description": "6x6 dimensionless Pockels photoelastic matrix (may be asymmetric and indefinite)" }));
     for i in 1..=6 {
@@ -471,14 +683,21 @@ pub fn material_schema() -> Value {
     eo_sub_props.insert("matrix".into(), json!({ "type": "array", "description": "6x3 Pockels electro-optic matrix in m/V (default pm/V)" }));
     for i in 1..=6 {
         for j in 1..=3 {
-            eo_sub_props.insert(format!("r{i}{j}"), quantity("linear electro-optic entry, pm/V"));
+            eo_sub_props.insert(
+                format!("r{i}{j}"),
+                quantity("linear electro-optic entry, pm/V"),
+            );
         }
     }
-    let eo_sub_schema = json!({ "type": "object", "additionalProperties": false, "properties": eo_sub_props });
+    let eo_sub_schema =
+        json!({ "type": "object", "additionalProperties": false, "properties": eo_sub_props });
 
     let mut eo_props = serde_json::Map::new();
     eo_props.insert("source".into(), source_ref());
-    eo_props.insert("wavelength".into(), quantity("reference optical wavelength"));
+    eo_props.insert(
+        "wavelength".into(),
+        quantity("reference optical wavelength"),
+    );
     eo_props.insert("wavelength_unit".into(), json!({ "type": "string" }));
     eo_props.insert("unit".into(), json!({ "type": "string" }));
     eo_props.insert("clamped".into(), eo_sub_schema.clone());
@@ -487,15 +706,27 @@ pub fn material_schema() -> Value {
     eo_props.insert("state".into(), json!({ "enum": ["clamped", "free"] }));
     for i in 1..=6 {
         for j in 1..=3 {
-            eo_props.insert(format!("r{i}{j}"), quantity("linear electro-optic entry, pm/V"));
+            eo_props.insert(
+                format!("r{i}{j}"),
+                quantity("linear electro-optic entry, pm/V"),
+            );
         }
     }
 
     let mut ve_props = serde_json::Map::new();
     ve_props.insert("source".into(), source_ref());
-    ve_props.insert("unit".into(), json!({ "type": "string", "description": "dynamic viscosity unit, e.g. mPa*s or Pa*s" }));
-    ve_props.insert("matrix".into(), json!({ "type": "array", "description": "symmetric 6x6 phonon viscosity matrix eta_IJ" }));
-    ve_props.insert("cryo_qm_floor".into(), json!({ "type": "number", "exclusiveMinimum": 0 }));
+    ve_props.insert(
+        "unit".into(),
+        json!({ "type": "string", "description": "dynamic viscosity unit, e.g. mPa*s or Pa*s" }),
+    );
+    ve_props.insert(
+        "matrix".into(),
+        json!({ "type": "array", "description": "symmetric 6x6 phonon viscosity matrix eta_IJ" }),
+    );
+    ve_props.insert(
+        "cryo_qm_floor".into(),
+        json!({ "type": "number", "exclusiveMinimum": 0 }),
+    );
     for i in 1..=6 {
         for j in i..=6 {
             ve_props.insert(format!("eta{i}{j}"), quantity("viscosity entry, Pa*s"));
@@ -514,14 +745,29 @@ pub fn material_schema() -> Value {
     top.insert("notes".into(), json!({ "type": "string" }));
     top.insert("kind".into(), json!({ "enum": ["crystalline", "polycrystalline", "amorphous", "superconductor", "semiconductor", "dielectric", "metal", "polymer", "fluid"] }));
     top.insert("point_group".into(), json!({ "enum": pg_enum, "description": "Hermann-Mauguin point group; centrosymmetric groups forbid piezoelectric and electro_optic" }));
-    top.insert("crystal_setting".into(), json!({ "enum": ["IEEE-1987", "IRE-1949"] }));
-    top.insert("reference_temperature".into(), quantity("reference temperature T_ref, default 293.15 K"));
-    top.insert("reference_temperature_unit".into(), json!({ "type": "string" }));
+    top.insert(
+        "crystal_setting".into(),
+        json!({ "enum": ["IEEE-1987", "IRE-1949"] }),
+    );
+    top.insert(
+        "reference_temperature".into(),
+        quantity("reference temperature T_ref, default 293.15 K"),
+    );
+    top.insert(
+        "reference_temperature_unit".into(),
+        json!({ "type": "string" }),
+    );
     top.insert("density".into(), quantity("mass density, kg/m^3"));
     top.insert("density_unit".into(), json!({ "type": "string" }));
-    top.insert("residual_stress".into(), tensor("built-in thin-film residual stress tensor, Pa"));
+    top.insert(
+        "residual_stress".into(),
+        tensor("built-in thin-film residual stress tensor, Pa"),
+    );
     top.insert("residual_stress_unit".into(), json!({ "type": "string" }));
-    top.insert("elastic".into(), json!({ "type": "object", "additionalProperties": false, "properties": elastic }));
+    top.insert(
+        "elastic".into(),
+        json!({ "type": "object", "additionalProperties": false, "properties": elastic }),
+    );
     top.insert("thermal".into(), thermal_v2_schema());
     top.insert(
         "electrical".into(),
@@ -539,10 +785,22 @@ pub fn material_schema() -> Value {
     );
     top.insert("dielectric".into(), dielectric_schema());
     top.insert("superconducting".into(), superconducting_schema());
-    top.insert("piezoelectric".into(), json!({ "type": "object", "additionalProperties": false, "properties": piezo_props }));
-    top.insert("photoelastic".into(), json!({ "type": "object", "additionalProperties": false, "properties": pe_props }));
-    top.insert("electro_optic".into(), json!({ "type": "object", "additionalProperties": false, "properties": eo_props }));
-    top.insert("viscoelastic".into(), json!({ "type": "object", "additionalProperties": false, "properties": ve_props }));
+    top.insert(
+        "piezoelectric".into(),
+        json!({ "type": "object", "additionalProperties": false, "properties": piezo_props }),
+    );
+    top.insert(
+        "photoelastic".into(),
+        json!({ "type": "object", "additionalProperties": false, "properties": pe_props }),
+    );
+    top.insert(
+        "electro_optic".into(),
+        json!({ "type": "object", "additionalProperties": false, "properties": eo_props }),
+    );
+    top.insert(
+        "viscoelastic".into(),
+        json!({ "type": "object", "additionalProperties": false, "properties": ve_props }),
+    );
     top.insert(
         "interfaces".into(),
         json!({

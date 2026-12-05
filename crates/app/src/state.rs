@@ -22,7 +22,14 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [Tab::Geometry, Tab::Materials, Tab::Physics, Tab::Study, Tab::Results, Tab::Analysis];
+    pub const ALL: [Tab; 6] = [
+        Tab::Geometry,
+        Tab::Materials,
+        Tab::Physics,
+        Tab::Study,
+        Tab::Results,
+        Tab::Analysis,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             Tab::Geometry => "Geometry",
@@ -49,7 +56,11 @@ pub struct Doc {
 
 impl Doc {
     pub fn dim(&self) -> usize {
-        self.mesh.as_ref().map(|m| m.dim).or_else(|| self.view.as_ref().map(|v| v.dim)).unwrap_or(2)
+        self.mesh
+            .as_ref()
+            .map(|m| m.dim)
+            .or_else(|| self.view.as_ref().map(|v| v.dim))
+            .unwrap_or(2)
     }
 
     pub fn set_model(&mut self, model: Arc<MeshedModel>, source: &str) {
@@ -110,14 +121,29 @@ pub struct ViewSolution {
     pub neff: Option<(f64, f64)>,
 }
 
-fn view_solution(s: &nyx_engine::facade::physics::Solution, study: &str, dim: usize) -> ViewSolution {
-    let fields = s.flat_fields().into_iter().map(|(name, unit, values)| ViewField { name, unit, values }).collect();
+fn view_solution(
+    s: &nyx_engine::facade::physics::Solution,
+    study: &str,
+    dim: usize,
+) -> ViewSolution {
+    let fields = s
+        .flat_fields()
+        .into_iter()
+        .map(|(name, unit, values)| ViewField { name, unit, values })
+        .collect();
     // the displacement of a real study is the vector field `u`; a complex-frequency mode has the real parts of its components
     let disp = if let Some(u) = s.field("u") {
         Some(u.values.clone())
     } else {
-        let axes: &[&str] = if dim == 3 { &["x", "y", "z"] } else { &["x", "z"] };
-        let comps: Option<Vec<&Vec<f64>>> = axes.iter().map(|ax| s.field(&format!("Re u{ax}")).map(|f| &f.values)).collect();
+        let axes: &[&str] = if dim == 3 {
+            &["x", "y", "z"]
+        } else {
+            &["x", "z"]
+        };
+        let comps: Option<Vec<&Vec<f64>>> = axes
+            .iter()
+            .map(|ax| s.field(&format!("Re u{ax}")).map(|f| &f.values))
+            .collect();
         comps.and_then(|comps| {
             let n = comps.first()?.len();
             let mut d = vec![0.0; n * dim];
@@ -134,7 +160,11 @@ fn view_solution(s: &nyx_engine::facade::physics::Solution, study: &str, dim: us
         fields,
         disp,
         value: s.value,
-        neff: if study == "modes" { s.eigenvalue.map(|e| (e[0], e[1])) } else { None },
+        neff: if study == "modes" {
+            s.eigenvalue.map(|e| (e[0], e[1]))
+        } else {
+            None
+        },
     }
 }
 
@@ -170,10 +200,19 @@ pub struct ResultView {
 }
 
 impl ResultView {
-    pub fn new(name: String, physics: Option<String>, result: Arc<SolveResult>, mesh: &SimplexMesh) -> Self {
+    pub fn new(
+        name: String,
+        physics: Option<String>,
+        result: Arc<SolveResult>,
+        mesh: &SimplexMesh,
+    ) -> Self {
         let dim = result.dim as usize;
         let display = Display::new(mesh, result.order as usize);
-        let sols: Vec<ViewSolution> = result.solutions.iter().map(|s| view_solution(s, &result.study, dim)).collect();
+        let sols: Vec<ViewSolution> = result
+            .solutions
+            .iter()
+            .map(|s| view_solution(s, &result.study, dim))
+            .collect();
         // deformation scale such that the largest displacement is 10 % of the model size
         let mut auto_warp = 0.0;
         if let Some(d) = sols.iter().filter_map(|s| s.disp.as_ref()).next() {
@@ -184,7 +223,14 @@ impl ResultView {
                 auto_warp = ((if sols.len() > 1 { 0.2 } else { 0.1 }) * size / maxd) as f32;
             }
         }
-        let field = sols.first().and_then(|s| s.fields.iter().position(|f| f.name == "|u|" || f.name == "T" || f.name == "V" || f.name == "|E|")).unwrap_or(0);
+        let field = sols
+            .first()
+            .and_then(|s| {
+                s.fields.iter().position(|f| {
+                    f.name == "|u|" || f.name == "T" || f.name == "V" || f.name == "|E|"
+                })
+            })
+            .unwrap_or(0);
         let has_disp = sols.iter().any(|s| s.disp.is_some());
         ResultView {
             name,
@@ -366,7 +412,11 @@ mod tests {
 
     #[test]
     fn doc_clear_mesh_resets_fields() {
-        let mut doc = Doc { mesh_error: Some("err".into()), source: "test".into(), ..Default::default() };
+        let mut doc = Doc {
+            mesh_error: Some("err".into()),
+            source: "test".into(),
+            ..Default::default()
+        };
         doc.clear_mesh();
         assert!(doc.model.is_none());
         assert!(doc.mesh.is_none());
@@ -377,6 +427,16 @@ mod tests {
     #[test]
     fn canvas_hover_defaults_to_none() {
         let h = CanvasHover::default();
-        assert_eq!(h, CanvasHover { hovered_feature: None, selected_feature: None, hovered_domain: None, hovered_boundary: None, clicked_domain: None, clicked_boundary: None });
+        assert_eq!(
+            h,
+            CanvasHover {
+                hovered_feature: None,
+                selected_feature: None,
+                hovered_domain: None,
+                hovered_boundary: None,
+                clicked_domain: None,
+                clicked_boundary: None
+            }
+        );
     }
 }

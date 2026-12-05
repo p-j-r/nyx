@@ -90,10 +90,16 @@ pub fn dot_and_norm_sq<T: Scalar>(x: &[T], y: &[T], conjugate: bool) -> (T, f64)
     assert_eq!(x.len(), y.len());
     let parts = par::chunk_map(x.len().div_ceil(CHUNK), par::worth_parallel(x.len()), |c| {
         let (s, e) = (c * CHUNK, ((c + 1) * CHUNK).min(x.len()));
-        let d = if conjugate { T::k_dotc(&x[s..e], &y[s..e]) } else { T::k_dotu(&x[s..e], &y[s..e]) };
+        let d = if conjugate {
+            T::k_dotc(&x[s..e], &y[s..e])
+        } else {
+            T::k_dotu(&x[s..e], &y[s..e])
+        };
         (d, T::k_dotc(&x[s..e], &x[s..e]).re())
     });
-    parts.into_iter().fold((T::ZERO, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
+    parts
+        .into_iter()
+        .fold((T::ZERO, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
 
 /// One fused pass of the (preconditioned) CG update, for the identity (`diag = None`, `z`
@@ -112,10 +118,16 @@ pub fn cg_update<T: Scalar>(
 ) -> (T, f64, f64) {
     let n = x.len();
     assert!(
-        p.len() == n && w.len() == n && r.len() == n && (diag.is_none() || (z.len() == n && diag.unwrap().len() == n))
+        p.len() == n
+            && w.len() == n
+            && r.len() == n
+            && (diag.is_none() || (z.len() == n && diag.unwrap().len() == n))
     );
-    let (xs, rs, zs) =
-        (par::RawCols::new(x, n, 1), par::RawCols::new(r, n, 1), par::RawCols::new(z, n, usize::from(diag.is_some())));
+    let (xs, rs, zs) = (
+        par::RawCols::new(x, n, 1),
+        par::RawCols::new(r, n, 1),
+        par::RawCols::new(z, n, usize::from(diag.is_some())),
+    );
     let parts = par::chunk_map(n.div_ceil(CHUNK), par::worth_parallel(n), |c| {
         let (s, e) = (c * CHUNK, ((c + 1) * CHUNK).min(n));
         // SAFETY: Chunk `c` owns disjoint row range `s..e` of distinct buffers `x` and `r`.
@@ -129,16 +141,30 @@ pub fn cg_update<T: Scalar>(
                 for ((zi, di), ri) in zc.iter_mut().zip(&d[s..e]).zip(rc.iter()) {
                     *zi = *di * *ri;
                 }
-                let zr = if conjugate { T::k_dotc(zc, rc) } else { T::k_dotu(zc, rc) };
+                let zr = if conjugate {
+                    T::k_dotc(zc, rc)
+                } else {
+                    T::k_dotu(zc, rc)
+                };
                 (zr, T::k_dotc(zc, zc).re(), T::k_dotc(rc, rc).re())
             }
             None => {
                 let rr = T::k_dotc(rc, rc).re();
-                (if conjugate { T::from_f64(rr) } else { T::k_dotu(rc, rc) }, rr, rr)
+                (
+                    if conjugate {
+                        T::from_f64(rr)
+                    } else {
+                        T::k_dotu(rc, rc)
+                    },
+                    rr,
+                    rr,
+                )
             }
         }
     });
-    parts.into_iter().fold((T::ZERO, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
+    parts.into_iter().fold((T::ZERO, 0.0, 0.0), |a, b| {
+        (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+    })
 }
 
 #[cfg(test)]
@@ -150,7 +176,10 @@ mod tests {
     fn check<T: Scalar>() {
         let n = 3 * CHUNK + 17;
         let (x, y) = (random_vector::<T>(n, 1), random_vector::<T>(n, 2));
-        let want = x.iter().zip(&y).fold(T::ZERO, |a, (p, q)| a + p.conj() * *q);
+        let want = x
+            .iter()
+            .zip(&y)
+            .fold(T::ZERO, |a, (p, q)| a + p.conj() * *q);
         assert!((dotc(&x, &y) - want).modulus() < 1e-10);
         let nrm = norm2(&x);
         assert!((nrm * nrm - x.iter().map(|v| v.modulus_sq()).sum::<f64>()).abs() < 1e-8);

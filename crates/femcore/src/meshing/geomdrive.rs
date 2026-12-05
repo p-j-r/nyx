@@ -120,7 +120,12 @@ impl MeshedGeom {
                     self.labels
                         .domains
                         .iter()
-                        .filter(|d| d.name == base || d.name.strip_prefix(base).is_some_and(|r| r.starts_with('.')))
+                        .filter(|d| {
+                            d.name == base
+                                || d.name
+                                    .strip_prefix(base)
+                                    .is_some_and(|r| r.starts_with('.'))
+                        })
                         .map(|d| d.id),
                 ),
                 None => v.extend(self.labels.domain(item)),
@@ -171,7 +176,9 @@ impl MeshedGeom {
                         None,
                     ),
                     PmlCoordKind::Cylindrical if p.r_in > 0.0 => {
-                        let ax_len = (p.axis[0] * p.axis[0] + p.axis[1] * p.axis[1] + p.axis[2] * p.axis[2]).sqrt();
+                        let ax_len =
+                            (p.axis[0] * p.axis[0] + p.axis[1] * p.axis[1] + p.axis[2] * p.axis[2])
+                                .sqrt();
                         let a_hat = if ax_len > 1e-30 {
                             [p.axis[0] / ax_len, p.axis[1] / ax_len, p.axis[2] / ax_len]
                         } else if self.mesh.dim == 2 {
@@ -179,11 +186,14 @@ impl MeshedGeom {
                         } else {
                             [0.0, 0.0, 1.0]
                         };
-                        let c_dot_a = p.center[0] * a_hat[0] + p.center[1] * a_hat[1] + p.center[2] * a_hat[2];
+                        let c_dot_a = p.center[0] * a_hat[0]
+                            + p.center[1] * a_hat[1]
+                            + p.center[2] * a_hat[2];
                         let s_dot = p.sides[0] as f64 * a_hat[0]
                             + p.sides[1] as f64 * a_hat[1]
                             + p.sides[2] as f64 * a_hat[2];
-                        let radial_on = matches!(p.role, PmlRole::RadialShell | PmlRole::CornerAnnulus);
+                        let radial_on =
+                            matches!(p.role, PmlRole::RadialShell | PmlRole::CornerAnnulus);
                         let axial = if matches!(p.role, PmlRole::EndCap | PmlRole::CornerAnnulus) {
                             if s_dot < -0.5 {
                                 PmlDir::Minus
@@ -201,7 +211,11 @@ impl MeshedGeom {
                             PmlDir::Off => 0.0,
                         };
                         let r_thickness = if radial_on { p.thickness } else { 0.0 };
-                        let z_thickness = if axial != PmlDir::Off { p.thickness } else { 0.0 };
+                        let z_thickness = if axial != PmlDir::Off {
+                            p.thickness
+                        } else {
+                            0.0
+                        };
                         (
                             PmlCoord::Cylindrical {
                                 center: p.center,
@@ -223,13 +237,15 @@ impl MeshedGeom {
                         for a in 0..3 {
                             if p.sides[a] < 0
                                 && (p.mode == PmlGrowMode::Outward
-                                    || ((reg_bb.hi[a] - reg_bb.lo[a]) - p.thickness).abs() <= 1e-5 * p.thickness)
+                                    || ((reg_bb.hi[a] - reg_bb.lo[a]) - p.thickness).abs()
+                                        <= 1e-5 * p.thickness)
                             {
                                 lo[a] = p.window.lo[a] - p.thickness;
                                 hi[a] = p.window.lo[a];
                             } else if p.sides[a] > 0
                                 && (p.mode == PmlGrowMode::Outward
-                                    || ((reg_bb.hi[a] - reg_bb.lo[a]) - p.thickness).abs() <= 1e-5 * p.thickness)
+                                    || ((reg_bb.hi[a] - reg_bb.lo[a]) - p.thickness).abs()
+                                        <= 1e-5 * p.thickness)
                             {
                                 lo[a] = p.window.hi[a];
                                 hi[a] = p.window.hi[a] + p.thickness;
@@ -259,7 +275,9 @@ impl MeshedGeom {
 
 /// Evaluates a feature list to the tier the mesher needs.
 pub fn evaluate(list: &FeatureList) -> Result<Evaluated, String> {
-    geom::eval::Evaluator::new().eval(list, Tier::Complex).map_err(|e| e.to_string())
+    geom::eval::Evaluator::new()
+        .eval(list, Tier::Complex)
+        .map_err(|e| e.to_string())
 }
 
 /// The element sizes a model asks for: per region (the global size, the `Size` rules on regions, and thickness / layers in an absorbing
@@ -293,7 +311,10 @@ pub(crate) fn size_map_with_skip(ev: &Evaluated, h: f64, skip: &[bool]) -> SizeM
             _ => {}
         }
     }
-    SizeMap { region_h, edge_rule }
+    SizeMap {
+        region_h,
+        edge_rule,
+    }
 }
 
 /// Meshes a 2D model (the x-z cross-section) with triangles.
@@ -322,12 +343,17 @@ pub fn mesh_geom_2d_with_skip(
     let labels = ev.label_map().map_err(|e| e.to_string())?;
     let max_dev = opts.max_dev.unwrap_or(opts.h / 50.0);
 
-    let SizeMap { region_h, edge_rule } = size_map_with_skip(&ev, opts.h, skip);
+    let SizeMap {
+        region_h,
+        edge_rule,
+    } = size_map_with_skip(&ev, opts.h, skip);
     let skipped = |r: usize| skip.get(r).copied().unwrap_or(false);
     let meshable: Vec<bool> = labels
         .domains
         .iter()
-        .map(|d| !skipped(d.region as usize) && !matches!(d.kind, RegionKind::Hole | RegionKind::Void))
+        .map(|d| {
+            !skipped(d.region as usize) && !matches!(d.kind, RegionKind::Hole | RegionKind::Void)
+        })
         .collect();
     let has_skip = skip.iter().any(|&s| s);
 
@@ -442,7 +468,9 @@ pub fn mesh_geom_2d_with_skip(
         let mut adj: Vec<Vec<(usize, [f64; 2])>> = vec![Vec::new(); nv];
         let mut is_child_vert = vec![false; nv];
         for (i, ed) in ev.edges().iter().enumerate() {
-            let Some((src_e, t2)) = periodic_copy[i] else { continue };
+            let Some((src_e, t2)) = periodic_copy[i] else {
+                continue;
+            };
             let src_ed = &ev.edges()[src_e];
             let (a0, a1) = (src_ed.v0 as usize, src_ed.v1 as usize);
             let (b0, b1) = (ed.v0 as usize, ed.v1 as usize);
@@ -493,7 +521,11 @@ pub fn mesh_geom_2d_with_skip(
             }
             comp.sort_unstable();
             // Pick canonical root: smallest non-child (source) vertex in the orbit, else smallest vertex id.
-            let root = comp.iter().copied().find(|&v| !is_child_vert[v]).unwrap_or(comp[0]);
+            let root = comp
+                .iter()
+                .copied()
+                .find(|&v| !is_child_vert[v])
+                .unwrap_or(comp[0]);
             // BFS from canonical root so every corner in the orbit has exact `orig_vert_pos[root] + shift`.
             let mut dist_done = vec![false; nv];
             let mut acc_shift = vec![[0.0f64; 2]; nv];
@@ -507,7 +539,10 @@ pub fn mesh_geom_2d_with_skip(
                         dist_done[w] = true;
                         let sw = [su[0] + sh[0], su[1] + sh[1]];
                         acc_shift[w] = sw;
-                        vert_pos[w] = [orig_vert_pos[root][0] + sw[0], orig_vert_pos[root][1] + sw[1]];
+                        vert_pos[w] = [
+                            orig_vert_pos[root][0] + sw[0],
+                            orig_vert_pos[root][1] + sw[1],
+                        ];
                         queue.push_back(w);
                     }
                 }
@@ -521,26 +556,49 @@ pub fn mesh_geom_2d_with_skip(
         }
         let Some(h) = edge_h[i] else { continue };
         let ed = &ev.edges()[i];
-        let mut pts: Vec<[f64; 2]> =
-            ev.discretize_edge(i as u32, DiscretizeOpts { max_dev, max_len: h }).into_iter().map(|(_, p)| w2(p)).collect();
+        let mut pts: Vec<[f64; 2]> = ev
+            .discretize_edge(
+                i as u32,
+                DiscretizeOpts {
+                    max_dev,
+                    max_len: h,
+                },
+            )
+            .into_iter()
+            .map(|(_, p)| w2(p))
+            .collect();
         let last = pts.len() - 1;
         pts[0] = vert_pos[ed.v0 as usize];
         pts[last] = vert_pos[ed.v1 as usize];
         chain_pts_by_edge[i] = Some(pts);
     }
     for (i, ed) in ev.edges().iter().enumerate() {
-        let Some((src_e, t2)) = periodic_copy[i] else { continue };
-        let Some(src_pts) = chain_pts_by_edge[src_e].as_ref() else { continue };
+        let Some((src_e, t2)) = periodic_copy[i] else {
+            continue;
+        };
+        let Some(src_pts) = chain_pts_by_edge[src_e].as_ref() else {
+            continue;
+        };
         let p0 = vert_pos[ed.v0 as usize];
         let p1 = vert_pos[ed.v1 as usize];
         let s0 = [src_pts[0][0] + t2[0], src_pts[0][1] + t2[1]];
-        let s1 = [src_pts[src_pts.len() - 1][0] + t2[0], src_pts[src_pts.len() - 1][1] + t2[1]];
+        let s1 = [
+            src_pts[src_pts.len() - 1][0] + t2[0],
+            src_pts[src_pts.len() - 1][1] + t2[1],
+        ];
         let rev = (p0[0] - s1[0]).hypot(p0[1] - s1[1]) + (p1[0] - s0[0]).hypot(p1[1] - s0[1])
             < (p0[0] - s0[0]).hypot(p0[1] - s0[1]) + (p1[0] - s1[0]).hypot(p1[1] - s1[1]);
         let mut pts: Vec<[f64; 2]> = if rev {
-            src_pts.iter().rev().map(|p| [p[0] + t2[0], p[1] + t2[1]]).collect()
+            src_pts
+                .iter()
+                .rev()
+                .map(|p| [p[0] + t2[0], p[1] + t2[1]])
+                .collect()
         } else {
-            src_pts.iter().map(|p| [p[0] + t2[0], p[1] + t2[1]]).collect()
+            src_pts
+                .iter()
+                .map(|p| [p[0] + t2[0], p[1] + t2[1]])
+                .collect()
         };
         let last = pts.len() - 1;
         pts[0] = p0;
@@ -549,9 +607,17 @@ pub fn mesh_geom_2d_with_skip(
     }
     let mut chains = Vec::with_capacity(ev.edges().len());
     for (i, ed) in ev.edges().iter().enumerate() {
-        let Some(pts) = chain_pts_by_edge[i].take() else { continue };
-        let label = labels.label_of_edge(i as u32).ok_or_else(|| format!("edge '{}' has no boundary label", ed.name))?;
-        chains.push(Chain { pts, label, part: i });
+        let Some(pts) = chain_pts_by_edge[i].take() else {
+            continue;
+        };
+        let label = labels
+            .label_of_edge(i as u32)
+            .ok_or_else(|| format!("edge '{}' has no boundary label", ed.name))?;
+        chains.push(Chain {
+            pts,
+            label,
+            part: i,
+        });
     }
 
     // domain of a region; holes, voids, and skipped PML regions have none
@@ -596,7 +662,10 @@ pub fn mesh_geom_2d_with_skip(
         .filter(|&r| domain_of[r].is_some())
         .map(|r| region_h[r])
         .fold(opts.h, f64::min);
-    let domain_at = |c: [f64; 2]| ev.classify([c[0], 0.0, c[1]]).and_then(|r| domain_of[r as usize]);
+    let domain_at = |c: [f64; 2]| {
+        ev.classify([c[0], 0.0, c[1]])
+            .and_then(|r| domain_of[r as usize])
+    };
     let (mesh, mc_rep) = mesh_chains(
         &chains,
         &fills,
@@ -632,14 +701,30 @@ pub fn mesh_geom_2d_with_skip(
 }
 
 /// Labels of whatever a selector text picks in an evaluated model: boundary labels for edges, domain labels for regions.
-pub fn select_labels(ev: &Evaluated, labels: &LabelMap, selector: &str) -> Result<Vec<i32>, String> {
+pub fn select_labels(
+    ev: &Evaluated,
+    labels: &LabelMap,
+    selector: &str,
+) -> Result<Vec<i32>, String> {
     let sel = Selector::parse(selector).map_err(|e| e.to_string())?;
     let r = ev.resolve(&sel).map_err(|e| e.to_string())?;
     match r.set.kind {
-        EntityKind::Regions => Ok(r.set.ids.iter().map(|&i| labels.domains[i as usize].id).collect()),
-        EntityKind::Vertices => Err(format!("'{selector}' selects vertices, which have no label")),
+        EntityKind::Regions => Ok(r
+            .set
+            .ids
+            .iter()
+            .map(|&i| labels.domains[i as usize].id)
+            .collect()),
+        EntityKind::Vertices => Err(format!(
+            "'{selector}' selects vertices, which have no label"
+        )),
         _ => {
-            let mut v: Vec<i32> = r.set.ids.iter().filter_map(|&e| labels.label_of_edge(e)).collect();
+            let mut v: Vec<i32> = r
+                .set
+                .ids
+                .iter()
+                .filter_map(|&e| labels.label_of_edge(e))
+                .collect();
             v.sort_unstable();
             v.dedup();
             Ok(v)
@@ -664,9 +749,21 @@ pub fn plate(lx: f64, lz: f64, h: f64) -> Result<Plate, String> {
     m.overlay(&[("plate", r)]);
     let g = mesh_geom_2d(evaluate(&m.list)?, &GeomMeshOpts::new(h))?;
     let side = |sel: &str| g.select(sel);
-    let (xmin, xmax, zmin, zmax) = (side("plane(x = 0)")?, side(&format!("plane(x = {lx:e})"))?, side("plane(z = 0)")?, side(&format!("plane(z = {lz:e})"))?);
+    let (xmin, xmax, zmin, zmax) = (
+        side("plane(x = 0)")?,
+        side(&format!("plane(x = {lx:e})"))?,
+        side("plane(z = 0)")?,
+        side(&format!("plane(z = {lz:e})"))?,
+    );
     let domain = g.domain("plate").ok_or("the plate has no domain")?;
-    Ok(Plate { mesh: g.mesh, domain, xmin, xmax, zmin, zmax })
+    Ok(Plate {
+        mesh: g.mesh,
+        domain,
+        xmin,
+        xmax,
+        zmin,
+        zmax,
+    })
 }
 
 /// A box `[0, lx] x [0, ly] x [0, lz]`: the plate swept along y through `ny` layers (`extrude_y`). The vertices of the section are put in coordinate order first (`sort_nodes`), so that opposite side walls can be paired by a Floquet condition. The side walls keep the labels of the
@@ -685,8 +782,26 @@ pub struct Block {
 pub fn block(lx: f64, ly: f64, lz: f64, h: f64, ny: usize) -> Result<Block, String> {
     let p = plate(lx, lz, h)?;
     let nb = p.mesh.facet_labels.iter().copied().max().unwrap_or(0);
-    let mesh = crate::meshing::mesher::extrude_y(&sort_nodes(&p.mesh), &[crate::meshing::mesher::Layer { thickness: ly, n: ny, domain_offset: 0, fill: None }], 0.0)?;
-    Ok(Block { mesh, domain: p.domain, xmin: p.xmin, xmax: p.xmax, zmin: p.zmin, zmax: p.zmax, ymin: vec![nb + 1], ymax: vec![nb + 2] })
+    let mesh = crate::meshing::mesher::extrude_y(
+        &sort_nodes(&p.mesh),
+        &[crate::meshing::mesher::Layer {
+            thickness: ly,
+            n: ny,
+            domain_offset: 0,
+            fill: None,
+        }],
+        0.0,
+    )?;
+    Ok(Block {
+        mesh,
+        domain: p.domain,
+        xmin: p.xmin,
+        xmax: p.xmax,
+        zmin: p.zmin,
+        zmax: p.zmax,
+        ymin: vec![nb + 1],
+        ymax: vec![nb + 2],
+    })
 }
 
 /// The mesh with its vertices renumbered in the order of their coordinates (x first, then the second axis, equal to a tolerance of
@@ -703,16 +818,28 @@ pub fn sort_nodes(m: &SimplexMesh) -> SimplexMesh {
             hi[k] = hi[k].max(p[k]);
         }
     }
-    let q = |i: usize, k: usize| ((m.points[i * d + k] - lo[k]) / ((hi[k] - lo[k]).max(1e-300) * 1e-9)).round() as i64;
+    let q = |i: usize, k: usize| {
+        ((m.points[i * d + k] - lo[k]) / ((hi[k] - lo[k]).max(1e-300) * 1e-9)).round() as i64
+    };
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| (0..d).map(|k| q(i, k)).collect::<Vec<_>>());
     let mut new_of = vec![0u32; n];
     for (new, &old) in order.iter().enumerate() {
         new_of[old] = new as u32;
     }
-    let points: Vec<f64> = order.iter().flat_map(|&i| m.points[i * d..(i + 1) * d].iter().copied()).collect();
+    let points: Vec<f64> = order
+        .iter()
+        .flat_map(|&i| m.points[i * d..(i + 1) * d].iter().copied())
+        .collect();
     let map = |v: &[u32]| v.iter().map(|&i| new_of[i as usize]).collect::<Vec<u32>>();
-    SimplexMesh::new(d, points, map(&m.cells), m.cell_labels.clone(), map(&m.facets), m.facet_labels.clone())
+    SimplexMesh::new(
+        d,
+        points,
+        map(&m.cells),
+        m.cell_labels.clone(),
+        map(&m.facets),
+        m.facet_labels.clone(),
+    )
 }
 
 #[cfg(test)]
@@ -769,33 +896,55 @@ mod tests {
                 }
             }
             vs.into_iter()
-                .map(|v| [g.mesh.points[2 * v as usize], g.mesh.points[2 * v as usize + 1]])
+                .map(|v| {
+                    [
+                        g.mesh.points[2 * v as usize],
+                        g.mesh.points[2 * v as usize + 1],
+                    ]
+                })
                 .collect()
         };
 
         let left = collect_pts("plane(x = 0)");
         let right = collect_pts("plane(x = 1)");
-        assert!(left.len() >= 4, "synchronized periodic edge refinement should refine both sides");
-        assert_eq!(left.len(), right.len(), "periodic x-pair vertex counts must match");
+        assert!(
+            left.len() >= 4,
+            "synchronized periodic edge refinement should refine both sides"
+        );
+        assert_eq!(
+            left.len(),
+            right.len(),
+            "periodic x-pair vertex counts must match"
+        );
         for p in &left {
             let target = [p[0] + lx, p[1]];
             let min_d = right
                 .iter()
                 .map(|q| (q[0] - target[0]).hypot(q[1] - target[1]))
                 .fold(f64::INFINITY, f64::min);
-            assert!(min_d <= 1e-12, "x-periodic corner/vertex drifted by {min_d:e} for {p:?}");
+            assert!(
+                min_d <= 1e-12,
+                "x-periodic corner/vertex drifted by {min_d:e} for {p:?}"
+            );
         }
 
         let bot = collect_pts("plane(z = 0)");
         let top = collect_pts("plane(z = 0.7)");
-        assert_eq!(bot.len(), top.len(), "periodic z-pair vertex counts must match");
+        assert_eq!(
+            bot.len(),
+            top.len(),
+            "periodic z-pair vertex counts must match"
+        );
         for p in &bot {
             let target = [p[0], p[1] + lz];
             let min_d = top
                 .iter()
                 .map(|q| (q[0] - target[0]).hypot(q[1] - target[1]))
                 .fold(f64::INFINITY, f64::min);
-            assert!(min_d <= 1e-12, "z-periodic corner/vertex drifted by {min_d:e} for {p:?}");
+            assert!(
+                min_d <= 1e-12,
+                "z-periodic corner/vertex drifted by {min_d:e} for {p:?}"
+            );
         }
     }
 }

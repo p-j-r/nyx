@@ -14,7 +14,9 @@ use crate::mesh::{Mesh, SimplexMesh};
 use crate::meshing::adapt3d::FaceTable;
 use crate::meshing::geomdrive::MeshedGeom;
 use crate::meshing::pml_box::{build_pml_with_sheets, propagate_cartesian_edge_nodes, PmlSpec};
-use crate::meshing::pml_common::{canonical_quad_face, facet_key, validate_pml_ray_invariance, FacetKey};
+use crate::meshing::pml_common::{
+    canonical_quad_face, facet_key, validate_pml_ray_invariance, FacetKey,
+};
 use crate::meshing::pml_cyl::{
     build_pml_cylinder_3d_with_edges_and_sheets, CylPmlSpec3d, CylRegionRole,
 };
@@ -74,7 +76,10 @@ pub fn structured_pml_3d_native(g: MeshedGeom) -> Result<Native3, String> {
 
 /// Builds uncut 3D mixed `Tet` + `Prism` + `Hex` structured absorbing layers across Cartesian, Cylindrical,
 /// and Spherical topologies (both `Outward` and `Inward`).
-pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Result<Native3, String> {
+pub fn structured_pml_3d_native_with_curved(
+    g: MeshedGeom,
+    curved: bool,
+) -> Result<Native3, String> {
     let curved = curved || g.mesh.has_curved();
     let ev = g.eval.clone();
     validate_pml_ray_invariance(&ev)?;
@@ -101,7 +106,10 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
     let mut parent_of_pml: BTreeMap<i32, i32> = BTreeMap::new();
     for p in pieces {
         if let Some(par) = p.parent {
-            parent_of_pml.insert(domain_of_region[p.region as usize], domain_of_region[par as usize]);
+            parent_of_pml.insert(
+                domain_of_region[p.region as usize],
+                domain_of_region[par as usize],
+            );
         }
     }
 
@@ -130,7 +138,10 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
         let mut piece_of_mat: BTreeMap<i32, i32> = BTreeMap::new();
         for p in pieces {
             if let Some(par) = p.parent {
-                piece_of_mat.insert(domain_of_region[par as usize], domain_of_region[p.region as usize]);
+                piece_of_mat.insert(
+                    domain_of_region[par as usize],
+                    domain_of_region[p.region as usize],
+                );
             }
         }
         let mut sp = SpherePmlSpec3d::new(p0.center, p0.r_in, p0.thickness, n_layers);
@@ -143,8 +154,10 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
         let mut built = build_pml_sphere_3d_with_edges(&work, &sp, &phys_edge_nodes)
             .map_err(|e| format!("structured spherical absorbing layers: {e}"))?;
         if !phys_qp_edges.is_empty() {
-            let mut qp: Vec<[u32; 2]> =
-                phys_qp_edges.into_iter().map(|[a, b]| [a.min(b), a.max(b)]).collect();
+            let mut qp: Vec<[u32; 2]> = phys_qp_edges
+                .into_iter()
+                .map(|[a, b]| [a.min(b), a.max(b)])
+                .collect();
             qp.sort_unstable();
             qp.dedup();
             built.mesh.qp_edges = qp;
@@ -152,10 +165,12 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
         let (n_phys_cells, n_phys_points) = (built.n_physical_cells, built.n_physical_points);
         let mut layer_cells = 0usize;
         for c in n_phys_cells..built.mesh.n_cells() {
-            let mat = built
-                .spec
-                .decode(built.mesh.label[c])
-                .ok_or_else(|| format!("layer cell {c} carries physical label {}", built.mesh.label[c]))?;
+            let mat = built.spec.decode(built.mesh.label[c]).ok_or_else(|| {
+                format!(
+                    "layer cell {c} carries physical label {}",
+                    built.mesh.label[c]
+                )
+            })?;
             let id = piece_of_mat.get(&mat).copied().ok_or_else(|| {
                 format!(
                     "geom has no spherical absorbing piece for region '{}'",
@@ -199,13 +214,23 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
         let ax_len = (p0.axis[0] * p0.axis[0] + p0.axis[1] * p0.axis[1] + p0.axis[2] * p0.axis[2])
             .sqrt()
             .max(1e-30);
-        let a_hat = [p0.axis[0] / ax_len, p0.axis[1] / ax_len, p0.axis[2] / ax_len];
+        let a_hat = [
+            p0.axis[0] / ax_len,
+            p0.axis[1] / ax_len,
+            p0.axis[2] / ax_len,
+        ];
         let ax_slot = (0..3)
             .max_by(|&a, &b| a_hat[a].abs().total_cmp(&a_hat[b].abs()))
             .unwrap_or(2);
 
-        let mut z_min = pieces.iter().map(|p| p.z_range[0]).fold(f64::INFINITY, f64::min);
-        let mut z_max = pieces.iter().map(|p| p.z_range[1]).fold(f64::NEG_INFINITY, f64::max);
+        let mut z_min = pieces
+            .iter()
+            .map(|p| p.z_range[0])
+            .fold(f64::INFINITY, f64::min);
+        let mut z_max = pieces
+            .iter()
+            .map(|p| p.z_range[1])
+            .fold(f64::NEG_INFINITY, f64::max);
         if !(z_max > z_min && z_min.is_finite() && z_max.is_finite()) {
             z_min = work
                 .points
@@ -273,7 +298,10 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
                 _ => None,
             };
             if let (Some(role), Some(par)) = (role_opt, p.parent) {
-                piece_of_role.insert((role, domain_of_region[par as usize]), domain_of_region[p.region as usize]);
+                piece_of_role.insert(
+                    (role, domain_of_region[par as usize]),
+                    domain_of_region[p.region as usize],
+                );
             }
         }
 
@@ -304,8 +332,10 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
         )
         .map_err(|e| format!("structured cylindrical absorbing layers: {e}"))?;
         if !phys_qp_edges.is_empty() {
-            let mut qp: Vec<[u32; 2]> =
-                phys_qp_edges.into_iter().map(|[a, b]| [a.min(b), a.max(b)]).collect();
+            let mut qp: Vec<[u32; 2]> = phys_qp_edges
+                .into_iter()
+                .map(|[a, b]| [a.min(b), a.max(b)])
+                .collect();
             qp.sort_unstable();
             qp.dedup();
             built.mesh.qp_edges = qp;
@@ -313,10 +343,12 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
         let (n_phys_cells, n_phys_points) = (built.n_physical_cells, built.n_physical_points);
         let mut layer_cells = 0usize;
         for c in n_phys_cells..built.mesh.n_cells() {
-            let (role, mat) = built
-                .spec
-                .decode(built.mesh.label[c])
-                .ok_or_else(|| format!("layer cell {c} carries physical label {}", built.mesh.label[c]))?;
+            let (role, mat) = built.spec.decode(built.mesh.label[c]).ok_or_else(|| {
+                format!(
+                    "layer cell {c} carries physical label {}",
+                    built.mesh.label[c]
+                )
+            })?;
             let id = piece_of_role.get(&(role, mat)).copied().ok_or_else(|| {
                 format!(
                     "geom has no cylindrical absorbing piece ({role:?}) for region '{}'",
@@ -381,7 +413,8 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
         }
         let n = (p.layers.round() as usize).max(1);
         if spec.layers[a][s] != 0
-            && (spec.layers[a][s] != n || (spec.thickness[a][s] - p.thickness).abs() > 1e-9 * p.thickness)
+            && (spec.layers[a][s] != n
+                || (spec.thickness[a][s] - p.thickness).abs() > 1e-9 * p.thickness)
         {
             return Err(format!(
                 "the absorbing pieces on side {s} of axis {a} disagree in thickness or number of layers; the structured layers need one"
@@ -395,8 +428,16 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
     let win = p0.window;
     spec.interface_box = Some(std::array::from_fn(|a| {
         [
-            if spec.layers[a][0] > 0 { win.lo[a] } else { phys_bb[a][0] },
-            if spec.layers[a][1] > 0 { win.hi[a] } else { phys_bb[a][1] },
+            if spec.layers[a][0] > 0 {
+                win.lo[a]
+            } else {
+                phys_bb[a][0]
+            },
+            if spec.layers[a][1] > 0 {
+                win.hi[a]
+            } else {
+                phys_bb[a][1]
+            },
         ]
     }));
     spec.label_base = stride;
@@ -420,10 +461,12 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
 
     let mut layer_cells = 0usize;
     for c in n_phys_cells..built.mesh.n_cells() {
-        let (code, material) = built
-            .spec
-            .decode(built.mesh.label[c])
-            .ok_or_else(|| format!("layer cell {c} carries the physical label {}", built.mesh.label[c]))?;
+        let (code, material) = built.spec.decode(built.mesh.label[c]).ok_or_else(|| {
+            format!(
+                "layer cell {c} carries the physical label {}",
+                built.mesh.label[c]
+            )
+        })?;
         let id = piece_of.get(&(code, material)).copied().ok_or_else(|| {
             format!(
                 "geom has no absorbing piece of {} for the stretch {:?}; the physical cell next to that layer is a different region than the piece was cut from",
@@ -498,7 +541,9 @@ fn split_3d_cells_preserving_curved_quads(cm: &CellMesh<3>) -> Result<SimplexMes
             .collect();
         let edge_delta = |u: u32, v: u32, emap: &BTreeMap<[u32; 2], [f64; 3]>| -> [f64; 3] {
             let key = [u.min(v), u.max(v)];
-            let Some(&q) = emap.get(&key) else { return [0.0; 3] };
+            let Some(&q) = emap.get(&key) else {
+                return [0.0; 3];
+            };
             let (pu, pv) = (cm.points[u as usize], cm.points[v as usize]);
             [
                 q[0] - 0.5 * (pu[0] + pv[0]),
@@ -538,7 +583,9 @@ fn split_3d_cells_preserving_curved_quads(cm: &CellMesh<3>) -> Result<SimplexMes
                 }
                 for (da, db) in [(q[0], q[2]), (q[1], q[3])] {
                     let dk = (da.min(db), da.max(db));
-                    if mesh.edges().binary_search(&dk).is_ok() && !edge_map.contains_key(&[dk.0, dk.1]) {
+                    if mesh.edges().binary_search(&dk).is_ok()
+                        && !edge_map.contains_key(&[dk.0, dk.1])
+                    {
                         let (pa, pb) = (cm.points[da as usize], cm.points[db as usize]);
                         diag_additions.push((
                             [dk.0, dk.1],
@@ -821,7 +868,9 @@ fn nearest_outer_label_3d(
         )
     })?;
     let cx = ev.complex();
-    let c3_non_stack = (cx.stack.is_none() && cx.planar.is_empty()).then(|| ev.complex3()).flatten();
+    let c3_non_stack = (cx.stack.is_none() && cx.planar.is_empty())
+        .then(|| ev.complex3())
+        .flatten();
     if let Some(wn) = want_normal {
         let aligned: Vec<usize> = cands
             .iter()
@@ -853,8 +902,12 @@ fn nearest_outer_label_3d(
     if let Some(c3) = c3_non_stack {
         let mut best: Option<(f64, i32)> = None;
         for &fi in cands {
-            let Some(surf) = c3.surface_of(fi) else { continue };
-            let Some(lab) = g.labels.label_of_edge(fi) else { continue };
+            let Some(surf) = c3.surface_of(fi) else {
+                continue;
+            };
+            let Some(lab) = g.labels.label_of_edge(fi) else {
+                continue;
+            };
             let hit = surf.project(p);
             if hit.dist.is_finite() && best.is_none_or(|(bd, _)| hit.dist < bd) {
                 best = Some((hit.dist, lab));
@@ -926,7 +979,9 @@ type PhysPart3d = (
 /// The mesh without the cells of `drop`, vertices renumbered in order (`unchanged` when `drop` removes 0 cells),
 /// surviving facet labels by face key, surviving `edge_nodes`, and surviving `qp_edges`.
 fn physical_part(m: &SimplexMesh, drop: &BTreeSet<i32>) -> PhysPart3d {
-    let keep: Vec<usize> = (0..m.n_cells()).filter(|&c| !drop.contains(&m.cell_labels[c])).collect();
+    let keep: Vec<usize> = (0..m.n_cells())
+        .filter(|&c| !drop.contains(&m.cell_labels[c]))
+        .collect();
     if keep.len() == m.n_cells() {
         let mut by_key = BTreeMap::new();
         for f in 0..m.n_facets() {
@@ -975,7 +1030,11 @@ fn physical_part(m: &SimplexMesh, drop: &BTreeSet<i32>) -> PhysPart3d {
     let mut by_key = BTreeMap::new();
     for f in 0..m.n_facets() {
         let v = m.facet(f);
-        let t = [new_id[v[0] as usize], new_id[v[1] as usize], new_id[v[2] as usize]];
+        let t = [
+            new_id[v[0] as usize],
+            new_id[v[1] as usize],
+            new_id[v[2] as usize],
+        ];
         let mut k = t;
         k.sort_unstable();
         if t.contains(&u32::MAX) || !faces.contains(&k) {
@@ -1086,9 +1145,17 @@ pub fn verify_pml_amr_interface_conformity(
         }
         for face in mesh.types[c].faces() {
             if face.len() == 3 {
-                let mut k = [vs[face[0] as usize], vs[face[1] as usize], vs[face[2] as usize]];
+                let mut k = [
+                    vs[face[0] as usize],
+                    vs[face[1] as usize],
+                    vs[face[2] as usize],
+                ];
                 k.sort_unstable();
-                let map = if is_pml { &mut pml_tri_count } else { &mut phys_tri_count };
+                let map = if is_pml {
+                    &mut pml_tri_count
+                } else {
+                    &mut phys_tri_count
+                };
                 *map.entry(k).or_insert(0) += 1;
             }
         }
@@ -1118,7 +1185,10 @@ pub fn verify_pml_amr_interface_conformity(
         }
     }
     for (&tri, &qcnt) in &pml_tri_count {
-        if !phys_tri_count.contains_key(&tri) && qcnt == 1 && tri.iter().all(|v| phys_verts.contains(v)) {
+        if !phys_tri_count.contains_key(&tri)
+            && qcnt == 1
+            && tri.iter().all(|v| phys_verts.contains(v))
+        {
             hanging_interface_facets += 1;
             issues.push(format!(
                 "unmatched PML interface triangle {tri:?} touches physical vertices without a matching physical face"
@@ -1155,7 +1225,9 @@ pub fn verify_pml_amr_interface_conformity(
                 if let Some(q) = mesh.edge_node(ek[0], ek[1]) {
                     if !q.iter().all(|x| x.is_finite()) {
                         invalid_curved_interface_edges += 1;
-                        issues.push(format!("non-finite curved mid-edge node on interface edge {ek:?}"));
+                        issues.push(format!(
+                            "non-finite curved mid-edge node on interface edge {ek:?}"
+                        ));
                     }
                 }
             }
@@ -1207,7 +1279,13 @@ pub fn rebuild_structured_pml_for_amr(
             .eval
             .pml_regions()
             .iter()
-            .filter_map(|p| adapted_physical.labels.domains.get(p.region as usize).map(|d| d.id))
+            .filter_map(|p| {
+                adapted_physical
+                    .labels
+                    .domains
+                    .get(p.region as usize)
+                    .map(|d| d.id)
+            })
             .collect();
         v.sort_unstable();
         v.dedup();
@@ -1219,7 +1297,9 @@ pub fn rebuild_structured_pml_for_amr(
                 Some(Mesh::D3(c)) => c,
                 _ => match g.into_exchange_mesh()? {
                     Mesh::D3(c) => c,
-                    Mesh::D2(_) => return Err("rebuild_structured_pml_for_amr requires a 3D mesh".into()),
+                    Mesh::D2(_) => {
+                        return Err("rebuild_structured_pml_for_amr requires a 3D mesh".into())
+                    }
                 },
             };
             let conf = verify_pml_amr_interface_conformity(&cm, &pml_domains);
@@ -1248,10 +1328,10 @@ mod tests {
         // 1. Conforming physical tet (0,1,2,3) sharing base triangle (0,1,2) with a PML prism (0,1,2 -> 4,5,6)
         let mut ok_mesh = CellMesh::<3>::new();
         ok_mesh.points = vec![
-            [0.0, 0.0, 0.0], // 0
-            [1.0, 0.0, 0.0], // 1
-            [0.0, 1.0, 0.0], // 2
-            [0.0, 0.0, 1.0], // 3 (physical apex)
+            [0.0, 0.0, 0.0],  // 0
+            [1.0, 0.0, 0.0],  // 1
+            [0.0, 1.0, 0.0],  // 2
+            [0.0, 0.0, 1.0],  // 3 (physical apex)
             [0.0, 0.0, -1.0], // 4 (PML extruded bottom)
             [1.0, 0.0, -1.0], // 5
             [0.0, 1.0, -1.0], // 6
@@ -1259,7 +1339,11 @@ mod tests {
         ok_mesh.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
         ok_mesh.push_cell(CellType::Prism, &[4, 5, 6, 0, 1, 2], 2);
         let rep_ok = verify_pml_amr_interface_conformity(&ok_mesh, &[2]);
-        assert!(rep_ok.conforming, "conforming Tet+Prism must pass: {:?}", rep_ok.issues);
+        assert!(
+            rep_ok.conforming,
+            "conforming Tet+Prism must pass: {:?}",
+            rep_ok.issues
+        );
         assert_eq!(rep_ok.physical_cells, 1);
         assert_eq!(rep_ok.pml_cells, 1);
         assert_eq!(rep_ok.interface_triangles, 1);
@@ -1273,7 +1357,10 @@ mod tests {
         bad_mesh.push_cell(CellType::Tet, &[7, 1, 2, 3], 1);
         bad_mesh.push_cell(CellType::Prism, &[4, 5, 6, 0, 1, 2], 2);
         let rep_bad = verify_pml_amr_interface_conformity(&bad_mesh, &[2]);
-        assert!(!rep_bad.conforming, "hanging-node interface must be rejected");
+        assert!(
+            !rep_bad.conforming,
+            "hanging-node interface must be rejected"
+        );
         assert!(rep_bad.hanging_interface_facets >= 1);
     }
 }

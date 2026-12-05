@@ -36,7 +36,9 @@ pub struct DetectedBinary {
 }
 
 fn norm_path_key(p: &Path) -> String {
-    let s = plain_path(p.to_path_buf()).to_string_lossy().replace('\\', "/");
+    let s = plain_path(p.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
     let trimmed = if s.len() > 1 && !(cfg!(windows) && s.len() == 3 && s.ends_with(":/")) {
         s.trim_end_matches('/')
     } else {
@@ -103,8 +105,12 @@ pub fn classify_binary(
             .canonicalize()
             .map(|p| norm_path_key(&p))
             .unwrap_or_else(|_| bk.clone());
-        if canon_parent.as_ref().is_some_and(|p| *p == bk || *p == canon_bk)
-            || raw_parent.as_ref().is_some_and(|p| *p == bk || *p == canon_bk)
+        if canon_parent
+            .as_ref()
+            .is_some_and(|p| *p == bk || *p == canon_bk)
+            || raw_parent
+                .as_ref()
+                .is_some_and(|p| *p == bk || *p == canon_bk)
         {
             return BinaryOrigin::Installed {
                 scope: (*scope).to_string(),
@@ -261,7 +267,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let p = std::env::temp_dir().join(format!("nyx-connect-installs-{tag}-{}-{n}", std::process::id()));
+        let p = std::env::temp_dir().join(format!(
+            "nyx-connect-installs-{tag}-{}-{n}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&p).unwrap();
         p
     }
@@ -299,7 +308,9 @@ mod tests {
 
         // Write install manifest for classify_current_exe check.
         std::fs::write(
-            root.join("Programs").join("nyx").join("install-manifest.json"),
+            root.join("Programs")
+                .join("nyx")
+                .join("install-manifest.json"),
             serde_json::json!({
                 "scope": "user",
                 "install_root": root.join("Programs").join("nyx").to_string_lossy()
@@ -349,7 +360,11 @@ mod tests {
         };
         let joined = std::env::join_paths(path_vec).unwrap();
         let found = scan_path_binaries(&joined, exe_name, Some(&home), None, &managed);
-        assert_eq!(found.len(), 3, "duplicate symlink/same-dir entries should deduplicate");
+        assert_eq!(
+            found.len(),
+            3,
+            "duplicate symlink/same-dir entries should deduplicate"
+        );
         assert_eq!(found[0].origin, BinaryOrigin::CargoInstall);
         assert_eq!(found[0].path_index, Some(0));
         assert_eq!(

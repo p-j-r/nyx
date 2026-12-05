@@ -45,7 +45,13 @@ impl Host {
             .expect("spawn nyx-mcp");
         let tx = child.stdin.take().unwrap();
         let rx = BufReader::new(child.stdout.take().unwrap());
-        let mut h = Host { child, tx, rx, next: 1, dir };
+        let mut h = Host {
+            child,
+            tx,
+            rx,
+            next: 1,
+            dir,
+        };
         let _ = h.request(
             "initialize",
             json!({
@@ -54,7 +60,12 @@ impl Host {
                 "clientInfo": { "name": "test", "version": "0" }
             }),
         );
-        writeln!(h.tx, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).unwrap();
+        writeln!(
+            h.tx,
+            "{}",
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+        )
+        .unwrap();
         h.tx.flush().unwrap();
         h
     }
@@ -62,7 +73,12 @@ impl Host {
     fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next;
         self.next += 1;
-        writeln!(self.tx, "{}", json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).unwrap();
+        writeln!(
+            self.tx,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+        )
+        .unwrap();
         self.tx.flush().unwrap();
         let mut line = String::new();
         self.rx.read_line(&mut line).unwrap();
@@ -111,7 +127,10 @@ fn reset_session_clears_repl_globals_without_touching_engine_and_handles_bom() {
         .iter()
         .find(|t| t["name"] == "script_run")
         .unwrap();
-    assert_eq!(run_tool["inputSchema"]["properties"]["reset_session"]["type"], "boolean");
+    assert_eq!(
+        run_tool["inputSchema"]["properties"]["reset_session"]["type"],
+        "boolean"
+    );
 
     // Populate REPL globals and engine project
     let a = ok(&h.tool(
@@ -131,7 +150,10 @@ fn reset_session_clears_repl_globals_without_touching_engine_and_handles_bom() {
     // repl_var is gone, but engine project is intact
     let err = failure(&h.tool("script_run", json!({ "source": "repl_var" })));
     assert!(err.contains("repl_var"), "{err}");
-    let title = ok(&h.tool("script_run", json!({ "source": "nyx.project_info()['title']" })));
+    let title = ok(&h.tool(
+        "script_run",
+        json!({ "source": "nyx.project_info()['title']" }),
+    ));
     assert_eq!(title["value"], json!("persist_project"));
 
     // Define another variable, then reset_session + run new source in one call

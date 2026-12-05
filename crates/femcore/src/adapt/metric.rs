@@ -87,7 +87,8 @@ pub fn det<const D: usize>(a: &Sym<D>) -> f64 {
     match D {
         2 => a[0][0] * a[1][1] - a[0][1] * a[1][0],
         3 => {
-            a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+            a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+                - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
                 + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
         }
         _ => panic!("only D = 2 and D = 3 are supported"),
@@ -170,7 +171,12 @@ pub fn sym_eig<const D: usize>(a: &Sym<D>) -> ([f64; D], Sym<D>) {
         }
     }
     let mut idx: [usize; D] = std::array::from_fn(|i| i);
-    idx.sort_by(|&i, &j| a[j][j].partial_cmp(&a[i][i]).unwrap_or(std::cmp::Ordering::Equal).then(i.cmp(&j)));
+    idx.sort_by(|&i, &j| {
+        a[j][j]
+            .partial_cmp(&a[i][i])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(i.cmp(&j))
+    });
     let vals = std::array::from_fn(|k| a[idx[k]][idx[k]]);
     let mut vecs = [[0.0; D]; D];
     for k in 0..D {
@@ -234,7 +240,11 @@ pub fn edge_length<const D: usize>(ma: &Sym<D>, mb: &Sym<D>, e: &[f64; D]) -> f6
     let la = length(ma, e);
     let lb = length(mb, e);
     let r = la / lb;
-    if (r - 1.0).abs() < 1e-6 { 0.5 * (la + lb) } else { (la - lb) / r.ln() }
+    if (r - 1.0).abs() < 1e-6 {
+        0.5 * (la + lb)
+    } else {
+        (la - lb) / r.ln()
+    }
 }
 
 /// Intersection of two metrics by simultaneous reduction: the metric whose unit ball is the
@@ -357,7 +367,11 @@ pub fn elements_for_complexity(complexity: f64, d: usize) -> f64 {
 
 /// Complexity of a vertex-based metric field using lumped vertex volumes.
 pub fn complexity<const D: usize>(metrics: &[Sym<D>], vol: &[f64]) -> f64 {
-    metrics.iter().zip(vol).map(|(m, v)| v * det(m).sqrt()).sum()
+    metrics
+        .iter()
+        .zip(vol)
+        .map(|(m, v)| v * det(m).sqrt())
+        .sum()
 }
 
 /// Options for [`lp_metrics`].
@@ -413,12 +427,22 @@ struct Eig<const D: usize> {
 
 #[inline]
 fn p_exponent(p: f64, d: usize) -> f64 {
-    if p.is_finite() { -1.0 / (2.0 * p + d as f64) } else { 0.0 }
+    if p.is_finite() {
+        -1.0 / (2.0 * p + d as f64)
+    } else {
+        0.0
+    }
 }
 
 /// Eigenvalues of the scaled, clamped metric at one vertex.
 #[inline]
-fn scaled_eigs<const D: usize>(c: f64, u: &[f64; D], lo: f64, hi: f64, max_aspect: f64) -> [f64; D] {
+fn scaled_eigs<const D: usize>(
+    c: f64,
+    u: &[f64; D],
+    lo: f64,
+    hi: f64,
+    max_aspect: f64,
+) -> [f64; D] {
     let mut l: [f64; D] = std::array::from_fn(|k| (c * u[k]).clamp(lo, hi));
     if max_aspect.is_finite() {
         let floor = l.iter().cloned().fold(0.0, f64::max) / (max_aspect * max_aspect);
@@ -430,7 +454,15 @@ fn scaled_eigs<const D: usize>(c: f64, u: &[f64; D], lo: f64, hi: f64, max_aspec
 }
 
 /// Complexity of the field at global scale `c`.
-fn complexity_at<const D: usize>(eigs: &[Eig<D>], vol: &[f64], c: f64, lo: f64, hi: f64, ar: f64, nt: usize) -> f64 {
+fn complexity_at<const D: usize>(
+    eigs: &[Eig<D>],
+    vol: &[f64],
+    c: f64,
+    lo: f64,
+    hi: f64,
+    ar: f64,
+    nt: usize,
+) -> f64 {
     par::sum_range(eigs.len(), par::CHUNK, nt, |i| {
         let l = scaled_eigs(c, &eigs[i].u, lo, hi, ar);
         vol[i] * l.iter().product::<f64>().sqrt()
@@ -469,11 +501,20 @@ pub fn lp_metrics_with_threads<const D: usize>(
 
     // Eigenvalues of |H| are raised to a floor that is global, `eps_rel` times the largest Hessian
     // norm: a per-vertex floor would turn an exactly flat region into an arbitrary needle metric.
-    let gmax = hess.iter().map(|h| h.iter().flatten().map(|x| x * x).sum::<f64>().sqrt()).fold(0.0f64, f64::max);
+    let gmax = hess
+        .iter()
+        .map(|h| h.iter().flatten().map(|x| x * x).sum::<f64>().sqrt())
+        .fold(0.0f64, f64::max);
     let floor = (opt.eps_rel * gmax).max(1e-300);
 
     // pass 1: eigen-decompose, |lambda| with floor, determinant factor, unscaled complexity
-    let mut eigs = vec![Eig::<D> { u: [0.0; D], q: [[0.0; D]; D] }; n];
+    let mut eigs = vec![
+        Eig::<D> {
+            u: [0.0; D],
+            q: [[0.0; D]; D]
+        };
+        n
+    ];
     let c1 = par::fold_chunks_mut(&mut eigs, par::CHUNK, nt, |start, chunk| {
         let mut part = 0.0;
         for (k, e) in chunk.iter_mut().enumerate() {
@@ -583,7 +624,12 @@ pub fn lp_metrics_with_threads<const D: usize>(
         0.0
     });
     let cx = complexity_at(&eigs, vol, c, lo, hi, ar, nt);
-    LpResult { metrics, scale: c, complexity: cx, saturated }
+    LpResult {
+        metrics,
+        scale: c,
+        complexity: cx,
+        saturated,
+    }
 }
 
 /// Straightforward multi-pass version of [`lp_metrics`] for benchmarking and tests.
@@ -592,10 +638,17 @@ pub fn lp_metrics_with_threads<const D: usize>(
 /// (2) determinants, (3) scale by the determinant power, (4) complexity, (5) global scaling to the
 /// target, (6) clamping by a second eigen-decomposition. The clamp is applied once, so unlike the
 /// fused kernel it does not re-normalise afterwards and misses the target when clamping is active.
-pub fn lp_metrics_unfused<const D: usize>(hess: &[Sym<D>], vol: &[f64], opt: &LpOptions) -> Vec<Sym<D>> {
+pub fn lp_metrics_unfused<const D: usize>(
+    hess: &[Sym<D>],
+    vol: &[f64],
+    opt: &LpOptions,
+) -> Vec<Sym<D>> {
     let expo = p_exponent(opt.p, D);
     let (lo, hi) = (1.0 / (opt.hmax * opt.hmax), 1.0 / (opt.hmin * opt.hmin));
-    let gmax = hess.iter().map(|h| h.iter().flatten().map(|x| x * x).sum::<f64>().sqrt()).fold(0.0f64, f64::max);
+    let gmax = hess
+        .iter()
+        .map(|h| h.iter().flatten().map(|x| x * x).sum::<f64>().sqrt())
+        .fold(0.0f64, f64::max);
     let floor = (opt.eps_rel * gmax).max(1e-300);
     let abs_h: Vec<Sym<D>> = hess
         .iter()
@@ -609,7 +662,11 @@ pub fn lp_metrics_unfused<const D: usize>(hess: &[Sym<D>], vol: &[f64], opt: &Lp
         .iter()
         .zip(&dets)
         .map(|(m, d)| {
-            let f = if expo != 0.0 { d.ln().mul_add(expo, 0.0).exp() } else { 1.0 };
+            let f = if expo != 0.0 {
+                d.ln().mul_add(expo, 0.0).exp()
+            } else {
+                1.0
+            };
             let mut r = *m;
             for row in r.iter_mut() {
                 for x in row.iter_mut() {
@@ -643,7 +700,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> f64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
         }
         fn range(&mut self, a: f64, b: f64) -> f64 {
@@ -851,7 +911,10 @@ mod tests {
     #[test]
     fn anisotropic_gradation_keeps_direction_information() {
         let pts = [[0.0, 0.0], [1.0, 0.0]];
-        let mut ms = vec![from_sizes(&[0.01, 1.0], &identity::<2>()), isotropic::<2>(1.0)];
+        let mut ms = vec![
+            from_sizes(&[0.01, 1.0], &identity::<2>()),
+            isotropic::<2>(1.0),
+        ];
         grade(&mut ms, &pts, &[[0, 1]], 0.5, 50);
         // at x = 1 the x-size can be at most 0.01 + 0.5 = 0.51 but the y-size stays free
         let (h, _) = sizes(&ms[1]);
@@ -866,10 +929,18 @@ mod tests {
     fn lp_hits_target<const D: usize>(hess: Sym<D>) {
         for p in [1.0, 2.0, f64::INFINITY] {
             let (hs, vol) = const_field(&hess, 100, 0.01);
-            let opt = LpOptions { p, target_complexity: 1234.5, ..Default::default() };
+            let opt = LpOptions {
+                p,
+                target_complexity: 1234.5,
+                ..Default::default()
+            };
             let r = lp_metrics_with_threads(&hs, &vol, &opt, 1);
             assert!(!r.saturated);
-            assert!((r.complexity - 1234.5).abs() < 1e-9 * 1234.5, "p={p}: {}", r.complexity);
+            assert!(
+                (r.complexity - 1234.5).abs() < 1e-9 * 1234.5,
+                "p={p}: {}",
+                r.complexity
+            );
             assert!((complexity(&r.metrics, &vol) - 1234.5).abs() < 1e-8 * 1234.5);
             // metric proportional to |H|: eigen-ratios equal the Hessian eigenvalue ratios
             let (hv, _) = sym_eig(&hess);
@@ -896,18 +967,29 @@ mod tests {
         let h2: Sym<2> = [[4.0 * 8.0, 0.0], [0.0, 8.0]];
         let hs = vec![h1, h2];
         let vol = vec![1.0, 1.0];
-        let opt = LpOptions { p: 2.0, target_complexity: 50.0, ..Default::default() };
+        let opt = LpOptions {
+            p: 2.0,
+            target_complexity: 50.0,
+            ..Default::default()
+        };
         let r = lp_metrics_with_threads(&hs, &vol, &opt, 1);
         let ratio = r.metrics[1][0][0] / r.metrics[0][0][0];
-        assert!((ratio - 8f64.powf(1.0 - 2.0 / 6.0)).abs() < 1e-10, "{ratio}");
+        assert!(
+            (ratio - 8f64.powf(1.0 - 2.0 / 6.0)).abs() < 1e-10,
+            "{ratio}"
+        );
     }
 
     #[test]
     fn lp_clamps_and_still_hits_target() {
         let mut g = Lcg(6);
         let n = 2000;
-        let hs: Vec<Sym<2>> =
-            (0..n).map(|_| g.sym::<2>().map(|r| r.map(|x| x * 10f64.powf(g.range(-3.0, 3.0))))).collect();
+        let hs: Vec<Sym<2>> = (0..n)
+            .map(|_| {
+                g.sym::<2>()
+                    .map(|r| r.map(|x| x * 10f64.powf(g.range(-3.0, 3.0))))
+            })
+            .collect();
         let hs: Vec<Sym<2>> = hs.iter().map(symmetrize).collect();
         let vol = vec![1.0 / n as f64; n];
         let opt = LpOptions {
@@ -932,7 +1014,12 @@ mod tests {
     fn lp_reports_saturation() {
         let hs = vec![[[1.0, 0.0], [0.0, 1.0]]; 10];
         let vol = vec![0.1; 10];
-        let opt = LpOptions { target_complexity: 1e9, hmin: 0.1, hmax: 1.0, ..Default::default() };
+        let opt = LpOptions {
+            target_complexity: 1e9,
+            hmin: 0.1,
+            hmax: 1.0,
+            ..Default::default()
+        };
         let r = lp_metrics_with_threads(&hs, &vol, &opt, 1);
         assert!(r.saturated);
         assert!(r.metrics.iter().all(|m| (sizes(m).0[0] - 0.1).abs() < 1e-9));
@@ -944,7 +1031,11 @@ mod tests {
         let n = 5000;
         let hs: Vec<Sym<3>> = (0..n).map(|_| g.spd::<3>()).collect();
         let vol: Vec<f64> = (0..n).map(|_| g.range(0.5, 1.5) / n as f64).collect();
-        let opt = LpOptions { p: 2.0, target_complexity: 2000.0, ..Default::default() };
+        let opt = LpOptions {
+            p: 2.0,
+            target_complexity: 2000.0,
+            ..Default::default()
+        };
         let r1 = lp_metrics_with_threads(&hs, &vol, &opt, 1);
         let un = lp_metrics_unfused(&hs, &vol, &opt);
         for (a, b) in r1.metrics.iter().zip(&un) {
@@ -974,7 +1065,13 @@ mod tests {
             })
             .collect();
         let vol = vec![1.0 / n as f64; n];
-        let opt = LpOptions { p: 2.0, target_complexity: 1000.0, hmin: 0.02, hmax: 0.5, ..Default::default() };
+        let opt = LpOptions {
+            p: 2.0,
+            target_complexity: 1000.0,
+            hmin: 0.02,
+            hmax: 0.5,
+            ..Default::default()
+        };
         let fused = lp_metrics_with_threads(&hs, &vol, &opt, 1);
         let un = lp_metrics_unfused(&hs, &vol, &opt);
         assert!((fused.complexity - 1000.0).abs() < 1e-8 * 1000.0);
@@ -988,14 +1085,30 @@ mod tests {
         hs.extend(vec![[[400.0, 0.0], [0.0, 0.0]]; 50]);
         let vol = vec![0.01; 100];
         for p in [1.0, 2.0, f64::INFINITY] {
-            let opt = LpOptions { p, target_complexity: 100.0, hmin: 1e-3, hmax: 1.0, ..Default::default() };
+            let opt = LpOptions {
+                p,
+                target_complexity: 100.0,
+                hmin: 1e-3,
+                hmax: 1.0,
+                ..Default::default()
+            };
             let r = lp_metrics_with_threads(&hs, &vol, &opt, 1);
-            assert!(r.metrics.iter().flatten().flatten().all(|x| x.is_finite()), "p={p}");
-            assert!((r.complexity - 100.0).abs() < 1e-8 * 100.0, "p={p}: {}", r.complexity);
+            assert!(
+                r.metrics.iter().flatten().flatten().all(|x| x.is_finite()),
+                "p={p}"
+            );
+            assert!(
+                (r.complexity - 100.0).abs() < 1e-8 * 100.0,
+                "p={p}: {}",
+                r.complexity
+            );
             // the curved half is finer than the flat half
             assert!(sizes(&r.metrics[75]).0[0] < sizes(&r.metrics[10]).0[0]);
             let un = lp_metrics_unfused(&hs, &vol, &opt);
-            assert!(un.iter().flatten().flatten().all(|x| x.is_finite()), "unfused p={p}");
+            assert!(
+                un.iter().flatten().flatten().all(|x| x.is_finite()),
+                "unfused p={p}"
+            );
         }
     }
 

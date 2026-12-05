@@ -23,15 +23,17 @@ pub use crate::linalg::direct::{FactorBackend, FactorDiagnostics, FactorStats, U
 pub use cancel::{cancel_point, catching_cancel};
 pub use dense::{dense_eigh, dense_gen_eigh, pinv_f64, svd_c64_dense, thin_svd_c64, thin_svd_f64};
 pub use direct::{
-    DirectSolveCheck, DirectSolver, backward_residual, backward_residual_many, backward_residual_with_fro,
+    backward_residual, backward_residual_many, backward_residual_with_fro, DirectSolveCheck,
+    DirectSolver,
 };
 pub use eigs::{
-    CEigPairs, EigenOptions, Pairs, Projector, STALLED, eigs_complex, eigs_complex_projected, eigs_general, eigs_near,
-    eigs_near_mixed, eigs_real_general_near, eigs_sym, eigs_sym_indefinite, eigs_quadratic_complex, lobpcg_guarded,
+    eigs_complex, eigs_complex_projected, eigs_general, eigs_near, eigs_near_mixed,
+    eigs_quadratic_complex, eigs_real_general_near, eigs_sym, eigs_sym_indefinite, lobpcg_guarded,
+    CEigPairs, EigenOptions, Pairs, Projector, STALLED,
 };
 pub use p2_ams::{
-    AmsP2, AmsP2Options, AmsP2Topology, IterativeCurlCurlOptions, IterativeShiftInvertP2, IterativeSolveReport,
-    eigs_curl_curl_p2_jd, solve_curl_curl_p2_iterative,
+    eigs_curl_curl_p2_jd, solve_curl_curl_p2_iterative, AmsP2, AmsP2Options, AmsP2Topology,
+    IterativeCurlCurlOptions, IterativeShiftInvertP2, IterativeSolveReport,
 };
 
 #[cfg(test)]
@@ -62,7 +64,9 @@ mod tests {
         assert_eq!(solver.stats().symbolic_count, 1);
         assert_eq!(solver.stats().numeric_count, 1);
 
-        let b: Vec<C64> = (0..n).map(|i| C64::new(1.0 + i as f64, -0.5 * i as f64)).collect();
+        let b: Vec<C64> = (0..n)
+            .map(|i| C64::new(1.0 + i as f64, -0.5 * i as f64))
+            .collect();
         let x1 = solver.solve(&b);
         let r1 = a1.matvec(&x1);
         for i in 0..n {
@@ -71,7 +75,11 @@ mod tests {
 
         let a2 = tridiag_c64(n, C64::new(7.5, -0.4), C64::new(-1.2, 0.1));
         solver.update_matrix(&a2).expect("first update_matrix");
-        assert_eq!(solver.stats().symbolic_count, 1, "symbolic analysis must be reused");
+        assert_eq!(
+            solver.stats().symbolic_count,
+            1,
+            "symbolic analysis must be reused"
+        );
         assert_eq!(solver.stats().numeric_count, 2);
         let x2 = solver.solve(&b);
         let r2 = a2.matvec(&x2);
@@ -81,7 +89,11 @@ mod tests {
 
         let a3 = tridiag_c64(n, C64::new(11.0, 0.9), C64::new(-0.8, -0.2));
         solver.update_matrix(&a3).expect("second update_matrix");
-        assert_eq!(solver.stats().symbolic_count, 1, "symbolic analysis must still be 1");
+        assert_eq!(
+            solver.stats().symbolic_count,
+            1,
+            "symbolic analysis must still be 1"
+        );
         assert_eq!(solver.stats().numeric_count, 3);
         let x3 = solver.solve(&b);
         let r3 = a3.matvec(&x3);
@@ -114,7 +126,10 @@ mod tests {
             for b in 0..2 {
                 let dot: C64 = u[a].iter().zip(&u[b]).map(|(x, y)| x.conj() * y).sum();
                 let target = if a == b { 1.0 } else { 0.0 };
-                assert!((dot - C64::new(target, 0.0)).norm() < 1e-12, "u_{a}^H u_{b} = {dot}");
+                assert!(
+                    (dot - C64::new(target, 0.0)).norm() < 1e-12,
+                    "u_{a}^H u_{b} = {dot}"
+                );
             }
         }
     }
@@ -124,7 +139,10 @@ mod tests {
         let a_sym = tridiag_c64(20, C64::new(4.0, 0.2), C64::new(-1.0, 0.05));
         let s_sym = DirectSolver::new(&a_sym, false).unwrap();
         assert!(
-            matches!(s_sym.stats().backend, FactorBackend::LbltAmd | FactorBackend::LbltNd),
+            matches!(
+                s_sym.stats().backend,
+                FactorBackend::LbltAmd | FactorBackend::LbltNd
+            ),
             "expected LBLT backend, got {:?}",
             s_sym.stats().backend
         );
@@ -151,7 +169,11 @@ mod tests {
             for j in 0..=i {
                 let v = ((i * 31 + j * 17 + 7) % 97) as f64 / 97.0 - 0.5;
                 let kv = if i == j { 6.0 + v } else { 0.1 * v };
-                let mv = if i == j { 3.0 + 0.1 * v.abs() } else { 0.02 * v };
+                let mv = if i == j {
+                    3.0 + 0.1 * v.abs()
+                } else {
+                    0.02 * v
+                };
                 k[i * n + j] = kv;
                 k[j * n + i] = kv;
                 m[i * n + j] = mv;
@@ -159,7 +181,10 @@ mod tests {
             }
         }
         let run_in = |nt: usize| {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(nt).build().unwrap();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(nt)
+                .build()
+                .unwrap();
             pool.install(|| {
                 let (w1, v1) = dense_eigh(&k, n).unwrap();
                 let (w2, v2) = dense_gen_eigh(&k, &m, n).unwrap();
@@ -191,8 +216,15 @@ mod tests {
         let solver_good = DirectSolver::new(&a_good, false).unwrap();
         let (x_good, chk_good) = solver_good.solve_checked(&a_good, &b);
         assert_eq!(x_good.len(), 16);
-        assert!(chk_good.algebraic_residual < 1e-13, "good residual = {:e}", chk_good.algebraic_residual);
-        assert!(chk_good.rcond_estimate.is_none(), "well-conditioned solve must skip rcond");
+        assert!(
+            chk_good.algebraic_residual < 1e-13,
+            "good residual = {:e}",
+            chk_good.algebraic_residual
+        );
+        assert!(
+            chk_good.rcond_estimate.is_none(),
+            "well-conditioned solve must skip rcond"
+        );
         assert!(chk_good.stats.symbolic_count == 1 && chk_good.stats.numeric_count == 1);
         assert!(chk_good.stats.factor_nnz > 0);
 
@@ -212,13 +244,21 @@ mod tests {
         let solver_ill = DirectSolver::new(&a_ill, false).unwrap();
         let rhs_ill = vec![1.0, 2.0, 3.0, 4.0];
         let (_, chk_ill) = solver_ill.solve_checked(&a_ill, &rhs_ill);
-        let rcond = chk_ill.rcond_estimate.expect("ill-conditioned matrix must trigger dynamic rcond");
-        assert!(rcond > 0.0 && rcond < 1e-10, "expected tiny rcond, got {rcond:e}");
+        let rcond = chk_ill
+            .rcond_estimate
+            .expect("ill-conditioned matrix must trigger dynamic rcond");
+        assert!(
+            rcond > 0.0 && rcond < 1e-10,
+            "expected tiny rcond, got {rcond:e}"
+        );
 
         let mut solver_pencil = DirectSolver::new(&a_ill, false).unwrap();
         solver_pencil.set_shift_invert_pencil(true);
         let (_, chk_pencil) = solver_pencil.solve_checked(&a_ill, &rhs_ill);
-        assert!(chk_pencil.rcond_estimate.is_none(), "shift-invert pencil must skip rcond");
+        assert!(
+            chk_pencil.rcond_estimate.is_none(),
+            "shift-invert pencil must skip rcond"
+        );
     }
 
     #[test]
@@ -233,9 +273,23 @@ mod tests {
         let m = RCsr::from_triplets(20, 20, &m_trips).unwrap();
         let pairs = eigs_sym(&a, &m, -0.5, 3, &EigOpts::default(), None).unwrap();
         assert!(pairs.converged);
-        assert!(pairs.values[0].abs() < 1e-12, "expected zero mode, got {:?}", pairs.values);
-        assert!(pairs.residuals[0].is_finite() && pairs.residuals[0] <= 1.0, "zero-mode res={:?}", pairs.residuals);
-        assert!(pairs.residuals[1..].iter().all(|&r| r.is_finite() && r < 1e-9), "residuals={:?}", pairs.residuals);
+        assert!(
+            pairs.values[0].abs() < 1e-12,
+            "expected zero mode, got {:?}",
+            pairs.values
+        );
+        assert!(
+            pairs.residuals[0].is_finite() && pairs.residuals[0] <= 1.0,
+            "zero-mode res={:?}",
+            pairs.residuals
+        );
+        assert!(
+            pairs.residuals[1..]
+                .iter()
+                .all(|&r| r.is_finite() && r < 1e-9),
+            "residuals={:?}",
+            pairs.residuals
+        );
         assert!(pairs.matvecs > 0);
 
         let ac = CCsr::from_triplets(
@@ -249,7 +303,11 @@ mod tests {
         let mc = CCsr::identity(20);
         let cp = eigs_complex_projected(&ac, &mc, C64::new(90.0, 0.0), 3, 1e-10, 20, None).unwrap();
         assert!(cp.converged);
-        assert!(cp.residuals.iter().all(|&r| r.is_finite() && r < 1e-9), "complex residuals={:?}", cp.residuals);
+        assert!(
+            cp.residuals.iter().all(|&r| r.is_finite() && r < 1e-9),
+            "complex residuals={:?}",
+            cp.residuals
+        );
         assert!(cp.matvecs > 0);
 
         let mut kt = Vec::new();
@@ -283,7 +341,11 @@ mod tests {
         let gp = eigs_real_general_near(&a_gen, &b_gen, 4.0, 2, &EigenOptions::default()).unwrap();
         assert!(gp.converged);
         assert_eq!(gp.residuals.len(), 2);
-        assert!(gp.residuals.iter().all(|&r| r.is_finite() && r < 1e-8), "gen residuals={:?}", gp.residuals);
+        assert!(
+            gp.residuals.iter().all(|&r| r.is_finite() && r < 1e-8),
+            "gen residuals={:?}",
+            gp.residuals
+        );
     }
 
     #[test]
@@ -319,9 +381,23 @@ mod tests {
     fn eigs_near_exact_eigenvalue_shift_unshifts_with_effective_factor_sigma() {
         let a13 = crate::linalg::csr::laplacian_1d(13).to_complex();
         let b13 = CCsr::identity(13);
-        let p = eigs_near(&a13, &b13, C64::new(2.0, 0.0), 1, Symmetry::General, Definiteness::General, &EigenOptions::default(), None).unwrap();
+        let p = eigs_near(
+            &a13,
+            &b13,
+            C64::new(2.0, 0.0),
+            1,
+            Symmetry::General,
+            Definiteness::General,
+            &EigenOptions::default(),
+            None,
+        )
+        .unwrap();
         assert!(p.converged);
-        assert!((p.values[0] - C64::new(2.0, 0.0)).norm() < 1e-11, "exact eigenvalue biased by shift perturbation: {:?}", p.values[0]);
+        assert!(
+            (p.values[0] - C64::new(2.0, 0.0)).norm() < 1e-11,
+            "exact eigenvalue biased by shift perturbation: {:?}",
+            p.values[0]
+        );
         assert!(p.residuals[0] < 1e-11, "residual={:?}", p.residuals[0]);
     }
 
@@ -330,7 +406,9 @@ mod tests {
         let ac = CCsr::from_triplets(
             30,
             30,
-            &(0..30).map(|i| (i, i, C64::new(((i + 1) as f64) * 100.0, 0.5))).collect::<Vec<_>>(),
+            &(0..30)
+                .map(|i| (i, i, C64::new(((i + 1) as f64) * 100.0, 0.5)))
+                .collect::<Vec<_>>(),
         )
         .unwrap();
         let mc = CCsr::identity(30);
@@ -342,12 +420,7 @@ mod tests {
     #[test]
     fn thin_svd_and_pinv_f64_handle_rank_deficient_rectangular_matrices() {
         // 4 x 3 rank-2 matrix: col 2 == col 0 + 2 * col 1
-        let a = vec![
-            1.0, 0.0, 1.0,
-            0.0, 1.0, 2.0,
-            2.0, -1.0, 0.0,
-            1.0, 1.0, 3.0,
-        ];
+        let a = vec![1.0, 0.0, 1.0, 0.0, 1.0, 2.0, 2.0, -1.0, 0.0, 1.0, 1.0, 3.0];
         let (s, u, vt) = thin_svd_f64(&a, 4, 3).unwrap();
         assert_eq!(s.len(), 3);
         assert!(s[0] >= s[1] && s[1] > 0.5 && s[2].abs() < 1e-13, "s={s:?}");
@@ -373,7 +446,10 @@ mod tests {
         for i in 0..4 {
             for j in 0..3 {
                 let v: f64 = (0..4).map(|k| aap[i * 4 + k] * a[k * 3 + j]).sum();
-                assert!((v - a[i * 3 + j]).abs() < 1e-12, "A A^+ A mismatch at ({i},{j})");
+                assert!(
+                    (v - a[i * 3 + j]).abs() < 1e-12,
+                    "A A^+ A mismatch at ({i},{j})"
+                );
             }
         }
         // Determinism across repeated calls
@@ -388,7 +464,10 @@ mod tests {
         let rect = Dense::from_fn(4, 3, |r, c| {
             let rf = (r as f64) + 1.0;
             let cf = (c as f64) + 0.5;
-            C64::new((rf * 0.7 - cf * 0.3).cos() + 0.4 * rf, (rf * cf * 0.9).sin() - 0.2 * cf)
+            C64::new(
+                (rf * 0.7 - cf * 0.3).cos() + 0.4 * rf,
+                (rf * cf * 0.9).sin() - 0.2 * cf,
+            )
         });
         let (u, s, v) = svd_c64_dense(&rect).unwrap();
         assert_eq!(u.rows(), 4);
@@ -404,8 +483,14 @@ mod tests {
         for i in 0..3 {
             for j in 0..3 {
                 let target = if i == j { 1.0 } else { 0.0 };
-                assert!((uh_u[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13, "U^H U ({i},{j})");
-                assert!((vh_v[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13, "V^H V ({i},{j})");
+                assert!(
+                    (uh_u[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13,
+                    "U^H U ({i},{j})"
+                );
+                assert!(
+                    (vh_v[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13,
+                    "V^H V ({i},{j})"
+                );
             }
         }
 
@@ -414,13 +499,19 @@ mod tests {
         let rec = u_s.matmul(&v.adjoint());
         for r in 0..4 {
             for c in 0..3 {
-                assert!((rec[(r, c)] - rect[(r, c)]).norm() < 1e-13, "rect reconstruct({r},{c})");
+                assert!(
+                    (rec[(r, c)] - rect[(r, c)]).norm() < 1e-13,
+                    "rect reconstruct({r},{c})"
+                );
             }
         }
 
         // Polar factor U_pol = V * U^H maximizes Re Tr(A * U_pol) on a invertible complex 3x3 matrix.
         let sq = Dense::from_fn(3, 3, |r, c| {
-            C64::new(((r * 3 + c) as f64 + 1.0) * 0.25, ((r as f64) - (c as f64)) * 0.6)
+            C64::new(
+                ((r * 3 + c) as f64 + 1.0) * 0.25,
+                ((r as f64) - (c as f64)) * 0.6,
+            )
         });
         let (usq, ssq, vsq) = svd_c64_dense(&sq).unwrap();
         let polar = vsq.matmul(&usq.adjoint());
@@ -428,14 +519,20 @@ mod tests {
         for i in 0..3 {
             for j in 0..3 {
                 let target = if i == j { 1.0 } else { 0.0 };
-                assert!((prod[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13, "polar unitary ({i},{j})");
+                assert!(
+                    (prod[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13,
+                    "polar unitary ({i},{j})"
+                );
             }
         }
         // S * polar == U diag(s) U^H is Hermitian positive-semidefinite with eigenvalues == singular values
         let psd = sq.matmul(&polar);
         for i in 0..3 {
             for j in 0..3 {
-                assert!((psd[(i, j)] - psd[(j, i)].conj()).norm() < 1e-13, "S * F hermitian ({i},{j})");
+                assert!(
+                    (psd[(i, j)] - psd[(j, i)].conj()).norm() < 1e-13,
+                    "S * F hermitian ({i},{j})"
+                );
             }
         }
         let tr_re: f64 = (0..3).map(|i| psd[(i, i)].re).sum();

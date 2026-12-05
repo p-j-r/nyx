@@ -29,23 +29,40 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        if ((self.busy.is_some() || !self.deferred.is_empty() || self.sweep.as_ref().is_some_and(|a| !a.complete()) || self.feedback.is_busy()) && !self.script_free) || self.shot_pending.load(Ordering::SeqCst) {
+        if ((self.busy.is_some()
+            || !self.deferred.is_empty()
+            || self.sweep.as_ref().is_some_and(|a| !a.complete())
+            || self.feedback.is_busy())
+            && !self.script_free)
+            || self.shot_pending.load(Ordering::SeqCst)
+        {
             return;
         }
         if self.settle > 0 {
             self.settle -= 1;
             return;
         }
-        let Some(cmd) = self.script.pop_front() else { return };
+        let Some(cmd) = self.script.pop_front() else {
+            return;
+        };
         let cmd = cmd.trim().to_string();
-        let (name, arg) = cmd.split_once(' ').map(|(a, b)| (a.to_string(), b.trim().to_string())).unwrap_or((cmd.clone(), String::new()));
+        let (name, arg) = cmd
+            .split_once(' ')
+            .map(|(a, b)| (a.to_string(), b.trim().to_string()))
+            .unwrap_or((cmd.clone(), String::new()));
         self.settle = 4;
         match name.as_str() {
             "example" => {
                 if let Ok(i) = arg.parse::<usize>() {
                     if self.shell.active() {
                         if let Some(e) = crate::examples::list().into_iter().nth(i) {
-                            let t = e.title.split('(').next().unwrap_or("Example").trim().to_string();
+                            let t = e
+                                .title
+                                .split('(')
+                                .next()
+                                .unwrap_or("Example")
+                                .trim()
+                                .to_string();
                             self.new_draft(&t, crate::shell::Start::Example(e.path));
                         }
                     } else {
@@ -60,7 +77,13 @@ impl App {
                 let what = self.physics_name(physics);
                 if self.shell.active() {
                     let title = format!("{} ({})", what, if three_d { "3D" } else { "2D" });
-                    self.new_draft(&title, crate::shell::Start::Blank { physics: physics.into(), three_d });
+                    self.new_draft(
+                        &title,
+                        crate::shell::Start::Blank {
+                            physics: physics.into(),
+                            three_d,
+                        },
+                    );
                 } else {
                     self.new_project(physics, three_d, &what);
                 }
@@ -95,7 +118,11 @@ impl App {
                 if self.shell.active() {
                     self.shell.sheet = crate::shell::Sheet::None;
                     let _ = self.ensure_active_workflow();
-                    let shown = if target_tab == Tab::Analysis { Tab::Results } else { target_tab };
+                    let shown = if target_tab == Tab::Analysis {
+                        Tab::Results
+                    } else {
+                        target_tab
+                    };
                     if let Some(w) = self.shell.current_mut() {
                         w.tab = shown;
                         w.sub = crate::shell::Sub::Main;
@@ -117,8 +144,16 @@ impl App {
                 let words: Vec<&str> = arg.split_whitespace().collect();
                 if let ["h", v] = words.as_slice() {
                     let now = self.engine.project().mesh.h;
-                    self.mesh_edit.h = if *v == "reset" { now } else if let Some(f) = v.strip_prefix('x').and_then(|f| f.parse::<f64>().ok()) { self.mesh_edit.h * f } else { v.parse().unwrap_or(now) };
-                    self.geometry_dirty = self.mesh_edit != self.engine.project().mesh || self.geom_edit != self.engine.project().geometry;
+                    self.mesh_edit.h = if *v == "reset" {
+                        now
+                    } else if let Some(f) = v.strip_prefix('x').and_then(|f| f.parse::<f64>().ok())
+                    {
+                        self.mesh_edit.h * f
+                    } else {
+                        v.parse().unwrap_or(now)
+                    };
+                    self.geometry_dirty = self.mesh_edit != self.engine.project().mesh
+                        || self.geom_edit != self.engine.project().geometry;
                     self.edits_changed(ctx);
                     self.settle = 2;
                 }
@@ -136,12 +171,25 @@ impl App {
             }
             // shell layout: `wf example N`, `page dashboard|settings|N`, `section concept|build|analysis`, `sheet new|palette|versions|share|about|none`; looks for a shot (not saved): `theme light|dark|system`, `contrast standard|high|auto`, `motion on|off`
             "wf" => {
-                if let Some(e) = arg.strip_prefix("example ").and_then(|n| n.trim().parse::<usize>().ok()).and_then(|i| crate::examples::list().into_iter().nth(i)) {
-                    let t = e.title.split('(').next().unwrap_or("Example").trim().to_string();
+                if let Some(e) = arg
+                    .strip_prefix("example ")
+                    .and_then(|n| n.trim().parse::<usize>().ok())
+                    .and_then(|i| crate::examples::list().into_iter().nth(i))
+                {
+                    let t = e
+                        .title
+                        .split('(')
+                        .next()
+                        .unwrap_or("Example")
+                        .trim()
+                        .to_string();
                     self.new_draft(&t, crate::shell::Start::Example(e.path));
                 } else if let Some(p) = arg.strip_prefix("open ") {
                     // `wf open PATH`: a project file as a workflow (for a shot of a model the examples do not have)
-                    self.new_draft("Opened model", crate::shell::Start::Example(p.trim().into()));
+                    self.new_draft(
+                        "Opened model",
+                        crate::shell::Start::Example(p.trim().into()),
+                    );
                 }
             }
             "page" => match arg.as_str() {
@@ -157,7 +205,11 @@ impl App {
                     self.shell.page = crate::shell::Page::Settings;
                 }
                 n => {
-                    if let Some(id) = n.parse::<usize>().ok().and_then(|i| self.shell.tabs.get(i).cloned()) {
+                    if let Some(id) = n
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| self.shell.tabs.get(i).cloned())
+                    {
                         self.shell.sheet = crate::shell::Sheet::None;
                         self.show_workflow(&id);
                     }
@@ -223,7 +275,10 @@ impl App {
             // `tick N M ...`: ticks those runs (1-based, in the order of the table's data) in the Analysis table, for a shot of the ringed runs
             "tick" => {
                 if let Some(w) = self.shell.current_mut() {
-                    for n in arg.split_whitespace().filter_map(|x| x.parse::<usize>().ok()) {
+                    for n in arg
+                        .split_whitespace()
+                        .filter_map(|x| x.parse::<usize>().ok())
+                    {
                         if let Some(r) = n.checked_sub(1).and_then(|i| w.runs.get(i)) {
                             w.selected.insert(r.id.clone());
                         }
@@ -233,7 +288,9 @@ impl App {
             // `sweep show` opens the Sweep section of the Build page; `sweep run PARAM FROM TO N` fills it in and starts the sweep (for shots)
             "sweep" => {
                 let words: Vec<&str> = arg.split_whitespace().collect();
-                let Some(w) = self.shell.current_mut() else { return };
+                let Some(w) = self.shell.current_mut() else {
+                    return;
+                };
                 w.sweep.shown = true;
                 if let ["run", param, from, to, n] = words.as_slice() {
                     w.sweep.param = param.to_string();
@@ -261,8 +318,14 @@ impl App {
             }
             // `done N`: marks the workflow of tab N done, so that it moves to Earlier on the Dashboard (for the shot of that table)
             "done" => {
-                if let Some(id) = arg.parse::<usize>().ok().and_then(|i| self.shell.tabs.get(i).cloned()) {
-                    self.edit_workflow(&id, |d| d.set_status(nyx_engine::facade::store::Status::Done));
+                if let Some(id) = arg
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| self.shell.tabs.get(i).cloned())
+                {
+                    self.edit_workflow(&id, |d| {
+                        d.set_status(nyx_engine::facade::store::Status::Done)
+                    });
                     self.refresh_entries();
                 }
             }
@@ -286,7 +349,12 @@ impl App {
                     _ => Sheet::None,
                 };
             }
-            "cancel_after" => self.cancel_at = arg.parse::<f64>().ok().map(|s| Instant::now() + std::time::Duration::from_secs_f64(s)),
+            "cancel_after" => {
+                self.cancel_at = arg
+                    .parse::<f64>()
+                    .ok()
+                    .map(|s| Instant::now() + std::time::Duration::from_secs_f64(s))
+            }
             "field" => {
                 if let Some(i) = self.current {
                     let rv = &mut self.results[i];
@@ -320,14 +388,20 @@ impl App {
             }
             // camera moves, for timing and screenshots: `rotate DYAW DPITCH` (radians), `pan DX DY` (pixels), `zoom FACTOR`
             "rotate" => {
-                let v: Vec<f32> = arg.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                let v: Vec<f32> = arg
+                    .split_whitespace()
+                    .filter_map(|x| x.parse().ok())
+                    .collect();
                 if v.len() == 2 {
                     self.vp.cam.yaw += v[0];
                     self.vp.cam.pitch = (self.vp.cam.pitch + v[1]).clamp(-1.55, 1.55);
                 }
             }
             "pan" => {
-                let v: Vec<f32> = arg.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                let v: Vec<f32> = arg
+                    .split_whitespace()
+                    .filter_map(|x| x.parse().ok())
+                    .collect();
                 if v.len() == 2 {
                     self.vp.cam.pan += egui::Vec2::new(v[0], v[1]);
                 }
@@ -341,14 +415,23 @@ impl App {
             "study" => {
                 // eigen | static | transient | stationary: the study of that name in the active physics, with its defaults
                 if let Some(active) = self.active() {
-                    let kinds: Vec<String> = self.engine.registry().get(&active).map(|p| p.studies().iter().map(|s| s.kind.clone()).collect()).unwrap_or_default();
+                    let kinds: Vec<String> = self
+                        .engine
+                        .registry()
+                        .get(&active)
+                        .map(|p| p.studies().iter().map(|s| s.kind.clone()).collect())
+                        .unwrap_or_default();
                     let want = match arg.as_str() {
                         "eigen" => "eigenfrequency",
                         "transient" => "heat_transient",
                         "stationary" => "heat_stationary",
                         other => other,
                     };
-                    if let Some(k) = kinds.iter().find(|k| k.as_str() == want || k.starts_with(want)).cloned() {
+                    if let Some(k) = kinds
+                        .iter()
+                        .find(|k| k.as_str() == want || k.starts_with(want))
+                        .cloned()
+                    {
                         self.cmd("set_study", json!({ "physics": active, "kind": k, "params": if k == "eigenfrequency" { json!({ "n_modes": 6, "f_search": 0.0 }) } else if k == "heat_transient" { json!({ "t_end": 20000.0, "n_out": 20, "t0": "293.15" }) } else { json!(null) } }));
                     }
                 }
@@ -361,7 +444,10 @@ impl App {
                 let t_shot = Instant::now();
                 ctx.request_screenshot(move |img| {
                     if std::env::var_os("NYX_FRAME_LOG").is_some() {
-                        eprintln!("SHOT delivered after {:.1} ms", t_shot.elapsed().as_secs_f64() * 1e3);
+                        eprintln!(
+                            "SHOT delivered after {:.1} ms",
+                            t_shot.elapsed().as_secs_f64() * 1e3
+                        );
                     }
                     let [w, h] = img.size;
                     let mut raw = Vec::with_capacity(w * h * 4);
@@ -418,7 +504,11 @@ mod tests {
                 app.run_queued();
                 let ctx = app.ctx.clone();
                 app.script_step(&ctx);
-                assert!(t0.elapsed() < Duration::from_secs(30), "script timed out: {:?}", app.script);
+                assert!(
+                    t0.elapsed() < Duration::from_secs(30),
+                    "script timed out: {:?}",
+                    app.script
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
@@ -465,7 +555,8 @@ mod tests {
 
     #[test]
     fn script_edit_waits_deterministically_for_trial_mesh_feedback() {
-        let root = std::env::temp_dir().join(format!("nyx-script-edit-wait-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("nyx-script-edit-wait-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut a = App::with_context(egui::Context::default());
         a.feedback.slow_limit = Some(f64::INFINITY);
@@ -485,16 +576,26 @@ mod tests {
         }
 
         // Queue `edit h x0.6` followed by `tab results` with zero extra settle delay
-        a.script = ["edit h x0.6", "tab results"].into_iter().map(str::to_string).collect();
+        a.script = ["edit h x0.6", "tab results"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         a.settle = 0;
         a.script_step(&ctx);
-        assert!(a.feedback.is_busy(), "feedback timer/trial mesh must be busy right after edit");
+        assert!(
+            a.feedback.is_busy(),
+            "feedback timer/trial mesh must be busy right after edit"
+        );
 
         // While inside the REST window (first 50 ms), `tab results` MUST NOT advance even after many fast ticks
         for _ in 0..20 {
             a.poll();
             a.script_step(&ctx);
-            assert_eq!(a.script.len(), 1, "`tab results` must wait while feedback is busy");
+            assert_eq!(
+                a.script.len(),
+                1,
+                "`tab results` must wait while feedback is busy"
+            );
             assert_eq!(a.shell.current_mut().unwrap().tab, Tab::Geometry);
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -504,7 +605,10 @@ mod tests {
         while !a.script.is_empty() {
             a.poll();
             a.script_step(&ctx);
-            assert!(wait_t.elapsed() < Duration::from_secs(10), "edit wait timed out");
+            assert!(
+                wait_t.elapsed() < Duration::from_secs(10),
+                "edit wait timed out"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(

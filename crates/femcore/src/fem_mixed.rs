@@ -9,8 +9,8 @@ use crate::fem::{assemble_parallel, quad_rule, quad_rule_collapsed};
 use crate::linalg::csr::{Coo, RCsr as Csr};
 use crate::mesh::cells::CellType;
 use crate::mesh::mixed::{
-    cell_local_edges, cell_local_quad_faces, FacetType, MixedDiscretisation, HEX_EDGES, HEX_QUAD_FACES,
-    PRISM_QUAD_FACES, QUAD_EDGES, TET_EDGES, TRI_EDGES,
+    cell_local_edges, cell_local_quad_faces, FacetType, MixedDiscretisation, HEX_EDGES,
+    HEX_QUAD_FACES, PRISM_QUAD_FACES, QUAD_EDGES, TET_EDGES, TRI_EDGES,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -117,7 +117,11 @@ pub fn quad_rule_mixed(cell_type: CellType, degree: usize) -> MixedQuadRule {
                     w: vec![1.0 / 6.0],
                 };
             }
-            let q = if degree <= 4 { quad_rule(3, degree) } else { quad_rule_collapsed(degree) };
+            let q = if degree <= 4 {
+                quad_rule(3, degree)
+            } else {
+                quad_rule_collapsed(degree)
+            };
             let pts = q.lam.iter().map(|l| [l[1], l[2], l[3]]).collect();
             let w = q.w.iter().map(|&wq| wq / 6.0).collect();
             MixedQuadRule { cell_type, pts, w }
@@ -304,7 +308,11 @@ pub fn lagrange_ref_nodes(cell_type: CellType, space: LagrangeSpace) -> Vec<[f64
     }
     for &(i, j) in cell_local_edges(cell_type) {
         let (a, b) = (corners[i], corners[j]);
-        out.push([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])]);
+        out.push([
+            0.5 * (a[0] + b[0]),
+            0.5 * (a[1] + b[1]),
+            0.5 * (a[2] + b[2]),
+        ]);
     }
     if space == LagrangeSpace::Order2Tensor {
         match cell_type {
@@ -403,7 +411,11 @@ pub fn lagrange_shape_into(
                 let (au, av) = (1.0 + su * u, 1.0 + sv * v);
                 let s = su * u + sv * v - 1.0;
                 vals.push(0.25 * au * av * s);
-                dxi.push([0.25 * av * (su * s + au * su), 0.25 * au * (sv * s + av * sv), 0.0]);
+                dxi.push([
+                    0.25 * av * (su * s + au * su),
+                    0.25 * au * (sv * s + av * sv),
+                    0.0,
+                ]);
             }
             // Mid-edges: (0,1) v=-1, (1,2) u=+1, (2,3) v=+1, (3,0) u=-1
             vals.push(0.5 * (1.0 - u * u) * (1.0 - v));
@@ -592,7 +604,11 @@ pub fn lagrange_shape_into(
             }
             for &(i, j) in &HEX_EDGES {
                 let (ca, cb) = (corners[i], corners[j]);
-                let m = [0.5 * (ca[0] + cb[0]), 0.5 * (ca[1] + cb[1]), 0.5 * (ca[2] + cb[2])];
+                let m = [
+                    0.5 * (ca[0] + cb[0]),
+                    0.5 * (ca[1] + cb[1]),
+                    0.5 * (ca[2] + cb[2]),
+                ];
                 if m[0] == 0.0 {
                     // edge along u at (sv, sw)
                     let (sv, sw) = (m[1], m[2]);
@@ -677,7 +693,11 @@ pub fn lagrange_shape_into(
 }
 
 /// Convenience wrapper returning `(vals, dxi)`.
-pub fn lagrange_shape(cell_type: CellType, space: LagrangeSpace, xi: &[f64]) -> (Vec<f64>, Vec<[f64; 3]>) {
+pub fn lagrange_shape(
+    cell_type: CellType,
+    space: LagrangeSpace,
+    xi: &[f64],
+) -> (Vec<f64>, Vec<[f64; 3]>) {
     let mut vals = Vec::new();
     let mut dxi = Vec::new();
     lagrange_shape_into(cell_type, space, xi, &mut vals, &mut dxi);
@@ -737,7 +757,11 @@ impl JacobianEval {
     pub fn map_grad(&self, dxi: [f64; 3]) -> [f64; 3] {
         let m = &self.j_inv_t;
         if self.dim == 2 {
-            [m[0][0] * dxi[0] + m[0][1] * dxi[1], m[1][0] * dxi[0] + m[1][1] * dxi[1], 0.0]
+            [
+                m[0][0] * dxi[0] + m[0][1] * dxi[1],
+                m[1][0] * dxi[0] + m[1][1] * dxi[1],
+                0.0,
+            ]
         } else {
             [
                 m[0][0] * dxi[0] + m[0][1] * dxi[1] + m[0][2] * dxi[2],
@@ -880,7 +904,11 @@ impl IsoparametricCell {
         for (k, &(i, j)) in le.iter().enumerate() {
             let p = mesh.edge_node(eids[k] as usize).unwrap_or_else(|| {
                 let (a, b) = (corners[i], corners[j]);
-                [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])]
+                [
+                    0.5 * (a[0] + b[0]),
+                    0.5 * (a[1] + b[1]),
+                    0.5 * (a[2] + b[2]),
+                ]
             });
             edge_pts.push(p);
             nodes.push(p);
@@ -891,7 +919,10 @@ impl IsoparametricCell {
                 CellType::Quad => {
                     let c4 = [corners[0], corners[1], corners[2], corners[3]];
                     let m4 = [edge_pts[0], edge_pts[1], edge_pts[2], edge_pts[3]];
-                    nodes.push(mesh.quad_face_node(ci).unwrap_or_else(|| transfinite_quad_center(c4, m4)));
+                    nodes.push(
+                        mesh.quad_face_node(ci)
+                            .unwrap_or_else(|| transfinite_quad_center(c4, m4)),
+                    );
                 }
                 CellType::Prism => {
                     let qf_ids = mesh.cell_quad_face_ids(ci);
@@ -1068,9 +1099,14 @@ pub fn eval_facet_jacobian(
     let corners: Vec<[f64; 3]> = fv.iter().map(|&v| mesh.point3(v as usize)).collect();
     match ft {
         FacetType::Edge2 => {
-            let eid = mesh.edge_index(fv[0], fv[1]).expect("facet edge must exist");
+            let eid = mesh
+                .edge_index(fv[0], fv[1])
+                .expect("facet edge must exist");
             let (space, nodes) = if let Some(mid) = mesh.edge_node(eid) {
-                (LagrangeSpace::Order2Serendipity, vec![corners[0], corners[1], mid])
+                (
+                    LagrangeSpace::Order2Serendipity,
+                    vec![corners[0], corners[1], mid],
+                )
             } else {
                 (LagrangeSpace::Order1, corners)
             };
@@ -1095,8 +1131,9 @@ pub fn eval_facet_jacobian(
             let e01 = mesh.edge_index(fv[0], fv[1]).unwrap();
             let e02 = mesh.edge_index(fv[0], fv[2]).unwrap();
             let e12 = mesh.edge_index(fv[1], fv[2]).unwrap();
-            let any_curved =
-                mesh.edge_node(e01).is_some() || mesh.edge_node(e02).is_some() || mesh.edge_node(e12).is_some();
+            let any_curved = mesh.edge_node(e01).is_some()
+                || mesh.edge_node(e02).is_some()
+                || mesh.edge_node(e12).is_some();
             let (space, nodes) = if any_curved {
                 let mid = |eid: usize, i: usize, j: usize| {
                     mesh.edge_node(eid).unwrap_or([
@@ -1453,7 +1490,11 @@ where
     F: Fn(std::ops::Range<usize>, &mut Coo, &mut Coo) + Sync,
 {
     let nt = crate::par::threads_up_to(16);
-    let nparts = if nc < 2000 { 1 } else { nc.div_ceil(2048).min(16) };
+    let nparts = if nc < 2000 {
+        1
+    } else {
+        nc.div_ceil(2048).min(16)
+    };
     let chunk = nc.div_ceil(nparts).max(1);
     let _stage = crate::progress::stage(format!(
         "assembling paired element matrices ({nc} cells, {nt} threads)"
@@ -1486,7 +1527,10 @@ where
         acc.unwrap()
     };
     let parts: Vec<(Csr, Csr)> = crate::par::chunk_map(nparts, nt > 1 && nparts > 1, build_part);
-    crate::progress::lap_since(&mut tl, "    assembly: fused element loops and per-thread CSR");
+    crate::progress::lap_since(
+        &mut tl,
+        "    assembly: fused element loops and per-thread CSR",
+    );
     let mut parts_a = Vec::with_capacity(parts.len());
     let mut parts_b = Vec::with_capacity(parts.len());
     for (pa, pb) in parts {
@@ -1828,11 +1872,7 @@ mod tests {
             LagrangeSpace::Order2Tensor,
         ];
         let probes_2d = [[-0.37, 0.23, 0.0], [0.19, 0.41, 0.0], [0.05, 0.85, 0.0]];
-        let probes_3d = [
-            [0.17, 0.29, 0.31],
-            [0.42, 0.11, -0.35],
-            [0.08, 0.61, 0.19],
-        ];
+        let probes_3d = [[0.17, 0.29, 0.31], [0.42, 0.11, -0.35], [0.08, 0.61, 0.19]];
         for ct in shapes {
             for sp in spaces {
                 let nodes = lagrange_ref_nodes(ct, sp);
@@ -1849,7 +1889,11 @@ mod tests {
                     }
                 }
                 // 2. Partition of unity, linear (Order1) & quadratic (Order2) polynomial + derivative reproduction!
-                let probes: &[[f64; 3]] = if ct.dim() == 2 { &probes_2d } else { &probes_3d };
+                let probes: &[[f64; 3]] = if ct.dim() == 2 {
+                    &probes_2d
+                } else {
+                    &probes_3d
+                };
                 for xi in probes {
                     let (vals, dxi) = lagrange_shape(ct, sp, xi);
                     let sum_n: f64 = vals.iter().sum();
@@ -1923,11 +1967,19 @@ mod tests {
 
         // Real 3D mixed Tet + Prism + Hex mesh with interior vertices, interior edges, interior tri-faces,
         // and interior quad-faces, sheared by a general non-orthogonal 3x3 affine transformation!
-        let block = crate::meshing::geomdrive::block(1.0, 0.9, 0.8, 0.45, 3).unwrap().mesh;
-        let phys = simplex_to_adapt::<3>(&block).unwrap();
-        let mut cm = build_pml(&phys, &PmlSpec { outer_label: Some(1), ..PmlSpec::<3>::uniform(0.3, 2) })
+        let block = crate::meshing::geomdrive::block(1.0, 0.9, 0.8, 0.45, 3)
             .unwrap()
             .mesh;
+        let phys = simplex_to_adapt::<3>(&block).unwrap();
+        let mut cm = build_pml(
+            &phys,
+            &PmlSpec {
+                outer_label: Some(1),
+                ..PmlSpec::<3>::uniform(0.3, 2)
+            },
+        )
+        .unwrap()
+        .mesh;
         assert!(cm.types.contains(&CellType::Tet));
         assert!(cm.types.contains(&CellType::Prism));
         assert!(cm.types.contains(&CellType::Hex));
@@ -1963,12 +2015,20 @@ mod tests {
                 }
             };
             let b_dofs = dm.boundary_dofs(&md, &[1]);
-            assert!(b_dofs.len() < dm.n_dofs, "must have free interior DOFs ({sp:?})");
+            assert!(
+                b_dofs.len() < dm.n_dofs,
+                "must have free interior DOFs ({sp:?})"
+            );
             let b_vals: Vec<f64> = b_dofs.iter().map(|&d| exact(d)).collect();
             let u = solve_dirichlet(&k, &vec![0.0; dm.n_dofs], &b_dofs, &b_vals).unwrap();
             for d in 0..dm.n_dofs {
                 let err = (u[d] - exact(d)).abs();
-                assert!(err < 1e-12, "{sp:?} dof {d}: u={} vs exact={}, err={err:e}", u[d], exact(d));
+                assert!(
+                    err < 1e-12,
+                    "{sp:?} dof {d}: u={} vs exact={}, err={err:e}",
+                    u[d],
+                    exact(d)
+                );
             }
         }
 
@@ -2009,11 +2069,7 @@ mod tests {
         let r0 = 1.0_f64;
         let r1 = 1.005_f64;
         // Octant-like spherical patch (3 unit vectors)
-        let dirs: [[f64; 3]; 3] = [
-            [1.0, 0.0, 0.0],
-            [0.8, 0.6, 0.0],
-            [0.8, 0.0, 0.6],
-        ];
+        let dirs: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.8, 0.6, 0.0], [0.8, 0.0, 0.6]];
         let norm = |v: [f64; 3]| {
             let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             [v[0] / l, v[1] / l, v[2] / l]
@@ -2048,7 +2104,11 @@ mod tests {
         let rule = quad_rule_mixed(CellType::Prism, 6);
         for pt in &rule.pts {
             let jac = cp.eval(pt);
-            assert!(jac.det > 0.0, "CurvedPrism inverted at {pt:?}: det = {}", jac.det);
+            assert!(
+                jac.det > 0.0,
+                "CurvedPrism inverted at {pt:?}: det = {}",
+                jac.det
+            );
         }
         assert!(cp.measure() > 0.0);
     }
@@ -2058,17 +2118,32 @@ mod tests {
         use crate::adapt::work::simplex_to_adapt;
         use crate::meshing::pml_box::{build_pml, PmlSpec};
 
-        let block = crate::meshing::geomdrive::block(1.0, 0.9, 0.8, 0.45, 3).unwrap().mesh;
-        let phys = simplex_to_adapt::<3>(&block).unwrap();
-        let mut cm = build_pml(&phys, &PmlSpec { outer_label: Some(1), ..PmlSpec::<3>::uniform(0.3, 2) })
+        let block = crate::meshing::geomdrive::block(1.0, 0.9, 0.8, 0.45, 3)
             .unwrap()
             .mesh;
+        let phys = simplex_to_adapt::<3>(&block).unwrap();
+        let mut cm = build_pml(
+            &phys,
+            &PmlSpec {
+                outer_label: Some(1),
+                ..PmlSpec::<3>::uniform(0.3, 2)
+            },
+        )
+        .unwrap()
+        .mesh;
         let md_tmp = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
         let mut en = Vec::new();
         for (eid, &(a, b)) in md_tmp.edges.iter().enumerate() {
             if eid % 9 == 0 {
                 let (pa, pb) = (cm.points[a as usize], cm.points[b as usize]);
-                en.push(([a, b], [0.5 * (pa[0] + pb[0]) + 0.002, 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])]));
+                en.push((
+                    [a, b],
+                    [
+                        0.5 * (pa[0] + pb[0]) + 0.002,
+                        0.5 * (pa[1] + pb[1]),
+                        0.5 * (pa[2] + pb[2]),
+                    ],
+                ));
             }
         }
         cm.set_edge_nodes(en);
@@ -2080,30 +2155,62 @@ mod tests {
         let kt: Vec<[[f64; 3]; 3]> = (0..nc)
             .map(|c| {
                 let s = kc[c];
-                [[s, 0.05 * s, 0.0], [0.05 * s, 1.1 * s, -0.02 * s], [0.0, -0.02 * s, 0.9 * s]]
+                [
+                    [s, 0.05 * s, 0.0],
+                    [0.05 * s, 1.1 * s, -0.02 * s],
+                    [0.0, -0.02 * s, 0.9 * s],
+                ]
             })
             .collect();
 
-        for sp in [LagrangeSpace::Order1, LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor] {
+        for sp in [
+            LagrangeSpace::Order1,
+            LagrangeSpace::Order2Serendipity,
+            LagrangeSpace::Order2Tensor,
+        ] {
             let dm = MixedLagrangeDofMap::new(&md, sp);
             let k_sep = assemble_laplace_mixed(&md, &dm, &kc);
             let m_sep = assemble_mass_mixed(&md, &dm, &mc);
             let (k_fus, m_fus) = assemble_laplace_and_mass_mixed(&md, &dm, &kc, &mc);
             assert_eq!(m_fus.values().len(), m_sep.values().len());
             assert!(
-                m_fus.values().iter().zip(m_sep.values()).all(|(a, b)| a.to_bits() == b.to_bits()),
+                m_fus
+                    .values()
+                    .iter()
+                    .zip(m_sep.values())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "fused mass must be 0 ULP bit-identical to separate mass ({sp:?})"
             );
             let k_diff = (0..k_sep.nrows())
-                .map(|r| k_sep.add_scaled(&k_fus, -1.0).row(r).1.iter().map(|v| v.abs()).sum::<f64>())
+                .map(|r| {
+                    k_sep
+                        .add_scaled(&k_fus, -1.0)
+                        .row(r)
+                        .1
+                        .iter()
+                        .map(|v| v.abs())
+                        .sum::<f64>()
+                })
                 .fold(0.0_f64, f64::max);
             assert!(k_diff < 1e-12, "{sp:?} fused scalar K diff = {k_diff:e}");
 
             let kt_sep = assemble_laplace_tensor_mixed(&md, &dm, &kt);
             let (kt_fus, mt_fus) = assemble_laplace_tensor_and_mass_mixed(&md, &dm, &kt, &mc);
-            assert!(mt_fus.values().iter().zip(m_sep.values()).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(mt_fus
+                .values()
+                .iter()
+                .zip(m_sep.values())
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
             let kt_diff = (0..kt_sep.nrows())
-                .map(|r| kt_sep.add_scaled(&kt_fus, -1.0).row(r).1.iter().map(|v| v.abs()).sum::<f64>())
+                .map(|r| {
+                    kt_sep
+                        .add_scaled(&kt_fus, -1.0)
+                        .row(r)
+                        .1
+                        .iter()
+                        .map(|v| v.abs())
+                        .sum::<f64>()
+                })
                 .fold(0.0_f64, f64::max);
             assert!(kt_diff < 1e-12, "{sp:?} fused tensor K diff = {kt_diff:e}");
         }

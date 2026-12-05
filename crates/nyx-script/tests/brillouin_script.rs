@@ -114,9 +114,16 @@ for idx in range(2, 7):
 {"single": best_single, "slot": best_slot, "inter": best_inter}
 "#;
 
-    let limits = Limits { seconds: 120.0, ..Limits::default() };
-    let opts = Options { root: root.clone(), worker: Some(worker()) };
-    let out = host::run(&mut eng, "brillouin_oracle_c.nys", script, &limits, &opts).expect("run .nys script");
+    let limits = Limits {
+        seconds: 120.0,
+        ..Limits::default()
+    };
+    let opts = Options {
+        root: root.clone(),
+        worker: Some(worker()),
+    };
+    let out = host::run(&mut eng, "brillouin_oracle_c.nys", script, &limits, &opts)
+        .expect("run .nys script");
     let _ = std::fs::remove_dir_all(&root);
 
     let single = &out.value["single"];
@@ -128,11 +135,19 @@ for idx in range(2, 7):
     assert_eq!(single["stokes_azimuthal_order"], -40);
     assert_eq!(single["mechanical_azimuthal_order"], 80);
 
-    for k in ["g_pe_abs_hz", "g_mb_abs_hz", "g_0_abs_hz", "sbs_gain_w_inv_m_inv"] {
+    for k in [
+        "g_pe_abs_hz",
+        "g_mb_abs_hz",
+        "g_0_abs_hz",
+        "sbs_gain_w_inv_m_inv",
+    ] {
         let a = single[k].as_f64().unwrap();
         let b = slot[k].as_f64().unwrap();
         assert!(a > 0.0, "expected positive {k}, got {a}");
-        assert!((a - b).abs() / a < 1e-10, "Oracle C {k} mismatch: single={a:e} vs slot={b:e}");
+        assert!(
+            (a - b).abs() / a < 1e-10,
+            "Oracle C {k} mismatch: single={a:e} vs slot={b:e}"
+        );
     }
 
     assert_eq!(inter["optical_azimuthal_order"], 40);

@@ -18,7 +18,7 @@
 //! [`ShiftedFactorization::replace_matrices`]); an embedded estimator would cut that, see
 //! `docs/STATUS.md`.
 
-use super::{Solution, TsError, TsStats, scaled_rms};
+use super::{scaled_rms, Solution, TsError, TsStats};
 use crate::linalg::csr::Csr;
 use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use crate::linalg::faer_glue::FaerScalar;
@@ -64,7 +64,13 @@ struct Stage<'a, T: FaerScalar> {
 impl<T: FaerScalar> Stage<'_, T> {
     /// One ROS2 step of size `h` from `y` with the Jacobian `j`, through a factorisation of
     /// `M − γ h J` (= `A − σ B` with `A = M`, `B = J`, `σ = γ h`).
-    fn step(&mut self, fac: &mut ShiftedFactorization<T>, h: f64, y: &[T], out: &mut [T]) -> Result<(), TsError> {
+    fn step(
+        &mut self,
+        fac: &mut ShiftedFactorization<T>,
+        h: f64,
+        y: &[T],
+        out: &mut [T],
+    ) -> Result<(), TsError> {
         let n = y.len();
         fac.set_shift(T::from_f64(GAMMA * h))?;
         let mut k1 = vec![T::ZERO; n];
@@ -110,11 +116,20 @@ pub fn rosenbrock_solve<T: FaerScalar>(
 ) -> Result<Solution<T>, TsError> {
     let n = y0.len();
     if m.nrows() != n || !(t_end > t0) || !(opts.first_step > 0.0) {
-        return Err(TsError::InvalidArgument("need M n×n, t_end > t0 and first_step > 0"));
+        return Err(TsError::InvalidArgument(
+            "need M n×n, t_end > t0 and first_step > 0",
+        ));
     }
     let started = Instant::now();
     let mut stats = TsStats::default();
-    let mut st = Stage { m, f, stats: &mut stats, factor_secs: 0.0, numeric: 0, symbolic: 0 };
+    let mut st = Stage {
+        m,
+        f,
+        stats: &mut stats,
+        factor_secs: 0.0,
+        numeric: 0,
+        symbolic: 0,
+    };
     let (mut t, mut h) = (t0, opts.first_step.min(opts.max_step));
     let mut y = y0.to_vec();
     let span = t_end - t0;
@@ -122,8 +137,12 @@ pub fn rosenbrock_solve<T: FaerScalar>(
     let mut out_y = vec![y.clone()];
     let mut taken = 0usize;
     // two persistent factorisations: values are replaced every step, the symbolic analysis is kept
-    let (mut fac0, mut fac1): (Option<ShiftedFactorization<T>>, Option<ShiftedFactorization<T>>) = (None, None);
-    let (mut y_full, mut y_half, mut y_two) = (vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n]);
+    let (mut fac0, mut fac1): (
+        Option<ShiftedFactorization<T>>,
+        Option<ShiftedFactorization<T>>,
+    ) = (None, None);
+    let (mut y_full, mut y_half, mut y_two) =
+        (vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n]);
     while t < t_end - 1e-13 * span {
         taken += 1;
         if taken > opts.max_steps {
@@ -161,7 +180,11 @@ pub fn rosenbrock_solve<T: FaerScalar>(
             None => fac1.insert(ShiftedFactorization::new(m, Some(&j1), opts.definiteness)?),
         };
         st.step(fac1, 0.5 * h, &y_half, &mut y_two)?;
-        let diff: Vec<T> = y_two.iter().zip(&y_full).map(|(&a, &b)| (a - b).scale(1.0 / 3.0)).collect();
+        let diff: Vec<T> = y_two
+            .iter()
+            .zip(&y_full)
+            .map(|(&a, &b)| (a - b).scale(1.0 / 3.0))
+            .collect();
         let err = scaled_rms(&diff, &y_two, opts.rtol, opts.atol);
         if err.is_finite() && err <= 1.0 {
             t += h;
@@ -172,7 +195,11 @@ pub fn rosenbrock_solve<T: FaerScalar>(
         } else {
             st.stats.rejected += 1;
         }
-        let factor = if err.is_finite() { (0.9 * err.max(1e-10).powf(-1.0 / 3.0)).clamp(0.2, 5.0) } else { 0.2 };
+        let factor = if err.is_finite() {
+            (0.9 * err.max(1e-10).powf(-1.0 / 3.0)).clamp(0.2, 5.0)
+        } else {
+            0.2
+        };
         h *= factor;
     }
     for f in [&fac0, &fac1].into_iter().flatten() {
@@ -183,15 +210,33 @@ pub fn rosenbrock_solve<T: FaerScalar>(
     st.stats.factor_seconds = st.factor_secs;
     stats.seconds = started.elapsed().as_secs_f64();
     if t_eval.is_empty() {
-        return Ok(Solution { t: out_t, y: out_y, stats });
+        return Ok(Solution {
+            t: out_t,
+            y: out_y,
+            stats,
+        });
     }
     // linear interpolation between accepted steps
     let mut ys = Vec::with_capacity(t_eval.len());
     for &te in t_eval {
         let i = out_t.partition_point(|&x| x < te).clamp(1, out_t.len() - 1);
         let (ta, tb) = (out_t[i - 1], out_t[i]);
-        let w = if tb > ta { ((te - ta) / (tb - ta)).clamp(0.0, 1.0) } else { 1.0 };
-        ys.push(out_y[i - 1].iter().zip(&out_y[i]).map(|(&a, &b)| a.scale(1.0 - w) + b.scale(w)).collect());
+        let w = if tb > ta {
+            ((te - ta) / (tb - ta)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        ys.push(
+            out_y[i - 1]
+                .iter()
+                .zip(&out_y[i])
+                .map(|(&a, &b)| a.scale(1.0 - w) + b.scale(w))
+                .collect(),
+        );
     }
-    Ok(Solution { t: t_eval.to_vec(), y: ys, stats })
+    Ok(Solution {
+        t: t_eval.to_vec(),
+        y: ys,
+        stats,
+    })
 }

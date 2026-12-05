@@ -67,19 +67,34 @@ impl Default for AmgOptions {
 impl AmgOptions {
     /// Overrides from the environment (NYX_AMG_THETA, NYX_AMG_SWEEPS), for experiments.
     pub fn with_env(mut self) -> Self {
-        if let Some(v) = std::env::var("NYX_AMG_THETA").ok().and_then(|v| v.parse().ok()) {
+        if let Some(v) = std::env::var("NYX_AMG_THETA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
             self.theta = v;
         }
-        if let Some(v) = std::env::var("NYX_AMG_CHEB").ok().and_then(|v| v.parse().ok()) {
+        if let Some(v) = std::env::var("NYX_AMG_CHEB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
             self.chebyshev = v;
         }
-        if let Some(v) = std::env::var("NYX_AMG_GAMMA").ok().and_then(|v| v.parse().ok()) {
+        if let Some(v) = std::env::var("NYX_AMG_GAMMA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
             self.gamma = v;
         }
-        if let Some(v) = std::env::var("NYX_AMG_SMOOTHP").ok().and_then(|v| v.parse().ok()) {
+        if let Some(v) = std::env::var("NYX_AMG_SMOOTHP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
             self.smooth_p = v;
         }
-        if let Some(v) = std::env::var("NYX_AMG_SMOOTHLIN").ok().and_then(|v| v.parse().ok()) {
+        if let Some(v) = std::env::var("NYX_AMG_SMOOTHLIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
             self.smooth_lin = v;
         }
         if std::env::var("NYX_AMG_NOP1").is_ok() {
@@ -88,7 +103,10 @@ impl AmgOptions {
         if let Ok(v) = std::env::var("NYX_AMG_BLOCK") {
             self.block = v != "0";
         }
-        if let Some(v) = std::env::var("NYX_AMG_SWEEPS").ok().and_then(|v| v.parse().ok()) {
+        if let Some(v) = std::env::var("NYX_AMG_SWEEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
             self.sweeps = v;
         }
         if let Ok(v) = std::env::var("NYX_AMG_LINE") {
@@ -137,7 +155,11 @@ impl LineSmoother {
             return None;
         }
         let n = a.nrows();
-        assert!(diag.len() >= n, "LineSmoother diag len {} < {n}", diag.len());
+        assert!(
+            diag.len() >= n,
+            "LineSmoother diag len {} < {n}",
+            diag.len()
+        );
         let mut in_col = vec![false; n];
         let mut cols = Vec::with_capacity(raw_cols.len());
         for nodes in raw_cols {
@@ -177,7 +199,11 @@ impl LineSmoother {
                 }
             }
             inv_d[m - 1] = 1.0 / d_hat;
-            cols.push(TridiagCol { nodes: nodes.clone(), inv_d, l });
+            cols.push(TridiagCol {
+                nodes: nodes.clone(),
+                inv_d,
+                l,
+            });
         }
         if cols.is_empty() {
             return None;
@@ -186,7 +212,10 @@ impl LineSmoother {
             {
                 let mut seen = vec![false; n];
                 cols.iter().all(|c| {
-                    !c.nodes.is_empty() && c.nodes.iter().all(|&u| u < n && !std::mem::replace(&mut seen[u], true))
+                    !c.nodes.is_empty()
+                        && c.nodes
+                            .iter()
+                            .all(|&u| u < n && !std::mem::replace(&mut seen[u], true))
                 })
             },
             "LineSmoother::build constructed non-disjoint or out-of-bounds column nodes"
@@ -224,7 +253,9 @@ impl LineSmoother {
                     let mut prev = y[m - 1] * col.inv_d[m - 1];
                     // SAFETY: `LineSmoother` enforces that all `col.nodes` are distinct across and
                     // within columns (`< self.n`), so each 1-element tile is owned by one column/step.
-                    unsafe { z_cols.chunk_mut(0, col.nodes[m - 1], col.nodes[m - 1] + 1)[0] = prev };
+                    unsafe {
+                        z_cols.chunk_mut(0, col.nodes[m - 1], col.nodes[m - 1] + 1)[0] = prev
+                    };
                     for i in (0..m - 1).rev() {
                         prev = y[i] * col.inv_d[i] - col.l[i] * prev;
                         // SAFETY: Same unique-node invariant; `col.nodes[i]` is disjoint from all other steps and columns.
@@ -418,7 +449,10 @@ pub fn spmm(a: &Csr, b: &Csr) -> Csr {
         vec![block(0, a.nrows())]
     } else {
         crate::par::chunk_map(a.nrows().div_ceil(SPMM_ROW_CHUNK), true, |t| {
-            block(t * SPMM_ROW_CHUNK, ((t + 1) * SPMM_ROW_CHUNK).min(a.nrows()))
+            block(
+                t * SPMM_ROW_CHUNK,
+                ((t + 1) * SPMM_ROW_CHUNK).min(a.nrows()),
+            )
         })
     };
     let mut indptr = Vec::with_capacity(a.nrows() + 1);
@@ -557,7 +591,9 @@ fn binv_csr(binv: &[f64], bs: usize) -> Csr {
 /// Spectral radius estimate of `D^-1 A` by the power method.
 fn rho_dinv_a(a: &Csr, binv: &[f64], bs: usize) -> f64 {
     let n = a.nrows();
-    let mut v: Vec<f64> = (0..n).map(|i| ((i * 2654435761usize) % 1000) as f64 / 1000.0 + 0.1).collect();
+    let mut v: Vec<f64> = (0..n)
+        .map(|i| ((i * 2654435761usize) % 1000) as f64 / 1000.0 + 0.1)
+        .collect();
     let mut rho = 1.0;
     for _ in 0..15 {
         let av = a.matvec(&v);
@@ -572,7 +608,9 @@ fn rho_dinv_a(a: &Csr, binv: &[f64], bs: usize) -> f64 {
 /// Spectral radius estimate of `T^-1 A` for the vertical-line smoother by the power method.
 fn rho_line_a(a: &Csr, ls: &LineSmoother, diag: &[f64]) -> f64 {
     let n = a.nrows();
-    let mut v: Vec<f64> = (0..n).map(|i| ((i * 2654435761usize) % 1000) as f64 / 1000.0 + 0.1).collect();
+    let mut v: Vec<f64> = (0..n)
+        .map(|i| ((i * 2654435761usize) % 1000) as f64 / 1000.0 + 0.1)
+        .collect();
     let mut w = vec![0.0; n];
     let mut rho = 1.0;
     for _ in 0..15 {
@@ -679,7 +717,8 @@ fn aggregate(a: &Csr, bs: usize, theta: f64) -> (Vec<usize>, usize) {
         let mut acc: std::collections::BTreeMap<usize, f64> = Default::default();
         for r in i * bs..(i + 1) * bs {
             for k in a.indptr()[r]..a.indptr()[r + 1] {
-                *acc.entry(a.indices()[k] as usize / bs).or_insert(0.0) += a.values()[k] * a.values()[k];
+                *acc.entry(a.indices()[k] as usize / bs).or_insert(0.0) +=
+                    a.values()[k] * a.values()[k];
             }
         }
         for (j, s) in acc {
@@ -691,7 +730,13 @@ fn aggregate(a: &Csr, bs: usize, theta: f64) -> (Vec<usize>, usize) {
         }
     }
     let strong: Vec<Vec<usize>> = (0..nn)
-        .map(|i| nbrs[i].iter().filter(|(j, s)| *s >= theta * (diag_norm[i] * diag_norm[*j]).sqrt()).map(|(j, _)| *j).collect())
+        .map(|i| {
+            nbrs[i]
+                .iter()
+                .filter(|(j, s)| *s >= theta * (diag_norm[i] * diag_norm[*j]).sqrt())
+                .map(|(j, _)| *j)
+                .collect()
+        })
         .collect();
     let mut agg = vec![usize::MAX; nn];
     let mut na = 0;
@@ -711,7 +756,10 @@ fn aggregate(a: &Csr, bs: usize, theta: f64) -> (Vec<usize>, usize) {
         if agg[i] == usize::MAX {
             let mut best: Option<(f64, usize)> = None;
             for &(j, s) in &nbrs[i] {
-                if snapshot[j] != usize::MAX && strong[i].contains(&j) && best.is_none_or(|(bs_, _)| s > bs_) {
+                if snapshot[j] != usize::MAX
+                    && strong[i].contains(&j)
+                    && best.is_none_or(|(bs_, _)| s > bs_)
+                {
                     best = Some((s, snapshot[j]));
                 }
             }
@@ -763,7 +811,10 @@ fn tentative(agg: &[usize], na: usize, bs: usize, b: &[Vec<f64>]) -> (Csr, Vec<V
         // modified Gram-Schmidt: q <- Q, r upper triangular k x k
         let mut r = vec![0.0; k * k];
         for j in 0..k {
-            let col0 = (0..rows).map(|t| q[j * rows + t].powi(2)).sum::<f64>().sqrt();
+            let col0 = (0..rows)
+                .map(|t| q[j * rows + t].powi(2))
+                .sum::<f64>()
+                .sqrt();
             for i in 0..j {
                 let mut s = 0.0;
                 for t in 0..rows {
@@ -774,7 +825,10 @@ fn tentative(agg: &[usize], na: usize, bs: usize, b: &[Vec<f64>]) -> (Csr, Vec<V
                     q[j * rows + t] -= s * q[i * rows + t];
                 }
             }
-            let nrm = (0..rows).map(|t| q[j * rows + t].powi(2)).sum::<f64>().sqrt();
+            let nrm = (0..rows)
+                .map(|t| q[j * rows + t].powi(2))
+                .sum::<f64>()
+                .sqrt();
             if nrm > 1e-8 * col0 && nrm > 0.0 {
                 r[j * k + j] = nrm;
                 for t in 0..rows {
@@ -825,12 +879,20 @@ fn tentative(agg: &[usize], na: usize, bs: usize, b: &[Vec<f64>]) -> (Csr, Vec<V
             indptr[row + 1] = count;
         }
     }
-    (Csr::from_raw(nn * bs, na * k, indptr, indices, data), coarse_b)
+    (
+        Csr::from_raw(nn * bs, na * k, indptr, indices, data),
+        coarse_b,
+    )
 }
 
 impl Amg {
     /// `nullspace`: the near-nullspace vectors in dof order (node-major, block size `bs`).
-    pub fn new(a: &Csr, nullspace: Vec<Vec<f64>>, bs: usize, opts: &AmgOptions) -> Result<Amg, String> {
+    pub fn new(
+        a: &Csr,
+        nullspace: Vec<Vec<f64>>,
+        bs: usize,
+        opts: &AmgOptions,
+    ) -> Result<Amg, String> {
         Self::build(a, nullspace, bs, opts, None)
     }
 
@@ -838,14 +900,29 @@ impl Amg {
     /// subspace, given by `lin`, the node-level interpolation (all nodes x vertex nodes, vertex
     /// nodes first) of linear finite elements into the quadratic ones. The aggregation hierarchy
     /// then starts from the P1 matrix, which is much better behaved than the P2 matrix itself.
-    pub fn new_p2(a: &Csr, nullspace: Vec<Vec<f64>>, bs: usize, opts: &AmgOptions, lin: &Csr) -> Result<Amg, String> {
+    pub fn new_p2(
+        a: &Csr,
+        nullspace: Vec<Vec<f64>>,
+        bs: usize,
+        opts: &AmgOptions,
+        lin: &Csr,
+    ) -> Result<Amg, String> {
         Self::build(a, nullspace, bs, opts, Some(lin))
     }
 
-    fn build(a: &Csr, nullspace: Vec<Vec<f64>>, bs: usize, opts: &AmgOptions, lin: Option<&Csr>) -> Result<Amg, String> {
+    fn build(
+        a: &Csr,
+        nullspace: Vec<Vec<f64>>,
+        bs: usize,
+        opts: &AmgOptions,
+        lin: Option<&Csr>,
+    ) -> Result<Amg, String> {
         let mut levels: Vec<Level> = vec![];
         let mut tl = std::time::Instant::now();
-        let _stage = crate::progress::stage(format!("building the multigrid hierarchy ({} unknowns)", a.nrows()));
+        let _stage = crate::progress::stage(format!(
+            "building the multigrid hierarchy ({} unknowns)",
+            a.nrows()
+        ));
         // the finest matrix is only borrowed (a copy would be as large as the matrix); coarser ones are owned
         let mut cur: std::borrow::Cow<Csr> = std::borrow::Cow::Borrowed(a);
         let mut b = nullspace;
@@ -886,7 +963,11 @@ impl Amg {
                 crate::progress::lap_since(&mut tl, "      amg: tentative");
                 (pt, bc, k)
             };
-            let diag: Vec<f64> = cur.diagonal().iter().map(|d| if d.abs() > 1e-300 { *d } else { 1.0 }).collect();
+            let diag: Vec<f64> = cur
+                .diagonal()
+                .iter()
+                .map(|d| if d.abs() > 1e-300 { *d } else { 1.0 })
+                .collect();
             let blk = if opts.block { bs } else { 1 };
             let binv = block_inverses(&cur, blk);
             let lmax_diag = rho_dinv_a(&cur, &binv, blk);
@@ -912,7 +993,11 @@ impl Amg {
             let dinv = binv_csr(&binv, blk);
             // P = (I - omega D^-1 A)^s Pt
             let mut p = pt;
-            for _ in 0..if first_linear { opts.smooth_lin } else { opts.smooth_p.max(1) } {
+            for _ in 0..if first_linear {
+                opts.smooth_lin
+            } else {
+                opts.smooth_p.max(1)
+            } {
                 let mut scaled = spmm(&dinv, &spmm(&cur, &p));
                 scaled.values_mut().iter_mut().for_each(|v| *v *= omega);
                 p = p.add_scaled(&scaled, -1.0);
@@ -923,7 +1008,9 @@ impl Amg {
             let mut ac = spmm(&r, &ap);
             crate::progress::lap_since(&mut tl, "      amg: Galerkin product");
             // empty coarse dofs (rank-deficient aggregates) get an identity row
-            let empty: Vec<usize> = (0..ac.nrows()).filter(|&i| ac.get(i, i).abs() < 1e-300).collect();
+            let empty: Vec<usize> = (0..ac.nrows())
+                .filter(|&i| ac.get(i, i).abs() < 1e-300)
+                .collect();
             if !empty.is_empty() {
                 let mut d = vec![0.0; ac.nrows()];
                 for &i in &empty {
@@ -990,7 +1077,11 @@ impl Amg {
 
     fn sgs(a: &Csr32, diag: &[f64], b: &[f64], x: &mut [f64], forward: bool) {
         let n = a.nrows;
-        let order: Box<dyn Iterator<Item = usize>> = if forward { Box::new(0..n) } else { Box::new((0..n).rev()) };
+        let order: Box<dyn Iterator<Item = usize>> = if forward {
+            Box::new(0..n)
+        } else {
+            Box::new((0..n).rev())
+        };
         for i in order {
             let mut s = b[i];
             for k in a.indptr[i]..a.indptr[i + 1] {
@@ -1005,7 +1096,11 @@ impl Amg {
 
     fn sgs_block(a: &Csr32, diag: &[f64], b: &[f64], x: &mut [f64], k: usize, forward: bool) {
         let n = a.nrows;
-        let order: Box<dyn Iterator<Item = usize>> = if forward { Box::new(0..n) } else { Box::new((0..n).rev()) };
+        let order: Box<dyn Iterator<Item = usize>> = if forward {
+            Box::new(0..n)
+        } else {
+            Box::new((0..n).rev())
+        };
         let mut s = vec![0.0; k];
         for i in order {
             s.copy_from_slice(&b[i * k..(i + 1) * k]);
@@ -1063,7 +1158,15 @@ impl Amg {
     }
 
     /// Multi-RHS block smoother on row-major `[n x k]` buffers `b` and `x`.
-    fn smooth_block(&self, lev: &Level, b: &[f64], x: &mut [f64], k: usize, forward: bool, zero: bool) {
+    fn smooth_block(
+        &self,
+        lev: &Level,
+        b: &[f64],
+        x: &mut [f64],
+        k: usize,
+        forward: bool,
+        zero: bool,
+    ) {
         if k == 1 {
             self.smooth(lev, b, x, forward, zero);
             return;
@@ -1128,7 +1231,11 @@ impl Amg {
         let mut xc = vec![0.0; rc.len()];
         self.cycle(l + 1, &rc, &mut xc);
         if self.gamma > 1 {
-            let ac = if l + 1 == self.levels.len() { &self.coarse_a32 } else { &self.levels[l + 1].a };
+            let ac = if l + 1 == self.levels.len() {
+                &self.coarse_a32
+            } else {
+                &self.levels[l + 1].a
+            };
             for _ in 1..self.gamma {
                 let axc = ac.matvec(&xc);
                 let r2: Vec<f64> = rc.iter().zip(&axc).map(|(p, q)| p - q).collect();
@@ -1172,7 +1279,11 @@ impl Amg {
         let mut xc = vec![0.0; rc.len()];
         self.cycle_block(l + 1, &rc, &mut xc, k);
         if self.gamma > 1 {
-            let ac = if l + 1 == self.levels.len() { &self.coarse_a32 } else { &self.levels[l + 1].a };
+            let ac = if l + 1 == self.levels.len() {
+                &self.coarse_a32
+            } else {
+                &self.levels[l + 1].a
+            };
             let mut axc = vec![0.0; rc.len()];
             for _ in 1..self.gamma {
                 cs32_matvec_block(ac, &xc, &mut axc, k);
@@ -1253,16 +1364,31 @@ fn block_col_dots(a: &[f64], b: &[f64], n: usize, k: usize) -> Vec<f64> {
 /// Simultaneous multi-RHS Block-CG preconditioned by one AMG V-cycle per iteration across all `k`
 /// right-hand sides (`b` is row-major `[n x k]`). Uses fixed-chunk deterministic dot products and
 /// row-chunked block SpMV so solutions are bit-identical across `NYX_THREADS = 1, 2, 4, 14`.
-pub fn block_pcg(a: &Csr, b: &[f64], k: usize, amg: &Amg, tol: f64, max_iter: usize) -> BlockPcgResult {
+pub fn block_pcg(
+    a: &Csr,
+    b: &[f64],
+    k: usize,
+    amg: &Amg,
+    tol: f64,
+    max_iter: usize,
+) -> BlockPcgResult {
     let n = a.nrows();
     assert_eq!(b.len(), n * k);
     if k == 0 || n == 0 {
-        return BlockPcgResult { x: vec![], iterations: 0, relative_residual: 0.0, residuals: vec![] };
+        return BlockPcgResult {
+            x: vec![],
+            iterations: 0,
+            relative_residual: 0.0,
+            residuals: vec![],
+        };
     }
     let trace = std::env::var("NYX_AMG_TRACE").is_ok();
     let mut x = vec![0.0; n * k];
     let mut r = b.to_vec();
-    let bn: Vec<f64> = block_col_dots(b, b, n, k).into_iter().map(|s| s.sqrt().max(1e-300)).collect();
+    let bn: Vec<f64> = block_col_dots(b, b, n, k)
+        .into_iter()
+        .map(|s| s.sqrt().max(1e-300))
+        .collect();
     let mut z = vec![0.0; n * k];
     amg.apply_block_into(&r, &mut z, k);
     let mut p = z.clone();
@@ -1338,7 +1464,12 @@ pub fn block_pcg(a: &Csr, b: &[f64], k: usize, amg: &Amg, tol: f64, max_iter: us
             };
         }
         if max_rel < tol {
-            return BlockPcgResult { x, iterations: it + 1, relative_residual: max_rel, residuals: rels };
+            return BlockPcgResult {
+                x,
+                iterations: it + 1,
+                relative_residual: max_rel,
+                residuals: rels,
+            };
         }
         amg.apply_block_into(&r, &mut z, k);
         let rz_new = block_col_dots(&r, &z, n, k);
@@ -1356,7 +1487,11 @@ pub fn block_pcg(a: &Csr, b: &[f64], k: usize, amg: &Amg, tol: f64, max_iter: us
             for row in 0..nrows_c {
                 let base = row * k;
                 for j in 0..k {
-                    pc[base + j] = if active[j] { zc[base + j] + beta[j] * pc[base + j] } else { 0.0 };
+                    pc[base + j] = if active[j] {
+                        zc[base + j] + beta[j] * pc[base + j]
+                    } else {
+                        0.0
+                    };
                 }
             }
         });
@@ -1367,13 +1502,22 @@ pub fn block_pcg(a: &Csr, b: &[f64], k: usize, amg: &Amg, tol: f64, max_iter: us
         rels[j] = r_sq[j].sqrt() / bn[j];
         max_rel = max_rel.max(rels[j]);
     }
-    BlockPcgResult { x, iterations: max_iter, relative_residual: max_rel, residuals: rels }
+    BlockPcgResult {
+        x,
+        iterations: max_iter,
+        relative_residual: max_rel,
+        residuals: rels,
+    }
 }
 
 /// Conjugate gradients preconditioned by one AMG V-cycle.
 pub fn pcg(a: &Csr, b: &[f64], amg: &Amg, tol: f64, max_iter: usize) -> PcgResult {
     let res = block_pcg(a, b, 1, amg, tol, max_iter);
-    PcgResult { x: res.x, iterations: res.iterations, relative_residual: res.relative_residual }
+    PcgResult {
+        x: res.x,
+        iterations: res.iterations,
+        relative_residual: res.relative_residual,
+    }
 }
 
 #[cfg(test)]
@@ -1383,15 +1527,27 @@ mod tests {
     #[test]
     #[should_panic(expected = "LineSmoother vertex")]
     fn line_smoother_rejects_oob_vertex_at_construction() {
-        let col = TridiagCol { nodes: vec![0, 1, 5], inv_d: vec![1.0; 3], l: vec![0.0; 2] };
+        let col = TridiagCol {
+            nodes: vec![0, 1, 5],
+            inv_d: vec![1.0; 3],
+            l: vec![0.0; 2],
+        };
         let _ = LineSmoother::new(4, vec![col], vec![]);
     }
 
     #[test]
     #[should_panic(expected = "LineSmoother duplicate vertex")]
     fn line_smoother_rejects_overlapping_columns_at_construction() {
-        let c1 = TridiagCol { nodes: vec![0, 1, 2], inv_d: vec![1.0; 3], l: vec![0.0; 2] };
-        let c2 = TridiagCol { nodes: vec![2, 3, 4], inv_d: vec![1.0; 3], l: vec![0.0; 2] };
+        let c1 = TridiagCol {
+            nodes: vec![0, 1, 2],
+            inv_d: vec![1.0; 3],
+            l: vec![0.0; 2],
+        };
+        let c2 = TridiagCol {
+            nodes: vec![2, 3, 4],
+            inv_d: vec![1.0; 3],
+            l: vec![0.0; 2],
+        };
         let _ = LineSmoother::new(5, vec![c1, c2], vec![]);
     }
 
@@ -1401,10 +1557,10 @@ mod tests {
         let a = Csr::from_triplets(n, n, &(0..n).map(|i| (i, i, 4.0)).collect::<Vec<_>>()).unwrap();
         let diag = vec![4.0; n];
         let raw_cols = vec![
-            vec![0, 1, 2],       // accepted
-            vec![2, 3, 4],       // overlaps node 2 -> skipped
-            vec![3, 4, 3],       // intra-column duplicate -> skipped
-            vec![3, 4, 5],       // disjoint -> accepted
+            vec![0, 1, 2], // accepted
+            vec![2, 3, 4], // overlaps node 2 -> skipped
+            vec![3, 4, 3], // intra-column duplicate -> skipped
+            vec![3, 4, 5], // disjoint -> accepted
         ];
         let ls = LineSmoother::build(&a, &raw_cols, &diag).unwrap();
         assert_eq!(ls.cols.len(), 2);
@@ -1416,7 +1572,11 @@ mod tests {
     #[test]
     #[should_panic]
     fn line_smoother_apply_into_rejects_short_buffers() {
-        let col = TridiagCol { nodes: vec![0, 1, 2], inv_d: vec![1.0; 3], l: vec![0.0; 2] };
+        let col = TridiagCol {
+            nodes: vec![0, 1, 2],
+            inv_d: vec![1.0; 3],
+            l: vec![0.0; 2],
+        };
         let ls = LineSmoother::new(4, vec![col], vec![3]);
         let diag = vec![1.0; 4];
         let r = vec![1.0; 3];
@@ -1427,7 +1587,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "block overflow")]
     fn line_smoother_apply_block_into_rejects_overflow() {
-        let col = TridiagCol { nodes: vec![0, 1, 2], inv_d: vec![1.0; 3], l: vec![0.0; 2] };
+        let col = TridiagCol {
+            nodes: vec![0, 1, 2],
+            inv_d: vec![1.0; 3],
+            l: vec![0.0; 2],
+        };
         let ls = LineSmoother::new(4, vec![col], vec![3]);
         let diag = vec![1.0; 4];
         let r = vec![1.0; 8];
@@ -1438,7 +1602,11 @@ mod tests {
     #[test]
     #[should_panic]
     fn line_smoother_apply_block_into_rejects_short_block_buffers() {
-        let col = TridiagCol { nodes: vec![0, 1, 2], inv_d: vec![1.0; 3], l: vec![0.0; 2] };
+        let col = TridiagCol {
+            nodes: vec![0, 1, 2],
+            inv_d: vec![1.0; 3],
+            l: vec![0.0; 2],
+        };
         let ls = LineSmoother::new(4, vec![col], vec![3]);
         let diag = vec![1.0; 4];
         let r = vec![1.0; 8];
@@ -1504,4 +1672,3 @@ mod tests {
         }
     }
 }
-
