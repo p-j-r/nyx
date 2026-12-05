@@ -121,10 +121,11 @@ fn eval_cell_e_and_curl(
         }
         None => basis3_keyed(order, lam, gs, gid, w_buf, cu_buf),
     }
+    let cdofs = ned.cell_dofs(ci);
     let mut e = [c(0.0, 0.0); 3];
     let mut cu = [c(0.0, 0.0); 3];
     for s in 0..nb {
-        let coef = x_full[ned.cell_dofs[ci][s]];
+        let coef = x_full[cdofs[s] as usize];
         for k in 0..3 {
             e[k] += coef * w_buf[s][k];
             cu[k] += coef * cu_buf[s][k];

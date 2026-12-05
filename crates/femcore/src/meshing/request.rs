@@ -637,6 +637,15 @@ pub fn mesh_request_native(
     list: &FeatureList,
     req: &MeshRequest,
 ) -> Result<NativeMeshTuple, String> {
+    mesh_request_native_active(list, req, None)
+}
+
+/// Like [`mesh_request_native`], pre-filtering 3D meshing to `active_domains` when `Some`.
+pub fn mesh_request_native_active(
+    list: &FeatureList,
+    req: &MeshRequest,
+    active_domains: Option<&[String]>,
+) -> Result<NativeMeshTuple, String> {
     let plan = req.plan();
     match &req.waves {
         Some(w) => {
@@ -650,11 +659,17 @@ pub fn mesh_request_native(
                 pml_relax,
                 eigen_headroom: w.eigen_headroom,
             };
-            crate::meshing::mesh_for_sizing_native(list, &plan, &w.sizing, &sz)
+            crate::meshing::mesh_for_sizing_native_with_active(
+                list,
+                &plan,
+                &w.sizing,
+                &sz,
+                active_domains,
+            )
         }
         None => {
             let ev = crate::meshing::geomdrive::evaluate(list)?;
-            crate::meshing::mesh_evaluated_native_report(ev, &plan)
+            crate::meshing::mesh_evaluated_native_report_with_active(ev, &plan, active_domains)
         }
     }
 }

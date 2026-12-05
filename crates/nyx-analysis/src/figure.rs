@@ -10,7 +10,8 @@ use crate::modeview::{align, AlignOptions, AlignedMode};
 use crate::raster::{raster_field, text_width, ColouredTri};
 use crate::section::Section;
 pub use crate::view3d::{Camera3d, ClipBox, EdgeMode, PlaneSpec};
-use nyx_physics::{discretise, Discretisation, Error, FieldFrame, Mesh, Scalar, SolveResult};
+use femcore::mesh::mixed::MixedDiscretisation;
+use nyx_physics::{Discretisation, Error, FieldFrame, Mesh, Scalar, SolveResult};
 
 /// Colour maps of the figures. The tables are those of the window (`crates/app/src/colormap.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,12 +346,22 @@ pub struct Figure {
 
 /// The figure of the modes of `result`, solved on `mesh`.
 pub fn mode_figure(mesh: &Mesh, result: &SolveResult, o: &FigureOptions) -> Result<Figure, Error> {
-    let disc = discretise(mesh)?;
-    mode_figure_on(&disc, result, o)
+    let mixed = crate::resolve_result_mixed(mesh, result)?;
+    mode_figure_on_mixed(&mixed, result, o)
 }
 
-/// The same on the solver mesh.
+/// The same on a [`SimplexMesh`] solver discretisation (forwarding shim until downstream callers finish moving to [`mode_figure_on_mixed`]).
 pub fn mode_figure_on(disc: &Discretisation, result: &SolveResult, o: &FigureOptions) -> Result<Figure, Error> {
+    let mixed = MixedDiscretisation::from_simplex_mesh(disc).map_err(Error::invalid)?;
+    mode_figure_on_mixed(&mixed, result, o)
+}
+
+/// The same on a native [`MixedDiscretisation`].
+pub fn mode_figure_on_mixed(
+    disc: &MixedDiscretisation,
+    result: &SolveResult,
+    o: &FigureOptions,
+) -> Result<Figure, Error> {
     if matches!(o.kind, Kind::Slice3d | Kind::Cutaway3d | Kind::Isosurface3d | Kind::Mesh3d) {
         return crate::view3d::figure_3d_on(disc, result, o);
     }

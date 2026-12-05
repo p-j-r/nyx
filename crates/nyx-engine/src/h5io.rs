@@ -4,7 +4,9 @@
 use crate::project::Project;
 use crate::provenance::{resolved_nyx_factor_threads, resolved_nyx_threads, MaterialProvenance};
 use crate::validated::Check;
-use femcore::mesh::SimplexMesh;
+use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+use femcore::mesh::cells::{canonical_quad_face, CellMesh, CellType};
+use femcore::mesh::{MixedDiscretisation, SimplexMesh};
 use nyx_physics::{CellField, Field, NumericalErrorBudget, Scalar, Solution, SolveResult, SolverDiagnostics};
 use nyx_storage::*;
 pub use nyx_storage::{cell_order_text, link_name, FieldStorageLayout, PackedComponentMeta, ReadBudgetConfig};
@@ -54,6 +56,9 @@ pub struct ResultsFileInfo {
 }
 pub struct Stored {
     pub mesh: SimplexMesh,
+    pub meshes: BTreeMap<String, SimplexMesh>,
+    pub mixed_mesh: Option<MixedDiscretisation>,
+    pub mixed_meshes: BTreeMap<String, MixedDiscretisation>,
     pub project: String,
     pub results: Vec<(String, SolveResult)>,
     pub fields_saved: bool,
@@ -74,12 +79,12 @@ fn json_map<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<BTreeMap<String,
         serde_json::from_slice(b).map_err(s_err)
     }
 }
-fn sc_to((k, v): &(String, Scalar)) -> (String, ScalarRecord) {
+fn sc_to_view((k, v): &(String, Scalar)) -> (&str, ScalarView<'_>) {
     (
-        k.clone(),
+        k.as_str(),
         match v {
-            Scalar::Num(x) => ScalarRecord::Num(*x),
-            Scalar::Text(t) => ScalarRecord::Text(t.clone()),
+            Scalar::Num(x) => ScalarView::Num(*x),
+            Scalar::Text(t) => ScalarView::Text(t.as_str()),
         },
     )
 }
@@ -93,29 +98,240 @@ fn sc_from((k, v): (String, ScalarRecord)) -> (String, Scalar) {
     )
 }
 
-fn mesh_to_pod(m: &SimplexMesh, save: bool) -> MeshData {
+struct CurvedEdges {
+    pairs: Vec<[u32; 2]>,
+    points: Vec<[f64; 3]>,
+    qp_pairs: Vec<[u32; 2]>,
+}
+
+fn curved_edges_for_mesh(m: &SimplexMesh, save: bool) -> CurvedEdges {
     if !save {
-        return MeshData { space_dimension: m.dim as i64, element_degree: 1, ..Default::default() };
+        return CurvedEdges { pairs: Vec::new(), points: Vec::new(), qp_pairs: Vec::new() };
     }
-    let c = m.edge_node_list();
-    let (ep, ept) = (c.iter().map(|e| e.0).collect(), c.iter().map(|e| e.1).collect());
+    let (pairs, points) = if m.has_curved() {
+        let c = m.edge_node_list();
+        (c.iter().map(|e| e.0).collect(), c.iter().map(|e| e.1).collect())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    CurvedEdges { pairs, points, qp_pairs: m.qp_edge_list() }
+}
+
+fn empty_mesh_view(dim: usize) -> MeshView<'static> {
+    MeshView {
+        cell_topology: "",
+        element_family: "",
+        element_degree: 1,
+        space_dimension: dim as i64,
+        cell_labels: &[],
+        cells_shape: [0, 0],
+        cells: &[],
+        facet_labels: &[],
+        facets_shape: [0, 0],
+        facets: &[],
+        points_shape: [0, 0],
+        points: &[],
+        edge_node_pairs: &[],
+        edge_node_points: &[],
+        qp_edge_pairs: &[],
+        cell_types: &[],
+        cell_offsets: &[],
+        facet_offsets: &[],
+        quad_face_node_keys: &[],
+        quad_face_node_points: &[],
+    }
+}
+
+fn mesh_to_view<'a>(m: &'a SimplexMesh, save: bool, curved: &'a CurvedEdges) -> MeshView<'a> {
+    if !save {
+        return empty_mesh_view(m.dim);
+    }
+    MeshView {
+        cell_topology: if m.dim == 2 { "Triangle" } else { "Tetrahedron" },
+        element_family: "Lagrange",
+        element_degree: 1,
+        space_dimension: m.dim as i64,
+        cell_labels: &m.cell_labels,
+        cells_shape: [m.n_cells(), m.dim + 1],
+        cells: &m.cells,
+        facet_labels: &m.facet_labels,
+        facets_shape: [m.facets.len() / m.dim.max(1), m.dim],
+        facets: &m.facets,
+        points_shape: [m.n_points(), m.dim],
+        points: &m.points,
+        edge_node_pairs: &curved.pairs,
+        edge_node_points: &curved.points,
+        qp_edge_pairs: &curved.qp_pairs,
+        cell_types: &[],
+        cell_offsets: &[],
+        facet_offsets: &[],
+        quad_face_node_keys: &[],
+        quad_face_node_points: &[],
+    }
+}
+
+/// Converts a [`MixedDiscretisation`] into a transportable [`MeshData`] record, preserving
+/// native `Quad`, `Prism`, and `Hex` cells without splitting into simplices.
+pub fn mesh_data_from_mixed(m: &MixedDiscretisation) -> MeshData {
+    let mut edge_node_pairs = Vec::with_capacity(m.edge_nodes.len());
+    let mut edge_node_points = Vec::with_capacity(m.edge_nodes.len());
+    for &(eid, p3) in &m.edge_nodes {
+        if let Some(&(a, b)) = m.edges.get(eid as usize) {
+            edge_node_pairs.push([a, b]);
+            edge_node_points.push(p3);
+        }
+    }
+    let qp_edge_pairs: Vec<[u32; 2]> =
+        m.qp_edges.iter().filter_map(|&eid| m.edges.get(eid as usize).map(|&(a, b)| [a, b])).collect();
+    let mut quad_face_node_keys = Vec::with_capacity(m.quad_face_nodes.len());
+    let mut quad_face_node_points = Vec::with_capacity(m.quad_face_nodes.len());
+    for &(id, p3) in &m.quad_face_nodes {
+        if m.dim == 3 {
+            if let Some(&q) = m.quad_faces.get(id as usize) {
+                quad_face_node_keys.push(q);
+                quad_face_node_points.push(p3);
+            }
+        } else {
+            let vs = m.cell(id as usize);
+            if vs.len() == 4 {
+                quad_face_node_keys.push(canonical_quad_face([vs[0], vs[1], vs[2], vs[3]]));
+                quad_face_node_points.push(p3);
+            }
+        }
+    }
+
+    let n_c = m.n_cells();
+    let n_f = m.n_facets();
+    let pure_simplex = m.is_pure_simplex() && quad_face_node_keys.is_empty();
+    let cell_types = if pure_simplex {
+        Vec::new()
+    } else {
+        m.cell_types
+            .iter()
+            .map(|ct| match ct {
+                CellType::Tri => CELL_TYPE_TRI,
+                CellType::Quad => CELL_TYPE_QUAD,
+                CellType::Tet => CELL_TYPE_TET,
+                CellType::Prism => CELL_TYPE_PRISM,
+                CellType::Hex => CELL_TYPE_HEX,
+            })
+            .collect()
+    };
+
     MeshData {
-        cell_topology: if m.dim == 2 { "Triangle" } else { "Tetrahedron" }.into(),
+        cell_topology: if pure_simplex {
+            if m.dim == 2 {
+                "Triangle".into()
+            } else {
+                "Tetrahedron".into()
+            }
+        } else {
+            "Mixed".into()
+        },
         element_family: "Lagrange".into(),
         element_degree: 1,
         space_dimension: m.dim as i64,
         cell_labels: m.cell_labels.clone(),
-        cells_shape: [m.n_cells(), m.dim + 1],
-        cells: m.cells.clone(),
+        cells_shape: [n_c, if pure_simplex { m.dim + 1 } else { 0 }],
+        cells: m.cell_conn.clone(),
         facet_labels: m.facet_labels.clone(),
-        facets_shape: [m.facets.len() / m.dim.max(1), m.dim],
-        facets: m.facets.clone(),
+        facets_shape: [n_f, if pure_simplex { m.dim } else { 0 }],
+        facets: m.facet_conn.clone(),
         points_shape: [m.n_points(), m.dim],
         points: m.points.clone(),
-        edge_node_pairs: ep,
-        edge_node_points: ept,
-        qp_edge_pairs: m.qp_edge_list().to_vec(),
+        edge_node_pairs,
+        edge_node_points,
+        qp_edge_pairs,
+        cell_types,
+        cell_offsets: if pure_simplex { Vec::new() } else { m.cell_offsets.clone() },
+        facet_offsets: if pure_simplex { Vec::new() } else { m.facet_offsets.clone() },
+        quad_face_node_keys,
+        quad_face_node_points,
     }
+}
+
+fn build_mixed_cell_mesh<const D: usize>(d: &MeshData) -> Result<CellMesh<D>, String> {
+    let n_pts = d.points_shape[0];
+    if d.points.len() != n_pts * D {
+        return Err(format!("mixed MeshData points length {} != {} * {D}", d.points.len(), n_pts));
+    }
+    let points: Vec<[f64; D]> = d.points.as_chunks::<D>().0.to_vec();
+    let types: Vec<CellType> = d
+        .cell_types
+        .iter()
+        .enumerate()
+        .map(|(i, &code)| match code {
+            CELL_TYPE_TRI => Ok(CellType::Tri),
+            CELL_TYPE_QUAD => Ok(CellType::Quad),
+            CELL_TYPE_TET => Ok(CellType::Tet),
+            CELL_TYPE_PRISM => Ok(CellType::Prism),
+            CELL_TYPE_HEX => Ok(CellType::Hex),
+            other => Err(format!("mixed MeshData unknown cell type code {other} at cell {i}")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut cm = CellMesh::<D> {
+        points,
+        types,
+        offsets: d.cell_offsets.clone(),
+        conn: d.cells.clone(),
+        label: d.cell_labels.clone(),
+        facet_offsets: d.facet_offsets.clone(),
+        facet_conn: d.facets.clone(),
+        facet_label: d.facet_labels.clone(),
+        ..Default::default()
+    };
+    if !d.edge_node_pairs.is_empty() {
+        cm.set_edge_nodes(d.edge_node_pairs.iter().zip(&d.edge_node_points).map(|(&pair, &p3)| {
+            let mut q = [0.0; D];
+            q.copy_from_slice(&p3[..D]);
+            (pair, q)
+        }));
+    }
+    if !d.quad_face_node_keys.is_empty() {
+        cm.set_quad_face_nodes(d.quad_face_node_keys.iter().zip(&d.quad_face_node_points).map(|(&key, &p3)| {
+            let mut q = [0.0; D];
+            q.copy_from_slice(&p3[..D]);
+            (key, q)
+        }));
+    }
+    if !d.qp_edge_pairs.is_empty() {
+        let mut qp = d.qp_edge_pairs.clone();
+        for pr in &mut qp {
+            if pr[0] > pr[1] {
+                pr.swap(0, 1);
+            }
+        }
+        qp.sort_unstable();
+        qp.dedup();
+        cm.qp_edges = qp;
+    }
+    Ok(cm)
+}
+
+/// Reconstructs a [`MixedDiscretisation`] from either a native mixed or legacy pure-simplex [`MeshData`].
+pub fn mixed_mesh_from_data(d: &MeshData) -> Result<MixedDiscretisation, String> {
+    if !d.is_mixed() {
+        return MixedDiscretisation::from_simplex_mesh(&pod_to_simplex_mesh(d.clone()));
+    }
+    match d.space_dimension {
+        2 => MixedDiscretisation::from_cell_mesh(&build_mixed_cell_mesh::<2>(d)?),
+        3 => MixedDiscretisation::from_cell_mesh(&build_mixed_cell_mesh::<3>(d)?),
+        dim => Err(format!("unsupported mixed MeshData dimension {dim}")),
+    }
+}
+
+fn pod_to_simplex_mesh(d: MeshData) -> SimplexMesh {
+    let mut mesh =
+        SimplexMesh::new(d.space_dimension as usize, d.points, d.cells, d.cell_labels, d.facets, d.facet_labels);
+    if !d.edge_node_pairs.is_empty() {
+        mesh.set_edge_nodes(
+            &d.edge_node_pairs.iter().copied().zip(d.edge_node_points.iter().copied()).collect::<Vec<_>>(),
+        );
+    }
+    if !d.qp_edge_pairs.is_empty() {
+        mesh.set_qp_edges(&d.qp_edge_pairs);
+    }
+    mesh
 }
 
 pub fn write_results(p: &Path, pr: &Project, m: &SimplexMesh, r: &[(String, &SolveResult)]) -> Result<(), String> {
@@ -149,10 +365,42 @@ pub fn write_results_mode_with_full_provenance(
     ch: Option<&Checks>,
     mt: Option<&Mats>,
 ) -> Result<bool, String> {
+    let empty = BTreeMap::new();
+    write_results_mode_with_physics_meshes(p, md, pr, m, &empty, r, ch, mt)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_mode_mixed(
+    p: &Path,
+    md: H5Mode,
+    pr: &Project,
+    m: &MixedDiscretisation,
+    own_meshes: &BTreeMap<String, &MixedDiscretisation>,
+    r: &[(String, &SolveResult)],
+    ch: Option<&Checks>,
+    mt: Option<&Mats>,
+) -> Result<bool, String> {
     if md == H5Mode::Parallel {
         return Err(NO_PARALLEL.into());
     }
-    write_results_with_full_provenance(p, pr, m, r, FieldStorageLayout::L2ShuffleLzfPacked, true, ch, mt).map(|()| true)
+    write_results_mixed(p, pr, m, own_meshes, r, FieldStorageLayout::L2ShuffleLzfPacked, true, ch, mt).map(|()| true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_mode_with_physics_meshes(
+    p: &Path,
+    md: H5Mode,
+    pr: &Project,
+    m: &SimplexMesh,
+    own_meshes: &BTreeMap<String, &SimplexMesh>,
+    r: &[(String, &SolveResult)],
+    ch: Option<&Checks>,
+    mt: Option<&Mats>,
+) -> Result<bool, String> {
+    if md == H5Mode::Parallel {
+        return Err(NO_PARALLEL.into());
+    }
+    write_results_with_physics_meshes(p, pr, m, own_meshes, r, FieldStorageLayout::L2ShuffleLzfPacked, true, ch, mt)
+        .map(|()| true)
 }
 pub fn write_results_with_layout(
     p: &Path,
@@ -196,6 +444,53 @@ pub fn write_results_with_full_provenance(
     checks: Option<&Checks>,
     materials: Option<&Mats>,
 ) -> Result<(), String> {
+    let empty = BTreeMap::new();
+    write_results_with_physics_meshes(path, project, mesh, &empty, results, layout, save_fields, checks, materials)
+}
+
+struct PreparedPhysicsMeta {
+    diag: Vec<u8>,
+    eb: Vec<u8>,
+    ms_json: Option<Vec<u8>>,
+    ext_json: Option<Vec<u8>>,
+    ord: usize,
+    dof_points: Vec<f64>,
+    dof_cells: Vec<u32>,
+    cell_nloc: usize,
+}
+
+impl PreparedPhysicsMeta {
+    fn new(r: &SolveResult, dof_points: Vec<f64>, dof_cells: Vec<u32>, cell_nloc: usize) -> Result<Self, String> {
+        let diag = serde_json::to_vec(&r.diagnostics).map_err(s_err)?;
+        let eb = serde_json::to_vec(&r.error_budget).map_err(s_err)?;
+        let ms_json =
+            (!r.mode_scalars.is_empty()).then(|| serde_json::to_vec(&r.mode_scalars).map_err(s_err)).transpose()?;
+        let ext_json = r
+            .extensions
+            .as_ref()
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| serde_json::to_vec(ext).map_err(s_err))
+            .transpose()?;
+        Ok(Self { diag, eb, ms_json, ext_json, ord: r.field_sample_order(), dof_points, dof_cells, cell_nloc })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_v4_with_prepared<'a>(
+    path: &Path,
+    project: &Project,
+    mesh_view: MeshView<'a>,
+    mesh_dim: usize,
+    mesh_points_count: usize,
+    mesh_cells_count: usize,
+    results: &'a [(String, &'a SolveResult)],
+    prepared: &'a [PreparedPhysicsMeta],
+    own_meshes: Vec<Option<MeshView<'a>>>,
+    layout: FieldStorageLayout,
+    save_fields: bool,
+    checks: Option<&Checks>,
+    materials: Option<&Mats>,
+) -> Result<(), String> {
     let owned;
     let mats = match materials {
         Some(m) => m,
@@ -204,21 +499,11 @@ pub fn write_results_with_full_provenance(
             &owned
         }
     };
-    let nc = mesh.n_cells();
-    let rec_results = results
+    let rec_results: Vec<(&str, PhysicsResultView<'_>)> = results
         .iter()
-        .map(|(code, r)| {
-            let ord = r.field_sample_order();
-            let (dof_points, dof_cells, cell_nloc) = if !save_fields {
-                (Vec::new(), Vec::new(), 0)
-            } else {
-                let (nloc, mut conn, mut dofs) = (mesh.nloc(ord), Vec::with_capacity(nc * mesh.nloc(ord)), Vec::new());
-                for c in 0..nc {
-                    mesh.cell_dofs(c, ord, &mut dofs);
-                    conn.extend(dofs.iter().take(nloc).map(|&i| i as u32));
-                }
-                (mesh.dof_coordinates(ord), conn, nloc)
-            };
+        .zip(prepared)
+        .zip(own_meshes)
+        .map(|(((code, r), prep), own_mesh)| {
             let solutions = r
                 .solutions
                 .iter()
@@ -226,80 +511,196 @@ pub fn write_results_with_full_provenance(
                     let fields = s
                         .fields
                         .iter()
-                        .map(|f| {
-                            FieldRecord::new(f.name.clone(), f.unit.clone(), f.components.clone(), f.values.clone())
-                                .with_sample_order(f.sample_order)
+                        .map(|f| FieldView {
+                            name: &f.name,
+                            unit: &f.unit,
+                            components: &f.components,
+                            values: &f.values,
+                            sample_order: f.sample_order,
                         })
                         .collect();
                     let cell_fields = s
                         .cell_fields
                         .iter()
-                        .map(|f| {
-                            CellFieldRecord::new(f.name.clone(), f.unit.clone(), f.nloc, f.re.clone(), f.im.clone())
-                                .with_sample_order(f.sample_order)
+                        .map(|f| CellFieldView {
+                            name: &f.name,
+                            unit: &f.unit,
+                            nloc: f.nloc,
+                            re: &f.re,
+                            im: &f.im,
+                            sample_order: f.sample_order,
                         })
                         .collect();
-                    SolutionRecord {
-                        label: s.label.clone(),
-                        value: s.value,
-                        eigenvalue: s.eigenvalue,
-                        fields,
-                        cell_fields,
-                    }
+                    SolutionView { label: &s.label, value: s.value, eigenvalue: s.eigenvalue, fields, cell_fields }
                 })
                 .collect();
-            let (scalars, diag, eb) = (
-                r.scalars.iter().map(sc_to).collect(),
-                serde_json::to_vec(&r.diagnostics).map_err(s_err)?,
-                serde_json::to_vec(&r.error_budget).map_err(s_err)?,
-            );
-            let ms_json =
-                (!r.mode_scalars.is_empty()).then(|| serde_json::to_vec(&r.mode_scalars).map_err(s_err)).transpose()?;
-            Ok((
-                code.clone(),
-                PhysicsResultRecord {
-                    physics: r.physics.clone(),
-                    study: r.study.clone(),
+            let scalars = r.scalars.iter().map(sc_to_view).collect();
+            (
+                code.as_str(),
+                PhysicsResultView {
+                    physics: &r.physics,
+                    study: &r.study,
                     order: r.order,
                     dim: r.dim,
                     dofs: r.dofs,
                     seconds: r.seconds,
                     scalars,
-                    log: r.log.clone(),
-                    diagnostics_json: Some(diag),
-                    error_budget_json: Some(eb),
-                    mode_scalars_json: ms_json,
-                    field_sample_order: Some(ord as u8),
-                    dof_points,
-                    dof_cells,
-                    cell_nloc,
+                    log: &r.log,
+                    diagnostics_json: Some(&prep.diag),
+                    error_budget_json: Some(&prep.eb),
+                    mode_scalars_json: prep.ms_json.as_deref(),
+                    extensions_json: prep.ext_json.as_deref(),
+                    field_sample_order: Some(prep.ord as u8),
+                    dof_points: &prep.dof_points,
+                    dof_cells: &prep.dof_cells,
+                    cell_nloc: prep.cell_nloc,
+                    mesh: own_mesh,
                     solutions,
                 },
-            ))
+            )
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    let provenance = ProvenanceRecord {
-        writer: "serial".into(),
+        .collect();
+
+    let validated_json = serde_json::to_vec(checks.unwrap_or(&BTreeMap::new())).map_err(s_err)?;
+    let materials_json = serde_json::to_vec(mats).map_err(s_err)?;
+    let nyx_threads = resolved_nyx_threads() as i64;
+    let nyx_factor_threads = resolved_nyx_factor_threads() as i64;
+    let provenance = ProvenanceView {
+        writer: "serial",
         processes: 1,
-        nyx_version: env!("CARGO_PKG_VERSION").into(),
-        git_commit: env!("NYX_BUILD_GIT_COMMIT").into(),
-        rustc_version: env!("NYX_BUILD_RUSTC_VERSION").into(),
-        nyx_threads: resolved_nyx_threads() as i64,
-        nyx_factor_threads: resolved_nyx_factor_threads() as i64,
-        validated_json: serde_json::to_vec(checks.unwrap_or(&BTreeMap::new())).map_err(s_err)?,
-        materials_json: serde_json::to_vec(mats).map_err(s_err)?,
+        nyx_version: env!("CARGO_PKG_VERSION"),
+        git_commit: env!("NYX_BUILD_GIT_COMMIT"),
+        rustc_version: env!("NYX_BUILD_RUSTC_VERSION"),
+        nyx_threads,
+        nyx_factor_threads,
+        validated_json: &validated_json,
+        materials_json: &materials_json,
     };
-    let rec = ResultsFileRecord {
-        project_json: project.to_json(),
-        mesh: mesh_to_pod(mesh, save_fields),
-        mesh_dim: mesh.dim,
-        mesh_points_count: mesh.n_points(),
-        mesh_cells_count: nc,
+    let project_json = project.to_json();
+    let rec = ResultsFileView {
+        project_json: &project_json,
+        mesh: mesh_view,
+        mesh_dim,
+        mesh_points_count,
+        mesh_cells_count,
         fields_saved: save_fields,
         provenance,
         results: rec_results,
     };
-    nyx_storage::write_results_v4(path, &rec, layout).map_err(s_err)
+    nyx_storage::write_results_v4_view(path, &rec, layout).map_err(s_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_with_physics_meshes(
+    path: &Path,
+    project: &Project,
+    mesh: &SimplexMesh,
+    own_meshes: &BTreeMap<String, &SimplexMesh>,
+    results: &[(String, &SolveResult)],
+    layout: FieldStorageLayout,
+    save_fields: bool,
+    checks: Option<&Checks>,
+    materials: Option<&Mats>,
+) -> Result<(), String> {
+    let mut prepared = Vec::with_capacity(results.len());
+    let mut own_curved = Vec::with_capacity(results.len());
+    for (code, r) in results {
+        let phys_mesh = own_meshes.get(code).copied().unwrap_or(mesh);
+        let pnc = phys_mesh.n_cells();
+        let ord = r.field_sample_order();
+        let (dof_points, dof_cells, cell_nloc) = if !save_fields {
+            (Vec::new(), Vec::new(), 0)
+        } else {
+            let (nloc, mut conn, mut dofs) =
+                (phys_mesh.nloc(ord), Vec::with_capacity(pnc * phys_mesh.nloc(ord)), Vec::new());
+            for c in 0..pnc {
+                phys_mesh.cell_dofs(c, ord, &mut dofs);
+                conn.extend(dofs.iter().take(nloc).map(|&i| i as u32));
+            }
+            (phys_mesh.dof_coordinates(ord), conn, nloc)
+        };
+        prepared.push(PreparedPhysicsMeta::new(r, dof_points, dof_cells, cell_nloc)?);
+        own_curved.push(if save_fields {
+            own_meshes.get(code).copied().map(|pm| (pm, curved_edges_for_mesh(pm, true)))
+        } else {
+            None
+        });
+    }
+    let own_views = own_curved.iter().map(|o| o.as_ref().map(|(pm, c)| mesh_to_view(pm, true, c))).collect();
+    let mesh_curved = curved_edges_for_mesh(mesh, save_fields);
+    write_v4_with_prepared(
+        path,
+        project,
+        mesh_to_view(mesh, save_fields, &mesh_curved),
+        mesh.dim,
+        mesh.n_points(),
+        mesh.n_cells(),
+        results,
+        &prepared,
+        own_views,
+        layout,
+        save_fields,
+        checks,
+        materials,
+    )
+}
+
+/// Writes a v4 results HDF5 file natively from [`MixedDiscretisation`] without simplex splitting.
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_mixed(
+    path: &Path,
+    project: &Project,
+    mesh: &MixedDiscretisation,
+    own_meshes: &BTreeMap<String, &MixedDiscretisation>,
+    results: &[(String, &SolveResult)],
+    layout: FieldStorageLayout,
+    save_fields: bool,
+    checks: Option<&Checks>,
+    materials: Option<&Mats>,
+) -> Result<(), String> {
+    let mut prepared = Vec::with_capacity(results.len());
+    let mut own_pods = Vec::with_capacity(results.len());
+    for (code, r) in results {
+        let phys_mesh = own_meshes.get(code).copied().unwrap_or(mesh);
+        let ord = r.field_sample_order();
+        let space = if ord <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
+        let (dof_points, dof_cells, cell_nloc) = if !save_fields {
+            (Vec::new(), Vec::new(), 0)
+        } else {
+            let dm = MixedLagrangeDofMap::new(phys_mesh, space);
+            let pts = dm.dof_coordinates(phys_mesh);
+            if phys_mesh.is_pure_simplex() {
+                let nloc = phys_mesh.max_lagrange_nloc(space);
+                let mut conn = Vec::with_capacity(phys_mesh.n_cells() * nloc);
+                for c in 0..phys_mesh.n_cells() {
+                    conn.extend(dm.cell_dofs(c).iter().take(nloc).map(|&i| i as u32));
+                }
+                (pts, conn, nloc)
+            } else {
+                (pts, Vec::new(), 0)
+            }
+        };
+        prepared.push(PreparedPhysicsMeta::new(r, dof_points, dof_cells, cell_nloc)?);
+        own_pods.push(save_fields.then(|| own_meshes.get(code).copied().map(mesh_data_from_mixed)).flatten());
+    }
+    let own_views = own_pods.iter().map(|o| o.as_ref().map(MeshData::as_view)).collect();
+    let mesh_pod = save_fields.then(|| mesh_data_from_mixed(mesh));
+    let mesh_view = mesh_pod.as_ref().map_or_else(|| empty_mesh_view(mesh.dim), MeshData::as_view);
+    write_v4_with_prepared(
+        path,
+        project,
+        mesh_view,
+        mesh.dim,
+        mesh.n_points(),
+        mesh.n_cells(),
+        results,
+        &prepared,
+        own_views,
+        layout,
+        save_fields,
+        checks,
+        materials,
+    )
 }
 
 pub fn read_results_summary(path: &Path) -> Result<ResultsFileInfo, String> {
@@ -340,27 +741,37 @@ pub fn read_results(path: &Path) -> Result<Stored, String> {
 }
 pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result<Stored, String> {
     let rec = nyx_storage::read_results_v4(path, budget).map_err(s_err)?;
-    let d = &rec.mesh;
-    let mut mesh = SimplexMesh::new(
-        d.space_dimension as usize,
-        d.points.clone(),
-        d.cells.clone(),
-        d.cell_labels.clone(),
-        d.facets.clone(),
-        d.facet_labels.clone(),
-    );
-    if !d.edge_node_pairs.is_empty() {
-        mesh.set_edge_nodes(
-            &d.edge_node_pairs.iter().copied().zip(d.edge_node_points.iter().copied()).collect::<Vec<_>>(),
-        );
-    }
-    if !d.qp_edge_pairs.is_empty() {
-        mesh.set_qp_edges(&d.qp_edge_pairs);
-    }
+    let (mesh, mixed_mesh) = if rec.mesh.is_mixed() {
+        let md = mixed_mesh_from_data(&rec.mesh)?;
+        let sm = SimplexMesh::new(md.dim, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        (sm, Some(md))
+    } else {
+        let sm = pod_to_simplex_mesh(rec.mesh);
+        let md = if sm.n_cells() > 0 { Some(MixedDiscretisation::from_simplex_mesh(&sm)?) } else { None };
+        (sm, md)
+    };
+    let mut meshes = BTreeMap::new();
+    let mut mixed_meshes = BTreeMap::new();
     let results = rec
         .results
         .into_iter()
         .map(|(k, r)| {
+            if let Some(pm) = r.mesh {
+                if pm.is_mixed() {
+                    let pmd = mixed_mesh_from_data(&pm)?;
+                    meshes.insert(
+                        k.clone(),
+                        SimplexMesh::new(pmd.dim, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+                    );
+                    mixed_meshes.insert(k.clone(), pmd);
+                } else {
+                    let sm = pod_to_simplex_mesh(pm);
+                    if sm.n_cells() > 0 {
+                        mixed_meshes.insert(k.clone(), MixedDiscretisation::from_simplex_mesh(&sm)?);
+                    }
+                    meshes.insert(k.clone(), sm);
+                }
+            }
             let solutions = r
                 .solutions
                 .into_iter()
@@ -398,6 +809,7 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                 .map(|b| serde_json::from_slice(b).map_err(s_err))
                 .transpose()?
                 .unwrap_or_default();
+            let extensions = opt_json(&r.extensions_json)?;
             Ok((
                 k,
                 SolveResult {
@@ -412,6 +824,7 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                     diagnostics: opt_json(&r.diagnostics_json)?,
                     error_budget: opt_json(&r.error_budget_json)?,
                     mode_scalars,
+                    extensions,
                     solutions,
                 },
             ))
@@ -419,6 +832,9 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
         .collect::<Result<Vec<_>, String>>()?;
     Ok(Stored {
         mesh,
+        meshes,
+        mixed_mesh,
+        mixed_meshes,
         project: rec.project_json,
         results,
         fields_saved: rec.fields_saved,
@@ -445,10 +861,17 @@ pub fn write_xdmf(
     write_xdmf_confined(h5_path, mesh, results, &[])
 }
 
-/// Like [`write_xdmf`], validating the derived `.xdmf` sidecar against `path_roots` when non-empty and delegating to `nyx-storage`.
-pub(crate) fn write_xdmf_confined(
+/// Writes an XDMF 3.0 companion index for a [`MixedDiscretisation`] results file.
+pub fn write_xdmf_mixed(
     h5_path: &Path,
-    mesh: &SimplexMesh,
+    mesh: &MixedDiscretisation,
+    results: &[(String, &SolveResult)],
+) -> Result<std::path::PathBuf, String> {
+    write_xdmf_mixed_confined(h5_path, mesh, results, &[])
+}
+
+fn prepare_xdmf_paths_and_validate(
+    h5_path: &Path,
     results: &[(String, &SolveResult)],
     path_roots: &[std::path::PathBuf],
 ) -> Result<std::path::PathBuf, String> {
@@ -474,7 +897,17 @@ pub(crate) fn write_xdmf_confined(
             }
         }
     }
-    let checked_h5 = out.with_file_name(&h5name);
+    Ok(out.with_file_name(&h5name))
+}
+
+/// Like [`write_xdmf`], validating the derived `.xdmf` sidecar against `path_roots` when non-empty and delegating to `nyx-storage`.
+pub(crate) fn write_xdmf_confined(
+    h5_path: &Path,
+    mesh: &SimplexMesh,
+    results: &[(String, &SolveResult)],
+    path_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let checked_h5 = prepare_xdmf_paths_and_validate(h5_path, results, path_roots)?;
     let grids: Vec<XdmfPhysicsGrid> = results
         .iter()
         .map(|(code, r)| {
@@ -511,6 +944,62 @@ pub(crate) fn write_xdmf_confined(
         mesh.dim,
         &grids,
         XdmfTarget::NyxOnly,
+    )
+    .map_err(s_err)
+}
+
+/// Like [`write_xdmf_mixed`], validating the derived `.xdmf` sidecar against `path_roots` when non-empty.
+pub(crate) fn write_xdmf_mixed_confined(
+    h5_path: &Path,
+    mesh: &MixedDiscretisation,
+    results: &[(String, &SolveResult)],
+    path_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let checked_h5 = prepare_xdmf_paths_and_validate(h5_path, results, path_roots)?;
+    let pure_simplex = mesh.is_pure_simplex() && mesh.quad_face_nodes.is_empty();
+    let grids: Vec<XdmfPhysicsGrid> = results
+        .iter()
+        .map(|(code, r)| {
+            let ord = r.field_sample_order();
+            let space = if ord <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
+            let solutions = r
+                .solutions
+                .iter()
+                .map(|s| {
+                    let fields = s
+                        .fields
+                        .iter()
+                        .map(|f| XdmfFieldRef { name: f.name.clone(), components: f.components.clone() })
+                        .collect();
+                    XdmfSolutionGrid { value: s.value, fields }
+                })
+                .collect();
+            XdmfPhysicsGrid {
+                code: code.clone(),
+                study: r.study.clone(),
+                dim: mesh.dim,
+                order: ord,
+                n_cells: mesh.n_cells(),
+                n_dofs: mesh.n_dofs_lagrange(ord),
+                cell_nloc: mesh.max_lagrange_nloc(space),
+                solutions,
+            }
+        })
+        .collect();
+    let (target, mixed_topo_len) = if pure_simplex {
+        (XdmfTarget::NyxOnly, None)
+    } else {
+        (XdmfTarget::ParaViewStraight, Some(mesh.cell_types.len() + mesh.cell_conn.len()))
+    };
+    nyx_storage::write_results_xdmf_mixed(
+        &checked_h5,
+        mesh.has_curved(),
+        mesh.n_points(),
+        mesh.n_cells(),
+        mesh.dim,
+        &grids,
+        target,
+        mixed_topo_len,
     )
     .map_err(s_err)
 }

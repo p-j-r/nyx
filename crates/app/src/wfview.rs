@@ -50,6 +50,96 @@ pub enum Act {
     Redo,
     RevertToLastRun,
     SaveNow,
+    PreviewRunPoint {
+        label: String,
+        run_id: Option<String>,
+        sweep: Option<(u64, usize)>,
+        mode_idx: usize,
+    },
+    SolveSweepPoint {
+        label: String,
+        run_id: Option<String>,
+        sweep: Option<(u64, usize)>,
+        mode_idx: usize,
+    },
+}
+
+/// Returns index and screen position of the closest plot point within `max_px` logical pixels.
+pub(crate) fn pick_screen_point(
+    pointer: Option<egui::Pos2>,
+    transform: &egui_plot::PlotTransform,
+    pts: impl Iterator<Item = [f64; 2]>,
+    max_px: f32,
+) -> Option<(usize, egui::Pos2)> {
+    let pointer = pointer?;
+    let max_d2 = max_px * max_px;
+    let mut best: Option<(usize, f32, egui::Pos2)> = None;
+    for (i, [x, y]) in pts.enumerate() {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let s = transform.position_from_point(&egui_plot::PlotPoint::new(x, y));
+        let d2 = pointer.distance_sq(s);
+        if d2 <= max_d2 && best.is_none_or(|(_, bd2, _)| d2 < bd2) {
+            best = Some((i, d2, s));
+        }
+    }
+    best.map(|(i, _, s)| (i, s))
+}
+
+/// Inline CTA shown below scatter plots when clicking a point that lacks saved fields (e.g. 3D sweep points).
+pub(crate) fn render_preview_miss_cta(
+    ui: &mut egui::Ui,
+    w: &mut OpenWf,
+    acts: &mut Vec<Act>,
+    locked: bool,
+) {
+    let Some(cta) = w.preview_miss_cta.clone() else {
+        return;
+    };
+    let ctx = ui.ctx().clone();
+    let mut clear = false;
+    egui::Frame::new()
+        .fill(theme::tint(&ctx))
+        .stroke(egui::Stroke::new(1.0, theme::line(&ctx)))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    kit::muted(
+                        ui,
+                        format!("{} has scalars only (no saved fields).", cta.label),
+                    )
+                    .size(12.0),
+                );
+                if ui
+                    .add_enabled(
+                        !locked,
+                        egui::Button::new(format!(
+                            "Solve this point to inspect mode {}",
+                            cta.mode_idx + 1
+                        )),
+                    )
+                    .clicked()
+                {
+                    acts.push(Act::SolveSweepPoint {
+                        label: cta.label.clone(),
+                        run_id: cta.run_id.clone(),
+                        sweep: cta.sweep,
+                        mode_idx: cta.mode_idx,
+                    });
+                    clear = true;
+                }
+                if ui.small_button("Dismiss").clicked() {
+                    clear = true;
+                }
+            });
+        });
+    if clear {
+        w.preview_miss_cta = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -756,6 +846,7 @@ impl App {
             self.shell.page = Page::Dashboard;
             return;
         };
+        self.staged_picker = Some((id.to_string(), std::mem::take(&mut w.picker)));
         let mut acts: Vec<Act> = vec![];
         let locked = self.locked(id);
         let sweep_active = self.sweep_active_for(id);
@@ -812,6 +903,11 @@ impl App {
             }
         } else {
             ctx.data_mut(|d| d.remove::<String>(notes_base_id));
+        }
+        if let Some((sid, p)) = self.staged_picker.take() {
+            if sid == id {
+                w.picker = p;
+            }
         }
         self.shell.open.insert(id.to_string(), w);
         for a in acts {
@@ -1195,6 +1291,164 @@ impl App {
                         self.status = format!("Run {rid} has recorded scalars only — no results.h5 saved; press Compute to generate fields.");
                     }
                 }
+            }
+            Act::PreviewRunPoint {
+                label,
+                run_id,
+                sweep,
+                mode_idx,
+            } => {
+                if let Some(w) = self.shell.open.get_mut(id) {
+                    w.preview_miss_cta = None;
+                    if let Some(rid) = &run_id {
+                        w.focus = Some(rid.clone());
+                    }
+                }
+                if let Some((sweep_id, pt_idx)) = sweep {
+                    if let Some((model, results)) =
+                        self.engine.sweep_point_preview(sweep_id, pt_idx)
+                    {
+                        let mesh = model.mixed_mesh();
+                        self.enter_preview_result(
+                            label,
+                            run_id,
+                            mesh,
+                            Some(model),
+                            results,
+                            mode_idx,
+                        );
+                        return;
+                    }
+                }
+                let h5_path = self.shell.open.get(id).and_then(|w| {
+                    let rid = run_id.as_deref()?;
+                    let d = w.dir.as_ref()?;
+                    let exp_dir = d.root.join(&w.exp);
+                    let run_dir = d.run_dir(&w.exp, rid);
+                    let mut path = run_dir.join("results.h5");
+                    if let Some(r) = w.runs.iter().find(|r| r.id == rid) {
+                        if let Some(art) = r
+                            .artifacts
+                            .iter()
+                            .find(|a| a.kind == "result" || a.path.ends_with(".h5"))
+                        {
+                            let p_exp = exp_dir.join(&art.path);
+                            let p_run = run_dir.join(&art.path);
+                            if p_exp.exists() {
+                                path = p_exp;
+                            } else if p_run.exists() {
+                                path = p_run;
+                            }
+                        }
+                    }
+                    (!path.to_string_lossy().ends_with(".partial") && path.exists()).then_some(path)
+                });
+                if let Some(path) = h5_path {
+                    if let Ok(prev) = self.engine.read_results_preview(&path) {
+                        let map = prev.results.into_iter().collect();
+                        self.enter_preview_result(
+                            label,
+                            run_id,
+                            std::sync::Arc::new(prev.mesh),
+                            None,
+                            map,
+                            mode_idx,
+                        );
+                        return;
+                    }
+                }
+                if let Some(w) = self.shell.open.get_mut(id) {
+                    w.preview_miss_cta = Some(crate::shell::PreviewMissCta {
+                        label: label.clone(),
+                        run_id,
+                        sweep,
+                        mode_idx,
+                    });
+                }
+                self.status = format!("No saved fields for {label}; click 'Solve this point to inspect mode {}' to run it.", mode_idx + 1);
+            }
+            Act::SolveSweepPoint {
+                label,
+                run_id,
+                sweep,
+                mode_idx,
+            } => {
+                if self.busy.is_some() {
+                    return;
+                }
+                let mut geom_updates: Vec<(String, f64)> = Vec::new();
+                let mut study_updates: Vec<(String, String, f64)> = Vec::new();
+                if let Some((sweep_id, pt_idx)) = sweep {
+                    if let Some(a) = self.sweep.as_ref().filter(|a| a.id == sweep_id) {
+                        if let Some(p) = a.points.get(pt_idx) {
+                            if a.axes.is_empty() || p.values.is_empty() {
+                                geom_updates.push((a.param.clone(), p.value));
+                            } else {
+                                for ((target, _), &val) in a.axes.iter().zip(&p.values) {
+                                    match target {
+                                        crate::sweepui::SweepTarget::Geom(n) => {
+                                            geom_updates.push((n.clone(), val))
+                                        }
+                                        crate::sweepui::SweepTarget::Study {
+                                            physics,
+                                            param,
+                                            ..
+                                        } => {
+                                            study_updates.push((
+                                                physics.clone(),
+                                                param.clone(),
+                                                val,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if geom_updates.is_empty() && study_updates.is_empty() {
+                    if let Some(rid) = &run_id {
+                        if let Some(r) = self
+                            .shell
+                            .open
+                            .get(id)
+                            .and_then(|w| w.runs.iter().find(|r| &r.id == rid))
+                        {
+                            let active = self.active();
+                            for (k, &val) in &r.params {
+                                if self.geom_edit.params.iter().any(|p| &p.name == k) {
+                                    geom_updates.push((k.clone(), val));
+                                } else if let Some(ref phys) = active {
+                                    study_updates.push((phys.clone(), k.clone(), val));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (name, val) in geom_updates {
+                    if let Some(p) = self.geom_edit.params.iter_mut().find(|p| p.name == name) {
+                        p.value = nyx_engine::facade::geom::expr::Expr::Num(val);
+                        self.geometry_dirty = true;
+                    }
+                    let _ = self.engine.call(
+                        "set_param",
+                        &serde_json::json!({ "name": name, "value": val }),
+                    );
+                }
+                for (phys, param, val) in study_updates {
+                    if let Some(mut spec) = self.engine.project().spec(&phys).cloned() {
+                        if spec.study.params.is_null() {
+                            spec.study.params = serde_json::json!({});
+                        }
+                        if let Some(obj) = spec.study.params.as_object_mut() {
+                            obj.insert(param, serde_json::json!(val));
+                            self.set_problem(&phys, &spec);
+                        }
+                    }
+                }
+                self.pending_mode_after_solve = Some(mode_idx);
+                self.status = format!("Solving {label} for mode {}…", mode_idx + 1);
+                self.shell_compute();
             }
         }
     }
@@ -1728,7 +1982,7 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         w: &mut OpenWf,
-        _acts: &mut Vec<Act>,
+        acts: &mut Vec<Act>,
         locked: bool,
         sweep_active: bool,
     ) {
@@ -1963,7 +2217,7 @@ impl App {
                             ui.label(RichText::new("Runs so far").strong());
                             combo(ui, "Metric", &mut w.plot_y, &yk, &keys_y);
                         });
-                        self.runs_plot(ui, w, 170.0);
+                        self.runs_plot(ui, w, 170.0, acts, locked);
                     }
                 }
             });
@@ -2037,6 +2291,17 @@ impl App {
         let guardrails = crate::calm::detect_guardrails(self, w);
         self.wf_rail(ui, w, acts, &readiness, &guardrails);
         let anchor = self.wf_inspector(ui, w, acts, locked, &guardrails);
+        let post_drawer_avail = ui.available_width();
+        let wid = w.id.clone();
+        if !locked {
+            crate::picker::render_docked_panel(
+                self,
+                ui,
+                Some(&wid),
+                w.sub == Sub::Main,
+                post_drawer_avail,
+            );
+        }
         let strip = if self.job_kind == Some(JobKind::Mesh) {
             "Meshing…".to_string()
         } else if let Some(err) = self.doc.mesh_error.as_deref().or_else(|| {
@@ -2049,24 +2314,28 @@ impl App {
         } else {
             match &self.doc.mesh {
                 Some(m) => {
-                    let native_cells = self.doc.model.as_ref().map(|mm| mm.mesh().n_cells());
-                    let simplex_cells = m.n_cells();
-                    if let Some(nc) = native_cells.filter(|&nc| nc != simplex_cells) {
-                        format!("Mesh · {}D · {} points · {} native ({} simplex) cells · {} boundary facets", m.dim, m.n_points(), nc, simplex_cells, m.n_facets())
-                    } else {
-                        format!(
-                            "Mesh · {}D · {} points · {} cells · {} boundary facets",
-                            m.dim,
-                            m.n_points(),
-                            simplex_cells,
-                            m.n_facets()
-                        )
-                    }
+                    format!(
+                        "Mesh · {}D · {} points · {} cells · {} boundary facets",
+                        m.dim,
+                        m.n_points(),
+                        m.n_cells(),
+                        m.n_facets()
+                    )
                 }
                 None => "Mesh · not built yet".into(),
             }
         };
-        self.wf_viewport(ui, w, acts, &strip, &readiness, &guardrails, anchor, locked);
+        self.wf_viewport(
+            ui,
+            w,
+            acts,
+            &strip,
+            &readiness,
+            &guardrails,
+            anchor,
+            locked,
+            post_drawer_avail,
+        );
     }
 
     /// 60 px 5-stage navigation rail (`Overview · Geom · Physics · Study · Results`) + Guardrails & Light/Dark Editorial toggle.
@@ -2553,6 +2822,7 @@ impl App {
         guardrails: &[crate::calm::Guardrail],
         anchor: (f32, f32),
         locked: bool,
+        post_drawer_avail: f32,
     ) {
         let ctx = ui.ctx().clone();
         let status = match self.current.filter(|_| self.show_results) {
@@ -2570,7 +2840,7 @@ impl App {
             && self.show_results
             && !w.split_results
             && room > 380.0
-            && self.current.is_some_and(|i| self.results[i].sols.len() > 1)
+            && self.has_bottom_results_plot()
         {
             egui::Panel::bottom("wf_modes")
                 .default_size(170.0)
@@ -2654,6 +2924,17 @@ impl App {
                     acts,
                     locked,
                 );
+                if !locked {
+                    let wid = w.id.clone();
+                    crate::picker::render_floating_area(
+                        self,
+                        &ctx,
+                        Some(&wid),
+                        egui::pos2(anchor.0, anchor.1),
+                        w.sub == Sub::Main,
+                        post_drawer_avail,
+                    );
+                }
             });
     }
 
@@ -2671,6 +2952,7 @@ impl App {
             "Results & Dispersion",
             None,
             |ui| {
+                self.preview_banner(ui);
                 let (xk, yk, pts) = Self::series(w, false, &Filter::default());
                 let mode_keys = mode_neff_keys(&w.runs);
                 ui.horizontal_wrapped(|ui| {
@@ -2714,7 +2996,8 @@ impl App {
                     && yk != ALL_MODES_Y;
                 if pts.len() >= 2 && !flat {
                     let plot_h = (avail_h - 190.0).clamp(180.0, 340.0);
-                    self.runs_plot(ui, w, plot_h);
+                    let locked = self.busy.is_some();
+                    self.runs_plot(ui, w, plot_h, acts, locked);
                 } else if let Some(cur) = self.current {
                     let scalars: Vec<(String, String)> = self.results[cur]
                         .result
@@ -2839,8 +3122,15 @@ impl App {
 
     /// The runs plot: partitions points by `(version, physics, study, other_params_key)` so unrelated runs never connect,
     /// supports `"All modes (n_eff)"` multi-series plots, draws Sensitivity linear fit + `R²`, uses unit-safe axis scaling,
-    /// and places the legend cleanly outside/collapsible.
-    fn runs_plot(&mut self, ui: &mut egui::Ui, w: &OpenWf, h: f32) {
+    /// places the legend cleanly outside/collapsible, and supports clicking any point (`<= 14 px`) to preview its field mode.
+    fn runs_plot(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut OpenWf,
+        h: f32,
+        acts: &mut Vec<Act>,
+        locked: bool,
+    ) {
         use egui_plot::MarkerShape as M;
         const SHAPES: [M; 5] = [M::Circle, M::Square, M::Diamond, M::Up, M::Cross];
         let ctx = ui.ctx().clone();
@@ -2885,7 +3175,7 @@ impl App {
             fmt::key_label(&yk)
         };
 
-        let mut render_series: Vec<(String, Color32, M, bool, Vec<PlotPointRec>)> = vec![];
+        let mut render_series: Vec<(String, Color32, M, bool, usize, Vec<PlotPointRec>)> = vec![];
         if is_all_modes && !mode_keys.is_empty() {
             let mut versions_seen: Vec<u32> = vec![];
             for (m_idx, m_key) in &mode_keys {
@@ -2909,11 +3199,16 @@ impl App {
                         col,
                         SHAPES[v_ord % SHAPES.len()],
                         g.connect_line,
+                        m_idx.saturating_sub(1),
                         g.points,
                     ));
                 }
             }
         } else {
+            let default_mode_idx = yk
+                .strip_prefix("neff_re_")
+                .and_then(|s| s.parse::<usize>().ok())
+                .map_or(0, |k| k.saturating_sub(1));
             let grouped = partition_plot_series(&w.runs, None, &active_filter, &xk, &yk);
             let mut versions_seen: Vec<u32> = grouped.iter().map(|g| g.key.version).collect();
             versions_seen.sort_unstable();
@@ -2929,18 +3224,45 @@ impl App {
                     col,
                     SHAPES[v_ord % SHAPES.len()],
                     g.connect_line,
+                    default_mode_idx,
                     g.points,
                 ));
             }
         }
 
+        struct RunPlotCand {
+            coords: [f64; 2],
+            run_id: String,
+            label: String,
+            mode_idx: usize,
+            raw_x: f64,
+        }
+        let mut candidates: Vec<RunPlotCand> = vec![];
         let mut all_scaled_pts: Vec<(f64, f64)> = vec![];
         let mut selected_pts: Vec<[f64; 2]> = vec![];
         let mut last_pt: Option<(egui_plot::PlotPoint, String)> = None;
-        for (_, _, _, _, pts) in &render_series {
+        for (_, _, _, _, mode_idx, pts) in &render_series {
             for p in pts {
                 let sx = p.x * x_scale;
                 all_scaled_pts.push((sx, p.y));
+                let short_id = p.run_id.split('_').next().unwrap_or(&p.run_id);
+                let lbl = if xk == "run" {
+                    format!("{short_id} (mode {})", mode_idx + 1)
+                } else {
+                    format!(
+                        "{short_id} · {}={} (mode {})",
+                        fmt::key_label(&xk),
+                        fmt::param_value_with(&xk, p.x, units),
+                        mode_idx + 1
+                    )
+                };
+                candidates.push(RunPlotCand {
+                    coords: [sx, p.y],
+                    run_id: p.run_id.clone(),
+                    label: lbl,
+                    mode_idx: *mode_idx,
+                    raw_x: p.x,
+                });
                 if w.selected.contains(&p.run_id) {
                     selected_pts.push([sx, p.y]);
                 }
@@ -2949,7 +3271,7 @@ impl App {
         if !is_all_modes {
             if let Some(last) = render_series
                 .iter()
-                .flat_map(|s| s.4.iter())
+                .flat_map(|s| s.5.iter())
                 .max_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
             {
                 let short_id = last.run_id.split('_').next().unwrap_or(&last.run_id);
@@ -2980,8 +3302,8 @@ impl App {
             plot = plot.include_y(hi_y + 0.18 * (hi_y - lo_y).max(hi_y.abs() * 1e-3));
         }
 
-        plot.show(ui, |p| {
-            for (lbl, col, shape, connect, pts) in &render_series {
+        let out = plot.show(ui, |p| {
+            for (lbl, col, shape, connect, _, pts) in &render_series {
                 let coords: Vec<[f64; 2]> = pts.iter().map(|q| [q.x * x_scale, q.y]).collect();
                 if *connect && coords.len() >= 2 {
                     p.line(
@@ -3038,6 +3360,55 @@ impl App {
             }
         });
 
+        let dragged = out.response.dragged();
+        let clicked_pos = (!dragged && out.response.clicked() && !locked && self.busy.is_none())
+            .then(|| out.response.interact_pointer_pos())
+            .flatten();
+        let hovered = if dragged {
+            None
+        } else {
+            pick_screen_point(
+                out.response.hover_pos(),
+                &out.transform,
+                candidates.iter().map(|c| c.coords),
+                14.0,
+            )
+        };
+        if let Some((hi, screen_pos)) = hovered {
+            ui.painter()
+                .with_clip_rect(out.response.rect)
+                .circle_stroke(screen_pos, 9.0, egui::Stroke::new(2.0, theme::accent(&ctx)));
+            let c = &candidates[hi];
+            let x_str = if xk == "run" {
+                format!("#{}", c.raw_x as usize)
+            } else {
+                fmt::param_value_with(&xk, c.raw_x, units)
+            };
+            let tip = format!(
+                "{}\nmode {} · {} · {}\nClick to preview fields",
+                c.run_id.split('_').next().unwrap_or(&c.run_id),
+                c.mode_idx + 1,
+                x_str,
+                fmt::metric_value_with(&yk, c.coords[1], units)
+            );
+            out.response.on_hover_text(tip);
+        }
+        if let Some((ci, _)) = pick_screen_point(
+            clicked_pos,
+            &out.transform,
+            candidates.iter().map(|c| c.coords),
+            14.0,
+        ) {
+            let c = &candidates[ci];
+            acts.push(Act::PreviewRunPoint {
+                label: c.label.clone(),
+                run_id: Some(c.run_id.clone()),
+                sweep: w.run_sweep_map.get(&c.run_id).copied(),
+                mode_idx: c.mode_idx,
+            });
+        }
+        render_preview_miss_cta(ui, w, acts, locked);
+
         // External collapsible legend outside the plot canvas so series names never overlap curves
         if render_series.len() > 1 || fit.is_some() {
             let leg_id = egui::Id::unique(("runs_plot_legend", &w.id));
@@ -3067,7 +3438,7 @@ impl App {
             if open {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    for (lbl, col, _, _, _) in &render_series {
+                    for (lbl, col, _, _, _, _) in &render_series {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let (rect, _) =
@@ -3220,7 +3591,7 @@ impl App {
                     combo(ui, "x", &mut w.plot_x, &xk, &keys_x);
                     combo(ui, "y", &mut w.plot_y, &yk, &keys_y);
                 });
-                self.runs_plot(ui, w, 200.0);
+                self.runs_plot(ui, w, 200.0, acts, self.busy.is_some());
             } else if pts.len() >= 2 {
                 ui.label(kit::muted(ui, "The runs are the same so far, so there is nothing to plot: change a parameter, or sweep one (Study tab)."));
             } else if !w.runs.is_empty() {
@@ -4391,5 +4762,43 @@ mod tests {
             "warn={warn}"
         );
         assert!(mesh_diff_warning(&r1, Some(&r1)).is_none());
+    }
+
+    #[test]
+    fn pick_screen_point_respects_14px_threshold() {
+        let ctx = egui::Context::default();
+        let mut transform_opt = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let out = egui_plot::Plot::new("pick_test_plot")
+                .height(200.0)
+                .width(200.0)
+                .show(ui, |p| {
+                    p.points(egui_plot::Points::new(
+                        "pts",
+                        egui_plot::PlotPoints::from(vec![[1.0, 2.0], [5.0, 6.0]]),
+                    ));
+                });
+            transform_opt = Some(out.transform);
+        });
+        out.textures_delta.clear();
+        let tf = transform_opt.expect("plot transform");
+        let p0 = tf.position_from_point(&egui_plot::PlotPoint::new(1.0, 2.0));
+        assert_eq!(
+            pick_screen_point(
+                Some(p0 + egui::vec2(10.0, 0.0)),
+                &tf,
+                [[1.0, 2.0], [5.0, 6.0]].into_iter(),
+                14.0
+            )
+            .map(|x| x.0),
+            Some(0)
+        );
+        assert!(pick_screen_point(
+            Some(p0 + egui::vec2(20.0, 0.0)),
+            &tf,
+            [[1.0, 2.0], [5.0, 6.0]].into_iter(),
+            14.0
+        )
+        .is_none());
     }
 }

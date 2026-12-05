@@ -950,7 +950,7 @@ impl eframe::App for WizardApp {
                                 ));
                                 ui.label(
                                     RichText::new(
-                                        "Includes bundled BSD-2-Clause geometry/solver modules \
+                                        "Includes bundled BSD-2-Clause ported solver/mesher modules \
                                          and THIRD_PARTY_NOTICES.txt.",
                                     )
                                     .size(12.0)

@@ -567,8 +567,18 @@ impl Project {
     /// Everything that can be checked without a mesh: the feature list, the element size, the physics against the registry and each problem
     /// against the descriptors of its physics. The first problem found is returned, in plain words.
     pub fn check(&self, registry: &Registry) -> Result<(), Error> {
-        self.geometry.validate().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
-        check_mesh_settings(&self.mesh).map_err(Error::invalid)?;
+        self.check_with_geometry_and_mesh(&self.geometry, &self.mesh, registry)
+    }
+
+    /// Like [`Project::check`], substituting `geometry` and `mesh` without cloning the project.
+    pub fn check_with_geometry_and_mesh(
+        &self,
+        geometry: &FeatureList,
+        mesh: &MeshSettings,
+        registry: &Registry,
+    ) -> Result<(), Error> {
+        geometry.validate().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+        check_mesh_settings(mesh).map_err(Error::invalid)?;
         for (code, s) in &self.mesh_by_physics {
             if self.spec(code).is_none() {
                 return Err(Error::invalid(format!(

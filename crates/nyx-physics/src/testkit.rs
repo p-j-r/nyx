@@ -229,3 +229,53 @@ pub fn cell_fields_reproduce_the_plot_fields(mesh: &crate::Discretisation, r: &S
         }
     }
 }
+
+/// Native mixed-mesh equivalent of [`cell_fields_reproduce_the_plot_fields`]: checks padded per-cell
+/// field dimensions (`nloc == max_lagrange_nloc`), finiteness on active `0..cell_nloc` slots, `NaN`
+/// padding on trailing `cell_nloc..stride` slots, and agreement between `node_average_mixed` and plot fields.
+pub fn cell_fields_reproduce_the_plot_fields_mixed(mixed: &femcore::mesh::mixed::MixedDiscretisation, r: &SolveResult) {
+    for sol in &r.solutions {
+        if sol.cell_fields.is_empty() {
+            continue;
+        }
+        let flat = sol.flat_fields();
+        let find = |n: &str| flat.iter().find(|(name, _, _)| name == n);
+        for f in &sol.cell_fields {
+            let ord = f.effective_order(r.order);
+            let space = femcore::fields::mixed_lagrange_space_for_stride(mixed, ord, f.nloc);
+            let stride = mixed.max_lagrange_nloc(space);
+            assert_eq!(f.nloc, stride, "{}", f.name);
+            assert_eq!(f.re.len(), mixed.n_cells() * stride, "{}", f.name);
+            assert!(f.im.is_empty() || f.im.len() == f.re.len(), "{}", f.name);
+            for mc in 0..mixed.n_cells() {
+                let nloc = femcore::fem_mixed::lagrange_nloc(mixed.cell_types[mc], space);
+                for a in 0..nloc {
+                    let idx = mc * stride + a;
+                    assert!(f.re[idx].is_finite(), "{} cell {mc} slot {a} re non-finite", f.name);
+                    if !f.im.is_empty() {
+                        assert!(f.im[idx].is_finite(), "{} cell {mc} slot {a} im non-finite", f.name);
+                    }
+                }
+                for a in nloc..stride {
+                    let idx = mc * stride + a;
+                    assert!(f.re[idx].is_nan(), "{} cell {mc} trailing slot {a} re must be NaN", f.name);
+                    if !f.im.is_empty() {
+                        assert!(f.im[idx].is_nan(), "{} cell {mc} trailing slot {a} im must be NaN", f.name);
+                    }
+                }
+            }
+            let plot = find(&f.name).or_else(|| find(&format!("Re {}", f.name))).unwrap_or_else(|| {
+                panic!("cell field {} has no plot field in {:?}", f.name, flat.iter().map(|p| &p.0).collect::<Vec<_>>())
+            });
+            let avg = femcore::fields::node_average_mixed(mixed, &f.re, 1, space);
+            assert_eq!(avg.len(), plot.2.len(), "{} plot field length mismatch", f.name);
+            let scale = plot.2.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-300);
+            let worst = avg.iter().zip(&plot.2).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                worst <= 1e-9 * scale,
+                "node average of mixed cell field {} differs from the plot field by {worst:e} (scale {scale:e})",
+                f.name
+            );
+        }
+    }
+}

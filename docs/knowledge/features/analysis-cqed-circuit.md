@@ -1,0 +1,33 @@
+---
+type: reference
+status: active
+crate: nyx-analysis
+owned_files:
+  - crates/nyx-analysis/src/circuit
+  - crates/nyx-analysis/src/capacitance.rs
+  - crates/nyx-analysis/src/epr.rs
+  - crates/nyx-analysis/src/hamiltonian.rs
+  - crates/nyx-analysis/src/tls.rs
+  - crates/nyx-analysis/src/network.rs
+  - crates/nyx-analysis/src/piezo_resonator.rs
+  - crates/nyx-analysis/src/bode_fano_core.rs
+  - crates/nyx-engine/src/circuit.rs
+do_not_touch:
+  - crates/nyx-ems/src
+  - crates/nyx-sms/src
+tests:
+  - cargo test --release -p nyx-analysis --locked --test circuit_vvuq --test fluxonium_benchmark --test park2026_transmon_benchmark --test tls_benchmark --test capacitance_bounds
+decisions:
+  - ../decisions/0010-golden-and-vvuq-oracles.md
+  - ../decisions/0026-workspace-layering.md
+---
+# cQED Analyses, Circuit Quantization & Network Reduction (`nyx-analysis`)
+
+## Entry Points
+- `crates/nyx-analysis/src/{capacitance,epr,hamiltonian,tls,network,piezo_resonator,bode_fano_core}.rs`
+- Circuit quantizer: `crates/nyx-analysis/src/circuit/*` · `crates/nyx-engine/src/circuit.rs`
+
+## Invariants
+- `nyx-analysis` depends strictly on `nyx-physics` and `femcore`, never on physics solver crates.
+- Maxwell capacitance includes Stieltjes–Padé / Prager–Synge upper/lower bounds (`epistemic`); TLS uses finite-die perimeter exclusion + Barsoum QP corrections; circuit quantization uses exact `i128` HNF/SNF transformations and Hungarian bare-to-dressed matching.
+- Circuit inspection exposes coherence (`T_1/T_phi/T_2`), Floquet, KYP synthesis, instanton, and time evolution (`circuit_inspect`).

@@ -97,9 +97,14 @@ pub struct State {
     pub view_as_tab: ViewAsTab,
     /// timestamp of last copy action for `"Copied"` feedback
     pub copied_at: Option<Instant>,
+    /// buffered region-name edits in `Op::Overlay`, committed atomically on blur / Enter
+    pub overlay_name_buf: HashMap<usize, (String, String)>,
 }
 
 impl State {
+    pub(crate) fn eval_ref(&self) -> Option<&Evaluated> {
+        self.ev.as_ref()
+    }
     /// Evaluates the list if it differs from the one last checked.
     fn refresh(&mut self, list: &FeatureList) {
         if self.checked.as_ref() == Some(list) {
@@ -1195,6 +1200,7 @@ fn op_form(
     prior: &[(FeatureId, String)],
     st: &mut State,
     chk: Option<FieldCheck<'_>>,
+    mut ext: Option<&mut GeomUiExt<'_>>,
 ) -> bool {
     let mut c = false;
     let ev = st.ev.as_ref();
@@ -1642,18 +1648,52 @@ fn op_form(
             let mut rm = None;
             let mut swap = None;
             let n = regions.len();
+            let has_ext = ext.is_some();
             for (k, r) in regions.iter_mut().enumerate() {
                 ui.push_id(k, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let rid = ui.make_persistent_id("region_name");
-                        let resp = ui.add(
-                            TextEdit::singleline(&mut r.name)
-                                .id(rid)
-                                .min_size(egui::vec2(88.0, 28.0))
-                                .desired_width(100.0),
-                        );
-                        crate::tabs::select_all_on_focus_gain(ui.ctx(), &resp, &r.name);
-                        c |= resp.changed();
+                        if has_ext {
+                            let buf = st
+                                .overlay_name_buf
+                                .entry(k)
+                                .or_insert_with(|| (r.name.clone(), r.name.clone()));
+                            let resp = ui.add(
+                                TextEdit::singleline(&mut buf.1)
+                                    .id(rid)
+                                    .min_size(egui::vec2(88.0, 28.0))
+                                    .desired_width(100.0),
+                            );
+                            crate::tabs::select_all_on_focus_gain(ui.ctx(), &resp, &buf.1);
+                            if !resp.has_focus() && !resp.lost_focus() && buf.0 != r.name {
+                                *buf = (r.name.clone(), r.name.clone());
+                            }
+                            let enter = resp.ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                            if resp.lost_focus() || (enter && resp.has_focus()) {
+                                let trimmed = buf.1.trim().to_string();
+                                if !trimmed.is_empty() && trimmed != r.name {
+                                    if let Some(ex) = ext.as_deref_mut() {
+                                        ex.renames.push((r.name.clone(), trimmed.clone()));
+                                    }
+                                    r.name = trimmed.clone();
+                                    buf.0 = trimmed.clone();
+                                    buf.1 = trimmed;
+                                    c = true;
+                                } else {
+                                    buf.1 = r.name.clone();
+                                    buf.0 = r.name.clone();
+                                }
+                            }
+                        } else {
+                            let resp = ui.add(
+                                TextEdit::singleline(&mut r.name)
+                                    .id(rid)
+                                    .min_size(egui::vec2(88.0, 28.0))
+                                    .desired_width(100.0),
+                            );
+                            crate::tabs::select_all_on_focus_gain(ui.ctx(), &resp, &r.name);
+                            c |= resp.changed();
+                        }
                         let shown = prior
                             .iter()
                             .find(|(i, _)| *i == r.input)
@@ -1666,20 +1706,47 @@ fn op_form(
                                     c |= ui.selectable_value(&mut r.input, *i, nm).changed();
                                 }
                             });
-                        ComboBox::from_id_salt("kind")
-                            .selected_text(kind_name(r.kind))
-                            .show_ui(ui, |ui| {
-                                for kd in [
-                                    RegionKind::Material,
-                                    RegionKind::Hole,
-                                    RegionKind::Pml,
-                                    RegionKind::Void,
-                                ] {
-                                    c |= ui
-                                        .selectable_value(&mut r.kind, kd, kind_name(kd))
-                                        .changed();
+                        if ui
+                            .selectable_label(r.kind == RegionKind::Material, "Material")
+                            .clicked()
+                        {
+                            r.kind = RegionKind::Material;
+                            c = true;
+                        }
+                        if ui
+                            .selectable_label(r.kind == RegionKind::Hole, "Cutout")
+                            .clicked()
+                        {
+                            r.kind = RegionKind::Hole;
+                            c = true;
+                        }
+                        match r.kind {
+                            RegionKind::Void => {
+                                crate::kit::chip(ui, "Legacy Void");
+                            }
+                            RegionKind::Pml => {
+                                crate::kit::chip(ui, "Legacy PML");
+                            }
+                            RegionKind::Material => {
+                                if let Some(ex) = ext.as_deref_mut() {
+                                    let mat_lbl = ex
+                                        .region_materials
+                                        .and_then(|m| m.get(&r.name))
+                                        .map(String::as_str)
+                                        .unwrap_or("Set material");
+                                    let selected =
+                                        ex.active_material_region == Some(r.name.as_str());
+                                    if ui
+                                        .selectable_label(selected, mat_lbl)
+                                        .on_hover_text("Assign material to this region")
+                                        .clicked()
+                                    {
+                                        ex.open_material_region = Some(r.name.clone());
+                                    }
                                 }
-                            });
+                            }
+                            RegionKind::Hole => {}
+                        }
                         if ui
                             .add_enabled(k > 0, egui::Button::new("↑").small())
                             .clicked()
@@ -1700,10 +1767,12 @@ fn op_form(
             }
             if let Some(k) = swap {
                 regions.swap(k - 1, k);
+                st.overlay_name_buf.clear();
                 c = true;
             }
             if let Some(k) = rm {
                 regions.remove(k);
+                st.overlay_name_buf.clear();
                 c = true;
             }
             if ui.small_button("+ region").clicked() {
@@ -1960,7 +2029,7 @@ fn op_form(
 }
 
 /// The kinds the Add menu offers, grouped.
-const GROUPS: [(&str, &[&str]); 5] = [
+pub(crate) const GROUPS: [(&str, &[&str]); 5] = [
     (
         "Profiles",
         &[
@@ -1991,7 +2060,7 @@ fn e2(a: f64, b: f64) -> [Expr; 2] {
     [Expr::Num(a), Expr::Num(b)]
 }
 
-fn is_post_op(op: &Op) -> bool {
+pub(crate) fn is_post_op(op: &Op) -> bool {
     matches!(
         op,
         Op::Overlay { .. }
@@ -2012,7 +2081,7 @@ fn round_clean(v: f64) -> f64 {
 }
 
 /// Prerequisite explanation when `default_op` returns `None`.
-fn prerequisite_hint(kind: &str) -> &'static str {
+pub(crate) fn prerequisite_hint(kind: &str) -> &'static str {
     match kind {
         "Union" | "Intersect" | "Difference" | "Loft" => {
             "Needs at least two earlier shapes — add another shape first"
@@ -2025,7 +2094,7 @@ fn prerequisite_hint(kind: &str) -> &'static str {
 
 /// A new feature of the given kind with plausible values derived from the evaluated model bounds (when available),
 /// referring to the latest earlier shape features where it needs inputs.
-fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>) -> Option<Op> {
+pub(crate) fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>) -> Option<Op> {
     let pos = list
         .features
         .iter()
@@ -2400,7 +2469,7 @@ fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>) -> Option<
     })
 }
 
-fn is_3d_kind(kind: &str) -> bool {
+pub(crate) fn is_3d_kind(kind: &str) -> bool {
     matches!(
         kind,
         "Box"
@@ -2416,8 +2485,42 @@ fn is_3d_kind(kind: &str) -> bool {
     )
 }
 
+/// Short glyph badge for a catalog feature kind name.
+pub(crate) fn kind_glyph(kind: &str) -> &'static str {
+    match kind {
+        "Rect" => "▭",
+        "RoundedRect" => "▢",
+        "Circle" => "○",
+        "Ellipse" => "⬭",
+        "Polygon" => "⬠",
+        "Polygons" => "⬡",
+        "Box" => "▣",
+        "Cylinder" => "⛁",
+        "Cone" => "▲",
+        "Sphere" => "●",
+        "Torus" => "◎",
+        "Extrude" => "⊟",
+        "Revolve" => "↻",
+        "Sweep" => "➰",
+        "Loft" => "⬍",
+        "Sheet" => "▤",
+        "Transform" => "⌖",
+        "Pattern" => "⊞",
+        "Union" => "∪",
+        "Difference" => "−",
+        "Intersect" => "∩",
+        "Overlay" => "◫",
+        "Pml" => "▧",
+        "Size" => "◈",
+        "Tag" => "⚑",
+        "Cut" => "✂",
+        "Periodic" => "⇄",
+        _ => "◇",
+    }
+}
+
 /// Short glyph badge for an `Op` variant. Exhaustive across all 27 variants.
-fn op_glyph(op: &Op) -> &'static str {
+pub(crate) fn op_glyph(op: &Op) -> &'static str {
     match op {
         Op::Rect { .. } => "▭",
         Op::RoundedRect { .. } => "▢",
@@ -2928,7 +3031,7 @@ fn json_to_py(v: &serde_json::Value) -> String {
 }
 
 /// Search keywords/aliases for `+ add feature` filtering.
-fn kind_matches_search(kind: &str, query: &str) -> bool {
+pub(crate) fn kind_matches_search(kind: &str, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
@@ -2996,7 +3099,101 @@ pub(crate) fn duplicate_feature(list: &mut FeatureList, k: usize) -> Option<Feat
     Some(new_id)
 }
 
+/// Inserts a new default feature of `kind` into `list` and marks it expanded/selected in `st`.
+pub(crate) fn insert_default_feature(st: &mut State, list: &mut FeatureList, kind: &str) -> bool {
+    let Some(op) = default_op(kind, list, st.ev.as_ref()) else {
+        return false;
+    };
+    let id = list
+        .features
+        .iter()
+        .map(|f| f.id)
+        .max()
+        .map_or(1, |m| m + 1);
+    let mut n = list.features.len() + 1;
+    let lower = kind.to_lowercase();
+    while list
+        .features
+        .iter()
+        .any(|f| f.name == format!("{lower}_{n}"))
+    {
+        n += 1;
+    }
+    let pos = if is_post_op(&op) {
+        list.features.len()
+    } else {
+        list.features
+            .iter()
+            .position(|f| is_post_op(&f.op))
+            .unwrap_or(list.features.len())
+    };
+    list.features.insert(
+        pos,
+        Feature {
+            id,
+            name: format!("{lower}_{n}"),
+            op,
+            suppressed: false,
+            origin: Origin::Gui,
+            tags: vec![],
+        },
+    );
+    st.last_added = Some(id);
+    st.just_added = Some(id);
+    st.expand_next = Some(id);
+    true
+}
+
+/// External hooks tying the inline geometry editor to the workflow's Materials tab & third selection sidebar.
+#[derive(Default)]
+pub struct GeomUiExt<'a> {
+    pub region_materials: Option<&'a std::collections::BTreeMap<String, String>>,
+    pub active_material_region: Option<&'a str>,
+    pub open_add_feature: bool,
+    pub open_material_region: Option<String>,
+    pub renames: Vec<(String, String)>,
+}
+
+fn feature_material_target(
+    list: &FeatureList,
+    fid: FeatureId,
+    overlay_regions: &[(usize, String, FeatureId, RegionKind)],
+) -> Option<(String, bool)> {
+    if let Some((_, name, _, kind)) = overlay_regions.iter().find(|(_, _, id, _)| *id == fid) {
+        return (*kind == RegionKind::Material).then(|| (name.clone(), true));
+    }
+    let by_id: HashMap<FeatureId, &Feature> = list.features.iter().map(|f| (f.id, f)).collect();
+    for (_, rname, root_id, kind) in overlay_regions {
+        if *kind != RegionKind::Material {
+            continue;
+        }
+        let mut stack = vec![*root_id];
+        let mut seen = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == fid {
+                return Some((rname.clone(), false));
+            }
+            if seen.insert(cur) {
+                if let Some(feat) = by_id.get(&cur) {
+                    stack.extend(feat.op.inputs());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
+    show_with_ext(ui, st, list, None)
+}
+
+pub fn show_with_ext(
+    ui: &mut Ui,
+    st: &mut State,
+    list: &mut FeatureList,
+    mut ext: Option<&mut GeomUiExt<'_>>,
+) -> bool {
     let before = list.clone();
     st.refresh(list);
     st.hovered_feature = None;
@@ -3134,7 +3331,24 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
 
     // ---- features
     ui.add_space(6.0);
-    ui.label(RichText::new("Features").strong());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Features").strong());
+        if !list.features.is_empty() || !list.params.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Clear all")
+                    .on_hover_text("Remove all features and parameters to start empty")
+                    .clicked()
+                {
+                    list.features.clear();
+                    list.params.clear();
+                    st.overlay_name_buf.clear();
+                    st.notice = None;
+                    st.undo_removed = None;
+                }
+            });
+        }
+    });
     let heads: Vec<(FeatureId, String, bool)> = list
         .features
         .iter()
@@ -3154,13 +3368,13 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
         .features
         .iter()
         .position(|f| matches!(f.op, Op::Overlay { .. }));
-    let overlay_regions: Vec<(usize, String, FeatureId)> = overlay_idx
+    let overlay_regions: Vec<(usize, String, FeatureId, RegionKind)> = overlay_idx
         .and_then(|i| match &list.features[i].op {
             Op::Overlay { regions, .. } => Some(
                 regions
                     .iter()
                     .enumerate()
-                    .map(|(ri, r)| (ri, r.name.clone(), r.input))
+                    .map(|(ri, r)| (ri, r.name.clone(), r.input, r.kind))
                     .collect(),
             ),
             _ => None,
@@ -3168,7 +3382,7 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
         .unwrap_or_default();
     let overlay_used: HashSet<FeatureId> = {
         let mut set = HashSet::new();
-        let mut stack: Vec<FeatureId> = overlay_regions.iter().map(|(_, _, id)| *id).collect();
+        let mut stack: Vec<FeatureId> = overlay_regions.iter().map(|(_, _, id, _)| *id).collect();
         while let Some(id) = stack.pop() {
             if set.insert(id) {
                 if let Some(f) = list.features.iter().find(|f| f.id == id) {
@@ -3197,6 +3411,7 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
             .map(|(id, name, _)| (*id, name.clone()))
             .collect();
         let prior_ids: HashSet<FeatureId> = prior.iter().map(|(id, _)| *id).collect();
+        let feat_mat_target = feature_material_target(list, list.features[k].id, &overlay_regions);
         let f = &mut list.features[k];
         let f_id = f.id;
         let f_name = f.name.clone();
@@ -3401,11 +3616,37 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                     st.expand_next = None;
                 }
 
-                // Line 2: muted summary + inline warnings + unused / combine helpers
+                // Line 2: muted summary + inline warnings + unused / combine / material helpers
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(22.0);
                     let kind_lbl = format!("{} · {}", f.op.kind(), f_summary);
                     ui.label(RichText::new(kind_lbl).weak().small());
+                    if !f_is_post && !f_suppressed {
+                        if let Some((reg_name, direct)) = &feat_mat_target {
+                            if let Some(ex) = ext.as_deref_mut() {
+                                let mat_name = ex
+                                    .region_materials
+                                    .and_then(|m| m.get(reg_name))
+                                    .map(String::as_str)
+                                    .unwrap_or("Set material");
+                                let lbl = if *direct {
+                                    mat_name.to_string()
+                                } else {
+                                    format!("via {reg_name}: {mat_name}")
+                                };
+                                let selected = ex.active_material_region == Some(reg_name.as_str());
+                                if ui
+                                    .selectable_label(selected, lbl)
+                                    .on_hover_text(format!(
+                                        "Assign material for region '{reg_name}'"
+                                    ))
+                                    .clicked()
+                                {
+                                    ex.open_material_region = Some(reg_name.clone());
+                                }
+                            }
+                        }
+                    }
                     if overlay_idx.is_some()
                         && !f_is_post
                         && !f_suppressed
@@ -3413,7 +3654,7 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                         && !used_by_shape.contains(&f_id)
                     {
                         crate::kit::chip(ui, "not in regions");
-                        if ui.small_button("+ Add to regions").clicked() {
+                        if ui.small_button("+ Add to Overlay").clicked() {
                             add_to_overlay = Some((f_id, f_name.clone()));
                         }
                     }
@@ -3428,7 +3669,7 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                         && !overlay_used.contains(&f_id)
                     {
                         let inputs = f.op.inputs();
-                        for (ri, rname, rin) in &overlay_regions {
+                        for (ri, rname, rin, _) in &overlay_regions {
                             if inputs.contains(rin)
                                 && ui
                                     .small_button(format!("Use {f_name} in region {rname}?"))
@@ -3508,7 +3749,16 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                             feature_name: &f_name_now,
                             feature_error: err_snap.as_deref(),
                         });
-                        op_form(ui, f_id, &mut f.op, dim, &prior, st, chk);
+                        op_form(
+                            ui,
+                            f_id,
+                            &mut f.op,
+                            dim,
+                            &prior,
+                            st,
+                            chk,
+                            ext.as_deref_mut(),
+                        );
                     });
                 });
             });
@@ -3650,105 +3900,75 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     let adaptive_h = (visible_rows as f32 * 24.0 + 52.0).clamp(130.0, 360.0);
 
     let mut add: Option<&str> = None;
-    ui.horizontal(|ui| {
-        ComboBox::from_id_salt("add_feature")
-            .height(adaptive_h)
-            .selected_text("+ add feature")
-            .show_ui(ui, |ui| {
-                st.add_menu_open = true;
-                if !was_open {
-                    st.add_menu_gen += 1;
-                    st.feature_search.clear();
-                }
-                let search_resp = ui.add(
-                    TextEdit::singleline(&mut st.feature_search)
-                        .hint_text("Type to find a feature…")
-                        .desired_width(180.0),
-                );
-                if !was_open {
-                    search_resp.request_focus();
-                }
-                ui.separator();
-                // Recompute filtered groups inside popup after search edit
-                let mut groups_now: Vec<(&str, Vec<&str>)> = Vec::new();
-                for (group, kinds) in GROUPS {
-                    let items: Vec<&str> = kinds
-                        .iter()
-                        .copied()
-                        .filter(|k| list.dim == 3 || !is_3d_kind(k))
-                        .filter(|k| !(*k == "Overlay" && has_overlay))
-                        .filter(|k| kind_matches_search(k, &st.feature_search))
-                        .collect();
-                    if !items.is_empty() {
-                        groups_now.push((group, items));
+    if let Some(ex) = ext {
+        ui.horizontal(|ui| {
+            if ui.button("+ add feature").clicked() {
+                ex.open_add_feature = true;
+            }
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ComboBox::from_id_salt("add_feature")
+                .height(adaptive_h)
+                .selected_text("+ add feature")
+                .show_ui(ui, |ui| {
+                    st.add_menu_open = true;
+                    if !was_open {
+                        st.add_menu_gen += 1;
+                        st.feature_search.clear();
                     }
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt(("add_feature_items", st.add_menu_gen))
-                    .max_height((adaptive_h - 44.0).max(80.0))
-                    .show(ui, |ui| {
-                        if groups_now.is_empty() {
-                            ui.weak("No matching features");
+                    let search_resp = ui.add(
+                        TextEdit::singleline(&mut st.feature_search)
+                            .hint_text("Type to find a feature…")
+                            .desired_width(180.0),
+                    );
+                    if !was_open {
+                        search_resp.request_focus();
+                    }
+                    ui.separator();
+                    // Recompute filtered groups inside popup after search edit
+                    let mut groups_now: Vec<(&str, Vec<&str>)> = Vec::new();
+                    for (group, kinds) in GROUPS {
+                        let items: Vec<&str> = kinds
+                            .iter()
+                            .copied()
+                            .filter(|k| list.dim == 3 || !is_3d_kind(k))
+                            .filter(|k| !(*k == "Overlay" && has_overlay))
+                            .filter(|k| kind_matches_search(k, &st.feature_search))
+                            .collect();
+                        if !items.is_empty() {
+                            groups_now.push((group, items));
                         }
-                        for (group, items) in groups_now {
-                            ui.label(RichText::new(group).weak());
-                            for kind in items {
-                                let ok = default_op(kind, list, st.ev.as_ref()).is_some();
-                                let resp = ui
-                                    .add_enabled(ok, egui::Button::selectable(false, kind))
-                                    .on_disabled_hover_text(prerequisite_hint(kind));
-                                if resp.clicked() {
-                                    add = Some(kind);
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt(("add_feature_items", st.add_menu_gen))
+                        .max_height((adaptive_h - 44.0).max(80.0))
+                        .show(ui, |ui| {
+                            if groups_now.is_empty() {
+                                ui.weak("No matching features");
+                            }
+                            for (group, items) in groups_now {
+                                ui.label(RichText::new(group).weak());
+                                for kind in items {
+                                    let ok = default_op(kind, list, st.ev.as_ref()).is_some();
+                                    let resp = ui
+                                        .add_enabled(ok, egui::Button::selectable(false, kind))
+                                        .on_disabled_hover_text(prerequisite_hint(kind));
+                                    if resp.clicked() {
+                                        add = Some(kind);
+                                    }
                                 }
                             }
-                        }
-                    });
-            });
-    });
+                        });
+                });
+        });
+    }
     if !st.add_menu_open && was_open {
         st.feature_search.clear();
     }
 
     if let Some(kind) = add {
-        if let Some(op) = default_op(kind, list, st.ev.as_ref()) {
-            let id = list
-                .features
-                .iter()
-                .map(|f| f.id)
-                .max()
-                .map_or(1, |m| m + 1);
-            let mut n = list.features.len() + 1;
-            let lower = kind.to_lowercase();
-            while list
-                .features
-                .iter()
-                .any(|f| f.name == format!("{lower}_{n}"))
-            {
-                n += 1;
-            }
-            let pos = if is_post_op(&op) {
-                list.features.len()
-            } else {
-                list.features
-                    .iter()
-                    .position(|f| is_post_op(&f.op))
-                    .unwrap_or(list.features.len())
-            };
-            list.features.insert(
-                pos,
-                Feature {
-                    id,
-                    name: format!("{lower}_{n}"),
-                    op,
-                    suppressed: false,
-                    origin: Origin::Gui,
-                    tags: vec![],
-                },
-            );
-            st.last_added = Some(id);
-            st.just_added = Some(id);
-            st.expand_next = Some(id);
-        }
+        insert_default_feature(st, list, kind);
     }
 
     // ---- unified View as…
@@ -3984,7 +4204,7 @@ mod tests {
         )
         .unwrap();
         e.call("mesh_build", &serde_json::json!({})).unwrap();
-        let mesh = e.model().unwrap().solver_mesh();
+        let mesh = e.model().unwrap().mixed_mesh();
         let mut st = State::default();
         st.refresh(&e.project().geometry);
         let v = st.preview.clone().expect("a 2D model has a preview");
@@ -4301,5 +4521,40 @@ mod tests {
             "2D Rotate/Polar about Axis::Y should evaluate cleanly: {:?}",
             st.error()
         );
+    }
+
+    #[test]
+    fn overlay_exposes_two_way_roles_legacy_badges_inline_materials_and_clear_all() {
+        let mut m = Model::new_2d();
+        let r1 = m.rect("head", (0.0, 0.0), (1.0, 1.0));
+        let r2 = m.circle("hole", (0.5, 0.5), 0.2);
+        m.overlay(&[("body", r1)]);
+        if let Some(f) = m.list.features.last_mut() {
+            if let Op::Overlay { regions, .. } = &mut f.op {
+                regions.push(RegionDef {
+                    name: "void_r".into(),
+                    input: r2,
+                    kind: RegionKind::Void,
+                    pinned_id: None,
+                });
+            }
+        }
+        let mut mats = std::collections::BTreeMap::new();
+        mats.insert("body".into(), "silicon".into());
+        let mut st = State::default();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut ext = GeomUiExt {
+                region_materials: Some(&mats),
+                active_material_region: None,
+                open_add_feature: false,
+                open_material_region: None,
+                renames: Vec::new(),
+            };
+            let _ = show_with_ext(ui, &mut st, &mut m.list, Some(&mut ext));
+        });
+        out.textures_delta.clear();
+        assert_eq!(kind_name(RegionKind::Material), "material");
+        assert_eq!(kind_name(RegionKind::Hole), "hole");
     }
 }

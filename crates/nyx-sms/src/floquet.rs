@@ -14,8 +14,8 @@ use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES, TRI_EDGES
 use femcore::periodic::{congruence, match_vertices, nodal_relations, phase_factor, Reduction};
 use femcore::props::Periodic;
 use nyx_physics::{
-    cell_fields_of, DiagnosticSeverity, DiagnosticWarning, Discretisation, Mesh, MixedToSimplexProjector, Scalar,
-    Solution, SolveResult, SolverDiagnostics,
+    cell_fields_of, DiagnosticSeverity, DiagnosticWarning, Discretisation, Mesh, Scalar, Solution, SolveResult,
+    SolverDiagnostics,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
@@ -455,7 +455,6 @@ pub(crate) fn solve_floquet_mixed_with_loss(
     );
     let kc = congruence(&pm, &k_complex);
     let mc = congruence(&pm, &to_complex(m));
-    let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
     let prefix = format!(
         "{} Floquet-periodic pair(s): {n} dofs, {nred} after constraints; damped complex eigenproblem",
         spec.periodic.len()
@@ -489,7 +488,7 @@ pub(crate) fn solve_floquet_mixed_with_loss(
             Some(&prefix),
             prestress_vm,
             t0,
-            |u| crate::solid::complex_mode_fields_mixed(mixed, dof_map, &proj, spec.order, u),
+            |u| crate::solid::complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
         );
         attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, &kc, &mc);
         return Ok(out);
@@ -540,7 +539,7 @@ pub(crate) fn solve_floquet_mixed_with_loss(
         Some(&prefix),
         prestress_vm,
         t0,
-        |u| crate::solid::complex_mode_fields_mixed(mixed, dof_map, &proj, spec.order, u),
+        |u| crate::solid::complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
     );
     attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, &kc, &mc);
     Ok(out)
@@ -548,7 +547,7 @@ pub(crate) fn solve_floquet_mixed_with_loss(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_floquet_mixed(
-    raw_mesh: &Mesh,
+    _raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
     spec: &Problem,
@@ -603,13 +602,12 @@ pub(crate) fn solve_floquet_mixed(
         unconstrained_zero_phase,
     };
     let solved = solve_floquet_modes(&asm)?;
-    let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
     let mut solutions = Vec::new();
     let mut scalars = Vec::new();
     let mut mode_scalars = Vec::new();
     for (j, &(freq, i)) in solved.modes.iter().enumerate() {
         let u: Vec<C> = asm.red.expand(&solved.vectors[i]);
-        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, &proj, spec.order, &u);
+        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, spec.order, &u);
         solutions.push(Solution {
             label: format!("mode {}: {:.6} Hz", j + 1, freq),
             fields,
@@ -651,6 +649,7 @@ pub(crate) fn solve_floquet_mixed(
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     };
     attach_floquet_warnings(&mut result, asm.unconstrained_zero_phase, asm.n_modes, &asm.kc, &asm.mc);
     Ok(result)

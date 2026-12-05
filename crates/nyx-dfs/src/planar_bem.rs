@@ -1688,6 +1688,7 @@ pub fn solve_planar_bem_with_stack(
         dofs: n_panels,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 

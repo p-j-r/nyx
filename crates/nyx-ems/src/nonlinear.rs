@@ -525,10 +525,11 @@ fn build_active_cells_3d(
         if !active_domains.contains(&dom) {
             continue;
         }
-        let cdofs = &asm.ned.cell_dofs[ci];
+        let cdofs = asm.ned.cell_dofs(ci);
         let red_map: Vec<(usize, C)> = cdofs
             .iter()
             .map(|&gd| {
+                let gd = gd as usize;
                 let r = asm.red.index_of[gd];
                 if r == usize::MAX {
                     (usize::MAX, c(0.0, 0.0))
@@ -585,15 +586,9 @@ fn build_active_cells_3d(
 
 fn extract_domain_nonlinear_maps(
     problem: &Problem,
-    asm: &DrivenAssembly,
+    _asm: &DrivenAssembly,
 ) -> Result<(BTreeMap<i32, DomainChi2Data>, BTreeMap<i32, DomainChi3Data>), String> {
     let mut dom_n0: BTreeMap<i32, f64> = BTreeMap::new();
-    for (ci, eps_c) in asm.eps_cells.iter().enumerate() {
-        let dom = problem.materials.domains.keys().copied().find(|&d| d == (ci as i32)).unwrap_or(0);
-        let _ = dom;
-        let trace_re = ((eps_c[0][0].re + eps_c[1][1].re + eps_c[2][2].re) / 3.0).max(1.0);
-        let _ = trace_re;
-    }
     let mut chi2_map = BTreeMap::new();
     let mut chi3_map = BTreeMap::new();
     for (&dom, an) in &problem.materials.aniso {
@@ -1010,7 +1005,7 @@ pub fn assemble_nonlinear_driven(mesh: &Discretisation, problem: &Problem) -> Re
             continue;
         }
         let dom = mesh.cell_labels[ci];
-        let e = &harmonics[0].eps_cells[ci];
+        let e = harmonics[0].eps_cells.get_cell(&mesh.cell_labels, ci);
         let tr = ((e[0][0].re + e[1][1].re + e[2][2].re) / 3.0).max(1.0);
         let entry = dom_eps_acc.entry(dom).or_insert((0.0, 0));
         entry.0 += tr;
@@ -1232,8 +1227,8 @@ pub(crate) fn compute_stored_energy_3d(mesh: &Discretisation, h: &DrivenAssembly
         if h.pml_cells.get(ci).copied().unwrap_or(false) {
             continue;
         }
-        let cdofs = &h.ned.cell_dofs[ci];
-        if cdofs.iter().all(|&gd| x_full[gd].re == 0.0 && x_full[gd].im == 0.0) {
+        let cdofs = h.ned.cell_dofs(ci);
+        if cdofs.iter().all(|&gd| x_full[gd as usize].re == 0.0 && x_full[gd as usize].im == 0.0) {
             continue;
         }
         let gid = h.ned.key_pairs(mesh, ci);
@@ -1242,7 +1237,7 @@ pub(crate) fn compute_stored_energy_3d(mesh: &Discretisation, h: &DrivenAssembly
                 gs[b][k] = geo.g[ci * 12 + b * 3 + k];
             }
         }
-        let eps_c = &h.eps_cells[ci];
+        let eps_c = h.eps_cells.get_cell(&mesh.cell_labels, ci);
         let curved = mesh.cell_is_curved(ci).then(|| CurvedTet::new(mesh.cell_geometry_nodes(ci)));
         for (q, l) in quad.lam.iter().enumerate() {
             let lam = [l[0], l[1], l[2], l[3]];
@@ -1255,7 +1250,7 @@ pub(crate) fn compute_stored_energy_3d(mesh: &Discretisation, h: &DrivenAssembly
             }
             let mut e_q = [c(0.0, 0.0); 3];
             for s in 0..nb {
-                let cf = x_full[cdofs[s]];
+                let cf = x_full[cdofs[s] as usize];
                 e_q[0] += cf * w[s][0];
                 e_q[1] += cf * w[s][1];
                 e_q[2] += cf * w[s][2];
@@ -2662,8 +2657,9 @@ fn build_nonlinear_3d_solution(
             }
             let mut val = [c(0.0, 0.0); 3];
             let mut cval = [c(0.0, 0.0); 3];
+            let cdofs = h.ned.cell_dofs(ci);
             for s in 0..nb {
-                let coef = x[h.ned.cell_dofs[ci][s]];
+                let coef = x[cdofs[s] as usize];
                 for kk in 0..3 {
                     val[kk] += coef * w[s][kk];
                     cval[kk] += coef * cu[s][kk];
@@ -2699,7 +2695,7 @@ fn build_nonlinear_3d_solution(
         let z: Vec<C> = (0..nc * nloc)
             .map(|idx| {
                 let ci = idx / nloc;
-                let mui = c(1.0 / h.mur_phys[ci], 0.0);
+                let mui = c(1.0 / *h.mur_phys.get_cell(&mesh.cell_labels, ci), 0.0);
                 curl_e[idx][k] * mui * h_prefactor
             })
             .collect();
@@ -2873,6 +2869,7 @@ pub fn nonlinear_driven_fields(
         dofs: asm.harmonics.iter().map(|h| h.nred).sum(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -3868,6 +3865,7 @@ pub fn nonlinear_modes_fields(
         dofs: mesh.n_dofs(asm.order),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 

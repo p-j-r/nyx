@@ -11,7 +11,7 @@ pub const CHUNK: usize = 2048;
 pub fn dotc<T: Scalar>(x: &[T], y: &[T]) -> T {
     assert_eq!(x.len(), y.len());
     let nch = x.len().div_ceil(CHUNK);
-    let parts = par::chunk_map(nch, par::worth_parallel(x.len()), |c| {
+    let parts = par::chunk_map(nch, par::worth_parallel_typed::<T>(x.len()), |c| {
         let (s, e) = (c * CHUNK, ((c + 1) * CHUNK).min(x.len()));
         T::k_dotc(&x[s..e], &y[s..e])
     });
@@ -22,7 +22,7 @@ pub fn dotc<T: Scalar>(x: &[T], y: &[T]) -> T {
 pub fn dotu<T: Scalar>(x: &[T], y: &[T]) -> T {
     assert_eq!(x.len(), y.len());
     let nch = x.len().div_ceil(CHUNK);
-    let parts = par::chunk_map(nch, par::worth_parallel(x.len()), |c| {
+    let parts = par::chunk_map(nch, par::worth_parallel_typed::<T>(x.len()), |c| {
         let (s, e) = (c * CHUNK, ((c + 1) * CHUNK).min(x.len()));
         T::k_dotu(&x[s..e], &y[s..e])
     });
@@ -42,7 +42,7 @@ pub fn norm2<T: Scalar>(x: &[T]) -> f64 {
 /// `y ← y + a·x`.
 pub fn axpy<T: Scalar>(a: T, x: &[T], y: &mut [T]) {
     assert_eq!(x.len(), y.len());
-    let par = par::worth_parallel(x.len());
+    let par = par::worth_parallel_typed::<T>(x.len());
     par::for_chunks_mut(y, CHUNK, par, |c, yc| {
         let s = c * CHUNK;
         T::k_axpy(a, &x[s..s + yc.len()], yc);
@@ -51,7 +51,7 @@ pub fn axpy<T: Scalar>(a: T, x: &[T], y: &mut [T]) {
 
 /// `y ← a·y`.
 pub fn scale<T: Scalar>(a: T, y: &mut [T]) {
-    let par = par::worth_parallel(y.len());
+    let par = par::worth_parallel_typed::<T>(y.len());
     par::for_chunks_mut(y, CHUNK, par, |_, yc| {
         for v in yc {
             *v *= a;
@@ -61,7 +61,7 @@ pub fn scale<T: Scalar>(a: T, y: &mut [T]) {
 
 /// `y ← r·y` for a real `r`.
 pub fn scale_real<T: Scalar>(r: f64, y: &mut [T]) {
-    let par = par::worth_parallel(y.len());
+    let par = par::worth_parallel_typed::<T>(y.len());
     par::for_chunks_mut(y, CHUNK, par, |_, yc| {
         for v in yc {
             *v = v.scale(r);
@@ -76,7 +76,7 @@ pub fn scale_real<T: Scalar>(r: f64, y: &mut [T]) {
 /// `y ← x + β·y` (PETSc `VecAYPX`).
 pub fn aypx<T: Scalar>(beta: T, x: &[T], y: &mut [T]) {
     assert_eq!(x.len(), y.len());
-    let par = par::worth_parallel(x.len());
+    let par = par::worth_parallel_typed::<T>(x.len());
     par::for_chunks_mut(y, CHUNK, par, |c, yc| {
         let xs = &x[c * CHUNK..c * CHUNK + yc.len()];
         for (yi, xi) in yc.iter_mut().zip(xs) {
@@ -88,15 +88,19 @@ pub fn aypx<T: Scalar>(beta: T, x: &[T], y: &mut [T]) {
 /// `(xᴴy or xᵀy, ‖x‖²)` in one pass.
 pub fn dot_and_norm_sq<T: Scalar>(x: &[T], y: &[T], conjugate: bool) -> (T, f64) {
     assert_eq!(x.len(), y.len());
-    let parts = par::chunk_map(x.len().div_ceil(CHUNK), par::worth_parallel(x.len()), |c| {
-        let (s, e) = (c * CHUNK, ((c + 1) * CHUNK).min(x.len()));
-        let d = if conjugate {
-            T::k_dotc(&x[s..e], &y[s..e])
-        } else {
-            T::k_dotu(&x[s..e], &y[s..e])
-        };
-        (d, T::k_dotc(&x[s..e], &x[s..e]).re())
-    });
+    let parts = par::chunk_map(
+        x.len().div_ceil(CHUNK),
+        par::worth_parallel_typed::<T>(x.len()),
+        |c| {
+            let (s, e) = (c * CHUNK, ((c + 1) * CHUNK).min(x.len()));
+            let d = if conjugate {
+                T::k_dotc(&x[s..e], &y[s..e])
+            } else {
+                T::k_dotu(&x[s..e], &y[s..e])
+            };
+            (d, T::k_dotc(&x[s..e], &x[s..e]).re())
+        },
+    );
     parts
         .into_iter()
         .fold((T::ZERO, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
@@ -128,7 +132,7 @@ pub fn cg_update<T: Scalar>(
         par::RawCols::new(r, n, 1),
         par::RawCols::new(z, n, usize::from(diag.is_some())),
     );
-    let parts = par::chunk_map(n.div_ceil(CHUNK), par::worth_parallel(n), |c| {
+    let parts = par::chunk_map(n.div_ceil(CHUNK), par::worth_parallel_typed::<T>(n), |c| {
         let (s, e) = (c * CHUNK, ((c + 1) * CHUNK).min(n));
         // SAFETY: Chunk `c` owns disjoint row range `s..e` of distinct buffers `x` and `r`.
         let (xc, rc) = unsafe { (xs.chunk_mut(0, s, e), rs.chunk_mut(0, s, e)) };

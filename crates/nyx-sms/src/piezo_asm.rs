@@ -8,15 +8,19 @@
 
 use crate::floquet::mixed_nodal_relations;
 use crate::lrb::{damping_matrix, damping_matrix_mixed};
-use crate::piezo_mat::{cell_constitutive_blocks, resolve_piezo_mats_mixed, resolve_piezo_mats_simplex, PiezoCellMat};
+use crate::piezo_mat::{
+    cell_constitutive_blocks, resolve_piezo_mats_mixed, resolve_piezo_mats_simplex, resolve_piezo_table_mixed,
+    resolve_piezo_table_simplex, PiezoCellMat,
+};
 use crate::pml::{
     b_matrix_c, outer_clamped_dofs_mixed, outer_clamped_dofs_simplex, simplex_barycentric, ResolvedPmlDomains,
 };
 use crate::problem::{BcKind, ConductorRole, Plane, Problem, Study, ThermalSource};
 use crate::solid::{
-    add_boundary_load_mixed, assemble_exponential_ie_robin, b_matrix, collect_exponential_ie_faces,
-    eval_raw_face_jacobian, mixed_cell_tensor, mixed_check_boundary_labels, raw_face_dofs, thermal_strain,
-    ResolvedIeDomains, Thermal,
+    add_boundary_load_mixed, assemble_exponential_ie_robin_ref, assemble_solid_mixed_ref, assemble_solid_ref,
+    assemble_static_sym, b_matrix, collect_exponential_ie_faces, d_matrix_into, eval_raw_face_jacobian,
+    flatten_u32_dofs, mixed_cell_tensor, mixed_check_boundary_labels, raw_face_dofs, thermal_strain, ResolvedIeDomains,
+    Thermal,
 };
 use femcore::fem::{
     add_boundary_load, assemble_mass, boundary_dofs, check_boundary_labels, geometry, quad_rule, shape,
@@ -26,13 +30,13 @@ use femcore::fem_mixed::{
     assemble_mass_mixed, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_shape_into,
     quad_rule_mixed, IsoparametricCell, MixedLagrangeDofMap,
 };
-use femcore::linalg::csr::{c, CCoo, CCsr, Coo, RCsr, C};
+use femcore::linalg::csr::{c, CCsr, Coo, RCsr, C};
 use femcore::linalg::par;
 use femcore::material::{M3, M6};
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::mesh::SimplexMesh;
 use femcore::periodic::{congruence_fast, congruence_real, match_vertices, nodal_relations, phase_factor, Reduction};
-use femcore::props::TensorKind;
+use femcore::props::{CellRef, DomainTable, TensorKind};
 use femcore::section::{plane_tensor, wafer_axes, wafer_point};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -188,18 +192,51 @@ impl PiezoConstraints {
     }
 }
 
+fn build_u_submesh_ref(
+    n1: usize,
+    cell_labels: &[i32],
+    mats: CellRef<'_, PiezoCellMat>,
+    get_cell_dofs: &dyn Fn(usize, &mut Vec<usize>),
+) -> (usize, Vec<usize>, Vec<usize>) {
+    let nc = cell_labels.len();
+    if (0..nc).all(|ci| mats.get_cell(cell_labels, ci).mech_active) {
+        return (n1, (0..n1).collect(), (0..n1).collect());
+    }
+    let mut active = vec![false; n1];
+    let mut scratch = Vec::new();
+    for ci in 0..nc {
+        if mats.get_cell(cell_labels, ci).mech_active {
+            get_cell_dofs(ci, &mut scratch);
+            for &gd in &scratch {
+                active[gd] = true;
+            }
+        }
+    }
+    let mut u_nodes = Vec::new();
+    let mut node_to_u = vec![usize::MAX; n1];
+    for (gd, &is_act) in active.iter().enumerate() {
+        if is_act {
+            node_to_u[gd] = u_nodes.len();
+            u_nodes.push(gd);
+        }
+    }
+    (u_nodes.len(), u_nodes, node_to_u)
+}
+
+#[allow(dead_code)]
 fn build_u_submesh(
     n1: usize,
     mats: &[PiezoCellMat],
     get_cell_dofs: &dyn Fn(usize, &mut Vec<usize>),
 ) -> (usize, Vec<usize>, Vec<usize>) {
+    let nc = mats.len();
     if mats.iter().all(|m| m.mech_active) {
         return (n1, (0..n1).collect(), (0..n1).collect());
     }
     let mut active = vec![false; n1];
     let mut scratch = Vec::new();
-    for (ci, mat) in mats.iter().enumerate() {
-        if mat.mech_active {
+    for ci in 0..nc {
+        if mats[ci].mech_active {
             get_cell_dofs(ci, &mut scratch);
             for &gd in &scratch {
                 active[gd] = true;
@@ -314,7 +351,7 @@ fn build_piezo_constraints(
     n1: usize,
     spec: &Problem,
     cell_labels: &[i32],
-    mats: &[PiezoCellMat],
+    mats: CellRef<'_, PiezoCellMat>,
     get_cell_dofs: &dyn Fn(usize, &mut Vec<usize>),
     get_boundary_dofs: &dyn Fn(&[i32]) -> Vec<usize>,
     get_conductor_dofs: &dyn Fn(&[i32]) -> Vec<usize>,
@@ -322,7 +359,7 @@ fn build_piezo_constraints(
     ie_robin_nodes: Vec<usize>,
     periodic_rels: Vec<(usize, usize, C)>,
 ) -> Result<PiezoConstraints, String> {
-    let (n_u_nodes, u_nodes, node_to_u) = build_u_submesh(n1, mats, get_cell_dofs);
+    let (n_u_nodes, u_nodes, node_to_u) = build_u_submesh_ref(n1, cell_labels, mats, get_cell_dofs);
     let n_mech = dim * n_u_nodes;
     let n_tot = n_mech + n1;
     let conductor_domains = spec.conductor_domains();
@@ -1036,163 +1073,114 @@ fn accumulate_piezo_thermal_qp(
     }
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn push_piezo_cell_blocks_real(
-    coo: &mut Coo,
+fn flatten_piezo_cell_dofs<F>(
+    nc: usize,
     d: usize,
     n_u_nodes: usize,
     n_mech: usize,
     node_to_u: &[usize],
-    cell_nodes: &[usize],
-    mat: &PiezoCellMat,
-    ke_uu: &[f64],
-    ke_up: &[f64],
-    ke_pp: &[f64],
-    u_dofs: &mut Vec<usize>,
-    p_dofs: &mut Vec<usize>,
-) {
-    let nloc = cell_nodes.len();
-    let nd = d * nloc;
-    u_dofs.clear();
-    if mat.mech_active {
-        u_dofs.reserve(nd);
-        for comp in 0..d {
-            for &gd in cell_nodes {
-                u_dofs.push(comp * n_u_nodes + node_to_u[gd]);
+    cell_labels: &[i32],
+    mats: CellRef<'_, PiezoCellMat>,
+    mut with_nodes: F,
+) -> (Vec<usize>, Vec<u32>, usize)
+where
+    F: FnMut(usize, &mut Vec<usize>),
+{
+    let mut nodes = Vec::new();
+    flatten_u32_dofs(nc, |ci, out| {
+        let mat = mats.get_cell(cell_labels, ci);
+        if !mat.mech_active && !mat.elec_active {
+            return;
+        }
+        nodes.clear();
+        with_nodes(ci, &mut nodes);
+        let nloc = nodes.len();
+        out.reserve((if mat.mech_active { d * nloc } else { 0 }) + (if mat.elec_active { nloc } else { 0 }));
+        if mat.mech_active {
+            for comp in 0..d {
+                for &gd in &nodes {
+                    let ug = node_to_u[gd];
+                    debug_assert_ne!(ug, usize::MAX);
+                    out.push(u32::try_from(comp * n_u_nodes + ug).expect("piezo u DOF overflows u32"));
+                }
             }
         }
-    }
-    p_dofs.clear();
-    p_dofs.extend(cell_nodes.iter().map(|&gd| n_mech + gd));
+        if mat.elec_active {
+            for &gd in &nodes {
+                out.push(u32::try_from(n_mech + gd).expect("piezo phi DOF overflows u32"));
+            }
+        }
+    })
+}
 
-    if mat.mech_active {
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn pack_piezo_cell_block<T: Copy>(
+    mat: &PiezoCellMat,
+    nloc: usize,
+    d: usize,
+    ke_uu: &[T],
+    ke_up: &[T],
+    ke_pp: &[T],
+    out: &mut [T],
+) {
+    let nd = d * nloc;
+    if mat.mech_active && mat.elec_active {
+        let nb = nd + nloc;
         for i in 0..nd {
-            let ri = u_dofs[i];
-            for j in i..nd {
+            out[i * nb + i] = ke_uu[i * nd + i];
+            for j in (i + 1)..nd {
                 let v = ke_uu[i * nd + j];
-                if v != 0.0 {
-                    let cj = u_dofs[j];
-                    coo.push(ri, cj, v);
-                    if i != j {
-                        coo.push(cj, ri, v);
-                    }
-                }
+                out[i * nb + j] = v;
+                out[j * nb + i] = v;
+            }
+            for c_idx in 0..nloc {
+                let v = ke_up[i * nloc + c_idx];
+                out[i * nb + (nd + c_idx)] = v;
+                out[(nd + c_idx) * nb + i] = v;
             }
         }
-        if mat.elec_active && ke_up.iter().any(|&v| v != 0.0) {
-            for (r_i, &ri) in u_dofs.iter().enumerate() {
-                for (c_j, &cj) in p_dofs.iter().enumerate() {
-                    let v = ke_up[r_i * nloc + c_j];
-                    if v != 0.0 {
-                        coo.push(ri, cj, v);
-                        coo.push(cj, ri, v);
-                    }
-                }
-            }
-        }
-    }
-    if mat.elec_active {
         for a in 0..nloc {
-            let ra = p_dofs[a];
-            for b_idx in a..nloc {
+            out[(nd + a) * nb + (nd + a)] = ke_pp[a * nloc + a];
+            for b_idx in (a + 1)..nloc {
                 let v = ke_pp[a * nloc + b_idx];
-                if v != 0.0 {
-                    let cb = p_dofs[b_idx];
-                    coo.push(ra, cb, v);
-                    if a != b_idx {
-                        coo.push(cb, ra, v);
-                    }
-                }
+                out[(nd + a) * nb + (nd + b_idx)] = v;
+                out[(nd + b_idx) * nb + (nd + a)] = v;
+            }
+        }
+    } else if mat.mech_active {
+        for i in 0..nd {
+            out[i * nd + i] = ke_uu[i * nd + i];
+            for j in (i + 1)..nd {
+                let v = ke_uu[i * nd + j];
+                out[i * nd + j] = v;
+                out[j * nd + i] = v;
+            }
+        }
+    } else if mat.elec_active {
+        for a in 0..nloc {
+            out[a * nloc + a] = ke_pp[a * nloc + a];
+            for b_idx in (a + 1)..nloc {
+                let v = ke_pp[a * nloc + b_idx];
+                out[a * nloc + b_idx] = v;
+                out[b_idx * nloc + a] = v;
             }
         }
     }
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn push_piezo_cell_blocks_complex(
-    coo: &mut CCoo,
-    d: usize,
-    n_u_nodes: usize,
-    n_mech: usize,
-    node_to_u: &[usize],
-    cell_nodes: &[usize],
-    mat: &PiezoCellMat,
-    ke_uu: &[C],
-    ke_up: &[C],
-    ke_pp: &[C],
-    u_dofs: &mut Vec<usize>,
-    p_dofs: &mut Vec<usize>,
-) {
-    let nloc = cell_nodes.len();
-    let nd = d * nloc;
-    u_dofs.clear();
-    if mat.mech_active {
-        u_dofs.reserve(nd);
-        for comp in 0..d {
-            for &gd in cell_nodes {
-                u_dofs.push(comp * n_u_nodes + node_to_u[gd]);
-            }
-        }
-    }
-    p_dofs.clear();
-    p_dofs.extend(cell_nodes.iter().map(|&gd| n_mech + gd));
-
-    if mat.mech_active {
-        for i in 0..nd {
-            let ri = u_dofs[i];
-            for j in i..nd {
-                let v = ke_uu[i * nd + j];
-                if v != c(0.0, 0.0) {
-                    let cj = u_dofs[j];
-                    coo.push(ri, cj, v);
-                    if i != j {
-                        coo.push(cj, ri, v);
-                    }
-                }
-            }
-        }
-        if mat.elec_active && ke_up.iter().any(|&v| v != c(0.0, 0.0)) {
-            for (r_i, &ri) in u_dofs.iter().enumerate() {
-                for (c_j, &cj) in p_dofs.iter().enumerate() {
-                    let v = ke_up[r_i * nloc + c_j];
-                    if v != c(0.0, 0.0) {
-                        coo.push(ri, cj, v);
-                        coo.push(cj, ri, v);
-                    }
-                }
-            }
-        }
-    }
-    if mat.elec_active {
-        for a in 0..nloc {
-            let ra = p_dofs[a];
-            for b_idx in a..nloc {
-                let v = ke_pp[a * nloc + b_idx];
-                if v != c(0.0, 0.0) {
-                    let cb = p_dofs[b_idx];
-                    coo.push(ra, cb, v);
-                    if a != b_idx {
-                        coo.push(cb, ra, v);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Deterministic chunked parallel real coupled matrix assembly on [`SimplexMesh`].
-pub fn assemble_piezo_real_simplex(
+/// Deterministic chunked parallel real coupled matrix assembly on [`SimplexMesh`] accepting [`CellRef`].
+pub(crate) fn assemble_piezo_real_simplex_ref(
     mesh: &SimplexMesh,
-    mats: &[PiezoCellMat],
+    mats: CellRef<'_, PiezoCellMat>,
     order: usize,
     plane: Plane,
     thickness: f64,
 ) -> RCsr {
     let d = mesh.dim;
     let n1 = mesh.n_dofs(order);
-    let (n_u_nodes, _u_nodes, node_to_u) = build_u_submesh(n1, mats, &|ci, out| mesh.cell_dofs(ci, order, out));
+    let (n_u_nodes, _u_nodes, node_to_u) =
+        build_u_submesh_ref(n1, &mesh.cell_labels, mats, &|ci, out| mesh.cell_dofs(ci, order, out));
     let n_mech = d * n_u_nodes;
     let n = n_mech + n1;
     let nc = mesh.n_cells();
@@ -1203,79 +1191,77 @@ pub fn assemble_piezo_real_simplex(
     let nd = d * nloc;
     let ns = if d == 2 { 3 } else { 6 };
 
-    let chunk_size = 512usize;
-    let nchunks = nc.div_ceil(chunk_size).max(1);
-    let parallel = par::worth_parallel(nc);
+    let (ptrs, flat, max_nb) =
+        flatten_piezo_cell_dofs(nc, d, n_u_nodes, n_mech, &node_to_u, &mesh.cell_labels, mats, |ci, out| {
+            mesh.cell_dofs(ci, order, out)
+        });
 
-    let blocks: Vec<Coo> = par::chunk_map(nchunks, parallel, |cid| {
-        let mut coo = Coo::new(n, n);
-        let mut scratch = Vec::new();
-        let mut u_dofs = Vec::new();
-        let mut p_dofs = Vec::new();
-        let mut grad = vec![0.0; nloc * d];
-        let mut b = vec![0.0; ns * nd];
-        let mut ke_uu = vec![0.0; nd * nd];
-        let mut ke_up = vec![0.0; nd * nloc];
-        let mut ke_pp = vec![0.0; nloc * nloc];
+    struct Scratch {
+        grad: Vec<f64>,
+        b: Vec<f64>,
+        ke_uu: Vec<f64>,
+        ke_up: Vec<f64>,
+        ke_pp: Vec<f64>,
+    }
 
-        let c0 = cid * chunk_size;
-        let c1 = ((cid + 1) * chunk_size).min(nc);
-        for ci in c0..c1 {
-            let mat = &mats[ci];
-            if !mat.mech_active && !mat.elec_active {
-                continue;
-            }
-            ke_uu.fill(0.0);
-            ke_up.fill(0.0);
-            ke_pp.fill(0.0);
+    let [k] = assemble_static_sym::<f64, 1, _, _, _, _, _>(
+        n,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |ci| ptrs[ci + 1] > ptrs[ci],
+        || Scratch {
+            grad: vec![0.0; nloc * d],
+            b: vec![0.0; ns * nd],
+            ke_uu: vec![0.0; nd * nd],
+            ke_up: vec![0.0; nd * nloc],
+            ke_pp: vec![0.0; nloc * nloc],
+        },
+        |ci, [ke], s| {
+            let mat = mats.get_cell(&mesh.cell_labels, ci);
+            s.ke_uu.fill(0.0);
+            s.ke_up.fill(0.0);
+            s.ke_pp.fill(0.0);
             let vol_thk = geo.vol[ci] * thk;
             for q in 0..re.w.len() {
-                shape_gradients(&re, &geo, ci, q, &mut grad);
+                shape_gradients(&re, &geo, ci, q, &mut s.grad);
                 accumulate_piezo_qp_real(
                     mat,
                     d,
                     plane,
                     nloc,
-                    &grad,
+                    &s.grad,
                     re.w[q] * vol_thk,
-                    &mut b,
-                    &mut ke_uu,
-                    &mut ke_up,
-                    &mut ke_pp,
+                    &mut s.b,
+                    &mut s.ke_uu,
+                    &mut s.ke_up,
+                    &mut s.ke_pp,
                 );
             }
-            mesh.cell_dofs(ci, order, &mut scratch);
-            push_piezo_cell_blocks_real(
-                &mut coo,
-                d,
-                n_u_nodes,
-                n_mech,
-                &node_to_u,
-                &scratch[..nloc],
-                mat,
-                &ke_uu,
-                &ke_up,
-                &ke_pp,
-                &mut u_dofs,
-                &mut p_dofs,
-            );
-        }
-        coo
-    });
+            pack_piezo_cell_block(mat, nloc, d, &s.ke_uu, &s.ke_up, &s.ke_pp, ke);
+        },
+    );
+    k
+}
 
-    let mut all = Coo::new(n, n);
-    for blk in blocks {
-        all.extend(&blk);
-    }
-    all.to_csr()
+/// Deterministic chunked parallel real coupled matrix assembly on [`SimplexMesh`].
+pub fn assemble_piezo_real_simplex(
+    mesh: &SimplexMesh,
+    mats: &[PiezoCellMat],
+    order: usize,
+    plane: Plane,
+    thickness: f64,
+) -> RCsr {
+    assemble_piezo_real_simplex_ref(mesh, CellRef::Slice(mats), order, plane, thickness)
 }
 
 /// Deterministic chunked parallel real coupled matrix assembly on [`MixedDiscretisation`]
 /// (supporting straight/curved cells and static `InfiniteElement` domains with optional outer exponential Robin).
-pub(crate) fn assemble_piezo_real_mixed(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_piezo_real_mixed_ref(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    mats: &[PiezoCellMat],
+    mats: CellRef<'_, PiezoCellMat>,
     plane: Plane,
     thickness: f64,
     ie_domains: &ResolvedIeDomains,
@@ -1286,7 +1272,7 @@ pub(crate) fn assemble_piezo_real_mixed(
     let space = dof_map.space;
     let order = space.order();
     let n1 = dof_map.n_dofs;
-    let (n_u_nodes, _u_nodes, node_to_u) = build_u_submesh(n1, mats, &|ci, out| {
+    let (n_u_nodes, _u_nodes, node_to_u) = build_u_submesh_ref(n1, &mixed.cell_labels, mats, &|ci, out| {
         out.clear();
         out.extend_from_slice(dof_map.cell_dofs(ci));
     });
@@ -1296,31 +1282,42 @@ pub(crate) fn assemble_piezo_real_mixed(
     let thk = if d == 2 { thickness } else { 1.0 };
     let ns = if d == 2 { 3 } else { 6 };
 
-    let chunk_size = 256usize;
-    let nchunks = nc.div_ceil(chunk_size).max(1);
-    let parallel = par::worth_parallel(nc);
+    let (ptrs, flat, max_nb) =
+        flatten_piezo_cell_dofs(nc, d, n_u_nodes, n_mech, &node_to_u, &mixed.cell_labels, mats, |ci, out| {
+            out.extend_from_slice(dof_map.cell_dofs(ci))
+        });
 
-    let blocks: Vec<Coo> = par::chunk_map(nchunks, parallel, |cid| {
-        let mut coo = Coo::new(n, n);
-        let mut vals = Vec::new();
-        let mut dxi = Vec::new();
-        let mut sn = Vec::new();
-        let mut sdn = Vec::new();
-        let mut grad = Vec::new();
-        let mut b = Vec::new();
-        let mut ke_uu = Vec::new();
-        let mut ke_up = Vec::new();
-        let mut ke_pp = Vec::new();
-        let mut u_dofs = Vec::new();
-        let mut p_dofs = Vec::new();
+    struct Scratch {
+        vals: Vec<f64>,
+        dxi: Vec<[f64; 3]>,
+        sn: Vec<f64>,
+        sdn: Vec<[f64; 3]>,
+        grad: Vec<f64>,
+        b: Vec<f64>,
+        ke_uu: Vec<f64>,
+        ke_up: Vec<f64>,
+        ke_pp: Vec<f64>,
+    }
 
-        let c0 = cid * chunk_size;
-        let c1 = ((cid + 1) * chunk_size).min(nc);
-        for ci in c0..c1 {
-            let mat = &mats[ci];
-            if !mat.mech_active && !mat.elec_active {
-                continue;
-            }
+    let [k_vol] = assemble_static_sym::<f64, 1, _, _, _, _, _>(
+        n,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |ci| ptrs[ci + 1] > ptrs[ci],
+        || Scratch {
+            vals: Vec::new(),
+            dxi: Vec::new(),
+            sn: Vec::new(),
+            sdn: Vec::new(),
+            grad: Vec::new(),
+            b: Vec::new(),
+            ke_uu: Vec::new(),
+            ke_up: Vec::new(),
+            ke_pp: Vec::new(),
+        },
+        |ci, [ke], s| {
+            let mat = mats.get_cell(&mixed.cell_labels, ci);
             let dom = mixed.cell_labels[ci];
             let ct = mixed.cell_type(ci);
             let iso = IsoparametricCell::from_mesh(mixed, ci);
@@ -1337,70 +1334,73 @@ pub(crate) fn assemble_piezo_real_mixed(
             let nloc = cdofs.len();
             let nd = d * nloc;
 
-            grad.resize(nloc * d, 0.0);
-            b.resize(ns * nd, 0.0);
-            ke_uu.fill(0.0);
-            ke_uu.resize(nd * nd, 0.0);
-            ke_up.fill(0.0);
-            ke_up.resize(nd * nloc, 0.0);
-            ke_pp.fill(0.0);
-            ke_pp.resize(nloc * nloc, 0.0);
+            s.grad.resize(nloc * d, 0.0);
+            s.b.resize(ns * nd, 0.0);
+            s.ke_uu.clear();
+            s.ke_uu.resize(nd * nd, 0.0);
+            s.ke_up.clear();
+            s.ke_up.resize(nd * nloc, 0.0);
+            s.ke_pp.clear();
+            s.ke_pp.resize(nloc * nloc, 0.0);
 
             for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
-                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
-                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                let jg = iso.eval_into(xi, &mut s.sn, &mut s.sdn);
+                lagrange_shape_into(ct, space, xi, &mut s.vals, &mut s.dxi);
                 let w_eff = if in_ie {
-                    let ie_j = ie_domains.eval_cell_jacobian(dom, &iso, &jg, &sn, &sdn, d);
+                    let ie_j = ie_domains.eval_cell_jacobian(dom, &iso, &jg, &s.sn, &s.sdn, d);
                     for a in 0..nloc {
-                        let gp = jg.map_grad(dxi[a]);
+                        let gp = jg.map_grad(s.dxi[a]);
                         for i in 0..d {
                             let mut acc = 0.0;
                             for k in 0..d {
                                 acc += ie_j.j_inv[k][i] * gp[k];
                             }
-                            grad[a * d + i] = acc;
+                            s.grad[a * d + i] = acc;
                         }
                     }
                     wq * jg.det.abs() * ie_j.det * thk
                 } else {
                     for a in 0..nloc {
-                        let gp = jg.map_grad(dxi[a]);
-                        grad[a * d..a * d + d].copy_from_slice(&gp[..d]);
+                        let gp = jg.map_grad(s.dxi[a]);
+                        s.grad[a * d..a * d + d].copy_from_slice(&gp[..d]);
                     }
                     wq * jg.det.abs() * thk
                 };
-                accumulate_piezo_qp_real(mat, d, plane, nloc, &grad, w_eff, &mut b, &mut ke_uu, &mut ke_up, &mut ke_pp);
+                accumulate_piezo_qp_real(
+                    mat,
+                    d,
+                    plane,
+                    nloc,
+                    &s.grad,
+                    w_eff,
+                    &mut s.b,
+                    &mut s.ke_uu,
+                    &mut s.ke_up,
+                    &mut s.ke_pp,
+                );
             }
-            push_piezo_cell_blocks_real(
-                &mut coo,
-                d,
-                n_u_nodes,
-                n_mech,
-                &node_to_u,
-                cdofs,
-                mat,
-                &ke_uu,
-                &ke_up,
-                &ke_pp,
-                &mut u_dofs,
-                &mut p_dofs,
-            );
-        }
-        coo
-    });
+            pack_piezo_cell_block(mat, nloc, d, &s.ke_uu, &s.ke_up, &s.ke_pp, ke);
+        },
+    );
 
-    let mut all = Coo::new(n, n);
-    for blk in blocks {
-        all.extend(&blk);
-    }
-    let k_vol = all.to_csr();
     if !ie_domains.has_exponential_robin() {
         return k_vol;
     }
 
     // Mechanical spring Robin on outer faces of Exponential IE
-    let c6: Vec<_> = mats.iter().map(|m| m.c6).collect();
-    let k_mech_robin = assemble_exponential_ie_robin(mixed, dof_map, &c6, ie_domains, inactive, thk);
+    let c6_tbl: Option<DomainTable<M6>> = match mats {
+        CellRef::Domain(tbl) => Some(tbl.map(|m| m.c6)),
+        CellRef::Slice(_) => None,
+    };
+    let c6_vec: Vec<M6> = match mats {
+        CellRef::Domain(_) => Vec::new(),
+        CellRef::Slice(s) => s.iter().map(|m| m.c6).collect(),
+    };
+    let c6_ref = match &c6_tbl {
+        Some(tbl) => CellRef::Domain(tbl),
+        None => CellRef::Slice(&c6_vec),
+    };
+    let k_mech_robin = assemble_exponential_ie_robin_ref(mixed, dof_map, c6_ref, ie_domains, inactive, thk);
 
     // Electrical 1/R_tilde decay Robin on outer faces of Exponential IE (`-(n . eps . n / R_tilde) phi`)
     let mut k_elec_coo = Coo::new(n, n);
@@ -1409,7 +1409,7 @@ pub(crate) fn assemble_piezo_real_mixed(
         let deg = 2 * order + 4;
         let mut fdofs = Vec::new();
         for (ci, ft, fv) in faces {
-            let eps_m3 = mats[ci].eps_re;
+            let eps_m3 = mats.get_cell(&mixed.cell_labels, ci).eps_re;
             raw_face_dofs(mixed, dof_map, ft, &fv, &mut fdofs);
             let nloc = fdofs.len();
             let rule = facet_rule_mixed(ft, deg);
@@ -1484,6 +1484,29 @@ pub(crate) fn assemble_piezo_real_mixed(
     let k_mr_padded = k_mr_coo.to_csr();
     let k_er = k_elec_coo.to_csr();
     RCsr::axpby(1.0, &RCsr::axpby(1.0, &k_vol, 1.0, &k_mr_padded), 1.0, &k_er)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_piezo_real_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    mats: &[PiezoCellMat],
+    plane: Plane,
+    thickness: f64,
+    ie_domains: &ResolvedIeDomains,
+    inactive: &[i32],
+    conductor_domains: &[i32],
+) -> RCsr {
+    assemble_piezo_real_mixed_ref(
+        mixed,
+        dof_map,
+        CellRef::Slice(mats),
+        plane,
+        thickness,
+        ie_domains,
+        inactive,
+        conductor_domains,
+    )
 }
 
 fn thermal_load_piezo_simplex(
@@ -1736,7 +1759,7 @@ pub fn assemble_piezo_static_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resu
         n1,
         spec,
         &mesh.cell_labels,
-        &mats,
+        CellRef::Slice(&mats),
         &get_cell,
         &get_bd,
         &get_cd,
@@ -1861,7 +1884,7 @@ pub fn assemble_piezo_static_mixed(
         n1,
         spec,
         &mixed.cell_labels,
-        &mats,
+        CellRef::Slice(&mats),
         &get_cell,
         &get_bd,
         &get_cd,
@@ -1960,9 +1983,9 @@ pub fn assemble_piezo_static_mixed(
     })
 }
 
-fn assemble_piezo_complex_simplex(
+fn assemble_piezo_complex_simplex_ref(
     mesh: &SimplexMesh,
-    mats: &[PiezoCellMat],
+    mats: CellRef<'_, PiezoCellMat>,
     order: usize,
     plane: Plane,
     thickness: f64,
@@ -1970,7 +1993,8 @@ fn assemble_piezo_complex_simplex(
 ) -> CCsr {
     let d = mesh.dim;
     let n1 = mesh.n_dofs(order);
-    let (n_u_nodes, _u_nodes, node_to_u) = build_u_submesh(n1, mats, &|ci, out| mesh.cell_dofs(ci, order, out));
+    let (n_u_nodes, _u_nodes, node_to_u) =
+        build_u_submesh_ref(n1, &mesh.cell_labels, mats, &|ci, out| mesh.cell_dofs(ci, order, out));
     let n_mech = d * n_u_nodes;
     let n = n_mech + n1;
     let nc = mesh.n_cells();
@@ -1982,36 +2006,45 @@ fn assemble_piezo_complex_simplex(
     let nd = d * nloc;
     let ns = if d == 2 { 3 } else { 6 };
 
-    let chunk_size = 512usize;
-    let nchunks = nc.div_ceil(chunk_size).max(1);
-    let blocks: Vec<CCoo> = par::chunk_map(nchunks, par::worth_parallel(nc), |cid| {
-        let mut coo = CCoo::new(n, n);
-        let mut scratch = Vec::new();
-        let mut u_dofs = Vec::new();
-        let mut p_dofs = Vec::new();
-        let mut grad = vec![0.0; nloc * d];
-        let mut gc = vec![c(0.0, 0.0); nloc * d];
-        let mut bc = vec![c(0.0, 0.0); ns * nd];
-        let mut ke_uu = vec![c(0.0, 0.0); nd * nd];
-        let mut ke_up = vec![c(0.0, 0.0); nd * nloc];
-        let mut ke_pp = vec![c(0.0, 0.0); nloc * nloc];
+    let (ptrs, flat, max_nb) =
+        flatten_piezo_cell_dofs(nc, d, n_u_nodes, n_mech, &node_to_u, &mesh.cell_labels, mats, |ci, out| {
+            mesh.cell_dofs(ci, order, out)
+        });
 
-        let c0 = cid * chunk_size;
-        let c1 = ((cid + 1) * chunk_size).min(nc);
-        for ci in c0..c1 {
-            let mat = &mats[ci];
-            if !mat.mech_active && !mat.elec_active {
-                continue;
-            }
+    struct Scratch {
+        grad: Vec<f64>,
+        gc: Vec<C>,
+        bc: Vec<C>,
+        ke_uu: Vec<C>,
+        ke_up: Vec<C>,
+        ke_pp: Vec<C>,
+    }
+
+    let [k] = assemble_static_sym::<C, 1, _, _, _, _, _>(
+        n,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |ci| ptrs[ci + 1] > ptrs[ci],
+        || Scratch {
+            grad: vec![0.0; nloc * d],
+            gc: vec![c(0.0, 0.0); nloc * d],
+            bc: vec![c(0.0, 0.0); ns * nd],
+            ke_uu: vec![c(0.0, 0.0); nd * nd],
+            ke_up: vec![c(0.0, 0.0); nd * nloc],
+            ke_pp: vec![c(0.0, 0.0); nloc * nloc],
+        },
+        |ci, [ke], s| {
+            let mat = mats.get_cell(&mesh.cell_labels, ci);
             let dom = mesh.cell_labels[ci];
-            ke_uu.fill(c(0.0, 0.0));
-            ke_up.fill(c(0.0, 0.0));
-            ke_pp.fill(c(0.0, 0.0));
+            s.ke_uu.fill(c(0.0, 0.0));
+            s.ke_up.fill(c(0.0, 0.0));
+            s.ke_pp.fill(c(0.0, 0.0));
             let vol_thk = geo.vol[ci] * thk;
             if resolved_pml.contains(dom) {
                 let cv = mesh.cell(ci);
                 for q in 0..re_pml.w.len() {
-                    shape_gradients(&re_pml, &geo, ci, q, &mut grad);
+                    shape_gradients(&re_pml, &geo, ci, q, &mut s.grad);
                     let lam = simplex_barycentric(&re_pml, q, d, order);
                     let mut x_phys = [0.0; 3];
                     for corner in 0..=d {
@@ -2026,59 +2059,59 @@ fn assemble_piezo_complex_simplex(
                         for i in 0..d {
                             let mut acc = c(0.0, 0.0);
                             for k in 0..d {
-                                acc += jac.j_inv[k][i] * grad[a * d + k];
+                                acc += jac.j_inv[k][i] * s.grad[a * d + k];
                             }
-                            gc[a * d + i] = acc;
+                            s.gc[a * d + i] = acc;
                         }
                     }
                     let w_coup = jac.det * (re_pml.w[q] * vol_thk);
                     let w_k = w_coup * loss;
                     accumulate_piezo_qp_complex(
-                        mat, d, plane, nloc, &gc, w_k, w_coup, &mut bc, &mut ke_uu, &mut ke_up, &mut ke_pp,
+                        mat,
+                        d,
+                        plane,
+                        nloc,
+                        &s.gc,
+                        w_k,
+                        w_coup,
+                        &mut s.bc,
+                        &mut s.ke_uu,
+                        &mut s.ke_up,
+                        &mut s.ke_pp,
                     );
                 }
             } else {
                 for q in 0..re.w.len() {
-                    shape_gradients(&re, &geo, ci, q, &mut grad);
+                    shape_gradients(&re, &geo, ci, q, &mut s.grad);
                     for a in 0..nloc * d {
-                        gc[a] = c(grad[a], 0.0);
+                        s.gc[a] = c(s.grad[a], 0.0);
                     }
                     let w = c(re.w[q] * vol_thk, 0.0);
                     accumulate_piezo_qp_complex(
-                        mat, d, plane, nloc, &gc, w, w, &mut bc, &mut ke_uu, &mut ke_up, &mut ke_pp,
+                        mat,
+                        d,
+                        plane,
+                        nloc,
+                        &s.gc,
+                        w,
+                        w,
+                        &mut s.bc,
+                        &mut s.ke_uu,
+                        &mut s.ke_up,
+                        &mut s.ke_pp,
                     );
                 }
             }
-            mesh.cell_dofs(ci, order, &mut scratch);
-            push_piezo_cell_blocks_complex(
-                &mut coo,
-                d,
-                n_u_nodes,
-                n_mech,
-                &node_to_u,
-                &scratch[..nloc],
-                mat,
-                &ke_uu,
-                &ke_up,
-                &ke_pp,
-                &mut u_dofs,
-                &mut p_dofs,
-            );
-        }
-        coo
-    });
-
-    let mut all = CCoo::new(n, n);
-    for blk in blocks {
-        all.extend(&blk);
-    }
-    all.to_csr()
+            pack_piezo_cell_block(mat, nloc, d, &s.ke_uu, &s.ke_up, &s.ke_pp, ke);
+        },
+    );
+    k
 }
 
-fn assemble_piezo_complex_mixed(
+fn assemble_piezo_complex_mixed_ref(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    mats: &[PiezoCellMat],
+    mats: CellRef<'_, PiezoCellMat>,
     plane: Plane,
     thickness: f64,
     resolved_pml: &ResolvedPmlDomains,
@@ -2087,7 +2120,7 @@ fn assemble_piezo_complex_mixed(
     let space = dof_map.space;
     let order = space.order();
     let n1 = dof_map.n_dofs;
-    let (n_u_nodes, _u_nodes, node_to_u) = build_u_submesh(n1, mats, &|ci, out| {
+    let (n_u_nodes, _u_nodes, node_to_u) = build_u_submesh_ref(n1, &mixed.cell_labels, mats, &|ci, out| {
         out.clear();
         out.extend_from_slice(dof_map.cell_dofs(ci));
     });
@@ -2097,29 +2130,42 @@ fn assemble_piezo_complex_mixed(
     let thk = if d == 2 { thickness } else { 1.0 };
     let ns = if d == 2 { 3 } else { 6 };
 
-    let chunk_size = 256usize;
-    let nchunks = nc.div_ceil(chunk_size).max(1);
-    let blocks: Vec<CCoo> = par::chunk_map(nchunks, par::worth_parallel(nc), |cid| {
-        let mut coo = CCoo::new(n, n);
-        let mut vals = Vec::new();
-        let mut dxi = Vec::new();
-        let mut sn = Vec::new();
-        let mut sdn = Vec::new();
-        let mut gc = Vec::new();
-        let mut bc = Vec::new();
-        let mut ke_uu = Vec::new();
-        let mut ke_up = Vec::new();
-        let mut ke_pp = Vec::new();
-        let mut u_dofs = Vec::new();
-        let mut p_dofs = Vec::new();
+    let (ptrs, flat, max_nb) =
+        flatten_piezo_cell_dofs(nc, d, n_u_nodes, n_mech, &node_to_u, &mixed.cell_labels, mats, |ci, out| {
+            out.extend_from_slice(dof_map.cell_dofs(ci))
+        });
 
-        let c0 = cid * chunk_size;
-        let c1 = ((cid + 1) * chunk_size).min(nc);
-        for ci in c0..c1 {
-            let mat = &mats[ci];
-            if !mat.mech_active && !mat.elec_active {
-                continue;
-            }
+    struct Scratch {
+        vals: Vec<f64>,
+        dxi: Vec<[f64; 3]>,
+        sn: Vec<f64>,
+        sdn: Vec<[f64; 3]>,
+        gc: Vec<C>,
+        bc: Vec<C>,
+        ke_uu: Vec<C>,
+        ke_up: Vec<C>,
+        ke_pp: Vec<C>,
+    }
+
+    let [k] = assemble_static_sym::<C, 1, _, _, _, _, _>(
+        n,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |ci| ptrs[ci + 1] > ptrs[ci],
+        || Scratch {
+            vals: Vec::new(),
+            dxi: Vec::new(),
+            sn: Vec::new(),
+            sdn: Vec::new(),
+            gc: Vec::new(),
+            bc: Vec::new(),
+            ke_uu: Vec::new(),
+            ke_up: Vec::new(),
+            ke_pp: Vec::new(),
+        },
+        |ci, [ke], s| {
+            let mat = mats.get_cell(&mixed.cell_labels, ci);
             let dom = mixed.cell_labels[ci];
             let ct = mixed.cell_type(ci);
             let iso = IsoparametricCell::from_mesh(mixed, ci);
@@ -2130,70 +2176,61 @@ fn assemble_piezo_complex_mixed(
             let nloc = cdofs.len();
             let nd = d * nloc;
 
-            gc.resize(nloc * d, c(0.0, 0.0));
-            bc.resize(ns * nd, c(0.0, 0.0));
-            ke_uu.fill(c(0.0, 0.0));
-            ke_uu.resize(nd * nd, c(0.0, 0.0));
-            ke_up.fill(c(0.0, 0.0));
-            ke_up.resize(nd * nloc, c(0.0, 0.0));
-            ke_pp.fill(c(0.0, 0.0));
-            ke_pp.resize(nloc * nloc, c(0.0, 0.0));
+            s.gc.resize(nloc * d, c(0.0, 0.0));
+            s.bc.resize(ns * nd, c(0.0, 0.0));
+            s.ke_uu.clear();
+            s.ke_uu.resize(nd * nd, c(0.0, 0.0));
+            s.ke_up.clear();
+            s.ke_up.resize(nd * nloc, c(0.0, 0.0));
+            s.ke_pp.clear();
+            s.ke_pp.resize(nloc * nloc, c(0.0, 0.0));
 
             for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
-                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
-                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                let jg = iso.eval_into(xi, &mut s.sn, &mut s.sdn);
+                lagrange_shape_into(ct, space, xi, &mut s.vals, &mut s.dxi);
                 let (w_k, w_coup) = if in_pml {
                     let x_w = wafer_point(&jg.x[..d], d);
                     let (jac, loss) = resolved_pml.eval_jacobian(dom, x_w, d, false);
                     for a in 0..nloc {
-                        let gp = jg.map_grad(dxi[a]);
+                        let gp = jg.map_grad(s.dxi[a]);
                         for i in 0..d {
                             let mut acc = c(0.0, 0.0);
                             for k in 0..d {
                                 acc += jac.j_inv[k][i] * grad_k(gp, k);
                             }
-                            gc[a * d + i] = acc;
+                            s.gc[a * d + i] = acc;
                         }
                     }
                     let wc = jac.det * (wq * jg.det.abs() * thk);
                     (wc * loss, wc)
                 } else {
                     for a in 0..nloc {
-                        let gp = jg.map_grad(dxi[a]);
+                        let gp = jg.map_grad(s.dxi[a]);
                         for i in 0..d {
-                            gc[a * d + i] = c(gp[i], 0.0);
+                            s.gc[a * d + i] = c(gp[i], 0.0);
                         }
                     }
                     let w = c(wq * jg.det.abs() * thk, 0.0);
                     (w, w)
                 };
                 accumulate_piezo_qp_complex(
-                    mat, d, plane, nloc, &gc, w_k, w_coup, &mut bc, &mut ke_uu, &mut ke_up, &mut ke_pp,
+                    mat,
+                    d,
+                    plane,
+                    nloc,
+                    &s.gc,
+                    w_k,
+                    w_coup,
+                    &mut s.bc,
+                    &mut s.ke_uu,
+                    &mut s.ke_up,
+                    &mut s.ke_pp,
                 );
             }
-            push_piezo_cell_blocks_complex(
-                &mut coo,
-                d,
-                n_u_nodes,
-                n_mech,
-                &node_to_u,
-                cdofs,
-                mat,
-                &ke_uu,
-                &ke_up,
-                &ke_pp,
-                &mut u_dofs,
-                &mut p_dofs,
-            );
-        }
-        coo
-    });
-
-    let mut all = CCoo::new(n, n);
-    for blk in blocks {
-        all.extend(&blk);
-    }
-    all.to_csr()
+            pack_piezo_cell_block(mat, nloc, d, &s.ke_uu, &s.ke_up, &s.ke_pp, ke);
+        },
+    );
+    k
 }
 
 #[inline]
@@ -2201,16 +2238,15 @@ fn grad_k(gp: [f64; 3], k: usize) -> f64 {
     gp[k]
 }
 
-fn assemble_pml_mass_simplex(
+fn assemble_pml_mass_simplex_ref(
     mesh: &SimplexMesh,
-    rho: &[f64],
+    rho: CellRef<'_, f64>,
     order: usize,
     thickness: f64,
     resolved_pml: &ResolvedPmlDomains,
 ) -> CCsr {
     let d = mesh.dim;
     let n1 = mesh.n_dofs(order);
-    let n = d * n1;
     let thk = if d == 2 { thickness } else { 1.0 };
     let rm = RefElement::new(d, order, 2 * order);
     let re_pml = RefElement::new(d, order, 2 * order + 2);
@@ -2227,23 +2263,24 @@ fn assemble_pml_mass_simplex(
     }
 
     let nc = mesh.n_cells();
-    let chunk_size = 512usize;
-    let nchunks = nc.div_ceil(chunk_size).max(1);
-    let blocks = par::chunk_map(nchunks, par::worth_parallel(nc), |cid| {
-        let mut mc = CCoo::new(n, n);
-        let mut scratch = Vec::new();
-        let mut me = vec![c(0.0, 0.0); nloc * nloc];
-        let c0 = cid * chunk_size;
-        let c1 = ((cid + 1) * chunk_size).min(nc);
-        for ci in c0..c1 {
-            if rho[ci] <= 0.0 {
-                continue;
-            }
+    let (ptrs, flat, max_nb) = flatten_u32_dofs(nc, |ci, out| {
+        let mut cdofs = Vec::new();
+        mesh.cell_dofs(ci, order, &mut cdofs);
+        out.extend(cdofs[..nloc].iter().map(|&gd| u32::try_from(gd).expect("PML mass DOF overflows u32")));
+    });
+
+    let [m1] = assemble_static_sym::<C, 1, _, _, _, _, _>(
+        n1,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |ci| *rho.get_cell(&mesh.cell_labels, ci) > 0.0,
+        || (),
+        |ci, [me], _| {
+            let rho_c = *rho.get_cell(&mesh.cell_labels, ci);
             let dom = mesh.cell_labels[ci];
             let vol_thk = geo.vol[ci] * thk;
-            mesh.cell_dofs(ci, order, &mut scratch);
             if resolved_pml.contains(dom) {
-                me.fill(c(0.0, 0.0));
                 let cv = mesh.cell(ci);
                 for q in 0..re_pml.w.len() {
                     let lam = simplex_barycentric(&re_pml, q, d, order);
@@ -2256,36 +2293,29 @@ fn assemble_pml_mass_simplex(
                     }
                     let x_w = wafer_point(&x_phys[..d], d);
                     let (jac, _) = resolved_pml.eval_jacobian(dom, x_w, d, false);
-                    let w_m = jac.det * (re_pml.w[q] * vol_thk * rho[ci]);
+                    let w_m = jac.det * (re_pml.w[q] * vol_thk * rho_c);
                     for a in 0..nloc {
-                        for b in 0..nloc {
+                        for b in a..nloc {
                             me[a * nloc + b] += w_m * (re_pml.n[q][a] * re_pml.n[q][b]);
                         }
                     }
                 }
+                mirror_upper_c(nloc, me);
             } else {
                 for a in 0..nloc * nloc {
-                    me[a] = c(rho[ci] * vol_thk * mloc[a], 0.0);
+                    me[a] = c(rho_c * vol_thk * mloc[a], 0.0);
                 }
             }
-            for comp in 0..d {
-                let dofs: Vec<usize> = scratch[..nloc].iter().map(|&x| x + comp * n1).collect();
-                mc.push_block(&dofs, &dofs, &me);
-            }
-        }
-        mc
-    });
-    let mut all = CCoo::new(n, n);
-    for b in blocks {
-        all.extend(&b);
-    }
-    all.to_csr()
+        },
+    );
+    let blocks: Vec<&CCsr> = (0..d).map(|_| &m1).collect();
+    CCsr::block_diag(&blocks)
 }
 
-fn assemble_pml_mass_mixed(
+fn assemble_pml_mass_mixed_ref(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    rho: &[f64],
+    rho: CellRef<'_, f64>,
     thickness: f64,
     resolved_pml: &ResolvedPmlDomains,
 ) -> CCsr {
@@ -2293,62 +2323,57 @@ fn assemble_pml_mass_mixed(
     let space = dof_map.space;
     let order = space.order();
     let n1 = dof_map.n_dofs;
-    let n = d * n1;
     let thk = if d == 2 { thickness } else { 1.0 };
     let nc = mixed.n_cells();
-    let chunk_size = 256usize;
-    let nchunks = nc.div_ceil(chunk_size).max(1);
-    let blocks = par::chunk_map(nchunks, par::worth_parallel(nc), |cid| {
-        let mut mc = CCoo::new(n, n);
-        let mut vals = Vec::new();
-        let mut dxi = Vec::new();
-        let mut sn = Vec::new();
-        let mut sdn = Vec::new();
-        let mut me = Vec::new();
-        let c0 = cid * chunk_size;
-        let c1 = ((cid + 1) * chunk_size).min(nc);
-        for ci in c0..c1 {
-            if rho[ci] <= 0.0 {
-                continue;
-            }
+
+    let (ptrs, flat, max_nb) = flatten_u32_dofs(nc, |ci, out| {
+        out.extend(dof_map.cell_dofs(ci).iter().map(|&gd| u32::try_from(gd).expect("PML mass DOF overflows u32")));
+    });
+
+    struct Scratch {
+        vals: Vec<f64>,
+        dxi: Vec<[f64; 3]>,
+        sn: Vec<f64>,
+        sdn: Vec<[f64; 3]>,
+    }
+
+    let [m1] = assemble_static_sym::<C, 1, _, _, _, _, _>(
+        n1,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |ci| *rho.get_cell(&mixed.cell_labels, ci) > 0.0,
+        || Scratch { vals: Vec::new(), dxi: Vec::new(), sn: Vec::new(), sdn: Vec::new() },
+        |ci, [me], s| {
+            let rho_c = *rho.get_cell(&mixed.cell_labels, ci);
             let dom = mixed.cell_labels[ci];
             let ct = mixed.cell_type(ci);
             let iso = IsoparametricCell::from_mesh(mixed, ci);
             let in_pml = resolved_pml.contains(dom);
             let deg = if in_pml || iso.curved { 2 * order + 4 } else { 2 * order + 2 };
             let rule = quad_rule_mixed(ct, deg);
-            let cdofs = dof_map.cell_dofs(ci);
-            let nloc = cdofs.len();
-            me.fill(c(0.0, 0.0));
-            me.resize(nloc * nloc, c(0.0, 0.0));
+            let nloc = dof_map.cell_dofs(ci).len();
             for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
-                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
-                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                let jg = iso.eval_into(xi, &mut s.sn, &mut s.sdn);
+                lagrange_shape_into(ct, space, xi, &mut s.vals, &mut s.dxi);
                 let w_m = if in_pml {
                     let x_w = wafer_point(&jg.x[..d], d);
                     let (jac, _) = resolved_pml.eval_jacobian(dom, x_w, d, false);
-                    jac.det * (wq * jg.det.abs() * thk * rho[ci])
+                    jac.det * (wq * jg.det.abs() * thk * rho_c)
                 } else {
-                    c(wq * jg.det.abs() * thk * rho[ci], 0.0)
+                    c(wq * jg.det.abs() * thk * rho_c, 0.0)
                 };
                 for a in 0..nloc {
-                    for b in 0..nloc {
-                        me[a * nloc + b] += w_m * (vals[a] * vals[b]);
+                    for b in a..nloc {
+                        me[a * nloc + b] += w_m * (s.vals[a] * s.vals[b]);
                     }
                 }
             }
-            for comp in 0..d {
-                let dofs: Vec<usize> = cdofs.iter().map(|&x| x + comp * n1).collect();
-                mc.push_block(&dofs, &dofs, &me);
-            }
-        }
-        mc
-    });
-    let mut all = CCoo::new(n, n);
-    for b in blocks {
-        all.extend(&b);
-    }
-    all.to_csr()
+            mirror_upper_c(nloc, me);
+        },
+    );
+    let blocks: Vec<&CCsr> = (0..d).map(|_| &m1).collect();
+    CCsr::block_diag(&blocks)
 }
 
 #[inline]
@@ -2386,7 +2411,7 @@ fn mirror_upper_c(n: usize, ke: &mut [C]) {
 
 pub(crate) fn assemble_pml_viscous_simplex(
     mesh: &SimplexMesh,
-    eta6: &[M6],
+    eta6: CellRef<'_, M6>,
     order: usize,
     plane: Plane,
     thickness: f64,
@@ -2403,31 +2428,40 @@ pub(crate) fn assemble_pml_viscous_simplex(
     let nd = d * nloc;
     let ns = if d == 2 { 3 } else { 6 };
     let nc = mesh.n_cells();
-    let chunk_size = 512usize;
-    let nchunks = nc.div_ceil(chunk_size).max(1);
 
-    let blocks = par::chunk_map(nchunks, par::worth_parallel(nc), |cid| {
-        let mut coo = CCoo::new(n, n);
-        let mut scratch = Vec::new();
-        let mut full = Vec::with_capacity(nd);
-        let mut grad = vec![0.0; nloc * d];
-        let mut gc = vec![c(0.0, 0.0); nloc * d];
-        let mut bc = vec![c(0.0, 0.0); ns * nd];
-        let mut ke = vec![c(0.0, 0.0); nd * nd];
-        let c0 = cid * chunk_size;
-        let c1 = ((cid + 1) * chunk_size).min(nc);
-        for ci in c0..c1 {
-            if eta6[ci].iter().flatten().all(|&v| v == 0.0) {
-                continue;
-            }
+    let (ptrs, flat, max_nb) = flatten_u32_dofs(nc, |ci, out| {
+        let mut cdofs = Vec::new();
+        mesh.cell_dofs(ci, order, &mut cdofs);
+        out.reserve(d * nloc);
+        for comp in 0..d {
+            out.extend(
+                cdofs[..nloc].iter().map(|&gd| u32::try_from(gd + comp * n1).expect("viscous DOF overflows u32")),
+            );
+        }
+    });
+
+    struct Scratch {
+        grad: Vec<f64>,
+        gc: Vec<C>,
+        bc: Vec<C>,
+    }
+
+    let [k] = assemble_static_sym::<C, 1, _, _, _, _, _>(
+        n,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |ci| eta6.get_cell(&mesh.cell_labels, ci).iter().flatten().any(|&v| v != 0.0),
+        || Scratch { grad: vec![0.0; nloc * d], gc: vec![c(0.0, 0.0); nloc * d], bc: vec![c(0.0, 0.0); ns * nd] },
+        |ci, [ke], s| {
             let dom = mesh.cell_labels[ci];
-            let dm = crate::solid::d_matrix(&eta6[ci], d, plane);
+            let mut dm = [0.0_f64; 36];
+            let ns_eff = d_matrix_into(eta6.get_cell(&mesh.cell_labels, ci), d, plane, &mut dm);
             let vol_thk = geo.vol[ci] * thk;
-            ke.fill(c(0.0, 0.0));
             if resolved_pml.contains(dom) {
                 let cv = mesh.cell(ci);
                 for q in 0..re_pml.w.len() {
-                    shape_gradients(&re_pml, &geo, ci, q, &mut grad);
+                    shape_gradients(&re_pml, &geo, ci, q, &mut s.grad);
                     let lam = simplex_barycentric(&re_pml, q, d, order);
                     let mut x_phys = [0.0; 3];
                     for corner in 0..=d {
@@ -2442,46 +2476,34 @@ pub(crate) fn assemble_pml_viscous_simplex(
                         for i in 0..d {
                             let mut acc = c(0.0, 0.0);
                             for k in 0..d {
-                                acc += jac.j_inv[k][i] * grad[a * d + k];
+                                acc += jac.j_inv[k][i] * s.grad[a * d + k];
                             }
-                            gc[a * d + i] = acc;
+                            s.gc[a * d + i] = acc;
                         }
                     }
                     let w_eta = jac.det * (re_pml.w[q] * vol_thk);
-                    accumulate_viscous_qp_complex(&dm, ns, d, nloc, &gc, w_eta, &mut bc, &mut ke);
+                    accumulate_viscous_qp_complex(&dm, ns_eff, d, nloc, &s.gc, w_eta, &mut s.bc, ke);
                 }
             } else {
                 for q in 0..re.w.len() {
-                    shape_gradients(&re, &geo, ci, q, &mut grad);
+                    shape_gradients(&re, &geo, ci, q, &mut s.grad);
                     for a in 0..nloc * d {
-                        gc[a] = c(grad[a], 0.0);
+                        s.gc[a] = c(s.grad[a], 0.0);
                     }
                     let w_k = c(re.w[q] * vol_thk, 0.0);
-                    accumulate_viscous_qp_complex(&dm, ns, d, nloc, &gc, w_k, &mut bc, &mut ke);
+                    accumulate_viscous_qp_complex(&dm, ns_eff, d, nloc, &s.gc, w_k, &mut s.bc, ke);
                 }
             }
-            mirror_upper_c(nd, &mut ke);
-            mesh.cell_dofs(ci, order, &mut scratch);
-            full.clear();
-            for comp in 0..d {
-                full.extend(scratch[..nloc].iter().map(|&gd| gd + comp * n1));
-            }
-            coo.push_block(&full, &full, &ke);
-        }
-        coo
-    });
-
-    let mut all = CCoo::new(n, n);
-    for b in blocks {
-        all.extend(&b);
-    }
-    all.to_csr()
+            mirror_upper_c(nd, ke);
+        },
+    );
+    k
 }
 
 pub(crate) fn assemble_pml_viscous_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    eta6: &[M6],
+    eta6: CellRef<'_, M6>,
     plane: Plane,
     thickness: f64,
     resolved_pml: &ResolvedPmlDomains,
@@ -2492,28 +2514,42 @@ pub(crate) fn assemble_pml_viscous_mixed(
     let n1 = dof_map.n_dofs;
     let n = d * n1;
     let thk = if d == 2 { thickness } else { 1.0 };
-    let ns = if d == 2 { 3 } else { 6 };
     let nc = mixed.n_cells();
-    let chunk_size = 256usize;
-    let nchunks = nc.div_ceil(chunk_size).max(1);
 
-    let blocks = par::chunk_map(nchunks, par::worth_parallel(nc), |cid| {
-        let mut coo = CCoo::new(n, n);
-        let mut vals = Vec::new();
-        let mut dxi = Vec::new();
-        let mut sn = Vec::new();
-        let mut sdn = Vec::new();
-        let mut grad = Vec::new();
-        let mut gc = Vec::new();
-        let mut bc = Vec::new();
-        let mut ke = Vec::new();
-        let mut full = Vec::new();
-        let c0 = cid * chunk_size;
-        let c1 = ((cid + 1) * chunk_size).min(nc);
-        for ci in c0..c1 {
-            if eta6[ci].iter().flatten().all(|&v| v == 0.0) {
-                continue;
-            }
+    let (ptrs, flat, max_nb) = flatten_u32_dofs(nc, |ci, out| {
+        let cdofs = dof_map.cell_dofs(ci);
+        out.reserve(d * cdofs.len());
+        for comp in 0..d {
+            out.extend(cdofs.iter().map(|&gd| u32::try_from(gd + comp * n1).expect("viscous DOF overflows u32")));
+        }
+    });
+
+    struct Scratch {
+        vals: Vec<f64>,
+        dxi: Vec<[f64; 3]>,
+        sn: Vec<f64>,
+        sdn: Vec<[f64; 3]>,
+        grad: Vec<f64>,
+        gc: Vec<C>,
+        bc: Vec<C>,
+    }
+
+    let [k] = assemble_static_sym::<C, 1, _, _, _, _, _>(
+        n,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |ci| eta6.get_cell(&mixed.cell_labels, ci).iter().flatten().any(|&v| v != 0.0),
+        || Scratch {
+            vals: Vec::new(),
+            dxi: Vec::new(),
+            sn: Vec::new(),
+            sdn: Vec::new(),
+            grad: Vec::new(),
+            gc: Vec::new(),
+            bc: Vec::new(),
+        },
+        |ci, [ke], s| {
             let dom = mixed.cell_labels[ci];
             let ct = mixed.cell_type(ci);
             let iso = IsoparametricCell::from_mesh(mixed, ci);
@@ -2523,18 +2559,18 @@ pub(crate) fn assemble_pml_viscous_mixed(
             let cdofs = dof_map.cell_dofs(ci);
             let nloc = cdofs.len();
             let nd = d * nloc;
-            let dm = crate::solid::d_matrix(&eta6[ci], d, plane);
-            grad.resize(nloc * d, 0.0);
-            gc.resize(nloc * d, c(0.0, 0.0));
-            bc.resize(ns * nd, c(0.0, 0.0));
-            ke.clear();
-            ke.resize(nd * nd, c(0.0, 0.0));
+            let mut dm = [0.0_f64; 36];
+            let ns = d_matrix_into(eta6.get_cell(&mixed.cell_labels, ci), d, plane, &mut dm);
+
+            s.grad.resize(nloc * d, 0.0);
+            s.gc.resize(nloc * d, c(0.0, 0.0));
+            s.bc.resize(ns * nd, c(0.0, 0.0));
             for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
-                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
-                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                let jg = iso.eval_into(xi, &mut s.sn, &mut s.sdn);
+                lagrange_shape_into(ct, space, xi, &mut s.vals, &mut s.dxi);
                 for a in 0..nloc {
-                    let gp = jg.map_grad(dxi[a]);
-                    grad[a * d..a * d + d].copy_from_slice(&gp[..d]);
+                    let gp = jg.map_grad(s.dxi[a]);
+                    s.grad[a * d..a * d + d].copy_from_slice(&gp[..d]);
                 }
                 let w_eta = if in_pml {
                     let x_w = wafer_point(&jg.x[..d], d);
@@ -2543,44 +2579,33 @@ pub(crate) fn assemble_pml_viscous_mixed(
                         for i in 0..d {
                             let mut acc = c(0.0, 0.0);
                             for k in 0..d {
-                                acc += jac.j_inv[k][i] * grad[a * d + k];
+                                acc += jac.j_inv[k][i] * s.grad[a * d + k];
                             }
-                            gc[a * d + i] = acc;
+                            s.gc[a * d + i] = acc;
                         }
                     }
                     jac.det * (wq * jg.det.abs() * thk)
                 } else {
                     for a in 0..nloc * d {
-                        gc[a] = c(grad[a], 0.0);
+                        s.gc[a] = c(s.grad[a], 0.0);
                     }
                     c(wq * jg.det.abs() * thk, 0.0)
                 };
-                accumulate_viscous_qp_complex(&dm, ns, d, nloc, &gc, w_eta, &mut bc, &mut ke);
+                accumulate_viscous_qp_complex(&dm, ns, d, nloc, &s.gc, w_eta, &mut s.bc, ke);
             }
-            mirror_upper_c(nd, &mut ke);
-            full.clear();
-            for comp in 0..d {
-                full.extend(cdofs.iter().map(|&gd| gd + comp * n1));
-            }
-            coo.push_block(&full, &full, &ke);
-        }
-        coo
-    });
-
-    let mut all = CCoo::new(n, n);
-    for b in blocks {
-        all.extend(&b);
-    }
-    all.to_csr()
+            mirror_upper_c(nd, ke);
+        },
+    );
+    k
 }
 
 #[allow(clippy::too_many_arguments)]
-fn assemble_damping_mech_simplex(
+fn assemble_damping_mech_simplex_ref(
     mesh: &SimplexMesh,
     spec: &Problem,
     constraints: &PiezoConstraints,
-    mats: &[PiezoCellMat],
-    rho: &[f64],
+    mats: CellRef<'_, PiezoCellMat>,
+    rho: CellRef<'_, f64>,
     lrb_labels: &[i32],
     has_visc: bool,
     any_pml: bool,
@@ -2590,11 +2615,22 @@ fn assemble_damping_mech_simplex(
     let thk = if d == 2 { spec.thickness } else { 1.0 };
     let mut c_uu_c = CCsr::zeros(constraints.n_mech, constraints.n_mech);
     if has_visc {
-        let eta_wafer: Vec<_> = mats.iter().map(|m| m.eta).collect();
+        let eta_tbl: Option<DomainTable<M6>> = match mats {
+            CellRef::Domain(tbl) => Some(tbl.map(|m| m.eta)),
+            CellRef::Slice(_) => None,
+        };
+        let eta_vec: Vec<M6> = match mats {
+            CellRef::Domain(_) => Vec::new(),
+            CellRef::Slice(s) => s.iter().map(|m| m.eta).collect(),
+        };
+        let eta_ref = match &eta_tbl {
+            Some(tbl) => CellRef::Domain(tbl),
+            None => CellRef::Slice(&eta_vec),
+        };
         let cv = if any_pml {
             constraints.restrict_mech_csr(&assemble_pml_viscous_simplex(
                 mesh,
-                &eta_wafer,
+                eta_ref,
                 spec.order,
                 spec.plane,
                 spec.thickness,
@@ -2602,20 +2638,23 @@ fn assemble_damping_mech_simplex(
             ))
         } else {
             constraints
-                .restrict_mech_csr(&crate::solid::assemble_solid(
-                    mesh,
-                    &eta_wafer,
-                    spec.order,
-                    spec.plane,
-                    spec.thickness,
-                ))
+                .restrict_mech_csr(&assemble_solid_ref(mesh, eta_ref, spec.order, spec.plane, spec.thickness))
                 .to_complex()
         };
         c_uu_c = CCsr::axpby(c(1.0, 0.0), &c_uu_c, c(1.0, 0.0), &cv);
     }
     if !lrb_labels.is_empty() {
-        let c6_arr: Vec<_> = mats.iter().map(|m| m.c6).collect();
-        let cl = constraints.restrict_mech_csr(&damping_matrix(mesh, &c6_arr, rho, lrb_labels, spec.order, d));
+        let nc = mesh.cell_labels.len();
+        let c6_arr: Vec<M6> = (0..nc).map(|ci| mats.get_cell(&mesh.cell_labels, ci).c6).collect();
+        let rho_owned: Vec<f64>;
+        let rho_arr: &[f64] = match rho {
+            CellRef::Slice(s) => s,
+            CellRef::Domain(t) => {
+                rho_owned = t.to_cell_vec(&mesh.cell_labels);
+                &rho_owned
+            }
+        };
+        let cl = constraints.restrict_mech_csr(&damping_matrix(mesh, &c6_arr, rho_arr, lrb_labels, spec.order, d));
         let cl_sc = if d == 2 { thk } else { 1.0 };
         c_uu_c = CCsr::axpby(c(1.0, 0.0), &c_uu_c, c(cl_sc, 0.0), &cl.to_complex());
     }
@@ -2623,13 +2662,13 @@ fn assemble_damping_mech_simplex(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn assemble_damping_mech_mixed(
+fn assemble_damping_mech_mixed_ref(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
     spec: &Problem,
     constraints: &PiezoConstraints,
-    mats: &[PiezoCellMat],
-    rho: &[f64],
+    mats: CellRef<'_, PiezoCellMat>,
+    rho: CellRef<'_, f64>,
     lrb_labels: &[i32],
     has_visc: bool,
     any_pml: bool,
@@ -2639,32 +2678,47 @@ fn assemble_damping_mech_mixed(
     let thk = if d == 2 { spec.thickness } else { 1.0 };
     let mut c_uu_c = CCsr::zeros(constraints.n_mech, constraints.n_mech);
     if has_visc {
-        let eta_wafer: Vec<_> = mats.iter().map(|m| m.eta).collect();
+        let eta_tbl: Option<DomainTable<M6>> = match mats {
+            CellRef::Domain(tbl) => Some(tbl.map(|m| m.eta)),
+            CellRef::Slice(_) => None,
+        };
+        let eta_vec: Vec<M6> = match mats {
+            CellRef::Domain(_) => Vec::new(),
+            CellRef::Slice(s) => s.iter().map(|m| m.eta).collect(),
+        };
+        let eta_ref = match &eta_tbl {
+            Some(tbl) => CellRef::Domain(tbl),
+            None => CellRef::Slice(&eta_vec),
+        };
         let cv = if any_pml {
             constraints.restrict_mech_csr(&assemble_pml_viscous_mixed(
                 mixed,
                 dof_map,
-                &eta_wafer,
+                eta_ref,
                 spec.plane,
                 spec.thickness,
                 resolved_pml,
             ))
         } else {
             constraints
-                .restrict_mech_csr(&crate::solid::assemble_solid_mixed(
-                    mixed,
-                    dof_map,
-                    &eta_wafer,
-                    spec.plane,
-                    spec.thickness,
-                ))
+                .restrict_mech_csr(&assemble_solid_mixed_ref(mixed, dof_map, eta_ref, spec.plane, spec.thickness))
                 .to_complex()
         };
         c_uu_c = CCsr::axpby(c(1.0, 0.0), &c_uu_c, c(1.0, 0.0), &cv);
     }
     if !lrb_labels.is_empty() {
-        let c6_arr: Vec<_> = mats.iter().map(|m| m.c6).collect();
-        let cl = constraints.restrict_mech_csr(&damping_matrix_mixed(mixed, dof_map, &c6_arr, rho, lrb_labels, d, thk));
+        let nc = mixed.cell_labels.len();
+        let c6_arr: Vec<M6> = (0..nc).map(|ci| mats.get_cell(&mixed.cell_labels, ci).c6).collect();
+        let rho_owned: Vec<f64>;
+        let rho_arr: &[f64] = match rho {
+            CellRef::Slice(s) => s,
+            CellRef::Domain(t) => {
+                rho_owned = t.to_cell_vec(&mixed.cell_labels);
+                &rho_owned
+            }
+        };
+        let cl =
+            constraints.restrict_mech_csr(&damping_matrix_mixed(mixed, dof_map, &c6_arr, rho_arr, lrb_labels, d, thk));
         c_uu_c = CCsr::axpby(c(1.0, 0.0), &c_uu_c, c(1.0, 0.0), &cl.to_complex());
     }
     c_uu_c
@@ -2748,7 +2802,7 @@ pub fn assemble_piezo_eigen_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resul
         n1,
         spec,
         &mesh.cell_labels,
-        &mats,
+        CellRef::Slice(&mats),
         &get_cell,
         &get_bd,
         &get_cd,
@@ -2787,10 +2841,23 @@ pub fn assemble_piezo_eigen_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resul
         let k_pu_r = sub_csr(&kr, n_u_red, n_tot_red, 0, n_u_red);
         (Some(kf), Some(kr), Some(mr), None, None, None, None, Some(k_pp_r), None, Some(k_pu_r), None)
     } else {
-        let kf_c = assemble_piezo_complex_simplex(mesh, &mats, order, spec.plane, spec.thickness, &resolved_pml);
+        let kf_c = assemble_piezo_complex_simplex_ref(
+            mesh,
+            CellRef::Slice(&mats),
+            order,
+            spec.plane,
+            spec.thickness,
+            &resolved_pml,
+        );
         let kr_c = congruence_fast(&constraints.red_all, &kf_c);
         let m_uu_c = if any_pml {
-            constraints.restrict_mech_csr(&assemble_pml_mass_simplex(mesh, &rho, order, spec.thickness, &resolved_pml))
+            constraints.restrict_mech_csr(&assemble_pml_mass_simplex_ref(
+                mesh,
+                CellRef::Slice(&rho),
+                order,
+                spec.thickness,
+                &resolved_pml,
+            ))
         } else {
             let rho_t: Vec<f64> = rho.iter().map(|&r| r * thk).collect();
             let m1 = constraints.restrict_scalar_csr(&assemble_mass(mesh, order, &rho_t));
@@ -2800,12 +2867,12 @@ pub fn assemble_piezo_eigen_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resul
         let mr_c = congruence_fast(&constraints.red_u, &m_uu_c);
 
         let c_uu_red_c = if has_damping {
-            let c_uu_c = assemble_damping_mech_simplex(
+            let c_uu_c = assemble_damping_mech_simplex_ref(
                 mesh,
                 spec,
                 &constraints,
-                &mats,
-                &rho,
+                CellRef::Slice(&mats),
+                CellRef::Slice(&rho),
                 &lrb_labels,
                 has_visc,
                 any_pml,
@@ -2913,7 +2980,7 @@ pub fn assemble_piezo_eigen_mixed(
         n1,
         spec,
         &mixed.cell_labels,
-        &mats,
+        CellRef::Slice(&mats),
         &get_cell,
         &get_bd,
         &get_cd,
@@ -2962,10 +3029,23 @@ pub fn assemble_piezo_eigen_mixed(
         let k_pu_r = sub_csr(&kr, n_u_red, n_tot_red, 0, n_u_red);
         (Some(kf), Some(kr), Some(mr), None, None, None, None, Some(k_pp_r), None, Some(k_pu_r), None)
     } else {
-        let kf_c = assemble_piezo_complex_mixed(mixed, dof_map, &mats, spec.plane, spec.thickness, &resolved_pml);
+        let kf_c = assemble_piezo_complex_mixed_ref(
+            mixed,
+            dof_map,
+            CellRef::Slice(&mats),
+            spec.plane,
+            spec.thickness,
+            &resolved_pml,
+        );
         let kr_c = congruence_fast(&constraints.red_all, &kf_c);
         let m_uu_c = if any_pml {
-            constraints.restrict_mech_csr(&assemble_pml_mass_mixed(mixed, dof_map, &rho, spec.thickness, &resolved_pml))
+            constraints.restrict_mech_csr(&assemble_pml_mass_mixed_ref(
+                mixed,
+                dof_map,
+                CellRef::Slice(&rho),
+                spec.thickness,
+                &resolved_pml,
+            ))
         } else {
             let rho_t: Vec<f64> = rho.iter().map(|&r| r * thk).collect();
             let m1 = constraints.restrict_scalar_csr(&assemble_mass_mixed(mixed, dof_map, &rho_t));
@@ -2975,13 +3055,13 @@ pub fn assemble_piezo_eigen_mixed(
         let mr_c = congruence_fast(&constraints.red_u, &m_uu_c);
 
         let c_uu_red_c = if has_damping {
-            let c_uu_c = assemble_damping_mech_mixed(
+            let c_uu_c = assemble_damping_mech_mixed_ref(
                 mixed,
                 dof_map,
                 spec,
                 &constraints,
-                &mats,
-                &rho,
+                CellRef::Slice(&mats),
+                CellRef::Slice(&rho),
                 &lrb_labels,
                 has_visc,
                 any_pml,
@@ -3072,8 +3152,8 @@ pub(crate) fn assemble_piezo_driven_simplex(mesh: &SimplexMesh, spec: &Problem) 
     let n1 = mesh.n_dofs(order);
     let thk = if d == 2 { spec.thickness } else { 1.0 };
 
-    let (_by_dom, mats) = resolve_piezo_mats_simplex(mesh, spec, true)?;
-    let rho: Vec<f64> = mats.iter().map(|m| m.rho).collect();
+    let (by_dom, mat_tbl) = resolve_piezo_table_simplex(mesh, spec, true)?;
+    let rho_tbl = mat_tbl.map(|m| m.rho);
     let resolved_pml = ResolvedPmlDomains::from_simplex(mesh, spec, false, f_ref)?;
     let any_pml = !resolved_pml.domains.is_empty();
     let lrb_labels: Vec<i32> = spec
@@ -3082,9 +3162,10 @@ pub(crate) fn assemble_piezo_driven_simplex(mesh: &SimplexMesh, spec: &Problem) 
         .filter(|b| matches!(b.kind, BcKind::LowReflecting))
         .flat_map(|b| b.labels.iter().copied())
         .collect();
-    let has_visc = mats.iter().any(|m| m.mech_active && m.eta.iter().flatten().any(|&v| v != 0.0));
+    let has_visc = by_dom.values().any(|m| m.mech_active && m.eta.iter().flatten().any(|&v| v != 0.0));
     let has_damping = has_visc || !lrb_labels.is_empty();
-    let has_dielectric_loss = mats.iter().any(|m| m.elec_active && m.eps_im.iter().flatten().any(|&v| v.abs() > 0.0));
+    let has_dielectric_loss =
+        by_dom.values().any(|m| m.elec_active && m.eps_im.iter().flatten().any(|&v| v.abs() > 0.0));
     let has_periodic = !spec.periodic.is_empty();
     let is_complex = any_pml || has_dielectric_loss || has_damping || has_periodic;
 
@@ -3107,7 +3188,7 @@ pub(crate) fn assemble_piezo_driven_simplex(mesh: &SimplexMesh, spec: &Problem) 
         n1,
         spec,
         &mesh.cell_labels,
-        &mats,
+        CellRef::Domain(&mat_tbl),
         &get_cell,
         &get_bd,
         &get_cd,
@@ -3121,27 +3202,41 @@ pub(crate) fn assemble_piezo_driven_simplex(mesh: &SimplexMesh, spec: &Problem) 
     }
 
     let k_full = if any_pml || has_dielectric_loss {
-        assemble_piezo_complex_simplex(mesh, &mats, order, spec.plane, spec.thickness, &resolved_pml)
+        assemble_piezo_complex_simplex_ref(
+            mesh,
+            CellRef::Domain(&mat_tbl),
+            order,
+            spec.plane,
+            spec.thickness,
+            &resolved_pml,
+        )
     } else {
-        assemble_piezo_real_simplex(mesh, &mats, order, spec.plane, spec.thickness).to_complex()
+        assemble_piezo_real_simplex_ref(mesh, CellRef::Domain(&mat_tbl), order, spec.plane, spec.thickness).to_complex()
     };
 
+    let nc = mesh.n_cells();
     let m_uu_full = if any_pml {
-        constraints.restrict_mech_csr(&assemble_pml_mass_simplex(mesh, &rho, order, spec.thickness, &resolved_pml))
+        constraints.restrict_mech_csr(&assemble_pml_mass_simplex_ref(
+            mesh,
+            CellRef::Domain(&rho_tbl),
+            order,
+            spec.thickness,
+            &resolved_pml,
+        ))
     } else {
-        let rho_t: Vec<f64> = rho.iter().map(|&r| r * thk).collect();
+        let rho_t: Vec<f64> = (0..nc).map(|ci| *rho_tbl.get_cell(&mesh.cell_labels, ci) * thk).collect();
         let m1 = constraints.restrict_scalar_csr(&assemble_mass(mesh, order, &rho_t));
         let blocks: Vec<&RCsr> = (0..d).map(|_| &m1).collect();
         RCsr::block_diag(&blocks).to_complex()
     };
 
     let c_uu_full = if has_damping {
-        Some(assemble_damping_mech_simplex(
+        Some(assemble_damping_mech_simplex_ref(
             mesh,
             spec,
             &constraints,
-            &mats,
-            &rho,
+            CellRef::Domain(&mat_tbl),
+            CellRef::Domain(&rho_tbl),
             &lrb_labels,
             has_visc,
             any_pml,
@@ -3151,11 +3246,12 @@ pub(crate) fn assemble_piezo_driven_simplex(mesh: &SimplexMesh, spec: &Problem) 
         None
     };
 
-    let pml_cells: Vec<bool> = (0..mesh.n_cells()).map(|ci| resolved_pml.contains(mesh.cell_labels[ci])).collect();
-    let has_interior = pml_cells.iter().zip(&rho).any(|(&p, &r)| !p && r > 0.0);
+    let has_interior = (0..nc)
+        .any(|ci| !resolved_pml.contains(mesh.cell_labels[ci]) && *rho_tbl.get_cell(&mesh.cell_labels, ci) > 0.0);
     let (m1_phys_all, m1_phys_pml) = if any_pml {
-        let rho_all_t: Vec<f64> = rho.iter().map(|&r| r * thk).collect();
-        let rho_pml_t: Vec<f64> = rho.iter().zip(&pml_cells).map(|(&r, &p)| if p { r * thk } else { 0.0 }).collect();
+        let rho_all_t: Vec<f64> = (0..nc).map(|ci| *rho_tbl.get_cell(&mesh.cell_labels, ci) * thk).collect();
+        let rho_pml_t: Vec<f64> =
+            (0..nc).map(|ci| if resolved_pml.contains(mesh.cell_labels[ci]) { rho_all_t[ci] } else { 0.0 }).collect();
         (Some(assemble_mass(mesh, order, &rho_all_t)), Some(assemble_mass(mesh, order, &rho_pml_t)))
     } else {
         (None, None)
@@ -3191,8 +3287,8 @@ pub(crate) fn assemble_piezo_driven_mixed(
     let n1 = dof_map.n_dofs;
     let thk = if d == 2 { spec.thickness } else { 1.0 };
 
-    let (by_dom, mats) = resolve_piezo_mats_mixed(mixed, spec, true)?;
-    let rho: Vec<f64> = mats.iter().map(|m| m.rho).collect();
+    let (by_dom, mat_tbl) = resolve_piezo_table_mixed(mixed, spec, true)?;
+    let rho_tbl = mat_tbl.map(|m| m.rho);
     let resolved_pml = ResolvedPmlDomains::from_mixed(mixed, spec, false, f_ref)?;
     let any_pml = !resolved_pml.domains.is_empty();
     let lrb_labels: Vec<i32> = spec
@@ -3201,9 +3297,10 @@ pub(crate) fn assemble_piezo_driven_mixed(
         .filter(|b| matches!(b.kind, BcKind::LowReflecting))
         .flat_map(|b| b.labels.iter().copied())
         .collect();
-    let has_visc = mats.iter().any(|m| m.mech_active && m.eta.iter().flatten().any(|&v| v != 0.0));
+    let has_visc = by_dom.values().any(|m| m.mech_active && m.eta.iter().flatten().any(|&v| v != 0.0));
     let has_damping = has_visc || !lrb_labels.is_empty();
-    let has_dielectric_loss = mats.iter().any(|m| m.elec_active && m.eps_im.iter().flatten().any(|&v| v.abs() > 0.0));
+    let has_dielectric_loss =
+        by_dom.values().any(|m| m.elec_active && m.eps_im.iter().flatten().any(|&v| v.abs() > 0.0));
     let has_periodic = !spec.periodic.is_empty();
     let is_complex = any_pml || has_dielectric_loss || has_damping || has_periodic;
 
@@ -3226,7 +3323,7 @@ pub(crate) fn assemble_piezo_driven_mixed(
         n1,
         spec,
         &mixed.cell_labels,
-        &mats,
+        CellRef::Domain(&mat_tbl),
         &get_cell,
         &get_bd,
         &get_cd,
@@ -3241,12 +3338,19 @@ pub(crate) fn assemble_piezo_driven_mixed(
 
     let inactive_mech: Vec<i32> = by_dom.iter().filter(|(_, m)| !m.mech_active).map(|(&dom, _)| dom).collect();
     let k_full = if any_pml || has_dielectric_loss {
-        assemble_piezo_complex_mixed(mixed, dof_map, &mats, spec.plane, spec.thickness, &resolved_pml)
-    } else {
-        assemble_piezo_real_mixed(
+        assemble_piezo_complex_mixed_ref(
             mixed,
             dof_map,
-            &mats,
+            CellRef::Domain(&mat_tbl),
+            spec.plane,
+            spec.thickness,
+            &resolved_pml,
+        )
+    } else {
+        assemble_piezo_real_mixed_ref(
+            mixed,
+            dof_map,
+            CellRef::Domain(&mat_tbl),
             spec.plane,
             spec.thickness,
             &ResolvedIeDomains::default(),
@@ -3256,23 +3360,30 @@ pub(crate) fn assemble_piezo_driven_mixed(
         .to_complex()
     };
 
+    let nc = mixed.n_cells();
     let m_uu_full = if any_pml {
-        constraints.restrict_mech_csr(&assemble_pml_mass_mixed(mixed, dof_map, &rho, spec.thickness, &resolved_pml))
+        constraints.restrict_mech_csr(&assemble_pml_mass_mixed_ref(
+            mixed,
+            dof_map,
+            CellRef::Domain(&rho_tbl),
+            spec.thickness,
+            &resolved_pml,
+        ))
     } else {
-        let rho_t: Vec<f64> = rho.iter().map(|&r| r * thk).collect();
+        let rho_t: Vec<f64> = (0..nc).map(|ci| *rho_tbl.get_cell(&mixed.cell_labels, ci) * thk).collect();
         let m1 = constraints.restrict_scalar_csr(&assemble_mass_mixed(mixed, dof_map, &rho_t));
         let blocks: Vec<&RCsr> = (0..d).map(|_| &m1).collect();
         RCsr::block_diag(&blocks).to_complex()
     };
 
     let c_uu_full = if has_damping {
-        Some(assemble_damping_mech_mixed(
+        Some(assemble_damping_mech_mixed_ref(
             mixed,
             dof_map,
             spec,
             &constraints,
-            &mats,
-            &rho,
+            CellRef::Domain(&mat_tbl),
+            CellRef::Domain(&rho_tbl),
             &lrb_labels,
             has_visc,
             any_pml,
@@ -3282,11 +3393,12 @@ pub(crate) fn assemble_piezo_driven_mixed(
         None
     };
 
-    let pml_cells: Vec<bool> = (0..mixed.n_cells()).map(|ci| resolved_pml.contains(mixed.cell_labels[ci])).collect();
-    let has_interior = pml_cells.iter().zip(&rho).any(|(&p, &r)| !p && r > 0.0);
+    let has_interior = (0..nc)
+        .any(|ci| !resolved_pml.contains(mixed.cell_labels[ci]) && *rho_tbl.get_cell(&mixed.cell_labels, ci) > 0.0);
     let (m1_phys_all, m1_phys_pml) = if any_pml {
-        let rho_all_t: Vec<f64> = rho.iter().map(|&r| r * thk).collect();
-        let rho_pml_t: Vec<f64> = rho.iter().zip(&pml_cells).map(|(&r, &p)| if p { r * thk } else { 0.0 }).collect();
+        let rho_all_t: Vec<f64> = (0..nc).map(|ci| *rho_tbl.get_cell(&mixed.cell_labels, ci) * thk).collect();
+        let rho_pml_t: Vec<f64> =
+            (0..nc).map(|ci| if resolved_pml.contains(mixed.cell_labels[ci]) { rho_all_t[ci] } else { 0.0 }).collect();
         (Some(assemble_mass_mixed(mixed, dof_map, &rho_all_t)), Some(assemble_mass_mixed(mixed, dof_map, &rho_pml_t)))
     } else {
         (None, None)

@@ -55,7 +55,8 @@ fn main() {
             outer_label: Some(1),
             ..femcore::meshing::pml_box::PmlSpec::<3>::uniform(0.1, 3)
         };
-        let pb = femcore::meshing::pml3::add_pml_3d(&block, &spec, 3.0, 2.0, 1.0).unwrap();
+        let a = simplex_to_adapt::<3>(&block).unwrap();
+        let pb = femcore::meshing::pml_box::build_pml(&a, &spec).unwrap();
         (0, pb.mesh.n_cells())
     });
     // plain 3D adaptation of a block towards a graded size

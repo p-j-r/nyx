@@ -325,6 +325,8 @@ pub struct Problem {
     pub temperature_field: Option<Vec<f64>>,
     /// optional domain-filtered per-cell P2 temperature nodes (`nc * nloc(2)`) from cross-mesh `Ctx::transferred_inputs` (`ADR 135`)
     pub temperature_cell_nodes: Option<Vec<f64>>,
+    /// whether field extraction builds un-averaged per-cell `Solution::cell_fields` (`Ctx::compute_cell_fields`, default `true`)
+    pub compute_cell_fields: bool,
 }
 
 impl Problem {
@@ -362,6 +364,7 @@ impl Problem {
             heat_source_cell_nodes: None,
             temperature_field: None,
             temperature_cell_nodes: None,
+            compute_cell_fields: true,
         }
     }
 
@@ -1195,5 +1198,6 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         heat_source_cell_nodes: None,
         temperature_field,
         temperature_cell_nodes: None,
+        compute_cell_fields: ctx.compute_cell_fields,
     })
 }

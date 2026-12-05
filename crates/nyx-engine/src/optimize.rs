@@ -12,7 +12,7 @@ use crate::geometry;
 use crate::meshing::MeshedModel;
 use crate::physics_for;
 use crate::store_link::RunOutcome;
-use femcore::fem::geometry as simplex_geometry;
+use femcore::fem_mixed::{cell_measure_mixed, lagrange_nloc, LagrangeSpace};
 use femcore::linalg::opt::{lbfgs, mma, nonlinear_cg, MinOptions, MmaEval, MmaOptions, StopReason};
 use femcore::progress::Progress;
 use femcore::topology::{compute_shape_velocity, displace_mesh, HelmholtzFilter, ShapeVelocityField};
@@ -415,41 +415,51 @@ impl Engine {
 
         // Build parameter slots, initial vector `x0`, box bounds `[xmin, xmax]`, cached Helmholtz filters,
         // and base harmonic shape velocities.
-        let simplex0 = base_model.solver_mesh();
+        let mixed0 = base_model.mixed_mesh();
         let mut slots: Vec<ParamSlot> = Vec::with_capacity(params.len());
         let mut x0: Vec<f64> = Vec::new();
         let mut xmin: Vec<f64> = Vec::new();
         let mut xmax: Vec<f64> = Vec::new();
         let mut base_velocities: BTreeMap<String, ShapeVelocityField> = BTreeMap::new();
         let mut topology_filters: BTreeMap<usize, Arc<HelmholtzFilter>> = BTreeMap::new();
+        #[cfg_attr(not(feature = "ems"), allow(unused_mut))]
         let mut base_eme_lengths: Vec<f64> = Vec::new();
+        #[cfg(feature = "ems")]
         let mut cached_eme_data: Option<nyx_ems::EmeData> = None;
+        #[cfg(feature = "ems")]
         let pure_eme_lengths =
             !params.is_empty() && params.iter().all(|p| matches!(p, DesignParam::EmeSegmentLength { .. }));
         if params.iter().any(|p| matches!(p, DesignParam::EmeSegmentLength { .. })) {
-            if target != "ems" {
-                return Err(Error::invalid(format!(
-                    "eme_segment_length applies only to physics 'ems' (study 'eme'), not '{target}'"
-                )));
-            }
-            let mut ctx0 = crate::solve::build_solve_ctx(
-                &registry,
-                &base_model,
-                p_phys,
-                &base_spec,
-                &library,
-                &progress,
-                &done,
-                &chain_models,
-            )?;
-            base_eme_lengths = nyx_ems::eme_nominal_segment_lengths(base_model.mesh(), &base_spec, &ctx0)?;
-            if pure_eme_lengths {
-                // Solve the 2D cross-section eigenmodes & interface overlaps ONCE: subsequent optimizer steps evaluate
-                // Redheffer star products & analytical dP/dL tangents directly from `EmeData` in microseconds!
-                let solved0 = p_phys.solve(base_model.mesh(), &base_spec, &mut ctx0)?;
-                if let Some(edata) = nyx_ems::EmeData::of(&solved0) {
-                    base_eme_lengths = edata.segment_lengths();
-                    cached_eme_data = Some(edata);
+            #[cfg(not(feature = "ems"))]
+            return Err(Error::Unsupported(
+                "eme_segment_length requires nyx-engine built with the `ems` physics feature".into(),
+            ));
+            #[cfg(feature = "ems")]
+            {
+                if target != "ems" {
+                    return Err(Error::invalid(format!(
+                        "eme_segment_length applies only to physics 'ems' (study 'eme'), not '{target}'"
+                    )));
+                }
+                let mut ctx0 = crate::solve::build_solve_ctx(
+                    &registry,
+                    &base_model,
+                    p_phys,
+                    &base_spec,
+                    &library,
+                    &progress,
+                    &done,
+                    &chain_models,
+                )?;
+                base_eme_lengths = nyx_ems::eme_nominal_segment_lengths(base_model.mesh(), &base_spec, &ctx0)?;
+                if pure_eme_lengths {
+                    // Solve the 2D cross-section eigenmodes & interface overlaps ONCE: subsequent optimizer steps evaluate
+                    // Redheffer star products & analytical dP/dL tangents directly from `EmeData` in microseconds!
+                    let solved0 = p_phys.solve_prepared(base_model.prepared(), &base_spec, &mut ctx0)?;
+                    if let Some(edata) = nyx_ems::EmeData::of(&solved0) {
+                        base_eme_lengths = edata.segment_lengths();
+                        cached_eme_data = Some(edata);
+                    }
                 }
             }
         }
@@ -537,7 +547,7 @@ impl Engine {
                         )));
                     }
                     let filter = Arc::new(
-                        HelmholtzFilter::new(&simplex0, *filter_radius, Some(&dom_labels))
+                        HelmholtzFilter::new_mixed(&mixed0, *filter_radius, Some(&dom_labels))
                             .map_err(Error::from_kernel)?,
                     );
                     let nc = filter.n_design_cells();
@@ -672,6 +682,7 @@ impl Engine {
                 }
             }
 
+            #[cfg(feature = "ems")]
             if let Some(ref edata) = cached_eme_data {
                 let mut cand_lengths = base_eme_lengths.clone();
                 for &(seg, val) in &eme_overrides {
@@ -690,9 +701,9 @@ impl Engine {
                 return Ok(rep);
             }
 
-            // Build candidate mesh + shape velocities (`remesh: false` smoothly morphs `base_model.mesh()`).
-            type CandGeom = (nyx_physics::Mesh, Option<Arc<MeshedModel>>, BTreeMap<String, ShapeVelocityField>);
-            let (cand_mesh_holder, cand_model_opt, shape_vels): CandGeom = if remesh {
+            // Build candidate mesh + shape velocities (`remesh: false` borrows `base_model.mesh()` when no shape parameter moved).
+            type CandGeom = (Option<nyx_physics::Mesh>, Option<Arc<MeshedModel>>, BTreeMap<String, ShapeVelocityField>);
+            let (cand_mesh_owned, cand_model_opt, shape_vels): CandGeom = if remesh {
                 let mut geom_cand = base_geometry.clone();
                 for slot in &slots {
                     if let ParamSlot::ParamVar { name, offset, .. } = slot {
@@ -712,27 +723,42 @@ impl Engine {
                     }
                 }
                 let mesh_clone = (**m.mesh()).clone();
-                (mesh_clone, Some(Arc::new(m)), vels)
+                (Some(mesh_clone), Some(Arc::new(m)), vels)
             } else {
-                let mut cur_mesh = (**base_model.mesh()).clone();
-                for slot in &slots {
-                    if let ParamSlot::ParamVar { name, offset, base_val, .. } = slot {
-                        let delta = x_cand[*offset] - *base_val;
-                        if delta.abs() > 0.0 {
-                            if let Some(vel) = base_velocities.get(name) {
-                                cur_mesh = displace_mesh(&cur_mesh, delta, vel).map_err(Error::invalid)?;
+                let any_shape_moved = slots.iter().any(|slot| match slot {
+                    ParamSlot::ParamVar { offset, base_val, .. } => (x_cand[*offset] - *base_val).abs() > 0.0,
+                    _ => false,
+                });
+                if !any_shape_moved || base_velocities.is_empty() {
+                    (None, None, base_velocities.clone())
+                } else {
+                    let mut cur_mesh = (**base_model.mesh()).clone();
+                    for slot in &slots {
+                        if let ParamSlot::ParamVar { name, offset, base_val, .. } = slot {
+                            let delta = x_cand[*offset] - *base_val;
+                            if delta.abs() > 0.0 {
+                                if let Some(vel) = base_velocities.get(name) {
+                                    cur_mesh = displace_mesh(&cur_mesh, delta, vel).map_err(Error::invalid)?;
+                                }
                             }
                         }
                     }
+                    // Guard against element inversion during aggressive line-search trial steps.
+                    let mixed = cur_mesh.discretise_mixed().map_err(Error::Invalid)?;
+                    mixed
+                        .check()
+                        .map_err(|e| Error::invalid(format!("trial step inverted or collapsed a mesh element: {e}")))?;
+                    if (0..mixed.n_cells()).any(|c| {
+                        let m = cell_measure_mixed(&mixed, c);
+                        !m.is_finite() || m <= 1e-30
+                    }) {
+                        return Err(Error::invalid("trial step inverted or collapsed a mesh element"));
+                    }
+                    (Some(cur_mesh), None, base_velocities.clone())
                 }
-                // Guard against element inversion during aggressive line-search trial steps.
-                let simp = cur_mesh.discretise().map_err(Error::Invalid)?;
-                let g = simplex_geometry(&simp);
-                if g.vol.iter().any(|&v| !v.is_finite() || v <= 1e-30) {
-                    return Err(Error::invalid("trial step inverted or collapsed a mesh element"));
-                }
-                (cur_mesh, None, base_velocities.clone())
             };
+            let cand_mesh_ref: &nyx_physics::Mesh =
+                cand_mesh_owned.as_ref().unwrap_or_else(|| base_model.mesh().as_ref());
 
             let resolver_model: &MeshedModel = match &cand_model_opt {
                 Some(m) => m.as_ref(),
@@ -749,16 +775,19 @@ impl Engine {
                     &done,
                     &chain_models,
                 )?;
+                #[cfg(feature = "ems")]
                 if !eme_overrides.is_empty() {
                     nyx_ems::eme_set_spec_segment_lengths(&mut spec_cand, &ctx, &base_eme_lengths, &eme_overrides)?;
                 }
+                #[cfg(not(feature = "ems"))]
+                let _ = (&base_eme_lengths, &eme_overrides);
 
                 let mut req = SensitivityRequest::new(objective.clone(), params_cand);
                 req.shape_velocities = shape_vels;
                 req.topology_filters = topology_filters.clone();
                 req.reference_modes = tracked_modes.clone();
 
-                p_phys.sensitivity(&cand_mesh_holder, &spec_cand, &mut ctx, &req)?
+                p_phys.sensitivity(cand_mesh_ref, &spec_cand, &mut ctx, &req)?
             };
             rep.check_finite()?;
             if rep.flat_gradient.len() != n_vars {
@@ -1035,6 +1064,7 @@ impl Engine {
                 }
             }
         }
+        #[cfg(feature = "ems")]
         if !final_eme_overrides.is_empty() {
             let ctx_tmp = crate::solve::build_solve_ctx(
                 &self.registry,
@@ -1053,6 +1083,8 @@ impl Engine {
                 &final_eme_overrides,
             )?;
         }
+        #[cfg(not(feature = "ems"))]
+        let _ = &final_eme_overrides;
         if apply_project && has_spec_slots {
             if let Some(sp) = self.project.spec_mut(&target) {
                 *sp = updated_spec.clone();
@@ -1082,16 +1114,16 @@ impl Engine {
             )?;
             // If only scalar/shape parameters exist, run `p_phys.solve` so fields reflect the optimized design;
             // if topology densities exist, run `p_phys.solve` and attach the projected `"topology_density"` cell field.
-            if let Ok(mut solved) = p_phys.solve(final_model.mesh(), &final_spec, &mut ctx_solve) {
+            if let Ok(mut solved) = p_phys.solve_prepared(final_model.prepared(), &final_spec, &mut ctx_solve) {
                 crate::solve::name_domains(&mut solved, &final_model);
                 solved.scalars.push(("opt_initial_objective".into(), Scalar::Num(init_obj)));
                 solved.scalars.push(("opt_final_objective".into(), Scalar::Num(final_report.objective)));
                 solved.scalars.push(("opt_iterations".into(), Scalar::Num(total_iters as f64)));
 
                 if has_topology {
-                    let simp = final_model.solver_mesh();
-                    let n_cells = simp.n_cells();
-                    let nloc = simp.dim + 1;
+                    let mixed = final_model.mixed_mesh();
+                    let n_cells = mixed.n_cells();
+                    let nloc = mixed.max_lagrange_nloc(LagrangeSpace::Order1);
                     let mut cell_rho = vec![0.0f64; n_cells];
                     for slot in &slots {
                         if let ParamSlot::Topology { param_idx, filter, .. } = slot {
@@ -1104,9 +1136,12 @@ impl Engine {
                             }
                         }
                     }
-                    let mut expanded = Vec::with_capacity(n_cells * nloc);
-                    for &r in &cell_rho {
-                        expanded.extend(std::iter::repeat_n(r, nloc));
+                    let mut expanded = vec![0.0f64; n_cells * nloc];
+                    for (c, &r) in cell_rho.iter().enumerate() {
+                        let cloc = lagrange_nloc(mixed.cell_type(c), LagrangeSpace::Order1);
+                        for slot in &mut expanded[c * nloc..c * nloc + cloc] {
+                            *slot = r;
+                        }
                     }
                     let cf = CellField {
                         name: "topology_density".into(),
@@ -1132,6 +1167,7 @@ impl Engine {
 
                 let elapsed = t0.elapsed().as_secs_f64();
                 let key = self.problem_key(&target).unwrap_or_default();
+                let final_rec_mesh = final_model.result_mixed_mesh(&solved);
                 let results_vec = vec![solved];
                 if let Some(link) = self.link.as_mut() {
                     link.script = self.script.clone();
@@ -1144,7 +1180,7 @@ impl Engine {
                         RunOutcome::Solved(&results_vec),
                         elapsed,
                         &log_lines,
-                        Some(&final_model.solver_mesh()),
+                        Some(&final_rec_mesh),
                         true,
                         &[],
                     ) {

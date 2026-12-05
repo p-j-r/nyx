@@ -17,6 +17,7 @@ use femcore::fem_mixed::{
 use femcore::linalg::csr::{c, CCoo, CCsr, Coo, RCsr, C};
 use femcore::mesh::cells::CellType;
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation, PRISM_TRI_FACES, QUAD_EDGES, TET_TRI_FACES, TRI_EDGES};
+use femcore::props::CellRef;
 use nyx_physics::Discretisation;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
@@ -226,7 +227,7 @@ impl PerturbativeIbcEvaluator {
         mesh: &Discretisation,
         ned: &Ned3,
         geo: &femcore::fem::Geometry,
-        mur_phys: &[f64],
+        mur_phys: CellRef<'_, f64>,
         pert_tris: &[PerturbativeIbcTri],
     ) -> Result<Self, String> {
         let face_to_cells = build_face_to_cells_3d(mesh);
@@ -272,7 +273,14 @@ impl PerturbativeIbcEvaluator {
                     }
                 }
                 let curved = mesh.cell_is_curved(ci).then(|| CurvedTet::new(mesh.cell_geometry_nodes(ci)));
-                adj_cells.push(AdjCell { ci, lf, sign_inv_mur: sign / mur_phys[ci], gid, gs, curved });
+                adj_cells.push(AdjCell {
+                    ci,
+                    lf,
+                    sign_inv_mur: sign / *mur_phys.get_cell(&mesh.cell_labels, ci),
+                    gid,
+                    gs,
+                    curved,
+                });
             }
 
             let lk_over_mu0 = pt.l_k_sq / MU0;
@@ -305,10 +313,10 @@ impl PerturbativeIbcEvaluator {
                         }
                         None => basis3_keyed(ned.order, &lam4, &ac.gs, &ac.gid, &mut w, &mut cu),
                     }
-                    let cdofs = &ned.cell_dofs[ac.ci];
+                    let cdofs = ned.cell_dofs(ac.ci);
                     for s in 0..nb {
                         let kx = cross3(n_q, cu[s]);
-                        let entry = dof_map.entry(cdofs[s]).or_insert([0.0; 3]);
+                        let entry = dof_map.entry(cdofs[s] as usize).or_insert([0.0; 3]);
                         entry[0] += ac.sign_inv_mur * kx[0];
                         entry[1] += ac.sign_inv_mur * kx[1];
                         entry[2] += ac.sign_inv_mur * kx[2];
@@ -327,7 +335,7 @@ impl PerturbativeIbcEvaluator {
     pub fn new_mixed(
         mesh: &MixedDiscretisation,
         ned: &NedMixed,
-        mur_phys: &[f64],
+        mur_phys: CellRef<'_, f64>,
         pert_tris: &[PerturbativeIbcTri],
     ) -> Result<Self, String> {
         if pert_tris.is_empty() {
@@ -410,7 +418,7 @@ impl PerturbativeIbcEvaluator {
                 adj_cells.push(AdjMixed {
                     ci,
                     lf_fv,
-                    sign_inv_mur: sign / mur_phys[ci],
+                    sign_inv_mur: sign / *mur_phys.get_cell(&mesh.cell_labels, ci),
                     iso,
                     corners_ref: cell_corner_ref_coords(ct),
                     nb: nedelec_nloc(ct, ned.order),
@@ -631,14 +639,14 @@ fn eval_triangle_tangential_basis(
     let n_hat = [n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len];
 
     let bnd_dofs = ned.boundary_dofs(mesh, tri_sorted);
-    let cell_dofs = &ned.cell_dofs[ci];
+    let cell_dofs = ned.cell_dofs(ci);
     // Map each boundary dof to its local basis index `s` in cell `ci`
     let local_slots: Vec<usize> = bnd_dofs
         .iter()
         .map(|&gd| {
             cell_dofs
                 .iter()
-                .position(|&cd| cd == gd)
+                .position(|&cd| cd as usize == gd)
                 .expect("every boundary dof of a face belongs to its adjacent tetrahedron")
         })
         .collect();

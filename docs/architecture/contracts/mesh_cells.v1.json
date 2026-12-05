@@ -184,12 +184,9 @@
   },
   "model": "femcore::mesh::cells::CellMesh<D>, D = 2 or 3",
   "solver_view": {
-    "from": "SimplexMesh::from_cells_split(&CellMesh<D>)",
-    "hexahedron_prism_3d": "cone from the lowest-numbered vertex (SplitMode::Minimal) or centre vertices (SplitMode::Star)",
     "labels": "copied",
-    "quadrilateral_2d": "two triangles along the shorter diagonal",
-    "quadrilateral_facet_3d": "two triangles along the diagonal from the lowest-numbered vertex",
-    "type": "femcore::mesh::SimplexMesh (triangles or tetrahedra, edges, unknown numbering)",
-    "vertices": "original ids unchanged, new vertices appended"
+    "mixed": "MixedDiscretisation::from_cell_mesh(&CellMesh<D>) (native Tri/Quad/Tet/Prism/Hex, edges, faces, unknown numbering)",
+    "simplex_only": "SimplexMesh::from_cells(&CellMesh<D>) (strict pure Tri/Tet; refuses Quad/Prism/Hex and Quad4 facets)",
+    "vertices": "original ids unchanged, no split vertices added"
   }
 }

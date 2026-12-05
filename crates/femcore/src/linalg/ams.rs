@@ -25,9 +25,11 @@
 
 use crate::linalg::amg::{
     chebyshev_smooth, chebyshev_smooth_f32, estimate_dinv_a_spectral_radius, f32_safe_scale,
-    gauss_seidel, gauss_seidel_f32, Amg, AmgF32, AmgOptions, CsrF32, ScratchPool, SmootherKind,
+    gauss_seidel, gauss_seidel_f32, resolve_smoother_kind, Amg, AmgF32, AmgOptions, CsrF32,
+    ScratchPool, SmootherKind,
 };
 use crate::linalg::csr::Csr;
+#[cfg(feature = "gpu-linalg")]
 use crate::linalg::device::CpuVec;
 use crate::linalg::direct::SolverError;
 use crate::linalg::faer_glue::FaerScalar;
@@ -36,6 +38,7 @@ use crate::linalg::linop::Preconditioner;
 use crate::linalg::par;
 use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{self, CHUNK};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone)]
 pub struct AmsOptions {
@@ -43,7 +46,7 @@ pub struct AmsOptions {
     pub amg: AmgOptions,
     /// Gauss–Seidel sweeps of the edge smoother (each direction, when `smoother == GaussSeidel`).
     pub smoother_sweeps: usize,
-    /// Fine-edge smoother selection (default [`SmootherKind::GaussSeidel`]).
+    /// Fine-edge smoother selection (default [`SmootherKind::Auto`]).
     pub smoother: SmootherKind,
 }
 
@@ -52,7 +55,7 @@ impl Default for AmsOptions {
         Self {
             amg: AmgOptions::default(),
             smoother_sweeps: 1,
-            smoother: SmootherKind::GaussSeidel,
+            smoother: SmootherKind::Auto,
         }
     }
 }
@@ -70,6 +73,8 @@ pub struct Ams<T: FaerScalar> {
     inv_diag: Vec<T>,
     lmax: f64,
     smoother: SmootherKind,
+    auto_fallback: bool,
+    fell_back_gs: AtomicBool,
     g: Csr<T>,
     gt: Csr<T>,
     amg_g: Amg<T>,
@@ -126,8 +131,16 @@ impl<T: FaerScalar> Ams<T> {
             .into_iter()
             .map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d })
             .collect();
-        let lmax = if matches!(opts.smoother, SmootherKind::Chebyshev { .. }) {
-            estimate_dinv_a_spectral_radius(a, &inv_diag)
+        let (mut smoother, mut auto_fallback) = resolve_smoother_kind(opts.smoother, ne);
+        let lmax = if matches!(smoother, SmootherKind::Chebyshev { .. }) {
+            let est = estimate_dinv_a_spectral_radius(a, &inv_diag);
+            if auto_fallback && (!est.is_finite() || est <= 0.0) {
+                smoother = SmootherKind::GaussSeidel;
+                auto_fallback = false;
+                1.0
+            } else {
+                est
+            }
         } else {
             1.0
         };
@@ -147,7 +160,9 @@ impl<T: FaerScalar> Ams<T> {
             a: a.clone(),
             inv_diag,
             lmax,
-            smoother: opts.smoother,
+            smoother,
+            auto_fallback,
+            fell_back_gs: AtomicBool::new(false),
             g: gm,
             gt: gtm,
             amg_g,
@@ -174,6 +189,15 @@ impl<T: FaerScalar> Ams<T> {
         self.a.nnz() + self.g.nnz() + self.gt.nnz() + amg_nnz(&self.amg_g) + pi_nnz
     }
 
+    #[inline]
+    pub fn resolved_smoother(&self) -> SmootherKind {
+        if self.fell_back_gs.load(Ordering::Acquire) {
+            SmootherKind::GaussSeidel
+        } else {
+            self.smoother
+        }
+    }
+
     /// `x += Σ_i Q_i · B_i⁻¹ · Q_iᵀ (b − A x)`: the corrections are *additive* (all computed from the
     /// same residual), which for the three `Π_c` is the block-diagonal vector-Laplacian solve and keeps
     /// the whole cycle symmetric.
@@ -198,8 +222,9 @@ impl<T: FaerScalar> Preconditioner<T> for Ams<T> {
         let mut guard = self.scratch.borrow();
         let sc = &mut *guard;
         sc.x.fill(T::ZERO);
-        match self.smoother {
-            SmootherKind::GaussSeidel => {
+        let active = self.resolved_smoother();
+        match active {
+            SmootherKind::Auto | SmootherKind::GaussSeidel => {
                 for _ in 0..self.sweeps {
                     gauss_seidel(&self.a, &self.inv_diag, b, &mut sc.x, true);
                 }
@@ -216,6 +241,13 @@ impl<T: FaerScalar> Preconditioner<T> for Ams<T> {
                     &mut sc.tmp_edge,
                     true,
                 );
+                if self.auto_fallback && !sc.x.iter().all(|v| v.is_finite()) {
+                    self.fell_back_gs.store(true, Ordering::Release);
+                    sc.x.fill(T::ZERO);
+                    for _ in 0..self.sweeps {
+                        gauss_seidel(&self.a, &self.inv_diag, b, &mut sc.x, true);
+                    }
+                }
             }
         }
         let grad = [(&self.g, &self.gt, &self.amg_g)];
@@ -223,8 +255,8 @@ impl<T: FaerScalar> Preconditioner<T> for Ams<T> {
         self.correct(&grad, b, sc);
         self.correct(&pis, b, sc);
         self.correct(&grad, b, sc);
-        match self.smoother {
-            SmootherKind::GaussSeidel => {
+        match self.resolved_smoother() {
+            SmootherKind::Auto | SmootherKind::GaussSeidel => {
                 for _ in 0..self.sweeps {
                     gauss_seidel(&self.a, &self.inv_diag, b, &mut sc.x, false);
                 }
@@ -241,12 +273,20 @@ impl<T: FaerScalar> Preconditioner<T> for Ams<T> {
                     &mut sc.tmp_edge,
                     false,
                 );
+                if self.auto_fallback && !sc.x.iter().all(|v| v.is_finite()) {
+                    self.fell_back_gs.store(true, Ordering::Release);
+                    sc.x.fill(T::ZERO);
+                    for _ in 0..self.sweeps {
+                        gauss_seidel(&self.a, &self.inv_diag, b, &mut sc.x, false);
+                    }
+                }
             }
         }
         z.copy_from_slice(&sc.x);
     }
 }
 
+#[cfg(feature = "gpu-linalg")]
 impl<T: FaerScalar> crate::linalg::device::DevicePreconditioner<CpuVec<T>> for Ams<T> {
     #[inline]
     fn apply(&self, r: &CpuVec<T>, z: &mut CpuVec<T>) {
@@ -275,6 +315,8 @@ pub struct AmsF32 {
     inv_diag: Vec<f32>,
     lmax: f32,
     smoother: SmootherKind,
+    auto_fallback: bool,
+    fell_back_gs: AtomicBool,
     sweeps: usize,
     g: CsrF32,
     gt: CsrF32,
@@ -335,7 +377,13 @@ impl AmsF32 {
             .into_iter()
             .map(|d| if d == 0.0 { 1.0 } else { 1.0 / d })
             .collect();
-        let lmax = estimate_dinv_a_spectral_radius(a, &inv_diag_f64) as f32;
+        let (mut smoother, mut auto_fallback) = resolve_smoother_kind(opts.smoother, ne);
+        let lmax_f64 = estimate_dinv_a_spectral_radius(a, &inv_diag_f64);
+        if auto_fallback && (!lmax_f64.is_finite() || lmax_f64 <= 0.0) {
+            smoother = SmootherKind::GaussSeidel;
+            auto_fallback = false;
+        }
+        let lmax = lmax_f64 as f32;
         let inv_diag: Vec<f32> = inv_diag_f64.into_iter().map(|d| d as f32).collect();
 
         let [pi0, pi1, pi2]: [CsrF32; 3] = pis
@@ -352,7 +400,9 @@ impl AmsF32 {
             a: CsrF32::from_csr_f64(a),
             inv_diag,
             lmax,
-            smoother: opts.smoother,
+            smoother,
+            auto_fallback,
+            fell_back_gs: AtomicBool::new(false),
             sweeps: opts.smoother_sweeps,
             g: CsrF32::from_csr_f64(g),
             gt: CsrF32::from_csr_f64(&gt_f64),
@@ -404,8 +454,13 @@ impl Preconditioner<f64> for AmsF32 {
             *dst = (src * to_s) as f32;
         }
         sc.x.fill(0.0);
-        match self.smoother {
-            SmootherKind::GaussSeidel => {
+        let active = if self.fell_back_gs.load(Ordering::Acquire) {
+            SmootherKind::GaussSeidel
+        } else {
+            self.smoother
+        };
+        match active {
+            SmootherKind::Auto | SmootherKind::GaussSeidel => {
                 for _ in 0..self.sweeps {
                     gauss_seidel_f32(&self.a, &self.inv_diag, &sc.rhs, &mut sc.x, true);
                 }
@@ -422,6 +477,13 @@ impl Preconditioner<f64> for AmsF32 {
                     &mut sc.tmp_edge,
                     true,
                 );
+                if self.auto_fallback && !sc.x.iter().all(|v| v.is_finite()) {
+                    self.fell_back_gs.store(true, Ordering::Release);
+                    sc.x.fill(0.0);
+                    for _ in 0..self.sweeps {
+                        gauss_seidel_f32(&self.a, &self.inv_diag, &sc.rhs, &mut sc.x, true);
+                    }
+                }
             }
         }
         let grad = [(&self.g, &self.gt, &self.amg_g)];
@@ -429,8 +491,13 @@ impl Preconditioner<f64> for AmsF32 {
         self.correct_f32(&grad, sc);
         self.correct_f32(&pis, sc);
         self.correct_f32(&grad, sc);
-        match self.smoother {
-            SmootherKind::GaussSeidel => {
+        let post_active = if self.fell_back_gs.load(Ordering::Acquire) {
+            SmootherKind::GaussSeidel
+        } else {
+            self.smoother
+        };
+        match post_active {
+            SmootherKind::Auto | SmootherKind::GaussSeidel => {
                 for _ in 0..self.sweeps {
                     gauss_seidel_f32(&self.a, &self.inv_diag, &sc.rhs, &mut sc.x, false);
                 }
@@ -447,6 +514,13 @@ impl Preconditioner<f64> for AmsF32 {
                     &mut sc.tmp_edge,
                     false,
                 );
+                if self.auto_fallback && !sc.x.iter().all(|v| v.is_finite()) {
+                    self.fell_back_gs.store(true, Ordering::Release);
+                    sc.x.fill(0.0);
+                    for _ in 0..self.sweeps {
+                        gauss_seidel_f32(&self.a, &self.inv_diag, &sc.rhs, &mut sc.x, false);
+                    }
+                }
             }
         }
         for (dst, &src) in z.iter_mut().zip(&sc.x) {
@@ -455,6 +529,7 @@ impl Preconditioner<f64> for AmsF32 {
     }
 }
 
+#[cfg(feature = "gpu-linalg")]
 impl crate::linalg::device::DevicePreconditioner<CpuVec<f64>> for AmsF32 {
     #[inline]
     fn apply(&self, r: &CpuVec<f64>, z: &mut CpuVec<f64>) {
@@ -895,6 +970,7 @@ impl<T: FaerScalar> Preconditioner<T> for AmsP2<T> {
     }
 }
 
+#[cfg(feature = "gpu-linalg")]
 impl<T: FaerScalar> crate::linalg::device::DevicePreconditioner<CpuVec<T>> for AmsP2<T> {
     #[inline]
     fn apply(&self, r: &CpuVec<T>, z: &mut CpuVec<T>) {

@@ -8,13 +8,17 @@
 use crate::floquet::mixed_nodal_relations;
 use crate::lrb::AMPLIFYING_IM_TOL;
 use crate::problem::*;
-use crate::solid::{d_matrix, dof_layout, setup};
+use crate::solid::{
+    d_matrix_into, domain_plane_stiffness_table, domain_rho_table, eval_batch_parallel, flatten_u32_dofs, setup,
+};
 use femcore::fem::*;
 use femcore::fem_mixed::{
     assemble_mass_mixed, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
 use femcore::linalg::csr::RCsr as Csr;
-use femcore::linalg::csr::{c, CCoo, CCsr, C};
+use femcore::linalg::csr::{
+    c, scatter_symmetric_batch, static_batch_cells, CCsr, CsrPattern, CsrRowBands, StaticScatterScratch, C,
+};
 use femcore::linalg::driver::eigs_complex;
 use femcore::material::{
     coupled::EPSILON_0, isotropic_stiffness, piezo_e_global, stiffness_global, tensor_global, M3, M6,
@@ -30,8 +34,8 @@ use femcore::meshing::physics_size::{
 };
 use femcore::periodic::{congruence, match_vertices, nodal_relations, Reduction};
 use femcore::pml::{adiabatic_loss_factor, auto_scale_params, pml_jacobian, PmlJacobian};
-use femcore::props::{Pml, PmlCoord, PmlDir, PmlProfile, PmlStabilization};
-use nyx_physics::{cell_fields_of, Discretisation, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult};
+use femcore::props::{CellRef, Pml, PmlCoord, PmlDir, PmlProfile, PmlStabilization};
+use nyx_physics::{cell_fields_of, Discretisation, Mesh, Scalar, Solution, SolveResult};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
@@ -894,9 +898,122 @@ pub fn solve_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<SolveRes
     Ok(SolveResult { seconds: t0.elapsed().as_secs_f64(), ..r })
 }
 
+/// Static-pattern `(kfull, mfull)` parallel assembly reusing each cell's `me` across `d` components
+/// with zero `CCoo` allocations.
+#[allow(clippy::too_many_arguments)]
+fn assemble_pml_km_pair<'a, S, FDofs, FInclude, FInit, FEval>(
+    n: usize,
+    nc: usize,
+    d: usize,
+    max_nd: usize,
+    k_dofs: FDofs,
+    include_cell: FInclude,
+    init_scratch: FInit,
+    eval_cell: FEval,
+) -> (CCsr, CCsr)
+where
+    S: Send,
+    FDofs: Fn(usize) -> &'a [u32] + Sync,
+    FInclude: Fn(usize) -> bool,
+    FInit: Fn() -> S + Sync,
+    FEval: Fn(usize, &mut [C], &mut [C], &mut S) + Sync,
+{
+    let active: Vec<usize> = (0..nc).filter(|&ci| include_cell(ci)).collect();
+    if active.is_empty() || n == 0 {
+        return (CCsr::zeros(n, n), CCsr::zeros(n, n));
+    }
+    let m_dofs = |idx: usize| -> &'a [u32] {
+        let ci = idx / d;
+        let comp = idx % d;
+        let kd = k_dofs(ci);
+        let nloc = kd.len() / d;
+        &kd[comp * nloc..(comp + 1) * nloc]
+    };
+    let pat_k = CsrPattern::from_symmetric_indexed(n, n, active.len(), |ai| k_dofs(active[ai]));
+    let bands_k = CsrRowBands::new(&pat_k);
+    let mut val_k = vec![c(0.0, 0.0); pat_k.nnz()];
+
+    let pat_m =
+        CsrPattern::from_symmetric_indexed(n, n, active.len() * d, |idx| m_dofs(active[idx / d] * d + (idx % d)));
+    let bands_m = CsrRowBands::new(&pat_m);
+    let mut val_m = vec![c(0.0, 0.0); pat_m.nnz()];
+
+    let batch_cells = static_batch_cells::<C>(max_nd.max(1), 2);
+    let mut bufs: [Vec<C>; 2] = [Vec::new(), Vec::new()];
+    let mut k_ptrs = Vec::new();
+    let mut m_ptrs = Vec::new();
+    let mut items_k = Vec::new();
+    let mut items_m = Vec::new();
+    let mut scratch_k = StaticScatterScratch::default();
+    let mut scratch_m = StaticScatterScratch::default();
+
+    for a0 in (0..active.len()).step_by(batch_cells) {
+        let a1 = (a0 + batch_cells).min(active.len());
+        let batch = &active[a0..a1];
+        k_ptrs.clear();
+        k_ptrs.reserve(batch.len() + 1);
+        k_ptrs.push(0);
+        m_ptrs.clear();
+        m_ptrs.reserve(batch.len() + 1);
+        m_ptrs.push(0);
+        items_k.clear();
+        items_k.reserve(batch.len());
+        items_m.clear();
+        items_m.reserve(batch.len() * d);
+        for (rel, &ci) in batch.iter().enumerate() {
+            let nd = k_dofs(ci).len();
+            let nloc = nd / d;
+            k_ptrs.push(k_ptrs.last().unwrap() + nd * nd);
+            m_ptrs.push(m_ptrs.last().unwrap() + nloc * nloc);
+            items_k.push((ci, rel));
+            for comp in 0..d {
+                items_m.push((ci * d + comp, rel));
+            }
+        }
+        eval_batch_parallel(batch, [&k_ptrs, &m_ptrs], &mut bufs, &init_scratch, &|ci, mats, s| {
+            let [ref mut ke, ref mut me] = *mats;
+            eval_cell(ci, ke, me, s);
+        });
+        scatter_symmetric_batch(
+            &pat_k,
+            &bands_k,
+            &mut [&mut val_k],
+            &items_k,
+            &k_dofs,
+            &[&bufs[0]],
+            &k_ptrs,
+            &mut scratch_k,
+        );
+        scatter_symmetric_batch(
+            &pat_m,
+            &bands_m,
+            &mut [&mut val_m],
+            &items_m,
+            m_dofs,
+            &[&bufs[1]],
+            &m_ptrs,
+            &mut scratch_m,
+        );
+    }
+    drop(bufs);
+    drop(scratch_k);
+    drop(scratch_m);
+
+    (CCsr::from_pattern(pat_k, val_k, true), CCsr::from_pattern(pat_m, val_m, true))
+}
+
+#[inline]
+fn mirror_upper_c(n: usize, a: &mut [C]) {
+    for i in 0..n {
+        for j in (i + 1)..n {
+            a[j * n + i] = a[i * n + j];
+        }
+    }
+}
+
 /// Native mixed-cell (`Tri`/`Quad` and `Tet`/`Prism`/`Hex`) PML eigenfrequency solve.
 pub fn solve_solid_pml_mixed(
-    raw_mesh: &Mesh,
+    _raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     spec: &Problem,
 ) -> Result<SolveResult, String> {
@@ -914,17 +1031,22 @@ pub fn solve_solid_pml_mixed(
     let n = d * n1;
     let thk = if d == 2 { spec.thickness } else { 1.0 };
 
-    let c6: Vec<M6> = crate::solid::problem_cell_stiffness(spec, &mixed.cell_labels)?
-        .iter()
-        .map(|c| femcore::section::plane_stiffness(c, d))
-        .collect();
+    let c6_store = if spec.temperature_cells.is_some() && spec.has_temp_curves() {
+        Ok(Err(crate::solid::problem_cell_stiffness(spec, &mixed.cell_labels)?
+            .iter()
+            .map(|c| femcore::section::plane_stiffness(c, d))
+            .collect::<Vec<M6>>()))
+    } else {
+        domain_plane_stiffness_table(&spec.materials, &mixed.cell_labels, d, &spec.inactive).map(Ok)
+    }?;
+    let c6 = match &c6_store {
+        Ok(tbl) => CellRef::Domain(tbl),
+        Err(vec) => CellRef::Slice(vec),
+    };
     let eta_s = crate::solid::problem_cell_loss_factors(spec, &mixed.cell_labels);
-    let eta6_plane: Vec<M6> = crate::solid::problem_cell_viscosity(spec, &mixed.cell_labels)?
-        .iter()
-        .map(|c| femcore::section::plane_stiffness(c, d))
-        .collect();
-    let has_visc = crate::solid::has_any_viscosity(&eta6_plane);
-    let rho = crate::solid::mixed_cell_rho(&spec.materials, mixed, &spec.inactive)?;
+    let eta6_raw = crate::solid::problem_cell_viscosity(spec, &mixed.cell_labels)?;
+    let has_visc = crate::solid::has_any_viscosity(&eta6_raw);
+    let rho = domain_rho_table(&spec.materials, &mixed.cell_labels, &spec.inactive)?;
     let resolved = ResolvedPmlDomains::from_mixed(mixed, spec, false, f_search)?;
 
     let mut fixed_set: BTreeSet<usize> =
@@ -949,30 +1071,42 @@ pub fn solve_solid_pml_mixed(
     let fixed: Vec<usize> = fixed_set.into_iter().collect();
 
     let nc = mixed.n_cells();
-    let ns = if d == 2 { 3 } else { 6 };
-    const PML_MIXED_CHUNK: usize = 256;
-    let nchunks = nc.div_ceil(PML_MIXED_CHUNK).max(1);
-    let par = nc >= 256 && femcore::par::threads() > 1;
+    let (k_ptrs, k_flat, max_nd) = flatten_u32_dofs(nc, |ci, out| {
+        let cdofs = dof_map.cell_dofs(ci);
+        out.reserve(d * cdofs.len());
+        for k in 0..d {
+            out.extend(cdofs.iter().map(|&gd| u32::try_from(gd + k * n1).expect("PML mixed DOF overflows u32")));
+        }
+    });
 
-    let chunks: Vec<(CCoo, CCoo)> = femcore::par::chunk_map(nchunks, par, |cid| {
-        let mut kc = CCoo::new(n, n);
-        let mut mc = CCoo::new(n, n);
-        let mut vals = Vec::new();
-        let mut dxi = Vec::new();
-        let mut sn = Vec::new();
-        let mut sdn = Vec::new();
-        let mut gc = Vec::new();
-        let mut b = Vec::new();
-        let mut db = Vec::new();
-        let mut ke = Vec::new();
-        let mut me = Vec::new();
-        let mut full = Vec::new();
+    struct Scratch {
+        vals: Vec<f64>,
+        dxi: Vec<[f64; 3]>,
+        sn: Vec<f64>,
+        sdn: Vec<[f64; 3]>,
+        gc: Vec<C>,
+        b: Vec<C>,
+        db: Vec<C>,
+    }
 
-        for ci in (cid * PML_MIXED_CHUNK)..((cid + 1) * PML_MIXED_CHUNK).min(nc) {
+    let (kfull, mfull) = assemble_pml_km_pair(
+        n,
+        nc,
+        d,
+        max_nd,
+        |ci| &k_flat[k_ptrs[ci]..k_ptrs[ci + 1]],
+        |ci| !spec.inactive.contains(&mixed.cell_labels[ci]),
+        || Scratch {
+            vals: Vec::new(),
+            dxi: Vec::new(),
+            sn: Vec::new(),
+            sdn: Vec::new(),
+            gc: Vec::new(),
+            b: Vec::new(),
+            db: Vec::new(),
+        },
+        |ci, ke, me, s| {
             let dom = mixed.cell_labels[ci];
-            if spec.inactive.contains(&dom) {
-                continue;
-            }
             let ct = mixed.cell_type(ci);
             let iso = IsoparametricCell::from_mesh(mixed, ci);
             let in_pml = resolved.contains(dom);
@@ -981,89 +1115,71 @@ pub fn solve_solid_pml_mixed(
             let cdofs = dof_map.cell_dofs(ci);
             let nloc = cdofs.len();
             let nd = d * nloc;
-            let dm = d_matrix(&c6[ci], d, spec.plane);
+            let mut dm = [0.0_f64; 36];
+            let ns = d_matrix_into(c6.get_cell(&mixed.cell_labels, ci), d, spec.plane, &mut dm);
+            let rho_c = *rho.get_cell(&mixed.cell_labels, ci);
 
-            gc.resize(nloc * d, c(0.0, 0.0));
-            b.resize(ns * nd, c(0.0, 0.0));
-            db.resize(ns * nd, c(0.0, 0.0));
-            ke.clear();
-            ke.resize(nd * nd, c(0.0, 0.0));
-            me.clear();
-            me.resize(nloc * nloc, c(0.0, 0.0));
+            s.gc.resize(nloc * d, c(0.0, 0.0));
+            s.b.resize(ns * nd, c(0.0, 0.0));
+            s.db.resize(ns * nd, c(0.0, 0.0));
 
             for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
-                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
-                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                let jg = iso.eval_into(xi, &mut s.sn, &mut s.sdn);
+                lagrange_shape_into(ct, space, xi, &mut s.vals, &mut s.dxi);
                 let x_w = femcore::section::wafer_point(&jg.x[..d], d);
                 let (jp, loss) = resolved.eval_jacobian(dom, x_w, d, false);
 
                 for a in 0..nloc {
-                    let gp = jg.map_grad(dxi[a]);
+                    let gp = jg.map_grad(s.dxi[a]);
                     for i in 0..d {
                         let mut acc = c(0.0, 0.0);
                         for k in 0..d {
                             acc += jp.j_inv[k][i] * gp[k];
                         }
-                        gc[a * d + i] = acc;
+                        s.gc[a * d + i] = acc;
                     }
                 }
-                b_matrix_c(&gc, nloc, d, &mut b);
+                b_matrix_c(&s.gc, nloc, d, &mut s.b);
 
                 let w_phys = wq * jg.det.abs() * thk;
                 let w_k = jp.det * loss * c(1.0, eta_s[ci]) * w_phys;
-                let w_m = jp.det * (w_phys * rho[ci]);
+                let w_m = jp.det * (w_phys * rho_c);
 
                 for r in 0..ns {
                     for j in 0..nd {
                         let mut acc = c(0.0, 0.0);
                         for t in 0..ns {
-                            acc += b[t * nd + j] * dm[r * ns + t];
+                            acc += s.b[t * nd + j] * dm[r * ns + t];
                         }
-                        db[r * nd + j] = acc;
+                        s.db[r * nd + j] = acc;
                     }
                 }
                 for i in 0..nd {
-                    for j in 0..nd {
+                    for j in i..nd {
                         let mut acc = c(0.0, 0.0);
                         for r in 0..ns {
-                            acc += b[r * nd + i] * db[r * nd + j];
+                            acc += s.b[r * nd + i] * s.db[r * nd + j];
                         }
                         ke[i * nd + j] += acc * w_k;
                     }
                 }
                 for a in 0..nloc {
-                    let wa = w_m * vals[a];
-                    for bb in 0..nloc {
-                        me[a * nloc + bb] += wa * vals[bb];
+                    let wa = w_m * s.vals[a];
+                    for bb in a..nloc {
+                        me[a * nloc + bb] += wa * s.vals[bb];
                     }
                 }
             }
-
-            full.clear();
-            for k in 0..d {
-                full.extend(cdofs.iter().map(|&gd| gd + k * n1));
-            }
-            kc.push_block(&full, &full, &ke);
-            for k in 0..d {
-                let comp_dofs: Vec<usize> = cdofs.iter().map(|&gd| gd + k * n1).collect();
-                mc.push_block(&comp_dofs, &comp_dofs, &me);
-            }
-        }
-        (kc, mc)
-    });
-
-    let mut kc_all = CCoo::new(n, n);
-    let mut mc_all = CCoo::new(n, n);
-    for (kc, mc) in chunks {
-        kc_all.extend(&kc);
-        mc_all.extend(&mc);
-    }
-    let (kfull, mfull) = (kc_all.to_csr(), mc_all.to_csr());
+            mirror_upper_c(nd, ke);
+            mirror_upper_c(nloc, me);
+        },
+    );
     let cfull = if has_visc {
+        let eta6_plane: Vec<M6> = eta6_raw.iter().map(|c| femcore::section::plane_stiffness(c, d)).collect();
         Some(crate::piezo_asm::assemble_pml_viscous_mixed(
             mixed,
             &dof_map,
-            &eta6_plane,
+            CellRef::Slice(&eta6_plane),
             spec.plane,
             spec.thickness,
             &resolved,
@@ -1094,11 +1210,12 @@ pub fn solve_solid_pml_mixed(
         (congruence(&pm, &kfull), congruence(&pm, &mfull), cff, Vec::new(), Some(red), spec.periodic.len())
     };
 
-    let pml_cells: Vec<bool> = (0..nc).map(|ci| resolved.contains(mixed.cell_labels[ci])).collect();
-    let any_pml = pml_cells.iter().any(|&p| p);
-    let has_interior = pml_cells.iter().zip(&rho).any(|(&p, &r)| !p && r > 0.0);
-    let rho_all_t: Vec<f64> = rho.iter().map(|&r| r * thk).collect();
-    let rho_pml_t: Vec<f64> = rho.iter().zip(&pml_cells).map(|(&r, &p)| if p { r * thk } else { 0.0 }).collect();
+    let any_pml = mixed.cell_labels.iter().any(|&dom| resolved.contains(dom));
+    let has_interior =
+        (0..nc).any(|ci| !resolved.contains(mixed.cell_labels[ci]) && *rho.get_cell(&mixed.cell_labels, ci) > 0.0);
+    let rho_all_t: Vec<f64> = (0..nc).map(|ci| *rho.get_cell(&mixed.cell_labels, ci) * thk).collect();
+    let rho_pml_t: Vec<f64> =
+        (0..nc).map(|ci| if resolved.contains(mixed.cell_labels[ci]) { rho_all_t[ci] } else { 0.0 }).collect();
     let m1_all = assemble_mass_mixed(mixed, &dof_map, &rho_all_t);
     let m1_pml = assemble_mass_mixed(mixed, &dof_map, &rho_pml_t);
 
@@ -1122,8 +1239,7 @@ pub fn solve_solid_pml_mixed(
         has_interior,
     };
     let solved = solve_pml_modes(&asm)?;
-    let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
-    let r = pml_fields_mixed(mixed, &dof_map, &proj, &asm, &solved)?;
+    let r = pml_fields_mixed(mixed, &dof_map, &asm, &solved)?;
     Ok(SolveResult { seconds: t0.elapsed().as_secs_f64(), ..r })
 }
 
@@ -1170,12 +1286,9 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
     };
     let thk = if d == 2 { spec.thickness } else { 1.0 };
     let eta_s = crate::solid::problem_cell_loss_factors(spec, &mesh.cell_labels);
-    let eta6_plane: Vec<M6> = crate::solid::problem_cell_viscosity(spec, &mesh.cell_labels)?
-        .iter()
-        .map(|c| femcore::section::plane_stiffness(c, d))
-        .collect();
-    let has_visc = crate::solid::has_any_viscosity(&eta6_plane);
-    let rho = crate::solid::cell_rho(&spec.materials, mesh, &spec.inactive)?;
+    let eta6_raw = crate::solid::problem_cell_viscosity(spec, &mesh.cell_labels)?;
+    let has_visc = crate::solid::has_any_viscosity(&eta6_raw);
+    let rho = domain_rho_table(&spec.materials, &mesh.cell_labels, &spec.inactive)?;
     let resolved = ResolvedPmlDomains::from_simplex(mesh, spec, false, f_search)?;
 
     let outer_clamped = outer_clamped_dofs_simplex(mesh, order, spec, &resolved, false, 0.0);
@@ -1195,7 +1308,6 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
     let geo = geometry(mesh);
     let nloc = re.nloc;
     let nd = d * nloc;
-    let ns = if d == 2 { 3 } else { 6 };
     let mut mloc = vec![0.0; nloc * nloc];
     for q in 0..rm.w.len() {
         for a in 0..nloc {
@@ -1206,35 +1318,47 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
     }
 
     let nc = mesh.n_cells();
-    const PML_CHUNK: usize = 512;
-    let nchunks = nc.div_ceil(PML_CHUNK).max(1);
-    let par = nc >= 512 && femcore::par::threads() > 1;
+    let (k_ptrs, k_flat, max_nd) = flatten_u32_dofs(nc, |ci, out| {
+        let mut cdofs = Vec::new();
+        mesh.cell_dofs(ci, order, &mut cdofs);
+        out.reserve(d * cdofs.len());
+        for comp in 0..d {
+            out.extend(cdofs.iter().map(|&gd| u32::try_from(gd + comp * n1).expect("PML simplex DOF overflows u32")));
+        }
+    });
 
-    let chunks: Vec<(CCoo, CCoo)> = femcore::par::chunk_map(nchunks, par, |cid| {
-        let mut kc = CCoo::new(n, n);
-        let mut mc = CCoo::new(n, n);
-        let (mut scratch, mut full) = (Vec::new(), Vec::new());
-        let mut grad = vec![0.0; nloc * d];
-        let mut gc = vec![c(0.0, 0.0); nloc * d];
-        let mut b = vec![c(0.0, 0.0); ns * nd];
-        let mut db = vec![c(0.0, 0.0); ns * nd];
-        let mut ke = vec![c(0.0, 0.0); nd * nd];
-        let mut me = vec![c(0.0, 0.0); nloc * nloc];
+    struct Scratch {
+        grad: Vec<f64>,
+        gc: Vec<C>,
+        b: Vec<C>,
+        db: Vec<C>,
+    }
 
-        for ci in (cid * PML_CHUNK)..((cid + 1) * PML_CHUNK).min(nc) {
+    let c6_ref = CellRef::Slice(&st.c6);
+    let (kfull, mfull) = assemble_pml_km_pair(
+        n,
+        nc,
+        d,
+        max_nd,
+        |ci| &k_flat[k_ptrs[ci]..k_ptrs[ci + 1]],
+        |ci| !spec.inactive.contains(&mesh.cell_labels[ci]),
+        || Scratch {
+            grad: vec![0.0; nloc * d],
+            gc: vec![c(0.0, 0.0); nloc * d],
+            b: vec![c(0.0, 0.0); 6 * nd],
+            db: vec![c(0.0, 0.0); 6 * nd],
+        },
+        |ci, ke, me, s| {
             let dom = mesh.cell_labels[ci];
-            if spec.inactive.contains(&dom) {
-                continue;
-            }
-            let dm = d_matrix(&st.c6[ci], d, spec.plane);
-            ke.iter_mut().for_each(|x| *x = c(0.0, 0.0));
+            let mut dm = [0.0_f64; 36];
+            let ns = d_matrix_into(c6_ref.get_cell(&mesh.cell_labels, ci), d, spec.plane, &mut dm);
+            let rho_c = *rho.get_cell(&mesh.cell_labels, ci);
             let vol_thk = geo.vol[ci] * thk;
 
             if resolved.contains(dom) {
-                me.iter_mut().for_each(|x| *x = c(0.0, 0.0));
                 let cv = mesh.cell(ci);
                 for q in 0..re_pml.w.len() {
-                    shape_gradients(&re_pml, &geo, ci, q, &mut grad);
+                    shape_gradients(&re_pml, &geo, ci, q, &mut s.grad);
                     let lam = simplex_barycentric(&re_pml, q, d, order);
                     let mut x_phys = [0.0; 3];
                     for corner in 0..=d {
@@ -1250,29 +1374,29 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
                         for i in 0..d {
                             let mut acc = c(0.0, 0.0);
                             for k in 0..d {
-                                acc += jac.j_inv[k][i] * grad[a * d + k];
+                                acc += jac.j_inv[k][i] * s.grad[a * d + k];
                             }
-                            gc[a * d + i] = acc;
+                            s.gc[a * d + i] = acc;
                         }
                     }
-                    b_matrix_c(&gc, nloc, d, &mut b);
+                    b_matrix_c(&s.gc, nloc, d, &mut s.b);
                     let w_k = jac.det * loss * c(1.0, eta_s[ci]) * (re_pml.w[q] * vol_thk);
-                    let w_m = jac.det * (re_pml.w[q] * vol_thk * rho[ci]);
+                    let w_m = jac.det * (re_pml.w[q] * vol_thk * rho_c);
 
                     for r in 0..ns {
                         for j in 0..nd {
                             let mut acc = c(0.0, 0.0);
                             for t in 0..ns {
-                                acc += b[t * nd + j] * dm[r * ns + t];
+                                acc += s.b[t * nd + j] * dm[r * ns + t];
                             }
-                            db[r * nd + j] = acc;
+                            s.db[r * nd + j] = acc;
                         }
                     }
                     for i in 0..nd {
-                        for j in 0..nd {
+                        for j in i..nd {
                             let mut acc = c(0.0, 0.0);
                             for r in 0..ns {
-                                acc += b[r * nd + i] * db[r * nd + j];
+                                acc += s.b[r * nd + i] * s.db[r * nd + j];
                             }
                             ke[i * nd + j] += acc * w_k;
                         }
@@ -1280,72 +1404,62 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
                     let nv = &re_pml.n[q];
                     for a in 0..nloc {
                         let wa = w_m * nv[a];
-                        for bb in 0..nloc {
+                        for bb in a..nloc {
                             me[a * nloc + bb] += wa * nv[bb];
                         }
                     }
                 }
-                dof_layout(mesh, order, ci, &mut scratch, &mut full);
-                kc.push_block(&full, &full, &ke);
-                mesh.cell_dofs(ci, order, &mut scratch);
-                for comp in 0..d {
-                    let dofs: Vec<usize> = scratch.iter().map(|&x| x + comp * n1).collect();
-                    mc.push_block(&dofs, &dofs, &me);
-                }
+                mirror_upper_c(nd, ke);
+                mirror_upper_c(nloc, me);
             } else {
                 for q in 0..re.w.len() {
-                    shape_gradients(&re, &geo, ci, q, &mut grad);
+                    shape_gradients(&re, &geo, ci, q, &mut s.grad);
                     for a in 0..nloc {
                         for k in 0..d {
-                            gc[a * d + k] = c(grad[a * d + k], 0.0);
+                            s.gc[a * d + k] = c(s.grad[a * d + k], 0.0);
                         }
                     }
-                    b_matrix_c(&gc, nloc, d, &mut b);
+                    b_matrix_c(&s.gc, nloc, d, &mut s.b);
                     for r in 0..ns {
                         for j in 0..nd {
                             let mut acc = c(0.0, 0.0);
                             for t in 0..ns {
-                                acc += b[t * nd + j] * dm[r * ns + t];
+                                acc += s.b[t * nd + j] * dm[r * ns + t];
                             }
-                            db[r * nd + j] = acc;
+                            s.db[r * nd + j] = acc;
                         }
                     }
                     for i in 0..nd {
-                        for j in 0..nd {
+                        for j in i..nd {
                             let mut acc = c(0.0, 0.0);
                             for r in 0..ns {
-                                acc += b[r * nd + i] * db[r * nd + j];
+                                acc += s.b[r * nd + i] * s.db[r * nd + j];
                             }
                             ke[i * nd + j] += acc * re.w[q];
                         }
                     }
                 }
                 let vol_loss = c(vol_thk, vol_thk * eta_s[ci]);
-                ke.iter_mut().for_each(|x| *x *= vol_loss);
-                dof_layout(mesh, order, ci, &mut scratch, &mut full);
-                kc.push_block(&full, &full, &ke);
-                mesh.cell_dofs(ci, order, &mut scratch);
-                let mrow: Vec<C> = mloc.iter().map(|m| c(rho[ci] * vol_thk * m, 0.0)).collect();
-                for comp in 0..d {
-                    let dofs: Vec<usize> = scratch.iter().map(|&x| x + comp * n1).collect();
-                    mc.push_block(&dofs, &dofs, &mrow);
+                for i in 0..nd {
+                    ke[i * nd + i] *= vol_loss;
+                    for j in (i + 1)..nd {
+                        let v = ke[i * nd + j] * vol_loss;
+                        ke[i * nd + j] = v;
+                        ke[j * nd + i] = v;
+                    }
+                }
+                let scale_m = c(rho_c * vol_thk, 0.0);
+                for idx in 0..(nloc * nloc) {
+                    me[idx] = scale_m * mloc[idx];
                 }
             }
-        }
-        (kc, mc)
-    });
-
-    let mut kc_all = CCoo::new(n, n);
-    let mut mc_all = CCoo::new(n, n);
-    for (kc, mc) in chunks {
-        kc_all.extend(&kc);
-        mc_all.extend(&mc);
-    }
-    let (kfull, mfull) = (kc_all.to_csr(), mc_all.to_csr());
+        },
+    );
     let cfull = if has_visc {
+        let eta6_plane: Vec<M6> = eta6_raw.iter().map(|c| femcore::section::plane_stiffness(c, d)).collect();
         Some(crate::piezo_asm::assemble_pml_viscous_simplex(
             mesh,
-            &eta6_plane,
+            CellRef::Slice(&eta6_plane),
             order,
             spec.plane,
             spec.thickness,
@@ -1382,11 +1496,12 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
         (kff, mff, cff, vec![], Some(red), spec.periodic.len())
     };
 
-    let pml_cells: Vec<bool> = (0..nc).map(|ci| resolved.contains(mesh.cell_labels[ci])).collect();
-    let any_pml = pml_cells.iter().any(|&p| p);
-    let has_interior = pml_cells.iter().zip(&rho).any(|(&p, &r)| !p && r > 0.0);
-    let rho_all_t: Vec<f64> = rho.iter().map(|&r| r * thk).collect();
-    let rho_pml_t: Vec<f64> = rho.iter().zip(&pml_cells).map(|(&r, &p)| if p { r * thk } else { 0.0 }).collect();
+    let any_pml = mesh.cell_labels.iter().any(|&dom| resolved.contains(dom));
+    let has_interior =
+        (0..nc).any(|ci| !resolved.contains(mesh.cell_labels[ci]) && *rho.get_cell(&mesh.cell_labels, ci) > 0.0);
+    let rho_all_t: Vec<f64> = (0..nc).map(|ci| *rho.get_cell(&mesh.cell_labels, ci) * thk).collect();
+    let rho_pml_t: Vec<f64> =
+        (0..nc).map(|ci| if resolved.contains(mesh.cell_labels[ci]) { rho_all_t[ci] } else { 0.0 }).collect();
     let m1_all = assemble_mass(mesh, order, &rho_all_t);
     let m1_pml = assemble_mass(mesh, order, &rho_pml_t);
 
@@ -1651,7 +1766,6 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
 fn pml_fields_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    proj: &MixedToSimplexProjector,
     asm: &PmlAssembly,
     solved: &PmlSolve,
 ) -> Result<SolveResult, String> {
@@ -1685,7 +1799,7 @@ fn pml_fields_mixed(
             _ => (0.0, 0.0),
         };
 
-        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, proj, order, &u);
+        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, order, &u);
         let (label, f_re) = push_pml_mode_scalars_and_label(
             j,
             raw_f,

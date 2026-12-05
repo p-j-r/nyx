@@ -17,16 +17,21 @@
 //!   optional substrate-trenching (`trench_depth_m >= 0`) corner contributions.
 
 use crate::epr::EPS0;
-use crate::samples::{curved_tri_area_at, curved_tri_nodes, tet_curved_ct};
 use crate::Analysis;
-use femcore::fem::{facet_rule, geometry, quad_rule, shape};
+use femcore::fem::quad_rule;
+use femcore::fem_mixed::{
+    facet_lagrange_shape, facet_rule_mixed, facet_vertices_to_cell_ref, gauss_legendre_1d, lagrange_shape,
+    lagrange_shape_into, quad_rules_mixed_table, IsoparametricCell, LagrangeSpace,
+};
 use femcore::linalg::scalar::{Scalar, C64};
-use nyx_physics::{discretise, CellField, Discretisation, Error, Mesh, Solution, SolveResult, TlsMeta};
+use femcore::mesh::cells::CellType;
+use femcore::mesh::mixed::{
+    cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, FacetType, MixedDiscretisation,
+};
+use nyx_physics::{CellField, Error, Mesh, Solution, SolveResult, TlsMeta};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
-
-const FACES_3D: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
 
 /// Result of an opt-in edge-tube cutoff `R_0` plateau check over `{0.75 R_0, R_0, 1.25 R_0}` (reusing the solved field).
 #[derive(Clone, Debug, PartialEq)]
@@ -249,11 +254,14 @@ pub(crate) struct EFieldAccessor<'a> {
     ey: Option<&'a CellField>,
     ez: &'a CellField,
     nloc: usize,
+    pub(crate) space: LagrangeSpace,
     pub(crate) order: usize,
 }
 
 impl<'a> EFieldAccessor<'a> {
-    pub(crate) fn new(sol: &'a Solution, dim: usize, n_cells: usize) -> Result<Self, Error> {
+    pub(crate) fn new(sol: &'a Solution, disc: &MixedDiscretisation) -> Result<Self, Error> {
+        let dim = disc.dim;
+        let n_cells = disc.n_cells();
         let find = |name: &str| sol.cell_fields.iter().find(|f| f.name == name);
         let ex = find("Ex").ok_or_else(|| Error::invalid("solution has no 'Ex' cell field"))?;
         let (ey, ez) = if dim == 2 {
@@ -284,26 +292,24 @@ impl<'a> EFieldAccessor<'a> {
                 )));
             }
         }
-        let order = match (dim, nloc) {
-            (2, 3) | (3, 4) => 1,
-            (2, 6) | (3, 10) => 2,
-            _ => return Err(Error::invalid(format!("unsupported cell field layout: dim={dim}, nloc={nloc}"))),
-        };
-        Ok(Self { ex, ey, ez, nloc, order })
+        let space = crate::infer_cell_field_space(disc, nloc)?;
+        let order = space.order();
+        Ok(Self { ex, ey, ez, nloc, space, order })
     }
 
     #[inline]
     pub(crate) fn eval_with_shapes(&self, ci: usize, sh: &[f64]) -> [C64; 3] {
+        debug_assert!(sh.len() <= self.nloc);
         let base = ci * self.nloc;
         let eval_one = |f: &CellField| -> C64 {
             let mut re = 0.0;
             let mut im = 0.0;
             if f.im.is_empty() {
-                for (a, &na) in sh.iter().enumerate().take(self.nloc) {
+                for (a, &na) in sh.iter().enumerate() {
                     re += na * f.re[base + a];
                 }
             } else {
-                for (a, &na) in sh.iter().enumerate().take(self.nloc) {
+                for (a, &na) in sh.iter().enumerate() {
                     re += na * f.re[base + a];
                     im += na * f.im[base + a];
                 }
@@ -318,10 +324,11 @@ impl<'a> EFieldAccessor<'a> {
 
     #[inline]
     pub(crate) fn eval_real_with_shapes(&self, ci: usize, sh: &[f64]) -> [f64; 3] {
+        debug_assert!(sh.len() <= self.nloc);
         let base = ci * self.nloc;
         let eval_one = |f: &CellField| -> f64 {
             let mut re = 0.0;
-            for (a, &na) in sh.iter().enumerate().take(self.nloc) {
+            for (a, &na) in sh.iter().enumerate() {
                 re += na * f.re[base + a];
             }
             re
@@ -441,32 +448,40 @@ impl PreparedTls2d {
 }
 
 fn prepare_tls_2d(
-    disc: &Discretisation,
+    disc: &MixedDiscretisation,
     ef: &EFieldAccessor<'_>,
     meta: &TlsMeta,
     c_e: f64,
 ) -> Result<PreparedTls2d, Error> {
-    let geo = geometry(disc);
-    let quad = quad_rule(2, 4);
-    let shapes: Vec<Vec<f64>> = quad.lam.iter().map(|l| shape(l, ef.order).0).collect();
+    let rules2 = quad_rules_mixed_table(4);
+    let shapes_tri: Vec<Vec<f64>> = rules2[CellType::Tri.code() as usize]
+        .pts
+        .iter()
+        .map(|xi| lagrange_shape(CellType::Tri, ef.space, xi).0)
+        .collect();
+    let shapes_quad: Vec<Vec<f64>> = rules2[CellType::Quad.code() as usize]
+        .pts
+        .iter()
+        .map(|xi| lagrange_shape(CellType::Quad, ef.space, xi).0)
+        .collect();
     let nc = disc.n_cells();
 
     let cell_eps: Vec<f64> =
         (0..nc).map(|ci| meta.domain_eps_r.get(&disc.cell_labels[ci]).copied().unwrap_or(1.0)).collect();
 
+    let mut sn = Vec::new();
+    let mut sdn = Vec::new();
     let mut u_elec_j = 0.0;
     for (ci, &eps_ci) in cell_eps.iter().enumerate().take(nc) {
-        let p6_opt = curved_tri_nodes(disc, ci);
+        let ct = disc.cell_type(ci);
+        let rule = &rules2[ct.code() as usize];
+        let shapes = if ct == CellType::Quad { &shapes_quad } else { &shapes_tri };
+        let iso = IsoparametricCell::from_mesh(disc, ci);
         let mut cell_e2 = 0.0;
         for (q, sh) in shapes.iter().enumerate() {
             let e = ef.eval_with_shapes(ci, sh);
-            let area = if let Some(p6) = &p6_opt {
-                let l = &quad.lam[q];
-                curved_tri_area_at(p6, &[l[0], l[1], l[2]])
-            } else {
-                geo.vol[ci]
-            };
-            cell_e2 += quad.w[q] * area * norm_sq3(&e);
+            let jac = iso.eval_into(&rule.pts[q], &mut sn, &mut sdn);
+            cell_e2 += rule.w[q] * jac.det.abs() * norm_sq3(&e);
         }
         u_elec_j += c_e * EPS0 * eps_ci * cell_e2;
     }
@@ -474,15 +489,14 @@ fn prepare_tls_2d(
         return Err(Error::invalid("electric field has zero stored energy"));
     }
 
-    // Build edge -> adjacent triangles map: key = (v0.min(v1), v0.max(v1))
-    type EdgeAdjList = Vec<(usize, [usize; 2])>;
-    let mut edge_to_cells: HashMap<(u32, u32), EdgeAdjList> = HashMap::with_capacity(disc.n_edges());
+    // Build edge -> adjacent cells map: key = (v0.min(v1), v0.max(v1))
+    let mut edge_to_cells: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(disc.n_edges());
     for ci in 0..nc {
         let v = disc.cell(ci);
-        for [la, lb] in [[0, 1], [1, 2], [0, 2]] {
+        for &(la, lb) in cell_local_edges(disc.cell_type(ci)) {
             let (va, vb) = (v[la], v[lb]);
-            let (key, slots) = if va < vb { ((va, vb), [la, lb]) } else { ((vb, va), [lb, la]) };
-            edge_to_cells.entry(key).or_default().push((ci, slots));
+            let key = (va.min(vb), va.max(vb));
+            edge_to_cells.entry(key).or_default().push(ci);
         }
     }
 
@@ -512,7 +526,12 @@ fn prepare_tls_2d(
         labs.iter().any(|l| cond_set.contains(l)) && !is_on_outer_bbox(disc.point(v0 as usize), disc.point(v1 as usize))
     });
 
-    let f_rule = facet_rule(1);
+    let f_rule = facet_rule_mixed(FacetType::Edge2, 4);
+    let f_shapes_q2: Vec<(Vec<f64>, Vec<[f64; 2]>)> = f_rule
+        .pts
+        .iter()
+        .map(|uv| facet_lagrange_shape(FacetType::Edge2, LagrangeSpace::Order2Serendipity, uv))
+        .collect();
     let (mut ma_eps2_en2, mut ma_epar2) = (0.0, 0.0);
     let (mut ms_eps2_en2, mut ms_epar2) = (0.0, 0.0);
     let (mut sa_eps2_en2, mut sa_epar2) = (0.0, 0.0);
@@ -522,6 +541,46 @@ fn prepare_tls_2d(
     let mut all_cnt = 0usize;
     let mut cond_edges: Vec<(u32, u32, f64, [f64; 2])> = Vec::new();
     let mut sa_edges: Vec<(u32, u32, f64)> = Vec::new();
+
+    let mut integrate_edge_cell =
+        |v0: u32, v1: u32, ci: usize, mid_opt: Option<[f64; 3]>, p0: &[f64], p1: &[f64], len: f64| -> (f64, f64) {
+            let mut int_en2 = 0.0;
+            let mut int_epar2 = 0.0;
+            let dx = p1[0] - p0[0];
+            let dz = p1[1] - p0[1];
+            let tau0 = [dx / len, dz / len];
+            let n0 = [-tau0[1], tau0[0]];
+            let ct = disc.cell_type(ci);
+            for (q, &uv) in f_rule.pts.iter().enumerate() {
+                let (tau_q, n_hat, ds_q) = if let Some(mid) = mid_opt {
+                    let (_, ref dphi) = f_shapes_q2[q];
+                    let tx = dphi[0][0] * p0[0] + dphi[1][0] * p1[0] + dphi[2][0] * mid[0];
+                    let tz = dphi[0][0] * p0[1] + dphi[1][0] * p1[1] + dphi[2][0] * mid[1];
+                    let ds = tx.hypot(tz);
+                    if ds > 1e-30 {
+                        let tau = [tx / ds, tz / ds];
+                        (tau, [-tau[1], tau[0]], ds)
+                    } else {
+                        (tau0, n0, 0.5 * len)
+                    }
+                } else {
+                    (tau0, n0, 0.5 * len)
+                };
+                let Some(xi) = facet_vertices_to_cell_ref(disc, ci, &[v0, v1], uv) else {
+                    continue;
+                };
+                lagrange_shape_into(ct, ef.space, &xi, &mut sn, &mut sdn);
+                let e = ef.eval_with_shapes(ci, &sn);
+                let en = e[0].scale(n_hat[0]) + e[2].scale(n_hat[1]);
+                let et = e[0].scale(tau_q[0]) + e[2].scale(tau_q[1]);
+                let en2 = en.norm_sqr();
+                let epar2 = et.norm_sqr() + e[1].norm_sqr();
+                let wq = f_rule.w[q] * ds_q;
+                int_en2 += wq * en2;
+                int_epar2 += wq * epar2;
+            }
+            (int_en2, int_epar2)
+        };
 
     for (&(v0, v1), cells) in &edge_to_cells {
         let p0 = disc.point(v0 as usize);
@@ -534,9 +593,7 @@ fn prepare_tls_2d(
         }
         all_len_sum += len;
         all_cnt += 1;
-        let tau = [dx / len, dz / len];
-        let n_hat = [-tau[1], tau[0]];
-
+        let mid_opt = disc.edge_index(v0, v1).and_then(|eid| disc.edge_node(eid));
         let is_cond = edge_labels.get(&(v0, v1)).is_some_and(|labs| labs.iter().any(|l| cond_set.contains(l)));
 
         if is_cond {
@@ -545,25 +602,11 @@ fn prepare_tls_2d(
             }
             iface_len_sum += len;
             iface_cnt += 1;
+            let tau = [dx / len, dz / len];
             cond_edges.push((v0, v1, len, tau));
-            for &(ci, [la, lb]) in cells {
+            for &ci in cells {
                 let eps_c = cell_eps[ci];
-                let mut int_en2 = 0.0;
-                let mut int_epar2 = 0.0;
-                for (q, l1) in f_rule.lam.iter().enumerate() {
-                    let mut lam2 = [0.0; 3];
-                    lam2[la] = l1[0];
-                    lam2[lb] = l1[1];
-                    let (sh, _) = shape(&lam2, ef.order);
-                    let e = ef.eval_with_shapes(ci, &sh);
-                    let en = e[0].scale(n_hat[0]) + e[2].scale(n_hat[1]);
-                    let et = e[0].scale(tau[0]) + e[2].scale(tau[1]);
-                    let en2 = en.norm_sqr();
-                    let epar2 = et.norm_sqr() + e[1].norm_sqr();
-                    let wq = f_rule.w[q] * len;
-                    int_en2 += wq * en2;
-                    int_epar2 += wq * epar2;
-                }
+                let (int_en2, int_epar2) = integrate_edge_cell(v0, v1, ci, mid_opt, p0, p1, len);
                 if eps_c <= 1.5 {
                     ma_eps2_en2 += eps_c * eps_c * int_en2;
                     ma_epar2 += int_epar2;
@@ -573,36 +616,20 @@ fn prepare_tls_2d(
                 }
             }
         } else if cells.len() == 2 {
-            let (c0, s0) = cells[0];
-            let (c1, s1) = cells[1];
+            let (c0, c1) = (cells[0], cells[1]);
             let (e0, e1) = (cell_eps[c0], cell_eps[c1]);
             let vac_side = if e0 <= 1.5 && e1 > 1.5 {
-                Some((c0, s0, e0))
+                Some((c0, e0))
             } else if e1 <= 1.5 && e0 > 1.5 {
-                Some((c1, s1, e1))
+                Some((c1, e1))
             } else {
                 None
             };
-            if let Some((c_vac, [la, lb], eps_vac)) = vac_side {
+            if let Some((c_vac, eps_vac)) = vac_side {
                 iface_len_sum += len;
                 iface_cnt += 1;
                 sa_edges.push((v0, v1, len));
-                let mut int_en2 = 0.0;
-                let mut int_epar2 = 0.0;
-                for (q, l1) in f_rule.lam.iter().enumerate() {
-                    let mut lam2 = [0.0; 3];
-                    lam2[la] = l1[0];
-                    lam2[lb] = l1[1];
-                    let (sh, _) = shape(&lam2, ef.order);
-                    let e = ef.eval_with_shapes(c_vac, &sh);
-                    let en = e[0].scale(n_hat[0]) + e[2].scale(n_hat[1]);
-                    let et = e[0].scale(tau[0]) + e[2].scale(tau[1]);
-                    let en2 = en.norm_sqr();
-                    let epar2 = et.norm_sqr() + e[1].norm_sqr();
-                    let wq = f_rule.w[q] * len;
-                    int_en2 += wq * en2;
-                    int_epar2 += wq * epar2;
-                }
+                let (int_en2, int_epar2) = integrate_edge_cell(v0, v1, c_vac, mid_opt, p0, p1, len);
                 sa_eps2_en2 += eps_vac * eps_vac * int_en2;
                 sa_epar2 += int_epar2;
             }
@@ -752,7 +779,7 @@ fn prepare_tls_2d(
 }
 
 fn run_tls_2d(
-    disc: &Discretisation,
+    disc: &MixedDiscretisation,
     ef: &EFieldAccessor<'_>,
     meta: &TlsMeta,
     p: &TlsParams,
@@ -765,16 +792,8 @@ fn run_tls_2d(
 // ------------------------------------------------------------------ 3D Flat AABB BVH & Edge-Tube Helpers
 
 #[inline]
-pub(crate) fn sorted3(a: u32, b: u32, c: u32) -> [u32; 3] {
-    let mut t = [a, b, c];
-    t.sort_unstable();
-    t
-}
-
-#[inline]
-pub(crate) fn pt3(disc: &Discretisation, v: u32) -> [f64; 3] {
-    let p = disc.point(v as usize);
-    [p[0], p[1], p[2]]
+pub(crate) fn pt3(disc: &MixedDiscretisation, v: u32) -> [f64; 3] {
+    disc.point3(v as usize)
 }
 
 #[inline]
@@ -1009,12 +1028,70 @@ impl SegmentBvh3 {
     }
 }
 
-pub(crate) type FaceToCells3D = HashMap<[u32; 3], Vec<(usize, [usize; 3])>>;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Face3D {
+    pub(crate) verts: [u32; 4],
+    pub(crate) len: u8,
+}
+
+impl Face3D {
+    #[inline]
+    pub(crate) fn from_slice(vs: &[u32]) -> Self {
+        let mut verts = [u32::MAX; 4];
+        let n = vs.len().min(4);
+        verts[..n].copy_from_slice(&vs[..n]);
+        Self { verts, len: n as u8 }
+    }
+
+    #[inline]
+    pub(crate) fn slice(&self) -> &[u32] {
+        &self.verts[..self.len as usize]
+    }
+}
+
+#[inline]
+pub(crate) fn face_key3(vs: &[u32]) -> [u32; 4] {
+    let mut k = [u32::MAX; 4];
+    let n = vs.len().min(4);
+    k[..n].copy_from_slice(&vs[..n]);
+    k[..n].sort_unstable();
+    k
+}
+
+#[inline]
+fn for_each_face_edge(vs: &[u32], mut f: impl FnMut((u32, u32))) {
+    let n = vs.len();
+    for i in 0..n {
+        let a = vs[i];
+        let b = vs[(i + 1) % n];
+        f((a.min(b), a.max(b)));
+    }
+}
+
+fn face_normal_area(disc: &MixedDiscretisation, vs: &[u32]) -> ([f64; 3], f64) {
+    let p0 = pt3(disc, vs[0]);
+    let p1 = pt3(disc, vs[1]);
+    let p2 = pt3(disc, vs[2]);
+    let n_raw = if vs.len() >= 4 {
+        let p3 = pt3(disc, vs[3]);
+        cross3(sub3(p2, p0), sub3(p3, p1))
+    } else {
+        cross3(sub3(p1, p0), sub3(p2, p0))
+    };
+    let n_len = norm3(n_raw);
+    if n_len > 0.0 {
+        ([n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len], 0.5 * n_len)
+    } else {
+        ([0.0, 0.0, 1.0], 0.0)
+    }
+}
+
+pub(crate) type FaceToCells3D = HashMap<[u32; 4], Vec<usize>>;
 
 pub(crate) struct SheetPerimeter3D {
     pub(crate) face_to_cells: FaceToCells3D,
-    pub(crate) sheet_tris: BTreeMap<[u32; 3], i32>,
-    pub(crate) sa_tris: Vec<[u32; 3]>,
+    pub(crate) sheet_faces: BTreeMap<[u32; 4], (Face3D, i32)>,
+    pub(crate) sa_faces: Vec<([u32; 4], Face3D)>,
     pub(crate) bvh: SegmentBvh3,
     pub(crate) total_perim_len: f64,
     pub(crate) h_edge_mean: f64,
@@ -1022,38 +1099,43 @@ pub(crate) struct SheetPerimeter3D {
     pub(crate) inferred_cavity_thickness: Option<f64>,
 }
 
-/// Detects interior zero-thickness superconducting sheet triangles (plus conformal 3D thick-sheet
-/// cavity walls when present), uncovered substrate-air triangles, and the 1D singular sheet perimeter
+/// Detects interior zero-thickness superconducting sheet facets (`Tri3` and `Quad4`, plus conformal 3D
+/// thick-sheet cavity walls when present), uncovered substrate-air facets, and the 1D singular sheet perimeter
 /// `\partial\Gamma_{SC}` indexed in a [`SegmentBvh3`].
-pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, cell_eps: &[f64]) -> SheetPerimeter3D {
+pub(crate) fn detect_sheet_perimeter_3d(
+    disc: &MixedDiscretisation,
+    meta: &TlsMeta,
+    cell_eps: &[f64],
+) -> SheetPerimeter3D {
     let nc = disc.n_cells();
-    let mut face_to_cells: FaceToCells3D = HashMap::with_capacity(nc * 2);
+    let mut face_to_cells: FaceToCells3D = HashMap::with_capacity(nc * 3);
+    let mut face_geom: HashMap<[u32; 4], Face3D> = HashMap::with_capacity(nc * 3);
     for ci in 0..nc {
+        let ct = disc.cell_type(ci);
         let v = disc.cell(ci);
-        for lf in FACES_3D {
-            let tri_raw = [v[lf[0]], v[lf[1]], v[lf[2]]];
-            let key = sorted3(tri_raw[0], tri_raw[1], tri_raw[2]);
-            let mut perm = lf;
-            perm.sort_by_key(|&loc| v[loc]);
-            face_to_cells.entry(key).or_default().push((ci, perm));
+        let mut push_face = |fv: &[u32]| {
+            let key = face_key3(fv);
+            face_geom.entry(key).or_insert_with(|| Face3D::from_slice(fv));
+            face_to_cells.entry(key).or_default().push(ci);
+        };
+        for tf in cell_local_tri_faces(ct) {
+            push_face(&[v[tf[0]], v[tf[1]], v[tf[2]]]);
+        }
+        for qf in cell_local_quad_faces(ct) {
+            push_face(&[v[qf[0]], v[qf[1]], v[qf[2]], v[qf[3]]]);
         }
     }
 
     let (lo, hi) = disc.bbox();
     let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-30);
     let bbox_tol = 1e-7 * span;
-    let is_on_outer_bbox = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| -> bool {
+    let is_on_outer_bbox = |vs: &[u32]| -> bool {
         (0..3).any(|ax| {
-            ((p0[ax] - lo[ax]).abs() < bbox_tol
-                && (p1[ax] - lo[ax]).abs() < bbox_tol
-                && (p2[ax] - lo[ax]).abs() < bbox_tol)
-                || ((p0[ax] - hi[ax]).abs() < bbox_tol
-                    && (p1[ax] - hi[ax]).abs() < bbox_tol
-                    && (p2[ax] - hi[ax]).abs() < bbox_tol)
+            vs.iter().all(|&vi| (pt3(disc, vi)[ax] - lo[ax]).abs() < bbox_tol)
+                || vs.iter().all(|&vi| (pt3(disc, vi)[ax] - hi[ax]).abs() < bbox_tol)
         })
     };
 
-    let exterior = disc.exterior_facets();
     let sheet_set: BTreeSet<i32> = if !meta.sheet_labels.is_empty() {
         meta.sheet_labels.iter().copied().collect()
     } else {
@@ -1062,38 +1144,37 @@ pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, c
     let is_cond_label = |lab: i32| -> bool {
         sheet_set.contains(&lab) || meta.conductor_labels.contains(&lab) || meta.sheet_thickness_m.contains_key(&lab)
     };
-    let has_interior_cond = (0..disc.n_facets()).any(|f| {
-        let fv = disc.facet(f);
-        is_cond_label(disc.facet_labels[f]) && !is_on_outer_bbox(pt3(disc, fv[0]), pt3(disc, fv[1]), pt3(disc, fv[2]))
-    });
+    let has_interior_cond =
+        (0..disc.n_facets()).any(|f| is_cond_label(disc.facet_labels[f]) && !is_on_outer_bbox(disc.facet(f)));
 
-    let mut sheet_tris: BTreeMap<[u32; 3], i32> = BTreeMap::new();
-    let mut zero_thick_sheet_tris: BTreeSet<[u32; 3]> = BTreeSet::new();
-    let mut cavity_cond_tris: BTreeMap<[u32; 3], i32> = BTreeMap::new();
+    let mut sheet_faces: BTreeMap<[u32; 4], (Face3D, i32)> = BTreeMap::new();
+    let mut zero_thick_sheet_faces: BTreeMap<[u32; 4], Face3D> = BTreeMap::new();
+    let mut cavity_cond_faces: BTreeMap<[u32; 4], (Face3D, i32)> = BTreeMap::new();
     let mut ext_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for (f, &is_ext) in exterior.iter().enumerate().take(disc.n_facets()) {
+    for f in 0..disc.n_facets() {
         let fv = disc.facet(f);
-        let key = sorted3(fv[0], fv[1], fv[2]);
+        let key = face_key3(fv);
+        let face = face_geom.get(&key).copied().unwrap_or_else(|| Face3D::from_slice(fv));
+        let is_ext = face_to_cells.get(&key).is_none_or(|cells| cells.len() <= 1);
         let lab = disc.facet_labels[f];
-        let (p0, p1, p2) = (pt3(disc, key[0]), pt3(disc, key[1]), pt3(disc, key[2]));
-        let on_outer_bbox = is_on_outer_bbox(p0, p1, p2);
+        let on_outer_bbox = is_on_outer_bbox(fv);
         if is_ext && on_outer_bbox {
-            for (a, b) in [(key[0], key[1]), (key[1], key[2]), (key[0], key[2])] {
-                ext_edges.insert((a.min(b), a.max(b)));
-            }
+            for_each_face_edge(face.slice(), |e| {
+                ext_edges.insert(e);
+            });
         }
         if is_cond_label(lab) {
             if !is_ext {
-                sheet_tris.entry(key).or_insert(lab);
-                zero_thick_sheet_tris.insert(key);
+                sheet_faces.entry(key).or_insert((face, lab));
+                zero_thick_sheet_faces.entry(key).or_insert(face);
             } else if !has_interior_cond || !on_outer_bbox {
-                sheet_tris.entry(key).or_insert(lab);
-                cavity_cond_tris.entry(key).or_insert(lab);
+                sheet_faces.entry(key).or_insert((face, lab));
+                cavity_cond_faces.entry(key).or_insert((face, lab));
             }
         }
     }
 
-    let mut sa_tris: Vec<[u32; 3]> = Vec::new();
+    let mut sa_faces: Vec<([u32; 4], Face3D)> = Vec::new();
     let mut has_vertical_sa_trench = false;
     let mut vertical_sa_trench_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
 
@@ -1117,66 +1198,63 @@ pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, c
     let sub_span_xy = if has_sub_cells { (sub_hi[0] - sub_lo[0]).max(sub_hi[1] - sub_lo[1]).max(1e-30) } else { span };
     let sub_z_span = if has_sub_cells { (sub_hi[2] - sub_lo[2]).max(1e-30) } else { span };
     let sub_tol = 1e-6 * sub_span_xy.max(span);
-    let is_on_sub_xy_outer = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| -> bool {
+    let is_on_sub_xy_outer = |vs: &[u32]| -> bool {
         has_sub_cells
             && (0..2).any(|ax| {
-                ((p0[ax] - sub_lo[ax]).abs() < sub_tol
-                    && (p1[ax] - sub_lo[ax]).abs() < sub_tol
-                    && (p2[ax] - sub_lo[ax]).abs() < sub_tol)
-                    || ((p0[ax] - sub_hi[ax]).abs() < sub_tol
-                        && (p1[ax] - sub_hi[ax]).abs() < sub_tol
-                        && (p2[ax] - sub_hi[ax]).abs() < sub_tol)
+                vs.iter().all(|&vi| (pt3(disc, vi)[ax] - sub_lo[ax]).abs() < sub_tol)
+                    || vs.iter().all(|&vi| (pt3(disc, vi)[ax] - sub_hi[ax]).abs() < sub_tol)
             })
     };
-    let is_on_sub_zmin = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| -> bool {
-        has_sub_cells
-            && (p0[2] - sub_lo[2]).abs() < sub_tol
-            && (p1[2] - sub_lo[2]).abs() < sub_tol
-            && (p2[2] - sub_lo[2]).abs() < sub_tol
-    };
+    let is_on_sub_zmin =
+        |vs: &[u32]| -> bool { has_sub_cells && vs.iter().all(|&vi| (pt3(disc, vi)[2] - sub_lo[2]).abs() < sub_tol) };
 
     for (&key, cells) in &face_to_cells {
-        if sheet_tris.contains_key(&key) || cells.len() != 2 {
+        if sheet_faces.contains_key(&key) || cells.len() != 2 {
             continue;
         }
-        let (e0, e1) = (cell_eps[cells[0].0], cell_eps[cells[1].0]);
+        let (e0, e1) = (cell_eps[cells[0]], cell_eps[cells[1]]);
         if (e0 <= 1.5 && e1 > 1.5) || (e1 <= 1.5 && e0 > 1.5) {
-            let (p0, p1, p2) = (pt3(disc, key[0]), pt3(disc, key[1]), pt3(disc, key[2]));
-            if is_on_sub_xy_outer(p0, p1, p2) || is_on_sub_zmin(p0, p1, p2) {
+            let Some(&face) = face_geom.get(&key) else { continue };
+            let vs = face.slice();
+            if is_on_sub_xy_outer(vs) || is_on_sub_zmin(vs) {
                 continue;
             }
-            let n_raw = cross3(sub3(p1, p0), sub3(p2, p0));
-            let n_len = norm3(n_raw);
-            if n_len > 0.0 && (n_raw[2].abs() / n_len) < 0.99 {
-                let z_min_tri = p0[2].min(p1[2]).min(p2[2]);
-                let z_max_tri = p0[2].max(p1[2]).max(p2[2]);
-                let dz_facet = z_max_tri - z_min_tri;
-                if !has_sub_cells || (dz_facet < 0.25 * sub_z_span && z_min_tri > sub_lo[2] + 0.5 * sub_z_span) {
+            let (n_hat, area) = face_normal_area(disc, vs);
+            if area > 0.0 && n_hat[2].abs() < 0.99 {
+                let mut z_min_f = f64::INFINITY;
+                let mut z_max_f = f64::NEG_INFINITY;
+                for &vi in vs {
+                    let z = pt3(disc, vi)[2];
+                    z_min_f = z_min_f.min(z);
+                    z_max_f = z_max_f.max(z);
+                }
+                let dz_facet = z_max_f - z_min_f;
+                if !has_sub_cells || (dz_facet < 0.25 * sub_z_span && z_min_f > sub_lo[2] + 0.5 * sub_z_span) {
                     has_vertical_sa_trench = true;
-                    for (a, b) in [(key[0], key[1]), (key[1], key[2]), (key[0], key[2])] {
-                        vertical_sa_trench_edges.insert((a.min(b), a.max(b)));
-                    }
+                    for_each_face_edge(vs, |e| {
+                        vertical_sa_trench_edges.insert(e);
+                    });
                 } else {
                     continue;
                 }
             }
-            sa_tris.push(key);
+            sa_faces.push((key, face));
         }
     }
-    sa_tris.sort_unstable();
+    sa_faces.sort_by_key(|&(k, _)| k);
 
     let mut cavity_cond_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for &tri in cavity_cond_tris.keys() {
-        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[0], tri[2])] {
-            cavity_cond_edges.insert((a.min(b), a.max(b)));
-        }
+    for (face, _) in cavity_cond_faces.values() {
+        for_each_face_edge(face.slice(), |e| {
+            cavity_cond_edges.insert(e);
+        });
     }
 
     let mut sheet_edge_count: BTreeMap<(u32, u32), usize> = BTreeMap::new();
-    for &tri in &zero_thick_sheet_tris {
-        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[0], tri[2])] {
-            *sheet_edge_count.entry((a.min(b), a.max(b))).or_insert(0) += 1;
-        }
+    for face in zero_thick_sheet_faces.values() {
+        for_each_face_edge(face.slice(), |e| {
+            *sheet_edge_count.entry(e).or_insert(0) += 1;
+        });
     }
 
     let mut perim_edge_set: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -1202,30 +1280,30 @@ pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, c
         }
     }
 
-    let has_resolved_3d_step = perim_segments.is_empty() && (!cavity_cond_tris.is_empty() || has_vertical_sa_trench);
+    let has_resolved_3d_step = perim_segments.is_empty() && (!cavity_cond_faces.is_empty() || has_vertical_sa_trench);
 
     let mut h_perp_sum = 0.0;
     let mut h_perp_cnt = 0usize;
-    for &tri in sheet_tris.keys().chain(sa_tris.iter()) {
-        let (p0, p1, p2) = (pt3(disc, tri[0]), pt3(disc, tri[1]), pt3(disc, tri[2]));
-        let area = 0.5 * norm3(cross3(sub3(p1, p0), sub3(p2, p0)));
-        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[0], tri[2])] {
-            let e = (a.min(b), a.max(b));
+    for face in sheet_faces.values().map(|(f, _)| f).chain(sa_faces.iter().map(|(_, f)| f)) {
+        let vs = face.slice();
+        let (_, area) = face_normal_area(disc, vs);
+        let factor = if face.len == 3 { 2.0 } else { 1.0 };
+        for_each_face_edge(vs, |e| {
             if perim_edge_set.contains(&e) {
-                let elen = norm3(sub3(pt3(disc, b), pt3(disc, a))).max(1e-15);
-                h_perp_sum += (2.0 * area) / elen;
+                let elen = norm3(sub3(pt3(disc, e.1), pt3(disc, e.0))).max(1e-15);
+                h_perp_sum += (factor * area) / elen;
                 h_perp_cnt += 1;
             }
-        }
+        });
     }
     let h_edge_mean = if h_perp_cnt > 0 { h_perp_sum / (h_perp_cnt as f64) } else { 1.0e-6 };
     let bvh = SegmentBvh3::build(perim_segments);
 
-    let inferred_cavity_thickness = if !cavity_cond_tris.is_empty() {
+    let inferred_cavity_thickness = if !cavity_cond_faces.is_empty() {
         let mut z_min_c = f64::INFINITY;
         let mut z_max_c = f64::NEG_INFINITY;
-        for &tri in cavity_cond_tris.keys() {
-            for &v in &tri {
+        for (face, _) in cavity_cond_faces.values() {
+            for &v in face.slice() {
                 let z = pt3(disc, v)[2];
                 z_min_c = z_min_c.min(z);
                 z_max_c = z_max_c.max(z);
@@ -1239,8 +1317,8 @@ pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, c
 
     SheetPerimeter3D {
         face_to_cells,
-        sheet_tris,
-        sa_tris,
+        sheet_faces,
+        sa_faces,
         bvh,
         total_perim_len,
         h_edge_mean,
@@ -1286,9 +1364,30 @@ fn subdivided_tri_quad(n_sub: usize) -> Vec<([f64; 3], f64)> {
     out
 }
 
+/// Generates `(2 * n_sub)^2` quadrature points on the 2D reference quad `[-1, 1]^2`, returning `(uv, weight)`
+/// where `sum(weight) == 4.0`.
+fn subdivided_quad_quad(n_sub: usize) -> Vec<([f64; 2], f64)> {
+    let g2 = gauss_legendre_1d(2);
+    let inv_n = 1.0 / (n_sub as f64);
+    let mut pts_1d = Vec::with_capacity(2 * n_sub);
+    for k in 0..n_sub {
+        let lo = -1.0 + 2.0 * (k as f64) * inv_n;
+        for &(t, w) in &g2 {
+            pts_1d.push((lo + (t + 1.0) * inv_n, w * inv_n));
+        }
+    }
+    let mut out = Vec::with_capacity(pts_1d.len() * pts_1d.len());
+    for &(v, wv) in &pts_1d {
+        for &(u, wu) in &pts_1d {
+            out.push(([u, v], wu * wv));
+        }
+    }
+    out
+}
+
 /// Generates `(2 * n_sub)^3` quadrature points on the 3D reference tetrahedron by collapsing the subdivided cube,
 /// returning `(bary4, weight)` where `sum(weight) == 1.0`.
-pub(crate) fn subdivided_tet_quad(n_sub: usize) -> Vec<([f64; 4], f64)> {
+fn subdivided_tet_quad(n_sub: usize) -> Vec<([f64; 4], f64)> {
     let g0 = 0.5 * (1.0 - 1.0 / 3.0_f64.sqrt());
     let g1 = 0.5 * (1.0 + 1.0 / 3.0_f64.sqrt());
     let inv_n = 1.0 / (n_sub as f64);
@@ -1311,6 +1410,56 @@ pub(crate) fn subdivided_tet_quad(n_sub: usize) -> Vec<([f64; 4], f64)> {
         }
     }
     out
+}
+
+/// Generates sub-cell quadrature `(xi_ref, weight)` for a 3D cell (`Tet`, `Prism`, `Hex`) where `sum(weight) == meas(ref_cell)`,
+/// so `weight * |det(J_K)|` integrates physical volume.
+pub(crate) fn subdivided_cell_quad(ct: CellType, n_sub: usize) -> Vec<([f64; 3], f64)> {
+    match ct {
+        CellType::Tet => {
+            subdivided_tet_quad(n_sub).into_iter().map(|(l4, w)| ([l4[1], l4[2], l4[3]], w / 6.0)).collect()
+        }
+        CellType::Prism => {
+            let tri_sub = subdivided_tri_quad(n_sub);
+            let g2 = gauss_legendre_1d(2);
+            let inv_n = 1.0 / (n_sub as f64);
+            let mut z_1d = Vec::with_capacity(2 * n_sub);
+            for k in 0..n_sub {
+                let lo = -1.0 + 2.0 * (k as f64) * inv_n;
+                for &(t, w) in &g2 {
+                    z_1d.push((lo + (t + 1.0) * inv_n, w * inv_n));
+                }
+            }
+            let mut out = Vec::with_capacity(tri_sub.len() * z_1d.len());
+            for &(zeta, wz) in &z_1d {
+                for &(l3, wt) in &tri_sub {
+                    out.push(([l3[1], l3[2], zeta], 0.5 * wt * wz));
+                }
+            }
+            out
+        }
+        CellType::Hex => {
+            let g2 = gauss_legendre_1d(2);
+            let inv_n = 1.0 / (n_sub as f64);
+            let mut pts_1d = Vec::with_capacity(2 * n_sub);
+            for k in 0..n_sub {
+                let lo = -1.0 + 2.0 * (k as f64) * inv_n;
+                for &(t, w) in &g2 {
+                    pts_1d.push((lo + (t + 1.0) * inv_n, w * inv_n));
+                }
+            }
+            let mut out = Vec::with_capacity(pts_1d.len().pow(3));
+            for &(z, wz) in &pts_1d {
+                for &(v, wv) in &pts_1d {
+                    for &(u, wu) in &pts_1d {
+                        out.push(([u, v, z], wu * wv * wz));
+                    }
+                }
+            }
+            out
+        }
+        CellType::Tri | CellType::Quad => Vec::new(),
+    }
 }
 
 fn result_is_order_1(ef: &EFieldAccessor<'_>, result: &SolveResult) -> bool {
@@ -1494,8 +1643,21 @@ impl PreparedTls {
     }
 }
 
+fn cell_bbox_diag(disc: &MixedDiscretisation, v: &[u32]) -> f64 {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &vi in v {
+        let p = pt3(disc, vi);
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    norm3(sub3(hi, lo))
+}
+
 fn integrate_tls_3d(
-    disc: &Discretisation,
+    disc: &MixedDiscretisation,
     ef: &EFieldAccessor<'_>,
     meta: &TlsMeta,
     p: &TlsParams,
@@ -1503,9 +1665,12 @@ fn integrate_tls_3d(
     is_p1_field: bool,
     with_plateau_samples: bool,
 ) -> Result<(PreparedTls3d, Option<(PreparedTls3d, PreparedTls3d)>), Error> {
-    let geo = geometry(disc);
-    let quad3 = quad_rule(3, 4);
-    let shapes3: Vec<Vec<f64>> = quad3.lam.iter().map(|l| shape(l, ef.order).0).collect();
+    let rules3 = quad_rules_mixed_table(4);
+    let mut shapes3_by_ct: [Vec<Vec<f64>>; 5] = Default::default();
+    for ct in [CellType::Tet, CellType::Prism, CellType::Hex] {
+        let idx = ct.code() as usize;
+        shapes3_by_ct[idx] = rules3[idx].pts.iter().map(|xi| lagrange_shape(ct, ef.space, xi).0).collect();
+    }
     let nc = disc.n_cells();
 
     let cell_eps: Vec<f64> =
@@ -1514,21 +1679,27 @@ fn integrate_tls_3d(
     let eps_vac = 1.0_f64;
 
     // 1. Bulk electric energy U_elec
+    let mut sn = Vec::new();
+    let mut sdn = Vec::new();
     let mut u_elec_j = 0.0;
     let mut cell_energy = vec![0.0; nc];
+    let mut cell_vol = vec![0.0; nc];
     for ci in 0..nc {
-        let ct_opt = tet_curved_ct(disc, ci);
+        let ct = disc.cell_type(ci);
+        let idx = ct.code() as usize;
+        let rule = &rules3[idx];
+        let shapes = &shapes3_by_ct[idx];
+        let iso = IsoparametricCell::from_mesh(disc, ci);
         let mut e2_vol = 0.0;
-        for (q, sh) in shapes3.iter().enumerate() {
+        let mut vol_acc = 0.0;
+        for (q, sh) in shapes.iter().enumerate() {
             let e = ef.eval_with_shapes(ci, sh);
-            let vol = if let Some(ct) = &ct_opt {
-                let p = &quad3.lam[q];
-                ct.jacobian(&[p[0], p[1], p[2], p[3]]).1.abs() / 6.0
-            } else {
-                geo.vol[ci]
-            };
-            e2_vol += quad3.w[q] * vol * norm_sq3(&e);
+            let jac = iso.eval_into(&rule.pts[q], &mut sn, &mut sdn);
+            let dvol = rule.w[q] * jac.det.abs();
+            vol_acc += dvol;
+            e2_vol += dvol * norm_sq3(&e);
         }
+        cell_vol[ci] = vol_acc;
         let ue = c_e * EPS0 * cell_eps[ci] * e2_vol;
         cell_energy[ci] = ue;
         u_elec_j += ue;
@@ -1537,7 +1708,7 @@ fn integrate_tls_3d(
         return Err(Error::invalid("3D electric field has zero stored energy"));
     }
 
-    // 2. Detect sheet triangles, SA triangles, and build flat 3D AABB BVH over singular perimeter
+    // 2. Detect sheet facets, SA facets, and build flat 3D AABB BVH over singular perimeter
     let perim = detect_sheet_perimeter_3d(disc, meta, &cell_eps);
     let d_film =
         p.d.or_else(|| meta.sheet_thickness_m.values().copied().find(|&t| t > 0.0))
@@ -1550,82 +1721,179 @@ fn integrate_tls_3d(
     };
 
     // Precompute quadrature rules once so an opt-in R_0 plateau check reuses BVH & quadrature tables.
-    let quad2 = quad_rule(2, 4);
+    let tri_far = facet_rule_mixed(FacetType::Tri3, 4);
+    let quad_far = facet_rule_mixed(FacetType::Quad4, 4);
     let sub_tri = subdivided_tri_quad(12);
-    let sub_tet = if !perim.bvh.is_empty() && r0 > 0.0 { subdivided_tet_quad(4) } else { Vec::new() };
-    let sub_tet_shapes: Vec<Vec<f64>> = sub_tet.iter().map(|(l, _)| shape(l, ef.order).0).collect();
+    let sub_quad = subdivided_quad_quad(12);
+    let mut sub_cell_by_ct: [Vec<([f64; 3], f64)>; 5] = Default::default();
+    let mut sub_shapes_by_ct: [Vec<Vec<f64>>; 5] = Default::default();
+    if !perim.bvh.is_empty() && r0 > 0.0 {
+        for ct in [CellType::Tet, CellType::Prism, CellType::Hex] {
+            let idx = ct.code() as usize;
+            let pts = subdivided_cell_quad(ct, 4);
+            sub_shapes_by_ct[idx] = pts.iter().map(|(xi, _)| lagrange_shape(ct, ef.space, xi).0).collect();
+            sub_cell_by_ct[idx] = pts;
+        }
+    }
 
     let integrate_at_r0 = |r0_val: f64| -> PreparedTls3d {
         let r0_sq = r0_val * r0_val;
         let half_r0_sq = (0.5 * r0_val) * (0.5 * r0_val);
+        let mut s_sh = Vec::new();
+        let mut s_dsh = Vec::new();
 
-        let integrate_surface_tri = |tri: [u32; 3], ci: usize, lf: [usize; 3]| -> (f64, f64, f64, f64) {
-            let (p0, p1, p2) = (pt3(disc, tri[0]), pt3(disc, tri[1]), pt3(disc, tri[2]));
-            let n_raw = cross3(sub3(p1, p0), sub3(p2, p0));
-            let n_len = norm3(n_raw);
-            let area = 0.5 * n_len;
-            if area <= 0.0 {
+        let mut integrate_surface_face = |face: &Face3D, ci: usize| -> (f64, f64, f64, f64) {
+            let vs = face.slice();
+            let (n_hat_flat, flat_area) = face_normal_area(disc, vs);
+            if flat_area <= 0.0 {
                 return (0.0, 0.0, 0.0, 0.0);
             }
-            let n_hat = [n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len];
-            let h_tri = area.sqrt();
-
+            let h_face = flat_area.sqrt();
             let min_v_dist = if perim.bvh.is_empty() {
                 f64::INFINITY
             } else {
-                let d0 = perim.bvh.min_dist(p0);
-                let d1 = perim.bvh.min_dist(p1);
-                let d2 = perim.bvh.min_dist(p2);
-                d0.min(d1).min(d2)
+                vs.iter().map(|&vi| perim.bvh.min_dist(pt3(disc, vi))).fold(f64::INFINITY, f64::min)
             };
 
             let mut ext_en2 = 0.0;
             let mut ext_epar2 = 0.0;
             let mut col_en2 = 0.0;
             let mut col_epar2 = 0.0;
+            let ct = disc.cell_type(ci);
 
-            if min_v_dist > r0_val + 1.5 * h_tri {
-                for (q, l2) in quad2.lam.iter().enumerate() {
-                    let mut lam4 = [0.0; 4];
-                    lam4[lf[0]] = l2[0];
-                    lam4[lf[1]] = l2[1];
-                    lam4[lf[2]] = l2[2];
-                    let (sh, _) = shape(&lam4, ef.order);
-                    let e = ef.eval_with_shapes(ci, &sh);
-                    let en = e[0].scale(n_hat[0]) + e[1].scale(n_hat[1]) + e[2].scale(n_hat[2]);
-                    let en2 = en.norm_sqr();
-                    let epar2 = (norm_sq3(&e) - en2).max(0.0);
-                    let wq = quad2.w[q] * area;
+            let mut eval_point = |uv: [f64; 2], n_hat: [f64; 3], wq: f64, is_ext: bool| {
+                let Some(xi) = facet_vertices_to_cell_ref(disc, ci, vs, uv) else {
+                    return;
+                };
+                lagrange_shape_into(ct, ef.space, &xi, &mut s_sh, &mut s_dsh);
+                let e = ef.eval_with_shapes(ci, &s_sh);
+                let en = e[0].scale(n_hat[0]) + e[1].scale(n_hat[1]) + e[2].scale(n_hat[2]);
+                let en2 = en.norm_sqr();
+                let epar2 = (norm_sq3(&e) - en2).max(0.0);
+                if is_ext {
                     ext_en2 += wq * en2;
                     ext_epar2 += wq * epar2;
+                } else {
+                    col_en2 += wq * en2;
+                    col_epar2 += wq * epar2;
                 }
-            } else {
-                for &(l2, w_ref) in &sub_tri {
-                    let x = [
-                        l2[0] * p0[0] + l2[1] * p1[0] + l2[2] * p2[0],
-                        l2[0] * p0[1] + l2[1] * p1[1] + l2[2] * p2[1],
-                        l2[0] * p0[2] + l2[1] * p1[2] + l2[2] * p2[2],
-                    ];
-                    let dist_sq = perim.bvh.min_dist_sq(x);
-                    if dist_sq <= half_r0_sq {
-                        continue;
-                    }
-                    let mut lam4 = [0.0; 4];
-                    lam4[lf[0]] = l2[0];
-                    lam4[lf[1]] = l2[1];
-                    lam4[lf[2]] = l2[2];
-                    let (sh, _) = shape(&lam4, ef.order);
-                    let e = ef.eval_with_shapes(ci, &sh);
-                    let en = e[0].scale(n_hat[0]) + e[1].scale(n_hat[1]) + e[2].scale(n_hat[2]);
-                    let en2 = en.norm_sqr();
-                    let epar2 = (norm_sq3(&e) - en2).max(0.0);
-                    let wq = w_ref * area;
-                    if dist_sq > r0_sq {
-                        ext_en2 += wq * en2;
-                        ext_epar2 += wq * epar2;
+            };
+
+            if vs.len() == 3 {
+                let (p0, p1, p2) = (pt3(disc, vs[0]), pt3(disc, vs[1]), pt3(disc, vs[2]));
+                let e01 = disc.edge_index(vs[0], vs[1]).and_then(|eid| disc.edge_node(eid));
+                let e02 = disc.edge_index(vs[0], vs[2]).and_then(|eid| disc.edge_node(eid));
+                let e12 = disc.edge_index(vs[1], vs[2]).and_then(|eid| disc.edge_node(eid));
+                let cnodes = if e01.is_some() || e02.is_some() || e12.is_some() {
+                    let mid = |opt: Option<[f64; 3]>, a: [f64; 3], b: [f64; 3]| {
+                        opt.unwrap_or([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])])
+                    };
+                    Some([p0, p1, p2, mid(e01, p0, p1), mid(e02, p0, p2), mid(e12, p1, p2)])
+                } else {
+                    None
+                };
+                let tri_geom = |uv: [f64; 2]| -> ([f64; 3], f64, [f64; 3]) {
+                    if let Some(nodes) = &cnodes {
+                        let (phi, dphi) = facet_lagrange_shape(FacetType::Tri3, LagrangeSpace::Order2Serendipity, &uv);
+                        let (mut x, mut t0, mut t1) = ([0.0; 3], [0.0; 3], [0.0; 3]);
+                        for (a, node) in nodes.iter().enumerate() {
+                            for k in 0..3 {
+                                x[k] += phi[a] * node[k];
+                                t0[k] += dphi[a][0] * node[k];
+                                t1[k] += dphi[a][1] * node[k];
+                            }
+                        }
+                        let nr = cross3(t0, t1);
+                        let nl = norm3(nr);
+                        if nl > 1e-30 {
+                            (x, nl, [nr[0] / nl, nr[1] / nl, nr[2] / nl])
+                        } else {
+                            (x, 2.0 * flat_area, n_hat_flat)
+                        }
                     } else {
-                        col_en2 += wq * en2;
-                        col_epar2 += wq * epar2;
+                        let l0 = 1.0 - uv[0] - uv[1];
+                        let x = [
+                            l0 * p0[0] + uv[0] * p1[0] + uv[1] * p2[0],
+                            l0 * p0[1] + uv[0] * p1[1] + uv[1] * p2[1],
+                            l0 * p0[2] + uv[0] * p1[2] + uv[1] * p2[2],
+                        ];
+                        (x, 2.0 * flat_area, n_hat_flat)
+                    }
+                };
+                if min_v_dist > r0_val + 1.5 * h_face {
+                    for (&uv, &w_ref) in tri_far.pts.iter().zip(&tri_far.w) {
+                        let (_, ds, n_hat) = tri_geom(uv);
+                        eval_point(uv, n_hat, w_ref * ds, true);
+                    }
+                } else {
+                    for &(l2, w_bary) in &sub_tri {
+                        let uv = [l2[1], l2[2]];
+                        let (x, ds, n_hat) = tri_geom(uv);
+                        let dist_sq = perim.bvh.min_dist_sq(x);
+                        if dist_sq <= half_r0_sq {
+                            continue;
+                        }
+                        eval_point(uv, n_hat, w_bary * 0.5 * ds, dist_sq > r0_sq);
+                    }
+                }
+            } else if vs.len() == 4 {
+                let p = [pt3(disc, vs[0]), pt3(disc, vs[1]), pt3(disc, vs[2]), pt3(disc, vs[3])];
+                let qfn = disc.quad_face_index([vs[0], vs[1], vs[2], vs[3]]).and_then(|id| disc.quad_face_node(id));
+                let emids = [
+                    disc.edge_index(vs[0], vs[1]).and_then(|e| disc.edge_node(e)),
+                    disc.edge_index(vs[1], vs[2]).and_then(|e| disc.edge_node(e)),
+                    disc.edge_index(vs[2], vs[3]).and_then(|e| disc.edge_node(e)),
+                    disc.edge_index(vs[3], vs[0]).and_then(|e| disc.edge_node(e)),
+                ];
+                let (f_space, qnodes) = if qfn.is_some() || emids.iter().any(Option::is_some) {
+                    let mut ns = p.to_vec();
+                    for (k, &(i, j)) in femcore::mesh::mixed::QUAD_EDGES.iter().enumerate() {
+                        ns.push(emids[k].unwrap_or([
+                            0.5 * (p[i][0] + p[j][0]),
+                            0.5 * (p[i][1] + p[j][1]),
+                            0.5 * (p[i][2] + p[j][2]),
+                        ]));
+                    }
+                    if let Some(c) = qfn {
+                        ns.push(c);
+                        (LagrangeSpace::Order2Tensor, ns)
+                    } else {
+                        (LagrangeSpace::Order2Serendipity, ns)
+                    }
+                } else {
+                    (LagrangeSpace::Order1, p.to_vec())
+                };
+                let quad_geom = |uv: [f64; 2]| -> ([f64; 3], f64, [f64; 3]) {
+                    let (phi, dphi) = facet_lagrange_shape(FacetType::Quad4, f_space, &uv);
+                    let (mut x, mut t0, mut t1) = ([0.0; 3], [0.0; 3], [0.0; 3]);
+                    for (a, node) in qnodes.iter().enumerate() {
+                        for k in 0..3 {
+                            x[k] += phi[a] * node[k];
+                            t0[k] += dphi[a][0] * node[k];
+                            t1[k] += dphi[a][1] * node[k];
+                        }
+                    }
+                    let nr = cross3(t0, t1);
+                    let ds = norm3(nr);
+                    if ds > 1e-30 {
+                        (x, ds, [nr[0] / ds, nr[1] / ds, nr[2] / ds])
+                    } else {
+                        (x, 0.25 * flat_area, n_hat_flat)
+                    }
+                };
+                if min_v_dist > r0_val + 1.5 * h_face {
+                    for (&uv, &w_ref) in quad_far.pts.iter().zip(&quad_far.w) {
+                        let (_, ds, n_hat) = quad_geom(uv);
+                        eval_point(uv, n_hat, w_ref * ds, true);
+                    }
+                } else {
+                    for &(uv, w_ref) in &sub_quad {
+                        let (x, ds, n_hat) = quad_geom(uv);
+                        let dist_sq = perim.bvh.min_dist_sq(x);
+                        if dist_sq <= half_r0_sq {
+                            continue;
+                        }
+                        eval_point(uv, n_hat, w_ref * ds, dist_sq > r0_sq);
                     }
                 }
             }
@@ -1636,11 +1904,11 @@ fn integrate_tls_3d(
         let (mut ms_ext_eps2_en2, mut ms_ext_epar2, mut ms_col_eps2_en2, mut ms_col_epar2) = (0.0, 0.0, 0.0, 0.0);
         let (mut sa_ext_eps2_en2, mut sa_ext_epar2, mut sa_col_eps2_en2, mut sa_col_epar2) = (0.0, 0.0, 0.0, 0.0);
 
-        for &tri in perim.sheet_tris.keys() {
-            let Some(cells) = perim.face_to_cells.get(&tri) else { continue };
-            for &(ci, lf) in cells {
+        for (key, (face, _)) in &perim.sheet_faces {
+            let Some(cells) = perim.face_to_cells.get(key) else { continue };
+            for &ci in cells {
                 let eps_c = cell_eps[ci];
-                let (ext_en2, ext_epar2, col_en2, col_epar2) = integrate_surface_tri(tri, ci, lf);
+                let (ext_en2, ext_epar2, col_en2, col_epar2) = integrate_surface_face(face, ci);
                 let eps2 = eps_c * eps_c;
                 if eps_c <= 1.5 {
                     ma_ext_eps2_en2 += eps2 * ext_en2;
@@ -1656,11 +1924,11 @@ fn integrate_tls_3d(
             }
         }
 
-        for &tri in &perim.sa_tris {
-            let Some(cells) = perim.face_to_cells.get(&tri) else { continue };
-            if let Some(&(c_vac, lf)) = cells.iter().find(|&&(ci, _)| cell_eps[ci] <= 1.5) {
+        for (key, face) in &perim.sa_faces {
+            let Some(cells) = perim.face_to_cells.get(key) else { continue };
+            if let Some(&c_vac) = cells.iter().find(|&&ci| cell_eps[ci] <= 1.5) {
                 let eps_c = cell_eps[c_vac];
-                let (ext_en2, ext_epar2, col_en2, col_epar2) = integrate_surface_tri(tri, c_vac, lf);
+                let (ext_en2, ext_epar2, col_en2, col_epar2) = integrate_surface_face(face, c_vac);
                 let eps2 = eps_c * eps_c;
                 sa_ext_eps2_en2 += eps2 * ext_en2;
                 sa_ext_epar2 += ext_epar2;
@@ -1673,40 +1941,32 @@ fn integrate_tls_3d(
         let mut u_tube_val = 0.0;
         if !perim.bvh.is_empty() && r0_val > 0.0 {
             for ci in 0..nc {
+                let ct = disc.cell_type(ci);
+                let idx = ct.code() as usize;
                 let v = disc.cell(ci);
-                let pts = [pt3(disc, v[0]), pt3(disc, v[1]), pt3(disc, v[2]), pt3(disc, v[3])];
                 let mut d_min = f64::INFINITY;
                 let mut d_max = 0.0_f64;
-                for &pt in &pts {
-                    let d = perim.bvh.min_dist(pt);
+                for &vi in v {
+                    let d = perim.bvh.min_dist(pt3(disc, vi));
                     d_min = d_min.min(d);
                     d_max = d_max.max(d);
                 }
-                let h_tet = (6.0 * geo.vol[ci]).cbrt();
-                if d_min > r0_val + h_tet {
+                let h_cell = if ct == CellType::Tet { (6.0 * cell_vol[ci]).cbrt() } else { cell_bbox_diag(disc, v) };
+                if d_min > r0_val + h_cell {
                     continue;
                 }
                 if d_max <= r0_val {
                     u_tube_val += cell_energy[ci];
                 } else {
-                    let ct_opt = tet_curved_ct(disc, ci);
+                    let iso = IsoparametricCell::from_mesh(disc, ci);
                     let base_scale = c_e * EPS0 * cell_eps[ci];
-                    for (q, &(l4, w_ref)) in sub_tet.iter().enumerate() {
-                        let (x, vol) = if let Some(ct) = &ct_opt {
-                            (ct.position(&l4), ct.jacobian(&l4).1.abs() / 6.0)
-                        } else {
-                            (
-                                [
-                                    l4[0] * pts[0][0] + l4[1] * pts[1][0] + l4[2] * pts[2][0] + l4[3] * pts[3][0],
-                                    l4[0] * pts[0][1] + l4[1] * pts[1][1] + l4[2] * pts[2][1] + l4[3] * pts[3][1],
-                                    l4[0] * pts[0][2] + l4[1] * pts[1][2] + l4[2] * pts[2][2] + l4[3] * pts[3][2],
-                                ],
-                                geo.vol[ci],
-                            )
-                        };
-                        if perim.bvh.min_dist_sq(x) <= r0_sq {
-                            let e = ef.eval_with_shapes(ci, &sub_tet_shapes[q]);
-                            u_tube_val += base_scale * vol * w_ref * norm_sq3(&e);
+                    let sub_pts = &sub_cell_by_ct[idx];
+                    let sub_shapes = &sub_shapes_by_ct[idx];
+                    for (q, &(xi, w_ref)) in sub_pts.iter().enumerate() {
+                        let jac = iso.eval_into(&xi, &mut s_sh, &mut s_dsh);
+                        if perim.bvh.min_dist_sq(jac.x) <= r0_sq {
+                            let e = ef.eval_with_shapes(ci, &sub_shapes[q]);
+                            u_tube_val += base_scale * jac.det.abs() * w_ref * norm_sq3(&e);
                         }
                     }
                 }
@@ -1798,7 +2058,7 @@ fn build_r0_plateau_check(
 }
 
 fn run_tls_3d(
-    disc: &Discretisation,
+    disc: &MixedDiscretisation,
     ef: &EFieldAccessor<'_>,
     meta: &TlsMeta,
     p: &TlsParams,
@@ -1813,8 +2073,7 @@ fn run_tls_3d(
 fn synthesize_linear_combination_solution(
     solutions: &[Solution],
     weights: &[f64],
-    dim: usize,
-    n_cells: usize,
+    disc: &MixedDiscretisation,
 ) -> Result<Solution, Error> {
     if weights.is_empty() || weights.len() > solutions.len() {
         return Err(Error::invalid(format!(
@@ -1827,9 +2086,9 @@ fn synthesize_linear_combination_solution(
         return Err(Error::NonFinite("terminal voltage weights must be finite numbers".into()));
     }
 
-    let first_ef = EFieldAccessor::new(&solutions[0], dim, n_cells)?;
+    let first_ef = EFieldAccessor::new(&solutions[0], disc)?;
     let nloc = first_ef.nloc;
-    let total_len = n_cells * nloc;
+    let total_len = disc.n_cells() * nloc;
 
     let mut ex_re = vec![0.0; total_len];
     let mut ey_re = if first_ef.ey.is_some() { Some(vec![0.0; total_len]) } else { None };
@@ -1839,7 +2098,7 @@ fn synthesize_linear_combination_solution(
         if w == 0.0 {
             continue;
         }
-        let ef_i = EFieldAccessor::new(&solutions[i], dim, n_cells)?;
+        let ef_i = EFieldAccessor::new(&solutions[i], disc)?;
         if ef_i.nloc != nloc {
             return Err(Error::invalid("terminal solutions have mismatched finite-element order / nloc"));
         }
@@ -1923,7 +2182,7 @@ fn prepare_quasi_electrostatic_tls_inner(
 
     let meta = TlsMeta::of(electro_result).unwrap_or_default();
     let p = TlsParams::from_json(params, &meta)?;
-    let disc = discretise(electro_mesh)?;
+    let disc = crate::resolve_result_mixed(electro_mesh, electro_result)?;
     if disc.dim != electro_result.dim as usize {
         return Err(Error::invalid(format!("the result is {}D but the mesh is {}D", electro_result.dim, disc.dim)));
     }
@@ -1935,9 +2194,8 @@ fn prepare_quasi_electrostatic_tls_inner(
                 "modal_freqs_hz[{m_idx}] must be a non-negative finite frequency in Hz"
             )));
         }
-        let synth_sol =
-            synthesize_linear_combination_solution(&electro_result.solutions, v_m, disc.dim, disc.n_cells())?;
-        let ef = EFieldAccessor::new(&synth_sol, disc.dim, disc.n_cells())?;
+        let synth_sol = synthesize_linear_combination_solution(&electro_result.solutions, v_m, &disc)?;
+        let ef = EFieldAccessor::new(&synth_sol, &disc)?;
         let mut p_mode = p.clone();
         p_mode.solution = m_idx;
         let is_p1_field = result_is_order_1(&ef, electro_result);
@@ -1982,7 +2240,7 @@ pub(crate) fn prepare_tls(
 ) -> Result<(PreparedTls, TlsParams), Error> {
     let meta = TlsMeta::of(result).unwrap_or_default();
     let p = TlsParams::from_json(params, &meta)?;
-    let disc = discretise(mesh)?;
+    let disc = crate::resolve_result_mixed(mesh, result)?;
     if disc.dim != result.dim as usize {
         return Err(Error::invalid(format!("the result is {}D but the mesh is {}D", result.dim, disc.dim)));
     }
@@ -1994,7 +2252,7 @@ pub(crate) fn prepare_tls(
         )));
     }
     let sol = &result.solutions[p.solution];
-    let ef = EFieldAccessor::new(sol, disc.dim, disc.n_cells())?;
+    let ef = EFieldAccessor::new(sol, &disc)?;
     let c_e = if result.physics == "ems" { 0.25 } else { 0.5 };
     let is_p1_field = result_is_order_1(&ef, result);
     let prepared = match disc.dim {
@@ -2054,7 +2312,7 @@ pub fn tls_participation(mesh: &Mesh, result: &SolveResult) -> Result<TlsReport,
 pub fn tls_participation_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -> Result<TlsReport, Error> {
     let meta = TlsMeta::of(result).unwrap_or_default();
     let p = TlsParams::from_json(params, &meta)?;
-    let disc = discretise(mesh)?;
+    let disc = crate::resolve_result_mixed(mesh, result)?;
     if disc.dim != result.dim as usize {
         return Err(Error::invalid(format!("the result is {}D but the mesh is {}D", result.dim, disc.dim)));
     }
@@ -2066,7 +2324,7 @@ pub fn tls_participation_with_params(mesh: &Mesh, result: &SolveResult, params: 
         )));
     }
     let sol = &result.solutions[p.solution];
-    let ef = EFieldAccessor::new(sol, disc.dim, disc.n_cells())?;
+    let ef = EFieldAccessor::new(sol, &disc)?;
     let c_e = if result.physics == "ems" { 0.25 } else { 0.5 };
     let is_p1_field = result_is_order_1(&ef, result);
 
@@ -2123,6 +2381,8 @@ mod tests {
     use super::*;
     use nyx_physics::{TlsInterfaceSpec, TlsInterfaces};
     use std::time::Instant;
+
+    const FACES_3D: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
 
     #[test]
     fn segment_bvh3_matches_exact_brute_force_and_queries_4000_segments_fast() {
@@ -2307,8 +2567,8 @@ mod tests {
         if let Some(tri) = found_mid_tri {
             let mut sm_qp = sm.clone();
             let e = [tri[0].min(tri[1]), tri[0].max(tri[1])];
-            let p0 = pt3(&sm_qp, e[0]);
-            let p1 = pt3(&sm_qp, e[1]);
+            let p0 = sm_qp.point(e[0] as usize);
+            let p1 = sm_qp.point(e[1] as usize);
             let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2])];
             sm_qp.set_edge_nodes(&[(e, mid)]);
             sm_qp.set_qp_edges(&[e]);
@@ -2363,7 +2623,7 @@ mod tests {
         // 4. 2D mesh also surfaces r0_m = 0.0, i_edge = 0.0, and positive h_edge_mean_m cleanly
         let sm2 = femcore::testkit::rect_split_x(20.0e-6, 20.0e-6, 10.0e-6, 5.0e-6);
         let mesh2 = Mesh::from_solver_mesh(&sm2).unwrap();
-        let nc2 = mesh2.discretise().unwrap().n_cells();
+        let nc2 = mesh2.discretise_mixed().unwrap().n_cells();
         let meta2 = TlsMeta {
             domain_eps_r: [(1, 11.45), (2, 1.0)].into_iter().collect(),
             conductor_labels: vec![1],
@@ -2430,7 +2690,7 @@ mod tests {
             vec![10, 20],
         );
         let mesh = Mesh::from_solver_mesh(&sm).unwrap();
-        let disc = mesh.discretise().unwrap();
+        let disc = mesh.discretise_mixed().unwrap();
         let meta = TlsMeta {
             domain_eps_r: [(1, 11.45), (2, 1.0)].into_iter().collect(),
             sheet_labels: vec![10],
@@ -2575,5 +2835,180 @@ mod tests {
         let jf = rep_fine.to_json();
         assert_eq!(jf["edge_singularity_underresolved"], json!(false), "corner-refined 2D CPW JSON: {jf}");
         assert!(jf.get("warning").is_none());
+    }
+
+    #[test]
+    fn mixed_2d_tri_quad_and_3d_hex_prism_tls_with_poison_padding() {
+        use femcore::fem_mixed::lagrange_nloc;
+        use femcore::mesh::cells::CellMesh;
+
+        // 1. 2D Tri + Quad mesh: y in [-1 um, 0] (Quad, eps=11.45) and y in [0, 1 um] (Tri, eps=1.0)
+        // x in [0, 2 um] split at x = 1 um; edge [0..1 um] at y=0 is conductor (lab=10), [1..2 um] is SA interface.
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![
+            [0.0, -1.0e-6],
+            [1.0e-6, -1.0e-6],
+            [2.0e-6, -1.0e-6],
+            [0.0, 0.0],
+            [1.0e-6, 0.0],
+            [2.0e-6, 0.0],
+            [0.0, 1.0e-6],
+            [1.0e-6, 1.0e-6],
+            [2.0e-6, 1.0e-6],
+        ];
+        cm2.push_cell(CellType::Quad, &[0, 1, 4, 3], 1);
+        cm2.push_cell(CellType::Quad, &[1, 2, 5, 4], 1);
+        cm2.push_cell(CellType::Tri, &[3, 4, 6], 2);
+        cm2.push_cell(CellType::Tri, &[4, 7, 6], 2);
+        cm2.push_cell(CellType::Tri, &[4, 5, 7], 2);
+        cm2.push_cell(CellType::Tri, &[5, 8, 7], 2);
+        cm2.push_facet(&[3, 4], 10);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        md2.validate_conforming().unwrap();
+        let stride2 = md2.max_lagrange_nloc(LagrangeSpace::Order1);
+        assert_eq!(stride2, 4);
+        let nc2 = md2.n_cells();
+        let (ex0, ez0) = (3.0e4_f64, 4.0e4_f64);
+        let fill2 = |val: f64| -> Vec<f64> {
+            let mut v = vec![f64::NAN; nc2 * stride2];
+            for ci in 0..nc2 {
+                for a in 0..lagrange_nloc(md2.cell_type(ci), LagrangeSpace::Order1) {
+                    v[ci * stride2 + a] = val;
+                }
+            }
+            v
+        };
+        let meta2 = TlsMeta {
+            domain_eps_r: [(1, 11.45), (2, 1.0)].into_iter().collect(),
+            conductor_labels: vec![10],
+            ..Default::default()
+        };
+        let res2 = SolveResult {
+            physics: "dfs".into(),
+            study: "electrostatic".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: stride2,
+                        re: fill2(ex0),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: stride2,
+                        re: fill2(ez0),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            scalars: vec![meta2.scalar()],
+            ..Default::default()
+        };
+        let rep2 = tls_participation(&Mesh::D2(cm2), &res2).unwrap();
+        let want_u2 = 0.5 * EPS0 * (11.45 * 2.0e-12 + 1.0 * 2.0e-12) * (ex0 * ex0 + ez0 * ez0);
+        assert!((rep2.u_elec_j - want_u2).abs() < 1e-12 * want_u2);
+        assert!(rep2.p_ma > 0.0 && rep2.p_ms > 0.0 && rep2.p_sa > 0.0 && rep2.q_tls.is_finite());
+
+        // 2. 3D Hex + Prism mesh: 3x3 grid over [0, 30 um]^2, two z-layers [-10 um, 0] (sub) & [0, 10 um] (vac).
+        // Row j = 2 uses Prisms, rows j = 0..2 use Hexes; center Quad4 face [10..20]^2 at z=0 is interior sheet (lab=77).
+        let mut cm3 = CellMesh::<3>::new();
+        let vid = |i: usize, j: usize, k: usize| (k * 16 + j * 4 + i) as u32;
+        for k in 0..=2 {
+            let z = -10.0e-6 + 10.0e-6 * (k as f64);
+            for j in 0..=3 {
+                let y = 10.0e-6 * (j as f64);
+                for i in 0..=3 {
+                    cm3.points.push([10.0e-6 * (i as f64), y, z]);
+                }
+            }
+        }
+        for k in 0..2 {
+            let dom = if k == 0 { 1 } else { 2 };
+            for j in 0..3 {
+                for i in 0..3 {
+                    let b = [vid(i, j, k), vid(i + 1, j, k), vid(i + 1, j + 1, k), vid(i, j + 1, k)];
+                    let t = [vid(i, j, k + 1), vid(i + 1, j, k + 1), vid(i + 1, j + 1, k + 1), vid(i, j + 1, k + 1)];
+                    if j < 2 {
+                        cm3.push_cell(CellType::Hex, &[b[0], b[1], b[2], b[3], t[0], t[1], t[2], t[3]], dom);
+                    } else {
+                        cm3.push_cell(CellType::Prism, &[b[0], b[1], b[2], t[0], t[1], t[2]], dom);
+                        cm3.push_cell(CellType::Prism, &[b[0], b[2], b[3], t[0], t[2], t[3]], dom);
+                    }
+                }
+            }
+        }
+        cm3.push_facet(&[vid(1, 1, 1), vid(2, 1, 1), vid(2, 2, 1), vid(1, 2, 1)], 77);
+        let md3 = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        md3.validate_conforming().unwrap();
+        let stride3 = md3.max_lagrange_nloc(LagrangeSpace::Order1);
+        assert_eq!(stride3, 8);
+        let nc3 = md3.n_cells();
+        let (ex3, ey3, ez3) = (1.0e5_f64, 0.5e5_f64, 2.0e5_f64);
+        let fill3 = |val: f64| -> Vec<f64> {
+            let mut v = vec![f64::NAN; nc3 * stride3];
+            for ci in 0..nc3 {
+                for a in 0..lagrange_nloc(md3.cell_type(ci), LagrangeSpace::Order1) {
+                    v[ci * stride3 + a] = val;
+                }
+            }
+            v
+        };
+        let meta3 = TlsMeta {
+            domain_eps_r: [(1, 11.45), (2, 1.0)].into_iter().collect(),
+            sheet_labels: vec![77],
+            conductor_labels: vec![77],
+            ..Default::default()
+        };
+        let res3 = SolveResult {
+            physics: "dfs".into(),
+            study: "electrostatic".into(),
+            dim: 3,
+            order: 1,
+            solutions: vec![Solution {
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: stride3,
+                        re: fill3(ex3),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ey".into(),
+                        unit: "V/m".into(),
+                        nloc: stride3,
+                        re: fill3(ey3),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: stride3,
+                        re: fill3(ez3),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            scalars: vec![meta3.scalar()],
+            ..Default::default()
+        };
+        let rep3 = tls_participation_with_params(&Mesh::D3(cm3), &res3, &json!({ "d": 200.0e-9 })).unwrap();
+        let vol_layer = 30.0e-6 * 30.0e-6 * 10.0e-6;
+        let want_u3 = 0.5 * EPS0 * (11.45 + 1.0) * vol_layer * (ex3 * ex3 + ey3 * ey3 + ez3 * ez3);
+        assert!((rep3.u_elec_j - want_u3).abs() < 1e-12 * want_u3);
+        assert!((rep3.convergence_check["perimeter_len_m"].as_f64().unwrap() - 40.0e-6).abs() < 1e-12);
+        assert!(rep3.i_edge > 0.0 && rep3.p_ma > 0.0 && rep3.p_ms > 0.0 && rep3.p_sa > 0.0 && rep3.q_tls.is_finite());
     }
 }

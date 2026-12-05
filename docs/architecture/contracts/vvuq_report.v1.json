@@ -2,6 +2,7 @@
   "build": {
     "arch": "x86_64",
     "cargo_lock_blake3": "b3:44444444444444444444444444444444",
+    "determinism_mode": "same_threads",
     "git_commit": "0123456789abcdef",
     "git_dirty": false,
     "nyx_factor_threads": 4,

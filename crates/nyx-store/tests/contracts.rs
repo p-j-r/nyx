@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! Interface contracts of nyx-store (docs/architecture/adr/0014 and 0019): the files other programs and later versions of nyx read.
+//! Interface contracts of nyx-store (`docs/knowledge/features/store-workspace-archive.md`): the files other programs and later versions of nyx read.
 //!
 //! * `store_workflow` / `store_run`: exemplar `workflow.json` and `runs.jsonl` line (docs/architecture/contracts/store_*.v1.json).
 //! * `store_format_gate`: a manifest from a newer nyx is refused, not misread.
@@ -140,6 +140,7 @@ fn store_run_record_exemplar_is_stable_and_old_lines_still_read() {
             cpu_arch: "x86_64".into(),
             nyx_threads: 4,
             nyx_factor_threads: 4,
+            determinism_mode: String::new(),
             created_utc: "2026-11-03T00:00:00Z".into(),
         }),
         diagnostics: Some(RunDiagnosticsSummary {

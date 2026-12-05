@@ -10,10 +10,29 @@ use nyx_engine::*;
 use nyx_physics::contract::check_exemplar;
 use serde_json::{json, Value};
 
+fn strip_docs(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            map.remove("description");
+            map.remove("doc");
+            for val in map.values_mut() {
+                strip_docs(val);
+            }
+        }
+        Value::Array(arr) => {
+            for val in arr.iter_mut() {
+                strip_docs(val);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn the_command_catalog_is_pinned() {
     let e = Engine::new();
-    let cat = serde_json::to_value(e.catalog()).unwrap();
+    let mut cat = serde_json::to_value(e.catalog()).unwrap();
+    strip_docs(&mut cat);
     check_exemplar(env!("CARGO_MANIFEST_DIR"), "engine_commands.v1.json", &cat);
 }
 

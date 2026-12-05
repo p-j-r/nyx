@@ -20,14 +20,14 @@ crates/nyx-script     scripts (`*.nys`) run by Monty in a worker process
 crates/nyx-mcp        the MCP server (four script tools) ; crates/nyx-connect connects it to AI apps
 crates/nyx-install    installer and packager: nyx-setup, nyx-uninstall, nyx-pack (.nyxpack, zip, dmg)
 crates/app            the egui application (binary `nyx`)
-docs/                 HOW_IT_WORKS.md, docs/architecture (ADRs, C4 model, contracts), docs/api (command reference), docs/ports (provenance of ported code)
+docs/                 HOW_IT_WORKS.md, docs/knowledge (OKF decisions, feature cards, concepts), docs/architecture/contracts, docs/api, docs/ports (provenance of ported code)
 ```
 
 ## Licence
 
 **nyx is dual licensed: you may use it under the GNU Affero General Public License, version 3 (see [LICENSE](LICENSE)), or under a commercial licence, whichever you choose.** (`SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial`)
 
-Copyright (C) 2026 p-j-r. A commercial licence is available from the copyright holder for use that the AGPL does not fit. Parts that carry their own licence keep it and are not relicensed: `crates/geom` and the ported solver and mesher modules of `femcore` (BSD-2-Clause, see `docs/ports`), and the third-party crates in `Cargo.lock`. [NOTICE](NOTICE) lists them.
+Copyright (C) 2026 p-j-r. A commercial licence is available from the copyright holder for use that the AGPL does not fit. Parts that carry their own licence keep it and are not relicensed: the ported solver and mesher modules of `femcore` (BSD-2-Clause, see `docs/ports`), and the third-party crates in `Cargo.lock`. [NOTICE](NOTICE) lists them.
 
 ## Citing nyx
 
@@ -109,7 +109,7 @@ Elements are P1/P2 Lagrange on triangles and tetrahedra (Nedelec for the waves).
 photoelastic tensor are full tensors with Euler-angle orientation (`crates/femcore/tests/anisotropic.rs`). The solvers are checked against
 closed forms (waveguides, cavities, beams, plates, bars) and against golden files (`crates/nyx-{dfs,sms,ems}/tests/golden`, `crates/geom/golden`); the physics
 crates' tests say what each is checked against. Brillouin scattering and the chips built on it were removed
-(`docs/architecture/adr/0024-brillouin-and-chips-removed.md`; the last state with them is the tag `sbs-last`).
+(`docs/history/adr/0024-brillouin-and-chips-removed.md`; the last state with them is the tag `sbs-last`; backward Stokes & optomechanics later returned per [analysis-optomech-uq-vf](docs/knowledge/features/analysis-optomech-uq-vf.md)).
 
 **Analyses.** Every optical mode study returns the Stokes parameters and the Poincare-sphere point of each mode, computed from the complex field the solver
 found (degree of polarization, ellipticity and orientation, TE and longitudinal shares, a class, and the resolved pair for degenerate modes): the `analyse`
@@ -185,9 +185,8 @@ shapes; several solutions become a temporal collection. A test resolves every re
   eigenfrequencies; low-reflecting boundaries need a search frequency (they make the problem quadratic) and cannot be combined with periodic conditions yet.
 * The 2D figure kinds (`gallery`, `components`) are drawn for mode studies with a vector field (displacement or electric field); sweep curves and the
   axisymmetric half plane are not drawn. The 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, see `docs/api/figure.md`) draw an expression of a 3D result.
-* Decisions, and why each was taken, are in the ADRs (`docs/architecture/adr/`); the plans, status logs and rough-spot lists of earlier work are kept for reference in [`docs/history/`](docs/history/README.md) and are not current.
+* Active architectural decisions and module cards live in [`docs/knowledge/`](docs/knowledge/index.md); historical ADRs, status logs, and earlier plans are kept for reference in [`docs/history/`](docs/history/README.md) and are not current.
 
 ## Where to read next
 
-[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) (what the program does), [`docs/architecture/README.md`](docs/architecture/README.md) (ADRs, the C4 model, the
-interface contracts), [`docs/api`](docs/api) (every command), [`ACCESSIBILITY.md`](ACCESSIBILITY.md) (accessibility provisions, known limits, and barrier reporting), and [`CLAUDE.md`](CLAUDE.md) (layout, build, conventions and the version-control rules for work in this repository).
+[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) (what the program does), [`docs/knowledge/index.md`](docs/knowledge/index.md) (crate DAG, decisions, feature cards), [`docs/architecture/contracts/README.md`](docs/architecture/contracts/README.md) (interface contracts), [`docs/api`](docs/api) (every command), [`ACCESSIBILITY.md`](ACCESSIBILITY.md) (accessibility provisions, known limits, and barrier reporting), and [`CLAUDE.md`](CLAUDE.md) (layout, build, conventions and the version-control rules for work in this repository).

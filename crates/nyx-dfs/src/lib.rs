@@ -590,6 +590,14 @@ impl Physics for Dfs {
         Ok(())
     }
 
+    fn validate_prepared(&self, spec: &ProblemSpec, mesh: &PreparedMesh) -> Result<(), Error> {
+        if !(1..=2).contains(&spec.order) {
+            return Err(Error::Unsupported(format!("dfs supports element order 1 and 2, not {}", spec.order)));
+        }
+        mesh.check()?;
+        Ok(())
+    }
+
     fn sizing(&self, spec: &ProblemSpec, _library: Option<&std::sync::Arc<femcore::material::Library>>) -> Sizing {
         // diffusion has no wavelength to resolve; geometry rules size the mesh
         Sizing { order: spec.order, headroom: 1.0, wavelengths: Default::default() }
@@ -597,14 +605,15 @@ impl Physics for Dfs {
 
     fn solve(&self, mesh: &Mesh, spec: &ProblemSpec, ctx: &mut Ctx) -> Result<SolveResult, Error> {
         validate_spec(self, spec)?;
-        self.validate(spec, mesh)?;
+        let prepared = ctx.ensure_prepared(mesh);
+        self.validate_prepared(spec, &prepared)?;
         if ctx.frequency.is_none() && spec.study.kind == "electrostatic" {
             ctx.frequency =
                 spec.study.params.get("freq").and_then(|v| v.as_f64()).filter(|&f| f > 0.0 && f.is_finite());
         }
         let mut problem = decode(spec, ctx)?;
         apply_transferred_inputs_dfs(mesh, &mut problem, ctx)?;
-        run(mesh, &problem, &ctx.progress)
+        run_prepared(&prepared, &problem, &ctx.progress)
     }
 
     fn sensitivity(
@@ -619,45 +628,29 @@ impl Physics for Dfs {
 }
 
 fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -> Result<(), Error> {
+    use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+    use femcore::transfer::{
+        project_scalar_conservative, MassKind, SourceField, SourceMesh, TransferIndex, TransferOptions,
+    };
+
     if ctx.transferred_inputs.is_empty() && ctx.transferred_input_lists.is_empty() {
         return Ok(());
     }
-    let build_target_simplex = || -> Result<Discretisation, Error> {
-        if mesh.is_pure_simplex() {
-            discretise(mesh)
-        } else {
-            let mixed = discretise_mixed(mesh)?;
-            let (simplex, _) = MixedToSimplexProjector::from_mesh(mesh, &mixed)?;
-            Ok(simplex)
-        }
-    };
-    let project_one = |tf: &nyx_physics::TransferredField,
-                       tgt_idx: &femcore::transfer::TransferIndex|
-     -> Result<Vec<f64>, Error> {
-        let src_disc_owned;
-        let src_disc: &Discretisation = match &tf.discretisation {
-            Some(d) => d.as_ref(),
-            None => {
-                src_disc_owned = discretise(&tf.mesh)?;
-                &src_disc_owned
-            }
-        };
-        let src_idx = femcore::transfer::TransferIndex::new(
-            femcore::transfer::SourceMesh::Simplex(src_disc),
-            &tf.domain_names,
-            femcore::transfer::TransferOptions::default(),
-        )
-        .map_err(|e| Error::from_kernel(e.to_string()))?;
-        let src_field =
-            femcore::transfer::SourceField::Nodal { values: &tf.values, ncomp: tf.components.max(1), order: tf.order };
-        let proj = femcore::transfer::project_scalar_conservative(
-            &src_idx,
-            &src_field,
-            tgt_idx,
-            problem.order,
-            femcore::transfer::MassKind::Consistent,
-        )
-        .map_err(|e| Error::from_kernel(e.to_string()))?;
+    let use_simplex_tgt = mesh.is_pure_simplex() && !problem.has_infinite_element();
+    enum HeatTarget {
+        Simplex(Box<Discretisation>),
+        Mixed(Box<femcore::mesh::MixedDiscretisation>),
+    }
+    let mut cached_tgt: Option<HeatTarget> = None;
+    let project_one = |tf: &nyx_physics::TransferredField, tgt_idx: &TransferIndex| -> Result<Vec<f64>, Error> {
+        let src_mixed = tf.source_mixed()?;
+        let ncomp = tf.components.max(1);
+        let (src_space, src_dm) = tf.infer_mixed_source_space(&src_mixed);
+        let src_idx = TransferIndex::new(SourceMesh::Mixed(&src_mixed), &tf.domain_names, TransferOptions::default())
+            .map_err(|e| Error::from_kernel(e.to_string()))?;
+        let src_field = SourceField::MixedNodal { dofs: &src_dm, space: src_space, values: &tf.values, ncomp };
+        let proj = project_scalar_conservative(&src_idx, &src_field, tgt_idx, problem.order, MassKind::Consistent)
+            .map_err(|e| Error::from_kernel(e.to_string()))?;
         if proj.cell_values.iter().any(|v| !v.is_finite()) {
             return Err(Error::NonFinite(
                 "conservatively projected 'heat_source' field contains NaN or infinity".into(),
@@ -665,6 +658,30 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
         }
         Ok(proj.cell_values)
     };
+    fn get_tgt<'c>(
+        cache: &'c mut Option<HeatTarget>,
+        mesh: &Mesh,
+        use_simplex_tgt: bool,
+    ) -> Result<&'c HeatTarget, Error> {
+        if cache.is_none() {
+            *cache = Some(if use_simplex_tgt {
+                HeatTarget::Simplex(Box::new(discretise(mesh)?))
+            } else {
+                HeatTarget::Mixed(Box::new(discretise_mixed(mesh)?))
+            });
+        }
+        Ok(cache.as_ref().unwrap())
+    }
+    fn build_tgt_idx<'t>(
+        tgt: &'t HeatTarget,
+        domain_names: &std::collections::BTreeMap<i32, String>,
+    ) -> Result<TransferIndex<'t>, Error> {
+        let src = match tgt {
+            HeatTarget::Simplex(d) => SourceMesh::Simplex(d.as_ref()),
+            HeatTarget::Mixed(m) => SourceMesh::Mixed(m.as_ref()),
+        };
+        TransferIndex::new(src, domain_names, TransferOptions::default()).map_err(|e| Error::from_kernel(e.to_string()))
+    }
 
     if matches!(problem.study, Study::HeatStationary | Study::HeatTransient { .. }) {
         if let Some(tlist) = ctx.transferred_input_lists.get("heat_source").filter(|v| !v.is_empty()) {
@@ -678,45 +695,98 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
                     if let Some(cf) =
                         tf.cell_fields.iter().find(|c| c.name == tf.field && c.name == "Q_sbs" && !c.re.is_empty())
                     {
-                        let tgt_disc = build_target_simplex()?;
-                        let nc = tgt_disc.n_cells();
-                        let nloc_p1 = tgt_disc.dim + 1;
-                        let nloc_tgt = tgt_disc.nloc(problem.order);
-                        let nv = tgt_disc.n_points();
-                        let edges = tgt_disc.edges();
-                        let slot = same_cell_acc.get_or_insert_with(|| vec![0.0_f64; nc * nloc_tgt]);
-                        if cf.re.len() == nc * nloc_tgt && cf.nloc == nloc_tgt {
-                            for (dst, &val) in slot.iter_mut().zip(&cf.re) {
-                                *dst += scale * val;
-                            }
-                        } else if cf.re.len() == nc * nloc_p1 && cf.nloc == nloc_p1 {
-                            let mut dofs = Vec::new();
-                            for ci in 0..nc {
-                                let cv = tgt_disc.cell(ci);
-                                tgt_disc.cell_dofs(ci, problem.order, &mut dofs);
-                                for (a, &gd) in dofs.iter().take(nloc_tgt).enumerate() {
-                                    let val = if gd < nv {
-                                        let Some(pos) = cv.iter().position(|&v| v as usize == gd) else { continue };
-                                        cf.re[ci * nloc_p1 + pos]
-                                    } else {
-                                        let (va, vb) = edges[gd - nv];
-                                        let (Some(pa), Some(pb)) =
-                                            (cv.iter().position(|&v| v == va), cv.iter().position(|&v| v == vb))
-                                        else {
-                                            continue;
-                                        };
-                                        0.5 * (cf.re[ci * nloc_p1 + pa] + cf.re[ci * nloc_p1 + pb])
-                                    };
-                                    slot[ci * nloc_tgt + a] += scale * val;
+                        match get_tgt(&mut cached_tgt, mesh, use_simplex_tgt)? {
+                            HeatTarget::Simplex(tgt_disc) => {
+                                let nc = tgt_disc.n_cells();
+                                let nloc_p1 = tgt_disc.dim + 1;
+                                let nloc_tgt = tgt_disc.nloc(problem.order);
+                                let nv = tgt_disc.n_points();
+                                let edges = tgt_disc.edges();
+                                let slot = same_cell_acc.get_or_insert_with(|| vec![0.0_f64; nc * nloc_tgt]);
+                                if cf.re.len() == nc * nloc_tgt && cf.nloc == nloc_tgt {
+                                    for (dst, &val) in slot.iter_mut().zip(&cf.re) {
+                                        *dst += scale * val;
+                                    }
+                                } else if cf.re.len() == nc * nloc_p1 && cf.nloc == nloc_p1 {
+                                    let mut dofs = Vec::new();
+                                    for ci in 0..nc {
+                                        let cv = tgt_disc.cell(ci);
+                                        tgt_disc.cell_dofs(ci, problem.order, &mut dofs);
+                                        for (a, &gd) in dofs.iter().take(nloc_tgt).enumerate() {
+                                            let val = if gd < nv {
+                                                let Some(pos) = cv.iter().position(|&v| v as usize == gd) else {
+                                                    continue;
+                                                };
+                                                cf.re[ci * nloc_p1 + pos]
+                                            } else {
+                                                let (va, vb) = edges[gd - nv];
+                                                let (Some(pa), Some(pb)) = (
+                                                    cv.iter().position(|&v| v == va),
+                                                    cv.iter().position(|&v| v == vb),
+                                                ) else {
+                                                    continue;
+                                                };
+                                                0.5 * (cf.re[ci * nloc_p1 + pa] + cf.re[ci * nloc_p1 + pb])
+                                            };
+                                            slot[ci * nloc_tgt + a] += scale * val;
+                                        }
+                                    }
+                                } else {
+                                    if tf.values.iter().any(|v| !v.is_finite()) {
+                                        return Err(Error::NonFinite(
+                                            "imported 'heat_source' field contains NaN or infinity".into(),
+                                        ));
+                                    }
+                                    problem.heat_source_extra.push((tf.values.clone(), *scale));
                                 }
                             }
-                        } else {
-                            if tf.values.iter().any(|v| !v.is_finite()) {
-                                return Err(Error::NonFinite(
-                                    "imported 'heat_source' field contains NaN or infinity".into(),
-                                ));
+                            HeatTarget::Mixed(tgt_mixed) => {
+                                let tgt_space = if problem.order <= 1 {
+                                    LagrangeSpace::Order1
+                                } else {
+                                    LagrangeSpace::Order2Serendipity
+                                };
+                                let nc = tgt_mixed.n_cells();
+                                let stride_p1 = tgt_mixed.max_lagrange_nloc(LagrangeSpace::Order1);
+                                let stride_tgt = tgt_mixed.max_lagrange_nloc(tgt_space);
+                                let nv = tgt_mixed.n_points();
+                                let slot = same_cell_acc.get_or_insert_with(|| vec![0.0_f64; nc * stride_tgt]);
+                                if cf.re.len() == nc * stride_tgt && cf.nloc == stride_tgt {
+                                    for (dst, &val) in slot.iter_mut().zip(&cf.re) {
+                                        *dst += scale * val;
+                                    }
+                                } else if cf.re.len() == nc * stride_p1 && cf.nloc == stride_p1 {
+                                    let dm = MixedLagrangeDofMap::new(tgt_mixed, tgt_space);
+                                    for ci in 0..nc {
+                                        let cv = tgt_mixed.cell(ci);
+                                        for (a, &gd) in dm.cell_dofs(ci).iter().enumerate() {
+                                            let val = if gd < nv {
+                                                let Some(pos) = cv.iter().position(|&v| v as usize == gd) else {
+                                                    continue;
+                                                };
+                                                cf.re[ci * stride_p1 + pos]
+                                            } else {
+                                                let (va, vb) = tgt_mixed.edges[gd - nv];
+                                                let (Some(pa), Some(pb)) = (
+                                                    cv.iter().position(|&v| v == va),
+                                                    cv.iter().position(|&v| v == vb),
+                                                ) else {
+                                                    continue;
+                                                };
+                                                0.5 * (cf.re[ci * stride_p1 + pa] + cf.re[ci * stride_p1 + pb])
+                                            };
+                                            slot[ci * stride_tgt + a] += scale * val;
+                                        }
+                                    }
+                                } else {
+                                    if tf.values.iter().any(|v| !v.is_finite()) {
+                                        return Err(Error::NonFinite(
+                                            "imported 'heat_source' field contains NaN or infinity".into(),
+                                        ));
+                                    }
+                                    problem.heat_source_extra.push((tf.values.clone(), *scale));
+                                }
                             }
-                            problem.heat_source_extra.push((tf.values.clone(), *scale));
                         }
                     } else {
                         if tf.values.iter().any(|v| !v.is_finite()) {
@@ -731,13 +801,8 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
                 }
             }
             if !cross.is_empty() {
-                let tgt_disc = build_target_simplex()?;
-                let tgt_idx = femcore::transfer::TransferIndex::new(
-                    femcore::transfer::SourceMesh::Simplex(&tgt_disc),
-                    &problem.domain_names,
-                    femcore::transfer::TransferOptions::default(),
-                )
-                .map_err(|e| Error::from_kernel(e.to_string()))?;
+                let tgt = get_tgt(&mut cached_tgt, mesh, use_simplex_tgt)?;
+                let tgt_idx = build_tgt_idx(tgt, &problem.domain_names)?;
                 let mut acc: Option<Vec<f64>> = None;
                 for (tf, scale) in cross {
                     let cv = project_one(tf, &tgt_idx)?;
@@ -764,13 +829,8 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
             }
         } else if let Some(tf) = ctx.transferred_inputs.get("heat_source") {
             if !tf.is_same_mesh(mesh) {
-                let tgt_disc = build_target_simplex()?;
-                let tgt_idx = femcore::transfer::TransferIndex::new(
-                    femcore::transfer::SourceMesh::Simplex(&tgt_disc),
-                    &problem.domain_names,
-                    femcore::transfer::TransferOptions::default(),
-                )
-                .map_err(|e| Error::from_kernel(e.to_string()))?;
+                let tgt = get_tgt(&mut cached_tgt, mesh, use_simplex_tgt)?;
+                let tgt_idx = build_tgt_idx(tgt, &problem.domain_names)?;
                 problem.heat_source_cell_nodes = Some(project_one(tf, &tgt_idx)?);
                 // Legacy single-source call also mirrored DOF-sampled values into `ctx.inputs`: clear to avoid double-counting.
                 problem.heat_source = None;
@@ -780,8 +840,15 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
     } else if matches!(problem.study, Study::Conduction) {
         if let Some(tf) = ctx.transferred_inputs.get("temperature") {
             if !tf.is_same_mesh(mesh) {
-                let tgt_disc = build_target_simplex()?;
-                let sampled = tf.sample_cell_nodes(&tgt_disc, &problem.domain_names, 2)?;
+                let sampled = if mesh.is_pure_simplex() {
+                    let tgt_disc = discretise(mesh)?;
+                    tf.sample_cell_nodes(&tgt_disc, &problem.domain_names, 2)?
+                } else {
+                    let tgt_mixed = discretise_mixed(mesh)?;
+                    let space =
+                        if problem.order <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
+                    tf.sample_cell_nodes_mixed(&tgt_mixed, &problem.domain_names, space)?
+                };
                 let fallback = ctx.temperature.unwrap_or(293.15);
                 let mut tcn = sampled.values;
                 for (val, &ok) in tcn.iter_mut().zip(&sampled.found) {
@@ -801,16 +868,33 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
     Ok(())
 }
 
-fn mesh_has_curved_edges(mesh: &Mesh) -> bool {
+fn mesh_has_curved(mesh: &Mesh) -> bool {
     match mesh {
-        Mesh::D2(m) => !m.edge_nodes.is_empty(),
-        Mesh::D3(m) => !m.edge_nodes.is_empty(),
+        Mesh::D2(m) => !m.edge_nodes.is_empty() || !m.quad_face_nodes.is_empty(),
+        Mesh::D3(m) => !m.edge_nodes.is_empty() || !m.quad_face_nodes.is_empty(),
+    }
+}
+
+fn mesh_has_qp(mesh: &Mesh) -> bool {
+    match mesh {
+        Mesh::D2(m) => !m.qp_edges.is_empty(),
+        Mesh::D3(m) => !m.qp_edges.is_empty(),
     }
 }
 
 /// Solves a typed problem: checks the numbers, runs the kernel of the study under `progress` (stage log, cancellation) and appends the
 /// stage log to the result. `Physics::solve` is this after `decode`; code that already has mesh numbers calls it directly.
 pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<SolveResult, Error> {
+    let prepared = PreparedMesh::from_mesh(mesh.clone());
+    run_prepared(&prepared, problem, progress)
+}
+
+/// Cached variant of [`run`] reusing one-time validation and `MixedDiscretisation` from [`PreparedMesh`].
+pub fn run_prepared(
+    prepared: &PreparedMesh,
+    problem: &Problem,
+    progress: &Arc<Progress>,
+) -> Result<SolveResult, Error> {
     let _installed = progress::install(progress);
     let first_line = progress.log().len();
     if !(1..=2).contains(&problem.order) {
@@ -819,10 +903,10 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    check_mesh(mesh)?;
     problem.check_finite().map_err(Error::NonFinite)?;
-    let d = discretise(mesh)?;
-    if mesh_has_curved_edges(mesh) || d.has_curved() {
+    let mesh = prepared.mesh();
+    let mixed = prepared.check_and_mixed()?;
+    if mesh_has_curved(mesh) || mixed.has_curved() {
         match &problem.study {
             Study::Conduction | Study::HeatStationary | Study::HeatTransient { .. } if mesh.is_pure_simplex() => {
                 return Err(Error::Unsupported(
@@ -855,15 +939,17 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
         let need_rt =
             problem.flux_bounds != "none" || (problem.adapt_passes > 1 && problem.adapt_estimator == "prager_synge");
         if need_rt {
-            if problem.singular_edges == "quarter_point" || (problem.order >= 2 && d.has_qp()) {
+            if problem.singular_edges == "quarter_point"
+                || (problem.order >= 2 && (mesh_has_qp(mesh) || mixed.has_qp()))
+            {
                 return Err(Error::invalid(
                     "flux_bounds / prager_synge cannot be combined with singular_edges='quarter_point': contravariant Piola-mapped Raviart-Thomas fluxes have divergent L^2 energy on singular quarter-point (det J -> 0) CurvedTets",
                 ));
             }
             let has_rho = problem
                 .materials
-                .cell_values(&d, "rho_v", Some(0.0))
-                .map(|v| v.iter().any(|&x| x.abs() > 0.0))
+                .domain_values(&mixed.cell_labels, "rho_v", Some(0.0))
+                .map(|t| t.to_cell_vec(&mixed.cell_labels).iter().any(|&x| x.abs() > 0.0))
                 .unwrap_or(false);
             let has_sigma_s = problem.bcs.iter().any(|bc| matches!(bc.kind, BcKind::SurfaceCharge(s) if s.abs() > 0.0));
             if has_rho || has_sigma_s {
@@ -888,6 +974,7 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
                     "planar_bem is a 2D boundary-element formulation and does not support 3D volumetric Prager-Synge 'flux_bounds'".into(),
                 ));
             }
+            let d = discretise(mesh)?;
             if planar_bem::has_thick_sheet_or_trench_geometry(&d, problem) {
                 return Err(Error::Unsupported(
                     "planar_bem requires zero-thickness planar conductor sheets on a flat interface and does not support finite sheet thickness > 0 or substrate etch_depth > 0".into(),
@@ -898,39 +985,35 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
     let use_mixed = !mesh.is_pure_simplex() || problem.has_infinite_element();
     let mut result = {
         let _s = progress::stage(format!("solving diffusion on a {}D mesh of {} cells", mesh.dim(), mesh.n_cells()));
-        match problem.study {
-            Study::Electrostatic => {
-                if use_mixed {
-                    solve_electrostatics_mixed(mesh, problem)
-                } else {
-                    solve_electrostatics(&d, problem)
-                }
+        if use_mixed {
+            match problem.study {
+                Study::Electrostatic => solve_electrostatics_mixed(mesh, problem),
+                Study::Conduction => solve_conduction_mixed(mesh, problem),
+                Study::Magnetostatic { .. } => solve_magnetostatics_mixed(mesh, problem),
+                Study::HeatStationary | Study::HeatTransient { .. } => solve_heat_mixed(mesh, problem),
             }
-            Study::Conduction => {
-                if use_mixed {
-                    solve_conduction_mixed(mesh, problem)
-                } else {
-                    solve_conduction(&d, problem)
-                }
-            }
-            Study::Magnetostatic { .. } => {
-                if use_mixed {
-                    solve_magnetostatics_mixed(mesh, problem)
-                } else {
-                    solve_magnetostatics(&d, problem)
-                }
-            }
-            Study::HeatStationary | Study::HeatTransient { .. } => {
-                if use_mixed {
-                    solve_heat_mixed(mesh, problem)
-                } else {
-                    solve_heat(&d, problem)
-                }
+        } else {
+            let d = discretise(mesh)?;
+            match problem.study {
+                Study::Electrostatic => solve_electrostatics(&d, problem),
+                Study::Conduction => solve_conduction(&d, problem),
+                Study::Magnetostatic { .. } => solve_magnetostatics(&d, problem),
+                Study::HeatStationary | Study::HeatTransient { .. } => solve_heat(&d, problem),
             }
         }
         .map_err(Error::from_kernel)?
     };
-    check_result_finite(&result)?;
+    if use_mixed {
+        nyx_physics::check_result_finite_mixed(&result, &mixed)?;
+    } else {
+        check_result_finite(&result)?;
+    }
+    if !problem.compute_cell_fields {
+        for sol in &mut result.solutions {
+            sol.cell_fields.clear();
+            sol.cell_fields.shrink_to_fit();
+        }
+    }
     result.log.extend(progress.log().into_iter().skip(first_line));
     Ok(result)
 }

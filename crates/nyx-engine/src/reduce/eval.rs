@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! Volume integration, boundary face integration, and node evaluation kernels.
+//! Volume integration, boundary face integration, and node evaluation kernels on `MixedDiscretisation`.
 
 use super::dag::{dot_n, dot_n_complex, BatchSum, ConfinementBatch, DomainMap, FastLeaf, FlatDag, Region, Sum};
-use super::{cell_vol, interp, invalid, Face, Kind, Prep, SideSpec, BLOCK};
-use femcore::fem::{facet_rule, facets_with, geometry, quad_rule, shape, RefElement};
+use super::{cell_vol_simplex, interp, invalid, Face, Kind, Prep, SideSpec, BLOCK};
+use femcore::fem::{facet_rule, quad_rule, shape, RefElement};
+use femcore::fem_mixed::{
+    eval_facet_jacobian_verts, facet_rule_mixed, facet_vertices_to_cell_ref, lagrange_nloc, lagrange_ref_nodes,
+    lagrange_shape_into, quad_rules_mixed_table, IsoparametricCell,
+};
 use femcore::fieldexpr::Tree;
 use femcore::linalg::csr::C;
+use femcore::mesh::cells::CellType;
+use femcore::mesh::mixed::{cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, FacetType};
 use nyx_physics::{Error, LabelResolver};
 use rayon::prelude::*;
 
@@ -72,64 +78,77 @@ impl Prep {
         Ok(DomainMap { names, cells, cell_dom })
     }
 
-    /// The values of every leaf at the nodes of cell `c`: `loc[i * nloc + a]`.
-    pub(super) fn gather(&self, c: usize, dofs: &mut Vec<usize>, loc: &mut [C]) {
+    /// Values of every leaf at active local nodes `0..cloc` of cell `c` (trailing padding `cloc..nloc` zeroed).
+    pub(super) fn gather(&self, c: usize, loc: &mut [C]) {
         let nloc = self.nloc;
-        let need_dofs = self.leaves.iter().any(|l| matches!(l.kind, Kind::Dof(_)));
-        if need_dofs {
-            self.mesh.cell_dofs(c, self.order, dofs);
-        }
+        let ct = self.mesh.cell_type(c);
+        let cloc = lagrange_nloc(ct, self.space);
+        let dofs = self.dof_map.as_ref().map(|dm| dm.cell_dofs(c));
+        let need_coords = self.leaves.iter().any(|l| matches!(l.kind, Kind::Coord(_)));
+        let coord_nodes: Option<Vec<[f64; 3]>> = need_coords.then(|| {
+            let iso = IsoparametricCell::from_mesh(&self.mesh, c);
+            let refs = lagrange_ref_nodes(ct, self.space);
+            let (mut sn, mut sdn) = (Vec::with_capacity(27), Vec::with_capacity(27));
+            let dim = self.mesh.dim;
+            refs.iter()
+                .map(|xi| {
+                    let x = iso.eval_into(xi, &mut sn, &mut sdn).x;
+                    femcore::section::wafer_point(&x[..dim], dim)
+                })
+                .collect()
+        });
         for (i, l) in self.leaves.iter().enumerate() {
             let out = &mut loc[i * nloc..(i + 1) * nloc];
             match &l.kind {
                 Kind::Cell(k) => {
                     let f = &l.res.solutions[l.sol].cell_fields[*k];
-                    let re = &f.re[c * nloc..(c + 1) * nloc];
+                    let re = &f.re[c * nloc..c * nloc + cloc];
                     if f.im.is_empty() {
-                        for a in 0..nloc {
+                        for a in 0..cloc {
                             out[a] = C::new(re[a], 0.0);
                         }
                     } else {
-                        let im = &f.im[c * nloc..(c + 1) * nloc];
-                        for a in 0..nloc {
+                        let im = &f.im[c * nloc..c * nloc + cloc];
+                        for a in 0..cloc {
                             out[a] = C::new(re[a], im[a]);
                         }
                     }
                 }
                 Kind::Transferred { node_re, node_im, .. } => {
-                    let re = &node_re[c * nloc..(c + 1) * nloc];
+                    let re = &node_re[c * nloc..c * nloc + cloc];
                     if node_im.is_empty() {
-                        for a in 0..nloc {
+                        for a in 0..cloc {
                             out[a] = C::new(re[a], 0.0);
                         }
                     } else {
-                        let im = &node_im[c * nloc..(c + 1) * nloc];
-                        for a in 0..nloc {
+                        let im = &node_im[c * nloc..c * nloc + cloc];
+                        for a in 0..cloc {
                             out[a] = C::new(re[a], im[a]);
                         }
                     }
                 }
                 Kind::Dof(vals) => {
-                    for a in 0..nloc {
-                        out[a] = C::new(vals[dofs[a]], 0.0);
+                    let cell_dofs = dofs.as_ref().expect("dof_map present for Kind::Dof");
+                    for a in 0..cloc {
+                        out[a] = C::new(vals[cell_dofs[a]], 0.0);
                     }
                 }
                 Kind::Coord(axis) => {
-                    for (a, o) in out.iter_mut().enumerate() {
-                        *o = C::new(self.node_xyz(c, a)[*axis], 0.0);
+                    let pts = coord_nodes.as_ref().expect("coord_nodes present");
+                    for a in 0..cloc {
+                        out[a] = C::new(pts[a][*axis], 0.0);
                     }
                 }
                 Kind::Const(vals) => {
-                    for o in out.iter_mut() {
-                        *o = C::new(vals[c], 0.0);
-                    }
+                    out[..cloc].fill(C::new(vals[c], 0.0));
                 }
-                Kind::Normal(_) => out.fill(C::new(0.0, 0.0)),
+                Kind::Normal(_) => out[..cloc].fill(C::new(0.0, 0.0)),
             }
+            out[cloc..nloc].fill(C::new(0.0, 0.0));
         }
     }
 
-    /// The value of every leaf at one point of the cell: the interpolant of its nodal values, or the cell's own value for a constant one.
+    /// Evaluates every leaf at one point (`n.len() == cloc`): interpolant of active nodal values or cell constant.
     pub(super) fn at_point(
         &self,
         tree: &Tree,
@@ -139,8 +158,9 @@ impl Prep {
         work: &mut Vec<C>,
     ) -> C {
         work.clear();
+        let cloc = n.len();
         for (i, l) in self.leaves.iter().enumerate() {
-            let nodes = &loc[i * self.nloc..(i + 1) * self.nloc];
+            let nodes = &loc[i * self.nloc..i * self.nloc + cloc];
             work.push(match &l.kind {
                 Kind::Const(_) => nodes[0],
                 Kind::Normal(a) => C::new(normal.map_or(f64::NAN, |v| v[*a]), 0.0),
@@ -150,63 +170,47 @@ impl Prep {
         tree.eval(work)
     }
 
-    /// Like [`Prep::at_point`] at quadrature point `q` of cell `c` (`nq` points per cell): reads transferred leaves directly at `(c, q)`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn at_quad_point(
-        &self,
-        tree: &Tree,
-        c: usize,
-        q: usize,
-        nq: usize,
-        loc: &[C],
-        n: &[f64],
-        work: &mut Vec<C>,
-    ) -> C {
+    /// Like [`Prep::at_point`] at quadrature point `q` of cell `c`, reading transferred leaves at `quad_offsets[c] + q`.
+    pub(super) fn at_quad_point(&self, tree: &Tree, c: usize, q: usize, loc: &[C], n: &[f64], work: &mut Vec<C>) -> C {
         work.clear();
+        let cloc = n.len();
         for (i, l) in self.leaves.iter().enumerate() {
             work.push(match &l.kind {
                 Kind::Const(_) => loc[i * self.nloc],
                 Kind::Normal(_) => C::new(f64::NAN, 0.0),
-                Kind::Transferred { quad_re, quad_im, .. } => {
-                    let idx = c * nq + q;
+                Kind::Transferred { quad_re, quad_im, quad_offsets, .. } => {
+                    let idx = quad_offsets[c] + q;
                     C::new(quad_re[idx], if quad_im.is_empty() { 0.0 } else { quad_im[idx] })
                 }
-                _ => interp(n, &loc[i * self.nloc..(i + 1) * self.nloc]),
+                _ => interp(n, &loc[i * self.nloc..i * self.nloc + cloc]),
             });
         }
         tree.eval(work)
-    }
-
-    /// The wafer coordinates `(x, y, z)` of local node `a` of cell `c` (the corners, then the edge midpoints of a P2 cell).
-    pub(super) fn node_xyz(&self, c: usize, a: usize) -> [f64; 3] {
-        let dim = self.mesh.dim;
-        let v = self.mesh.cell(c);
-        let mut p = [0.0; 3];
-        if a <= dim {
-            p[..dim].copy_from_slice(self.mesh.point(v[a] as usize));
-        } else {
-            let mut k = dim + 1;
-            'find: for i in 0..=dim {
-                for j in i + 1..=dim {
-                    if k == a {
-                        let (q, r) = (self.mesh.point(v[i] as usize), self.mesh.point(v[j] as usize));
-                        for d in 0..dim {
-                            p[d] = 0.5 * (q[d] + r[d]);
-                        }
-                        break 'find;
-                    }
-                    k += 1;
-                }
-            }
-        }
-        femcore::section::wafer_point(&p[..dim], dim)
     }
 
     pub(super) fn complex_flags(&self) -> Vec<bool> {
         self.leaves.iter().map(|l| l.complex).collect()
     }
 
-    /// `sum over the region of tree dV` (see the module comment for the rule and the order of the sums).
+    /// Precomputes mixed degree-4 shape function tables `[cell_type.code()][q][a]` for `self.space`.
+    fn mixed_quad_shapes(&self) -> ([femcore::fem_mixed::MixedQuadRule; 5], [Vec<Vec<f64>>; 5]) {
+        let rules = quad_rules_mixed_table(4);
+        let mut sh = Vec::with_capacity(27);
+        let mut dxi = Vec::with_capacity(27);
+        let mut shape_table: [Vec<Vec<f64>>; 5] = [vec![], vec![], vec![], vec![], vec![]];
+        for ct in [CellType::Tri, CellType::Quad, CellType::Tet, CellType::Prism, CellType::Hex] {
+            let r = &rules[ct.code() as usize];
+            let mut per_q = Vec::with_capacity(r.pts.len());
+            for pt in &r.pts {
+                lagrange_shape_into(ct, self.space, pt, &mut sh, &mut dxi);
+                per_q.push(sh.clone());
+            }
+            shape_table[ct.code() as usize] = per_q;
+        }
+        (rules, shape_table)
+    }
+
+    /// `sum over the region of tree dV` (reproducing straight-simplex degree-4 quadrature bits identically).
     pub(super) fn integrate(&self, tree: &Tree, region: &Region, revolution: bool) -> Result<Sum, Error> {
         self.reject_normal()?;
         let dim = self.mesh.dim;
@@ -216,41 +220,61 @@ impl Prep {
         femcore::par::threads();
         let el = RefElement::new(dim, self.order, 4);
         let quad = quad_rule(dim, 4);
-        let geo = geometry(&self.mesh);
-        let nq = el.w.len();
+        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes();
         let nloc = self.nloc;
         let nb = self.mesh.n_cells().div_ceil(BLOCK);
         let block = |b: usize| -> Sum {
             let mut s = Sum { re: 0.0, im: 0.0, measure: 0.0 };
             let mut loc = vec![C::new(0.0, 0.0); self.leaves.len() * nloc];
-            let mut dofs = vec![];
             let mut work = Vec::with_capacity(self.leaves.len());
+            let (mut sn, mut sdn) = (Vec::with_capacity(27), Vec::with_capacity(27));
             for c in b * BLOCK..((b + 1) * BLOCK).min(self.mesh.n_cells()) {
                 if !region.mask[c] {
                     continue;
                 }
-                self.gather(c, &mut dofs, &mut loc);
-                let (mut cre, mut cim, mut cm) = (0.0, 0.0, 0.0);
-                let v = self.mesh.cell(c);
-                for q in 0..nq {
-                    let mut f = self.at_quad_point(tree, c, q, nq, &loc, &el.n[q], &mut work);
-                    let mut w = el.w[q];
-                    if revolution {
-                        let mut r = 0.0;
-                        for (k, &vk) in v.iter().enumerate() {
-                            r += quad.lam[q][k] * self.mesh.point(vk as usize)[0];
+                self.gather(c, &mut loc);
+                let ct = self.mesh.cell_type(c);
+                let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet) && !self.mesh.cell_is_curved(c);
+                if straight_simplex {
+                    let (mut cre, mut cim, mut cm) = (0.0, 0.0, 0.0);
+                    let v = self.mesh.cell(c);
+                    for q in 0..el.w.len() {
+                        let mut f = self.at_quad_point(tree, c, q, &loc, &el.n[q], &mut work);
+                        let mut w = el.w[q];
+                        if revolution {
+                            let mut r = 0.0;
+                            for (k, &vk) in v.iter().enumerate() {
+                                r += quad.lam[q][k] * self.mesh.point(vk as usize)[0];
+                            }
+                            let rho = 2.0 * std::f64::consts::PI * r;
+                            f = C::new(f.re * rho, f.im * rho);
+                            w *= rho;
                         }
-                        let rho = 2.0 * std::f64::consts::PI * r;
-                        f = C::new(f.re * rho, f.im * rho);
-                        w *= rho;
+                        cre += el.w[q] * f.re;
+                        cim += el.w[q] * f.im;
+                        cm += w;
                     }
-                    cre += el.w[q] * f.re;
-                    cim += el.w[q] * f.im;
-                    cm += w;
+                    let vol = cell_vol_simplex(&self.mesh, c);
+                    s.re += vol * cre;
+                    s.im += vol * cim;
+                    s.measure += vol * cm;
+                } else {
+                    let rule = &mixed_rules[ct.code() as usize];
+                    let shs = &mixed_shapes[ct.code() as usize];
+                    let iso = IsoparametricCell::from_mesh(&self.mesh, c);
+                    for (q, pt) in rule.pts.iter().enumerate() {
+                        let ev = iso.eval_into(pt, &mut sn, &mut sdn);
+                        let w_phys = rule.w[q] * ev.det.abs();
+                        let rho = if revolution { 2.0 * std::f64::consts::PI * ev.x[0] } else { 1.0 };
+                        let mut f = self.at_quad_point(tree, c, q, &loc, &shs[q], &mut work);
+                        if revolution {
+                            f = C::new(f.re * rho, f.im * rho);
+                        }
+                        s.re += w_phys * f.re;
+                        s.im += w_phys * f.im;
+                        s.measure += w_phys * rho;
+                    }
                 }
-                s.re += geo.vol[c] * cre;
-                s.im += geo.vol[c] * cim;
-                s.measure += geo.vol[c] * cm;
             }
             s
         };
@@ -269,7 +293,7 @@ impl Prep {
         Ok(t)
     }
 
-    pub(super) fn fast_leaves(&self, nq: usize) -> (Vec<FastLeaf<'_>>, bool) {
+    pub(super) fn fast_leaves(&self) -> (Vec<FastLeaf<'_>>, bool) {
         let mut has_slow = false;
         let v = self
             .leaves
@@ -284,11 +308,11 @@ impl Prep {
                     }
                 }
                 Kind::Const(vals) => FastLeaf::Const(vals),
-                Kind::Transferred { quad_re, quad_im, .. } => {
+                Kind::Transferred { quad_re, quad_im, quad_offsets, .. } => {
                     if quad_im.is_empty() {
-                        FastLeaf::QuadReal(quad_re, nq)
+                        FastLeaf::QuadReal(quad_re, quad_offsets)
                     } else {
-                        FastLeaf::QuadComplex(quad_re, quad_im, nq)
+                        FastLeaf::QuadComplex(quad_re, quad_im, quad_offsets)
                     }
                 }
                 _ => {
@@ -322,27 +346,28 @@ impl Prep {
         work: &mut [C],
     ) {
         let nloc = self.nloc;
+        let cloc = n.len();
         let base = c * nloc;
         for (i, fl) in fast.iter().enumerate() {
             match fl {
                 FastLeaf::CellReal(re) => {
-                    work[i] = C::new(dot_n(n, &re[base..base + nloc]), 0.0);
+                    work[i] = C::new(dot_n(n, &re[base..base + cloc]), 0.0);
                 }
                 FastLeaf::CellComplex(re, im) => {
-                    work[i] = dot_n_complex(n, &re[base..base + nloc], &im[base..base + nloc]);
+                    work[i] = dot_n_complex(n, &re[base..base + cloc], &im[base..base + cloc]);
                 }
-                FastLeaf::QuadReal(re, nq) => {
-                    work[i] = C::new(re[c * *nq + q], 0.0);
+                FastLeaf::QuadReal(re, offs) => {
+                    work[i] = C::new(re[offs[c] + q], 0.0);
                 }
-                FastLeaf::QuadComplex(re, im, nq) => {
-                    let idx = c * *nq + q;
+                FastLeaf::QuadComplex(re, im, offs) => {
+                    let idx = offs[c] + q;
                     work[i] = C::new(re[idx], im[idx]);
                 }
                 FastLeaf::Const(_) => {}
                 FastLeaf::Slow => {
                     work[i] = match &self.leaves[i].kind {
                         Kind::Normal(a) => C::new(normal.map_or(f64::NAN, |v| v[*a]), 0.0),
-                        _ => interp(n, &loc[i * nloc..(i + 1) * nloc]),
+                        _ => interp(n, &loc[i * nloc..i * nloc + cloc]),
                     };
                 }
             }
@@ -350,8 +375,6 @@ impl Prep {
     }
 
     /// Single-pass bit-exact batch volume integral over all `trees` and optional `dom_map` (`by_region`).
-    /// Preserves the exact `BLOCK = 2048` summation order and `geo.vol[c] * cre` grouping so every result matches standalone
-    /// `integrate` bit-for-bit (`to_bits()`) across any thread count.
     pub(super) fn integrate_batch(
         &self,
         trees: &[Tree],
@@ -367,12 +390,12 @@ impl Prep {
         let nthreads = femcore::par::threads();
         let el = RefElement::new(dim, self.order, 4);
         let quad = quad_rule(dim, 4);
-        let nq = el.w.len();
+        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes();
         let nloc = self.nloc;
         let n_trees = trees.len();
         let n_doms = dom_map.map_or(0, |m| m.names.len());
         let nb = self.mesh.n_cells().div_ceil(BLOCK);
-        let (fast_leaves, has_slow) = self.fast_leaves(nq);
+        let (fast_leaves, has_slow) = self.fast_leaves();
         let dag = FlatDag::compile(trees, self.leaves.len());
         let work_len = dag.as_ref().map_or(self.leaves.len(), FlatDag::reg_len);
         let block = |b: usize| -> BatchSum {
@@ -381,64 +404,94 @@ impl Prep {
             let mut region_totals = vec![vec![(0.0, 0.0); n_trees]; n_doms];
             let mut region_measures = vec![0.0; n_doms];
             let mut loc = if has_slow { vec![C::new(0.0, 0.0); self.leaves.len() * nloc] } else { vec![] };
-            let mut dofs = vec![];
             let mut work = vec![C::new(0.0, 0.0); work_len];
             let mut cell_acc = vec![(0.0, 0.0); n_trees];
+            let (mut sn, mut sdn) = (Vec::with_capacity(27), Vec::with_capacity(27));
             for c in b * BLOCK..((b + 1) * BLOCK).min(self.mesh.n_cells()) {
                 if !region.mask[c] {
                     continue;
                 }
                 if has_slow {
-                    self.gather(c, &mut dofs, &mut loc);
+                    self.gather(c, &mut loc);
                 }
                 Self::set_const_leaves(&fast_leaves, c, &mut work);
                 cell_acc.fill((0.0, 0.0));
                 let mut cm = 0.0;
-                let v = self.mesh.cell(c);
-                for q in 0..nq {
-                    let n = &el.n[q];
-                    self.interp_fast_leaves(&fast_leaves, c, q, n, &loc, None, &mut work);
-                    let mut w = el.w[q];
-                    let rho = if revolution {
-                        let mut r = 0.0;
-                        for (k, &vk) in v.iter().enumerate() {
-                            r += quad.lam[q][k] * self.mesh.point(vk as usize)[0];
-                        }
-                        let rho = 2.0 * std::f64::consts::PI * r;
-                        w *= rho;
-                        rho
-                    } else {
-                        1.0
-                    };
-                    let wq = el.w[q];
-                    cm += w;
-                    if let Some(d) = &dag {
-                        d.eval_all(&mut work);
-                        if revolution {
-                            for (t, &root) in d.roots.iter().enumerate() {
-                                let f = work[root];
-                                cell_acc[t].0 += wq * (f.re * rho);
-                                cell_acc[t].1 += wq * (f.im * rho);
+                let ct = self.mesh.cell_type(c);
+                let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet) && !self.mesh.cell_is_curved(c);
+                let vol = if straight_simplex {
+                    let v = self.mesh.cell(c);
+                    for q in 0..el.w.len() {
+                        let n = &el.n[q];
+                        self.interp_fast_leaves(&fast_leaves, c, q, n, &loc, None, &mut work);
+                        let mut w = el.w[q];
+                        let rho = if revolution {
+                            let mut r = 0.0;
+                            for (k, &vk) in v.iter().enumerate() {
+                                r += quad.lam[q][k] * self.mesh.point(vk as usize)[0];
+                            }
+                            let rho = 2.0 * std::f64::consts::PI * r;
+                            w *= rho;
+                            rho
+                        } else {
+                            1.0
+                        };
+                        let wq = el.w[q];
+                        cm += w;
+                        if let Some(d) = &dag {
+                            d.eval_all(&mut work);
+                            if revolution {
+                                for (t, &root) in d.roots.iter().enumerate() {
+                                    let f = work[root];
+                                    cell_acc[t].0 += wq * (f.re * rho);
+                                    cell_acc[t].1 += wq * (f.im * rho);
+                                }
+                            } else {
+                                for (t, &root) in d.roots.iter().enumerate() {
+                                    let f = work[root];
+                                    cell_acc[t].0 += wq * f.re;
+                                    cell_acc[t].1 += wq * f.im;
+                                }
                             }
                         } else {
-                            for (t, &root) in d.roots.iter().enumerate() {
-                                let f = work[root];
+                            for (t, tree) in trees.iter().enumerate() {
+                                let mut f = tree.eval(&work);
+                                if revolution {
+                                    f = C::new(f.re * rho, f.im * rho);
+                                }
                                 cell_acc[t].0 += wq * f.re;
                                 cell_acc[t].1 += wq * f.im;
                             }
                         }
-                    } else {
-                        for (t, tree) in trees.iter().enumerate() {
-                            let mut f = tree.eval(&work);
-                            if revolution {
-                                f = C::new(f.re * rho, f.im * rho);
+                    }
+                    cell_vol_simplex(&self.mesh, c)
+                } else {
+                    let rule = &mixed_rules[ct.code() as usize];
+                    let shs = &mixed_shapes[ct.code() as usize];
+                    let iso = IsoparametricCell::from_mesh(&self.mesh, c);
+                    for (q, pt) in rule.pts.iter().enumerate() {
+                        self.interp_fast_leaves(&fast_leaves, c, q, &shs[q], &loc, None, &mut work);
+                        let ev = iso.eval_into(pt, &mut sn, &mut sdn);
+                        let w_phys = rule.w[q] * ev.det.abs();
+                        let rho = if revolution { 2.0 * std::f64::consts::PI * ev.x[0] } else { 1.0 };
+                        cm += w_phys * rho;
+                        if let Some(d) = &dag {
+                            d.eval_all(&mut work);
+                            for (t, &root) in d.roots.iter().enumerate() {
+                                let f = work[root];
+                                cell_acc[t].0 += w_phys * (f.re * rho);
+                                cell_acc[t].1 += w_phys * (f.im * rho);
                             }
-                            cell_acc[t].0 += wq * f.re;
-                            cell_acc[t].1 += wq * f.im;
+                        } else {
+                            for (t, tree) in trees.iter().enumerate() {
+                                let f = tree.eval(&work);
+                                cell_acc[t].0 += w_phys * (f.re * rho);
+                                cell_acc[t].1 += w_phys * (f.im * rho);
+                            }
                         }
                     }
-                }
-                let vol = cell_vol(&self.mesh, c);
+                    1.0
+                };
                 let dm = vol * cm;
                 measure += dm;
                 if let Some(dm_map) = dom_map {
@@ -497,8 +550,7 @@ impl Prep {
         Ok(out)
     }
 
-    /// Single-pass bit-exact confinement integral: accumulates `total` over all cells and `inside[r]` over each target region `r`
-    /// in ONE `BLOCK = 2048` pass with exact `to_bits()` parity to standalone `integrate`.
+    /// Single-pass bit-exact confinement integral across all cells and target regions.
     pub(super) fn confinement_batch(
         &self,
         power_trees: &[Tree],
@@ -513,65 +565,92 @@ impl Prep {
         let nthreads = femcore::par::threads();
         let el = RefElement::new(dim, self.order, 4);
         let quad = quad_rule(dim, 4);
-        let nq = el.w.len();
+        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes();
         let nloc = self.nloc;
         let n_sols = power_trees.len();
         let n_regs = regions.len();
         let nb = self.mesh.n_cells().div_ceil(BLOCK);
-        let (fast_leaves, has_slow) = self.fast_leaves(nq);
+        let (fast_leaves, has_slow) = self.fast_leaves();
         let dag = FlatDag::compile(power_trees, self.leaves.len());
         let work_len = dag.as_ref().map_or(self.leaves.len(), FlatDag::reg_len);
         let block = |b: usize| -> ConfinementBatch {
             let mut total = vec![0.0; n_sols];
             let mut inside = vec![vec![0.0; n_sols]; n_regs];
             let mut loc = if has_slow { vec![C::new(0.0, 0.0); self.leaves.len() * nloc] } else { vec![] };
-            let mut dofs = vec![];
             let mut work = vec![C::new(0.0, 0.0); work_len];
             let mut cell_acc = vec![0.0; n_sols];
+            let (mut sn, mut sdn) = (Vec::with_capacity(27), Vec::with_capacity(27));
             for c in b * BLOCK..((b + 1) * BLOCK).min(self.mesh.n_cells()) {
                 if has_slow {
-                    self.gather(c, &mut dofs, &mut loc);
+                    self.gather(c, &mut loc);
                 }
                 Self::set_const_leaves(&fast_leaves, c, &mut work);
                 cell_acc.fill(0.0);
-                let v = self.mesh.cell(c);
-                for q in 0..nq {
-                    let n = &el.n[q];
-                    self.interp_fast_leaves(&fast_leaves, c, q, n, &loc, None, &mut work);
-                    let rho = if revolution {
-                        let mut r = 0.0;
-                        for (k, &vk) in v.iter().enumerate() {
-                            r += quad.lam[q][k] * self.mesh.point(vk as usize)[0];
-                        }
-                        2.0 * std::f64::consts::PI * r
-                    } else {
-                        1.0
-                    };
-                    let wq = el.w[q];
-                    if let Some(d) = &dag {
-                        d.eval_all(&mut work);
-                        if revolution {
-                            for (s, &root) in d.roots.iter().enumerate() {
-                                let f = work[root];
-                                cell_acc[s] += wq * (f.re * rho);
+                let ct = self.mesh.cell_type(c);
+                let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet) && !self.mesh.cell_is_curved(c);
+                let vol = if straight_simplex {
+                    let v = self.mesh.cell(c);
+                    for q in 0..el.w.len() {
+                        let n = &el.n[q];
+                        self.interp_fast_leaves(&fast_leaves, c, q, n, &loc, None, &mut work);
+                        let rho = if revolution {
+                            let mut r = 0.0;
+                            for (k, &vk) in v.iter().enumerate() {
+                                r += quad.lam[q][k] * self.mesh.point(vk as usize)[0];
+                            }
+                            2.0 * std::f64::consts::PI * r
+                        } else {
+                            1.0
+                        };
+                        let wq = el.w[q];
+                        if let Some(d) = &dag {
+                            d.eval_all(&mut work);
+                            if revolution {
+                                for (s, &root) in d.roots.iter().enumerate() {
+                                    let f = work[root];
+                                    cell_acc[s] += wq * (f.re * rho);
+                                }
+                            } else {
+                                for (s, &root) in d.roots.iter().enumerate() {
+                                    let f = work[root];
+                                    cell_acc[s] += wq * f.re;
+                                }
                             }
                         } else {
-                            for (s, &root) in d.roots.iter().enumerate() {
-                                let f = work[root];
+                            for (s, tree) in power_trees.iter().enumerate() {
+                                let mut f = tree.eval(&work);
+                                if revolution {
+                                    f = C::new(f.re * rho, f.im * rho);
+                                }
                                 cell_acc[s] += wq * f.re;
                             }
                         }
-                    } else {
-                        for (s, tree) in power_trees.iter().enumerate() {
-                            let mut f = tree.eval(&work);
-                            if revolution {
-                                f = C::new(f.re * rho, f.im * rho);
+                    }
+                    cell_vol_simplex(&self.mesh, c)
+                } else {
+                    let rule = &mixed_rules[ct.code() as usize];
+                    let shs = &mixed_shapes[ct.code() as usize];
+                    let iso = IsoparametricCell::from_mesh(&self.mesh, c);
+                    for (q, pt) in rule.pts.iter().enumerate() {
+                        self.interp_fast_leaves(&fast_leaves, c, q, &shs[q], &loc, None, &mut work);
+                        let ev = iso.eval_into(pt, &mut sn, &mut sdn);
+                        let w_phys = rule.w[q] * ev.det.abs();
+                        let rho = if revolution { 2.0 * std::f64::consts::PI * ev.x[0] } else { 1.0 };
+                        if let Some(d) = &dag {
+                            d.eval_all(&mut work);
+                            for (s, &root) in d.roots.iter().enumerate() {
+                                let f = work[root];
+                                cell_acc[s] += w_phys * (f.re * rho);
                             }
-                            cell_acc[s] += wq * f.re;
+                        } else {
+                            for (s, tree) in power_trees.iter().enumerate() {
+                                let f = tree.eval(&work);
+                                cell_acc[s] += w_phys * (f.re * rho);
+                            }
                         }
                     }
-                }
-                let vol = cell_vol(&self.mesh, c);
+                    1.0
+                };
                 for s in 0..n_sols {
                     total[s] += vol * cell_acc[s];
                 }
@@ -619,11 +698,21 @@ impl Prep {
         }
         Ok(())
     }
-    /// The faces of a boundary, each read in one cell. `labels` are the boundary numbers of the name; the facets of the solver mesh that carry
-    /// them are the outer boundaries. An interface between two regions (`"oxide|silicon"`) has no facets in the solver mesh, so when the name
-    /// carries none and reads `a|b` with `a` and `b` regions, the faces are those shared by a cell of `a` and a cell of `b`, which is what the
-    /// geometry names `a|b`. A face with one cell is read there. A face with two cells is read in the one whose domain is in `side`; with no
-    /// `side`, or with both cells in it, that is an error, because the fields and the materials are not continuous across an interface.
+
+    fn cell_center(&self, c: usize) -> [f64; 3] {
+        let vs = self.mesh.cell(c);
+        let mut center = [0.0; 3];
+        for &v in vs {
+            let p = self.mesh.point3(v as usize);
+            center[0] += p[0];
+            center[1] += p[1];
+            center[2] += p[2];
+        }
+        let inv = 1.0 / (vs.len() as f64);
+        [center[0] * inv, center[1] * inv, center[2] * inv]
+    }
+
+    /// Faces of a boundary or `a|b` interface on `MixedDiscretisation` (supporting `Edge2`, `Tri3`, and cyclic `Quad4`).
     pub(super) fn boundary_faces(
         &self,
         labels: &[i32],
@@ -632,14 +721,15 @@ impl Prep {
     ) -> Result<Vec<Face>, Error> {
         use std::collections::HashMap;
         let dim = self.mesh.dim;
-        let key = |v: &[u32]| -> [u32; 3] {
-            let mut k = [u32::MAX; 3];
+        let key = |v: &[u32]| -> [u32; 4] {
+            let mut k = [u32::MAX; 4];
             k[..v.len()].copy_from_slice(v);
             k[..v.len()].sort_unstable();
             k
         };
+        let has_facets = self.mesh.facet_labels.iter().any(|l| labels.contains(l));
         let pair: Option<(Vec<i32>, Vec<i32>)> = match name.split_once('|') {
-            Some((a, b)) if facets_with(&self.mesh, labels).next().is_none() && !b.contains('|') => {
+            Some((a, b)) if !has_facets && !b.contains('|') => {
                 match (self.model.domains(a.trim()), self.model.domains(b.trim())) {
                     (Ok(a), Ok(b)) if !a.is_empty() && !b.is_empty() => Some((a, b)),
                     _ => None,
@@ -647,11 +737,16 @@ impl Prep {
             }
             _ => None,
         };
-        // every face of the cells that may belong to the boundary, with the cells next to it, in the order the faces are first met
         let mut faces: Vec<Face> = vec![];
-        let mut index: HashMap<[u32; 3], usize> = HashMap::new();
+        let mut index: HashMap<[u32; 4], usize> = HashMap::new();
         if pair.is_none() {
-            let chosen: Vec<usize> = facets_with(&self.mesh, labels).collect();
+            let chosen: Vec<usize> = self
+                .mesh
+                .facet_labels
+                .iter()
+                .enumerate()
+                .filter_map(|(f, l)| labels.contains(l).then_some(f))
+                .collect();
             if chosen.is_empty() {
                 return invalid(format!(
                     "the boundary '{name}' has no facets in the mesh of this result: an outer boundary, or an interface `a|b` between two regions, can be integrated over"
@@ -659,39 +754,47 @@ impl Prep {
             }
             for f in chosen {
                 let v = self.mesh.facet(f);
-                let mut vs = [0u32; 3];
-                vs[..dim].copy_from_slice(v);
+                let ftype = self.mesh.facet_type(f);
+                let mut vs = [0u32; 4];
+                vs[..v.len()].copy_from_slice(v);
                 if index.insert(key(v), faces.len()).is_none() {
-                    faces.push(Face { v: vs, cells: vec![] });
+                    faces.push(Face { ftype, v: vs, cells: vec![] });
                 }
             }
         }
-        let mut face = [0u32; 3];
-        for c in 0..self.mesh.n_cells() {
-            let v = self.mesh.cell(c);
-            for m in 0..=dim {
-                let mut n = 0;
-                for (a, &va) in v.iter().enumerate() {
-                    if a != m {
-                        face[n] = va;
-                        n += 1;
-                    }
+        let mut push_candidate = |ftype: FacetType, fv: &[u32], c: usize| {
+            let k = key(fv);
+            match index.get(&k) {
+                Some(&i) => faces[i].cells.push(c),
+                None if pair.is_some() => {
+                    let mut vs = [0u32; 4];
+                    vs[..fv.len()].copy_from_slice(fv);
+                    index.insert(k, faces.len());
+                    faces.push(Face { ftype, v: vs, cells: vec![c] });
                 }
-                let k = key(&face[..dim]);
-                match index.get(&k) {
-                    Some(&i) => faces[i].cells.push((c, m)),
-                    None if pair.is_some() => {
-                        index.insert(k, faces.len());
-                        faces.push(Face { v: face, cells: vec![(c, m)] });
-                    }
-                    None => {}
+                None => {}
+            }
+        };
+        for c in 0..self.mesh.n_cells() {
+            let ct = self.mesh.cell_type(c);
+            let vs = self.mesh.cell(c);
+            if dim == 2 {
+                for &(a, b) in cell_local_edges(ct) {
+                    push_candidate(FacetType::Edge2, &[vs[a], vs[b]], c);
+                }
+            } else {
+                for lf in cell_local_tri_faces(ct) {
+                    push_candidate(FacetType::Tri3, &[vs[lf[0]], vs[lf[1]], vs[lf[2]]], c);
+                }
+                for lf in cell_local_quad_faces(ct) {
+                    push_candidate(FacetType::Quad4, &[vs[lf[0]], vs[lf[1]], vs[lf[2]], vs[lf[3]]], c);
                 }
             }
         }
         if let Some((a, b)) = &pair {
             let label = |c: usize| self.mesh.cell_labels[c];
             faces.retain(|f| match f.cells.as_slice() {
-                [(c, _), (d, _)] => {
+                [c, d] => {
                     (a.contains(&label(*c)) && b.contains(&label(*d)))
                         || (b.contains(&label(*c)) && a.contains(&label(*d)))
                 }
@@ -707,7 +810,7 @@ impl Prep {
         let mut out = Vec::with_capacity(faces.len());
         for f in faces {
             let near = || -> String {
-                f.cells.iter().map(|(c, _)| domain(self.mesh.cell_labels[*c])).collect::<Vec<_>>().join(" and ")
+                f.cells.iter().map(|c| domain(self.mesh.cell_labels[*c])).collect::<Vec<_>>().join(" and ")
             };
             let picked = match side {
                 None if f.cells.len() == 1 => f.cells[0],
@@ -718,13 +821,12 @@ impl Prep {
                     ))
                 }
                 Some(SideSpec::Axis(ax, pos)) => {
-                    // A cell on the +ax side of the facet has its outward normal across the facet pointing in -ax (n[ax] < 0).
                     let want_sign = if *pos { -1.0 } else { 1.0 };
-                    let pick: Vec<(usize, usize)> = f
+                    let pick: Vec<usize> = f
                         .cells
                         .iter()
                         .copied()
-                        .filter(|&(c, opp)| self.face_geometry(&f.v, c, opp).1[*ax] * want_sign > 1e-6)
+                        .filter(|&c| self.face_geometry(&f, c).1[*ax] * want_sign > 1e-6)
                         .collect();
                     match pick.as_slice() {
                         [one, ..] => *one,
@@ -738,11 +840,11 @@ impl Prep {
                     }
                 }
                 Some(SideSpec::Domains(s)) => {
-                    let pick: Vec<(usize, usize)> = f
+                    let pick: Vec<usize> = f
                         .cells
                         .iter()
                         .copied()
-                        .filter(|(c, _)| s.contains(&self.mesh.cell_labels[*c]))
+                        .filter(|&c| s.contains(&self.mesh.cell_labels[c]))
                         .collect();
                     match pick.as_slice() {
                         [one] => *one,
@@ -752,9 +854,8 @@ impl Prep {
                                 near()
                             ))
                         }
-                        [a, b] if self.mesh.cell_labels[a.0] == self.mesh.cell_labels[b.0] => {
-                            // Sheet embedded inside a single homogeneous region (rb == ra): pick the -z cell (outward normal +z)
-                            if self.face_geometry(&f.v, a.0, a.1).1[2] >= 0.0 {
+                        [a, b] if self.mesh.cell_labels[*a] == self.mesh.cell_labels[*b] => {
+                            if self.face_geometry(&f, *a).1[2] >= 0.0 {
                                 *a
                             } else {
                                 *b
@@ -769,81 +870,152 @@ impl Prep {
                     }
                 }
             };
-            out.push(Face { v: f.v, cells: vec![picked] });
+            out.push(Face { ftype: f.ftype, v: f.v, cells: vec![picked] });
         }
         Ok(out)
     }
 
-    /// The measure of a face (an edge's length in 2D, a triangle's area in 3D) and its unit normal in wafer axes, pointing out of the cell
-    /// whose vertex `opposite` (local number) is not on the face.
-    pub(super) fn face_geometry(&self, v: &[u32; 3], cell: usize, opposite: usize) -> (f64, [f64; 3]) {
+    /// Face measure and unit outward normal in wafer axes pointing out of `cell`.
+    pub(super) fn face_geometry(&self, face: &Face, cell: usize) -> (f64, [f64; 3]) {
         let dim = self.mesh.dim;
-        let p0 = self.mesh.point(v[0] as usize);
-        let n = if dim == 2 {
-            let p1 = self.mesh.point(v[1] as usize);
-            [p1[1] - p0[1], -(p1[0] - p0[0]), 0.0]
-        } else {
-            let (p1, p2) = (self.mesh.point(v[1] as usize), self.mesh.point(v[2] as usize));
-            let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-            let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-        };
-        let len = n[..dim].iter().map(|x| x * x).sum::<f64>().sqrt();
-        let far = self.mesh.point(self.mesh.cell(cell)[opposite] as usize);
-        let toward: f64 = (0..dim).map(|k| n[k] * (far[k] - p0[k])).sum();
-        let s = if toward > 0.0 { -1.0 } else { 1.0 } / len;
-        let m = [n[0] * s, n[1] * s, n[2] * s];
-        let measure = if dim == 2 { len } else { 0.5 * len };
-        (measure, femcore::section::wafer_point(&m[..dim], dim))
+        let center = self.cell_center(cell);
+        match face.ftype {
+            FacetType::Edge2 => {
+                let p0 = self.mesh.point3(face.v[0] as usize);
+                let p1 = self.mesh.point3(face.v[1] as usize);
+                let n = [p1[1] - p0[1], -(p1[0] - p0[0]), 0.0];
+                let len = n[0].hypot(n[1]);
+                let toward = n[0] * (center[0] - p0[0]) + n[1] * (center[1] - p0[1]);
+                let s = if toward > 0.0 { -1.0 } else { 1.0 } / len;
+                let m = [n[0] * s, n[1] * s, 0.0];
+                (len, femcore::section::wafer_point(&m[..2], 2))
+            }
+            FacetType::Tri3 => {
+                let p0 = self.mesh.point3(face.v[0] as usize);
+                let p1 = self.mesh.point3(face.v[1] as usize);
+                let p2 = self.mesh.point3(face.v[2] as usize);
+                let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let toward = n[0] * (center[0] - p0[0]) + n[1] * (center[1] - p0[1]) + n[2] * (center[2] - p0[2]);
+                let s = if toward > 0.0 { -1.0 } else { 1.0 } / len;
+                let m = [n[0] * s, n[1] * s, n[2] * s];
+                (0.5 * len, femcore::section::wafer_point(&m[..dim], dim))
+            }
+            FacetType::Quad4 => {
+                let fv = &face.v[..4];
+                let rule = facet_rule_mixed(FacetType::Quad4, 4);
+                let mut area = 0.0;
+                let (x0, _, mut n_hat) = eval_facet_jacobian_verts(&self.mesh, FacetType::Quad4, fv, &[0.0, 0.0]);
+                for (q, uv) in rule.pts.iter().enumerate() {
+                    let (_, ds, _) = eval_facet_jacobian_verts(&self.mesh, FacetType::Quad4, fv, uv);
+                    area += rule.w[q] * ds;
+                }
+                let toward =
+                    n_hat[0] * (center[0] - x0[0]) + n_hat[1] * (center[1] - x0[1]) + n_hat[2] * (center[2] - x0[2]);
+                if toward > 0.0 {
+                    n_hat = [-n_hat[0], -n_hat[1], -n_hat[2]];
+                }
+                (area, femcore::section::wafer_point(&n_hat[..dim], dim))
+            }
+        }
     }
 
-    /// `sum over the faces of tree dS` (module comment, "Boundary integrals"): the facet rule at points mapped into the barycentric
-    /// coordinates of the cell each face is read in; blocks of `BLOCK` faces in face order, so the bits do not depend on the threads.
+    /// Evaluates boundary quadrature normal oriented out of `cell` at `x_q`.
+    fn orient_normal(&self, mut n_hat: [f64; 3], x_q: &[f64; 3], center: &[f64; 3]) -> [f64; 3] {
+        let dim = self.mesh.dim;
+        let toward: f64 = (0..dim).map(|k| n_hat[k] * (center[k] - x_q[k])).sum();
+        if toward > 0.0 {
+            for nk in n_hat.iter_mut().take(dim) {
+                *nk = -*nk;
+            }
+        }
+        femcore::section::wafer_point(&n_hat[..dim], dim)
+    }
+
+    /// `sum over the faces of tree dS` (supports `Edge2`, `Tri3`, and `Quad4`, straight or curved).
     pub(super) fn integrate_boundary(&self, tree: &Tree, faces: &[Face], revolution: bool) -> Result<Sum, Error> {
         let dim = self.mesh.dim;
         if revolution && dim != 2 {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         femcore::par::threads();
-        let rule = facet_rule(dim - 1);
+        let simp_rule = facet_rule(dim - 1);
+        let mixed_facet_rules = [
+            facet_rule_mixed(FacetType::Edge2, 4),
+            facet_rule_mixed(FacetType::Tri3, 4),
+            facet_rule_mixed(FacetType::Quad4, 4),
+        ];
         let nloc = self.nloc;
         let nb = faces.len().div_ceil(BLOCK);
         let block = |b: usize| -> Sum {
             let mut s = Sum { re: 0.0, im: 0.0, measure: 0.0 };
             let mut loc = vec![C::new(0.0, 0.0); self.leaves.len() * nloc];
-            let mut dofs = vec![];
             let mut work = Vec::with_capacity(self.leaves.len());
             let mut lam = vec![0.0; dim + 1];
+            let (mut sh, mut dxi) = (Vec::with_capacity(27), Vec::with_capacity(27));
             for face in &faces[b * BLOCK..((b + 1) * BLOCK).min(faces.len())] {
-                let (c, opposite) = face.cells[0];
-                self.gather(c, &mut dofs, &mut loc);
-                let (measure, normal) = self.face_geometry(&face.v, c, opposite);
-                let fv = &face.v[..dim];
-                let v = self.mesh.cell(c);
-                let (mut cre, mut cim, mut cm) = (0.0, 0.0, 0.0);
-                for (q, lf) in rule.lam.iter().enumerate() {
-                    lam.fill(0.0);
-                    for (j, &vj) in fv.iter().enumerate() {
-                        let at = v.iter().position(|&x| x == vj).expect("a face vertex is a vertex of its cell");
-                        lam[at] = lf[j];
+                let c = face.cells[0];
+                self.gather(c, &mut loc);
+                let ct = self.mesh.cell_type(c);
+                let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet)
+                    && matches!(face.ftype, FacetType::Edge2 | FacetType::Tri3)
+                    && !self.mesh.cell_is_curved(c);
+                if straight_simplex {
+                    let (measure, normal) = self.face_geometry(face, c);
+                    let fv = &face.v[..dim];
+                    let v = self.mesh.cell(c);
+                    let (mut cre, mut cim, mut cm) = (0.0, 0.0, 0.0);
+                    for (q, lf) in simp_rule.lam.iter().enumerate() {
+                        lam.fill(0.0);
+                        for (j, &vj) in fv.iter().enumerate() {
+                            let at = v.iter().position(|&x| x == vj).expect("a face vertex is a vertex of its cell");
+                            lam[at] = lf[j];
+                        }
+                        let (n, _) = shape(&lam, self.order);
+                        let mut g = self.at_point(tree, &loc, &n, Some(&normal), &mut work);
+                        let mut w = simp_rule.w[q];
+                        if revolution {
+                            let r: f64 =
+                                fv.iter().enumerate().map(|(j, &vj)| lf[j] * self.mesh.point(vj as usize)[0]).sum();
+                            let rho = 2.0 * std::f64::consts::PI * r;
+                            g = C::new(g.re * rho, g.im * rho);
+                            w *= rho;
+                        }
+                        cre += simp_rule.w[q] * g.re;
+                        cim += simp_rule.w[q] * g.im;
+                        cm += w;
                     }
-                    let (n, _) = shape(&lam, self.order);
-                    let mut g = self.at_point(tree, &loc, &n, Some(&normal), &mut work);
-                    let mut w = rule.w[q];
-                    if revolution {
-                        let r: f64 =
-                            fv.iter().enumerate().map(|(j, &vj)| lf[j] * self.mesh.point(vj as usize)[0]).sum();
-                        let rho = 2.0 * std::f64::consts::PI * r;
-                        g = C::new(g.re * rho, g.im * rho);
-                        w *= rho;
+                    s.re += measure * cre;
+                    s.im += measure * cim;
+                    s.measure += measure * cm;
+                } else {
+                    let fidx = match face.ftype {
+                        FacetType::Edge2 => 0,
+                        FacetType::Tri3 => 1,
+                        FacetType::Quad4 => 2,
+                    };
+                    let rule = &mixed_facet_rules[fidx];
+                    let fv = &face.v[..face.ftype.nv()];
+                    let center = self.cell_center(c);
+                    for (q, &uv) in rule.pts.iter().enumerate() {
+                        let (x_q, ds, n_hat) = eval_facet_jacobian_verts(&self.mesh, face.ftype, fv, &uv);
+                        let normal = self.orient_normal(n_hat, &x_q, &center);
+                        let cell_xi = facet_vertices_to_cell_ref(&self.mesh, c, fv, uv)
+                            .expect("face vertices must be vertices of adjacent cell");
+                        lagrange_shape_into(ct, self.space, &cell_xi, &mut sh, &mut dxi);
+                        let w_phys = rule.w[q] * ds;
+                        let rho = if revolution { 2.0 * std::f64::consts::PI * x_q[0] } else { 1.0 };
+                        let mut g = self.at_point(tree, &loc, &sh, Some(&normal), &mut work);
+                        if revolution {
+                            g = C::new(g.re * rho, g.im * rho);
+                        }
+                        s.re += w_phys * g.re;
+                        s.im += w_phys * g.im;
+                        s.measure += w_phys * rho;
                     }
-                    cre += rule.w[q] * g.re;
-                    cim += rule.w[q] * g.im;
-                    cm += w;
                 }
-                s.re += measure * cre;
-                s.im += measure * cim;
-                s.measure += measure * cm;
             }
             s
         };
@@ -874,7 +1046,12 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         femcore::par::threads();
-        let rule = facet_rule(dim - 1);
+        let simp_rule = facet_rule(dim - 1);
+        let mixed_facet_rules = [
+            facet_rule_mixed(FacetType::Edge2, 4),
+            facet_rule_mixed(FacetType::Tri3, 4),
+            facet_rule_mixed(FacetType::Quad4, 4),
+        ];
         let nloc = self.nloc;
         let n_trees = trees.len();
         let nb = faces.len().div_ceil(BLOCK);
@@ -882,58 +1059,105 @@ impl Prep {
             let mut total = vec![(0.0, 0.0); n_trees];
             let mut measure = 0.0;
             let mut loc = vec![C::new(0.0, 0.0); self.leaves.len() * nloc];
-            let mut dofs = vec![];
             let mut work = vec![C::new(0.0, 0.0); self.leaves.len()];
             let mut lam = vec![0.0; dim + 1];
+            let (mut sh, mut dxi) = (Vec::with_capacity(27), Vec::with_capacity(27));
             let mut face_acc = vec![(0.0, 0.0); n_trees];
             for face in &faces[b * BLOCK..((b + 1) * BLOCK).min(faces.len())] {
-                let (c, opposite) = face.cells[0];
-                self.gather(c, &mut dofs, &mut loc);
-                let (f_measure, normal) = self.face_geometry(&face.v, c, opposite);
-                let fv = &face.v[..dim];
-                let v = self.mesh.cell(c);
+                let c = face.cells[0];
+                self.gather(c, &mut loc);
+                let ct = self.mesh.cell_type(c);
+                let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet)
+                    && matches!(face.ftype, FacetType::Edge2 | FacetType::Tri3)
+                    && !self.mesh.cell_is_curved(c);
                 face_acc.fill((0.0, 0.0));
-                let mut cm = 0.0;
-                for (q, lf) in rule.lam.iter().enumerate() {
-                    lam.fill(0.0);
-                    for (j, &vj) in fv.iter().enumerate() {
-                        let at = v.iter().position(|&x| x == vj).expect("a face vertex is a vertex of its cell");
-                        lam[at] = lf[j];
-                    }
-                    let (n, _) = shape(&lam, self.order);
-                    for (i, l) in self.leaves.iter().enumerate() {
-                        let nodes = &loc[i * nloc..(i + 1) * nloc];
-                        work[i] = match &l.kind {
-                            Kind::Const(_) => nodes[0],
-                            Kind::Normal(a) => C::new(normal[*a], 0.0),
-                            _ => interp(&n, nodes),
-                        };
-                    }
-                    let mut w = rule.w[q];
-                    let rho = if revolution {
-                        let r: f64 =
-                            fv.iter().enumerate().map(|(j, &vj)| lf[j] * self.mesh.point(vj as usize)[0]).sum();
-                        let rho = 2.0 * std::f64::consts::PI * r;
-                        w *= rho;
-                        rho
-                    } else {
-                        1.0
-                    };
-                    let wq = rule.w[q];
-                    cm += w;
-                    for (t, tree) in trees.iter().enumerate() {
-                        let mut g = tree.eval(&work);
-                        if revolution {
-                            g = C::new(g.re * rho, g.im * rho);
+                if straight_simplex {
+                    let (f_measure, normal) = self.face_geometry(face, c);
+                    let fv = &face.v[..dim];
+                    let v = self.mesh.cell(c);
+                    let mut cm = 0.0;
+                    for (q, lf) in simp_rule.lam.iter().enumerate() {
+                        lam.fill(0.0);
+                        for (j, &vj) in fv.iter().enumerate() {
+                            let at = v.iter().position(|&x| x == vj).expect("a face vertex is a vertex of its cell");
+                            lam[at] = lf[j];
                         }
-                        face_acc[t].0 += wq * g.re;
-                        face_acc[t].1 += wq * g.im;
+                        let (n, _) = shape(&lam, self.order);
+                        let cloc = n.len();
+                        for (i, l) in self.leaves.iter().enumerate() {
+                            let nodes = &loc[i * nloc..i * nloc + cloc];
+                            work[i] = match &l.kind {
+                                Kind::Const(_) => nodes[0],
+                                Kind::Normal(a) => C::new(normal[*a], 0.0),
+                                _ => interp(&n, nodes),
+                            };
+                        }
+                        let mut w = simp_rule.w[q];
+                        let rho = if revolution {
+                            let r: f64 =
+                                fv.iter().enumerate().map(|(j, &vj)| lf[j] * self.mesh.point(vj as usize)[0]).sum();
+                            let rho = 2.0 * std::f64::consts::PI * r;
+                            w *= rho;
+                            rho
+                        } else {
+                            1.0
+                        };
+                        let wq = simp_rule.w[q];
+                        cm += w;
+                        for (t, tree) in trees.iter().enumerate() {
+                            let mut g = tree.eval(&work);
+                            if revolution {
+                                g = C::new(g.re * rho, g.im * rho);
+                            }
+                            face_acc[t].0 += wq * g.re;
+                            face_acc[t].1 += wq * g.im;
+                        }
                     }
-                }
-                measure += f_measure * cm;
-                for t in 0..n_trees {
-                    total[t].0 += f_measure * face_acc[t].0;
-                    total[t].1 += f_measure * face_acc[t].1;
+                    measure += f_measure * cm;
+                    for t in 0..n_trees {
+                        total[t].0 += f_measure * face_acc[t].0;
+                        total[t].1 += f_measure * face_acc[t].1;
+                    }
+                } else {
+                    let fidx = match face.ftype {
+                        FacetType::Edge2 => 0,
+                        FacetType::Tri3 => 1,
+                        FacetType::Quad4 => 2,
+                    };
+                    let rule = &mixed_facet_rules[fidx];
+                    let fv = &face.v[..face.ftype.nv()];
+                    let center = self.cell_center(c);
+                    for (q, &uv) in rule.pts.iter().enumerate() {
+                        let (x_q, ds, n_hat) = eval_facet_jacobian_verts(&self.mesh, face.ftype, fv, &uv);
+                        let normal = self.orient_normal(n_hat, &x_q, &center);
+                        let cell_xi = facet_vertices_to_cell_ref(&self.mesh, c, fv, uv)
+                            .expect("face vertices must be vertices of adjacent cell");
+                        lagrange_shape_into(ct, self.space, &cell_xi, &mut sh, &mut dxi);
+                        let cloc = sh.len();
+                        for (i, l) in self.leaves.iter().enumerate() {
+                            let nodes = &loc[i * nloc..i * nloc + cloc];
+                            work[i] = match &l.kind {
+                                Kind::Const(_) => nodes[0],
+                                Kind::Normal(a) => C::new(normal[*a], 0.0),
+                                _ => interp(&sh, nodes),
+                            };
+                        }
+                        let w_phys = rule.w[q] * ds;
+                        let rho = if revolution { 2.0 * std::f64::consts::PI * x_q[0] } else { 1.0 };
+                        measure += w_phys * rho;
+                        for (t, tree) in trees.iter().enumerate() {
+                            let mut g = tree.eval(&work);
+                            if revolution {
+                                g = C::new(g.re * rho, g.im * rho);
+                            }
+                            face_acc[t].0 += w_phys * g.re;
+                            face_acc[t].1 += w_phys * g.im;
+                        }
+                    }
+                    for t in 0..n_trees {
+                        total[t].0 += face_acc[t].0;
+                        total[t].1 += face_acc[t].1;
+                    }
                 }
             }
             BatchSum { total, measure, region_totals: vec![], region_measures: vec![] }
@@ -956,23 +1180,12 @@ impl Prep {
         Ok(out)
     }
 
-    /// The coordinates of local node `a` of cell `c`.
+    /// Physical coordinates of active local node `a` (`0..cloc`) of cell `c`.
     pub(super) fn node_point(&self, c: usize, a: usize) -> Vec<f64> {
         let dim = self.mesh.dim;
-        let v = self.mesh.cell(c);
-        if a <= dim {
-            return self.mesh.point(v[a] as usize).to_vec();
-        }
-        let mut k = dim + 1;
-        for i in 0..=dim {
-            for j in i + 1..=dim {
-                if k == a {
-                    let (p, q) = (self.mesh.point(v[i] as usize), self.mesh.point(v[j] as usize));
-                    return (0..dim).map(|d| 0.5 * (p[d] + q[d])).collect();
-                }
-                k += 1;
-            }
-        }
-        unreachable!("local node {a} of a cell with {} nodes", self.nloc)
+        let ct = self.mesh.cell_type(c);
+        let refs = lagrange_ref_nodes(ct, self.space);
+        assert!(a < refs.len(), "local node {a} out of range for {ct:?} ({})", refs.len());
+        IsoparametricCell::from_mesh(&self.mesh, c).eval(&refs[a]).x[..dim].to_vec()
     }
 }

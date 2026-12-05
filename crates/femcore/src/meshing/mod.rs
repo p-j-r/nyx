@@ -21,7 +21,6 @@ pub mod import_plc;
 pub mod mesher;
 pub mod mesher3d;
 pub mod physics_size;
-pub mod pml3;
 pub mod pml_box;
 pub mod pml_common;
 pub mod pml_cyl;
@@ -193,6 +192,81 @@ fn pml_skip_mask(ev: &Evaluated, use_structured: bool) -> Vec<bool> {
     s
 }
 
+fn resolve_active_region_indices(labels: &LabelMap, active: &[String]) -> Option<Vec<usize>> {
+    let mut keep = Vec::new();
+    for pattern in active {
+        let before = keep.len();
+        for item in pattern.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match item.strip_suffix('*') {
+                Some(base) => {
+                    for d in &labels.domains {
+                        if d.name == base
+                            || d.name
+                                .strip_prefix(base)
+                                .is_some_and(|r| r.starts_with('.'))
+                        {
+                            keep.push(d.region as usize);
+                        }
+                    }
+                }
+                None => {
+                    for d in &labels.domains {
+                        if d.name == item {
+                            keep.push(d.region as usize);
+                        }
+                    }
+                }
+            }
+        }
+        if keep.len() == before {
+            return None;
+        }
+    }
+    keep.sort_unstable();
+    keep.dedup();
+    (!keep.is_empty()).then_some(keep)
+}
+
+fn apply_active_domains_skip(
+    ev: &Evaluated,
+    labels: &LabelMap,
+    active_domains: Option<&[String]>,
+    use_structured: &mut bool,
+    skip: &mut Vec<bool>,
+) {
+    let Some(active) = active_domains else {
+        return;
+    };
+    let nr = ev.regions().len();
+    let Some(keep) = resolve_active_region_indices(labels, active) else {
+        return;
+    };
+    if keep.len() >= nr {
+        return;
+    }
+    if *use_structured && !ev.pml_regions().is_empty() {
+        let any_pml_active = ev
+            .pml_regions()
+            .iter()
+            .any(|p| keep.binary_search(&(p.region as usize)).is_ok());
+        if any_pml_active {
+            // Structured PML layers require the full physical interface boundary; defer
+            // narrowing to `MeshedModel::restrict_to_active`.
+            return;
+        }
+        // No PML region is active, so skip building unused structured PML shells as well.
+        *use_structured = false;
+    }
+    if skip.len() < nr {
+        skip.resize(nr, false);
+    }
+    for (r, slot) in skip.iter_mut().enumerate().take(nr) {
+        if keep.binary_search(&r).is_err() {
+            *slot = true;
+        }
+    }
+}
+
 /// Meshes a model.
 pub fn mesh_model(list: &FeatureList, plan: &MeshPlan) -> Result<MeshedGeom, String> {
     mesh_evaluated(evaluate(list)?, plan)
@@ -249,7 +323,17 @@ pub fn mesh_evaluated_native_report(
     ev: Evaluated,
     plan: &MeshPlan,
 ) -> Result<NativeMeshTuple, String> {
-    let (mesh, labels, eval, adapt, pml_rep, warnings) = mesh_evaluated_native_inner(ev, plan)?;
+    mesh_evaluated_native_report_with_active(ev, plan, None)
+}
+
+/// Like [`mesh_evaluated_native_report`], pre-filtering 3D meshing to `active_domains` when `Some`.
+pub fn mesh_evaluated_native_report_with_active(
+    ev: Evaluated,
+    plan: &MeshPlan,
+    active_domains: Option<&[String]>,
+) -> Result<NativeMeshTuple, String> {
+    let (mesh, labels, eval, adapt, pml_rep, warnings) =
+        mesh_evaluated_native_inner_with_active(ev, plan, active_domains)?;
     let report = crate::meshing::request::summarise_native_mesh(
         &mesh,
         &labels,
@@ -264,13 +348,14 @@ pub fn mesh_evaluated_native_report(
     Ok((mesh, labels, eval, adapt, report, warnings))
 }
 
-pub(crate) fn mesh_evaluated_native_inner(
+pub(crate) fn mesh_evaluated_native_inner_with_active(
     ev: Evaluated,
     plan: &MeshPlan,
+    active_domains: Option<&[String]>,
 ) -> Result<NativeRawTuple, String> {
     check_outward_inline_guard(&ev, plan.pml)?;
     if ev.list.dim == 3 {
-        return mesh_3d_plan_native(ev, plan, None);
+        return mesh_3d_plan_native(ev, plan, None, active_domains);
     }
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     let skip = pml_skip_mask(&ev, use_structured);
@@ -337,8 +422,8 @@ pub(crate) fn mesh_for_sizing_with_pml_report(
     if use_structured {
         eff_sz.pml_relax = 1.0;
     }
+    let labels = ev.label_map().map_err(|e| e.to_string())?;
     let expanded = {
-        let labels = ev.label_map().map_err(|e| e.to_string())?;
         let names: Vec<&str> = labels.domains.iter().map(|d| d.name.as_str()).collect();
         sizing.expand_wildcards(&names)
     };
@@ -346,22 +431,7 @@ pub(crate) fn mesh_for_sizing_with_pml_report(
     if ev.list.dim == 3 {
         return mesh_3d_plan(ev, plan, Some((sizing, &eff_sz)));
     }
-    let labels = ev.label_map().map_err(|e| e.to_string())?;
-    let resolve = |n: &str| labels.domain(n);
-    let pml: std::collections::HashSet<i32> = ev
-        .pml_regions()
-        .iter()
-        .map(|p| labels.domains[p.region as usize].id)
-        .collect();
-    let is_pml = |d: i32| pml.contains(&d);
-    mesh_waves_2d(
-        list,
-        plan,
-        &|m: &SimplexMesh| physics_size::vertex_sizes_for(sizing, &resolve, m, &is_pml, &eff_sz),
-        &|m: &SimplexMesh, ceiling: f64| {
-            physics_size::metrics_for::<2>(sizing, &resolve, m, &is_pml, &eff_sz, ceiling)
-        },
-    )
+    mesh_waves_2d(ev, &labels, plan, sizing, &eff_sz)
 }
 
 /// Meshes a model for study `Sizing` directly into an uncut [`Mesh`] (`Quad`/`Prism`/`Hex` preserved
@@ -372,8 +442,19 @@ pub fn mesh_for_sizing_native(
     sizing: &Sizing,
     sz: &PhysicsSizing,
 ) -> Result<NativeMeshTuple, String> {
+    mesh_for_sizing_native_with_active(list, plan, sizing, sz, None)
+}
+
+/// Like [`mesh_for_sizing_native`], pre-filtering 3D meshing to `active_domains` when `Some`.
+pub fn mesh_for_sizing_native_with_active(
+    list: &FeatureList,
+    plan: &MeshPlan,
+    sizing: &Sizing,
+    sz: &PhysicsSizing,
+    active_domains: Option<&[String]>,
+) -> Result<NativeMeshTuple, String> {
     let (mesh, labels, eval, adapt, pml_rep, warnings, eff_sz) =
-        mesh_for_sizing_native_inner(list, plan, sizing, sz)?;
+        mesh_for_sizing_native_inner_with_active(list, plan, sizing, sz, active_domains)?;
     let wave_sizes: Vec<Option<f64>> = wave_sizes_by_region(&eval, &labels, sizing, &eff_sz)?
         .into_iter()
         .map(|h| h.is_finite().then_some(h))
@@ -392,11 +473,12 @@ pub fn mesh_for_sizing_native(
     Ok((mesh, labels, eval, adapt, report, warnings))
 }
 
-pub(crate) fn mesh_for_sizing_native_inner(
+pub(crate) fn mesh_for_sizing_native_inner_with_active(
     list: &FeatureList,
     plan: &MeshPlan,
     sizing: &Sizing,
     sz: &PhysicsSizing,
+    active_domains: Option<&[String]>,
 ) -> Result<NativeSizingRawTuple, String> {
     let ev = evaluate(list)?;
     check_outward_inline_guard(&ev, plan.pml)?;
@@ -405,46 +487,29 @@ pub(crate) fn mesh_for_sizing_native_inner(
     if use_structured {
         eff_sz.pml_relax = 1.0;
     }
+    let labels = ev.label_map().map_err(|e| e.to_string())?;
     let expanded = {
-        let labels = ev.label_map().map_err(|e| e.to_string())?;
         let names: Vec<&str> = labels.domains.iter().map(|d| d.name.as_str()).collect();
         sizing.expand_wildcards(&names)
     };
     if ev.list.dim == 3 {
         let (m, labels, eval, adapt, pml_rep, warnings) =
-            mesh_3d_plan_native(ev, plan, Some((&expanded, &eff_sz)))?;
+            mesh_3d_plan_native(ev, plan, Some((&expanded, &eff_sz)), active_domains)?;
         return Ok((m, labels, eval, adapt, pml_rep, warnings, eff_sz));
     }
-    let labels = ev.label_map().map_err(|e| e.to_string())?;
-    let resolve = |n: &str| labels.domain(n);
-    let pml: std::collections::HashSet<i32> = ev
-        .pml_regions()
-        .iter()
-        .map(|p| labels.domains[p.region as usize].id)
-        .collect();
-    let is_pml = |d: i32| pml.contains(&d);
-    let (m, labels_out, eval_out, adapt, pml_rep, warnings) = mesh_waves_2d_native(
-        list,
-        plan,
-        &|m: &SimplexMesh| physics_size::vertex_sizes_for(&expanded, &resolve, m, &is_pml, &eff_sz),
-        &|m: &SimplexMesh, ceiling: f64| {
-            physics_size::metrics_for::<2>(&expanded, &resolve, m, &is_pml, &eff_sz, ceiling)
-        },
-    )?;
+    let (m, labels_out, eval_out, adapt, pml_rep, warnings) =
+        mesh_waves_2d_native(ev, &labels, plan, &expanded, &eff_sz)?;
     Ok((m, labels_out, eval_out, adapt, pml_rep, warnings, eff_sz))
 }
 
-type VertexSizesFn<'a> = &'a dyn Fn(&SimplexMesh) -> Result<Vec<f64>, String>;
-type MetricsFn<'a> = &'a dyn Fn(&SimplexMesh, f64) -> Result<Vec<Sym<2>>, String>;
-
 fn mesh_waves_2d_phys(
-    list: &FeatureList,
+    ev0: Evaluated,
+    labels: &LabelMap,
     plan: &MeshPlan,
-    vertex_sizes: VertexSizesFn,
-    wave_metrics: MetricsFn,
+    sizing: &Sizing,
+    eff_sz: &PhysicsSizing,
 ) -> Result<(MeshedGeom, Option<AdaptReport>, bool), String> {
     let mut opts = plan.opts.clone();
-    let ev0 = evaluate(list)?;
     let use_structured = plan.pml.is_structured(!ev0.pml_regions().is_empty());
     let skip = pml_skip_mask(&ev0, use_structured);
     let (g, report) = match plan.mesher {
@@ -452,21 +517,36 @@ fn mesh_waves_2d_phys(
             if opts.max_cells.is_none() {
                 opts.max_cells = Some(effective_simple_max_cells(None));
             }
-            let probe = mesh_geom_2d_with_skip(ev0, &opts, &skip)?;
-            let hmin = vertex_sizes(&probe.mesh)?
-                .into_iter()
+            let want = wave_sizes_by_region(&ev0, labels, sizing, eff_sz)?;
+            let hmin = want
+                .iter()
+                .enumerate()
+                .filter(|&(r, _)| !skip.get(r).copied().unwrap_or(false))
+                .map(|(_, &h)| h)
                 .fold(f64::INFINITY, f64::min);
             if hmin < opts.h {
                 opts.h = hmin;
-                (mesh_geom_2d_with_skip(evaluate(list)?, &opts, &skip)?, None)
-            } else {
-                (probe, None)
             }
+            (mesh_geom_2d_with_skip(ev0, &opts, &skip)?, None)
         }
         Mesher::Adaptive(a) => {
+            let resolve = |n: &str| labels.domain(n);
+            let pml: std::collections::HashSet<i32> = ev0
+                .pml_regions()
+                .iter()
+                .map(|p| labels.domains[p.region as usize].id)
+                .collect();
+            let is_pml = |d: i32| pml.contains(&d);
             let start = mesh_geom_2d_with_skip(ev0, &opts, &skip)?;
             let geo = a_priori_metrics(&start, &opts, &a)?;
-            let phys = wave_metrics(&start.mesh, opts.h)?;
+            let phys = physics_size::metrics_for::<2>(
+                sizing,
+                &resolve,
+                &start.mesh,
+                &is_pml,
+                eff_sz,
+                opts.h,
+            )?;
             let metrics: Vec<Sym<2>> = geo
                 .iter()
                 .zip(&phys)
@@ -487,12 +567,13 @@ fn mesh_waves_2d_phys(
 }
 
 fn mesh_waves_2d(
-    list: &FeatureList,
+    ev0: Evaluated,
+    labels: &LabelMap,
     plan: &MeshPlan,
-    vertex_sizes: VertexSizesFn,
-    wave_metrics: MetricsFn,
+    sizing: &Sizing,
+    eff_sz: &PhysicsSizing,
 ) -> Result<(MeshedGeom, Option<AdaptReport>, Option<PmlReport>), String> {
-    let (g, report, use_structured) = mesh_waves_2d_phys(list, plan, vertex_sizes, wave_metrics)?;
+    let (g, report, use_structured) = mesh_waves_2d_phys(ev0, labels, plan, sizing, eff_sz)?;
     if use_structured {
         let (g, pml_rep) = structured_pml_with_curved(g, plan.opts.curved)?;
         Ok((g, report, Some(pml_rep)))
@@ -502,12 +583,13 @@ fn mesh_waves_2d(
 }
 
 fn mesh_waves_2d_native(
-    list: &FeatureList,
+    ev0: Evaluated,
+    labels: &LabelMap,
     plan: &MeshPlan,
-    vertex_sizes: VertexSizesFn,
-    wave_metrics: MetricsFn,
+    sizing: &Sizing,
+    eff_sz: &PhysicsSizing,
 ) -> Result<NativeRawTuple, String> {
-    let (g, report, use_structured) = mesh_waves_2d_phys(list, plan, vertex_sizes, wave_metrics)?;
+    let (g, report, use_structured) = mesh_waves_2d_phys(ev0, labels, plan, sizing, eff_sz)?;
     if use_structured {
         let (labels, eval, warnings) = (g.labels.clone(), g.eval.clone(), g.warnings.clone());
         match structured_pml_native_with_curved(g, plan.opts.curved)? {
@@ -566,7 +648,7 @@ fn try_mesh_3d_via_cdt_raw(
     want: &[f64],
     skip: &[bool],
     use_structured: bool,
-) -> Result<(SimplexMesh, crate::adapt::topo3::TaggedTopo3), String> {
+) -> Result<(SimplexMesh, Option<crate::adapt::topo3::TaggedTopo3>), String> {
     let nr = ev.regions().len();
     let mut region_h = vec![plan.opts.h; nr];
     if !use_structured {
@@ -624,7 +706,12 @@ fn try_mesh_3d_via_cdt_raw(
         ..cdt3d::Cdt3dOptions::default()
     };
     let cdt_out = cdt3d::tetrahedralize_plc(&plc_in, &cdt_opts)?;
-    let (_work_mesh, tags) = cdt_out.to_tagged_adapt_mesh(labels)?;
+    let tags = if matches!(plan.mesher, Mesher::Adaptive(_)) {
+        let (_work_mesh, tags) = cdt_out.to_tagged_adapt_mesh(labels)?;
+        Some(tags)
+    } else {
+        None
+    };
     let solver_mesh = cdt_out.to_solver_mesh_with_labels(labels)?;
     pml_geom3::verify_tagged_plc_pml_shell_tolerance(ev, labels, &solver_mesh)?;
     Ok((solver_mesh, tags))
@@ -634,10 +721,13 @@ fn mesh_3d_physical_interior(
     ev: Evaluated,
     plan: &MeshPlan,
     waves: Option<(&Sizing, &PhysicsSizing)>,
+    active_domains: Option<&[String]>,
 ) -> Result<(MeshedGeom, Option<AdaptReport>, bool), String> {
     let labels = ev.label_map().map_err(|e| e.to_string())?;
     let nr = ev.regions().len();
-    let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
+    let mut use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
+    let mut skip = pml_skip_mask(&ev, use_structured);
+    apply_active_domains_skip(&ev, &labels, active_domains, &mut use_structured, &mut skip);
     let mut eff_sz_opt: Option<PhysicsSizing> = None;
     let want = match waves {
         Some((sizing, sz)) => {
@@ -652,7 +742,6 @@ fn mesh_3d_physical_interior(
         None => vec![f64::INFINITY; nr],
     };
     let _ = eff_sz_opt;
-    let skip = pml_skip_mask(&ev, use_structured);
 
     // F2.2: Dispatch watertight non-periodic `TaggedPlc` solids through pure-Rust `cdt3d` ->
     // `Work3::from_tagged_mesh` -> `Complex3Oracle` -> `curve3` (with diagnostic fallback on error).
@@ -679,6 +768,7 @@ fn mesh_3d_physical_interior(
                 let (mut g, report) = match plan.mesher {
                     Mesher::Simple => (g0, None),
                     Mesher::Adaptive(a) => {
+                        let tags = tags.expect("Adaptive builds TaggedTopo3");
                         let mut size = adapt3d::vertex_sizes3(&g0, &plan.opts, &a, false)?;
                         if waves.is_some() {
                             let region_of: HashMap<i32, usize> = g0
@@ -757,7 +847,7 @@ fn mesh_3d_physical_interior(
     if matches!(plan.mesher, Mesher::Simple) && start_opts.max_cells.is_none() {
         start_opts.max_cells = Some(effective_simple_max_cells(None));
     }
-    let (mut g, _, _) = geomdrive3::mesh_geom_3d_with(ev, &start_opts, &start_sizes)?;
+    let (mut g, _) = geomdrive3::mesh_geom_3d_with(ev, &start_opts, &start_sizes)?;
     let (mut g, report) = match plan.mesher {
         Mesher::Simple => (g, None),
         Mesher::Adaptive(a) => {
@@ -907,7 +997,7 @@ fn mesh_3d_plan(
     if uses_prismatic_stack_mesher(&ev, plan, use_structured) {
         return sheet3d::mesh_sheet_stack_3d_with_pml(ev, plan, waves);
     }
-    let (g, report, use_structured) = mesh_3d_physical_interior(ev, plan, waves)?;
+    let (g, report, use_structured) = mesh_3d_physical_interior(ev, plan, waves, None)?;
     if use_structured {
         let (g, pml_rep) = pml_geom3::structured_pml_3d_with_curved(g, plan.opts.curved)?;
         Ok((g, report, Some(pml_rep)))
@@ -920,12 +1010,13 @@ fn mesh_3d_plan_native(
     ev: Evaluated,
     plan: &MeshPlan,
     waves: Option<(&Sizing, &PhysicsSizing)>,
+    active_domains: Option<&[String]>,
 ) -> Result<NativeRawTuple, String> {
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     if uses_prismatic_stack_mesher(&ev, plan, use_structured) {
         return sheet3d::mesh_sheet_stack_3d_native(ev, plan, waves);
     }
-    let (g, report, use_structured) = mesh_3d_physical_interior(ev, plan, waves)?;
+    let (g, report, use_structured) = mesh_3d_physical_interior(ev, plan, waves, active_domains)?;
     if use_structured {
         let (labels, eval, warnings) = (g.labels.clone(), g.eval.clone(), g.warnings.clone());
         match pml_geom3::structured_pml_3d_native_with_curved(g, plan.opts.curved)? {
@@ -2022,5 +2113,33 @@ mod seam_tests {
             (vol - 12.0).abs() < 1e-8,
             "fallback remesh must preserve total volume 12.0, got {vol}"
         );
+    }
+
+    #[test]
+    fn active_domains_prefilters_3d_airbox_cells() {
+        let mut m = Model::new_3d();
+        let air = m.box_("air", (-2.0, -2.0, -2.0), (2.0, 2.0, 2.0));
+        let core = m.box_("core", (-0.5, -0.5, -0.5), (0.5, 0.5, 0.5));
+        m.overlay(&[("air", air), ("core", core)]);
+
+        let req = crate::meshing::request::MeshRequest {
+            h: 0.45,
+            ..Default::default()
+        };
+        let (full_mesh, full_labels, _, _, _, _) =
+            crate::meshing::request::mesh_request_native_active(&m.list, &req, None).unwrap();
+        let active = vec!["core".to_string()];
+        let (only_core, core_labels, _, _, _, _) =
+            crate::meshing::request::mesh_request_native_active(&m.list, &req, Some(&active))
+                .unwrap();
+
+        let core_id = core_labels.domain("core").expect("core domain id");
+        let air_id = full_labels.domain("air").expect("air domain id");
+        let (Mesh::D3(cm_full), Mesh::D3(cm_core)) = (&full_mesh, &only_core) else {
+            panic!("expected 3D native CellMesh");
+        };
+        assert!(cm_full.label.contains(&air_id));
+        assert!(cm_core.n_cells() > 0 && cm_core.n_cells() < cm_full.n_cells());
+        assert!(cm_core.label.iter().all(|&l| l == core_id));
     }
 }

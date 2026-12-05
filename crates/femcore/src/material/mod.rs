@@ -51,7 +51,7 @@ pub use sheet2d::{
     E_CHARGE, GRAPHENE_SIGMA0, SHEET_2D_KEYS,
 };
 pub use source::Source;
-pub use spec::{merge_over, Library, MaterialSpec};
+pub use spec::{merge_over, BaseLibrary, Library, MaterialSpec};
 pub use state_t::{
     AxisClamp, CheckedTempEval, ComponentClamp, CrystalSetting, MaterialKind, PointGroup,
     TempClampInfo, TempCurve, TempTensor, TEMP_CURVE_KEYS,

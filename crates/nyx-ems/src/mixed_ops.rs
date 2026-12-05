@@ -5,7 +5,9 @@
 //! Maxwell / Floquet-Bloch / driven / sheet / port assemblers, and `Ams` (`P1`) / `AmsP2` (`P2`)
 //! auxiliary-space iterative curl-curl solvers.
 
-use crate::cavity::{assemble_complex, assemble_complex_6, CURVED_QUAD_DEGREE};
+use crate::cavity::{
+    assemble_maxwell_split_static, assemble_static_multi, flatten_usize_cell_dofs, CURVED_QUAD_DEGREE,
+};
 
 #[inline]
 pub(crate) fn mixed_cell_quad_degree(mesh: &MixedDiscretisation, ci: usize, curved: bool, is_pml: bool) -> usize {
@@ -32,8 +34,8 @@ use femcore::edge_mixed::{
 };
 use femcore::fem::{geometry, quad_rule};
 use femcore::fem_mixed::{
-    cell_corner_ref_coords, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, quad_rule_mixed,
-    IsoparametricCell, LagrangeSpace,
+    cell_corner_ref_coords, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_ref_nodes,
+    quad_rule_mixed, IsoparametricCell, LagrangeSpace,
 };
 use femcore::linalg::ams::{Ams, AmsOptions};
 use femcore::linalg::csr::{c, CCsr, Coo, RCsr, C};
@@ -50,7 +52,7 @@ use femcore::mesh::mixed::{
 use femcore::mesh::SimplexMesh;
 use femcore::periodic::phase_factor;
 use femcore::pml::{auto_scale_params, pml_jacobian, pml_jacobian_scaled, pullback_maxwell, PmlJacobian};
-use femcore::props::{Materials, Periodic, Pml, PmlCoord, PmlDir, PmlProfile};
+use femcore::props::{CellProp, CellRef, DomainTable, Materials, Periodic, Pml, PmlCoord, PmlDir, PmlProfile};
 use femcore::section::wafer_point;
 use nyx_physics::Discretisation;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -444,6 +446,11 @@ pub fn is_c3_slice_non_symmetric(eps: &[C3], mu_inv: &[C3]) -> bool {
     eps.iter().any(is_c3_non_symmetric) || mu_inv.iter().any(is_c3_non_symmetric)
 }
 
+/// Returns `true` if any domain or cell entry in `eps` or `mu_inv` is non-symmetric.
+pub fn is_c3_prop_non_symmetric(eps: &CellProp<C3>, mu_inv: &CellProp<C3>) -> bool {
+    eps.any(is_c3_non_symmetric) || mu_inv.any(is_c3_non_symmetric)
+}
+
 /// Multiplies a `3x3` complex tensor `m` by a 3-vector `v`.
 #[inline]
 pub fn c3_mul_vec(m: &C3, v: [C; 3]) -> [C; 3] {
@@ -454,30 +461,48 @@ pub fn c3_mul_vec(m: &C3, v: [C; 3]) -> [C; 3] {
     ]
 }
 
-/// Unstretched per-cell electromagnetic tensors on a `MixedDiscretisation`.
+/// Unstretched constitutive electromagnetic tensors, stored per-domain in O(1) when uniform within
+/// each domain and promoted to per-cell storage only when thermo-optic / EO / PE perturbations exist.
 pub struct MixedCellMaterials {
-    pub eps_0: Vec<C3>,
-    pub mu_inv_0: Vec<C3>,
-    pub eps_phys_re: Vec<M3>,
-    pub eps_phys_im: Vec<M3>,
-    pub d_omega_eps: Vec<M3>,
-    pub mur_phys: Vec<f64>,
+    pub eps_0: CellProp<C3>,
+    pub mu_inv_0: CellProp<C3>,
+    pub eps_phys_re: CellProp<M3>,
+    pub eps_phys_im: CellProp<M3>,
+    pub d_omega_eps: CellProp<M3>,
+    pub mur_phys: CellProp<f64>,
     pub is_non_symmetric: bool,
 }
 
 impl MixedCellMaterials {
-    pub fn from_problem(mesh: &MixedDiscretisation, problem: &Problem) -> Result<Self, String> {
-        let doms = mesh.domain_labels();
+    fn domain_tables(
+        cell_labels: &[i32],
+        problem: &Problem,
+    ) -> Result<
+        (
+            BTreeMap<i32, M3>,
+            BTreeMap<i32, M3>,
+            BTreeMap<i32, f64>,
+            BTreeMap<i32, C3>,
+            BTreeMap<i32, C3>,
+            BTreeMap<i32, M3>,
+        ),
+        String,
+    > {
+        let mut unique = BTreeSet::new();
+        for &d in cell_labels {
+            unique.insert(d);
+        }
         let mut re_by_dom = BTreeMap::new();
         let mut im_by_dom = BTreeMap::new();
         let mut mu_by_dom = BTreeMap::new();
         let mut eps_c_by_dom = BTreeMap::new();
         let mut mui_c_by_dom = BTreeMap::new();
+        let mut d_omega_by_dom = BTreeMap::new();
         let has_tensor_mu = problem.materials.has_tensor(femcore::props::TensorKind::Permeability)
             || problem.materials.has_tensor(femcore::props::TensorKind::PermeabilityIm)
             || problem.materials.aniso.values().any(|a| a.mu_gyrotropy.is_some() || a.mu_gyrotropy_im.is_some());
 
-        for &d in &doms {
+        for d in unique {
             let re = match problem.materials.aniso.get(&d).and_then(|a| a.permittivity.as_ref()) {
                 Some(t) => material::tensor_global(t, problem.materials.aniso[&d].euler_deg),
                 None => {
@@ -500,22 +525,43 @@ impl MixedCellMaterials {
             } else {
                 iso_mu_inv_c3(mur)
             };
+            d_omega_by_dom.insert(d, problem.d_omega_eps.get(&d).copied().unwrap_or(re));
             re_by_dom.insert(d, re);
             im_by_dom.insert(d, im);
             mu_by_dom.insert(d, mur);
             eps_c_by_dom.insert(d, eps_c);
             mui_c_by_dom.insert(d, mui_c);
         }
+        Ok((re_by_dom, im_by_dom, mu_by_dom, eps_c_by_dom, mui_c_by_dom, d_omega_by_dom))
+    }
+
+    /// Evaluates unstretched constitutive tensors on a [`MixedDiscretisation`], using O(1) domain
+    /// tables whenever no spatially varying thermo-optic / electro-optic / photoelastic field is active.
+    pub fn from_problem(mesh: &MixedDiscretisation, problem: &Problem) -> Result<Self, String> {
+        let (re_by_dom, im_by_dom, mu_by_dom, eps_c_by_dom, mui_c_by_dom, d_omega_by_dom) =
+            Self::domain_tables(&mesh.cell_labels, problem)?;
+        let mu_inv_0 = CellProp::from_domain(DomainTable::from_map(mui_c_by_dom, iso_mu_inv_c3(1.0)));
+        let mur_phys = CellProp::from_domain(DomainTable::from_map(mu_by_dom, 1.0));
+
+        if !problem.has_cell_material_perturbation() {
+            let eps_0 = CellProp::from_domain(DomainTable::from_map(
+                eps_c_by_dom,
+                complex_eps_c3(&material::iso_tensor(1.0), &[[0.0; 3]; 3]),
+            ));
+            let eps_phys_re = CellProp::from_domain(DomainTable::from_map(re_by_dom, material::iso_tensor(1.0)));
+            let eps_phys_im = CellProp::from_domain(DomainTable::from_map(im_by_dom, [[0.0; 3]; 3]));
+            let d_omega_eps = CellProp::from_domain(DomainTable::from_map(d_omega_by_dom, material::iso_tensor(1.0)));
+            let is_non_symmetric = problem.materials.is_non_symmetric() || is_c3_prop_non_symmetric(&eps_0, &mu_inv_0);
+            return Ok(Self { eps_0, mu_inv_0, eps_phys_re, eps_phys_im, d_omega_eps, mur_phys, is_non_symmetric });
+        }
 
         let nc = mesh.n_cells();
+        let nv = mesh.n_points();
         let mut eps_0 = Vec::with_capacity(nc);
-        let mut mu_inv_0 = Vec::with_capacity(nc);
         let mut eps_phys_re = Vec::with_capacity(nc);
         let mut eps_phys_im = Vec::with_capacity(nc);
         let mut d_omega_eps = Vec::with_capacity(nc);
-        let mut mur_phys = Vec::with_capacity(nc);
 
-        let nv = mesh.n_points();
         let ct_opt = problem.cell_temperatures.as_deref();
         let tf_opt = problem.temperature_field.as_deref();
         let eo_pe = if problem.has_eo_or_pe_perturbation() { Some(problem.domain_eo_pe_global()) } else { None };
@@ -566,17 +612,74 @@ impl MixedCellMaterials {
                     eps_c = apply_thermo_optic_to_c3(eps_c, &re, &im);
                 }
             }
-            let mur = mu_by_dom[&dom];
             eps_0.push(eps_c);
-            mu_inv_0.push(mui_c_by_dom[&dom]);
             eps_phys_re.push(re);
             eps_phys_im.push(im);
             d_omega_eps.push(problem.d_omega_eps.get(&dom).copied().unwrap_or(re));
-            mur_phys.push(mur);
         }
-        let is_non_symmetric = problem.materials.is_non_symmetric() || is_c3_slice_non_symmetric(&eps_0, &mu_inv_0);
+        let eps_0 = CellProp::from_cells(eps_0);
+        let is_non_symmetric = problem.materials.is_non_symmetric() || is_c3_prop_non_symmetric(&eps_0, &mu_inv_0);
 
-        Ok(Self { eps_0, mu_inv_0, eps_phys_re, eps_phys_im, d_omega_eps, mur_phys, is_non_symmetric })
+        Ok(Self {
+            eps_0,
+            mu_inv_0,
+            eps_phys_re: CellProp::from_cells(eps_phys_re),
+            eps_phys_im: CellProp::from_cells(eps_phys_im),
+            d_omega_eps: CellProp::from_cells(d_omega_eps),
+            mur_phys,
+            is_non_symmetric,
+        })
+    }
+
+    /// Evaluates unstretched constitutive tensors on a tetrahedral `Discretisation`, using O(1)
+    /// domain tables whenever no spatially varying perturbation is active and delegating P1/P2
+    /// thermo-optic / EO / PE perturbations to [`Problem::cell_complex_permittivity`].
+    pub fn from_simplex_3d(mesh: &Discretisation, problem: &Problem) -> Result<Self, String> {
+        let (re_by_dom, im_by_dom, mu_by_dom, eps_c_by_dom, mui_c_by_dom, d_omega_by_dom) =
+            Self::domain_tables(&mesh.cell_labels, problem)?;
+        let mu_inv_0 = CellProp::from_domain(DomainTable::from_map(mui_c_by_dom, iso_mu_inv_c3(1.0)));
+        let mur_phys = CellProp::from_domain(DomainTable::from_map(mu_by_dom, 1.0));
+        let d_omega_eps = CellProp::from_domain(DomainTable::from_map(d_omega_by_dom, material::iso_tensor(1.0)));
+
+        if !problem.has_cell_material_perturbation() {
+            let eps_0 = CellProp::from_domain(DomainTable::from_map(
+                eps_c_by_dom,
+                complex_eps_c3(&material::iso_tensor(1.0), &[[0.0; 3]; 3]),
+            ));
+            let eps_phys_re = CellProp::from_domain(DomainTable::from_map(re_by_dom, material::iso_tensor(1.0)));
+            let eps_phys_im = CellProp::from_domain(DomainTable::from_map(im_by_dom, [[0.0; 3]; 3]));
+            let is_non_symmetric = problem.materials.is_non_symmetric() || is_c3_prop_non_symmetric(&eps_0, &mu_inv_0);
+            return Ok(Self { eps_0, mu_inv_0, eps_phys_re, eps_phys_im, d_omega_eps, mur_phys, is_non_symmetric });
+        }
+
+        let tens = problem.cell_complex_permittivity(mesh)?;
+        let eps_phys_re: Vec<M3> = tens.iter().map(|(re, _)| *re).collect();
+        let eps_phys_im: Vec<M3> = tens.iter().map(|(_, im)| *im).collect();
+        let eo_pe = problem.domain_eo_pe_global();
+        let mut eps_0 = problem.materials.cell_full_complex_permittivity(mesh, Some(1.0))?;
+        for ci in 0..mesh.n_cells() {
+            let dom = mesh.cell_labels[ci];
+            if problem.thermo_optic_domains.contains_key(&dom) || eo_pe.contains_key(&dom) {
+                eps_0[ci] = apply_thermo_optic_to_c3(eps_0[ci], &eps_phys_re[ci], &eps_phys_im[ci]);
+            }
+        }
+        let eps_0 = CellProp::from_cells(eps_0);
+        let is_non_symmetric = problem.materials.is_non_symmetric() || is_c3_prop_non_symmetric(&eps_0, &mu_inv_0);
+        Ok(Self {
+            eps_0,
+            mu_inv_0,
+            eps_phys_re: CellProp::from_cells(eps_phys_re),
+            eps_phys_im: CellProp::from_cells(eps_phys_im),
+            d_omega_eps,
+            mur_phys,
+            is_non_symmetric,
+        })
+    }
+
+    /// True if any domain or cell has lossy symmetric `eps_im` or skew-symmetric `eps_re`.
+    pub fn has_lossy_permittivity(&self) -> bool {
+        self.eps_phys_re.any(|re| (0..3).any(|a| (0..3).any(|b| (re[a][b] - re[b][a]).abs() > 1e-15)))
+            || self.eps_phys_im.any(|im| (0..3).any(|a| (0..3).any(|b| (im[a][b] + im[b][a]).abs() > 1e-15)))
     }
 }
 
@@ -666,97 +769,95 @@ pub fn assemble_maxwell_mixed(
     mu_inv_0: &[C3],
     pml: Option<&EmPmlTable>,
 ) -> (CCsr, CCsr) {
+    assemble_maxwell_mixed_ref(mesh, ned, CellRef::Slice(eps_0), CellRef::Slice(mu_inv_0), pml)
+}
+
+/// Like [`assemble_maxwell_mixed`], reading constitutive tensors from [`CellRef`] in a single static-pattern pass.
+pub(crate) fn assemble_maxwell_mixed_ref(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    eps_0: CellRef<'_, C3>,
+    mu_inv_0: CellRef<'_, C3>,
+    pml: Option<&EmPmlTable>,
+) -> (CCsr, CCsr) {
     let nc = mesh.n_cells();
     let n = ned.n_dofs;
-    let run = |which: usize| -> CCsr {
-        assemble_complex(nc, n, |range, coo| {
-            let mut scratch = NedEvalScratch::new();
-            let mut w = Vec::new();
-            let mut cu = Vec::new();
-            let mut ke = Vec::new();
-            for ci in range {
-                let iso = IsoparametricCell::from_mesh(mesh, ci);
-                let is_pml = pml.is_some_and(|p| p.is_pml(ci));
-                let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml);
-                let rule = quad_rule_mixed(iso.cell_type, deg);
-                let nb = nedelec_nloc(iso.cell_type, ned.order);
-                ke.clear();
-                ke.resize(nb * nb, c(0.0, 0.0));
-                for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
-                    let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, &mut scratch, &mut w, &mut cu);
-                    let wq = w_ref * jac.det.abs();
-                    let (ep, mui) = match pml {
-                        Some(p) => p.eval_3d(ci, eps_0[ci], mu_inv_0[ci], jac.x),
-                        None => (eps_0[ci], mu_inv_0[ci]),
-                    };
-                    add_maxwell_point_c3(which, nb, &mut ke, &w, &cu, wq, &ep, &mui);
-                }
-                let cdofs = ned.cell_dofs(ci);
-                coo.push_block(cdofs, cdofs, &ke);
+    let (ptrs, flat, max_nb) = flatten_usize_cell_dofs(nc, |ci| ned.cell_dofs(ci));
+    let [k, m] = assemble_static_multi::<2, _, _, _, _, _>(
+        n,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |_| true,
+        || (NedEvalScratch::new(), Vec::new(), Vec::new()),
+        |ci, mats, (scratch, w, cu)| {
+            let iso = IsoparametricCell::from_mesh(mesh, ci);
+            let is_pml = pml.is_some_and(|p| p.is_pml(ci));
+            let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml);
+            let rule = quad_rule_mixed(iso.cell_type, deg);
+            let nb = nedelec_nloc(iso.cell_type, ned.order);
+            let e0 = *eps_0.get_cell(&mesh.cell_labels, ci);
+            let m0 = *mu_inv_0.get_cell(&mesh.cell_labels, ci);
+            for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+                let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, scratch, w, cu);
+                let wq = w_ref * jac.det.abs();
+                let (ep, mui) = match pml {
+                    Some(p) => p.eval_3d(ci, e0, m0, jac.x),
+                    None => (e0, m0),
+                };
+                add_maxwell_point_c3(0, nb, mats[0], w, cu, wq, &ep, &mui);
+                add_maxwell_point_c3(1, nb, mats[1], w, cu, wq, &ep, &mui);
             }
-        })
-    };
-    (run(0), run(1))
+        },
+    );
+    (k, m)
 }
 
 /// Single-pass assembly of `(K, M, K_pml, M_pml, M_phys, M_pml_unstretched)` on a 3D `MixedDiscretisation`.
-pub(crate) fn assemble_maxwell_mixed_split(
+pub(crate) fn assemble_maxwell_mixed_split_ref(
     mesh: &MixedDiscretisation,
     ned: &NedMixed,
-    eps_0: &[C3],
-    mu_inv_0: &[C3],
-    eps_phys_re: &[[[f64; 3]; 3]],
+    eps_0: CellRef<'_, C3>,
+    mu_inv_0: CellRef<'_, C3>,
+    eps_phys_re: CellRef<'_, M3>,
     pml: &EmPmlTable,
 ) -> (CCsr, CCsr, CCsr, CCsr, CCsr, CCsr) {
     let nc = mesh.n_cells();
     let n = ned.n_dofs;
     let zero_c3 = [[c(0.0, 0.0); 3]; 3];
-    assemble_complex_6(nc, n, |range, coos| {
-        let mut scratch = NedEvalScratch::new();
-        let mut w = Vec::new();
-        let mut cu = Vec::new();
-        let mut ke_k = Vec::new();
-        let mut ke_m = Vec::new();
-        let mut ke_u = Vec::new();
-        for ci in range {
+    let (ptrs, flat, max_nb) = flatten_usize_cell_dofs(nc, |ci| ned.cell_dofs(ci));
+    assemble_maxwell_split_static(
+        n,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |ci| pml.is_pml(ci),
+        || (NedEvalScratch::new(), Vec::new(), Vec::new()),
+        |ci, mats, (scratch, w, cu)| {
             let iso = IsoparametricCell::from_mesh(mesh, ci);
             let is_pml = pml.is_pml(ci);
             let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml);
             let rule = quad_rule_mixed(iso.cell_type, deg);
             let nb = nedelec_nloc(iso.cell_type, ned.order);
+            let e0 = *eps_0.get_cell(&mesh.cell_labels, ci);
+            let m0 = *mu_inv_0.get_cell(&mesh.cell_labels, ci);
+            let er_re = eps_phys_re.get_cell(&mesh.cell_labels, ci);
             let mut er_c = zero_c3;
             for a in 0..3 {
                 for b in 0..3 {
-                    er_c[a][b] = c(eps_phys_re[ci][a][b], 0.0);
+                    er_c[a][b] = c(er_re[a][b], 0.0);
                 }
             }
-            ke_k.clear();
-            ke_k.resize(nb * nb, c(0.0, 0.0));
-            ke_m.clear();
-            ke_m.resize(nb * nb, c(0.0, 0.0));
-            ke_u.clear();
-            ke_u.resize(nb * nb, c(0.0, 0.0));
             for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
-                let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, &mut scratch, &mut w, &mut cu);
+                let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, scratch, w, cu);
                 let wq = w_ref * jac.det.abs();
-                let (ep, mui) =
-                    if is_pml { pml.eval_3d(ci, eps_0[ci], mu_inv_0[ci], jac.x) } else { (eps_0[ci], mu_inv_0[ci]) };
-                add_maxwell_point_c3(0, nb, &mut ke_k, &w, &cu, wq, &ep, &mui);
-                add_maxwell_point_c3(1, nb, &mut ke_m, &w, &cu, wq, &ep, &mui);
-                add_maxwell_point_c3(1, nb, &mut ke_u, &w, &cu, wq, &er_c, &zero_c3);
+                let (ep, mui) = if is_pml { pml.eval_3d(ci, e0, m0, jac.x) } else { (e0, m0) };
+                add_maxwell_point_c3(0, nb, mats[0], w, cu, wq, &ep, &mui);
+                add_maxwell_point_c3(1, nb, mats[1], w, cu, wq, &ep, &mui);
+                add_maxwell_point_c3(1, nb, mats[2], w, cu, wq, &er_c, &zero_c3);
             }
-            let cdofs = ned.cell_dofs(ci);
-            coos[0].push_block(cdofs, cdofs, &ke_k);
-            coos[1].push_block(cdofs, cdofs, &ke_m);
-            if is_pml {
-                coos[2].push_block(cdofs, cdofs, &ke_k);
-                coos[3].push_block(cdofs, cdofs, &ke_m);
-                coos[5].push_block(cdofs, cdofs, &ke_u);
-            } else {
-                coos[4].push_block(cdofs, cdofs, &ke_u);
-            }
-        }
-    })
+        },
+    )
 }
 
 #[inline]
@@ -820,39 +921,52 @@ pub fn assemble_bloch_matrices_mixed(
     mu_inv_0: &[C3],
     pml: Option<&EmPmlTable>,
 ) -> (CCsr, CCsr, CCsr) {
+    assemble_bloch_matrices_mixed_ref(mesh, ned, k0, CellRef::Slice(eps_0), CellRef::Slice(mu_inv_0), pml)
+}
+
+/// Like [`assemble_bloch_matrices_mixed`], assembling all three Bloch matrices in a single static-pattern pass.
+pub(crate) fn assemble_bloch_matrices_mixed_ref(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    k0: f64,
+    eps_0: CellRef<'_, C3>,
+    mu_inv_0: CellRef<'_, C3>,
+    pml: Option<&EmPmlTable>,
+) -> (CCsr, CCsr, CCsr) {
     let nc = mesh.n_cells();
     let n = ned.n_dofs;
     let inv_k0 = 1.0 / k0;
     let inv_k0_2 = inv_k0 * inv_k0;
-    let run = |which: usize| -> CCsr {
-        assemble_complex(nc, n, |range, coo| {
-            let mut scratch = NedEvalScratch::new();
-            let mut w = Vec::new();
-            let mut cu = Vec::new();
-            let mut ke = Vec::new();
-            for ci in range {
-                let iso = IsoparametricCell::from_mesh(mesh, ci);
-                let is_pml = pml.is_some_and(|p| p.is_pml(ci));
-                let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml);
-                let rule = quad_rule_mixed(iso.cell_type, deg);
-                let nb = nedelec_nloc(iso.cell_type, ned.order);
-                ke.clear();
-                ke.resize(nb * nb, c(0.0, 0.0));
-                for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
-                    let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, &mut scratch, &mut w, &mut cu);
-                    let wq = w_ref * jac.det.abs();
-                    let (ep, mui) = match pml {
-                        Some(p) => p.eval_3d(ci, eps_0[ci], mu_inv_0[ci], jac.x),
-                        None => (eps_0[ci], mu_inv_0[ci]),
-                    };
-                    add_bloch_point_c3(which, nb, &mut ke, &w, &cu, wq, inv_k0, inv_k0_2, &ep, &mui);
-                }
-                let cdofs = ned.cell_dofs(ci);
-                coo.push_block(cdofs, cdofs, &ke);
+    let (ptrs, flat, max_nb) = flatten_usize_cell_dofs(nc, |ci| ned.cell_dofs(ci));
+    let [a0, a1, a2] = assemble_static_multi::<3, _, _, _, _, _>(
+        n,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        |_| true,
+        || (NedEvalScratch::new(), Vec::new(), Vec::new()),
+        |ci, mats, (scratch, w, cu)| {
+            let iso = IsoparametricCell::from_mesh(mesh, ci);
+            let is_pml = pml.is_some_and(|p| p.is_pml(ci));
+            let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml);
+            let rule = quad_rule_mixed(iso.cell_type, deg);
+            let nb = nedelec_nloc(iso.cell_type, ned.order);
+            let e0 = *eps_0.get_cell(&mesh.cell_labels, ci);
+            let m0 = *mu_inv_0.get_cell(&mesh.cell_labels, ci);
+            for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+                let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, scratch, w, cu);
+                let wq = w_ref * jac.det.abs();
+                let (ep, mui) = match pml {
+                    Some(p) => p.eval_3d(ci, e0, m0, jac.x),
+                    None => (e0, m0),
+                };
+                add_bloch_point_c3(0, nb, mats[0], w, cu, wq, inv_k0, inv_k0_2, &ep, &mui);
+                add_bloch_point_c3(1, nb, mats[1], w, cu, wq, inv_k0, inv_k0_2, &ep, &mui);
+                add_bloch_point_c3(2, nb, mats[2], w, cu, wq, inv_k0, inv_k0_2, &ep, &mui);
             }
-        })
-    };
-    (run(0), run(1), run(2))
+        },
+    );
+    (a0, a1, a2)
 }
 
 // ------------------------------------------------------------------ Floquet periodicity on MixedDiscretisation
@@ -2171,13 +2285,13 @@ pub fn assemble_waveports_3d_mixed(
             let fv = mesh.facet(f);
             let ci = face_to_cell[&MixedFaceKey::from_slice(fv)];
             let dom = mesh.cell_labels[ci];
-            let er = &mats.eps_phys_re[ci];
+            let er = mats.eps_phys_re.get_cell(&mesh.cell_labels, ci);
             let euu = dot3(u_hat, [dot3(er[0], u_hat), dot3(er[1], u_hat), dot3(er[2], u_hat)]);
             let evv = dot3(v_hat, [dot3(er[0], v_hat), dot3(er[1], v_hat), dot3(er[2], v_hat)]);
             let euv = dot3(u_hat, [dot3(er[0], v_hat), dot3(er[1], v_hat), dot3(er[2], v_hat)]);
             let enn = dot3(n_out, [dot3(er[0], n_out), dot3(er[1], n_out), dot3(er[2], n_out)]);
             let ec = EpsCell { xx: euu, xy: euv, yy: evv, zz: enn };
-            let mr = mats.mur_phys[ci];
+            let mr = *mats.mur_phys.get_cell(&mesh.cell_labels, ci);
 
             let le: &[(usize, usize)] = match mesh.facet_type(f) {
                 FacetType::Tri3 => &TRI_EDGES,
@@ -2402,7 +2516,7 @@ pub fn assemble_waveports_3d_mixed(
         let mut b_full = vec![0.0; n];
         for (fi, ev) in facet_evals.iter().enumerate() {
             let (ci, _, _, bnd_dofs, pts_x, weights, psi_q) = ev;
-            let inv_mur = 1.0 / mats.mur_phys[*ci];
+            let inv_mur = 1.0 / *mats.mur_phys.get_cell(&mesh.cell_labels, *ci);
             let nb_f = bnd_dofs.len();
             let mut w_loc = vec![0.0; nb_f * nb_f];
             let (tri_start, tri_end) = facet_tri_ranges[fi];
@@ -2768,6 +2882,45 @@ fn _bfs_touch(adj: &[Vec<usize>], start: usize) -> Vec<bool> {
         }
     }
     vis
+}
+
+/// Output `CellField` / plot Lagrange space corresponding to `order` on `MixedDiscretisation`.
+#[inline]
+pub(crate) fn mixed_output_space(order: usize) -> LagrangeSpace {
+    if order <= 1 {
+        LagrangeSpace::Order1
+    } else {
+        LagrangeSpace::Order2Serendipity
+    }
+}
+
+/// Evaluates per-cell nodal quantities across every cell of `mixed` in `space`, padding inactive
+/// trailing slots (`cell_nloc..stride`) with `pad` (`f64::NAN` for scalar `CellField` arrays).
+/// Returns `(stride, values)` with length `mixed.n_cells() * stride`.
+pub(crate) fn sample_mixed_cell_nodes<T: Clone>(
+    mixed: &MixedDiscretisation,
+    space: LagrangeSpace,
+    pad: T,
+    mut eval_cell_nodes: impl FnMut(usize, &IsoparametricCell, &[[f64; 3]], &mut [T]),
+) -> (usize, Vec<T>) {
+    let stride = mixed.max_lagrange_nloc(space);
+    let nc = mixed.n_cells();
+    let ref_table: [Vec<[f64; 3]>; 5] = [
+        lagrange_ref_nodes(CellType::Tri, space),
+        lagrange_ref_nodes(CellType::Quad, space),
+        lagrange_ref_nodes(CellType::Tet, space),
+        lagrange_ref_nodes(CellType::Prism, space),
+        lagrange_ref_nodes(CellType::Hex, space),
+    ];
+    let mut out = vec![pad; nc * stride];
+    for ci in 0..nc {
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let refs = &ref_table[ct.code() as usize];
+        let nloc = refs.len();
+        eval_cell_nodes(ci, &iso, refs, &mut out[ci * stride..ci * stride + nloc]);
+    }
+    (stride, out)
 }
 
 #[cfg(test)]

@@ -10,6 +10,8 @@
 use nyx_engine::commands::CommandDesc;
 use nyx_engine::Engine;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 const KEYWORDS: &[&str] = &[
     "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
@@ -98,7 +100,19 @@ pub fn command_list(engine: &Engine) -> String {
 }
 
 /// The stub of `nyx` for the commands of `engine`: a class with one method per command and the global `nyx` of that class.
+/// Cached per compiled physics registry since `Engine::catalog()` schemas are static for a build.
 pub fn nyx_pyi(engine: &Engine) -> String {
+    static CACHE: OnceLock<Mutex<BTreeMap<Vec<String>, String>>> = OnceLock::new();
+    let key: Vec<String> = engine
+        .registry()
+        .ids()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached.clone();
+    }
     let mut s = String::from("# nyx.pyi -- generated from Engine::catalog(); do not edit. `nyx` is the object every nyx script has: one method per engine command.\nfrom typing import Any\n\n");
     // the commands that wait for a job also exist as futures: `await asyncio.gather(nyx.aio.solve_run(...), nyx.aio.solve_run(...))`
     s.push_str("class _NyxAio:\n    \"\"\"The commands that wait for a job, as futures. The engine runs one heavy job at a time, so this overlaps waiting with other work and lets a script post-process each result as it arrives; it does not make solves faster.\"\"\"\n");
@@ -116,5 +130,9 @@ pub fn nyx_pyi(engine: &Engine) -> String {
     }
     s.push_str("\nnyx: _Nyx\nparams: dict[str, Any]  # the values given to the script (script_run params); a script reads params.get(\"w\", 500e-9)\n");
     s.push_str(&crate::trace::stub());
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, s.clone());
     s
 }

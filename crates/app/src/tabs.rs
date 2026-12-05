@@ -5,7 +5,6 @@
 //! command (`set_problem`, `set_mesh`, `add_condition`, ...).
 
 use crate::app::App;
-use crate::colormap::Colormap;
 use crate::fmt::{self, DisplayUnits};
 use crate::forms::{self, FormOptions};
 use crate::kit;
@@ -452,7 +451,7 @@ fn native_cells_by_domain(model: &nyx_engine::MeshedModel) -> BTreeMap<i32, usiz
 }
 
 /// Friendly display name for a material stem (e.g. `"silica"` -> `"Fused silica"`, `"nbn_sc"` -> `"NbN (SC)"`).
-fn friendly_material_name(stem: &str) -> String {
+pub(crate) fn friendly_material_name(stem: &str) -> String {
     match stem {
         "silica" => "Fused silica".into(),
         "silica_4k" => "Fused silica (4 K)".into(),
@@ -497,7 +496,7 @@ fn friendly_material_name(stem: &str) -> String {
     }
 }
 
-const MAT_GROUPS: [&str; 7] = [
+pub(crate) const MAT_GROUPS: [&str; 7] = [
     "Dielectrics",
     "Metals",
     "Semiconductors",
@@ -507,7 +506,7 @@ const MAT_GROUPS: [&str; 7] = [
     "Custom",
 ];
 
-fn classify_material_group(entry: &Value) -> &'static str {
+pub(crate) fn classify_material_group(entry: &Value) -> &'static str {
     if entry["in_project"] == true {
         return "Custom";
     }
@@ -542,7 +541,7 @@ fn classify_material_group(entry: &Value) -> &'static str {
     "Custom"
 }
 
-fn material_flag_preview(entry: &Value) -> String {
+pub(crate) fn material_flag_preview(entry: &Value) -> String {
     let mut tags = Vec::new();
     if entry["optical"] == true {
         tags.push("optical");
@@ -570,7 +569,49 @@ fn material_flag_preview(entry: &Value) -> String {
     tags.join(" · ")
 }
 
-fn bc_compatibility_reason(
+#[derive(Clone, Debug)]
+pub(crate) struct MaterialCatalogItem {
+    pub name: String,
+    pub display_name: String,
+    pub group: &'static str,
+    pub preview: String,
+    pub description: String,
+}
+
+pub(crate) fn build_material_catalog(engine: &nyx_engine::Engine) -> Vec<MaterialCatalogItem> {
+    let raw_val = engine.list_materials_resilient().0;
+    let mut entries: Vec<MaterialCatalogItem> = raw_val
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| {
+                    let name = m["name"].as_str()?.to_string();
+                    let display = friendly_material_name(&name);
+                    Some(MaterialCatalogItem {
+                        group: classify_material_group(m),
+                        preview: material_flag_preview(m),
+                        description: m["description"].as_str().unwrap_or("").to_string(),
+                        name,
+                        display_name: display,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort_by_key(|a| a.display_name.to_lowercase());
+    entries
+}
+
+pub(crate) fn resolve_material_key(regions: &[(String, String)], name: &str) -> String {
+    let clean = name.trim_end_matches('*');
+    regions
+        .iter()
+        .find(|(b, _)| b == clean)
+        .map(|(_, k)| k.clone())
+        .unwrap_or_else(|| clean.to_string())
+}
+
+pub(crate) fn bc_compatibility_reason(
     physics: &str,
     study_kind: &str,
     dim: usize,
@@ -962,28 +1003,63 @@ impl App {
         DisplayUnits::from_settings(&s.length_unit, &s.frequency_unit)
     }
 
+    pub(crate) fn cached_geom_eval(&self) -> crate::app::GeomEvalCache {
+        {
+            let cache = self.geom_eval_cache.borrow();
+            if let Some(c) = cache.as_ref().filter(|c| c.geom == self.geom_edit) {
+                return c.clone();
+            }
+        }
+        #[cfg(test)]
+        self.geom_eval_count.set(self.geom_eval_count.get() + 1);
+        let ev = nyx_engine::facade::geomdrive::evaluate(&self.geom_edit).ok();
+        let eval_ok = ev.is_some();
+        let min_x = ev.as_ref().map(|e| e.bounds().lo[0]);
+        let domains: Vec<(i32, String)> = ev
+            .as_ref()
+            .and_then(|e| e.label_map().ok())
+            .map(|lm| {
+                lm.domains
+                    .into_iter()
+                    .filter(|d| {
+                        matches!(
+                            d.kind,
+                            nyx_engine::facade::geom::model::RegionKind::Material
+                                | nyx_engine::facade::geom::model::RegionKind::Pml
+                        )
+                    })
+                    .map(|d| (d.id, d.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut regions: Vec<(String, String)> = Vec::new();
+        for (_, n) in &domains {
+            let base = n.split('.').next().unwrap_or(n).to_string();
+            if !regions.iter().any(|(b, _)| *b == base) {
+                let key = material_key(&base, &domains);
+                regions.push((base, key));
+            }
+        }
+        let entry = crate::app::GeomEvalCache {
+            geom: self.geom_edit.clone(),
+            domains,
+            regions,
+            min_x,
+            eval_ok,
+        };
+        *self.geom_eval_cache.borrow_mut() = Some(entry.clone());
+        entry
+    }
+
+    pub(crate) fn cached_geom_min_x(&self) -> Option<f64> {
+        self.cached_geom_eval().min_x
+    }
+
     /// All evaluated (id, name) region domains in the current geometry, falling back to `self.domain_names`.
-    fn all_domain_entries(&self) -> Vec<(i32, String)> {
-        let from_geom: Vec<(i32, String)> =
-            nyx_engine::facade::geomdrive::evaluate(&self.geom_edit)
-                .ok()
-                .and_then(|ev| ev.label_map().ok())
-                .map(|lm| {
-                    lm.domains
-                        .into_iter()
-                        .filter(|d| {
-                            matches!(
-                                d.kind,
-                                nyx_engine::facade::geom::model::RegionKind::Material
-                                    | nyx_engine::facade::geom::model::RegionKind::Pml
-                            )
-                        })
-                        .map(|d| (d.id, d.name))
-                        .collect()
-                })
-                .unwrap_or_default();
-        if !from_geom.is_empty() {
-            from_geom
+    pub(crate) fn all_domain_entries(&self) -> Vec<(i32, String)> {
+        let cached = self.cached_geom_eval();
+        if !cached.domains.is_empty() {
+            cached.domains
         } else {
             self.domain_names.clone()
         }
@@ -999,6 +1075,44 @@ impl App {
         let mut g = self.geom_edit.clone();
         let mut m = self.mesh_edit.clone();
         let dim_badge = format!("{}D", g.dim);
+        let region_mats: BTreeMap<String, String> = active_phys
+            .as_deref()
+            .and_then(|p| self.engine.project().spec(p))
+            .map(|spec| {
+                self.material_regions()
+                    .into_iter()
+                    .filter_map(|(base, key)| {
+                        spec.materials
+                            .get(&key)
+                            .or_else(|| spec.materials.get(&base))
+                            .map(|ma| {
+                                let lbl = match ma {
+                                    MaterialAssign::Named(n)
+                                    | MaterialAssign::Oriented { material: n, .. } => n.clone(),
+                                    MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => {
+                                        "Custom".into()
+                                    }
+                                };
+                                (base, lbl)
+                            })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active_mat_reg = match &self.active_picker().open {
+            Some(crate::picker::PickerKind::Material {
+                target_region: Some(tr),
+                ..
+            }) => Some(tr.trim_end_matches('*').to_string()),
+            _ => None,
+        };
+        let mut geom_ext = crate::geomui::GeomUiExt {
+            region_materials: Some(&region_mats),
+            active_material_region: active_mat_reg.as_deref(),
+            open_add_feature: false,
+            open_material_region: None,
+            renames: Vec::new(),
+        };
 
         // ---- Shape section
         kit::shaded_section(
@@ -1085,9 +1199,32 @@ impl App {
                         .data_mut(|d| d.insert_temp(replace_confirm_id, confirming));
                 }
 
-                crate::geomui::show(ui, &mut self.geom_ui, &mut g);
+                crate::geomui::show_with_ext(ui, &mut self.geom_ui, &mut g, Some(&mut geom_ext));
             },
         );
+        if geom_ext.open_add_feature {
+            self.open_picker(ui.ctx(), crate::picker::PickerKind::AddFeature);
+        }
+        if let Some(reg) = geom_ext.open_material_region.take() {
+            let pid = active_phys.clone().or_else(|| {
+                self.engine
+                    .project()
+                    .physics
+                    .first()
+                    .map(|p| p.physics.clone())
+            });
+            if let Some(physics_id) = pid {
+                let key = resolve_material_key(&self.material_regions(), &reg);
+                self.open_picker(
+                    ui.ctx(),
+                    crate::picker::PickerKind::Material {
+                        target_region: Some(key),
+                        physics_id,
+                        allow_custom: true,
+                    },
+                );
+            }
+        }
 
         // ---- Mesh section
         ui.add_space(8.0);
@@ -1186,12 +1323,13 @@ impl App {
                     sweep_editor(ui, &mut m.sweep, &mut m.sweep_axis, units);
                 }
                 ui.add_space(6.0);
-                let changed = g != self.geom_edit || m != self.mesh_edit;
+                let changed =
+                    g != self.geom_edit || m != self.mesh_edit || !geom_ext.renames.is_empty();
                 self.geom_edit = g;
                 self.mesh_edit = m;
                 if changed {
                     self.geometry_dirty = true;
-                    self.prune_stale_materials();
+                    self.migrate_and_prune_materials(&geom_ext.renames);
                     let ctx = ui.ctx().clone();
                     self.edits_changed(&ctx);
                 }
@@ -1250,18 +1388,6 @@ impl App {
                         }
                     ));
                     if let Some(model) = self.doc.model.clone() {
-                        let native_cells = model.mesh().n_cells();
-                        let simplex_cells = self
-                            .doc
-                            .mesh
-                            .as_ref()
-                            .map(|mm| mm.n_cells())
-                            .unwrap_or(v.n_cells);
-                        if native_cells != simplex_cells {
-                            ui.weak(format!(
-                            "{native_cells} native exchange cells ({simplex_cells} split simplices for visualization/solving)"
-                        ));
-                        }
                         if let Some(r) = model.report() {
                             if !r.element_counts.is_empty() {
                                 let breakdown: Vec<String> = r
@@ -1389,29 +1515,11 @@ impl App {
 
     /// The regions of the model by base name (the absorbing pieces `name.pml_*` belong to `name`), with the key a material is stored under.
     pub(crate) fn material_regions(&self) -> Vec<(String, String)> {
-        let from_geom: Vec<(i32, String)> =
-            nyx_engine::facade::geomdrive::evaluate(&self.geom_edit)
-                .ok()
-                .and_then(|ev| ev.label_map().ok())
-                .map(|lm| {
-                    lm.domains
-                        .into_iter()
-                        .filter(|d| {
-                            matches!(
-                                d.kind,
-                                nyx_engine::facade::geom::model::RegionKind::Material
-                                    | nyx_engine::facade::geom::model::RegionKind::Pml
-                            )
-                        })
-                        .map(|d| (d.id, d.name))
-                        .collect()
-                })
-                .unwrap_or_default();
-        let all = if !from_geom.is_empty() {
-            &from_geom
-        } else {
-            &self.domain_names
-        };
+        let cached = self.cached_geom_eval();
+        if !cached.domains.is_empty() {
+            return cached.regions;
+        }
+        let all = &self.domain_names;
         let mut seen: Vec<(String, String)> = vec![];
         for (_, n) in all {
             let base = n.split('.').next().unwrap_or(n).to_string();
@@ -1423,12 +1531,28 @@ impl App {
         seen
     }
 
-    /// Removes material assignments for region names that no longer exist in `geom_edit`.
-    pub fn prune_stale_materials(&mut self) {
-        let regions = self.material_regions();
-        if regions.is_empty() {
+    /// Removes or migrates material assignments across all physics when regions rename or PML wildcard coverage changes.
+    pub fn migrate_and_prune_materials(&mut self, renames: &[(String, String)]) {
+        if self.geom_edit.features.is_empty() {
+            let specs: Vec<(String, ProblemSpec)> = self
+                .engine
+                .project()
+                .physics
+                .iter()
+                .filter(|s| !s.materials.is_empty())
+                .map(|s| {
+                    let mut sp = s.clone();
+                    sp.materials.clear();
+                    (sp.physics.clone(), sp)
+                })
+                .collect();
+            for (phys, sp) in specs {
+                self.set_problem(&phys, &sp);
+            }
             return;
         }
+        let eval_ok = self.cached_geom_eval().eval_ok;
+        let regions = self.material_regions();
         let specs: Vec<(String, ProblemSpec)> = self
             .engine
             .project()
@@ -1436,15 +1560,53 @@ impl App {
             .iter()
             .filter_map(|s| {
                 let mut sp = s.clone();
-                let before = sp.materials.len();
-                sp.materials
-                    .retain(|k, _| regions.iter().any(|(base, key)| k == key || k == base));
-                (sp.materials.len() != before).then_some((sp.physics.clone(), sp))
+                let orig = sp.materials.clone();
+
+                // 1. Atomic region renames: `old -> new` (preserving PML wildcard target if covered).
+                for (old, new) in renames {
+                    let old_star = format!("{old}*");
+                    let target_key = if regions.is_empty() {
+                        new.clone()
+                    } else {
+                        resolve_material_key(&regions, new)
+                    };
+                    if let Some(m) = sp
+                        .materials
+                        .remove(old)
+                        .or_else(|| sp.materials.remove(&old_star))
+                    {
+                        sp.materials.insert(target_key, m);
+                    }
+                }
+
+                // 2. Reconcile `base <-> base*` transitions when Op::Pml covers/uncovers a region, and prune deleted regions.
+                if eval_ok && !regions.is_empty() {
+                    let mut next = BTreeMap::new();
+                    for (base, expected_key) in &regions {
+                        let star = format!("{base}*");
+                        if let Some(m) = sp
+                            .materials
+                            .get(expected_key)
+                            .or_else(|| sp.materials.get(base))
+                            .or_else(|| sp.materials.get(&star))
+                        {
+                            next.insert(expected_key.clone(), m.clone());
+                        }
+                    }
+                    sp.materials = next;
+                }
+
+                (sp.materials != orig).then_some((sp.physics.clone(), sp))
             })
             .collect();
         for (phys, sp) in specs {
             self.set_problem(&phys, &sp);
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn prune_stale_materials(&mut self) {
+        self.migrate_and_prune_materials(&[]);
     }
 
     fn material_library_bar(&mut self, ui: &mut Ui, project_errors: &[String]) {
@@ -1505,7 +1667,8 @@ impl App {
         ui.label(format!(
             "What each region of the model is made of, for {pname}."
         ));
-        let (raw_val, proj_mat_errs) = self.engine.list_materials_resilient();
+        let _raw_val = self.engine.list_materials_resilient().0;
+        let proj_mat_errs = self.engine.list_materials_resilient().1;
         self.material_library_bar(ui, &proj_mat_errs);
         let all_domains = self.all_domain_entries();
         let regions = self.material_regions();
@@ -1621,43 +1784,7 @@ impl App {
         }
 
         // Build searchable grouped catalog from engine.list_materials_resilient()
-        let raw_list = raw_val.as_array().cloned().unwrap_or_default();
-        struct MatEntry {
-            name: String,
-            display_name: String,
-            group: &'static str,
-            preview: String,
-            description: String,
-        }
-        let mut entries: Vec<MatEntry> = raw_list
-            .iter()
-            .filter_map(|m| {
-                let name = m["name"].as_str()?.to_string();
-                let display_name = friendly_material_name(&name);
-                let group = classify_material_group(m);
-                let preview = material_flag_preview(m);
-                let description = m["description"].as_str().unwrap_or("").to_string();
-                Some(MatEntry {
-                    name,
-                    display_name,
-                    group,
-                    preview,
-                    description,
-                })
-            })
-            .collect();
-        if entries.is_empty() {
-            let (lib, _) = self.engine.library_resilient();
-            for name in lib.names() {
-                entries.push(MatEntry {
-                    display_name: friendly_material_name(&name),
-                    name,
-                    group: "Custom",
-                    preview: String::new(),
-                    description: String::new(),
-                });
-            }
-        }
+        let entries = build_material_catalog(&self.engine);
         if entries.is_empty() {
             ui.colored_label(
                 theme::activity_text(ui.ctx()),
@@ -1669,155 +1796,14 @@ impl App {
         let mut recent: Vec<String> = ui
             .ctx()
             .data(|d| d.get_temp::<Vec<String>>(recent_id).unwrap_or_default());
-        let recent_snap = recent.clone();
         let record_recent = |recent: &mut Vec<String>, name: &str| {
             recent.retain(|x| x != name);
             recent.insert(0, name.to_string());
             recent.truncate(5);
         };
 
-        let render_picker = |ui: &mut Ui,
-                             id_salt: &str,
-                             selected_text: &str,
-                             allow_custom: bool,
-                             is_custom: bool|
-         -> Option<Option<String>> {
-            let mut picked: Option<Option<String>> = None;
-            let search_id = ui.make_persistent_id(("mat_search", id_salt));
-            let open_id = ui.make_persistent_id(("mat_open", id_salt));
-            let was_open = ui
-                .ctx()
-                .data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
-            let mut now_open = false;
-            let mut query = ui
-                .ctx()
-                .data(|d| d.get_temp::<String>(search_id).unwrap_or_default());
-            egui::ComboBox::from_id_salt(id_salt)
-                .height(340.0)
-                .width(240.0)
-                .selected_text(selected_text)
-                .show_ui(ui, |ui| {
-                    now_open = true;
-                    if !was_open {
-                        query.clear();
-                    }
-                    let sr = ui.add(
-                        egui::TextEdit::singleline(&mut query)
-                            .hint_text("Search materials…")
-                            .desired_width(220.0),
-                    );
-                    if !was_open {
-                        sr.request_focus();
-                    }
-                    if allow_custom && ui.selectable_label(is_custom, "Custom values…").clicked()
-                    {
-                        picked = Some(None);
-                    }
-                    ui.separator();
-                    let q = query.trim().to_ascii_lowercase();
-                    egui::ScrollArea::vertical()
-                        .id_salt(("mat_scroll", id_salt))
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            if q.is_empty() && !recent_snap.is_empty() {
-                                ui.label(
-                                    RichText::new("Recent")
-                                        .small()
-                                        .color(theme::muted(ui.ctx())),
-                                );
-                                for rname in &recent_snap {
-                                    if let Some(ent) = entries.iter().find(|e| &e.name == rname) {
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .selectable_label(false, &ent.display_name)
-                                                .on_hover_text(&ent.description)
-                                                .clicked()
-                                            {
-                                                picked = Some(Some(ent.name.clone()));
-                                            }
-                                            if ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        RichText::new(&ent.name)
-                                                            .small()
-                                                            .color(theme::muted(ui.ctx())),
-                                                    )
-                                                    .sense(egui::Sense::click()),
-                                                )
-                                                .clicked()
-                                            {
-                                                picked = Some(Some(ent.name.clone()));
-                                            }
-                                        });
-                                    }
-                                }
-                                ui.separator();
-                            }
-                            let mut any = false;
-                            for grp in MAT_GROUPS {
-                                let matching: Vec<&MatEntry> = entries
-                                    .iter()
-                                    .filter(|e| e.group == grp)
-                                    .filter(|e| {
-                                        q.is_empty()
-                                            || e.name.to_ascii_lowercase().contains(&q)
-                                            || e.display_name.to_ascii_lowercase().contains(&q)
-                                            || e.preview.to_ascii_lowercase().contains(&q)
-                                            || e.description.to_ascii_lowercase().contains(&q)
-                                    })
-                                    .collect();
-                                if matching.is_empty() {
-                                    continue;
-                                }
-                                any = true;
-                                ui.label(
-                                    RichText::new(grp)
-                                        .small()
-                                        .strong()
-                                        .color(theme::muted(ui.ctx())),
-                                );
-                                for ent in matching {
-                                    let row_r = ui.horizontal(|ui| {
-                                        let b = ui.selectable_label(false, &ent.display_name);
-                                        let stem_r = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&ent.name)
-                                                    .small()
-                                                    .color(theme::muted(ui.ctx())),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        );
-                                        if b.clicked() || stem_r.clicked() {
-                                            picked = Some(Some(ent.name.clone()));
-                                        }
-                                        if !ent.preview.is_empty() {
-                                            ui.label(
-                                                RichText::new(&ent.preview)
-                                                    .small()
-                                                    .color(theme::muted(ui.ctx())),
-                                            );
-                                        }
-                                    });
-                                    if !ent.description.is_empty() {
-                                        row_r.response.on_hover_text(&ent.description);
-                                    }
-                                }
-                            }
-                            if !any {
-                                ui.weak("No matching materials");
-                            }
-                        });
-                });
-            if !now_open && was_open {
-                query.clear();
-            }
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(open_id, now_open);
-                d.insert_temp(search_id, query);
-            });
-            picked
-        };
-
+        let mut open_picker_req: Option<crate::picker::PickerKind> = None;
+        let open_picker_now = self.active_picker().open.clone();
         let mut park_req: Option<String> = None;
         let mut unpark_req: Option<String> = None;
         let mut clear_mat: Option<(String, String)> = None;
@@ -1830,22 +1816,26 @@ impl App {
             "Region Assignments",
             Some(&assign_badge),
             |ui| {
-                let mut apply_all: Option<String> = None;
+                let apply_all_on = matches!(
+                    open_picker_now,
+                    Some(crate::picker::PickerKind::Material { target_region: None, ref physics_id, .. }) if physics_id == &active
+                );
                 ui.horizontal(|ui| {
                     ui.label("All regions:");
-                    if let Some(Some(n)) =
-                        render_picker(ui, "mat_all", "apply material...", false, false)
+                    if ui
+                        .selectable_label(apply_all_on, "apply material...")
+                        .on_hover_text(
+                            "Open third selection sidebar to assign a material to every region",
+                        )
+                        .clicked()
                     {
-                        apply_all = Some(n);
+                        open_picker_req = Some(crate::picker::PickerKind::Material {
+                            target_region: None,
+                            physics_id: active.clone(),
+                            allow_custom: false,
+                        });
                     }
                 });
-                if let Some(n) = apply_all {
-                    record_recent(&mut recent, &n);
-                    for (_, key) in &regions {
-                        spec.materials
-                            .insert(key.clone(), MaterialAssign::Named(n.clone()));
-                    }
-                }
                 ui.add_space(4.0);
 
                 // Compute paint & canvas mode so region swatches match the viewport
@@ -1921,24 +1911,21 @@ impl App {
                             Some(MaterialAssign::Props(_)) | Some(MaterialAssign::PropsTensor(_)) => "Custom values".into(),
                             None => "none".into(),
                         };
-                        if let Some(pick) = render_picker(ui, &format!("mat_{key}"), &shown, true, matches!(cur, Some(MaterialAssign::Props(_)))) {
-                            match pick {
-                                Some(n) => {
-                                    record_recent(&mut recent, &n);
-                                    spec.materials.insert(key.clone(), MaterialAssign::Named(n));
-                                }
-                                None => {
-                                    if !matches!(cur, Some(MaterialAssign::Props(_))) {
-                                        let map: BTreeMap<String, f64> = props
-                                            .iter()
-                                            .filter(|p| p.kind != PropKind::Matrix3x6)
-                                            .map(|p| (p.name.clone(), p.default.unwrap_or_else(|| crate::examples::typical(&p.name))))
-                                            .collect();
-                                        spec.materials.insert(key.clone(), MaterialAssign::Props(map));
-                                        expanded = true;
-                                    }
-                                }
-                            }
+                        let picking_this = matches!(
+                            &open_picker_now,
+                            Some(crate::picker::PickerKind::Material { target_region: Some(tr), physics_id, .. })
+                                if tr == key && physics_id == &active
+                        );
+                        if ui
+                            .selectable_label(picking_this, &shown)
+                            .on_hover_text("Open searchable material picker in the third sidebar")
+                            .clicked()
+                        {
+                            open_picker_req = Some(crate::picker::PickerKind::Material {
+                                target_region: Some(key.clone()),
+                                physics_id: active.clone(),
+                                allow_custom: true,
+                            });
                         }
                         if is_parked {
                             kit::badge(ui, theme::warm(ui.ctx()), theme::activity_text(ui.ctx()), "Parked");
@@ -2237,6 +2224,9 @@ impl App {
 
         if spec != spec0 {
             self.set_problem(&active, &spec);
+        }
+        if let Some(pk) = open_picker_req {
+            self.open_picker(ui.ctx(), pk);
         }
         if unpark_all_req {
             self.mesh_edit.active_domains = None;
@@ -2900,6 +2890,7 @@ impl App {
         let mut dup_idx: Option<usize> = None;
         let mut pick: Option<Option<usize>> = None;
         let mut add_from_geom = false;
+        let mut open_cond_picker = false;
         let bc_badge = format!("{}", spec.bcs.len());
 
         kit::shaded_section(
@@ -3339,26 +3330,20 @@ impl App {
                 let supports_pml_bc = kinds
                     .iter()
                     .any(|k| matches!(k.kind.as_str(), "pml" | "infinite_element"));
+                let cond_picker_on = matches!(
+                    &self.active_picker().open,
+                    Some(crate::picker::PickerKind::ConditionKind { physics_id }) if physics_id == &active
+                );
                 if !kinds.is_empty() {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_id_salt(format!("bc_add_{active}")).selected_text("+ add condition").show_ui(ui, |ui| {
-                    for k in &kinds {
-                        let reason = bc_compatibility_reason(&active, &spec.study.kind, dim, &k.kind);
-                        let label = match reason {
-                            Some(why) => format!("{} ({why})", k.name),
-                            None => k.name.clone(),
-                        };
-                        let resp = ui.add_enabled(reason.is_none(), egui::Button::selectable(false, label));
-                        if let Some(why) = reason {
-                            resp.on_disabled_hover_text(why);
-                        } else if resp.clicked() {
-                            let mut params = Value::Null;
-                            forms::fill_required(&k.params, &mut params);
-                            spec.bcs.push(nyx_engine::facade::physics::BcSpec { on: String::new(), kind: k.kind.clone(), params });
-                        }
-                    }
-                });
+                if ui
+                    .selectable_label(cond_picker_on, "+ add condition")
+                    .on_hover_text("Open condition catalog in the third selection sidebar")
+                    .clicked()
+                {
+                    open_cond_picker = true;
+                }
                 if has_geom_pml
                     && supports_pml_bc
                     && ui
@@ -3400,6 +3385,14 @@ impl App {
         );
         if spec != spec0 {
             self.set_problem(&active, &spec);
+        }
+        if open_cond_picker {
+            self.open_picker(
+                ui.ctx(),
+                crate::picker::PickerKind::ConditionKind {
+                    physics_id: active.clone(),
+                },
+            );
         }
         if add_from_geom && self.push_edits() {
             self.cmd(
@@ -3594,11 +3587,7 @@ impl App {
                             .as_ref()
                             .map(|p| p.bbox.0[0] as f64)
                             .or_else(|| self.doc.view.as_ref().map(|v| v.bbox.0[0] as f64))
-                            .or_else(|| {
-                                nyx_engine::facade::geomdrive::evaluate(&self.geom_edit)
-                                    .ok()
-                                    .map(|ev| ev.bounds().lo[0])
-                            });
+                            .or_else(|| self.cached_geom_min_x());
                         if min_x.is_some_and(|x| x < -1e-9) {
                             kit::card(
                                 ui,
@@ -4269,6 +4258,7 @@ impl App {
             return;
         };
         self.tab_heading(ui, "Results");
+        crate::spans::span("preview_banner", || self.preview_banner(ui));
         crate::spans::span("stale_band", || self.stale_band(ui));
         crate::spans::span("validated_line", || self.validated_line(ui));
         if self.results.len() > 1 {
@@ -4307,7 +4297,7 @@ impl App {
                 .unwrap_or_else(|| rv.name.clone());
             ui.label(RichText::new(title).strong());
         }
-        let mut cmap = self.colormap;
+        let cmap = self.colormap;
         let mut fit = false;
         let mut zoom_bbox: Option<([f32; 3], [f32; 3])> = None;
         type SyncVpClip = Option<(Option<u8>, f32, bool, f32, Option<Arc<Vec<f32>>>)>;
@@ -4321,6 +4311,11 @@ impl App {
             .map(|p| fmt::human_study_name(p, &self.results[cur].result.study))
             .unwrap_or_else(|| self.results[cur].name.clone());
 
+        let mut open_field_cmap_picker = false;
+        let field_cmap_on = matches!(
+            self.active_picker().open,
+            Some(crate::picker::PickerKind::FieldAndColormap)
+        );
         ui.add_space(6.0);
         kit::shaded_section(
             ui,
@@ -4389,15 +4384,16 @@ impl App {
                             }
                         });
                 });
+                field_component_strip(ui, rv, false);
                 ui.horizontal(|ui| {
                     ui.label("Colours");
-                    egui::ComboBox::from_id_salt("cmap")
-                        .selected_text(cmap.name())
-                        .show_ui(ui, |ui| {
-                            for c in Colormap::ALL {
-                                ui.selectable_value(&mut cmap, c, c.name());
-                            }
-                        });
+                    if ui
+                        .selectable_label(field_cmap_on, cmap.name())
+                        .on_hover_text("Open Field & Colormap catalog with live swatches")
+                        .clicked()
+                    {
+                        open_field_cmap_picker = true;
+                    }
                 });
                 // range
                 let auto = rv.manual_range.is_none();
@@ -4426,7 +4422,7 @@ impl App {
                 }
 
                 // Static deformation controls with 1× true scale & undeformed outline (M3)
-                if rv.sols.iter().any(|s| s.disp.is_some()) {
+                if rv.has_disp {
                     ui.label("deformation scale");
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().slider_width =
@@ -4491,19 +4487,8 @@ impl App {
                             egui::Slider::new(&mut rv.surface_alpha, 0.1..=1.0).fixed_decimals(2),
                         );
                     });
-                    let slice_vals = if rv.clip_axis.is_some() && mesh_n_points > 0 {
-                        rv.sols
-                            .get(sol)
-                            .and_then(|s| s.fields.get(rv.field))
-                            .filter(|f| f.values.len() >= mesh_n_points)
-                            .map(|f| {
-                                Arc::new(
-                                    f.values[..mesh_n_points]
-                                        .iter()
-                                        .map(|&x| x as f32)
-                                        .collect(),
-                                )
-                            })
+                    let slice_vals = if rv.clip_axis.is_some() {
+                        rv.vertex_slice_values(mesh_n_points)
                     } else {
                         None
                     };
@@ -4585,6 +4570,9 @@ impl App {
             self.vp.fit_token += 1;
         }
         self.colormap = cmap;
+        if open_field_cmap_picker {
+            self.open_picker(ui.ctx(), crate::picker::PickerKind::FieldAndColormap);
+        }
         ui.add_space(8.0);
         let rv = &self.results[cur];
         let dofs_badge = format!("{} DoFs · {:.2} s", rv.result.dofs, rv.result.seconds);
@@ -4595,31 +4583,14 @@ impl App {
             Some(&dofs_badge),
             |ui| {
                 // Transient heat undershoot hint (J4)
-                if rv.result.study == "heat_transient" && rv.sols.len() > 1 {
-                    let min_t = |s: &ViewSolution| -> Option<f64> {
-                        s.fields.iter().find(|f| f.name == "T").and_then(|f| {
-                            f.values
-                                .iter()
-                                .copied()
-                                .filter(|x| x.is_finite())
-                                .reduce(f64::min)
-                        })
-                    };
-                    if let Some(t0_min) = min_t(&rv.sols[0]) {
-                        if let Some(later_min) =
-                            rv.sols[1..].iter().filter_map(min_t).reduce(f64::min)
-                        {
-                            if later_min < t0_min - 0.5 {
-                                ui.label(
-                            RichText::new(format!(
-                                "Note: T_min ({later_min:.2} K) dips below initial T ({t0_min:.2} K) — finer time steps (larger n_out) or mesh refinement reduce discrete undershoot."
-                            ))
-                            .small()
-                            .color(theme::activity_text(ui.ctx())),
-                        );
-                            }
-                        }
-                    }
+                if let Some((later_min, t0_min)) = rv.heat_undershoot() {
+                    ui.label(
+                RichText::new(format!(
+                    "Note: T_min ({later_min:.2} K) dips below initial T ({t0_min:.2} K) — finer time steps (larger n_out) or mesh refinement reduce discrete undershoot."
+                ))
+                .small()
+                .color(theme::activity_text(ui.ctx())),
+            );
                 }
 
                 // Partition scalars into: mode summaries (L3), polarisation shares (L3), raw JSON metadata (I2), and main summary grid (I2, J2)
@@ -4979,6 +4950,9 @@ impl App {
 
     /// What the Reduce form offers for the result on show: its physics, the solution on show, the fields it can read and the regions of its mesh.
     fn reduce_choices(&self, cur: usize) -> Option<(String, usize, Vec<String>, Vec<String>)> {
+        if self.results[cur].is_preview() {
+            return None;
+        }
         let physics = self.results[cur].physics.clone()?;
         let r = &self.results[cur];
         let sol = r.sol.min(r.result.solutions.len().checked_sub(1)?);
@@ -5406,11 +5380,18 @@ impl App {
         }
     }
 
-    /// Bottom panel: how the shown field's extremes (or the mode frequencies) vary over the
-    /// solutions of the current result.
+    /// Bottom panel: interactive component strip, `Study::Driven` S-parameters, and mode/time trend plots.
     pub fn results_panel(&mut self, ui: &mut Ui) {
         let Some(cur) = self.current else { return };
+        self.preview_banner(ui);
         self.stale_band(ui);
+        field_component_strip(ui, &mut self.results[cur], true);
+        if nyx_engine::facade::physics::cqed::DrivenPortData::of(&self.results[cur].result)
+            .is_some()
+        {
+            driven_sparam_plot(ui, &mut self.results[cur]);
+            return;
+        }
         let rv = &self.results[cur];
         let nsol = rv.sols.len();
         let plot_title = rv
@@ -5473,7 +5454,7 @@ impl App {
         for (i, s) in rv.sols.iter().enumerate() {
             if let Some(f) = s.fields.iter().find(|f| f.name == fname) {
                 let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                for &v in &f.values {
+                for &v in f.values() {
                     lo = lo.min(v);
                     hi = hi.max(v);
                 }
@@ -5599,6 +5580,271 @@ impl App {
                         rv.sol = i;
                         rv.values_cache = None;
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Compact inline field component + complex phase bar (`|E|`, `Ex`, `Ey`, `Ez`, `Re`/`Im`, phase `φ`).
+pub fn field_component_strip(ui: &mut Ui, rv: &mut ResultView, compact: bool) {
+    if rv.sols.is_empty() {
+        return;
+    }
+    let sol = rv.sol.min(rv.sols.len() - 1);
+    let fields = &rv.sols[sol].fields;
+    if fields.is_empty() {
+        return;
+    }
+    let cur_idx = rv.field.min(fields.len() - 1);
+    let cur_fam = fields[cur_idx].family.clone();
+    let cur_comp = fields[cur_idx].component.clone();
+    let cur_part = fields[cur_idx].part;
+
+    let mut comps: Vec<(String, String, String)> = Vec::new();
+    for f in fields {
+        let lbl = if f.component == "|·|" {
+            format!("|{}|", f.family)
+        } else if f.component == f.family {
+            f.family.clone()
+        } else {
+            format!("{}{}", f.family, f.component)
+        };
+        if !comps
+            .iter()
+            .any(|(fam, comp, _)| fam == &f.family && comp == &f.component)
+        {
+            comps.push((f.family.clone(), f.component.clone(), lbl));
+        }
+    }
+
+    let re_idx = fields
+        .iter()
+        .position(|f| f.family == cur_fam && f.component == cur_comp && f.part == FieldPart::Re);
+    let im_idx = fields
+        .iter()
+        .position(|f| f.family == cur_fam && f.component == cur_comp && f.part == FieldPart::Im);
+    let has_re_im = re_idx.is_some() && im_idx.is_some();
+    let has_phase = fields[cur_idx].imag_pair.is_some();
+
+    if comps.len() <= 1 && !has_re_im && !has_phase {
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if !compact {
+            ui.weak("Components");
+        }
+        for (fam, comp, lbl) in &comps {
+            let selected = cur_fam == *fam && cur_comp == *comp;
+            if ui.selectable_label(selected, lbl).clicked() && !selected {
+                let target = fields
+                    .iter()
+                    .position(|f| f.family == *fam && f.component == *comp && f.part == cur_part)
+                    .or_else(|| {
+                        fields.iter().position(|f| {
+                            f.family == *fam && f.component == *comp && f.part == FieldPart::Mag
+                        })
+                    })
+                    .or_else(|| {
+                        fields.iter().position(|f| {
+                            f.family == *fam && f.component == *comp && f.part == FieldPart::Re
+                        })
+                    })
+                    .or_else(|| {
+                        fields
+                            .iter()
+                            .position(|f| f.family == *fam && f.component == *comp)
+                    });
+                if let Some(idx) = target {
+                    rv.field = idx;
+                    rv.values_cache = None;
+                }
+            }
+        }
+        if has_re_im {
+            ui.separator();
+            if let Some(r_i) = re_idx {
+                if ui.selectable_label(cur_idx == r_i, "Re").clicked() {
+                    rv.field = r_i;
+                    rv.values_cache = None;
+                }
+            }
+            if let Some(i_i) = im_idx {
+                if ui.selectable_label(cur_idx == i_i, "Im").clicked() {
+                    rv.field = i_i;
+                    rv.phase_rad = 0.0;
+                    rv.values_cache = None;
+                }
+            }
+        }
+        if has_phase {
+            ui.separator();
+            ui.weak("φ");
+            let mut deg = rv.phase_rad.to_degrees().rem_euclid(360.0);
+            ui.spacing_mut().slider_width = if compact { 80.0 } else { 108.0 };
+            if ui
+                .add(
+                    egui::Slider::new(&mut deg, 0.0..=360.0)
+                        .suffix("°")
+                        .fixed_decimals(0),
+                )
+                .changed()
+            {
+                rv.phase_rad = deg.to_radians();
+                rv.values_cache = None;
+            }
+            if rv.phase_rad.abs() > 1e-4 && ui.small_button("0°").clicked() {
+                rv.phase_rad = 0.0;
+                rv.values_cache = None;
+            }
+        }
+    });
+}
+
+fn sparam_freq_unit(max_hz: f64) -> (f64, &'static str) {
+    if max_hz >= 1e9 {
+        (1e9, "GHz")
+    } else if max_hz >= 1e6 {
+        (1e6, "MHz")
+    } else if max_hz >= 1e3 {
+        (1e3, "kHz")
+    } else {
+        (1.0, "Hz")
+    }
+}
+
+/// Labelled S-parameter curve `(label, [[freq_scaled, y]])`.
+pub type SParamCurve = (String, Vec<[f64; 2]>);
+
+/// Converts complex `DrivenPortData::s_matrix` into plot series `(label, [[f_scaled, y]])` in `|S_ij|` (dB) or phase (deg).
+pub fn driven_sparam_curves(
+    dp: &nyx_engine::facade::physics::cqed::DrivenPortData,
+    pair_filter: Option<(usize, usize)>,
+    phase_mode: bool,
+) -> (f64, &'static str, Vec<SParamCurve>) {
+    let n_freqs = dp.freqs_hz.len().min(dp.s_matrix.len());
+    let n_ports = dp.ports.len();
+    if n_freqs == 0 || n_ports == 0 {
+        return (1.0, "Hz", Vec::new());
+    }
+    let max_f = dp.freqs_hz[..n_freqs]
+        .iter()
+        .fold(0.0f64, |m, &f| m.max(f.abs()));
+    let (fscale, funit) = sparam_freq_unit(max_f);
+    let mut curves = Vec::new();
+    for i in 0..n_ports {
+        for j in 0..n_ports {
+            if pair_filter.is_some_and(|p| p != (i, j)) {
+                continue;
+            }
+            let mut pts = Vec::with_capacity(n_freqs);
+            for k in 0..n_freqs {
+                let Some(c) = dp.s_matrix[k].get(i).and_then(|r| r.get(j)).copied() else {
+                    continue;
+                };
+                if !dp.freqs_hz[k].is_finite() || !c[0].is_finite() || !c[1].is_finite() {
+                    continue;
+                }
+                let y = if phase_mode {
+                    c[1].atan2(c[0]).to_degrees()
+                } else {
+                    20.0 * c[0].hypot(c[1]).max(1e-15).log10()
+                };
+                pts.push([dp.freqs_hz[k] / fscale, y]);
+            }
+            if !pts.is_empty() {
+                let lbl = if dp.ports[i] == (i + 1).to_string() {
+                    format!("S{}{}", i + 1, j + 1)
+                } else {
+                    format!("S{}{} ({})", i + 1, j + 1, dp.ports[i])
+                };
+                curves.push((lbl, pts));
+            }
+        }
+    }
+    (fscale, funit, curves)
+}
+
+fn driven_sparam_plot(ui: &mut Ui, rv: &mut ResultView) {
+    let Some(dp) = nyx_engine::facade::physics::cqed::DrivenPortData::of(&rv.result) else {
+        return;
+    };
+    let n_ports = dp.ports.len();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("S-parameters").strong());
+        if dp.hdm_solves > 0 {
+            ui.weak(format!(
+                "{} freqs · {} ports · ROM {}",
+                dp.freqs_hz.len(),
+                n_ports,
+                dp.rom_dim
+            ));
+        } else {
+            ui.weak(format!("{} freqs · {} ports", dp.freqs_hz.len(), n_ports));
+        }
+        ui.separator();
+        ui.selectable_value(&mut rv.sparam_phase, false, "|S_ij| (dB)");
+        ui.selectable_value(&mut rv.sparam_phase, true, "Phase (°)");
+        if n_ports > 1 && n_ports <= 4 {
+            ui.separator();
+            ui.selectable_value(&mut rv.sparam_pair, None, "All");
+            for i in 0..n_ports {
+                for j in 0..n_ports {
+                    ui.selectable_value(
+                        &mut rv.sparam_pair,
+                        Some((i, j)),
+                        format!("S{}{}", i + 1, j + 1),
+                    );
+                }
+            }
+        }
+    });
+    let (fscale, funit, curves) = driven_sparam_curves(&dp, rv.sparam_pair, rv.sparam_phase);
+    if curves.is_empty() {
+        ui.weak("No S-parameter sweep data recorded.");
+        return;
+    }
+    let ylabel = if rv.sparam_phase {
+        "phase (deg)"
+    } else {
+        "|S_ij| (dB)"
+    };
+    let cur_f = rv.sols.get(rv.sol).and_then(|s| s.value);
+    let shown_colour = ui.visuals().warn_fg_color;
+    let out = egui_plot::Plot::new("driven_sparam_plot")
+        .set_margin_fraction(egui::vec2(0.06, 0.16))
+        .height(ui.available_height().max(110.0))
+        .x_axis_label(format!("frequency ({funit})"))
+        .y_axis_label(ylabel)
+        .legend(egui_plot::Legend::default())
+        .show(ui, |p| {
+            for (lbl, pts) in curves {
+                if pts.len() == 1 {
+                    p.points(
+                        egui_plot::Points::new(lbl, egui_plot::PlotPoints::from(pts)).radius(5.0),
+                    );
+                } else {
+                    p.line(egui_plot::Line::new(lbl, egui_plot::PlotPoints::from(pts)));
+                }
+            }
+            if let Some(f) = cur_f {
+                p.vline(egui_plot::VLine::new("active", f / fscale).color(shown_colour));
+            }
+        });
+    if out.response.clicked() && rv.sols.len() > 1 {
+        if let Some(pos) = out.response.interact_pointer_pos() {
+            let x_hz = out.transform.value_from_position(pos).x * fscale;
+            let xs: Vec<f64> = rv
+                .sols
+                .iter()
+                .map(|s| s.value.unwrap_or(f64::NAN))
+                .collect();
+            if let Some(idx) = nearest_solution(&xs, x_hz) {
+                if idx != rv.sol {
+                    rv.sol = idx;
+                    rv.values_cache = None;
                 }
             }
         }
@@ -5917,6 +6163,178 @@ mod tests {
         assert_eq!(
             format_result_scalar("radial share 1", 0.945, units),
             "94.5 %"
+        );
+    }
+
+    #[test]
+    fn driven_sparam_curves_computes_db_and_phase_and_filters_pairs() {
+        use nyx_engine::facade::physics::cqed::DrivenPortData;
+        let dp = DrivenPortData {
+            freqs_hz: vec![5.0e9, 6.0e9],
+            ports: vec!["1".into(), "2".into()],
+            z0_ohm: vec![],
+            s_matrix: vec![
+                vec![vec![[0.1, 0.0], [0.0, 1.0]], vec![[0.0, 1.0], [0.1, 0.0]]],
+                vec![vec![[1.0, 0.0], [0.5, 0.0]], vec![[0.5, 0.0], [1.0, 0.0]]],
+            ],
+            z_matrix: vec![],
+            y_matrix: vec![],
+            hdm_solves: 2,
+            rom_dim: 4,
+            anchor_freqs_hz: vec![5.0e9, 6.0e9],
+            max_residual: 1e-6,
+        };
+        let (scale, unit, db) = driven_sparam_curves(&dp, None, false);
+        assert_eq!((scale, unit), (1e9, "GHz"));
+        assert_eq!(db.len(), 4);
+        let s11 = &db.iter().find(|(n, _)| n == "S11").unwrap().1;
+        assert!((s11[0][0] - 5.0).abs() < 1e-9);
+        assert!((s11[0][1] - (-20.0)).abs() < 1e-6);
+        assert!((s11[1][1] - 0.0).abs() < 1e-6);
+
+        let (_, _, s21_phase) = driven_sparam_curves(&dp, Some((1, 0)), true);
+        assert_eq!(s21_phase.len(), 1);
+        assert_eq!(s21_phase[0].0, "S21");
+        assert!((s21_phase[0].1[0][1] - 90.0).abs() < 1e-6);
+        assert!((s21_phase[0].1[1][1] - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn field_component_strip_switches_components_and_complex_phase() {
+        use nyx_engine::facade::physics::{Field, Solution, SolveResult};
+        use nyx_engine::facade::{MixedDiscretisation, SimplexMesh};
+        let mesh = MixedDiscretisation::from_simplex_mesh(&SimplexMesh::new(
+            2,
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            vec![0, 1, 2],
+            vec![1],
+            vec![0, 1, 1, 2, 2, 0],
+            vec![1, 1, 1],
+        ))
+        .unwrap();
+
+        let mut rv = ResultView::new(
+            "Modes".into(),
+            Some("ems".into()),
+            Arc::new(SolveResult {
+                physics: "ems".into(),
+                study: "modes".into(),
+                order: 1,
+                dim: 2,
+                dofs: 3,
+                seconds: 0.01,
+                solutions: vec![Solution {
+                    label: "m1".into(),
+                    fields: vec![
+                        Field::scalar("|E|", "V/m", vec![1.0, 2.0, 3.0]),
+                        Field::scalar("Re Ex", "V/m", vec![1.0, 0.0, 0.0]),
+                        Field::scalar("Im Ex", "V/m", vec![0.0, 1.0, 0.0]),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            &mesh,
+        );
+        rv.field = 1;
+        rv.phase_rad = 1.0;
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                field_component_strip(ui, &mut rv, false);
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(rv.sols[0].fields[rv.field].name, "Re Ex");
+    }
+
+    #[test]
+    fn resolve_material_key_and_migrate_preserve_assignments_across_renames_and_pml() {
+        use nyx_engine::facade::geom::model::{Model, Op};
+
+        let regions = vec![
+            ("core".to_string(), "core".to_string()),
+            ("clad".to_string(), "clad*".to_string()),
+        ];
+        assert_eq!(resolve_material_key(&regions, "clad"), "clad*");
+        assert_eq!(resolve_material_key(&regions, "clad*"), "clad*");
+        assert_eq!(resolve_material_key(&regions, "core*"), "core");
+        assert_eq!(resolve_material_key(&regions, "missing*"), "missing");
+
+        let mut app = App::with_context(egui::Context::default());
+        crate::examples::blank(&mut app.engine, "ems", false).unwrap();
+        app.adopt();
+
+        let mut m = Model::new_2d();
+        let r_clad = m.rect("r_clad", (-2e-6, -2e-6), (2e-6, 2e-6));
+        let r_core = m.rect("r_core", (-5e-7, -5e-7), (5e-7, 5e-7));
+        let r_win = m.rect("window", (-1.6e-6, -1.6e-6), (1.6e-6, 1.6e-6));
+        m.overlay(&[("Clad", r_clad), ("Core", r_core)]);
+        app.geom_edit = m.list.clone();
+        assert!(app.push_edits());
+
+        let mut spec = app.engine.project().spec("ems").unwrap().clone();
+        spec.materials
+            .insert("Clad".into(), MaterialAssign::Named("silica".into()));
+        spec.materials
+            .insert("Core".into(), MaterialAssign::Named("silicon".into()));
+        app.set_problem("ems", &spec);
+
+        // Atomic rename Core -> SiCore while preserving material assignment
+        if let Some(f) = app
+            .geom_edit
+            .features
+            .iter_mut()
+            .find(|f| matches!(f.op, Op::Overlay { .. }))
+        {
+            if let Op::Overlay { regions, .. } = &mut f.op {
+                regions[1].name = "SiCore".into();
+            }
+        }
+        app.migrate_and_prune_materials(&[("Core".into(), "SiCore".into())]);
+        let after_rename = &app.engine.project().spec("ems").unwrap().materials;
+        assert_eq!(
+            after_rename.get("SiCore"),
+            Some(&MaterialAssign::Named("silicon".into()))
+        );
+        assert!(!after_rename.contains_key("Core"));
+
+        // Adding Op::Pml over Clad transitions Clad -> Clad* without losing silica
+        m.pml("pml_clad", r_win, &[], 4e-7, 4.0, 2.0);
+        app.geom_edit = m.list;
+        if let Some(f) = app
+            .geom_edit
+            .features
+            .iter_mut()
+            .find(|f| matches!(f.op, Op::Overlay { .. }))
+        {
+            if let Op::Overlay { regions, .. } = &mut f.op {
+                regions[1].name = "SiCore".into();
+            }
+        }
+        app.migrate_and_prune_materials(&[]);
+        let with_pml = &app.engine.project().spec("ems").unwrap().materials;
+        assert_eq!(
+            with_pml.get("Clad*"),
+            Some(&MaterialAssign::Named("silica".into()))
+        );
+        assert_eq!(
+            with_pml.get("SiCore"),
+            Some(&MaterialAssign::Named("silicon".into()))
+        );
+
+        // Removing Op::Pml transitions Clad* -> Clad without losing silica
+        app.geom_edit.features.retain(|f| f.name != "pml_clad");
+        app.migrate_and_prune_materials(&[]);
+        let without_pml = &app.engine.project().spec("ems").unwrap().materials;
+        assert_eq!(
+            without_pml.get("Clad"),
+            Some(&MaterialAssign::Named("silica".into()))
+        );
+        assert_eq!(
+            without_pml.get("SiCore"),
+            Some(&MaterialAssign::Named("silicon".into()))
         );
     }
 }

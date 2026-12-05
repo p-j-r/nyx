@@ -143,22 +143,34 @@ pub fn align(section: &Section, sol: &Solution, opts: &AlignOptions) -> Result<A
     let mut im = if complex { vec![vec![0.0; n]; nc] } else { vec![] };
     for (c, &fi) in fam.fields.iter().enumerate() {
         let cf = &sol.cell_fields[fi];
-        for (k, &node) in section.tris.iter().enumerate() {
-            let s = section.src[k] as usize;
-            let v = cf.re.get(s).ok_or_else(|| {
-                Error::invalid(format!("cell field '{}' is shorter than the mesh it is drawn on", cf.name))
-            })?;
-            re[c][node as usize] = *v;
-            if complex && !cf.im.is_empty() {
-                im[c][node as usize] = cf.im[s];
+        let mut copy_nodes = |nodes: &[u32], src: &[u32]| -> Result<(), Error> {
+            for (&node, &src_idx) in nodes.iter().zip(src) {
+                let s = src_idx as usize;
+                let v = cf.re.get(s).ok_or_else(|| {
+                    Error::invalid(format!("cell field '{}' is shorter than the mesh it is drawn on", cf.name))
+                })?;
+                re[c][node as usize] = *v;
+                if complex && !cf.im.is_empty() {
+                    im[c][node as usize] = cf.im[s];
+                }
             }
-        }
+            Ok(())
+        };
+        copy_nodes(&section.tris, &section.src)?;
+        copy_nodes(&section.quads, &section.quad_src)?;
     }
     // the nodes of the core
     let mut core = vec![false; n];
     for t in 0..section.n_tris() {
         if opts.core.as_ref().is_none_or(|l| l.contains(&section.labels[t])) {
             for &node in section.tri(t) {
+                core[node as usize] = true;
+            }
+        }
+    }
+    for q in 0..section.n_quads() {
+        if opts.core.as_ref().is_none_or(|l| l.contains(&section.quad_labels[q])) {
+            for &node in section.quad(q) {
                 core[node as usize] = true;
             }
         }
@@ -240,12 +252,15 @@ pub fn align(section: &Section, sol: &Solution, opts: &AlignOptions) -> Result<A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::mesh::mixed::MixedDiscretisation;
     use femcore::mesh::SimplexMesh;
     use nyx_physics::CellField;
 
     /// A P1 square with a "mode": in-plane (x, z) real shape times `exp(i phi)`, propagation component in quadrature.
     fn mode(phi: f64, sign: f64) -> (Section, Solution) {
-        let m = SimplexMesh::new(
+        let sm = SimplexMesh::new(
             2,
             vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
             vec![0, 1, 2, 0, 2, 3],
@@ -253,6 +268,7 @@ mod tests {
             vec![],
             vec![],
         );
+        let m = MixedDiscretisation::from_simplex_mesh(&sm).unwrap();
         let s = Section::new(&m, 1, None).unwrap();
         // cell 0 holds the vertices 0, 1, 2 and cell 1 the vertices 0, 2, 3 (a field that is continuous across their shared edge)
         let xs = [0.0, 1.0, 1.0, 0.0, 1.0, 0.0];
@@ -316,5 +332,80 @@ mod tests {
         let f = vector_families(&sol);
         assert_eq!(f.len(), 1);
         assert_eq!((f[0].prefix.as_str(), f[0].axes.clone()), ("u", vec!['x', 'y', 'z']));
+    }
+
+    #[test]
+    fn mixed_2d_tri_quad_q2_section_aligns_mode_cleanly() {
+        let mut cm = CellMesh::<2>::new();
+        cm.points = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [2.0, 0.0], [2.0, 1.0], [1.0, 1.0]];
+        cm.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        cm.push_cell(CellType::Quad, &[1, 3, 4, 5], 1);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let dm = MixedLagrangeDofMap::new(&md, LagrangeSpace::Order2Serendipity);
+        let co = dm.dof_coordinates(&md);
+        let stride = md.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+        assert_eq!(stride, 8);
+        let sec = Section::new(&md, 2, None).unwrap();
+        let phi = 0.6f64;
+        let (cp, sp) = (phi.cos(), phi.sin());
+        let mut ux_re = vec![0.0; 2 * stride];
+        let mut ux_im = vec![0.0; 2 * stride];
+        let mut uz_re = vec![0.0; 2 * stride];
+        let mut uz_im = vec![0.0; 2 * stride];
+        let mut uy_re = vec![0.0; 2 * stride];
+        let mut uy_im = vec![0.0; 2 * stride];
+        for c in 0..2 {
+            for (a, &d) in dm.cell_dofs(c).iter().enumerate() {
+                let (x, z) = (co[d * 2], co[d * 2 + 1]);
+                let i = c * stride + a;
+                let wx = 0.5 + x;
+                let wz = 0.3 * z;
+                let wy = 0.2 * x;
+                ux_re[i] = wx * cp;
+                ux_im[i] = wx * sp;
+                uz_re[i] = wz * cp;
+                uz_im[i] = wz * sp;
+                uy_re[i] = -wy * sp;
+                uy_im[i] = wy * cp;
+            }
+        }
+        let sol = Solution {
+            label: "mixed".into(),
+            fields: vec![],
+            value: None,
+            eigenvalue: None,
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: ux_re,
+                    im: ux_im,
+                    sample_order: Some(2),
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: uy_re,
+                    im: uy_im,
+                    sample_order: Some(2),
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: uz_re,
+                    im: uz_im,
+                    sample_order: Some(2),
+                },
+            ],
+        };
+        let aligned = align(&sec, &sol, &AlignOptions::default()).unwrap();
+        assert!(aligned.im[0].iter().all(|v| v.abs() < 1e-11));
+        assert!(aligned.im[2].iter().all(|v| v.abs() < 1e-11));
+        assert!(aligned.re[1].iter().all(|v| v.abs() < 1e-11));
+        assert!(aligned.quadrature.unwrap() < 1e-18);
+        assert!((aligned.magnitude().into_iter().fold(0.0, f64::max) - 1.0).abs() < 1e-12);
     }
 }

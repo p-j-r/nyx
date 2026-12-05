@@ -2668,7 +2668,7 @@
       "combination": "Single-solve analyse('optomechanics', scattering='backward') without stokes_slot on non-reciprocal/gyrotropic or tilted-crystal permittivity",
       "symptom": "Reciprocity guard rejects automatic E_y negation when eps_r != eps_r^T or eps_xy/eps_zy != 0.",
       "fix": "Solve the backward Stokes mode explicitly with ems::modes(n_target=-abs(n_eff)), call stash_result(physics='ems', name='stokes'), and pass stokes_slot='stokes' to analyse('optomechanics').",
-      "evidence": "docs/architecture/adr/0148-brillouin-backward-stokes-and-axisymmetric-optomechanics.md"
+      "evidence": "docs/knowledge/features/analysis-optomech-uq-vf.md"
     },
     {
       "id": "INC-12",

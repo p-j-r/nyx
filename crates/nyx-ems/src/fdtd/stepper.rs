@@ -6,7 +6,7 @@
 //! 0-ULP bitwise-identical field histories and DFT monitors across `NYX_THREADS=1` vs `8`.
 
 use super::ade_pml::{
-    apply_ade_correction, AdeAndAmpereCoeffs, ComponentAdeBank, CpmlState, FdtdBcFace, FdtdBoundaries,
+    apply_ade_correction, AdeAndAmpereCoeffs, ComponentAdeBank, CpmlState, CpmlXSliceMut, FdtdBcFace, FdtdBoundaries,
     NonlinearEdgeEntry, NonlinearFdtdBank, NonlinearFdtdDomain,
 };
 use super::grid::{FdtdDim, Pol2d, YeeFields, YeeGrid, C0, EPS0};
@@ -158,19 +158,26 @@ fn step_yee_core(
     }
 
     // 2. Save dispersive `E^n` (and nonlinear `E^n` if active) before Ampere update, advance `E^n -> E^{n + 1}`, and apply ADE + off-diagonal + sources + nonlinear polarization
-    let saved_re = save_dispersive_e(&coeffs.ade_x, &coeffs.ade_y, &coeffs.ade_z, fields_re);
-    let saved_nl_re = coeffs.nonlinear.is_active().then(|| save_nonlinear_e(&coeffs.nonlinear, fields_re));
-    let saved_im = match (&ade_im, fields_im.as_deref()) {
-        (Some(banks), Some(f_i)) => Some(save_dispersive_e(&banks[0], &banks[1], &banks[2], f_i)),
-        _ => None,
+    save_dispersive_e_into(&coeffs.ade_x, &coeffs.ade_y, &coeffs.ade_z, fields_re, &mut coeffs.step_scratch.ade_re);
+    let use_nl = coeffs.nonlinear.is_active();
+    if use_nl {
+        save_nonlinear_e_into(&coeffs.nonlinear, fields_re, &mut coeffs.step_scratch.nl_old);
+    }
+    let has_ade_im = if let (Some(banks), Some(f_i)) = (&ade_im, fields_im.as_deref()) {
+        save_dispersive_e_into(&banks[0], &banks[1], &banks[2], f_i, &mut coeffs.step_scratch.ade_im);
+        true
+    } else {
+        false
     };
 
     // Save previous E for off-diagonal polarized/anisotropic coupling (`D_perp ~ eps_0 / inv_eps * E^n`)
-    let offdiag_rhs_re = mats.has_offdiag().then(|| compute_offdiag_e_delta(grid, mats, fields_re));
-    let offdiag_rhs_im = match (mats.has_offdiag(), fields_im.as_deref()) {
-        (true, Some(f_i)) => Some(compute_offdiag_e_delta(grid, mats, f_i)),
-        _ => None,
-    };
+    let has_offdiag = mats.has_offdiag();
+    if has_offdiag {
+        compute_offdiag_e_delta_into(grid, mats, fields_re, &mut coeffs.step_scratch.offdiag_prev_re);
+        if let Some(f_i) = fields_im.as_deref() {
+            compute_offdiag_e_delta_into(grid, mats, f_i, &mut coeffs.step_scratch.offdiag_prev_im);
+        }
+    }
 
     update_e_slab(grid, bcs, coeffs, cpml_re, fields_re);
     if let (Some(cp_i), Some(f_i)) = (cpml_im.as_deref_mut(), fields_im.as_deref_mut()) {
@@ -179,32 +186,54 @@ fn step_yee_core(
     super::apply_periodic_e_updates(grid, bcs, coeffs, cpml_re, cpml_im, fields_re, fields_im.as_deref_mut());
 
     if !coeffs.ade_x.is_empty() {
-        apply_ade_correction(&mut coeffs.ade_x, fields_re.ex.as_mut_slice(), &saved_re[0], &coeffs.cb_x, dt);
+        apply_ade_correction(
+            &mut coeffs.ade_x,
+            fields_re.ex.as_mut_slice(),
+            &coeffs.step_scratch.ade_re[0],
+            &coeffs.cb_x,
+            dt,
+        );
     }
     if !coeffs.ade_y.is_empty() {
-        apply_ade_correction(&mut coeffs.ade_y, fields_re.ey.as_mut_slice(), &saved_re[1], &coeffs.cb_y, dt);
+        apply_ade_correction(
+            &mut coeffs.ade_y,
+            fields_re.ey.as_mut_slice(),
+            &coeffs.step_scratch.ade_re[1],
+            &coeffs.cb_y,
+            dt,
+        );
     }
     if !coeffs.ade_z.is_empty() {
-        apply_ade_correction(&mut coeffs.ade_z, fields_re.ez.as_mut_slice(), &saved_re[2], &coeffs.cb_z, dt);
+        apply_ade_correction(
+            &mut coeffs.ade_z,
+            fields_re.ez.as_mut_slice(),
+            &coeffs.step_scratch.ade_re[2],
+            &coeffs.cb_z,
+            dt,
+        );
     }
-    if let (Some(banks), Some(f_i), Some(sv_i)) = (ade_im, fields_im.as_deref_mut(), saved_im) {
-        if !banks[0].is_empty() {
-            apply_ade_correction(&mut banks[0], f_i.ex.as_mut_slice(), &sv_i[0], &coeffs.cb_x, dt);
-        }
-        if !banks[1].is_empty() {
-            apply_ade_correction(&mut banks[1], f_i.ey.as_mut_slice(), &sv_i[1], &coeffs.cb_y, dt);
-        }
-        if !banks[2].is_empty() {
-            apply_ade_correction(&mut banks[2], f_i.ez.as_mut_slice(), &sv_i[2], &coeffs.cb_z, dt);
+    if has_ade_im {
+        if let (Some(banks), Some(f_i)) = (ade_im, fields_im.as_deref_mut()) {
+            let sv_i = &coeffs.step_scratch.ade_im;
+            if !banks[0].is_empty() {
+                apply_ade_correction(&mut banks[0], f_i.ex.as_mut_slice(), &sv_i[0], &coeffs.cb_x, dt);
+            }
+            if !banks[1].is_empty() {
+                apply_ade_correction(&mut banks[1], f_i.ey.as_mut_slice(), &sv_i[1], &coeffs.cb_y, dt);
+            }
+            if !banks[2].is_empty() {
+                apply_ade_correction(&mut banks[2], f_i.ez.as_mut_slice(), &sv_i[2], &coeffs.cb_z, dt);
+            }
         }
     }
 
     // Apply off-diagonal subpixel / anisotropic delta correction (`Delta E_a = W_{ab} (D_b^{n+1} - D_b^n) + W_{ac} (D_c^{n+1} - D_c^n)`)
-    if let Some(prev_d) = offdiag_rhs_re {
-        apply_offdiag_e_delta(grid, mats, fields_re, &prev_d);
-    }
-    if let (Some(prev_di), Some(f_i)) = (offdiag_rhs_im, fields_im.as_deref_mut()) {
-        apply_offdiag_e_delta(grid, mats, f_i, &prev_di);
+    if has_offdiag {
+        let sc = &mut coeffs.step_scratch;
+        apply_offdiag_e_delta(grid, mats, fields_re, &sc.offdiag_prev_re, &mut sc.offdiag_curr);
+        if let Some(f_i) = fields_im.as_deref_mut() {
+            apply_offdiag_e_delta(grid, mats, f_i, &sc.offdiag_prev_im, &mut sc.offdiag_curr);
+        }
     }
 
     // Inject TF/SF electric corrections and soft dipole sources at `t_{n + 1/2}`
@@ -221,10 +250,24 @@ fn step_yee_core(
     }
 
     // Apply instantaneous chi^(2)/QPM/chi^(3) Kerr + TPA/FCA/FCD nonlinear polarization update (`ADR 143`)
-    if let Some(ref e_old_nl) = saved_nl_re {
+    if use_nl {
         super::sync_periodic_e_high_faces(grid, bcs, fields_re, fields_im.as_deref_mut());
         enforce_e_pec_clamp(grid, bcs, mats, fields_re, fields_im.as_deref_mut());
-        apply_nonlinear_e_update(grid, bcs, mats, coeffs, fields_re, e_old_nl, dt);
+        let sc = &mut coeffs.step_scratch;
+        apply_nonlinear_e_update(
+            grid,
+            bcs,
+            mats,
+            &coeffs.cb_x,
+            &coeffs.cb_y,
+            &coeffs.cb_z,
+            &mut coeffs.nonlinear,
+            fields_re,
+            &sc.nl_old,
+            &mut sc.nl_lin,
+            &mut sc.nl_next,
+            dt,
+        );
     }
 
     // Synchronize periodic / Bloch high faces (`i = n`) and clamp PEC boundaries before DFT sampling
@@ -271,6 +314,64 @@ pub fn total_field_energy_proxy(grid: &YeeGrid, fields_re: &YeeFields, fields_im
 
 // ------------------------------------------------------------------ Inner SIMD Slab Kernels (`H` & `E`)
 
+#[allow(clippy::too_many_arguments)]
+fn for_x_slabs_cpml<'a, F>(
+    ix_start: usize,
+    ix_end: usize,
+    slab_elems: usize,
+    parallel: bool,
+    map_x: &[usize],
+    field: &'a mut [f64],
+    psi_a: CpmlXSliceMut<'a>,
+    psi_b: CpmlXSliceMut<'a>,
+    f: &F,
+) where
+    F: Fn(usize, usize, &mut [f64], &mut CpmlXSliceMut<'_>, &mut CpmlXSliceMut<'_>) + Sync,
+{
+    let count = ix_end.saturating_sub(ix_start);
+    if count == 0 {
+        return;
+    }
+    if !parallel {
+        let mut rem_field = field;
+        let mut rem_a = psi_a;
+        let mut rem_b = psi_b;
+        let mut cur = ix_start;
+        while cur < ix_end {
+            let next = (cur + SLAB_CHUNK).min(ix_end);
+            if next == ix_end {
+                f(cur, next, rem_field, &mut rem_a, &mut rem_b);
+                break;
+            }
+            let (fl, fr) = rem_field.split_at_mut((next - cur) * slab_elems);
+            let (al, ar) = rem_a.split_at_x(map_x, next);
+            let (bl, br) = rem_b.split_at_x(map_x, next);
+            let (mut al, mut bl) = (al, bl);
+            f(cur, next, fl, &mut al, &mut bl);
+            rem_field = fr;
+            rem_a = ar;
+            rem_b = br;
+            cur = next;
+        }
+        return;
+    }
+    if count <= SLAB_CHUNK {
+        let (mut pa, mut pb) = (psi_a, psi_b);
+        f(ix_start, ix_end, field, &mut pa, &mut pb);
+        return;
+    }
+    let n_chunks = count.div_ceil(SLAB_CHUNK);
+    let ix_mid = ix_start + (n_chunks / 2) * SLAB_CHUNK;
+    let (f_left, f_right) = field.split_at_mut((ix_mid - ix_start) * slab_elems);
+    let (a_left, a_right) = psi_a.split_at_x(map_x, ix_mid);
+    let (b_left, b_right) = psi_b.split_at_x(map_x, ix_mid);
+    femcore::par::join(
+        true,
+        || for_x_slabs_cpml(ix_start, ix_mid, slab_elems, true, map_x, f_left, a_left, b_left, f),
+        || for_x_slabs_cpml(ix_mid, ix_end, slab_elems, true, map_x, f_right, a_right, b_right, f),
+    );
+}
+
 fn update_h_slab(
     grid: &YeeGrid,
     mats: &YeeMaterialCoeffs,
@@ -297,28 +398,41 @@ fn update_h_slab(
     match grid.dim {
         FdtdDim::TwoD { polarization: Pol2d::TmEy } => {
             // Only Hx (ix in 0..=nx, iz in 0..nz) and Hz (ix in 0..nx, iz in 0..=nz) depend on Ey!
-            // Hx: dEy_dz = (ey[ix, 0, iz + 1] - ey[ix, 0, iz]) * inv_dp_z[iz]; curl_ex = -dEy_dz => Hx = da_x Hx + db_x dEy_dz_s
             {
-                let hx_all = fields.hx.as_mut_slice();
-                let chunk_sz = SLAB_CHUNK * slab_elems;
+                let hx_all = &mut fields.hx.as_mut_slice()[..(nx + 1) * slab_elems];
                 if has_cpml_z {
-                    let psi_z = &mut cpml.psi_hx_z;
-                    for ix in 0..=nx {
-                        let base = ix * sx;
-                        for iz in 0..nz {
-                            let g = base + iz;
-                            let dey_dz = (ey[g + 1] - ey[g]) * grid.inv_dp_z[iz];
-                            let slot_z = cpml.z.h_map[iz];
-                            let dey_s = if slot_z != usize::MAX {
-                                let p = psi_z.update(ix, 0, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], dey_dz);
-                                cpml.z.inv_kappa_h[iz] * dey_dz + p
-                            } else {
-                                dey_dz
-                            };
-                            hx_all[g] = coeffs.da_x[g] * hx_all[g] + coeffs.db_x[g] * dey_s;
-                        }
-                    }
+                    let psi_z = cpml.psi_hx_z.as_x_slice_mut();
+                    for_x_slabs_cpml(
+                        0,
+                        nx + 1,
+                        slab_elems,
+                        run_par,
+                        &[],
+                        hx_all,
+                        psi_z,
+                        CpmlXSliceMut::empty(),
+                        &|ix0, ix1, chunk, pz, _| {
+                            for loc_x in 0..(ix1 - ix0) {
+                                let ix = ix0 + loc_x;
+                                let g_base = ix * sx;
+                                let c_base = loc_x * slab_elems;
+                                for iz in 0..nz {
+                                    let g = g_base + iz;
+                                    let dey_dz = (ey[g + 1] - ey[g]) * grid.inv_dp_z[iz];
+                                    let slot_z = cpml.z.h_map[iz];
+                                    let dey_s = if slot_z != usize::MAX {
+                                        let p = pz.update(loc_x, 0, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], dey_dz);
+                                        cpml.z.inv_kappa_h[iz] * dey_dz + p
+                                    } else {
+                                        dey_dz
+                                    };
+                                    chunk[c_base + iz] = coeffs.da_x[g] * chunk[c_base + iz] + coeffs.db_x[g] * dey_s;
+                                }
+                            }
+                        },
+                    );
                 } else {
+                    let chunk_sz = SLAB_CHUNK * slab_elems;
                     femcore::par::for_chunks_mut(hx_all, chunk_sz, run_par, |ci, chunk| {
                         let ix0 = ci * SLAB_CHUNK;
                         let n_ix = (chunk.len() / slab_elems).min((nx + 1).saturating_sub(ix0));
@@ -335,31 +449,44 @@ fn update_h_slab(
                     });
                 }
             }
-            // Hz: dEy_dx = (ey[ix + 1, 0, iz] - ey[ix, 0, iz]) * inv_dp_x[ix]; curl_ez = +dEy_dx => Hz = da_z Hz - db_z dEy_dx_s
             {
-                let hz_all = fields.hz.as_mut_slice();
-                let chunk_sz = SLAB_CHUNK * slab_elems;
+                let hz_all = &mut fields.hz.as_mut_slice()[..nx * slab_elems];
                 if has_cpml_x {
-                    let psi_x = &mut cpml.psi_hz_x;
-                    for ix in 0..nx {
-                        let base = ix * sx;
-                        let inv_dx = grid.inv_dp_x[ix];
-                        let slot_x = cpml.x.h_map[ix];
-                        let (bx, cx_p, ikx) = (cpml.x.b_h[ix], cpml.x.c_h[ix], cpml.x.inv_kappa_h[ix]);
-                        for iz in 0..=nz {
-                            let g = base + iz;
-                            let dey_dx = (ey[g + sx] - ey[g]) * inv_dx;
-                            let dey_s = if slot_x != usize::MAX {
-                                let p = psi_x.update(ix, 0, iz, slot_x, bx, cx_p, dey_dx);
-                                ikx * dey_dx + p
-                            } else {
-                                dey_dx
-                            };
-                            hz_all[g] = coeffs.da_z[g] * hz_all[g] - coeffs.db_z[g] * dey_s;
-                        }
-                    }
+                    let psi_x = cpml.psi_hz_x.as_x_slice_mut();
+                    for_x_slabs_cpml(
+                        0,
+                        nx,
+                        slab_elems,
+                        run_par,
+                        &cpml.x.h_map,
+                        hz_all,
+                        psi_x,
+                        CpmlXSliceMut::empty(),
+                        &|ix0, ix1, chunk, px, _| {
+                            for loc_x in 0..(ix1 - ix0) {
+                                let ix = ix0 + loc_x;
+                                let g_base = ix * sx;
+                                let c_base = loc_x * slab_elems;
+                                let inv_dx = grid.inv_dp_x[ix];
+                                let slot_x = cpml.x.h_map[ix];
+                                let (bx, cx_p, ikx) = (cpml.x.b_h[ix], cpml.x.c_h[ix], cpml.x.inv_kappa_h[ix]);
+                                for iz in 0..=nz {
+                                    let g = g_base + iz;
+                                    let dey_dx = (ey[g + sx] - ey[g]) * inv_dx;
+                                    let dey_s = if slot_x != usize::MAX {
+                                        let p = px.update(loc_x, 0, iz, slot_x, bx, cx_p, dey_dx);
+                                        ikx * dey_dx + p
+                                    } else {
+                                        dey_dx
+                                    };
+                                    chunk[c_base + iz] = coeffs.da_z[g] * chunk[c_base + iz] - coeffs.db_z[g] * dey_s;
+                                }
+                            }
+                        },
+                    );
                 } else {
-                    femcore::par::for_chunks_mut(hz_all, chunk_sz, run_par, |ci, chunk| {
+                    let chunk_sz = SLAB_CHUNK * slab_elems;
+                    femcore::par::for_chunks_mut(fields.hz.as_mut_slice(), chunk_sz, run_par, |ci, chunk| {
                         let ix0 = ci * SLAB_CHUNK;
                         let n_ix = (chunk.len() / slab_elems).min(nx.saturating_sub(ix0));
                         for loc_x in 0..n_ix {
@@ -378,47 +505,61 @@ fn update_h_slab(
             }
         }
         FdtdDim::TwoD { polarization: Pol2d::TeHy } => {
-            // Only Hy (ix in 0..nx, iz in 0..nz) depends on (Ex, Ez):
-            // curl_ey = dEx_dz - dEz_dx => Hy = da_y Hy - db_y (dEx_dz_s - dEz_dx_s)
-            let hy_all = fields.hy.as_mut_slice();
             if has_cpml_x || has_cpml_z {
-                let psi_x = &mut cpml.psi_hy_x;
-                let psi_z = &mut cpml.psi_hy_z;
-                for ix in 0..nx {
-                    let base = ix * sx;
-                    let inv_dx = grid.inv_dp_x[ix];
-                    let slot_x = if has_cpml_x { cpml.x.h_map[ix] } else { usize::MAX };
-                    for iz in 0..nz {
-                        let g = base + iz;
-                        let (ex0, ex1, ez0, ez1) = if use_conf {
-                            (
-                                ex[g] * pec_lx[g],
-                                ex[g + 1] * pec_lx[g + 1],
-                                ez[g] * pec_lz[g],
-                                ez[g + sx] * pec_lz[g + sx],
-                            )
-                        } else {
-                            (ex[g], ex[g + 1], ez[g], ez[g + sx])
-                        };
-                        let dex_dz = (ex1 - ex0) * grid.inv_dp_z[iz];
-                        let dez_dx = (ez1 - ez0) * inv_dx;
-                        let slot_z = if has_cpml_z { cpml.z.h_map[iz] } else { usize::MAX };
-                        let dex_s = if slot_z != usize::MAX {
-                            let p = psi_z.update(ix, 0, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], dex_dz);
-                            cpml.z.inv_kappa_h[iz] * dex_dz + p
-                        } else {
-                            dex_dz
-                        };
-                        let dez_s = if slot_x != usize::MAX {
-                            let p = psi_x.update(ix, 0, iz, slot_x, cpml.x.b_h[ix], cpml.x.c_h[ix], dez_dx);
-                            cpml.x.inv_kappa_h[ix] * dez_dx + p
-                        } else {
-                            dez_dx
-                        };
-                        hy_all[g] = coeffs.da_y[g] * hy_all[g] - coeffs.db_y[g] * (dex_s - dez_s);
-                    }
-                }
+                let hy_all = &mut fields.hy.as_mut_slice()[..nx * slab_elems];
+                let psi_x = cpml.psi_hy_x.as_x_slice_mut();
+                let psi_z = cpml.psi_hy_z.as_x_slice_mut();
+                for_x_slabs_cpml(
+                    0,
+                    nx,
+                    slab_elems,
+                    run_par,
+                    &cpml.x.h_map,
+                    hy_all,
+                    psi_x,
+                    psi_z,
+                    &|ix0, ix1, chunk, px, pz| {
+                        for loc_x in 0..(ix1 - ix0) {
+                            let ix = ix0 + loc_x;
+                            let g_base = ix * sx;
+                            let c_base = loc_x * slab_elems;
+                            let inv_dx = grid.inv_dp_x[ix];
+                            let slot_x = if has_cpml_x { cpml.x.h_map[ix] } else { usize::MAX };
+                            for iz in 0..nz {
+                                let g = g_base + iz;
+                                let (ex0, ex1, ez0, ez1) = if use_conf {
+                                    (
+                                        ex[g] * pec_lx[g],
+                                        ex[g + 1] * pec_lx[g + 1],
+                                        ez[g] * pec_lz[g],
+                                        ez[g + sx] * pec_lz[g + sx],
+                                    )
+                                } else {
+                                    (ex[g], ex[g + 1], ez[g], ez[g + sx])
+                                };
+                                let dex_dz = (ex1 - ex0) * grid.inv_dp_z[iz];
+                                let dez_dx = (ez1 - ez0) * inv_dx;
+                                let slot_z = if has_cpml_z { cpml.z.h_map[iz] } else { usize::MAX };
+                                let dex_s = if slot_z != usize::MAX {
+                                    let p = pz.update(loc_x, 0, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], dex_dz);
+                                    cpml.z.inv_kappa_h[iz] * dex_dz + p
+                                } else {
+                                    dex_dz
+                                };
+                                let dez_s = if slot_x != usize::MAX {
+                                    let p = px.update(loc_x, 0, iz, slot_x, cpml.x.b_h[ix], cpml.x.c_h[ix], dez_dx);
+                                    cpml.x.inv_kappa_h[ix] * dez_dx + p
+                                } else {
+                                    dez_dx
+                                };
+                                chunk[c_base + iz] =
+                                    coeffs.da_y[g] * chunk[c_base + iz] - coeffs.db_y[g] * (dex_s - dez_s);
+                            }
+                        }
+                    },
+                );
             } else {
+                let hy_all = fields.hy.as_mut_slice();
                 let chunk_sz = SLAB_CHUNK * slab_elems;
                 femcore::par::for_chunks_mut(hy_all, chunk_sz, run_par, |ci, chunk| {
                     let ix0 = ci * SLAB_CHUNK;
@@ -441,52 +582,68 @@ fn update_h_slab(
         }
         FdtdDim::TwoD { polarization: Pol2d::Full } | FdtdDim::ThreeD => {
             let is_2d = matches!(grid.dim, FdtdDim::TwoD { .. });
-            // Full 3D (or 2.5D) Hx, Hy, Hz update!
             // 1. Hx (`ix in 0..=nx, iy in 0..ny, iz in 0..nz`)
             {
                 let hx_all = fields.hx.as_mut_slice();
                 let chunk_sz = SLAB_CHUNK * slab_elems;
                 if has_cpml_y || has_cpml_z {
-                    let psi_y = &mut cpml.psi_hx_y;
-                    let psi_z = &mut cpml.psi_hx_z;
-                    for ix in 0..=nx {
-                        for iy in 0..ny {
-                            let base = ix * sx + iy * sy;
-                            let inv_dy = grid.inv_dp_y[iy];
-                            let slot_y = if !is_2d && has_cpml_y { cpml.y.h_map[iy] } else { usize::MAX };
-                            for iz in 0..nz {
-                                let g = base + iz;
-                                let dez_dy = if is_2d {
-                                    0.0
-                                } else {
-                                    let d = if use_conf {
-                                        ez[g + sy] * pec_lz[g + sy] - ez[g] * pec_lz[g]
-                                    } else {
-                                        ez[g + sy] - ez[g]
-                                    } * inv_dy;
-                                    if slot_y != usize::MAX {
-                                        let p = psi_y.update(ix, iy, iz, slot_y, cpml.y.b_h[iy], cpml.y.c_h[iy], d);
-                                        cpml.y.inv_kappa_h[iy] * d + p
-                                    } else {
-                                        d
+                    let psi_y = cpml.psi_hx_y.as_x_slice_mut();
+                    let psi_z = cpml.psi_hx_z.as_x_slice_mut();
+                    for_x_slabs_cpml(
+                        0,
+                        nx + 1,
+                        slab_elems,
+                        run_par,
+                        &[],
+                        &mut hx_all[..(nx + 1) * slab_elems],
+                        psi_y,
+                        psi_z,
+                        &|ix0, ix1, chunk, py, pz| {
+                            for loc_x in 0..(ix1 - ix0) {
+                                let ix = ix0 + loc_x;
+                                for iy in 0..ny {
+                                    let g_base = ix * sx + iy * sy;
+                                    let c_base = loc_x * slab_elems + iy * sy;
+                                    let inv_dy = grid.inv_dp_y[iy];
+                                    let slot_y = if !is_2d && has_cpml_y { cpml.y.h_map[iy] } else { usize::MAX };
+                                    for iz in 0..nz {
+                                        let g = g_base + iz;
+                                        let dez_dy = if is_2d {
+                                            0.0
+                                        } else {
+                                            let d = if use_conf {
+                                                ez[g + sy] * pec_lz[g + sy] - ez[g] * pec_lz[g]
+                                            } else {
+                                                ez[g + sy] - ez[g]
+                                            } * inv_dy;
+                                            if slot_y != usize::MAX {
+                                                let p =
+                                                    py.update(loc_x, iy, iz, slot_y, cpml.y.b_h[iy], cpml.y.c_h[iy], d);
+                                                cpml.y.inv_kappa_h[iy] * d + p
+                                            } else {
+                                                d
+                                            }
+                                        };
+                                        let d_raw = if use_conf {
+                                            ey[g + 1] * pec_ly[g + 1] - ey[g] * pec_ly[g]
+                                        } else {
+                                            ey[g + 1] - ey[g]
+                                        } * grid.inv_dp_z[iz];
+                                        let slot_z = if has_cpml_z { cpml.z.h_map[iz] } else { usize::MAX };
+                                        let dey_dz = if slot_z != usize::MAX {
+                                            let p =
+                                                pz.update(loc_x, iy, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], d_raw);
+                                            cpml.z.inv_kappa_h[iz] * d_raw + p
+                                        } else {
+                                            d_raw
+                                        };
+                                        chunk[c_base + iz] =
+                                            coeffs.da_x[g] * chunk[c_base + iz] - coeffs.db_x[g] * (dez_dy - dey_dz);
                                     }
-                                };
-                                let d_raw = if use_conf {
-                                    ey[g + 1] * pec_ly[g + 1] - ey[g] * pec_ly[g]
-                                } else {
-                                    ey[g + 1] - ey[g]
-                                } * grid.inv_dp_z[iz];
-                                let slot_z = if has_cpml_z { cpml.z.h_map[iz] } else { usize::MAX };
-                                let dey_dz = if slot_z != usize::MAX {
-                                    let p = psi_z.update(ix, iy, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], d_raw);
-                                    cpml.z.inv_kappa_h[iz] * d_raw + p
-                                } else {
-                                    d_raw
-                                };
-                                hx_all[g] = coeffs.da_x[g] * hx_all[g] - coeffs.db_x[g] * (dez_dy - dey_dz);
+                                }
                             }
-                        }
-                    }
+                        },
+                    );
                 } else {
                     femcore::par::for_chunks_mut(hx_all, chunk_sz, run_par, |ci, chunk| {
                         let ix0 = ci * SLAB_CHUNK;
@@ -516,42 +673,73 @@ fn update_h_slab(
                 let iy_hi = if is_2d { 0 } else { ny };
                 let chunk_sz = SLAB_CHUNK * slab_elems;
                 if has_cpml_x || has_cpml_z {
-                    let psi_x = &mut cpml.psi_hy_x;
-                    let psi_z = &mut cpml.psi_hy_z;
-                    for ix in 0..nx {
-                        let inv_dx = grid.inv_dp_x[ix];
-                        let slot_x = if has_cpml_x { cpml.x.h_map[ix] } else { usize::MAX };
-                        for iy in 0..=iy_hi {
-                            let base = ix * sx + iy * sy;
-                            for iz in 0..nz {
-                                let g = base + iz;
-                                let dex_raw = if use_conf {
-                                    ex[g + 1] * pec_lx[g + 1] - ex[g] * pec_lx[g]
-                                } else {
-                                    ex[g + 1] - ex[g]
-                                } * grid.inv_dp_z[iz];
-                                let dez_raw = if use_conf {
-                                    ez[g + sx] * pec_lz[g + sx] - ez[g] * pec_lz[g]
-                                } else {
-                                    ez[g + sx] - ez[g]
-                                } * inv_dx;
-                                let slot_z = if has_cpml_z { cpml.z.h_map[iz] } else { usize::MAX };
-                                let dex_dz = if slot_z != usize::MAX {
-                                    let p = psi_z.update(ix, iy, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], dex_raw);
-                                    cpml.z.inv_kappa_h[iz] * dex_raw + p
-                                } else {
-                                    dex_raw
-                                };
-                                let dez_dx = if slot_x != usize::MAX {
-                                    let p = psi_x.update(ix, iy, iz, slot_x, cpml.x.b_h[ix], cpml.x.c_h[ix], dez_raw);
-                                    cpml.x.inv_kappa_h[ix] * dez_raw + p
-                                } else {
-                                    dez_raw
-                                };
-                                hy_all[g] = coeffs.da_y[g] * hy_all[g] - coeffs.db_y[g] * (dex_dz - dez_dx);
+                    let psi_x = cpml.psi_hy_x.as_x_slice_mut();
+                    let psi_z = cpml.psi_hy_z.as_x_slice_mut();
+                    for_x_slabs_cpml(
+                        0,
+                        nx,
+                        slab_elems,
+                        run_par,
+                        &cpml.x.h_map,
+                        &mut hy_all[..nx * slab_elems],
+                        psi_x,
+                        psi_z,
+                        &|ix0, ix1, chunk, px, pz| {
+                            for loc_x in 0..(ix1 - ix0) {
+                                let ix = ix0 + loc_x;
+                                let inv_dx = grid.inv_dp_x[ix];
+                                let slot_x = if has_cpml_x { cpml.x.h_map[ix] } else { usize::MAX };
+                                for iy in 0..=iy_hi {
+                                    let g_base = ix * sx + iy * sy;
+                                    let c_base = loc_x * slab_elems + iy * sy;
+                                    for iz in 0..nz {
+                                        let g = g_base + iz;
+                                        let dex_raw = if use_conf {
+                                            ex[g + 1] * pec_lx[g + 1] - ex[g] * pec_lx[g]
+                                        } else {
+                                            ex[g + 1] - ex[g]
+                                        } * grid.inv_dp_z[iz];
+                                        let dez_raw = if use_conf {
+                                            ez[g + sx] * pec_lz[g + sx] - ez[g] * pec_lz[g]
+                                        } else {
+                                            ez[g + sx] - ez[g]
+                                        } * inv_dx;
+                                        let slot_z = if has_cpml_z { cpml.z.h_map[iz] } else { usize::MAX };
+                                        let dex_dz = if slot_z != usize::MAX {
+                                            let p = pz.update(
+                                                loc_x,
+                                                iy,
+                                                iz,
+                                                slot_z,
+                                                cpml.z.b_h[iz],
+                                                cpml.z.c_h[iz],
+                                                dex_raw,
+                                            );
+                                            cpml.z.inv_kappa_h[iz] * dex_raw + p
+                                        } else {
+                                            dex_raw
+                                        };
+                                        let dez_dx = if slot_x != usize::MAX {
+                                            let p = px.update(
+                                                loc_x,
+                                                iy,
+                                                iz,
+                                                slot_x,
+                                                cpml.x.b_h[ix],
+                                                cpml.x.c_h[ix],
+                                                dez_raw,
+                                            );
+                                            cpml.x.inv_kappa_h[ix] * dez_raw + p
+                                        } else {
+                                            dez_raw
+                                        };
+                                        chunk[c_base + iz] =
+                                            coeffs.da_y[g] * chunk[c_base + iz] - coeffs.db_y[g] * (dex_dz - dez_dx);
+                                    }
+                                }
                             }
-                        }
-                    }
+                        },
+                    );
                 } else {
                     femcore::par::for_chunks_mut(hy_all, chunk_sz, run_par, |ci, chunk| {
                         let ix0 = ci * SLAB_CHUNK;
@@ -580,47 +768,71 @@ fn update_h_slab(
                 let hz_all = fields.hz.as_mut_slice();
                 let chunk_sz = SLAB_CHUNK * slab_elems;
                 if has_cpml_x || has_cpml_y {
-                    let psi_x = &mut cpml.psi_hz_x;
-                    let psi_y = &mut cpml.psi_hz_y;
-                    for ix in 0..nx {
-                        let inv_dx = grid.inv_dp_x[ix];
-                        let slot_x = if has_cpml_x { cpml.x.h_map[ix] } else { usize::MAX };
-                        for iy in 0..ny {
-                            let base = ix * sx + iy * sy;
-                            let inv_dy = grid.inv_dp_y[iy];
-                            let slot_y = if !is_2d && has_cpml_y { cpml.y.h_map[iy] } else { usize::MAX };
-                            for iz in 0..=nz {
-                                let g = base + iz;
-                                let dey_raw = if use_conf {
-                                    ey[g + sx] * pec_ly[g + sx] - ey[g] * pec_ly[g]
-                                } else {
-                                    ey[g + sx] - ey[g]
-                                } * inv_dx;
-                                let dey_dx = if slot_x != usize::MAX {
-                                    let p = psi_x.update(ix, iy, iz, slot_x, cpml.x.b_h[ix], cpml.x.c_h[ix], dey_raw);
-                                    cpml.x.inv_kappa_h[ix] * dey_raw + p
-                                } else {
-                                    dey_raw
-                                };
-                                let dex_dy = if is_2d {
-                                    0.0
-                                } else {
-                                    let d = if use_conf {
-                                        ex[g + sy] * pec_lx[g + sy] - ex[g] * pec_lx[g]
-                                    } else {
-                                        ex[g + sy] - ex[g]
-                                    } * inv_dy;
-                                    if slot_y != usize::MAX {
-                                        let p = psi_y.update(ix, iy, iz, slot_y, cpml.y.b_h[iy], cpml.y.c_h[iy], d);
-                                        cpml.y.inv_kappa_h[iy] * d + p
-                                    } else {
-                                        d
+                    let psi_x = cpml.psi_hz_x.as_x_slice_mut();
+                    let psi_y = cpml.psi_hz_y.as_x_slice_mut();
+                    for_x_slabs_cpml(
+                        0,
+                        nx,
+                        slab_elems,
+                        run_par,
+                        &cpml.x.h_map,
+                        &mut hz_all[..nx * slab_elems],
+                        psi_x,
+                        psi_y,
+                        &|ix0, ix1, chunk, px, py| {
+                            for loc_x in 0..(ix1 - ix0) {
+                                let ix = ix0 + loc_x;
+                                let inv_dx = grid.inv_dp_x[ix];
+                                let slot_x = if has_cpml_x { cpml.x.h_map[ix] } else { usize::MAX };
+                                for iy in 0..ny {
+                                    let g_base = ix * sx + iy * sy;
+                                    let c_base = loc_x * slab_elems + iy * sy;
+                                    let inv_dy = grid.inv_dp_y[iy];
+                                    let slot_y = if !is_2d && has_cpml_y { cpml.y.h_map[iy] } else { usize::MAX };
+                                    for iz in 0..=nz {
+                                        let g = g_base + iz;
+                                        let dey_raw = if use_conf {
+                                            ey[g + sx] * pec_ly[g + sx] - ey[g] * pec_ly[g]
+                                        } else {
+                                            ey[g + sx] - ey[g]
+                                        } * inv_dx;
+                                        let dey_dx = if slot_x != usize::MAX {
+                                            let p = px.update(
+                                                loc_x,
+                                                iy,
+                                                iz,
+                                                slot_x,
+                                                cpml.x.b_h[ix],
+                                                cpml.x.c_h[ix],
+                                                dey_raw,
+                                            );
+                                            cpml.x.inv_kappa_h[ix] * dey_raw + p
+                                        } else {
+                                            dey_raw
+                                        };
+                                        let dex_dy = if is_2d {
+                                            0.0
+                                        } else {
+                                            let d = if use_conf {
+                                                ex[g + sy] * pec_lx[g + sy] - ex[g] * pec_lx[g]
+                                            } else {
+                                                ex[g + sy] - ex[g]
+                                            } * inv_dy;
+                                            if slot_y != usize::MAX {
+                                                let p =
+                                                    py.update(loc_x, iy, iz, slot_y, cpml.y.b_h[iy], cpml.y.c_h[iy], d);
+                                                cpml.y.inv_kappa_h[iy] * d + p
+                                            } else {
+                                                d
+                                            }
+                                        };
+                                        chunk[c_base + iz] =
+                                            coeffs.da_z[g] * chunk[c_base + iz] - coeffs.db_z[g] * (dey_dx - dex_dy);
                                     }
-                                };
-                                hz_all[g] = coeffs.da_z[g] * hz_all[g] - coeffs.db_z[g] * (dey_dx - dex_dy);
+                                }
                             }
-                        }
-                    }
+                        },
+                    );
                 } else {
                     femcore::par::for_chunks_mut(hz_all, chunk_sz, run_par, |ci, chunk| {
                         let ix0 = ci * SLAB_CHUNK;
@@ -683,44 +895,62 @@ fn update_e_slab(
             let iz_hi = if pmc_zp { nz } else { nz - 1 };
 
             if has_cpml_x || has_cpml_z || pmc_xm || pmc_xp || pmc_zm || pmc_zp {
-                let psi_x = &mut cpml.psi_ey_x;
-                let psi_z = &mut cpml.psi_ey_z;
-                for ix in ix_lo..=ix_hi {
-                    let base = ix * sx;
-                    let inv_ddx = grid.inv_dd_x[ix];
-                    let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
-                    for iz in iz_lo..=iz_hi {
-                        let g = base + iz;
-                        let dhx_raw = if iz == 0 {
-                            2.0 * hx[g] * grid.inv_dd_z[0]
-                        } else if iz == nz {
-                            -2.0 * hx[g - 1] * grid.inv_dd_z[nz]
-                        } else {
-                            (hx[g] - hx[g - 1]) * grid.inv_dd_z[iz]
-                        };
-                        let dhz_raw = if ix == 0 {
-                            2.0 * hz[g] * inv_ddx
-                        } else if ix == nx {
-                            -2.0 * hz[g - sx] * inv_ddx
-                        } else {
-                            (hz[g] - hz[g - sx]) * inv_ddx
-                        };
-                        let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
-                        let dhx_dz = if slot_z != usize::MAX {
-                            let p = psi_z.update(ix, 0, iz, slot_z, cpml.z.b_e[iz], cpml.z.c_e[iz], dhx_raw);
-                            cpml.z.inv_kappa_e[iz] * dhx_raw + p
-                        } else {
-                            dhx_raw
-                        };
-                        let dhz_dx = if slot_x != usize::MAX {
-                            let p = psi_x.update(ix, 0, iz, slot_x, cpml.x.b_e[ix], cpml.x.c_e[ix], dhz_raw);
-                            cpml.x.inv_kappa_e[ix] * dhz_raw + p
-                        } else {
-                            dhz_raw
-                        };
-                        ey_all[g] = coeffs.ca_y[g] * ey_all[g] + coeffs.cb_y[g] * (dhx_dz - dhz_dx);
-                    }
-                }
+                let psi_x = cpml.psi_ey_x.as_x_slice_mut();
+                let psi_z = cpml.psi_ey_z.as_x_slice_mut();
+                for_x_slabs_cpml(
+                    0,
+                    ix_hi + 1,
+                    slab_elems,
+                    run_par,
+                    &cpml.x.e_map,
+                    &mut ey_all[..(ix_hi + 1) * slab_elems],
+                    psi_x,
+                    psi_z,
+                    &|ix0, ix1, chunk, px, pz| {
+                        for loc_x in 0..(ix1 - ix0) {
+                            let ix = ix0 + loc_x;
+                            if ix < ix_lo {
+                                continue;
+                            }
+                            let g_base = ix * sx;
+                            let c_base = loc_x * slab_elems;
+                            let inv_ddx = grid.inv_dd_x[ix];
+                            let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
+                            for iz in iz_lo..=iz_hi {
+                                let g = g_base + iz;
+                                let dhx_raw = if iz == 0 {
+                                    2.0 * hx[g] * grid.inv_dd_z[0]
+                                } else if iz == nz {
+                                    -2.0 * hx[g - 1] * grid.inv_dd_z[nz]
+                                } else {
+                                    (hx[g] - hx[g - 1]) * grid.inv_dd_z[iz]
+                                };
+                                let dhz_raw = if ix == 0 {
+                                    2.0 * hz[g] * inv_ddx
+                                } else if ix == nx {
+                                    -2.0 * hz[g - sx] * inv_ddx
+                                } else {
+                                    (hz[g] - hz[g - sx]) * inv_ddx
+                                };
+                                let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
+                                let dhx_dz = if slot_z != usize::MAX {
+                                    let p = pz.update(loc_x, 0, iz, slot_z, cpml.z.b_e[iz], cpml.z.c_e[iz], dhx_raw);
+                                    cpml.z.inv_kappa_e[iz] * dhx_raw + p
+                                } else {
+                                    dhx_raw
+                                };
+                                let dhz_dx = if slot_x != usize::MAX {
+                                    let p = px.update(loc_x, 0, iz, slot_x, cpml.x.b_e[ix], cpml.x.c_e[ix], dhz_raw);
+                                    cpml.x.inv_kappa_e[ix] * dhz_raw + p
+                                } else {
+                                    dhz_raw
+                                };
+                                chunk[c_base + iz] =
+                                    coeffs.ca_y[g] * chunk[c_base + iz] + coeffs.cb_y[g] * (dhx_dz - dhz_dx);
+                            }
+                        }
+                    },
+                );
             } else {
                 let chunk_sz = SLAB_CHUNK * slab_elems;
                 femcore::par::for_chunks_mut(ey_all, chunk_sz, run_par, |ci, chunk| {
@@ -748,59 +978,90 @@ fn update_e_slab(
         FdtdDim::TwoD { polarization: Pol2d::TeHy } => {
             // Ex: curl_hx = -dHy_dz; Ez: curl_hz = +dHy_dx
             {
-                let ex_all = fields.ex.as_mut_slice();
+                let ex_all = &mut fields.ex.as_mut_slice()[..nx * slab_elems];
                 let iz_lo = if pmc_zm { 0 } else { 1 };
                 let iz_hi = if pmc_zp { nz } else { nz - 1 };
-                let psi_z = &mut cpml.psi_ex_z;
-                for ix in 0..nx {
-                    let base = ix * sx;
-                    for iz in iz_lo..=iz_hi {
-                        let g = base + iz;
-                        let dhy_raw = if iz == 0 {
-                            2.0 * hy[g] * grid.inv_dd_z[0]
-                        } else if iz == nz {
-                            -2.0 * hy[g - 1] * grid.inv_dd_z[nz]
-                        } else {
-                            (hy[g] - hy[g - 1]) * grid.inv_dd_z[iz]
-                        };
-                        let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
-                        let dhy_dz = if slot_z != usize::MAX {
-                            let p = psi_z.update(ix, 0, iz, slot_z, cpml.z.b_e[iz], cpml.z.c_e[iz], dhy_raw);
-                            cpml.z.inv_kappa_e[iz] * dhy_raw + p
-                        } else {
-                            dhy_raw
-                        };
-                        ex_all[g] = coeffs.ca_x[g] * ex_all[g] - coeffs.cb_x[g] * dhy_dz;
-                    }
-                }
+                let psi_z = cpml.psi_ex_z.as_x_slice_mut();
+                for_x_slabs_cpml(
+                    0,
+                    nx,
+                    slab_elems,
+                    run_par,
+                    &[],
+                    ex_all,
+                    psi_z,
+                    CpmlXSliceMut::empty(),
+                    &|ix0, ix1, chunk, pz, _| {
+                        for loc_x in 0..(ix1 - ix0) {
+                            let ix = ix0 + loc_x;
+                            let g_base = ix * sx;
+                            let c_base = loc_x * slab_elems;
+                            for iz in iz_lo..=iz_hi {
+                                let g = g_base + iz;
+                                let dhy_raw = if iz == 0 {
+                                    2.0 * hy[g] * grid.inv_dd_z[0]
+                                } else if iz == nz {
+                                    -2.0 * hy[g - 1] * grid.inv_dd_z[nz]
+                                } else {
+                                    (hy[g] - hy[g - 1]) * grid.inv_dd_z[iz]
+                                };
+                                let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
+                                let dhy_dz = if slot_z != usize::MAX {
+                                    let p = pz.update(loc_x, 0, iz, slot_z, cpml.z.b_e[iz], cpml.z.c_e[iz], dhy_raw);
+                                    cpml.z.inv_kappa_e[iz] * dhy_raw + p
+                                } else {
+                                    dhy_raw
+                                };
+                                chunk[c_base + iz] = coeffs.ca_x[g] * chunk[c_base + iz] - coeffs.cb_x[g] * dhy_dz;
+                            }
+                        }
+                    },
+                );
             }
             {
-                let ez_all = fields.ez.as_mut_slice();
                 let ix_lo = if pmc_xm { 0 } else { 1 };
                 let ix_hi = if pmc_xp { nx } else { nx - 1 };
-                let psi_x = &mut cpml.psi_ez_x;
-                for ix in ix_lo..=ix_hi {
-                    let base = ix * sx;
-                    let inv_ddx = grid.inv_dd_x[ix];
-                    let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
-                    for iz in 0..nz {
-                        let g = base + iz;
-                        let dhy_raw = if ix == 0 {
-                            2.0 * hy[g] * inv_ddx
-                        } else if ix == nx {
-                            -2.0 * hy[g - sx] * inv_ddx
-                        } else {
-                            (hy[g] - hy[g - sx]) * inv_ddx
-                        };
-                        let dhy_dx = if slot_x != usize::MAX {
-                            let p = psi_x.update(ix, 0, iz, slot_x, cpml.x.b_e[ix], cpml.x.c_e[ix], dhy_raw);
-                            cpml.x.inv_kappa_e[ix] * dhy_raw + p
-                        } else {
-                            dhy_raw
-                        };
-                        ez_all[g] = coeffs.ca_z[g] * ez_all[g] + coeffs.cb_z[g] * dhy_dx;
-                    }
-                }
+                let ez_all = &mut fields.ez.as_mut_slice()[..(ix_hi + 1) * slab_elems];
+                let psi_x = cpml.psi_ez_x.as_x_slice_mut();
+                for_x_slabs_cpml(
+                    0,
+                    ix_hi + 1,
+                    slab_elems,
+                    run_par,
+                    &cpml.x.e_map,
+                    ez_all,
+                    psi_x,
+                    CpmlXSliceMut::empty(),
+                    &|ix0, ix1, chunk, px, _| {
+                        for loc_x in 0..(ix1 - ix0) {
+                            let ix = ix0 + loc_x;
+                            if ix < ix_lo {
+                                continue;
+                            }
+                            let g_base = ix * sx;
+                            let c_base = loc_x * slab_elems;
+                            let inv_ddx = grid.inv_dd_x[ix];
+                            let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
+                            for iz in 0..nz {
+                                let g = g_base + iz;
+                                let dhy_raw = if ix == 0 {
+                                    2.0 * hy[g] * inv_ddx
+                                } else if ix == nx {
+                                    -2.0 * hy[g - sx] * inv_ddx
+                                } else {
+                                    (hy[g] - hy[g - sx]) * inv_ddx
+                                };
+                                let dhy_dx = if slot_x != usize::MAX {
+                                    let p = px.update(loc_x, 0, iz, slot_x, cpml.x.b_e[ix], cpml.x.c_e[ix], dhy_raw);
+                                    cpml.x.inv_kappa_e[ix] * dhy_raw + p
+                                } else {
+                                    dhy_raw
+                                };
+                                chunk[c_base + iz] = coeffs.ca_z[g] * chunk[c_base + iz] + coeffs.cb_z[g] * dhy_dx;
+                            }
+                        }
+                    },
+                );
             }
         }
         FdtdDim::TwoD { polarization: Pol2d::Full } | FdtdDim::ThreeD => {
@@ -821,50 +1082,74 @@ fn update_e_slab(
                     };
                     let iz_lo = if pmc_zm { 0 } else { 1 };
                     let iz_hi = if pmc_zp { nz } else { nz - 1 };
-                    let psi_y = &mut cpml.psi_ex_y;
-                    let psi_z = &mut cpml.psi_ex_z;
-                    for ix in 0..nx {
-                        for iy in iy_lo..=iy_hi {
-                            let base = ix * sx + iy * sy;
-                            let inv_ddy = grid.inv_dd_y[iy];
-                            let slot_y = if !is_2d && has_cpml_y { cpml.y.e_map[iy] } else { usize::MAX };
-                            for iz in iz_lo..=iz_hi {
-                                let g = base + iz;
-                                let dhz_dy = if is_2d {
-                                    0.0
-                                } else {
-                                    let d = if iy == 0 {
-                                        2.0 * hz[g] * inv_ddy
-                                    } else if iy == ny {
-                                        -2.0 * hz[g - sy] * inv_ddy
-                                    } else {
-                                        (hz[g] - hz[g - sy]) * inv_ddy
-                                    };
-                                    if slot_y != usize::MAX {
-                                        let p = psi_y.update(ix, iy, iz, slot_y, cpml.y.b_e[iy], cpml.y.c_e[iy], d);
-                                        cpml.y.inv_kappa_e[iy] * d + p
-                                    } else {
-                                        d
+                    let psi_y = cpml.psi_ex_y.as_x_slice_mut();
+                    let psi_z = cpml.psi_ex_z.as_x_slice_mut();
+                    for_x_slabs_cpml(
+                        0,
+                        nx,
+                        slab_elems,
+                        run_par,
+                        &[],
+                        &mut ex_all[..nx * slab_elems],
+                        psi_y,
+                        psi_z,
+                        &|ix0, ix1, chunk, py, pz| {
+                            for loc_x in 0..(ix1 - ix0) {
+                                let ix = ix0 + loc_x;
+                                for iy in iy_lo..=iy_hi {
+                                    let g_base = ix * sx + iy * sy;
+                                    let c_base = loc_x * slab_elems + iy * sy;
+                                    let inv_ddy = grid.inv_dd_y[iy];
+                                    let slot_y = if !is_2d && has_cpml_y { cpml.y.e_map[iy] } else { usize::MAX };
+                                    for iz in iz_lo..=iz_hi {
+                                        let g = g_base + iz;
+                                        let dhz_dy = if is_2d {
+                                            0.0
+                                        } else {
+                                            let d = if iy == 0 {
+                                                2.0 * hz[g] * inv_ddy
+                                            } else if iy == ny {
+                                                -2.0 * hz[g - sy] * inv_ddy
+                                            } else {
+                                                (hz[g] - hz[g - sy]) * inv_ddy
+                                            };
+                                            if slot_y != usize::MAX {
+                                                let p =
+                                                    py.update(loc_x, iy, iz, slot_y, cpml.y.b_e[iy], cpml.y.c_e[iy], d);
+                                                cpml.y.inv_kappa_e[iy] * d + p
+                                            } else {
+                                                d
+                                            }
+                                        };
+                                        let dhy_raw = if iz == 0 {
+                                            2.0 * hy[g] * grid.inv_dd_z[0]
+                                        } else if iz == nz {
+                                            -2.0 * hy[g - 1] * grid.inv_dd_z[nz]
+                                        } else {
+                                            (hy[g] - hy[g - 1]) * grid.inv_dd_z[iz]
+                                        };
+                                        let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
+                                        let dhy_dz = if slot_z != usize::MAX {
+                                            let p = pz.update(
+                                                loc_x,
+                                                iy,
+                                                iz,
+                                                slot_z,
+                                                cpml.z.b_e[iz],
+                                                cpml.z.c_e[iz],
+                                                dhy_raw,
+                                            );
+                                            cpml.z.inv_kappa_e[iz] * dhy_raw + p
+                                        } else {
+                                            dhy_raw
+                                        };
+                                        chunk[c_base + iz] =
+                                            coeffs.ca_x[g] * chunk[c_base + iz] + coeffs.cb_x[g] * (dhz_dy - dhy_dz);
                                     }
-                                };
-                                let dhy_raw = if iz == 0 {
-                                    2.0 * hy[g] * grid.inv_dd_z[0]
-                                } else if iz == nz {
-                                    -2.0 * hy[g - 1] * grid.inv_dd_z[nz]
-                                } else {
-                                    (hy[g] - hy[g - 1]) * grid.inv_dd_z[iz]
-                                };
-                                let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
-                                let dhy_dz = if slot_z != usize::MAX {
-                                    let p = psi_z.update(ix, iy, iz, slot_z, cpml.z.b_e[iz], cpml.z.c_e[iz], dhy_raw);
-                                    cpml.z.inv_kappa_e[iz] * dhy_raw + p
-                                } else {
-                                    dhy_raw
-                                };
-                                ex_all[g] = coeffs.ca_x[g] * ex_all[g] + coeffs.cb_x[g] * (dhz_dy - dhy_dz);
+                                }
                             }
-                        }
-                    }
+                        },
+                    );
                 } else {
                     let chunk_sz = SLAB_CHUNK * slab_elems;
                     femcore::par::for_chunks_mut(ex_all, chunk_sz, run_par, |ci, chunk| {
@@ -897,46 +1182,80 @@ fn update_e_slab(
                     let ix_hi = if pmc_xp { nx } else { nx - 1 };
                     let iz_lo = if pmc_zm { 0 } else { 1 };
                     let iz_hi = if pmc_zp { nz } else { nz - 1 };
-                    let psi_x = &mut cpml.psi_ey_x;
-                    let psi_z = &mut cpml.psi_ey_z;
-                    for ix in ix_lo..=ix_hi {
-                        let inv_ddx = grid.inv_dd_x[ix];
-                        let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
-                        for iy in 0..ny {
-                            let base = ix * sx + iy * sy;
-                            for iz in iz_lo..=iz_hi {
-                                let g = base + iz;
-                                let dhx_raw = if iz == 0 {
-                                    2.0 * hx[g] * grid.inv_dd_z[0]
-                                } else if iz == nz {
-                                    -2.0 * hx[g - 1] * grid.inv_dd_z[nz]
-                                } else {
-                                    (hx[g] - hx[g - 1]) * grid.inv_dd_z[iz]
-                                };
-                                let dhz_raw = if ix == 0 {
-                                    2.0 * hz[g] * inv_ddx
-                                } else if ix == nx {
-                                    -2.0 * hz[g - sx] * inv_ddx
-                                } else {
-                                    (hz[g] - hz[g - sx]) * inv_ddx
-                                };
-                                let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
-                                let dhx_dz = if slot_z != usize::MAX {
-                                    let p = psi_z.update(ix, iy, iz, slot_z, cpml.z.b_e[iz], cpml.z.c_e[iz], dhx_raw);
-                                    cpml.z.inv_kappa_e[iz] * dhx_raw + p
-                                } else {
-                                    dhx_raw
-                                };
-                                let dhz_dx = if slot_x != usize::MAX {
-                                    let p = psi_x.update(ix, iy, iz, slot_x, cpml.x.b_e[ix], cpml.x.c_e[ix], dhz_raw);
-                                    cpml.x.inv_kappa_e[ix] * dhz_raw + p
-                                } else {
-                                    dhz_raw
-                                };
-                                ey_all[g] = coeffs.ca_y[g] * ey_all[g] + coeffs.cb_y[g] * (dhx_dz - dhz_dx);
+                    let psi_x = cpml.psi_ey_x.as_x_slice_mut();
+                    let psi_z = cpml.psi_ey_z.as_x_slice_mut();
+                    for_x_slabs_cpml(
+                        0,
+                        ix_hi + 1,
+                        slab_elems,
+                        run_par,
+                        &cpml.x.e_map,
+                        &mut ey_all[..(ix_hi + 1) * slab_elems],
+                        psi_x,
+                        psi_z,
+                        &|ix0, ix1, chunk, px, pz| {
+                            for loc_x in 0..(ix1 - ix0) {
+                                let ix = ix0 + loc_x;
+                                if ix < ix_lo {
+                                    continue;
+                                }
+                                let inv_ddx = grid.inv_dd_x[ix];
+                                let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
+                                for iy in 0..ny {
+                                    let g_base = ix * sx + iy * sy;
+                                    let c_base = loc_x * slab_elems + iy * sy;
+                                    for iz in iz_lo..=iz_hi {
+                                        let g = g_base + iz;
+                                        let dhx_raw = if iz == 0 {
+                                            2.0 * hx[g] * grid.inv_dd_z[0]
+                                        } else if iz == nz {
+                                            -2.0 * hx[g - 1] * grid.inv_dd_z[nz]
+                                        } else {
+                                            (hx[g] - hx[g - 1]) * grid.inv_dd_z[iz]
+                                        };
+                                        let dhz_raw = if ix == 0 {
+                                            2.0 * hz[g] * inv_ddx
+                                        } else if ix == nx {
+                                            -2.0 * hz[g - sx] * inv_ddx
+                                        } else {
+                                            (hz[g] - hz[g - sx]) * inv_ddx
+                                        };
+                                        let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
+                                        let dhx_dz = if slot_z != usize::MAX {
+                                            let p = pz.update(
+                                                loc_x,
+                                                iy,
+                                                iz,
+                                                slot_z,
+                                                cpml.z.b_e[iz],
+                                                cpml.z.c_e[iz],
+                                                dhx_raw,
+                                            );
+                                            cpml.z.inv_kappa_e[iz] * dhx_raw + p
+                                        } else {
+                                            dhx_raw
+                                        };
+                                        let dhz_dx = if slot_x != usize::MAX {
+                                            let p = px.update(
+                                                loc_x,
+                                                iy,
+                                                iz,
+                                                slot_x,
+                                                cpml.x.b_e[ix],
+                                                cpml.x.c_e[ix],
+                                                dhz_raw,
+                                            );
+                                            cpml.x.inv_kappa_e[ix] * dhz_raw + p
+                                        } else {
+                                            dhz_raw
+                                        };
+                                        chunk[c_base + iz] =
+                                            coeffs.ca_y[g] * chunk[c_base + iz] + coeffs.cb_y[g] * (dhx_dz - dhz_dx);
+                                    }
+                                }
                             }
-                        }
-                    }
+                        },
+                    );
                 } else {
                     let chunk_sz = SLAB_CHUNK * slab_elems;
                     femcore::par::for_chunks_mut(ey_all, chunk_sz, run_par, |ci, chunk| {
@@ -978,51 +1297,78 @@ fn update_e_slab(
                     } else {
                         ny - 1
                     };
-                    let psi_x = &mut cpml.psi_ez_x;
-                    let psi_y = &mut cpml.psi_ez_y;
-                    for ix in ix_lo..=ix_hi {
-                        let inv_ddx = grid.inv_dd_x[ix];
-                        let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
-                        for iy in iy_lo..=iy_hi {
-                            let base = ix * sx + iy * sy;
-                            let inv_ddy = grid.inv_dd_y[iy];
-                            let slot_y = if !is_2d && has_cpml_y { cpml.y.e_map[iy] } else { usize::MAX };
-                            for iz in 0..nz {
-                                let g = base + iz;
-                                let dhy_raw = if ix == 0 {
-                                    2.0 * hy[g] * inv_ddx
-                                } else if ix == nx {
-                                    -2.0 * hy[g - sx] * inv_ddx
-                                } else {
-                                    (hy[g] - hy[g - sx]) * inv_ddx
-                                };
-                                let dhy_dx = if slot_x != usize::MAX {
-                                    let p = psi_x.update(ix, iy, iz, slot_x, cpml.x.b_e[ix], cpml.x.c_e[ix], dhy_raw);
-                                    cpml.x.inv_kappa_e[ix] * dhy_raw + p
-                                } else {
-                                    dhy_raw
-                                };
-                                let dhx_dy = if is_2d {
-                                    0.0
-                                } else {
-                                    let d = if iy == 0 {
-                                        2.0 * hx[g] * inv_ddy
-                                    } else if iy == ny {
-                                        -2.0 * hx[g - sy] * inv_ddy
-                                    } else {
-                                        (hx[g] - hx[g - sy]) * inv_ddy
-                                    };
-                                    if slot_y != usize::MAX {
-                                        let p = psi_y.update(ix, iy, iz, slot_y, cpml.y.b_e[iy], cpml.y.c_e[iy], d);
-                                        cpml.y.inv_kappa_e[iy] * d + p
-                                    } else {
-                                        d
+                    let psi_x = cpml.psi_ez_x.as_x_slice_mut();
+                    let psi_y = cpml.psi_ez_y.as_x_slice_mut();
+                    for_x_slabs_cpml(
+                        0,
+                        ix_hi + 1,
+                        slab_elems,
+                        run_par,
+                        &cpml.x.e_map,
+                        &mut ez_all[..(ix_hi + 1) * slab_elems],
+                        psi_x,
+                        psi_y,
+                        &|ix0, ix1, chunk, px, py| {
+                            for loc_x in 0..(ix1 - ix0) {
+                                let ix = ix0 + loc_x;
+                                if ix < ix_lo {
+                                    continue;
+                                }
+                                let inv_ddx = grid.inv_dd_x[ix];
+                                let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
+                                for iy in iy_lo..=iy_hi {
+                                    let g_base = ix * sx + iy * sy;
+                                    let c_base = loc_x * slab_elems + iy * sy;
+                                    let inv_ddy = grid.inv_dd_y[iy];
+                                    let slot_y = if !is_2d && has_cpml_y { cpml.y.e_map[iy] } else { usize::MAX };
+                                    for iz in 0..nz {
+                                        let g = g_base + iz;
+                                        let dhy_raw = if ix == 0 {
+                                            2.0 * hy[g] * inv_ddx
+                                        } else if ix == nx {
+                                            -2.0 * hy[g - sx] * inv_ddx
+                                        } else {
+                                            (hy[g] - hy[g - sx]) * inv_ddx
+                                        };
+                                        let dhy_dx = if slot_x != usize::MAX {
+                                            let p = px.update(
+                                                loc_x,
+                                                iy,
+                                                iz,
+                                                slot_x,
+                                                cpml.x.b_e[ix],
+                                                cpml.x.c_e[ix],
+                                                dhy_raw,
+                                            );
+                                            cpml.x.inv_kappa_e[ix] * dhy_raw + p
+                                        } else {
+                                            dhy_raw
+                                        };
+                                        let dhx_dy = if is_2d {
+                                            0.0
+                                        } else {
+                                            let d = if iy == 0 {
+                                                2.0 * hx[g] * inv_ddy
+                                            } else if iy == ny {
+                                                -2.0 * hx[g - sy] * inv_ddy
+                                            } else {
+                                                (hx[g] - hx[g - sy]) * inv_ddy
+                                            };
+                                            if slot_y != usize::MAX {
+                                                let p =
+                                                    py.update(loc_x, iy, iz, slot_y, cpml.y.b_e[iy], cpml.y.c_e[iy], d);
+                                                cpml.y.inv_kappa_e[iy] * d + p
+                                            } else {
+                                                d
+                                            }
+                                        };
+                                        chunk[c_base + iz] =
+                                            coeffs.ca_z[g] * chunk[c_base + iz] + coeffs.cb_z[g] * (dhy_dx - dhx_dy);
                                     }
-                                };
-                                ez_all[g] = coeffs.ca_z[g] * ez_all[g] + coeffs.cb_z[g] * (dhy_dx - dhx_dy);
+                                }
                             }
-                        }
-                    }
+                        },
+                    );
                 } else {
                     let chunk_sz = SLAB_CHUNK * slab_elems;
                     femcore::par::for_chunks_mut(ez_all, chunk_sz, run_par, |ci, chunk| {
@@ -1054,26 +1400,35 @@ fn update_e_slab(
     }
 }
 
-fn save_dispersive_e(
+#[inline]
+fn ensure_len(v: &mut Vec<f64>, n: usize) {
+    if v.len() != n {
+        v.resize(n, 0.0);
+    }
+}
+
+fn save_dispersive_e_into(
     bx: &ComponentAdeBank,
     by: &ComponentAdeBank,
     bz: &ComponentAdeBank,
     fields: &YeeFields,
-) -> [Vec<f64>; 3] {
-    let pick = |bank: &ComponentAdeBank, slab: &[f64]| -> Vec<f64> {
-        if bank.is_empty() {
-            Vec::new()
-        } else {
-            bank.edge_indices.iter().map(|&g| slab[g]).collect()
+    out: &mut [Vec<f64>; 3],
+) {
+    let pick = |bank: &ComponentAdeBank, slab: &[f64], dst: &mut Vec<f64>| {
+        ensure_len(dst, bank.edge_indices.len());
+        for (d, &g) in dst.iter_mut().zip(&bank.edge_indices) {
+            *d = slab[g];
         }
     };
-    [pick(bx, fields.ex.as_slice()), pick(by, fields.ey.as_slice()), pick(bz, fields.ez.as_slice())]
+    pick(bx, fields.ex.as_slice(), &mut out[0]);
+    pick(by, fields.ey.as_slice(), &mut out[1]);
+    pick(bz, fields.ez.as_slice(), &mut out[2]);
 }
 
 // ------------------------------------------------------------------ Off-Diagonal Anisotropic / Subpixel Coupling
 
-/// Evaluates `W_{ab} D_{r,b} + W_{ac} D_{r,c}` (`D_r ~ E / inv_eps`) at every off-diagonal interface/crystal edge.
-fn compute_offdiag_e_delta(grid: &YeeGrid, mats: &YeeMaterialCoeffs, fields: &YeeFields) -> [Vec<f64>; 3] {
+/// Evaluates `W_{ab} D_{r,b} + W_{ac} D_{r,c}` (`D_r ~ E / inv_eps`) at every off-diagonal interface/crystal edge into `out`.
+fn compute_offdiag_e_delta_into(grid: &YeeGrid, mats: &YeeMaterialCoeffs, fields: &YeeFields, out: &mut [Vec<f64>; 3]) {
     let is_2d = matches!(grid.dim, FdtdDim::TwoD { .. });
     let ex = fields.ex.as_slice();
     let ey = fields.ey.as_slice();
@@ -1081,6 +1436,7 @@ fn compute_offdiag_e_delta(grid: &YeeGrid, mats: &YeeMaterialCoeffs, fields: &Ye
     let iex = mats.inv_eps_x.as_slice();
     let iey = mats.inv_eps_y.as_slice();
     let iez = mats.inv_eps_z.as_slice();
+    let run_par = femcore::par::threads() > 1;
 
     let dr_x = |ix: usize, iy: usize, iz: usize| -> f64 {
         let g = grid.idx(ix, iy, iz);
@@ -1156,15 +1512,37 @@ fn compute_offdiag_e_delta(grid: &YeeGrid, mats: &YeeMaterialCoeffs, fields: &Ye
         e.w_ab * dx_avg + e.w_ac * dy_avg
     };
 
-    [
-        mats.offdiag_x.iter().map(eval_x).collect(),
-        mats.offdiag_y.iter().map(eval_y).collect(),
-        mats.offdiag_z.iter().map(eval_z).collect(),
-    ]
+    ensure_len(&mut out[0], mats.offdiag_x.len());
+    femcore::par::for_chunks_mut(&mut out[0], 256, run_par && mats.offdiag_x.len() >= 512, |ci, chunk| {
+        let k0 = ci * 256;
+        for (loc, dst) in chunk.iter_mut().enumerate() {
+            *dst = eval_x(&mats.offdiag_x[k0 + loc]);
+        }
+    });
+    ensure_len(&mut out[1], mats.offdiag_y.len());
+    femcore::par::for_chunks_mut(&mut out[1], 256, run_par && mats.offdiag_y.len() >= 512, |ci, chunk| {
+        let k0 = ci * 256;
+        for (loc, dst) in chunk.iter_mut().enumerate() {
+            *dst = eval_y(&mats.offdiag_y[k0 + loc]);
+        }
+    });
+    ensure_len(&mut out[2], mats.offdiag_z.len());
+    femcore::par::for_chunks_mut(&mut out[2], 256, run_par && mats.offdiag_z.len() >= 512, |ci, chunk| {
+        let k0 = ci * 256;
+        for (loc, dst) in chunk.iter_mut().enumerate() {
+            *dst = eval_z(&mats.offdiag_z[k0 + loc]);
+        }
+    });
 }
 
-fn apply_offdiag_e_delta(grid: &YeeGrid, mats: &YeeMaterialCoeffs, fields: &mut YeeFields, prev: &[Vec<f64>; 3]) {
-    let curr = compute_offdiag_e_delta(grid, mats, fields);
+fn apply_offdiag_e_delta(
+    grid: &YeeGrid,
+    mats: &YeeMaterialCoeffs,
+    fields: &mut YeeFields,
+    prev: &[Vec<f64>; 3],
+    curr: &mut [Vec<f64>; 3],
+) {
+    compute_offdiag_e_delta_into(grid, mats, fields, curr);
     // Simultaneous symmetric Farjadpour/anisotropic update `E^{n+1} - E^n = W (D_r^{n+1} - D_r^n)`
     let ex_mut = fields.ex.as_mut_slice();
     for ((entry, &c_val), &p_val) in mats.offdiag_x.iter().zip(&curr[0]).zip(&prev[0]) {
@@ -1182,13 +1560,16 @@ fn apply_offdiag_e_delta(grid: &YeeGrid, mats: &YeeMaterialCoeffs, fields: &mut 
 
 // ------------------------------------------------------------------ Nonlinear Constitutive Update (`chi2`, `QPM`, `chi3`, `TPA/FCA/FCD`)
 
-fn save_nonlinear_e(nl: &NonlinearFdtdBank, fields: &YeeFields) -> [Vec<f64>; 3] {
-    let pick = |edges: &[NonlinearEdgeEntry], slab: &[f64]| -> Vec<f64> { edges.iter().map(|e| slab[e.idx]).collect() };
-    [
-        pick(&nl.edges[0], fields.ex.as_slice()),
-        pick(&nl.edges[1], fields.ey.as_slice()),
-        pick(&nl.edges[2], fields.ez.as_slice()),
-    ]
+fn save_nonlinear_e_into(nl: &NonlinearFdtdBank, fields: &YeeFields, out: &mut [Vec<f64>; 3]) {
+    let pick = |edges: &[NonlinearEdgeEntry], slab: &[f64], dst: &mut Vec<f64>| {
+        ensure_len(dst, edges.len());
+        for (d, e) in dst.iter_mut().zip(edges) {
+            *d = slab[e.idx];
+        }
+    };
+    pick(&nl.edges[0], fields.ex.as_slice(), &mut out[0]);
+    pick(&nl.edges[1], fields.ey.as_slice(), &mut out[1]);
+    pick(&nl.edges[2], fields.ez.as_slice(), &mut out[2]);
 }
 
 #[inline]
@@ -1342,37 +1723,41 @@ fn eval_nl_pol_and_diag_tan(
 
 /// Solves the centered nonlinear Yee Ampere update via 3 synchronous Jacobi-Newton iterations (`0 ULP` across threads),
 /// then updates `p_nl_prev` and advances TPA free-carrier densities via `femcore::material::drude_carrier_step`.
+#[allow(clippy::too_many_arguments)]
 fn apply_nonlinear_e_update(
     grid: &YeeGrid,
     bcs: &FdtdBoundaries,
     mats: &YeeMaterialCoeffs,
-    coeffs: &mut AdeAndAmpereCoeffs,
+    cb_x: &[f64],
+    cb_y: &[f64],
+    cb_z: &[f64],
+    nonlinear: &mut NonlinearFdtdBank,
     fields_re: &mut YeeFields,
     e_old_nl: &[Vec<f64>; 3],
+    e_lin: &mut [Vec<f64>; 3],
+    e_next: &mut [Vec<f64>; 3],
     dt: f64,
 ) {
-    let e_lin = save_nonlinear_e(&coeffs.nonlinear, fields_re);
-    let mut e_next: [Vec<f64>; 3] = [
-        vec![0.0; coeffs.nonlinear.edges[0].len()],
-        vec![0.0; coeffs.nonlinear.edges[1].len()],
-        vec![0.0; coeffs.nonlinear.edges[2].len()],
-    ];
+    save_nonlinear_e_into(nonlinear, fields_re, e_lin);
+    for comp in 0..3 {
+        ensure_len(&mut e_next[comp], nonlinear.edges[comp].len());
+    }
     let inv_dt = 1.0 / dt.max(1e-30);
     let run_par = femcore::par::threads() > 1;
-    let cbs = [coeffs.cb_x.as_slice(), coeffs.cb_y.as_slice(), coeffs.cb_z.as_slice()];
+    let cbs = [cb_x, cb_y, cb_z];
 
     for _iter in 0..3 {
         for comp in 0..3 {
-            let edges = &coeffs.nonlinear.edges[comp];
+            let edges = &nonlinear.edges[comp];
             if edges.is_empty() {
                 continue;
             }
             let cb_slab = cbs[comp];
-            let p_prev = &coeffs.nonlinear.p_nl_prev[comp];
-            let nc_arr = &coeffs.nonlinear.n_carrier[comp];
+            let p_prev = &nonlinear.p_nl_prev[comp];
+            let nc_arr = &nonlinear.n_carrier[comp];
             let elin_c = &e_lin[comp];
             let eold_c = &e_old_nl[comp];
-            let doms = &coeffs.nonlinear.domains;
+            let doms = &nonlinear.domains;
 
             femcore::par::for_chunks_mut(&mut e_next[comp], 256, run_par && edges.len() >= 512, |ci, chunk| {
                 let k0 = ci * 256;
@@ -1396,13 +1781,13 @@ fn apply_nonlinear_e_update(
         }
 
         // Commit synchronous iterate to `fields_re` and resynchronize periodic/PEC faces
-        for (entry, &v) in coeffs.nonlinear.edges[0].iter().zip(&e_next[0]) {
+        for (entry, &v) in nonlinear.edges[0].iter().zip(&e_next[0]) {
             fields_re.ex.as_mut_slice()[entry.idx] = v;
         }
-        for (entry, &v) in coeffs.nonlinear.edges[1].iter().zip(&e_next[1]) {
+        for (entry, &v) in nonlinear.edges[1].iter().zip(&e_next[1]) {
             fields_re.ey.as_mut_slice()[entry.idx] = v;
         }
-        for (entry, &v) in coeffs.nonlinear.edges[2].iter().zip(&e_next[2]) {
+        for (entry, &v) in nonlinear.edges[2].iter().zip(&e_next[2]) {
             fields_re.ez.as_mut_slice()[entry.idx] = v;
         }
         super::sync_periodic_e_high_faces(grid, bcs, fields_re, None);
@@ -1411,15 +1796,15 @@ fn apply_nonlinear_e_update(
 
     // Store converged `P_NL^{n+1}` and advance TPA free-carrier density `N_c` via `drude_carrier_step`
     const TPA_RMS_SCALE: f64 = 0.816_496_580_927_726;
-    let has_carriers = coeffs.nonlinear.has_carriers;
-    let doms = &coeffs.nonlinear.domains;
+    let has_carriers = nonlinear.has_carriers;
+    let doms = &nonlinear.domains;
     for comp in 0..3 {
-        let edges = &coeffs.nonlinear.edges[comp];
+        let edges = &nonlinear.edges[comp];
         if edges.is_empty() {
             continue;
         }
-        let p_prev = &mut coeffs.nonlinear.p_nl_prev[comp];
-        let nc_arr = &mut coeffs.nonlinear.n_carrier[comp];
+        let p_prev = &mut nonlinear.p_nl_prev[comp];
+        let nc_arr = &mut nonlinear.n_carrier[comp];
         let eold_c = &e_old_nl[comp];
         for (k, entry) in edges.iter().enumerate() {
             let dom = &doms[entry.dom_slot as usize];

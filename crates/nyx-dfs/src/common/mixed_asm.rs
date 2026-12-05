@@ -6,13 +6,13 @@ use super::{build_facet_to_cell_mixed, cross3, dot3, norm3, sub3, ResolvedIeDoma
 use femcore::farfield::FarFieldPermittivity;
 use femcore::fem::assemble_parallel;
 use femcore::fem_mixed::{
-    eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_shape_into, quad_rule_mixed,
-    IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
+    eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_ref_nodes, lagrange_shape_into,
+    quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
 use femcore::linalg::csr::{Coo, RCsr as Csr};
 use femcore::material::M3;
+use femcore::mesh::cells::CellType;
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES};
-use nyx_physics::MixedToSimplexProjector;
 use std::collections::BTreeMap;
 
 const EPS_GEOM: f64 = 1.0e-3;
@@ -634,60 +634,85 @@ pub(crate) fn assemble_ie_outer_robin_mixed(
     coo.to_csr()
 }
 
-/// Evaluates `scale[mc] * (tensor[mc] * \nabla_x u)` on the native parent cells of `mesh` at every
-/// sub-simplex node of `proj` (`n_simplex_cells * nloc(target_order) * dim` values).
-pub(crate) fn sample_mixed_gradients_on_simplex(
+/// Gathers nodal scalar `u_mixed` onto padded local node slots `(c * stride + a)` where
+/// `stride = mesh.max_lagrange_nloc(dof_map.space)` (trailing slots stay `0.0`).
+pub(crate) fn cell_values_at_nodes_mixed(
     mesh: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    proj: &MixedToSimplexProjector,
+    u_mixed: &[f64],
+) -> Vec<f64> {
+    let stride = mesh.max_lagrange_nloc(dof_map.space);
+    let mut out = vec![0.0; mesh.n_cells() * stride];
+    for c in 0..mesh.n_cells() {
+        for (a, &gd) in dof_map.cell_dofs(c).iter().enumerate() {
+            out[c * stride + a] = u_mixed[gd];
+        }
+    }
+    out
+}
+
+/// Evaluates `scale[mc] * (tensor[mc] * \nabla_x u)` (or `scale[mc] * \nabla_x u` when `tensor` is `None`)
+/// at the padded local Lagrange nodes of each cell of `mesh` (`nc * stride * dim`, trailing slots zeroed).
+pub(crate) fn sample_mixed_gradients_at_nodes(
+    mesh: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
     u_mixed: &[f64],
     tensor: Option<&[M3]>,
     scale: &[f64],
-    target_order: usize,
 ) -> Vec<f64> {
+    let space = dof_map.space;
     let d = mesh.dim;
-    let iso_cells: Vec<IsoparametricCell> =
-        (0..mesh.n_cells()).map(|c| IsoparametricCell::from_mesh(mesh, c)).collect();
+    let nc = mesh.n_cells();
+    let stride = mesh.max_lagrange_nloc(space);
+    let mut flat = vec![0.0; nc * stride * d];
+    if nc == 0 || stride == 0 {
+        return flat;
+    }
+    let ref_table: [Vec<[f64; 3]>; 5] = [
+        lagrange_ref_nodes(CellType::Tri, space),
+        lagrange_ref_nodes(CellType::Quad, space),
+        lagrange_ref_nodes(CellType::Tet, space),
+        lagrange_ref_nodes(CellType::Prism, space),
+        lagrange_ref_nodes(CellType::Hex, space),
+    ];
     let mut sn = Vec::new();
     let mut sdn = Vec::new();
     let mut vals = Vec::new();
     let mut dxi = Vec::new();
 
-    let samples: Vec<[f64; 3]> = proj.sample_simplex_cell_nodes(mesh, target_order, |mc, xi| {
+    for mc in 0..nc {
         let ct = mesh.cell_type(mc);
-        let jac = iso_cells[mc].eval_into(xi, &mut sn, &mut sdn);
-        lagrange_shape_into(ct, dof_map.space, xi, &mut vals, &mut dxi);
+        let iso = IsoparametricCell::from_mesh(mesh, mc);
         let cdofs = dof_map.cell_dofs(mc);
-        let mut g_ref = [0.0; 3];
-        for (a, &gd) in cdofs.iter().enumerate() {
-            let ua = u_mixed[gd];
-            for k in 0..d {
-                g_ref[k] += ua * dxi[a][k];
-            }
-        }
-        let g_phys = jac.map_grad(g_ref);
         let sc = scale[mc];
-        let mut out = [0.0; 3];
-        if let Some(kt) = tensor {
-            let kc = &kt[mc];
-            for i in 0..d {
-                let mut s = 0.0;
-                for j in 0..d {
-                    s += kc[i][j] * g_phys[j];
+        let refs = &ref_table[ct.code() as usize];
+        for (a, xi) in refs.iter().enumerate() {
+            let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+            lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+            let mut g_ref = [0.0; 3];
+            for (b, &gd) in cdofs.iter().enumerate() {
+                let ub = u_mixed[gd];
+                for k in 0..d {
+                    g_ref[k] += ub * dxi[b][k];
                 }
-                out[i] = sc * s;
             }
-        } else {
-            for i in 0..d {
-                out[i] = sc * g_phys[i];
+            let g_phys = jac.map_grad(g_ref);
+            let dst = &mut flat[(mc * stride + a) * d..(mc * stride + a + 1) * d];
+            if let Some(kt) = tensor {
+                let kc = &kt[mc];
+                for i in 0..d {
+                    let mut s = 0.0;
+                    for j in 0..d {
+                        s += kc[i][j] * g_phys[j];
+                    }
+                    dst[i] = sc * s;
+                }
+            } else {
+                for i in 0..d {
+                    dst[i] = sc * g_phys[i];
+                }
             }
         }
-        out
-    });
-
-    let mut flat = Vec::with_capacity(samples.len() * d);
-    for s in samples {
-        flat.extend_from_slice(&s[..d]);
     }
     flat
 }

@@ -321,7 +321,7 @@ impl Engine {
     /// Reloads the base material library from disk (`default_dirs()` + `user_materials_dir()`), updating `library_notes`.
     pub fn reload_library(&mut self) {
         let (lib, notes) = load_library(&default_dirs());
-        self.set_base_library_arc(Arc::new(lib));
+        self.set_base_library_arc(Arc::new(femcore::material::BaseLibrary::from_library(lib).to_library()));
         self.library_notes = notes;
     }
 

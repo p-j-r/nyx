@@ -82,6 +82,14 @@ pub enum Msg {
     },
 }
 
+/// Snapshot of the live model and results saved when previewing a sweep or historical run point.
+pub struct LivePreviewBackup {
+    pub doc: Doc,
+    pub results: Vec<ResultView>,
+    pub current: Option<usize>,
+    pub show_results: bool,
+}
+
 pub struct App {
     pub engine: Engine,
     pub doc: Doc,
@@ -199,8 +207,41 @@ pub struct App {
     last_ppp: Option<f32>,
     last_dark: Option<bool>,
     repaint_burst: u8,
+    /// Cached `shell::is_wsl()` flag so swapchain/pointer repaint workarounds stay gated to WSLg.
+    pub(crate) is_wslg: bool,
     /// Pending inspector tab jump requested from the viewport right-click context menu.
     pub(crate) vp_jump_tab: Option<Tab>,
+    /// Cached `geomdrive::evaluate(&self.geom_edit)` summary so idle frames avoid re-evaluating CSG.
+    pub(crate) geom_eval_cache: std::cell::RefCell<Option<GeomEvalCache>>,
+    #[cfg(test)]
+    pub(crate) geom_eval_count: std::cell::Cell<u64>,
+    /// Monotonic edit counter incremented on project mutations to skip idle `spec_json()` undo polling.
+    pub(crate) edit_revision: u64,
+    pub(crate) undo_last_checked: Option<(String, String, u64, FeatureList, MeshSettings)>,
+    #[cfg(test)]
+    pub(crate) undo_spec_json_count: std::cell::Cell<u64>,
+    /// Saved live results/mesh while previewing a sweep point or recorded run.
+    pub(crate) live_preview_backup: Option<LivePreviewBackup>,
+    /// 3D clip plane state when viewing Geometry/Mesh (`!show_results`).
+    pub(crate) mesh_clip_axis: Option<u8>,
+    pub(crate) mesh_clip_offset: f32,
+    pub(crate) mesh_clip_invert: bool,
+    pub(crate) slice_hud_open: bool,
+    /// Optional 0-based mode index to focus when a single-point solve CTA completes.
+    pub(crate) pending_mode_after_solve: Option<usize>,
+    /// Third collapsible selection sidebar state when in classic desktop mode.
+    pub(crate) classic_picker: crate::picker::PickerState,
+    /// Temporarily staged active workflow picker while `wfview::workflow_ui` removes `OpenWf` for borrowing.
+    pub(crate) staged_picker: Option<(String, crate::picker::PickerState)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GeomEvalCache {
+    pub geom: FeatureList,
+    pub domains: Vec<(i32, String)>,
+    pub regions: Vec<(String, String)>,
+    pub min_x: Option<f64>,
+    pub eval_ok: bool,
 }
 
 impl App {
@@ -309,7 +350,23 @@ impl App {
             last_ppp: None,
             last_dark: None,
             repaint_burst: 0,
+            is_wslg: crate::shell::is_wsl(),
             vp_jump_tab: None,
+            geom_eval_cache: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            geom_eval_count: std::cell::Cell::new(0),
+            edit_revision: 0,
+            undo_last_checked: None,
+            #[cfg(test)]
+            undo_spec_json_count: std::cell::Cell::new(0),
+            live_preview_backup: None,
+            mesh_clip_axis: None,
+            mesh_clip_offset: 1.0,
+            mesh_clip_invert: false,
+            slice_hud_open: false,
+            pending_mode_after_solve: None,
+            classic_picker: Default::default(),
+            staged_picker: None,
         };
         app.engine.set_owner("gui"); // a person's requests run before an agent's (ADR 87)
         app.refresh_connect();
@@ -354,7 +411,10 @@ impl App {
     /// Runs an engine command and reports its error in the status bar. `None` after an error.
     pub fn cmd(&mut self, name: &str, args: Value) -> Option<Value> {
         match self.engine.call(name, &args) {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                self.edit_revision = self.edit_revision.wrapping_add(1);
+                Some(v)
+            }
             Err(e) => {
                 self.set_error(format!("{name}: {e}"));
                 None
@@ -383,6 +443,8 @@ impl App {
     pub fn adopt(&mut self) {
         self.geom_edit = self.engine.project().geometry.clone();
         self.mesh_edit = self.engine.project().mesh.clone();
+        self.edit_revision = self.edit_revision.wrapping_add(1);
+        self.undo_last_checked = None;
         self.feedback.reset();
         self.geometry_dirty = false;
         self.picking = None;
@@ -611,6 +673,41 @@ impl App {
         false
     }
 
+    /// Active picker sidebar state (`OpenWf::picker` when inside a workflow, else `classic_picker`).
+    pub fn active_picker(&self) -> &crate::picker::PickerState {
+        if let crate::shell::Page::Workflow(ref id) = self.shell.page {
+            if let Some((ref sid, ref p)) = self.staged_picker {
+                if sid == id {
+                    return p;
+                }
+            }
+            if let Some(w) = self.shell.open.get(id) {
+                return &w.picker;
+            }
+        }
+        &self.classic_picker
+    }
+
+    pub fn active_picker_mut(&mut self) -> &mut crate::picker::PickerState {
+        if let crate::shell::Page::Workflow(ref id) = self.shell.page {
+            if self
+                .staged_picker
+                .as_ref()
+                .is_some_and(|(sid, _)| sid == id)
+            {
+                return &mut self.staged_picker.as_mut().unwrap().1;
+            }
+            if self.shell.open.contains_key(id) {
+                return &mut self.shell.open.get_mut(id).unwrap().picker;
+            }
+        }
+        &mut self.classic_picker
+    }
+
+    pub fn open_picker(&mut self, ctx: &egui::Context, kind: crate::picker::PickerKind) {
+        self.active_picker_mut().toggle_or_open(ctx, kind);
+    }
+
     /// True while a mesh convergence check runs.
     pub fn convergence_running(&self) -> bool {
         self.job_kind == Some(JobKind::Convergence)
@@ -621,6 +718,9 @@ impl App {
     /// of the physics replaced it, or when the Geometry or Mesh tab holds edits that were not applied to the engine yet.
     pub fn stale_reason(&self, i: usize) -> Option<&'static str> {
         let rv = self.results.get(i)?;
+        if rv.is_preview() {
+            return None;
+        }
         if let Some(id) = &rv.physics {
             match self.engine.result(id) {
                 None => return Some("this result is no longer the engine's"),
@@ -1114,6 +1214,7 @@ impl App {
     }
 
     pub(crate) fn take_solved_with_log(&mut self, summary: &Value, job_log: &[String]) {
+        self.live_preview_backup = None;
         crate::spans::span("take_model", || self.take_model());
         let Some(mesh) = self.doc.mesh.clone() else {
             return;
@@ -1149,8 +1250,14 @@ impl App {
             }
             let name = self.physics_name(id);
             last_secs = result.seconds;
+            let rmesh = self
+                .doc
+                .model
+                .as_ref()
+                .map(|m| m.result_mixed_mesh(&result))
+                .unwrap_or_else(|| mesh.clone());
             let rv = crate::spans::span("result_view", || {
-                ResultView::new(name, Some(id.clone()), result.clone(), &mesh)
+                ResultView::new(name, Some(id.clone()), result.clone(), &rmesh)
             });
             // the polarization is computed beside the frame and arrives through the channel (`feedback.rs`): the cost grows with the cells
             // (8 to 9 ms at 9,500 cells in 3D, 41 ms for the 8,000 cells of the silicon-on-sapphire example) and the frame has 33 ms
@@ -1178,6 +1285,15 @@ impl App {
                 .position(|r| r.physics.as_deref() == Some(a.as_str()))
         }) {
             self.current = Some(i);
+        }
+        if let Some(mode_idx) = self.pending_mode_after_solve.take() {
+            if let Some(i) = self.current {
+                let rv = &mut self.results[i];
+                if !rv.sols.is_empty() {
+                    rv.sol = mode_idx.min(rv.sols.len() - 1);
+                    rv.values_cache = None;
+                }
+            }
         }
         let name = self
             .current
@@ -1222,6 +1338,7 @@ impl App {
     }
 
     fn after_mesh_change(&mut self) {
+        self.live_preview_backup = None;
         self.results.clear();
         self.current = None;
         self.show_results = false;
@@ -1229,6 +1346,102 @@ impl App {
         self.picked.clear();
         self.vp.fit_token += 1;
         self.sync_rules();
+    }
+
+    /// True when the active result should display the bottom analysis/sweep/S-parameter drawer.
+    pub fn has_bottom_results_plot(&self) -> bool {
+        let Some(i) = self.current else { return false };
+        let Some(rv) = self.results.get(i) else {
+            return false;
+        };
+        rv.sols.len() > 1
+            || nyx_engine::facade::physics::cqed::DrivenPortData::of(&rv.result).is_some()
+    }
+
+    /// True when the viewport is currently displaying a sweep/run point preview instead of live results.
+    pub fn is_previewing(&self) -> bool {
+        self.current
+            .and_then(|i| self.results.get(i))
+            .is_some_and(ResultView::is_preview)
+            || self.live_preview_backup.is_some()
+    }
+
+    /// Enters non-mutating result preview for a sweep point or stored `results.h5` without touching edit buffers.
+    pub fn enter_preview_result(
+        &mut self,
+        label: String,
+        run_id: Option<String>,
+        mesh: Arc<nyx_engine::facade::MixedDiscretisation>,
+        model: Option<Arc<nyx_engine::MeshedModel>>,
+        results: std::collections::BTreeMap<String, Arc<SolveResult>>,
+        mode_idx: usize,
+    ) {
+        if self.live_preview_backup.is_none() {
+            self.live_preview_backup = Some(LivePreviewBackup {
+                doc: std::mem::take(&mut self.doc),
+                results: std::mem::take(&mut self.results),
+                current: self.current.take(),
+                show_results: self.show_results,
+            });
+        }
+        self.doc = Doc::default();
+        self.doc.set_preview_mesh(mesh, model);
+        self.results.clear();
+        let active = self.active();
+        if let Some(mesh) = self.doc.mesh.as_ref() {
+            for (phys, r) in results {
+                let rmesh = self
+                    .doc
+                    .model
+                    .as_ref()
+                    .map(|m| m.result_mixed_mesh(&r))
+                    .unwrap_or_else(|| mesh.clone());
+                let mut rv = ResultView::new(self.physics_name(&phys), Some(phys), r, &rmesh);
+                rv.origin = crate::state::ResultOrigin::Preview {
+                    label: label.clone(),
+                    run_id: run_id.clone(),
+                };
+                if !rv.sols.is_empty() {
+                    rv.sol = mode_idx.min(rv.sols.len() - 1);
+                }
+                self.results.push(rv);
+            }
+        }
+        self.current = active
+            .as_deref()
+            .and_then(|a| {
+                self.results
+                    .iter()
+                    .position(|r| r.physics.as_deref() == Some(a))
+            })
+            .or_else(|| (!self.results.is_empty()).then_some(0));
+        self.show_results = !self.results.is_empty();
+        self.picking = None;
+        self.picked.clear();
+        self.vp.fit_token += 1;
+        self.sync_rules();
+    }
+
+    /// Restores the live model and results snapshot saved before entering a point preview.
+    pub fn return_to_live_results(&mut self) {
+        if let Some(bak) = self.live_preview_backup.take() {
+            self.doc = bak.doc;
+            self.results = bak.results;
+            self.current = bak.current;
+            self.show_results = bak.show_results;
+            self.picking = None;
+            self.picked.clear();
+            self.vp.fit_token += 1;
+            self.sync_rules();
+        } else if self
+            .current
+            .and_then(|i| self.results.get(i))
+            .is_some_and(ResultView::is_preview)
+        {
+            self.results.retain(|r| !r.is_preview());
+            self.current = (!self.results.is_empty()).then_some(0);
+            self.show_results = self.current.is_some();
+        }
     }
 
     /// Resolves the selectors of the conditions of the active physics to the boundary numbers of the mesh on show (to draw them and to
@@ -1415,9 +1628,15 @@ impl App {
     pub fn result_csv(&self) -> Option<String> {
         let (i, mesh) = (self.current?, self.doc.mesh.clone()?);
         let rv = &self.results[i];
+        let mesh = self
+            .doc
+            .model
+            .as_ref()
+            .map(|m| m.result_mixed_mesh(&rv.result))
+            .unwrap_or(mesh);
         let sol = rv.solution();
         let order = rv.result.order as usize;
-        let co = mesh.dof_coordinates(order);
+        let co = mesh.dof_coordinates_lagrange(order);
         let d = mesh.dim;
         let mut s = String::new();
         s += &format!("% {} | {} | {}\n", rv.name, sol.label, self.doc.source);
@@ -1429,10 +1648,10 @@ impl App {
             s += &format!(",{} [{}]", f.name, f.unit);
         }
         s += "\n";
-        for n in 0..mesh.n_dofs(order) {
+        for n in 0..mesh.n_dofs_lagrange(order) {
             let mut row: Vec<String> = (0..d).map(|k| format!("{:.12e}", co[n * d + k])).collect();
             for f in &sol.fields {
-                row.push(format!("{:.12e}", f.values[n]));
+                row.push(format!("{:.12e}", f.values()[n]));
             }
             s += &row.join(",");
             s += "\n";
@@ -1722,7 +1941,13 @@ impl App {
                             self.solved_projects.insert(phys.clone(), proj_snap.clone());
                         }
                         let name = self.physics_name(phys);
-                        let rv = ResultView::new(name, Some(phys.clone()), r.clone(), &mesh);
+                        let rmesh = self
+                            .doc
+                            .model
+                            .as_ref()
+                            .map(|m| m.result_mixed_mesh(r))
+                            .unwrap_or_else(|| mesh.clone());
+                        let rv = ResultView::new(name, Some(phys.clone()), r.clone(), &rmesh);
                         if active.as_deref() == Some(phys.as_str()) {
                             active_res = Some(r.clone());
                         }
@@ -2191,7 +2416,7 @@ impl App {
                         m.n_points(),
                         m.n_cells(),
                         order,
-                        m.n_dofs(order)
+                        m.n_dofs_lagrange(order)
                     ));
                 } else if let Some(v) = &self.doc.view {
                     ui.weak(format!(
@@ -2450,24 +2675,11 @@ impl App {
         if show_results {
             if let Some(i) = self.current {
                 if let Some(rv) = self.results.get(i) {
-                    let sol = rv.sol.min(rv.sols.len().saturating_sub(1));
-                    let slice_vals =
-                        if rv.result.dim == 3 && rv.clip_axis.is_some() && mesh_n_points > 0 {
-                            rv.sols
-                                .get(sol)
-                                .and_then(|s| s.fields.get(rv.field))
-                                .filter(|f| f.values.len() >= mesh_n_points)
-                                .map(|f| {
-                                    Arc::new(
-                                        f.values[..mesh_n_points]
-                                            .iter()
-                                            .map(|&x| x as f32)
-                                            .collect(),
-                                    )
-                                })
-                        } else {
-                            None
-                        };
+                    let slice_vals = if rv.result.dim == 3 && rv.clip_axis.is_some() {
+                        rv.vertex_slice_values(mesh_n_points)
+                    } else {
+                        None
+                    };
                     self.vp.clip_axis = if rv.result.dim == 3 {
                         rv.clip_axis
                     } else {
@@ -2491,9 +2703,16 @@ impl App {
                 }
             }
         } else {
-            self.vp.clip_axis = None;
+            let dim3 = self.doc.dim() == 3;
+            self.vp.clip_axis = if dim3 { self.mesh_clip_axis } else { None };
+            self.vp.clip_offset = self.mesh_clip_offset;
+            self.vp.clip_invert = self.mesh_clip_invert;
             self.vp.surface_alpha = 1.0;
-            self.vp.slice_mesh = None;
+            self.vp.slice_mesh = if dim3 && self.mesh_clip_axis.is_some() {
+                self.doc.mesh.clone()
+            } else {
+                None
+            };
             self.vp.slice_values = None;
             self.vp.show_undeformed = false;
             self.vp.deformation_scale = None;
@@ -2504,6 +2723,8 @@ impl App {
         } else {
             None
         };
+        self.vp.mesh_gen = self.doc.mesh_gen;
+        self.vp.slice_mesh_gen = self.doc.mesh_gen;
         let out = match (self.current, view) {
             (Some(i), Some(view)) if show_results => {
                 let rv = &mut self.results[i];
@@ -2513,11 +2734,21 @@ impl App {
                     .displacement()
                     .filter(|_| rv.warp != 0.0)
                     .map(|d| (d, rv.warp));
-                let sol = rv.sol.min(rv.sols.len() - 1);
-                let nf = rv.sols[sol].fields.len();
-                let f = &rv.sols[sol].fields[rv.field.min(nf - 1)];
-                let (title, unit) = (f.name.clone(), f.unit.clone());
+                let (title, unit) = if rv.sols.is_empty() {
+                    (rv.name.clone(), String::new())
+                } else {
+                    let sol = rv.sol.min(rv.sols.len() - 1);
+                    let nf = rv.sols[sol].fields.len();
+                    if nf == 0 {
+                        (rv.name.clone(), String::new())
+                    } else {
+                        let f = &rv.sols[sol].fields[rv.field.min(nf - 1)];
+                        (f.name.clone(), f.unit.clone())
+                    }
+                };
                 let rv = &self.results[i];
+                self.vp.result_gen = rv.result_gen;
+                self.vp.values_gen = rv.values_gen;
                 self.vp.show(
                     ui,
                     Content::Field {
@@ -2924,12 +3155,14 @@ impl App {
 
     /// Replaces the problem of a physics by `spec` (the Physics and Study tabs edit a copy and hand it back here).
     pub fn set_problem(&mut self, physics: &str, spec: &nyx_engine::facade::physics::ProblemSpec) {
-        let v = serde_json::to_value(spec).unwrap_or(Value::Null);
-        if self
-            .cmd("set_problem", json!({ "physics": physics, "problem": v }))
-            .is_some()
-        {
-            self.rules_dirty = true;
+        match self.engine.set_problem_typed(physics, spec.clone()) {
+            Ok(()) => {
+                self.edit_revision = self.edit_revision.wrapping_add(1);
+                self.rules_dirty = true;
+            }
+            Err(e) => {
+                self.set_error(format!("set_problem: {e}"));
+            }
         }
     }
 
@@ -2974,15 +3207,8 @@ impl App {
         }
     }
 
-    /// Requests a repaint immediately on pointer button events and triggers a multi-frame repaint burst after surface state transitions.
+    /// Requests a repaint immediately on pointer button events and triggers a multi-frame repaint burst after surface state transitions (WSLg only).
     pub(crate) fn track_surface_and_pointer(&mut self, ctx: &egui::Context, advance_burst: bool) {
-        if ctx.input(|i| {
-            i.events
-                .iter()
-                .any(|e| matches!(e, egui::Event::PointerButton { .. }))
-        }) {
-            ctx.request_repaint();
-        }
         if let Some(mon_sz) = ctx.input(|i| i.viewport().monitor_size) {
             let native = ctx.native_pixels_per_point().unwrap_or(1.0);
             let next_phys = (
@@ -2994,6 +3220,16 @@ impl App {
                 self.shell.display_phys = Some(next_phys);
                 self.sync_look(ctx);
             }
+        }
+        if !self.is_wslg {
+            return;
+        }
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::PointerButton { .. }))
+        }) {
+            ctx.request_repaint();
         }
         let (inner_rect, maximized) = ctx.input(|i| {
             let vp = i.viewport();
@@ -3129,6 +3365,7 @@ impl App {
             || self.shell.sheet != crate::shell::Sheet::None
             || self.shell.confirm_cancel
             || self.nys.confirm_destructive.is_some();
+        let picker_owns_esc = !self.nys.open && self.active_picker().is_open();
         let floating_owns_esc = !self.nys.open
             && matches!(
                 &self.shell.page,
@@ -3139,6 +3376,8 @@ impl App {
             self.picking = None;
             self.picked.clear();
             self.suggestions.clear();
+        } else if picker_owns_esc && !modal_owns_esc {
+            self.active_picker_mut().close();
         } else if floating_owns_esc && !modal_owns_esc {
             if let crate::shell::Page::Workflow(ref id) = self.shell.page.clone() {
                 if let Some(w) = self.shell.open.get_mut(id) {
@@ -3212,15 +3451,18 @@ impl App {
             ui.add_space(2.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("inspector")
+        let insp_resp = egui::Panel::left("inspector")
             .default_size(400.0)
             .size_range(320.0..=700.0)
             .resizable(true)
             .show(ui, |ui| self.inspector(ui));
-        if self.bottom_open
-            && self.show_results
-            && self.current.is_some_and(|i| self.results[i].sols.len() > 1)
-        {
+        let post_avail = ui.available_width();
+        let classic_anchor = egui::pos2(
+            insp_resp.response.rect.right(),
+            insp_resp.response.rect.top(),
+        );
+        crate::picker::render_docked_panel(self, ui, None, true, post_avail);
+        if self.bottom_open && self.show_results && self.has_bottom_results_plot() {
             egui::Panel::bottom("results_panel")
                 .default_size(190.0)
                 .resizable(true)
@@ -3231,6 +3473,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport_ui(ui));
+        crate::picker::render_floating_area(self, ui.ctx(), None, classic_anchor, true, post_avail);
         if self.tab != self.last_signal_tab {
             self.last_signal_tab = self.tab;
             self.session_signals.record_tab_switch();

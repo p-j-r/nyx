@@ -14,7 +14,7 @@ use femcore::linalg::scalar::Scalar;
 use femcore::material::{self, M3, M6};
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::mesh::SimplexMesh;
-use femcore::props::Materials;
+use femcore::props::{DomainTable, Materials};
 use femcore::section::{plane_piezo_e, plane_stiffness, plane_tensor};
 use std::collections::BTreeMap;
 
@@ -25,7 +25,7 @@ pub const EPSILON_0: f64 = femcore::material::coupled::EPSILON_0;
 pub const INPLANE_2D: [usize; 3] = [0, 1, 3];
 
 /// Resolved global/cross-section constitutive properties on a single cell/domain.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PiezoCellMat {
     /// Short-circuit elastic stiffness `C^E` (Pa), solver Voigt (3D) or cross-section Voigt (2D).
     pub c6: M6,
@@ -45,6 +45,21 @@ pub struct PiezoCellMat {
     pub mech_active: bool,
     /// True if domain participates in electrical permittivity/coupling (`!conductor`).
     pub elec_active: bool,
+}
+
+impl PiezoCellMat {
+    /// Inactive/vacuum placeholder returned by [`DomainTable`] for unmapped labels.
+    pub const EMPTY: Self = Self {
+        c6: [[0.0; 6]; 6],
+        e: [[0.0; 6]; 3],
+        eps_re: [[0.0; 3]; 3],
+        eps_im: [[0.0; 3]; 3],
+        eta: [[0.0; 6]; 6],
+        eta_s_eff: 0.0,
+        rho: 0.0,
+        mech_active: false,
+        elec_active: false,
+    };
 }
 
 /// Exact 2D `Plane::Stress` (`T_yy = 0`) electromechanical static condensation of `(C^E, e, eps^S)`.
@@ -447,22 +462,21 @@ pub fn resolve_domain_mats_with_u_domains(
     Ok(out)
 }
 
-/// Resolves per-cell [`PiezoCellMat`] entries for a [`SimplexMesh`] and validates domain data.
-pub fn resolve_piezo_mats_simplex(
-    mesh: &SimplexMesh,
+fn resolve_piezo_table_for_domains(
+    doms: &[i32],
     spec: &Problem,
     need_rho: bool,
-) -> Result<(BTreeMap<i32, PiezoCellMat>, Vec<PiezoCellMat>), String> {
-    let doms = mesh.domain_labels();
+    dim: usize,
+) -> Result<(BTreeMap<i32, PiezoCellMat>, DomainTable<PiezoCellMat>), String> {
     let conds = spec.conductor_domains();
     let by_dom = resolve_domain_mats_with_u_domains(
-        &doms,
+        doms,
         &spec.materials,
         &spec.inactive,
         &spec.u_domains,
         &conds,
         need_rho,
-        mesh.dim,
+        dim,
     )?;
     if !by_dom.values().any(|m| m.mech_active) {
         return Err(
@@ -470,6 +484,39 @@ pub fn resolve_piezo_mats_simplex(
                 .into(),
         );
     }
+    let table = DomainTable::from_map(by_dom.clone(), PiezoCellMat::EMPTY);
+    Ok((by_dom, table))
+}
+
+/// Resolves a per-domain [`PiezoCellMat`] table for a [`SimplexMesh`] without per-cell expansion.
+pub fn resolve_piezo_table_simplex(
+    mesh: &SimplexMesh,
+    spec: &Problem,
+    need_rho: bool,
+) -> Result<(BTreeMap<i32, PiezoCellMat>, DomainTable<PiezoCellMat>), String> {
+    let doms = mesh.domain_labels();
+    resolve_piezo_table_for_domains(&doms, spec, need_rho, mesh.dim)
+}
+
+/// Resolves a per-domain [`PiezoCellMat`] table for a [`MixedDiscretisation`] without per-cell expansion.
+pub fn resolve_piezo_table_mixed(
+    mixed: &MixedDiscretisation,
+    spec: &Problem,
+    need_rho: bool,
+) -> Result<(BTreeMap<i32, PiezoCellMat>, DomainTable<PiezoCellMat>), String> {
+    let mut doms = mixed.cell_labels.clone();
+    doms.sort_unstable();
+    doms.dedup();
+    resolve_piezo_table_for_domains(&doms, spec, need_rho, mixed.dim)
+}
+
+/// Resolves per-cell [`PiezoCellMat`] entries for a [`SimplexMesh`] and validates domain data.
+pub fn resolve_piezo_mats_simplex(
+    mesh: &SimplexMesh,
+    spec: &Problem,
+    need_rho: bool,
+) -> Result<(BTreeMap<i32, PiezoCellMat>, Vec<PiezoCellMat>), String> {
+    let (by_dom, _) = resolve_piezo_table_simplex(mesh, spec, need_rho)?;
     let mut cells: Vec<PiezoCellMat> = mesh.cell_labels.iter().map(|l| by_dom[l]).collect();
     apply_piezo_temp_curves(spec, &mesh.cell_labels, mesh.dim, &mut cells)?;
     Ok((by_dom, cells))
@@ -509,25 +556,7 @@ pub fn resolve_piezo_mats_mixed(
     spec: &Problem,
     need_rho: bool,
 ) -> Result<(BTreeMap<i32, PiezoCellMat>, Vec<PiezoCellMat>), String> {
-    let mut doms = mixed.cell_labels.clone();
-    doms.sort_unstable();
-    doms.dedup();
-    let conds = spec.conductor_domains();
-    let by_dom = resolve_domain_mats_with_u_domains(
-        &doms,
-        &spec.materials,
-        &spec.inactive,
-        &spec.u_domains,
-        &conds,
-        need_rho,
-        mixed.dim,
-    )?;
-    if !by_dom.values().any(|m| m.mech_active) {
-        return Err(
-            "coupled piezoelectric problem has no mechanically active solid domain (check `inactive` and `u_domains`)"
-                .into(),
-        );
-    }
+    let (by_dom, _) = resolve_piezo_table_mixed(mixed, spec, need_rho)?;
     let mut cells: Vec<PiezoCellMat> = mixed.cell_labels.iter().map(|l| by_dom[l]).collect();
     apply_piezo_temp_curves(spec, &mixed.cell_labels, mixed.dim, &mut cells)?;
     Ok((by_dom, cells))

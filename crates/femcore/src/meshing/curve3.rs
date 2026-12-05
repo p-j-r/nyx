@@ -10,7 +10,9 @@
 //! periodic twins locked together. Barsoum quarter-point (QP) cells intentionally satisfy `det J = 0` at the singular rim and are
 //! validated separately via `quad_rule_collapsed(8)` interior quadrature. Everything is decided deterministically (`ADR 11`).
 
-use crate::fem::{quad_rule_collapsed, CurvedTet};
+#[cfg(test)]
+use crate::fem::quad_rule_collapsed;
+use crate::fem::{quad_rule_collapsed_8, CurvedTet};
 use crate::mesh::cells::{CellMesh, CellType};
 use crate::mesh::SimplexMesh;
 use crate::meshing::mesher3d::Domain3;
@@ -103,10 +105,10 @@ fn collect_curved_candidates(
                     (pa[2] + pb[2]) / 2.0,
                 ];
                 let len = norm(sub(pb, pa));
-                if len == 0.0 || dom.edge_on_crease(pa, pb) {
+                if len == 0.0 {
                     return None;
                 }
-                let q = dom.project_edge(mid, pa, pb)?;
+                let q = dom.classify_and_project_edge(mid, pa, pb)?;
                 let off = norm(sub(q, mid));
                 (off > MIN_OFFSET * len
                     && off < MAX_OFFSET * len
@@ -596,18 +598,30 @@ pub(crate) fn relax_edge_nodes_periodic_with_qp(
         let ct = CurvedTet::new(x);
         certify_curved_tet_bernstein(&ct, MIN_SCALED_JACOBIAN)
     };
+    let mut edge_to_cells: Vec<Vec<usize>> = vec![Vec::new(); cand.len()];
+    for (k, (_, ids)) in curved_cells.iter().enumerate() {
+        for &e in ids.iter().flatten() {
+            edge_to_cells[e].push(k);
+        }
+    }
+    let mut cell_sj = vec![0.0f64; curved_cells.len()];
+    let mut active: Vec<usize> = (0..curved_cells.len()).collect();
+    let mut queued = vec![false; curved_cells.len()];
+
     const CERT_CHUNK: usize = 256;
     loop {
-        let failing: Vec<usize> = crate::par::chunk_map(
-            curved_cells.len().div_ceil(CERT_CHUNK),
-            curved_cells.len() > CERT_CHUNK && crate::par::threads() > 1,
+        let eval: Vec<(usize, bool, f64)> = crate::par::chunk_map(
+            active.len().div_ceil(CERT_CHUNK),
+            active.len() > CERT_CHUNK && crate::par::threads() > 1,
             |cid| {
                 let c0 = cid * CERT_CHUNK;
-                let c1 = (c0 + CERT_CHUNK).min(curved_cells.len());
-                (c0..c1)
-                    .filter(|&k| {
+                let c1 = (c0 + CERT_CHUNK).min(active.len());
+                active[c0..c1]
+                    .iter()
+                    .map(|&k| {
                         let (ci, ids) = &curved_cells[k];
-                        !cell_cert(*ci, ids, &level).0
+                        let (ok, sj) = cell_cert(*ci, ids, &level);
+                        (k, ok, sj)
                     })
                     .collect::<Vec<_>>()
             },
@@ -615,6 +629,13 @@ pub(crate) fn relax_edge_nodes_periodic_with_qp(
         .into_iter()
         .flatten()
         .collect();
+        let mut failing = Vec::new();
+        for (k, ok, sj) in eval {
+            cell_sj[k] = sj;
+            if !ok {
+                failing.push(k);
+            }
+        }
         if failing.is_empty() {
             break;
         }
@@ -629,7 +650,7 @@ pub(crate) fn relax_edge_nodes_periodic_with_qp(
         if bump.is_empty() {
             break;
         }
-        for e in bump {
+        for &e in &bump {
             level[e] += 1;
         }
         if !periodic_edge_parent.is_empty() {
@@ -639,9 +660,14 @@ pub(crate) fn relax_edge_nodes_periodic_with_qp(
                     if let Some((pe, _)) = periodic_edge_parent.get(ce) {
                         if let Some(&pi) = index.get(pe) {
                             let mx = level[ci].max(level[pi]);
-                            if level[ci] != mx || level[pi] != mx {
+                            if level[ci] != mx {
                                 level[ci] = mx;
+                                bump.insert(ci);
+                                changed = true;
+                            }
+                            if level[pi] != mx {
                                 level[pi] = mx;
+                                bump.insert(pi);
                                 changed = true;
                             }
                         }
@@ -651,6 +677,19 @@ pub(crate) fn relax_edge_nodes_periodic_with_qp(
                     break;
                 }
             }
+        }
+        active.clear();
+        for e in bump {
+            for &k in &edge_to_cells[e] {
+                if !queued[k] {
+                    queued[k] = true;
+                    active.push(k);
+                }
+            }
+        }
+        active.sort_unstable();
+        for &k in &active {
+            queued[k] = false;
         }
     }
 
@@ -701,10 +740,10 @@ pub(crate) fn relax_edge_nodes_periodic_with_qp(
     report.curved_edges = out.len();
     let mut min_sj = f64::INFINITY;
     let mut n_cells = 0;
-    for (ci, ids) in &curved_cells {
+    for (k, (_ci, ids)) in curved_cells.iter().enumerate() {
         if ids.iter().flatten().any(|&e| kept.contains_key(&cand[e].0)) {
             n_cells += 1;
-            min_sj = min_sj.min(cell_cert(*ci, ids, &level).1);
+            min_sj = min_sj.min(cell_sj[k]);
         }
     }
     report.curved_cells = n_cells;
@@ -973,7 +1012,7 @@ pub fn scaled_jacobian_min_interior_q8(mesh: &SimplexMesh, c: usize) -> f64 {
     if !det_s.is_finite() || det_s <= 0.0 {
         return 0.0;
     }
-    let rule = quad_rule_collapsed(8);
+    let rule = quad_rule_collapsed_8();
     let mut m = f64::INFINITY;
     for l in &rule.lam {
         m = m.min(ct.jacobian(&[l[0], l[1], l[2], l[3]]).1 / det_s);
@@ -1277,12 +1316,7 @@ fn collect_curved_candidates_with_complex3(
                 }
                 let q = match project_edge_from_complex3(c3, labels, labs, mid, pa, pb) {
                     Some(opt_q) => opt_q?,
-                    None => {
-                        if dom.edge_on_crease(pa, pb) {
-                            return None;
-                        }
-                        dom.project_edge(mid, pa, pb)?
-                    }
+                    None => dom.classify_and_project_edge(mid, pa, pb)?,
                 };
                 let off = norm(sub(q, mid));
                 (off > MIN_OFFSET * len

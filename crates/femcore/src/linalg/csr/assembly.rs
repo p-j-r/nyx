@@ -236,6 +236,353 @@ pub(super) fn assemble_sum_blocks<T: Scalar>(
     Csr::try_new(nrows, ncols, indptr, indices, values).expect("valid summed CSR")
 }
 
+/// Target local-element batch scratch budget (~4 MiB) so peak memory stays well below 2x
+/// final CSR size regardless of `NYX_THREADS`.
+const STATIC_BATCH_TARGET_BYTES: usize = 4 * 1024 * 1024;
+const STATIC_ROW_BANDS: usize = 16;
+
+/// Chooses a thread-count-independent cell batch size for bounded-memory static-pattern assembly.
+pub fn static_batch_cells<T>(max_nb: usize, n_mats_per_cell: usize) -> usize {
+    let bytes_per_cell = max_nb
+        .saturating_mul(max_nb)
+        .saturating_mul(std::mem::size_of::<T>())
+        .saturating_mul(n_mats_per_cell.max(1))
+        .max(1);
+    (STATIC_BATCH_TARGET_BYTES / bytes_per_cell).clamp(64, 1024)
+}
+
+/// Precomputed contiguous row bands partitioning a [`CsrPattern`] by nonzeros for lock-free,
+/// 0-ULP deterministic parallel scatter in ascending cell order.
+#[derive(Clone, Debug)]
+pub struct CsrRowBands {
+    pub row_bounds: Vec<usize>,
+    pub row_to_band: Vec<u8>,
+}
+
+impl CsrRowBands {
+    /// Partitions `0..pattern.nrows` into `<= 16` contiguous row bands with balanced nonzero counts.
+    pub fn new(pattern: &CsrPattern) -> Self {
+        let nrows = pattern.nrows;
+        let nnz = pattern.nnz();
+        if nrows == 0 {
+            return Self {
+                row_bounds: vec![0],
+                row_to_band: Vec::new(),
+            };
+        }
+        if nnz < 4096 || nrows < 64 {
+            return Self {
+                row_bounds: vec![0, nrows],
+                row_to_band: vec![0u8; nrows],
+            };
+        }
+        let n_bands = STATIC_ROW_BANDS.min(nrows);
+        let mut row_bounds = Vec::with_capacity(n_bands + 1);
+        row_bounds.push(0);
+        for b in 1..n_bands {
+            let target = (nnz * b) / n_bands;
+            let r = pattern.indptr[..=nrows].partition_point(|&off| off < target);
+            let r = r.min(nrows);
+            if r > *row_bounds.last().unwrap() {
+                row_bounds.push(r);
+            }
+        }
+        if *row_bounds.last().unwrap() < nrows {
+            row_bounds.push(nrows);
+        }
+        let actual_bands = row_bounds.len() - 1;
+        let mut row_to_band = vec![0u8; nrows];
+        for b in 0..actual_bands {
+            let b_u8 = u8::try_from(b).expect("band index fits u8");
+            for r in row_bounds[b]..row_bounds[b + 1] {
+                row_to_band[r] = b_u8;
+            }
+        }
+        Self {
+            row_bounds,
+            row_to_band,
+        }
+    }
+}
+
+/// Static CSR sparsity pattern (`nrows`, `ncols`, `indptr`, `indices`) with strictly increasing,
+/// deduplicated `u32` column indices in every row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsrPattern {
+    pub nrows: usize,
+    pub ncols: usize,
+    pub indptr: Vec<usize>,
+    pub indices: Vec<u32>,
+}
+
+impl CsrPattern {
+    #[inline]
+    pub fn nnz(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// Builds a static sparsity pattern directly from flattened symmetric block DOF slices.
+    pub fn from_symmetric_flat(
+        nrows: usize,
+        ncols: usize,
+        cell_dof_ptr: &[usize],
+        cell_dofs_flat: &[u32],
+    ) -> Self {
+        assert!(
+            nrows <= u32::MAX as usize && ncols <= u32::MAX as usize,
+            "CsrPattern dimensions ({nrows}, {ncols}) overflow u32"
+        );
+        let nc = cell_dof_ptr.len().saturating_sub(1);
+        if nc == 0 || nrows == 0 || ncols == 0 {
+            return Self {
+                nrows,
+                ncols,
+                indptr: vec![0usize; nrows + 1],
+                indices: Vec::new(),
+            };
+        }
+        Self::from_symmetric_indexed(nrows, ncols, nc, |ci| {
+            &cell_dofs_flat[cell_dof_ptr[ci]..cell_dof_ptr[ci + 1]]
+        })
+    }
+
+    /// Builds a static sparsity pattern from `nc` symmetric DOF slices `cell_dofs(ci)`.
+    pub fn from_symmetric_indexed<'a, F>(
+        nrows: usize,
+        ncols: usize,
+        nc: usize,
+        cell_dofs: F,
+    ) -> Self
+    where
+        F: Fn(usize) -> &'a [u32] + Sync,
+    {
+        assert!(
+            nrows <= u32::MAX as usize && ncols <= u32::MAX as usize,
+            "CsrPattern dimensions ({nrows}, {ncols}) overflow u32"
+        );
+        assert!(
+            nc <= u32::MAX as usize,
+            "CsrPattern cell count {nc} overflows u32"
+        );
+        if nc == 0 || nrows == 0 || ncols == 0 {
+            return Self {
+                nrows,
+                ncols,
+                indptr: vec![0usize; nrows + 1],
+                indices: Vec::new(),
+            };
+        }
+
+        let mut row_cell_ptr = vec![0usize; nrows + 1];
+        for ci in 0..nc {
+            for &d in cell_dofs(ci) {
+                let ru = d as usize;
+                assert!(
+                    ru < nrows && ru < ncols,
+                    "CsrPattern DOF {ru} out of bounds ({nrows}, {ncols})"
+                );
+                row_cell_ptr[ru + 1] += 1;
+            }
+        }
+        for r in 0..nrows {
+            row_cell_ptr[r + 1] += row_cell_ptr[r];
+        }
+        let total_inc = row_cell_ptr[nrows];
+        let mut next = row_cell_ptr[..nrows].to_vec();
+        let mut row_cell_idx = vec![0u32; total_inc];
+        for ci in 0..nc {
+            let ci_u32 = ci as u32;
+            for &d in cell_dofs(ci) {
+                let ru = d as usize;
+                row_cell_idx[next[ru]] = ci_u32;
+                next[ru] += 1;
+            }
+        }
+        drop(next);
+
+        const ROW_CHUNK: usize = 512;
+        let n_chunks = nrows.div_ceil(ROW_CHUNK);
+        let par = nrows > ROW_CHUNK && crate::par::threads() > 1;
+        let row_cell_ptr_ref = &row_cell_ptr;
+        let row_cell_idx_ref = &row_cell_idx;
+        let cell_dofs_ref = &cell_dofs;
+        let chunks: Vec<(Vec<usize>, Vec<u32>)> = crate::par::chunk_map(n_chunks, par, |cid| {
+            let r0 = cid * ROW_CHUNK;
+            let r1 = ((cid + 1) * ROW_CHUNK).min(nrows);
+            let mut counts = Vec::with_capacity(r1 - r0);
+            let mut idx = Vec::new();
+            let mut cols: Vec<u32> = Vec::new();
+            for r in r0..r1 {
+                cols.clear();
+                for &ci_u32 in &row_cell_idx_ref[row_cell_ptr_ref[r]..row_cell_ptr_ref[r + 1]] {
+                    cols.extend_from_slice(cell_dofs_ref(ci_u32 as usize));
+                }
+                cols.sort_unstable();
+                cols.dedup();
+                counts.push(cols.len());
+                idx.extend_from_slice(&cols);
+            }
+            (counts, idx)
+        });
+        drop(row_cell_ptr);
+        drop(row_cell_idx);
+
+        let total_nnz: usize = chunks.iter().map(|c| c.1.len()).sum();
+        let mut indptr = Vec::with_capacity(nrows + 1);
+        let mut indices = Vec::with_capacity(total_nnz);
+        indptr.push(0usize);
+        for (counts, idx) in chunks {
+            for cnt in counts {
+                indptr.push(indptr.last().unwrap() + cnt);
+            }
+            indices.extend(idx);
+        }
+        Self {
+            nrows,
+            ncols,
+            indptr,
+            indices,
+        }
+    }
+}
+
+/// Reusable temporary buffers for [`scatter_symmetric_batch`] so multi-batch assembly does
+/// zero per-batch heap allocations after warm-up.
+#[derive(Clone, Debug, Default)]
+pub struct StaticScatterScratch {
+    sorted_cols: Vec<(u32, u16)>,
+    col_offsets: Vec<usize>,
+    band_queues: Vec<Vec<(u32, u16, u32)>>,
+}
+
+/// Scatters a batch of dense symmetric-DOF cell matrices into `targets` over a static [`CsrPattern`]
+/// deterministically (ascending item order per disjoint row band -> 0-ULP invariant across threads).
+///
+/// * `items`: pairs `(dof_cell_id, mat_slot)` specifying which cell's DOFs (`cell_dofs(dof_cell_id)`)
+///   and which slice inside `mats[m][mat_ptrs[mat_slot]..]` belong to each active item in the batch.
+///   Items MUST be in the desired canonical summation order (normally ascending global cell index).
+/// * `mats`: `M` slices (matching `targets.len()`), each laid out as concatenated `nb * nb` row-major
+///   local blocks at `mat_ptrs[mat_slot]`.
+#[allow(clippy::too_many_arguments)]
+pub fn scatter_symmetric_batch<'a, T, F>(
+    pattern: &CsrPattern,
+    bands: &CsrRowBands,
+    targets: &mut [&mut [T]],
+    items: &[(usize, usize)],
+    cell_dofs: F,
+    mats: &[&[T]],
+    mat_ptrs: &[usize],
+    scratch: &mut StaticScatterScratch,
+) where
+    T: Scalar,
+    F: Fn(usize) -> &'a [u32] + Sync,
+{
+    assert_eq!(
+        targets.len(),
+        mats.len(),
+        "scatter_symmetric_batch targets/mats length mismatch"
+    );
+    if items.is_empty() || pattern.nrows == 0 || targets.is_empty() {
+        return;
+    }
+    let nnz = pattern.nnz();
+    for (m_idx, t) in targets.iter().enumerate() {
+        assert_eq!(
+            t.len(),
+            nnz,
+            "scatter_symmetric_batch target[{m_idx}] len {} != nnz {nnz}",
+            t.len()
+        );
+    }
+
+    let n_items = items.len();
+    scratch.sorted_cols.clear();
+    scratch.col_offsets.clear();
+    scratch.col_offsets.reserve(n_items + 1);
+    scratch.col_offsets.push(0);
+
+    let n_bands = bands.row_bounds.len() - 1;
+    if scratch.band_queues.len() != n_bands {
+        scratch.band_queues.resize_with(n_bands, Vec::new);
+    }
+    for q in &mut scratch.band_queues {
+        q.clear();
+    }
+
+    for (item_idx, &(dof_id, _mat_slot)) in items.iter().enumerate() {
+        let cdofs = cell_dofs(dof_id);
+        let nb = cdofs.len();
+        assert!(nb <= u16::MAX as usize, "cell DOF count {nb} overflows u16");
+        let start = scratch.sorted_cols.len();
+        for (c_local, &col_u32) in cdofs.iter().enumerate() {
+            scratch.sorted_cols.push((col_u32, c_local as u16));
+        }
+        scratch.sorted_cols[start..start + nb].sort_unstable();
+        scratch.col_offsets.push(scratch.sorted_cols.len());
+
+        let item_u32 = u32::try_from(item_idx).expect("batch item index overflows u32");
+        for (lr, &gr) in cdofs.iter().enumerate() {
+            let b = bands.row_to_band[gr as usize] as usize;
+            scratch.band_queues[b].push((item_u32, lr as u16, gr));
+        }
+    }
+
+    type BandTask<'a, T> = (usize, &'a [(u32, u16, u32)], Vec<&'a mut [T]>);
+
+    let mut rest: Vec<&mut [T]> = targets.iter_mut().map(|t| &mut **t).collect();
+    let mut band_tasks: Vec<BandTask<'_, T>> = Vec::with_capacity(n_bands);
+    for b in 0..n_bands {
+        let base_nnz = pattern.indptr[bands.row_bounds[b]];
+        let end_nnz = pattern.indptr[bands.row_bounds[b + 1]];
+        let len = end_nnz - base_nnz;
+        let mut slices = Vec::with_capacity(rest.len());
+        for r in &mut rest {
+            let whole = std::mem::take(r);
+            let (head, tail) = whole.split_at_mut(len);
+            slices.push(head);
+            *r = tail;
+        }
+        band_tasks.push((base_nnz, &scratch.band_queues[b], slices));
+    }
+
+    let sorted_cols = &scratch.sorted_cols;
+    let col_offsets = &scratch.col_offsets;
+    let par = n_bands > 1 && n_items >= 32 && crate::par::threads() > 1;
+    crate::par::for_each_mut(&mut band_tasks[..], par, |(base_nnz, queue, slices)| {
+        for &(item_u32, lr_u16, gr_u32) in *queue {
+            let item_idx = item_u32 as usize;
+            let (_dof_id, mat_slot) = items[item_idx];
+            let col_perm = &sorted_cols[col_offsets[item_idx]..col_offsets[item_idx + 1]];
+            let nb = col_perm.len();
+            if nb == 0 {
+                continue;
+            }
+            let lr = lr_u16 as usize;
+            let mat_row_off = mat_ptrs[mat_slot] + lr * nb;
+            let r = gr_u32 as usize;
+            let r_start = pattern.indptr[r];
+            let r_end = pattern.indptr[r + 1];
+            let row_cols = &pattern.indices[r_start..r_end];
+            let rel_start = r_start - *base_nnz;
+            let mut p = 0usize;
+            for &(col_u32, lc) in col_perm {
+                while row_cols[p] < col_u32 {
+                    p += 1;
+                }
+                debug_assert_eq!(row_cols[p], col_u32);
+                let idx_in_mat = mat_row_off + lc as usize;
+                let nz_pos = rel_start + p;
+                for m_idx in 0..slices.len() {
+                    let v = mats[m_idx][idx_in_mat];
+                    if v != T::ZERO {
+                        slices[m_idx][nz_pos] += v;
+                    }
+                }
+            }
+        }
+    });
+}
+
 impl<T: Scalar> Csr<T> {
     pub fn zeros(nrows: usize, ncols: usize) -> Self {
         let len = nrows.checked_add(1).expect("Csr::zeros nrows overflow");
@@ -400,6 +747,87 @@ impl<T: Scalar> Csr<T> {
     /// Entrywise conjugate (identity for real matrices).
     pub fn conj(&self) -> Csr<T> {
         self.map(|v| v.conj())
+    }
+
+    /// Builds a `Csr<T>` from an owned [`CsrPattern`] and assembled value array, compacting
+    /// exact `T::ZERO` entries in place with zero extra allocation when `drop_zeros` is true.
+    pub fn from_pattern(pattern: CsrPattern, mut values: Vec<T>, drop_zeros: bool) -> Self {
+        let CsrPattern {
+            nrows,
+            ncols,
+            mut indptr,
+            mut indices,
+        } = pattern;
+        assert_eq!(
+            values.len(),
+            indices.len(),
+            "Csr::from_pattern values length mismatch"
+        );
+        if drop_zeros && values.contains(&T::ZERO) {
+            let mut w = 0usize;
+            let mut prev_end = 0usize;
+            for r in 0..nrows {
+                let row_end = indptr[r + 1];
+                for k in prev_end..row_end {
+                    let v = values[k];
+                    if v != T::ZERO {
+                        indices[w] = indices[k];
+                        values[w] = v;
+                        w += 1;
+                    }
+                }
+                prev_end = row_end;
+                indptr[r + 1] = w;
+            }
+            indices.truncate(w);
+            values.truncate(w);
+        }
+        Self::try_new(nrows, ncols, indptr, indices, values).expect("valid CSR from CsrPattern")
+    }
+
+    /// Builds a `Csr<T>` borrowing `&CsrPattern` (used when multiple outputs share a pattern).
+    pub fn from_shared_pattern(pattern: &CsrPattern, values: Vec<T>, drop_zeros: bool) -> Self {
+        assert_eq!(
+            values.len(),
+            pattern.indices.len(),
+            "Csr::from_shared_pattern values length mismatch"
+        );
+        if !drop_zeros || !values.contains(&T::ZERO) {
+            return Self::try_new(
+                pattern.nrows,
+                pattern.ncols,
+                pattern.indptr.clone(),
+                pattern.indices.clone(),
+                values,
+            )
+            .expect("valid CSR from shared CsrPattern");
+        }
+        const COMPACT_ROW_CHUNK: usize = 512;
+        let nrows = pattern.nrows;
+        let n_chunks = nrows.div_ceil(COMPACT_ROW_CHUNK).max(1);
+        let par = nrows > COMPACT_ROW_CHUNK && crate::par::threads() > 1;
+        let blocks: Vec<SumBlock<T>> = crate::par::chunk_map(n_chunks, par, |cid| {
+            let r0 = cid * COMPACT_ROW_CHUNK;
+            let r1 = ((cid + 1) * COMPACT_ROW_CHUNK).min(nrows);
+            let mut counts = Vec::with_capacity(r1 - r0);
+            let mut idx = Vec::new();
+            let mut vals = Vec::new();
+            for r in r0..r1 {
+                let mut cnt = 0usize;
+                for k in pattern.indptr[r]..pattern.indptr[r + 1] {
+                    let v = values[k];
+                    if v != T::ZERO {
+                        idx.push(pattern.indices[k]);
+                        vals.push(v);
+                        cnt += 1;
+                    }
+                }
+                counts.push(cnt);
+            }
+            (counts, idx, vals)
+        });
+        drop(values);
+        assemble_sum_blocks(pattern.nrows, pattern.ncols, blocks)
     }
 }
 

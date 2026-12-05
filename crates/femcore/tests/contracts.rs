@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! Interface contracts of femcore (docs/architecture/adr/0019): what other crates, saved files and external hosts rely on, written down
-//! as tests that do not depend on frozen floating-point values (the golden files of `nyx-dfs`, `nyx-sms` and `nyx-ems` (`tests/golden`) do, see ADR 10).
+//! Interface contracts of femcore (`docs/knowledge/decisions/0019-versioned-contracts.md`): what other crates, saved files and external hosts rely on, written down
+//! as tests that do not depend on frozen floating-point values (the golden files of `nyx-dfs`, `nyx-sms` and `nyx-ems` (`tests/golden`) do, see decision `0010`).
 //!
-//! * `frames`: the constants and name tables of `section` (ADR 1).
-//! * `mesh`: label bases, node orders, no curved-node storage, the `.fmsh` version (ADRs 4, 5, 16, 18).
-//! * `kernel_stages`: the public stage functions (ADR 9).
+//! * `frames`: the constants and name tables of `section` (decision `0001`).
+//! * `mesh`: label bases, node orders, curved-node storage, the `.fmsh` version.
+//! * `kernel_stages`: the public stage functions.
 //!
 //! `NYX_WRITE_CONTRACT=1 cargo test --release -p femcore --test contracts` rewrites the exemplar. Do that only together with a bump of
-//! `docs/architecture/contracts/VERSIONS.md` and an ADR note (see ADR 19), never to silence a failure.
+//! `docs/architecture/contracts/VERSIONS.md` (see decision `0019`), never to silence a failure.
 mod common;
 
 use femcore::material::M3;
@@ -193,7 +193,6 @@ fn mesh_cells_are_positively_oriented_in_2d() {
 mod mixed {
     use femcore::adapt::work::simplex_to_adapt;
     use femcore::mesh::cells::CellMesh;
-    use femcore::mesh::SimplexMesh;
     use femcore::meshing::pml_box::{build_pml, PmlSpec};
 
     pub fn pml_cells() -> CellMesh<2> {
@@ -208,15 +207,16 @@ mod mixed {
         build_pml(&phys, &spec).unwrap().mesh
     }
 
-    pub fn split(cells: &CellMesh<2>) -> SimplexMesh {
-        SimplexMesh::from_cells_split(cells).unwrap().0
+    pub fn discretise(cells: &CellMesh<2>) -> femcore::mesh::MixedDiscretisation {
+        femcore::mesh::MixedDiscretisation::from_cell_mesh(cells).unwrap()
     }
 }
 
 #[test]
 fn mesh_domain_and_boundary_numbers_are_one_based_in_the_cell_mesh_and_the_split_mesh() {
-    // ADR 5 / ROUGH_SPOTS R09, resolved in phase 2 (ADR 32): one mesh type, domain and boundary numbers both from 1;
-    // `from_cells_split` copies them.
+    // ADR 5 / ROUGH_SPOTS R09, resolved cleanly with native MixedDiscretisation:
+    // domain and boundary numbers both start at 1; `MixedDiscretisation::from_cell_mesh` copies them,
+    // while `SimplexMesh::from_cells` strictly refuses non-simplex cells.
     use femcore::mesh::cells::CellType;
     let cells = mixed::pml_cells();
     assert!(
@@ -231,14 +231,16 @@ fn mesh_domain_and_boundary_numbers_are_one_based_in_the_cell_mesh_and_the_split
         cells.label.iter().all(|&d| d >= 1),
         "domain numbers start at 1 (0 is the exterior)"
     );
-    let mesh = mixed::split(&cells);
+    assert!(femcore::mesh::SimplexMesh::from_cells(&cells).is_err());
+    let mesh = mixed::discretise(&cells);
+    mesh.check().unwrap();
     let mut want: Vec<i32> = cells.facet_label.clone();
     want.sort_unstable();
     want.dedup();
     let mut got = mesh.boundary_labels();
     got.sort_unstable();
     got.dedup();
-    assert_eq!(got, want, "the split mesh keeps the boundary numbers");
+    assert_eq!(got, want, "the mixed mesh keeps the boundary numbers");
 }
 
 #[test]
@@ -257,22 +259,11 @@ fn mesh_quadrilaterals_are_counter_clockwise_and_split_exactly() {
         assert!(area2 > 0.0, "quad {c} is not counter-clockwise");
     }
     assert!(n_quads > 0);
-    // the split into triangles adds no vertex and fills the same area: the 1 x 1 plate with a 0.25 layer is 1.5 x 1.5
-    let mesh = mixed::split(&cells);
+    // the mixed discretisation keeps every vertex and exact area: the 1 x 1 plate with a 0.25 layer is 1.5 x 1.5
+    let mesh = mixed::discretise(&cells);
+    mesh.check().unwrap();
     assert_eq!(mesh.n_points(), cells.n_points());
-    let area: f64 = (0..mesh.n_cells())
-        .map(|c| {
-            let v = mesh.cell(c);
-            let p = |i: usize| {
-                (
-                    mesh.points[v[i] as usize * 2],
-                    mesh.points[v[i] as usize * 2 + 1],
-                )
-            };
-            0.5 * ((p(1).0 - p(0).0) * (p(2).1 - p(0).1) - (p(2).0 - p(0).0) * (p(1).1 - p(0).1))
-                .abs()
-        })
-        .sum();
+    let area: f64 = (0..cells.n_cells()).map(|c| cells.measure(c)).sum();
     assert!((area - 2.25).abs() < 1e-9, "area {area}");
 }
 
@@ -371,12 +362,9 @@ fn mesh_cell_model_matches_the_exemplar() {
         "cell_types": cell_types,
         "file": { "format": ".fmsh", "version": 2 },
         "solver_view": {
-            "type": "femcore::mesh::SimplexMesh (triangles or tetrahedra, edges, unknown numbering)",
-            "from": "SimplexMesh::from_cells_split(&CellMesh<D>)",
-            "quadrilateral_2d": "two triangles along the shorter diagonal",
-            "quadrilateral_facet_3d": "two triangles along the diagonal from the lowest-numbered vertex",
-            "hexahedron_prism_3d": "cone from the lowest-numbered vertex (SplitMode::Minimal) or centre vertices (SplitMode::Star)",
-            "vertices": "original ids unchanged, new vertices appended",
+            "mixed": "MixedDiscretisation::from_cell_mesh(&CellMesh<D>) (native Tri/Quad/Tet/Prism/Hex, edges, faces, unknown numbering)",
+            "simplex_only": "SimplexMesh::from_cells(&CellMesh<D>) (strict pure Tri/Tet; refuses Quad/Prism/Hex and Quad4 facets)",
+            "vertices": "original ids unchanged, no split vertices added",
             "labels": "copied"
         }
     });
@@ -685,13 +673,14 @@ fn mesh_geom3d_adaptive_and_structured_meshes_keep_the_label_map() {
     for plan in plans {
         let g = femcore::meshing::mesh_model(&m.list, &plan).unwrap();
         assert_eq!(g.labels, simple.labels, "{plan:?}");
-        let domains: std::collections::BTreeSet<i32> = g.mesh.cell_labels.iter().copied().collect();
+        let md = g.discretise_mixed().unwrap();
+        let domains: std::collections::BTreeSet<i32> = md.cell_labels.iter().copied().collect();
         assert_eq!(
             domains,
             g.labels.domains.iter().map(|d| d.id).collect(),
             "every region has cells: {plan:?}"
         );
-        let faces: std::collections::BTreeSet<i32> = g.mesh.facet_labels.iter().copied().collect();
+        let faces: std::collections::BTreeSet<i32> = md.facet_labels.iter().copied().collect();
         let sphere = g.boundary("air|ball");
         assert_eq!(sphere.len(), 1);
         assert!(
@@ -704,7 +693,7 @@ fn mesh_geom3d_adaptive_and_structured_meshes_keep_the_label_map() {
                 .all(|f| g.labels.boundaries.iter().any(|b| b.id == *f)),
             "no other number appears: {plan:?}"
         );
-        assert_eq!(g.mesh.dim, 3);
+        assert_eq!(md.dim, 3);
     }
 }
 
@@ -721,7 +710,7 @@ fn mesh_geom3d_structured_pml_keeps_the_physical_vertex_and_cell_numbers() {
     for p in ev.pml_regions() {
         skip[p.region as usize] = true;
     }
-    let (phys, _, _) = mesh_geom_3d_with(
+    let (phys, _) = mesh_geom_3d_with(
         ev,
         &GeomMeshOpts::new(0.5),
         &Sizes3 {
@@ -752,17 +741,27 @@ fn mesh_geom3d_structured_pml_keeps_the_physical_vertex_and_cell_numbers() {
         );
     }
     assert!(cells.n_cells() > nc && cells.n_points() > np);
-    let (split, _) = structured_pml_3d(phys.clone()).unwrap();
+    let (st, _) = structured_pml_3d(phys.clone()).unwrap();
     assert_eq!(
-        &split.mesh.points[..3 * np],
+        &st.mesh.points[..3 * np],
         &phys.mesh.points[..],
-        "the solver view keeps the physical vertices"
+        "the physical core keeps the physical vertices"
     );
     assert_eq!(
-        &split.mesh.cells[..4 * nc],
+        &st.mesh.cells[..4 * nc],
         &phys.mesh.cells[..],
         "and the physical cells, first and unchanged"
     );
+    let md = st.discretise_mixed().unwrap();
+    assert_eq!(
+        &md.points[..3 * np],
+        &phys.mesh.points[..],
+        "the native mixed view keeps the physical vertices"
+    );
+    for c in 0..nc {
+        assert_eq!(md.cell(c), phys.mesh.cell(c), "mixed cell {c}");
+    }
+    assert!(st.into_exchange_mesh().unwrap().discretise().is_err());
 }
 
 #[test]

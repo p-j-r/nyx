@@ -26,12 +26,18 @@ bytemuck = { version = "1", features = ["derive"], optional = true }
 # Krylov-Schur eigensolver through faer GEMM, which is much faster but picks FMA/blocking by CPU, so its last bits
 # can differ between machines (never between thread counts).
 portable-kernels = []
-# Opt-in hardware acceleration: pure-Rust wgpu + WGSL compute kernels for f32 SpMV, reductions, and AMG V-cycles.
+# Opt-in hardware acceleration: shared wgpu adapter discovery, device/queue context, and time-domain EM compute.
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# Opt-in GPU & device-abstracted linear algebra (device module + wgpu WGSL SpMV/reductions/GpuAmgF32).
+gpu-linalg = ["gpu"]
 # Opt-in upcoming-physics solvers (transient elastodynamics/ODEs `ts`, H(div) `ads`, rational Krylov `nleigs`,
 # contour CIRR, Chebyshev FSI, mixed-precision GMRES-IR, Schwarz DD, BSR/SymCsr, HODLR, and extra KSP variants).
 # Compiled and tested in Tier 2/3 CI; kept out of the default build until wired into physics crates.
 extra-solvers = []
+
+[[test]]
+name = "fr43_accel"
+required-features = ["gpu-linalg"]
 
 [[example]]
 name = "ts_bench"

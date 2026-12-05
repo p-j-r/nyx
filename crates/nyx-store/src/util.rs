@@ -239,6 +239,25 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
     format!("b3:{}", &blake3::hash(bytes).to_hex()[..32])
 }
 
+/// Streaming BLAKE3 hasher emitting the standard `b3:<32 hex>` prefix digest without intermediate buffers.
+#[derive(Clone, Default)]
+pub struct Blake3Hasher(blake3::Hasher);
+
+impl Blake3Hasher {
+    pub fn new() -> Self {
+        Self(blake3::Hasher::new())
+    }
+
+    #[inline]
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finalize_prefixed(self) -> String {
+        format!("b3:{}", &self.0.finalize().to_hex()[..32])
+    }
+}
+
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
     let f = std::fs::File::open(path)?;
     Ok(hash_reader(std::io::BufReader::new(f))?.1)

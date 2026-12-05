@@ -4,9 +4,8 @@
 //! `NYX_EXAMPLES`) and a blank simulation built from engine commands. An example is a project file like any other; nothing about a device is
 //! in the program.
 
-use nyx_engine::facade::physics::{PropDesc, PropKind};
 use nyx_engine::Engine;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -191,118 +190,7 @@ fn build_blank(
     study: Option<&str>,
     dim: BlankDim,
 ) -> Result<(), String> {
-    let mut call = |cmd: &str, args: Value| {
-        engine
-            .call(cmd, &args)
-            .map(|_| ())
-            .map_err(|e| format!("{cmd}: {e}"))
-    };
-    match dim {
-        BlankDim::TwoD => {
-            call(
-                "project_new",
-                json!({ "title": "New simulation", "dim": 2, "h": 0.05 }),
-            )?;
-            call(
-                "add_rect",
-                json!({ "name": "plate_box", "min": [0.0, 0.0], "max": [1.0, 1.0] }),
-            )?;
-            call(
-                "add_overlay",
-                json!({ "name": "regions", "regions": [{ "name": "plate", "input": "plate_box" }] }),
-            )?;
-        }
-        BlankDim::ThreeDSwept => {
-            call(
-                "project_new",
-                json!({ "title": "New simulation", "dim": 2, "h": 0.125 }),
-            )?;
-            call(
-                "add_rect",
-                json!({ "name": "plate_box", "min": [0.0, 0.0], "max": [1.0, 1.0] }),
-            )?;
-            call(
-                "add_overlay",
-                json!({ "name": "regions", "regions": [{ "name": "plate", "input": "plate_box" }] }),
-            )?;
-            call(
-                "set_mesh",
-                json!({ "sweep": [{ "thickness": 1.0, "n": 8 }] }),
-            )?;
-        }
-        BlankDim::ThreeDSolid => {
-            call(
-                "project_new",
-                json!({ "title": "New simulation", "dim": 3, "h": 0.125 }),
-            )?;
-            call(
-                "add_box",
-                json!({ "name": "plate_box", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] }),
-            )?;
-            call(
-                "add_overlay",
-                json!({ "name": "regions", "regions": [{ "name": "plate", "input": "plate_box" }] }),
-            )?;
-        }
-    }
-    let desc = engine
-        .call("describe_physics", &json!({ "physics": physics }))
-        .map_err(|e| e.to_string())?;
-    let studies = desc["studies"].as_array().cloned().unwrap_or_default();
-    // a 3D electromagnetic problem is a cavity, a 2D one a waveguide cross-section: pick the first study that runs in this space
-    let want = match dim {
-        BlankDim::TwoD => "two",
-        BlankDim::ThreeDSwept | BlankDim::ThreeDSolid => "three",
-    };
-    let chosen_study = match study.filter(|s| !s.is_empty()) {
-        Some(s) => s.to_string(),
-        None => studies
-            .iter()
-            .find(|s| matches!(s["dims"].as_str(), Some(d) if d == want || d == "both"))
-            .or_else(|| studies.first())
-            .and_then(|s| s["kind"].as_str())
-            .ok_or("this physics lists no study")?
-            .to_string(),
-    };
-    let mut params = serde_json::Map::new();
-    for p in studies
-        .iter()
-        .filter(|s| s["kind"] == chosen_study.as_str())
-        .flat_map(|s| s["params"].as_array().cloned().unwrap_or_default())
-    {
-        // a required parameter has no usable default; give it the value the old window started with
-        if p["required"] == true {
-            let name = p["name"].as_str().unwrap_or_default().to_string();
-            let v = match name.as_str() {
-                "freq" | "f_search" => json!(10e9),
-                _ => p["kind"]["default"].clone(),
-            };
-            params.insert(name, v);
-        }
-    }
-    engine
-        .call("add_physics", &json!({ "physics": physics, "study": chosen_study, "study_params": params, "order": 2 }))
-        .map_err(|e| format!("add_physics: {e}"))?;
-    let props: Vec<PropDesc> = serde_json::from_value(desc["properties"].clone())
-        .map_err(|e| format!("properties: {e}"))?;
-    let mut mat = serde_json::Map::new();
-    for p in props {
-        if matches!(p.kind, PropKind::Matrix3x6 | PropKind::Dispersive) {
-            continue;
-        }
-        if !p.needed_by.is_empty() && !p.needed_by.iter().any(|s| s == &chosen_study) {
-            continue;
-        }
-        let v = p.default.unwrap_or_else(|| typical(&p.name));
-        mat.insert(p.name, json!(v));
-    }
-    engine
-        .call(
-            "set_material",
-            &json!({ "physics": physics, "region": "plate", "material": Value::Object(mat) }),
-        )
-        .map_err(|e| format!("set_material: {e}"))?;
-    Ok(())
+    crate::tamagotchi::build_blank_critter(engine, physics, study, dim)
 }
 
 /// Builds a blank simulation project JSON value for `physics`, `study` (empty picks the default study for `dim`), and `dim`.
@@ -367,11 +255,13 @@ mod tests {
         assert_eq!(v["geometry"]["dim"], 3);
         let features = v["geometry"]["features"].as_array().unwrap();
         assert!(features.iter().any(|f| f["op"].get("Box").is_some()));
+        assert!(features.iter().any(|f| f["op"].get("Cone").is_some()));
+        assert!(features.iter().any(|f| f["op"].get("Torus").is_some()));
         assert!(features.iter().any(|f| f["op"].get("Overlay").is_some()));
         assert!(v["mesh"].get("sweep").is_none());
         let phys = &v["physics"][0];
         assert_eq!(phys["study"]["kind"], "electrostatic");
-        let mat = phys["materials"]["plate"].as_object().unwrap();
+        let mat = phys["materials"]["body"].as_object().unwrap();
         assert!(mat.contains_key("eps_r"));
         assert!(
             !mat.contains_key("k"),

@@ -61,6 +61,16 @@ pub enum Sheet {
     Feedback,
 }
 
+/// CTA state shown under scatter plots when clicking a point whose stored fields are absent (e.g. 3D sweep point).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewMissCta {
+    pub label: String,
+    pub run_id: Option<String>,
+    pub sweep: Option<(u64, usize)>,
+    pub mode_idx: usize,
+}
+
+/// The workflow tab state (`K2`).
 pub struct OpenWf {
     pub id: String,
     pub dir: Option<WorkflowDir>,
@@ -103,6 +113,7 @@ pub struct OpenWf {
     pub undo: HashMap<String, Vec<String>>,
     pub redo: HashMap<String, Vec<String>>,
     pub undo_head: Option<String>,
+    pub undo_head_key: Option<String>,
     /// Nyx v0.5 calm instrument shell state (`calm.rs`)
     pub drawer_open: bool,
     pub drawer_tucked: bool,
@@ -112,6 +123,9 @@ pub struct OpenWf {
     pub subcard_pos: Option<egui::Pos2>,
     pub split_results: bool,
     pub parked_regions: BTreeSet<String>,
+    pub run_sweep_map: HashMap<String, (u64, usize)>,
+    pub preview_miss_cta: Option<PreviewMissCta>,
+    pub picker: crate::picker::PickerState,
 }
 
 impl OpenWf {
@@ -156,6 +170,7 @@ impl OpenWf {
             undo: HashMap::new(),
             redo: HashMap::new(),
             undo_head: None,
+            undo_head_key: None,
             drawer_open: true,
             drawer_tucked: false,
             overview_open: false,
@@ -164,6 +179,9 @@ impl OpenWf {
             subcard_pos: None,
             split_results: false,
             parked_regions: BTreeSet::new(),
+            run_sweep_map: HashMap::new(),
+            preview_miss_cta: None,
+            picker: Default::default(),
         }
     }
 
@@ -187,8 +205,11 @@ impl OpenWf {
             self.runs_bad = bad;
             self.selected
                 .retain(|s| self.runs.iter().any(|r| &r.id == s));
+            self.run_sweep_map
+                .retain(|rid, _| self.runs.iter().any(|r| &r.id == rid));
         } else {
             self.runs.clear();
+            self.run_sweep_map.clear();
         }
     }
 }
@@ -694,6 +715,7 @@ impl App {
     pub fn clear_live_model(&mut self) {
         self.shell.loaded = None;
         self.shell.live_run = None;
+        self.live_preview_backup = None;
         self.engine.set_project(nyx_engine::Project::new("", 2));
         self.doc = crate::state::Doc::default();
         self.results.clear();
@@ -701,6 +723,8 @@ impl App {
         self.show_results = false;
         self.geom_edit = self.engine.project().geometry.clone();
         self.mesh_edit = self.engine.project().mesh.clone();
+        self.edit_revision = self.edit_revision.wrapping_add(1);
+        self.undo_last_checked = None;
         self.geom_ui = Default::default();
         self.feedback.reset();
         self.bc_labels.clear();
@@ -841,6 +865,7 @@ impl App {
 
     /// The engine has a new project (opened, or made): the window takes over its geometry and settings and meshes it.
     fn adopt_project(&mut self) {
+        self.live_preview_backup = None;
         self.doc = crate::state::Doc::default();
         self.results.clear();
         self.current = None;
@@ -997,10 +1022,12 @@ impl App {
                     self.adopt_project();
                     let h = spec_key(&spec);
                     let spec_now = self.spec_json().unwrap_or(spec);
+                    let head_key = spec_key(&spec_now);
                     let mut restored_cache = HashMap::new();
                     if let Some(w) = self.shell.open.get_mut(wid) {
                         w.last_hash = h;
                         w.load_error = None;
+                        w.undo_head_key = Some(head_key);
                         w.undo_head = Some(spec_now);
                         restored_cache = w.study_params_cache.get(eid).cloned().unwrap_or_default();
                     }
@@ -1031,8 +1058,9 @@ impl App {
                 let h = spec_key(&spec_now);
                 let mut restored_cache = HashMap::new();
                 if let Some(w) = self.shell.open.get_mut(wid) {
-                    w.last_hash = h;
+                    w.last_hash = h.clone();
                     w.load_error = None;
+                    w.undo_head_key = (!spec_now.is_empty()).then_some(h);
                     w.undo_head = (!spec_now.is_empty()).then_some(spec_now);
                     w.notes = w.dir.as_ref().map(|d| d.notes()).unwrap_or_default();
                     restored_cache = w.study_params_cache.get(eid).cloned().unwrap_or_default();
@@ -1246,32 +1274,63 @@ impl App {
         if self.shell.page != Page::Workflow(wid.clone()) {
             return;
         }
-        if self
+        let Some(has_head) = self
             .shell
             .open
             .get(&wid)
-            .is_none_or(|w| w.load_error.is_some() || w.exp != eid)
+            .filter(|w| w.load_error.is_none() && w.exp == eid)
+            .map(|w| w.undo_head.is_some())
+        else {
+            return;
+        };
+        if has_head
+            && self
+                .undo_last_checked
+                .as_ref()
+                .is_some_and(|(cw, ce, rev, geom, mesh)| {
+                    cw == &wid
+                        && ce == &eid
+                        && *rev == self.edit_revision
+                        && geom == &self.geom_edit
+                        && mesh == &self.mesh_edit
+                })
         {
             return;
         }
+        #[cfg(test)]
+        self.undo_spec_json_count
+            .set(self.undo_spec_json_count.get() + 1);
         let Ok(spec) = self.spec_json() else { return };
+        self.undo_last_checked = Some((
+            wid.clone(),
+            eid.clone(),
+            self.edit_revision,
+            self.geom_edit.clone(),
+            self.mesh_edit.clone(),
+        ));
         let Some(w) = self.shell.open.get_mut(&wid) else {
             return;
         };
-        match w.undo_head.as_deref() {
+        let next_key = spec_key(&spec);
+        match w.undo_head.take() {
             None => {
                 w.undo_head = Some(spec);
+                w.undo_head_key = Some(next_key);
             }
             Some(prev) => {
-                if spec_key(&spec) != spec_key(prev) {
-                    let prev_owned = prev.to_string();
+                let prev_key = w.undo_head_key.take().unwrap_or_else(|| spec_key(&prev));
+                if next_key != prev_key {
                     let stack = w.undo.entry(eid.clone()).or_default();
-                    stack.push(prev_owned);
+                    stack.push(prev);
                     while stack.len() > 50 {
                         stack.remove(0);
                     }
                     w.redo.entry(eid).or_default().clear();
                     w.undo_head = Some(spec);
+                    w.undo_head_key = Some(next_key);
+                } else {
+                    w.undo_head = Some(prev);
+                    w.undo_head_key = Some(prev_key);
                 }
             }
         }
@@ -1304,6 +1363,7 @@ impl App {
             if let Some(cur_spec) = cur {
                 w.redo.entry(eid.clone()).or_default().push(cur_spec);
             }
+            w.undo_head_key = Some(spec_key(&prev));
             w.undo_head = Some(prev.clone());
             prev
         };
@@ -1356,6 +1416,7 @@ impl App {
                     u.remove(0);
                 }
             }
+            w.undo_head_key = Some(spec_key(&next));
             w.undo_head = Some(next.clone());
             next
         };
@@ -1430,7 +1491,8 @@ impl App {
                             self.rules_dirty = true;
                             let h = spec_key(&text);
                             if let Some(w) = self.shell.open.get_mut(&wid) {
-                                w.last_hash = h;
+                                w.last_hash = h.clone();
+                                w.undo_head_key = Some(h);
                                 w.undo_head = Some(text);
                             }
                             self.shell.loaded = Some((wid.clone(), eid));
@@ -1598,9 +1660,11 @@ impl App {
         let id = id.to_string();
         let spec = self.spec_json().unwrap_or_default();
         if let Some(w) = self.shell.open.get_mut(&id) {
+            let h = spec_key(&spec);
             w.spec0 = spec.clone();
             w.draft_spec = spec.clone();
-            w.last_hash = spec_key(&spec);
+            w.last_hash = h.clone();
+            w.undo_head_key = (!spec.is_empty()).then_some(h);
             w.undo_head = (!spec.is_empty()).then_some(spec);
         }
         self.shell.loaded = Some((id.clone(), "e1".into()));
@@ -1702,6 +1766,22 @@ impl App {
         }
     }
 
+    fn doc_mesh_hash_and_cells(&self) -> (Option<String>, Option<u64>) {
+        self.doc
+            .mesh
+            .as_deref()
+            .map(|m| {
+                let hash = self
+                    .doc
+                    .model
+                    .as_deref()
+                    .map(|md| md.canonical_blake3().to_string())
+                    .unwrap_or_else(|| nyx_engine::vvuq_report::canonical_mixed_mesh_blake3(m));
+                (Some(hash), Some(m.n_cells() as u64))
+            })
+            .unwrap_or((None, None))
+    }
+
     /// A solve finished well: writes its run record (the context `rc` was taken when the solve was taken) and keeps the log with it. Returns the run.
     pub fn record_ok(
         &mut self,
@@ -1711,17 +1791,7 @@ impl App {
     ) -> Option<LiveRun> {
         let (wf_id, exp) = (rc.wf_id.clone(), rc.exp.clone());
         let (_, study) = Self::physics_and_study_of(&rc.spec_json);
-        let (mesh_hash, mesh_cells) = self
-            .doc
-            .mesh
-            .as_deref()
-            .map(|m| {
-                (
-                    Some(nyx_engine::vvuq_report::canonical_mesh_blake3(m)),
-                    Some(m.n_cells() as u64),
-                )
-            })
-            .unwrap_or((None, None));
+        let (mesh_hash, mesh_cells) = self.doc_mesh_hash_and_cells();
         let rec = RunRecord {
             sec: res.seconds,
             status: RunStatus::Ok,
@@ -1812,17 +1882,7 @@ impl App {
             return;
         };
         let (physics, study) = Self::physics_and_study_of(&rc.spec_json);
-        let (mesh_hash, mesh_cells) = self
-            .doc
-            .mesh
-            .as_deref()
-            .map(|m| {
-                (
-                    Some(nyx_engine::vvuq_report::canonical_mesh_blake3(m)),
-                    Some(m.n_cells() as u64),
-                )
-            })
-            .unwrap_or((None, None));
+        let (mesh_hash, mesh_cells) = self.doc_mesh_hash_and_cells();
         let rec = RunRecord {
             sec: rc.started.elapsed().as_secs_f64(),
             status,
@@ -2088,13 +2148,23 @@ impl App {
                 });
         }
         self.render_bottom_toasts(&ctx);
+        let needs_fast_repaint = self.shell.run.is_some()
+            || self.job.is_some()
+            || !self.exports.is_empty()
+            || (self.shell.loaded.is_some()
+                && (self.geometry_dirty
+                    || ctx.input(|i| !i.events.is_empty() || i.pointer.any_down())));
         if self.shell.last_tick.elapsed() > Duration::from_millis(1200) {
             self.shell.last_tick = Instant::now();
             if !ctx.input(|i| i.pointer.any_down()) && self.shell.run.is_none() {
                 self.flush();
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(1200));
+        if needs_fast_repaint {
+            ctx.request_repaint_after(Duration::from_millis(1200));
+        } else if self.shell.open.values().any(|w| w.workflow_lock.is_some()) {
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
     }
 
     fn refresh_workflow_locks(&mut self) {
@@ -2136,7 +2206,12 @@ impl App {
             return;
         };
         let focused = ctx.input(|i| i.focused);
-        if !focused && self.shell.last_open_req_poll.elapsed() < Duration::from_secs(1) {
+        let interval = if focused {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(5)
+        };
+        if self.shell.last_open_req_poll.elapsed() < interval {
             return;
         }
         self.shell.last_open_req_poll = Instant::now();

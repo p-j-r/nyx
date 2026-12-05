@@ -747,15 +747,21 @@ fn c3_apply(m: &C3, v: [C; 3]) -> [C; 3] {
 pub(crate) fn contrast_cells(
     mesh: &Discretisation,
     spec: &ExcitationSpec,
-    eps: &[C3],
-    mu_inv: &[C3],
+    eps: femcore::props::CellRef<'_, C3>,
+    mu_inv: femcore::props::CellRef<'_, C3>,
     pml_cells: &[bool],
 ) -> Vec<usize> {
     (0..mesh.n_cells())
         .filter(|&ci| {
             !pml_cells.get(ci).copied().unwrap_or(false)
                 && (spec.domains.is_empty() || spec.domains.contains(&mesh.cell_labels[ci]))
-                && contrast(&eps[ci], &mu_inv[ci], spec.eps_bg, spec.mu_bg).2
+                && contrast(
+                    eps.get_cell(&mesh.cell_labels, ci),
+                    mu_inv.get_cell(&mesh.cell_labels, ci),
+                    spec.eps_bg,
+                    spec.mu_bg,
+                )
+                .2
         })
         .collect()
 }
@@ -799,6 +805,26 @@ pub fn assemble_scattered_rhs(
     mu_inv: &[C3],
     pml_cells: &[bool],
 ) -> Result<Vec<C>, String> {
+    assemble_scattered_rhs_ref(
+        mesh,
+        ned,
+        spec,
+        prep,
+        femcore::props::CellRef::Slice(eps),
+        femcore::props::CellRef::Slice(mu_inv),
+        pml_cells,
+    )
+}
+
+pub(crate) fn assemble_scattered_rhs_ref(
+    mesh: &Discretisation,
+    ned: &Ned3,
+    spec: &ExcitationSpec,
+    prep: &PreparedExcitation,
+    eps: femcore::props::CellRef<'_, C3>,
+    mu_inv: femcore::props::CellRef<'_, C3>,
+    pml_cells: &[bool],
+) -> Result<Vec<C>, String> {
     let geo = geometry(mesh);
     let cells = contrast_cells(mesh, spec, eps, mu_inv, pml_cells);
     if let Some(pos) = prep.dipole_position() {
@@ -817,7 +843,12 @@ pub fn assemble_scattered_rhs(
             let mut out = Vec::new();
             let (mut w, mut cu) = (Vec::new(), Vec::new());
             for &ci in chunks[kc] {
-                let (de, dm, _) = contrast(&eps[ci], &mu_inv[ci], spec.eps_bg, spec.mu_bg);
+                let (de, dm, _) = contrast(
+                    eps.get_cell(&mesh.cell_labels, ci),
+                    mu_inv.get_cell(&mesh.cell_labels, ci),
+                    spec.eps_bg,
+                    spec.mu_bg,
+                );
                 let gid = ned.key_pairs(mesh, ci);
                 let nb = ned.nb();
                 let mut fe = vec![c(0.0, 0.0); nb];
@@ -832,8 +863,9 @@ pub fn assemble_scattered_rhs(
                         fe[s] += (we * k02 - wc) * qp.wq;
                     }
                 }
+                let cdofs = ned.cell_dofs(ci);
                 for s in 0..nb {
-                    out.push((ned.cell_dofs[ci][s], fe[s]));
+                    out.push((cdofs[s] as usize, fe[s]));
                 }
             }
             out
@@ -857,6 +889,7 @@ pub fn assemble_scattered_rhs(
 /// * $P_{\text{ext}} = -\tfrac{\omega\varepsilon_0}{2}\operatorname{Im}\int_{\Omega_{\text{scat}}} \mathbf{E}_{\text{inc}}^*\cdot\Delta\varepsilon\,\mathbf{E}\,dV -
 ///   \tfrac{\omega\mu_0}{2}\operatorname{Im}\int \mathbf{H}_{\text{inc}}^*\cdot\Delta\mu\,\mathbf{H}\,dV$ (work of the incident field on
 ///   the induced polarization currents; the optical theorem gives $P_{\text{sca}} = P_{\text{ext}} - P_{\text{abs}}$).
+#[allow(clippy::too_many_arguments)]
 pub fn excitation_volume_powers(
     mesh: &Discretisation,
     ned: &Ned3,
@@ -864,6 +897,29 @@ pub fn excitation_volume_powers(
     prep: &PreparedExcitation,
     eps: &[C3],
     mu_inv: &[C3],
+    pml_cells: &[bool],
+    x_scat_full: &[C],
+) -> (f64, f64) {
+    excitation_volume_powers_ref(
+        mesh,
+        ned,
+        spec,
+        prep,
+        femcore::props::CellRef::Slice(eps),
+        femcore::props::CellRef::Slice(mu_inv),
+        pml_cells,
+        x_scat_full,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn excitation_volume_powers_ref(
+    mesh: &Discretisation,
+    ned: &Ned3,
+    spec: &ExcitationSpec,
+    prep: &PreparedExcitation,
+    eps: femcore::props::CellRef<'_, C3>,
+    mu_inv: femcore::props::CellRef<'_, C3>,
     pml_cells: &[bool],
     x_scat_full: &[C],
 ) -> (f64, f64) {
@@ -875,7 +931,8 @@ pub fn excitation_volume_powers(
         is_contrast[ci] = true;
     }
     let lossy = |ci: usize| -> bool {
-        eps[ci].iter().flatten().any(|z| z.im.abs() > 0.0) || mu_inv[ci].iter().flatten().any(|z| z.im.abs() > 0.0)
+        eps.get_cell(&mesh.cell_labels, ci).iter().flatten().any(|z| z.im.abs() > 0.0)
+            || mu_inv.get_cell(&mesh.cell_labels, ci).iter().flatten().any(|z| z.im.abs() > 0.0)
     };
     let cells: Vec<usize> = (0..mesh.n_cells())
         .filter(|&ci| !pml_cells.get(ci).copied().unwrap_or(false) && (is_contrast[ci] || lossy(ci)))
@@ -888,13 +945,16 @@ pub fn excitation_volume_powers(
             for &ci in chunks[kc] {
                 let gid = ned.key_pairs(mesh, ci);
                 let nb = ned.nb();
-                let (de, _, _) = contrast(&eps[ci], &mu_inv[ci], spec.eps_bg, spec.mu_bg);
+                let ep_ci = eps.get_cell(&mesh.cell_labels, ci);
+                let mu_ci = mu_inv.get_cell(&mesh.cell_labels, ci);
+                let (de, _, _) = contrast(ep_ci, mu_ci, spec.eps_bg, spec.mu_bg);
+                let cdofs = ned.cell_dofs(ci);
                 for qp in cell_quadrature(mesh, &geo, ci) {
                     basis3_keyed(ned.order, &qp.lam, &qp.g, &gid, &mut w, &mut cu);
                     let mut es = [c(0.0, 0.0); 3];
                     let mut cs = [c(0.0, 0.0); 3];
                     for s in 0..nb {
-                        let coef = x_scat_full[ned.cell_dofs[ci][s]];
+                        let coef = x_scat_full[cdofs[s] as usize];
                         for k in 0..3 {
                             es[k] += coef * w[s][k];
                             cs[k] += coef * cu[s][k];
@@ -904,9 +964,9 @@ pub fn excitation_volume_powers(
                     let e_tot = add_c(es, e_inc);
                     let curl_tot = add_c(cs, curl_inc);
                     // absorption: electric and magnetic loss of the total field
-                    let ee = c3_apply(&eps[ci], e_tot);
+                    let ee = c3_apply(ep_ci, e_tot);
                     let q_e = e_tot[0].conj() * ee[0] + e_tot[1].conj() * ee[1] + e_tot[2].conj() * ee[2];
-                    let mc = c3_apply(&mu_inv[ci], curl_tot);
+                    let mc = c3_apply(mu_ci, curl_tot);
                     let q_m = curl_tot[0].conj() * mc[0] + curl_tot[1].conj() * mc[1] + curl_tot[2].conj() * mc[2];
                     // Im(curl^H mu_inv curl)/(omega mu0) = omega mu0 mu''|H|^2 (for mu = mu' - i mu'')
                     p_abs += (-0.5 * omega * EPS0 * q_e.im + 0.5 * q_m.im / (omega * MU0)) * qp.wq;
@@ -915,7 +975,7 @@ pub fn excitation_volume_powers(
                         let q = e_inc[0].conj() * dee[0] + e_inc[1].conj() * dee[1] + e_inc[2].conj() * dee[2];
                         let mut ext = -0.5 * omega * EPS0 * q.im;
                         // magnetic contrast (isotropic mu = 1 / mu_inv[0][0])
-                        let mu_c = c(1.0, 0.0) / mu_inv[ci][0][0];
+                        let mu_c = c(1.0, 0.0) / mu_ci[0][0];
                         let dmu = mu_c - c(spec.mu_bg, 0.0);
                         if dmu.norm() > 1e-12 {
                             // H = i curl E / (omega mu0 mu)

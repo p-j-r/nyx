@@ -13,10 +13,14 @@
 //!   harmonic Laplacian solves, plus mesh displacement and exact affine simplex shape derivatives.
 
 use crate::fem::{geometry, Geometry};
+use crate::fem_mixed::{
+    lagrange_shape_into, quad_rules_mixed_table, IsoparametricCell, LagrangeSpace,
+};
 use crate::linalg::csr::{Coo, RCsr as Csr};
 use crate::linalg::driver::DirectSolver;
 use crate::linalg::scalar::C64;
 use crate::mesh::cells::CellMesh;
+use crate::mesh::mixed::MixedDiscretisation;
 use crate::mesh::{Mesh, SimplexMesh};
 use crate::section::{wafer_axes, wafer_point};
 use geom::complex::FaceGeom;
@@ -45,17 +49,47 @@ use std::collections::{BTreeMap, BTreeSet};
 /// * [`Self::pullback_gradient`] applies the exact Euclidean transpose `F^T g = B^T H^-1 A_avg^T g`
 ///   reusing the single cached Cholesky factorisation of `H`.
 pub struct HelmholtzFilter {
-    dim: usize,
     n_mesh_cells: usize,
     filter_radius: f64,
     design_cells: Vec<usize>,
     cell_volumes: Vec<f64>,
+    cell_vert_offsets: Vec<usize>,
     cell_local_verts: Vec<usize>,
+    cell_lumped_weights: Vec<f64>,
     n_active_verts: usize,
     solver: Option<DirectSolver<f64>>,
 }
 
 impl HelmholtzFilter {
+    fn validate_filter_args(
+        dim: usize,
+        filter_radius: f64,
+        n_mesh_cells: usize,
+        cell_labels: &[i32],
+        design_domains: Option<&[i32]>,
+    ) -> Result<Vec<usize>, String> {
+        if dim != 2 && dim != 3 {
+            return Err(format!(
+                "HelmholtzFilter requires a 2D or 3D mesh, got dim = {dim}"
+            ));
+        }
+        if !filter_radius.is_finite() || filter_radius < 0.0 {
+            return Err(format!(
+                "HelmholtzFilter filter_radius must be finite and non-negative, got {filter_radius}"
+            ));
+        }
+        let design_cells: Vec<usize> = match design_domains {
+            Some(doms) => (0..n_mesh_cells)
+                .filter(|&c| doms.contains(&cell_labels[c]))
+                .collect(),
+            None => (0..n_mesh_cells).collect(),
+        };
+        if design_cells.is_empty() {
+            return Err("HelmholtzFilter design domain contains zero mesh cells".into());
+        }
+        Ok(design_cells)
+    }
+
     /// Builds and factorises the Helmholtz PDE density filter on `mesh`.
     ///
     /// When `design_domains` is `Some(labels)`, only cells carrying one of `labels` participate in
@@ -66,27 +100,14 @@ impl HelmholtzFilter {
         filter_radius: f64,
         design_domains: Option<&[i32]>,
     ) -> Result<Self, String> {
-        if mesh.dim != 2 && mesh.dim != 3 {
-            return Err(format!(
-                "HelmholtzFilter requires a 2D or 3D mesh, got dim = {}",
-                mesh.dim
-            ));
-        }
-        if !filter_radius.is_finite() || filter_radius < 0.0 {
-            return Err(format!(
-                "HelmholtzFilter filter_radius must be finite and non-negative, got {filter_radius}"
-            ));
-        }
         let n_mesh_cells = mesh.n_cells();
-        let design_cells: Vec<usize> = match design_domains {
-            Some(doms) => (0..n_mesh_cells)
-                .filter(|&c| doms.contains(&mesh.cell_labels[c]))
-                .collect(),
-            None => (0..n_mesh_cells).collect(),
-        };
-        if design_cells.is_empty() {
-            return Err("HelmholtzFilter design domain contains zero mesh cells".into());
-        }
+        let design_cells = Self::validate_filter_args(
+            mesh.dim,
+            filter_radius,
+            n_mesh_cells,
+            &mesh.cell_labels,
+            design_domains,
+        )?;
 
         let geo = geometry(mesh);
         let d = mesh.dim;
@@ -119,21 +140,29 @@ impl HelmholtzFilter {
             global_to_local[gv] = li;
         }
 
+        let mut cell_vert_offsets = Vec::with_capacity(design_cells.len() + 1);
+        cell_vert_offsets.push(0);
         let mut cell_local_verts = Vec::with_capacity(design_cells.len() * nloc);
-        for &c in &design_cells {
+        let mut cell_lumped_weights = Vec::with_capacity(design_cells.len() * nloc);
+        let inv_nloc = 1.0 / nloc as f64;
+        for (idx, &c) in design_cells.iter().enumerate() {
+            let w = cell_volumes[idx] * inv_nloc;
             for &vid in mesh.cell(c) {
                 cell_local_verts.push(global_to_local[vid as usize]);
+                cell_lumped_weights.push(w);
             }
+            cell_vert_offsets.push(cell_local_verts.len());
         }
 
         if filter_radius == 0.0 {
             return Ok(Self {
-                dim: d,
                 n_mesh_cells,
                 filter_radius,
                 design_cells,
                 cell_volumes,
+                cell_vert_offsets,
                 cell_local_verts,
+                cell_lumped_weights,
                 n_active_verts,
                 solver: None,
             });
@@ -171,25 +200,156 @@ impl HelmholtzFilter {
         let solver = DirectSolver::new(&h_mat, true)?;
 
         Ok(Self {
-            dim: d,
             n_mesh_cells,
             filter_radius,
             design_cells,
             cell_volumes,
+            cell_vert_offsets,
             cell_local_verts,
+            cell_lumped_weights,
             n_active_verts,
             solver: Some(solver),
         })
     }
 
-    /// Builds a [`HelmholtzFilter`] directly from an exchange [`Mesh`] via [`Mesh::discretise`].
+    /// Builds and factorises the Helmholtz PDE density filter directly on a native [`MixedDiscretisation`].
+    pub fn new_mixed(
+        mesh: &MixedDiscretisation,
+        filter_radius: f64,
+        design_domains: Option<&[i32]>,
+    ) -> Result<Self, String> {
+        let d = mesh.dim;
+        let n_mesh_cells = mesh.n_cells();
+        let design_cells = Self::validate_filter_args(
+            d,
+            filter_radius,
+            n_mesh_cells,
+            &mesh.cell_labels,
+            design_domains,
+        )?;
+
+        let mut vert_set = BTreeSet::new();
+        for &c in &design_cells {
+            for &vid in mesh.cell(c) {
+                vert_set.insert(vid as usize);
+            }
+        }
+        let active_verts: Vec<usize> = vert_set.into_iter().collect();
+        let n_active_verts = active_verts.len();
+        let mut global_to_local = vec![usize::MAX; mesh.n_points()];
+        for (li, &gv) in active_verts.iter().enumerate() {
+            if gv >= global_to_local.len() {
+                return Err(format!(
+                    "vertex {gv} out of bounds for {} points",
+                    mesh.n_points()
+                ));
+            }
+            global_to_local[gv] = li;
+        }
+
+        let straight_rules = quad_rules_mixed_table(4);
+        let curved_rules = mesh.has_curved().then(|| quad_rules_mixed_table(6));
+        let mut cell_volumes = Vec::with_capacity(design_cells.len());
+        let mut cell_vert_offsets = Vec::with_capacity(design_cells.len() + 1);
+        cell_vert_offsets.push(0);
+        let mut cell_local_verts = Vec::with_capacity(design_cells.len() * 8);
+        let mut cell_lumped_weights = Vec::with_capacity(design_cells.len() * 8);
+
+        let lf2 = filter_radius * filter_radius;
+        let solve_pde = filter_radius > 0.0;
+        let mut coo = solve_pde
+            .then(|| Coo::with_capacity(n_active_verts, n_active_verts, design_cells.len() * 64));
+
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        let (mut vals, mut dxi) = (Vec::new(), Vec::new());
+        let mut grads: Vec<[f64; 3]> = Vec::new();
+        let mut weights = Vec::new();
+        let mut lv = Vec::new();
+        let mut he = Vec::new();
+
+        for &c in &design_cells {
+            let ct = mesh.cell_type(c);
+            let vs = mesh.cell(c);
+            let nloc = vs.len();
+            let iso = IsoparametricCell::from_mesh(mesh, c);
+            let rule = if iso.curved {
+                &curved_rules.as_ref().unwrap()[ct.code() as usize]
+            } else {
+                &straight_rules[ct.code() as usize]
+            };
+            weights.clear();
+            weights.resize(nloc, 0.0);
+            lv.clear();
+            lv.extend(vs.iter().map(|&vid| global_to_local[vid as usize]));
+            if solve_pde {
+                he.clear();
+                he.resize(nloc * nloc, 0.0);
+            }
+            let mut vol = 0.0;
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                let det_w = wq * jac.det.abs();
+                vol += det_w;
+                lagrange_shape_into(ct, LagrangeSpace::Order1, xi, &mut vals, &mut dxi);
+                for a in 0..nloc {
+                    weights[a] += det_w * vals[a];
+                }
+                if solve_pde {
+                    grads.clear();
+                    for a in 0..nloc {
+                        grads.push(jac.map_grad(dxi[a]));
+                    }
+                    for a in 0..nloc {
+                        let wma = det_w * vals[a];
+                        for b in 0..nloc {
+                            let mut dot = 0.0;
+                            for k in 0..d {
+                                dot += grads[a][k] * grads[b][k];
+                            }
+                            he[a * nloc + b] += lf2 * det_w * dot + wma * vals[b];
+                        }
+                    }
+                }
+            }
+            if !vol.is_finite() || vol <= 0.0 {
+                return Err(format!(
+                    "cell {c} has non-positive or non-finite volume {vol}"
+                ));
+            }
+            cell_volumes.push(vol);
+            cell_local_verts.extend_from_slice(&lv);
+            cell_lumped_weights.extend_from_slice(&weights);
+            cell_vert_offsets.push(cell_local_verts.len());
+            if let Some(c_mat) = coo.as_mut() {
+                c_mat.push_block(&lv, &lv, &he);
+            }
+        }
+
+        let solver = match coo {
+            Some(c_mat) => Some(DirectSolver::new(&c_mat.to_csr(), true)?),
+            None => None,
+        };
+        Ok(Self {
+            n_mesh_cells,
+            filter_radius,
+            design_cells,
+            cell_volumes,
+            cell_vert_offsets,
+            cell_local_verts,
+            cell_lumped_weights,
+            n_active_verts,
+            solver,
+        })
+    }
+
+    /// Builds a [`HelmholtzFilter`] directly from an exchange [`Mesh`] via [`Mesh::discretise_mixed`].
     pub fn from_exchange_mesh(
         mesh: &Mesh,
         filter_radius: f64,
         design_domains: Option<&[i32]>,
     ) -> Result<Self, String> {
-        let simplex = mesh.discretise()?;
-        Self::new(&simplex, filter_radius, design_domains)
+        let mixed = mesh.discretise_mixed()?;
+        Self::new_mixed(&mixed, filter_radius, design_domains)
     }
 
     /// Filter length scale `l_f` (m).
@@ -233,26 +393,22 @@ impl HelmholtzFilter {
             return Ok(rho.to_vec());
         };
 
-        let nloc = self.dim + 1;
-        let inv_nloc = 1.0 / nloc as f64;
         let mut rhs = vec![0.0; self.n_active_verts];
         for idx in 0..nc {
-            let contrib = self.cell_volumes[idx] * inv_nloc * rho[idx];
-            let base = idx * nloc;
-            for a in 0..nloc {
-                rhs[self.cell_local_verts[base + a]] += contrib;
+            let r = rho[idx];
+            for p in self.cell_vert_offsets[idx]..self.cell_vert_offsets[idx + 1] {
+                rhs[self.cell_local_verts[p]] += self.cell_lumped_weights[p] * r;
             }
         }
 
         let u_nodal = solver.solve(&rhs);
         let mut out = vec![0.0; nc];
         for idx in 0..nc {
-            let base = idx * nloc;
             let mut sum = 0.0;
-            for a in 0..nloc {
-                sum += u_nodal[self.cell_local_verts[base + a]];
+            for p in self.cell_vert_offsets[idx]..self.cell_vert_offsets[idx + 1] {
+                sum += self.cell_lumped_weights[p] * u_nodal[self.cell_local_verts[p]];
             }
-            out[idx] = sum * inv_nloc;
+            out[idx] = sum / self.cell_volumes[idx];
         }
         Ok(out)
     }
@@ -274,26 +430,22 @@ impl HelmholtzFilter {
             return Ok(d_j_d_rho_tilde.to_vec());
         };
 
-        let nloc = self.dim + 1;
-        let inv_nloc = 1.0 / nloc as f64;
         let mut adj_rhs = vec![0.0; self.n_active_verts];
         for idx in 0..nc {
-            let contrib = inv_nloc * d_j_d_rho_tilde[idx];
-            let base = idx * nloc;
-            for a in 0..nloc {
-                adj_rhs[self.cell_local_verts[base + a]] += contrib;
+            let scaled = d_j_d_rho_tilde[idx] / self.cell_volumes[idx];
+            for p in self.cell_vert_offsets[idx]..self.cell_vert_offsets[idx + 1] {
+                adj_rhs[self.cell_local_verts[p]] += self.cell_lumped_weights[p] * scaled;
             }
         }
 
         let w_nodal = solver.solve(&adj_rhs);
         let mut grad_rho = vec![0.0; nc];
         for idx in 0..nc {
-            let base = idx * nloc;
             let mut sum = 0.0;
-            for a in 0..nloc {
-                sum += w_nodal[self.cell_local_verts[base + a]];
+            for p in self.cell_vert_offsets[idx]..self.cell_vert_offsets[idx + 1] {
+                sum += self.cell_lumped_weights[p] * w_nodal[self.cell_local_verts[p]];
             }
-            grad_rho[idx] = self.cell_volumes[idx] * inv_nloc * sum;
+            grad_rho[idx] = sum;
         }
         Ok(grad_rho)
     }
@@ -1370,4 +1522,131 @@ pub fn assemble_mass_shape_deriv(
         coo.push_block(&dofs, &dofs, &dme);
     }
     Ok(coo.to_csr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::cells::CellType;
+
+    #[test]
+    fn helmholtz_filter_mixed_matches_simplex_and_preserves_unity_volume_and_adjoint() {
+        let sm2 = crate::testkit::rect(1.2, 0.8, 4, 3);
+        let md2_s = MixedDiscretisation::from_simplex_mesh(&sm2).unwrap();
+        let f_ref2 = HelmholtzFilter::new(&sm2, 0.25, None).unwrap();
+        let f_mix2 = HelmholtzFilter::new_mixed(&md2_s, 0.25, None).unwrap();
+        let rho2: Vec<f64> = (0..sm2.n_cells())
+            .map(|c| 0.2 + 0.03 * ((c % 7) as f64))
+            .collect();
+        let g2: Vec<f64> = (0..sm2.n_cells())
+            .map(|c| -0.4 + 0.1 * ((c % 5) as f64))
+            .collect();
+        let out_ref2 = f_ref2.filter_densities(&rho2).unwrap();
+        let out_mix2 = f_mix2.filter_densities(&rho2).unwrap();
+        for (a, b) in out_ref2.iter().zip(&out_mix2) {
+            assert!((a - b).abs() < 1e-13, "2D simplex parity: {a} vs {b}");
+        }
+        let pb_ref2 = f_ref2.pullback_gradient(&g2).unwrap();
+        let pb_mix2 = f_mix2.pullback_gradient(&g2).unwrap();
+        for (a, b) in pb_ref2.iter().zip(&pb_mix2) {
+            assert!((a - b).abs() < 1e-13, "2D adjoint parity: {a} vs {b}");
+        }
+
+        let sm3 = crate::testkit::block(1.0, 0.7, 0.5, 2, 2, 2);
+        let md3_s = MixedDiscretisation::from_simplex_mesh(&sm3).unwrap();
+        let f_ref3 = HelmholtzFilter::new(&sm3, 0.3, None).unwrap();
+        let f_mix3 = HelmholtzFilter::new_mixed(&md3_s, 0.3, None).unwrap();
+        let rho3: Vec<f64> = (0..sm3.n_cells())
+            .map(|c| 0.1 + 0.02 * ((c % 9) as f64))
+            .collect();
+        let out_ref3 = f_ref3.filter_densities(&rho3).unwrap();
+        let out_mix3 = f_mix3.filter_densities(&rho3).unwrap();
+        for (a, b) in out_ref3.iter().zip(&out_mix3) {
+            assert!((a - b).abs() < 1e-13, "3D simplex parity: {a} vs {b}");
+        }
+
+        // Mixed 2D Tri + Quad
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+        ];
+        cm2.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        cm2.push_cell(CellType::Quad, &[1, 3, 4, 5], 2);
+        cm2.push_cell(CellType::Tri, &[1, 5, 2], 1);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        let filt2 = HelmholtzFilter::new_mixed(&md2, 0.4, None).unwrap();
+        let ones2 = vec![1.0; md2.n_cells()];
+        for &v in &filt2.filter_densities(&ones2).unwrap() {
+            assert!((v - 1.0).abs() < 1e-13);
+        }
+        let r2 = vec![0.15, 0.85, 0.4];
+        let fr2 = filt2.filter_densities(&r2).unwrap();
+        let v_in2: f64 = filt2
+            .cell_volumes()
+            .iter()
+            .zip(&r2)
+            .map(|(v, r)| v * r)
+            .sum();
+        let v_out2: f64 = filt2
+            .cell_volumes()
+            .iter()
+            .zip(&fr2)
+            .map(|(v, r)| v * r)
+            .sum();
+        assert!((v_in2 - v_out2).abs() < 1e-13);
+        let g_m2 = vec![0.3, -0.7, 1.1];
+        let ftg2 = filt2.pullback_gradient(&g_m2).unwrap();
+        let lhs2: f64 = g_m2.iter().zip(&fr2).map(|(a, b)| a * b).sum();
+        let rhs2: f64 = ftg2.iter().zip(&r2).map(|(a, b)| a * b).sum();
+        assert!((lhs2 - rhs2).abs() < 1e-12);
+
+        // Mixed 3D Hex + Prism + Tet
+        let mut cm3 = CellMesh::<3>::new();
+        cm3.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [1.3, 0.3, 2.0],
+        ];
+        cm3.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm3.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 1);
+        cm3.push_cell(CellType::Tet, &[5, 9, 6, 10], 2);
+        let md3 = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        let filt3 = HelmholtzFilter::new_mixed(&md3, 0.5, Some(&[1, 2])).unwrap();
+        for &v in &filt3.filter_densities(&[1.0, 1.0, 1.0]).unwrap() {
+            assert!((v - 1.0).abs() < 1e-13);
+        }
+        let r3 = vec![0.2, 0.9, 0.45];
+        let fr3 = filt3.filter_densities(&r3).unwrap();
+        let v_in3: f64 = filt3
+            .cell_volumes()
+            .iter()
+            .zip(&r3)
+            .map(|(v, r)| v * r)
+            .sum();
+        let v_out3: f64 = filt3
+            .cell_volumes()
+            .iter()
+            .zip(&fr3)
+            .map(|(v, r)| v * r)
+            .sum();
+        assert!((v_in3 - v_out3).abs() < 1e-13);
+        let g_m3 = vec![-0.5, 0.8, 0.25];
+        let ftg3 = filt3.pullback_gradient(&g_m3).unwrap();
+        let lhs3: f64 = g_m3.iter().zip(&fr3).map(|(a, b)| a * b).sum();
+        let rhs3: f64 = ftg3.iter().zip(&r3).map(|(a, b)| a * b).sum();
+        assert!((lhs3 - rhs3).abs() < 1e-12);
+    }
 }

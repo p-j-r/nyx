@@ -496,6 +496,7 @@ fn poll_once(engine: &mut Engine, p: &Poll) -> Polled {
 /// A Monty session that outlives a script.
 pub struct Kernel {
     pool: Pool,
+    check_pool: Pool,
     repl: ReplConfig,
     active_script_name: String,
     limits: Limits,
@@ -548,17 +549,24 @@ impl Kernel {
         let worker = opts.worker.clone().or_else(find_worker).ok_or_else(|| {
             "the script worker program `nyx-script-worker` was not found next to this program (build it with `cargo build --release -p nyx-script`, or name it in NYX_SCRIPT_WORKER)".to_string()
         })?;
-        let mut cfg = PoolConfig::subprocess(worker);
+        let mut cfg = PoolConfig::subprocess(worker.clone());
         cfg.min_processes = 0;
-        // the kernel's session and the throw-away one of `check`
-        cfg.max_processes = 2;
+        cfg.max_processes = 1;
         cfg.max_checkouts_per_worker = Some(1);
         // a hang the sandbox's own limits cannot see (the time between two commands, counted without the engine's answers)
         cfg.request_timeout = Some(feed_timeout.saturating_add(Duration::from_secs(10)));
         let pool = Pool::new(cfg).map_err(|e| explain(e, &limits, &repl.script_name))?;
+        let mut check_cfg = PoolConfig::subprocess(worker);
+        check_cfg.min_processes = 0;
+        check_cfg.max_processes = 1;
+        check_cfg.max_checkouts_per_worker = Some(64);
+        check_cfg.request_timeout = Some(feed_timeout.saturating_add(Duration::from_secs(10)));
+        let check_pool =
+            Pool::new(check_cfg).map_err(|e| explain(e, &limits, &repl.script_name))?;
         let active_script_name = repl.script_name.clone();
         Ok(Kernel {
             pool,
+            check_pool,
             repl,
             active_script_name,
             limits,
@@ -715,14 +723,19 @@ impl Kernel {
         Ok(())
     }
 
+    /// Returns the OS PIDs of idle workers in the stateless syntax/type-check pool (for verification).
+    pub fn check_worker_pids(&self) -> Vec<u32> {
+        self.check_pool.idle_worker_pids()
+    }
+
     /// Parses and type-checks `src` against the commands and the variables of the session and runs nothing that matters: the session it is
-    /// checked in is a copy of the kernel's, thrown away after.
+    /// checked in is a copy of the kernel's, reset and recycled in `check_pool`.
     pub fn check(&mut self, engine: &mut Engine, name: &str, src: &str) -> Result<(), String> {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         trace::guard(name, src)?;
         lint::check(name, src, engine)
             .map_err(|e| format!("the script failed the static check:\n{e}"))?;
-        let mut s = self.open_session(engine)?;
+        let mut s = self.open_session_in(true, engine)?;
         let mut on_print = printer!(self);
         // the check happens before the first instruction; a script that passes it is stopped at its first engine command, which `check`
         // never answers
@@ -743,15 +756,27 @@ impl Kernel {
     /// given as a formula, S6). The prelude makes no engine command, is not type-checked (the stub declares its names) and is a feed of its own,
     /// so the script's tracebacks keep the script's line numbers.
     fn open_session(&mut self, engine: &Engine) -> Result<Checkout, String> {
-        let mut c = self
-            .pool
+        self.open_session_in(false, engine)
+    }
+
+    fn open_session_in(
+        &mut self,
+        use_check_pool: bool,
+        engine: &Engine,
+    ) -> Result<Checkout, String> {
+        let pool = if use_check_pool {
+            &self.check_pool
+        } else {
+            &self.pool
+        };
+        let mut c = pool
             .checkout(&self.repl)
             .map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
         let mut on_print = printer!(self);
         if let Some(d) = &self.dump {
             c.restore(d.clone(), vec![], &mut on_print)
                 .map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
-            if self.session.is_none() {
+            if !use_check_pool && self.session.is_none() {
                 self.session_suspensions = 0;
             }
             return Ok(c);
@@ -770,7 +795,7 @@ impl Kernel {
             _ => return Err("internal error: the script prelude paused".to_string()),
         }
         self.dump = c.dump().ok();
-        if self.session.is_none() {
+        if !use_check_pool && self.session.is_none() {
             self.session_suspensions = 0;
         }
         Ok(c)
@@ -1080,6 +1105,39 @@ impl Kernel {
         deadline: Option<Instant>,
     ) -> Option<Result<Value, String>> {
         loop {
+            if let PollKind::Job(job) = p.kind {
+                if p.timeout.is_none() {
+                    if let Some(why) = engine.job_blocked(job) {
+                        return Some(Err(format!("job {job} cannot start: {why}")));
+                    }
+                }
+                let until_p = p.timeout.map(|t| p.started + t);
+                let next = match (until_p, deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let now = Instant::now();
+                let wait = next.map_or(Duration::from_millis(500), |t| {
+                    t.saturating_duration_since(now)
+                });
+                match engine.wait_timeout(job, wait) {
+                    Ok(v) if v.get("waiting").and_then(Value::as_bool) == Some(true) => {
+                        if let Some(t) = p.timeout {
+                            if p.started.elapsed() >= t {
+                                return Some(Ok(v));
+                            }
+                        } else if let Some(why) = engine.job_blocked(job) {
+                            return Some(Err(format!("job {job} cannot start: {why}")));
+                        }
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            return None;
+                        }
+                    }
+                    Ok(v) => return Some(Ok(v)),
+                    Err(e) => return Some(Err(e.to_string())),
+                }
+                continue;
+            }
             if let Polled::Done(r) = poll_once(engine, p) {
                 return Some(r);
             }
@@ -1149,5 +1207,6 @@ impl Drop for Kernel {
             let _ = s.finish();
         }
         self.pool.close();
+        self.check_pool.close();
     }
 }

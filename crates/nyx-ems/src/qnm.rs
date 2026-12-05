@@ -29,12 +29,12 @@
 //! ```
 
 use crate::cavity::{
-    assemble_complex, assemble_complex_6, basis3_keyed, build_cavity_gradient_system, ned_relations,
-    safe_curved_jacobian, vertex_keys, Ned3, CURVED_QUAD_DEGREE,
+    assemble_static_multi, basis3_keyed, build_cavity_gradient_system, ned_relations, safe_curved_jacobian,
+    vertex_keys, Ned3, CURVED_QUAD_DEGREE,
 };
 use crate::diag::EmsDiag;
 use crate::ibc::{EPS0, MU0};
-use crate::mixed_ops::{c3_dot_rr, complex_eps_c3, simplex_cell_materials_3d, EmPmlTable, C3};
+use crate::mixed_ops::{c3_dot_rr, complex_eps_c3, EmPmlTable, MixedCellMaterials, C3};
 use crate::modes::C0;
 use crate::problem::{symmetry_facet_flags, Problem, Study};
 use femcore::fem::{geometry, quad_rule, quad_rule_collapsed, CurvedTet};
@@ -49,7 +49,7 @@ use femcore::linalg::vecops::{dotu, norm2};
 use femcore::material::optics::{Axes, AxisModel, Dispersion, Optical};
 use femcore::material::{self};
 use femcore::periodic::Reduction;
-use femcore::props::{PmlCoord, PmlDir, PmlProfile, PmlStabilization};
+use femcore::props::{CellProp, CellRef, PmlCoord, PmlDir, PmlProfile, PmlStabilization};
 use nyx_physics::{Discretisation, Field, FieldFrame, Scalar, Solution, SolveResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -364,11 +364,11 @@ pub struct DispersiveQnmAssembly {
     pub n_modes: usize,
     pub f_search: f64,
     pub pml_cells: Vec<bool>,
-    pub eps_static_re: Vec<material::M3>,
-    pub eps_static_im: Vec<material::M3>,
+    pub eps_static_re: CellProp<material::M3>,
+    pub eps_static_im: CellProp<material::M3>,
     pub domain_dispersions: BTreeMap<i32, DomainDispersion>,
-    pub mur_phys: Vec<f64>,
-    pub mu_inv: Vec<C3>,
+    pub mur_phys: CellProp<f64>,
+    pub mu_inv: CellProp<C3>,
     pub is_non_symmetric: bool,
     pub y_periodic_ky: Option<f64>,
     pub cell_has_sheet: bool,
@@ -403,44 +403,44 @@ fn assemble_cell_subset_red(
     let nb = ned.nb();
     let n = ned.n_dofs();
     let nc = mesh.n_cells();
-    let full = assemble_complex(nc, n, |range, coo| {
-        let (mut w, mut cu) = (Vec::new(), Vec::new());
-        let mut ke = vec![c(0.0, 0.0); nb * nb];
-        let mut gs = [[0.0; 3]; 4];
-        for ci in range {
-            if !include_cell(ci) {
-                continue;
-            }
+    let [full] = assemble_static_multi::<1, _, _, _, _, _>(
+        n,
+        nc,
+        nb,
+        |ci| ned.cell_dofs(ci),
+        include_cell,
+        || (Vec::new(), Vec::new()),
+        |ci, mats, (w, cu)| {
             let gid = ned.key_pairs(mesh, ci);
+            let mut gs = [[0.0; 3]; 4];
             for b in 0..4 {
                 for k in 0..3 {
                     gs[b][k] = geo.g[ci * 12 + b * 3 + k];
                 }
             }
-            ke.fill(c(0.0, 0.0));
             let ep = eps_fn(ci);
             let mui = mu_inv_fn(ci);
+            let [ke] = mats;
             if curved_cell[ci] {
                 let nodes10 = mesh.cell_geometry_nodes(ci);
                 let ct = CurvedTet::new(nodes10);
                 for q in 0..cquad.w.len() {
                     let lam = [cquad.lam[q][0], cquad.lam[q][1], cquad.lam[q][2], cquad.lam[q][3]];
                     let (gq, det) = ct.jacobian(&lam);
-                    basis3_keyed(ned.order, &lam, &gq, &gid, &mut w, &mut cu);
+                    basis3_keyed(ned.order, &lam, &gq, &gid, w, cu);
                     let wq = cquad.w[q] * det.abs() / 6.0;
-                    add_maxwell_pt(which, nb, &mut ke, &w, &cu, wq, &ep, &mui);
+                    add_maxwell_pt(which, nb, ke, w, cu, wq, &ep, &mui);
                 }
             } else {
                 for q in 0..quad.w.len() {
                     let lam = [quad.lam[q][0], quad.lam[q][1], quad.lam[q][2], quad.lam[q][3]];
-                    basis3_keyed(ned.order, &lam, &gs, &gid, &mut w, &mut cu);
+                    basis3_keyed(ned.order, &lam, &gs, &gid, w, cu);
                     let wq = quad.w[q] * geo.vol[ci];
-                    add_maxwell_pt(which, nb, &mut ke, &w, &cu, wq, &ep, &mui);
+                    add_maxwell_pt(which, nb, ke, w, cu, wq, &ep, &mui);
                 }
             }
-            coo.push_block(&ned.cell_dofs[ci], &ned.cell_dofs[ci], &ke);
-        }
-    });
+        },
+    );
     femcore::periodic::congruence(pmat, &full)
 }
 
@@ -459,7 +459,7 @@ fn assemble_pml_at_freq_scale(
     pmat: &CCsr,
     pml: &EmPmlTable,
     eps_0_fn: &(dyn Fn(usize) -> C3 + Sync),
-    mu_inv_0: &[C3],
+    mu_inv_0: CellRef<'_, C3>,
     freq_scale: C,
 ) -> (CCsr, CCsr) {
     let geo = geometry(mesh);
@@ -474,25 +474,24 @@ fn assemble_pml_at_freq_scale(
     let nb = ned.nb();
     let n = ned.n_dofs();
     let nc = mesh.n_cells();
-    let parts = assemble_complex_6(nc, n, |range, coos| {
-        let (mut w, mut cu) = (Vec::new(), Vec::new());
-        let mut ke_k = vec![c(0.0, 0.0); nb * nb];
-        let mut ke_m = vec![c(0.0, 0.0); nb * nb];
-        let mut gs = [[0.0; 3]; 4];
-        for ci in range {
-            if !pml.is_pml(ci) {
-                continue;
-            }
+    let [k_full, m_full] = assemble_static_multi::<2, _, _, _, _, _>(
+        n,
+        nc,
+        nb,
+        |ci| ned.cell_dofs(ci),
+        |ci| pml.is_pml(ci),
+        || (Vec::new(), Vec::new()),
+        |ci, mats, (w, cu)| {
             let gid = ned.key_pairs(mesh, ci);
+            let mut gs = [[0.0; 3]; 4];
             for b in 0..4 {
                 for k in 0..3 {
                     gs[b][k] = geo.g[ci * 12 + b * 3 + k];
                 }
             }
-            ke_k.fill(c(0.0, 0.0));
-            ke_m.fill(c(0.0, 0.0));
             let eps0 = eps_0_fn(ci);
-            let mui0 = mu_inv_0[ci];
+            let mui0 = *mu_inv_0.get_cell(&mesh.cell_labels, ci);
+            let [ke_k, ke_m] = mats;
             if curved_cell[ci] {
                 let cq = cquad.as_ref().expect("has_curved implies cquad");
                 let nodes10 = mesh.cell_geometry_nodes(ci);
@@ -500,7 +499,7 @@ fn assemble_pml_at_freq_scale(
                 for q in 0..cq.w.len() {
                     let lam = [cq.lam[q][0], cq.lam[q][1], cq.lam[q][2], cq.lam[q][3]];
                     let (gq, det) = ct.jacobian(&lam);
-                    basis3_keyed(ned.order, &lam, &gq, &gid, &mut w, &mut cu);
+                    basis3_keyed(ned.order, &lam, &gq, &gid, w, cu);
                     let wq = cq.w[q] * det.abs() / 6.0;
                     let nv10 = &cshape2[q].0;
                     let mut xq = [0.0; 3];
@@ -510,8 +509,8 @@ fn assemble_pml_at_freq_scale(
                         }
                     }
                     let (ep, mui) = pml.eval_3d_scaled(ci, eps0, mui0, xq, freq_scale);
-                    add_maxwell_pt(0, nb, &mut ke_k, &w, &cu, wq, &ep, &mui);
-                    add_maxwell_pt(1, nb, &mut ke_m, &w, &cu, wq, &ep, &mui);
+                    add_maxwell_pt(0, nb, ke_k, w, cu, wq, &ep, &mui);
+                    add_maxwell_pt(1, nb, ke_m, w, cu, wq, &ep, &mui);
                 }
             } else {
                 let vs = mesh.cell(ci);
@@ -523,7 +522,7 @@ fn assemble_pml_at_freq_scale(
                 ];
                 for q in 0..quad.w.len() {
                     let lam = [quad.lam[q][0], quad.lam[q][1], quad.lam[q][2], quad.lam[q][3]];
-                    basis3_keyed(ned.order, &lam, &gs, &gid, &mut w, &mut cu);
+                    basis3_keyed(ned.order, &lam, &gs, &gid, w, cu);
                     let wq = quad.w[q] * geo.vol[ci];
                     let mut xq = [0.0; 3];
                     for b in 0..4 {
@@ -532,17 +531,14 @@ fn assemble_pml_at_freq_scale(
                         }
                     }
                     let (ep, mui) = pml.eval_3d_scaled(ci, eps0, mui0, xq, freq_scale);
-                    add_maxwell_pt(0, nb, &mut ke_k, &w, &cu, wq, &ep, &mui);
-                    add_maxwell_pt(1, nb, &mut ke_m, &w, &cu, wq, &ep, &mui);
+                    add_maxwell_pt(0, nb, ke_k, w, cu, wq, &ep, &mui);
+                    add_maxwell_pt(1, nb, ke_m, w, cu, wq, &ep, &mui);
                 }
             }
-            let cdofs = &ned.cell_dofs[ci];
-            coos[0].push_block(cdofs, cdofs, &ke_k);
-            coos[1].push_block(cdofs, cdofs, &ke_m);
-        }
-    });
-    let k_red = femcore::periodic::congruence(pmat, &parts.0);
-    let m_red = femcore::periodic::congruence(pmat, &parts.1);
+        },
+    );
+    let k_red = femcore::periodic::congruence(pmat, &k_full);
+    let m_red = femcore::periodic::congruence(pmat, &m_full);
     (k_red, m_red)
 }
 
@@ -578,13 +574,8 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
         return Err(format!("dispersive QNM radius_frac must lie in (0, 0.95), got {}", config.radius_frac));
     }
     let order = if problem.order == 1 { 1 } else { 2 };
-    let tens = problem.cell_complex_permittivity(mesh)?;
-    let eps_static_re: Vec<material::M3> = tens.iter().map(|(re, _)| *re).collect();
-    let eps_static_im: Vec<material::M3> = tens.iter().map(|(_, im)| *im).collect();
-    let mur = problem.materials.cell_values(mesh, "mu_r", Some(1.0))?;
-    let (eps_cells, mu_inv) = simplex_cell_materials_3d(mesh, problem)?;
-    let is_non_symmetric =
-        problem.materials.is_non_symmetric() || crate::mixed_ops::is_c3_slice_non_symmetric(&eps_cells, &mu_inv);
+    let mats = MixedCellMaterials::from_simplex_3d(mesh, problem)?;
+    let is_non_symmetric = mats.is_non_symmetric;
 
     let (lo, hi) = mesh.bbox();
     let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max).max(1e-300);
@@ -693,8 +684,15 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
     // 1. Non-PML physical curl-curl matrix K_phys (frequency-independent)
     let has_phys_cells = pml_cells.iter().any(|&p| !p);
     if has_phys_cells {
-        let k_phys_red =
-            assemble_cell_subset_red(mesh, &ned, &pmat, 0, &|_| zero_c3, &|ci| mu_inv[ci], &|ci| !pml_cells[ci]);
+        let k_phys_red = assemble_cell_subset_red(
+            mesh,
+            &ned,
+            &pmat,
+            0,
+            &|_| zero_c3,
+            &|ci| *mats.mu_inv_0.get_cell(&mesh.cell_labels, ci),
+            &|ci| !pml_cells[ci],
+        );
         if k_phys_red.nnz() > 0 {
             phys_terms.push(NepTerm { matrix: k_phys_red.clone(), f: Box::new(|_| c(1.0, 0.0)) });
             deriv_terms.push(NepDerivTerm { matrix: k_phys_red.clone(), df: Box::new(|_| c(0.0, 0.0)) });
@@ -711,7 +709,12 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
             &ned,
             &pmat,
             1,
-            &|ci| complex_eps_c3(&eps_static_re[ci], &eps_static_im[ci]),
+            &|ci| {
+                complex_eps_c3(
+                    mats.eps_phys_re.get_cell(&mesh.cell_labels, ci),
+                    mats.eps_phys_im.get_cell(&mesh.cell_labels, ci),
+                )
+            },
             &|_| zero_c3,
             &|ci| !pml_cells[ci] && !disp_map.contains_key(&mesh.cell_labels[ci]),
         );
@@ -806,8 +809,15 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
     if pml_table.has_any() {
         let inv_c02 = 1.0 / (C0 * C0);
         if !config.rational_pml {
-            let (k_pml_red, m_pml_red) =
-                assemble_pml_at_freq_scale(mesh, &ned, &pmat, &pml_table, &|ci| eps_cells[ci], &mu_inv, c(1.0, 0.0));
+            let (k_pml_red, m_pml_red) = assemble_pml_at_freq_scale(
+                mesh,
+                &ned,
+                &pmat,
+                &pml_table,
+                &|ci| *mats.eps_0.get_cell(&mesh.cell_labels, ci),
+                mats.mu_inv_0.as_ref(),
+                c(1.0, 0.0),
+            );
             if k_pml_red.nnz() > 0 {
                 phys_terms.push(NepTerm { matrix: k_pml_red.clone(), f: Box::new(|_| c(1.0, 0.0)) });
                 deriv_terms.push(NepDerivTerm { matrix: k_pml_red.clone(), df: Box::new(|_| c(0.0, 0.0)) });
@@ -860,7 +870,7 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
                             0,
                             &|_| zero_c3,
                             &|ci| {
-                                let mui = mu_inv[ci];
+                                let mui = *mats.mu_inv_0.get_cell(&mesh.cell_labels, ci);
                                 let mut m = zero_c3;
                                 m[a][a] = mui[a][a];
                                 m
@@ -873,7 +883,7 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
                             &pmat,
                             1,
                             &|ci| {
-                                let ec = eps_cells[ci];
+                                let ec = *mats.eps_0.get_cell(&mesh.cell_labels, ci);
                                 let mut m = zero_c3;
                                 m[a][a] = ec[a][a];
                                 m
@@ -979,10 +989,10 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
                             if let Some(d) = disp_map.get(&mesh.cell_labels[ci]) {
                                 d.eval_tensor(omega_p)
                             } else {
-                                eps_cells[ci]
+                                *mats.eps_0.get_cell(&mesh.cell_labels, ci)
                             }
                         },
-                        &mu_inv,
+                        mats.mu_inv_0.as_ref(),
                         freq_scale,
                     );
                     xi_nodes.push(xi);
@@ -1113,11 +1123,11 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
         n_modes,
         f_search,
         pml_cells,
-        eps_static_re,
-        eps_static_im,
+        eps_static_re: mats.eps_phys_re,
+        eps_static_im: mats.eps_phys_im,
         domain_dispersions: problem.domain_dispersions.clone(),
-        mur_phys: mur,
-        mu_inv,
+        mur_phys: mats.mur_phys,
+        mu_inv: mats.mu_inv_0,
         is_non_symmetric,
         y_periodic_ky,
         cell_has_sheet: !problem.pec.is_empty(),
@@ -1155,8 +1165,9 @@ fn eval_cell_field_at_bary(
         basis3_keyed(ned.order, lam, &gs, &gid, w_buf, cu_buf);
     }
     let mut e_val = [c(0.0, 0.0); 3];
+    let cdofs = ned.cell_dofs(ci);
     for s in 0..ned.nb() {
-        let coef = x_full[ned.cell_dofs[ci][s]];
+        let coef = x_full[cdofs[s] as usize];
         for k in 0..3 {
             e_val[k] += coef * w_buf[s][k];
         }
@@ -1388,7 +1399,10 @@ pub fn solve_dispersive_qnm_modes(
         let eps_r_tensor = if let Some(disp) = asm.domain_dispersions.get(&dom_probe) {
             disp.eval_tensor(omega_m)
         } else {
-            complex_eps_c3(&asm.eps_static_re[ci_probe], &asm.eps_static_im[ci_probe])
+            complex_eps_c3(
+                asm.eps_static_re.get_cell(&mesh.cell_labels, ci_probe),
+                asm.eps_static_im.get_cell(&mesh.cell_labels, ci_probe),
+            )
         };
         let eps_r_uu = c3_dot_rr(&eps_r_tensor, dipole, dipole);
 
@@ -1500,8 +1514,9 @@ pub fn solve_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Result<
                 }
                 let mut val = [c(0.0, 0.0); 3];
                 let mut cval = [c(0.0, 0.0); 3];
+                let cdofs = asm.ned.cell_dofs(ci);
                 for s in 0..nb {
-                    let coef = x[asm.ned.cell_dofs[ci][s]];
+                    let coef = x[cdofs[s] as usize];
                     for kk in 0..3 {
                         val[kk] += coef * w_buf[s][kk];
                         cval[kk] += coef * cu_buf[s][kk];
@@ -1541,12 +1556,12 @@ pub fn solve_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Result<
         };
         let mut h_field = vec![[c(0.0, 0.0); 3]; nc * nloc];
         for ci in 0..nc {
-            let mui = c(1.0 / asm.mur_phys[ci], 0.0);
+            let mui = c(1.0 / *asm.mur_phys.get_cell(&mesh.cell_labels, ci), 0.0);
             for a in 0..nloc {
                 let idx = ci * nloc + a;
                 let ce = curl_e[idx];
                 h_field[idx] = if asm.is_non_symmetric {
-                    let mce = crate::mixed_ops::c3_mul_vec(&asm.mu_inv[ci], ce);
+                    let mce = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mesh.cell_labels, ci), ce);
                     [mce[0] * h_pref, mce[1] * h_pref, mce[2] * h_pref]
                 } else {
                     [ce[0] * mui * h_pref, ce[1] * mui * h_pref, ce[2] * mui * h_pref]
@@ -1713,5 +1728,6 @@ pub fn solve_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Result<
         seconds: t0.elapsed().as_secs_f64(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }

@@ -941,6 +941,35 @@ impl Domain3 for GeomDomain3<'_> {
         }
         false
     }
+    fn classify_and_project_edge(
+        &self,
+        mid: [f64; 3],
+        pa: [f64; 3],
+        pb: [f64; 3],
+    ) -> Option<[f64; 3]> {
+        if let Some(q) = self.curved_crease_projection(mid, pa, pb) {
+            return Some(q);
+        }
+        let len = Self::dist3(pa, pb);
+        let tol = 1e-6 * len;
+        let cx = self.ev.complex();
+        let query = Aabb3::from_point(pa).union(&Aabb3::from_point(pb)).pad(tol);
+        let mut cands = Vec::new();
+        self.face_bvh.query_aabb(&query, &mut cands);
+        let mut first: Option<[f64; 3]> = None;
+        for id in cands {
+            let i = id as usize;
+            if self.face_distance(i, pa, tol) <= tol && self.face_distance(i, pb, tol) <= tol {
+                let q = cx.facet_project(id, mid);
+                match first {
+                    None => first = Some(q),
+                    Some(f) if Self::dist3(q, f) > tol => return None,
+                    Some(_) => {}
+                }
+            }
+        }
+        first
+    }
     fn periodic_axes(&self) -> Vec<PeriodicAxis3> {
         self.periodic_axes.clone()
     }
@@ -969,11 +998,11 @@ pub fn mesh_geom_3d(ev: Evaluated, opts: &GeomMeshOpts) -> Result<MeshedGeom, St
     mesh_geom_3d_report(ev, opts).map(|x| x.0)
 }
 
-/// Like `mesh_geom_3d`, with the report of the mesher and the native mesh (all tetrahedra) the solver mesh was made from.
+/// Like `mesh_geom_3d`, with the report of the mesher.
 pub fn mesh_geom_3d_report(
     ev: Evaluated,
     opts: &GeomMeshOpts,
-) -> Result<(MeshedGeom, Report3d, CellMesh<3>), String> {
+) -> Result<(MeshedGeom, Report3d), String> {
     mesh_geom_3d_with(ev, opts, &Sizes3::default())
 }
 
@@ -997,7 +1026,7 @@ pub fn mesh_geom_3d_with(
     ev: Evaluated,
     opts: &GeomMeshOpts,
     sizes: &Sizes3,
-) -> Result<(MeshedGeom, Report3d, CellMesh<3>), String> {
+) -> Result<(MeshedGeom, Report3d), String> {
     if ev.list.dim != 3 {
         return Err("mesh_geom_3d needs a 3D model".into());
     }
@@ -1038,13 +1067,12 @@ pub fn mesh_geom_3d_with(
     Ok((
         MeshedGeom {
             mesh,
-            cells: Some(crate::mesh::Mesh::D3(cells.clone())),
+            cells: Some(crate::mesh::Mesh::D3(cells)),
             labels,
             eval: std::sync::Arc::new(ev),
             warnings,
         },
         report,
-        cells,
     ))
 }
 

@@ -395,6 +395,164 @@ impl CpmlStrip {
         self.data[k] = p;
         p
     }
+
+    /// Returns a borrowable `x`-slab slice view over the entire strip for zero-allocation disjoint chunking.
+    #[inline]
+    pub fn as_x_slice_mut(&mut self) -> CpmlXSliceMut<'_> {
+        CpmlXSliceMut {
+            axis: self.axis,
+            n_active: self.n_active,
+            ny_dim: self.ny_dim,
+            nz_dim: self.nz_dim,
+            ix_start: 0,
+            slot_base: 0,
+            data: &mut self.data,
+        }
+    }
+}
+
+/// Disjoint `&mut [f64]` borrow of a [`CpmlStrip`] over an `x`-slab interval `ix_start..ix_end`, split cleanly via
+/// safe `slice::split_at_mut` so CPML loops run in parallel across `femcore::par` with zero heap allocations.
+pub struct CpmlXSliceMut<'a> {
+    axis: usize,
+    n_active: usize,
+    ny_dim: usize,
+    nz_dim: usize,
+    ix_start: usize,
+    slot_base: usize,
+    data: &'a mut [f64],
+}
+
+impl<'a> CpmlXSliceMut<'a> {
+    /// Empty slice when a second CPML axis is inactive on this field component.
+    #[inline]
+    pub fn empty() -> Self {
+        Self { axis: 1, n_active: 0, ny_dim: 1, nz_dim: 1, ix_start: 0, slot_base: 0, data: &mut [] }
+    }
+
+    /// Splits `self` at `ix_mid`, transferring active boundary storage for `[ix_start..ix_mid)` to the left half
+    /// and `[ix_mid..)` to the right half. `map_x` is the monotonic active-slot lookup (`cpml.x.{e,h}_map`) when
+    /// `axis == 0` and is ignored otherwise.
+    #[inline]
+    pub fn split_at_x(self, map_x: &[usize], ix_mid: usize) -> (Self, Self) {
+        if self.data.is_empty() {
+            return (
+                Self {
+                    axis: self.axis,
+                    n_active: self.n_active,
+                    ny_dim: self.ny_dim,
+                    nz_dim: self.nz_dim,
+                    ix_start: self.ix_start,
+                    slot_base: self.slot_base,
+                    data: &mut [],
+                },
+                Self {
+                    axis: self.axis,
+                    n_active: self.n_active,
+                    ny_dim: self.ny_dim,
+                    nz_dim: self.nz_dim,
+                    ix_start: ix_mid,
+                    slot_base: self.slot_base,
+                    data: &mut [],
+                },
+            );
+        }
+        match self.axis {
+            0 => {
+                let split_slot = map_x[self.ix_start..ix_mid]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&s| s != usize::MAX)
+                    .map_or(self.slot_base, |s| s + 1);
+                let left_slots = split_slot.saturating_sub(self.slot_base);
+                let left_len = left_slots * self.ny_dim * self.nz_dim;
+                let (left_data, right_data) = self.data.split_at_mut(left_len);
+                (
+                    Self {
+                        axis: 0,
+                        n_active: self.n_active,
+                        ny_dim: self.ny_dim,
+                        nz_dim: self.nz_dim,
+                        ix_start: self.ix_start,
+                        slot_base: self.slot_base,
+                        data: left_data,
+                    },
+                    Self {
+                        axis: 0,
+                        n_active: self.n_active,
+                        ny_dim: self.ny_dim,
+                        nz_dim: self.nz_dim,
+                        ix_start: ix_mid,
+                        slot_base: split_slot,
+                        data: right_data,
+                    },
+                )
+            }
+            1 => {
+                let stride_x = self.n_active * self.nz_dim;
+                let left_len = (ix_mid - self.ix_start) * stride_x;
+                let (left_data, right_data) = self.data.split_at_mut(left_len);
+                (
+                    Self {
+                        axis: 1,
+                        n_active: self.n_active,
+                        ny_dim: self.ny_dim,
+                        nz_dim: self.nz_dim,
+                        ix_start: self.ix_start,
+                        slot_base: self.slot_base,
+                        data: left_data,
+                    },
+                    Self {
+                        axis: 1,
+                        n_active: self.n_active,
+                        ny_dim: self.ny_dim,
+                        nz_dim: self.nz_dim,
+                        ix_start: ix_mid,
+                        slot_base: self.slot_base,
+                        data: right_data,
+                    },
+                )
+            }
+            _ => {
+                let stride_x = self.ny_dim * self.n_active;
+                let left_len = (ix_mid - self.ix_start) * stride_x;
+                let (left_data, right_data) = self.data.split_at_mut(left_len);
+                (
+                    Self {
+                        axis: self.axis,
+                        n_active: self.n_active,
+                        ny_dim: self.ny_dim,
+                        nz_dim: self.nz_dim,
+                        ix_start: self.ix_start,
+                        slot_base: self.slot_base,
+                        data: left_data,
+                    },
+                    Self {
+                        axis: self.axis,
+                        n_active: self.n_active,
+                        ny_dim: self.ny_dim,
+                        nz_dim: self.nz_dim,
+                        ix_start: ix_mid,
+                        slot_base: self.slot_base,
+                        data: right_data,
+                    },
+                )
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn update(&mut self, loc_x: usize, iy: usize, iz: usize, slot: usize, b: f64, c_val: f64, d_raw: f64) -> f64 {
+        let k = match self.axis {
+            0 => ((slot - self.slot_base) * self.ny_dim + iy) * self.nz_dim + iz,
+            1 => (loc_x * self.n_active + slot) * self.nz_dim + iz,
+            _ => (loc_x * self.ny_dim + iy) * self.n_active + slot,
+        };
+        let p = b * self.data[k] + c_val * d_raw;
+        self.data[k] = p;
+        p
+    }
 }
 
 /// Auxiliary CPML convolutional memory arrays (`psi_{E_a, b}` and `psi_{H_a, b}`).
@@ -873,6 +1031,19 @@ impl NonlinearFdtdBank {
     }
 }
 
+/// Preallocated per-step temporary buffers owned by [`AdeAndAmpereCoeffs`] to eliminate per-step heap allocations.
+#[derive(Clone, Debug, Default)]
+pub struct FdtdStepScratch {
+    pub ade_re: [Vec<f64>; 3],
+    pub ade_im: [Vec<f64>; 3],
+    pub offdiag_prev_re: [Vec<f64>; 3],
+    pub offdiag_prev_im: [Vec<f64>; 3],
+    pub offdiag_curr: [Vec<f64>; 3],
+    pub nl_old: [Vec<f64>; 3],
+    pub nl_lin: [Vec<f64>; 3],
+    pub nl_next: [Vec<f64>; 3],
+}
+
 /// Complete 3-component ADE + nonlinear state bank (`Ex`, `Ey`, `Ez`), plus precomputed Ampere `(ca, cb)` update slabs!
 #[derive(Clone, Debug)]
 pub struct AdeAndAmpereCoeffs {
@@ -892,6 +1063,7 @@ pub struct AdeAndAmpereCoeffs {
     pub ade_y: ComponentAdeBank,
     pub ade_z: ComponentAdeBank,
     pub nonlinear: NonlinearFdtdBank,
+    pub step_scratch: FdtdStepScratch,
 }
 
 impl AdeAndAmpereCoeffs {
@@ -1053,6 +1225,25 @@ impl AdeAndAmpereCoeffs {
         let (da_y, db_y) = make_h(mats.inv_mu_y.as_slice(), 1);
         let (da_z, db_z) = make_h(mats.inv_mu_z.as_slice(), 2);
 
+        let step_scratch = FdtdStepScratch {
+            ade_re: [
+                vec![0.0; ade_x.edge_indices.len()],
+                vec![0.0; ade_y.edge_indices.len()],
+                vec![0.0; ade_z.edge_indices.len()],
+            ],
+            offdiag_prev_re: [
+                vec![0.0; mats.offdiag_x.len()],
+                vec![0.0; mats.offdiag_y.len()],
+                vec![0.0; mats.offdiag_z.len()],
+            ],
+            offdiag_curr: [
+                vec![0.0; mats.offdiag_x.len()],
+                vec![0.0; mats.offdiag_y.len()],
+                vec![0.0; mats.offdiag_z.len()],
+            ],
+            ..Default::default()
+        };
+
         Self {
             ca_x,
             cb_x,
@@ -1070,6 +1261,7 @@ impl AdeAndAmpereCoeffs {
             ade_y,
             ade_z,
             nonlinear: NonlinearFdtdBank::default(),
+            step_scratch,
         }
     }
 }

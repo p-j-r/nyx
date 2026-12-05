@@ -200,6 +200,7 @@ pub fn threads() -> usize {
         // the global pool can only be built once; if something else built it first, rayon's own size applies
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(n)
+            .stack_size(16 * 1024 * 1024)
             .thread_name(|i| format!("nyx-pool-{i}"))
             .build_global();
         n
@@ -238,6 +239,7 @@ pub fn on_factor_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     match POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
+            .stack_size(16 * 1024 * 1024)
             .thread_name(|i| format!("nyx-factor-{i}"))
             .build()
             .ok()
@@ -306,7 +308,7 @@ where
     partial.iter().sum()
 }
 
-pub use crate::linalg::par::{chunk_map, for_chunks_mut, for_each_mut, worth_parallel};
+pub use crate::linalg::par::{chunk_map, for_chunks_mut, for_each_mut, join, worth_parallel};
 
 /// Evaluates `f` on fixed `chunk`-sized slices of `data` on the shared worker pool, returning results in chunk order.
 pub fn map_chunks<T: Sync, R: Send, F: Fn(&[T]) -> R + Sync>(
