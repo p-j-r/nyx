@@ -51,6 +51,52 @@ impl Physics for Dfs {
     }
 
     fn studies(&self) -> Vec<StudyDesc> {
+        let singular_edges_param = || {
+            ParamDesc::choice(
+                "singular_edges",
+                "Singular edge enrichment",
+                &["none", "quarter_point"],
+                "none",
+                "quarter_point: Barsoum 1/4-point mid-edge node shift on P2 elements meeting open conductor sheet tips/rim edges",
+            )
+        };
+        let freq_param = || {
+            ParamDesc::number(
+                "freq",
+                "Operating frequency",
+                "Hz",
+                0.0,
+                "operating frequency for AC quasi-static dielectric loss (G and Q_diel; 0 for DC)",
+            )
+            .range(Some(0.0), None)
+        };
+        let bioheat_params = || -> Vec<ParamDesc> {
+            vec![
+                ParamDesc::number(
+                    "w_b",
+                    "Blood perfusion coefficient",
+                    "W/(m^3 K)",
+                    0.0,
+                    "default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+                )
+                .range(Some(0.0), None),
+                ParamDesc::number(
+                    "perfusion",
+                    "Blood perfusion coefficient (alias)",
+                    "W/(m^3 K)",
+                    0.0,
+                    "alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+                )
+                .range(Some(0.0), None),
+                ParamDesc::number(
+                    "t_blood",
+                    "Blood reference temperature",
+                    "K",
+                    310.15,
+                    "arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+                ),
+            ]
+        };
         vec![
             StudyDesc {
                 kind: "electrostatic".into(),
@@ -65,13 +111,7 @@ impl Physics for Dfs {
                         "volumetric_fem",
                         "volumetric_fem: 2D/3D finite elements; planar_bem: 2D layered-dielectric boundary elements on planar conductor sheets; auto: planar_bem when applicable, otherwise volumetric_fem",
                     ),
-                    ParamDesc::choice(
-                        "singular_edges",
-                        "Singular edge enrichment",
-                        &["none", "quarter_point"],
-                        "none",
-                        "quarter_point: Barsoum 1/4-point mid-edge node shift on 3D P2 elements meeting open conductor sheet perimeter edges",
-                    ),
+                    singular_edges_param(),
                     ParamDesc::boolean(
                         "richardson",
                         "Richardson extrapolation",
@@ -129,15 +169,15 @@ impl Physics for Dfs {
                         "none",
                         "Prager-Synge H(div) equilibrated-flux lower/upper capacitance bounds; midpoint sets C = 0.5 * (C^up + C^low)",
                     ),
-                    ParamDesc::number(
-                        "freq",
-                        "Operating frequency",
-                        "Hz",
-                        0.0,
-                        "operating frequency for AC quasi-static dielectric loss (G and Q_diel; 0 for DC)",
-                    )
-                    .range(Some(0.0), None),
+                    freq_param(),
                 ],
+            },
+            StudyDesc {
+                kind: "axisymmetric_electrostatic".into(),
+                name: "Electrostatics, axisymmetric".into(),
+                doc: "Axisymmetric electrostatics in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure): 1/r d/dr(r eps dV/dr) + d/dz(eps dV/dz) = -rho_v.".into(),
+                dims: Dims::Two,
+                params: vec![singular_edges_param(), freq_param()],
             },
             StudyDesc {
                 kind: "conduction".into(),
@@ -147,37 +187,55 @@ impl Physics for Dfs {
                 params: vec![],
             },
             StudyDesc {
+                kind: "axisymmetric_conduction".into(),
+                name: "Steady electrical conduction, axisymmetric".into(),
+                doc: "Axisymmetric steady Ohmic current flow and Joule heating in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure).".into(),
+                dims: Dims::Two,
+                params: vec![],
+            },
+            StudyDesc {
                 kind: "heat_stationary".into(),
                 name: "Heat transfer, stationary".into(),
-                doc: "Temperature for fixed temperatures, fluxes, convection and sources: div(k grad T) + Q = 0."
+                doc: "Temperature for fixed temperatures, fluxes, convection, Pennes perfusion and sources: -div(k grad T) + w_b (T - T_blood) = Q."
                     .into(),
                 dims: Dims::Both,
-                params: vec![],
+                params: bioheat_params(),
+            },
+            StudyDesc {
+                kind: "axisymmetric_heat_stationary".into(),
+                name: "Heat transfer, stationary axisymmetric".into(),
+                doc: "Axisymmetric stationary heat transfer in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure) with optional Pennes bioheat perfusion.".into(),
+                dims: Dims::Two,
+                params: bioheat_params(),
             },
             StudyDesc {
                 kind: "heat_transient".into(),
                 name: "Heat transfer, transient".into(),
-                doc: "Temperature in time from an initial field: rho Cp dT/dt = div(k grad T) + Q.".into(),
+                doc: "Temperature in time from an initial field: rho Cp dT/dt = div(k grad T) + Q + w_b (T_blood - T).".into(),
                 dims: Dims::Both,
-                params: vec![
-                    ParamDesc::number("t_end", "End time", "s", 1.0, "")
-                        .required()
-                        .range(Some(f64::MIN_POSITIVE), None),
-                    ParamDesc::integer("n_out", "Output times", 10, 1, "number of stored time steps"),
-                    ParamDesc::text(
-                        "t0",
-                        "Initial temperature",
-                        "293.15",
-                        "an expression in x, y, z (m), giving kelvin",
-                    ),
-                    ParamDesc::choice(
-                        "time_stepper",
-                        "Time stepper",
-                        &["fixed", "adaptive"],
-                        "fixed",
-                        "transient integrator: fixed BDF2 (default) or adaptive variable-order BDF(1-2)",
-                    ),
-                ],
+                params: {
+                    let mut p = vec![
+                        ParamDesc::number("t_end", "End time", "s", 1.0, "")
+                            .required()
+                            .range(Some(f64::MIN_POSITIVE), None),
+                        ParamDesc::integer("n_out", "Output times", 10, 1, "number of stored time steps"),
+                        ParamDesc::text(
+                            "t0",
+                            "Initial temperature",
+                            "293.15",
+                            "an expression in x, y, z (m), giving kelvin",
+                        ),
+                        ParamDesc::choice(
+                            "time_stepper",
+                            "Time stepper",
+                            &["fixed", "adaptive"],
+                            "fixed",
+                            "transient integrator: fixed BDF2 (default) or adaptive variable-order BDF(1-2)",
+                        ),
+                    ];
+                    p.extend(bioheat_params());
+                    p
+                },
             },
             StudyDesc {
                 kind: "magnetostatic".into(),
@@ -475,21 +533,80 @@ impl Physics for Dfs {
     fn properties(&self) -> Vec<PropDesc> {
         use PropKind::*;
         vec![
-            PropDesc::new("eps_r", "Relative permittivity", "", Tensor, &["electrostatic"], None),
-            PropDesc::new("tan_delta", "Dielectric loss tangent", "", Tensor, &["electrostatic"], Some(0.0)),
+            PropDesc::new(
+                "eps_r",
+                "Relative permittivity",
+                "",
+                Tensor,
+                &["electrostatic", "axisymmetric_electrostatic"],
+                None,
+            ),
+            PropDesc::new(
+                "tan_delta",
+                "Dielectric loss tangent",
+                "",
+                Tensor,
+                &["electrostatic", "axisymmetric_electrostatic"],
+                Some(0.0),
+            ),
             PropDesc::new(
                 "sigma",
                 "Electrical conductivity",
                 "S/m",
                 Tensor,
-                &["electrostatic", "conduction"],
+                &["electrostatic", "axisymmetric_electrostatic", "conduction", "axisymmetric_conduction"],
                 Some(0.0),
             ),
-            PropDesc::new("rho_v", "Charge density", "C/m^3", Scalar, &["electrostatic"], Some(0.0)),
-            PropDesc::new("k", "Thermal conductivity", "W/(m K)", Tensor, &["heat_stationary", "heat_transient"], None),
+            PropDesc::new(
+                "rho_v",
+                "Charge density",
+                "C/m^3",
+                Scalar,
+                &["electrostatic", "axisymmetric_electrostatic"],
+                Some(0.0),
+            ),
+            PropDesc::new(
+                "k",
+                "Thermal conductivity",
+                "W/(m K)",
+                Tensor,
+                &["heat_stationary", "axisymmetric_heat_stationary", "heat_transient"],
+                None,
+            ),
             PropDesc::new("rho", "Density", "kg/m^3", Scalar, &["heat_transient"], None),
             PropDesc::new("Cp", "Specific heat", "J/(kg K)", Scalar, &["heat_transient"], None),
-            PropDesc::new("Q", "Heat source", "W/m^3", Scalar, &["heat_stationary", "heat_transient"], Some(0.0)),
+            PropDesc::new(
+                "Q",
+                "Heat source",
+                "W/m^3",
+                Scalar,
+                &["heat_stationary", "axisymmetric_heat_stationary", "heat_transient"],
+                Some(0.0),
+            ),
+            PropDesc::new(
+                "w_b",
+                "Blood perfusion coefficient",
+                "W/(m^3 K)",
+                Scalar,
+                &["heat_stationary", "axisymmetric_heat_stationary", "heat_transient"],
+                Some(0.0),
+            ),
+            PropDesc::new(
+                "perfusion",
+                "Blood perfusion coefficient (alias for w_b)",
+                "W/(m^3 K)",
+                Scalar,
+                &["heat_stationary", "axisymmetric_heat_stationary", "heat_transient"],
+                Some(0.0),
+            ),
+            PropDesc::new(
+                "t_blood",
+                "Blood reference temperature",
+                "K",
+                Scalar,
+                &["heat_stationary", "axisymmetric_heat_stationary", "heat_transient"],
+                Some(310.15),
+            ),
             PropDesc::new("mu_r", "Relative permeability", "", Scalar, &["magnetostatic"], Some(1.0)),
         ]
     }
@@ -522,19 +639,19 @@ impl Physics for Dfs {
 
     fn fields(&self, study: &str) -> Vec<FieldDesc> {
         match study {
-            "electrostatic" => vec![
+            "electrostatic" | "axisymmetric_electrostatic" => vec![
                 FieldDesc::new("V", "V", &[], "electric potential"),
-                FieldDesc::new("E", "V/m", &WAFER, "electric field (2D: x and z)"),
+                FieldDesc::new("E", "V/m", &WAFER, "electric field (2D: x and z; axisymmetric: r and z)"),
             ],
-            "conduction" => vec![
+            "conduction" | "axisymmetric_conduction" => vec![
                 FieldDesc::new("V", "V", &[], "electric potential"),
-                FieldDesc::new("E", "V/m", &WAFER, "electric field (2D: x and z)"),
-                FieldDesc::new("J", "A/m^2", &WAFER, "current density (2D: x and z)"),
+                FieldDesc::new("E", "V/m", &WAFER, "electric field (2D: x and z; axisymmetric: r and z)"),
+                FieldDesc::new("J", "A/m^2", &WAFER, "current density (2D: x and z; axisymmetric: r and z)"),
                 FieldDesc::new("Q_joule", "W/m^3", &[], "volumetric Joule heating power density"),
             ],
-            "heat_stationary" | "heat_transient" => vec![
+            "heat_stationary" | "axisymmetric_heat_stationary" | "heat_transient" => vec![
                 FieldDesc::new("T", "K", &[], "temperature"),
-                FieldDesc::new("q", "W/m^2", &WAFER, "heat flux (2D: x and z)"),
+                FieldDesc::new("q", "W/m^2", &WAFER, "heat flux (2D: x and z; axisymmetric: r and z)"),
             ],
             "magnetostatic" => vec![
                 FieldDesc::new("A", "T m", &[], "magnetic vector potential / stream magnitude"),
@@ -560,15 +677,17 @@ impl Physics for Dfs {
 
     fn study_exports(&self, study: &str) -> Vec<FieldLink> {
         match study {
-            "electrostatic" => {
+            "electrostatic" | "axisymmetric_electrostatic" => {
                 vec![FieldLink::new("dfs.V", "potential"), FieldLink::new("dfs.E", "electric_field")]
             }
-            "conduction" => vec![
+            "conduction" | "axisymmetric_conduction" => vec![
                 FieldLink::new("dfs.V", "potential"),
                 FieldLink::new("dfs.E", "electric_field"),
                 FieldLink::new("dfs.Q_joule", "heat_source").with_combine(nyx_physics::CombineOp::Sum),
             ],
-            "heat_stationary" | "heat_transient" => vec![FieldLink::new("dfs.T", "temperature")],
+            "heat_stationary" | "axisymmetric_heat_stationary" | "heat_transient" => {
+                vec![FieldLink::new("dfs.T", "temperature")]
+            }
             "magnetostatic" => vec![FieldLink::new("dfs.B", "magnetic_field")],
             _ => self.exports(),
         }
@@ -576,8 +695,10 @@ impl Physics for Dfs {
 
     fn study_imports(&self, study: &str) -> Vec<FieldLink> {
         match study {
-            "heat_stationary" | "heat_transient" => vec![FieldLink::new("dfs.heat_source", "heat_source")],
-            "conduction" => vec![FieldLink::new("dfs.temperature", "temperature")],
+            "heat_stationary" | "axisymmetric_heat_stationary" | "heat_transient" => {
+                vec![FieldLink::new("dfs.heat_source", "heat_source")]
+            }
+            "conduction" | "axisymmetric_conduction" => vec![FieldLink::new("dfs.temperature", "temperature")],
             _ => vec![],
         }
     }
@@ -607,7 +728,8 @@ impl Physics for Dfs {
         validate_spec(self, spec)?;
         let prepared = ctx.ensure_prepared(mesh);
         self.validate_prepared(spec, &prepared)?;
-        if ctx.frequency.is_none() && spec.study.kind == "electrostatic" {
+        if ctx.frequency.is_none() && matches!(spec.study.kind.as_str(), "electrostatic" | "axisymmetric_electrostatic")
+        {
             ctx.frequency =
                 spec.study.params.get("freq").and_then(|v| v.as_f64()).filter(|&f| f > 0.0 && f.is_finite());
         }
@@ -636,7 +758,10 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
     if ctx.transferred_inputs.is_empty() && ctx.transferred_input_lists.is_empty() {
         return Ok(());
     }
-    let use_simplex_tgt = mesh.is_pure_simplex() && !problem.has_infinite_element();
+    let use_simplex_tgt = mesh.is_pure_simplex()
+        && !problem.has_infinite_element()
+        && !problem.study.is_axisymmetric()
+        && !(mesh.dim() == 2 && mesh_has_curved(mesh));
     enum HeatTarget {
         Simplex(Box<Discretisation>),
         Mixed(Box<femcore::mesh::MixedDiscretisation>),
@@ -683,7 +808,7 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
         TransferIndex::new(src, domain_names, TransferOptions::default()).map_err(|e| Error::from_kernel(e.to_string()))
     }
 
-    if matches!(problem.study, Study::HeatStationary | Study::HeatTransient { .. }) {
+    if problem.study.is_heat() {
         if let Some(tlist) = ctx.transferred_input_lists.get("heat_source").filter(|v| !v.is_empty()) {
             let mut cross: Vec<(&nyx_physics::TransferredField, f64)> = Vec::new();
             let mut same_cell_acc: Option<Vec<f64>> = None;
@@ -837,10 +962,10 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
                 problem.heat_source_extra.clear();
             }
         }
-    } else if matches!(problem.study, Study::Conduction) {
+    } else if problem.study.is_conduction() {
         if let Some(tf) = ctx.transferred_inputs.get("temperature") {
             if !tf.is_same_mesh(mesh) {
-                let sampled = if mesh.is_pure_simplex() {
+                let sampled = if use_simplex_tgt {
                     let tgt_disc = discretise(mesh)?;
                     tf.sample_cell_nodes(&tgt_disc, &problem.domain_names, 2)?
                 } else {
@@ -906,11 +1031,26 @@ pub fn run_prepared(
     problem.check_finite().map_err(Error::NonFinite)?;
     let mesh = prepared.mesh();
     let mixed = prepared.check_and_mixed()?;
+    if problem.study.is_axisymmetric() {
+        common::validate_axisymmetric_mixed(&mixed).map_err(Error::invalid)?;
+    }
+    if problem.study.is_heat() && problem.perfusion < 0.0 {
+        return Err(Error::invalid(format!(
+            "blood perfusion parameter 'perfusion' must be >= 0 (got {})",
+            problem.perfusion
+        )));
+    }
     if mesh_has_curved(mesh) || mixed.has_curved() {
         match &problem.study {
-            Study::Conduction | Study::HeatStationary | Study::HeatTransient { .. } if mesh.is_pure_simplex() => {
+            Study::Conduction
+            | Study::AxisymmetricConduction
+            | Study::HeatStationary
+            | Study::AxisymmetricHeatStationary
+            | Study::HeatTransient { .. }
+                if mesh.is_pure_simplex() && mesh.dim() != 2 =>
+            {
                 return Err(Error::Unsupported(
-                    "heat transfer and steady conduction do not support curved simplex edge nodes (R32)".into(),
+                    "heat transfer and steady conduction do not support 3D curved simplex edge nodes (R32)".into(),
                 ));
             }
             Study::Magnetostatic { .. } => {
@@ -919,7 +1059,7 @@ pub fn run_prepared(
             _ => {}
         }
     }
-    if matches!(problem.study, Study::Electrostatic) {
+    if problem.study.is_electrostatic() {
         if !(problem.adapt_rel_tol > 0.0
             && problem.adapt_passes >= 1
             && problem.adapt_min_converged_passes >= 1
@@ -982,23 +1122,30 @@ pub fn run_prepared(
             }
         }
     }
-    let use_mixed = !mesh.is_pure_simplex() || problem.has_infinite_element();
+    let use_mixed = !mesh.is_pure_simplex()
+        || problem.has_infinite_element()
+        || problem.study.is_axisymmetric()
+        || (mesh.dim() == 2 && (mesh_has_curved(mesh) || mixed.has_curved()));
     let mut result = {
         let _s = progress::stage(format!("solving diffusion on a {}D mesh of {} cells", mesh.dim(), mesh.n_cells()));
         if use_mixed {
             match problem.study {
-                Study::Electrostatic => solve_electrostatics_mixed(mesh, problem),
-                Study::Conduction => solve_conduction_mixed(mesh, problem),
+                Study::Electrostatic | Study::AxisymmetricElectrostatic => solve_electrostatics_mixed(mesh, problem),
+                Study::Conduction | Study::AxisymmetricConduction => solve_conduction_mixed(mesh, problem),
                 Study::Magnetostatic { .. } => solve_magnetostatics_mixed(mesh, problem),
-                Study::HeatStationary | Study::HeatTransient { .. } => solve_heat_mixed(mesh, problem),
+                Study::HeatStationary | Study::AxisymmetricHeatStationary | Study::HeatTransient { .. } => {
+                    solve_heat_mixed(mesh, problem)
+                }
             }
         } else {
             let d = discretise(mesh)?;
             match problem.study {
-                Study::Electrostatic => solve_electrostatics(&d, problem),
-                Study::Conduction => solve_conduction(&d, problem),
+                Study::Electrostatic | Study::AxisymmetricElectrostatic => solve_electrostatics(&d, problem),
+                Study::Conduction | Study::AxisymmetricConduction => solve_conduction(&d, problem),
                 Study::Magnetostatic { .. } => solve_magnetostatics(&d, problem),
-                Study::HeatStationary | Study::HeatTransient { .. } => solve_heat(&d, problem),
+                Study::HeatStationary | Study::AxisymmetricHeatStationary | Study::HeatTransient { .. } => {
+                    solve_heat(&d, problem)
+                }
             }
         }
         .map_err(Error::from_kernel)?

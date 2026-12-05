@@ -19,6 +19,7 @@ mod meshing;
 mod moved;
 mod open_boundaries_ie;
 mod pr1_dfs_fixes;
+mod pr2_dfs_capabilities;
 mod qcap_solvers;
 mod scalar;
 mod stages;

@@ -4,21 +4,24 @@
 //! charged ones. Three stages (ADR 9): `assemble_electrostatics`, `solve_potential`, `electrostatics_fields`; `solve_electrostatics` runs them.
 
 use crate::common::{
-    assemble_boundary_load_field, assemble_boundary_load_mixed, assemble_boundary_mass_curved_aware,
-    assemble_farfield_robin_mixed, assemble_ie_outer_robin_mixed, assemble_laplace_ie_mixed, assemble_source_field,
-    assemble_source_mixed, cell_gradient, cell_tensor_mixed, cell_values_at_nodes_mixed, cell_values_mixed,
+    assemble_boundary_load_field, assemble_boundary_load_mixed_weighted, assemble_boundary_mass_curved_aware,
+    assemble_farfield_robin_mixed_weighted, assemble_ie_outer_robin_mixed, assemble_ie_outer_robin_mixed_weighted,
+    assemble_laplace_ie_mixed, assemble_laplace_ie_mixed_weighted, assemble_source_field,
+    assemble_source_mixed_weighted, cell_gradient, cell_tensor_mixed, cell_values_at_nodes_mixed, cell_values_mixed,
     check_boundary_labels_mixed, classify_ie_outer_facets_mixed, components, dirichlet_constraints_field,
-    farfield_centroid_mixed, farfield_positive_measure_mixed, minmax, norm_of, plane_tensors, plane_tensors_mixed,
-    resolve_ie_domains_mixed, sample_mixed_gradients_at_nodes,
+    farfield_centroid_mixed_weighted, farfield_positive_measure_mixed_weighted, mesh_has_curved_edges, minmax, norm_of,
+    plane_tensors, plane_tensors_mixed, resolve_ie_domains_mixed, sample_mixed_gradients_at_nodes,
+    validate_axisymmetric_mixed,
 };
 use crate::diag::{solve_spd_checked, solve_spd_mixed_checked, DfsDiag};
 use crate::problem::{BcKind, Problem};
 use femcore::fem::*;
-use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+use femcore::fem_mixed::{quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap};
 use femcore::fields::{node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::driver::{backward_residual_many, dense_eigh, DirectSolver};
 use femcore::material::{self, M3};
+use femcore::mesh::cells::CellType;
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::{LinearSolver, TensorKind};
 use femcore::vvuq::{SourceField, UniformSource};
@@ -217,14 +220,127 @@ pub(crate) fn assemble_laplace_tensor_curved_3d(mesh: &Discretisation, order: us
     }))
 }
 
-/// Enriches a 3D mesh for P2 Barsoum quarter-point singularity capture (`singular_edges = "quarter_point"`)
-/// when `mesh` has not already been enriched by `sheet3d`:
-/// finds all open perimeter vertices of interior zero-thickness conductor sheet facets (`Terminal`, `Ground`,
-/// or `Potential`), shifts mid-edge geometry nodes via [`femcore::meshing::singularity::apply_quarter_point_nodes`],
-/// clamps `xi_QP` upward on curved rims, and validates positive `CurvedTet` Jacobians across all 216 Gauss points
-/// of `quad_rule_collapsed(8)`.
+fn enrich_quarter_point_2d(mesh: &Discretisation, cond_labels: &[i32]) -> Option<(Discretisation, usize, usize)> {
+    let nv = mesh.n_points();
+    let cond_set: BTreeSet<i32> = cond_labels.iter().copied().collect();
+    let exterior = mesh.exterior_facets();
+    let mut ext_vert = vec![false; nv];
+    let mut sheet_deg = vec![0usize; nv];
+    for f in 0..mesh.n_facets() {
+        let fv = mesh.facet(f);
+        if exterior[f] {
+            for &v in fv {
+                if (v as usize) < nv {
+                    ext_vert[v as usize] = true;
+                }
+            }
+        } else if cond_set.contains(&mesh.facet_labels[f]) && fv.len() == 2 {
+            for &v in fv {
+                if (v as usize) < nv {
+                    sheet_deg[v as usize] += 1;
+                }
+            }
+        }
+    }
+    let tip_verts: Vec<bool> = (0..nv).map(|v| !ext_vert[v] && sheet_deg[v] == 1).collect();
+    let n_tips = tip_verts.iter().filter(|&&t| t).count();
+    if n_tips == 0 {
+        return None;
+    }
+
+    let xi_qp = femcore::meshing::singularity::DEFAULT_QUARTER_POINT_XI;
+    let pt2 = |v: usize| -> [f64; 3] {
+        let p = mesh.point(v);
+        [p[0], p[1], 0.0]
+    };
+    let mut edge_map: BTreeMap<[u32; 2], [f64; 3]> = mesh.edge_node_list().into_iter().collect();
+    let mut cand_qp: BTreeSet<[u32; 2]> = BTreeSet::new();
+    for &(a, b) in mesh.edges() {
+        let (ua, ub) = (a as usize, b as usize);
+        if !(ua < nv && ub < nv && (tip_verts[ua] ^ tip_verts[ub])) {
+            continue;
+        }
+        let key = [a.min(b), a.max(b)];
+        let (pa, pb) = (pt2(ua), pt2(ub));
+        let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.0];
+        let edge_len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+        if let Some(&q_existing) = edge_map.get(&key) {
+            let sag = (q_existing[0] - mid[0]).hypot(q_existing[1] - mid[1]);
+            if sag > 1e-12 * edge_len {
+                continue;
+            }
+        }
+        let (p_tip, p_other) = if tip_verts[ua] { (pa, pb) } else { (pb, pa) };
+        let q = [(1.0 - xi_qp) * p_tip[0] + xi_qp * p_other[0], (1.0 - xi_qp) * p_tip[1] + xi_qp * p_other[1], 0.0];
+        edge_map.insert(key, q);
+        cand_qp.insert(key);
+    }
+    if cand_qp.is_empty() {
+        return None;
+    }
+
+    let qrule = quad_rule_mixed(CellType::Tri, 8);
+    let mut sn = Vec::new();
+    let mut sdn = Vec::new();
+    let mut enriched = mesh.clone();
+    loop {
+        let edge_vec: Vec<([u32; 2], [f64; 3])> = edge_map.iter().map(|(&k, &p)| (k, p)).collect();
+        let qp_vec: Vec<[u32; 2]> = cand_qp.iter().copied().collect();
+        enriched.set_edge_nodes(&edge_vec);
+        enriched.set_qp_edges(&qp_vec);
+        let Ok(md) = MixedDiscretisation::from_simplex_mesh(&enriched) else {
+            return None;
+        };
+        let mut bad_keys = Vec::new();
+        for c in 0..enriched.n_cells() {
+            let cv = enriched.cell(c);
+            let edges_c = [
+                [cv[0].min(cv[1]), cv[0].max(cv[1])],
+                [cv[0].min(cv[2]), cv[0].max(cv[2])],
+                [cv[1].min(cv[2]), cv[1].max(cv[2])],
+            ];
+            if !edges_c.iter().any(|k| cand_qp.contains(k)) {
+                continue;
+            }
+            let (p0, p1, p2) = (pt2(cv[0] as usize), pt2(cv[1] as usize), pt2(cv[2] as usize));
+            let det_s = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+            let iso = IsoparametricCell::from_mesh(&md, c);
+            let valid = det_s.is_finite()
+                && det_s.abs() > 1e-300
+                && qrule.pts.iter().all(|xi| {
+                    let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                    jac.det.is_finite() && jac.det * det_s > 1e-12 * det_s * det_s
+                });
+            if !valid {
+                for k in edges_c {
+                    if cand_qp.contains(&k) {
+                        bad_keys.push(k);
+                    }
+                }
+            }
+        }
+        if bad_keys.is_empty() {
+            break;
+        }
+        for k in bad_keys {
+            cand_qp.remove(&k);
+            edge_map.remove(&k);
+        }
+        if cand_qp.is_empty() {
+            return None;
+        }
+    }
+    let n_shifted = cand_qp.len();
+    Some((enriched, n_tips, n_shifted))
+}
+
+/// Enriches a 2D or 3D mesh for P2 Barsoum quarter-point singularity capture (`singular_edges = "quarter_point"`)
+/// when `mesh` has not already been enriched:
+/// in 3D finds open perimeter vertices of interior zero-thickness conductor sheet facets, and in 2D finds interior
+/// conductor sheet tip vertices, shifts incident mid-edge nodes to Barsoum 1/4-points, and verifies strict interior
+/// Jacobian positivity.
 pub fn enrich_quarter_point_mesh(mesh: &Discretisation, spec: &Problem) -> Option<(Discretisation, usize, usize)> {
-    if spec.order != 2 || mesh.dim != 3 || spec.singular_edges != "quarter_point" || mesh.has_qp() {
+    if spec.order != 2 || (mesh.dim != 2 && mesh.dim != 3) || spec.singular_edges != "quarter_point" || mesh.has_qp() {
         return None;
     }
     let mut cond_labels = Vec::new();
@@ -239,6 +355,9 @@ pub fn enrich_quarter_point_mesh(mesh: &Discretisation, spec: &Problem) -> Optio
     }
     if cond_labels.is_empty() {
         return None;
+    }
+    if mesh.dim == 2 {
+        return enrich_quarter_point_2d(mesh, &cond_labels);
     }
     let rim_verts = femcore::meshing::singularity::sheet_rim_vertices(mesh, &cond_labels);
     if !rim_verts.iter().any(|&r| r) {
@@ -268,7 +387,7 @@ pub fn enrich_quarter_point_mesh(mesh: &Discretisation, spec: &Problem) -> Optio
 /// - Deduplicates quarter-point enrichment if `sheet3d` (`set_mesh`) already enriched `mesh`;
 /// - Otherwise enriches `mesh` when `spec.singular_edges == "quarter_point"` and `spec.order == 2`.
 pub fn prepare_electro_mesh(mesh: &Discretisation, spec: &Problem) -> (Option<(Discretisation, usize, usize)>, bool) {
-    if mesh.dim == 3 && mesh.has_qp() {
+    if (mesh.dim == 2 || mesh.dim == 3) && mesh.has_qp() {
         if spec.order < 2 {
             let qp_set: BTreeSet<[u32; 2]> = mesh.qp_edge_list().into_iter().collect();
             let smooth_nodes: Vec<([u32; 2], [f64; 3])> =
@@ -281,6 +400,28 @@ pub fn prepare_electro_mesh(mesh: &Discretisation, spec: &Problem) -> (Option<(D
         return (None, true);
     }
     (enrich_quarter_point_mesh(mesh, spec), false)
+}
+
+fn append_terminal_charge_scalars(
+    scalars: &mut Vec<(String, Scalar)>,
+    terminals: &[(String, Vec<i32>)],
+    term_dofs: &[BTreeSet<usize>],
+    bg_dofs: &BTreeSet<usize>,
+    kv0: &[f64],
+    f: &[f64],
+) {
+    let mut q_total = 0.0;
+    for (i, (name, _)) in terminals.iter().enumerate() {
+        let mut q_i = 0.0;
+        for &d in &term_dofs[i] {
+            if !bg_dofs.contains(&d) {
+                q_i += kv0[d] - f[d];
+            }
+        }
+        q_total += q_i;
+        scalars.push((format!("Q {name} (C)"), Scalar::Num(q_i)));
+    }
+    scalars.push(("Q total (C)".to_string(), Scalar::Num(q_total)));
 }
 
 /// Assembles the 3D spherical `1/r` asymptotic Robin surface stiffness matrix on boundary triangles
@@ -1181,6 +1322,30 @@ fn compute_amr_indicators_on_work_mesh(
 }
 
 pub fn solve_electrostatics(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
+    if spec.study.is_axisymmetric() {
+        if spec.formulation == "planar_bem" {
+            return Err("unsupported: planar_bem does not support axisymmetric_electrostatic".into());
+        }
+        if spec.flux_bounds != "none" || spec.adapt_passes > 1 {
+            return Err(
+                "unsupported: axisymmetric_electrostatic does not support flux_bounds or adapt_passes > 1".into()
+            );
+        }
+        let m = Mesh::from_solver_mesh(mesh).map_err(|e| e.to_string())?;
+        return solve_electrostatics_mixed(&m, spec);
+    }
+    if mesh.dim == 2
+        && spec.adapt_passes <= 1
+        && spec.flux_bounds == "none"
+        && !matches!(spec.formulation.as_str(), "planar_bem")
+        && (mesh.has_curved()
+            || (spec.order == 2
+                && spec.singular_edges == "quarter_point"
+                && enrich_quarter_point_mesh(mesh, spec).is_some()))
+    {
+        let m = Mesh::from_solver_mesh(mesh).map_err(|e| e.to_string())?;
+        return solve_electrostatics_mixed(&m, spec);
+    }
     match mesh.dim {
         2 => solve_electrostatics_with_source_and_robin::<2, UniformSource>(mesh, spec, &UniformSource, &[]),
         3 => solve_electrostatics_with_source_and_robin::<3, UniformSource>(mesh, spec, &UniformSource, &[]),
@@ -1394,15 +1559,17 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
         && n_free > 0;
 
     let mut log = Vec::new();
+    let edge_word = if m_work.dim == 2 { "tri" } else { "tet" };
+    let tip_word = if m_work.dim == 2 { "tip" } else { "perimeter" };
     if let Some((_, n_rim, n_edges)) = &qp_info {
         if *n_edges > 0 {
             log.push(format!(
-                "singular_edges=quarter_point: shifted {n_edges} tet edges meeting {n_rim} conductor sheet perimeter vertices to Barsoum 1/4-points (all affected cells verified det(J) > 0)"
+                "singular_edges=quarter_point: shifted {n_edges} {edge_word} edges meeting {n_rim} conductor sheet {tip_word} vertices to Barsoum 1/4-points (all affected cells verified det(J) > 0)"
             ));
         }
     } else if already_qp {
         log.push(format!(
-            "singular_edges=quarter_point: using {} pre-enriched quarter-point tet edges from mesher",
+            "singular_edges=quarter_point: using {} pre-enriched quarter-point {edge_word} edges from mesher",
             m_work.qp_edge_list().len()
         ));
     }
@@ -1620,6 +1787,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
         }
     }
 
+    append_terminal_charge_scalars(&mut scalars, &terminals, &term_dofs, &bg_dofs, &kv_all[0], &asm.f);
     scalars.push(("maxwell_raw_asymmetry_rel".into(), Scalar::Num(raw_asym)));
 
     if spec.adapt_passes > 1 {
@@ -1820,11 +1988,22 @@ fn electrostatics_fields_mixed(
     (fields, cell_fields)
 }
 
-/// Solves electrostatics natively on a mixed mesh (`Tri`/`Quad` in 2D, `Tet`/`Prism`/`Hex` in 3D)
-/// and/or with domain-applied static Infinite Elements (`BcKind::InfiniteElement`), preserving the
-/// pure-simplex fast path when `mesh.is_pure_simplex() && !spec.has_infinite_element()`.
+/// Solves electrostatics (`Study::Electrostatic` or `Study::AxisymmetricElectrostatic`) natively on
+/// mixed (`Tri`/`Quad` in 2D, `Tet`/`Prism`/`Hex` in 3D), 2D curved (`Tri6`), axisymmetric `(r, z)`,
+/// and Infinite Element meshes, delegating straight Cartesian simplices without IE/QP to [`solve_electrostatics`].
 pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, String> {
-    if mesh.is_pure_simplex() && !spec.has_infinite_element() {
+    if !spec.study.is_electrostatic() {
+        return Err(
+            "solve_electrostatics_mixed requires Study::Electrostatic or Study::AxisymmetricElectrostatic".into()
+        );
+    }
+    let axisymmetric = spec.study.is_axisymmetric();
+    if axisymmetric && spec.formulation == "planar_bem" {
+        return Err("unsupported: planar_bem does not support axisymmetric_electrostatic".into());
+    }
+    let need_2d_qp_or_curved =
+        mesh.dim() == 2 && (mesh_has_curved_edges(mesh) || (spec.order == 2 && spec.singular_edges == "quarter_point"));
+    if mesh.is_pure_simplex() && !spec.has_infinite_element() && !axisymmetric && !need_2d_qp_or_curved {
         let d = discretise(mesh).map_err(|e| e.to_string())?;
         return solve_electrostatics(&d, spec);
     }
@@ -1839,7 +2018,23 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
 
     let t0 = Instant::now();
     let order = spec.order;
-    let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
+    let (mixed, qp_info, already_qp) = if mesh.is_pure_simplex()
+        && (spec.singular_edges == "quarter_point"
+            || matches!(mesh, Mesh::D2(m) if !m.qp_edges.is_empty())
+            || matches!(mesh, Mesh::D3(m) if !m.qp_edges.is_empty()))
+    {
+        let d = discretise(mesh).map_err(|e| e.to_string())?;
+        let (qp_info, already_qp) = prepare_electro_mesh(&d, spec);
+        let m_work = qp_info.as_ref().map_or(&d, |(m, _, _)| m);
+        let md = MixedDiscretisation::from_simplex_mesh(m_work)?;
+        (md, qp_info.map(|(_, r, e)| (r, e)), already_qp)
+    } else {
+        let md = discretise_mixed(mesh).map_err(|e| e.to_string())?;
+        (md, None, false)
+    };
+    if axisymmetric {
+        validate_axisymmetric_mixed(&mixed)?;
+    }
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(&mixed, space);
 
@@ -1868,14 +2063,22 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         t
     });
 
-    let mut k = assemble_laplace_ie_mixed(&mixed, &dof_map, &coeff, tensor_perm.as_deref(), &ie_map);
+    let mut k =
+        assemble_laplace_ie_mixed_weighted(&mixed, &dof_map, &coeff, tensor_perm.as_deref(), &ie_map, axisymmetric);
     let n = dof_map.n_dofs;
-    let mut f =
-        if rho.iter().any(|&r| r != 0.0) { assemble_source_mixed(&mixed, &dof_map, &rho) } else { vec![0.0; n] };
+    let mut f = if rho.iter().any(|&r| r != 0.0) {
+        assemble_source_mixed_weighted(&mixed, &dof_map, &rho, axisymmetric)
+    } else {
+        vec![0.0; n]
+    };
 
     let mut volt: BTreeMap<i32, f64> = BTreeMap::new();
     let (lo, hi) = mixed.bbox();
-    let default_origin = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+    let default_origin = if axisymmetric {
+        [0.0, 0.5 * (lo[1] + hi[1]), 0.0]
+    } else {
+        [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])]
+    };
     let mut open_origins: BTreeMap<i32, [f64; 3]> = BTreeMap::new();
     let mut terminals: Vec<(String, Vec<i32>)> = Vec::new();
 
@@ -1923,12 +2126,16 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
                     volt.entry(lab).or_insert(0.0);
                 }
                 BcKind::Open { origin } => {
-                    if mixed.dim != 3 {
+                    if mixed.dim != 3 && !axisymmetric {
                         return Err(
-                            "open boundary condition (spherical 1/r asymptotic Robin) requires a 3D mesh".into()
+                            "open boundary condition (spherical 1/r asymptotic Robin) requires a 3D or axisymmetric mesh"
+                                .into(),
                         );
                     }
-                    let r0 = origin.unwrap_or(default_origin);
+                    let mut r0 = origin.unwrap_or(default_origin);
+                    if axisymmetric {
+                        r0[0] = 0.0;
+                    }
                     if r0.iter().any(|x| !x.is_finite()) {
                         return Err("open boundary 'origin' must be finite".into());
                     }
@@ -1936,7 +2143,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
                 }
                 BcKind::SurfaceCharge(s) => {
                     if *s != 0.0 {
-                        let l = assemble_boundary_load_mixed(&mixed, &dof_map, &[lab], *s);
+                        let l = assemble_boundary_load_mixed_weighted(&mixed, &dof_map, &[lab], *s, axisymmetric);
                         f.iter_mut().zip(&l).for_each(|(a, b)| *a += b);
                     }
                 }
@@ -1952,7 +2159,8 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
     };
     let mut has_open = !open_origins.is_empty();
     for (&lab, &r0) in &open_origins {
-        let k_open = assemble_farfield_robin_mixed(&mixed, &dof_map, &[lab], 1, 1.0, r0, EPS0, eps_ff);
+        let k_open =
+            assemble_farfield_robin_mixed_weighted(&mixed, &dof_map, &[lab], 1, 1.0, r0, EPS0, eps_ff, axisymmetric);
         k = k.add_scaled(&k_open, 1.0);
     }
 
@@ -1962,12 +2170,21 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         if let BcKind::FarField { order: ff_order, decay_power, center } = &bc.kind {
             let ff_labs: Vec<i32> = bc.labels.iter().copied().filter(|l| !volt.contains_key(l)).collect();
             if !ff_labs.is_empty() {
-                let c = center.unwrap_or_else(|| farfield_centroid_mixed(&mixed, &ref_labels));
-                if farfield_positive_measure_mixed(&mixed, &ff_labs, c) > 0.0 {
+                let c = center.unwrap_or_else(|| farfield_centroid_mixed_weighted(&mixed, &ref_labels, axisymmetric));
+                if farfield_positive_measure_mixed_weighted(&mixed, &ff_labs, c, axisymmetric) > 0.0 {
                     has_positive_farfield = true;
                 }
-                let k_far =
-                    assemble_farfield_robin_mixed(&mixed, &dof_map, &ff_labs, *ff_order, *decay_power, c, EPS0, eps_ff);
+                let k_far = assemble_farfield_robin_mixed_weighted(
+                    &mixed,
+                    &dof_map,
+                    &ff_labs,
+                    *ff_order,
+                    *decay_power,
+                    c,
+                    EPS0,
+                    eps_ff,
+                    axisymmetric,
+                );
                 k = k.add_scaled(&k_far, 1.0);
             }
         }
@@ -1975,7 +2192,15 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
 
     let (ie_rat_facets, ie_exp_facets) = classify_ie_outer_facets_mixed(&mixed, &ie_map);
     if !ie_exp_facets.is_empty() {
-        let k_ie_rob = assemble_ie_outer_robin_mixed(&mixed, &dof_map, &ie_exp_facets, &ie_map, EPS0, eps_ff);
+        let k_ie_rob = assemble_ie_outer_robin_mixed_weighted(
+            &mixed,
+            &dof_map,
+            &ie_exp_facets,
+            &ie_map,
+            EPS0,
+            eps_ff,
+            axisymmetric,
+        );
         k = k.add_scaled(&k_ie_rob, 1.0);
         has_open = true;
     }
@@ -2109,6 +2334,20 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         && n_free > 0;
     let tol = if spec.tol > 0.0 { spec.tol } else { 1e-10 };
     let mut log = Vec::new();
+    let edge_word = if mixed.dim == 2 { "tri" } else { "tet" };
+    let tip_word = if mixed.dim == 2 { "tip" } else { "perimeter" };
+    if let Some((n_rim, n_edges)) = qp_info {
+        if n_edges > 0 {
+            log.push(format!(
+                "singular_edges=quarter_point: shifted {n_edges} {edge_word} edges meeting {n_rim} conductor sheet {tip_word} vertices to Barsoum 1/4-points (all affected cells verified det(J) > 0)"
+            ));
+        }
+    } else if already_qp {
+        log.push(format!(
+            "singular_edges=quarter_point: using {} pre-enriched quarter-point {edge_word} edges from mesher",
+            mixed.qp_edges.len()
+        ));
+    }
     let (v_all, mut diag) = solve_terminal_systems(
         use_amg,
         spec.solver,
@@ -2247,6 +2486,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         }
     }
 
+    append_terminal_charge_scalars(&mut scalars, &terminals, &term_dofs, &bg_dofs, &kv_all[0], &f);
     scalars.push(("maxwell_raw_asymmetry_rel".into(), Scalar::Num(raw_asym)));
     let cap_data = CapacitanceMatrixData {
         terminals: terminals.into_iter().map(|(n, _)| n).collect(),

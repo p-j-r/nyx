@@ -236,9 +236,15 @@ pub struct Bc {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Study {
     Electrostatic,
+    /// Axisymmetric electrostatics in `(r, z)` cylindrical meridian coordinates (`x[0] = r >= 0`, `x[1] = z`)
+    AxisymmetricElectrostatic,
     /// Steady Ohmic conduction `-div(sigma(T) grad V) = 0` with Joule heating export `Q_joule = grad V . sigma grad V`
     Conduction,
+    /// Axisymmetric steady Ohmic conduction in `(r, z)` cylindrical meridian coordinates
+    AxisymmetricConduction,
     HeatStationary,
+    /// Axisymmetric stationary heat transfer in `(r, z)` cylindrical meridian coordinates
+    AxisymmetricHeatStationary,
     /// `t0` is an expression in x, y, z (m) for the initial temperature
     HeatTransient {
         t_end: f64,
@@ -256,11 +262,42 @@ impl Study {
     pub fn kind(&self) -> &'static str {
         match self {
             Study::Electrostatic => "electrostatic",
+            Study::AxisymmetricElectrostatic => "axisymmetric_electrostatic",
             Study::Conduction => "conduction",
+            Study::AxisymmetricConduction => "axisymmetric_conduction",
             Study::HeatStationary => "heat_stationary",
+            Study::AxisymmetricHeatStationary => "axisymmetric_heat_stationary",
             Study::HeatTransient { .. } => "heat_transient",
             Study::Magnetostatic { .. } => "magnetostatic",
         }
+    }
+
+    /// True for 2D axisymmetric `(r, z)` revolution studies (`r = x[0] >= 0`, `2 * pi * r` measure).
+    pub fn is_axisymmetric(&self) -> bool {
+        matches!(
+            self,
+            Study::AxisymmetricElectrostatic | Study::AxisymmetricConduction | Study::AxisymmetricHeatStationary
+        )
+    }
+
+    /// True for planar/3D or axisymmetric electrostatics.
+    pub fn is_electrostatic(&self) -> bool {
+        matches!(self, Study::Electrostatic | Study::AxisymmetricElectrostatic)
+    }
+
+    /// True for planar/3D or axisymmetric steady conduction.
+    pub fn is_conduction(&self) -> bool {
+        matches!(self, Study::Conduction | Study::AxisymmetricConduction)
+    }
+
+    /// True for planar/3D or axisymmetric stationary heat transfer.
+    pub fn is_heat_stationary(&self) -> bool {
+        matches!(self, Study::HeatStationary | Study::AxisymmetricHeatStationary)
+    }
+
+    /// True for any heat-transfer study (stationary, axisymmetric stationary, or transient).
+    pub fn is_heat(&self) -> bool {
+        matches!(self, Study::HeatStationary | Study::AxisymmetricHeatStationary | Study::HeatTransient { .. })
     }
 }
 
@@ -303,6 +340,10 @@ pub struct Problem {
     pub freq: f64,
     /// far-field ambient temperature `T_inf` (K) for `heat_stationary` `far_field` / `infinite_element` BCs (default `293.15`)
     pub farfield_t_inf: f64,
+    /// study-level default Pennes bioheat blood perfusion coefficient `w_b >= 0` (`W/(m^3 K)`, default `0.0`)
+    pub perfusion: f64,
+    /// arterial blood reference temperature `T_blood` (`K`, default `310.15`) for Pennes bioheat perfusion
+    pub t_blood: f64,
     /// transient heat time stepper (`"fixed" | "adaptive"`, default `"fixed"`)
     pub time_stepper: String,
     /// optional 1-based boundary label -> physical metal film thickness `t_m` (m) from `LabelMap`
@@ -353,6 +394,8 @@ impl Problem {
             flux_bounds: "none".into(),
             freq: 0.0,
             farfield_t_inf: 293.15,
+            perfusion: 0.0,
+            t_blood: 310.15,
             time_stepper: "fixed".into(),
             sheet_thickness_m: BTreeMap::new(),
             sheet_etch_depth_m: BTreeMap::new(),
@@ -366,6 +409,18 @@ impl Problem {
             temperature_cell_nodes: None,
             compute_cell_fields: true,
         }
+    }
+
+    /// Builder helper to set study-level default Pennes bioheat perfusion `w_b >= 0` (`W/(m^3 K)`).
+    pub fn with_perfusion(mut self, w_b: f64) -> Self {
+        self.perfusion = w_b;
+        self
+    }
+
+    /// Builder helper to set arterial blood reference temperature `t_blood` (`K`) for Pennes bioheat.
+    pub fn with_t_blood(mut self, t_blood: f64) -> Self {
+        self.t_blood = t_blood;
+        self
     }
 
     /// Builder helper to select `"fixed"` or `"adaptive"` transient heat time integration.
@@ -508,6 +563,12 @@ impl Problem {
         }
         if !self.farfield_t_inf.is_finite() {
             return Err(format!("far_field ambient temperature t_inf is {}: it must be finite", self.farfield_t_inf));
+        }
+        if !self.perfusion.is_finite() {
+            return Err(format!("study parameter 'perfusion' (w_b) is {}: it must be a finite number", self.perfusion));
+        }
+        if !self.t_blood.is_finite() {
+            return Err(format!("blood temperature 't_blood' is {}: it must be a finite number", self.t_blood));
         }
         for (&dom, &v) in &self.sheet_thickness_m {
             if !v.is_finite() {
@@ -717,44 +778,84 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let mut flux_bounds = "none".to_string();
     let mut freq = 0.0_f64;
     let mut farfield_t_inf = 293.15_f64;
+    let mut perfusion = 0.0_f64;
+    let mut t_blood = 310.15_f64;
     let mut time_stepper = "fixed".to_string();
+    let parse_bioheat = |kind: &str| -> Result<(f64, f64), Error> {
+        let mut wb = 0.0_f64;
+        if sp.has("w_b") {
+            wb = sp.number("w_b")?;
+        } else if sp.has("perfusion") {
+            wb = sp.number("perfusion")?;
+        }
+        if !wb.is_finite() || wb < 0.0 {
+            return Err(Error::invalid(format!("study '{kind}': blood perfusion parameter must be >= 0 (got {wb})")));
+        }
+        let tb = if sp.has("t_blood") { sp.number("t_blood")? } else { 310.15 };
+        if !tb.is_finite() {
+            return Err(Error::NonFinite(format!("study '{kind}': blood temperature 't_blood' is {tb}")));
+        }
+        Ok((wb, tb))
+    };
     let study = match sd.kind.as_str() {
-        "electrostatic" => {
-            formulation = sp.text("formulation")?;
-            singular_edges = sp.text("singular_edges")?;
-            richardson = sp.boolean("richardson")?;
-            let ap = sp.integer("adapt_passes")?;
-            if ap < 1 {
-                return Err(Error::invalid("study 'electrostatic': parameter 'adapt_passes' must be >= 1"));
+        "electrostatic" | "axisymmetric_electrostatic" => {
+            if sd.kind == "electrostatic" {
+                formulation = sp.text("formulation")?;
+                singular_edges = sp.text("singular_edges")?;
+                richardson = sp.boolean("richardson")?;
+                let ap = sp.integer("adapt_passes")?;
+                if ap < 1 {
+                    return Err(Error::invalid("study 'electrostatic': parameter 'adapt_passes' must be >= 1"));
+                }
+                adapt_passes = ap as usize;
+                adapt_rel_tol = sp.number("adapt_rel_tol")?;
+                if !(adapt_rel_tol.is_finite() && adapt_rel_tol > 0.0) {
+                    return Err(Error::invalid("study 'electrostatic': parameter 'adapt_rel_tol' must be > 0"));
+                }
+                let amc = sp.integer("adapt_min_converged_passes")?;
+                if amc < 1 {
+                    return Err(Error::invalid(
+                        "study 'electrostatic': parameter 'adapt_min_converged_passes' must be >= 1",
+                    ));
+                }
+                adapt_min_converged_passes = amc as usize;
+                adapt_growth = sp.number("adapt_growth")?;
+                if !(adapt_growth.is_finite() && adapt_growth > 1.0) {
+                    return Err(Error::invalid("study 'electrostatic': parameter 'adapt_growth' must be > 1"));
+                }
+                adapt_mode = sp.text("adapt_mode")?;
+                adapt_estimator = sp.text("adapt_estimator")?;
+                flux_bounds = sp.text("flux_bounds")?;
+                freq = sp.number("freq")?;
+            } else {
+                if sp.has("singular_edges") {
+                    singular_edges = sp.text("singular_edges")?;
+                }
+                if sp.has("freq") {
+                    freq = sp.number("freq")?;
+                }
             }
-            adapt_passes = ap as usize;
-            adapt_rel_tol = sp.number("adapt_rel_tol")?;
-            if !(adapt_rel_tol.is_finite() && adapt_rel_tol > 0.0) {
-                return Err(Error::invalid("study 'electrostatic': parameter 'adapt_rel_tol' must be > 0"));
-            }
-            let amc = sp.integer("adapt_min_converged_passes")?;
-            if amc < 1 {
-                return Err(Error::invalid(
-                    "study 'electrostatic': parameter 'adapt_min_converged_passes' must be >= 1",
-                ));
-            }
-            adapt_min_converged_passes = amc as usize;
-            adapt_growth = sp.number("adapt_growth")?;
-            if !(adapt_growth.is_finite() && adapt_growth > 1.0) {
-                return Err(Error::invalid("study 'electrostatic': parameter 'adapt_growth' must be > 1"));
-            }
-            adapt_mode = sp.text("adapt_mode")?;
-            adapt_estimator = sp.text("adapt_estimator")?;
-            flux_bounds = sp.text("flux_bounds")?;
-            freq = sp.number("freq")?;
             if !(freq.is_finite() && freq >= 0.0) {
-                return Err(Error::invalid("study 'electrostatic': parameter 'freq' must be >= 0"));
+                return Err(Error::invalid(format!("study '{}': parameter 'freq' must be >= 0", sd.kind)));
             }
-            Study::Electrostatic
+            if sd.kind == "axisymmetric_electrostatic" {
+                Study::AxisymmetricElectrostatic
+            } else {
+                Study::Electrostatic
+            }
         }
         "conduction" => Study::Conduction,
-        "heat_stationary" => Study::HeatStationary,
+        "axisymmetric_conduction" => Study::AxisymmetricConduction,
+        "heat_stationary" => {
+            (perfusion, t_blood) = parse_bioheat("heat_stationary")?;
+            Study::HeatStationary
+        }
+        "axisymmetric_heat_stationary" => {
+            (perfusion, t_blood) = parse_bioheat("axisymmetric_heat_stationary")?;
+            Study::AxisymmetricHeatStationary
+        }
         "heat_transient" => {
+            (perfusion, t_blood) = parse_bioheat("heat_transient")?;
             if sp.has("time_stepper") {
                 time_stepper = sp.text("time_stepper")?.trim().to_ascii_lowercase();
                 if !matches!(time_stepper.as_str(), "fixed" | "adaptive") {
@@ -990,23 +1091,25 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             }
         }
         let ok = match &study {
-            Study::Electrostatic => kind.is_electrostatic(),
-            Study::Conduction => kind.is_conduction(),
-            Study::HeatStationary | Study::HeatTransient { .. } => kind.is_heat(),
+            Study::Electrostatic | Study::AxisymmetricElectrostatic => kind.is_electrostatic(),
+            Study::Conduction | Study::AxisymmetricConduction => kind.is_conduction(),
+            Study::HeatStationary | Study::AxisymmetricHeatStationary | Study::HeatTransient { .. } => kind.is_heat(),
             Study::Magnetostatic { .. } => kind.is_magnetostatic(),
         };
         if !ok {
             let expected = match &study {
-                Study::Electrostatic => "an electrostatics",
-                Study::Conduction => "a steady-conduction",
-                Study::HeatStationary | Study::HeatTransient { .. } => "a heat-transfer",
+                Study::Electrostatic | Study::AxisymmetricElectrostatic => "an electrostatics",
+                Study::Conduction | Study::AxisymmetricConduction => "a steady-conduction",
+                Study::HeatStationary | Study::AxisymmetricHeatStationary | Study::HeatTransient { .. } => {
+                    "a heat-transfer"
+                }
                 Study::Magnetostatic { .. } => "a magnetostatics",
             };
             return Err(Error::invalid(format!("'{}' is not {expected} boundary condition", kind.name())));
         }
         bcs.push(Bc { labels: r.labels, kind });
     }
-    if matches!(study, Study::Electrostatic) {
+    if study.is_electrostatic() {
         if flux_bounds != "none" && singular_edges == "quarter_point" {
             return Err(Error::invalid(
                 "flux_bounds cannot be combined with singular_edges='quarter_point': contravariant Piola-mapped Raviart-Thomas fluxes have divergent L^2 energy on singular quarter-point (det J -> 0) CurvedTets",
@@ -1049,6 +1152,18 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let tls_ifaces = tls_interfaces_from_spec(spec, ctx);
     let tls_interfaces = (!tls_ifaces.is_empty()).then_some(tls_ifaces);
     let materials = materials_by_label(spec, ctx, &dfs.properties())?;
+    for (key, val) in &materials.default {
+        if matches!(key.as_str(), "w_b" | "perfusion") && *val < 0.0 {
+            return Err(Error::invalid(format!("default material property '{key}' must be >= 0 (got {val})")));
+        }
+    }
+    for (&dom, props) in &materials.domains {
+        for (key, val) in props {
+            if matches!(key.as_str(), "w_b" | "perfusion") && *val < 0.0 {
+                return Err(Error::invalid(format!("domain {dom} material property '{key}' must be >= 0 (got {val})")));
+            }
+        }
+    }
     let mut k_curves: BTreeMap<i32, (TempTensor, [f64; 3])> = BTreeMap::new();
     let mut cp_curves: BTreeMap<i32, TempCurve> = BTreeMap::new();
     let mut sigma_curves: BTreeMap<i32, (TempTensor, [f64; 3])> = BTreeMap::new();
@@ -1066,7 +1181,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             };
             let labels = ctx.resolver.domains(region)?;
             let mat = lib.require(mat_name).map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
-            if matches!(study, Study::HeatStationary | Study::HeatTransient { .. }) {
+            if study.is_heat() {
                 if mat.thermal.conductivity.is_none() && mat.thermal.conductivity_t.is_none() {
                     return Err(Error::invalid(format!(
                         "region '{region}': material '{}' has no thermal conductivity ('k' / [thermal] conductivity) and cannot be used in {}",
@@ -1098,7 +1213,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         }
                     }
                 }
-            } else if matches!(study, Study::Conduction) {
+            } else if study.is_conduction() {
                 if let Some(st) = mat.electrical.conductivity_t.as_ref().filter(|t| is_nonconst_tensor(t)) {
                     for &l in &labels {
                         sigma_curves.insert(l, (st.clone(), euler));
@@ -1108,7 +1223,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         }
     }
     let mut heat_source_extra: Vec<(Vec<f64>, f64)> = vec![];
-    let heat_source = if matches!(study, Study::HeatStationary | Study::HeatTransient { .. }) {
+    let heat_source = if study.is_heat() {
         if let Some(list) = ctx.input_lists.get("heat_source") {
             let mut primary: Option<Vec<f64>> = None;
             for (hs, scale) in list {
@@ -1144,7 +1259,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     } else {
         None
     };
-    let temperature_field = if matches!(study, Study::Conduction) {
+    let temperature_field = if study.is_conduction() {
         if let Some(tf) = ctx.inputs.get("temperature") {
             if tf.iter().any(|v| !v.is_finite()) {
                 return Err(Error::NonFinite("imported 'temperature' field contains NaN or infinity".into()));
@@ -1156,7 +1271,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     } else {
         None
     };
-    if matches!(study, Study::Electrostatic)
+    if study.is_electrostatic()
         && flux_bounds != "none"
         && (materials.default.get("rho_v").copied().unwrap_or(0.0).abs() > 0.0
             || materials.domains.values().any(|m| m.get("rho_v").copied().unwrap_or(0.0).abs() > 0.0))
@@ -1187,6 +1302,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         flux_bounds,
         freq,
         farfield_t_inf,
+        perfusion,
+        t_blood,
         time_stepper,
         sheet_thickness_m: ctx.resolver.sheet_thickness_m(),
         sheet_etch_depth_m: ctx.resolver.sheet_etch_depth_m(),
