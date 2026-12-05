@@ -27,4 +27,4 @@ decisions:
 - `qnm` runs split-term TOAR-NLEIGS (`O((ncv+d)n)`) with rational PML and Sauvan/Lalanne QNM normalization.
 
 ## Known Limits
-- `EmeData` is temporarily serialized via `Scalar::Text` JSON until Phase 3B moves POD `EmeData` to `nyx-physics` behind `SolveResult::extensions`.
+- `EmeData` now travels via typed POD `SolveResult::extensions.eme` (v2.3) instead of `Scalar::Text` JSON; Stage 3B-2 finishes native mixed `CellMesh` storage and removes `MixedToSimplexProjector`.

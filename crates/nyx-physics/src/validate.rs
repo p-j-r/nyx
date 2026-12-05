@@ -454,6 +454,7 @@ mod tests {
             diagnostics: None,
             error_budget: None,
             mode_scalars: Vec::new(),
+            extensions: None,
         }
     }
 

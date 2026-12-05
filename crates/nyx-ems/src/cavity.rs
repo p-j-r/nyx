@@ -2405,99 +2405,109 @@ pub fn emw_eigen_fields(
             }
         }
 
-        let mut cells = CellFields::new(mesh, 2);
-        let (e_scale, e_unit) = if asm.has_cqed { (rot * s_e, "V/m") } else { (rot * s, "a.u.") };
-        for (k, name) in ["Ex", "Ey", "Ez"].iter().enumerate() {
-            let z: Vec<C> = e.iter().map(|v| v[k] * e_scale).collect();
-            cells.push_complex(*name, e_unit, z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
-        }
-
-        // Magnetic field H_m = (i / (omega_m mu_0 mu_r)) curl E_m scaled consistently with E_m
-        // For DC / zero-frequency null modes (e.g. k=0 uniform fields), avoid 1/(1e-300 * MU0)^2 overflow.
         let omega_raw = 2.0 * PI * f.re;
         let omega_m = omega_raw.max(1e-300);
-        let h_prefactor =
-            if omega_raw * MU0 >= 1e-100 { c(0.0, 1.0 / (omega_raw * MU0)) * e_scale } else { c(0.0, 0.0) };
-        let mut h_field = vec![[c(0.0, 0.0); 3]; nc * nloc];
-        for ci in 0..nc {
-            let mui = c(1.0 / *asm.mur_phys.get_cell(&mesh.cell_labels, ci), 0.0);
-            for a in 0..nloc {
-                let idx = ci * nloc + a;
-                let ce = curl_e[idx];
-                h_field[idx] = if asm.is_non_symmetric {
-                    let mce = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mesh.cell_labels, ci), ce);
-                    [mce[0] * h_prefactor, mce[1] * h_prefactor, mce[2] * h_prefactor]
-                } else {
-                    [ce[0] * mui * h_prefactor, ce[1] * mui * h_prefactor, ce[2] * mui * h_prefactor]
-                };
+        let cell_fields = if problem.compute_cell_fields {
+            let mut cells = CellFields::new(mesh, 2);
+            let (e_scale, e_unit) = if asm.has_cqed { (rot * s_e, "V/m") } else { (rot * s, "a.u.") };
+            for (k, name) in ["Ex", "Ey", "Ez"].iter().enumerate() {
+                let z: Vec<C> = e.iter().map(|v| v[k] * e_scale).collect();
+                cells.push_complex(*name, e_unit, z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
             }
-        }
-        for (k, name) in ["Hx", "Hy", "Hz"].iter().enumerate() {
-            let z: Vec<C> = h_field.iter().map(|v| v[k]).collect();
-            cells.push_complex(*name, "A/m", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
-        }
 
-        // Surface current density Kx, Ky, Kz in "A/m" on cells adjacent to conductive sheets
-        if has_sheets {
-            let mut k_field = vec![[c(0.0, 0.0); 3]; nc * nloc];
+            // Magnetic field H_m = (i / (omega_m mu_0 mu_r)) curl E_m scaled consistently with E_m
+            // For DC / zero-frequency null modes (e.g. k=0 uniform fields), avoid 1/(1e-300 * MU0)^2 overflow.
+            let h_prefactor =
+                if omega_raw * MU0 >= 1e-100 { c(0.0, 1.0 / (omega_raw * MU0)) * e_scale } else { c(0.0, 0.0) };
+            let mut h_field = vec![[c(0.0, 0.0); 3]; nc * nloc];
             for ci in 0..nc {
-                let Some(sheet_kind) = asm.cell_sheet[ci] else { continue };
-                match sheet_kind {
-                    SheetCellKind::Ibc { inv_l_eff, g_eff, n_hat } => {
-                        let y_s = c(g_eff, -inv_l_eff / omega_m);
-                        for a in 0..nloc {
-                            let idx = ci * nloc + a;
-                            let ep = [e[idx][0] * e_scale, e[idx][1] * e_scale, e[idx][2] * e_scale];
-                            let en = ep[0] * n_hat[0] + ep[1] * n_hat[1] + ep[2] * n_hat[2];
-                            let e_par = [ep[0] - en * n_hat[0], ep[1] - en * n_hat[1], ep[2] - en * n_hat[2]];
-                            k_field[idx] = [e_par[0] * y_s, e_par[1] * y_s, e_par[2] * y_s];
+                let mui = c(1.0 / *asm.mur_phys.get_cell(&mesh.cell_labels, ci), 0.0);
+                for a in 0..nloc {
+                    let idx = ci * nloc + a;
+                    let ce = curl_e[idx];
+                    h_field[idx] = if asm.is_non_symmetric {
+                        let mce = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mesh.cell_labels, ci), ce);
+                        [mce[0] * h_prefactor, mce[1] * h_prefactor, mce[2] * h_prefactor]
+                    } else {
+                        [ce[0] * mui * h_prefactor, ce[1] * mui * h_prefactor, ce[2] * mui * h_prefactor]
+                    };
+                }
+            }
+            for (k, name) in ["Hx", "Hy", "Hz"].iter().enumerate() {
+                let z: Vec<C> = h_field.iter().map(|v| v[k]).collect();
+                cells.push_complex(*name, "A/m", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
+            }
+
+            // Surface current density Kx, Ky, Kz in "A/m" on cells adjacent to conductive sheets
+            if has_sheets {
+                let mut k_field = vec![[c(0.0, 0.0); 3]; nc * nloc];
+                for ci in 0..nc {
+                    let Some(sheet_kind) = asm.cell_sheet[ci] else { continue };
+                    match sheet_kind {
+                        SheetCellKind::Ibc { inv_l_eff, g_eff, n_hat } => {
+                            let y_s = c(g_eff, -inv_l_eff / omega_m);
+                            for a in 0..nloc {
+                                let idx = ci * nloc + a;
+                                let ep = [e[idx][0] * e_scale, e[idx][1] * e_scale, e[idx][2] * e_scale];
+                                let en = ep[0] * n_hat[0] + ep[1] * n_hat[1] + ep[2] * n_hat[2];
+                                let e_par = [ep[0] - en * n_hat[0], ep[1] - en * n_hat[1], ep[2] - en * n_hat[2]];
+                                k_field[idx] = [e_par[0] * y_s, e_par[1] * y_s, e_par[2] * y_s];
+                            }
                         }
-                    }
-                    SheetCellKind::Jj { port_index, d_hat, width_m } => {
-                        let v_p = energy_row.v_mj[port_index];
-                        let i_p = energy_row.i_mj[port_index];
-                        let cj = asm.jj_ports[port_index].bc.c_j;
-                        let i_tot = c(i_p[0], i_p[1]) + c(0.0, omega_m * cj) * c(v_p[0], v_p[1]);
-                        let k_amp = i_tot / width_m.max(1e-300);
-                        for a in 0..nloc {
-                            k_field[ci * nloc + a] = [k_amp * d_hat[0], k_amp * d_hat[1], k_amp * d_hat[2]];
+                        SheetCellKind::Jj { port_index, d_hat, width_m } => {
+                            let v_p = energy_row.v_mj[port_index];
+                            let i_p = energy_row.i_mj[port_index];
+                            let cj = asm.jj_ports[port_index].bc.c_j;
+                            let i_tot = c(i_p[0], i_p[1]) + c(0.0, omega_m * cj) * c(v_p[0], v_p[1]);
+                            let k_amp = i_tot / width_m.max(1e-300);
+                            for a in 0..nloc {
+                                k_field[ci * nloc + a] = [k_amp * d_hat[0], k_amp * d_hat[1], k_amp * d_hat[2]];
+                            }
                         }
-                    }
-                    SheetCellKind::Pec { n_hat } => {
-                        for a in 0..nloc {
-                            let idx = ci * nloc + a;
-                            let hm = h_field[idx];
-                            k_field[idx] = [
-                                n_hat[1] * hm[2] - n_hat[2] * hm[1],
-                                n_hat[2] * hm[0] - n_hat[0] * hm[2],
-                                n_hat[0] * hm[1] - n_hat[1] * hm[0],
-                            ];
+                        SheetCellKind::Pec { n_hat } => {
+                            for a in 0..nloc {
+                                let idx = ci * nloc + a;
+                                let hm = h_field[idx];
+                                k_field[idx] = [
+                                    n_hat[1] * hm[2] - n_hat[2] * hm[1],
+                                    n_hat[2] * hm[0] - n_hat[0] * hm[2],
+                                    n_hat[0] * hm[1] - n_hat[1] * hm[0],
+                                ];
+                            }
                         }
-                    }
-                    SheetCellKind::Sheet2D { sigma_2d, u_hat, v_hat, n_hat } => {
-                        for a in 0..nloc {
-                            let idx = ci * nloc + a;
-                            let ep = [e[idx][0] * e_scale, e[idx][1] * e_scale, e[idx][2] * e_scale];
-                            let en = ep[0] * n_hat[0] + ep[1] * n_hat[1] + ep[2] * n_hat[2];
-                            let e_par = [ep[0] - en * n_hat[0], ep[1] - en * n_hat[1], ep[2] - en * n_hat[2]];
-                            let eu = e_par[0] * u_hat[0] + e_par[1] * u_hat[1] + e_par[2] * u_hat[2];
-                            let ev = e_par[0] * v_hat[0] + e_par[1] * v_hat[1] + e_par[2] * v_hat[2];
-                            let ku = sigma_2d[0][0] * eu + sigma_2d[0][1] * ev;
-                            let kv = sigma_2d[1][0] * eu + sigma_2d[1][1] * ev;
-                            k_field[idx] = [
-                                ku * u_hat[0] + kv * v_hat[0],
-                                ku * u_hat[1] + kv * v_hat[1],
-                                ku * u_hat[2] + kv * v_hat[2],
-                            ];
+                        SheetCellKind::Sheet2D { sigma_2d, u_hat, v_hat, n_hat } => {
+                            for a in 0..nloc {
+                                let idx = ci * nloc + a;
+                                let ep = [e[idx][0] * e_scale, e[idx][1] * e_scale, e[idx][2] * e_scale];
+                                let en = ep[0] * n_hat[0] + ep[1] * n_hat[1] + ep[2] * n_hat[2];
+                                let e_par = [ep[0] - en * n_hat[0], ep[1] - en * n_hat[1], ep[2] - en * n_hat[2]];
+                                let eu = e_par[0] * u_hat[0] + e_par[1] * u_hat[1] + e_par[2] * u_hat[2];
+                                let ev = e_par[0] * v_hat[0] + e_par[1] * v_hat[1] + e_par[2] * v_hat[2];
+                                let ku = sigma_2d[0][0] * eu + sigma_2d[0][1] * ev;
+                                let kv = sigma_2d[1][0] * eu + sigma_2d[1][1] * ev;
+                                k_field[idx] = [
+                                    ku * u_hat[0] + kv * v_hat[0],
+                                    ku * u_hat[1] + kv * v_hat[1],
+                                    ku * u_hat[2] + kv * v_hat[2],
+                                ];
+                            }
                         }
                     }
                 }
+                for (k, name) in ["Kx", "Ky", "Kz"].iter().enumerate() {
+                    let z: Vec<C> = k_field.iter().map(|v| v[k]).collect();
+                    cells.push_complex(
+                        *name,
+                        "A/m",
+                        z.iter().map(|x| x.re).collect(),
+                        z.iter().map(|x| x.im).collect(),
+                    );
+                }
             }
-            for (k, name) in ["Kx", "Ky", "Kz"].iter().enumerate() {
-                let z: Vec<C> = k_field.iter().map(|v| v[k]).collect();
-                cells.push_complex(*name, "A/m", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
-            }
-        }
+            nyx_physics::cell_fields_of_with_order(&cells, so)
+        } else {
+            Vec::new()
+        };
 
         mode_energy_rows.push(energy_row);
 
@@ -2520,7 +2530,7 @@ pub fn emw_eigen_fields(
             solutions.push(Solution {
                 label: format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, q),
                 fields,
-                cell_fields: nyx_physics::cell_fields_of_with_order(&cells, so),
+                cell_fields,
                 value: Some(f.re),
                 eigenvalue: Some([f.re, f.im]),
             });
@@ -2546,7 +2556,7 @@ pub fn emw_eigen_fields(
             solutions.push(Solution {
                 label: format!("mode {}: {:.6} GHz", j + 1, f.re / 1e9),
                 fields,
-                cell_fields: nyx_physics::cell_fields_of_with_order(&cells, so),
+                cell_fields,
                 value: Some(f.re),
                 eigenvalue: Some([f.re, f.im]),
             });
@@ -2723,6 +2733,7 @@ pub fn emw_eigen_fields(
         seconds: 0.0,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -3658,98 +3669,108 @@ pub fn emw_eigen_fields_mixed(
             }
         }
 
-        let mut cells = CellFields::new(&simplex, 2);
-        let (e_scale, e_unit) = if asm.has_cqed { (rot * s_e, "V/m") } else { (rot * s, "a.u.") };
-        for (k, name) in ["Ex", "Ey", "Ez"].iter().enumerate() {
-            let z: Vec<C> = e.iter().map(|v| v[k] * e_scale).collect();
-            cells.push_complex(*name, e_unit, z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
-        }
-
         let omega_raw = 2.0 * PI * f.re;
         let omega_m = omega_raw.max(1e-300);
-        let h_prefactor =
-            if omega_raw * MU0 >= 1e-100 { c(0.0, 1.0 / (omega_raw * MU0)) * e_scale } else { c(0.0, 0.0) };
-        let mut h_field = vec![[c(0.0, 0.0); 3]; nsc * nloc];
-        for sc in 0..nsc {
-            let mc = proj.parent_cell(sc);
-            let mui = c(1.0 / *asm.mur_phys.get_cell(&mixed.cell_labels, mc), 0.0);
-            for a in 0..nloc {
-                let idx = sc * nloc + a;
-                let ce = curl_e[idx];
-                h_field[idx] = if asm.is_non_symmetric {
-                    let mce = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mixed.cell_labels, mc), ce);
-                    [mce[0] * h_prefactor, mce[1] * h_prefactor, mce[2] * h_prefactor]
-                } else {
-                    [ce[0] * mui * h_prefactor, ce[1] * mui * h_prefactor, ce[2] * mui * h_prefactor]
-                };
+        let cell_fields = if problem.compute_cell_fields {
+            let mut cells = CellFields::new(&simplex, 2);
+            let (e_scale, e_unit) = if asm.has_cqed { (rot * s_e, "V/m") } else { (rot * s, "a.u.") };
+            for (k, name) in ["Ex", "Ey", "Ez"].iter().enumerate() {
+                let z: Vec<C> = e.iter().map(|v| v[k] * e_scale).collect();
+                cells.push_complex(*name, e_unit, z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
             }
-        }
-        for (k, name) in ["Hx", "Hy", "Hz"].iter().enumerate() {
-            let z: Vec<C> = h_field.iter().map(|v| v[k]).collect();
-            cells.push_complex(*name, "A/m", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
-        }
 
-        if has_sheets {
-            let mut k_field = vec![[c(0.0, 0.0); 3]; nsc * nloc];
+            let h_prefactor =
+                if omega_raw * MU0 >= 1e-100 { c(0.0, 1.0 / (omega_raw * MU0)) * e_scale } else { c(0.0, 0.0) };
+            let mut h_field = vec![[c(0.0, 0.0); 3]; nsc * nloc];
             for sc in 0..nsc {
                 let mc = proj.parent_cell(sc);
-                let Some(sheet_kind) = asm.cell_sheet[mc] else { continue };
-                match sheet_kind {
-                    SheetCellKind::Ibc { inv_l_eff, g_eff, n_hat } => {
-                        let y_s = c(g_eff, -inv_l_eff / omega_m);
-                        for a in 0..nloc {
-                            let idx = sc * nloc + a;
-                            let ep = [e[idx][0] * e_scale, e[idx][1] * e_scale, e[idx][2] * e_scale];
-                            let en = ep[0] * n_hat[0] + ep[1] * n_hat[1] + ep[2] * n_hat[2];
-                            let e_par = [ep[0] - en * n_hat[0], ep[1] - en * n_hat[1], ep[2] - en * n_hat[2]];
-                            k_field[idx] = [e_par[0] * y_s, e_par[1] * y_s, e_par[2] * y_s];
+                let mui = c(1.0 / *asm.mur_phys.get_cell(&mixed.cell_labels, mc), 0.0);
+                for a in 0..nloc {
+                    let idx = sc * nloc + a;
+                    let ce = curl_e[idx];
+                    h_field[idx] = if asm.is_non_symmetric {
+                        let mce = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mixed.cell_labels, mc), ce);
+                        [mce[0] * h_prefactor, mce[1] * h_prefactor, mce[2] * h_prefactor]
+                    } else {
+                        [ce[0] * mui * h_prefactor, ce[1] * mui * h_prefactor, ce[2] * mui * h_prefactor]
+                    };
+                }
+            }
+            for (k, name) in ["Hx", "Hy", "Hz"].iter().enumerate() {
+                let z: Vec<C> = h_field.iter().map(|v| v[k]).collect();
+                cells.push_complex(*name, "A/m", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
+            }
+
+            if has_sheets {
+                let mut k_field = vec![[c(0.0, 0.0); 3]; nsc * nloc];
+                for sc in 0..nsc {
+                    let mc = proj.parent_cell(sc);
+                    let Some(sheet_kind) = asm.cell_sheet[mc] else { continue };
+                    match sheet_kind {
+                        SheetCellKind::Ibc { inv_l_eff, g_eff, n_hat } => {
+                            let y_s = c(g_eff, -inv_l_eff / omega_m);
+                            for a in 0..nloc {
+                                let idx = sc * nloc + a;
+                                let ep = [e[idx][0] * e_scale, e[idx][1] * e_scale, e[idx][2] * e_scale];
+                                let en = ep[0] * n_hat[0] + ep[1] * n_hat[1] + ep[2] * n_hat[2];
+                                let e_par = [ep[0] - en * n_hat[0], ep[1] - en * n_hat[1], ep[2] - en * n_hat[2]];
+                                k_field[idx] = [e_par[0] * y_s, e_par[1] * y_s, e_par[2] * y_s];
+                            }
                         }
-                    }
-                    SheetCellKind::Jj { port_index, d_hat, width_m } => {
-                        let v_p = energy_row.v_mj[port_index];
-                        let i_p = energy_row.i_mj[port_index];
-                        let cj = asm.jj_ports[port_index].bc.c_j;
-                        let i_tot = c(i_p[0], i_p[1]) + c(0.0, omega_m * cj) * c(v_p[0], v_p[1]);
-                        let k_amp = i_tot / width_m.max(1e-300);
-                        for a in 0..nloc {
-                            k_field[sc * nloc + a] = [k_amp * d_hat[0], k_amp * d_hat[1], k_amp * d_hat[2]];
+                        SheetCellKind::Jj { port_index, d_hat, width_m } => {
+                            let v_p = energy_row.v_mj[port_index];
+                            let i_p = energy_row.i_mj[port_index];
+                            let cj = asm.jj_ports[port_index].bc.c_j;
+                            let i_tot = c(i_p[0], i_p[1]) + c(0.0, omega_m * cj) * c(v_p[0], v_p[1]);
+                            let k_amp = i_tot / width_m.max(1e-300);
+                            for a in 0..nloc {
+                                k_field[sc * nloc + a] = [k_amp * d_hat[0], k_amp * d_hat[1], k_amp * d_hat[2]];
+                            }
                         }
-                    }
-                    SheetCellKind::Pec { n_hat } => {
-                        for a in 0..nloc {
-                            let idx = sc * nloc + a;
-                            let hm = h_field[idx];
-                            k_field[idx] = [
-                                n_hat[1] * hm[2] - n_hat[2] * hm[1],
-                                n_hat[2] * hm[0] - n_hat[0] * hm[2],
-                                n_hat[0] * hm[1] - n_hat[1] * hm[0],
-                            ];
+                        SheetCellKind::Pec { n_hat } => {
+                            for a in 0..nloc {
+                                let idx = sc * nloc + a;
+                                let hm = h_field[idx];
+                                k_field[idx] = [
+                                    n_hat[1] * hm[2] - n_hat[2] * hm[1],
+                                    n_hat[2] * hm[0] - n_hat[0] * hm[2],
+                                    n_hat[0] * hm[1] - n_hat[1] * hm[0],
+                                ];
+                            }
                         }
-                    }
-                    SheetCellKind::Sheet2D { sigma_2d, u_hat, v_hat, n_hat } => {
-                        for a in 0..nloc {
-                            let idx = sc * nloc + a;
-                            let ep = [e[idx][0] * e_scale, e[idx][1] * e_scale, e[idx][2] * e_scale];
-                            let en = ep[0] * n_hat[0] + ep[1] * n_hat[1] + ep[2] * n_hat[2];
-                            let e_par = [ep[0] - en * n_hat[0], ep[1] - en * n_hat[1], ep[2] - en * n_hat[2]];
-                            let eu = e_par[0] * u_hat[0] + e_par[1] * u_hat[1] + e_par[2] * u_hat[2];
-                            let ev = e_par[0] * v_hat[0] + e_par[1] * v_hat[1] + e_par[2] * v_hat[2];
-                            let ku = sigma_2d[0][0] * eu + sigma_2d[0][1] * ev;
-                            let kv = sigma_2d[1][0] * eu + sigma_2d[1][1] * ev;
-                            k_field[idx] = [
-                                ku * u_hat[0] + kv * v_hat[0],
-                                ku * u_hat[1] + kv * v_hat[1],
-                                ku * u_hat[2] + kv * v_hat[2],
-                            ];
+                        SheetCellKind::Sheet2D { sigma_2d, u_hat, v_hat, n_hat } => {
+                            for a in 0..nloc {
+                                let idx = sc * nloc + a;
+                                let ep = [e[idx][0] * e_scale, e[idx][1] * e_scale, e[idx][2] * e_scale];
+                                let en = ep[0] * n_hat[0] + ep[1] * n_hat[1] + ep[2] * n_hat[2];
+                                let e_par = [ep[0] - en * n_hat[0], ep[1] - en * n_hat[1], ep[2] - en * n_hat[2]];
+                                let eu = e_par[0] * u_hat[0] + e_par[1] * u_hat[1] + e_par[2] * u_hat[2];
+                                let ev = e_par[0] * v_hat[0] + e_par[1] * v_hat[1] + e_par[2] * v_hat[2];
+                                let ku = sigma_2d[0][0] * eu + sigma_2d[0][1] * ev;
+                                let kv = sigma_2d[1][0] * eu + sigma_2d[1][1] * ev;
+                                k_field[idx] = [
+                                    ku * u_hat[0] + kv * v_hat[0],
+                                    ku * u_hat[1] + kv * v_hat[1],
+                                    ku * u_hat[2] + kv * v_hat[2],
+                                ];
+                            }
                         }
                     }
                 }
+                for (k, name) in ["Kx", "Ky", "Kz"].iter().enumerate() {
+                    let z: Vec<C> = k_field.iter().map(|v| v[k]).collect();
+                    cells.push_complex(
+                        *name,
+                        "A/m",
+                        z.iter().map(|x| x.re).collect(),
+                        z.iter().map(|x| x.im).collect(),
+                    );
+                }
             }
-            for (k, name) in ["Kx", "Ky", "Kz"].iter().enumerate() {
-                let z: Vec<C> = k_field.iter().map(|v| v[k]).collect();
-                cells.push_complex(*name, "A/m", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
-            }
-        }
+            nyx_physics::cell_fields_of_with_order(&cells, so)
+        } else {
+            Vec::new()
+        };
 
         mode_energy_rows.push(energy_row);
         let m_metrics = compute_3d_mode_metrics_mixed(
@@ -3771,7 +3792,7 @@ pub fn emw_eigen_fields_mixed(
             solutions.push(Solution {
                 label: format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, q),
                 fields,
-                cell_fields: nyx_physics::cell_fields_of_with_order(&cells, so),
+                cell_fields,
                 value: Some(f.re),
                 eigenvalue: Some([f.re, f.im]),
             });
@@ -3797,7 +3818,7 @@ pub fn emw_eigen_fields_mixed(
             solutions.push(Solution {
                 label: format!("mode {}: {:.6} GHz", j + 1, f.re / 1e9),
                 fields,
-                cell_fields: nyx_physics::cell_fields_of_with_order(&cells, so),
+                cell_fields,
                 value: Some(f.re),
                 eigenvalue: Some([f.re, f.im]),
             });
@@ -3982,6 +4003,7 @@ pub fn emw_eigen_fields_mixed(
         seconds: 0.0,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 

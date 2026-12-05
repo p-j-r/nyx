@@ -1590,6 +1590,7 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
         let diagnostics_json = read_v4_optional_bytes(&g, "diagnostics_json", &budget, &mut total_read_bytes)?;
         let error_budget_json = read_v4_optional_bytes(&g, "error_budget_json", &budget, &mut total_read_bytes)?;
         let mode_scalars_json = read_v4_optional_bytes(&g, "mode_scalars_json", &budget, &mut total_read_bytes)?;
+        let extensions_json = read_v4_optional_bytes(&g, "extensions_json", &budget, &mut total_read_bytes)?;
         let mut r = PhysicsResultRecord {
             physics: opt_attr_str(&g_attrs, "physics").unwrap_or_else(|| name.clone()),
             study: opt_attr_str(&g_attrs, "study").unwrap_or_default(),
@@ -1602,6 +1603,7 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
             diagnostics_json,
             error_budget_json,
             mode_scalars_json,
+            extensions_json,
             field_sample_order: None,
             dof_points: Vec::new(),
             dof_cells: Vec::new(),
@@ -1618,28 +1620,84 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
         let packed_cf = if g_fields_saved {
             if let Ok(ds_packed) = g.dataset("cell_fields_packed") {
                 let p_shape = check_v4_packed_budget(&ds_packed, 8, &budget, "cell_fields_packed")?;
-                if p_shape.len() != 5 || (p_shape[4] != 1 && p_shape[4] != 2) || p_shape[0] as usize != n_solutions {
-                    bail!("HDF5 cell_fields_packed: bad shape {p_shape:?} for {n_solutions} solutions");
-                }
-                let packed_total = p_shape
-                    .iter()
-                    .try_fold(8u64, |acc, &d| acc.checked_mul(d))
-                    .ok_or_else(|| anyhow!("HDF5 cell_fields_packed: byte size overflow"))?;
-                add_v4_total_bytes(&mut total_read_bytes, packed_total, &budget, "cell_fields_packed")?;
-                let ri = p_shape[4] as usize;
+                let (c_comp, n_cells_cf, nloc_cf, ri, packed_is_1d, mode_elems) = if p_shape.len() == 5 {
+                    if (p_shape[4] != 1 && p_shape[4] != 2) || p_shape[0] as usize != n_solutions {
+                        bail!("HDF5 cell_fields_packed: bad shape {p_shape:?} for {n_solutions} solutions");
+                    }
+                    let packed_total = p_shape
+                        .iter()
+                        .try_fold(8u64, |acc, &d| acc.checked_mul(d))
+                        .ok_or_else(|| anyhow!("HDF5 cell_fields_packed: byte size overflow"))?;
+                    add_v4_total_bytes(&mut total_read_bytes, packed_total, &budget, "cell_fields_packed")?;
+                    let mode_elems = p_shape[1]
+                        .checked_mul(p_shape[2])
+                        .and_then(|v| v.checked_mul(p_shape[3]))
+                        .and_then(|v| v.checked_mul(p_shape[4]))
+                        .ok_or_else(|| anyhow!("HDF5 cell_fields_packed: mode elements overflow"))?;
+                    (
+                        p_shape[1] as usize,
+                        p_shape[2] as usize,
+                        p_shape[3] as usize,
+                        p_shape[4] as usize,
+                        false,
+                        mode_elems,
+                    )
+                } else if p_shape.len() == 1 {
+                    let attrs = ds_packed.attrs().map_err(|x| anyhow!("HDF5 cell_fields_packed attrs: {x}"))?;
+                    let tail = attrs
+                        .get("logical_shape_tail")
+                        .and_then(AttrValue::to_i64s)
+                        .ok_or_else(|| anyhow!("HDF5 cell_fields_packed: rank-1 missing logical_shape_tail"))?;
+                    let (logical, _) = packed_shape_from_tail(p_shape[0], &tail)?;
+                    if (logical[4] != 1 && logical[4] != 2)
+                        || (n_solutions > 0
+                            && logical[1] > 0
+                            && logical[2] > 0
+                            && logical[3] > 0
+                            && logical[0] as usize != n_solutions)
+                    {
+                        bail!(
+                            "HDF5 cell_fields_packed: bad rank-1 logical shape {logical:?} for {n_solutions} solutions"
+                        );
+                    }
+                    let mode_elems = (logical[1] as u64)
+                        .checked_mul(logical[2] as u64)
+                        .and_then(|v| v.checked_mul(logical[3] as u64))
+                        .and_then(|v| v.checked_mul(logical[4] as u64))
+                        .ok_or_else(|| anyhow!("HDF5 cell_fields_packed: mode elements overflow"))?;
+                    let mode_bytes = mode_elems
+                        .checked_mul(8)
+                        .ok_or_else(|| anyhow!("HDF5 cell_fields_packed: byte size overflow"))?;
+                    if mode_bytes > budget.max_dataset_bytes {
+                        bail!(
+                            "HDF5 cell_fields_packed: per-mode slice size {mode_bytes} B exceeds read budget {} B",
+                            budget.max_dataset_bytes
+                        );
+                    }
+                    let total_bytes = (n_solutions as u64)
+                        .checked_mul(mode_bytes)
+                        .ok_or_else(|| anyhow!("HDF5 cell_fields_packed: total byte size overflow"))?;
+                    add_v4_total_bytes(&mut total_read_bytes, total_bytes, &budget, "cell_fields_packed")?;
+                    if n_solutions > 0 && mode_elems > 0 {
+                        let _ = packed_1d_slice_range(p_shape[0], &tail, n_solutions - 1, budget.max_dataset_bytes)?;
+                    }
+                    (logical[1], logical[2], logical[3], logical[4], true, mode_elems)
+                } else {
+                    bail!("HDF5 cell_fields_packed: bad rank {} shape {p_shape:?}", p_shape.len());
+                };
                 let meta_json = read_v4_text(&g, "cell_fields_meta", &budget, &mut total_read_bytes)?;
                 let meta: Vec<PackedComponentMeta> =
                     serde_json::from_str(&meta_json).map_err(|x| anyhow!("HDF5 cell_fields_meta: {x}"))?;
-                if meta.len() != p_shape[1] as usize {
-                    bail!("HDF5 cell_fields_meta: {} components, packed shape has {}", meta.len(), p_shape[1]);
+                if meta.len() != c_comp {
+                    bail!("HDF5 cell_fields_meta: {} components, packed shape has {c_comp}", meta.len());
                 }
                 if ri == 1 && meta.iter().any(|m| m.has_im) {
                     bail!("HDF5 cell_fields_packed: shape has R=1 (real-only) but metadata marks has_im=true");
                 }
-                let field_len = (p_shape[2] as usize)
-                    .checked_mul(p_shape[3] as usize)
+                let field_len = n_cells_cf
+                    .checked_mul(nloc_cf)
                     .ok_or_else(|| anyhow!("HDF5 cell_fields_packed: field length overflow"))?;
-                Some((ds_packed, meta, field_len, ri))
+                Some((ds_packed, meta, field_len, ri, packed_is_1d, mode_elems))
             } else {
                 None
             }
@@ -1690,9 +1748,18 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                     });
                 }
 
-                if let Some((ref ds_packed, ref meta, field_len, ri)) = packed_cf {
-                    let row =
-                        ds_packed.read_f64_rows(k as u64, 1).map_err(|x| anyhow!("HDF5 cell_fields_packed: {x}"))?;
+                if let Some((ref ds_packed, ref meta, field_len, ri, packed_is_1d, mode_elems)) = packed_cf {
+                    let row = if packed_is_1d {
+                        if mode_elems == 0 {
+                            Vec::new()
+                        } else {
+                            ds_packed
+                                .read_f64_rows((k as u64) * mode_elems, mode_elems)
+                                .map_err(|x| anyhow!("HDF5 cell_fields_packed: {x}"))?
+                        }
+                    } else {
+                        ds_packed.read_f64_rows(k as u64, 1).map_err(|x| anyhow!("HDF5 cell_fields_packed: {x}"))?
+                    };
                     for (c_idx, cm) in meta.iter().enumerate() {
                         let (re, im) = if ri == 1 {
                             let comp = &row[c_idx * field_len..(c_idx + 1) * field_len];

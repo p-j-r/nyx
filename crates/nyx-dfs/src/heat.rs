@@ -32,8 +32,8 @@ use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::{LinearSolver, TensorKind};
 use femcore::vvuq::{SourceField, UniformSource};
 use nyx_physics::{
-    cell_fields_of, discretise, discretise_mixed, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar,
-    Solution, SolveResult,
+    cell_fields_of, discretise, discretise_mixed, CellField, Discretisation, Field, Mesh, MixedToSimplexProjector,
+    Scalar, Solution, SolveResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -817,9 +817,9 @@ fn heat_fields_with_spec(
     t: &[f64],
     ktensor: &[M3],
     order: usize,
-) -> (Vec<Field>, CellFields) {
+) -> (Vec<Field>, Vec<CellField>) {
     if spec.k_curves.is_empty() {
-        return heat_fields(mesh, t, ktensor, order);
+        return heat_fields_inner(mesh, t, ktensor, order, spec.compute_cell_fields);
     }
     let d = mesh.dim;
     let nc = mesh.n_cells();
@@ -845,10 +845,15 @@ fn heat_fields_with_spec(
     let qc = components(&q, d);
     let names = femcore::section::component_names(d);
     let fields = vec![Field::scalar("T", "K", t.to_vec()), Field::vector("q", "W/m^2", names, &qc)];
-    let mut cf = CellFields::new(mesh, order);
-    cf.push_real("T", "K", cell_values_at_nodes(mesh, t, order));
-    cf.push_components("q", names, "W/m^2", &g);
-    (fields, cf)
+    let cell_fields = if spec.compute_cell_fields {
+        let mut cf = CellFields::new(mesh, order);
+        cf.push_real("T", "K", cell_values_at_nodes(mesh, t, order));
+        cf.push_components("q", names, "W/m^2", &g);
+        cell_fields_of(&cf)
+    } else {
+        Vec::new()
+    };
+    (fields, cell_fields)
 }
 
 fn radiation_facet_rule(facet_dim: usize) -> Quad {
@@ -1955,6 +1960,29 @@ fn solve_nonlinear_heat_states_simplex<const D: usize, S: SourceField<D>>(
     }
 }
 
+fn heat_fields_inner(
+    mesh: &Discretisation,
+    t: &[f64],
+    ktensor: &[M3],
+    order: usize,
+    compute_cf: bool,
+) -> (Vec<Field>, Vec<CellField>) {
+    let qcell = cell_tensor_gradient(mesh, t, order, ktensor, -1.0);
+    let q = node_average(mesh, &qcell, mesh.dim, order);
+    let qc = components(&q, mesh.dim);
+    let names = femcore::section::component_names(mesh.dim);
+    let fields = vec![Field::scalar("T", "K", t.to_vec()), Field::vector("q", "W/m^2", names, &qc)];
+    let cell_fields = if compute_cf {
+        let mut cf = CellFields::new(mesh, order);
+        cf.push_real("T", "K", cell_values_at_nodes(mesh, t, order));
+        cf.push_components("q", femcore::section::component_names(mesh.dim), "W/m^2", &qcell);
+        cell_fields_of(&cf)
+    } else {
+        Vec::new()
+    };
+    (fields, cell_fields)
+}
+
 /// Stage 3 of heat transfer: `T` and `q` (flat names `|q|`, `qx`, `qz` come from `Solution::flat_fields`) and the same per cell without
 /// averaging.
 pub fn heat_fields(mesh: &Discretisation, t: &[f64], ktensor: &[M3], order: usize) -> (Vec<Field>, CellFields) {
@@ -2666,13 +2694,7 @@ pub fn solve_heat_bdf2_with_source<const D: usize, S: SourceField<D>>(
             Some(&t) => (format!("t = {:.6} s", t).replace(".000000", ""), Some(t)),
             None => ("stationary".to_string(), None),
         };
-        solutions.push(Solution {
-            label,
-            fields,
-            cell_fields: cell_fields_of(&cell_fields),
-            value,
-            ..Default::default()
-        });
+        solutions.push(Solution { label, fields, cell_fields, value, ..Default::default() });
     }
     Ok(SolveResult {
         physics: "dfs".into(),
@@ -2687,6 +2709,7 @@ pub fn solve_heat_bdf2_with_source<const D: usize, S: SourceField<D>>(
         dofs: sys.k.nrows(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -2707,13 +2730,7 @@ pub fn solve_heat(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, 
             Some(&t) => (format!("t = {:.6} s", t).replace(".000000", ""), Some(t)),
             None => ("stationary".to_string(), None),
         };
-        solutions.push(Solution {
-            label,
-            fields,
-            cell_fields: cell_fields_of(&cell_fields),
-            value,
-            ..Default::default()
-        });
+        solutions.push(Solution { label, fields, cell_fields, value, ..Default::default() });
     }
     Ok(SolveResult {
         physics: "dfs".into(),
@@ -2728,6 +2745,7 @@ pub fn solve_heat(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, 
         dofs: sys.k.nrows(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -2739,7 +2757,8 @@ fn heat_fields_mixed(
     t_mixed: &[f64],
     ktensor: &[M3],
     order: usize,
-) -> (Vec<Field>, CellFields, Vec<f64>) {
+    compute_cf: bool,
+) -> (Vec<Field>, Vec<CellField>, Vec<f64>) {
     let t_simplex = proj.project_lagrange_blocks(mixed, dof_map, t_mixed, 1, order);
     let scale = vec![-1.0; mixed.n_cells()];
     let qcell = sample_mixed_gradients_on_simplex(mixed, dof_map, proj, t_mixed, Some(ktensor), &scale, order);
@@ -2747,10 +2766,15 @@ fn heat_fields_mixed(
     let qc = components(&q, simplex.dim);
     let names = femcore::section::component_names(simplex.dim);
     let fields = vec![Field::scalar("T", "K", t_simplex.clone()), Field::vector("q", "W/m^2", names, &qc)];
-    let mut cf = CellFields::new(simplex, order);
-    cf.push_real("T", "K", cell_values_at_nodes(simplex, &t_simplex, order));
-    cf.push_components("q", names, "W/m^2", &qcell);
-    (fields, cf, t_simplex)
+    let cell_fields = if compute_cf {
+        let mut cf = CellFields::new(simplex, order);
+        cf.push_real("T", "K", cell_values_at_nodes(simplex, &t_simplex, order));
+        cf.push_components("q", names, "W/m^2", &qcell);
+        cell_fields_of(&cf)
+    } else {
+        Vec::new()
+    };
+    (fields, cell_fields, t_simplex)
 }
 
 /// Solves stationary or transient heat transfer natively on a mixed mesh (`Quad`, `Prism`, `Hex`)
@@ -3091,7 +3115,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let mut solutions = Vec::with_capacity(temps_mixed.len());
     for (j, row) in temps_mixed.iter().enumerate() {
         let (fields, cell_fields, t_simplex) =
-            heat_fields_mixed(&mixed, &dof_map, &simplex, &proj, row, &ktensor, order);
+            heat_fields_mixed(&mixed, &dof_map, &simplex, &proj, row, &ktensor, order, spec.compute_cell_fields);
         let (a, b) = minmax(&t_simplex);
         lo = lo.min(a);
         hi = hi.max(b);
@@ -3099,13 +3123,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
             Some(&t) => (format!("t = {:.6} s", t).replace(".000000", ""), Some(t)),
             None => ("stationary".to_string(), None),
         };
-        solutions.push(Solution {
-            label,
-            fields,
-            cell_fields: cell_fields_of(&cell_fields),
-            value,
-            ..Default::default()
-        });
+        solutions.push(Solution { label, fields, cell_fields, value, ..Default::default() });
     }
 
     Ok(SolveResult {
@@ -3121,6 +3139,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -3852,7 +3871,8 @@ fn solve_nonlinear_heat_mixed_impl(
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut solutions = Vec::with_capacity(temps_mixed.len());
     for (j, row) in temps_mixed.iter().enumerate() {
-        let (fields, cell_fields, t_simplex) = heat_fields_mixed(mixed, dof_map, simplex, proj, row, ktensor, order);
+        let (fields, cell_fields, t_simplex) =
+            heat_fields_mixed(mixed, dof_map, simplex, proj, row, ktensor, order, spec.compute_cell_fields);
         let (a, b) = minmax(&t_simplex);
         lo = lo.min(a);
         hi = hi.max(b);
@@ -3860,13 +3880,7 @@ fn solve_nonlinear_heat_mixed_impl(
             Some(&t) => (format!("t = {:.6} s", t).replace(".000000", ""), Some(t)),
             None => ("stationary".to_string(), None),
         };
-        solutions.push(Solution {
-            label,
-            fields,
-            cell_fields: cell_fields_of(&cell_fields),
-            value,
-            ..Default::default()
-        });
+        solutions.push(Solution { label, fields, cell_fields, value, ..Default::default() });
     }
     Ok(SolveResult {
         physics: "dfs".into(),
@@ -3881,5 +3895,6 @@ fn solve_nonlinear_heat_mixed_impl(
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }

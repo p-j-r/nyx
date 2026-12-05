@@ -2865,6 +2865,7 @@ pub fn nonlinear_driven_fields(
         dofs: asm.harmonics.iter().map(|h| h.nred).sum(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -3832,6 +3833,7 @@ pub fn nonlinear_modes_fields(
         dofs: mesh.n_dofs(asm.order),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 

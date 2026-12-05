@@ -28,4 +28,4 @@ decisions:
 - Layout v4 (`field_layout = "L2ShuffleLzfPacked"`), canonical `cell_order`, `fields_saved` toggle, deterministic root attributes (no `created_utc`), and strict `ReadBudgetConfig` (`checked_mul` overflow bounds, verified by Kani `K2` + Bolero + `h5py` cross-checks).
 
 ## Known Limits
-- Phase 1/3 fixes `Deflate(3)` -> `with_lzf()`, eliminates double temp staging in `results_file.rs`, adds zero-copy borrowed write views in `nyx-storage`, and writes native cell blocks (`Tri`/`Quad`/`Tet`/`Prism`/`Hex`).
+- Phases 1 & 3B-1 fixed `Deflate(3)` -> `with_lzf()`, eliminated double temp staging in `results_file.rs`, added zero-copy borrowed `ResultsFileView` / `write_results_v4_view`, `/extensions_json`, rank-1 streaming `cell_fields_packed`, `compute_cell_fields` kernel skip, and `<workspace>/.tmp-jobs/` O(1) hard-link/rename placement; Stage 3B-2 adds native mixed `CellMesh` blocks (`Tri`/`Quad`/`Tet`/`Prism`/`Hex`) without simplex tetrahedralisation.

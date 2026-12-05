@@ -23,7 +23,7 @@ use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::{LinearSolver, TensorKind};
 use femcore::vvuq::{SourceField, UniformSource};
 use nyx_physics::{
-    cell_fields_of, discretise, discretise_mixed, CapacitanceMatrixData, DiagnosticSeverity, Discretisation,
+    cell_fields_of, discretise, discretise_mixed, CapacitanceMatrixData, CellField, DiagnosticSeverity, Discretisation,
     ElectroAmrData, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult, SpatialErrorEstimate, TlsMeta,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -691,6 +691,29 @@ pub(crate) fn solve_potential_checked(
     )
 }
 
+fn electrostatics_fields_inner(
+    mesh: &Discretisation,
+    order: usize,
+    v: &[f64],
+    compute_cf: bool,
+) -> (Vec<Field>, Vec<CellField>) {
+    let scale = vec![-1.0; mesh.n_cells()];
+    let ecell = cell_gradient(mesh, v, order, &scale);
+    let e = node_average(mesh, &ecell, mesh.dim, order);
+    let ec = components(&e, mesh.dim);
+    let names = femcore::section::component_names(mesh.dim);
+    let fields = vec![Field::scalar("V", "V", v.to_vec()), Field::vector("E", "V/m", names, &ec)];
+    let cell_fields = if compute_cf {
+        let mut cf = CellFields::new(mesh, order);
+        cf.push_real("V", "V", cell_values_at_nodes(mesh, v, order));
+        cf.push_components("E", femcore::section::component_names(mesh.dim), "V/m", &ecell);
+        cell_fields_of(&cf)
+    } else {
+        Vec::new()
+    };
+    (fields, cell_fields)
+}
+
 /// Stage 3: the fields `V` and `E` (the flat names `|E|`, `Ex`, `Ez` come from `Solution::flat_fields`) and the same without averaging over
 /// the cells at a node.
 pub fn electrostatics_fields(mesh: &Discretisation, order: usize, v: &[f64]) -> (Vec<Field>, CellFields) {
@@ -1241,7 +1264,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
 
     if terminals.is_empty() {
         let (v, solver_note, diag) = solve_potential_checked(m_work, spec, &asm)?;
-        let (fields, cell_fields) = electrostatics_fields(m_work, order, &v);
+        let (fields, cell_fields) = electrostatics_fields_inner(m_work, order, &v, spec.compute_cell_fields);
         let en = norm_of(&components(&fields[1].values, m_work.dim));
         let kv = asm.k.matvec(&v);
         let w = 0.5 * v.iter().zip(&kv).map(|(a, b)| a * b).sum::<f64>();
@@ -1288,12 +1311,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
             study: spec.study.kind().into(),
             order: order as u8,
             dim: m_work.dim as u8,
-            solutions: vec![Solution {
-                label: "stationary".into(),
-                fields,
-                cell_fields: cell_fields_of(&cell_fields),
-                ..Default::default()
-            }],
+            solutions: vec![Solution { label: "stationary".into(), fields, cell_fields, ..Default::default() }],
             scalars,
             mode_scalars: Vec::new(),
             log: solver_note.into_iter().collect(),
@@ -1301,6 +1319,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
             dofs: asm.k.nrows(),
             diagnostics: Some(diagnostics),
             error_budget: Some(error_budget),
+            extensions: None,
         });
     }
 
@@ -1533,7 +1552,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
     let mut solutions = Vec::with_capacity(n_term);
     let mut scalars = Vec::new();
     for j in 0..n_term {
-        let (fields, cell_fields) = electrostatics_fields(m_work, order, &v_all[j]);
+        let (fields, cell_fields) = electrostatics_fields_inner(m_work, order, &v_all[j], spec.compute_cell_fields);
         if j == 0 {
             let en = norm_of(&components(&fields[1].values, m_work.dim));
             let w = 0.5 * maxwell_matrix_f[0][0];
@@ -1552,7 +1571,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
         solutions.push(Solution {
             label: format!("terminal {}", terminals[j].0),
             fields,
-            cell_fields: cell_fields_of(&cell_fields),
+            cell_fields,
             value: Some(maxwell_matrix_f[j][j]),
             ..Default::default()
         });
@@ -1625,6 +1644,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -1760,7 +1780,8 @@ fn electrostatics_fields_mixed(
     proj: &MixedToSimplexProjector,
     order: usize,
     v_mixed: &[f64],
-) -> (Vec<Field>, CellFields, Vec<f64>) {
+    compute_cf: bool,
+) -> (Vec<Field>, Vec<CellField>, Vec<f64>) {
     let v_simplex = proj.project_lagrange_blocks(mixed, dof_map, v_mixed, 1, order);
     let scale = vec![-1.0; mixed.n_cells()];
     let ecell = sample_mixed_gradients_on_simplex(mixed, dof_map, proj, v_mixed, None, &scale, order);
@@ -1768,10 +1789,15 @@ fn electrostatics_fields_mixed(
     let ec = components(&e, simplex.dim);
     let names = femcore::section::component_names(simplex.dim);
     let fields = vec![Field::scalar("V", "V", v_simplex.clone()), Field::vector("E", "V/m", names, &ec)];
-    let mut cf = CellFields::new(simplex, order);
-    cf.push_real("V", "V", cell_values_at_nodes(simplex, &v_simplex, order));
-    cf.push_components("E", names, "V/m", &ecell);
-    (fields, cf, v_simplex)
+    let cell_fields = if compute_cf {
+        let mut cf = CellFields::new(simplex, order);
+        cf.push_real("V", "V", cell_values_at_nodes(simplex, &v_simplex, order));
+        cf.push_components("E", names, "V/m", &ecell);
+        cell_fields_of(&cf)
+    } else {
+        Vec::new()
+    };
+    (fields, cell_fields, v_simplex)
 }
 
 /// Solves electrostatics natively on a mixed mesh (`Tri`/`Quad` in 2D, `Tet`/`Prism`/`Hex` in 3D)
@@ -1971,7 +1997,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         let (v_mixed, solver_note, diag) =
             solve_spd_mixed_checked(spec.solver, mixed.dim, &coords, &k, &f, &fixed, &vals)?;
         let (fields, cell_fields, v_simplex) =
-            electrostatics_fields_mixed(&mixed, &dof_map, &simplex, &proj, order, &v_mixed);
+            electrostatics_fields_mixed(&mixed, &dof_map, &simplex, &proj, order, &v_mixed, spec.compute_cell_fields);
         let en = norm_of(&components(&fields[1].values, mixed.dim));
         let kv = k.matvec(&v_mixed);
         let w = 0.5 * v_mixed.iter().zip(&kv).map(|(a, b)| a * b).sum::<f64>();
@@ -2003,12 +2029,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
             study: spec.study.kind().into(),
             order: order as u8,
             dim: mixed.dim as u8,
-            solutions: vec![Solution {
-                label: "stationary".into(),
-                fields,
-                cell_fields: cell_fields_of(&cell_fields),
-                ..Default::default()
-            }],
+            solutions: vec![Solution { label: "stationary".into(), fields, cell_fields, ..Default::default() }],
             scalars,
             mode_scalars: Vec::new(),
             log: solver_note.into_iter().collect(),
@@ -2016,6 +2037,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
             dofs: n,
             diagnostics: Some(diagnostics),
             error_budget: Some(error_budget),
+            extensions: None,
         });
     }
 
@@ -2159,7 +2181,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
     let mut scalars = Vec::new();
     for j in 0..n_term {
         let (fields, cell_fields, v_simplex) =
-            electrostatics_fields_mixed(&mixed, &dof_map, &simplex, &proj, order, &v_all[j]);
+            electrostatics_fields_mixed(&mixed, &dof_map, &simplex, &proj, order, &v_all[j], spec.compute_cell_fields);
         if j == 0 {
             let en = norm_of(&components(&fields[1].values, mixed.dim));
             let w = 0.5 * maxwell_matrix_f[0][0];
@@ -2178,7 +2200,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         solutions.push(Solution {
             label: format!("terminal {}", terminals[j].0),
             fields,
-            cell_fields: cell_fields_of(&cell_fields),
+            cell_fields,
             value: Some(maxwell_matrix_f[j][j]),
             ..Default::default()
         });
@@ -2232,5 +2254,6 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }

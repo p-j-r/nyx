@@ -461,3 +461,80 @@ fn prepared_mesh_counts_fem_once_and_fdtd_dgtd_eme_zero() {
     Ems.solve_prepared(&pm_fdtd, &fdtd_spec, &mut ctx).unwrap();
     assert_eq!(pm_fdtd.mixed_build_count(), 0);
 }
+
+#[test]
+fn compute_cell_fields_false_skips_cell_arrays_and_preserves_fields_scalars_and_extensions() {
+    use std::sync::Arc;
+    let table = Table;
+
+    // 1. Cavity (3D Eigenfrequency)
+    let m3 = Arc::new(Mesh::from_solver_mesh(&common::block(0.03, 0.01, 0.015, 2, 2, 2)).unwrap());
+    let pm_cav = Arc::new(PreparedMesh::new(m3.clone()));
+    let mut cav_spec = ProblemSpec::new("ems", 2, "cavity");
+    cav_spec.study.params = json!({ "n_modes": 1, "f_search": 8.0e9 });
+    let mut ctx_on = Ctx::new(&table);
+    let r_cav_on = Ems.solve_prepared(&pm_cav, &cav_spec, &mut ctx_on).unwrap();
+    let mut ctx_off = Ctx::new(&table);
+    ctx_off.compute_cell_fields = false;
+    let r_cav_off = Ems.solve_prepared(&pm_cav, &cav_spec, &mut ctx_off).unwrap();
+    assert!(!r_cav_on.solutions[0].cell_fields.is_empty());
+    assert!(r_cav_off.solutions.iter().all(|s| s.cell_fields.is_empty()));
+    assert_eq!(r_cav_off.scalars, r_cav_on.scalars);
+    assert_eq!(r_cav_off.solutions[0].eigenvalue, r_cav_on.solutions[0].eigenvalue);
+    assert_eq!(r_cav_off.solutions[0].fields, r_cav_on.solutions[0].fields);
+
+    // 2. EME (preserves SolveResult::extensions.eme)
+    let pm_eme = Arc::new(PreparedMesh::new(m3.clone()));
+    let mut eme_spec = ProblemSpec::new("ems", 1, "eme");
+    eme_spec.study.params = json!({ "freq": 10.0e9, "n_modes": 1 });
+    eme_spec.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+    let r_eme_on = Ems.solve_prepared(&pm_eme, &eme_spec, &mut Ctx::new(&table)).unwrap();
+    let mut ctx_eme_off = Ctx::new(&table);
+    ctx_eme_off.compute_cell_fields = false;
+    let r_eme_off = Ems.solve_prepared(&pm_eme, &eme_spec, &mut ctx_eme_off).unwrap();
+    assert!(!r_eme_on.solutions[0].cell_fields.is_empty());
+    assert!(r_eme_off.solutions.iter().all(|s| s.cell_fields.is_empty()));
+    assert_eq!(r_eme_off.scalars, r_eme_on.scalars);
+    assert_eq!(r_eme_off.extensions, r_eme_on.extensions);
+    assert_eq!(r_eme_off.solutions[0].fields, r_eme_on.solutions[0].fields);
+
+    // 3. DGTD (preserves SolveResult::extensions.dgtd)
+    let pm_dgtd = Arc::new(PreparedMesh::new(m3.clone()));
+    let mut dgtd_spec = ProblemSpec::new("ems", 1, "dgtd");
+    dgtd_spec.study.params = json!({ "t_final": 1.0e-12, "freqs_hz": [10.0e9] });
+    dgtd_spec.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+    let r_dgtd_on = Ems.solve_prepared(&pm_dgtd, &dgtd_spec, &mut Ctx::new(&table)).unwrap();
+    let mut ctx_dgtd_off = Ctx::new(&table);
+    ctx_dgtd_off.compute_cell_fields = false;
+    let r_dgtd_off = Ems.solve_prepared(&pm_dgtd, &dgtd_spec, &mut ctx_dgtd_off).unwrap();
+    assert!(!r_dgtd_on.solutions[0].cell_fields.is_empty());
+    assert!(r_dgtd_off.solutions.iter().all(|s| s.cell_fields.is_empty()));
+    assert_eq!(r_dgtd_off.scalars, r_dgtd_on.scalars);
+    let mut ext_on = r_dgtd_on.extensions.clone();
+    let mut ext_off = r_dgtd_off.extensions.clone();
+    if let Some(d) = ext_on.as_mut().and_then(|e| e.dgtd.as_mut()) {
+        d.solve_time_s = 0.0;
+    }
+    if let Some(d) = ext_off.as_mut().and_then(|e| e.dgtd.as_mut()) {
+        d.solve_time_s = 0.0;
+    }
+    assert_eq!(ext_off, ext_on);
+    assert_eq!(r_dgtd_off.solutions[0].fields, r_dgtd_on.solutions[0].fields);
+
+    // 4. FDTD
+    let mut fdtd_cfg = nyx_ems::FdtdStudyConfig { max_steps: 6, ..Default::default() };
+    fdtd_cfg.grid.auto.wavelength_min_m = 0.03;
+    fdtd_cfg.grid.auto.min_steps_per_wave = 6.0;
+    let pm_fdtd = Arc::new(PreparedMesh::new(m3));
+    let mut fdtd_spec = ProblemSpec::new("ems", 1, "fdtd");
+    fdtd_spec.study.params = json!({ "config_json": serde_json::to_string(&fdtd_cfg).unwrap() });
+    fdtd_spec.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    let r_fdtd_on = Ems.solve_prepared(&pm_fdtd, &fdtd_spec, &mut Ctx::new(&table)).unwrap();
+    let mut ctx_fdtd_off = Ctx::new(&table);
+    ctx_fdtd_off.compute_cell_fields = false;
+    let r_fdtd_off = Ems.solve_prepared(&pm_fdtd, &fdtd_spec, &mut ctx_fdtd_off).unwrap();
+    assert!(!r_fdtd_on.solutions[0].cell_fields.is_empty());
+    assert!(r_fdtd_off.solutions.iter().all(|s| s.cell_fields.is_empty()));
+    assert_eq!(r_fdtd_off.scalars, r_fdtd_on.scalars);
+    assert_eq!(r_fdtd_off.solutions[0].fields, r_fdtd_on.solutions[0].fields);
+}

@@ -44,7 +44,9 @@ use std::f64::consts::PI;
 use std::time::Instant;
 
 /// Scalar key carrying serialized [`EmeData`] on `ems` `eme` results for zero-re-solve sweeps (`ADR 140`).
-pub const EME_DATA_KEY: &str = "eme cascade data";
+pub use nyx_physics::{
+    EmeCascadeNode, EmeData, EmeInterfaceOverlap, EmeUniqueSliceSummary, SolveExtensions, EME_DATA_KEY,
+};
 
 /// Allowed flat choices for `grid_kind` on `StudyDesc` `"eme"`.
 pub const EME_GRID_KIND_CHOICES: [&str; 5] = ["uniform", "explicit", "periodic_subgrid", "composite", "json"];
@@ -336,108 +338,6 @@ fn apply_bend_metric_inv_wafer(mui: &C3, h_y: f64) -> C3 {
         [mui[1][0], mui[1][1] * h, mui[1][2]],
         [mui[2][0] * inv_h, mui[2][1], mui[2][2] * inv_h],
     ]
-}
-
-/// Cached summary of one deduplicated 2D cross-section slice inside [`EmeData`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EmeUniqueSliceSummary {
-    /// Hex-encoded BLAKE3 digest of the canonical slice geometry, boundary conditions, bend radius, and local material/temperature state.
-    pub blake3_hash: String,
-    pub sample_y_m: f64,
-    pub n_modes: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bend_radius_m: Option<f64>,
-    /// Forward (`+y`) effective indices `[re, im]`.
-    pub neff_fwd: Vec<[f64; 2]>,
-    /// Backward (`-y`) effective indices `[re, im]` (negated convention so passive decay is `Im <= 0`).
-    pub neff_bwd: Vec<[f64; 2]>,
-    /// Forward (`+y`) propagation constants `beta_fwd` (`rad/m`, passive `Im <= 0` guaranteed).
-    pub beta_fwd: Vec<[f64; 2]>,
-    /// Backward (`-y`) effective propagation constants `beta_bwd` (`rad/m`, passive `Im <= 0` guaranteed so `exp(-j beta_bwd L_c)` decays).
-    pub beta_bwd: Vec<[f64; 2]>,
-    /// Intra-slice biorthogonal self-pairings `D_{mm} = int (e_tilde_m^* x h_m) . y_hat dS`.
-    pub d_self: Vec<[f64; 2]>,
-    /// Dual intra-slice pairings `D_tilde_{mm} = int (e_m x h_tilde_m^*) . y_hat dS`.
-    pub d_self_tilde: Vec<[f64; 2]>,
-}
-
-/// Cached cross-power and biorthogonal interface overlap matrices between ordered slice pair `(left_id, right_id)`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EmeInterfaceOverlap {
-    pub left_id: usize,
-    pub right_id: usize,
-    pub n_left: usize,
-    pub n_right: usize,
-    pub d_left: Vec<[f64; 2]>,
-    pub d_right_tilde: Vec<[f64; 2]>,
-    /// `n_left x n_right` matrix `V_{LR}(m, n) = int (e_tilde_m^(L)* x h_n^(R)) . y_hat dS`.
-    pub v_lr: Vec<Vec<[f64; 2]>>,
-    /// `n_left x n_right` matrix `W_{LR}(m, n) = int (e_m^(L) x h_tilde_n^(R)*) . y_hat dS`.
-    pub w_lr: Vec<Vec<[f64; 2]>>,
-    /// Symmetric cross-power overlap `O_{c,c+1}(m, n) = 0.5 int (E_m^(c) x H_n^(c+1)* + E_n^(c+1)* x H_m^(c)) . y_hat dS`.
-    pub cross_power_overlap: Vec<Vec<[f64; 2]>>,
-    /// Full `(n_left + n_right) x (n_left + n_right)` interface scattering matrix `S_if`.
-    pub s_interface: Vec<Vec<[f64; 2]>>,
-}
-
-/// Recursive cascade tree stored in [`EmeData`] preserving both flat segment indices and periodic subgrids.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum EmeCascadeNode {
-    Segment {
-        segment_index: usize,
-        unique_slice: usize,
-        length_m: f64,
-        n_modes: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bend_radius_m: Option<f64>,
-    },
-    Composite {
-        children: Vec<EmeCascadeNode>,
-    },
-    Periodic {
-        subgrid_index: usize,
-        unit_cell: Box<EmeCascadeNode>,
-        num_reps: usize,
-    },
-}
-
-/// Complete serializable EME cascade cache stored on `SolveResult::scalars` under [`EME_DATA_KEY`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EmeData {
-    pub freq_hz: f64,
-    pub y_range_m: [f64; 2],
-    pub total_segments: usize,
-    pub total_periodic_subgrids: usize,
-    pub unique_slices: Vec<EmeUniqueSliceSummary>,
-    pub tree: EmeCascadeNode,
-    pub interfaces: Vec<EmeInterfaceOverlap>,
-    /// Optional explicit input waveport-to-slice-0 overlap (`left_id = usize::MAX - 1`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_port_overlap: Option<EmeInterfaceOverlap>,
-    /// Optional explicit slice-(C-1)-to-output waveport overlap (`right_id = usize::MAX`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_port_overlap: Option<EmeInterfaceOverlap>,
-    /// Mapping from output port index `0..P` to `(is_output_side, channel_index_on_side)`.
-    pub port_channels: Vec<(bool, usize)>,
-    pub ports: Vec<String>,
-    pub port_z0_ohm: Vec<f64>,
-}
-
-impl EmeData {
-    /// Reads [`EmeData`] from `result.scalars` when present.
-    pub fn of(result: &SolveResult) -> Option<Self> {
-        result.scalars.iter().find(|(k, _)| k == EME_DATA_KEY).and_then(|(_, v)| match v {
-            Scalar::Text(t) => serde_json::from_str(t).ok(),
-            Scalar::Num(_) => None,
-        })
-    }
-
-    /// Encodes [`EmeData`] as a `(String, Scalar)` pair for `SolveResult::scalars`.
-    pub fn scalar(&self) -> Result<(String, Scalar), String> {
-        let txt = serde_json::to_string(self).map_err(|e| format!("failed to serialize EmeData: {e}"))?;
-        Ok((EME_DATA_KEY.to_string(), Scalar::Text(txt)))
-    }
 }
 
 /// One evaluated point in an analytical post-solve EME sweep (`length`, `periodicity`, or `modes`).
@@ -4742,107 +4642,83 @@ fn redheffer_pow_tangent(
     acc.ok_or_else(|| "redheffer_pow_tangent internal state empty".into())
 }
 
-impl EmeData {
-    /// Returns the nominal segment propagation lengths `L_c` (`0..self.total_segments`) stored in `self.tree`.
-    pub fn segment_lengths(&self) -> Vec<f64> {
-        let mut out = vec![0.0; self.total_segments];
-        fn visit(node: &EmeCascadeNode, out: &mut [f64]) {
-            match node {
-                EmeCascadeNode::Segment { segment_index, length_m, .. } => {
-                    if let Some(slot) = out.get_mut(*segment_index) {
-                        *slot = *length_m;
-                    }
-                }
-                EmeCascadeNode::Composite { children } => {
-                    for ch in children {
-                        visit(ch, out);
-                    }
-                }
-                EmeCascadeNode::Periodic { unit_cell, .. } => visit(unit_cell, out),
-            }
-        }
-        visit(&self.tree, &mut out);
-        out
+/// Evaluates both the `P x P` terminal scattering matrix `S` and its exact directional tangent
+/// `dS = sum_c (dS / dL_c) * d_lengths[c]` via `dP_c/dL_c = -j beta_c P_c` and `O(log N)` Redheffer tangents.
+pub(crate) fn evaluate_eme_terminal_s_and_grad(
+    data: &EmeData,
+    length_overrides: Option<&[f64]>,
+    d_lengths: &[f64],
+) -> Result<(Vec<Vec<C>>, Vec<Vec<C>>), String> {
+    let mut if_map: HashMap<(usize, usize, usize, usize), ScatterBlock> = HashMap::new();
+    for ov in &data.interfaces {
+        let k_l = ov.n_left.max(1);
+        let k_r = ov.n_right.max(1);
+        if_map.insert(
+            (ov.left_id, ov.right_id, k_l, k_r),
+            ScatterBlock { n_left: k_l, n_right: k_r, s: pairs_to_c_mat(&ov.s_interface) },
+        );
     }
 
-    /// Evaluates both the `P x P` terminal scattering matrix `S` and its exact directional tangent
-    /// `dS = sum_c (dS / dL_c) * d_lengths[c]` via `dP_c/dL_c = -j beta_c P_c` and `O(log N)` Redheffer tangents.
-    pub(crate) fn evaluate_terminal_s_and_grad(
-        &self,
-        length_overrides: Option<&[f64]>,
-        d_lengths: &[f64],
-    ) -> Result<(Vec<Vec<C>>, Vec<Vec<C>>), String> {
-        let mut if_map: HashMap<(usize, usize, usize, usize), ScatterBlock> = HashMap::new();
-        for ov in &self.interfaces {
-            let k_l = ov.n_left.max(1);
-            let k_r = ov.n_right.max(1);
-            if_map.insert(
-                (ov.left_id, ov.right_id, k_l, k_r),
-                ScatterBlock { n_left: k_l, n_right: k_r, s: pairs_to_c_mat(&ov.s_interface) },
-            );
-        }
+    let (mut core_block, mut dcore_block, _first_u, first_k, _last_u, last_k) =
+        eval_cascade_node_tangent(&data.tree, &data.unique_slices, &if_map, length_overrides, d_lengths)?;
 
-        let (mut core_block, mut dcore_block, _first_u, first_k, _last_u, last_k) =
-            eval_cascade_node_tangent(&self.tree, &self.unique_slices, &if_map, length_overrides, d_lengths)?;
-
-        if let Some(ref in_ov) = self.input_port_overlap {
-            let s_in = if first_k == in_ov.n_right {
-                pairs_to_c_mat(&in_ov.s_interface)
-            } else {
-                build_port_adapter_s_matrix(&in_ov.cross_power_overlap, in_ov.n_left, first_k, true)
-            };
-            let b_in = ScatterBlock { n_left: in_ov.n_left, n_right: first_k, s: s_in };
-            let db_in = zero_scatter_block(in_ov.n_left, first_k);
-            let (nb, ndb) = redheffer_star_tangent(&b_in, &db_in, &core_block, &dcore_block)?;
-            core_block = nb;
-            dcore_block = ndb;
-        }
-        if let Some(ref out_ov) = self.output_port_overlap {
-            let s_out = if last_k == out_ov.n_left {
-                pairs_to_c_mat(&out_ov.s_interface)
-            } else {
-                build_port_adapter_s_matrix(&out_ov.cross_power_overlap, last_k, out_ov.n_right, false)
-            };
-            let b_out = ScatterBlock { n_left: last_k, n_right: out_ov.n_right, s: s_out };
-            let db_out = zero_scatter_block(last_k, out_ov.n_right);
-            let (nb, ndb) = redheffer_star_tangent(&core_block, &dcore_block, &b_out, &db_out)?;
-            core_block = nb;
-            dcore_block = ndb;
-        }
-
-        let p_count = self.port_channels.len();
-        let mut s_term = vec![vec![c(0.0, 0.0); p_count]; p_count];
-        let mut ds_term = vec![vec![c(0.0, 0.0); p_count]; p_count];
-        for (r_p, &(r_out, r_ch)) in self.port_channels.iter().enumerate() {
-            let r_idx = if r_out {
-                if r_ch >= core_block.n_right {
-                    continue;
-                }
-                core_block.n_left + r_ch
-            } else {
-                if r_ch >= core_block.n_left {
-                    continue;
-                }
-                r_ch
-            };
-            for (c_p, &(c_out, c_ch)) in self.port_channels.iter().enumerate() {
-                let c_idx = if c_out {
-                    if c_ch >= core_block.n_right {
-                        continue;
-                    }
-                    core_block.n_left + c_ch
-                } else {
-                    if c_ch >= core_block.n_left {
-                        continue;
-                    }
-                    c_ch
-                };
-                s_term[r_p][c_p] = core_block.s[r_idx][c_idx];
-                ds_term[r_p][c_p] = dcore_block.s[r_idx][c_idx];
-            }
-        }
-        Ok((s_term, ds_term))
+    if let Some(ref in_ov) = data.input_port_overlap {
+        let s_in = if first_k == in_ov.n_right {
+            pairs_to_c_mat(&in_ov.s_interface)
+        } else {
+            build_port_adapter_s_matrix(&in_ov.cross_power_overlap, in_ov.n_left, first_k, true)
+        };
+        let b_in = ScatterBlock { n_left: in_ov.n_left, n_right: first_k, s: s_in };
+        let db_in = zero_scatter_block(in_ov.n_left, first_k);
+        let (nb, ndb) = redheffer_star_tangent(&b_in, &db_in, &core_block, &dcore_block)?;
+        core_block = nb;
+        dcore_block = ndb;
     }
+    if let Some(ref out_ov) = data.output_port_overlap {
+        let s_out = if last_k == out_ov.n_left {
+            pairs_to_c_mat(&out_ov.s_interface)
+        } else {
+            build_port_adapter_s_matrix(&out_ov.cross_power_overlap, last_k, out_ov.n_right, false)
+        };
+        let b_out = ScatterBlock { n_left: last_k, n_right: out_ov.n_right, s: s_out };
+        let db_out = zero_scatter_block(last_k, out_ov.n_right);
+        let (nb, ndb) = redheffer_star_tangent(&core_block, &dcore_block, &b_out, &db_out)?;
+        core_block = nb;
+        dcore_block = ndb;
+    }
+
+    let p_count = data.port_channels.len();
+    let mut s_term = vec![vec![c(0.0, 0.0); p_count]; p_count];
+    let mut ds_term = vec![vec![c(0.0, 0.0); p_count]; p_count];
+    for (r_p, &(r_out, r_ch)) in data.port_channels.iter().enumerate() {
+        let r_idx = if r_out {
+            if r_ch >= core_block.n_right {
+                continue;
+            }
+            core_block.n_left + r_ch
+        } else {
+            if r_ch >= core_block.n_left {
+                continue;
+            }
+            r_ch
+        };
+        for (c_p, &(c_out, c_ch)) in data.port_channels.iter().enumerate() {
+            let c_idx = if c_out {
+                if c_ch >= core_block.n_right {
+                    continue;
+                }
+                core_block.n_left + c_ch
+            } else {
+                if c_ch >= core_block.n_left {
+                    continue;
+                }
+                c_ch
+            };
+            s_term[r_p][c_p] = core_block.s[r_idx][c_idx];
+            ds_term[r_p][c_p] = dcore_block.s[r_idx][c_idx];
+        }
+    }
+    Ok((s_term, ds_term))
 }
 
 fn eval_cascade_node_tangent(
@@ -5047,7 +4923,7 @@ pub fn evaluate_eme_length_sensitivity_from_data(
 ) -> Result<nyx_physics::SensitivityReport, Error> {
     use nyx_physics::{DesignParam, SensitivityObjective, SensitivityReport};
     let zero_d = vec![0.0; data.total_segments];
-    let (s_term, _) = data.evaluate_terminal_s_and_grad(length_overrides, &zero_d).map_err(Error::from_kernel)?;
+    let (s_term, _) = evaluate_eme_terminal_s_and_grad(data, length_overrides, &zero_d).map_err(Error::from_kernel)?;
     let p_ports = s_term.len();
     if p_ports == 0 {
         return Err(Error::invalid("eme sensitivity requires at least one modal or waveport channel"));
@@ -5154,7 +5030,7 @@ pub fn evaluate_eme_length_sensitivity_from_data(
             let mut d_lengths = vec![0.0; data.total_segments];
             d_lengths[*segment] = 1.0;
             let (_, ds_term) =
-                data.evaluate_terminal_s_and_grad(length_overrides, &d_lengths).map_err(Error::from_kernel)?;
+                evaluate_eme_terminal_s_and_grad(data, length_overrides, &d_lengths).map_err(Error::from_kernel)?;
             contract_ds(&ds_term)
         };
         gradients.push(vec![g]);
@@ -5242,7 +5118,6 @@ pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Resu
     }
     scalars.push(crate::optical::mode_frame(&asm.problem).scalar());
     scalars.push(driven_data.scalar());
-    scalars.push(cascade.data.scalar()?);
 
     let mut log = vec![format!(
         "EME cascade at f = {:.6e} Hz: {} segment(s), {} unique slice(s) (BLAKE3 deduplicated), {} terminal port(s), sigma_max(S) = {:.6}",
@@ -5282,6 +5157,7 @@ pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Resu
         solutions: vec![sol],
         scalars,
         mode_scalars: Vec::new(),
+        extensions: Some(SolveExtensions { eme: Some(cascade.data.clone()), dgtd: None }),
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: asm.slice_modes_total_dofs(),
@@ -5400,23 +5276,27 @@ fn reconstruct_3d_eme_fields(
         let r_cell: Vec<f64> = arr.iter().map(|&z| (z * rot).re * scale).collect();
         node_average(d3, &r_cell, 1, order)
     };
-    let mut cells = CellFields::new(d3, order);
-    for (name, arr) in [("Ex", &ex_c), ("Ey", &ey_c), ("Ez", &ez_c)] {
-        cells.push_complex(
-            name,
-            "a.u.",
-            arr.iter().map(|&z| (z * rot).re * scale).collect(),
-            arr.iter().map(|&z| (z * rot).im * scale).collect(),
-        );
-    }
-
     let fields = vec![
         Field::scalar("|E|", "a.u.", mag_nodal.into_iter().map(|v| v * scale).collect()),
         Field::scalar("Re Ex", "a.u.", re_scaled(&ex_c)),
         Field::scalar("Re Ey", "a.u.", re_scaled(&ey_c)),
         Field::scalar("Re Ez", "a.u.", re_scaled(&ez_c)),
     ];
-    Ok((fields, cell_fields_of(&cells)))
+    let cell_fields = if asm.problem.compute_cell_fields {
+        let mut cells = CellFields::new(d3, order);
+        for (name, arr) in [("Ex", &ex_c), ("Ey", &ey_c), ("Ez", &ez_c)] {
+            cells.push_complex(
+                name,
+                "a.u.",
+                arr.iter().map(|&z| (z * rot).re * scale).collect(),
+                arr.iter().map(|&z| (z * rot).im * scale).collect(),
+            );
+        }
+        cell_fields_of(&cells)
+    } else {
+        Vec::new()
+    };
+    Ok((fields, cell_fields))
 }
 
 fn find_segment_for_y(segs: &[EmeSegmentPlan], y: f64) -> usize {

@@ -2186,7 +2186,8 @@ fn fields_of(
     plane: Plane,
     thermal: Option<&Thermal>,
     with_stress: bool,
-) -> (Vec<Field>, CellFields) {
+    with_cell_fields: bool,
+) -> (Vec<Field>, Vec<CellField>) {
     let d = st.d;
     let n1 = st.n1;
     let nloc = mesh.nloc(order);
@@ -2194,7 +2195,7 @@ fn fields_of(
     let names = femcore::section::component_names(d);
     let comps: Vec<Vec<f64>> = (0..d).map(|k| u[k * n1..(k + 1) * n1].to_vec()).collect();
     let mut fields = vec![Field::vector("u", "m", names, &comps)];
-    let mut cells = CellFields::new(mesh, order);
+    let mut cells = with_cell_fields.then(|| CellFields::new(mesh, order));
     if with_stress {
         let mut tl = Instant::now();
         let grad = gradients_at_nodes(mesh, u, d, order);
@@ -2213,19 +2214,23 @@ fn fields_of(
         lap(&mut tl, "  stress at nodes");
         let vm: Vec<f64> = s.iter().map(von_mises).collect();
         fields.push(Field::scalar("von Mises", "Pa", node_average(mesh, &vm, 1, order)));
-        cells.push_real("von Mises", "Pa", vm);
-        for (k, ax) in names.iter().enumerate() {
-            cells.push_real(
-                format!("u{ax}"),
-                "m",
-                femcore::fem::cell_values_at_nodes(mesh, &u[k * n1..(k + 1) * n1], order),
-            );
+        if let Some(cf) = cells.as_mut() {
+            cf.push_real("von Mises", "Pa", vm);
+            for (k, ax) in names.iter().enumerate() {
+                cf.push_real(
+                    format!("u{ax}"),
+                    "m",
+                    femcore::fem::cell_values_at_nodes(mesh, &u[k * n1..(k + 1) * n1], order),
+                );
+            }
         }
         let idxs: &[usize] = if d == 2 { &[0, 1, 3, 2] } else { &[0, 1, 2, 3, 4, 5] };
         for &idx in idxs {
             let v: Vec<f64> = s.iter().map(|x| x[idx]).collect();
             fields.push(Field::scalar(femcore::section::stress_name(d, idx), "Pa", node_average(mesh, &v, 1, order)));
-            cells.push_real(femcore::section::stress_name(d, idx), "Pa", v);
+            if let Some(cf) = cells.as_mut() {
+                cf.push_real(femcore::section::stress_name(d, idx), "Pa", v);
+            }
         }
         let st_all = strain_at_nodes(&grad, nc, nloc, d, &st.c6, plane, &eth);
         let strain_nodal: Vec<Vec<f64>> = (0..6)
@@ -2236,12 +2241,14 @@ fn fields_of(
             .collect();
         fields.push(Field::vector("S", "m/m", &["xx", "yy", "zz", "xy", "yz", "xz"], &strain_nodal));
     } else {
-        for (k, ax) in names.iter().enumerate() {
-            cells.push_real(
-                format!("u{ax}"),
-                "m",
-                femcore::fem::cell_values_at_nodes(mesh, &u[k * n1..(k + 1) * n1], order),
-            );
+        if let Some(cf) = cells.as_mut() {
+            for (k, ax) in names.iter().enumerate() {
+                cf.push_real(
+                    format!("u{ax}"),
+                    "m",
+                    femcore::fem::cell_values_at_nodes(mesh, &u[k * n1..(k + 1) * n1], order),
+                );
+            }
         }
         let grad = gradients_at_nodes(mesh, u, d, order);
         let st_all = strain_at_nodes(&grad, nc, nloc, d, &st.c6, plane, &[]);
@@ -2253,7 +2260,7 @@ fn fields_of(
             .collect();
         fields.push(Field::vector("S", "m/m", &["xx", "yy", "zz", "xy", "yz", "xz"], &strain_nodal));
     }
-    (fields, cells)
+    (fields, cells.map_or_else(Vec::new, |cf| cell_fields_of(&cf)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2271,6 +2278,7 @@ fn fields_of_mixed(
     ie_domains: &ResolvedIeDomains,
     inactive: &[i32],
     with_stress: bool,
+    with_cell_fields: bool,
 ) -> (Vec<Field>, Vec<CellField>) {
     let d = st.d;
     let n1 = st.n1;
@@ -2356,25 +2364,27 @@ fn fields_of_mixed(
         let vm_mixed: Vec<f64> = s_all.iter().map(von_mises).collect();
         let vm_cf = proj.project_cell_field(mixed, space, "von Mises", "Pa", &vm_mixed, &[], &m_offsets, order);
         fields.push(Field::scalar("von Mises", "Pa", node_average(simplex, &vm_cf.re, 1, order)));
-        cell_fields.push(vm_cf);
+        if with_cell_fields {
+            cell_fields.push(vm_cf);
 
-        for (k, ax) in names.iter().enumerate() {
-            let mut uk_mixed = Vec::with_capacity(total_cell_nodes);
-            for mc in 0..nc {
-                for &gd in dof_map.cell_dofs(mc) {
-                    uk_mixed.push(u[k * n1 + gd]);
+            for (k, ax) in names.iter().enumerate() {
+                let mut uk_mixed = Vec::with_capacity(total_cell_nodes);
+                for mc in 0..nc {
+                    for &gd in dof_map.cell_dofs(mc) {
+                        uk_mixed.push(u[k * n1 + gd]);
+                    }
                 }
+                cell_fields.push(proj.project_cell_field(
+                    mixed,
+                    space,
+                    format!("u{ax}"),
+                    u_unit,
+                    &uk_mixed,
+                    &[],
+                    &m_offsets,
+                    order,
+                ));
             }
-            cell_fields.push(proj.project_cell_field(
-                mixed,
-                space,
-                format!("u{ax}"),
-                u_unit,
-                &uk_mixed,
-                &[],
-                &m_offsets,
-                order,
-            ));
         }
 
         let idxs: &[usize] = if d == 2 { &[0, 1, 3, 2] } else { &[0, 1, 2, 3, 4, 5] };
@@ -2383,7 +2393,9 @@ fn fields_of_mixed(
             let comp_mixed: Vec<f64> = s_all.iter().map(|x| x[idx]).collect();
             let s_cf = proj.project_cell_field(mixed, space, sname, "Pa", &comp_mixed, &[], &m_offsets, order);
             fields.push(Field::scalar(sname, "Pa", node_average(simplex, &s_cf.re, 1, order)));
-            cell_fields.push(s_cf);
+            if with_cell_fields {
+                cell_fields.push(s_cf);
+            }
         }
         let strain_nodal: Vec<Vec<f64>> = (0..6)
             .map(|k| {
@@ -2394,23 +2406,25 @@ fn fields_of_mixed(
             .collect();
         fields.push(Field::vector("S", "m/m", &["xx", "yy", "zz", "xy", "yz", "xz"], &strain_nodal));
     } else {
-        for (k, ax) in names.iter().enumerate() {
-            let mut uk_mixed = Vec::with_capacity(total_cell_nodes);
-            for mc in 0..nc {
-                for &gd in dof_map.cell_dofs(mc) {
-                    uk_mixed.push(u[k * n1 + gd]);
+        if with_cell_fields {
+            for (k, ax) in names.iter().enumerate() {
+                let mut uk_mixed = Vec::with_capacity(total_cell_nodes);
+                for mc in 0..nc {
+                    for &gd in dof_map.cell_dofs(mc) {
+                        uk_mixed.push(u[k * n1 + gd]);
+                    }
                 }
+                cell_fields.push(proj.project_cell_field(
+                    mixed,
+                    space,
+                    format!("u{ax}"),
+                    u_unit,
+                    &uk_mixed,
+                    &[],
+                    &m_offsets,
+                    order,
+                ));
             }
-            cell_fields.push(proj.project_cell_field(
-                mixed,
-                space,
-                format!("u{ax}"),
-                u_unit,
-                &uk_mixed,
-                &[],
-                &m_offsets,
-                order,
-            ));
         }
         let mut st_all = Vec::with_capacity(total_cell_nodes);
         let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -3641,6 +3655,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 &ie_domains,
                 &spec.inactive,
                 true,
+                spec.compute_cell_fields,
             );
             lap(tl, "fields (gradients, stress, projection)");
             let unorm = |i: usize| (0..d).map(|k| u[k * n1 + i] * u[k * n1 + i]).sum::<f64>().sqrt();
@@ -3794,6 +3809,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     &ie_domains,
                     &spec.inactive,
                     false,
+                    spec.compute_cell_fields,
                 );
                 solutions.push(Solution {
                     label: format!("mode {}: {:.6} Hz", j + 1, freq),
@@ -3901,7 +3917,8 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             lap(tl, "loads");
             let (u, note, diag) = solve_static_checked(mesh, spec, &st, &asm)?;
             lap(tl, "linear solve");
-            let (fields, cells) = fields_of(mesh, &u, order, &st, spec.plane, asm.thermal.as_ref(), true);
+            let (fields, cell_fields) =
+                fields_of(mesh, &u, order, &st, spec.plane, asm.thermal.as_ref(), true, spec.compute_cell_fields);
             lap(tl, "fields (gradients, stress, averaging)");
             let unorm = |i: usize| (0..d).map(|k| u[k * n1 + i] * u[k * n1 + i]).sum::<f64>().sqrt();
             let umax = (0..n1).map(unorm).fold(0.0, f64::max);
@@ -3911,12 +3928,7 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             Ok(SolveResult {
                 order: order as u8,
                 dim: d as u8,
-                solutions: vec![Solution {
-                    label: "static".into(),
-                    fields,
-                    cell_fields: cell_fields_of(&cells),
-                    ..Default::default()
-                }],
+                solutions: vec![Solution { label: "static".into(), fields, cell_fields, ..Default::default() }],
                 scalars: vec![
                     ("max |u| (m)".into(), Scalar::Num(umax)),
                     ("max von Mises (Pa)".into(), Scalar::Num(vmax)),
@@ -4010,11 +4022,12 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                 if mx > 0.0 {
                     u.iter_mut().for_each(|x| *x /= mx);
                 }
-                let (fields, cells) = fields_of(mesh, &u, order, &st, spec.plane, None, false);
+                let (fields, cell_fields) =
+                    fields_of(mesh, &u, order, &st, spec.plane, None, false, spec.compute_cell_fields);
                 solutions.push(Solution {
                     label: format!("mode {}: {:.6} Hz", j + 1, freq),
                     fields,
-                    cell_fields: cell_fields_of(&cells),
+                    cell_fields,
                     value: Some(freq),
                     ..Default::default()
                 });

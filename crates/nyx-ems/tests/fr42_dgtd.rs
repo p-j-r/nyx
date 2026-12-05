@@ -11,7 +11,7 @@ use femcore::mesh::SimplexMesh;
 use nyx_ems::{
     assemble_dgtd, dgtd_fields, run_dgtd, solve_dgtd, DgtdConfig, DgtdDispersionPole, DgtdFlux, DgtdFluxMonitorSpec,
     DgtdPolarization, DgtdPulse, DgtdTimeStepper, Excitation, ExcitationSpec, Problem, Sheet2dBc, Study, WavePortBc,
-    C0, DGTD_DATA_KEY,
+    C0,
 };
 use nyx_physics::{DrivenPortData, Mesh};
 
@@ -665,8 +665,8 @@ fn curved_tet_scatterer_and_subprocess_multi_thread_bitwise_determinism() {
             assert_eq!(b1, b8, "field '{}' must be bitwise identical between NYX_THREADS=1 and 8", f1.name);
         }
     }
-    let d1 = r1.scalars.iter().find(|(k, _)| k == DGTD_DATA_KEY).expect("DGTD_DATA_KEY on r1");
-    let d8 = r8.scalars.iter().find(|(k, _)| k == DGTD_DATA_KEY).expect("DGTD_DATA_KEY on r8");
+    assert!(r1.extensions.as_ref().and_then(|e| e.dgtd.as_ref()).is_some(), "DgtdData extension on r1");
+    assert!(r8.extensions.as_ref().and_then(|e| e.dgtd.as_ref()).is_some(), "DgtdData extension on r8");
     let td1 = nyx_ems::DgtdData::of(&r1).expect("td1");
     let td8 = nyx_ems::DgtdData::of(&r8).expect("td8");
     let e1_bits: Vec<u64> = td1.energy_j.iter().map(|v| v.to_bits()).collect();
@@ -678,5 +678,4 @@ fn curved_tet_scatterer_and_subprocess_multi_thread_bitwise_determinism() {
     let f1_bits: Vec<u64> = td1.flux_monitors[0].flux_w.iter().map(|v| v.to_bits()).collect();
     let f8_bits: Vec<u64> = td8.flux_monitors[0].flux_w.iter().map(|v| v.to_bits()).collect();
     assert_eq!(f1_bits, f8_bits, "flux monitor spectrum must be bitwise identical across NYX_THREADS=1 and 8");
-    let _ = (d1, d8);
 }

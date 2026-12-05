@@ -303,6 +303,7 @@ pub struct FdtdAssembly {
     pub diff_monitors: Vec<PreparedDiffractionMonitor>,
     pub time_monitors: Vec<PreparedTimeMonitor>,
     pub absorbing_domains: Vec<i32>,
+    pub compute_cell_fields: bool,
 }
 
 /// Stage 2 output of `Study::Fdtd` (`ADR 9`): completed DFT accumulators, final Yee fields, time traces, and Prony resonances.
@@ -640,6 +641,7 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
         diff_monitors,
         time_monitors,
         absorbing_domains: crate::optical::absorbing_domains(problem),
+        compute_cell_fields: problem.compute_cell_fields,
     })
 }
 
@@ -1002,17 +1004,17 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
             c(1.0, 0.0)
         };
         let mut ex_re = Vec::with_capacity(nc * nloc);
-        let mut ex_im = Vec::with_capacity(nc * nloc);
+        let mut ex_im = if asm.compute_cell_fields { Vec::with_capacity(nc * nloc) } else { Vec::new() };
         let mut ey_re = Vec::with_capacity(nc * nloc);
-        let mut ey_im = Vec::with_capacity(nc * nloc);
+        let mut ey_im = if asm.compute_cell_fields { Vec::with_capacity(nc * nloc) } else { Vec::new() };
         let mut ez_re = Vec::with_capacity(nc * nloc);
-        let mut ez_im = Vec::with_capacity(nc * nloc);
-        let mut hx_re = Vec::with_capacity(nc * nloc);
-        let mut hx_im = Vec::with_capacity(nc * nloc);
-        let mut hy_re = Vec::with_capacity(nc * nloc);
-        let mut hy_im = Vec::with_capacity(nc * nloc);
-        let mut hz_re = Vec::with_capacity(nc * nloc);
-        let mut hz_im = Vec::with_capacity(nc * nloc);
+        let mut ez_im = if asm.compute_cell_fields { Vec::with_capacity(nc * nloc) } else { Vec::new() };
+        let mut hx_re = if asm.compute_cell_fields { Vec::with_capacity(nc * nloc) } else { Vec::new() };
+        let mut hx_im = if asm.compute_cell_fields { Vec::with_capacity(nc * nloc) } else { Vec::new() };
+        let mut hy_re = if asm.compute_cell_fields { Vec::with_capacity(nc * nloc) } else { Vec::new() };
+        let mut hy_im = if asm.compute_cell_fields { Vec::with_capacity(nc * nloc) } else { Vec::new() };
+        let mut hz_re = if asm.compute_cell_fields { Vec::with_capacity(nc * nloc) } else { Vec::new() };
+        let mut hz_im = if asm.compute_cell_fields { Vec::with_capacity(nc * nloc) } else { Vec::new() };
         let mut emag_cell = Vec::with_capacity(nc * nloc);
 
         for ci in 0..nc {
@@ -1035,28 +1037,22 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
                 }
                 let (ec, hc) = vdft.sample_point_eh(&asm.grid, fi, s_hat, wp);
                 ex_re.push(ec[0].re);
-                ex_im.push(ec[0].im);
                 ey_re.push(ec[1].re);
-                ey_im.push(ec[1].im);
                 ez_re.push(ec[2].re);
-                ez_im.push(ec[2].im);
-                hx_re.push(hc[0].re);
-                hx_im.push(hc[0].im);
-                hy_re.push(hc[1].re);
-                hy_im.push(hc[1].im);
-                hz_re.push(hc[2].re);
-                hz_im.push(hc[2].im);
+                if asm.compute_cell_fields {
+                    ex_im.push(ec[0].im);
+                    ey_im.push(ec[1].im);
+                    ez_im.push(ec[2].im);
+                    hx_re.push(hc[0].re);
+                    hx_im.push(hc[0].im);
+                    hy_re.push(hc[1].re);
+                    hy_im.push(hc[1].im);
+                    hz_re.push(hc[2].re);
+                    hz_im.push(hc[2].im);
+                }
                 emag_cell.push((ec[0].norm_sqr() + ec[1].norm_sqr() + ec[2].norm_sqr()).sqrt());
             }
         }
-
-        let mut cf = CellFields::new(disc, order);
-        cf.push_complex("Ex", "V/m", ex_re.clone(), ex_im);
-        cf.push_complex("Ey", "V/m", ey_re.clone(), ey_im);
-        cf.push_complex("Ez", "V/m", ez_re.clone(), ez_im);
-        cf.push_complex("Hx", "A/m", hx_re, hx_im);
-        cf.push_complex("Hy", "A/m", hy_re, hy_im);
-        cf.push_complex("Hz", "A/m", hz_re, hz_im);
 
         let emag_nodal = node_average(disc, &emag_cell, 1, order);
         let max_e = emag_nodal.iter().copied().fold(0.0_f64, f64::max).max(1e-30);
@@ -1072,12 +1068,25 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
             Field::scalar("Re Ez", "a.u.", ez_nodal.into_iter().map(|v| v * scale).collect()),
         ];
 
+        let cell_fields = if asm.compute_cell_fields {
+            let mut cf = CellFields::new(disc, order);
+            cf.push_complex("Ex", "V/m", ex_re, ex_im);
+            cf.push_complex("Ey", "V/m", ey_re, ey_im);
+            cf.push_complex("Ez", "V/m", ez_re, ez_im);
+            cf.push_complex("Hx", "A/m", hx_re, hx_im);
+            cf.push_complex("Hy", "A/m", hy_re, hy_im);
+            cf.push_complex("Hz", "A/m", hz_re, hz_im);
+            cell_fields_of(&cf)
+        } else {
+            Vec::new()
+        };
+
         solutions.push(Solution {
             label: format!("fdtd: {:.4} THz", freq * 1e-12),
             fields,
             value: Some(freq),
             eigenvalue: None,
-            cell_fields: cell_fields_of(&cf),
+            cell_fields,
         });
     }
 
@@ -1132,6 +1141,7 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
         solutions,
         scalars,
         mode_scalars: Vec::new(),
+        extensions: None,
         log,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),

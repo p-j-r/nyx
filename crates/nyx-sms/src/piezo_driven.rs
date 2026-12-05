@@ -760,6 +760,7 @@ fn finish_driven_result(
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
         mode_scalars: Vec::new(),
+        extensions: None,
     }
 }
 

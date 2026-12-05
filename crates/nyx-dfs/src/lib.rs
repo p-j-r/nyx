@@ -842,6 +842,12 @@ pub fn run_prepared(
         .map_err(Error::from_kernel)?
     };
     check_result_finite(&result)?;
+    if !problem.compute_cell_fields {
+        for sol in &mut result.solutions {
+            sol.cell_fields.clear();
+            sol.cell_fields.shrink_to_fit();
+        }
+    }
     result.log.extend(progress.log().into_iter().skip(first_line));
     Ok(result)
 }

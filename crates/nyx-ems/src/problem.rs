@@ -723,6 +723,8 @@ pub struct Problem {
     pub dispersive_qnm: Option<crate::qnm::DispersiveQnmConfig>,
     /// per-domain analytic dispersion models (`DrudeLorentz`, `Sellmeier`, etc.) used by dispersive QNMs (`ADR 0154`)
     pub domain_dispersions: BTreeMap<i32, crate::qnm::DomainDispersion>,
+    /// whether field extraction builds un-averaged per-cell `Solution::cell_fields` (`Ctx::compute_cell_fields`, default `true`)
+    pub compute_cell_fields: bool,
 }
 
 impl Problem {
@@ -760,6 +762,7 @@ impl Problem {
             transferred_strain: None,
             dispersive_qnm: None,
             domain_dispersions: BTreeMap::new(),
+            compute_cell_fields: true,
         }
     }
 
@@ -2844,6 +2847,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         transferred_strain: None,
         dispersive_qnm,
         domain_dispersions,
+        compute_cell_fields: ctx.compute_cell_fields,
     })
 }
 

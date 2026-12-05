@@ -45,12 +45,34 @@ pub(crate) struct RemoteSpec {
     pub retain_amr_data: bool,
     /// optional sandbox roots from parent `Engine`
     pub path_roots: Vec<PathBuf>,
+    /// optional private staging root (such as `<workspace>/.tmp-jobs`) so worker `results.h5` sits on the workspace filesystem
+    pub job_root: Option<PathBuf>,
 }
 
 /// The modes handed to a worker for a warm start (none for the first point, which only records).
 #[derive(Clone)]
 pub(crate) struct WarmIo {
     pub input: Option<Arc<Vec<u8>>>,
+}
+
+/// Worker-produced `results.h5` held alongside its [`JobDir`] guard until placed into the workflow store or dropped.
+pub struct StagedJobH5 {
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    _dir: JobDir,
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    path: PathBuf,
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    fields_saved: bool,
+}
+
+impl StagedJobH5 {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn fields_saved(&self) -> bool {
+        self.fields_saved
+    }
 }
 
 /// What a worker handed back.
@@ -70,6 +92,8 @@ pub(crate) struct RemoteDone {
     pub warm_calls: Vec<Value>,
     pub fields_saved: bool,
     pub post_analyses: Vec<Value>,
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    pub staged_h5: Option<StagedJobH5>,
 }
 
 /// The materials of a library as TOML by name, what a worker rebuilds the library from.
@@ -276,7 +300,11 @@ fn serve_job(dir: &Path) -> Result<(), String> {
     let retain_amr_data = job.get("retain_amr_data").and_then(Value::as_bool).unwrap_or(false);
     let post_analyses: Vec<Value> = job.get("post_analyses").and_then(Value::as_array).cloned().unwrap_or_default();
     let warm_cell = crate::reuse::WarmCell::new();
-    let mut opts = crate::queue::QueueOpts { retain_amr_data, ..Default::default() };
+    let mut opts = crate::queue::QueueOpts {
+        retain_amr_data,
+        save_fields: save_fields || !post_analyses.is_empty(),
+        ..Default::default()
+    };
     if warm_on {
         let input = std::fs::read(dir.join("warm_in.bin")).ok().map(Arc::new);
         opts.warm = Some(crate::reuse::WarmLink::for_worker(input, warm_cell.clone()));
@@ -404,7 +432,12 @@ impl Drop for JobDir {
     }
 }
 
-fn new_job_dir() -> Result<JobDir, Error> {
+fn new_job_dir(job_root: Option<&Path>) -> Result<JobDir, Error> {
+    if let Some(root) = job_root {
+        if let Ok(dir) = crate::path_guard::create_private_temp_dir_in(root, "nyx-job") {
+            return Ok(JobDir(dir));
+        }
+    }
     let dir = crate::path_guard::create_private_temp_dir("nyx-job")
         .map_err(|e| Error::Solver(format!("could not make the job folder: {e}")))?;
     Ok(JobDir(dir))
@@ -695,7 +728,18 @@ pub(crate) fn read_done(d: &Value, dir: &Path, progress: Option<&Arc<Progress>>)
         .ok()
         .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
         .unwrap_or_default();
-    Ok(RemoteDone { results, mesh, meshes, failed, run, warm_out, warm_calls, fields_saved, post_analyses })
+    Ok(RemoteDone {
+        results,
+        mesh,
+        meshes,
+        failed,
+        run,
+        warm_out,
+        warm_calls,
+        fields_saved,
+        post_analyses,
+        staged_h5: None,
+    })
 }
 
 /// Solves `spec` in a worker and waits for it, mirroring its stage log into `progress`. A cancel on `progress` kills the worker at once.
@@ -704,7 +748,7 @@ pub(crate) fn run_remote(spec: &RemoteSpec, progress: &Arc<Progress>) -> Result<
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let dir = new_job_dir()?;
+    let dir = new_job_dir(spec.job_root.as_deref())?;
     write_job_files(&dir.0, spec)?;
     // what the job logged before the worker started (the mesh, a wait for memory) stays above the worker's own log
     let base = progress.log();
@@ -730,7 +774,14 @@ pub(crate) fn run_remote(spec: &RemoteSpec, progress: &Arc<Progress>) -> Result<
     let Some(d) = end.done else {
         return Err(Error::Solver(stopped_words(&end.status, &end.stderr)));
     };
-    read_done(&d, &dir.0, Some(progress))
+    let mut done = read_done(&d, &dir.0, Some(progress))?;
+    if d.get("has_results").and_then(Value::as_bool) == Some(true) {
+        let h5_path = dir.0.join("results.h5");
+        if h5_path.is_file() {
+            done.staged_h5 = Some(StagedJobH5 { _dir: dir, path: h5_path, fields_saved: done.fields_saved });
+        }
+    }
+    Ok(done)
 }
 
 #[cfg(not(feature = "hdf5"))]
@@ -758,8 +809,8 @@ mod tests {
 
     #[test]
     fn new_job_dir_creates_unpredictable_private_dirs_and_cleans_up() {
-        let d1 = new_job_dir().unwrap();
-        let d2 = new_job_dir().unwrap();
+        let d1 = new_job_dir(None).unwrap();
+        let d2 = new_job_dir(None).unwrap();
         assert_ne!(d1.0, d2.0);
         let n1 = d1.0.file_name().unwrap().to_str().unwrap().to_string();
         let n2 = d2.0.file_name().unwrap().to_str().unwrap().to_string();
@@ -788,10 +839,23 @@ mod tests {
         assert!(!p1.exists(), "JobDir Drop must remove temp dir");
     }
 
+    #[test]
+    fn new_job_dir_with_job_root_uses_workspace_tmp_jobs_and_cleans_up() {
+        let ws = crate::path_guard::create_private_temp_dir("nyx-ws-job-root").unwrap();
+        let job_root = ws.join(".tmp-jobs");
+        let dir = new_job_dir(Some(&job_root)).unwrap();
+        assert!(dir.0.starts_with(&job_root), "expected {} under {}", dir.0.display(), job_root.display());
+        let p = dir.0.clone();
+        drop(dir);
+        assert!(!p.exists(), "JobDir Drop must remove workspace job dir");
+        assert!(job_root.is_dir());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     #[cfg(feature = "hdf5")]
     #[test]
     fn write_job_files_writes_private_files() {
-        let dir = new_job_dir().unwrap();
+        let dir = new_job_dir(None).unwrap();
         let spec = RemoteSpec {
             worker: PathBuf::from("nyx-worker"),
             project_json: "{}".into(),
@@ -802,6 +866,7 @@ mod tests {
             post_analyses: vec![],
             retain_amr_data: false,
             path_roots: Vec::new(),
+            job_root: None,
         };
         write_job_files(&dir.0, &spec).unwrap();
         for name in ["project.nyx.json", "job.json"] {
@@ -819,7 +884,7 @@ mod tests {
     #[test]
     fn clean_worker_env_filters_secrets_and_isolates_home_and_tmp() {
         use std::ffi::OsString;
-        let job_dir = new_job_dir().unwrap();
+        let job_dir = new_job_dir(None).unwrap();
         let tmp_dir = job_dir.0.join("tmp");
         crate::path_guard::ensure_private_dir(&tmp_dir, 0o700).unwrap();
 

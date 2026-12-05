@@ -1136,15 +1136,7 @@ impl FdtdMonitorSpec {
 }
 
 /// Extracted resonance mode from `ResonanceFinder` (SVD Matrix-Pencil / Prony harmonic inversion).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PronyResonance {
-    pub freq_hz: f64,
-    pub q_factor: f64,
-    pub decay_rate_rad_s: f64,
-    pub amplitude: f64,
-    pub phase_rad: f64,
-    pub rel_error: f64,
-}
+pub use nyx_physics::PronyResonance;
 
 /// Output of one `FluxMonitor`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

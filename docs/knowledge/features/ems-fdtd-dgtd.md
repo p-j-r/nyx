@@ -28,4 +28,4 @@ decisions:
 - Neither FDTD nor EME needs tetrahedral/triangular FE discretisation (`discretise()`) when dispatching from `nyx-ems::run`.
 
 ## Known Limits
-- `DgtdData` JSON smuggling migrates to typed `SolveResult::extensions` in Phase 3B.
+- `DgtdData` now travels via typed POD `SolveResult::extensions.dgtd` (v2.3) and both `FdtdAssembly` and `DgtdAssembly` skip `CellFields` assembly when `Ctx::compute_cell_fields` is false; Stage 3B-2 completes end-to-end native mixed `CellMesh` support without `SimplexMesh`.

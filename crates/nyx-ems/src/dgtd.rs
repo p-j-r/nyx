@@ -51,8 +51,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 use std::time::Instant;
 
-/// Scalar key carrying serialized [`DgtdData`] on `ems` `dgtd` results (`ADR 144`).
-pub const DGTD_DATA_KEY: &str = "dgtd time-domain data";
+/// Scalar key and typed payload carrying [`DgtdData`] on `ems` `dgtd` results (`ADR 144`).
+pub use nyx_physics::{DgtdData, DgtdFluxSpectrum, DgtdTimeSeries, SolveExtensions, DGTD_DATA_KEY};
 
 /// Allowed choices for `flux` on `StudyDesc` `"dgtd"`.
 pub const DGTD_FLUX_CHOICES: [&str; 2] = ["upwind", "central"];
@@ -550,93 +550,21 @@ pub fn decode_dgtd(sp: &Params, ctx: &Ctx) -> Result<DgtdConfig, Error> {
     })
 }
 
-/// Frequency-domain Poynting flux spectrum recorded by a [`DgtdFluxMonitorSpec`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DgtdFluxSpectrum {
-    pub name: String,
-    pub freqs_hz: Vec<f64>,
-    /// Unnormalized Parseval spectral energy flux $\frac{1}{2}\operatorname{Re}\int_\Gamma (\hat{\mathbf{E}}(\omega) \times \hat{\mathbf{H}}^*(\omega))\cdot\hat{\mathbf{n}}\,dS$ ($\text{W}\cdot\text{s}^2$).
-    #[serde(default)]
-    pub raw_flux_w_s2: Vec<f64>,
-    /// Time-averaged real Poynting flux $P(\omega) = \frac{1}{2}\operatorname{Re}\int_\Gamma (\mathbf{E}(\omega) \times \mathbf{H}^*(\omega))\cdot\hat{\mathbf{n}}\,dS$
-    /// normalized by the incident pulse spectrum $|\hat{s}(\omega)|^2$ (clamped to carrier peak $|\hat{s}_{\text{peak}}|^2$ for out-of-band nonlinear harmonics).
-    pub flux_w: Vec<f64>,
-    /// Complex tangential electric and magnetic field overlap integrals `[re, im]` normalized by $\hat{s}(\omega)$.
-    pub e_avg: Vec<[f64; 2]>,
-    pub h_avg: Vec<[f64; 2]>,
-}
-
-/// Time-series probe waveform recorded by `FieldTimeMonitor`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DgtdTimeSeries {
-    pub position: [f64; 3],
-    pub cell_index: usize,
-    pub e_t: Vec<[f64; 3]>,
-    pub h_t: Vec<[f64; 3]>,
-    /// Extracted cavity resonances `(f_0, Q)` when FDM analysis is requested.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub resonances: Vec<crate::fdtd::PronyResonance>,
-}
-
-impl DgtdTimeSeries {
-    /// Extracts damped resonances `(f_0, Q)` from a recorded field component (`0..=2` -> `Ex..Ez`,
-    /// `3..=5` -> `Hx..Hz`) sampled at uniform step `dt_s` via Mandelshtam–Taylor FDM.
-    pub fn extract_resonances_fdm(
-        &self,
-        dt_s: f64,
-        component: usize,
-        freq_range_hz: [f64; 2],
-        max_modes: usize,
-    ) -> Vec<crate::fdtd::PronyResonance> {
-        let trace: Vec<f64> = if component < 3 {
-            self.e_t.iter().map(|v| v[component]).collect()
-        } else {
-            self.h_t.iter().map(|v| v[(component - 3).min(2)]).collect()
-        };
-        crate::fdm::find_resonances_fdm(&trace, dt_s, freq_range_hz, max_modes)
-    }
-}
-
-/// Serialized time-domain diagnostics, LTS work statistics, energy history, and monitor outputs of `Study::Dgtd`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DgtdData {
-    pub basis_order: usize,
-    pub n_cells: usize,
-    pub total_dofs: usize,
-    pub dt_min_s: f64,
-    pub dt_max_s: f64,
-    pub h_min_m: f64,
-    pub h_max_m: f64,
-    pub n_lts_tiers: usize,
-    pub cells_per_tier: Vec<usize>,
-    pub n_macro_steps: usize,
-    pub n_finest_steps: usize,
-    /// Total element-stage RHS evaluations performed during `solve_dgtd`.
-    pub total_element_updates: u64,
-    /// Equivalent element-stage RHS evaluations that uniform global $\Delta t_0$ stepping would require.
-    pub equivalent_uniform_updates: u64,
-    /// Theoretical and measured LTS work speedup factor `equivalent_uniform_updates / total_element_updates`.
-    pub lts_work_speedup: f64,
-    pub solve_time_s: f64,
-    pub times_s: Vec<f64>,
-    pub energy_j: Vec<f64>,
-    pub pulse_spectrum: Vec<[f64; 2]>,
-    pub time_monitors: Vec<DgtdTimeSeries>,
-    pub flux_monitors: Vec<DgtdFluxSpectrum>,
-}
-
-impl DgtdData {
-    pub fn of(result: &SolveResult) -> Option<Self> {
-        result.scalars.iter().find(|(n, _)| n == DGTD_DATA_KEY).and_then(|(_, v)| match v {
-            Scalar::Text(t) => serde_json::from_str(t).ok(),
-            Scalar::Num(_) => None,
-        })
-    }
-
-    pub fn scalar(&self) -> (String, Scalar) {
-        let text = serde_json::to_string(self).unwrap_or_default();
-        (DGTD_DATA_KEY.to_string(), Scalar::Text(text))
-    }
+/// Extracts damped resonances `(f_0, Q)` from a recorded field component (`0..=2` -> `Ex..Ez`,
+/// `3..=5` -> `Hx..Hz`) sampled at uniform step `dt_s` via Mandelshtam–Taylor FDM.
+pub fn extract_dgtd_resonances_fdm(
+    ts: &DgtdTimeSeries,
+    dt_s: f64,
+    component: usize,
+    freq_range_hz: [f64; 2],
+    max_modes: usize,
+) -> Vec<crate::fdtd::PronyResonance> {
+    let trace: Vec<f64> = if component < 3 {
+        ts.e_t.iter().map(|v| v[component]).collect()
+    } else {
+        ts.h_t.iter().map(|v| v[(component - 3).min(2)]).collect()
+    };
+    crate::fdm::find_resonances_fdm(&trace, dt_s, freq_range_hz, max_modes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,6 +1150,7 @@ pub struct DgtdAssembly {
     pub symmetry_factor: f64,
     /// True when at least one non-PML cell has TPA-generated free-carrier FCA/FCD dynamics (`drude_carrier_step`).
     pub has_carrier_dynamics: bool,
+    pub compute_cell_fields: bool,
 }
 
 impl DgtdAssembly {
@@ -3097,6 +3026,7 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
         flux_monitors,
         symmetry_factor,
         has_carrier_dynamics,
+        compute_cell_fields: problem.compute_cell_fields,
     })
 }
 
@@ -4849,8 +4779,11 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
 
         let mut e_cell =
             [vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s]];
-        let mut h_cell =
-            [vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s]];
+        let mut h_cell = if asm.compute_cell_fields {
+            Some([vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s]])
+        } else {
+            None
+        };
 
         for sc in 0..nc_s {
             let orig_ci = proj.as_ref().map_or(sc, |p| p.parent_cell(sc));
@@ -4874,21 +4807,29 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
                     for (b, &wb) in vals_buf.iter().enumerate() {
                         for k in 0..3 {
                             eq[k] += de_f[base + b][k] * wb * inv_s;
-                            hq[k] += dh_f[base + b][k] * wb * inv_s;
+                            if h_cell.is_some() {
+                                hq[k] += dh_f[base + b][k] * wb * inv_s;
+                            }
                         }
                     }
                 } else {
                     for (b, &wb) in vals_buf.iter().enumerate() {
                         for k in 0..3 {
                             eq[k] += c(sol.final_state.e[base + b][k] * wb, 0.0);
-                            hq[k] += c(sol.final_state.h[base + b][k] * wb, 0.0);
+                            if h_cell.is_some() {
+                                hq[k] += c(sol.final_state.h[base + b][k] * wb, 0.0);
+                            }
                         }
                     }
                 }
                 let slot = sc * nloc_s + i;
                 for k in 0..3 {
                     e_cell[k][slot] = eq[k];
-                    h_cell[k][slot] = hq[k];
+                }
+                if let Some(ref mut hc) = h_cell {
+                    for k in 0..3 {
+                        hc[k][slot] = hq[k];
+                    }
                 }
             }
         }
@@ -4905,9 +4846,6 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
         let (ex_re, ex_im) = split_re_im(&e_cell[0]);
         let (ey_re, ey_im) = split_re_im(&e_cell[1]);
         let (ez_re, ez_im) = split_re_im(&e_cell[2]);
-        let (hx_re, hx_im) = split_re_im(&h_cell[0]);
-        let (hy_re, hy_im) = split_re_im(&h_cell[1]);
-        let (hz_re, hz_im) = split_re_im(&h_cell[2]);
 
         let mut ex_n_re = node_average(&simplex, &ex_re, 1, out_order);
         let mut ex_n_im = node_average(&simplex, &ex_im, 1, out_order);
@@ -4938,13 +4876,21 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
             v
         };
 
-        let mut cf = CellFields::new(&simplex, out_order);
-        cf.push_complex("Ex", "V/m", ex_re, ex_im);
-        cf.push_complex("Ey", "V/m", ey_re, ey_im);
-        cf.push_complex("Ez", "V/m", ez_re, ez_im);
-        cf.push_complex("Hx", "A/m", hx_re, hx_im);
-        cf.push_complex("Hy", "A/m", hy_re, hy_im);
-        cf.push_complex("Hz", "A/m", hz_re, hz_im);
+        let cell_fields = if let Some(ref hc) = h_cell {
+            let (hx_re, hx_im) = split_re_im(&hc[0]);
+            let (hy_re, hy_im) = split_re_im(&hc[1]);
+            let (hz_re, hz_im) = split_re_im(&hc[2]);
+            let mut cf = CellFields::new(&simplex, out_order);
+            cf.push_complex("Ex", "V/m", ex_re, ex_im);
+            cf.push_complex("Ey", "V/m", ey_re, ey_im);
+            cf.push_complex("Ez", "V/m", ez_re, ez_im);
+            cf.push_complex("Hx", "A/m", hx_re, hx_im);
+            cf.push_complex("Hy", "A/m", hy_re, hy_im);
+            cf.push_complex("Hz", "A/m", hz_re, hz_im);
+            cell_fields_of(&cf)
+        } else {
+            Vec::new()
+        };
 
         solutions.push(Solution {
             label: format!("f = {:.4} GHz", freq_hz / 1e9),
@@ -4956,7 +4902,7 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
                 Field::scalar("Re Ey", "a.u.", pad(ey_n_re.iter().map(|v| v / peak).collect())),
                 Field::scalar("Re Ez", "a.u.", pad(ez_n_re.iter().map(|v| v / peak).collect())),
             ],
-            cell_fields: cell_fields_of(&cf),
+            cell_fields,
         });
     }
 
@@ -5099,7 +5045,6 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
         time_monitors,
         flux_monitors,
     };
-    scalars.push(dgtd_data.scalar());
 
     let pml_doms: Vec<i32> =
         asm.cells.iter().filter(|c| c.in_pml).map(|c| c.domain_label).collect::<BTreeSet<_>>().into_iter().collect();
@@ -5126,6 +5071,7 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
         solutions,
         scalars,
         mode_scalars: Vec::new(),
+        extensions: Some(SolveExtensions { eme: None, dgtd: Some(dgtd_data) }),
         log: vec![],
         diagnostics,
         error_budget: None,

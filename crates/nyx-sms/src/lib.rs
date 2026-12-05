@@ -755,6 +755,12 @@ pub fn run_prepared(
         }
     };
     check_result_finite(&result)?;
+    if !problem.compute_cell_fields {
+        for sol in &mut result.solutions {
+            sol.cell_fields.clear();
+            sol.cell_fields.shrink_to_fit();
+        }
+    }
     if !problem.uses_piezoelectric()
         && problem.piezoelectric == PiezoMode::Auto
         && problem.materials.has_piezoelectric()

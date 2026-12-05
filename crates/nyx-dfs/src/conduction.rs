@@ -256,6 +256,18 @@ pub fn conduction_fields(
     sigma_tensor: &[M3],
     order: usize,
 ) -> Result<(Vec<Field>, CellFields, f64), String> {
+    let (fields, cf_opt, p_joule) = conduction_fields_inner(mesh, spec, v, sigma_tensor, order, true)?;
+    Ok((fields, cf_opt.expect("compute_cf = true always builds CellFields"), p_joule))
+}
+
+fn conduction_fields_inner(
+    mesh: &Discretisation,
+    spec: &Problem,
+    v: &[f64],
+    sigma_tensor: &[M3],
+    order: usize,
+    compute_cf: bool,
+) -> Result<(Vec<Field>, Option<CellFields>, f64), String> {
     let dim = mesh.dim;
     let nc = mesh.n_cells();
     let nloc = mesh.nloc(order);
@@ -263,7 +275,7 @@ pub fn conduction_fields(
     let g_pos = gradients_at_nodes(mesh, v, 1, order);
     let mut e_cell = vec![0.0; nc * nloc * dim];
     let mut j_cell = vec![0.0; nc * nloc * dim];
-    let mut q_cell = vec![0.0; nc * nloc];
+    let mut q_cell = if compute_cf { vec![0.0; nc * nloc] } else { Vec::new() };
 
     let lam_nodes = local_bary(dim, order);
     let has_temp_sigma =
@@ -291,9 +303,13 @@ pub fn conduction_fields(
                     ji += sig[i][j] * (-g_pos[base + j]);
                 }
                 j_cell[base + i] = ji;
-                q_val += (-ei) * (-ji);
+                if compute_cf {
+                    q_val += (-ei) * (-ji);
+                }
             }
-            q_cell[c * nloc + a] = q_val.max(0.0);
+            if compute_cf {
+                q_cell[c * nloc + a] = q_val.max(0.0);
+            }
         }
     }
 
@@ -375,11 +391,16 @@ pub fn conduction_fields(
         Field::vector("J", "A/m^2", names, &jc),
         Field::scalar("Q_joule", "W/m^3", q_nodal),
     ];
-    let mut cf = CellFields::new(mesh, order);
-    cf.push_real("V", "V", cell_values_at_nodes(mesh, v, order));
-    cf.push_components("E", names, "V/m", &e_cell);
-    cf.push_components("J", names, "A/m^2", &j_cell);
-    cf.push_real("Q_joule", "W/m^3", q_cell);
+    let cf = if compute_cf {
+        let mut cf = CellFields::new(mesh, order);
+        cf.push_real("V", "V", cell_values_at_nodes(mesh, v, order));
+        cf.push_components("E", names, "V/m", &e_cell);
+        cf.push_components("J", names, "A/m^2", &j_cell);
+        cf.push_real("Q_joule", "W/m^3", q_cell);
+        Some(cf)
+    } else {
+        None
+    };
     Ok((fields, cf, p_joule))
 }
 
@@ -391,13 +412,10 @@ pub fn solve_conduction(mesh: &Discretisation, spec: &Problem) -> Result<SolveRe
     let (v, log, diag) = solve_conduction_potential_checked(mesh, spec, &asm)?;
     let (diagnostics, error_budget) = diag.finish();
     let (v_min, v_max) = minmax(&v);
-    let (fields, cell_fields, p_joule) = conduction_fields(mesh, spec, &v, &asm.sigma_tensor, order)?;
-    let solutions = vec![Solution {
-        label: "conduction".into(),
-        fields,
-        cell_fields: cell_fields_of(&cell_fields),
-        ..Default::default()
-    }];
+    let (fields, cf_opt, p_joule) =
+        conduction_fields_inner(mesh, spec, &v, &asm.sigma_tensor, order, spec.compute_cell_fields)?;
+    let cell_fields = cf_opt.as_ref().map_or_else(Vec::new, cell_fields_of);
+    let solutions = vec![Solution { label: "conduction".into(), fields, cell_fields, ..Default::default() }];
     Ok(SolveResult {
         physics: "dfs".into(),
         study: "conduction".into(),
@@ -415,6 +433,7 @@ pub fn solve_conduction(mesh: &Discretisation, spec: &Problem) -> Result<SolveRe
         dofs: asm.k.nrows(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -622,31 +641,31 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
     let ec = components(&e_nodal, dim);
     let jc = components(&j_nodal, dim);
     let names = femcore::section::component_names(dim);
-    let q_cell = cell_values_at_nodes(&simplex, &q_simplex, order);
+    let cell_fields = if spec.compute_cell_fields {
+        let q_cell = cell_values_at_nodes(&simplex, &q_simplex, order);
+        let mut cf = CellFields::new(&simplex, order);
+        cf.push_real("V", "V", cell_values_at_nodes(&simplex, &v_simplex, order));
+        cf.push_components("E", names, "V/m", &e_cell);
+        cf.push_components("J", names, "A/m^2", &j_cell);
+        cf.push_real("Q_joule", "W/m^3", q_cell);
+        cell_fields_of(&cf)
+    } else {
+        Vec::new()
+    };
 
     let fields = vec![
-        Field::scalar("V", "V", v_simplex.clone()),
+        Field::scalar("V", "V", v_simplex),
         Field::vector("E", "V/m", names, &ec),
         Field::vector("J", "A/m^2", names, &jc),
         Field::scalar("Q_joule", "W/m^3", q_simplex),
     ];
-    let mut cf = CellFields::new(&simplex, order);
-    cf.push_real("V", "V", cell_values_at_nodes(&simplex, &v_simplex, order));
-    cf.push_components("E", names, "V/m", &e_cell);
-    cf.push_components("J", names, "A/m^2", &j_cell);
-    cf.push_real("Q_joule", "W/m^3", q_cell);
 
     Ok(SolveResult {
         physics: "dfs".into(),
         study: "conduction".into(),
         order: order as u8,
         dim: dim as u8,
-        solutions: vec![Solution {
-            label: "conduction".into(),
-            fields,
-            cell_fields: cell_fields_of(&cf),
-            ..Default::default()
-        }],
+        solutions: vec![Solution { label: "conduction".into(), fields, cell_fields, ..Default::default() }],
         scalars: vec![
             ("V min (V)".into(), Scalar::Num(v_min)),
             ("V max (V)".into(), Scalar::Num(v_max)),
@@ -658,5 +677,6 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }

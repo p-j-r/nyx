@@ -600,6 +600,30 @@ impl Engine {
         let stages = self.stages.clone();
         let retain_amr_data = opts.retain_amr_data || base_project.mesh.retain_amr_data;
         let post_analyses = opts.post_analyses.clone();
+        let explicit_isolate = self.isolate_locked || opts.isolate == Some(true);
+        let want_worker = self.isolate_locked || opts.isolate.unwrap_or(self.isolate_default);
+        let worker_exe = if want_worker {
+            let why_not = if self.worker.is_none() {
+                Some("this engine has no worker program (`Engine::set_worker`: nyx and nyx-mcp use themselves)")
+            } else if !self.isolable {
+                Some("this engine has a registry or mesher of its own, which a worker process cannot rebuild")
+            } else if cfg!(not(feature = "hdf5")) {
+                Some("this build has no HDF5 support, which the worker needs to hand its results back")
+            } else {
+                None
+            };
+            match (why_not, self.worker.clone()) {
+                (None, Some(w)) => Some(w),
+                (Some(why), _) if explicit_isolate => {
+                    return Err(Error::invalid(format!("`isolate` is not possible: {why}")));
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let opts_isolate = opts.isolate;
+        let job_root = self.job_root();
         let qmc_for_job = qmc.clone();
         let ckpt_for_job = checkpoint_path.clone();
         let path_roots = self.path_roots.clone();
@@ -633,6 +657,9 @@ impl Engine {
                 memory_probe,
                 wait_timeout,
                 force,
+                worker_exe,
+                opts_isolate,
+                job_root,
             )
         });
         self.pending.insert(job_id, Pending::QmcSweep { sweep: id });
@@ -808,6 +835,7 @@ impl Engine {
                 reuse: reuse_of,
                 fields_saved,
                 post_analyses,
+                staged_h5,
                 ..
             }) => {
                 reuse = reuse_of;
@@ -849,7 +877,7 @@ impl Engine {
                     }
                     None => {
                         self.learn(&project, &results, cells as u64, model.mesh().dim() as u8, &worker);
-                        let run = self.record_point(
+                        let run = self.record_point_with_staged_h5(
                             &project,
                             RunOutcome::Solved(&results),
                             seconds,
@@ -858,7 +886,9 @@ impl Engine {
                             reuse.as_ref(),
                             fields_saved,
                             &pt_post_analyses,
+                            staged_h5.as_ref().filter(|s| s.fields_saved() == fields_saved).map(|s| s.path()),
                         );
+                        drop(staged_h5);
                         ("done", None, run, numbers, dofs, Some(cells), Some(mesh_hash))
                     }
                 }
@@ -920,12 +950,28 @@ impl Engine {
         fields_saved: bool,
         post_analyses: &[Value],
     ) -> Value {
+        self.record_point_with_staged_h5(project, outcome, seconds, log, mesh, reuse, fields_saved, post_analyses, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_point_with_staged_h5(
+        &mut self,
+        project: &crate::project::Project,
+        outcome: RunOutcome,
+        seconds: f64,
+        log: &[String],
+        mesh: Option<std::sync::Arc<femcore::mesh::SimplexMesh>>,
+        reuse: Option<&Value>,
+        fields_saved: bool,
+        post_analyses: &[Value],
+        staged_h5: Option<&std::path::Path>,
+    ) -> Value {
         let script = self.script.clone();
         match self.link.as_mut() {
             None => Value::Null,
             Some(l) => {
                 l.script = script;
-                match l.record_point_with_options(
+                match l.record_point_with_staged_h5(
                     project,
                     outcome,
                     seconds,
@@ -934,6 +980,7 @@ impl Engine {
                     reuse,
                     fields_saved,
                     post_analyses,
+                    staged_h5,
                 ) {
                     Ok(r) => json!({ "id": r.id, "version": r.version, "status": r.status }),
                     Err(e) => json!({ "error": e.to_string() }),
@@ -965,6 +1012,9 @@ fn run_streaming_qmc_job(
     memory_probe: crate::estimate::MemoryProbe,
     wait_timeout: Option<f64>,
     force: bool,
+    worker_exe: Option<std::path::PathBuf>,
+    opts_isolate: Option<bool>,
+    job_root: Option<std::path::PathBuf>,
 ) -> Result<JobOutput, Error> {
     let n_samples = qmc.samples.len();
     let mut rows = Vec::with_capacity(n_samples);
@@ -1094,15 +1144,109 @@ fn run_streaming_qmc_job(
             crate::estimate::admit(est, force, &memory_probe, &progress, wait_timeout)?;
         }
 
-        let (solved_model, mut results, failed) = crate::solve::run_chain_partial_amr_with(
-            &registry,
-            &sample_eng.project,
-            model,
-            &chain,
-            &library,
-            Arc::clone(&progress),
-            retain_amr_data,
-        );
+        let use_worker = worker_exe.as_ref().filter(|_| {
+            !crate::engine::can_use_local_fast_path(
+                &sample_eng.project,
+                &chain,
+                model.mesh(),
+                isolate_locked,
+                opts_isolate,
+            )
+        });
+        let (solved_model, results, failed, pt_post_analyses, worker_run) = if let Some(worker) = use_worker {
+            let spec = crate::worker::RemoteSpec {
+                worker: worker.clone(),
+                project_json: sample_eng.project.to_json(),
+                materials: crate::worker::material_texts_for_project(&sample_eng.project, &library),
+                targets: chain.clone(),
+                warm: None,
+                save_fields: false,
+                post_analyses: post_analyses.clone(),
+                retain_amr_data,
+                path_roots: path_roots.clone(),
+                job_root: job_root.clone(),
+            };
+            let done = crate::worker::run_remote(&spec, &progress)?;
+            if done.failed.is_none() && !done.results.is_empty() {
+                if let Some(peak_working_set) = done.run.peak_working_set {
+                    let chain_key = crate::estimate::chain_key_for_project(&sample_eng.project, &chain);
+                    history.add(crate::estimate::Row {
+                        chain: chain_key,
+                        dim: model.mesh().dim() as u8,
+                        cells: model.mesh().n_cells() as u64,
+                        dofs: done.results.iter().map(|(_, r)| r.dofs as u64).max().unwrap_or(0),
+                        peak_working_set,
+                        peak_commit: done.run.peak_commit.unwrap_or(0),
+                        seconds: done.results.iter().map(|(_, r)| r.seconds).sum(),
+                    });
+                }
+            }
+            let order: Vec<String> = crate::solve::project_solve_order(
+                &registry,
+                &sample_eng.project,
+                &chain.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .unwrap_or_else(|_| chain.clone());
+            let mut stored = done.results;
+            stored.sort_by_key(|(code, _)| order.iter().position(|o| o == code).unwrap_or(usize::MAX));
+            let res_vec: Vec<nyx_physics::SolveResult> = stored.into_iter().map(|(_, r)| r).collect();
+            (model, res_vec, done.failed, done.post_analyses, Some(done.run))
+        } else {
+            let (solved_model, mut results, failed) = crate::solve::run_chain_partial_amr_opts(
+                &registry,
+                &sample_eng.project,
+                model,
+                &chain,
+                &library,
+                Arc::clone(&progress),
+                retain_amr_data,
+                false,
+                !post_analyses.is_empty(),
+            );
+            let mut pt_post_analyses = Vec::new();
+            if failed.is_none() && !post_analyses.is_empty() {
+                let solve_keys = sample_eng.problem_keys();
+                let mesh_key = sample_eng.mesh_key();
+                let mut tmp = Engine::with(registry.clone(), mesher.clone());
+                tmp.set_base_library_arc(base_library.clone());
+                tmp.project = sample_eng.project.clone();
+                tmp.path_roots = path_roots.clone();
+                tmp.isolate_locked = isolate_locked;
+                tmp.offline = offline;
+                tmp.model = Some((mesh_key, solved_model.clone()));
+                let now = Instant::now();
+                for res in std::mem::take(&mut results) {
+                    let p_code = res.physics.clone();
+                    let k_code = solve_keys.get(&p_code).cloned().unwrap_or_default();
+                    tmp.results.insert(
+                        p_code,
+                        crate::engine::Stored {
+                            result: Arc::new(res),
+                            key: k_code,
+                            job: 0,
+                            at: now,
+                            model: solved_model.clone(),
+                            run: None,
+                        },
+                    );
+                }
+                pt_post_analyses = tmp.run_post_analyses(&post_analyses, &chain)?;
+                let mut restored: Vec<nyx_physics::SolveResult> = tmp
+                    .results
+                    .into_values()
+                    .map(|st| Arc::try_unwrap(st.result).unwrap_or_else(|a| (*a).clone()))
+                    .collect();
+                let order: Vec<String> = crate::solve::project_solve_order(
+                    &registry,
+                    &sample_eng.project,
+                    &chain.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+                .unwrap_or_else(|_| chain.clone());
+                restored.sort_by_key(|res| order.iter().position(|o| o == &res.physics).unwrap_or(usize::MAX));
+                results = restored;
+            }
+            (solved_model, results, failed, pt_post_analyses, None)
+        };
 
         let cells = solved_model.mesh().n_cells();
         let mesh_hash = solved_model.canonical_blake3().to_string();
@@ -1120,51 +1264,6 @@ fn run_streaming_qmc_job(
                 metrics.insert(k, json!(v));
             }
         }
-
-        let mut pt_post_analyses = Vec::new();
-        if failed.is_none() && !post_analyses.is_empty() {
-            let solve_keys = sample_eng.problem_keys();
-            let mesh_key = sample_eng.mesh_key();
-            let mut tmp = Engine::with(registry.clone(), mesher.clone());
-            tmp.set_base_library_arc(base_library.clone());
-            tmp.project = sample_eng.project.clone();
-            tmp.path_roots = path_roots.clone();
-            tmp.isolate_locked = isolate_locked;
-            tmp.offline = offline;
-            tmp.model = Some((mesh_key, solved_model.clone()));
-            let now = Instant::now();
-            for res in std::mem::take(&mut results) {
-                let p_code = res.physics.clone();
-                let k_code = solve_keys.get(&p_code).cloned().unwrap_or_default();
-                tmp.results.insert(
-                    p_code,
-                    crate::engine::Stored {
-                        result: Arc::new(res),
-                        key: k_code,
-                        job: 0,
-                        at: now,
-                        model: solved_model.clone(),
-                        run: None,
-                    },
-                );
-            }
-            pt_post_analyses = tmp.run_post_analyses(&post_analyses, &chain)?;
-            let mut restored: Vec<nyx_physics::SolveResult> = tmp
-                .results
-                .into_values()
-                .map(|st| Arc::try_unwrap(st.result).unwrap_or_else(|a| (*a).clone()))
-                .collect();
-            let order: Vec<String> = crate::solve::project_solve_order(
-                &registry,
-                &sample_eng.project,
-                &chain.iter().map(String::as_str).collect::<Vec<_>>(),
-            )
-            .unwrap_or_else(|_| chain.clone());
-            restored.sort_by_key(|res| order.iter().position(|o| o == &res.physics).unwrap_or(usize::MAX));
-            results = restored;
-        }
-        #[cfg(not(feature = "hdf5"))]
-        let _ = &results;
 
         // Stream solved point incrementally into HDF5 SweepCheckpoint when configured.
         #[cfg(feature = "hdf5")]
@@ -1239,6 +1338,9 @@ fn run_streaming_qmc_job(
         });
         if !pt_post_analyses.is_empty() {
             row["post_analyses"] = json!(pt_post_analyses);
+        }
+        if let Some(w) = worker_run {
+            row["worker"] = json!(w);
         }
         rows.push(row);
     }

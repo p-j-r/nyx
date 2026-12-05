@@ -41,4 +41,4 @@ decisions:
 - `Engine::call` and `sweep_run_qmc` enforce `isolate_locked` boundaries cleanly.
 
 ## Known Limits
-- Phases 1–3 eliminate idle queue `order.json`/FFI storms, support `RemoteDone::meshes` for MCP `mesh_by_physics`, stream `canonical_mesh_blake3`, cache effective `Library`, and add DOF-gated (`<= 5k`) local fast-path execution.
+- Phases 1–3B-1 eliminate idle queue `order.json`/FFI storms, support `RemoteDone::meshes` for MCP `mesh_by_physics`, stream `canonical_mesh_blake3`, cache effective `Library`, wire `compute_cell_fields` skips, stage worker `results.h5` under `<workspace>/.tmp-jobs/` for O(1) store placement, add DOF-gated (`<= 5_000`) allowlisted local fast-path execution, and isolate `sweep_run_qmc` samples in `nyx-worker`.

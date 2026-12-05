@@ -419,3 +419,52 @@ fn qmc_sampling_checks_admission_and_respects_adr86_and_isolate_locked() {
     let err = e.call("sweep_run", &forced).unwrap_err();
     assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err:?}");
 }
+
+#[test]
+fn qmc_sampling_supports_worker_isolation_and_respects_isolate_locked() {
+    let worker_bin = PathBuf::from(env!("CARGO_BIN_EXE_nyx-worker"));
+    let base_sampling = json!({
+        "method": "sobol",
+        "n_samples": 2,
+        "parameters": [{ "cmd": "set_mesh", "args": {}, "field": "h", "min": 0.024, "max": 0.032 }]
+    });
+
+    // Without a worker binary configured, explicit `isolate: true` on QMC sampling must be rejected upfront.
+    let mut no_worker = Engine::new();
+    no_worker.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
+    let err = no_worker.call("sweep_run", &json!({ "sampling": base_sampling, "isolate": true })).unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "expected Invalid when no worker set: {err:?}");
+
+    // Baseline in-process QMC run (`isolate: false`).
+    let mut inproc = Engine::new();
+    inproc.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
+    let r_in = inproc.call("sweep_run", &json!({ "sampling": base_sampling, "isolate": false })).unwrap();
+    let done_in = inproc.wait(r_in["points"][0]["job"].as_u64().unwrap()).unwrap();
+    assert_eq!(done_in["solved"], 2, "{done_in}");
+
+    // Explicit `isolate: true` QMC run executes samples in `nyx-worker` with identical numbers.
+    let mut iso = Engine::new();
+    iso.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
+    iso.set_worker(worker_bin.clone(), false);
+    let r_iso = iso.call("sweep_run", &json!({ "sampling": base_sampling, "isolate": true })).unwrap();
+    let done_iso = iso.wait(r_iso["points"][0]["job"].as_u64().unwrap()).unwrap();
+    assert_eq!(done_iso["solved"], 2, "{done_iso}");
+    for i in 0..2 {
+        assert!(done_iso["rows"][i]["worker"].is_object(), "expected worker metadata on row {i}: {done_iso}");
+        assert_eq!(done_iso["rows"][i]["numbers"], done_in["rows"][i]["numbers"]);
+        assert_eq!(done_iso["rows"][i]["unknowns"], done_in["rows"][i]["unknowns"]);
+    }
+
+    // With `lock_worker_isolation()`, omitted `isolate` on QMC sampling still enforces worker execution.
+    let mut locked = Engine::new();
+    locked.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
+    locked.set_worker(worker_bin, true);
+    locked.lock_worker_isolation();
+    let r_lk = locked.call("sweep_run", &json!({ "sampling": base_sampling })).unwrap();
+    let done_lk = locked.wait(r_lk["points"][0]["job"].as_u64().unwrap()).unwrap();
+    assert_eq!(done_lk["solved"], 2, "{done_lk}");
+    for i in 0..2 {
+        assert!(done_lk["rows"][i]["worker"].is_object(), "expected worker metadata under isolate_locked: {done_lk}");
+        assert_eq!(done_lk["rows"][i]["numbers"], done_in["rows"][i]["numbers"]);
+    }
+}

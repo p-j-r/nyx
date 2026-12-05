@@ -1208,3 +1208,105 @@ fn p1_cavity_sample_order_and_mode_scalars_round_trip_v4_h5() {
     let _ = std::fs::remove_file(&h5_path);
     let _ = std::fs::remove_file(h5_path.with_extension("xdmf"));
 }
+
+#[test]
+fn extensions_eme_and_dgtd_round_trip_v4_h5_with_and_without_save_fields() {
+    use nyx_physics::{
+        DgtdData, DgtdTimeSeries, EmeCascadeNode, EmeData, PronyResonance, SolveExtensions, SolveResult,
+    };
+
+    let mut e = Engine::new();
+    e.call("project_open", &json!({ "path": example("14_box_cavity") })).unwrap();
+    e.call("set_mesh", &json!({ "h": 0.01 })).unwrap();
+    e.call("mesh_build", &json!({})).unwrap();
+    let mesh = e.model().unwrap().solver_mesh();
+
+    let eme = EmeData {
+        freq_hz: 193.4e12,
+        y_range_m: [0.0, 0.04],
+        total_segments: 1,
+        total_periodic_subgrids: 0,
+        unique_slices: Vec::new(),
+        tree: EmeCascadeNode::Segment {
+            segment_index: 0,
+            unique_slice: 0,
+            length_m: 0.04,
+            n_modes: 1,
+            bend_radius_m: None,
+        },
+        interfaces: Vec::new(),
+        input_port_overlap: None,
+        output_port_overlap: None,
+        port_channels: Vec::new(),
+        ports: vec!["in".into(), "out".into()],
+        port_z0_ohm: vec![50.0, 50.0],
+    };
+    let dgtd = DgtdData {
+        basis_order: 2,
+        n_cells: mesh.n_cells(),
+        total_dofs: 100,
+        dt_min_s: 1e-15,
+        dt_max_s: 2e-15,
+        h_min_m: 1e-4,
+        h_max_m: 2e-4,
+        n_lts_tiers: 2,
+        cells_per_tier: vec![mesh.n_cells(), 0],
+        n_macro_steps: 4,
+        n_finest_steps: 8,
+        total_element_updates: 64,
+        equivalent_uniform_updates: 128,
+        lts_work_speedup: 2.0,
+        solve_time_s: 0.05,
+        times_s: vec![0.0, 1e-15],
+        energy_j: vec![1.0, 0.5],
+        pulse_spectrum: vec![[1.0, 0.0]],
+        time_monitors: vec![DgtdTimeSeries {
+            position: [0.01, 0.02, 0.005],
+            cell_index: 0,
+            e_t: vec![[1.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            h_t: vec![[0.0, 0.0, 0.0]; 2],
+            resonances: vec![PronyResonance {
+                freq_hz: 193.4e12,
+                q_factor: 5000.0,
+                decay_rate_rad_s: 1e11,
+                amplitude: 1.0,
+                phase_rad: 0.0,
+                rel_error: 1e-6,
+            }],
+        }],
+        flux_monitors: Vec::new(),
+    };
+    let res = SolveResult {
+        physics: "ems".into(),
+        study: "dgtd".into(),
+        order: 2,
+        dim: 3,
+        dofs: 100,
+        seconds: 0.05,
+        extensions: Some(SolveExtensions { eme: Some(eme.clone()), dgtd: Some(dgtd.clone()) }),
+        ..Default::default()
+    };
+
+    for (tag, save_fields) in [("full", true), ("nofields", false)] {
+        let p = tmp(&format!("ext-rt-{tag}.h5"));
+        nyx_engine::h5io::write_results_with_options(
+            &p,
+            e.project(),
+            &mesh,
+            &[("ems".to_string(), &res)],
+            FieldStorageLayout::L2ShuffleLzfPacked,
+            save_fields,
+        )
+        .unwrap();
+        let raw = File::open_streaming(&p).unwrap();
+        assert!(raw.dataset("results/ems/extensions_json").is_ok(), "{tag}: missing extensions_json");
+        let back = nyx_engine::h5io::read_results(&p).unwrap();
+        assert_eq!(back.fields_saved, save_fields);
+        let rt = &back.results[0].1;
+        assert_eq!(rt.extensions.as_ref().and_then(|x| x.eme.as_ref()), Some(&eme), "{tag}: eme");
+        assert_eq!(rt.extensions.as_ref().and_then(|x| x.dgtd.as_ref()), Some(&dgtd), "{tag}: dgtd");
+        assert_eq!(EmeData::of(rt).as_ref(), Some(&eme));
+        assert_eq!(DgtdData::of(rt).as_ref(), Some(&dgtd));
+        let _ = std::fs::remove_file(&p);
+    }
+}

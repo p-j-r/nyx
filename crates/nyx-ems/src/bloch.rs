@@ -756,6 +756,7 @@ pub fn bloch_fields_cells(
         seconds: 0.0,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -1289,5 +1290,6 @@ pub fn bloch_fields_cells_mixed(
         seconds: 0.0,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }

@@ -168,6 +168,9 @@ pub struct SolveResult {
     /// structured per-mode scalar metadata (`R11a`, additive `solve_result` `2.2`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mode_scalars: Vec<ModeScalarMeta>,
+    /// typed solver-specific extension payloads (`EmeData`, `DgtdData`; additive `solve_result` `2.3`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<crate::extensions::SolveExtensions>,
 }
 
 impl SolveResult {

@@ -75,12 +75,12 @@ fn json_map<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<BTreeMap<String,
         serde_json::from_slice(b).map_err(s_err)
     }
 }
-fn sc_to((k, v): &(String, Scalar)) -> (String, ScalarRecord) {
+fn sc_to_view((k, v): &(String, Scalar)) -> (&str, ScalarView<'_>) {
     (
-        k.clone(),
+        k.as_str(),
         match v {
-            Scalar::Num(x) => ScalarRecord::Num(*x),
-            Scalar::Text(t) => ScalarRecord::Text(t.clone()),
+            Scalar::Num(x) => ScalarView::Num(*x),
+            Scalar::Text(t) => ScalarView::Text(t.as_str()),
         },
     )
 }
@@ -94,40 +94,67 @@ fn sc_from((k, v): (String, ScalarRecord)) -> (String, Scalar) {
     )
 }
 
-fn mesh_to_pod(m: &SimplexMesh, save: bool) -> MeshData {
+struct CurvedEdges {
+    pairs: Vec<[u32; 2]>,
+    points: Vec<[f64; 3]>,
+    qp_pairs: Vec<[u32; 2]>,
+}
+
+fn curved_edges_for_mesh(m: &SimplexMesh, save: bool) -> CurvedEdges {
     if !save {
-        return MeshData { space_dimension: m.dim as i64, element_degree: 1, ..Default::default() };
+        return CurvedEdges { pairs: Vec::new(), points: Vec::new(), qp_pairs: Vec::new() };
     }
-    let c = m.edge_node_list();
-    let (ep, ept) = (c.iter().map(|e| e.0).collect(), c.iter().map(|e| e.1).collect());
-    MeshData {
-        cell_topology: if m.dim == 2 { "Triangle" } else { "Tetrahedron" }.into(),
-        element_family: "Lagrange".into(),
+    let (pairs, points) = if m.has_curved() {
+        let c = m.edge_node_list();
+        (c.iter().map(|e| e.0).collect(), c.iter().map(|e| e.1).collect())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    CurvedEdges { pairs, points, qp_pairs: m.qp_edge_list() }
+}
+
+fn mesh_to_view<'a>(m: &'a SimplexMesh, save: bool, curved: &'a CurvedEdges) -> MeshView<'a> {
+    if !save {
+        return MeshView {
+            cell_topology: "",
+            element_family: "",
+            element_degree: 1,
+            space_dimension: m.dim as i64,
+            cell_labels: &[],
+            cells_shape: [0, 0],
+            cells: &[],
+            facet_labels: &[],
+            facets_shape: [0, 0],
+            facets: &[],
+            points_shape: [0, 0],
+            points: &[],
+            edge_node_pairs: &[],
+            edge_node_points: &[],
+            qp_edge_pairs: &[],
+        };
+    }
+    MeshView {
+        cell_topology: if m.dim == 2 { "Triangle" } else { "Tetrahedron" },
+        element_family: "Lagrange",
         element_degree: 1,
         space_dimension: m.dim as i64,
-        cell_labels: m.cell_labels.clone(),
+        cell_labels: &m.cell_labels,
         cells_shape: [m.n_cells(), m.dim + 1],
-        cells: m.cells.clone(),
-        facet_labels: m.facet_labels.clone(),
+        cells: &m.cells,
+        facet_labels: &m.facet_labels,
         facets_shape: [m.facets.len() / m.dim.max(1), m.dim],
-        facets: m.facets.clone(),
+        facets: &m.facets,
         points_shape: [m.n_points(), m.dim],
-        points: m.points.clone(),
-        edge_node_pairs: ep,
-        edge_node_points: ept,
-        qp_edge_pairs: m.qp_edge_list().to_vec(),
+        points: &m.points,
+        edge_node_pairs: &curved.pairs,
+        edge_node_points: &curved.points,
+        qp_edge_pairs: &curved.qp_pairs,
     }
 }
 
-fn pod_to_simplex_mesh(d: &MeshData) -> SimplexMesh {
-    let mut mesh = SimplexMesh::new(
-        d.space_dimension as usize,
-        d.points.clone(),
-        d.cells.clone(),
-        d.cell_labels.clone(),
-        d.facets.clone(),
-        d.facet_labels.clone(),
-    );
+fn pod_to_simplex_mesh(d: MeshData) -> SimplexMesh {
+    let mut mesh =
+        SimplexMesh::new(d.space_dimension as usize, d.points, d.cells, d.cell_labels, d.facets, d.facet_labels);
     if !d.edge_node_pairs.is_empty() {
         mesh.set_edge_nodes(
             &d.edge_node_pairs.iter().copied().zip(d.edge_node_points.iter().copied()).collect::<Vec<_>>(),
@@ -256,7 +283,22 @@ pub fn write_results_with_physics_meshes(
             &owned
         }
     };
-    let rec_results = results
+    struct PreparedOwnedMesh<'a> {
+        mesh: &'a SimplexMesh,
+        curved: CurvedEdges,
+    }
+    struct PreparedPhysicsRef<'a> {
+        diag: Vec<u8>,
+        eb: Vec<u8>,
+        ms_json: Option<Vec<u8>>,
+        ext_json: Option<Vec<u8>>,
+        ord: usize,
+        dof_points: Vec<f64>,
+        dof_cells: Vec<u32>,
+        cell_nloc: usize,
+        own: Option<PreparedOwnedMesh<'a>>,
+    }
+    let prepared: Vec<PreparedPhysicsRef<'_>> = results
         .iter()
         .map(|(code, r)| {
             let phys_mesh = own_meshes.get(code).copied().unwrap_or(mesh);
@@ -273,6 +315,32 @@ pub fn write_results_with_physics_meshes(
                 }
                 (phys_mesh.dof_coordinates(ord), conn, nloc)
             };
+            let diag = serde_json::to_vec(&r.diagnostics).map_err(s_err)?;
+            let eb = serde_json::to_vec(&r.error_budget).map_err(s_err)?;
+            let ms_json =
+                (!r.mode_scalars.is_empty()).then(|| serde_json::to_vec(&r.mode_scalars).map_err(s_err)).transpose()?;
+            let ext_json = r
+                .extensions
+                .as_ref()
+                .filter(|ext| !ext.is_empty())
+                .map(|ext| serde_json::to_vec(ext).map_err(s_err))
+                .transpose()?;
+            let own = if save_fields {
+                own_meshes
+                    .get(code)
+                    .copied()
+                    .map(|pm| PreparedOwnedMesh { mesh: pm, curved: curved_edges_for_mesh(pm, true) })
+            } else {
+                None
+            };
+            Ok(PreparedPhysicsRef { diag, eb, ms_json, ext_json, ord, dof_points, dof_cells, cell_nloc, own })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let rec_results: Vec<(&str, PhysicsResultView<'_>)> = results
+        .iter()
+        .zip(&prepared)
+        .map(|((code, r), prep)| {
             let solutions = r
                 .solutions
                 .iter()
@@ -280,73 +348,76 @@ pub fn write_results_with_physics_meshes(
                     let fields = s
                         .fields
                         .iter()
-                        .map(|f| {
-                            FieldRecord::new(f.name.clone(), f.unit.clone(), f.components.clone(), f.values.clone())
-                                .with_sample_order(f.sample_order)
+                        .map(|f| FieldView {
+                            name: &f.name,
+                            unit: &f.unit,
+                            components: &f.components,
+                            values: &f.values,
+                            sample_order: f.sample_order,
                         })
                         .collect();
                     let cell_fields = s
                         .cell_fields
                         .iter()
-                        .map(|f| {
-                            CellFieldRecord::new(f.name.clone(), f.unit.clone(), f.nloc, f.re.clone(), f.im.clone())
-                                .with_sample_order(f.sample_order)
+                        .map(|f| CellFieldView {
+                            name: &f.name,
+                            unit: &f.unit,
+                            nloc: f.nloc,
+                            re: &f.re,
+                            im: &f.im,
+                            sample_order: f.sample_order,
                         })
                         .collect();
-                    SolutionRecord {
-                        label: s.label.clone(),
-                        value: s.value,
-                        eigenvalue: s.eigenvalue,
-                        fields,
-                        cell_fields,
-                    }
+                    SolutionView { label: &s.label, value: s.value, eigenvalue: s.eigenvalue, fields, cell_fields }
                 })
                 .collect();
-            let (scalars, diag, eb) = (
-                r.scalars.iter().map(sc_to).collect(),
-                serde_json::to_vec(&r.diagnostics).map_err(s_err)?,
-                serde_json::to_vec(&r.error_budget).map_err(s_err)?,
-            );
-            let ms_json =
-                (!r.mode_scalars.is_empty()).then(|| serde_json::to_vec(&r.mode_scalars).map_err(s_err)).transpose()?;
-            Ok((
-                code.clone(),
-                PhysicsResultRecord {
-                    physics: r.physics.clone(),
-                    study: r.study.clone(),
+            let scalars = r.scalars.iter().map(sc_to_view).collect();
+            (
+                code.as_str(),
+                PhysicsResultView {
+                    physics: &r.physics,
+                    study: &r.study,
                     order: r.order,
                     dim: r.dim,
                     dofs: r.dofs,
                     seconds: r.seconds,
                     scalars,
-                    log: r.log.clone(),
-                    diagnostics_json: Some(diag),
-                    error_budget_json: Some(eb),
-                    mode_scalars_json: ms_json,
-                    field_sample_order: Some(ord as u8),
-                    dof_points,
-                    dof_cells,
-                    cell_nloc,
-                    mesh: save_fields.then(|| own_meshes.get(code).map(|pm| mesh_to_pod(pm, true))).flatten(),
+                    log: &r.log,
+                    diagnostics_json: Some(&prep.diag),
+                    error_budget_json: Some(&prep.eb),
+                    mode_scalars_json: prep.ms_json.as_deref(),
+                    extensions_json: prep.ext_json.as_deref(),
+                    field_sample_order: Some(prep.ord as u8),
+                    dof_points: &prep.dof_points,
+                    dof_cells: &prep.dof_cells,
+                    cell_nloc: prep.cell_nloc,
+                    mesh: prep.own.as_ref().map(|om| mesh_to_view(om.mesh, true, &om.curved)),
                     solutions,
                 },
-            ))
+            )
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    let provenance = ProvenanceRecord {
-        writer: "serial".into(),
+        .collect();
+
+    let validated_json = serde_json::to_vec(checks.unwrap_or(&BTreeMap::new())).map_err(s_err)?;
+    let materials_json = serde_json::to_vec(mats).map_err(s_err)?;
+    let nyx_threads = resolved_nyx_threads() as i64;
+    let nyx_factor_threads = resolved_nyx_factor_threads() as i64;
+    let provenance = ProvenanceView {
+        writer: "serial",
         processes: 1,
-        nyx_version: env!("CARGO_PKG_VERSION").into(),
-        git_commit: env!("NYX_BUILD_GIT_COMMIT").into(),
-        rustc_version: env!("NYX_BUILD_RUSTC_VERSION").into(),
-        nyx_threads: resolved_nyx_threads() as i64,
-        nyx_factor_threads: resolved_nyx_factor_threads() as i64,
-        validated_json: serde_json::to_vec(checks.unwrap_or(&BTreeMap::new())).map_err(s_err)?,
-        materials_json: serde_json::to_vec(mats).map_err(s_err)?,
+        nyx_version: env!("CARGO_PKG_VERSION"),
+        git_commit: env!("NYX_BUILD_GIT_COMMIT"),
+        rustc_version: env!("NYX_BUILD_RUSTC_VERSION"),
+        nyx_threads,
+        nyx_factor_threads,
+        validated_json: &validated_json,
+        materials_json: &materials_json,
     };
-    let rec = ResultsFileRecord {
-        project_json: project.to_json(),
-        mesh: mesh_to_pod(mesh, save_fields),
+    let project_json = project.to_json();
+    let mesh_curved = curved_edges_for_mesh(mesh, save_fields);
+    let rec = ResultsFileView {
+        project_json: &project_json,
+        mesh: mesh_to_view(mesh, save_fields, &mesh_curved),
         mesh_dim: mesh.dim,
         mesh_points_count: mesh.n_points(),
         mesh_cells_count: mesh.n_cells(),
@@ -354,7 +425,7 @@ pub fn write_results_with_physics_meshes(
         provenance,
         results: rec_results,
     };
-    nyx_storage::write_results_v4(path, &rec, layout).map_err(s_err)
+    nyx_storage::write_results_v4_view(path, &rec, layout).map_err(s_err)
 }
 
 pub fn read_results_summary(path: &Path) -> Result<ResultsFileInfo, String> {
@@ -395,13 +466,13 @@ pub fn read_results(path: &Path) -> Result<Stored, String> {
 }
 pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result<Stored, String> {
     let rec = nyx_storage::read_results_v4(path, budget).map_err(s_err)?;
-    let mesh = pod_to_simplex_mesh(&rec.mesh);
+    let mesh = pod_to_simplex_mesh(rec.mesh);
     let mut meshes = BTreeMap::new();
     let results = rec
         .results
         .into_iter()
         .map(|(k, r)| {
-            if let Some(pm) = &r.mesh {
+            if let Some(pm) = r.mesh {
                 meshes.insert(k.clone(), pod_to_simplex_mesh(pm));
             }
             let solutions = r
@@ -441,6 +512,7 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                 .map(|b| serde_json::from_slice(b).map_err(s_err))
                 .transpose()?
                 .unwrap_or_default();
+            let extensions = opt_json(&r.extensions_json)?;
             Ok((
                 k,
                 SolveResult {
@@ -455,6 +527,7 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                     diagnostics: opt_json(&r.diagnostics_json)?,
                     error_budget: opt_json(&r.error_budget_json)?,
                     mode_scalars,
+                    extensions,
                     solutions,
                 },
             ))

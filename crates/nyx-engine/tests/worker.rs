@@ -171,11 +171,32 @@ fn what_cannot_be_isolated_says_so() {
 
 #[test]
 fn a_worker_by_default_isolates_every_solve_unless_it_says_not() {
-    let mut e = Engine::new();
-    e.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
-    e.set_worker(worker(), true);
-    assert!(e.call("solve_run", &json!({})).unwrap()["worker"].is_object());
-    assert!(e.call("solve_run", &json!({ "isolate": false })).unwrap()["worker"].is_null());
+    // 1. Small allowlisted problem (`h = 0.05`, ~1,300 DOFs <= LOCAL_FAST_PATH_MAX_DOFS) uses the local
+    // fast-path by default, while explicit `isolate: true` still runs in a worker and `isolate: false` stays in-process.
+    let mut small = Engine::new();
+    small.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
+    small.call("set_mesh", &json!({ "h": 0.05 })).unwrap();
+    small.set_worker(worker(), true);
+    let small_reply = small.call("solve_run", &json!({})).unwrap();
+    assert!(small_reply["worker"].is_null(), "small allowlisted solve should use local fast-path: {small_reply}");
+    assert!(small.call("solve_run", &json!({ "isolate": true })).unwrap()["worker"].is_object());
+    assert!(small.call("solve_run", &json!({ "isolate": false })).unwrap()["worker"].is_null());
+
+    // 2. Above LOCAL_FAST_PATH_MAX_DOFS (default 01_capacitor at h = 0.025 has 5,005 DOFs > 5,000),
+    // default-isolated mode automatically spawns nyx-worker.
+    let mut large = Engine::new();
+    large.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
+    large.set_worker(worker(), true);
+    let large_reply = large.call("solve_run", &json!({})).unwrap();
+    assert!(large_reply["worker"].is_object(), "large problem should isolate by default: {large_reply}");
+
+    // 3. `lock_worker_isolation()` disables the local fast-path even on small meshes.
+    let mut locked = Engine::new();
+    locked.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
+    locked.call("set_mesh", &json!({ "h": 0.05 })).unwrap();
+    locked.set_worker(worker(), true);
+    locked.lock_worker_isolation();
+    assert!(locked.call("solve_run", &json!({})).unwrap()["worker"].is_object());
 }
 
 #[test]
@@ -439,4 +460,56 @@ fn per_physics_mesh_solves_when_isolation_is_locked() {
     let custom_closure = nyx_engine::worker::material_texts_for_project(mat_eng.project(), &custom_lib);
     assert!(custom_closure.contains_key("custom_si") && custom_closure.contains_key("silicon"), "{custom_closure:?}");
     assert!(custom_closure.len() < custom_lib.len());
+}
+
+#[test]
+fn workspace_tmp_jobs_stages_worker_h5_on_same_fs_and_cleans_up() {
+    let ws = std::env::temp_dir().join(format!("nyx-worker-tmp-jobs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+
+    let mut e = open("01_capacitor");
+    e.set_workspace(ws.clone(), true);
+    let reply = e.call("solve_run", &json!({ "isolate": true })).unwrap();
+    assert!(reply["worker"].is_object(), "expected worker execution: {reply}");
+
+    let tmp_jobs = ws.join(".tmp-jobs");
+    assert!(tmp_jobs.is_dir(), "expected private .tmp-jobs under workspace at {}", tmp_jobs.display());
+    let leftovers: Vec<_> = std::fs::read_dir(&tmp_jobs).unwrap().collect();
+    assert!(leftovers.is_empty(), "expected zero leftover staging dirs in .tmp-jobs, found {}", leftovers.len());
+
+    let runs = e.call("store_runs", &json!({})).unwrap();
+    let artifacts = runs[0]["artifacts"].as_array().unwrap();
+    assert!(
+        artifacts.iter().any(|a| a["path"].as_str().unwrap().ends_with("results.h5")),
+        "expected recorded results.h5 artifact: {artifacts:?}"
+    );
+    fn find_results_h5(dir: &std::path::Path) -> Option<PathBuf> {
+        for ent in std::fs::read_dir(dir).ok()?.flatten() {
+            let p = ent.path();
+            if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("results.h5") {
+                return Some(p);
+            }
+            if p.is_dir() {
+                if let Some(found) = find_results_h5(&p) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    let wf_dir = std::fs::read_dir(&ws)
+        .unwrap()
+        .filter_map(|ent| ent.ok().map(|x| x.path()))
+        .find(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()) != Some(".tmp-jobs"))
+        .expect("workflow folder created in workspace");
+    let h5_path = find_results_h5(&wf_dir).expect("expected stored results.h5 under workflow folder");
+    assert!(h5_path.is_file(), "expected stored results.h5 at {}", h5_path.display());
+
+    let mut reader = Engine::new();
+    reader.call("open_results", &json!({ "path": h5_path.to_str().unwrap() })).unwrap();
+    let (res_here, _) = e.result("dfs").unwrap();
+    let (res_read, _) = reader.result("dfs").unwrap();
+    same_numbers(res_here, res_read, "placed worker results.h5 round-trip");
+
+    let _ = std::fs::remove_dir_all(&ws);
 }

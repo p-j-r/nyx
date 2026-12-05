@@ -282,6 +282,8 @@ pub struct Problem {
     /// When `true` on `Study::Eigenfrequency`, computes initial static Cauchy stress (from loads,
     /// thermal expansion, prescribed displacements, and `residual_stress`) and solves `(K + K_sigma) phi = omega^2 M phi`.
     pub prestress: bool,
+    /// whether field extraction builds un-averaged per-cell `Solution::cell_fields` (`Ctx::compute_cell_fields`, default `true`)
+    pub compute_cell_fields: bool,
 }
 
 impl Problem {
@@ -301,6 +303,7 @@ impl Problem {
             infinite_elements: BTreeMap::new(),
             piezoelectric: PiezoMode::Auto,
             prestress: false,
+            compute_cell_fields: true,
         }
     }
 
@@ -1066,6 +1069,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         infinite_elements,
         piezoelectric,
         prestress,
+        compute_cell_fields: ctx.compute_cell_fields,
     };
     problem.check_study_open_domains()?;
     problem.check_electrical()?;

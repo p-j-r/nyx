@@ -2421,6 +2421,7 @@ pub fn solve_driven_with_options(
         seconds: t0.elapsed().as_secs_f64(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -2735,6 +2736,7 @@ pub fn solve_driven_mixed_with_options(
         seconds: t0.elapsed().as_secs_f64(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 

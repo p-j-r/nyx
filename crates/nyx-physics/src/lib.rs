@@ -25,6 +25,7 @@ pub mod decode;
 pub mod desc;
 pub mod diag;
 pub mod error;
+pub mod extensions;
 pub mod frame;
 pub mod physics;
 pub mod prepared;
@@ -52,6 +53,10 @@ pub use decode::{
 pub use desc::*;
 pub use diag::DiagBuilder;
 pub use error::Error;
+pub use extensions::{
+    DgtdData, DgtdFluxSpectrum, DgtdTimeSeries, EmeCascadeNode, EmeData, EmeInterfaceOverlap, EmeUniqueSliceSummary,
+    PronyResonance, SolveExtensions, DGTD_DATA_KEY, EME_DATA_KEY,
+};
 /// Native mixed-cell discretisation (`Tri`+`Quad` in 2D, `Tet`+`Prism`+`Hex` in 3D) without splitting structured cells.
 pub use femcore::mesh::mixed::{FacetType, MixedDiscretisation};
 /// The mesh a physics is given: the one native cell mesh, 2D or 3D (restructure phase 4, ADR 32 and 41; it was `SimplexMesh`).

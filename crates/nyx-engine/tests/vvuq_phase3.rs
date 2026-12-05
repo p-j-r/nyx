@@ -352,6 +352,7 @@ fn r11a_mode_scalar_metadata_takes_precedence_and_keeps_legacy_fallback() {
                 diagnostics: None,
                 error_budget: None,
                 mode_scalars: Vec::new(),
+                extensions: None,
             })
         }
     }
@@ -603,6 +604,7 @@ fn reduce_p2_interior_extremum_and_quadrature_warning() {
                 diagnostics: None,
                 error_budget: None,
                 mode_scalars: Vec::new(),
+                extensions: None,
             })
         }
     }

@@ -232,6 +232,7 @@ fn arb_clean_solve_result() -> impl Strategy<Value = SolveResult> {
             diagnostics: None,
             error_budget: None,
             mode_scalars: Vec::new(),
+            extensions: None,
         })
 }
 

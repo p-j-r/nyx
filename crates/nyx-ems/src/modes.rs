@@ -558,6 +558,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
         dofs: mesh.n_dofs(problem.order),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     };
     Ok(result)
 }
@@ -690,6 +691,7 @@ pub fn solve_waveguide_mixed(
         dofs: phi_map.n_dofs,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 

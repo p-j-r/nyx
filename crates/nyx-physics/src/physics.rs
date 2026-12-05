@@ -125,6 +125,8 @@ pub struct Ctx<'a> {
     pub transferred_inputs: BTreeMap<String, TransferredField>,
     /// optional immutable prepared mesh handle sharing one-time validation & cached `MixedDiscretisation`
     pub prepared_mesh: Option<Arc<crate::PreparedMesh>>,
+    /// whether the caller needs un-averaged per-cell `Solution::cell_fields` (`false` skips building them on `save_fields: false` / sweeps without cell-field consumers)
+    pub compute_cell_fields: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -139,6 +141,7 @@ impl<'a> Ctx<'a> {
             inputs: BTreeMap::new(),
             transferred_inputs: BTreeMap::new(),
             prepared_mesh: None,
+            compute_cell_fields: true,
         }
     }
 

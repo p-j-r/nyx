@@ -71,3 +71,50 @@ fn heat_stages_give_the_temperature_and_the_flux_per_cell() {
     let q = cells.get("qx").unwrap();
     assert!(q.re.iter().all(|v| (v - 60.0).abs() < 1e-6), "{:?}", &q.re[..4]);
 }
+
+#[test]
+fn compute_cell_fields_false_skips_cell_arrays_and_preserves_nodal_and_scalars() {
+    // 1. Electrostatics
+    let emesh = rect_split_x(1.0, 1.0, 0.5, 0.25);
+    let mut espec = Problem::new(Study::Electrostatic, 2);
+    espec.materials.set(1, "eps_r", 2.0);
+    espec.materials.set(2, "eps_r", 8.0);
+    espec.bcs =
+        vec![Bc { labels: vec![1], kind: BcKind::Potential(1.0) }, Bc { labels: vec![4], kind: BcKind::Ground }];
+    let r_on = common::try_solve(&emesh, &espec).unwrap();
+    espec.compute_cell_fields = false;
+    let r_off = common::try_solve(&emesh, &espec).unwrap();
+    assert!(!r_on.solutions[0].cell_fields.is_empty());
+    assert!(r_off.solutions[0].cell_fields.is_empty());
+    assert_eq!(r_off.scalars, r_on.scalars);
+    assert_eq!(r_off.solutions[0].fields, r_on.solutions[0].fields);
+
+    // 2. Heat stationary
+    let hmesh = rect(1.0, 0.4, 6, 3);
+    let mut hspec = Problem::new(Study::HeatStationary, 2);
+    hspec.materials.default.insert("k".into(), 3.0);
+    hspec.bcs = vec![
+        Bc { labels: vec![1], kind: BcKind::Temperature(300.0) },
+        Bc { labels: vec![4], kind: BcKind::Temperature(280.0) },
+    ];
+    let h_on = common::try_solve(&hmesh, &hspec).unwrap();
+    hspec.compute_cell_fields = false;
+    let h_off = common::try_solve(&hmesh, &hspec).unwrap();
+    assert!(!h_on.solutions[0].cell_fields.is_empty());
+    assert!(h_off.solutions[0].cell_fields.is_empty());
+    assert_eq!(h_off.scalars, h_on.scalars);
+    assert_eq!(h_off.solutions[0].fields, h_on.solutions[0].fields);
+
+    // 3. Steady conduction
+    let mut cspec = Problem::new(Study::Conduction, 1);
+    cspec.materials.default.insert("sigma".into(), 1e6);
+    cspec.bcs =
+        vec![Bc { labels: vec![1], kind: BcKind::Potential(1.0) }, Bc { labels: vec![4], kind: BcKind::Ground }];
+    let c_on = common::try_solve(&hmesh, &cspec).unwrap();
+    cspec.compute_cell_fields = false;
+    let c_off = common::try_solve(&hmesh, &cspec).unwrap();
+    assert!(!c_on.solutions[0].cell_fields.is_empty());
+    assert!(c_off.solutions[0].cell_fields.is_empty());
+    assert_eq!(c_off.scalars, c_on.scalars);
+    assert_eq!(c_off.solutions[0].fields, c_on.solutions[0].fields);
+}

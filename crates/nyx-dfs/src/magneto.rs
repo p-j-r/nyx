@@ -392,6 +392,7 @@ fn solve_cross_section(mesh: &Discretisation, spec: &Problem) -> Result<SolveRes
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -910,6 +911,7 @@ fn solve_planar_stream_with_threshold(
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -1933,6 +1935,7 @@ fn solve_mixed_3d_impl<S: SourceField<3>>(
             dofs: n_total,
             diagnostics: Some(diagnostics),
             error_budget: Some(error_budget),
+            extensions: None,
         };
         return Ok((res, a_edges));
     }
@@ -2038,6 +2041,7 @@ fn solve_mixed_3d_impl<S: SourceField<3>>(
             dofs: n_total,
             diagnostics: Some(diagnostics),
             error_budget: Some(error_budget),
+            extensions: None,
         },
         first_edges,
     ))
@@ -2327,6 +2331,7 @@ fn solve_cross_section_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult,
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -2868,6 +2873,7 @@ fn solve_mixed_3d_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
         dofs: n_total,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 

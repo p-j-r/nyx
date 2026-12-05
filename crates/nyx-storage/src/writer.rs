@@ -7,8 +7,8 @@ use crate::reader::{attr_i64, attr_str, NyxV3Summary};
 use crate::sweep::write_file_builder_atomic;
 use crate::xdmf::viz_link_name;
 use crate::{
-    cell_order_text, link_name, FieldStorageLayout, MeshData, ModeHeader, PackedComponentMeta, PhysicsResultRecord,
-    ResultsFileRecord, ScalarRecord,
+    cell_order_text, link_name, FieldStorageLayout, MeshData, MeshView, ModeHeader, PackedComponentMeta,
+    PhysicsResultView, ResultsFileRecord, ResultsFileView, ScalarView,
 };
 use anyhow::{anyhow, bail, Result};
 use hdf5_pure::{
@@ -589,7 +589,7 @@ fn fill_v4_u8<'a>(ds: &'a mut DatasetBuilder, data: &[u8], layout: FieldStorageL
     ds
 }
 
-fn packable_record_cell_fields(r: &PhysicsResultRecord, n_cells: usize) -> Option<(usize, Vec<PackedComponentMeta>)> {
+fn packable_view_cell_fields(r: &PhysicsResultView<'_>, n_cells: usize) -> Option<(usize, Vec<PackedComponentMeta>)> {
     if r.solutions.is_empty() || n_cells == 0 {
         return None;
     }
@@ -605,8 +605,8 @@ fn packable_record_cell_fields(r: &PhysicsResultRecord, n_cells: usize) -> Optio
     let meta: Vec<PackedComponentMeta> = first
         .iter()
         .map(|f| PackedComponentMeta {
-            name: f.name.clone(),
-            unit: f.unit.clone(),
+            name: f.name.to_string(),
+            unit: f.unit.to_string(),
             nloc: f.nloc,
             has_im: !f.im.is_empty(),
             sample_order: f.sample_order,
@@ -637,26 +637,27 @@ fn packable_record_cell_fields(r: &PhysicsResultRecord, n_cells: usize) -> Optio
     Some((nloc, meta))
 }
 
-fn build_record_packed_cell_fields(
-    r: &PhysicsResultRecord,
+fn build_view_packed_cell_fields_le(
+    r: &PhysicsResultView<'_>,
     meta: &[PackedComponentMeta],
     field_len: usize,
-) -> (usize, Vec<f64>) {
+) -> (usize, u64, Vec<u8>) {
     let any_im = meta.iter().any(|m| m.has_im);
     let ri = if any_im { 2 } else { 1 };
-    let mut packed = Vec::with_capacity(r.solutions.len() * meta.len() * field_len * ri);
+    let total_elems = r.solutions.len() * meta.len() * field_len * ri;
+    let mut raw = Vec::with_capacity(total_elems * 8);
     if any_im {
         for s in &r.solutions {
             for (f, m) in s.cell_fields.iter().zip(meta) {
                 if m.has_im {
-                    for (&re, &im) in f.re.iter().zip(&f.im) {
-                        packed.push(re);
-                        packed.push(im);
+                    for (&re, &im) in f.re.iter().zip(f.im) {
+                        raw.extend_from_slice(&re.to_le_bytes());
+                        raw.extend_from_slice(&im.to_le_bytes());
                     }
                 } else {
-                    for &re in &f.re {
-                        packed.push(re);
-                        packed.push(0.0);
+                    for &re in f.re {
+                        raw.extend_from_slice(&re.to_le_bytes());
+                        raw.extend_from_slice(&0.0_f64.to_le_bytes());
                     }
                 }
             }
@@ -664,25 +665,32 @@ fn build_record_packed_cell_fields(
     } else {
         for s in &r.solutions {
             for f in &s.cell_fields {
-                packed.extend_from_slice(&f.re);
+                for &re in f.re {
+                    raw.extend_from_slice(&re.to_le_bytes());
+                }
             }
         }
     }
-    (ri, packed)
+    (ri, total_elems as u64, raw)
 }
 
-fn serialize_scalar_records(scalars: &[(String, ScalarRecord)]) -> String {
+fn serialize_scalar_views(scalars: &[(&str, ScalarView<'_>)]) -> String {
     let items: Vec<serde_json::Value> = scalars
         .iter()
         .map(|(n, v)| match v {
-            ScalarRecord::Num(x) => serde_json::json!([n, x]),
-            ScalarRecord::Text(t) => serde_json::json!([n, t]),
+            ScalarView::Num(x) => serde_json::json!([n, x]),
+            ScalarView::Text(t) => serde_json::json!([n, t]),
         })
         .collect();
     serde_json::Value::Array(items).to_string()
 }
 
-fn write_v4_mesh_datasets(m: &mut GroupBuilder, mesh: &MeshData, d: usize, layout: FieldStorageLayout) -> Result<()> {
+fn write_v4_mesh_datasets(
+    m: &mut GroupBuilder,
+    mesh: &MeshView<'_>,
+    d: usize,
+    layout: FieldStorageLayout,
+) -> Result<()> {
     if mesh.edge_node_pairs.len() != mesh.edge_node_points.len() {
         bail!(
             "MeshData curved edge mismatch: {} pairs vs {} points",
@@ -690,11 +698,11 @@ fn write_v4_mesh_datasets(m: &mut GroupBuilder, mesh: &MeshData, d: usize, layou
             mesh.edge_node_points.len()
         );
     }
-    fill_v4_f64(m.create_dataset("points"), &mesh.points, d, layout);
-    fill_v4_u32(m.create_dataset("cells"), &mesh.cells, d + 1, layout);
-    fill_v4_i32(m.create_dataset("cell_labels"), &mesh.cell_labels, 0, layout);
-    fill_v4_u32(m.create_dataset("facets"), &mesh.facets, d, layout);
-    fill_v4_i32(m.create_dataset("facet_labels"), &mesh.facet_labels, 0, layout);
+    fill_v4_f64(m.create_dataset("points"), mesh.points, d, layout);
+    fill_v4_u32(m.create_dataset("cells"), mesh.cells, d + 1, layout);
+    fill_v4_i32(m.create_dataset("cell_labels"), mesh.cell_labels, 0, layout);
+    fill_v4_u32(m.create_dataset("facets"), mesh.facets, d, layout);
+    fill_v4_i32(m.create_dataset("facet_labels"), mesh.facet_labels, 0, layout);
     if !mesh.edge_node_pairs.is_empty() {
         let pairs: Vec<u32> = mesh.edge_node_pairs.iter().flat_map(|e| *e).collect();
         let pos: Vec<f64> = mesh.edge_node_points.iter().flat_map(|e| *e).collect();
@@ -711,15 +719,21 @@ fn write_v4_mesh_datasets(m: &mut GroupBuilder, mesh: &MeshData, d: usize, layou
 /// Writes a full `nyx-results` v4 HDF5 file (`I32(4)` version, `/project`, `/provenance`, `/mesh`, `/results`)
 /// atomically via a temporary staging file + rename without timestamp attributes (0-byte-diff reproducibility).
 pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldStorageLayout) -> Result<()> {
+    write_results_v4_view(path, &record.as_view(), layout)
+}
+
+/// Zero-copy borrowed counterpart of [`write_results_v4`] writing directly from caller slices with single-pass
+/// LE cell-field packing (`DatasetBuilder::with_raw_data`).
+pub fn write_results_v4_view(path: &Path, record: &ResultsFileView<'_>, layout: FieldStorageLayout) -> Result<()> {
     let mut fb = FileBuilder::new();
     let p = &record.provenance;
-    fb.set_attr("writer", text_attr_checked(&p.writer)?);
+    fb.set_attr("writer", text_attr_checked(p.writer)?);
     fb.set_attr("processes", AttrValue::I64(p.processes));
     fb.set_attr("format", text_attr_checked("nyx-results")?);
     fb.set_attr("version", AttrValue::I32(4));
-    fb.set_attr("nyx_version", text_attr_checked(&p.nyx_version)?);
-    fb.set_attr("git_commit", text_attr_checked(&p.git_commit)?);
-    fb.set_attr("rustc_version", text_attr_checked(&p.rustc_version)?);
+    fb.set_attr("nyx_version", text_attr_checked(p.nyx_version)?);
+    fb.set_attr("git_commit", text_attr_checked(p.git_commit)?);
+    fb.set_attr("rustc_version", text_attr_checked(p.rustc_version)?);
     fb.set_attr("nyx_threads", AttrValue::I64(p.nyx_threads));
     fb.set_attr("nyx_factor_threads", AttrValue::I64(p.nyx_factor_threads));
 
@@ -733,8 +747,8 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
     fill_v4_u8(fb.create_dataset("project"), record.project_json.as_bytes(), layout);
 
     let mut prov = fb.create_group("provenance");
-    let validated = if p.validated_json.is_empty() { b"{}".as_slice() } else { &p.validated_json };
-    let materials = if p.materials_json.is_empty() { b"{}".as_slice() } else { &p.materials_json };
+    let validated = if p.validated_json.is_empty() { b"{}".as_slice() } else { p.validated_json };
+    let materials = if p.materials_json.is_empty() { b"{}".as_slice() } else { p.materials_json };
     fill_v4_u8(prov.create_dataset("validated_json"), validated, layout);
     fill_v4_u8(prov.create_dataset("materials_json"), materials, layout);
     fb.add_group(prov.finish());
@@ -751,7 +765,7 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
     for (code, r) in &record.results {
         let mut g = root.create_group(&link_name(code));
         g.set_attr("physics", text_attr_checked(code)?);
-        g.set_attr("study", text_attr_checked(&r.study)?);
+        g.set_attr("study", text_attr_checked(r.study)?);
         g.set_attr("order", AttrValue::I64(r.order as i64));
         g.set_attr("dim", AttrValue::I64(r.dim as i64));
         g.set_attr("dofs", AttrValue::I64(r.dofs as i64));
@@ -763,8 +777,8 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
 
         let ord = if r.field_sample_order.unwrap_or(r.order) == 2 { 2 } else { 1 };
         if record.fields_saved {
-            fill_v4_f64(g.create_dataset("points"), &r.dof_points, d, layout);
-            fill_v4_u32(g.create_dataset("cells"), &r.dof_cells, r.cell_nloc, layout);
+            fill_v4_f64(g.create_dataset("points"), r.dof_points, d, layout);
+            fill_v4_u32(g.create_dataset("cells"), r.dof_cells, r.cell_nloc, layout);
             if let Some(pm) = &r.mesh {
                 let pm_d = (pm.space_dimension as usize).max(1);
                 let mut mg = g.create_group("mesh");
@@ -774,16 +788,19 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
         }
         g.set_attr("cell_order", text_attr_checked(cell_order_text(d, ord))?);
 
-        let scalars_text = serialize_scalar_records(&r.scalars);
+        let scalars_text = serialize_scalar_views(&r.scalars);
         fill_v4_u8(g.create_dataset("scalars"), scalars_text.as_bytes(), layout);
-        if let Some(ms) = r.mode_scalars_json.as_deref().filter(|b| !b.is_empty() && *b != b"[]") {
+        if let Some(ms) = r.mode_scalars_json.filter(|b| !b.is_empty() && *b != b"[]") {
             fill_v4_u8(g.create_dataset("mode_scalars_json"), ms, layout);
         }
-        let log_text = serde_json::to_string(&r.log)?;
+        if let Some(ext) = r.extensions_json.filter(|b| !b.is_empty() && *b != b"null") {
+            fill_v4_u8(g.create_dataset("extensions_json"), ext, layout);
+        }
+        let log_text = serde_json::to_string(r.log)?;
         fill_v4_u8(g.create_dataset("log"), log_text.as_bytes(), layout);
-        let diag_bytes = r.diagnostics_json.as_deref().unwrap_or(b"null");
+        let diag_bytes = r.diagnostics_json.unwrap_or(b"null");
         fill_v4_u8(g.create_dataset("diagnostics_json"), diag_bytes, layout);
-        let budget_bytes = r.error_budget_json.as_deref().unwrap_or(b"null");
+        let budget_bytes = r.error_budget_json.unwrap_or(b"null");
         fill_v4_u8(g.create_dataset("error_budget_json"), budget_bytes, layout);
 
         let m_sol = r.solutions.len();
@@ -800,7 +817,7 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
         }
 
         let packed_info = if record.fields_saved && layout != FieldStorageLayout::L1LegacyGzip3 {
-            packable_record_cell_fields(r, n_cells)
+            packable_view_cell_fields(r, n_cells)
         } else {
             None
         };
@@ -815,16 +832,13 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
         if record.fields_saved {
             if let Some((nloc_cf, ref meta)) = packed_info {
                 let field_len = n_cells * nloc_cf;
-                let (ri, packed) = build_record_packed_cell_fields(r, meta, field_len);
+                let (ri, total_elems, packed_bytes) = build_view_packed_cell_fields_le(r, meta, field_len);
                 let c_comp = meta.len() as u64;
                 let ri_u64 = ri as u64;
-                let ds_packed = g.create_dataset("cell_fields_packed").with_f64_data(&packed).with_shape(&[
-                    m_sol as u64,
-                    c_comp,
-                    n_cells as u64,
-                    nloc_cf as u64,
-                    ri_u64,
-                ]);
+                let ds_packed = g
+                    .create_dataset("cell_fields_packed")
+                    .with_raw_data(make_f64_type(), packed_bytes, total_elems)
+                    .with_shape(&[m_sol as u64, c_comp, n_cells as u64, nloc_cf as u64, ri_u64]);
                 if layout == FieldStorageLayout::L2ShuffleLzfPacked {
                     ds_packed
                         .with_chunks(&[1, c_comp, n_cells as u64, nloc_cf as u64, ri_u64])
@@ -838,7 +852,7 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
 
         for (k, s) in r.solutions.iter().enumerate() {
             let mut sg = g.create_group(&format!("solution_{k}"));
-            sg.set_attr("label", text_attr_checked(&s.label)?);
+            sg.set_attr("label", text_attr_checked(s.label)?);
             if let Some(v) = s.value {
                 sg.set_attr("value", AttrValue::F64(v));
             }
@@ -849,14 +863,14 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
 
             if record.fields_saved {
                 let mut fg = sg.create_group("fields");
-                let order: Vec<&str> = s.fields.iter().map(|f| f.name.as_str()).collect();
+                let order: Vec<&str> = s.fields.iter().map(|f| f.name).collect();
                 fg.set_attr("order", text_attr_checked(&serde_json::to_string(&order)?)?);
                 for (i, f) in s.fields.iter().enumerate() {
-                    let comp_json = serde_json::to_string(&f.components)?;
+                    let comp_json = serde_json::to_string(f.components)?;
                     let ds =
-                        fill_v4_f64(fg.create_dataset(&format!("{i:02}_{}", link_name(&f.name))), &f.values, 0, layout);
-                    ds.set_attr("name", text_attr_checked(&f.name)?)
-                        .set_attr("unit", text_attr_checked(&f.unit)?)
+                        fill_v4_f64(fg.create_dataset(&format!("{i:02}_{}", link_name(f.name))), f.values, 0, layout);
+                    ds.set_attr("name", text_attr_checked(f.name)?)
+                        .set_attr("unit", text_attr_checked(f.unit)?)
                         .set_attr("components", text_attr_checked(&comp_json)?);
                     if let Some(so) = f.sample_order {
                         ds.set_attr("sample_order", AttrValue::I64(so as i64));
@@ -867,16 +881,16 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
                 if packed_info.is_none() && !s.cell_fields.is_empty() {
                     let mut cg = sg.create_group("cell_fields");
                     for (i, f) in s.cell_fields.iter().enumerate() {
-                        let mut fgp = cg.create_group(&format!("{i:02}_{}", link_name(&f.name)));
-                        fgp.set_attr("name", text_attr_checked(&f.name)?);
-                        fgp.set_attr("unit", text_attr_checked(&f.unit)?);
+                        let mut fgp = cg.create_group(&format!("{i:02}_{}", link_name(f.name)));
+                        fgp.set_attr("name", text_attr_checked(f.name)?);
+                        fgp.set_attr("unit", text_attr_checked(f.unit)?);
                         fgp.set_attr("nloc", AttrValue::I64(f.nloc as i64));
                         if let Some(so) = f.sample_order {
                             fgp.set_attr("sample_order", AttrValue::I64(so as i64));
                         }
-                        fill_v4_f64(fgp.create_dataset("re"), &f.re, 0, FieldStorageLayout::L1LegacyGzip3);
+                        fill_v4_f64(fgp.create_dataset("re"), f.re, 0, FieldStorageLayout::L1LegacyGzip3);
                         if !f.im.is_empty() {
-                            fill_v4_f64(fgp.create_dataset("im"), &f.im, 0, FieldStorageLayout::L1LegacyGzip3);
+                            fill_v4_f64(fgp.create_dataset("im"), f.im, 0, FieldStorageLayout::L1LegacyGzip3);
                         }
                         cg.add_group(fgp.finish());
                     }

@@ -880,6 +880,7 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
         dofs: mesh.n_dofs(problem.order),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     };
     Ok(result)
 }
@@ -1593,6 +1594,7 @@ pub fn solve_waveguide_complex_mixed(
         dofs: asm.n_tot,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 

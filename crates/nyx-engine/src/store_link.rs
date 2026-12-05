@@ -267,8 +267,23 @@ impl StoreLink {
         fields_saved: bool,
         post_analyses: &[serde_json::Value],
     ) -> Result<RunRecord, Error> {
+        self.record_with_staged_h5(project, outcome, seconds, log, mesh, fields_saved, post_analyses, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_with_staged_h5(
+        &mut self,
+        project: &Project,
+        outcome: RunOutcome,
+        seconds: f64,
+        log: &[String],
+        mesh: Option<&femcore::mesh::SimplexMesh>,
+        fields_saved: bool,
+        post_analyses: &[serde_json::Value],
+        staged_h5: Option<&Path>,
+    ) -> Result<RunRecord, Error> {
         self.commit(project)?;
-        self.record_frozen(project, outcome, seconds, log, mesh, None, fields_saved, post_analyses)
+        self.record_frozen(project, outcome, seconds, log, mesh, None, fields_saved, post_analyses, staged_h5)
     }
 
     /// Adds a run for a project that is not the experiment's own (a point of a sweep): the run freezes the project it solved, and the
@@ -282,7 +297,7 @@ impl StoreLink {
         mesh: Option<&femcore::mesh::SimplexMesh>,
         reuse: Option<&serde_json::Value>,
     ) -> Result<RunRecord, Error> {
-        self.record_frozen(project, outcome, seconds, log, mesh, reuse, true, &[])
+        self.record_frozen(project, outcome, seconds, log, mesh, reuse, true, &[], None)
     }
 
     /// `record_point` with explicit `fields_saved` and optional `post_analyses` results.
@@ -298,7 +313,23 @@ impl StoreLink {
         fields_saved: bool,
         post_analyses: &[serde_json::Value],
     ) -> Result<RunRecord, Error> {
-        self.record_frozen(project, outcome, seconds, log, mesh, reuse, fields_saved, post_analyses)
+        self.record_point_with_staged_h5(project, outcome, seconds, log, mesh, reuse, fields_saved, post_analyses, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_point_with_staged_h5(
+        &mut self,
+        project: &Project,
+        outcome: RunOutcome,
+        seconds: f64,
+        log: &[String],
+        mesh: Option<&femcore::mesh::SimplexMesh>,
+        reuse: Option<&serde_json::Value>,
+        fields_saved: bool,
+        post_analyses: &[serde_json::Value],
+        staged_h5: Option<&Path>,
+    ) -> Result<RunRecord, Error> {
+        self.record_frozen(project, outcome, seconds, log, mesh, reuse, fields_saved, post_analyses, staged_h5)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -312,6 +343,7 @@ impl StoreLink {
         reuse: Option<&serde_json::Value>,
         fields_saved: bool,
         post_analyses: &[serde_json::Value],
+        staged_h5: Option<&Path>,
     ) -> Result<RunRecord, Error> {
         let (existing, _) = self.dir.runs(&self.experiment);
         let id = runs::next_id(&existing);
@@ -388,17 +420,23 @@ impl StoreLink {
                         .map_err(|e| Error::invalid(format!("{}: {e}", run_dir.display())))?;
                     let path = run_dir.join("results.h5");
                     let refs: Vec<(String, &SolveResult)> = results.iter().map(|r| (r.physics.clone(), r)).collect();
-                    crate::h5io::write_results_with_full_provenance(
-                        &path,
-                        project,
-                        mesh,
-                        &refs,
-                        crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
-                        fields_saved,
-                        None,
-                        Some(&materials_prov),
-                    )
-                    .map_err(Error::invalid)?;
+                    // Prefer O(1) same-FS placement of the worker's staged results.h5 over re-serializing in the parent.
+                    let placed = staged_h5.filter(|src| src.is_file()).is_some_and(|src| {
+                        std::fs::hard_link(src, &path).or_else(|_| std::fs::rename(src, &path)).is_ok()
+                    });
+                    if !placed {
+                        crate::h5io::write_results_with_full_provenance(
+                            &path,
+                            project,
+                            mesh,
+                            &refs,
+                            crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
+                            fields_saved,
+                            None,
+                            Some(&materials_prov),
+                        )
+                        .map_err(Error::invalid)?;
+                    }
                     if fields_saved {
                         let x = crate::h5io::write_xdmf(&path, mesh, &refs).map_err(Error::invalid)?;
                         extra.push(Artifact {
@@ -414,7 +452,7 @@ impl StoreLink {
                     });
                 }
                 #[cfg(not(feature = "hdf5"))]
-                let _ = (mesh, fields_saved);
+                let _ = (mesh, fields_saved, staged_h5);
                 if !post_analyses.is_empty() {
                     let bytes = serde_json::to_vec(post_analyses).map_err(|e| Error::invalid(e.to_string()))?;
                     write("post_analyses.json", "analysis", bytes)?;

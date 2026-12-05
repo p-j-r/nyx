@@ -2749,3 +2749,173 @@ fn gate5_ec11_untrusted_fuzz_and_ec12_sos_brillouin_physics_invariant() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn write_results_v4_view_matches_owned_writer_and_round_trips_extensions_and_rank1_packed() -> Result<()> {
+    use nyx_storage::{
+        read_results_v4, write_results_v4, write_results_v4_view, CellFieldRecord, FieldRecord, PhysicsResultRecord,
+        ProvenanceRecord, ResultsFileRecord, ScalarRecord, SolutionRecord,
+    };
+
+    let scratch = std::env::temp_dir().join(format!("nyx-storage-view-test-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch)?;
+    let p_owned = scratch.join("owned.h5");
+    let p_view = scratch.join("view.h5");
+    let p_rank1 = scratch.join("rank1.h5");
+
+    let n_cells = 2usize;
+    let nloc = 3usize;
+    let n_el = n_cells * nloc;
+    let make_cf = |name: &str, with_im: bool, base: f64| CellFieldRecord {
+        name: name.into(),
+        unit: "V/m".into(),
+        nloc,
+        re: (0..n_el).map(|i| base + i as f64 * 0.25).collect(),
+        im: if with_im { (0..n_el).map(|i| -(base + i as f64 * 0.125)).collect() } else { Vec::new() },
+        sample_order: Some(1),
+    };
+    let rec = ResultsFileRecord {
+        project_json: "{\"format\":1,\"title\":\"view-rt\"}".into(),
+        mesh: MeshData {
+            cell_topology: "Triangle".into(),
+            element_family: "Lagrange".into(),
+            element_degree: 1,
+            space_dimension: 2,
+            cell_labels: vec![1, 1],
+            cells_shape: [2, 3],
+            cells: vec![0, 1, 2, 0, 2, 3],
+            facet_labels: vec![1, 1, 1, 1],
+            facets_shape: [4, 2],
+            facets: vec![0, 1, 1, 2, 2, 3, 3, 0],
+            points_shape: [4, 2],
+            points: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+            edge_node_pairs: Vec::new(),
+            edge_node_points: Vec::new(),
+            qp_edge_pairs: Vec::new(),
+        },
+        mesh_dim: 2,
+        mesh_points_count: 4,
+        mesh_cells_count: n_cells,
+        fields_saved: true,
+        provenance: ProvenanceRecord {
+            writer: "serial".into(),
+            processes: 1,
+            nyx_version: "0.5.0".into(),
+            git_commit: "test".into(),
+            rustc_version: "rustc".into(),
+            nyx_threads: 1,
+            nyx_factor_threads: 1,
+            validated_json: b"{}".to_vec(),
+            materials_json: b"{}".to_vec(),
+        },
+        results: vec![(
+            "ems".into(),
+            PhysicsResultRecord {
+                physics: "ems".into(),
+                study: "eme".into(),
+                order: 1,
+                dim: 2,
+                dofs: 4,
+                seconds: 0.25,
+                scalars: vec![("T_21".into(), ScalarRecord::Num(0.99))],
+                log: vec!["ok".into()],
+                diagnostics_json: Some(b"null".to_vec()),
+                error_budget_json: Some(b"null".to_vec()),
+                mode_scalars_json: None,
+                extensions_json: Some(br#"{"eme":{"freq_hz":1.934e14,"ports":["in","out"]}}"#.to_vec()),
+                field_sample_order: Some(1),
+                dof_points: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+                dof_cells: vec![0, 1, 2, 0, 2, 3],
+                cell_nloc: 3,
+                mesh: None,
+                solutions: vec![
+                    SolutionRecord {
+                        label: "sol 0".into(),
+                        value: Some(1.0),
+                        eigenvalue: Some([1.5, -0.01]),
+                        fields: vec![FieldRecord::new("|E|".into(), "V/m".into(), vec![], vec![1.0, 2.0, 3.0, 4.0])],
+                        cell_fields: vec![make_cf("Ex", true, 1.0), make_cf("Ey", false, 2.0)],
+                    },
+                    SolutionRecord {
+                        label: "sol 1".into(),
+                        value: Some(2.0),
+                        eigenvalue: Some([2.5, -0.02]),
+                        fields: vec![FieldRecord::new("|E|".into(), "V/m".into(), vec![], vec![4.0, 3.0, 2.0, 1.0])],
+                        cell_fields: vec![make_cf("Ex", true, 3.0), make_cf("Ey", false, 4.0)],
+                    },
+                ],
+            },
+        )],
+    };
+
+    write_results_v4(&p_owned, &rec, FieldStorageLayout::L2ShuffleLzfPacked)?;
+    write_results_v4_view(&p_view, &rec.as_view(), FieldStorageLayout::L2ShuffleLzfPacked)?;
+    assert_eq!(std::fs::read(&p_owned)?, std::fs::read(&p_view)?, "view writer must be 0-byte-diff vs owned writer");
+
+    let raw = File::open_streaming(&p_view)?;
+    let g = raw.group("results/ems")?;
+    assert_eq!(g.dataset("cell_fields_packed")?.shape()?, vec![2, 2, 2, 3, 2]);
+    assert!(g.dataset("extensions_json").is_ok());
+
+    let rt = read_results_v4(&p_view, ReadBudgetConfig::default())?;
+    assert_eq!(rt.results[0].1.extensions_json, rec.results[0].1.extensions_json);
+    assert_eq!(rt.results[0].1.solutions, rec.results[0].1.solutions);
+
+    // Also verify rank-1 streaming `cell_fields_packed` (`@logical_shape_tail`) round-trips identically in `read_results_v4`.
+    let packed_5d = g.dataset("cell_fields_packed")?.read_f64()?;
+    let meta_bytes = g.dataset("cell_fields_meta")?.read_u8()?;
+    let mut fb = FileBuilder::new();
+    fb.set_attr("format", AttrValue::VarLenString("nyx-results".into()));
+    fb.set_attr("version", AttrValue::I32(4));
+    fb.create_dataset("project").with_u8_data(rec.project_json.as_bytes());
+    let mut mg = fb.create_group("mesh");
+    mg.create_dataset("points").with_f64_data(&rec.mesh.points).with_shape(&[4, 2]);
+    mg.create_dataset("cells").with_u32_data(&rec.mesh.cells).with_shape(&[2, 3]);
+    mg.create_dataset("cell_labels").with_i32_data(&rec.mesh.cell_labels);
+    mg.create_dataset("facets").with_u32_data(&rec.mesh.facets).with_shape(&[4, 2]);
+    mg.create_dataset("facet_labels").with_i32_data(&rec.mesh.facet_labels);
+    fb.add_group(mg.finish());
+    let mut res_grp = fb.create_group("results");
+    let mut pg = res_grp.create_group("ems");
+    pg.set_attr("physics", AttrValue::VarLenString("ems".into()));
+    pg.set_attr("study", AttrValue::VarLenString("eme".into()));
+    pg.set_attr("order", AttrValue::I64(1));
+    pg.set_attr("dim", AttrValue::I64(2));
+    pg.set_attr("dofs", AttrValue::I64(4));
+    pg.set_attr("seconds", AttrValue::F64(0.25));
+    pg.set_attr("n_solutions", AttrValue::I64(2));
+    pg.create_dataset("scalars").with_u8_data(b"[]");
+    pg.create_dataset("log").with_u8_data(b"[]");
+    pg.create_dataset("extensions_json").with_u8_data(rec.results[0].1.extensions_json.as_deref().unwrap());
+    pg.create_dataset("cell_fields_meta").with_u8_data(&meta_bytes);
+    pg.create_dataset("cell_fields_packed")
+        .with_f64_data(&packed_5d)
+        .with_shape(&[packed_5d.len() as u64])
+        .set_attr("logical_shape_tail", AttrValue::I64Array(vec![2, 2, 3, 2]));
+    for (k, s) in rec.results[0].1.solutions.iter().enumerate() {
+        let mut sg = pg.create_group(&format!("solution_{k}"));
+        sg.set_attr("label", AttrValue::VarLenString(s.label.clone()));
+        sg.set_attr("value", AttrValue::F64(s.value.unwrap()));
+        sg.set_attr("eig_re", AttrValue::F64(s.eigenvalue.unwrap()[0]));
+        sg.set_attr("eig_im", AttrValue::F64(s.eigenvalue.unwrap()[1]));
+        let mut fg = sg.create_group("fields");
+        fg.set_attr("order", AttrValue::VarLenString("[\"|\"]".into()));
+        fg.create_dataset("00_|E|")
+            .with_f64_data(&s.fields[0].values)
+            .set_attr("name", AttrValue::VarLenString("|E|".into()))
+            .set_attr("unit", AttrValue::VarLenString("V/m".into()))
+            .set_attr("components", AttrValue::VarLenString("[]".into()));
+        sg.add_group(fg.finish());
+        pg.add_group(sg.finish());
+    }
+    res_grp.add_group(pg.finish());
+    fb.add_group(res_grp.finish());
+    fb.write(&p_rank1)?;
+
+    let rt_rank1 = read_results_v4(&p_rank1, ReadBudgetConfig::default())?;
+    assert_eq!(rt_rank1.results[0].1.solutions, rec.results[0].1.solutions);
+    assert_eq!(rt_rank1.results[0].1.extensions_json, rec.results[0].1.extensions_json);
+
+    let _ = std::fs::remove_dir_all(&scratch);
+    Ok(())
+}

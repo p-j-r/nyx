@@ -3022,8 +3022,8 @@ fn eme_sensitivity(
                 } else {
                     let mut d_lengths = vec![0.0; cascade.data.total_segments];
                     d_lengths[*segment] = 1.0;
-                    let (_, ds_term) =
-                        cascade.data.evaluate_terminal_s_and_grad(None, &d_lengths).map_err(Error::from_kernel)?;
+                    let (_, ds_term) = crate::eme::evaluate_eme_terminal_s_and_grad(&cascade.data, None, &d_lengths)
+                        .map_err(Error::from_kernel)?;
                     contract_ds(&ds_term)
                 };
                 gradients.push(vec![g]);
@@ -3070,7 +3070,8 @@ fn eme_sensitivity(
                             .map(|(sp, sm)| (sp.length_m - sm.length_m) * inv_2h)
                             .collect();
                         let (_, ds_term) =
-                            cascade.data.evaluate_terminal_s_and_grad(None, &d_lengths).map_err(Error::from_kernel)?;
+                            crate::eme::evaluate_eme_terminal_s_and_grad(&cascade.data, None, &d_lengths)
+                                .map_err(Error::from_kernel)?;
                         contract_ds(&ds_term)
                     }
                 } else {

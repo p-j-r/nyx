@@ -595,9 +595,7 @@ pub fn private_runtime_base() -> std::io::Result<PathBuf> {
     )
 }
 
-/// Creates a fresh CSPRNG-suffixed private directory (`0o700` on Unix) under [`private_runtime_base`] without `create_dir_all`.
-pub fn create_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
-    let base = private_runtime_base()?;
+fn create_unique_private_dir_in(base: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     let pid = std::process::id();
     for _ in 0..64 {
         let tok = random_hex_token(16);
@@ -638,6 +636,30 @@ pub fn create_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
         }
     }
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique private directory"))
+}
+
+/// Creates a fresh CSPRNG-suffixed private directory (`0o700` on Unix) under `parent` (for example `<workspace>/.tmp-jobs`),
+/// checking that `parent`'s own parent is an existing non-symlink directory before creating `parent` if needed.
+pub fn create_private_temp_dir_in(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    if let Some(grandparent) = parent.parent() {
+        if !grandparent.as_os_str().is_empty() {
+            let meta = std::fs::symlink_metadata(grandparent)?;
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing link or non-directory at {}", grandparent.display()),
+                ));
+            }
+        }
+    }
+    ensure_private_dir(parent, 0o700)?;
+    create_unique_private_dir_in(parent, prefix)
+}
+
+/// Creates a fresh CSPRNG-suffixed private directory (`0o700` on Unix) under [`private_runtime_base`] without `create_dir_all`.
+pub fn create_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    let base = private_runtime_base()?;
+    create_unique_private_dir_in(&base, prefix)
 }
 
 /// Exclusively creates a new regular file at `path` (`create_new(true)`) with `unix_mode` enforced on Unix.

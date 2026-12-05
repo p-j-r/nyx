@@ -210,3 +210,40 @@ fn floquet_stages_compose_to_the_one_call_solver() {
     let staged = nyx_sms::floquet::floquet_fields(&mesh, &asm, &solved).unwrap();
     same_solution_fields(&whole, &staged);
 }
+
+#[test]
+fn compute_cell_fields_false_skips_cell_arrays_and_preserves_nodal_and_scalars() {
+    let mesh = common::rect(1.0, 0.2, 8, 3);
+
+    // 1. Static
+    let mut s_stat = Problem::new(Study::Static, 2);
+    for (k, v) in [("E", 70e9), ("nu", 0.3)] {
+        s_stat.materials.default.insert(k.into(), v);
+    }
+    s_stat.bcs.push(Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true, true, true], values: [0.0; 3] } });
+    s_stat.bcs.push(Bc { labels: vec![4], kind: BcKind::Load([0.0, 0.0, -1.0e6]) });
+    let r_on = common::solve(&mesh, &s_stat);
+    s_stat.compute_cell_fields = false;
+    let r_off = common::solve(&mesh, &s_stat);
+    assert!(!r_on.solutions[0].cell_fields.is_empty());
+    assert!(r_off.solutions[0].cell_fields.is_empty());
+    assert_eq!(r_off.scalars, r_on.scalars);
+    assert_eq!(r_off.solutions[0].fields, r_on.solutions[0].fields);
+
+    // 2. Eigenfrequency
+    let mut s_eig = Problem::new(Study::Eigenfrequency { n_modes: 3, f_search: 0.0 }, 2);
+    for (k, v) in [("E", 70e9), ("nu", 0.3), ("rho", 2700.0)] {
+        s_eig.materials.default.insert(k.into(), v);
+    }
+    s_eig.bcs.push(Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true, true, true], values: [0.0; 3] } });
+    let e_on = common::solve(&mesh, &s_eig);
+    s_eig.compute_cell_fields = false;
+    let e_off = common::solve(&mesh, &s_eig);
+    assert!(e_on.solutions.iter().all(|s| !s.cell_fields.is_empty()));
+    assert!(e_off.solutions.iter().all(|s| s.cell_fields.is_empty()));
+    assert_eq!(e_off.scalars, e_on.scalars);
+    for (a, b) in e_on.solutions.iter().zip(&e_off.solutions) {
+        assert_eq!(a.eigenvalue, b.eigenvalue);
+        assert_eq!(a.fields, b.fields);
+    }
+}

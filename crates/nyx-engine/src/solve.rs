@@ -194,7 +194,7 @@ struct ExtraCoupledInput<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_spec_with_inputs(
+fn solve_spec_with_inputs_opts(
     registry: &Registry,
     project: &Project,
     model: &MeshedModel,
@@ -203,6 +203,7 @@ fn solve_spec_with_inputs(
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
     extra_inputs: &[ExtraCoupledInput<'_>],
+    compute_cell_fields: bool,
 ) -> Result<SolveResult, Error> {
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
@@ -217,6 +218,7 @@ fn solve_spec_with_inputs(
     p.validate_prepared(spec, model.prepared())?;
     let mut ctx = build_solve_ctx(registry, model, p, spec, library, progress, done)?;
     ctx.prepared_mesh = Some(model.prepared().clone());
+    ctx.compute_cell_fields = compute_cell_fields;
     for ex in extra_inputs {
         if ex.role == "temperature" {
             let (mut sum, mut count) = (0.0_f64, 0usize);
@@ -316,6 +318,35 @@ pub(crate) fn solve_coupled_models(
     progress: &Arc<Progress>,
     done_before: &[(String, SolveResult)],
 ) -> Result<CoupledSolveOutput, Error> {
+    solve_coupled_models_opts(
+        registry,
+        project,
+        src_model,
+        heat_model,
+        source_spec,
+        heat_spec,
+        cfg,
+        library,
+        progress,
+        done_before,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_coupled_models_opts(
+    registry: &Registry,
+    project: &Project,
+    src_model: &Arc<MeshedModel>,
+    heat_model: &Arc<MeshedModel>,
+    source_spec: &ProblemSpec,
+    heat_spec: &ProblemSpec,
+    cfg: &CoupledLoopConfig,
+    library: &Arc<femcore::material::Library>,
+    progress: &Arc<Progress>,
+    done_before: &[(String, SolveResult)],
+    compute_cell_fields: bool,
+) -> Result<CoupledSolveOutput, Error> {
     if cfg.max_iters < 1 {
         return Err(Error::invalid("coupled_loop.max_iters must be >= 1"));
     }
@@ -330,8 +361,17 @@ pub(crate) fn solve_coupled_models(
     let heat_view = project_view(project, &heat_spec.physics);
 
     // 1. Baseline thermal solve (zero imported heat source) to establish physical initial state T^(0).
-    let heat_init =
-        solve_spec_with_inputs(registry, &heat_view, heat_model, heat_spec, library, progress, done_before, &[])?;
+    let heat_init = solve_spec_with_inputs_opts(
+        registry,
+        &heat_view,
+        heat_model,
+        heat_spec,
+        library,
+        progress,
+        done_before,
+        &[],
+        false,
+    )?;
     let t0_field = exported(registry, &heat_spec.physics, &heat_init, "temperature").ok_or_else(|| {
         Error::invalid(format!(
             "coupled thermal problem '{}' ('{}') did not export a 'temperature' field",
@@ -399,7 +439,7 @@ pub(crate) fn solve_coupled_models(
             src_model: heat_model,
             order: heat_order,
         };
-        let src_res = match solve_spec_with_inputs(
+        let src_res = match solve_spec_with_inputs_opts(
             registry,
             &src_view,
             src_model,
@@ -408,6 +448,7 @@ pub(crate) fn solve_coupled_models(
             progress,
             done_before,
             &[temp_extra],
+            compute_cell_fields,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -434,7 +475,7 @@ pub(crate) fn solve_coupled_models(
             order: q_order,
         };
 
-        let heat_res = match solve_spec_with_inputs(
+        let heat_res = match solve_spec_with_inputs_opts(
             registry,
             &heat_view,
             heat_model,
@@ -443,6 +484,7 @@ pub(crate) fn solve_coupled_models(
             progress,
             done_before,
             &[heat_extra],
+            compute_cell_fields,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -614,9 +656,35 @@ pub(crate) fn run_chain_partial_with(
     progress: Arc<Progress>,
     retain_amr_data: bool,
 ) -> (Vec<SolveResult>, Option<Error>) {
+    run_chain_partial_opts(registry, project, model, targets, library, progress, retain_amr_data, true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_chain_partial_opts(
+    registry: &Registry,
+    project: &Project,
+    model: &MeshedModel,
+    targets: &[String],
+    library: &Arc<femcore::material::Library>,
+    progress: Arc<Progress>,
+    retain_amr_data: bool,
+    save_fields: bool,
+    need_cell_fields_for_post: bool,
+) -> (Vec<SolveResult>, Option<Error>) {
     let base = Arc::new(model.shallow_clone());
-    let out =
-        run_chain_core(registry, project, base, targets, library, progress, retain_amr_data, false, &FemcoreMesher);
+    let out = run_chain_core_opts(
+        registry,
+        project,
+        base,
+        targets,
+        library,
+        progress,
+        retain_amr_data,
+        false,
+        save_fields,
+        need_cell_fields_for_post,
+        &FemcoreMesher,
+    );
     (out.results, out.failed)
 }
 
@@ -642,8 +710,34 @@ pub(crate) fn run_chain_partial_amr_with(
     progress: Arc<Progress>,
     retain_amr_data: bool,
 ) -> (Arc<MeshedModel>, Vec<SolveResult>, Option<Error>) {
-    let out =
-        run_chain_core(registry, project, model, targets, library, progress, retain_amr_data, true, &FemcoreMesher);
+    run_chain_partial_amr_opts(registry, project, model, targets, library, progress, retain_amr_data, true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_chain_partial_amr_opts(
+    registry: &Registry,
+    project: &Project,
+    model: Arc<MeshedModel>,
+    targets: &[String],
+    library: &Arc<femcore::material::Library>,
+    progress: Arc<Progress>,
+    retain_amr_data: bool,
+    save_fields: bool,
+    need_cell_fields_for_post: bool,
+) -> (Arc<MeshedModel>, Vec<SolveResult>, Option<Error>) {
+    let out = run_chain_core_opts(
+        registry,
+        project,
+        model,
+        targets,
+        library,
+        progress,
+        retain_amr_data,
+        true,
+        save_fields,
+        need_cell_fields_for_post,
+        &FemcoreMesher,
+    );
     (out.model, out.results, out.failed)
 }
 
@@ -659,11 +753,39 @@ pub fn run_chain_models(
     retain_amr_data: bool,
     mesher: &dyn Mesher,
 ) -> ChainOutcome {
-    run_chain_core(registry, project, model, targets, library, progress, retain_amr_data, true, mesher)
+    run_chain_models_opts(registry, project, model, targets, library, progress, retain_amr_data, true, true, mesher)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_chain_core(
+pub(crate) fn run_chain_models_opts(
+    registry: &Registry,
+    project: &Project,
+    model: Arc<MeshedModel>,
+    targets: &[String],
+    library: &Arc<femcore::material::Library>,
+    progress: Arc<Progress>,
+    retain_amr_data: bool,
+    save_fields: bool,
+    need_cell_fields_for_post: bool,
+    mesher: &dyn Mesher,
+) -> ChainOutcome {
+    run_chain_core_opts(
+        registry,
+        project,
+        model,
+        targets,
+        library,
+        progress,
+        retain_amr_data,
+        true,
+        save_fields,
+        need_cell_fields_for_post,
+        mesher,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chain_core_opts(
     registry: &Registry,
     project: &Project,
     mut model: Arc<MeshedModel>,
@@ -672,6 +794,8 @@ fn run_chain_core(
     progress: Arc<Progress>,
     retain_amr_data: bool,
     amr: bool,
+    save_fields: bool,
+    need_cell_fields_for_post: bool,
     mesher: &dyn Mesher,
 ) -> ChainOutcome {
     let mut models: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
@@ -679,6 +803,24 @@ fn run_chain_core(
     let mut done: Vec<(String, SolveResult)> = vec![];
 
     let order = if let Some((cfg, src_spec, heat_spec, is_aux)) = coupled_mode(project, targets) {
+        let coupled_exported_to_rem = {
+            let rem: Vec<&str> = targets
+                .iter()
+                .map(String::as_str)
+                .filter(|&id| id != heat_spec.physics && (is_aux || id != src_spec.physics))
+                .collect();
+            [src_spec.physics.as_str(), heat_spec.physics.as_str()].iter().any(|&cid| {
+                registry.get(cid).is_some_and(|cp| {
+                    let exports = cp.exports();
+                    rem.iter().any(|&rid| {
+                        registry.get(rid).is_some_and(|rp| {
+                            rp.imports().iter().any(|imp| exports.iter().any(|exp| exp.role == imp.role))
+                        })
+                    })
+                })
+            })
+        };
+        let coupled_compute_cf = save_fields || need_cell_fields_for_post || coupled_exported_to_rem;
         let heat_model = if project.has_own_mesh(&heat_spec.physics) {
             let _installed = femcore::progress::install(&progress);
             match model_for_physics(registry, project, &heat_spec.physics, &model, library, mesher, &mut local_meshes) {
@@ -702,7 +844,7 @@ fn run_chain_core(
 
         let coupled_res = {
             let _chain = install_chain_models(models.clone());
-            solve_coupled_models(
+            solve_coupled_models_opts(
                 registry,
                 project,
                 &src_model,
@@ -713,6 +855,7 @@ fn run_chain_core(
                 library,
                 &progress,
                 &done,
+                coupled_compute_cf,
             )
         };
         match coupled_res {
@@ -759,15 +902,15 @@ fn run_chain_core(
     };
 
     let mut failed = None;
-    for id in order {
+    for (idx, id) in order.iter().enumerate() {
         if progress.is_cancelled() {
             failed = Some(Error::Cancelled);
             break;
         }
-        let own = project.has_own_mesh(&id);
+        let own = project.has_own_mesh(id);
         let target = if own {
             let _installed = femcore::progress::install(&progress);
-            match model_for_physics(registry, project, &id, &model, library, mesher, &mut local_meshes) {
+            match model_for_physics(registry, project, id, &model, library, mesher, &mut local_meshes) {
                 Ok(m) => m,
                 Err(e) => {
                     failed = Some(e);
@@ -777,7 +920,16 @@ fn run_chain_core(
         } else {
             model.clone()
         };
-        let view = project_view(project, &id);
+        let exported_to_downstream = registry.get(id).is_some_and(|p| {
+            let exports = p.exports();
+            order[idx + 1..].iter().any(|later| {
+                registry
+                    .get(later)
+                    .is_some_and(|lp| lp.imports().iter().any(|imp| exports.iter().any(|exp| exp.role == imp.role)))
+            })
+        });
+        let compute_cf = save_fields || need_cell_fields_for_post || exported_to_downstream;
+        let view = project_view(project, id);
         let view: &Project = &view;
         let step = {
             let _chain = install_chain_models(models.clone());
@@ -826,13 +978,15 @@ fn run_chain_core(
                     retain_amr_data,
                 )
             } else {
-                solve_one_single(registry, view, &target, &id, library, &progress, &done).map(|mut r| {
-                    if !retain_amr_data {
-                        nyx_physics::ElectroAmrData::strip_from(&mut r);
-                        nyx_physics::CellErrorIndicator::strip_from(&mut r);
-                    }
-                    (target.clone(), r)
-                })
+                solve_one_single_opts(registry, view, &target, id, library, &progress, &done, compute_cf).map(
+                    |mut r| {
+                        if !retain_amr_data {
+                            nyx_physics::ElectroAmrData::strip_from(&mut r);
+                            nyx_physics::CellErrorIndicator::strip_from(&mut r);
+                        }
+                        (target.clone(), r)
+                    },
+                )
             }
         };
         match step {
@@ -843,7 +997,7 @@ fn run_chain_core(
                     model = next_model;
                     models.insert(id.clone(), model.clone());
                 }
-                done.push((id, result));
+                done.push((id.clone(), result));
             }
             Err(e) => {
                 failed = Some(e);
@@ -945,6 +1099,20 @@ pub(crate) fn solve_one_single(
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
 ) -> Result<SolveResult, Error> {
+    solve_one_single_opts(registry, project, model, id, library, progress, done, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_one_single_opts(
+    registry: &Registry,
+    project: &Project,
+    model: &MeshedModel,
+    id: &str,
+    library: &Arc<femcore::material::Library>,
+    progress: &Arc<Progress>,
+    done: &[(String, SolveResult)],
+    compute_cell_fields: bool,
+) -> Result<SolveResult, Error> {
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -966,5 +1134,5 @@ pub(crate) fn solve_one_single(
             ));
         }
     }
-    solve_spec_with_inputs(registry, project, model, spec, library, progress, done, &[])
+    solve_spec_with_inputs_opts(registry, project, model, spec, library, progress, done, &[], compute_cell_fields)
 }
