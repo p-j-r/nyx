@@ -949,17 +949,19 @@ impl Physics for Ems {
             BcDesc {
                 kind: "surface_impedance".into(),
                 name: "Superconducting / resistive surface impedance".into(),
-                doc: "Kinetic-inductance and surface-resistance sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `material` is given, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.".into(),
+                doc: "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 is given (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)). When `material` carries a [superconducting] block, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.".into(),
                 applies: Applies::Boundary,
                 params: vec![
                     ParamDesc::number("L_k_sq", "Sheet kinetic inductance", "H/sq", 0.0, "sheet kinetic inductance per square").range(Some(0.0), None),
                     ParamDesc::number("R_s", "Surface resistance", "Ohm/sq", 0.0, "sheet surface resistance per square").range(Some(0.0), None),
-                    ParamDesc::text("material", "Superconducting material", "", "optional material from the library with a [superconducting] block"),
+                    ParamDesc::number("sigma", "Bulk electrical conductivity", "S/m", 0.0, "bulk electrical conductivity for normal-metal skin-effect Z_s = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma))").range(Some(0.0), None),
+                    ParamDesc::number("mu_r", "Relative permeability", "", 1.0, "relative permeability used with normal-metal bulk conductivity sigma").range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::text("material", "Conductor material", "", "optional material from the library (or inline spec.materials) with [superconducting] or bulk electrical conductivity"),
                     ParamDesc::number("thickness", "Film thickness", "m", 0.0, "film thickness for BCS surface impedance").range(Some(0.0), None),
-                    ParamDesc::number("temperature", "Temperature", "K", 0.01, "operating temperature for BCS surface impedance").range(Some(0.0), None),
-                    ParamDesc::number("f_ref", "Reference frequency", "Hz", 0.0, "reference frequency for Z_s evaluation (0 or null uses the study frequency)").range(Some(0.0), None),
+                    ParamDesc::number("temperature", "Temperature", "K", 0.01, "operating temperature for material surface impedance").range(Some(0.0), None),
+                    ParamDesc::number("f_ref", "Reference frequency", "Hz", 0.0, "reference frequency for Z_s evaluation (0 or null uses the study/mode frequency)").range(Some(0.0), None),
                     ParamDesc::choice("film_model", "Thin-film model", &["two_sided", "kerr", "thin_limit"], "two_sided", "thin-film current distribution model"),
-                    ParamDesc::boolean("lossless", "Lossless kinetic inductance", false, "zero surface resistance R_s after BCS evaluation so 3D cavity solves use the fast real symmetric eigensolver while retaining L_k_sq"),
+                    ParamDesc::boolean("lossless", "Lossless kinetic inductance", false, "zero surface resistance R_s after evaluation so 3D cavity solves use the fast real symmetric eigensolver while retaining reactive inductance"),
                     ParamDesc::choice(
                         "ibc_mode",
                         "IBC formulation mode",
@@ -1264,21 +1266,122 @@ impl Physics for Ems {
                 FieldDesc::new("|Exz|", "a.u.", &[], "magnitude of the transverse (in-plane) part"),
                 FieldDesc::new("|Ey|", "a.u.", &[], "magnitude of the longitudinal part (along the propagation)"),
                 FieldDesc::new("Ex", "a.u.", &[], "lateral component (real solver; `Re Ex` for a complex mode)"),
-                FieldDesc::new("Ey", "a.u.", &[], "component along the propagation (real solver; `Re Ey` for a complex mode)"),
+                FieldDesc::new(
+                    "Ey",
+                    "a.u.",
+                    &[],
+                    "component along the propagation (real solver; `Re Ey` for a complex mode)",
+                ),
                 FieldDesc::new("Ez", "a.u.", &[], "surface-normal component (real solver; `Re Ez` for a complex mode)"),
+                FieldDesc::new(
+                    "|H|",
+                    "A/m",
+                    &[],
+                    "magnitude of the magnetic field consistently normalized to |E|_max = 1 V/m",
+                ),
+                FieldDesc::new("Re Hx", "A/m", &[], "real part of the lateral magnetic component"),
+                FieldDesc::new("Re Hy", "A/m", &[], "real part of the longitudinal magnetic component"),
+                FieldDesc::new("Re Hz", "A/m", &[], "real part of the surface-normal magnetic component"),
             ],
-            "bloch" | "nonlinear_modes" => vec![
+            "bloch" => vec![
                 FieldDesc::new("|E|", "a.u.", &[], "magnitude of the electric field, scaled to a maximum of 1"),
                 FieldDesc::new("|Exz|", "a.u.", &[], "magnitude of the transverse (in-plane) part"),
                 FieldDesc::new("|Ey|", "a.u.", &[], "magnitude of the longitudinal part (along the propagation)"),
-                FieldDesc::new("Re Ex", "a.u.", &[], "real part of the lateral component, phase chosen so that the largest component is real"),
+                FieldDesc::new(
+                    "Re Ex",
+                    "a.u.",
+                    &[],
+                    "real part of the lateral component, phase chosen so that the largest component is real",
+                ),
                 FieldDesc::new("Re Ey", "a.u.", &[], "real part of the y component (along the propagation)"),
                 FieldDesc::new("Re Ez", "a.u.", &[], "real part of the surface-normal component"),
             ],
-            "axisymmetric_modes" | "bloch_bands" | "cavity" | "driven" | "eme" | "nonlinear_driven" | "dgtd" | "fdtd" => vec![
+            "nonlinear_modes" => vec![
                 FieldDesc::new("|E|", "a.u.", &[], "magnitude of the electric field, scaled to a maximum of 1"),
-                FieldDesc::new("Re Ex", "a.u.", &[], "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real"),
-                FieldDesc::new("Re Ey", "a.u.", &[], "real part of the y component (2D axisymmetric: azimuthal)"),
+                FieldDesc::new("|Exz|", "a.u.", &[], "magnitude of the transverse (in-plane) part"),
+                FieldDesc::new("|Ey|", "a.u.", &[], "magnitude of the longitudinal part (along the propagation)"),
+                FieldDesc::new(
+                    "Re Ex",
+                    "a.u.",
+                    &[],
+                    "real part of the lateral component, phase chosen so that the largest component is real",
+                ),
+                FieldDesc::new("Re Ey", "a.u.", &[], "real part of the y component (along the propagation)"),
+                FieldDesc::new("Re Ez", "a.u.", &[], "real part of the surface-normal component"),
+                FieldDesc::new(
+                    "|H|",
+                    "A/m",
+                    &[],
+                    "magnitude of the magnetic field consistently normalized to |E|_max = 1 V/m",
+                ),
+                FieldDesc::new("Re Hx", "A/m", &[], "real part of the lateral magnetic component"),
+                FieldDesc::new("Re Hy", "A/m", &[], "real part of the longitudinal magnetic component"),
+                FieldDesc::new("Re Hz", "A/m", &[], "real part of the surface-normal magnetic component"),
+            ],
+            "axisymmetric_modes" => vec![
+                FieldDesc::new("|E|", "a.u.", &[], "magnitude of the electric field, scaled to a maximum of 1"),
+                FieldDesc::new(
+                    "Re Ex",
+                    "a.u.",
+                    &[],
+                    "real part of the radial component, phase chosen so that the largest component is real",
+                ),
+                FieldDesc::new("Re Ey", "a.u.", &[], "real part of the azimuthal component"),
+                FieldDesc::new("Re Ez", "a.u.", &[], "real part of the axial (z) component"),
+                FieldDesc::new(
+                    "|H|",
+                    "A/m",
+                    &[],
+                    "magnitude of the magnetic field consistently normalized to |E|_max = 1 V/m",
+                ),
+                FieldDesc::new("Re Hx", "A/m", &[], "real part of the radial magnetic component"),
+                FieldDesc::new("Re Hy", "A/m", &[], "real part of the azimuthal magnetic component"),
+                FieldDesc::new("Re Hz", "A/m", &[], "real part of the axial (z) magnetic component"),
+            ],
+            "cavity" | "driven" => vec![
+                FieldDesc::new("|E|", "a.u.", &[], "magnitude of the electric field, scaled to a maximum of 1"),
+                FieldDesc::new(
+                    "Re Ex",
+                    "a.u.",
+                    &[],
+                    "real part of the lateral component, phase chosen so that the largest component is real",
+                ),
+                FieldDesc::new("Re Ey", "a.u.", &[], "real part of the y component"),
+                FieldDesc::new("Re Ez", "a.u.", &[], "real part of the surface-normal component"),
+                FieldDesc::new(
+                    "|H|",
+                    "A/m",
+                    &[],
+                    "magnitude of the magnetic field (per-cell complex Hx, Hy, Hz emitted in A/m)",
+                ),
+                FieldDesc::new(
+                    "Re Hx",
+                    "A/m",
+                    &[],
+                    "real part of the lateral magnetic component (per-cell Hx emitted in A/m)",
+                ),
+                FieldDesc::new(
+                    "Re Hy",
+                    "A/m",
+                    &[],
+                    "real part of the y magnetic component (per-cell Hy emitted in A/m)",
+                ),
+                FieldDesc::new(
+                    "Re Hz",
+                    "A/m",
+                    &[],
+                    "real part of the surface-normal magnetic component (per-cell Hz emitted in A/m)",
+                ),
+            ],
+            "bloch_bands" | "eme" | "nonlinear_driven" | "dgtd" | "fdtd" => vec![
+                FieldDesc::new("|E|", "a.u.", &[], "magnitude of the electric field, scaled to a maximum of 1"),
+                FieldDesc::new(
+                    "Re Ex",
+                    "a.u.",
+                    &[],
+                    "real part of the lateral component, phase chosen so that the largest component is real",
+                ),
+                FieldDesc::new("Re Ey", "a.u.", &[], "real part of the y component (along the propagation)"),
                 FieldDesc::new("Re Ez", "a.u.", &[], "real part of the surface-normal component"),
             ],
             _ => vec![],
@@ -1323,8 +1426,9 @@ impl Physics for Ems {
             "surface_impedance" => {
                 let lossless = bc.params.get("lossless").and_then(|v| v.as_bool()).unwrap_or(false);
                 let rs = bc.params.get("R_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let sigma = bc.params.get("sigma").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let has_mat = bc.params.get("material").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
-                !lossless && (rs > 0.0 || has_mat)
+                !lossless && (rs > 0.0 || sigma > 0.0 || has_mat)
             }
             _ => false,
         });

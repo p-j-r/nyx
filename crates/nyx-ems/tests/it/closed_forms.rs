@@ -231,6 +231,7 @@ fn ibc_cavity_q_and_waveguide_attenuation_closed_form() {
             film_model: "kerr".into(),
             lossless: false,
             ibc_mode: ibc_mode.into(),
+            ..Default::default()
         });
         let res = solve_problem(&mesh3, &p);
         let q_num = res.scalar("Q1").expect("IBC cavity Q1 recorded");
@@ -261,6 +262,7 @@ fn ibc_cavity_q_and_waveguide_attenuation_closed_form() {
         film_model: "kerr".into(),
         lossless: false,
         ibc_mode: "direct".into(),
+        ..Default::default()
     });
     let r_wr = solve_problem(&mesh_wr, &p_wr);
     let ne_wr = common::neff(&r_wr.solutions[0]);
@@ -289,6 +291,7 @@ fn ibc_cavity_q_and_waveguide_attenuation_closed_form() {
         film_model: "kerr".into(),
         lossless: false,
         ibc_mode: "direct".into(),
+        ..Default::default()
     });
     let r_pp = solve_problem(&mesh_pp, &p_pp);
     let ne_pp = common::neff(&r_pp.solutions[0]);

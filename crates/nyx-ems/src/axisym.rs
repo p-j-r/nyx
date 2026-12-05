@@ -1009,7 +1009,7 @@ fn push_axisym_vg_scalars(
     }
 }
 
-/// Stage 3 on `SimplexMesh`: plot fields (`|E|`, `Re Ex`, `Re Ey`, `Re Ez`) and complex cell fields (`Ex`, `Ey`, `Ez`).
+/// Stage 3 on `SimplexMesh`: plot fields (`|E|`, `Re Ex..Ez`, `|H|`, `Re Hx..Hz`) and complex cell fields (`Ex..Ez`, `Hx..Hz`).
 pub fn axisym_fields_cells(
     mesh: &Discretisation,
     mat: &AxiMaterial,
@@ -1022,15 +1022,19 @@ pub fn axisym_fields_cells(
     let lam = local_bary(2, order);
     let omega = 2.0 * std::f64::consts::PI * modes.freqs[j];
     let mut e = vec![[c(0.0, 0.0); 3]; nc * nloc];
+    let mut h = vec![[c(0.0, 0.0); 3]; nc * nloc];
     for ci in 0..nc {
         for (a, l) in lam.iter().enumerate() {
-            e[ci * nloc + a] = ctx.fields(&modes.vectors[j], modes.m, omega, mat, ci, &[l[0], l[1], l[2]]).e;
+            let fl = ctx.fields(&modes.vectors[j], modes.m, omega, mat, ci, &[l[0], l[1], l[2]]);
+            e[ci * nloc + a] = fl.e;
+            h[ci * nloc + a] = fl.h;
         }
     }
     let big =
         e.iter().flat_map(|v| v.iter()).cloned().fold(c(0.0, 0.0), |m, z| if z.norm() > m.norm() { z } else { m });
     let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
     let mag: Vec<f64> = e.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
+    let mag_h: Vec<f64> = h.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
     let s = 1.0 / mag.iter().cloned().fold(0.0, f64::max).max(1e-300);
     let avg = |vals: Vec<f64>| node_average(mesh, &vals.iter().map(|x| x * s).collect::<Vec<f64>>(), 1, order);
     let fields = vec![
@@ -1038,11 +1042,19 @@ pub fn axisym_fields_cells(
         Field::scalar("Re Ex", "a.u.", avg(e.iter().map(|v| (v[0] * rot).re).collect())),
         Field::scalar("Re Ey", "a.u.", avg(e.iter().map(|v| (v[2] * rot).re).collect())),
         Field::scalar("Re Ez", "a.u.", avg(e.iter().map(|v| (v[1] * rot).re).collect())),
+        Field::scalar("|H|", "A/m", avg(mag_h)),
+        Field::scalar("Re Hx", "A/m", avg(h.iter().map(|v| (v[0] * rot).re).collect())),
+        Field::scalar("Re Hy", "A/m", avg(h.iter().map(|v| (v[2] * rot).re).collect())),
+        Field::scalar("Re Hz", "A/m", avg(h.iter().map(|v| (v[1] * rot).re).collect())),
     ];
     let mut cells = CellFields::new(mesh, order);
     for (k, name) in [(0, "Ex"), (2, "Ey"), (1, "Ez")] {
         let z: Vec<C> = e.iter().map(|v| v[k] * rot * s).collect();
         cells.push_complex(name, "a.u.", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
+    }
+    for (k, name) in [(0, "Hx"), (2, "Hy"), (1, "Hz")] {
+        let z: Vec<C> = h.iter().map(|v| v[k] * rot * s).collect();
+        cells.push_complex(name, "A/m", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
     }
     (fields, cells)
 }
@@ -1065,8 +1077,8 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
     if n_modes < 1 {
         return Err("at least one mode is needed".into());
     }
-    let mat = AxiMaterial::from_problem_at_freq(mesh, problem, f_search)?;
-    let asm = assemble_axisym_with_bcs_and_sheets_with_temp(
+    let mut mat = AxiMaterial::from_problem_at_freq(mesh, problem, f_search)?;
+    let mut asm = assemble_axisym_with_bcs_and_sheets_with_temp(
         mesh,
         &mat,
         azimuthal_order as f64,
@@ -1080,7 +1092,25 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
         problem.cell_temperatures.as_deref(),
         &problem.pmc,
     )?;
-    let modes = solve_axisym_pairs_with_allow_empty(&asm, f_search, n_modes, problem.axisym_allow_empty)?;
+    let mut modes = solve_axisym_pairs_with_allow_empty(&asm, f_search, n_modes, problem.axisym_allow_empty)?;
+    if let Some(f_mode) = problem.fixed_point_ibc_freq(f_search, modes.freqs.iter().copied()) {
+        mat = AxiMaterial::from_problem_at_freq(mesh, problem, f_mode)?;
+        asm = assemble_axisym_with_bcs_and_sheets_with_temp(
+            mesh,
+            &mat,
+            azimuthal_order as f64,
+            problem.order,
+            f_mode,
+            &problem.pec,
+            &problem.surface_impedance,
+            &problem.sheet_2d,
+            problem.imported_potential.as_deref(),
+            problem.sheet2d_temperature(),
+            problem.cell_temperatures.as_deref(),
+            &problem.pmc,
+        )?;
+        modes = solve_axisym_pairs_with_allow_empty(&asm, f_mode, n_modes, problem.axisym_allow_empty)?;
+    }
     let mut solutions = vec![];
     let mut scalars = vec![];
     let mut mode_scalars = vec![];
@@ -1187,8 +1217,20 @@ pub fn solve_axisymmetric_mixed(
         return Err("at least one mode is needed".into());
     }
     let m = azimuthal_order as f64;
-    let (asm, ned, phi_map) = assemble_axisym_mixed(mixed, problem, m, f_search)?;
-    let modes = solve_axisym_pairs_with_allow_empty(&asm, f_search, n_modes, problem.axisym_allow_empty)?;
+    let mut f_eval = f_search;
+    let (mut asm, mut ned, mut phi_map) = assemble_axisym_mixed(mixed, problem, m, f_eval)?;
+    let mut modes = solve_axisym_pairs_with_allow_empty(&asm, f_eval, n_modes, problem.axisym_allow_empty)?;
+    if let Some(f_mode) = problem.fixed_point_ibc_freq(f_search, modes.freqs.iter().copied()) {
+        f_eval = f_mode;
+        (asm, ned, phi_map) = assemble_axisym_mixed(mixed, problem, m, f_eval)?;
+        modes = solve_axisym_pairs_with_allow_empty(&asm, f_eval, n_modes, problem.axisym_allow_empty)?;
+    }
+
+    let mats_f = MixedCellMaterials::from_problem(mixed, problem)?;
+    let mui_rz: Vec<C3> =
+        (0..mixed.n_cells()).map(|ci| iso_mu_inv_c3(*mats_f.mur_phys.get_cell(&mixed.cell_labels, ci))).collect();
+    let pml_table_f = EmPmlTable::from_mixed(mixed, &problem.materials, f_eval, true, false);
+    let pml_f = pml_table_f.has_any().then_some(&pml_table_f);
 
     let mut solutions = Vec::with_capacity(modes.freqs_c.len());
     let mut scalars = Vec::new();
@@ -1199,7 +1241,7 @@ pub fn solve_axisymmetric_mixed(
         None
     };
     for (j, f) in modes.freqs_c.iter().enumerate() {
-        let (mut fields, cells) = axisym_fields_cells_mixed(mixed, &ned, &phi_map, &modes, j);
+        let (mut fields, cells) = axisym_fields_cells_mixed(mixed, &ned, &phi_map, &mui_rz, pml_f, &modes, j);
         if let Some(ref qs) = q_opt_modes {
             fields.push(Field::scalar("Q_opt", "W/m^3", qs[j].0.clone()));
         }
@@ -1467,12 +1509,17 @@ fn axisym_fields_cells_mixed(
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
     phi_map: &MixedLagrangeDofMap,
+    mui_rz: &[C3],
+    pml: Option<&EmPmlTable>,
     modes: &AxiModes,
     j: usize,
 ) -> (Vec<Field>, CellFields) {
     let order = modes.order;
     let space = mixed_output_space(order);
-    let m_abs_round = modes.m.abs().round() as i64;
+    let m = modes.m;
+    let m_abs_round = m.abs().round() as i64;
+    let omega = (2.0 * std::f64::consts::PI * modes.freqs[j]).max(1e-300);
+    let q = c(0.0, 1.0) / (omega * MU0);
     let (lo, hi) = mixed.bbox();
     let r_tol = 1e-11 * (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-30);
     let net = ned.n_dofs;
@@ -1484,44 +1531,58 @@ fn axisym_fields_cells_mixed(
     let mut vals = Vec::new();
     let mut dxi = Vec::new();
 
-    let (_, e) = sample_mixed_cell_nodes(mixed, space, [c(f64::NAN, f64::NAN); 3], |mc, iso, refs, dst| {
+    let (_, eh) = sample_mixed_cell_nodes(mixed, space, [[c(f64::NAN, f64::NAN); 3]; 2], |mc, iso, refs, dst| {
         let cdofs = ned.cell_dofs(mc);
         let pd = phi_map.cell_dofs(mc);
         for (loc_i, xi) in refs.iter().enumerate() {
             let jac = eval_cell_basis_2d(mixed, ned, mc, iso, xi, &mut scratch, &mut w, &mut curl);
             lagrange_shape_into(iso.cell_type, phi_map.space, xi, &mut vals, &mut dxi);
-            let (mut er, mut ez, mut psi, mut dpsi_dr) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
+            let (mut er, mut ez, mut cth) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
             for (s, &gd) in cdofs.iter().enumerate() {
                 let cf = x[gd];
                 er += cf * w[s][0];
                 ez += cf * w[s][1];
+                cth += cf * curl[s];
             }
+            let (mut psi, mut dpsi_dr, mut dpsi_dz) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
             for (a, &gp) in pd.iter().enumerate() {
                 let cf = x[net + gp];
                 psi += cf * vals[a];
                 let g3 = jac.map_grad(dxi[a]);
                 dpsi_dr += cf * g3[0];
+                dpsi_dz += cf * g3[1];
             }
             let r = jac.x[0];
-            let et = if r > r_tol {
-                c(0.0, -1.0) * psi / r
+            let (et, cr, cz) = if r > r_tol {
+                (c(0.0, -1.0) * psi / r, c(0.0, 1.0) * (dpsi_dz - ez * m) / r, c(0.0, 1.0) * (-dpsi_dr + er * m) / r)
             } else {
+                let et_axis = if m_abs_round == 1 { c(0.0, -1.0) * dpsi_dr } else { c(0.0, 0.0) };
                 if m_abs_round != 1 {
                     er = c(0.0, 0.0);
                 }
                 if m_abs_round != 0 {
                     ez = c(0.0, 0.0);
                 }
-                if m_abs_round == 1 {
-                    c(0.0, -1.0) * dpsi_dr
-                } else {
-                    c(0.0, 0.0)
-                }
+                (et_axis, c(0.0, 0.0), c(0.0, 0.0))
             };
-            dst[loc_i] = [er, ez, et];
+            let ct = -cth;
+            let mui = match pml {
+                Some(p) => p.eval_2d(mc, [[c(1.0, 0.0); 3]; 3], mui_rz[mc], [jac.x[0], jac.x[1]], true).1,
+                None => mui_rz[mc],
+            };
+            let curl_vec = [cr, cz, ct];
+            let mut h_loc = [c(0.0, 0.0); 3];
+            for a in 0..3 {
+                for b in 0..3 {
+                    h_loc[a] += mui[a][b] * curl_vec[b] * q;
+                }
+            }
+            dst[loc_i] = [[er, ez, et], h_loc];
         }
     });
 
+    let e: Vec<[C; 3]> = eh.iter().map(|v| v[0]).collect();
+    let h: Vec<[C; 3]> = eh.iter().map(|v| v[1]).collect();
     let big = e.iter().flat_map(|v| v.iter()).copied().filter(|z| z.is_finite()).fold(c(0.0, 0.0), |acc, z| {
         if z.norm() > acc.norm() {
             z
@@ -1530,29 +1591,48 @@ fn axisym_fields_cells_mixed(
         }
     });
     let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
-    let mag: Vec<f64> = e
-        .iter()
-        .map(|v| if v[0].is_finite() { (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt() } else { f64::NAN })
-        .collect();
+    let vec_mag =
+        |arr: &[[C; 3]]| -> Vec<f64> {
+            arr.iter()
+                .map(|v| {
+                    if v[0].is_finite() {
+                        (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect()
+        };
+    let mag = vec_mag(&e);
+    let mag_h = vec_mag(&h);
     let s = 1.0 / mag.iter().copied().filter(|x| x.is_finite()).fold(0.0, f64::max).max(1e-300);
     let avg = |v: Vec<f64>| {
         let scaled: Vec<f64> = v.iter().map(|&x| if x.is_finite() { x * s } else { f64::NAN }).collect();
         node_average_mixed(mixed, &scaled, 1, space)
     };
-    let rot_re = |k: usize| -> Vec<f64> {
-        e.iter().map(|v| if v[k].is_finite() { (v[k] * rot).re } else { f64::NAN }).collect()
+    let rot_re = |arr: &[[C; 3]], k: usize| -> Vec<f64> {
+        arr.iter().map(|v| if v[k].is_finite() { (v[k] * rot).re } else { f64::NAN }).collect()
     };
     let fields = vec![
         Field::scalar("|E|", "a.u.", avg(mag)),
-        Field::scalar("Re Ex", "a.u.", avg(rot_re(0))),
-        Field::scalar("Re Ey", "a.u.", avg(rot_re(2))),
-        Field::scalar("Re Ez", "a.u.", avg(rot_re(1))),
+        Field::scalar("Re Ex", "a.u.", avg(rot_re(&e, 0))),
+        Field::scalar("Re Ey", "a.u.", avg(rot_re(&e, 2))),
+        Field::scalar("Re Ez", "a.u.", avg(rot_re(&e, 1))),
+        Field::scalar("|H|", "A/m", avg(mag_h)),
+        Field::scalar("Re Hx", "A/m", avg(rot_re(&h, 0))),
+        Field::scalar("Re Hy", "A/m", avg(rot_re(&h, 2))),
+        Field::scalar("Re Hz", "A/m", avg(rot_re(&h, 1))),
     ];
     let mut cells = CellFields::new_mixed(mixed, order);
     for (k, name) in [(0, "Ex"), (2, "Ey"), (1, "Ez")] {
         let z: Vec<C> =
             e.iter().map(|v| if v[k].is_finite() { v[k] * rot * s } else { c(f64::NAN, f64::NAN) }).collect();
         cells.push_complex(name, "a.u.", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
+    }
+    for (k, name) in [(0, "Hx"), (2, "Hy"), (1, "Hz")] {
+        let z: Vec<C> =
+            h.iter().map(|v| if v[k].is_finite() { v[k] * rot * s } else { c(f64::NAN, f64::NAN) }).collect();
+        cells.push_complex(name, "A/m", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
     }
     (fields, cells)
 }

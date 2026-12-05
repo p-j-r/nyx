@@ -2620,7 +2620,7 @@ fn finalize_slice_modes(
 ) -> Result<SolvedSliceModes, String> {
     let mesh = &us.mesh_2d;
     let order = problem.order;
-    let slice_ibc_lossless = problem.surface_impedance.iter().all(|b| b.r_s.abs() <= 1e-15 && b.material.is_empty());
+    let slice_ibc_lossless = problem.surface_impedance.iter().all(|b| !b.is_lossy() && b.material.is_empty());
     // Ward-Pendry cylindrical bend metric `h_y(x) = 1 + x / R_bend > 0` is a strictly real positive
     // congruence (`T_bend = J_b^-1 T J_b^-T det(J_b)`), so a lossless non-PML bent slice remains Hermitian.
     let slice_is_hermitian =
