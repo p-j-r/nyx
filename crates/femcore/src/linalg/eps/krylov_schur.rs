@@ -47,6 +47,29 @@ where
     T: Scalar + FaerScalar,
     A: LinearOperator<T> + ?Sized,
 {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    match catch_unwind(AssertUnwindSafe(|| krylov_schur_inner(op, weight, start, opts))) {
+        Ok(res) => res,
+        Err(payload) => match payload.downcast::<crate::linalg::direct::SolverUnwind>() {
+            Ok(su) => match su.0 {
+                crate::linalg::direct::SolverError::Cancelled => Err(EpsError::Cancelled),
+                other => Err(EpsError::Solver(other)),
+            },
+            Err(payload) => resume_unwind(payload),
+        },
+    }
+}
+
+fn krylov_schur_inner<T, A>(
+    op: &A,
+    weight: Option<&dyn LinearOperator<T>>,
+    start: Option<&[T]>,
+    opts: &EpsOptions,
+) -> Result<EigenResult<T>, EpsError>
+where
+    T: Scalar + FaerScalar,
+    A: LinearOperator<T> + ?Sized,
+{
     let t_start = Instant::now();
     let n = op.dim();
     let nev = opts.nev;
@@ -138,7 +161,9 @@ where
 
     let (mut nconv, mut kept) = (0usize, 0usize);
     let mut its = 0usize;
+    let mut stagnant_outlier_its = 0usize;
     let mut last_note = t_start;
+    let final_nv;
     let reason;
     loop {
         if crate::progress::check().is_err() {
@@ -235,18 +260,33 @@ where
             last_note = Instant::now();
         }
 
+        if opts.original_shift.is_some() && k < nev && k >= 1 && k == nconv {
+            let locked_max = lam[..k].iter().map(|v| v.norm()).fold(0.0_f64, f64::max);
+            let active_max = ritz.theta.get(k - nconv).map_or(0.0, |v| v.norm());
+            if active_max > 0.0 && locked_max / active_max > 1e8 {
+                stagnant_outlier_its += 1;
+            } else {
+                stagnant_outlier_its = 0;
+            }
+        } else {
+            stagnant_outlier_its = 0;
+        }
+
         let stop = if k >= nev {
             Some(EpsReason::Converged)
-        } else if its >= max_it {
+        } else if its >= max_it || stagnant_outlier_its >= 12 {
             Some(EpsReason::DivergedIts)
         } else {
             None
         };
-        let l = if stop.is_some() || k == nv {
-            0
-        } else {
-            // SLEPc: l = max(1, (nv-k)*keep); never leave less than one block of room.
-            1.max(((nv - k) as f64 * opts.keep) as usize).min(ncv - k - b)
+        let l = match stop {
+            Some(EpsReason::Converged) => 0,
+            Some(EpsReason::DivergedIts) => nev.min(nv).saturating_sub(k),
+            None if k == nv => 0,
+            None => {
+                // SLEPc: l = max(1, (nv-k)*keep); never leave less than one block of room.
+                1.max(((nv - k) as f64 * opts.keep) as usize).min(ncv - k - b)
+            }
         };
 
         // ---- Restart: V[:, nconv..] ← V[:, nconv..nv]·Q, rebuild the leading part of T.
@@ -314,6 +354,7 @@ where
         tm.restart += t0.elapsed().as_secs_f64();
 
         if let Some(r) = stop {
+            final_nv = nv;
             reason = r;
             break;
         }
@@ -321,26 +362,31 @@ where
 
     // ---- Collect results: eigenvectors, ordered from most to least wanted.
     let t0 = Instant::now();
-    if opts.kind == Kind::General && nconv > 0 {
+    let n_out = if reason == EpsReason::DivergedIts {
+        nconv.max(nev.min(final_nv))
+    } else {
+        nconv
+    };
+    if opts.kind == Kind::General && n_out > 0 {
         // Schur vectors → eigenvectors: V·Y with Y the eigenvector matrix of the (locked)
         // upper triangular block.
-        let tc = Dense::<C64>::from_fn(nconv, nconv, |i, j| if i <= j { t[(i, j)].to_c64() } else { C64::ZERO });
-        let mut y = Dense::<T>::zeros(nconv, nconv);
-        for p in 0..nconv {
-            let col = triangular_eigenvector(&tc, nconv, p);
+        let tc = Dense::<C64>::from_fn(n_out, n_out, |i, j| if i <= j { t[(i, j)].to_c64() } else { C64::ZERO });
+        let mut y = Dense::<T>::zeros(n_out, n_out);
+        for p in 0..n_out {
+            let col = triangular_eigenvector(&tc, n_out, p);
             for (i, c) in col.iter().enumerate() {
                 y[(i, p)] = T::from_parts(c.re, c.im);
             }
         }
-        v.mult_in_place(0, nconv, nconv, y.as_slice(), nconv);
-        for p in 0..nconv {
+        v.mult_in_place(0, n_out, n_out, y.as_slice(), n_out);
+        for p in 0..n_out {
             let nrm = norm2(v.col(p));
             scale_real(1.0 / nrm, v.col_mut(p));
         }
     }
-    let mut idx: Vec<usize> = (0..nconv).collect();
+    let mut idx: Vec<usize> = (0..n_out).collect();
     idx.sort_by(|&x, &y| opts.which.key(lam[x]).total_cmp(&opts.which.key(lam[y])));
-    let mut vectors = Basis::<T>::new(n, nconv.max(1));
+    let mut vectors = Basis::<T>::new(n, n_out.max(1));
     for (dst, &src) in idx.iter().enumerate() {
         vectors.col_mut(dst).copy_from_slice(v.col(src));
     }

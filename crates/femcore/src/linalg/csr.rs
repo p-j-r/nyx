@@ -157,6 +157,11 @@ impl<T: Scalar> Csr<T> {
         &self.values
     }
 
+    /// Frobenius norm `‖A‖_F = (Σ |a_{ij}|²)^{1/2}` (assuming unique `(row, col)` entries).
+    pub fn frobenius(&self) -> f64 {
+        self.values.iter().map(|v| v.modulus_sq()).sum::<f64>().sqrt()
+    }
+
     /// `(columns, values)` of one row.
     pub fn row(&self, i: usize) -> (&[u32], &[T]) {
         let r = self.indptr[i]..self.indptr[i + 1];
@@ -390,6 +395,9 @@ impl<T: Scalar> LinearOperator<T> for Csr<T> {
     }
     fn apply_dotc(&self, x: &[T], y: &mut [T]) -> T {
         self.spmv_dotc(x, y)
+    }
+    fn frobenius_norm(&self) -> Option<f64> {
+        Some(self.frobenius())
     }
 }
 

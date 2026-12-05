@@ -480,6 +480,7 @@ pub fn factor_numeric<T: FaerScalar>(
     opts: &BlrOptions,
 ) -> Result<BlrFactors<T>, SolverError> {
     let t0 = Instant::now();
+    crate::progress::check().map_err(|_| SolverError::Cancelled)?;
     let n = sym.n;
     if a.nrows() != n || a.ncols() != n {
         return Err(SolverError::InvalidArgument("matrix does not match the symbolic analysis"));
@@ -491,6 +492,7 @@ pub fn factor_numeric<T: FaerScalar>(
     let mut fronts: Vec<Front<T>> = Vec::with_capacity(sym.nodes.len());
     let mut st = BlrStats { exact_entries: sym.exact_entries, fronts: sym.nodes.len(), ..Default::default() };
     for (t, node) in sym.nodes.iter().enumerate() {
+        crate::progress::check().map_err(|_| SolverError::Cancelled)?;
         let (start, end) = (node.start, node.end);
         let (p, u) = (end - start, node.strct.len());
         let m = p + u;
