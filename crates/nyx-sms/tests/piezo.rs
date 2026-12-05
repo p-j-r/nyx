@@ -11,10 +11,10 @@ use femcore::mesh::SimplexMesh;
 use femcore::progress::Progress;
 use femcore::props::{Periodic, Pml, PmlCoord, PmlDir, PmlStabilization};
 use femcore::section::{plane_piezo_e, plane_stiffness, plane_tensor};
-use nyx_physics::testkit::cell_fields_reproduce_the_plot_fields;
+use nyx_physics::testkit::{cell_fields_reproduce_the_plot_fields, cell_fields_reproduce_the_plot_fields_mixed};
 use nyx_physics::{
-    discretise, discretise_mixed, validate_spec, BcSpec, Ctx, Error, LabelResolver, MaterialAssign, Mesh,
-    MixedToSimplexProjector, Physics, ProblemSpec, Scalar, SolveResult,
+    discretise, discretise_mixed, validate_spec, BcSpec, Ctx, Error, LabelResolver, MaterialAssign, Mesh, Physics,
+    ProblemSpec, Scalar, SolveResult,
 };
 use nyx_sms::piezo_mat::{condense_plane_stress, EPSILON_0};
 use nyx_sms::{
@@ -245,13 +245,11 @@ fn p1_and_p2_coupled_patch_tests_2d_3d_and_mixed() {
             Bc { labels: vec![3], kind: BcKind::Potential(v0) },
         ];
         let r_c = run(&disc, &p_clamp, &Progress::new()).unwrap();
-        let check_mesh = if disc.is_pure_simplex() {
-            discretise(&disc).unwrap()
+        if disc.is_pure_simplex() {
+            cell_fields_reproduce_the_plot_fields(&discretise(&disc).unwrap(), &r_c);
         } else {
-            let mx = discretise_mixed(&disc).unwrap();
-            MixedToSimplexProjector::from_mesh(&disc, &mx).unwrap().0
-        };
-        cell_fields_reproduce_the_plot_fields(&check_mesh, &r_c);
+            cell_fields_reproduce_the_plot_fields_mixed(&discretise_mixed(&disc).unwrap(), &r_c);
+        }
         assert!(
             r_c.log.iter().any(|l| l.contains("LbltNd") || l.contains("LbltAmd")),
             "{name} expected LBLT backend in log, got {:?}",

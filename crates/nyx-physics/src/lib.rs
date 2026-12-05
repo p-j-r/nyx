@@ -278,7 +278,7 @@ pub use sensitivity::{
     SensitivityObjective, SensitivityReport, SensitivityRequest, TrackedModeBasis,
 };
 pub use spec::{canonical_json, BcSpec, MaterialAssign, ProblemSpec, PropValue, StudySpec, FORMAT as PROBLEM_FORMAT};
-pub use validate::{check_params, check_result_finite, validate_spec};
+pub use validate::{check_params, check_result_finite, check_result_finite_mixed, validate_spec};
 
 #[cfg(test)]
 mod tests {

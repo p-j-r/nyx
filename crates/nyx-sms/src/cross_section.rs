@@ -17,9 +17,7 @@ use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::csr::{c, CCsr, C};
 use femcore::material::M6;
 use femcore::mesh::mixed::MixedDiscretisation;
-use nyx_physics::{
-    cell_fields_of, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult,
-};
+use nyx_physics::{cell_fields_of, Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
 
@@ -179,7 +177,7 @@ pub fn solve_cross_section(
 }
 
 pub fn solve_cross_section_mixed(
-    raw_mesh: &Mesh,
+    _raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     spec: &Problem,
     kind: CrossSection,
@@ -350,8 +348,7 @@ pub fn solve_cross_section_mixed(
         is_piezo: false,
     };
     let solved = solve_cross_section_modes(&asm)?;
-    let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
-    let result = cross_section_fields_mixed(mixed, &dof_map, &proj, &asm, &solved)?;
+    let result = cross_section_fields_mixed(mixed, &dof_map, &asm, &solved)?;
     let result = SolveResult { seconds: t0.elapsed().as_secs_f64(), ..result };
     Ok((result, solved.modes))
 }
@@ -921,7 +918,6 @@ pub fn cross_section_fields(
 fn cross_section_fields_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    proj: &MixedToSimplexProjector,
     asm: &CrossAssembly,
     solved: &CrossSolve,
 ) -> Result<SolveResult, String> {
@@ -991,11 +987,7 @@ fn cross_section_fields_mixed(
         CrossSection::Waveguide(_) => 1.0,
     };
 
-    let mut m_offsets = Vec::with_capacity(mixed.n_cells() + 1);
-    m_offsets.push(0);
-    for mc in 0..mixed.n_cells() {
-        m_offsets.push(m_offsets[mc] + dof_map.cell_dofs(mc).len());
-    }
+    let stride = mixed.max_lagrange_nloc(dof_map.space);
 
     for (j, &fz) in modes.freqs.iter().enumerate() {
         let freq = fz.re;
@@ -1020,78 +1012,46 @@ fn cross_section_fields_mixed(
                 im_blocks.push(z.im);
             }
         }
-        let re_proj = proj.project_lagrange_blocks(mixed, dof_map, &re_blocks, n_comp, order);
-        let im_proj = proj.project_lagrange_blocks(mixed, dof_map, &im_blocks, n_comp, order);
-        let n_out = re_proj.len() / n_comp;
-        let mag: Vec<f64> = (0..n_out)
+        let mag: Vec<f64> = (0..n1)
             .map(|a| {
                 (0..3)
                     .map(|k| {
-                        let r0 = re_proj[k * n_out + a];
-                        let i0 = im_proj[k * n_out + a];
+                        let r0 = re_blocks[k * n1 + a];
+                        let i0 = im_blocks[k * n1 + a];
                         r0 * r0 + i0 * i0
                     })
                     .sum::<f64>()
                     .sqrt()
             })
             .collect();
-        let uy_abs: Vec<f64> = (0..n_out).map(|a| re_proj[2 * n_out + a].hypot(im_proj[2 * n_out + a])).collect();
+        let uy_abs: Vec<f64> = (0..n1).map(|a| re_blocks[2 * n1 + a].hypot(im_blocks[2 * n1 + a])).collect();
 
         let names = ["ux", "uz", "uy"];
         let mut fields = vec![
             Field::scalar("|u|", "a.u.", mag),
-            Field::scalar("Re ux", "a.u.", re_proj[0..n_out].to_vec()),
-            Field::scalar("Re uz", "a.u.", re_proj[n_out..2 * n_out].to_vec()),
-            Field::scalar("Re uy", "a.u.", re_proj[2 * n_out..3 * n_out].to_vec()),
+            Field::scalar("Re ux", "a.u.", re_blocks[0..n1].to_vec()),
+            Field::scalar("Re uz", "a.u.", re_blocks[n1..2 * n1].to_vec()),
+            Field::scalar("Re uy", "a.u.", re_blocks[2 * n1..3 * n1].to_vec()),
             Field::scalar("|uy|", "a.u.", uy_abs),
         ];
         if asm.is_piezo {
-            let phi_abs: Vec<f64> = (0..n_out).map(|a| re_proj[3 * n_out + a].hypot(im_proj[3 * n_out + a])).collect();
+            let phi_abs: Vec<f64> = (0..n1).map(|a| re_blocks[3 * n1 + a].hypot(im_blocks[3 * n1 + a])).collect();
             fields.push(Field::scalar("|phi|", "a.u.", phi_abs));
-            fields.push(Field::scalar("Re phi", "a.u.", re_proj[3 * n_out..4 * n_out].to_vec()));
+            fields.push(Field::scalar("Re phi", "a.u.", re_blocks[3 * n1..4 * n1].to_vec()));
         }
 
-        let mut cell_fields = Vec::with_capacity(n_comp);
+        let mut cells = femcore::fields::CellFields::new_mixed(mixed, order);
         for (k, name) in names.iter().enumerate() {
-            let mut re_c = Vec::with_capacity(*m_offsets.last().unwrap());
-            let mut im_c = Vec::with_capacity(*m_offsets.last().unwrap());
-            for mc in 0..mixed.n_cells() {
-                for &gd in dof_map.cell_dofs(mc) {
-                    re_c.push(re_blocks[k * n1 + gd]);
-                    im_c.push(im_blocks[k * n1 + gd]);
-                }
-            }
-            cell_fields.push(proj.project_cell_field(
-                mixed,
-                dof_map.space,
-                *name,
-                "a.u.",
-                &re_c,
-                &im_c,
-                &m_offsets,
-                order,
-            ));
+            let re_c = crate::solid::cell_values_mixed(dof_map, stride, &re_blocks[k * n1..(k + 1) * n1]);
+            let im_c = crate::solid::cell_values_mixed(dof_map, stride, &im_blocks[k * n1..(k + 1) * n1]);
+            cells.push_complex(*name, "a.u.", re_c, im_c);
         }
         if asm.is_piezo {
-            let mut re_pc = Vec::with_capacity(*m_offsets.last().unwrap());
-            let mut im_pc = Vec::with_capacity(*m_offsets.last().unwrap());
-            for mc in 0..mixed.n_cells() {
-                for &gd in dof_map.cell_dofs(mc) {
-                    re_pc.push(re_blocks[3 * n1 + gd]);
-                    im_pc.push(im_blocks[3 * n1 + gd]);
-                }
-            }
-            cell_fields.push(proj.project_cell_field(
-                mixed,
-                dof_map.space,
-                "phi",
-                "a.u.",
-                &re_pc,
-                &im_pc,
-                &m_offsets,
-                order,
-            ));
+            let re_pc = crate::solid::cell_values_mixed(dof_map, stride, &re_blocks[3 * n1..4 * n1]);
+            let im_pc = crate::solid::cell_values_mixed(dof_map, stride, &im_blocks[3 * n1..4 * n1]);
+            cells.push_complex("phi", "a.u.", re_pc, im_pc);
         }
+        let cell_fields = cell_fields_of(&cells);
 
         let (layer_fraction, phys_mass_norm) = match (&m_all, &m_pml) {
             (Some(ma), Some(mp)) => {
@@ -1723,7 +1683,7 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
 }
 
 fn solve_waveguide_piezo_mixed(
-    raw_mesh: &Mesh,
+    _raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     spec: &Problem,
     q: f64,
@@ -1829,8 +1789,7 @@ fn solve_waveguide_piezo_mixed(
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;
-    let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
-    let mut result = cross_section_fields_mixed(mixed, &dof_map, &proj, &asm, &solved)?;
+    let mut result = cross_section_fields_mixed(mixed, &dof_map, &asm, &solved)?;
     result.seconds = t0.elapsed().as_secs_f64();
     Ok(result)
 }
@@ -1931,7 +1890,7 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
 }
 
 fn solve_axisymmetric_piezo_mixed(
-    raw_mesh: &Mesh,
+    _raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     spec: &Problem,
     m: f64,
@@ -2041,8 +2000,7 @@ fn solve_axisymmetric_piezo_mixed(
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;
-    let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
-    let mut result = cross_section_fields_mixed(mixed, &dof_map, &proj, &asm, &solved)?;
+    let mut result = cross_section_fields_mixed(mixed, &dof_map, &asm, &solved)?;
     result.seconds = t0.elapsed().as_secs_f64();
     Ok(result)
 }

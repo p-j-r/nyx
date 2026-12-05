@@ -750,18 +750,138 @@ fn mixed_cell_lamb_wave_pml_matches_or_beats_split_simplex_with_fewer_dofs_and_a
     assert!(!r_ax.solutions.is_empty());
     assert_eq!(num_scalar(&r_ax, "unstable_modes"), 0.0);
     // Verify `u_r == 0` and `u_theta == 0` regularity on the `r = 0` symmetry axis (`m = 0`), and `P_pml > 0`!
-    let simplex_ax = nyx_physics::discretise(&ax_mesh).unwrap();
-    let coords_ax = simplex_ax.dof_coordinates(2);
+    let mixed_ax = nyx_physics::discretise_mixed(&ax_mesh).unwrap();
+    let dm_ax =
+        femcore::fem_mixed::MixedLagrangeDofMap::new(&mixed_ax, femcore::fem_mixed::LagrangeSpace::Order2Serendipity);
+    let coords_ax = dm_ax.dof_coordinates(&mixed_ax);
     let re_ur = r_ax.solutions[0].flat("Re ux").unwrap();
     let abs_ut = r_ax.solutions[0].flat("|uy|").unwrap();
-    for sd in 0..simplex_ax.n_dofs(2) {
+    assert_eq!(re_ur.len(), dm_ax.n_dofs);
+    for sd in 0..dm_ax.n_dofs {
         if coords_ax[2 * sd].abs() < 1e-12 {
             assert!(re_ur[sd].abs() < 1e-12, "u_r must vanish on r = 0, got {}", re_ur[sd]);
             assert!(abs_ut[sd].abs() < 1e-12, "|u_theta| must vanish on r = 0 at m = 0, got {}", abs_ut[sd]);
         }
     }
+    nyx_physics::testkit::cell_fields_reproduce_the_plot_fields_mixed(&mixed_ax, &r_ax);
     let has_radiating = (1..=r_ax.solutions.len()).any(|j| {
         num_scalar(&r_ax, &format!("f im {j} (Hz)")) > 0.0 && num_scalar(&r_ax, &format!("P_pml {j} (W)")) > 0.0
     });
     assert!(has_radiating, "expected positive Im f and P_pml on axisymmetric spherical PML: {:?}", r_ax.scalars);
+}
+
+#[test]
+fn native_mixed_sms_fields_and_cell_fields_match_without_simplex_projection() {
+    use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+    use femcore::material::Library;
+    use nyx_physics::discretise_mixed;
+    use nyx_physics::testkit::cell_fields_reproduce_the_plot_fields_mixed;
+
+    // Hybrid 2D Tri (domain 1) + Quad (domain 2) strip: Order2Serendipity => Tri(6), Quad(8), stride = 8
+    let (nx_tri, nx_quad, nz) = (2usize, 2usize, 2usize);
+    let nx = nx_tri + nx_quad;
+    let (lx_phys, lx_pml, lz) = (1.0e-3, 1.0e-3, 1.0e-3);
+    let mut cm = CellMesh::<2>::new();
+    let vid = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
+    for j in 0..=nz {
+        let z = lz * (j as f64) / (nz as f64);
+        for i in 0..=nx {
+            let x = if i <= nx_tri {
+                lx_phys * (i as f64) / (nx_tri as f64)
+            } else {
+                lx_phys + lx_pml * ((i - nx_tri) as f64) / (nx_quad as f64)
+            };
+            cm.points.push([x, z]);
+        }
+    }
+    for j in 0..nz {
+        for i in 0..nx_tri {
+            let (a, b, c, d) = (vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1));
+            cm.push_cell(CellType::Tri, &[a, b, c], 1);
+            cm.push_cell(CellType::Tri, &[a, c, d], 1);
+        }
+        for i in nx_tri..nx {
+            let (a, b, c, d) = (vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1));
+            cm.push_cell(CellType::Quad, &[a, b, c, d], 2);
+        }
+    }
+    for j in 0..nz {
+        cm.push_facet(&[vid(0, j), vid(0, j + 1)], 1);
+        cm.push_facet(&[vid(nx, j), vid(nx, j + 1)], 4);
+    }
+    for i in 0..nx {
+        cm.push_facet(&[vid(i, 0), vid(i + 1, 0)], 2);
+        cm.push_facet(&[vid(i, nz), vid(i + 1, nz)], 3);
+    }
+    let mesh = Mesh::D2(cm);
+    let mixed = discretise_mixed(&mesh).expect("discretise hybrid Tri+Quad");
+    let dm = MixedLagrangeDofMap::new(&mixed, LagrangeSpace::Order2Serendipity);
+    assert_eq!(mixed.max_lagrange_nloc(dm.space), 8);
+    assert!(mixed.cell_types.contains(&CellType::Tri) && mixed.cell_types.contains(&CellType::Quad));
+
+    // 1. Static elasticity on hybrid Tri+Quad
+    let mut p_static = Problem::new(Study::Static, 2);
+    p_static.plane = Plane::Strain;
+    for dom in [1, 2] {
+        for (k, v) in [("E", 150.0e9), ("nu", 0.25), ("rho", 3000.0)] {
+            p_static.materials.set(dom, k, v);
+        }
+    }
+    p_static.bcs = vec![
+        Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true, true, true], values: [0.0; 3] } },
+        Bc { labels: vec![4], kind: BcKind::Load([1.0e5, 0.0, 0.0]) },
+    ];
+    let res_static = run(&mesh, &p_static, &Progress::new()).expect("hybrid Tri+Quad static solve");
+    assert_eq!(res_static.dofs, 2 * dm.n_dofs);
+    let sol_s = &res_static.solutions[0];
+    assert_eq!(sol_s.field("u").unwrap().values.len(), 2 * dm.n_dofs);
+    assert_eq!(sol_s.field("von Mises").unwrap().values.len(), dm.n_dofs);
+    assert_eq!(sol_s.field("S").unwrap().values.len(), 6 * dm.n_dofs);
+    cell_fields_reproduce_the_plot_fields_mixed(&mixed, &res_static);
+
+    // 2. Eigenfrequency with PML on hybrid Tri+Quad
+    let mut p_pml = Problem::new(Study::Eigenfrequency { n_modes: 2, f_search: 1.0e6 }, 2);
+    p_pml.plane = Plane::Strain;
+    for dom in [1, 2] {
+        for (k, v) in [("E", 150.0e9), ("nu", 0.25), ("rho", 3000.0)] {
+            p_pml.materials.set(dom, k, v);
+        }
+    }
+    p_pml.bcs = vec![Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true, true, true], values: [0.0; 3] } }];
+    p_pml.materials.pml.insert(
+        2,
+        Pml { x: PmlDir::Plus, strength: 2.0, order: 2.0, re: 1.0, clamp_outer: true, ..Default::default() },
+    );
+    let res_pml = run(&mesh, &p_pml, &Progress::new()).expect("hybrid Tri+Quad PML eigenfrequency");
+    assert!(!res_pml.solutions.is_empty());
+    let sol_p = &res_pml.solutions[0];
+    assert_eq!(sol_p.field("|u|").unwrap().values.len(), dm.n_dofs);
+    assert_eq!(sol_p.field("Re ux").unwrap().values.len(), dm.n_dofs);
+    assert_eq!(sol_p.field("Re uz").unwrap().values.len(), dm.n_dofs);
+    cell_fields_reproduce_the_plot_fields_mixed(&mixed, &res_pml);
+
+    // 3. Piezoelectric static on hybrid Tri+Quad (AlN)
+    let mat_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+    let lib = Library::load_dir(&mat_dir).expect("load materials library");
+    let mut an = lib.get("aluminum_nitride").unwrap().anisotropy([0.0; 3]);
+    an.permittivity_im = None;
+    an.viscosity = None;
+    let mut p_piezo = Problem::new(Study::Static, 2);
+    p_piezo.plane = Plane::Strain;
+    p_piezo.materials.aniso.insert(1, an.clone());
+    p_piezo.materials.aniso.insert(2, an);
+    p_piezo.bcs = vec![
+        Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true, true, true], values: [0.0; 3] } },
+        Bc { labels: vec![1], kind: BcKind::Ground },
+        Bc { labels: vec![4], kind: BcKind::Potential(10.0) },
+    ];
+    let res_piezo = run(&mesh, &p_piezo, &Progress::new()).expect("hybrid Tri+Quad piezo static");
+    let sol_z = &res_piezo.solutions[0];
+    assert_eq!(sol_z.field("u").unwrap().values.len(), 2 * dm.n_dofs);
+    assert_eq!(sol_z.field("phi").unwrap().values.len(), dm.n_dofs);
+    assert_eq!(sol_z.field("E").unwrap().values.len(), 2 * dm.n_dofs);
+    assert_eq!(sol_z.field("D").unwrap().values.len(), 2 * dm.n_dofs);
+    assert_eq!(sol_z.field("von Mises").unwrap().values.len(), dm.n_dofs);
+    assert_eq!(sol_z.field("S").unwrap().values.len(), 6 * dm.n_dofs);
+    cell_fields_reproduce_the_plot_fields_mixed(&mixed, &res_piezo);
 }

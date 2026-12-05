@@ -25,7 +25,7 @@ use femcore::mesh::cells::canonical_quad_face;
 use femcore::mesh::mixed::{
     cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, sorted_tri_face, FacetType, MixedDiscretisation,
 };
-use nyx_physics::{cell_fields_of, Discretisation, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult};
+use nyx_physics::{cell_fields_of, Discretisation, Mesh, Scalar, Solution, SolveResult};
 use std::collections::HashMap;
 
 /// Relative imaginary-frequency threshold below which `f.im < 0` flags an unphysical amplifying mode.
@@ -447,7 +447,7 @@ pub fn solve_lrb(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_lrb_mixed(
-    raw_mesh: &Mesh,
+    _raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
     spec: &Problem,
@@ -491,7 +491,6 @@ pub(crate) fn solve_lrb_mixed(
     let cf = cfull.submatrix(&free, &free);
     let asm = LrbAssembly { order: spec.order, d, n, kf, mf, cf, free, n_modes, f_search };
     let solved = solve_lrb_modes(&asm)?;
-    let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
 
     let mut order_idx: Vec<usize> = (0..solved.omegas.len()).collect();
     order_idx.sort_by(|&a, &b| solved.omegas[a].re.partial_cmp(&solved.omegas[b].re).unwrap());
@@ -509,7 +508,7 @@ pub(crate) fn solve_lrb_mixed(
         for (a, &dof) in asm.free.iter().enumerate() {
             u[dof] = solved.vectors[i][a];
         }
-        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, &proj, asm.order, &u);
+        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, asm.order, &u);
         let q = if f.im.abs() > 0.0 { f.re / (2.0 * f.im) } else { f64::INFINITY };
         let label = if is_amplifying {
             format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e}) [AMPLIFYING backward-wave mode]", j + 1, f.re, f.im, q)

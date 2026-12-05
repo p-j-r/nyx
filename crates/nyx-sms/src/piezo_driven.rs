@@ -31,8 +31,8 @@ use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::mesh::SimplexMesh;
 use femcore::periodic::congruence_fast;
 use nyx_physics::{
-    cell_fields_of, DiagnosticSeverity, DiagnosticWarning, DrivenPortData, FieldFrame, Mesh, MixedToSimplexProjector,
-    Scalar, Solution, SolveResult,
+    cell_fields_of, DiagnosticSeverity, DiagnosticWarning, DrivenPortData, FieldFrame, Mesh, Scalar, Solution,
+    SolveResult,
 };
 use std::f64::consts::PI;
 use std::ops::Range;
@@ -793,7 +793,7 @@ pub fn solve_piezo_driven(mesh: &SimplexMesh, spec: &Problem) -> Result<SolveRes
 
 /// Solves a coupled piezoelectric `Study::Driven` frequency sweep natively on [`MixedDiscretisation`].
 pub fn solve_piezo_driven_mixed(
-    raw_mesh: &Mesh,
+    _raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     spec: &Problem,
 ) -> Result<SolveResult, String> {
@@ -807,12 +807,9 @@ pub fn solve_piezo_driven_mixed(
     let x_full = asm.constraints.red_all.expand_with(&out.rep_x_red, &asm.constraints.terminal_lifts[0]);
     let (u_norm, p_norm, complex_mode) = normalize_and_split_mode(&x_full, &asm.constraints);
     let u_full_unscaled = asm.constraints.expand_u_full_nodes(&x_full[..asm.constraints.n_mech], c(0.0, 0.0));
-    let (simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
     let (fields, cell_fields) = push_eigen_mode_fields_mixed(
         mixed,
         &dof_map,
-        &simplex,
-        &proj,
         spec.order,
         asm.constraints.d,
         asm.constraints.n1,

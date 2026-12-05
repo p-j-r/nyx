@@ -24,7 +24,7 @@ use femcore::fem_mixed::{
     assemble_mass_mixed, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_ref_nodes,
     lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
-use femcore::fields::{gradients_at_nodes, node_average, CellFields};
+use femcore::fields::{gradients_at_nodes, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::{
     c, scatter_symmetric_batch, static_batch_cells, Csr as GenericCsr, CsrPattern, CsrRowBands, RCsr as Csr,
     StaticScatterScratch, C,
@@ -40,9 +40,7 @@ use femcore::mesh::mixed::{
 use femcore::pml::{infer_ie_curvilinear_extents, IeJacobian, StaticIeDomain, StaticIeProfile};
 use femcore::props::{CellRef, DomainTable, LinearSolver, Materials, TensorKind};
 use femcore::vvuq::{SourceField, UniformSource};
-use nyx_physics::{
-    cell_fields_of, CellField, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult,
-};
+use nyx_physics::{cell_fields_of, CellField, Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
@@ -2263,12 +2261,23 @@ fn fields_of(
     (fields, cells.map_or_else(Vec::new, |cf| cell_fields_of(&cf)))
 }
 
+/// Gathers global nodal scalar slice `vals[0..dof_map.n_dofs]` into a cell-local array padded to
+/// `stride = mixed.max_lagrange_nloc(dof_map.space)` with `f64::NAN` in inactive trailing slots `nloc..stride`.
+pub(crate) fn cell_values_mixed(dof_map: &MixedLagrangeDofMap, stride: usize, vals: &[f64]) -> Vec<f64> {
+    let nc = dof_map.cell_dof_offsets.len() - 1;
+    let mut out = vec![f64::NAN; nc * stride];
+    for mc in 0..nc {
+        for (a, &gd) in dof_map.cell_dofs(mc).iter().enumerate() {
+            out[mc * stride + a] = vals[gd];
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fields_of_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     u: &[f64],
     u_unit: &str,
     order: usize,
@@ -2285,20 +2294,26 @@ fn fields_of_mixed(
     let nc = mixed.n_cells();
     let space = dof_map.space;
     let names = femcore::section::component_names(d);
+    let stride = mixed.max_lagrange_nloc(space);
 
-    let mut fields = vec![proj.project_vector_field(mixed, dof_map, "u", u_unit, names, u, order)];
-    let mut cell_fields = Vec::new();
+    let u_comps: Vec<Vec<f64>> = (0..d).map(|k| u[k * n1..(k + 1) * n1].to_vec()).collect();
+    let mut fields = vec![Field::vector("u", u_unit, names, &u_comps)];
+    let mut cells = with_cell_fields.then(|| CellFields::new_mixed(mixed, order));
 
-    let mut m_offsets = Vec::with_capacity(nc + 1);
-    m_offsets.push(0);
-    for mc in 0..nc {
-        m_offsets.push(m_offsets[mc] + dof_map.cell_dofs(mc).len());
-    }
-    let total_cell_nodes = *m_offsets.last().unwrap();
+    let extract_voigt_component = |all: &[[f64; 6]], idx: usize| -> Vec<f64> {
+        let mut out = vec![f64::NAN; nc * stride];
+        for mc in 0..nc {
+            let nloc = dof_map.cell_dofs(mc).len();
+            for a in 0..nloc {
+                out[mc * stride + a] = all[mc * stride + a][idx];
+            }
+        }
+        out
+    };
 
     if with_stress {
-        let mut s_all = Vec::with_capacity(total_cell_nodes);
-        let mut st_all = Vec::with_capacity(total_cell_nodes);
+        let mut s_all = vec![[f64::NAN; 6]; nc * stride];
+        let mut st_all = vec![[f64::NAN; 6]; nc * stride];
         let mut vals = Vec::new();
         let mut dxi = Vec::new();
         let mut sn = Vec::new();
@@ -2308,9 +2323,12 @@ fn fields_of_mixed(
             let dom = mixed.cell_labels[mc];
             let cdofs = dof_map.cell_dofs(mc);
             let nloc = cdofs.len();
+            let base = mc * stride;
             if inactive.contains(&dom) {
-                s_all.extend(std::iter::repeat_n([0.0; 6], nloc));
-                st_all.extend(std::iter::repeat_n([0.0; 6], nloc));
+                for a in 0..nloc {
+                    s_all[base + a] = [0.0; 6];
+                    st_all[base + a] = [0.0; 6];
+                }
                 continue;
             }
             let ct = mixed.cell_type(mc);
@@ -2357,83 +2375,60 @@ fn fields_of_mixed(
             }
             let cell_stress = stress_at_nodes(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &eth_cell);
             let cell_strain = strain_at_nodes(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &eth_cell);
-            s_all.extend_from_slice(&cell_stress);
-            st_all.extend_from_slice(&cell_strain);
+            for a in 0..nloc {
+                s_all[base + a] = cell_stress[a];
+                st_all[base + a] = cell_strain[a];
+            }
         }
 
-        let vm_mixed: Vec<f64> = s_all.iter().map(von_mises).collect();
-        let vm_cf = proj.project_cell_field(mixed, space, "von Mises", "Pa", &vm_mixed, &[], &m_offsets, order);
-        fields.push(Field::scalar("von Mises", "Pa", node_average(simplex, &vm_cf.re, 1, order)));
-        if with_cell_fields {
-            cell_fields.push(vm_cf);
-
+        let mut vm_padded = vec![f64::NAN; nc * stride];
+        for mc in 0..nc {
+            let nloc = dof_map.cell_dofs(mc).len();
+            for a in 0..nloc {
+                vm_padded[mc * stride + a] = von_mises(&s_all[mc * stride + a]);
+            }
+        }
+        fields.push(Field::scalar("von Mises", "Pa", node_average_mixed(mixed, &vm_padded, 1, space)));
+        if let Some(cf) = cells.as_mut() {
+            cf.push_real("von Mises", "Pa", vm_padded);
             for (k, ax) in names.iter().enumerate() {
-                let mut uk_mixed = Vec::with_capacity(total_cell_nodes);
-                for mc in 0..nc {
-                    for &gd in dof_map.cell_dofs(mc) {
-                        uk_mixed.push(u[k * n1 + gd]);
-                    }
-                }
-                cell_fields.push(proj.project_cell_field(
-                    mixed,
-                    space,
-                    format!("u{ax}"),
-                    u_unit,
-                    &uk_mixed,
-                    &[],
-                    &m_offsets,
-                    order,
-                ));
+                cf.push_real(format!("u{ax}"), u_unit, cell_values_mixed(dof_map, stride, &u[k * n1..(k + 1) * n1]));
             }
         }
 
         let idxs: &[usize] = if d == 2 { &[0, 1, 3, 2] } else { &[0, 1, 2, 3, 4, 5] };
         for &idx in idxs {
             let sname = femcore::section::stress_name(d, idx);
-            let comp_mixed: Vec<f64> = s_all.iter().map(|x| x[idx]).collect();
-            let s_cf = proj.project_cell_field(mixed, space, sname, "Pa", &comp_mixed, &[], &m_offsets, order);
-            fields.push(Field::scalar(sname, "Pa", node_average(simplex, &s_cf.re, 1, order)));
-            if with_cell_fields {
-                cell_fields.push(s_cf);
+            let comp_padded = extract_voigt_component(&s_all, idx);
+            fields.push(Field::scalar(sname, "Pa", node_average_mixed(mixed, &comp_padded, 1, space)));
+            if let Some(cf) = cells.as_mut() {
+                cf.push_real(sname, "Pa", comp_padded);
             }
         }
         let strain_nodal: Vec<Vec<f64>> = (0..6)
             .map(|k| {
-                let comp_mixed: Vec<f64> = st_all.iter().map(|x| x[k]).collect();
-                let s_cf = proj.project_cell_field(mixed, space, "S_tmp", "m/m", &comp_mixed, &[], &m_offsets, order);
-                node_average(simplex, &s_cf.re, 1, order)
+                let comp_padded = extract_voigt_component(&st_all, k);
+                node_average_mixed(mixed, &comp_padded, 1, space)
             })
             .collect();
         fields.push(Field::vector("S", "m/m", &["xx", "yy", "zz", "xy", "yz", "xz"], &strain_nodal));
     } else {
-        if with_cell_fields {
+        if let Some(cf) = cells.as_mut() {
             for (k, ax) in names.iter().enumerate() {
-                let mut uk_mixed = Vec::with_capacity(total_cell_nodes);
-                for mc in 0..nc {
-                    for &gd in dof_map.cell_dofs(mc) {
-                        uk_mixed.push(u[k * n1 + gd]);
-                    }
-                }
-                cell_fields.push(proj.project_cell_field(
-                    mixed,
-                    space,
-                    format!("u{ax}"),
-                    u_unit,
-                    &uk_mixed,
-                    &[],
-                    &m_offsets,
-                    order,
-                ));
+                cf.push_real(format!("u{ax}"), u_unit, cell_values_mixed(dof_map, stride, &u[k * n1..(k + 1) * n1]));
             }
         }
-        let mut st_all = Vec::with_capacity(total_cell_nodes);
+        let mut st_all = vec![[f64::NAN; 6]; nc * stride];
         let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for mc in 0..nc {
             let dom = mixed.cell_labels[mc];
             let cdofs = dof_map.cell_dofs(mc);
             let nloc = cdofs.len();
+            let base = mc * stride;
             if inactive.contains(&dom) {
-                st_all.extend(std::iter::repeat_n([0.0; 6], nloc));
+                for a in 0..nloc {
+                    st_all[base + a] = [0.0; 6];
+                }
                 continue;
             }
             let ct = mixed.cell_type(mc);
@@ -2460,18 +2455,19 @@ fn fields_of_mixed(
                 }
             }
             let cell_strain = strain_at_nodes(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &[]);
-            st_all.extend_from_slice(&cell_strain);
+            for a in 0..nloc {
+                st_all[base + a] = cell_strain[a];
+            }
         }
         let strain_nodal: Vec<Vec<f64>> = (0..6)
             .map(|k| {
-                let comp_mixed: Vec<f64> = st_all.iter().map(|x| x[k]).collect();
-                let s_cf = proj.project_cell_field(mixed, space, "S_tmp", "m/m", &comp_mixed, &[], &m_offsets, order);
-                node_average(simplex, &s_cf.re, 1, order)
+                let comp_padded = extract_voigt_component(&st_all, k);
+                node_average_mixed(mixed, &comp_padded, 1, space)
             })
             .collect();
         fields.push(Field::vector("S", "m/m", &["xx", "yy", "zz", "xy", "yz", "xz"], &strain_nodal));
     }
-    (fields, cell_fields)
+    (fields, cells.map(|cf| cell_fields_of(&cf)).unwrap_or_default())
 }
 
 /// Stage 3 of the complex-frequency solid kernels (PML, Floquet, low-reflecting): the mode shape `u` over all dofs
@@ -2505,11 +2501,10 @@ pub(crate) fn complex_mode_fields(mesh: &Discretisation, order: usize, u: &[C]) 
     (fields, cells)
 }
 
-/// Stage-3 complex-frequency mode fields projected from [`MixedDiscretisation`] onto [`Discretisation`] (`SimplexMesh`).
+/// Stage-3 complex-frequency mode fields emitted directly on [`MixedDiscretisation`].
 pub(crate) fn complex_mode_fields_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    proj: &MixedToSimplexProjector,
     order: usize,
     u: &[C],
 ) -> (Vec<Field>, Vec<CellField>) {
@@ -2519,62 +2514,25 @@ pub(crate) fn complex_mode_fields_mixed(
     let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
     let scale = 1.0 / big.norm().max(1e-300);
 
-    let mut re_blocks = Vec::with_capacity(d * n1);
-    let mut im_blocks = Vec::with_capacity(d * n1);
-    for comp in 0..d {
-        for a in 0..n1 {
-            let z = u[comp * n1 + a] * rot * scale;
-            re_blocks.push(z.re);
-            im_blocks.push(z.im);
-        }
-    }
-    let re_proj = proj.project_lagrange_blocks(mixed, dof_map, &re_blocks, d, order);
-    let im_proj = proj.project_lagrange_blocks(mixed, dof_map, &im_blocks, d, order);
-    let n_out = re_proj.len() / d;
-    let mag: Vec<f64> = (0..n_out)
-        .map(|a| {
-            (0..d)
-                .map(|k| {
-                    let r0 = re_proj[k * n_out + a];
-                    let i0 = im_proj[k * n_out + a];
-                    r0 * r0 + i0 * i0
-                })
-                .sum::<f64>()
-                .sqrt()
-        })
-        .collect();
+    let mag: Vec<f64> = (0..n1).map(|a| (0..d).map(|k| u[k * n1 + a].norm_sqr()).sum::<f64>().sqrt() * scale).collect();
     let mut fields = vec![Field::scalar("|u|", "a.u.", mag)];
-
-    let mut m_offsets = Vec::with_capacity(mixed.n_cells() + 1);
-    m_offsets.push(0);
-    for mc in 0..mixed.n_cells() {
-        m_offsets.push(m_offsets[mc] + dof_map.cell_dofs(mc).len());
-    }
-    let total_nodes = *m_offsets.last().unwrap();
-    let mut cell_fields = Vec::with_capacity(d);
+    let mut cells = CellFields::new_mixed(mixed, order);
+    let stride = mixed.max_lagrange_nloc(dof_map.space);
 
     for (comp, ax) in femcore::section::component_names(d).iter().enumerate() {
-        fields.push(Field::scalar(format!("Re u{ax}"), "a.u.", re_proj[comp * n_out..(comp + 1) * n_out].to_vec()));
-        let mut re_c = Vec::with_capacity(total_nodes);
-        let mut im_c = Vec::with_capacity(total_nodes);
-        for mc in 0..mixed.n_cells() {
-            for &gd in dof_map.cell_dofs(mc) {
-                re_c.push(re_blocks[comp * n1 + gd]);
-                im_c.push(im_blocks[comp * n1 + gd]);
-            }
+        let mut re_block = Vec::with_capacity(n1);
+        let mut im_block = Vec::with_capacity(n1);
+        for a in 0..n1 {
+            let z = u[comp * n1 + a] * rot * scale;
+            re_block.push(z.re);
+            im_block.push(z.im);
         }
-        cell_fields.push(proj.project_cell_field(
-            mixed,
-            dof_map.space,
-            format!("u{ax}"),
-            "a.u.",
-            &re_c,
-            &im_c,
-            &m_offsets,
-            order,
-        ));
+        fields.push(Field::scalar(format!("Re u{ax}"), "a.u.", re_block.clone()));
+        let re_c = cell_values_mixed(dof_map, stride, &re_block);
+        let im_c = cell_values_mixed(dof_map, stride, &im_block);
+        cells.push_complex(format!("u{ax}"), "a.u.", re_c, im_c);
     }
-    (fields, cell_fields)
+    (fields, cell_fields_of(&cells))
 }
 
 /// Stage 2 of the real solid eigenfrequency kernel: the `nm` eigenpairs of `K u = w^2 M u` on the free dofs nearest the
@@ -3043,7 +3001,6 @@ fn add_mixed_mms_loads<const D: usize, S: SourceField<D>>(
 fn assemble_static_mixed_with_source<const D: usize, S: SourceField<D>>(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
     spec: &Problem,
     st: &Setup,
     ie_domains: &ResolvedIeDomains,
@@ -3056,7 +3013,7 @@ fn assemble_static_mixed_with_source<const D: usize, S: SourceField<D>>(
     if st.fixed.is_empty() && !ie_domains.has_exponential_robin() {
         return Err("a static solid problem needs a fixed boundary (otherwise it floats freely)".into());
     }
-    let (d, n1, order, thk) = (st.d, st.n1, spec.order, spec.thickness);
+    let (d, n1, thk) = (st.d, st.n1, spec.thickness);
     let n = d * n1;
     let mut f = vec![0.0; n];
     if source.is_uniform() {
@@ -3083,18 +3040,6 @@ fn assemble_static_mixed_with_source<const D: usize, S: SourceField<D>>(
         let t = match &th.source {
             ThermalSource::Uniform(tv) => vec![*tv; n1],
             ThermalSource::Imported(t) if t.len() == n1 => t.clone(),
-            ThermalSource::Imported(t) if t.len() == simplex.n_dofs(order) => {
-                let nv = dof_map.n_vertices;
-                let mut mapped = Vec::with_capacity(n1);
-                mapped.extend_from_slice(&t[..nv]);
-                if dof_map.space != LagrangeSpace::Order1 {
-                    for &(a, b) in &mixed.edges {
-                        let seid = simplex.edge_index(a, b);
-                        mapped.push(t[nv + seid]);
-                    }
-                }
-                mapped
-            }
             ThermalSource::Imported(_) => {
                 return Err("no heat-transfer result on this mesh and element order; solve Heat transfer first".into())
             }
@@ -3627,25 +3572,13 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             Err("the waveguide modes study is solved by cross_section::solve_waveguide_modes_mixed".into())
         }
         Study::Static => {
-            let (simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
-            let asm = assemble_static_mixed_with_source::<D, S>(
-                mixed,
-                &dof_map,
-                &simplex,
-                spec,
-                &st,
-                &ie_domains,
-                k,
-                source,
-            )?;
+            let asm = assemble_static_mixed_with_source::<D, S>(mixed, &dof_map, spec, &st, &ie_domains, k, source)?;
             lap(tl, "loads");
             let (u, note, diag) = solve_static_mixed(mixed, &dof_map, spec, &st, &ie_domains, &asm)?;
             lap(tl, "linear solve");
             let (fields, cell_fields) = fields_of_mixed(
                 mixed,
                 &dof_map,
-                &simplex,
-                &proj,
                 &u,
                 "m",
                 order,
@@ -3657,7 +3590,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 true,
                 spec.compute_cell_fields,
             );
-            lap(tl, "fields (gradients, stress, projection)");
+            lap(tl, "fields (gradients, stress)");
             let unorm = |i: usize| (0..d).map(|k| u[k * n1 + i] * u[k * n1 + i]).sum::<f64>().sqrt();
             let umax = (0..n1).map(unorm).fold(0.0, f64::max);
             let vmax =
@@ -3682,7 +3615,6 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             })
         }
         Study::Eigenfrequency { n_modes, f_search } => {
-            let (simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
             let mut k = k;
             let mut prestress_vm: Option<f64> = None;
             if spec.prestress {
@@ -3700,7 +3632,6 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                         let mut asm0 = assemble_static_mixed_with_source::<D, S>(
                             mixed,
                             &dof_map,
-                            &simplex,
                             spec,
                             &st,
                             &ie_domains,
@@ -3798,8 +3729,6 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 let (fields, cell_fields) = fields_of_mixed(
                     mixed,
                     &dof_map,
-                    &simplex,
-                    &proj,
                     &u,
                     "a.u.",
                     order,

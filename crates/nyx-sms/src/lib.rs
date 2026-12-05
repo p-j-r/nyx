@@ -705,13 +705,13 @@ pub fn run_prepared(
     problem.check_finite().map_err(Error::NonFinite)?;
     problem.check_study_open_domains()?;
     problem.check_electrical()?;
-    let mut result = {
+    let (mixed, mut result) = {
         let _s =
             progress::stage(format!("solving solid mechanics on a {}D mesh of {} cells", mesh.dim(), mesh.n_cells()));
         let mixed = prepared.check_and_mixed()?;
         problem.check_wafer(mixed.dim).map_err(Error::invalid)?;
         let use_mixed = !mixed.is_pure_simplex() || mixed.has_curved() || problem.has_infinite_elements();
-        if matches!(problem.study, Study::AxisymmetricEigenfrequency { .. }) {
+        let res = if matches!(problem.study, Study::AxisymmetricEigenfrequency { .. }) {
             if mixed.dim != 2 {
                 return Err(Error::invalid("the axisymmetric study needs a 2D mesh (the (r, z) half plane)"));
             }
@@ -752,9 +752,10 @@ pub fn run_prepared(
         } else {
             let d = discretise(mesh)?;
             solve_solid(&d, problem).map_err(kernel_err)?
-        }
+        };
+        (mixed, res)
     };
-    check_result_finite(&result)?;
+    check_result_finite_mixed(&result, &mixed)?;
     if !problem.compute_cell_fields {
         for sol in &mut result.solutions {
             sol.cell_fields.clear();

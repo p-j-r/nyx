@@ -856,7 +856,11 @@ pub fn run_prepared(
         }
         .map_err(Error::from_kernel)?
     };
-    check_result_finite(&result)?;
+    if use_mixed {
+        nyx_physics::check_result_finite_mixed(&result, &mixed)?;
+    } else {
+        check_result_finite(&result)?;
+    }
     if !problem.compute_cell_fields {
         for sol in &mut result.solutions {
             sol.cell_fields.clear();

@@ -13,7 +13,7 @@ use femcore::linalg::driver::eigs_complex;
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES, TRI_EDGES};
 use femcore::periodic::{congruence, match_vertices, nodal_relations, phase_factor, Reduction};
 use femcore::props::Periodic;
-use nyx_physics::{cell_fields_of, Discretisation, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult};
+use nyx_physics::{cell_fields_of, Discretisation, Mesh, Scalar, Solution, SolveResult};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
@@ -212,7 +212,7 @@ pub(crate) fn solve_floquet(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_floquet_mixed(
-    raw_mesh: &Mesh,
+    _raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
     spec: &Problem,
@@ -241,13 +241,12 @@ pub(crate) fn solve_floquet_mixed(
     let asm =
         FloquetAssembly { order: spec.order, n, nred, n_pairs: spec.periodic.len(), red, kc, mc, n_modes, f_search };
     let solved = solve_floquet_modes(&asm)?;
-    let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
     let mut solutions = Vec::new();
     let mut scalars = Vec::new();
     let mut mode_scalars = Vec::new();
     for (j, &(freq, i)) in solved.modes.iter().enumerate() {
         let u: Vec<C> = asm.red.expand(&solved.vectors[i]);
-        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, &proj, spec.order, &u);
+        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, spec.order, &u);
         solutions.push(Solution {
             label: format!("mode {}: {:.6} Hz", j + 1, freq),
             fields,

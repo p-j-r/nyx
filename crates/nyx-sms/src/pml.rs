@@ -35,7 +35,7 @@ use femcore::meshing::physics_size::{
 use femcore::periodic::{congruence, match_vertices, nodal_relations, Reduction};
 use femcore::pml::{adiabatic_loss_factor, auto_scale_params, pml_jacobian, PmlJacobian};
 use femcore::props::{CellRef, Pml, PmlCoord, PmlDir, PmlProfile, PmlStabilization};
-use nyx_physics::{cell_fields_of, Discretisation, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult};
+use nyx_physics::{cell_fields_of, Discretisation, Mesh, Scalar, Solution, SolveResult};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
@@ -1013,7 +1013,7 @@ fn mirror_upper_c(n: usize, a: &mut [C]) {
 
 /// Native mixed-cell (`Tri`/`Quad` and `Tet`/`Prism`/`Hex`) PML eigenfrequency solve.
 pub fn solve_solid_pml_mixed(
-    raw_mesh: &Mesh,
+    _raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     spec: &Problem,
 ) -> Result<SolveResult, String> {
@@ -1209,8 +1209,7 @@ pub fn solve_solid_pml_mixed(
         has_interior,
     };
     let solved = solve_pml_modes(&asm)?;
-    let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
-    let r = pml_fields_mixed(mixed, &dof_map, &proj, &asm, &solved)?;
+    let r = pml_fields_mixed(mixed, &dof_map, &asm, &solved)?;
     Ok(SolveResult { seconds: t0.elapsed().as_secs_f64(), ..r })
 }
 
@@ -1701,7 +1700,6 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
 fn pml_fields_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    proj: &MixedToSimplexProjector,
     asm: &PmlAssembly,
     solved: &PmlSolve,
 ) -> Result<SolveResult, String> {
@@ -1735,7 +1733,7 @@ fn pml_fields_mixed(
             _ => (0.0, 0.0),
         };
 
-        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, proj, order, &u);
+        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, order, &u);
         let (label, f_re) = push_pml_mode_scalars_and_label(
             j,
             raw_f,

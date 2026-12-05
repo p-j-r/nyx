@@ -433,17 +433,15 @@ fn mms_2d_plane_strain_and_stress_p1_p2_convergence_rates_and_native_quad() {
     let r_q = solve_solid_mixed_with_source(&raw_q, &mixed_q, &sp_q, &src_q).unwrap();
     let dm_q = MixedLagrangeDofMap::new(&mixed_q, LagrangeSpace::Order2Serendipity);
     let qcoords = dm_q.dof_coordinates(&mixed_q);
-    let ux_proj = r_q.solutions[0].field("u").unwrap().component(0);
-    let uz_proj = r_q.solutions[0].field("u").unwrap().component(1);
-    let simplex_q = nyx_physics::discretise(&raw_q).unwrap();
-    let sc_q = simplex_q.dof_coordinates(2);
-    let max_node_err = (0..simplex_q.n_dofs(2))
+    let ux_nat = r_q.solutions[0].field("u").unwrap().component(0);
+    let uz_nat = r_q.solutions[0].field("u").unwrap().component(1);
+    assert_eq!(ux_nat.len(), dm_q.n_dofs);
+    let max_node_err = (0..dm_q.n_dofs)
         .map(|i| {
-            let (ue, _) = mms_u_2d([sc_q[2 * i], sc_q[2 * i + 1]]);
-            (ux_proj[i] - ue[0]).hypot(uz_proj[i] - ue[1])
+            let (ue, _) = mms_u_2d([qcoords[2 * i], qcoords[2 * i + 1]]);
+            (ux_nat[i] - ue[0]).hypot(uz_nat[i] - ue[1])
         })
         .fold(0.0_f64, f64::max);
-    let _ = qcoords;
     assert!(max_node_err < 1e-4, "native Quad2 P2 MMS max error {max_node_err:.3e}");
 }
 
