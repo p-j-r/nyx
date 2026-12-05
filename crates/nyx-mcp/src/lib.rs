@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nyx_engine::commands::Access;
 use nyx_engine::guide::{self, SERVER_INSTRUCTIONS};
 use nyx_engine::Engine;
-use nyx_script::kernel::{Kernel, Step};
+use nyx_script::kernel::{Kernel, RunError, Step};
 use nyx_script::{stubs, Limits, Options};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, Stmt};
@@ -1377,7 +1377,7 @@ impl Server {
     fn answer_wait(
         &mut self,
         sname: &str,
-        r: Result<Step, String>,
+        r: Result<Step, RunError>,
         cut: Option<f64>,
     ) -> (Value, bool) {
         let (mut v, is_error) = self.answer(sname, r);
@@ -1390,7 +1390,7 @@ impl Server {
     /// Runs a script or continues the one that waits, for at most `wait`, in slices of `SLICE`. Between two slices the host's messages are looked at
     /// (`pump`): a newer `script_run` or `script_wait` or a cancellation ends the wait with the script still running (the job goes on in the
     /// engine's queue, the next `script_wait` picks it up). What was printed in every slice is kept, and a command is counted once.
-    fn drive(&mut self, sname: &str, go: Go, wait: Duration) -> Result<Step, String> {
+    fn drive(&mut self, sname: &str, go: Go, wait: Duration) -> Result<Step, RunError> {
         let started = Instant::now();
         let deadline = started + wait;
         let mut last_note = started;
@@ -1398,7 +1398,7 @@ impl Server {
         let slice = wait.min(SLICE);
         let mut r = {
             let sess = self.session_mut(sname);
-            sess.ensure_kernel()?;
+            sess.ensure_kernel().map_err(RunError::new)?;
             if matches!(go, Go::Run { .. })
                 && sess.kernel.as_ref().is_none_or(|k| k.waiting().is_none())
             {
@@ -1475,16 +1475,44 @@ impl Server {
                     o.printed = printed;
                     return Ok(Step::Done(o));
                 }
-                Err(m) => return Err(m),
+                Err(mut e) => {
+                    let incoming = std::mem::take(&mut e.printed);
+                    {
+                        let sess = self.session_mut(sname);
+                        append_bounded_printed(
+                            &mut printed,
+                            &mut sess.printed_bytes,
+                            &mut sess.printed_truncated,
+                            incoming,
+                            MCP_OUTPUT_BYTES,
+                        );
+                    }
+                    e.printed = printed;
+                    return Err(e);
+                }
             }
         }
     }
 
     /// The JSON the host gets for one answer of the kernel.
-    fn answer(&mut self, sname: &str, r: Result<Step, String>) -> (Value, bool) {
+    fn answer(&mut self, sname: &str, r: Result<Step, impl Into<RunError>>) -> (Value, bool) {
+        let r: Result<Step, RunError> = r.map_err(Into::into);
         let note = self.note.take();
         let sanitized_err = match &r {
-            Err(m) => Some(self.sanitize_error(sname, m)),
+            Err(e) => {
+                let sp: Vec<String> = e
+                    .printed
+                    .iter()
+                    .map(|l| self.sanitize_error(sname, l))
+                    .collect();
+                let msg = self.sanitize_error(sname, &e.message);
+                let combined = if sp.is_empty() {
+                    msg
+                } else {
+                    format!("{}\n{msg}", sp.join("\n"))
+                };
+                Some((combined, sp, e.calls))
+            }
             Ok(_) => None,
         };
         let sess = self.session_mut(sname);
@@ -1534,10 +1562,20 @@ impl Server {
                 }
                 (v, false)
             }
-            Err(_) => (
-                json!({ "status": "error", "message": sanitized_err.unwrap_or_default() }),
-                true,
-            ),
+            Err(_) => {
+                let (msg, sp, calls) = sanitized_err.unwrap_or_default();
+                if calls > 0 {
+                    sess.revision += 1;
+                }
+                let mut v = json!({ "status": "error", "message": msg });
+                if !sp.is_empty() {
+                    v["printed"] = json!(sp);
+                }
+                if calls > 0 {
+                    v["calls"] = json!(calls);
+                }
+                (v, true)
+            }
         };
         v["nyx"] = sess.header();
         (v, is_error)
@@ -2163,6 +2201,20 @@ mod tests {
         assert!(!sanitized.contains("/etc/passwd"), "{sanitized}");
         assert!(sanitized.contains("<restricted>"), "{sanitized}");
         assert!(sanitized.contains("https://example.com/a/b"), "{sanitized}");
+
+        let err = RunError {
+            message: format!("RuntimeError: bad path {}", s2_file.display()),
+            printed: vec!["step 1".to_string(), format!("log /etc/shadow and {}", s1_file.display())],
+            calls: 2,
+        };
+        let (ans, is_err) = server.answer("s1", Err(err));
+        assert!(is_err);
+        assert_eq!(ans["status"], json!("error"));
+        let msg_out = ans["message"].as_str().unwrap();
+        assert!(msg_out.starts_with("step 1\nlog <restricted> and model.nyx.json\nRuntimeError:"), "{msg_out}");
+        assert!(!msg_out.contains("/etc/shadow") && !msg_out.contains(s2_file.to_string_lossy().as_ref()));
+        assert_eq!(ans["printed"], json!(["step 1", "log <restricted> and model.nyx.json"]));
+        assert_eq!(ans["calls"], json!(2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

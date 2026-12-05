@@ -18,7 +18,7 @@ fn root() -> PathBuf {
     d
 }
 
-fn run(src: &str) -> Result<nyx_script::Outcome, String> {
+fn run(src: &str) -> Result<nyx_script::Outcome, nyx_script::RunError> {
     let r = root();
     let mut e = Engine::new();
     let o = Options { root: r.clone(), worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))) };
