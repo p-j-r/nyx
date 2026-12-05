@@ -11,7 +11,7 @@
 
 use crate::linalg::dense::Dense;
 use crate::linalg::linop::LinearOperator;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{axpy, dotc, norm2};
 
 /// Solves `A X = B` for dense complex matrices using `faer` partial-pivoted LU.
@@ -28,11 +28,15 @@ fn solve_dense(a: &Dense<C64>, b: &Dense<C64>) -> Option<Dense<C64>> {
 }
 
 fn norm1(a: &Dense<C64>) -> f64 {
-    (0..a.cols()).map(|j| a.col(j).iter().map(|v| v.norm()).sum::<f64>()).fold(0.0, f64::max)
+    (0..a.cols())
+        .map(|j| a.col(j).iter().map(|v| v.norm()).sum::<f64>())
+        .fold(0.0, f64::max)
 }
 
 fn lin(parts: &[(f64, &Dense<C64>)], n: usize) -> Dense<C64> {
-    Dense::from_fn(n, n, |i, j| parts.iter().map(|(c, m)| m[(i, j)].scale(*c)).sum())
+    Dense::from_fn(n, n, |i, j| {
+        parts.iter().map(|(c, m)| m[(i, j)].scale(*c)).sum()
+    })
 }
 
 /// Dense matrix exponential (scaling and squaring, Padé degree 13).
@@ -60,17 +64,39 @@ pub fn expm(a: &Dense<C64>) -> Dense<C64> {
     ];
     let theta13 = 5.371920351148152;
     let nrm = norm1(a);
-    let s = if nrm > theta13 { (nrm / theta13).log2().ceil().max(0.0) as i32 } else { 0 };
+    let s = if nrm > theta13 {
+        (nrm / theta13).log2().ceil().max(0.0) as i32
+    } else {
+        0
+    };
     let scaled = Dense::from_fn(n, n, |i, j| a[(i, j)].scale(0.5f64.powi(s)));
     let id = Dense::<C64>::identity(n);
     let a2 = scaled.matmul(&scaled);
     let a4 = a2.matmul(&a2);
     let a6 = a4.matmul(&a2);
     let u_inner = lin(&[(B[13], &a6), (B[11], &a4), (B[9], &a2)], n);
-    let u_poly = lin(&[(1.0, &a6.matmul(&u_inner)), (B[7], &a6), (B[5], &a4), (B[3], &a2), (B[1], &id)], n);
+    let u_poly = lin(
+        &[
+            (1.0, &a6.matmul(&u_inner)),
+            (B[7], &a6),
+            (B[5], &a4),
+            (B[3], &a2),
+            (B[1], &id),
+        ],
+        n,
+    );
     let u = scaled.matmul(&u_poly);
     let v_inner = lin(&[(B[12], &a6), (B[10], &a4), (B[8], &a2)], n);
-    let v = lin(&[(1.0, &a6.matmul(&v_inner)), (B[6], &a6), (B[4], &a4), (B[2], &a2), (B[0], &id)], n);
+    let v = lin(
+        &[
+            (1.0, &a6.matmul(&v_inner)),
+            (B[6], &a6),
+            (B[4], &a4),
+            (B[2], &a2),
+            (B[0], &id),
+        ],
+        n,
+    );
     let num = lin(&[(1.0, &v), (1.0, &u)], n);
     let den = lin(&[(1.0, &v), (-1.0, &u)], n);
     let mut r = solve_dense(&den, &num).expect("Padé denominator is singular");
@@ -91,7 +117,11 @@ pub struct ExpvOptions {
 
 impl Default for ExpvOptions {
     fn default() -> Self {
-        Self { m: 30, tol: 1e-10, max_steps: 10_000 }
+        Self {
+            m: 30,
+            tol: 1e-10,
+            max_steps: 10_000,
+        }
     }
 }
 
@@ -106,13 +136,24 @@ pub struct ExpvResult<T> {
 }
 
 /// `w = exp(t A) v` (`t` real, may be negative).
-pub fn expv<T: Scalar, A: LinearOperator<T> + ?Sized>(a: &A, t: f64, v: &[T], opts: &ExpvOptions) -> ExpvResult<T> {
+pub fn expv<T: Scalar, A: LinearOperator<T> + ?Sized>(
+    a: &A,
+    t: f64,
+    v: &[T],
+    opts: &ExpvOptions,
+) -> ExpvResult<T> {
     let n = a.dim();
     assert_eq!(v.len(), n);
     let beta0 = norm2(v);
     let mut w = v.to_vec();
     if beta0 == 0.0 || t == 0.0 {
-        return ExpvResult { w, steps: 0, matvecs: 0, error_estimate: 0.0, converged: true };
+        return ExpvResult {
+            w,
+            steps: 0,
+            matvecs: 0,
+            error_estimate: 0.0,
+            converged: true,
+        };
     }
     let m = opts.m.min(n.saturating_sub(1)).max(1);
     let sign = t.signum();
@@ -178,11 +219,17 @@ pub fn expv<T: Scalar, A: LinearOperator<T> + ?Sized>(a: &A, t: f64, v: &[T], op
             f = expm(&aug(tau_try));
             // φ₁(τH) e₁ is the last column of the augmented exponential (top mm entries)
             let phi_last = f[(mm - 1, mm)].norm();
-            est = if breakdown { 0.0 } else { hlast * tau_try * phi_last };
+            est = if breakdown {
+                0.0
+            } else {
+                hlast * tau_try * phi_last
+            };
             if est <= opts.tol * tau_try.max(1e-300) || shrink > 30 {
                 break;
             }
-            tau_try *= (0.9 * opts.tol * tau_try / est).powf(1.0 / (mm as f64 + 1.0)).clamp(0.2, 0.9);
+            tau_try *= (0.9 * opts.tol * tau_try / est)
+                .powf(1.0 / (mm as f64 + 1.0))
+                .clamp(0.2, 0.9);
             shrink += 1;
         }
         // w ← β V exp(τH) e₁
@@ -198,7 +245,8 @@ pub fn expv<T: Scalar, A: LinearOperator<T> + ?Sized>(a: &A, t: f64, v: &[T], op
         steps += 1;
         // next step: grow if the estimate was comfortable
         tau = if est > 0.0 {
-            (tau_try * (opts.tol * tau_try / est).powf(1.0 / (mm as f64 + 1.0)) * 0.9).clamp(tau_try, 10.0 * tau_try)
+            (tau_try * (opts.tol * tau_try / est).powf(1.0 / (mm as f64 + 1.0)) * 0.9)
+                .clamp(tau_try, 10.0 * tau_try)
         } else {
             10.0 * tau_try
         };
@@ -206,5 +254,11 @@ pub fn expv<T: Scalar, A: LinearOperator<T> + ?Sized>(a: &A, t: f64, v: &[T], op
             break;
         }
     }
-    ExpvResult { w, steps, matvecs, error_estimate: err_total, converged }
+    ExpvResult {
+        w,
+        steps,
+        matvecs,
+        error_estimate: err_total,
+        converged,
+    }
 }

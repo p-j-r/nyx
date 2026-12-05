@@ -13,7 +13,9 @@ use crate::workspace::Entry;
 /// Tolerance for a numeric term: 2 %.
 pub const TOL: f64 = 0.02;
 
-const STOP: &[&str] = &["a", "an", "the", "of", "on", "in", "and", "for", "with", "to", "from", "at", "by"];
+const STOP: &[&str] = &[
+    "a", "an", "the", "of", "on", "in", "and", "for", "with", "to", "from", "at", "by",
+];
 
 /// A word and what else it should find. `sos` is read as silicon on sapphire (SOI, silicon on insulator, is separate).
 const SYNONYMS: &[(&str, &[&str])] = &[
@@ -48,16 +50,31 @@ pub struct Query {
 
 impl Query {
     pub fn parse(text: &str) -> Query {
-        let toks: Vec<String> = text.split_whitespace().map(|t| t.trim_matches(|c: char| c == ',' || c == '"' || c == '\u{201c}' || c == '\u{201d}').to_lowercase()).filter(|t| !t.is_empty()).collect();
+        let toks: Vec<String> = text
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c: char| c == ',' || c == '"' || c == '\u{201c}' || c == '\u{201d}')
+                    .to_lowercase()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
         let mut terms = vec![];
         let mut i = 0;
         while i < toks.len() {
             let t = &toks[i];
             // "300 nm" as two tokens, or "300nm" as one
             if let Some(v) = parse_quantity(t).filter(|_| t.chars().any(|c| c.is_ascii_digit())) {
-                if t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | '-' | '+')) {
-                    if let Some(u) = toks.get(i + 1).filter(|u| parse_quantity(&format!("1{u}")).is_some()) {
-                        terms.push(Term::Number(parse_quantity(&format!("{t} {u}")).unwrap_or(v), format!("{t} {u}")));
+                if t.chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | '-' | '+'))
+                {
+                    if let Some(u) = toks
+                        .get(i + 1)
+                        .filter(|u| parse_quantity(&format!("1{u}")).is_some())
+                    {
+                        terms.push(Term::Number(
+                            parse_quantity(&format!("{t} {u}")).unwrap_or(v),
+                            format!("{t} {u}"),
+                        ));
                         i += 2;
                         continue;
                     }
@@ -97,7 +114,10 @@ fn near(a: f64, b: f64) -> bool {
 }
 
 fn physics_display_name(physics: &str, study: &str) -> &'static str {
-    match (physics.to_ascii_lowercase().as_str(), study.to_ascii_lowercase().as_str()) {
+    match (
+        physics.to_ascii_lowercase().as_str(),
+        study.to_ascii_lowercase().as_str(),
+    ) {
         ("dfs", "electrostatic") | ("electrostatics", _) => "Electrostatics",
         ("dfs", "heat_stationary" | "heat_transient") | ("heat", _) => "Heat transfer",
         ("dfs", "magnetostatic") | ("magnetostatics", _) => "Magnetostatics",
@@ -140,7 +160,10 @@ fn number_matches(e: &Experiment, v: f64) -> Option<String> {
         }
     }
     for (k, r) in &e.runs.params {
-        if (r.min <= v * (1.0 + TOL) && r.max >= v * (1.0 - TOL)) || near(r.min, v) || near(r.max, v) {
+        if (r.min <= v * (1.0 + TOL) && r.max >= v * (1.0 - TOL))
+            || near(r.min, v)
+            || near(r.max, v)
+        {
             return Some(format!("runs sweep {k} over {v:.3e}"));
         }
     }
@@ -169,7 +192,11 @@ pub fn search(q: &Query, entries: &[Entry]) -> Vec<Hit> {
         for t in &q.terms {
             match t {
                 Term::Word(w) => {
-                    let syn = SYNONYMS.iter().find(|(k, _)| k == w).map(|(_, s)| *s).unwrap_or(&[]);
+                    let syn = SYNONYMS
+                        .iter()
+                        .find(|(k, _)| k == w)
+                        .map(|(_, s)| *s)
+                        .unwrap_or(&[]);
                     if h.contains(w.as_str()) {
                         matched += 1;
                         reasons.push(w.clone());
@@ -188,13 +215,22 @@ pub fn search(q: &Query, entries: &[Entry]) -> Vec<Hit> {
         }
         let score = matched as f64 / q.terms.len() as f64;
         if matched > 0 && score >= 0.5 {
-            hits.push(Hit { index, score, reasons });
+            hits.push(Hit {
+                index,
+                score,
+                reasons,
+            });
         }
     }
     hits.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
-            .then_with(|| entries[b.index].wf.touched.cmp(&entries[a.index].wf.touched))
+            .then_with(|| {
+                entries[b.index]
+                    .wf
+                    .touched
+                    .cmp(&entries[a.index].wf.touched)
+            })
             .then_with(|| entries[b.index].wf.id.cmp(&entries[a.index].wf.id))
     });
     hits
@@ -210,7 +246,17 @@ pub struct RunHit {
 
 /// Runs whose parameters match a numeric term of `q`, in the first `limit` workflows of `hits` (reads their `runs.jsonl`).
 pub fn run_hits(q: &Query, entries: &[Entry], hits: &[Hit], limit: usize) -> Vec<RunHit> {
-    let nums: Vec<(f64, &String)> = q.terms.iter().filter_map(|t| if let Term::Number(v, s) = t { Some((*v, s)) } else { None }).collect();
+    let nums: Vec<(f64, &String)> = q
+        .terms
+        .iter()
+        .filter_map(|t| {
+            if let Term::Number(v, s) = t {
+                Some((*v, s))
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut out = vec![];
     if nums.is_empty() {
         return out;
@@ -221,7 +267,12 @@ pub fn run_hits(q: &Query, entries: &[Entry], hits: &[Hit], limit: usize) -> Vec
             let (rs, _) = crate::runs::read(&e.dir.join(&x.id).join("runs.jsonl"));
             for r in rs.iter().take(2000) {
                 if let Some((k, v)) = matching_param(r, &nums) {
-                    out.push(RunHit { index: h.index, experiment: x.id.clone(), run: r.id.clone(), what: format!("{k} {:.0} nm", v * 1e9) });
+                    out.push(RunHit {
+                        index: h.index,
+                        experiment: x.id.clone(),
+                        run: r.id.clone(),
+                        what: format!("{k} {:.0} nm", v * 1e9),
+                    });
                     if out.len() >= 12 {
                         return out;
                     }
@@ -233,7 +284,10 @@ pub fn run_hits(q: &Query, entries: &[Entry], hits: &[Hit], limit: usize) -> Vec
 }
 
 fn matching_param<'a>(r: &'a RunRecord, nums: &[(f64, &String)]) -> Option<(&'a String, f64)> {
-    r.params.iter().find(|(_, v)| nums.iter().any(|(n, _)| near(**v, *n))).map(|(k, v)| (k, *v))
+    r.params
+        .iter()
+        .find(|(_, v)| nums.iter().any(|(n, _)| near(**v, *n)))
+        .map(|(k, v)| (k, *v))
 }
 
 #[cfg(test)]
@@ -248,12 +302,35 @@ mod tests {
         let card = Card {
             physics: "Emw".into(),
             keywords: keywords.iter().map(|s| s.to_string()).collect(),
-            geometry: GeoCard { family: "2D shapes".into(), summary: "frame".into(), dims: dims.iter().map(|(n, m)| Dim { name: n.to_string(), of: "domain 1".into(), m: *m }).collect() },
+            geometry: GeoCard {
+                family: "2D shapes".into(),
+                summary: "frame".into(),
+                dims: dims
+                    .iter()
+                    .map(|(n, m)| Dim {
+                        name: n.to_string(),
+                        of: "domain 1".into(),
+                        m: *m,
+                    })
+                    .collect(),
+            },
             summary: "frame on sapphire".into(),
             ..Default::default()
         };
-        wf.experiments.push(Experiment { id: "e1".into(), title: "frame".into(), parent: None, links: vec![], spec_hash: String::new(), card, runs: Digest::default(), model: None });
-        Entry { dir: PathBuf::new(), wf }
+        wf.experiments.push(Experiment {
+            id: "e1".into(),
+            title: "frame".into(),
+            parent: None,
+            links: vec![],
+            spec_hash: String::new(),
+            card,
+            runs: Digest::default(),
+            model: None,
+        });
+        Entry {
+            dir: PathBuf::new(),
+            wf,
+        }
     }
 
     #[test]
@@ -261,24 +338,62 @@ mod tests {
         let q = Query::parse("plasmon scattering on a 300 nm SOS frame");
         assert_eq!(q.terms.len(), 5, "{:?}", q.terms);
         assert!(q.terms.contains(&Term::Number(3e-7, "300 nm".into())));
-        assert!(Query::parse("300nm").terms.contains(&Term::Number(3e-7, "300nm".into())));
-        assert_eq!(Query::parse("1550").terms, [Term::Number(1550.0, "1550".into())]);
+        assert!(Query::parse("300nm")
+            .terms
+            .contains(&Term::Number(3e-7, "300nm".into())));
+        assert_eq!(
+            Query::parse("1550").terms,
+            [Term::Number(1550.0, "1550".into())]
+        );
         let es = vec![
-            entry("Plasmon scattering, Ag disk on SOS frame", &["silicon", "sapphire"], &[("width", 3.0e-7)], &["plasmon"]),
-            entry("Nanoantenna gap sweep", &["sapphire"], &[("gap", 3.05e-7)], &["plasmon"]),
-            entry("Slot waveguide", &["silicon", "silica"], &[("gap", 1e-7)], &[]),
+            entry(
+                "Plasmon scattering, Ag disk on SOS frame",
+                &["silicon", "sapphire"],
+                &[("width", 3.0e-7)],
+                &["plasmon"],
+            ),
+            entry(
+                "Nanoantenna gap sweep",
+                &["sapphire"],
+                &[("gap", 3.05e-7)],
+                &["plasmon"],
+            ),
+            entry(
+                "Slot waveguide",
+                &["silicon", "silica"],
+                &[("gap", 1e-7)],
+                &[],
+            ),
         ];
         let hits = search(&q, &es);
-        assert_eq!(hits.iter().map(|h| h.index).collect::<Vec<_>>(), [0, 1], "the slot waveguide matches nothing");
+        assert_eq!(
+            hits.iter().map(|h| h.index).collect::<Vec<_>>(),
+            [0, 1],
+            "the slot waveguide matches nothing"
+        );
         assert!(hits[0].score > hits[1].score);
         assert!(hits[0].reasons.iter().any(|r| r.contains("300 nm")));
         // 305 nm is within 2 % of 300 nm? 1.7 %: yes
         assert!(hits[1].reasons.iter().any(|r| r.contains("gap")));
-        assert!(search(&Query::parse("sos"), &es).iter().any(|h| h.index == 0), "SOS finds silicon on sapphire through the table");
-        assert!(search(&Query::parse("soi"), &es).is_empty() || !search(&Query::parse("soi"), &es).iter().any(|h| h.index == 0 || h.index == 1), "SOI is not SOS");
+        assert!(
+            search(&Query::parse("sos"), &es)
+                .iter()
+                .any(|h| h.index == 0),
+            "SOS finds silicon on sapphire through the table"
+        );
+        assert!(
+            search(&Query::parse("soi"), &es).is_empty()
+                || !search(&Query::parse("soi"), &es)
+                    .iter()
+                    .any(|h| h.index == 0 || h.index == 1),
+            "SOI is not SOS"
+        );
         assert!(search(&Query::parse(""), &es).is_empty());
         let u = q.understood().join(" | ");
-        assert!(u.contains("size 300 nm") && u.contains("sos (also silicon on sapphire"), "{u}");
+        assert!(
+            u.contains("size 300 nm") && u.contains("sos (also silicon on sapphire"),
+            "{u}"
+        );
     }
 
     #[test]
@@ -320,13 +435,55 @@ mod tests {
         e6.wf.experiments[0].card.study = "modes".into();
 
         let es = vec![e1, e2, e3, e4, e5, e6];
-        assert_eq!(search(&Query::parse("Electrostatics"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [0]);
-        assert_eq!(search(&Query::parse("Heat transfer"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [1]);
-        assert_eq!(search(&Query::parse("Magnetostatics"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [2]);
-        assert_eq!(search(&Query::parse("Electrical conduction"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [3]);
-        assert_eq!(search(&Query::parse("Solid mechanics"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [4]);
-        assert_eq!(search(&Query::parse("EM waves"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [5]);
-        assert_eq!(search(&Query::parse("eigenfrequency"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [4]);
+        assert_eq!(
+            search(&Query::parse("Electrostatics"), &es)
+                .iter()
+                .map(|h| h.index)
+                .collect::<Vec<_>>(),
+            [0]
+        );
+        assert_eq!(
+            search(&Query::parse("Heat transfer"), &es)
+                .iter()
+                .map(|h| h.index)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(
+            search(&Query::parse("Magnetostatics"), &es)
+                .iter()
+                .map(|h| h.index)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        assert_eq!(
+            search(&Query::parse("Electrical conduction"), &es)
+                .iter()
+                .map(|h| h.index)
+                .collect::<Vec<_>>(),
+            [3]
+        );
+        assert_eq!(
+            search(&Query::parse("Solid mechanics"), &es)
+                .iter()
+                .map(|h| h.index)
+                .collect::<Vec<_>>(),
+            [4]
+        );
+        assert_eq!(
+            search(&Query::parse("EM waves"), &es)
+                .iter()
+                .map(|h| h.index)
+                .collect::<Vec<_>>(),
+            [5]
+        );
+        assert_eq!(
+            search(&Query::parse("eigenfrequency"), &es)
+                .iter()
+                .map(|h| h.index)
+                .collect::<Vec<_>>(),
+            [4]
+        );
 
         // Equal score and equal timestamp tie-break deterministically by descending wf.id regardless of input order
         let mut t1 = entry("Shared title", &[], &[], &[]);

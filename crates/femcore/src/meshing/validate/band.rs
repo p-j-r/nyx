@@ -32,7 +32,11 @@ pub fn rcm(adj: &[Vec<u32>]) -> Vec<u32> {
         queue.push_back(root);
         while let Some(u) = queue.pop_front() {
             order.push(u as u32);
-            let mut nb: Vec<u32> = adj[u].iter().cloned().filter(|&v| !visited[v as usize]).collect();
+            let mut nb: Vec<u32> = adj[u]
+                .iter()
+                .cloned()
+                .filter(|&v| !visited[v as usize])
+                .collect();
             nb.sort_by_key(|&v| (deg[v as usize], v));
             for v in nb {
                 if !visited[v as usize] {
@@ -82,7 +86,11 @@ pub struct BandMatrix {
 
 impl BandMatrix {
     pub fn new(n: usize, bw: usize) -> Self {
-        BandMatrix { n, bw, data: vec![ZERO; n * (2 * bw + 1)] }
+        BandMatrix {
+            n,
+            bw,
+            data: vec![ZERO; n * (2 * bw + 1)],
+        }
     }
 
     pub fn bandwidth(&self) -> usize {
@@ -90,7 +98,11 @@ impl BandMatrix {
     }
 
     fn idx(&self, i: usize, j: usize) -> usize {
-        debug_assert!(j + self.bw >= i && j <= i + self.bw, "entry ({i},{j}) outside band {}", self.bw);
+        debug_assert!(
+            j + self.bw >= i && j <= i + self.bw,
+            "entry ({i},{j}) outside band {}",
+            self.bw
+        );
         i * (2 * self.bw + 1) + (j + self.bw - i)
     }
 
@@ -100,7 +112,11 @@ impl BandMatrix {
     }
 
     pub fn get(&self, i: usize, j: usize) -> C64 {
-        if j + self.bw < i || j > i + self.bw { ZERO } else { self.data[self.idx(i, j)] }
+        if j + self.bw < i || j > i + self.bw {
+            ZERO
+        } else {
+            self.data[self.idx(i, j)]
+        }
     }
 
     /// `y = A x`.
@@ -127,12 +143,17 @@ impl BandMatrix {
 
     /// LU factorisation (no pivoting) that can be reused for several right-hand sides.
     pub fn factor(&self) -> Result<BandLu, String> {
-        let mut a = BandMatrix { n: self.n, bw: self.bw, data: self.data.clone() };
+        let mut a = BandMatrix {
+            n: self.n,
+            bw: self.bw,
+            data: self.data.clone(),
+        };
         let (n, bw) = (a.n, a.bw);
         for k in 0..n {
             let piv = a.data[a.idx(k, k)];
-            let scale =
-                (k.saturating_sub(bw)..=(k + bw).min(n - 1)).map(|j| a.data[a.idx(k, j)].abs()).fold(0.0, f64::max);
+            let scale = (k.saturating_sub(bw)..=(k + bw).min(n - 1))
+                .map(|j| a.data[a.idx(k, j)].abs())
+                .fold(0.0, f64::max);
             if piv.abs() <= 1e-14 * scale || piv.abs() == 0.0 {
                 return Err(format!("tiny pivot at row {k}"));
             }
@@ -160,8 +181,18 @@ impl BandMatrix {
     pub fn solve(&self, b: &[C64]) -> Result<(Vec<C64>, f64), String> {
         let x = self.factor()?.solve(b);
         let r = self.mul_vec(&x);
-        let num: f64 = r.iter().zip(b).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt();
-        let den: f64 = b.iter().map(|q| q.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
+        let num: f64 = r
+            .iter()
+            .zip(b)
+            .map(|(p, q)| (*p - *q).norm_sqr())
+            .sum::<f64>()
+            .sqrt();
+        let den: f64 = b
+            .iter()
+            .map(|q| q.norm_sqr())
+            .sum::<f64>()
+            .sqrt()
+            .max(1e-300);
         Ok((x, num / den))
     }
 }
@@ -246,7 +277,9 @@ mod tests {
         let mut a = BandMatrix::new(n, bw);
         let mut s = 12345u64;
         let mut rnd = || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((s >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
         };
         for i in 0..n {
@@ -258,7 +291,9 @@ mod tests {
                 a.add(i, j, v);
             }
         }
-        let xs: Vec<C64> = (0..n).map(|i| C64::new((i as f64).sin(), (i as f64 * 0.3).cos())).collect();
+        let xs: Vec<C64> = (0..n)
+            .map(|i| C64::new((i as f64).sin(), (i as f64 * 0.3).cos()))
+            .collect();
         let b = a.mul_vec(&xs);
         let (x, res) = a.solve(&b).unwrap();
         assert!(res < 1e-12);

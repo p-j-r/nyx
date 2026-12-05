@@ -11,8 +11,16 @@ use serde_json::Value;
 
 /// The card of a spec the store cannot read: its title, if it has one.
 pub fn plain(spec: &Value) -> Card {
-    let title = spec.get("title").and_then(Value::as_str).unwrap_or("untitled");
-    Card { summary: title.to_string(), keywords: title.split_whitespace().map(|w| w.to_lowercase()).collect(), geometry: GeoCard::default(), ..Card::default() }
+    let title = spec
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("untitled");
+    Card {
+        summary: title.to_string(),
+        keywords: title.split_whitespace().map(|w| w.to_lowercase()).collect(),
+        geometry: GeoCard::default(),
+        ..Card::default()
+    }
 }
 
 #[cfg(test)]

@@ -44,13 +44,19 @@ pub(crate) struct ScratchLease<'a, S> {
 impl<S> ScratchPool<S> {
     pub(crate) fn new(make: impl Fn() -> S + Send + Sync + 'static) -> Self {
         let initial = make();
-        Self { pool: Mutex::new(vec![initial]), make: Box::new(make) }
+        Self {
+            pool: Mutex::new(vec![initial]),
+            make: Box::new(make),
+        }
     }
 
     pub(crate) fn borrow(&self) -> ScratchLease<'_, S> {
         let existing = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let val = existing.unwrap_or_else(|| (self.make)());
-        ScratchLease { pool: self, val: Some(val) }
+        ScratchLease {
+            pool: self,
+            val: Some(val),
+        }
     }
 }
 
@@ -59,21 +65,29 @@ impl<S> Deref for ScratchLease<'_, S> {
 
     #[inline]
     fn deref(&self) -> &S {
-        self.val.as_ref().expect("scratch lease must contain a value")
+        self.val
+            .as_ref()
+            .expect("scratch lease must contain a value")
     }
 }
 
 impl<S> DerefMut for ScratchLease<'_, S> {
     #[inline]
     fn deref_mut(&mut self) -> &mut S {
-        self.val.as_mut().expect("scratch lease must contain a value")
+        self.val
+            .as_mut()
+            .expect("scratch lease must contain a value")
     }
 }
 
 impl<S> Drop for ScratchLease<'_, S> {
     fn drop(&mut self) {
         if let Some(val) = self.val.take() {
-            self.pool.pool.lock().unwrap_or_else(|e| e.into_inner()).push(val);
+            self.pool
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(val);
         }
     }
 }
@@ -165,10 +179,20 @@ impl<T: FaerScalar> Amg<T> {
         let dims: Vec<usize> = raw_levels.iter().map(|l| l.a.nrows()).collect();
         let scratch = ScratchPool::new(move || {
             dims.iter()
-                .map(|&n| Scratch { rhs: vec![T::ZERO; n], x: vec![T::ZERO; n], res: vec![T::ZERO; n], tmp: vec![T::ZERO; n] })
+                .map(|&n| Scratch {
+                    rhs: vec![T::ZERO; n],
+                    x: vec![T::ZERO; n],
+                    res: vec![T::ZERO; n],
+                    tmp: vec![T::ZERO; n],
+                })
                 .collect()
         });
-        Ok(Self { levels: raw_levels, coarse, scratch, opts })
+        Ok(Self {
+            levels: raw_levels,
+            coarse,
+            scratch,
+            opts,
+        })
     }
 
     pub fn stats(&self) -> AmgStats {
@@ -176,7 +200,11 @@ impl<T: FaerScalar> Amg<T> {
         let level_nnz: Vec<usize> = self.levels.iter().map(|l| l.a.nnz()).collect();
         let denom = level_nnz.first().copied().unwrap_or(1).max(1) as f64;
         let operator_complexity = level_nnz.iter().sum::<usize>() as f64 / denom;
-        AmgStats { level_sizes, level_nnz, operator_complexity }
+        AmgStats {
+            level_sizes,
+            level_nnz,
+            operator_complexity,
+        }
     }
 
     fn cycle(&self, lvl: usize, sc: &mut [Scratch<T>]) {
@@ -257,36 +285,75 @@ impl<T: FaerScalar> DevicePreconditioner<CpuVec<T>> for Amg<T> {
     }
 }
 
-fn build_hierarchy<T: Scalar>(a: &Csr<T>, opts: &AmgOptions, compute_lmax: bool) -> Result<Vec<Level<T>>, SolverError> {
+fn build_hierarchy<T: Scalar>(
+    a: &Csr<T>,
+    opts: &AmgOptions,
+    compute_lmax: bool,
+) -> Result<Vec<Level<T>>, SolverError> {
     if a.values().iter().any(|v| !v.is_finite()) {
-        return Err(SolverError::InvalidArgument("AMG matrix contains non-finite entries"));
+        return Err(SolverError::InvalidArgument(
+            "AMG matrix contains non-finite entries",
+        ));
     }
     let mut levels: Vec<Level<T>> = Vec::new();
     let mut cur = a.clone();
     let mut nullvec = vec![1.0f64; a.nrows()];
     loop {
         let n = cur.nrows();
-        let inv_diag: Vec<T> =
-            cur.diagonal().into_iter().map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d }).collect();
+        let inv_diag: Vec<T> = cur
+            .diagonal()
+            .into_iter()
+            .map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d })
+            .collect();
         if n <= opts.max_coarse || levels.len() + 1 >= opts.max_levels {
-            levels.push(Level { a: cur, inv_diag, lmax: 1.0, p: None, r: None });
+            levels.push(Level {
+                a: cur,
+                inv_diag,
+                lmax: 1.0,
+                p: None,
+                r: None,
+            });
             break;
         }
         let agg = aggregate(&cur, opts.theta);
         let nagg = agg.iter().copied().max().map_or(0, |m| m + 1);
         if nagg == 0 || nagg >= n {
-            levels.push(Level { a: cur, inv_diag, lmax: 1.0, p: None, r: None });
+            levels.push(Level {
+                a: cur,
+                inv_diag,
+                lmax: 1.0,
+                p: None,
+                r: None,
+            });
             break;
         }
-        let lmax = if compute_lmax { estimate_dinv_a_spectral_radius(&cur, &inv_diag) } else { 1.0 };
+        let lmax = if compute_lmax {
+            estimate_dinv_a_spectral_radius(&cur, &inv_diag)
+        } else {
+            1.0
+        };
         let (p_tent, coarse_null) = tentative_prolongator(&agg, nagg, &nullvec)?;
-        let p = if opts.smooth_prolongator { smooth(&cur, &inv_diag, &p_tent)? } else { p_tent };
+        let p = if opts.smooth_prolongator {
+            smooth(&cur, &inv_diag, &p_tent)?
+        } else {
+            p_tent
+        };
         let r = {
             let t = p.transpose();
-            if opts.hermitian { t.map(|v| v.conj()) } else { t }
+            if opts.hermitian {
+                t.map(|v| v.conj())
+            } else {
+                t
+            }
         };
         let coarse = r.matmul(&cur.matmul(&p));
-        levels.push(Level { a: cur, inv_diag, lmax, p: Some(p), r: Some(r) });
+        levels.push(Level {
+            a: cur,
+            inv_diag,
+            lmax,
+            p: Some(p),
+            r: Some(r),
+        });
         cur = coarse;
         nullvec = coarse_null;
     }
@@ -314,7 +381,11 @@ pub fn estimate_dinv_a_spectral_radius<T: Scalar>(a: &Csr<T>, inv_diag: &[T]) ->
         .iter()
         .map(|&d| {
             let s = d.sqrt_principal();
-            if s.is_finite() { s } else { T::from_f64(d.modulus().sqrt()) }
+            if s.is_finite() {
+                s
+            } else {
+                T::from_f64(d.modulus().sqrt())
+            }
         })
         .collect();
     let mut v = random_vector::<T>(n, 0xC4EB_5EED);
@@ -331,7 +402,11 @@ pub fn estimate_dinv_a_spectral_radius<T: Scalar>(a: &Csr<T>, inv_diag: &[T]) ->
         par::for_chunks_mut(&mut sv, CHUNK, par, |c, svc| {
             let s = c * CHUNK;
             let len = svc.len();
-            for (( dst, &vi), &si) in svc.iter_mut().zip(&v[s..s + len]).zip(&inv_sqrt[s..s + len]) {
+            for ((dst, &vi), &si) in svc
+                .iter_mut()
+                .zip(&v[s..s + len])
+                .zip(&inv_sqrt[s..s + len])
+            {
                 *dst = si * vi;
             }
         });
@@ -418,7 +493,13 @@ pub(crate) fn chebyshev_smooth<T: Scalar>(
 }
 
 /// One Gauss–Seidel sweep (`forward` or backward) for `A x = b`, in place on `x`.
-pub(crate) fn gauss_seidel<T: Scalar>(a: &Csr<T>, inv_diag: &[T], b: &[T], x: &mut [T], forward: bool) {
+pub(crate) fn gauss_seidel<T: Scalar>(
+    a: &Csr<T>,
+    inv_diag: &[T],
+    b: &[T],
+    x: &mut [T],
+    forward: bool,
+) {
     let n = a.nrows();
     let mut sweep = |i: usize| {
         let (cols, vals) = a.row(i);
@@ -482,7 +563,10 @@ impl CsrF32 {
             let ip = &self.indptr[start..=start + yc.len()];
             for (yi, w) in yc.iter_mut().zip(ip.windows(2)) {
                 let mut s = 0.0f32;
-                for (&col, &val) in self.indices[w[0]..w[1]].iter().zip(&self.values[w[0]..w[1]]) {
+                for (&col, &val) in self.indices[w[0]..w[1]]
+                    .iter()
+                    .zip(&self.values[w[0]..w[1]])
+                {
                     s += val * x[col as usize];
                 }
                 *yi = s;
@@ -491,7 +575,13 @@ impl CsrF32 {
     }
 }
 
-pub(crate) fn gauss_seidel_f32(a: &CsrF32, inv_diag: &[f32], b: &[f32], x: &mut [f32], forward: bool) {
+pub(crate) fn gauss_seidel_f32(
+    a: &CsrF32,
+    inv_diag: &[f32],
+    b: &[f32],
+    x: &mut [f32],
+    forward: bool,
+) {
     let n = a.nrows;
     let mut sweep = |i: usize| {
         let (cols, vals) = a.row(i);
@@ -653,7 +743,12 @@ impl AmgF32 {
         let dims: Vec<usize> = levels.iter().map(|l| l.a.nrows).collect();
         let scratch = ScratchPool::new(move || {
             dims.iter()
-                .map(|&n| ScratchF32 { rhs: vec![0.0; n], x: vec![0.0; n], res: vec![0.0; n], tmp: vec![0.0; n] })
+                .map(|&n| ScratchF32 {
+                    rhs: vec![0.0; n],
+                    x: vec![0.0; n],
+                    res: vec![0.0; n],
+                    tmp: vec![0.0; n],
+                })
                 .collect()
         });
         let coarse_buf = ScratchPool::new(move || vec![0.0; n_coarse]);
@@ -672,7 +767,12 @@ impl AmgF32 {
     pub fn new_chebyshev(a: &Csr<f64>, degree: usize) -> Result<Self, SolverError> {
         Self::new(
             a,
-            AmgOptions { smoother: SmootherKind::Chebyshev { degree: degree.max(1) }, ..Default::default() },
+            AmgOptions {
+                smoother: SmootherKind::Chebyshev {
+                    degree: degree.max(1),
+                },
+                ..Default::default()
+            },
         )
     }
 
@@ -685,7 +785,11 @@ impl AmgF32 {
         let level_nnz: Vec<usize> = self.levels.iter().map(|l| l.a.nnz()).collect();
         let denom = level_nnz.first().copied().unwrap_or(1).max(1) as f64;
         let operator_complexity = level_nnz.iter().sum::<usize>() as f64 / denom;
-        AmgStats { level_sizes, level_nnz, operator_complexity }
+        AmgStats {
+            level_sizes,
+            level_nnz,
+            operator_complexity,
+        }
     }
 
     #[cfg(feature = "gpu")]
@@ -830,14 +934,20 @@ fn aggregate<T: Scalar>(a: &Csr<T>, theta: f64) -> Vec<usize> {
     let rowmax: Vec<f64> = (0..n)
         .map(|i| {
             let (cols, vals) = a.row(i);
-            cols.iter().zip(vals).filter(|&(&j, _)| j as usize != i).map(|(_, v)| v.modulus()).fold(0.0, f64::max)
+            cols.iter()
+                .zip(vals)
+                .filter(|&(&j, _)| j as usize != i)
+                .map(|(_, v)| v.modulus())
+                .fold(0.0, f64::max)
         })
         .collect();
     let strong = |i: usize| -> Vec<(usize, f64)> {
         let (cols, vals) = a.row(i);
         cols.iter()
             .zip(vals)
-            .filter(|&(&j, v)| j as usize != i && v.modulus() > 0.0 && v.modulus() >= theta * rowmax[i])
+            .filter(|&(&j, v)| {
+                j as usize != i && v.modulus() > 0.0 && v.modulus() >= theta * rowmax[i]
+            })
             .map(|(&j, v)| (j as usize, v.modulus()))
             .collect()
     };
@@ -869,8 +979,10 @@ fn aggregate<T: Scalar>(a: &Csr<T>, theta: f64) -> Vec<usize> {
             if agg[i] != NONE {
                 continue;
             }
-            if let Some(&(j, _)) =
-                nbrs[i].iter().filter(|&&(j, _)| snapshot[j] != NONE).max_by(|x, y| x.1.total_cmp(&y.1))
+            if let Some(&(j, _)) = nbrs[i]
+                .iter()
+                .filter(|&&(j, _)| snapshot[j] != NONE)
+                .max_by(|x, y| x.1.total_cmp(&y.1))
             {
                 agg[i] = snapshot[j];
                 changed = true;
@@ -891,7 +1003,11 @@ fn aggregate<T: Scalar>(a: &Csr<T>, theta: f64) -> Vec<usize> {
 
 /// `P_tent` with columns normalised per aggregate for the near-null-space vector `b`; also
 /// returns the coarse near-null-space vector (the aggregate norms).
-fn tentative_prolongator<T: Scalar>(agg: &[usize], nagg: usize, b: &[f64]) -> Result<(Csr<T>, Vec<f64>), SolverError> {
+fn tentative_prolongator<T: Scalar>(
+    agg: &[usize],
+    nagg: usize,
+    b: &[f64],
+) -> Result<(Csr<T>, Vec<f64>), SolverError> {
     let mut nrm = vec![0.0f64; nagg];
     for (i, &g) in agg.iter().enumerate() {
         nrm[g] += b[i] * b[i];
@@ -902,8 +1018,15 @@ fn tentative_prolongator<T: Scalar>(agg: &[usize], nagg: usize, b: &[f64]) -> Re
     let n = agg.len();
     let indptr: Vec<usize> = (0..=n).collect();
     let indices: Vec<u32> = agg.iter().map(|&g| g as u32).collect();
-    let values: Vec<T> =
-        (0..n).map(|i| T::from_f64(if nrm[agg[i]] > 0.0 { b[i] / nrm[agg[i]] } else { 0.0 })).collect();
+    let values: Vec<T> = (0..n)
+        .map(|i| {
+            T::from_f64(if nrm[agg[i]] > 0.0 {
+                b[i] / nrm[agg[i]]
+            } else {
+                0.0
+            })
+        })
+        .collect();
     let p = Csr::try_new(n, nagg, indptr, indices, values)
         .map_err(|_| SolverError::InvalidArgument("failed to construct tentative prolongator"))?;
     Ok((p, nrm))
@@ -929,7 +1052,9 @@ fn smooth<T: Scalar>(a: &Csr<T>, inv_diag: &[T], p_tent: &Csr<T>) -> Result<Csr<
         (0..n)
             .flat_map(|i| {
                 let (_, v) = ap.row(i);
-                v.iter().map(move |x| *x * inv_diag[i].scale(-omega)).collect::<Vec<_>>()
+                v.iter()
+                    .map(move |x| *x * inv_diag[i].scale(-omega))
+                    .collect::<Vec<_>>()
             })
             .collect(),
     )
@@ -951,6 +1076,11 @@ pub fn shifted_laplacian_operator<T: Scalar>(
     let shift = beta.scale(-k2);
     match mass {
         Some(m) => Csr::axpby(crate::linalg::scalar::C64::ONE, &kc, shift, &m.to_complex()),
-        None => Csr::axpby(crate::linalg::scalar::C64::ONE, &kc, shift, &Csr::identity(k.nrows())),
+        None => Csr::axpby(
+            crate::linalg::scalar::C64::ONE,
+            &kc,
+            shift,
+            &Csr::identity(k.nrows()),
+        ),
     }
 }

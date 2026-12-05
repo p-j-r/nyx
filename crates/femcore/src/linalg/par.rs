@@ -47,7 +47,9 @@ where
     if parallel && data.len() > chunk {
         use rayon::prelude::*;
         ensure_pool();
-        data.par_chunks_mut(chunk).enumerate().for_each(|(i, c)| f(i, c));
+        data.par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(i, c)| f(i, c));
         return;
     }
     for (i, c) in data.chunks_mut(chunk).enumerate() {
@@ -100,8 +102,17 @@ unsafe impl<T: Send> Sync for RawCols<'_, T> {}
 impl<'a, T> RawCols<'a, T> {
     pub(crate) fn new(data: &'a mut [T], n: usize, ncols: usize) -> Self {
         let total = n.checked_mul(ncols).expect("RawCols size overflow");
-        assert!(data.len() >= total, "RawCols buffer too short: {} < {total}", data.len());
-        Self { ptr: data.as_mut_ptr(), n, ncols, _marker: std::marker::PhantomData }
+        assert!(
+            data.len() >= total,
+            "RawCols buffer too short: {} < {total}",
+            data.len()
+        );
+        Self {
+            ptr: data.as_mut_ptr(),
+            n,
+            ncols,
+            _marker: std::marker::PhantomData,
+        }
     }
 
     /// Mutable tile `start..end` of column `c` with release bounds checks.

@@ -589,10 +589,7 @@ fn fill_v4_u8<'a>(ds: &'a mut DatasetBuilder, data: &[u8], layout: FieldStorageL
     ds
 }
 
-fn packable_record_cell_fields(
-    r: &PhysicsResultRecord,
-    n_cells: usize,
-) -> Option<(usize, Vec<PackedComponentMeta>)> {
+fn packable_record_cell_fields(r: &PhysicsResultRecord, n_cells: usize) -> Option<(usize, Vec<PackedComponentMeta>)> {
     if r.solutions.is_empty() || n_cells == 0 {
         return None;
     }

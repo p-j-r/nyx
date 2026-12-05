@@ -1,7 +1,7 @@
 use crate::linalg::linop::LinearOperator;
 use crate::linalg::scalar::Scalar;
 use crate::progress;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 /// Panic payload that carries a cancel out of the library's loops (the operator trait has no way to return an error).
 pub(super) struct CancelUnwind;

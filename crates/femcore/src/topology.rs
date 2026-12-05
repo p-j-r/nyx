@@ -67,7 +67,10 @@ impl HelmholtzFilter {
         design_domains: Option<&[i32]>,
     ) -> Result<Self, String> {
         if mesh.dim != 2 && mesh.dim != 3 {
-            return Err(format!("HelmholtzFilter requires a 2D or 3D mesh, got dim = {}", mesh.dim));
+            return Err(format!(
+                "HelmholtzFilter requires a 2D or 3D mesh, got dim = {}",
+                mesh.dim
+            ));
         }
         if !filter_radius.is_finite() || filter_radius < 0.0 {
             return Err(format!(
@@ -93,7 +96,9 @@ impl HelmholtzFilter {
         for &c in &design_cells {
             let v_vol = geo.vol[c];
             if !v_vol.is_finite() || v_vol <= 0.0 {
-                return Err(format!("cell {c} has non-positive or non-finite volume {v_vol}"));
+                return Err(format!(
+                    "cell {c} has non-positive or non-finite volume {v_vol}"
+                ));
             }
             cell_volumes.push(v_vol);
             for &vid in mesh.cell(c) {
@@ -106,7 +111,10 @@ impl HelmholtzFilter {
         let mut global_to_local = vec![usize::MAX; mesh.n_points()];
         for (li, &gv) in active_verts.iter().enumerate() {
             if gv >= global_to_local.len() {
-                return Err(format!("vertex {gv} out of bounds for {} points", mesh.n_points()));
+                return Err(format!(
+                    "vertex {gv} out of bounds for {} points",
+                    mesh.n_points()
+                ));
             }
             global_to_local[gv] = li;
         }
@@ -292,7 +300,11 @@ impl HelmholtzFilter {
 
     /// Scatters a design-cell vector (`len == n_design_cells`) onto all `n_mesh_cells` cells,
     /// filling non-design cells with `default_val`.
-    pub fn scatter_to_mesh(&self, design_vals: &[f64], default_val: f64) -> Result<Vec<f64>, String> {
+    pub fn scatter_to_mesh(
+        &self,
+        design_vals: &[f64],
+        default_val: f64,
+    ) -> Result<Vec<f64>, String> {
         if design_vals.len() != self.design_cells.len() {
             return Err(format!(
                 "scatter_to_mesh expected {} values, got {}",
@@ -439,13 +451,20 @@ pub fn optical_eps_interpolate(
     mode: OpticalInterpMode,
 ) -> (C64, C64) {
     let eval_refractive = |damping_floor: f64| -> (C64, C64) {
-        let loss_sign = if eps_void.im > 0.0 || eps_solid.im > 0.0 { 1.0 } else { -1.0 };
+        let loss_sign = if eps_void.im > 0.0 || eps_solid.im > 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
         let n0 = passive_sqrt_eps(eps_void, loss_sign);
         let n1 = passive_sqrt_eps(eps_solid, loss_sign);
         let dn_lin = n1 - n0;
         let damp = loss_sign * damping_floor.max(0.0) * 4.0 * rho_bar * (1.0 - rho_bar);
         let ddamp = loss_sign * damping_floor.max(0.0) * 4.0 * (1.0 - 2.0 * rho_bar);
-        let n_eff = C64::new(n0.re + rho_bar * dn_lin.re, n0.im + rho_bar * dn_lin.im + damp);
+        let n_eff = C64::new(
+            n0.re + rho_bar * dn_lin.re,
+            n0.im + rho_bar * dn_lin.im + damp,
+        );
         let dn_eff = C64::new(dn_lin.re, dn_lin.im + ddamp);
         let eps = n_eff * n_eff;
         let deps = C64::new(2.0, 0.0) * n_eff * dn_eff;
@@ -465,7 +484,10 @@ pub fn optical_eps_interpolate(
             (C64::new(re, im), C64::new(dre, dim))
         }
         OpticalInterpMode::RefractiveIndex { damping_floor } => eval_refractive(damping_floor),
-        OpticalInterpMode::Auto { penalty, damping_floor } => {
+        OpticalInterpMode::Auto {
+            penalty,
+            damping_floor,
+        } => {
             let v_abs = (eps_void.re * eps_void.re + eps_void.im * eps_void.im).sqrt();
             let s_abs = (eps_solid.re * eps_solid.re + eps_solid.im * eps_solid.im).sqrt();
             let is_metallic_or_lossy = eps_void.re <= 0.0
@@ -475,7 +497,10 @@ pub fn optical_eps_interpolate(
             if is_metallic_or_lossy {
                 let floor = if damping_floor > 0.0 {
                     damping_floor
-                } else if eps_void.re * eps_solid.re <= 0.0 && eps_void.im == 0.0 && eps_solid.im == 0.0 {
+                } else if eps_void.re * eps_solid.re <= 0.0
+                    && eps_void.im == 0.0
+                    && eps_solid.im == 0.0
+                {
                     0.25
                 } else {
                     0.0
@@ -570,10 +595,14 @@ pub fn compute_shape_velocity(
     let simplex = mesh.discretise()?;
     let dim = simplex.dim;
     let Some(p0) = eval0.scene().env.get(param_name) else {
-        return Err(format!("geometry parameter '{param_name}' was not found in model parameters"));
+        return Err(format!(
+            "geometry parameter '{param_name}' was not found in model parameters"
+        ));
     };
     if !p0.is_finite() {
-        return Err(format!("geometry parameter '{param_name}' has non-finite value {p0}"));
+        return Err(format!(
+            "geometry parameter '{param_name}' has non-finite value {p0}"
+        ));
     }
 
     let diag = eval0.bounds().diagonal().max(1e-9);
@@ -588,17 +617,19 @@ pub fn compute_shape_velocity(
         .max(1e-36);
     let h_min = min_vol.powf(1.0 / dim as f64);
     let scale = p0.abs().max(h_min).max(diag * 1e-3).max(1e-9);
-    let dp = (rel * scale).min(0.05 * h_min.max(1e-12)).max(1e-12 * scale.max(1.0));
+    let dp = (rel * scale)
+        .min(0.05 * h_min.max(1e-12))
+        .max(1e-12 * scale.max(1.0));
 
     let mut ev_cache = Evaluator::new();
     let list_plus = list.with(&[(param_name, p0 + dp)]);
     let list_minus = list.with(&[(param_name, p0 - dp)]);
-    let ev_plus = ev_cache
-        .eval(&list_plus, Tier::Complex)
-        .map_err(|e| format!("perturbed (+dp) geometry evaluation for '{param_name}' failed: {e}"))?;
-    let ev_minus = ev_cache
-        .eval(&list_minus, Tier::Complex)
-        .map_err(|e| format!("perturbed (-dp) geometry evaluation for '{param_name}' failed: {e}"))?;
+    let ev_plus = ev_cache.eval(&list_plus, Tier::Complex).map_err(|e| {
+        format!("perturbed (+dp) geometry evaluation for '{param_name}' failed: {e}")
+    })?;
+    let ev_minus = ev_cache.eval(&list_minus, Tier::Complex).map_err(|e| {
+        format!("perturbed (-dp) geometry evaluation for '{param_name}' failed: {e}")
+    })?;
 
     if ev_plus.vertices().len() != eval0.vertices().len()
         || ev_minus.vertices().len() != eval0.vertices().len()
@@ -648,7 +679,8 @@ pub fn compute_shape_velocity(
     {
         use std::collections::HashMap;
         let nloc = dim + 1;
-        let mut fcount: HashMap<[u32; 3], (u32, [u32; 3])> = HashMap::with_capacity(simplex.n_cells() * 2);
+        let mut fcount: HashMap<[u32; 3], (u32, [u32; 3])> =
+            HashMap::with_capacity(simplex.n_cells() * 2);
         for c in 0..simplex.n_cells() {
             let cv = simplex.cell(c);
             for skip in 0..nloc {
@@ -685,7 +717,8 @@ pub fn compute_shape_velocity(
     let n_cad_faces = eval0.faces().len();
 
     for vi in 0..n_pts {
-        let is_cand = !vert_facet_labels[vi].is_empty() || vert_multi_domain[vi] || exterior_verts[vi];
+        let is_cand =
+            !vert_facet_labels[vi].is_empty() || vert_multi_domain[vi] || exterior_verts[vi];
         if !is_cand {
             continue;
         }
@@ -933,16 +966,24 @@ pub fn compute_shape_velocity(
         if !free.is_empty() {
             let mut kff = k_harm.submatrix(&free, &free);
             // Tiny diagonal safeguard `1e-14 * trace_mean` in case an isolated floating island has no fixed nodes.
-            let diag_mean = (kff.diagonal().iter().sum::<f64>() / free.len() as f64).abs().max(1.0);
+            let diag_mean = (kff.diagonal().iter().sum::<f64>() / free.len() as f64)
+                .abs()
+                .max(1.0);
             let reg = Csr::axpby(1.0, &kff, 1e-14 * diag_mean, &Csr::identity(free.len()));
             kff = reg;
             let kfx = k_harm.submatrix(&free, &fixed_idx);
             let kx = kfx.matvec(&fixed_vals);
-            let rhs: Vec<f64> = free.iter().enumerate().map(|(k, &gi)| zero_rhs[gi] - kx[k]).collect();
+            let rhs: Vec<f64> = free
+                .iter()
+                .enumerate()
+                .map(|(k, &gi)| zero_rhs[gi] - kx[k])
+                .collect();
             let sol = DirectSolver::new(&kff, true)?.solve(&rhs);
             for (k, &gi) in free.iter().enumerate() {
                 if !sol[k].is_finite() {
-                    return Err(format!("non-finite harmonic mesh velocity at vertex {gi}, axis {a}"));
+                    return Err(format!(
+                        "non-finite harmonic mesh velocity at vertex {gi}, axis {a}"
+                    ));
                 }
                 vertex_vel[gi][a] = sol[k];
             }
@@ -1067,7 +1108,11 @@ pub fn compute_shape_velocity(
         }
     }
 
-    Ok(ShapeVelocityField { dim, vertex_vel, edge_mid_vel })
+    Ok(ShapeVelocityField {
+        dim,
+        vertex_vel,
+        edge_mid_vel,
+    })
 }
 
 fn displace_cell_mesh<const D: usize>(
@@ -1076,7 +1121,10 @@ fn displace_cell_mesh<const D: usize>(
     vel: &ShapeVelocityField,
 ) -> Result<CellMesh<D>, String> {
     if vel.dim != D {
-        return Err(format!("ShapeVelocityField dim {} does not match mesh dim {D}", vel.dim));
+        return Err(format!(
+            "ShapeVelocityField dim {} does not match mesh dim {D}",
+            vel.dim
+        ));
     }
     if cm.n_points() != vel.vertex_vel.len() {
         return Err(format!(
@@ -1132,7 +1180,10 @@ pub fn displace_simplex_mesh(
 ) -> Result<SimplexMesh, String> {
     let d = mesh.dim;
     if vel.dim != d {
-        return Err(format!("ShapeVelocityField dim {} does not match SimplexMesh dim {d}", vel.dim));
+        return Err(format!(
+            "ShapeVelocityField dim {} does not match SimplexMesh dim {d}",
+            vel.dim
+        ));
     }
     if mesh.n_points() != vel.vertex_vel.len() {
         return Err(format!(
@@ -1272,7 +1323,8 @@ pub fn assemble_laplace_shape_deriv(
                     let mut dgg = 0.0;
                     for k in 0..d {
                         gg += grad[a * d + k] * grad[b * d + k];
-                        dgg += dgrad[a * d + k] * grad[b * d + k] + grad[a * d + k] * dgrad[b * d + k];
+                        dgg +=
+                            dgrad[a * d + k] * grad[b * d + k] + grad[a * d + k] * dgrad[b * d + k];
                     }
                     dke[a * nloc + b] += re.w[q] * coeff[c] * (dvol_c * gg + vol_c * dgg);
                 }

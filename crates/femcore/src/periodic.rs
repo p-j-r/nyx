@@ -58,7 +58,9 @@ pub fn cad_periodic_translation(
         return None;
     }
     let labels_of_entities = |ids: &[u32]| -> BTreeSet<i32> {
-        ids.iter().filter_map(|&e| labels.label_of_edge(e)).collect()
+        ids.iter()
+            .filter_map(|&e| labels.label_of_edge(e))
+            .collect()
     };
     let proj = |t: [f64; 3], sign: f64| -> Vec<f64> {
         if dim == 2 {
@@ -114,55 +116,62 @@ pub fn match_vertices_with_translation(
     let (src_facets, sv) = group_vertices(mesh, &p.source);
     let (_, dv) = group_vertices(mesh, &p.dest);
     if sv.is_empty() || dv.is_empty() {
-        return Err("a periodic condition needs boundary numbers on both sides that exist in the mesh".into());
+        return Err(
+            "a periodic condition needs boundary numbers on both sides that exist in the mesh"
+                .into(),
+        );
     }
     if sv.len() != dv.len() {
         return Err(format!("the periodic boundaries have different numbers of vertices ({} and {}): their meshes must match", sv.len(), dv.len()));
     }
     let (lo, hi) = mesh.bbox();
-    let extent = (0..d).map(|k| hi[k] - lo[k]).fold(0.0, f64::max).max(1e-300);
-    let shift: Vec<f64> = if let Some(tr) = translation.filter(|t| t.len() == d && t.iter().all(|x| x.is_finite())) {
-        tr.to_vec()
-    } else {
-        let centroid = |vs: &[u32]| -> Vec<f64> {
-            let mut c0 = vec![0.0; d];
-            for &v in vs {
-                for k in 0..d {
-                    c0[k] += mesh.point(v as usize)[k] / vs.len() as f64;
+    let extent = (0..d)
+        .map(|k| hi[k] - lo[k])
+        .fold(0.0, f64::max)
+        .max(1e-300);
+    let shift: Vec<f64> =
+        if let Some(tr) = translation.filter(|t| t.len() == d && t.iter().all(|x| x.is_finite())) {
+            tr.to_vec()
+        } else {
+            let centroid = |vs: &[u32]| -> Vec<f64> {
+                let mut c0 = vec![0.0; d];
+                for &v in vs {
+                    for k in 0..d {
+                        c0[k] += mesh.point(v as usize)[k] / vs.len() as f64;
+                    }
                 }
-            }
-            c0
+                c0
+            };
+            let bounds_of = |vs: &[u32]| -> (Vec<f64>, Vec<f64>) {
+                let mut blo = vec![f64::INFINITY; d];
+                let mut bhi = vec![f64::NEG_INFINITY; d];
+                for &v in vs {
+                    let pt = mesh.point(v as usize);
+                    for k in 0..d {
+                        blo[k] = blo[k].min(pt[k]);
+                        bhi[k] = bhi[k].max(pt[k]);
+                    }
+                }
+                (blo, bhi)
+            };
+            let (cs, cd) = (centroid(&sv), centroid(&dv));
+            let ((los, his), (lod, hid)) = (bounds_of(&sv), bounds_of(&dv));
+            (0..d)
+                .map(|k| {
+                    let c_shift = cd[k] - cs[k];
+                    let lo_shift = lod[k] - los[k];
+                    let hi_shift = hid[k] - his[k];
+                    let box_shift = 0.5 * (lo_shift + hi_shift);
+                    if (hi_shift - lo_shift).abs() <= 1e-12 * extent
+                        && (box_shift - c_shift).abs() <= 1e-9 * extent
+                    {
+                        box_shift
+                    } else {
+                        c_shift
+                    }
+                })
+                .collect()
         };
-        let bounds_of = |vs: &[u32]| -> (Vec<f64>, Vec<f64>) {
-            let mut blo = vec![f64::INFINITY; d];
-            let mut bhi = vec![f64::NEG_INFINITY; d];
-            for &v in vs {
-                let pt = mesh.point(v as usize);
-                for k in 0..d {
-                    blo[k] = blo[k].min(pt[k]);
-                    bhi[k] = bhi[k].max(pt[k]);
-                }
-            }
-            (blo, bhi)
-        };
-        let (cs, cd) = (centroid(&sv), centroid(&dv));
-        let ((los, his), (lod, hid)) = (bounds_of(&sv), bounds_of(&dv));
-        (0..d)
-            .map(|k| {
-                let c_shift = cd[k] - cs[k];
-                let lo_shift = lod[k] - los[k];
-                let hi_shift = hid[k] - his[k];
-                let box_shift = 0.5 * (lo_shift + hi_shift);
-                if (hi_shift - lo_shift).abs() <= 1e-12 * extent
-                    && (box_shift - c_shift).abs() <= 1e-9 * extent
-                {
-                    box_shift
-                } else {
-                    c_shift
-                }
-            })
-            .collect()
-    };
     let tol = 1e-6 * extent;
     let cell = 4.0 * tol;
     let key = |p: &[f64]| -> Vec<i64> { p.iter().map(|x| (x / cell).floor() as i64).collect() };
@@ -186,7 +195,9 @@ pub fn match_vertices_with_translation(
             .collect();
     }
     for &s in &sv {
-        let target: Vec<f64> = (0..d).map(|k| mesh.point(s as usize)[k] + shift[k]).collect();
+        let target: Vec<f64> = (0..d)
+            .map(|k| mesh.point(s as usize)[k] + shift[k])
+            .collect();
         let kt = key(&target);
         let mut candidates: Vec<(f64, u32)> = Vec::new();
         for off in &offsets {
@@ -226,7 +237,11 @@ pub fn match_vertices_with_translation(
     if map.len() != sv.len() || used_dest.len() != dv.len() {
         return Err("periodic vertex matching failed bijectivity check across boundaries".into());
     }
-    Ok(Match { map, src_facets, shift })
+    Ok(Match {
+        map,
+        src_facets,
+        shift,
+    })
 }
 
 fn try_edge(mesh: &SimplexMesh, a: u32, b: u32) -> Option<usize> {
@@ -235,7 +250,13 @@ fn try_edge(mesh: &SimplexMesh, a: u32, b: u32) -> Option<usize> {
 
 /// Relations for nodal fields of `ncomp` component blocks (dof layout: component blocks of
 /// `n_dofs(order)`): vertex dofs and, for order 2, the midside dofs of the boundary edges.
-pub fn nodal_relations(mesh: &SimplexMesh, order: usize, ncomp: usize, m: &Match, phase: f64) -> Result<Vec<(usize, usize, C)>, String> {
+pub fn nodal_relations(
+    mesh: &SimplexMesh,
+    order: usize,
+    ncomp: usize,
+    m: &Match,
+    phase: f64,
+) -> Result<Vec<(usize, usize, C)>, String> {
     let f = phase_factor(phase);
     let n1 = mesh.n_dofs(order);
     let nv = mesh.n_points();
@@ -292,7 +313,14 @@ impl Dsu {
             self.ratio[node] = acc;
             self.parent[node] = root;
         }
-        (root, if path.is_empty() { c(1.0, 0.0) } else { self.ratio[i] })
+        (
+            root,
+            if path.is_empty() {
+                c(1.0, 0.0)
+            } else {
+                self.ratio[i]
+            },
+        )
     }
     /// Enforces `x_dest = f * x_src` without checking cycles (legacy `Reduction::build`).
     fn union(&mut self, dest: usize, src: usize, f: C) {
@@ -347,7 +375,10 @@ const CONG_CHUNK: usize = 2048;
 
 impl Reduction {
     pub fn build(n: usize, relations: &[(usize, usize, C)], fixed: &[usize]) -> Reduction {
-        let mut dsu = Dsu { parent: (0..n).collect(), ratio: vec![c(1.0, 0.0); n] };
+        let mut dsu = Dsu {
+            parent: (0..n).collect(),
+            ratio: vec![c(1.0, 0.0); n],
+        };
         for &(d, s, f) in relations {
             dsu.union(d, s, f);
         }
@@ -360,8 +391,15 @@ impl Reduction {
     }
 
     /// Builds a `Reduction` while rejecting inconsistent periodic/equipotential constraint cycles.
-    pub fn try_build(n: usize, relations: &[(usize, usize, C)], fixed: &[usize]) -> Result<Reduction, String> {
-        let mut dsu = Dsu { parent: (0..n).collect(), ratio: vec![c(1.0, 0.0); n] };
+    pub fn try_build(
+        n: usize,
+        relations: &[(usize, usize, C)],
+        fixed: &[usize],
+    ) -> Result<Reduction, String> {
+        let mut dsu = Dsu {
+            parent: (0..n).collect(),
+            ratio: vec![c(1.0, 0.0); n],
+        };
         for &(d, s, f) in relations {
             dsu.try_union(d, s, f)?;
         }
@@ -380,7 +418,10 @@ impl Reduction {
         relations: &[(usize, usize, C)],
         fixed_vals: &[(usize, C)],
     ) -> Result<(Reduction, Vec<C>), String> {
-        let mut dsu = Dsu { parent: (0..n).collect(), ratio: vec![c(1.0, 0.0); n] };
+        let mut dsu = Dsu {
+            parent: (0..n).collect(),
+            ratio: vec![c(1.0, 0.0); n],
+        };
         for &(d, s, f) in relations {
             dsu.try_union(d, s, f)?;
         }
@@ -422,7 +463,10 @@ impl Reduction {
         relations: &[(usize, usize, f64)],
         fixed_vals: &[(usize, f64)],
     ) -> Result<(Reduction, Vec<f64>), String> {
-        let rel_c: Vec<(usize, usize, C)> = relations.iter().map(|&(d, s, f)| (d, s, c(f, 0.0))).collect();
+        let rel_c: Vec<(usize, usize, C)> = relations
+            .iter()
+            .map(|&(d, s, f)| (d, s, c(f, 0.0)))
+            .collect();
         let fix_c: Vec<(usize, C)> = fixed_vals.iter().map(|&(i, v)| (i, c(v, 0.0))).collect();
         let (red, g_c) = Self::try_build_with_values(n, &rel_c, &fix_c)?;
         Ok((red, g_c.into_iter().map(|z| z.re).collect()))
@@ -445,7 +489,12 @@ impl Reduction {
             }
             index_of[i] = root_index[r];
         }
-        Reduction { n, roots, index_of, ratio }
+        Reduction {
+            n,
+            roots,
+            index_of,
+            ratio,
+        }
     }
 
     pub fn n_reduced(&self) -> usize {
@@ -471,21 +520,33 @@ impl Reduction {
         for i in 0..self.n {
             if self.index_of[i] != usize::MAX {
                 if self.ratio[i].im.abs() > 1e-12 {
-                    return Err(format!("complex periodic ratio {} on dof {i} cannot be represented as RCsr", self.ratio[i]));
+                    return Err(format!(
+                        "complex periodic ratio {} on dof {i} cannot be represented as RCsr",
+                        self.ratio[i]
+                    ));
                 }
                 indices.push(self.index_of[i]);
                 data.push(self.ratio[i].re);
             }
             indptr.push(indices.len());
         }
-        Ok(RCsr::from_raw(self.n, self.n_reduced(), indptr, indices, data))
+        Ok(RCsr::from_raw(
+            self.n,
+            self.n_reduced(),
+            indptr,
+            indices,
+            data,
+        ))
     }
 
     fn ratio_scalars<T: Scalar>(&self) -> Result<Vec<T>, String> {
         let mut out = Vec::with_capacity(self.n);
         for (i, &r) in self.ratio.iter().enumerate() {
             if !T::IS_COMPLEX && self.index_of[i] != usize::MAX && r.im.abs() > 1e-12 {
-                return Err(format!("complex constraint ratio {} on dof {i} requires complex arithmetic", r));
+                return Err(format!(
+                    "complex constraint ratio {} on dof {i} requires complex arithmetic",
+                    r
+                ));
             }
             out.push(T::from_parts(r.re, r.im));
         }
@@ -623,7 +684,15 @@ impl Reduction {
     }
 
     pub fn expand(&self, xr: &[C]) -> Vec<C> {
-        (0..self.n).map(|i| if self.index_of[i] == usize::MAX { c(0.0, 0.0) } else { self.ratio[i] * xr[self.index_of[i]] }).collect()
+        (0..self.n)
+            .map(|i| {
+                if self.index_of[i] == usize::MAX {
+                    c(0.0, 0.0)
+                } else {
+                    self.ratio[i] * xr[self.index_of[i]]
+                }
+            })
+            .collect()
     }
 
     /// Expands a reduced solution `xr` back to the full vector `x = P x_red + g`.
@@ -744,7 +813,9 @@ mod tests {
         }
 
         // Real inhomogeneous lifting: x[0] = 2.5, x[3] = x[2] (equipotential), x[4] = 1.0 * x[1]
-        let (red_r, g) = Reduction::try_build_real_with_values(5, &[(3, 2, 1.0), (4, 1, 1.0)], &[(0, 2.5)]).unwrap();
+        let (red_r, g) =
+            Reduction::try_build_real_with_values(5, &[(3, 2, 1.0), (4, 1, 1.0)], &[(0, 2.5)])
+                .unwrap();
         let a_red = congruence_real(&red_r, &a).unwrap();
         let p_real = red_r.prolong_real().unwrap();
         assert_eq!(p_real.ncols(), red_r.n_reduced());
@@ -758,7 +829,10 @@ mod tests {
         let ax = a.matvec(&x_full);
         // Check P^T (A x - f) == 0
         let residual_proj = red_r.restrict_rhs(&(0..5).map(|i| ax[i] - f[i]).collect::<Vec<_>>());
-        assert!(residual_proj.iter().all(|v| v.abs() < 1e-12), "residual {residual_proj:?}");
+        assert!(
+            residual_proj.iter().all(|v| v.abs() < 1e-12),
+            "residual {residual_proj:?}"
+        );
     }
 
     #[test]
@@ -766,7 +840,11 @@ mod tests {
         // Conflicting cycle: x1 = x0, x2 = x1, x2 = -x0
         let err_cyc = Reduction::try_build(
             3,
-            &[(1, 0, c(1.0, 0.0)), (2, 1, c(1.0, 0.0)), (2, 0, c(-1.0, 0.0))],
+            &[
+                (1, 0, c(1.0, 0.0)),
+                (2, 1, c(1.0, 0.0)),
+                (2, 0, c(-1.0, 0.0)),
+            ],
             &[],
         )
         .unwrap_err();
@@ -775,23 +853,26 @@ mod tests {
         // Consistent cycle passes
         assert!(Reduction::try_build(
             3,
-            &[(1, 0, c(1.0, 0.0)), (2, 1, c(1.0, 0.0)), (2, 0, c(1.0, 0.0))],
+            &[
+                (1, 0, c(1.0, 0.0)),
+                (2, 1, c(1.0, 0.0)),
+                (2, 0, c(1.0, 0.0))
+            ],
             &[],
         )
         .is_ok());
 
         // Short circuit: x1 = x0, x0 = 0 V, x1 = 1 V
-        let err_fix = Reduction::try_build_real_with_values(2, &[(1, 0, 1.0)], &[(0, 0.0), (1, 1.0)]).unwrap_err();
+        let err_fix =
+            Reduction::try_build_real_with_values(2, &[(1, 0, 1.0)], &[(0, 0.0), (1, 1.0)])
+                .unwrap_err();
         assert!(err_fix.contains("conflicting Dirichlet"), "{err_fix}");
     }
 
     #[test]
     fn match_vertices_rejects_non_bijective_mapping() {
         // Case 1: Ambiguous match (two destination vertices within tol = 1e-6 * extent).
-        let pts_amb = vec![
-            0.0, 0.0, 0.0, 1e-8, 0.0, 1.0,
-            1.0, 0.0, 1.0, 1e-8, 1.0, 1.0,
-        ];
+        let pts_amb = vec![0.0, 0.0, 0.0, 1e-8, 0.0, 1.0, 1.0, 0.0, 1.0, 1e-8, 1.0, 1.0];
         let mesh_amb = SimplexMesh::new(
             2,
             pts_amb,
@@ -800,7 +881,11 @@ mod tests {
             vec![0, 1, 1, 2, 3, 4, 4, 5],
             vec![10, 10, 20, 20],
         );
-        let p = Periodic { source: vec![10], dest: vec![20], phase: 0.0 };
+        let p = Periodic {
+            source: vec![10],
+            dest: vec![20],
+            phase: 0.0,
+        };
         let Err(err_amb) = match_vertices(&mesh_amb, &p) else {
             panic!("expected ambiguous periodic match to fail");
         };
@@ -808,8 +893,18 @@ mod tests {
 
         // Case 2: Non-bijective collision (two source vertices both uniquely pick dest vertex 3).
         let pts_col = vec![
-            0.0, 0.0, 0.0, 8e-7, 0.0, 1.0,
-            1.0, 4e-7, 1.0, 0.5, 1.0, 0.5 + 4e-7,
+            0.0,
+            0.0,
+            0.0,
+            8e-7,
+            0.0,
+            1.0,
+            1.0,
+            4e-7,
+            1.0,
+            0.5,
+            1.0,
+            0.5 + 4e-7,
         ];
         let mesh_col = SimplexMesh::new(
             2,
@@ -822,6 +917,9 @@ mod tests {
         let Err(err_col) = match_vertices(&mesh_col, &p) else {
             panic!("expected non-bijective periodic match to fail");
         };
-        assert!(err_col.contains("non-bijective"), "unexpected error: {err_col}");
+        assert!(
+            err_col.contains("non-bijective"),
+            "unexpected error: {err_col}"
+        );
     }
 }

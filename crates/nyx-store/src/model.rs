@@ -85,7 +85,13 @@ impl Range {
                 r.max = r.max.max(v);
                 r.n += 1;
             }
-            None => *r = Some(Range { min: v, max: v, n: 1 }),
+            None => {
+                *r = Some(Range {
+                    min: v,
+                    max: v,
+                    n: 1,
+                })
+            }
         }
     }
 }
@@ -190,6 +196,9 @@ impl Workflow {
 
     /// One line shown on dashboard cards: the card summary of the last experiment.
     pub fn summary(&self) -> String {
-        self.experiments.last().map(|e| e.card.summary.clone()).unwrap_or_default()
+        self.experiments
+            .last()
+            .map(|e| e.card.summary.clone())
+            .unwrap_or_default()
     }
 }

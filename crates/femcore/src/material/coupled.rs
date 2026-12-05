@@ -20,7 +20,7 @@ use super::source::{read_sources, write_sources, Source};
 use super::state_t::{ComponentClamp, PointGroup, TempClampInfo, TempCurve, TempTensor};
 use super::tensor::{Requirement, TensorProp};
 use super::units::{self, Dim};
-use super::{rotate_tensor, M3, M6, Stiffness};
+use super::{rotate_tensor, Stiffness, M3, M6};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -63,15 +63,31 @@ pub fn inv3(a: &M3) -> Result<M3, String> {
     let c01 = a[1][2] * a[2][0] - a[1][0] * a[2][2];
     let c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
     let det = a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02;
-    let scale = a.iter().flatten().fold(0.0_f64, |acc, &x| acc.max(x.abs())).powi(3);
+    let scale = a
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |acc, &x| acc.max(x.abs()))
+        .powi(3);
     if !det.is_finite() || det.abs() <= 1e-14 * scale.max(1e-300) {
         return Err("3x3 tensor is singular and cannot be inverted".into());
     }
     let inv = 1.0 / det;
     Ok([
-        [c00 * inv, (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * inv, (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * inv],
-        [c01 * inv, (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * inv, (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * inv],
-        [c02 * inv, (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * inv, (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * inv],
+        [
+            c00 * inv,
+            (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * inv,
+            (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * inv,
+        ],
+        [
+            c01 * inv,
+            (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * inv,
+            (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * inv,
+        ],
+        [
+            c02 * inv,
+            (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * inv,
+            (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * inv,
+        ],
     ])
 }
 
@@ -82,7 +98,11 @@ pub fn inv6(a: &M6) -> Result<M6, String> {
     for (i, row) in inv.iter_mut().enumerate() {
         row[i] = 1.0;
     }
-    let scale = a.iter().flatten().fold(0.0_f64, |acc, &x| acc.max(x.abs())).max(1e-300);
+    let scale = a
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |acc, &x| acc.max(x.abs()))
+        .max(1e-300);
     for col in 0..6 {
         let mut piv = col;
         let mut best = m[col][col].abs();
@@ -157,7 +177,10 @@ pub fn tls_saturation_factor(
         (Some(f), Some(t)) => (PLANCK_H * f / (2.0 * KB * t)).tanh(),
         _ => 1.0,
     };
-    let power = match (e_crit.filter(|&ec| ec > 0.0), e_field_v_per_m.filter(|&e| e >= 0.0)) {
+    let power = match (
+        e_crit.filter(|&ec| ec > 0.0),
+        e_field_v_per_m.filter(|&e| e >= 0.0),
+    ) {
         (Some(ec), Some(e)) => 1.0 / (1.0 + (e / ec).powi(2)).sqrt(),
         _ => 1.0,
     };
@@ -251,7 +274,13 @@ const DIELECTRIC_PARSE_KEYS: &[&str] = &[
 impl Dielectric {
     pub fn read(s: &mut Section) -> Result<Self, MaterialError> {
         let source = read_sources(s, "source")?;
-        let eps_r = TensorProp::read(s, "eps_r", Dim::Dimensionless, Requirement::PositiveDefinite, "dielectric.eps_r")?;
+        let eps_r = TensorProp::read(
+            s,
+            "eps_r",
+            Dim::Dimensionless,
+            Requirement::PositiveDefinite,
+            "dielectric.eps_r",
+        )?;
         let eps_clamped = TensorProp::read(
             s,
             "eps_clamped",
@@ -301,7 +330,13 @@ impl Dielectric {
         }
         let gyrotropy = super::tensor::read_axial_vec3(s, "gyrotropy")?;
         let gyrotropy_im = super::tensor::read_axial_vec3(s, "gyrotropy_im")?;
-        let mu_r = TensorProp::read(s, "mu_r", Dim::Dimensionless, Requirement::PositiveDefinite, "dielectric.mu_r")?;
+        let mu_r = TensorProp::read(
+            s,
+            "mu_r",
+            Dim::Dimensionless,
+            Requirement::PositiveDefinite,
+            "dielectric.mu_r",
+        )?;
         let mu_gyrotropy = super::tensor::read_axial_vec3(s, "mu_gyrotropy")?;
         let mu_gyrotropy_im = super::tensor::read_axial_vec3(s, "mu_gyrotropy_im")?;
         s.finish(DIELECTRIC_PARSE_KEYS)?;
@@ -356,19 +391,31 @@ impl Dielectric {
             tbl.insert("tls_e_crit".into(), format!("{ec} V/m").into());
         }
         if let Some(g) = self.gyrotropy {
-            tbl.insert("gyrotropy".into(), toml::Value::Array(g.into_iter().map(toml::Value::Float).collect()));
+            tbl.insert(
+                "gyrotropy".into(),
+                toml::Value::Array(g.into_iter().map(toml::Value::Float).collect()),
+            );
         }
         if let Some(g) = self.gyrotropy_im {
-            tbl.insert("gyrotropy_im".into(), toml::Value::Array(g.into_iter().map(toml::Value::Float).collect()));
+            tbl.insert(
+                "gyrotropy_im".into(),
+                toml::Value::Array(g.into_iter().map(toml::Value::Float).collect()),
+            );
         }
         if let Some(t) = &self.mu_r {
             tbl.insert("mu_r".into(), t.write(1.0));
         }
         if let Some(g) = self.mu_gyrotropy {
-            tbl.insert("mu_gyrotropy".into(), toml::Value::Array(g.into_iter().map(toml::Value::Float).collect()));
+            tbl.insert(
+                "mu_gyrotropy".into(),
+                toml::Value::Array(g.into_iter().map(toml::Value::Float).collect()),
+            );
         }
         if let Some(g) = self.mu_gyrotropy_im {
-            tbl.insert("mu_gyrotropy_im".into(), toml::Value::Array(g.into_iter().map(toml::Value::Float).collect()));
+            tbl.insert(
+                "mu_gyrotropy_im".into(),
+                toml::Value::Array(g.into_iter().map(toml::Value::Float).collect()),
+            );
         }
     }
 
@@ -387,16 +434,32 @@ impl Dielectric {
             Some(tp.matrix())
         } else {
             let picked = if prefer_free {
-                self.eps_free.as_ref().or(self.eps_clamped.as_ref()).or(self.eps_r.as_ref())
+                self.eps_free
+                    .as_ref()
+                    .or(self.eps_clamped.as_ref())
+                    .or(self.eps_r.as_ref())
             } else {
-                self.eps_clamped.as_ref().or(self.eps_free.as_ref()).or(self.eps_r.as_ref())
+                self.eps_clamped
+                    .as_ref()
+                    .or(self.eps_free.as_ref())
+                    .or(self.eps_r.as_ref())
             };
             picked.map(TensorProp::matrix)
         }?;
 
-        let mut tan_d = self.loss_tangent.as_ref().map(TensorProp::matrix).unwrap_or([[0.0; 3]; 3]);
+        let mut tan_d = self
+            .loss_tangent
+            .as_ref()
+            .map(TensorProp::matrix)
+            .unwrap_or([[0.0; 3]; 3]);
         if let Some(tls0) = self.tls_tan_delta_0 {
-            let td_tls = tls_saturation_factor(tls0, self.tls_e_crit, freq_hz, temperature_k, e_field_v_per_m);
+            let td_tls = tls_saturation_factor(
+                tls0,
+                self.tls_e_crit,
+                freq_hz,
+                temperature_k,
+                e_field_v_per_m,
+            );
             for (i, row) in tan_d.iter_mut().enumerate() {
                 row[i] += td_tls;
             }
@@ -414,7 +477,8 @@ impl Dielectric {
         e_field_v_per_m: Option<f64>,
         prefer_free: bool,
     ) -> Option<(M3, M3)> {
-        self.complex_permittivity_checked(freq_hz, temperature_k, e_field_v_per_m, prefer_free).map(|(v, _)| v)
+        self.complex_permittivity_checked(freq_hz, temperature_k, e_field_v_per_m, prefer_free)
+            .map(|(v, _)| v)
     }
 }
 
@@ -451,9 +515,12 @@ impl InterfaceLayer {
     pub fn read(s: &mut Section) -> Result<Self, MaterialError> {
         let source = read_sources(s, "source")?;
         let oxide = s.string("oxide")?;
-        let thickness = s
-            .quantity("thickness", Dim::Length, None)?
-            .ok_or_else(|| s.err("thickness", "interface layer requires thickness, e.g. \"2 nm\""))?;
+        let thickness = s.quantity("thickness", Dim::Length, None)?.ok_or_else(|| {
+            s.err(
+                "thickness",
+                "interface layer requires thickness, e.g. \"2 nm\"",
+            )
+        })?;
         if !thickness.is_finite() || thickness <= 0.0 {
             return Err(s.err("thickness", "thickness must be positive"));
         }
@@ -465,7 +532,12 @@ impl InterfaceLayer {
         }
         let tan_delta_tls_0 = s
             .quantity("tan_delta_tls_0", Dim::Dimensionless, None)?
-            .ok_or_else(|| s.err("tan_delta_tls_0", "interface layer requires tan_delta_tls_0 >= 0"))?;
+            .ok_or_else(|| {
+                s.err(
+                    "tan_delta_tls_0",
+                    "interface layer requires tan_delta_tls_0 >= 0",
+                )
+            })?;
         if !tan_delta_tls_0.is_finite() || tan_delta_tls_0 < 0.0 {
             return Err(s.err("tan_delta_tls_0", "tan_delta_tls_0 must be non-negative"));
         }
@@ -495,14 +567,28 @@ impl InterfaceLayer {
         }
         tbl.insert("thickness".into(), format!("{} m", self.thickness).into());
         tbl.insert("eps_r".into(), toml::Value::Float(self.eps_r));
-        tbl.insert("tan_delta_tls_0".into(), toml::Value::Float(self.tan_delta_tls_0));
+        tbl.insert(
+            "tan_delta_tls_0".into(),
+            toml::Value::Float(self.tan_delta_tls_0),
+        );
         if let Some(ec) = self.e_crit {
             tbl.insert("e_crit".into(), format!("{ec} V/m").into());
         }
     }
 
-    pub fn effective_tan_delta(&self, freq_hz: Option<f64>, temperature_k: Option<f64>, e_field_v_per_m: Option<f64>) -> f64 {
-        tls_saturation_factor(self.tan_delta_tls_0, self.e_crit, freq_hz, temperature_k, e_field_v_per_m)
+    pub fn effective_tan_delta(
+        &self,
+        freq_hz: Option<f64>,
+        temperature_k: Option<f64>,
+        e_field_v_per_m: Option<f64>,
+    ) -> f64 {
+        tls_saturation_factor(
+            self.tan_delta_tls_0,
+            self.e_crit,
+            freq_hz,
+            temperature_k,
+            e_field_v_per_m,
+        )
     }
 }
 
@@ -523,9 +609,18 @@ impl Interfaces {
     }
 
     pub fn read(s: &mut Section) -> Result<Self, MaterialError> {
-        let ma = s.sub("ma")?.map(|mut sub| InterfaceLayer::read(&mut sub)).transpose()?;
-        let ms = s.sub("ms")?.map(|mut sub| InterfaceLayer::read(&mut sub)).transpose()?;
-        let sa = s.sub("sa")?.map(|mut sub| InterfaceLayer::read(&mut sub)).transpose()?;
+        let ma = s
+            .sub("ma")?
+            .map(|mut sub| InterfaceLayer::read(&mut sub))
+            .transpose()?;
+        let ms = s
+            .sub("ms")?
+            .map(|mut sub| InterfaceLayer::read(&mut sub))
+            .transpose()?;
+        let sa = s
+            .sub("sa")?
+            .map(|mut sub| InterfaceLayer::read(&mut sub))
+            .transpose()?;
         s.finish(&["ma", "ms", "sa"])?;
         Ok(Self { ma, ms, sa })
     }
@@ -544,8 +639,24 @@ impl Interfaces {
 pub const INTERFACES_KEYS: &[&str] = &["ma", "ms", "sa"];
 pub const PIEZOELECTRIC_KEYS: &[&str] = &["source", "form", "unit", "matrix"];
 pub const PHOTOELASTIC_KEYS: &[&str] = &["source", "wavelength", "wavelength_unit", "matrix"];
-pub const ELECTRO_OPTIC_KEYS: &[&str] = &["source", "wavelength", "wavelength_unit", "unit", "clamped", "free", "matrix", "state"];
-pub const VISCOELASTIC_KEYS: &[&str] = &["source", "unit", "matrix", "cryo_qm_floor", "viscosity_T", "viscosity_T_unit"];
+pub const ELECTRO_OPTIC_KEYS: &[&str] = &[
+    "source",
+    "wavelength",
+    "wavelength_unit",
+    "unit",
+    "clamped",
+    "free",
+    "matrix",
+    "state",
+];
+pub const VISCOELASTIC_KEYS: &[&str] = &[
+    "source",
+    "unit",
+    "matrix",
+    "cryo_qm_floor",
+    "viscosity_T",
+    "viscosity_T_unit",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -586,7 +697,10 @@ fn expand_piezo_named(
             if raw[1][3].is_none() && raw[0][4].is_some() {
                 m[1][3] = m[0][4];
             }
-            if matches!(pg, Some(PointGroup::C6 | PointGroup::C4)) && raw[1][4].is_none() && raw[0][3].is_some() {
+            if matches!(pg, Some(PointGroup::C6 | PointGroup::C4))
+                && raw[1][4].is_none()
+                && raw[0][3].is_some()
+            {
                 m[1][4] = -m[0][3];
             }
         }
@@ -596,7 +710,11 @@ fn expand_piezo_named(
                 m[1][0] = -m[1][1];
             }
             if raw[0][5].is_none() && raw[1][1].is_some() {
-                let f = if form == PiezoForm::StrainCharge { -2.0 } else { -1.0 };
+                let f = if form == PiezoForm::StrainCharge {
+                    -2.0
+                } else {
+                    -1.0
+                };
                 m[0][5] = f * m[1][1];
             }
             if raw[1][3].is_none() && raw[0][4].is_some() {
@@ -612,7 +730,11 @@ fn expand_piezo_named(
                 m[0][1] = -m[0][0];
             }
             if raw[1][5].is_none() && raw[0][0].is_some() {
-                let f = if form == PiezoForm::StrainCharge { -2.0 } else { -1.0 };
+                let f = if form == PiezoForm::StrainCharge {
+                    -2.0
+                } else {
+                    -1.0
+                };
                 m[1][5] = f * m[0][0];
             }
             if raw[1][4].is_none() && raw[0][3].is_some() {
@@ -785,8 +907,17 @@ impl Piezoelectric {
             PiezoForm::StrainCharge => Dim::PiezoelectricStrain,
         };
 
-        let mut known: Vec<String> = vec!["source".into(), "form".into(), "unit".into(), "matrix".into()];
-        let prefix = if form == PiezoForm::StressCharge { 'e' } else { 'd' };
+        let mut known: Vec<String> = vec![
+            "source".into(),
+            "form".into(),
+            "unit".into(),
+            "matrix".into(),
+        ];
+        let prefix = if form == PiezoForm::StressCharge {
+            'e'
+        } else {
+            'd'
+        };
         for i in 1..=3 {
             for j in 1..=6 {
                 known.push(format!("{prefix}{i}{j}"));
@@ -818,7 +949,11 @@ impl Piezoelectric {
         };
 
         s.finish(&known_refs)?;
-        Ok(Self { source, form, matrix })
+        Ok(Self {
+            source,
+            form,
+            matrix,
+        })
     }
 
     pub fn write(&self, tbl: &mut toml::Table) {
@@ -883,7 +1018,8 @@ impl Photoelastic {
                             for b in 0..3 {
                                 for c in 0..3 {
                                     for d in 0..3 {
-                                        sum += r[i][a] * r[j][b] * r[k][c] * r[l][d] * t[a][b][c][d];
+                                        sum +=
+                                            r[i][a] * r[j][b] * r[k][c] * r[l][d] * t[a][b][c][d];
                                     }
                                 }
                             }
@@ -916,7 +1052,12 @@ impl Photoelastic {
             }
         }
 
-        let mut known: Vec<String> = vec!["source".into(), "wavelength".into(), "wavelength_unit".into(), "matrix".into()];
+        let mut known: Vec<String> = vec![
+            "source".into(),
+            "wavelength".into(),
+            "wavelength_unit".into(),
+            "matrix".into(),
+        ];
         for i in 1..=6 {
             for j in 1..=6 {
                 known.push(format!("p{i}{j}"));
@@ -942,7 +1083,10 @@ impl Photoelastic {
                 }
             }
             if !any {
-                return Err(s.err("", "write matrix = [...] or named constants like p11, p12, p44"));
+                return Err(s.err(
+                    "",
+                    "write matrix = [...] or named constants like p11, p12, p44",
+                ));
             }
             expand_photoelastic_named(pg, &raw)
         };
@@ -1040,7 +1184,13 @@ fn expand_photoelastic_named(pg: Option<PointGroup>, raw: &[[Option<f64>; 6]; 6]
             if raw[5][5].is_none()
                 && matches!(
                     pg,
-                    Some(PointGroup::C6v | PointGroup::D6 | PointGroup::D3h | PointGroup::D6h | PointGroup::TransverseIsotropic)
+                    Some(
+                        PointGroup::C6v
+                            | PointGroup::D6
+                            | PointGroup::D3h
+                            | PointGroup::D6h
+                            | PointGroup::TransverseIsotropic
+                    )
                 )
             {
                 m[5][5] = 0.5 * (m[0][0] - m[0][1]);
@@ -1150,7 +1300,11 @@ fn expand_eo_named(pg: Option<PointGroup>, raw: &[[Option<f64>; 3]; 6]) -> [[f64
 
 impl ElectroOptic {
     /// Derives free `r^T` from clamped `r^S` (`r^T = r^S + p * d^T`), or returns explicit `free`.
-    pub fn resolved_free(&self, pe: Option<&Photoelastic>, d_strain_charge: Option<&[[f64; 6]; 3]>) -> Option<[[f64; 3]; 6]> {
+    pub fn resolved_free(
+        &self,
+        pe: Option<&Photoelastic>,
+        d_strain_charge: Option<&[[f64; 6]; 3]>,
+    ) -> Option<[[f64; 3]; 6]> {
         if let Some(f) = self.free {
             return Some(f);
         }
@@ -1172,7 +1326,11 @@ impl ElectroOptic {
     }
 
     /// Derives clamped `r^S` from free `r^T` (`r^S = r^T - p * d^T`), or returns explicit `clamped`.
-    pub fn resolved_clamped(&self, pe: Option<&Photoelastic>, d_strain_charge: Option<&[[f64; 6]; 3]>) -> Option<[[f64; 3]; 6]> {
+    pub fn resolved_clamped(
+        &self,
+        pe: Option<&Photoelastic>,
+        d_strain_charge: Option<&[[f64; 6]; 3]>,
+    ) -> Option<[[f64; 3]; 6]> {
         if let Some(c) = self.clamped {
             return Some(c);
         }
@@ -1252,7 +1410,11 @@ pub fn photoelastic_global(p_textbook: &M6, euler_deg: [f64; 3]) -> M6 {
         return *p_textbook;
     }
     let rot = super::rotation(euler_deg);
-    let pe = Photoelastic { source: Vec::new(), wavelength: None, matrix: *p_textbook };
+    let pe = Photoelastic {
+        source: Vec::new(),
+        wavelength: None,
+        matrix: *p_textbook,
+    };
     pe.rotate_voigt(&rot)
 }
 
@@ -1301,13 +1463,15 @@ pub fn delta_eps_eo_pe(
     let mut tmp = [[0.0; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
-            tmp[i][j] = eps_r[i][0] * d_eta[0][j] + eps_r[i][1] * d_eta[1][j] + eps_r[i][2] * d_eta[2][j];
+            tmp[i][j] =
+                eps_r[i][0] * d_eta[0][j] + eps_r[i][1] * d_eta[1][j] + eps_r[i][2] * d_eta[2][j];
         }
     }
     let mut d_eps = [[0.0; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
-            d_eps[i][j] = -(tmp[i][0] * eps_r[0][j] + tmp[i][1] * eps_r[1][j] + tmp[i][2] * eps_r[2][j]);
+            d_eps[i][j] =
+                -(tmp[i][0] * eps_r[0][j] + tmp[i][1] * eps_r[1][j] + tmp[i][2] * eps_r[2][j]);
         }
     }
     for i in 0..3 {
@@ -1351,14 +1515,19 @@ impl ElectroOptic {
                 for i in 0..6 {
                     for j in 0..3 {
                         let key = format!("r{}{}", i + 1, j + 1);
-                        if let Some(v) = sub.quantity(&key, Dim::ElectroOptic, sub_unit.as_deref())? {
+                        if let Some(v) =
+                            sub.quantity(&key, Dim::ElectroOptic, sub_unit.as_deref())?
+                        {
                             raw[i][j] = Some(v);
                             any = true;
                         }
                     }
                 }
                 if !any {
-                    return Err(sub.err("", "write matrix = [...] or named Pockels constants like r33, r13, r51"));
+                    return Err(sub.err(
+                        "",
+                        "write matrix = [...] or named Pockels constants like r33, r13, r51",
+                    ));
                 }
                 expand_eo_named(pg, &raw)
             };
@@ -1366,8 +1535,14 @@ impl ElectroOptic {
             Ok(out)
         };
 
-        let clamped = s.sub("clamped")?.map(|mut sub| read_sub_6x3(&mut sub)).transpose()?;
-        let free = s.sub("free")?.map(|mut sub| read_sub_6x3(&mut sub)).transpose()?;
+        let clamped = s
+            .sub("clamped")?
+            .map(|mut sub| read_sub_6x3(&mut sub))
+            .transpose()?;
+        let free = s
+            .sub("free")?
+            .map(|mut sub| read_sub_6x3(&mut sub))
+            .transpose()?;
 
         let mut known: Vec<String> = vec![
             "source".into(),
@@ -1409,14 +1584,22 @@ impl ElectroOptic {
                     }
                 }
                 if !any {
-                    return Err(s.err("", "specify [electro_optic.clamped], [electro_optic.free], or r_Ij constants"));
+                    return Err(s.err(
+                        "",
+                        "specify [electro_optic.clamped], [electro_optic.free], or r_Ij constants",
+                    ));
                 }
                 expand_eo_named(pg, &raw)
             };
             match state.as_str() {
                 "clamped" | "S" => (Some(m), None),
                 "free" | "T" => (None, Some(m)),
-                other => return Err(s.err("state", format!("unknown state '{other}'; expected \"clamped\" or \"free\""))),
+                other => {
+                    return Err(s.err(
+                        "state",
+                        format!("unknown state '{other}'; expected \"clamped\" or \"free\""),
+                    ))
+                }
             }
         };
 
@@ -1442,7 +1625,9 @@ impl ElectroOptic {
                 let mut sub = toml::Table::new();
                 let rows = m
                     .iter()
-                    .map(|r| toml::Value::Array(r.iter().copied().map(toml::Value::Float).collect()))
+                    .map(|r| {
+                        toml::Value::Array(r.iter().copied().map(toml::Value::Float).collect())
+                    })
                     .collect();
                 sub.insert("matrix".into(), toml::Value::Array(rows));
                 tbl.insert(name.into(), toml::Value::Table(sub));
@@ -1476,7 +1661,11 @@ impl Viscoelastic {
         match (temp_k, &self.viscosity_t) {
             (Some(t), Some(vt)) => {
                 let checked = vt.eval_checked(t);
-                let eta_t = if checked.value.is_finite() && checked.value >= 0.0 { checked.value } else { 0.0 };
+                let eta_t = if checked.value.is_finite() && checked.value >= 0.0 {
+                    checked.value
+                } else {
+                    0.0
+                };
                 let eta_ref = vt.at_ref();
                 let mut m = self.matrix;
                 let norm = m.iter().flatten().fold(0.0_f64, |a, &v| a.max(v.abs()));
@@ -1506,11 +1695,15 @@ impl Viscoelastic {
             }
         }
         let vt_unit = s.string("viscosity_T_unit")?.or_else(|| unit_str.clone());
-        let viscosity_t = TempCurve::read(s, "viscosity_T", Dim::DynamicViscosity, vt_unit.as_deref())?;
+        let viscosity_t =
+            TempCurve::read(s, "viscosity_T", Dim::DynamicViscosity, vt_unit.as_deref())?;
         if let Some(ref vt) = viscosity_t {
             let vref = vt.at_ref();
             if !vref.is_finite() || vref < 0.0 {
-                return Err(s.err("viscosity_T", "viscosity_T reference value must be finite and >= 0"));
+                return Err(s.err(
+                    "viscosity_T",
+                    "viscosity_T reference value must be finite and >= 0",
+                ));
             }
         }
 
@@ -1560,7 +1753,11 @@ impl Viscoelastic {
 
         // Passivity / positive-semidefiniteness check
         let evals = sym_eigenvalues(matrix);
-        let scale = matrix.iter().flatten().fold(0.0_f64, |a, &v| a.max(v.abs())).max(f64::MIN_POSITIVE);
+        let scale = matrix
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |a, &v| a.max(v.abs()))
+            .max(f64::MIN_POSITIVE);
         if evals[0] < -1e-9 * scale {
             return Err(s.err(
                 "",
@@ -1612,7 +1809,9 @@ fn expand_viscous_named(pg: Option<PointGroup>, raw: &[[Option<f64>; 6]; 6]) -> 
     }
     let sym = matches!(
         pg,
-        Some(PointGroup::Isotropic) | Some(PointGroup::Oh | PointGroup::Td | PointGroup::O432) | None
+        Some(PointGroup::Isotropic)
+            | Some(PointGroup::Oh | PointGroup::Td | PointGroup::O432)
+            | None
     );
     if sym {
         let e11 = raw[0][0].unwrap_or(0.0);
@@ -1633,7 +1832,15 @@ fn expand_viscous_named(pg: Option<PointGroup>, raw: &[[Option<f64>; 6]; 6]) -> 
         }
     } else if matches!(
         pg,
-        Some(PointGroup::C6v | PointGroup::D6 | PointGroup::D6h | PointGroup::TransverseIsotropic | PointGroup::C3v | PointGroup::D3d | PointGroup::D3)
+        Some(
+            PointGroup::C6v
+                | PointGroup::D6
+                | PointGroup::D6h
+                | PointGroup::TransverseIsotropic
+                | PointGroup::C3v
+                | PointGroup::D3d
+                | PointGroup::D3
+        )
     ) {
         if raw[1][1].is_none() && raw[0][0].is_some() {
             m[1][1] = m[0][0];
@@ -1701,7 +1908,10 @@ pub fn resolve_piezo_legendre_duals(
             (c, *f)
         }
         (None, None) => {
-            return Err("Legendre dual requires at least eps_clamped or eps_free relative permittivity".into());
+            return Err(
+                "Legendre dual requires at least eps_clamped or eps_free relative permittivity"
+                    .into(),
+            );
         }
     };
 
@@ -1746,7 +1956,13 @@ pub fn stiffness_to_textbook_voigt(s: &Stiffness) -> M6 {
                 }
             }
         }
-        Stiffness::Hexagonal { c11, c12, c13, c33, c44 } => {
+        Stiffness::Hexagonal {
+            c11,
+            c12,
+            c13,
+            c33,
+            c44,
+        } => {
             set(0, 0, c11);
             set(1, 1, c11);
             set(2, 2, c33);
@@ -1757,7 +1973,14 @@ pub fn stiffness_to_textbook_voigt(s: &Stiffness) -> M6 {
             set(4, 4, c44);
             set(5, 5, 0.5 * (c11 - c12));
         }
-        Stiffness::Trigonal { c11, c12, c13, c14, c33, c44 } => {
+        Stiffness::Trigonal {
+            c11,
+            c12,
+            c13,
+            c14,
+            c33,
+            c44,
+        } => {
             set(0, 0, c11);
             set(1, 1, c11);
             set(2, 2, c33);
@@ -1825,7 +2048,10 @@ fn read_3x6_tree(s: &Section, key: &str, tree: &Tree) -> Result<[[f64; 6]; 3], M
     let mut out = [[0.0; 6]; 3];
     for (i, row) in rows.iter().enumerate() {
         let Tree::List(cols) = row else {
-            return Err(s.err(key, "each row of the 3x6 matrix must be a list of 6 numbers"));
+            return Err(s.err(
+                key,
+                "each row of the 3x6 matrix must be a list of 6 numbers",
+            ));
         };
         let vals: Option<Vec<f64>> = cols.iter().map(tree_num).collect();
         match vals {
@@ -1846,7 +2072,10 @@ fn read_6x3_tree(s: &Section, key: &str, tree: &Tree) -> Result<[[f64; 3]; 6], M
     let mut out = [[0.0; 3]; 6];
     for (i, row) in rows.iter().enumerate() {
         let Tree::List(cols) = row else {
-            return Err(s.err(key, "each row of the 6x3 matrix must be a list of 3 numbers"));
+            return Err(s.err(
+                key,
+                "each row of the 6x3 matrix must be a list of 3 numbers",
+            ));
         };
         let vals: Option<Vec<f64>> = cols.iter().map(tree_num).collect();
         match vals {
@@ -1867,7 +2096,10 @@ fn read_6x6_tree(s: &Section, key: &str, tree: &Tree) -> Result<M6, MaterialErro
     let mut out = [[0.0; 6]; 6];
     for (i, row) in rows.iter().enumerate() {
         let Tree::List(cols) = row else {
-            return Err(s.err(key, "each row of the 6x6 matrix must be a list of 6 numbers"));
+            return Err(s.err(
+                key,
+                "each row of the 6x6 matrix must be a list of 6 numbers",
+            ));
         };
         let vals: Option<Vec<f64>> = cols.iter().map(tree_num).collect();
         match vals {
@@ -1879,12 +2111,27 @@ fn read_6x6_tree(s: &Section, key: &str, tree: &Tree) -> Result<M6, MaterialErro
 }
 
 fn symmetrize_checked_6x6(s: &Section, key: &str, m: &M6) -> Result<M6, MaterialError> {
-    let sc = m.iter().flatten().fold(0.0_f64, |a, &v| a.max(v.abs())).max(f64::MIN_POSITIVE);
+    let sc = m
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |a, &v| a.max(v.abs()))
+        .max(f64::MIN_POSITIVE);
     let mut out = *m;
     for i in 0..6 {
         for j in (i + 1)..6 {
             if (m[i][j] - m[j][i]).abs() > 1e-9 * sc {
-                return Err(s.err(key, format!("matrix entry ({},{}) = {} differs from ({},{}) = {}", i + 1, j + 1, m[i][j], j + 1, i + 1, m[j][i])));
+                return Err(s.err(
+                    key,
+                    format!(
+                        "matrix entry ({},{}) = {} differs from ({},{}) = {}",
+                        i + 1,
+                        j + 1,
+                        m[i][j],
+                        j + 1,
+                        i + 1,
+                        m[j][i]
+                    ),
+                ));
             }
             let avg = 0.5 * (m[i][j] + m[j][i]);
             out[i][j] = avg;
@@ -1939,7 +2186,10 @@ mod tests {
         assert!((pe.matrix[3][3] - (-0.0745)).abs() < 1e-12);
         let r = super::super::rotation([37.0, 52.0, -19.0]);
         let rot = pe.rotate_voigt(&r);
-        assert!(max_diff_6x6(&rot, &pe.matrix) < 1e-13, "isotropic photoelastic not invariant");
+        assert!(
+            max_diff_6x6(&rot, &pe.matrix) < 1e-13,
+            "isotropic photoelastic not invariant"
+        );
     }
 
     #[test]
@@ -1958,15 +2208,24 @@ mod tests {
         // Must be strictly invariant under 120 deg C3z rotation, and NOT invariant under 60 deg!
         let rot120 = pe.rotate_voigt(&rot_z_deg(120.0));
         let rot60 = pe.rotate_voigt(&rot_z_deg(60.0));
-        assert!(max_diff_6x6(&rot120, &pe.matrix) < 1e-12, "3m photoelastic failed 120 deg C3z invariance");
-        assert!(max_diff_6x6(&rot60, &pe.matrix) > 0.05, "3m photoelastic should change p14/p41 under 60 deg");
+        assert!(
+            max_diff_6x6(&rot120, &pe.matrix) < 1e-12,
+            "3m photoelastic failed 120 deg C3z invariance"
+        );
+        assert!(
+            max_diff_6x6(&rot60, &pe.matrix) > 0.05,
+            "3m photoelastic should change p14/p41 under 60 deg"
+        );
 
         // Piezo strain-charge d_iJ with factor-of-2 shear rule d16 = -2 * d22:
         let d_toml = "unit = \"pC/N\"\nd15 = 69.2\nd22 = 20.8\nd31 = -0.85\nd33 = 6.0\n";
         let dtbl: toml::Table = d_toml.parse().unwrap();
         let mut ds = Section::new("linbo3", "piezoelectric", &dtbl);
         let d_pz = Piezoelectric::read(&mut ds, Some(PointGroup::C3v)).unwrap();
-        assert!((d_pz.matrix[0][5] - (-41.6e-12)).abs() < 1e-22, "d16 = -2*d22");
+        assert!(
+            (d_pz.matrix[0][5] - (-41.6e-12)).abs() < 1e-22,
+            "d16 = -2*d22"
+        );
         assert!(max_diff_3x6(&d_pz.rotate(&rot_z_deg(120.0)), &d_pz.matrix) < 1e-22);
         assert!(max_diff_3x6(&d_pz.rotate(&rot_z_deg(60.0)), &d_pz.matrix) > 10e-12);
 
@@ -1982,23 +2241,47 @@ mod tests {
         let e_stress = d_pz.stress_charge(Some(&ce)).unwrap();
         // Exact e = d C^E values for Weis & Gaylord (1985) LiNbO3 inputs:
         // e22 = d22*(C11-C12) - d15*C14 = 2.44236, e15 = d15*C44 - 2*d22*C14 = 3.7638, e16 = -e22
-        assert!((e_stress[0][5] + e_stress[1][1]).abs() < 1e-10, "e16 must equal -e22 for 3m");
-        assert!((e_stress[1][1] - 2.44236).abs() < 1e-4, "LiNbO3 e22 = {}", e_stress[1][1]);
-        assert!((e_stress[0][4] - 3.7638).abs() < 1e-4, "LiNbO3 e15 = {}", e_stress[0][4]);
+        assert!(
+            (e_stress[0][5] + e_stress[1][1]).abs() < 1e-10,
+            "e16 must equal -e22 for 3m"
+        );
+        assert!(
+            (e_stress[1][1] - 2.44236).abs() < 1e-4,
+            "LiNbO3 e22 = {}",
+            e_stress[1][1]
+        );
+        assert!(
+            (e_stress[0][4] - 3.7638).abs() < 1e-4,
+            "LiNbO3 e15 = {}",
+            e_stress[0][4]
+        );
 
-        let eps_s = TensorProp::Uniaxial { perp: 44.3, par: 27.9 }.matrix();
+        let eps_s = TensorProp::Uniaxial {
+            perp: 44.3,
+            par: 27.9,
+        }
+        .matrix();
         let (ec, ef, _, cd) = resolve_piezo_legendre_duals(&ce, &d_pz, Some(&eps_s), None).unwrap();
         assert!((ec[0][0] - 44.3).abs() < 1e-12);
         // Strong electromechanical coupling in LiNbO3 boosts eps^T_11 (~ 83..86) well above eps^S_11 (44.3)
-        assert!(ef[0][0] > 78.0 && ef[0][0] < 90.0, "LiNbO3 eps^T_11 = {}", ef[0][0]);
+        assert!(
+            ef[0][0] > 78.0 && ef[0][0] < 90.0,
+            "LiNbO3 eps^T_11 = {}",
+            ef[0][0]
+        );
         // Acoustic stiffening raises C44^D (~ 86..96 GPa) well above C44^E (59.5 GPa)
-        assert!(cd[3][3] > 80e9 && cd[3][3] < 100e9, "LiNbO3 C44^D = {} GPa", cd[3][3] * 1e-9);
+        assert!(
+            cd[3][3] > 80e9 && cd[3][3] < 100e9,
+            "LiNbO3 C44^D = {} GPa",
+            cd[3][3] * 1e-9
+        );
     }
 
     #[test]
     fn scaln_6mm_legendre_dual_c33d_boost() {
         // Sc_0.3 Al_0.7 N (wurtzite 6mm): strongly enhanced e33 = 2.45 C/m^2, C^E, clamped eps_r = (14.5, 14.5, 15.8)
-        let pz_toml = "form = \"stress_charge\"\nunit = \"C/m^2\"\ne31 = -0.78\ne33 = 2.45\ne15 = -0.35\n";
+        let pz_toml =
+            "form = \"stress_charge\"\nunit = \"C/m^2\"\ne31 = -0.78\ne33 = 2.45\ne15 = -0.35\n";
         let tbl: toml::Table = pz_toml.parse().unwrap();
         let mut s = Section::new("scaln", "piezoelectric", &tbl);
         let pz = Piezoelectric::read(&mut s, Some(PointGroup::C6v)).unwrap();
@@ -2010,11 +2293,23 @@ mod tests {
             c33: 262e9,
             c44: 105e9,
         });
-        let eps_s = TensorProp::Uniaxial { perp: 14.5, par: 15.8 }.matrix();
+        let eps_s = TensorProp::Uniaxial {
+            perp: 14.5,
+            par: 15.8,
+        }
+        .matrix();
         let (_, ef, _, cd) = resolve_piezo_legendre_duals(&ce, &pz, Some(&eps_s), None).unwrap();
         // C33^D = C33^E + e33^2 / (eps0 * eps_s_33) = 262 GPa + 2.45^2 / (8.854e-12 * 15.8) = 262 + 42.9 = 304.9 GPa
-        assert!((cd[2][2] - 304.9e9).abs() < 1e9, "Sc0.3Al0.7N C33^D = {} GPa", cd[2][2] * 1e-9);
-        assert!(ef[2][2] > 18.0, "Sc0.3Al0.7N eps^T_33 > eps^S_33: {}", ef[2][2]);
+        assert!(
+            (cd[2][2] - 304.9e9).abs() < 1e9,
+            "Sc0.3Al0.7N C33^D = {} GPa",
+            cd[2][2] * 1e-9
+        );
+        assert!(
+            ef[2][2] > 18.0,
+            "Sc0.3Al0.7N eps^T_33 > eps^S_33: {}",
+            ef[2][2]
+        );
     }
 
     #[test]
@@ -2027,11 +2322,17 @@ mod tests {
             ..Default::default()
         };
         // Low power, 5 GHz, 10 mK: h f / (2 k_B T) = 12 >> 1 -> full TLS loss (~3.1e-6 * 11.45)
-        let (_, loss_mk_low) = dl.complex_permittivity(Some(5e9), Some(0.01), Some(0.01), false).unwrap();
+        let (_, loss_mk_low) = dl
+            .complex_permittivity(Some(5e9), Some(0.01), Some(0.01), false)
+            .unwrap();
         // High power E = 1000 V/m >> E_c = 10 V/m: TLS quenched by ~100x, leaving ~1e-7 bulk floor
-        let (_, loss_mk_high) = dl.complex_permittivity(Some(5e9), Some(0.01), Some(1000.0), false).unwrap();
+        let (_, loss_mk_high) = dl
+            .complex_permittivity(Some(5e9), Some(0.01), Some(1000.0), false)
+            .unwrap();
         // High temperature 2 K, low power: h f / (2 k_B T) = 0.06 -> tanh ~ 0.06
-        let (_, loss_2k_low) = dl.complex_permittivity(Some(5e9), Some(2.0), Some(0.01), false).unwrap();
+        let (_, loss_2k_low) = dl
+            .complex_permittivity(Some(5e9), Some(2.0), Some(0.01), false)
+            .unwrap();
 
         assert!(loss_mk_low[0][0] > 10.0 * loss_mk_high[0][0]);
         assert!(loss_mk_low[0][0] > 10.0 * loss_2k_low[0][0]);
@@ -2040,14 +2341,19 @@ mod tests {
 
     #[test]
     fn tls_saturation_factor_is_zero_at_dc() {
-        assert_eq!(tls_saturation_factor(3e-6, Some(10.0), Some(0.0), Some(0.01), Some(0.0)), 0.0);
+        assert_eq!(
+            tls_saturation_factor(3e-6, Some(10.0), Some(0.0), Some(0.01), Some(0.0)),
+            0.0
+        );
         let dl = Dielectric {
             eps_clamped: Some(TensorProp::Scalar(11.45)),
             tls_tan_delta_0: Some(3e-6),
             tls_e_crit: Some(10.0),
             ..Default::default()
         };
-        let (_, loss_dc) = dl.complex_permittivity(Some(0.0), Some(0.01), None, false).unwrap();
+        let (_, loss_dc) = dl
+            .complex_permittivity(Some(0.0), Some(0.01), None, false)
+            .unwrap();
         assert_eq!(loss_dc, [[0.0; 3]; 3]);
     }
 }

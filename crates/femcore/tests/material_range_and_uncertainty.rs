@@ -8,13 +8,19 @@
 
 use femcore::material::schema::material_schema;
 use femcore::material::state_t::PointGroup;
-use femcore::material::{Library, MaterialSpec, Source, TempClampInfo, TempCurve, TempTensor, TEMP_CURVE_KEYS};
+use femcore::material::{
+    Library, MaterialSpec, Source, TempClampInfo, TempCurve, TempTensor, TEMP_CURVE_KEYS,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 
 fn repo_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
 }
 
 fn toml_to_json(v: &toml::Value) -> Value {
@@ -25,7 +31,11 @@ fn toml_to_json(v: &toml::Value) -> Value {
         toml::Value::Boolean(b) => Value::Bool(*b),
         toml::Value::Datetime(d) => Value::String(d.to_string()),
         toml::Value::Array(a) => Value::Array(a.iter().map(toml_to_json).collect()),
-        toml::Value::Table(t) => Value::Object(t.iter().map(|(k, x)| (k.clone(), toml_to_json(x))).collect()),
+        toml::Value::Table(t) => Value::Object(
+            t.iter()
+                .map(|(k, x)| (k.clone(), toml_to_json(x)))
+                .collect(),
+        ),
     }
 }
 
@@ -69,7 +79,10 @@ fn validate_json_schema(root: &Value, schema: &Value, v: &Value, at: &str) -> Re
             _ => vec![],
         };
         let k = json_kind(v);
-        if !allowed.iter().any(|a| *a == k || (*a == "number" && k == "integer")) {
+        if !allowed
+            .iter()
+            .any(|a| *a == k || (*a == "number" && k == "integer"))
+        {
             return Err(format!("{at}: type {k}, expected {allowed:?}"));
         }
     }
@@ -78,7 +91,10 @@ fn validate_json_schema(root: &Value, schema: &Value, v: &Value, at: &str) -> Re
             return Err(format!("{at}: {x} < minimum {m}"));
         }
     }
-    if let (Some(x), Some(m)) = (v.as_f64(), schema.get("exclusiveMinimum").and_then(Value::as_f64)) {
+    if let (Some(x), Some(m)) = (
+        v.as_f64(),
+        schema.get("exclusiveMinimum").and_then(Value::as_f64),
+    ) {
         if x <= m {
             return Err(format!("{at}: {x} <= exclusiveMinimum {m}"));
         }
@@ -93,7 +109,10 @@ fn validate_json_schema(root: &Value, schema: &Value, v: &Value, at: &str) -> Re
             }
         }
         if ok != 1 {
-            return Err(format!("{at}: matched {ok} of oneOf alternatives ({})", errs.join(" | ")));
+            return Err(format!(
+                "{at}: matched {ok} of oneOf alternatives ({})",
+                errs.join(" | ")
+            ));
         }
     }
     if let Some(any) = schema.get("anyOf") {
@@ -106,11 +125,19 @@ fn validate_json_schema(root: &Value, schema: &Value, v: &Value, at: &str) -> Re
             }
         }
         if ok == 0 {
-            return Err(format!("{at}: matched 0 of anyOf alternatives ({})", errs.join(" | ")));
+            return Err(format!(
+                "{at}: matched 0 of anyOf alternatives ({})",
+                errs.join(" | ")
+            ));
         }
     }
     if let Value::Object(obj) = v {
-        for r in schema.get("required").and_then(Value::as_array).into_iter().flatten() {
+        for r in schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let k = r.as_str().unwrap();
             if !obj.contains_key(k) {
                 return Err(format!("{at}: missing required key '{k}'"));
@@ -122,7 +149,9 @@ fn validate_json_schema(root: &Value, schema: &Value, v: &Value, at: &str) -> Re
             if let Some(ps) = props.and_then(|p| p.get(k)) {
                 validate_json_schema(root, ps, val, &format!("{at}.{k}"))?;
             } else if forbid_extra {
-                return Err(format!("{at}: unexpected property '{k}' under additionalProperties=false"));
+                return Err(format!(
+                    "{at}: unexpected property '{k}' under additionalProperties=false"
+                ));
             }
         }
     }
@@ -151,8 +180,14 @@ fn validate_json_schema(root: &Value, schema: &Value, v: &Value, at: &str) -> Re
 #[test]
 fn t_range_schema_closes_temp_curve_and_model_and_validates_toml_materials() {
     let schema = material_schema();
-    assert_eq!(schema["$defs"]["temp_curve"]["additionalProperties"], json!(false));
-    assert_eq!(schema["$defs"]["model"]["additionalProperties"], json!(false));
+    assert_eq!(
+        schema["$defs"]["temp_curve"]["additionalProperties"],
+        json!(false)
+    );
+    assert_eq!(
+        schema["$defs"]["model"]["additionalProperties"],
+        json!(false)
+    );
 
     let tc_props: BTreeSet<String> = schema["$defs"]["temp_curve"]["properties"]
         .as_object()
@@ -161,11 +196,15 @@ fn t_range_schema_closes_temp_curve_and_model_and_validates_toml_materials() {
         .cloned()
         .collect();
     let expected_tc: BTreeSet<String> = TEMP_CURVE_KEYS.iter().map(|s| (*s).to_string()).collect();
-    assert_eq!(tc_props, expected_tc, "TEMP_CURVE_KEYS must match $defs.temp_curve");
+    assert_eq!(
+        tc_props, expected_tc,
+        "TEMP_CURVE_KEYS must match $defs.temp_curve"
+    );
     assert!(tc_props.contains("T_range"));
     assert!(!tc_props.contains("t_range"));
 
-    let mut samples = vec![repo_root().join("docs/architecture/contracts/material_kitchen_sink.v2.toml")];
+    let mut samples =
+        vec![repo_root().join("docs/architecture/contracts/material_kitchen_sink.v2.toml")];
     let mut lib_files: Vec<_> = std::fs::read_dir(repo_root().join("materials"))
         .unwrap()
         .filter_map(|e| e.ok().map(|x| x.path()))
@@ -181,8 +220,13 @@ fn t_range_schema_closes_temp_curve_and_model_and_validates_toml_materials() {
             continue;
         }
         let json_val = toml_to_json(&toml::Value::Table(raw));
-        validate_json_schema(&schema, &schema, &json_val, path.file_name().unwrap().to_str().unwrap())
-            .unwrap_or_else(|e| panic!("{} failed schema validation: {e}", path.display()));
+        validate_json_schema(
+            &schema,
+            &schema,
+            &json_val,
+            path.file_name().unwrap().to_str().unwrap(),
+        )
+        .unwrap_or_else(|e| panic!("{} failed schema validation: {e}", path.display()));
     }
 
     // Lowercase `t_range` inside log10_poly must fail BOTH JSON Schema (additionalProperties: false) AND MaterialSpec loader.
@@ -192,9 +236,14 @@ name = "bad_lowercase_t_range"
 [thermal]
 specific_heat_T = { form = "log10_poly", t_range = [4.0, 300.0], coeffs = [1.0, 0.2], unit = "J/(kg*K)" }
 "#;
-    let bad_json = toml_to_json(&toml::Value::Table(bad_toml.parse::<toml::Table>().unwrap()));
+    let bad_json = toml_to_json(&toml::Value::Table(
+        bad_toml.parse::<toml::Table>().unwrap(),
+    ));
     let schema_err = validate_json_schema(&schema, &schema, &bad_json, "bad").unwrap_err();
-    assert!(schema_err.contains("additionalProperties") || schema_err.contains("oneOf"), "{schema_err}");
+    assert!(
+        schema_err.contains("additionalProperties") || schema_err.contains("oneOf"),
+        "{schema_err}"
+    );
     let load_err = MaterialSpec::from_toml(bad_toml).unwrap_err().to_string();
     assert!(load_err.contains("T_range"), "{load_err}");
 }
@@ -205,7 +254,11 @@ fn temp_curve_eval_checked_and_eval_strict_report_out_of_range_clamps() {
     let lib = Library::load_dir(&dir).unwrap();
     let cu4k = lib.require("copper_4k").unwrap();
 
-    let cp_curve = cu4k.thermal.specific_heat_t.as_ref().expect("copper_4k specific_heat_T");
+    let cp_curve = cu4k
+        .thermal
+        .specific_heat_t
+        .as_ref()
+        .expect("copper_4k specific_heat_T");
     assert_eq!(cp_curve.t_range(), Some([4.0, 300.0]));
 
     // Endpoints and interior are NOT clamped.
@@ -220,7 +273,11 @@ fn temp_curve_eval_checked_and_eval_strict_report_out_of_range_clamps() {
     let below = cp_curve.eval_checked(1.5);
     assert_eq!(
         below.clamp,
-        Some(TempClampInfo { requested_k: 1.5, clamped_k: 4.0, bounds_k: [4.0, 300.0] })
+        Some(TempClampInfo {
+            requested_k: 1.5,
+            clamped_k: 4.0,
+            bounds_k: [4.0, 300.0]
+        })
     );
     assert_eq!(below.value, cp_curve.eval(4.0));
     assert_eq!(cp_curve.eval_strict(1.5).unwrap_err(), below.clamp.unwrap());
@@ -229,7 +286,11 @@ fn temp_curve_eval_checked_and_eval_strict_report_out_of_range_clamps() {
     let above = cp_curve.eval_checked(450.0);
     assert_eq!(
         above.clamp,
-        Some(TempClampInfo { requested_k: 450.0, clamped_k: 300.0, bounds_k: [4.0, 300.0] })
+        Some(TempClampInfo {
+            requested_k: 450.0,
+            clamped_k: 300.0,
+            bounds_k: [4.0, 300.0]
+        })
     );
     assert_eq!(above.value, cp_curve.eval(300.0));
 
@@ -241,7 +302,14 @@ fn temp_curve_eval_checked_and_eval_strict_report_out_of_range_clamps() {
     let (k_hi, k_clamps_hi) = cu4k.thermal_conductivity_at_checked(Some(350.0)).unwrap();
     assert_eq!(
         k_clamps_hi,
-        vec![(None, TempClampInfo { requested_k: 350.0, clamped_k: 293.15, bounds_k: [4.0, 293.15] })]
+        vec![(
+            None,
+            TempClampInfo {
+                requested_k: 350.0,
+                clamped_k: 293.15,
+                bounds_k: [4.0, 293.15]
+            }
+        )]
     );
     assert!((k_hi.as_scalar().unwrap() - 401.0).abs() < 1e-9);
 
@@ -294,11 +362,17 @@ source = { cite = "APPROXIMATE thermo-optic range exemplar" }
     let cold = opt.nk_checked(0, 1.55e-6, Some(40.0)).unwrap();
     assert_eq!(
         cold.clamp,
-        Some(TempClampInfo { requested_k: 40.0, clamped_k: 100.0, bounds_k: [100.0, 400.0] })
+        Some(TempClampInfo {
+            requested_k: 40.0,
+            clamped_k: 100.0,
+            bounds_k: [100.0, 400.0]
+        })
     );
     assert_eq!(cold.value.0, opt.nk(0, 1.55e-6, Some(100.0)).unwrap().0);
 
-    let (_, eps_clamps) = mat.optical_permittivity_checked(1.55e-6, Some(520.0), [0.0; 3]).unwrap();
+    let (_, eps_clamps) = mat
+        .optical_permittivity_checked(1.55e-6, Some(520.0), [0.0; 3])
+        .unwrap();
     assert_eq!(eps_clamps.len(), 3);
     assert_eq!(eps_clamps[0].1.clamped_k, 400.0);
 
@@ -306,7 +380,12 @@ source = { cite = "APPROXIMATE thermo-optic range exemplar" }
     let s_approx = Source::text("APPROXIMATE room-T estimate");
     let s_unver = Source::text("UNVERIFIED handbook table");
     let s_both = Source::text("APPROXIMATE and UNVERIFIED placeholder");
-    let s_verified = Source { cite: "Peer reviewed paper".into(), url: None, doi: None, verified: Some("2026-11-26".into()) };
+    let s_verified = Source {
+        cite: "Peer reviewed paper".into(),
+        url: None,
+        doi: None,
+        verified: Some("2026-11-26".into()),
+    };
 
     assert!(s_approx.flags_uncertainty() && s_approx.is_approximate() && !s_approx.is_unverified());
     assert!(s_unver.flags_uncertainty() && s_unver.is_unverified() && !s_unver.is_approximate());

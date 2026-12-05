@@ -330,8 +330,7 @@ fn tet_det6_f64(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
     let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
     let w = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
-    u[0] * (v[1] * w[2] - v[2] * w[1])
-        - u[1] * (v[0] * w[2] - v[2] * w[0])
+    u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0])
         + u[2] * (v[0] * w[1] - v[1] * w[0])
 }
 
@@ -852,9 +851,20 @@ impl Cdt3dOutput {
     pub fn to_simplex_mesh(&self) -> Result<SimplexMesh, String> {
         let points: Vec<f64> = self.verts.iter().flat_map(|p| p.iter().copied()).collect();
         let cells: Vec<u32> = self.tets.iter().flat_map(|t| t.iter().copied()).collect();
-        let facets: Vec<u32> = self.facets.iter().flat_map(|f| f.v.iter().copied()).collect();
+        let facets: Vec<u32> = self
+            .facets
+            .iter()
+            .flat_map(|f| f.v.iter().copied())
+            .collect();
         let facet_labels: Vec<i32> = self.facets.iter().map(|f| f.label).collect();
-        let sm = SimplexMesh::new(3, points, cells, self.domain_ids.clone(), facets, facet_labels);
+        let sm = SimplexMesh::new(
+            3,
+            points,
+            cells,
+            self.domain_ids.clone(),
+            facets,
+            facet_labels,
+        );
         sm.check()?;
         Ok(sm)
     }
@@ -862,7 +872,10 @@ impl Cdt3dOutput {
     /// Converts the CDT output into a checked solver [`SimplexMesh`] using `labels` to map
     /// 0-based region indices to 1-based `LabelMap::domains[r].id` and 0-based `face_id` to
     /// `labels.label_of_edge(face_id)`.
-    pub fn to_solver_mesh_with_labels(&self, labels: &geom::labels::LabelMap) -> Result<SimplexMesh, String> {
+    pub fn to_solver_mesh_with_labels(
+        &self,
+        labels: &geom::labels::LabelMap,
+    ) -> Result<SimplexMesh, String> {
         let points: Vec<f64> = self.verts.iter().flat_map(|p| p.iter().copied()).collect();
         let cells: Vec<u32> = self.tets.iter().flat_map(|t| t.iter().copied()).collect();
         let cell_labels: Vec<i32> = self
@@ -876,7 +889,11 @@ impl Cdt3dOutput {
                 }
             })
             .collect();
-        let facets: Vec<u32> = self.facets.iter().flat_map(|f| f.v.iter().copied()).collect();
+        let facets: Vec<u32> = self
+            .facets
+            .iter()
+            .flat_map(|f| f.v.iter().copied())
+            .collect();
         let facet_labels: Vec<i32> = self
             .facets
             .iter()
@@ -893,7 +910,13 @@ impl Cdt3dOutput {
     pub fn to_tagged_adapt_mesh(
         &self,
         labels: &geom::labels::LabelMap,
-    ) -> Result<(crate::adapt::work::SimplexMesh<3>, crate::adapt::topo3::TaggedTopo3), String> {
+    ) -> Result<
+        (
+            crate::adapt::work::SimplexMesh<3>,
+            crate::adapt::topo3::TaggedTopo3,
+        ),
+        String,
+    > {
         let mut work = crate::adapt::work::SimplexMesh::<3> {
             points: self.verts.clone(),
             ..Default::default()
@@ -1372,10 +1395,7 @@ impl Delaunay3 {
                         return false;
                     }
                     let outer_slot = if nb != NONE {
-                        let Some(slot) = self.tets[nb as usize]
-                            .nb
-                            .iter()
-                            .position(|&x| x == ti)
+                        let Some(slot) = self.tets[nb as usize].nb.iter().position(|&x| x == ti)
                         else {
                             return false;
                         };
@@ -1448,7 +1468,8 @@ impl Delaunay3 {
     /// Builds alive vertex -> tet and sorted edge -> tet incidence maps in a single `O(T)` pass.
     fn build_incidence(&self) -> IncidenceMap {
         let mut vert_tets = vec![Vec::new(); self.pts.len()];
-        let mut edge_tets: HashMap<[u32; 2], Vec<u32>> = HashMap::with_capacity(self.tets.len() * 3);
+        let mut edge_tets: HashMap<[u32; 2], Vec<u32>> =
+            HashMap::with_capacity(self.tets.len() * 3);
         for (ti, t) in self.tets.iter().enumerate() {
             if !t.alive {
                 continue;
@@ -1539,10 +1560,7 @@ impl Delaunay3 {
                     let f = OUTWARD_FACE[k];
                     let fk = sorted_face(st.v[f[0]], st.v[f[1]], st.v[f[2]]);
                     let oslot = if nb != NONE {
-                        let Some(slot) = self.tets[nb as usize]
-                            .nb
-                            .iter()
-                            .position(|&x| x == si)
+                        let Some(slot) = self.tets[nb as usize].nb.iter().position(|&x| x == si)
                         else {
                             return false;
                         };
@@ -1561,7 +1579,11 @@ impl Delaunay3 {
         let mut internal_faces: BTreeMap<[u32; 3], (u32, usize)> = BTreeMap::new();
         for &nv in new_verts {
             let new_id = self.tets.len() as u32;
-            let mut nt = Tet { v: nv, nb: [NONE; 4], alive: true };
+            let mut nt = Tet {
+                v: nv,
+                nb: [NONE; 4],
+                alive: true,
+            };
             for k in 0..4 {
                 let f = OUTWARD_FACE[k];
                 let fk = sorted_face(nt.v[f[0]], nt.v[f[1]], nt.v[f[2]]);
@@ -1610,9 +1632,24 @@ impl Delaunay3 {
             }
             let f = OUTWARD_FACE[ka];
             let (u, v, w) = (t.v[f[0]], t.v[f[1]], t.v[f[2]]);
-            let o1 = tet_orient(self.pts[a as usize], self.pts[b as usize], self.pts[u as usize], self.pts[v as usize]);
-            let o2 = tet_orient(self.pts[a as usize], self.pts[b as usize], self.pts[v as usize], self.pts[w as usize]);
-            let o3 = tet_orient(self.pts[a as usize], self.pts[b as usize], self.pts[w as usize], self.pts[u as usize]);
+            let o1 = tet_orient(
+                self.pts[a as usize],
+                self.pts[b as usize],
+                self.pts[u as usize],
+                self.pts[v as usize],
+            );
+            let o2 = tet_orient(
+                self.pts[a as usize],
+                self.pts[b as usize],
+                self.pts[v as usize],
+                self.pts[w as usize],
+            );
+            let o3 = tet_orient(
+                self.pts[a as usize],
+                self.pts[b as usize],
+                self.pts[w as usize],
+                self.pts[u as usize],
+            );
             let pos = o1 > 0.0 && o2 > 0.0 && o3 > 0.0;
             let neg = o1 < 0.0 && o2 < 0.0 && o3 < 0.0;
             if !pos && !neg {
@@ -1663,7 +1700,13 @@ impl Delaunay3 {
                     if !tested.insert(uv_key) {
                         continue;
                     }
-                    if tet_orient(self.pts[a as usize], self.pts[b as usize], self.pts[u as usize], self.pts[v as usize]) != 0.0 {
+                    if tet_orient(
+                        self.pts[a as usize],
+                        self.pts[b as usize],
+                        self.pts[u as usize],
+                        self.pts[v as usize],
+                    ) != 0.0
+                    {
                         continue;
                     }
                     let Some(star) = self.edge_star(u, v, ti) else {
@@ -1685,24 +1728,62 @@ impl Delaunay3 {
                     }
                     let pq: Vec<u32> = link.into_iter().filter(|&x| x != a && x != b).collect();
                     let (p, q) = (pq[0], pq[1]);
-                    let op = tet_orient(self.pts[a as usize], self.pts[u as usize], self.pts[v as usize], self.pts[p as usize]);
-                    let oq = tet_orient(self.pts[a as usize], self.pts[u as usize], self.pts[v as usize], self.pts[q as usize]);
+                    let op = tet_orient(
+                        self.pts[a as usize],
+                        self.pts[u as usize],
+                        self.pts[v as usize],
+                        self.pts[p as usize],
+                    );
+                    let oq = tet_orient(
+                        self.pts[a as usize],
+                        self.pts[u as usize],
+                        self.pts[v as usize],
+                        self.pts[q as usize],
+                    );
                     if !(op * oq < 0.0) {
                         continue;
                     }
                     // Verify segments (a, b) and (u, v) strictly cross inside their shared plane.
-                    let ca = tet_orient(self.pts[p as usize], self.pts[u as usize], self.pts[v as usize], self.pts[a as usize]);
-                    let cb = tet_orient(self.pts[p as usize], self.pts[u as usize], self.pts[v as usize], self.pts[b as usize]);
-                    let cu = tet_orient(self.pts[p as usize], self.pts[a as usize], self.pts[b as usize], self.pts[u as usize]);
-                    let cv = tet_orient(self.pts[p as usize], self.pts[a as usize], self.pts[b as usize], self.pts[v as usize]);
+                    let ca = tet_orient(
+                        self.pts[p as usize],
+                        self.pts[u as usize],
+                        self.pts[v as usize],
+                        self.pts[a as usize],
+                    );
+                    let cb = tet_orient(
+                        self.pts[p as usize],
+                        self.pts[u as usize],
+                        self.pts[v as usize],
+                        self.pts[b as usize],
+                    );
+                    let cu = tet_orient(
+                        self.pts[p as usize],
+                        self.pts[a as usize],
+                        self.pts[b as usize],
+                        self.pts[u as usize],
+                    );
+                    let cv = tet_orient(
+                        self.pts[p as usize],
+                        self.pts[a as usize],
+                        self.pts[b as usize],
+                        self.pts[v as usize],
+                    );
                     if !(ca * cb < 0.0 && cu * cv < 0.0) {
                         continue;
                     }
                     let cand_raw = [[a, b, u, p], [a, b, v, p], [a, b, u, q], [a, b, v, q]];
-                    let Some(t0) = orient_positive_tet(&self.pts, cand_raw[0]) else { continue };
-                    let Some(t1) = orient_positive_tet(&self.pts, cand_raw[1]) else { continue };
-                    let Some(t2) = orient_positive_tet(&self.pts, cand_raw[2]) else { continue };
-                    let Some(t3) = orient_positive_tet(&self.pts, cand_raw[3]) else { continue };
+                    let Some(t0) = orient_positive_tet(&self.pts, cand_raw[0]) else {
+                        continue;
+                    };
+                    let Some(t1) = orient_positive_tet(&self.pts, cand_raw[1]) else {
+                        continue;
+                    };
+                    let Some(t2) = orient_positive_tet(&self.pts, cand_raw[2]) else {
+                        continue;
+                    };
+                    let Some(t3) = orient_positive_tet(&self.pts, cand_raw[3]) else {
+                        continue;
+                    };
                     if self.replace_submesh(&star, &[t0, t1, t2, t3]) {
                         return true;
                     }
@@ -1746,14 +1827,39 @@ impl Delaunay3 {
                 continue;
             }
             let (p, q) = (pq[0], pq[1]);
-            let op = tet_orient(self.pts[a as usize], self.pts[b as usize], self.pts[c as usize], self.pts[p as usize]);
-            let oq = tet_orient(self.pts[a as usize], self.pts[b as usize], self.pts[c as usize], self.pts[q as usize]);
+            let op = tet_orient(
+                self.pts[a as usize],
+                self.pts[b as usize],
+                self.pts[c as usize],
+                self.pts[p as usize],
+            );
+            let oq = tet_orient(
+                self.pts[a as usize],
+                self.pts[b as usize],
+                self.pts[c as usize],
+                self.pts[q as usize],
+            );
             if !(op * oq < 0.0) {
                 continue;
             }
-            let s1 = tet_orient(self.pts[p as usize], self.pts[q as usize], self.pts[a as usize], self.pts[b as usize]);
-            let s2 = tet_orient(self.pts[p as usize], self.pts[q as usize], self.pts[b as usize], self.pts[c as usize]);
-            let s3 = tet_orient(self.pts[p as usize], self.pts[q as usize], self.pts[c as usize], self.pts[a as usize]);
+            let s1 = tet_orient(
+                self.pts[p as usize],
+                self.pts[q as usize],
+                self.pts[a as usize],
+                self.pts[b as usize],
+            );
+            let s2 = tet_orient(
+                self.pts[p as usize],
+                self.pts[q as usize],
+                self.pts[b as usize],
+                self.pts[c as usize],
+            );
+            let s3 = tet_orient(
+                self.pts[p as usize],
+                self.pts[q as usize],
+                self.pts[c as usize],
+                self.pts[a as usize],
+            );
             if !((s1 > 0.0 && s2 > 0.0 && s3 > 0.0) || (s1 < 0.0 && s2 < 0.0 && s3 < 0.0)) {
                 continue;
             }
@@ -1828,24 +1934,46 @@ impl Delaunay3 {
 }
 
 fn orient_positive_tet(pts: &[[f64; 3]], mut v: [u32; 4]) -> Option<[u32; 4]> {
-    let o = tet_orient(pts[v[0] as usize], pts[v[1] as usize], pts[v[2] as usize], pts[v[3] as usize]);
+    let o = tet_orient(
+        pts[v[0] as usize],
+        pts[v[1] as usize],
+        pts[v[2] as usize],
+        pts[v[3] as usize],
+    );
     if o == 0.0 {
         return None;
     }
     if o < 0.0 {
         v.swap(1, 2);
-        if tet_orient(pts[v[0] as usize], pts[v[1] as usize], pts[v[2] as usize], pts[v[3] as usize]) <= 0.0 {
+        if tet_orient(
+            pts[v[0] as usize],
+            pts[v[1] as usize],
+            pts[v[2] as usize],
+            pts[v[3] as usize],
+        ) <= 0.0
+        {
             return None;
         }
     }
-    if tet_det6_f64(pts[v[0] as usize], pts[v[1] as usize], pts[v[2] as usize], pts[v[3] as usize]) <= 0.0 {
+    if tet_det6_f64(
+        pts[v[0] as usize],
+        pts[v[1] as usize],
+        pts[v[2] as usize],
+        pts[v[3] as usize],
+    ) <= 0.0
+    {
         return None;
     }
     Some(v)
 }
 
 /// Computes circumcenter and circumradius of a positively oriented tetrahedron.
-fn tet_circumsphere(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> Option<([f64; 3], f64)> {
+fn tet_circumsphere(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    p3: [f64; 3],
+) -> Option<([f64; 3], f64)> {
     let a = sub3(p1, p0);
     let b = sub3(p2, p0);
     let c = sub3(p3, p0);
@@ -1972,10 +2100,17 @@ fn triangulate_plc_polygon_rec(
         return;
     }
     if k == 3 {
-        let (p0, p1, p2) = (pts[poly[0] as usize], pts[poly[1] as usize], pts[poly[2] as usize]);
+        let (p0, p1, p2) = (
+            pts[poly[0] as usize],
+            pts[poly[1] as usize],
+            pts[poly[2] as usize],
+        );
         let area = dot3(cross3(sub3(p1, p0), sub3(p2, p0)), n_unit);
         if area.abs() > area_eps {
-            out_tris.push(PlcTri3 { v: [poly[0], poly[1], poly[2]], ..t_orig });
+            out_tris.push(PlcTri3 {
+                v: [poly[0], poly[1], poly[2]],
+                ..t_orig
+            });
         }
         return;
     }
@@ -2042,7 +2177,10 @@ fn triangulate_plc_polygon_rec(
     let Some((not_in_dt, _, i, j)) = best else {
         // Degenerate fallback: emit simple fan from poly[0].
         for m in 1..(k - 1) {
-            out_tris.push(PlcTri3 { v: [poly[0], poly[m], poly[m + 1]], ..t_orig });
+            out_tris.push(PlcTri3 {
+                v: [poly[0], poly[m], poly[m + 1]],
+                ..t_orig
+            });
         }
         return;
     };
@@ -2053,8 +2191,12 @@ fn triangulate_plc_polygon_rec(
     let mut sub2: Vec<u32> = Vec::with_capacity(k - (j - i) + 2);
     sub2.extend_from_slice(&poly[j..]);
     sub2.extend_from_slice(&poly[..=i]);
-    triangulate_plc_polygon_rec(t_orig, &sub1, pts, n_unit, area_eps, dt_edges, out_tris, new_chords);
-    triangulate_plc_polygon_rec(t_orig, &sub2, pts, n_unit, area_eps, dt_edges, out_tris, new_chords);
+    triangulate_plc_polygon_rec(
+        t_orig, &sub1, pts, n_unit, area_eps, dt_edges, out_tris, new_chords,
+    );
+    triangulate_plc_polygon_rec(
+        t_orig, &sub2, pts, n_unit, area_eps, dt_edges, out_tris, new_chords,
+    );
 }
 
 fn reconstruct_plc_tris_from_chains(
@@ -2075,7 +2217,11 @@ fn reconstruct_plc_tris_from_chains(
             out_tris.push(t);
             continue;
         }
-        let (p0, p1, p2) = (pts[t.v[0] as usize], pts[t.v[1] as usize], pts[t.v[2] as usize]);
+        let (p0, p1, p2) = (
+            pts[t.v[0] as usize],
+            pts[t.v[1] as usize],
+            pts[t.v[2] as usize],
+        );
         let n = cross3(sub3(p1, p0), sub3(p2, p0));
         let n2 = dot3(n, n);
         if n2 <= 1e-300 {
@@ -2084,7 +2230,16 @@ fn reconstruct_plc_tris_from_chains(
         let n_len = n2.sqrt();
         let n_unit = [n[0] / n_len, n[1] / n_len, n[2] / n_len];
         let area_eps = 1e-12 * n_len;
-        triangulate_plc_polygon_rec(t, &poly, pts, n_unit, area_eps, dt_edges, &mut out_tris, &mut new_chords);
+        triangulate_plc_polygon_rec(
+            t,
+            &poly,
+            pts,
+            n_unit,
+            area_eps,
+            dt_edges,
+            &mut out_tris,
+            &mut new_chords,
+        );
     }
     (out_tris, new_chords)
 }
@@ -2185,15 +2340,30 @@ fn subdivide_plc_long_edges(
                           mab: u32,
                           mbc: u32,
                           pts: &[[f64; 3]]| {
-        out.push(PlcTri3 { v: [mab, b, mbc], ..base });
+        out.push(PlcTri3 {
+            v: [mab, b, mbc],
+            ..base
+        });
         let d1 = sub3(pts[a as usize], pts[mbc as usize]);
         let d2 = sub3(pts[c as usize], pts[mab as usize]);
         if dot3(d1, d1) <= dot3(d2, d2) {
-            out.push(PlcTri3 { v: [a, mab, mbc], ..base });
-            out.push(PlcTri3 { v: [a, mbc, c], ..base });
+            out.push(PlcTri3 {
+                v: [a, mab, mbc],
+                ..base
+            });
+            out.push(PlcTri3 {
+                v: [a, mbc, c],
+                ..base
+            });
         } else {
-            out.push(PlcTri3 { v: [a, mab, c], ..base });
-            out.push(PlcTri3 { v: [mab, mbc, c], ..base });
+            out.push(PlcTri3 {
+                v: [a, mab, c],
+                ..base
+            });
+            out.push(PlcTri3 {
+                v: [mab, mbc, c],
+                ..base
+            });
         }
     };
 
@@ -2208,16 +2378,34 @@ fn subdivide_plc_long_edges(
                 match (s01, s12, s20) {
                     (None, None, None) => next_tris.push(t),
                     (Some(m), None, None) => {
-                        next_tris.push(PlcTri3 { v: [v0, m, v2], ..t });
-                        next_tris.push(PlcTri3 { v: [m, v1, v2], ..t });
+                        next_tris.push(PlcTri3 {
+                            v: [v0, m, v2],
+                            ..t
+                        });
+                        next_tris.push(PlcTri3 {
+                            v: [m, v1, v2],
+                            ..t
+                        });
                     }
                     (None, Some(m), None) => {
-                        next_tris.push(PlcTri3 { v: [v1, m, v0], ..t });
-                        next_tris.push(PlcTri3 { v: [m, v2, v0], ..t });
+                        next_tris.push(PlcTri3 {
+                            v: [v1, m, v0],
+                            ..t
+                        });
+                        next_tris.push(PlcTri3 {
+                            v: [m, v2, v0],
+                            ..t
+                        });
                     }
                     (None, None, Some(m)) => {
-                        next_tris.push(PlcTri3 { v: [v2, m, v1], ..t });
-                        next_tris.push(PlcTri3 { v: [m, v0, v1], ..t });
+                        next_tris.push(PlcTri3 {
+                            v: [v2, m, v1],
+                            ..t
+                        });
+                        next_tris.push(PlcTri3 {
+                            v: [m, v0, v1],
+                            ..t
+                        });
                     }
                     (Some(mab), Some(mbc), None) => {
                         push_two_split(&mut next_tris, t, v0, v1, v2, mab, mbc, pts);
@@ -2229,10 +2417,22 @@ fn subdivide_plc_long_edges(
                         push_two_split(&mut next_tris, t, v2, v0, v1, mab, mbc, pts);
                     }
                     (Some(m01), Some(m12), Some(m20)) => {
-                        next_tris.push(PlcTri3 { v: [v0, m01, m20], ..t });
-                        next_tris.push(PlcTri3 { v: [m01, v1, m12], ..t });
-                        next_tris.push(PlcTri3 { v: [m20, m12, v2], ..t });
-                        next_tris.push(PlcTri3 { v: [m01, m12, m20], ..t });
+                        next_tris.push(PlcTri3 {
+                            v: [v0, m01, m20],
+                            ..t
+                        });
+                        next_tris.push(PlcTri3 {
+                            v: [m01, v1, m12],
+                            ..t
+                        });
+                        next_tris.push(PlcTri3 {
+                            v: [m20, m12, v2],
+                            ..t
+                        });
+                        next_tris.push(PlcTri3 {
+                            v: [m01, m12, m20],
+                            ..t
+                        });
                     }
                 }
             }
@@ -2288,8 +2488,14 @@ fn subdivide_plc_long_edges(
         let mut next_creases = Vec::with_capacity(creases.len() * 2);
         for &cr in creases.iter() {
             if let Some(&m) = split_mid.get(&sorted_edge(cr.v[0], cr.v[1])) {
-                next_creases.push(PlcCrease3 { v: [cr.v[0], m], ..cr });
-                next_creases.push(PlcCrease3 { v: [m, cr.v[1]], ..cr });
+                next_creases.push(PlcCrease3 {
+                    v: [cr.v[0], m],
+                    ..cr
+                });
+                next_creases.push(PlcCrease3 {
+                    v: [m, cr.v[1]],
+                    ..cr
+                });
             } else {
                 next_creases.push(cr);
             }
@@ -2366,7 +2572,9 @@ fn recognize_coplanar_dt_faces(
                 if feature_edges.contains(&ek) {
                     continue;
                 }
-                let Some(inc) = edge_to_tris.get(&ek) else { continue };
+                let Some(inc) = edge_to_tris.get(&ek) else {
+                    continue;
+                };
                 if inc.len() != 2 {
                     continue;
                 }
@@ -2411,7 +2619,10 @@ fn recognize_coplanar_dt_faces(
             }
         }
 
-        let Some(&best_ti) = patch.iter().max_by(|&&a, &&b| areas[a].total_cmp(&areas[b])) else {
+        let Some(&best_ti) = patch
+            .iter()
+            .max_by(|&&a, &&b| areas[a].total_cmp(&areas[b]))
+        else {
             continue;
         };
         let n_unit = normals[best_ti];
@@ -2442,7 +2653,8 @@ fn recognize_coplanar_dt_faces(
             let q0 = proj2d(dt.pts[t.v[0] as usize]);
             let q1 = proj2d(dt.pts[t.v[1] as usize]);
             let q2 = proj2d(dt.pts[t.v[2] as usize]);
-            patch_area += 0.5 * ((q1[0] - q0[0]) * (q2[1] - q0[1]) - (q1[1] - q0[1]) * (q2[0] - q0[0])).abs();
+            patch_area +=
+                0.5 * ((q1[0] - q0[0]) * (q2[1] - q0[1]) - (q1[1] - q0[1]) * (q2[0] - q0[0])).abs();
             patch_2d.push((q0, q1, q2));
             for k in 0..3 {
                 let ea = t.v[k];
@@ -2468,10 +2680,16 @@ fn recognize_coplanar_dt_faces(
                     for k in 0..4 {
                         let f = OUTWARD_FACE[k];
                         let (a, b, c) = (tv[f[0]], tv[f[1]], tv[f[2]]);
-                        if Delaunay3::is_super(a) || Delaunay3::is_super(b) || Delaunay3::is_super(c) {
+                        if Delaunay3::is_super(a)
+                            || Delaunay3::is_super(b)
+                            || Delaunay3::is_super(c)
+                        {
                             continue;
                         }
-                        if patch_verts.contains(&a) && patch_verts.contains(&b) && patch_verts.contains(&c) {
+                        if patch_verts.contains(&a)
+                            && patch_verts.contains(&b)
+                            && patch_verts.contains(&c)
+                        {
                             cand_faces.insert(sorted_face(a, b, c));
                         }
                     }
@@ -2480,13 +2698,19 @@ fn recognize_coplanar_dt_faces(
         }
 
         let in_patch = |q: [f64; 2]| -> bool {
-            patch_2d.iter().any(|&(a, b, c)| point_in_tri_2d(q, a, b, c))
+            patch_2d
+                .iter()
+                .any(|&(a, b, c)| point_in_tri_2d(q, a, b, c))
         };
         let template = orig_tris[patch[0]];
         let mut matched: Vec<PlcTri3> = Vec::new();
         let mut matched_area = 0.0f64;
         for fk in cand_faces {
-            let (pa, pb, pc) = (dt.pts[fk[0] as usize], dt.pts[fk[1] as usize], dt.pts[fk[2] as usize]);
+            let (pa, pb, pc) = (
+                dt.pts[fk[0] as usize],
+                dt.pts[fk[1] as usize],
+                dt.pts[fk[2] as usize],
+            );
             if dot3(sub3(pa, p0), n_unit).abs() > plane_tol
                 || dot3(sub3(pb, p0), n_unit).abs() > plane_tol
                 || dot3(sub3(pc, p0), n_unit).abs() > plane_tol
@@ -2494,7 +2718,8 @@ fn recognize_coplanar_dt_faces(
                 continue;
             }
             let (qa, qb, qc) = (proj2d(pa), proj2d(pb), proj2d(pc));
-            let area = 0.5 * ((qb[0] - qa[0]) * (qc[1] - qa[1]) - (qb[1] - qa[1]) * (qc[0] - qa[0])).abs();
+            let area =
+                0.5 * ((qb[0] - qa[0]) * (qc[1] - qa[1]) - (qb[1] - qa[1]) * (qc[0] - qa[0])).abs();
             if area <= 1e-12 * patch_area {
                 continue;
             }
@@ -2512,7 +2737,10 @@ fn recognize_coplanar_dt_faces(
             }
         }
 
-        if !matched.is_empty() && patch_area > 0.0 && (matched_area - patch_area).abs() <= 1e-3 * patch_area {
+        if !matched.is_empty()
+            && patch_area > 0.0
+            && (matched_area - patch_area).abs() <= 1e-3 * patch_area
+        {
             rebuilt.append(&mut matched);
         } else {
             let p_orig: Vec<PlcTri3> = patch.into_iter().map(|ti| orig_tris[ti]).collect();
@@ -2550,10 +2778,22 @@ fn point_strictly_in_tri_2d(p: [f64; 2], t: [[f64; 2]; 3]) -> bool {
 }
 
 fn tris_overlap_open_2d(a: [[f64; 2]; 3], b: [[f64; 2]; 3]) -> bool {
-    let alo = [a[0][0].min(a[1][0]).min(a[2][0]), a[0][1].min(a[1][1]).min(a[2][1])];
-    let ahi = [a[0][0].max(a[1][0]).max(a[2][0]), a[0][1].max(a[1][1]).max(a[2][1])];
-    let blo = [b[0][0].min(b[1][0]).min(b[2][0]), b[0][1].min(b[1][1]).min(b[2][1])];
-    let bhi = [b[0][0].max(b[1][0]).max(b[2][0]), b[0][1].max(b[1][1]).max(b[2][1])];
+    let alo = [
+        a[0][0].min(a[1][0]).min(a[2][0]),
+        a[0][1].min(a[1][1]).min(a[2][1]),
+    ];
+    let ahi = [
+        a[0][0].max(a[1][0]).max(a[2][0]),
+        a[0][1].max(a[1][1]).max(a[2][1]),
+    ];
+    let blo = [
+        b[0][0].min(b[1][0]).min(b[2][0]),
+        b[0][1].min(b[1][1]).min(b[2][1]),
+    ];
+    let bhi = [
+        b[0][0].max(b[1][0]).max(b[2][0]),
+        b[0][1].max(b[1][1]).max(b[2][1]),
+    ];
     if ahi[0] < blo[0] || bhi[0] < alo[0] || ahi[1] < blo[1] || bhi[1] < alo[1] {
         return false;
     }
@@ -2562,8 +2802,14 @@ fn tris_overlap_open_2d(a: [[f64; 2]; 3], b: [[f64; 2]; 3]) -> bool {
     if aa <= 1e-300 || ab <= 1e-300 {
         return false;
     }
-    let cen_a = [(a[0][0] + a[1][0] + a[2][0]) / 3.0, (a[0][1] + a[1][1] + a[2][1]) / 3.0];
-    let cen_b = [(b[0][0] + b[1][0] + b[2][0]) / 3.0, (b[0][1] + b[1][1] + b[2][1]) / 3.0];
+    let cen_a = [
+        (a[0][0] + a[1][0] + a[2][0]) / 3.0,
+        (a[0][1] + a[1][1] + a[2][1]) / 3.0,
+    ];
+    let cen_b = [
+        (b[0][0] + b[1][0] + b[2][0]) / 3.0,
+        (b[0][1] + b[1][1] + b[2][1]) / 3.0,
+    ];
     if point_strictly_in_tri_2d(cen_a, b) || point_strictly_in_tri_2d(cen_b, a) {
         return true;
     }
@@ -2657,9 +2903,7 @@ fn segment_hits_tri(p0: [f64; 3], p1: [f64; 3], ta: [f64; 3], tb: [f64; 3], tc: 
                 || (s3.abs() <= eps && on_seg(v0, v1, u0))
                 || (s4.abs() <= eps && on_seg(v0, v1, u1))
         };
-        return seg2d_hit(q0, q1, a2, b2)
-            || seg2d_hit(q0, q1, b2, c2)
-            || seg2d_hit(q0, q1, c2, a2);
+        return seg2d_hit(q0, q1, a2, b2) || seg2d_hit(q0, q1, b2, c2) || seg2d_hit(q0, q1, c2, a2);
     }
     let s0 = tet_orient(p0, p1, ta, tb);
     let s1 = tet_orient(p0, p1, tb, tc);
@@ -2986,18 +3230,8 @@ fn try_local_delaunay_shell(
             return None;
         }
         let gv = t.v.map(map_lv);
-        if tet_orient(
-            get_pt(gv[0]),
-            get_pt(gv[1]),
-            get_pt(gv[2]),
-            get_pt(gv[3]),
-        ) <= 0.0
-            || tet_det6_f64(
-                get_pt(gv[0]),
-                get_pt(gv[1]),
-                get_pt(gv[2]),
-                get_pt(gv[3]),
-            ) <= 0.0
+        if tet_orient(get_pt(gv[0]), get_pt(gv[1]), get_pt(gv[2]), get_pt(gv[3])) <= 0.0
+            || tet_det6_f64(get_pt(gv[0]), get_pt(gv[1]), get_pt(gv[2]), get_pt(gv[3])) <= 0.0
         {
             return None;
         }
@@ -3037,7 +3271,8 @@ fn tetrahedralize_cavity_shell(
                 }
                 let tv = [a, c, b, apex];
                 if tet_orient(pts[a as usize], pts[c as usize], pts[b as usize], p_apex) <= 0.0
-                    || tet_det6_f64(pts[a as usize], pts[c as usize], pts[b as usize], p_apex) <= 0.0
+                    || tet_det6_f64(pts[a as usize], pts[c as usize], pts[b as usize], p_apex)
+                        <= 0.0
                 {
                     ok = false;
                     break;
@@ -3199,8 +3434,18 @@ fn tetrahedralize_cavity_shell(
                 continue;
             }
             let tv = [u0, u1, u2, v];
-            if tet_orient(pts[u0 as usize], pts[u1 as usize], pts[u2 as usize], pts[v as usize]) <= 0.0
-                || tet_det6_f64(pts[u0 as usize], pts[u1 as usize], pts[u2 as usize], pts[v as usize]) <= 0.0
+            if tet_orient(
+                pts[u0 as usize],
+                pts[u1 as usize],
+                pts[u2 as usize],
+                pts[v as usize],
+            ) <= 0.0
+                || tet_det6_f64(
+                    pts[u0 as usize],
+                    pts[u1 as usize],
+                    pts[u2 as usize],
+                    pts[v as usize],
+                ) <= 0.0
             {
                 continue;
             }
@@ -3237,14 +3482,28 @@ fn tetrahedralize_cavity_shell(
             }
             let f1 = rem[fi1];
             let f2 = rem[fi2];
-            let Some(&c) = f1.iter().find(|&&v| v != a && v != b) else { continue };
-            let Some(&d) = f2.iter().find(|&&v| v != a && v != b) else { continue };
+            let Some(&c) = f1.iter().find(|&&v| v != a && v != b) else {
+                continue;
+            };
+            let Some(&d) = f2.iter().find(|&&v| v != a && v != b) else {
+                continue;
+            };
             if c == d {
                 continue;
             }
             let tv = [a, c, b, d];
-            if tet_orient(pts[a as usize], pts[c as usize], pts[b as usize], pts[d as usize]) <= 0.0
-                || tet_det6_f64(pts[a as usize], pts[c as usize], pts[b as usize], pts[d as usize]) <= 0.0
+            if tet_orient(
+                pts[a as usize],
+                pts[c as usize],
+                pts[b as usize],
+                pts[d as usize],
+            ) <= 0.0
+                || tet_det6_f64(
+                    pts[a as usize],
+                    pts[c as usize],
+                    pts[b as usize],
+                    pts[d as usize],
+                ) <= 0.0
             {
                 continue;
             }
@@ -3400,8 +3659,7 @@ fn incircle2d_ccw(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
     let by = b[1] - d[1];
     let cx = c[0] - d[0];
     let cy = c[1] - d[1];
-    (ax * ax + ay * ay) * (bx * cy - cx * by)
-        - (bx * bx + by * by) * (ax * cy - cx * ay)
+    (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay)
         + (cx * cx + cy * cy) * (ax * by - bx * ay)
 }
 
@@ -3431,7 +3689,10 @@ fn lawson_flip_2d_patch(
             let Some(&(t2, d)) = dir_edge.get(&(b, a)) else {
                 continue;
             };
-            if t1 == t2 || c == d || dir_edge.contains_key(&(c, d)) || dir_edge.contains_key(&(d, c))
+            if t1 == t2
+                || c == d
+                || dir_edge.contains_key(&(c, d))
+                || dir_edge.contains_key(&(d, c))
             {
                 continue;
             }
@@ -3468,10 +3729,7 @@ type PlanarFrame = ([f64; 3], [f64; 3], [f64; 3], [f64; 3]);
 
 /// Builds an orthonormal local 2D frame `(p0_ref, u_axis, v_axis, n_unit)` from the largest-area
 /// triangle in `tris`.
-fn planar_patch_frame(
-    tris: &[PlcTri3],
-    pts: &[[f64; 3]],
-) -> Option<PlanarFrame> {
+fn planar_patch_frame(tris: &[PlcTri3], pts: &[[f64; 3]]) -> Option<PlanarFrame> {
     let mut best_tri: Option<PlcTri3> = None;
     let mut best_n = [0.0f64; 3];
     let mut best_n2 = 0.0f64;
@@ -3606,18 +3864,36 @@ fn split_tri_along_edge(t: PlcTri3, a: u32, b: u32, mid: u32) -> Option<[PlcTri3
     let [v0, v1, v2] = t.v;
     if sorted_edge(v0, v1) == ek {
         Some([
-            PlcTri3 { v: [v0, mid, v2], ..t },
-            PlcTri3 { v: [mid, v1, v2], ..t },
+            PlcTri3 {
+                v: [v0, mid, v2],
+                ..t
+            },
+            PlcTri3 {
+                v: [mid, v1, v2],
+                ..t
+            },
         ])
     } else if sorted_edge(v1, v2) == ek {
         Some([
-            PlcTri3 { v: [v1, mid, v0], ..t },
-            PlcTri3 { v: [mid, v2, v0], ..t },
+            PlcTri3 {
+                v: [v1, mid, v0],
+                ..t
+            },
+            PlcTri3 {
+                v: [mid, v2, v0],
+                ..t
+            },
         ])
     } else if sorted_edge(v2, v0) == ek {
         Some([
-            PlcTri3 { v: [v2, mid, v1], ..t },
-            PlcTri3 { v: [mid, v0, v1], ..t },
+            PlcTri3 {
+                v: [v2, mid, v1],
+                ..t
+            },
+            PlcTri3 {
+                v: [mid, v0, v1],
+                ..t
+            },
         ])
     } else {
         None
@@ -3721,8 +3997,10 @@ fn pick_circumcenter_candidates_for_comp(
         }
     }
     tri_circum.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| sorted_face(a.1.v[0], a.1.v[1], a.1.v[2]).cmp(&sorted_face(b.1.v[0], b.1.v[1], b.1.v[2])))
+        b.0.total_cmp(&a.0).then_with(|| {
+            sorted_face(a.1.v[0], a.1.v[1], a.1.v[2])
+                .cmp(&sorted_face(b.1.v[0], b.1.v[1], b.1.v[2]))
+        })
     });
 
     let mut used_faces: BTreeSet<[u32; 3]> = BTreeSet::new();
@@ -3817,7 +4095,11 @@ fn pick_circumcenter_candidates_for_comp(
             }
             let pa = dt.pts[ek[0] as usize];
             let pb = dt.pts[ek[1] as usize];
-            let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
+            let mid = [
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ];
             let m2d = proj2d(mid);
             let clear_bnd = bnd_segs
                 .iter()
@@ -4002,9 +4284,11 @@ fn harvest_existing_dt_faces_for_comp(
                 let m01 = [0.5 * (q0[0] + q1[0]), 0.5 * (q0[1] + q1[1])];
                 let m12 = [0.5 * (q1[0] + q2[0]), 0.5 * (q1[1] + q2[1])];
                 let m20 = [0.5 * (q2[0] + q0[0]), 0.5 * (q2[1] + q0[1])];
-                let all_inside = [qc, m01, m12, m20]
-                    .iter()
-                    .all(|&pt| comp_2d.iter().any(|&(a, b, c)| point_in_tri_2d(pt, a, b, c)));
+                let all_inside = [qc, m01, m12, m20].iter().all(|&pt| {
+                    comp_2d
+                        .iter()
+                        .any(|&(a, b, c)| point_in_tri_2d(pt, a, b, c))
+                });
                 if !all_inside {
                     continue;
                 }
@@ -4153,12 +4437,11 @@ fn recover_cavity_for_patch(
         let has_neg = s.iter().any(|&x| x < 0);
         if !has_pos || !has_neg {
             // Check for unrecovered coplanar DT face lying directly on the plane (`3` zero vertices).
-            let zeros: Vec<u32> = t
-                .v
-                .iter()
-                .zip(s.iter())
-                .filter_map(|(&v, &sv)| (sv == 0).then_some(v))
-                .collect();
+            let zeros: Vec<u32> =
+                t.v.iter()
+                    .zip(s.iter())
+                    .filter_map(|(&v, &sv)| (sv == 0).then_some(v))
+                    .collect();
             if zeros.len() == 3 {
                 let fk = sorted_face(zeros[0], zeros[1], zeros[2]);
                 if !recovered_faces.contains(&fk) {
@@ -4210,7 +4493,11 @@ fn recover_cavity_for_patch(
         if poly2d.len() == 4 {
             let cx = 0.25 * (poly2d[0][0] + poly2d[1][0] + poly2d[2][0] + poly2d[3][0]);
             let cy = 0.25 * (poly2d[0][1] + poly2d[1][1] + poly2d[2][1] + poly2d[3][1]);
-            poly2d.sort_by(|a, b| (a[1] - cy).atan2(a[0] - cx).total_cmp(&(b[1] - cy).atan2(b[0] - cx)));
+            poly2d.sort_by(|a, b| {
+                (a[1] - cy)
+                    .atan2(a[0] - cx)
+                    .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
+            });
             let t0 = [poly2d[0], poly2d[1], poly2d[2]];
             let t1 = [poly2d[0], poly2d[2], poly2d[3]];
             patch_2d
@@ -4444,11 +4731,7 @@ fn recover_cavity_for_patch(
                         }
                     })
                 });
-                if arc_valid
-                    && best_arc
-                        .as_ref()
-                        .is_none_or(|prev| arc.len() < prev.len())
-                {
+                if arc_valid && best_arc.as_ref().is_none_or(|prev| arc.len() < prev.len()) {
                     best_arc = Some(arc);
                 }
             }
@@ -4518,7 +4801,10 @@ fn recover_cavity_for_patch(
     let mut bnd_faces: HashMap<[u32; 3], [u32; 3]> =
         HashMap::with_capacity(b_pos.len() + b_neg.len());
     for &bf in b_pos.iter().chain(b_neg.iter()) {
-        if bnd_faces.insert(sorted_face(bf[0], bf[1], bf[2]), bf).is_some() {
+        if bnd_faces
+            .insert(sorted_face(bf[0], bf[1], bf[2]), bf)
+            .is_some()
+        {
             return None;
         }
     }
@@ -4536,9 +4822,7 @@ fn recover_cavity_for_patch(
         }
         let open: BTreeSet<(u32, u32)> = counts
             .iter()
-            .filter_map(|(&(a, b), &c)| {
-                (c == 1 && !counts.contains_key(&(b, a))).then_some((a, b))
-            })
+            .filter_map(|(&(a, b), &c)| (c == 1 && !counts.contains_key(&(b, a))).then_some((a, b)))
             .collect();
         Some(open)
     };
@@ -4573,9 +4857,7 @@ fn recover_cavity_for_patch(
             }
             *in_deg.entry(b).or_insert(0) += 1;
         }
-        if out_next.len() != in_deg.len()
-            || out_next.keys().any(|v| in_deg.get(v) != Some(&1))
-        {
+        if out_next.len() != in_deg.len() || out_next.keys().any(|v| in_deg.get(v) != Some(&1)) {
             return None;
         }
         let mut vis_v: BTreeSet<u32> = BTreeSet::new();
@@ -4687,7 +4969,8 @@ fn recover_cavity_for_patch(
 
     let pts_checkpoint = dt.pts.len();
     let steiner_checkpoint = *steiner_fac;
-    let Some(mut all_new) = tetrahedralize_cavity_shell(&mut dt.pts, &shell_pos, steiner_fac) else {
+    let Some(mut all_new) = tetrahedralize_cavity_shell(&mut dt.pts, &shell_pos, steiner_fac)
+    else {
         dt.pts.truncate(pts_checkpoint);
         *steiner_fac = steiner_checkpoint;
         return None;
@@ -4720,8 +5003,7 @@ fn recover_cavity_for_patch(
         return None;
     }
 
-    let mut face_occs: HashMap<[u32; 3], Vec<[u32; 3]>> =
-        HashMap::with_capacity(all_new.len() * 2);
+    let mut face_occs: HashMap<[u32; 3], Vec<[u32; 3]>> = HashMap::with_capacity(all_new.len() * 2);
     for &tv in &all_new {
         for k in 0..4 {
             let f = OUTWARD_FACE[k];
@@ -4825,7 +5107,10 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
     }
     for c in &plc.corners {
         if (c.v as usize) >= orig_n_in {
-            return Err(format!("cdt3d: corner vertex {} out of bounds ({orig_n_in})", c.v));
+            return Err(format!(
+                "cdt3d: corner vertex {} out of bounds ({orig_n_in})",
+                c.v
+            ));
         }
         if c.p_exact.iter().all(|x| x.is_finite()) {
             input_pts[c.v as usize] = c.p_exact;
@@ -4833,14 +5118,20 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
     }
     for (ti, t) in plc.tris.iter().enumerate() {
         if t.v.iter().any(|&v| (v as usize) >= orig_n_in) {
-            return Err(format!("cdt3d: triangle {ti} vertex out of bounds ({orig_n_in})"));
+            return Err(format!(
+                "cdt3d: triangle {ti} vertex out of bounds ({orig_n_in})"
+            ));
         }
         if t.v[0] == t.v[1] || t.v[1] == t.v[2] || t.v[2] == t.v[0] {
-            return Err(format!("cdt3d: triangle {ti} has duplicate vertex {:?}", t.v));
+            return Err(format!(
+                "cdt3d: triangle {ti} has duplicate vertex {:?}",
+                t.v
+            ));
         }
     }
     for (ci, cr) in plc.creases.iter().enumerate() {
-        if (cr.v[0] as usize) >= orig_n_in || (cr.v[1] as usize) >= orig_n_in || cr.v[0] == cr.v[1] {
+        if (cr.v[0] as usize) >= orig_n_in || (cr.v[1] as usize) >= orig_n_in || cr.v[0] == cr.v[1]
+        {
             return Err(format!("cdt3d: invalid crease edge {ci}: {:?}", cr.v));
         }
     }
@@ -4863,9 +5154,21 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
         return Err("cdt3d: degenerate zero-extent PLC bounding box".into());
     }
     let inv_span = [
-        if hi[0] > lo[0] { 1.0 / (hi[0] - lo[0]) } else { 0.0 },
-        if hi[1] > lo[1] { 1.0 / (hi[1] - lo[1]) } else { 0.0 },
-        if hi[2] > lo[2] { 1.0 / (hi[2] - lo[2]) } else { 0.0 },
+        if hi[0] > lo[0] {
+            1.0 / (hi[0] - lo[0])
+        } else {
+            0.0
+        },
+        if hi[1] > lo[1] {
+            1.0 / (hi[1] - lo[1])
+        } else {
+            0.0
+        },
+        if hi[2] > lo[2] {
+            1.0 / (hi[2] - lo[2])
+        } else {
+            0.0
+        },
     ];
 
     // Stage 1: Deterministic Morton-ordered Bowyer–Watson over all input PLC vertices.
@@ -5015,13 +5318,8 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
 
     // Recognize coplanar DT patches directly across non-feature edges and gather missing patches
     // without introducing chord segments into `seg_set`.
-    let (mut active_tris, mut pending_patches) = recognize_coplanar_dt_faces(
-        &orig_tris,
-        &initial_feature_edges,
-        &seg_children,
-        &dt,
-        diag,
-    );
+    let (mut active_tris, mut pending_patches) =
+        recognize_coplanar_dt_faces(&orig_tris, &initial_feature_edges, &seg_children, &dt, diag);
 
     // Stage 3: Constrained facet recovery (`O(1)` 3-2 flips + Hang Si Cavity Re-triangulation).
     {
@@ -5112,7 +5410,9 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                             .collect();
                         if old_keys != new_keys && !old_comp.is_empty() {
                             let template = old_comp[0];
-                            list.retain(|t| !old_keys.contains(&sorted_face(t.v[0], t.v[1], t.v[2])));
+                            list.retain(|t| {
+                                !old_keys.contains(&sorted_face(t.v[0], t.v[1], t.v[2]))
+                            });
                             for &v in new_faces {
                                 list.push(PlcTri3 { v, ..template });
                             }
@@ -5407,10 +5707,10 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                                 ..t_pick
                             },
                         ];
-                        active_tris
-                            .retain(|t| sorted_face(t.v[0], t.v[1], t.v[2]) != fk_pick);
+                        active_tris.retain(|t| sorted_face(t.v[0], t.v[1], t.v[2]) != fk_pick);
                         active_tris.extend_from_slice(&subs);
-                        if let Some(pi) = p_idx.or_else(|| ungrouped_pi_by_fk.get(&fk_pick).copied())
+                        if let Some(pi) =
+                            p_idx.or_else(|| ungrouped_pi_by_fk.get(&fk_pick).copied())
                         {
                             pending_patches[pi]
                                 .retain(|t| sorted_face(t.v[0], t.v[1], t.v[2]) != fk_pick);
@@ -5440,7 +5740,8 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                         .iter()
                         .map(|t| sorted_face(t.v[0], t.v[1], t.v[2]))
                         .collect();
-                    active_tris.retain(|t| !old_unrec.contains(&sorted_face(t.v[0], t.v[1], t.v[2])));
+                    active_tris
+                        .retain(|t| !old_unrec.contains(&sorted_face(t.v[0], t.v[1], t.v[2])));
                     lawson_flip_plc_tris(&mut unrec, &dt.pts);
                     active_tris.extend_from_slice(&unrec);
                     kept_rec.extend_from_slice(&unrec);
@@ -5583,7 +5884,9 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                 }
                 let f = OUTWARD_FACE[k];
                 let fk = sorted_face(t.v[f[0]], t.v[f[1]], t.v[f[2]]);
-                let is_wall = plc_face_map.get(&fk).is_some_and(|tri| !is_interior_sheet(tri));
+                let is_wall = plc_face_map
+                    .get(&fk)
+                    .is_some_and(|tri| !is_interior_sheet(tri));
                 let nd = d + u32::from(is_wall);
                 if nd < depth[nb as usize] {
                     depth[nb as usize] = nd;
@@ -5653,7 +5956,10 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
             min_r_floor
         };
         let min_l_floor = 1e-12 * diag;
-        let eval_tet = |dt: &Delaunay3, tet_tag: &[u32], ti: usize| -> Option<(u64, [f64; 3], u32, f64)> {
+        let eval_tet = |dt: &Delaunay3,
+                        tet_tag: &[u32],
+                        ti: usize|
+         -> Option<(u64, [f64; 3], u32, f64)> {
             let t = dt.tets[ti];
             if !t.alive {
                 return None;
@@ -5683,7 +5989,11 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                 return None;
             }
             let th = target_h_for(tag);
-            let size_violation = if th.is_finite() && lmax > th { lmax / th } else { 0.0 };
+            let size_violation = if th.is_finite() && lmax > th {
+                lmax / th
+            } else {
+                0.0
+            };
             let qual_r_floor = if th.is_finite() {
                 (0.45 * th).max(min_plc_r_floor)
             } else {
@@ -5801,7 +6111,10 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                         return None;
                     }
                     let tag = tet_tag[ti];
-                    if tag == VOID_TAG || tag == UNSET_TAG || t.v.iter().any(|&v| Delaunay3::is_super(v)) {
+                    if tag == VOID_TAG
+                        || tag == UNSET_TAG
+                        || t.v.iter().any(|&v| Delaunay3::is_super(v))
+                    {
                         return None;
                     }
                     let q = tet_mean_ratio(&dt.pts, t.v);
@@ -5820,7 +6133,10 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                 }
                 let reg = tet_tag[ti];
                 let t = dt.tets[ti];
-                if reg == VOID_TAG || reg == UNSET_TAG || t.v.iter().any(|&v| Delaunay3::is_super(v)) {
+                if reg == VOID_TAG
+                    || reg == UNSET_TAG
+                    || t.v.iter().any(|&v| Delaunay3::is_super(v))
+                {
                     continue;
                 }
                 let q0 = tet_mean_ratio(&dt.pts, t.v);
@@ -5850,9 +6166,24 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                     };
                     let a = t.v[k];
                     let b = t_nb.v[kb];
-                    let o1 = tet_orient(dt.pts[a as usize], dt.pts[b as usize], dt.pts[u as usize], dt.pts[v as usize]);
-                    let o2 = tet_orient(dt.pts[a as usize], dt.pts[b as usize], dt.pts[v as usize], dt.pts[w as usize]);
-                    let o3 = tet_orient(dt.pts[a as usize], dt.pts[b as usize], dt.pts[w as usize], dt.pts[u as usize]);
+                    let o1 = tet_orient(
+                        dt.pts[a as usize],
+                        dt.pts[b as usize],
+                        dt.pts[u as usize],
+                        dt.pts[v as usize],
+                    );
+                    let o2 = tet_orient(
+                        dt.pts[a as usize],
+                        dt.pts[b as usize],
+                        dt.pts[v as usize],
+                        dt.pts[w as usize],
+                    );
+                    let o3 = tet_orient(
+                        dt.pts[a as usize],
+                        dt.pts[b as usize],
+                        dt.pts[w as usize],
+                        dt.pts[u as usize],
+                    );
                     let pos = o1 > 0.0 && o2 > 0.0 && o3 > 0.0;
                     let neg = o1 < 0.0 && o2 < 0.0 && o3 < 0.0;
                     if !pos && !neg {
@@ -5884,7 +6215,10 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                         .iter()
                         .map(|&tv| tet_mean_ratio(&dt.pts, tv))
                         .fold(f64::INFINITY, f64::min);
-                    if q_new > 0.0 && q_new > q_old * 1.02 && dt.replace_submesh(&[ti as u32, nb], &raw3) {
+                    if q_new > 0.0
+                        && q_new > q_old * 1.02
+                        && dt.replace_submesh(&[ti as u32, nb], &raw3)
+                    {
                         tet_tag.resize(dt.tets.len(), reg);
                         changed = true;
                         flipped_or_broken = true;
@@ -5907,7 +6241,9 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                     }
                     let star_ok = star.iter().all(|&si| {
                         let ts = dt.tets[si as usize];
-                        ts.alive && tet_tag[si as usize] == reg && !ts.v.iter().any(|&v| Delaunay3::is_super(v))
+                        ts.alive
+                            && tet_tag[si as usize] == reg
+                            && !ts.v.iter().any(|&v| Delaunay3::is_super(v))
                     });
                     if !star_ok {
                         continue;
@@ -5916,7 +6252,8 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                     let mut link_verts: Vec<u32> = Vec::with_capacity(star.len());
                     for &si in &star {
                         let ts = dt.tets[si as usize];
-                        let others: Vec<u32> = ts.v.iter().copied().filter(|&x| x != a && x != b).collect();
+                        let others: Vec<u32> =
+                            ts.v.iter().copied().filter(|&x| x != a && x != b).collect();
                         if others.len() != 2 {
                             pairs_in_star.clear();
                             break;
@@ -5956,8 +6293,18 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
 
                     if star.len() == 3 {
                         let (w0, w1, w2) = (link_verts[0], link_verts[1], link_verts[2]);
-                        let oa = tet_orient(dt.pts[w0 as usize], dt.pts[w1 as usize], dt.pts[w2 as usize], dt.pts[a as usize]);
-                        let ob = tet_orient(dt.pts[w0 as usize], dt.pts[w1 as usize], dt.pts[w2 as usize], dt.pts[b as usize]);
+                        let oa = tet_orient(
+                            dt.pts[w0 as usize],
+                            dt.pts[w1 as usize],
+                            dt.pts[w2 as usize],
+                            dt.pts[a as usize],
+                        );
+                        let ob = tet_orient(
+                            dt.pts[w0 as usize],
+                            dt.pts[w1 as usize],
+                            dt.pts[w2 as usize],
+                            dt.pts[b as usize],
+                        );
                         if !(oa * ob < 0.0) {
                             continue;
                         }
@@ -5982,7 +6329,10 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                             continue;
                         }
                         let q_new = tet_mean_ratio(&dt.pts, n0).min(tet_mean_ratio(&dt.pts, n1));
-                        if q_new > 0.0 && q_new > q_old * 1.02 && dt.replace_submesh(&star, &[n0, n1]) {
+                        if q_new > 0.0
+                            && q_new > q_old * 1.02
+                            && dt.replace_submesh(&star, &[n0, n1])
+                        {
                             tet_tag.resize(dt.tets.len(), reg);
                             changed = true;
                             flipped_or_broken = true;
@@ -6002,9 +6352,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                         let Some(w2) = pairs_in_star[1].iter().copied().find(|&w| w != w1) else {
                             continue;
                         };
-                        let Some(&w3) = link_verts
-                            .iter()
-                            .find(|&&w| w != w0 && w != w1 && w != w2)
+                        let Some(&w3) = link_verts.iter().find(|&&w| w != w0 && w != w1 && w != w2)
                         else {
                             continue;
                         };
@@ -6121,7 +6469,8 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                     let mut best_nb: Option<(f64, u32, usize, [u32; 3])> = None;
                     for k in 0..4 {
                         let nb = t.nb[k];
-                        if nb == NONE || !dt.tets[nb as usize].alive || tet_tag[nb as usize] != reg {
+                        if nb == NONE || !dt.tets[nb as usize].alive || tet_tag[nb as usize] != reg
+                        {
                             continue;
                         }
                         let t_nb = dt.tets[nb as usize];
@@ -6174,12 +6523,18 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                             };
                             if min_d > 1e-6 * diag
                                 && in_sphere
-                                && dt.locate(p_ins).is_some_and(|loc| tet_tag[loc as usize] == reg)
+                                && dt
+                                    .locate(p_ins)
+                                    .is_some_and(|loc| tet_tag[loc as usize] == reg)
                             {
                                 let prev_len = dt.tets.len();
                                 let vid = dt.pts.len() as u32;
                                 dt.pts.push(p_ins);
-                                if dt.insert_vertex(vid, Some(&blocked_faces), Some((&tet_tag, reg))) {
+                                if dt.insert_vertex(
+                                    vid,
+                                    Some(&blocked_faces),
+                                    Some((&tet_tag, reg)),
+                                ) {
                                     tet_tag.resize(dt.tets.len(), reg);
                                     for slot in &mut tet_tag[prev_len..] {
                                         *slot = reg;
@@ -6373,76 +6728,94 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
         if !emit {
             continue;
         }
-        let (owner_opp, reg_pos, reg_neg, is_sheet, face_id, surface_id) = match (owners.len(), plc_meta) {
-            (1, Some(m)) => (
-                owners[0].1,
-                Some((domain_ids[owners[0].0] - 1) as u32),
-                None,
-                m.is_sheet,
-                m.face_id,
-                m.surface_id,
-            ),
-            (1, None) => {
-                let cen = [
-                    (out_verts[fk[0] as usize][0] + out_verts[fk[1] as usize][0] + out_verts[fk[2] as usize][0]) / 3.0,
-                    (out_verts[fk[0] as usize][1] + out_verts[fk[1] as usize][1] + out_verts[fk[2] as usize][1]) / 3.0,
-                    (out_verts[fk[0] as usize][2] + out_verts[fk[1] as usize][2] + out_verts[fk[2] as usize][2]) / 3.0,
-                ];
-                let mut best: Option<(usize, f64, [u32; 3], u32, u32)> = None;
-                for (&rk, rm) in &remapped_plc {
-                    if rm.is_sheet {
-                        continue;
-                    }
-                    let shared = rk.iter().filter(|v| fk.contains(v)).count();
-                    let rcen = [
-                        (out_verts[rk[0] as usize][0] + out_verts[rk[1] as usize][0] + out_verts[rk[2] as usize][0]) / 3.0,
-                        (out_verts[rk[0] as usize][1] + out_verts[rk[1] as usize][1] + out_verts[rk[2] as usize][1]) / 3.0,
-                        (out_verts[rk[0] as usize][2] + out_verts[rk[1] as usize][2] + out_verts[rk[2] as usize][2]) / 3.0,
-                    ];
-                    let d = sub3(cen, rcen);
-                    let d2 = dot3(d, d);
-                    let better = match best {
-                        None => true,
-                        Some((bs, bd2, brk, _, _)) => {
-                            shared > bs
-                                || (shared == bs
-                                    && (d2 < bd2 || (d2 == bd2 && rk < brk)))
-                        }
-                    };
-                    if better {
-                        best = Some((shared, d2, rk, rm.face_id, rm.surface_id));
-                    }
-                }
-                let (fid, sid) = best.map_or((0, 0), |(_, _, _, f, s)| (f, s));
-                (
+        let (owner_opp, reg_pos, reg_neg, is_sheet, face_id, surface_id) =
+            match (owners.len(), plc_meta) {
+                (1, Some(m)) => (
                     owners[0].1,
                     Some((domain_ids[owners[0].0] - 1) as u32),
                     None,
-                    false,
-                    fid,
-                    sid,
-                )
-            }
-            (2, Some(m)) => {
-                let (d0, d1) = (domain_ids[owners[0].0], domain_ids[owners[1].0]);
-                let (opp, rp, rn) = if d0 <= d1 {
-                    (owners[0].1, Some((d0 - 1) as u32), Some((d1 - 1) as u32))
-                } else {
-                    (owners[1].1, Some((d1 - 1) as u32), Some((d0 - 1) as u32))
-                };
-                (opp, rp, rn, m.is_sheet, m.face_id, m.surface_id)
-            }
-            (2, None) => {
-                let (d0, d1) = (domain_ids[owners[0].0], domain_ids[owners[1].0]);
-                let (opp, rp, rn) = if d0 <= d1 {
-                    (owners[0].1, Some((d0 - 1) as u32), Some((d1 - 1) as u32))
-                } else {
-                    (owners[1].1, Some((d1 - 1) as u32), Some((d0 - 1) as u32))
-                };
-                (opp, rp, rn, false, 0, 0)
-            }
-            _ => continue,
-        };
+                    m.is_sheet,
+                    m.face_id,
+                    m.surface_id,
+                ),
+                (1, None) => {
+                    let cen = [
+                        (out_verts[fk[0] as usize][0]
+                            + out_verts[fk[1] as usize][0]
+                            + out_verts[fk[2] as usize][0])
+                            / 3.0,
+                        (out_verts[fk[0] as usize][1]
+                            + out_verts[fk[1] as usize][1]
+                            + out_verts[fk[2] as usize][1])
+                            / 3.0,
+                        (out_verts[fk[0] as usize][2]
+                            + out_verts[fk[1] as usize][2]
+                            + out_verts[fk[2] as usize][2])
+                            / 3.0,
+                    ];
+                    let mut best: Option<(usize, f64, [u32; 3], u32, u32)> = None;
+                    for (&rk, rm) in &remapped_plc {
+                        if rm.is_sheet {
+                            continue;
+                        }
+                        let shared = rk.iter().filter(|v| fk.contains(v)).count();
+                        let rcen = [
+                            (out_verts[rk[0] as usize][0]
+                                + out_verts[rk[1] as usize][0]
+                                + out_verts[rk[2] as usize][0])
+                                / 3.0,
+                            (out_verts[rk[0] as usize][1]
+                                + out_verts[rk[1] as usize][1]
+                                + out_verts[rk[2] as usize][1])
+                                / 3.0,
+                            (out_verts[rk[0] as usize][2]
+                                + out_verts[rk[1] as usize][2]
+                                + out_verts[rk[2] as usize][2])
+                                / 3.0,
+                        ];
+                        let d = sub3(cen, rcen);
+                        let d2 = dot3(d, d);
+                        let better = match best {
+                            None => true,
+                            Some((bs, bd2, brk, _, _)) => {
+                                shared > bs
+                                    || (shared == bs && (d2 < bd2 || (d2 == bd2 && rk < brk)))
+                            }
+                        };
+                        if better {
+                            best = Some((shared, d2, rk, rm.face_id, rm.surface_id));
+                        }
+                    }
+                    let (fid, sid) = best.map_or((0, 0), |(_, _, _, f, s)| (f, s));
+                    (
+                        owners[0].1,
+                        Some((domain_ids[owners[0].0] - 1) as u32),
+                        None,
+                        false,
+                        fid,
+                        sid,
+                    )
+                }
+                (2, Some(m)) => {
+                    let (d0, d1) = (domain_ids[owners[0].0], domain_ids[owners[1].0]);
+                    let (opp, rp, rn) = if d0 <= d1 {
+                        (owners[0].1, Some((d0 - 1) as u32), Some((d1 - 1) as u32))
+                    } else {
+                        (owners[1].1, Some((d1 - 1) as u32), Some((d0 - 1) as u32))
+                    };
+                    (opp, rp, rn, m.is_sheet, m.face_id, m.surface_id)
+                }
+                (2, None) => {
+                    let (d0, d1) = (domain_ids[owners[0].0], domain_ids[owners[1].0]);
+                    let (opp, rp, rn) = if d0 <= d1 {
+                        (owners[0].1, Some((d0 - 1) as u32), Some((d1 - 1) as u32))
+                    } else {
+                        (owners[1].1, Some((d1 - 1) as u32), Some((d0 - 1) as u32))
+                    };
+                    (opp, rp, rn, false, 0, 0)
+                }
+                _ => continue,
+            };
         let mut tri_v = *fk;
         // Orient outward away from `owner_opp` (so `tet_orient(tri_v[0], tri_v[1], tri_v[2], owner_opp) < 0`).
         if tet_orient(
@@ -6580,9 +6953,18 @@ mod tests {
             });
         }
         let edges = [
-            (0, 1), (1, 2), (2, 3), (3, 0),
-            (4, 5), (5, 6), (6, 7), (7, 4),
-            (0, 4), (1, 5), (2, 6), (3, 7),
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
         ];
         for (ci, (u, v)) in edges.into_iter().enumerate() {
             plc.creases.push(PlcCrease3 {
@@ -6612,8 +6994,14 @@ mod tests {
         let d_dn = [s + 0.5, s + 0.5, -1e-15];
 
         assert_eq!(orient3d(a, b, c, d_on), 0.0);
-        assert!(orient3d(a, b, c, d_up) < 0.0, "above CCW plane must give orient3d < 0");
-        assert!(orient3d(a, b, c, d_dn) > 0.0, "below CCW plane must give orient3d > 0");
+        assert!(
+            orient3d(a, b, c, d_up) < 0.0,
+            "above CCW plane must give orient3d < 0"
+        );
+        assert!(
+            orient3d(a, b, c, d_dn) > 0.0,
+            "below CCW plane must give orient3d > 0"
+        );
         assert!(tet_orient(a, b, c, d_up) > 0.0);
         assert!(tet_orient(a, b, c, d_dn) < 0.0);
 
@@ -6624,8 +7012,14 @@ mod tests {
         let p3 = [0.0, 0.0, 1.0];
         assert!(tet_orient(p0, p1, p2, p3) > 0.0);
         assert_eq!(insphere(p0, p1, p2, p3, [0.0, -1.0, 0.0]), 0.0);
-        assert!(insphere(p0, p1, p2, p3, [0.0, -1.0 + 1e-14, 0.0]) < 0.0, "strictly inside sphere");
-        assert!(insphere(p0, p1, p2, p3, [0.0, -1.0 - 1e-14, 0.0]) > 0.0, "strictly outside sphere");
+        assert!(
+            insphere(p0, p1, p2, p3, [0.0, -1.0 + 1e-14, 0.0]) < 0.0,
+            "strictly inside sphere"
+        );
+        assert!(
+            insphere(p0, p1, p2, p3, [0.0, -1.0 - 1e-14, 0.0]) > 0.0,
+            "strictly outside sphere"
+        );
 
         // Verify SoS breaks exact cospherical tie consistently under tet vertex permutation
         let pts = [p0, p1, p2, p3, [0.0, -1.0, 0.0]];
@@ -6645,7 +7039,10 @@ mod tests {
         };
         let out1 = tetrahedralize_plc(&plc, &opts).expect("unit cube CDT");
         let out2 = tetrahedralize_plc(&plc, &opts).expect("unit cube CDT repeat");
-        assert_eq!(out1.verts, out2.verts, "CDT vertices must be 0-ULP deterministic");
+        assert_eq!(
+            out1.verts, out2.verts,
+            "CDT vertices must be 0-ULP deterministic"
+        );
         assert_eq!(out1.tets, out2.tets, "CDT tets must be 0-ULP deterministic");
         assert_eq!(out1.domain_ids, out2.domain_ids);
 
@@ -6656,7 +7053,10 @@ mod tests {
         assert!(!out1.crease_edges.is_empty());
 
         let vol: f64 = out1.tets.iter().map(|&t| tet_vol(&out1.verts, t)).sum();
-        assert!((vol - 1.0).abs() < 1e-10, "unit cube volume mismatch: {vol}");
+        assert!(
+            (vol - 1.0).abs() < 1e-10,
+            "unit cube volume mismatch: {vol}"
+        );
     }
 
     #[test]
@@ -6665,10 +7065,20 @@ mod tests {
         // Outer shell [0, 2]^3: region 0 inside, void outside
         add_box_plc(&mut plc, [0.0, 0.0, 0.0], [2.0, 2.0, 2.0], 0, Some(0), None);
         // Inner core [0.5, 1.5]^3: region 1 inside, region 0 outside
-        add_box_plc(&mut plc, [0.5, 0.5, 0.5], [1.5, 1.5, 1.5], 6, Some(1), Some(0));
+        add_box_plc(
+            &mut plc,
+            [0.5, 0.5, 0.5],
+            [1.5, 1.5, 1.5],
+            6,
+            Some(1),
+            Some(0),
+        );
 
-        let out = tetrahedralize_plc(&plc, &Cdt3dOptions::default()).expect("nested box-in-box CDT");
-        let _sm = out.to_simplex_mesh().expect("nested box-in-box SimplexMesh check");
+        let out =
+            tetrahedralize_plc(&plc, &Cdt3dOptions::default()).expect("nested box-in-box CDT");
+        let _sm = out
+            .to_simplex_mesh()
+            .expect("nested box-in-box SimplexMesh check");
         assert_eq!(out.report.regions, 2);
 
         let mut v0 = 0.0;
@@ -6681,8 +7091,14 @@ mod tests {
                 v1 += v;
             }
         }
-        assert!((v0 - 7.0).abs() < 1e-9, "outer shell volume should be 7.0, got {v0}");
-        assert!((v1 - 1.0).abs() < 1e-9, "inner core volume should be 1.0, got {v1}");
+        assert!(
+            (v0 - 7.0).abs() < 1e-9,
+            "outer shell volume should be 7.0, got {v0}"
+        );
+        assert!(
+            (v1 - 1.0).abs() < 1e-9,
+            "inner core volume should be 1.0, got {v1}"
+        );
     }
 
     #[test]
@@ -6708,11 +7124,16 @@ mod tests {
             });
         }
         let out = tetrahedralize_plc(&plc, &Cdt3dOptions::default()).expect("sheet-in-box CDT");
-        let _sm = out.to_simplex_mesh().expect("sheet-in-box SimplexMesh check");
+        let _sm = out
+            .to_simplex_mesh()
+            .expect("sheet-in-box SimplexMesh check");
         assert_eq!(out.report.regions, 1);
 
         let sheet_facets: Vec<&TaggedFacet3> = out.facets.iter().filter(|f| f.is_sheet).collect();
-        assert!(!sheet_facets.is_empty(), "interior zero-thickness sheet facets must be preserved");
+        assert!(
+            !sheet_facets.is_empty(),
+            "interior zero-thickness sheet facets must be preserved"
+        );
         let mut sheet_area = 0.0;
         for f in &sheet_facets {
             assert_eq!(f.face_id, 10);
@@ -6721,9 +7142,15 @@ mod tests {
             let c = cross3(a, b);
             sheet_area += 0.5 * dot3(c, c).sqrt();
         }
-        assert!((sheet_area - 0.25).abs() < 1e-9, "sheet area must be 0.25, got {sheet_area}");
+        assert!(
+            (sheet_area - 0.25).abs() < 1e-9,
+            "sheet area must be 0.25, got {sheet_area}"
+        );
         let vol: f64 = out.tets.iter().map(|&t| tet_vol(&out.verts, t)).sum();
-        assert!((vol - 1.0).abs() < 1e-9, "box volume with sheet must remain 1.0, got {vol}");
+        assert!(
+            (vol - 1.0).abs() < 1e-9,
+            "box volume with sheet must remain 1.0, got {vol}"
+        );
     }
 
     #[test]
@@ -6788,12 +7215,18 @@ mod tests {
         let out = tetrahedralize_plc(&plc, &Cdt3dOptions::default()).expect("L-shape CDT");
         let _sm = out.to_simplex_mesh().expect("L-shape SimplexMesh check");
         let vol: f64 = out.tets.iter().map(|&t| tet_vol(&out.verts, t)).sum();
-        assert!((vol - 3.0).abs() < 1e-9, "L-shape volume must be 3.0 (notch excluded), got {vol}");
+        assert!(
+            (vol - 3.0).abs() < 1e-9,
+            "L-shape volume must be 3.0 (notch excluded), got {vol}"
+        );
         // Verify no tet centroid falls inside the concave void notch (x > 1, y > 1)
         for &t in &out.tets {
             let cx = 0.25 * (0..4).map(|k| out.verts[t[k] as usize][0]).sum::<f64>();
             let cy = 0.25 * (0..4).map(|k| out.verts[t[k] as usize][1]).sum::<f64>();
-            assert!(!(cx > 1.0 + 1e-9 && cy > 1.0 + 1e-9), "tet leaked into concave notch: ({cx}, {cy})");
+            assert!(
+                !(cx > 1.0 + 1e-9 && cy > 1.0 + 1e-9),
+                "tet leaked into concave notch: ({cx}, {cy})"
+            );
         }
     }
 
@@ -6803,11 +7236,18 @@ mod tests {
         use crate::adapt::topo3::Work3;
         use geom::eval::Tier;
         use geom::model::Model;
-        use geom::surface3::{CornerId, CreaseId, FaceId, PlcCorner, PlcCreaseEdge, PlcTri, SurfaceId, TaggedPlc};
+        use geom::surface3::{
+            CornerId, CreaseId, FaceId, PlcCorner, PlcCreaseEdge, PlcTri, SurfaceId, TaggedPlc,
+        };
 
         // 1. Direct From<&TaggedPlc> round-trip preserving all tag fields.
         let tpl = TaggedPlc {
-            verts: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            verts: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
             tris: vec![PlcTri {
                 v: [0, 1, 2],
                 face_id: FaceId(7),
@@ -6846,7 +7286,9 @@ mod tests {
         m.overlay(&[("cx", cx), ("cz", cz)]);
         let ev = m.eval(Tier::Complex).unwrap();
         let labels = ev.label_map().unwrap();
-        let plc = ev.tagged_plc().expect("mixed-axis cylinders model must produce TaggedPlc");
+        let plc = ev
+            .tagged_plc()
+            .expect("mixed-axis cylinders model must produce TaggedPlc");
         plc.watertight_check().unwrap();
 
         let region_h = vec![1.0; labels.domains.len()];
@@ -6865,7 +7307,8 @@ mod tests {
         // Also verify skipping one region drops its exterior facets cleanly.
         let mut skip_one = vec![false; labels.domains.len()];
         skip_one[0] = true;
-        let plc_filtered = plc_input_from_tagged_filtered(plc, &ev, &labels, &region_h, &face_h, &skip_one);
+        let plc_filtered =
+            plc_input_from_tagged_filtered(plc, &ev, &labels, &region_h, &face_h, &skip_one);
         assert!(plc_filtered.tris.len() < plc_in.tris.len());
         assert_eq!(plc_filtered.region_sizes.len(), labels.domains.len() - 1);
     }

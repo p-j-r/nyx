@@ -82,7 +82,10 @@ fn both_grammars_accept_the_same_inputs_with_the_same_values() {
     for text in ACCEPTED {
         let a = femcore_value(text).unwrap_or_else(|e| panic!("femcore refuses '{text}': {e}"));
         let b = geom_value(text).unwrap_or_else(|e| panic!("geom refuses '{text}': {e}"));
-        assert!(a == b || (a.is_nan() && b.is_nan()), "'{text}': femcore {a:?}, geom {b:?}");
+        assert!(
+            a == b || (a.is_nan() && b.is_nan()),
+            "'{text}': femcore {a:?}, geom {b:?}"
+        );
     }
 }
 

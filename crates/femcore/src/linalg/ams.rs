@@ -24,8 +24,8 @@
 //! Written from the Hiptmair–Xu paper (2007) and Kolev–Vassilevski (2009), not from hypre's code.
 
 use crate::linalg::amg::{
-    Amg, AmgF32, AmgOptions, CsrF32, ScratchPool, SmootherKind, chebyshev_smooth, chebyshev_smooth_f32,
-    estimate_dinv_a_spectral_radius, f32_safe_scale, gauss_seidel, gauss_seidel_f32,
+    chebyshev_smooth, chebyshev_smooth_f32, estimate_dinv_a_spectral_radius, f32_safe_scale,
+    gauss_seidel, gauss_seidel_f32, Amg, AmgF32, AmgOptions, CsrF32, ScratchPool, SmootherKind,
 };
 use crate::linalg::csr::Csr;
 use crate::linalg::device::CpuVec;
@@ -34,7 +34,7 @@ use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::ksp::{GcroDr, Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances};
 use crate::linalg::linop::Preconditioner;
 use crate::linalg::par;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{self, CHUNK};
 
 #[derive(Debug, Clone)]
@@ -49,7 +49,11 @@ pub struct AmsOptions {
 
 impl Default for AmsOptions {
     fn default() -> Self {
-        Self { amg: AmgOptions::default(), smoother_sweeps: 1, smoother: SmootherKind::GaussSeidel }
+        Self {
+            amg: AmgOptions::default(),
+            smoother_sweeps: 1,
+            smoother: SmootherKind::GaussSeidel,
+        }
     }
 }
 
@@ -83,7 +87,12 @@ impl<T: FaerScalar> Ams<T> {
     ///
     /// The interpolation `Π_c` takes `½ (t_e)_c` at every *interior* end node of `e`; an end node
     /// removed by the boundary condition carries the value zero, so it contributes nothing.
-    pub fn new(a: &Csr<T>, g: &Csr<f64>, edge_vectors: &[[f64; 3]], opts: &AmsOptions) -> Result<Self, SolverError> {
+    pub fn new(
+        a: &Csr<T>,
+        g: &Csr<f64>,
+        edge_vectors: &[[f64; 3]],
+        opts: &AmsOptions,
+    ) -> Result<Self, SolverError> {
         let ne = a.nrows();
         assert_eq!(a.ncols(), ne);
         assert_eq!(g.nrows(), ne);
@@ -112,8 +121,11 @@ impl<T: FaerScalar> Ams<T> {
             pis.push(pm);
             pits.push(pmt);
         }
-        let inv_diag: Vec<T> =
-            a.diagonal().into_iter().map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d }).collect();
+        let inv_diag: Vec<T> = a
+            .diagonal()
+            .into_iter()
+            .map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d })
+            .collect();
         let lmax = if matches!(opts.smoother, SmootherKind::Chebyshev { .. }) {
             estimate_dinv_a_spectral_radius(a, &inv_diag)
         } else {
@@ -274,16 +286,25 @@ pub struct AmsF32 {
 }
 
 impl AmsF32 {
-    pub fn new(a: &Csr<f64>, g: &Csr<f64>, edge_vectors: &[[f64; 3]], opts: &AmsOptions) -> Result<Self, SolverError> {
+    pub fn new(
+        a: &Csr<f64>,
+        g: &Csr<f64>,
+        edge_vectors: &[[f64; 3]],
+        opts: &AmsOptions,
+    ) -> Result<Self, SolverError> {
         let ne = a.nrows();
         if a.ncols() != ne {
             return Err(SolverError::InvalidArgument("AmsF32 matrix must be square"));
         }
         if g.nrows() != ne || edge_vectors.len() != ne {
-            return Err(SolverError::InvalidArgument("AmsF32 gradient and edge_vectors must match matrix dimension"));
+            return Err(SolverError::InvalidArgument(
+                "AmsF32 gradient and edge_vectors must match matrix dimension",
+            ));
         }
         if a.values().iter().any(|v| !v.is_finite()) || g.values().iter().any(|v| !v.is_finite()) {
-            return Err(SolverError::InvalidArgument("AmsF32 input contains non-finite entries"));
+            return Err(SolverError::InvalidArgument(
+                "AmsF32 input contains non-finite entries",
+            ));
         }
         let nn = g.ncols();
         let gt_f64 = g.transpose();
@@ -300,16 +321,20 @@ impl AmsF32 {
                     trip.push((e, j as usize, 0.5 * t[c]));
                 }
             }
-            let pic = Csr::from_triplets(ne, nn, &trip)
-                .map_err(|_| SolverError::InvalidArgument("failed to assemble AmsF32 Pi operator"))?;
+            let pic = Csr::from_triplets(ne, nn, &trip).map_err(|_| {
+                SolverError::InvalidArgument("failed to assemble AmsF32 Pi operator")
+            })?;
             let pict = pic.transpose();
             let a_pi = pict.matmul(&a.matmul(&pic));
             amgs.push(AmgF32::new(&a_pi, opts.amg.clone())?);
             pis.push(CsrF32::from_csr_f64(&pic));
             pits.push(CsrF32::from_csr_f64(&pict));
         }
-        let inv_diag_f64: Vec<f64> =
-            a.diagonal().into_iter().map(|d| if d == 0.0 { 1.0 } else { 1.0 / d }).collect();
+        let inv_diag_f64: Vec<f64> = a
+            .diagonal()
+            .into_iter()
+            .map(|d| if d == 0.0 { 1.0 } else { 1.0 / d })
+            .collect();
         let lmax = estimate_dinv_a_spectral_radius(a, &inv_diag_f64) as f32;
         let inv_diag: Vec<f32> = inv_diag_f64.into_iter().map(|d| d as f32).collect();
 
@@ -511,7 +536,12 @@ fn invert_small_dense<T: Scalar>(a: &[T], m: usize) -> Option<Vec<T>> {
             return None;
         }
         let inv_det = T::ONE / det;
-        return Some(vec![a11 * inv_det, -(a01 * inv_det), -(a10 * inv_det), a00 * inv_det]);
+        return Some(vec![
+            a11 * inv_det,
+            -(a01 * inv_det),
+            -(a10 * inv_det),
+            a00 * inv_det,
+        ]);
     }
     // General small m×m Gauss–Jordan with partial pivoting.
     let mut aug = vec![T::ZERO; m * 2 * m];
@@ -566,7 +596,10 @@ fn invert_small_dense<T: Scalar>(a: &[T], m: usize) -> Option<Vec<T>> {
     Some(inv)
 }
 
-fn build_block_smoother<T: Scalar>(a: &Csr<T>, blocks: &[Vec<usize>]) -> Result<Option<Vec<BlockInv<T>>>, SolverError> {
+fn build_block_smoother<T: Scalar>(
+    a: &Csr<T>,
+    blocks: &[Vec<usize>],
+) -> Result<Option<Vec<BlockInv<T>>>, SolverError> {
     if blocks.is_empty() {
         return Ok(None);
     }
@@ -580,7 +613,9 @@ fn build_block_smoother<T: Scalar>(a: &Csr<T>, blocks: &[Vec<usize>]) -> Result<
         let m = blk.len();
         for &d in blk {
             if d >= n {
-                return Err(SolverError::InvalidArgument("block smoother DOF index out of range"));
+                return Err(SolverError::InvalidArgument(
+                    "block smoother DOF index out of range",
+                ));
             }
             covered[d] = true;
         }
@@ -603,26 +638,50 @@ fn build_block_smoother<T: Scalar>(a: &Csr<T>, blocks: &[Vec<usize>]) -> Result<
                 let mut d_inv = vec![T::ZERO; m * m];
                 for p in 0..m {
                     let diag = dense[p * m + p];
-                    d_inv[p * m + p] = if diag == T::ZERO { T::ONE } else { T::ONE / diag };
+                    d_inv[p * m + p] = if diag == T::ZERO {
+                        T::ONE
+                    } else {
+                        T::ONE / diag
+                    };
                 }
                 d_inv
             }
         };
-        out.push(BlockInv { dofs: blk.clone(), inv });
+        out.push(BlockInv {
+            dofs: blk.clone(),
+            inv,
+        });
     }
     // Cover any remaining DOFs with 1×1 blocks so every unknown is smoothed.
     for (d, &is_cov) in covered.iter().enumerate() {
         if !is_cov {
             let (cols, vals) = a.row(d);
-            let diag = cols.iter().zip(vals).filter(|&(&c, _)| c as usize == d).fold(T::ZERO, |acc, (_, &v)| acc + v);
-            let inv = if diag == T::ZERO { T::ONE } else { T::ONE / diag };
-            out.push(BlockInv { dofs: vec![d], inv: vec![inv] });
+            let diag = cols
+                .iter()
+                .zip(vals)
+                .filter(|&(&c, _)| c as usize == d)
+                .fold(T::ZERO, |acc, (_, &v)| acc + v);
+            let inv = if diag == T::ZERO {
+                T::ONE
+            } else {
+                T::ONE / diag
+            };
+            out.push(BlockInv {
+                dofs: vec![d],
+                inv: vec![inv],
+            });
         }
     }
     Ok(Some(out))
 }
 
-fn block_gauss_seidel<T: Scalar>(a: &Csr<T>, blocks: &[BlockInv<T>], b: &[T], x: &mut [T], forward: bool) {
+fn block_gauss_seidel<T: Scalar>(
+    a: &Csr<T>,
+    blocks: &[BlockInv<T>],
+    b: &[T],
+    x: &mut [T],
+    forward: bool,
+) {
     let mut r_buf = Vec::new();
     let mut sweep = |blk: &BlockInv<T>| {
         let m = blk.dofs.len();
@@ -690,22 +749,33 @@ impl<T: FaerScalar> AmsP2<T> {
             return Err(SolverError::InvalidArgument("AmsP2 matrix must be square"));
         }
         if topo.p1_to_p2.nrows() != n {
-            return Err(SolverError::InvalidArgument("p1_to_p2 row count must match P2 matrix dimension"));
+            return Err(SolverError::InvalidArgument(
+                "p1_to_p2 row count must match P2 matrix dimension",
+            ));
         }
         let ne = topo.p1_to_p2.ncols();
         if topo.gradient_p1.nrows() != ne || topo.edge_vectors.len() != ne {
-            return Err(SolverError::InvalidArgument("gradient_p1 and edge_vectors must match P1 edge count"));
+            return Err(SolverError::InvalidArgument(
+                "gradient_p1 and edge_vectors must match P1 edge count",
+            ));
         }
 
         let p1_to_p2: Csr<T> = topo.p1_to_p2.map(T::from_f64);
         let p2_to_p1: Csr<T> = topo.p1_to_p2.transpose().map(T::from_f64);
         let a_p1 = p2_to_p1.matmul(&a.matmul(&p1_to_p2));
-        let coarse_ams = Ams::new(&a_p1, &topo.gradient_p1, &topo.edge_vectors, &opts.coarse_ams)?;
+        let coarse_ams = Ams::new(
+            &a_p1,
+            &topo.gradient_p1,
+            &topo.edge_vectors,
+            &opts.coarse_ams,
+        )?;
 
         let (g2, ng2) = match &topo.gradient_p2 {
             Some(g) => {
                 if g.nrows() != n {
-                    return Err(SolverError::InvalidArgument("gradient_p2 row count must match P2 matrix dimension"));
+                    return Err(SolverError::InvalidArgument(
+                        "gradient_p2 row count must match P2 matrix dimension",
+                    ));
                 }
                 let ng = g.ncols();
                 let gm: Csr<T> = g.map(T::from_f64);
@@ -718,8 +788,11 @@ impl<T: FaerScalar> AmsP2<T> {
         };
 
         let blocks = build_block_smoother(a, &topo.blocks)?;
-        let inv_diag: Vec<T> =
-            a.diagonal().into_iter().map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d }).collect();
+        let inv_diag: Vec<T> = a
+            .diagonal()
+            .into_iter()
+            .map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d })
+            .collect();
 
         Ok(Self {
             a: a.clone(),
@@ -753,8 +826,16 @@ impl<T: FaerScalar> AmsP2<T> {
         let g2_nnz = self.g2.as_ref().map_or(0, |(g, gt, amg)| {
             g.nnz() + gt.nnz() + amg.stats().level_nnz.iter().sum::<usize>()
         });
-        let blk_entries = self.blocks.as_ref().map_or(0, |bs| bs.iter().map(|b| b.inv.len()).sum());
-        self.a.nnz() + self.p1_to_p2.nnz() + self.p2_to_p1.nnz() + self.coarse_ams.nnz_storage() + g2_nnz + blk_entries
+        let blk_entries = self
+            .blocks
+            .as_ref()
+            .map_or(0, |bs| bs.iter().map(|b| b.inv.len()).sum());
+        self.a.nnz()
+            + self.p1_to_p2.nnz()
+            + self.p2_to_p1.nnz()
+            + self.coarse_ams.nnz_storage()
+            + g2_nnz
+            + blk_entries
     }
 
     fn smooth(&self, b: &[T], x: &mut [T], forward: bool) {
@@ -871,7 +952,10 @@ pub struct AmsFgmresStats {
 }
 
 enum AmsTopologyKind {
-    P1 { g: Csr<f64>, edge_vectors: Vec<[f64; 3]> },
+    P1 {
+        g: Csr<f64>,
+        edge_vectors: Vec<[f64; 3]>,
+    },
     P2(AmsP2Topology),
 }
 
@@ -948,19 +1032,28 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
     ) -> Result<Self, SolverError> {
         let n = a.nrows();
         if n == 0 || a.ncols() != n {
-            return Err(SolverError::InvalidArgument("AmsFgmresSolver matrix must be square and non-empty"));
+            return Err(SolverError::InvalidArgument(
+                "AmsFgmresSolver matrix must be square and non-empty",
+            ));
         }
         if g.nrows() != n || edge_vectors.len() != n {
-            return Err(SolverError::InvalidArgument("gradient and edge_vectors must match matrix dimension"));
+            return Err(SolverError::InvalidArgument(
+                "gradient and edge_vectors must match matrix dimension",
+            ));
         }
         let pc_mat = pc_matrix.unwrap_or(a);
         if pc_mat.nrows() != n || pc_mat.ncols() != n {
-            return Err(SolverError::InvalidArgument("pc_matrix must match matrix dimension"));
+            return Err(SolverError::InvalidArgument(
+                "pc_matrix must match matrix dimension",
+            ));
         }
         let ams = Ams::new(pc_mat, g, edge_vectors, &opts.ams)?;
         Ok(Self {
             a: a.clone(),
-            topo: AmsTopologyKind::P1 { g: g.clone(), edge_vectors: edge_vectors.to_vec() },
+            topo: AmsTopologyKind::P1 {
+                g: g.clone(),
+                edge_vectors: edge_vectors.to_vec(),
+            },
             pc: AmsPrecondKind::P1(Box::new(ams)),
             opts,
         })
@@ -975,11 +1068,15 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
     ) -> Result<Self, SolverError> {
         let n = a.nrows();
         if n == 0 || a.ncols() != n {
-            return Err(SolverError::InvalidArgument("AmsFgmresSolver matrix must be square and non-empty"));
+            return Err(SolverError::InvalidArgument(
+                "AmsFgmresSolver matrix must be square and non-empty",
+            ));
         }
         let pc_mat = pc_matrix.unwrap_or(a);
         if pc_mat.nrows() != n || pc_mat.ncols() != n {
-            return Err(SolverError::InvalidArgument("pc_matrix must match matrix dimension"));
+            return Err(SolverError::InvalidArgument(
+                "pc_matrix must match matrix dimension",
+            ));
         }
         let ams = AmsP2::new(pc_mat, topo, &opts.ams_p2)?;
         Ok(Self {
@@ -992,20 +1089,30 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
 
     /// Updates the system matrix `a` (and optional auxiliary preconditioner matrix `pc_matrix`) at a
     /// new frequency while reusing the stored discrete gradient / prolongation topology.
-    pub fn update_matrix(&mut self, a: &Csr<T>, pc_matrix: Option<&Csr<T>>) -> Result<(), SolverError> {
+    pub fn update_matrix(
+        &mut self,
+        a: &Csr<T>,
+        pc_matrix: Option<&Csr<T>>,
+    ) -> Result<(), SolverError> {
         let n = self.a.nrows();
         if a.nrows() != n || a.ncols() != n {
-            return Err(SolverError::InvalidArgument("updated matrix dimension does not match solver dimension"));
+            return Err(SolverError::InvalidArgument(
+                "updated matrix dimension does not match solver dimension",
+            ));
         }
         let pc_mat = pc_matrix.unwrap_or(a);
         if pc_mat.nrows() != n || pc_mat.ncols() != n {
-            return Err(SolverError::InvalidArgument("pc_matrix must match solver dimension"));
+            return Err(SolverError::InvalidArgument(
+                "pc_matrix must match solver dimension",
+            ));
         }
         self.pc = match &self.topo {
             AmsTopologyKind::P1 { g, edge_vectors } => {
                 AmsPrecondKind::P1(Box::new(Ams::new(pc_mat, g, edge_vectors, &self.opts.ams)?))
             }
-            AmsTopologyKind::P2(topo) => AmsPrecondKind::P2(Box::new(AmsP2::new(pc_mat, topo, &self.opts.ams_p2)?)),
+            AmsTopologyKind::P2(topo) => {
+                AmsPrecondKind::P2(Box::new(AmsP2::new(pc_mat, topo, &self.opts.ams_p2)?))
+            }
         };
         self.a = a.clone();
         Ok(())
@@ -1028,7 +1135,12 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
         let n = self.a.nrows();
         assert_eq!(rhs.len(), n, "rhs length must match matrix dimension");
         let gmres_opts = GmresOptions {
-            tol: Tolerances { rtol: self.opts.rtol, atol: self.opts.atol, max_it: self.opts.max_it, ..Default::default() },
+            tol: Tolerances {
+                rtol: self.opts.rtol,
+                atol: self.opts.atol,
+                max_it: self.opts.max_it,
+                ..Default::default()
+            },
             restart: self.opts.restart.max(2),
             side: PcSide::Right,
             orthog: Orthogonalization::ClassicalGramSchmidtIfNeeded,
@@ -1042,8 +1154,13 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
         self.a.spmv(&x, &mut r);
         vecops::aypx(-T::ONE, rhs, &mut r);
         let b_norm = vecops::norm2(rhs);
-        let rel = if b_norm == 0.0 { vecops::norm2(&r) } else { vecops::norm2(&r) / b_norm };
-        let converged = info.reason.is_converged() && rel <= (self.opts.rtol * 10.0).max(self.opts.atol);
+        let rel = if b_norm == 0.0 {
+            vecops::norm2(&r)
+        } else {
+            vecops::norm2(&r) / b_norm
+        };
+        let converged =
+            info.reason.is_converged() && rel <= (self.opts.rtol * 10.0).max(self.opts.atol);
         (
             x,
             AmsFgmresStats {
@@ -1057,14 +1174,17 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
 
     /// Solves `A X = B` across multiple right-hand-side columns using deterministic FGMRES/GMRES.
     pub fn solve_many(&self, rhs_cols: &[Vec<T>]) -> (Vec<Vec<T>>, AmsFgmresStats) {
-        let solved: Vec<(Vec<T>, AmsFgmresStats)> = if rhs_cols.len() > 1 && crate::par::threads() > 1 {
-            crate::par::map_chunks(rhs_cols, 1, |cols| cols.iter().map(|b| self.solve_one(b)).collect::<Vec<_>>())
+        let solved: Vec<(Vec<T>, AmsFgmresStats)> =
+            if rhs_cols.len() > 1 && crate::par::threads() > 1 {
+                crate::par::map_chunks(rhs_cols, 1, |cols| {
+                    cols.iter().map(|b| self.solve_one(b)).collect::<Vec<_>>()
+                })
                 .into_iter()
                 .flatten()
                 .collect()
-        } else {
-            rhs_cols.iter().map(|b| self.solve_one(b)).collect()
-        };
+            } else {
+                rhs_cols.iter().map(|b| self.solve_one(b)).collect()
+            };
         let mut xs = Vec::with_capacity(solved.len());
         let mut total_iterations = 0usize;
         let mut max_relative_residual = 0.0f64;
@@ -1091,7 +1211,11 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
     ///
     /// Callers running monotonic frequency sweeps should invoke `recycler.matrix_changed()` between close
     /// frequencies (or `recycler.reset()` across large jumps) before calling this method.
-    pub fn solve_many_gcrodr(&self, rhs_cols: &[Vec<T>], recycler: &mut GcroDr<T>) -> (Vec<Vec<T>>, AmsFgmresStats) {
+    pub fn solve_many_gcrodr(
+        &self,
+        rhs_cols: &[Vec<T>],
+        recycler: &mut GcroDr<T>,
+    ) -> (Vec<Vec<T>>, AmsFgmresStats) {
         let n = self.a.nrows();
         let mut xs = Vec::with_capacity(rhs_cols.len());
         let mut total_iterations = 0usize;
@@ -1108,8 +1232,13 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
             self.a.spmv(&x, &mut r);
             vecops::aypx(-T::ONE, rhs, &mut r);
             let b_norm = vecops::norm2(rhs);
-            let rel = if b_norm == 0.0 { vecops::norm2(&r) } else { vecops::norm2(&r) / b_norm };
-            let converged = info.reason.is_converged() && rel <= (self.opts.rtol * 10.0).max(self.opts.atol);
+            let rel = if b_norm == 0.0 {
+                vecops::norm2(&r)
+            } else {
+                vecops::norm2(&r) / b_norm
+            };
+            let converged =
+                info.reason.is_converged() && rel <= (self.opts.rtol * 10.0).max(self.opts.atol);
             total_iterations += info.iterations;
             max_relative_residual = max_relative_residual.max(rel);
             all_converged &= converged;
@@ -1197,7 +1326,12 @@ mod tests {
         // Complex-symmetric driven curl-curl system: K + i k0 C - k0^2 M (indefinite, A = A^T != A^H)
         let c_damp = Csr::axpby(C64::new(0.4, 0.0), &m, C64::ZERO, &m);
         let k0 = 3.2f64; // k0^2 = 10.24 < first resonance 2*pi^2 ~= 19.74, plus lossy damping
-        let opts = AmsFgmresOptions { rtol: 1e-9, max_it: 250, restart: 40, ..Default::default() };
+        let opts = AmsFgmresOptions {
+            rtol: 1e-9,
+            max_it: 250,
+            restart: 40,
+            ..Default::default()
+        };
 
         let mut solver = AmsFgmresSolver::new_shifted_complex_p1(
             &k,
@@ -1218,7 +1352,10 @@ mod tests {
         ];
 
         let run_in = |nt: usize| {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(nt).build().unwrap();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(nt)
+                .build()
+                .unwrap();
             pool.install(|| {
                 let s = AmsFgmresSolver::new_shifted_complex_p1(
                     &k,
@@ -1235,15 +1372,30 @@ mod tests {
         };
 
         let (sols_1, st_1) = run_in(1);
-        assert!(st_1.all_converged, "P1 AMS+FGMRES did not converge: {st_1:?}");
-        assert!(st_1.max_relative_residual < 1e-8, "residual {:e}", st_1.max_relative_residual);
+        assert!(
+            st_1.all_converged,
+            "P1 AMS+FGMRES did not converge: {st_1:?}"
+        );
+        assert!(
+            st_1.max_relative_residual < 1e-8,
+            "residual {:e}",
+            st_1.max_relative_residual
+        );
 
         let (sols_8, st_8) = run_in(8);
         assert_eq!(st_1.total_iterations, st_8.total_iterations);
         for (c1, c8) in sols_1.iter().zip(&sols_8) {
             for (a, b) in c1.iter().zip(c8) {
-                assert_eq!(a.re.to_bits(), b.re.to_bits(), "re bit mismatch across threads");
-                assert_eq!(a.im.to_bits(), b.im.to_bits(), "im bit mismatch across threads");
+                assert_eq!(
+                    a.re.to_bits(),
+                    b.re.to_bits(),
+                    "re bit mismatch across threads"
+                );
+                assert_eq!(
+                    a.im.to_bits(),
+                    b.im.to_bits(),
+                    "im bit mismatch across threads"
+                );
             }
         }
 
@@ -1251,7 +1403,10 @@ mod tests {
         let (a2, pc2) = assemble_shifted_curl_curl(&k, Some(&c_damp), &m, 4.8);
         solver.update_matrix(&a2, Some(&pc2)).unwrap();
         let (_sols2, st2) = solver.solve_many(&rhs_cols[..2]);
-        assert!(st2.all_converged, "P1 AMS+FGMRES indefinite frequency did not converge: {st2:?}");
+        assert!(
+            st2.all_converged,
+            "P1 AMS+FGMRES indefinite frequency did not converge: {st2:?}"
+        );
         assert!(st2.max_relative_residual < 1e-8);
     }
 
@@ -1268,13 +1423,24 @@ mod tests {
             edge_vectors: cube.edge_vectors.clone(),
             blocks: cube.blocks.clone(),
         };
-        let opts = AmsFgmresOptions { rtol: 1e-9, max_it: 250, restart: 40, ..Default::default() };
-        let solver = AmsFgmresSolver::new_shifted_complex_p2(&k, Some(&c_damp), &m, 3.5, &topo, opts).unwrap();
+        let opts = AmsFgmresOptions {
+            rtol: 1e-9,
+            max_it: 250,
+            restart: 40,
+            ..Default::default()
+        };
+        let solver =
+            AmsFgmresSolver::new_shifted_complex_p2(&k, Some(&c_damp), &m, 3.5, &topo, opts)
+                .unwrap();
         let n = solver.dim();
         let rhs_cols = vec![random_vector::<C64>(n, 44), random_vector::<C64>(n, 55)];
         let (_sols, st) = solver.solve_many(&rhs_cols);
         assert!(st.all_converged, "P2 AMS+FGMRES did not converge: {st:?}");
-        assert!(st.max_relative_residual < 1e-8, "P2 residual {:e}", st.max_relative_residual);
+        assert!(
+            st.max_relative_residual < 1e-8,
+            "P2 residual {:e}",
+            st.max_relative_residual
+        );
         assert!(st.preconditioner_nnz > 0);
     }
 
@@ -1296,7 +1462,12 @@ mod tests {
         let k = cube.stiffness.to_complex();
         let m = cube.mass.to_complex();
         let c_damp = Csr::axpby(C64::new(0.4, 0.0), &m, C64::ZERO, &m);
-        let opts = AmsFgmresOptions { rtol: 1e-9, max_it: 250, restart: 40, ..Default::default() };
+        let opts = AmsFgmresOptions {
+            rtol: 1e-9,
+            max_it: 250,
+            restart: 40,
+            ..Default::default()
+        };
         let solver = AmsFgmresSolver::new_shifted_complex_p1(
             &k,
             Some(&c_damp),
@@ -1314,7 +1485,10 @@ mod tests {
             random_vector::<C64>(n, 103),
         ];
         let run_in = |nt: usize| {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(nt).build().unwrap();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(nt)
+                .build()
+                .unwrap();
             pool.install(|| solver.solve_many(&rhs_cols))
         };
         let (s1, st1) = run_in(1);
@@ -1337,7 +1511,12 @@ mod tests {
         let k = cube.stiffness.to_complex();
         let m = cube.mass.to_complex();
         let c_damp = Csr::axpby(C64::new(0.4, 0.0), &m, C64::ZERO, &m);
-        let opts = AmsFgmresOptions { rtol: 1e-8, max_it: 250, restart: 30, ..Default::default() };
+        let opts = AmsFgmresOptions {
+            rtol: 1e-8,
+            max_it: 250,
+            restart: 30,
+            ..Default::default()
+        };
         let mut solver = AmsFgmresSolver::new_shifted_complex_p1(
             &k,
             Some(&c_damp),
@@ -1350,7 +1529,11 @@ mod tests {
         .unwrap();
         let n = solver.dim();
         let rhs_cols = vec![random_vector::<C64>(n, 201), random_vector::<C64>(n, 202)];
-        let mut recycler = GcroDr::new(GcroDrOptions { m: 30, k: 12, ..Default::default() });
+        let mut recycler = GcroDr::new(GcroDrOptions {
+            m: 30,
+            k: 12,
+            ..Default::default()
+        });
         for (idx, &k0) in [3.2_f64, 3.3, 3.4].iter().enumerate() {
             if idx > 0 {
                 let (a_mat, a_pc) = assemble_shifted_curl_curl(&k, Some(&c_damp), &m, k0);
@@ -1359,7 +1542,11 @@ mod tests {
             }
             let (_xs, st) = solver.solve_many_gcrodr(&rhs_cols, &mut recycler);
             assert!(st.all_converged, "step {idx} (k0={k0}) failed: {st:?}");
-            assert!(st.max_relative_residual < 1e-7, "step {idx} res={:e}", st.max_relative_residual);
+            assert!(
+                st.max_relative_residual < 1e-7,
+                "step {idx} res={:e}",
+                st.max_relative_residual
+            );
         }
         assert!(recycler.recycled_dim() > 0 || solver.preconditioner_nnz() > 0);
     }

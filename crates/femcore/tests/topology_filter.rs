@@ -71,7 +71,10 @@ fn helmholtz_filter_2d_and_3d_partition_of_unity_volume_and_exact_pullback() {
             - rho.iter().copied().fold(f64::INFINITY, f64::min);
         let spread_out = rho_tilde.iter().copied().fold(f64::NEG_INFINITY, f64::max)
             - rho_tilde.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(spread_out < spread_in, "{label}: Helmholtz filter must smooth spatial oscillations");
+        assert!(
+            spread_out < spread_in,
+            "{label}: Helmholtz filter must smooth spatial oscillations"
+        );
 
         // 3. Exact discrete chain-rule transpose identity: <g, F drho> == <F^T g, drho>
         let g: Vec<f64> = (0..nc).map(|i| ((i as f64 + 0.3) * 2.17).cos()).collect();
@@ -81,7 +84,10 @@ fn helmholtz_filter_2d_and_3d_partition_of_unity_volume_and_exact_pullback() {
         let lhs: f64 = g.iter().zip(&f_drho).map(|(a, b)| a * b).sum();
         let rhs: f64 = ft_g.iter().zip(&drho).map(|(a, b)| a * b).sum();
         let rel = (lhs - rhs).abs() / lhs.abs().max(rhs.abs()).max(1e-30);
-        assert!(rel < 1e-13, "{label}: adjoint transpose mismatch rel = {rel:e}");
+        assert!(
+            rel < 1e-13,
+            "{label}: adjoint transpose mismatch rel = {rel:e}"
+        );
 
         // 4. Volume-weighted self-adjointness: <u, F v>_V == <F u, v>_V
         let f_rho = &rho_tilde;
@@ -98,7 +104,10 @@ fn helmholtz_filter_2d_and_3d_partition_of_unity_volume_and_exact_pullback() {
             .map(|((fu, v), vol)| vol * fu * v)
             .sum();
         let v_rel = (v_lhs - v_rhs).abs() / v_lhs.abs().max(v_rhs.abs()).max(1e-30);
-        assert!(v_rel < 1e-13, "{label}: V-inner-product self-adjointness rel = {v_rel:e}");
+        assert!(
+            v_rel < 1e-13,
+            "{label}: V-inner-product self-adjointness rel = {v_rel:e}"
+        );
 
         // 5. End-to-end chain rule with nonlinear objective J(rho) = sum_e V_e * simp(heaviside(F(rho)_e))^2
         let (beta, eta) = (8.0, 0.5);
@@ -125,11 +134,17 @@ fn helmholtz_filter_2d_and_3d_partition_of_unity_volume_and_exact_pullback() {
             .collect();
         let grad_adj = filter.pullback_gradient(&dj_drt).unwrap();
         let h = 1e-6;
-        let dir_pos: Vec<f64> = (0..nc).map(|i| 0.5 + 0.5 * ((i as f64 + 0.7) * 1.13).cos().abs()).collect();
+        let dir_pos: Vec<f64> = (0..nc)
+            .map(|i| 0.5 + 0.5 * ((i as f64 + 0.7) * 1.13).cos().abs())
+            .collect();
         let rho_p: Vec<f64> = rho.iter().zip(&dir_pos).map(|(x, d)| x + h * d).collect();
         let rho_m: Vec<f64> = rho.iter().zip(&dir_pos).map(|(x, d)| x - h * d).collect();
         let fd_dir = (eval_j(&rho_p) - eval_j(&rho_m)) / (2.0 * h);
-        let adj_dir: f64 = grad_adj.iter().zip(&dir_pos).map(|(g_i, d_i)| g_i * d_i).sum();
+        let adj_dir: f64 = grad_adj
+            .iter()
+            .zip(&dir_pos)
+            .map(|(g_i, d_i)| g_i * d_i)
+            .sum();
         let chain_rel = (fd_dir - adj_dir).abs() / fd_dir.abs().max(1e-30);
         assert!(
             chain_rel < 1e-9,
@@ -158,7 +173,10 @@ fn interpolations_and_plasmon_safe_optical_permittivity_match_finite_differences
         // and exact analytic complex derivative!
         let eps_air = C64::new(1.0, 0.0);
         let eps_metal = C64::new(-12.0, -0.8);
-        let mode = OpticalInterpMode::Auto { penalty: 1.0, damping_floor: 0.2 };
+        let mode = OpticalInterpMode::Auto {
+            penalty: 1.0,
+            damping_floor: 0.2,
+        };
         let (eps0, deps) = optical_eps_interpolate(rho, eps_air, eps_metal, mode);
         assert!(
             (eps0.re * eps0.re + eps0.im * eps0.im).sqrt() > 0.5,
@@ -264,7 +282,10 @@ fn cad_harmonic_shape_velocity_and_simplex_operator_derivatives_are_exact() {
     let meshed3 = mesh_geom_3d(ev3, &opts3).unwrap();
     let ex3 = meshed3.into_exchange_mesh().unwrap();
     let vel3 = compute_shape_velocity(&m3.list, &meshed3.eval, &ex3, "R", None).unwrap();
-    assert!(!vel3.edge_mid_vel.is_empty(), "curved 3D cylinder must populate edge_mid_vel");
+    assert!(
+        !vel3.edge_mid_vel.is_empty(),
+        "curved 3D cylinder must populate edge_mid_vel"
+    );
     let s3 = ex3.discretise().unwrap();
     let ones3 = vec![1.0; s3.n_cells()];
     let dk3 = assemble_laplace_shape_deriv(&s3, 2, &ones3, &vel3).unwrap();
@@ -310,10 +331,16 @@ fn helmholtz_filter_is_deterministic_across_thread_counts() {
         let mesh3 = block(1.0, 0.8, 0.6, 6, 5, 4);
         let filter = HelmholtzFilter::new(&mesh3, 0.14, None).unwrap();
         let nc = filter.n_design_cells();
-        let rho: Vec<f64> = (0..nc).map(|i| 0.5 + 0.4 * ((i as f64 + 0.5) * 1.37).sin()).collect();
+        let rho: Vec<f64> = (0..nc)
+            .map(|i| 0.5 + 0.4 * ((i as f64 + 0.5) * 1.37).sin())
+            .collect();
         let rt = filter.filter_densities(&rho).unwrap();
         let pb = filter.pullback_gradient(&rt).unwrap();
-        let bits: Vec<String> = pb.iter().take(16).map(|x| format!("{:016x}", x.to_bits())).collect();
+        let bits: Vec<String> = pb
+            .iter()
+            .take(16)
+            .map(|x| format!("{:016x}", x.to_bits()))
+            .collect();
         println!("TOPO_BITS={}", bits.join(","));
         return;
     }
@@ -321,7 +348,11 @@ fn helmholtz_filter_is_deterministic_across_thread_counts() {
     let exe = std::env::current_exe().unwrap();
     let run_with = |nt: &str| -> String {
         let out = std::process::Command::new(&exe)
-            .args(["--exact", "helmholtz_filter_is_deterministic_across_thread_counts", "--nocapture"])
+            .args([
+                "--exact",
+                "helmholtz_filter_is_deterministic_across_thread_counts",
+                "--nocapture",
+            ])
             .env("NYX_TOPO_SUBPROC", "1")
             .env("NYX_THREADS", nt)
             .output()
@@ -336,5 +367,8 @@ fn helmholtz_filter_is_deterministic_across_thread_counts() {
     };
     let b1 = run_with("1");
     let b8 = run_with("8");
-    assert_eq!(b1, b8, "HelmholtzFilter pullback must be bit-identical across NYX_THREADS=1 vs 8");
+    assert_eq!(
+        b1, b8,
+        "HelmholtzFilter pullback must be bit-identical across NYX_THREADS=1 vs 8"
+    );
 }

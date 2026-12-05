@@ -57,7 +57,9 @@ impl Change {
             | (Some("materials"), _, _)
             | (Some("specs"), _, Some("materials"))
             | (Some("physics"), _, Some("materials")) => Section::Concept,
-            (Some("colormap"), _, _) | (Some("analysis"), _, _) | (Some("display"), _, _) => Section::Analysis,
+            (Some("colormap"), _, _) | (Some("analysis"), _, _) | (Some("display"), _, _) => {
+                Section::Analysis
+            }
             _ => Section::Build,
         }
     }
@@ -81,7 +83,16 @@ pub struct Version {
 
 fn fmt_leaf(v: &Value) -> String {
     match v {
-        Value::Number(n) => n.as_f64().map(|f| if f != 0.0 && (f.abs() < 1e-3 || f.abs() >= 1e6) { format!("{f:e}") } else { format!("{f}") }).unwrap_or_else(|| n.to_string()),
+        Value::Number(n) => n
+            .as_f64()
+            .map(|f| {
+                if f != 0.0 && (f.abs() < 1e-3 || f.abs() >= 1e6) {
+                    format!("{f:e}")
+                } else {
+                    format!("{f}")
+                }
+            })
+            .unwrap_or_else(|| n.to_string()),
         Value::String(s) => s.clone(),
         o => o.to_string(),
     }
@@ -94,7 +105,15 @@ fn flatten(v: &Value, path: &str, out: &mut BTreeMap<String, String>) {
                 out.insert(path.into(), "{}".into());
             }
             for (k, x) in m {
-                flatten(x, &if path.is_empty() { k.clone() } else { format!("{path}.{k}") }, out);
+                flatten(
+                    x,
+                    &if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    },
+                    out,
+                );
             }
         }
         Value::Array(a) => {
@@ -102,7 +121,15 @@ fn flatten(v: &Value, path: &str, out: &mut BTreeMap<String, String>) {
                 out.insert(path.into(), "[]".into());
             }
             for (i, x) in a.iter().enumerate() {
-                flatten(x, &if path.is_empty() { i.to_string() } else { format!("{path}.{i}") }, out);
+                flatten(
+                    x,
+                    &if path.is_empty() {
+                        i.to_string()
+                    } else {
+                        format!("{path}.{i}")
+                    },
+                    out,
+                );
             }
         }
         leaf => {
@@ -121,13 +148,25 @@ pub fn diff(a: &Value, b: &Value) -> Vec<Change> {
     for (k, va) in &fa {
         match fb.get(k) {
             Some(vb) if vb == va => {}
-            Some(vb) => out.push(Change { path: k.clone(), from: Some(va.clone()), to: Some(vb.clone()) }),
-            None => out.push(Change { path: k.clone(), from: Some(va.clone()), to: None }),
+            Some(vb) => out.push(Change {
+                path: k.clone(),
+                from: Some(va.clone()),
+                to: Some(vb.clone()),
+            }),
+            None => out.push(Change {
+                path: k.clone(),
+                from: Some(va.clone()),
+                to: None,
+            }),
         }
     }
     for (k, vb) in &fb {
         if !fa.contains_key(k) {
-            out.push(Change { path: k.clone(), from: None, to: Some(vb.clone()) });
+            out.push(Change {
+                path: k.clone(),
+                from: None,
+                to: Some(vb.clone()),
+            });
         }
     }
     out.sort_by(|x, y| x.path.cmp(&y.path));
@@ -145,7 +184,12 @@ pub fn summarize(changes: &[Change]) -> String {
         (Some(a), None) => format!("{} removed: {}", c.path, a),
         _ => c.path.clone(),
     };
-    let mut s = changes.iter().take(2).map(one).collect::<Vec<_>>().join("; ");
+    let mut s = changes
+        .iter()
+        .take(2)
+        .map(one)
+        .collect::<Vec<_>>()
+        .join("; ");
     if changes.len() > 2 {
         s += &format!("; and {} more", changes.len() - 2);
     }
@@ -174,11 +218,15 @@ pub fn render(changes: &[Change]) -> String {
 }
 
 pub fn parse_history(text: &str) -> Vec<Version> {
-    text.lines().filter_map(|l| serde_json::from_str::<Version>(l).ok()).collect()
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Version>(l).ok())
+        .collect()
 }
 
 pub fn render_history(v: &[Version]) -> String {
-    v.iter().map(|x| serde_json::to_string(x).unwrap_or_default() + "\n").collect()
+    v.iter()
+        .map(|x| serde_json::to_string(x).unwrap_or_default() + "\n")
+        .collect()
 }
 
 #[cfg(test)]
@@ -194,7 +242,12 @@ mod tests {
         let paths: Vec<_> = d.iter().map(|c| (c.path.as_str(), c.section())).collect();
         assert_eq!(
             paths,
-            [("geometry.extra", Section::Concept), ("geometry.w", Section::Concept), ("specs.0.materials.default.eps_r", Section::Concept), ("specs.0.study.Modes.n_modes", Section::Build)]
+            [
+                ("geometry.extra", Section::Concept),
+                ("geometry.w", Section::Concept),
+                ("specs.0.materials.default.eps_r", Section::Concept),
+                ("specs.0.study.Modes.n_modes", Section::Build)
+            ]
         );
         assert_eq!(d[1].from.as_deref(), Some("4.5e-7"));
         assert_eq!(d[1].to.as_deref(), Some("5e-7"));
@@ -222,7 +275,8 @@ mod tests {
             "display": {"scale": "linear"}
         });
         let d = diff(&cur_a, &cur_b);
-        let by_path: BTreeMap<&str, Section> = d.iter().map(|c| (c.path.as_str(), c.section())).collect();
+        let by_path: BTreeMap<&str, Section> =
+            d.iter().map(|c| (c.path.as_str(), c.section())).collect();
         assert_eq!(by_path["geometry.w"], Section::Concept);
         assert_eq!(by_path["materials.silicon.eps_r"], Section::Concept);
         assert_eq!(by_path["mesh.h"], Section::Build);

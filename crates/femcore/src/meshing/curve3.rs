@@ -36,7 +36,13 @@ pub struct CurveReport {
 
 impl Default for CurveReport {
     fn default() -> Self {
-        CurveReport { curved_edges: 0, curved_cells: 0, relaxed: 0, straightened: 0, min_scaled_jacobian: 1.0 }
+        CurveReport {
+            curved_edges: 0,
+            curved_cells: 0,
+            relaxed: 0,
+            straightened: 0,
+            min_scaled_jacobian: 1.0,
+        }
     }
 }
 
@@ -91,14 +97,21 @@ fn collect_curved_candidates(
             .iter()
             .map(|&[a, b]| {
                 let (pa, pb) = (pos(a), pos(b));
-                let mid = [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0, (pa[2] + pb[2]) / 2.0];
+                let mid = [
+                    (pa[0] + pb[0]) / 2.0,
+                    (pa[1] + pb[1]) / 2.0,
+                    (pa[2] + pb[2]) / 2.0,
+                ];
                 let len = norm(sub(pb, pa));
                 if len == 0.0 || dom.edge_on_crease(pa, pb) {
                     return None;
                 }
                 let q = dom.project_edge(mid, pa, pb)?;
                 let off = norm(sub(q, mid));
-                (off > MIN_OFFSET * len && off < MAX_OFFSET * len && q.iter().all(|x| x.is_finite())).then_some(q)
+                (off > MIN_OFFSET * len
+                    && off < MAX_OFFSET * len
+                    && q.iter().all(|x| x.is_finite()))
+                .then_some(q)
             })
             .collect::<Vec<_>>()
     })
@@ -123,7 +136,10 @@ fn collect_curved_candidates(
                 bhi[k] = bhi[k].max(p[k]);
             }
         }
-        let extent = (0..3).map(|k| bhi[k] - blo[k]).fold(0.0f64, f64::max).max(1e-300);
+        let extent = (0..3)
+            .map(|k| bhi[k] - blo[k])
+            .fold(0.0f64, f64::max)
+            .max(1e-300);
         let tol = 1e-10 * extent;
         let mut per_axis: [Option<(f64, f64)>; 3] = [None; 3];
         for pa in &periodic_axes {
@@ -148,7 +164,8 @@ fn collect_curved_candidates(
                 v_bits.insert(v, bits);
             }
         }
-        let mut bverts: Vec<(u32, [f64; 3], u8)> = v_bits.iter().map(|(&v, &b)| (v, pos(v), b)).collect();
+        let mut bverts: Vec<(u32, [f64; 3], u8)> =
+            v_bits.iter().map(|(&v, &b)| (v, pos(v), b)).collect();
         bverts.sort_by_key(|x| x.0);
         let find_shifted = |v: u32, shift: [f64; 3]| -> Option<u32> {
             let pv = pos(v);
@@ -156,12 +173,19 @@ fn collect_curved_candidates(
             bverts
                 .iter()
                 .filter(|(_, p, _)| (0..3).all(|k| (p[k] - target[k]).abs() <= tol))
-                .min_by(|a, b| norm(sub(a.1, target)).total_cmp(&norm(sub(b.1, target))).then_with(|| a.0.cmp(&b.0)))
+                .min_by(|a, b| {
+                    norm(sub(a.1, target))
+                        .total_cmp(&norm(sub(b.1, target)))
+                        .then_with(|| a.0.cmp(&b.0))
+                })
                 .map(|x| x.0)
         };
-        let edge_idx: HashMap<[u32; 2], usize> = edges.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+        let edge_idx: HashMap<[u32; 2], usize> =
+            edges.iter().enumerate().map(|(i, &e)| (e, i)).collect();
         for (ei, &[a, b]) in edges.iter().enumerate() {
-            let (Some(&ba), Some(&bb)) = (v_bits.get(&a), v_bits.get(&b)) else { continue };
+            let (Some(&ba), Some(&bb)) = (v_bits.get(&a), v_bits.get(&b)) else {
+                continue;
+            };
             let child_shared = (ba & bb) & 0b111;
             if child_shared == 0 {
                 continue;
@@ -178,7 +202,8 @@ fn collect_curved_candidates(
                 let pe = pair(pa, pb);
                 if let Some(&pi) = edge_idx.get(&pe) {
                     periodic_edge_parent.insert([a, b], (pe, shift));
-                    nodes[ei] = nodes[pi].map(|q| [q[0] + shift[0], q[1] + shift[1], q[2] + shift[2]]);
+                    nodes[ei] =
+                        nodes[pi].map(|q| [q[0] + shift[0], q[1] + shift[1], q[2] + shift[2]]);
                 }
             }
         }
@@ -212,14 +237,20 @@ pub fn relax_interior_for_curving(
     }
     let nv = pts.len();
     let qp_set: HashSet<[u32; 2]> = qp_edges.iter().map(|&[a, b]| pair(a, b)).collect();
-    let cand_map: HashMap<[u32; 2], [f64; 3]> = cand.iter().map(|&(e, q)| (pair(e[0], e[1]), q)).collect();
+    let cand_map: HashMap<[u32; 2], [f64; 3]> =
+        cand.iter().map(|&(e, q)| (pair(e[0], e[1]), q)).collect();
 
     // Quick check: do any non-QP curved cells fail Bernstein certification at full curvature?
     let mut failing_cells: Vec<usize> = Vec::new();
     for (ci, c) in cells.iter().enumerate() {
         let mut any_curved = false;
         let mut is_qp = false;
-        let v = [pts[c[0] as usize], pts[c[1] as usize], pts[c[2] as usize], pts[c[3] as usize]];
+        let v = [
+            pts[c[0] as usize],
+            pts[c[1] as usize],
+            pts[c[2] as usize],
+            pts[c[3] as usize],
+        ];
         let mut x = CurvedTet::straight(v).x;
         for (k, &(i, j)) in EDGES.iter().enumerate() {
             let pr = pair(c[i], c[j]);
@@ -272,7 +303,12 @@ pub fn relax_interior_for_curving(
     let mut orig_det_s: Vec<f64> = Vec::with_capacity(cells.len());
     let mut cell_curved_edges: Vec<[Option<[f64; 3]>; 6]> = Vec::with_capacity(cells.len());
     for (ci, c) in cells.iter().enumerate() {
-        let v = [pts[c[0] as usize], pts[c[1] as usize], pts[c[2] as usize], pts[c[3] as usize]];
+        let v = [
+            pts[c[0] as usize],
+            pts[c[1] as usize],
+            pts[c[2] as usize],
+            pts[c[3] as usize],
+        ];
         orig_det_s.push(CurvedTet::straight(v).jacobian(&[0.25; 4]).1);
         let mut cedges = [None; 6];
         for (k, &(i, j)) in EDGES.iter().enumerate() {
@@ -392,7 +428,11 @@ pub fn relax_interior_for_curving(
                     if let Some(q) = *q_opt {
                         let (i, j) = EDGES[k];
                         let (pa, pb) = (pts[c[i] as usize], pts[c[j] as usize]);
-                        let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
+                        let mid = [
+                            0.5 * (pa[0] + pb[0]),
+                            0.5 * (pa[1] + pb[1]),
+                            0.5 * (pa[2] + pb[2]),
+                        ];
                         // Weight curved boundary bulge strongly (factor 2.0) to relieve inward curvature compression
                         for d in 0..3 {
                             disp_sum[d] += 2.0 * (q[d] - mid[d]);
@@ -472,7 +512,8 @@ pub fn curve_edges(
     dom: &dyn Domain3,
 ) -> (EdgeNodes, CurveReport) {
     let (mut cand, periodic_edge_parent) = collect_curved_candidates(pos, facets, dom);
-    let report = relax_edge_nodes_periodic_with_qp(pos, cells, &mut cand, &periodic_edge_parent, &[]);
+    let report =
+        relax_edge_nodes_periodic_with_qp(pos, cells, &mut cand, &periodic_edge_parent, &[]);
     (cand, report)
 }
 
@@ -505,7 +546,8 @@ pub(crate) fn relax_edge_nodes_periodic_with_qp(
         return CurveReport::default();
     }
     let qp_set: HashSet<[u32; 2]> = qp_edges.iter().map(|&[a, b]| pair(a, b)).collect();
-    let index: HashMap<[u32; 2], usize> = cand.iter().enumerate().map(|(i, (e, _))| (*e, i)).collect();
+    let index: HashMap<[u32; 2], usize> =
+        cand.iter().enumerate().map(|(i, (e, _))| (*e, i)).collect();
     let mut level = vec![0u8; cand.len()];
 
     // 2. non-QP cells with at least one candidate curved edge, and for each edge its index in `cand`
@@ -624,7 +666,11 @@ pub(crate) fn relax_edge_nodes_periodic_with_qp(
         let s = scale_of(level[e]);
         if s > 0.0 {
             let (pa, pb) = (pos(pr[0]), pos(pr[1]));
-            let mid = [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0, (pa[2] + pb[2]) / 2.0];
+            let mid = [
+                (pa[0] + pb[0]) / 2.0,
+                (pa[1] + pb[1]) / 2.0,
+                (pa[2] + pb[2]) / 2.0,
+            ];
             node_by_idx[e] = Some([
                 mid[0] + s * (q[0] - mid[0]),
                 mid[1] + s * (q[1] - mid[1]),
@@ -637,7 +683,8 @@ pub(crate) fn relax_edge_nodes_periodic_with_qp(
             for (e, (ce, _)) in cand.iter().enumerate() {
                 if let Some((pe, shift)) = periodic_edge_parent.get(ce) {
                     if let Some(&pi) = index.get(pe) {
-                        node_by_idx[e] = node_by_idx[pi].map(|qp| [qp[0] + shift[0], qp[1] + shift[1], qp[2] + shift[2]]);
+                        node_by_idx[e] = node_by_idx[pi]
+                            .map(|qp| [qp[0] + shift[0], qp[1] + shift[1], qp[2] + shift[2]]);
                     }
                 }
             }
@@ -668,11 +715,18 @@ pub(crate) fn relax_edge_nodes_periodic_with_qp(
 
 /// Evaluates `det J(lam) / det_s` at the 20 cubic Lagrange nodes on the barycentric sub-tetrahedron `verts`
 /// and returns `(bernstein_coeffs, sample_min)`.
-fn bernstein_subtet_coeffs(ct: &CurvedTet, det_s: f64, verts: &[[f64; 4]; 4]) -> Option<([f64; 20], f64)> {
+fn bernstein_subtet_coeffs(
+    ct: &CurvedTet,
+    det_s: f64,
+    verts: &[[f64; 4]; 4],
+) -> Option<([f64; 20], f64)> {
     let eval_bary = |mu: [f64; 4]| -> Option<f64> {
         let mut lam = [0.0; 4];
         for c in 0..4 {
-            lam[c] = mu[0] * verts[0][c] + mu[1] * verts[1][c] + mu[2] * verts[2][c] + mu[3] * verts[3][c];
+            lam[c] = mu[0] * verts[0][c]
+                + mu[1] * verts[1][c]
+                + mu[2] * verts[2][c]
+                + mu[3] * verts[3][c];
         }
         let ratio = ct.jacobian(&lam).1 / det_s;
         ratio.is_finite().then_some(ratio)
@@ -790,7 +844,12 @@ pub fn bernstein_cubic_coeffs(ct: &CurvedTet, det_s: f64) -> Option<[f64; 20]> {
 }
 
 fn mid_bary(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2]), 0.5 * (a[3] + b[3])]
+    [
+        0.5 * (a[0] + b[0]),
+        0.5 * (a[1] + b[1]),
+        0.5 * (a[2] + b[2]),
+        0.5 * (a[3] + b[3]),
+    ]
 }
 
 fn check_bernstein_subtet(
@@ -858,7 +917,13 @@ pub fn certify_curved_tet_bernstein(ct: &CurvedTet, threshold: f64) -> (bool, f6
     if !bernstein_is_finite_pos_det(det_s) {
         return (false, 0.0);
     }
-    check_bernstein_subtet(ct, det_s, &REF_SIMPLEX_VERTS, threshold, MAX_BERNSTEIN_DEPTH)
+    check_bernstein_subtet(
+        ct,
+        det_s,
+        &REF_SIMPLEX_VERTS,
+        threshold,
+        MAX_BERNSTEIN_DEPTH,
+    )
 }
 
 /// Certified Bernstein lower bound of `det J(lam) / det_straight` over a non-QP [`CurvedTet`] (returning
@@ -869,11 +934,18 @@ pub fn scaled_jacobian_min_tet(ct: &CurvedTet) -> f64 {
     if !bernstein_is_finite_pos_det(det_s) {
         return 0.0;
     }
-    let (ok_min, lb_min) = check_bernstein_subtet(ct, det_s, &REF_SIMPLEX_VERTS, MIN_SCALED_JACOBIAN, MAX_BERNSTEIN_DEPTH);
+    let (ok_min, lb_min) = check_bernstein_subtet(
+        ct,
+        det_s,
+        &REF_SIMPLEX_VERTS,
+        MIN_SCALED_JACOBIAN,
+        MAX_BERNSTEIN_DEPTH,
+    );
     if ok_min {
         return lb_min;
     }
-    let (ok_pos, lb_pos) = check_bernstein_subtet(ct, det_s, &REF_SIMPLEX_VERTS, 0.0, MAX_BERNSTEIN_DEPTH);
+    let (ok_pos, lb_pos) =
+        check_bernstein_subtet(ct, det_s, &REF_SIMPLEX_VERTS, 0.0, MAX_BERNSTEIN_DEPTH);
     if ok_pos {
         return lb_pos;
     }
@@ -928,7 +1000,10 @@ pub(crate) fn periodic_edge_parent_map(
     }
 
     let (lo, hi) = mesh.bbox();
-    let extent = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f64, f64::max).max(1e-300);
+    let extent = (0..3)
+        .map(|k| hi[k] - lo[k])
+        .fold(0.0f64, f64::max)
+        .max(1e-300);
     let tol = 1e-6 * extent;
     let cell = (4.0 * tol).max(1e-12);
     let pt = |v: u32| -> [f64; 3] {
@@ -936,7 +1011,11 @@ pub(crate) fn periodic_edge_parent_map(
         [p[0], p[1], p[2]]
     };
     let grid_key = |p: [f64; 3]| -> (i64, i64, i64) {
-        ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64, (p[2] / cell).floor() as i64)
+        (
+            (p[0] / cell).floor() as i64,
+            (p[1] / cell).floor() as i64,
+            (p[2] / cell).floor() as i64,
+        )
     };
 
     // Keep per-pair vertex correspondences so multi-axis corner twins map accurately
@@ -1078,8 +1157,16 @@ pub(crate) fn periodic_pairs_from_eval(
                 && !pp.b.ids.is_empty()
         })
         .filter_map(|pp| {
-            let mut src: Vec<i32> = pp.a.ids.iter().filter_map(|&f| labels.label_of_edge(f)).collect();
-            let mut dst: Vec<i32> = pp.b.ids.iter().filter_map(|&f| labels.label_of_edge(f)).collect();
+            let mut src: Vec<i32> =
+                pp.a.ids
+                    .iter()
+                    .filter_map(|&f| labels.label_of_edge(f))
+                    .collect();
+            let mut dst: Vec<i32> =
+                pp.b.ids
+                    .iter()
+                    .filter_map(|&f| labels.label_of_edge(f))
+                    .collect();
             src.sort_unstable();
             src.dedup();
             dst.sort_unstable();
@@ -1135,7 +1222,9 @@ fn project_edge_from_complex3(
     }
     let mut best: Option<(f64, [f64; 3], bool)> = None;
     for fid in fids {
-        let Some(surf) = c3.surface_of(fid.0) else { continue };
+        let Some(surf) = c3.surface_of(fid.0) else {
+            continue;
+        };
         let ha = surf.project(pa);
         let hb = surf.project(pb);
         let hm = surf.project(mid);
@@ -1162,7 +1251,8 @@ fn collect_curved_candidates_with_complex3(
     c3: &geom::complex::Complex3,
     labels: Option<&geom::labels::LabelMap>,
 ) -> (EdgeNodes, CurvedEdgeTable) {
-    let mut edge_labs: std::collections::BTreeMap<[u32; 2], Vec<i32>> = std::collections::BTreeMap::new();
+    let mut edge_labs: std::collections::BTreeMap<[u32; 2], Vec<i32>> =
+        std::collections::BTreeMap::new();
     for (fi, f) in facets.iter().enumerate() {
         let lab = facet_labels.get(fi).copied().unwrap_or(0);
         for (i, j) in [(0, 1), (0, 2), (1, 2)] {
@@ -1176,7 +1266,11 @@ fn collect_curved_candidates_with_complex3(
             .iter()
             .map(|([a, b], labs)| {
                 let (pa, pb) = (pos(*a), pos(*b));
-                let mid = [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0, (pa[2] + pb[2]) / 2.0];
+                let mid = [
+                    (pa[0] + pb[0]) / 2.0,
+                    (pa[1] + pb[1]) / 2.0,
+                    (pa[2] + pb[2]) / 2.0,
+                ];
                 let len = norm(sub(pb, pa));
                 if len == 0.0 {
                     return None;
@@ -1191,7 +1285,10 @@ fn collect_curved_candidates_with_complex3(
                     }
                 };
                 let off = norm(sub(q, mid));
-                (off > MIN_OFFSET * len && off < MAX_OFFSET * len && q.iter().all(|x| x.is_finite())).then_some(q)
+                (off > MIN_OFFSET * len
+                    && off < MAX_OFFSET * len
+                    && q.iter().all(|x| x.is_finite()))
+                .then_some(q)
             })
             .collect::<Vec<_>>()
     })
@@ -1218,20 +1315,43 @@ pub fn curve_boundary_edges_with_complex3(
     let Some(c3) = c3 else {
         return curve_boundary_edges(mesh, dom);
     };
-    if mesh.types.iter().any(|&t| t != CellType::Tet) || (0..mesh.n_facets()).any(|f| mesh.facet(f).len() != 3) {
+    if mesh.types.iter().any(|&t| t != CellType::Tet)
+        || (0..mesh.n_facets()).any(|f| mesh.facet(f).len() != 3)
+    {
         return CurveReport::default();
     }
-    let cells: Vec<[u32; 4]> =
-        (0..mesh.n_cells()).map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2], mesh.cell(c)[3]]).collect();
-    let facets: Vec<[u32; 3]> =
-        (0..mesh.n_facets()).map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]]).collect();
+    let cells: Vec<[u32; 4]> = (0..mesh.n_cells())
+        .map(|c| {
+            [
+                mesh.cell(c)[0],
+                mesh.cell(c)[1],
+                mesh.cell(c)[2],
+                mesh.cell(c)[3],
+            ]
+        })
+        .collect();
+    let facets: Vec<[u32; 3]> = (0..mesh.n_facets())
+        .map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]])
+        .collect();
     let mut pts = mesh.points.clone();
-    let (mut cand, periodic_edge_parent) =
-        collect_curved_candidates_with_complex3(&|v| pts[v as usize], &facets, &mesh.facet_label, dom, c3, labels);
+    let (mut cand, periodic_edge_parent) = collect_curved_candidates_with_complex3(
+        &|v| pts[v as usize],
+        &facets,
+        &mesh.facet_label,
+        dom,
+        c3,
+        labels,
+    );
     if relax_interior_for_curving(&mut pts, &cells, &facets, &cand, &HashSet::new(), &[]) > 0 {
         mesh.points = pts.clone();
     }
-    let report = relax_edge_nodes_periodic_with_qp(&|v| pts[v as usize], &cells, &mut cand, &periodic_edge_parent, &[]);
+    let report = relax_edge_nodes_periodic_with_qp(
+        &|v| pts[v as usize],
+        &cells,
+        &mut cand,
+        &periodic_edge_parent,
+        &[],
+    );
     mesh.set_edge_nodes(cand);
     report
 }
@@ -1263,12 +1383,27 @@ pub fn curve_solver_mesh_with_complex3(
         // Preserve full skipped/PML cell merging logic via `curve_solver_mesh`.
         return curve_solver_mesh(mesh, dom);
     }
-    let cells: Vec<[u32; 4]> =
-        (0..mesh.n_cells()).map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2], mesh.cell(c)[3]]).collect();
-    let facets: Vec<[u32; 3]> =
-        (0..mesh.n_facets()).map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]]).collect();
+    let cells: Vec<[u32; 4]> = (0..mesh.n_cells())
+        .map(|c| {
+            [
+                mesh.cell(c)[0],
+                mesh.cell(c)[1],
+                mesh.cell(c)[2],
+                mesh.cell(c)[3],
+            ]
+        })
+        .collect();
+    let facets: Vec<[u32; 3]> = (0..mesh.n_facets())
+        .map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]])
+        .collect();
     let mut pts: Vec<[f64; 3]> = (0..mesh.n_points())
-        .map(|v| [mesh.points[3 * v], mesh.points[3 * v + 1], mesh.points[3 * v + 2]])
+        .map(|v| {
+            [
+                mesh.points[3 * v],
+                mesh.points[3 * v + 1],
+                mesh.points[3 * v + 2],
+            ]
+        })
         .collect();
     let qp_backup = mesh.qp_edge_list();
     let (mut cand, periodic_edge_parent) = collect_curved_candidates_with_complex3(
@@ -1279,14 +1414,28 @@ pub fn curve_solver_mesh_with_complex3(
         c3,
         labels,
     );
-    if relax_interior_for_curving(&mut pts, &cells, &facets, &cand, &HashSet::new(), &qp_backup) > 0 {
+    if relax_interior_for_curving(
+        &mut pts,
+        &cells,
+        &facets,
+        &cand,
+        &HashSet::new(),
+        &qp_backup,
+    ) > 0
+    {
         for (v, p) in pts.iter().enumerate() {
             mesh.points[3 * v] = p[0];
             mesh.points[3 * v + 1] = p[1];
             mesh.points[3 * v + 2] = p[2];
         }
     }
-    let report = relax_edge_nodes_periodic_with_qp(&|v| pts[v as usize], &cells, &mut cand, &periodic_edge_parent, &qp_backup);
+    let report = relax_edge_nodes_periodic_with_qp(
+        &|v| pts[v as usize],
+        &cells,
+        &mut cand,
+        &periodic_edge_parent,
+        &qp_backup,
+    );
     mesh.set_edge_nodes(&cand);
     if !qp_backup.is_empty() {
         mesh.set_qp_edges(&qp_backup);
@@ -1297,17 +1446,37 @@ pub fn curve_solver_mesh_with_complex3(
 /// Curves the edges of the boundary and interface facets of a tetrahedral `CellMesh` (replacing its list of curved edges). Meshes with
 /// cells that are not tetrahedra or facets that are not triangles are left as they are.
 pub fn curve_boundary_edges(mesh: &mut CellMesh<3>, dom: &dyn Domain3) -> CurveReport {
-    if mesh.types.iter().any(|&t| t != CellType::Tet) || (0..mesh.n_facets()).any(|f| mesh.facet(f).len() != 3) {
+    if mesh.types.iter().any(|&t| t != CellType::Tet)
+        || (0..mesh.n_facets()).any(|f| mesh.facet(f).len() != 3)
+    {
         return CurveReport::default();
     }
-    let cells: Vec<[u32; 4]> = (0..mesh.n_cells()).map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2], mesh.cell(c)[3]]).collect();
-    let facets: Vec<[u32; 3]> = (0..mesh.n_facets()).map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]]).collect();
+    let cells: Vec<[u32; 4]> = (0..mesh.n_cells())
+        .map(|c| {
+            [
+                mesh.cell(c)[0],
+                mesh.cell(c)[1],
+                mesh.cell(c)[2],
+                mesh.cell(c)[3],
+            ]
+        })
+        .collect();
+    let facets: Vec<[u32; 3]> = (0..mesh.n_facets())
+        .map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]])
+        .collect();
     let mut pts = mesh.points.clone();
-    let (mut cand, periodic_edge_parent) = collect_curved_candidates(&|v| pts[v as usize], &facets, dom);
+    let (mut cand, periodic_edge_parent) =
+        collect_curved_candidates(&|v| pts[v as usize], &facets, dom);
     if relax_interior_for_curving(&mut pts, &cells, &facets, &cand, &HashSet::new(), &[]) > 0 {
         mesh.points = pts.clone();
     }
-    let report = relax_edge_nodes_periodic_with_qp(&|v| pts[v as usize], &cells, &mut cand, &periodic_edge_parent, &[]);
+    let report = relax_edge_nodes_periodic_with_qp(
+        &|v| pts[v as usize],
+        &cells,
+        &mut cand,
+        &periodic_edge_parent,
+        &[],
+    );
     mesh.set_edge_nodes(cand);
     report
 }
@@ -1329,23 +1498,53 @@ pub fn curve_solver_mesh(mesh: &mut SimplexMesh, dom: &dyn Domain3) -> CurveRepo
         && (0..mesh.n_cells()).any(|c| !active_labels.contains(&mesh.cell_labels[c]));
 
     if !has_skipped {
-        let cells: Vec<[u32; 4]> =
-            (0..mesh.n_cells()).map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2], mesh.cell(c)[3]]).collect();
-        let facets: Vec<[u32; 3]> =
-            (0..mesh.n_facets()).map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]]).collect();
+        let cells: Vec<[u32; 4]> = (0..mesh.n_cells())
+            .map(|c| {
+                [
+                    mesh.cell(c)[0],
+                    mesh.cell(c)[1],
+                    mesh.cell(c)[2],
+                    mesh.cell(c)[3],
+                ]
+            })
+            .collect();
+        let facets: Vec<[u32; 3]> = (0..mesh.n_facets())
+            .map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]])
+            .collect();
         let mut pts: Vec<[f64; 3]> = (0..mesh.n_points())
-            .map(|v| [mesh.points[3 * v], mesh.points[3 * v + 1], mesh.points[3 * v + 2]])
+            .map(|v| {
+                [
+                    mesh.points[3 * v],
+                    mesh.points[3 * v + 1],
+                    mesh.points[3 * v + 2],
+                ]
+            })
             .collect();
         let qp_backup = mesh.qp_edge_list();
-        let (mut cand, periodic_edge_parent) = collect_curved_candidates(&|v| pts[v as usize], &facets, dom);
-        if relax_interior_for_curving(&mut pts, &cells, &facets, &cand, &HashSet::new(), &qp_backup) > 0 {
+        let (mut cand, periodic_edge_parent) =
+            collect_curved_candidates(&|v| pts[v as usize], &facets, dom);
+        if relax_interior_for_curving(
+            &mut pts,
+            &cells,
+            &facets,
+            &cand,
+            &HashSet::new(),
+            &qp_backup,
+        ) > 0
+        {
             for (v, p) in pts.iter().enumerate() {
                 mesh.points[3 * v] = p[0];
                 mesh.points[3 * v + 1] = p[1];
                 mesh.points[3 * v + 2] = p[2];
             }
         }
-        let report = relax_edge_nodes_periodic_with_qp(&|v| pts[v as usize], &cells, &mut cand, &periodic_edge_parent, &qp_backup);
+        let report = relax_edge_nodes_periodic_with_qp(
+            &|v| pts[v as usize],
+            &cells,
+            &mut cand,
+            &periodic_edge_parent,
+            &qp_backup,
+        );
         mesh.set_edge_nodes(&cand);
         if !qp_backup.is_empty() {
             mesh.set_qp_edges(&qp_backup);
@@ -1387,18 +1586,40 @@ pub fn curve_solver_mesh(mesh: &mut SimplexMesh, dom: &dyn Domain3) -> CurveRepo
     let existing = mesh.edge_node_list();
     let qp_backup = mesh.qp_edge_list();
     let mut pts: Vec<[f64; 3]> = (0..mesh.n_points())
-        .map(|v| [mesh.points[3 * v], mesh.points[3 * v + 1], mesh.points[3 * v + 2]])
+        .map(|v| {
+            [
+                mesh.points[3 * v],
+                mesh.points[3 * v + 1],
+                mesh.points[3 * v + 2],
+            ]
+        })
         .collect();
-    let (mut phys_nodes, periodic_edge_parent) = collect_curved_candidates(&|v| pts[v as usize], &facets, dom);
-    if relax_interior_for_curving(&mut pts, &cells, &facets, &phys_nodes, &skipped_verts, &qp_backup) > 0 {
+    let (mut phys_nodes, periodic_edge_parent) =
+        collect_curved_candidates(&|v| pts[v as usize], &facets, dom);
+    if relax_interior_for_curving(
+        &mut pts,
+        &cells,
+        &facets,
+        &phys_nodes,
+        &skipped_verts,
+        &qp_backup,
+    ) > 0
+    {
         for (v, p) in pts.iter().enumerate() {
             mesh.points[3 * v] = p[0];
             mesh.points[3 * v + 1] = p[1];
             mesh.points[3 * v + 2] = p[2];
         }
     }
-    let report = relax_edge_nodes_periodic_with_qp(&|v| pts[v as usize], &cells, &mut phys_nodes, &periodic_edge_parent, &qp_backup);
-    let mut merged: std::collections::BTreeMap<[u32; 2], [f64; 3]> = phys_nodes.into_iter().collect();
+    let report = relax_edge_nodes_periodic_with_qp(
+        &|v| pts[v as usize],
+        &cells,
+        &mut phys_nodes,
+        &periodic_edge_parent,
+        &qp_backup,
+    );
+    let mut merged: std::collections::BTreeMap<[u32; 2], [f64; 3]> =
+        phys_nodes.into_iter().collect();
     for (pr, q) in existing {
         if skipped_edges.contains(&pr) {
             merged.insert(pr, q);
@@ -1422,7 +1643,10 @@ pub fn apply_edge_nodes_validated(mesh: &mut SimplexMesh, raw_cand: EdgeNodes) -
         .into_iter()
         .filter_map(|([a, b], q)| {
             let pr = pair(a, b);
-            (pr[0] != pr[1] && q.iter().all(|x| x.is_finite()) && mesh.edges().binary_search(&(pr[0], pr[1])).is_ok()).then_some((pr, q))
+            (pr[0] != pr[1]
+                && q.iter().all(|x| x.is_finite())
+                && mesh.edges().binary_search(&(pr[0], pr[1])).is_ok())
+            .then_some((pr, q))
         })
         .collect();
     cand.sort_by_key(|(pr, _)| *pr);
@@ -1430,10 +1654,25 @@ pub fn apply_edge_nodes_validated(mesh: &mut SimplexMesh, raw_cand: EdgeNodes) -
     if cand.is_empty() {
         return CurveReport::default();
     }
-    let cells: Vec<[u32; 4]> = (0..mesh.n_cells()).map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2], mesh.cell(c)[3]]).collect();
+    let cells: Vec<[u32; 4]> = (0..mesh.n_cells())
+        .map(|c| {
+            [
+                mesh.cell(c)[0],
+                mesh.cell(c)[1],
+                mesh.cell(c)[2],
+                mesh.cell(c)[3],
+            ]
+        })
+        .collect();
     let pts = mesh.points.clone();
     let report = relax_edge_nodes(
-        &|v| [pts[3 * v as usize], pts[3 * v as usize + 1], pts[3 * v as usize + 2]],
+        &|v| {
+            [
+                pts[3 * v as usize],
+                pts[3 * v as usize + 1],
+                pts[3 * v as usize + 2],
+            ]
+        },
         &cells,
         &mut cand,
     );
@@ -1452,42 +1691,45 @@ mod tests {
     #[test]
     fn scaled_jacobian_min_rejects_degenerate_inverted_and_non_finite_cells() {
         let coplanar = one_tet_mesh(vec![
-            0.0, 0.0, 0.0,
-            1.0, 0.0, 0.0,
-            0.0, 1.0, 0.0,
-            1.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0,
         ]);
         assert_eq!(scaled_jacobian_min(&coplanar, 0), 0.0);
         assert_eq!(scaled_jacobian_min_interior_q8(&coplanar, 0), 0.0);
 
         let inverted = one_tet_mesh(vec![
-            0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0,
-            1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ]);
         assert_eq!(scaled_jacobian_min(&inverted, 0), 0.0);
         assert_eq!(scaled_jacobian_min_interior_q8(&inverted, 0), 0.0);
 
         let non_finite = one_tet_mesh(vec![
-            0.0, 0.0, 0.0,
-            1.0, 0.0, 0.0,
-            0.0, 1.0, 0.0,
-            0.0, 0.0, f64::NAN,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            f64::NAN,
         ]);
         assert_eq!(scaled_jacobian_min(&non_finite, 0), 0.0);
         assert_eq!(scaled_jacobian_min_interior_q8(&non_finite, 0), 0.0);
 
         let mut valid_with_bad_curve = one_tet_mesh(vec![
-            0.0, 0.0, 0.0,
-            1.0, 0.0, 0.0,
-            0.0, 1.0, 0.0,
-            0.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
         ]);
         assert!((scaled_jacobian_min(&valid_with_bad_curve, 0) - 1.0).abs() < 1e-12);
         // Pushing an edge midpoint past the opposite face forces relaxation back towards straight.
-        let rep = apply_edge_nodes_validated(&mut valid_with_bad_curve, vec![([0, 1], [0.5, -2.0, 0.0])]);
-        assert!(scaled_jacobian_min(&valid_with_bad_curve, 0) > MIN_SCALED_JACOBIAN || rep.straightened > 0);
+        let rep =
+            apply_edge_nodes_validated(&mut valid_with_bad_curve, vec![([0, 1], [0.5, -2.0, 0.0])]);
+        assert!(
+            scaled_jacobian_min(&valid_with_bad_curve, 0) > MIN_SCALED_JACOBIAN
+                || rep.straightened > 0
+        );
     }
 
     #[test]
@@ -1506,7 +1748,8 @@ mod tests {
     }
 
     #[test]
-    fn bernstein_20_coeff_certificate_catches_localized_inversion_and_certifies_borderline_positive() {
+    fn bernstein_20_coeff_certificate_catches_localized_inversion_and_certifies_borderline_positive(
+    ) {
         let v = [
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
@@ -1521,7 +1764,10 @@ mod tests {
         let ct_ok = CurvedTet::new(x_ok);
         let b_ok = bernstein_cubic_coeffs(&ct_ok, det_s).unwrap();
         let b_min_ok = b_ok.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(b_min_ok > MIN_SCALED_JACOBIAN, "expected 1-shot b_min > 0.1, got {b_min_ok}");
+        assert!(
+            b_min_ok > MIN_SCALED_JACOBIAN,
+            "expected 1-shot b_min > 0.1, got {b_min_ok}"
+        );
         let (cert_ok, lb_ok) = certify_curved_tet_bernstein(&ct_ok, MIN_SCALED_JACOBIAN);
         assert!(cert_ok && lb_ok >= b_min_ok - 1e-14);
 
@@ -1570,11 +1816,17 @@ mod tests {
         x_qp[6] = [0.0, 0.0, 0.25];
         let ct_qp = CurvedTet::new(x_qp);
         let (cert_qp, _) = certify_curved_tet_bernstein(&ct_qp, 0.0);
-        assert!(!cert_qp, "Barsoum QP tet must have det J = 0 at singular vertex and fail Bernstein");
+        assert!(
+            !cert_qp,
+            "Barsoum QP tet must have det J = 0 at singular vertex and fail Bernstein"
+        );
 
         // 5. Non-finite threshold returns immediately without traversing 37,449 sub-tets.
         assert_eq!(certify_curved_tet_bernstein(&ct_ok, f64::NAN), (false, 0.0));
-        assert_eq!(certify_curved_tet_bernstein(&ct_ok, f64::INFINITY), (false, 0.0));
+        assert_eq!(
+            certify_curved_tet_bernstein(&ct_ok, f64::INFINITY),
+            (false, 0.0)
+        );
 
         // 6. Far translation invariance with shifted dx_dlam.
         let shift = [1.0e6, -2.0e6, 3.0e6];
@@ -1587,7 +1839,10 @@ mod tests {
         let ct_shifted = CurvedTet::new(x_shifted);
         let sj_orig = scaled_jacobian_min_tet(&ct_ok);
         let sj_shifted = scaled_jacobian_min_tet(&ct_shifted);
-        assert!((sj_orig - sj_shifted).abs() < 1e-8, "orig={sj_orig} shifted={sj_shifted}");
+        assert!(
+            (sj_orig - sj_shifted).abs() < 1e-8,
+            "orig={sj_orig} shifted={sj_shifted}"
+        );
     }
 
     #[test]
@@ -1601,10 +1856,22 @@ mod tests {
 
         // Non-finite inputs always reject with 0.0
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert_eq!(bernstein_scalar_guard(bad, 1.0, 1.0, 0.1), (BernsteinGuardVerdict::Reject, 0.0));
-            assert_eq!(bernstein_scalar_guard(0.5, bad, 1.0, 0.1), (BernsteinGuardVerdict::Reject, 0.0));
-            assert_eq!(bernstein_scalar_guard(0.5, 1.0, bad, 0.1), (BernsteinGuardVerdict::Reject, 0.0));
-            assert_eq!(bernstein_scalar_guard(0.5, 1.0, 1.0, bad), (BernsteinGuardVerdict::Reject, 0.0));
+            assert_eq!(
+                bernstein_scalar_guard(bad, 1.0, 1.0, 0.1),
+                (BernsteinGuardVerdict::Reject, 0.0)
+            );
+            assert_eq!(
+                bernstein_scalar_guard(0.5, bad, 1.0, 0.1),
+                (BernsteinGuardVerdict::Reject, 0.0)
+            );
+            assert_eq!(
+                bernstein_scalar_guard(0.5, 1.0, bad, 0.1),
+                (BernsteinGuardVerdict::Reject, 0.0)
+            );
+            assert_eq!(
+                bernstein_scalar_guard(0.5, 1.0, 1.0, bad),
+                (BernsteinGuardVerdict::Reject, 0.0)
+            );
         }
 
         // Fast reject when sample_min <= threshold
@@ -1629,10 +1896,10 @@ mod tests {
         // placed very close to the bottom face z=0.08 so bowing the bottom edges inward (+z by 0.05) compresses
         // the bottom boundary tet below MIN_SCALED_JACOBIAN unless interior vertex 5 relaxes upward.
         let mut pts = vec![
-            [0.0, 0.0, 0.0], // 0 (boundary)
-            [1.0, 0.0, 0.0], // 1 (boundary)
-            [0.0, 1.0, 0.0], // 2 (boundary)
-            [0.3, 0.3, 1.0], // 3 (boundary apex)
+            [0.0, 0.0, 0.0],  // 0 (boundary)
+            [1.0, 0.0, 0.0],  // 1 (boundary)
+            [0.0, 1.0, 0.0],  // 2 (boundary)
+            [0.3, 0.3, 1.0],  // 3 (boundary apex)
             [0.3, 0.3, 0.08], // 4 (strictly interior vertex, close to bottom face)
         ];
         let orig_bnd = pts[0..4].to_vec();
@@ -1646,7 +1913,12 @@ mod tests {
         let cells: Vec<[u32; 4]> = raw_cells
             .into_iter()
             .map(|mut t| {
-                let v = [pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize], pts[t[3] as usize]];
+                let v = [
+                    pts[t[0] as usize],
+                    pts[t[1] as usize],
+                    pts[t[2] as usize],
+                    pts[t[3] as usize],
+                ];
                 if CurvedTet::straight(v).jacobian(&[0.25; 4]).1 < 0.0 {
                     t.swap(1, 2);
                 }
@@ -1670,15 +1942,26 @@ mod tests {
         );
 
         // With interior relaxation, interior vertex 4 moves upward while boundary vertices 0..4 stay fixed
-        let moved = relax_interior_for_curving(&mut pts, &cells, &facets, &cand, &HashSet::new(), &[]);
+        let moved =
+            relax_interior_for_curving(&mut pts, &cells, &facets, &cand, &HashSet::new(), &[]);
         assert_eq!(moved, 1, "only the single interior vertex should move");
-        assert_eq!(&pts[0..4], &orig_bnd[..], "boundary vertices must remain bit-identical");
-        assert!(pts[4][2] > 0.08, "interior vertex should relax upward away from inward-bulging boundary");
+        assert_eq!(
+            &pts[0..4],
+            &orig_bnd[..],
+            "boundary vertices must remain bit-identical"
+        );
+        assert!(
+            pts[4][2] > 0.08,
+            "interior vertex should relax upward away from inward-bulging boundary"
+        );
 
         let mut cand_after = cand.clone();
         let rep_after = relax_edge_nodes(&|v| pts[v as usize], &cells, &mut cand_after);
         assert_eq!(rep_after.straightened, 0);
-        assert_eq!(rep_after.relaxed, 0, "interior relaxation should preserve full curvature without halving");
+        assert_eq!(
+            rep_after.relaxed, 0,
+            "interior relaxation should preserve full curvature without halving"
+        );
         assert!(rep_after.min_scaled_jacobian > MIN_SCALED_JACOBIAN);
     }
 }

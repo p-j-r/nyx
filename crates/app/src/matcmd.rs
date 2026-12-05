@@ -79,13 +79,30 @@ fn cmd_list(args: &[String]) -> Result<(), Exit> {
         eprintln!("warning: {note}");
     }
     if remote {
-        let rows = engine.list_remote_materials(domain.as_deref()).map_err(|e| (2, e.to_string()))?;
+        let rows = engine
+            .list_remote_materials(domain.as_deref())
+            .map_err(|e| (2, e.to_string()))?;
         if json_out {
-            println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rows).unwrap_or_default()
+            );
         } else if let Some(arr) = rows.as_array() {
-            let w_id = arr.iter().filter_map(|r| r["id"].as_str().map(str::len)).max().unwrap_or(0);
-            let w_dom = arr.iter().filter_map(|r| r["domain"].as_str().map(str::len)).max().unwrap_or(0);
-            let w_fmt = arr.iter().filter_map(|r| r["format"].as_str().map(str::len)).max().unwrap_or(0);
+            let w_id = arr
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(str::len))
+                .max()
+                .unwrap_or(0);
+            let w_dom = arr
+                .iter()
+                .filter_map(|r| r["domain"].as_str().map(str::len))
+                .max()
+                .unwrap_or(0);
+            let w_fmt = arr
+                .iter()
+                .filter_map(|r| r["format"].as_str().map(str::len))
+                .max()
+                .unwrap_or(0);
             for r in arr {
                 println!(
                     "{:<w_id$}  {:<w_dom$}  {:<w_fmt$}  {}  {}",
@@ -105,9 +122,16 @@ fn cmd_list(args: &[String]) -> Result<(), Exit> {
     }
     let rows = engine.list_materials().map_err(|e| (1, e.to_string()))?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).unwrap_or_default()
+        );
     } else if let Some(arr) = rows.as_array() {
-        let width = arr.iter().filter_map(|r| r["name"].as_str().map(str::len)).max().unwrap_or(0);
+        let width = arr
+            .iter()
+            .filter_map(|r| r["name"].as_str().map(str::len))
+            .max()
+            .unwrap_or(0);
         for r in arr {
             let mut tags = vec![];
             if r["optical"] == true {
@@ -135,7 +159,11 @@ fn cmd_list(args: &[String]) -> Result<(), Exit> {
                 tags.push("visc");
             }
             let desc = r["description"].as_str().unwrap_or("");
-            println!("{:<width$}  {:<24}  {desc}", r["name"].as_str().unwrap_or(""), tags.join(","));
+            println!(
+                "{:<width$}  {:<24}  {desc}",
+                r["name"].as_str().unwrap_or(""),
+                tags.join(",")
+            );
         }
     }
     Ok(())
@@ -172,7 +200,13 @@ fn cmd_show(args: &[String]) -> Result<(), Exit> {
             let names: Vec<String> = engine
                 .list_materials()
                 .ok()
-                .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect()))
+                .and_then(|v| {
+                    v.as_array().map(|a| {
+                        a.iter()
+                            .filter_map(|x| x["name"].as_str().map(str::to_string))
+                            .collect()
+                    })
+                })
                 .unwrap_or_default();
             let near = apiref::nearest(&names, &name);
             let hint = if near.is_empty() {
@@ -216,7 +250,9 @@ fn parse_write_opts(args: &[String], max_pos: usize) -> Result<WriteOpts, Exit> 
         match args[i].as_str() {
             "--name" => o.name = Some(take_flag_value(args, &mut i, "--name")?),
             "--extends" => o.extends = Some(take_flag_value(args, &mut i, "--extends")?),
-            "--description" => o.description = Some(take_flag_value(args, &mut i, "--description")?),
+            "--description" => {
+                o.description = Some(take_flag_value(args, &mut i, "--description")?)
+            }
             "--api-key" => {
                 warn_cli_api_key();
                 o.api_key = Some(take_flag_value(args, &mut i, "--api-key")?);
@@ -242,7 +278,8 @@ fn parse_write_opts(args: &[String], max_pos: usize) -> Result<WriteOpts, Exit> 
 
 fn parse_f64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<f64, Exit> {
     let s = take_flag_value(args, idx, flag)?;
-    s.parse::<f64>().map_err(|_| usage(&format!("{flag} expects a number, got '{s}'")))
+    s.parse::<f64>()
+        .map_err(|_| usage(&format!("{flag} expects a number, got '{s}'")))
 }
 
 fn cmd_eval(args: &[String]) -> Result<(), Exit> {
@@ -259,7 +296,9 @@ fn cmd_eval(args: &[String]) -> Result<(), Exit> {
         match args[i].as_str() {
             "--temp" | "-T" => temp = Some(parse_f64_flag(args, &mut i, "--temp")?),
             "--freq" | "-f" => freq = Some(parse_f64_flag(args, &mut i, "--freq")?),
-            "--wavelength" | "-w" => wavelength = Some(parse_f64_flag(args, &mut i, "--wavelength")?),
+            "--wavelength" | "-w" => {
+                wavelength = Some(parse_f64_flag(args, &mut i, "--wavelength")?)
+            }
             "--e-field" => e_field = Some(parse_f64_flag(args, &mut i, "--e-field")?),
             "--thickness" | "-d" => thickness = Some(parse_f64_flag(args, &mut i, "--thickness")?),
             "--film-model" => film_model = Some(take_flag_value(args, &mut i, "--film-model")?),
@@ -289,12 +328,24 @@ fn cmd_eval(args: &[String]) -> Result<(), Exit> {
     if json_out {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
-        println!("{} (format {}, T = {} K)", v["name"].as_str().unwrap_or(&name), v["format"], v["temperature_k"]);
+        println!(
+            "{} (format {}, T = {} K)",
+            v["name"].as_str().unwrap_or(&name),
+            v["format"],
+            v["temperature_k"]
+        );
         if let Some(th) = v.get("thermal") {
-            println!("  thermal: Cp = {} J/(kg*K), k = {}", th["specific_heat_j_kgk"], th["conductivity_w_mk"]);
+            println!(
+                "  thermal: Cp = {} J/(kg*K), k = {}",
+                th["specific_heat_j_kgk"], th["conductivity_w_mk"]
+            );
         }
         if let Some(dl) = v.get("dielectric") {
-            println!("  dielectric: eps_re = {}, tan_delta_xx = {:e}", dl["eps_re"], dl["tan_delta_xx"].as_f64().unwrap_or(0.0));
+            println!(
+                "  dielectric: eps_re = {}, tan_delta_xx = {:e}",
+                dl["eps_re"],
+                dl["tan_delta_xx"].as_f64().unwrap_or(0.0)
+            );
         }
         if let Some(opt) = v.get("optical") {
             println!("  optical: n = {}, k = {}", opt["n"], opt["k"]);
@@ -398,7 +449,9 @@ fn cmd_bcs(args: &[String]) -> Result<(), Exit> {
         obj.insert("x_qp_floor".into(), json!(v));
     }
     let engine = Engine::new();
-    let v = engine.bcs_surface_impedance_cmd(&Value::Object(obj)).map_err(|e| (1, e.to_string()))?;
+    let v = engine
+        .bcs_surface_impedance_cmd(&Value::Object(obj))
+        .map_err(|e| (1, e.to_string()))?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
@@ -446,7 +499,13 @@ fn cmd_search(args: &[String]) -> Result<(), Exit> {
     };
     let engine = Engine::new();
     let v = engine
-        .search_remote_materials(&q, domain.as_deref(), source.as_deref(), live, api_key.as_deref())
+        .search_remote_materials(
+            &q,
+            domain.as_deref(),
+            source.as_deref(),
+            live,
+            api_key.as_deref(),
+        )
         .map_err(|e| (1, e.to_string()))?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -486,10 +545,16 @@ fn is_dir_target(path: &Path) -> bool {
     s.ends_with('/') || s.ends_with('\\')
 }
 
-fn resolve_folder_arg(save: bool, out: Option<&Path>) -> Result<(Option<PathBuf>, Option<PathBuf>), Exit> {
+fn resolve_folder_arg(
+    save: bool,
+    out: Option<&Path>,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), Exit> {
     if save {
         let dir = default_materials_folder().ok_or_else(|| {
-            (1, "no materials/ folder was found (set NYX_MATERIALS or pass --out PATH)".to_string())
+            (
+                1,
+                "no materials/ folder was found (set NYX_MATERIALS or pass --out PATH)".to_string(),
+            )
         })?;
         return Ok((Some(dir), None));
     }
@@ -503,14 +568,23 @@ fn resolve_folder_arg(save: bool, out: Option<&Path>) -> Result<(Option<PathBuf>
 }
 
 fn emit_result(mut v: Value, file_out: Option<&Path>, json_out: bool) -> Result<(), Exit> {
-    let emitted = v["imported_toml"].as_str().or_else(|| v["toml"].as_str()).unwrap_or("").to_string();
+    let emitted = v["imported_toml"]
+        .as_str()
+        .or_else(|| v["toml"].as_str())
+        .unwrap_or("")
+        .to_string();
     if let Some(dest) = file_out {
         if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| (1, format!("cannot create '{}': {e}", parent.display())))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| (1, format!("cannot create '{}': {e}", parent.display())))?;
         }
-        std::fs::write(dest, &emitted).map_err(|e| (1, format!("cannot write '{}': {e}", dest.display())))?;
+        std::fs::write(dest, &emitted)
+            .map_err(|e| (1, format!("cannot write '{}': {e}", dest.display())))?;
         if let Some(obj) = v.as_object_mut() {
-            obj.insert("saved_path".into(), json!(dest.to_string_lossy().into_owned()));
+            obj.insert(
+                "saved_path".into(),
+                json!(dest.to_string_lossy().into_owned()),
+            );
         }
     }
     if json_out {
@@ -532,7 +606,9 @@ fn cmd_import(args: &[String]) -> Result<(), Exit> {
     let file = Path::new(&o.pos[1]);
     let content = nyx_engine::material_fetch::read_material_file(file)
         .map_err(|e| (1, format!("cannot read '{}': {e}", file.display())))?;
-    let name = o.name.unwrap_or_else(|| default_name_from_target(&o.pos[1]));
+    let name = o
+        .name
+        .unwrap_or_else(|| default_name_from_target(&o.pos[1]));
     let (folder_arg, file_out) = resolve_folder_arg(o.save, o.out.as_deref())?;
     let mut engine = Engine::new();
     let v = engine
@@ -552,7 +628,9 @@ fn cmd_import(args: &[String]) -> Result<(), Exit> {
 fn cmd_fetch(args: &[String]) -> Result<(), Exit> {
     let o = parse_write_opts(args, 2)?;
     if o.pos.is_empty() {
-        return Err(usage("fetch requires SOURCE (curated preset id, `rii`, `aflow`, or `numbat`)"));
+        return Err(usage(
+            "fetch requires SOURCE (curated preset id, `rii`, `aflow`, or `numbat`)",
+        ));
     }
     let source = &o.pos[0];
     let target = o.pos.get(1).map(String::as_str);

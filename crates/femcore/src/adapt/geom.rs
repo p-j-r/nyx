@@ -38,7 +38,11 @@ impl PolylineGeometry {
     }
 
     /// Use `f` to project every chain of boundary label `label`.
-    pub fn with_projector(mut self, label: i32, f: impl Fn([f64; 2]) -> [f64; 2] + Send + Sync + 'static) -> Self {
+    pub fn with_projector(
+        mut self,
+        label: i32,
+        f: impl Fn([f64; 2]) -> [f64; 2] + Send + Sync + 'static,
+    ) -> Self {
         let f: Projector = std::sync::Arc::new(f);
         for c in 0..self.sigs.len() {
             if self.sigs[c] == Sig::Bnd(label) {
@@ -70,7 +74,10 @@ impl Geometry2 for PolylineGeometry {
 }
 
 /// Projector onto the circle of the given centre and radius.
-pub fn circle_projector(centre: [f64; 2], radius: f64) -> impl Fn([f64; 2]) -> [f64; 2] + Send + Sync + 'static {
+pub fn circle_projector(
+    centre: [f64; 2],
+    radius: f64,
+) -> impl Fn([f64; 2]) -> [f64; 2] + Send + Sync + 'static {
     move |p| {
         let d = [p[0] - centre[0], p[1] - centre[1]];
         let r = d[0].hypot(d[1]);
@@ -111,7 +118,11 @@ mod tests {
         let m = box_tri([[0.0, 1.0], [0.0, 1.0]], 4, 4);
         let w = Work2::from_mesh(&m, &UniformSize(0.2), &TopoOptions::default()).unwrap();
         let g = PolylineGeometry::from_work(&w);
-        let c = w.chains.iter().position(|c| c.sig == Sig::Bnd(side_label(0, true))).unwrap() as u32;
+        let c = w
+            .chains
+            .iter()
+            .position(|c| c.sig == Sig::Bnd(side_label(0, true)))
+            .unwrap() as u32;
         let q = g.project([1.3, 0.37], c);
         assert!((q[0] - 1.0).abs() < 1e-15 && (q[1] - 0.37).abs() < 1e-15);
         let q = g.project([1.3, 1.9], c);

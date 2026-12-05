@@ -7,11 +7,11 @@
 //! coupling integrals; the Brillouin code is gone, see ADR 24.) The solvers that produce a set live in `nyx-ems` since restructure
 //! phase 4 (ADR 45); the complex material tensors they and the field sampler share (`EpsC`, `MuC`, `cell_materials`) stay here.
 
-use crate::linalg::csr::{c, C};
 use crate::edge::{cell_data, edge_basis, tri_g, CellData};
-use crate::pml::stretch;
 use crate::fem::*;
+use crate::linalg::csr::{c, C};
 use crate::mesh::SimplexMesh;
+use crate::pml::stretch;
 use crate::props::*;
 use std::collections::BTreeSet;
 
@@ -40,12 +40,32 @@ impl EpsC {
     /// Isotropic permittivity $\varepsilon \mathbf{I}_3$.
     pub fn isotropic(v: C) -> Self {
         let z = c(0.0, 0.0);
-        Self { xx: v, xy: z, yy: v, zz: v, xz: z, yz: z, yx: z, zx: z, zy: z }
+        Self {
+            xx: v,
+            xy: z,
+            yy: v,
+            zz: v,
+            xz: z,
+            yz: z,
+            yx: z,
+            zx: z,
+            zy: z,
+        }
     }
 
     /// Complex-symmetric permittivity tensor (`yx = xy`, `zx = xz`, `zy = yz`).
     pub fn symmetric(xx: C, xy: C, yy: C, zz: C, xz: C, yz: C) -> Self {
-        Self { xx, xy, yy, zz, xz, yz, yx: xy, zx: xz, zy: yz }
+        Self {
+            xx,
+            xy,
+            yy,
+            zz,
+            xz,
+            yz,
+            yx: xy,
+            zx: xz,
+            zy: yz,
+        }
     }
 
     /// Builds `EpsC` from a $3 \times 3$ complex matrix in local cross-section coordinates.
@@ -88,7 +108,9 @@ impl EpsC {
         .into_iter()
         .fold(0.0_f64, f64::max);
         let tol = 1e-14 * max_v.max(1e-30);
-        (self.xy - self.yx).norm() > tol || (self.xz - self.zx).norm() > tol || (self.yz - self.zy).norm() > tol
+        (self.xy - self.yx).norm() > tol
+            || (self.xz - self.zx).norm() > tol
+            || (self.yz - self.zy).norm() > tol
     }
 
     /// Returns `true` when any longitudinal-transverse coupling entry (`xz`, `zx`, `yz`, `zy`) is non-zero.
@@ -120,7 +142,17 @@ impl MuC {
     /// Diagonal permeability $\text{diag}(x, y, z)$.
     pub fn diagonal(x: C, y: C, z: C) -> Self {
         let z0 = c(0.0, 0.0);
-        Self { x, y, z, xy: z0, yx: z0, xz: z0, zx: z0, yz: z0, zy: z0 }
+        Self {
+            x,
+            y,
+            z,
+            xy: z0,
+            yx: z0,
+            xz: z0,
+            zx: z0,
+            yz: z0,
+            zy: z0,
+        }
     }
 
     /// Builds `MuC` from a $3 \times 3$ complex matrix in local cross-section coordinates.
@@ -181,7 +213,9 @@ impl MuC {
         .into_iter()
         .fold(0.0_f64, f64::max);
         let tol = 1e-14 * max_v.max(1e-30);
-        (self.xy - self.yx).norm() > tol || (self.xz - self.zx).norm() > tol || (self.yz - self.zy).norm() > tol
+        (self.xy - self.yx).norm() > tol
+            || (self.xz - self.zx).norm() > tol
+            || (self.yz - self.zy).norm() > tol
     }
 
     /// Returns the $3 \times 3$ inverse permeability matrix $\boldsymbol{\mu}^{-1}$.
@@ -241,7 +275,11 @@ pub fn cell_materials(mesh: &SimplexMesh, m: &Materials) -> Result<(Vec<EpsC>, V
 }
 
 /// As `cell_materials` for a propagation axis along `prop_sign * y` (only the reciprocity test uses a sign other than `PROP_SIGN`).
-pub fn cell_materials_signed(mesh: &SimplexMesh, m: &Materials, prop_sign: f64) -> Result<(Vec<EpsC>, Vec<MuC>), String> {
+pub fn cell_materials_signed(
+    mesh: &SimplexMesh,
+    m: &Materials,
+    prop_sign: f64,
+) -> Result<(Vec<EpsC>, Vec<MuC>), String> {
     let eps_full: Vec<[[C; 3]; 3]> = m
         .cell_full_complex_permittivity(mesh, Some(1.0))?
         .iter()
@@ -249,8 +287,14 @@ pub fn cell_materials_signed(mesh: &SimplexMesh, m: &Materials, prop_sign: f64) 
         .collect();
     let has_tensor_mu = m.has_tensor(TensorKind::Permeability)
         || m.has_tensor(TensorKind::PermeabilityIm)
-        || m.aniso.values().any(|a| a.mu_gyrotropy.is_some() || a.mu_gyrotropy_im.is_some());
-    let mu_scalar = if has_tensor_mu { Vec::new() } else { m.cell_values(mesh, "mu_r", Some(1.0))? };
+        || m.aniso
+            .values()
+            .any(|a| a.mu_gyrotropy.is_some() || a.mu_gyrotropy_im.is_some());
+    let mu_scalar = if has_tensor_mu {
+        Vec::new()
+    } else {
+        m.cell_values(mesh, "mu_r", Some(1.0))?
+    };
     let mu_full: Vec<[[C; 3]; 3]> = if has_tensor_mu {
         m.cell_full_complex_permeability(mesh, Some(1.0))?
             .iter()
@@ -263,8 +307,13 @@ pub fn cell_materials_signed(mesh: &SimplexMesh, m: &Materials, prop_sign: f64) 
     let mut boxes: std::collections::BTreeMap<i32, ([f64; 2], [f64; 2])> = Default::default();
     for c in 0..mesh.n_cells() {
         let l = mesh.cell_labels[c];
-        if m.pml.get(&l).is_some_and(|p| p.x != PmlDir::Off || p.z != PmlDir::Off) {
-            let e = boxes.entry(l).or_insert(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]));
+        if m.pml
+            .get(&l)
+            .is_some_and(|p| p.x != PmlDir::Off || p.z != PmlDir::Off)
+        {
+            let e = boxes
+                .entry(l)
+                .or_insert(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]));
             for &v in mesh.cell(c) {
                 let p = mesh.point(v as usize);
                 for k in 0..2 {
@@ -320,7 +369,11 @@ pub fn cell_materials_signed(mesh: &SimplexMesh, m: &Materials, prop_sign: f64) 
                 zy: sx * mc[2][1],
             });
         } else {
-            mus.push(MuC::diagonal(lx * mu_scalar[ci], ly * mu_scalar[ci], lz * mu_scalar[ci]));
+            mus.push(MuC::diagonal(
+                lx * mu_scalar[ci],
+                ly * mu_scalar[ci],
+                lz * mu_scalar[ci],
+            ));
         }
     }
     Ok((eps, mus))
@@ -367,7 +420,13 @@ struct FieldCtx<'a> {
 
 impl<'a> FieldCtx<'a> {
     fn new(mesh: &'a SimplexMesh, order: usize, freq: f64) -> Self {
-        FieldCtx { mesh, geo: geometry(mesh), cd: cell_data(mesh, order), order, omega: 2.0 * std::f64::consts::PI * freq }
+        FieldCtx {
+            mesh,
+            geo: geometry(mesh),
+            cd: cell_data(mesh, order),
+            order,
+            omega: 2.0 * std::f64::consts::PI * freq,
+        }
     }
 
     /// E of `mode` at barycentric point `l` of cell `ci` (envelope field without the `exp(-j beta z)` factor).
@@ -376,7 +435,14 @@ impl<'a> FieldCtx<'a> {
         let mut w = [[0.0; 2]; 8];
         let mut curl = [0.0; 8];
         let g = tri_g(&self.geo, ci);
-        edge_basis(l, &g, &self.cd.sign[ci], self.order, &mut w[..nloc_e], &mut curl[..nloc_e]);
+        edge_basis(
+            l,
+            &g,
+            &self.cd.sign[ci],
+            self.order,
+            &mut w[..nloc_e],
+            &mut curl[..nloc_e],
+        );
         let (mut ex, mut ey) = (c(0.0, 0.0), c(0.0, 0.0));
         for s in 0..nloc_e {
             let cf = mode.et[self.cd.gdofs[ci][s]];
@@ -399,7 +465,12 @@ impl<'a> FieldCtx<'a> {
 
 /// The integrals of `|Ex|^2`, `|Ey|^2` and `|Ez|^2` of optical mode `j` over the cells outside the PML (restricted to `domains` if given).
 /// In the cross-section x is lateral, y the surface normal and z the propagation axis, so `Ex` dominant means a quasi-TE mode and `Ey` dominant a quasi-TM mode.
-pub fn mode_energy_parts(mesh: &SimplexMesh, set: &OpticalSet, j: usize, domains: Option<&BTreeSet<i32>>) -> [f64; 3] {
+pub fn mode_energy_parts(
+    mesh: &SimplexMesh,
+    set: &OpticalSet,
+    j: usize,
+    domains: Option<&BTreeSet<i32>>,
+) -> [f64; 3] {
     let fc = FieldCtx::new(mesh, set.order, set.freq);
     let (pts, wts) = fine_rule();
     let mut acc = [0.0; 3];
@@ -418,7 +489,12 @@ pub fn mode_energy_parts(mesh: &SimplexMesh, set: &OpticalSet, j: usize, domains
 }
 
 /// The electric field `(Ex, Ey, Ez)` of optical mode `j` at the points `pts` (x, y) of the cross-section; `None` outside the mesh.
-pub fn sample_mode_e(mesh: &SimplexMesh, set: &OpticalSet, j: usize, pts: &[[f64; 2]]) -> Vec<Option<[C; 3]>> {
+pub fn sample_mode_e(
+    mesh: &SimplexMesh,
+    set: &OpticalSet,
+    j: usize,
+    pts: &[[f64; 2]],
+) -> Vec<Option<[C; 3]>> {
     let fc = FieldCtx::new(mesh, set.order, set.freq);
     let tris: Vec<[[f64; 2]; 3]> = (0..mesh.n_cells())
         .map(|ci| {
@@ -433,9 +509,14 @@ pub fn sample_mode_e(mesh: &SimplexMesh, set: &OpticalSet, j: usize, pts: &[[f64
     pts.iter()
         .map(|&[x, y]| {
             for (ci, t) in tris.iter().enumerate() {
-                let det = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]);
-                let l1 = ((x - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (y - t[0][1])) / det;
-                let l2 = ((t[1][0] - t[0][0]) * (y - t[0][1]) - (x - t[0][0]) * (t[1][1] - t[0][1])) / det;
+                let det = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1])
+                    - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]);
+                let l1 = ((x - t[0][0]) * (t[2][1] - t[0][1])
+                    - (t[2][0] - t[0][0]) * (y - t[0][1]))
+                    / det;
+                let l2 = ((t[1][0] - t[0][0]) * (y - t[0][1])
+                    - (x - t[0][0]) * (t[1][1] - t[0][1]))
+                    / det;
                 let l0 = 1.0 - l1 - l2;
                 let eps = -1e-9;
                 if l0 >= eps && l1 >= eps && l2 >= eps {
@@ -450,7 +531,12 @@ pub fn sample_mode_e(mesh: &SimplexMesh, set: &OpticalSet, j: usize, pts: &[[f64
 /// The 4 x 6-point rule on the four sub-triangles of a triangle (24 points, degree 4 on each part).
 pub fn fine_rule() -> (Vec<[f64; 3]>, Vec<f64>) {
     let q = quad_rule(2, 4);
-    let corners = [[[1.0, 0.0, 0.0], [0.5, 0.5, 0.0], [0.5, 0.0, 0.5]], [[0.0, 1.0, 0.0], [0.5, 0.5, 0.0], [0.0, 0.5, 0.5]], [[0.0, 0.0, 1.0], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5]], [[0.5, 0.5, 0.0], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5]]];
+    let corners = [
+        [[1.0, 0.0, 0.0], [0.5, 0.5, 0.0], [0.5, 0.0, 0.5]],
+        [[0.0, 1.0, 0.0], [0.5, 0.5, 0.0], [0.0, 0.5, 0.5]],
+        [[0.0, 0.0, 1.0], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5]],
+        [[0.5, 0.5, 0.0], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5]],
+    ];
     let (mut pts, mut ws) = (vec![], vec![]);
     for tri in &corners {
         for (lam, w) in q.lam.iter().zip(&q.w) {
@@ -464,4 +550,3 @@ pub fn fine_rule() -> (Vec<[f64; 3]>, Vec<f64>) {
     }
     (pts, ws)
 }
-

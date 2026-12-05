@@ -3,11 +3,11 @@
 //! S4 study: HODLR compression and the O(n log² n) direct solve on a kernel matrix, and the off-diagonal ranks
 //! of the Schur complement on a separator of a 2-D grid (the dense front that a low-rank multifrontal solver
 //! would compress). `cargo run --release --example lowrank_study`
-use femcore::linalg::Csr;
 use femcore::linalg::csr::laplacian_2d;
 use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use femcore::linalg::lowrank::{Hodlr, HodlrOptions};
 use femcore::linalg::rng::random_vector;
+use femcore::linalg::Csr;
 use std::time::Instant;
 
 fn main() {
@@ -18,10 +18,22 @@ fn main() {
     );
     for n in [1024usize, 2048, 4096, 8192, 16384] {
         let k = move |i: usize, j: usize| {
-            if i == j { 2.0 + n as f64 * 0.01 } else { 0.05 * ((i as f64 - j as f64).abs() / n as f64).ln() }
+            if i == j {
+                2.0 + n as f64 * 0.01
+            } else {
+                0.05 * ((i as f64 - j as f64).abs() / n as f64).ln()
+            }
         };
         let t = Instant::now();
-        let h = Hodlr::from_entries(n, &k, HodlrOptions { leaf: 64, tol: 1e-8, max_rank: 200 });
+        let h = Hodlr::from_entries(
+            n,
+            &k,
+            HodlrOptions {
+                leaf: 64,
+                tol: 1e-8,
+                max_rank: 200,
+            },
+        );
         let tb = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let lu = h.factor().unwrap();
@@ -33,7 +45,12 @@ fn main() {
         let ts = t.elapsed().as_secs_f64();
         let mut ax = vec![0.0; n];
         h.matvec(&x, &mut ax);
-        let res = ax.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt()
+        let res = ax
+            .iter()
+            .zip(&b)
+            .map(|(p, q)| (p - q).powi(2))
+            .sum::<f64>()
+            .sqrt()
             / b.iter().map(|v| v * v).sum::<f64>().sqrt();
         let prof = h.rank_profile();
         println!(
@@ -43,8 +60,13 @@ fn main() {
         );
     }
 
-    println!("\nSchur complement of the 5-point Laplacian on the middle grid line (separator), tol 1e-8");
-    println!("{:>6} {:>8} {:>22} {:>9}", "grid", "sep", "ranks per level", "storage");
+    println!(
+        "\nSchur complement of the 5-point Laplacian on the middle grid line (separator), tol 1e-8"
+    );
+    println!(
+        "{:>6} {:>8} {:>22} {:>9}",
+        "grid", "sep", "ranks per level", "storage"
+    );
     for nx in [64usize, 128, 256] {
         let a = laplacian_2d(nx, nx);
         let sc = nx / 2;
@@ -88,7 +110,15 @@ fn main() {
                 s[jj * ns + ii] = v;
             }
         }
-        let h = Hodlr::from_dense(&s, ns, HodlrOptions { leaf: 8, tol: 1e-8, max_rank: ns });
+        let h = Hodlr::from_dense(
+            &s,
+            ns,
+            HodlrOptions {
+                leaf: 8,
+                tol: 1e-8,
+                max_rank: ns,
+            },
+        );
         println!(
             "{nx:>6} {ns:>8} {:>22} {:>9.3}",
             format!("{:?}", h.rank_profile()),

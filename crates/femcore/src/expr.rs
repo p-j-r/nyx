@@ -129,7 +129,9 @@ impl<'a> P<'a> {
         }
         if c.is_ascii_digit() || c == b'.' {
             let st = self.i;
-            while self.i < self.s.len() && (self.s[self.i].is_ascii_digit() || self.s[self.i] == b'.') {
+            while self.i < self.s.len()
+                && (self.s[self.i].is_ascii_digit() || self.s[self.i] == b'.')
+            {
                 self.i += 1;
             }
             if self.i < self.s.len() && (self.s[self.i] == b'e' || self.s[self.i] == b'E') {
@@ -147,14 +149,21 @@ impl<'a> P<'a> {
                 }
             }
             let t = std::str::from_utf8(&self.s[st..self.i]).unwrap();
-            return t.parse::<f64>().map(Node::Num).map_err(|_| format!("bad number '{t}'"));
+            return t
+                .parse::<f64>()
+                .map(Node::Num)
+                .map_err(|_| format!("bad number '{t}'"));
         }
         if c.is_ascii_alphabetic() || c == b'_' {
             let st = self.i;
-            while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
+            while self.i < self.s.len()
+                && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+            {
                 self.i += 1;
             }
-            let name = std::str::from_utf8(&self.s[st..self.i]).unwrap().to_string();
+            let name = std::str::from_utf8(&self.s[st..self.i])
+                .unwrap()
+                .to_string();
             if self.peek() == Some(b'(') {
                 self.i += 1;
                 let mut args = vec![];
@@ -207,16 +216,26 @@ impl<'a> P<'a> {
 
 impl Expr {
     pub fn parse(text: &str) -> Result<Expr, String> {
-        let mut p = P { s: text.as_bytes(), i: 0 };
+        let mut p = P {
+            s: text.as_bytes(),
+            i: 0,
+        };
         if text.trim().is_empty() {
             return Err("empty expression".into());
         }
         let root = p.expr()?;
         p.ws();
         if p.i != p.s.len() {
-            return Err(format!("unexpected '{}' at position {}", p.s[p.i] as char, p.i + 1));
+            return Err(format!(
+                "unexpected '{}' at position {}",
+                p.s[p.i] as char,
+                p.i + 1
+            ));
         }
-        Ok(Expr { root, source: text.to_string() })
+        Ok(Expr {
+            root,
+            source: text.to_string(),
+        })
     }
 
     /// Parses `text` with contextual error wrapping matching `geom::expr::eval_text` diagnostics.
@@ -236,7 +255,10 @@ impl Expr {
         if v.is_finite() {
             Ok(v)
         } else {
-            Err(format!("in expression '{}': evaluates to non-finite value ({v})", self.source))
+            Err(format!(
+                "in expression '{}': evaluates to non-finite value ({v})",
+                self.source
+            ))
         }
     }
 
@@ -271,7 +293,13 @@ impl Expr {
                         Func::Sinh => x.sinh(),
                         Func::Cosh => x.cosh(),
                         Func::Atan => x.atan(),
-                        Func::Step => if x >= 0.0 { 1.0 } else { 0.0 },
+                        Func::Step => {
+                            if x >= 0.0 {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
                         Func::Min => x.min(ev(&a[1], v)),
                         Func::Max => x.max(ev(&a[1], v)),
                     }
@@ -314,7 +342,15 @@ mod tests {
         assert!((Expr::parse("1.5e3*x").unwrap().eval(2.0, 0.0, 0.0) - 3000.0).abs() < 1e-9);
         assert_eq!(Expr::parse("2**3").unwrap().eval(0.0, 0.0, 0.0), 8.0);
         assert_eq!(Expr::parse("max(x, 3)").unwrap().eval(1.0, 0.0, 0.0), 3.0);
-        for bad in ["__import__('os')", "x.real", "foo(1)", "1 +", "(1", "x y", ""] {
+        for bad in [
+            "__import__('os')",
+            "x.real",
+            "foo(1)",
+            "1 +",
+            "(1",
+            "x y",
+            "",
+        ] {
             assert!(Expr::parse(bad).is_err(), "{bad}");
         }
         assert!(eval_at("1/x", &[0.0, 0.0], 2).is_err());
@@ -334,6 +370,9 @@ mod tests {
         assert!(neg_sqrt.eval_checked(-1.0, 0.0, 0.0).is_err());
         // Contextual parse error includes the source expression.
         let err = parse_checked("1 +").unwrap_err();
-        assert!(err.contains("1 +"), "expected contextual parse error, got: {err}");
+        assert!(
+            err.contains("1 +"),
+            "expected contextual parse error, got: {err}"
+        );
     }
 }

@@ -58,10 +58,17 @@ pub fn status(host: &Host, exe: &Path) -> Status {
         Ok(c) => c,
         Err(why) => return Status::Unreadable { why },
     };
-    let entry = cfg.as_ref().and_then(|c| c.get(host.shape.key())).and_then(|s| s.get(ENTRY));
+    let entry = cfg
+        .as_ref()
+        .and_then(|c| c.get(host.shape.key()))
+        .and_then(|s| s.get(ENTRY));
     match entry {
         Some(e) => {
-            let found = e.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+            let found = e
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if same_path(&found, exe) {
                 Status::Connected
             } else {
@@ -75,7 +82,16 @@ pub fn status(host: &Host, exe: &Path) -> Status {
 
 /// Every host with its status, for a settings panel.
 pub fn list(env: &Env, exe: &Path) -> Vec<HostInfo> {
-    hosts(env).into_iter().map(|h| HostInfo { id: h.id, name: h.name, after_connect: h.after_connect, status: status(&h, exe), config: h.config.clone() }).collect()
+    hosts(env)
+        .into_iter()
+        .map(|h| HostInfo {
+            id: h.id,
+            name: h.name,
+            after_connect: h.after_connect,
+            status: status(&h, exe),
+            config: h.config.clone(),
+        })
+        .collect()
 }
 
 fn same_path(a: &str, b: &Path) -> bool {
@@ -92,10 +108,16 @@ fn read_config(path: &Path) -> Result<Option<Value>, String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
-                return Err(format!("{} is a symlink; refusing to read or change it", path.display()));
+                return Err(format!(
+                    "{} is a symlink; refusing to read or change it",
+                    path.display()
+                ));
             }
             if !meta.is_file() {
-                return Err(format!("{} is not a regular file; not changed", path.display()));
+                return Err(format!(
+                    "{} is not a regular file; not changed",
+                    path.display()
+                ));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -118,7 +140,12 @@ fn read_config(path: &Path) -> Result<Option<Value>, String> {
 }
 
 fn find<'a>(hs: &'a [Host], id: &str) -> Result<&'a Host, String> {
-    hs.iter().find(|h| h.id == id).ok_or_else(|| format!("no host '{id}'; valid: {}", hs.iter().map(|h| h.id).collect::<Vec<_>>().join(", ")))
+    hs.iter().find(|h| h.id == id).ok_or_else(|| {
+        format!(
+            "no host '{id}'; valid: {}",
+            hs.iter().map(|h| h.id).collect::<Vec<_>>().join(", ")
+        )
+    })
 }
 
 /// Adds or updates the `nyx` entry. Other servers and settings in the file are kept, in their order, and so are keys the user added to the
@@ -127,35 +154,71 @@ pub fn connect(env: &Env, id: &str, exe: &Path) -> Result<Done, String> {
     let hs = hosts(env);
     let host = find(&hs, id)?;
     if !exe.is_file() {
-        return Err(format!("the nyx-mcp program is not at {}; build it first (cargo build --release -p nyx-mcp)", exe.display()));
+        return Err(format!(
+            "the nyx-mcp program is not at {}; build it first (cargo build --release -p nyx-mcp)",
+            exe.display()
+        ));
     }
     let mut cfg = read_config(&host.config)?.unwrap_or_else(|| Value::Object(Map::new()));
     let key = host.shape.key();
-    let servers = cfg.as_object_mut().expect("checked to be an object").entry(key).or_insert_with(|| Value::Object(Map::new()));
-    let servers = servers.as_object_mut().ok_or_else(|| format!("'{key}' in {} is not an object; not touching it", host.config.display()))?;
+    let servers = cfg
+        .as_object_mut()
+        .expect("checked to be an object")
+        .entry(key)
+        .or_insert_with(|| Value::Object(Map::new()));
+    let servers = servers.as_object_mut().ok_or_else(|| {
+        format!(
+            "'{key}' in {} is not an object; not touching it",
+            host.config.display()
+        )
+    })?;
     let want = host.shape.entry_over(servers.get(ENTRY), exe);
     if servers.get(ENTRY) == Some(&want) {
-        return Ok(Done { host: host.id, config: host.config.clone(), backup: existing_backup(&host.config), changed: false });
+        return Ok(Done {
+            host: host.id,
+            config: host.config.clone(),
+            backup: existing_backup(&host.config),
+            changed: false,
+        });
     }
     servers.insert(ENTRY.to_string(), want);
     let backup = write_with_backup(&host.config, &cfg)?;
-    Ok(Done { host: host.id, config: host.config.clone(), backup, changed: true })
+    Ok(Done {
+        host: host.id,
+        config: host.config.clone(),
+        backup,
+        changed: true,
+    })
 }
 
 /// Removes the `nyx` entry and leaves everything else.
 pub fn disconnect(env: &Env, id: &str) -> Result<Done, String> {
     let hs = hosts(env);
     let host = find(&hs, id)?;
-    let unchanged = |host: &Host| Done { host: host.id, config: host.config.clone(), backup: existing_backup(&host.config), changed: false };
+    let unchanged = |host: &Host| Done {
+        host: host.id,
+        config: host.config.clone(),
+        backup: existing_backup(&host.config),
+        changed: false,
+    };
     let Some(mut cfg) = read_config(&host.config)? else {
         return Ok(unchanged(host));
     };
-    let removed = cfg.get_mut(host.shape.key()).and_then(Value::as_object_mut).map(|s| s.shift_remove(ENTRY).is_some()).unwrap_or(false);
+    let removed = cfg
+        .get_mut(host.shape.key())
+        .and_then(Value::as_object_mut)
+        .map(|s| s.shift_remove(ENTRY).is_some())
+        .unwrap_or(false);
     if !removed {
         return Ok(unchanged(host));
     }
     let backup = write_with_backup(&host.config, &cfg)?;
-    Ok(Done { host: host.id, config: host.config.clone(), backup, changed: true })
+    Ok(Done {
+        host: host.id,
+        config: host.config.clone(),
+        backup,
+        changed: true,
+    })
 }
 
 /// Removes the `nyx` entry ONLY when its configured `command` matches `expected_exe` (`Status::Connected`).
@@ -164,7 +227,12 @@ pub fn disconnect_matching(env: &Env, id: &str, expected_exe: &Path) -> Result<D
     let hs = hosts(env);
     let host = find(&hs, id)?;
     if status(host, expected_exe) != Status::Connected {
-        return Ok(Done { host: host.id, config: host.config.clone(), backup: existing_backup(&host.config), changed: false });
+        return Ok(Done {
+            host: host.id,
+            config: host.config.clone(),
+            backup: existing_backup(&host.config),
+            changed: false,
+        });
     }
     disconnect(env, id)
 }
@@ -204,7 +272,10 @@ fn open_exclusive_temp(path: &Path) -> Result<(PathBuf, fs::File), String> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let mut h = RandomState::new().build_hasher();
         h.write_u32(pid);
         h.write_u64(seq);
@@ -221,24 +292,43 @@ fn open_exclusive_temp(path: &Path) -> Result<(PathBuf, fs::File), String> {
         match opts.open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("cannot create temporary file {}: {e}", tmp.display())),
+            Err(e) => {
+                return Err(format!(
+                    "cannot create temporary file {}: {e}",
+                    tmp.display()
+                ))
+            }
         }
     }
-    Err(format!("cannot allocate unique temporary file for {}", path.display()))
+    Err(format!(
+        "cannot allocate unique temporary file for {}",
+        path.display()
+    ))
 }
 
-fn write_exclusive_backup(path: &Path, backup: &Path, #[cfg(unix)] expected_dev_ino: (u64, u64)) -> Result<(), String> {
-    let mut src = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+fn write_exclusive_backup(
+    path: &Path,
+    backup: &Path,
+    #[cfg(unix)] expected_dev_ino: (u64, u64),
+) -> Result<(), String> {
+    let mut src =
+        fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let smeta = src.metadata().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+        let smeta = src
+            .metadata()
+            .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
         if (smeta.dev(), smeta.ino()) != expected_dev_ino {
-            return Err(format!("{} changed while backing up; refusing", path.display()));
+            return Err(format!(
+                "{} changed while backing up; refusing",
+                path.display()
+            ));
         }
     }
     let mut orig_bytes = Vec::new();
-    src.read_to_end(&mut orig_bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    src.read_to_end(&mut orig_bytes)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     drop(src);
 
     let mut opts = fs::OpenOptions::new();
@@ -248,7 +338,13 @@ fn write_exclusive_backup(path: &Path, backup: &Path, #[cfg(unix)] expected_dev_
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut dst = opts.open(backup).map_err(|e| format!("cannot back up {} to {}: {e}", path.display(), backup.display()))?;
+    let mut dst = opts.open(backup).map_err(|e| {
+        format!(
+            "cannot back up {} to {}: {e}",
+            path.display(),
+            backup.display()
+        )
+    })?;
     let res = (|| -> std::io::Result<()> {
         dst.write_all(&orig_bytes)?;
         dst.flush()?;
@@ -366,7 +462,8 @@ mod tests {
         let cfg = dir.join("mcp.json");
         fs::write(&cfg, r#"{"mcpServers":{}}"#).unwrap();
 
-        let backup = write_with_backup(&cfg, &json!({"mcpServers": {"nyx": {"command": "x"}}})).unwrap();
+        let backup =
+            write_with_backup(&cfg, &json!({"mcpServers": {"nyx": {"command": "x"}}})).unwrap();
         assert_eq!(backup, Some(dir.join("mcp.json.nyx-backup")));
         assert!(!dir.join("mcp.json.nyx-tmp").exists());
         let _ = fs::remove_dir_all(&dir);
@@ -400,22 +497,43 @@ mod tests {
         let cfg_644 = dir.join("cfg644.json");
         fs::write(&cfg_644, r#"{"v":1}"#).unwrap();
         fs::set_permissions(&cfg_644, fs::Permissions::from_mode(0o644)).unwrap();
-        let bak_644 = write_with_backup(&cfg_644, &json!({"v": 2})).unwrap().unwrap();
-        assert_eq!(fs::metadata(&cfg_644).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(fs::metadata(&bak_644).unwrap().permissions().mode() & 0o777, 0o600);
+        let bak_644 = write_with_backup(&cfg_644, &json!({"v": 2}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&cfg_644).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&bak_644).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         // Preserve 0o400 on config while setting 0o600 on backup
         let cfg_400 = dir.join("cfg400.json");
         fs::write(&cfg_400, r#"{"v":1}"#).unwrap();
         fs::set_permissions(&cfg_400, fs::Permissions::from_mode(0o400)).unwrap();
-        let bak_400 = write_with_backup(&cfg_400, &json!({"v": 2})).unwrap().unwrap();
-        assert_eq!(fs::metadata(&cfg_400).unwrap().permissions().mode() & 0o777, 0o400);
-        assert_eq!(fs::metadata(&bak_400).unwrap().permissions().mode() & 0o777, 0o600);
+        let bak_400 = write_with_backup(&cfg_400, &json!({"v": 2}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&cfg_400).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert_eq!(
+            fs::metadata(&bak_400).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         // New config gets 0o600
         let cfg_new = dir.join("cfg_new.json");
-        assert!(write_with_backup(&cfg_new, &json!({"v": 3})).unwrap().is_none());
-        assert_eq!(fs::metadata(&cfg_new).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(write_with_backup(&cfg_new, &json!({"v": 3}))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            fs::metadata(&cfg_new).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

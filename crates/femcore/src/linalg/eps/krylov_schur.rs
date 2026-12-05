@@ -1,11 +1,11 @@
-use super::orth::{OrthWork, orthogonalize};
+use super::orth::{orthogonalize, OrthWork};
 use super::{EigenResult, EpsError, EpsOptions, EpsReason, HistoryEntry, Kind, Timings};
 use crate::linalg::basis::Basis;
-use crate::linalg::dense::{Dense, hermitian_eig, reorder, schur, triangular_eigenvector};
+use crate::linalg::dense::{hermitian_eig, reorder, schur, triangular_eigenvector, Dense};
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::linop::LinearOperator;
 use crate::linalg::rng::random_vector;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{norm2, scale_real};
 use std::time::Instant;
 
@@ -47,8 +47,10 @@ where
     T: Scalar + FaerScalar,
     A: LinearOperator<T> + ?Sized,
 {
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-    match catch_unwind(AssertUnwindSafe(|| krylov_schur_inner(op, weight, start, opts))) {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    match catch_unwind(AssertUnwindSafe(|| {
+        krylov_schur_inner(op, weight, start, opts)
+    })) {
         Ok(res) => res,
         Err(payload) => match payload.downcast::<crate::linalg::direct::SolverUnwind>() {
             Ok(su) => match su.0 {
@@ -87,10 +89,14 @@ where
         return Err(EpsError::InvalidArgument("keep must be in [0.1, 0.9]"));
     }
     if opts.kind == Kind::General && !T::IS_COMPLEX {
-        return Err(EpsError::Unsupported("the general (non-Hermitian) kind needs a complex scalar"));
+        return Err(EpsError::Unsupported(
+            "the general (non-Hermitian) kind needs a complex scalar",
+        ));
     }
     if weight.is_some_and(|w| w.dim() != n) {
-        return Err(EpsError::InvalidArgument("weight matrix dimension differs from the operator"));
+        return Err(EpsError::InvalidArgument(
+            "weight matrix dimension differs from the operator",
+        ));
     }
     if start.is_some_and(|s| s.is_empty() || s.len() % n != 0) {
         return Err(EpsError::InvalidArgument("start vector has wrong length"));
@@ -130,13 +136,20 @@ where
             None => cols[..n].copy_from_slice(&random_vector::<T>(n, opts.seed)),
         }
         for c in given.max(1)..b {
-            cols[c * n..(c + 1) * n].copy_from_slice(&random_vector::<T>(n, opts.seed.wrapping_add(0x1000 + c as u64)));
+            cols[c * n..(c + 1) * n].copy_from_slice(&random_vector::<T>(
+                n,
+                opts.seed.wrapping_add(0x1000 + c as u64),
+            ));
         }
         let nrm = norm2(&cols[..n]);
         if nrm.is_nan() || nrm <= 0.0 || !nrm.is_finite() {
-            return Err(EpsError::InvalidArgument("start vector must be non-zero and finite"));
+            return Err(EpsError::InvalidArgument(
+                "start vector must be non-zero and finite",
+            ));
         }
-        let in_range = opts.start_in_range.unwrap_or(weighted && opts.kind == Kind::Hermitian);
+        let in_range = opts
+            .start_in_range
+            .unwrap_or(weighted && opts.kind == Kind::Hermitian);
         if in_range {
             // Force the start block into the range of the operator (see `EpsOptions`).
             let mut tmp = vec![T::ZERO; n * b];
@@ -147,7 +160,9 @@ where
             cols[..n * b].copy_from_slice(&tmp);
             let nr = norm2(&cols[..n]);
             if nr.is_nan() || nr <= 0.0 {
-                return Err(EpsError::InvalidArgument("start vector lies in the null space of the operator"));
+                return Err(EpsError::InvalidArgument(
+                    "start vector lies in the null space of the operator",
+                ));
             }
         }
         let t0 = Instant::now();
@@ -227,7 +242,11 @@ where
                         // Never relax stopping below transformed residual `rho / |theta|` when |lambda| > 1
                         // (e.g. SI-unit FEM pencils where omega^2 or k0^2 >> 1); only tighten when |lambda| < 1.
                         let denom = theta.norm() * lam_norm.min(1.0);
-                        if denom > 0.0 { rho / denom } else { f64::MAX }
+                        if denom > 0.0 {
+                            rho / denom
+                        } else {
+                            f64::MAX
+                        }
                     }
                 }
             } else {
@@ -246,11 +265,22 @@ where
             }
         }
         if opts.record_history {
-            history.push(HistoryEntry { cycle: its, nconv: k, nv, matvecs, errors: cycle_errs, ritz: cycle_ritz });
+            history.push(HistoryEntry {
+                cycle: its,
+                nconv: k,
+                nv,
+                matvecs,
+                errors: cycle_errs,
+                ritz: cycle_ritz,
+            });
         }
         crate::progress::fraction((k as f64 / nev.max(1) as f64).clamp(0.0, 0.99));
         if its == 1 || k > nconv || last_note.elapsed().as_secs_f64() >= 2.0 {
-            let active = if k < nev.min(nv) { &errs[k..nev.min(nv)] } else { &errs[..nev.min(nv)] };
+            let active = if k < nev.min(nv) {
+                &errs[k..nev.min(nv)]
+            } else {
+                &errs[..nev.min(nv)]
+            };
             let best = active.iter().copied().fold(f64::INFINITY, f64::min);
             let worst = active.iter().copied().fold(0.0_f64, f64::max);
             crate::progress::note(format!(
@@ -285,7 +315,8 @@ where
             None if k == nv => 0,
             None => {
                 // SLEPc: l = max(1, (nv-k)*keep); never leave less than one block of room.
-                1.max(((nv - k) as f64 * opts.keep) as usize).min(ncv - k - b)
+                1.max(((nv - k) as f64 * opts.keep) as usize)
+                    .min(ncv - k - b)
             }
         };
 
@@ -370,7 +401,13 @@ where
     if opts.kind == Kind::General && n_out > 0 {
         // Schur vectors → eigenvectors: V·Y with Y the eigenvector matrix of the (locked)
         // upper triangular block.
-        let tc = Dense::<C64>::from_fn(n_out, n_out, |i, j| if i <= j { t[(i, j)].to_c64() } else { C64::ZERO });
+        let tc = Dense::<C64>::from_fn(n_out, n_out, |i, j| {
+            if i <= j {
+                t[(i, j)].to_c64()
+            } else {
+                C64::ZERO
+            }
+        });
         let mut y = Dense::<T>::zeros(n_out, n_out);
         for p in 0..n_out {
             let col = triangular_eigenvector(&tc, n_out, p);
@@ -436,7 +473,11 @@ fn solve_projected<T: Scalar + FaerScalar>(
             });
             let (w, q) = hermitian_eig(&tact)?;
             let mut order: Vec<usize> = (0..m).collect();
-            order.sort_by(|&x, &y| opts.which.key(C64::new(w[x], 0.0)).total_cmp(&opts.which.key(C64::new(w[y], 0.0))));
+            order.sort_by(|&x, &y| {
+                opts.which
+                    .key(C64::new(w[x], 0.0))
+                    .total_cmp(&opts.which.key(C64::new(w[y], 0.0)))
+            });
             let qs = Dense::<T>::from_fn(m, m, |i, p| q[(i, order[p])]);
             let mut rho = vec![0.0; m];
             for p in 0..m {
@@ -450,15 +491,21 @@ fn solve_projected<T: Scalar + FaerScalar>(
                 }
                 rho[p] = s.sqrt();
             }
-            Ok(Ritz { theta: order.iter().map(|&i| C64::new(w[i], 0.0)).collect(), rho, q: qs, s: None })
+            Ok(Ritz {
+                theta: order.iter().map(|&i| C64::new(w[i], 0.0)).collect(),
+                rho,
+                q: qs,
+                s: None,
+            })
         }
         Kind::General => {
             let tact = Dense::<C64>::from_fn(m, m, |i, j| t[(nconv + i, nconv + j)].to_c64());
             let (mut s, mut z) = schur(&tact)?;
             reorder(&mut s, &mut z, m, |c| opts.which.key(c));
             // F·Z (b × m)
-            let fz =
-                Dense::<C64>::from_fn(b, m, |r, c| (0..m).fold(C64::ZERO, |a, i| a + f(r, i).to_c64() * z[(i, c)]));
+            let fz = Dense::<C64>::from_fn(b, m, |r, c| {
+                (0..m).fold(C64::ZERO, |a, i| a + f(r, i).to_c64() * z[(i, c)])
+            });
             let mut rho = vec![0.0; m];
             for (p, rho_p) in rho.iter_mut().enumerate() {
                 let y = triangular_eigenvector(&s, m, p);
@@ -472,7 +519,12 @@ fn solve_projected<T: Scalar + FaerScalar>(
             }
             let theta = (0..m).map(|p| s[(p, p)]).collect();
             let q = Dense::<T>::from_fn(m, m, |i, j| T::from_parts(z[(i, j)].re, z[(i, j)].im));
-            Ok(Ritz { theta, rho, q, s: Some(s) })
+            Ok(Ritz {
+                theta,
+                rho,
+                q,
+                s: Some(s),
+            })
         }
     }
 }

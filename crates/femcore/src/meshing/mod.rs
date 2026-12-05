@@ -21,13 +21,12 @@ pub mod import_plc;
 pub mod mesher;
 pub mod mesher3d;
 pub mod physics_size;
-pub mod sizing;
-pub mod pml_geom;
-pub mod pml_geom3;
 pub mod pml3;
 pub mod pml_box;
 pub mod pml_common;
 pub mod pml_cyl;
+pub mod pml_geom;
+pub mod pml_geom3;
 pub mod pml_sphere;
 pub mod refine3d;
 pub mod request;
@@ -35,29 +34,31 @@ pub mod sheet3d;
 pub mod sheet3d_amr;
 pub mod sheet3d_curve;
 pub mod singularity;
+pub mod sizing;
 pub mod validate;
 
-use crate::meshing::geomdrive::{
-    evaluate, mesh_geom_2d_with_skip, size_map_with_skip, GeomMeshOpts, MeshedGeom,
-};
-use crate::mesh::{Mesh, SimplexMesh};
-pub use crate::meshing::pml_geom::{
-    structured_pml, structured_pml_native_with_curved, structured_pml_with_curved, PmlMode, PmlReport,
-};
 use crate::adapt::drive::{adapt2_with, AdaptOptions, AdaptReport};
 use crate::adapt::field::{BackgroundMetric2, MetricField};
 use crate::adapt::geom::Geometry2;
 use crate::adapt::metric::{intersect, isotropic, Sym};
-use geomdrive3::Sizes3;
-use physics_size::PhysicsSizing;
-pub use sizing::Sizing;
 use crate::adapt::topo::{Sig, Work2};
 use crate::adapt::work::{simplex_from_adapt, simplex_to_adapt};
+use crate::mesh::{Mesh, SimplexMesh};
+use crate::meshing::geomdrive::{
+    evaluate, mesh_geom_2d_with_skip, size_map_with_skip, GeomMeshOpts, MeshedGeom,
+};
+pub use crate::meshing::pml_geom::{
+    structured_pml, structured_pml_native_with_curved, structured_pml_with_curved, PmlMode,
+    PmlReport,
+};
 use geom::diff::{diff, ChangeKind};
 use geom::eval::{Evaluated, Evaluator, Tier};
 use geom::labels::LabelMap;
 use geom::model::{FeatureList, PmlGrowMode};
 use geom::select::EntityKind;
+use geomdrive3::Sizes3;
+use physics_size::PhysicsSizing;
+pub use sizing::Sizing;
 use std::collections::HashMap;
 
 /// Settings of the adaptive mesher.
@@ -74,7 +75,11 @@ pub struct Adaptive {
 
 impl Default for Adaptive {
     fn default() -> Self {
-        Adaptive { scale: 1.0, grade: 0.4, max_cells: Some(2_000_000) }
+        Adaptive {
+            scale: 1.0,
+            grade: 0.4,
+            max_cells: Some(2_000_000),
+        }
     }
 }
 
@@ -95,25 +100,40 @@ pub struct MeshPlan {
 }
 
 /// Default structural cell cap when using [`Mesher::Simple`] without an explicit `opts.max_cells`.
-pub use geomdrive3::{DEFAULT_SIMPLE_MAX_CELLS, effective_simple_max_cells};
+pub use geomdrive3::{effective_simple_max_cells, DEFAULT_SIMPLE_MAX_CELLS};
 
 impl MeshPlan {
     /// The simple mesher at element size `h` (physics-controlled `PmlMode::Auto` default).
     pub fn simple(h: f64) -> Self {
         let mut opts = GeomMeshOpts::new(h);
         opts.max_cells = Some(DEFAULT_SIMPLE_MAX_CELLS);
-        MeshPlan { opts, mesher: Mesher::Simple, pml: PmlMode::Auto }
+        MeshPlan {
+            opts,
+            mesher: Mesher::Simple,
+            pml: PmlMode::Auto,
+        }
     }
 
     /// The adaptive mesher: start at element size `h`, adapt to `scale * h` (and to the curvature of the edges at that scale).
     pub fn adaptive(h: f64, scale: f64) -> Self {
-        MeshPlan { opts: GeomMeshOpts::new(h), mesher: Mesher::Adaptive(Adaptive { scale, ..Adaptive::default() }), pml: PmlMode::Auto }
+        MeshPlan {
+            opts: GeomMeshOpts::new(h),
+            mesher: Mesher::Adaptive(Adaptive {
+                scale,
+                ..Adaptive::default()
+            }),
+            pml: PmlMode::Auto,
+        }
     }
 }
 
 impl From<GeomMeshOpts> for MeshPlan {
     fn from(opts: GeomMeshOpts) -> Self {
-        MeshPlan { opts, mesher: Mesher::Simple, pml: PmlMode::Auto }
+        MeshPlan {
+            opts,
+            mesher: Mesher::Simple,
+            pml: PmlMode::Auto,
+        }
     }
 }
 
@@ -148,7 +168,12 @@ type NativeSizingRawTuple = (
 );
 
 fn check_outward_inline_guard(ev: &Evaluated, pml: PmlMode) -> Result<(), String> {
-    if pml == PmlMode::Inline && ev.pml_regions().iter().any(|p| p.mode == PmlGrowMode::Outward) {
+    if pml == PmlMode::Inline
+        && ev
+            .pml_regions()
+            .iter()
+            .any(|p| p.mode == PmlGrowMode::Outward)
+    {
         return Err(
             "outward absorbing layers have no inline CAD cells; use PmlMode::Auto or PmlMode::Structured"
                 .into(),
@@ -179,7 +204,10 @@ pub fn mesh_evaluated(ev: Evaluated, plan: &MeshPlan) -> Result<MeshedGeom, Stri
 }
 
 /// Like `mesh_evaluated`, with the report of the adaptation when there was one.
-pub fn mesh_evaluated_report(ev: Evaluated, plan: &MeshPlan) -> Result<(MeshedGeom, Option<AdaptReport>), String> {
+pub fn mesh_evaluated_report(
+    ev: Evaluated,
+    plan: &MeshPlan,
+) -> Result<(MeshedGeom, Option<AdaptReport>), String> {
     let (g, adapt, _) = mesh_evaluated_with_pml_report(ev, plan)?;
     Ok((g, adapt))
 }
@@ -217,7 +245,10 @@ pub(crate) fn mesh_evaluated_with_pml_report(
 
 /// Meshes an evaluated model directly into an uncut [`Mesh`] (`Quad`/`Prism`/`Hex` preserved without
 /// eager simplex splitting), returning `(Mesh, LabelMap, Arc<Evaluated>, Option<AdaptReport>, MeshReport, Vec<String>)`.
-pub fn mesh_evaluated_native_report(ev: Evaluated, plan: &MeshPlan) -> Result<NativeMeshTuple, String> {
+pub fn mesh_evaluated_native_report(
+    ev: Evaluated,
+    plan: &MeshPlan,
+) -> Result<NativeMeshTuple, String> {
     let (mesh, labels, eval, adapt, pml_rep, warnings) = mesh_evaluated_native_inner(ev, plan)?;
     let report = crate::meshing::request::summarise_native_mesh(
         &mesh,
@@ -261,7 +292,14 @@ pub(crate) fn mesh_evaluated_native_inner(
         match structured_pml_native_with_curved(g, plan.opts.curved)? {
             pml_geom::Native::Unchanged(g_unch, rep) => {
                 let m = g_unch.into_exchange_mesh()?;
-                Ok((m, g_unch.labels, g_unch.eval, adapt, Some(rep), g_unch.warnings))
+                Ok((
+                    m,
+                    g_unch.labels,
+                    g_unch.eval,
+                    adapt,
+                    Some(rep),
+                    g_unch.warnings,
+                ))
             }
             pml_geom::Native::Cells(cells, rep) => {
                 Ok((Mesh::D2(cells), labels, eval, adapt, Some(rep), warnings))
@@ -276,7 +314,12 @@ pub(crate) fn mesh_evaluated_native_inner(
 /// Meshes a model of either dimension for the neutral `Sizing` a physics reports (ADR 50): the sizes the model asks for, and in
 /// addition the sizes the waves need. Region names of the sizing are resolved with the model's labels; inside structured PMLs
 /// `pml_relax` coarsening is disabled (`1.0`).
-pub fn mesh_for_sizing(list: &FeatureList, plan: &MeshPlan, sizing: &Sizing, sz: &PhysicsSizing) -> Result<(MeshedGeom, Option<AdaptReport>), String> {
+pub fn mesh_for_sizing(
+    list: &FeatureList,
+    plan: &MeshPlan,
+    sizing: &Sizing,
+    sz: &PhysicsSizing,
+) -> Result<(MeshedGeom, Option<AdaptReport>), String> {
     let (g, adapt, _) = mesh_for_sizing_with_pml_report(list, plan, sizing, sz)?;
     Ok((g, adapt))
 }
@@ -305,13 +348,19 @@ pub(crate) fn mesh_for_sizing_with_pml_report(
     }
     let labels = ev.label_map().map_err(|e| e.to_string())?;
     let resolve = |n: &str| labels.domain(n);
-    let pml: std::collections::HashSet<i32> = ev.pml_regions().iter().map(|p| labels.domains[p.region as usize].id).collect();
+    let pml: std::collections::HashSet<i32> = ev
+        .pml_regions()
+        .iter()
+        .map(|p| labels.domains[p.region as usize].id)
+        .collect();
     let is_pml = |d: i32| pml.contains(&d);
     mesh_waves_2d(
         list,
         plan,
         &|m: &SimplexMesh| physics_size::vertex_sizes_for(sizing, &resolve, m, &is_pml, &eff_sz),
-        &|m: &SimplexMesh, ceiling: f64| physics_size::metrics_for::<2>(sizing, &resolve, m, &is_pml, &eff_sz, ceiling),
+        &|m: &SimplexMesh, ceiling: f64| {
+            physics_size::metrics_for::<2>(sizing, &resolve, m, &is_pml, &eff_sz, ceiling)
+        },
     )
 }
 
@@ -368,8 +417,11 @@ pub(crate) fn mesh_for_sizing_native_inner(
     }
     let labels = ev.label_map().map_err(|e| e.to_string())?;
     let resolve = |n: &str| labels.domain(n);
-    let pml: std::collections::HashSet<i32> =
-        ev.pml_regions().iter().map(|p| labels.domains[p.region as usize].id).collect();
+    let pml: std::collections::HashSet<i32> = ev
+        .pml_regions()
+        .iter()
+        .map(|p| labels.domains[p.region as usize].id)
+        .collect();
     let is_pml = |d: i32| pml.contains(&d);
     let (m, labels_out, eval_out, adapt, pml_rep, warnings) = mesh_waves_2d_native(
         list,
@@ -401,7 +453,9 @@ fn mesh_waves_2d_phys(
                 opts.max_cells = Some(effective_simple_max_cells(None));
             }
             let probe = mesh_geom_2d_with_skip(ev0, &opts, &skip)?;
-            let hmin = vertex_sizes(&probe.mesh)?.into_iter().fold(f64::INFINITY, f64::min);
+            let hmin = vertex_sizes(&probe.mesh)?
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
             if hmin < opts.h {
                 opts.h = hmin;
                 (mesh_geom_2d_with_skip(evaluate(list)?, &opts, &skip)?, None)
@@ -418,7 +472,10 @@ fn mesh_waves_2d_phys(
                 .zip(&phys)
                 .map(|(g, p)| {
                     // the physics size is scaled like the geometry sizes, so `Adaptive::scale` stays one knob for the whole mesh
-                    let p = [[p[0][0] / (a.scale * a.scale), p[0][1] / (a.scale * a.scale)], [p[1][0] / (a.scale * a.scale), p[1][1] / (a.scale * a.scale)]];
+                    let p = [
+                        [p[0][0] / (a.scale * a.scale), p[0][1] / (a.scale * a.scale)],
+                        [p[1][0] / (a.scale * a.scale), p[1][1] / (a.scale * a.scale)],
+                    ];
                     intersect(g, &p)
                 })
                 .collect();
@@ -456,7 +513,14 @@ fn mesh_waves_2d_native(
         match structured_pml_native_with_curved(g, plan.opts.curved)? {
             pml_geom::Native::Unchanged(g_unch, rep) => {
                 let m = g_unch.into_exchange_mesh()?;
-                Ok((m, g_unch.labels, g_unch.eval, report, Some(rep), g_unch.warnings))
+                Ok((
+                    m,
+                    g_unch.labels,
+                    g_unch.eval,
+                    report,
+                    Some(rep),
+                    g_unch.warnings,
+                ))
             }
             pml_geom::Native::Cells(cells, rep) => {
                 Ok((Mesh::D2(cells), labels, eval, report, Some(rep), warnings))
@@ -470,11 +534,26 @@ fn mesh_waves_2d_native(
 
 /// The element size the waves of `sizing` need in every region of a 3D model, by region index; `f64::INFINITY` where a region carries no
 /// wave. Absorbing pieces are relaxed by `sz.pml_relax`.
-pub fn wave_sizes_by_region(ev: &Evaluated, labels: &LabelMap, sizing: &Sizing, sz: &PhysicsSizing) -> Result<Vec<f64>, String> {
-    let pml: std::collections::HashSet<i32> = ev.pml_regions().iter().map(|p| labels.domains[p.region as usize].id).collect();
+pub fn wave_sizes_by_region(
+    ev: &Evaluated,
+    labels: &LabelMap,
+    sizing: &Sizing,
+    sz: &PhysicsSizing,
+) -> Result<Vec<f64>, String> {
+    let pml: std::collections::HashSet<i32> = ev
+        .pml_regions()
+        .iter()
+        .map(|p| labels.domains[p.region as usize].id)
+        .collect();
     let ids: Vec<i32> = labels.domains.iter().map(|d| d.id).collect();
     let names: Vec<&str> = labels.domains.iter().map(|d| d.name.as_str()).collect();
-    physics_size::cell_sizes_for(&sizing.expand_wildcards(&names), &|n| labels.domain(n), &ids, &|d| pml.contains(&d), sz)
+    physics_size::cell_sizes_for(
+        &sizing.expand_wildcards(&names),
+        &|n| labels.domain(n),
+        &ids,
+        &|d| pml.contains(&d),
+        sz,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -580,8 +659,12 @@ fn mesh_3d_physical_interior(
     let mut cdt_fallback_warning: Option<String> = None;
     let cdt_outcome = ev
         .tagged_plc()
-        .filter(|plc| !plc.tris.is_empty() && ev.periodic_pairs().is_empty() && plc.watertight_check().is_ok())
-        .map(|plc| try_mesh_3d_via_cdt_raw(&ev, &labels, plc, plan, waves, &want, &skip, use_structured));
+        .filter(|plc| {
+            !plc.tris.is_empty() && ev.periodic_pairs().is_empty() && plc.watertight_check().is_ok()
+        })
+        .map(|plc| {
+            try_mesh_3d_via_cdt_raw(&ev, &labels, plc, plan, waves, &want, &skip, use_structured)
+        });
     if let Some(res) = cdt_outcome {
         match res {
             Ok((solver_mesh, tags)) => {
@@ -598,11 +681,17 @@ fn mesh_3d_physical_interior(
                     Mesher::Adaptive(a) => {
                         let mut size = adapt3d::vertex_sizes3(&g0, &plan.opts, &a, false)?;
                         if waves.is_some() {
-                            let region_of: HashMap<i32, usize> =
-                                g0.labels.domains.iter().map(|d| (d.id, d.region as usize)).collect();
+                            let region_of: HashMap<i32, usize> = g0
+                                .labels
+                                .domains
+                                .iter()
+                                .map(|d| (d.id, d.region as usize))
+                                .collect();
                             let mut vw = vec![f64::INFINITY; g0.mesh.n_points()];
                             for c in 0..g0.mesh.n_cells() {
-                                let h = region_of.get(&g0.mesh.cell_labels[c]).map_or(f64::INFINITY, |&r| want[r]);
+                                let h = region_of
+                                    .get(&g0.mesh.cell_labels[c])
+                                    .map_or(f64::INFINITY, |&r| want[r]);
                                 for &v in g0.mesh.cell(c) {
                                     vw[v as usize] = vw[v as usize].min(h);
                                 }
@@ -611,8 +700,12 @@ fn mesh_3d_physical_interior(
                                 *s = s.min(w * a.scale);
                             }
                         }
-                        let metrics: Vec<Sym<3>> = size.iter().map(|&h| isotropic::<3>(h.max(1e-300))).collect();
-                        let (g_ad, _out_tags, rep) = adapt3d::adapt_tagged_to_metrics3(g0, &tags, &metrics, &a)?;
+                        let metrics: Vec<Sym<3>> = size
+                            .iter()
+                            .map(|&h| isotropic::<3>(h.max(1e-300)))
+                            .collect();
+                        let (g_ad, _out_tags, rep) =
+                            adapt3d::adapt_tagged_to_metrics3(g0, &tags, &metrics, &a)?;
                         (g_ad, Some(rep))
                     }
                 };
@@ -621,9 +714,17 @@ fn mesh_3d_physical_interior(
                         &g.eval,
                         &g.labels,
                         plan.opts.h,
-                        &Sizes3 { region_h: vec![], skip },
+                        &Sizes3 {
+                            region_h: vec![],
+                            skip,
+                        },
                     )?;
-                    curve3::curve_solver_mesh_with_complex3(&mut g.mesh, &dom, g.eval.complex3(), Some(&g.labels));
+                    curve3::curve_solver_mesh_with_complex3(
+                        &mut g.mesh,
+                        &dom,
+                        g.eval.complex3(),
+                        Some(&g.labels),
+                    );
                     if let Some(Mesh::D3(ref mut cm)) = g.cells {
                         cm.set_edge_nodes(g.mesh.edge_node_list());
                     }
@@ -637,8 +738,14 @@ fn mesh_3d_physical_interior(
     }
 
     let start_sizes = match plan.mesher {
-        Mesher::Simple => Sizes3 { region_h: want.clone(), skip: skip.clone() },
-        Mesher::Adaptive(_) => Sizes3 { region_h: vec![], skip: skip.clone() },
+        Mesher::Simple => Sizes3 {
+            region_h: want.clone(),
+            skip: skip.clone(),
+        },
+        Mesher::Adaptive(_) => Sizes3 {
+            region_h: vec![],
+            skip: skip.clone(),
+        },
     };
     // When adaptive meshing runs, curve the adapted physical interior BEFORE building structured PML shells
     // so physical tets are curved on the physical geometry and PML shells propagate `edge_nodes` in lockstep!
@@ -660,10 +767,17 @@ fn mesh_3d_physical_interior(
             let geo = adapt3d::vertex_sizes3(&g, &plan.opts, &a, false)?;
             let mut size = geo;
             if waves.is_some() {
-                let region_of: HashMap<i32, usize> = g.labels.domains.iter().map(|d| (d.id, d.region as usize)).collect();
+                let region_of: HashMap<i32, usize> = g
+                    .labels
+                    .domains
+                    .iter()
+                    .map(|d| (d.id, d.region as usize))
+                    .collect();
                 let mut vw = vec![f64::INFINITY; g.mesh.n_points()];
                 for c in 0..g.mesh.n_cells() {
-                    let h = region_of.get(&g.mesh.cell_labels[c]).map_or(f64::INFINITY, |&r| want[r]);
+                    let h = region_of
+                        .get(&g.mesh.cell_labels[c])
+                        .map_or(f64::INFINITY, |&r| want[r]);
                     for &v in g.mesh.cell(c) {
                         vw[v as usize] = vw[v as usize].min(h);
                     }
@@ -672,7 +786,10 @@ fn mesh_3d_physical_interior(
                     *s = s.min(w * a.scale);
                 }
             }
-            let metrics: Vec<Sym<3>> = size.iter().map(|&h| isotropic::<3>(h.max(1e-300))).collect();
+            let metrics: Vec<Sym<3>> = size
+                .iter()
+                .map(|&h| isotropic::<3>(h.max(1e-300)))
+                .collect();
             let (g, r) = adapt3d::adapt_to_metrics3(g, &metrics, &a)?;
             (g, Some(r))
         }
@@ -685,9 +802,17 @@ fn mesh_3d_physical_interior(
             &g.eval,
             &g.labels,
             plan.opts.h,
-            &Sizes3 { region_h: vec![], skip },
+            &Sizes3 {
+                region_h: vec![],
+                skip,
+            },
         )?;
-        curve3::curve_solver_mesh_with_complex3(&mut g.mesh, &dom, g.eval.complex3(), Some(&g.labels));
+        curve3::curve_solver_mesh_with_complex3(
+            &mut g.mesh,
+            &dom,
+            g.eval.complex3(),
+            Some(&g.labels),
+        );
         if let Some(Mesh::D3(ref mut cm)) = g.cells {
             cm.set_edge_nodes(g.mesh.edge_node_list());
         }
@@ -695,7 +820,11 @@ fn mesh_3d_physical_interior(
     Ok((g, report, use_structured))
 }
 
-pub(crate) fn uses_prismatic_stack_mesher(ev: &Evaluated, plan: &MeshPlan, use_structured: bool) -> bool {
+pub(crate) fn uses_prismatic_stack_mesher(
+    ev: &Evaluated,
+    plan: &MeshPlan,
+    use_structured: bool,
+) -> bool {
     let cx = ev.complex();
     if cx.has_sheets() {
         return cx.stack.is_some();
@@ -802,7 +931,14 @@ fn mesh_3d_plan_native(
         match pml_geom3::structured_pml_3d_native_with_curved(g, plan.opts.curved)? {
             pml_geom3::Native3::Unchanged(g_unch, rep) => {
                 let m = g_unch.into_exchange_mesh()?;
-                Ok((m, g_unch.labels, g_unch.eval, report, Some(rep), g_unch.warnings))
+                Ok((
+                    m,
+                    g_unch.labels,
+                    g_unch.eval,
+                    report,
+                    Some(rep),
+                    g_unch.warnings,
+                ))
             }
             pml_geom3::Native3::Cells(cells, rep) => {
                 Ok((Mesh::D3(cells), labels, eval, report, Some(rep), warnings))
@@ -817,33 +953,62 @@ fn mesh_3d_plan_native(
 /// The isotropic metric at every vertex of a meshed model that the model itself asks for: the size of the region(s) the vertex belongs
 /// to, the `Size` rules of the edges it lies on, and on a curved edge the size at which a chord stays within `max_dev` of the curve. All
 /// times `a.scale`.
-pub fn a_priori_metrics(g: &MeshedGeom, opts: &GeomMeshOpts, a: &Adaptive) -> Result<Vec<Sym<2>>, String> {
-    Ok(vertex_sizes(g, opts, a, false)?.iter().map(|&h| isotropic::<2>(h.max(1e-300))).collect())
+pub fn a_priori_metrics(
+    g: &MeshedGeom,
+    opts: &GeomMeshOpts,
+    a: &Adaptive,
+) -> Result<Vec<Sym<2>>, String> {
+    Ok(vertex_sizes(g, opts, a, false)?
+        .iter()
+        .map(|&h| isotropic::<2>(h.max(1e-300)))
+        .collect())
 }
 
 /// The sizes the geometry insists on whatever the solution does: `Size` rules on regions and edges, the layers of an absorbing region, and
 /// the curvature limit of the edges. Everywhere else the size is the global `opts.h` (a ceiling). Used as the floor of an estimator metric.
-pub fn geometry_floor(g: &MeshedGeom, opts: &GeomMeshOpts, a: &Adaptive) -> Result<Vec<Sym<2>>, String> {
-    Ok(vertex_sizes(g, opts, a, true)?.iter().map(|&h| isotropic::<2>(h.max(1e-300))).collect())
+pub fn geometry_floor(
+    g: &MeshedGeom,
+    opts: &GeomMeshOpts,
+    a: &Adaptive,
+) -> Result<Vec<Sym<2>>, String> {
+    Ok(vertex_sizes(g, opts, a, true)?
+        .iter()
+        .map(|&h| isotropic::<2>(h.max(1e-300)))
+        .collect())
 }
 
-fn vertex_sizes(g: &MeshedGeom, opts: &GeomMeshOpts, a: &Adaptive, geometry_only: bool) -> Result<Vec<f64>, String> {
+fn vertex_sizes(
+    g: &MeshedGeom,
+    opts: &GeomMeshOpts,
+    a: &Adaptive,
+    geometry_only: bool,
+) -> Result<Vec<f64>, String> {
     if !(a.scale > 0.0 && a.scale.is_finite()) {
         return Err("the adaptation scale must be positive".into());
     }
     let ev = &g.eval;
     let m = &g.mesh;
-    let pml_doms: std::collections::HashSet<i32> =
-        ev.pml_regions().iter().map(|p| g.labels.domains[p.region as usize].id).collect();
+    let pml_doms: std::collections::HashSet<i32> = ev
+        .pml_regions()
+        .iter()
+        .map(|p| g.labels.domains[p.region as usize].id)
+        .collect();
     let has_pml_cells = !pml_doms.is_empty() && m.cell_labels.iter().any(|l| pml_doms.contains(l));
     let skip = pml_skip_mask(ev, !pml_doms.is_empty() && !has_pml_cells);
     let sizes = size_map_with_skip(ev, opts.h, &skip);
     let max_dev = opts.max_dev.unwrap_or(opts.h / 50.0);
     // region index of a domain label
-    let region_of: HashMap<i32, usize> = g.labels.domains.iter().map(|d| (d.id, d.region as usize)).collect();
+    let region_of: HashMap<i32, usize> = g
+        .labels
+        .domains
+        .iter()
+        .map(|d| (d.id, d.region as usize))
+        .collect();
     let mut vh = vec![f64::INFINITY; m.n_points()];
     for c in 0..m.n_cells() {
-        let mut h = region_of.get(&m.cell_labels[c]).map_or(opts.h, |&r| sizes.region_h[r]);
+        let mut h = region_of
+            .get(&m.cell_labels[c])
+            .map_or(opts.h, |&r| sizes.region_h[r]);
         if geometry_only && h >= opts.h * 0.999 {
             h = opts.h;
         }
@@ -868,7 +1033,11 @@ fn vertex_sizes(g: &MeshedGeom, opts: &GeomMeshOpts, a: &Adaptive, geometry_only
         let (blo, bhi) = (ed.bbox.lo, ed.bbox.hi);
         for &v in &constrained {
             let p = [m.points[2 * v as usize], m.points[2 * v as usize + 1]];
-            if p[0] < blo[0] - tol || p[0] > bhi[0] + tol || p[1] < blo[2] - tol || p[1] > bhi[2] + tol {
+            if p[0] < blo[0] - tol
+                || p[0] > bhi[0] + tol
+                || p[1] < blo[2] - tol
+                || p[1] > bhi[2] + tol
+            {
                 continue;
             }
             let (q, _) = ev.edge_closest(i as u32, [p[0], 0.0, p[1]]);
@@ -909,18 +1078,28 @@ fn constrained_vertices(m: &SimplexMesh) -> Vec<u32> {
             out[b as usize] = true;
         }
     }
-    (0..m.n_points() as u32).filter(|&v| out[v as usize]).collect()
+    (0..m.n_points() as u32)
+        .filter(|&v| out[v as usize])
+        .collect()
 }
 
 /// Adapts a meshed model to a metric given at every vertex of its mesh. The metrics are graded and interpolated on the old mesh; the
 /// vertices of the geometry stay, boundary and interface vertices are kept on the exact edges, and the labels of cells and facets are
 /// carried through.
-pub fn adapt_to_metrics(g: MeshedGeom, metrics: &[Sym<2>], a: &Adaptive) -> Result<(MeshedGeom, AdaptReport), String> {
+pub fn adapt_to_metrics(
+    g: MeshedGeom,
+    metrics: &[Sym<2>],
+    a: &Adaptive,
+) -> Result<(MeshedGeom, AdaptReport), String> {
     if g.mesh.dim != 2 {
         return Err("adaptation works on 2D meshes".into());
     }
     if metrics.len() != g.mesh.n_points() {
-        return Err(format!("{} metrics for {} vertices", metrics.len(), g.mesh.n_points()));
+        return Err(format!(
+            "{} metrics for {} vertices",
+            metrics.len(),
+            g.mesh.n_points()
+        ));
     }
     let old = simplex_to_adapt::<2>(&g.mesh)?;
     let field = BackgroundMetric2::new_graded(&old, metrics, a.grade);
@@ -929,18 +1108,27 @@ pub fn adapt_to_metrics(g: MeshedGeom, metrics: &[Sym<2>], a: &Adaptive) -> Resu
 
 /// Adapts a meshed model to a metric field defined anywhere in the plane, for example the final metric of an earlier, slightly different
 /// model (`BackgroundMetric2` on that model's mesh). Same guarantees as `adapt_to_metrics`.
-pub fn adapt_to_field(g: MeshedGeom, field: &dyn MetricField<2>, a: &Adaptive) -> Result<(MeshedGeom, AdaptReport), String> {
+pub fn adapt_to_field(
+    g: MeshedGeom,
+    field: &dyn MetricField<2>,
+    a: &Adaptive,
+) -> Result<(MeshedGeom, AdaptReport), String> {
     if g.mesh.dim != 2 {
         return Err("adaptation works on 2D meshes".into());
     }
     let old = simplex_to_adapt::<2>(&g.mesh)?;
-    let mut opts = AdaptOptions { max_cells: a.max_cells, ..AdaptOptions::default() };
+    let mut opts = AdaptOptions {
+        max_cells: a.max_cells,
+        ..AdaptOptions::default()
+    };
     opts.topo.fixed_vertices = geometry_vertices(&g);
     opts.topo.frozen_labels = periodic_labels(&g);
     let result = {
         let ev = &g.eval;
         let labels = &g.labels;
-        adapt2_with(&old, field, &opts, |w| GeomOracle2::from_work(ev, labels, w))?
+        adapt2_with(&old, field, &opts, |w| {
+            GeomOracle2::from_work(ev, labels, w)
+        })?
     };
     let mesh = simplex_from_adapt(&result.mesh);
     let cells = Mesh::from_solver_mesh(&mesh)?;
@@ -982,7 +1170,12 @@ fn geometry_vertices(g: &MeshedGeom) -> Vec<u32> {
     for gv in g.eval.vertices() {
         let q = [gv.p[0], gv.p[2]];
         let best = (0..m.n_points())
-            .map(|i| (i, (m.points[2 * i] - q[0]).hypot(m.points[2 * i + 1] - q[1])))
+            .map(|i| {
+                (
+                    i,
+                    (m.points[2 * i] - q[0]).hypot(m.points[2 * i + 1] - q[1]),
+                )
+            })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((i, d)) = best {
             if d <= tol {
@@ -1144,7 +1337,12 @@ fn tet_scaled_jacobian_3d(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]
     let l13 = norm(sub(p3, p1));
     let l23 = norm(sub(p3, p2));
     let mut min_j = f64::INFINITY;
-    for prod in [l01 * l02 * l03, l01 * l12 * l13, l02 * l12 * l23, l03 * l13 * l23] {
+    for prod in [
+        l01 * l02 * l03,
+        l01 * l12 * l13,
+        l02 * l12 * l23,
+        l03 * l13 * l23,
+    ] {
         if !(prod > 0.0) {
             return (vol6, 0.0);
         }
@@ -1178,7 +1376,12 @@ fn mesh_min_cell_quality(mesh: &SimplexMesh) -> Option<f64> {
     if mesh.dim == 2 {
         for c in 0..mesh.n_cells() {
             let v = mesh.cell(c);
-            let p = |id: u32| [mesh.points[2 * id as usize], mesh.points[2 * id as usize + 1]];
+            let p = |id: u32| {
+                [
+                    mesh.points[2 * id as usize],
+                    mesh.points[2 * id as usize + 1],
+                ]
+            };
             let (area2, q) = tri_quality_2d(p(v[0]), p(v[1]), p(v[2]));
             if !(area2 > 0.0 && q > 0.0) {
                 return None;
@@ -1350,7 +1553,11 @@ fn try_morph_mesh_owned(
     }
 
     let (blo, bhi) = prev_mesh.mesh.bbox();
-    let diag = (0..dim).map(|k| (bhi[k] - blo[k]).powi(2)).sum::<f64>().sqrt().max(1e-12);
+    let diag = (0..dim)
+        .map(|k| (bhi[k] - blo[k]).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        .max(1e-12);
     let corner_tol = 1e-6 * diag;
 
     let old_verts = prev_ev.vertices();
@@ -1367,7 +1574,10 @@ fn try_morph_mesh_owned(
             if !on_bnd[v] {
                 continue;
             }
-            let p = [prev_mesh.mesh.points[2 * v], prev_mesh.mesh.points[2 * v + 1]];
+            let p = [
+                prev_mesh.mesh.points[2 * v],
+                prev_mesh.mesh.points[2 * v + 1],
+            ];
             let mut target: Option<[f64; 2]> = None;
             if verts_aligned {
                 let mut best_c: Option<(f64, usize)> = None;
@@ -1405,7 +1615,8 @@ fn try_morph_mesh_owned(
             }
         }
     } else {
-        let edges3_aligned = old_cx.edges3.len() == new_cx.edges3.len() && !old_cx.edges3.is_empty();
+        let edges3_aligned =
+            old_cx.edges3.len() == new_cx.edges3.len() && !old_cx.edges3.is_empty();
         let dist3 = |a: [f64; 3], b: [f64; 3]| -> f64 {
             ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
         };
@@ -1535,8 +1746,15 @@ fn try_morph_mesh_owned(
     if want_curve {
         let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
         let skip = pml_skip_mask(&ev, use_structured);
-        let Ok(dom) = geomdrive3::GeomDomain3::new_with(&ev, &new_labels, plan.opts.h, &Sizes3 { region_h: vec![], skip })
-        else {
+        let Ok(dom) = geomdrive3::GeomDomain3::new_with(
+            &ev,
+            &new_labels,
+            plan.opts.h,
+            &Sizes3 {
+                region_h: vec![],
+                skip,
+            },
+        ) else {
             return Err(ev);
         };
         curve3::curve_solver_mesh_with_complex3(&mut mesh, &dom, ev.complex3(), Some(&new_labels));
@@ -1586,7 +1804,11 @@ impl MeshCache {
     }
 
     /// The meshed model for `list` and `plan`, from the cache when it is there.
-    pub fn mesh(&mut self, list: &FeatureList, plan: &MeshPlan) -> Result<(MeshedGeom, Reuse), String> {
+    pub fn mesh(
+        &mut self,
+        list: &FeatureList,
+        plan: &MeshPlan,
+    ) -> Result<(MeshedGeom, Reuse), String> {
         self.stats.requests += 1;
         let key = Self::key(list, plan)?;
         if let Some(i) = self.entries.iter().position(|e| e.0 == key) {
@@ -1601,7 +1823,10 @@ impl MeshCache {
             return Ok((g, Reuse::Hit));
         }
         let t = std::time::Instant::now();
-        let ev = self.evaluator.eval(list, Tier::Complex).map_err(|e| e.to_string())?;
+        let ev = self
+            .evaluator
+            .eval(list, Tier::Complex)
+            .map_err(|e| e.to_string())?;
         self.stats.eval_seconds += t.elapsed().as_secs_f64();
         let change = self.last_eval.as_ref().map(|prev| diff(prev, &ev).kind);
         let t = std::time::Instant::now();
@@ -1642,7 +1867,12 @@ impl MeshCache {
     }
 
     /// The section of `list` swept along y through `layers`. The section is the cached part: changing only the layers re-extrudes it.
-    pub fn mesh_extruded(&mut self, list: &FeatureList, plan: &MeshPlan, layers: &[crate::meshing::mesher::Layer]) -> Result<(MeshedGeom, Reuse), String> {
+    pub fn mesh_extruded(
+        &mut self,
+        list: &FeatureList,
+        plan: &MeshPlan,
+        layers: &[crate::meshing::mesher::Layer],
+    ) -> Result<(MeshedGeom, Reuse), String> {
         let (mut g, reuse) = self.mesh(list, plan)?;
         g.mesh = crate::meshing::mesher::extrude_y(&g.mesh, layers, 0.0)?;
         g.cells = Some(Mesh::from_solver_mesh(&g.mesh)?);
@@ -1684,7 +1914,11 @@ mod seam_tests {
         let g = mesh_model(&m.list, &plan).expect("adaptive CDT3D + Complex3Oracle mesh");
         assert!(g.eval.tagged_plc().is_some(), "model must carry TaggedPlc");
         assert!(g.eval.complex3().is_some(), "model must carry Complex3");
-        assert!(g.warnings.is_empty(), "CDT3D path should succeed without lattice fallback: {:?}", g.warnings);
+        assert!(
+            g.warnings.is_empty(),
+            "CDT3D path should succeed without lattice fallback: {:?}",
+            g.warnings
+        );
         g.mesh.check().unwrap();
         assert!(g.mesh.n_cells() > 0);
         assert!(g.mesh.n_facets() > 0);
@@ -1716,13 +1950,25 @@ mod seam_tests {
         m.list.params[0].value = Expr::Num(1.5);
         m.list.params[1].value = Expr::Num(3.0);
         let (g1, r1) = cache.mesh(&m.list, &plan).unwrap();
-        assert!(matches!(r1, Reuse::Meshed { change: Some(ChangeKind::ZOnly) }));
-        assert_eq!(cache.z_reuse_count(), 1, "ZOnly fast path should reuse the mesh");
+        assert!(matches!(
+            r1,
+            Reuse::Meshed {
+                change: Some(ChangeKind::ZOnly)
+            }
+        ));
+        assert_eq!(
+            cache.z_reuse_count(),
+            1,
+            "ZOnly fast path should reuse the mesh"
+        );
         assert_eq!(g1.mesh.n_cells(), g0.mesh.n_cells());
         assert_eq!(g1.mesh.n_points(), g0.mesh.n_points());
         g1.mesh.check().unwrap();
         let vol = mesh_total_volume_3d(&g1.mesh);
-        assert!((vol - 12.0).abs() < 1e-10, "expected remapped volume 12.0, got {vol}");
+        assert!(
+            (vol - 12.0).abs() < 1e-10,
+            "expected remapped volume 12.0, got {vol}"
+        );
     }
 
     #[test]
@@ -1741,8 +1987,17 @@ mod seam_tests {
         // Small lateral shift of inner box -> ChangeKind::Morph -> fast-path boundary projection + Laplacian smoothing.
         m.list.params[0].value = Expr::Num(0.55);
         let (g1, r1) = cache.mesh(&m.list, &plan).unwrap();
-        assert!(matches!(r1, Reuse::Meshed { change: Some(ChangeKind::Morph) }));
-        assert_eq!(cache.morph_reuse_count(), 1, "small Morph should reuse morphed mesh");
+        assert!(matches!(
+            r1,
+            Reuse::Meshed {
+                change: Some(ChangeKind::Morph)
+            }
+        ));
+        assert_eq!(
+            cache.morph_reuse_count(),
+            1,
+            "small Morph should reuse morphed mesh"
+        );
         assert_eq!(g1.mesh.n_cells(), g0.mesh.n_cells());
         assert_eq!(g1.mesh.n_points(), g0.mesh.n_points());
         g1.mesh.check().unwrap();
@@ -1750,10 +2005,22 @@ mod seam_tests {
         // Huge jump of inner box across the domain -> morphed cells would invert -> must fall back cleanly to remesh!
         m.list.params[0].value = Expr::Num(2.2);
         let (g2, r2) = cache.mesh(&m.list, &plan).unwrap();
-        assert!(matches!(r2, Reuse::Meshed { change: Some(ChangeKind::Morph) }));
-        assert_eq!(cache.morph_reuse_count(), 1, "large inverting Morph must fall back to full remesh");
+        assert!(matches!(
+            r2,
+            Reuse::Meshed {
+                change: Some(ChangeKind::Morph)
+            }
+        ));
+        assert_eq!(
+            cache.morph_reuse_count(),
+            1,
+            "large inverting Morph must fall back to full remesh"
+        );
         g2.mesh.check().unwrap();
         let vol = mesh_total_volume_3d(&g2.mesh);
-        assert!((vol - 12.0).abs() < 1e-8, "fallback remesh must preserve total volume 12.0, got {vol}");
+        assert!(
+            (vol - 12.0).abs() < 1e-8,
+            "fallback remesh must preserve total volume 12.0, got {vol}"
+        );
     }
 }

@@ -57,27 +57,33 @@ struct KernelFuzzCase {
 #[test]
 fn fuzz_trace_guard_and_formula_parse_no_panic() {
     let mut wrapped = String::new();
-    bolero::check!().with_iterations(512).for_each(|bytes: &[u8]| {
-        let text = String::from_utf8_lossy(bytes);
-        let snippet: &str = match text.char_indices().nth(2048) {
-            Some((idx, _)) => &text[..idx],
-            None => &text,
-        };
+    bolero::check!()
+        .with_iterations(512)
+        .for_each(|bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes);
+            let snippet: &str = match text.char_indices().nth(2048) {
+                Some((idx, _)) => &text[..idx],
+                None => &text,
+            };
 
-        let _ = trace::guard("fuzz.py", snippet);
+            let _ = trace::guard("fuzz.py", snippet);
 
-        wrapped.clear();
-        wrapped.push_str("def helper(x):\n    return x\n");
-        wrapped.push_str("def target(x, y, z):\n    return (");
-        wrapped.push_str(snippet);
-        wrapped.push_str(")\nnyx.ems(eps_r=target)\n");
-        let _ = trace::guard("fuzz_wrapped.py", &wrapped);
+            wrapped.clear();
+            wrapped.push_str("def helper(x):\n    return x\n");
+            wrapped.push_str("def target(x, y, z):\n    return (");
+            wrapped.push_str(snippet);
+            wrapped.push_str(")\nnyx.ems(eps_r=target)\n");
+            let _ = trace::guard("fuzz_wrapped.py", &wrapped);
 
-        let mut names = FuzzNames;
-        if let Ok(tree) = parse_formula(snippet, &mut names) {
-            assert!(tree.leaves() <= 8, "unexpected leaf index: {}", tree.leaves());
-        }
-    });
+            let mut names = FuzzNames;
+            if let Ok(tree) = parse_formula(snippet, &mut names) {
+                assert!(
+                    tree.leaves() <= 8,
+                    "unexpected leaf index: {}",
+                    tree.leaves()
+                );
+            }
+        });
 }
 
 #[test]
@@ -89,9 +95,15 @@ fn fuzz_kernel_timeout_and_bounded_printer_no_panic() {
             let secs = f64::from_bits(case.timeout_bits);
             let res = parse_timeout_secs(secs, "timeout_s");
             if !secs.is_finite() || secs < 0.0 {
-                assert!(res.is_err(), "non-finite or negative timeout {secs} must fail");
+                assert!(
+                    res.is_err(),
+                    "non-finite or negative timeout {secs} must fail"
+                );
             } else if let Ok(d) = res {
-                assert!(d <= MAX_TIMEOUT, "clamped duration {d:?} exceeded MAX_TIMEOUT");
+                assert!(
+                    d <= MAX_TIMEOUT,
+                    "clamped duration {d:?} exceeded MAX_TIMEOUT"
+                );
             }
 
             let text = String::from_utf8_lossy(&case.payload);
@@ -110,11 +122,19 @@ fn fuzz_kernel_timeout_and_bounded_printer_no_panic() {
                     end -= 1;
                 }
                 push_bounded_output(&mut out, cap, &text[prev..end]);
-                assert!(out.len() <= cap, "output len {} exceeded cap {cap}", out.len());
+                assert!(
+                    out.len() <= cap,
+                    "output len {} exceeded cap {cap}",
+                    out.len()
+                );
                 prev = end;
             }
             push_bounded_output(&mut out, cap, &text[prev..]);
-            assert!(out.len() <= cap, "output len {} exceeded cap {cap}", out.len());
+            assert!(
+                out.len() <= cap,
+                "output len {} exceeded cap {cap}",
+                out.len()
+            );
             assert!(std::str::from_utf8(out.as_bytes()).is_ok());
         });
 }
@@ -123,9 +143,7 @@ fn fuzz_kernel_timeout_and_bounded_printer_no_panic() {
 fn regression_trace_guard_rejects_over_500_rounds() {
     use std::fmt::Write as _;
 
-    let mut src = String::from(
-        "def h0(p):\n    return 1.0 if p > 0.0 else 0.0\n",
-    );
+    let mut src = String::from("def h0(p):\n    return 1.0 if p > 0.0 else 0.0\n");
     for i in 1..505usize {
         let _ = writeln!(src, "def h{i}(p):\n    return p + 1.0");
     }

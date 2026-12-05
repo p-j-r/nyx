@@ -14,10 +14,10 @@
 //! A material that crosses the interface continues into a PML copy of itself; `apply_materials` copies the material data of the physical
 //! domains to the layer labels and registers the `Pml` entries, so a `ProblemSpec` for the physical mesh becomes one for the full mesh.
 
-use crate::mesh::{SimplexMesh, SplitReport};
-use crate::meshing::pml_box::{build_pml, PmlMesh, PmlSpec};
 use crate::adapt::work::simplex_to_adapt;
+use crate::mesh::{SimplexMesh, SplitReport};
 use crate::meshing::pml_box::pml_domains;
+use crate::meshing::pml_box::{build_pml, PmlMesh, PmlSpec};
 use crate::props::{Materials, Pml};
 use std::collections::BTreeMap;
 
@@ -34,19 +34,33 @@ pub struct PmlBox {
 /// Adds structured layers to the tetrahedral mesh `phys`. `strength`, `order` and `re` are the stretch `s = re - j strength t^order` of
 /// every layer (see `problem::Pml`); `spec` has the thickness, number of layers and label scheme per side. The label scheme must not
 /// collide with the labels of `phys` (the default starts at 1000).
-pub fn add_pml_3d(phys: &SimplexMesh, spec: &PmlSpec<3>, strength: f64, order: f64, re: f64) -> Result<PmlBox, String> {
+pub fn add_pml_3d(
+    phys: &SimplexMesh,
+    spec: &PmlSpec<3>,
+    strength: f64,
+    order: f64,
+    re: f64,
+) -> Result<PmlBox, String> {
     if phys.dim != 3 {
         return Err("add_pml_3d needs a tetrahedral mesh".into());
     }
     let a = simplex_to_adapt::<3>(phys)?;
     let used: Vec<i32> = phys.cell_labels.clone();
     if used.iter().any(|&l| l >= spec.label_base) {
-        return Err(format!("a physical domain label is not below the PML label base {}", spec.label_base));
+        return Err(format!(
+            "a physical domain label is not below the PML label base {}",
+            spec.label_base
+        ));
     }
     let layout = build_pml(&a, spec)?;
     let (mesh, split) = SimplexMesh::from_cells_split(&layout.mesh)?;
     let pml = pml_domains(&layout, strength, order, re);
-    Ok(PmlBox { mesh, split, pml, layout })
+    Ok(PmlBox {
+        mesh,
+        split,
+        pml,
+        layout,
+    })
 }
 
 /// Gives every layer domain the material data of the physical domain it continues and its `Pml` entry. Domains of `materials` that are not

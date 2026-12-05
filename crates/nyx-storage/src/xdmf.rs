@@ -301,9 +301,7 @@ pub fn generate_results_xdmf(
                 let tv = if times_ok { s.value.unwrap_or(k as f64) } else { k as f64 };
                 xml.push_str(&format!("{pad}  <Time Value=\"{tv:e}\"/>\n"));
             }
-            xml.push_str(&format!(
-                "{pad}  <Topology TopologyType=\"{topo}\" NumberOfElements=\"{n_cells}\">\n"
-            ));
+            xml.push_str(&format!("{pad}  <Topology TopologyType=\"{topo}\" NumberOfElements=\"{n_cells}\">\n"));
             xml.push_str(&format!("{pad}    <Information Name=\"CellNodeOrder\" Value=\"{cell_order}\"/>\n"));
             xml.push_str(&format!(
                 "{pad}    <DataItem Dimensions=\"{n_cells} {nloc}\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">{h5_esc}:{}</DataItem>\n",
@@ -435,13 +433,15 @@ mod tests {
             }],
         };
 
-        let ok = generate_results_xdmf("out.h5", false, 3, 1, 2, std::slice::from_ref(&grid), XdmfTarget::NyxOnly).unwrap();
+        let ok =
+            generate_results_xdmf("out.h5", false, 3, 1, 2, std::slice::from_ref(&grid), XdmfTarget::NyxOnly).unwrap();
         assert!(ok.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Xdmf Version=\"3.0\">\n"));
         assert!(!ok.contains("<!DOCTYPE"));
         assert!(!ok.contains("Xdmf.dtd"));
 
         for bad_h5 in ["a:b.h5", "a\nb.h5", "a\rb.h5"] {
-            assert!(generate_results_xdmf(bad_h5, false, 3, 1, 2, std::slice::from_ref(&grid), XdmfTarget::NyxOnly).is_err());
+            assert!(generate_results_xdmf(bad_h5, false, 3, 1, 2, std::slice::from_ref(&grid), XdmfTarget::NyxOnly)
+                .is_err());
         }
         for bad_code in ["ems:bad", "ems\nbad", "ems\rbad"] {
             let mut g = grid.clone();

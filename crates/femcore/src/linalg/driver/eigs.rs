@@ -1,19 +1,21 @@
-use super::cancel::{CancelUnwind, Guarded, cancel_point, catching_cancel};
+use super::cancel::{cancel_point, catching_cancel, CancelUnwind, Guarded};
 use super::direct::fill_ordering;
 use crate::linalg::arnoldi_real::{EigOpts, EigPairs};
 use crate::linalg::csr::{CCsr, Csr, RCsr};
 use crate::linalg::dense::Dense;
-use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, SolverError, SolverUnwind};
-use crate::linalg::eps::{EpsError, EpsOptions, EpsReason, Kind, Which, krylov_schur};
-use crate::linalg::faer_glue::{FaerScalar, generalized_eig_c64};
+use crate::linalg::direct::{
+    Definiteness, ShiftedFactorization, ShiftedSolver, SolverError, SolverUnwind,
+};
+use crate::linalg::eps::{krylov_schur, EpsError, EpsOptions, EpsReason, Kind, Which};
+use crate::linalg::faer_glue::{generalized_eig_c64, FaerScalar};
 use crate::linalg::linop::LinearOperator;
 use crate::linalg::mixed::{LowPrecision, MixedPrecisionLu};
 use crate::linalg::problem::Symmetry;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{dotc, norm2};
 use crate::progress;
 use serde::{Deserialize, Serialize};
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
 
 /// Options of the shift-and-invert eigensolvers. `tol` is the relative residual of the transformed problem
@@ -34,7 +36,12 @@ pub struct EigenOptions {
 
 impl Default for EigenOptions {
     fn default() -> Self {
-        EigenOptions { tol: 1e-10, block: 0, ncv: 0, par_solve_min_n: 0 }
+        EigenOptions {
+            tol: 1e-10,
+            block: 0,
+            ncv: 0,
+            par_solve_min_n: 0,
+        }
     }
 }
 
@@ -114,7 +121,12 @@ fn csr_to_dense_c64<T: Scalar>(m: &Csr<T>) -> Dense<C64> {
     out
 }
 
-fn b_orthonormalize_clusters<T: Scalar>(values: &[C64], vectors: &mut [Vec<T>], b: &Csr<T>, char_eig: f64) {
+fn b_orthonormalize_clusters<T: Scalar>(
+    values: &[C64],
+    vectors: &mut [Vec<T>],
+    b: &Csr<T>,
+    char_eig: f64,
+) {
     let n = b.nrows();
     let mut bx_i = vec![T::ZERO; n];
     let mut b_imgs: Vec<Vec<T>> = Vec::with_capacity(vectors.len());
@@ -183,21 +195,43 @@ fn dense_eigs_near<T: FaerScalar>(
                 let x: Vec<T> = vecs[idx].iter().map(|&v| T::from_f64(v)).collect();
                 a.spmv(&x, &mut ax);
                 b.spmv(&x, &mut bx);
-                let r2: f64 = ax.iter().zip(&bx).map(|(p, q)| (p.to_c64() - lam * q.to_c64()).norm_sqr()).sum();
-                let res = hybrid_pencil_residual(r2.sqrt(), norm2(&ax), norm2(&bx), norm2(&x), lam.norm(), a_fro, b_fro);
+                let r2: f64 = ax
+                    .iter()
+                    .zip(&bx)
+                    .map(|(p, q)| (p.to_c64() - lam * q.to_c64()).norm_sqr())
+                    .sum();
+                let res = hybrid_pencil_residual(
+                    r2.sqrt(),
+                    norm2(&ax),
+                    norm2(&bx),
+                    norm2(&x),
+                    lam.norm(),
+                    a_fro,
+                    b_fro,
+                );
                 values.push(lam);
                 vectors.push(x);
                 residuals.push(res);
             }
             let errors = residuals.clone();
             let converged = values.len() == nev;
-            return Ok(Pairs { values, vectors, residuals, errors, converged, dim: n, restarts: 0, matvecs: 0 });
+            return Ok(Pairs {
+                values,
+                vectors,
+                residuals,
+                errors,
+                converged,
+                dim: n,
+                restarts: 0,
+                matvecs: 0,
+            });
         }
     }
 
     let da = csr_to_dense_c64(a);
     let db = csr_to_dense_c64(b);
-    let (lams, ur) = generalized_eig_c64(&da, &db).map_err(|e| format!("dense generalised eigensolver failed: {e}"))?;
+    let (lams, ur) = generalized_eig_c64(&da, &db)
+        .map_err(|e| format!("dense generalised eigensolver failed: {e}"))?;
     let mut order: Vec<usize> = (0..n).filter(|&i| lams[i].is_finite()).collect();
     order.sort_by(|&i, &j| {
         (lams[i] - sigma_c)
@@ -211,13 +245,27 @@ fn dense_eigs_near<T: FaerScalar>(
     let mut values = Vec::with_capacity(order.len());
     let mut vectors: Vec<Vec<T>> = Vec::with_capacity(order.len());
     for idx in order {
-        let lam = if sym == Symmetry::Hermitian { C64::new(lams[idx].re, 0.0) } else { lams[idx] };
+        let lam = if sym == Symmetry::Hermitian {
+            C64::new(lams[idx].re, 0.0)
+        } else {
+            lams[idx]
+        };
         let col = ur.col(idx);
         let mut x: Vec<T> = if T::IS_COMPLEX {
             col.iter().map(|z| T::from_parts(z.re, z.im)).collect()
         } else {
-            let big = col.iter().copied().fold(C64::ZERO, |m, z| if z.norm_sqr() > m.norm_sqr() { z } else { m });
-            let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { C64::ONE };
+            let big = col.iter().copied().fold(C64::ZERO, |m, z| {
+                if z.norm_sqr() > m.norm_sqr() {
+                    z
+                } else {
+                    m
+                }
+            });
+            let rot = if big.norm() > 0.0 {
+                big.conj() / big.norm()
+            } else {
+                C64::ONE
+            };
             col.iter().map(|&z| T::from_f64((z * rot).re)).collect()
         };
         let xn = norm2(&x);
@@ -236,12 +284,33 @@ fn dense_eigs_near<T: FaerScalar>(
     for (lam, x) in values.iter().zip(&vectors) {
         a.spmv(x, &mut ax);
         b.spmv(x, &mut bx);
-        let r2: f64 = ax.iter().zip(&bx).map(|(p, q)| (p.to_c64() - *lam * q.to_c64()).norm_sqr()).sum();
-        residuals.push(hybrid_pencil_residual(r2.sqrt(), norm2(&ax), norm2(&bx), norm2(x), lam.norm(), a_fro, b_fro));
+        let r2: f64 = ax
+            .iter()
+            .zip(&bx)
+            .map(|(p, q)| (p.to_c64() - *lam * q.to_c64()).norm_sqr())
+            .sum();
+        residuals.push(hybrid_pencil_residual(
+            r2.sqrt(),
+            norm2(&ax),
+            norm2(&bx),
+            norm2(x),
+            lam.norm(),
+            a_fro,
+            b_fro,
+        ));
     }
     let errors = residuals.clone();
     let converged = values.len() == nev;
-    Ok(Pairs { values, vectors, residuals, errors, converged, dim: n, restarts: 0, matvecs: 0 })
+    Ok(Pairs {
+        values,
+        vectors,
+        residuals,
+        errors,
+        converged,
+        dim: n,
+        restarts: 0,
+        matvecs: 0,
+    })
 }
 
 struct MergedMode<T: Scalar> {
@@ -275,7 +344,10 @@ fn merge_pairs_into<T: Scalar>(
         .zip(cand.residuals)
         .zip(cand.errors)
     {
-        if !val.is_finite() || !res.is_finite() || !(res <= tol || (err <= tol && res <= accept_res)) {
+        if !val.is_finite()
+            || !res.is_finite()
+            || !(res <= tol || (err <= tol && res <= accept_res))
+        {
             continue;
         }
         let cluster_tol = 1e-5 * val.norm().max(char_eig * 1e-12).max(1e-30);
@@ -315,7 +387,13 @@ fn merge_pairs_into<T: Scalar>(
                     } else {
                         None
                     };
-                    pool[idx] = MergedMode { val, vec, res, err, b_vec };
+                    pool[idx] = MergedMode {
+                        val,
+                        vec,
+                        res,
+                        err,
+                        b_vec,
+                    };
                 }
             }
             continue;
@@ -342,10 +420,28 @@ fn merge_pairs_into<T: Scalar>(
         };
         a.spmv(&w, &mut ax);
         b.spmv(&w, &mut bx);
-        let r2: f64 = ax.iter().zip(&bx).map(|(p, q)| (p.to_c64() - val * q.to_c64()).norm_sqr()).sum();
-        let w_res = hybrid_pencil_residual(r2.sqrt(), norm2(&ax), norm2(&bx), norm2(&w), val.norm(), a_fro, b_fro);
+        let r2: f64 = ax
+            .iter()
+            .zip(&bx)
+            .map(|(p, q)| (p.to_c64() - val * q.to_c64()).norm_sqr())
+            .sum();
+        let w_res = hybrid_pencil_residual(
+            r2.sqrt(),
+            norm2(&ax),
+            norm2(&bx),
+            norm2(&w),
+            val.norm(),
+            a_fro,
+            b_fro,
+        );
         if w_res.is_finite() && w_res <= accept_res {
-            pool.push(MergedMode { val, vec: w, res: w_res, err, b_vec });
+            pool.push(MergedMode {
+                val,
+                vec: w,
+                res: w_res,
+                err,
+                b_vec,
+            });
         }
     }
 }
@@ -384,9 +480,15 @@ pub fn eigs_near_mixed<T: LowPrecision>(
         return Err("matrices must be square and of the same non-zero dimension".into());
     }
     if sym == Symmetry::General && !T::IS_COMPLEX {
-        return Err("a general pencil needs complex arithmetic (use eigs_real_general_near)".into());
+        return Err(
+            "a general pencil needs complex arithmetic (use eigs_real_general_near)".into(),
+        );
     }
-    let block_init = if opts.block > 0 { opts.block } else { nev.min(8) };
+    let block_init = if opts.block > 0 {
+        opts.block
+    } else {
+        nev.min(8)
+    };
     if nev == 0 || ((n > SMALL_DENSE_EIGS_MAX_N || project.is_some()) && nev >= n) {
         return Err("number of eigenvalues must be between 1 and n-1".into());
     }
@@ -416,11 +518,16 @@ pub fn eigs_near_mixed<T: LowPrecision>(
     let (p0_opt, need_detune) = match factor_res {
         Ok(()) => {
             progress::check()?;
-            let (p0, ratio_outlier) = eigs_near_with_solver_diag(a, b, a_fro, b_fro, sigma, nev, sym, opts, None, project, &fac)?;
+            let (p0, ratio_outlier) = eigs_near_with_solver_diag(
+                a, b, a_fro, b_fro, sigma, nev, sym, opts, None, project, &fac,
+            )?;
             let sigma_hit = p0.values.first().is_some_and(|&v0| {
                 (v0 - sigma.to_c64()).norm() <= 1e-7 * v0.norm().max(char_eig).max(1e-30)
             });
-            let detune = !p0.converged && p0.values.len() < nev && (ratio_outlier || sigma_hit) && can_detune;
+            let detune = !p0.converged
+                && p0.values.len() < nev
+                && (ratio_outlier || sigma_hit)
+                && can_detune;
             if !detune {
                 return Ok(p0);
             }
@@ -465,9 +572,15 @@ fn eigs_near_capped<T: FaerScalar>(
         return Err("matrices must be square and of the same non-zero dimension".into());
     }
     if sym == Symmetry::General && !T::IS_COMPLEX {
-        return Err("a general pencil needs complex arithmetic (use eigs_real_general_near)".into());
+        return Err(
+            "a general pencil needs complex arithmetic (use eigs_real_general_near)".into(),
+        );
     }
-    let block_init = if opts.block > 0 { opts.block } else { nev.min(8) };
+    let block_init = if opts.block > 0 {
+        opts.block
+    } else {
+        nev.min(8)
+    };
     if nev == 0 || ((n > SMALL_DENSE_EIGS_MAX_N || project.is_some()) && nev >= n) {
         return Err("number of eigenvalues must be between 1 and n-1".into());
     }
@@ -478,8 +591,11 @@ fn eigs_near_capped<T: FaerScalar>(
         return dense_eigs_near(a, b, sigma, nev, sym);
     }
     progress::check()?;
-    let _stage = progress::stage(format!("shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"));
-    let mut fac = ShiftedFactorization::new(a, Some(b), definiteness).map_err(|e| format!("sparse factorisation failed: {e}"))?;
+    let _stage = progress::stage(format!(
+        "shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"
+    ));
+    let mut fac = ShiftedFactorization::new(a, Some(b), definiteness)
+        .map_err(|e| format!("sparse factorisation failed: {e}"))?;
     fac.ordering = fill_ordering(n);
     fac.accept_perturbed_shift = true;
     let a_fro = a.frobenius();
@@ -488,7 +604,9 @@ fn eigs_near_capped<T: FaerScalar>(
     let can_detune = sigma.modulus() > 1e-12 * char_eig;
     let factor_res = {
         let kind = if T::IS_COMPLEX { "complex " } else { "" };
-        let _f = progress::stage(format!("factorising the {kind}shifted matrix ({n} unknowns); this cannot be interrupted"));
+        let _f = progress::stage(format!(
+            "factorising the {kind}shifted matrix ({n} unknowns); this cannot be interrupted"
+        ));
         crate::par::on_factor_pool(|| fac.set_shift(sigma))
     };
     let p0_opt = match factor_res {
@@ -496,13 +614,26 @@ fn eigs_near_capped<T: FaerScalar>(
             let effective_sigma = fac.factor_sigma();
             let had_perturbation = fac.diagnostics().has_shift_perturbation();
             progress::check()?;
-            let (mut p0, ratio_outlier) =
-                eigs_near_with_solver_diag(a, b, a_fro, b_fro, effective_sigma, nev, sym, opts, max_dim, project, &fac)?;
+            let (mut p0, ratio_outlier) = eigs_near_with_solver_diag(
+                a,
+                b,
+                a_fro,
+                b_fro,
+                effective_sigma,
+                nev,
+                sym,
+                opts,
+                max_dim,
+                project,
+                &fac,
+            )?;
             let sigma_hit = p0.values.first().is_some_and(|&v0| {
                 (v0 - sigma.to_c64()).norm() <= 1e-7 * v0.norm().max(char_eig).max(1e-30)
             });
-            let need_detune =
-                !p0.converged && p0.values.len() < nev && (ratio_outlier || sigma_hit || had_perturbation) && can_detune;
+            let need_detune = !p0.converged
+                && p0.values.len() < nev
+                && (ratio_outlier || sigma_hit || had_perturbation)
+                && can_detune;
             if !need_detune {
                 if had_perturbation && p0.values.len() > 1 {
                     sort_pairs_by_sigma(&mut p0, sigma.to_c64());
@@ -513,7 +644,11 @@ fn eigs_near_capped<T: FaerScalar>(
         }
         Err(SolverError::Cancelled) => return Err(progress::CANCELLED.into()),
         Err(SolverError::Singular) if can_detune => None,
-        Err(e) => return Err(format!("sparse factorisation failed (singular matrix at the search shift?): {e}")),
+        Err(e) => {
+            return Err(format!(
+                "sparse factorisation failed (singular matrix at the search shift?): {e}"
+            ))
+        }
     };
     detune_and_merge_eigs(
         a,
@@ -548,7 +683,10 @@ fn sort_pairs_by_sigma<T: Scalar>(p: &mut Pairs<T>, sigma_c: C64) {
     p.errors = order.iter().map(|&i| p.errors[i]).collect();
     let old_vecs = std::mem::take(&mut p.vectors);
     let mut indexed: Vec<Option<Vec<T>>> = old_vecs.into_iter().map(Some).collect();
-    p.vectors = order.into_iter().map(|i| indexed[i].take().unwrap()).collect();
+    p.vectors = order
+        .into_iter()
+        .map(|i| indexed[i].take().unwrap())
+        .collect();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,7 +737,9 @@ fn detune_and_merge_eigs<T: FaerScalar, S: ShiftedSolver<T> + Send + Sync>(
             Err(_) => continue,
         };
         progress::check()?;
-        let (p_try, _) = eigs_near_with_solver_diag(a, b, a_fro, b_fro, eff_s, nev_eff, sym, opts, max_dim, project, fac)?;
+        let (p_try, _) = eigs_near_with_solver_diag(
+            a, b, a_fro, b_fro, eff_s, nev_eff, sym, opts, max_dim, project, fac,
+        )?;
         let try_conv = p_try.converged;
         total_restarts += p_try.restarts;
         total_matvecs += p_try.matvecs;
@@ -626,7 +766,9 @@ fn detune_and_merge_eigs<T: FaerScalar, S: ShiftedSolver<T> + Send + Sync>(
 
     let accept_res = (opts.tol * 1e3).max(1e-7);
     let converged = pool.len() == nev
-        && pool.iter().all(|m| m.res.is_finite() && (m.res <= opts.tol || (m.err <= opts.tol && m.res <= accept_res)));
+        && pool.iter().all(|m| {
+            m.res.is_finite() && (m.res <= opts.tol || (m.err <= opts.tol && m.res <= accept_res))
+        });
     let mut values = Vec::with_capacity(pool.len());
     let mut vectors = Vec::with_capacity(pool.len());
     let mut residuals = Vec::with_capacity(pool.len());
@@ -664,11 +806,19 @@ fn eigs_near_with_solver_diag<T: FaerScalar>(
     fac: &(dyn ShiftedSolver<T> + Sync),
 ) -> Result<(Pairs<T>, bool), String> {
     let n = a.nrows();
-    let block = if opts.block > 0 { opts.block } else { nev.min(8) };
+    let block = if opts.block > 0 {
+        opts.block
+    } else {
+        nev.min(8)
+    };
     // a warm start (P5b): the modes of the previous solve of a sweep are the start block, all of them, so the block holds at least `nev` columns
     let ticket = crate::warm::begin("shift_invert", n, nev);
     let warm_start: Option<Vec<T>> = ticket.as_ref().and_then(|t| t.start_columns::<T>());
-    let mut block = if warm_start.is_some() { block.max(nev) } else { block };
+    let mut block = if warm_start.is_some() {
+        block.max(nev)
+    } else {
+        block
+    };
     // Shrink block size when `n < nev + block + 1` or `n < 2 * block + 1` (e.g. `n > 256` or with an external projector).
     if n < nev + block + 1 || n < 2 * block + 1 {
         block = 1;
@@ -711,26 +861,42 @@ fn eigs_near_with_solver_diag<T: FaerScalar>(
         project,
         _t: std::marker::PhantomData,
     };
-    let weight: Option<&dyn LinearOperator<T>> = if sym == Symmetry::Hermitian { Some(b) } else { None };
-    let res = match catch_unwind(AssertUnwindSafe(|| krylov_schur(&op, weight, warm_start.as_deref(), &eps))) {
+    let weight: Option<&dyn LinearOperator<T>> = if sym == Symmetry::Hermitian {
+        Some(b)
+    } else {
+        None
+    };
+    let res = match catch_unwind(AssertUnwindSafe(|| {
+        krylov_schur(&op, weight, warm_start.as_deref(), &eps)
+    })) {
         Ok(Ok(r)) => r,
         Ok(Err(EpsError::Cancelled)) | Ok(Err(EpsError::Solver(SolverError::Cancelled))) => {
             return Err(progress::CANCELLED.into());
         }
-        Ok(Err(EpsError::Solver(e))) => return Err(format!("shifted linear solve failed during eigensolve: {e}")),
+        Ok(Err(EpsError::Solver(e))) => {
+            return Err(format!(
+                "shifted linear solve failed during eigensolve: {e}"
+            ))
+        }
         Ok(Err(e)) => return Err(format!("the eigensolver failed: {e}")),
         Err(payload) if payload.is::<CancelUnwind>() => return Err(progress::CANCELLED.into()),
         Err(payload) => match payload.downcast::<SolverUnwind>() {
             Ok(su) => match su.0 {
                 SolverError::Cancelled => return Err(progress::CANCELLED.into()),
-                other => return Err(format!("shifted linear solve failed during eigensolve: {other}")),
+                other => {
+                    return Err(format!(
+                        "shifted linear solve failed during eigensolve: {other}"
+                    ))
+                }
             },
             Err(payload) => {
                 if let Some(err) = op.inner.take_error() {
                     if err == SolverError::Cancelled {
                         return Err(progress::CANCELLED.into());
                     }
-                    return Err(format!("shifted linear solve failed during eigensolve: {err}"));
+                    return Err(format!(
+                        "shifted linear solve failed during eigensolve: {err}"
+                    ));
                 }
                 resume_unwind(payload)
             }
@@ -740,17 +906,24 @@ fn eigs_near_with_solver_diag<T: FaerScalar>(
         if err == SolverError::Cancelled {
             return Err(progress::CANCELLED.into());
         }
-        return Err(format!("shifted linear solve failed during eigensolve: {err}"));
+        return Err(format!(
+            "shifted linear solve failed during eigensolve: {err}"
+        ));
     }
 
     let s = effective_sigma.to_c64();
-    let mut th_norms: Vec<f64> = res.values.iter().map(|v| v.norm()).filter(|x| x.is_finite()).collect();
+    let mut th_norms: Vec<f64> = res
+        .values
+        .iter()
+        .map(|v| v.norm())
+        .filter(|x| x.is_finite())
+        .collect();
     th_norms.sort_by(|a, b| b.total_cmp(a));
     let th_max = th_norms.first().copied().unwrap_or(0.0);
     let th_next = th_norms.get(1).copied().unwrap_or(0.0);
     let char_eig = a_fro / b_fro.max(1e-30);
-    let ratio_outlier =
-        (th_next > 0.0 && th_max / th_next > 1e8) || (th_norms.len() == 1 && th_max * char_eig.max(1.0) > 1e8);
+    let ratio_outlier = (th_next > 0.0 && th_max / th_next > 1e8)
+        || (th_norms.len() == 1 && th_max * char_eig.max(1.0) > 1e8);
 
     let th_cutoff = 1e-15 * th_max;
     let (mut ax, mut bx) = (vec![T::ZERO; n], vec![T::ZERO; n]);
@@ -769,8 +942,20 @@ fn eigs_near_with_solver_diag<T: FaerScalar>(
         let x = res.vectors.col(i);
         a.spmv(x, &mut ax);
         b.spmv(x, &mut bx);
-        let r2: f64 = ax.iter().zip(&bx).map(|(p, q)| (p.to_c64() - lam * q.to_c64()).norm_sqr()).sum();
-        let res_i = hybrid_pencil_residual(r2.sqrt(), norm2(&ax), norm2(&bx), norm2(x), lam.norm(), a_fro, b_fro);
+        let r2: f64 = ax
+            .iter()
+            .zip(&bx)
+            .map(|(p, q)| (p.to_c64() - lam * q.to_c64()).norm_sqr())
+            .sum();
+        let res_i = hybrid_pencil_residual(
+            r2.sqrt(),
+            norm2(&ax),
+            norm2(&bx),
+            norm2(x),
+            lam.norm(),
+            a_fro,
+            b_fro,
+        );
         let err_i = res.errors.get(i).copied().unwrap_or(0.0);
         if res.reason != EpsReason::Converged && err_i >= opts.tol && res_i > opts.tol {
             continue;
@@ -781,10 +966,17 @@ fn eigs_near_with_solver_diag<T: FaerScalar>(
         vectors.push(x.to_vec());
     }
 
-    let all_res_tol = values.len() >= nev && residuals.iter().take(nev).all(|&r| r.is_finite() && r <= opts.tol);
+    let all_res_tol = values.len() >= nev
+        && residuals
+            .iter()
+            .take(nev)
+            .all(|&r| r.is_finite() && r <= opts.tol);
     let eps_conv_ok = res.reason == EpsReason::Converged
         && values.len() >= nev
-        && residuals.iter().take(nev).all(|&r| r.is_finite() && r <= (opts.tol * 1e4).max(1e-5));
+        && residuals
+            .iter()
+            .take(nev)
+            .all(|&r| r.is_finite() && r <= (opts.tol * 1e4).max(1e-5));
     let converged = values.len() >= nev && (all_res_tol || eps_conv_ok);
     if res.reason != EpsReason::Converged && converged && values.len() > nev {
         values.truncate(nev);
@@ -815,7 +1007,13 @@ fn eigs_near_with_solver_diag<T: FaerScalar>(
 /// Real eigenpairs of a pencil with real, non-symmetric matrices (the 2D waveguide modes): the real eigenvalues nearest the real
 /// shift, with real vectors. The library takes the pencil as complex; complex eigenvalues (conjugate pairs, not physical modes of the
 /// formulation) are skipped, and the Krylov-Schur run asks for a few more pairs so that `nev` real ones remain.
-pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize, opts: &EigenOptions) -> Result<Pairs<f64>, String> {
+pub fn eigs_real_general_near(
+    a: &Csr<f64>,
+    b: &Csr<f64>,
+    sigma: f64,
+    nev: usize,
+    opts: &EigenOptions,
+) -> Result<Pairs<f64>, String> {
     let n = a.nrows();
     if n == 0 || a.ncols() != n || b.nrows() != n || b.ncols() != n {
         return Err("matrices must be square and of the same non-zero dimension".into());
@@ -825,14 +1023,23 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
     }
     let a_fro = a.frobenius();
     let b_fro = b.frobenius();
-    let block_init = if opts.block > 0 { opts.block } else { nev.min(8) };
-    if n <= SMALL_DENSE_EIGS_MAX_N && (nev >= n || n < nev + block_init + 1 || n < 2 * block_init + 1) {
+    let block_init = if opts.block > 0 {
+        opts.block
+    } else {
+        nev.min(8)
+    };
+    if n <= SMALL_DENSE_EIGS_MAX_N
+        && (nev >= n || n < nev + block_init + 1 || n < 2 * block_init + 1)
+    {
         progress::check()?;
         let da = csr_to_dense_c64(a);
         let db = csr_to_dense_c64(b);
-        let (lams, ur) = generalized_eig_c64(&da, &db).map_err(|e| format!("dense generalised eigensolver failed: {e}"))?;
+        let (lams, ur) = generalized_eig_c64(&da, &db)
+            .map_err(|e| format!("dense generalised eigensolver failed: {e}"))?;
         let mut real_idx: Vec<usize> = (0..n)
-            .filter(|&i| lams[i].is_finite() && lams[i].im.abs() <= 1e-8 * lams[i].re.abs().max(1e-300))
+            .filter(|&i| {
+                lams[i].is_finite() && lams[i].im.abs() <= 1e-8 * lams[i].re.abs().max(1e-300)
+            })
             .collect();
         real_idx.sort_by(|&i, &j| {
             (lams[i].re - sigma)
@@ -857,8 +1064,18 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
         };
         for idx in real_idx {
             let col = ur.col(idx);
-            let big = col.iter().copied().fold(C64::ZERO, |m, z| if z.norm_sqr() > m.norm_sqr() { z } else { m });
-            let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { C64::ONE };
+            let big = col.iter().copied().fold(C64::ZERO, |m, z| {
+                if z.norm_sqr() > m.norm_sqr() {
+                    z
+                } else {
+                    m
+                }
+            });
+            let rot = if big.norm() > 0.0 {
+                big.conj() / big.norm()
+            } else {
+                C64::ONE
+            };
             let mut x: Vec<f64> = col.iter().map(|&z| (z * rot).re).collect();
             let xn = norm2(&x);
             if xn > 0.0 {
@@ -867,8 +1084,20 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
             let lam_re = lams[idx].re;
             a.spmv(&x, &mut rax);
             b.spmv(&x, &mut rbx);
-            let rr2: f64 = rax.iter().zip(&rbx).map(|(&ai, &bi)| (ai - lam_re * bi).powi(2)).sum();
-            let real_res = hybrid_pencil_residual(rr2.sqrt(), norm2(&rax), norm2(&rbx), norm2(&x), lam_re.abs(), a_fro, b_fro);
+            let rr2: f64 = rax
+                .iter()
+                .zip(&rbx)
+                .map(|(&ai, &bi)| (ai - lam_re * bi).powi(2))
+                .sum();
+            let real_res = hybrid_pencil_residual(
+                rr2.sqrt(),
+                norm2(&rax),
+                norm2(&rbx),
+                norm2(&x),
+                lam_re.abs(),
+                a_fro,
+                b_fro,
+            );
             out.values.push(C64::new(lam_re, 0.0));
             out.vectors.push(x);
             out.residuals.push(real_res);
@@ -879,10 +1108,23 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
     let (ac, bc) = (a.to_complex(), b.to_complex());
     let (mut rax, mut rbx) = (vec![0.0; n], vec![0.0; n]);
     let mut ask = nev + 4;
-    let max_ask = if n <= SMALL_DENSE_EIGS_MAX_N { n } else { n - 1 };
+    let max_ask = if n <= SMALL_DENSE_EIGS_MAX_N {
+        n
+    } else {
+        n - 1
+    };
     loop {
         let ask_now = ask.min(max_ask);
-        let p = eigs_near(&ac, &bc, C64::new(sigma, 0.0), ask_now, Symmetry::General, Definiteness::General, opts, None)?;
+        let p = eigs_near(
+            &ac,
+            &bc,
+            C64::new(sigma, 0.0),
+            ask_now,
+            Symmetry::General,
+            Definiteness::General,
+            opts,
+            None,
+        )?;
         if std::env::var_os("NYX_DEBUG_EIG").is_some() {
             eprintln!(
                 "sigma {sigma:e} ask {ask_now} conv {} values {:?}",
@@ -905,8 +1147,21 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
                 continue;
             }
             // the real eigenvector: rotate the phase so that the largest entry is real, then drop the (tiny) imaginary part
-            let big = p.vectors[i].iter().copied().fold(C64::new(0.0, 0.0), |m, z| if z.norm_sqr() > m.norm_sqr() { z } else { m });
-            let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { C64::ONE };
+            let big = p.vectors[i]
+                .iter()
+                .copied()
+                .fold(C64::new(0.0, 0.0), |m, z| {
+                    if z.norm_sqr() > m.norm_sqr() {
+                        z
+                    } else {
+                        m
+                    }
+                });
+            let rot = if big.norm() > 0.0 {
+                big.conj() / big.norm()
+            } else {
+                C64::ONE
+            };
             let mut x: Vec<f64> = p.vectors[i].iter().map(|z| (z * rot).re).collect();
             let xn = norm2(&x);
             if xn > 0.0 {
@@ -915,8 +1170,20 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
             let lam_re = lam.re;
             a.spmv(&x, &mut rax);
             b.spmv(&x, &mut rbx);
-            let rr2: f64 = rax.iter().zip(&rbx).map(|(&ai, &bi)| (ai - lam_re * bi).powi(2)).sum();
-            let real_res = hybrid_pencil_residual(rr2.sqrt(), norm2(&rax), norm2(&rbx), norm2(&x), lam_re.abs(), a_fro, b_fro);
+            let rr2: f64 = rax
+                .iter()
+                .zip(&rbx)
+                .map(|(&ai, &bi)| (ai - lam_re * bi).powi(2))
+                .sum();
+            let real_res = hybrid_pencil_residual(
+                rr2.sqrt(),
+                norm2(&rax),
+                norm2(&rbx),
+                norm2(&x),
+                lam_re.abs(),
+                a_fro,
+                b_fro,
+            );
             out.values.push(C64::new(lam_re, 0.0));
             out.vectors.push(x);
             out.residuals.push(real_res);
@@ -930,7 +1197,11 @@ pub fn eigs_real_general_near(a: &Csr<f64>, b: &Csr<f64>, sigma: f64, nev: usize
         }
         if ask_now >= max_ask || ask > 8 * nev + 32 {
             out.converged = false;
-            return if out.values.is_empty() { Err("no real eigenvalue was found near the shift".into()) } else { Ok(out) };
+            return if out.values.is_empty() {
+                Err("no real eigenvalue was found near the shift".into())
+            } else {
+                Ok(out)
+            };
         }
         ask *= 2;
     }
@@ -944,11 +1215,21 @@ pub const STALLED: &str = "LOBPCG stalled";
 fn tol_override() -> Option<f64> {
     use std::sync::OnceLock;
     static T: OnceLock<Option<f64>> = OnceLock::new();
-    *T.get_or_init(|| std::env::var("NYX_EIG_TOL").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|t| *t > 0.0))
+    *T.get_or_init(|| {
+        std::env::var("NYX_EIG_TOL")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|t| *t > 0.0)
+    })
 }
 
 fn opts_of(tol: f64, block: usize) -> EigenOptions {
-    EigenOptions { tol: tol_override().unwrap_or(tol), block, ncv: 0, par_solve_min_n: 0 }
+    EigenOptions {
+        tol: tol_override().unwrap_or(tol),
+        block,
+        ncv: 0,
+        par_solve_min_n: 0,
+    }
 }
 
 /// Column-parallel solves for the complex stages: the old complex eigensolver spread the columns of a block over the pool for n > 5000. `NYX_PAR_SOLVE_MIN_N=<n>` changes
@@ -956,11 +1237,20 @@ fn opts_of(tol: f64, block: usize) -> EigenOptions {
 fn par_solve_min_n_complex() -> usize {
     use std::sync::OnceLock;
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("NYX_PAR_SOLVE_MIN_N").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(5000))
+    *N.get_or_init(|| {
+        std::env::var("NYX_PAR_SOLVE_MIN_N")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(5000)
+    })
 }
 
 fn definiteness(spd: bool) -> Definiteness {
-    if spd { Definiteness::PositiveDefinite } else { Definiteness::General }
+    if spd {
+        Definiteness::PositiveDefinite
+    } else {
+        Definiteness::General
+    }
 }
 
 fn real_pairs(p: Pairs<f64>) -> EigPairs {
@@ -978,20 +1268,58 @@ fn real_pairs(p: Pairs<f64>) -> EigPairs {
 
 /// Real symmetric pencil `A x = lambda M x` with `M` positive definite, eigenvalues nearest `sigma`; a shift at or below zero is taken to
 /// leave `A - sigma M` positive definite (Cholesky), otherwise LU is used. `project` removes a known null space from every operator result.
-pub fn eigs_sym(a: &RCsr, m: &RCsr, sigma: f64, nev: usize, opts: &EigOpts, project: Option<Projector<f64>>) -> Result<EigPairs, String> {
-    let p = eigs_near(a, m, sigma, nev, Symmetry::Hermitian, definiteness(sigma <= 0.0), &opts_of(opts.tol, opts.block), project)?;
+pub fn eigs_sym(
+    a: &RCsr,
+    m: &RCsr,
+    sigma: f64,
+    nev: usize,
+    opts: &EigOpts,
+    project: Option<Projector<f64>>,
+) -> Result<EigPairs, String> {
+    let p = eigs_near(
+        a,
+        m,
+        sigma,
+        nev,
+        Symmetry::Hermitian,
+        definiteness(sigma <= 0.0),
+        &opts_of(opts.tol, opts.block),
+        project,
+    )?;
     Ok(real_pairs(p))
 }
 
 /// Like [`eigs_sym`] for an indefinite `A - sigma M` (always LU).
-pub fn eigs_sym_indefinite(a: &RCsr, m: &RCsr, sigma: f64, nev: usize, opts: &EigOpts, project: Option<Projector<f64>>) -> Result<EigPairs, String> {
-    let p = eigs_near(a, m, sigma, nev, Symmetry::Hermitian, Definiteness::General, &opts_of(opts.tol, opts.block), project)?;
+pub fn eigs_sym_indefinite(
+    a: &RCsr,
+    m: &RCsr,
+    sigma: f64,
+    nev: usize,
+    opts: &EigOpts,
+    project: Option<Projector<f64>>,
+) -> Result<EigPairs, String> {
+    let p = eigs_near(
+        a,
+        m,
+        sigma,
+        nev,
+        Symmetry::Hermitian,
+        Definiteness::General,
+        &opts_of(opts.tol, opts.block),
+        project,
+    )?;
     Ok(real_pairs(p))
 }
 
 /// Real eigenvalues and real vectors of a real non-symmetric pencil (2D waveguide modes), in real arithmetic
 /// (see `arnoldi_real` for why the complex Krylov-Schur is not used here).
-pub fn eigs_general(a: &RCsr, b: &RCsr, sigma: f64, nev: usize, opts: &EigOpts) -> Result<EigPairs, String> {
+pub fn eigs_general(
+    a: &RCsr,
+    b: &RCsr,
+    sigma: f64,
+    nev: usize,
+    opts: &EigOpts,
+) -> Result<EigPairs, String> {
     crate::linalg::arnoldi_real::eigs_general(a, b, sigma, nev, opts)
 }
 
@@ -1009,9 +1337,30 @@ pub struct CEigPairs {
 }
 
 /// Complex pencil (PML, tilted crystals, Floquet phases), nearest the complex shift; `project` as in [`eigs_sym`].
-pub fn eigs_complex_projected(a: &CCsr, b: &CCsr, sigma: C64, nev: usize, tol: f64, max_dim: usize, project: Option<Projector<C64>>) -> Result<CEigPairs, String> {
-    let opts = EigenOptions { par_solve_min_n: par_solve_min_n_complex(), ..opts_of(tol, 0) };
-    let p = eigs_near_capped(a, b, sigma, nev, Symmetry::General, Definiteness::General, &opts, (max_dim > 0).then_some(max_dim), project)?;
+pub fn eigs_complex_projected(
+    a: &CCsr,
+    b: &CCsr,
+    sigma: C64,
+    nev: usize,
+    tol: f64,
+    max_dim: usize,
+    project: Option<Projector<C64>>,
+) -> Result<CEigPairs, String> {
+    let opts = EigenOptions {
+        par_solve_min_n: par_solve_min_n_complex(),
+        ..opts_of(tol, 0)
+    };
+    let p = eigs_near_capped(
+        a,
+        b,
+        sigma,
+        nev,
+        Symmetry::General,
+        Definiteness::General,
+        &opts,
+        (max_dim > 0).then_some(max_dim),
+        project,
+    )?;
     Ok(CEigPairs {
         values: p.values,
         vectors: p.vectors,
@@ -1023,7 +1372,14 @@ pub fn eigs_complex_projected(a: &CCsr, b: &CCsr, sigma: C64, nev: usize, tol: f
     })
 }
 
-pub fn eigs_complex(a: &CCsr, b: &CCsr, sigma: C64, nev: usize, tol: f64, max_dim: usize) -> Result<CEigPairs, String> {
+pub fn eigs_complex(
+    a: &CCsr,
+    b: &CCsr,
+    sigma: C64,
+    nev: usize,
+    tol: f64,
+    max_dim: usize,
+) -> Result<CEigPairs, String> {
     eigs_complex_projected(a, b, sigma, nev, tol, max_dim, None)
 }
 
@@ -1033,10 +1389,26 @@ pub fn eigs_complex(a: &CCsr, b: &CCsr, sigma: C64, nev: usize, tol: f64, max_di
 /// through the `2n x 2n` shift-and-invert companion operator `T [u; w] = [w; -P(sigma)^-1 (A2 u + P'(sigma) w)]`, factorising
 /// only the `n x n` matrix `P(sigma) = A0 + sigma A1 + sigma^2 A2` once (`A2` may be singular; zero-`theta` roots at infinity
 /// sit at the origin of `T` and are skipped).
-pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: usize, tol: f64) -> Result<CEigPairs, String> {
+pub fn eigs_quadratic_complex(
+    a0: &CCsr,
+    a1: &CCsr,
+    a2: &CCsr,
+    sigma: C64,
+    nev: usize,
+    tol: f64,
+) -> Result<CEigPairs, String> {
     let n = a0.nrows();
-    if n == 0 || a0.ncols() != n || a1.nrows() != n || a1.ncols() != n || a2.nrows() != n || a2.ncols() != n {
-        return Err("quadratic eigenproblem matrices must be square and of the same non-zero dimension".into());
+    if n == 0
+        || a0.ncols() != n
+        || a1.nrows() != n
+        || a1.ncols() != n
+        || a2.nrows() != n
+        || a2.ncols() != n
+    {
+        return Err(
+            "quadratic eigenproblem matrices must be square and of the same non-zero dimension"
+                .into(),
+        );
     }
     if nev == 0 || (n > SMALL_DENSE_EIGS_MAX_N && nev >= 2 * n) {
         return Err("number of eigenvalues must be between 1 and 2n-1".into());
@@ -1045,7 +1417,10 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
     let (a0_fro, a1_fro, a2_fro) = (a0.frobenius(), a1.frobenius(), a2.frobenius());
     let block_init = nev.min(8);
     if n <= SMALL_DENSE_EIGS_MAX_N
-        && (nev >= n || n < nev + block_init + 1 || 2 * n < nev + block_init + 1 || 2 * n < 2 * block_init + 1)
+        && (nev >= n
+            || n < nev + block_init + 1
+            || 2 * n < nev + block_init + 1
+            || 2 * n < 2 * block_init + 1)
     {
         let gamma = if sigma.norm() > 0.0 {
             sigma.norm()
@@ -1076,8 +1451,8 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
                 lb[(n + i, n + c as usize)] += v.scale(gamma * gamma / rho);
             }
         }
-        let (mus, zvecs) =
-            generalized_eig_c64(&la, &lb).map_err(|e| format!("dense quadratic eigensolver failed: {e}"))?;
+        let (mus, zvecs) = generalized_eig_c64(&la, &lb)
+            .map_err(|e| format!("dense quadratic eigensolver failed: {e}"))?;
         let (mut r0, mut r1, mut r2) = (vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n]);
         let mut pairs: Vec<(C64, Vec<C64>, f64)> = Vec::new();
         for (j, &mu) in mus.iter().enumerate() {
@@ -1103,7 +1478,10 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
             a1.spmv(&u, &mut r1);
             a2.spmv(&u, &mut r2);
             let lam2 = lam * lam;
-            let num = (0..n).map(|k| (r0[k] + lam * r1[k] + lam2 * r2[k]).norm_sqr()).sum::<f64>().sqrt();
+            let num = (0..n)
+                .map(|k| (r0[k] + lam * r1[k] + lam2 * r2[k]).norm_sqr())
+                .sum::<f64>()
+                .sqrt();
             let res_qep = hybrid_qep_residual(
                 num,
                 [norm2(&r0), norm2(&r1), norm2(&r2)],
@@ -1144,7 +1522,9 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
         });
     }
 
-    let _stage = progress::stage(format!("quadratic shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"));
+    let _stage = progress::stage(format!(
+        "quadratic shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"
+    ));
     let p_sigma = a0.add_scaled(a1, sigma).add_scaled(a2, sigma * sigma);
     let p_prime = a1.add_scaled(a2, C64::new(2.0, 0.0) * sigma);
     let mut fac = ShiftedFactorization::new(&p_sigma, None, Definiteness::General)
@@ -1154,8 +1534,11 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
         let _f = progress::stage(format!(
             "factorising the complex quadratic shifted matrix ({n} unknowns); this cannot be interrupted"
         ));
-        crate::par::on_factor_pool(|| fac.set_shift(C64::ZERO))
-            .map_err(|e| format!("sparse factorisation failed (singular quadratic pencil at the search shift?): {e}"))?;
+        crate::par::on_factor_pool(|| fac.set_shift(C64::ZERO)).map_err(|e| {
+            format!(
+                "sparse factorisation failed (singular quadratic pencil at the search shift?): {e}"
+            )
+        })?;
     }
     progress::check()?;
 
@@ -1190,12 +1573,16 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
         project: None,
         _t: std::marker::PhantomData,
     };
-    let res = match catch_unwind(AssertUnwindSafe(|| krylov_schur(&op, None, warm_start.as_deref(), &eps))) {
+    let res = match catch_unwind(AssertUnwindSafe(|| {
+        krylov_schur(&op, None, warm_start.as_deref(), &eps)
+    })) {
         Ok(Ok(r)) => r,
         Ok(Err(EpsError::Cancelled)) | Ok(Err(EpsError::Solver(SolverError::Cancelled))) => {
             return Err(progress::CANCELLED.into());
         }
-        Ok(Err(EpsError::Solver(e))) => return Err(format!("quadratic shifted linear solve failed: {e}")),
+        Ok(Err(EpsError::Solver(e))) => {
+            return Err(format!("quadratic shifted linear solve failed: {e}"))
+        }
         Ok(Err(e)) => return Err(format!("the quadratic eigensolver failed: {e}")),
         Err(payload) if payload.is::<CancelUnwind>() => return Err(progress::CANCELLED.into()),
         Err(payload) => match payload.downcast::<SolverUnwind>() {
@@ -1239,7 +1626,10 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
         a1.spmv(&u, &mut r1);
         a2.spmv(&u, &mut r2);
         let lam2 = lam * lam;
-        let num = (0..n).map(|k| (r0[k] + lam * r1[k] + lam2 * r2[k]).norm_sqr()).sum::<f64>().sqrt();
+        let num = (0..n)
+            .map(|k| (r0[k] + lam * r1[k] + lam2 * r2[k]).norm_sqr())
+            .sum::<f64>()
+            .sqrt();
         let res_qep = hybrid_qep_residual(
             num,
             [norm2(&r0), norm2(&r1), norm2(&r2)],
@@ -1253,11 +1643,18 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
         pairs.push((lam, u, res_qep));
     }
     pairs.sort_by(|a, b| (a.0 - sigma).norm().total_cmp(&(b.0 - sigma).norm()));
-    let all_qep_tol = pairs.len() >= nev && pairs.iter().take(nev).all(|p| p.2.is_finite() && p.2 <= tol_eff);
+    let all_qep_tol = pairs.len() >= nev
+        && pairs
+            .iter()
+            .take(nev)
+            .all(|p| p.2.is_finite() && p.2 <= tol_eff);
     let converged = pairs.len() >= nev && (res.reason == EpsReason::Converged || all_qep_tol);
     if let Some(t) = ticket {
         if converged {
-            t.finish((0..res.values.len()).map(|i| res.vectors.col(i)), res.iterations);
+            t.finish(
+                (0..res.values.len()).map(|i| res.vectors.col(i)),
+                res.iterations,
+            );
         }
     }
     let mut values = Vec::with_capacity(pairs.len());
@@ -1303,9 +1700,11 @@ pub fn lobpcg_guarded(
     max_iter: usize,
     stall_guard: bool,
 ) -> Result<EigPairs, String> {
-    use crate::linalg::lobpcg::{LobpcgOptions, LobpcgReason, lobpcg};
+    use crate::linalg::lobpcg::{lobpcg, LobpcgOptions, LobpcgReason};
     let n = k.nrows();
-    let _stage = progress::stage(format!("LOBPCG eigensolver with multigrid preconditioner ({nev} modes, {n} unknowns)"));
+    let _stage = progress::stage(format!(
+        "LOBPCG eigensolver with multigrid preconditioner ({nev} modes, {n} unknowns)"
+    ));
     let opts = LobpcgOptions {
         block: nev + extra,
         tol,
@@ -1344,7 +1743,10 @@ struct ParShiftInvert<'a, T: FaerScalar> {
 
 impl<T: FaerScalar> ParShiftInvert<'_, T> {
     fn take_error(&self) -> Option<SolverError> {
-        self.err_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.err_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     fn solve_block(&self, y: &mut [T], nrhs: usize) {
@@ -1358,17 +1760,35 @@ impl<T: FaerScalar> ParShiftInvert<'_, T> {
         }
         // Always solve 1 column per call when column-parallel mode is enabled so `NYX_THREADS=1`
         // and `NYX_THREADS=N` execute the exact same triangular-solve kernel (`ADR 11`).
-        crate::par::for_chunks_mut(&mut y[..n * nrhs], n, crate::par::threads() > 1, |_, chunk| {
-            if self.err_slot.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                chunk.fill(T::ZERO);
-                return;
-            }
-            if let Err(err) = self.fac.solve_block_in_place(chunk, 1) {
-                self.err_slot.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(err);
-                chunk.fill(T::ZERO);
-            }
-        });
-        if let Some(err) = self.err_slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        crate::par::for_chunks_mut(
+            &mut y[..n * nrhs],
+            n,
+            crate::par::threads() > 1,
+            |_, chunk| {
+                if self
+                    .err_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                {
+                    chunk.fill(T::ZERO);
+                    return;
+                }
+                if let Err(err) = self.fac.solve_block_in_place(chunk, 1) {
+                    self.err_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert(err);
+                    chunk.fill(T::ZERO);
+                }
+            },
+        );
+        if let Some(err) = self
+            .err_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             resume_unwind(Box::new(SolverUnwind(err)));
         }
     }
@@ -1384,7 +1804,8 @@ impl<T: FaerScalar> LinearOperator<T> for ParShiftInvert<'_, T> {
     fn apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) {
         let n = self.fac.dim();
         for c in 0..nrhs {
-            self.b.spmv(&x[c * n..(c + 1) * n], &mut y[c * n..(c + 1) * n]);
+            self.b
+                .spmv(&x[c * n..(c + 1) * n], &mut y[c * n..(c + 1) * n]);
         }
         self.solve_block(y, nrhs);
     }
@@ -1407,7 +1828,10 @@ struct QepShiftInvert<'a> {
 
 impl QepShiftInvert<'_> {
     fn take_error(&self) -> Option<SolverError> {
-        self.err_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.err_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     fn solve_block(&self, rhs: &mut [C64], nrhs: usize) {
@@ -1421,17 +1845,35 @@ impl QepShiftInvert<'_> {
         }
         // Always solve 1 column per call when column-parallel mode is enabled so `NYX_THREADS=1`
         // and `NYX_THREADS=N` execute the exact same triangular-solve kernel (`ADR 11`).
-        crate::par::for_chunks_mut(&mut rhs[..n * nrhs], n, crate::par::threads() > 1, |_, chunk| {
-            if self.err_slot.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                chunk.fill(C64::ZERO);
-                return;
-            }
-            if let Err(err) = self.fac.solve_block_in_place(chunk, 1) {
-                self.err_slot.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(err);
-                chunk.fill(C64::ZERO);
-            }
-        });
-        if let Some(err) = self.err_slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        crate::par::for_chunks_mut(
+            &mut rhs[..n * nrhs],
+            n,
+            crate::par::threads() > 1,
+            |_, chunk| {
+                if self
+                    .err_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                {
+                    chunk.fill(C64::ZERO);
+                    return;
+                }
+                if let Err(err) = self.fac.solve_block_in_place(chunk, 1) {
+                    self.err_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert(err);
+                    chunk.fill(C64::ZERO);
+                }
+            },
+        );
+        if let Some(err) = self
+            .err_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             resume_unwind(Box::new(SolverUnwind(err)));
         }
     }

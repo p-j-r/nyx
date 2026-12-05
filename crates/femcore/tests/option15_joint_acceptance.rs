@@ -25,19 +25,28 @@ fn rot(axis: Axis, deg: f64, about: [f64; 3]) -> TStep {
     TStep::Rotate {
         axis,
         deg: Expr::Num(deg),
-        about: [Expr::Num(about[0]), Expr::Num(about[1]), Expr::Num(about[2])],
+        about: [
+            Expr::Num(about[0]),
+            Expr::Num(about[1]),
+            Expr::Num(about[2]),
+        ],
     }
 }
 
 fn assert_no_cdt_fallback(warnings: &[String]) {
     assert!(
-        !warnings.iter().any(|w| w.contains("cdt3d fallback to lattice mesher")),
+        !warnings
+            .iter()
+            .any(|w| w.contains("cdt3d fallback to lattice mesher")),
         "expected direct cdt3d without lattice fallback, got warnings: {warnings:?}"
     );
 }
 
 fn assert_curved_cells_certified(mesh: &SimplexMesh) {
-    assert!(mesh.has_curved(), "expected curved edge nodes on curved 3D geometry");
+    assert!(
+        mesh.has_curved(),
+        "expected curved edge nodes on curved 3D geometry"
+    );
     let mut curved_count = 0usize;
     let mut min_sj = f64::INFINITY;
     for c in 0..mesh.n_cells() {
@@ -116,9 +125,17 @@ fn build_b2_model() -> Model {
     let leg_l = m.box_("leg_l", (-40e-6, -12e-6, 0.0), (-25e-6, 12e-6, 18e-6));
     let leg_r = m.box_("leg_r", (25e-6, -12e-6, 0.0), (40e-6, 12e-6, 18e-6));
     let span_raw = m.box_("span", (-32e-6, -12e-6, 16e-6), (32e-6, 12e-6, 26e-6));
-    let span_tilted = m.transform("span_tilted", span_raw, vec![rot(Axis::Y, 12.0, [0.0, 0.0, 21e-6])]);
+    let span_tilted = m.transform(
+        "span_tilted",
+        span_raw,
+        vec![rot(Axis::Y, 12.0, [0.0, 0.0, 21e-6])],
+    );
     let bridge_raw = m.union("bridge_raw", &[leg_l, leg_r, span_tilted]);
-    let bridge_45 = m.transform("bridge_45", bridge_raw, vec![rot(Axis::Z, 45.0, [0.0, 0.0, 0.0])]);
+    let bridge_45 = m.transform(
+        "bridge_45",
+        bridge_raw,
+        vec![rot(Axis::Z, 45.0, [0.0, 0.0, 0.0])],
+    );
 
     m.overlay(&[("sub", sub), ("air", air), ("bridge", bridge_45)]);
     m
@@ -173,7 +190,10 @@ fn build_b5_model() -> Model {
 fn b1_cqed_cylindrical_cavity_x_coax_pin_curved() {
     let m = build_b1_model();
     let plan = MeshPlan {
-        opts: GeomMeshOpts { curved: true, ..GeomMeshOpts::new(0.0045) },
+        opts: GeomMeshOpts {
+            curved: true,
+            ..GeomMeshOpts::new(0.0045)
+        },
         ..MeshPlan::simple(0.0045)
     };
     let g = bench_mesh("B1", &m, &plan);
@@ -183,7 +203,10 @@ fn b1_cqed_cylindrical_cavity_x_coax_pin_curved() {
     let vac = g.domain("vacuum").expect("vacuum domain");
     let pin = g.domain("pin").expect("pin domain");
     let doms: BTreeSet<i32> = g.mesh.cell_labels.iter().copied().collect();
-    assert!(doms.contains(&vac) && doms.contains(&pin), "missing domain in {doms:?}");
+    assert!(
+        doms.contains(&vac) && doms.contains(&pin),
+        "missing domain in {doms:?}"
+    );
     assert_curved_cells_certified(&g.mesh);
 }
 
@@ -197,14 +220,19 @@ fn b2_cpw_airbridge_45deg_with_sheets() {
 
     let doms: BTreeSet<i32> = g.mesh.cell_labels.iter().copied().collect();
     for name in ["sub", "air", "bridge"] {
-        let id = g.domain(name).unwrap_or_else(|| panic!("missing domain {name}"));
+        let id = g
+            .domain(name)
+            .unwrap_or_else(|| panic!("missing domain {name}"));
         assert!(doms.contains(&id), "domain {name} ({id}) has zero cells");
     }
     let facet_labs: BTreeSet<i32> = g.mesh.facet_labels.iter().copied().collect();
     for sh in ["sh_gnd_l", "sh_sig", "sh_gnd_r"] {
         let labs = g.boundary(sh);
         assert!(!labs.is_empty(), "expected boundary labels for sheet {sh}");
-        assert!(labs.iter().any(|l| facet_labs.contains(l)), "sheet {sh} facets missing from mesh");
+        assert!(
+            labs.iter().any(|l| facet_labs.contains(l)),
+            "sheet {sh} facets missing from mesh"
+        );
     }
 }
 
@@ -212,7 +240,10 @@ fn b2_cpw_airbridge_45deg_with_sheets() {
 fn b3_soi_500x220nm_taper_and_angled_omc_nanobeam() {
     let m = build_b3_model();
     let plan = MeshPlan {
-        opts: GeomMeshOpts { curved: true, ..GeomMeshOpts::new(0.45e-6) },
+        opts: GeomMeshOpts {
+            curved: true,
+            ..GeomMeshOpts::new(0.45e-6)
+        },
         ..MeshPlan::simple(0.45e-6)
     };
     let g = bench_mesh("B3", &m, &plan);
@@ -221,7 +252,9 @@ fn b3_soi_500x220nm_taper_and_angled_omc_nanobeam() {
 
     let doms: BTreeSet<i32> = g.mesh.cell_labels.iter().copied().collect();
     for name in ["clad", "Si"] {
-        let id = g.domain(name).unwrap_or_else(|| panic!("missing domain {name}"));
+        let id = g
+            .domain(name)
+            .unwrap_or_else(|| panic!("missing domain {name}"));
         assert!(doms.contains(&id), "domain {name} ({id}) has zero cells");
     }
     assert_curved_cells_certified(&g.mesh);
@@ -238,14 +271,21 @@ fn b4_wgm_toroid_on_pedestal_with_cylindrical_pml() {
     };
     let (g, rep) = mesh_request(&m.list, &req).expect("B4 must mesh with cylindrical PML");
     assert_no_cdt_fallback(&g.warnings);
-    assert!(rep.pml_warnings.is_empty(), "unexpected pml_warnings: {:?}", rep.pml_warnings);
+    assert!(
+        rep.pml_warnings.is_empty(),
+        "unexpected pml_warnings: {:?}",
+        rep.pml_warnings
+    );
     g.mesh.check().expect("B4 simplex mesh check");
 
     let Mesh::D3(cm) = g.cells.as_ref().expect("B4 uncut CellMesh<3>") else {
         panic!("expected 3D CellMesh");
     };
     for c in 0..cm.n_cells() {
-        assert!(cm.measure(c) > 0.0, "B4 CellMesh cell {c} non-positive measure");
+        assert!(
+            cm.measure(c) > 0.0,
+            "B4 CellMesh cell {c} non-positive measure"
+        );
     }
     MixedDiscretisation::from_cell_mesh(cm)
         .expect("B4 MixedDiscretisation")
@@ -261,7 +301,9 @@ fn b4_wgm_toroid_on_pedestal_with_cylindrical_pml() {
         "expected structured hex PML cells, got {:?}",
         rep.element_counts
     );
-    let min_sj = rep.min_pml_scaled_jacobian.expect("min_pml_scaled_jacobian");
+    let min_sj = rep
+        .min_pml_scaled_jacobian
+        .expect("min_pml_scaled_jacobian");
     // `geom` tessellates circular cylinder endcaps as a 116-wedge radial pie fan at the axis,
     // which analytically bounds extruded axial prism scaled Jacobian at sin(2*pi/116) ~= 0.054
     // (and ~0.027 at corner wedges).
@@ -272,8 +314,13 @@ fn b4_wgm_toroid_on_pedestal_with_cylindrical_pml() {
 
     let doms: BTreeSet<i32> = cm.label.iter().copied().collect();
     for name in ["air", "device", "air.pml_radial"] {
-        let id = g.domain(name).unwrap_or_else(|| panic!("missing domain {name}"));
-        assert!(doms.contains(&id), "domain {name} ({id}) missing in CellMesh labels");
+        let id = g
+            .domain(name)
+            .unwrap_or_else(|| panic!("missing domain {name}"));
+        assert!(
+            doms.contains(&id),
+            "domain {name} ({id}) missing in CellMesh labels"
+        );
     }
 }
 
@@ -287,12 +334,17 @@ fn b5_koh_mems_cavity_release_holes_and_sheet_electrode() {
 
     let doms: BTreeSet<i32> = g.mesh.cell_labels.iter().copied().collect();
     for name in ["air", "mems"] {
-        let id = g.domain(name).unwrap_or_else(|| panic!("missing domain {name}"));
+        let id = g
+            .domain(name)
+            .unwrap_or_else(|| panic!("missing domain {name}"));
         assert!(doms.contains(&id), "domain {name} ({id}) has zero cells");
     }
     let facet_labs: BTreeSet<i32> = g.mesh.facet_labels.iter().copied().collect();
     let top_elec = g.boundary("top_elec");
-    assert!(!top_elec.is_empty(), "expected boundary labels for top_elec");
+    assert!(
+        !top_elec.is_empty(),
+        "expected boundary labels for top_elec"
+    );
     assert!(
         top_elec.iter().any(|l| facet_labs.contains(l)),
         "top_elec sheet facets missing from mesh"
@@ -303,12 +355,24 @@ fn b5_koh_mems_cavity_release_holes_and_sheet_electrode() {
 fn b1_b5_determinism_digest() {
     let g1_a = mesh_model(
         &build_b1_model().list,
-        &MeshPlan { opts: GeomMeshOpts { curved: true, ..GeomMeshOpts::new(0.0045) }, ..MeshPlan::simple(0.0045) },
+        &MeshPlan {
+            opts: GeomMeshOpts {
+                curved: true,
+                ..GeomMeshOpts::new(0.0045)
+            },
+            ..MeshPlan::simple(0.0045)
+        },
     )
     .unwrap();
     let g1_b = mesh_model(
         &build_b1_model().list,
-        &MeshPlan { opts: GeomMeshOpts { curved: true, ..GeomMeshOpts::new(0.0045) }, ..MeshPlan::simple(0.0045) },
+        &MeshPlan {
+            opts: GeomMeshOpts {
+                curved: true,
+                ..GeomMeshOpts::new(0.0045)
+            },
+            ..MeshPlan::simple(0.0045)
+        },
     )
     .unwrap();
     let d1_a = mesh_digest(&g1_a);
@@ -318,12 +382,23 @@ fn b1_b5_determinism_digest() {
     let g2 = mesh_model(&build_b2_model().list, &MeshPlan::simple(35e-6)).unwrap();
     let g3 = mesh_model(
         &build_b3_model().list,
-        &MeshPlan { opts: GeomMeshOpts { curved: true, ..GeomMeshOpts::new(0.45e-6) }, ..MeshPlan::simple(0.45e-6) },
+        &MeshPlan {
+            opts: GeomMeshOpts {
+                curved: true,
+                ..GeomMeshOpts::new(0.45e-6)
+            },
+            ..MeshPlan::simple(0.45e-6)
+        },
     )
     .unwrap();
     let (g4, _) = mesh_request(
         &build_b4_model().list,
-        &MeshRequest { h: 8.0e-6, max_dev: Some(1.5e-6), curved: true, ..MeshRequest::default() },
+        &MeshRequest {
+            h: 8.0e-6,
+            max_dev: Some(1.5e-6),
+            curved: true,
+            ..MeshRequest::default()
+        },
     )
     .unwrap();
     let g5 = mesh_model(&build_b5_model().list, &MeshPlan::simple(1.2)).unwrap();

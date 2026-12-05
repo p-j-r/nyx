@@ -13,14 +13,21 @@ use serde_json::{json, Value};
 
 fn root(name: &str) -> PathBuf {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!("nyx-kernel-test-{name}-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!(
+        "nyx-kernel-test-{name}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
 }
 
 fn kernel(e: &Engine, limits: Limits) -> Kernel {
-    let opts = Options { root: root("k"), worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))) };
+    let opts = Options {
+        root: root("k"),
+        worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+    };
     Kernel::new(e, limits, opts).unwrap()
 }
 
@@ -56,11 +63,16 @@ fn variables_and_functions_live_from_one_script_to_the_next_and_check_leaves_not
     k.check(&mut e, "c.nys", "f(x) + 1").unwrap();
     let err = k.check(&mut e, "c.nys", "zz + 1").unwrap_err();
     assert!(err.contains("zz"), "{err}");
-    let err = k.check(&mut e, "c.nys", "nyx.set_param(nam='w', value=1)").unwrap_err();
+    let err = k
+        .check(&mut e, "c.nys", "nyx.set_param(nam='w', value=1)")
+        .unwrap_err();
     assert!(err.contains("nam") || err.contains("name"), "{err}");
     // a checked script is not run: its assignment is not in the session
     k.check(&mut e, "c.nys", "q = 5").unwrap();
-    assert!(go(&mut k, &mut e, "q").unwrap_err().contains("q"), "q must not exist");
+    assert!(
+        go(&mut k, &mut e, "q").unwrap_err().contains("q"),
+        "q must not exist"
+    );
     // and a failed script does not end the session
     assert_eq!(go(&mut k, &mut e, "x").unwrap(), json!(41));
 }
@@ -70,9 +82,16 @@ fn params_reach_the_script_and_a_default_stands_in_for_a_missing_one() {
     let mut e = Engine::new();
     let mut k = kernel(&e, Limits::default());
     let src = "params.get('w', 7.0) * 2";
-    let Step::Done(o) = k.run(&mut e, "t.nys", src, Some(&json!({ "w": 3.0 })), None, true).unwrap() else { panic!() };
+    let Step::Done(o) = k
+        .run(&mut e, "t.nys", src, Some(&json!({ "w": 3.0 })), None, true)
+        .unwrap()
+    else {
+        panic!()
+    };
     assert_eq!(o.value, json!(6.0));
-    let Step::Done(o) = k.run(&mut e, "t.nys", src, None, None, true).unwrap() else { panic!() };
+    let Step::Done(o) = k.run(&mut e, "t.nys", src, None, None, true).unwrap() else {
+        panic!()
+    };
     assert_eq!(o.value, json!(14.0));
     // a script that reads params type-checks
     k.check(&mut e, "c.nys", "params['w'] + 1").unwrap();
@@ -90,18 +109,38 @@ fn a_command_that_waits_for_a_job_yields_then_continues_and_gives_the_value_of_t
     go(&mut k, &mut e, MODEL).unwrap();
     let src = "print('before')\nr = nyx.solve_run(physics='ems')\nprint('after')\nr";
     // 1 ms: the solve takes longer, so the script stays paused at the call
-    let first = k.run(&mut e, "t.nys", src, None, Some(Duration::from_millis(1)), true).unwrap();
-    let Step::Running(p) = first else { panic!("a solve cannot finish in 1 ms") };
+    let first = k
+        .run(
+            &mut e,
+            "t.nys",
+            src,
+            None,
+            Some(Duration::from_millis(1)),
+            true,
+        )
+        .unwrap();
+    let Step::Running(p) = first else {
+        panic!("a solve cannot finish in 1 ms")
+    };
     assert_eq!(p.printed, vec!["before".to_string()]);
     assert!(p.waiting.contains("solve_run"), "{}", p.waiting);
     assert!(k.waiting().is_some());
     // another script cannot start while this one waits
     let err = k.run(&mut e, "t2.nys", "1", None, None, true).unwrap_err();
-    assert!(err.contains("still running") && err.contains("script_wait"), "{err}");
+    assert!(
+        err.contains("still running") && err.contains("script_wait"),
+        "{err}"
+    );
     let done = k.wait(&mut e, Some(Duration::from_secs(120))).unwrap();
-    let Step::Done(o) = done else { panic!("the solve takes less than two minutes") };
+    let Step::Done(o) = done else {
+        panic!("the solve takes less than two minutes")
+    };
     assert_eq!(o.printed, vec!["after".to_string()]);
-    assert!(o.value.get("job").is_some() || o.value.get("results").is_some() || o.value.is_object(), "{}", o.value);
+    assert!(
+        o.value.get("job").is_some() || o.value.get("results").is_some() || o.value.is_object(),
+        "{}",
+        o.value
+    );
     // the commands the host sent to poll are not the script's: one solve_run is one call
     assert_eq!(o.calls, 1);
     assert!(k.waiting().is_none());
@@ -116,13 +155,25 @@ fn cancel_abandons_a_waiting_script_and_the_variables_of_the_finished_ones_stay(
     let mut k = kernel(&e, Limits::default());
     go(&mut k, &mut e, MODEL).unwrap();
     go(&mut k, &mut e, "kept = 123").unwrap();
-    let first = k.run(&mut e, "t.nys", "lost = 1\nnyx.solve_run(physics='ems')", None, Some(Duration::from_millis(1)), true).unwrap();
+    let first = k
+        .run(
+            &mut e,
+            "t.nys",
+            "lost = 1\nnyx.solve_run(physics='ems')",
+            None,
+            Some(Duration::from_millis(1)),
+            true,
+        )
+        .unwrap();
     assert!(matches!(first, Step::Running(_)));
     k.cancel(&mut e).unwrap();
     assert!(k.waiting().is_none());
     assert!(k.cancel(&mut e).is_err(), "nothing is left to cancel");
     assert_eq!(go(&mut k, &mut e, "kept").unwrap(), json!(123));
-    assert!(go(&mut k, &mut e, "lost").is_err(), "the abandoned script's variables are gone");
+    assert!(
+        go(&mut k, &mut e, "lost").is_err(),
+        "the abandoned script's variables are gone"
+    );
 }
 
 #[test]
@@ -132,8 +183,20 @@ fn a_job_that_cannot_start_is_an_error_not_an_endless_wait() {
     go(&mut k, &mut e, MODEL).unwrap();
     go(&mut k, &mut e, "nyx.queue_pause()").unwrap();
     let t = std::time::Instant::now();
-    let err = k.run(&mut e, "t.nys", "nyx.solve_run(physics='ems')", None, None, true).unwrap_err();
-    assert!(err.contains("cannot start") && err.contains("paused"), "{err}");
+    let err = k
+        .run(
+            &mut e,
+            "t.nys",
+            "nyx.solve_run(physics='ems')",
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("cannot start") && err.contains("paused"),
+        "{err}"
+    );
     assert!(t.elapsed().as_secs() < 20, "took {:?}", t.elapsed());
     // a wait with its own timeout on such a job returns its entry, as the engine's does
     go(&mut k, &mut e, "nyx.queue_resume()").unwrap();
@@ -155,14 +218,18 @@ fn commands_that_discard_the_project_need_the_flag() {
         "fn_alias = nyx.open_results\nfn_alias(path='res.h5')",
     ] {
         assert!(
-            !src.starts_with("cmd =") && !src.starts_with("fn_alias =") || destructive_commands(src).is_empty(),
+            !src.starts_with("cmd =") && !src.starts_with("fn_alias =")
+                || destructive_commands(src).is_empty(),
             "dynamic alias should bypass AST scan so runtime gate is exercised: {src}"
         );
         let err = k.run(&mut e, "t.nys", src, None, None, false).unwrap_err();
         assert!(err.contains("allow_destructive"), "{src}: {err}");
     }
     // host::run_with_destructive(..., false) also blocks dynamic destructive calls
-    let opts = Options { root: root("host_destr"), worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))) };
+    let opts = Options {
+        root: root("host_destr"),
+        worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+    };
     for dyn_src in [
         "cmd = 'project_' + 'new'\nnyx.call(cmd, dim=2)",
         "fn_alias = nyx.project_new\nfn_alias(dim=2)",
@@ -182,9 +249,24 @@ fn commands_that_discard_the_project_need_the_flag() {
     // a script can still catch the refusal and the session goes on
     let Step::Done(o) = k.run(&mut e, "t.nys", "try:\n    nyx.project_new(dim=2)\n    r = 'ran'\nexcept RuntimeError:\n    r = 'refused'\nr", None, None, false).unwrap() else { panic!() };
     assert_eq!(o.value, json!("refused"));
-    assert!(matches!(k.run(&mut e, "t.nys", "nyx.project_new(dim=2, title='x')", None, None, true).unwrap(), Step::Done(_)));
+    assert!(matches!(
+        k.run(
+            &mut e,
+            "t.nys",
+            "nyx.project_new(dim=2, title='x')",
+            None,
+            None,
+            true
+        )
+        .unwrap(),
+        Step::Done(_)
+    ));
     // a command that does not discard anything needs nothing
-    assert!(matches!(k.run(&mut e, "t.nys", "nyx.project_info()", None, None, false).unwrap(), Step::Done(_)));
+    assert!(matches!(
+        k.run(&mut e, "t.nys", "nyx.project_info()", None, None, false)
+            .unwrap(),
+        Step::Done(_)
+    ));
 }
 
 #[test]
@@ -195,14 +277,29 @@ fn futures_gather_the_waits_and_the_value_is_the_value_of_the_blocking_call() {
     let r = go(&mut k, &mut e, "import asyncio\nrs = await asyncio.gather(nyx.aio.solve_run(physics='ems'), nyx.aio.solve_run(physics='ems'))\nlen(rs)").unwrap();
     assert_eq!(r, json!(2));
     // a single awaited future gives what the blocking call gives
-    let a = go(&mut k, &mut e, "r = await nyx.aio.solve_run(physics='ems')\nsorted(r.keys())").unwrap();
-    let b = go(&mut k, &mut e, "sorted(nyx.solve_run(physics='ems').keys())").unwrap();
+    let a = go(
+        &mut k,
+        &mut e,
+        "r = await nyx.aio.solve_run(physics='ems')\nsorted(r.keys())",
+    )
+    .unwrap();
+    let b = go(
+        &mut k,
+        &mut e,
+        "sorted(nyx.solve_run(physics='ems').keys())",
+    )
+    .unwrap();
     assert_eq!(a, b);
     // a failure raises at the await and the script can catch it
     let r = go(&mut k, &mut e, "try:\n    await nyx.aio.job_wait(id=987654)\n    r = 'no error'\nexcept RuntimeError as ex:\n    r = 'caught'\nr").unwrap();
     assert_eq!(r, json!("caught"));
     // an await in a script that is not a coroutine of its own also type-checks
-    k.check(&mut e, "c.nys", "import asyncio\nawait asyncio.gather(nyx.aio.solve_run(physics='ems'))").unwrap();
+    k.check(
+        &mut e,
+        "c.nys",
+        "import asyncio\nawait asyncio.gather(nyx.aio.solve_run(physics='ems'))",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -226,20 +323,38 @@ fn a_future_left_pending_has_its_job_cancelled() {
 #[test]
 fn a_worker_that_dies_is_replaced_and_the_variables_of_the_finished_scripts_are_back() {
     let mut e = Engine::new();
-    let mut k = kernel(&e, Limits { memory_bytes: 64 << 20, seconds: 20.0, ..Limits::default() });
+    let mut k = kernel(
+        &e,
+        Limits {
+            memory_bytes: 64 << 20,
+            seconds: 20.0,
+            ..Limits::default()
+        },
+    );
     go(&mut k, &mut e, "kept = 5").unwrap();
-    let err = go(&mut k, &mut e, "big = [0]\nwhile True:\n    big = big + big\n").unwrap_err();
+    let err = go(
+        &mut k,
+        &mut e,
+        "big = [0]\nwhile True:\n    big = big + big\n",
+    )
+    .unwrap_err();
     assert!(err.to_lowercase().contains("memory"), "{err}");
     assert_eq!(go(&mut k, &mut e, "kept + 1").unwrap(), json!(6));
     // the engine is the same one throughout
-    e.call("project_new", &json!({ "dim": 2, "title": "alive" })).unwrap();
+    e.call("project_new", &json!({ "dim": 2, "title": "alive" }))
+        .unwrap();
 }
 
 #[test]
 fn a_script_error_names_the_line_and_the_session_goes_on() {
     let mut e = Engine::new();
     let mut k = kernel(&e, Limits::default());
-    let err = go(&mut k, &mut e, "a = 1\nnyx.set_param(name='w', value=None)\n").unwrap_err();
+    let err = go(
+        &mut k,
+        &mut e,
+        "a = 1\nnyx.set_param(name='w', value=None)\n",
+    )
+    .unwrap_err();
     assert!(err.contains("line 2") && err.contains("set_param"), "{err}");
     assert_eq!(go(&mut k, &mut e, "a = 2\na + 1").unwrap(), json!(3));
 }
@@ -248,8 +363,18 @@ fn a_script_error_names_the_line_and_the_session_goes_on() {
 fn timeout_validation_rejects_bad_floats_and_clamps_large_durations() {
     let e = Engine::new();
     for bad in [-1.0, f64::NAN, f64::INFINITY, 1e308] {
-        let opts = Options { root: root("bad_limit"), worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))) };
-        let err = match Kernel::new(&e, Limits { seconds: bad, ..Limits::default() }, opts) {
+        let opts = Options {
+            root: root("bad_limit"),
+            worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        };
+        let err = match Kernel::new(
+            &e,
+            Limits {
+                seconds: bad,
+                ..Limits::default()
+            },
+            opts,
+        ) {
             Ok(_) => panic!("expected Limits::seconds={bad} to fail"),
             Err(err) => err,
         };
@@ -257,7 +382,13 @@ fn timeout_validation_rejects_bad_floats_and_clamps_large_durations() {
     }
 
     let mut e = Engine::new();
-    let mut k = kernel(&e, Limits { seconds: 1e10, ..Limits::default() });
+    let mut k = kernel(
+        &e,
+        Limits {
+            seconds: 1e10,
+            ..Limits::default()
+        },
+    );
     assert_eq!(go(&mut k, &mut e, "1 + 1").unwrap(), json!(2));
 
     for bad_py in ["-1.0", "float('nan')", "float('inf')", "1e308"] {
@@ -272,16 +403,41 @@ fn timeout_validation_rejects_bad_floats_and_clamps_large_durations() {
 #[test]
 fn printer_caps_multibyte_utf8_output_on_char_boundary() {
     let mut e = Engine::new();
-    let mut k = kernel(&e, Limits { output_bytes: 5, ..Limits::default() });
-    let Step::Done(o) = k.run(&mut e, "utf8.nys", "print('ééé')\nprint('abc')\n42", None, None, true).unwrap() else {
+    let mut k = kernel(
+        &e,
+        Limits {
+            output_bytes: 5,
+            ..Limits::default()
+        },
+    );
+    let Step::Done(o) = k
+        .run(
+            &mut e,
+            "utf8.nys",
+            "print('ééé')\nprint('abc')\n42",
+            None,
+            None,
+            true,
+        )
+        .unwrap()
+    else {
         panic!("expected Step::Done");
     };
     assert_eq!(o.value, json!(42));
     let total: usize = o.printed.iter().map(String::len).sum();
     assert!(total <= 5, "printed bytes exceeded cap: {:?}", o.printed);
 
-    let mut k2 = kernel(&e, Limits { output_bytes: 2, ..Limits::default() });
-    let Step::Done(o2) = k2.run(&mut e, "emoji.nys", "print('🎉')\n7", None, None, true).unwrap() else {
+    let mut k2 = kernel(
+        &e,
+        Limits {
+            output_bytes: 2,
+            ..Limits::default()
+        },
+    );
+    let Step::Done(o2) = k2
+        .run(&mut e, "emoji.nys", "print('🎉')\n7", None, None, true)
+        .unwrap()
+    else {
         panic!("expected Step::Done");
     };
     assert_eq!(o2.value, json!(7));
@@ -300,7 +456,10 @@ fn network_commands_are_refused_in_script_mode() {
         "nyx.search_remote_materials(query='silicon', live=True)",
     ] {
         let err = go(&mut k, &mut e, src).unwrap_err();
-        assert!(err.contains("refused") || err.contains("script"), "{src}: {err}");
+        assert!(
+            err.contains("refused") || err.contains("script"),
+            "{src}: {err}"
+        );
     }
 
     // Catching in Python keeps the session usable, and offline search (live=False) still works.
@@ -330,7 +489,13 @@ nyx.open_results(path="c.h5")
 "#;
     assert_eq!(
         destructive_commands(src),
-        vec!["project_new", "project_load", "remove_feature", "remove_material", "open_results"]
+        vec![
+            "project_new",
+            "project_load",
+            "remove_feature",
+            "remove_material",
+            "open_results"
+        ]
     );
     assert!(destructive_commands("def broken(:").is_empty());
 }
@@ -343,7 +508,14 @@ fn mesh_export_open_and_sweep_table_yield_running_and_dry_run_convergence_return
 
     // convergence_check(dry_run=True) returns the plan immediately without starting a job
     let Step::Done(dry) = k
-        .run(&mut e, "dry.nys", "nyx.convergence_check(physics='ems', dry_run=True)", None, Some(Duration::ZERO), true)
+        .run(
+            &mut e,
+            "dry.nys",
+            "nyx.convergence_check(physics='ems', dry_run=True)",
+            None,
+            Some(Duration::ZERO),
+            true,
+        )
         .unwrap()
     else {
         panic!("dry_run convergence_check must return immediately");
@@ -356,7 +528,16 @@ fn mesh_export_open_and_sweep_table_yield_running_and_dry_run_convergence_return
     go(&mut k, &mut e, "nyx.set_mesh(h=4e-8, adapt_scale=0.4)").unwrap();
 
     // mesh_build yields Step::Running then completes on wait
-    let first = k.run(&mut e, "mesh.nys", "nyx.mesh_build()", None, Some(Duration::ZERO), true).unwrap();
+    let first = k
+        .run(
+            &mut e,
+            "mesh.nys",
+            "nyx.mesh_build()",
+            None,
+            Some(Duration::ZERO),
+            true,
+        )
+        .unwrap();
     let Step::Running(p) = first else {
         panic!("expected mesh_build to yield Step::Running on 0ms wait");
     };
@@ -371,7 +552,16 @@ fn mesh_export_open_and_sweep_table_yield_running_and_dry_run_convergence_return
     // Solve once so export_results and open_results have a result to write and reload
     go(&mut k, &mut e, "nyx.solve_run(physics='ems')").unwrap();
 
-    let first = k.run(&mut e, "exp.nys", "nyx.export_results(path='res.h5')", None, Some(Duration::ZERO), true).unwrap();
+    let first = k
+        .run(
+            &mut e,
+            "exp.nys",
+            "nyx.export_results(path='res.h5')",
+            None,
+            Some(Duration::ZERO),
+            true,
+        )
+        .unwrap();
     let Step::Running(p) = first else {
         panic!("expected export_results to yield Step::Running on 0ms wait");
     };
@@ -383,7 +573,16 @@ fn mesh_export_open_and_sweep_table_yield_running_and_dry_run_convergence_return
     assert_eq!(done.calls, 1);
     assert!(done.value.get("path").is_some(), "{}", done.value);
 
-    let first = k.run(&mut e, "open.nys", "nyx.open_results(path='res.h5')", None, Some(Duration::ZERO), true).unwrap();
+    let first = k
+        .run(
+            &mut e,
+            "open.nys",
+            "nyx.open_results(path='res.h5')",
+            None,
+            Some(Duration::ZERO),
+            true,
+        )
+        .unwrap();
     let Step::Running(p) = first else {
         panic!("expected open_results to yield Step::Running on 0ms wait");
     };
@@ -402,17 +601,32 @@ fn mesh_export_open_and_sweep_table_yield_running_and_dry_run_convergence_return
     )
     .unwrap();
     let sweep_id = sw["sweep"].as_u64().unwrap();
-    let err = go(&mut k, &mut e, &format!("nyx.sweep_table(sweep={sweep_id}, wait_s=-1.0)")).unwrap_err();
+    let err = go(
+        &mut k,
+        &mut e,
+        &format!("nyx.sweep_table(sweep={sweep_id}, wait_s=-1.0)"),
+    )
+    .unwrap_err();
     assert!(err.contains("wait_s"), "{err}");
 
     let first = k
-        .run(&mut e, "sw.nys", &format!("nyx.sweep_table(sweep={sweep_id}, wait_s=120.0)"), None, Some(Duration::from_millis(1)), true)
+        .run(
+            &mut e,
+            "sw.nys",
+            &format!("nyx.sweep_table(sweep={sweep_id}, wait_s=120.0)"),
+            None,
+            Some(Duration::from_millis(1)),
+            true,
+        )
         .unwrap();
     let Step::Running(p) = first else {
         panic!("expected sweep_table to yield Step::Running on 1ms wait");
     };
     assert!(p.waiting.contains("sweep_table"), "{}", p.waiting);
-    assert!(k.waiting_job().is_none(), "sweep_table has no single job id");
+    assert!(
+        k.waiting_job().is_none(),
+        "sweep_table has no single job id"
+    );
     let Step::Done(done) = k.wait(&mut e, Some(Duration::from_secs(120))).unwrap() else {
         panic!("expected sweep_table to complete");
     };
@@ -431,14 +645,32 @@ fn unknown_kwarg_suggests_closest_parameter_with_did_you_mean() {
         ("nyx.call('set_param', nam='w', value=1)", "nam", "name"),
     ] {
         let err = k.check(&mut e, "lint.nys", src).unwrap_err();
-        assert!(err.contains(bad) && err.contains("did you mean") && err.contains(good), "{src}: {err}");
-        let run_err = k.run(&mut e, "lint.nys", src, None, None, true).unwrap_err();
-        assert!(run_err.contains(bad) && run_err.contains("did you mean") && run_err.contains(good), "{src}: {run_err}");
+        assert!(
+            err.contains(bad) && err.contains("did you mean") && err.contains(good),
+            "{src}: {err}"
+        );
+        let run_err = k
+            .run(&mut e, "lint.nys", src, None, None, true)
+            .unwrap_err();
+        assert!(
+            run_err.contains(bad) && run_err.contains("did you mean") && run_err.contains(good),
+            "{src}: {run_err}"
+        );
     }
 
     // **kwargs splat must not be rejected statically
-    k.check(&mut e, "splat.nys", "kw = {'name': 'w', 'value': 1}\nnyx.set_param(**kw)").unwrap();
-    k.check(&mut e, "call_splat.nys", "kw = {'name': 'w', 'value': 1}\nnyx.call('set_param', **kw)").unwrap();
+    k.check(
+        &mut e,
+        "splat.nys",
+        "kw = {'name': 'w', 'value': 1}\nnyx.set_param(**kw)",
+    )
+    .unwrap();
+    k.check(
+        &mut e,
+        "call_splat.nys",
+        "kw = {'name': 'w', 'value': 1}\nnyx.call('set_param', **kw)",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -446,10 +678,21 @@ fn case_insensitive_axis_z_passes_static_check() {
     let mut e = Engine::new();
     let mut k = kernel(&e, Limits::default());
 
-    k.check(&mut e, "axis.nys", "nyx.add_cylinder(base=[0, 0, 0], axis='z', r=1.0, h=1.0)").unwrap();
-    k.check(&mut e, "axis_pml.nys", "nyx.add_absorbing_layer(axis='z')").unwrap();
+    k.check(
+        &mut e,
+        "axis.nys",
+        "nyx.add_cylinder(base=[0, 0, 0], axis='z', r=1.0, h=1.0)",
+    )
+    .unwrap();
+    k.check(&mut e, "axis_pml.nys", "nyx.add_absorbing_layer(axis='z')")
+        .unwrap();
     // Non-literal expressions (variables, f-strings, calls) are never rejected
-    k.check(&mut e, "dyn.nys", "ax = 'z'\nnyx.add_cylinder(base=[0, 0, 0], axis=ax, r=1.0, h=1.0)").unwrap();
+    k.check(
+        &mut e,
+        "dyn.nys",
+        "ax = 'z'\nnyx.add_cylinder(base=[0, 0, 0], axis=ax, r=1.0, h=1.0)",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -460,13 +703,31 @@ fn invalid_enum_string_literal_fails_static_check() {
     for (src, bad, suggestion) in [
         ("nyx.add_physics(physics='emz')", "emz", "ems"),
         ("nyx.set_mesh(pml_mode='aut')", "aut", "auto"),
-        ("nyx.add_cylinder(base=[0, 0, 0], axis='w', r=1.0, h=1.0)", "w", "X"),
-        ("nyx.figure(physics='ems', path='out.png', plane='q')", "q", "x"),
+        (
+            "nyx.add_cylinder(base=[0, 0, 0], axis='w', r=1.0, h=1.0)",
+            "w",
+            "X",
+        ),
+        (
+            "nyx.figure(physics='ems', path='out.png', plane='q')",
+            "q",
+            "x",
+        ),
     ] {
         let err = k.check(&mut e, "enum.nys", src).unwrap_err();
-        assert!(err.contains(bad) && err.contains("did you mean") && err.contains(suggestion), "{src}: {err}");
-        let run_err = k.run(&mut e, "enum.nys", src, None, None, true).unwrap_err();
-        assert!(run_err.contains(bad) && run_err.contains("did you mean") && run_err.contains(suggestion), "{src}: {run_err}");
+        assert!(
+            err.contains(bad) && err.contains("did you mean") && err.contains(suggestion),
+            "{src}: {err}"
+        );
+        let run_err = k
+            .run(&mut e, "enum.nys", src, None, None, true)
+            .unwrap_err();
+        assert!(
+            run_err.contains(bad)
+                && run_err.contains("did you mean")
+                && run_err.contains(suggestion),
+            "{src}: {run_err}"
+        );
     }
 }
 
@@ -475,18 +736,52 @@ fn runtime_traceback_hides_prelude_and_rewrites_filename() {
     let mut e = Engine::new();
     let mut k = kernel(&e, Limits::default());
 
-    let err = go(&mut k, &mut e, "a = 1\nnyx.set_param(name='w', value=None)\n").unwrap_err();
-    assert!(!err.contains("_nyx_host"), "traceback leaked _nyx_host: {err}");
-    assert!(!err.contains("<python-input-0>"), "traceback leaked <python-input-0>: {err}");
-    assert!(!err.contains("<python-input-"), "traceback leaked <python-input-*>: {err}");
-    assert!(err.contains("t.nys"), "traceback should name active script: {err}");
-    assert!(err.contains("line 2") && err.contains("set_param") && err.contains("RuntimeError"), "{err}");
+    let err = go(
+        &mut k,
+        &mut e,
+        "a = 1\nnyx.set_param(name='w', value=None)\n",
+    )
+    .unwrap_err();
+    assert!(
+        !err.contains("_nyx_host"),
+        "traceback leaked _nyx_host: {err}"
+    );
+    assert!(
+        !err.contains("<python-input-0>"),
+        "traceback leaked <python-input-0>: {err}"
+    );
+    assert!(
+        !err.contains("<python-input-"),
+        "traceback leaked <python-input-*>: {err}"
+    );
+    assert!(
+        err.contains("t.nys"),
+        "traceback should name active script: {err}"
+    );
+    assert!(
+        err.contains("line 2") && err.contains("set_param") && err.contains("RuntimeError"),
+        "{err}"
+    );
 
     // Also through a user-defined helper function
-    let err2 = go(&mut k, &mut e, "def helper():\n    nyx.set_param(name='w', value=None)\nhelper()\n").unwrap_err();
-    assert!(!err2.contains("_nyx_host"), "traceback leaked _nyx_host: {err2}");
-    assert!(!err2.contains("<python-input-"), "traceback leaked <python-input-*>: {err2}");
-    assert!(err2.contains("t.nys") && err2.contains("helper") && err2.contains("RuntimeError"), "{err2}");
+    let err2 = go(
+        &mut k,
+        &mut e,
+        "def helper():\n    nyx.set_param(name='w', value=None)\nhelper()\n",
+    )
+    .unwrap_err();
+    assert!(
+        !err2.contains("_nyx_host"),
+        "traceback leaked _nyx_host: {err2}"
+    );
+    assert!(
+        !err2.contains("<python-input-"),
+        "traceback leaked <python-input-*>: {err2}"
+    );
+    assert!(
+        err2.contains("t.nys") && err2.contains("helper") && err2.contains("RuntimeError"),
+        "{err2}"
+    );
 }
 
 #[test]
@@ -511,9 +806,18 @@ fn kernel_extra_roots_allows_additional_roots_and_restores_prior_engine_roots() 
     .unwrap();
     k.set_extra_roots(vec![extra_root.clone()]);
 
-    let extra_file = extra_root.join("extra.nyx.json").to_string_lossy().replace('\\', "/");
-    let pre_file = pre_root.join("pre.nyx.json").to_string_lossy().replace('\\', "/");
-    let out_file = outside_root.join("out.nyx.json").to_string_lossy().replace('\\', "/");
+    let extra_file = extra_root
+        .join("extra.nyx.json")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let pre_file = pre_root
+        .join("pre.nyx.json")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let out_file = outside_root
+        .join("out.nyx.json")
+        .to_string_lossy()
+        .replace('\\', "/");
 
     go(
         &mut k,
@@ -525,13 +829,24 @@ fn kernel_extra_roots_allows_additional_roots_and_restores_prior_engine_roots() 
     .unwrap();
     assert!(main_root.join("main.nyx.json").is_file());
     assert!(extra_root.join("extra.nyx.json").is_file());
-    assert_eq!(e.path_roots(), expected_before.as_slice(), "prior engine path_roots must be restored after run");
+    assert_eq!(
+        e.path_roots(),
+        expected_before.as_slice(),
+        "prior engine path_roots must be restored after run"
+    );
 
     for bad in [&pre_file, &out_file] {
         let err = go(&mut k, &mut e, &format!("nyx.project_save(path={bad:?})")).unwrap_err();
-        assert!(err.contains("outside") || err.contains("folder"), "{bad}: {err}");
+        assert!(
+            err.contains("outside") || err.contains("folder"),
+            "{bad}: {err}"
+        );
     }
-    assert_eq!(e.path_roots(), expected_before.as_slice(), "prior engine path_roots must be restored after error");
+    assert_eq!(
+        e.path_roots(),
+        expected_before.as_slice(),
+        "prior engine path_roots must be restored after error"
+    );
 
     for d in [pre_root, main_root, extra_root, outside_root] {
         let _ = std::fs::remove_dir_all(&d);
@@ -539,10 +854,14 @@ fn kernel_extra_roots_allows_additional_roots_and_restores_prior_engine_roots() 
 }
 
 #[test]
-fn run_error_preserves_printed_lines_on_soft_and_fatal_failures_and_run_with_params_forwards_params() {
+fn run_error_preserves_printed_lines_on_soft_and_fatal_failures_and_run_with_params_forwards_params(
+) {
     let mut e = Engine::new();
     let r = root("print-err");
-    let opts = Options { root: r.clone(), worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))) };
+    let opts = Options {
+        root: r.clone(),
+        worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+    };
 
     // 1. Soft runtime error preserves earlier print() lines and call count
     let err_soft = nyx_script::host::run(
@@ -553,12 +872,26 @@ fn run_error_preserves_printed_lines_on_soft_and_fatal_failures_and_run_with_par
         &opts,
     )
     .unwrap_err();
-    assert_eq!(err_soft.printed, vec!["alpha".to_string(), "beta".to_string()]);
+    assert_eq!(
+        err_soft.printed,
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
     assert_eq!(err_soft.calls, 1);
-    assert!(err_soft.message.contains("ValueError") && err_soft.message.contains("boom"), "{err_soft}");
+    assert!(
+        err_soft.message.contains("ValueError") && err_soft.message.contains("boom"),
+        "{err_soft}"
+    );
 
     // 2. Fatal call-limit failure in Kernel::settle_session also preserves printed lines
-    let mut k = Kernel::new(&e, Limits { calls: 1, ..Limits::default() }, opts.clone()).unwrap();
+    let mut k = Kernel::new(
+        &e,
+        Limits {
+            calls: 1,
+            ..Limits::default()
+        },
+        opts.clone(),
+    )
+    .unwrap();
     let err_fatal = k
         .run(
             &mut e,

@@ -12,7 +12,10 @@ use serde_json::json;
 pub type Exit = (i32, String);
 
 fn usage(what: &str) -> Exit {
-    (2, format!("{what}\nusage: nyx api list [--json]\n       nyx api show COMMAND [--json]"))
+    (
+        2,
+        format!("{what}\nusage: nyx api list [--json]\n       nyx api show COMMAND [--json]"),
+    )
 }
 
 pub fn run(args: &[String]) -> Result<(), Exit> {
@@ -34,7 +37,15 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
             } else {
                 let width = cmds.iter().map(|c| c.name.len()).max().unwrap_or(0);
                 for c in &cmds {
-                    println!("{:<width$}  {:<9}  {}", c.name, serde_json::to_value(c.access).unwrap_or_default().as_str().unwrap_or(""), c.title);
+                    println!(
+                        "{:<width$}  {:<9}  {}",
+                        c.name,
+                        serde_json::to_value(c.access)
+                            .unwrap_or_default()
+                            .as_str()
+                            .unwrap_or(""),
+                        c.title
+                    );
                 }
             }
             Ok(())
@@ -44,7 +55,11 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
             let Some(c) = cmds.iter().find(|c| c.name == name) else {
                 let names: Vec<String> = cmds.iter().map(|c| c.name.clone()).collect();
                 let near = apiref::nearest(&names, name);
-                let hint = if near.is_empty() { "`nyx api list` lists them".to_string() } else { format!("did you mean {}?", near.join(", ")) };
+                let hint = if near.is_empty() {
+                    "`nyx api list` lists them".to_string()
+                } else {
+                    format!("did you mean {}?", near.join(", "))
+                };
                 return Err((2, format!("there is no command '{name}': {hint}")));
             };
             if json {

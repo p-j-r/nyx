@@ -16,7 +16,7 @@
 //! ([`crate::linalg::jd`]) or the contour solver (`contour::contour_eigs` under `extra-solvers`).
 
 use crate::linalg::csr::Csr;
-use crate::linalg::dense::{Dense, DenseError, hermitian_eig};
+use crate::linalg::dense::{hermitian_eig, Dense, DenseError};
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::linop::{LinearOperator, Preconditioner};
 use crate::linalg::rng::random_vector;
@@ -130,7 +130,8 @@ fn orth_column<T: Scalar>(v: &mut [T], bv: &mut [T], against: &[&Vec<(Vec<T>, Ve
         for set in against {
             for (u, bu) in set.iter() {
                 let h = dotc(bu, v); // uᴴ B v
-                for ((vi, bvi), (ui, bui)) in v.iter_mut().zip(bv.iter_mut()).zip(u.iter().zip(bu)) {
+                for ((vi, bvi), (ui, bui)) in v.iter_mut().zip(bv.iter_mut()).zip(u.iter().zip(bu))
+                {
                     *vi -= h * *ui;
                     *bvi -= h * *bui;
                 }
@@ -177,8 +178,10 @@ pub fn lobpcg<T: FaerScalar>(
     constraints: &[Vec<T>],
     opts: &LobpcgOptions,
 ) -> Result<LobpcgResult<T>, LobpcgError> {
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-    match catch_unwind(AssertUnwindSafe(|| lobpcg_inner(a, b, pc, x0, constraints, opts))) {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    match catch_unwind(AssertUnwindSafe(|| {
+        lobpcg_inner(a, b, pc, x0, constraints, opts)
+    })) {
         Ok(res) => res,
         Err(payload) => match payload.downcast::<crate::linalg::direct::SolverUnwind>() {
             Ok(su) => Err(LobpcgError::Solver(su.0)),
@@ -198,14 +201,20 @@ fn lobpcg_inner<T: FaerScalar>(
     let n = a.dim();
     let m = opts.block.max(opts.nev);
     if opts.nev == 0 || 3 * m + constraints.len() >= n {
-        return Err(LobpcgError::InvalidArgument("need nev ≥ 1 and 3·block + constraints < n"));
+        return Err(LobpcgError::InvalidArgument(
+            "need nev ≥ 1 and 3·block + constraints < n",
+        ));
     }
     if let Some(bm) = b {
         if bm.nrows() != n || bm.ncols() != n {
             return Err(LobpcgError::InvalidArgument("B dimensions must match A"));
         }
     }
-    let sign = if opts.which == LobpcgWhich::Lowest { 1.0 } else { -1.0 };
+    let sign = if opts.which == LobpcgWhich::Lowest {
+        1.0
+    } else {
+        -1.0
+    };
     // constraint basis (B-orthonormal)
     let mut cons: Vec<(Vec<T>, Vec<T>)> = Vec::new();
     for y in constraints {
@@ -247,7 +256,11 @@ fn lobpcg_inner<T: FaerScalar>(
             .zip(&ax)
             .map(|((v, _), av)| {
                 let vn = norm2(v);
-                if vn > 0.0 { (norm2(av) / vn).powi(2) } else { 0.0 }
+                if vn > 0.0 {
+                    (norm2(av) / vn).powi(2)
+                } else {
+                    0.0
+                }
             })
             .sum::<f64>()
             / (m.max(1) as f64);
@@ -305,7 +318,11 @@ fn lobpcg_inner<T: FaerScalar>(
             reason = LobpcgReason::Converged;
             break;
         }
-        let worst = active.iter().filter(|&&j| j < opts.nev).map(|&j| residual[j]).fold(0.0, f64::max);
+        let worst = active
+            .iter()
+            .filter(|&&j| j < opts.nev)
+            .map(|&j| residual[j])
+            .fold(0.0, f64::max);
         if worst < (1.0 - opts.stall_gain) * best_worst {
             best_worst = worst;
             since_improve = 0;
@@ -357,7 +374,9 @@ fn lobpcg_inner<T: FaerScalar>(
         let g = hermitise(&g, sign);
         let (w, q) = hermitian_eig(&g)?;
         // new X = S Q[:, :m], new P = (W,P part) Q[:, :m]
-        let cols: Vec<Vec<T>> = (0..m).map(|c| (0..d).map(|i| q[(i, c)]).collect()).collect();
+        let cols: Vec<Vec<T>> = (0..m)
+            .map(|c| (0..d).map(|i| q[(i, c)]).collect())
+            .collect();
         let combine = |vecs: &[&Vec<T>], coef: &[T], from: usize| -> Vec<T> {
             let mut out = vec![T::ZERO; n];
             for (k, v) in vecs.iter().enumerate().skip(from) {
@@ -368,8 +387,12 @@ fn lobpcg_inner<T: FaerScalar>(
             }
             out
         };
-        let bs_vecs: Vec<&Vec<T>> =
-            x.iter().map(|e| &e.1).chain(w_dirs.iter().map(|e| &e.1)).chain(p_new.iter().map(|e| &e.1)).collect();
+        let bs_vecs: Vec<&Vec<T>> = x
+            .iter()
+            .map(|e| &e.1)
+            .chain(w_dirs.iter().map(|e| &e.1))
+            .chain(p_new.iter().map(|e| &e.1))
+            .collect();
         let mut new_x = Vec::with_capacity(m);
         let mut new_ax = Vec::with_capacity(m);
         let mut new_p = Vec::new();
@@ -393,7 +416,12 @@ fn lobpcg_inner<T: FaerScalar>(
         ax = new_ax;
         // soft locking: only the directions of still-active columns are kept for the next iteration
         let act_after: Vec<usize> = active.clone();
-        p_dirs = new_p.into_iter().enumerate().filter(|(j, _)| act_after.contains(j)).map(|(_, p)| p).collect();
+        p_dirs = new_p
+            .into_iter()
+            .enumerate()
+            .filter(|(j, _)| act_after.contains(j))
+            .map(|(_, p)| p)
+            .collect();
         if p_dirs.is_empty() {
             p_dirs = Vec::new();
         }
@@ -418,13 +446,23 @@ fn lobpcg_inner<T: FaerScalar>(
         ));
         vectors.push(x[j].0.clone());
     }
-    Ok(LobpcgResult { values: lambda[..nev].to_vec(), vectors, residuals, iterations, reason, matvecs, active_history })
+    Ok(LobpcgResult {
+        values: lambda[..nev].to_vec(),
+        vectors,
+        residuals,
+        iterations,
+        reason,
+        matvecs,
+        active_history,
+    })
 }
 
 /// Hermitian part of `g`, with the sign flipped for "highest" so that the ascending eigenvalue order is the wanted order.
 fn hermitise<T: FaerScalar>(g: &Dense<T>, sign: f64) -> Dense<T> {
     let d = g.rows();
-    Dense::from_fn(d, d, |i, j| (g[(i, j)] + g[(j, i)].conj()).scale(0.5 * sign))
+    Dense::from_fn(d, d, |i, j| {
+        (g[(i, j)] + g[(j, i)].conj()).scale(0.5 * sign)
+    })
 }
 
 fn rotate<T: Scalar>(x: &mut [(Vec<T>, Vec<T>)], ax: &mut [Vec<T>], q: &Dense<T>, m: usize) {
@@ -471,7 +509,9 @@ mod tests {
     fn lobpcg_runs_on_matrix_free_fn_operator_with_preconditioner() {
         let n = 24usize;
         // SPD Hermitian tridiagonal operator with distinct low eigenvalues and preconditioner
-        let diag: Vec<f64> = (0..n).map(|k| 1.0 + 2.0 * (k as f64) * (k as f64) + 3.0).collect();
+        let diag: Vec<f64> = (0..n)
+            .map(|k| 1.0 + 2.0 * (k as f64) * (k as f64) + 3.0)
+            .collect();
         let diag_pc = DiagPc(diag.clone());
         let op = FnOperator::new(n, |x: &[C64], y: &mut [C64]| {
             for i in 0..n {
@@ -485,7 +525,13 @@ mod tests {
                 y[i] = s;
             }
         });
-        let opts = LobpcgOptions { nev: 3, block: 5, tol: 1e-11, max_it: 200, ..LobpcgOptions::new(3) };
+        let opts = LobpcgOptions {
+            nev: 3,
+            block: 5,
+            tol: 1e-11,
+            max_it: 200,
+            ..LobpcgOptions::new(3)
+        };
         let res = lobpcg(&op, None, Some(&diag_pc), None, &[], &opts).unwrap();
         assert_eq!(res.reason, LobpcgReason::Converged);
         assert!(res.residuals.iter().all(|&r| r <= 1e-11));
@@ -500,7 +546,12 @@ mod tests {
         }
         let (evals, _) = hermitian_eig(&h).unwrap();
         for k in 0..3 {
-            assert!((res.values[k] - evals[k]).abs() < 1e-10, "mode {k}: {} vs {}", res.values[k], evals[k]);
+            assert!(
+                (res.values[k] - evals[k]).abs() < 1e-10,
+                "mode {k}: {} vs {}",
+                res.values[k],
+                evals[k]
+            );
         }
     }
 }

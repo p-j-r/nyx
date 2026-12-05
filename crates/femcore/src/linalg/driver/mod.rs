@@ -23,15 +23,17 @@ pub use crate::linalg::direct::{FactorBackend, FactorDiagnostics, FactorStats, U
 pub use cancel::{cancel_point, catching_cancel};
 pub use dense::{dense_eigh, dense_gen_eigh, pinv_f64, svd_c64_dense, thin_svd_c64, thin_svd_f64};
 pub use direct::{
-    DirectSolveCheck, DirectSolver, backward_residual, backward_residual_many, backward_residual_with_fro,
+    backward_residual, backward_residual_many, backward_residual_with_fro, DirectSolveCheck,
+    DirectSolver,
 };
 pub use eigs::{
-    CEigPairs, EigenOptions, Pairs, Projector, STALLED, eigs_complex, eigs_complex_projected, eigs_general, eigs_near,
-    eigs_near_mixed, eigs_real_general_near, eigs_sym, eigs_sym_indefinite, eigs_quadratic_complex, lobpcg_guarded,
+    eigs_complex, eigs_complex_projected, eigs_general, eigs_near, eigs_near_mixed,
+    eigs_quadratic_complex, eigs_real_general_near, eigs_sym, eigs_sym_indefinite, lobpcg_guarded,
+    CEigPairs, EigenOptions, Pairs, Projector, STALLED,
 };
 pub use p2_ams::{
-    AmsP2, AmsP2Options, AmsP2Topology, IterativeCurlCurlOptions, IterativeShiftInvertP2, IterativeSolveReport,
-    eigs_curl_curl_p2_jd, solve_curl_curl_p2_iterative,
+    eigs_curl_curl_p2_jd, solve_curl_curl_p2_iterative, AmsP2, AmsP2Options, AmsP2Topology,
+    IterativeCurlCurlOptions, IterativeShiftInvertP2, IterativeSolveReport,
 };
 
 #[cfg(test)]
@@ -62,7 +64,9 @@ mod tests {
         assert_eq!(solver.stats().symbolic_count, 1);
         assert_eq!(solver.stats().numeric_count, 1);
 
-        let b: Vec<C64> = (0..n).map(|i| C64::new(1.0 + i as f64, -0.5 * i as f64)).collect();
+        let b: Vec<C64> = (0..n)
+            .map(|i| C64::new(1.0 + i as f64, -0.5 * i as f64))
+            .collect();
         let x1 = solver.solve(&b);
         let r1 = a1.matvec(&x1);
         for i in 0..n {
@@ -71,7 +75,11 @@ mod tests {
 
         let a2 = tridiag_c64(n, C64::new(7.5, -0.4), C64::new(-1.2, 0.1));
         solver.update_matrix(&a2).expect("first update_matrix");
-        assert_eq!(solver.stats().symbolic_count, 1, "symbolic analysis must be reused");
+        assert_eq!(
+            solver.stats().symbolic_count,
+            1,
+            "symbolic analysis must be reused"
+        );
         assert_eq!(solver.stats().numeric_count, 2);
         let x2 = solver.solve(&b);
         let r2 = a2.matvec(&x2);
@@ -81,7 +89,11 @@ mod tests {
 
         let a3 = tridiag_c64(n, C64::new(11.0, 0.9), C64::new(-0.8, -0.2));
         solver.update_matrix(&a3).expect("second update_matrix");
-        assert_eq!(solver.stats().symbolic_count, 1, "symbolic analysis must still be 1");
+        assert_eq!(
+            solver.stats().symbolic_count,
+            1,
+            "symbolic analysis must still be 1"
+        );
         assert_eq!(solver.stats().numeric_count, 3);
         let x3 = solver.solve(&b);
         let r3 = a3.matvec(&x3);
@@ -114,7 +126,10 @@ mod tests {
             for b in 0..2 {
                 let dot: C64 = u[a].iter().zip(&u[b]).map(|(x, y)| x.conj() * y).sum();
                 let target = if a == b { 1.0 } else { 0.0 };
-                assert!((dot - C64::new(target, 0.0)).norm() < 1e-12, "u_{a}^H u_{b} = {dot}");
+                assert!(
+                    (dot - C64::new(target, 0.0)).norm() < 1e-12,
+                    "u_{a}^H u_{b} = {dot}"
+                );
             }
         }
     }
@@ -124,7 +139,10 @@ mod tests {
         let a_sym = tridiag_c64(20, C64::new(4.0, 0.2), C64::new(-1.0, 0.05));
         let s_sym = DirectSolver::new(&a_sym, false).unwrap();
         assert!(
-            matches!(s_sym.stats().backend, FactorBackend::LbltAmd | FactorBackend::LbltNd),
+            matches!(
+                s_sym.stats().backend,
+                FactorBackend::LbltAmd | FactorBackend::LbltNd
+            ),
             "expected LBLT backend, got {:?}",
             s_sym.stats().backend
         );
@@ -151,7 +169,11 @@ mod tests {
             for j in 0..=i {
                 let v = ((i * 31 + j * 17 + 7) % 97) as f64 / 97.0 - 0.5;
                 let kv = if i == j { 6.0 + v } else { 0.1 * v };
-                let mv = if i == j { 3.0 + 0.1 * v.abs() } else { 0.02 * v };
+                let mv = if i == j {
+                    3.0 + 0.1 * v.abs()
+                } else {
+                    0.02 * v
+                };
                 k[i * n + j] = kv;
                 k[j * n + i] = kv;
                 m[i * n + j] = mv;
@@ -159,7 +181,10 @@ mod tests {
             }
         }
         let run_in = |nt: usize| {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(nt).build().unwrap();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(nt)
+                .build()
+                .unwrap();
             pool.install(|| {
                 let (w1, v1) = dense_eigh(&k, n).unwrap();
                 let (w2, v2) = dense_gen_eigh(&k, &m, n).unwrap();
@@ -191,8 +216,15 @@ mod tests {
         let solver_good = DirectSolver::new(&a_good, false).unwrap();
         let (x_good, chk_good) = solver_good.solve_checked(&a_good, &b);
         assert_eq!(x_good.len(), 16);
-        assert!(chk_good.algebraic_residual < 1e-13, "good residual = {:e}", chk_good.algebraic_residual);
-        assert!(chk_good.rcond_estimate.is_none(), "well-conditioned solve must skip rcond");
+        assert!(
+            chk_good.algebraic_residual < 1e-13,
+            "good residual = {:e}",
+            chk_good.algebraic_residual
+        );
+        assert!(
+            chk_good.rcond_estimate.is_none(),
+            "well-conditioned solve must skip rcond"
+        );
         assert!(chk_good.stats.symbolic_count == 1 && chk_good.stats.numeric_count == 1);
         assert!(chk_good.stats.factor_nnz > 0);
 
@@ -212,13 +244,21 @@ mod tests {
         let solver_ill = DirectSolver::new(&a_ill, false).unwrap();
         let rhs_ill = vec![1.0, 2.0, 3.0, 4.0];
         let (_, chk_ill) = solver_ill.solve_checked(&a_ill, &rhs_ill);
-        let rcond = chk_ill.rcond_estimate.expect("ill-conditioned matrix must trigger dynamic rcond");
-        assert!(rcond > 0.0 && rcond < 1e-10, "expected tiny rcond, got {rcond:e}");
+        let rcond = chk_ill
+            .rcond_estimate
+            .expect("ill-conditioned matrix must trigger dynamic rcond");
+        assert!(
+            rcond > 0.0 && rcond < 1e-10,
+            "expected tiny rcond, got {rcond:e}"
+        );
 
         let mut solver_pencil = DirectSolver::new(&a_ill, false).unwrap();
         solver_pencil.set_shift_invert_pencil(true);
         let (_, chk_pencil) = solver_pencil.solve_checked(&a_ill, &rhs_ill);
-        assert!(chk_pencil.rcond_estimate.is_none(), "shift-invert pencil must skip rcond");
+        assert!(
+            chk_pencil.rcond_estimate.is_none(),
+            "shift-invert pencil must skip rcond"
+        );
     }
 
     #[test]
@@ -233,9 +273,23 @@ mod tests {
         let m = RCsr::from_triplets(20, 20, &m_trips).unwrap();
         let pairs = eigs_sym(&a, &m, -0.5, 3, &EigOpts::default(), None).unwrap();
         assert!(pairs.converged);
-        assert!(pairs.values[0].abs() < 1e-12, "expected zero mode, got {:?}", pairs.values);
-        assert!(pairs.residuals[0].is_finite() && pairs.residuals[0] <= 1.0, "zero-mode res={:?}", pairs.residuals);
-        assert!(pairs.residuals[1..].iter().all(|&r| r.is_finite() && r < 1e-9), "residuals={:?}", pairs.residuals);
+        assert!(
+            pairs.values[0].abs() < 1e-12,
+            "expected zero mode, got {:?}",
+            pairs.values
+        );
+        assert!(
+            pairs.residuals[0].is_finite() && pairs.residuals[0] <= 1.0,
+            "zero-mode res={:?}",
+            pairs.residuals
+        );
+        assert!(
+            pairs.residuals[1..]
+                .iter()
+                .all(|&r| r.is_finite() && r < 1e-9),
+            "residuals={:?}",
+            pairs.residuals
+        );
         assert!(pairs.matvecs > 0);
 
         let ac = CCsr::from_triplets(
@@ -249,7 +303,11 @@ mod tests {
         let mc = CCsr::identity(20);
         let cp = eigs_complex_projected(&ac, &mc, C64::new(90.0, 0.0), 3, 1e-10, 20, None).unwrap();
         assert!(cp.converged);
-        assert!(cp.residuals.iter().all(|&r| r.is_finite() && r < 1e-9), "complex residuals={:?}", cp.residuals);
+        assert!(
+            cp.residuals.iter().all(|&r| r.is_finite() && r < 1e-9),
+            "complex residuals={:?}",
+            cp.residuals
+        );
         assert!(cp.matvecs > 0);
 
         let mut kt = Vec::new();
@@ -283,7 +341,11 @@ mod tests {
         let gp = eigs_real_general_near(&a_gen, &b_gen, 4.0, 2, &EigenOptions::default()).unwrap();
         assert!(gp.converged);
         assert_eq!(gp.residuals.len(), 2);
-        assert!(gp.residuals.iter().all(|&r| r.is_finite() && r < 1e-8), "gen residuals={:?}", gp.residuals);
+        assert!(
+            gp.residuals.iter().all(|&r| r.is_finite() && r < 1e-8),
+            "gen residuals={:?}",
+            gp.residuals
+        );
     }
 
     #[test]
@@ -319,9 +381,23 @@ mod tests {
     fn eigs_near_exact_eigenvalue_shift_unshifts_with_effective_factor_sigma() {
         let a13 = crate::linalg::csr::laplacian_1d(13).to_complex();
         let b13 = CCsr::identity(13);
-        let p = eigs_near(&a13, &b13, C64::new(2.0, 0.0), 1, Symmetry::General, Definiteness::General, &EigenOptions::default(), None).unwrap();
+        let p = eigs_near(
+            &a13,
+            &b13,
+            C64::new(2.0, 0.0),
+            1,
+            Symmetry::General,
+            Definiteness::General,
+            &EigenOptions::default(),
+            None,
+        )
+        .unwrap();
         assert!(p.converged);
-        assert!((p.values[0] - C64::new(2.0, 0.0)).norm() < 1e-11, "exact eigenvalue biased by shift perturbation: {:?}", p.values[0]);
+        assert!(
+            (p.values[0] - C64::new(2.0, 0.0)).norm() < 1e-11,
+            "exact eigenvalue biased by shift perturbation: {:?}",
+            p.values[0]
+        );
         assert!(p.residuals[0] < 1e-11, "residual={:?}", p.residuals[0]);
     }
 
@@ -330,7 +406,9 @@ mod tests {
         let ac = CCsr::from_triplets(
             30,
             30,
-            &(0..30).map(|i| (i, i, C64::new(((i + 1) as f64) * 100.0, 0.5))).collect::<Vec<_>>(),
+            &(0..30)
+                .map(|i| (i, i, C64::new(((i + 1) as f64) * 100.0, 0.5)))
+                .collect::<Vec<_>>(),
         )
         .unwrap();
         let mc = CCsr::identity(30);
@@ -342,12 +420,7 @@ mod tests {
     #[test]
     fn thin_svd_and_pinv_f64_handle_rank_deficient_rectangular_matrices() {
         // 4 x 3 rank-2 matrix: col 2 == col 0 + 2 * col 1
-        let a = vec![
-            1.0, 0.0, 1.0,
-            0.0, 1.0, 2.0,
-            2.0, -1.0, 0.0,
-            1.0, 1.0, 3.0,
-        ];
+        let a = vec![1.0, 0.0, 1.0, 0.0, 1.0, 2.0, 2.0, -1.0, 0.0, 1.0, 1.0, 3.0];
         let (s, u, vt) = thin_svd_f64(&a, 4, 3).unwrap();
         assert_eq!(s.len(), 3);
         assert!(s[0] >= s[1] && s[1] > 0.5 && s[2].abs() < 1e-13, "s={s:?}");
@@ -373,7 +446,10 @@ mod tests {
         for i in 0..4 {
             for j in 0..3 {
                 let v: f64 = (0..4).map(|k| aap[i * 4 + k] * a[k * 3 + j]).sum();
-                assert!((v - a[i * 3 + j]).abs() < 1e-12, "A A^+ A mismatch at ({i},{j})");
+                assert!(
+                    (v - a[i * 3 + j]).abs() < 1e-12,
+                    "A A^+ A mismatch at ({i},{j})"
+                );
             }
         }
         // Determinism across repeated calls
@@ -388,7 +464,10 @@ mod tests {
         let rect = Dense::from_fn(4, 3, |r, c| {
             let rf = (r as f64) + 1.0;
             let cf = (c as f64) + 0.5;
-            C64::new((rf * 0.7 - cf * 0.3).cos() + 0.4 * rf, (rf * cf * 0.9).sin() - 0.2 * cf)
+            C64::new(
+                (rf * 0.7 - cf * 0.3).cos() + 0.4 * rf,
+                (rf * cf * 0.9).sin() - 0.2 * cf,
+            )
         });
         let (u, s, v) = svd_c64_dense(&rect).unwrap();
         assert_eq!(u.rows(), 4);
@@ -404,8 +483,14 @@ mod tests {
         for i in 0..3 {
             for j in 0..3 {
                 let target = if i == j { 1.0 } else { 0.0 };
-                assert!((uh_u[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13, "U^H U ({i},{j})");
-                assert!((vh_v[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13, "V^H V ({i},{j})");
+                assert!(
+                    (uh_u[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13,
+                    "U^H U ({i},{j})"
+                );
+                assert!(
+                    (vh_v[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13,
+                    "V^H V ({i},{j})"
+                );
             }
         }
 
@@ -414,13 +499,19 @@ mod tests {
         let rec = u_s.matmul(&v.adjoint());
         for r in 0..4 {
             for c in 0..3 {
-                assert!((rec[(r, c)] - rect[(r, c)]).norm() < 1e-13, "rect reconstruct({r},{c})");
+                assert!(
+                    (rec[(r, c)] - rect[(r, c)]).norm() < 1e-13,
+                    "rect reconstruct({r},{c})"
+                );
             }
         }
 
         // Polar factor U_pol = V * U^H maximizes Re Tr(A * U_pol) on a invertible complex 3x3 matrix.
         let sq = Dense::from_fn(3, 3, |r, c| {
-            C64::new(((r * 3 + c) as f64 + 1.0) * 0.25, ((r as f64) - (c as f64)) * 0.6)
+            C64::new(
+                ((r * 3 + c) as f64 + 1.0) * 0.25,
+                ((r as f64) - (c as f64)) * 0.6,
+            )
         });
         let (usq, ssq, vsq) = svd_c64_dense(&sq).unwrap();
         let polar = vsq.matmul(&usq.adjoint());
@@ -428,14 +519,20 @@ mod tests {
         for i in 0..3 {
             for j in 0..3 {
                 let target = if i == j { 1.0 } else { 0.0 };
-                assert!((prod[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13, "polar unitary ({i},{j})");
+                assert!(
+                    (prod[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13,
+                    "polar unitary ({i},{j})"
+                );
             }
         }
         // S * polar == U diag(s) U^H is Hermitian positive-semidefinite with eigenvalues == singular values
         let psd = sq.matmul(&polar);
         for i in 0..3 {
             for j in 0..3 {
-                assert!((psd[(i, j)] - psd[(j, i)].conj()).norm() < 1e-13, "S * F hermitian ({i},{j})");
+                assert!(
+                    (psd[(i, j)] - psd[(j, i)].conj()).norm() < 1e-13,
+                    "S * F hermitian ({i},{j})"
+                );
             }
         }
         let tr_re: f64 = (0..3).map(|i| psd[(i, i)].re).sum();
@@ -454,7 +551,11 @@ mod tests {
         fn set_shift(&mut self, _sigma: C64) -> Result<(), crate::linalg::direct::SolverError> {
             Ok(())
         }
-        fn solve_block_in_place(&self, _rhs: &mut [C64], _nrhs: usize) -> Result<(), crate::linalg::direct::SolverError> {
+        fn solve_block_in_place(
+            &self,
+            _rhs: &mut [C64],
+            _nrhs: usize,
+        ) -> Result<(), crate::linalg::direct::SolverError> {
             Err(crate::linalg::direct::SolverError::Singular)
         }
         fn stats(&self) -> FactorStats {
@@ -477,10 +578,12 @@ mod tests {
 
     #[test]
     fn try_solve_and_operator_unwinds_return_err_without_panicking() {
-        use crate::linalg::direct::{ShiftInvertOperator, ShiftedFactorization, ShiftedSolvePreconditioner, SolverError};
-        use crate::linalg::eps::{EpsError, EpsOptions, krylov_schur};
-        use crate::linalg::jd::{JdError, JdOptions, jacobi_davidson};
-        use crate::linalg::lobpcg::{LobpcgError, LobpcgOptions, lobpcg};
+        use crate::linalg::direct::{
+            ShiftInvertOperator, ShiftedFactorization, ShiftedSolvePreconditioner, SolverError,
+        };
+        use crate::linalg::eps::{krylov_schur, EpsError, EpsOptions};
+        use crate::linalg::jd::{jacobi_davidson, JdError, JdOptions};
+        use crate::linalg::lobpcg::{lobpcg, LobpcgError, LobpcgOptions};
         use crate::linalg::mixed::MixedPrecisionLu;
 
         // 1. Singular matrix rejected directly at `new` / `new_mixed` / `set_shift` (never Empty Ok).
@@ -492,14 +595,22 @@ mod tests {
 
         // Subnormal/underflowing pivot in f32 (`1e-40_f64 as f32 == 0.0_f32`) fails f32 LU probe and falls back
         // immediately to double-precision `ShiftedFactorization` inside `set_shift` (never leaving `MixedState::Empty`):
-        let underflow_f32 = RCsr::from_triplets(3, 3, &[(0, 0, 1e-40), (1, 1, 2.0), (2, 2, 3.0)]).unwrap();
+        let underflow_f32 =
+            RCsr::from_triplets(3, 3, &[(0, 0, 1e-40), (1, 1, 2.0), (2, 2, 3.0)]).unwrap();
         let mut mixed_fb = MixedPrecisionLu::new(&underflow_f32, None).unwrap();
         mixed_fb.set_shift(0.0).unwrap();
-        assert!(!mixed_fb.low_factor_active(), "MixedState::Empty/Low must immediately fall back to Exact in set_shift");
+        assert!(
+            !mixed_fb.low_factor_active(),
+            "MixedState::Empty/Low must immediately fall back to Exact in set_shift"
+        );
         assert_eq!(mixed_fb.mixed_stats().low_factor_failures, 1);
         let mut rhs_fb = vec![1e-40, 4.0, 9.0];
         mixed_fb.solve_block_in_place(&mut rhs_fb, 1).unwrap();
-        assert!((rhs_fb[0] - 1.0).abs() < 1e-12 && (rhs_fb[1] - 2.0).abs() < 1e-12 && (rhs_fb[2] - 3.0).abs() < 1e-12);
+        assert!(
+            (rhs_fb[0] - 1.0).abs() < 1e-12
+                && (rhs_fb[1] - 2.0).abs() < 1e-12
+                && (rhs_fb[2] - 3.0).abs() < 1e-12
+        );
 
         // 2. DirectSolver::try_solve, try_solve_checked, try_solve_many_checked
         let a = crate::linalg::csr::laplacian_1d(12);
@@ -507,10 +618,15 @@ mod tests {
         let b = vec![1.0; 12];
         let (x, chk) = solver.try_solve_checked(&a, &b).unwrap();
         assert!(chk.algebraic_residual < 1e-13);
-        let (xs, chk_m) = solver.try_solve_many_checked(&a, &[b.clone(), vec![2.0; 12]]).unwrap();
+        let (xs, chk_m) = solver
+            .try_solve_many_checked(&a, &[b.clone(), vec![2.0; 12]])
+            .unwrap();
         assert_eq!(xs[0], x);
         assert!(chk_m.algebraic_residual < 1e-13);
-        assert!(solver.try_solve(&[1.0; 5]).is_err(), "mismatched RHS length must return Err");
+        assert!(
+            solver.try_solve(&[1.0; 5]).is_err(),
+            "mismatched RHS length must return Err"
+        );
 
         // 3. Unfactored / failing ShiftedSolver inside ShiftInvertOperator, ShiftedSolvePreconditioner, JD, LOBPCG, Krylov-Schur
         let ac = crate::linalg::csr::laplacian_1d(30).to_complex();
@@ -522,11 +638,19 @@ mod tests {
 
         let fail_solver = FailingShiftedSolver { n: 30 };
         let pc_fail = ShiftedSolvePreconditioner::new(&fail_solver);
-        let jd_err = jacobi_davidson(&ac, None, &pc_fail, None, &JdOptions::new(2, C64::new(1.0, 0.0), true)).unwrap_err();
+        let jd_err = jacobi_davidson(
+            &ac,
+            None,
+            &pc_fail,
+            None,
+            &JdOptions::new(2, C64::new(1.0, 0.0), true),
+        )
+        .unwrap_err();
         assert_eq!(jd_err, JdError::Solver(SolverError::Singular));
         assert_eq!(pc_fail.last_error(), Some(SolverError::Singular));
 
-        let lob_err = lobpcg(&ac, None, Some(&pc_fail), None, &[], &LobpcgOptions::new(2)).unwrap_err();
+        let lob_err =
+            lobpcg(&ac, None, Some(&pc_fail), None, &[], &LobpcgOptions::new(2)).unwrap_err();
         assert_eq!(lob_err, LobpcgError::Solver(SolverError::Singular));
 
         // 4. ParShiftInvert sequential & parallel error propagation via `eigs_near_with_solver_diag`
@@ -538,7 +662,10 @@ mod tests {
             2,
             Symmetry::General,
             Definiteness::General,
-            &EigenOptions { par_solve_min_n: 1, ..Default::default() },
+            &EigenOptions {
+                par_solve_min_n: 1,
+                ..Default::default()
+            },
             None,
         );
         assert!(err_seq.is_err());
@@ -550,12 +677,29 @@ mod tests {
         // 1. Real Hermitian SPD B (`dense_gen_eigh` path): n = 5, nev = 5 (nev == n) and n = 6, nev = 4 (n < nev + block + 1)
         let a5 = crate::linalg::csr::laplacian_1d(5);
         let b5 = crate::linalg::csr::mass_1d(5, 1.0);
-        let p5 = eigs_near(&a5, &b5, 2.0, 5, Symmetry::Hermitian, Definiteness::General, &EigenOptions::default(), None).unwrap();
+        let p5 = eigs_near(
+            &a5,
+            &b5,
+            2.0,
+            5,
+            Symmetry::Hermitian,
+            Definiteness::General,
+            &EigenOptions::default(),
+            None,
+        )
+        .unwrap();
         assert!(p5.converged);
         assert_eq!(p5.values.len(), 5);
-        assert!(p5.residuals.iter().all(|&r| r < 1e-12), "residuals={:?}", p5.residuals);
+        assert!(
+            p5.residuals.iter().all(|&r| r < 1e-12),
+            "residuals={:?}",
+            p5.residuals
+        );
         // Nearest to sigma = 2.0 first
-        assert!(p5.values.windows(2).all(|w| (w[0].re - 2.0).abs() <= (w[1].re - 2.0).abs() + 1e-12));
+        assert!(p5
+            .values
+            .windows(2)
+            .all(|w| (w[0].re - 2.0).abs() <= (w[1].re - 2.0).abs() + 1e-12));
         // B-orthonormality
         for (i, vi) in p5.vectors.iter().enumerate() {
             let bi = b5.matvec(vi);
@@ -569,7 +713,16 @@ mod tests {
         // 2. Mixed-precision small-n fallback: n = 6, nev = 4 (6 < 4 + 4 + 1)
         let a6 = crate::linalg::csr::laplacian_1d(6);
         let b6 = RCsr::identity(6);
-        let pm = eigs_near_mixed(&a6, &b6, 1.5, 4, Symmetry::Hermitian, &EigenOptions::default(), None).unwrap();
+        let pm = eigs_near_mixed(
+            &a6,
+            &b6,
+            1.5,
+            4,
+            Symmetry::Hermitian,
+            &EigenOptions::default(),
+            None,
+        )
+        .unwrap();
         assert!(pm.converged && pm.values.len() == 4);
         assert!(pm.residuals.iter().all(|&r| r < 1e-12));
 
@@ -579,7 +732,8 @@ mod tests {
             gt.push((k, k, 8.0 + k as f64));
         }
         let ag = RCsr::from_triplets(6, 6, &gt).unwrap();
-        let pg = eigs_real_general_near(&ag, &RCsr::identity(6), 11.2, 4, &EigenOptions::default()).unwrap();
+        let pg = eigs_real_general_near(&ag, &RCsr::identity(6), 11.2, 4, &EigenOptions::default())
+            .unwrap();
         assert!(pg.converged && pg.values.len() == 4);
         assert!((pg.values[0].re - 11.0).abs() < 1e-12 && (pg.values[1].re - 12.0).abs() < 1e-12);
         assert!(pg.residuals.iter().all(|&r| r < 1e-12));
@@ -609,7 +763,11 @@ mod tests {
         assert!((pq.values[0] - lp).norm() < 1e-11 && (pq.values[1] - lp).norm() < 1e-11);
         assert!((pq.values[2] - C64::new(4.0, 0.0)).norm() < 1e-11);
         assert!((pq.values[3] - lin_root).norm() < 1e-11);
-        assert!(pq.residuals.iter().all(|&r| r < 1e-11), "qep residuals={:?}", pq.residuals);
+        assert!(
+            pq.residuals.iter().all(|&r| r < 1e-11),
+            "qep residuals={:?}",
+            pq.residuals
+        );
 
         // 5. n > 256 with oversized block shrinks block automatically instead of failing
         let n_big = 260;
@@ -622,7 +780,10 @@ mod tests {
             3,
             Symmetry::Hermitian,
             Definiteness::PositiveDefinite,
-            &EigenOptions { block: 258, ..Default::default() },
+            &EigenOptions {
+                block: 258,
+                ..Default::default()
+            },
             None,
         )
         .unwrap();
@@ -635,11 +796,34 @@ mod tests {
         // only 1 finite eigenvalue exists (lambda = 5.0), while 19 modes have B x = 0 (theta = 0).
         // Requesting nev = 3 must NEVER report converged = true when values.len() < 3!
         let n = 20;
-        let a = RCsr::from_triplets(n, n, &(0..n).map(|i| (i, i, 5.0 + i as f64)).collect::<Vec<_>>()).unwrap();
+        let a = RCsr::from_triplets(
+            n,
+            n,
+            &(0..n).map(|i| (i, i, 5.0 + i as f64)).collect::<Vec<_>>(),
+        )
+        .unwrap();
         let b = RCsr::from_triplets(n, n, &[(0, 0, 1.0)]).unwrap();
-        let p = eigs_near(&a, &b, 0.0, 3, Symmetry::Hermitian, Definiteness::PositiveDefinite, &EigenOptions::default(), None).unwrap();
-        assert!(p.values.len() < 3, "expected < 3 finite eigenvalues, got {:?}", p.values);
-        assert!(!p.converged, "H2-1: converged must be false when values.len() ({}) < nev (3)", p.values.len());
+        let p = eigs_near(
+            &a,
+            &b,
+            0.0,
+            3,
+            Symmetry::Hermitian,
+            Definiteness::PositiveDefinite,
+            &EigenOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            p.values.len() < 3,
+            "expected < 3 finite eigenvalues, got {:?}",
+            p.values
+        );
+        assert!(
+            !p.converged,
+            "H2-1: converged must be false when values.len() ({}) < nev (3)",
+            p.values.len()
+        );
     }
 
     #[test]
@@ -660,14 +844,26 @@ mod tests {
 
         let ps = eigs_sym(&k_free, &m_id, -1.0, 3, &EigOpts::default(), None).unwrap();
         assert!(ps.converged);
-        assert!(ps.values[0].abs() < 1e-8, "expected rigid-body zero mode, got {}", ps.values[0]);
-        assert!(ps.residuals[0] < 1e-12, "H3-3: zero-mode residual must be ~1e-15, got {:e}", ps.residuals[0]);
+        assert!(
+            ps.values[0].abs() < 1e-8,
+            "expected rigid-body zero mode, got {}",
+            ps.values[0]
+        );
+        assert!(
+            ps.residuals[0] < 1e-12,
+            "H3-3: zero-mode residual must be ~1e-15, got {:e}",
+            ps.residuals[0]
+        );
         assert!(ps.residuals[1] < 1e-10 && ps.residuals[2] < 1e-10);
 
         let pl = lobpcg_guarded(&k_free, &m_id, 2, 2, &|r| r.to_vec(), 1e-10, 400, false).unwrap();
         assert!(pl.converged);
         assert!(pl.values[0].abs() < 1e-7);
-        assert!(pl.residuals[0] < 1e-11, "H3-3 LOBPCG zero-mode residual must be tiny, got {:e}", pl.residuals[0]);
+        assert!(
+            pl.residuals[0] < 1e-11,
+            "H3-3 LOBPCG zero-mode residual must be tiny, got {:e}",
+            pl.residuals[0]
+        );
 
         // 2. Soft flexural mode (`lambda_0 = 1.0` while `||K||_F ~ 1e7`, so `1.0 / 1e7 = 1e-7 > 1e-10`):
         //    Check via dense_eigs_near / eigs_sym and verify a corrupted soft vector is NOT masked by ||K||_F!
@@ -684,10 +880,18 @@ mod tests {
         x_bad[1] = 1e-6;
         let ax_bad = k_soft.matvec(&x_bad);
         let r_norm = ((ax_bad[0] - x_bad[0]).powi(2) + (ax_bad[1] - x_bad[1]).powi(2)).sqrt();
-        let vec_denom = crate::linalg::vecops::norm2(&ax_bad) + crate::linalg::vecops::norm2(&x_bad);
-        let rg_scale = (k_soft.frobenius() + m_soft.frobenius()) * crate::linalg::vecops::norm2(&x_bad);
-        assert!(vec_denom >= 1e-10 * rg_scale, "soft mode must stay in vectorwise regime");
-        assert!(r_norm / vec_denom > 0.5, "corrupted soft mode must report O(1) residual");
+        let vec_denom =
+            crate::linalg::vecops::norm2(&ax_bad) + crate::linalg::vecops::norm2(&x_bad);
+        let rg_scale =
+            (k_soft.frobenius() + m_soft.frobenius()) * crate::linalg::vecops::norm2(&x_bad);
+        assert!(
+            vec_denom >= 1e-10 * rg_scale,
+            "soft mode must stay in vectorwise regime"
+        );
+        assert!(
+            r_norm / vec_denom > 0.5,
+            "corrupted soft mode must report O(1) residual"
+        );
     }
 
     #[test]
@@ -704,25 +908,37 @@ mod tests {
         // Hit an interior eigenvalue right on the nose (and within 1e-16 so unperturbed LU has th_0 / th_1 > 1e14!)
         for &sigma in &[exact[5], exact[5] * (1.0 + 1e-16)] {
             let run_in = |nt: usize| {
-                rayon::ThreadPoolBuilder::new().num_threads(nt).build().unwrap().install(|| {
-                    eigs_near(
-                        &a,
-                        &b,
-                        sigma,
-                        4,
-                        Symmetry::Hermitian,
-                        Definiteness::General,
-                        &EigenOptions::default(),
-                        None,
-                    )
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(nt)
+                    .build()
                     .unwrap()
-                })
+                    .install(|| {
+                        eigs_near(
+                            &a,
+                            &b,
+                            sigma,
+                            4,
+                            Symmetry::Hermitian,
+                            Definiteness::General,
+                            &EigenOptions::default(),
+                            None,
+                        )
+                        .unwrap()
+                    })
             };
             let p1 = run_in(1);
             let p4 = run_in(4);
-            assert!(p1.converged, "O1-1 must converge at sigma={sigma:e}, got {:?}", p1.values);
+            assert!(
+                p1.converged,
+                "O1-1 must converge at sigma={sigma:e}, got {:?}",
+                p1.values
+            );
             assert_eq!(p1.values.len(), 4);
-            assert!(p1.residuals.iter().all(|&r| r < 1e-8), "residuals={:?}", p1.residuals);
+            assert!(
+                p1.residuals.iter().all(|&r| r < 1e-8),
+                "residuals={:?}",
+                p1.residuals
+            );
 
             let mut want = exact.clone();
             want.sort_by(|x, y| (x - sigma).abs().total_cmp(&(y - sigma).abs()));
@@ -755,9 +971,21 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(p_si.converged && p_si.values.len() == 4, "SI outlier detune failed: {:?}", p_si.values);
-        assert!((p_si.values[0].re - 2.0e7).abs() < 1e-4, "nearest mode must be 2e7, got {}", p_si.values[0].re);
-        assert!(p_si.residuals.iter().all(|&r| r < 1e-10), "SI residuals={:?}", p_si.residuals);
+        assert!(
+            p_si.converged && p_si.values.len() == 4,
+            "SI outlier detune failed: {:?}",
+            p_si.values
+        );
+        assert!(
+            (p_si.values[0].re - 2.0e7).abs() < 1e-4,
+            "nearest mode must be 2e7, got {}",
+            p_si.values[0].re
+        );
+        assert!(
+            p_si.residuals.iter().all(|&r| r < 1e-10),
+            "SI residuals={:?}",
+            p_si.residuals
+        );
 
         // Also test doubly-degenerate eigenvalue hit on 2D Laplacian (10 x 10, n = 100)
         let a2d = crate::linalg::csr::laplacian_2d(10, 10);
@@ -780,7 +1008,14 @@ mod tests {
         assert!(p_deg.converged && p_deg.values.len() == 4);
         assert!((p_deg.values[0].re - (l1 + l2)).abs() < 1e-10);
         assert!((p_deg.values[1].re - (l1 + l2)).abs() < 1e-10);
-        let dot01: f64 = p_deg.vectors[0].iter().zip(&p_deg.vectors[1]).map(|(x, y)| x * y).sum();
-        assert!(dot01.abs() < 1e-7, "degenerate eigenvectors must be orthogonal, got dot={dot01:e}");
+        let dot01: f64 = p_deg.vectors[0]
+            .iter()
+            .zip(&p_deg.vectors[1])
+            .map(|(x, y)| x * y)
+            .sum();
+        assert!(
+            dot01.abs() < 1e-7,
+            "degenerate eigenvectors must be orthogonal, got dot={dot01:e}"
+        );
     }
 }

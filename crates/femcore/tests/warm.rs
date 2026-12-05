@@ -29,7 +29,15 @@ fn identity(n: usize) -> Csr<f64> {
 
 fn solve(shift: f64) -> femcore::linalg::driver::EigPairs {
     let n = 1500;
-    eigs_sym_indefinite(&operator(n, shift), &identity(n), 0.002, 5, &EigOpts::default(), None).unwrap()
+    eigs_sym_indefinite(
+        &operator(n, shift),
+        &identity(n),
+        0.002,
+        5,
+        &EigOpts::default(),
+        None,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -59,14 +67,23 @@ fn the_previous_modes_as_a_start_give_the_same_modes_in_fewer_iterations() {
         let _g = warm::install(&second);
         solve(0.02)
     };
-    assert!(second.was_used(), "the second solve started from the first's modes");
+    assert!(
+        second.was_used(),
+        "the second solve started from the first's modes"
+    );
     let warm_iterations = second.calls()[0].iterations;
     let cold_values = solve(0.02);
     assert_eq!(warm_values.values.len(), cold_values.values.len());
     for (a, b) in warm_values.values.iter().zip(&cold_values.values) {
-        assert!((a - b).abs() <= 1e-8 * b.abs().max(1e-12), "{a} against {b}");
+        assert!(
+            (a - b).abs() <= 1e-8 * b.abs().max(1e-12),
+            "{a} against {b}"
+        );
     }
-    assert!(warm_iterations < cold_iterations, "{warm_iterations} restarts warm, {cold_iterations} cold");
+    assert!(
+        warm_iterations < cold_iterations,
+        "{warm_iterations} restarts warm, {cold_iterations} cold"
+    );
 }
 
 #[test]
@@ -74,7 +91,15 @@ fn a_start_of_another_size_or_count_is_a_cold_start_and_not_an_error() {
     let small = Warm::new(vec![]);
     {
         let _g = warm::install(&small);
-        eigs_sym_indefinite(&operator(900, 0.0), &identity(900), 0.002, 5, &EigOpts::default(), None).unwrap();
+        eigs_sym_indefinite(
+            &operator(900, 0.0),
+            &identity(900),
+            0.002,
+            5,
+            &EigOpts::default(),
+            None,
+        )
+        .unwrap();
     }
     let w = Warm::new(small.output());
     let _g = warm::install(&w);

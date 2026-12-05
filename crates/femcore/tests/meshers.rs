@@ -4,12 +4,12 @@
 //! and conservation figures are recomputed here from the output coordinates, independently of
 //! the code under test.
 
-use femcore::adapt::drive::{AdaptOptions, adapt2, adapt2_with};
+use femcore::adapt::drive::{adapt2, adapt2_with, AdaptOptions};
 use femcore::adapt::field::{BackgroundMetric2, MetricField};
-use femcore::adapt::geom::{PolylineGeometry, circle_projector};
+use femcore::adapt::geom::{circle_projector, PolylineGeometry};
 use femcore::adapt::metric::*;
-use femcore::mesh::fixtures::{Field, Gaussian, box_tri, rect_tri, side_label};
 use femcore::adapt::work::SimplexMesh;
+use femcore::mesh::fixtures::{box_tri, rect_tri, side_label, Field, Gaussian};
 use femcore::mesh::quality::{edge_stats, mesh_quality};
 
 fn iso(h: f64) -> impl Fn(&[f64; 2]) -> Sym<2> + Sync {
@@ -28,7 +28,10 @@ fn side_length(m: &SimplexMesh<2>, label: i32) -> f64 {
 }
 
 fn label_area(m: &SimplexMesh<2>, label: i32) -> f64 {
-    (0..m.n_cells()).filter(|&c| m.cell_label[c] == label).map(|c| m.measure(c)).sum()
+    (0..m.n_cells())
+        .filter(|&c| m.cell_label[c] == label)
+        .map(|c| m.measure(c))
+        .sum()
 }
 
 fn report(name: &str, a: &femcore::adapt::drive::Adapted) {
@@ -56,7 +59,10 @@ fn uniform_refinement_of_a_coarse_mesh() {
     report("uniform h=0.05", &a);
     let expected = 1.0 / (unit_simplex_measure(2) * h * h);
     let n = a.mesh.n_cells() as f64;
-    assert!(n > 0.8 * expected && n < 1.25 * expected, "{n} vs {expected}");
+    assert!(
+        n > 0.8 * expected && n < 1.25 * expected,
+        "{n} vs {expected}"
+    );
     let e = edge_stats(&a.mesh, Some(&a.metrics));
     assert!(e.in_band > 0.85, "in-band {}", e.in_band);
     assert!(mesh_quality(&a.mesh, Some(&a.metrics)).min > 0.3);
@@ -70,7 +76,11 @@ fn uniform_refinement_of_a_coarse_mesh() {
     for c in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
         assert!(a.mesh.points.contains(&c));
     }
-    assert!(a.mesh.points.iter().all(|p| (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1])));
+    assert!(a
+        .mesh
+        .points
+        .iter()
+        .all(|p| (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1])));
 }
 
 #[test]
@@ -81,7 +91,10 @@ fn coarsening_of_a_fine_mesh() {
     report("coarsen to h=0.1", &a);
     let expected = 1.0 / (unit_simplex_measure(2) * h * h);
     let n = a.mesh.n_cells() as f64;
-    assert!(n > 0.7 * expected && n < 1.5 * expected, "{n} vs {expected}");
+    assert!(
+        n > 0.7 * expected && n < 1.5 * expected,
+        "{n} vs {expected}"
+    );
     assert!(edge_stats(&a.mesh, Some(&a.metrics)).in_band > 0.8);
     assert!((a.mesh.total_measure() - 1.0).abs() < 1e-12);
 }
@@ -120,11 +133,19 @@ fn anisotropic_boundary_layer() {
         .sum();
     let expected = integral / unit_simplex_measure(2);
     let n = a.mesh.n_cells() as f64;
-    assert!(n > 0.7 * expected && n < 1.4 * expected, "{n} vs {expected}");
+    assert!(
+        n > 0.7 * expected && n < 1.4 * expected,
+        "{n} vs {expected}"
+    );
     // elements near the wall are flat: their x extent is many times their y extent
     let flat = (0..a.mesh.n_cells())
         .filter(|&c| {
-            let p: Vec<[f64; 2]> = a.mesh.cell(c).iter().map(|&v| a.mesh.points[v as usize]).collect();
+            let p: Vec<[f64; 2]> = a
+                .mesh
+                .cell(c)
+                .iter()
+                .map(|&v| a.mesh.points[v as usize])
+                .collect();
             let ext = |k: usize| {
                 p.iter().map(|q| q[k]).fold(f64::NEG_INFINITY, f64::max)
                     - p.iter().map(|q| q[k]).fold(f64::INFINITY, f64::min)
@@ -139,7 +160,12 @@ fn anisotropic_boundary_layer() {
 fn material_interface_and_labels_are_preserved() {
     let mut m = box_tri([[0.0, 2.0], [0.0, 1.0]], 6, 3);
     for c in 0..m.n_cells() {
-        let cx: f64 = m.cell(c).iter().map(|&v| m.points[v as usize][0]).sum::<f64>() / 3.0;
+        let cx: f64 = m
+            .cell(c)
+            .iter()
+            .map(|&v| m.points[v as usize][0])
+            .sum::<f64>()
+            / 3.0;
         m.cell_label[c] = if cx < 1.0 { 1 } else { 2 };
     }
     let f = |x: &[f64; 2]| isotropic::<2>(0.04 + 0.1 * (x[0] - 1.0).abs());
@@ -162,7 +188,9 @@ fn material_interface_and_labels_are_preserved() {
     // and the whole line x = 1 is covered by interface edges
     let covered: f64 = fc
         .iter()
-        .filter(|(_, cs)| cs.len() == 2 && a.mesh.cell_label[cs[0] as usize] != a.mesh.cell_label[cs[1] as usize])
+        .filter(|(_, cs)| {
+            cs.len() == 2 && a.mesh.cell_label[cs[0] as usize] != a.mesh.cell_label[cs[1] as usize]
+        })
         .map(|(k, _)| (a.mesh.points[k[0] as usize][1] - a.mesh.points[k[1] as usize][1]).abs())
         .sum();
     assert!((covered - 1.0).abs() < 1e-12);
@@ -176,7 +204,10 @@ fn curved_boundary_converges_to_the_circle() {
     let mut id = std::collections::HashMap::new();
     for j in 0..=n {
         for i in 0..=n {
-            let (u, v) = (2.0 * i as f64 / n as f64 - 1.0, 2.0 * j as f64 / n as f64 - 1.0);
+            let (u, v) = (
+                2.0 * i as f64 / n as f64 - 1.0,
+                2.0 * j as f64 / n as f64 - 1.0,
+            );
             let r = u.abs().max(v.abs());
             let p = if r == 0.0 {
                 [0.0, 0.0]
@@ -191,7 +222,12 @@ fn curved_boundary_converges_to_the_circle() {
     // keep the cells in the square index space, they now fill the disk
     for j in 0..n {
         for i in 0..n {
-            let q = [id[&(i, j)], id[&(i + 1, j)], id[&(i + 1, j + 1)], id[&(i, j + 1)]];
+            let q = [
+                id[&(i, j)],
+                id[&(i + 1, j)],
+                id[&(i + 1, j + 1)],
+                id[&(i, j + 1)],
+            ];
             let [t0, t1] = femcore::mesh::cells::split_quad(&q);
             m.push_cell(&t0, 1);
             m.push_cell(&t1, 1);
@@ -225,7 +261,10 @@ fn curved_boundary_converges_to_the_circle() {
     for k in &bk {
         for &v in k.iter().take(2) {
             let p = curved.mesh.points[v as usize];
-            assert!((p[0].hypot(p[1]) - 1.0).abs() < 1e-12, "boundary vertex off the circle: {p:?}");
+            assert!(
+                (p[0].hypot(p[1]) - 1.0).abs() < 1e-12,
+                "boundary vertex off the circle: {p:?}"
+            );
         }
     }
     // the inscribed polygon underestimates the area; the circle projection closes the gap
@@ -266,7 +305,10 @@ fn interp_error_max(m: &SimplexMesh<2>, f: &dyn Fn(&[f64; 2]) -> f64) -> f64 {
             (0.05, 0.9),
         ] {
             let c0 = 1.0 - a - b;
-            let x = [c0 * p[0][0] + a * p[1][0] + b * p[2][0], c0 * p[0][1] + a * p[1][1] + b * p[2][1]];
+            let x = [
+                c0 * p[0][0] + a * p[1][0] + b * p[2][0],
+                c0 * p[0][1] + a * p[1][1] + b * p[2][1],
+            ];
             let li = c0 * vals[v[0] as usize] + a * vals[v[1] as usize] + b * vals[v[2] as usize];
             e = e.max((li - f(&x)).abs());
         }
@@ -277,7 +319,10 @@ fn interp_error_max(m: &SimplexMesh<2>, f: &dyn Fn(&[f64; 2]) -> f64) -> f64 {
 #[test]
 fn hessian_driven_adaptation_beats_uniform_meshes_of_equal_size() {
     // anisotropic Gaussian bump: narrow in y, wider in x
-    let g = Gaussian::<2> { centre: [0.5, 0.5], width: [0.12, 0.03] };
+    let g = Gaussian::<2> {
+        centre: [0.5, 0.5],
+        width: [0.12, 0.03],
+    };
     let f = |x: &[f64; 2]| g.value(x);
     // background mesh and per-vertex Hessians -> metric with a target element count
     let bg = rect_tri(
@@ -302,7 +347,14 @@ fn hessian_driven_adaptation_beats_uniform_meshes_of_equal_size() {
     for it in &a.report.iters {
         println!(
             "  iter {}: {} tris, +{} split -{} collapse {} flip {} move, in-band {:.3}, qmin {:.3}",
-            it.iter, it.n_triangles, it.splits, it.collapses, it.flips, it.moves, it.in_band, it.q_min
+            it.iter,
+            it.n_triangles,
+            it.splits,
+            it.collapses,
+            it.flips,
+            it.moves,
+            it.in_band,
+            it.q_min
         );
     }
     let n_adapted = a.mesh.n_cells();
@@ -329,16 +381,28 @@ fn frozen_boundary_is_untouched_and_others_adapt() {
     let m = rect_tri(&xs, &ys);
     let frozen = side_label(0, false); // x = 0
     let opt = AdaptOptions {
-        topo: femcore::adapt::topo::TopoOptions { frozen_labels: vec![frozen], ..Default::default() },
+        topo: femcore::adapt::topo::TopoOptions {
+            frozen_labels: vec![frozen],
+            ..Default::default()
+        },
         ..Default::default()
     };
     let a = adapt2(&m, &iso(0.04), &opt).unwrap();
     report("frozen x=0", &a);
     // the vertices on x = 0 are exactly the original ones, in the same positions
-    let mut before: Vec<[u64; 2]> =
-        m.points.iter().filter(|p| p[0] == 0.0).map(|p| [p[0].to_bits(), p[1].to_bits()]).collect();
-    let mut after: Vec<[u64; 2]> =
-        a.mesh.points.iter().filter(|p| p[0] == 0.0).map(|p| [p[0].to_bits(), p[1].to_bits()]).collect();
+    let mut before: Vec<[u64; 2]> = m
+        .points
+        .iter()
+        .filter(|p| p[0] == 0.0)
+        .map(|p| [p[0].to_bits(), p[1].to_bits()])
+        .collect();
+    let mut after: Vec<[u64; 2]> = a
+        .mesh
+        .points
+        .iter()
+        .filter(|p| p[0] == 0.0)
+        .map(|p| [p[0].to_bits(), p[1].to_bits()])
+        .collect();
     before.sort();
     after.sort();
     assert_eq!(before, after);
@@ -355,7 +419,10 @@ fn unresolved_frozen_edges_terminate_and_are_reported() {
     // a frozen side far coarser than the metric asks for: cannot be fixed, must not run away
     let m = box_tri([[0.0, 1.0], [0.0, 1.0]], 5, 5);
     let opt = AdaptOptions {
-        topo: femcore::adapt::topo::TopoOptions { frozen_labels: vec![side_label(0, false)], ..Default::default() },
+        topo: femcore::adapt::topo::TopoOptions {
+            frozen_labels: vec![side_label(0, false)],
+            ..Default::default()
+        },
         ..Default::default()
     };
     let a = adapt2(&m, &iso(0.04), &opt).unwrap();
@@ -369,7 +436,10 @@ fn unresolved_frozen_edges_terminate_and_are_reported() {
 fn l_shaped_domain_keeps_its_reentrant_corner() {
     // [0,2]^2 minus [1,2]x[1,2], built from a uniform square mesh
     let sq = box_tri([[0.0, 2.0], [0.0, 2.0]], 6, 6);
-    let mut m = SimplexMesh::<2> { points: sq.points.clone(), ..Default::default() };
+    let mut m = SimplexMesh::<2> {
+        points: sq.points.clone(),
+        ..Default::default()
+    };
     for c in 0..sq.n_cells() {
         let (mut cx, mut cy) = (0.0, 0.0);
         for &v in sq.cell(c) {
@@ -388,10 +458,21 @@ fn l_shaped_domain_keeps_its_reentrant_corner() {
     let a = adapt2(&m, &iso(0.06), &AdaptOptions::default()).unwrap();
     report("L-shape", &a);
     assert!((a.mesh.total_measure() - 3.0).abs() < 1e-12);
-    for corner in [[1.0, 1.0], [0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0, 2.0], [0.0, 2.0]] {
+    for corner in [
+        [1.0, 1.0],
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [2.0, 1.0],
+        [1.0, 2.0],
+        [0.0, 2.0],
+    ] {
         assert!(a.mesh.points.contains(&corner), "corner {corner:?} lost");
     }
     // no vertex inside the removed quadrant
-    assert!(a.mesh.points.iter().all(|p| !(p[0] > 1.0 + 1e-12 && p[1] > 1.0 + 1e-12)));
+    assert!(a
+        .mesh
+        .points
+        .iter()
+        .all(|p| !(p[0] > 1.0 + 1e-12 && p[1] > 1.0 + 1e-12)));
     assert!(mesh_quality(&a.mesh, Some(&a.metrics)).min > 0.3);
 }

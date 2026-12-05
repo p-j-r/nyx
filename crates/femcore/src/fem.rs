@@ -13,12 +13,12 @@
 //! multigrid does not converge. The thresholds that decide are `AMG_THRESHOLD*` and `LOBPCG_MIN_FREE`.
 
 pub use crate::farfield::{
-    assemble_boundary_mass_weighted, assemble_farfield_robin, farfield_centroid, farfield_positive_measure,
-    FarFieldPermittivity,
+    assemble_boundary_mass_weighted, assemble_farfield_robin, farfield_centroid,
+    farfield_positive_measure, FarFieldPermittivity,
 };
+use crate::linalg::csr::{Coo, RCsr as Csr};
 use crate::linalg::driver::DirectSolver;
 use crate::mesh::SimplexMesh;
-use crate::linalg::csr::{Coo, RCsr as Csr};
 use std::collections::BTreeMap;
 
 // ------------------------------------------------------------------ quadrature
@@ -40,26 +40,50 @@ fn bary(p: &[f64]) -> Vec<f64> {
 pub fn quad_rule(dim: usize, degree: usize) -> Quad {
     match (dim, degree <= 2) {
         (2, true) => Quad {
-            lam: [[1.0 / 6.0, 1.0 / 6.0], [2.0 / 3.0, 1.0 / 6.0], [1.0 / 6.0, 2.0 / 3.0]].iter().map(|p| bary(p)).collect(),
+            lam: [
+                [1.0 / 6.0, 1.0 / 6.0],
+                [2.0 / 3.0, 1.0 / 6.0],
+                [1.0 / 6.0, 2.0 / 3.0],
+            ]
+            .iter()
+            .map(|p| bary(p))
+            .collect(),
             w: vec![1.0 / 3.0; 3],
         },
         (2, false) => {
             // degree 4, 6 points (Dunavant)
             let (a1, a2) = (0.445948490915965, 0.091576213509771);
             let (w1, w2) = (0.223381589678011, 0.109951743655322);
-            let p = [[a1, a1], [1.0 - 2.0 * a1, a1], [a1, 1.0 - 2.0 * a1], [a2, a2], [1.0 - 2.0 * a2, a2], [a2, 1.0 - 2.0 * a2]];
-            Quad { lam: p.iter().map(|q| bary(q)).collect(), w: vec![w1, w1, w1, w2, w2, w2] }
+            let p = [
+                [a1, a1],
+                [1.0 - 2.0 * a1, a1],
+                [a1, 1.0 - 2.0 * a1],
+                [a2, a2],
+                [1.0 - 2.0 * a2, a2],
+                [a2, 1.0 - 2.0 * a2],
+            ];
+            Quad {
+                lam: p.iter().map(|q| bary(q)).collect(),
+                w: vec![w1, w1, w1, w2, w2, w2],
+            }
         }
         (3, true) => {
             let (a, b) = (0.1381966011250105, 0.5854101966249685);
             let p = [[a, a, a], [b, a, a], [a, b, a], [a, a, b]];
-            Quad { lam: p.iter().map(|q| bary(q)).collect(), w: vec![0.25; 4] }
+            Quad {
+                lam: p.iter().map(|q| bary(q)).collect(),
+                w: vec![0.25; 4],
+            }
         }
         (3, false) => {
             // degree 4, 14 points (Walkington / Keast type symmetric rule)
             let (a1, a2) = (0.0927352503108912, 0.3108859192633006);
             let b1 = 0.4544962958743504;
-            let (w1, w2, w3) = (0.0122488405193936 * 6.0, 0.0187813209530026 * 6.0, 0.0070910034628469 * 6.0);
+            let (w1, w2, w3) = (
+                0.0122488405193936 * 6.0,
+                0.0187813209530026 * 6.0,
+                0.0070910034628469 * 6.0,
+            );
             let mut pts: Vec<[f64; 3]> = vec![];
             let mut w = vec![];
             for (a, ww) in [(a1, w1), (a2, w2)] {
@@ -70,12 +94,22 @@ pub fn quad_rule(dim: usize, degree: usize) -> Quad {
                 }
             }
             let h = 0.5 - b1;
-            for p in [[b1, b1, h], [b1, h, b1], [h, b1, b1], [h, h, b1], [h, b1, h], [b1, h, h]] {
+            for p in [
+                [b1, b1, h],
+                [b1, h, b1],
+                [h, b1, b1],
+                [h, h, b1],
+                [h, b1, h],
+                [b1, h, h],
+            ] {
                 pts.push(p);
                 w.push(w3);
             }
             let s: f64 = w.iter().sum();
-            Quad { lam: pts.iter().map(|q| bary(q)).collect(), w: w.iter().map(|x| x / s).collect() }
+            Quad {
+                lam: pts.iter().map(|q| bary(q)).collect(),
+                w: w.iter().map(|x| x / s).collect(),
+            }
         }
         _ => panic!("unsupported dimension"),
     }
@@ -88,7 +122,10 @@ pub fn facet_rule(facet_dim: usize) -> Quad {
         let x = [-r, 0.0, r];
         let w = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
         Quad {
-            lam: x.iter().map(|&xi| vec![1.0 - (xi + 1.0) / 2.0, (xi + 1.0) / 2.0]).collect(),
+            lam: x
+                .iter()
+                .map(|&xi| vec![1.0 - (xi + 1.0) / 2.0, (xi + 1.0) / 2.0])
+                .collect(),
             w: w.iter().map(|x| x / 2.0).collect(),
         }
     } else {
@@ -150,7 +187,14 @@ impl RefElement {
             n.push(a);
             dn.push(b);
         }
-        RefElement { dim, order, nloc: n[0].len(), w: q.w, n, dn }
+        RefElement {
+            dim,
+            order,
+            nloc: n[0].len(),
+            w: q.w,
+            n,
+            dn,
+        }
     }
 }
 
@@ -379,20 +423,31 @@ impl CurvedTet {
 
     /// The smallest determinant over the ten nodes of the cell (vertices and edge nodes), a cheap validity probe.
     pub fn min_det_at_nodes(&self) -> f64 {
-        let mut lams: Vec<[f64; 4]> = vec![[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let mut lams: Vec<[f64; 4]> = vec![
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
         for &(i, j) in TET_EDGES.iter() {
             let mut l = [0.0; 4];
             l[i] = 0.5;
             l[j] = 0.5;
             lams.push(l);
         }
-        lams.iter().map(|l| self.jacobian(l).1).fold(f64::INFINITY, f64::min)
+        lams.iter()
+            .map(|l| self.jacobian(l).1)
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Volume of the curved cell: the integral of `|det J|` over the reference tetrahedron, with a rule exact to degree 8.
     pub fn volume(&self) -> f64 {
         let q = quad_rule_collapsed(8);
-        q.lam.iter().zip(&q.w).map(|(l, w)| w * self.jacobian(&[l[0], l[1], l[2], l[3]]).1.abs() / 6.0).sum()
+        q.lam
+            .iter()
+            .zip(&q.w)
+            .map(|(l, w)| w * self.jacobian(&[l[0], l[1], l[2], l[3]]).1.abs() / 6.0)
+            .sum()
     }
 }
 
@@ -423,9 +478,15 @@ where
     F: Fn(std::ops::Range<usize>, &mut Coo) + Sync,
 {
     let nt = crate::par::threads_up_to(16);
-    let nparts = if nc < 2000 { 1 } else { nc.div_ceil(2048).min(16) };
+    let nparts = if nc < 2000 {
+        1
+    } else {
+        nc.div_ceil(2048).min(16)
+    };
     let chunk = nc.div_ceil(nparts).max(1);
-    let _stage = crate::progress::stage(format!("assembling element matrices ({nc} cells, {nt} threads)"));
+    let _stage = crate::progress::stage(format!(
+        "assembling element matrices ({nc} cells, {nt} threads)"
+    ));
     let mut tl = std::time::Instant::now();
     // Every partition works through its cells in about 8 sub-ranges; the triplets of a sub-range (about 16 bytes per
     // element-matrix entry, many of them duplicates) are turned into a CSR matrix and added to the partition's running
@@ -581,7 +642,9 @@ pub const TET_FACES: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 
 /// Builds a map from each sorted triangle face `[v0, v1, v2]` in a 3D tetrahedral mesh to one adjacent
 /// cell index `ci` (lowest cell index) and its 3 local vertex indices `[la, lb, lc]` in `0..4` ordered
 /// so that `[v[la], v[lb], v[lc]] == [v0, v1, v2]`.
-pub fn build_face_to_cell_3d(mesh: &SimplexMesh) -> std::collections::BTreeMap<[u32; 3], (usize, [usize; 3])> {
+pub fn build_face_to_cell_3d(
+    mesh: &SimplexMesh,
+) -> std::collections::BTreeMap<[u32; 3], (usize, [usize; 3])> {
     let mut map = std::collections::BTreeMap::new();
     if mesh.dim != 3 {
         return map;
@@ -600,8 +663,11 @@ pub fn build_face_to_cell_3d(mesh: &SimplexMesh) -> std::collections::BTreeMap<[
 /// Builds a map from each sorted triangle face `[v0, v1, v2]` in a 3D tetrahedral mesh to all adjacent
 /// cells `(ci, [la, lb, lc])` in ascending cell index order, where `[la, lb, lc]` are the local vertex
 /// indices in `0..4` ordered so that `[v[la], v[lb], v[lc]] == [v0, v1, v2]`.
-pub fn build_face_to_cells_3d(mesh: &SimplexMesh) -> std::collections::BTreeMap<[u32; 3], Vec<(usize, [usize; 3])>> {
-    let mut map: std::collections::BTreeMap<[u32; 3], Vec<(usize, [usize; 3])>> = std::collections::BTreeMap::new();
+pub fn build_face_to_cells_3d(
+    mesh: &SimplexMesh,
+) -> std::collections::BTreeMap<[u32; 3], Vec<(usize, [usize; 3])>> {
+    let mut map: std::collections::BTreeMap<[u32; 3], Vec<(usize, [usize; 3])>> =
+        std::collections::BTreeMap::new();
     if mesh.dim != 3 {
         return map;
     }
@@ -625,12 +691,19 @@ pub fn facet_measure(mesh: &SimplexMesh, f: usize) -> f64 {
         let r = mesh.point(v[2] as usize);
         let a = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
         let b = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
-        let cx = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let cx = [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ];
         0.5 * (cx[0] * cx[0] + cx[1] * cx[1] + cx[2] * cx[2]).sqrt()
     }
 }
 
-pub fn facets_with<'a>(mesh: &'a SimplexMesh, labels: &'a [i32]) -> impl Iterator<Item = usize> + 'a {
+pub fn facets_with<'a>(
+    mesh: &'a SimplexMesh,
+    labels: &'a [i32],
+) -> impl Iterator<Item = usize> + 'a {
     (0..mesh.n_facets()).filter(move |&f| labels.contains(&mesh.facet_labels[f]))
 }
 
@@ -639,7 +712,11 @@ pub fn assemble_boundary_mass(mesh: &SimplexMesh, labels: &[i32], order: usize, 
     let n = mesh.n_dofs(order);
     let fd = mesh.dim - 1;
     let rule = facet_rule(fd);
-    let nloc = if order == 1 { mesh.dim } else { mesh.dim + mesh.dim * (mesh.dim - 1) / 2 };
+    let nloc = if order == 1 {
+        mesh.dim
+    } else {
+        mesh.dim + mesh.dim * (mesh.dim - 1) / 2
+    };
     let mut me = vec![0.0; nloc * nloc];
     for (q, lam) in rule.lam.iter().enumerate() {
         let (nv, _) = shape(lam, order);
@@ -661,7 +738,12 @@ pub fn assemble_boundary_mass(mesh: &SimplexMesh, labels: &[i32], order: usize, 
 }
 
 /// Load `integral value phi_i` over the facets carrying one of `labels`.
-pub fn assemble_boundary_load(mesh: &SimplexMesh, labels: &[i32], value: f64, order: usize) -> Vec<f64> {
+pub fn assemble_boundary_load(
+    mesh: &SimplexMesh,
+    labels: &[i32],
+    value: f64,
+    order: usize,
+) -> Vec<f64> {
     let mut f = vec![0.0; mesh.n_dofs(order)];
     add_boundary_load(mesh, labels, &|_| value, order, &mut f, 1, 0);
     f
@@ -669,11 +751,23 @@ pub fn assemble_boundary_load(mesh: &SimplexMesh, labels: &[i32], value: f64, or
 
 /// Adds the boundary load of a per-facet value into component `comp` of a vector of `ncomp`
 /// stacked dof blocks.
-pub fn add_boundary_load(mesh: &SimplexMesh, labels: &[i32], value: &dyn Fn(usize) -> f64, order: usize, out: &mut [f64], ncomp: usize, comp: usize) {
+pub fn add_boundary_load(
+    mesh: &SimplexMesh,
+    labels: &[i32],
+    value: &dyn Fn(usize) -> f64,
+    order: usize,
+    out: &mut [f64],
+    ncomp: usize,
+    comp: usize,
+) {
     let n1 = mesh.n_dofs(order);
     debug_assert_eq!(out.len(), ncomp * n1);
     let rule = facet_rule(mesh.dim - 1);
-    let nloc = if order == 1 { mesh.dim } else { mesh.dim + mesh.dim * (mesh.dim - 1) / 2 };
+    let nloc = if order == 1 {
+        mesh.dim
+    } else {
+        mesh.dim + mesh.dim * (mesh.dim - 1) / 2
+    };
     let mut ri = vec![0.0; nloc];
     for (q, lam) in rule.lam.iter().enumerate() {
         let (nv, _) = shape(lam, order);
@@ -705,7 +799,11 @@ pub fn boundary_dofs(mesh: &SimplexMesh, labels: &[i32], order: usize) -> Vec<us
 /// Fixed dofs and values for `{boundary number: value}`. A dof shared by boundaries with
 /// different values gets the mean of the values weighted by the number of facets of each
 /// boundary that touch it.
-pub fn dirichlet_constraints(mesh: &SimplexMesh, values: &BTreeMap<i32, f64>, order: usize) -> (Vec<usize>, Vec<f64>) {
+pub fn dirichlet_constraints(
+    mesh: &SimplexMesh,
+    values: &BTreeMap<i32, f64>,
+    order: usize,
+) -> (Vec<usize>, Vec<f64>) {
     let mut acc: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
     let mut dofs = Vec::new();
     for f in 0..mesh.n_facets() {
@@ -724,7 +822,12 @@ pub fn dirichlet_constraints(mesh: &SimplexMesh, values: &BTreeMap<i32, f64>, or
 }
 
 /// Solves `K u = f` with `u[fixed] = values` by elimination.
-pub fn solve_dirichlet(k: &Csr, f: &[f64], fixed: &[usize], values: &[f64]) -> Result<Vec<f64>, String> {
+pub fn solve_dirichlet(
+    k: &Csr,
+    f: &[f64],
+    fixed: &[usize],
+    values: &[f64],
+) -> Result<Vec<f64>, String> {
     let n = k.nrows();
     let mut is_fixed = vec![false; n];
     for &i in fixed {
@@ -741,7 +844,11 @@ pub fn solve_dirichlet(k: &Csr, f: &[f64], fixed: &[usize], values: &[f64]) -> R
     let kff = k.submatrix(&free, &free);
     let kfx = k.submatrix(&free, fixed);
     let kx = kfx.matvec(values);
-    let rhs: Vec<f64> = free.iter().enumerate().map(|(a, &i)| f[i] - kx[a]).collect();
+    let rhs: Vec<f64> = free
+        .iter()
+        .enumerate()
+        .map(|(a, &i)| f[i] - kx[a])
+        .collect();
     let sol = DirectSolver::new(&kff, true)?.solve(&rhs);
     for (a, &i) in free.iter().enumerate() {
         u[i] = sol[a];
@@ -751,7 +858,12 @@ pub fn solve_dirichlet(k: &Csr, f: &[f64], fixed: &[usize], values: &[f64]) -> R
 
 /// Dofs (of `ncomp` component blocks of `n_dofs(order)`) that no active cell touches: the cells
 /// of the `inactive` domains do not take part in the problem, so nodes that only they use are held.
-pub fn untouched_dofs(mesh: &SimplexMesh, order: usize, ncomp: usize, inactive: &[i32]) -> Vec<usize> {
+pub fn untouched_dofs(
+    mesh: &SimplexMesh,
+    order: usize,
+    ncomp: usize,
+    inactive: &[i32],
+) -> Vec<usize> {
     if inactive.is_empty() {
         return vec![];
     }
@@ -782,9 +894,6 @@ pub fn free_dofs(n: usize, fixed: &[usize]) -> Vec<usize> {
     (0..n).filter(|&i| !is_fixed[i]).collect()
 }
 
-
-
-
 /// Free-dof count above which `LinearSolver::Auto` switches to multigrid in 2D. In 3D multigrid
 /// is faster than a sparse factorisation from a few tens of thousands of unknowns (a drilled
 /// plate with 190,000 unknowns: 1.7 s against 28 s; 3D blocks of 680,000: 7 s against 340 s).
@@ -801,7 +910,12 @@ pub const LOBPCG_MAX_FACTOR: f64 = 0.65;
 
 /// Whether `LinearSolver::Auto` should use multigrid for a system with `n_free` unknowns.
 pub fn amg_wanted(dim: usize, n_free: usize) -> bool {
-    n_free > if dim == 3 { AMG_THRESHOLD_3D } else { AMG_THRESHOLD }
+    n_free
+        > if dim == 3 {
+            AMG_THRESHOLD_3D
+        } else {
+            AMG_THRESHOLD
+        }
 }
 
 /// Near-nullspace of the operator in node-major dof order from raw interleaved coordinates (`stride >= dim`),
@@ -841,7 +955,11 @@ fn near_nullspace_from_coords(
             for node in 0..n1 {
                 let p0 = coords[node * stride] - centre[0];
                 let p1 = coords[node * stride + 1] - centre[1];
-                let p2 = if dim == 3 { coords[node * stride + 2] - centre[2] } else { 0.0 };
+                let p2 = if dim == 3 {
+                    coords[node * stride + 2] - centre[2]
+                } else {
+                    0.0
+                };
                 let rot: [f64; 3] = if dim == 2 {
                     [-p1, p0, 0.0]
                 } else {
@@ -871,7 +989,10 @@ fn near_nullspace_from_coords(
 /// Auto-detects vertical prismatic columns on a 3D mesh by grouping P1 vertices with identical
 /// quantized `(x, y)` coordinates (`1e-9 * extent`) into sorted-`z` columns of length `>= 3`.
 /// When columns cover `> 50%` of P1 vertices, returns `(p1_columns, p2_columns)`.
-pub fn detect_vertical_columns(mesh: &SimplexMesh, order: usize) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+pub fn detect_vertical_columns(
+    mesh: &SimplexMesh,
+    order: usize,
+) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
     if mesh.dim != 3 {
         return (Vec::new(), Vec::new());
     }
@@ -887,7 +1008,10 @@ pub fn detect_vertical_columns(mesh: &SimplexMesh, order: usize) -> (Vec<Vec<usi
             hi[k] = hi[k].max(p[k]);
         }
     }
-    let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-30);
+    let extent = (hi[0] - lo[0])
+        .max(hi[1] - lo[1])
+        .max(hi[2] - lo[2])
+        .max(1e-30);
     let q_step = 1e-9 * extent;
 
     let mut p1_groups: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
@@ -961,8 +1085,21 @@ pub struct AmgSystem {
 impl AmgSystem {
     /// `a` is the matrix over all `n = ncomp * n_dofs(order)` dofs (entries in constrained rows and
     /// columns are ignored); `ncomp` is 1 for a scalar field and `dim` for displacements.
-    pub fn new(mesh: &SimplexMesh, order: usize, ncomp: usize, a: &Csr, fixed: &[usize]) -> Result<AmgSystem, String> {
-        Self::new_with(mesh, order, ncomp, a, fixed, crate::linalg::amg_elastic::AmgOptions::default())
+    pub fn new(
+        mesh: &SimplexMesh,
+        order: usize,
+        ncomp: usize,
+        a: &Csr,
+        fixed: &[usize],
+    ) -> Result<AmgSystem, String> {
+        Self::new_with(
+            mesh,
+            order,
+            ncomp,
+            a,
+            fixed,
+            crate::linalg::amg_elastic::AmgOptions::default(),
+        )
     }
 
     /// Like [`AmgSystem::new`] with explicit [`crate::linalg::amg_elastic::AmgOptions`] (such as `line_smooth`).
@@ -1005,7 +1142,9 @@ impl AmgSystem {
         } else {
             crate::linalg::amg_elastic::Amg::new(&mp, ns, ncomp, &opts)?
         };
-        Ok(Self::finish(is_fixed, dscale, perm, mp, amg, fixed, t_setup))
+        Ok(Self::finish(
+            is_fixed, dscale, perm, mp, amg, fixed, t_setup,
+        ))
     }
 
     /// Builds an [`AmgSystem`] directly from raw nodal coordinates (`coords` with `stride >= dim` per scalar DOF),
@@ -1023,11 +1162,17 @@ impl AmgSystem {
         let (_n, is_fixed, dscale, perm, mp) = Self::prepare_permuted(ncomp, a, fixed);
         let ns = near_nullspace_from_coords(dim, coords, stride, ncomp, &is_fixed, &perm);
         let amg = crate::linalg::amg_elastic::Amg::new(&mp, ns, ncomp, &opts)?;
-        Ok(Self::finish(is_fixed, dscale, perm, mp, amg, fixed, t_setup))
+        Ok(Self::finish(
+            is_fixed, dscale, perm, mp, amg, fixed, t_setup,
+        ))
     }
 
     #[allow(clippy::type_complexity)]
-    fn prepare_permuted(ncomp: usize, a: &Csr, fixed: &[usize]) -> (usize, Vec<bool>, f64, Vec<usize>, Csr) {
+    fn prepare_permuted(
+        ncomp: usize,
+        a: &Csr,
+        fixed: &[usize],
+    ) -> (usize, Vec<bool>, f64, Vec<usize>, Csr) {
         let n = a.nrows();
         let n1 = n / ncomp;
         let mut is_fixed = vec![false; n];
@@ -1043,7 +1188,11 @@ impl AmgSystem {
                     c += 1;
                 }
             }
-            if c > 0 && s > 0.0 { s / c as f64 } else { 1.0 }
+            if c > 0 && s > 0.0 {
+                s / c as f64
+            } else {
+                1.0
+            }
         };
         let perm: Vec<usize> = (0..n).map(|r| (r % ncomp) * n1 + r / ncomp).collect();
         let mp = {
@@ -1068,12 +1217,23 @@ impl AmgSystem {
         for (pos, &full) in perm.iter().enumerate() {
             inv[full] = pos;
         }
-        AmgSystem { n, perm, is_fixed, free, inv, dscale, mp, amg, setup_seconds: t_setup.elapsed().as_secs_f64() }
+        AmgSystem {
+            n,
+            perm,
+            is_fixed,
+            free,
+            inv,
+            dscale,
+            mp,
+            amg,
+            setup_seconds: t_setup.elapsed().as_secs_f64(),
+        }
     }
 
     fn constrained(a: &Csr, is_fixed: &[bool], dscale: f64) -> Csr {
         let n = a.nrows();
-        let (mut indptr, mut indices, mut data) = (vec![0usize], Vec::<usize>::new(), Vec::<f64>::new());
+        let (mut indptr, mut indices, mut data) =
+            (vec![0usize], Vec::<usize>::new(), Vec::<f64>::new());
         for r in 0..n {
             if is_fixed[r] {
                 indices.push(r);
@@ -1112,7 +1272,14 @@ impl AmgSystem {
     /// Solves `A x = b` for the right-hand side over all dofs (entries at constrained dofs are taken
     /// as the prescribed values times the scale of the matrix); `matrix` is the system to solve,
     /// which may differ from the one the hierarchy was built from (it is then only the preconditioner).
-    pub fn solve_with(&self, matrix: Option<&Csr>, b: &[f64], fixed_values: &[(usize, f64)], tol: f64, max_iter: usize) -> (Vec<f64>, usize, f64) {
+    pub fn solve_with(
+        &self,
+        matrix: Option<&Csr>,
+        b: &[f64],
+        fixed_values: &[(usize, f64)],
+        tol: f64,
+        max_iter: usize,
+    ) -> (Vec<f64>, usize, f64) {
         let mut rhs = b.to_vec();
         for i in 0..self.n {
             if self.is_fixed[i] {
@@ -1126,7 +1293,8 @@ impl AmgSystem {
         let mp_other;
         let a = match matrix {
             Some(m) => {
-                mp_other = Self::constrained(m, &self.is_fixed, self.dscale).submatrix(&self.perm, &self.perm);
+                mp_other = Self::constrained(m, &self.is_fixed, self.dscale)
+                    .submatrix(&self.perm, &self.perm);
                 &mp_other
             }
             None => &self.mp,
@@ -1174,7 +1342,8 @@ impl AmgSystem {
         let mp_other;
         let a = match matrix {
             Some(m) => {
-                mp_other = Self::constrained(m, &self.is_fixed, self.dscale).submatrix(&self.perm, &self.perm);
+                mp_other = Self::constrained(m, &self.is_fixed, self.dscale)
+                    .submatrix(&self.perm, &self.perm);
                 &mp_other
             }
             None => &self.mp,
@@ -1199,7 +1368,11 @@ impl AmgSystem {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
-                if self.is_fixed[i] { 0.0 } else { ((seed >> 11) as f64) / ((1u64 << 53) as f64) - 0.5 }
+                if self.is_fixed[i] {
+                    0.0
+                } else {
+                    ((seed >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+                }
             })
             .collect();
         let rp: Vec<f64> = self.perm.iter().map(|&i| b[i]).collect();
@@ -1225,7 +1398,12 @@ impl AmgSystem {
     }
 
     /// Solves for the unconstrained dofs only: `b` and the result are vectors over the free dofs.
-    pub fn solve_free(&self, matrix: Option<&Csr>, b_free: &[f64], tol: f64) -> Result<Vec<f64>, String> {
+    pub fn solve_free(
+        &self,
+        matrix: Option<&Csr>,
+        b_free: &[f64],
+        tol: f64,
+    ) -> Result<Vec<f64>, String> {
         let mut b = vec![0.0; self.n];
         for (a, &i) in self.free.iter().enumerate() {
             b[i] = b_free[a];
@@ -1245,7 +1423,16 @@ impl AmgSystem {
 /// and a note about the method used when the iterative solver ran. With `LinearSolver::Auto` a
 /// multigrid run that does not converge falls back to the direct solver.
 #[allow(clippy::too_many_arguments)]
-pub fn solve_spd(mesh: &SimplexMesh, order: usize, ncomp: usize, solver: crate::props::LinearSolver, k: &Csr, f: &[f64], fixed: &[usize], values: &[f64]) -> Result<(Vec<f64>, Option<String>), String> {
+pub fn solve_spd(
+    mesh: &SimplexMesh,
+    order: usize,
+    ncomp: usize,
+    solver: crate::props::LinearSolver,
+    k: &Csr,
+    f: &[f64],
+    fixed: &[usize],
+    values: &[f64],
+) -> Result<(Vec<f64>, Option<String>), String> {
     solve_spd_with(mesh, order, ncomp, solver, k, f, fixed, values, 1e-10, true)
 }
 
@@ -1303,12 +1490,23 @@ pub fn solve_spd_with(
     for (&i, &v) in fixed.iter().zip(values) {
         u[i] = v;
     }
-    let note = format!("AMG-CG: {} levels {:?}, {} iterations, residual {:.1e} (setup {:.1} s, solve {:.1} s)", sys.n_levels(), sys.sizes(), its, rel, sys.setup_seconds, solve_s);
+    let note = format!(
+        "AMG-CG: {} levels {:?}, {} iterations, residual {:.1e} (setup {:.1} s, solve {:.1} s)",
+        sys.n_levels(),
+        sys.sizes(),
+        its,
+        rel,
+        sys.setup_seconds,
+        solve_s
+    );
     Ok((u, Some(note)))
 }
 
 /// Refuses boundary numbers that the mesh does not have, naming the ones it has. Every physics checks its conditions with it.
-pub fn check_boundary_labels(mesh: &SimplexMesh, labels: impl IntoIterator<Item = i32>) -> Result<(), String> {
+pub fn check_boundary_labels(
+    mesh: &SimplexMesh,
+    labels: impl IntoIterator<Item = i32>,
+) -> Result<(), String> {
     let known = mesh.boundary_labels();
     let mut bad: Vec<i32> = labels.into_iter().filter(|l| !known.contains(l)).collect();
     bad.sort();
@@ -1316,7 +1514,9 @@ pub fn check_boundary_labels(mesh: &SimplexMesh, labels: impl IntoIterator<Item 
     if bad.is_empty() {
         Ok(())
     } else {
-        Err(format!("boundary number(s) {bad:?} do not exist in this mesh (it has {known:?})"))
+        Err(format!(
+            "boundary number(s) {bad:?} do not exist in this mesh (it has {known:?})"
+        ))
     }
 }
 
@@ -1347,13 +1547,23 @@ mod tests {
             for a in 0..=deg {
                 for b in 0..=deg - a {
                     let c = deg - a - b;
-                    let val: f64 = q.lam.iter().zip(&q.w).map(|(l, w)| w * l[0].powi(a as i32) * l[1].powi(b as i32) * l[2].powi(c as i32)).sum();
+                    let val: f64 = q
+                        .lam
+                        .iter()
+                        .zip(&q.w)
+                        .map(|(l, w)| {
+                            w * l[0].powi(a as i32) * l[1].powi(b as i32) * l[2].powi(c as i32)
+                        })
+                        .sum();
                     let exact = if dim == 2 {
                         2.0 * fact(a) * fact(b) * fact(c) / fact(a + b + c + 2)
                     } else {
                         6.0 * fact(a) * fact(b) * fact(c) / fact(a + b + c + 3)
                     };
-                    assert!((val - exact).abs() < 1e-12, "dim {dim} deg {deg} ({a},{b},{c}): {val} vs {exact}");
+                    assert!(
+                        (val - exact).abs() < 1e-12,
+                        "dim {dim} deg {deg} ({a},{b},{c}): {val} vs {exact}"
+                    );
                 }
             }
         }
@@ -1362,35 +1572,56 @@ mod tests {
     #[test]
     fn p2_laplace_reproduces_quadratic() {
         // -laplace(u) = -4 with u = x^2 + y^2 on the unit square, Dirichlet from the exact solution
-        let m = crate::meshing::geomdrive::plate(1.0, 1.0, 0.2).unwrap().mesh;
+        let m = crate::meshing::geomdrive::plate(1.0, 1.0, 0.2)
+            .unwrap()
+            .mesh;
         let k = assemble_laplace(&m, 2, &vec![1.0; m.n_cells()]);
         let f = assemble_source(&m, 2, &vec![-4.0; m.n_cells()]);
         let x = m.dof_coordinates(2);
-        let exact: Vec<f64> = (0..m.n_dofs(2)).map(|i| x[2 * i] * x[2 * i] + x[2 * i + 1] * x[2 * i + 1]).collect();
+        let exact: Vec<f64> = (0..m.n_dofs(2))
+            .map(|i| x[2 * i] * x[2 * i] + x[2 * i + 1] * x[2 * i + 1])
+            .collect();
         let fixed = boundary_dofs(&m, &m.boundary_labels(), 2);
         let vals: Vec<f64> = fixed.iter().map(|&i| exact[i]).collect();
         let u = solve_dirichlet(&k, &f, &fixed, &vals).unwrap();
-        let err = u.iter().zip(&exact).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        let err = u
+            .iter()
+            .zip(&exact)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
         assert!(err < 1e-12, "{err}");
     }
 
     #[test]
     fn p2_laplace_3d_reproduces_quadratic() {
-        let m = crate::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.34, 3).unwrap().mesh;
+        let m = crate::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.34, 3)
+            .unwrap()
+            .mesh;
         let k = assemble_laplace(&m, 2, &vec![1.0; m.n_cells()]);
         let f = assemble_source(&m, 2, &vec![-6.0; m.n_cells()]);
         let x = m.dof_coordinates(2);
-        let exact: Vec<f64> = (0..m.n_dofs(2)).map(|i| x[3 * i].powi(2) + x[3 * i + 1].powi(2) + x[3 * i + 2].powi(2)).collect();
+        let exact: Vec<f64> = (0..m.n_dofs(2))
+            .map(|i| x[3 * i].powi(2) + x[3 * i + 1].powi(2) + x[3 * i + 2].powi(2))
+            .collect();
         let fixed = boundary_dofs(&m, &m.boundary_labels(), 2);
         let vals: Vec<f64> = fixed.iter().map(|&i| exact[i]).collect();
         let u = solve_dirichlet(&k, &f, &fixed, &vals).unwrap();
-        let err = u.iter().zip(&exact).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        let err = u
+            .iter()
+            .zip(&exact)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
         assert!(err < 1e-11, "{err}");
     }
 
     #[test]
     fn curved_tet_jacobian_is_translation_invariant_far_from_origin() {
-        let base_v = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let base_v = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
         let mut x0 = CurvedTet::straight(base_v).x;
         x0[4] = [0.5, 0.08, -0.03];
         x0[7] = [0.52, 0.48, 0.04];
@@ -1410,7 +1641,12 @@ mod tests {
         let j1 = ct1.jacobian_matrix(&lam);
         for i in 0..3 {
             for k in 0..3 {
-                assert!((j0[i][k] - j1[i][k]).abs() < 1e-9, "J[{i}][{k}]: {} vs {}", j0[i][k], j1[i][k]);
+                assert!(
+                    (j0[i][k] - j1[i][k]).abs() < 1e-9,
+                    "J[{i}][{k}]: {} vs {}",
+                    j0[i][k],
+                    j1[i][k]
+                );
             }
         }
         let (g0, det0) = ct0.jacobian(&lam);

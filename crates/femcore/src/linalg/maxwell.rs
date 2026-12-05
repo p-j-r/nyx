@@ -38,7 +38,11 @@ pub struct EdgeElementCube {
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -51,8 +55,16 @@ fn barycentric_gradients(p: &[[f64; 3]; 4]) -> ([[f64; 3]; 4], f64) {
     let det = dot(e1, cross(e2, e3));
     // ∇λ_1 = (e2 × e3)/det, ∇λ_2 = (e3 × e1)/det, ∇λ_3 = (e1 × e2)/det, ∇λ_0 = −Σ.
     let scale = |v: [f64; 3]| [v[0] / det, v[1] / det, v[2] / det];
-    let (g1, g2, g3) = (scale(cross(e2, e3)), scale(cross(e3, e1)), scale(cross(e1, e2)));
-    let g0 = [-(g1[0] + g2[0] + g3[0]), -(g1[1] + g2[1] + g3[1]), -(g1[2] + g2[2] + g3[2])];
+    let (g1, g2, g3) = (
+        scale(cross(e2, e3)),
+        scale(cross(e3, e1)),
+        scale(cross(e1, e2)),
+    );
+    let g0 = [
+        -(g1[0] + g2[0] + g3[0]),
+        -(g1[1] + g2[1] + g3[1]),
+        -(g1[2] + g2[2] + g3[2]),
+    ];
     ([g0, g1, g2, g3], det.abs() / 6.0)
 }
 
@@ -72,21 +84,37 @@ pub(crate) struct CubeMesh {
 
 pub(crate) fn cube_coord(n: usize, g: usize) -> [f64; 3] {
     let np = n + 1;
-    [(g % np) as f64 / n as f64, ((g / np) % np) as f64 / n as f64, (g / (np * np)) as f64 / n as f64]
+    [
+        (g % np) as f64 / n as f64,
+        ((g / np) % np) as f64 / n as f64,
+        (g / (np * np)) as f64 / n as f64,
+    ]
 }
 
 pub(crate) fn cube_mesh(n: usize) -> CubeMesh {
     let np = n + 1;
     let node = |i: usize, j: usize, k: usize| i + np * (j + np * k);
-    let coord =
-        |g: usize| [(g % np) as f64 / n as f64, ((g / np) % np) as f64 / n as f64, (g / (np * np)) as f64 / n as f64];
+    let coord = |g: usize| {
+        [
+            (g % np) as f64 / n as f64,
+            ((g / np) % np) as f64 / n as f64,
+            (g / (np * np)) as f64 / n as f64,
+        ]
+    };
     let is_boundary_node = |g: usize| {
         let c = [g % np, (g / np) % np, g / (np * np)];
         c.iter().any(|&x| x == 0 || x == n)
     };
 
     // Six Kuhn tetrahedra per cube: vertices along the axis permutation path.
-    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    const PERMS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
     let mut tets: Vec<[usize; 4]> = Vec::with_capacity(6 * n * n * n);
     for k in 0..n {
         for j in 0..n {
@@ -145,13 +173,28 @@ pub(crate) fn cube_mesh(n: usize) -> CubeMesh {
         }
     }
 
-    CubeMesh { tets, edge_id, edges, node_id, coords }
+    CubeMesh {
+        tets,
+        edge_id,
+        edges,
+        node_id,
+        coords,
+    }
 }
 
 /// Generates the cube problem with `n ≥ 2` cells per side.
 pub fn nedelec_cube(n: usize) -> EdgeElementCube {
-    assert!(n >= 2, "need at least 2 cells per side for interior unknowns");
-    let CubeMesh { tets, edge_id, edges, node_id, coords } = cube_mesh(n);
+    assert!(
+        n >= 2,
+        "need at least 2 cells per side for interior unknowns"
+    );
+    let CubeMesh {
+        tets,
+        edge_id,
+        edges,
+        node_id,
+        coords,
+    } = cube_mesh(n);
     let coord = |g: usize| cube_coord(n, g);
     // Assembly.
     let mut kt: Vec<(usize, usize, f64)> = Vec::new();
@@ -159,14 +202,23 @@ pub fn nedelec_cube(n: usize) -> EdgeElementCube {
     for t in &tets {
         let p = [coord(t[0]), coord(t[1]), coord(t[2]), coord(t[3])];
         let (g, vol) = barycentric_gradients(&p);
-        let local: Vec<(usize, usize)> = (0..4).flat_map(|a| (a + 1..4).map(move |b| (a, b))).collect();
-        let curl: Vec<[f64; 3]> =
-            local.iter().map(|&(a, b)| cross(g[a], g[b])).map(|c| [2.0 * c[0], 2.0 * c[1], 2.0 * c[2]]).collect();
+        let local: Vec<(usize, usize)> = (0..4)
+            .flat_map(|a| (a + 1..4).map(move |b| (a, b)))
+            .collect();
+        let curl: Vec<[f64; 3]> = local
+            .iter()
+            .map(|&(a, b)| cross(g[a], g[b]))
+            .map(|c| [2.0 * c[0], 2.0 * c[1], 2.0 * c[2]])
+            .collect();
         let integral = |i: usize, j: usize| vol * if i == j { 2.0 } else { 1.0 } / 20.0;
         for (le, &(a, b)) in local.iter().enumerate() {
-            let Some(&ge) = edge_id.get(&(t[a], t[b])) else { continue };
+            let Some(&ge) = edge_id.get(&(t[a], t[b])) else {
+                continue;
+            };
             for (lf, &(c, d)) in local.iter().enumerate() {
-                let Some(&gf) = edge_id.get(&(t[c], t[d])) else { continue };
+                let Some(&gf) = edge_id.get(&(t[c], t[d])) else {
+                    continue;
+                };
                 kt.push((ge, gf, vol * dot(curl[le], curl[lf])));
                 let m = dot(g[b], g[d]) * integral(a, c)
                     - dot(g[b], g[c]) * integral(a, d)
@@ -196,7 +248,14 @@ pub fn nedelec_cube(n: usize) -> EdgeElementCube {
             [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]]
         })
         .collect();
-    EdgeElementCube { stiffness, mass, gradient, coords, edge_vectors, n }
+    EdgeElementCube {
+        stiffness,
+        mass,
+        gradient,
+        coords,
+        edge_vectors,
+        n,
+    }
 }
 
 /// Matrices of the lowest-order **Raviart–Thomas** (`H(div)`, face element) space on the same mesh, with the
@@ -221,7 +280,12 @@ pub struct FaceElementCube {
 /// Generates the Raviart–Thomas test problem on the `n × n × n` Kuhn mesh (`n ≥ 2`).
 pub fn raviart_thomas_cube(n: usize) -> FaceElementCube {
     assert!(n >= 2);
-    let CubeMesh { tets, edge_id, node_id, .. } = cube_mesh(n);
+    let CubeMesh {
+        tets,
+        edge_id,
+        node_id,
+        ..
+    } = cube_mesh(n);
     let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     // interior faces = shared by two tetrahedra
     let mut count: HashMap<[usize; 3], u8> = HashMap::new();
@@ -262,7 +326,11 @@ pub fn raviart_thomas_cube(n: usize) -> FaceElementCube {
                 (x[f[0]][1] + x[f[1]][1] + x[f[2]][1]) / 3.0,
                 (x[f[0]][2] + x[f[1]][2] + x[f[2]][2]) / 3.0,
             ];
-            let sgn = if dot(nrm, sub(cen, x[i])) > 0.0 { 1.0 } else { -1.0 };
+            let sgn = if dot(nrm, sub(cen, x[i])) > 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
             loc.push((face_id.get(&key).copied(), sgn));
         }
         // Φ_i(y) = (y − x_i)/(3 vol): unit outward flux through the face opposite vertex i
@@ -278,7 +346,10 @@ pub fn raviart_thomas_cube(n: usize) -> FaceElementCube {
             for j in 0..4 {
                 let Some(gj) = loc[j].0 else { continue };
                 let sg = loc[i].1 * loc[j].1;
-                let m: f64 = quad.iter().map(|(y, w)| w * dot(sub(*y, x[i]), sub(*y, x[j])) / (9.0 * vol * vol)).sum();
+                let m: f64 = quad
+                    .iter()
+                    .map(|(y, w)| w * dot(sub(*y, x[i]), sub(*y, x[j])) / (9.0 * vol * vol))
+                    .sum();
                 mt.push((gi, gj, sg * m));
                 st.push((gi, gj, sg / vol));
             }
@@ -309,7 +380,13 @@ pub fn raviart_thomas_cube(n: usize) -> FaceElementCube {
     let nn = node_id.len();
     let curl = Csr::from_triplets(nf, ne, &ct).unwrap();
     let pi = [0, 1, 2].map(|c| Csr::from_triplets(nf, nn, &pit[c]).unwrap());
-    FaceElementCube { div_stiffness, mass, curl, pi, n }
+    FaceElementCube {
+        div_stiffness,
+        mass,
+        curl,
+        pi,
+        n,
+    }
 }
 
 /// Hierarchical second-order ($P_2$) Nédélec first-kind edge-element cube problem (`H(curl)` with
@@ -342,8 +419,17 @@ pub struct EdgeElementP2Cube {
 
 /// Generates the hierarchical $P_2$ Nédélec cube problem on an `n × n × n` Kuhn tetrahedral mesh (`n ≥ 2`).
 pub fn nedelec_p2_cube(n: usize) -> EdgeElementP2Cube {
-    assert!(n >= 2, "need at least 2 cells per side for interior unknowns");
-    let CubeMesh { tets, edge_id, edges, node_id, coords } = cube_mesh(n);
+    assert!(
+        n >= 2,
+        "need at least 2 cells per side for interior unknowns"
+    );
+    let CubeMesh {
+        tets,
+        edge_id,
+        edges,
+        node_id,
+        coords,
+    } = cube_mesh(n);
     let coord = |g: usize| cube_coord(n, g);
     let ne = edges.len();
     let nn = coords.len();
@@ -434,27 +520,51 @@ pub fn nedelec_p2_cube(n: usize) -> EdgeElementP2Cube {
             for (le, &(a, b)) in LOCAL_EDGES.iter().enumerate() {
                 let (la, lb) = (lam[a], lam[b]);
                 let (ga, gb) = (g[a], g[b]);
-                w[2 * le] = [la * gb[0] - lb * ga[0], la * gb[1] - lb * ga[1], la * gb[2] - lb * ga[2]];
+                w[2 * le] = [
+                    la * gb[0] - lb * ga[0],
+                    la * gb[1] - lb * ga[1],
+                    la * gb[2] - lb * ga[2],
+                ];
                 cu[2 * le] = edge_curl[le];
-                w[2 * le + 1] = [la * gb[0] + lb * ga[0], la * gb[1] + lb * ga[1], la * gb[2] + lb * ga[2]];
+                w[2 * le + 1] = [
+                    la * gb[0] + lb * ga[0],
+                    la * gb[1] + lb * ga[1],
+                    la * gb[2] + lb * ga[2],
+                ];
                 cu[2 * le + 1] = [0.0; 3];
             }
             for (lf, &[a, b, c]) in LOCAL_FACES.iter().enumerate() {
                 let (la, lb, lc) = (lam[a], lam[b], lam[c]);
                 let (ga, gb, gc) = (g[a], g[b], g[c]);
-                let nab = [la * gb[0] - lb * ga[0], la * gb[1] - lb * ga[1], la * gb[2] - lb * ga[2]];
+                let nab = [
+                    la * gb[0] - lb * ga[0],
+                    la * gb[1] - lb * ga[1],
+                    la * gb[2] - lb * ga[2],
+                ];
                 let cab_raw = cross(ga, gb);
                 let cab = [2.0 * cab_raw[0], 2.0 * cab_raw[1], 2.0 * cab_raw[2]];
                 let gc_x_nab = cross(gc, nab);
                 w[12 + 2 * lf] = [lc * nab[0], lc * nab[1], lc * nab[2]];
-                cu[12 + 2 * lf] = [lc * cab[0] + gc_x_nab[0], lc * cab[1] + gc_x_nab[1], lc * cab[2] + gc_x_nab[2]];
+                cu[12 + 2 * lf] = [
+                    lc * cab[0] + gc_x_nab[0],
+                    lc * cab[1] + gc_x_nab[1],
+                    lc * cab[2] + gc_x_nab[2],
+                ];
 
-                let nbc = [lb * gc[0] - lc * gb[0], lb * gc[1] - lc * gb[1], lb * gc[2] - lc * gb[2]];
+                let nbc = [
+                    lb * gc[0] - lc * gb[0],
+                    lb * gc[1] - lc * gb[1],
+                    lb * gc[2] - lc * gb[2],
+                ];
                 let cbc_raw = cross(gb, gc);
                 let cbc = [2.0 * cbc_raw[0], 2.0 * cbc_raw[1], 2.0 * cbc_raw[2]];
                 let ga_x_nbc = cross(ga, nbc);
                 w[12 + 2 * lf + 1] = [la * nbc[0], la * nbc[1], la * nbc[2]];
-                cu[12 + 2 * lf + 1] = [la * cbc[0] + ga_x_nbc[0], la * cbc[1] + ga_x_nbc[1], la * cbc[2] + ga_x_nbc[2]];
+                cu[12 + 2 * lf + 1] = [
+                    la * cbc[0] + ga_x_nbc[0],
+                    la * cbc[1] + ga_x_nbc[1],
+                    la * cbc[2] + ga_x_nbc[2],
+                ];
             }
 
             for i in 0..20 {
@@ -574,7 +684,11 @@ mod tests {
         for n in [2, 3, 4] {
             let p = nedelec_cube(n);
             let kg = p.stiffness.matmul(&p.gradient);
-            assert!(max_abs(&kg) < 1e-11 * max_abs(&p.stiffness), "n={n}: |K G| = {}", max_abs(&kg));
+            assert!(
+                max_abs(&kg) < 1e-11 * max_abs(&p.stiffness),
+                "n={n}: |K G| = {}",
+                max_abs(&kg)
+            );
         }
     }
 
@@ -586,15 +700,27 @@ mod tests {
             assert_eq!(p2.n_tets, 6 * n * n * n);
             assert!(p2.stiffness.is_symmetric(1e-12) && p2.mass.is_symmetric(1e-12));
             let kg = p2.stiffness.matmul(&p2.gradient_p2);
-            assert!(max_abs(&kg) < 1e-11 * max_abs(&p2.stiffness), "n={n}: |K_p2 G_p2| = {}", max_abs(&kg));
+            assert!(
+                max_abs(&kg) < 1e-11 * max_abs(&p2.stiffness),
+                "n={n}: |K_p2 G_p2| = {}",
+                max_abs(&kg)
+            );
             // P1 restriction of P2 stiffness and mass must match P1 matrices identically
             let pt = p2.p1_to_p2.transpose();
             let k1_from_p2 = pt.matmul(&p2.stiffness.matmul(&p2.p1_to_p2));
             let m1_from_p2 = pt.matmul(&p2.mass.matmul(&p2.p1_to_p2));
             let dk = Csr::axpby(1.0, &k1_from_p2, -1.0, &p1.stiffness);
             let dm = Csr::axpby(1.0, &m1_from_p2, -1.0, &p1.mass);
-            assert!(max_abs(&dk) < 1e-11 * max_abs(&p1.stiffness), "n={n}: |dK| = {}", max_abs(&dk));
-            assert!(max_abs(&dm) < 1e-11 * max_abs(&p1.mass), "n={n}: |dM| = {}", max_abs(&dm));
+            assert!(
+                max_abs(&dk) < 1e-11 * max_abs(&p1.stiffness),
+                "n={n}: |dK| = {}",
+                max_abs(&dk)
+            );
+            assert!(
+                max_abs(&dm) < 1e-11 * max_abs(&p1.mass),
+                "n={n}: |dM| = {}",
+                max_abs(&dm)
+            );
         }
     }
 
@@ -610,10 +736,18 @@ mod tests {
             // ∫ curl w·curl w' = Cᵀ M_f C  (the curl of a lowest-order Nédélec function is a Raviart–Thomas one)
             let ctmc = f.curl.transpose().matmul(&f.mass.matmul(&f.curl));
             let diff = Csr::axpby(1.0, &ctmc, -1.0, &e.stiffness);
-            assert!(max_abs(&diff) < 1e-11 * max_abs(&e.stiffness), "n={n}: {}", max_abs(&diff));
+            assert!(
+                max_abs(&diff) < 1e-11 * max_abs(&e.stiffness),
+                "n={n}: {}",
+                max_abs(&diff)
+            );
             // div curl = 0
             let dc = f.div_stiffness.matmul(&f.curl);
-            assert!(max_abs(&dc) < 1e-10 * max_abs(&f.div_stiffness), "n={n}: |D C| = {}", max_abs(&dc));
+            assert!(
+                max_abs(&dc) < 1e-10 * max_abs(&f.div_stiffness),
+                "n={n}: |D C| = {}",
+                max_abs(&dc)
+            );
             assert!(f.mass.is_symmetric(1e-13) && f.div_stiffness.is_symmetric(1e-13));
         }
     }
@@ -624,7 +758,9 @@ mod tests {
         // with PEC edges removed the field is cut, so only check positivity via x·Mx > 0 for random x.
         let p = nedelec_cube(3);
         let n = p.mass.nrows();
-        let x: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 / 101.0 - 0.5).collect();
+        let x: Vec<f64> = (0..n)
+            .map(|i| ((i * 7919) % 101) as f64 / 101.0 - 0.5)
+            .collect();
         let mut y = vec![0.0; n];
         p.mass.spmv(&x, &mut y);
         assert!(x.iter().zip(&y).map(|(a, b)| a * b).sum::<f64>() > 0.0);

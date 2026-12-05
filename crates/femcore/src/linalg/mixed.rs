@@ -16,18 +16,18 @@
 
 use crate::linalg::csr::Csr;
 use crate::linalg::direct::{
-    Definiteness, FactorBackend, FactorStats, ShiftedFactorization, ShiftedSolver, SolverError, ThreadPolicy, Used,
-    assemble,
+    assemble, Definiteness, FactorBackend, FactorStats, ShiftedFactorization, ShiftedSolver,
+    SolverError, ThreadPolicy, Used,
 };
-use crate::linalg::faer_glue::{FaerScalar, clear_upper_vector_state};
+use crate::linalg::faer_glue::{clear_upper_vector_state, FaerScalar};
 use crate::linalg::ksp::{Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances};
 use crate::linalg::linop::{LinearOperator, Preconditioner};
 use crate::linalg::scalar::C64;
 use crate::linalg::vecops::{self, norm2};
 use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::sparse::linalg::lu::{factorize_symbolic_lu, LuRef, NumericLu, SymbolicLu};
 use faer::sparse::SparseColMatRef;
 use faer::sparse::SymbolicSparseColMatRef;
-use faer::sparse::linalg::lu::{LuRef, NumericLu, SymbolicLu, factorize_symbolic_lu};
 use faer::traits::ComplexField;
 use faer::{Conj, MatMut, Par};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -137,7 +137,12 @@ impl<T: LowPrecision> Preconditioner<T> for MixedLowPc<'_, T> {
         let mut low: Vec<T::Low> = r.iter().map(|v| v.scale(scale).to_low()).collect();
         let mut mem = MemBuffer::new(self.sym.solve_in_place_scratch::<T::Low>(1, self.par));
         let m = MatMut::from_column_major_slice_mut(&mut low, self.n, 1);
-        LuRef::new_unchecked(self.sym, self.num).solve_in_place_with_conj(Conj::No, m, self.par, MemStack::new(&mut mem));
+        LuRef::new_unchecked(self.sym, self.num).solve_in_place_with_conj(
+            Conj::No,
+            m,
+            self.par,
+            MemStack::new(&mut mem),
+        );
         clear_upper_vector_state();
         for (zi, &li) in z.iter_mut().zip(&low) {
             *zi = T::from_low(li).scale(rn);
@@ -195,7 +200,9 @@ impl<T: LowPrecision> MixedPrecisionLu<T> {
     /// Replaces the numeric matrices `A` (and optional `B`), reusing the cached symbolic analysis when the union sparsity pattern matches.
     pub fn replace_matrices(&mut self, a: &Csr<T>, b: Option<&Csr<T>>) -> Result<(), SolverError> {
         if a.nrows() != self.n || a.ncols() != self.n {
-            return Err(SolverError::InvalidArgument("matrix dimension does not match mixed solver"));
+            return Err(SolverError::InvalidArgument(
+                "matrix dimension does not match mixed solver",
+            ));
         }
         let asm = assemble(a, b, false)?;
         if asm.col_ptr != self.col_ptr || asm.row_idx != self.row_idx {
@@ -232,11 +239,21 @@ impl<T: LowPrecision> MixedPrecisionLu<T> {
         }
     }
 
-    fn solve_low_with(&self, sym: &SymbolicLu<u32>, num: &NumericLu<u32, T::Low>, v: &mut [T::Low]) {
+    fn solve_low_with(
+        &self,
+        sym: &SymbolicLu<u32>,
+        num: &NumericLu<u32, T::Low>,
+        v: &mut [T::Low],
+    ) {
         let par = self.threads.solve.par();
         let mut mem = MemBuffer::new(sym.solve_in_place_scratch::<T::Low>(1, par));
         let m = MatMut::from_column_major_slice_mut(v, self.n, 1);
-        LuRef::new_unchecked(sym, num).solve_in_place_with_conj(Conj::No, m, par, MemStack::new(&mut mem));
+        LuRef::new_unchecked(sym, num).solve_in_place_with_conj(
+            Conj::No,
+            m,
+            par,
+            MemStack::new(&mut mem),
+        );
         clear_upper_vector_state();
     }
 
@@ -323,7 +340,12 @@ impl<T: LowPrecision> MixedPrecisionLu<T> {
         // Phase 2: Carson–Higham GMRES-IR (`GMRES(16)` right-preconditioned by `f32` LU).
         if !ok && self.max_refine >= 4 {
             let op = MixedShiftedOp { parent: self };
-            let pc = MixedLowPc { n, sym, num, par: self.threads.solve.par() };
+            let pc = MixedLowPc {
+                n,
+                sym,
+                num,
+                par: self.threads.solve.par(),
+            };
             let mut prev_gmres = norm2(&r);
             let mut dx = vec![T::ZERO; n];
             let restart = 16usize.min(n).max(1);
@@ -360,7 +382,10 @@ impl<T: LowPrecision> MixedPrecisionLu<T> {
                 let x_norm = norm2(x);
                 let tight_bwd = 4.0 * f64::EPSILON * (bn + self.a_norm_1 * x_norm);
                 let bwd_bound = 16.0 * f64::EPSILON * (bn + self.a_norm_1 * x_norm);
-                if new <= self.tol * bn || (outer == 0 && new <= tight_bwd) || (outer == 1 && new <= bwd_bound) {
+                if new <= self.tol * bn
+                    || (outer == 0 && new <= tight_bwd)
+                    || (outer == 1 && new <= bwd_bound)
+                {
                     ok = true;
                     used_gmres_ir = true;
                     break;
@@ -395,8 +420,10 @@ impl<T: LowPrecision> ShiftedSolver<T> for MixedPrecisionLu<T> {
         *self.state.write().unwrap() = MixedState::Empty;
         if self.sym.is_none() {
             let t0 = Instant::now();
-            self.sym =
-                Some(factorize_symbolic_lu(self.pattern(), Default::default()).map_err(|_| SolverError::OutOfMemory)?);
+            self.sym = Some(
+                factorize_symbolic_lu(self.pattern(), Default::default())
+                    .map_err(|_| SolverError::OutOfMemory)?,
+            );
             self.base.analyse_secs += t0.elapsed().as_secs_f64();
             self.base.symbolic_count += 1;
         }
@@ -418,12 +445,25 @@ impl<T: LowPrecision> ShiftedSolver<T> for MixedPrecisionLu<T> {
         let t0 = Instant::now();
         let sym = self.sym.as_ref().unwrap();
         let par = self.threads.factor.par();
-        let mut mem = MemBuffer::new(sym.factorize_numeric_lu_scratch::<T::Low>(par, Default::default()));
+        let mut mem =
+            MemBuffer::new(sym.factorize_numeric_lu_scratch::<T::Low>(par, Default::default()));
         // (the pattern is built from the fields directly so that `self.state` can be updated cleanly)
-        let pattern = SymbolicSparseColMatRef::new_checked(self.n, self.n, &self.col_ptr, None, &self.row_idx);
+        let pattern = SymbolicSparseColMatRef::new_checked(
+            self.n,
+            self.n,
+            &self.col_ptr,
+            None,
+            &self.row_idx,
+        );
         let mat = SparseColMatRef::new(pattern, &vals);
         let mut num = NumericLu::new();
-        let res = sym.factorize_numeric_lu::<T::Low>(&mut num, mat, par, MemStack::new(&mut mem), Default::default());
+        let res = sym.factorize_numeric_lu::<T::Low>(
+            &mut num,
+            mat,
+            par,
+            MemStack::new(&mut mem),
+            Default::default(),
+        );
         clear_upper_vector_state();
         let secs = t0.elapsed().as_secs_f64();
         let mut low_ok = res.is_ok();
@@ -433,7 +473,9 @@ impl<T: LowPrecision> ShiftedSolver<T> for MixedPrecisionLu<T> {
             } else {
                 let mut probe_low: Vec<T::Low> = (0..self.n)
                     .map(|i| {
-                        let v = (((i.wrapping_mul(2654435761) ^ 0x5a5a_a5a5) % 10007) as f64 / 5003.5) - 1.0;
+                        let v = (((i.wrapping_mul(2654435761) ^ 0x5a5a_a5a5) % 10007) as f64
+                            / 5003.5)
+                            - 1.0;
                         T::from_f64(v).to_low()
                     })
                     .collect();
@@ -456,7 +498,8 @@ impl<T: LowPrecision> ShiftedSolver<T> for MixedPrecisionLu<T> {
             self.stats.lock().unwrap().low_factor_failures += 1;
             drop(num);
             drop(vals);
-            let mut exact = ShiftedFactorization::new(&self.a, self.b.as_ref(), Definiteness::General)?;
+            let mut exact =
+                ShiftedFactorization::new(&self.a, self.b.as_ref(), Definiteness::General)?;
             if let Err(err) = exact.set_shift(sigma) {
                 self.base.used = Used::None;
                 self.base.backend = FactorBackend::None;
@@ -481,11 +524,13 @@ impl<T: LowPrecision> ShiftedSolver<T> for MixedPrecisionLu<T> {
             return Err(SolverError::NotFactored);
         }
         let n = self.n;
-        let expected = n
-            .checked_mul(nrhs)
-            .ok_or(SolverError::InvalidArgument("rhs block size overflows usize"))?;
+        let expected = n.checked_mul(nrhs).ok_or(SolverError::InvalidArgument(
+            "rhs block size overflows usize",
+        ))?;
         if rhs.len() < expected {
-            return Err(SolverError::InvalidArgument("rhs slice shorter than dim * nrhs"));
+            return Err(SolverError::InvalidArgument(
+                "rhs slice shorter than dim * nrhs",
+            ));
         }
         for c in 0..nrhs {
             if crate::progress::is_cancelled() {
@@ -550,7 +595,10 @@ mod tests {
 
         let mut x = vec![1.0; n];
         mixed.solve_block_in_place(&mut x, 1).unwrap();
-        assert!(!mixed.low_factor_active(), "Low factor must be dropped on fallback");
+        assert!(
+            !mixed.low_factor_active(),
+            "Low factor must be dropped on fallback"
+        );
         assert_eq!(mixed.mixed_stats().fallback_solves, 1);
     }
 }

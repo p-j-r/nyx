@@ -24,12 +24,13 @@ use std::fmt;
 use std::time::Duration;
 
 #[cfg(feature = "gpu")]
-use crate::linalg::amg::{AmgF32, AmgOptions, AmgStats, SmootherKind, f32_safe_scale};
+use crate::linalg::amg::{f32_safe_scale, AmgF32, AmgOptions, AmgStats, SmootherKind};
 #[cfg(feature = "gpu")]
 use crate::linalg::csr::Csr;
 #[cfg(feature = "gpu")]
 use crate::linalg::device::{
-    CpuVec, DEFAULT_SELL_C, DEFAULT_SELL_SIGMA, DeviceLinearOperator, DevicePreconditioner, SellCSigma, Vector,
+    CpuVec, DeviceLinearOperator, DevicePreconditioner, SellCSigma, Vector, DEFAULT_SELL_C,
+    DEFAULT_SELL_SIGMA,
 };
 #[cfg(feature = "gpu")]
 use crate::linalg::linop::Preconditioner;
@@ -37,9 +38,8 @@ use crate::linalg::linop::Preconditioner;
 use bytemuck::{Pod, Zeroable};
 #[cfg(feature = "gpu")]
 use std::sync::{
-    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
-    mpsc,
+    mpsc, Arc, Mutex, OnceLock,
 };
 #[cfg(feature = "gpu")]
 use std::time::Instant;
@@ -78,7 +78,9 @@ pub enum GpuError {
 impl fmt::Display for GpuError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::FeatureDisabled => write!(f, "GPU backend not compiled; rebuild with `--features gpu`"),
+            Self::FeatureDisabled => {
+                write!(f, "GPU backend not compiled; rebuild with `--features gpu`")
+            }
             Self::NoAdapter => write!(f, "no usable wgpu compute adapter found"),
             Self::RequestDevice(e) => write!(f, "failed to create wgpu device: {e}"),
             Self::BufferMap(e) => write!(f, "failed to map GPU staging buffer: {e}"),
@@ -122,7 +124,9 @@ pub fn parse_gpu_timeout_s(raw: Option<&str>) -> u64 {
 
 /// Returns the active GPU polling timeout configured via `NYX_GPU_TIMEOUT_S` (default `300`s).
 pub fn gpu_timeout() -> Duration {
-    Duration::from_secs(parse_gpu_timeout_s(std::env::var("NYX_GPU_TIMEOUT_S").ok().as_deref()))
+    Duration::from_secs(parse_gpu_timeout_s(
+        std::env::var("NYX_GPU_TIMEOUT_S").ok().as_deref(),
+    ))
 }
 
 /// Computes a checked 2D compute workgroup dispatch grid `(gx, gy)` covering `n` total invocations
@@ -143,8 +147,9 @@ pub fn checked_workgroup_grid(n: u64, wg: u32, max_per_dim: u32) -> Result<(u32,
     let total_wg = n.div_ceil(u64::from(wg));
     let cap_u64 = u64::from(cap);
     if total_wg <= cap_u64 {
-        let gx = u32::try_from(total_wg)
-            .map_err(|_| GpuError::LimitExceeded(format!("workgroup count {total_wg} overflows u32")))?;
+        let gx = u32::try_from(total_wg).map_err(|_| {
+            GpuError::LimitExceeded(format!("workgroup count {total_wg} overflows u32"))
+        })?;
         return Ok((gx, 1));
     }
     let gx = cap;
@@ -155,8 +160,9 @@ pub fn checked_workgroup_grid(n: u64, wg: u32, max_per_dim: u32) -> Result<(u32,
             cap_u64 * cap_u64
         )));
     }
-    let gy = u32::try_from(gy_u64)
-        .map_err(|_| GpuError::LimitExceeded(format!("workgroup Y dimension {gy_u64} overflows u32")))?;
+    let gy = u32::try_from(gy_u64).map_err(|_| {
+        GpuError::LimitExceeded(format!("workgroup Y dimension {gy_u64} overflows u32"))
+    })?;
     Ok((gx, gy))
 }
 
@@ -164,8 +170,11 @@ pub fn checked_workgroup_grid(n: u64, wg: u32, max_per_dim: u32) -> Result<(u32,
 pub fn checked_elem_bytes(count: usize, elem_bytes: usize) -> Result<u64, GpuError> {
     let bytes = (count as u128)
         .checked_mul(elem_bytes as u128)
-        .ok_or_else(|| GpuError::LimitExceeded("GPU buffer byte size overflows u128".to_string()))?;
-    u64::try_from(bytes).map_err(|_| GpuError::LimitExceeded("GPU buffer byte size exceeds u64".to_string()))
+        .ok_or_else(|| {
+            GpuError::LimitExceeded("GPU buffer byte size overflows u128".to_string())
+        })?;
+    u64::try_from(bytes)
+        .map_err(|_| GpuError::LimitExceeded("GPU buffer byte size exceeds u64".to_string()))
 }
 
 /// Validates a GPU allocation size in bytes against `max_buffer_size` and the applicable binding limit
@@ -285,7 +294,12 @@ pub fn resolve_adapter_selector() -> (&'static str, AdapterSelector) {
     let cuda = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     let rocr = std::env::var("ROCR_VISIBLE_DEVICES").ok();
     let hip = std::env::var("HIP_VISIBLE_DEVICES").ok();
-    resolve_adapter_selector_from(nyx.as_deref(), cuda.as_deref(), rocr.as_deref(), hip.as_deref())
+    resolve_adapter_selector_from(
+        nyx.as_deref(),
+        cuda.as_deref(),
+        rocr.as_deref(),
+        hip.as_deref(),
+    )
 }
 
 /// Pure metadata describing an enumerated GPU adapter candidate for deterministic selection & tests.
@@ -312,7 +326,10 @@ fn canonical_pci_or_name(c: &AdapterCandidate) -> String {
 
 /// Selects a candidate index from `candidates` according to `selector`.
 /// Keeps `Auto` priority selection 100% identical to `adapter_priority()` when all env vars are unset.
-pub fn select_adapter_candidate(selector: &AdapterSelector, candidates: &[AdapterCandidate]) -> Result<usize, GpuError> {
+pub fn select_adapter_candidate(
+    selector: &AdapterSelector,
+    candidates: &[AdapterCandidate],
+) -> Result<usize, GpuError> {
     if matches!(selector, AdapterSelector::NoneRequested) {
         return Err(GpuError::NoAdapter);
     }
@@ -343,7 +360,10 @@ pub fn select_adapter_candidate(selector: &AdapterSelector, candidates: &[Adapte
     }
 
     match selector {
-        AdapterSelector::Index(i) => dedup.get(*i).map(|c| c.index_in_slice).ok_or(GpuError::NoAdapter),
+        AdapterSelector::Index(i) => dedup
+            .get(*i)
+            .map(|c| c.index_in_slice)
+            .ok_or(GpuError::NoAdapter),
         AdapterSelector::Uuid(target_hex) => {
             let matches: Vec<&AdapterCandidate> = dedup
                 .into_iter()
@@ -365,7 +385,10 @@ pub fn select_adapter_candidate(selector: &AdapterSelector, candidates: &[Adapte
             let pci_matches: Vec<&AdapterCandidate> = dedup
                 .iter()
                 .copied()
-                .filter(|c| !c.device_pci_bus_id.trim().is_empty() && c.device_pci_bus_id.trim().eq_ignore_ascii_case(&pat_low))
+                .filter(|c| {
+                    !c.device_pci_bus_id.trim().is_empty()
+                        && c.device_pci_bus_id.trim().eq_ignore_ascii_case(&pat_low)
+                })
                 .collect();
             if pci_matches.len() == 1 {
                 return Ok(pci_matches[0].index_in_slice);
@@ -401,7 +424,10 @@ impl Default for TdrSubBatchController {
 impl TdrSubBatchController {
     /// Creates a new controller with cold-start divisor `2` (`20` steps per sub-batch).
     pub fn new() -> Self {
-        Self { div_idx: 1, ewma_ms: None }
+        Self {
+            div_idx: 1,
+            ewma_ms: None,
+        }
     }
 
     /// Current divisor of the 40-step block (`{1, 2, 4, 5, 8, 10, 20, 40}`).
@@ -481,7 +507,9 @@ fn read_linux_pci_uuid(pci_bus_id: &str) -> Option<String> {
     if bdf.is_empty() {
         return None;
     }
-    if let Ok(nv_info) = std::fs::read_to_string(format!("/proc/driver/nvidia/gpus/{bdf}/information")) {
+    if let Ok(nv_info) =
+        std::fs::read_to_string(format!("/proc/driver/nvidia/gpus/{bdf}/information"))
+    {
         for line in nv_info.lines() {
             if let Some(rest) = line.strip_prefix("GPU UUID:") {
                 let u = rest.trim();
@@ -1112,7 +1140,10 @@ struct ChebParams {
 
 #[cfg(feature = "gpu")]
 #[inline]
-fn workgroup_grid_256_checked(n_items: usize, max_per_dim: u32) -> Result<(u32, u32, u32), GpuError> {
+fn workgroup_grid_256_checked(
+    n_items: usize,
+    max_per_dim: u32,
+) -> Result<(u32, u32, u32), GpuError> {
     let (gx, gy) = checked_workgroup_grid(n_items as u64, 256, max_per_dim)?;
     Ok((gx, gy, gx))
 }
@@ -1121,7 +1152,11 @@ fn workgroup_grid_256_checked(n_items: usize, max_per_dim: u32) -> Result<(u32, 
 #[cfg(feature = "gpu")]
 pub fn push_error_scopes(
     device: &wgpu::Device,
-) -> (wgpu::ErrorScopeGuard, wgpu::ErrorScopeGuard, wgpu::ErrorScopeGuard) {
+) -> (
+    wgpu::ErrorScopeGuard,
+    wgpu::ErrorScopeGuard,
+    wgpu::ErrorScopeGuard,
+) {
     (
         device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
         device.push_error_scope(wgpu::ErrorFilter::Validation),
@@ -1132,7 +1167,11 @@ pub fn push_error_scopes(
 /// Pops error scopes pushed by [`push_error_scopes`] in reverse LIFO order.
 #[cfg(feature = "gpu")]
 pub fn pop_error_scopes(
-    guards: (wgpu::ErrorScopeGuard, wgpu::ErrorScopeGuard, wgpu::ErrorScopeGuard),
+    guards: (
+        wgpu::ErrorScopeGuard,
+        wgpu::ErrorScopeGuard,
+        wgpu::ErrorScopeGuard,
+    ),
 ) -> Result<(), String> {
     let (oom, val, int) = guards;
     let err_int = pollster::block_on(int.pop());
@@ -1163,7 +1202,9 @@ pub fn poll_map_with_timeout<T>(
         match rx.try_recv() {
             Ok(v) => return Ok(v),
             Err(mpsc::TryRecvError::Disconnected) => {
-                return Err(GpuError::BufferMap("GPU map callback channel disconnected".to_string()));
+                return Err(GpuError::BufferMap(
+                    "GPU map callback channel disconnected".to_string(),
+                ));
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
@@ -1171,12 +1212,16 @@ pub fn poll_map_with_timeout<T>(
         if elapsed >= total_timeout {
             return Err(GpuError::Timeout(total_timeout.as_secs()));
         }
-        let wait_for = slice_max.min(total_timeout.saturating_sub(elapsed)).max(Duration::from_millis(1));
+        let wait_for = slice_max
+            .min(total_timeout.saturating_sub(elapsed))
+            .max(Duration::from_millis(1));
         match device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: Some(wait_for),
         }) {
-            Ok(_) | Err(wgpu::PollError::Timeout) | Err(wgpu::PollError::WrongSubmissionIndex(_, _)) => {}
+            Ok(_)
+            | Err(wgpu::PollError::Timeout)
+            | Err(wgpu::PollError::WrongSubmissionIndex(_, _)) => {}
         }
     }
 }
@@ -1201,7 +1246,9 @@ pub fn poll_submission_with_timeout(
         if elapsed >= total_timeout {
             return Err(GpuError::Timeout(total_timeout.as_secs()));
         }
-        let wait_for = slice_max.min(total_timeout.saturating_sub(elapsed)).max(Duration::from_millis(1));
+        let wait_for = slice_max
+            .min(total_timeout.saturating_sub(elapsed))
+            .max(Duration::from_millis(1));
         match device.poll(wgpu::PollType::Wait {
             submission_index: submission_index.clone(),
             timeout: Some(wait_for),
@@ -1361,7 +1408,10 @@ impl GpuContext {
             .collect();
 
         let chosen = if matches!(selector, AdapterSelector::Auto) {
-            if let Some(best) = non_noop.into_iter().max_by_key(|a| adapter_priority(&a.get_info())) {
+            if let Some(best) = non_noop
+                .into_iter()
+                .max_by_key(|a| adapter_priority(&a.get_info()))
+            {
                 best
             } else {
                 pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -1391,13 +1441,20 @@ impl GpuContext {
                 })
                 .collect();
             let chosen_idx = select_adapter_candidate(&selector, &candidates)?;
-            non_noop.into_iter().nth(chosen_idx).ok_or(GpuError::NoAdapter)?
+            non_noop
+                .into_iter()
+                .nth(chosen_idx)
+                .ok_or(GpuError::NoAdapter)?
         };
 
         let supports_f64 = chosen.features().contains(wgpu::Features::SHADER_F64);
         let info = format_adapter_info(&chosen.get_info(), supports_f64);
         let limits = chosen.limits();
-        let required_features = if supports_f64 { wgpu::Features::SHADER_F64 } else { wgpu::Features::empty() };
+        let required_features = if supports_f64 {
+            wgpu::Features::SHADER_F64
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(chosen.request_device(&wgpu::DeviceDescriptor {
             label: Some("nyx-shared-gpu"),
             required_features,
@@ -1465,7 +1522,12 @@ impl GpuContext {
         });
         let reduce_dot_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("linalg-reduce-dot-bgl"),
-            entries: &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, true), bgl_storage(3, false)],
+            entries: &[
+                bgl_uniform(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+            ],
         });
         let reduce_single_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("linalg-reduce-single-bgl"),
@@ -1496,7 +1558,10 @@ impl GpuContext {
             ],
         });
 
-        let make_pipe_from = |mod_ref: &wgpu::ShaderModule, label: &str, bgl: &wgpu::BindGroupLayout, entry: &str| {
+        let make_pipe_from = |mod_ref: &wgpu::ShaderModule,
+                              label: &str,
+                              bgl: &wgpu::BindGroupLayout,
+                              entry: &str| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(bgl)],
@@ -1515,9 +1580,24 @@ impl GpuContext {
         let pipe_scale = make_pipe_from(&shader, "pipe-vec-scale", &unary_bgl, "vec_scale");
         let pipe_axpy = make_pipe_from(&shader, "pipe-vec-axpy", &binary_bgl, "vec_axpy");
         let pipe_aypx = make_pipe_from(&shader, "pipe-vec-aypx", &binary_bgl, "vec_aypx");
-        let pipe_dot_l1 = make_pipe_from(&shader, "pipe-dot-l1", &reduce_dot_bgl, "tree_reduce_dot_l1");
-        let pipe_norm2_l1 = make_pipe_from(&shader, "pipe-norm2-l1", &reduce_single_bgl, "tree_reduce_norm2_l1");
-        let pipe_sum_level = make_pipe_from(&shader, "pipe-sum-level", &reduce_single_bgl, "tree_reduce_sum_level");
+        let pipe_dot_l1 = make_pipe_from(
+            &shader,
+            "pipe-dot-l1",
+            &reduce_dot_bgl,
+            "tree_reduce_dot_l1",
+        );
+        let pipe_norm2_l1 = make_pipe_from(
+            &shader,
+            "pipe-norm2-l1",
+            &reduce_single_bgl,
+            "tree_reduce_norm2_l1",
+        );
+        let pipe_sum_level = make_pipe_from(
+            &shader,
+            "pipe-sum-level",
+            &reduce_single_bgl,
+            "tree_reduce_sum_level",
+        );
         let pipe_sell_spmv = make_pipe_from(&shader, "pipe-sell-spmv", &sell_bgl, "sell_spmv");
         let pipe_cheb = make_pipe_from(&shader, "pipe-cheb-step", &cheb_bgl, "chebyshev_step");
 
@@ -1527,10 +1607,30 @@ impl GpuContext {
                 source: wgpu::ShaderSource::Wgsl(LINALG_F64_WGSL.into()),
             });
             Some(GpuF64Pipelines {
-                pipe_scale: make_pipe_from(&shader_f64, "pipe-vec-scale-f64", &unary_bgl, "vec_scale_f64"),
-                pipe_axpy: make_pipe_from(&shader_f64, "pipe-vec-axpy-f64", &binary_bgl, "vec_axpy_f64"),
-                pipe_aypx: make_pipe_from(&shader_f64, "pipe-vec-aypx-f64", &binary_bgl, "vec_aypx_f64"),
-                pipe_dot_l1: make_pipe_from(&shader_f64, "pipe-dot-l1-f64", &reduce_dot_bgl, "tree_reduce_dot_l1_f64"),
+                pipe_scale: make_pipe_from(
+                    &shader_f64,
+                    "pipe-vec-scale-f64",
+                    &unary_bgl,
+                    "vec_scale_f64",
+                ),
+                pipe_axpy: make_pipe_from(
+                    &shader_f64,
+                    "pipe-vec-axpy-f64",
+                    &binary_bgl,
+                    "vec_axpy_f64",
+                ),
+                pipe_aypx: make_pipe_from(
+                    &shader_f64,
+                    "pipe-vec-aypx-f64",
+                    &binary_bgl,
+                    "vec_aypx_f64",
+                ),
+                pipe_dot_l1: make_pipe_from(
+                    &shader_f64,
+                    "pipe-dot-l1-f64",
+                    &reduce_dot_bgl,
+                    "tree_reduce_dot_l1_f64",
+                ),
                 pipe_norm2_l1: make_pipe_from(
                     &shader_f64,
                     "pipe-norm2-l1-f64",
@@ -1543,9 +1643,24 @@ impl GpuContext {
                     &reduce_single_bgl,
                     "tree_reduce_sum_level_f64",
                 ),
-                pipe_sell_spmv: make_pipe_from(&shader_f64, "pipe-sell-spmv-f64", &sell_bgl, "sell_spmv_f64"),
-                pipe_cast_64_to_32: make_pipe_from(&shader_f64, "pipe-cast-64-to-32", &binary_bgl, "cast_f64_to_f32"),
-                pipe_cast_32_to_64: make_pipe_from(&shader_f64, "pipe-cast-32-to-64", &binary_bgl, "cast_f32_to_f64"),
+                pipe_sell_spmv: make_pipe_from(
+                    &shader_f64,
+                    "pipe-sell-spmv-f64",
+                    &sell_bgl,
+                    "sell_spmv_f64",
+                ),
+                pipe_cast_64_to_32: make_pipe_from(
+                    &shader_f64,
+                    "pipe-cast-64-to-32",
+                    &binary_bgl,
+                    "cast_f64_to_f32",
+                ),
+                pipe_cast_32_to_64: make_pipe_from(
+                    &shader_f64,
+                    "pipe-cast-32-to-64",
+                    &binary_bgl,
+                    "cast_f32_to_f64",
+                ),
             })
         } else {
             None
@@ -1554,12 +1669,16 @@ impl GpuContext {
         let dummy_f32 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("linalg-dummy-f32"),
             contents: bytemuck::bytes_of(&[0.0f32; 4]),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
         let dummy_f64 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("linalg-dummy-f64"),
             contents: bytemuck::bytes_of(&[0.0f64; 4]),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
 
         let init_blocks = 4096usize;
@@ -1567,7 +1686,9 @@ impl GpuContext {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: (len.max(4) * std::mem::size_of::<f64>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
@@ -1614,7 +1735,12 @@ impl GpuContext {
                 pipe_sell_spmv,
                 pipe_cheb,
                 f64_pipes,
-                reduction_scratch: Mutex::new(ReductionScratch { cap_blocks: init_blocks, buf_a, buf_b, readback }),
+                reduction_scratch: Mutex::new(ReductionScratch {
+                    cap_blocks: init_blocks,
+                    buf_a,
+                    buf_b,
+                    readback,
+                }),
             }),
         }
     }
@@ -1645,12 +1771,20 @@ impl GpuContext {
 
     /// Most recent uncaptured/device-lost error message recorded on this context, if any.
     pub fn last_error(&self) -> Option<String> {
-        self.inner.fatal_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.inner
+            .fatal_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Records a non-fatal-to-process GPU error message so subsequent ops cleanly return `Err`.
     pub fn record_error(&self, msg: impl Into<String>) {
-        let mut g = self.inner.fatal_error.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self
+            .inner
+            .fatal_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
             *g = Some(msg.into());
         }
@@ -1667,7 +1801,9 @@ impl GpuContext {
     /// Verifies the device has not been lost or suffered an uncaptured error.
     pub fn check_health(&self) -> Result<(), GpuError> {
         if self.inner.device_lost.load(Ordering::SeqCst) {
-            let msg = self.last_error().unwrap_or_else(|| "wgpu device lost".to_string());
+            let msg = self
+                .last_error()
+                .unwrap_or_else(|| "wgpu device lost".to_string());
             return Err(GpuError::DeviceLost(msg));
         }
         if let Some(msg) = self.last_error() {
@@ -1694,7 +1830,10 @@ impl GpuContext {
     pub fn grid_256(&self, n_items: usize) -> Result<(u32, u32, u32), GpuError> {
         let _ = u32::try_from(n_items)
             .map_err(|_| GpuError::LimitExceeded(format!("item count {n_items} overflows u32")))?;
-        workgroup_grid_256_checked(n_items, self.inner.limits.max_compute_workgroups_per_dimension)
+        workgroup_grid_256_checked(
+            n_items,
+            self.inner.limits.max_compute_workgroups_per_dimension,
+        )
     }
 
     /// Allocates a buffer after validating hardware limits and wrapping creation in error scopes.
@@ -1729,8 +1868,9 @@ impl GpuContext {
         contents: &[u8],
         usage: wgpu::BufferUsages,
     ) -> Result<wgpu::Buffer, GpuError> {
-        let size = u64::try_from(contents.len())
-            .map_err(|_| GpuError::LimitExceeded(format!("buffer '{label}' byte length overflows u64")))?;
+        let size = u64::try_from(contents.len()).map_err(|_| {
+            GpuError::LimitExceeded(format!("buffer '{label}' byte length overflows u64"))
+        })?;
         let bind_limit = if usage.contains(wgpu::BufferUsages::STORAGE) {
             self.inner.limits.max_storage_buffer_binding_size
         } else if usage.contains(wgpu::BufferUsages::UNIFORM) {
@@ -1740,11 +1880,13 @@ impl GpuContext {
         };
         validate_gpu_buffer_limits(label, size, self.inner.limits.max_buffer_size, bind_limit)?;
         self.with_error_scope(|| {
-            self.inner.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage,
-            })
+            self.inner
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents,
+                    usage,
+                })
         })
     }
 
@@ -1755,7 +1897,9 @@ impl GpuContext {
     /// Polls a `map_async` receiver using `250 ms` `PollType::Wait` slices until completion,
     /// `progress::is_cancelled()`, device lost/uncaptured error, or `NYX_GPU_TIMEOUT_S`.
     pub fn poll_map<T>(&self, rx: &mpsc::Receiver<T>) -> Result<T, GpuError> {
-        poll_map_with_timeout(&self.inner.device, self.inner.timeout, rx, || self.check_health())
+        poll_map_with_timeout(&self.inner.device, self.inner.timeout, rx, || {
+            self.check_health()
+        })
     }
 
     /// True when this logical GPU device supports native IEEE-754 `f64` shaders (`SHADER_F64`).
@@ -1776,7 +1920,11 @@ impl GpuContext {
         &self.inner.queue
     }
 
-    pub(crate) fn read_buffer_f32(&self, src: &wgpu::Buffer, len: usize) -> Result<Vec<f32>, GpuError> {
+    pub(crate) fn read_buffer_f32(
+        &self,
+        src: &wgpu::Buffer,
+        len: usize,
+    ) -> Result<Vec<f32>, GpuError> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -1786,9 +1934,12 @@ impl GpuContext {
             byte_len,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         )?;
-        let mut encoder = self.inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gpu-vec-readback-enc"),
-        });
+        let mut encoder =
+            self.inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("gpu-vec-readback-enc"),
+                });
         encoder.copy_buffer_to_buffer(src, 0, &staging, 0, byte_len);
         self.submit_checked(encoder.finish())?;
 
@@ -1799,14 +1950,21 @@ impl GpuContext {
         });
         let map_res = self.poll_map(&rx)?;
         map_res.map_err(|e| GpuError::BufferMap(e.to_string()))?;
-        let mapped = slice.get_mapped_range().map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
         let out: Vec<f32> = bytemuck::cast_slice(&mapped).to_vec();
         drop(mapped);
         staging.unmap();
         Ok(out)
     }
 
-    fn reduce_two_buffers(&self, x: &wgpu::Buffer, y: Option<&wgpu::Buffer>, n: usize) -> Result<f32, GpuError> {
+    fn reduce_two_buffers(
+        &self,
+        x: &wgpu::Buffer,
+        y: Option<&wgpu::Buffer>,
+        n: usize,
+    ) -> Result<f32, GpuError> {
         if n == 0 {
             return Ok(0.0);
         }
@@ -1821,26 +1979,38 @@ impl GpuContext {
         if nblocks > guard.cap_blocks {
             let new_cap = nblocks.next_power_of_two().max(256);
             let bytes_a = checked_elem_bytes(new_cap, std::mem::size_of::<f64>())?;
-            let bytes_b = checked_elem_bytes(new_cap.div_ceil(256).max(4), std::mem::size_of::<f64>())?;
+            let bytes_b =
+                checked_elem_bytes(new_cap.div_ceil(256).max(4), std::mem::size_of::<f64>())?;
             guard.buf_a = self.create_buffer_checked(
                 "reduce-partials-a",
                 bytes_a,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
             )?;
             guard.buf_b = self.create_buffer_checked(
                 "reduce-partials-b",
                 bytes_b,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
             )?;
             guard.cap_blocks = new_cap;
         }
 
-        let mut encoder = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("tree-reduce-enc"),
-        });
+        let mut encoder = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tree-reduce-enc"),
+            });
 
         let (gx, gy, wg_stride) = self.grid_256(n)?;
-        let p_l1 = VecParams { n: n as u32, wg_stride, alpha: 1.0, beta: 0.0 };
+        let p_l1 = VecParams {
+            n: n as u32,
+            wg_stride,
+            alpha: 1.0,
+            beta: 0.0,
+        };
         let u_l1 = self.create_buffer_init_checked(
             "reduce-l1-uniform",
             bytemuck::bytes_of(&p_l1),
@@ -1852,10 +2022,22 @@ impl GpuContext {
                 label: Some("reduce-dot-l1-bg"),
                 layout: &inner.reduce_dot_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_l1.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: yb.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: guard.buf_a.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_l1.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: yb.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: guard.buf_a.as_entire_binding(),
+                    },
                 ],
             });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1870,9 +2052,18 @@ impl GpuContext {
                 label: Some("reduce-norm2-l1-bg"),
                 layout: &inner.reduce_single_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_l1.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: guard.buf_a.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_l1.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: guard.buf_a.as_entire_binding(),
+                    },
                 ],
             });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1888,20 +2079,38 @@ impl GpuContext {
         let mut ping = true;
         while cur_len > 1 {
             let (lgx, lgy, lstride) = self.grid_256(cur_len)?;
-            let p_lvl = VecParams { n: cur_len as u32, wg_stride: lstride, alpha: 1.0, beta: 0.0 };
+            let p_lvl = VecParams {
+                n: cur_len as u32,
+                wg_stride: lstride,
+                alpha: 1.0,
+                beta: 0.0,
+            };
             let u_lvl = self.create_buffer_init_checked(
                 "reduce-lvl-uniform",
                 bytemuck::bytes_of(&p_lvl),
                 wgpu::BufferUsages::UNIFORM,
             )?;
-            let (src_buf, dst_buf) = if ping { (&guard.buf_a, &guard.buf_b) } else { (&guard.buf_b, &guard.buf_a) };
+            let (src_buf, dst_buf) = if ping {
+                (&guard.buf_a, &guard.buf_b)
+            } else {
+                (&guard.buf_b, &guard.buf_a)
+            };
             let bg = inner.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("reduce-sum-lvl-bg"),
                 layout: &inner.reduce_single_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_lvl.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: src_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: dst_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_lvl.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: dst_buf.as_entire_binding(),
+                    },
                 ],
             });
             {
@@ -1928,14 +2137,20 @@ impl GpuContext {
         });
         let map_res = self.poll_map(&rx)?;
         map_res.map_err(|e| GpuError::BufferMap(e.to_string()))?;
-        let mapped = slice.get_mapped_range().map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
         let val = *bytemuck::from_bytes::<f32>(&mapped[0..4]);
         drop(mapped);
         guard.readback.unmap();
         Ok(val)
     }
 
-    pub(crate) fn read_buffer_f64(&self, src: &wgpu::Buffer, len: usize) -> Result<Vec<f64>, GpuError> {
+    pub(crate) fn read_buffer_f64(
+        &self,
+        src: &wgpu::Buffer,
+        len: usize,
+    ) -> Result<Vec<f64>, GpuError> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -1945,9 +2160,12 @@ impl GpuContext {
             byte_len,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         )?;
-        let mut encoder = self.inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gpu-vec-f64-readback-enc"),
-        });
+        let mut encoder =
+            self.inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("gpu-vec-f64-readback-enc"),
+                });
         encoder.copy_buffer_to_buffer(src, 0, &staging, 0, byte_len);
         self.submit_checked(encoder.finish())?;
 
@@ -1958,23 +2176,29 @@ impl GpuContext {
         });
         let map_res = self.poll_map(&rx)?;
         map_res.map_err(|e| GpuError::BufferMap(e.to_string()))?;
-        let mapped = slice.get_mapped_range().map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
         let out: Vec<f64> = bytemuck::cast_slice(&mapped).to_vec();
         drop(mapped);
         staging.unmap();
         Ok(out)
     }
 
-    fn reduce_two_buffers_f64(&self, x: &wgpu::Buffer, y: Option<&wgpu::Buffer>, n: usize) -> Result<f64, GpuError> {
+    fn reduce_two_buffers_f64(
+        &self,
+        x: &wgpu::Buffer,
+        y: Option<&wgpu::Buffer>,
+        n: usize,
+    ) -> Result<f64, GpuError> {
         if n == 0 {
             return Ok(0.0);
         }
         self.check_health()?;
         let inner = &*self.inner;
-        let f64p = inner
-            .f64_pipes
-            .as_ref()
-            .ok_or(GpuError::InvalidArgument("GPU adapter does not support SHADER_F64"))?;
+        let f64p = inner.f64_pipes.as_ref().ok_or(GpuError::InvalidArgument(
+            "GPU adapter does not support SHADER_F64",
+        ))?;
         let nblocks = n.div_ceil(256);
         let mut guard = inner
             .reduction_scratch
@@ -1984,26 +2208,40 @@ impl GpuContext {
         if nblocks > guard.cap_blocks {
             let new_cap = nblocks.next_power_of_two().max(256);
             let bytes_a = checked_elem_bytes(new_cap, std::mem::size_of::<f64>())?;
-            let bytes_b = checked_elem_bytes(new_cap.div_ceil(256).max(4), std::mem::size_of::<f64>())?;
+            let bytes_b =
+                checked_elem_bytes(new_cap.div_ceil(256).max(4), std::mem::size_of::<f64>())?;
             guard.buf_a = self.create_buffer_checked(
                 "reduce-partials-a",
                 bytes_a,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
             )?;
             guard.buf_b = self.create_buffer_checked(
                 "reduce-partials-b",
                 bytes_b,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
             )?;
             guard.cap_blocks = new_cap;
         }
 
-        let mut encoder = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("tree-reduce-f64-enc"),
-        });
+        let mut encoder = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tree-reduce-f64-enc"),
+            });
 
         let (gx, gy, wg_stride) = self.grid_256(n)?;
-        let p_l1 = VecParamsF64 { alpha: 1.0, beta: 0.0, n: n as u32, wg_stride, _pad0: 0, _pad1: 0 };
+        let p_l1 = VecParamsF64 {
+            alpha: 1.0,
+            beta: 0.0,
+            n: n as u32,
+            wg_stride,
+            _pad0: 0,
+            _pad1: 0,
+        };
         let u_l1 = self.create_buffer_init_checked(
             "reduce-l1-f64-uniform",
             bytemuck::bytes_of(&p_l1),
@@ -2015,10 +2253,22 @@ impl GpuContext {
                 label: Some("reduce-dot-l1-f64-bg"),
                 layout: &inner.reduce_dot_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_l1.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: yb.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: guard.buf_a.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_l1.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: yb.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: guard.buf_a.as_entire_binding(),
+                    },
                 ],
             });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2033,9 +2283,18 @@ impl GpuContext {
                 label: Some("reduce-norm2-l1-f64-bg"),
                 layout: &inner.reduce_single_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_l1.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: guard.buf_a.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_l1.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: guard.buf_a.as_entire_binding(),
+                    },
                 ],
             });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2051,20 +2310,40 @@ impl GpuContext {
         let mut ping = true;
         while cur_len > 1 {
             let (lgx, lgy, lstride) = self.grid_256(cur_len)?;
-            let p_lvl = VecParamsF64 { alpha: 1.0, beta: 0.0, n: cur_len as u32, wg_stride: lstride, _pad0: 0, _pad1: 0 };
+            let p_lvl = VecParamsF64 {
+                alpha: 1.0,
+                beta: 0.0,
+                n: cur_len as u32,
+                wg_stride: lstride,
+                _pad0: 0,
+                _pad1: 0,
+            };
             let u_lvl = self.create_buffer_init_checked(
                 "reduce-lvl-f64-uniform",
                 bytemuck::bytes_of(&p_lvl),
                 wgpu::BufferUsages::UNIFORM,
             )?;
-            let (src_buf, dst_buf) = if ping { (&guard.buf_a, &guard.buf_b) } else { (&guard.buf_b, &guard.buf_a) };
+            let (src_buf, dst_buf) = if ping {
+                (&guard.buf_a, &guard.buf_b)
+            } else {
+                (&guard.buf_b, &guard.buf_a)
+            };
             let bg = inner.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("reduce-sum-lvl-f64-bg"),
                 layout: &inner.reduce_single_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_lvl.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: src_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: dst_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_lvl.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: dst_buf.as_entire_binding(),
+                    },
                 ],
             });
             {
@@ -2091,7 +2370,9 @@ impl GpuContext {
         });
         let map_res = self.poll_map(&rx)?;
         map_res.map_err(|e| GpuError::BufferMap(e.to_string()))?;
-        let mapped = slice.get_mapped_range().map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
         let val = *bytemuck::from_bytes::<f64>(&mapped[0..8]);
         drop(mapped);
         guard.readback.unmap();
@@ -2113,7 +2394,10 @@ pub struct GpuVecF32 {
 #[cfg(feature = "gpu")]
 impl fmt::Debug for GpuVecF32 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GpuVecF32").field("len", &self.len).field("device", &self.ctx.info().name).finish()
+        f.debug_struct("GpuVecF32")
+            .field("len", &self.len)
+            .field("device", &self.ctx.info().name)
+            .finish()
     }
 }
 
@@ -2122,33 +2406,55 @@ impl Clone for GpuVecF32 {
     fn clone(&self) -> Self {
         if let Err(err) = self.ctx.check_health() {
             self.ctx.record_error(err.to_string());
-            return Self { ctx: self.ctx.clone(), buf: self.ctx.inner.dummy_f32.clone(), len: self.len };
+            return Self {
+                ctx: self.ctx.clone(),
+                buf: self.ctx.inner.dummy_f32.clone(),
+                len: self.len,
+            };
         }
         let Ok(byte_size) = checked_elem_bytes(self.len.max(4), std::mem::size_of::<f32>()) else {
             self.ctx.record_error("GpuVecF32::clone byte size overflow");
-            return Self { ctx: self.ctx.clone(), buf: self.ctx.inner.dummy_f32.clone(), len: self.len };
+            return Self {
+                ctx: self.ctx.clone(),
+                buf: self.ctx.inner.dummy_f32.clone(),
+                len: self.len,
+            };
         };
         let new_buf = match self.ctx.create_buffer_checked(
             "gpu-vec-f32-clone",
             byte_size,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         ) {
             Ok(b) => b,
             Err(e) => {
                 self.ctx.record_error(e.to_string());
-                return Self { ctx: self.ctx.clone(), buf: self.ctx.inner.dummy_f32.clone(), len: self.len };
+                return Self {
+                    ctx: self.ctx.clone(),
+                    buf: self.ctx.inner.dummy_f32.clone(),
+                    len: self.len,
+                };
             }
         };
         if self.len > 0 {
-            let mut encoder = self.ctx.inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("gpu-vec-clone-enc"),
-            });
+            let mut encoder =
+                self.ctx
+                    .inner
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("gpu-vec-clone-enc"),
+                    });
             encoder.copy_buffer_to_buffer(&self.buf, 0, &new_buf, 0, (self.len * 4) as u64);
             if let Err(e) = self.ctx.submit_checked(encoder.finish()) {
                 self.ctx.record_error(e.to_string());
             }
         }
-        Self { ctx: self.ctx.clone(), buf: new_buf, len: self.len }
+        Self {
+            ctx: self.ctx.clone(),
+            buf: new_buf,
+            len: self.len,
+        }
     }
 }
 
@@ -2168,9 +2474,15 @@ impl GpuVecF32 {
         let buf = ctx.create_buffer_init_checked(
             "gpu-vec-f32",
             bytemuck::cast_slice(&zeros),
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         )?;
-        Ok(Self { ctx: ctx.clone(), buf, len })
+        Ok(Self {
+            ctx: ctx.clone(),
+            buf,
+            len,
+        })
     }
 
     /// Allocates a zero-initialised `GpuVecF32` of length `len` on `ctx` (recording any GPU error cleanly without panicking).
@@ -2179,7 +2491,11 @@ impl GpuVecF32 {
             Ok(v) => v,
             Err(e) => {
                 ctx.record_error(e.to_string());
-                Self { ctx: ctx.clone(), buf: ctx.inner.dummy_f32.clone(), len }
+                Self {
+                    ctx: ctx.clone(),
+                    buf: ctx.inner.dummy_f32.clone(),
+                    len,
+                }
             }
         }
     }
@@ -2190,7 +2506,9 @@ impl GpuVecF32 {
             ctx.create_buffer_init_checked(
                 "gpu-vec-f32",
                 bytemuck::cast_slice(data),
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
             )?
         } else {
             let mut pad = [0.0f32; 4];
@@ -2198,10 +2516,16 @@ impl GpuVecF32 {
             ctx.create_buffer_init_checked(
                 "gpu-vec-f32",
                 bytemuck::bytes_of(&pad),
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
             )?
         };
-        Ok(Self { ctx: ctx.clone(), buf, len: data.len() })
+        Ok(Self {
+            ctx: ctx.clone(),
+            buf,
+            len: data.len(),
+        })
     }
 
     /// Allocates and uploads a `GpuVecF32` from an `f32` host slice (recording any GPU error cleanly without panicking).
@@ -2210,7 +2534,11 @@ impl GpuVecF32 {
             Ok(v) => v,
             Err(e) => {
                 ctx.record_error(e.to_string());
-                Self { ctx: ctx.clone(), buf: ctx.inner.dummy_f32.clone(), len: data.len() }
+                Self {
+                    ctx: ctx.clone(),
+                    buf: ctx.inner.dummy_f32.clone(),
+                    len: data.len(),
+                }
             }
         }
     }
@@ -2247,11 +2575,18 @@ impl GpuVecF32 {
     pub fn write_f32(&mut self, data: &[f32]) -> Result<(), GpuError> {
         self.ctx.check_health()?;
         if data.len() != self.len {
-            return Err(GpuError::DimensionMismatch { expected: self.len, got: data.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: self.len,
+                got: data.len(),
+            });
         }
         if !data.is_empty() {
-            self.ctx
-                .with_error_scope(|| self.ctx.inner.queue.write_buffer(&self.buf, 0, bytemuck::cast_slice(data)))?;
+            self.ctx.with_error_scope(|| {
+                self.ctx
+                    .inner
+                    .queue
+                    .write_buffer(&self.buf, 0, bytemuck::cast_slice(data))
+            })?;
         }
         Ok(())
     }
@@ -2260,12 +2595,16 @@ impl GpuVecF32 {
     pub fn dot_f32(&self, other: &Self) -> Result<f32, GpuError> {
         self.ctx.check_health()?;
         if self.len != other.len {
-            return Err(GpuError::DimensionMismatch { expected: self.len, got: other.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: self.len,
+                got: other.len(),
+            });
         }
         if std::ptr::eq(&self.buf, &other.buf) {
             self.ctx.reduce_two_buffers(&self.buf, None, self.len)
         } else {
-            self.ctx.reduce_two_buffers(&self.buf, Some(&other.buf), self.len)
+            self.ctx
+                .reduce_two_buffers(&self.buf, Some(&other.buf), self.len)
         }
     }
 
@@ -2275,7 +2614,13 @@ impl GpuVecF32 {
         self.ctx.reduce_two_buffers(&self.buf, None, self.len)
     }
 
-    fn try_dispatch_binary(&mut self, other: &Self, alpha: f32, beta: f32, is_axpy: bool) -> Result<(), GpuError> {
+    fn try_dispatch_binary(
+        &mut self,
+        other: &Self,
+        alpha: f32,
+        beta: f32,
+        is_axpy: bool,
+    ) -> Result<(), GpuError> {
         self.ctx.check_health()?;
         let n = self.len.min(other.len);
         if n == 0 {
@@ -2283,7 +2628,12 @@ impl GpuVecF32 {
         }
         let inner = &*self.ctx.inner;
         let (gx, gy, wg_stride) = self.ctx.grid_256(n)?;
-        let params = VecParams { n: n as u32, wg_stride, alpha, beta };
+        let params = VecParams {
+            n: n as u32,
+            wg_stride,
+            alpha,
+            beta,
+        };
         let ubuf = self.ctx.create_buffer_init_checked(
             "vec-bin-uniform",
             bytemuck::bytes_of(&params),
@@ -2293,20 +2643,35 @@ impl GpuVecF32 {
             label: Some("vec-bin-bg"),
             layout: &inner.binary_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: other.buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: other.buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.buf.as_entire_binding(),
+                },
             ],
         });
-        let mut encoder = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vec-bin-enc"),
-        });
+        let mut encoder = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vec-bin-enc"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vec-bin-pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(if is_axpy { &inner.pipe_axpy } else { &inner.pipe_aypx });
+            pass.set_pipeline(if is_axpy {
+                &inner.pipe_axpy
+            } else {
+                &inner.pipe_aypx
+            });
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
@@ -2327,7 +2692,12 @@ impl GpuVecF32 {
         }
         let inner = &*self.ctx.inner;
         let (gx, gy, wg_stride) = self.ctx.grid_256(self.len)?;
-        let params = VecParams { n: self.len as u32, wg_stride, alpha, beta: 0.0 };
+        let params = VecParams {
+            n: self.len as u32,
+            wg_stride,
+            alpha,
+            beta: 0.0,
+        };
         let ubuf = self.ctx.create_buffer_init_checked(
             "vec-scale-uniform",
             bytemuck::bytes_of(&params),
@@ -2337,13 +2707,21 @@ impl GpuVecF32 {
             label: Some("vec-scale-bg"),
             layout: &inner.unary_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.buf.as_entire_binding(),
+                },
             ],
         });
-        let mut encoder = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vec-scale-enc"),
-        });
+        let mut encoder = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vec-scale-enc"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vec-scale-pass"),
@@ -2410,9 +2788,13 @@ impl Vector for GpuVecF32 {
         if n == 0 {
             return;
         }
-        let mut encoder = self.ctx.inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gpu-vec-copy-enc"),
-        });
+        let mut encoder =
+            self.ctx
+                .inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("gpu-vec-copy-enc"),
+                });
         encoder.copy_buffer_to_buffer(&other.buf, 0, &self.buf, 0, (n * 4) as u64);
         if let Err(e) = self.ctx.submit_checked(encoder.finish()) {
             self.ctx.record_error(e.to_string());
@@ -2467,7 +2849,9 @@ impl GpuSellCSigmaF32 {
     /// to device storage buffers.
     pub fn from_csr(ctx: &GpuContext, csr: &Csr<f64>) -> Result<Self, GpuError> {
         if csr.values().iter().any(|v| !v.is_finite()) {
-            return Err(GpuError::InvalidArgument("CSR matrix contains non-finite entries"));
+            return Err(GpuError::InvalidArgument(
+                "CSR matrix contains non-finite entries",
+            ));
         }
         let sell = SellCSigma::from_csr_with(csr, DEFAULT_SELL_C, DEFAULT_SELL_SIGMA)
             .map_err(|_| GpuError::InvalidArgument("failed to convert CSR to SELL-32-128"))?;
@@ -2477,12 +2861,17 @@ impl GpuSellCSigmaF32 {
     /// Uploads a host `SellCSigma<f64>` (`C = 32`) to device `f32` storage buffers.
     pub fn from_sell(ctx: &GpuContext, sell: &SellCSigma<f64>) -> Result<Self, GpuError> {
         if sell.c() != 32 {
-            return Err(GpuError::InvalidArgument("GpuSellCSigmaF32 requires slice height C == 32"));
+            return Err(GpuError::InvalidArgument(
+                "GpuSellCSigmaF32 requires slice height C == 32",
+            ));
         }
         ctx.check_health()?;
         let mut sp_u32 = Vec::with_capacity(sell.slice_ptr().len());
         for &p in sell.slice_ptr() {
-            sp_u32.push(u32::try_from(p).map_err(|_| GpuError::InvalidArgument("SELL slice_ptr overflows u32"))?);
+            sp_u32.push(
+                u32::try_from(p)
+                    .map_err(|_| GpuError::InvalidArgument("SELL slice_ptr overflows u32"))?,
+            );
         }
         let n_slices = u32::try_from(sell.slice_ptr().len().saturating_sub(1))
             .map_err(|_| GpuError::LimitExceeded("SELL n_slices overflows u32".to_string()))?;
@@ -2513,11 +2902,16 @@ impl GpuSellCSigmaF32 {
         let row_lengths_buf = mk_u32("sell-row-lengths", sell.row_lengths())?;
         let perm_buf = mk_u32("sell-perm", sell.perm())?;
 
-        let total_threads = (n_slices as usize)
-            .checked_mul(32)
-            .ok_or_else(|| GpuError::LimitExceeded("SELL total_threads overflows usize".to_string()))?;
+        let total_threads = (n_slices as usize).checked_mul(32).ok_or_else(|| {
+            GpuError::LimitExceeded("SELL total_threads overflows usize".to_string())
+        })?;
         let (gx, gy, wg_stride) = ctx.grid_256(total_threads)?;
-        let sp_params = SellParams { nrows: nrows_u32, n_slices, wg_stride, mode: 0 };
+        let sp_params = SellParams {
+            nrows: nrows_u32,
+            n_slices,
+            wg_stride,
+            mode: 0,
+        };
         let uniform_spmv = ctx.create_buffer_init_checked(
             "sell-spmv-uniform",
             bytemuck::bytes_of(&sp_params),
@@ -2564,7 +2958,12 @@ impl GpuSellCSigmaF32 {
         } else {
             let total_threads = (self.n_slices as usize) * 32;
             let (_, _, wg_stride) = self.ctx.grid_256(total_threads)?;
-            let p = SellParams { nrows: self.nrows as u32, n_slices: self.n_slices, wg_stride, mode };
+            let p = SellParams {
+                nrows: self.nrows as u32,
+                n_slices: self.n_slices,
+                wg_stride,
+                mode,
+            };
             Some(self.ctx.create_buffer_init_checked(
                 "sell-mode-uniform",
                 bytemuck::bytes_of(&p),
@@ -2576,15 +2975,42 @@ impl GpuSellCSigmaF32 {
             label: Some("sell-spmv-bg"),
             layout: &inner.sell_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: u_ref.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.slice_ptr_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.col_idx_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.values_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.row_lengths_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.perm_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: x_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: rhs_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: y_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_ref.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.slice_ptr_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.col_idx_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.values_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.row_lengths_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.perm_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: x_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: rhs_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: y_buf.as_entire_binding(),
+                },
             ],
         }))
     }
@@ -2593,19 +3019,27 @@ impl GpuSellCSigmaF32 {
     pub fn spmv(&self, x: &GpuVecF32, y: &mut GpuVecF32) -> Result<(), GpuError> {
         self.ctx.check_health()?;
         if x.len() != self.ncols {
-            return Err(GpuError::DimensionMismatch { expected: self.ncols, got: x.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: self.ncols,
+                got: x.len(),
+            });
         }
         if y.len() != self.nrows {
-            return Err(GpuError::DimensionMismatch { expected: self.nrows, got: y.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: self.nrows,
+                got: y.len(),
+            });
         }
         if self.nrows == 0 {
             return Ok(());
         }
         let inner = &*self.ctx.inner;
         let bg = self.create_bind_group(0, &x.buf, &inner.dummy_f32, &y.buf)?;
-        let mut encoder = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sell-spmv-enc"),
-        });
+        let mut encoder = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sell-spmv-enc"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sell-spmv-pass"),
@@ -2628,13 +3062,15 @@ impl DeviceLinearOperator<GpuVecF32> for GpuSellCSigmaF32 {
     }
     fn apply(&self, x: &GpuVecF32, y: &mut GpuVecF32) {
         if let Err(err) = self.spmv(x, y) {
-            self.ctx.record_fallback_warning("GpuSellCSigmaF32::apply", &err.to_string());
+            self.ctx
+                .record_fallback_warning("GpuSellCSigmaF32::apply", &err.to_string());
         }
     }
     fn try_apply(&self, x: &GpuVecF32, y: &mut GpuVecF32) -> Result<(), String> {
         self.spmv(x, y).map_err(|e| {
             let msg = e.to_string();
-            self.ctx.record_fallback_warning("GpuSellCSigmaF32::try_apply", &msg);
+            self.ctx
+                .record_fallback_warning("GpuSellCSigmaF32::try_apply", &msg);
             msg
         })
     }
@@ -2659,7 +3095,10 @@ pub struct GpuVecF64 {
 #[cfg(feature = "gpu")]
 impl fmt::Debug for GpuVecF64 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GpuVecF64").field("len", &self.len).field("device", &self.ctx.info().name).finish()
+        f.debug_struct("GpuVecF64")
+            .field("len", &self.len)
+            .field("device", &self.ctx.info().name)
+            .finish()
     }
 }
 
@@ -2668,33 +3107,55 @@ impl Clone for GpuVecF64 {
     fn clone(&self) -> Self {
         if let Err(err) = self.ctx.check_health() {
             self.ctx.record_error(err.to_string());
-            return Self { ctx: self.ctx.clone(), buf: self.ctx.inner.dummy_f64.clone(), len: self.len };
+            return Self {
+                ctx: self.ctx.clone(),
+                buf: self.ctx.inner.dummy_f64.clone(),
+                len: self.len,
+            };
         }
         let Ok(byte_size) = checked_elem_bytes(self.len.max(4), std::mem::size_of::<f64>()) else {
             self.ctx.record_error("GpuVecF64::clone byte size overflow");
-            return Self { ctx: self.ctx.clone(), buf: self.ctx.inner.dummy_f64.clone(), len: self.len };
+            return Self {
+                ctx: self.ctx.clone(),
+                buf: self.ctx.inner.dummy_f64.clone(),
+                len: self.len,
+            };
         };
         let new_buf = match self.ctx.create_buffer_checked(
             "gpu-vec-f64-clone",
             byte_size,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         ) {
             Ok(b) => b,
             Err(e) => {
                 self.ctx.record_error(e.to_string());
-                return Self { ctx: self.ctx.clone(), buf: self.ctx.inner.dummy_f64.clone(), len: self.len };
+                return Self {
+                    ctx: self.ctx.clone(),
+                    buf: self.ctx.inner.dummy_f64.clone(),
+                    len: self.len,
+                };
             }
         };
         if self.len > 0 {
-            let mut encoder = self.ctx.inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("gpu-vec-f64-clone-enc"),
-            });
+            let mut encoder =
+                self.ctx
+                    .inner
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("gpu-vec-f64-clone-enc"),
+                    });
             encoder.copy_buffer_to_buffer(&self.buf, 0, &new_buf, 0, (self.len * 8) as u64);
             if let Err(e) = self.ctx.submit_checked(encoder.finish()) {
                 self.ctx.record_error(e.to_string());
             }
         }
-        Self { ctx: self.ctx.clone(), buf: new_buf, len: self.len }
+        Self {
+            ctx: self.ctx.clone(),
+            buf: new_buf,
+            len: self.len,
+        }
     }
 }
 
@@ -2705,7 +3166,9 @@ impl GpuVecF64 {
         if ctx.supports_f64() {
             Ok(())
         } else {
-            Err(GpuError::InvalidArgument("GPU adapter does not support SHADER_F64"))
+            Err(GpuError::InvalidArgument(
+                "GPU adapter does not support SHADER_F64",
+            ))
         }
     }
 
@@ -2724,9 +3187,15 @@ impl GpuVecF64 {
         let buf = ctx.create_buffer_init_checked(
             "gpu-vec-f64",
             bytemuck::cast_slice(&zeros),
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         )?;
-        Ok(Self { ctx: ctx.clone(), buf, len })
+        Ok(Self {
+            ctx: ctx.clone(),
+            buf,
+            len,
+        })
     }
 
     /// Allocates and uploads a `GpuVecF64` from an `f64` host slice without narrowing.
@@ -2736,7 +3205,9 @@ impl GpuVecF64 {
             ctx.create_buffer_init_checked(
                 "gpu-vec-f64",
                 bytemuck::cast_slice(data),
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
             )?
         } else {
             let mut pad = [0.0f64; 4];
@@ -2744,10 +3215,16 @@ impl GpuVecF64 {
             ctx.create_buffer_init_checked(
                 "gpu-vec-f64",
                 bytemuck::bytes_of(&pad),
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
             )?
         };
-        Ok(Self { ctx: ctx.clone(), buf, len: data.len() })
+        Ok(Self {
+            ctx: ctx.clone(),
+            buf,
+            len: data.len(),
+        })
     }
 
     #[inline]
@@ -2770,28 +3247,47 @@ impl GpuVecF64 {
     pub fn write_f64(&mut self, data: &[f64]) -> Result<(), GpuError> {
         self.ctx.check_health()?;
         if data.len() != self.len {
-            return Err(GpuError::DimensionMismatch { expected: self.len, got: data.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: self.len,
+                got: data.len(),
+            });
         }
         if !data.is_empty() {
-            self.ctx
-                .with_error_scope(|| self.ctx.inner.queue.write_buffer(&self.buf, 0, bytemuck::cast_slice(data)))?;
+            self.ctx.with_error_scope(|| {
+                self.ctx
+                    .inner
+                    .queue
+                    .write_buffer(&self.buf, 0, bytemuck::cast_slice(data))
+            })?;
         }
         Ok(())
     }
 
-    fn try_dispatch_binary(&mut self, other: &Self, alpha: f64, beta: f64, is_axpy: bool) -> Result<(), GpuError> {
+    fn try_dispatch_binary(
+        &mut self,
+        other: &Self,
+        alpha: f64,
+        beta: f64,
+        is_axpy: bool,
+    ) -> Result<(), GpuError> {
         self.ctx.check_health()?;
         let n = self.len.min(other.len);
         if n == 0 {
             return Ok(());
         }
         let inner = &*self.ctx.inner;
-        let f64p = inner
-            .f64_pipes
-            .as_ref()
-            .ok_or(GpuError::InvalidArgument("GPU adapter does not support SHADER_F64"))?;
+        let f64p = inner.f64_pipes.as_ref().ok_or(GpuError::InvalidArgument(
+            "GPU adapter does not support SHADER_F64",
+        ))?;
         let (gx, gy, wg_stride) = self.ctx.grid_256(n)?;
-        let params = VecParamsF64 { alpha, beta, n: n as u32, wg_stride, _pad0: 0, _pad1: 0 };
+        let params = VecParamsF64 {
+            alpha,
+            beta,
+            n: n as u32,
+            wg_stride,
+            _pad0: 0,
+            _pad1: 0,
+        };
         let ubuf = self.ctx.create_buffer_init_checked(
             "vec-f64-bin-uniform",
             bytemuck::bytes_of(&params),
@@ -2801,20 +3297,35 @@ impl GpuVecF64 {
             label: Some("vec-f64-bin-bg"),
             layout: &inner.binary_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: other.buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: other.buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.buf.as_entire_binding(),
+                },
             ],
         });
-        let mut encoder = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vec-f64-bin-enc"),
-        });
+        let mut encoder = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vec-f64-bin-enc"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vec-f64-bin-pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(if is_axpy { &f64p.pipe_axpy } else { &f64p.pipe_aypx });
+            pass.set_pipeline(if is_axpy {
+                &f64p.pipe_axpy
+            } else {
+                &f64p.pipe_aypx
+            });
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
@@ -2834,12 +3345,18 @@ impl GpuVecF64 {
             return Ok(());
         }
         let inner = &*self.ctx.inner;
-        let f64p = inner
-            .f64_pipes
-            .as_ref()
-            .ok_or(GpuError::InvalidArgument("GPU adapter does not support SHADER_F64"))?;
+        let f64p = inner.f64_pipes.as_ref().ok_or(GpuError::InvalidArgument(
+            "GPU adapter does not support SHADER_F64",
+        ))?;
         let (gx, gy, wg_stride) = self.ctx.grid_256(self.len)?;
-        let params = VecParamsF64 { alpha, beta: 0.0, n: self.len as u32, wg_stride, _pad0: 0, _pad1: 0 };
+        let params = VecParamsF64 {
+            alpha,
+            beta: 0.0,
+            n: self.len as u32,
+            wg_stride,
+            _pad0: 0,
+            _pad1: 0,
+        };
         let ubuf = self.ctx.create_buffer_init_checked(
             "vec-f64-scale-uniform",
             bytemuck::bytes_of(&params),
@@ -2849,13 +3366,21 @@ impl GpuVecF64 {
             label: Some("vec-f64-scale-bg"),
             layout: &inner.unary_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.buf.as_entire_binding(),
+                },
             ],
         });
-        let mut encoder = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vec-f64-scale-enc"),
-        });
+        let mut encoder = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vec-f64-scale-enc"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vec-f64-scale-pass"),
@@ -2892,7 +3417,8 @@ impl Vector for GpuVecF64 {
         let res = if std::ptr::eq(&self.buf, &other.buf) {
             self.ctx.reduce_two_buffers_f64(&self.buf, None, self.len)
         } else {
-            self.ctx.reduce_two_buffers_f64(&self.buf, Some(&other.buf), self.len)
+            self.ctx
+                .reduce_two_buffers_f64(&self.buf, Some(&other.buf), self.len)
         };
         res.unwrap_or(f64::NAN)
     }
@@ -2902,7 +3428,9 @@ impl Vector for GpuVecF64 {
     }
 
     fn norm2_sq(&self) -> f64 {
-        self.ctx.reduce_two_buffers_f64(&self.buf, None, self.len).unwrap_or(f64::NAN)
+        self.ctx
+            .reduce_two_buffers_f64(&self.buf, None, self.len)
+            .unwrap_or(f64::NAN)
     }
 
     fn axpy(&mut self, a: f64, x: &Self) {
@@ -2930,9 +3458,13 @@ impl Vector for GpuVecF64 {
         if n == 0 {
             return;
         }
-        let mut encoder = self.ctx.inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gpu-vec-f64-copy-enc"),
-        });
+        let mut encoder =
+            self.ctx
+                .inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("gpu-vec-f64-copy-enc"),
+                });
         encoder.copy_buffer_to_buffer(&other.buf, 0, &self.buf, 0, (n * 8) as u64);
         if let Err(e) = self.ctx.submit_checked(encoder.finish()) {
             self.ctx.record_error(e.to_string());
@@ -2940,7 +3472,8 @@ impl Vector for GpuVecF64 {
     }
 
     fn to_host(&self) -> Vec<f64> {
-        self.to_host_f64().unwrap_or_else(|_| vec![f64::NAN; self.len])
+        self.to_host_f64()
+            .unwrap_or_else(|_| vec![f64::NAN; self.len])
     }
 
     fn from_host(&mut self, host: &[f64]) {
@@ -2978,10 +3511,14 @@ impl GpuSellCSigmaF64 {
     /// Converts a host [`Csr<f64>`] into `SELL-32-128` and uploads full `f64` values to the GPU.
     pub fn from_csr(ctx: &GpuContext, csr: &Csr<f64>) -> Result<Self, GpuError> {
         if !ctx.supports_f64() {
-            return Err(GpuError::InvalidArgument("GPU adapter does not support SHADER_F64"));
+            return Err(GpuError::InvalidArgument(
+                "GPU adapter does not support SHADER_F64",
+            ));
         }
         if csr.values().iter().any(|v| !v.is_finite()) {
-            return Err(GpuError::InvalidArgument("CSR matrix contains non-finite entries"));
+            return Err(GpuError::InvalidArgument(
+                "CSR matrix contains non-finite entries",
+            ));
         }
         let sell = SellCSigma::from_csr_with(csr, DEFAULT_SELL_C, DEFAULT_SELL_SIGMA)
             .map_err(|_| GpuError::InvalidArgument("failed to convert CSR to SELL-32-128"))?;
@@ -2991,15 +3528,22 @@ impl GpuSellCSigmaF64 {
     /// Uploads a host `SellCSigma<f64>` (`C = 32`) to device `f64` storage buffers.
     pub fn from_sell(ctx: &GpuContext, sell: &SellCSigma<f64>) -> Result<Self, GpuError> {
         if !ctx.supports_f64() {
-            return Err(GpuError::InvalidArgument("GPU adapter does not support SHADER_F64"));
+            return Err(GpuError::InvalidArgument(
+                "GPU adapter does not support SHADER_F64",
+            ));
         }
         if sell.c() != 32 {
-            return Err(GpuError::InvalidArgument("GpuSellCSigmaF64 requires slice height C == 32"));
+            return Err(GpuError::InvalidArgument(
+                "GpuSellCSigmaF64 requires slice height C == 32",
+            ));
         }
         ctx.check_health()?;
         let mut sp_u32 = Vec::with_capacity(sell.slice_ptr().len());
         for &p in sell.slice_ptr() {
-            sp_u32.push(u32::try_from(p).map_err(|_| GpuError::InvalidArgument("SELL slice_ptr overflows u32"))?);
+            sp_u32.push(
+                u32::try_from(p)
+                    .map_err(|_| GpuError::InvalidArgument("SELL slice_ptr overflows u32"))?,
+            );
         }
         let n_slices = u32::try_from(sell.slice_ptr().len().saturating_sub(1))
             .map_err(|_| GpuError::LimitExceeded("SELL n_slices overflows u32".to_string()))?;
@@ -3019,18 +3563,27 @@ impl GpuSellCSigmaF64 {
         } else {
             bytemuck::cast_slice(sell.values())
         };
-        let values_buf = ctx.create_buffer_init_checked("sell-f64-values", values_bytes, wgpu::BufferUsages::STORAGE)?;
+        let values_buf = ctx.create_buffer_init_checked(
+            "sell-f64-values",
+            values_bytes,
+            wgpu::BufferUsages::STORAGE,
+        )?;
 
         let slice_ptr_buf = mk_u32("sell-f64-slice-ptr", &sp_u32)?;
         let col_idx_buf = mk_u32("sell-f64-col-idx", sell.col_idx())?;
         let row_lengths_buf = mk_u32("sell-f64-row-lengths", sell.row_lengths())?;
         let perm_buf = mk_u32("sell-f64-perm", sell.perm())?;
 
-        let total_threads = (n_slices as usize)
-            .checked_mul(32)
-            .ok_or_else(|| GpuError::LimitExceeded("SELL total_threads overflows usize".to_string()))?;
+        let total_threads = (n_slices as usize).checked_mul(32).ok_or_else(|| {
+            GpuError::LimitExceeded("SELL total_threads overflows usize".to_string())
+        })?;
         let (gx, gy, wg_stride) = ctx.grid_256(total_threads)?;
-        let sp_params = SellParams { nrows: nrows_u32, n_slices, wg_stride, mode: 0 };
+        let sp_params = SellParams {
+            nrows: nrows_u32,
+            n_slices,
+            wg_stride,
+            mode: 0,
+        };
         let uniform_spmv = ctx.create_buffer_init_checked(
             "sell-f64-spmv-uniform",
             bytemuck::bytes_of(&sp_params),
@@ -3067,37 +3620,71 @@ impl GpuSellCSigmaF64 {
     pub fn spmv(&self, x: &GpuVecF64, y: &mut GpuVecF64) -> Result<(), GpuError> {
         self.ctx.check_health()?;
         if x.len() != self.ncols {
-            return Err(GpuError::DimensionMismatch { expected: self.ncols, got: x.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: self.ncols,
+                got: x.len(),
+            });
         }
         if y.len() != self.nrows {
-            return Err(GpuError::DimensionMismatch { expected: self.nrows, got: y.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: self.nrows,
+                got: y.len(),
+            });
         }
         if self.nrows == 0 {
             return Ok(());
         }
         let inner = &*self.ctx.inner;
-        let f64p = inner
-            .f64_pipes
-            .as_ref()
-            .ok_or(GpuError::InvalidArgument("GPU adapter does not support SHADER_F64"))?;
+        let f64p = inner.f64_pipes.as_ref().ok_or(GpuError::InvalidArgument(
+            "GPU adapter does not support SHADER_F64",
+        ))?;
         let bg = inner.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sell-f64-spmv-bg"),
             layout: &inner.sell_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_spmv.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.slice_ptr_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.col_idx_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.values_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.row_lengths_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.perm_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: x.buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: inner.dummy_f64.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: y.buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_spmv.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.slice_ptr_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.col_idx_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.values_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.row_lengths_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.perm_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: x.buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: inner.dummy_f64.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: y.buf.as_entire_binding(),
+                },
             ],
         });
-        let mut encoder = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sell-f64-spmv-enc"),
-        });
+        let mut encoder = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sell-f64-spmv-enc"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sell-f64-spmv-pass"),
@@ -3120,13 +3707,15 @@ impl DeviceLinearOperator<GpuVecF64> for GpuSellCSigmaF64 {
     }
     fn apply(&self, x: &GpuVecF64, y: &mut GpuVecF64) {
         if let Err(err) = self.spmv(x, y) {
-            self.ctx.record_fallback_warning("GpuSellCSigmaF64::apply", &err.to_string());
+            self.ctx
+                .record_fallback_warning("GpuSellCSigmaF64::apply", &err.to_string());
         }
     }
     fn try_apply(&self, x: &GpuVecF64, y: &mut GpuVecF64) -> Result<(), String> {
         self.spmv(x, y).map_err(|e| {
             let msg = e.to_string();
-            self.ctx.record_fallback_warning("GpuSellCSigmaF64::try_apply", &msg);
+            self.ctx
+                .record_fallback_warning("GpuSellCSigmaF64::try_apply", &msg);
             msg
         })
     }
@@ -3220,7 +3809,9 @@ impl GpuAmgF32 {
             ctx.create_buffer_init_checked(
                 label,
                 bytemuck::cast_slice(&zeros),
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
             )
         };
 
@@ -3244,8 +3835,14 @@ impl GpuAmgF32 {
             let lf = &levels[lvl];
             let nrows = lf.a.nrows;
             let a_gpu = GpuSellCSigmaF32::from_csr(ctx, &lf.a_f64)?;
-            let p_f64 = lf.p_f64.as_ref().ok_or(GpuError::InvalidArgument("missing P on fine AMG level"))?;
-            let r_f64 = lf.r_f64.as_ref().ok_or(GpuError::InvalidArgument("missing R on fine AMG level"))?;
+            let p_f64 = lf
+                .p_f64
+                .as_ref()
+                .ok_or(GpuError::InvalidArgument("missing P on fine AMG level"))?;
+            let r_f64 = lf
+                .r_f64
+                .as_ref()
+                .ok_or(GpuError::InvalidArgument("missing R on fine AMG level"))?;
             let p_gpu = GpuSellCSigmaF32::from_csr(ctx, p_f64)?;
             let r_gpu = GpuSellCSigmaF32::from_csr(ctx, r_f64)?;
 
@@ -3261,12 +3858,22 @@ impl GpuAmgF32 {
                 )?
             };
 
-            let next_rhs = if lvl + 1 < n_fine { &fine_rhs[lvl + 1] } else { &coarse_rhs_buf };
-            let next_x = if lvl + 1 < n_fine { &fine_x[lvl + 1] } else { &coarse_x_buf };
+            let next_rhs = if lvl + 1 < n_fine {
+                &fine_rhs[lvl + 1]
+            } else {
+                &coarse_rhs_buf
+            };
+            let next_x = if lvl + 1 < n_fine {
+                &fine_x[lvl + 1]
+            } else {
+                &coarse_x_buf
+            };
 
-            let bg_res_from_ax = a_gpu.create_bind_group(1, &fine_x[lvl], &fine_rhs[lvl], &res_buf)?;
+            let bg_res_from_ax =
+                a_gpu.create_bind_group(1, &fine_x[lvl], &fine_rhs[lvl], &res_buf)?;
             let bg_restrict = r_gpu.create_bind_group(0, &res_buf, &inner.dummy_f32, next_rhs)?;
-            let bg_prolong_add = p_gpu.create_bind_group(2, next_x, &inner.dummy_f32, &fine_x[lvl])?;
+            let bg_prolong_add =
+                p_gpu.create_bind_group(2, next_x, &inner.dummy_f32, &fine_x[lvl])?;
 
             let (gx_vec, gy_vec, wg_stride) = ctx.grid_256(nrows)?;
             let hi = 1.1f32 * lf.lmax.max(1e-12);
@@ -3276,7 +3883,11 @@ impl GpuAmgF32 {
             let sigma = theta / delta;
             let inv_theta = 1.0f32 / theta;
 
-            let mk_cheb_bg = |mode: u32, alpha: f32, beta: f32, src_res: &wgpu::Buffer| -> Result<wgpu::BindGroup, GpuError> {
+            let mk_cheb_bg = |mode: u32,
+                              alpha: f32,
+                              beta: f32,
+                              src_res: &wgpu::Buffer|
+             -> Result<wgpu::BindGroup, GpuError> {
                 let cp = ChebParams {
                     n: nrows as u32,
                     wg_stride,
@@ -3296,11 +3907,26 @@ impl GpuAmgF32 {
                     label: Some("amg-cheb-bg"),
                     layout: &inner.cheb_bgl,
                     entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: inv_diag_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: src_res.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: d_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 4, resource: fine_x[lvl].as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: ubuf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: inv_diag_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: src_res.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: d_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: fine_x[lvl].as_entire_binding(),
+                        },
                     ],
                 }))
             };
@@ -3423,7 +4049,12 @@ impl GpuAmgF32 {
         Self::new(
             ctx,
             a,
-            AmgOptions { smoother: SmootherKind::Chebyshev { degree: degree.max(1) }, ..Default::default() },
+            AmgOptions {
+                smoother: SmootherKind::Chebyshev {
+                    degree: degree.max(1),
+                },
+                ..Default::default()
+            },
         )
     }
 
@@ -3545,7 +4176,9 @@ impl GpuAmgF32 {
         });
         let map_res = self.ctx.poll_map(&rx)?;
         map_res.map_err(|e| GpuError::BufferMap(e.to_string()))?;
-        let mapped = slice.get_mapped_range().map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
         dst.copy_from_slice(bytemuck::cast_slice(&mapped));
         drop(mapped);
         staging.unmap();
@@ -3557,10 +4190,16 @@ impl GpuAmgF32 {
         self.ctx.check_health()?;
         let n = self.dim();
         if r.len() != n {
-            return Err(GpuError::DimensionMismatch { expected: n, got: r.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: n,
+                got: r.len(),
+            });
         }
         if z.len() != n {
-            return Err(GpuError::DimensionMismatch { expected: n, got: z.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: n,
+                got: z.len(),
+            });
         }
         if n == 0 {
             return Ok(());
@@ -3574,26 +4213,41 @@ impl GpuAmgF32 {
 
         if self.fine_levels.is_empty() {
             // Single-level (already <= max_coarse): solve directly via coarse factorisation.
-            let mut enc = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("amg-1lvl-down"),
-            });
+            let mut enc = inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("amg-1lvl-down"),
+                });
             enc.copy_buffer_to_buffer(&r.buf, 0, &tr.coarse_readback, 0, (n * 4) as u64);
             self.ctx.submit_checked(enc.finish())?;
             {
-                let HostTransferScratch { coarse_readback, coarse_rhs, .. } = &mut *tr;
+                let HostTransferScratch {
+                    coarse_readback,
+                    coarse_rhs,
+                    ..
+                } = &mut *tr;
                 self.map_staging_into(coarse_readback, coarse_rhs)?;
             }
-            let HostTransferScratch { coarse_rhs, coarse_x, .. } = &mut *tr;
+            let HostTransferScratch {
+                coarse_rhs,
+                coarse_x,
+                ..
+            } = &mut *tr;
             self.host_amg.solve_coarse_f32(coarse_rhs, coarse_x);
-            self.ctx
-                .with_error_scope(|| inner.queue.write_buffer(&z.buf, 0, bytemuck::cast_slice(coarse_x)))?;
+            self.ctx.with_error_scope(|| {
+                inner
+                    .queue
+                    .write_buffer(&z.buf, 0, bytemuck::cast_slice(coarse_x))
+            })?;
             return Ok(());
         }
 
         // 1. Single submission for fine copy + all downward levels + coarse readback copy.
-        let mut down_enc = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("amg-down-enc"),
-        });
+        let mut down_enc = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("amg-down-enc"),
+            });
         down_enc.copy_buffer_to_buffer(&r.buf, 0, &self.fine_levels[0].rhs_buf, 0, (n * 4) as u64);
         self.encode_downward(&mut down_enc);
         if self.coarse_nrows > 0 {
@@ -3610,10 +4264,18 @@ impl GpuAmgF32 {
         // 2. Exact solve on tiny coarsest grid (<= max_coarse unknowns).
         if self.coarse_nrows > 0 {
             {
-                let HostTransferScratch { coarse_readback, coarse_rhs, .. } = &mut *tr;
+                let HostTransferScratch {
+                    coarse_readback,
+                    coarse_rhs,
+                    ..
+                } = &mut *tr;
                 self.map_staging_into(coarse_readback, coarse_rhs)?;
             }
-            let HostTransferScratch { coarse_rhs, coarse_x, .. } = &mut *tr;
+            let HostTransferScratch {
+                coarse_rhs,
+                coarse_x,
+                ..
+            } = &mut *tr;
             self.host_amg.solve_coarse_f32(coarse_rhs, coarse_x);
             self.ctx.with_error_scope(|| {
                 inner
@@ -3623,9 +4285,11 @@ impl GpuAmgF32 {
         }
 
         // 3. Single submission for all upward levels + copy into `z.buf`.
-        let mut up_enc = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("amg-up-enc"),
-        });
+        let mut up_enc = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("amg-up-enc"),
+            });
         self.encode_upward(&mut up_enc);
         up_enc.copy_buffer_to_buffer(&self.fine_levels[0].x_buf, 0, &z.buf, 0, (n * 4) as u64);
         self.ctx.submit_checked(up_enc.finish())?;
@@ -3637,10 +4301,16 @@ impl GpuAmgF32 {
         self.ctx.check_health()?;
         let n = self.dim();
         if r.len() != n {
-            return Err(GpuError::DimensionMismatch { expected: n, got: r.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: n,
+                got: r.len(),
+            });
         }
         if z.len() != n {
-            return Err(GpuError::DimensionMismatch { expected: n, got: z.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: n,
+                got: z.len(),
+            });
         }
         if n == 0 {
             return Ok(());
@@ -3657,7 +4327,11 @@ impl GpuAmgF32 {
             for (dst, &src) in tr.coarse_rhs.iter_mut().zip(r) {
                 *dst = (src * to_s) as f32;
             }
-            let HostTransferScratch { coarse_rhs, coarse_x, .. } = &mut *tr;
+            let HostTransferScratch {
+                coarse_rhs,
+                coarse_x,
+                ..
+            } = &mut *tr;
             self.host_amg.solve_coarse_f32(coarse_rhs, coarse_x);
             for (dst, &src) in z.iter_mut().zip(coarse_x.iter()) {
                 *dst = (src as f64) * from_s;
@@ -3669,14 +4343,18 @@ impl GpuAmgF32 {
             *dst = (src * to_s) as f32;
         }
         self.ctx.with_error_scope(|| {
-            inner
-                .queue
-                .write_buffer(&self.fine_levels[0].rhs_buf, 0, bytemuck::cast_slice(&tr.f32_in))
+            inner.queue.write_buffer(
+                &self.fine_levels[0].rhs_buf,
+                0,
+                bytemuck::cast_slice(&tr.f32_in),
+            )
         })?;
 
-        let mut down_enc = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("amg-host-down-enc"),
-        });
+        let mut down_enc = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("amg-host-down-enc"),
+            });
         self.encode_downward(&mut down_enc);
         if self.coarse_nrows > 0 {
             down_enc.copy_buffer_to_buffer(
@@ -3691,10 +4369,18 @@ impl GpuAmgF32 {
 
         if self.coarse_nrows > 0 {
             {
-                let HostTransferScratch { coarse_readback, coarse_rhs, .. } = &mut *tr;
+                let HostTransferScratch {
+                    coarse_readback,
+                    coarse_rhs,
+                    ..
+                } = &mut *tr;
                 self.map_staging_into(coarse_readback, coarse_rhs)?;
             }
-            let HostTransferScratch { coarse_rhs, coarse_x, .. } = &mut *tr;
+            let HostTransferScratch {
+                coarse_rhs,
+                coarse_x,
+                ..
+            } = &mut *tr;
             self.host_amg.solve_coarse_f32(coarse_rhs, coarse_x);
             self.ctx.with_error_scope(|| {
                 inner
@@ -3703,15 +4389,27 @@ impl GpuAmgF32 {
             })?;
         }
 
-        let mut up_enc = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("amg-host-up-enc"),
-        });
+        let mut up_enc = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("amg-host-up-enc"),
+            });
         self.encode_upward(&mut up_enc);
-        up_enc.copy_buffer_to_buffer(&self.fine_levels[0].x_buf, 0, &tr.fine_readback, 0, (n * 4) as u64);
+        up_enc.copy_buffer_to_buffer(
+            &self.fine_levels[0].x_buf,
+            0,
+            &tr.fine_readback,
+            0,
+            (n * 4) as u64,
+        );
         self.ctx.submit_checked(up_enc.finish())?;
 
         {
-            let HostTransferScratch { fine_readback, f32_in, .. } = &mut *tr;
+            let HostTransferScratch {
+                fine_readback,
+                f32_in,
+                ..
+            } = &mut *tr;
             self.map_staging_into(fine_readback, f32_in)?;
             for (dst, &src) in z.iter_mut().zip(f32_in.iter()) {
                 *dst = (src as f64) * from_s;
@@ -3727,23 +4425,29 @@ impl GpuAmgF32 {
         self.ctx.check_health()?;
         let n = self.dim();
         if r.len() != n {
-            return Err(GpuError::DimensionMismatch { expected: n, got: r.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: n,
+                got: r.len(),
+            });
         }
         if z.len() != n {
-            return Err(GpuError::DimensionMismatch { expected: n, got: z.len() });
+            return Err(GpuError::DimensionMismatch {
+                expected: n,
+                got: z.len(),
+            });
         }
         if n == 0 {
             return Ok(());
         }
         let inner = &*self.ctx.inner;
-        let f64p = inner
-            .f64_pipes
-            .as_ref()
-            .ok_or(GpuError::InvalidArgument("GPU adapter does not support SHADER_F64"))?;
+        let f64p = inner.f64_pipes.as_ref().ok_or(GpuError::InvalidArgument(
+            "GPU adapter does not support SHADER_F64",
+        ))?;
 
         let r_nrm = r.norm2();
         self.ctx.check_health()?;
-        let (to_s, from_s) = if r_nrm > 0.0 && r_nrm.is_finite() && (r_nrm < 1e-10 || r_nrm > 1e10) {
+        let (to_s, from_s) = if r_nrm > 0.0 && r_nrm.is_finite() && (r_nrm < 1e-10 || r_nrm > 1e10)
+        {
             (1.0 / r_nrm, r_nrm)
         } else {
             (1.0, 1.0)
@@ -3755,11 +4459,20 @@ impl GpuAmgF32 {
             .map_err(|_| GpuError::BufferMap("AMG transfer mutex poisoned".to_string()))?;
 
         if self.fine_levels.is_empty() {
-            let mut enc = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("amg-1lvl-f64-down"),
-            });
+            let mut enc = inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("amg-1lvl-f64-down"),
+                });
             let (gx, gy, wg_stride) = self.ctx.grid_256(n)?;
-            let p_dn = VecParamsF64 { alpha: to_s, beta: 0.0, n: n as u32, wg_stride, _pad0: 0, _pad1: 0 };
+            let p_dn = VecParamsF64 {
+                alpha: to_s,
+                beta: 0.0,
+                n: n as u32,
+                wg_stride,
+                _pad0: 0,
+                _pad1: 0,
+            };
             let u_dn = self.ctx.create_buffer_init_checked(
                 "amg-cast-dn-u",
                 bytemuck::bytes_of(&p_dn),
@@ -3769,9 +4482,18 @@ impl GpuAmgF32 {
                 label: Some("amg-cast-dn-bg"),
                 layout: &inner.binary_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_dn.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: r.buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.coarse_rhs_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_dn.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: r.buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.coarse_rhs_buf.as_entire_binding(),
+                    },
                 ],
             });
             {
@@ -3783,23 +4505,46 @@ impl GpuAmgF32 {
                 pass.set_bind_group(0, &bg_dn, &[]);
                 pass.dispatch_workgroups(gx, gy, 1);
             }
-            enc.copy_buffer_to_buffer(&self.coarse_rhs_buf, 0, &tr.coarse_readback, 0, (n * 4) as u64);
+            enc.copy_buffer_to_buffer(
+                &self.coarse_rhs_buf,
+                0,
+                &tr.coarse_readback,
+                0,
+                (n * 4) as u64,
+            );
             self.ctx.submit_checked(enc.finish())?;
             {
-                let HostTransferScratch { coarse_readback, coarse_rhs, .. } = &mut *tr;
+                let HostTransferScratch {
+                    coarse_readback,
+                    coarse_rhs,
+                    ..
+                } = &mut *tr;
                 self.map_staging_into(coarse_readback, coarse_rhs)?;
             }
-            let HostTransferScratch { coarse_rhs, coarse_x, .. } = &mut *tr;
+            let HostTransferScratch {
+                coarse_rhs,
+                coarse_x,
+                ..
+            } = &mut *tr;
             self.host_amg.solve_coarse_f32(coarse_rhs, coarse_x);
             self.ctx.with_error_scope(|| {
                 inner
                     .queue
                     .write_buffer(&self.coarse_x_buf, 0, bytemuck::cast_slice(coarse_x))
             })?;
-            let mut up_enc = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("amg-1lvl-f64-up"),
-            });
-            let p_up = VecParamsF64 { alpha: from_s, beta: 0.0, n: n as u32, wg_stride, _pad0: 0, _pad1: 0 };
+            let mut up_enc = inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("amg-1lvl-f64-up"),
+                });
+            let p_up = VecParamsF64 {
+                alpha: from_s,
+                beta: 0.0,
+                n: n as u32,
+                wg_stride,
+                _pad0: 0,
+                _pad1: 0,
+            };
             let u_up = self.ctx.create_buffer_init_checked(
                 "amg-cast-up-u",
                 bytemuck::bytes_of(&p_up),
@@ -3809,9 +4554,18 @@ impl GpuAmgF32 {
                 label: Some("amg-cast-up-bg"),
                 layout: &inner.binary_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_up.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: self.coarse_x_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: z.buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_up.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.coarse_x_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: z.buf.as_entire_binding(),
+                    },
                 ],
             });
             {
@@ -3828,7 +4582,14 @@ impl GpuAmgF32 {
         }
 
         let (gx, gy, wg_stride) = self.ctx.grid_256(n)?;
-        let p_dn = VecParamsF64 { alpha: to_s, beta: 0.0, n: n as u32, wg_stride, _pad0: 0, _pad1: 0 };
+        let p_dn = VecParamsF64 {
+            alpha: to_s,
+            beta: 0.0,
+            n: n as u32,
+            wg_stride,
+            _pad0: 0,
+            _pad1: 0,
+        };
         let u_dn = self.ctx.create_buffer_init_checked(
             "amg-f64-cast-dn-u",
             bytemuck::bytes_of(&p_dn),
@@ -3838,15 +4599,26 @@ impl GpuAmgF32 {
             label: Some("amg-f64-cast-dn-bg"),
             layout: &inner.binary_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: u_dn.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: r.buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.fine_levels[0].rhs_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_dn.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: r.buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.fine_levels[0].rhs_buf.as_entire_binding(),
+                },
             ],
         });
 
-        let mut down_enc = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("amg-f64-down-enc"),
-        });
+        let mut down_enc = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("amg-f64-down-enc"),
+            });
         {
             let mut pass = down_enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("amg-f64-cast-dn-pass"),
@@ -3870,10 +4642,18 @@ impl GpuAmgF32 {
 
         if self.coarse_nrows > 0 {
             {
-                let HostTransferScratch { coarse_readback, coarse_rhs, .. } = &mut *tr;
+                let HostTransferScratch {
+                    coarse_readback,
+                    coarse_rhs,
+                    ..
+                } = &mut *tr;
                 self.map_staging_into(coarse_readback, coarse_rhs)?;
             }
-            let HostTransferScratch { coarse_rhs, coarse_x, .. } = &mut *tr;
+            let HostTransferScratch {
+                coarse_rhs,
+                coarse_x,
+                ..
+            } = &mut *tr;
             self.host_amg.solve_coarse_f32(coarse_rhs, coarse_x);
             self.ctx.with_error_scope(|| {
                 inner
@@ -3882,7 +4662,14 @@ impl GpuAmgF32 {
             })?;
         }
 
-        let p_up = VecParamsF64 { alpha: from_s, beta: 0.0, n: n as u32, wg_stride, _pad0: 0, _pad1: 0 };
+        let p_up = VecParamsF64 {
+            alpha: from_s,
+            beta: 0.0,
+            n: n as u32,
+            wg_stride,
+            _pad0: 0,
+            _pad1: 0,
+        };
         let u_up = self.ctx.create_buffer_init_checked(
             "amg-f64-cast-up-u",
             bytemuck::bytes_of(&p_up),
@@ -3892,15 +4679,26 @@ impl GpuAmgF32 {
             label: Some("amg-f64-cast-up-bg"),
             layout: &inner.binary_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: u_up.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.fine_levels[0].x_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: z.buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_up.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.fine_levels[0].x_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: z.buf.as_entire_binding(),
+                },
             ],
         });
 
-        let mut up_enc = inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("amg-f64-up-enc"),
-        });
+        let mut up_enc = inner
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("amg-f64-up-enc"),
+            });
         self.encode_upward(&mut up_enc);
         {
             let mut pass = up_enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -3920,13 +4718,15 @@ impl GpuAmgF32 {
 impl DevicePreconditioner<GpuVecF32> for GpuAmgF32 {
     fn apply(&self, r: &GpuVecF32, z: &mut GpuVecF32) {
         if let Err(err) = self.apply_gpu(r, z) {
-            self.ctx.record_fallback_warning("GpuAmgF32::apply_gpu", &err.to_string());
+            self.ctx
+                .record_fallback_warning("GpuAmgF32::apply_gpu", &err.to_string());
         }
     }
     fn try_apply(&self, r: &GpuVecF32, z: &mut GpuVecF32) -> Result<(), String> {
         self.apply_gpu(r, z).map_err(|e| {
             let msg = e.to_string();
-            self.ctx.record_fallback_warning("GpuAmgF32::try_apply", &msg);
+            self.ctx
+                .record_fallback_warning("GpuAmgF32::try_apply", &msg);
             msg
         })
     }
@@ -3936,13 +4736,15 @@ impl DevicePreconditioner<GpuVecF32> for GpuAmgF32 {
 impl DevicePreconditioner<GpuVecF64> for GpuAmgF32 {
     fn apply(&self, r: &GpuVecF64, z: &mut GpuVecF64) {
         if let Err(err) = self.apply_gpu_f64(r, z) {
-            self.ctx.record_fallback_warning("GpuAmgF32::apply_gpu_f64", &err.to_string());
+            self.ctx
+                .record_fallback_warning("GpuAmgF32::apply_gpu_f64", &err.to_string());
         }
     }
     fn try_apply(&self, r: &GpuVecF64, z: &mut GpuVecF64) -> Result<(), String> {
         self.apply_gpu_f64(r, z).map_err(|e| {
             let msg = e.to_string();
-            self.ctx.record_fallback_warning("GpuAmgF32::try_apply_f64", &msg);
+            self.ctx
+                .record_fallback_warning("GpuAmgF32::try_apply_f64", &msg);
             msg
         })
     }
@@ -3953,7 +4755,8 @@ impl Preconditioner<f64> for GpuAmgF32 {
     fn apply(&self, r: &[f64], z: &mut [f64]) {
         if let Err(err) = self.apply_host_f64(r, z) {
             // Graceful host fallback if the GPU device was lost or OOM'd mid-solve.
-            self.ctx.record_fallback_warning("GpuAmgF32::apply_host_f64", &err.to_string());
+            self.ctx
+                .record_fallback_warning("GpuAmgF32::apply_host_f64", &err.to_string());
             Preconditioner::apply(&self.host_amg, r, z);
         }
     }
@@ -3968,7 +4771,8 @@ impl DevicePreconditioner<CpuVec<f64>> for GpuAmgF32 {
 
     fn try_apply(&self, r: &CpuVec<f64>, z: &mut CpuVec<f64>) -> Result<(), String> {
         if let Err(err) = self.apply_host_f64(&r.0, &mut z.0) {
-            self.ctx.record_fallback_warning("GpuAmgF32::apply_host_f64", &err.to_string());
+            self.ctx
+                .record_fallback_warning("GpuAmgF32::apply_host_f64", &err.to_string());
             Preconditioner::apply(&self.host_amg, &r.0, &mut z.0);
         }
         Ok(())
@@ -3983,23 +4787,44 @@ mod sec20_sec21_tests {
     fn sec20_checked_workgroup_grid_respects_2d_tiling_and_u32_limits() {
         assert_eq!(checked_workgroup_grid(0, 256, 65_535).unwrap(), (1, 1));
         assert_eq!(checked_workgroup_grid(256, 256, 65_535).unwrap(), (1, 1));
-        assert_eq!(checked_workgroup_grid(65_535 * 256, 256, 65_535).unwrap(), (65_535, 1));
+        assert_eq!(
+            checked_workgroup_grid(65_535 * 256, 256, 65_535).unwrap(),
+            (65_535, 1)
+        );
 
         // > 65_535 workgroups triggers 2D tiling (gx = 65_535, gy = 2)
-        assert_eq!(checked_workgroup_grid(65_535 * 256 + 1, 256, 65_535).unwrap(), (65_535, 2));
+        assert_eq!(
+            checked_workgroup_grid(65_535 * 256 + 1, 256, 65_535).unwrap(),
+            (65_535, 2)
+        );
 
         // > u32::MAX invocations also tiles cleanly in 2D without u32 truncation
         let n_over_u32 = u64::from(u32::MAX) + 1;
-        assert_eq!(checked_workgroup_grid(n_over_u32, 256, 65_535).unwrap(), (65_535, 257));
+        assert_eq!(
+            checked_workgroup_grid(n_over_u32, 256, 65_535).unwrap(),
+            (65_535, 257)
+        );
 
         // Restrictive adapter limit < 65_535 is respected per axis
-        assert_eq!(checked_workgroup_grid(4_096 * 64 + 1, 64, 4_096).unwrap(), (4_096, 2));
+        assert_eq!(
+            checked_workgroup_grid(4_096 * 64 + 1, 64, 4_096).unwrap(),
+            (4_096, 2)
+        );
 
         // Overflowing 2D tile limit (cap^2 * wg) returns Err(LimitExceeded) cleanly
         let over_2d = 65_535u64 * 65_535u64 * 256u64 + 1;
-        assert!(matches!(checked_workgroup_grid(over_2d, 256, 65_535), Err(GpuError::LimitExceeded(_))));
-        assert!(matches!(checked_workgroup_grid(100, 0, 65_535), Err(GpuError::InvalidArgument(_))));
-        assert!(matches!(checked_workgroup_grid(100, 64, 0), Err(GpuError::LimitExceeded(_))));
+        assert!(matches!(
+            checked_workgroup_grid(over_2d, 256, 65_535),
+            Err(GpuError::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            checked_workgroup_grid(100, 0, 65_535),
+            Err(GpuError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            checked_workgroup_grid(100, 64, 0),
+            Err(GpuError::LimitExceeded(_))
+        ));
     }
 
     #[test]
@@ -4053,7 +4878,10 @@ mod sec20_sec21_tests {
         for dis in ["", "   ", "-1", "NoDevFiles", "none", "NONE", "None"] {
             let (_src, sel) = resolve_adapter_selector_from(None, Some(dis), Some("0"), None);
             assert_eq!(sel, AdapterSelector::NoneRequested, "failed for '{dis}'");
-            assert_eq!(select_adapter_candidate(&sel, &[]), Err(GpuError::NoAdapter));
+            assert_eq!(
+                select_adapter_candidate(&sel, &[]),
+                Err(GpuError::NoAdapter)
+            );
         }
 
         // Higher-precedence empty CUDA_VISIBLE_DEVICES beats lower-precedence ROCR_VISIBLE_DEVICES="0"
@@ -4093,13 +4921,29 @@ mod sec20_sec21_tests {
             },
         ];
 
-        assert_eq!(select_adapter_candidate(&AdapterSelector::Auto, &candidates).unwrap(), 2);
-        assert_eq!(select_adapter_candidate(&AdapterSelector::Index(0), &candidates).unwrap(), 0);
-        assert_eq!(select_adapter_candidate(&AdapterSelector::Index(1), &candidates).unwrap(), 2);
-        assert_eq!(select_adapter_candidate(&AdapterSelector::Index(2), &candidates), Err(GpuError::NoAdapter));
+        assert_eq!(
+            select_adapter_candidate(&AdapterSelector::Auto, &candidates).unwrap(),
+            2
+        );
+        assert_eq!(
+            select_adapter_candidate(&AdapterSelector::Index(0), &candidates).unwrap(),
+            0
+        );
+        assert_eq!(
+            select_adapter_candidate(&AdapterSelector::Index(1), &candidates).unwrap(),
+            2
+        );
+        assert_eq!(
+            select_adapter_candidate(&AdapterSelector::Index(2), &candidates),
+            Err(GpuError::NoAdapter)
+        );
 
-        let (_s, sel_uuid) =
-            resolve_adapter_selector_from(None, Some("GPU-11111111-2222-3333-4444-555555555555"), None, None);
+        let (_s, sel_uuid) = resolve_adapter_selector_from(
+            None,
+            Some("GPU-11111111-2222-3333-4444-555555555555"),
+            None,
+            None,
+        );
         assert_eq!(select_adapter_candidate(&sel_uuid, &candidates).unwrap(), 2);
     }
 
@@ -4118,11 +4962,19 @@ mod sec20_sec21_tests {
             ctrl.record_sample_ms(600.0, ctrl.sub_batch_steps(40));
             assert!(TDR_DIVISORS.contains(&ctrl.divisor()));
         }
-        assert!(ctrl.divisor() >= 4, "expected divisor >= 4 under 600ms load, got {}", ctrl.divisor());
+        assert!(
+            ctrl.divisor() >= 4,
+            "expected divisor >= 4 under 600ms load, got {}",
+            ctrl.divisor()
+        );
 
         let mut spike_ctrl = TdrSubBatchController::new();
         spike_ctrl.record_sample_ms(1_800.0, 20);
-        assert!(spike_ctrl.divisor() >= 8, "expected divisor >= 8 after 1800ms spike, got {}", spike_ctrl.divisor());
+        assert!(
+            spike_ctrl.divisor() >= 8,
+            "expected divisor >= 8 after 1800ms spike, got {}",
+            spike_ctrl.divisor()
+        );
         assert_eq!(40 % spike_ctrl.divisor(), 0);
     }
 }

@@ -134,14 +134,23 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
         } else if let Some(v) = arg.strip_prefix("--seconds=") {
             o.limits.seconds = v.parse().map_err(|_| usage("--seconds needs a number"))?;
         } else if let Some(v) = arg.strip_prefix("--memory=") {
-            o.limits.memory_bytes = v.parse::<usize>().map_err(|_| usage("--memory needs a number of megabytes"))? << 20;
+            o.limits.memory_bytes = v
+                .parse::<usize>()
+                .map_err(|_| usage("--memory needs a number of megabytes"))?
+                << 20;
         } else if let Some(v) = arg.strip_prefix("--calls=") {
-            o.limits.calls = v.parse().map_err(|_| usage("--calls needs a whole number"))?;
+            o.limits.calls = v
+                .parse()
+                .map_err(|_| usage("--calls needs a whole number"))?;
         } else {
             match arg {
                 "--workspace" => {
                     i += 1;
-                    o.workspace = Some(args.get(i).ok_or_else(|| usage("--workspace needs a folder"))?.clone());
+                    o.workspace = Some(
+                        args.get(i)
+                            .ok_or_else(|| usage("--workspace needs a folder"))?
+                            .clone(),
+                    );
                 }
                 "--no-store" => o.no_store = true,
                 "--isolate" => o.isolate = true,
@@ -152,29 +161,42 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
                 }
                 "--params" => {
                     i += 1;
-                    let raw = args.get(i).ok_or_else(|| usage("--params needs a JSON object"))?;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| usage("--params needs a JSON object"))?;
                     parse_params_json(raw, &mut o.params)?;
                 }
                 "--sandbox" | "--strict-paths" => o.sandbox = true,
                 "--no-check" => o.no_check = true,
                 "--seconds" => {
                     i += 1;
-                    let v = args.get(i).ok_or_else(|| usage("--seconds needs a number"))?;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| usage("--seconds needs a number"))?;
                     o.limits.seconds = v.parse().map_err(|_| usage("--seconds needs a number"))?;
                 }
                 "--memory" => {
                     i += 1;
-                    let v = args.get(i).ok_or_else(|| usage("--memory needs a number"))?;
-                    o.limits.memory_bytes = v.parse::<usize>().map_err(|_| usage("--memory needs a number of megabytes"))? << 20;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| usage("--memory needs a number"))?;
+                    o.limits.memory_bytes = v
+                        .parse::<usize>()
+                        .map_err(|_| usage("--memory needs a number of megabytes"))?
+                        << 20;
                 }
                 "--calls" => {
                     i += 1;
                     let v = args.get(i).ok_or_else(|| usage("--calls needs a number"))?;
-                    o.limits.calls = v.parse().map_err(|_| usage("--calls needs a whole number"))?;
+                    o.limits.calls = v
+                        .parse()
+                        .map_err(|_| usage("--calls needs a whole number"))?;
                 }
                 "--full" => o.full = true,
                 "--json" => o.json = true,
-                a if a.starts_with('-') && a.len() > 1 => return Err(usage(&format!("unknown option {a}"))),
+                a if a.starts_with('-') && a.len() > 1 => {
+                    return Err(usage(&format!("unknown option {a}")))
+                }
                 a if o.file.is_empty() => o.file = a.to_string(),
                 a => return Err(usage(&format!("one file only, not also {a}"))),
             }
@@ -208,14 +230,26 @@ fn is_script(file: &str) -> bool {
 fn script_root(o: &Opts) -> std::path::PathBuf {
     match &o.workspace {
         Some(w) => std::path::PathBuf::from(w),
-        None => std::path::Path::new(&o.file).parent().filter(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf).unwrap_or_else(|| std::path::PathBuf::from(".")),
+        None => std::path::Path::new(&o.file)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from(".")),
     }
 }
 
 fn check_script(o: &Opts, text: &str) -> Result<(), Exit> {
     let mut engine = Engine::new();
     let opts = nyx_script::Options::new(script_root(o));
-    nyx_script::host::check(&mut engine, &o.file, text, &o.limits, &opts).map_err(|e| (2, format!("{}\n{}: the script failed the check; nothing was run", e, o.file)))?;
+    nyx_script::host::check(&mut engine, &o.file, text, &o.limits, &opts).map_err(|e| {
+        (
+            2,
+            format!(
+                "{}\n{}: the script failed the check; nothing was run",
+                e, o.file
+            ),
+        )
+    })?;
     println!("{}: parses and matches the nyx commands; nothing was run (a script's plan, which commands it sends and what they cost, depends on its results and is known only by running it)", o.file);
     Ok(())
 }
@@ -242,7 +276,14 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
     let out = match run_res {
         Ok(out) => out,
         Err(err) => {
-            let code = if err.message.starts_with("the script failed the static check") { 2 } else { 1 };
+            let code = if err
+                .message
+                .starts_with("the script failed the static check")
+            {
+                2
+            } else {
+                1
+            };
             if o.json {
                 println!(
                     "{}",
@@ -264,15 +305,25 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
         }
     };
     if o.json {
-        println!("{}", json!({ "value": out.value, "printed": out.printed, "calls": out.calls, "seconds": started.elapsed().as_secs_f64() }));
+        println!(
+            "{}",
+            json!({ "value": out.value, "printed": out.printed, "calls": out.calls, "seconds": started.elapsed().as_secs_f64() })
+        );
     } else {
         for l in &out.printed {
             println!("{l}");
         }
         if !out.value.is_null() {
-            println!("{}", serde_json::to_string_pretty(&out.value).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out.value).unwrap_or_default()
+            );
         }
-        println!("{} engine commands in {:.2} s", out.calls, started.elapsed().as_secs_f64());
+        println!(
+            "{} engine commands in {:.2} s",
+            out.calls,
+            started.elapsed().as_secs_f64()
+        );
     }
     Ok(())
 }
@@ -292,7 +343,9 @@ pub fn check(args: &[String]) -> Result<(), Exit> {
     if o.sandbox {
         let root = script_root(&o);
         if root.exists() {
-            engine.set_path_root(Some(&root)).map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
+            engine
+                .set_path_root(Some(&root))
+                .map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
         }
     }
     let r = engine.check_list(&text);
@@ -314,7 +367,14 @@ pub fn check(args: &[String]) -> Result<(), Exit> {
         if !o.json {
             print_problems(&r.problems);
         }
-        Err((2, format!("{}: {} problem(s); nothing was run", o.file, r.problems.len())))
+        Err((
+            2,
+            format!(
+                "{}: {} problem(s); nothing was run",
+                o.file,
+                r.problems.len()
+            ),
+        ))
     }
 }
 
@@ -335,28 +395,43 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
     if o.sandbox {
         let root = script_root(&o);
         if root.exists() {
-            engine.set_path_root(Some(&root)).map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
+            engine
+                .set_path_root(Some(&root))
+                .map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
         }
     }
     if !o.no_check {
         let r = engine.check_list(&text);
         if !r.ok() {
             print_problems(&r.problems);
-            return Err((2, format!("{}: {} problem(s); nothing was run (--no-check skips the check)", o.file, r.problems.len())));
+            return Err((
+                2,
+                format!(
+                    "{}: {} problem(s); nothing was run (--no-check skips the check)",
+                    o.file,
+                    r.problems.len()
+                ),
+            ));
         }
     }
     let (lines, problems) = commandlist::parse(&text);
     if !problems.is_empty() {
         print_problems(&problems);
-        return Err((2, format!("{}: {} problem(s); nothing was run", o.file, problems.len())));
+        return Err((
+            2,
+            format!("{}: {} problem(s); nothing was run", o.file, problems.len()),
+        ));
     }
     for n in &engine.library_notes {
         eprintln!("library: {n}");
     }
     if o.sandbox && engine.path_root().is_none() {
         let root = script_root(&o);
-        std::fs::create_dir_all(&root).map_err(|e| (1, format!("sandbox root '{}': {e}", root.display())))?;
-        engine.set_path_root(Some(&root)).map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
+        std::fs::create_dir_all(&root)
+            .map_err(|e| (1, format!("sandbox root '{}': {e}", root.display())))?;
+        engine
+            .set_path_root(Some(&root))
+            .map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
     }
     if let Some(w) = &o.workspace {
         engine.set_workspace(std::path::PathBuf::from(w), !o.no_store);
@@ -379,12 +454,31 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
             Err(e) => (format!("error {}", e.code()), e.to_string()),
         };
         let note = d.line.note.as_deref().unwrap_or("");
-        println!("{:>4}  {:<18} {:>8.3} s  {}{}", d.line.number, d.line.cmd, d.seconds, status, if note.is_empty() { String::new() } else { format!("  ({note})") });
-        let shown = if o.full || reply.chars().count() <= 240 { reply } else { format!("{}...", reply.chars().take(240).collect::<String>()) };
+        println!(
+            "{:>4}  {:<18} {:>8.3} s  {}{}",
+            d.line.number,
+            d.line.cmd,
+            d.seconds,
+            status,
+            if note.is_empty() {
+                String::new()
+            } else {
+                format!("  ({note})")
+            }
+        );
+        let shown = if o.full || reply.chars().count() <= 240 {
+            reply
+        } else {
+            format!("{}...", reply.chars().take(240).collect::<String>())
+        };
         println!("        {shown}");
     });
     if !o.json {
-        println!("{} commands in {:.2} s", lines.len(), started.elapsed().as_secs_f64());
+        println!(
+            "{} commands in {:.2} s",
+            lines.len(),
+            started.elapsed().as_secs_f64()
+        );
     }
     result.map_err(|e| (1, e.to_string()))
 }
@@ -483,7 +577,10 @@ mod tests {
         .unwrap();
 
         let entries: Vec<_> = std::fs::read_dir(&ws).unwrap().collect();
-        assert!(entries.is_empty(), "--no-store must not create workflow directories in workspace, found {entries:?}");
+        assert!(
+            entries.is_empty(),
+            "--no-store must not create workflow directories in workspace, found {entries:?}"
+        );
 
         let escape_file = base.join("escape.jsonl");
         std::fs::write(
@@ -502,7 +599,10 @@ mod tests {
             "--no-store",
             "--sandbox",
         ]));
-        assert!(err.is_err(), "path outside --workspace must still be blocked under --no-store");
+        assert!(
+            err.is_err(),
+            "path outside --workspace must still be blocked under --no-store"
+        );
 
         if nyx_script::find_worker().is_some() {
             let nys_ok = base.join("param_test.nys");
@@ -525,7 +625,11 @@ mod tests {
             .unwrap();
 
             let nys_fail = base.join("fail_print.nys");
-            std::fs::write(&nys_fail, "print('before-crash')\nraise RuntimeError('kaboom')\n").unwrap();
+            std::fs::write(
+                &nys_fail,
+                "print('before-crash')\nraise RuntimeError('kaboom')\n",
+            )
+            .unwrap();
             let (code, msg) = run(&vec_s(&[nys_fail.to_str().unwrap(), "--json"])).unwrap_err();
             assert_eq!(code, 1);
             assert!(msg.contains("kaboom"), "{msg}");

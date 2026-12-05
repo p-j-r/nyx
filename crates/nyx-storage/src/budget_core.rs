@@ -175,22 +175,10 @@ mod tests {
 
     #[test]
     fn negative_tail_is_rejected_without_clamping() {
-        assert_eq!(
-            packed_shape_from_tail_core(100, [-1, 10, 10, 2]),
-            Err(BudgetErr::NegativeDimension)
-        );
-        assert_eq!(
-            packed_shape_from_tail_core(100, [10, 10, -5, 2]),
-            Err(BudgetErr::NegativeDimension)
-        );
-        assert_eq!(
-            packed_1d_slice_range_core(100, [-1, 10, 10, 2], 999, 1_000_000),
-            Err(BudgetErr::NegativeDimension)
-        );
-        assert_eq!(
-            packed_1d_slice_range_core(100, [2, -1, 5, 2], 0, 1_000_000),
-            Err(BudgetErr::NegativeDimension)
-        );
+        assert_eq!(packed_shape_from_tail_core(100, [-1, 10, 10, 2]), Err(BudgetErr::NegativeDimension));
+        assert_eq!(packed_shape_from_tail_core(100, [10, 10, -5, 2]), Err(BudgetErr::NegativeDimension));
+        assert_eq!(packed_1d_slice_range_core(100, [-1, 10, 10, 2], 999, 1_000_000), Err(BudgetErr::NegativeDimension));
+        assert_eq!(packed_1d_slice_range_core(100, [2, -1, 5, 2], 0, 1_000_000), Err(BudgetErr::NegativeDimension));
     }
 
     #[test]
@@ -214,13 +202,7 @@ mod tests {
 
         assert_eq!(packed_shape_from_tail_core(400, [2, 10, 5, 2]), Ok(([2, 2, 10, 5, 2], false)));
         assert_eq!(packed_shape_from_tail_core(400, [0, 10, 5, 2]), Ok(([0, 0, 10, 5, 2], true)));
-        assert_eq!(
-            packed_1d_slice_range_core(400, [2, 10, 5, 2], 1, 1600),
-            Ok((200, 1600, 200))
-        );
-        assert_eq!(
-            packed_1d_slice_range_core(400, [2, 10, 5, 2], 2, 1600),
-            Err(BudgetErr::ModeOutOfBounds)
-        );
+        assert_eq!(packed_1d_slice_range_core(400, [2, 10, 5, 2], 1, 1600), Ok((200, 1600, 200)));
+        assert_eq!(packed_1d_slice_range_core(400, [2, 10, 5, 2], 2, 1600), Err(BudgetErr::ModeOutOfBounds));
     }
 }

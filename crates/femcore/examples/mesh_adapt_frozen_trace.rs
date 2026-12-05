@@ -11,7 +11,10 @@ fn main() {
     let m = box_tri([[0.0, 1.0], [0.0, 1.0]], 5, 5);
     let f = |_: &[f64; 2]| isotropic::<2>(0.04);
     let ao = AdaptOptions {
-        topo: TopoOptions { frozen_labels: vec![side_label(0, false)], ..Default::default() },
+        topo: TopoOptions {
+            frozen_labels: vec![side_label(0, false)],
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut w = Work2::from_mesh(&m, &f, &ao.topo).unwrap();

@@ -2,9 +2,9 @@
 // Copyright (C) 2026 p-j-r
 //! The unified meshing interface: the simple and the adaptive mesher make meshes of the same model with the same names and labels, and
 //! the adaptive one puts its boundary and interface vertices on the exact curves of the geometry.
+use femcore::mesh::quality::mesh_quality;
 use femcore::meshing::geomdrive::{evaluate, mesh_geom_2d, GeomMeshOpts};
 use femcore::meshing::{mesh_model, Adaptive, MeshPlan, Mesher};
-use femcore::mesh::quality::mesh_quality;
 use geom::model::{Model, RegionKind};
 use std::collections::BTreeSet;
 
@@ -20,7 +20,13 @@ fn core_in_clad(r: f64) -> Model {
     let mut m = Model::new_2d();
     let clad = m.rect("clad", (-1.0, -1.0), (1.0, 1.0));
     let core = m.circle("core", (0.0, 0.0), r);
-    m.overlay_full(&[("clad", clad, RegionKind::Material, None), ("core", core, RegionKind::Material, None)], &[]);
+    m.overlay_full(
+        &[
+            ("clad", clad, RegionKind::Material, None),
+            ("core", core, RegionKind::Material, None),
+        ],
+        &[],
+    );
     m
 }
 
@@ -29,7 +35,12 @@ fn area(mesh: &femcore::mesh::SimplexMesh, label: Option<i32>) -> f64 {
         .filter(|&c| label.is_none_or(|l| mesh.cell_labels[c] == l))
         .map(|c| {
             let v = mesh.cell(c);
-            let p = |i: usize| (mesh.points[2 * v[i] as usize], mesh.points[2 * v[i] as usize + 1]);
+            let p = |i: usize| {
+                (
+                    mesh.points[2 * v[i] as usize],
+                    mesh.points[2 * v[i] as usize + 1],
+                )
+            };
             let (a, b, c) = (p(0), p(1), p(2));
             0.5 * ((b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1)).abs()
         })
@@ -37,7 +48,10 @@ fn area(mesh: &femcore::mesh::SimplexMesh, label: Option<i32>) -> f64 {
 }
 
 fn labels(mesh: &femcore::mesh::SimplexMesh) -> (BTreeSet<i32>, BTreeSet<i32>) {
-    (mesh.cell_labels.iter().copied().collect(), mesh.facet_labels.iter().copied().collect())
+    (
+        mesh.cell_labels.iter().copied().collect(),
+        mesh.facet_labels.iter().copied().collect(),
+    )
 }
 
 #[test]
@@ -55,13 +69,24 @@ fn adaptation_keeps_names_labels_and_geometry_vertices() {
     let m = core_in_clad(0.4);
     let simple = mesh_model(&m.list, &MeshPlan::simple(0.2)).unwrap();
     let adapted = mesh_model(&m.list, &MeshPlan::adaptive(0.2, 0.5)).unwrap();
-    assert_eq!(labels(&simple.mesh), labels(&adapted.mesh), "the same domain and boundary numbers");
+    assert_eq!(
+        labels(&simple.mesh),
+        labels(&adapted.mesh),
+        "the same domain and boundary numbers"
+    );
     assert_eq!(simple.domain("core"), adapted.domain("core"));
-    assert!(adapted.mesh.n_cells() > 2 * simple.mesh.n_cells(), "{} vs {}", adapted.mesh.n_cells(), simple.mesh.n_cells());
+    assert!(
+        adapted.mesh.n_cells() > 2 * simple.mesh.n_cells(),
+        "{} vs {}",
+        adapted.mesh.n_cells(),
+        simple.mesh.n_cells()
+    );
     // the four corners of the cladding are still vertices
     for c in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
         assert!(
-            (0..adapted.mesh.n_points()).any(|i| (adapted.mesh.points[2 * i] - c[0]).hypot(adapted.mesh.points[2 * i + 1] - c[1]) < 1e-12),
+            (0..adapted.mesh.n_points()).any(|i| (adapted.mesh.points[2 * i] - c[0])
+                .hypot(adapted.mesh.points[2 * i + 1] - c[1])
+                < 1e-12),
             "corner {c:?} lost"
         );
     }
@@ -76,7 +101,10 @@ fn adapted_interface_vertices_lie_on_the_circle_and_the_core_area_converges() {
     // a coarse chord polygon on purpose: max_dev h/4
     let mut plan = MeshPlan::adaptive(0.25, 0.4);
     plan.opts.max_dev = Some(0.25 / 4.0);
-    let simple_plan = MeshPlan { mesher: Mesher::Simple, ..plan.clone() };
+    let simple_plan = MeshPlan {
+        mesher: Mesher::Simple,
+        ..plan.clone()
+    };
     let simple = mesh_model(&m.list, &simple_plan).unwrap();
     let adapted = mesh_model(&m.list, &plan).unwrap();
     let core = adapted.domain("core").unwrap();
@@ -87,7 +115,9 @@ fn adapted_interface_vertices_lie_on_the_circle_and_the_core_area_converges() {
         let v = adapted.mesh.cell(c);
         for k in 0..3 {
             let e = (v[k].min(v[(k + 1) % 3]), v[k].max(v[(k + 1) % 3]));
-            seen.entry(e).or_insert_with(Vec::new).push(adapted.mesh.cell_labels[c]);
+            seen.entry(e)
+                .or_insert_with(Vec::new)
+                .push(adapted.mesh.cell_labels[c]);
         }
     }
     for ((a, b), ls) in &seen {
@@ -109,7 +139,10 @@ fn adapted_interface_vertices_lie_on_the_circle_and_the_core_area_converges() {
     let exact = std::f64::consts::PI * r * r;
     let e_simple = (area(&simple.mesh, simple.domain("core")) - exact).abs();
     let e_adapted = (area(&adapted.mesh, Some(core)) - exact).abs();
-    assert!(e_adapted < 0.5 * e_simple, "area error {e_adapted} vs {e_simple}");
+    assert!(
+        e_adapted < 0.5 * e_simple,
+        "area error {e_adapted} vs {e_simple}"
+    );
     let q = mesh_quality_of(&adapted.mesh);
     assert!(q > 0.2, "worst triangle quality {q}");
 }
@@ -132,8 +165,13 @@ fn the_adaptive_mesher_is_deterministic() {
 fn a_cell_cap_is_reported_and_leaves_a_valid_mesh() {
     let m = disk(0.5);
     let mut plan = MeshPlan::adaptive(0.2, 0.05);
-    plan.mesher = Mesher::Adaptive(Adaptive { scale: 0.05, max_cells: Some(3000), ..Adaptive::default() });
-    let (g, rep) = femcore::meshing::mesh_evaluated_report(evaluate(&m.list).unwrap(), &plan).unwrap();
+    plan.mesher = Mesher::Adaptive(Adaptive {
+        scale: 0.05,
+        max_cells: Some(3000),
+        ..Adaptive::default()
+    });
+    let (g, rep) =
+        femcore::meshing::mesh_evaluated_report(evaluate(&m.list).unwrap(), &plan).unwrap();
     let rep = rep.unwrap();
     assert!(rep.capped);
     assert!(g.mesh.n_cells() > 0);
@@ -151,10 +189,12 @@ fn the_recovered_hessian_of_a_quadratic_is_its_constant_hessian() {
     let r = m.rect("plate", (0.0, 0.0), (1.0, 1.0));
     m.overlay(&[("plate", r)]);
     let g = mesh_model(&m.list, &MeshPlan::simple(0.08)).unwrap();
-    let u: Vec<f64> = (0..g.mesh.n_points()).map(|i| {
-        let (x, z) = (g.mesh.points[2 * i], g.mesh.points[2 * i + 1]);
-        x * x + 3.0 * z * z + x * z
-    }).collect();
+    let u: Vec<f64> = (0..g.mesh.n_points())
+        .map(|i| {
+            let (x, z) = (g.mesh.points[2 * i], g.mesh.points[2 * i + 1]);
+            x * x + 3.0 * z * z + x * z
+        })
+        .collect();
     let h = recovered_hessians(&g.mesh, &u).unwrap();
     let mut worst: f64 = 0.0;
     let mut n = 0;
@@ -169,7 +209,10 @@ fn the_recovered_hessian_of_a_quadratic_is_its_constant_hessian() {
         }
     }
     assert!(n > 20);
-    assert!(worst < 0.1, "worst relative error of the interior Hessian {worst}");
+    assert!(
+        worst < 0.1,
+        "worst relative error of the interior Hessian {worst}"
+    );
 }
 
 #[test]
@@ -180,12 +223,20 @@ fn recovery_does_not_smear_a_kink_over_an_interface() {
     let r = m.rect("right", (0.0, 0.0), (1.0, 1.0));
     m.overlay(&[("left", l), ("right", r)]);
     let g = mesh_model(&m.list, &MeshPlan::simple(0.1)).unwrap();
-    let u: Vec<f64> = (0..g.mesh.n_points()).map(|i| {
-        let x = g.mesh.points[2 * i];
-        if x > 0.0 { 3.0 * x } else { x }
-    }).collect();
+    let u: Vec<f64> = (0..g.mesh.n_points())
+        .map(|i| {
+            let x = g.mesh.points[2 * i];
+            if x > 0.0 {
+                3.0 * x
+            } else {
+                x
+            }
+        })
+        .collect();
     let h = recovered_hessians(&g.mesh, &u).unwrap();
-    let on_interface: Vec<usize> = (0..g.mesh.n_points()).filter(|&i| g.mesh.points[2 * i].abs() < 1e-12).collect();
+    let on_interface: Vec<usize> = (0..g.mesh.n_points())
+        .filter(|&i| g.mesh.points[2 * i].abs() < 1e-12)
+        .collect();
     assert!(on_interface.len() > 5);
     for i in on_interface {
         let n = h[i][0][0].abs() + h[i][1][1].abs() + h[i][0][1].abs();
@@ -211,7 +262,9 @@ fn the_cache_answers_repeats_and_equal_models_without_meshing() {
     // a changed radius, and a changed plan, mesh again; the change report says what kind of change it was
     let (_, r3) = cache.mesh(&core_in_clad(0.45).list, &plan).unwrap();
     assert!(matches!(r3, Reuse::Meshed { change: Some(_) }));
-    let (_, r4) = cache.mesh(&core_in_clad(0.4).list, &MeshPlan::simple(0.2)).unwrap();
+    let (_, r4) = cache
+        .mesh(&core_in_clad(0.4).list, &MeshPlan::simple(0.2))
+        .unwrap();
     assert!(matches!(r4, Reuse::Meshed { .. }));
     assert_eq!(cache.stats.requests, 4);
     assert_eq!(cache.stats.hits, 1);
@@ -223,13 +276,24 @@ fn extruding_through_other_layers_reuses_the_section() {
     let mut cache = MeshCache::default();
     let plan = MeshPlan::simple(0.2);
     let list = core_in_clad(0.4).list;
-    let layers = |t: f64| vec![Layer { thickness: t, n: 3, domain_offset: 0, fill: None }];
+    let layers = |t: f64| {
+        vec![Layer {
+            thickness: t,
+            n: 3,
+            domain_offset: 0,
+            fill: None,
+        }]
+    };
     let (a, r1) = cache.mesh_extruded(&list, &plan, &layers(1.0)).unwrap();
     let (b, r2) = cache.mesh_extruded(&list, &plan, &layers(2.0)).unwrap();
     assert!(matches!(r1, Reuse::Meshed { .. }));
     assert_eq!(r2, Reuse::Hit);
     assert_eq!(a.mesh.n_cells(), b.mesh.n_cells());
-    let top = |g: &femcore::meshing::geomdrive::MeshedGeom| (0..g.mesh.n_points()).map(|i| g.mesh.points[3 * i + 1]).fold(0.0, f64::max);
+    let top = |g: &femcore::meshing::geomdrive::MeshedGeom| {
+        (0..g.mesh.n_points())
+            .map(|i| g.mesh.points[3 * i + 1])
+            .fold(0.0, f64::max)
+    };
     assert!((top(&a) - 1.0).abs() < 1e-12 && (top(&b) - 2.0).abs() < 1e-12);
 }
 
@@ -240,7 +304,17 @@ fn extruding_through_other_layers_reuses_the_section() {
 fn cache_sweep_timing() {
     use femcore::testkit::soi::SoiWire;
     let widths: Vec<f64> = (0..20).map(|i| 400e-9 + 10e-9 * i as f64).collect();
-    let lists: Vec<_> = widths.iter().map(|&w| SoiWire { width: w, ..SoiWire::default() }.model().list).collect();
+    let lists: Vec<_> = widths
+        .iter()
+        .map(|&w| {
+            SoiWire {
+                width: w,
+                ..SoiWire::default()
+            }
+            .model()
+            .list
+        })
+        .collect();
     let plan = MeshPlan::simple(0.3e-6);
     let t = std::time::Instant::now();
     for l in &lists {
@@ -275,15 +349,27 @@ fn boxed_pml() -> Model {
 }
 
 fn label_areas(mesh: &femcore::mesh::SimplexMesh) -> std::collections::BTreeMap<i32, f64> {
-    mesh.cell_labels.iter().copied().collect::<BTreeSet<_>>().into_iter().map(|l| (l, area(mesh, Some(l)))).collect()
+    mesh.cell_labels
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|l| (l, area(mesh, Some(l))))
+        .collect()
 }
 
 fn structured(plan: MeshPlan) -> MeshPlan {
-    MeshPlan { pml: femcore::meshing::PmlMode::Structured, ..plan }
+    MeshPlan {
+        pml: femcore::meshing::PmlMode::Structured,
+        ..plan
+    }
 }
 
 fn inline_pml(plan: MeshPlan) -> MeshPlan {
-    MeshPlan { pml: femcore::meshing::PmlMode::Inline, ..plan }
+    MeshPlan {
+        pml: femcore::meshing::PmlMode::Inline,
+        ..plan
+    }
 }
 
 #[test]
@@ -297,11 +383,21 @@ fn structured_layers_have_the_labels_areas_and_walls_of_the_inline_ones() {
     // the same names mean the same numbers, and each piece fills the same area
     assert_eq!(st.labels, inline.labels);
     let (ai, as_) = (label_areas(&inline.mesh), label_areas(&st.mesh));
-    assert_eq!(ai.keys().collect::<Vec<_>>(), as_.keys().collect::<Vec<_>>());
+    assert_eq!(
+        ai.keys().collect::<Vec<_>>(),
+        as_.keys().collect::<Vec<_>>()
+    );
     for (l, a) in &ai {
-        assert!((a - as_[l]).abs() < 1e-9 * 16.0, "label {l}: inline {a} structured {}", as_[l]);
+        assert!(
+            (a - as_[l]).abs() < 1e-9 * 16.0,
+            "label {l}: inline {a} structured {}",
+            as_[l]
+        );
     }
-    assert!(!st.domains("air*").is_empty() && st.pml_materials(3.0).len() == inline.pml_materials(3.0).len());
+    assert!(
+        !st.domains("air*").is_empty()
+            && st.pml_materials(3.0).len() == inline.pml_materials(3.0).len()
+    );
     // every outer edge has exactly one facet, interior edges none, and the facets carry the labels of the inline mesh's walls
     let fc = |mesh: &femcore::mesh::SimplexMesh| {
         let mut count = std::collections::HashMap::new();
@@ -322,10 +418,21 @@ fn structured_layers_have_the_labels_areas_and_walls_of_the_inline_ones() {
         assert_eq!(count[&key], 1, "a facet on an interior edge");
         assert!(seen.insert(key), "a facet twice");
     }
-    assert_eq!(seen.len(), count.values().filter(|&&n| n == 1).count(), "an outer edge without a facet");
-    assert_eq!(labels(&st.mesh).1, labels(&inline.mesh).1, "the same boundary numbers");
+    assert_eq!(
+        seen.len(),
+        count.values().filter(|&&n| n == 1).count(),
+        "an outer edge without a facet"
+    );
+    assert_eq!(
+        labels(&st.mesh).1,
+        labels(&inline.mesh).1,
+        "the same boundary numbers"
+    );
     // four layers across the thickness on the right: the x coordinates beyond the window are 4 distinct values
-    let mut xs: Vec<f64> = (0..st.mesh.n_points()).map(|i| st.mesh.points[2 * i]).filter(|&x| x > 1.5 + 1e-9).collect();
+    let mut xs: Vec<f64> = (0..st.mesh.n_points())
+        .map(|i| st.mesh.points[2 * i])
+        .filter(|&x| x > 1.5 + 1e-9)
+        .collect();
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     xs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     assert_eq!(xs.len(), 4, "{xs:?}");
@@ -347,7 +454,12 @@ fn structured_layers_follow_an_adaptive_window() {
         assert!((a - as_[l]).abs() < 1e-8, "label {l}: {a} vs {}", as_[l]);
     }
     // the physical window kept its refinement; the layers are one quad column per boundary edge, so there are far fewer layer cells
-    assert!(st.mesh.n_cells() <= inline.mesh.n_cells(), "{} vs {}", st.mesh.n_cells(), inline.mesh.n_cells());
+    assert!(
+        st.mesh.n_cells() <= inline.mesh.n_cells(),
+        "{} vs {}",
+        st.mesh.n_cells(),
+        inline.mesh.n_cells()
+    );
 }
 
 #[test]
@@ -370,36 +482,62 @@ fn a_model_without_layers_is_left_alone_and_a_round_window_is_refused() {
 #[test]
 fn an_adapted_section_extruded_to_3d_has_the_volume_and_the_labels() {
     use femcore::meshing::mesher::Layer;
-    let layers = vec![Layer { thickness: 0.6, n: 3, domain_offset: 0, fill: None }];
+    let layers = vec![Layer {
+        thickness: 0.6,
+        n: 3,
+        domain_offset: 0,
+        fill: None,
+    }];
     let vol = |m: &femcore::mesh::SimplexMesh| -> (f64, f64) {
         let (mut total, mut min) = (0.0, f64::INFINITY);
         for c in 0..m.n_cells() {
             let v = m.cell(c);
-            let p = |i: usize| -> [f64; 3] { std::array::from_fn(|k| m.points[3 * v[i] as usize + k]) };
+            let p =
+                |i: usize| -> [f64; 3] { std::array::from_fn(|k| m.points[3 * v[i] as usize + k]) };
             let (a, b, c2, d) = (p(0), p(1), p(2), p(3));
             let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let w = [c2[0] - a[0], c2[1] - a[1], c2[2] - a[2]];
             let x = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
-            let det = u[0] * (w[1] * x[2] - w[2] * x[1]) - u[1] * (w[0] * x[2] - w[2] * x[0]) + u[2] * (w[0] * x[1] - w[1] * x[0]);
+            let det = u[0] * (w[1] * x[2] - w[2] * x[1]) - u[1] * (w[0] * x[2] - w[2] * x[0])
+                + u[2] * (w[0] * x[1] - w[1] * x[0]);
             total += det.abs() / 6.0;
             min = f64::min(min, det.abs() / 6.0);
         }
         (total, min)
     };
     for (name, list, plan) in [
-        ("adaptive disk", core_in_clad(0.4).list, MeshPlan::adaptive(0.2, 0.5)),
-        ("structured layers", boxed_pml().list, structured(MeshPlan::adaptive(0.25, 0.5))),
+        (
+            "adaptive disk",
+            core_in_clad(0.4).list,
+            MeshPlan::adaptive(0.2, 0.5),
+        ),
+        (
+            "structured layers",
+            boxed_pml().list,
+            structured(MeshPlan::adaptive(0.25, 0.5)),
+        ),
     ] {
         let mut cache = MeshCache::default();
         let (g2, _) = cache.mesh(&list, &plan).unwrap();
         let (g3, _) = cache.mesh_extruded(&list, &plan, &layers).unwrap();
         let (v, min) = vol(&g3.mesh);
         let expect = area(&g2.mesh, None) * 0.6;
-        assert!((v - expect).abs() < 1e-9 * expect.max(1.0), "{name}: volume {v} vs {expect}");
+        assert!(
+            (v - expect).abs() < 1e-9 * expect.max(1.0),
+            "{name}: volume {v} vs {expect}"
+        );
         assert!(min > 0.0, "{name}: smallest tet {min}");
         assert_eq!(g3.mesh.dim, 3);
-        assert_eq!(g3.mesh.n_cells(), 3 * 3 * g2.mesh.n_cells(), "{name}: three tets per prism, three layers");
-        eprintln!("{name}: {} triangles -> {} tets", g2.mesh.n_cells(), g3.mesh.n_cells());
+        assert_eq!(
+            g3.mesh.n_cells(),
+            3 * 3 * g2.mesh.n_cells(),
+            "{name}: three tets per prism, three layers"
+        );
+        eprintln!(
+            "{name}: {} triangles -> {} tets",
+            g2.mesh.n_cells(),
+            g3.mesh.n_cells()
+        );
     }
 }
 
@@ -412,22 +550,55 @@ fn a_fill_layer_gives_all_its_cells_one_domain() {
     let plan = MeshPlan::adaptive(0.2, 0.5);
     let mut cache = MeshCache::default();
     let (g2, _) = cache.mesh(&list, &plan).unwrap();
-    let count = |m: &femcore::mesh::SimplexMesh, l: i32| m.cell_labels.iter().filter(|&&x| x == l).count();
-    let ids: Vec<i32> = { let mut v = g2.mesh.cell_labels.clone(); v.sort_unstable(); v.dedup(); v };
+    let count =
+        |m: &femcore::mesh::SimplexMesh, l: i32| m.cell_labels.iter().filter(|&&x| x == l).count();
+    let ids: Vec<i32> = {
+        let mut v = g2.mesh.cell_labels.clone();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
     assert!(ids.len() >= 2, "the section has two domains: {ids:?}");
     let (a, b) = (ids[0], ids[1]);
     let layers = vec![
-        Layer { thickness: 0.1, n: 2, domain_offset: 7, fill: Some(a) },
-        Layer { thickness: 0.2, n: 3, domain_offset: 0, fill: None },
-        Layer { thickness: 0.1, n: 1, domain_offset: 0, fill: Some(a) },
+        Layer {
+            thickness: 0.1,
+            n: 2,
+            domain_offset: 7,
+            fill: Some(a),
+        },
+        Layer {
+            thickness: 0.2,
+            n: 3,
+            domain_offset: 0,
+            fill: None,
+        },
+        Layer {
+            thickness: 0.1,
+            n: 1,
+            domain_offset: 0,
+            fill: Some(a),
+        },
     ];
     let (g3, _) = cache.mesh_extruded(&list, &plan, &layers).unwrap();
     let (na, nb) = (count(&g2.mesh, a), count(&g2.mesh, b));
     let all = na + nb;
     // three tetrahedra per prism: the two fill layers (2 + 1 slabs) are domain a everywhere, the middle layer (3 slabs) keeps both
-    assert_eq!(count(&g3.mesh, b), 3 * 3 * nb, "domain b only in the unfilled layer");
-    assert_eq!(count(&g3.mesh, a), 3 * 3 * na + 3 * 3 * all, "domain a in the unfilled layer's a part and in both fill layers");
-    assert_eq!(count(&g3.mesh, a + 7), 0, "the offset of a filled layer is not used");
+    assert_eq!(
+        count(&g3.mesh, b),
+        3 * 3 * nb,
+        "domain b only in the unfilled layer"
+    );
+    assert_eq!(
+        count(&g3.mesh, a),
+        3 * 3 * na + 3 * 3 * all,
+        "domain a in the unfilled layer's a part and in both fill layers"
+    );
+    assert_eq!(
+        count(&g3.mesh, a + 7),
+        0,
+        "the offset of a filled layer is not used"
+    );
 }
 
 #[test]
@@ -436,21 +607,47 @@ fn native_structured_layers_keep_their_quadrilaterals_and_split_to_the_simplex_m
     let m = boxed_pml();
     let start = mesh_model(&m.list, &inline_pml(MeshPlan::simple(0.25))).unwrap();
     let (split, report) = structured_pml(start.clone()).unwrap();
-    let Native::Cells(cells, rep2) = structured_pml_native(start).unwrap() else { panic!("the model has a Pml") };
+    let Native::Cells(cells, rep2) = structured_pml_native(start).unwrap() else {
+        panic!("the model has a Pml")
+    };
     assert_eq!(report, rep2);
     use femcore::mesh::cells::CellType;
-    let quads: Vec<usize> = (0..cells.n_cells()).filter(|&c| cells.types[c] == CellType::Quad).collect();
-    let tris: Vec<usize> = (0..cells.n_cells()).filter(|&c| cells.types[c] == CellType::Tri).collect();
-    assert_eq!(quads.len(), report.layer_quads, "the layers are quadrilaterals");
-    assert_eq!(tris.len(), report.physical_cells, "the window stays triangles");
+    let quads: Vec<usize> = (0..cells.n_cells())
+        .filter(|&c| cells.types[c] == CellType::Quad)
+        .collect();
+    let tris: Vec<usize> = (0..cells.n_cells())
+        .filter(|&c| cells.types[c] == CellType::Tri)
+        .collect();
+    assert_eq!(
+        quads.len(),
+        report.layer_quads,
+        "the layers are quadrilaterals"
+    );
+    assert_eq!(
+        tris.len(),
+        report.physical_cells,
+        "the window stays triangles"
+    );
     // the cut mesh is the native one with each quadrilateral in two
     assert_eq!(split.mesh.n_cells(), tris.len() + 2 * quads.len());
     // the layer quadrilaterals have positive area (native order is counter-clockwise: 0, 1, 2, 3) and the labels geom gave the pieces
     for &q in &quads {
         let v = cells.cell(q);
-        let (a, b, c, d) = (cells.points[v[0] as usize], cells.points[v[1] as usize], cells.points[v[2] as usize], cells.points[v[3] as usize]);
-        let area = 0.5 * ((a[0] * b[1] - b[0] * a[1]) + (b[0] * c[1] - c[0] * b[1]) + (c[0] * d[1] - d[0] * c[1]) + (d[0] * a[1] - a[0] * d[1]));
-        assert!(area > 0.0, "quadrilateral {q} has area {area} (counter-clockwise)");
+        let (a, b, c, d) = (
+            cells.points[v[0] as usize],
+            cells.points[v[1] as usize],
+            cells.points[v[2] as usize],
+            cells.points[v[3] as usize],
+        );
+        let area = 0.5
+            * ((a[0] * b[1] - b[0] * a[1])
+                + (b[0] * c[1] - c[0] * b[1])
+                + (c[0] * d[1] - d[0] * c[1])
+                + (d[0] * a[1] - a[0] * d[1]));
+        assert!(
+            area > 0.0,
+            "quadrilateral {q} has area {area} (counter-clockwise)"
+        );
         assert!(split.mesh.cell_labels.contains(&cells.label[q]));
     }
 }
@@ -516,13 +713,23 @@ fn ruppert_10_finger_idc_completes_cleanly_and_reports_steiner_cap_warning_or_st
     let prog = femcore::progress::Progress::new();
     let (g_ok, rep_ok) = {
         let _guard = femcore::progress::install(&prog);
-        mesh_request(&idc.list, &base_req).expect("10-finger IDC with default Steiner budget must pass strict_mesh")
+        mesh_request(&idc.list, &base_req)
+            .expect("10-finger IDC with default Steiner budget must pass strict_mesh")
     };
-    assert!(g_ok.warnings.is_empty(), "unexpected MeshedGeom warnings: {:?}", g_ok.warnings);
-    assert!(rep_ok.warnings.is_empty(), "unexpected MeshReport warnings: {:?}", rep_ok.warnings);
+    assert!(
+        g_ok.warnings.is_empty(),
+        "unexpected MeshedGeom warnings: {:?}",
+        g_ok.warnings
+    );
+    assert!(
+        rep_ok.warnings.is_empty(),
+        "unexpected MeshReport warnings: {:?}",
+        rep_ok.warnings
+    );
     let logs = prog.log();
     assert!(
-        logs.iter().any(|l| l.contains("complete=true") && l.contains("dropped_slivers=0")),
+        logs.iter()
+            .any(|l| l.contains("complete=true") && l.contains("dropped_slivers=0")),
         "expected Ruppert completion note in progress log, got {logs:?}"
     );
     let total_area = area(&g_ok.mesh, None);
@@ -535,10 +742,20 @@ fn ruppert_10_finger_idc_completes_cleanly_and_reports_steiner_cap_warning_or_st
         strict_mesh: false,
         ..base_req.clone()
     };
-    let (g_cap, rep_cap) = mesh_request(&idc.list, &capped_req).expect("non-strict capped IDC should return warning");
-    assert!(!g_cap.warnings.is_empty(), "expected warning on MeshedGeom when max_steiner_multiplier=1");
-    assert!(!rep_cap.warnings.is_empty(), "expected warning on MeshReport when max_steiner_multiplier=1");
-    assert!(rep_cap.warnings.iter().any(|w| w.contains("Ruppert refinement stopped before completion")));
+    let (g_cap, rep_cap) =
+        mesh_request(&idc.list, &capped_req).expect("non-strict capped IDC should return warning");
+    assert!(
+        !g_cap.warnings.is_empty(),
+        "expected warning on MeshedGeom when max_steiner_multiplier=1"
+    );
+    assert!(
+        !rep_cap.warnings.is_empty(),
+        "expected warning on MeshReport when max_steiner_multiplier=1"
+    );
+    assert!(rep_cap
+        .warnings
+        .iter()
+        .any(|w| w.contains("Ruppert refinement stopped before completion")));
 
     // 3. Setting `max_steiner_multiplier = Some(1)` with `strict_mesh = true` returns Err
     let strict_cap_req = MeshRequest {
@@ -546,8 +763,13 @@ fn ruppert_10_finger_idc_completes_cleanly_and_reports_steiner_cap_warning_or_st
         strict_mesh: true,
         ..base_req
     };
-    let err = mesh_request(&idc.list, &strict_cap_req).err().expect("strict_mesh=true must fail on incomplete Ruppert");
-    assert!(err.contains("strict_mesh") && err.contains("refinement_complete=false"), "err = {err}");
+    let err = mesh_request(&idc.list, &strict_cap_req)
+        .err()
+        .expect("strict_mesh=true must fail on incomplete Ruppert");
+    assert!(
+        err.contains("strict_mesh") && err.contains("refinement_complete=false"),
+        "err = {err}"
+    );
 }
 
 #[test]
@@ -561,7 +783,13 @@ fn fill_grid_1000_to_1_ratio_via_geom_completes_under_250ms_and_matches_across_t
     let inner = m.rect("fine_island", (-1.0e-6, -1.0e-6), (1.0e-6, 1.0e-6));
     m.overlay(&[("outer_die", outer), ("fine_island", inner)]);
     // 1000:1 ratio: h_global = 250 um, fine_island size rule = 0.25 um
-    m.size("fine_inner", Selector::parse("name(fine_island)").unwrap(), Some(Expr::Num(0.25e-6)), None, None);
+    m.size(
+        "fine_inner",
+        Selector::parse("name(fine_island)").unwrap(),
+        Some(Expr::Num(0.25e-6)),
+        None,
+        None,
+    );
 
     let req = MeshRequest {
         h: 250e-6,
@@ -585,16 +813,23 @@ fn fill_grid_1000_to_1_ratio_via_geom_completes_under_250ms_and_matches_across_t
     };
 
     let t0 = std::time::Instant::now();
-    let (g1, rep1) = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
-        mesh_request(&m.list, &req).unwrap()
-    });
+    let (g1, rep1) = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| mesh_request(&m.list, &req).unwrap());
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert!(elapsed_ms < 250.0, "1000:1 geom 2D mesh took {elapsed_ms:.2} ms (expected < 250 ms)");
+    assert!(
+        elapsed_ms < 250.0,
+        "1000:1 geom 2D mesh took {elapsed_ms:.2} ms (expected < 250 ms)"
+    );
     assert!(rep1.warnings.is_empty(), "{:?}", rep1.warnings);
 
-    let (g8, _) = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap().install(|| {
-        mesh_request(&m.list, &req).unwrap()
-    });
+    let (g8, _) = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .unwrap()
+        .install(|| mesh_request(&m.list, &req).unwrap());
     assert_eq!(g1.mesh.points, g8.mesh.points);
     assert_eq!(g1.mesh.cells, g8.mesh.cells);
     assert_eq!(g1.mesh.facets, g8.mesh.facets);
@@ -623,7 +858,11 @@ fn rhombic_periodic_cell_matches_slanted_and_horizontal_walls() {
             let check_pair = |src_sel: &str, dst_sel: &str| {
                 let src = g.select(src_sel).unwrap();
                 let dst = g.select(dst_sel).unwrap();
-                let per = Periodic { source: src, dest: dst, phase: 0.37 };
+                let per = Periodic {
+                    source: src,
+                    dest: dst,
+                    phase: 0.37,
+                };
                 let matched = match_vertices(&g.mesh, &per)
                     .unwrap_or_else(|e| panic!("{tag}/{name} ({src_sel} -> {dst_sel}): {e}"));
                 let rels = nodal_relations(&g.mesh, 2, 1, &matched, 0.37)
@@ -634,7 +873,10 @@ fn rhombic_periodic_cell_matches_slanted_and_horizontal_walls() {
                 "outer & normal([-0.8660254037844386, 0, 0.5], 5)",
                 "outer & normal([0.8660254037844386, 0, -0.5], 5)",
             );
-            check_pair("outer & plane(z = 0)", &format!("outer & plane(z = {hz:e})"));
+            check_pair(
+                "outer & plane(z = 0)",
+                &format!("outer & plane(z = {hz:e})"),
+            );
         }
     };
 
@@ -661,7 +903,13 @@ fn rhombic_periodic_cell_matches_slanted_and_horizontal_walls() {
     let cell1 = m_hole.polygon("cell", &[(0.0, 0.0), (a, 0.0), (a + hx, hz), (hx, hz)]);
     let hole = m_hole.circle("hole", (0.58 * a, 0.42 * hz), 0.18 * a);
     m_hole.overlay(&[("cell", cell1), ("hole", hole)]);
-    m_hole.size("hole_fine", Selector::Region("hole".into()), Some(geom::expr::Expr::Num(0.025 * a)), None, None);
+    m_hole.size(
+        "hole_fine",
+        Selector::Region("hole".into()),
+        Some(geom::expr::Expr::Num(0.025 * a)),
+        None,
+        None,
+    );
     m_hole.periodic(
         "px",
         Selector::parse("outer & normal([-0.8660254037844386, 0, 0.5], 5)").unwrap(),

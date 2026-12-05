@@ -25,7 +25,7 @@ use crate::linalg::dense::{Dense, DenseError};
 use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, SolverError};
 use crate::linalg::faer_glue::{generalized_eig_c64, thin_svd_uv_c64};
 use crate::linalg::rng::random_vector;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{dotc, norm2};
 
 /// One term `f(λ)·A` of the split form.
@@ -72,10 +72,17 @@ impl From<DenseError> for NepError {
 
 impl NonlinearEigenProblem {
     pub fn new(terms: Vec<NepTerm>) -> Result<Self, NepError> {
-        let first = terms.first().ok_or(NepError::InvalidArgument("at least one term is required"))?;
+        let first = terms
+            .first()
+            .ok_or(NepError::InvalidArgument("at least one term is required"))?;
         let n = first.matrix.nrows();
-        if terms.iter().any(|t| t.matrix.nrows() != n || t.matrix.ncols() != n) {
-            return Err(NepError::InvalidArgument("all terms must be square of the same size"));
+        if terms
+            .iter()
+            .any(|t| t.matrix.nrows() != n || t.matrix.ncols() != n)
+        {
+            return Err(NepError::InvalidArgument(
+                "all terms must be square of the same size",
+            ));
         }
         Ok(Self { terms, n })
     }
@@ -85,7 +92,10 @@ impl NonlinearEigenProblem {
         let terms = coefficients
             .into_iter()
             .enumerate()
-            .map(|(j, matrix)| NepTerm { matrix, f: Box::new(move |z: C64| z.powi(j as i32)) })
+            .map(|(j, matrix)| NepTerm {
+                matrix,
+                f: Box::new(move |z: C64| z.powi(j as i32)),
+            })
             .collect();
         Self::new(terms)
     }
@@ -97,7 +107,12 @@ impl NonlinearEigenProblem {
     /// `T(z)` on the union pattern of the terms (explicit zeros are kept, so the pattern does not
     /// depend on `z`).
     pub fn assemble(&self, z: C64) -> Csr<C64> {
-        let mut acc = Csr::axpby(C64::ZERO, &self.terms[0].matrix, (self.terms[0].f)(z), &self.terms[0].matrix);
+        let mut acc = Csr::axpby(
+            C64::ZERO,
+            &self.terms[0].matrix,
+            (self.terms[0].f)(z),
+            &self.terms[0].matrix,
+        );
         for t in &self.terms[1..] {
             acc = Csr::axpby(C64::ONE, &acc, (t.f)(z), &t.matrix);
         }
@@ -147,7 +162,12 @@ pub struct RiiOptions {
 
 impl Default for RiiOptions {
     fn default() -> Self {
-        Self { tol: 1e-12, max_it: 100, lambda0: None, seed: 0x4E50 }
+        Self {
+            tol: 1e-12,
+            max_it: 100,
+            lambda0: None,
+            seed: 0x4E50,
+        }
     }
 }
 
@@ -173,7 +193,11 @@ pub fn residual_inverse_iteration(
     fac.set_shift(C64::ZERO)?;
     let mut x = match start {
         Some(s) if s.len() == n => s.to_vec(),
-        Some(_) => return Err(NepError::InvalidArgument("start vector has the wrong length")),
+        Some(_) => {
+            return Err(NepError::InvalidArgument(
+                "start vector has the wrong length",
+            ))
+        }
         None => random_vector::<C64>(n, opts.seed),
     };
     let nx = norm2(&x);
@@ -188,7 +212,13 @@ pub fn residual_inverse_iteration(
     // and the iteration can lose accuracy, which must never make a good start worse.
     let mut best = (lambda, x.clone(), p.relative_residual(lambda, &x));
     if best.2 <= opts.tol {
-        return Ok(RiiResult { value: best.0, vector: best.1, residual: best.2, iterations: 0, converged: true });
+        return Ok(RiiResult {
+            value: best.0,
+            vector: best.1,
+            residual: best.2,
+            iterations: 0,
+            converged: true,
+        });
     }
     for it in 1..=opts.max_it {
         iterations = it;
@@ -203,7 +233,10 @@ pub fn residual_inverse_iteration(
         }
         let g = |z: C64| -> C64 { p.terms.iter().zip(&coef).map(|(t, c)| (t.f)(z) * *c).sum() };
         // secant iteration for g(λ) = 0 from λ and a nearby point
-        let (mut a, mut b) = (lambda, lambda + C64::new(1e-6, 1e-6) * (1.0 + lambda.norm()));
+        let (mut a, mut b) = (
+            lambda,
+            lambda + C64::new(1e-6, 1e-6) * (1.0 + lambda.norm()),
+        );
         let (mut ga, mut gb) = (g(a), g(b));
         for _ in 0..60 {
             if gb == ga {
@@ -241,7 +274,13 @@ pub fn residual_inverse_iteration(
             break;
         }
     }
-    Ok(RiiResult { value: best.0, vector: best.1, residual: best.2, iterations, converged: best.2 <= opts.tol })
+    Ok(RiiResult {
+        value: best.0,
+        vector: best.1,
+        residual: best.2,
+        iterations,
+        converged: best.2 <= opts.tol,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -267,7 +306,15 @@ pub struct BeynOptions {
 
 impl BeynOptions {
     pub fn new(region: Ellipse) -> Self {
-        Self { region, nodes: 32, block: 8, moments: 3, rank_tol: 1e-10, residual_tol: 1e-6, seed: 0xBE17 }
+        Self {
+            region,
+            nodes: 32,
+            block: 8,
+            moments: 3,
+            rank_tol: 1e-10,
+            residual_tol: 1e-6,
+            seed: 0xBE17,
+        }
     }
 }
 
@@ -289,7 +336,9 @@ pub fn beyn_contour(p: &NonlinearEigenProblem, opts: &BeynOptions) -> Result<Bey
     let n = p.dim();
     let (l, k) = (opts.block, opts.moments);
     if opts.nodes < 4 || l == 0 || k == 0 || k * l > n {
-        return Err(NepError::InvalidArgument("need nodes ≥ 4, block ≥ 1, moments ≥ 1 and block·moments ≤ n"));
+        return Err(NepError::InvalidArgument(
+            "need nodes ≥ 4, block ≥ 1, moments ≥ 1 and block·moments ≤ n",
+        ));
     }
     let rho = opts.region.a.max(opts.region.b);
     let center = opts.region.center;
@@ -341,9 +390,14 @@ pub fn beyn_contour(p: &NonlinearEigenProblem, opts: &BeynOptions) -> Result<Bey
         })
     };
     let (h0, h1) = (hank(0), hank(1));
-    let h0_cm: Vec<C64> = (0..dim * dim).map(|idx| h0[(idx % dim, idx / dim)]).collect();
+    let h0_cm: Vec<C64> = (0..dim * dim)
+        .map(|idx| h0[(idx % dim, idx / dim)])
+        .collect();
     let (sv, u, v) = thin_svd_uv_c64(&h0_cm, dim, dim)?;
-    let rank = sv.iter().take_while(|&&s| s > opts.rank_tol * sv[0]).count();
+    let rank = sv
+        .iter()
+        .take_while(|&&s| s > opts.rank_tol * sv[0])
+        .count();
     let saturated = rank == dim;
     if rank == 0 {
         return Ok(BeynResult {
@@ -358,8 +412,13 @@ pub fn beyn_contour(p: &NonlinearEigenProblem, opts: &BeynOptions) -> Result<Bey
     // B = U_rᴴ H1 V_r Σ_r⁻¹
     let ucol = |c: usize| &u[c * dim..(c + 1) * dim];
     let vcol = |c: usize| &v[c * dim..(c + 1) * dim];
-    let h1v: Vec<Vec<C64>> =
-        (0..rank).map(|c| (0..dim).map(|i| (0..dim).map(|j| h1[(i, j)] * vcol(c)[j]).sum()).collect()).collect(); // H1 v_c
+    let h1v: Vec<Vec<C64>> = (0..rank)
+        .map(|c| {
+            (0..dim)
+                .map(|i| (0..dim).map(|j| h1[(i, j)] * vcol(c)[j]).sum())
+                .collect()
+        })
+        .collect(); // H1 v_c
     let b = Dense::from_fn(rank, rank, |a, c| dotc(ucol(a), &h1v[c]).scale(1.0 / sv[c]));
     let (zetas, y) = generalized_eig_c64(&b, &Dense::identity(rank))?;
     // eigenvectors x_i = [S_0 … S_{K−1}] V_r Σ_r⁻¹ s_i
@@ -413,5 +472,12 @@ pub fn beyn_contour(p: &NonlinearEigenProblem, opts: &BeynOptions) -> Result<Bey
     for (j, x) in kept.iter().enumerate() {
         vectors.col_mut(j).copy_from_slice(x);
     }
-    Ok(BeynResult { values, vectors, residuals, rank, saturated, rejected })
+    Ok(BeynResult {
+        values,
+        vectors,
+        residuals,
+        rank,
+        saturated,
+        rejected,
+    })
 }

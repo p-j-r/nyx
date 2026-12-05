@@ -8,8 +8,21 @@
 use std::collections::BTreeMap;
 
 const PATTERNS: [&str; 15] = [
-    "Color32::from_rgb", "Color32::from_rgba_unmultiplied", "Color32::from_rgba_premultiplied", "Color32::from_gray", "Color32::from_black_alpha", "Color32::from_white_alpha",
-    "Color32::WHITE", "Color32::BLACK", "Color32::RED", "Color32::GREEN", "Color32::BLUE", "Color32::GRAY", "Color32::YELLOW", "Color32::LIGHT_GRAY", "Color32::DARK_GRAY",
+    "Color32::from_rgb",
+    "Color32::from_rgba_unmultiplied",
+    "Color32::from_rgba_premultiplied",
+    "Color32::from_gray",
+    "Color32::from_black_alpha",
+    "Color32::from_white_alpha",
+    "Color32::WHITE",
+    "Color32::BLACK",
+    "Color32::RED",
+    "Color32::GREEN",
+    "Color32::BLUE",
+    "Color32::GRAY",
+    "Color32::YELLOW",
+    "Color32::LIGHT_GRAY",
+    "Color32::DARK_GRAY",
 ];
 
 /// Where colour literals are still allowed, and how many (counted 2026-11-17, after plan step U1). `TRANSPARENT` is not a colour.
@@ -18,7 +31,11 @@ const EXEMPT: [&str; 3] = ["theme.rs", "tokens.rs", "colormap.rs"];
 
 /// Occurrences of `pat` that are not the start of a longer name (`from_rgb` must not count `from_rgba_unmultiplied`).
 fn count(src: &str, pat: &str) -> usize {
-    src.match_indices(pat).filter(|(i, _)| !src[i + pat.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')).count()
+    src.match_indices(pat)
+        .filter(|(i, _)| {
+            !src[i + pat.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
+        .count()
 }
 
 #[test]
@@ -28,7 +45,11 @@ fn colour_literals_only_go_down() {
     let mut bad = vec![];
     for e in std::fs::read_dir(&dir).expect("src folder") {
         let p = e.expect("entry").path();
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
         if !name.ends_with(".rs") || EXEMPT.contains(&name.as_str()) {
             continue;
         }

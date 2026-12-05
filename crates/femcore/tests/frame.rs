@@ -16,8 +16,13 @@ fn the_absorbing_pieces_of_a_geom_model_come_out_in_wafer_names() {
     let g = mesh_geom_2d(evaluate(&m.list).unwrap(), &GeomMeshOpts::new(0.25)).unwrap();
     let pml = g.pml_materials(3.0);
     let corner = pml[&g.domain("air.pml_xmin_zmin").unwrap()].clone();
-    assert_eq!((corner.x, corner.y, corner.z), (PmlDir::Minus, PmlDir::Off, PmlDir::Minus));
+    assert_eq!(
+        (corner.x, corner.y, corner.z),
+        (PmlDir::Minus, PmlDir::Off, PmlDir::Minus)
+    );
     let top = pml[&g.domain("air.pml_zmax").unwrap()].clone();
-    assert_eq!((top.x, top.y, top.z), (PmlDir::Off, PmlDir::Off, PmlDir::Plus));
+    assert_eq!(
+        (top.x, top.y, top.z),
+        (PmlDir::Off, PmlDir::Off, PmlDir::Plus)
+    );
 }
-

@@ -125,10 +125,7 @@ pub enum DomainTable<T> {
     /// Direct O(1) array lookup indexed by non-negative domain ID (`values[domain as usize]`).
     ByDomain(Vec<T>),
     /// Fallback when negative or very large sparse domain IDs are present.
-    Sparse {
-        map: BTreeMap<i32, T>,
-        fallback: T,
-    },
+    Sparse { map: BTreeMap<i32, T>, fallback: T },
 }
 
 const MAX_DENSE_DOMAIN_ID: i32 = 65_536;
@@ -316,19 +313,33 @@ impl Default for Pml {
 impl Pml {
     /// Creates an auto-scaled PML with the given coordinate topology (`auto_scale = true`).
     pub fn auto(coord: PmlCoord) -> Self {
-        Pml { coord, auto_scale: true, ..Self::default() }
+        Pml {
+            coord,
+            auto_scale: true,
+            ..Self::default()
+        }
     }
 
     /// Creates an auto-scaled Cartesian PML along `(x, y, z)` in wafer axes (`auto_scale = true`).
     pub fn auto_cartesian(x: PmlDir, y: PmlDir, z: PmlDir) -> Self {
-        Pml { x, y, z, auto_scale: true, ..Self::default() }
+        Pml {
+            x,
+            y,
+            z,
+            auto_scale: true,
+            ..Self::default()
+        }
     }
 
     /// True if this PML actively stretches at least one coordinate direction.
     pub fn is_active(&self) -> bool {
         match self.coord {
-            PmlCoord::Cartesian => self.x != PmlDir::Off || self.y != PmlDir::Off || self.z != PmlDir::Off,
-            PmlCoord::Cylindrical { radial_on, axial, .. } => radial_on || axial != PmlDir::Off,
+            PmlCoord::Cartesian => {
+                self.x != PmlDir::Off || self.y != PmlDir::Off || self.z != PmlDir::Off
+            }
+            PmlCoord::Cylindrical {
+                radial_on, axial, ..
+            } => radial_on || axial != PmlDir::Off,
             PmlCoord::Spherical { thickness, .. } => thickness > 0.0,
         }
     }
@@ -371,15 +382,24 @@ impl TensorKind {
 }
 
 /// Exact `3x3` complex matrix inverse.
-pub fn inv3_c(a: &[[crate::linalg::csr::C; 3]; 3]) -> Result<[[crate::linalg::csr::C; 3]; 3], String> {
+pub fn inv3_c(
+    a: &[[crate::linalg::csr::C; 3]; 3],
+) -> Result<[[crate::linalg::csr::C; 3]; 3], String> {
     use crate::linalg::csr::c;
     let c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1];
     let c01 = a[1][2] * a[2][0] - a[1][0] * a[2][2];
     let c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
     let det = a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02;
-    let scale = a.iter().flatten().fold(0.0_f64, |acc, z| acc.max(z.norm())).powi(3);
+    let scale = a
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |acc, z| acc.max(z.norm()))
+        .powi(3);
     if !det.re.is_finite() || !det.im.is_finite() || det.norm() <= 1e-14 * scale.max(1e-300) {
-        return Err("3x3 complex permeability/permittivity tensor is singular and cannot be inverted".into());
+        return Err(
+            "3x3 complex permeability/permittivity tensor is singular and cannot be inverted"
+                .into(),
+        );
     }
     let inv = c(1.0, 0.0) / det;
     Ok([
@@ -404,16 +424,45 @@ pub fn inv3_c(a: &[[crate::linalg::csr::C; 3]; 3]) -> Result<[[crate::linalg::cs
 #[allow(clippy::type_complexity)]
 fn decompose_c3_into_sym_and_gyro(
     mat: &[[crate::linalg::csr::C; 3]; 3],
-) -> (material::Tensor, Option<material::Tensor>, Option<[f64; 3]>, Option<[f64; 3]>) {
+) -> (
+    material::Tensor,
+    Option<material::Tensor>,
+    Option<[f64; 3]>,
+    Option<[f64; 3]>,
+) {
     let s_re = [
-        [mat[0][0].re, 0.5 * (mat[0][1].re + mat[1][0].re), 0.5 * (mat[0][2].re + mat[2][0].re)],
-        [0.5 * (mat[0][1].re + mat[1][0].re), mat[1][1].re, 0.5 * (mat[1][2].re + mat[2][1].re)],
-        [0.5 * (mat[0][2].re + mat[2][0].re), 0.5 * (mat[1][2].re + mat[2][1].re), mat[2][2].re],
+        [
+            mat[0][0].re,
+            0.5 * (mat[0][1].re + mat[1][0].re),
+            0.5 * (mat[0][2].re + mat[2][0].re),
+        ],
+        [
+            0.5 * (mat[0][1].re + mat[1][0].re),
+            mat[1][1].re,
+            0.5 * (mat[1][2].re + mat[2][1].re),
+        ],
+        [
+            0.5 * (mat[0][2].re + mat[2][0].re),
+            0.5 * (mat[1][2].re + mat[2][1].re),
+            mat[2][2].re,
+        ],
     ];
     let s_im = [
-        [-mat[0][0].im, -0.5 * (mat[0][1].im + mat[1][0].im), -0.5 * (mat[0][2].im + mat[2][0].im)],
-        [-0.5 * (mat[0][1].im + mat[1][0].im), -mat[1][1].im, -0.5 * (mat[1][2].im + mat[2][1].im)],
-        [-0.5 * (mat[0][2].im + mat[2][0].im), -0.5 * (mat[1][2].im + mat[2][1].im), -mat[2][2].im],
+        [
+            -mat[0][0].im,
+            -0.5 * (mat[0][1].im + mat[1][0].im),
+            -0.5 * (mat[0][2].im + mat[2][0].im),
+        ],
+        [
+            -0.5 * (mat[0][1].im + mat[1][0].im),
+            -mat[1][1].im,
+            -0.5 * (mat[1][2].im + mat[2][1].im),
+        ],
+        [
+            -0.5 * (mat[0][2].im + mat[2][0].im),
+            -0.5 * (mat[1][2].im + mat[2][1].im),
+            -mat[2][2].im,
+        ],
     ];
     let g_re = [
         0.5 * (mat[2][1].im - mat[1][2].im),
@@ -434,7 +483,11 @@ fn decompose_c3_into_sym_and_gyro(
         xz: m[0][2],
     };
     let t_re = to_sym(&s_re);
-    let t_im = s_im.iter().flatten().any(|&v| v != 0.0).then(|| to_sym(&s_im));
+    let t_im = s_im
+        .iter()
+        .flatten()
+        .any(|&v| v != 0.0)
+        .then(|| to_sym(&s_im));
     let gy_re = g_re.iter().any(|&v| v != 0.0).then_some(g_re);
     let gy_im = g_im.iter().any(|&v| v != 0.0).then_some(g_im);
     (t_re, t_im, gy_re, gy_im)
@@ -454,8 +507,14 @@ impl Materials {
     /// True if any domain carries a non-zero imaginary permittivity (dielectric/optical loss or gyrotropy).
     pub fn has_complex_permittivity(&self) -> bool {
         self.default.get("eps_r_im").is_some_and(|v| v.abs() > 0.0)
-            || self.domains.values().any(|m| m.get("eps_r_im").is_some_and(|v| v.abs() > 0.0))
-            || self.aniso.values().any(|a| a.permittivity_im.is_some() || a.is_non_symmetric())
+            || self
+                .domains
+                .values()
+                .any(|m| m.get("eps_r_im").is_some_and(|v| v.abs() > 0.0))
+            || self
+                .aniso
+                .values()
+                .any(|a| a.permittivity_im.is_some() || a.is_non_symmetric())
     }
 
     /// Sets the real electric gyrotropy / Voigt axial vector $\mathbf{g} = (g_x, g_y, g_z)$ on `domain`
@@ -511,15 +570,25 @@ impl Materials {
     /// True if any domain carries a non-zero phonon/structural viscosity tensor or scalar `eta`.
     pub fn has_viscosity(&self) -> bool {
         self.default.get("eta").is_some_and(|v| *v > 0.0)
-            || self.domains.values().any(|m| m.get("eta").is_some_and(|v| *v > 0.0))
+            || self
+                .domains
+                .values()
+                .any(|m| m.get("eta").is_some_and(|v| *v > 0.0))
             || self.aniso.values().any(|a| a.viscosity.is_some())
     }
 
     pub fn get(&self, domain: i32, name: &str) -> Option<f64> {
-        self.domains.get(&domain).and_then(|m| m.get(name)).or_else(|| self.default.get(name)).copied()
+        self.domains
+            .get(&domain)
+            .and_then(|m| m.get(name))
+            .or_else(|| self.default.get(name))
+            .copied()
     }
     pub fn set(&mut self, domain: i32, name: &str, v: f64) {
-        self.domains.entry(domain).or_default().insert(name.to_string(), v);
+        self.domains
+            .entry(domain)
+            .or_default()
+            .insert(name.to_string(), v);
     }
     /// True if any domain defines the tensor `kind` anisotropically.
     pub fn has_tensor(&self, kind: TensorKind) -> bool {
@@ -536,7 +605,11 @@ impl Materials {
     }
 
     /// Compact O(1) domain stiffness table (`Uniform` or `ByDomain`), working with any `cell_labels` slice.
-    pub fn domain_stiffness(&self, cell_labels: &[i32], skip: &[i32]) -> Result<DomainTable<M6>, String> {
+    pub fn domain_stiffness(
+        &self,
+        cell_labels: &[i32],
+        skip: &[i32],
+    ) -> Result<DomainTable<M6>, String> {
         DomainTable::try_from_cell_labels(cell_labels, [[0.0; 6]; 6], |d| {
             if skip.contains(&d) {
                 return Ok([[0.0; 6]; 6]);
@@ -544,8 +617,12 @@ impl Materials {
             let c = if let Some(st) = self.aniso.get(&d).and_then(|a| a.stiffness.as_ref()) {
                 material::stiffness_global(st, self.aniso[&d].euler_deg)
             } else {
-                let e = self.get(d, "E").ok_or_else(|| format!("domain {d} has no value for 'E'"))?;
-                let nu = self.get(d, "nu").ok_or_else(|| format!("domain {d} has no value for 'nu'"))?;
+                let e = self
+                    .get(d, "E")
+                    .ok_or_else(|| format!("domain {d} has no value for 'E'"))?;
+                let nu = self
+                    .get(d, "nu")
+                    .ok_or_else(|| format!("domain {d} has no value for 'nu'"))?;
                 if nu >= 0.5 || nu <= -1.0 {
                     return Err("Poisson's ratio must be between -1 and 0.5".into());
                 }
@@ -555,7 +632,9 @@ impl Materials {
                 material::isotropic_stiffness(e, nu)
             };
             if !material::is_positive_definite(&c) {
-                return Err(format!("the stiffness of domain {d} is not positive definite (check the constants)"));
+                return Err(format!(
+                    "the stiffness of domain {d} is not positive definite (check the constants)"
+                ));
             }
             Ok(c)
         })
@@ -568,8 +647,14 @@ impl Materials {
     }
 
     /// Stiffness of every cell; domains in `skip` (not part of this physics) get a zero matrix.
-    pub fn cell_stiffness_skipping(&self, mesh: &SimplexMesh, skip: &[i32]) -> Result<Vec<M6>, String> {
-        Ok(self.domain_stiffness(&mesh.cell_labels, skip)?.to_cell_vec(&mesh.cell_labels))
+    pub fn cell_stiffness_skipping(
+        &self,
+        mesh: &SimplexMesh,
+        skip: &[i32],
+    ) -> Result<Vec<M6>, String> {
+        Ok(self
+            .domain_stiffness(&mesh.cell_labels, skip)?
+            .to_cell_vec(&mesh.cell_labels))
     }
 
     /// Compact O(1) domain piezoelectric `3x6` stress-charge table (`Uniform` or `ByDomain`).
@@ -595,7 +680,8 @@ impl Materials {
     /// Global-frame `3x6` piezoelectric stress-charge matrix `e` (solver Voigt order, `C/m^2`) of every cell;
     /// domains in `skip` or without `[piezoelectric]` get a zero matrix.
     pub fn cell_piezo_e_skipping(&self, mesh: &SimplexMesh, skip: &[i32]) -> Vec<[[f64; 6]; 3]> {
-        self.domain_piezo_e(&mesh.cell_labels, skip).to_cell_vec(&mesh.cell_labels)
+        self.domain_piezo_e(&mesh.cell_labels, skip)
+            .to_cell_vec(&mesh.cell_labels)
     }
 
     /// Compact O(1) domain symmetric `3x3` tensor table (`Uniform` or `ByDomain`).
@@ -627,7 +713,12 @@ impl Materials {
 
     /// Symmetric tensor property of every cell (global frame): tensor data where defined,
     /// else the scalar property times the identity.
-    pub fn cell_tensor(&self, mesh: &SimplexMesh, kind: TensorKind, fallback: Option<f64>) -> Result<Vec<M3>, String> {
+    pub fn cell_tensor(
+        &self,
+        mesh: &SimplexMesh,
+        kind: TensorKind,
+        fallback: Option<f64>,
+    ) -> Result<Vec<M3>, String> {
         self.cell_tensor_skipping(mesh, kind, fallback, &[])
     }
 
@@ -652,18 +743,22 @@ impl Materials {
         fallback_re: Option<f64>,
         skip: &[i32],
     ) -> Result<DomainTable<(M3, M3)>, String> {
-        let re_tbl = self.domain_tensor(cell_labels, TensorKind::Permittivity, fallback_re, skip)?;
-        let im_tbl = self.domain_tensor(cell_labels, TensorKind::PermittivityIm, Some(0.0), skip)?;
-        DomainTable::try_from_cell_labels(
-            cell_labels,
-            ([[0.0; 3]; 3], [[0.0; 3]; 3]),
-            |d| Ok((*re_tbl.get(d), *im_tbl.get(d))),
-        )
+        let re_tbl =
+            self.domain_tensor(cell_labels, TensorKind::Permittivity, fallback_re, skip)?;
+        let im_tbl =
+            self.domain_tensor(cell_labels, TensorKind::PermittivityIm, Some(0.0), skip)?;
+        DomainTable::try_from_cell_labels(cell_labels, ([[0.0; 3]; 3], [[0.0; 3]; 3]), |d| {
+            Ok((*re_tbl.get(d), *im_tbl.get(d)))
+        })
     }
 
     /// Global-frame `(eps_re, eps_im_loss)` permittivity pair of every cell.
     /// Under the `exp(+i omega t)` convention, passive dielectric loss corresponds to `eps = eps_re - i eps_im_loss`.
-    pub fn cell_complex_permittivity(&self, mesh: &SimplexMesh, fallback_re: Option<f64>) -> Result<Vec<(M3, M3)>, String> {
+    pub fn cell_complex_permittivity(
+        &self,
+        mesh: &SimplexMesh,
+        fallback_re: Option<f64>,
+    ) -> Result<Vec<(M3, M3)>, String> {
         self.cell_complex_permittivity_skipping(mesh, fallback_re, &[])
     }
 
@@ -816,7 +911,11 @@ impl Materials {
     }
 
     /// Compact O(1) domain `6x6` dynamic viscosity table (`Uniform` or `ByDomain`).
-    pub fn domain_viscosity(&self, cell_labels: &[i32], skip: &[i32]) -> Result<DomainTable<M6>, String> {
+    pub fn domain_viscosity(
+        &self,
+        cell_labels: &[i32],
+        skip: &[i32],
+    ) -> Result<DomainTable<M6>, String> {
         DomainTable::try_from_cell_labels(cell_labels, [[0.0; 6]; 6], |d| {
             if skip.contains(&d) {
                 return Ok([[0.0; 6]; 6]);
@@ -825,7 +924,9 @@ impl Materials {
                 material::rotate_m6_global(v, self.aniso[&d].euler_deg)
             } else if let Some(eta_s) = self.get(d, "eta") {
                 if eta_s < 0.0 {
-                    return Err(format!("viscosity 'eta' of domain {d} must be non-negative (found {eta_s})"));
+                    return Err(format!(
+                        "viscosity 'eta' of domain {d} must be non-negative (found {eta_s})"
+                    ));
                 }
                 if eta_s > 0.0 {
                     material::isotropic_stiffness(eta_s, 0.0)
@@ -846,8 +947,14 @@ impl Materials {
 
     /// Global-frame `6x6` dynamic viscosity tensor `eta` (solver Voigt order, `Pa*s`) of every cell;
     /// domains in `skip` or without viscosity get a zero matrix.
-    pub fn cell_viscosity_skipping(&self, mesh: &SimplexMesh, skip: &[i32]) -> Result<Vec<M6>, String> {
-        Ok(self.domain_viscosity(&mesh.cell_labels, skip)?.to_cell_vec(&mesh.cell_labels))
+    pub fn cell_viscosity_skipping(
+        &self,
+        mesh: &SimplexMesh,
+        skip: &[i32],
+    ) -> Result<Vec<M6>, String> {
+        Ok(self
+            .domain_viscosity(&mesh.cell_labels, skip)?
+            .to_cell_vec(&mesh.cell_labels))
     }
 
     /// Compact O(1) domain scalar property table (`Uniform` or `ByDomain`).
@@ -865,7 +972,12 @@ impl Materials {
     }
 
     /// One value of `name` per cell. Without a `fallback`, a domain lacking the property is an error.
-    pub fn cell_values(&self, mesh: &SimplexMesh, name: &str, fallback: Option<f64>) -> Result<Vec<f64>, String> {
+    pub fn cell_values(
+        &self,
+        mesh: &SimplexMesh,
+        name: &str,
+        fallback: Option<f64>,
+    ) -> Result<Vec<f64>, String> {
         Ok(self
             .domain_values(&mesh.cell_labels, name, fallback)?
             .to_cell_vec(&mesh.cell_labels))
@@ -930,12 +1042,29 @@ mod tests {
         assert!(!m.has_pml());
 
         m.pml.insert(1, Pml::default());
-        assert!(!m.has_pml(), "inactive default Pml must not trigger has_pml");
+        assert!(
+            !m.has_pml(),
+            "inactive default Pml must not trigger has_pml"
+        );
 
-        m.pml.insert(1, Pml::auto(PmlCoord::Spherical { center: [0.0; 3], r_in: 1.0, thickness: 0.0 }));
+        m.pml.insert(
+            1,
+            Pml::auto(PmlCoord::Spherical {
+                center: [0.0; 3],
+                r_in: 1.0,
+                thickness: 0.0,
+            }),
+        );
         assert!(!m.has_pml(), "zero-thickness spherical Pml is inactive");
 
-        m.pml.insert(1, Pml::auto(PmlCoord::Spherical { center: [0.0; 3], r_in: 1.0, thickness: 0.2 }));
+        m.pml.insert(
+            1,
+            Pml::auto(PmlCoord::Spherical {
+                center: [0.0; 3],
+                r_in: 1.0,
+                thickness: 0.2,
+            }),
+        );
         assert!(m.has_pml());
         assert!(m.pml[&1].auto_scale);
 
@@ -952,7 +1081,10 @@ mod tests {
                 z_thickness: 0.2,
             }),
         );
-        assert!(m.has_pml(), "axial-only cylindrical endcap PML must be recognized as active");
+        assert!(
+            m.has_pml(),
+            "axial-only cylindrical endcap PML must be recognized as active"
+        );
     }
 
     #[test]
@@ -969,14 +1101,20 @@ mod tests {
         m.aniso.insert(
             1,
             material::Anisotropy {
-                piezo_e: Some([[0.0, 0.0, 0.0, 0.0, -0.48, 0.0], [0.0, 0.0, 0.0, -0.48, 0.0, 0.0], [-0.58, -0.58, 1.55, 0.0, 0.0, 0.0]]),
+                piezo_e: Some([
+                    [0.0, 0.0, 0.0, 0.0, -0.48, 0.0],
+                    [0.0, 0.0, 0.0, -0.48, 0.0, 0.0],
+                    [-0.58, -0.58, 1.55, 0.0, 0.0, 0.0],
+                ]),
                 ..Default::default()
             },
         );
         assert!(m.has_piezoelectric());
         // Domain 2 has no eps_r: without skipping it fails, with skipping [2] it succeeds
         assert!(m.cell_complex_permittivity(&mesh, None).is_err());
-        let eps = m.cell_complex_permittivity_skipping(&mesh, None, &[2]).unwrap();
+        let eps = m
+            .cell_complex_permittivity_skipping(&mesh, None, &[2])
+            .unwrap();
         let pz = m.cell_piezo_e_skipping(&mesh, &[2]);
         for ci in 0..mesh.n_cells() {
             if mesh.cell_labels[ci] == 2 {
@@ -996,7 +1134,10 @@ mod tests {
         m.set(2, "eps_r", 4.2);
         let labels = vec![1, 2, 1, 2, 1];
         let tbl_uni = m.domain_values(&labels, "eps_r", None).unwrap();
-        assert!(tbl_uni.is_uniform(), "identical values across domains must use Uniform fast path");
+        assert!(
+            tbl_uni.is_uniform(),
+            "identical values across domains must use Uniform fast path"
+        );
         assert_eq!(tbl_uni.as_uniform(), Some(&4.2));
         assert_eq!(tbl_uni[1], 4.2);
         assert_eq!(tbl_uni[2], 4.2);
@@ -1015,5 +1156,3 @@ mod tests {
         assert_eq!(tbl_sp[2], 11.7);
     }
 }
-
-

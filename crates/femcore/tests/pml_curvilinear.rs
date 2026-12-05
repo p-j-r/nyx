@@ -47,7 +47,12 @@ fn verify_pml_sdist_bounds<const D: usize>(
         let qrule = quad_rule_mixed(iso.cell_type, 2);
         for xi in &qrule.pts {
             let je = iso.eval_into(xi, &mut scratch_n, &mut scratch_dn);
-            assert!(je.det > 0.0, "cell {ci} ({:?}) has non-positive det J = {}", iso.cell_type, je.det);
+            assert!(
+                je.det > 0.0,
+                "cell {ci} ({:?}) has non-positive det J = {}",
+                iso.cell_type,
+                je.det
+            );
             let wp = if D == 2 {
                 wafer_point(&[je.x[0], je.x[1]], 2)
             } else {
@@ -70,8 +75,14 @@ fn verify_pml_sdist_bounds<const D: usize>(
         }
     }
     assert!(n_checked > 0, "expected at least one PML quadrature point");
-    assert!(s_min < 0.25, "expected inner quadrature points near s_dist -> 0, got min = {s_min}");
-    assert!(s_max > 0.75, "expected outer quadrature points near s_dist -> 1, got max = {s_max}");
+    assert!(
+        s_min < 0.25,
+        "expected inner quadrature points near s_dist -> 0, got min = {s_min}"
+    );
+    assert!(
+        s_max > 0.75,
+        "expected outer quadrature points near s_dist -> 1, got max = {s_max}"
+    );
 }
 
 // ------------------------------------------------------------------ 1. 2D Cartesian (Outward & Inward)
@@ -92,32 +103,53 @@ fn topology_1_2d_cartesian_outward_and_inward_uncut_quads_and_grading() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(rep.pml_warnings.is_empty(), "{:?}", rep.pml_warnings);
     assert_eq!(rep.structured_layers, Some(vec![[6, 6], [6, 6]]));
-    assert!(rep.min_pml_scaled_jacobian.unwrap() > 0.99, "{:?}", rep.min_pml_scaled_jacobian);
+    assert!(
+        rep.min_pml_scaled_jacobian.unwrap() > 0.99,
+        "{:?}",
+        rep.min_pml_scaled_jacobian
+    );
     assert!(rep.element_counts["tri"] > 0 && rep.element_counts["quad"] > 0);
     assert!(!rep.element_counts.contains_key("tet"));
 
-    let Mesh::D2(cm) = &ex_mesh else { panic!("expected 2D CellMesh") };
+    let Mesh::D2(cm) = &ex_mesh else {
+        panic!("expected 2D CellMesh")
+    };
     let md = MixedDiscretisation::from_cell_mesh(cm).unwrap();
     md.validate_conforming().unwrap();
 
     // Total area must equal (3.0 + 2*0.4) * (1.8 + 2*0.4) = 3.8 * 2.6 = 9.88
     let total_area: f64 = (0..cm.n_cells()).map(|c| cm.measure(c)).sum();
-    assert!((total_area - 3.8 * 2.6).abs() < 1e-11, "area = {total_area}");
+    assert!(
+        (total_area - 3.8 * 2.6).abs() < 1e-11,
+        "area = {total_area}"
+    );
 
     // Verify `layer_grading = 2.5` graded the +x Quad widths while `order = 2.0` remained decoupled!
     let (g, _) = mesh_request(&m.list, &req).unwrap();
     let pml_mats = g.pml_materials(3.5);
     let air_xmax = labels.domain("air.pml_xmax").unwrap();
-    assert_eq!(pml_mats[&air_xmax].order, 2.0, "stretch order must stay 2.0 when layer_grading = 2.5");
+    assert_eq!(
+        pml_mats[&air_xmax].order, 2.0,
+        "stretch order must stay 2.0 when layer_grading = 2.5"
+    );
     assert_eq!(pml_mats[&air_xmax].coord, PmlCoord::Cartesian);
 
-    let mut xs: Vec<f64> = cm.points.iter().map(|p| p[0]).filter(|&x| x >= 1.5 - 1e-12).collect();
+    let mut xs: Vec<f64> = cm
+        .points
+        .iter()
+        .map(|p| p[0])
+        .filter(|&x| x >= 1.5 - 1e-12)
+        .collect();
     xs.sort_by(|a, b| a.total_cmp(b));
     xs.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
     assert_eq!(xs.len(), 7, "expected 6 graded layers (7 x planes): {xs:?}");
     let w_first = xs[1] - xs[0];
     let w_last = xs[6] - xs[5];
-    assert!(((w_last / w_first) - 2.5).abs() < 1e-9, "ratio = {}", w_last / w_first);
+    assert!(
+        ((w_last / w_first) - 2.5).abs() < 1e-9,
+        "ratio = {}",
+        w_last / w_first
+    );
 
     verify_pml_sdist_bounds(cm, &md, &pml_mats, false);
 }
@@ -132,16 +164,31 @@ fn topology_2_2d_axisym_rect_touching_r0_omits_xmin_and_preserves_axis() {
     m.overlay(&[("air", air), ("disk", disk)]);
     m.absorbing_layer("pml", PmlCoordKind::Cylindrical, 0.3, 6.0);
 
-    let req = MeshRequest { h: 0.25, ..MeshRequest::default() };
+    let req = MeshRequest {
+        h: 0.25,
+        ..MeshRequest::default()
+    };
     let (g, rep) = mesh_request(&m.list, &req).unwrap();
-    assert_eq!(rep.structured_layers, Some(vec![[0, 6], [6, 6]]), "XMin (r = 0) must stay inactive");
-    assert!(g.domain("air.pml_xmin").is_none(), "no PML region may be created on r = 0");
+    assert_eq!(
+        rep.structured_layers,
+        Some(vec![[0, 6], [6, 6]]),
+        "XMin (r = 0) must stay inactive"
+    );
+    assert!(
+        g.domain("air.pml_xmin").is_none(),
+        "no PML region may be created on r = 0"
+    );
     assert!(g.domain("air.pml_radial").is_some() || g.domain("air.pml_xmax").is_some());
 
-    let Mesh::D2(cm) = g.cells.as_ref().unwrap() else { panic!("2D") };
+    let Mesh::D2(cm) = g.cells.as_ref().unwrap() else {
+        panic!("2D")
+    };
     let md = MixedDiscretisation::from_cell_mesh(cm).unwrap();
     md.validate_conforming().unwrap();
-    assert!(cm.points.iter().all(|p| p[0] >= -1e-15), "all axisymmetric points must keep r >= 0");
+    assert!(
+        cm.points.iter().all(|p| p[0] >= -1e-15),
+        "all axisymmetric points must keep r >= 0"
+    );
 
     let pml_mats = g.pml_materials(3.0);
     verify_pml_sdist_bounds(cm, &md, &pml_mats, true);
@@ -169,20 +216,33 @@ fn topology_3_2d_cylindrical_annulus_thin_curved_shells_and_inward_parity() {
     };
     let (g, rep) = mesh_request(&m.list, &req).unwrap();
     assert!(rep.pml_warnings.is_empty());
-    let min_sj = rep.min_pml_scaled_jacobian.expect("min_pml_scaled_jacobian must be reported");
+    let min_sj = rep
+        .min_pml_scaled_jacobian
+        .expect("min_pml_scaled_jacobian must be reported");
     assert!(
         min_sj > 0.3,
         "2D curved cylindrical annulus at h_R/R_in = 0.01 must have min_pml_scaled_jacobian > 0.3, got {min_sj}"
     );
 
-    let Mesh::D2(cm) = g.cells.as_ref().unwrap() else { panic!("2D") };
-    assert!(!cm.edge_nodes.is_empty(), "curved annulus must carry lockstep 2D edge_nodes");
+    let Mesh::D2(cm) = g.cells.as_ref().unwrap() else {
+        panic!("2D")
+    };
+    assert!(
+        !cm.edge_nodes.is_empty(),
+        "curved annulus must carry lockstep 2D edge_nodes"
+    );
     let md = MixedDiscretisation::from_cell_mesh(cm).unwrap();
     md.validate_conforming().unwrap();
 
     let pml_mats = g.pml_materials(3.0);
     let clad_pml = g.domain("cladding.pml_radial").unwrap();
-    assert!(matches!(pml_mats[&clad_pml].coord, PmlCoord::Cylindrical { radial_on: true, .. }));
+    assert!(matches!(
+        pml_mats[&clad_pml].coord,
+        PmlCoord::Cylindrical {
+            radial_on: true,
+            ..
+        }
+    ));
     verify_pml_sdist_bounds(cm, &md, &pml_mats, false);
 
     // Also verify legacy Inward 2D circular PML works seamlessly!
@@ -193,12 +253,21 @@ fn topology_3_2d_cylindrical_annulus_thin_curved_shells_and_inward_parity() {
     m_in.pml("pml", win, &[], 0.3, 5.0, 2.0);
     let (ex_in, _, _, _, rep_in, _) = mesh_request_native(
         &m_in.list,
-        &MeshRequest { h: 0.35, curved: true, ..MeshRequest::default() },
+        &MeshRequest {
+            h: 0.35,
+            curved: true,
+            ..MeshRequest::default()
+        },
     )
     .unwrap();
     assert!(rep_in.min_pml_scaled_jacobian.unwrap() > 0.3);
-    let Mesh::D2(cm_in) = &ex_in else { panic!("2D") };
-    MixedDiscretisation::from_cell_mesh(cm_in).unwrap().validate_conforming().unwrap();
+    let Mesh::D2(cm_in) = &ex_in else {
+        panic!("2D")
+    };
+    MixedDiscretisation::from_cell_mesh(cm_in)
+        .unwrap()
+        .validate_conforming()
+        .unwrap();
 }
 
 // ------------------------------------------------------------------ 4. 2D Axisymmetric Spherical Semicircle
@@ -220,13 +289,17 @@ fn topology_4_2d_axisym_spherical_semicircle_clamps_r0_and_tags_symmetry_axis() 
         ..MeshRequest::default()
     };
     let (g, rep) = mesh_request(&m.list, &req).unwrap();
-    let min_sj = rep.min_pml_scaled_jacobian.expect("min_pml_scaled_jacobian");
+    let min_sj = rep
+        .min_pml_scaled_jacobian
+        .expect("min_pml_scaled_jacobian");
     assert!(
         min_sj > 0.3,
         "2D-axi spherical semicircle at h_R/R_in = 0.01 must have min_pml_scaled_jacobian > 0.3, got {min_sj}"
     );
 
-    let Mesh::D2(cm) = g.cells.as_ref().unwrap() else { panic!("2D") };
+    let Mesh::D2(cm) = g.cells.as_ref().unwrap() else {
+        panic!("2D")
+    };
     let md = MixedDiscretisation::from_cell_mesh(cm).unwrap();
     md.validate_conforming().unwrap();
 
@@ -248,8 +321,18 @@ fn topology_4_2d_axisym_spherical_semicircle_clamps_r0_and_tags_symmetry_axis() 
         let pa = cm.points[fv[0] as usize];
         let pb = cm.points[fv[1] as usize];
         if pa[0].abs() < 1e-9 && pb[0].abs() < 1e-9 {
-            assert_eq!(pa[0].to_bits(), 0.0_f64.to_bits(), "pole vertex r must be exact IEEE 0.0, got {}", pa[0]);
-            assert_eq!(pb[0].to_bits(), 0.0_f64.to_bits(), "pole vertex r must be exact IEEE 0.0, got {}", pb[0]);
+            assert_eq!(
+                pa[0].to_bits(),
+                0.0_f64.to_bits(),
+                "pole vertex r must be exact IEEE 0.0, got {}",
+                pa[0]
+            );
+            assert_eq!(
+                pb[0].to_bits(),
+                0.0_f64.to_bits(),
+                "pole vertex r must be exact IEEE 0.0, got {}",
+                pb[0]
+            );
             let lab = cm.facet_label[f];
             assert!(
                 sym_labels.contains(&lab) && !outer_arc_labels.contains(&lab),
@@ -260,11 +343,17 @@ fn topology_4_2d_axisym_spherical_semicircle_clamps_r0_and_tags_symmetry_axis() 
             }
         }
     }
-    assert_eq!(extruded_axis_facets, 12, "expected 6 north + 6 south extruded r=0 symmetry facets");
+    assert_eq!(
+        extruded_axis_facets, 12,
+        "expected 6 north + 6 south extruded r=0 symmetry facets"
+    );
 
     let pml_mats = g.pml_materials(3.0);
     let pml_dom = g.domain("air.pml_spherical").unwrap();
-    assert!(matches!(pml_mats[&pml_dom].coord, PmlCoord::Spherical { .. }));
+    assert!(matches!(
+        pml_mats[&pml_dom].coord,
+        PmlCoord::Spherical { .. }
+    ));
     verify_pml_sdist_bounds(cm, &md, &pml_mats, true);
 }
 
@@ -279,20 +368,34 @@ fn topology_5_3d_cartesian_outward_preserves_ids_and_extrudes_lateral_sheets() {
     // Microstrip trace spanning y in [-1.0, +1.0] so it touches both YMin and YMax PML walls!
     let trace_2d = m.polygons(
         "trace_poly",
-        vec![vec![pt(-0.2, -1.0), pt(0.2, -1.0), pt(0.2, 1.0), pt(-0.2, 1.0)]],
+        vec![vec![
+            pt(-0.2, -1.0),
+            pt(0.2, -1.0),
+            pt(0.2, 1.0),
+            pt(-0.2, 1.0),
+        ]],
         vec![],
     );
     m.sheet("trace", trace_2d, 0.0);
     m.overlay(&[("substrate", sub), ("vacuum", vac)]);
     m.pml_outward("pml", PmlCoordKind::Cartesian, &[], 0.3, 5.0, 2.0);
 
-    let req = MeshRequest { h: 0.45, ..MeshRequest::default() };
+    let req = MeshRequest {
+        h: 0.45,
+        ..MeshRequest::default()
+    };
     let (g, rep) = mesh_request(&m.list, &req).unwrap();
     assert!(rep.pml_warnings.is_empty());
-    assert!(rep.element_counts["tet"] > 0 && rep.element_counts["prism"] > 0 && rep.element_counts["hex"] > 0);
+    assert!(
+        rep.element_counts["tet"] > 0
+            && rep.element_counts["prism"] > 0
+            && rep.element_counts["hex"] > 0
+    );
     assert!(rep.min_pml_scaled_jacobian.unwrap() > 0.3);
 
-    let Mesh::D3(cm) = g.cells.as_ref().unwrap() else { panic!("3D") };
+    let Mesh::D3(cm) = g.cells.as_ref().unwrap() else {
+        panic!("3D")
+    };
     let md = MixedDiscretisation::from_cell_mesh(cm).unwrap();
     md.validate_conforming().unwrap();
 
@@ -304,7 +407,10 @@ fn topology_5_3d_cartesian_outward_preserves_ids_and_extrudes_lateral_sheets() {
     let mut quad_area = 0.0;
     for f in 0..md.n_facets() {
         if trace_labs.contains(&md.facet_labels[f]) {
-            assert!(!md.exterior_facets[f], "sheet facet must be interior (2-cell)");
+            assert!(
+                !md.exterior_facets[f],
+                "sheet facet must be interior (2-cell)"
+            );
             match md.facet_types[f] {
                 FacetType::Tri3 => n_sheet_tri += 1,
                 FacetType::Quad4 => {
@@ -324,17 +430,24 @@ fn topology_5_3d_cartesian_outward_preserves_ids_and_extrudes_lateral_sheets() {
                         (p2[2] - p0[2]) * (p3[0] - p0[0]) - (p2[0] - p0[0]) * (p3[2] - p0[2]),
                         (p2[0] - p0[0]) * (p3[1] - p0[1]) - (p2[1] - p0[1]) * (p3[0] - p0[0]),
                     ];
-                    quad_area += 0.5 * ((c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).sqrt()
-                        + (c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]).sqrt());
+                    quad_area += 0.5
+                        * ((c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).sqrt()
+                            + (c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]).sqrt());
                 }
                 FacetType::Edge2 => unreachable!(),
             }
         }
     }
     assert!(n_sheet_tri > 0, "expected physical Tri3 sheet facets");
-    assert!(n_sheet_quad >= 10, "expected >= 10 extruded Quad4 sheet facets across +/-y PMLs, got {n_sheet_quad}");
+    assert!(
+        n_sheet_quad >= 10,
+        "expected >= 10 extruded Quad4 sheet facets across +/-y PMLs, got {n_sheet_quad}"
+    );
     // Expected extruded trace area across -y (0.3) and +y (0.3) of width 0.4 = 2 * 0.4 * 0.3 = 0.24
-    assert!((quad_area - 0.24).abs() < 1e-10, "extruded trace Quad4 area = {quad_area} (expected 0.24)");
+    assert!(
+        (quad_area - 0.24).abs() < 1e-10,
+        "extruded trace Quad4 area = {quad_area} (expected 0.24)"
+    );
 
     // Verify `Selector::Outer` facets are strictly exterior (`md.exterior_facets[f] == true`)!
     let outer_labs: BTreeSet<i32> = g.select("outer").unwrap().into_iter().collect();
@@ -375,15 +488,23 @@ fn topology_6_3d_cylindrical_multilayer_wafer_thin_curved_shells_and_radial_shee
     };
     let (g, rep) = mesh_request(&m.list, &req).unwrap();
     assert!(rep.pml_warnings.is_empty());
-    assert!(rep.element_counts["tet"] > 0 && rep.element_counts["prism"] > 0 && rep.element_counts["hex"] > 0);
-    let min_sj = rep.min_pml_scaled_jacobian.expect("min_pml_scaled_jacobian");
+    assert!(
+        rep.element_counts["tet"] > 0
+            && rep.element_counts["prism"] > 0
+            && rep.element_counts["hex"] > 0
+    );
+    let min_sj = rep
+        .min_pml_scaled_jacobian
+        .expect("min_pml_scaled_jacobian");
     assert!(
         min_sj > 0.3,
         "3D curved cylindrical wafer at h_R/R_in = 0.01 must have min_pml_scaled_jacobian > 0.3, got {min_sj}"
     );
     assert!(rep.curved.as_ref().unwrap().min_scaled_jacobian > 0.1);
 
-    let Mesh::D3(cm) = g.cells.as_ref().unwrap() else { panic!("3D") };
+    let Mesh::D3(cm) = g.cells.as_ref().unwrap() else {
+        panic!("3D")
+    };
     assert!(!cm.edge_nodes.is_empty() && !cm.quad_face_nodes.is_empty());
     let md = MixedDiscretisation::from_cell_mesh(cm).unwrap();
     md.validate_conforming().unwrap();
@@ -397,16 +518,23 @@ fn topology_6_3d_cylindrical_multilayer_wafer_thin_curved_shells_and_radial_shee
         "sub.pml_radial_zmin",
         "air.pml_radial_zmax",
     ] {
-        let dom = g.domain(name).unwrap_or_else(|| panic!("missing domain {name}"));
+        let dom = g
+            .domain(name)
+            .unwrap_or_else(|| panic!("missing domain {name}"));
         assert!(cm.label.contains(&dom), "no cells emitted for {name}");
     }
 
     // Verify radial extrusion of `gnd` sheet at z = 0 into conductive Quad4 facets inside barrel PML!
     let gnd_labs: BTreeSet<i32> = g.boundary("gnd").into_iter().collect();
     let n_gnd_quads = (0..md.n_facets())
-        .filter(|&f| gnd_labs.contains(&md.facet_labels[f]) && md.facet_types[f] == FacetType::Quad4)
+        .filter(|&f| {
+            gnd_labs.contains(&md.facet_labels[f]) && md.facet_types[f] == FacetType::Quad4
+        })
         .count();
-    assert!(n_gnd_quads >= 36, "expected >= 36 radially extruded gnd Quad4 facets, got {n_gnd_quads}");
+    assert!(
+        n_gnd_quads >= 36,
+        "expected >= 36 radially extruded gnd Quad4 facets, got {n_gnd_quads}"
+    );
 
     let pml_mats = g.pml_materials(3.0);
     verify_pml_sdist_bounds(cm, &md, &pml_mats, false);
@@ -440,13 +568,25 @@ fn topology_7_3d_spherical_thin_curved_prism_shells_preserve_ids_and_jacobian() 
     }
     let mut opts = GeomMeshOpts::new(0.45);
     opts.curved = true;
-    let (phys, _, _) = mesh_geom_3d_with(ev, &opts, &Sizes3 { region_h: vec![], skip }).unwrap();
+    let (phys, _, _) = mesh_geom_3d_with(
+        ev,
+        &opts,
+        &Sizes3 {
+            region_h: vec![],
+            skip,
+        },
+    )
+    .unwrap();
     let (np, nc) = (phys.mesh.n_points(), phys.mesh.n_cells());
-    let Native3::Cells(cells, pml_rep) = structured_pml_3d_native_with_curved(phys.clone(), true).unwrap() else {
+    let Native3::Cells(cells, pml_rep) =
+        structured_pml_3d_native_with_curved(phys.clone(), true).unwrap()
+    else {
         panic!("expected Native3::Cells");
     };
     assert_eq!((pml_rep.physical_cells, pml_rep.dropped_cells), (nc, 0));
-    let min_sj = pml_rep.min_pml_scaled_jacobian.expect("min_pml_scaled_jacobian");
+    let min_sj = pml_rep
+        .min_pml_scaled_jacobian
+        .expect("min_pml_scaled_jacobian");
     assert!(
         min_sj > 0.3,
         "3D curved spherical shells at h_R/R_in = 0.01 must have min_pml_scaled_jacobian > 0.3, got {min_sj}"
@@ -456,7 +596,11 @@ fn topology_7_3d_spherical_thin_curved_prism_shells_preserve_ids_and_jacobian() 
         assert_eq!(cpt, phys.mesh.point(v), "physical vertex {v} shifted");
     }
     for c in 0..nc {
-        assert_eq!(cells.cell(c), phys.mesh.cell(c), "physical cell {c} connectivity changed");
+        assert_eq!(
+            cells.cell(c),
+            phys.mesh.cell(c),
+            "physical cell {c} connectivity changed"
+        );
         assert_eq!(cells.label[c], phys.mesh.cell_labels[c]);
     }
     // Zero Hex and zero pyramids: pure Tet interior + Prism shells!
@@ -469,7 +613,11 @@ fn topology_7_3d_spherical_thin_curved_prism_shells_preserve_ids_and_jacobian() 
     md.validate_conforming().unwrap();
 
     // Also run end-to-end `mesh_request` and `mesh_request_native` and verify `sDist` bounds!
-    let req = MeshRequest { h: 0.45, curved: true, ..MeshRequest::default() };
+    let req = MeshRequest {
+        h: 0.45,
+        curved: true,
+        ..MeshRequest::default()
+    };
     let (g, rep) = mesh_request(&m.list, &req).unwrap();
     assert!(rep.min_pml_scaled_jacobian.unwrap() > 0.3);
     assert!(rep.curved.as_ref().unwrap().min_scaled_jacobian > 0.1);
@@ -491,8 +639,13 @@ fn topology_7_3d_spherical_thin_curved_prism_shells_preserve_ids_and_jacobian() 
     m_in.pml("pml", win_ball, &[], 0.3, 5.0, 2.0);
     let (ex_in, _, _, _, rep_in, _) = mesh_request_native(&m_in.list, &req).unwrap();
     assert!(rep_in.min_pml_scaled_jacobian.unwrap() > 0.3);
-    let Mesh::D3(cm_in) = &ex_in else { panic!("3D") };
-    MixedDiscretisation::from_cell_mesh(cm_in).unwrap().validate_conforming().unwrap();
+    let Mesh::D3(cm_in) = &ex_in else {
+        panic!("3D")
+    };
+    MixedDiscretisation::from_cell_mesh(cm_in)
+        .unwrap()
+        .validate_conforming()
+        .unwrap();
 }
 
 // ------------------------------------------------------------------ Ray-invariance, warnings & sizing
@@ -505,8 +658,13 @@ fn ray_invariance_guards_reject_invalid_curvilinear_topologies() {
     let air = m3.cylinder("air", (0.0, 0.0, 0.0), 1.0, 0.5);
     m3.overlay(&[("sub", sub), ("air", air)]);
     m3.absorbing_layer("pml", PmlCoordKind::Spherical, 0.2, 6.0);
-    let err3 = mesh_model(&m3.list, &MeshPlan::simple(0.4)).err().expect("must reject spherical PML on layered wafer");
-    assert!(err3.contains("Spherical PML") && err3.contains("Cylindrical"), "err3 = {err3}");
+    let err3 = mesh_model(&m3.list, &MeshPlan::simple(0.4))
+        .err()
+        .expect("must reject spherical PML on layered wafer");
+    assert!(
+        err3.contains("Spherical PML") && err3.contains("Cylindrical"),
+        "err3 = {err3}"
+    );
 
     // 2. 2D off-center horizontal substrate plane inside a Circle with Cylindrical PML violates d_r eps == 0
     let mut m2 = Model::new_2d();
@@ -515,8 +673,13 @@ fn ray_invariance_guards_reject_invalid_curvilinear_topologies() {
     let sub = m2.intersect("sub_chord", &[disk, bot_box]);
     m2.overlay(&[("air", disk), ("sub", sub)]);
     m2.absorbing_layer("pml", PmlCoordKind::Cylindrical, 0.2, 6.0);
-    let err2 = mesh_model(&m2.list, &MeshPlan::simple(0.35)).err().expect("must reject 2D circular PML cut by off-center horizontal substrate");
-    assert!(err2.contains("Cylindrical PML") && err2.contains("Cartesian"), "err2 = {err2}");
+    let err2 = mesh_model(&m2.list, &MeshPlan::simple(0.35))
+        .err()
+        .expect("must reject 2D circular PML cut by off-center horizontal substrate");
+    assert!(
+        err2.contains("Cylindrical PML") && err2.contains("Cartesian"),
+        "err2 = {err2}"
+    );
 }
 
 #[test]
@@ -524,7 +687,14 @@ fn mesh_report_warns_under_5_layers_disables_structured_pml_relax_and_is_determi
     let mut m = Model::new_2d();
     let air = m.rect("air", (-1.0, -1.0), (1.0, 1.0));
     m.overlay(&[("air", air)]);
-    m.pml_outward("pml", PmlCoordKind::Cartesian, &[Side::XMax, Side::ZMax], 0.3, 3.0, 2.0);
+    m.pml_outward(
+        "pml",
+        PmlCoordKind::Cartesian,
+        &[Side::XMax, Side::ZMax],
+        0.3,
+        3.0,
+        2.0,
+    );
 
     let req = MeshRequest {
         h: 0.4,
@@ -541,27 +711,48 @@ fn mesh_report_warns_under_5_layers_disables_structured_pml_relax_and_is_determi
         ..MeshRequest::default()
     };
     let (_, _, _, _, rep, _) = mesh_request_native(&m.list, &req).unwrap();
-    assert_eq!(rep.pml_warnings.len(), 1, "expected < 5 layers warning: {:?}", rep.pml_warnings);
+    assert_eq!(
+        rep.pml_warnings.len(),
+        1,
+        "expected < 5 layers warning: {:?}",
+        rep.pml_warnings
+    );
     assert!(rep.pml_warnings[0].contains("< 5"));
 
     // Verify `pml_relax = 3.0` was NOT applied to `air.pml_xmax` (`wave_size` stays `0.2`, not `0.6`)!
-    let pml_dom_rep = rep.domains.iter().find(|d| d.name == "air.pml_xmax").unwrap();
-    assert!((pml_dom_rep.wave_size.unwrap() - 0.2).abs() < 1e-12, "{pml_dom_rep:?}");
+    let pml_dom_rep = rep
+        .domains
+        .iter()
+        .find(|d| d.name == "air.pml_xmax")
+        .unwrap();
+    assert!(
+        (pml_dom_rep.wave_size.unwrap() - 0.2).abs() < 1e-12,
+        "{pml_dom_rep:?}"
+    );
 
     // Thread determinism (`1` vs `4` threads) on 3D curved cylindrical wafer
     let mut mc = Model::new_3d();
     let c1 = mc.cylinder("air", (0.0, 0.0, -0.4), 1.0, 0.8);
     mc.overlay(&[("air", c1)]);
     mc.absorbing_layer("pml", PmlCoordKind::Auto, 0.15, 5.0);
-    let creq = MeshRequest { h: 0.45, curved: true, ..MeshRequest::default() };
+    let creq = MeshRequest {
+        h: 0.45,
+        curved: true,
+        ..MeshRequest::default()
+    };
 
     let run = |nt: usize| {
-        rayon::ThreadPoolBuilder::new().num_threads(nt).build().unwrap().install(|| {
-            let (Mesh::D3(cm), _, _, _, r, _) = mesh_request_native(&mc.list, &creq).unwrap() else {
-                panic!("3D");
-            };
-            (cm.points, cm.conn, cm.edge_nodes, cm.quad_face_nodes, r)
-        })
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(nt)
+            .build()
+            .unwrap()
+            .install(|| {
+                let (Mesh::D3(cm), _, _, _, r, _) = mesh_request_native(&mc.list, &creq).unwrap()
+                else {
+                    panic!("3D");
+                };
+                (cm.points, cm.conn, cm.edge_nodes, cm.quad_face_nodes, r)
+            })
     };
     let a = run(1);
     let b = run(4);
@@ -607,7 +798,10 @@ fn ray_invariance_guard_rejects_spherical_on_layered_wafer_and_cylindrical_on_pi
         .map_err(|e| e.to_string())
         .and_then(|ev| validate_pml_ray_invariance(&ev))
         .expect_err("2D-axi Spherical PML across horizontal layer must fail");
-    assert!(err.contains("Spherical PML") && err.contains("Cylindrical"), "unexpected error: {err}");
+    assert!(
+        err.contains("Spherical PML") && err.contains("Cylindrical"),
+        "unexpected error: {err}"
+    );
 
     // 3. 3D Cylindrical PML with an extruded waveguide piercing the barrel wall r = R_in (d_r eps != 0) -> rejected
     let mut m = Model::new_3d();
@@ -622,7 +816,10 @@ fn ray_invariance_guard_rejects_spherical_on_layered_wafer_and_cylindrical_on_pi
         .map_err(|e| e.to_string())
         .and_then(|ev| validate_pml_ray_invariance(&ev))
         .expect_err("Cylindrical PML with piercing waveguide must fail");
-    assert!(err.contains("Cylindrical PML") && err.contains("Cartesian"), "unexpected error: {err}");
+    assert!(
+        err.contains("Cylindrical PML") && err.contains("Cartesian"),
+        "unexpected error: {err}"
+    );
 
     // 4. 3D Cylindrical PML with a conductive Op::Sheet CPW trace piercing the barrel wall -> rejected
     let mut m = Model::new_3d();
@@ -637,5 +834,8 @@ fn ray_invariance_guard_rejects_spherical_on_layered_wafer_and_cylindrical_on_pi
         .map_err(|e| e.to_string())
         .and_then(|ev| validate_pml_ray_invariance(&ev))
         .expect_err("Cylindrical PML with piercing Sheet must fail");
-    assert!(err.contains("Cylindrical PML") && err.contains("Sheet 'cpw_trace'"), "unexpected error: {err}");
+    assert!(
+        err.contains("Cylindrical PML") && err.contains("Sheet 'cpw_trace'"),
+        "unexpected error: {err}"
+    );
 }

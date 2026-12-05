@@ -198,9 +198,15 @@ impl MeshRequest {
             opts,
             mesher: match self.mesher {
                 MesherRequest::Simple => Mesher::Simple,
-                MesherRequest::Adaptive { scale, grade, max_cells } => {
-                    Mesher::Adaptive(Adaptive { scale, grade, max_cells })
-                }
+                MesherRequest::Adaptive {
+                    scale,
+                    grade,
+                    max_cells,
+                } => Mesher::Adaptive(Adaptive {
+                    scale,
+                    grade,
+                    max_cells,
+                }),
             },
             pml: match self.resolved_pml_mode() {
                 PmlModeRequest::Auto => PmlMode::Auto,
@@ -348,7 +354,14 @@ pub(crate) fn summarise_native_mesh(
                     counts.insert(cell_type_key(ct).to_string(), cnt);
                 }
             }
-            (2, cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts)
+            (
+                2,
+                cm.n_points(),
+                cm.n_cells(),
+                cm.n_facets(),
+                &cm.label,
+                counts,
+            )
         }
         Mesh::D3(cm) => {
             let mut counts = BTreeMap::new();
@@ -357,7 +370,14 @@ pub(crate) fn summarise_native_mesh(
                     counts.insert(cell_type_key(ct).to_string(), cnt);
                 }
             }
-            (3, cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts)
+            (
+                3,
+                cm.n_points(),
+                cm.n_cells(),
+                cm.n_facets(),
+                &cm.label,
+                counts,
+            )
         }
     };
 
@@ -404,7 +424,8 @@ pub(crate) fn summarise_native_mesh(
                         Some(nz[0])
                     };
                     if let Some(a) = axis {
-                        layers[a][(p.sides[nz[0]] > 0) as usize] = (p.layers.round() as usize).max(1);
+                        layers[a][(p.sides[nz[0]] > 0) as usize] =
+                            (p.layers.round() as usize).max(1);
                     }
                 }
             }
@@ -446,7 +467,9 @@ pub(crate) fn summarise_native_mesh(
             }
         }
         if let Mesh::D3(cm) = mesh {
-            for w in crate::meshing::geomdrive3::collect_3d_mesh_audit_warnings(cm, eval, labels, &[]) {
+            for w in
+                crate::meshing::geomdrive3::collect_3d_mesh_audit_warnings(cm, eval, labels, &[])
+            {
                 if !warnings.contains(&w) {
                     warnings.push(w);
                 }
@@ -459,8 +482,9 @@ pub(crate) fn summarise_native_mesh(
             if let Ok(md) = MixedDiscretisation::from_cell_mesh(cm) {
                 let want_qp = !cm.qp_edges.is_empty()
                     || plan.opts.singular_edges.as_deref() == Some("quarter_point");
-                let curved_cells: Vec<usize> =
-                    (0..cm.n_cells()).filter(|&c| md.cell_is_curved(c)).collect();
+                let curved_cells: Vec<usize> = (0..cm.n_cells())
+                    .filter(|&c| md.cell_is_curved(c))
+                    .collect();
                 let mut tmp_tet_mesh: Option<(crate::mesh::SimplexMesh, Vec<Option<usize>>)> = None;
                 let min_sj = curved_cells
                     .iter()
@@ -554,7 +578,10 @@ pub(crate) fn summarise_native_mesh(
 }
 
 /// Meshes `list` as `req` asks (any dimension) and reports what came out.
-pub fn mesh_request(list: &FeatureList, req: &MeshRequest) -> Result<(MeshedGeom, MeshReport), String> {
+pub fn mesh_request(
+    list: &FeatureList,
+    req: &MeshRequest,
+) -> Result<(MeshedGeom, MeshReport), String> {
     let plan = req.plan();
     let (g, adapt, pml_rep) = match &req.waves {
         Some(w) => {
@@ -606,7 +633,10 @@ pub fn mesh_request(list: &FeatureList, req: &MeshRequest) -> Result<(MeshedGeom
 
 /// Meshes `list` as `req` asks directly into an uncut mixed-cell [`Mesh`] (`Quad`, `Prism`, and `Hex`
 /// preserved with zero eager simplex splitting).
-pub fn mesh_request_native(list: &FeatureList, req: &MeshRequest) -> Result<NativeMeshTuple, String> {
+pub fn mesh_request_native(
+    list: &FeatureList,
+    req: &MeshRequest,
+) -> Result<NativeMeshTuple, String> {
     let plan = req.plan();
     match &req.waves {
         Some(w) => {

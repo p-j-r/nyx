@@ -919,11 +919,20 @@ impl PlatformBackend for FakePlatformBackend {
             return None;
         }
         let st = self.state.lock().unwrap();
-        let sys_key = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\\Path";
+        let sys_key =
+            "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\\Path";
         let usr_key = "HKCU\\Environment\\Path";
         if st.win_reg.contains_key(sys_key) || st.win_reg.contains_key(usr_key) {
-            let sys_v = st.win_reg.get(sys_key).map(|(_, s)| s.clone()).unwrap_or_default();
-            let usr_v = st.win_reg.get(usr_key).map(|(_, s)| s.clone()).unwrap_or_default();
+            let sys_v = st
+                .win_reg
+                .get(sys_key)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            let usr_v = st
+                .win_reg
+                .get(usr_key)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
             Some((sys_v, usr_v))
         } else {
             None

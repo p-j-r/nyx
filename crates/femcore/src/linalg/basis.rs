@@ -24,7 +24,11 @@ pub struct Basis<T: Scalar> {
 
 impl<T: Scalar> Basis<T> {
     pub fn new(n: usize, cap: usize) -> Self {
-        Self { n, cap, data: vec![T::ZERO; n * cap] }
+        Self {
+            n,
+            cap,
+            data: vec![T::ZERO; n * cap],
+        }
     }
 
     /// Vector length.
@@ -58,7 +62,10 @@ impl<T: Scalar> Basis<T> {
     }
 
     pub fn view(&self) -> BasisView<'_, T> {
-        BasisView { n: self.n, data: &self.data }
+        BasisView {
+            n: self.n,
+            data: &self.data,
+        }
     }
 
     /// Columns `0..j` read-only, plus all columns from `j` on as one mutable column-major slice
@@ -99,7 +106,14 @@ impl<T: Scalar> Basis<T> {
     /// `V[:, first..first+ncols_q] ← V[:, first..first+nrows_q] · Q` for a column-major `Q`
     /// with leading dimension `ldq` (`BVMultInPlace`). Done in cache-sized row tiles so the
     /// basis is traversed once and no second basis-sized buffer is needed.
-    pub fn mult_in_place(&mut self, first: usize, nrows_q: usize, ncols_q: usize, q: &[T], ldq: usize) {
+    pub fn mult_in_place(
+        &mut self,
+        first: usize,
+        nrows_q: usize,
+        ncols_q: usize,
+        q: &[T],
+        ldq: usize,
+    ) {
         assert!(first + nrows_q.max(ncols_q) <= self.cap);
         assert!(ldq >= nrows_q && q.len() >= ldq * ncols_q.max(1) - (ldq - nrows_q));
         if nrows_q == 0 || ncols_q == 0 {
@@ -119,14 +133,16 @@ impl<T: Scalar> Basis<T> {
             for j in 0..nrows_q {
                 // SAFETY: Each worker `blk` owns a disjoint row range `s..e`, loops sequentially
                 // over `j`, and releases the borrow immediately after `copy_from_slice`.
-                src[j * len..(j + 1) * len].copy_from_slice(unsafe { cols.chunk_mut(first + j, s, e) });
+                src[j * len..(j + 1) * len]
+                    .copy_from_slice(unsafe { cols.chunk_mut(first + j, s, e) });
             }
             let mut out = vec![T::ZERO; len * ncols_q];
             T::k_tile_mult(&src, len, nrows_q, q, ldq, ncols_q, &mut out);
             for c in 0..ncols_q {
                 // SAFETY: Worker `blk` owns rows `s..e` exclusively, all reads from `s..e` have
                 // finished above, and `c` runs sequentially.
-                unsafe { cols.chunk_mut(first + c, s, e) }.copy_from_slice(&out[c * len..(c + 1) * len]);
+                unsafe { cols.chunk_mut(first + c, s, e) }
+                    .copy_from_slice(&out[c * len..(c + 1) * len]);
             }
         };
         par::chunk_map(nblocks, par::worth_parallel(n * nrows_q), work);
@@ -161,7 +177,14 @@ impl<T: Scalar> BasisView<'_, T> {
     /// `h[j + c·k] = V[:, j]ᴴ w[:, c]` for `j < k`, `c < b` (`VecMDot`, block form), where `w`
     /// holds `b` columns of length `n`. If `nrm2` is given, also `nrm2[c] = ‖w[:, c]‖²`, computed
     /// while the rows are in cache.
-    pub fn dots_block(&self, k: usize, w: &[T], b: usize, h: &mut [T], mut nrm2: Option<&mut [f64]>) {
+    pub fn dots_block(
+        &self,
+        k: usize,
+        w: &[T],
+        b: usize,
+        h: &mut [T],
+        mut nrm2: Option<&mut [f64]>,
+    ) {
         let n = self.n;
         assert!(k * n <= self.data.len() && w.len() >= n * b && h.len() >= k * b);
         let want_nrm = nrm2.is_some();
@@ -228,10 +251,22 @@ impl<T: Scalar> BasisView<'_, T> {
     /// Lanczos/Arnoldi vectors lose most of their norm in the first pass, so the refinement
     /// pass is needed on almost every step (≈99% in the `rsolvers` Lanczos measurements);
     /// fusing it saves one sweep over `V`.
-    pub fn sub_block_then_dots(&self, k: usize, h: &[T], w: &mut [T], b: usize, h2: &mut [T], nrm2: &mut [f64]) {
+    pub fn sub_block_then_dots(
+        &self,
+        k: usize,
+        h: &[T],
+        w: &mut [T],
+        b: usize,
+        h2: &mut [T],
+        nrm2: &mut [f64],
+    ) {
         let n = self.n;
         assert!(
-            k * n <= self.data.len() && w.len() >= n * b && h.len() >= k * b && h2.len() >= k * b && nrm2.len() >= b
+            k * n <= self.data.len()
+                && w.len() >= n * b
+                && h.len() >= k * b
+                && h2.len() >= k * b
+                && nrm2.len() >= b
         );
         let nch = n.div_ceil(BCHUNK);
         let slot = k * b + b;
@@ -283,7 +318,8 @@ mod tests {
     fn filled<T: Scalar>(n: usize, k: usize) -> Basis<T> {
         let mut b = Basis::new(n, k);
         for j in 0..k {
-            b.col_mut(j).copy_from_slice(&random_vector(n, j as u64 + 1));
+            b.col_mut(j)
+                .copy_from_slice(&random_vector(n, j as u64 + 1));
         }
         b
     }
@@ -300,7 +336,11 @@ mod tests {
             let want_n: f64 = wc.iter().map(|x| x.modulus_sq()).sum();
             assert!((nrm[c] - want_n).abs() < 1e-8 * want_n);
             for j in 0..k {
-                let r = v.col(j).iter().zip(wc).fold(T::ZERO, |a, (p, q)| a + p.conj() * *q);
+                let r = v
+                    .col(j)
+                    .iter()
+                    .zip(wc)
+                    .fold(T::ZERO, |a, (p, q)| a + p.conj() * *q);
                 assert!((r - h[c * k + j]).modulus() < 1e-9 * (1.0 + r.modulus()));
             }
         }
@@ -315,7 +355,8 @@ mod tests {
         }
         let mut w2 = w.clone();
         let (mut h2, mut n2) = (vec![T::ZERO; k * nb], vec![0.0; nb]);
-        v.view().sub_block_then_dots(k, &h, &mut w2, nb, &mut h2, &mut n2);
+        v.view()
+            .sub_block_then_dots(k, &h, &mut w2, nb, &mut h2, &mut n2);
         assert_eq!(w1, w2);
         let (mut h2r, mut n2r) = (vec![T::ZERO; k * nb], vec![0.0; nb]);
         v.view().dots_block(k, &w2, nb, &mut h2r, Some(&mut n2r));

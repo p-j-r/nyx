@@ -19,7 +19,13 @@ struct Encoder {
 
 impl Encoder {
     fn new() -> Self {
-        Encoder { low: 0, range: 0xFFFF_FFFF, cache: 0, cache_size: 1, out: Vec::new() }
+        Encoder {
+            low: 0,
+            range: 0xFFFF_FFFF,
+            cache: 0,
+            cache_size: 1,
+            out: Vec::new(),
+        }
     }
 
     fn shift_low(&mut self) {
@@ -73,7 +79,12 @@ struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     fn new(b: &'a [u8]) -> Self {
-        let mut d = Decoder { b, i: 1, range: 0xFFFF_FFFF, code: 0 };
+        let mut d = Decoder {
+            b,
+            i: 1,
+            range: 0xFFFF_FFFF,
+            code: 0,
+        };
         for _ in 0..4 {
             d.code = (d.code << 8) | d.next() as u32;
         }
@@ -130,7 +141,11 @@ pub fn compress(data: &[u8], model: Model) -> Vec<u8> {
     let mut enc = Encoder::new();
     let mut prev = 0usize;
     for &byte in data {
-        let base = if model == Model::Order1 { prev * 256 } else { 0 };
+        let base = if model == Model::Order1 {
+            prev * 256
+        } else {
+            0
+        };
         let mut node = 1usize;
         for i in (0..8).rev() {
             let bit = ((byte >> i) & 1) as u32;
@@ -149,7 +164,11 @@ pub fn decompress(data: &[u8], n: usize, model: Model) -> Vec<u8> {
     let mut out = Vec::with_capacity(n);
     let mut prev = 0usize;
     for _ in 0..n {
-        let base = if model == Model::Order1 { prev * 256 } else { 0 };
+        let base = if model == Model::Order1 {
+            prev * 256
+        } else {
+            0
+        };
         let mut node = 1usize;
         for _ in 0..8 {
             let bit = dec.bit(&mut probs[base + node]);
@@ -167,7 +186,9 @@ mod tests {
     use super::*;
 
     fn lcg(seed: &mut u64) -> u64 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *seed >> 33
     }
 
@@ -175,14 +196,23 @@ mod tests {
     fn roundtrip_all_models() {
         let mut s = 7u64;
         let random: Vec<u8> = (0..5000).map(|_| lcg(&mut s) as u8).collect();
-        let text: Vec<u8> =
-            b"the quick brown fox jumps over the lazy dog ".iter().cycle().take(4000).copied().collect();
+        let text: Vec<u8> = b"the quick brown fox jumps over the lazy dog "
+            .iter()
+            .cycle()
+            .take(4000)
+            .copied()
+            .collect();
         let zeros = vec![0u8; 10_000];
         let ones = vec![0xFFu8; 10_000]; // exercises the carry path
         for data in [vec![], vec![42], random, text, zeros, ones] {
             for m in [Model::Order0, Model::Order1] {
                 let c = compress(&data, m);
-                assert_eq!(decompress(&c, data.len(), m), data, "{m:?} len {}", data.len());
+                assert_eq!(
+                    decompress(&c, data.len(), m),
+                    data,
+                    "{m:?} len {}",
+                    data.len()
+                );
             }
         }
     }
@@ -190,11 +220,19 @@ mod tests {
     #[test]
     fn skewed_data_shrinks_and_random_does_not_blow_up() {
         let zeros = vec![0u8; 100_000];
-        assert!(compress(&zeros, Model::Order0).len() < 250, "{}", compress(&zeros, Model::Order0).len());
+        assert!(
+            compress(&zeros, Model::Order0).len() < 250,
+            "{}",
+            compress(&zeros, Model::Order0).len()
+        );
         let mut s = 3u64;
         let random: Vec<u8> = (0..100_000).map(|_| lcg(&mut s) as u8).collect();
         let c = compress(&random, Model::Order0);
-        assert!(c.len() < 100_000 + 100_000 / 50, "random expanded to {}", c.len());
+        assert!(
+            c.len() < 100_000 + 100_000 / 50,
+            "random expanded to {}",
+            c.len()
+        );
     }
 
     #[test]

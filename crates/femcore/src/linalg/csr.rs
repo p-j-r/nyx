@@ -6,7 +6,7 @@
 
 use crate::linalg::linop::LinearOperator;
 use crate::linalg::par;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::CHUNK;
 use std::fmt;
 
@@ -26,7 +26,9 @@ impl fmt::Display for CsrError {
         match self {
             CsrError::BadIndptr(m) => write!(f, "invalid indptr: {m}"),
             CsrError::LengthMismatch => write!(f, "indices/values length does not match indptr"),
-            CsrError::ColumnOutOfRange { row, col } => write!(f, "column {col} out of range in row {row}"),
+            CsrError::ColumnOutOfRange { row, col } => {
+                write!(f, "column {col} out of range in row {row}")
+            }
             CsrError::DimensionTooLarge => write!(f, "dimension exceeds u32 index range"),
         }
     }
@@ -78,15 +80,28 @@ impl<T: Scalar> Csr<T> {
         for row in 0..nrows {
             for &c in &indices[indptr[row]..indptr[row + 1]] {
                 if c as usize >= ncols {
-                    return Err(CsrError::ColumnOutOfRange { row, col: c as usize });
+                    return Err(CsrError::ColumnOutOfRange {
+                        row,
+                        col: c as usize,
+                    });
                 }
             }
         }
-        Ok(Self { nrows, ncols, indptr, indices, values })
+        Ok(Self {
+            nrows,
+            ncols,
+            indptr,
+            indices,
+            values,
+        })
     }
 
     /// Builds from `(row, col, value)` triplets; duplicates are summed, columns sorted.
-    pub fn from_triplets(nrows: usize, ncols: usize, triplets: &[(usize, usize, T)]) -> Result<Self, CsrError> {
+    pub fn from_triplets(
+        nrows: usize,
+        ncols: usize,
+        triplets: &[(usize, usize, T)],
+    ) -> Result<Self, CsrError> {
         if nrows.checked_add(1).is_none() || ncols > u32::MAX as usize {
             return Err(CsrError::DimensionTooLarge);
         }
@@ -133,8 +148,13 @@ impl<T: Scalar> Csr<T> {
     }
 
     pub fn identity(n: usize) -> Self {
-        assert!(n <= u32::MAX as usize, "Csr::identity dimension {n} overflows u32");
-        let indices: Vec<u32> = (0..n).map(|i| u32::try_from(i).expect("u32 index")).collect();
+        assert!(
+            n <= u32::MAX as usize,
+            "Csr::identity dimension {n} overflows u32"
+        );
+        let indices: Vec<u32> = (0..n)
+            .map(|i| u32::try_from(i).expect("u32 index"))
+            .collect();
         Self::try_new(n, n, (0..=n).collect(), indices, vec![T::ONE; n]).unwrap()
     }
 
@@ -159,7 +179,11 @@ impl<T: Scalar> Csr<T> {
 
     /// Frobenius norm `‖A‖_F = (Σ |a_{ij}|²)^{1/2}` (assuming unique `(row, col)` entries).
     pub fn frobenius(&self) -> f64 {
-        self.values.iter().map(|v| v.modulus_sq()).sum::<f64>().sqrt()
+        self.values
+            .iter()
+            .map(|v| v.modulus_sq())
+            .sum::<f64>()
+            .sqrt()
     }
 
     /// `(columns, values)` of one row.
@@ -178,14 +202,20 @@ impl<T: Scalar> Csr<T> {
         (0..self.nrows.min(self.ncols))
             .map(|i| {
                 let (c, v) = self.row(i);
-                c.iter().zip(v).filter(|&(&c, _)| c as usize == i).fold(T::ZERO, |a, (_, &v)| a + v)
+                c.iter()
+                    .zip(v)
+                    .filter(|&(&c, _)| c as usize == i)
+                    .fold(T::ZERO, |a, (_, &v)| a + v)
             })
             .collect()
     }
 
     /// Plain transpose `Aᵀ` (no conjugation).
     pub fn transpose(&self) -> Csr<T> {
-        assert!(self.nrows <= u32::MAX as usize, "Csr::transpose nrows overflows u32");
+        assert!(
+            self.nrows <= u32::MAX as usize,
+            "Csr::transpose nrows overflows u32"
+        );
         let mut count = vec![0usize; self.ncols + 1];
         for &c in &self.indices {
             count[c as usize + 1] += 1;
@@ -228,7 +258,10 @@ impl<T: Scalar> Csr<T> {
             return false;
         }
         let scale = self.values.iter().fold(0.0f64, |m, v| m.max(v.modulus()));
-        self.values.iter().zip(&t.values).all(|(a, b)| (*a - if conj { b.conj() } else { *b }).modulus() <= tol * scale)
+        self.values
+            .iter()
+            .zip(&t.values)
+            .all(|(a, b)| (*a - if conj { b.conj() } else { *b }).modulus() <= tol * scale)
     }
 
     /// Dense row-major copy (tests and tiny problems only).
@@ -338,7 +371,9 @@ impl<T: Scalar> Csr<T> {
                 // SAFETY: `try_new` guarantees `indptr` is monotone with `indptr[nrows] == nnz ==
                 // indices.len() == values.len()`, so `p < nnz`; every stored column index is
                 // `< ncols == x.len()` (asserted above).
-                s += unsafe { *val.get_unchecked(p) * *x.get_unchecked(*idx.get_unchecked(p) as usize) };
+                s += unsafe {
+                    *val.get_unchecked(p) * *x.get_unchecked(*idx.get_unchecked(p) as usize)
+                };
             }
             *yi = s;
         }
@@ -508,7 +543,11 @@ mod tests {
     fn spmv_matches_dense_and_fused_dot_is_bit_identical() {
         let a = laplacian_2d(70, 61).to_complex();
         let n = a.nrows();
-        let (x, mut y1, mut y2) = (random_vector::<C64>(n, 1), vec![C64::ZERO; n], vec![C64::ZERO; n]);
+        let (x, mut y1, mut y2) = (
+            random_vector::<C64>(n, 1),
+            vec![C64::ZERO; n],
+            vec![C64::ZERO; n],
+        );
         a.spmv(&x, &mut y1);
         let d = a.spmv_dotc(&x, &mut y2);
         assert_eq!(y1, y2);
@@ -534,7 +573,12 @@ mod tests {
 
     #[test]
     fn matmul_matches_dense() {
-        let a = Csr::axpby(C64::ONE, &laplacian_2d(7, 6).to_complex(), C64::new(0.0, 0.5), &Csr::identity(42));
+        let a = Csr::axpby(
+            C64::ONE,
+            &laplacian_2d(7, 6).to_complex(),
+            C64::new(0.0, 0.5),
+            &Csr::identity(42),
+        );
         let b = laplacian_2d(7, 6).to_complex().transpose();
         let c = a.matmul(&b);
         assert!(c.has_sorted_unique_rows());

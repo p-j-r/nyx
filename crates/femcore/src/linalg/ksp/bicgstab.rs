@@ -21,7 +21,10 @@ pub struct Bicgstab<T: Scalar> {
 
 impl<T: Scalar> Bicgstab<T> {
     pub fn new(opts: BicgstabOptions) -> Self {
-        Self { opts, _p: Default::default() }
+        Self {
+            opts,
+            _p: Default::default(),
+        }
     }
 
     pub fn solve<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
@@ -57,8 +60,12 @@ impl<T: Scalar> Bicgstab<T> {
         }
         let (mut rho, mut alpha, mut omega) = (T::ONE, T::ONE, T::ONE);
         let (mut v, mut p) = (vec![T::ZERO; n], vec![T::ZERO; n]);
-        let (mut phat, mut s, mut shat, mut t) =
-            (vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n]);
+        let (mut phat, mut s, mut shat, mut t) = (
+            vec![T::ZERO; n],
+            vec![T::ZERO; n],
+            vec![T::ZERO; n],
+            vec![T::ZERO; n],
+        );
         for k in 1..=self.opts.tol.max_it {
             info.iterations = k;
             let rho_new = dotc(&rhat, &r);
@@ -88,7 +95,11 @@ impl<T: Scalar> Bicgstab<T> {
             a.apply(&shat, &mut t);
             info.matvecs += 1;
             let tt = dotc(&t, &t);
-            omega = if tt == T::ZERO { T::ZERO } else { dotc(&t, &s) / tt };
+            omega = if tt == T::ZERO {
+                T::ZERO
+            } else {
+                dotc(&t, &s) / tt
+            };
             axpy(alpha, &phat, x);
             axpy(omega, &shat, x);
             for i in 0..n {

@@ -43,9 +43,11 @@
 
 use crate::linalg::csr::Csr;
 use crate::linalg::direct::{FactorBackend, FactorStats, ShiftedSolver, SolverError, Used};
-use crate::linalg::faer_glue::{FaerScalar, dense_lu, gemm_sub, solve_unit_lower, solve_upper_right};
+use crate::linalg::faer_glue::{
+    dense_lu, gemm_sub, solve_unit_lower, solve_upper_right, FaerScalar,
+};
 use crate::linalg::linop::Preconditioner;
-use crate::linalg::lowrank::{LowRank, aca_full};
+use crate::linalg::lowrank::{aca_full, LowRank};
 use crate::linalg::ordering::nested_dissection_tree;
 use crate::linalg::scalar::Scalar;
 use crate::linalg::vecops::{axpy, dotc, norm2};
@@ -68,7 +70,13 @@ pub struct BlrOptions {
 
 impl Default for BlrOptions {
     fn default() -> Self {
-        Self { tol: 1e-8, leaf: 64, block: 64, min_front: 128, accept_ratio: 0.7 }
+        Self {
+            tol: 1e-8,
+            leaf: 64,
+            block: 64,
+            min_front: 128,
+            accept_ratio: 0.7,
+        }
     }
 }
 
@@ -131,9 +139,14 @@ fn add_pattern<T: Scalar>(adj: &mut [Vec<u32>], a: &Csr<T>) {
 impl BlrSymbolic {
     /// Analyses the union of the patterns of `matrices` (all `n × n`).
     pub fn analyse<T: Scalar>(matrices: &[&Csr<T>], leaf: usize) -> Result<Self, SolverError> {
-        let n = matrices.first().ok_or(SolverError::InvalidArgument("at least one matrix"))?.nrows();
+        let n = matrices
+            .first()
+            .ok_or(SolverError::InvalidArgument("at least one matrix"))?
+            .nrows();
         if matrices.iter().any(|m| m.nrows() != n || m.ncols() != n) {
-            return Err(SolverError::InvalidArgument("matrices must be square of the same size"));
+            return Err(SolverError::InvalidArgument(
+                "matrices must be square of the same size",
+            ));
         }
         let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
         for m in matrices {
@@ -152,7 +165,12 @@ impl BlrSymbolic {
         let mut nodes: Vec<SymNode> = tree
             .nodes
             .iter()
-            .map(|t| SymNode { start: t.start, end: t.end, children: t.children.clone(), strct: Vec::new() })
+            .map(|t| SymNode {
+                start: t.start,
+                end: t.end,
+                children: t.children.clone(),
+                strct: Vec::new(),
+            })
             .collect();
         let mut mark = vec![usize::MAX; n];
         let mut exact = 0usize;
@@ -181,7 +199,13 @@ impl BlrSymbolic {
             exact += p * p + 2 * p * u;
             nodes[t].strct = strct;
         }
-        Ok(Self { n, order, pinv, nodes, exact_entries: exact })
+        Ok(Self {
+            n,
+            order,
+            pinv,
+            nodes,
+            exact_entries: exact,
+        })
     }
 
     pub fn dim(&self) -> usize {
@@ -195,7 +219,10 @@ impl BlrSymbolic {
 
     /// `(pivot size, update size)` of every front.
     pub fn front_sizes(&self) -> Vec<(usize, usize)> {
-        self.nodes.iter().map(|t| (t.end - t.start, t.strct.len())).collect()
+        self.nodes
+            .iter()
+            .map(|t| (t.end - t.start, t.strct.len()))
+            .collect()
     }
 
     /// Entries of the exact multifrontal factor.
@@ -233,9 +260,17 @@ fn partition(n: usize, b: usize) -> Vec<usize> {
 impl<T: Scalar> Panel<T> {
     fn dense(data: Vec<T>, rows: usize, cols: usize) -> Self {
         if rows == 0 || cols == 0 {
-            return Self { rb: vec![0], cb: vec![0], blocks: Vec::new() };
+            return Self {
+                rb: vec![0],
+                cb: vec![0],
+                blocks: Vec::new(),
+            };
         }
-        Self { rb: vec![0, rows], cb: vec![0, cols], blocks: vec![Block::Dense(data)] }
+        Self {
+            rb: vec![0, rows],
+            cb: vec![0, cols],
+            blocks: vec![Block::Dense(data)],
+        }
     }
 
     fn stored(&self) -> usize {
@@ -260,7 +295,13 @@ impl<T: Scalar> Panel<T> {
 }
 
 /// Stores the `mr × nc` block `blk` as `U Vᴴ` if a cross approximation reaches `tol` with an acceptable rank, else densely.
-fn compress_block<T: Scalar>(blk: Vec<T>, mr: usize, nc: usize, o: &BlrOptions, st: &mut BlrStats) -> Block<T> {
+fn compress_block<T: Scalar>(
+    blk: Vec<T>,
+    mr: usize,
+    nc: usize,
+    o: &BlrOptions,
+    st: &mut BlrStats,
+) -> Block<T> {
     st.blocks += 1;
     let norm0 = norm2(&blk);
     if norm0 == 0.0 {
@@ -289,13 +330,25 @@ fn extract<T: Scalar>(data: &[T], ld: usize, r0: usize, r1: usize, c0: usize, c1
 }
 
 /// Cuts `data` (`rows × cols`, column-major) into blocks and compresses what can be compressed.
-fn compress_panel<T: Scalar>(data: &[T], rows: usize, cols: usize, o: &BlrOptions, st: &mut BlrStats) -> Panel<T> {
+fn compress_panel<T: Scalar>(
+    data: &[T],
+    rows: usize,
+    cols: usize,
+    o: &BlrOptions,
+    st: &mut BlrStats,
+) -> Panel<T> {
     let (rb, cb) = (partition(rows, o.block), partition(cols, o.block));
     let mut blocks = Vec::with_capacity((rb.len() - 1) * (cb.len() - 1));
     for bi in 0..rb.len() - 1 {
         for bj in 0..cb.len() - 1 {
             let (r0, r1, c0, c1) = (rb[bi], rb[bi + 1], cb[bj], cb[bj + 1]);
-            blocks.push(compress_block(extract(data, rows, r0, r1, c0, c1), r1 - r0, c1 - c0, o, st));
+            blocks.push(compress_block(
+                extract(data, rows, r0, r1, c0, c1),
+                r1 - r0,
+                c1 - c0,
+                o,
+                st,
+            ));
         }
     }
     Panel { rb, cb, blocks }
@@ -365,7 +418,12 @@ impl<T: Scalar> PivotLu<T> {
                 ));
             }
         }
-        Self::Blocked { bb, diag, lower, upper }
+        Self::Blocked {
+            bb,
+            diag,
+            lower,
+            upper,
+        }
     }
 
     fn stored(&self) -> usize {
@@ -375,7 +433,9 @@ impl<T: Scalar> PivotLu<T> {
         };
         match self {
             Self::Dense(d) => d.len(),
-            Self::Blocked { diag, lower, upper, .. } => {
+            Self::Blocked {
+                diag, lower, upper, ..
+            } => {
                 diag.iter().map(Vec::len).sum::<usize>()
                     + lower.iter().map(blk).sum::<usize>()
                     + upper.iter().map(blk).sum::<usize>()
@@ -387,7 +447,9 @@ impl<T: Scalar> PivotLu<T> {
     fn forward(&self, p: usize, y: &mut [T]) {
         match self {
             Self::Dense(d) => unit_lower_solve(d, p, y),
-            Self::Blocked { bb, diag, lower, .. } => {
+            Self::Blocked {
+                bb, diag, lower, ..
+            } => {
                 for i in 0..bb.len() - 1 {
                     let (head, tail) = y.split_at_mut(bb[i]);
                     let yi = &mut tail[..bb[i + 1] - bb[i]];
@@ -404,7 +466,9 @@ impl<T: Scalar> PivotLu<T> {
     fn backward(&self, p: usize, y: &mut [T]) {
         match self {
             Self::Dense(d) => upper_solve(d, p, y),
-            Self::Blocked { bb, diag, upper, .. } => {
+            Self::Blocked {
+                bb, diag, upper, ..
+            } => {
                 let nb = bb.len() - 1;
                 for i in (0..nb).rev() {
                     let (head, tail) = y.split_at_mut(bb[i + 1]);
@@ -483,14 +547,20 @@ pub fn factor_numeric<T: FaerScalar>(
     crate::progress::check().map_err(|_| SolverError::Cancelled)?;
     let n = sym.n;
     if a.nrows() != n || a.ncols() != n {
-        return Err(SolverError::InvalidArgument("matrix does not match the symbolic analysis"));
+        return Err(SolverError::InvalidArgument(
+            "matrix does not match the symbolic analysis",
+        ));
     }
     let ap = permuted(sym, a);
     let apt = ap.transpose();
     let mut updates: Vec<Option<Vec<T>>> = (0..sym.nodes.len()).map(|_| None).collect();
     let mut loc = vec![usize::MAX; n];
     let mut fronts: Vec<Front<T>> = Vec::with_capacity(sym.nodes.len());
-    let mut st = BlrStats { exact_entries: sym.exact_entries, fronts: sym.nodes.len(), ..Default::default() };
+    let mut st = BlrStats {
+        exact_entries: sym.exact_entries,
+        fronts: sym.nodes.len(),
+        ..Default::default()
+    };
     for (t, node) in sym.nodes.iter().enumerate() {
         crate::progress::check().map_err(|_| SolverError::Cancelled)?;
         let (start, end) = (node.start, node.end);
@@ -593,13 +663,25 @@ pub fn factor_numeric<T: FaerScalar>(
             drop(f12);
             (piv, l21, u12)
         } else {
-            (PivotLu::Dense(f11), Panel::dense(f21, u, p), Panel::dense(f12, p, u))
+            (
+                PivotLu::Dense(f11),
+                Panel::dense(f21, u, p),
+                Panel::dense(f12, p, u),
+            )
         };
         st.stored_entries += piv.stored() + l21.stored() + u12.stored();
-        if p * p + 2 * p * u > st.largest_front.0 * st.largest_front.0 + 2 * st.largest_front.0 * st.largest_front.1 {
+        if p * p + 2 * p * u
+            > st.largest_front.0 * st.largest_front.0 + 2 * st.largest_front.0 * st.largest_front.1
+        {
             st.largest_front = (p, u);
         }
-        fronts.push(Front { p, piv, perm, l21, u12 });
+        fronts.push(Front {
+            p,
+            piv,
+            perm,
+            l21,
+            u12,
+        });
     }
     st.factor_secs = t0.elapsed().as_secs_f64();
     Ok(BlrFactors { fronts, stats: st })
@@ -648,7 +730,14 @@ impl<T: FaerScalar> BlrLu<T> {
 
     /// Solves `A x = b` to `rtol` by iterative refinement with this (approximate) factorisation: `x += M⁻¹(b − A x)`.
     /// Returns the iterations used and the final relative residual. `a` must be the matrix that was factorised.
-    pub fn solve_refined(&self, a: &Csr<T>, b: &[T], x: &mut [T], max_it: usize, rtol: f64) -> (usize, f64) {
+    pub fn solve_refined(
+        &self,
+        a: &Csr<T>,
+        b: &[T],
+        x: &mut [T],
+        max_it: usize,
+        rtol: f64,
+    ) -> (usize, f64) {
         let n = self.sym.n;
         x.copy_from_slice(b);
         self.solve_in_place(x);
@@ -763,10 +852,14 @@ impl<T: FaerScalar> ShiftedBlrLu<T> {
     pub fn replace_matrices(&mut self, a: &Csr<T>, b: Option<&Csr<T>>) -> Result<(), SolverError> {
         let n = self.sym.n;
         if a.nrows() != n || a.ncols() != n {
-            return Err(SolverError::InvalidArgument("matrix does not match the symbolic analysis"));
+            return Err(SolverError::InvalidArgument(
+                "matrix does not match the symbolic analysis",
+            ));
         }
         if b.is_some_and(|m| m.nrows() != n || m.ncols() != n) {
-            return Err(SolverError::InvalidArgument("B matrix does not match the symbolic analysis"));
+            return Err(SolverError::InvalidArgument(
+                "B matrix does not match the symbolic analysis",
+            ));
         }
         self.factors = None;
         self.a = a.clone();
@@ -793,7 +886,10 @@ impl<T: FaerScalar> ShiftedBlrLu<T> {
 
     /// Solves multiple right-hand-side columns against the current BLR factorisation.
     pub fn solve_many(&self, bs: &[Vec<T>]) -> Vec<Vec<T>> {
-        let f = self.factors.as_ref().expect("set_shift must be called before solving");
+        let f = self
+            .factors
+            .as_ref()
+            .expect("set_shift must be called before solving");
         let out: Vec<Vec<T>> = bs
             .iter()
             .map(|b| {
@@ -807,8 +903,18 @@ impl<T: FaerScalar> ShiftedBlrLu<T> {
     }
 
     /// Solves `a x = b` to `rtol` by deterministic iterative refinement using the current BLR factor.
-    pub fn solve_refined(&self, a: &Csr<T>, b: &[T], x: &mut [T], max_it: usize, rtol: f64) -> (usize, f64) {
-        let f = self.factors.as_ref().expect("set_shift must be called before solving");
+    pub fn solve_refined(
+        &self,
+        a: &Csr<T>,
+        b: &[T],
+        x: &mut [T],
+        max_it: usize,
+        rtol: f64,
+    ) -> (usize, f64) {
+        let f = self
+            .factors
+            .as_ref()
+            .expect("set_shift must be called before solving");
         let n = self.sym.n;
         assert!(b.len() == n && x.len() == n);
         x.copy_from_slice(b);
@@ -870,11 +976,13 @@ impl<T: FaerScalar> ShiftedSolver<T> for ShiftedBlrLu<T> {
     fn solve_block_in_place(&self, rhs: &mut [T], nrhs: usize) -> Result<(), SolverError> {
         let f = self.factors.as_ref().ok_or(SolverError::NotFactored)?;
         let n = self.sym.n;
-        let expected = n
-            .checked_mul(nrhs)
-            .ok_or(SolverError::InvalidArgument("rhs block size overflows usize"))?;
+        let expected = n.checked_mul(nrhs).ok_or(SolverError::InvalidArgument(
+            "rhs block size overflows usize",
+        ))?;
         if rhs.len() < expected {
-            return Err(SolverError::InvalidArgument("rhs slice shorter than dim * nrhs"));
+            return Err(SolverError::InvalidArgument(
+                "rhs slice shorter than dim * nrhs",
+            ));
         }
         for c in 0..nrhs {
             solve_with(&self.sym, f, &mut rhs[c * n..(c + 1) * n]);
@@ -884,7 +992,10 @@ impl<T: FaerScalar> ShiftedSolver<T> for ShiftedBlrLu<T> {
     }
 
     fn stats(&self) -> FactorStats {
-        FactorStats { solves: self.solves.load(Ordering::Relaxed), ..self.stats }
+        FactorStats {
+            solves: self.solves.load(Ordering::Relaxed),
+            ..self.stats
+        }
     }
 }
 
@@ -908,14 +1019,22 @@ mod tests {
         assert!(a_exact.is_symmetric(1e-12));
         assert!(!a_exact.is_hermitian(1e-6));
 
-        let opts = BlrOptions { tol: 1e-6, leaf: 32, block: 32, min_front: 48, accept_ratio: 0.7 };
+        let opts = BlrOptions {
+            tol: 1e-6,
+            leaf: 32,
+            block: 32,
+            min_front: 48,
+            accept_ratio: 0.7,
+        };
         let mut blr = ShiftedBlrLu::<C64>::new(&a_loss, Some(&m), &opts).unwrap();
         blr.set_shift(sigma).unwrap();
 
         assert_eq!(blr.stats().backend, FactorBackend::BlrNd);
         assert_eq!(blr.stats().symbolic_count, 1);
         assert_eq!(blr.stats().numeric_count, 1);
-        let bs = blr.blr_stats().expect("blr_stats must be populated after set_shift");
+        let bs = blr
+            .blr_stats()
+            .expect("blr_stats must be populated after set_shift");
         assert!(bs.exact_entries > 0 && bs.stored_entries > 0);
         assert!(bs.compression() <= 1.0001);
 
@@ -926,9 +1045,17 @@ mod tests {
         for (x, b) in sols.iter().zip([&rhs0, &rhs1]) {
             let mut ax = vec![C64::ZERO; n];
             a_exact.spmv(x, &mut ax);
-            let err = ax.iter().zip(b).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt();
+            let err = ax
+                .iter()
+                .zip(b)
+                .map(|(p, q)| (*p - *q).norm_sqr())
+                .sum::<f64>()
+                .sqrt();
             let rel = err / norm2(b).max(1e-300);
-            assert!(rel < 1e-4, "BLR direct solve relative residual too large: {rel:e}");
+            assert!(
+                rel < 1e-4,
+                "BLR direct solve relative residual too large: {rel:e}"
+            );
         }
 
         let mut x_ref = vec![C64::ZERO; n];
@@ -946,7 +1073,13 @@ mod tests {
         blr.solve_block_in_place(&mut x2, 1).unwrap();
         let mut ax2 = vec![C64::ZERO; n];
         a_2.spmv(&x2, &mut ax2);
-        let rel2 = ax2.iter().zip(&rhs0).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() / norm2(&rhs0);
+        let rel2 = ax2
+            .iter()
+            .zip(&rhs0)
+            .map(|(p, q)| (*p - *q).norm_sqr())
+            .sum::<f64>()
+            .sqrt()
+            / norm2(&rhs0);
         assert!(rel2 < 1e-4, "BLR updated frequency residual {rel2:e}");
     }
 }

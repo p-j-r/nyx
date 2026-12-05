@@ -63,7 +63,12 @@ impl ViewMesh {
                 m.facet_labels.clone(),
             )
         } else {
-            (m.facets.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(), m.facet_labels.clone(), vec![], vec![])
+            (
+                m.facets.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                m.facet_labels.clone(),
+                vec![],
+                vec![],
+            )
         };
         finish(ViewMesh {
             dim: d,

@@ -128,13 +128,29 @@ impl Scene {
     /// Brings the cache up to date. `make_data` is only called when `data_key` differs from the last call; `cam` and
     /// `center` (the middle of the drawing rectangle) say how the world is seen.
     #[allow(dead_code)]
-    pub fn update(&mut self, data_key: u64, make_data: impl FnOnce() -> SceneData, tris: &[[u32; 3]], cam: &Camera, center: Pos2) -> SceneTimes {
+    pub fn update(
+        &mut self,
+        data_key: u64,
+        make_data: impl FnOnce() -> SceneData,
+        tris: &[[u32; 3]],
+        cam: &Camera,
+        center: Pos2,
+    ) -> SceneTimes {
         self.update_opts(data_key, make_data, tris, cam, center, 1.0, false)
     }
 
     /// Updates the scene with explicit surface opacity and optional closed-mesh backface culling.
     #[allow(clippy::too_many_arguments)]
-    pub fn update_opts(&mut self, data_key: u64, make_data: impl FnOnce() -> SceneData, tris: &[[u32; 3]], cam: &Camera, center: Pos2, surface_alpha: f32, cull_backfaces: bool) -> SceneTimes {
+    pub fn update_opts(
+        &mut self,
+        data_key: u64,
+        make_data: impl FnOnce() -> SceneData,
+        tris: &[[u32; 3]],
+        cam: &Camera,
+        center: Pos2,
+        surface_alpha: f32,
+        cull_backfaces: bool,
+    ) -> SceneTimes {
         let mut times = SceneTimes::default();
         let is3d = cam.is3d;
         let alpha = surface_alpha.clamp(0.05, 1.0);
@@ -144,7 +160,11 @@ impl Scene {
             let d = make_data();
             self.pos = d.pos;
             self.colors = d.colors;
-            self.closed_orient = if is3d { closed_surface_orient(tris, &self.pos) } else { None };
+            self.closed_orient = if is3d {
+                closed_surface_orient(tris, &self.pos)
+            } else {
+                None
+            };
             self.data_key = data_key;
             self.is3d = is3d;
             self.valid = true;
@@ -164,7 +184,19 @@ impl Scene {
             self.cam_key = [u32::MAX; 11];
             times.rotation = Some(t.elapsed().as_secs_f64() * 1e3);
         }
-        let cam_key = [bits(cam.yaw), bits(cam.pitch), bits(cam.zoom), bits(cam.pan.x), bits(cam.pan.y), bits(cam.base_scale), bits(cam.center[0] + 3.0 * cam.center[1] + 7.0 * cam.center[2]), bits(center.x), bits(center.y), is3d as u32, bits(alpha)];
+        let cam_key = [
+            bits(cam.yaw),
+            bits(cam.pitch),
+            bits(cam.zoom),
+            bits(cam.pan.x),
+            bits(cam.pan.y),
+            bits(cam.base_scale),
+            bits(cam.center[0] + 3.0 * cam.center[1] + 7.0 * cam.center[2]),
+            bits(center.x),
+            bits(center.y),
+            is3d as u32,
+            bits(alpha),
+        ];
         if self.cam_key != cam_key {
             let t = Instant::now();
             self.camera_pass(tris, cam, center);
@@ -180,7 +212,8 @@ impl Scene {
         if !self.is3d {
             self.depth.clear();
             self.shade.clear();
-            if self.order.len() != n || self.order.iter().enumerate().any(|(i, &o)| o as usize != i) {
+            if self.order.len() != n || self.order.iter().enumerate().any(|(i, &o)| o as usize != i)
+            {
                 self.order = (0..n as u32).collect();
             }
             return;
@@ -189,24 +222,44 @@ impl Scene {
         let pos = &self.pos;
         self.depth = pos.par_iter().map(|p| cam.project(*p, zero).1).collect();
         let depth = &self.depth;
-        let orient = if self.cull_backfaces { self.closed_orient } else { None };
+        let orient = if self.cull_backfaces {
+            self.closed_orient
+        } else {
+            None
+        };
         let mut keyed: Vec<(f32, u32)> = tris
             .par_iter()
             .enumerate()
             .filter_map(|(t, tri)| {
                 if let Some(o) = orient {
-                    let nz = -cam.signed_view_normal_z(pos[tri[0] as usize], pos[tri[1] as usize], pos[tri[2] as usize]) * o;
+                    let nz = -cam.signed_view_normal_z(
+                        pos[tri[0] as usize],
+                        pos[tri[1] as usize],
+                        pos[tri[2] as usize],
+                    ) * o;
                     if nz < -1e-4 {
                         return None;
                     }
                 }
-                Some((depth[tri[0] as usize] + depth[tri[1] as usize] + depth[tri[2] as usize], t as u32))
+                Some((
+                    depth[tri[0] as usize] + depth[tri[1] as usize] + depth[tri[2] as usize],
+                    t as u32,
+                ))
             })
             .collect();
         // far triangles first; ties broken by index so the order does not depend on the scheduling
         keyed.par_sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         self.order = keyed.into_iter().map(|k| k.1).collect();
-        self.shade = tris.par_iter().map(|tri| cam.view_normal_z(pos[tri[0] as usize], pos[tri[1] as usize], pos[tri[2] as usize])).collect();
+        self.shade = tris
+            .par_iter()
+            .map(|tri| {
+                cam.view_normal_z(
+                    pos[tri[0] as usize],
+                    pos[tri[1] as usize],
+                    pos[tri[2] as usize],
+                )
+            })
+            .collect();
     }
 
     /// Screen positions and the filled mesh.
@@ -221,29 +274,51 @@ impl Scene {
         // reuse the allocation of the previous mesh when egui no longer holds it
         let unique = Arc::get_mut(&mut self.mesh).is_some();
         let mut local = Mesh::default();
-        let mesh: &mut Mesh = if unique { Arc::get_mut(&mut self.mesh).unwrap() } else { &mut local };
-        mesh.vertices.resize(3 * n, Vertex { pos: Pos2::ZERO, uv: WHITE_UV, color: Color32::TRANSPARENT });
+        let mesh: &mut Mesh = if unique {
+            Arc::get_mut(&mut self.mesh).unwrap()
+        } else {
+            &mut local
+        };
+        mesh.vertices.resize(
+            3 * n,
+            Vertex {
+                pos: Pos2::ZERO,
+                uv: WHITE_UV,
+                color: Color32::TRANSPARENT,
+            },
+        );
         if mesh.indices.len() != 3 * n {
             mesh.indices = (0..3 * n as u32).collect();
         }
-        mesh.vertices.par_chunks_mut(3 * 2048).enumerate().for_each(|(ci, chunk)| {
-            for (j, tv) in chunk.chunks_mut(3).enumerate() {
-                let slot = ci * 2048 + j;
-                let t = order[slot] as usize;
-                let tri = tris[t];
-                let k = if is3d { shade_k[t] } else { 1.0 };
-                for c in 0..3 {
-                    let v = tri[c] as usize;
-                    let base = match colors {
-                        Colors::PerTri(tc) => tc[t],
-                        Colors::PerVertex(vc) => vc[v],
-                    };
-                    let col = if is3d { shade(base, k) } else { base };
-                    let col = if apply_alpha { crate::theme::with_alpha(col, alpha_u8) } else { col };
-                    tv[c] = Vertex { pos: screen[v], uv: WHITE_UV, color: col };
+        mesh.vertices
+            .par_chunks_mut(3 * 2048)
+            .enumerate()
+            .for_each(|(ci, chunk)| {
+                for (j, tv) in chunk.chunks_mut(3).enumerate() {
+                    let slot = ci * 2048 + j;
+                    let t = order[slot] as usize;
+                    let tri = tris[t];
+                    let k = if is3d { shade_k[t] } else { 1.0 };
+                    for c in 0..3 {
+                        let v = tri[c] as usize;
+                        let base = match colors {
+                            Colors::PerTri(tc) => tc[t],
+                            Colors::PerVertex(vc) => vc[v],
+                        };
+                        let col = if is3d { shade(base, k) } else { base };
+                        let col = if apply_alpha {
+                            crate::theme::with_alpha(col, alpha_u8)
+                        } else {
+                            col
+                        };
+                        tv[c] = Vertex {
+                            pos: screen[v],
+                            uv: WHITE_UV,
+                            color: col,
+                        };
+                    }
                 }
-            }
-        });
+            });
         if !unique {
             // the old mesh is still shared with egui: replace it by the freshly built one
             self.mesh = Arc::new(local);
@@ -280,15 +355,35 @@ impl Scene {
         tris.par_iter()
             .enumerate()
             .filter_map(|(t, tri)| {
-                let (a, b, c) = (screen[tri[0] as usize], screen[tri[1] as usize], screen[tri[2] as usize]);
-                if p.x < a.x.min(b.x).min(c.x) || p.x > a.x.max(b.x).max(c.x) || p.y < a.y.min(b.y).min(c.y) || p.y > a.y.max(b.y).max(c.y) {
+                let (a, b, c) = (
+                    screen[tri[0] as usize],
+                    screen[tri[1] as usize],
+                    screen[tri[2] as usize],
+                );
+                if p.x < a.x.min(b.x).min(c.x)
+                    || p.x > a.x.max(b.x).max(c.x)
+                    || p.y < a.y.min(b.y).min(c.y)
+                    || p.y > a.y.max(b.y).max(c.y)
+                {
                     return None;
                 }
                 let l = crate::viewport::point_in_tri(p, a, b, c)?;
-                let d = if is3d { l[0] * depth[tri[0] as usize] + l[1] * depth[tri[1] as usize] + l[2] * depth[tri[2] as usize] } else { 0.0 };
+                let d = if is3d {
+                    l[0] * depth[tri[0] as usize]
+                        + l[1] * depth[tri[1] as usize]
+                        + l[2] * depth[tri[2] as usize]
+                } else {
+                    0.0
+                };
                 Some((t, l, d))
             })
-            .reduce_with(|x, y| if y.2 < x.2 || (y.2 == x.2 && y.0 < x.0) { y } else { x })
+            .reduce_with(|x, y| {
+                if y.2 < x.2 || (y.2 == x.2 && y.0 < x.0) {
+                    y
+                } else {
+                    x
+                }
+            })
     }
 
     /// All triangles under `p`, sorted front-to-back (ascending depth) for pick-through cycling.
@@ -300,12 +395,26 @@ impl Scene {
             .par_iter()
             .enumerate()
             .filter_map(|(t, tri)| {
-                let (a, b, c) = (screen[tri[0] as usize], screen[tri[1] as usize], screen[tri[2] as usize]);
-                if p.x < a.x.min(b.x).min(c.x) || p.x > a.x.max(b.x).max(c.x) || p.y < a.y.min(b.y).min(c.y) || p.y > a.y.max(b.y).max(c.y) {
+                let (a, b, c) = (
+                    screen[tri[0] as usize],
+                    screen[tri[1] as usize],
+                    screen[tri[2] as usize],
+                );
+                if p.x < a.x.min(b.x).min(c.x)
+                    || p.x > a.x.max(b.x).max(c.x)
+                    || p.y < a.y.min(b.y).min(c.y)
+                    || p.y > a.y.max(b.y).max(c.y)
+                {
                     return None;
                 }
                 let l = crate::viewport::point_in_tri(p, a, b, c)?;
-                let d = if is3d { l[0] * depth[tri[0] as usize] + l[1] * depth[tri[1] as usize] + l[2] * depth[tri[2] as usize] } else { 0.0 };
+                let d = if is3d {
+                    l[0] * depth[tri[0] as usize]
+                        + l[1] * depth[tri[1] as usize]
+                        + l[2] * depth[tri[2] as usize]
+                } else {
+                    0.0
+                };
                 Some((t, l, d))
             })
             .collect();
@@ -322,7 +431,11 @@ impl Scene {
             .filter_map(|&idx| {
                 let t = idx as usize;
                 let tri = tris[t];
-                let (a, b, c) = (screen[tri[0] as usize], screen[tri[1] as usize], screen[tri[2] as usize]);
+                let (a, b, c) = (
+                    screen[tri[0] as usize],
+                    screen[tri[1] as usize],
+                    screen[tri[2] as usize],
+                );
                 let (xmin, xmax) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
                 let (ymin, ymax) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
                 (xmax >= lo.x && xmin <= hi.x && ymax >= lo.y && ymin <= hi.y).then_some(t)
@@ -344,7 +457,13 @@ pub(crate) struct DepthMask {
 }
 
 impl DepthMask {
-    pub(crate) fn build(screen: &[Pos2], depth: &[f32], tris: &[[u32; 3]], order: &[u32], rect: Rect) -> Self {
+    pub(crate) fn build(
+        screen: &[Pos2],
+        depth: &[f32],
+        tris: &[[u32; 3]],
+        order: &[u32],
+        rect: Rect,
+    ) -> Self {
         let cell = 2.0f32;
         let w = ((rect.width() / cell).ceil() as usize).clamp(1, 2048);
         let h = ((rect.height() / cell).ceil() as usize).clamp(1, 2048);
@@ -356,20 +475,40 @@ impl DepthMask {
                 dmax = dmax.max(d);
             }
         }
-        let depth_span = if dmin.is_finite() && dmax.is_finite() { (dmax - dmin).max(1e-6) } else { 1.0 };
+        let depth_span = if dmin.is_finite() && dmax.is_finite() {
+            (dmax - dmin).max(1e-6)
+        } else {
+            1.0
+        };
         for &idx in order {
             let tri = tris[idx as usize];
-            let (sa, sb, sc) = (screen[tri[0] as usize], screen[tri[1] as usize], screen[tri[2] as usize]);
-            let (da, db, dc) = (depth[tri[0] as usize], depth[tri[1] as usize], depth[tri[2] as usize]);
+            let (sa, sb, sc) = (
+                screen[tri[0] as usize],
+                screen[tri[1] as usize],
+                screen[tri[2] as usize],
+            );
+            let (da, db, dc) = (
+                depth[tri[0] as usize],
+                depth[tri[1] as usize],
+                depth[tri[2] as usize],
+            );
             let (xmin, xmax) = (sa.x.min(sb.x).min(sc.x), sa.x.max(sb.x).max(sc.x));
             let (ymin, ymax) = (sa.y.min(sb.y).min(sc.y), sa.y.max(sb.y).max(sc.y));
-            if xmax < rect.left() || xmin > rect.right() || ymax < rect.top() || ymin > rect.bottom() {
+            if xmax < rect.left()
+                || xmin > rect.right()
+                || ymax < rect.top()
+                || ymin > rect.bottom()
+            {
                 continue;
             }
-            let cx0 = (((xmin - rect.left()) / cell).floor() as isize).clamp(0, w as isize - 1) as usize;
-            let cx1 = (((xmax - rect.left()) / cell).ceil() as isize).clamp(0, w as isize - 1) as usize;
-            let cy0 = (((ymin - rect.top()) / cell).floor() as isize).clamp(0, h as isize - 1) as usize;
-            let cy1 = (((ymax - rect.top()) / cell).ceil() as isize).clamp(0, h as isize - 1) as usize;
+            let cx0 =
+                (((xmin - rect.left()) / cell).floor() as isize).clamp(0, w as isize - 1) as usize;
+            let cx1 =
+                (((xmax - rect.left()) / cell).ceil() as isize).clamp(0, w as isize - 1) as usize;
+            let cy0 =
+                (((ymin - rect.top()) / cell).floor() as isize).clamp(0, h as isize - 1) as usize;
+            let cy1 =
+                (((ymax - rect.top()) / cell).ceil() as isize).clamp(0, h as isize - 1) as usize;
             let denom = (sb.y - sc.y) * (sa.x - sc.x) + (sc.x - sb.x) * (sa.y - sc.y);
             if denom.abs() < 1e-6 {
                 continue;
@@ -391,7 +530,14 @@ impl DepthMask {
                 }
             }
         }
-        Self { origin: rect.min, cell, w, h, zbuf, depth_span }
+        Self {
+            origin: rect.min,
+            cell,
+            w,
+            h,
+            zbuf,
+            depth_span,
+        }
     }
 
     pub(crate) fn depth_span(&self) -> f32 {
@@ -427,16 +573,32 @@ mod tests {
     use eframe::egui::Vec2;
 
     fn unit_square_tris() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
-        (vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], vec![[0, 1, 2], [0, 2, 3]])
+        (
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
     }
 
     #[test]
     fn passes_run_only_when_their_inputs_change() {
         let (pos, tris) = unit_square_tris();
         let mut cam = Camera::default();
-        cam.fit(([0.0; 3], [1.0, 1.0, 0.0]), Vec2::new(400.0, 300.0), false, 0.0);
+        cam.fit(
+            ([0.0; 3], [1.0, 1.0, 0.0]),
+            Vec2::new(400.0, 300.0),
+            false,
+            0.0,
+        );
         let mut sc = Scene::default();
-        let make = || SceneData { pos: pos.clone(), colors: Colors::PerTri(vec![Color32::RED, Color32::BLUE]) };
+        let make = || SceneData {
+            pos: pos.clone(),
+            colors: Colors::PerTri(vec![Color32::RED, Color32::BLUE]),
+        };
         let c = Pos2::new(200.0, 150.0);
         let t = sc.update(1, make, &tris, &cam, c);
         assert!(t.data.is_some() && t.rotation.is_some() && t.camera.is_some());
@@ -460,23 +622,54 @@ mod tests {
         let mut tris = vec![];
         for (k, z) in [0.0f32, 1.0].iter().enumerate() {
             let b = (4 * k) as u32;
-            pos.extend([[0.0, 0.0, *z], [1.0, 0.0, *z], [1.0, 1.0, *z], [0.0, 1.0, *z]]);
+            pos.extend([
+                [0.0, 0.0, *z],
+                [1.0, 0.0, *z],
+                [1.0, 1.0, *z],
+                [0.0, 1.0, *z],
+            ]);
             tris.extend([[b, b + 1, b + 2], [b, b + 2, b + 3]]);
         }
         let mut cam = Camera::default();
-        cam.fit(([0.0; 3], [1.0, 1.0, 1.0]), Vec2::new(400.0, 300.0), true, 0.0);
+        cam.fit(
+            ([0.0; 3], [1.0, 1.0, 1.0]),
+            Vec2::new(400.0, 300.0),
+            true,
+            0.0,
+        );
         // looking along -z from above: pitch 90 degrees, depth grows as z decreases
         cam.yaw = 0.0;
         cam.pitch = std::f32::consts::FRAC_PI_2;
         let mut sc = Scene::default();
         let c = Pos2::new(200.0, 150.0);
-        sc.update(7, || SceneData { pos: pos.clone(), colors: Colors::PerTri(vec![Color32::GRAY; 4]) }, &tris, &cam, c);
-        let d: Vec<f32> = sc.order.iter().map(|&t| tris[t as usize].iter().map(|&v| sc.depth()[v as usize]).sum()).collect();
+        sc.update(
+            7,
+            || SceneData {
+                pos: pos.clone(),
+                colors: Colors::PerTri(vec![Color32::GRAY; 4]),
+            },
+            &tris,
+            &cam,
+            c,
+        );
+        let d: Vec<f32> = sc
+            .order
+            .iter()
+            .map(|&t| {
+                tris[t as usize]
+                    .iter()
+                    .map(|&v| sc.depth()[v as usize])
+                    .sum()
+            })
+            .collect();
         assert!(d.windows(2).all(|w| w[0] >= w[1]), "far first: {d:?}");
         let mid = cam.project([0.7, 0.3, 0.5], c).0;
         let (t, _, _) = sc.pick(&tris, mid).expect("a triangle under the point");
         let nearest_depth = tris[t].iter().map(|&v| sc.depth()[v as usize]).sum::<f32>();
-        assert!(d.iter().all(|x| *x >= nearest_depth - 1e-5), "picked the front one");
+        assert!(
+            d.iter().all(|x| *x >= nearest_depth - 1e-5),
+            "picked the front one"
+        );
         assert!(sc.pick(&tris, Pos2::new(5.0, 5.0)).is_none());
     }
 }

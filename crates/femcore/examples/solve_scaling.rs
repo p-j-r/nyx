@@ -6,13 +6,18 @@
 //!
 //!   cargo run --release --example solve_scaling -- [n2d] [n3d]
 
-use femcore::linalg::csr::{Csr, laplacian_2d, laplacian_3d};
+use femcore::linalg::csr::{laplacian_2d, laplacian_3d, Csr};
 use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, Threads};
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Scalar};
+use femcore::linalg::{Scalar, C64};
 use std::time::Instant;
 
-fn run<T: femcore::linalg::faer_glue::FaerScalar>(label: &str, a: &Csr<T>, def: Definiteness, sigma: T) {
+fn run<T: femcore::linalg::faer_glue::FaerScalar>(
+    label: &str,
+    a: &Csr<T>,
+    def: Definiteness,
+    sigma: T,
+) {
     let n = a.nrows();
     let mut f = ShiftedFactorization::new(a, None, def).unwrap();
     // FEMSOLVE_SOLVE_THREADS=global|seq|<n> overrides the (sequential) default solve policy.
@@ -57,9 +62,29 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let n2d: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(200);
     let n3d: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(40);
-    let a2 = Csr::axpby(C64::ONE, &laplacian_2d(n2d, n2d).to_complex(), C64::new(0.0, 0.3), &Csr::identity(n2d * n2d));
-    run("2-D complex symmetric, LU", &a2, Definiteness::General, C64::new(0.5, 0.01));
-    run("3-D real SPD, Cholesky", &laplacian_3d(n3d), Definiteness::PositiveDefinite, -0.1);
-    run("3-D real SPD, LU", &laplacian_3d(n3d), Definiteness::General, -0.1);
+    let a2 = Csr::axpby(
+        C64::ONE,
+        &laplacian_2d(n2d, n2d).to_complex(),
+        C64::new(0.0, 0.3),
+        &Csr::identity(n2d * n2d),
+    );
+    run(
+        "2-D complex symmetric, LU",
+        &a2,
+        Definiteness::General,
+        C64::new(0.5, 0.01),
+    );
+    run(
+        "3-D real SPD, Cholesky",
+        &laplacian_3d(n3d),
+        Definiteness::PositiveDefinite,
+        -0.1,
+    );
+    run(
+        "3-D real SPD, LU",
+        &laplacian_3d(n3d),
+        Definiteness::General,
+        -0.1,
+    );
     let _ = <f64 as Scalar>::ONE;
 }

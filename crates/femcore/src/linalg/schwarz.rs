@@ -94,7 +94,10 @@ pub fn graph_partition<T: Scalar>(a: &Csr<T>, parts: usize) -> Vec<usize> {
     };
     bfs(0, &mut dist);
     while seeds.len() < parts.min(n) {
-        let far = (0..n).filter(|&i| dist[i] != usize::MAX).max_by_key(|&i| dist[i]).unwrap_or(seeds.len());
+        let far = (0..n)
+            .filter(|&i| dist[i] != usize::MAX)
+            .max_by_key(|&i| dist[i])
+            .unwrap_or(seeds.len());
         seeds.push(far);
         bfs(far, &mut dist);
     }
@@ -180,7 +183,9 @@ impl<T: FaerScalar> Schwarz<T> {
     pub fn new(a: &Csr<T>, part: &[usize], opts: &SchwarzOptions) -> Result<Self, SolverError> {
         let n = a.nrows();
         if a.ncols() != n || part.len() != n {
-            return Err(SolverError::InvalidArgument("matrix must be square and part must have one entry per dof"));
+            return Err(SolverError::InvalidArgument(
+                "matrix must be square and part must have one entry per dof",
+            ));
         }
         let nparts = part.iter().copied().max().map_or(0, |m| m + 1);
         let adj = symmetric_adjacency(a);
@@ -235,7 +240,10 @@ impl<T: FaerScalar> Schwarz<T> {
             let mut depth = vec![0u32; all.len()];
             let mut queue = std::collections::VecDeque::new();
             for (li, &g) in all.iter().enumerate() {
-                if adj[g as usize].iter().any(|&v| local_of[v as usize] == u32::MAX) {
+                if adj[g as usize]
+                    .iter()
+                    .any(|&v| local_of[v as usize] == u32::MAX)
+                {
                     depth[li] = 1;
                     queue.push_back(li);
                 }
@@ -256,7 +264,12 @@ impl<T: FaerScalar> Schwarz<T> {
             for &g in &all {
                 local_of[g as usize] = u32::MAX;
             }
-            domains.push(Domain { idx: all, depth, own, fac });
+            domains.push(Domain {
+                idx: all,
+                depth,
+                own,
+                fac,
+            });
         }
         let coarse = if opts.coarse {
             // Z[g, i] = d_i(g) / Σ_j d_j(g) over the subdomains containing g
@@ -283,7 +296,14 @@ impl<T: FaerScalar> Schwarz<T> {
             None
         };
         let scratch = RefCell::new(domains.iter().map(|d| vec![T::ZERO; d.idx.len()]).collect());
-        Ok(Self { n, domains, coarse, kind: opts.kind, workers: opts.workers.max(1), scratch })
+        Ok(Self {
+            n,
+            domains,
+            coarse,
+            kind: opts.kind,
+            workers: opts.workers.max(1),
+            scratch,
+        })
     }
 
     pub fn subdomains(&self) -> usize {

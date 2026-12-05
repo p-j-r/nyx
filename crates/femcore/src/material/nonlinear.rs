@@ -171,7 +171,8 @@ impl QpmSpec {
         let Some(lam) = self.period.filter(|&p| p > 0.0 && p.is_finite()) else {
             return base;
         };
-        let s = self.axis[0] * pos[0] + self.axis[1] * pos[1] + self.axis[2] * pos[2] - self.phase_offset;
+        let s = self.axis[0] * pos[0] + self.axis[1] * pos[1] + self.axis[2] * pos[2]
+            - self.phase_offset;
         let u = s.rem_euclid(lam);
         if u < self.duty_cycle * lam {
             base
@@ -187,18 +188,26 @@ impl QpmSpec {
         }
         if let Some(p) = self.period {
             if !p.is_finite() || p <= 0.0 {
-                return Err(format!("qpm.Lambda_qpm (period) must be positive and finite (got {p})"));
+                return Err(format!(
+                    "qpm.Lambda_qpm (period) must be positive and finite (got {p})"
+                ));
             }
         }
         if self.axis.iter().any(|v| !v.is_finite()) {
             return Err("qpm.axis components must be finite".into());
         }
-        let nrm = (self.axis[0] * self.axis[0] + self.axis[1] * self.axis[1] + self.axis[2] * self.axis[2]).sqrt();
+        let nrm = (self.axis[0] * self.axis[0]
+            + self.axis[1] * self.axis[1]
+            + self.axis[2] * self.axis[2])
+            .sqrt();
         if nrm <= 1e-30 || !nrm.is_finite() {
             return Err("qpm.axis must be a non-zero vector".into());
         }
         if !self.duty_cycle.is_finite() || self.duty_cycle <= 0.0 || self.duty_cycle >= 1.0 {
-            return Err(format!("qpm.duty_cycle must lie strictly in (0, 1) (got {})", self.duty_cycle));
+            return Err(format!(
+                "qpm.duty_cycle must lie strictly in (0, 1) (got {})",
+                self.duty_cycle
+            ));
         }
         if !self.phase_offset.is_finite() {
             return Err("qpm.phase_offset must be finite".into());
@@ -243,7 +252,9 @@ impl QpmSpec {
         if !duty_cycle.is_finite() || duty_cycle <= 0.0 || duty_cycle >= 1.0 {
             return Err(s.err("duty_cycle", "duty_cycle must lie strictly between 0 and 1"));
         }
-        let phase_offset = s.quantity("phase_offset", Dim::Length, Some("m"))?.unwrap_or(0.0);
+        let phase_offset = s
+            .quantity("phase_offset", Dim::Length, Some("m"))?
+            .unwrap_or(0.0);
         if !phase_offset.is_finite() {
             return Err(s.err("phase_offset", "phase_offset must be finite"));
         }
@@ -271,7 +282,10 @@ impl QpmSpec {
             tbl.insert("duty_cycle".into(), toml::Value::Float(self.duty_cycle));
         }
         if self.phase_offset.abs() > 0.0 {
-            tbl.insert("phase_offset".into(), format!("{} m", self.phase_offset).into());
+            tbl.insert(
+                "phase_offset".into(),
+                format!("{} m", self.phase_offset).into(),
+            );
         }
     }
 }
@@ -292,7 +306,11 @@ pub struct Chi2 {
     pub d: [[f64; 6]; 3],
 }
 
-fn expand_chi2_named(pg: Option<PointGroup>, kleinman: bool, raw: &[[Option<f64>; 6]; 3]) -> [[f64; 6]; 3] {
+fn expand_chi2_named(
+    pg: Option<PointGroup>,
+    kleinman: bool,
+    raw: &[[Option<f64>; 6]; 3],
+) -> [[f64; 6]; 3] {
     let mut m = [[0.0; 6]; 3];
     for i in 0..3 {
         for j in 0..6 {
@@ -342,7 +360,10 @@ fn expand_chi2_named(pg: Option<PointGroup>, kleinman: bool, raw: &[[Option<f64>
             if raw[1][3].is_none() && m[0][4] != 0.0 {
                 m[1][3] = m[0][4];
             }
-            if matches!(pg, Some(PointGroup::C6 | PointGroup::C4)) && raw[1][4].is_none() && raw[0][3].is_some() {
+            if matches!(pg, Some(PointGroup::C6 | PointGroup::C4))
+                && raw[1][4].is_none()
+                && raw[0][3].is_some()
+            {
                 m[1][4] = -m[0][3];
             }
         }
@@ -522,7 +543,10 @@ pub fn validate_chi2_point_group(
                 pg.as_str(),
             )?;
             if (d[1][3] - d[0][4]).abs() > tol || (d[2][1] - d[2][0]).abs() > tol {
-                return Err(format!("point_group \"{}\" requires d24 = d15 and d32 = d31", pg.as_str()));
+                return Err(format!(
+                    "point_group \"{}\" requires d24 = d15 and d32 = d31",
+                    pg.as_str()
+                ));
             }
         }
         PointGroup::Td | PointGroup::T23 => {
@@ -547,7 +571,10 @@ pub fn validate_chi2_point_group(
                 pg.as_str(),
             )?;
             if (d[0][3] - d[1][4]).abs() > tol || (d[0][3] - d[2][5]).abs() > tol {
-                return Err(format!("point_group \"{}\" requires d14 = d25 = d36", pg.as_str()));
+                return Err(format!(
+                    "point_group \"{}\" requires d14 = d25 = d36",
+                    pg.as_str()
+                ));
             }
         }
         PointGroup::D2d => {
@@ -605,7 +632,10 @@ fn read_3x6_chi2(s: &Section, key: &str, tree: &Tree) -> Result<[[f64; 6]; 3], M
         return Err(s.err(key, "must be a 3x6 array (3 rows of 6 entries)"));
     };
     if rows.len() != 3 {
-        return Err(s.err(key, format!("expected 3 rows in 3x6 chi2 matrix, found {}", rows.len())));
+        return Err(s.err(
+            key,
+            format!("expected 3 rows in 3x6 chi2 matrix, found {}", rows.len()),
+        ));
     }
     let mut out = [[0.0; 6]; 3];
     for (i, r) in rows.iter().enumerate() {
@@ -613,7 +643,10 @@ fn read_3x6_chi2(s: &Section, key: &str, tree: &Tree) -> Result<[[f64; 6]; 3], M
             return Err(s.err(key, format!("row {} must be an array of 6 numbers", i + 1)));
         };
         if cols.len() != 6 {
-            return Err(s.err(key, format!("row {} has {} entries; expected 6", i + 1, cols.len())));
+            return Err(s.err(
+                key,
+                format!("row {} has {} entries; expected 6", i + 1, cols.len()),
+            ));
         }
         for (j, c) in cols.iter().enumerate() {
             let Tree::Num(v) = c else {
@@ -691,7 +724,10 @@ impl Chi2 {
         let unit_str = s.string("unit")?;
         let kleinman = s.bool("kleinman")?.unwrap_or(false);
         let broken_centrosymmetry = s.bool("broken_centrosymmetry")?.unwrap_or(parent_broken);
-        let nested_qpm = s.sub("qpm")?.map(|mut qs| QpmSpec::read(&mut qs)).transpose()?;
+        let nested_qpm = s
+            .sub("qpm")?
+            .map(|mut qs| QpmSpec::read(&mut qs))
+            .transpose()?;
 
         let mut known: Vec<String> = CHI2_KEYS.iter().map(|&k| k.to_string()).collect();
         for i in 1..=3 {
@@ -719,7 +755,10 @@ impl Chi2 {
                 }
             }
             if !any {
-                return Err(s.err("", "write matrix = [...] or named chi^(2) constants like d33, d31, d15, d22, d14"));
+                return Err(s.err(
+                    "",
+                    "write matrix = [...] or named chi^(2) constants like d33, d31, d15, d22, d14",
+                ));
             }
             expand_chi2_named(pg, kleinman, &raw)
         };
@@ -1020,12 +1059,16 @@ impl Chi3 {
         }
         if let Some(b) = self.beta_tpa {
             if b < 0.0 {
-                return Err(format!("chi3.beta_tpa must be non-negative (passive TPA), got {b}"));
+                return Err(format!(
+                    "chi3.beta_tpa must be non-negative (passive TPA), got {b}"
+                ));
             }
         }
         if let Some(s) = self.sigma_fca {
             if s < 0.0 {
-                return Err(format!("chi3.sigma_fca must be non-negative (passive FCA), got {s}"));
+                return Err(format!(
+                    "chi3.sigma_fca must be non-negative (passive FCA), got {s}"
+                ));
             }
         }
         if let Some(t) = self.tau_c {
@@ -1156,9 +1199,15 @@ impl Nonlinear {
         match self.t_range {
             Some([lo, hi]) => {
                 let (clamped, info) = clamp_temp_range(temperature_k, lo, hi);
-                CheckedTempEval { value: clamped, clamp: info }
+                CheckedTempEval {
+                    value: clamped,
+                    clamp: info,
+                }
             }
-            None => CheckedTempEval { value: temperature_k, clamp: None },
+            None => CheckedTempEval {
+                value: temperature_k,
+                clamp: None,
+            },
         }
     }
 
@@ -1176,8 +1225,10 @@ impl Nonlinear {
                 if v.len() != 2 {
                     return Err(s.err("T_range", "T_range must have 2 elements [T_min, T_max]"));
                 }
-                let t0 = super::units::to_si(v[0], &t_unit, Dim::Temperature).map_err(|m| s.err("T_range", m))?;
-                let t1 = super::units::to_si(v[1], &t_unit, Dim::Temperature).map_err(|m| s.err("T_range", m))?;
+                let t0 = super::units::to_si(v[0], &t_unit, Dim::Temperature)
+                    .map_err(|m| s.err("T_range", m))?;
+                let t1 = super::units::to_si(v[1], &t_unit, Dim::Temperature)
+                    .map_err(|m| s.err("T_range", m))?;
                 if !t0.is_finite() || !t1.is_finite() || t0 < 0.0 || t1 <= t0 {
                     return Err(s.err("T_range", "T_range must satisfy 0 <= T_min < T_max"));
                 }
@@ -1194,15 +1245,24 @@ impl Nonlinear {
             }
             None => (None, None),
         };
-        let chi3 = s.sub("chi3")?.map(|mut sub| Chi3::read(&mut sub)).transpose()?;
-        let top_qpm = s.sub("qpm")?.map(|mut sub| QpmSpec::read(&mut sub)).transpose()?;
+        let chi3 = s
+            .sub("chi3")?
+            .map(|mut sub| Chi3::read(&mut sub))
+            .transpose()?;
+        let top_qpm = s
+            .sub("qpm")?
+            .map(|mut sub| QpmSpec::read(&mut sub))
+            .transpose()?;
         if top_qpm.is_some() && nested_qpm.is_some() {
             return Err(s.err("qpm", "specify [nonlinear.qpm] in one place (not both [nonlinear.qpm] and [nonlinear.chi2.qpm])"));
         }
         let qpm = top_qpm.or(nested_qpm);
 
         if chi2.is_none() && chi3.is_none() {
-            return Err(s.err("", "[nonlinear] must define [nonlinear.chi2], [nonlinear.chi3], or both"));
+            return Err(s.err(
+                "",
+                "[nonlinear] must define [nonlinear.chi2], [nonlinear.chi3], or both",
+            ));
         }
         s.finish(NONLINEAR_KEYS)?;
         Ok(Self {
@@ -1258,9 +1318,20 @@ impl Nonlinear {
 /// for instantaneous real electric field `e_t = [Ex(t), Ey(t), Ez(t)]` ($\text{V/m}$), global-frame contracted
 /// $3 \times 6$ $d_{iJ}$ tensor ($\text{m/V}$, textbook Voigt), and local QPM poling sign `qpm_sign` (`+1` or `-1`).
 #[inline]
-pub fn eval_chi2_polarization_time(d_global: &[[f64; 6]; 3], qpm_sign: f64, e_t: [f64; 3]) -> [f64; 3] {
+pub fn eval_chi2_polarization_time(
+    d_global: &[[f64; 6]; 3],
+    qpm_sign: f64,
+    e_t: [f64; 3],
+) -> [f64; 3] {
     let [ex, ey, ez] = e_t;
-    let voigt_e2 = [ex * ex, ey * ey, ez * ez, 2.0 * ey * ez, 2.0 * ex * ez, 2.0 * ex * ey];
+    let voigt_e2 = [
+        ex * ex,
+        ey * ey,
+        ez * ez,
+        2.0 * ey * ez,
+        2.0 * ex * ez,
+        2.0 * ex * ey,
+    ];
     let pref = 2.0 * EPSILON_0 * qpm_sign;
     let mut p = [0.0; 3];
     for i in 0..3 {

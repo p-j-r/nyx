@@ -56,12 +56,18 @@ fn assert_invariants(src: &str, res: &HighlightResult) {
                 diag.message
             );
         }
-        assert!(!diag.message.is_empty(), "diagnostic message must not be empty");
+        assert!(
+            !diag.message.is_empty(),
+            "diagnostic message must not be empty"
+        );
     }
 }
 
 fn token_texts<'a>(src: &'a str, res: &HighlightResult) -> Vec<(&'a str, TokenClass)> {
-    res.spans.iter().map(|s| (&src[s.range.clone()], s.class)).collect()
+    res.spans
+        .iter()
+        .map(|s| (&src[s.range.clone()], s.class))
+        .collect()
 }
 
 fn classes_for(src: &str, res: &HighlightResult, needle: &str) -> Vec<TokenClass> {
@@ -74,9 +80,9 @@ fn classes_for(src: &str, res: &HighlightResult, needle: &str) -> Vec<TokenClass
 
 fn nth_class(src: &str, res: &HighlightResult, needle: &str, occurrence: usize) -> TokenClass {
     let matches = classes_for(src, res, needle);
-    *matches
-        .get(occurrence)
-        .unwrap_or_else(|| panic!("expected occurrence {occurrence} of `{needle}`, found {matches:?} in:\n{src}"))
+    *matches.get(occurrence).unwrap_or_else(|| {
+        panic!("expected occurrence {occurrence} of `{needle}`, found {matches:?} in:\n{src}")
+    })
 }
 
 fn sample_commands() -> HashSet<String> {
@@ -120,50 +126,137 @@ val = params["w"]
     let cmds = sample_commands();
     let res = highlight(src, Some(&cmds));
     assert_invariants(src, &res);
-    assert!(res.diagnostics.is_empty(), "unexpected diagnostics: {:?}", res.diagnostics);
+    assert!(
+        res.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        res.diagnostics
+    );
 
     // Module and function docstrings
-    assert_eq!(nth_class(src, &res, r#""""Waveguide cross-section sweep.""""#, 0), TokenClass::Docstring);
-    assert_eq!(nth_class(src, &res, r#""""Compute electric field energy density.""""#, 0), TokenClass::Docstring);
+    assert_eq!(
+        nth_class(src, &res, r#""""Waveguide cross-section sweep.""""#, 0),
+        TokenClass::Docstring
+    );
+    assert_eq!(
+        nth_class(
+            src,
+            &res,
+            r#""""Compute electric field energy density.""""#,
+            0
+        ),
+        TokenClass::Docstring
+    );
 
     // Comments
-    assert_eq!(nth_class(src, &res, "# Constants and parameters", 0), TokenClass::Comment);
+    assert_eq!(
+        nth_class(src, &res, "# Constants and parameters", 0),
+        TokenClass::Comment
+    );
 
     // Constants vs single-letter variable
-    assert_eq!(classes_for(src, &res, "C0"), vec![TokenClass::Constant, TokenClass::Constant]);
-    assert_eq!(classes_for(src, &res, "LAMBDA"), vec![TokenClass::Constant, TokenClass::Constant]);
+    assert_eq!(
+        classes_for(src, &res, "C0"),
+        vec![TokenClass::Constant, TokenClass::Constant]
+    );
+    assert_eq!(
+        classes_for(src, &res, "LAMBDA"),
+        vec![TokenClass::Constant, TokenClass::Constant]
+    );
     assert_eq!(classes_for(src, &res, "E"), vec![TokenClass::Variable]);
 
     // Nyx namespace and valid commands
-    assert!(classes_for(src, &res, "nyx").iter().all(|&c| c == TokenClass::NyxNamespace));
-    assert_eq!(classes_for(src, &res, "aio"), vec![TokenClass::NyxNamespace]);
-    assert_eq!(classes_for(src, &res, "params"), vec![TokenClass::NyxNamespace]);
-    assert_eq!(classes_for(src, &res, "project_new"), vec![TokenClass::NyxCommand]);
-    assert_eq!(classes_for(src, &res, "set_param"), vec![TokenClass::NyxCommand]);
-    assert_eq!(classes_for(src, &res, "add_physics"), vec![TokenClass::NyxCommand]);
-    assert_eq!(classes_for(src, &res, "integrate"), vec![TokenClass::NyxCommand]);
+    assert!(classes_for(src, &res, "nyx")
+        .iter()
+        .all(|&c| c == TokenClass::NyxNamespace));
+    assert_eq!(
+        classes_for(src, &res, "aio"),
+        vec![TokenClass::NyxNamespace]
+    );
+    assert_eq!(
+        classes_for(src, &res, "params"),
+        vec![TokenClass::NyxNamespace]
+    );
+    assert_eq!(
+        classes_for(src, &res, "project_new"),
+        vec![TokenClass::NyxCommand]
+    );
+    assert_eq!(
+        classes_for(src, &res, "set_param"),
+        vec![TokenClass::NyxCommand]
+    );
+    assert_eq!(
+        classes_for(src, &res, "add_physics"),
+        vec![TokenClass::NyxCommand]
+    );
+    assert_eq!(
+        classes_for(src, &res, "integrate"),
+        vec![TokenClass::NyxCommand]
+    );
     assert_eq!(classes_for(src, &res, "call"), vec![TokenClass::NyxCommand]);
-    assert_eq!(classes_for(src, &res, "solve_run"), vec![TokenClass::NyxCommand]);
+    assert_eq!(
+        classes_for(src, &res, "solve_run"),
+        vec![TokenClass::NyxCommand]
+    );
 
     // Keyword arguments
     assert_eq!(classes_for(src, &res, "dim"), vec![TokenClass::KeywordArg]);
-    assert_eq!(classes_for(src, &res, "title"), vec![TokenClass::KeywordArg]);
-    assert_eq!(classes_for(src, &res, "study_params"), vec![TokenClass::KeywordArg]);
+    assert_eq!(
+        classes_for(src, &res, "title"),
+        vec![TokenClass::KeywordArg]
+    );
+    assert_eq!(
+        classes_for(src, &res, "study_params"),
+        vec![TokenClass::KeywordArg]
+    );
     assert_eq!(classes_for(src, &res, "expr"), vec![TokenClass::KeywordArg]);
-    assert_eq!(classes_for(src, &res, "wait"), vec![TokenClass::KeywordArg, TokenClass::KeywordArg]);
+    assert_eq!(
+        classes_for(src, &res, "wait"),
+        vec![TokenClass::KeywordArg, TokenClass::KeywordArg]
+    );
 
     // Function def, parameters, local var, property, Nyx builtins
-    assert_eq!(nth_class(src, &res, "energy_density", 0), TokenClass::FunctionDef);
-    assert_eq!(nth_class(src, &res, "energy_density", 1), TokenClass::Variable);
-    assert_eq!(classes_for(src, &res, "p"), vec![TokenClass::Parameter, TokenClass::Parameter, TokenClass::Parameter]);
-    assert_eq!(classes_for(src, &res, "scale"), vec![TokenClass::Parameter, TokenClass::Parameter]);
-    assert_eq!(classes_for(src, &res, "e"), vec![TokenClass::Variable, TokenClass::Variable]);
+    assert_eq!(
+        nth_class(src, &res, "energy_density", 0),
+        TokenClass::FunctionDef
+    );
+    assert_eq!(
+        nth_class(src, &res, "energy_density", 1),
+        TokenClass::Variable
+    );
+    assert_eq!(
+        classes_for(src, &res, "p"),
+        vec![
+            TokenClass::Parameter,
+            TokenClass::Parameter,
+            TokenClass::Parameter
+        ]
+    );
+    assert_eq!(
+        classes_for(src, &res, "scale"),
+        vec![TokenClass::Parameter, TokenClass::Parameter]
+    );
+    assert_eq!(
+        classes_for(src, &res, "e"),
+        vec![TokenClass::Variable, TokenClass::Variable]
+    );
     assert_eq!(classes_for(src, &res, "x"), vec![TokenClass::Property]);
-    assert_eq!(classes_for(src, &res, "where"), vec![TokenClass::NyxBuiltin]);
+    assert_eq!(
+        classes_for(src, &res, "where"),
+        vec![TokenClass::NyxBuiltin]
+    );
     assert_eq!(classes_for(src, &res, "lt"), vec![TokenClass::NyxBuiltin]);
-    assert_eq!(classes_for(src, &res, "material"), vec![TokenClass::NyxBuiltin]);
-    assert_eq!(classes_for(src, &res, "region"), vec![TokenClass::NyxBuiltin]);
-    assert_eq!(classes_for(src, &res, "norm2"), vec![TokenClass::NyxBuiltin]);
+    assert_eq!(
+        classes_for(src, &res, "material"),
+        vec![TokenClass::NyxBuiltin]
+    );
+    assert_eq!(
+        classes_for(src, &res, "region"),
+        vec![TokenClass::NyxBuiltin]
+    );
+    assert_eq!(
+        classes_for(src, &res, "norm2"),
+        vec![TokenClass::NyxBuiltin]
+    );
 
     // Singletons
     assert_eq!(classes_for(src, &res, "True"), vec![TokenClass::Singleton]);
@@ -201,10 +294,17 @@ def caller():
     // `region` assigned locally -> Variable, while kwarg `region=` -> KeywordArg
     assert_eq!(
         classes_for(src, &res, "region"),
-        vec![TokenClass::Variable, TokenClass::KeywordArg, TokenClass::Variable]
+        vec![
+            TokenClass::Variable,
+            TokenClass::KeywordArg,
+            TokenClass::Variable
+        ]
     );
     // `material=` is KeywordArg
-    assert_eq!(classes_for(src, &res, "material"), vec![TokenClass::KeywordArg]);
+    assert_eq!(
+        classes_for(src, &res, "material"),
+        vec![TokenClass::KeywordArg]
+    );
 
     // `step` is bound in module scope by `for step in range(5)` -> Variable everywhere at module scope,
     // and in `caller()` module-level `step` shadows NyxBuiltin so `step(1.0)` is FunctionCall!
@@ -215,8 +315,14 @@ def caller():
     assert_eq!(nth_class(src, &res, "step", 4), TokenClass::FunctionCall);
 
     // Builtin functions
-    assert_eq!(classes_for(src, &res, "range"), vec![TokenClass::BuiltinFunction, TokenClass::BuiltinFunction]);
-    assert_eq!(classes_for(src, &res, "print"), vec![TokenClass::BuiltinFunction]);
+    assert_eq!(
+        classes_for(src, &res, "range"),
+        vec![TokenClass::BuiltinFunction, TokenClass::BuiltinFunction]
+    );
+    assert_eq!(
+        classes_for(src, &res, "print"),
+        vec![TokenClass::BuiltinFunction]
+    );
     // Unshadowed NyxBuiltin
     assert_eq!(classes_for(src, &res, "sqrt"), vec![TokenClass::NyxBuiltin]);
 
@@ -242,7 +348,11 @@ y = step(1.5)
     assert_invariants(src, &res);
     assert_eq!(
         classes_for(src, &res, "step"),
-        vec![TokenClass::Variable, TokenClass::Variable, TokenClass::NyxBuiltin]
+        vec![
+            TokenClass::Variable,
+            TokenClass::Variable,
+            TokenClass::NyxBuiltin
+        ]
     );
 }
 
@@ -260,10 +370,22 @@ h = nyx.not_a_cmd
     assert_invariants(src, &res);
 
     assert_eq!(classes_for(src, &res, "bogus_cmd"), vec![TokenClass::Error]);
-    assert_eq!(classes_for(src, &res, "also_bogus"), vec![TokenClass::Error]);
-    assert_eq!(classes_for(src, &res, "project_new"), vec![TokenClass::NyxCommand]);
-    assert_eq!(classes_for(src, &res, "aio"), vec![TokenClass::NyxNamespace, TokenClass::NyxNamespace]);
-    assert_eq!(classes_for(src, &res, "not_a_cmd"), vec![TokenClass::Property]);
+    assert_eq!(
+        classes_for(src, &res, "also_bogus"),
+        vec![TokenClass::Error]
+    );
+    assert_eq!(
+        classes_for(src, &res, "project_new"),
+        vec![TokenClass::NyxCommand]
+    );
+    assert_eq!(
+        classes_for(src, &res, "aio"),
+        vec![TokenClass::NyxNamespace, TokenClass::NyxNamespace]
+    );
+    assert_eq!(
+        classes_for(src, &res, "not_a_cmd"),
+        vec![TokenClass::Property]
+    );
 
     assert_eq!(res.diagnostics.len(), 2);
     assert_eq!(&src[res.diagnostics[0].range.clone()], "bogus_cmd");
@@ -274,7 +396,10 @@ h = nyx.not_a_cmd
     // Without catalog, unknown commands are treated as NyxCommand with no unknown-command diagnostics
     let res_no_cat = highlight(src, None);
     assert_invariants(src, &res_no_cat);
-    assert_eq!(classes_for(src, &res_no_cat, "bogus_cmd"), vec![TokenClass::NyxCommand]);
+    assert_eq!(
+        classes_for(src, &res_no_cat, "bogus_cmd"),
+        vec![TokenClass::NyxCommand]
+    );
     assert!(res_no_cat.diagnostics.is_empty());
 }
 
@@ -297,25 +422,64 @@ class Solver:
     assert_invariants(src, &res);
     assert!(res.diagnostics.is_empty());
 
-    assert_eq!(classes_for(src, &res, "@"), vec![TokenClass::Decorator, TokenClass::Decorator]);
-    assert_eq!(classes_for(src, &res, "my_decorator"), vec![TokenClass::Decorator]);
+    assert_eq!(
+        classes_for(src, &res, "@"),
+        vec![TokenClass::Decorator, TokenClass::Decorator]
+    );
+    assert_eq!(
+        classes_for(src, &res, "my_decorator"),
+        vec![TokenClass::Decorator]
+    );
     assert_eq!(classes_for(src, &res, "pkg"), vec![TokenClass::Decorator]);
-    assert_eq!(classes_for(src, &res, "trace_wrap"), vec![TokenClass::Decorator]);
-    assert_eq!(classes_for(src, &res, "label"), vec![TokenClass::KeywordArg]);
+    assert_eq!(
+        classes_for(src, &res, "trace_wrap"),
+        vec![TokenClass::Decorator]
+    );
+    assert_eq!(
+        classes_for(src, &res, "label"),
+        vec![TokenClass::KeywordArg]
+    );
     assert_eq!(classes_for(src, &res, "Solver"), vec![TokenClass::ClassDef]);
-    assert_eq!(nth_class(src, &res, r#""""Custom solver helper.""""#, 0), TokenClass::Docstring);
+    assert_eq!(
+        nth_class(src, &res, r#""""Custom solver helper.""""#, 0),
+        TokenClass::Docstring
+    );
     assert_eq!(classes_for(src, &res, "run"), vec![TokenClass::FunctionDef]);
     assert_eq!(classes_for(src, &res, "self"), vec![TokenClass::Parameter]);
-    assert_eq!(classes_for(src, &res, "float"), vec![TokenClass::BuiltinType]);
-    assert_eq!(classes_for(src, &res, "int"), vec![TokenClass::BuiltinType, TokenClass::BuiltinType]);
-    assert_eq!(classes_for(src, &res, "list"), vec![TokenClass::BuiltinType]);
+    assert_eq!(
+        classes_for(src, &res, "float"),
+        vec![TokenClass::BuiltinType]
+    );
+    assert_eq!(
+        classes_for(src, &res, "int"),
+        vec![TokenClass::BuiltinType, TokenClass::BuiltinType]
+    );
+    assert_eq!(
+        classes_for(src, &res, "list"),
+        vec![TokenClass::BuiltinType]
+    );
     assert_eq!(classes_for(src, &res, "str"), vec![TokenClass::BuiltinType]);
-    assert_eq!(classes_for(src, &res, "ValueError"), vec![TokenClass::BuiltinType]);
-    assert_eq!(classes_for(src, &res, "RuntimeError"), vec![TokenClass::BuiltinType]);
+    assert_eq!(
+        classes_for(src, &res, "ValueError"),
+        vec![TokenClass::BuiltinType]
+    );
+    assert_eq!(
+        classes_for(src, &res, "RuntimeError"),
+        vec![TokenClass::BuiltinType]
+    );
     assert_eq!(classes_for(src, &res, "None"), vec![TokenClass::Singleton]);
-    assert_eq!(classes_for(src, &res, "a"), vec![TokenClass::Parameter, TokenClass::Parameter]);
-    assert_eq!(classes_for(src, &res, "b"), vec![TokenClass::Parameter, TokenClass::Parameter]);
-    assert_eq!(classes_for(src, &res, "index"), vec![TokenClass::FunctionCall]);
+    assert_eq!(
+        classes_for(src, &res, "a"),
+        vec![TokenClass::Parameter, TokenClass::Parameter]
+    );
+    assert_eq!(
+        classes_for(src, &res, "b"),
+        vec![TokenClass::Parameter, TokenClass::Parameter]
+    );
+    assert_eq!(
+        classes_for(src, &res, "index"),
+        vec![TokenClass::FunctionCall]
+    );
     assert_eq!(nth_class(src, &res, "fn", 0), TokenClass::Variable);
     assert_eq!(nth_class(src, &res, "fn", 1), TokenClass::FunctionCall);
 }
@@ -330,18 +494,36 @@ def fmt(n_eff, mode):
     assert_invariants(src, &res);
     assert!(res.diagnostics.is_empty());
 
-    assert_eq!(classes_for(src, &res, "mode"), vec![TokenClass::Parameter, TokenClass::Parameter]);
+    assert_eq!(
+        classes_for(src, &res, "mode"),
+        vec![TokenClass::Parameter, TokenClass::Parameter]
+    );
     assert_eq!(
         classes_for(src, &res, "n_eff"),
-        vec![TokenClass::Parameter, TokenClass::Parameter, TokenClass::Parameter]
+        vec![
+            TokenClass::Parameter,
+            TokenClass::Parameter,
+            TokenClass::Parameter
+        ]
     );
-    assert_eq!(classes_for(src, &res, "abs"), vec![TokenClass::BuiltinFunction]);
+    assert_eq!(
+        classes_for(src, &res, "abs"),
+        vec![TokenClass::BuiltinFunction]
+    );
 
     let toks = token_texts(src, &res);
-    assert!(toks.iter().any(|&(t, c)| t == "f\"" && c == TokenClass::String));
-    assert!(toks.iter().any(|&(t, c)| t == "mode " && c == TokenClass::String));
-    assert!(toks.iter().any(|&(t, c)| t == "{" && c == TokenClass::Punctuation));
-    assert!(toks.iter().any(|&(t, c)| t == "}" && c == TokenClass::Punctuation));
+    assert!(toks
+        .iter()
+        .any(|&(t, c)| t == "f\"" && c == TokenClass::String));
+    assert!(toks
+        .iter()
+        .any(|&(t, c)| t == "mode " && c == TokenClass::String));
+    assert!(toks
+        .iter()
+        .any(|&(t, c)| t == "{" && c == TokenClass::Punctuation));
+    assert!(toks
+        .iter()
+        .any(|&(t, c)| t == "}" && c == TokenClass::Punctuation));
 }
 
 #[test]
@@ -359,7 +541,11 @@ match match:
 
     assert_eq!(
         classes_for(src, &res, "match"),
-        vec![TokenClass::Variable, TokenClass::Keyword, TokenClass::Variable]
+        vec![
+            TokenClass::Variable,
+            TokenClass::Keyword,
+            TokenClass::Variable
+        ]
     );
     assert_eq!(
         classes_for(src, &res, "case"),
@@ -427,7 +613,10 @@ fn utf8_bom_shifts_all_span_and_diagnostic_offsets() {
 
     // Every span must slice to the exact expected token directly in `src` (not off by 3 bytes!)
     assert_eq!(nth_class(src, &res, "nyx", 0), TokenClass::NyxNamespace);
-    assert_eq!(nth_class(src, &res, "project_new", 0), TokenClass::NyxCommand);
+    assert_eq!(
+        nth_class(src, &res, "project_new", 0),
+        TokenClass::NyxCommand
+    );
     assert_eq!(nth_class(src, &res, "dim", 0), TokenClass::KeywordArg);
     assert_eq!(nth_class(src, &res, "2", 0), TokenClass::Number);
     assert_eq!(nth_class(src, &res, "bogus", 0), TokenClass::Error);
@@ -437,7 +626,10 @@ fn utf8_bom_shifts_all_span_and_diagnostic_offsets() {
     assert_eq!(&src[res.spans[0].range.clone()], "nyx");
 
     // Diagnostics include both unknown command `bogus` and unclosed `(` with exact BOM-shifted slices
-    assert!(res.diagnostics.iter().any(|d| &src[d.range.clone()] == "bogus"));
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| &src[d.range.clone()] == "bogus"));
     assert!(res.diagnostics.len() >= 2);
 }
 
@@ -447,7 +639,10 @@ fn unicode_comments_strings_and_identifiers() {
     let res = highlight(src, None);
     assert_invariants(src, &res);
 
-    assert_eq!(nth_class(src, &res, "# λ = 1.55 µm — Si waveguide", 0), TokenClass::Comment);
+    assert_eq!(
+        nth_class(src, &res, "# λ = 1.55 µm — Si waveguide", 0),
+        TokenClass::Comment
+    );
     assert_eq!(nth_class(src, &res, "λ", 0), TokenClass::Variable);
     assert_eq!(nth_class(src, &res, "1.55e-6", 0), TokenClass::Number);
     assert_eq!(nth_class(src, &res, "ε_r", 0), TokenClass::Variable);

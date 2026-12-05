@@ -96,7 +96,12 @@ pub struct Tolerances {
 
 impl Default for Tolerances {
     fn default() -> Self {
-        Self { rtol: 1e-5, atol: 1e-50, dtol: 1e4, max_it: 10_000 }
+        Self {
+            rtol: 1e-5,
+            atol: 1e-50,
+            dtol: 1e4,
+            max_it: 10_000,
+        }
     }
 }
 
@@ -110,7 +115,11 @@ pub(crate) struct ConvTest {
 
 impl ConvTest {
     pub(crate) fn new(tol: Tolerances) -> Self {
-        Self { tol, rnorm0: 0.0, ttol: 0.0 }
+        Self {
+            tol,
+            rnorm0: 0.0,
+            ttol: 0.0,
+        }
     }
     pub(crate) fn set_reference(&mut self, rnorm0: f64) {
         self.rnorm0 = rnorm0;
@@ -123,7 +132,11 @@ impl ConvTest {
         if !rnorm.is_finite() {
             Some(ConvergedReason::DivergedNanOrInf)
         } else if rnorm <= self.ttol {
-            Some(if rnorm < self.tol.atol { ConvergedReason::Atol } else { ConvergedReason::Rtol })
+            Some(if rnorm < self.tol.atol {
+                ConvergedReason::Atol
+            } else {
+                ConvergedReason::Rtol
+            })
         } else if rnorm >= self.tol.dtol * self.rnorm0 {
             Some(ConvergedReason::DivergedDtol)
         } else {

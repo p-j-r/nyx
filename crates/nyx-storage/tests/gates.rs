@@ -279,9 +279,7 @@ fn build_portable_v3_ems_summary() -> nyx_storage::NyxV3Summary {
     // 2x2 unit square split into 2 Triangle_6 cells (9 global nodes in P2):
     // Vertices: 0:(0,0), 1:(1,0), 2:(1,1), 3:(0,1)
     // Edge midpoints: 4:(0.5,0), 5:(0.5,0.5), 6:(0,0.5), 7:(1,0.5), 8:(0.5,1)
-    let pts = vec![
-        0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.5, 0.0, 0.5, 0.5, 0.0, 0.5, 1.0, 0.5, 0.5, 1.0,
-    ];
+    let pts = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.5, 0.0, 0.5, 0.5, 0.0, 0.5, 1.0, 0.5, 0.5, 1.0];
     let cells = vec![0u32, 1, 2, 4, 7, 5, 0, 2, 3, 5, 8, 6];
     let n_cells = 2usize;
     let nloc = 6usize;
@@ -304,10 +302,8 @@ fn build_portable_v3_ems_summary() -> nyx_storage::NyxV3Summary {
         let mut viz_fields = BTreeMap::new();
         let e_mag: Vec<f64> = (0..n_pts).map(|i| 1.0 + (k as f64) * 0.25 + (i as f64) * 0.05).collect();
         let re_ex: Vec<f64> = (0..n_pts).map(|i| 0.5 + (k as f64) * 0.1 + (i as f64) * 0.02).collect();
-        fields.insert(
-            "00_|E|".to_string(),
-            ("|E|".to_string(), "V/m".to_string(), "[\"|\"]".to_string(), e_mag.clone()),
-        );
+        fields
+            .insert("00_|E|".to_string(), ("|E|".to_string(), "V/m".to_string(), "[\"|\"]".to_string(), e_mag.clone()));
         fields.insert(
             "01_Re Ex".to_string(),
             ("Re Ex".to_string(), "V/m".to_string(), "[\"x\"]".to_string(), re_ex.clone()),
@@ -494,7 +490,9 @@ fn gate2_ec01_real_nyx2_benches_read_parity_0_ulp() -> Result<()> {
 
     // 2. Optional external developer benchmarks (`NYX_EXTERNAL_BENCH_DIR`), cross-checked vs `h5py` if present.
     if external_bench_dir().is_none() && std::env::var_os("NYX_REQUIRE_EXTERNAL_BENCH").is_some() {
-        bail!("NYX_REQUIRE_EXTERNAL_BENCH=1 requires NYX_EXTERNAL_BENCH_DIR to point to an existing benchmark directory");
+        bail!(
+            "NYX_REQUIRE_EXTERNAL_BENCH=1 requires NYX_EXTERNAL_BENCH_DIR to point to an existing benchmark directory"
+        );
     }
     if let Some(bench_dir) = external_bench_dir() {
         let bench_files = [
@@ -2388,7 +2386,8 @@ fn gate5_ec11_untrusted_fuzz_and_ec12_sos_brillouin_physics_invariant() -> Resul
     assert!(budget_res.is_err(), "ReadBudgetConfig must reject dataset exceeding max_dataset_bytes");
 
     let mutations = generate_10k_mutations(&[seed1, seed2]);
-    let fuzz_budget = ReadBudgetConfig { max_dataset_bytes: 16 * 1024 * 1024, max_group_depth: 24, ..ReadBudgetConfig::default() };
+    let fuzz_budget =
+        ReadBudgetConfig { max_dataset_bytes: 16 * 1024 * 1024, max_group_depth: 24, ..ReadBudgetConfig::default() };
     let panics: Vec<usize> = mutations
         .par_iter()
         .enumerate()
@@ -2567,7 +2566,11 @@ fn gate5_ec11_untrusted_fuzz_and_ec12_sos_brillouin_physics_invariant() -> Resul
             project_bytes: b"{}".to_vec(),
             mesh_cell_labels: vec![1; n_tri],
             mesh_cells_shape: [n_tri, 4],
-            mesh_cells: (0..n_tri).flat_map(|t| [tet10_cells[t * 10], tet10_cells[t * 10 + 1], tet10_cells[t * 10 + 2], tet10_cells[t * 10 + 3]]).collect(),
+            mesh_cells: (0..n_tri)
+                .flat_map(|t| {
+                    [tet10_cells[t * 10], tet10_cells[t * 10 + 1], tet10_cells[t * 10 + 2], tet10_cells[t * 10 + 3]]
+                })
+                .collect(),
             mesh_facet_labels: vec![1; n_tri],
             mesh_facets_shape: [n_tri, 3],
             mesh_facets: tris.iter().flatten().map(|&v| v as u32).collect(),
@@ -2605,8 +2608,7 @@ fn gate5_ec11_untrusted_fuzz_and_ec12_sos_brillouin_physics_invariant() -> Resul
     write_portable_brillouin_pair(&synth_ems_path, &synth_sms_path)?;
     let synth_ems =
         PreparedEmsMode2D::from_raw(&load_ems_mode_2d(&synth_ems_path, 0)?, "strip", 2.0e-6, 2.0e-6, 1.6e-6);
-    let synth_sms =
-        PreparedSmsSlice2D::from_raw(&load_sms_mode(&synth_sms_path, 0)?, "strip", 2.0e-6, 2.0e-6, 1.6e-6);
+    let synth_sms = PreparedSmsSlice2D::from_raw(&load_sms_mode(&synth_sms_path, 0)?, "strip", 2.0e-6, 2.0e-6, 1.6e-6);
     let q_strip = 2.0 * (2.0 * PI / WL0) * 2.894656;
     let synth_bsbs = compute_brillouin_overlap(
         &synth_ems,
@@ -2641,8 +2643,8 @@ fn gate5_ec11_untrusted_fuzz_and_ec12_sos_brillouin_physics_invariant() -> Resul
         "100",
         false,
     );
-    let mut rel_err = (synth_bsbs_reloaded.gb_qm1000_vg - synth_bsbs.gb_qm1000_vg).abs()
-        / synth_bsbs.gb_qm1000_vg.abs();
+    let mut rel_err =
+        (synth_bsbs_reloaded.gb_qm1000_vg - synth_bsbs.gb_qm1000_vg).abs() / synth_bsbs.gb_qm1000_vg.abs();
     if rel_err > 1e-15 {
         bail!("Synthetic Brillouin overlap relative error after write->read {:.3e} > 1e-15", rel_err);
     }
@@ -2669,10 +2671,8 @@ fn gate5_ec11_untrusted_fuzz_and_ec12_sos_brillouin_physics_invariant() -> Resul
         let ems_rib = PreparedEmsMode2D::from_raw(&load_ems_mode_2d(&p_rib_2d, 0)?, "rib", 2.0e-6, 2.0e-6, 1.6e-6);
         let ems_te0 =
             PreparedEmsMode2D::from_raw(&load_ems_mode_2d(&p_coupled_2d, 0)?, "strip", 2.0e-6, 2.0e-6, 1.2e-6);
-        let sms_m1 =
-            PreparedSmsSlice2D::from_raw(&load_sms_mode(&p_mech_3d, 0)?, "strip", 1.6e-6, 1.6e-6, 0.5e-6);
-        let sms_a1 =
-            PreparedSmsSlice2D::from_raw(&load_sms_mode(&p_coupled_2d, 4)?, "strip", 2.0e-6, 2.0e-6, 1.2e-6);
+        let sms_m1 = PreparedSmsSlice2D::from_raw(&load_sms_mode(&p_mech_3d, 0)?, "strip", 1.6e-6, 1.6e-6, 0.5e-6);
+        let sms_a1 = PreparedSmsSlice2D::from_raw(&load_sms_mode(&p_coupled_2d, 4)?, "strip", 2.0e-6, 2.0e-6, 1.2e-6);
 
         let bsbs = compute_brillouin_overlap(
             &ems_strip,
@@ -2687,16 +2687,7 @@ fn gate5_ec11_untrusted_fuzz_and_ec12_sos_brillouin_physics_invariant() -> Resul
             false,
         );
         let fsbs = compute_brillouin_overlap(
-            &ems_te0,
-            &ems_te0,
-            &sms_a1,
-            5.001021e9,
-            0.0,
-            2.894656,
-            3.936293,
-            false,
-            "100",
-            true,
+            &ems_te0, &ems_te0, &sms_a1, 5.001021e9, 0.0, 2.894656, 3.936293, false, "100", true,
         );
         let rib_bsbs = compute_brillouin_overlap(
             &ems_rib,

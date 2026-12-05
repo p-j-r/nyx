@@ -42,7 +42,6 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     parts.into_iter().sum()
 }
 
-
 #[derive(Clone, Debug)]
 pub struct EigOpts {
     /// relative residual `|OP x - nu x| / |nu x|` required of every returned pair
@@ -55,7 +54,11 @@ pub struct EigOpts {
 
 impl Default for EigOpts {
     fn default() -> Self {
-        EigOpts { tol: 1e-10, max_dim: 0, block: 0 }
+        EigOpts {
+            tol: 1e-10,
+            max_dim: 0,
+            block: 0,
+        }
     }
 }
 
@@ -92,7 +95,11 @@ impl Rng {
 }
 
 fn max_dim_for(n: usize, nev: usize, opts: &EigOpts) -> usize {
-    let cap = if opts.max_dim > 0 { opts.max_dim } else { (60_000_000 / n.max(1)).clamp(4 * nev + 24, 600) };
+    let cap = if opts.max_dim > 0 {
+        opts.max_dim
+    } else {
+        (60_000_000 / n.max(1)).clamp(4 * nev + 24, 600)
+    };
     cap.min(n)
 }
 
@@ -148,7 +155,13 @@ fn par_subtract(w: &mut [f64], vs: &[Vec<f64>], coef: &[f64]) {
 /// General real pencil `A x = lambda B x` with real eigenvalues wanted (A - sigma B must be
 /// nonsingular), nearest to the real shift `sigma`. Eigenpairs whose Ritz value is complex are
 /// skipped. Used for the (indefinite) mode-analysis pencil.
-pub fn eigs_general(a: &Csr, b: &Csr, sigma: f64, nev: usize, opts: &EigOpts) -> Result<EigPairs, String> {
+pub fn eigs_general(
+    a: &Csr,
+    b: &Csr,
+    sigma: f64,
+    nev: usize,
+    opts: &EigOpts,
+) -> Result<EigPairs, String> {
     let n = a.nrows();
     if nev == 0 || nev >= n {
         return Err("number of eigenvalues must be between 1 and n-1".into());
@@ -156,7 +169,11 @@ pub fn eigs_general(a: &Csr, b: &Csr, sigma: f64, nev: usize, opts: &EigOpts) ->
     let shifted = a.add_scaled(b, -sigma);
     let mut solver = DirectSolver::new(&shifted, false)?;
     solver.set_shift_invert_pencil(true);
-    let p = if opts.block > 0 { opts.block } else { nev.min(8) };
+    let p = if opts.block > 0 {
+        opts.block
+    } else {
+        nev.min(8)
+    };
     // a warm start (P5b): the previous solve's modes are the first block, all of them
     let ticket = crate::warm::begin("arnoldi_real", n, nev);
     let warm_cols: Option<Vec<f64>> = ticket.as_ref().and_then(|t| t.start_columns::<f64>());
@@ -167,7 +184,9 @@ pub fn eigs_general(a: &Csr, b: &Csr, sigma: f64, nev: usize, opts: &EigOpts) ->
     let mut ov: Vec<Vec<f64>> = Vec::new();
     let mut h: Vec<Vec<f64>> = Vec::new(); // h[i][j] = v_i . (OP v_j)
     let mut rng = Rng(0xD1B54A32D192ED03);
-    let mut cand: Vec<Vec<f64>> = (0..p).map(|_| (0..n).map(|_| rng.next()).collect()).collect();
+    let mut cand: Vec<Vec<f64>> = (0..p)
+        .map(|_| (0..n).map(|_| rng.next()).collect())
+        .collect();
     if let Some(w) = &warm_cols {
         for (c, prev) in cand.iter_mut().zip(w.chunks(n)) {
             c.copy_from_slice(prev);
@@ -186,10 +205,18 @@ pub fn eigs_general(a: &Csr, b: &Csr, sigma: f64, nev: usize, opts: &EigOpts) ->
             let ax_n = dot(&ax, &ax).sqrt();
             let bx_n = dot(&bx, &bx).sqrt();
             let x_n = dot(vec, vec).sqrt();
-            let r2: f64 = ax.iter().zip(&bx).map(|(&ai, &bi)| (ai - lam * bi).powi(2)).sum();
+            let r2: f64 = ax
+                .iter()
+                .zip(&bx)
+                .map(|(&ai, &bi)| (ai - lam * bi).powi(2))
+                .sum();
             let vec_denom = ax_n + lam.abs() * bx_n;
             let rg_scale = (a_fro + lam.abs() * b_fro) * x_n;
-            let denom = if vec_denom < 1e-10 * rg_scale { rg_scale + 1e-30 } else { vec_denom + 1e-30 };
+            let denom = if vec_denom < 1e-10 * rg_scale {
+                rg_scale + 1e-30
+            } else {
+                vec_denom + 1e-30
+            };
             out.residuals.push(r2.sqrt() / denom);
         }
     };
@@ -252,7 +279,10 @@ pub fn eigs_general(a: &Csr, b: &Csr, sigma: f64, nev: usize, opts: &EigOpts) ->
             let row = par_dots(&ov[..before], &v[i]);
             h[i][..before].copy_from_slice(&row[..before]);
         }
-        let flat: Vec<f64> = (0..e).flat_map(|i| (0..e).map(move |j| (i, j))).map(|(i, j)| h[i][j]).collect();
+        let flat: Vec<f64> = (0..e)
+            .flat_map(|i| (0..e).map(move |j| (i, j)))
+            .map(|(i, j)| h[i][j])
+            .collect();
         let ritz = eig_general(&flat, e)?;
         let mut idx: Vec<usize> = (0..e).collect();
         idx.sort_by(|&a, &b| {
@@ -281,7 +311,8 @@ pub fn eigs_general(a: &Csr, b: &Csr, sigma: f64, nev: usize, opts: &EigOpts) ->
             if im.abs() > 10.0 * opts.tol * re.hypot(im) {
                 if considered < nev + 2 {
                     // a genuine complex pair is a wanted mode only if it has converged; an unconverged one is a Ritz artefact, skipped
-                    let (yr, yi): (Vec<f64>, Vec<f64>) = ritz[k].vector.iter().map(|z| (z.0, z.1)).unzip();
+                    let (yr, yi): (Vec<f64>, Vec<f64>) =
+                        ritz[k].vector.iter().map(|z| (z.0, z.1)).unzip();
                     let (xr, xi) = (par_combine(&v[..e], &yr, n), par_combine(&v[..e], &yi, n));
                     let (our, oui) = (par_combine(&ov[..e], &yr, n), par_combine(&ov[..e], &yi, n));
                     let (mut rr, mut ri) = (0.0, 0.0);
@@ -302,7 +333,17 @@ pub fn eigs_general(a: &Csr, b: &Csr, sigma: f64, nev: usize, opts: &EigOpts) ->
                 continue;
             }
             // rotate the eigenvector to be real
-            let big = ritz[k].vector.iter().cloned().fold((0.0f64, 0.0f64), |m, z| if z.0.hypot(z.1) > m.0.hypot(m.1) { z } else { m });
+            let big = ritz[k]
+                .vector
+                .iter()
+                .cloned()
+                .fold((0.0f64, 0.0f64), |m, z| {
+                    if z.0.hypot(z.1) > m.0.hypot(m.1) {
+                        z
+                    } else {
+                        m
+                    }
+                });
             let mag = big.0.hypot(big.1);
             let (cr, ci) = (big.0 / mag, -big.1 / mag);
             let y: Vec<f64> = ritz[k].vector.iter().map(|z| z.0 * cr - z.1 * ci).collect();
@@ -337,9 +378,6 @@ pub fn eigs_general(a: &Csr, b: &Csr, sigma: f64, nev: usize, opts: &EigOpts) ->
     Err("the Krylov space was exhausted before enough eigenpairs were found".into())
 }
 
-
-
-
 /// One eigenpair of a general real matrix.
 struct GeneralEig {
     value: (f64, f64),
@@ -350,7 +388,7 @@ struct GeneralEig {
 /// Keeps small dense eigensolves (`n <= 512`) strictly `Par::Seq` for thread-count determinism (`ADR 11`).
 fn eig_general(a: &[f64], n: usize) -> Result<Vec<GeneralEig>, String> {
     use faer::dyn_stack::{MemBuffer, MemStack};
-    use faer::linalg::evd::{ComputeEigenvectors, evd_real, evd_scratch};
+    use faer::linalg::evd::{evd_real, evd_scratch, ComputeEigenvectors};
 
     let m = faer::Mat::from_fn(n, n, |i, j| a[i * n + j]);
     let par = dense_par_dim(n);
@@ -391,11 +429,15 @@ fn eig_general(a: &[f64], n: usize) -> Result<Vec<GeneralEig>, String> {
             let re = s_re[j];
             out.push(GeneralEig {
                 value: (re, im),
-                vector: (0..n).map(|i| (u_real[(i, j)], u_real[(i, j + 1)])).collect(),
+                vector: (0..n)
+                    .map(|i| (u_real[(i, j)], u_real[(i, j + 1)]))
+                    .collect(),
             });
             out.push(GeneralEig {
                 value: (re, -im),
-                vector: (0..n).map(|i| (u_real[(i, j)], -u_real[(i, j + 1)])).collect(),
+                vector: (0..n)
+                    .map(|i| (u_real[(i, j)], -u_real[(i, j + 1)]))
+                    .collect(),
             });
             j += 2;
         }
@@ -408,7 +450,11 @@ mod tests {
     use super::*;
 
     fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
-        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(f)
     }
 
     #[test]
@@ -416,7 +462,9 @@ mod tests {
         let n = 100_003;
         let m = 12;
         let mut rng = Rng(0x1234_5678_9ABC_DEF0);
-        let vs: Vec<Vec<f64>> = (0..m).map(|_| (0..n).map(|_| rng.next()).collect()).collect();
+        let vs: Vec<Vec<f64>> = (0..m)
+            .map(|_| (0..n).map(|_| rng.next()).collect())
+            .collect();
         let w: Vec<f64> = (0..n).map(|_| rng.next()).collect();
         let coef: Vec<f64> = (0..m).map(|_| rng.next()).collect();
 
@@ -436,13 +484,25 @@ mod tests {
         });
         assert_eq!(d1.len(), d8.len());
         for (a, b) in d1.iter().zip(&d8) {
-            assert_eq!(a.to_bits(), b.to_bits(), "par_dots differs between 1 and 8 threads");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "par_dots differs between 1 and 8 threads"
+            );
         }
         for (a, b) in c1.iter().zip(&c8) {
-            assert_eq!(a.to_bits(), b.to_bits(), "par_combine differs between 1 and 8 threads");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "par_combine differs between 1 and 8 threads"
+            );
         }
         for (a, b) in s1.iter().zip(&s8) {
-            assert_eq!(a.to_bits(), b.to_bits(), "par_subtract differs between 1 and 8 threads");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "par_subtract differs between 1 and 8 threads"
+            );
         }
     }
 }

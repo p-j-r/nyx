@@ -10,18 +10,30 @@ use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver}
 use femcore::linalg::ksp::{Gmres, GmresOptions, PcSide, Tolerances};
 use femcore::linalg::linop::Identity;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Csr, Scalar};
+use femcore::linalg::{Csr, Scalar, C64};
 
 fn rel_residual<T: Scalar>(a: &Csr<T>, x: &[T], b: &[T]) -> f64 {
     let mut ax = vec![T::ZERO; b.len()];
     a.spmv(x, &mut ax);
-    ax.iter().zip(b).map(|(p, q)| (*q - *p).modulus_sq()).sum::<f64>().sqrt() / norm(b)
+    ax.iter()
+        .zip(b)
+        .map(|(p, q)| (*q - *p).modulus_sq())
+        .sum::<f64>()
+        .sqrt()
+        / norm(b)
 }
 
 fn helmholtz(l: &Csr<f64>, k2: f64, sigma: f64) -> Csr<C64> {
     let n = l.nrows();
-    let t: Vec<_> = (0..n).map(|p| (p, p, C64::new(-k2, sigma * (1.0 + (p % 7) as f64 / 7.0)))).collect();
-    Csr::axpby(C64::ONE, &l.to_complex(), C64::ONE, &Csr::from_triplets(n, n, &t).unwrap())
+    let t: Vec<_> = (0..n)
+        .map(|p| (p, p, C64::new(-k2, sigma * (1.0 + (p % 7) as f64 / 7.0))))
+        .collect();
+    Csr::axpby(
+        C64::ONE,
+        &l.to_complex(),
+        C64::ONE,
+        &Csr::from_triplets(n, n, &t).unwrap(),
+    )
 }
 
 fn conv_diff(nx: usize, wind: f64) -> Csr<f64> {
@@ -49,12 +61,22 @@ fn conv_diff(nx: usize, wind: f64) -> Csr<f64> {
 }
 
 fn exact() -> BlrOptions {
-    BlrOptions { tol: 0.0, leaf: 24, ..Default::default() }
+    BlrOptions {
+        tol: 0.0,
+        leaf: 24,
+        ..Default::default()
+    }
 }
 
 /// Small blocks so that compression engages on test-sized fronts.
 fn lowrank(tol: f64) -> BlrOptions {
-    BlrOptions { tol, leaf: 24, block: 16, min_front: 32, accept_ratio: 0.7 }
+    BlrOptions {
+        tol,
+        leaf: 24,
+        block: 16,
+        min_front: 32,
+        accept_ratio: 0.7,
+    }
 }
 
 #[test]
@@ -74,20 +96,34 @@ fn exact_mode_is_a_direct_solver_for_real_complex_and_nonsymmetric_matrices() {
     let b = random_vector::<f64>(a.nrows(), 2);
     let mut x = b.clone();
     lu.solve_in_place(&mut x);
-    assert!(rel_residual(&a, &x, &b) < 1e-11, "{}", rel_residual(&a, &x, &b));
+    assert!(
+        rel_residual(&a, &x, &b) < 1e-11,
+        "{}",
+        rel_residual(&a, &x, &b)
+    );
     // complex symmetric, indefinite
     let h = helmholtz(&laplacian_2d(30, 30), 2.5, 0.3);
     let lu = BlrLu::factor(&h, &exact()).unwrap();
     let bc = random_vector::<C64>(900, 3);
     let mut xc = bc.clone();
     lu.solve_in_place(&mut xc);
-    assert!(rel_residual(&h, &xc, &bc) < 1e-11, "{}", rel_residual(&h, &xc, &bc));
+    assert!(
+        rel_residual(&h, &xc, &bc) < 1e-11,
+        "{}",
+        rel_residual(&h, &xc, &bc)
+    );
     // agrees with the sparse direct solver
     let mut reference = ShiftedFactorization::new(&h, None, Definiteness::General).unwrap();
     reference.set_shift(C64::ZERO).unwrap();
     let mut xr = bc.clone();
     reference.solve_block_in_place(&mut xr, 1).unwrap();
-    let err = xc.iter().zip(&xr).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() / norm(&xr);
+    let err = xc
+        .iter()
+        .zip(&xr)
+        .map(|(p, q)| (*p - *q).norm_sqr())
+        .sum::<f64>()
+        .sqrt()
+        / norm(&xr);
     assert!(err < 1e-9, "{err}");
 }
 
@@ -100,7 +136,11 @@ fn indefinite_real_matrices_need_the_pivoting_inside_the_pivot_blocks() {
     let b = random_vector::<f64>(784, 4);
     let mut x = b.clone();
     lu.solve_in_place(&mut x);
-    assert!(rel_residual(&a, &x, &b) < 1e-9, "{}", rel_residual(&a, &x, &b));
+    assert!(
+        rel_residual(&a, &x, &b) < 1e-9,
+        "{}",
+        rel_residual(&a, &x, &b)
+    );
 }
 
 #[test]
@@ -109,7 +149,11 @@ fn symbolic_structure_and_forests() {
     let sym = BlrSymbolic::analyse(&[&a], 24).unwrap();
     assert!(sym.num_fronts() > 10);
     let sizes = sym.front_sizes();
-    assert_eq!(sizes.iter().map(|s| s.0).sum::<usize>(), 1600, "every unknown is a pivot exactly once");
+    assert_eq!(
+        sizes.iter().map(|s| s.0).sum::<usize>(),
+        1600,
+        "every unknown is a pivot exactly once"
+    );
     assert_eq!(sizes.last().unwrap().1, 0, "the root has no update block");
     // two disconnected components give two roots and still solve
     let n = 400;
@@ -150,10 +194,18 @@ fn compression_shrinks_the_factor_and_is_accurate_to_the_tolerance() {
             s.blocks,
             s.max_rank
         );
-        assert!(s.low_rank_blocks > 0 && s.compression() < 1.0, "no compression at tol {tol}");
+        assert!(
+            s.low_rank_blocks > 0 && s.compression() < 1.0,
+            "no compression at tol {tol}"
+        );
         assert!(res < 200.0 * tol.max(1e-14), "tol {tol}: residual {res}");
-        assert!(s.stored_entries >= prev_entries.min(s.stored_entries) || prev_entries == usize::MAX);
-        assert!(prev_entries == usize::MAX || s.stored_entries >= prev_entries, "tighter tolerance must store more");
+        assert!(
+            s.stored_entries >= prev_entries.min(s.stored_entries) || prev_entries == usize::MAX
+        );
+        assert!(
+            prev_entries == usize::MAX || s.stored_entries >= prev_entries,
+            "tighter tolerance must store more"
+        );
         assert!(res <= prev_res * 1.0 + 1.0 || prev_res == 0.0 || res < prev_res * 10.0);
         prev_entries = s.stored_entries;
         prev_res = res;
@@ -169,24 +221,43 @@ fn refinement_and_gmres_recover_full_accuracy_from_a_loose_factorisation() {
     assert!(lu.stats().compression() < 1.0);
     let mut x = vec![C64::ZERO; n];
     let (its, rel) = lu.solve_refined(&a, &b, &mut x, 30, 1e-12);
-    println!("refinement: {its} iterations, residual {rel:.1e}, stored {:.2} of exact", lu.stats().compression());
+    println!(
+        "refinement: {its} iterations, residual {rel:.1e}, stored {:.2} of exact",
+        lu.stats().compression()
+    );
     assert!(rel < 1e-11 && its <= 12, "{its} iterations, residual {rel}");
     // the same as a right preconditioner of GMRES
     let mut xg = vec![C64::ZERO; n];
     let g = Gmres::new(GmresOptions {
-        tol: Tolerances { rtol: 1e-10, max_it: 100, ..Default::default() },
+        tol: Tolerances {
+            rtol: 1e-10,
+            max_it: 100,
+            ..Default::default()
+        },
         restart: 30,
         side: PcSide::Right,
         ..Default::default()
     })
     .solve(&a, &lu, &b, &mut xg);
-    assert!(g.reason.is_converged() && g.iterations <= 10, "{:?} after {}", g.reason, g.iterations);
+    assert!(
+        g.reason.is_converged() && g.iterations <= 10,
+        "{:?} after {}",
+        g.reason,
+        g.iterations
+    );
     let plain = Gmres::new(GmresOptions {
-        tol: Tolerances { rtol: 1e-10, max_it: 100, ..Default::default() },
+        tol: Tolerances {
+            rtol: 1e-10,
+            max_it: 100,
+            ..Default::default()
+        },
         ..Default::default()
     })
     .solve(&a, &Identity, &b, &mut vec![C64::ZERO; n]);
-    assert!(!plain.reason.is_converged(), "unpreconditioned GMRES was expected to stall");
+    assert!(
+        !plain.reason.is_converged(),
+        "unpreconditioned GMRES was expected to stall"
+    );
 }
 
 #[test]
@@ -202,7 +273,13 @@ fn shifted_solver_matches_faer_and_reuses_the_symbolic_analysis() {
         let (mut x1, mut x2) = (b.clone(), b.clone());
         reference.solve_block_in_place(&mut x1, 1).unwrap();
         ours.solve_block_in_place(&mut x2, 1).unwrap();
-        let err = x1.iter().zip(&x2).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&x1);
+        let err = x1
+            .iter()
+            .zip(&x2)
+            .map(|(p, q)| (p - q).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / norm(&x1);
         assert!(err < 1e-8, "shift {sigma}: {err}");
     }
     assert_eq!(ours.stats().symbolic_count, 1);
@@ -234,6 +311,9 @@ fn blr_factorisation_checks_progress_cancellation_between_fronts() {
     let p = Progress::new();
     p.cancel();
     let _g = progress::install(&p);
-    assert_eq!(BlrLu::factor(&a, &exact()).err(), Some(SolverError::Cancelled));
+    assert_eq!(
+        BlrLu::factor(&a, &exact()).err(),
+        Some(SolverError::Cancelled)
+    );
     assert_eq!(shifted.set_shift(0.0).err(), Some(SolverError::Cancelled));
 }

@@ -18,14 +18,27 @@ fn load_repo_library() -> Library {
     Library::load_dir(&dir).unwrap_or_else(|errs| {
         panic!(
             "failed to load materials library:\n{}",
-            errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+            errs.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
         )
     })
 }
 
 #[test]
 fn centrosymmetric_point_groups_reject_chi2_unless_explicitly_broken() {
-    for pg in ["m-3m", "isotropic", "-3m", "6/mmm", "mmm", "4/mmm", "2/m", "-1", "432"] {
+    for pg in [
+        "m-3m",
+        "isotropic",
+        "-3m",
+        "6/mmm",
+        "mmm",
+        "4/mmm",
+        "2/m",
+        "-1",
+        "432",
+    ] {
         let toml_bad = format!(
             r#"
 format = 2
@@ -62,7 +75,8 @@ d31 = 0.1
 d15 = 0.1
 source = { cite = "APPROXIMATE photo-galvanic poled Si3N4" }
 "#;
-    let spec = MaterialSpec::from_toml(toml_efish).expect("broken_centrosymmetry opt-in must succeed");
+    let spec =
+        MaterialSpec::from_toml(toml_efish).expect("broken_centrosymmetry opt-in must succeed");
     let c2 = spec.nonlinear.as_ref().unwrap().chi2.as_ref().unwrap();
     assert!(c2.broken_centrosymmetry);
     assert!((c2.d[2][2] - 0.3e-12).abs() < 1e-24);
@@ -71,9 +85,17 @@ source = { cite = "APPROXIMATE photo-galvanic poled Si3N4" }
 #[test]
 fn linbo3_3m_expansion_threefold_invariance_and_euler_zxz_rotations() {
     let lib = load_repo_library();
-    let ln = lib.get("lithium_niobate").expect("lithium_niobate in library");
-    let nl = ln.nonlinear.as_ref().expect("lithium_niobate must carry [nonlinear]");
-    let c2 = nl.chi2.as_ref().expect("lithium_niobate must carry [nonlinear.chi2]");
+    let ln = lib
+        .get("lithium_niobate")
+        .expect("lithium_niobate in library");
+    let nl = ln
+        .nonlinear
+        .as_ref()
+        .expect("lithium_niobate must carry [nonlinear]");
+    let c2 = nl
+        .chi2
+        .as_ref()
+        .expect("lithium_niobate must carry [nonlinear.chi2]");
 
     // Verify 3m symmetry expansion: d33=-25.2 pm/V, d31=d32=-4.6 pm/V, d15=d24=-4.6 pm/V, d22=2.1 pm/V, d21=d16=-2.1 pm/V.
     assert!((c2.d[2][2] - (-25.2e-12)).abs() < 1e-24);
@@ -189,7 +211,11 @@ fn chi3_maker_terhune_circular_polarization_and_time_domain_evaluators() {
         c3_sin,
         n0,
         [0.0; 3],
-        [Complex64::new(e0, 0.0), Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0)],
+        [
+            Complex64::new(e0, 0.0),
+            Complex64::new(0.0, 0.0),
+            Complex64::new(0.0, 0.0),
+        ],
     );
     let expected_lin = EPSILON_0 * (C0_NL * EPSILON_0 * n0 * n0 * c3_sin.n_2.unwrap()) * e0.powi(3);
     assert!((p_lin[0].re - expected_lin).abs() / expected_lin < 1e-13);
@@ -199,10 +225,17 @@ fn chi3_maker_terhune_circular_polarization_and_time_domain_evaluators() {
     // E . E = 0 => the 0.5 * B * (E . E) E^* term VANISHES identically!
     // Under electronic Kleinman symmetry (A = B), circular polarization experiences 2/3 of the linear Kerr shift!
     let s = e0 / 2.0_f64.sqrt();
-    let e_circ = [Complex64::new(s, 0.0), Complex64::new(0.0, s), Complex64::new(0.0, 0.0)];
+    let e_circ = [
+        Complex64::new(s, 0.0),
+        Complex64::new(0.0, s),
+        Complex64::new(0.0, 0.0),
+    ];
     let p_circ = eval_chi3_envelope_time(c3_sin, n0, [0.0; 3], e_circ);
     let ratio = (p_circ[0].re / s) / (p_lin[0].re / e0);
-    assert!((ratio - 2.0 / 3.0).abs() < 1e-13, "Maker-Terhune circular/linear Kerr ratio must be 2/3, got {ratio}");
+    assert!(
+        (ratio - 2.0 / 3.0).abs() < 1e-13,
+        "Maker-Terhune circular/linear Kerr ratio must be 2/3, got {ratio}"
+    );
 
     // Instantaneous time-domain evaluator matches cycle peak (4/3 of monochromatic 3/4 factor since cos^3(wt) = 3/4 cos(wt) + 1/4 cos(3wt)):
     let p_td = eval_chi3_kerr_time(c3_sin, n0, [0.0; 3], [e0, 0.0, 0.0]);
@@ -210,7 +243,14 @@ fn chi3_maker_terhune_circular_polarization_and_time_domain_evaluators() {
 
     // Instantaneous chi2 tangent matches central finite difference of eval_chi2_polarization_time to < 1e-10:
     let ln = lib.get("lithium_niobate").unwrap();
-    let d_glob = ln.nonlinear.as_ref().unwrap().chi2.as_ref().unwrap().d_global([25.0, 40.0, 15.0]);
+    let d_glob = ln
+        .nonlinear
+        .as_ref()
+        .unwrap()
+        .chi2
+        .as_ref()
+        .unwrap()
+        .d_global([25.0, 40.0, 15.0]);
     let e_pt = [1.2e6, -0.8e6, 2.3e6];
     let jac = eval_chi2_tangent_time(&d_glob, -1.0, e_pt);
     let h = 100.0; // 100 V/m step (quadratic P^(2) has zero 3rd derivative, avoiding float cancellation on e_pt ~ 2e6)
@@ -223,7 +263,11 @@ fn chi3_maker_terhune_circular_polarization_and_time_domain_evaluators() {
         let pm = eval_chi2_polarization_time(&d_glob, -1.0, em);
         for i in 0..3 {
             let fd = (pp[i] - pm[i]) / (2.0 * h * EPSILON_0);
-            assert!((jac[i][m] - fd).abs() < 1e-10 * jac[i][m].abs().max(1e-12), "jac[{i}][{m}]: {} vs {fd}", jac[i][m]);
+            assert!(
+                (jac[i][m] - fd).abs() < 1e-10 * jac[i][m].abs().max(1e-12),
+                "jac[{i}][{m}]: {} vs {fd}",
+                jac[i][m]
+            );
         }
     }
 
@@ -235,7 +279,11 @@ fn chi3_maker_terhune_circular_polarization_and_time_domain_evaluators() {
     let nc_steady = c3_si.steady_carrier_density(
         omega,
         n_si,
-        &[Complex64::new(e0, 0.0), Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0)],
+        &[
+            Complex64::new(e0, 0.0),
+            Complex64::new(0.0, 0.0),
+            Complex64::new(0.0, 0.0),
+        ],
     );
     assert!(nc_steady > 0.0);
     let intensity = 0.5 * C0_NL * EPSILON_0 * n_si * e0 * e0;
@@ -251,5 +299,8 @@ fn chi3_maker_terhune_circular_polarization_and_time_domain_evaluators() {
             intensity,
         );
     }
-    assert!((nc - nc_steady).abs() / nc_steady < 1e-11, "carrier step steady limit: {nc} vs {nc_steady}");
+    assert!(
+        (nc - nc_steady).abs() / nc_steady < 1e-11,
+        "carrier step steady limit: {nc} vs {nc_steady}"
+    );
 }

@@ -89,7 +89,10 @@ pub fn fmt_value(key: &str, v: f64) -> String {
 /// Mirrors `fmt::is_length_param`: identifies geometric length parameters so dimensionless
 /// tolerances/angles (e.g. `tol`, `tan_delta`) are never scaled as `nm`.
 pub(crate) fn is_length_param(key: &str) -> bool {
-    let k = key.strip_prefix("parameter_").filter(|s| !s.is_empty()).unwrap_or(key);
+    let k = key
+        .strip_prefix("parameter_")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(key);
     if k.starts_with("share_in_")
         || k.contains("_share")
         || k.contains("_fraction")
@@ -100,22 +103,45 @@ pub(crate) fn is_length_param(key: &str) -> bool {
     {
         return false;
     }
-    ["width", "height", "thick", "diam", "wavelength", "layer", "box", "gap", "radius", "pitch", "period"]
-        .iter()
-        .any(|w| k.contains(w))
+    [
+        "width",
+        "height",
+        "thick",
+        "diam",
+        "wavelength",
+        "layer",
+        "box",
+        "gap",
+        "radius",
+        "pitch",
+        "period",
+    ]
+    .iter()
+    .any(|w| k.contains(w))
         || k.starts_with('l')
         || matches!(k, "w" | "t" | "h" | "r" | "d" | "g")
-        || ["w_", "h_", "t_", "r_", "d_", "g_"].iter().any(|p| k.starts_with(p))
+        || ["w_", "h_", "t_", "r_", "d_", "g_"]
+            .iter()
+            .any(|p| k.starts_with(p))
 }
 
 pub(crate) fn is_freq_param(key: &str) -> bool {
-    let k = key.strip_prefix("parameter_").filter(|s| !s.is_empty()).unwrap_or(key);
-    matches!(k, "freq" | "frequency" | "f_search") || k.starts_with("freq_") || k.starts_with("frequency_")
+    let k = key
+        .strip_prefix("parameter_")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(key);
+    matches!(k, "freq" | "frequency" | "f_search")
+        || k.starts_with("freq_")
+        || k.starts_with("frequency_")
 }
 
 /// Computes plot axis scaling factor and optional display unit suffix from `DisplayUnits`.
 /// Non-length / non-frequency parameters (such as `tol` or `tan_delta`) are never scaled.
-pub(crate) fn axis_unit_scale(key: &str, values: &[f64], units: DisplayUnits) -> (f64, Option<&'static str>) {
+pub(crate) fn axis_unit_scale(
+    key: &str,
+    values: &[f64],
+    units: DisplayUnits,
+) -> (f64, Option<&'static str>) {
     if key == "run" {
         return (1.0, None);
     }
@@ -143,7 +169,12 @@ pub(crate) fn axis_unit_scale(key: &str, values: &[f64], units: DisplayUnits) ->
             FreqUnit::GHz => (1e-9, Some("GHz")),
             FreqUnit::THz => (1e-12, Some("THz")),
             FreqUnit::Auto => {
-                let max_abs = values.iter().copied().filter(|v| v.is_finite()).map(f64::abs).fold(0.0_f64, f64::max);
+                let max_abs = values
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .map(f64::abs)
+                    .fold(0.0_f64, f64::max);
                 if max_abs >= 1e12 {
                     (1e-12, Some("THz"))
                 } else if max_abs >= 1e9 {
@@ -229,14 +260,26 @@ pub(crate) fn partition_plot_series(
                 continue;
             }
         }
-        let x = if xk == "run" { Some(i as f64 + 1.0) } else { r.params.get(xk).copied() };
-        let Some(x) = x.filter(|v| v.is_finite()) else { continue };
-        let Some(y) = r.metrics.get(yk).copied().filter(|v| v.is_finite()) else { continue };
+        let x = if xk == "run" {
+            Some(i as f64 + 1.0)
+        } else {
+            r.params.get(xk).copied()
+        };
+        let Some(x) = x.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let Some(y) = r.metrics.get(yk).copied().filter(|v| v.is_finite()) else {
+            continue;
+        };
         let key = SeriesGroupKey {
             version: r.version,
             physics: r.physics.clone().unwrap_or_default(),
             study: r.study.clone().unwrap_or_default(),
-            other_params: if xk == "run" { String::new() } else { other_params_key(r, xk) },
+            other_params: if xk == "run" {
+                String::new()
+            } else {
+                other_params_key(r, xk)
+            },
         };
         groups.entry(key).or_default().push(PlotPointRec {
             run_id: r.id.clone(),
@@ -245,14 +288,29 @@ pub(crate) fn partition_plot_series(
             version: r.version,
         });
     }
-    let multi_phys = groups.keys().map(|k| (&k.physics, &k.study)).collect::<BTreeSet<_>>().len() > 1;
-    let multi_other = groups.keys().map(|k| &k.other_params).collect::<BTreeSet<_>>().len() > 1;
+    let multi_phys = groups
+        .keys()
+        .map(|k| (&k.physics, &k.study))
+        .collect::<BTreeSet<_>>()
+        .len()
+        > 1;
+    let multi_other = groups
+        .keys()
+        .map(|k| &k.other_params)
+        .collect::<BTreeSet<_>>()
+        .len()
+        > 1;
     groups
         .into_iter()
         .map(|(key, mut points)| {
             points.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
-            let (lo_x, hi_x) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.x), b.max(p.x)));
-            let connect_line = points.len() >= 2 && (hi_x - lo_x) > 1e-15 * lo_x.abs().max(hi_x.abs()).max(1e-300);
+            let (lo_x, hi_x) = points
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                    (a.min(p.x), b.max(p.x))
+                });
+            let connect_line =
+                points.len() >= 2 && (hi_x - lo_x) > 1e-15 * lo_x.abs().max(hi_x.abs()).max(1e-300);
             let mut label_parts = vec![format!("v{}", key.version)];
             if multi_phys && !key.physics.is_empty() {
                 label_parts.push(fmt::human_study_name(&key.physics, &key.study));
@@ -306,7 +364,10 @@ pub(crate) fn linear_fit(pts: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
     let slope = sxy / sxx;
     let intercept = my - slope * mx;
     let syy: f64 = pts.iter().map(|p| (p.1 - my).powi(2)).sum();
-    let ss_res: f64 = pts.iter().map(|p| (p.1 - (slope * p.0 + intercept)).powi(2)).sum();
+    let ss_res: f64 = pts
+        .iter()
+        .map(|p| (p.1 - (slope * p.0 + intercept)).powi(2))
+        .sum();
     let r2 = if syy <= 1e-300 {
         1.0
     } else {
@@ -353,8 +414,12 @@ pub(crate) fn dynamic_filter_hint(runs: &[RunRecord]) -> String {
     let param = params
         .iter()
         .find(|p| {
-            let vals: Vec<f64> = runs.iter().filter_map(|r| r.params.get(*p).copied()).collect();
-            vals.windows(2).any(|w| (w[0] - w[1]).abs() > 1e-15 * w[0].abs().max(1e-300))
+            let vals: Vec<f64> = runs
+                .iter()
+                .filter_map(|r| r.params.get(*p).copied())
+                .collect();
+            vals.windows(2)
+                .any(|w| (w[0] - w[1]).abs() > 1e-15 * w[0].abs().max(1e-300))
         })
         .or_else(|| params.first())
         .cloned();
@@ -364,7 +429,11 @@ pub(crate) fn dynamic_filter_hint(runs: &[RunRecord]) -> String {
         .flat_map(|r| r.metrics.keys().cloned())
         .filter(|k| !matches!(k.as_str(), "n_solutions" | "dofs" | "seconds"))
         .collect();
-    metrics.sort_by(|a, b| App::metric_priority(a).cmp(&App::metric_priority(b)).then_with(|| a.cmp(b)));
+    metrics.sort_by(|a, b| {
+        App::metric_priority(a)
+            .cmp(&App::metric_priority(b))
+            .then_with(|| a.cmp(b))
+    });
     metrics.dedup();
     let metric = metrics.first().cloned();
 
@@ -378,7 +447,10 @@ pub(crate) fn dynamic_filter_hint(runs: &[RunRecord]) -> String {
         }
     });
     let m_clause = metric.map(|m| {
-        let sample = runs.iter().filter_map(|r| r.metrics.get(&m).copied()).next();
+        let sample = runs
+            .iter()
+            .filter_map(|r| r.metrics.get(&m).copied())
+            .next();
         match sample {
             Some(v) if v.is_finite() => format!("metrics.{m} > {:.3}", v * 0.9),
             _ => format!("metrics.{m} > 0"),
@@ -410,7 +482,10 @@ pub(crate) fn is_mode_metric(k: &str) -> bool {
         || k.starts_with("q1")
         || k.starts_with("q_")
         || k.starts_with("loss_")
-        || matches!(k, "n_g" | "n_b" | "v_g_m_s" | "te_fraction" | "tm_fraction" | "gamma" | "confinement")
+        || matches!(
+            k,
+            "n_g" | "n_b" | "v_g_m_s" | "te_fraction" | "tm_fraction" | "gamma" | "confinement"
+        )
 }
 
 /// Computes which `params.*` and `metrics.*` columns should be hidden for a given `ColPreset` and active physics/study.
@@ -473,7 +548,11 @@ pub(crate) fn hidden_cols_for_preset(
                 }
             }
             // Ensure at least one metric remains visible if any metric exists.
-            if !metric_keys.is_empty() && metric_keys.iter().all(|mk| hidden.contains(&format!("metrics.{mk}"))) {
+            if !metric_keys.is_empty()
+                && metric_keys
+                    .iter()
+                    .all(|mk| hidden.contains(&format!("metrics.{mk}")))
+            {
                 if let Some(first) = metric_keys.first() {
                     hidden.remove(&format!("metrics.{first}"));
                 }
@@ -491,28 +570,69 @@ fn summary_metric_visible(physics: &str, study: &str, mk: &str) -> bool {
         ("ems", "modes" | "axisymmetric_modes" | "bloch") => {
             matches!(
                 mk,
-                "neff_re" | "neff_im" | "neff_re_1" | "neff_re_2" | "loss_db_cm" | "loss_db_per_cm" | "n_g" | "te_fraction" | "tm_fraction" | "gamma" | "confinement"
+                "neff_re"
+                    | "neff_im"
+                    | "neff_re_1"
+                    | "neff_re_2"
+                    | "loss_db_cm"
+                    | "loss_db_per_cm"
+                    | "n_g"
+                    | "te_fraction"
+                    | "tm_fraction"
+                    | "gamma"
+                    | "confinement"
             )
         }
         ("ems", "cavity") => {
-            mk.starts_with("f1_") || mk.starts_with("f_re_1") || matches!(mk, "q1" | "q_1" | "eigenvalue_re" | "value_1")
+            mk.starts_with("f1_")
+                || mk.starts_with("f_re_1")
+                || matches!(mk, "q1" | "q_1" | "eigenvalue_re" | "value_1")
         }
         ("ems", _) => {
-            mk.starts_with("s11") || mk.starts_with("s21") || mk.contains("transmission") || mk.contains("reflection") || mk.starts_with("neff_re") || mk.starts_with("max_e")
+            mk.starts_with("s11")
+                || mk.starts_with("s21")
+                || mk.contains("transmission")
+                || mk.contains("reflection")
+                || mk.starts_with("neff_re")
+                || mk.starts_with("max_e")
         }
         ("dfs", "electrostatic") => {
-            mk.contains("cap") || mk.starts_with("c_") || mk.contains("energy") || mk.starts_with("max_e") || mk.starts_with("charge") || mk.starts_with("voltage")
+            mk.contains("cap")
+                || mk.starts_with("c_")
+                || mk.contains("energy")
+                || mk.starts_with("max_e")
+                || mk.starts_with("charge")
+                || mk.starts_with("voltage")
         }
         ("dfs", "heat_stationary" | "heat_transient") => {
-            mk.contains("temp") || mk.starts_with("max_t") || mk.starts_with("min_t") || mk.starts_with("mean_t") || mk.contains("heat") || mk.contains("flux")
+            mk.contains("temp")
+                || mk.starts_with("max_t")
+                || mk.starts_with("min_t")
+                || mk.starts_with("mean_t")
+                || mk.contains("heat")
+                || mk.contains("flux")
         }
         ("sms", "eigenfrequency" | "axisymmetric_eigenfrequency") => {
-            mk.starts_with("f1_") || mk.starts_with("f_re_1") || matches!(mk, "value_1" | "eigenvalue_re" | "eigenvalue_re_1" | "q1" | "q_1")
+            mk.starts_with("f1_")
+                || mk.starts_with("f_re_1")
+                || matches!(
+                    mk,
+                    "value_1" | "eigenvalue_re" | "eigenvalue_re_1" | "q1" | "q_1"
+                )
         }
         ("sms", _) => {
-            mk.contains("mises") || mk.starts_with("max_u") || mk.contains("disp") || mk.contains("compliance") || mk.contains("freq")
+            mk.contains("mises")
+                || mk.starts_with("max_u")
+                || mk.contains("disp")
+                || mk.contains("compliance")
+                || mk.contains("freq")
         }
-        _ => !mk.starts_with("share_in_") && !mk.starts_with("eigenvalue_re_") && !mk.starts_with("eigenvalue_im_") && !mk.starts_with("value_"),
+        _ => {
+            !mk.starts_with("share_in_")
+                && !mk.starts_with("eigenvalue_re_")
+                && !mk.starts_with("eigenvalue_im_")
+                && !mk.starts_with("value_")
+        }
     }
 }
 
@@ -526,12 +646,16 @@ pub(crate) fn partition_param_cols(
     let ok: Vec<&RunRecord> = runs.iter().filter(|r| r.status == RunStatus::Ok).collect();
     let varies = |k: &str| {
         let v: Vec<f64> = ok.iter().filter_map(|r| r.params.get(k).copied()).collect();
-        v.windows(2).any(|p| (p[0] - p[1]).abs() > 1e-15 * p[0].abs().max(1e-300))
+        v.windows(2)
+            .any(|p| (p[0] - p[1]).abs() > 1e-15 * p[0].abs().max(1e-300))
     };
     let mut pinned = Vec::new();
     let mut rest = Vec::new();
     for k in pk {
-        if varies(k) || active_sweep_params.iter().any(|s| s == k) || (!plot_x.is_empty() && plot_x == k) {
+        if varies(k)
+            || active_sweep_params.iter().any(|s| s == k)
+            || (!plot_x.is_empty() && plot_x == k)
+        {
             pinned.push(k.clone());
         } else {
             rest.push(k.clone());
@@ -558,7 +682,11 @@ pub(crate) fn mesh_diff_warning(cur: &RunRecord, prev: Option<&RunRecord>) -> Op
     match (prev.mesh_cells, cur.mesh_cells) {
         (Some(pc), Some(cc)) if pc != cc => Some(format!(
             "Mesh changed vs {prev_short}: {pc} → {cc} cells{}",
-            if hash_diff { " (mesh hash differs)" } else { "" }
+            if hash_diff {
+                " (mesh hash differs)"
+            } else {
+                ""
+            }
         )),
         _ => Some(format!("Mesh hash changed vs {prev_short}")),
     }
@@ -570,16 +698,24 @@ impl App {
     }
 
     fn sweep_active_for(&self, id: &str) -> bool {
-        self.sweep.as_ref().is_some_and(|a| a.wf_id == id && !a.complete())
+        self.sweep
+            .as_ref()
+            .is_some_and(|a| a.wf_id == id && !a.complete())
     }
 
     pub(crate) fn unassigned_material_count(&self) -> usize {
-        let Some(active) = self.active() else { return 0 };
-        let Some(spec) = self.engine.project().spec(&active) else { return 0 };
+        let Some(active) = self.active() else {
+            return 0;
+        };
+        let Some(spec) = self.engine.project().spec(&active) else {
+            return 0;
+        };
         let regions = self.material_regions();
         regions
             .iter()
-            .filter(|(base, key)| !spec.materials.contains_key(key) && !spec.materials.contains_key(base))
+            .filter(|(base, key)| {
+                !spec.materials.contains_key(key) && !spec.materials.contains_key(base)
+            })
             .count()
     }
 
@@ -624,7 +760,9 @@ impl App {
         let locked = self.locked(id);
         let sweep_active = self.sweep_active_for(id);
         let ctx = ui.ctx().clone();
-        let active_loaded = !locked && w.load_error.is_none() && self.shell.loaded.as_ref() == Some(&(w.id.clone(), w.exp.clone()));
+        let active_loaded = !locked
+            && w.load_error.is_none()
+            && self.shell.loaded.as_ref() == Some(&(w.id.clone(), w.exp.clone()));
         let can_undo = active_loaded && w.undo.get(&w.exp).is_some_and(|u| !u.is_empty());
         let can_redo = active_loaded && w.redo.get(&w.exp).is_some_and(|r| !r.is_empty());
         self.wf_header_bar(ui, &mut w, &mut acts, locked, can_undo, can_redo);
@@ -638,23 +776,28 @@ impl App {
         }
         let notes_base_id = egui::Id::unique(("wf_notes_base", &w.id));
         if w.notes_open {
-            let baseline = ctx.data(|d| d.get_temp::<String>(notes_base_id)).unwrap_or_else(|| {
-                ctx.data_mut(|d| d.insert_temp(notes_base_id, w.notes.clone()));
-                w.notes.clone()
-            });
+            let baseline = ctx
+                .data(|d| d.get_temp::<String>(notes_base_id))
+                .unwrap_or_else(|| {
+                    ctx.data_mut(|d| d.insert_temp(notes_base_id, w.notes.clone()));
+                    w.notes.clone()
+                });
             let mut open = true;
             let mut commit = false;
-            egui::Window::new("Notes").open(&mut open).default_size([460.0, 320.0]).show(&ctx, |ui| {
-                let r = ui.add(
-                    egui::TextEdit::multiline(&mut w.notes)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(12)
-                        .hint_text("Free text. Saved with the workflow."),
-                );
-                if r.lost_focus() && w.notes != baseline {
-                    commit = true;
-                }
-            });
+            egui::Window::new("Notes")
+                .open(&mut open)
+                .default_size([460.0, 320.0])
+                .show(&ctx, |ui| {
+                    let r = ui.add(
+                        egui::TextEdit::multiline(&mut w.notes)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(12)
+                            .hint_text("Free text. Saved with the workflow."),
+                    );
+                    if r.lost_focus() && w.notes != baseline {
+                        commit = true;
+                    }
+                });
             if !open {
                 w.notes_open = false;
                 if w.notes != baseline {
@@ -678,13 +821,20 @@ impl App {
 
     /// Makes sure the workflow of the tab has a folder (a draft gets one on its first change). `false` when that failed.
     pub(crate) fn ensure_dir(&mut self, id: &str) -> bool {
-        if self.shell.open.get(id).is_some_and(|w| w.load_error.is_some()) {
+        if self
+            .shell
+            .open
+            .get(id)
+            .is_some_and(|w| w.load_error.is_some())
+        {
             return false;
         }
         if self.shell.open.get(id).is_some_and(|w| w.dir.is_some()) {
             return true;
         }
-        let Ok(spec) = self.spec_json() else { return false };
+        let Ok(spec) = self.spec_json() else {
+            return false;
+        };
         self.persist_draft(id, &spec).is_ok()
     }
 
@@ -711,10 +861,24 @@ impl App {
                     return;
                 }
                 self.flush();
-                let spec = crate::examples::blank_json(&self.active().unwrap_or_else(|| "ems".into()), false);
-                let n = self.shell.open.get(id).and_then(|w| w.dir.as_ref()).map(|d| d.wf.experiments.len() + 1).unwrap_or(2);
+                let spec = crate::examples::blank_json(
+                    &self.active().unwrap_or_else(|| "ems".into()),
+                    false,
+                );
+                let n = self
+                    .shell
+                    .open
+                    .get(id)
+                    .and_then(|w| w.dir.as_ref())
+                    .map(|d| d.wf.experiments.len() + 1)
+                    .unwrap_or(2);
                 if let Ok(spec) = spec {
-                    let res = self.shell.open.get_mut(id).and_then(|w| w.dir.as_mut()).map(|d| d.add_experiment(&format!("Experiment {n}"), &spec, None));
+                    let res = self
+                        .shell
+                        .open
+                        .get_mut(id)
+                        .and_then(|w| w.dir.as_mut())
+                        .map(|d| d.add_experiment(&format!("Experiment {n}"), &spec, None));
                     match res {
                         Some(Ok(e)) => {
                             self.refresh_entries();
@@ -730,10 +894,21 @@ impl App {
                     return;
                 }
                 self.flush();
-                let Some(w) = self.shell.open.get_mut(id) else { return };
+                let Some(w) = self.shell.open.get_mut(id) else {
+                    return;
+                };
                 let eid = w.exp.clone();
-                let existing: Vec<String> = w.dir.as_ref().map(|d| d.wf.experiments.iter().map(|e| e.title.clone()).collect()).unwrap_or_default();
-                let title = w.dir.as_ref().and_then(|d| d.wf.experiment(&w.exp)).map(|e| e.title.clone()).unwrap_or_default();
+                let existing: Vec<String> = w
+                    .dir
+                    .as_ref()
+                    .map(|d| d.wf.experiments.iter().map(|e| e.title.clone()).collect())
+                    .unwrap_or_default();
+                let title = w
+                    .dir
+                    .as_ref()
+                    .and_then(|d| d.wf.experiment(&w.exp))
+                    .map(|e| e.title.clone())
+                    .unwrap_or_default();
                 let fork_name = next_fork_title(&title, &existing);
                 let res = w.dir.as_mut().map(|d| d.fork(&eid, &fork_name));
                 match res {
@@ -761,7 +936,12 @@ impl App {
                 self.refresh_entries();
             }
             Act::Link(from, to, label) => {
-                let r = self.shell.open.get_mut(id).and_then(|w| w.dir.as_mut()).map(|d| d.link(&from, &to, &label));
+                let r = self
+                    .shell
+                    .open
+                    .get_mut(id)
+                    .and_then(|w| w.dir.as_mut())
+                    .map(|d| d.link(&from, &to, &label));
                 if let Some(Err(e)) = r {
                     self.set_error(e);
                 }
@@ -773,7 +953,16 @@ impl App {
             Act::Star(rid, star) => {
                 let r = self.shell.open.get_mut(id).and_then(|w| {
                     let eid = w.exp.clone();
-                    w.dir.as_mut().map(|d| d.patch_run(&eid, &rid, RunPatch { star: Some(star), ..Default::default() }))
+                    w.dir.as_mut().map(|d| {
+                        d.patch_run(
+                            &eid,
+                            &rid,
+                            RunPatch {
+                                star: Some(star),
+                                ..Default::default()
+                            },
+                        )
+                    })
                 });
                 if let Some(Err(e)) = r {
                     self.set_error(e);
@@ -785,7 +974,16 @@ impl App {
             Act::PatchRunNote(rid, note) => {
                 let r = self.shell.open.get_mut(id).and_then(|w| {
                     let eid = w.exp.clone();
-                    w.dir.as_mut().map(|d| d.patch_run(&eid, &rid, RunPatch { note: Some(note), ..Default::default() }))
+                    w.dir.as_mut().map(|d| {
+                        d.patch_run(
+                            &eid,
+                            &rid,
+                            RunPatch {
+                                note: Some(note),
+                                ..Default::default()
+                            },
+                        )
+                    })
                 });
                 if let Some(Err(e)) = r {
                     self.set_error(e);
@@ -797,7 +995,16 @@ impl App {
             Act::PatchRunTags(rid, tags) => {
                 let r = self.shell.open.get_mut(id).and_then(|w| {
                     let eid = w.exp.clone();
-                    w.dir.as_mut().map(|d| d.patch_run(&eid, &rid, RunPatch { tags: Some(tags), ..Default::default() }))
+                    w.dir.as_mut().map(|d| {
+                        d.patch_run(
+                            &eid,
+                            &rid,
+                            RunPatch {
+                                tags: Some(tags),
+                                ..Default::default()
+                            },
+                        )
+                    })
                 });
                 if let Some(Err(e)) = r {
                     self.set_error(e);
@@ -814,7 +1021,12 @@ impl App {
                     w.draft_title = t.trim().to_string();
                 }
                 if self.ensure_dir(id) {
-                    let r = self.shell.open.get_mut(id).and_then(|w| w.dir.as_mut()).map(|d| d.set_title(&t));
+                    let r = self
+                        .shell
+                        .open
+                        .get_mut(id)
+                        .and_then(|w| w.dir.as_mut())
+                        .map(|d| d.set_title(&t));
                     if let Some(Err(e)) = r {
                         self.set_error(e);
                     }
@@ -826,7 +1038,12 @@ impl App {
                     w.tags = t.clone();
                 }
                 if self.ensure_dir(id) {
-                    let r = self.shell.open.get_mut(id).and_then(|w| w.dir.as_mut()).map(|d| d.set_tags(t));
+                    let r = self
+                        .shell
+                        .open
+                        .get_mut(id)
+                        .and_then(|w| w.dir.as_mut())
+                        .map(|d| d.set_tags(t));
                     if let Some(Err(e)) = r {
                         self.set_error(e);
                     }
@@ -834,14 +1051,27 @@ impl App {
                 }
             }
             Act::Notes(text) => {
-                if text.trim().is_empty() && self.shell.open.get(id).is_some_and(|w| w.dir.is_none()) {
+                if text.trim().is_empty()
+                    && self.shell.open.get(id).is_some_and(|w| w.dir.is_none())
+                {
                     return;
                 }
-                if self.shell.open.get(id).and_then(|w| w.dir.as_ref()).is_some_and(|d| d.notes() == text) {
+                if self
+                    .shell
+                    .open
+                    .get(id)
+                    .and_then(|w| w.dir.as_ref())
+                    .is_some_and(|d| d.notes() == text)
+                {
                     return;
                 }
                 if self.ensure_dir(id) {
-                    let r = self.shell.open.get_mut(id).and_then(|w| w.dir.as_mut()).map(|d| d.set_notes(&text));
+                    let r = self
+                        .shell
+                        .open
+                        .get_mut(id)
+                        .and_then(|w| w.dir.as_mut())
+                        .map(|d| d.set_notes(&text));
                     if let Some(Err(e)) = r {
                         self.set_error(e);
                     }
@@ -852,27 +1082,41 @@ impl App {
                     return;
                 }
                 let done = matches!(a, Act::Done);
-                let r = self.shell.open.get_mut(id).and_then(|w| w.dir.as_mut()).map(|d| {
-                    if done {
-                        d.set_status(if d.wf.status == nyx_engine::facade::store::Status::Done {
-                            nyx_engine::facade::store::Status::Active
+                let r = self
+                    .shell
+                    .open
+                    .get_mut(id)
+                    .and_then(|w| w.dir.as_mut())
+                    .map(|d| {
+                        if done {
+                            d.set_status(
+                                if d.wf.status == nyx_engine::facade::store::Status::Done {
+                                    nyx_engine::facade::store::Status::Active
+                                } else {
+                                    nyx_engine::facade::store::Status::Done
+                                },
+                            )
                         } else {
-                            nyx_engine::facade::store::Status::Done
-                        })
-                    } else {
-                        d.set_pinned(!d.wf.pinned)
-                    }
-                });
+                            d.set_pinned(!d.wf.pinned)
+                        }
+                    });
                 if let Some(Err(e)) = r {
                     self.set_error(e);
                 }
                 self.refresh_entries();
             }
             Act::OpenFolder => {
-                if let Some(d) = self.shell.open.get(id).and_then(|w| w.dir.as_ref()).map(|d| d.root.clone()) {
+                if let Some(d) = self
+                    .shell
+                    .open
+                    .get(id)
+                    .and_then(|w| w.dir.as_ref())
+                    .map(|d| d.root.clone())
+                {
                     self.reveal(&d);
                 } else {
-                    self.status = "Nothing is saved yet: the folder appears with the first change.".into();
+                    self.status =
+                        "Nothing is saved yet: the folder appears with the first change.".into();
                 }
             }
             Act::Close => self.close_tab(id),
@@ -891,7 +1135,17 @@ impl App {
             Act::Field(rid) => {
                 let info = self.shell.open.get(id).and_then(|w| {
                     let r = w.runs.iter().find(|r| r.id == rid)?;
-                    Some((w.exp.clone(), r.status, w.dir.as_ref().map(|d| (d.root.join(&w.exp), d.run_dir(&w.exp, &rid), r.artifacts.clone()))))
+                    Some((
+                        w.exp.clone(),
+                        r.status,
+                        w.dir.as_ref().map(|d| {
+                            (
+                                d.root.join(&w.exp),
+                                d.run_dir(&w.exp, &rid),
+                                r.artifacts.clone(),
+                            )
+                        }),
+                    ))
                 });
                 if let Some((exp, status, paths)) = info {
                     if status != RunStatus::Ok {
@@ -921,7 +1175,8 @@ impl App {
                         run_dir.join("results.h5").exists()
                             || arts.iter().any(|a| {
                                 (a.kind == "result" || a.path.ends_with(".h5"))
-                                    && (exp_dir.join(&a.path).exists() || run_dir.join(&a.path).exists())
+                                    && (exp_dir.join(&a.path).exists()
+                                        || run_dir.join(&a.path).exists())
                             })
                     });
                     if let Some(w) = self.shell.open.get_mut(id) {
@@ -945,14 +1200,35 @@ impl App {
     }
 
     fn export_runs_csv(&mut self, id: &str) {
-        let Some(w) = self.shell.open.get(id) else { return };
+        let Some(w) = self.shell.open.get(id) else {
+            return;
+        };
         let f = Filter::parse(&w.filter_text).unwrap_or_default();
-        let rows: Vec<&RunRecord> = w.runs.iter().filter(|r| f.matches(r) && (w.show_failed || r.status == RunStatus::Ok)).collect();
+        let rows: Vec<&RunRecord> = w
+            .runs
+            .iter()
+            .filter(|r| f.matches(r) && (w.show_failed || r.status == RunStatus::Ok))
+            .collect();
         let csv = nyx_engine::facade::store::runs::to_csv(&rows);
-        let name = format!("{}-runs.csv", nyx_engine::facade::store::util::slug(&w.title()));
-        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(name).save_file() else { return };
+        let name = format!(
+            "{}-runs.csv",
+            nyx_engine::facade::store::util::slug(&w.title())
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CSV", &["csv"])
+            .set_file_name(name)
+            .save_file()
+        else {
+            return;
+        };
         match std::fs::write(&path, csv) {
-            Ok(()) => self.status = format!("Exported {} to {}", fmt::plural(rows.len(), "run"), path.display()),
+            Ok(()) => {
+                self.status = format!(
+                    "Exported {} to {}",
+                    fmt::plural(rows.len(), "run"),
+                    path.display()
+                )
+            }
             Err(e) => self.set_error(format!("Could not write the file: {e}")),
         }
     }
@@ -961,7 +1237,15 @@ impl App {
 
     /// Unified calm instrument header bar: title, experiment & physics selectors, save glyph on the left;
     /// Undo/Redo, More ▾, Script dock toggle, and the sole filled Compute CTA on the right.
-    fn wf_header_bar(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>, locked: bool, can_undo: bool, can_redo: bool) {
+    fn wf_header_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut OpenWf,
+        acts: &mut Vec<Act>,
+        locked: bool,
+        can_undo: bool,
+        can_redo: bool,
+    ) {
         let ctx = ui.ctx().clone();
         let load_bad = w.load_error.is_some();
         egui::Panel::top("wf_header_bar")
@@ -1227,14 +1511,35 @@ impl App {
     // ------------------------------------------------------------------------------------------------------ the bar
 
     /// The experiments of the workflow as one menu of the bar (ADR 124): choose, rename, start blank, fork, diff vs parent, link two.
-    fn experiment_menu(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>, locked: bool) {
+    fn experiment_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut OpenWf,
+        acts: &mut Vec<Act>,
+        locked: bool,
+    ) {
         let ctx = ui.ctx().clone();
         let exps: Vec<(String, String, Option<String>, usize)> = match &w.dir {
-            Some(d) => d.wf.experiments.iter().map(|e| (e.id.clone(), e.title.clone(), e.parent.clone(), e.runs.count)).collect(),
+            Some(d) => {
+                d.wf.experiments
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.id.clone(),
+                            e.title.clone(),
+                            e.parent.clone(),
+                            e.runs.count,
+                        )
+                    })
+                    .collect()
+            }
             None => vec![("e1".into(), "Experiment 1".into(), None, 0)],
         };
         let cur_exp = exps.iter().find(|e| e.0 == w.exp).cloned();
-        let current = cur_exp.as_ref().map(|e| e.1.clone()).unwrap_or_else(|| "Experiment 1".into());
+        let current = cur_exp
+            .as_ref()
+            .map(|e| e.1.clone())
+            .unwrap_or_else(|| "Experiment 1".into());
         let rename_key = egui::Id::unique(("wf_exp_rename", &w.id));
         ui.add_enabled_ui(!locked, |ui| {
             ui.menu_button(format!("{current} ▾"), |ui| {
@@ -1336,7 +1641,12 @@ impl App {
             .project()
             .physics
             .iter()
-            .map(|s| (s.physics.clone(), fmt::physics_sub_label(&s.physics, &s.study.kind).to_string()))
+            .map(|s| {
+                (
+                    s.physics.clone(),
+                    fmt::physics_sub_label(&s.physics, &s.study.kind).to_string(),
+                )
+            })
             .collect();
         let in_ids: Vec<&str> = in_project.iter().map(|(id, _)| id.as_str()).collect();
         let free: Vec<String> = self
@@ -1365,13 +1675,22 @@ impl App {
                                 for (p, sub_label) in &in_project {
                                     let on = active == *p;
                                     let resp = ui
-                                        .add(egui::Button::selectable(on, RichText::new(sub_label).size(13.0)))
-                                        .on_hover_text(format!("{} (click to switch active physics)", self.physics_name(p)));
+                                        .add(egui::Button::selectable(
+                                            on,
+                                            RichText::new(sub_label).size(13.0),
+                                        ))
+                                        .on_hover_text(format!(
+                                            "{} (click to switch active physics)",
+                                            self.physics_name(p)
+                                        ));
                                     if resp.clicked() && !on {
                                         self.cmd("set_active", serde_json::json!({ "physics": p }));
                                         self.picking = None;
                                         self.rules_dirty = true;
-                                        self.current = self.results.iter().position(|r| r.physics.as_deref() == Some(p.as_str()));
+                                        self.current = self
+                                            .results
+                                            .iter()
+                                            .position(|r| r.physics.as_deref() == Some(p.as_str()));
                                     }
                                 }
                             });
@@ -1386,12 +1705,17 @@ impl App {
                                 self.cmd("set_active", serde_json::json!({ "physics": id }));
                                 self.picking = None;
                                 self.rules_dirty = true;
-                                self.current = self.results.iter().position(|r| r.physics.as_deref() == Some(id.as_str()));
+                                self.current = self
+                                    .results
+                                    .iter()
+                                    .position(|r| r.physics.as_deref() == Some(id.as_str()));
                                 ui.close();
                             }
                         }
                     });
-                    add_btn.response.on_hover_text("Add another physics to this workflow (remove via More ▾)");
+                    add_btn
+                        .response
+                        .on_hover_text("Add another physics to this workflow (remove via More ▾)");
                 }
             });
         });
@@ -1400,7 +1724,14 @@ impl App {
     // ------------------------------------------------------------------------------------------------------ slim progress strip
 
     /// Slim top progress strip unified across single Compute (`self.shell.run`) and active Sweep (`self.sweep`) (`I1`, `K3`, `Y3`, `Y4`).
-    fn wf_progress_strip(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, _acts: &mut Vec<Act>, locked: bool, sweep_active: bool) {
+    fn wf_progress_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut OpenWf,
+        _acts: &mut Vec<Act>,
+        locked: bool,
+        sweep_active: bool,
+    ) {
         let ctx = ui.ctx().clone();
         let log_drawer_id = egui::Id::unique(("wf_show_log_drawer", &w.id));
         let runs_drawer_id = egui::Id::unique(("wf_show_runs_drawer", &w.id));
@@ -1411,19 +1742,40 @@ impl App {
             Some(j) => (j.1.status(), j.1.log()),
             None => (Default::default(), vec![]),
         };
-        let sweep_snap = self.sweep.as_ref().filter(|a| a.wf_id == w.id && !a.complete()).map(|a| {
-            let done = a.finished();
-            let total = a.points.len().max(1);
-            let active_stage = a.points.iter().find(|p| p.state == "running").map(|p| p.stage.clone()).unwrap_or_default();
-            (a.param.clone(), done, total, active_stage, a.points.clone())
-        });
+        let sweep_snap = self
+            .sweep
+            .as_ref()
+            .filter(|a| a.wf_id == w.id && !a.complete())
+            .map(|a| {
+                let done = a.finished();
+                let total = a.points.len().max(1);
+                let active_stage = a
+                    .points
+                    .iter()
+                    .find(|p| p.state == "running")
+                    .map(|p| p.stage.clone())
+                    .unwrap_or_default();
+                (a.param.clone(), done, total, active_stage, a.points.clone())
+            });
 
         egui::Panel::top("wf_progress_strip")
-            .frame(egui::Frame::new().fill(theme::warm(&ctx)).inner_margin(egui::Margin::symmetric(16, 6)).stroke(egui::Stroke::new(1.0, theme::activity(&ctx))))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::warm(&ctx))
+                    .inner_margin(egui::Margin::symmetric(16, 6))
+                    .stroke(egui::Stroke::new(1.0, theme::activity(&ctx))),
+            )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    kit::glyph(ui, if status.cancelled { kit::State::Waiting } else { kit::State::Running });
+                    kit::glyph(
+                        ui,
+                        if status.cancelled {
+                            kit::State::Waiting
+                        } else {
+                            kit::State::Running
+                        },
+                    );
                     if let Some((ref param, done, total, ref stage, _)) = sweep_snap {
                         let frac = done as f32 / total as f32;
                         let msg = if stage.is_empty() {
@@ -1445,17 +1797,48 @@ impl App {
                         ui.label(RichText::new(stage).strong());
                         kit::bar(ui, status.fraction.map(|f| f as f32), 160.0);
                         let t = status.total_seconds;
-                        let pct = status.fraction.map(|f| format!("{:.0} %", f * 100.0)).unwrap_or_else(|| "…".into());
-                        ui.label(kit::mono(format!("{pct} · {:02.0}:{:02.0} ({:.1} s)", (t / 60.0).floor(), t % 60.0, status.stage_seconds)).size(12.5));
+                        let pct = status
+                            .fraction
+                            .map(|f| format!("{:.0} %", f * 100.0))
+                            .unwrap_or_else(|| "…".into());
+                        ui.label(
+                            kit::mono(format!(
+                                "{pct} · {:02.0}:{:02.0} ({:.1} s)",
+                                (t / 60.0).floor(),
+                                t % 60.0,
+                                status.stage_seconds
+                            ))
+                            .size(12.5),
+                        );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if sweep_active && kit::danger(ui, "Cancel sweep").clicked() {
                             self.cancel_sweep();
                         }
-                        if ui.selectable_label(show_runs, if show_runs { "Runs so far ▾" } else { "Runs so far ▸" }).clicked() {
+                        if ui
+                            .selectable_label(
+                                show_runs,
+                                if show_runs {
+                                    "Runs so far ▾"
+                                } else {
+                                    "Runs so far ▸"
+                                },
+                            )
+                            .clicked()
+                        {
                             show_runs = !show_runs;
                         }
-                        if ui.selectable_label(show_log, if show_log { "Solver log ▾" } else { "Solver log ▸" }).clicked() {
+                        if ui
+                            .selectable_label(
+                                show_log,
+                                if show_log {
+                                    "Solver log ▾"
+                                } else {
+                                    "Solver log ▸"
+                                },
+                            )
+                            .clicked()
+                        {
                             show_log = !show_log;
                         }
                     });
@@ -1464,42 +1847,101 @@ impl App {
                 if show_log {
                     ui.add_space(4.0);
                     ui.separator();
-                    egui::ScrollArea::vertical().id_salt(("wf_strip_log", &w.id)).max_height(150.0).stick_to_bottom(true).show(ui, |ui| {
-                        if !log.is_empty() {
-                            for l in log.iter().rev().take(80).rev() {
-                                ui.label(kit::mono(l.as_str()).size(12.0));
+                    egui::ScrollArea::vertical()
+                        .id_salt(("wf_strip_log", &w.id))
+                        .max_height(150.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if !log.is_empty() {
+                                for l in log.iter().rev().take(80).rev() {
+                                    ui.label(kit::mono(l.as_str()).size(12.0));
+                                }
+                            } else if let Some((_, _, _, _, pts)) = &sweep_snap {
+                                for (i, p) in pts.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        kit::status(ui, p.glyph(), p.word());
+                                        ui.label(
+                                            kit::mono(format!(
+                                                "#{}  {}  {}",
+                                                i + 1,
+                                                fmt::si(p.value, "m"),
+                                                p.stage
+                                            ))
+                                            .size(12.0),
+                                        );
+                                    });
+                                }
+                            } else {
+                                ui.label(
+                                    kit::muted(
+                                        ui,
+                                        "The first log line appears when a stage completes.",
+                                    )
+                                    .size(12.5),
+                                );
                             }
-                        } else if let Some((_, _, _, _, pts)) = &sweep_snap {
-                            for (i, p) in pts.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    kit::status(ui, p.glyph(), p.word());
-                                    ui.label(kit::mono(format!("#{}  {}  {}", i + 1, fmt::si(p.value, "m"), p.stage)).size(12.0));
-                                });
-                            }
-                        } else {
-                            ui.label(kit::muted(ui, "The first log line appears when a stage completes.").size(12.5));
-                        }
-                    });
+                        });
                 }
 
                 if show_runs {
                     ui.add_space(4.0);
                     ui.separator();
-                    let ok_runs: Vec<RunRecord> = w.runs.iter().filter(|r| r.status == RunStatus::Ok).cloned().collect();
+                    let ok_runs: Vec<RunRecord> = w
+                        .runs
+                        .iter()
+                        .filter(|r| r.status == RunStatus::Ok)
+                        .cloned()
+                        .collect();
                     if ok_runs.is_empty() {
-                        ui.label(kit::muted(ui, "No completed runs yet. Results appear as each run finishes.").size(12.5));
+                        ui.label(
+                            kit::muted(
+                                ui,
+                                "No completed runs yet. Results appear as each run finishes.",
+                            )
+                            .size(12.5),
+                        );
                     } else if ok_runs.len() == 1 {
                         let r = &ok_runs[0];
                         let units = self.wf_display_units();
                         kit::plain_card(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(format!("Run {}", r.id.split('_').next().unwrap_or(&r.id))).strong());
-                                ui.label(kit::muted(ui, format!("v{} · {}", r.version, fmt::seconds(r.sec))));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Run {}",
+                                        r.id.split('_').next().unwrap_or(&r.id)
+                                    ))
+                                    .strong(),
+                                );
+                                ui.label(kit::muted(
+                                    ui,
+                                    format!("v{} · {}", r.version, fmt::seconds(r.sec)),
+                                ));
                                 for (k, v) in r.params.iter().take(4) {
-                                    ui.label(kit::mono(format!("{}={}", fmt::key_label(k), fmt::param_value_with(k, *v, units))).size(12.0));
+                                    ui.label(
+                                        kit::mono(format!(
+                                            "{}={}",
+                                            fmt::key_label(k),
+                                            fmt::param_value_with(k, *v, units)
+                                        ))
+                                        .size(12.0),
+                                    );
                                 }
-                                for (k, v) in r.metrics.iter().filter(|(k, _)| !matches!(k.as_str(), "dofs" | "n_solutions" | "seconds")).take(4) {
-                                    ui.label(kit::mono(format!("{}={}", fmt::key_label(k), fmt::metric_value_with(k, *v, units))).size(12.0));
+                                for (k, v) in r
+                                    .metrics
+                                    .iter()
+                                    .filter(|(k, _)| {
+                                        !matches!(k.as_str(), "dofs" | "n_solutions" | "seconds")
+                                    })
+                                    .take(4)
+                                {
+                                    ui.label(
+                                        kit::mono(format!(
+                                            "{}={}",
+                                            fmt::key_label(k),
+                                            fmt::metric_value_with(k, *v, units)
+                                        ))
+                                        .size(12.0),
+                                    );
                                 }
                             });
                         });
@@ -1509,7 +1951,10 @@ impl App {
                         if mode_keys.len() >= 2 {
                             keys_y.push(ALL_MODES_Y.into());
                         }
-                        let mut mk: Vec<String> = ok_runs.iter().flat_map(|r| r.metrics.keys().cloned()).collect();
+                        let mut mk: Vec<String> = ok_runs
+                            .iter()
+                            .flat_map(|r| r.metrics.keys().cloned())
+                            .collect();
                         mk.sort();
                         mk.dedup();
                         keys_y.extend(mk);
@@ -1536,36 +1981,56 @@ impl App {
     fn wf_model(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>, locked: bool) {
         if let Some(err) = w.load_error.clone() {
             let ctx = ui.ctx().clone();
-            let path = w.dir.as_ref().map(|d| d.spec_path(&w.exp).display().to_string());
+            let path = w
+                .dir
+                .as_ref()
+                .map(|d| d.spec_path(&w.exp).display().to_string());
             let has_dir = w.dir.is_some();
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::same(24))).show(ui, |ui| {
-                kit::card(ui, theme::card(&ctx), theme::danger(&ctx), 18, |ui| {
-                    ui.set_max_width(680.0);
-                    ui.label(RichText::new("Could not open this workflow").strong().size(18.0).color(theme::danger(&ctx)));
-                    ui.add_space(6.0);
-                    ui.label(err);
-                    if let Some(p) = path {
-                        ui.add_space(4.0);
-                        ui.label(kit::mono(p).color(theme::muted(&ctx)).size(12.5));
-                    }
-                    ui.add_space(12.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if kit::primary(ui, "Retry load").clicked() {
-                            acts.push(Act::LoadExp(w.exp.clone()));
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::page(&ctx))
+                        .inner_margin(egui::Margin::same(24)),
+                )
+                .show(ui, |ui| {
+                    kit::card(ui, theme::card(&ctx), theme::danger(&ctx), 18, |ui| {
+                        ui.set_max_width(680.0);
+                        ui.label(
+                            RichText::new("Could not open this workflow")
+                                .strong()
+                                .size(18.0)
+                                .color(theme::danger(&ctx)),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(err);
+                        if let Some(p) = path {
+                            ui.add_space(4.0);
+                            ui.label(kit::mono(p).color(theme::muted(&ctx)).size(12.5));
                         }
-                        if ui.add_enabled(has_dir, egui::Button::new("Versions…")).clicked() {
-                            self.shell.sheet = Sheet::Versions;
-                            self.shell.version_sel = None;
-                        }
-                        if ui.add_enabled(has_dir, egui::Button::new("Open folder")).clicked() {
-                            acts.push(Act::OpenFolder);
-                        }
-                        if kit::ghost(ui, "Close tab").clicked() {
-                            acts.push(Act::Close);
-                        }
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if kit::primary(ui, "Retry load").clicked() {
+                                acts.push(Act::LoadExp(w.exp.clone()));
+                            }
+                            if ui
+                                .add_enabled(has_dir, egui::Button::new("Versions…"))
+                                .clicked()
+                            {
+                                self.shell.sheet = Sheet::Versions;
+                                self.shell.version_sel = None;
+                            }
+                            if ui
+                                .add_enabled(has_dir, egui::Button::new("Open folder"))
+                                .clicked()
+                            {
+                                acts.push(Act::OpenFolder);
+                            }
+                            if kit::ghost(ui, "Close tab").clicked() {
+                                acts.push(Act::Close);
+                            }
+                        });
                     });
                 });
-            });
             return;
         }
         let readiness = crate::calm::evaluate_readiness(self, w);
@@ -1575,7 +2040,8 @@ impl App {
         let strip = if self.job_kind == Some(JobKind::Mesh) {
             "Meshing…".to_string()
         } else if let Some(err) = self.doc.mesh_error.as_deref().or_else(|| {
-            (self.tab == Tab::Geometry && (self.geometry_dirty || self.geom_edit != self.engine.project().geometry))
+            (self.tab == Tab::Geometry
+                && (self.geometry_dirty || self.geom_edit != self.engine.project().geometry))
                 .then(|| self.geom_ui.error())
                 .flatten()
         }) {
@@ -1588,7 +2054,13 @@ impl App {
                     if let Some(nc) = native_cells.filter(|&nc| nc != simplex_cells) {
                         format!("Mesh · {}D · {} points · {} native ({} simplex) cells · {} boundary facets", m.dim, m.n_points(), nc, simplex_cells, m.n_facets())
                     } else {
-                        format!("Mesh · {}D · {} points · {} cells · {} boundary facets", m.dim, m.n_points(), simplex_cells, m.n_facets())
+                        format!(
+                            "Mesh · {}D · {} points · {} cells · {} boundary facets",
+                            m.dim,
+                            m.n_points(),
+                            simplex_cells,
+                            m.n_facets()
+                        )
                     }
                 }
                 None => "Mesh · not built yet".into(),
@@ -1619,8 +2091,16 @@ impl App {
                     .stroke(egui::Stroke::new(1.0, theme::line(&ctx))),
             )
             .show(ui, |ui| {
-                let rail_btn = |ui: &mut egui::Ui, id_salt: &str, icon: RailIcon, label: &str, active: bool, tip: &str, dot: Option<Color32>| -> egui::Response {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(50.0, 44.0), Sense::click());
+                let rail_btn = |ui: &mut egui::Ui,
+                                id_salt: &str,
+                                icon: RailIcon,
+                                label: &str,
+                                active: bool,
+                                tip: &str,
+                                dot: Option<Color32>|
+                 -> egui::Response {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(50.0, 44.0), Sense::click());
                     let bg = if active {
                         theme::rail_active_bg(&ctx)
                     } else if resp.hovered() {
@@ -1628,11 +2108,18 @@ impl App {
                     } else {
                         Color32::TRANSPARENT
                     };
-                    let fg = if active { theme::accent(&ctx) } else { theme::muted(&ctx) };
+                    let fg = if active {
+                        theme::accent(&ctx)
+                    } else {
+                        theme::muted(&ctx)
+                    };
                     ui.painter().rect_filled(rect, 10.0, bg);
                     if active {
                         ui.painter().rect_filled(
-                            egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 8.0), egui::pos2(rect.left() + 3.0, rect.bottom() - 8.0)),
+                            egui::Rect::from_min_max(
+                                egui::pos2(rect.left(), rect.top() + 8.0),
+                                egui::pos2(rect.left() + 3.0, rect.bottom() - 8.0),
+                            ),
                             2.0,
                             theme::accent(&ctx),
                         );
@@ -1646,9 +2133,15 @@ impl App {
                         if active { theme::text(&ctx) } else { fg },
                     );
                     if let Some(dcol) = dot {
-                        ui.painter().circle_filled(rect.right_top() + egui::vec2(-8.0, 8.0), 3.5, dcol);
+                        ui.painter().circle_filled(
+                            rect.right_top() + egui::vec2(-8.0, 8.0),
+                            3.5,
+                            dcol,
+                        );
                     }
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+                    let resp = resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tip);
                     let _ = id_salt;
                     resp
                 };
@@ -1658,13 +2151,33 @@ impl App {
                 } else {
                     Some(theme::activity_text(&ctx))
                 };
-                if rail_btn(ui, "ov", RailIcon::Overview, "Overview", w.overview_open, "Toggle floating Model Overview & Decision Ledger (Alt+O)", ready_dot).clicked() {
+                if rail_btn(
+                    ui,
+                    "ov",
+                    RailIcon::Overview,
+                    "Overview",
+                    w.overview_open,
+                    "Toggle floating Model Overview & Decision Ledger (Alt+O)",
+                    ready_dot,
+                )
+                .clicked()
+                {
                     w.overview_open = !w.overview_open;
                 }
                 ui.add_space(4.0);
 
                 let on_geom = w.sub == Sub::Main && matches!(w.tab, Tab::Geometry | Tab::Materials);
-                if rail_btn(ui, "geom", RailIcon::Geom, "Geom", on_geom, "Geometry, Mesh & Materials (Alt+1 / Alt+2)", None).clicked() {
+                if rail_btn(
+                    ui,
+                    "geom",
+                    RailIcon::Geom,
+                    "Geom",
+                    on_geom,
+                    "Geometry, Mesh & Materials (Alt+1 / Alt+2)",
+                    None,
+                )
+                .clicked()
+                {
                     if on_geom && w.drawer_open && !w.drawer_tucked {
                         w.drawer_tucked = true;
                     } else {
@@ -1680,7 +2193,17 @@ impl App {
 
                 let on_phys = w.sub == Sub::Main && w.tab == Tab::Physics;
                 let phys_dot = (!self.rule_errors.is_empty()).then(|| theme::danger(&ctx));
-                if rail_btn(ui, "phys", RailIcon::Physics, "Physics", on_phys, "Physics options & boundary conditions (Alt+3)", phys_dot).clicked() {
+                if rail_btn(
+                    ui,
+                    "phys",
+                    RailIcon::Physics,
+                    "Physics",
+                    on_phys,
+                    "Physics options & boundary conditions (Alt+3)",
+                    phys_dot,
+                )
+                .clicked()
+                {
                     if on_phys && w.drawer_open && !w.drawer_tucked {
                         w.drawer_tucked = true;
                     } else {
@@ -1690,7 +2213,17 @@ impl App {
                 ui.add_space(4.0);
 
                 let on_study = w.sub == Sub::Main && w.tab == Tab::Study;
-                if rail_btn(ui, "study", RailIcon::Study, "Study", on_study, "Study mode, parameters, sweep & convergence (Alt+4)", None).clicked() {
+                if rail_btn(
+                    ui,
+                    "study",
+                    RailIcon::Study,
+                    "Study",
+                    on_study,
+                    "Study mode, parameters, sweep & convergence (Alt+4)",
+                    None,
+                )
+                .clicked()
+                {
                     if on_study && w.drawer_open && !w.drawer_tucked {
                         w.drawer_tucked = true;
                     } else {
@@ -1700,7 +2233,17 @@ impl App {
                 ui.add_space(4.0);
 
                 let on_res = w.tab == Tab::Results || w.sub != Sub::Main;
-                if rail_btn(ui, "results", RailIcon::Results, "Results", on_res, "Fields, dispersion, verification & runs (Alt+5)", None).clicked() {
+                if rail_btn(
+                    ui,
+                    "results",
+                    RailIcon::Results,
+                    "Results",
+                    on_res,
+                    "Fields, dispersion, verification & runs (Alt+5)",
+                    None,
+                )
+                .clicked()
+                {
                     if on_res && w.drawer_open && !w.drawer_tucked {
                         w.drawer_tucked = true;
                     } else {
@@ -1711,15 +2254,25 @@ impl App {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     let is_dark = theme::is_dark(&ctx);
                     let (t_icon, t_lbl, t_tip) = if is_dark {
-                        (RailIcon::ThemeLight, "Light", "Switch to Light Editorial theme · dark stage preserved (Ctrl+Shift+L)")
+                        (
+                            RailIcon::ThemeLight,
+                            "Light",
+                            "Switch to Light Editorial theme · dark stage preserved (Ctrl+Shift+L)",
+                        )
                     } else {
-                        (RailIcon::ThemeDark, "Dark", "Switch to Dark theme (Ctrl+Shift+L)")
+                        (
+                            RailIcon::ThemeDark,
+                            "Dark",
+                            "Switch to Dark theme (Ctrl+Shift+L)",
+                        )
                     };
                     if rail_btn(ui, "theme", t_icon, t_lbl, false, t_tip, None).clicked() {
                         self.toggle_theme_mode(&ctx);
                     }
                     ui.add_space(4.0);
-                    let has_block = guardrails.iter().any(|g| g.severity == GuardrailSeverity::Blocking);
+                    let has_block = guardrails
+                        .iter()
+                        .any(|g| g.severity == GuardrailSeverity::Blocking);
                     let g_dot = if has_block {
                         Some(theme::danger(&ctx))
                     } else if !guardrails.is_empty() {
@@ -1733,8 +2286,22 @@ impl App {
                     } else {
                         format!("{} warn", guardrails.len())
                     };
-                    if rail_btn(ui, "guard", RailIcon::Guardrail, &g_lbl, g_on, "Physics & mesh guardrails (INC-03, RAM gate, parked regions)", g_dot).clicked() {
-                        w.subcard = if g_on { None } else { Some(SubCard::Guardrails) };
+                    if rail_btn(
+                        ui,
+                        "guard",
+                        RailIcon::Guardrail,
+                        &g_lbl,
+                        g_on,
+                        "Physics & mesh guardrails (INC-03, RAM gate, parked regions)",
+                        g_dot,
+                    )
+                    .clicked()
+                    {
+                        w.subcard = if g_on {
+                            None
+                        } else {
+                            Some(SubCard::Guardrails)
+                        };
                     }
                 });
             });
@@ -1766,7 +2333,10 @@ impl App {
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         if ui
-                            .add(egui::Button::new(RichText::new("›").size(16.0).strong()).min_size(egui::vec2(26.0, 28.0)))
+                            .add(
+                                egui::Button::new(RichText::new("›").size(16.0).strong())
+                                    .min_size(egui::vec2(26.0, 28.0)),
+                            )
                             .on_hover_text("Expand primary drawer (Ctrl+B)")
                             .clicked()
                         {
@@ -1782,12 +2352,30 @@ impl App {
                             Tab::Results | Tab::Analysis => "Results",
                         };
                         let avail_h = ui.available_height().max(90.0);
-                        let (vrect, vresp) = ui.allocate_exact_size(egui::vec2(26.0, avail_h.min(180.0)), Sense::click());
-                        let galley = ui.painter().layout_no_wrap(stage_lbl.into(), egui::FontId::proportional(12.5), theme::muted(&ctx));
-                        let ts = egui::epaint::TextShape::new(vrect.center() - galley.size() * 0.5, galley, theme::muted(&ctx))
-                            .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
+                        let (vrect, vresp) = ui.allocate_exact_size(
+                            egui::vec2(26.0, avail_h.min(180.0)),
+                            Sense::click(),
+                        );
+                        let galley = ui.painter().layout_no_wrap(
+                            stage_lbl.into(),
+                            egui::FontId::proportional(12.5),
+                            theme::muted(&ctx),
+                        );
+                        let ts = egui::epaint::TextShape::new(
+                            vrect.center() - galley.size() * 0.5,
+                            galley,
+                            theme::muted(&ctx),
+                        )
+                        .with_angle_and_anchor(
+                            -std::f32::consts::FRAC_PI_2,
+                            egui::Align2::CENTER_CENTER,
+                        );
                         ui.painter().add(ts);
-                        if vresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Expand {stage_lbl} drawer")).clicked() {
+                        if vresp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Expand {stage_lbl} drawer"))
+                            .clicked()
+                        {
                             w.drawer_open = true;
                             w.drawer_tucked = false;
                         }
@@ -1801,8 +2389,14 @@ impl App {
         let avail = ui.available_width();
         let max_panel = (avail * 0.62).max(460.0);
         let default_w = (400.0 * zoom.clamp(1.0, 1.35)).min(max_panel);
-        let initial_w = self.inspector_width_saved().map(|v| v.clamp(340.0, max_panel)).unwrap_or(default_w);
-        let gen_id = ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("wf_inspector_gen")).unwrap_or(0));
+        let initial_w = self
+            .inspector_width_saved()
+            .map(|v| v.clamp(340.0, max_panel))
+            .unwrap_or(default_w);
+        let gen_id = ctx.data(|d| {
+            d.get_temp::<u64>(egui::Id::unique("wf_inspector_gen"))
+                .unwrap_or(0)
+        });
         let panel_id = egui::Id::unique(("wf_inspector", gen_id));
         let unassigned_mats = self.unassigned_material_count();
 
@@ -1907,10 +2501,24 @@ impl App {
                     });
             });
         let rect = resp.response.rect;
-        let grip = egui::Rect::from_min_max(egui::pos2(rect.right() - 8.0, rect.top()), rect.right_bottom());
-        let grip_resp = ui.interact(grip, egui::Id::unique("wf_inspector_grip"), egui::Sense::click());
-        let pill_color = if grip_resp.hovered() { theme::accent(&ctx) } else { theme::edge(&ctx) };
-        let pill = egui::Rect::from_center_size(egui::pos2(rect.right() - 2.0, rect.center().y), egui::vec2(3.0, 32.0));
+        let grip = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - 8.0, rect.top()),
+            rect.right_bottom(),
+        );
+        let grip_resp = ui.interact(
+            grip,
+            egui::Id::unique("wf_inspector_grip"),
+            egui::Sense::click(),
+        );
+        let pill_color = if grip_resp.hovered() {
+            theme::accent(&ctx)
+        } else {
+            theme::edge(&ctx)
+        };
+        let pill = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 2.0, rect.center().y),
+            egui::vec2(3.0, 32.0),
+        );
         ui.painter().rect_filled(pill, 2.0, pill_color);
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         let resizing_key = egui::Id::unique("wf_inspector_resizing");
@@ -1920,7 +2528,10 @@ impl App {
             ctx.data_mut(|d| d.insert_temp(resizing_key, false));
             self.save_inspector_width(Some(rect.width()));
         }
-        if grip_resp.on_hover_text("Drag edge to resize · double-click to reset width").double_clicked() {
+        if grip_resp
+            .on_hover_text("Drag edge to resize · double-click to reset width")
+            .double_clicked()
+        {
             self.save_inspector_width(None);
             ctx.data_mut(|d| {
                 d.insert_temp(egui::Id::unique("wf_inspector_gen"), gen_id + 1);
@@ -1955,20 +2566,36 @@ impl App {
                     .on_hover_text("Compute solves on exactly this mesh; it is rebuilt from the recipe, never stored.");
             });
         let room = ui.available_height();
-        if self.bottom_open && self.show_results && !w.split_results && room > 380.0 && self.current.is_some_and(|i| self.results[i].sols.len() > 1) {
+        if self.bottom_open
+            && self.show_results
+            && !w.split_results
+            && room > 380.0
+            && self.current.is_some_and(|i| self.results[i].sols.len() > 1)
+        {
             egui::Panel::bottom("wf_modes")
                 .default_size(170.0)
                 .size_range(90.0..=(room * 0.38))
                 .resizable(true)
-                .frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::symmetric(14, 8)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::page(&ctx))
+                        .inner_margin(egui::Margin::symmetric(14, 8))
+                        .stroke(egui::Stroke::new(1.0, theme::line(&ctx))),
+                )
                 .show(ui, |ui| self.results_panel(ui));
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::same(8)))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::page(&ctx))
+                    .inner_margin(egui::Margin::same(8)),
+            )
             .show(ui, |ui| {
                 let stage_rect = ui.available_rect_before_wrap();
-                let show_split = w.split_results && (!w.runs.is_empty() || self.show_results) && stage_rect.width() >= 580.0;
+                let show_split = w.split_results
+                    && (!w.runs.is_empty() || self.show_results)
+                    && stage_rect.width() >= 580.0;
                 let canvas_rect = if show_split {
                     let left_w = (stage_rect.width() * 0.56).max(300.0);
                     let right_w = (stage_rect.width() - left_w - 8.0).max(240.0);
@@ -1976,18 +2603,26 @@ impl App {
                     let mut left_canvas_rect = stage_rect;
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.allocate_ui_with_layout(egui::vec2(left_w, avail_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                            let canvas = egui::Frame::new()
-                                .corner_radius(12)
-                                .stroke(egui::Stroke::new(1.0, theme::line(&ctx)))
-                                .show(ui, |ui| {
-                                    crate::spans::span("viewport_ui", || self.viewport_ui(ui));
-                                });
-                            left_canvas_rect = canvas.response.rect;
-                        });
-                        ui.allocate_ui_with_layout(egui::vec2(right_w, avail_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                            self.wf_split_results_card(ui, w, acts, avail_h);
-                        });
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(left_w, avail_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                let canvas = egui::Frame::new()
+                                    .corner_radius(12)
+                                    .stroke(egui::Stroke::new(1.0, theme::line(&ctx)))
+                                    .show(ui, |ui| {
+                                        crate::spans::span("viewport_ui", || self.viewport_ui(ui));
+                                    });
+                                left_canvas_rect = canvas.response.rect;
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(right_w, avail_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                self.wf_split_results_card(ui, w, acts, avail_h);
+                            },
+                        );
                     });
                     left_canvas_rect
                 } else {
@@ -2022,82 +2657,113 @@ impl App {
             });
     }
 
-    fn wf_split_results_card(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>, avail_h: f32) {
+    fn wf_split_results_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut OpenWf,
+        acts: &mut Vec<Act>,
+        avail_h: f32,
+    ) {
         let units = self.wf_display_units();
-        kit::shaded_section(ui, theme::SectionTone::Materials, "Results & Dispersion", None, |ui| {
-            let (xk, yk, pts) = Self::series(w, false, &Filter::default());
-            let mode_keys = mode_neff_keys(&w.runs);
-            ui.horizontal_wrapped(|ui| {
-                if pts.len() >= 2 {
-                    let mut keys_x: Vec<String> = vec!["run".into()];
-                    let mut keys_y: Vec<String> = vec![];
-                    if mode_keys.len() >= 2 {
-                        keys_y.push(ALL_MODES_Y.into());
+        kit::shaded_section(
+            ui,
+            theme::SectionTone::Materials,
+            "Results & Dispersion",
+            None,
+            |ui| {
+                let (xk, yk, pts) = Self::series(w, false, &Filter::default());
+                let mode_keys = mode_neff_keys(&w.runs);
+                ui.horizontal_wrapped(|ui| {
+                    if pts.len() >= 2 {
+                        let mut keys_x: Vec<String> = vec!["run".into()];
+                        let mut keys_y: Vec<String> = vec![];
+                        if mode_keys.len() >= 2 {
+                            keys_y.push(ALL_MODES_Y.into());
+                        }
+                        let mut raw_y: Vec<String> = vec![];
+                        for r in &w.runs {
+                            keys_x.extend(r.params.keys().cloned());
+                            raw_y.extend(r.metrics.keys().cloned());
+                        }
+                        keys_x.sort();
+                        keys_x.dedup();
+                        raw_y.sort();
+                        raw_y.dedup();
+                        keys_y.extend(raw_y);
+                        combo(ui, "X", &mut w.plot_x, &xk, &keys_x);
+                        combo(ui, "Y", &mut w.plot_y, &yk, &keys_y);
                     }
-                    let mut raw_y: Vec<String> = vec![];
-                    for r in &w.runs {
-                        keys_x.extend(r.params.keys().cloned());
-                        raw_y.extend(r.metrics.keys().cloned());
-                    }
-                    keys_x.sort();
-                    keys_x.dedup();
-                    raw_y.sort();
-                    raw_y.dedup();
-                    keys_y.extend(raw_y);
-                    combo(ui, "X", &mut w.plot_x, &xk, &keys_x);
-                    combo(ui, "Y", &mut w.plot_y, &yk, &keys_y);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Close split view").clicked() {
-                        w.split_results = false;
-                    }
-                    if !w.runs.is_empty() && ui.small_button("Runs ↗").clicked() {
-                        acts.push(Act::Sub(Sub::Runs));
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Close split view")
+                            .clicked()
+                        {
+                            w.split_results = false;
+                        }
+                        if !w.runs.is_empty() && ui.small_button("Runs ↗").clicked() {
+                            acts.push(Act::Sub(Sub::Runs));
+                        }
+                    });
                 });
-            });
-            ui.add_space(6.0);
-            let flat = pts.windows(2).all(|p| (p[0].2 - p[1].2).abs() <= 1e-12 * p[0].2.abs().max(1e-300)) && xk == "run" && yk != ALL_MODES_Y;
-            if pts.len() >= 2 && !flat {
-                let plot_h = (avail_h - 190.0).clamp(180.0, 340.0);
-                self.runs_plot(ui, w, plot_h);
-            } else if let Some(cur) = self.current {
-                let scalars: Vec<(String, String)> = self.results[cur]
-                    .result
-                    .scalars
-                    .iter()
-                    .take(8)
-                    .filter_map(|(k, v)| match v {
-                        nyx_engine::facade::physics::Scalar::Num(x) => Some((k.clone(), fmt::si(*x, ""))),
-                        nyx_engine::facade::physics::Scalar::Text(_) => None,
-                    })
-                    .collect();
-                for (k, val) in scalars {
-                    kit::kv_row(ui, &k, &val);
-                }
                 ui.add_space(6.0);
-                ui.label(kit::muted(ui, "Sweep a parameter or run a second Compute point to plot dispersion trends here.").size(12.0));
-            } else if let Some(last) = w.runs.iter().rev().find(|r| r.status == RunStatus::Ok) {
-                for (k, v) in last.metrics.iter().take(6) {
-                    kit::kv_row(ui, &fmt::key_label(k), &fmt::metric_value_with(k, *v, units));
+                let flat = pts
+                    .windows(2)
+                    .all(|p| (p[0].2 - p[1].2).abs() <= 1e-12 * p[0].2.abs().max(1e-300))
+                    && xk == "run"
+                    && yk != ALL_MODES_Y;
+                if pts.len() >= 2 && !flat {
+                    let plot_h = (avail_h - 190.0).clamp(180.0, 340.0);
+                    self.runs_plot(ui, w, plot_h);
+                } else if let Some(cur) = self.current {
+                    let scalars: Vec<(String, String)> = self.results[cur]
+                        .result
+                        .scalars
+                        .iter()
+                        .take(8)
+                        .filter_map(|(k, v)| match v {
+                            nyx_engine::facade::physics::Scalar::Num(x) => {
+                                Some((k.clone(), fmt::si(*x, "")))
+                            }
+                            nyx_engine::facade::physics::Scalar::Text(_) => None,
+                        })
+                        .collect();
+                    for (k, val) in scalars {
+                        kit::kv_row(ui, &k, &val);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(kit::muted(ui, "Sweep a parameter or run a second Compute point to plot dispersion trends here.").size(12.0));
+                } else if let Some(last) = w.runs.iter().rev().find(|r| r.status == RunStatus::Ok) {
+                    for (k, v) in last.metrics.iter().take(6) {
+                        kit::kv_row(
+                            ui,
+                            &fmt::key_label(k),
+                            &fmt::metric_value_with(k, *v, units),
+                        );
+                    }
+                } else {
+                    ui.label(kit::muted(ui, "No solve results yet.").size(12.5));
                 }
-            } else {
-                ui.label(kit::muted(ui, "No solve results yet.").size(12.5));
-            }
-            if self.current.is_some() {
-                ui.add_space(6.0);
-                self.validated_line(ui);
-            }
-        });
+                if self.current.is_some() {
+                    ui.add_space(6.0);
+                    self.validated_line(ui);
+                }
+            },
+        );
     }
 
     // ------------------------------------------------------------------------------------------------------ analysis
 
     fn axes(w: &OpenWf) -> (String, String) {
-        let ok: Vec<&RunRecord> = w.runs.iter().filter(|r| r.status == RunStatus::Ok).collect();
+        let ok: Vec<&RunRecord> = w
+            .runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Ok)
+            .collect();
         let varies = |k: &str| {
             let v: Vec<f64> = ok.iter().filter_map(|r| r.params.get(k).copied()).collect();
-            v.windows(2).any(|p| (p[0] - p[1]).abs() > 1e-15 * p[0].abs().max(1e-300))
+            v.windows(2)
+                .any(|p| (p[0] - p[1]).abs() > 1e-15 * p[0].abs().max(1e-300))
         };
         let mut pk: Vec<&String> = ok.iter().flat_map(|r| r.params.keys()).collect();
         pk.sort();
@@ -2105,34 +2771,64 @@ impl App {
         let x = if !w.plot_x.is_empty() {
             w.plot_x.clone()
         } else {
-            pk.iter().find(|k| varies(k)).map(|k| k.to_string()).unwrap_or_else(|| "run".into())
+            pk.iter()
+                .find(|k| varies(k))
+                .map(|k| k.to_string())
+                .unwrap_or_else(|| "run".into())
         };
-        let mut mk: Vec<&String> = ok.iter().flat_map(|r| r.metrics.keys()).filter(|k| !matches!(k.as_str(), "dofs" | "n_solutions")).collect();
+        let mut mk: Vec<&String> = ok
+            .iter()
+            .flat_map(|r| r.metrics.keys())
+            .filter(|k| !matches!(k.as_str(), "dofs" | "n_solutions"))
+            .collect();
         mk.sort();
         mk.dedup();
         let mvaries = |k: &str| {
-            let v: Vec<f64> = ok.iter().filter_map(|r| r.metrics.get(k).copied()).collect();
-            v.windows(2).any(|p| (p[0] - p[1]).abs() > 1e-9 * p[0].abs().max(p[1].abs()).max(1e-300))
+            let v: Vec<f64> = ok
+                .iter()
+                .filter_map(|r| r.metrics.get(k).copied())
+                .collect();
+            v.windows(2)
+                .any(|p| (p[0] - p[1]).abs() > 1e-9 * p[0].abs().max(p[1].abs()).max(1e-300))
         };
         let y = if !w.plot_y.is_empty() {
             w.plot_y.clone()
         } else if mk.iter().any(|k| *k == "neff_re") {
             "neff_re".into()
         } else {
-            mk.iter().find(|k| k.as_str() != "seconds" && mvaries(k)).or(mk.first()).map(|k| k.to_string()).unwrap_or_default()
+            mk.iter()
+                .find(|k| k.as_str() != "seconds" && mvaries(k))
+                .or(mk.first())
+                .map(|k| k.to_string())
+                .unwrap_or_default()
         };
         (x, y)
     }
 
-    fn series(w: &OpenWf, only_selected: bool, filter: &Filter) -> (String, String, Vec<(String, f64, f64)>) {
+    fn series(
+        w: &OpenWf,
+        only_selected: bool,
+        filter: &Filter,
+    ) -> (String, String, Vec<(String, f64, f64)>) {
         let (xk, yk) = Self::axes(w);
-        let y_lookup = if yk == ALL_MODES_Y { "neff_re_1" } else { yk.as_str() };
+        let y_lookup = if yk == ALL_MODES_Y {
+            "neff_re_1"
+        } else {
+            yk.as_str()
+        };
         let mut pts: Vec<(String, f64, f64)> = vec![];
         for (i, r) in w.runs.iter().enumerate() {
-            if r.status != RunStatus::Ok || !filter.matches(r) || (only_selected && !w.selected.contains(&r.id)) {
+            if r.status != RunStatus::Ok
+                || !filter.matches(r)
+                || (only_selected && !w.selected.contains(&r.id))
+            {
                 continue;
             }
-            let x = if xk == "run" { Some(i as f64 + 1.0) } else { r.params.get(&xk).copied() };
+            let x = if xk == "run" {
+                Some(i as f64 + 1.0)
+            } else {
+                r.params.get(&xk).copied()
+            };
             if let (Some(x), Some(y)) = (x, r.metrics.get(y_lookup).copied()) {
                 pts.push((r.id.clone(), x, y));
             }
@@ -2148,7 +2844,13 @@ impl App {
         use egui_plot::MarkerShape as M;
         const SHAPES: [M; 5] = [M::Circle, M::Square, M::Diamond, M::Up, M::Cross];
         let ctx = ui.ctx().clone();
-        let palette = [theme::accent(&ctx), theme::series(0), theme::series(1), theme::series(2), theme::series(3)];
+        let palette = [
+            theme::accent(&ctx),
+            theme::series(0),
+            theme::series(1),
+            theme::series(2),
+            theme::series(3),
+        ];
         let ring = theme::text(&ctx);
         let units = self.wf_display_units();
         let active_filter = Filter::parse(&w.filter_text).unwrap_or_default();
@@ -2167,11 +2869,21 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, r)| r.status == RunStatus::Ok && active_filter.matches(r))
-            .filter_map(|(i, r)| if xk == "run" { Some(i as f64 + 1.0) } else { r.params.get(&xk).copied() })
+            .filter_map(|(i, r)| {
+                if xk == "run" {
+                    Some(i as f64 + 1.0)
+                } else {
+                    r.params.get(&xk).copied()
+                }
+            })
             .collect();
         let (x_scale, x_unit) = axis_unit_scale(&xk, &all_x, units);
         let x_lbl = axis_label(&xk, x_unit);
-        let y_lbl = if is_all_modes { "n_eff (real)".to_string() } else { fmt::key_label(&yk) };
+        let y_lbl = if is_all_modes {
+            "n_eff (real)".to_string()
+        } else {
+            fmt::key_label(&yk)
+        };
 
         let mut render_series: Vec<(String, Color32, M, bool, Vec<PlotPointRec>)> = vec![];
         if is_all_modes && !mode_keys.is_empty() {
@@ -2182,14 +2894,23 @@ impl App {
                     if !versions_seen.contains(&g.key.version) {
                         versions_seen.push(g.key.version);
                     }
-                    let v_ord = versions_seen.iter().position(|v| *v == g.key.version).unwrap_or(0);
+                    let v_ord = versions_seen
+                        .iter()
+                        .position(|v| *v == g.key.version)
+                        .unwrap_or(0);
                     let col = palette[(m_idx - 1) % palette.len()];
                     let lbl = if versions_seen.len() > 1 || !g.key.other_params.is_empty() {
                         format!("Mode {m_idx} · {}", g.label)
                     } else {
                         format!("Mode {m_idx}")
                     };
-                    render_series.push((lbl, col, SHAPES[v_ord % SHAPES.len()], g.connect_line, g.points));
+                    render_series.push((
+                        lbl,
+                        col,
+                        SHAPES[v_ord % SHAPES.len()],
+                        g.connect_line,
+                        g.points,
+                    ));
                 }
             }
         } else {
@@ -2198,9 +2919,18 @@ impl App {
             versions_seen.sort_unstable();
             versions_seen.dedup();
             for (si, g) in grouped.into_iter().enumerate() {
-                let v_ord = versions_seen.iter().position(|v| *v == g.key.version).unwrap_or(0);
+                let v_ord = versions_seen
+                    .iter()
+                    .position(|v| *v == g.key.version)
+                    .unwrap_or(0);
                 let col = palette[si % palette.len()];
-                render_series.push((g.label, col, SHAPES[v_ord % SHAPES.len()], g.connect_line, g.points));
+                render_series.push((
+                    g.label,
+                    col,
+                    SHAPES[v_ord % SHAPES.len()],
+                    g.connect_line,
+                    g.points,
+                ));
             }
         }
 
@@ -2217,13 +2947,24 @@ impl App {
             }
         }
         if !is_all_modes {
-            if let Some(last) = render_series.iter().flat_map(|s| s.4.iter()).max_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)) {
+            if let Some(last) = render_series
+                .iter()
+                .flat_map(|s| s.4.iter())
+                .max_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+            {
                 let short_id = last.run_id.split('_').next().unwrap_or(&last.run_id);
-                last_pt = Some((egui_plot::PlotPoint::new(last.x * x_scale, last.y), format!("{short_id}  {}", fmt::metric_value_with(&yk, last.y, units))));
+                last_pt = Some((
+                    egui_plot::PlotPoint::new(last.x * x_scale, last.y),
+                    format!("{short_id}  {}", fmt::metric_value_with(&yk, last.y, units)),
+                ));
             }
         }
 
-        let (lo_y, hi_y) = all_scaled_pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        let (lo_y, hi_y) = all_scaled_pts
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                (a.min(p.1), b.max(p.1))
+            });
         let fit = if !is_all_modes && w.function == "Sensitivity" {
             linear_fit(&all_scaled_pts)
         } else {
@@ -2243,39 +2984,84 @@ impl App {
             for (lbl, col, shape, connect, pts) in &render_series {
                 let coords: Vec<[f64; 2]> = pts.iter().map(|q| [q.x * x_scale, q.y]).collect();
                 if *connect && coords.len() >= 2 {
-                    p.line(egui_plot::Line::new(lbl.clone(), egui_plot::PlotPoints::from(coords.clone())).color(*col));
+                    p.line(
+                        egui_plot::Line::new(
+                            lbl.clone(),
+                            egui_plot::PlotPoints::from(coords.clone()),
+                        )
+                        .color(*col),
+                    );
                 }
-                p.points(egui_plot::Points::new(lbl.clone(), egui_plot::PlotPoints::from(coords)).radius(4.5).color(*col).shape(*shape));
+                p.points(
+                    egui_plot::Points::new(lbl.clone(), egui_plot::PlotPoints::from(coords))
+                        .radius(4.5)
+                        .color(*col)
+                        .shape(*shape),
+                );
             }
             if let Some((slope_val, intercept, r2)) = fit {
-                let (min_x, max_x) = all_scaled_pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), q| (a.min(q.0), b.max(q.0)));
+                let (min_x, max_x) = all_scaled_pts
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), q| {
+                        (a.min(q.0), b.max(q.0))
+                    });
                 if min_x.is_finite() && max_x.is_finite() && max_x > min_x {
-                    let fit_line = vec![[min_x, slope_val * min_x + intercept], [max_x, slope_val * max_x + intercept]];
+                    let fit_line = vec![
+                        [min_x, slope_val * min_x + intercept],
+                        [max_x, slope_val * max_x + intercept],
+                    ];
                     p.line(
-                        egui_plot::Line::new(format!("OLS fit (R² = {r2:.4})"), egui_plot::PlotPoints::from(fit_line))
-                            .color(theme::activity_text(&ctx))
-                            .style(egui_plot::LineStyle::dashed_dense()),
+                        egui_plot::Line::new(
+                            format!("OLS fit (R² = {r2:.4})"),
+                            egui_plot::PlotPoints::from(fit_line),
+                        )
+                        .color(theme::activity_text(&ctx))
+                        .style(egui_plot::LineStyle::dashed_dense()),
                     );
                 }
             }
             if !selected_pts.is_empty() {
-                p.points(egui_plot::Points::new("ticked", egui_plot::PlotPoints::from(selected_pts)).radius(9.0).color(ring).filled(false).shape(M::Circle));
+                p.points(
+                    egui_plot::Points::new("ticked", egui_plot::PlotPoints::from(selected_pts))
+                        .radius(9.0)
+                        .color(ring)
+                        .filled(false)
+                        .shape(M::Circle),
+                );
             }
             if let Some((at, text)) = last_pt {
-                p.text(egui_plot::Text::new("last run", at, text).anchor(egui::Align2::RIGHT_BOTTOM).color(ring));
+                p.text(
+                    egui_plot::Text::new("last run", at, text)
+                        .anchor(egui::Align2::RIGHT_BOTTOM)
+                        .color(ring),
+                );
             }
         });
 
         // External collapsible legend outside the plot canvas so series names never overlap curves
         if render_series.len() > 1 || fit.is_some() {
             let leg_id = egui::Id::unique(("runs_plot_legend", &w.id));
-            let mut open = ctx.data(|d| d.get_temp::<bool>(leg_id).unwrap_or(render_series.len() <= 6));
+            let mut open = ctx.data(|d| {
+                d.get_temp::<bool>(leg_id)
+                    .unwrap_or(render_series.len() <= 6)
+            });
             ui.horizontal(|ui| {
-                if ui.small_button(if open { format!("Legend ({}) ▾", render_series.len()) } else { format!("Legend ({}) ▸", render_series.len()) }).clicked() {
+                if ui
+                    .small_button(if open {
+                        format!("Legend ({}) ▾", render_series.len())
+                    } else {
+                        format!("Legend ({}) ▸", render_series.len())
+                    })
+                    .clicked()
+                {
                     open = !open;
                 }
                 if let Some((_, _, r2)) = fit {
-                    ui.label(kit::mono(format!("OLS R² = {r2:.4}")).color(theme::activity_text(&ctx)).size(12.0));
+                    ui.label(
+                        kit::mono(format!("OLS R² = {r2:.4}"))
+                            .color(theme::activity_text(&ctx))
+                            .size(12.0),
+                    );
                 }
             });
             if open {
@@ -2284,7 +3070,8 @@ impl App {
                     for (lbl, col, _, _, _) in &render_series {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
                             ui.painter().circle_filled(rect.center(), 4.5, *col);
                             ui.label(kit::muted(ui, lbl.as_str()).size(12.0));
                         });
@@ -2535,7 +3322,11 @@ impl App {
             .map(|s| s.study.kind.clone())
             .unwrap_or_default();
 
-        let mut pk: Vec<String> = w.runs.iter().flat_map(|r| r.params.keys().cloned()).collect();
+        let mut pk: Vec<String> = w
+            .runs
+            .iter()
+            .flat_map(|r| r.params.keys().cloned())
+            .collect();
         pk.sort();
         pk.dedup();
         let mut mk: Vec<String> = w
@@ -2544,7 +3335,11 @@ impl App {
             .flat_map(|r| r.metrics.keys().cloned())
             .filter(|k| !matches!(k.as_str(), "n_solutions"))
             .collect();
-        mk.sort_by(|a, b| Self::metric_priority(a).cmp(&Self::metric_priority(b)).then_with(|| a.cmp(b)));
+        mk.sort_by(|a, b| {
+            Self::metric_priority(a)
+                .cmp(&Self::metric_priority(b))
+                .then_with(|| a.cmp(b))
+        });
         mk.dedup();
 
         let active_sweep_params = self.active_sweep_params(w);
@@ -2553,11 +3348,28 @@ impl App {
 
         // Scope default visible columns by active physics when runs change and user hasn't manually customized
         let cols_state_id = egui::Id::unique(("wf_cols_state", &w.id));
-        let mut cols_state = ctx.data(|d| d.get_temp::<ColsUiState>(cols_state_id)).unwrap_or_default();
-        let sig = (w.exp.clone(), active_phys.clone(), active_study.clone(), mk.len());
+        let mut cols_state = ctx
+            .data(|d| d.get_temp::<ColsUiState>(cols_state_id))
+            .unwrap_or_default();
+        let sig = (
+            w.exp.clone(),
+            active_phys.clone(),
+            active_study.clone(),
+            mk.len(),
+        );
         if !cols_state.user_edited && cols_state.scoped_sig != sig && !mk.is_empty() {
-            if w.hidden_cols.is_empty() || cols_state.preset == Some(ColPreset::Summary) || cols_state.preset.is_none() {
-                w.hidden_cols = hidden_cols_for_preset(&pk, &mk, &varying_set, &active_phys, &active_study, ColPreset::Summary);
+            if w.hidden_cols.is_empty()
+                || cols_state.preset == Some(ColPreset::Summary)
+                || cols_state.preset.is_none()
+            {
+                w.hidden_cols = hidden_cols_for_preset(
+                    &pk,
+                    &mk,
+                    &varying_set,
+                    &active_phys,
+                    &active_study,
+                    ColPreset::Summary,
+                );
                 cols_state.preset = Some(ColPreset::Summary);
             }
             cols_state.scoped_sig = sig;
@@ -2565,7 +3377,9 @@ impl App {
         }
 
         let search_id = egui::Id::unique(("wf_cols_search", &w.id));
-        let mut cols_search = ctx.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
+        let mut cols_search = ctx
+            .data(|d| d.get_temp::<String>(search_id))
+            .unwrap_or_default();
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -2574,61 +3388,100 @@ impl App {
                 ui.label(kit::muted(ui, "Presets").size(12.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for preset in [ColPreset::Summary, ColPreset::Modes, ColPreset::Shares, ColPreset::Parameters, ColPreset::All] {
+                    for preset in [
+                        ColPreset::Summary,
+                        ColPreset::Modes,
+                        ColPreset::Shares,
+                        ColPreset::Parameters,
+                        ColPreset::All,
+                    ] {
                         let on = cols_state.preset == Some(preset);
                         if ui.selectable_label(on, preset.label()).clicked() {
-                            w.hidden_cols = hidden_cols_for_preset(&pk, &mk, &varying_set, &active_phys, &active_study, preset);
+                            w.hidden_cols = hidden_cols_for_preset(
+                                &pk,
+                                &mk,
+                                &varying_set,
+                                &active_phys,
+                                &active_study,
+                                preset,
+                            );
                             cols_state.preset = Some(preset);
                             cols_state.user_edited = true;
                         }
                     }
                 });
                 ui.add_space(4.0);
-                ui.add(egui::TextEdit::singleline(&mut cols_search).hint_text("Search columns…").desired_width(f32::INFINITY));
+                ui.add(
+                    egui::TextEdit::singleline(&mut cols_search)
+                        .hint_text("Search columns…")
+                        .desired_width(f32::INFINITY),
+                );
                 ui.separator();
                 let q = cols_search.trim().to_ascii_lowercase();
                 let matches_q = |raw: &str| {
                     if q.is_empty() {
                         return true;
                     }
-                    raw.to_ascii_lowercase().contains(&q) || fmt::key_label(raw).to_ascii_lowercase().contains(&q)
+                    raw.to_ascii_lowercase().contains(&q)
+                        || fmt::key_label(raw).to_ascii_lowercase().contains(&q)
                 };
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    let param_items: Vec<&String> = pk.iter().filter(|k| matches_q(k)).collect();
-                    let mode_items: Vec<&String> = mk.iter().filter(|k| is_mode_metric(k) && matches_q(k)).collect();
-                    let share_items: Vec<&String> = mk.iter().filter(|k| is_share_metric(k) && !is_mode_metric(k) && matches_q(k)).collect();
-                    let other_items: Vec<&String> = mk.iter().filter(|k| !is_mode_metric(k) && !is_share_metric(k) && matches_q(k)).collect();
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        let param_items: Vec<&String> =
+                            pk.iter().filter(|k| matches_q(k)).collect();
+                        let mode_items: Vec<&String> = mk
+                            .iter()
+                            .filter(|k| is_mode_metric(k) && matches_q(k))
+                            .collect();
+                        let share_items: Vec<&String> = mk
+                            .iter()
+                            .filter(|k| is_share_metric(k) && !is_mode_metric(k) && matches_q(k))
+                            .collect();
+                        let other_items: Vec<&String> = mk
+                            .iter()
+                            .filter(|k| !is_mode_metric(k) && !is_share_metric(k) && matches_q(k))
+                            .collect();
 
-                    let mut draw_group = |title: &str, prefix: &str, items: &[&String]| {
-                        if items.is_empty() {
-                            return;
-                        }
-                        ui.label(RichText::new(title).strong().size(12.0).color(theme::muted(&ctx)));
-                        for k in items {
-                            let full = format!("{prefix}.{k}");
-                            let mut on = !w.hidden_cols.contains(&full);
-                            let lbl = format!("{}  ({})", fmt::key_label(k), k);
-                            if ui.checkbox(&mut on, lbl).changed() {
-                                if on {
-                                    w.hidden_cols.remove(&full);
-                                } else {
-                                    w.hidden_cols.insert(full);
-                                }
-                                cols_state.user_edited = true;
-                                cols_state.preset = None;
+                        let mut draw_group = |title: &str, prefix: &str, items: &[&String]| {
+                            if items.is_empty() {
+                                return;
                             }
-                        }
-                        ui.add_space(4.0);
-                    };
+                            ui.label(
+                                RichText::new(title)
+                                    .strong()
+                                    .size(12.0)
+                                    .color(theme::muted(&ctx)),
+                            );
+                            for k in items {
+                                let full = format!("{prefix}.{k}");
+                                let mut on = !w.hidden_cols.contains(&full);
+                                let lbl = format!("{}  ({})", fmt::key_label(k), k);
+                                if ui.checkbox(&mut on, lbl).changed() {
+                                    if on {
+                                        w.hidden_cols.remove(&full);
+                                    } else {
+                                        w.hidden_cols.insert(full);
+                                    }
+                                    cols_state.user_edited = true;
+                                    cols_state.preset = None;
+                                }
+                            }
+                            ui.add_space(4.0);
+                        };
 
-                    draw_group("Parameters", "params", &param_items);
-                    draw_group("Modes & Eigenvalues", "metrics", &mode_items);
-                    draw_group("Shares & Fractions", "metrics", &share_items);
-                    draw_group("Scalars & Other Metrics", "metrics", &other_items);
-                    if param_items.is_empty() && mode_items.is_empty() && share_items.is_empty() && other_items.is_empty() {
-                        ui.label(kit::muted(ui, "No matching columns."));
-                    }
-                });
+                        draw_group("Parameters", "params", &param_items);
+                        draw_group("Modes & Eigenvalues", "metrics", &mode_items);
+                        draw_group("Shares & Fractions", "metrics", &share_items);
+                        draw_group("Scalars & Other Metrics", "metrics", &other_items);
+                        if param_items.is_empty()
+                            && mode_items.is_empty()
+                            && share_items.is_empty()
+                            && other_items.is_empty()
+                        {
+                            ui.label(kit::muted(ui, "No matching columns."));
+                        }
+                    });
             });
             ctx.data_mut(|d| {
                 d.insert_temp(search_id, cols_search);
@@ -2641,8 +3494,13 @@ impl App {
             }
             ui.separator();
             let n_failed = w.runs.iter().filter(|r| r.status != RunStatus::Ok).count();
-            let failed_lbl = if n_failed > 0 { format!("Show failed ({n_failed})") } else { "Show failed".to_string() };
-            ui.toggle_value(&mut w.show_failed, failed_lbl).on_hover_text("Toggle failed and cancelled runs in the table");
+            let failed_lbl = if n_failed > 0 {
+                format!("Show failed ({n_failed})")
+            } else {
+                "Show failed".to_string()
+            };
+            ui.toggle_value(&mut w.show_failed, failed_lbl)
+                .on_hover_text("Toggle failed and cancelled runs in the table");
         });
     }
 
@@ -2660,18 +3518,38 @@ impl App {
         }
     }
 
-    fn runs_table(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, filter: &Filter, acts: &mut Vec<Act>) {
+    fn runs_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut OpenWf,
+        filter: &Filter,
+        acts: &mut Vec<Act>,
+    ) {
         let ctx = ui.ctx().clone();
         let units = self.wf_display_units();
-        let mut pk: Vec<String> = w.runs.iter().flat_map(|r| r.params.keys().cloned()).collect();
+        let mut pk: Vec<String> = w
+            .runs
+            .iter()
+            .flat_map(|r| r.params.keys().cloned())
+            .collect();
         pk.sort();
         pk.dedup();
         pk.retain(|k| !w.hidden_cols.contains(&format!("params.{k}")));
         let active_sweep_params = self.active_sweep_params(w);
-        let (pinned_pk, other_pk) = partition_param_cols(&pk, &w.runs, &active_sweep_params, &w.plot_x);
+        let (pinned_pk, other_pk) =
+            partition_param_cols(&pk, &w.runs, &active_sweep_params, &w.plot_x);
 
-        let mut mk: Vec<String> = w.runs.iter().flat_map(|r| r.metrics.keys().cloned()).filter(|k| !matches!(k.as_str(), "n_solutions")).collect();
-        mk.sort_by(|a, b| Self::metric_priority(a).cmp(&Self::metric_priority(b)).then_with(|| a.cmp(b)));
+        let mut mk: Vec<String> = w
+            .runs
+            .iter()
+            .flat_map(|r| r.metrics.keys().cloned())
+            .filter(|k| !matches!(k.as_str(), "n_solutions"))
+            .collect();
+        mk.sort_by(|a, b| {
+            Self::metric_priority(a)
+                .cmp(&Self::metric_priority(b))
+                .then_with(|| a.cmp(b))
+        });
         mk.dedup();
         mk.retain(|k| !w.hidden_cols.contains(&format!("metrics.{k}")));
 
@@ -2680,7 +3558,13 @@ impl App {
         if ok_count == 0 && failed_count > 0 && !w.show_failed {
             kit::plain_card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(kit::muted(ui, format!("{} hidden by default.", fmt::plural(failed_count, "failed or cancelled run"))));
+                    ui.label(kit::muted(
+                        ui,
+                        format!(
+                            "{} hidden by default.",
+                            fmt::plural(failed_count, "failed or cancelled run")
+                        ),
+                    ));
                     if kit::ghost(ui, "Show failed").clicked() {
                         w.show_failed = true;
                     }
@@ -2712,9 +3596,22 @@ impl App {
                     parse_iso(&r.t).unwrap_or(0) as f64
                 }
             };
-            let o = if w.by_version { b.version.cmp(&a.version) } else { std::cmp::Ordering::Equal };
-            let o = o.then(key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal).then(a.id.cmp(&b.id)));
-            if w.desc { o.reverse() } else { o }
+            let o = if w.by_version {
+                b.version.cmp(&a.version)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            let o = o.then(
+                key(a)
+                    .partial_cmp(&key(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.id.cmp(&b.id)),
+            );
+            if w.desc {
+                o.reverse()
+            } else {
+                o
+            }
         });
         if w.by_version {
             rows.sort_by_key(|r| std::cmp::Reverse(r.1.version));
@@ -2727,7 +3624,13 @@ impl App {
                 ui.label(RichText::new("No runs yet").strong().size(16.0));
                 ui.label(kit::muted(ui, "Press Compute (F5). Every Compute is recorded here with its parameters, results and the version of the set-up it used."));
                 if w.runs_bad > 0 {
-                    ui.colored_label(theme::danger(&ctx), format!("{} lines of runs.jsonl could not be read and were skipped.", w.runs_bad));
+                    ui.colored_label(
+                        theme::danger(&ctx),
+                        format!(
+                            "{} lines of runs.jsonl could not be read and were skipped.",
+                            w.runs_bad
+                        ),
+                    );
                 }
             });
             return;
@@ -2735,9 +3638,31 @@ impl App {
         let widths = |_k: &str| 124.0;
         let head = |ui: &mut egui::Ui, w: &mut OpenWf, label: &str, key: &str, width: f32| {
             let on = w.sort == key;
-            let t = format!("{}{}", fmt::key_label(label), if on { if w.desc { " ▾" } else { " ▴" } } else { "" });
+            let t = format!(
+                "{}{}",
+                fmt::key_label(label),
+                if on {
+                    if w.desc {
+                        " ▾"
+                    } else {
+                        " ▴"
+                    }
+                } else {
+                    ""
+                }
+            );
             if ui
-                .add_sized([width, 22.0], egui::Label::new(RichText::new(t).size(12.0).strong().color(theme::muted(&ctx))).truncate().sense(Sense::click()))
+                .add_sized(
+                    [width, 22.0],
+                    egui::Label::new(
+                        RichText::new(t)
+                            .size(12.0)
+                            .strong()
+                            .color(theme::muted(&ctx)),
+                    )
+                    .truncate()
+                    .sense(Sense::click()),
+                )
                 .on_hover_text(label)
                 .clicked()
             {
@@ -2907,7 +3832,14 @@ impl App {
 
     /// Details drawer for ANY focused run (`Q3`, `Y1`, `F7`): star, editable note & tags, provenance,
     /// mesh diff warning vs previous run, warm-start/cached badge, Versions link, and full `log.txt` viewer.
-    fn run_details_drawer(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, fr: &RunRecord, prev_run: Option<&RunRecord>, acts: &mut Vec<Act>) {
+    fn run_details_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut OpenWf,
+        fr: &RunRecord,
+        prev_run: Option<&RunRecord>,
+        acts: &mut Vec<Act>,
+    ) {
         let ctx = ui.ctx().clone();
         let log_text = w.dir.as_ref().and_then(|d| {
             let exp_dir = d.root.join(&w.exp);
@@ -2919,7 +3851,11 @@ impl App {
                 fr.artifacts
                     .iter()
                     .find(|a| a.kind == "log" || a.path.ends_with("log.txt"))
-                    .and_then(|a| std::fs::read_to_string(exp_dir.join(&a.path)).ok().or_else(|| std::fs::read_to_string(run_dir.join(&a.path)).ok()))
+                    .and_then(|a| {
+                        std::fs::read_to_string(exp_dir.join(&a.path))
+                            .ok()
+                            .or_else(|| std::fs::read_to_string(run_dir.join(&a.path)).ok())
+                    })
             }
         });
 
@@ -2933,19 +3869,41 @@ impl App {
         kit::plain_card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                let status_col = if fr.status == RunStatus::Ok { theme::success(&ctx) } else { theme::danger(&ctx) };
-                ui.label(RichText::new(format!("Run {}", fr.id)).strong().color(status_col));
-                ui.label(kit::muted(ui, format!("{:?} · {} · {}", fr.status, fmt::seconds(fr.sec), fr.t)).size(12.5));
+                let status_col = if fr.status == RunStatus::Ok {
+                    theme::success(&ctx)
+                } else {
+                    theme::danger(&ctx)
+                };
+                ui.label(
+                    RichText::new(format!("Run {}", fr.id))
+                        .strong()
+                        .color(status_col),
+                );
+                ui.label(
+                    kit::muted(
+                        ui,
+                        format!("{:?} · {} · {}", fr.status, fmt::seconds(fr.sec), fr.t),
+                    )
+                    .size(12.5),
+                );
                 if let Some(reuse) = &fr.reuse {
                     let is_cached = reuse.get("cached").and_then(|v| v.as_bool()) == Some(true);
                     let badge_txt = if is_cached { "Cached" } else { "Warm-start" };
                     kit::badge(ui, theme::warm(&ctx), theme::activity_text(&ctx), badge_txt);
                     ui.label(kit::muted(ui, reuse.to_string()).size(11.5));
                 }
-                if ui.small_button(if fr.star { "★ Starred" } else { "☆ Star" }).clicked() {
+                if ui
+                    .small_button(if fr.star { "★ Starred" } else { "☆ Star" })
+                    .clicked()
+                {
                     acts.push(Act::Star(fr.id.clone(), !fr.star));
                 }
-                if w.dir.is_some() && ui.small_button(format!("Version v{}", fr.version)).on_hover_text("Inspect this version in Versions").clicked() {
+                if w.dir.is_some()
+                    && ui
+                        .small_button(format!("Version v{}", fr.version))
+                        .on_hover_text("Inspect this version in Versions")
+                        .clicked()
+                {
                     self.shell.version_sel = Some(fr.version);
                     self.shell.sheet = Sheet::Versions;
                 }
@@ -2967,39 +3925,59 @@ impl App {
                 }
                 if !fr.spec.is_empty() {
                     let short_spec: String = fr.spec.chars().take(16).collect();
-                    ui.label(kit::mono(format!("spec {short_spec}")).size(12.0)).on_hover_text(&fr.spec);
+                    ui.label(kit::mono(format!("spec {short_spec}")).size(12.0))
+                        .on_hover_text(&fr.spec);
                 }
                 if let Some(cells) = fr.mesh_cells {
                     ui.label(kit::mono(format!("mesh {cells} cells")).size(12.0));
                 }
                 if let Some(ref mh) = fr.mesh_hash {
                     let short_mh: String = mh.chars().take(16).collect();
-                    ui.label(kit::mono(format!("mesh_hash {short_mh}")).size(12.0)).on_hover_text(mh);
+                    ui.label(kit::mono(format!("mesh_hash {short_mh}")).size(12.0))
+                        .on_hover_text(mh);
                 }
             });
             if let Some(warn) = mesh_diff_warning(fr, prev_run) {
-                ui.label(RichText::new(format!("⚠ {warn}")).color(theme::activity_text(&ctx)).size(12.5));
+                ui.label(
+                    RichText::new(format!("⚠ {warn}"))
+                        .color(theme::activity_text(&ctx))
+                        .size(12.5),
+                );
             }
 
             // Editable note & tags (`d.patch_run`)
             if w.dir.is_some() {
                 ui.horizontal(|ui| {
                     ui.label(kit::muted(ui, "Note:").size(12.5));
-                    let r = ui.add(egui::TextEdit::singleline(&mut note_buf).desired_width(280.0).hint_text("Add run note…"));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut note_buf)
+                            .desired_width(280.0)
+                            .hint_text("Add run note…"),
+                    );
                     let enter = r.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                     if (ui.small_button("Save note").clicked() || enter) && note_buf != fr.note {
                         acts.push(Act::PatchRunNote(fr.id.clone(), note_buf.clone()));
                     }
                     ui.label(kit::muted(ui, "Tags:").size(12.5));
                     for tag in &fr.tags {
-                        if kit::chip(ui, tag.as_str()).on_hover_text("Click to remove tag").clicked() {
+                        if kit::chip(ui, tag.as_str())
+                            .on_hover_text("Click to remove tag")
+                            .clicked()
+                        {
                             let mut next = fr.tags.clone();
                             next.retain(|t| t != tag);
                             acts.push(Act::PatchRunTags(fr.id.clone(), next));
                         }
                     }
-                    let tr = ui.add(egui::TextEdit::singleline(&mut tag_buf).desired_width(110.0).hint_text("+ tag, Enter"));
-                    if tr.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !tag_buf.trim().is_empty() {
+                    let tr = ui.add(
+                        egui::TextEdit::singleline(&mut tag_buf)
+                            .desired_width(110.0)
+                            .hint_text("+ tag, Enter"),
+                    );
+                    if tr.lost_focus()
+                        && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !tag_buf.trim().is_empty()
+                    {
                         let mut next = fr.tags.clone();
                         let t = tag_buf.trim().to_lowercase();
                         if !next.contains(&t) {
@@ -3013,7 +3991,12 @@ impl App {
 
             if let Some(ref err) = fr.error {
                 let mut err_buf = err.clone();
-                ui.add(egui::TextEdit::multiline(&mut err_buf).desired_rows(2).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                ui.add(
+                    egui::TextEdit::multiline(&mut err_buf)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace),
+                );
             }
             if let Some(mut text) = log_text {
                 ui.horizontal(|ui| {
@@ -3022,9 +4005,17 @@ impl App {
                         ctx.copy_text(text.clone());
                     }
                 });
-                egui::ScrollArea::vertical().id_salt(("run_log_view", &fr.id)).max_height(110.0).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut text).desired_rows(4).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt(("run_log_view", &fr.id))
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                    });
             }
         });
         ctx.data_mut(|d| d.insert_temp(edit_id, (fr.note.clone(), note_buf, tag_buf)));
@@ -3035,8 +4026,19 @@ impl App {
     fn wf_compare(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>) {
         let ctx = ui.ctx().clone();
         let units = self.wf_display_units();
-        let runs: Vec<RunRecord> = w.runs.iter().filter(|r| w.selected.contains(&r.id)).cloned().collect();
-        let colors = [theme::accent(&ctx), theme::activity(&ctx), theme::series(0), theme::series(2), theme::series(3)];
+        let runs: Vec<RunRecord> = w
+            .runs
+            .iter()
+            .filter(|r| w.selected.contains(&r.id))
+            .cloned()
+            .collect();
+        let colors = [
+            theme::accent(&ctx),
+            theme::activity(&ctx),
+            theme::series(0),
+            theme::series(2),
+            theme::series(3),
+        ];
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::same(18))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(kit::title("Compare runs", 30.0));
@@ -3148,18 +4150,20 @@ fn combo(ui: &mut egui::Ui, label: &str, value: &mut String, shown: &str, option
     } else {
         fmt::key_label(shown)
     };
-    egui::ComboBox::from_id_salt(("combo", label)).selected_text(format!("{label}: {shown_lbl}")).show_ui(ui, |ui| {
-        for o in options {
-            let opt_lbl = if o == ALL_MODES_Y || o == "run" {
-                o.clone()
-            } else {
-                format!("{} ({o})", fmt::key_label(o))
-            };
-            if ui.selectable_label(o == shown, opt_lbl).clicked() {
-                *value = o.clone();
+    egui::ComboBox::from_id_salt(("combo", label))
+        .selected_text(format!("{label}: {shown_lbl}"))
+        .show_ui(ui, |ui| {
+            for o in options {
+                let opt_lbl = if o == ALL_MODES_Y || o == "run" {
+                    o.clone()
+                } else {
+                    format!("{} ({o})", fmt::key_label(o))
+                };
+                if ui.selectable_label(o == shown, opt_lbl).clicked() {
+                    *value = o.clone();
+                }
             }
-        }
-    });
+        });
 }
 
 #[allow(dead_code)]
@@ -3169,7 +4173,14 @@ fn _t(_: Instant) {}
 mod tests {
     use super::*;
 
-    fn mk_run(id: &str, version: u32, phys: &str, study: &str, params: &[(&str, f64)], metrics: &[(&str, f64)]) -> RunRecord {
+    fn mk_run(
+        id: &str,
+        version: u32,
+        phys: &str,
+        study: &str,
+        params: &[(&str, f64)],
+        metrics: &[(&str, f64)],
+    ) -> RunRecord {
         RunRecord {
             id: id.into(),
             t: "2026-11-28T00:00:00Z".into(),
@@ -3188,26 +4199,73 @@ mod tests {
     fn length_scaling_never_scales_dimensionless_params_like_tol_or_tan_delta() {
         let units = DisplayUnits::from_settings("nm", "THz");
         assert_eq!(axis_unit_scale("tol", &[1e-6, 1e-5], units), (1.0, None));
-        assert_eq!(axis_unit_scale("tan_delta", &[1e-4, 2e-4], units), (1.0, None));
+        assert_eq!(
+            axis_unit_scale("tan_delta", &[1e-4, 2e-4], units),
+            (1.0, None)
+        );
         assert_eq!(axis_unit_scale("n_target", &[2.85], units), (1.0, None));
         assert_eq!(axis_unit_scale("run", &[1.0, 2.0], units), (1.0, None));
 
-        assert_eq!(axis_unit_scale("w", &[4.5e-7, 5e-7], units), (1e9, Some("nm")));
-        assert_eq!(axis_unit_scale("parameter_w", &[4.5e-7, 5e-7], units), (1e9, Some("nm")));
-        assert_eq!(axis_unit_scale("h_si", &[2.2e-7], DisplayUnits::from_settings("um", "GHz")), (1e6, Some("µm")));
-        assert_eq!(axis_unit_scale("freq", &[193.4e12], units), (1e-12, Some("THz")));
+        assert_eq!(
+            axis_unit_scale("w", &[4.5e-7, 5e-7], units),
+            (1e9, Some("nm"))
+        );
+        assert_eq!(
+            axis_unit_scale("parameter_w", &[4.5e-7, 5e-7], units),
+            (1e9, Some("nm"))
+        );
+        assert_eq!(
+            axis_unit_scale("h_si", &[2.2e-7], DisplayUnits::from_settings("um", "GHz")),
+            (1e6, Some("µm"))
+        );
+        assert_eq!(
+            axis_unit_scale("freq", &[193.4e12], units),
+            (1e-12, Some("THz"))
+        );
     }
 
     #[test]
     fn series_partitioning_separates_unrelated_runs_and_connects_coherent_sweeps() {
         let runs = vec![
-            mk_run("r1", 1, "ems", "modes", &[("w", 4e-7), ("h_si", 2e-7)], &[("neff_re", 2.1)]),
-            mk_run("r2", 1, "ems", "modes", &[("w", 5e-7), ("h_si", 2e-7)], &[("neff_re", 2.4)]),
-            mk_run("r3", 1, "ems", "modes", &[("w", 4.5e-7), ("h_si", 3e-7)], &[("neff_re", 2.5)]),
-            mk_run("r4", 2, "ems", "modes", &[("w", 4.5e-7), ("h_si", 2e-7)], &[("neff_re", 2.3)]),
+            mk_run(
+                "r1",
+                1,
+                "ems",
+                "modes",
+                &[("w", 4e-7), ("h_si", 2e-7)],
+                &[("neff_re", 2.1)],
+            ),
+            mk_run(
+                "r2",
+                1,
+                "ems",
+                "modes",
+                &[("w", 5e-7), ("h_si", 2e-7)],
+                &[("neff_re", 2.4)],
+            ),
+            mk_run(
+                "r3",
+                1,
+                "ems",
+                "modes",
+                &[("w", 4.5e-7), ("h_si", 3e-7)],
+                &[("neff_re", 2.5)],
+            ),
+            mk_run(
+                "r4",
+                2,
+                "ems",
+                "modes",
+                &[("w", 4.5e-7), ("h_si", 2e-7)],
+                &[("neff_re", 2.3)],
+            ),
         ];
         let groups = partition_plot_series(&runs, None, &Filter::default(), "w", "neff_re");
-        assert_eq!(groups.len(), 3, "v1 h=200, v1 h=300, v2 h=200 must stay separate");
+        assert_eq!(
+            groups.len(),
+            3,
+            "v1 h=200, v1 h=300, v2 h=200 must stay separate"
+        );
         assert!(groups[0].connect_line && groups[0].points.len() == 2);
         assert!(!groups[1].connect_line && groups[1].points.len() == 1);
         assert!(!groups[2].connect_line && groups[2].points.len() == 1);
@@ -3224,7 +4282,14 @@ mod tests {
             &[("neff_re_10", 1.1), ("neff_re_2", 2.3), ("neff_re_1", 2.6)],
         );
         let keys = mode_neff_keys(&[r]);
-        assert_eq!(keys, vec![(1, "neff_re_1".into()), (2, "neff_re_2".into()), (10, "neff_re_10".into())]);
+        assert_eq!(
+            keys,
+            vec![
+                (1, "neff_re_1".into()),
+                (2, "neff_re_2".into()),
+                (10, "neff_re_10".into())
+            ]
+        );
 
         let (m, b, r2) = linear_fit(&[(1.0, 3.0), (2.0, 5.0), (3.0, 7.0)]).unwrap();
         assert!((m - 2.0).abs() < 1e-12);
@@ -3236,23 +4301,47 @@ mod tests {
     #[test]
     fn physics_scoped_presets_and_swept_param_pinning() {
         let pks = vec!["h_si".into(), "w".into()];
-        let mks = vec!["neff_re".into(), "share_in_si".into(), "eigenvalue_re_1".into(), "dofs".into(), "seconds".into()];
+        let mks = vec![
+            "neff_re".into(),
+            "share_in_si".into(),
+            "eigenvalue_re_1".into(),
+            "dofs".into(),
+            "seconds".into(),
+        ];
         let varying: BTreeSet<String> = ["w".to_string()].into_iter().collect();
 
-        let hidden_summary = hidden_cols_for_preset(&pks, &mks, &varying, "ems", "modes", ColPreset::Summary);
+        let hidden_summary =
+            hidden_cols_for_preset(&pks, &mks, &varying, "ems", "modes", ColPreset::Summary);
         assert!(!hidden_summary.contains("metrics.neff_re"));
         assert!(hidden_summary.contains("metrics.share_in_si"));
         assert!(hidden_summary.contains("metrics.eigenvalue_re_1"));
 
-        let hidden_shares = hidden_cols_for_preset(&pks, &mks, &varying, "ems", "modes", ColPreset::Shares);
+        let hidden_shares =
+            hidden_cols_for_preset(&pks, &mks, &varying, "ems", "modes", ColPreset::Shares);
         assert!(!hidden_shares.contains("metrics.share_in_si"));
         assert!(hidden_shares.contains("params.h_si"));
 
-        assert!(hidden_cols_for_preset(&pks, &mks, &varying, "ems", "modes", ColPreset::All).is_empty());
+        assert!(
+            hidden_cols_for_preset(&pks, &mks, &varying, "ems", "modes", ColPreset::All).is_empty()
+        );
 
         let runs = vec![
-            mk_run("r1", 1, "ems", "modes", &[("h_si", 2.2e-7), ("w", 4e-7)], &[("neff_re", 2.2)]),
-            mk_run("r2", 1, "ems", "modes", &[("h_si", 2.2e-7), ("w", 5e-7)], &[("neff_re", 2.4)]),
+            mk_run(
+                "r1",
+                1,
+                "ems",
+                "modes",
+                &[("h_si", 2.2e-7), ("w", 4e-7)],
+                &[("neff_re", 2.2)],
+            ),
+            mk_run(
+                "r2",
+                1,
+                "ems",
+                "modes",
+                &[("h_si", 2.2e-7), ("w", 5e-7)],
+                &[("neff_re", 2.4)],
+            ),
         ];
         let (pinned, rest) = partition_param_cols(&pks, &runs, &[], "");
         assert_eq!(pinned, vec!["w"]);
@@ -3263,21 +4352,44 @@ mod tests {
     fn fork_naming_filter_hint_and_mesh_diff_warning() {
         let existing = vec!["Baseline".into(), "Baseline (fork 1)".into()];
         assert_eq!(next_fork_title("Baseline", &existing), "Baseline (fork 2)");
-        assert_eq!(next_fork_title("Baseline (fork 1)", &existing), "Baseline (fork 2)");
+        assert_eq!(
+            next_fork_title("Baseline (fork 1)", &existing),
+            "Baseline (fork 2)"
+        );
         assert_eq!(next_fork_title("Baseline (fork)", &[]), "Baseline (fork 1)");
 
-        let mut r1 = mk_run("r0001_a", 1, "ems", "modes", &[("w", 5e-7)], &[("neff_re", 2.4)]);
+        let mut r1 = mk_run(
+            "r0001_a",
+            1,
+            "ems",
+            "modes",
+            &[("w", 5e-7)],
+            &[("neff_re", 2.4)],
+        );
         r1.mesh_cells = Some(1000);
         r1.mesh_hash = Some("b3:aaa".into());
-        let mut r2 = mk_run("r0002_b", 1, "ems", "modes", &[("w", 5.5e-7)], &[("neff_re", 2.45)]);
+        let mut r2 = mk_run(
+            "r0002_b",
+            1,
+            "ems",
+            "modes",
+            &[("w", 5.5e-7)],
+            &[("neff_re", 2.45)],
+        );
         r2.mesh_cells = Some(1400);
         r2.mesh_hash = Some("b3:bbb".into());
 
         let hint = dynamic_filter_hint(&[r1.clone(), r2.clone()]);
-        assert!(hint.contains("params.w") && hint.contains("metrics.neff_re"), "hint={hint}");
+        assert!(
+            hint.contains("params.w") && hint.contains("metrics.neff_re"),
+            "hint={hint}"
+        );
 
         let warn = mesh_diff_warning(&r2, Some(&r1)).unwrap();
-        assert!(warn.contains("1000") && warn.contains("1400"), "warn={warn}");
+        assert!(
+            warn.contains("1000") && warn.contains("1400"),
+            "warn={warn}"
+        );
         assert!(mesh_diff_warning(&r1, Some(&r1)).is_none());
     }
 }

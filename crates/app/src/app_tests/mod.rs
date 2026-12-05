@@ -29,13 +29,20 @@ fn wait_idle(a: &mut App, secs: u64) {
         if a.busy.is_none() && a.queued.is_none() && a.exports.is_empty() && a.deferred.is_empty() {
             return;
         }
-        assert!(t0.elapsed() < Duration::from_secs(secs), "still busy after {secs} s: {:?}", a.busy);
+        assert!(
+            t0.elapsed() < Duration::from_secs(secs),
+            "still busy after {secs} s: {:?}",
+            a.busy
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
 fn example(name_part: &str) -> usize {
-    examples::list().iter().position(|e| e.path.to_string_lossy().contains(name_part)).unwrap_or_else(|| panic!("no example {name_part}"))
+    examples::list()
+        .iter()
+        .position(|e| e.path.to_string_lossy().contains(name_part))
+        .unwrap_or_else(|| panic!("no example {name_part}"))
 }
 
 #[test]
@@ -45,11 +52,16 @@ fn a_new_simulation_starts_empty_and_can_be_set_up_and_solved() {
     for physics in ["dfs", "sms", "ems"] {
         for three_d in [false, true] {
             let mut e = Engine::new();
-            examples::blank(&mut e, physics, three_d).unwrap_or_else(|err| panic!("{physics} 3d={three_d}: {err}"));
+            examples::blank(&mut e, physics, three_d)
+                .unwrap_or_else(|err| panic!("{physics} 3d={three_d}: {err}"));
             let p = e.project();
             assert_eq!(p.active.as_deref(), Some(physics));
-            assert!(p.physics.iter().all(|s| s.bcs.is_empty()), "no boundary conditions in a new project");
-            e.call("mesh_build", &json!({})).unwrap_or_else(|err| panic!("{physics} 3d={three_d}: {err}"));
+            assert!(
+                p.physics.iter().all(|s| s.bcs.is_empty()),
+                "no boundary conditions in a new project"
+            );
+            e.call("mesh_build", &json!({}))
+                .unwrap_or_else(|err| panic!("{physics} 3d={three_d}: {err}"));
             assert_eq!(e.model().unwrap().mesh().dim(), if three_d { 3 } else { 2 });
         }
     }
@@ -58,7 +70,10 @@ fn a_new_simulation_starts_empty_and_can_be_set_up_and_solved() {
     assert!(a.results.is_empty() && a.doc.mesh.is_some() && a.project_path.is_none());
     // set up from scratch: plates on the left and right, then compute
     a.cmd("add_condition", json!({ "physics": "dfs", "on": "outer & plane(x = 0)", "kind": "potential", "params": { "value": 1.0 } }));
-    a.cmd("add_condition", json!({ "physics": "dfs", "on": "outer & plane(x = 1)", "kind": "ground" }));
+    a.cmd(
+        "add_condition",
+        json!({ "physics": "dfs", "on": "outer & plane(x = 1)", "kind": "ground" }),
+    );
     a.compute();
     wait_idle(&mut a, 60);
     assert!(a.error.is_none(), "{:?}", a.error);
@@ -73,15 +88,27 @@ fn an_example_is_built_computed_and_shown() {
     wait_idle(&mut a, 30);
     assert!(a.doc.mesh.is_some(), "{:?}", a.error);
     a.compute();
-    assert!(a.busy.is_some(), "compute started: {} / {:?}", a.status, a.error);
+    assert!(
+        a.busy.is_some(),
+        "compute started: {} / {:?}",
+        a.status,
+        a.error
+    );
     wait_idle(&mut a, 60);
     assert!(a.error.is_none(), "{:?}", a.error);
     assert_eq!(a.results.len(), 1);
     assert!(a.status.contains("solved"), "{}", a.status);
     // the stage log of the run is part of the result
-    assert!(a.results[0].result.log.iter().any(|l| l.contains("solving")), "{:?}", a.results[0].result.log);
+    assert!(
+        a.results[0]
+            .result
+            .log
+            .iter()
+            .any(|l| l.contains("solving")),
+        "{:?}",
+        a.results[0].result.log
+    );
 }
-
 
 #[test]
 fn the_reduce_form_shows_the_numbers_of_the_engine_commands() {
@@ -104,25 +131,63 @@ fn the_reduce_form_shows_the_numbers_of_the_engine_commands() {
     a.reduce.region = si;
     a.reduce_now("integrate");
     let want = a.engine.call("integrate", &json!({ "expr": { "op": "abs2", "args": ["Ex"] }, "physics": physics, "region": "Si" })).unwrap();
-    assert_eq!(a.reduce.lines[0], format!("integral of |Ex|² over Si = {}", crate::tabs::reduce_number(&want["value"])));
+    assert_eq!(
+        a.reduce.lines[0],
+        format!(
+            "integral of |Ex|² over Si = {}",
+            crate::tabs::reduce_number(&want["value"])
+        )
+    );
     // the share of the whole vector in the silicon is the engine's `confinement` over the components `field` finds (Ex, Ey, Ez: a mode has the propagation component too)
     a.reduce_now("fraction");
-    let conf = a.engine.call("confinement", &json!({ "fields": ["Ex", "Ey", "Ez"], "physics": physics, "region": "Si" })).unwrap();
-    assert_eq!(a.reduce.lines[0], format!("share of |Ex, Ey, Ez|² in Si = {:.6}", conf["fraction"].as_f64().unwrap()));
+    let conf = a
+        .engine
+        .call(
+            "confinement",
+            &json!({ "fields": ["Ex", "Ey", "Ez"], "physics": physics, "region": "Si" }),
+        )
+        .unwrap();
+    assert_eq!(
+        a.reduce.lines[0],
+        format!(
+            "share of |Ex, Ey, Ez|² in Si = {:.6}",
+            conf["fraction"].as_f64().unwrap()
+        )
+    );
     // the largest squared modulus over the whole mesh, then the largest plain value (the mode of this example is real, so it has an order)
     a.reduce.region = 0;
     a.reduce_now("max");
-    assert!(a.reduce.lines[0].starts_with("max of |Ex|² in the whole mesh = "), "{:?}", a.reduce.lines);
+    assert!(
+        a.reduce.lines[0].starts_with("max of |Ex|² in the whole mesh = "),
+        "{:?}",
+        a.reduce.lines
+    );
     a.reduce.quantity = 0;
     a.reduce_now("min");
-    assert!(a.reduce.lines[0].starts_with("min of Ex in the whole mesh = "), "{:?}", a.reduce.lines);
+    assert!(
+        a.reduce.lines[0].starts_with("min of Ex in the whole mesh = "),
+        "{:?}",
+        a.reduce.lines
+    );
     assert!(a.error.is_none(), "{:?}", a.error);
     // a formula in the box replaces the field and quantity: the line carries the number of the engine for the same text
     a.reduce.region = si;
     a.reduce.formula = "  eps_r * norm2(E)  ".into();
     a.reduce_now("integrate");
-    let want = a.engine.call("integrate", &json!({ "expr": "eps_r * norm2(E)", "physics": physics, "region": "Si" })).unwrap();
-    assert_eq!(a.reduce.lines[0], format!("integral of `eps_r * norm2(E)` over Si = {}", crate::tabs::reduce_number(&want["value"])));
+    let want = a
+        .engine
+        .call(
+            "integrate",
+            &json!({ "expr": "eps_r * norm2(E)", "physics": physics, "region": "Si" }),
+        )
+        .unwrap();
+    assert_eq!(
+        a.reduce.lines[0],
+        format!(
+            "integral of `eps_r * norm2(E)` over Si = {}",
+            crate::tabs::reduce_number(&want["value"])
+        )
+    );
     // a formula that cannot be read is an error that names it, and no line is added
     let before = a.reduce.lines.len();
     a.reduce.formula = "abs2(Ex) +".into();
@@ -142,7 +207,11 @@ fn a_compute_behind_a_running_job_waits_its_turn_and_a_newer_one_replaces_it() {
     assert!(a.status.contains("queued"), "{}", a.status);
     let queued = a.waiting[0].id;
     assert_eq!(a.engine.jobs().info(queued).unwrap().position, Some(1));
-    assert_eq!(a.job.as_ref().map(|j| j.0), first, "the running job is not replaced");
+    assert_eq!(
+        a.job.as_ref().map(|j| j.0),
+        first,
+        "the running job is not replaced"
+    );
     a.compute(); // a Compute that has not started is replaced by the newer one
     assert_eq!(a.waiting.len(), 1);
     assert_ne!(a.waiting[0].id, queued);
@@ -155,7 +224,10 @@ fn a_compute_behind_a_running_job_waits_its_turn_and_a_newer_one_replaces_it() {
     a.engine.jobs().resume();
     wait_idle(&mut a, 120);
     assert!(a.doc.mesh.is_some() && a.queued.is_none() && a.waiting.is_empty());
-    assert!(!a.results.is_empty(), "the queued Compute ran when the first job ended and its result is on show");
+    assert!(
+        !a.results.is_empty(),
+        "the queued Compute ran when the first job ended and its result is on show"
+    );
 }
 
 #[test]
@@ -188,8 +260,15 @@ fn a_compute_that_waits_in_the_queue_can_be_cancelled_and_never_runs() {
     let queued = a.waiting[0].id;
     a.cancel_waiting(queued);
     assert!(a.waiting.is_empty());
-    assert_eq!(a.engine.jobs().info(queued).unwrap().state, nyx_engine::JobState::Cancelled);
-    assert_eq!(a.job.as_ref().map(|j| j.0), Some(running), "the running job goes on");
+    assert_eq!(
+        a.engine.jobs().info(queued).unwrap().state,
+        nyx_engine::JobState::Cancelled
+    );
+    assert_eq!(
+        a.job.as_ref().map(|j| j.0),
+        Some(running),
+        "the running job goes on"
+    );
     a.engine.jobs().resume();
     wait_idle(&mut a, 60);
     assert!(a.results.is_empty(), "the cancelled Compute never ran");
@@ -201,10 +280,14 @@ fn a_message_of_a_background_task_does_not_clear_the_busy_state() {
     let mut a = app();
     a.load_example(example("01_capacitor"));
     let running = a.job.as_ref().map(|j| j.0).unwrap();
-    a.tx.send((running + 100, Msg::NysDone(Err("background note".into())))).unwrap();
+    a.tx.send((running + 100, Msg::NysDone(Err("background note".into()))))
+        .unwrap();
     a.poll();
     assert!(matches!(a.nys.output, Some(Err(ref m)) if m == "background note"));
-    assert!(a.busy.is_some() || a.job.is_none(), "only the running job's own end clears it");
+    assert!(
+        a.busy.is_some() || a.job.is_none(),
+        "only the running job's own end clears it"
+    );
     wait_idle(&mut a, 30);
     assert!(a.busy.is_none() && a.job.is_none());
 }
@@ -268,8 +351,14 @@ fn a_long_solve_can_be_cancelled_and_earlier_results_stay() {
     // a big 3D eigenfrequency problem on the same window
     a.load_example(example("05_block"));
     wait_idle(&mut a, 30);
-    a.cmd("set_mesh", json!({ "h": 0.05, "sweep": [{ "thickness": 6.0, "n": 80 }] }));
-    a.cmd("set_physics_params", json!({ "physics": "sms", "params": { "solver": "iterative" } }));
+    a.cmd(
+        "set_mesh",
+        json!({ "h": 0.05, "sweep": [{ "thickness": 6.0, "n": 80 }] }),
+    );
+    a.cmd(
+        "set_physics_params",
+        json!({ "physics": "sms", "params": { "solver": "iterative" } }),
+    );
     a.cmd("set_study", json!({ "physics": "sms", "kind": "eigenfrequency", "params": { "n_modes": 6, "f_search": 0.0 }, "order": 2 }));
     // a boundary load belongs to the static study: the eigenfrequency study has only the clamp
     a.cmd("remove_condition", json!({ "physics": "sms", "index": 1 }));
@@ -282,8 +371,17 @@ fn a_long_solve_can_be_cancelled_and_earlier_results_stay() {
     let t = Instant::now();
     a.cancel_job();
     wait_idle(&mut a, 90);
-    assert!(t.elapsed() < Duration::from_secs(60), "cancelled after {:?}", t.elapsed());
-    assert!(a.status.contains("cancelled"), "{} / {:?}", a.status, a.error);
+    assert!(
+        t.elapsed() < Duration::from_secs(60),
+        "cancelled after {:?}",
+        t.elapsed()
+    );
+    assert!(
+        a.status.contains("cancelled"),
+        "{} / {:?}",
+        a.status,
+        a.error
+    );
     assert!(a.error.is_none());
     assert_eq!(a.results.len(), kept, "a cancelled solve adds no result");
 }
@@ -327,7 +425,10 @@ fn a_result_on_show_says_when_the_model_changed() {
     assert_eq!(a.stale_reason(i), None);
     // an edit of the Geometry tab that was not applied: the engine does not know it yet, the window does
     nyx_engine::geometry::set_param(&mut a.geom_edit, "w", &json!(6.0e-7)).unwrap();
-    assert_eq!(a.stale_reason(i), Some("Geometry edits are not applied yet"));
+    assert_eq!(
+        a.stale_reason(i),
+        Some("Geometry edits are not applied yet")
+    );
     // applied: now the engine says so
     assert!(a.push_edits(), "{:?}", a.error);
     assert_eq!(a.stale_reason(i), Some("Geometry changed since this solve"));
@@ -358,10 +459,19 @@ fn a_sweep_from_a_workflow_queues_its_points_and_records_each_as_a_run() {
     let _ = std::fs::remove_dir_all(&root);
     a.attach_workspace(root.clone());
     assert!(a.shell.active(), "a workspace is attached");
-    let path = examples::list().into_iter().find(|e| e.path.to_string_lossy().contains("15_soi_wire")).unwrap().path;
+    let path = examples::list()
+        .into_iter()
+        .find(|e| e.path.to_string_lossy().contains("15_soi_wire"))
+        .unwrap()
+        .path;
     a.new_draft("Sweep", crate::shell::Start::Example(path));
     wait_idle(&mut a, 60);
-    let wid = a.shell.current_mut().expect("the workflow is open").id.clone();
+    let wid = a
+        .shell
+        .current_mut()
+        .expect("the workflow is open")
+        .id
+        .clone();
     let before = a.engine.project().clone().to_json();
     let mut form = crate::sweepui::Form::default();
     (form.param, form.from, form.to, form.n) = ("w".into(), "4.5e-7".into(), "5.5e-7".into(), 3);
@@ -372,9 +482,17 @@ fn a_sweep_from_a_workflow_queues_its_points_and_records_each_as_a_run() {
     assert!(!act.is_idle() && act.rows.len() <= 3, "{act:?}");
     assert!(act.chip_text().contains("point"), "{}", act.chip_text());
     let t0 = Instant::now();
-    while a.sweep.as_ref().is_some_and(|s| !(s.complete() && s.points.iter().all(|p| p.recorded))) {
+    while a
+        .sweep
+        .as_ref()
+        .is_some_and(|s| !(s.complete() && s.points.iter().all(|p| p.recorded)))
+    {
         a.poll();
-        assert!(t0.elapsed() < Duration::from_secs(120), "the sweep did not finish: {:?}", a.sweep.as_ref().map(|s| s.finished()));
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "the sweep did not finish: {:?}",
+            a.sweep.as_ref().map(|s| s.finished())
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     let s = a.sweep.as_ref().expect("the sweep");
@@ -383,10 +501,20 @@ fn a_sweep_from_a_workflow_queues_its_points_and_records_each_as_a_run() {
     assert_eq!(runs.len(), 3, "one run per point");
     let first = runs[0].metrics["eigenvalue_re"];
     let last = runs[2].metrics["eigenvalue_re"];
-    assert!(runs.iter().all(|r| r.status == nyx_engine::facade::store::runs::RunStatus::Ok && r.metrics.contains_key("dofs")));
-    assert!((first - last).abs() > 1e-6, "the widths differ, so the numbers do: {first} {last}");
+    assert!(runs.iter().all(
+        |r| r.status == nyx_engine::facade::store::runs::RunStatus::Ok
+            && r.metrics.contains_key("dofs")
+    ));
+    assert!(
+        (first - last).abs() > 1e-6,
+        "the widths differ, so the numbers do: {first} {last}"
+    );
     assert!(a.activity().is_idle());
-    assert_eq!(a.engine.project().clone().to_json(), before, "a sweep never changes the window's project");
+    assert_eq!(
+        a.engine.project().clone().to_json(),
+        before,
+        "a sweep never changes the window's project"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -397,18 +525,30 @@ fn a_new_result_opens_the_results_tab_with_the_field() {
     let root = std::env::temp_dir().join(format!("nyx-results-tab-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     a.attach_workspace(root.clone());
-    let path = examples::list().into_iter().find(|e| e.path.to_string_lossy().contains("02_cantilever")).unwrap().path;
+    let path = examples::list()
+        .into_iter()
+        .find(|e| e.path.to_string_lossy().contains("02_cantilever"))
+        .unwrap()
+        .path;
     a.new_draft("Fresh", crate::shell::Start::Example(path));
     wait_idle(&mut a, 30);
     assert!(a.shell.active());
-    assert_eq!(a.shell.current_mut().unwrap().tab, Tab::Geometry, "a workflow opens on its geometry");
+    assert_eq!(
+        a.shell.current_mut().unwrap().tab,
+        Tab::Geometry,
+        "a workflow opens on its geometry"
+    );
     a.shell_compute();
     wait_idle(&mut a, 120);
     assert!(a.error.is_none(), "{:?}", a.error);
     assert!(!a.results.is_empty());
     assert!(a.show_results, "the field is on show");
     let w = a.shell.current_mut().unwrap();
-    assert_eq!(w.tab, Tab::Results, "the tab of the result is open beside the field");
+    assert_eq!(
+        w.tab,
+        Tab::Results,
+        "the tab of the result is open beside the field"
+    );
     assert_eq!(w.sub, crate::shell::Sub::Main);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -429,7 +569,11 @@ fn a_click_on_the_mode_plot_shows_that_mode() {
     a.results[cur].sol = 0;
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 360.0));
     let draw = |a: &mut App, events: Vec<egui::Event>| {
-        let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
         let ctx = a.ctx.clone();
         let mut out = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().show(ui, |ui| a.results_panel(ui));
@@ -440,22 +584,39 @@ fn a_click_on_the_mode_plot_shows_that_mode() {
     draw(&mut a, vec![]);
     // the plot fills the panel under the name line: click near its right edge, then near its left edge (inside the axis labels)
     let click = |a: &mut App, pos: egui::Pos2| {
-        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
         draw(a, vec![egui::Event::PointerMoved(pos), button(true)]);
         draw(a, vec![button(false)]);
         draw(a, vec![]);
     };
     click(&mut a, egui::pos2(560.0, 200.0));
-    assert_eq!(a.results[cur].sol, 2, "a click at the right edge shows the last solution");
+    assert_eq!(
+        a.results[cur].sol, 2,
+        "a click at the right edge shows the last solution"
+    );
     click(&mut a, egui::pos2(130.0, 200.0));
-    assert_eq!(a.results[cur].sol, 0, "a click at the left edge shows the first solution");
+    assert_eq!(
+        a.results[cur].sol, 0,
+        "a click at the left edge shows the first solution"
+    );
 }
 
 /// Review I-9: a result that was just computed is never stale, whichever way it was asked for (the plain window or a workflow, which
 /// records the run and saves the model around the solve), for the physics of the examples that solve fast.
 #[test]
 fn a_result_just_computed_is_not_stale() {
-    for name in ["03_heated_plate", "04_thermal_bar", "02_cantilever", "01_capacitor", "05_block_cantilever"] {
+    for name in [
+        "03_heated_plate",
+        "04_thermal_bar",
+        "02_cantilever",
+        "01_capacitor",
+        "05_block_cantilever",
+    ] {
         // the plain window
         let mut a = app();
         a.load_example(example(name));
@@ -464,11 +625,19 @@ fn a_result_just_computed_is_not_stale() {
         wait_idle(&mut a, 120);
         assert!(a.error.is_none(), "{name}: {:?}", a.error);
         for i in 0..a.results.len() {
-            assert_eq!(a.stale_reason(i), None, "{name}: result {i} of the plain window");
+            assert_eq!(
+                a.stale_reason(i),
+                None,
+                "{name}: result {i} of the plain window"
+            );
         }
         // a workflow, as the scripted shots of the review ran it (`wf example N; compute; view result`)
         let mut b = app();
-        let path = examples::list().into_iter().find(|e| e.path.to_string_lossy().contains(name)).unwrap().path;
+        let path = examples::list()
+            .into_iter()
+            .find(|e| e.path.to_string_lossy().contains(name))
+            .unwrap()
+            .path;
         b.new_draft("Fresh", crate::shell::Start::Example(path));
         wait_idle(&mut b, 30);
         b.shell_compute();
@@ -484,9 +653,17 @@ fn a_result_just_computed_is_not_stale() {
             b.poll();
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(b.engine.problem_keys(), keys, "{name}: a frame after the solve moved a problem key");
+        assert_eq!(
+            b.engine.problem_keys(),
+            keys,
+            "{name}: a frame after the solve moved a problem key"
+        );
         for i in 0..b.results.len() {
-            assert_eq!(b.stale_reason(i), None, "{name}: result {i} of a workflow, after twelve frames");
+            assert_eq!(
+                b.stale_reason(i),
+                None,
+                "{name}: result {i} of a workflow, after twelve frames"
+            );
         }
     }
 }
@@ -501,7 +678,11 @@ fn the_window_shows_the_validated_state_and_a_check_goes_into_the_run() {
     let root = std::env::temp_dir().join(format!("nyx-validated-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     b.attach_workspace(root.clone());
-    let path =examples::list().into_iter().find(|e| e.path.to_string_lossy().contains("02_cantilever")).unwrap().path;
+    let path = examples::list()
+        .into_iter()
+        .find(|e| e.path.to_string_lossy().contains("02_cantilever"))
+        .unwrap()
+        .path;
     b.new_draft("Checked", crate::shell::Start::Example(path));
     wait_idle(&mut b, 30);
     b.shell_compute();
@@ -526,10 +707,22 @@ fn the_window_shows_the_validated_state_and_a_check_goes_into_the_run() {
     assert_eq!(b.engine.validated("sms").state, Validation::Checked);
     frame(&ctx, |ui| b.validated_line(ui));
 
-    let live = b.shell.live_run.clone().expect("the run whose result is on show");
-    let runs = b.shell.open[&live.wf_id].dir.as_ref().expect("a workflow folder").runs(&live.exp).0;
+    let live = b
+        .shell
+        .live_run
+        .clone()
+        .expect("the run whose result is on show");
+    let runs = b.shell.open[&live.wf_id]
+        .dir
+        .as_ref()
+        .expect("a workflow folder")
+        .runs(&live.exp)
+        .0;
     let run = runs.iter().find(|r| r.id == live.run).expect("the run");
-    let c = run.convergence.as_ref().expect("the verdict is in the run record");
+    let c = run
+        .convergence
+        .as_ref()
+        .expect("the verdict is in the run record");
     assert!(c.passed && c.tolerance == 0.5 && c.factor == 0.6, "{c:?}");
 
     // a mesh edit makes the result stale: nothing is claimed for it
@@ -567,10 +760,19 @@ fn a_results_file_opens_with_its_results_on_show() {
     b.open_path(path.clone());
     // opening returns at once: reading, meshing again and checking run on a job, nothing is on show yet
     assert!(b.busy.is_some(), "{} / {:?}", b.status, b.error);
-    assert!(b.doc.mesh.is_none() && b.results.is_empty(), "the file is not opened yet when open_path returns");
+    assert!(
+        b.doc.mesh.is_none() && b.results.is_empty(),
+        "the file is not opened yet when open_path returns"
+    );
     wait_idle(&mut b, 30);
     assert!(b.error.is_none(), "{:?}", b.error);
-    assert!(b.doc.mesh.is_some() && !b.results.is_empty(), "the results of the file are on show: mesh {} results {} status {}", b.doc.mesh.is_some(), b.results.len(), b.status);
+    assert!(
+        b.doc.mesh.is_some() && !b.results.is_empty(),
+        "the results of the file are on show: mesh {} results {} status {}",
+        b.doc.mesh.is_some(),
+        b.results.len(),
+        b.status
+    );
     assert_eq!(a.engine.project().to_json(), b.engine.project().to_json());
     assert_eq!(b.tab, Tab::Results);
     let _ = std::fs::remove_file(&path);
@@ -582,7 +784,13 @@ fn a_results_file_opens_with_its_results_on_show() {
 #[test]
 fn every_tab_draws_for_the_examples() {
     let mut a = app();
-    for name in ["01_capacitor", "04_thermal_bar", "09_pml_slab", "15_soi_wire", "13_silicon_on_sapphire"] {
+    for name in [
+        "01_capacitor",
+        "04_thermal_bar",
+        "09_pml_slab",
+        "15_soi_wire",
+        "13_silicon_on_sapphire",
+    ] {
         a.load_example(example(name));
         wait_idle(&mut a, 60);
         if !name.starts_with("13") {
@@ -592,7 +800,8 @@ fn every_tab_draws_for_the_examples() {
         }
         for t in Tab::ALL {
             a.tab = t;
-            if t == Tab::Results && a.results.is_empty() || t == Tab::Analysis && !a.has_analysis() {
+            if t == Tab::Results && a.results.is_empty() || t == Tab::Analysis && !a.has_analysis()
+            {
                 continue;
             }
             let ctx = a.ctx.clone();
@@ -609,7 +818,11 @@ fn every_tab_draws_for_the_examples() {
         // the mesh view with a condition being picked
         a.tab = Tab::Physics;
         a.show_results = false;
-        a.picking = if a.bc_labels.is_empty() { None } else { Some(0) };
+        a.picking = if a.bc_labels.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
         let ctx = a.ctx.clone();
         frame(&ctx, |ui| {
             a.inspector(ui);
@@ -633,7 +846,13 @@ fn the_window_checks_convergence_on_its_own_thread() {
         assert!(t0.elapsed() < Duration::from_secs(60), "no answer");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(a.convergence.as_ref().map(|c| c["converged"].clone()), Some(json!(true)), "{:?} {:?}", a.convergence, a.error);
+    assert_eq!(
+        a.convergence.as_ref().map(|c| c["converged"].clone()),
+        Some(json!(true)),
+        "{:?} {:?}",
+        a.convergence,
+        a.error
+    );
     a.tab = Tab::Study;
     let ctx = a.ctx.clone();
     frame(&ctx, |ui| a.inspector(ui));
@@ -645,18 +864,31 @@ fn the_window_cancels_a_convergence_check() {
     let mut a = app();
     a.load_example(example("14_box_cavity"));
     wait_idle(&mut a, 30);
-    a.cmd("set_mesh", json!({ "h": 0.003, "sweep": [{ "domain_offset": 0, "n": 8, "thickness": 0.03 }] }));
+    a.cmd(
+        "set_mesh",
+        json!({ "h": 0.003, "sweep": [{ "domain_offset": 0, "n": 8, "thickness": 0.03 }] }),
+    );
     a.mesh_edit = a.engine.project().mesh.clone();
     a.check_convergence();
     assert!(a.convergence_running());
     let t0 = Instant::now();
-    while a.job.as_ref().is_some_and(|j| j.1.status().stage.is_empty()) {
+    while a
+        .job
+        .as_ref()
+        .is_some_and(|j| j.1.status().stage.is_empty())
+    {
         a.poll();
-        assert!(t0.elapsed() < Duration::from_secs(60), "the check never reported a stage");
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the check never reported a stage"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     a.cancel_job();
-    assert!(a.job.as_ref().is_some_and(|j| j.1.status().cancelled), "the cancel is requested while the stage runs");
+    assert!(
+        a.job.as_ref().is_some_and(|j| j.1.status().cancelled),
+        "the cancel is requested while the stage runs"
+    );
     wait_idle(&mut a, 60);
     assert!(a.convergence.is_none(), "a cancelled check gives no answer");
     assert!(a.status.contains("cancelled"), "{}", a.status);
@@ -686,7 +918,11 @@ fn frames(a: &mut App, n: usize, secs: f64) {
 #[test]
 fn editing_every_form_starts_nothing() {
     let mut a = app();
-    let path = examples::list().into_iter().find(|e| e.path.to_string_lossy().contains("02_cantilever")).unwrap().path;
+    let path = examples::list()
+        .into_iter()
+        .find(|e| e.path.to_string_lossy().contains("02_cantilever"))
+        .unwrap()
+        .path;
     a.new_draft("Fresh", crate::shell::Start::Example(path));
     wait_idle(&mut a, 30);
     a.shell_compute();
@@ -723,7 +959,15 @@ fn editing_every_form_starts_nothing() {
             };
             a.mesh_edit.structured_pml = None;
         }),
-        Box::new(|a| a.mesh_edit.sweep = Some(vec![nyx_engine::SweepLayer { thickness: 1.0, n: 4, domain_offset: 0, fill: None, regions: None }])),
+        Box::new(|a| {
+            a.mesh_edit.sweep = Some(vec![nyx_engine::SweepLayer {
+                thickness: 1.0,
+                n: 4,
+                domain_offset: 0,
+                fill: None,
+                regions: None,
+            }])
+        }),
         Box::new(|a| a.mesh_edit.h = -1.0),
         Box::new(|a| a.mesh_edit.h = 0.02),
     ];
@@ -733,12 +977,34 @@ fn editing_every_form_starts_nothing() {
         let ctx = a.ctx.clone();
         a.edits_changed(&ctx);
         frames(&mut a, 3, crate::feedback::REST.as_secs_f64() + 0.15);
-        assert_eq!(a.engine.jobs().list().len(), jobs, "an edit submitted a job");
-        assert_eq!(a.engine.mesh_key(), mesh_key, "an edit that was not applied moved the mesh key");
-        assert!(a.engine.model().is_some_and(|m| Arc::ptr_eq(m, &model)), "an edit replaced the mesh");
-        assert_eq!(a.engine.project().clone().to_json(), project, "an edit reached the project without being applied");
-        assert!(a.busy.is_none() && a.job.is_none(), "an edit made the window busy");
-        assert_eq!(a.results.len(), results, "an edit cleared the result on show");
+        assert_eq!(
+            a.engine.jobs().list().len(),
+            jobs,
+            "an edit submitted a job"
+        );
+        assert_eq!(
+            a.engine.mesh_key(),
+            mesh_key,
+            "an edit that was not applied moved the mesh key"
+        );
+        assert!(
+            a.engine.model().is_some_and(|m| Arc::ptr_eq(m, &model)),
+            "an edit replaced the mesh"
+        );
+        assert_eq!(
+            a.engine.project().clone().to_json(),
+            project,
+            "an edit reached the project without being applied"
+        );
+        assert!(
+            a.busy.is_none() && a.job.is_none(),
+            "an edit made the window busy"
+        );
+        assert_eq!(
+            a.results.len(),
+            results,
+            "an edit cleared the result on show"
+        );
     }
 
     // the frames really drew the Geometry tab and the trial mesh really ran (otherwise "nothing started" would prove nothing)
@@ -748,7 +1014,11 @@ fn editing_every_form_starts_nothing() {
         }
         frames(&mut a, 1, 0.05);
     }
-    assert!(matches!(a.feedback.size, crate::feedback::SizeView::Ready(_)), "the last edit's trial mesh did not come back: {:?}", a.feedback.size);
+    assert!(
+        matches!(a.feedback.size, crate::feedback::SizeView::Ready(_)),
+        "the last edit's trial mesh did not come back: {:?}",
+        a.feedback.size
+    );
 
     // the sweep form of the Build page: its values and its count changed, the plan redrawn; only Run sweep submits
     {
@@ -762,7 +1032,11 @@ fn editing_every_form_starts_nothing() {
     frames(&mut a, 5, 0.1);
     assert!(a.sweep.is_none(), "the sweep form started a sweep");
     assert_eq!(a.engine.jobs().list().len(), jobs);
-    assert_eq!(a.shell.current_mut().unwrap().runs.len(), runs, "no run was recorded");
+    assert_eq!(
+        a.shell.current_mut().unwrap().runs.len(),
+        runs,
+        "no run was recorded"
+    );
 }
 
 /// A trial mesh that takes longer than the limit is shown as slow, and the preview waits for the person (no new trial mesh from the next edit).
@@ -780,14 +1054,24 @@ fn a_slow_trial_mesh_pauses_the_preview() {
     let t0 = Instant::now();
     while matches!(a.feedback.size, crate::feedback::SizeView::Pending) {
         a.poll();
-        assert!(t0.elapsed() < Duration::from_secs(10), "no answer from the trial mesh");
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "no answer from the trial mesh"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(matches!(a.feedback.size, crate::feedback::SizeView::Slow(_)), "{:?}", a.feedback.size);
+    assert!(
+        matches!(a.feedback.size, crate::feedback::SizeView::Slow(_)),
+        "{:?}",
+        a.feedback.size
+    );
     // the next edit does not start another trial mesh on its own
     a.mesh_edit.h *= 0.9;
     a.edits_changed(&ctx);
-    assert!(a.feedback.due_is_none(), "a paused preview asked for a trial mesh");
+    assert!(
+        a.feedback.due_is_none(),
+        "a paused preview asked for a trial mesh"
+    );
 }
 
 /// The trial mesh of an edit comes back to the window, says how many cells the edit would mesh to, and is dropped when the edit moved on.
@@ -801,18 +1085,33 @@ fn the_size_of_an_edit_arrives_from_a_trial_mesh() {
     let ctx = a.ctx.clone();
     a.edits_changed(&ctx);
     assert!(a.feedback.problem.is_none());
-    assert!(matches!(a.feedback.size, crate::feedback::SizeView::Pending));
+    assert!(matches!(
+        a.feedback.size,
+        crate::feedback::SizeView::Pending
+    ));
     a.start_size_preview();
     let t0 = Instant::now();
     while matches!(a.feedback.size, crate::feedback::SizeView::Pending) {
         a.poll();
-        assert!(t0.elapsed() < Duration::from_secs(10), "no answer from the trial mesh");
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "no answer from the trial mesh"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
-    let crate::feedback::SizeView::Ready(p) = a.feedback.size.clone() else { panic!("{:?}", a.feedback.size) };
-    assert!(p.cells > a.doc.mesh.as_ref().unwrap().n_cells() as u64, "a finer h means more cells: {p:?}");
+    let crate::feedback::SizeView::Ready(p) = a.feedback.size.clone() else {
+        panic!("{:?}", a.feedback.size)
+    };
+    assert!(
+        p.cells > a.doc.mesh.as_ref().unwrap().n_cells() as u64,
+        "a finer h means more cells: {p:?}"
+    );
     assert!(crate::feedback::size_line(&p).contains("cells"));
-    assert!(crate::feedback::cost_line(&p).contains("No cost estimate"), "no solve history in a test: {}", crate::feedback::cost_line(&p));
+    assert!(
+        crate::feedback::cost_line(&p).contains("No cost estimate"),
+        "no solve history in a test: {}",
+        crate::feedback::cost_line(&p)
+    );
 
     // an answer for an edit that has been replaced is dropped
     let old = a.feedback.generation;
@@ -820,12 +1119,23 @@ fn the_size_of_an_edit_arrives_from_a_trial_mesh() {
     let ctx = a.ctx.clone();
     a.edits_changed(&ctx);
     a.take_size(old, Ok(p));
-    assert!(matches!(a.feedback.size, crate::feedback::SizeView::Pending), "{:?}", a.feedback.size);
+    assert!(
+        matches!(a.feedback.size, crate::feedback::SizeView::Pending),
+        "{:?}",
+        a.feedback.size
+    );
 
     // a problem is shown at once, and no trial mesh is made of it
     a.mesh_edit.h = -1.0;
     a.edits_changed(&ctx);
-    assert!(a.feedback.problem.as_deref().is_some_and(|p| p.contains("element size")), "{:?}", a.feedback.problem);
+    assert!(
+        a.feedback
+            .problem
+            .as_deref()
+            .is_some_and(|p| p.contains("element size")),
+        "{:?}",
+        a.feedback.problem
+    );
 }
 
 /// The polarization of a new result is computed beside the frame and lands in the result view that holds that very result.
@@ -839,20 +1149,38 @@ fn the_polarization_arrives_after_the_result_and_only_for_the_result_it_was_made
     let t0 = Instant::now();
     while !a.has_analysis() {
         a.poll();
-        assert!(t0.elapsed() < Duration::from_secs(30), "the polarization never arrived: {:?}", a.status);
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the polarization never arrived: {:?}",
+            a.status
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     let want = a.engine.polarization("ems").unwrap().csv();
-    let got = a.results[a.current.unwrap()].analysis.as_ref().unwrap().csv();
-    assert_eq!(got, want, "the window shows exactly what the engine command computes");
+    let got = a.results[a.current.unwrap()]
+        .analysis
+        .as_ref()
+        .unwrap()
+        .csv();
+    assert_eq!(
+        got, want,
+        "the window shows exactly what the engine command computes"
+    );
 
     // an analysis that was made for another result is not put on this one
     let other = a.results[a.current.unwrap()].result.clone();
     a.results[a.current.unwrap()].analysis = None;
     let mut stale = (*other).clone();
     stale.seconds += 1.0;
-    a.take_polarization("ems", &Arc::new(stale), a.engine.polarization("ems").map_err(|e| e.to_string()));
-    assert!(!a.has_analysis(), "an analysis of another result must not be taken");
+    a.take_polarization(
+        "ems",
+        &Arc::new(stale),
+        a.engine.polarization("ems").map_err(|e| e.to_string()),
+    );
+    assert!(
+        !a.has_analysis(),
+        "an analysis of another result must not be taken"
+    );
 }
 
 /// Plan P3: the frame that takes a solve's result shows it and does nothing else that waits on a disk. The run record is written on a later
@@ -861,10 +1189,15 @@ fn the_polarization_arrives_after_the_result_and_only_for_the_result_it_was_made
 #[test]
 fn the_run_record_is_written_on_a_frame_after_the_result() {
     let mut a = app();
-    let root = std::env::temp_dir().join(format!("nyx-deferred-record-test-{}", std::process::id()));
+    let root =
+        std::env::temp_dir().join(format!("nyx-deferred-record-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     a.attach_workspace(root.clone());
-    let path = examples::list().into_iter().find(|e| e.path.to_string_lossy().contains("02_cantilever")).unwrap().path;
+    let path = examples::list()
+        .into_iter()
+        .find(|e| e.path.to_string_lossy().contains("02_cantilever"))
+        .unwrap()
+        .path;
     a.new_draft("Fresh", crate::shell::Start::Example(path));
     wait_idle(&mut a, 30);
     a.shell_compute();
@@ -875,18 +1208,44 @@ fn the_run_record_is_written_on_a_frame_after_the_result() {
         std::thread::sleep(Duration::from_millis(5));
     }
     // the frame that took the result queued the record and did not write it
-    assert!(matches!(a.deferred.front(), Some(crate::shell::Deferred::Record { .. })), "the record waits for a later frame (queued: {}, run ctx kept: {}, error {:?}, status {})", a.deferred.len(), a.shell.run.is_some(), a.error, a.status);
-    assert!(a.shell.live_run.is_none() && a.shell.run.is_none(), "its context was taken with the result");
+    assert!(
+        matches!(
+            a.deferred.front(),
+            Some(crate::shell::Deferred::Record { .. })
+        ),
+        "the record waits for a later frame (queued: {}, run ctx kept: {}, error {:?}, status {})",
+        a.deferred.len(),
+        a.shell.run.is_some(),
+        a.error,
+        a.status
+    );
+    assert!(
+        a.shell.live_run.is_none() && a.shell.run.is_none(),
+        "its context was taken with the result"
+    );
     let runs = a.shell.current_mut().unwrap().runs.len();
     assert_eq!(runs, 0, "nothing written yet");
     // the next frames: the record, then the refresh of the dashboard (queued by the record), one piece each
     a.poll();
-    assert!(a.shell.live_run.is_some(), "the record was written by the next poll");
-    assert!(matches!(a.deferred.front(), Some(crate::shell::Deferred::RefreshEntries)), "the refresh is the next piece");
+    assert!(
+        a.shell.live_run.is_some(),
+        "the record was written by the next poll"
+    );
+    assert!(
+        matches!(
+            a.deferred.front(),
+            Some(crate::shell::Deferred::RefreshEntries)
+        ),
+        "the refresh is the next piece"
+    );
     a.poll();
     assert!(a.deferred.is_empty());
     wait_idle(&mut a, 30);
-    assert_eq!(a.shell.current_mut().unwrap().runs.len(), 1, "exactly one run");
+    assert_eq!(
+        a.shell.current_mut().unwrap().runs.len(),
+        1,
+        "exactly one run"
+    );
     assert!(a.error.is_none(), "{:?}", a.error);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -903,7 +1262,15 @@ fn picking_a_boundary_on_the_mesh_gives_a_selector() {
     let sugg = a.doc.model.as_ref().unwrap().suggest(&left);
     assert!(!sugg.is_empty(), "no selector for the left edge");
     for s in &sugg {
-        assert_eq!(nyx_engine::facade::physics::LabelResolver::boundaries(a.doc.model.as_ref().unwrap().as_ref(), s).unwrap(), left, "{s}");
+        assert_eq!(
+            nyx_engine::facade::physics::LabelResolver::boundaries(
+                a.doc.model.as_ref().unwrap().as_ref(),
+                s
+            )
+            .unwrap(),
+            left,
+            "{s}"
+        );
     }
 }
 
@@ -911,7 +1278,11 @@ fn picking_a_boundary_on_the_mesh_gives_a_selector() {
 
 const E2E_SCREEN: egui::Vec2 = egui::vec2(1456.0, 819.0);
 
-fn collect_shape_texts(clip: egui::Rect, shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+fn collect_shape_texts(
+    clip: egui::Rect,
+    shape: &egui::epaint::Shape,
+    out: &mut Vec<(String, egui::Rect)>,
+) {
     match shape {
         egui::epaint::Shape::Text(t) => {
             let r = t.visual_bounding_rect();
@@ -928,7 +1299,12 @@ fn collect_shape_texts(clip: egui::Rect, shape: &egui::epaint::Shape, out: &mut 
     }
 }
 
-fn gui_frame_sized_scroll(a: &mut App, mut raw: egui::RawInput, screen: egui::Vec2, scroll_dy: f32) -> Vec<(String, egui::Rect)> {
+fn gui_frame_sized_scroll(
+    a: &mut App,
+    mut raw: egui::RawInput,
+    screen: egui::Vec2,
+    scroll_dy: f32,
+) -> Vec<(String, egui::Rect)> {
     raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen));
     a.poll();
     a.run_queued();
@@ -957,7 +1333,11 @@ fn gui_frame_sized_scroll(a: &mut App, mut raw: egui::RawInput, screen: egui::Ve
     texts
 }
 
-fn gui_frame_sized(a: &mut App, raw: egui::RawInput, screen: egui::Vec2) -> Vec<(String, egui::Rect)> {
+fn gui_frame_sized(
+    a: &mut App,
+    raw: egui::RawInput,
+    screen: egui::Vec2,
+) -> Vec<(String, egui::Rect)> {
     gui_frame_sized_scroll(a, raw, screen, 0.0)
 }
 
@@ -1098,7 +1478,11 @@ fn gui_type_in_rect(a: &mut App, rect: egui::Rect, text: &str) {
     gui_frame(a, enter);
 }
 
-fn gui_send_key(a: &mut App, key: egui::Key, modifiers: egui::Modifiers) -> Vec<(String, egui::Rect)> {
+fn gui_send_key(
+    a: &mut App,
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+) -> Vec<(String, egui::Rect)> {
     let mut raw = egui::RawInput::default();
     raw.events.push(egui::Event::Key {
         key,
@@ -1120,7 +1504,7 @@ fn gui_send_key(a: &mut App, key: egui::Key, modifiers: egui::Modifiers) -> Vec<
 }
 
 fn populate_seven_saved_workflows(root: &std::path::Path) -> (Vec<String>, String) {
-    use nyx_engine::facade::store::{Workspace, WorkflowDir};
+    use nyx_engine::facade::store::{WorkflowDir, Workspace};
     std::fs::create_dir_all(root).unwrap();
     let mut ids = Vec::new();
     let mut sms_3d_id = String::new();
@@ -1136,7 +1520,15 @@ fn populate_seven_saved_workflows(root: &std::path::Path) -> (Vec<String>, Strin
     for (i, (title, phys, three_d)) in specs.iter().enumerate() {
         let wid = format!("wf0{}", i + 1);
         let spec = crate::examples::blank_json(phys, *three_d).unwrap();
-        WorkflowDir::create_with(root, Some(&wid), title, "gui", &spec, nyx_engine::store_link::card_of).unwrap();
+        WorkflowDir::create_with(
+            root,
+            Some(&wid),
+            title,
+            "gui",
+            &spec,
+            nyx_engine::store_link::card_of,
+        )
+        .unwrap();
         if *phys == "sms" && *three_d {
             sms_3d_id = wid.clone();
         }
@@ -1164,7 +1556,8 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     // Render at 1456 x 819 and verify Settings and Search buttons in top_bar stay within [0.0, 1456.0]
     let texts = gui_frame(&mut a, egui::RawInput::default());
     let settings_rect = gui_find_text(&texts, "Settings").expect("Settings button in top_bar");
-    let search_rect = gui_find_text(&texts, "Search or run anything").expect("Search button in top_bar");
+    let search_rect =
+        gui_find_text(&texts, "Search or run anything").expect("Search button in top_bar");
     assert!(
         settings_rect.min.x >= 0.0 && settings_rect.max.x <= 1456.0,
         "Settings rect {settings_rect:?} pushed outside [0, 1456] with 7 open tabs"
@@ -1177,9 +1570,16 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     // Also check at 900 x 600 that Settings and Search remain inside [0.0, 900.0]
     let texts_900 = gui_frame_sized(&mut a, egui::RawInput::default(), egui::vec2(900.0, 600.0));
     let settings_900 = gui_find_text(&texts_900, "Settings").expect("Settings at 900x600");
-    let search_900 = gui_find_text(&texts_900, "Search or run anything").expect("Search at 900x600");
-    assert!(settings_900.min.x >= 0.0 && settings_900.max.x <= 900.0, "Settings at 900x600: {settings_900:?}");
-    assert!(search_900.min.x >= 0.0 && search_900.max.x <= 900.0, "Search at 900x600: {search_900:?}");
+    let search_900 =
+        gui_find_text(&texts_900, "Search or run anything").expect("Search at 900x600");
+    assert!(
+        settings_900.min.x >= 0.0 && settings_900.max.x <= 900.0,
+        "Settings at 900x600: {settings_900:?}"
+    );
+    assert!(
+        search_900.min.x >= 0.0 && search_900.max.x <= 900.0,
+        "Search at 900x600: {search_900:?}"
+    );
     gui_frame(&mut a, egui::RawInput::default());
 
     // Click '+' in top_bar to open the New workflow sheet
@@ -1195,7 +1595,10 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         .filter(|(_, layer, _)| layer.order == egui::Order::Foreground)
         .map(|(_, _, r)| r)
         .collect();
-    assert!(!modal_inputs.is_empty(), "expected title TextEdit in New workflow modal");
+    assert!(
+        !modal_inputs.is_empty(),
+        "expected title TextEdit in New workflow modal"
+    );
     gui_type_in_rect(&mut a, modal_inputs[0], "soi300_blank_gui");
     assert_eq!(a.shell.new.title, "soi300_blank_gui");
 
@@ -1213,7 +1616,8 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     let add_param_rect = gui_find_text(&texts, "+ parameter").expect("+ parameter button");
     // Click "+ parameter" (down + up -> frame 1 of the new parameter row!)
     let mut down = egui::RawInput::default();
-    down.events.push(egui::Event::PointerMoved(add_param_rect.center()));
+    down.events
+        .push(egui::Event::PointerMoved(add_param_rect.center()));
     down.events.push(egui::Event::PointerButton {
         pos: add_param_rect.center(),
         button: egui::PointerButton::Primary,
@@ -1239,29 +1643,61 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     let mut param_boxes_f1: Vec<egui::Rect> = gui_focusable_rects(&a)
         .into_iter()
         .map(|(_, _, r)| r)
-        .filter(|r| r.center().y > params_hdr_f1.max.y && r.center().y < add_param_f1.min.y && r.max.x < 700.0)
+        .filter(|r| {
+            r.center().y > params_hdr_f1.max.y
+                && r.center().y < add_param_f1.min.y
+                && r.max.x < 700.0
+        })
         .collect();
     param_boxes_f1.sort_by(|a, b| a.min.x.partial_cmp(&b.min.x).unwrap());
-    assert_eq!(param_boxes_f1.len(), 2, "expected param_name and param_val boxes on frame 1: {param_boxes_f1:?}");
-    assert!(param_boxes_f1[0].width() >= 72.0, "frame-1 param_name width={}", param_boxes_f1[0].width());
-    assert!(param_boxes_f1[1].width() >= 104.0, "frame-1 param_val width={}", param_boxes_f1[1].width());
+    assert_eq!(
+        param_boxes_f1.len(),
+        2,
+        "expected param_name and param_val boxes on frame 1: {param_boxes_f1:?}"
+    );
+    assert!(
+        param_boxes_f1[0].width() >= 72.0,
+        "frame-1 param_name width={}",
+        param_boxes_f1[0].width()
+    );
+    assert!(
+        param_boxes_f1[1].width() >= 104.0,
+        "frame-1 param_val width={}",
+        param_boxes_f1[1].width()
+    );
 
     // Verify Parameters/Features y-positions shift by 0.0 px while feedback_tick transitions from Pending to Ready
-    assert!(matches!(a.feedback.size, crate::feedback::SizeView::Pending), "expected Pending feedback: {:?}", a.feedback.size);
+    assert!(
+        matches!(a.feedback.size, crate::feedback::SizeView::Pending),
+        "expected Pending feedback: {:?}",
+        a.feedback.size
+    );
     let y_params_pending = params_hdr_f1.min.y;
     let y_features_pending = features_hdr_f1.min.y;
     std::thread::sleep(crate::feedback::REST + Duration::from_millis(30));
     let t0 = Instant::now();
     while !matches!(a.feedback.size, crate::feedback::SizeView::Ready(_)) {
         gui_frame(&mut a, egui::RawInput::default());
-        assert!(t0.elapsed() < Duration::from_secs(10), "feedback never became Ready: {:?}", a.feedback.size);
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "feedback never became Ready: {:?}",
+            a.feedback.size
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     let texts_ready = gui_frame(&mut a, egui::RawInput::default());
     let y_params_ready = gui_find_text(&texts_ready, "Parameters").unwrap().min.y;
     let y_features_ready = gui_find_text(&texts_ready, "Features").unwrap().min.y;
-    assert_eq!(y_params_ready - y_params_pending, 0.0, "Parameters shifted vertically during feedback transition");
-    assert_eq!(y_features_ready - y_features_pending, 0.0, "Features shifted vertically during feedback transition");
+    assert_eq!(
+        y_params_ready - y_params_pending,
+        0.0,
+        "Parameters shifted vertically during feedback transition"
+    );
+    assert_eq!(
+        y_features_ready - y_features_pending,
+        0.0,
+        "Features shifted vertically during feedback transition"
+    );
 
     // Add 2nd parameter and set w = 500 nm (5e-7) and h_si = 300 nm (3e-7) while Parameters is visible
     gui_click_text(&mut a, "+ parameter");
@@ -1272,23 +1708,37 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     let mut pboxes: Vec<egui::Rect> = gui_focusable_rects(&a)
         .into_iter()
         .map(|(_, _, r)| r)
-        .filter(|r| r.center().y > params_hdr.max.y && r.center().y < add_param.min.y && r.max.x < 700.0)
+        .filter(|r| {
+            r.center().y > params_hdr.max.y && r.center().y < add_param.min.y && r.max.x < 700.0
+        })
         .collect();
     pboxes.sort_by_key(|a| (a.center().y as i32 / 14, a.min.x as i32));
-    assert_eq!(pboxes.len(), 4, "expected 4 parameter boxes (2 rows x 2 cols): {pboxes:?}");
+    assert_eq!(
+        pboxes.len(),
+        4,
+        "expected 4 parameter boxes (2 rows x 2 cols): {pboxes:?}"
+    );
     gui_type_in_rect(&mut a, pboxes[0], "w");
     gui_type_in_rect(&mut a, pboxes[1], "500 nm");
     gui_type_in_rect(&mut a, pboxes[2], "h_si");
     gui_type_in_rect(&mut a, pboxes[3], "300 nm");
     assert_eq!(a.geom_edit.params[0].name, "w");
-    assert_eq!(a.geom_edit.params[0].value, nyx_engine::facade::geom::expr::Expr::Num(5e-7));
+    assert_eq!(
+        a.geom_edit.params[0].value,
+        nyx_engine::facade::geom::expr::Expr::Num(5e-7)
+    );
     assert_eq!(a.geom_edit.params[1].name, "h_si");
-    assert_eq!(a.geom_edit.params[1].value, nyx_engine::facade::geom::expr::Expr::Num(3e-7));
+    assert_eq!(
+        a.geom_edit.params[1].value,
+        nyx_engine::facade::geom::expr::Expr::Num(3e-7)
+    );
 
     // Scroll down to Mesh section and set element size h (m) to "220 nm"
     for _ in 0..8 {
         let t = gui_frame(&mut a, egui::RawInput::default());
-        if gui_find_text(&t, "adaptive mesh").is_some() && gui_find_text(&t, "element size h (m)").is_some() {
+        if gui_find_text(&t, "adaptive mesh").is_some()
+            && gui_find_text(&t, "element size h (m)").is_some()
+        {
             break;
         }
         gui_scroll_inspector(&mut a, -220.0);
@@ -1298,10 +1748,16 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     let h_box = gui_focusable_rects(&a)
         .into_iter()
         .map(|(_, _, r)| r)
-        .find(|r| (r.center().y - h_label.center().y).abs() < 12.0 && r.min.x >= h_label.max.x - 4.0)
+        .find(|r| {
+            (r.center().y - h_label.center().y).abs() < 12.0 && r.min.x >= h_label.max.x - 4.0
+        })
         .expect("mesh_h TextEdit");
     gui_type_in_rect(&mut a, h_box, "220 nm");
-    assert!((a.mesh_edit.h - 2.2e-7).abs() < 1e-18, "mesh_edit.h = {}", a.mesh_edit.h);
+    assert!(
+        (a.mesh_edit.h - 2.2e-7).abs() < 1e-18,
+        "mesh_edit.h = {}",
+        a.mesh_edit.h
+    );
 
     // Enable physics_sizing + adaptive mesh (0.85)
     gui_click_text(&mut a, "size the mesh from the physics");
@@ -1313,7 +1769,9 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     let sf_box = gui_focusable_rects(&a)
         .into_iter()
         .map(|(_, _, r)| r)
-        .find(|r| (r.center().y - sf_label.center().y).abs() < 12.0 && r.min.x >= sf_label.max.x - 4.0)
+        .find(|r| {
+            (r.center().y - sf_label.center().y).abs() < 12.0 && r.min.x >= sf_label.max.x - 4.0
+        })
         .expect("adapt_s TextEdit");
     gui_type_in_rect(&mut a, sf_box, "0.85");
     assert_eq!(a.mesh_edit.adapt_scale, Some(0.85));
@@ -1322,7 +1780,10 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     for _ in 0..8 {
         let t = gui_frame(&mut a, egui::RawInput::default());
         if let Some(fh) = gui_find_text(&t, "Features") {
-            let rms = t.iter().filter(|(s, r)| s == "✕" && r.max.x < 700.0 && r.center().y > fh.max.y).count();
+            let rms = t
+                .iter()
+                .filter(|(s, r)| s == "✕" && r.max.x < 700.0 && r.center().y > fh.max.y)
+                .count();
             if rms >= 2 {
                 break;
             }
@@ -1354,7 +1815,11 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     for (fname, min_xz, max_xz) in rect_specs {
         for _ in 0..8 {
             let t = gui_frame(&mut a, egui::RawInput::default());
-            if let Some(btn) = t.iter().find(|(s, r)| s == "+ add feature" && r.max.x < 700.0).map(|(_, r)| *r) {
+            if let Some(btn) = t
+                .iter()
+                .find(|(s, r)| s == "+ add feature" && r.max.x < 700.0)
+                .map(|(_, r)| *r)
+            {
                 if btn.min.y >= 245.0 && btn.max.y <= E2E_SCREEN.y - 24.0 {
                     break;
                 }
@@ -1368,8 +1833,16 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
 
         for _ in 0..8 {
             let t = gui_frame(&mut a, egui::RawInput::default());
-            let name_y = t.iter().filter(|(s, r)| s == "name" && r.max.x < 700.0).map(|(_, r)| r.min.y).max_by(|x, y| x.partial_cmp(y).unwrap());
-            let max_y = t.iter().filter(|(s, _)| s == "max (x, z)").map(|(_, r)| r.max.y).max_by(|x, y| x.partial_cmp(y).unwrap());
+            let name_y = t
+                .iter()
+                .filter(|(s, r)| s == "name" && r.max.x < 700.0)
+                .map(|(_, r)| r.min.y)
+                .max_by(|x, y| x.partial_cmp(y).unwrap());
+            let max_y = t
+                .iter()
+                .filter(|(s, _)| s == "max (x, z)")
+                .map(|(_, r)| r.max.y)
+                .max_by(|x, y| x.partial_cmp(y).unwrap());
             match (name_y, max_y) {
                 (Some(ny), Some(my)) if ny >= 245.0 && my <= E2E_SCREEN.y - 24.0 => break,
                 (Some(ny), _) if ny < 245.0 => {
@@ -1396,7 +1869,9 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         let name_box = fboxes
             .iter()
             .copied()
-            .find(|r| (r.center().y - name_lbl.center().y).abs() < 12.0 && r.min.x >= name_lbl.max.x - 4.0)
+            .find(|r| {
+                (r.center().y - name_lbl.center().y).abs() < 12.0 && r.min.x >= name_lbl.max.x - 4.0
+            })
             .expect("feat_name box");
         gui_type_in_rect(&mut a, name_box, fname);
 
@@ -1421,17 +1896,29 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         let mut min_boxes: Vec<egui::Rect> = fboxes
             .iter()
             .copied()
-            .filter(|r| (r.center().y - min_lbl.center().y).abs() < 12.0 && r.min.x >= min_lbl.max.x - 4.0)
+            .filter(|r| {
+                (r.center().y - min_lbl.center().y).abs() < 12.0 && r.min.x >= min_lbl.max.x - 4.0
+            })
             .collect();
         min_boxes.sort_by(|a, b| a.min.x.partial_cmp(&b.min.x).unwrap());
         let mut max_boxes: Vec<egui::Rect> = fboxes
             .iter()
             .copied()
-            .filter(|r| (r.center().y - max_lbl.center().y).abs() < 12.0 && r.min.x >= max_lbl.max.x - 4.0)
+            .filter(|r| {
+                (r.center().y - max_lbl.center().y).abs() < 12.0 && r.min.x >= max_lbl.max.x - 4.0
+            })
             .collect();
         max_boxes.sort_by(|a, b| a.min.x.partial_cmp(&b.min.x).unwrap());
-        assert_eq!(min_boxes.len(), 2, "expected 2 min (x, z) boxes for {fname}");
-        assert_eq!(max_boxes.len(), 2, "expected 2 max (x, z) boxes for {fname}");
+        assert_eq!(
+            min_boxes.len(),
+            2,
+            "expected 2 min (x, z) boxes for {fname}"
+        );
+        assert_eq!(
+            max_boxes.len(),
+            2,
+            "expected 2 max (x, z) boxes for {fname}"
+        );
 
         gui_type_in_rect(&mut a, min_boxes[0], min_xz[0]);
         gui_type_in_rect(&mut a, min_boxes[1], min_xz[1]);
@@ -1452,7 +1939,11 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     // Add Overlay feature and name the 3 regions BOX, Clad, Si
     for _ in 0..8 {
         let t = gui_frame(&mut a, egui::RawInput::default());
-        if let Some(btn) = t.iter().find(|(s, r)| s == "+ add feature" && r.max.x < 700.0).map(|(_, r)| *r) {
+        if let Some(btn) = t
+            .iter()
+            .find(|(s, r)| s == "+ add feature" && r.max.x < 700.0)
+            .map(|(_, r)| *r)
+        {
             if btn.min.y >= 245.0 && btn.max.y <= E2E_SCREEN.y - 24.0 {
                 break;
             }
@@ -1480,11 +1971,19 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         .map(|(_, r)| *r)
         .unwrap_or_else(|| panic!("exact 'Overlay' item not found; texts={texts:?}"));
     gui_click_at(&mut a, ov_rect.center());
-    assert_eq!(a.geom_edit.features.len(), 4, "expected 3 Rects + 1 Overlay");
+    assert_eq!(
+        a.geom_edit.features.len(),
+        4,
+        "expected 3 Rects + 1 Overlay"
+    );
     // Ensure the Overlay region rows sit inside the visible ScrollArea below the tab bar/header
     for _ in 0..8 {
         let texts = gui_frame(&mut a, egui::RawInput::default());
-        if let Some(add_reg) = texts.iter().find(|(t, r)| t == "+ region" && r.max.x < 700.0).map(|(_, r)| *r) {
+        if let Some(add_reg) = texts
+            .iter()
+            .find(|(t, r)| t == "+ region" && r.max.x < 700.0)
+            .map(|(_, r)| *r)
+        {
             if add_reg.min.y >= 360.0 && add_reg.max.y <= E2E_SCREEN.y - 8.0 {
                 break;
             }
@@ -1500,7 +1999,10 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         .filter(|r| r.max.x < 700.0 && r.min.y >= 245.0 && r.max.y <= E2E_SCREEN.y)
         .collect();
     all_boxes.sort_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap());
-    assert!(all_boxes.len() >= 3, "expected at least 3 region name boxes in Overlay: {all_boxes:?}");
+    assert!(
+        all_boxes.len() >= 3,
+        "expected at least 3 region name boxes in Overlay: {all_boxes:?}"
+    );
     let rboxes = &all_boxes[all_boxes.len() - 3..];
     gui_type_in_rect(&mut a, rboxes[0], "BOX");
     gui_type_in_rect(&mut a, rboxes[1], "Clad");
@@ -1523,7 +2025,12 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     gui_click_text(&mut a, "Materials");
     assert_eq!(a.shell.open[&wid].tab, Tab::Materials);
     // Reset ScrollArea to top of Materials if needed before clicking "apply material..."
-    if gui_find_text(&gui_frame(&mut a, egui::RawInput::default()), "apply material...").is_none() {
+    if gui_find_text(
+        &gui_frame(&mut a, egui::RawInput::default()),
+        "apply material...",
+    )
+    .is_none()
+    {
         gui_scroll_inspector(&mut a, 800.0);
     }
     gui_click_text(&mut a, "apply material...");
@@ -1540,7 +2047,11 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         .expect("Si region label in Materials tab");
     let si_combo = texts
         .iter()
-        .filter(|(t, r)| t == "silica" && (r.center().y - si_label.center().y).abs() < 12.0 && r.min.x > si_label.max.x)
+        .filter(|(t, r)| {
+            t == "silica"
+                && (r.center().y - si_label.center().y).abs() < 12.0
+                && r.min.x > si_label.max.x
+        })
         .map(|(_, r)| *r)
         .next()
         .expect("Si material combo");
@@ -1557,10 +2068,14 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     let lam_box = gui_focusable_rects(&a)
         .into_iter()
         .map(|(_, _, r)| r)
-        .find(|r| (r.center().y - lam_lbl.center().y).abs() < 12.0 && r.min.x >= lam_lbl.max.x - 4.0)
+        .find(|r| {
+            (r.center().y - lam_lbl.center().y).abs() < 12.0 && r.min.x >= lam_lbl.max.x - 4.0
+        })
         .expect("wavelength lambda0 TextEdit");
     gui_type_in_rect(&mut a, lam_box, "1550 nm");
-    let freq = a.engine.project().spec("ems").unwrap().study.params["freq"].as_f64().unwrap();
+    let freq = a.engine.project().spec("ems").unwrap().study.params["freq"]
+        .as_f64()
+        .unwrap();
     assert!((freq - 299_792_458.0 / 1.55e-6).abs() < 1e6, "freq={freq}");
 
     let texts = gui_frame(&mut a, egui::RawInput::default());
@@ -1571,17 +2086,34 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         .find(|r| (r.center().y - nt_lbl.center().y).abs() < 12.0 && r.min.x >= nt_lbl.max.x - 4.0)
         .expect("n_target TextEdit");
     gui_type_in_rect(&mut a, nt_box, "2.85");
-    assert_eq!(a.engine.project().spec("ems").unwrap().study.params["n_target"].as_f64(), Some(2.85));
+    assert_eq!(
+        a.engine.project().spec("ems").unwrap().study.params["n_target"].as_f64(),
+        Some(2.85)
+    );
 
     // Number of modes starts at default 4 in ems modes study; also click P2
     gui_click_text(&mut a, "P2");
     assert_eq!(a.engine.project().spec("ems").unwrap().order, 2);
-    let n_modes = a.engine.project().spec("ems").unwrap().study.params.get("n_modes").and_then(Value::as_i64).unwrap_or(4);
+    let n_modes = a
+        .engine
+        .project()
+        .spec("ems")
+        .unwrap()
+        .study
+        .params
+        .get("n_modes")
+        .and_then(Value::as_i64)
+        .unwrap_or(4);
     assert_eq!(n_modes, 4);
 
     // Press F5 and wait for solve
     gui_send_key(&mut a, egui::Key::F5, egui::Modifiers::NONE);
-    assert!(a.busy.is_some(), "F5 started solve: {} / {:?}", a.status, a.error);
+    assert!(
+        a.busy.is_some(),
+        "F5 started solve: {} / {:?}",
+        a.status,
+        a.error
+    );
     wait_idle(&mut a, 120);
     frames(&mut a, 4, 0.05);
     assert!(a.error.is_none(), "solve error: {:?}", a.error);
@@ -1590,8 +2122,14 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     assert_eq!(sols.len(), 4, "expected 4 modes");
     let te0 = sols[0].neff.expect("TE0 neff").0;
     let tm0 = sols[1].neff.expect("TM0 neff").0;
-    assert!((te0 - 2.67175).abs() < 1e-4, "TE0 n_eff = {te0}, expected 2.67175 ± 1e-4");
-    assert!((tm0 - 2.33382).abs() < 1e-4, "TM0 n_eff = {tm0}, expected 2.33382 ± 1e-4");
+    assert!(
+        (te0 - 2.67175).abs() < 1e-4,
+        "TE0 n_eff = {te0}, expected 2.67175 ± 1e-4"
+    );
+    assert!(
+        (tm0 - 2.33382).abs() < 1e-4,
+        "TM0 n_eff = {tm0}, expected 2.33382 ± 1e-4"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1644,7 +2182,10 @@ fn e2e_gui_draft_tab_switch_and_ctrl_w_isolation() {
         crate::shell::Page::Workflow(id) => id.clone(),
         other => panic!("expected draft workflow page, got {other:?}"),
     };
-    assert!(a.shell.open[&draft_id].dir.is_none(), "draft has no folder on disk yet");
+    assert!(
+        a.shell.open[&draft_id].dir.is_none(),
+        "draft has no folder on disk yet"
+    );
     assert_eq!(a.active().as_deref(), Some("ems"));
     assert_eq!(a.doc.mesh.as_ref().map(|m| m.dim), Some(2));
 
@@ -1661,16 +2202,33 @@ fn e2e_gui_draft_tab_switch_and_ctrl_w_isolation() {
     wait_idle(&mut a, 30);
     assert_eq!(a.shell.page, crate::shell::Page::Workflow(draft_id.clone()));
     assert_eq!(a.shell.loaded, Some((draft_id.clone(), "e1".into())));
-    assert_eq!(a.active().as_deref(), Some("ems"), "2D ems draft must not be overwritten by 3D sms model");
-    assert_eq!(a.doc.mesh.as_ref().map(|m| m.dim), Some(2), "doc must not hold the 3D mesh after switching back to 2D draft");
-    assert!(a.shell.open[&draft_id].dir.is_none(), "switching back without edits keeps draft unsaved");
+    assert_eq!(
+        a.active().as_deref(),
+        Some("ems"),
+        "2D ems draft must not be overwritten by 3D sms model"
+    );
+    assert_eq!(
+        a.doc.mesh.as_ref().map(|m| m.dim),
+        Some(2),
+        "doc must not hold the 3D mesh after switching back to 2D draft"
+    );
+    assert!(
+        a.shell.open[&draft_id].dir.is_none(),
+        "switching back without edits keeps draft unsaved"
+    );
 
     // Modify the draft via GUI click ("+ parameter") and flush: creates its own folder while leaving 3D sms untouched
     gui_click_text(&mut a, "+ parameter");
     a.flush();
-    assert!(a.shell.open[&draft_id].dir.is_some(), "modifying the draft creates its own folder");
+    assert!(
+        a.shell.open[&draft_id].dir.is_some(),
+        "modifying the draft creates its own folder"
+    );
     let sms_spec_after = std::fs::read_to_string(&sms_spec_path).unwrap();
-    assert_eq!(sms_spec_after, sms_spec_before, "saved 3D sms workflow on disk must remain completely untouched");
+    assert_eq!(
+        sms_spec_after, sms_spec_before,
+        "saved 3D sms workflow on disk must remain completely untouched"
+    );
 
     // Send Ctrl+W and assert the newly active tab immediately reloads its own project and mesh
     gui_send_key(&mut a, egui::Key::W, egui::Modifiers::COMMAND);
@@ -1680,8 +2238,14 @@ fn e2e_gui_draft_tab_switch_and_ctrl_w_isolation() {
         crate::shell::Page::Workflow(id) => id.clone(),
         other => panic!("expected remaining workflow tab active after Ctrl+W, got {other:?}"),
     };
-    assert_eq!(a.shell.loaded, Some((active_after_close.clone(), "e1".into())));
-    assert!(a.doc.mesh.is_some(), "remaining tab reloaded its mesh after Ctrl+W");
+    assert_eq!(
+        a.shell.loaded,
+        Some((active_after_close.clone(), "e1".into()))
+    );
+    assert!(
+        a.doc.mesh.is_some(),
+        "remaining tab reloaded its mesh after Ctrl+W"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1694,7 +2258,13 @@ fn e2e_gui_nys_script_sheet_check_run_and_param_units() {
     let mut a = app();
     wait_idle(&mut a, 30);
     a.attach_workspace(root.clone());
-    a.new_draft("soi300_script_wf", crate::shell::Start::Blank { physics: "ems".into(), three_d: false });
+    a.new_draft(
+        "soi300_script_wf",
+        crate::shell::Start::Blank {
+            physics: "ems".into(),
+            three_d: false,
+        },
+    );
     wait_idle(&mut a, 30);
     let wid = match &a.shell.page {
         crate::shell::Page::Workflow(id) => id.clone(),
@@ -1702,13 +2272,20 @@ fn e2e_gui_nys_script_sheet_check_run_and_param_units() {
     };
 
     // Test Ctrl+Shift+R opens the ScriptSheet modal, then close it
-    gui_send_key(&mut a, egui::Key::R, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    gui_send_key(
+        &mut a,
+        egui::Key::R,
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    );
     assert!(a.nys.open, "Ctrl+Shift+R should open ScriptSheet");
     a.nys.open = false;
 
     // Click "Script" in the bar: the dock opens
     gui_click_text(&mut a, "Script");
-    assert!(a.nys.open, "Clicking 'Script' in the bar opens the script dock");
+    assert!(
+        a.nys.open,
+        "Clicking 'Script' in the bar opens the script dock"
+    );
 
     // Put the exact 15-command soi300_by_script.nys script into the script editor
     let script = "\
@@ -1747,31 +2324,58 @@ nyx.result_info(physics=\"ems\")
 
     // Click "Run script": destructive script opens confirmation modal first, then "Replace current workflow" runs it
     gui_click_text(&mut a, "Run script");
-    assert!(a.nys.confirm_destructive.is_some(), "destructive nyx.project_new script must open confirmation dialog");
+    assert!(
+        a.nys.confirm_destructive.is_some(),
+        "destructive nyx.project_new script must open confirmation dialog"
+    );
     assert!(!a.nys.running, "script must not run before confirmation");
     gui_frame(&mut a, egui::RawInput::default());
     gui_click_text(&mut a, "Replace current workflow");
     let t0 = Instant::now();
     while a.nys.running {
         gui_frame(&mut a, egui::RawInput::default());
-        assert!(t0.elapsed() < Duration::from_secs(120), "script run timed out");
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "script run timed out"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     wait_idle(&mut a, 60);
     gui_frame(&mut a, egui::RawInput::default());
-    assert!(a.error.is_none(), "unexpected error after script run: {:?}", a.error);
-    let out_text = a.nys.output.as_ref().expect("script output present").as_ref().expect("script run succeeded");
-    assert!(out_text.contains("15 engine commands"), "expected 15 engine commands in output: {out_text}");
+    assert!(
+        a.error.is_none(),
+        "unexpected error after script run: {:?}",
+        a.error
+    );
+    let out_text = a
+        .nys
+        .output
+        .as_ref()
+        .expect("script output present")
+        .as_ref()
+        .expect("script run succeeded");
+    assert!(
+        out_text.contains("15 engine commands"),
+        "expected 15 engine commands in output: {out_text}"
+    );
 
     // Assert all 4 modes (2.671750, 2.333823, 1.631230, 1.611151) and result freshness
     assert_eq!(a.results.len(), 1);
-    assert_eq!(a.stale_reason(0), None, "script result must be current in self.engine");
+    assert_eq!(
+        a.stale_reason(0),
+        None,
+        "script result must be current in self.engine"
+    );
     let sols = &a.results[0].sols;
     assert_eq!(sols.len(), 4);
     let expected_modes = [2.671750, 2.333823, 1.631230, 1.611151];
     for (i, want) in expected_modes.iter().enumerate() {
         let got = sols[i].neff.expect("mode neff").0;
-        assert!((got - want).abs() < 1e-5, "mode {} neff: got {got:.6}, expected {want:.6}", i + 1);
+        assert!(
+            (got - want).abs() < 1e-5,
+            "mode {} neff: got {got:.6}, expected {want:.6}",
+            i + 1
+        );
     }
 
     // Assert run is recorded in w.runs with params["w"] == 5e-7 and params["h_si"] == 3e-7
@@ -1806,15 +2410,25 @@ fn open_path_opens_nys_and_nyx_files_without_running_scripts() {
 
     a.open_path(nys_path.clone());
     assert!(a.nys.open, "opening .nys should open ScriptSheet");
-    assert!(!a.nys.running, "opening .nys must NEVER auto-execute the script");
+    assert!(
+        !a.nys.running,
+        "opening .nys must NEVER auto-execute the script"
+    );
     assert_eq!(a.nys.path.as_deref(), Some(nys_path.as_path()));
     assert_eq!(a.nys.code, "nyx.project_info()\n");
     assert!(a.error.is_none(), "{:?}", a.error);
 
     a.open_path(nyx_path.clone());
-    assert!(!a.nys.open, "opening .nyx should close ScriptSheet / show Open sheet");
+    assert!(
+        !a.nys.open,
+        "opening .nyx should close ScriptSheet / show Open sheet"
+    );
     assert_eq!(a.shell.sheet, crate::shell::Sheet::Open);
-    assert!(a.shell.open_file.as_ref().is_some_and(|(p, _)| p == &nyx_path));
+    assert!(a
+        .shell
+        .open_file
+        .as_ref()
+        .is_some_and(|(p, _)| p == &nyx_path));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1828,44 +2442,49 @@ fn single_frame_pointer_clicks_surface_repaints_and_zoom_shortcuts_work() {
     a.attach_workspace(root.clone());
 
     // Helper running full production `draw_ui` path and returning rendered text rects + repaint status.
-    let run_full_frame = |app: &mut App, mut raw: egui::RawInput| -> (Vec<(String, egui::Rect)>, bool) {
-        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, E2E_SCREEN));
-        app.poll();
-        app.run_queued();
-        if app.rules_dirty {
-            app.sync_rules();
-        }
-        let ctx = app.ctx.clone();
-        app.logic_tick(&ctx);
-        let mut out = ctx.run_ui(raw, |ui| {
-            app.draw_ui(ui);
-        });
-        out.textures_delta.clear();
-        let wants_repaint = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
-        let mut texts = Vec::new();
-        for cs in &out.shapes {
-            collect_shape_texts(cs.clip_rect, &cs.shape, &mut texts);
-        }
-        (texts, wants_repaint)
-    };
+    let run_full_frame =
+        |app: &mut App, mut raw: egui::RawInput| -> (Vec<(String, egui::Rect)>, bool) {
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, E2E_SCREEN));
+            app.poll();
+            app.run_queued();
+            if app.rules_dirty {
+                app.sync_rules();
+            }
+            let ctx = app.ctx.clone();
+            app.logic_tick(&ctx);
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.draw_ui(ui);
+            });
+            out.textures_delta.clear();
+            let wants_repaint = out
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero());
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_shape_texts(cs.clip_rect, &cs.shape, &mut texts);
+            }
+            (texts, wants_repaint)
+        };
 
-    let single_frame_click = |app: &mut App, pos: egui::Pos2| -> (Vec<(String, egui::Rect)>, bool) {
-        let mut raw = egui::RawInput::default();
-        raw.events.push(egui::Event::PointerMoved(pos));
-        raw.events.push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        });
-        raw.events.push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        run_full_frame(app, raw)
-    };
+    let single_frame_click =
+        |app: &mut App, pos: egui::Pos2| -> (Vec<(String, egui::Rect)>, bool) {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            run_full_frame(app, raw)
+        };
 
     // clear_color must be completely opaque in both light and dark looks
     use eframe::App as _;
@@ -1874,27 +2493,46 @@ fn single_frame_pointer_clicks_surface_repaints_and_zoom_shortcuts_work() {
 
     // Initial Dashboard frame
     let (texts, _) = run_full_frame(&mut a, egui::RawInput::default());
-    let new_wf_btn = gui_find_text(&texts, "New workflow").expect("New workflow button on Dashboard");
+    let new_wf_btn =
+        gui_find_text(&texts, "New workflow").expect("New workflow button on Dashboard");
     let (_, click_repainted) = single_frame_click(&mut a, new_wf_btn.center());
     assert!(click_repainted, "PointerButton frame must request repaint");
-    assert_eq!(a.shell.sheet, crate::shell::Sheet::New, "single-frame click on `+ New workflow` failed");
+    assert_eq!(
+        a.shell.sheet,
+        crate::shell::Sheet::New,
+        "single-frame click on `+ New workflow` failed"
+    );
     a.shell.sheet = crate::shell::Sheet::None;
 
     // Top-bar Settings click in one frame
     let (texts, _) = run_full_frame(&mut a, egui::RawInput::default());
     let settings_btn = gui_find_text(&texts, "Settings").expect("Settings button in top_bar");
     let _ = single_frame_click(&mut a, settings_btn.center());
-    assert_eq!(a.shell.page, crate::shell::Page::Settings, "single-frame click on `Settings` failed");
+    assert_eq!(
+        a.shell.page,
+        crate::shell::Page::Settings,
+        "single-frame click on `Settings` failed"
+    );
 
     // Top-bar `+` click in one frame
     let (texts, _) = run_full_frame(&mut a, egui::RawInput::default());
     let plus_btn = gui_find_text(&texts, "+").expect("`+` button in top_bar");
     let _ = single_frame_click(&mut a, plus_btn.center());
-    assert_eq!(a.shell.sheet, crate::shell::Sheet::New, "single-frame click on `+` failed");
+    assert_eq!(
+        a.shell.sheet,
+        crate::shell::Sheet::New,
+        "single-frame click on `+` failed"
+    );
     a.shell.sheet = crate::shell::Sheet::None;
 
     // Open a draft workflow and verify single-frame clicks on `Script` and `Compute F5`
-    a.new_draft("Click Check", crate::shell::Start::Blank { physics: "dfs".into(), three_d: false });
+    a.new_draft(
+        "Click Check",
+        crate::shell::Start::Blank {
+            physics: "dfs".into(),
+            three_d: false,
+        },
+    );
     wait_idle(&mut a, 30);
     let (texts, _) = run_full_frame(&mut a, egui::RawInput::default());
     let script_btn = gui_find_text(&texts, "Script").expect("Script button in wf_bar");
@@ -1905,17 +2543,32 @@ fn single_frame_pointer_clicks_surface_repaints_and_zoom_shortcuts_work() {
     let (texts, _) = run_full_frame(&mut a, egui::RawInput::default());
     let compute_btn = gui_find_text(&texts, "Compute").expect("Compute F5 button in wf_bar");
     let _ = single_frame_click(&mut a, compute_btn.center());
-    assert!(a.busy.is_some() || a.shell.run.is_some() || !a.results.is_empty(), "single-frame click on `Compute F5` did not trigger solve");
+    assert!(
+        a.busy.is_some() || a.shell.run.is_some() || !a.results.is_empty(),
+        "single-frame click on `Compute F5` did not trigger solve"
+    );
     wait_idle(&mut a, 30);
 
     // Surface resize / dark theme transition triggers a multi-frame repaint burst
     let mut raw_resize = egui::RawInput::default();
-    raw_resize.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().inner_rect =
-        Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    raw_resize
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .inner_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1280.0, 720.0),
+    ));
     let _ = run_full_frame(&mut a, raw_resize);
     let mut raw_max = egui::RawInput::default();
-    raw_max.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().inner_rect =
-        Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)));
+    raw_max
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .inner_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1920.0, 1080.0),
+    ));
     let (_, rep1) = run_full_frame(&mut a, raw_max);
     assert!(rep1 && a.repaint_burst > 0);
     for _ in 0..3 {
@@ -1934,7 +2587,11 @@ fn single_frame_pointer_clicks_surface_repaints_and_zoom_shortcuts_work() {
     let _ = run_full_frame(&mut a, raw_zoom);
     let _ = run_full_frame(&mut a, egui::RawInput::default());
     assert!(
-        nyx_engine::facade::store::Workspace::open(&root).unwrap().settings.zoom > 1.05,
+        nyx_engine::facade::store::Workspace::open(&root)
+            .unwrap()
+            .settings
+            .zoom
+            > 1.05,
         "Ctrl+= did not persist updated zoom"
     );
 
@@ -1943,7 +2600,10 @@ fn single_frame_pointer_clicks_surface_repaints_and_zoom_shortcuts_work() {
 
 #[test]
 fn study_tab_runs_three_grid_convergence_and_results_tab_surfaces_diagnostics_unconditionally() {
-    use nyx_engine::facade::physics::{DiagnosticSeverity, DiagnosticWarning, NumericalErrorBudget, SolverDiagnostics, SpatialErrorEstimate};
+    use nyx_engine::facade::physics::{
+        DiagnosticSeverity, DiagnosticWarning, NumericalErrorBudget, SolverDiagnostics,
+        SpatialErrorEstimate,
+    };
     let mut a = app();
     a.load_example(example("02_cantilever"));
     wait_idle(&mut a, 30);
@@ -1991,7 +2651,10 @@ fn study_tab_runs_three_grid_convergence_and_results_tab_surfaces_diagnostics_un
     a.check_convergence();
     wait_idle(&mut a, 120);
     assert!(a.error.is_none(), "{:?}", a.error);
-    let c = a.convergence.as_ref().expect("3-grid convergence answer stored");
+    let c = a
+        .convergence
+        .as_ref()
+        .expect("3-grid convergence answer stored");
     assert_eq!(c["grids"], json!(3), "{c}");
     assert!(c.get("gci").is_some(), "expected 3-grid GCI payload: {c}");
 
@@ -2022,7 +2685,10 @@ fn convergence_check_does_not_mark_displayed_result_stale() {
     a.check_convergence();
     wait_idle(&mut a, 120);
     assert!(a.error.is_none(), "{:?}", a.error);
-    assert!(a.convergence.is_some(), "convergence payload should be populated");
+    assert!(
+        a.convergence.is_some(),
+        "convergence payload should be populated"
+    );
     assert_eq!(
         a.stale_reason(0),
         None,
@@ -2031,7 +2697,10 @@ fn convergence_check_does_not_mark_displayed_result_stale() {
 
     a.new_project("dfs", false, "Electrostatics, 2D");
     wait_idle(&mut a, 30);
-    assert!(a.convergence.is_none(), "switching to a new project must clear prior convergence result");
+    assert!(
+        a.convergence.is_none(),
+        "switching to a new project must clear prior convergence result"
+    );
 }
 
 #[test]
@@ -2043,7 +2712,13 @@ fn failed_workflow_load_clears_stale_model_and_disables_compute() {
     wait_idle(&mut a, 30);
     a.attach_workspace(root.clone());
 
-    a.new_draft("Good WF", crate::shell::Start::Blank { physics: "dfs".into(), three_d: false });
+    a.new_draft(
+        "Good WF",
+        crate::shell::Start::Blank {
+            physics: "dfs".into(),
+            three_d: false,
+        },
+    );
     wait_idle(&mut a, 30);
     let good_id = match &a.shell.page {
         crate::shell::Page::Workflow(id) => id.clone(),
@@ -2052,7 +2727,13 @@ fn failed_workflow_load_clears_stale_model_and_disables_compute() {
     assert!(a.ensure_dir(&good_id));
     a.flush();
 
-    a.new_draft("Broken WF", crate::shell::Start::Blank { physics: "ems".into(), three_d: false });
+    a.new_draft(
+        "Broken WF",
+        crate::shell::Start::Blank {
+            physics: "ems".into(),
+            three_d: false,
+        },
+    );
     wait_idle(&mut a, 30);
     let bad_id = match &a.shell.page {
         crate::shell::Page::Workflow(id) => id.clone(),
@@ -2070,19 +2751,39 @@ fn failed_workflow_load_clears_stale_model_and_disables_compute() {
 
     a.show_workflow(&bad_id);
     wait_idle(&mut a, 30);
-    assert!(a.active_load_error().is_some(), "broken workflow must record load_error");
-    assert!(a.error.is_some(), "broken workflow must set shell error banner");
-    assert!(a.doc.mesh.is_none(), "stale mesh from previous workflow must be cleared");
+    assert!(
+        a.active_load_error().is_some(),
+        "broken workflow must record load_error"
+    );
+    assert!(
+        a.error.is_some(),
+        "broken workflow must set shell error banner"
+    );
+    assert!(
+        a.doc.mesh.is_none(),
+        "stale mesh from previous workflow must be cleared"
+    );
     assert!(a.results.is_empty(), "stale results must be cleared");
-    assert!(a.shell.loaded.is_none(), "broken workflow must not pretend to be loaded");
-    assert!(!a.ensure_dir(&bad_id), "ensure_dir must refuse when load_error is present");
+    assert!(
+        a.shell.loaded.is_none(),
+        "broken workflow must not pretend to be loaded"
+    );
+    assert!(
+        !a.ensure_dir(&bad_id),
+        "ensure_dir must refuse when load_error is present"
+    );
 
     a.shell_compute();
-    assert!(a.busy.is_none(), "shell_compute must refuse to run on broken workflow");
+    assert!(
+        a.busy.is_none(),
+        "shell_compute must refuse to run on broken workflow"
+    );
 
     let texts = gui_frame(&mut a, egui::RawInput::default());
     assert!(
-        texts.iter().any(|(t, _)| t.contains("Could not open this workflow")),
+        texts
+            .iter()
+            .any(|(t, _)| t.contains("Could not open this workflow")),
         "failed load card must render in CentralPanel"
     );
     assert!(
@@ -2104,8 +2805,14 @@ fn invalid_mesh_edit_sets_mesh_error_and_clears_results() {
 
     a.mesh_edit.h = -1.0;
     a.rebuild_mesh();
-    assert!(a.doc.mesh_error.is_some(), "invalid mesh settings must set doc.mesh_error");
-    assert!(a.results.is_empty(), "stale results must be cleared on mesh failure");
+    assert!(
+        a.doc.mesh_error.is_some(),
+        "invalid mesh settings must set doc.mesh_error"
+    );
+    assert!(
+        a.results.is_empty(),
+        "stale results must be cleared on mesh failure"
+    );
     assert!(!a.show_results);
 
     let ctx = a.ctx.clone();
@@ -2125,9 +2832,16 @@ fn study_switch_preserves_params_cache_and_driven_defaults() {
 
     // Switch from modes -> driven and verify driven defaults exist
     if let Some(p) = a.engine.registry().get("ems") {
-        let driven = p.studies().into_iter().find(|s| s.kind == "driven").expect("ems has driven study");
+        let driven = p
+            .studies()
+            .into_iter()
+            .find(|s| s.kind == "driven")
+            .expect("ems has driven study");
         let mut spec = a.engine.project().spec("ems").unwrap().clone();
-        a.study_params_cache.insert(("ems".into(), spec.study.kind.clone()), spec.study.params.clone());
+        a.study_params_cache.insert(
+            ("ems".into(), spec.study.kind.clone()),
+            spec.study.params.clone(),
+        );
         spec.study.kind = "driven".into();
         spec.study.params = Value::Null;
         crate::forms::fill_study_defaults(&driven.kind, &driven.params, &mut spec.study.params);
@@ -2137,9 +2851,14 @@ fn study_switch_preserves_params_cache_and_driven_defaults() {
             spec.study.params
         );
         spec.study.params["f_min"] = json!(1.8e14);
-        a.study_params_cache.insert(("ems".into(), "driven".into()), spec.study.params.clone());
+        a.study_params_cache
+            .insert(("ems".into(), "driven".into()), spec.study.params.clone());
 
-        let restored = a.study_params_cache.get(&("ems".into(), "driven".into())).cloned().unwrap();
+        let restored = a
+            .study_params_cache
+            .get(&("ems".into(), "driven".into()))
+            .cloned()
+            .unwrap();
         assert_eq!(restored["f_min"], json!(1.8e14));
     }
 }
@@ -2153,7 +2872,13 @@ fn per_workflow_nys_drawer_state_and_worker_flags() {
     wait_idle(&mut a, 30);
     a.attach_workspace(root.clone());
 
-    a.new_draft("WF One", crate::shell::Start::Blank { physics: "dfs".into(), three_d: false });
+    a.new_draft(
+        "WF One",
+        crate::shell::Start::Blank {
+            physics: "dfs".into(),
+            three_d: false,
+        },
+    );
     wait_idle(&mut a, 30);
     let wf1 = match &a.shell.page {
         crate::shell::Page::Workflow(id) => id.clone(),
@@ -2163,14 +2888,23 @@ fn per_workflow_nys_drawer_state_and_worker_flags() {
     a.nys.code = "nyx.project_info()\n".into();
     assert!(a.nys.open);
 
-    a.new_draft("WF Two", crate::shell::Start::Blank { physics: "ems".into(), three_d: false });
+    a.new_draft(
+        "WF Two",
+        crate::shell::Start::Blank {
+            physics: "ems".into(),
+            three_d: false,
+        },
+    );
     wait_idle(&mut a, 30);
     let wf2 = match &a.shell.page {
         crate::shell::Page::Workflow(id) => id.clone(),
         other => panic!("expected workflow page, got {other:?}"),
     };
     assert_ne!(wf1, wf2);
-    assert!(!a.nys.open, "switching to wf2 should have its own closed script drawer");
+    assert!(
+        !a.nys.open,
+        "switching to wf2 should have its own closed script drawer"
+    );
 
     // Switch to Dashboard: drawer must stay hidden and Ctrl+Shift+R must not open it on Dashboard
     a.flush();
@@ -2199,49 +2933,95 @@ fn e2e_gui_calm_v05_rail_overview_tuck_subcard_guardrails_and_light_theme() {
     let mut a = app();
     wait_idle(&mut a, 30);
     a.attach_workspace(root.clone());
-    a.new_draft("Calm v0.5", crate::shell::Start::Blank { physics: "ems".into(), three_d: false });
+    a.new_draft(
+        "Calm v0.5",
+        crate::shell::Start::Blank {
+            physics: "ems".into(),
+            three_d: false,
+        },
+    );
     wait_idle(&mut a, 30);
 
     // Warm up two frames for egui layout sizing
     gui_frame(&mut a, Default::default());
     let texts = gui_frame(&mut a, Default::default());
-    assert!(gui_find_text(&texts, "Overview").is_some(), "left rail must render Overview");
+    assert!(
+        gui_find_text(&texts, "Overview").is_some(),
+        "left rail must render Overview"
+    );
 
     // 1. Free-floating Overview card toggle
     gui_click_text(&mut a, "Overview");
     let texts = gui_frame(&mut a, Default::default());
-    assert!(a.shell.current_mut().unwrap().overview_open, "clicking Overview must open overview card");
-    assert!(gui_find_text(&texts, "Model Overview").is_some(), "Overview card title missing");
-    assert!(gui_find_text(&texts, "DECISION LEDGER").is_some(), "Decision Ledger header missing");
+    assert!(
+        a.shell.current_mut().unwrap().overview_open,
+        "clicking Overview must open overview card"
+    );
+    assert!(
+        gui_find_text(&texts, "Model Overview").is_some(),
+        "Overview card title missing"
+    );
+    assert!(
+        gui_find_text(&texts, "DECISION LEDGER").is_some(),
+        "Decision Ledger header missing"
+    );
 
     gui_click_text(&mut a, "Hide Overview");
     let _ = gui_frame(&mut a, Default::default());
-    assert!(!a.shell.current_mut().unwrap().overview_open, "Hide Overview must close overview card");
+    assert!(
+        !a.shell.current_mut().unwrap().overview_open,
+        "Hide Overview must close overview card"
+    );
 
     // 2. Study stage -> detached Sweep sub-card -> 2B drawer tuck -> expand -> Esc dismissal
     gui_click_text(&mut a, "Study");
     let texts = gui_frame(&mut a, Default::default());
     assert_eq!(a.tab, Tab::Study);
-    assert!(gui_find_text(&texts, "Sweep ↗").is_some(), "Study header must expose Sweep ↗ trigger");
+    assert!(
+        gui_find_text(&texts, "Sweep ↗").is_some(),
+        "Study header must expose Sweep ↗ trigger"
+    );
 
     gui_click_text(&mut a, "Sweep ↗");
     let texts = gui_frame(&mut a, Default::default());
-    assert_eq!(a.shell.current_mut().unwrap().subcard, Some(crate::calm::SubCard::Sweep));
-    assert!(gui_find_text(&texts, "Parameter Sweep").is_some(), "Detached Sweep sub-card must render");
+    assert_eq!(
+        a.shell.current_mut().unwrap().subcard,
+        Some(crate::calm::SubCard::Sweep)
+    );
+    assert!(
+        gui_find_text(&texts, "Parameter Sweep").is_some(),
+        "Detached Sweep sub-card must render"
+    );
 
     gui_click_text(&mut a, "‹");
     let texts = gui_frame(&mut a, Default::default());
-    assert!(a.shell.current_mut().unwrap().drawer_tucked, "clicking ‹ must tuck primary drawer");
-    assert!(gui_find_text(&texts, "Parameter Sweep").is_some(), "Sweep sub-card must stay open while drawer is tucked");
-    assert!(gui_find_text(&texts, "›").is_some(), "tucked edge tab must show › expand button");
+    assert!(
+        a.shell.current_mut().unwrap().drawer_tucked,
+        "clicking ‹ must tuck primary drawer"
+    );
+    assert!(
+        gui_find_text(&texts, "Parameter Sweep").is_some(),
+        "Sweep sub-card must stay open while drawer is tucked"
+    );
+    assert!(
+        gui_find_text(&texts, "›").is_some(),
+        "tucked edge tab must show › expand button"
+    );
 
     gui_click_text(&mut a, "›");
     let _ = gui_frame(&mut a, Default::default());
-    assert!(!a.shell.current_mut().unwrap().drawer_tucked, "clicking › must expand primary drawer");
+    assert!(
+        !a.shell.current_mut().unwrap().drawer_tucked,
+        "clicking › must expand primary drawer"
+    );
 
     gui_send_key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
     let _ = gui_frame(&mut a, Default::default());
-    assert_eq!(a.shell.current_mut().unwrap().subcard, None, "Esc must dismiss active sub-card");
+    assert_eq!(
+        a.shell.current_mut().unwrap().subcard,
+        None,
+        "Esc must dismiss active sub-card"
+    );
 
     // 3. INC-03 guardrail surfaces in Study and applies one-click fix
     if let Some(mut spec) = a.engine.project().spec("ems").cloned() {
@@ -2250,12 +3030,22 @@ fn e2e_gui_calm_v05_rail_overview_tuck_subcard_guardrails_and_light_theme() {
     }
     a.mesh_edit.singular_edges = Some("quarter_point".into());
     let texts = gui_frame(&mut a, Default::default());
-    assert!(gui_find_text(&texts, "INC-03").is_some(), "INC-03 guardrail must surface on Study");
-    assert!(gui_find_text(&texts, "Set singular_edges = none").is_some(), "INC-03 one-click fix button missing");
+    assert!(
+        gui_find_text(&texts, "INC-03").is_some(),
+        "INC-03 guardrail must surface on Study"
+    );
+    assert!(
+        gui_find_text(&texts, "Set singular_edges = none").is_some(),
+        "INC-03 one-click fix button missing"
+    );
 
     gui_click_text(&mut a, "Set singular_edges = none");
     let _ = gui_frame(&mut a, Default::default());
-    assert_eq!(a.mesh_edit.singular_edges.as_deref(), Some("none"), "one-click fix must set singular_edges = none");
+    assert_eq!(
+        a.mesh_edit.singular_edges.as_deref(),
+        Some("none"),
+        "one-click fix must set singular_edges = none"
+    );
 
     // 4. Floating Viewport Display Layers HUD
     gui_click_text(&mut a, "# Mesh");
@@ -2269,12 +3059,18 @@ fn e2e_gui_calm_v05_rail_overview_tuck_subcard_guardrails_and_light_theme() {
     let labels_before = a.show_numbers;
     gui_click_text(&mut a, "Labels");
     let _ = gui_frame(&mut a, Default::default());
-    assert_eq!(a.show_numbers, !labels_before, "clicking Labels must toggle show_numbers");
+    assert_eq!(
+        a.show_numbers, !labels_before,
+        "clicking Labels must toggle show_numbers"
+    );
 
     let fit_before = a.vp.fit_token;
     gui_click_text(&mut a, "Fit");
     let _ = gui_frame(&mut a, Default::default());
-    assert!(a.vp.fit_token > fit_before, "clicking Fit must increment fit_token");
+    assert!(
+        a.vp.fit_token > fit_before,
+        "clicking Fit must increment fit_token"
+    );
 
     // 5. F08 Light Editorial <-> Dark toggle preserving dark instrument stage
     let dark0 = crate::theme::is_dark(&a.ctx);
@@ -2282,15 +3078,26 @@ fn e2e_gui_calm_v05_rail_overview_tuck_subcard_guardrails_and_light_theme() {
     let second_lbl = if dark0 { "Dark" } else { "Light" };
     gui_click_text(&mut a, first_lbl);
     let _ = gui_frame(&mut a, Default::default());
-    assert_eq!(crate::theme::is_dark(&a.ctx), !dark0, "clicking {first_lbl} on rail must toggle theme");
+    assert_eq!(
+        crate::theme::is_dark(&a.ctx),
+        !dark0,
+        "clicking {first_lbl} on rail must toggle theme"
+    );
     gui_click_text(&mut a, second_lbl);
     let _ = gui_frame(&mut a, Default::default());
-    assert_eq!(crate::theme::is_dark(&a.ctx), dark0, "clicking {second_lbl} on rail must restore theme");
+    assert_eq!(
+        crate::theme::is_dark(&a.ctx),
+        dark0,
+        "clicking {second_lbl} on rail must restore theme"
+    );
     if crate::theme::is_dark(&a.ctx) {
         gui_click_text(&mut a, "Light");
         let _ = gui_frame(&mut a, Default::default());
     }
-    assert!(!crate::theme::is_dark(&a.ctx), "F08 Light Editorial mode must have light chrome");
+    assert!(
+        !crate::theme::is_dark(&a.ctx),
+        "F08 Light Editorial mode must have light chrome"
+    );
     assert_eq!(
         crate::theme::canvas_mode(&a.ctx, a.shell.settings().canvas == "theme"),
         crate::tokens::Mode::Dark,
@@ -2308,12 +3115,21 @@ fn e2e_gui_ergonomics_shortcuts_and_calm_affordances() {
     let mut a = app();
     wait_idle(&mut a, 30);
     a.attach_workspace(root.clone());
-    a.new_draft("Ergonomics", crate::shell::Start::Blank { physics: "ems".into(), three_d: false });
+    a.new_draft(
+        "Ergonomics",
+        crate::shell::Start::Blank {
+            physics: "ems".into(),
+            three_d: false,
+        },
+    );
     wait_idle(&mut a, 30);
 
     gui_frame(&mut a, Default::default());
     let texts = gui_frame(&mut a, Default::default());
-    assert!(gui_find_text(&texts, "View ▾").is_some(), "HUD must include View ▾ dropdown");
+    assert!(
+        gui_find_text(&texts, "View ▾").is_some(),
+        "HUD must include View ▾ dropdown"
+    );
 
     // Alt+5 -> Results (bugfix from previous Alt+5/6 swap), Alt+6 -> Sweep, Alt+7 -> Runs
     gui_send_key(&mut a, egui::Key::Num5, egui::Modifiers::ALT);
@@ -2321,37 +3137,79 @@ fn e2e_gui_ergonomics_shortcuts_and_calm_affordances() {
 
     gui_send_key(&mut a, egui::Key::Num6, egui::Modifiers::ALT);
     assert_eq!(a.tab, Tab::Study, "Alt+6 must open Study tab");
-    assert!(a.shell.current_mut().unwrap().sweep.shown, "Alt+6 must expand Sweep");
+    assert!(
+        a.shell.current_mut().unwrap().sweep.shown,
+        "Alt+6 must expand Sweep"
+    );
 
     gui_send_key(&mut a, egui::Key::Num7, egui::Modifiers::ALT);
-    assert_eq!(a.shell.current_mut().unwrap().sub, crate::shell::Sub::Runs, "Alt+7 must open Runs view");
+    assert_eq!(
+        a.shell.current_mut().unwrap().sub,
+        crate::shell::Sub::Runs,
+        "Alt+7 must open Runs view"
+    );
 
     // Alt+O toggles Overview, Ctrl+B toggles drawer tuck, Alt+S toggles Split, Ctrl+Shift+L toggles Theme
     gui_send_key(&mut a, egui::Key::O, egui::Modifiers::ALT);
-    assert!(a.shell.current_mut().unwrap().overview_open, "Alt+O must open Overview");
+    assert!(
+        a.shell.current_mut().unwrap().overview_open,
+        "Alt+O must open Overview"
+    );
     gui_send_key(&mut a, egui::Key::O, egui::Modifiers::ALT);
-    assert!(!a.shell.current_mut().unwrap().overview_open, "Alt+O must close Overview");
+    assert!(
+        !a.shell.current_mut().unwrap().overview_open,
+        "Alt+O must close Overview"
+    );
 
     gui_send_key(&mut a, egui::Key::B, egui::Modifiers::COMMAND);
-    assert!(a.shell.current_mut().unwrap().drawer_tucked, "Ctrl+B must tuck drawer");
+    assert!(
+        a.shell.current_mut().unwrap().drawer_tucked,
+        "Ctrl+B must tuck drawer"
+    );
     gui_send_key(&mut a, egui::Key::B, egui::Modifiers::COMMAND);
-    assert!(!a.shell.current_mut().unwrap().drawer_tucked, "Ctrl+B must expand drawer");
+    assert!(
+        !a.shell.current_mut().unwrap().drawer_tucked,
+        "Ctrl+B must expand drawer"
+    );
 
     gui_send_key(&mut a, egui::Key::S, egui::Modifiers::ALT);
-    assert!(a.shell.current_mut().unwrap().split_results, "Alt+S must toggle Split");
+    assert!(
+        a.shell.current_mut().unwrap().split_results,
+        "Alt+S must toggle Split"
+    );
     gui_send_key(&mut a, egui::Key::S, egui::Modifiers::ALT);
-    assert!(!a.shell.current_mut().unwrap().split_results, "Alt+S must untoggle Split");
+    assert!(
+        !a.shell.current_mut().unwrap().split_results,
+        "Alt+S must untoggle Split"
+    );
 
     let dark0 = crate::theme::is_dark(&a.ctx);
-    gui_send_key(&mut a, egui::Key::L, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
-    assert_eq!(crate::theme::is_dark(&a.ctx), !dark0, "Ctrl+Shift+L must toggle theme");
-    gui_send_key(&mut a, egui::Key::L, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
-    assert_eq!(crate::theme::is_dark(&a.ctx), dark0, "Ctrl+Shift+L must restore theme");
+    gui_send_key(
+        &mut a,
+        egui::Key::L,
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    );
+    assert_eq!(
+        crate::theme::is_dark(&a.ctx),
+        !dark0,
+        "Ctrl+Shift+L must toggle theme"
+    );
+    gui_send_key(
+        &mut a,
+        egui::Key::L,
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    );
+    assert_eq!(
+        crate::theme::is_dark(&a.ctx),
+        dark0,
+        "Ctrl+Shift+L must restore theme"
+    );
 
     // Feature duplication creates unique ID & _copy name and skips Overlay
     let before_len = a.geom_edit.features.len();
     let src_name = a.geom_edit.features[0].name.clone();
-    let new_id = crate::geomui::duplicate_feature(&mut a.geom_edit, 0).expect("first feature should duplicate");
+    let new_id = crate::geomui::duplicate_feature(&mut a.geom_edit, 0)
+        .expect("first feature should duplicate");
     assert_eq!(a.geom_edit.features.len(), before_len + 1);
     assert_eq!(a.geom_edit.features[1].id, new_id);
     assert_eq!(a.geom_edit.features[1].name, format!("{src_name}_copy"));

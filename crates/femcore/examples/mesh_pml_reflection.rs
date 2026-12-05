@@ -10,11 +10,11 @@
 //!
 //! Usage: `cargo run --release --example pml_reflection -- [wavelengths=3] [points_per_wavelength=12]`
 
-use femcore::meshing::pml_box::{PmlSpec, build_pml};
 use femcore::mesh::cells::CellMesh;
 use femcore::mesh::fixtures::box_tri;
+use femcore::meshing::pml_box::{build_pml, PmlSpec};
 use femcore::meshing::validate::cplx::C64;
-use femcore::meshing::validate::helmholtz::{Profile, Solution, gaussian_source, rel_l2, solve};
+use femcore::meshing::validate::helmholtz::{gaussian_source, rel_l2, solve, Profile, Solution};
 use std::time::Instant;
 
 fn main() {
@@ -30,18 +30,41 @@ fn main() {
         phys.n_points()
     );
 
-    let run_with = |thick: f64, layers: usize, grading: f64, split: bool, r0: f64| -> (Vec<C64>, Solution, f64) {
+    let run_with = |thick: f64,
+                    layers: usize,
+                    grading: f64,
+                    split: bool,
+                    r0: f64|
+     -> (Vec<C64>, Solution, f64) {
         let mut spec = PmlSpec::<2>::uniform(thick, layers);
         spec.grading = grading;
         let pm = build_pml(&phys, &spec).unwrap();
-        let mesh = if split { CellMesh::from_simplex(&pm.mesh.split_to_simplices().unwrap()) } else { pm.mesh.clone() };
+        let mesh = if split {
+            CellMesh::from_simplex(&pm.mesh.split_to_simplices().unwrap())
+        } else {
+            pm.mesh.clone()
+        };
         let t = Instant::now();
-        let s = solve(&mesh, Some((&pm, Profile { r0, ..Default::default() })), k, &src).unwrap();
+        let s = solve(
+            &mesh,
+            Some((
+                &pm,
+                Profile {
+                    r0,
+                    ..Default::default()
+                },
+            )),
+            k,
+            &src,
+        )
+        .unwrap();
         let dt = t.elapsed().as_secs_f64();
         (s.u.clone(), s, dt)
     };
 
-    let run = |thick: f64, layers: usize, grading: f64, split: bool| run_with(thick, layers, grading, split, 1e-8);
+    let run = |thick: f64, layers: usize, grading: f64, split: bool| {
+        run_with(thick, layers, grading, split, 1e-8)
+    };
     let (reference, rs, rt) = run(2.0, 48, 1.0, false);
     println!(
         "reference: thickness 2, 48 layers, {} dof, band {}, {:.2}s, residual {:.1e}",
@@ -72,7 +95,9 @@ fn main() {
     }
 
     println!("\n## Tuned: best error over design reflection R0 in 1e-1..1e-8 and grading in {{1, 4}} (thickness 1)\n");
-    println!("| layers | dof | quad best err | quad (R0, grading) | tri best err | tri (R0, grading) |");
+    println!(
+        "| layers | dof | quad best err | quad (R0, grading) | tri best err | tri (R0, grading) |"
+    );
     println!("|---|---|---|---|---|---|");
     for layers in [2usize, 3, 4, 6, 8, 12] {
         let mut best = [(f64::INFINITY, 0.0, 0.0); 2];
@@ -82,7 +107,11 @@ fn main() {
                 for grading in [1.0, 4.0] {
                     let (u, s, _) = run_with(1.0, layers, grading, split, r0);
                     dof = s.n_dof;
-                    let e = rel_l2(&u, if split { &reference_tri } else { &reference }, phys.n_points());
+                    let e = rel_l2(
+                        &u,
+                        if split { &reference_tri } else { &reference },
+                        phys.n_points(),
+                    );
                     if e < best[mi].0 {
                         best[mi] = (e, r0, grading);
                     }

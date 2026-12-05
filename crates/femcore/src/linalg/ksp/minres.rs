@@ -21,7 +21,10 @@ pub struct Minres<T: Scalar> {
 
 impl<T: Scalar> Minres<T> {
     pub fn new(opts: MinresOptions) -> Self {
-        Self { opts, _p: Default::default() }
+        Self {
+            opts,
+            _p: Default::default(),
+        }
     }
 
     /// Solves `A x = b` from `x = 0`. `A` Hermitian (possibly indefinite), `M` Hermitian positive definite.
@@ -64,7 +67,8 @@ impl<T: Scalar> Minres<T> {
             return info;
         }
         let mut r2 = r1.clone();
-        let (mut oldb, mut beta, mut dbar, mut epsln, mut phibar) = (0.0f64, beta1, 0.0f64, 0.0f64, beta1);
+        let (mut oldb, mut beta, mut dbar, mut epsln, mut phibar) =
+            (0.0f64, beta1, 0.0f64, 0.0f64, beta1);
         let (mut cs, mut sn) = (-1.0f64, 0.0f64);
         let (mut w, mut w1, mut w2) = (vec![T::ZERO; n], vec![T::ZERO; n], vec![T::ZERO; n]);
         let mut v = vec![T::ZERO; n];

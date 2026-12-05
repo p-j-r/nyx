@@ -2204,16 +2204,28 @@ mod tests {
 
         let err = RunError {
             message: format!("RuntimeError: bad path {}", s2_file.display()),
-            printed: vec!["step 1".to_string(), format!("log /etc/shadow and {}", s1_file.display())],
+            printed: vec![
+                "step 1".to_string(),
+                format!("log /etc/shadow and {}", s1_file.display()),
+            ],
             calls: 2,
         };
         let (ans, is_err) = server.answer("s1", Err(err));
         assert!(is_err);
         assert_eq!(ans["status"], json!("error"));
         let msg_out = ans["message"].as_str().unwrap();
-        assert!(msg_out.starts_with("step 1\nlog <restricted> and model.nyx.json\nRuntimeError:"), "{msg_out}");
-        assert!(!msg_out.contains("/etc/shadow") && !msg_out.contains(s2_file.to_string_lossy().as_ref()));
-        assert_eq!(ans["printed"], json!(["step 1", "log <restricted> and model.nyx.json"]));
+        assert!(
+            msg_out.starts_with("step 1\nlog <restricted> and model.nyx.json\nRuntimeError:"),
+            "{msg_out}"
+        );
+        assert!(
+            !msg_out.contains("/etc/shadow")
+                && !msg_out.contains(s2_file.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            ans["printed"],
+            json!(["step 1", "log <restricted> and model.nyx.json"])
+        );
         assert_eq!(ans["calls"], json!(2));
 
         let _ = std::fs::remove_dir_all(&dir);

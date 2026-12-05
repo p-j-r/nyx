@@ -5,11 +5,11 @@
 use crate::common;
 
 use common::*;
-use femcore::linalg::Csr;
 use femcore::linalg::csr::{laplacian_2d, laplacian_3d};
 use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use femcore::linalg::ordering::FillOrdering;
 use femcore::linalg::rng::random_vector;
+use femcore::linalg::Csr;
 use std::time::Instant;
 
 fn factor(a: &Csr<f64>, ord: FillOrdering) -> (ShiftedFactorization<f64>, f64) {
@@ -33,7 +33,13 @@ fn every_ordering_gives_the_same_solution() {
         let reference = solve(&factor(&a, FillOrdering::Amd).0, &b);
         for ord in [FillOrdering::NestedDissection, FillOrdering::Auto] {
             let x = solve(&factor(&a, ord).0, &b);
-            let err = x.iter().zip(&reference).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&reference);
+            let err = x
+                .iter()
+                .zip(&reference)
+                .map(|(p, q)| (p - q).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                / norm(&reference);
             assert!(err < 1e-11, "{ord:?}: {err}");
         }
         // residual
@@ -51,7 +57,11 @@ fn nested_dissection_reduces_fill_on_3d_graphs_and_auto_picks_the_smaller() {
         factor(&a3, FillOrdering::NestedDissection).0,
         factor(&a3, FillOrdering::Auto).0,
     );
-    let (na, nn, nu) = (amd.stats().factor_nnz, nd.stats().factor_nnz, auto.stats().factor_nnz);
+    let (na, nn, nu) = (
+        amd.stats().factor_nnz,
+        nd.stats().factor_nnz,
+        auto.stats().factor_nnz,
+    );
     eprintln!("3-D 32³: factor nnz AMD {na}, ND {nn}, Auto {nu}");
     assert!(nn < na, "ND should beat AMD on a 3-D grid: {nn} vs {na}");
     assert_eq!(nu, nn.min(na));
@@ -77,9 +87,13 @@ fn timing_3d() {
     let a = laplacian_3d(40);
     let b = random_vector::<f64>(a.nrows(), 1);
     use femcore::linalg::direct::Threads;
-    for (ord, th) in [FillOrdering::Amd, FillOrdering::NestedDissection, FillOrdering::Auto]
-        .into_iter()
-        .flat_map(|o| [(o, Threads::Global), (o, Threads::Sequential)])
+    for (ord, th) in [
+        FillOrdering::Amd,
+        FillOrdering::NestedDissection,
+        FillOrdering::Auto,
+    ]
+    .into_iter()
+    .flat_map(|o| [(o, Threads::Global), (o, Threads::Sequential)])
     {
         let mut f = ShiftedFactorization::new(&a, None, Definiteness::PositiveDefinite).unwrap();
         f.ordering = ord;

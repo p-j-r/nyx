@@ -24,10 +24,7 @@ fn default_installer_crate_has_zero_c_sys_or_wgpu_dependencies() {
     let has_c_sys = normal_tree
         .lines()
         .any(|line| line.contains("-sys v") && !line.contains("windows-sys v"));
-    assert!(
-        !has_c_sys,
-        "forbidden runtime dep '-sys v':\n{normal_tree}"
-    );
+    assert!(!has_c_sys, "forbidden runtime dep '-sys v':\n{normal_tree}");
     for forbidden in [
         " cc ",
         " cmake ",
@@ -175,7 +172,10 @@ fn gui_installer_feature_covers_gui_third_party_notices_without_c_sys_or_wgpu() 
             .find(|c| c.name == gui_crate)
             .unwrap_or_else(|| panic!("missing GUI crate '{gui_crate}' in collected licenses"));
         notices::validate_spdx_expression(&entry.license).unwrap_or_else(|e| {
-            panic!("invalid SPDX license '{}' for '{gui_crate}': {e}", entry.license)
+            panic!(
+                "invalid SPDX license '{}' for '{gui_crate}': {e}",
+                entry.license
+            )
         });
         assert!(
             txt.contains(&format!("- {gui_crate} ")),

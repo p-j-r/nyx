@@ -167,16 +167,30 @@ pub const SC_KEYS: &[&str] = &[
     "film_model",
 ];
 
-fn positive_opt(s: &Section, key: &str, v: Option<f64>, what: &str) -> Result<Option<f64>, MaterialError> {
+fn positive_opt(
+    s: &Section,
+    key: &str,
+    v: Option<f64>,
+    what: &str,
+) -> Result<Option<f64>, MaterialError> {
     match v {
-        Some(x) if !x.is_finite() || x <= 0.0 => Err(s.err(key, format!("{what} must be positive (found {x})"))),
+        Some(x) if !x.is_finite() || x <= 0.0 => {
+            Err(s.err(key, format!("{what} must be positive (found {x})")))
+        }
         other => Ok(other),
     }
 }
 
-fn nonneg_opt(s: &Section, key: &str, v: Option<f64>, what: &str) -> Result<Option<f64>, MaterialError> {
+fn nonneg_opt(
+    s: &Section,
+    key: &str,
+    v: Option<f64>,
+    what: &str,
+) -> Result<Option<f64>, MaterialError> {
     match v {
-        Some(x) if !x.is_finite() || x < 0.0 => Err(s.err(key, format!("{what} must be non-negative (found {x})"))),
+        Some(x) if !x.is_finite() || x < 0.0 => {
+            Err(s.err(key, format!("{what} must be non-negative (found {x})")))
+        }
         other => Ok(other),
     }
 }
@@ -193,7 +207,10 @@ impl Superconducting {
             .quantity("tc", Dim::Temperature, None)?
             .ok_or_else(|| s.err("tc", "is missing; write tc = \"9.2 K\""))?;
         if !tc.is_finite() || tc <= 0.0 {
-            return Err(s.err("tc", format!("critical temperature tc must be positive (found {tc} K)")));
+            return Err(s.err(
+                "tc",
+                format!("critical temperature tc must be positive (found {tc} K)"),
+            ));
         }
         let raw_gap = s.quantity("gap_0", Dim::Energy, None)?;
         let gap_0 = positive_opt(s, "gap_0", raw_gap, "gap_0")?;
@@ -320,7 +337,15 @@ fn gl32_integrate<F: Fn(f64) -> (f64, f64)>(a: f64, b: f64, f: &F) -> (f64, f64)
 /// Evaluates `I(alpha) = 2 * int_0^inf du / (exp(alpha * cosh(u)) + 1)` and `dI/dalpha`.
 fn bcs_gap_thermal_integral(alpha: f64) -> (f64, f64) {
     let u_max = (1.0 + 42.0 / alpha.max(1e-12)).acosh();
-    let panels = [0.0, 0.04 * u_max, 0.12 * u_max, 0.28 * u_max, 0.5 * u_max, 0.75 * u_max, u_max];
+    let panels = [
+        0.0,
+        0.04 * u_max,
+        0.12 * u_max,
+        0.28 * u_max,
+        0.5 * u_max,
+        0.75 * u_max,
+        u_max,
+    ];
     let (mut val, mut dval) = (0.0, 0.0);
     for w in panels.windows(2) {
         let (v, dv) = gl32_integrate(w[0], w[1], &|u| {
@@ -348,14 +373,20 @@ fn bcs_gap_thermal_integral(alpha: f64) -> (f64, f64) {
 /// via safeguarded Newton-bisection to `< 1e-13` relative accuracy. Returns `0.0` for `T >= T_c`.
 pub fn bcs_gap(tc: f64, gap_0_j: Option<f64>, temperature: f64) -> Result<f64, String> {
     if !tc.is_finite() || tc <= 0.0 {
-        return Err(format!("critical temperature tc must be positive and finite (found {tc})"));
+        return Err(format!(
+            "critical temperature tc must be positive and finite (found {tc})"
+        ));
     }
     if !temperature.is_finite() || temperature < 0.0 {
-        return Err(format!("temperature must be non-negative and finite (found {temperature})"));
+        return Err(format!(
+            "temperature must be non-negative and finite (found {temperature})"
+        ));
     }
     let delta_0 = gap_0_j.unwrap_or(BCS_GAP_RATIO * K_B * tc);
     if !delta_0.is_finite() || delta_0 <= 0.0 {
-        return Err(format!("zero-temperature gap gap_0 must be positive and finite (found {delta_0})"));
+        return Err(format!(
+            "zero-temperature gap gap_0 must be positive and finite (found {delta_0})"
+        ));
     }
     if temperature >= tc {
         return Ok(0.0);
@@ -368,7 +399,9 @@ pub fn bcs_gap(tc: f64, gap_0_j: Option<f64>, temperature: f64) -> Result<f64, S
     let scale = BCS_EXACT_PI_EXP_GAMMA / t;
     let mut lo = 1e-15_f64;
     let mut hi = 1.0_f64;
-    let mut delta = (1.74 * (1.0 / t - 1.0).sqrt()).tanh().clamp(1e-9, 1.0 - 1e-15);
+    let mut delta = (1.74 * (1.0 / t - 1.0).sqrt())
+        .tanh()
+        .clamp(1e-9, 1.0 - 1e-15);
 
     for _ in 0..40 {
         let alpha = scale * delta;
@@ -483,7 +516,11 @@ fn evaluate_bcs_conductivity(
         } else {
             let u_w = (1.0 + hw_j / delta_j).acosh();
             let u_g = gamma_s.map_or(1.0, |gs| (1.0 + gs / delta_j).acosh());
-            let u_t = if kt_j > 0.0 { (1.0 + kt_j / delta_j).acosh() } else { 0.1 };
+            let u_t = if kt_j > 0.0 {
+                (1.0 + kt_j / delta_j).acosh()
+            } else {
+                0.1
+            };
             let mut breaks = vec![
                 0.0,
                 0.2 * u_w,
@@ -521,7 +558,8 @@ fn evaluate_bcs_conductivity(
                     let e1e2_d2 = e1 * e2 + delta_j * delta_j;
                     let r1r2 = r1 * r2;
                     let gp_r1 = (e1e2_d2 + r1r2) / r2;
-                    let gm_r1 = (delta_j * delta_j * (e1 + e2) * (e1 + e2)) / (r2 * (e1e2_d2 + r1r2));
+                    let gm_r1 =
+                        (delta_j * delta_j * (e1 + e2) * (e1 + e2)) / (r2 * (e1e2_d2 + r1r2));
 
                     match gamma_s {
                         None => {
@@ -536,7 +574,9 @@ fn evaluate_bcs_conductivity(
                             let d_plus = r_plus * r_plus + gs2;
                             let re = 2.0 * df * gs2 * (gp_r1 / d_minus + gm_r1 / d_plus);
                             let tanh_sum = 2.0 * (1.0 - fermi(e1, kt_j) - fermi(e2, kt_j));
-                            let im = gs * (2.0 * df * gp_r1 * r_minus / d_minus - tanh_sum * gm_r1 * r_plus / d_plus);
+                            let im = gs
+                                * (2.0 * df * gp_r1 * r_minus / d_minus
+                                    - tanh_sum * gm_r1 * r_plus / d_plus);
                             (re, im)
                         }
                     }
@@ -627,8 +667,15 @@ fn evaluate_bcs_conductivity(
                         let d_minus = r_minus * r_minus + gs2;
                         let one_minus_g = r1r2 - e1e2_d2;
                         let minus_one_minus_g = -(r1r2 + e1e2_d2);
-                        let re = tanh2 * gs2 * (one_minus_g / d_plus + minus_one_minus_g / d_minus) * jac_over_r1r2;
-                        let im = tanh2 * gs * (one_minus_g * r_plus / d_plus + minus_one_minus_g * r_minus / d_minus) * jac_over_r1r2;
+                        let re = tanh2
+                            * gs2
+                            * (one_minus_g / d_plus + minus_one_minus_g / d_minus)
+                            * jac_over_r1r2;
+                        let im = tanh2
+                            * gs
+                            * (one_minus_g * r_plus / d_plus
+                                + minus_one_minus_g * r_minus / d_minus)
+                            * jac_over_r1r2;
                         (re, im)
                     }
                 }
@@ -666,7 +713,14 @@ fn dynes_subgap_sigma_1(sigma_n: f64, delta_j: f64, hw_j: f64, kt_j: f64, gamma_
     };
     let e_lo = -delta_j - hw_j;
     let e_hi = delta_j;
-    let mut pts = vec![e_lo, -delta_j, (-hw_j).clamp(e_lo, e_hi), 0.0, (delta_j - hw_j).clamp(e_lo, e_hi), e_hi];
+    let mut pts = vec![
+        e_lo,
+        -delta_j,
+        (-hw_j).clamp(e_lo, e_hi),
+        0.0,
+        (delta_j - hw_j).clamp(e_lo, e_hi),
+        e_hi,
+    ];
     pts.sort_by(|a, b| a.partial_cmp(b).unwrap());
     pts.dedup_by(|a, b| (*a - *b).abs() < 1e-35);
     let mut integral = 0.0;
@@ -707,7 +761,11 @@ fn effective_temp_for_xqp(delta_j: f64, x_qp: f64) -> f64 {
         }
         let dg = 0.5 / t + 1.0 / (t * t);
         let next = t - g / dg;
-        t = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
+        t = if next > lo && next < hi {
+            next
+        } else {
+            0.5 * (lo + hi)
+        };
         if (hi - lo) < 1e-12 * t {
             break;
         }
@@ -763,15 +821,24 @@ fn surface_impedance_full(
     film_model: FilmModel,
 ) -> Result<BcsEval, String> {
     if !freq_hz.is_finite() || freq_hz <= 0.0 {
-        return Err(format!("frequency freq_hz must be positive and finite (found {freq_hz})"));
+        return Err(format!(
+            "frequency freq_hz must be positive and finite (found {freq_hz})"
+        ));
     }
     if !thickness.is_finite() || thickness <= 0.0 {
-        return Err(format!("film thickness must be positive and finite (found {thickness})"));
+        return Err(format!(
+            "film thickness must be positive and finite (found {thickness})"
+        ));
     }
     let delta_0 = gap_0_j.unwrap_or(BCS_GAP_RATIO * K_B * tc);
     let delta_j = bcs_gap(tc, Some(delta_0), temperature)?;
 
-    for (name, val) in [("lambda_L", lambda_l), ("xi_0", xi_0), ("mean_free_path", mean_free_path), ("sigma_n", sigma_n)] {
+    for (name, val) in [
+        ("lambda_L", lambda_l),
+        ("xi_0", xi_0),
+        ("mean_free_path", mean_free_path),
+        ("sigma_n", sigma_n),
+    ] {
         if let Some(v) = val {
             if !v.is_finite() || v <= 0.0 {
                 return Err(format!("{name} must be positive and finite (found {v})"));
@@ -810,13 +877,15 @@ fn surface_impedance_full(
     let hw_j = HBAR * omega;
     let kt_j = K_B * temperature;
 
-    let (mut sigma_1, sigma_2) = evaluate_bcs_conductivity(sigma_n_val, delta_j, hw_j, kt_j, gamma_s);
+    let (mut sigma_1, sigma_2) =
+        evaluate_bcs_conductivity(sigma_n_val, delta_j, hw_j, kt_j, gamma_s);
 
     // Non-equilibrium quasiparticle density floor adds dissipative sigma_1 evaluated at T_qp(x_qp_floor).
     if let Some(xqp) = x_qp_floor.filter(|&x| x > 0.0 && delta_j > 0.0) {
         let t_eff = effective_temp_for_xqp(delta_j, xqp);
         if t_eff > temperature {
-            let (s1_floor, _) = evaluate_bcs_conductivity(sigma_n_val, delta_j, hw_j, K_B * t_eff, gamma_s);
+            let (s1_floor, _) =
+                evaluate_bcs_conductivity(sigma_n_val, delta_j, hw_j, K_B * t_eff, gamma_s);
             sigma_1 = sigma_1.max(s1_floor);
         }
     }
@@ -1013,7 +1082,8 @@ mod tests {
             dynes_gamma: Some(5e-6 * EV_TO_J),
             ..base.clone()
         };
-        let ev_d = bcs_surface_impedance(&with_dynes, 5.0e9, 0.01, 100e-9, FilmModel::Kerr).unwrap();
+        let ev_d =
+            bcs_surface_impedance(&with_dynes, 5.0e9, 0.01, 100e-9, FilmModel::Kerr).unwrap();
         assert!(ev_d.sigma.re > ev0.sigma.re && ev_d.r_s > ev0.r_s);
 
         let with_xqp = Superconducting {

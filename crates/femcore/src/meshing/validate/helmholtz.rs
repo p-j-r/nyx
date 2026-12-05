@@ -18,10 +18,10 @@
 //! quadrilaterals / hexahedra, 3-point x 2-point on prisms. All elements go through one isoparametric
 //! routine, so the only per-shape code is the reference shape functions and the rule.
 
-use super::band::{BandLu, BandMatrix, rcm};
+use super::band::{rcm, BandLu, BandMatrix};
 use super::cplx::{C64, ONE, ZERO};
-use crate::meshing::pml_box::PmlMesh;
 use crate::mesh::cells::{CellMesh, CellType};
+use crate::meshing::pml_box::PmlMesh;
 
 /// PML profile parameters.
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +36,11 @@ pub struct Profile {
 
 impl Default for Profile {
     fn default() -> Self {
-        Profile { order: 2.0, r0: 1e-8, enabled: true }
+        Profile {
+            order: 2.0,
+            r0: 1e-8,
+            enabled: true,
+        }
     }
 }
 
@@ -68,7 +72,11 @@ fn shape(t: CellType, xi: &[f64; 3]) -> ([f64; 8], [[f64; 3]; 8]) {
         CellType::Quad => {
             for (i, (sx, sy)) in QS.into_iter().enumerate() {
                 n[i] = 0.25 * (1.0 + sx * xi[0]) * (1.0 + sy * xi[1]);
-                d[i] = [0.25 * sx * (1.0 + sy * xi[1]), 0.25 * sy * (1.0 + sx * xi[0]), 0.0];
+                d[i] = [
+                    0.25 * sx * (1.0 + sy * xi[1]),
+                    0.25 * sy * (1.0 + sx * xi[0]),
+                    0.0,
+                ];
             }
         }
         CellType::Tet => {
@@ -81,7 +89,11 @@ fn shape(t: CellType, xi: &[f64; 3]) -> ([f64; 8], [[f64; 3]; 8]) {
                 let sz = if i < 4 { -1.0 } else { 1.0 };
                 let (fx, fy, fz) = (1.0 + sx * xi[0], 1.0 + sy * xi[1], 1.0 + sz * xi[2]);
                 n[i] = 0.125 * fx * fy * fz;
-                d[i] = [0.125 * sx * fy * fz, 0.125 * sy * fx * fz, 0.125 * sz * fx * fy];
+                d[i] = [
+                    0.125 * sx * fy * fz,
+                    0.125 * sy * fx * fz,
+                    0.125 * sz * fx * fy,
+                ];
             }
         }
         CellType::Prism => {
@@ -102,23 +114,40 @@ fn shape(t: CellType, xi: &[f64; 3]) -> ([f64; 8], [[f64; 3]; 8]) {
 fn rule(t: CellType) -> Vec<([f64; 3], f64)> {
     let g = 1.0 / 3f64.sqrt();
     match t {
-        CellType::Tri => [[0.5, 0.0], [0.5, 0.5], [0.0, 0.5]].iter().map(|p| ([p[0], p[1], 0.0], 1.0 / 6.0)).collect(),
-        CellType::Quad => [(-g, -g), (g, -g), (g, g), (-g, g)].iter().map(|p| ([p.0, p.1, 0.0], 1.0)).collect(),
+        CellType::Tri => [[0.5, 0.0], [0.5, 0.5], [0.0, 0.5]]
+            .iter()
+            .map(|p| ([p[0], p[1], 0.0], 1.0 / 6.0))
+            .collect(),
+        CellType::Quad => [(-g, -g), (g, -g), (g, g), (-g, g)]
+            .iter()
+            .map(|p| ([p.0, p.1, 0.0], 1.0))
+            .collect(),
         CellType::Tet => {
             let (a, b) = ((5.0 - 5f64.sqrt()) / 20.0, (5.0 + 3.0 * 5f64.sqrt()) / 20.0);
-            [[a, a, a], [b, a, a], [a, b, a], [a, a, b]].iter().map(|p| (*p, 1.0 / 24.0)).collect()
+            [[a, a, a], [b, a, a], [a, b, a], [a, a, b]]
+                .iter()
+                .map(|p| (*p, 1.0 / 24.0))
+                .collect()
         }
         CellType::Hex => (0..8)
             .map(|i| {
                 (
-                    [if i & 1 == 0 { -g } else { g }, if i & 2 == 0 { -g } else { g }, if i & 4 == 0 { -g } else { g }],
+                    [
+                        if i & 1 == 0 { -g } else { g },
+                        if i & 2 == 0 { -g } else { g },
+                        if i & 4 == 0 { -g } else { g },
+                    ],
                     1.0,
                 )
             })
             .collect(),
         CellType::Prism => [[0.5, 0.0], [0.5, 0.5], [0.0, 0.5]]
             .iter()
-            .flat_map(|p| [-g, g].into_iter().map(move |z| ([p[0], p[1], z], 1.0 / 6.0)))
+            .flat_map(|p| {
+                [-g, g]
+                    .into_iter()
+                    .map(move |z| ([p[0], p[1], z], 1.0 / 6.0))
+            })
             .collect(),
     }
 }
@@ -145,7 +174,10 @@ fn invert3(j: &[[f64; 3]; 3]) -> Option<([[f64; 3]; 3], f64)> {
     if !(det > 0.0) {
         return None;
     }
-    Some((std::array::from_fn(|r| std::array::from_fn(|q| c[r][q] / det)), det))
+    Some((
+        std::array::from_fn(|r| std::array::from_fn(|q| c[r][q] / det)),
+        det,
+    ))
 }
 
 fn quadrature<const D: usize>(m: &CellMesh<D>, c: usize) -> Result<Vec<Qp<D>>, String> {
@@ -176,14 +208,20 @@ fn quadrature<const D: usize>(m: &CellMesh<D>, c: usize) -> Result<Vec<Qp<D>>, S
                 }
             }
         }
-        let (inv, det) = invert3(&jac).ok_or_else(|| format!("cell {c} ({t:?}): non-positive Jacobian"))?;
+        let (inv, det) =
+            invert3(&jac).ok_or_else(|| format!("cell {c} ({t:?}): non-positive Jacobian"))?;
         let mut dn = [[0.0; D]; 8];
         for i in 0..vs.len() {
             for a in 0..D {
                 dn[i][a] = (0..D).map(|b| inv[b][a] * dref[i][b]).sum();
             }
         }
-        out.push(Qp { w: wref * det, x, n, dn });
+        out.push(Qp {
+            w: wref * det,
+            x,
+            n,
+            dn,
+        });
     }
     Ok(out)
 }
@@ -223,7 +261,11 @@ pub fn assemble<const D: usize>(
                     if code[a] != 0 {
                         let side = if code[a] < 0 { 0 } else { 1 };
                         let t = pm.spec.thickness[a][side];
-                        let d = if side == 1 { x[a] - pm.interface[a][1] } else { pm.interface[a][0] - x[a] };
+                        let d = if side == 1 {
+                            x[a] - pm.interface[a][1]
+                        } else {
+                            pm.interface[a][0] - x[a]
+                        };
                         let d = d.max(0.0);
                         let sig_max = -(prof.order + 1.0) * prof.r0.ln() / (2.0 * t);
                         let sigma = sig_max * (d / t).powf(prof.order);
@@ -267,7 +309,9 @@ pub fn assemble<const D: usize>(
     let bb = crate::adapt::work::bbox_of(&mesh.points);
     let size = (0..D).map(|a| bb[a][1] - bb[a][0]).fold(0.0, f64::max);
     let on_outer = |p: &[f64; D]| {
-        (0..D).any(|ax| (p[ax] - bb[ax][0]).abs() < 1e-9 * size || (p[ax] - bb[ax][1]).abs() < 1e-9 * size)
+        (0..D).any(|ax| {
+            (p[ax] - bb[ax][0]).abs() < 1e-9 * size || (p[ax] - bb[ax][1]).abs() < 1e-9 * size
+        })
     };
     let fixed: Vec<bool> = mesh.points.iter().map(on_outer).collect();
     for c in 0..mesh.n_cells() {
@@ -312,7 +356,14 @@ pub fn assemble<const D: usize>(
             rhs[g] = ZERO;
         }
     }
-    Ok(System { pos, bandwidth: bw, stiff, mass, rhs, fixed })
+    Ok(System {
+        pos,
+        bandwidth: bw,
+        stiff,
+        mass,
+        rhs,
+        fixed,
+    })
 }
 
 /// Solve `-Laplace u - k^2 u = f` with the PML described by `pml` (pass `None` for a plain
@@ -329,7 +380,12 @@ pub fn solve<const D: usize>(
     a.axpy(C64::real(-k * k), &sys.mass);
     let (x, residual) = a.solve(&sys.rhs)?;
     let u = (0..n).map(|v| x[sys.pos[v]]).collect();
-    Ok(Solution { u, n_dof: n, bandwidth: sys.bandwidth, residual })
+    Ok(Solution {
+        u,
+        n_dof: n,
+        bandwidth: sys.bandwidth,
+        residual,
+    })
 }
 
 /// Eigenvalue of the (unstretched, real) Dirichlet problem `-Laplace u = lambda u` nearest to
@@ -350,10 +406,19 @@ pub fn eigenvalue_near<const D: usize>(
         .map(|v| {
             let row = sys.pos[v];
             let h = (row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11;
-            C64::real(if sys.fixed[v] { 0.0 } else { (h as f64) / ((1u64 << 53) as f64) - 0.5 })
+            C64::real(if sys.fixed[v] {
+                0.0
+            } else {
+                (h as f64) / ((1u64 << 53) as f64) - 0.5
+            })
         })
         .collect();
-    let dot = |u: &[C64], v: &[C64]| -> f64 { u.iter().zip(v).map(|(p, q)| p.re * q.re + p.im * q.im).sum() };
+    let dot = |u: &[C64], v: &[C64]| -> f64 {
+        u.iter()
+            .zip(v)
+            .map(|(p, q)| p.re * q.re + p.im * q.im)
+            .sum()
+    };
     let mut lambda = f64::NAN;
     for it in 1..=max_iter {
         let mx = sys.mass.mul_vec(&x);
@@ -390,8 +455,8 @@ pub fn gaussian_source<const D: usize>(x0: [f64; D], w: f64) -> impl Fn(&[f64; D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meshing::pml_box::{PmlSpec, build_pml};
     use crate::mesh::fixtures::box_tri;
+    use crate::meshing::pml_box::{build_pml, PmlSpec};
     use std::f64::consts::PI;
 
     fn quad_grid(n: usize) -> CellMesh<2> {
@@ -404,7 +469,11 @@ mod tests {
         let id = |i: usize, j: usize| (j * (n + 1) + i) as u32;
         for j in 0..n {
             for i in 0..n {
-                m.push_cell(CellType::Quad, &[id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)], 1);
+                m.push_cell(
+                    CellType::Quad,
+                    &[id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)],
+                    1,
+                );
             }
         }
         m
@@ -426,9 +495,15 @@ mod tests {
     fn p1_and_q1_converge_quadratically() {
         let k = 3.0;
         let p1 = |n| CellMesh::from_simplex(&box_tri([[0.0, 1.0], [0.0, 1.0]], n, n));
-        let (a, b) = (manufactured_error(&p1(8), k), manufactured_error(&p1(16), k));
+        let (a, b) = (
+            manufactured_error(&p1(8), k),
+            manufactured_error(&p1(16), k),
+        );
         assert!(a / b > 3.4 && a / b < 4.6, "P1 ratio {}", a / b);
-        let (a, b) = (manufactured_error(&quad_grid(8), k), manufactured_error(&quad_grid(16), k));
+        let (a, b) = (
+            manufactured_error(&quad_grid(8), k),
+            manufactured_error(&quad_grid(16), k),
+        );
         assert!(a / b > 3.4 && a / b < 4.6, "Q1 ratio {}", a / b);
     }
 
@@ -437,11 +512,17 @@ mod tests {
         let k = 2.0 * PI;
         let phys = box_tri([[0.0, 1.5], [0.0, 1.5]], 15, 15);
         let src = gaussian_source([0.75, 0.75], 0.12);
-        let prof = Profile { enabled, ..Default::default() };
+        let prof = Profile {
+            enabled,
+            ..Default::default()
+        };
         let run = |spec: &PmlSpec<2>, split: bool, prof: Profile| {
             let pm = build_pml(&phys, spec).unwrap();
-            let mesh =
-                if split { CellMesh::from_simplex(&pm.mesh.split_to_simplices().unwrap()) } else { pm.mesh.clone() };
+            let mesh = if split {
+                CellMesh::from_simplex(&pm.mesh.split_to_simplices().unwrap())
+            } else {
+                pm.mesh.clone()
+            };
             let s = solve(&mesh, Some((&pm, prof)), k, &src).unwrap();
             assert!(s.residual < 1e-8, "residual {}", s.residual);
             s.u
@@ -479,7 +560,11 @@ mod tests {
         for k in 0..=n {
             for j in 0..=n {
                 for i in 0..=n {
-                    m.points.push([i as f64 / n as f64, j as f64 / n as f64, k as f64 / n as f64]);
+                    m.points.push([
+                        i as f64 / n as f64,
+                        j as f64 / n as f64,
+                        k as f64 / n as f64,
+                    ]);
                 }
             }
         }
@@ -520,7 +605,11 @@ mod tests {
             for c in 0..tri.n_cells() {
                 let v = tri.cell(c);
                 let (a, b) = (k * np, (k + 1) * np);
-                m.push_cell(CellType::Prism, &[a + v[0], a + v[1], a + v[2], b + v[0], b + v[1], b + v[2]], 1);
+                m.push_cell(
+                    CellType::Prism,
+                    &[a + v[0], a + v[1], a + v[2], b + v[0], b + v[1], b + v[2]],
+                    1,
+                );
             }
         }
         m
@@ -528,7 +617,9 @@ mod tests {
 
     fn manufactured_error_3d(mesh: &CellMesh<3>, k: f64) -> f64 {
         mesh.check().unwrap();
-        let f = move |x: &[f64; 3]| (3.0 * PI * PI - k * k) * (PI * x[0]).sin() * (PI * x[1]).sin() * (PI * x[2]).sin();
+        let f = move |x: &[f64; 3]| {
+            (3.0 * PI * PI - k * k) * (PI * x[0]).sin() * (PI * x[1]).sin() * (PI * x[2]).sin()
+        };
         let s = solve(mesh, None, k, &f).unwrap();
         assert!(s.residual < 1e-9, "residual {}", s.residual);
         let mut e: f64 = 0.0;
@@ -548,7 +639,10 @@ mod tests {
             ("hex", &hex_grid as &dyn Fn(usize) -> CellMesh<3>),
             ("prism", &prism_grid as &dyn Fn(usize) -> CellMesh<3>),
         ] {
-            let (a, b) = (manufactured_error_3d(&mk(6), k), manufactured_error_3d(&mk(12), k));
+            let (a, b) = (
+                manufactured_error_3d(&mk(6), k),
+                manufactured_error_3d(&mk(12), k),
+            );
             assert!(a / b > 3.2 && a / b < 5.0, "{name}: ratio {}", a / b);
         }
     }
@@ -560,7 +654,11 @@ mod tests {
         let phys = box_tet([[0.0, 1.0]; 3], [n; 3]);
         let pm = build_pml(&phys, &PmlSpec::<3>::uniform(t, layers)).unwrap();
         pm.mesh.check().unwrap();
-        let mesh = if split { CellMesh::from_simplex(&pm.mesh.split_to_simplices().unwrap()) } else { pm.mesh.clone() };
+        let mesh = if split {
+            CellMesh::from_simplex(&pm.mesh.split_to_simplices().unwrap())
+        } else {
+            pm.mesh.clone()
+        };
         let l = 1.0 + 2.0 * t;
         let exact = 3.0 * PI * PI / (l * l);
         let (lam, _) = eigenvalue_near(&mesh, 0.8 * exact, 30).unwrap();
@@ -575,7 +673,9 @@ mod tests {
             let (nat, exact) = pml_mesh_eigen(n, layers, false);
             let (spl, _) = pml_mesh_eigen(n, layers, true);
             let (en, es) = ((nat - exact).abs() / exact, (spl - exact).abs() / exact);
-            println!("n={n}: native {nat:.6} split {spl:.6} exact {exact:.6}  rel err {en:.2e} {es:.2e}");
+            println!(
+                "n={n}: native {nat:.6} split {spl:.6} exact {exact:.6}  rel err {en:.2e} {es:.2e}"
+            );
             assert!(en < 0.1 && es < 0.1);
             if let Some((pn, ps)) = prev {
                 assert!(en < pn && es < ps, "no convergence");
@@ -584,7 +684,12 @@ mod tests {
             last = (nat, spl);
         }
         // the finest native and split eigenvalues agree to the discretisation error of the coarser one
-        assert!((last.0 - last.1).abs() / last.0 < 0.02, "{} vs {}", last.0, last.1);
+        assert!(
+            (last.0 - last.1).abs() / last.0 < 0.02,
+            "{} vs {}",
+            last.0,
+            last.1
+        );
     }
 
     fn pml_error_3d(n_layers: usize, split: bool, enabled: bool) -> f64 {
@@ -593,14 +698,24 @@ mod tests {
         let src = gaussian_source([0.5, 0.5, 0.5], 0.12);
         let run = |spec: &PmlSpec<3>, split: bool, prof: Profile| {
             let pm = build_pml(&phys, spec).unwrap();
-            let mesh =
-                if split { CellMesh::from_simplex(&pm.mesh.split_to_simplices().unwrap()) } else { pm.mesh.clone() };
+            let mesh = if split {
+                CellMesh::from_simplex(&pm.mesh.split_to_simplices().unwrap())
+            } else {
+                pm.mesh.clone()
+            };
             let s = solve(&mesh, Some((&pm, prof)), k, &src).unwrap();
             assert!(s.residual < 1e-8, "residual {}", s.residual);
             s.u
         };
         let reference = run(&PmlSpec::<3>::uniform(0.5, 5), split, Profile::default());
-        let u = run(&PmlSpec::<3>::uniform(0.5, n_layers), split, Profile { enabled, ..Default::default() });
+        let u = run(
+            &PmlSpec::<3>::uniform(0.5, n_layers),
+            split,
+            Profile {
+                enabled,
+                ..Default::default()
+            },
+        );
         rel_l2(&u, &reference, phys.n_points())
     }
 
@@ -610,7 +725,10 @@ mod tests {
             let with = pml_error_3d(3, split, true);
             let without = pml_error_3d(3, split, false);
             assert!(with < 0.15, "split={split}: PML error {with}");
-            assert!(without > 3.0 * with, "split={split}: no-PML error {without} vs {with}");
+            assert!(
+                without > 3.0 * with,
+                "split={split}: no-PML error {without} vs {with}"
+            );
         }
     }
 }

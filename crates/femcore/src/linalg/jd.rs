@@ -21,12 +21,12 @@
 
 use crate::linalg::basis::Basis;
 use crate::linalg::csr::Csr;
-use crate::linalg::dense::{Dense, DenseError, solve_small, triangular_eigenvector};
+use crate::linalg::dense::{solve_small, triangular_eigenvector, Dense, DenseError};
 use crate::linalg::faer_glue::generalized_eig_c64;
 use crate::linalg::ksp::{Gmres, GmresOptions, Tolerances};
 use crate::linalg::linop::{LinearOperator, Preconditioner};
 use crate::linalg::rng::random_vector;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{dotc, norm2, norm2_sq, scale_real};
 use std::cell::RefCell;
 use std::time::Instant;
@@ -187,7 +187,8 @@ impl Preconditioner<C64> for ProjectedPc<'_> {
 fn gram_update(g: &mut Dense<C64>, left: &Basis<C64>, right: &Basis<C64>, j: usize) {
     // g[i,j] = left_iᴴ right_j (i ≤ j) and g[j,i] = left_jᴴ right_i (i < j)
     let mut col = vec![C64::ZERO; j + 1];
-    left.view().dots_block(j + 1, right.col(j), 1, &mut col, None);
+    left.view()
+        .dots_block(j + 1, right.col(j), 1, &mut col, None);
     for (i, v) in col.iter().enumerate() {
         g[(i, j)] = *v;
     }
@@ -215,7 +216,9 @@ pub fn jacobi_davidson(
 ) -> Result<JdResult, JdError> {
     let n = a.nrows();
     if a.ncols() != n || b.is_some_and(|b| b.nrows() != n || b.ncols() != n) {
-        return Err(JdError::InvalidArgument("A and B must be square of the same size"));
+        return Err(JdError::InvalidArgument(
+            "A and B must be square of the same size",
+        ));
     }
     jacobi_davidson_op(a, b.map(|m| m as &dyn LinearOperator<C64>), pc, start, opts)
 }
@@ -228,8 +231,10 @@ pub fn jacobi_davidson_op(
     start: Option<&[C64]>,
     opts: &JdOptions,
 ) -> Result<JdResult, JdError> {
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-    match catch_unwind(AssertUnwindSafe(|| jacobi_davidson_op_inner(a, b, pc, start, opts))) {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    match catch_unwind(AssertUnwindSafe(|| {
+        jacobi_davidson_op_inner(a, b, pc, start, opts)
+    })) {
         Ok(res) => res,
         Err(payload) => match payload.downcast::<crate::linalg::direct::SolverUnwind>() {
             Ok(su) => Err(JdError::Solver(su.0)),
@@ -248,13 +253,24 @@ fn jacobi_davidson_op_inner(
     let t_start = Instant::now();
     let n = a.dim();
     if b.is_some_and(|b| b.dim() != n) {
-        return Err(JdError::InvalidArgument("A and B must be square of the same size"));
+        return Err(JdError::InvalidArgument(
+            "A and B must be square of the same size",
+        ));
     }
     if b.is_some() && !opts.hermitian {
-        return Err(JdError::Unsupported("non-Hermitian pencils: use the contour or Krylov–Schur solvers"));
+        return Err(JdError::Unsupported(
+            "non-Hermitian pencils: use the contour or Krylov–Schur solvers",
+        ));
     }
-    if opts.nev == 0 || opts.nev >= n || opts.m_min < 2 || opts.m_max <= opts.m_min + 1 || opts.m_max + 1 >= n {
-        return Err(JdError::InvalidArgument("need 1 ≤ nev < n and 2 ≤ m_min < m_max − 1 < n − 2"));
+    if opts.nev == 0
+        || opts.nev >= n
+        || opts.m_min < 2
+        || opts.m_max <= opts.m_min + 1
+        || opts.m_max + 1 >= n
+    {
+        return Err(JdError::InvalidArgument(
+            "need 1 ≤ nev < n and 2 ≤ m_min < m_max − 1 < n − 2",
+        ));
     }
     if start.is_some_and(|s| s.len() != n) {
         return Err(JdError::InvalidArgument("start vector has wrong length"));
@@ -270,9 +286,15 @@ fn jacobi_davidson_op_inner(
     let mut bxq = Basis::<C64>::new(n, nev + 1);
     let mut tmat = Dense::<C64>::zeros(nev, nev); // Schur factor (non-Hermitian)
     let mut lam: Vec<C64> = Vec::new();
-    let (mut ha, mut hb) = (Dense::<C64>::zeros(mmax, mmax), Dense::<C64>::zeros(mmax, mmax));
-    let (mut gaa, mut gab, mut gbb) =
-        (Dense::<C64>::zeros(mmax, mmax), Dense::<C64>::zeros(mmax, mmax), Dense::<C64>::zeros(mmax, mmax));
+    let (mut ha, mut hb) = (
+        Dense::<C64>::zeros(mmax, mmax),
+        Dense::<C64>::zeros(mmax, mmax),
+    );
+    let (mut gaa, mut gab, mut gbb) = (
+        Dense::<C64>::zeros(mmax, mmax),
+        Dense::<C64>::zeros(mmax, mmax),
+        Dense::<C64>::zeros(mmax, mmax),
+    );
 
     let (mut matvecs, mut pc_applies, mut inner_total) = (0usize, 0usize, 0usize);
     let mut history = Vec::new();
@@ -364,7 +386,11 @@ fn jacobi_davidson_op_inner(
     }
 
     let mut inner = Gmres::<C64>::new(GmresOptions {
-        tol: Tolerances { rtol: opts.inner_tol, max_it: opts.inner_its, ..Default::default() },
+        tol: Tolerances {
+            rtol: opts.inner_tol,
+            max_it: opts.inner_its,
+            ..Default::default()
+        },
         restart: opts.inner_its,
         ..Default::default()
     });
@@ -380,19 +406,29 @@ fn jacobi_davidson_op_inner(
                 // G c = μ F c with G = WᴴW, F = WᴴBV, W = (A − τB)V.
                 let tc = tau;
                 let g = Dense::from_fn(m, m, |i, j| {
-                    gaa[(i, j)] - tc * gab[(i, j)] - tc.conj() * gab[(j, i)].conj() + tc.norm_sqr() * gbb[(i, j)]
+                    gaa[(i, j)] - tc * gab[(i, j)] - tc.conj() * gab[(j, i)].conj()
+                        + tc.norm_sqr() * gbb[(i, j)]
                 });
                 let f = Dense::from_fn(m, m, |i, j| gab[(i, j)] - tc.conj() * gbb[(i, j)]);
                 (g, f)
             } else {
-                (Dense::from_fn(m, m, |i, j| ha[(i, j)]), Dense::from_fn(m, m, |i, j| hb[(i, j)]))
+                (
+                    Dense::from_fn(m, m, |i, j| ha[(i, j)]),
+                    Dense::from_fn(m, m, |i, j| hb[(i, j)]),
+                )
             };
             generalized_eig_c64(&da, &db)?
         };
         // Order by closeness to the target (harmonic: smallest |μ|; standard: |θ − τ|).
         let mut order: Vec<usize> = (0..m).filter(|&i| mu[i].re.is_finite()).collect();
         order.sort_by(|&i, &j| {
-            let key = |x: usize| if opts.harmonic { mu[x].norm() } else { (mu[x] - tau).norm() };
+            let key = |x: usize| {
+                if opts.harmonic {
+                    mu[x].norm()
+                } else {
+                    (mu[x] - tau).norm()
+                }
+            };
             key(i).total_cmp(&key(j))
         });
         if order.is_empty() {
@@ -406,7 +442,11 @@ fn jacobi_davidson_op_inner(
         v.view().add_combination(m, c, &mut u);
         av.view().add_combination(m, c, &mut au);
         bv.view().add_combination(m, c, &mut bu);
-        let unrm = if weighted { dotc(&u, &bu).re.max(0.0).sqrt() } else { norm2(&u) };
+        let unrm = if weighted {
+            dotc(&u, &bu).re.max(0.0).sqrt()
+        } else {
+            norm2(&u)
+        };
         for vec in [&mut u, &mut au, &mut bu] {
             scale_real(1.0 / unrm, vec);
         }
@@ -417,7 +457,12 @@ fn jacobi_davidson_op_inner(
         }
         let rnorm = norm2(&r);
         let rel = rnorm / theta.norm().max(1e-300);
-        history.push(JdHistoryEntry { iteration: it, nconv: k, dim: m, residual: rel });
+        history.push(JdHistoryEntry {
+            iteration: it,
+            nconv: k,
+            dim: m,
+            residual: rel,
+        });
 
         if rel <= opts.tol {
             // ---- Lock: u joins the converged set X (and, non-Hermitian, the Schur factor).
@@ -426,7 +471,13 @@ fn jacobi_davidson_op_inner(
             if !opts.hermitian {
                 // T[0..=k, k] = Qᴴ (A u) (the deflated Schur column); diagonal = θ.
                 let mut col = vec![C64::ZERO; k + 1];
-                xq.view().dots_block(k + 1, &au_unprojected(&au, &xq, k, a, &u), 1, &mut col, None);
+                xq.view().dots_block(
+                    k + 1,
+                    &au_unprojected(&au, &xq, k, a, &u),
+                    1,
+                    &mut col,
+                    None,
+                );
                 for (i, v) in col.iter().enumerate().take(k) {
                     tmat[(i, k)] = *v;
                 }
@@ -447,8 +498,12 @@ fn jacobi_davidson_op_inner(
                 break;
             }
             // Restart from the remaining Ritz vectors (the locked direction is dropped).
-            let keep: Vec<usize> =
-                order.iter().copied().skip(1).take(opts.m_min.min(m.saturating_sub(1)).max(1)).collect();
+            let keep: Vec<usize> = order
+                .iter()
+                .copied()
+                .skip(1)
+                .take(opts.m_min.min(m.saturating_sub(1)).max(1))
+                .collect();
             m = restart(
                 &mut v,
                 &mut av,
@@ -456,13 +511,29 @@ fn jacobi_davidson_op_inner(
                 m,
                 &keep,
                 &cvecs,
-                &Locked { x: &xq, bx: &bxq, lam: &lam, hermitian: opts.hermitian },
+                &Locked {
+                    x: &xq,
+                    bx: &bxq,
+                    lam: &lam,
+                    hermitian: opts.hermitian,
+                },
             );
             if m == 0 {
                 // Everything kept was dependent on the locked set: start over from a random vector.
                 reseed!(it);
             }
-            rebuild(&mut ha, &mut hb, &mut gaa, &mut gab, &mut gbb, &v, &av, &bv, m, opts.harmonic);
+            rebuild(
+                &mut ha,
+                &mut hb,
+                &mut gaa,
+                &mut gab,
+                &mut gbb,
+                &v,
+                &av,
+                &bv,
+                m,
+                opts.harmonic,
+            );
             continue;
         }
 
@@ -476,13 +547,29 @@ fn jacobi_davidson_op_inner(
                 m,
                 &keep,
                 &cvecs,
-                &Locked { x: &xq, bx: &bxq, lam: &lam, hermitian: opts.hermitian },
+                &Locked {
+                    x: &xq,
+                    bx: &bxq,
+                    lam: &lam,
+                    hermitian: opts.hermitian,
+                },
             );
             if m == 0 {
                 // Everything kept was dependent on the locked set: start over from a random vector.
                 reseed!(it);
             }
-            rebuild(&mut ha, &mut hb, &mut gaa, &mut gab, &mut gbb, &v, &av, &bv, m, opts.harmonic);
+            rebuild(
+                &mut ha,
+                &mut hb,
+                &mut gaa,
+                &mut gab,
+                &mut gbb,
+                &v,
+                &av,
+                &bv,
+                m,
+                opts.harmonic,
+            );
             // After restarting the previous best vector is span-contained; fall through to expand.
         }
 
@@ -514,9 +601,20 @@ fn jacobi_davidson_op_inner(
             x: &xq,
             bx: &bxq,
             k: kk,
-            scratch: RefCell::new((vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; mmax + nev + 2])),
+            scratch: RefCell::new((
+                vec![C64::ZERO; n],
+                vec![C64::ZERO; n],
+                vec![C64::ZERO; mmax + nev + 2],
+            )),
         };
-        let kpc = ProjectedPc { pc, bx: &bxq, y: yb, s, k: kk, count: RefCell::new(0) };
+        let kpc = ProjectedPc {
+            pc,
+            bx: &bxq,
+            y: yb,
+            s,
+            k: kk,
+            count: RefCell::new(0),
+        };
         let rhs: Vec<C64> = r.iter().map(|x| -*x).collect();
         let mut t = vec![C64::ZERO; n];
         let info = inner.solve(&op, &kpc, &rhs, &mut t);
@@ -590,7 +688,11 @@ fn jacobi_davidson_op_inner(
         let x = vectors.col(j);
         a.apply(x, &mut ax);
         bmul(x, &mut bx);
-        let r2: f64 = ax.iter().zip(&bx).map(|(p, q)| (*p - l * *q).norm_sqr()).sum();
+        let r2: f64 = ax
+            .iter()
+            .zip(&bx)
+            .map(|(p, q)| (*p - l * *q).norm_sqr())
+            .sum();
         residuals.push(r2.sqrt() / (l.norm().max(1e-300) * norm2(x)));
     }
     let _ = norm2_sq(&ax);
@@ -613,7 +715,13 @@ fn jacobi_davidson_op_inner(
 
 /// `A u` without the Schur projection, for the triangular column (recomputed to keep `av`'s
 /// deflated form separate from the true product).
-fn au_unprojected(_au: &[C64], _xq: &Basis<C64>, _k: usize, a: &dyn LinearOperator<C64>, u: &[C64]) -> Vec<C64> {
+fn au_unprojected(
+    _au: &[C64],
+    _xq: &Basis<C64>,
+    _k: usize,
+    a: &dyn LinearOperator<C64>,
+    u: &[C64],
+) -> Vec<C64> {
     let mut w = vec![C64::ZERO; u.len()];
     a.apply(u, &mut w);
     w
@@ -743,7 +851,9 @@ mod tests {
     #[test]
     fn jacobi_davidson_op_finds_interior_eigenpairs_of_fn_operator() {
         let n = 48usize;
-        let diag: Vec<f64> = (0..n).map(|i| 1.0 + 0.35 * (i as f64) + 0.05 * ((i * 7) % 5) as f64).collect();
+        let diag: Vec<f64> = (0..n)
+            .map(|i| 1.0 + 0.35 * (i as f64) + 0.05 * ((i * 7) % 5) as f64)
+            .collect();
         let off = C64::new(0.18, 0.07);
         let op = FnOperator::new(n, |x: &[C64], y: &mut [C64]| {
             for i in 0..n {
@@ -798,8 +908,14 @@ mod tests {
         // Verify all returned eigenvalues are exact eigenvalues, and the 4 closest to `tau` match `want`.
         let mut got: Vec<f64> = res.values.iter().map(|v| v.re).collect();
         for &g in &got {
-            let min_err = exact_vals.iter().map(|&e| (e - g).abs()).fold(f64::INFINITY, f64::min);
-            assert!(min_err < 1.0e-9, "returned spurious eigenvalue {g:.12}, min_err={min_err:.3e}");
+            let min_err = exact_vals
+                .iter()
+                .map(|&e| (e - g).abs())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                min_err < 1.0e-9,
+                "returned spurious eigenvalue {g:.12}, min_err={min_err:.3e}"
+            );
         }
         got.sort_by(|a, b| (a - tau).abs().total_cmp(&(b - tau).abs()));
         got.truncate(4);

@@ -73,7 +73,10 @@ fn constant(t: &Tree) -> Option<f64> {
 }
 
 fn axes_of(v: &[(usize, Tree)]) -> String {
-    v.iter().map(|(a, _)| AXES[*a]).collect::<Vec<_>>().join(", ")
+    v.iter()
+        .map(|(a, _)| AXES[*a])
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Parses `text` into a scalar tree; `names` says what its names are.
@@ -81,7 +84,12 @@ pub fn parse(text: &str, names: &mut dyn Names) -> Result<Tree, String> {
     if text.trim().is_empty() {
         return Err("empty formula".into());
     }
-    let mut p = P { s: text.as_bytes(), i: 0, depth: 0, names };
+    let mut p = P {
+        s: text.as_bytes(),
+        i: 0,
+        depth: 0,
+        names,
+    };
     let v = p.or()?;
     p.ws();
     if p.i != p.s.len() {
@@ -102,7 +110,10 @@ impl<'a, 'n> P<'a, 'n> {
     }
 
     fn rest_char(&self) -> char {
-        String::from_utf8_lossy(&self.s[self.i..]).chars().next().unwrap_or('?')
+        String::from_utf8_lossy(&self.s[self.i..])
+            .chars()
+            .next()
+            .unwrap_or('?')
     }
 
     fn ws(&mut self) {
@@ -147,7 +158,10 @@ impl<'a, 'n> P<'a, 'n> {
     fn scalar(&self, v: V, what: &str) -> Result<Tree, String> {
         match v {
             V::S(t) => Ok(t),
-            V::Vec(c) => self.fail(format!("{what} needs a scalar, and this is a vector (components {})", axes_of(&c))),
+            V::Vec(c) => self.fail(format!(
+                "{what} needs a scalar, and this is a vector (components {})",
+                axes_of(&c)
+            )),
         }
     }
 
@@ -217,7 +231,10 @@ impl<'a, 'n> P<'a, 'n> {
             return Ok(l);
         };
         let r = self.sum()?;
-        let (l, r) = (self.scalar(l, "a comparison")?, self.scalar(r, "a comparison")?);
+        let (l, r) = (
+            self.scalar(l, "a comparison")?,
+            self.scalar(r, "a comparison")?,
+        );
         if self.cmp_op().is_some() {
             return self.fail("a comparison does not chain: join two with `and`");
         }
@@ -248,7 +265,12 @@ impl<'a, 'n> P<'a, 'n> {
                         axes_of(&y)
                     ));
                 }
-                Ok(V::Vec(x.into_iter().zip(y).map(|((a, p), (_, q))| (a, Tree::Bin(op, b(p), b(q)))).collect()))
+                Ok(V::Vec(
+                    x.into_iter()
+                        .zip(y)
+                        .map(|((a, p), (_, q))| (a, Tree::Bin(op, b(p), b(q))))
+                        .collect(),
+                ))
             }
             _ => self.fail("a vector and a scalar do not add"),
         }
@@ -314,7 +336,10 @@ impl<'a, 'n> P<'a, 'n> {
             self.enter()?;
             let e = self.unary()?;
             self.depth -= 1;
-            let (base, e) = (self.scalar(base, "a power")?, self.scalar(e, "an exponent")?);
+            let (base, e) = (
+                self.scalar(base, "a power")?,
+                self.scalar(e, "an exponent")?,
+            );
             return Ok(V::S(self.pow(base, e)));
         }
         Ok(base)
@@ -329,7 +354,11 @@ impl<'a, 'n> P<'a, 'n> {
                     0 => Tree::num(1.0),
                     1 => base,
                     k if k > 1 => Tree::Pow(b(base), k as u32),
-                    k => Tree::Bin(Op::Div, b(Tree::num(1.0)), b(Tree::Pow(b(base), (-k) as u32))),
+                    k => Tree::Bin(
+                        Op::Div,
+                        b(Tree::num(1.0)),
+                        b(Tree::Pow(b(base), (-k) as u32)),
+                    ),
                 };
             }
         }
@@ -347,7 +376,11 @@ impl<'a, 'n> P<'a, 'n> {
             };
             self.i += name.len();
             let Some((_, t)) = c.iter().find(|(a, _)| *a == axis) else {
-                return self.fail(format!("this vector has the components {}, not {}", axes_of(c), AXES[axis]));
+                return self.fail(format!(
+                    "this vector has the components {}, not {}",
+                    axes_of(c),
+                    AXES[axis]
+                ));
             };
             v = V::S(t.clone());
         }
@@ -378,7 +411,11 @@ impl<'a, 'n> P<'a, 'n> {
             Ok(x) => x,
             Err(_) => return self.fail(format!("bad number '{t}'")),
         };
-        if self.at(0) == Some(b'j') && !self.at(1).is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        if self.at(0) == Some(b'j')
+            && !self
+                .at(1)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
             self.i += 1;
             return Ok(V::S(Tree::Num(C::new(0.0, x))));
         }
@@ -416,7 +453,11 @@ impl<'a, 'n> P<'a, 'n> {
                 let known = self.names.known();
                 self.fail(format!(
                     "unknown name '{name}'{}",
-                    if known.is_empty() { String::new() } else { format!(" (the names are: {known}, pi, e)") }
+                    if known.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (the names are: {known}, pi, e)")
+                    }
                 ))
             }
             Err(m) => self.fail(m),
@@ -512,7 +553,11 @@ impl<'a, 'n> P<'a, 'n> {
                 return self.fail(format!("{name}(\"name\") takes one quoted name"));
             }
             self.i += 1;
-            let r = if name == "material" { self.names.material(&q) } else { self.names.region(&q) };
+            let r = if name == "material" {
+                self.names.material(&q)
+            } else {
+                self.names.region(&q)
+            };
             return match r {
                 Ok(t) => Ok(V::S(t)),
                 Err(m) => self.fail(m),
@@ -524,7 +569,10 @@ impl<'a, 'n> P<'a, 'n> {
             if n == want {
                 Ok(())
             } else {
-                this.fail(format!("{name} takes {want} argument{}, not {n}", if want == 1 { "" } else { "s" }))
+                this.fail(format!(
+                    "{name} takes {want} argument{}, not {n}",
+                    if want == 1 { "" } else { "s" }
+                ))
             }
         };
         let fun = match name {
@@ -687,11 +735,21 @@ mod tests {
     }
 
     fn eval(text: &str, leaf: &[C]) -> C {
-        parse(text, &mut Map).unwrap_or_else(|e| panic!("{text}: {e}")).eval(leaf)
+        parse(text, &mut Map)
+            .unwrap_or_else(|e| panic!("{text}: {e}"))
+            .eval(leaf)
     }
 
     fn real_leaves() -> [C; 7] {
-        [C::new(0.5, 0.0), C::new(-2.0, 0.0), C::new(3.0, 4.0), C::new(1.0, -1.0), C::new(2330.0, 0.0), C::new(1.0, 0.0), C::new(7.0, 0.0)]
+        [
+            C::new(0.5, 0.0),
+            C::new(-2.0, 0.0),
+            C::new(3.0, 4.0),
+            C::new(1.0, -1.0),
+            C::new(2330.0, 0.0),
+            C::new(1.0, 0.0),
+            C::new(7.0, 0.0),
+        ]
     }
 
     #[test]
@@ -722,7 +780,10 @@ mod tests {
         assert_eq!(eval("re(Ex) + im(Ex)", &l).re, 7.0);
         assert_eq!(eval("2j", &l), C::new(0.0, 2.0));
         assert_eq!(eval("2j * 2j", &l), C::new(-4.0, 0.0));
-        assert_eq!(eval("Ex^2", &l), C::new(3.0 * 3.0 - 4.0 * 4.0, 3.0 * 4.0 + 4.0 * 3.0));
+        assert_eq!(
+            eval("Ex^2", &l),
+            C::new(3.0 * 3.0 - 4.0 * 4.0, 3.0 * 4.0 + 4.0 * 3.0)
+        );
         assert!(eval("Ex^-1 * Ex", &l).im.abs() < 1e-15);
         assert_eq!(eval("arg(1j)", &l).re, std::f64::consts::FRAC_PI_2);
         assert_eq!(eval("`|E|`", &l).re, 7.0);
@@ -736,7 +797,10 @@ mod tests {
         assert_eq!(eval("where(x > 0 and y < 0, 1, 2)", &l).re, 1.0);
         assert_eq!(eval("where(x < 0 or y < 0, 1, 2)", &l).re, 1.0);
         assert_eq!(eval("where(not (x < 0), 1, 2)", &l).re, 1.0);
-        assert_eq!(eval("(x >= 0.5) + (x <= 0.5) + (x == 0.5) + (x != 0.5)", &l).re, 3.0);
+        assert_eq!(
+            eval("(x >= 0.5) + (x <= 0.5) + (x == 0.5) + (x != 0.5)", &l).re,
+            3.0
+        );
         // the branch not taken is not evaluated
         assert_eq!(eval("where(x != 0.5, 1 / (x - 0.5), -1)", &l).re, -1.0);
         assert_eq!(eval("where(region(\"core\"), rho, 0)", &l).re, 2330.0);
@@ -761,8 +825,14 @@ mod tests {
         assert_eq!(eval("(-E).x", &l), C::new(-3.0, -4.0));
         assert_eq!(eval("dot([1, 2, 3], [4, 5, 6])", &l).re, 32.0);
         assert_eq!(eval("cross([1, 0, 0], [0, 1, 0]).z", &l).re, 1.0);
-        assert_eq!(eval("cross([1, 2, 3], [4, 5, 6]).x", &l).re, 2.0 * 6.0 - 3.0 * 5.0);
-        assert_eq!(eval("cross([1, 2, 3], [4, 5, 6]).y", &l).re, 3.0 * 4.0 - 1.0 * 6.0);
+        assert_eq!(
+            eval("cross([1, 2, 3], [4, 5, 6]).x", &l).re,
+            2.0 * 6.0 - 3.0 * 5.0
+        );
+        assert_eq!(
+            eval("cross([1, 2, 3], [4, 5, 6]).y", &l).re,
+            3.0 * 4.0 - 1.0 * 6.0
+        );
         assert_eq!(eval("where(x > 0, E, 0 * E).x", &l), C::new(3.0, 4.0));
     }
 
@@ -807,12 +877,18 @@ mod tests {
             assert!(e.contains(why), "{bad:?}: {e} (wanted {why:?})");
         }
         // an unknown name lists the names the caller has
-        assert!(parse("foo", &mut Map).unwrap_err().contains("x, y, Ex, Ez, E, rho"));
+        assert!(parse("foo", &mut Map)
+            .unwrap_err()
+            .contains("x, y, Ex, Ez, E, rho"));
         // deep nesting is refused, not a stack overflow
         let deep = format!("{}1{}", "(".repeat(200), ")".repeat(200));
-        assert!(parse(&deep, &mut Map).unwrap_err().contains("nested too deeply"));
+        assert!(parse(&deep, &mut Map)
+            .unwrap_err()
+            .contains("nested too deeply"));
         let neg = format!("{}1", "-".repeat(200));
-        assert!(parse(&neg, &mut Map).unwrap_err().contains("nested too deeply"));
+        assert!(parse(&neg, &mut Map)
+            .unwrap_err()
+            .contains("nested too deeply"));
     }
 
     #[test]
@@ -826,16 +902,26 @@ mod tests {
             parse("abs(Ex)^2", &mut Map).unwrap(),
             Tree::Pow(Box::new(Tree::Call(Fun::Abs, Box::new(Tree::Leaf(2)))), 2)
         );
-        assert!(matches!(parse("Ex^17", &mut Map).unwrap(), Tree::Call2(Fun2::Pow, _, _)));
+        assert!(matches!(
+            parse("Ex^17", &mut Map).unwrap(),
+            Tree::Call2(Fun2::Pow, _, _)
+        ));
     }
 
     #[test]
     fn real_only_operations_are_refused_on_complex_values_before_any_point() {
         let t = parse("where(Ex > 0, 1, 2)", &mut Map).unwrap();
-        let e = t.check(&[false, false, true, false, false, false, false]).unwrap_err();
+        let e = t
+            .check(&[false, false, true, false, false, false, false])
+            .unwrap_err();
         assert!(e.contains("complex") && e.contains("re"), "{e}");
         let ok = parse("where(re(Ex) > 0, 1, 2)", &mut Map).unwrap();
-        assert!(ok.check(&[false, false, true, false, false, false, false]).is_ok());
-        assert!(parse("log(Ex)", &mut Map).unwrap().check(&[false, false, true, false, false, false, false]).is_err());
+        assert!(ok
+            .check(&[false, false, true, false, false, false, false])
+            .is_ok());
+        assert!(parse("log(Ex)", &mut Map)
+            .unwrap()
+            .check(&[false, false, true, false, false, false, false])
+            .is_err());
     }
 }

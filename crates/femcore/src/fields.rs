@@ -13,11 +13,17 @@ use crate::mesh::SimplexMesh;
 /// Barycentric coordinates of the local dofs (vertices, then edge midpoints).
 pub fn local_bary(dim: usize, order: usize) -> Vec<Vec<f64>> {
     let n = dim + 1;
-    let mut pts: Vec<Vec<f64>> = (0..n).map(|i| (0..n).map(|j| (i == j) as u8 as f64).collect()).collect();
+    let mut pts: Vec<Vec<f64>> = (0..n)
+        .map(|i| (0..n).map(|j| (i == j) as u8 as f64).collect())
+        .collect();
     if order == 2 {
         for i in 0..n {
             for j in i + 1..n {
-                pts.push((0..n).map(|k| if k == i || k == j { 0.5 } else { 0.0 }).collect());
+                pts.push(
+                    (0..n)
+                        .map(|k| if k == i || k == j { 0.5 } else { 0.0 })
+                        .collect(),
+                );
             }
         }
     }
@@ -44,85 +50,98 @@ pub fn gradients_at_nodes(mesh: &SimplexMesh, u: &[f64], ncomp: usize, order: us
     const FIELD_CELL_CHUNK: usize = 512;
     let par = mesh.n_cells() >= 2000 && crate::par::threads() > 1;
     let (geo, dn, lam) = (&geo, &dn, &lam);
-    crate::par::for_chunks_mut(&mut out, (FIELD_CELL_CHUNK * per_cell).max(1), par, |ci, block| {
-        let mut dofs = Vec::new();
-        let mut s = vec![0.0; ncomp * d];
-        for (lc, cell_out) in block.chunks_mut(per_cell).enumerate() {
-            let c = ci * FIELD_CELL_CHUNK + lc;
-            mesh.cell_dofs(c, order, &mut dofs);
-            let base = c * (d + 1) * d;
-            if d == 3 && mesh.cell_is_curved(c) {
-                let ct = CurvedTet::new(mesh.cell_geometry_nodes(c));
-                let v = [ct.x[0], ct.x[1], ct.x[2], ct.x[3]];
-                let det_straight = CurvedTet::straight(v).jacobian(&[0.25; 4]).1;
-                let thresh = 1e-12 * det_straight.abs();
-                for p in 0..nloc {
-                    s.iter_mut().for_each(|x| *x = 0.0);
-                    let lp = [lam[p][0], lam[p][1], lam[p][2], lam[p][3]];
-                    let (mut g_bary, mut det) = ct.jacobian(&lp);
-                    let clamped_dn;
-                    let dn_p: &[f64] = if !det.is_finite()
-                        || det.abs() < thresh
-                        || g_bary.iter().flatten().any(|x| !x.is_finite())
-                    {
-                        let mut lc = [lp[0].max(1e-3), lp[1].max(1e-3), lp[2].max(1e-3), lp[3].max(1e-3)];
-                        let sum_l: f64 = lc.iter().sum();
-                        for x in &mut lc {
-                            *x /= sum_l;
-                        }
-                        let (gc, det_c) = ct.jacobian(&lc);
-                        g_bary = gc;
-                        det = det_c;
-                        clamped_dn = shape(&lc, order).1;
-                        &clamped_dn
-                    } else {
-                        &dn[p]
-                    };
-                    if !det.is_finite() || det.abs() <= 1e-30 || g_bary.iter().flatten().any(|x| !x.is_finite()) {
-                        for b in 0..4 {
-                            for k in 0..3 {
-                                g_bary[b][k] = geo.g[base + b * 3 + k];
+    crate::par::for_chunks_mut(
+        &mut out,
+        (FIELD_CELL_CHUNK * per_cell).max(1),
+        par,
+        |ci, block| {
+            let mut dofs = Vec::new();
+            let mut s = vec![0.0; ncomp * d];
+            for (lc, cell_out) in block.chunks_mut(per_cell).enumerate() {
+                let c = ci * FIELD_CELL_CHUNK + lc;
+                mesh.cell_dofs(c, order, &mut dofs);
+                let base = c * (d + 1) * d;
+                if d == 3 && mesh.cell_is_curved(c) {
+                    let ct = CurvedTet::new(mesh.cell_geometry_nodes(c));
+                    let v = [ct.x[0], ct.x[1], ct.x[2], ct.x[3]];
+                    let det_straight = CurvedTet::straight(v).jacobian(&[0.25; 4]).1;
+                    let thresh = 1e-12 * det_straight.abs();
+                    for p in 0..nloc {
+                        s.iter_mut().for_each(|x| *x = 0.0);
+                        let lp = [lam[p][0], lam[p][1], lam[p][2], lam[p][3]];
+                        let (mut g_bary, mut det) = ct.jacobian(&lp);
+                        let clamped_dn;
+                        let dn_p: &[f64] = if !det.is_finite()
+                            || det.abs() < thresh
+                            || g_bary.iter().flatten().any(|x| !x.is_finite())
+                        {
+                            let mut lc = [
+                                lp[0].max(1e-3),
+                                lp[1].max(1e-3),
+                                lp[2].max(1e-3),
+                                lp[3].max(1e-3),
+                            ];
+                            let sum_l: f64 = lc.iter().sum();
+                            for x in &mut lc {
+                                *x /= sum_l;
                             }
-                        }
-                    }
-                    for a in 0..nloc {
-                        let mut ga = [0.0; 3];
-                        for k in 0..3 {
+                            let (gc, det_c) = ct.jacobian(&lc);
+                            g_bary = gc;
+                            det = det_c;
+                            clamped_dn = shape(&lc, order).1;
+                            &clamped_dn
+                        } else {
+                            &dn[p]
+                        };
+                        if !det.is_finite()
+                            || det.abs() <= 1e-30
+                            || g_bary.iter().flatten().any(|x| !x.is_finite())
+                        {
                             for b in 0..4 {
-                                ga[k] += dn_p[a * 4 + b] * g_bary[b][k];
+                                for k in 0..3 {
+                                    g_bary[b][k] = geo.g[base + b * 3 + k];
+                                }
                             }
                         }
-                        for i in 0..ncomp {
-                            let ua = u[i * n1 + dofs[a]];
+                        for a in 0..nloc {
+                            let mut ga = [0.0; 3];
                             for k in 0..3 {
-                                s[i * 3 + k] += ua * ga[k];
+                                for b in 0..4 {
+                                    ga[k] += dn_p[a * 4 + b] * g_bary[b][k];
+                                }
+                            }
+                            for i in 0..ncomp {
+                                let ua = u[i * n1 + dofs[a]];
+                                for k in 0..3 {
+                                    s[i * 3 + k] += ua * ga[k];
+                                }
                             }
                         }
+                        cell_out[p * ncomp * d..(p + 1) * ncomp * d].copy_from_slice(&s);
                     }
-                    cell_out[p * ncomp * d..(p + 1) * ncomp * d].copy_from_slice(&s);
-                }
-            } else {
-                for p in 0..nloc {
-                    s.iter_mut().for_each(|x| *x = 0.0);
-                    for a in 0..nloc {
-                        let mut ga = [0.0; 3];
-                        for k in 0..d {
-                            for b in 0..=d {
-                                ga[k] += dn[p][a * (d + 1) + b] * geo.g[base + b * d + k];
-                            }
-                        }
-                        for i in 0..ncomp {
-                            let ua = u[i * n1 + dofs[a]];
+                } else {
+                    for p in 0..nloc {
+                        s.iter_mut().for_each(|x| *x = 0.0);
+                        for a in 0..nloc {
+                            let mut ga = [0.0; 3];
                             for k in 0..d {
-                                s[i * d + k] += ua * ga[k];
+                                for b in 0..=d {
+                                    ga[k] += dn[p][a * (d + 1) + b] * geo.g[base + b * d + k];
+                                }
+                            }
+                            for i in 0..ncomp {
+                                let ua = u[i * n1 + dofs[a]];
+                                for k in 0..d {
+                                    s[i * d + k] += ua * ga[k];
+                                }
                             }
                         }
+                        cell_out[p * ncomp * d..(p + 1) * ncomp * d].copy_from_slice(&s);
                     }
-                    cell_out[p * ncomp * d..(p + 1) * ncomp * d].copy_from_slice(&s);
                 }
             }
-        }
-    });
+        },
+    );
     out
 }
 
@@ -171,9 +190,15 @@ impl Display {
     pub fn new(mesh: &SimplexMesh, order: usize) -> Self {
         let d = mesh.dim;
         let (base, labels): (Vec<[u32; 3]>, &Vec<i32>) = if d == 2 {
-            (mesh.cells.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(), &mesh.cell_labels)
+            (
+                mesh.cells.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                &mesh.cell_labels,
+            )
         } else {
-            (mesh.facets.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(), &mesh.facet_labels)
+            (
+                mesh.facets.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                &mesh.facet_labels,
+            )
         };
         let nv = mesh.n_points();
         let mut tris_dof: Vec<[usize; 3]> = vec![];
@@ -210,8 +235,17 @@ impl Display {
                 p
             })
             .collect();
-        let tris = tris_dof.iter().map(|t| [map[&t[0]], map[&t[1]], map[&t[2]]]).collect();
-        Display { dim: d, dofs: used, points, tris, tri_label }
+        let tris = tris_dof
+            .iter()
+            .map(|t| [map[&t[0]], map[&t[1]], map[&t[2]]])
+            .collect();
+        Display {
+            dim: d,
+            dofs: used,
+            points,
+            tris,
+            tri_label,
+        }
     }
 
     pub fn pick(&self, values: &[f64]) -> Vec<f32> {
@@ -243,7 +277,11 @@ pub struct CellFields {
 
 impl CellFields {
     pub fn new(mesh: &SimplexMesh, order: usize) -> Self {
-        CellFields { order, nloc: mesh.nloc(order), fields: vec![] }
+        CellFields {
+            order,
+            nloc: mesh.nloc(order),
+            fields: vec![],
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&CellField> {
@@ -251,11 +289,27 @@ impl CellFields {
     }
 
     pub fn push_real(&mut self, name: impl Into<String>, unit: impl Into<String>, re: Vec<f64>) {
-        self.fields.push(CellField { name: name.into(), unit: unit.into(), re, im: vec![] });
+        self.fields.push(CellField {
+            name: name.into(),
+            unit: unit.into(),
+            re,
+            im: vec![],
+        });
     }
 
-    pub fn push_complex(&mut self, name: impl Into<String>, unit: impl Into<String>, re: Vec<f64>, im: Vec<f64>) {
-        self.fields.push(CellField { name: name.into(), unit: unit.into(), re, im });
+    pub fn push_complex(
+        &mut self,
+        name: impl Into<String>,
+        unit: impl Into<String>,
+        re: Vec<f64>,
+        im: Vec<f64>,
+    ) {
+        self.fields.push(CellField {
+            name: name.into(),
+            unit: unit.into(),
+            re,
+            im,
+        });
     }
 
     /// The `ncomp` interleaved per-cell values `g[(c*nloc + a)*ncomp + j]` as one real field per component, named
@@ -270,6 +324,7 @@ impl CellFields {
 
     /// The node average of a real component (the plot field it must reproduce).
     pub fn node_average(&self, mesh: &SimplexMesh, name: &str) -> Option<Vec<f64>> {
-        self.get(name).map(|f| node_average(mesh, &f.re, 1, self.order))
+        self.get(name)
+            .map(|f| node_average(mesh, &f.re, 1, self.order))
     }
 }

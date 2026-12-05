@@ -60,10 +60,19 @@ pub(super) fn apply_quarter_point_on_meshed_geom(
         &periodic_twins,
     );
     if let Some(crate::mesh::Mesh::D3(ref mut cm)) = g.cells {
-        if cm.n_points() == g.mesh.n_points() && cm.types.iter().all(|&t| t == crate::mesh::cells::CellType::Tet) {
+        if cm.n_points() == g.mesh.n_points()
+            && cm
+                .types
+                .iter()
+                .all(|&t| t == crate::mesh::cells::CellType::Tet)
+        {
             cm.set_edge_nodes(g.mesh.edge_node_list());
-            let mut qp: Vec<[u32; 2]> =
-                g.mesh.qp_edge_list().into_iter().map(|[a, b]| [a.min(b), a.max(b)]).collect();
+            let mut qp: Vec<[u32; 2]> = g
+                .mesh
+                .qp_edge_list()
+                .into_iter()
+                .map(|[a, b]| [a.min(b), a.max(b)])
+                .collect();
             qp.sort_unstable();
             qp.dedup();
             cm.qp_edges = qp;
@@ -90,11 +99,19 @@ pub fn apply_sheet_post_enrichment(
             &g.eval,
             &g.labels,
             plan.opts.h,
-            &crate::meshing::geomdrive3::Sizes3 { region_h: vec![], skip },
+            &crate::meshing::geomdrive3::Sizes3 {
+                region_h: vec![],
+                skip,
+            },
         ) {
             crate::meshing::curve3::curve_solver_mesh(&mut g.mesh, &dom);
             if let Some(crate::mesh::Mesh::D3(ref mut cm)) = g.cells {
-                if cm.n_points() == g.mesh.n_points() && cm.types.iter().all(|&t| t == crate::mesh::cells::CellType::Tet) {
+                if cm.n_points() == g.mesh.n_points()
+                    && cm
+                        .types
+                        .iter()
+                        .all(|&t| t == crate::mesh::cells::CellType::Tet)
+                {
                     cm.set_edge_nodes(g.mesh.edge_node_list());
                 }
             }

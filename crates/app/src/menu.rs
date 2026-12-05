@@ -63,47 +63,252 @@ pub struct Item {
 
 /// Menus in order; the items of a menu in the order of this table.
 pub const ACTIONS: [Item; 41] = [
-    Item { menu: "File", label: "New workflow", keys: "Ctrl+N", act: Act::New },
-    Item { menu: "File", label: "Open a .nyx file", keys: "Ctrl+O", act: Act::Open },
-    Item { menu: "File", label: "Script (.nys)...", keys: "Ctrl+Shift+R", act: Act::ScriptEditor },
-    Item { menu: "File", label: "Export as .nys script...", keys: "", act: Act::ExportScript },
-    Item { menu: "File", label: "Export CSV...", keys: "", act: Act::ExportCsv },
-    Item { menu: "File", label: "Close tab", keys: "Ctrl+W", act: Act::CloseTab },
-    Item { menu: "File", label: "Quit", keys: "", act: Act::Quit },
-    Item { menu: "Edit", label: "Undo", keys: "Ctrl+Z", act: Act::Undo },
-    Item { menu: "Edit", label: "Redo", keys: "Ctrl+Y", act: Act::Redo },
-    Item { menu: "Edit", label: "Search or run anything", keys: "Ctrl+K", act: Act::Palette },
-    Item { menu: "View", label: "Dashboard", keys: "", act: Act::Dashboard },
-    Item { menu: "View", label: "Geometry", keys: "Alt+1", act: Act::ShowGeometry },
-    Item { menu: "View", label: "Materials", keys: "Alt+2", act: Act::ShowMaterials },
-    Item { menu: "View", label: "Conditions", keys: "Alt+3", act: Act::ShowPhysics },
-    Item { menu: "View", label: "Study", keys: "Alt+4", act: Act::ShowStudy },
-    Item { menu: "View", label: "Results", keys: "Alt+5", act: Act::ShowResults },
-    Item { menu: "View", label: "Sweep", keys: "Alt+6", act: Act::ShowSweep },
-    Item { menu: "View", label: "Runs, plots and compare", keys: "Alt+7", act: Act::ShowRuns },
-    Item { menu: "View", label: "Toggle Model Overview", keys: "Alt+O", act: Act::ToggleOverview },
-    Item { menu: "View", label: "Tuck or expand drawer", keys: "Ctrl+B", act: Act::ToggleDrawerTuck },
-    Item { menu: "View", label: "Toggle Split results view", keys: "Alt+S", act: Act::ToggleSplitResults },
-    Item { menu: "View", label: "Toggle Dark / Light look", keys: "Ctrl+Shift+L", act: Act::ToggleTheme },
-    Item { menu: "View", label: "Panel width: Compact", keys: "", act: Act::PanelWidth(360.0) },
-    Item { menu: "View", label: "Panel width: Standard", keys: "", act: Act::PanelWidth(440.0) },
-    Item { menu: "View", label: "Panel width: Wide", keys: "", act: Act::PanelWidth(560.0) },
-    Item { menu: "View", label: "Zoom in", keys: "Ctrl+=", act: Act::ZoomIn },
-    Item { menu: "View", label: "Zoom out", keys: "Ctrl+-", act: Act::ZoomOut },
-    Item { menu: "View", label: "Reset zoom", keys: "Ctrl+0", act: Act::ZoomReset },
-    Item { menu: "View", label: "Settings", keys: "", act: Act::Settings },
-    Item { menu: "Run", label: "Compute the open experiment", keys: "F5", act: Act::Compute },
-    Item { menu: "Run", label: "Build mesh", keys: "Ctrl+M", act: Act::BuildMesh },
-    Item { menu: "Run", label: "Check mesh convergence", keys: "", act: Act::CheckConvergence },
-    Item { menu: "Run", label: "Stop the run", keys: "Esc", act: Act::Stop },
-    Item { menu: "Workflow", label: "Versions...", keys: "", act: Act::Versions },
-    Item { menu: "Workflow", label: "Revert to last run", keys: "", act: Act::RevertToLastRun },
-    Item { menu: "Workflow", label: "Share / Export .nyx...", keys: "", act: Act::Share },
-    Item { menu: "Workflow", label: "Workflow notes", keys: "", act: Act::Notes },
-    Item { menu: "Workflow", label: "Open workflow folder", keys: "", act: Act::OpenFolder },
-    Item { menu: "Help", label: "Keyboard shortcuts", keys: "", act: Act::HelpShortcuts },
-    Item { menu: "Help", label: "Documentation", keys: "", act: Act::HelpDocs },
-    Item { menu: "Help", label: "About nyx and licences", keys: "", act: Act::About },
+    Item {
+        menu: "File",
+        label: "New workflow",
+        keys: "Ctrl+N",
+        act: Act::New,
+    },
+    Item {
+        menu: "File",
+        label: "Open a .nyx file",
+        keys: "Ctrl+O",
+        act: Act::Open,
+    },
+    Item {
+        menu: "File",
+        label: "Script (.nys)...",
+        keys: "Ctrl+Shift+R",
+        act: Act::ScriptEditor,
+    },
+    Item {
+        menu: "File",
+        label: "Export as .nys script...",
+        keys: "",
+        act: Act::ExportScript,
+    },
+    Item {
+        menu: "File",
+        label: "Export CSV...",
+        keys: "",
+        act: Act::ExportCsv,
+    },
+    Item {
+        menu: "File",
+        label: "Close tab",
+        keys: "Ctrl+W",
+        act: Act::CloseTab,
+    },
+    Item {
+        menu: "File",
+        label: "Quit",
+        keys: "",
+        act: Act::Quit,
+    },
+    Item {
+        menu: "Edit",
+        label: "Undo",
+        keys: "Ctrl+Z",
+        act: Act::Undo,
+    },
+    Item {
+        menu: "Edit",
+        label: "Redo",
+        keys: "Ctrl+Y",
+        act: Act::Redo,
+    },
+    Item {
+        menu: "Edit",
+        label: "Search or run anything",
+        keys: "Ctrl+K",
+        act: Act::Palette,
+    },
+    Item {
+        menu: "View",
+        label: "Dashboard",
+        keys: "",
+        act: Act::Dashboard,
+    },
+    Item {
+        menu: "View",
+        label: "Geometry",
+        keys: "Alt+1",
+        act: Act::ShowGeometry,
+    },
+    Item {
+        menu: "View",
+        label: "Materials",
+        keys: "Alt+2",
+        act: Act::ShowMaterials,
+    },
+    Item {
+        menu: "View",
+        label: "Conditions",
+        keys: "Alt+3",
+        act: Act::ShowPhysics,
+    },
+    Item {
+        menu: "View",
+        label: "Study",
+        keys: "Alt+4",
+        act: Act::ShowStudy,
+    },
+    Item {
+        menu: "View",
+        label: "Results",
+        keys: "Alt+5",
+        act: Act::ShowResults,
+    },
+    Item {
+        menu: "View",
+        label: "Sweep",
+        keys: "Alt+6",
+        act: Act::ShowSweep,
+    },
+    Item {
+        menu: "View",
+        label: "Runs, plots and compare",
+        keys: "Alt+7",
+        act: Act::ShowRuns,
+    },
+    Item {
+        menu: "View",
+        label: "Toggle Model Overview",
+        keys: "Alt+O",
+        act: Act::ToggleOverview,
+    },
+    Item {
+        menu: "View",
+        label: "Tuck or expand drawer",
+        keys: "Ctrl+B",
+        act: Act::ToggleDrawerTuck,
+    },
+    Item {
+        menu: "View",
+        label: "Toggle Split results view",
+        keys: "Alt+S",
+        act: Act::ToggleSplitResults,
+    },
+    Item {
+        menu: "View",
+        label: "Toggle Dark / Light look",
+        keys: "Ctrl+Shift+L",
+        act: Act::ToggleTheme,
+    },
+    Item {
+        menu: "View",
+        label: "Panel width: Compact",
+        keys: "",
+        act: Act::PanelWidth(360.0),
+    },
+    Item {
+        menu: "View",
+        label: "Panel width: Standard",
+        keys: "",
+        act: Act::PanelWidth(440.0),
+    },
+    Item {
+        menu: "View",
+        label: "Panel width: Wide",
+        keys: "",
+        act: Act::PanelWidth(560.0),
+    },
+    Item {
+        menu: "View",
+        label: "Zoom in",
+        keys: "Ctrl+=",
+        act: Act::ZoomIn,
+    },
+    Item {
+        menu: "View",
+        label: "Zoom out",
+        keys: "Ctrl+-",
+        act: Act::ZoomOut,
+    },
+    Item {
+        menu: "View",
+        label: "Reset zoom",
+        keys: "Ctrl+0",
+        act: Act::ZoomReset,
+    },
+    Item {
+        menu: "View",
+        label: "Settings",
+        keys: "",
+        act: Act::Settings,
+    },
+    Item {
+        menu: "Run",
+        label: "Compute the open experiment",
+        keys: "F5",
+        act: Act::Compute,
+    },
+    Item {
+        menu: "Run",
+        label: "Build mesh",
+        keys: "Ctrl+M",
+        act: Act::BuildMesh,
+    },
+    Item {
+        menu: "Run",
+        label: "Check mesh convergence",
+        keys: "",
+        act: Act::CheckConvergence,
+    },
+    Item {
+        menu: "Run",
+        label: "Stop the run",
+        keys: "Esc",
+        act: Act::Stop,
+    },
+    Item {
+        menu: "Workflow",
+        label: "Versions...",
+        keys: "",
+        act: Act::Versions,
+    },
+    Item {
+        menu: "Workflow",
+        label: "Revert to last run",
+        keys: "",
+        act: Act::RevertToLastRun,
+    },
+    Item {
+        menu: "Workflow",
+        label: "Share / Export .nyx...",
+        keys: "",
+        act: Act::Share,
+    },
+    Item {
+        menu: "Workflow",
+        label: "Workflow notes",
+        keys: "",
+        act: Act::Notes,
+    },
+    Item {
+        menu: "Workflow",
+        label: "Open workflow folder",
+        keys: "",
+        act: Act::OpenFolder,
+    },
+    Item {
+        menu: "Help",
+        label: "Keyboard shortcuts",
+        keys: "",
+        act: Act::HelpShortcuts,
+    },
+    Item {
+        menu: "Help",
+        label: "Documentation",
+        keys: "",
+        act: Act::HelpDocs,
+    },
+    Item {
+        menu: "Help",
+        label: "About nyx and licences",
+        keys: "",
+        act: Act::About,
+    },
 ];
 
 /// The top-level menus in order.
@@ -279,7 +484,9 @@ impl App {
                 if self.shell.page != Page::Settings {
                     let prev = self.shell.page.clone();
                     self.shell.prev_page = Some(prev.clone());
-                    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("nyx_last_non_settings_page"), prev));
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::unique("nyx_last_non_settings_page"), prev)
+                    });
                 }
                 self.shell.page = Page::Settings;
             }
@@ -335,10 +542,18 @@ impl App {
             Act::OpenFolder => {
                 self.shell.sheet = Sheet::None;
                 if let Some(id) = self.ensure_active_workflow() {
-                    if let Some(d) = self.shell.open.get(&id).and_then(|w| w.dir.as_ref()).map(|d| d.root.clone()) {
+                    if let Some(d) = self
+                        .shell
+                        .open
+                        .get(&id)
+                        .and_then(|w| w.dir.as_ref())
+                        .map(|d| d.root.clone())
+                    {
                         self.reveal(&d);
                     } else {
-                        self.status = "Nothing is saved yet: the folder appears with the first change.".into();
+                        self.status =
+                            "Nothing is saved yet: the folder appears with the first change."
+                                .into();
                     }
                 }
             }
@@ -407,7 +622,11 @@ impl Native {
         if self.dark == Some(dark) || !is_valid_window(self.hwnd) {
             return;
         }
-        let theme = if dark { muda::MenuTheme::Dark } else { muda::MenuTheme::Light };
+        let theme = if dark {
+            muda::MenuTheme::Dark
+        } else {
+            muda::MenuTheme::Light
+        };
         // SAFETY: `hwnd` passed `IsWindow` and is the window this menu was attached to in `install`; the menu lives as long as `Native`.
         if unsafe { self._menu.set_theme_for_hwnd(self.hwnd, theme) }.is_ok() {
             self.dark = Some(dark);
@@ -418,7 +637,9 @@ impl Native {
     pub fn install(cc: &eframe::CreationContext<'_>) -> Option<Native> {
         use muda::{accelerator::Accelerator, Menu, MenuEvent, MenuItem, Submenu};
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let RawWindowHandle::Win32(h) = cc.window_handle().ok()?.as_raw() else { return None };
+        let RawWindowHandle::Win32(h) = cc.window_handle().ok()?.as_raw() else {
+            return None;
+        };
         let hwnd = h.hwnd.get();
         if !is_valid_window(hwnd) {
             return None;
@@ -427,8 +648,13 @@ impl Native {
         for name in menus() {
             let sub = Submenu::new(name, true);
             for (i, it) in ACTIONS.iter().enumerate().filter(|(_, it)| it.menu == name) {
-                let accel = if it.keys.is_empty() { None } else { it.keys.parse::<Accelerator>().ok() };
-                sub.append(&MenuItem::with_id(i.to_string(), it.label, true, accel)).ok()?;
+                let accel = if it.keys.is_empty() {
+                    None
+                } else {
+                    it.keys.parse::<Accelerator>().ok()
+                };
+                sub.append(&MenuItem::with_id(i.to_string(), it.label, true, accel))
+                    .ok()?;
             }
             menu.append(&sub).ok()?;
         }
@@ -443,14 +669,28 @@ impl Native {
             }
         }));
         // SAFETY: the handle comes from the live window of this creation context and passed `IsWindow`.
-        unsafe { menu.init_for_hwnd_with_theme(hwnd, muda::MenuTheme::Auto).ok()? };
-        Some(Native { _menu: menu, clicked, hwnd, dark: None })
+        unsafe {
+            menu.init_for_hwnd_with_theme(hwnd, muda::MenuTheme::Auto)
+                .ok()?
+        };
+        Some(Native {
+            _menu: menu,
+            clicked,
+            hwnd,
+            dark: None,
+        })
     }
 
     /// The actions clicked in the menu since the last call.
     pub fn take(&self) -> Vec<Act> {
-        let v: Vec<usize> = self.clicked.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
-        v.into_iter().filter_map(|i| ACTIONS.get(i).map(|a| a.act)).collect()
+        let v: Vec<usize> = self
+            .clicked
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        v.into_iter()
+            .filter_map(|i| ACTIONS.get(i).map(|a| a.act))
+            .collect()
     }
 }
 
@@ -470,11 +710,18 @@ mod tests {
 
     #[test]
     fn the_table_has_every_menu_and_no_empty_label() {
-        assert_eq!(menus(), vec!["File", "Edit", "View", "Run", "Workflow", "Help"]);
+        assert_eq!(
+            menus(),
+            vec!["File", "Edit", "View", "Run", "Workflow", "Help"]
+        );
         assert!(ACTIONS.iter().all(|a| !a.label.is_empty()));
         // each action appears once: the palette and the menu show one entry per action
         for (i, a) in ACTIONS.iter().enumerate() {
-            assert!(ACTIONS.iter().skip(i + 1).all(|b| b.act != a.act), "{:?} twice", a.act);
+            assert!(
+                ACTIONS.iter().skip(i + 1).all(|b| b.act != a.act),
+                "{:?} twice",
+                a.act
+            );
         }
     }
 
@@ -482,7 +729,13 @@ mod tests {
     fn menu_navigation_actions_switch_sections_and_tabs() {
         let ctx = egui::Context::default();
         let mut a = App::with_context(ctx.clone());
-        a.new_draft("NavTest", crate::shell::Start::Blank { physics: "ems".into(), three_d: false });
+        a.new_draft(
+            "NavTest",
+            crate::shell::Start::Blank {
+                physics: "ems".into(),
+                three_d: false,
+            },
+        );
         let wid = match &a.shell.page {
             Page::Workflow(id) => id.clone(),
             other => panic!("expected workflow page, got {other:?}"),
@@ -503,7 +756,11 @@ mod tests {
         a.do_act(&ctx, Act::ShowRuns);
         assert_eq!(a.shell.open[&wid].sub, Sub::Runs);
         a.do_act(&ctx, Act::ShowPhysics);
-        assert_eq!(a.shell.open[&wid].sub, Sub::Main, "a tab of the model leaves the runs");
+        assert_eq!(
+            a.shell.open[&wid].sub,
+            Sub::Main,
+            "a tab of the model leaves the runs"
+        );
 
         a.do_act(&ctx, Act::Dashboard);
         assert_eq!(a.shell.page, Page::Dashboard);
@@ -519,7 +776,12 @@ mod tests {
 
     #[test]
     fn menu_labels_shortcuts_and_bar_ui_are_aligned() {
-        let find = |act: Act| ACTIONS.iter().find(|i| i.act == act).expect("action in table");
+        let find = |act: Act| {
+            ACTIONS
+                .iter()
+                .find(|i| i.act == act)
+                .expect("action in table")
+        };
         assert_eq!(find(Act::ShowPhysics).label, "Conditions");
         assert_eq!(find(Act::ShowPhysics).keys, "Alt+3");
         assert_eq!(find(Act::ShowStudy).label, "Study");
@@ -560,6 +822,9 @@ mod tests {
             dark: None,
         };
         native.set_dark(true);
-        assert_eq!(native.dark, None, "set_dark must not dispatch to an invalid HWND");
+        assert_eq!(
+            native.dark, None,
+            "set_dark must not dispatch to an invalid HWND"
+        );
     }
 }

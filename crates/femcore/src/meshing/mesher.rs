@@ -4,7 +4,9 @@
 
 use crate::mesh::SimplexMesh;
 use serde::{Deserialize, Serialize};
-use spade::{AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation};
+use spade::{
+    AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation,
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,7 +32,11 @@ pub(crate) struct Chain {
 pub(crate) fn dist_point_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
     let l2 = ab[0] * ab[0] + ab[1] * ab[1];
-    let t = if l2 > 0.0 { ((ap[0] * ab[0] + ap[1] * ab[1]) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    let t = if l2 > 0.0 {
+        ((ap[0] * ab[0] + ap[1] * ab[1]) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     ((a[0] + t * ab[0] - p[0]).powi(2) + (a[1] + t * ab[1] - p[1]).powi(2)).sqrt()
 }
 
@@ -130,8 +136,21 @@ impl SegBvh2 {
             let owner = chain_owner.get(ci).copied().unwrap_or(0);
             for w in ch.pts.windows(2) {
                 let orig_idx = segs.len();
-                let bbox = [w[0][0].min(w[1][0]), w[0][1].min(w[1][1]), w[0][0].max(w[1][0]), w[0][1].max(w[1][1])];
-                segs.push(SegEntry { a: w[0], b: w[1], part: ch.part, label: ch.label, owner, orig_idx, bbox });
+                let bbox = [
+                    w[0][0].min(w[1][0]),
+                    w[0][1].min(w[1][1]),
+                    w[0][0].max(w[1][0]),
+                    w[0][1].max(w[1][1]),
+                ];
+                segs.push(SegEntry {
+                    a: w[0],
+                    b: w[1],
+                    part: ch.part,
+                    label: ch.label,
+                    owner,
+                    orig_idx,
+                    bbox,
+                });
             }
         }
         let mut nodes = Vec::with_capacity(segs.len().saturating_mul(2));
@@ -142,9 +161,24 @@ impl SegBvh2 {
         Self { segs, nodes }
     }
 
-    fn build_rec(segs: &mut [SegEntry], start: usize, end: usize, nodes: &mut Vec<SegBvhNode>) -> usize {
-        let mut bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        let mut cbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    fn build_rec(
+        segs: &mut [SegEntry],
+        start: usize,
+        end: usize,
+        nodes: &mut Vec<SegBvhNode>,
+    ) -> usize {
+        let mut bbox = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut cbox = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
         for s in &segs[start..end] {
             bbox[0] = bbox[0].min(s.bbox[0]);
             bbox[1] = bbox[1].min(s.bbox[1]);
@@ -158,7 +192,10 @@ impl SegBvh2 {
             cbox[3] = cbox[3].max(cy);
         }
         let idx = nodes.len();
-        nodes.push(SegBvhNode { bbox, kind: SegBvhKind::Leaf { start, end } });
+        nodes.push(SegBvhNode {
+            bbox,
+            kind: SegBvhKind::Leaf { start, end },
+        });
         if end - start <= 8 {
             return idx;
         }
@@ -198,7 +235,8 @@ impl SegBvh2 {
             match node.kind {
                 SegBvhKind::Leaf { start, end } => {
                     for s in &self.segs[start..end] {
-                        if Self::box_dist_sq(&s.bbox, p) < r2 && dist_point_segment(p, s.a, s.b) < r {
+                        if Self::box_dist_sq(&s.bbox, p) < r2 && dist_point_segment(p, s.a, s.b) < r
+                        {
                             return true;
                         }
                     }
@@ -278,7 +316,11 @@ impl OctaveFillGrid {
                 has_finer: HashSet::new(),
             })
             .collect();
-        Self { l0, h_fine_min, levels }
+        Self {
+            l0,
+            h_fine_min,
+            levels,
+        }
     }
 
     #[inline]
@@ -301,7 +343,11 @@ impl OctaveFillGrid {
         let k = self.octave_of(h);
         let cx0 = self.base_cell(p[0]);
         let cy0 = self.base_cell(p[1]);
-        self.levels[k].pts.entry((cx0 >> k, cy0 >> k)).or_default().push(p);
+        self.levels[k]
+            .pts
+            .entry((cx0 >> k, cy0 >> k))
+            .or_default()
+            .push(p);
         for m in (k + 1)..self.levels.len() {
             self.levels[m].has_finer.insert((cx0 >> m, cy0 >> m));
         }
@@ -405,19 +451,24 @@ pub(crate) fn mesh_chains_with_seeds(
 ) -> Result<(SimplexMesh, MeshChainsReport), String> {
     let (lo, hi, h_global) = (mp.lo, mp.hi, mp.h);
     let (ref_lo, ref_hi) = extras.and_then(|e| e.ref_frame).unwrap_or((lo, hi));
-    let scale = (ref_hi[0] - ref_lo[0]).max(ref_hi[1] - ref_lo[1]).max(1e-300);
+    let scale = (ref_hi[0] - ref_lo[0])
+        .max(ref_hi[1] - ref_lo[1])
+        .max(1e-300);
     // triangulate in coordinates centred on the shapes and scaled to about one, so rounding errors are
     // relative to the size of the model whatever its units or position (nanometre structures
     // sit at 1e-6 offsets and would otherwise get slivers)
     let c0 = [0.5 * (ref_lo[0] + ref_hi[0]), 0.5 * (ref_lo[1] + ref_hi[1])];
     let nrm = |p: [f64; 2]| [(p[0] - c0[0]) / scale, (p[1] - c0[1]) / scale];
     let den = |p: [f64; 2]| [p[0] * scale + c0[0], p[1] * scale + c0[1]];
-    let mut cdt: ConstrainedDelaunayTriangulation<Point2<f64>> = ConstrainedDelaunayTriangulation::new();
+    let mut cdt: ConstrainedDelaunayTriangulation<Point2<f64>> =
+        ConstrainedDelaunayTriangulation::new();
     for ch in chains {
         let mut prev = None;
         for p in &ch.pts {
             let pn = nrm(*p);
-            let v = cdt.insert(Point2::new(pn[0], pn[1])).map_err(|e| format!("meshing failed: {e:?}"))?;
+            let v = cdt
+                .insert(Point2::new(pn[0], pn[1]))
+                .map_err(|e| format!("meshing failed: {e:?}"))?;
             if let Some(q) = prev {
                 if q != v {
                     cdt.add_constraint_and_split(q, v, |p| p);
@@ -438,7 +489,8 @@ pub(crate) fn mesh_chains_with_seeds(
     let seg_bvh = SegBvh2::build(chains, chain_owner);
     let fill_vert_cap = mp.max_cells.map(|mc| n_chain_verts.saturating_add(mc));
     if !fills.is_empty() || !gap_seeds.is_empty() {
-        let mut octave_grid = OctaveFillGrid::new(lcell, h_fine_min, fills, gap_seeds.iter().map(|&(_, d)| d));
+        let mut octave_grid =
+            OctaveFillGrid::new(lcell, h_fine_min, fills, gap_seeds.iter().map(|&(_, d)| d));
         // Deterministic gap-centerline seed vertices first so direct cross-gap triangles cannot form
         for &(p_mid, d_gap) in gap_seeds {
             if fill_vert_cap.is_some_and(|cap| cdt.num_vertices() >= cap) {
@@ -540,99 +592,100 @@ pub(crate) fn mesh_chains_with_seeds(
 
     // FR-28: Cross-terminal bridging triangle audit & deterministic edge splitting + localized quality fallback
     let mut bridging_splits_total = 0usize;
-    let audit_and_split_bridging =
-        |cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
-         dielectric_domains: &HashSet<i32>|
-         -> usize {
-            if chain_owner.is_empty() || dielectric_domains.is_empty() {
-                return 0;
-            }
-            let owner_tol = (1e-6 * scale).max(1e-12);
-            let mut total_inserted = 0usize;
-            let mut cand_idxs: Vec<usize> = Vec::new();
-            for _pass in 0..3 {
-                let nv = cdt.num_vertices();
-                let mut on_constraint = vec![false; nv];
-                for e in cdt.undirected_edges() {
-                    if e.is_constraint_edge() {
-                        let [va, vb] = e.vertices();
-                        on_constraint[va.fix().index()] = true;
-                        on_constraint[vb.fix().index()] = true;
-                    }
-                }
-                let mut v_owners: Vec<Vec<u32>> = vec![Vec::new(); nv];
-                for vi in 0..nv {
-                    if !on_constraint[vi] {
-                        continue;
-                    }
-                    let vp = cdt.vertex(spade::handles::FixedVertexHandle::from_index(vi)).position();
-                    let p_phys = den([vp.x, vp.y]);
-                    seg_bvh.candidates_within(p_phys, owner_tol, &mut cand_idxs);
-                    for &si in &cand_idxs {
-                        let s = &seg_bvh.segs[si];
-                        if s.owner > 0
-                            && dist_point_segment(p_phys, s.a, s.b) <= owner_tol
-                            && !v_owners[vi].contains(&s.owner)
-                        {
-                            v_owners[vi].push(s.owner);
-                        }
-                    }
-                }
-                let owners_disjoint = |a: &[u32], b: &[u32]| -> bool {
-                    !a.is_empty() && !b.is_empty() && a.iter().all(|oa| !b.contains(oa))
-                };
-                let mut bridging_edges: Vec<(u64, usize, usize, [f64; 2], f64)> = Vec::new();
-                let mut seen_edges: HashSet<(usize, usize)> = HashSet::new();
-                for f in cdt.inner_faces() {
-                    let [va, vb, vc] = f.vertices();
-                    let (pa, pb, pc) = (va.position(), vb.position(), vc.position());
-                    let cen = den([(pa.x + pb.x + pc.x) / 3.0, (pa.y + pb.y + pc.y) / 3.0]);
-                    if !domain_at(cen).is_some_and(|dom| dielectric_domains.contains(&dom)) {
-                        continue;
-                    }
-                    // Audit every unconstrained edge of a dielectric gap triangle that directly connects
-                    // two distinct non-outer sheet terminals across the gap (prevents both 0-interior-vertex
-                    // bridging triangles AND direct terminal-to-terminal diagonal edges across narrow gaps).
-                    for de in f.adjacent_edges() {
-                        if de.is_constraint_edge() {
-                            continue;
-                        }
-                        let u = de.from().fix().index();
-                        let v = de.to().fix().index();
-                        if !owners_disjoint(&v_owners[u], &v_owners[v]) {
-                            continue;
-                        }
-                        let (lo_v, hi_v) = (u.min(v), u.max(v));
-                        if !seen_edges.insert((lo_v, hi_v)) {
-                            continue;
-                        }
-                        let pu = den([de.from().position().x, de.from().position().y]);
-                        let pv = den([de.to().position().x, de.to().position().y]);
-                        let len = (pv[0] - pu[0]).hypot(pv[1] - pu[1]);
-                        let mid = [0.5 * (pu[0] + pv[0]), 0.5 * (pu[1] + pv[1])];
-                        bridging_edges.push((len.to_bits(), lo_v, hi_v, mid, len));
-                    }
-                }
-                if bridging_edges.is_empty() {
-                    break;
-                }
-                bridging_edges.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-                let mut inserted_this_pass = 0usize;
-                for &(_, _, _, mid, len) in &bridging_edges {
-                    if domain_at(mid).is_some() && !seg_bvh.any_within(mid, 0.12 * len) {
-                        let pn = nrm(mid);
-                        if cdt.insert(Point2::new(pn[0], pn[1])).is_ok() {
-                            inserted_this_pass += 1;
-                            total_inserted += 1;
-                        }
-                    }
-                }
-                if inserted_this_pass == 0 {
-                    break;
+    let audit_and_split_bridging = |cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
+                                    dielectric_domains: &HashSet<i32>|
+     -> usize {
+        if chain_owner.is_empty() || dielectric_domains.is_empty() {
+            return 0;
+        }
+        let owner_tol = (1e-6 * scale).max(1e-12);
+        let mut total_inserted = 0usize;
+        let mut cand_idxs: Vec<usize> = Vec::new();
+        for _pass in 0..3 {
+            let nv = cdt.num_vertices();
+            let mut on_constraint = vec![false; nv];
+            for e in cdt.undirected_edges() {
+                if e.is_constraint_edge() {
+                    let [va, vb] = e.vertices();
+                    on_constraint[va.fix().index()] = true;
+                    on_constraint[vb.fix().index()] = true;
                 }
             }
-            total_inserted
-        };
+            let mut v_owners: Vec<Vec<u32>> = vec![Vec::new(); nv];
+            for vi in 0..nv {
+                if !on_constraint[vi] {
+                    continue;
+                }
+                let vp = cdt
+                    .vertex(spade::handles::FixedVertexHandle::from_index(vi))
+                    .position();
+                let p_phys = den([vp.x, vp.y]);
+                seg_bvh.candidates_within(p_phys, owner_tol, &mut cand_idxs);
+                for &si in &cand_idxs {
+                    let s = &seg_bvh.segs[si];
+                    if s.owner > 0
+                        && dist_point_segment(p_phys, s.a, s.b) <= owner_tol
+                        && !v_owners[vi].contains(&s.owner)
+                    {
+                        v_owners[vi].push(s.owner);
+                    }
+                }
+            }
+            let owners_disjoint = |a: &[u32], b: &[u32]| -> bool {
+                !a.is_empty() && !b.is_empty() && a.iter().all(|oa| !b.contains(oa))
+            };
+            let mut bridging_edges: Vec<(u64, usize, usize, [f64; 2], f64)> = Vec::new();
+            let mut seen_edges: HashSet<(usize, usize)> = HashSet::new();
+            for f in cdt.inner_faces() {
+                let [va, vb, vc] = f.vertices();
+                let (pa, pb, pc) = (va.position(), vb.position(), vc.position());
+                let cen = den([(pa.x + pb.x + pc.x) / 3.0, (pa.y + pb.y + pc.y) / 3.0]);
+                if !domain_at(cen).is_some_and(|dom| dielectric_domains.contains(&dom)) {
+                    continue;
+                }
+                // Audit every unconstrained edge of a dielectric gap triangle that directly connects
+                // two distinct non-outer sheet terminals across the gap (prevents both 0-interior-vertex
+                // bridging triangles AND direct terminal-to-terminal diagonal edges across narrow gaps).
+                for de in f.adjacent_edges() {
+                    if de.is_constraint_edge() {
+                        continue;
+                    }
+                    let u = de.from().fix().index();
+                    let v = de.to().fix().index();
+                    if !owners_disjoint(&v_owners[u], &v_owners[v]) {
+                        continue;
+                    }
+                    let (lo_v, hi_v) = (u.min(v), u.max(v));
+                    if !seen_edges.insert((lo_v, hi_v)) {
+                        continue;
+                    }
+                    let pu = den([de.from().position().x, de.from().position().y]);
+                    let pv = den([de.to().position().x, de.to().position().y]);
+                    let len = (pv[0] - pu[0]).hypot(pv[1] - pu[1]);
+                    let mid = [0.5 * (pu[0] + pv[0]), 0.5 * (pu[1] + pv[1])];
+                    bridging_edges.push((len.to_bits(), lo_v, hi_v, mid, len));
+                }
+            }
+            if bridging_edges.is_empty() {
+                break;
+            }
+            bridging_edges.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let mut inserted_this_pass = 0usize;
+            for &(_, _, _, mid, len) in &bridging_edges {
+                if domain_at(mid).is_some() && !seg_bvh.any_within(mid, 0.12 * len) {
+                    let pn = nrm(mid);
+                    if cdt.insert(Point2::new(pn[0], pn[1])).is_ok() {
+                        inserted_this_pass += 1;
+                        total_inserted += 1;
+                    }
+                }
+            }
+            if inserted_this_pass == 0 {
+                break;
+            }
+        }
+        total_inserted
+    };
 
     if let Some(ex) = extras {
         bridging_splits_total += audit_and_split_bridging(&mut cdt, ex.dielectric_domains);
@@ -730,15 +783,21 @@ pub(crate) fn mesh_chains_with_seeds(
                 if !is_c {
                     continue;
                 }
-                let vp = cdt.vertex(spade::handles::FixedVertexHandle::from_index(vi)).position();
+                let vp = cdt
+                    .vertex(spade::handles::FixedVertexHandle::from_index(vi))
+                    .position();
                 let pn = [vp.x, vp.y];
                 let p_phys = den(pn);
                 seg_bvh.candidates_within(p_phys, part_tol_phys, &mut cand_segs);
                 for &si in &cand_segs {
                     let s = &seg_bvh.segs[si];
-                    if active_parts.contains(&s.part) && dist_point_segment(p_phys, s.a, s.b) <= part_tol_phys {
+                    if active_parts.contains(&s.part)
+                        && dist_point_segment(p_phys, s.a, s.b) <= part_tol_phys
+                    {
                         let list = pts_by_part.entry(s.part).or_default();
-                        if !list.iter().any(|q| (q[0] - pn[0]).powi(2) + (q[1] - pn[1]).powi(2) <= pair_tol_nrm2) {
+                        if !list.iter().any(|q| {
+                            (q[0] - pn[0]).powi(2) + (q[1] - pn[1]).powi(2) <= pair_tol_nrm2
+                        }) {
                             list.push(pn);
                         }
                     }
@@ -752,14 +811,17 @@ pub(crate) fn mesh_chains_with_seeds(
                     for &ps in src_pts {
                         let want = [ps[0] + shift_nrm[0], ps[1] + shift_nrm[1]];
                         let exists = dst_pts.is_some_and(|dp| {
-                            dp.iter().any(|q| (q[0] - want[0]).powi(2) + (q[1] - want[1]).powi(2) <= pair_tol_nrm2)
+                            dp.iter().any(|q| {
+                                (q[0] - want[0]).powi(2) + (q[1] - want[1]).powi(2) <= pair_tol_nrm2
+                            })
                         });
                         if !exists {
                             let want_phys = den(want);
                             seg_bvh.candidates_within(want_phys, part_tol_phys, &mut cand_segs);
                             if cand_segs.iter().any(|&si| {
                                 let s = &seg_bvh.segs[si];
-                                s.part == pe.dst_part && dist_point_segment(want_phys, s.a, s.b) <= part_tol_phys
+                                s.part == pe.dst_part
+                                    && dist_point_segment(want_phys, s.a, s.b) <= part_tol_phys
                             }) {
                                 missing.push((pe.dst_part, want));
                             }
@@ -771,14 +833,17 @@ pub(crate) fn mesh_chains_with_seeds(
                     for &pd in dst_pts {
                         let want = [pd[0] - shift_nrm[0], pd[1] - shift_nrm[1]];
                         let exists = src_pts.is_some_and(|sp| {
-                            sp.iter().any(|q| (q[0] - want[0]).powi(2) + (q[1] - want[1]).powi(2) <= pair_tol_nrm2)
+                            sp.iter().any(|q| {
+                                (q[0] - want[0]).powi(2) + (q[1] - want[1]).powi(2) <= pair_tol_nrm2
+                            })
                         });
                         if !exists {
                             let want_phys = den(want);
                             seg_bvh.candidates_within(want_phys, part_tol_phys, &mut cand_segs);
                             if cand_segs.iter().any(|&si| {
                                 let s = &seg_bvh.segs[si];
-                                s.part == pe.src_part && dist_point_segment(want_phys, s.a, s.b) <= part_tol_phys
+                                s.part == pe.src_part
+                                    && dist_point_segment(want_phys, s.a, s.b) <= part_tol_phys
                             }) {
                                 missing.push((pe.src_part, want));
                             }
@@ -797,7 +862,10 @@ pub(crate) fn mesh_chains_with_seeds(
             });
             let mut deduped: Vec<[f64; 2]> = Vec::with_capacity(missing.len());
             for &(_, p) in &missing {
-                if !deduped.iter().any(|q| (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) <= pair_tol_nrm2) {
+                if !deduped
+                    .iter()
+                    .any(|q| (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) <= pair_tol_nrm2)
+                {
                     deduped.push(p);
                 }
             }
@@ -859,7 +927,9 @@ pub(crate) fn mesh_chains_with_seeds(
     let weld_tol2 = weld_tol * weld_tol;
     let vpos: Vec<[f64; 2]> = (0..nvert)
         .map(|i| {
-            let p = cdt.vertex(spade::handles::FixedVertexHandle::from_index(i)).position();
+            let p = cdt
+                .vertex(spade::handles::FixedVertexHandle::from_index(i))
+                .position();
             [p.x, p.y]
         })
         .collect();
@@ -909,14 +979,20 @@ pub(crate) fn mesh_chains_with_seeds(
     let mut caps: Vec<(u32, u32, u32)> = vec![];
     for f in cdt.inner_faces() {
         let [a, b, c] = f.vertices();
-        let (ia, ib, ic) = (canon[a.fix().index()], canon[b.fix().index()], canon[c.fix().index()]);
+        let (ia, ib, ic) = (
+            canon[a.fix().index()],
+            canon[b.fix().index()],
+            canon[c.fix().index()],
+        );
         if ia == ib || ib == ic || ia == ic {
             continue;
         }
         let pos = [vpos[ia], vpos[ib], vpos[ic]];
         // a face whose vertices are collinear to rounding is not a cell: Ruppert refinement can split a
         // boundary edge at a point a rounding error off the line, leaving such a sliver outside the shapes
-        let area2 = ((pos[1][0] - pos[0][0]) * (pos[2][1] - pos[0][1]) - (pos[2][0] - pos[0][0]) * (pos[1][1] - pos[0][1])).abs();
+        let area2 = ((pos[1][0] - pos[0][0]) * (pos[2][1] - pos[0][1])
+            - (pos[2][0] - pos[0][0]) * (pos[1][1] - pos[0][1]))
+            .abs();
         let l2 = [
             (pos[0][0] - pos[1][0]).powi(2) + (pos[0][1] - pos[1][1]).powi(2),
             (pos[1][0] - pos[2][0]).powi(2) + (pos[1][1] - pos[2][1]).powi(2),
@@ -935,7 +1011,10 @@ pub(crate) fn mesh_chains_with_seeds(
             caps.push((verts[k], verts[(k + 1) % 3], verts[(k + 2) % 3]));
             continue;
         }
-        let cen = den([(pos[0][0] + pos[1][0] + pos[2][0]) / 3.0, (pos[0][1] + pos[1][1] + pos[2][1]) / 3.0]);
+        let cen = den([
+            (pos[0][0] + pos[1][0] + pos[2][0]) / 3.0,
+            (pos[0][1] + pos[1][1] + pos[2][1]) / 3.0,
+        ]);
         if let Some(domain) = domain_at(cen) {
             cells.extend_from_slice(&[ia as u32, ib as u32, ic as u32]);
             cell_labels.push(domain);
@@ -990,11 +1069,20 @@ pub(crate) fn mesh_chains_with_seeds(
                             }
                         }
                         let e_pm = (p.min(m), p.max(m));
-                        e_info.entry(e_pm).and_modify(|e| e.0 += 1).or_insert((1, ci));
+                        e_info
+                            .entry(e_pm)
+                            .and_modify(|e| e.0 += 1)
+                            .or_insert((1, ci));
                         let e_mq = (m.min(q), m.max(q));
-                        e_info.entry(e_mq).and_modify(|e| e.0 += 1).or_insert((1, new_ci));
+                        e_info
+                            .entry(e_mq)
+                            .and_modify(|e| e.0 += 1)
+                            .or_insert((1, new_ci));
                         let e_dm = (d.min(m), d.max(m));
-                        e_info.entry(e_dm).and_modify(|e| e.0 += 2).or_insert((2, new_ci));
+                        e_info
+                            .entry(e_dm)
+                            .and_modify(|e| e.0 += 2)
+                            .or_insert((2, new_ci));
                         cap_healed[ci_cap] = true;
                         healed_caps += 1;
                         any = true;
@@ -1071,7 +1159,9 @@ pub(crate) fn mesh_chains_with_seeds(
     let mut points: Vec<f64> = vec![];
     for v in cells.iter_mut() {
         if used[*v as usize] == u32::MAX {
-            let p = cdt.vertex(spade::handles::FixedVertexHandle::from_index(*v as usize)).position();
+            let p = cdt
+                .vertex(spade::handles::FixedVertexHandle::from_index(*v as usize))
+                .position();
             used[*v as usize] = (points.len() / 2) as u32;
             let pd = den([p.x, p.y]);
             points.extend_from_slice(&pd);
@@ -1085,7 +1175,11 @@ pub(crate) fn mesh_chains_with_seeds(
             *edge_count.entry((a.min(b), a.max(b))).or_insert(0) += 1;
         }
     }
-    let mut boundary: Vec<(u32, u32)> = edge_count.iter().filter(|(_, &n)| n == 1).map(|(e, _)| *e).collect();
+    let mut boundary: Vec<(u32, u32)> = edge_count
+        .iter()
+        .filter(|(_, &n)| n == 1)
+        .map(|(e, _)| *e)
+        .collect();
     boundary.sort_unstable();
     let (mut facets, mut facet_labels) = (vec![], vec![]);
     let tol = 1e-6 * scale;
@@ -1101,11 +1195,18 @@ pub(crate) fn mesh_chains_with_seeds(
         for &si in &cand_idxs {
             let s = &seg_bvh.segs[si];
             let d = dist_point_segment(mid, s.a, s.b);
-            if d < search_r && best.is_none_or(|(bd, bp, _)| d < bd - tol || (d <= bd + tol && s.part >= bp)) {
+            if d < search_r
+                && best.is_none_or(|(bd, bp, _)| d < bd - tol || (d <= bd + tol && s.part >= bp))
+            {
                 best = Some((d, s.part, s.label));
             }
         }
-        let lab = best.map(|b| b.2).ok_or_else(|| format!("a boundary edge near ({:.4e}, {:.4e}) belongs to no shape edge", mid[0], mid[1]))?;
+        let lab = best.map(|b| b.2).ok_or_else(|| {
+            format!(
+                "a boundary edge near ({:.4e}, {:.4e}) belongs to no shape edge",
+                mid[0], mid[1]
+            )
+        })?;
         facets.extend_from_slice(&[a, b]);
         facet_labels.push(lab);
     }
@@ -1179,8 +1280,11 @@ pub type RemappedLayer = (Layer, std::collections::BTreeMap<i32, i32>);
 /// neighbours always match. The side walls keep the 2D boundary numbers, the end at `y0` is `nb + 1` and the far end `nb + 2`, with `nb` the
 /// largest 2D boundary number. The domain offsets of the layers are added to the cells' domain numbers.
 pub fn extrude_y(m2: &SimplexMesh, layers: &[Layer], y0: f64) -> Result<SimplexMesh, String> {
-    let mapped: Vec<RemappedLayer> =
-        layers.iter().cloned().map(|l| (l, std::collections::BTreeMap::new())).collect();
+    let mapped: Vec<RemappedLayer> = layers
+        .iter()
+        .cloned()
+        .map(|l| (l, std::collections::BTreeMap::new()))
+        .collect();
     extrude_y_with_remap(m2, &mapped, y0)
 }
 
@@ -1256,8 +1360,7 @@ fn extrude_with(
         [points[i], points[i + 1], points[i + 2]]
     };
     let det3 = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| -> f64 {
-        a[0] * (b[1] * c[2] - b[2] * c[1])
-            - a[1] * (b[0] * c[2] - b[2] * c[0])
+        a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
             + a[2] * (b[0] * c[1] - b[1] * c[0])
     };
     let sub3 = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
@@ -1270,7 +1373,10 @@ fn extrude_with(
             let (t0, t1, t2) = (id(v[0], k + 1), id(v[1], k + 1), id(v[2], k + 1));
             let (l, remap) = &layers[layer_of_slab[k]];
             let base = m2.cell_labels[c];
-            let dom = l.fill.or_else(|| remap.get(&base).copied()).unwrap_or(base + l.domain_offset);
+            let dom = l
+                .fill
+                .or_else(|| remap.get(&base).copied())
+                .unwrap_or(base + l.domain_offset);
             for mut tet in [[b0, b1, b2, t2], [b0, b1, t1, t2], [b0, t0, t1, t2]] {
                 let (p0, p1, p2, p3) = (pt3(tet[0]), pt3(tet[1]), pt3(tet[2]), pt3(tet[3]));
                 if det3(sub3(p1, p0), sub3(p2, p0), sub3(p3, p0)) < 0.0 {
@@ -1316,7 +1422,16 @@ pub fn sweep_model_3d(
     sizes: &crate::meshing::geomdrive3::Sizes3,
     layers: &[RemappedLayer],
 ) -> Result<SimplexMesh, String> {
-    sweep_model_3d_axis(ev, labels, h_global, max_dev, min_angle_deg, sizes, layers, geom::model::Axis::Y)
+    sweep_model_3d_axis(
+        ev,
+        labels,
+        h_global,
+        max_dev,
+        min_angle_deg,
+        sizes,
+        layers,
+        geom::model::Axis::Y,
+    )
 }
 
 /// Sweeps a 3D `geom` model along `axis` (`X`, `Y`, or `Z`) through `layers`: extracts the combined 2D cross-section
@@ -1366,7 +1481,11 @@ pub fn sweep_model_3d_axis(
         .filter(|&r| dom.is_meshed(r as u32))
         .map(|r| ev.regions()[r].bbox.lo[asw])
         .fold(f64::INFINITY, f64::min);
-    let sweep_start = if sweep_start.is_finite() { sweep_start } else { ev.bounds().lo[asw] };
+    let sweep_start = if sweep_start.is_finite() {
+        sweep_start
+    } else {
+        ev.bounds().lo[asw]
+    };
 
     let max_tets = effective_max_extrusion_tets();
     let total_slabs_u128 = layers
@@ -1454,16 +1573,27 @@ pub fn sweep_model_3d_axis(
                         && (db[0] - tb[0]).hypot(db[1] - tb[1]) <= pair_tol;
                     let rev = (da[0] - tb[0]).hypot(da[1] - tb[1]) <= pair_tol
                         && (db[0] - ta[0]).hypot(db[1] - ta[1]) <= pair_tol;
-                    if (fwd || rev) && (dm[0] - tm[0]).hypot(dm[1] - tm[1]) <= 4.0 * h_global.max(pair_tol) {
+                    if (fwd || rev)
+                        && (dm[0] - tm[0]).hypot(dm[1] - tm[1]) <= 4.0 * h_global.max(pair_tol)
+                    {
                         let eh_min = {
                             let ls = (sb[0] - sa[0]).hypot(sb[1] - sa[1]);
                             let ns = (chains[si].pts.len() - 1).max(chains[di].pts.len() - 1);
                             if ns > chains[si].pts.len() - 1 && ls > tol {
                                 // Destination asked for finer sampling: adopt destination count on source first
                                 let mut rev_pts: Vec<[f64; 2]> = if rev {
-                                    chains[di].pts.iter().rev().map(|p| [p[0] - s2[0], p[1] - s2[1]]).collect()
+                                    chains[di]
+                                        .pts
+                                        .iter()
+                                        .rev()
+                                        .map(|p| [p[0] - s2[0], p[1] - s2[1]])
+                                        .collect()
                                 } else {
-                                    chains[di].pts.iter().map(|p| [p[0] - s2[0], p[1] - s2[1]]).collect()
+                                    chains[di]
+                                        .pts
+                                        .iter()
+                                        .map(|p| [p[0] - s2[0], p[1] - s2[1]])
+                                        .collect()
                                 };
                                 let last_s = rev_pts.len() - 1;
                                 rev_pts[0] = sa;
@@ -1474,9 +1604,18 @@ pub fn sweep_model_3d_axis(
                         };
                         let _ = eh_min;
                         let mut new_dst: Vec<[f64; 2]> = if rev {
-                            chains[si].pts.iter().rev().map(|p| [p[0] + s2[0], p[1] + s2[1]]).collect()
+                            chains[si]
+                                .pts
+                                .iter()
+                                .rev()
+                                .map(|p| [p[0] + s2[0], p[1] + s2[1]])
+                                .collect()
                         } else {
-                            chains[si].pts.iter().map(|p| [p[0] + s2[0], p[1] + s2[1]]).collect()
+                            chains[si]
+                                .pts
+                                .iter()
+                                .map(|p| [p[0] + s2[0], p[1] + s2[1]])
+                                .collect()
                         };
                         let last_d = new_dst.len() - 1;
                         new_dst[0] = da;
@@ -1526,14 +1665,30 @@ pub fn sweep_model_3d_axis(
                 .fold(h_global, f64::min);
             edge_h[ei] = eh;
             let mut pts: Vec<[f64; 2]> = ov
-                .discretize_edge(ei as u32, DiscretizeOpts { max_dev: md, max_len: eh })
+                .discretize_edge(
+                    ei as u32,
+                    DiscretizeOpts {
+                        max_dev: md,
+                        max_len: eh,
+                    },
+                )
                 .into_iter()
                 .map(|(_, p)| [p[0], p[1]])
                 .collect();
             let last = pts.len() - 1;
-            pts[0] = [ov.vertices[ed.v0 as usize].p[0], ov.vertices[ed.v0 as usize].p[1]];
-            pts[last] = [ov.vertices[ed.v1 as usize].p[0], ov.vertices[ed.v1 as usize].p[1]];
-            chains.push(Chain { pts, label: (ei + 1) as i32, part: ei });
+            pts[0] = [
+                ov.vertices[ed.v0 as usize].p[0],
+                ov.vertices[ed.v0 as usize].p[1],
+            ];
+            pts[last] = [
+                ov.vertices[ed.v1 as usize].p[0],
+                ov.vertices[ed.v1 as usize].p[1],
+            ];
+            chains.push(Chain {
+                pts,
+                label: (ei + 1) as i32,
+                part: ei,
+            });
         }
         let mut ov_bb = geom::math::Aabb::EMPTY;
         for r in &ov.regions {
@@ -1552,7 +1707,12 @@ pub fn sweep_model_3d_axis(
             })
             .collect();
         let periodic_edges = sync_periodic_chains(&mut chains);
-        let h_fine_min = cell_h.iter().copied().chain(edge_h).fold(h_global, f64::min).max(1e-12 * h_global);
+        let h_fine_min = cell_h
+            .iter()
+            .copied()
+            .chain(edge_h)
+            .fold(h_global, f64::min)
+            .max(1e-12 * h_global);
         mesh_chains(
             &chains,
             &fills,
@@ -1605,7 +1765,10 @@ pub fn sweep_model_3d_axis(
         vs.dedup_by(|a, b| (*a - *b).abs() <= tol);
         if us.len() < 2 || vs.len() < 2 {
             let names = ["x", "y", "z"];
-            return Err(format!("the 3D model has no ({}, {}) cross-section extent", names[au], names[av]));
+            return Err(format!(
+                "the 3D model has no ({}, {}) cross-section extent",
+                names[au], names[av]
+            ));
         }
         let (nu, nv) = (us.len() - 1, vs.len() - 1);
         let mut sig: Vec<Vec<Vec<Option<u32>>>> = vec![vec![Vec::new(); nv]; nu];
@@ -1615,9 +1778,17 @@ pub fn sweep_model_3d_axis(
             let cu = 0.5 * (us[iu] + us[iu + 1]);
             for iv in 0..nv {
                 let cv = 0.5 * (vs[iv] + vs[iv + 1]);
-                let s: Vec<Option<u32>> = sample_coords.iter().map(|&sample_coord| dom.region_at(place(cu, cv, sample_coord))).collect();
+                let s: Vec<Option<u32>> = sample_coords
+                    .iter()
+                    .map(|&sample_coord| dom.region_at(place(cu, cv, sample_coord)))
+                    .collect();
                 let mut act = s.iter().any(|r| r.is_some());
-                if !act && has_any_fill && sample_coords.iter().any(|&sample_coord| ev.classify(place(cu, cv, sample_coord)).is_some()) {
+                if !act
+                    && has_any_fill
+                    && sample_coords
+                        .iter()
+                        .any(|&sample_coord| ev.classify(place(cu, cv, sample_coord)).is_some())
+                {
                     act = true;
                 }
                 let mut h = h_global;
@@ -1746,7 +1917,8 @@ pub fn sweep_model_3d_axis(
     let ntri2 = m2.n_cells();
     let nslab = sweep_planes.len() - 1;
     let _ = checked_extrusion_counts(ntri2, n2, nslab, max_tets)?;
-    let region_of_dom: HashMap<i32, u32> = labels.domains.iter().map(|d| (d.id, d.region)).collect();
+    let region_of_dom: HashMap<i32, u32> =
+        labels.domains.iter().map(|d| (d.id, d.region)).collect();
 
     // Determine active prisms (ti, k) -> (dom_id, eff_region_id)
     let mut prism_info: Vec<Option<(i32, u32)>> = vec![None; nslab * ntri2];
@@ -1756,8 +1928,14 @@ pub fn sweep_model_3d_axis(
         let (l, remap) = &layers[layer_of_slab[k]];
         for ti in 0..ntri2 {
             let tv = m2.cell(ti);
-            let cu = (m2.points[2 * tv[0] as usize] + m2.points[2 * tv[1] as usize] + m2.points[2 * tv[2] as usize]) / 3.0;
-            let cv = (m2.points[2 * tv[0] as usize + 1] + m2.points[2 * tv[1] as usize + 1] + m2.points[2 * tv[2] as usize + 1]) / 3.0;
+            let cu = (m2.points[2 * tv[0] as usize]
+                + m2.points[2 * tv[1] as usize]
+                + m2.points[2 * tv[2] as usize])
+                / 3.0;
+            let cv = (m2.points[2 * tv[0] as usize + 1]
+                + m2.points[2 * tv[1] as usize + 1]
+                + m2.points[2 * tv[2] as usize + 1])
+                / 3.0;
             let p_mid = place(cu, cv, slab_mid);
             let r_raw = dom.region_at(p_mid);
             let info = if let Some(fdom) = l.fill {
@@ -1793,7 +1971,11 @@ pub fn sweep_model_3d_axis(
             if *slot == 0 {
                 *slot = n_pts3;
                 n_pts3 += 1;
-                points.extend_from_slice(&place(m2.points[2 * v2], m2.points[2 * v2 + 1], plane_coord));
+                points.extend_from_slice(&place(
+                    m2.points[2 * v2],
+                    m2.points[2 * v2 + 1],
+                    plane_coord,
+                ));
             }
         }
     }
@@ -1803,7 +1985,8 @@ pub fn sweep_model_3d_axis(
         [points[i], points[i + 1], points[i + 2]]
     };
     let det3 = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| -> f64 {
-        a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+        a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])
     };
     let sub3 = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
 
@@ -1861,7 +2044,9 @@ pub fn sweep_model_3d_axis(
     let mut cell_regions: Vec<u32> = Vec::new();
     for k in 0..nslab {
         for ti in 0..ntri2 {
-            let Some((did, reff)) = prism_info[k * ntri2 + ti] else { continue };
+            let Some((did, reff)) = prism_info[k * ntri2 + ti] else {
+                continue;
+            };
             let mut v = [m2.cell(ti)[0], m2.cell(ti)[1], m2.cell(ti)[2]];
             v.sort_by_key(|&w| dompierre_rank[w as usize]);
             let (b0, b1, b2) = (vid(v[0], k), vid(v[1], k), vid(v[2], k));
@@ -1930,18 +2115,34 @@ pub fn sweep_model_3d_axis(
             let tri = outward(&keyed[i]);
             let r1 = cell_regions[keyed[i].1 as usize];
             let (p0, p1, p2) = (pt3(tri[0]), pt3(tri[1]), pt3(tri[2]));
-            let cen = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
+            let cen = [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ];
             facets.extend_from_slice(&tri);
             facet_labels.push(dom.boundary_label(cen, Some(r1), None));
         } else if j - i == 2 {
             let (c1, c2) = (keyed[i].1 as usize, keyed[i + 1].1 as usize);
             if cell_labels[c1] != cell_labels[c2] {
-                let first = if cell_labels[c1] < cell_labels[c2] { i } else { i + 1 };
+                let first = if cell_labels[c1] < cell_labels[c2] {
+                    i
+                } else {
+                    i + 1
+                };
                 let tri = outward(&keyed[first]);
                 let (r1, r2) = (cell_regions[c1], cell_regions[c2]);
                 let (p0, p1, p2) = (pt3(tri[0]), pt3(tri[1]), pt3(tri[2]));
-                let cen = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
-                let sides = if r1 != r2 { (Some(r1.min(r2)), Some(r1.max(r2))) } else { (Some(r1), None) };
+                let cen = [
+                    (p0[0] + p1[0] + p2[0]) / 3.0,
+                    (p0[1] + p1[1] + p2[1]) / 3.0,
+                    (p0[2] + p1[2] + p2[2]) / 3.0,
+                ];
+                let sides = if r1 != r2 {
+                    (Some(r1.min(r2)), Some(r1.max(r2)))
+                } else {
+                    (Some(r1), None)
+                };
                 facets.extend_from_slice(&tri);
                 facet_labels.push(dom.boundary_label(cen, sides.0, sides.1));
             }
@@ -1983,7 +2184,11 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            chains.push(Chain { pts: subdiv(a, b, 500), label: (i + 1) as i32, part: i });
+            chains.push(Chain {
+                pts: subdiv(a, b, 500),
+                label: (i + 1) as i32,
+                part: i,
+            });
         }
         // Fine inner box [0.499, 0.501]^2
         let (f0, f1) = (0.499, 0.501);
@@ -1996,7 +2201,11 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            chains.push(Chain { pts: subdiv(a, b, 8), label: 10, part: 10 + i });
+            chains.push(Chain {
+                pts: subdiv(a, b, 8),
+                label: 10,
+                part: 10 + i,
+            });
         }
 
         let make = || {
@@ -2044,18 +2253,33 @@ mod tests {
         };
 
         let t0 = std::time::Instant::now();
-        let (m1, rep1) = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(make);
+        let (m1, rep1) = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(make);
         let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert!(
             dt_ms < 250.0,
             "1000:1 octave fill grid + 2000-segment boundary took {dt_ms:.2} ms (limit 250 ms)"
         );
         assert!(rep1.n_init > 2000 && rep1.added_vertices > 0);
-        assert!(rep1.refinement_complete, "Ruppert must complete on 1000:1 fill grid");
-        assert_eq!(rep1.dropped_slivers, 0, "healed_caps={}, dropped={}", rep1.healed_caps, rep1.dropped_slivers);
+        assert!(
+            rep1.refinement_complete,
+            "Ruppert must complete on 1000:1 fill grid"
+        );
+        assert_eq!(
+            rep1.dropped_slivers, 0,
+            "healed_caps={}, dropped={}",
+            rep1.healed_caps, rep1.dropped_slivers
+        );
         assert!(rep1.warnings.is_empty());
 
-        let (m8, _) = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap().install(make);
+        let (m8, _) = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap()
+            .install(make);
         assert_eq!(
             m1.points.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             m8.points.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
@@ -2080,8 +2304,18 @@ mod tests {
     fn assert_bbox(mesh: &SimplexMesh, exp_lo: [f64; 3], exp_hi: [f64; 3]) {
         let (lo, hi) = mesh.bbox();
         for k in 0..3 {
-            assert!((lo[k] - exp_lo[k]).abs() < 1e-12, "lo[{k}]={} != {}", lo[k], exp_lo[k]);
-            assert!((hi[k] - exp_hi[k]).abs() < 1e-12, "hi[{k}]={} != {}", hi[k], exp_hi[k]);
+            assert!(
+                (lo[k] - exp_lo[k]).abs() < 1e-12,
+                "lo[{k}]={} != {}",
+                lo[k],
+                exp_lo[k]
+            );
+            assert!(
+                (hi[k] - exp_hi[k]).abs() < 1e-12,
+                "hi[{k}]={} != {}",
+                hi[k],
+                exp_hi[k]
+            );
         }
     }
 
@@ -2105,9 +2339,33 @@ mod tests {
         let mut remap0 = std::collections::BTreeMap::new();
         remap0.insert(1, 7);
         let layers = vec![
-            (Layer { thickness: 0.5, n: 2, domain_offset: 0, fill: None }, remap0),
-            (Layer { thickness: 0.75, n: 1, domain_offset: 10, fill: None }, std::collections::BTreeMap::new()),
-            (Layer { thickness: 0.25, n: 1, domain_offset: 0, fill: Some(99) }, std::collections::BTreeMap::new()),
+            (
+                Layer {
+                    thickness: 0.5,
+                    n: 2,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                remap0,
+            ),
+            (
+                Layer {
+                    thickness: 0.75,
+                    n: 1,
+                    domain_offset: 10,
+                    fill: None,
+                },
+                std::collections::BTreeMap::new(),
+            ),
+            (
+                Layer {
+                    thickness: 0.25,
+                    n: 1,
+                    domain_offset: 0,
+                    fill: Some(99),
+                },
+                std::collections::BTreeMap::new(),
+            ),
         ];
 
         let sweep_start = -0.5;
@@ -2132,7 +2390,8 @@ mod tests {
         }
 
         let my_alias = extrude_y_with_remap(&m2, &layers, sweep_start).unwrap();
-        let my_axis = extrude_axis_with_remap(&m2, &layers, sweep_start, geom::model::Axis::Y).unwrap();
+        let my_axis =
+            extrude_axis_with_remap(&m2, &layers, sweep_start, geom::model::Axis::Y).unwrap();
         assert_eq!(my_alias.points, my_axis.points);
         assert_eq!(my_alias.cells, my_axis.cells);
         assert_eq!(my_alias.cell_labels, my_axis.cell_labels);
@@ -2164,9 +2423,33 @@ mod tests {
 
         let sizes = crate::meshing::geomdrive3::Sizes3::default();
         let layers_phys: Vec<RemappedLayer> = vec![
-            (Layer { thickness: 0.3, n: 2, domain_offset: 0, fill: None }, BTreeMap::new()),
-            (Layer { thickness: 0.2, n: 2, domain_offset: 0, fill: None }, BTreeMap::new()),
-            (Layer { thickness: 0.3, n: 2, domain_offset: 0, fill: None }, BTreeMap::new()),
+            (
+                Layer {
+                    thickness: 0.3,
+                    n: 2,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                BTreeMap::new(),
+            ),
+            (
+                Layer {
+                    thickness: 0.2,
+                    n: 2,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                BTreeMap::new(),
+            ),
+            (
+                Layer {
+                    thickness: 0.3,
+                    n: 2,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                BTreeMap::new(),
+            ),
         ];
 
         let mesh = sweep_model_3d_axis(
@@ -2204,7 +2487,10 @@ mod tests {
                 counts.3 += 1;
             }
         }
-        assert!(counts.0 > 0 && counts.1 > 0 && counts.2 > 0 && counts.3 > 0, "counts={counts:?}");
+        assert!(
+            counts.0 > 0 && counts.1 > 0 && counts.2 > 0 && counts.3 > 0,
+            "counts={counts:?}"
+        );
 
         // Verify identical shifted 3D boundary vertex sets on opposite x and y walls
         let quant = |x: f64| (x * 1e9).round() as i64;
@@ -2226,20 +2512,50 @@ mod tests {
         let x_lo_verts = collect_wall(0, -0.5);
         let x_hi_verts = collect_wall(0, 0.5);
         assert!(!x_lo_verts.is_empty());
-        assert_eq!(x_lo_verts, x_hi_verts, "x=-0.5 and x=0.5 boundary vertices must match under periodic shift");
+        assert_eq!(
+            x_lo_verts, x_hi_verts,
+            "x=-0.5 and x=0.5 boundary vertices must match under periodic shift"
+        );
 
         let y_lo_verts = collect_wall(1, -0.4);
         let y_hi_verts = collect_wall(1, 0.4);
         assert!(!y_lo_verts.is_empty());
-        assert_eq!(y_lo_verts, y_hi_verts, "y=-0.4 and y=0.4 boundary vertices must match under periodic shift");
+        assert_eq!(
+            y_lo_verts, y_hi_verts,
+            "y=-0.4 and y=0.4 boundary vertices must match under periodic shift"
+        );
 
         // Also check RemappedLayer (fill + remap + domain_offset) across the 3 Z layers
         let mut mid_remap = BTreeMap::new();
         mid_remap.insert(si_dom, 20);
         let layers_remapped: Vec<RemappedLayer> = vec![
-            (Layer { thickness: 0.3, n: 1, domain_offset: 0, fill: Some(10) }, BTreeMap::new()),
-            (Layer { thickness: 0.2, n: 1, domain_offset: 0, fill: None }, mid_remap),
-            (Layer { thickness: 0.3, n: 1, domain_offset: 30, fill: None }, BTreeMap::new()),
+            (
+                Layer {
+                    thickness: 0.3,
+                    n: 1,
+                    domain_offset: 0,
+                    fill: Some(10),
+                },
+                BTreeMap::new(),
+            ),
+            (
+                Layer {
+                    thickness: 0.2,
+                    n: 1,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                mid_remap,
+            ),
+            (
+                Layer {
+                    thickness: 0.3,
+                    n: 1,
+                    domain_offset: 30,
+                    fill: None,
+                },
+                BTreeMap::new(),
+            ),
         ];
         let mesh_remapped = sweep_model_3d_axis(
             &ev,
@@ -2259,7 +2575,11 @@ mod tests {
             if cen[2] < 0.0 {
                 assert_eq!(dom, 10);
             } else if cen[2] < 0.2 {
-                let expected = if cen[0].abs() < 0.2 && cen[1].abs() < 0.15 { 20 } else { air_dom };
+                let expected = if cen[0].abs() < 0.2 && cen[1].abs() < 0.15 {
+                    20
+                } else {
+                    air_dom
+                };
                 assert_eq!(dom, expected);
             } else {
                 assert_eq!(dom, air_dom + 30);
@@ -2284,9 +2604,33 @@ mod tests {
 
         // Box-only model has ev.complex().axis == 2, so sweeping along Y exercises the fallback grid branch
         let layers_y = vec![
-            (Layer { thickness: 0.2, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
-            (Layer { thickness: 0.2, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
-            (Layer { thickness: 0.2, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
+            (
+                Layer {
+                    thickness: 0.2,
+                    n: 1,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                BTreeMap::new(),
+            ),
+            (
+                Layer {
+                    thickness: 0.2,
+                    n: 1,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                BTreeMap::new(),
+            ),
+            (
+                Layer {
+                    thickness: 0.2,
+                    n: 1,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                BTreeMap::new(),
+            ),
         ];
         let m_y = sweep_model_3d(&ev, &labels, 0.2, None, 25.0, &sizes, &layers_y).unwrap();
         let m_axis_y = sweep_model_3d_axis(
@@ -2305,13 +2649,43 @@ mod tests {
         assert_eq!(m_y.cells, m_axis_y.cells);
         assert_eq!(m_y.cell_labels, m_axis_y.cell_labels);
         assert_bbox(&m_y, [-0.4, -0.3, -0.2], [0.4, 0.3, 0.2]);
-        assert_eq!(m_y.domain_labels(), vec![labels.domain("air").unwrap(), labels.domain("core").unwrap()]);
+        assert_eq!(
+            m_y.domain_labels(),
+            vec![
+                labels.domain("air").unwrap(),
+                labels.domain("core").unwrap()
+            ]
+        );
 
         // Sweeping along X also exercises the fallback grid branch for Axis::X
         let layers_x = vec![
-            (Layer { thickness: 0.25, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
-            (Layer { thickness: 0.3, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
-            (Layer { thickness: 0.25, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
+            (
+                Layer {
+                    thickness: 0.25,
+                    n: 1,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                BTreeMap::new(),
+            ),
+            (
+                Layer {
+                    thickness: 0.3,
+                    n: 1,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                BTreeMap::new(),
+            ),
+            (
+                Layer {
+                    thickness: 0.25,
+                    n: 1,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                BTreeMap::new(),
+            ),
         ];
         let m_x = sweep_model_3d_axis(
             &ev,
@@ -2326,20 +2700,34 @@ mod tests {
         .unwrap();
         m_x.check().unwrap();
         assert_bbox(&m_x, [-0.4, -0.3, -0.2], [0.4, 0.3, 0.2]);
-        assert_eq!(m_x.domain_labels(), vec![labels.domain("air").unwrap(), labels.domain("core").unwrap()]);
+        assert_eq!(
+            m_x.domain_labels(),
+            vec![
+                labels.domain("air").unwrap(),
+                labels.domain("core").unwrap()
+            ]
+        );
     }
 
     #[test]
     fn sec22_extrusion_budget_rejects_overflow_and_cap() {
         assert_eq!(MAX_EXTRUSION_TETS, 60_000_000);
-        assert_eq!(checked_extrusion_counts(100, 60, 10, MAX_EXTRUSION_TETS).unwrap(), 3000);
+        assert_eq!(
+            checked_extrusion_counts(100, 60, 10, MAX_EXTRUSION_TETS).unwrap(),
+            3000
+        );
 
-        let err_cap = checked_extrusion_counts(2_000_000, 1_000_000, 11, MAX_EXTRUSION_TETS).unwrap_err();
+        let err_cap =
+            checked_extrusion_counts(2_000_000, 1_000_000, 11, MAX_EXTRUSION_TETS).unwrap_err();
         assert!(err_cap.contains("MAX_EXTRUSION_TETS"), "got: {err_cap}");
 
         // 64-bit wrapping values like usize::MAX / 2 must be caught via u128/checked_mul before allocating.
-        let err_wrap = checked_extrusion_counts(usize::MAX / 2, 10, 4, MAX_EXTRUSION_TETS).unwrap_err();
-        assert!(err_wrap.contains("overflow") || err_wrap.contains("exceed"), "got: {err_wrap}");
+        let err_wrap =
+            checked_extrusion_counts(usize::MAX / 2, 10, 4, MAX_EXTRUSION_TETS).unwrap_err();
+        assert!(
+            err_wrap.contains("overflow") || err_wrap.contains("exceed"),
+            "got: {err_wrap}"
+        );
     }
 
     #[test]
@@ -2351,14 +2739,32 @@ mod tests {
         // 3 interior split vertices; `periodic_edges` mirrors all 3 splits onto `x = 0` and splits
         // its constraint segments so `match_vertices` succeeds with 5 bijective vertex pairs.
         let chains = vec![
-            Chain { pts: vec![[0.0, 0.0], [0.0, 1.0]], label: 1, part: 0 },
             Chain {
-                pts: vec![[1.0, 0.0], [1.0, 0.17], [1.0, 0.43], [1.0, 0.79], [1.0, 1.0]],
+                pts: vec![[0.0, 0.0], [0.0, 1.0]],
+                label: 1,
+                part: 0,
+            },
+            Chain {
+                pts: vec![
+                    [1.0, 0.0],
+                    [1.0, 0.17],
+                    [1.0, 0.43],
+                    [1.0, 0.79],
+                    [1.0, 1.0],
+                ],
                 label: 2,
                 part: 1,
             },
-            Chain { pts: vec![[0.0, 0.0], [1.0, 0.0]], label: 3, part: 2 },
-            Chain { pts: vec![[0.0, 1.0], [1.0, 1.0]], label: 4, part: 3 },
+            Chain {
+                pts: vec![[0.0, 0.0], [1.0, 0.0]],
+                label: 3,
+                part: 2,
+            },
+            Chain {
+                pts: vec![[0.0, 1.0], [1.0, 1.0]],
+                label: 4,
+                part: 3,
+            },
         ];
         let mp = MeshParams {
             h: 0.5,
@@ -2369,7 +2775,11 @@ mod tests {
             max_steiner_multiplier: None,
             strict_mesh: true,
             max_cells: None,
-            periodic_edges: vec![PeriodicEdge2 { src_part: 0, dst_part: 1, shift: [1.0, 0.0] }],
+            periodic_edges: vec![PeriodicEdge2 {
+                src_part: 0,
+                dst_part: 1,
+                shift: [1.0, 0.0],
+            }],
         };
         let (m, rep) = mesh_chains(&chains, &[], &mp, &|p| {
             (p[0] > 0.0 && p[0] < 1.0 && p[1] > 0.0 && p[1] < 1.0).then_some(1)
@@ -2377,7 +2787,19 @@ mod tests {
         .unwrap();
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
         m.check().unwrap();
-        let matched = match_vertices(&m, &Periodic { source: vec![1], dest: vec![2], phase: 0.0 }).unwrap();
-        assert_eq!(matched.map.len(), 5, "all 3 split vertices must mirror onto x = 0");
+        let matched = match_vertices(
+            &m,
+            &Periodic {
+                source: vec![1],
+                dest: vec![2],
+                phase: 0.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            matched.map.len(),
+            5,
+            "all 3 split vertices must mirror onto x = 0"
+        );
     }
 }

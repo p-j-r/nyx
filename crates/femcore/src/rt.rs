@@ -194,12 +194,18 @@ struct SortedCell {
 type Mat3Pair = ([[f64; 3]; 3], [[f64; 3]; 3]);
 type AffineJacGrads = ([[f64; 3]; 3], f64, [[f64; 3]; 4]);
 
-fn invert_spd_cell_eps(dim: usize, eps: CellPermittivity<'_>, c: usize) -> Result<Mat3Pair, String> {
+fn invert_spd_cell_eps(
+    dim: usize,
+    eps: CellPermittivity<'_>,
+    c: usize,
+) -> Result<Mat3Pair, String> {
     match eps {
         CellPermittivity::Scalar(s) => {
             let e = s[c];
             if !e.is_finite() || e <= 0.0 {
-                return Err(format!("cell {c} has non-positive or non-finite permittivity {e}"));
+                return Err(format!(
+                    "cell {c} has non-positive or non-finite permittivity {e}"
+                ));
             }
             let inv = 1.0 / e;
             let mut fwd = [[0.0; 3]; 3];
@@ -215,7 +221,9 @@ fn invert_spd_cell_eps(dim: usize, eps: CellPermittivity<'_>, c: usize) -> Resul
             for i in 0..dim {
                 for j in 0..dim {
                     if !t[i][j].is_finite() {
-                        return Err(format!("cell {c} has non-finite permittivity tensor entry ({i}, {j})"));
+                        return Err(format!(
+                            "cell {c} has non-finite permittivity tensor entry ({i}, {j})"
+                        ));
                     }
                 }
             }
@@ -223,10 +231,16 @@ fn invert_spd_cell_eps(dim: usize, eps: CellPermittivity<'_>, c: usize) -> Resul
                 let (a00, a01, a11) = (t[0][0], 0.5 * (t[0][1] + t[1][0]), t[1][1]);
                 let det = a00 * a11 - a01 * a01;
                 if a00 <= 0.0 || det <= 0.0 {
-                    return Err(format!("cell {c} 2D permittivity tensor is not positive definite"));
+                    return Err(format!(
+                        "cell {c} 2D permittivity tensor is not positive definite"
+                    ));
                 }
                 let fwd = [[a00, a01, 0.0], [a01, a11, 0.0], [0.0, 0.0, 0.0]];
-                let inv_m = [[a11 / det, -a01 / det, 0.0], [-a01 / det, a00 / det, 0.0], [0.0, 0.0, 0.0]];
+                let inv_m = [
+                    [a11 / det, -a01 / det, 0.0],
+                    [-a01 / det, a00 / det, 0.0],
+                    [0.0, 0.0, 0.0],
+                ];
                 Ok((fwd, inv_m))
             } else {
                 let a00 = t[0][0];
@@ -244,7 +258,9 @@ fn invert_spd_cell_eps(dim: usize, eps: CellPermittivity<'_>, c: usize) -> Resul
                 let c22 = minor2;
                 let det = a00 * c00 + a01 * c01 + a02 * c02;
                 if a00 <= 0.0 || minor2 <= 0.0 || det <= 0.0 {
-                    return Err(format!("cell {c} 3D permittivity tensor is not positive definite"));
+                    return Err(format!(
+                        "cell {c} 3D permittivity tensor is not positive definite"
+                    ));
                 }
                 let fwd = [[a00, a01, a02], [a01, a11, a12], [a02, a12, a22]];
                 let inv_m = [
@@ -306,11 +322,19 @@ fn affine_jacobian_and_grads(dim: usize, pts: &[[f64; 3]; 4]) -> Result<AffineJa
     }
 }
 
-fn build_sorted_cells(mesh: &SimplexMesh, order: usize, eps: CellPermittivity<'_>) -> Result<Vec<SortedCell>, String> {
+fn build_sorted_cells(
+    mesh: &SimplexMesh,
+    order: usize,
+    eps: CellPermittivity<'_>,
+) -> Result<Vec<SortedCell>, String> {
     let d = mesh.dim;
     let nc = mesh.n_cells();
     let nv = mesh.n_points();
-    let cquad_check = if d == 3 && mesh.has_curved() { Some(quad_rule_collapsed(6)) } else { None };
+    let cquad_check = if d == 3 && mesh.has_curved() {
+        Some(quad_rule_collapsed(6))
+    } else {
+        None
+    };
     let mut out = Vec::with_capacity(nc);
 
     for c in 0..nc {
@@ -349,13 +373,15 @@ fn build_sorted_cells(mesh: &SimplexMesh, order: usize, eps: CellPermittivity<'_
             let mut k = 4;
             for i in 0..4 {
                 for j in (i + 1)..4 {
-                    x10[k] = mesh.edge_node(mesh.edge_index(verts[i], verts[j])).unwrap_or_else(|| {
-                        [
-                            0.5 * (pts[i][0] + pts[j][0]),
-                            0.5 * (pts[i][1] + pts[j][1]),
-                            0.5 * (pts[i][2] + pts[j][2]),
-                        ]
-                    });
+                    x10[k] = mesh
+                        .edge_node(mesh.edge_index(verts[i], verts[j]))
+                        .unwrap_or_else(|| {
+                            [
+                                0.5 * (pts[i][0] + pts[j][0]),
+                                0.5 * (pts[i][1] + pts[j][1]),
+                                0.5 * (pts[i][2] + pts[j][2]),
+                            ]
+                        });
                     k += 1;
                 }
             }
@@ -510,8 +536,16 @@ fn eval_cell_face_point(
         // Outward direction matches -grad(lam[opp_slot])!
         let (gq, _) = ct.jacobian(&lam);
         let g_opp = gq[opp_slot];
-        let sign = if cr[0] * g_opp[0] + cr[1] * g_opp[1] + cr[2] * g_opp[2] < 0.0 { 1.0 } else { -1.0 };
-        let n_out = [sign * cr[0] / norm_cr, sign * cr[1] / norm_cr, sign * cr[2] / norm_cr];
+        let sign = if cr[0] * g_opp[0] + cr[1] * g_opp[1] + cr[2] * g_opp[2] < 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let n_out = [
+            sign * cr[0] / norm_cr,
+            sign * cr[1] / norm_cr,
+            sign * cr[2] / norm_cr,
+        ];
         (lam, x_phys, n_out, 0.5 * norm_cr * w_q)
     } else {
         let v0 = sc.verts[face_slots[0]] as usize;
@@ -533,12 +567,19 @@ fn eval_cell_face_point(
             t1[0] * t2[1] - t1[1] * t2[0],
         ];
         let norm_cr = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
-        let sign = if cr[0] * (popp[0] - p0[0]) + cr[1] * (popp[1] - p0[1]) + cr[2] * (popp[2] - p0[2]) < 0.0 {
-            1.0
-        } else {
-            -1.0
-        };
-        let n_out = [sign * cr[0] / norm_cr, sign * cr[1] / norm_cr, sign * cr[2] / norm_cr];
+        let sign =
+            if cr[0] * (popp[0] - p0[0]) + cr[1] * (popp[1] - p0[1]) + cr[2] * (popp[2] - p0[2])
+                < 0.0
+            {
+                1.0
+            } else {
+                -1.0
+            };
+        let n_out = [
+            sign * cr[0] / norm_cr,
+            sign * cr[1] / norm_cr,
+            sign * cr[2] / norm_cr,
+        ];
         (lam, x_phys, n_out, 0.5 * norm_cr * w_q)
     }
 }
@@ -771,7 +812,14 @@ impl PrecomputedRefTab {
             rt_ref_vec.push(rv);
             rt_ref_div.push(rd);
         }
-        Self { w: q.w, lam, lag_val, lag_dlam, rt_ref_vec, rt_ref_div }
+        Self {
+            w: q.w,
+            lam,
+            lag_val,
+            lag_dlam,
+            rt_ref_vec,
+            rt_ref_div,
+        }
     }
 }
 
@@ -786,7 +834,11 @@ fn eval_vh_and_grad(
     q: usize,
     v_pot: &[f64],
 ) -> (f64, [f64; 3]) {
-    let nloc = if order == 1 { dim + 1 } else { (dim + 1) + dim * (dim + 1) / 2 };
+    let nloc = if order == 1 {
+        dim + 1
+    } else {
+        (dim + 1) + dim * (dim + 1) / 2
+    };
     let nv = &tab.lag_val[q];
     let dn = &tab.lag_dlam[q];
     let mut val = 0.0;
@@ -828,7 +880,10 @@ pub fn goal_weighted_cell_eta2(
         let cii = c_ref[i][i].abs();
         for j in i..n_term {
             let cjj = c_ref[j][j].abs();
-            let denom = c_ref[i][j].abs().max(floor * (cii * cjj).sqrt()).max(1.0e-30);
+            let denom = c_ref[i][j]
+                .abs()
+                .max(floor * (cii * cjj).sqrt())
+                .max(1.0e-30);
             weights[i][j] = 1.0 / denom;
         }
     }
@@ -901,10 +956,14 @@ pub fn equilibrate_flux_patches(
 ) -> Result<EquilibratedFluxResult, String> {
     let d = mesh.dim;
     if d != 2 && d != 3 {
-        return Err(format!("RT equilibration supports 2D and 3D meshes, got dim = {d}"));
+        return Err(format!(
+            "RT equilibration supports 2D and 3D meshes, got dim = {d}"
+        ));
     }
     if order != 1 && order != 2 {
-        return Err(format!("RT equilibration supports order = 1 (RT_0) and order = 2 (RT_1), got order = {order}"));
+        return Err(format!(
+            "RT equilibration supports order = 1 (RT_0) and order = 2 (RT_1), got order = {order}"
+        ));
     }
     let nc = mesh.n_cells();
     if nc == 0 {
@@ -920,7 +979,10 @@ pub fn equilibrate_flux_patches(
     }
     if let RobinBoundary::FacetAlpha(a) = robin {
         if a.len() != nf {
-            return Err(format!("robin facet alpha length {} does not match mesh.n_facets() = {nf}", a.len()));
+            return Err(format!(
+                "robin facet alpha length {} does not match mesh.n_facets() = {nf}",
+                a.len()
+            ));
         }
         if a.iter().any(|x| !x.is_finite() || *x < 0.0) {
             return Err("robin facet alpha values must be finite and >= 0".into());
@@ -928,15 +990,22 @@ pub fn equilibrate_flux_patches(
     }
     let n_term = potentials.len();
     if n_term == 0 {
-        return Err("equilibrate_flux_patches requires at least one terminal potential vector".into());
+        return Err(
+            "equilibrate_flux_patches requires at least one terminal potential vector".into(),
+        );
     }
     let ndofs = mesh.n_dofs(order);
     for (j, v) in potentials.iter().enumerate() {
         if v.len() != ndofs {
-            return Err(format!("potential vector {j} has length {}, expected {ndofs}", v.len()));
+            return Err(format!(
+                "potential vector {j} has length {}, expected {ndofs}",
+                v.len()
+            ));
         }
         if v.iter().any(|x| !x.is_finite()) {
-            return Err(format!("potential vector {j} contains NaN or infinite entries"));
+            return Err(format!(
+                "potential vector {j} contains NaN or infinite entries"
+            ));
         }
     }
     let eps_len = match eps {
@@ -944,7 +1013,9 @@ pub fn equilibrate_flux_patches(
         CellPermittivity::Tensor(t) => t.len(),
     };
     if eps_len != nc {
-        return Err(format!("permittivity slice length {eps_len} does not match mesh.n_cells() = {nc}"));
+        return Err(format!(
+            "permittivity slice length {eps_len} does not match mesh.n_cells() = {nc}"
+        ));
     }
     if let Some(cu) = c_upper_override {
         if cu.len() != n_term || cu.iter().any(|r| r.len() != n_term) {
@@ -1002,10 +1073,19 @@ pub fn equilibrate_flux_patches(
                         let (c0, m0) = inc[0];
                         let mut any_pos = false;
                         for (q, mu) in frule.lam.iter().enumerate() {
-                            let (_, xp, n_out, _) = eval_cell_face_point(d, &scells[c0], m0, mu, frule.w[q], &mesh.points);
+                            let (_, xp, n_out, _) = eval_cell_face_point(
+                                d,
+                                &scells[c0],
+                                m0,
+                                mu,
+                                frule.w[q],
+                                &mesh.points,
+                            );
                             let alpha = eval_robin_alpha(robin, f_idx, xp, n_out);
                             if !alpha.is_finite() || alpha < 0.0 {
-                                return Err(format!("non-finite or negative Robin alpha {alpha} on facet {f_idx}"));
+                                return Err(format!(
+                                    "non-finite or negative Robin alpha {alpha} on facet {f_idx}"
+                                ));
                             }
                             if alpha > 0.0 {
                                 any_pos = true;
@@ -1070,13 +1150,19 @@ pub fn equilibrate_flux_patches(
                         continue;
                     }
                     let key = cell_face_key(d, &scells[c_curr].verts, m);
-                    let is_cut = facet_tags.get(&key).is_some_and(|t| t.is_sheet || t.is_dirichlet);
+                    let is_cut = facet_tags
+                        .get(&key)
+                        .is_some_and(|t| t.is_sheet || t.is_dirichlet);
                     if is_cut {
                         continue;
                     }
                     if let Some(inc) = face_to_cells.get(&key) {
                         if inc.len() == 2 {
-                            let other_c = if inc[0].0 == c_curr { inc[1].0 } else { inc[0].0 };
+                            let other_c = if inc[0].0 == c_curr {
+                                inc[1].0
+                            } else {
+                                inc[0].0
+                            };
                             if let Some(other_si) = star_pos_of(other_c) {
                                 if !visited[other_si] {
                                     visited[other_si] = true;
@@ -1100,7 +1186,11 @@ pub fn equilibrate_flux_patches(
                 cell_slot_to_patch[cid][vslot] = (patch_id, loc_ci);
             }
 
-            let init_face = PatchCellFace { dof_offset: usize::MAX, sign: 1.0, robin_facet: None };
+            let init_face = PatchCellFace {
+                dof_offset: usize::MAX,
+                sign: 1.0,
+                robin_facet: None,
+            };
             let mut cell_faces = vec![[init_face; 4]; n_pcells];
             let mut next_dof = 0usize;
             let mut is_open = false;
@@ -1129,19 +1219,31 @@ pub fn equilibrate_flux_patches(
                             o
                         });
                         let sign = if cid == c0 { 1.0 } else { -1.0 };
-                        cell_faces[loc_ci][m] = PatchCellFace { dof_offset: off, sign, robin_facet: None };
+                        cell_faces[loc_ci][m] = PatchCellFace {
+                            dof_offset: off,
+                            sign,
+                            robin_facet: None,
+                        };
                     } else if is_dir_or_sheet {
                         // Unconstrained Dirichlet wall or one side of an interior conductive sheet
                         let off = next_dof;
                         next_dof += n_face_dofs;
                         is_open = true;
-                        cell_faces[loc_ci][m] = PatchCellFace { dof_offset: off, sign: 1.0, robin_facet: None };
+                        cell_faces[loc_ci][m] = PatchCellFace {
+                            dof_offset: off,
+                            sign: 1.0,
+                            robin_facet: None,
+                        };
                     } else if inc.len() == 1 {
                         if let Some(&rob_f) = active_robin_faces.get(&key) {
                             let off = next_dof;
                             next_dof += n_face_dofs;
                             is_open = true;
-                            cell_faces[loc_ci][m] = PatchCellFace { dof_offset: off, sign: 1.0, robin_facet: Some(rob_f) };
+                            cell_faces[loc_ci][m] = PatchCellFace {
+                                dof_offset: off,
+                                sign: 1.0,
+                                robin_facet: Some(rob_f),
+                            };
                         }
                         // else: homogeneous Neumann wall -> dof_offset stays usize::MAX (sigma . n = 0)
                     }
@@ -1183,7 +1285,11 @@ pub fn equilibrate_flux_patches(
     let stride_cell_rhs = (d + 1) * nq_per_cell * n_term;
     let build_cell_rhs = |c: usize| -> Vec<f64> {
         let sc = &scells[c];
-        let tab = if sc.curved.is_some() { tab_curv.as_ref().unwrap() } else { &tab_aff };
+        let tab = if sc.curved.is_some() {
+            tab_curv.as_ref().unwrap()
+        } else {
+            &tab_aff
+        };
         let mut out = vec![0.0; stride_cell_rhs];
         let inv_dp1 = 1.0 / (d + 1) as f64;
 
@@ -1208,7 +1314,8 @@ pub fn equilibrate_flux_patches(
                     out[base] += w_vol * gpsi_dot_dh;
                     if order == 2 {
                         for m in 1..=d {
-                            out[(slot * nq_per_cell + m) * n_term + j] += w_vol * gpsi_dot_dh * (lam[m] - inv_dp1);
+                            out[(slot * nq_per_cell + m) * n_term + j] +=
+                                w_vol * gpsi_dot_dh * (lam[m] - inv_dp1);
                         }
                     }
                 }
@@ -1218,18 +1325,15 @@ pub fn equilibrate_flux_patches(
     };
 
     const RT_CELL_CHUNK: usize = 256;
-    let cell_rhs_vecs: Vec<Vec<f64>> = crate::par::chunk_map(
-        nc.div_ceil(RT_CELL_CHUNK),
-        nt > 1 && nc >= 256,
-        |cid| {
+    let cell_rhs_vecs: Vec<Vec<f64>> =
+        crate::par::chunk_map(nc.div_ceil(RT_CELL_CHUNK), nt > 1 && nc >= 256, |cid| {
             let c0 = cid * RT_CELL_CHUNK;
             let c1 = (c0 + RT_CELL_CHUNK).min(nc);
             (c0..c1).map(build_cell_rhs).collect::<Vec<_>>()
-        },
-    )
-    .into_iter()
-    .flatten()
-    .collect();
+        })
+        .into_iter()
+        .flatten()
+        .collect();
 
     // Assemble patch divergence vectors `patch_g[p]` of shape `(n_pcells * nq_per_cell) x n_term`
     let mut patch_g: Vec<Vec<f64>> = patches
@@ -1369,10 +1473,18 @@ pub fn equilibrate_flux_patches(
         // On closed patches, row 0 (cell 0 constant mode) is redundant because sum_{ci} row_{(ci, 0)} == 0
         // and sum_{ci} g_{(ci, 0)} == 0.
         let drop_row0 = !patch.is_open;
-        let n_q = if drop_row0 { n_q_full.saturating_sub(1) } else { n_q_full };
+        let n_q = if drop_row0 {
+            n_q_full.saturating_sub(1)
+        } else {
+            n_q_full
+        };
         let map_q_row = |full_r: usize| -> Option<usize> {
             if drop_row0 {
-                if full_r == 0 { None } else { Some(full_r - 1) }
+                if full_r == 0 {
+                    None
+                } else {
+                    Some(full_r - 1)
+                }
             } else {
                 Some(full_r)
             }
@@ -1400,7 +1512,11 @@ pub fn equilibrate_flux_patches(
             let cid = patch.cells[loc_ci];
             let vslot = patch.v_slot_in_cell[loc_ci];
             let sc = &scells[cid];
-            let tab = if sc.curved.is_some() { tab_curv.as_ref().unwrap() } else { &tab_aff };
+            let tab = if sc.curved.is_some() {
+                tab_curv.as_ref().unwrap()
+            } else {
+                &tab_aff
+            };
 
             // Build local cell RT basis -> patch active DOF map `(patch_dof, sign)`
             loc_map.fill((usize::MAX, 0.0));
@@ -1477,7 +1593,8 @@ pub fn equilibrate_flux_patches(
                 // Assemble RHS F_p = int psi_v * phi_r . eps^-1 D_h^{(j)} = -int psi_v * phi_r . grad(V_h^{(j)})!
                 // Wait: notice eps^-1 * D_h^{(j)} = eps^-1 * (-eps * grad V_h^{(j)}) = -grad V_h^{(j)} IDENTICALLY!
                 for j in 0..n_term {
-                    let (_, grad_v) = eval_vh_and_grad(d, order, sc, &grad_lam, tab, q, &potentials[j]);
+                    let (_, grad_v) =
+                        eval_vh_and_grad(d, order, sc, &grad_lam, tab, q, &potentials[j]);
                     let target_e = [-psi_v * grad_v[0], -psi_v * grad_v[1], -psi_v * grad_v[2]];
                     for r in 0..nrt {
                         let (gr, sr) = loc_map[r];
@@ -1491,7 +1608,9 @@ pub fn equilibrate_flux_patches(
             // Optional Robin boundary integrals on active `Gamma_inf` faces of cell `cid` containing `v`
             for m in 0..=d {
                 let pf = patch.cell_faces[loc_ci][m];
-                let Some(rob_f) = pf.robin_facet else { continue };
+                let Some(rob_f) = pf.robin_facet else {
+                    continue;
+                };
                 // Find slot position of `vslot` among the `d` vertices of face `m`
                 let mut v_pos_on_face = 0usize;
                 let mut p = 0;
@@ -1528,7 +1647,8 @@ pub fn equilibrate_flux_patches(
                 let n_f_vdofs = if order == 1 { d } else { d + d * (d - 1) / 2 };
 
                 for (fq, mu) in frule.lam.iter().enumerate() {
-                    let (lam_f, xp, n_out, ds_q) = eval_cell_face_point(d, sc, m, mu, frule.w[fq], &mesh.points);
+                    let (lam_f, xp, n_out, ds_q) =
+                        eval_cell_face_point(d, sc, m, mu, frule.w[fq], &mesh.points);
                     let alpha = eval_robin_alpha(robin, rob_f, xp, n_out);
                     if alpha <= 0.0 {
                         continue;
@@ -1541,7 +1661,15 @@ pub fn equilibrate_flux_patches(
                     } else {
                         (sc.j_aff, sc.det_aff)
                     };
-                    eval_rt_piola(d, order, &j_mat, det_q, &lam_f[..=d], &mut phi_vec, &mut phi_div);
+                    eval_rt_piola(
+                        d,
+                        order,
+                        &j_mat,
+                        det_q,
+                        &lam_f[..=d],
+                        &mut phi_vec,
+                        &mut phi_div,
+                    );
 
                     let psi_v_f = mu[v_pos_on_face];
                     for r in 0..nrt {
@@ -1728,7 +1856,11 @@ pub fn equilibrate_flux_patches(
 
     let eval_cell_integrals = |c: usize| -> CellQuadSummary {
         let sc = &scells[c];
-        let tab = if sc.curved.is_some() { tab_curv.as_ref().unwrap() } else { &tab_aff };
+        let tab = if sc.curved.is_some() {
+            tab_curv.as_ref().unwrap()
+        } else {
+            &tab_aff
+        };
         let mut w_flux = vec![0.0; n_term * n_term];
         let mut q_pair = vec![0.0; n_term * n_term];
         let mut c_up = vec![0.0; n_term * n_term];
@@ -1753,7 +1885,15 @@ pub fn equilibrate_flux_patches(
                 (sc.j_aff, sc.det_aff, sc.grad_lam_aff, tab.w[q] * vol)
             };
 
-            eval_rt_piola(d, order, &j_mat, det_q, &lam[..=d], &mut phi_vec, &mut phi_div);
+            eval_rt_piola(
+                d,
+                order,
+                &j_mat,
+                det_q,
+                &lam[..=d],
+                &mut phi_vec,
+                &mut phi_div,
+            );
 
             for j in 0..n_term {
                 let coeffs = &cell_rt_coeffs[j][c_base..c_base + nrt];
@@ -1800,21 +1940,24 @@ pub fn equilibrate_flux_patches(
                 }
             }
         }
-        CellQuadSummary { w_flux, q_pair, c_up, eta2, div2 }
+        CellQuadSummary {
+            w_flux,
+            q_pair,
+            c_up,
+            eta2,
+            div2,
+        }
     };
 
-    let cell_summaries: Vec<CellQuadSummary> = crate::par::chunk_map(
-        nc.div_ceil(RT_CELL_CHUNK),
-        nt > 1 && nc >= 256,
-        |cid| {
+    let cell_summaries: Vec<CellQuadSummary> =
+        crate::par::chunk_map(nc.div_ceil(RT_CELL_CHUNK), nt > 1 && nc >= 256, |cid| {
             let c0 = cid * RT_CELL_CHUNK;
             let c1 = (c0 + RT_CELL_CHUNK).min(nc);
             (c0..c1).map(eval_cell_integrals).collect::<Vec<_>>()
-        },
-    )
-    .into_iter()
-    .flatten()
-    .collect();
+        })
+        .into_iter()
+        .flatten()
+        .collect();
 
     let mut w_flux_matrix = vec![vec![0.0; n_term]; n_term];
     let mut q_pairing_matrix = vec![vec![0.0; n_term]; n_term];
@@ -1869,7 +2012,8 @@ pub fn equilibrate_flux_patches(
             }
 
             for (fq, mu) in frule.lam.iter().enumerate() {
-                let (lam_f, xp, n_out, ds_q) = eval_cell_face_point(d, sc, m0, mu, frule.w[fq], &mesh.points);
+                let (lam_f, xp, n_out, ds_q) =
+                    eval_cell_face_point(d, sc, m0, mu, frule.w[fq], &mesh.points);
                 let alpha = eval_robin_alpha(robin, rob_f, xp, n_out);
                 if alpha <= 0.0 {
                     continue;
@@ -1882,7 +2026,15 @@ pub fn equilibrate_flux_patches(
                 } else {
                     (sc.j_aff, sc.det_aff)
                 };
-                eval_rt_piola(d, order, &j_mat, det_q, &lam_f[..=d], &mut phi_vec, &mut phi_div);
+                eval_rt_piola(
+                    d,
+                    order,
+                    &j_mat,
+                    det_q,
+                    &lam_f[..=d],
+                    &mut phi_vec,
+                    &mut phi_div,
+                );
 
                 let mut dn_vals = vec![0.0; n_term];
                 let mut vh_vals = vec![0.0; n_term];
@@ -1988,7 +2140,10 @@ pub fn equilibrate_flux_patches(
         }
     }
 
-    let max_div_l2 = div_l2_sq.iter().map(|x| x.max(0.0).sqrt()).fold(0.0_f64, f64::max);
+    let max_div_l2 = div_l2_sq
+        .iter()
+        .map(|x| x.max(0.0).sqrt())
+        .fold(0.0_f64, f64::max);
     let cell_eta2 = goal_weighted_cell_eta2(&terminal_cell_eta2, &c_mid_matrix, 1.0e-3);
 
     Ok(EquilibratedFluxResult {
@@ -2039,13 +2194,15 @@ impl EquilibratedFluxResult {
             let mut k = 4;
             for i in 0..4 {
                 for j in (i + 1)..4 {
-                    x10[k] = mesh.edge_node(mesh.edge_index(verts[i], verts[j])).unwrap_or_else(|| {
-                        [
-                            0.5 * (pts[i][0] + pts[j][0]),
-                            0.5 * (pts[i][1] + pts[j][1]),
-                            0.5 * (pts[i][2] + pts[j][2]),
-                        ]
-                    });
+                    x10[k] = mesh
+                        .edge_node(mesh.edge_index(verts[i], verts[j]))
+                        .unwrap_or_else(|| {
+                            [
+                                0.5 * (pts[i][0] + pts[j][0]),
+                                0.5 * (pts[i][1] + pts[j][1]),
+                                0.5 * (pts[i][2] + pts[j][2]),
+                            ]
+                        });
                     k += 1;
                 }
             }
@@ -2060,7 +2217,15 @@ impl EquilibratedFluxResult {
         let nrt = rt_nloc(d, self.order);
         let mut phi_vec = vec![[0.0; 3]; nrt];
         let mut phi_div = vec![0.0; nrt];
-        eval_rt_piola(d, self.order, &j_mat, det_j, sorted_lam, &mut phi_vec, &mut phi_div);
+        eval_rt_piola(
+            d,
+            self.order,
+            &j_mat,
+            det_j,
+            sorted_lam,
+            &mut phi_vec,
+            &mut phi_div,
+        );
         let coeffs = &self.cell_rt_coeffs[terminal][cell * nrt..(cell + 1) * nrt];
         let mut dt = [0.0; 3];
         let mut dv = 0.0;
@@ -2085,7 +2250,8 @@ impl EquilibratedFluxResult {
         let d = mesh.dim;
         let dummy_eps = vec![1.0; mesh.n_cells()];
         let scells = build_sorted_cells(mesh, self.order, CellPermittivity::Scalar(&dummy_eps))?;
-        let mut sheet_keys: std::collections::BTreeSet<[u32; 3]> = std::collections::BTreeSet::new();
+        let mut sheet_keys: std::collections::BTreeSet<[u32; 3]> =
+            std::collections::BTreeSet::new();
         for (f, &is_sh) in sheet_facets.iter().enumerate().take(mesh.n_facets()) {
             if is_sh {
                 sheet_keys.insert(sorted_facet_key(mesh.facet(f)));
@@ -2094,7 +2260,10 @@ impl EquilibratedFluxResult {
         let mut face_to_cells: BTreeMap<[u32; 3], Vec<(usize, usize)>> = BTreeMap::new();
         for (c, sc) in scells.iter().enumerate() {
             for m in 0..=d {
-                face_to_cells.entry(cell_face_key(d, &sc.verts, m)).or_default().push((c, m));
+                face_to_cells
+                    .entry(cell_face_key(d, &sc.verts, m))
+                    .or_default()
+                    .push((c, m));
             }
         }
 
@@ -2115,8 +2284,10 @@ impl EquilibratedFluxResult {
             let sc0 = &scells[c0];
             let sc1 = &scells[c1];
             for (fq, mu) in frule.lam.iter().enumerate() {
-                let (lam0, _, n0, ds_q) = eval_cell_face_point(d, sc0, m0, mu, frule.w[fq], &mesh.points);
-                let (lam1, _, _, _) = eval_cell_face_point(d, sc1, m1, mu, frule.w[fq], &mesh.points);
+                let (lam0, _, n0, ds_q) =
+                    eval_cell_face_point(d, sc0, m0, mu, frule.w[fq], &mesh.points);
+                let (lam1, _, _, _) =
+                    eval_cell_face_point(d, sc1, m1, mu, frule.w[fq], &mesh.points);
                 let (j0, det0) = if let Some(ct) = &sc0.curved {
                     (ct.jacobian_matrix(&lam0), ct.jacobian(&lam0).1)
                 } else {

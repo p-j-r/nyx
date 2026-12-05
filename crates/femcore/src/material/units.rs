@@ -80,8 +80,12 @@ impl Dim {
             Dim::Energy => "an energy, for example meV, ueV or J",
             Dim::SheetResistance => "a surface or sheet resistance, for example Ohm or nOhm/sq",
             Dim::SheetInductance => "a sheet inductance, for example pH/sq or nH/sq",
-            Dim::PiezoelectricStress => "a stress-charge piezoelectric coefficient, for example C/m^2",
-            Dim::PiezoelectricStrain => "a strain-charge piezoelectric coefficient, for example pC/N",
+            Dim::PiezoelectricStress => {
+                "a stress-charge piezoelectric coefficient, for example C/m^2"
+            }
+            Dim::PiezoelectricStrain => {
+                "a strain-charge piezoelectric coefficient, for example pC/N"
+            }
             Dim::ElectroOptic => "an electro-optic or chi^(2) coefficient, for example pm/V",
             Dim::DynamicViscosity => "a dynamic viscosity, for example Pa*s or mPa*s",
             Dim::ElectricField => "an electric field strength, for example V/m or kV/cm",
@@ -91,8 +95,12 @@ impl Dim {
             Dim::MagneticFluxDensity => "a magnetic flux density, for example T or mT",
             Dim::CapacitancePerArea => "a capacitance per unit area, for example F/m^2 or uF/cm^2",
             Dim::NonlinearIndex => "a nonlinear refractive index n_2, for example m^2/W or cm^2/W",
-            Dim::Chi3Susceptibility => "a third-order susceptibility chi^(3), for example m^2/V^2 or pm^2/V^2",
-            Dim::TwoPhotonAbsorption => "a two-photon absorption coefficient, for example m/W or cm/GW",
+            Dim::Chi3Susceptibility => {
+                "a third-order susceptibility chi^(3), for example m^2/V^2 or pm^2/V^2"
+            }
+            Dim::TwoPhotonAbsorption => {
+                "a two-photon absorption coefficient, for example m/W or cm/GW"
+            }
             Dim::Area => "an area or cross-section, for example m^2 or cm^2",
             Dim::Volume => "a volume or carrier-dispersion coefficient, for example m^3 or cm^3",
         }
@@ -148,7 +156,9 @@ pub fn lookup(unit: &str) -> Option<(Dim, f64)> {
         "J/(kgK)" | "J/kgK" | "J/kg/K" => return Some((Dim::SpecificHeat, 1.0)),
         "kJ/(kgK)" | "kJ/kgK" | "kJ/kg/K" => return Some((Dim::SpecificHeat, 1e3)),
         "1/K" | "K^-1" | "/K" | "1/degC" => return Some((Dim::PerKelvin, 1.0)),
-        "ppm/K" | "1e-6/K" | "10^-6/K" | "e-6/K" | "ppm/degC" | "1e-6/degC" => return Some((Dim::PerKelvin, 1e-6)),
+        "ppm/K" | "1e-6/K" | "10^-6/K" | "e-6/K" | "ppm/degC" | "1e-6/degC" => {
+            return Some((Dim::PerKelvin, 1e-6))
+        }
         "1e-5/K" | "10^-5/K" => return Some((Dim::PerKelvin, 1e-5)),
         "m^2/N" | "m2/N" => return Some((Dim::Compliance, 1.0)),
         "K" => return Some((Dim::Temperature, 1.0)),
@@ -156,7 +166,12 @@ pub fn lookup(unit: &str) -> Option<(Dim, f64)> {
         "angstrom" => return Some((Dim::Length, 1e-10)),
         "S/m" => return Some((Dim::ElectricalConductivity, 1.0)),
         "rad/s" => return Some((Dim::Frequency, 1.0)),
-        "1/cm" | "cm^-1" | "cm-1" => return Some((Dim::Frequency, 2.0 * std::f64::consts::PI * 299_792_458.0 * 100.0)),
+        "1/cm" | "cm^-1" | "cm-1" => {
+            return Some((
+                Dim::Frequency,
+                2.0 * std::f64::consts::PI * 299_792_458.0 * 100.0,
+            ))
+        }
         _ => {}
     }
     if let Some(f) = with_prefix(&u, "eV") {
@@ -315,12 +330,24 @@ pub fn to_si(value: f64, unit: &str, expect: Dim) -> Result<f64, String> {
         }
         _ => {}
     }
-    let (dim, f) = lookup(unit).ok_or_else(|| format!("the unit '{unit}' is not known; expected {}", expect.describe()))?;
+    let (dim, f) = lookup(unit).ok_or_else(|| {
+        format!(
+            "the unit '{unit}' is not known; expected {}",
+            expect.describe()
+        )
+    })?;
     if dim != expect {
-        return Err(format!("the unit '{unit}' does not fit here; expected {}", expect.describe()));
+        return Err(format!(
+            "the unit '{unit}' does not fit here; expected {}",
+            expect.describe()
+        ));
     }
     if expect == Dim::Temperature {
-        return Ok(if u == "degC" || u == "C" { value + 273.15 } else { value * f });
+        return Ok(if u == "degC" || u == "C" {
+            value + 273.15
+        } else {
+            value * f
+        });
     }
     Ok(value * f)
 }
@@ -344,7 +371,9 @@ pub fn split_quantity(s: &str) -> Result<(f64, String), String> {
             }
         }
     }
-    Err(format!("'{s}' is not a number with a unit; write it like \"496.8 GPa\""))
+    Err(format!(
+        "'{s}' is not a number with a unit; write it like \"496.8 GPa\""
+    ))
 }
 
 #[cfg(test)]
@@ -360,13 +389,21 @@ mod tests {
         assert!((to_si(5.0, "ppm/K", Dim::PerKelvin).unwrap() - 5.0e-6).abs() < 1e-18);
         assert!((to_si(20.0, "degC", Dim::Temperature).unwrap() - 293.15).abs() < 1e-12);
         assert_eq!(to_si(1.0, "1/GPa", Dim::Compliance).unwrap(), 1e-9);
-        assert_eq!(to_si(3.0, "W/(m*K)", Dim::ThermalConductivity).unwrap(), 3.0);
-        assert!((to_si(180.0, "ueV", Dim::Energy).unwrap() - 180e-6 * 1.602_176_634e-19).abs() < 1e-34);
+        assert_eq!(
+            to_si(3.0, "W/(m*K)", Dim::ThermalConductivity).unwrap(),
+            3.0
+        );
+        assert!(
+            (to_si(180.0, "ueV", Dim::Energy).unwrap() - 180e-6 * 1.602_176_634e-19).abs() < 1e-34
+        );
         assert_eq!(to_si(10.0, "GHz", Dim::FrequencyHz).unwrap(), 10.0e9);
         assert!((to_si(12.0, "nOhm", Dim::SheetResistance).unwrap() - 12e-9).abs() < 1e-22);
         assert!((to_si(12.0, "nOhm/sq", Dim::SheetResistance).unwrap() - 12e-9).abs() < 1e-22);
         assert!((to_si(0.09, "pH/sq", Dim::SheetInductance).unwrap() - 0.09e-12).abs() < 1e-25);
-        assert_eq!(to_si(2.45, "C/m^2", Dim::PiezoelectricStress).unwrap(), 2.45);
+        assert_eq!(
+            to_si(2.45, "C/m^2", Dim::PiezoelectricStress).unwrap(),
+            2.45
+        );
         assert!((to_si(69.2, "pC/N", Dim::PiezoelectricStrain).unwrap() - 69.2e-12).abs() < 1e-24);
         assert!((to_si(30.8, "pm/V", Dim::ElectroOptic).unwrap() - 30.8e-12).abs() < 1e-24);
         assert!((to_si(5.9, "mPa*s", Dim::DynamicViscosity).unwrap() - 5.9e-3).abs() < 1e-16);
@@ -377,7 +414,9 @@ mod tests {
     fn wrong_kind_is_refused_with_a_hint() {
         let e = to_si(1.0, "GPa", Dim::Density).unwrap_err();
         assert!(e.contains("density"), "{e}");
-        assert!(to_si(1.0, "furlong", Dim::Length).unwrap_err().contains("not known"));
+        assert!(to_si(1.0, "furlong", Dim::Length)
+            .unwrap_err()
+            .contains("not known"));
     }
 
     #[test]

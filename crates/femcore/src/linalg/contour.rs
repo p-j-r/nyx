@@ -28,14 +28,16 @@ use crate::linalg::csr::Csr;
 #[cfg(feature = "extra-solvers")]
 use crate::linalg::dense::{Dense, DenseError};
 #[cfg(feature = "extra-solvers")]
-use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, SolverError, Threads};
+use crate::linalg::direct::{
+    Definiteness, ShiftedFactorization, ShiftedSolver, SolverError, Threads,
+};
 #[cfg(feature = "extra-solvers")]
-use crate::linalg::faer_glue::{FaerScalar, generalized_eig_c64, thin_svd_c64};
+use crate::linalg::faer_glue::{generalized_eig_c64, thin_svd_c64, FaerScalar};
 #[cfg(feature = "extra-solvers")]
 use crate::linalg::rng::SplitMix64;
-use crate::linalg::scalar::C64;
 #[cfg(feature = "extra-solvers")]
 use crate::linalg::scalar::Scalar;
+use crate::linalg::scalar::C64;
 #[cfg(feature = "extra-solvers")]
 use crate::linalg::vecops::norm2;
 #[cfg(feature = "extra-solvers")]
@@ -53,14 +55,22 @@ pub struct Ellipse {
 
 impl Ellipse {
     pub fn circle(center: C64, radius: f64) -> Self {
-        Self { center, a: radius, b: radius }
+        Self {
+            center,
+            a: radius,
+            b: radius,
+        }
     }
 
     /// An interval `[lo, hi]` of the real axis, widened into an ellipse with imaginary semi-axis
     /// `aspect · (hi − lo)/2` (a circle for `aspect = 1`).
     pub fn real_interval(lo: f64, hi: f64, aspect: f64) -> Self {
         let a = 0.5 * (hi - lo);
-        Self { center: C64::new(0.5 * (lo + hi), 0.0), a, b: aspect * a }
+        Self {
+            center: C64::new(0.5 * (lo + hi), 0.0),
+            a,
+            b: aspect * a,
+        }
     }
 
     pub fn contains(&self, z: C64) -> bool {
@@ -209,14 +219,20 @@ pub fn contour_eigs<T: FaerScalar>(
     let t_start = Instant::now();
     let n = a.nrows();
     if opts.nodes < 4 || opts.block == 0 || opts.moments == 0 || opts.workers == 0 {
-        return Err(ContourError::InvalidArgument("need at least 4 nodes, one vector, one moment and one worker"));
+        return Err(ContourError::InvalidArgument(
+            "need at least 4 nodes, one vector, one moment and one worker",
+        ));
     }
     if !(opts.region.a > 0.0 && opts.region.b > 0.0) {
-        return Err(ContourError::InvalidArgument("ellipse semi-axes must be positive"));
+        return Err(ContourError::InvalidArgument(
+            "ellipse semi-axes must be positive",
+        ));
     }
     let (l, mm) = (opts.block, opts.moments);
     if l * mm > n {
-        return Err(ContourError::InvalidArgument("moments · block exceeds the problem size; use a dense solver"));
+        return Err(ContourError::InvalidArgument(
+            "moments · block exceeds the problem size; use a dense solver",
+        ));
     }
     let ac = a.map(|v| v.to_c64());
     let bc = b.map(|m| m.map(|v| v.to_c64()));
@@ -224,7 +240,9 @@ pub fn contour_eigs<T: FaerScalar>(
 
     // Random sign block V, and B·V.
     let mut rng = SplitMix64::new(opts.seed);
-    let v: Vec<C64> = (0..n * l).map(|_| C64::new(if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 }, 0.0)).collect();
+    let v: Vec<C64> = (0..n * l)
+        .map(|_| C64::new(if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 }, 0.0))
+        .collect();
     let mut bv = v.clone();
     if let Some(bm) = &bc {
         for c in 0..l {
@@ -249,7 +267,9 @@ pub fn contour_eigs<T: FaerScalar>(
     while start < opts.nodes {
         let chunk: Vec<usize> = (start..(start + workers).min(opts.nodes)).collect();
         let t0 = Instant::now();
-        let solve_node = |fac: &mut ShiftedFactorization<C64>, j: usize| -> Result<(Vec<C64>, f64, f64), SolverError> {
+        let solve_node = |fac: &mut ShiftedFactorization<C64>,
+                          j: usize|
+         -> Result<(Vec<C64>, f64, f64), SolverError> {
             let (z, _) = opts.region.node(j, opts.nodes);
             let t = Instant::now();
             fac.set_shift(z)?;
@@ -302,11 +322,17 @@ pub fn contour_eigs<T: FaerScalar>(
     }
 
     // Eigenvalue count estimate: tr(P) ≈ Re tr(Vᴴ S_0)/L  (S_0 is the first block of `s`).
-    let per_vector: Vec<f64> =
-        (0..l).map(|c| (0..n).map(|i| (v[c * n + i].conj() * s[c * n + i]).re).sum::<f64>()).collect();
+    let per_vector: Vec<f64> = (0..l)
+        .map(|c| {
+            (0..n)
+                .map(|i| (v[c * n + i].conj() * s[c * n + i]).re)
+                .sum::<f64>()
+        })
+        .collect();
     let est = per_vector.iter().sum::<f64>() / l as f64;
     let count_stderr = if l > 1 {
-        (per_vector.iter().map(|x| (x - est).powi(2)).sum::<f64>() / (l as f64 - 1.0) / l as f64).sqrt()
+        (per_vector.iter().map(|x| (x - est).powi(2)).sum::<f64>() / (l as f64 - 1.0) / l as f64)
+            .sqrt()
     } else {
         f64::INFINITY
     };
@@ -316,7 +342,10 @@ pub fn contour_eigs<T: FaerScalar>(
     let cols = l * mm;
     let (sigma, u) = thin_svd_c64(&s, n, cols)?;
     tm.svd = t.elapsed().as_secs_f64();
-    let r = sigma.iter().take_while(|&&x| x > opts.rank_tol * sigma[0]).count();
+    let r = sigma
+        .iter()
+        .take_while(|&&x| x > opts.rank_tol * sigma[0])
+        .count();
     if r == 0 || sigma[0] == 0.0 {
         tm.total = t_start.elapsed().as_secs_f64();
         return Ok(ContourResult {
@@ -372,7 +401,12 @@ pub fn contour_eigs<T: FaerScalar>(
             Some(bm) => bm.spmv(&x, &mut bx),
             None => bx.copy_from_slice(&x),
         }
-        let res = ax.iter().zip(&bx).map(|(p, q2)| (*p - lm * *q2).norm_sqr()).sum::<f64>().sqrt()
+        let res = ax
+            .iter()
+            .zip(&bx)
+            .map(|(p, q2)| (*p - lm * *q2).norm_sqr())
+            .sum::<f64>()
+            .sqrt()
             / lm.norm().max(f64::MIN_POSITIVE);
         if res <= opts.residual_tol {
             accepted.push((lm, x, res));

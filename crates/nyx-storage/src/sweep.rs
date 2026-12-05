@@ -25,10 +25,7 @@ fn next_staging_nonce() -> (u64, u128) {
     use std::hash::{BuildHasher, Hasher};
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let mut h1 = RandomState::new().build_hasher();
     h1.write_u32(pid);
     h1.write_u64(seq);
@@ -66,12 +63,20 @@ fn is_shared_group_context(path: &Path) -> bool {
 
 #[cfg(unix)]
 fn dir_mode_for(path: &Path) -> u32 {
-    if is_shared_group_context(path) { 0o2770 } else { 0o700 }
+    if is_shared_group_context(path) {
+        0o2770
+    } else {
+        0o700
+    }
 }
 
 #[cfg(unix)]
 fn file_mode_for(path: &Path) -> u32 {
-    if is_shared_group_context(path) { 0o660 } else { 0o600 }
+    if is_shared_group_context(path) {
+        0o660
+    } else {
+        0o600
+    }
 }
 
 pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
@@ -350,11 +355,7 @@ impl SweepCheckpoint {
         }
         let param_names: Vec<String> = serde_json::from_str(&params_json)?;
         if param_names.is_empty() || param_names.len() > MAX_SWEEP_PARAMS {
-            bail!(
-                "sweep checkpoint param count {} out of bounds (1..={})",
-                param_names.len(),
-                MAX_SWEEP_PARAMS
-            );
+            bail!("sweep checkpoint param count {} out of bounds (1..={})", param_names.len(), MAX_SWEEP_PARAMS);
         }
         let raw_modes = attr_i64(&attrs, "n_modes")?;
         if raw_modes < 0 {
@@ -628,8 +629,7 @@ mod tests {
             assert_eq!(ckpt.n_points().unwrap(), 0);
             assert_eq!(ckpt.n_skipped().unwrap(), 0);
 
-            ckpt.append_point(&SweepPoint { params: vec![5.0, 11.45], eig_re: vec![1.2], eig_im: vec![0.01] })
-                .unwrap();
+            ckpt.append_point(&SweepPoint { params: vec![5.0, 11.45], eig_re: vec![1.2], eig_im: vec![0.01] }).unwrap();
             ckpt.record_skipped(&SkippedSweepPoint {
                 index: 1,
                 label: "qmc-0001".into(),
@@ -802,11 +802,8 @@ mod tests {
             .unwrap();
         }
         // 6 columns * 8 floats * 8 B = 384 B; each column = 64 B.
-        let tight_total = ReadBudgetConfig {
-            max_dataset_bytes: 256,
-            max_total_result_bytes: 200,
-            ..ReadBudgetConfig::default()
-        };
+        let tight_total =
+            ReadBudgetConfig { max_dataset_bytes: 256, max_total_result_bytes: 200, ..ReadBudgetConfig::default() };
         let err_cum = ckpt.read_points_with_budget(tight_total).unwrap_err().to_string();
         assert!(err_cum.contains("cumulative result size"), "{err_cum}");
 
@@ -816,17 +813,11 @@ mod tests {
         fb.set_attr("format", AttrValue::VarLenString("nyx-sweep".into()));
         fb.set_attr("param_names_json", AttrValue::VarLenString("[\"w\"]".into()));
         fb.set_attr("n_modes", AttrValue::I64(0));
-        fb.create_dataset("w")
-            .with_f64_data(&[1.0, 2.0])
-            .with_maxshape(&[MaxExtent::Unlimited])
-            .with_chunks(&[64]); // 64 * 8 = 512 B chunk, while dataset itself is only 2 * 8 = 16 B
+        fb.create_dataset("w").with_f64_data(&[1.0, 2.0]).with_maxshape(&[MaxExtent::Unlimited]).with_chunks(&[64]); // 64 * 8 = 512 B chunk, while dataset itself is only 2 * 8 = 16 B
         write_file_builder_atomic(fb, &chunk_path).unwrap();
         let reopened = SweepCheckpoint::open(&chunk_path).unwrap();
-        let tight_chunk = ReadBudgetConfig {
-            max_dataset_bytes: 256,
-            max_total_result_bytes: 1024,
-            ..ReadBudgetConfig::default()
-        };
+        let tight_chunk =
+            ReadBudgetConfig { max_dataset_bytes: 256, max_total_result_bytes: 1024, ..ReadBudgetConfig::default() };
         let err_chunk = reopened.read_points_with_budget(tight_chunk).unwrap_err().to_string();
         assert!(err_chunk.contains("chunk size"), "{err_chunk}");
 

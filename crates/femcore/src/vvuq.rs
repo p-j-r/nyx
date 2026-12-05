@@ -248,7 +248,9 @@ pub fn roache_gci(
         return Err("roache_gci inputs must be finite".into());
     }
     if !r21.is_finite() || r21 <= 1.0 || !r32.is_finite() || r32 <= 1.0 {
-        return Err(format!("refinement ratios r21={r21}, r32={r32} must be finite and > 1.0"));
+        return Err(format!(
+            "refinement ratios r21={r21}, r32={r32} must be finite and > 1.0"
+        ));
     }
     if !theoretical_order.is_finite() || theoretical_order <= 0.0 {
         return Err(format!("theoretical_order={theoretical_order} must be > 0"));
@@ -378,7 +380,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<UniformSource>(), 0);
         let u = UniformSource;
         assert!(<UniformSource as SourceField<3>>::is_uniform(&u));
-        assert_eq!(<UniformSource as SourceField<3>>::volume_rhs_re(&u, [0.0; 3], 0.0, 1), [0.0; 3]);
+        assert_eq!(
+            <UniformSource as SourceField<3>>::volume_rhs_re(&u, [0.0; 3], 0.0, 1),
+            [0.0; 3]
+        );
     }
 
     #[test]

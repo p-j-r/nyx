@@ -31,25 +31,56 @@ pub enum Extrapolate {
 /// One dispersion model. Parameters are in the file's wavelength unit (`x` below is the wavelength in that unit).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Dispersion {
-    Constant { n: f64, k: f64 },
+    Constant {
+        n: f64,
+        k: f64,
+    },
     /// `n^2 = a + sum_i b_i x^2 / (x^2 - c_i)`, `c_i` in unit^2
-    Sellmeier { a: f64, b: Vec<f64>, c: Vec<f64> },
+    Sellmeier {
+        a: f64,
+        b: Vec<f64>,
+        c: Vec<f64>,
+    },
     /// `n = sum_i coefficients[i] x^(-2 i)`
-    Cauchy { coefficients: Vec<f64> },
-    Tabulated { lambda: Vec<f64>, n: Vec<f64>, k: Vec<f64>, interpolation: Interp, extrapolate: Extrapolate },
+    Cauchy {
+        coefficients: Vec<f64>,
+    },
+    Tabulated {
+        lambda: Vec<f64>,
+        n: Vec<f64>,
+        k: Vec<f64>,
+        interpolation: Interp,
+        extrapolate: Extrapolate,
+    },
     /// Schott glass formula: `n^2 = a0 + a1 x^2 + a2 x^-2 + a3 x^-4 + a4 x^-6 + a5 x^-8`
-    Schott { coefficients: Vec<f64> },
+    Schott {
+        coefficients: Vec<f64>,
+    },
     /// Herzberger: `n = A + B L + C L^2 + D x^2 + E x^4 + F x^6`, `L = 1/(x^2 - 0.028 um^2)`
-    Herzberger { coefficients: Vec<f64> },
+    Herzberger {
+        coefficients: Vec<f64>,
+    },
     /// RefractiveIndex.info formula 4 (generalised Sellmeier with power terms, wavelengths in um)
-    RiiFormula4 { coefficients: Vec<f64> },
+    RiiFormula4 {
+        coefficients: Vec<f64>,
+    },
     /// RefractiveIndex.info formula 5 (Cauchy-like general power series `n = c0 + sum c_{1+2i} lam^{c_{2+2i}}`, wavelengths in um)
-    RiiFormula5 { coefficients: Vec<f64> },
+    RiiFormula5 {
+        coefficients: Vec<f64>,
+    },
     /// RefractiveIndex.info formula 6 (gas dispersion `n = 1 + c0 + sum c_{1+2i} / (c_{2+2i} - lam^-2)`, wavelengths in um)
-    RiiFormula6 { coefficients: Vec<f64> },
+    RiiFormula6 {
+        coefficients: Vec<f64>,
+    },
     /// Drude and Lorentz oscillators in the permittivity, `e^{j omega t}` convention:
     /// `eps = eps_inf - f0 Wp^2/(w^2 - j g0 w) + sum_k f_k Wp^2/(w0_k^2 - w^2 + j g_k w)`. Frequencies in rad/s.
-    Oscillators { eps_inf: f64, plasma: f64, drude: Option<[f64; 2]>, lorentz: Vec<[f64; 3]>, frequency_unit: String },
+    Oscillators {
+        eps_inf: f64,
+        plasma: f64,
+        drude: Option<[f64; 2]>,
+        lorentz: Vec<[f64; 3]>,
+        frequency_unit: String,
+    },
 }
 
 impl Dispersion {
@@ -64,11 +95,13 @@ impl Dispersion {
             Dispersion::RiiFormula4 { .. } => "rii_formula_4",
             Dispersion::RiiFormula5 { .. } => "rii_formula_5",
             Dispersion::RiiFormula6 { .. } => "rii_formula_6",
-            Dispersion::Oscillators { drude, lorentz, .. } => match (drude.is_some(), lorentz.is_empty()) {
-                (true, true) => "drude",
-                (false, _) => "lorentz",
-                (true, false) => "drude_lorentz",
-            },
+            Dispersion::Oscillators { drude, lorentz, .. } => {
+                match (drude.is_some(), lorentz.is_empty()) {
+                    (true, true) => "drude",
+                    (false, _) => "lorentz",
+                    (true, false) => "drude_lorentz",
+                }
+            }
         }
     }
 }
@@ -105,7 +138,10 @@ impl AxisModel {
                 let (value, clamp) = clamp_temp_range(temperature_k, lo, hi);
                 CheckedTempEval { value, clamp }
             }
-            None => CheckedTempEval { value: temperature_k, clamp: None },
+            None => CheckedTempEval {
+                value: temperature_k,
+                clamp: None,
+            },
         }
     }
 }
@@ -115,7 +151,10 @@ impl AxisModel {
 pub enum Axes {
     Isotropic(AxisModel),
     /// ordinary for the crystal x and y axes, extraordinary for z
-    Uniaxial { ordinary: AxisModel, extraordinary: AxisModel },
+    Uniaxial {
+        ordinary: AxisModel,
+        extraordinary: AxisModel,
+    },
     Biaxial([AxisModel; 3]),
 }
 
@@ -166,8 +205,15 @@ impl Gyrotropy {
     pub fn is_non_zero(&self) -> bool {
         match self {
             Gyrotropy::Constant { g, g_im } => !is_zero_vec3(g) || !is_zero_vec3(g_im),
-            Gyrotropy::Lorentz { axis, g_inf, plasma, lorentz, .. } => {
-                !is_zero_vec3(axis) && (*g_inf != 0.0 || (*plasma != 0.0 && lorentz.iter().any(|o| o[0] != 0.0)))
+            Gyrotropy::Lorentz {
+                axis,
+                g_inf,
+                plasma,
+                lorentz,
+                ..
+            } => {
+                !is_zero_vec3(axis)
+                    && (*g_inf != 0.0 || (*plasma != 0.0 && lorentz.iter().any(|o| o[0] != 0.0)))
             }
             Gyrotropy::Tabulated { g_re, g_im, .. } => {
                 g_re.iter().any(|v| !is_zero_vec3(v)) || g_im.iter().any(|v| !is_zero_vec3(v))
@@ -183,7 +229,13 @@ impl Gyrotropy {
                 Complex64::new(g[1], g_im[1]),
                 Complex64::new(g[2], g_im[2]),
             ]),
-            Gyrotropy::Lorentz { axis, g_inf, plasma, lorentz, .. } => {
+            Gyrotropy::Lorentz {
+                axis,
+                g_inf,
+                plasma,
+                lorentz,
+                ..
+            } => {
                 let lam = x * unit_m;
                 if !(lam.is_finite() && lam > 0.0) {
                     return None;
@@ -201,7 +253,13 @@ impl Gyrotropy {
                 }
                 Some([g_val * axis[0], g_val * axis[1], g_val * axis[2]])
             }
-            Gyrotropy::Tabulated { lambda, g_re, g_im, interpolation, extrapolate } => {
+            Gyrotropy::Tabulated {
+                lambda,
+                g_re,
+                g_im,
+                interpolation,
+                extrapolate,
+            } => {
                 let ext = *extrapolate == Extrapolate::Linear;
                 let mut out = [Complex64::new(0.0, 0.0); 3];
                 for c_idx in 0..3 {
@@ -222,9 +280,11 @@ impl Gyrotropy {
 
     fn table_extent(&self) -> Option<(f64, f64)> {
         match self {
-            Gyrotropy::Tabulated { lambda, extrapolate: Extrapolate::Error, .. } => {
-                Some((lambda[0], lambda[lambda.len() - 1]))
-            }
+            Gyrotropy::Tabulated {
+                lambda,
+                extrapolate: Extrapolate::Error,
+                ..
+            } => Some((lambda[0], lambda[lambda.len() - 1])),
             _ => None,
         }
     }
@@ -251,16 +311,34 @@ pub struct Optical {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpticsError {
-    OutOfRange { lambda_m: f64, lo_m: f64, hi_m: f64, unit: String, unit_m: f64 },
-    NotFinite { lambda_m: f64 },
+    OutOfRange {
+        lambda_m: f64,
+        lo_m: f64,
+        hi_m: f64,
+        unit: String,
+        unit_m: f64,
+    },
+    NotFinite {
+        lambda_m: f64,
+    },
     BadWavelength,
 }
 
 impl fmt::Display for OpticsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            OpticsError::OutOfRange { lambda_m, lo_m, hi_m, unit, unit_m } => {
-                let u = if unit.is_empty() { "m".to_string() } else { unit.clone() };
+            OpticsError::OutOfRange {
+                lambda_m,
+                lo_m,
+                hi_m,
+                unit,
+                unit_m,
+            } => {
+                let u = if unit.is_empty() {
+                    "m".to_string()
+                } else {
+                    unit.clone()
+                };
                 let s = if unit.is_empty() { 1.0 } else { *unit_m };
                 write!(
                     f,
@@ -270,8 +348,14 @@ impl fmt::Display for OpticsError {
                     hi_m / s
                 )
             }
-            OpticsError::NotFinite { lambda_m } => write!(f, "the optical model gives no finite value at the wavelength {lambda_m} m"),
-            OpticsError::BadWavelength => write!(f, "the wavelength must be a positive, finite number of metres"),
+            OpticsError::NotFinite { lambda_m } => write!(
+                f,
+                "the optical model gives no finite value at the wavelength {lambda_m} m"
+            ),
+            OpticsError::BadWavelength => write!(
+                f,
+                "the wavelength must be a positive, finite number of metres"
+            ),
         }
     }
 }
@@ -288,7 +372,11 @@ fn pchip_slope(x: &[f64], y: &[f64], i: usize) -> f64 {
         return d(0);
     }
     if i == 0 || i == n - 1 {
-        let (h0, h1, d0, d1) = if i == 0 { (h(0), h(1), d(0), d(1)) } else { (h(n - 2), h(n - 3), d(n - 2), d(n - 3)) };
+        let (h0, h1, d0, d1) = if i == 0 {
+            (h(0), h(1), d(0), d(1))
+        } else {
+            (h(n - 2), h(n - 3), d(n - 2), d(n - 3))
+        };
         let mut s = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
         if s * d0 <= 0.0 {
             s = 0.0;
@@ -342,8 +430,15 @@ fn interpolate(x: &[f64], y: &[f64], interp: Interp, at: f64, extend: bool) -> O
         Interp::Pchip => {
             let (d0, d1) = (pchip_slope(x, y, k), pchip_slope(x, y, k + 1));
             let (t2, t3) = (t * t, t * t * t);
-            let v = (2.0 * t3 - 3.0 * t2 + 1.0) * y[k] + (t3 - 2.0 * t2 + t) * h * d0 + (-2.0 * t3 + 3.0 * t2) * y[k + 1] + (t3 - t2) * h * d1;
-            let dv = ((6.0 * t2 - 6.0 * t) * y[k] + (3.0 * t2 - 4.0 * t + 1.0) * h * d0 + (-6.0 * t2 + 6.0 * t) * y[k + 1] + (3.0 * t2 - 2.0 * t) * h * d1) / h;
+            let v = (2.0 * t3 - 3.0 * t2 + 1.0) * y[k]
+                + (t3 - 2.0 * t2 + t) * h * d0
+                + (-2.0 * t3 + 3.0 * t2) * y[k + 1]
+                + (t3 - t2) * h * d1;
+            let dv = ((6.0 * t2 - 6.0 * t) * y[k]
+                + (3.0 * t2 - 4.0 * t + 1.0) * h * d0
+                + (-6.0 * t2 + 6.0 * t) * y[k + 1]
+                + (3.0 * t2 - 2.0 * t) * h * d1)
+                / h;
             Some((v, dv))
         }
     }
@@ -378,15 +473,30 @@ impl Dispersion {
                 }
                 Some((n, 0.0, dn, 0.0))
             }
-            Dispersion::Tabulated { lambda, n, k, interpolation, extrapolate } => {
+            Dispersion::Tabulated {
+                lambda,
+                n,
+                k,
+                interpolation,
+                extrapolate,
+            } => {
                 let ext = *extrapolate == Extrapolate::Linear;
                 let (nv, dn) = interpolate(lambda, n, *interpolation, x, ext)?;
                 let (kv, dk) = interpolate(lambda, k, *interpolation, x, ext)?;
                 Some((nv, kv, dn, dk))
             }
             Dispersion::Schott { coefficients: a } => {
-                let n2 = a[0] + a[1] * x.powi(2) + a[2] * x.powi(-2) + a[3] * x.powi(-4) + a[4] * x.powi(-6) + a[5] * x.powi(-8);
-                let dn2 = 2.0 * a[1] * x - 2.0 * a[2] * x.powi(-3) - 4.0 * a[3] * x.powi(-5) - 6.0 * a[4] * x.powi(-7) - 8.0 * a[5] * x.powi(-9);
+                let n2 = a[0]
+                    + a[1] * x.powi(2)
+                    + a[2] * x.powi(-2)
+                    + a[3] * x.powi(-4)
+                    + a[4] * x.powi(-6)
+                    + a[5] * x.powi(-8);
+                let dn2 = 2.0 * a[1] * x
+                    - 2.0 * a[2] * x.powi(-3)
+                    - 4.0 * a[3] * x.powi(-5)
+                    - 6.0 * a[4] * x.powi(-7)
+                    - 8.0 * a[5] * x.powi(-9);
                 if n2 <= 0.0 || !n2.is_finite() {
                     return None;
                 }
@@ -400,8 +510,16 @@ impl Dispersion {
                 if d == 0.0 {
                     return None;
                 }
-                let n = c[0] + c[1] / d + c[2] / (d * d) + c[3] * x.powi(2) + c[4] * x.powi(4) + c[5] * x.powi(6);
-                let dn = -2.0 * x * c[1] / (d * d) - 4.0 * x * c[2] / (d * d * d) + 2.0 * c[3] * x + 4.0 * c[4] * x.powi(3) + 6.0 * c[5] * x.powi(5);
+                let n = c[0]
+                    + c[1] / d
+                    + c[2] / (d * d)
+                    + c[3] * x.powi(2)
+                    + c[4] * x.powi(4)
+                    + c[5] * x.powi(6);
+                let dn = -2.0 * x * c[1] / (d * d) - 4.0 * x * c[2] / (d * d * d)
+                    + 2.0 * c[3] * x
+                    + 4.0 * c[4] * x.powi(3)
+                    + 6.0 * c[5] * x.powi(5);
                 if !n.is_finite() {
                     return None;
                 }
@@ -428,7 +546,11 @@ impl Dispersion {
                             let p = c[i + 1];
                             let xp = xu.powf(p);
                             let num = c[i] * xp;
-                            let dnum = if p == 0.0 { 0.0 } else { c[i] * p * xu.powf(p - 1.0) };
+                            let dnum = if p == 0.0 {
+                                0.0
+                            } else {
+                                c[i] * p * xu.powf(p - 1.0)
+                            };
                             n2 += num / den;
                             dn2 += (dnum * den - num * (2.0 * xu)) / (den * den);
                         }
@@ -492,7 +614,13 @@ impl Dispersion {
                 }
                 Some((n, 0.0, dn * s_um, 0.0))
             }
-            Dispersion::Oscillators { eps_inf, plasma, drude, lorentz, .. } => {
+            Dispersion::Oscillators {
+                eps_inf,
+                plasma,
+                drude,
+                lorentz,
+                ..
+            } => {
                 use num_complex::Complex64 as C;
                 let lam = x * unit_m;
                 let w = 2.0 * std::f64::consts::PI * 299_792_458.0 / lam;
@@ -524,7 +652,11 @@ impl Dispersion {
     /// Smallest and largest wavelength a table covers (file units); `None` for formulas.
     fn table_extent(&self) -> Option<(f64, f64)> {
         match self {
-            Dispersion::Tabulated { lambda, extrapolate: Extrapolate::Error, .. } => Some((lambda[0], lambda[lambda.len() - 1])),
+            Dispersion::Tabulated {
+                lambda,
+                extrapolate: Extrapolate::Error,
+                ..
+            } => Some((lambda[0], lambda[lambda.len() - 1])),
             _ => None,
         }
     }
@@ -534,7 +666,10 @@ impl Axes {
     pub fn model(&self, axis: usize) -> &AxisModel {
         match self {
             Axes::Isotropic(m) => m,
-            Axes::Uniaxial { ordinary, extraordinary } => {
+            Axes::Uniaxial {
+                ordinary,
+                extraordinary,
+            } => {
                 if axis == 2 {
                     extraordinary
                 } else {
@@ -547,7 +682,10 @@ impl Axes {
     pub fn models(&self) -> Vec<&AxisModel> {
         match self {
             Axes::Isotropic(m) => vec![m],
-            Axes::Uniaxial { ordinary, extraordinary } => vec![ordinary, extraordinary],
+            Axes::Uniaxial {
+                ordinary,
+                extraordinary,
+            } => vec![ordinary, extraordinary],
             Axes::Biaxial(m) => m.iter().collect(),
         }
     }
@@ -590,13 +728,19 @@ impl Optical {
                 return Err(out_of(lo, hi));
             }
         }
-        let g = gyro.eval(x, self.unit_m).ok_or(OpticsError::NotFinite { lambda_m })?;
+        let g = gyro
+            .eval(x, self.unit_m)
+            .ok_or(OpticsError::NotFinite { lambda_m })?;
         Ok(Some(g))
     }
 
     /// Evaluates the complex gyrotropy axial vector $\mathbf{g}_{\text{global}}(\lambda) = (\det \mathbf{R}) \mathbf{R} \mathbf{g}_{\text{local}}(\lambda)$
     /// in the global frame for Bunge Euler angles `euler_deg`.
-    pub fn gyrotropy_global(&self, lambda_m: f64, euler_deg: [f64; 3]) -> Result<Option<[Complex64; 3]>, OpticsError> {
+    pub fn gyrotropy_global(
+        &self,
+        lambda_m: f64,
+        euler_deg: [f64; 3],
+    ) -> Result<Option<[Complex64; 3]>, OpticsError> {
         let Some(g_loc) = self.gyrotropy_crystal(lambda_m)? else {
             return Ok(None);
         };
@@ -614,7 +758,8 @@ impl Optical {
 
     /// The validity range in metres.
     pub fn range_m(&self) -> Option<(f64, f64)> {
-        self.range.map(|(lo, hi)| (lo * self.unit_m, hi * self.unit_m))
+        self.range
+            .map(|(lo, hi)| (lo * self.unit_m, hi * self.unit_m))
     }
 
     /// `(n, k, dn/dlambda, dk/dlambda)` for crystal axis 0, 1 or 2 (derivatives per metre), returning any `dn_dT_range` clamping metadata.
@@ -629,7 +774,13 @@ impl Optical {
         }
         let x = lambda_m / self.unit_m;
         let m = self.axes.model(axis);
-        let out_of = |lo: f64, hi: f64| OpticsError::OutOfRange { lambda_m, lo_m: lo * self.unit_m, hi_m: hi * self.unit_m, unit: self.wavelength_unit.clone(), unit_m: self.unit_m };
+        let out_of = |lo: f64, hi: f64| OpticsError::OutOfRange {
+            lambda_m,
+            lo_m: lo * self.unit_m,
+            hi_m: hi * self.unit_m,
+            unit: self.wavelength_unit.clone(),
+            unit_m: self.unit_m,
+        };
         let tol = 1e-12 * x.abs();
         if let Some((lo, hi)) = self.range {
             if x < lo - tol || x > hi + tol {
@@ -641,7 +792,10 @@ impl Optical {
                 return Err(out_of(lo, hi));
             }
         }
-        let (mut n, mut k, dn, mut dk) = m.dispersion.eval(x, self.unit_m).ok_or(OpticsError::NotFinite { lambda_m })?;
+        let (mut n, mut k, dn, mut dk) = m
+            .dispersion
+            .eval(x, self.unit_m)
+            .ok_or(OpticsError::NotFinite { lambda_m })?;
         if let Some((kl, kv)) = &m.k_data {
             if let Some((k_val, dk_val)) = interpolate(kl, kv, Interp::Pchip, x, false) {
                 k = k_val.max(0.0);
@@ -661,7 +815,8 @@ impl Optical {
             let t = tc.value;
             if let Some(theta) = m.dn_dt_einstein_theta {
                 let g_t = super::state_t::einstein_thermal_coordinate(t, theta);
-                let g_ref = super::state_t::einstein_thermal_coordinate(self.reference_temperature, theta);
+                let g_ref =
+                    super::state_t::einstein_thermal_coordinate(self.reference_temperature, theta);
                 n += m.dn_dt * (g_t - g_ref);
             } else {
                 n += m.dn_dt * (t - self.reference_temperature);
@@ -670,16 +825,29 @@ impl Optical {
         if !(n.is_finite() && k.is_finite()) {
             return Err(OpticsError::NotFinite { lambda_m });
         }
-        Ok(CheckedTempEval { value: (n, k, dn / self.unit_m, dk / self.unit_m), clamp })
+        Ok(CheckedTempEval {
+            value: (n, k, dn / self.unit_m, dk / self.unit_m),
+            clamp,
+        })
     }
 
     /// `(n, k, dn/dlambda, dk/dlambda)` for crystal axis 0, 1 or 2 (derivatives per metre).
-    pub fn nk(&self, axis: usize, lambda_m: f64, temp_k: Option<f64>) -> Result<(f64, f64, f64, f64), OpticsError> {
+    pub fn nk(
+        &self,
+        axis: usize,
+        lambda_m: f64,
+        temp_k: Option<f64>,
+    ) -> Result<(f64, f64, f64, f64), OpticsError> {
         self.nk_checked(axis, lambda_m, temp_k).map(|r| r.value)
     }
 
     /// Complex index `n - j k` together with any `dn_dT_range` clamping metadata.
-    pub fn index_checked(&self, axis: usize, lambda_m: f64, temp_k: Option<f64>) -> Result<CheckedTempEval<Complex64>, OpticsError> {
+    pub fn index_checked(
+        &self,
+        axis: usize,
+        lambda_m: f64,
+        temp_k: Option<f64>,
+    ) -> Result<CheckedTempEval<Complex64>, OpticsError> {
         let checked = self.nk_checked(axis, lambda_m, temp_k)?;
         Ok(CheckedTempEval {
             value: Complex64::new(checked.value.0, -checked.value.1),
@@ -688,18 +856,33 @@ impl Optical {
     }
 
     /// Complex index `n - j k`.
-    pub fn index(&self, axis: usize, lambda_m: f64, temp_k: Option<f64>) -> Result<Complex64, OpticsError> {
+    pub fn index(
+        &self,
+        axis: usize,
+        lambda_m: f64,
+        temp_k: Option<f64>,
+    ) -> Result<Complex64, OpticsError> {
         self.index_checked(axis, lambda_m, temp_k).map(|r| r.value)
     }
 
     /// `d(n - j k)/d lambda` per metre.
-    pub fn d_index_d_lambda(&self, axis: usize, lambda_m: f64, temp_k: Option<f64>) -> Result<Complex64, OpticsError> {
+    pub fn d_index_d_lambda(
+        &self,
+        axis: usize,
+        lambda_m: f64,
+        temp_k: Option<f64>,
+    ) -> Result<Complex64, OpticsError> {
         let (_, _, dn, dk) = self.nk(axis, lambda_m, temp_k)?;
         Ok(Complex64::new(dn, -dk))
     }
 
     /// Group index `n - lambda dn/dlambda` (real part).
-    pub fn group_index(&self, axis: usize, lambda_m: f64, temp_k: Option<f64>) -> Result<f64, OpticsError> {
+    pub fn group_index(
+        &self,
+        axis: usize,
+        lambda_m: f64,
+        temp_k: Option<f64>,
+    ) -> Result<f64, OpticsError> {
         let (n, _, dn, _) = self.nk(axis, lambda_m, temp_k)?;
         Ok(n - lambda_m * dn)
     }
@@ -723,8 +906,13 @@ impl Optical {
     }
 
     /// Relative permittivity along the three crystal axes, `(n - j k)^2`.
-    pub fn permittivity_diag(&self, lambda_m: f64, temp_k: Option<f64>) -> Result<[Complex64; 3], OpticsError> {
-        self.permittivity_diag_checked(lambda_m, temp_k).map(|(e, _)| e)
+    pub fn permittivity_diag(
+        &self,
+        lambda_m: f64,
+        temp_k: Option<f64>,
+    ) -> Result<[Complex64; 3], OpticsError> {
+        self.permittivity_diag_checked(lambda_m, temp_k)
+            .map(|(e, _)| e)
     }
 
     /// Relative permittivity tensor in the global frame for a rotated crystal, returning any per-axis `dn_dT_range` clamping events.
@@ -762,8 +950,14 @@ impl Optical {
     }
 
     /// Relative permittivity tensor in the global frame for a crystal rotated by the Bunge angles (degrees).
-    pub fn permittivity_global(&self, lambda_m: f64, temp_k: Option<f64>, euler_deg: [f64; 3]) -> Result<[[Complex64; 3]; 3], OpticsError> {
-        self.permittivity_global_checked(lambda_m, temp_k, euler_deg).map(|(m, _)| m)
+    pub fn permittivity_global(
+        &self,
+        lambda_m: f64,
+        temp_k: Option<f64>,
+        euler_deg: [f64; 3],
+    ) -> Result<[[Complex64; 3]; 3], OpticsError> {
+        self.permittivity_global_checked(lambda_m, temp_k, euler_deg)
+            .map(|(m, _)| m)
     }
 
     // ----- reading and writing -----
@@ -771,7 +965,9 @@ impl Optical {
     pub fn read(s: &mut Section) -> Result<Optical, MaterialError> {
         let unit_text = s.string("wavelength_unit")?;
         let unit_m = match &unit_text {
-            Some(u) => units::to_si(1.0, u, Dim::Length).map_err(|m| s.err("wavelength_unit", m))?,
+            Some(u) => {
+                units::to_si(1.0, u, Dim::Length).map_err(|m| s.err("wavelength_unit", m))?
+            }
             None => 1.0,
         };
         let range = match s.value("range") {
@@ -785,7 +981,8 @@ impl Optical {
                             if u.is_empty() {
                                 x
                             } else {
-                                units::to_si(x, &u, Dim::Length).map_err(|m| s.err("range", m))? / unit_m
+                                units::to_si(x, &u, Dim::Length).map_err(|m| s.err("range", m))?
+                                    / unit_m
                             }
                         }
                         other => s.number_of("range", other)?,
@@ -799,21 +996,34 @@ impl Optical {
                 }
                 Some((r[0], r[1]))
             }
-            Some(_) => return Err(s.err("range", "must be a list of two wavelengths, for example [0.21, 6.7]")),
+            Some(_) => {
+                return Err(s.err(
+                    "range",
+                    "must be a list of two wavelengths, for example [0.21, 6.7]",
+                ))
+            }
         };
-        let reference_temperature = s.quantity("reference_temperature", Dim::Temperature, None)?.unwrap_or(293.15);
+        let reference_temperature = s
+            .quantity("reference_temperature", Dim::Temperature, None)?
+            .unwrap_or(293.15);
         let source = read_sources(s, "source")?;
 
         let sub_names = ["ordinary", "extraordinary", "x", "y", "z"];
         let has_sub: Vec<&str> = sub_names.iter().copied().filter(|k| s.has(k)).collect();
-        let ctx = Ctx { unit_m, unit_given: unit_text.is_some(), range };
+        let ctx = Ctx {
+            unit_m,
+            unit_given: unit_text.is_some(),
+            range,
+        };
         let axes = if has_sub.is_empty() {
             Axes::Isotropic(read_model(s, &ctx)?)
         } else {
             if s.has("model") {
                 return Err(s.err("model", "cannot be combined with the per-axis tables [optical.ordinary]/[optical.extraordinary] or [optical.x]/[.y]/[.z]; put the model inside each table"));
             }
-            let uni = has_sub.iter().all(|k| *k == "ordinary" || *k == "extraordinary");
+            let uni = has_sub
+                .iter()
+                .all(|k| *k == "ordinary" || *k == "extraordinary");
             let bi = has_sub.iter().all(|k| *k == "x" || *k == "y" || *k == "z");
             if uni {
                 if has_sub.len() != 2 {
@@ -821,10 +1031,16 @@ impl Optical {
                 }
                 let mut o = s.sub("ordinary")?.unwrap();
                 let mut e = s.sub("extraordinary")?.unwrap();
-                Axes::Uniaxial { ordinary: read_model_finish(&mut o, &ctx)?, extraordinary: read_model_finish(&mut e, &ctx)? }
+                Axes::Uniaxial {
+                    ordinary: read_model_finish(&mut o, &ctx)?,
+                    extraordinary: read_model_finish(&mut e, &ctx)?,
+                }
             } else if bi {
                 if has_sub.len() != 3 {
-                    return Err(s.err("", "a biaxial crystal needs all of [optical.x], [optical.y] and [optical.z]"));
+                    return Err(s.err(
+                        "",
+                        "a biaxial crystal needs all of [optical.x], [optical.y] and [optical.z]",
+                    ));
                 }
                 let mut m = Vec::new();
                 for k in ["x", "y", "z"] {
@@ -833,7 +1049,10 @@ impl Optical {
                 }
                 Axes::Biaxial([m[0].clone(), m[1].clone(), m[2].clone()])
             } else {
-                return Err(s.err("", "mixes ordinary/extraordinary with x/y/z tables; use one of the two forms"));
+                return Err(s.err(
+                    "",
+                    "mixes ordinary/extraordinary with x/y/z tables; use one of the two forms",
+                ));
             }
         };
         let gyrotropy = read_gyrotropy(s, &ctx)?;
@@ -892,7 +1111,10 @@ impl Optical {
                 | Dispersion::Oscillators { .. } => {}
                 Dispersion::Tabulated { lambda, n, k, .. } => {
                     if let Some((tlo, thi)) = self.range {
-                        if m.dispersion.table_extent().is_some() && (tlo < lambda[0] * (1.0 - 1e-12) || thi > lambda[lambda.len() - 1] * (1.0 + 1e-12)) {
+                        if m.dispersion.table_extent().is_some()
+                            && (tlo < lambda[0] * (1.0 - 1e-12)
+                                || thi > lambda[lambda.len() - 1] * (1.0 + 1e-12))
+                        {
                             return Err(at(format!(
                                 "the range {tlo} to {thi} is wider than the table ({} to {}); shorten the range, extend the table, or write extrapolate = \"linear\" to allow it on purpose",
                                 lambda[0],
@@ -902,7 +1124,10 @@ impl Optical {
                     }
                     for (i, (nv, kv)) in n.iter().zip(k).enumerate() {
                         if *nv <= 0.0 {
-                            return Err(at(format!("table row {}: n must be positive (found {nv})", i + 1)));
+                            return Err(at(format!(
+                                "table row {}: n must be positive (found {nv})",
+                                i + 1
+                            )));
                         }
                         if *kv < 0.0 {
                             return Err(at(format!("table row {}: k must not be negative (found {kv}); loss is written as a positive k", i + 1)));
@@ -911,7 +1136,10 @@ impl Optical {
                 }
             }
             // sample the model over the range
-            if !matches!(m.dispersion, Dispersion::Constant { .. } | Dispersion::Tabulated { .. }) {
+            if !matches!(
+                m.dispersion,
+                Dispersion::Constant { .. } | Dispersion::Tabulated { .. }
+            ) {
                 for i in 0..=128 {
                     let x = lo + (hi - lo) * i as f64 / 128.0;
                     match m.dispersion.eval(x, self.unit_m) {
@@ -930,15 +1158,27 @@ impl Optical {
             t.insert("source".into(), v);
         }
         if !self.wavelength_unit.is_empty() {
-            t.insert("wavelength_unit".into(), self.wavelength_unit.clone().into());
+            t.insert(
+                "wavelength_unit".into(),
+                self.wavelength_unit.clone().into(),
+            );
         }
         if let Some((lo, hi)) = self.range {
-            t.insert("range".into(), toml::Value::Array(vec![toml::Value::Float(lo), toml::Value::Float(hi)]));
+            t.insert(
+                "range".into(),
+                toml::Value::Array(vec![toml::Value::Float(lo), toml::Value::Float(hi)]),
+            );
         }
-        t.insert("reference_temperature".into(), format!("{} K", self.reference_temperature).into());
+        t.insert(
+            "reference_temperature".into(),
+            format!("{} K", self.reference_temperature).into(),
+        );
         match &self.axes {
             Axes::Isotropic(m) => write_model(&mut t, m),
-            Axes::Uniaxial { ordinary, extraordinary } => {
+            Axes::Uniaxial {
+                ordinary,
+                extraordinary,
+            } => {
                 for (k, m) in [("ordinary", ordinary), ("extraordinary", extraordinary)] {
                     let mut s = toml::Table::new();
                     write_model(&mut s, m);
@@ -979,27 +1219,43 @@ fn read_gyrotropy(s: &mut Section, ctx: &Ctx) -> Result<Option<Gyrotropy>, Mater
         return Ok(None);
     }
     if let Some(mut sub) = s.sub("gyrotropy")? {
-        let kind = sub.string("model")?.unwrap_or_else(|| "constant".to_string());
+        let kind = sub
+            .string("model")?
+            .unwrap_or_else(|| "constant".to_string());
         let gyro = match kind.to_ascii_lowercase().as_str() {
             "constant" => {
-                let g = super::tensor::read_axial_vec3(&mut sub, "g")?
-                    .ok_or_else(|| sub.err("g", "constant gyrotropy needs g = [gx, gy, gz] or scalar gz"))?;
+                let g = super::tensor::read_axial_vec3(&mut sub, "g")?.ok_or_else(|| {
+                    sub.err(
+                        "g",
+                        "constant gyrotropy needs g = [gx, gy, gz] or scalar gz",
+                    )
+                })?;
                 let g_im = super::tensor::read_axial_vec3(&mut sub, "g_im")?.unwrap_or([0.0; 3]);
                 Gyrotropy::Constant { g, g_im }
             }
             "lorentz" => {
                 if !ctx.unit_given {
-                    return Err(sub.err("wavelength_unit", "is required in [optical] for lorentz gyrotropy"));
+                    return Err(sub.err(
+                        "wavelength_unit",
+                        "is required in [optical] for lorentz gyrotropy",
+                    ));
                 }
                 let fu = sub.string("frequency_unit")?.ok_or_else(|| {
-                    sub.err("frequency_unit", "is required for lorentz gyrotropy (e.g. \"eV\", \"THz\", \"rad/s\")")
+                    sub.err(
+                        "frequency_unit",
+                        "is required for lorentz gyrotropy (e.g. \"eV\", \"THz\", \"rad/s\")",
+                    )
                 })?;
-                let scale = units::to_si(1.0, &fu, Dim::Frequency).map_err(|m| sub.err("frequency_unit", m))?;
-                let axis = super::tensor::read_axial_vec3(&mut sub, "axis")?.unwrap_or([0.0, 0.0, 1.0]);
+                let scale = units::to_si(1.0, &fu, Dim::Frequency)
+                    .map_err(|m| sub.err("frequency_unit", m))?;
+                let axis =
+                    super::tensor::read_axial_vec3(&mut sub, "axis")?.unwrap_or([0.0, 0.0, 1.0]);
                 let g_inf = sub.number("g_inf")?.unwrap_or(0.0);
                 let plasma = sub
                     .quantity("plasma_frequency", Dim::Frequency, Some(&fu))?
-                    .ok_or_else(|| sub.err("plasma_frequency", "is missing for lorentz gyrotropy"))?;
+                    .ok_or_else(|| {
+                        sub.err("plasma_frequency", "is missing for lorentz gyrotropy")
+                    })?;
                 if plasma <= 0.0 {
                     return Err(sub.err("plasma_frequency", "must be positive"));
                 }
@@ -1015,22 +1271,43 @@ fn read_gyrotropy(s: &mut Section, ctx: &Ctx) -> Result<Option<Gyrotropy>, Mater
                 let mut lorentz = Vec::with_capacity(rows.len());
                 for (i, row) in rows.iter().enumerate() {
                     let toml::Value::Array(r) = row else {
-                        return Err(sub.err("oscillators", format!("row {} must be [f, resonance, damping]", i + 1)));
+                        return Err(sub.err(
+                            "oscillators",
+                            format!("row {} must be [f, resonance, damping]", i + 1),
+                        ));
                     };
                     if r.len() != 3 {
-                        return Err(sub.err("oscillators", format!("row {} must have 3 entries [f, resonance, damping]", i + 1)));
+                        return Err(sub.err(
+                            "oscillators",
+                            format!("row {} must have 3 entries [f, resonance, damping]", i + 1),
+                        ));
                     }
-                    let x: Vec<f64> = r.iter().map(|e| sub.number_of("oscillators", e)).collect::<Result<_, _>>()?;
+                    let x: Vec<f64> = r
+                        .iter()
+                        .map(|e| sub.number_of("oscillators", e))
+                        .collect::<Result<_, _>>()?;
                     if x[1] <= 0.0 || x[2] < 0.0 {
-                        return Err(sub.err("oscillators", format!("row {}: resonance must be > 0 and damping >= 0", i + 1)));
+                        return Err(sub.err(
+                            "oscillators",
+                            format!("row {}: resonance must be > 0 and damping >= 0", i + 1),
+                        ));
                     }
                     lorentz.push([x[0], x[1] * scale, x[2] * scale]);
                 }
-                Gyrotropy::Lorentz { axis, g_inf, plasma, lorentz, frequency_unit: fu }
+                Gyrotropy::Lorentz {
+                    axis,
+                    g_inf,
+                    plasma,
+                    lorentz,
+                    frequency_unit: fu,
+                }
             }
             "tabulated" => {
                 if !ctx.unit_given {
-                    return Err(sub.err("wavelength_unit", "is required in [optical] for tabulated gyrotropy"));
+                    return Err(sub.err(
+                        "wavelength_unit",
+                        "is required in [optical] for tabulated gyrotropy",
+                    ));
                 }
                 let rows = match sub.value("data") {
                     Some(toml::Value::Array(r)) => r,
@@ -1052,14 +1329,24 @@ fn read_gyrotropy(s: &mut Section, ctx: &Ctx) -> Result<Option<Gyrotropy>, Mater
                     if !matches!(r.len(), 2 | 3 | 4 | 7) {
                         return Err(sub.err(
                             "data",
-                            format!("row {} has {} entries; expected 2, 3, 4, or 7 columns", i + 1, r.len()),
+                            format!(
+                                "row {} has {} entries; expected 2, 3, 4, or 7 columns",
+                                i + 1,
+                                r.len()
+                            ),
                         ));
                     }
                     if width != 0 && width != r.len() {
-                        return Err(sub.err("data", "all tabulated gyrotropy rows must have the same number of columns"));
+                        return Err(sub.err(
+                            "data",
+                            "all tabulated gyrotropy rows must have the same number of columns",
+                        ));
                     }
                     width = r.len();
-                    let v: Vec<f64> = r.iter().map(|e| sub.number_of("data", e)).collect::<Result<_, _>>()?;
+                    let v: Vec<f64> = r
+                        .iter()
+                        .map(|e| sub.number_of("data", e))
+                        .collect::<Result<_, _>>()?;
                     lambda.push(v[0]);
                     match width {
                         2 => g_re.push([0.0, 0.0, v[1]]),
@@ -1089,24 +1376,43 @@ fn read_gyrotropy(s: &mut Section, ctx: &Ctx) -> Result<Option<Gyrotropy>, Mater
                 let interpolation = match sub.string("interpolation")?.as_deref() {
                     None | Some("pchip") => Interp::Pchip,
                     Some("linear") => Interp::Linear,
-                    Some(o) => return Err(sub.err("interpolation", format!("unknown interpolation '{o}'"))),
+                    Some(o) => {
+                        return Err(sub.err("interpolation", format!("unknown interpolation '{o}'")))
+                    }
                 };
                 let extrapolate = match sub.string("extrapolate")?.as_deref() {
                     None | Some("error") => Extrapolate::Error,
                     Some("linear") => Extrapolate::Linear,
-                    Some(o) => return Err(sub.err("extrapolate", format!("unknown extrapolate '{o}'"))),
+                    Some(o) => {
+                        return Err(sub.err("extrapolate", format!("unknown extrapolate '{o}'")))
+                    }
                 };
-                Gyrotropy::Tabulated { lambda, g_re, g_im, interpolation, extrapolate }
+                Gyrotropy::Tabulated {
+                    lambda,
+                    g_re,
+                    g_im,
+                    interpolation,
+                    extrapolate,
+                }
             }
             other => {
-                return Err(sub.err("model", format!("unknown gyrotropy model '{other}'; use constant, lorentz, or tabulated")))
+                return Err(sub.err(
+                    "model",
+                    format!(
+                        "unknown gyrotropy model '{other}'; use constant, lorentz, or tabulated"
+                    ),
+                ))
             }
         };
         sub.finish(GYROTROPY_KEYS)?;
         Ok(Some(gyro))
     } else {
-        let g = super::tensor::read_axial_vec3(s, "gyrotropy")?
-            .ok_or_else(|| s.err("gyrotropy", "must be [gx, gy, gz], a scalar gz, or a [optical.gyrotropy] table"))?;
+        let g = super::tensor::read_axial_vec3(s, "gyrotropy")?.ok_or_else(|| {
+            s.err(
+                "gyrotropy",
+                "must be [gx, gy, gz], a scalar gz, or a [optical.gyrotropy] table",
+            )
+        })?;
         Ok(Some(Gyrotropy::Constant { g, g_im: [0.0; 3] }))
     }
 }
@@ -1123,7 +1429,13 @@ fn write_gyrotropy(t: &mut toml::Table, gyro: &Gyrotropy) {
             sub.insert("g_im".into(), fl(g_im));
             t.insert("gyrotropy".into(), toml::Value::Table(sub));
         }
-        Gyrotropy::Lorentz { axis, g_inf, plasma, lorentz, frequency_unit } => {
+        Gyrotropy::Lorentz {
+            axis,
+            g_inf,
+            plasma,
+            lorentz,
+            frequency_unit,
+        } => {
             let s = freq_scale(frequency_unit);
             let mut sub = toml::Table::new();
             sub.insert("model".into(), "lorentz".into());
@@ -1133,11 +1445,20 @@ fn write_gyrotropy(t: &mut toml::Table, gyro: &Gyrotropy) {
             }
             sub.insert("frequency_unit".into(), frequency_unit.clone().into());
             sub.insert("plasma_frequency".into(), toml::Value::Float(plasma / s));
-            let rows = lorentz.iter().map(|[f, w0, g]| fl(&[*f, w0 / s, g / s])).collect();
+            let rows = lorentz
+                .iter()
+                .map(|[f, w0, g]| fl(&[*f, w0 / s, g / s]))
+                .collect();
             sub.insert("oscillators".into(), toml::Value::Array(rows));
             t.insert("gyrotropy".into(), toml::Value::Table(sub));
         }
-        Gyrotropy::Tabulated { lambda, g_re, g_im, interpolation, extrapolate } => {
+        Gyrotropy::Tabulated {
+            lambda,
+            g_re,
+            g_im,
+            interpolation,
+            extrapolate,
+        } => {
             let mut sub = toml::Table::new();
             sub.insert("model".into(), "tabulated".into());
             let rows = lambda
@@ -1147,7 +1468,10 @@ fn write_gyrotropy(t: &mut toml::Table, gyro: &Gyrotropy) {
                     if g_im.is_empty() {
                         fl(&[l, g_re[i][0], g_re[i][1], g_re[i][2]])
                     } else {
-                        fl(&[l, g_re[i][0], g_im[i][0], g_re[i][1], g_im[i][1], g_re[i][2], g_im[i][2]])
+                        fl(&[
+                            l, g_re[i][0], g_im[i][0], g_re[i][1], g_im[i][1], g_re[i][2],
+                            g_im[i][2],
+                        ])
                     }
                 })
                 .collect();
@@ -1216,7 +1540,10 @@ fn read_k_data(s: &mut Section, need_unit: bool) -> Result<Option<KDataTable>, M
         return Ok(None);
     };
     if !need_unit {
-        return Err(s.err("wavelength_unit", "is required in [optical] when using k_data"));
+        return Err(s.err(
+            "wavelength_unit",
+            "is required in [optical] when using k_data",
+        ));
     }
     let toml::Value::Array(rows) = v else {
         return Err(s.err("k_data", "must be [[wavelength, k], ...]"));
@@ -1228,21 +1555,37 @@ fn read_k_data(s: &mut Section, need_unit: bool) -> Result<Option<KDataTable>, M
             return Err(s.err("k_data", format!("row {} must be [wavelength, k]", i + 1)));
         };
         if r.len() != 2 {
-            return Err(s.err("k_data", format!("row {} has {} entries; expected [wavelength, k]", i + 1, r.len())));
+            return Err(s.err(
+                "k_data",
+                format!(
+                    "row {} has {} entries; expected [wavelength, k]",
+                    i + 1,
+                    r.len()
+                ),
+            ));
         }
         let wl = s.number_of("k_data", &r[0])?;
         let k = s.number_of("k_data", &r[1])?;
         if wl <= 0.0 || k < 0.0 {
-            return Err(s.err("k_data", format!("row {}: wavelength must be > 0 and k must be >= 0", i + 1)));
+            return Err(s.err(
+                "k_data",
+                format!("row {}: wavelength must be > 0 and k must be >= 0", i + 1),
+            ));
         }
         if kl.last().is_some_and(|&prev: &f64| wl <= prev) {
-            return Err(s.err("k_data", format!("row {}: wavelengths must strictly increase", i + 1)));
+            return Err(s.err(
+                "k_data",
+                format!("row {}: wavelengths must strictly increase", i + 1),
+            ));
         }
         kl.push(wl);
         kv.push(k);
     }
     if kl.len() < 2 {
-        return Err(s.err("k_data", "k_data requires at least two [wavelength, k] rows"));
+        return Err(s.err(
+            "k_data",
+            "k_data requires at least two [wavelength, k] rows",
+        ));
     }
     Ok(Some((kl, kv)))
 }
@@ -1251,12 +1594,17 @@ fn read_dn_dt_range(s: &mut Section) -> Result<Option<[f64; 2]>, MaterialError> 
     let Some(v) = s.value("dn_dT_range") else {
         return Ok(None);
     };
-    let u = s.string("dn_dT_range_unit")?.unwrap_or_else(|| "K".to_string());
+    let u = s
+        .string("dn_dT_range_unit")?
+        .unwrap_or_else(|| "K".to_string());
     let toml::Value::Array(a) = v else {
         return Err(s.err("dn_dT_range", "must be [T_min, T_max]"));
     };
     if a.len() != 2 {
-        return Err(s.err("dn_dT_range", "dn_dT_range must have 2 elements [T_min, T_max]"));
+        return Err(s.err(
+            "dn_dT_range",
+            "dn_dT_range must have 2 elements [T_min, T_max]",
+        ));
     }
     let lo_raw = s.number_of("dn_dT_range", &a[0])?;
     let hi_raw = s.number_of("dn_dT_range", &a[1])?;
@@ -1269,12 +1617,20 @@ fn read_dn_dt_range(s: &mut Section) -> Result<Option<[f64; 2]>, MaterialError> 
 }
 
 fn read_model(s: &mut Section, ctx: &Ctx) -> Result<AxisModel, MaterialError> {
-    let kind = s.string("model")?.ok_or_else(|| s.err("model", "is missing; write model = \"constant\", \"sellmeier\", \"cauchy\" or \"tabulated\""))?;
+    let kind = s.string("model")?.ok_or_else(|| {
+        s.err(
+            "model",
+            "is missing; write model = \"constant\", \"sellmeier\", \"cauchy\" or \"tabulated\"",
+        )
+    })?;
     let dn_dt = s.quantity("dn_dT", Dim::PerKelvin, None)?.unwrap_or(0.0);
     let dn_dt_einstein_theta = s.quantity("dn_dT_einstein_theta", Dim::Temperature, Some("K"))?;
     if let Some(th) = dn_dt_einstein_theta {
         if th <= 0.0 {
-            return Err(s.err("dn_dT_einstein_theta", "Einstein temperature Theta_E must be positive"));
+            return Err(s.err(
+                "dn_dT_einstein_theta",
+                "Einstein temperature Theta_E must be positive",
+            ));
         }
     }
     let dn_dt_range = read_dn_dt_range(s)?;
@@ -1512,12 +1868,24 @@ fn write_model(t: &mut toml::Table, m: &AxisModel) {
         Dispersion::Cauchy { coefficients } => {
             t.insert("coefficients".into(), fl(coefficients));
         }
-        Dispersion::Tabulated { lambda, n, k, interpolation, extrapolate } => {
+        Dispersion::Tabulated {
+            lambda,
+            n,
+            k,
+            interpolation,
+            extrapolate,
+        } => {
             let with_k = k.iter().any(|x| *x != 0.0);
             let rows = lambda
                 .iter()
                 .enumerate()
-                .map(|(i, l)| if with_k { fl(&[*l, n[i], k[i]]) } else { fl(&[*l, n[i]]) })
+                .map(|(i, l)| {
+                    if with_k {
+                        fl(&[*l, n[i], k[i]])
+                    } else {
+                        fl(&[*l, n[i]])
+                    }
+                })
                 .collect();
             t.insert("data".into(), toml::Value::Array(rows));
             if *interpolation == Interp::Linear {
@@ -1534,7 +1902,13 @@ fn write_model(t: &mut toml::Table, m: &AxisModel) {
         | Dispersion::RiiFormula6 { coefficients } => {
             t.insert("coefficients".into(), fl(coefficients));
         }
-        Dispersion::Oscillators { eps_inf, plasma, drude, lorentz, frequency_unit } => {
+        Dispersion::Oscillators {
+            eps_inf,
+            plasma,
+            drude,
+            lorentz,
+            frequency_unit,
+        } => {
             let s = freq_scale(frequency_unit);
             t.insert("frequency_unit".into(), frequency_unit.clone().into());
             if *eps_inf != 1.0 {
@@ -1548,7 +1922,10 @@ fn write_model(t: &mut toml::Table, m: &AxisModel) {
                 }
             }
             if !lorentz.is_empty() {
-                let rows = lorentz.iter().map(|[f, w0, g]| fl(&[*f, w0 / s, g / s])).collect();
+                let rows = lorentz
+                    .iter()
+                    .map(|[f, w0, g]| fl(&[*f, w0 / s, g / s]))
+                    .collect();
                 t.insert("oscillators".into(), toml::Value::Array(rows));
             }
         }
@@ -1566,13 +1943,26 @@ fn write_model(t: &mut toml::Table, m: &AxisModel) {
         t.insert("dn_dT_range".into(), fl(&[lo, hi]));
     }
     if let Some((kl, kv)) = &m.k_data {
-        let rows = kl.iter().enumerate().map(|(i, l)| fl(&[*l, kv[i]])).collect();
+        let rows = kl
+            .iter()
+            .enumerate()
+            .map(|(i, l)| fl(&[*l, kv[i]]))
+            .collect();
         t.insert("k_data".into(), toml::Value::Array(rows));
     }
 }
 
 /// Keys of the `[optical]` table itself (the model keys of an isotropic material live there too).
-pub const OPTICAL_KEYS: &[&str] = &["wavelength_unit", "range", "reference_temperature", "ordinary", "extraordinary", "x", "y", "z"];
+pub const OPTICAL_KEYS: &[&str] = &[
+    "wavelength_unit",
+    "range",
+    "reference_temperature",
+    "ordinary",
+    "extraordinary",
+    "x",
+    "y",
+    "z",
+];
 
 fn freq_scale(unit: &str) -> f64 {
     units::to_si(1.0, unit, Dim::Frequency).unwrap_or(1.0)
@@ -1591,7 +1981,15 @@ mod tests {
             reference_temperature: 293.15,
             axes: Axes::Isotropic(AxisModel {
                 source: Vec::new(),
-                dispersion: Dispersion::Sellmeier { a: 1.0, b: vec![0.6961663, 0.4079426, 0.8974794], c: vec![0.0684043_f64.powi(2), 0.1162414_f64.powi(2), 9.896161_f64.powi(2)] },
+                dispersion: Dispersion::Sellmeier {
+                    a: 1.0,
+                    b: vec![0.6961663, 0.4079426, 0.8974794],
+                    c: vec![
+                        0.0684043_f64.powi(2),
+                        0.1162414_f64.powi(2),
+                        9.896161_f64.powi(2),
+                    ],
+                },
                 dn_dt: 0.0,
                 k_data: None,
                 dn_dt_einstein_theta: None,
@@ -1638,7 +2036,9 @@ mod tests {
         }
         let mut prev = f64::INFINITY;
         for i in 0..=400 {
-            let v = interpolate(&x, &y, Interp::Pchip, 1.0 + i as f64 * 0.01, false).unwrap().0;
+            let v = interpolate(&x, &y, Interp::Pchip, 1.0 + i as f64 * 0.01, false)
+                .unwrap()
+                .0;
             assert!(v <= prev + 1e-12);
             prev = v;
         }
@@ -1656,7 +2056,9 @@ mod tests {
             reference_temperature: 293.15,
             axes: Axes::Isotropic(AxisModel {
                 dispersion: Dispersion::RiiFormula4 {
-                    coefficients: vec![4.9048, 0.11768, 0.0, 0.0475, 1.0, 0.0, 0.0, 1.0, 1.0, -0.027169, 2.0],
+                    coefficients: vec![
+                        4.9048, 0.11768, 0.0, 0.0475, 1.0, 0.0, 0.0, 1.0, 1.0, -0.027169, 2.0,
+                    ],
                 },
                 source: Vec::new(),
                 dn_dt: 0.0,
@@ -1668,7 +2070,9 @@ mod tests {
         };
         let f5 = Optical {
             axes: Axes::Isotropic(AxisModel {
-                dispersion: Dispersion::RiiFormula5 { coefficients: vec![2.391, 0.012, -2.0, 0.0005, -4.0] },
+                dispersion: Dispersion::RiiFormula5 {
+                    coefficients: vec![2.391, 0.012, -2.0, 0.0005, -4.0],
+                },
                 source: Vec::new(),
                 dn_dt: 0.0,
                 k_data: None,
@@ -1679,7 +2083,9 @@ mod tests {
         };
         let f6 = Optical {
             axes: Axes::Isotropic(AxisModel {
-                dispersion: Dispersion::RiiFormula6 { coefficients: vec![0.0, 0.05792105, 238.0185, 0.00167917, 57.362] },
+                dispersion: Dispersion::RiiFormula6 {
+                    coefficients: vec![0.0, 0.05792105, 238.0185, 0.00167917, 57.362],
+                },
                 source: Vec::new(),
                 dn_dt: 0.0,
                 k_data: None,
@@ -1692,8 +2098,12 @@ mod tests {
             let l = 1.55e-6;
             let h = 1e-11;
             let (_, _, dn, _) = o.nk(0, l, None).unwrap();
-            let fd = (o.nk(0, l + h, None).unwrap().0 - o.nk(0, l - h, None).unwrap().0) / (2.0 * h);
-            assert!((dn - fd).abs() < 1e-3 * fd.abs().max(1.0), "derivative mismatch: {dn} vs {fd}");
+            let fd =
+                (o.nk(0, l + h, None).unwrap().0 - o.nk(0, l - h, None).unwrap().0) / (2.0 * h);
+            assert!(
+                (dn - fd).abs() < 1e-3 * fd.abs().max(1.0),
+                "derivative mismatch: {dn} vs {fd}"
+            );
         }
     }
 

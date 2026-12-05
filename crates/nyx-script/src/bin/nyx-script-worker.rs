@@ -13,7 +13,9 @@ use std::{io, panic, process::ExitCode, thread};
 
 use monty_proto::{
     pb,
-    worker::{fatal_error_event, protocol_violation, EventSink, HandleOutcome, SessionBudget, Worker},
+    worker::{
+        fatal_error_event, protocol_violation, EventSink, HandleOutcome, SessionBudget, Worker,
+    },
     write_frame, FrameError, FrameReader,
 };
 use monty_types::memory_limit_with_headroom;
@@ -51,7 +53,11 @@ fn serve() -> ExitCode {
     // the memory baseline is taken on the pristine worker: a session's first request is decoded before its ceiling is armed
     apply_budget(worker.session_budget());
     if let Err(err) = containment::apply() {
-        fatal(&worker, &mut sink, &format!("worker OS containment failed: {err}"));
+        fatal(
+            &worker,
+            &mut sink,
+            &format!("worker OS containment failed: {err}"),
+        );
         return ExitCode::from(5);
     }
 
@@ -67,7 +73,13 @@ fn serve() -> ExitCode {
                     Ok(HandleOutcome::Fatal) => return ExitCode::from(4),
                     // an oversize event was refused before any byte was written, so the stream is in step and the engine gets a last message
                     Err(FrameError::FrameTooLarge { len, max }) => {
-                        fatal(&worker, &mut sink, &format!("response frame of {len} bytes exceeds maximum of {max} bytes"));
+                        fatal(
+                            &worker,
+                            &mut sink,
+                            &format!(
+                                "response frame of {len} bytes exceeds maximum of {max} bytes"
+                            ),
+                        );
                         return ExitCode::from(EX_PROTOCOL);
                     }
                     // writing failed: the engine is gone
@@ -78,13 +90,20 @@ fn serve() -> ExitCode {
             Ok(None) => return ExitCode::SUCCESS,
             // the frame arrived whole but its payload did not decode: answer with an error that ends the turn and go on
             Err(FrameError::Decode(err)) => {
-                if sink.send(&protocol_violation(&format!("malformed request: {err}"))).is_err() {
+                if sink
+                    .send(&protocol_violation(&format!("malformed request: {err}")))
+                    .is_err()
+                {
                     return ExitCode::from(3);
                 }
             }
             // the stream is out of step: nothing can be recovered
             Err(err) => {
-                fatal(&worker, &mut sink, &format!("malformed request frame: {err}"));
+                fatal(
+                    &worker,
+                    &mut sink,
+                    &format!("malformed request frame: {err}"),
+                );
                 return ExitCode::from(EX_PROTOCOL);
             }
         }
@@ -93,7 +112,8 @@ fn serve() -> ExitCode {
 
 fn apply_budget(budget: SessionBudget) {
     let hard_memory_limit = memory_limit_with_headroom(budget.max_memory, budget.type_check);
-    monty_alloc::set_hard_limit(hard_memory_limit).expect("the allocator of this program must be monty-alloc's");
+    monty_alloc::set_hard_limit(hard_memory_limit)
+        .expect("the allocator of this program must be monty-alloc's");
 }
 
 struct StdoutSink;
@@ -117,7 +137,10 @@ fn fatal(worker: &Worker, sink: &mut impl EventSink, message: &str) {
 fn install_panic_hook() {
     let default_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        let _ = write_frame(&mut io::stdout(), &fatal_error_event(&format!("worker panicked: {info}")));
+        let _ = write_frame(
+            &mut io::stdout(),
+            &fatal_error_event(&format!("worker panicked: {info}")),
+        );
         default_hook(info);
     }));
 }
@@ -147,12 +170,17 @@ mod containment {
         let set_policy = |policy: i32, flags: u32, label: &str| -> Result<(), String> {
             let buf = PolicyFlags { flags };
             // SAFETY: `buf` is a 4-byte `#[repr(C)]` mitigation policy struct matching Win32 `PROCESS_MITIGATION_*_POLICY` and outlives the call.
-            let ok = unsafe { SetProcessMitigationPolicy(policy, &buf, std::mem::size_of::<PolicyFlags>()) };
+            let ok = unsafe {
+                SetProcessMitigationPolicy(policy, &buf, std::mem::size_of::<PolicyFlags>())
+            };
             if ok != 0 {
                 return Ok(());
             }
             let err = std::io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)) {
+            if matches!(
+                err.raw_os_error(),
+                Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+            ) {
                 return Ok(());
             }
             Err(format!("{label}: {err}"))
@@ -378,7 +406,12 @@ mod containment {
         }
 
         const fn bpf_stmt(code: u16, k: u32) -> SockFilter {
-            SockFilter { code, jt: 0, jf: 0, k }
+            SockFilter {
+                code,
+                jt: 0,
+                jf: 0,
+                k,
+            }
         }
 
         const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
@@ -470,7 +503,10 @@ mod containment {
         // 1. Disallow privilege escalation before Landlock and seccomp.
         // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` takes scalar arguments only.
         if unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) } != 0 {
-            return Err(format!("prctl(PR_SET_NO_NEW_PRIVS) failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
 
         // 2. Clamp file/core/descriptor limits softly without touching RLIMIT_NPROC.
@@ -479,17 +515,29 @@ mod containment {
             (RLIMIT_FSIZE, 0u64, "RLIMIT_FSIZE"),
             (RLIMIT_NOFILE, 16u64, "RLIMIT_NOFILE"),
         ] {
-            let mut cur = Rlimit { rlim_cur: 0, rlim_max: 0 };
+            let mut cur = Rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
             // SAFETY: `cur` is valid writable storage for `struct rlimit`.
             if unsafe { getrlimit(resource, &mut cur) } != 0 {
-                return Err(format!("getrlimit({label}) failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "getrlimit({label}) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let new_max = cur.rlim_max.min(target);
             let new_cur = cur.rlim_cur.min(new_max);
-            let desired = Rlimit { rlim_cur: new_cur, rlim_max: new_max };
+            let desired = Rlimit {
+                rlim_cur: new_cur,
+                rlim_max: new_max,
+            };
             // SAFETY: `desired` is valid initialized storage for `struct rlimit`.
             if unsafe { setrlimit(resource, &desired) } != 0 {
-                return Err(format!("setrlimit({label}) failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "setrlimit({label}) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
         }
 
@@ -516,7 +564,9 @@ mod containment {
             if abi >= 3 {
                 handled |= LANDLOCK_ACCESS_FS_TRUNCATE;
             }
-            let attr = LandlockRulesetAttr { handled_access_fs: handled };
+            let attr = LandlockRulesetAttr {
+                handled_access_fs: handled,
+            };
             // SAFETY: `attr` is initialized `LandlockRulesetAttr` with exact matching byte size.
             let ruleset_fd = unsafe {
                 syscall(
@@ -535,7 +585,11 @@ mod containment {
                 let fd = ruleset_fd as i32;
                 // SAFETY: `fd` is an open Landlock ruleset descriptor owned by this scope.
                 let rc = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0usize) };
-                let restrict_err = if rc < 0 { Some(std::io::Error::last_os_error()) } else { None };
+                let restrict_err = if rc < 0 {
+                    Some(std::io::Error::last_os_error())
+                } else {
+                    None
+                };
                 // SAFETY: closes `fd` unconditionally before inspecting error.
                 unsafe {
                     let _ = close(fd);
@@ -550,7 +604,8 @@ mod containment {
         if let Some(arch) = LinuxArch::current() {
             let filter = build_filter(arch);
             let prog = SockFprog {
-                len: u16::try_from(filter.len()).map_err(|_| "seccomp filter exceeds u16 length".to_string())?,
+                len: u16::try_from(filter.len())
+                    .map_err(|_| "seccomp filter exceeds u16 length".to_string())?,
                 filter: filter.as_ptr(),
             };
             // SAFETY: `prog` points to `filter` which stays pinned and immutable across `prctl`.
@@ -564,7 +619,10 @@ mod containment {
                 )
             };
             if rc != 0 {
-                return Err(format!("prctl(PR_SET_SECCOMP) failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "prctl(PR_SET_SECCOMP) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
         }
         Ok(())
@@ -579,8 +637,8 @@ mod containment {
 #[cfg(test)]
 mod tests {
     use super::containment::linux_bpf::{
-        build_filter, LinuxArch, SockFilter, AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, SECCOMP_RET_ALLOW,
-        SECCOMP_RET_ERRNO_EPERM, SECCOMP_RET_KILL_PROCESS,
+        build_filter, LinuxArch, SockFilter, AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64,
+        SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO_EPERM, SECCOMP_RET_KILL_PROCESS,
     };
     use std::collections::BTreeSet;
 
@@ -618,37 +676,102 @@ mod tests {
     #[test]
     fn linux_seccomp_bpf_enforces_allow_kill_and_default_eperm() {
         for (arch, audit, read_nr, execve_nr, socket_nr, openat_nr) in [
-            (LinuxArch::X86_64, AUDIT_ARCH_X86_64, 0u32, 59u32, 41u32, 257u32),
-            (LinuxArch::Aarch64, AUDIT_ARCH_AARCH64, 63u32, 221u32, 198u32, 56u32),
+            (
+                LinuxArch::X86_64,
+                AUDIT_ARCH_X86_64,
+                0u32,
+                59u32,
+                41u32,
+                257u32,
+            ),
+            (
+                LinuxArch::Aarch64,
+                AUDIT_ARCH_AARCH64,
+                63u32,
+                221u32,
+                198u32,
+                56u32,
+            ),
         ] {
             let allow_set: BTreeSet<u32> = arch.allow_syscalls().iter().copied().collect();
             let kill_set: BTreeSet<u32> = arch.kill_syscalls().iter().copied().collect();
-            assert_eq!(allow_set.len(), arch.allow_syscalls().len(), "duplicate allow syscall");
-            assert_eq!(kill_set.len(), arch.kill_syscalls().len(), "duplicate kill syscall");
-            assert!(allow_set.is_disjoint(&kill_set), "allow and kill sets overlap");
-            assert!(!allow_set.contains(&arch.sys_fcntl()) && !kill_set.contains(&arch.sys_fcntl()));
+            assert_eq!(
+                allow_set.len(),
+                arch.allow_syscalls().len(),
+                "duplicate allow syscall"
+            );
+            assert_eq!(
+                kill_set.len(),
+                arch.kill_syscalls().len(),
+                "duplicate kill syscall"
+            );
+            assert!(
+                allow_set.is_disjoint(&kill_set),
+                "allow and kill sets overlap"
+            );
+            assert!(
+                !allow_set.contains(&arch.sys_fcntl()) && !kill_set.contains(&arch.sys_fcntl())
+            );
 
             let insns = build_filter(arch);
             assert!(insns.len() < 4096);
 
             for &nr in arch.allow_syscalls() {
-                assert_eq!(eval_bpf(&insns, audit, nr, 0), SECCOMP_RET_ALLOW, "allow nr={nr}");
+                assert_eq!(
+                    eval_bpf(&insns, audit, nr, 0),
+                    SECCOMP_RET_ALLOW,
+                    "allow nr={nr}"
+                );
             }
             for &nr in arch.kill_syscalls() {
-                assert_eq!(eval_bpf(&insns, audit, nr, 0), SECCOMP_RET_KILL_PROCESS, "kill nr={nr}");
+                assert_eq!(
+                    eval_bpf(&insns, audit, nr, 0),
+                    SECCOMP_RET_KILL_PROCESS,
+                    "kill nr={nr}"
+                );
             }
             assert_eq!(eval_bpf(&insns, audit, read_nr, 0), SECCOMP_RET_ALLOW);
-            assert_eq!(eval_bpf(&insns, audit, execve_nr, 0), SECCOMP_RET_KILL_PROCESS);
-            assert_eq!(eval_bpf(&insns, audit, socket_nr, 0), SECCOMP_RET_KILL_PROCESS);
-            assert_eq!(eval_bpf(&insns, audit, openat_nr, 0), SECCOMP_RET_ERRNO_EPERM);
-            assert_eq!(eval_bpf(&insns, audit, arch.sys_fcntl(), 1), SECCOMP_RET_ALLOW);
-            assert_eq!(eval_bpf(&insns, audit, arch.sys_fcntl(), 2), SECCOMP_RET_ALLOW);
-            assert_eq!(eval_bpf(&insns, audit, arch.sys_fcntl(), 3), SECCOMP_RET_ALLOW);
-            assert_eq!(eval_bpf(&insns, audit, arch.sys_fcntl(), 0), SECCOMP_RET_ERRNO_EPERM);
-            assert_eq!(eval_bpf(&insns, audit, arch.sys_fcntl(), (1u64 << 32) | 1), SECCOMP_RET_ERRNO_EPERM);
+            assert_eq!(
+                eval_bpf(&insns, audit, execve_nr, 0),
+                SECCOMP_RET_KILL_PROCESS
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, socket_nr, 0),
+                SECCOMP_RET_KILL_PROCESS
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, openat_nr, 0),
+                SECCOMP_RET_ERRNO_EPERM
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, arch.sys_fcntl(), 1),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, arch.sys_fcntl(), 2),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, arch.sys_fcntl(), 3),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, arch.sys_fcntl(), 0),
+                SECCOMP_RET_ERRNO_EPERM
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, arch.sys_fcntl(), (1u64 << 32) | 1),
+                SECCOMP_RET_ERRNO_EPERM
+            );
             // Wrong architecture & x32 compat syscall ABI must kill process
-            assert_eq!(eval_bpf(&insns, audit ^ 1, read_nr, 0), SECCOMP_RET_KILL_PROCESS);
-            assert_eq!(eval_bpf(&insns, audit, 0x4000_0000 | execve_nr, 0), SECCOMP_RET_KILL_PROCESS);
+            assert_eq!(
+                eval_bpf(&insns, audit ^ 1, read_nr, 0),
+                SECCOMP_RET_KILL_PROCESS
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, 0x4000_0000 | execve_nr, 0),
+                SECCOMP_RET_KILL_PROCESS
+            );
         }
     }
 
@@ -658,7 +781,8 @@ mod tests {
         // Test in a dedicated child `nyx-script-worker` process? Actually `apply()` in this unit test binary only affects this test binary.
         // Instead, invoke `apply()` in a subprocess or verify via `nyx-script` integration tests; here verify `apply()` directly on a child test.
         if std::env::var_os("NYX_TEST_SCRIPT_WORKER_CONTAINMENT_CHILD").is_some() {
-            super::containment::apply().expect("Windows process mitigation policy must succeed or degrade gracefully");
+            super::containment::apply()
+                .expect("Windows process mitigation policy must succeed or degrade gracefully");
             return;
         }
         let exe = std::env::current_exe().unwrap();
@@ -671,6 +795,10 @@ mod tests {
             .env("NYX_TEST_SCRIPT_WORKER_CONTAINMENT_CHILD", "1")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

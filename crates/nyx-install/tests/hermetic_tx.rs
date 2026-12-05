@@ -822,7 +822,10 @@ fn workspace_config_persists_rejects_overlap_and_rolls_back_on_failure() {
         &mut |_| {},
     )
     .unwrap_err();
-    assert!(matches!(failure_kind_of(&err), TxFailureKind::WorkspaceOverlap { .. }));
+    assert!(matches!(
+        failure_kind_of(&err),
+        TxFailureKind::WorkspaceOverlap { .. }
+    ));
     assert!(paths_overlap(&prefix, &prefix.join("ws"), os));
     assert!(!paths_overlap(&prefix, &sb.root.join("inst2"), os));
 
@@ -860,7 +863,10 @@ fn workspace_config_persists_rejects_overlap_and_rolls_back_on_failure() {
     .unwrap();
     assert!(dry_rep.ok);
     let cfg_env = paths.workspace_config_env(os);
-    assert_eq!(nyx_store::workspace::read_configured_workspace_with(&cfg_env), None);
+    assert_eq!(
+        nyx_store::workspace::read_configured_workspace_with(&cfg_env),
+        None
+    );
 
     let mut ok_opts = base_tx_opts(prefix.clone());
     ok_opts.workspace_dir = Some(ws1.clone());
@@ -937,7 +943,10 @@ fn granular_force_flags_isolate_process_kill_from_non_empty_dir_guard() {
         &mut |_| {},
     )
     .unwrap_err();
-    assert!(matches!(failure_kind_of(&err), TxFailureKind::NonEmptyTargetDir(_)));
+    assert!(matches!(
+        failure_kind_of(&err),
+        TxFailureKind::NonEmptyTargetDir(_)
+    ));
     assert!(inspector.terminated.lock().unwrap().is_empty());
 }
 
@@ -946,8 +955,10 @@ fn multi_scope_discovery_and_path_shadowing_doctor_check_are_hermetic() {
     let sb = TempSandbox::new("shadow");
     let os = TargetOs::Windows;
     let mut paths = HostPaths::sandboxed(&sb.root, os);
-    let user_root = nyx_install::platform::windows::default_root(InstallScope::User, &paths).unwrap();
-    let sys_root = nyx_install::platform::windows::default_root(InstallScope::System, &paths).unwrap();
+    let user_root =
+        nyx_install::platform::windows::default_root(InstallScope::User, &paths).unwrap();
+    let sys_root =
+        nyx_install::platform::windows::default_root(InstallScope::System, &paths).unwrap();
 
     // Seed fake Cargo install and unmanifested ~/.cargo (which MUST NOT be detected as an install root!).
     let cargo_bin = paths.home.as_ref().unwrap().join(".cargo").join("bin");
@@ -985,7 +996,8 @@ fn multi_scope_discovery_and_path_shadowing_doctor_check_are_hermetic() {
     {
         let mut st = backend.state.lock().unwrap();
         st.win_reg.insert(
-            "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nyx\\InstallLocation".into(),
+            "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nyx\\InstallLocation"
+                .into(),
             (1, sys_root.display().to_string()),
         );
         st.win_reg.insert(
@@ -993,20 +1005,42 @@ fn multi_scope_discovery_and_path_shadowing_doctor_check_are_hermetic() {
             (2, sys_root.join("bin").display().to_string()),
         );
     }
-    paths.path_env = Some(std::env::join_paths([cargo_bin.clone(), user_root.join("bin")]).unwrap());
+    paths.path_env =
+        Some(std::env::join_paths([cargo_bin.clone(), user_root.join("bin")]).unwrap());
 
     let found = discover_all_installations(None, None, &backend, &paths);
-    assert_eq!(found.len(), 2, "expected User + System installs, not .cargo: {found:?}");
-    assert!(found.iter().any(|i| i.scope == InstallScope::User && i.manifest.is_some()));
-    assert!(found.iter().any(|i| i.scope == InstallScope::System && i.manifest.is_none()));
+    assert_eq!(
+        found.len(),
+        2,
+        "expected User + System installs, not .cargo: {found:?}"
+    );
+    assert!(found
+        .iter()
+        .any(|i| i.scope == InstallScope::User && i.manifest.is_some()));
+    assert!(found
+        .iter()
+        .any(|i| i.scope == InstallScope::System && i.manifest.is_none()));
 
-    let shadow = analyze_path_conflicts(&user_root.join("bin"), InstallScope::User, &found, &backend, &paths);
+    let shadow = analyze_path_conflicts(
+        &user_root.join("bin"),
+        InstallScope::User,
+        &found,
+        &backend,
+        &paths,
+    );
     assert!(shadow.shadowed_by_system_hive);
     assert!(!shadow.shadowing.is_empty());
 
     let doc = run_doctor(&opts, &backend, &paths).unwrap();
-    assert!(doc.ok, "optional path_shadowing warning must not fail doctor");
-    let check = doc.doctor_checks.iter().find(|c| c.name == "path_shadowing").unwrap();
+    assert!(
+        doc.ok,
+        "optional path_shadowing warning must not fail doctor"
+    );
+    let check = doc
+        .doctor_checks
+        .iter()
+        .find(|c| c.name == "path_shadowing")
+        .unwrap();
     assert_eq!(check.tier, "optional");
     assert_eq!(check.status, "warn");
 

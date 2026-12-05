@@ -18,16 +18,28 @@ use geom::select::Selector;
 use std::collections::HashMap;
 
 fn tri_area3(pts: &[f64], t: &[u32]) -> f64 {
-    let p = |v: u32| [pts[3 * v as usize], pts[3 * v as usize + 1], pts[3 * v as usize + 2]];
+    let p = |v: u32| {
+        [
+            pts[3 * v as usize],
+            pts[3 * v as usize + 1],
+            pts[3 * v as usize + 2],
+        ]
+    };
     let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
     let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    let cr = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let cr = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
     0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt()
 }
 
 fn selected_facet_stats(g: &MeshedGeom, sel: &str) -> (usize, f64, f64) {
-    let labs = g.select(sel).unwrap_or_else(|e| panic!("select({sel}): {e}"));
+    let labs = g
+        .select(sel)
+        .unwrap_or_else(|e| panic!("select({sel}): {e}"));
     let mut n = 0usize;
     let mut area = 0.0;
     let mut max_r = 0.0_f64;
@@ -60,8 +72,7 @@ fn domain_volumes(g: &MeshedGeom) -> HashMap<i32, f64> {
             [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
             [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]],
         );
-        let det = u[0] * (w[1] * q[2] - w[2] * q[1])
-            - u[1] * (w[0] * q[2] - w[2] * q[0])
+        let det = u[0] * (w[1] * q[2] - w[2] * q[1]) - u[1] * (w[0] * q[2] - w[2] * q[0])
             + u[2] * (w[0] * q[1] - w[1] * q[0]);
         assert!(det > 0.0, "non-positive tet {c} det={det:e}");
         *out.entry(m.cell_labels[c]).or_insert(0.0) += det / 6.0;
@@ -88,7 +99,11 @@ fn g2a1_embedded_cylinder_shared_z0_selects_circular_cap_not_square_footprint() 
         let ev = evaluate(&m.list).unwrap();
         let g_lat = mesh_geom_3d(ev, &GeomMeshOpts::new(h_test)).unwrap();
         g_lat.mesh.check().unwrap();
-        for sel_s in ["name(src.top)", "from(src, top)", "boundary(region(Src)) & plane(z = 0)"] {
+        for sel_s in [
+            "name(src.top)",
+            "from(src, top)",
+            "boundary(region(Src)) & plane(z = 0)",
+        ] {
             let (nf, area, max_r) = selected_facet_stats(&g_lat, sel_s);
             assert!(nf > 0, "h={h_test}: `{sel_s}` returned 0 facets");
             assert!(
@@ -105,15 +120,26 @@ fn g2a1_embedded_cylinder_shared_z0_selects_circular_cap_not_square_footprint() 
     // Fine `h = 3mm` in both `mesher3d` and `sheet3d` converges closely to `pi * a^2`
     let g_lat3 = mesh_geom_3d(evaluate(&m.list).unwrap(), &GeomMeshOpts::new(3e-3)).unwrap();
     let (_, area_lat3, _) = selected_facet_stats(&g_lat3, "name(src.top)");
-    assert!((area_lat3 - pi_a2).abs() / pi_a2 < 0.03, "mesher3d h=3mm area={area_lat3:.6e} vs {pi_a2:.6e}");
+    assert!(
+        (area_lat3 - pi_a2).abs() / pi_a2 < 0.03,
+        "mesher3d h=3mm area={area_lat3:.6e} vs {pi_a2:.6e}"
+    );
 
-    let (g_sh, _, _) = sheet3d::mesh_sheet_stack_3d_with_pml(evaluate(&m.list).unwrap(), &MeshPlan::simple(3e-3), None).unwrap();
+    let (g_sh, _, _) = sheet3d::mesh_sheet_stack_3d_with_pml(
+        evaluate(&m.list).unwrap(),
+        &MeshPlan::simple(3e-3),
+        None,
+    )
+    .unwrap();
     g_sh.mesh.check().unwrap();
     for sel_s in ["name(src.top)", "boundary(region(Src)) & plane(z = 0)"] {
         let (nf, area, max_r) = selected_facet_stats(&g_sh, sel_s);
         assert!(nf > 0);
         assert!(max_r <= r_src * (1.0 + 1e-6), "sheet3d max_r={max_r:.6e}");
-        assert!((area - pi_a2).abs() / pi_a2 < 0.02, "sheet3d area={area:.6e} vs {pi_a2:.6e}");
+        assert!(
+            (area - pi_a2).abs() / pi_a2 < 0.02,
+            "sheet3d area={area:.6e} vs {pi_a2:.6e}"
+        );
     }
 }
 
@@ -128,23 +154,43 @@ fn bug_s3_1_and_ux_s3_2_thin_layer_stack_preserves_exact_volume_and_honors_min_l
         if let Some(fh) = fine_patch_h {
             let patch = m.box_("patch", (-15e-6, -15e-6, 0.0), (15e-6, 15e-6, 50e-9));
             m.overlay(&[("Sub", sub), ("Oxide", ox), ("Patch", patch), ("Vac", vac)]);
-            m.size("sz_patch", Selector::Region("Patch".into()), Some(Expr::Num(fh)), None, min_layers.map(Expr::Num));
+            m.size(
+                "sz_patch",
+                Selector::Region("Patch".into()),
+                Some(Expr::Num(fh)),
+                None,
+                min_layers.map(Expr::Num),
+            );
         } else {
             m.overlay(&[("Sub", sub), ("Oxide", ox), ("Vac", vac)]);
             if let Some(ml) = min_layers {
-                m.size("sz_ox", Selector::Region("Oxide".into()), None, None, Some(Expr::Num(ml)));
+                m.size(
+                    "sz_ox",
+                    Selector::Region("Oxide".into()),
+                    None,
+                    None,
+                    Some(Expr::Num(ml)),
+                );
             }
         }
         m
     };
 
-    let req = MeshRequest { h: 50e-6, strict_mesh: true, ..MeshRequest::default() };
+    let req = MeshRequest {
+        h: 50e-6,
+        strict_mesh: true,
+        ..MeshRequest::default()
+    };
 
     // 1. Plain thin Z-slab (`50 nm < 0.5 * 50 um`): routes to graded prismatic slab mesher with 0.00% volume loss
     //    and `O(Area / h_xy^2)` cells (`< 10_000` tets vs ~1e11 for isotropic 50 nm).
     let m_thin = build_thin_wafer(None, None);
     let (g_thin, rep_thin) = mesh_request(&m_thin.list, &req).unwrap();
-    assert!(rep_thin.warnings.is_empty(), "unexpected warnings on thin stack: {:?}", rep_thin.warnings);
+    assert!(
+        rep_thin.warnings.is_empty(),
+        "unexpected warnings on thin stack: {:?}",
+        rep_thin.warnings
+    );
     assert!(
         g_thin.mesh.n_cells() < 10_000,
         "expected O(Area / h_xy^2) cell count on thin wafer stack, got {}",
@@ -192,18 +238,28 @@ fn bug_s3_1_and_ux_s3_2_thin_layer_stack_preserves_exact_volume_and_honors_min_l
     let m_fine = build_thin_wafer(Some(2.0), Some(5e-6));
     let (g_fine, rep_fine) = mesh_request(&m_fine.list, &req).unwrap();
     g_fine.mesh.check().unwrap();
-    assert!(rep_fine.warnings.is_empty(), "unexpected warnings: {:?}", rep_fine.warnings);
+    assert!(
+        rep_fine.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        rep_fine.warnings
+    );
     let vols_fine = domain_volumes(&g_fine);
     let v_patch_cad = 30e-6 * 30e-6 * 50e-9;
-    assert!((vols_fine[&g_fine.domain("Patch").unwrap()] - v_patch_cad).abs() / v_patch_cad < 1e-11);
+    assert!(
+        (vols_fine[&g_fine.domain("Patch").unwrap()] - v_patch_cad).abs() / v_patch_cad < 1e-11
+    );
 
     // ADR 11: 0-ULP determinism across thread counts (1 vs 4 threads)
-    let m1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
-        mesh_request(&m_fine.list, &req).unwrap().0.mesh
-    });
-    let m4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| {
-        mesh_request(&m_fine.list, &req).unwrap().0.mesh
-    });
+    let m1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| mesh_request(&m_fine.list, &req).unwrap().0.mesh);
+    let m4 = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| mesh_request(&m_fine.list, &req).unwrap().0.mesh);
     assert_eq!(m1.points, m4.points);
     assert_eq!(m1.cells, m4.cells);
     assert_eq!(m1.facets, m4.facets);
@@ -215,8 +271,18 @@ fn bug_s3_1_and_ux_s3_2_thin_layer_stack_preserves_exact_volume_and_honors_min_l
     let box_h = m_sph.box_("air", (-1.0, -1.0, -1.0), (1.0, 1.0, 1.0));
     let sph = m_sph.sphere("ball", (0.0, 0.0, 0.0), 0.18);
     m_sph.overlay(&[("Air", box_h), ("Ball", sph)]);
-    m_sph.size("sz_ball", Selector::Region("Ball".into()), None, None, Some(Expr::Num(3.0)));
-    let sph_req = MeshRequest { h: 0.5, mesher: MesherRequest::Simple, ..MeshRequest::default() };
+    m_sph.size(
+        "sz_ball",
+        Selector::Region("Ball".into()),
+        None,
+        None,
+        Some(Expr::Num(3.0)),
+    );
+    let sph_req = MeshRequest {
+        h: 0.5,
+        mesher: MesherRequest::Simple,
+        ..MeshRequest::default()
+    };
     let (_, _, _, _, rep_sph, warns_sph) = mesh_request_native(&m_sph.list, &sph_req).unwrap();
     assert!(
         rep_sph.warnings.iter().any(|w| w.contains("min_layers")),
@@ -224,7 +290,10 @@ fn bug_s3_1_and_ux_s3_2_thin_layer_stack_preserves_exact_volume_and_honors_min_l
         rep_sph.warnings
     );
     assert!(
-        rep_sph.warnings.iter().any(|w| w.contains("Ball") && w.contains("CAD volume")),
+        rep_sph
+            .warnings
+            .iter()
+            .any(|w| w.contains("Ball") && w.contains("CAD volume")),
         "expected >1% volume diff warning on coarse straight sphere, got {:?}",
         rep_sph.warnings
     );
@@ -244,27 +313,58 @@ fn ux_s5_1_narrow_sheet_gap_warns_without_changing_defaults_and_g2a_7_warns_on_z
     let sub = m.box_("sub", (-200e-6, -200e-6, -100e-6), (200e-6, 200e-6, 0.0));
     let vac = m.box_("vac", (-200e-6, -200e-6, 0.0), (200e-6, 200e-6, 100e-6));
     // 4 um gap (`< 0.5 * 40 um = 20 um`) between two coplanar pads at z = 0
-    let p1 = m.polygons("p1_poly", vec![vec![pt(-80e-6, -40e-6), pt(-2e-6, -40e-6), pt(-2e-6, 40e-6), pt(-80e-6, 40e-6)]], vec![]);
-    let p2 = m.polygons("p2_poly", vec![vec![pt(2e-6, -40e-6), pt(80e-6, -40e-6), pt(80e-6, 40e-6), pt(2e-6, 40e-6)]], vec![]);
+    let p1 = m.polygons(
+        "p1_poly",
+        vec![vec![
+            pt(-80e-6, -40e-6),
+            pt(-2e-6, -40e-6),
+            pt(-2e-6, 40e-6),
+            pt(-80e-6, 40e-6),
+        ]],
+        vec![],
+    );
+    let p2 = m.polygons(
+        "p2_poly",
+        vec![vec![
+            pt(2e-6, -40e-6),
+            pt(80e-6, -40e-6),
+            pt(80e-6, 40e-6),
+            pt(2e-6, 40e-6),
+        ]],
+        vec![],
+    );
     m.sheet("pad_left", p1, 0.0);
     m.sheet("pad_right", p2, 0.0);
     m.overlay(&[("substrate", sub), ("vacuum", vac)]);
 
-    let req_def = MeshRequest { h: 40e-6, ..MeshRequest::default() };
+    let req_def = MeshRequest {
+        h: 40e-6,
+        ..MeshRequest::default()
+    };
     let (_, rep_def) = mesh_request(&m.list, &req_def).unwrap();
     assert!(
         rep_def.warnings.iter().any(|w| {
-            w.contains("gap_cells=2.5") && w.contains("z_coarsen=True") && w.contains("quarter_point")
+            w.contains("gap_cells=2.5")
+                && w.contains("z_coarsen=True")
+                && w.contains("quarter_point")
         }),
         "expected UX-S5-1 narrow sheet gap warning, got {:?}",
         rep_def.warnings
     );
 
     // Setting `gap_cells` suppresses the ungraded-gap warning
-    let req_gc = MeshRequest { h: 40e-6, gap_cells: Some(2.5), z_coarsen: true, ..MeshRequest::default() };
+    let req_gc = MeshRequest {
+        h: 40e-6,
+        gap_cells: Some(2.5),
+        z_coarsen: true,
+        ..MeshRequest::default()
+    };
     let (_, rep_gc) = mesh_request(&m.list, &req_gc).unwrap();
     assert!(
-        !rep_gc.warnings.iter().any(|w| w.contains("default ungraded sheet settings")),
+        !rep_gc
+            .warnings
+            .iter()
+            .any(|w| w.contains("default ungraded sheet settings")),
         "unexpected ungraded warning when gap_cells=2.5 is set: {:?}",
         rep_gc.warnings
     );
@@ -279,9 +379,19 @@ fn ux_s5_1_narrow_sheet_gap_warns_without_changing_defaults_and_g2a_7_warns_on_z
     let top_u = m_neck.union("top_u", &[b_top, neck]);
     let ball = m_neck.sphere("ball", (0.5, 0.5, -0.5), 0.25);
     m_neck.overlay(&[("RegA", b_bot), ("RegB", top_u), ("Ball", ball)]);
-    let (_, rep_missing) = mesh_request(&m_neck.list, &MeshRequest { h: 0.5, ..MeshRequest::default() }).unwrap();
+    let (_, rep_missing) = mesh_request(
+        &m_neck.list,
+        &MeshRequest {
+            h: 0.5,
+            ..MeshRequest::default()
+        },
+    )
+    .unwrap();
     assert!(
-        rep_missing.warnings.iter().any(|w| w.contains("RegA|RegB") && w.contains("0 facets")),
+        rep_missing
+            .warnings
+            .iter()
+            .any(|w| w.contains("RegA|RegB") && w.contains("0 facets")),
         "expected G2a-7 0-facet boundary warning for RegA|RegB, got {:?}",
         rep_missing.warnings
     );

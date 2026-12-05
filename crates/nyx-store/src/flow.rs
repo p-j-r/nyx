@@ -54,7 +54,14 @@ pub struct HostIdentity {
 
 impl HostIdentity {
     /// Returns `true` only when `version >= 1` and `(host_id, boot_id, uid, pid_ns_inode)` all match `self`.
-    pub fn matches_fields(&self, version: u32, host_id: &str, boot_id: &str, uid: u32, pid_ns_inode: u64) -> bool {
+    pub fn matches_fields(
+        &self,
+        version: u32,
+        host_id: &str,
+        boot_id: &str,
+        uid: u32,
+        pid_ns_inode: u64,
+    ) -> bool {
         version >= LOCK_INFO_VERSION
             && !host_id.is_empty()
             && !boot_id.is_empty()
@@ -66,7 +73,13 @@ impl HostIdentity {
 
     /// Returns `true` when `info` belongs to the current host, boot session, user, and PID namespace.
     pub fn matches_lock(&self, info: &LockInfo) -> bool {
-        self.matches_fields(info.version, &info.host_id, &info.boot_id, info.uid, info.pid_ns_inode)
+        self.matches_fields(
+            info.version,
+            &info.host_id,
+            &info.boot_id,
+            info.uid,
+            info.pid_ns_inode,
+        )
     }
 }
 
@@ -129,7 +142,11 @@ fn platform_boot_id() -> String {
         }
     }
     if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
-        if let Some(btime) = stat.lines().find_map(|l| l.strip_prefix("btime ")).map(str::trim) {
+        if let Some(btime) = stat
+            .lines()
+            .find_map(|l| l.strip_prefix("btime "))
+            .map(str::trim)
+        {
             if !btime.is_empty() {
                 return format!("linux-btime-{btime}");
             }
@@ -236,7 +253,9 @@ fn platform_pid_ns_inode() -> u64 {
         }
     }
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self/ns/pid").map(|m| m.ino()).unwrap_or(0)
+    std::fs::metadata("/proc/self/ns/pid")
+        .map(|m| m.ino())
+        .unwrap_or(0)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -285,7 +304,11 @@ pub fn is_pid_alive(pid: u32) -> bool {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
     extern "system" {
-        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut std::ffi::c_void;
+        fn OpenProcess(
+            dwDesiredAccess: u32,
+            bInheritHandle: i32,
+            dwProcessId: u32,
+        ) -> *mut std::ffi::c_void;
         fn GetExitCodeProcess(hProcess: *mut std::ffi::c_void, lpExitCode: *mut u32) -> i32;
         fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
     }
@@ -330,7 +353,12 @@ pub fn is_pid_alive(_pid: u32) -> bool {
 }
 
 fn sanitize_lock_token(raw: &str) -> String {
-    if !raw.is_empty() && raw.len() <= 64 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         raw.to_string()
     } else {
         blake3::hash(raw.as_bytes()).to_hex()[..32].to_string()
@@ -353,7 +381,10 @@ impl Drop for UnlinkOnDrop {
     }
 }
 
-fn create_mds_probe_file(lock_dir: &Path, self_token: &str) -> Result<(UnlinkOnDrop, std::time::SystemTime), String> {
+fn create_mds_probe_file(
+    lock_dir: &Path,
+    self_token: &str,
+) -> Result<(UnlinkOnDrop, std::time::SystemTime), String> {
     let base_tok = sanitize_lock_token(self_token);
     for attempt in 0..4 {
         let name = if attempt == 0 {
@@ -397,7 +428,9 @@ where
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(io_err(lock_path, e)),
     };
-    let elapsed = probe_mtime.duration_since(lock_mtime).unwrap_or(Duration::ZERO);
+    let elapsed = probe_mtime
+        .duration_since(lock_mtime)
+        .unwrap_or(Duration::ZERO);
     if elapsed < ttl {
         return Ok(false);
     }
@@ -435,7 +468,10 @@ where
                     return Ok(None);
                 }
                 let orphan_ttl = Duration::from_secs(RECLAIM_ORPHAN_EXPIRY_SECS);
-                let expired = mds_lock_probe_stale(lock_dir, &reclaim_path, probe_token, orphan_ttl, |_| Ok(true))?;
+                let expired =
+                    mds_lock_probe_stale(lock_dir, &reclaim_path, probe_token, orphan_ttl, |_| {
+                        Ok(true)
+                    })?;
                 if !expired {
                     return Ok(None);
                 }
@@ -463,21 +499,33 @@ fn in_process_locks() -> &'static Mutex<HashSet<String>> {
 }
 
 fn register_in_process_lock(token: &str) {
-    in_process_locks().lock().unwrap_or_else(|e| e.into_inner()).insert(token.to_string());
+    in_process_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(token.to_string());
 }
 
 fn unregister_in_process_lock(token: &str) {
-    in_process_locks().lock().unwrap_or_else(|e| e.into_inner()).remove(token);
+    in_process_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(token);
 }
 
 fn is_in_process_lock(token: &str) -> bool {
-    in_process_locks().lock().unwrap_or_else(|e| e.into_inner()).contains(token)
+    in_process_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(token)
 }
 
 fn record_run_mutex(root: &Path) -> Arc<Mutex<()>> {
     static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut map = PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = PATH_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
@@ -502,7 +550,12 @@ fn read_lock_info(path: &Path) -> Result<LockInfo, String> {
 /// - Same `(host_id, boot_id, uid, pid_ns_inode)` and `version >= 1`: immediate `0s` recovery if `!is_pid_alive(pid)`,
 ///   otherwise MDS-probed `15s` local TTL.
 /// - Remote host/boot/uid/namespace or legacy `version == 0`: strictly MDS-probed `45s` remote TTL (never calls `is_pid_alive`).
-pub fn is_lock_info_stale(lock_dir: &Path, lock_path: &Path, existing: &LockInfo, probe_token: &str) -> Result<bool, String> {
+pub fn is_lock_info_stale(
+    lock_dir: &Path,
+    lock_path: &Path,
+    existing: &LockInfo,
+    probe_token: &str,
+) -> Result<bool, String> {
     let self_id = current_host_identity();
     if self_id.matches_lock(existing) {
         if !is_pid_alive(existing.pid) {
@@ -513,7 +566,10 @@ pub fn is_lock_info_stale(lock_dir: &Path, lock_path: &Path, existing: &LockInfo
             lock_path,
             probe_token,
             Duration::from_secs(WORKFLOW_LOCK_LOCAL_TTL_SECS),
-            |p| Ok(read_lock_info(p).is_ok_and(|cur| cur.token == existing.token && cur.seq == existing.seq)),
+            |p| {
+                Ok(read_lock_info(p)
+                    .is_ok_and(|cur| cur.token == existing.token && cur.seq == existing.seq))
+            },
         );
     }
     mds_lock_probe_stale(
@@ -521,7 +577,10 @@ pub fn is_lock_info_stale(lock_dir: &Path, lock_path: &Path, existing: &LockInfo
         lock_path,
         probe_token,
         Duration::from_secs(WORKFLOW_LOCK_REMOTE_TTL_SECS),
-        |p| Ok(read_lock_info(p).is_ok_and(|cur| cur.token == existing.token && cur.seq == existing.seq)),
+        |p| {
+            Ok(read_lock_info(p)
+                .is_ok_and(|cur| cur.token == existing.token && cur.seq == existing.seq))
+        },
     )
 }
 
@@ -561,7 +620,10 @@ impl WorkflowLock {
             return Err(e);
         }
         drop(f);
-        Ok(WorkflowLock { path: path.to_path_buf(), info })
+        Ok(WorkflowLock {
+            path: path.to_path_buf(),
+            info,
+        })
     }
 
     fn replace_atomic(path: &Path, prev_epoch: u64) -> Result<WorkflowLock, String> {
@@ -570,10 +632,16 @@ impl WorkflowLock {
         write_atomic(path, json.as_bytes()).map_err(|e| io_err(path, e))?;
         let on_disk = read_lock_info(path)?;
         if on_disk.token != info.token {
-            return Err(format!("{}: workflow lock was taken over concurrently", path.display()));
+            return Err(format!(
+                "{}: workflow lock was taken over concurrently",
+                path.display()
+            ));
         }
         register_in_process_lock(&info.token);
-        Ok(WorkflowLock { path: path.to_path_buf(), info })
+        Ok(WorkflowLock {
+            path: path.to_path_buf(),
+            info,
+        })
     }
 
     /// Acquires `<root>/workflow.lock`. Returns `Ok(Ok(lock))` on success, or `Ok(Err(holder))` if an active lock is held.
@@ -609,7 +677,10 @@ impl WorkflowLock {
                         &path,
                         &victim_tok,
                         &probe_tok,
-                        |p| Ok(read_lock_info(p).is_ok_and(|cur| cur.token == victim_tok && cur.seq == victim_seq)),
+                        |p| {
+                            Ok(read_lock_info(p)
+                                .is_ok_and(|cur| cur.token == victim_tok && cur.seq == victim_seq))
+                        },
                         |p| Self::replace_atomic(p, victim_epoch),
                     )?;
                     if let Some(lock) = reclaimed {
@@ -630,7 +701,10 @@ impl WorkflowLock {
     pub fn refresh(&mut self) -> Result<(), String> {
         let on_disk = read_lock_info(&self.path)?;
         if on_disk.token != self.info.token {
-            return Err(format!("{}: workflow lock was taken over", self.path.display()));
+            return Err(format!(
+                "{}: workflow lock was taken over",
+                self.path.display()
+            ));
         }
         self.info.heartbeat = now_secs();
         self.info.seq = self.info.seq.saturating_add(1);
@@ -718,23 +792,43 @@ impl WorkflowDir {
         self.root.join(eid).join("runs").join(rid)
     }
     pub fn frozen_path(&self, hash: &str) -> PathBuf {
-        self.root.join("specs").join(format!("{}.nyx.json", hash.replace(':', "-")))
+        self.root
+            .join("specs")
+            .join(format!("{}.nyx.json", hash.replace(':', "-")))
     }
 
     // ------------------------------------------------------------------------------------------------------ create, open, save
 
     /// Creates the folder `<workspace>/<slug>_<id>` with one experiment holding `spec_json` (the first version).
-    pub fn create(workspace: &Path, title: &str, origin: &str, spec_json: &str) -> Result<WorkflowDir, String> {
+    pub fn create(
+        workspace: &Path,
+        title: &str,
+        origin: &str,
+        spec_json: &str,
+    ) -> Result<WorkflowDir, String> {
         Self::create_as(workspace, None, title, origin, spec_json)
     }
 
     /// Like `create` with a chosen id (a draft that has lived in a tab keeps the id it was shown under).
-    pub fn create_as(workspace: &Path, id: Option<&str>, title: &str, origin: &str, spec_json: &str) -> Result<WorkflowDir, String> {
+    pub fn create_as(
+        workspace: &Path,
+        id: Option<&str>,
+        title: &str,
+        origin: &str,
+        spec_json: &str,
+    ) -> Result<WorkflowDir, String> {
         Self::create_with(workspace, id, title, origin, spec_json, crate::card::plain)
     }
 
     /// Like `create_as` with the function that makes cards from specs.
-    pub fn create_with(workspace: &Path, id: Option<&str>, title: &str, origin: &str, spec_json: &str, card_of: CardFn) -> Result<WorkflowDir, String> {
+    pub fn create_with(
+        workspace: &Path,
+        id: Option<&str>,
+        title: &str,
+        origin: &str,
+        spec_json: &str,
+        card_of: CardFn,
+    ) -> Result<WorkflowDir, String> {
         parse_spec(spec_json)?;
         create_private_dir_all(workspace).map_err(|e| io_err(workspace, e))?;
         let mut wf = Workflow::new(title, origin);
@@ -754,7 +848,12 @@ impl WorkflowDir {
             }
         }
         wf.experiments.clear();
-        let mut d = WorkflowDir { root, wf, card_of, loaded_manifest_hash: String::new() };
+        let mut d = WorkflowDir {
+            root,
+            wf,
+            card_of,
+            loaded_manifest_hash: String::new(),
+        };
         d.add_experiment("Experiment 1", spec_json, None)?;
         d.write_gitignore()?;
         Ok(d)
@@ -770,11 +869,21 @@ impl WorkflowDir {
         let bytes = std::fs::read(&p).map_err(|e| io_err(&p, e))?;
         let loaded_manifest_hash = hash_bytes(&bytes);
         let text = String::from_utf8(bytes).map_err(|e| io_err(&p, e))?;
-        let wf: Workflow = serde_json::from_str(&text).map_err(|e| io_err(&p, format!("not a nyx workflow: {e}")))?;
+        let wf: Workflow = serde_json::from_str(&text)
+            .map_err(|e| io_err(&p, format!("not a nyx workflow: {e}")))?;
         if wf.nyx > FORMAT {
-            return Err(format!("{}: made with a newer nyx (format {}, this one reads {FORMAT})", p.display(), wf.nyx));
+            return Err(format!(
+                "{}: made with a newer nyx (format {}, this one reads {FORMAT})",
+                p.display(),
+                wf.nyx
+            ));
         }
-        Ok(WorkflowDir { root: root.to_path_buf(), wf, card_of, loaded_manifest_hash })
+        Ok(WorkflowDir {
+            root: root.to_path_buf(),
+            wf,
+            card_of,
+            loaded_manifest_hash,
+        })
     }
 
     pub fn loaded_manifest_hash(&self) -> &str {
@@ -865,11 +974,17 @@ impl WorkflowDir {
     }
 
     /// Adds an experiment (a fork when `parent` is given) and records the first version of it.
-    pub fn add_experiment(&mut self, title: &str, spec_json: &str, parent: Option<&str>) -> Result<String, String> {
+    pub fn add_experiment(
+        &mut self,
+        title: &str,
+        spec_json: &str,
+        parent: Option<&str>,
+    ) -> Result<String, String> {
         let value = parse_spec(spec_json)?;
         let id = format!("e{}", self.wf.experiments.len() + 1);
         let hash = self.freeze(spec_json)?;
-        write_atomic(&self.spec_path(&id), spec_json.as_bytes()).map_err(|e| io_err(&self.spec_path(&id), e))?;
+        write_atomic(&self.spec_path(&id), spec_json.as_bytes())
+            .map_err(|e| io_err(&self.spec_path(&id), e))?;
         self.wf.experiments.push(Experiment {
             id: id.clone(),
             title: title.into(),
@@ -901,46 +1016,95 @@ impl WorkflowDir {
         }
         let e = self.wf.experiment_mut(from).ok_or("no such experiment")?;
         e.links.retain(|l| l.to != to);
-        e.links.push(Link { to: to.into(), label: label.into() });
+        e.links.push(Link {
+            to: to.into(),
+            label: label.into(),
+        });
         self.touch()
     }
 
     // ------------------------------------------------------------------------------------------------------ versions
 
     pub fn history(&self) -> Vec<Version> {
-        std::fs::read_to_string(self.history_path()).map(|t| versions::parse_history(&t)).unwrap_or_default()
+        std::fs::read_to_string(self.history_path())
+            .map(|t| versions::parse_history(&t))
+            .unwrap_or_default()
     }
 
     fn write_history(&self, v: &[Version]) -> Result<(), String> {
-        write_atomic(&self.history_path(), versions::render_history(v).as_bytes()).map_err(|e| io_err(&self.history_path(), e))
+        write_atomic(&self.history_path(), versions::render_history(v).as_bytes())
+            .map_err(|e| io_err(&self.history_path(), e))
     }
 
-    fn push_version(&mut self, eid: &str, hash: String, prev: Option<String>, summary: String, changes: Vec<versions::Change>, merge: bool) -> Result<u32, String> {
+    fn push_version(
+        &mut self,
+        eid: &str,
+        hash: String,
+        prev: Option<String>,
+        summary: String,
+        changes: Vec<versions::Change>,
+        merge: bool,
+    ) -> Result<u32, String> {
         let mut h = self.history();
         let now = iso(now_secs());
         if merge {
             if let Some(last) = h.last().cloned() {
                 let recent = parse_iso(&last.t).is_some_and(|t| now_secs() - t < MERGE_SECS);
-                let has_runs = runs::read(&self.runs_path(eid)).0.iter().any(|r| r.version == last.n);
-                if last.kind == VersionKind::Auto && last.experiment == eid && last.prev_hash.is_some() && recent && !has_runs {
+                let has_runs = runs::read(&self.runs_path(eid))
+                    .0
+                    .iter()
+                    .any(|r| r.version == last.n);
+                if last.kind == VersionKind::Auto
+                    && last.experiment == eid
+                    && last.prev_hash.is_some()
+                    && recent
+                    && !has_runs
+                {
                     // re-diff against the spec the merged version started from
-                    let (prev, changes, summary) = match last.prev_hash.as_deref().and_then(|p| self.read_frozen(p).ok()) {
+                    let (prev, changes, summary) = match last
+                        .prev_hash
+                        .as_deref()
+                        .and_then(|p| self.read_frozen(p).ok())
+                    {
                         Some(old) => {
-                            let ch = versions::diff(&parse_spec(&old)?, &parse_spec(&self.read_frozen(&hash)?)?);
+                            let ch = versions::diff(
+                                &parse_spec(&old)?,
+                                &parse_spec(&self.read_frozen(&hash)?)?,
+                            );
                             let s = versions::summarize(&ch);
                             (last.prev_hash.clone(), ch, s)
                         }
                         None => (prev, changes, summary),
                     };
                     let n = last.n;
-                    *h.last_mut().unwrap() = Version { n, t: now, kind: VersionKind::Auto, name: None, experiment: eid.into(), spec_hash: hash, prev_hash: prev, summary, changes };
+                    *h.last_mut().unwrap() = Version {
+                        n,
+                        t: now,
+                        kind: VersionKind::Auto,
+                        name: None,
+                        experiment: eid.into(),
+                        spec_hash: hash,
+                        prev_hash: prev,
+                        summary,
+                        changes,
+                    };
                     self.write_history(&h)?;
                     return Ok(n);
                 }
             }
         }
         let n = h.last().map(|v| v.n).unwrap_or(0) + 1;
-        h.push(Version { n, t: now, kind: VersionKind::Auto, name: None, experiment: eid.into(), spec_hash: hash, prev_hash: prev, summary, changes });
+        h.push(Version {
+            n,
+            t: now,
+            kind: VersionKind::Auto,
+            name: None,
+            experiment: eid.into(),
+            spec_hash: hash,
+            prev_hash: prev,
+            summary,
+            changes,
+        });
         self.write_history(&h)?;
         self.wf.version = n;
         Ok(n)
@@ -950,16 +1114,28 @@ impl WorkflowDir {
     /// automatic version and touches the workflow. Returns the version number, `None` when nothing changed.
     pub fn commit_spec(&mut self, eid: &str, spec_json: &str) -> Result<Option<u32>, String> {
         let new_hash = hash_bytes(spec_json.as_bytes());
-        let old_hash = self.wf.experiment(eid).ok_or_else(|| format!("no experiment {eid}"))?.spec_hash.clone();
+        let old_hash = self
+            .wf
+            .experiment(eid)
+            .ok_or_else(|| format!("no experiment {eid}"))?
+            .spec_hash
+            .clone();
         if new_hash == old_hash {
             return Ok(None);
         }
         let new_value = parse_spec(spec_json)?;
-        let old_value = self.read_frozen(&old_hash).ok().and_then(|x| parse_spec(&x).ok());
-        let changes = old_value.as_ref().map(|o| versions::diff(o, &new_value)).unwrap_or_default();
+        let old_value = self
+            .read_frozen(&old_hash)
+            .ok()
+            .and_then(|x| parse_spec(&x).ok());
+        let changes = old_value
+            .as_ref()
+            .map(|o| versions::diff(o, &new_value))
+            .unwrap_or_default();
         let summary = versions::summarize(&changes);
         self.freeze(spec_json)?;
-        write_atomic(&self.spec_path(eid), spec_json.as_bytes()).map_err(|e| io_err(&self.spec_path(eid), e))?;
+        write_atomic(&self.spec_path(eid), spec_json.as_bytes())
+            .map_err(|e| io_err(&self.spec_path(eid), e))?;
         let e = self.wf.experiment_mut(eid).unwrap();
         e.spec_hash = new_hash.clone();
         e.card = (self.card_of)(&new_value);
@@ -989,18 +1165,35 @@ impl WorkflowDir {
     /// Makes version `n`'s spec the current one of its experiment, as a new version ("Restore this version (adds v13)").
     pub fn restore(&mut self, n: u32) -> Result<(String, String), String> {
         let h = self.history();
-        let v = h.iter().find(|v| v.n == n).ok_or("no such version")?.clone();
+        let v = h
+            .iter()
+            .find(|v| v.n == n)
+            .ok_or("no such version")?
+            .clone();
         let text = self.read_frozen(&v.spec_hash)?;
         let eid = v.experiment.clone();
-        let cur = self.wf.experiment(&eid).ok_or("that experiment is gone")?.spec_hash.clone();
+        let cur = self
+            .wf
+            .experiment(&eid)
+            .ok_or("that experiment is gone")?
+            .spec_hash
+            .clone();
         if cur != v.spec_hash {
             let (old, new) = (parse_spec(&self.read_frozen(&cur)?)?, parse_spec(&text)?);
             let changes = versions::diff(&old, &new);
-            write_atomic(&self.spec_path(&eid), text.as_bytes()).map_err(|e| io_err(&self.spec_path(&eid), e))?;
+            write_atomic(&self.spec_path(&eid), text.as_bytes())
+                .map_err(|e| io_err(&self.spec_path(&eid), e))?;
             let e = self.wf.experiment_mut(&eid).unwrap();
             e.spec_hash = v.spec_hash.clone();
             e.card = (self.card_of)(&new);
-            self.push_version(&eid, v.spec_hash.clone(), Some(cur), format!("Restored v{n}"), changes, false)?;
+            self.push_version(
+                &eid,
+                v.spec_hash.clone(),
+                Some(cur),
+                format!("Restored v{n}"),
+                changes,
+                false,
+            )?;
             self.touch()?;
         }
         Ok((eid, text))
@@ -1014,7 +1207,12 @@ impl WorkflowDir {
 
     /// Adds a run to `eid`: freezes the spec it solved, appends the line and refreshes the digest.
     /// Holds `WorkflowLock` across the `loaded_manifest_hash` check, `runs.jsonl` append, and `save()`.
-    pub fn record_run(&mut self, eid: &str, mut r: RunRecord, spec_json: &str) -> Result<RunRecord, String> {
+    pub fn record_run(
+        &mut self,
+        eid: &str,
+        mut r: RunRecord,
+        spec_json: &str,
+    ) -> Result<RunRecord, String> {
         let proc_guard = record_run_mutex(&self.root);
         let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
         let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
@@ -1048,22 +1246,43 @@ impl WorkflowDir {
     pub fn rebuild_digest(&mut self, eid: &str) -> Result<(), String> {
         let (rs, _) = self.runs(eid);
         let d = runs::digest(&rs);
-        self.wf.experiment_mut(eid).ok_or("no such experiment")?.runs = d;
+        self.wf
+            .experiment_mut(eid)
+            .ok_or("no such experiment")?
+            .runs = d;
         self.save()
     }
 
     /// True when the digest of any experiment no longer matches `runs.jsonl` (a crash between the append and the manifest write).
     pub fn digest_is_stale(&self) -> bool {
-        self.wf.experiments.iter().any(|e| runs::digest(&self.runs(&e.id).0) != e.runs)
+        self.wf
+            .experiments
+            .iter()
+            .any(|e| runs::digest(&self.runs(&e.id).0) != e.runs)
     }
 
     /// The main metric of an experiment as a series over its ok runs, for the dashboard sparkline: `neff_re` or the first metric.
     pub fn sparkline(&self, eid: &str) -> Vec<f64> {
         let (rs, _) = self.runs(eid);
-        let ok: Vec<&RunRecord> = rs.iter().filter(|r| r.status == runs::RunStatus::Ok).collect();
-        let key = if ok.iter().any(|r| r.metrics.contains_key("neff_re")) { Some("neff_re".to_string()) } else { ok.iter().find_map(|r| r.metrics.keys().find(|k| !matches!(k.as_str(), "dofs" | "n_solutions")).cloned()) };
+        let ok: Vec<&RunRecord> = rs
+            .iter()
+            .filter(|r| r.status == runs::RunStatus::Ok)
+            .collect();
+        let key = if ok.iter().any(|r| r.metrics.contains_key("neff_re")) {
+            Some("neff_re".to_string())
+        } else {
+            ok.iter().find_map(|r| {
+                r.metrics
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "dofs" | "n_solutions"))
+                    .cloned()
+            })
+        };
         let Some(key) = key else { return vec![] };
-        let mut v: Vec<f64> = ok.iter().filter_map(|r| r.metrics.get(&key).copied()).collect();
+        let mut v: Vec<f64> = ok
+            .iter()
+            .filter_map(|r| r.metrics.get(&key).copied())
+            .collect();
         let skip = v.len().saturating_sub(40);
         v.drain(..skip);
         v
@@ -1080,7 +1299,10 @@ impl WorkflowDir {
         self.touch()
     }
     pub fn set_experiment_title(&mut self, eid: &str, t: &str) -> Result<(), String> {
-        self.wf.experiment_mut(eid).ok_or("no such experiment")?.title = t.trim().to_string();
+        self.wf
+            .experiment_mut(eid)
+            .ok_or("no such experiment")?
+            .title = t.trim().to_string();
         self.touch()
     }
     /// Pinning and marking done are bookkeeping: they do not restart the three-day clock.
@@ -1096,7 +1318,8 @@ impl WorkflowDir {
         std::fs::read_to_string(self.notes_path()).unwrap_or_default()
     }
     pub fn set_notes(&mut self, text: &str) -> Result<(), String> {
-        write_atomic(&self.notes_path(), text.as_bytes()).map_err(|e| io_err(&self.notes_path(), e))?;
+        write_atomic(&self.notes_path(), text.as_bytes())
+            .map_err(|e| io_err(&self.notes_path(), e))?;
         self.touch()
     }
 }
@@ -1112,7 +1335,11 @@ pub(crate) mod tests {
     }
 
     pub fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("nyx-store-{tag}-{}-{}", std::process::id(), short_id()));
+        let d = std::env::temp_dir().join(format!(
+            "nyx-store-{tag}-{}-{}",
+            std::process::id(),
+            short_id()
+        ));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -1120,23 +1347,48 @@ pub(crate) mod tests {
     #[test]
     fn a_workflow_is_created_edited_run_and_reopened() {
         let ws = tmp("flow");
-        let mut d = WorkflowDir::create(&ws, "SOI TE modes sweep", "gui", &spec_json(5e-7, 4)).unwrap();
-        assert!(d.root.file_name().unwrap().to_str().unwrap().starts_with("soi-te-modes-sweep_"));
+        let mut d =
+            WorkflowDir::create(&ws, "SOI TE modes sweep", "gui", &spec_json(5e-7, 4)).unwrap();
+        assert!(d
+            .root
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("soi-te-modes-sweep_"));
         assert_eq!(d.wf.version, 1);
         assert_eq!(d.history().len(), 1);
         let e1 = d.wf.experiments[0].id.clone();
-        assert!(d.wf.experiments[0].card.summary.contains("rectangle"), "{}", d.wf.experiments[0].card.summary);
+        assert!(
+            d.wf.experiments[0].card.summary.contains("rectangle"),
+            "{}",
+            d.wf.experiments[0].card.summary
+        );
 
         // an unchanged spec is not a new version; a changed one is, and a quick second change merges into it
         assert_eq!(d.commit_spec(&e1, &spec_json(5e-7, 4)).unwrap(), None);
         assert_eq!(d.commit_spec(&e1, &spec_json(5.5e-7, 4)).unwrap(), Some(2));
-        assert_eq!(d.commit_spec(&e1, &spec_json(5.5e-7, 6)).unwrap(), Some(2), "merged");
+        assert_eq!(
+            d.commit_spec(&e1, &spec_json(5.5e-7, 6)).unwrap(),
+            Some(2),
+            "merged"
+        );
         let h = d.history();
         assert_eq!(h.len(), 2);
-        assert!(h[1].changes.iter().any(|c| c.path.ends_with("width")) && h[1].changes.iter().any(|c| c.path.ends_with("n_modes")), "{:?}", h[1].changes);
+        assert!(
+            h[1].changes.iter().any(|c| c.path.ends_with("width"))
+                && h[1].changes.iter().any(|c| c.path.ends_with("n_modes")),
+            "{:?}",
+            h[1].changes
+        );
 
         // a run on v2 stops later edits merging into it
-        let rec = RunRecord { sec: 0.11, params: [("w".to_string(), 5.5e-7)].into(), metrics: [("neff_re".to_string(), 2.44)].into(), ..Default::default() };
+        let rec = RunRecord {
+            sec: 0.11,
+            params: [("w".to_string(), 5.5e-7)].into(),
+            metrics: [("neff_re".to_string(), 2.44)].into(),
+            ..Default::default()
+        };
         let spec_now = d.read_spec(&e1).unwrap();
         let rec = d.record_run(&e1, rec, &spec_now).unwrap();
         assert!(rec.id.starts_with("r0001_") && rec.version == 2 && rec.spec.starts_with("b3:"));
@@ -1173,12 +1425,16 @@ pub(crate) mod tests {
     #[test]
     fn workflow_lock_acquire_conflict_refresh_take_over_and_release() {
         let ws = tmp("lock");
-        let mut lock1 = WorkflowLock::acquire(&ws).unwrap().expect("initial acquire succeeds");
+        let mut lock1 = WorkflowLock::acquire(&ws)
+            .unwrap()
+            .expect("initial acquire succeeds");
         assert!(ws.join("workflow.lock").is_file());
         assert_eq!(lock1.info.pid, std::process::id());
 
         // Second acquire while first is alive returns Ok(Err(holder))
-        let err_info = WorkflowLock::acquire(&ws).unwrap().expect_err("second acquire must conflict");
+        let err_info = WorkflowLock::acquire(&ws)
+            .unwrap()
+            .expect_err("second acquire must conflict");
         assert_eq!(err_info, lock1.info);
 
         // Refresh updates heartbeat while token matches
@@ -1189,7 +1445,10 @@ pub(crate) mod tests {
         assert_ne!(lock2.info.token, lock1.info.token);
         assert!(lock1.refresh().is_err(), "old lock lost ownership");
         drop(lock1);
-        assert!(ws.join("workflow.lock").is_file(), "dropping stale handle must not remove taken-over lock");
+        assert!(
+            ws.join("workflow.lock").is_file(),
+            "dropping stale handle must not remove taken-over lock"
+        );
 
         // Explicit release removes the lock file and allows re-acquiring
         lock2.release().unwrap();
@@ -1210,12 +1469,21 @@ pub(crate) mod tests {
             epoch: 1,
             seq: 0,
         };
-        std::fs::write(ws.join("workflow.lock"), serde_json::to_string(&dead).unwrap()).unwrap();
-        let lock3 = WorkflowLock::acquire(&ws).unwrap().expect("stale dead lock should be reclaimed");
+        std::fs::write(
+            ws.join("workflow.lock"),
+            serde_json::to_string(&dead).unwrap(),
+        )
+        .unwrap();
+        let lock3 = WorkflowLock::acquire(&ws)
+            .unwrap()
+            .expect("stale dead lock should be reclaimed");
         assert_ne!(lock3.info.token, "deadtoken");
         assert_eq!(lock3.info.epoch, 2);
         drop(lock3);
-        assert!(!ws.join("workflow.lock").exists(), "Drop must remove owned lock");
+        assert!(
+            !ws.join("workflow.lock").exists(),
+            "Drop must remove owned lock"
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1254,7 +1522,9 @@ pub(crate) mod tests {
 
         // >= 45s old is reclaimed via MDS probe and cleans up .lock-probe.* / .reclaim.*
         set_file_age_secs(&lock_path, 50);
-        let acquired = WorkflowLock::acquire(&ws).unwrap().expect("v0 lock past 45s TTL should reclaim");
+        let acquired = WorkflowLock::acquire(&ws)
+            .unwrap()
+            .expect("v0 lock past 45s TTL should reclaim");
         assert_ne!(acquired.info.token, "legacyv0");
         assert_eq!(acquired.info.version, LOCK_INFO_VERSION);
         let leftover_probes: Vec<_> = std::fs::read_dir(&ws)
@@ -1265,7 +1535,11 @@ pub(crate) mod tests {
                 n.starts_with(".lock-probe.") || n.starts_with(".reclaim.")
             })
             .collect();
-        assert!(leftover_probes.is_empty(), "leftover sentinels: {:?}", leftover_probes);
+        assert!(
+            leftover_probes.is_empty(),
+            "leftover sentinels: {:?}",
+            leftover_probes
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1294,22 +1568,31 @@ pub(crate) mod tests {
         std::fs::write(&lock_path, serde_json::to_string(&remote_lock).unwrap()).unwrap();
 
         set_file_age_secs(&lock_path, 20);
-        assert!(WorkflowLock::acquire(&ws).unwrap().is_err(), "20s < 45s remote TTL");
+        assert!(
+            WorkflowLock::acquire(&ws).unwrap().is_err(),
+            "20s < 45s remote TTL"
+        );
 
         // If seq incremented while probe checks disk, mds_lock_probe_stale must return false
         set_file_age_secs(&lock_path, 50);
-        let stale_if_seq_changed = mds_lock_probe_stale(&ws, &lock_path, "testprobe", Duration::from_secs(45), |p| {
-            remote_lock.seq += 1;
-            std::fs::write(p, serde_json::to_string(&remote_lock).unwrap()).unwrap();
-            let cur: LockInfo = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
-            Ok(cur.token == "remotetok" && cur.seq == 7)
-        })
-        .unwrap();
-        assert!(!stale_if_seq_changed, "changed seq must abort stale classification");
+        let stale_if_seq_changed =
+            mds_lock_probe_stale(&ws, &lock_path, "testprobe", Duration::from_secs(45), |p| {
+                remote_lock.seq += 1;
+                std::fs::write(p, serde_json::to_string(&remote_lock).unwrap()).unwrap();
+                let cur: LockInfo = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+                Ok(cur.token == "remotetok" && cur.seq == 7)
+            })
+            .unwrap();
+        assert!(
+            !stale_if_seq_changed,
+            "changed seq must abort stale classification"
+        );
 
         // Unchanged seq past 45s TTL IS reclaimed and increments epoch
         set_file_age_secs(&lock_path, 50);
-        let mut reclaimed = WorkflowLock::acquire(&ws).unwrap().expect("remote past 45s TTL should reclaim");
+        let mut reclaimed = WorkflowLock::acquire(&ws)
+            .unwrap()
+            .expect("remote past 45s TTL should reclaim");
         assert_eq!(reclaimed.info.epoch, 4);
         assert_eq!(reclaimed.info.seq, 0);
         reclaimed.refresh().unwrap();
@@ -1364,13 +1647,23 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(seq_changed.is_none());
-        assert!(!sentinel.exists(), "orphan reclaim sentinel should be cleaned up");
+        assert!(
+            !sentinel.exists(),
+            "orphan reclaim sentinel should be cleaned up"
+        );
 
         // Orphaned sentinel + matching victim token/seq proceeds to replace cleanly
         std::fs::write(&sentinel, b"").unwrap();
         set_file_age_secs(&sentinel, 35);
-        let won = try_claim_victim_reclaim(&ws, &lock_path, "victimtok", "prober", |_| Ok(true), |_| Ok(42usize))
-            .unwrap();
+        let won = try_claim_victim_reclaim(
+            &ws,
+            &lock_path,
+            "victimtok",
+            "prober",
+            |_| Ok(true),
+            |_| Ok(42usize),
+        )
+        .unwrap();
         assert_eq!(won, Some(42));
         assert!(!sentinel.exists());
 
@@ -1389,15 +1682,31 @@ pub(crate) mod tests {
         assert!(!d2.runs_path(&eid).exists());
 
         // d2 has stale loaded_manifest_hash: record_run must fail BEFORE appending to runs.jsonl
-        let err = d2.record_run(&eid, RunRecord::default(), &spec_json(5e-7, 4)).unwrap_err();
+        let err = d2
+            .record_run(&eid, RunRecord::default(), &spec_json(5e-7, 4))
+            .unwrap_err();
         assert!(err.contains("modified on disk"), "{err}");
-        assert!(!d2.runs_path(&eid).exists(), "stale record_run must not append orphan line to runs.jsonl");
+        assert!(
+            !d2.runs_path(&eid).exists(),
+            "stale record_run must not append orphan line to runs.jsonl"
+        );
 
         // Caller holding WorkflowLock in-process can record_run smoothly without deadlocking
-        let held = WorkflowLock::acquire(&d1.root).unwrap().expect("acquire workflow lock");
-        let recorded = d1.record_run(&eid, RunRecord::default(), &spec_json(5e-7, 4)).unwrap();
-        assert!(recorded.id.starts_with("r0001_"), "unexpected id {}", recorded.id);
-        assert!(d1.root.join("workflow.lock").exists(), "caller's WorkflowLock remains held after record_run");
+        let held = WorkflowLock::acquire(&d1.root)
+            .unwrap()
+            .expect("acquire workflow lock");
+        let recorded = d1
+            .record_run(&eid, RunRecord::default(), &spec_json(5e-7, 4))
+            .unwrap();
+        assert!(
+            recorded.id.starts_with("r0001_"),
+            "unexpected id {}",
+            recorded.id
+        );
+        assert!(
+            d1.root.join("workflow.lock").exists(),
+            "caller's WorkflowLock remains held after record_run"
+        );
         drop(held);
 
         // External fresh holder blocks record_run cleanly without modifying runs.jsonl
@@ -1417,7 +1726,9 @@ pub(crate) mod tests {
             seq: 0,
         };
         std::fs::write(&ext_lock_path, serde_json::to_string(&ext).unwrap()).unwrap();
-        let ext_err = d1.record_run(&eid, RunRecord::default(), &spec_json(5e-7, 4)).unwrap_err();
+        let ext_err = d1
+            .record_run(&eid, RunRecord::default(), &spec_json(5e-7, 4))
+            .unwrap_err();
         assert!(ext_err.contains("locked"), "{ext_err}");
         assert_eq!(d1.runs(&eid).0.len(), 1);
 
@@ -1449,19 +1760,31 @@ pub(crate) mod tests {
     }
 
     fn json_card(v: &serde_json::Value) -> Card {
-        Card { summary: format!("engine card: {}", v["title"].as_str().unwrap_or("")), ..Default::default() }
+        Card {
+            summary: format!("engine card: {}", v["title"].as_str().unwrap_or("")),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn json_specs_and_a_card_function_of_the_caller_work_without_the_old_project_shape() {
         let ws = tmp("json");
-        let spec = |t: &str| serde_json::json!({ "title": t, "out": r"C:\Users\me\r.h5" }).to_string();
-        let mut d = WorkflowDir::create_with(&ws, None, "json", "ai", &spec("a"), json_card).unwrap();
+        let spec =
+            |t: &str| serde_json::json!({ "title": t, "out": r"C:\Users\me\r.h5" }).to_string();
+        let mut d =
+            WorkflowDir::create_with(&ws, None, "json", "ai", &spec("a"), json_card).unwrap();
         let e = d.wf.experiments[0].id.clone();
         assert_eq!(d.wf.experiments[0].card.summary, "engine card: a");
         assert_eq!(d.commit_spec(&e, &spec("b")).unwrap(), Some(2));
         assert_eq!(d.wf.experiments[0].card.summary, "engine card: b");
-        assert!(d.history()[1].changes.iter().any(|c| c.path.ends_with("title")), "{:?}", d.history()[1].changes);
+        assert!(
+            d.history()[1]
+                .changes
+                .iter()
+                .any(|c| c.path.ends_with("title")),
+            "{:?}",
+            d.history()[1].changes
+        );
         let reopened = WorkflowDir::open_with(&d.root, json_card).unwrap();
         assert_eq!(reopened.wf, d.wf);
         let (out, n) = crate::archive::strip_paths(&spec("b")).unwrap();
@@ -1475,9 +1798,13 @@ pub(crate) mod tests {
     fn a_newer_format_is_refused_not_misread() {
         let ws = tmp("newer");
         let d = WorkflowDir::create(&ws, "x", "gui", &spec_json(5e-7, 4)).unwrap();
-        let text = std::fs::read_to_string(d.manifest_path()).unwrap().replace("\"nyx\": 1", "\"nyx\": 99");
+        let text = std::fs::read_to_string(d.manifest_path())
+            .unwrap()
+            .replace("\"nyx\": 1", "\"nyx\": 99");
         std::fs::write(d.manifest_path(), text).unwrap();
-        assert!(WorkflowDir::open(&d.root).unwrap_err().contains("newer nyx"));
+        assert!(WorkflowDir::open(&d.root)
+            .unwrap_err()
+            .contains("newer nyx"));
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -1486,7 +1813,11 @@ pub(crate) mod tests {
         let ws = tmp("lock-tok");
         let lock = WorkflowLock::acquire(&ws).unwrap().expect("acquire lock");
         assert_eq!(lock.info.token.len(), 32);
-        assert!(lock.info.token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(lock
+            .info
+            .token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         lock.release().unwrap();
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1511,7 +1842,8 @@ pub(crate) mod tests {
             handles.push(std::thread::spawn(move || {
                 let mut ids = Vec::with_capacity(125);
                 for _ in 0..125 {
-                    let d = WorkflowDir::create(&ws_cl, "Sweep", "cli", &spec_cl).expect("rapid create");
+                    let d = WorkflowDir::create(&ws_cl, "Sweep", "cli", &spec_cl)
+                        .expect("rapid create");
                     ids.push(d.wf.id);
                 }
                 ids
@@ -1522,7 +1854,10 @@ pub(crate) mod tests {
         all_ids.insert(second.wf.id);
         for h in handles {
             for id in h.join().unwrap() {
-                assert!(all_ids.insert(id), "duplicate workflow id generated during 500 rapid creates");
+                assert!(
+                    all_ids.insert(id),
+                    "duplicate workflow id generated during 500 rapid creates"
+                );
             }
         }
         assert_eq!(all_ids.len(), 502);
@@ -1541,21 +1876,67 @@ pub(crate) mod tests {
 
         let personal_ws = base.join("personal");
         let wf = WorkflowDir::create(&personal_ws, "Modes", "gui", &spec_json(5e-7, 4)).unwrap();
-        let lock = WorkflowLock::acquire(&wf.root).unwrap().expect("acquire lock");
-        assert_eq!(std::fs::metadata(&personal_ws).unwrap().permissions().mode() & 0o7777, 0o700);
-        assert_eq!(std::fs::metadata(&wf.root).unwrap().permissions().mode() & 0o7777, 0o700);
-        assert_eq!(std::fs::metadata(wf.manifest_path()).unwrap().permissions().mode() & 0o7777, 0o600);
-        assert_eq!(std::fs::metadata(wf.root.join("workflow.lock")).unwrap().permissions().mode() & 0o7777, 0o600);
+        let lock = WorkflowLock::acquire(&wf.root)
+            .unwrap()
+            .expect("acquire lock");
+        assert_eq!(
+            std::fs::metadata(&personal_ws)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&wf.root).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(wf.manifest_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(wf.root.join("workflow.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
         lock.release().unwrap();
 
         let shared_ws = base.join("shared");
         std::fs::create_dir(&shared_ws).unwrap();
         std::fs::set_permissions(&shared_ws, std::fs::Permissions::from_mode(0o2770)).unwrap();
-        let swf = WorkflowDir::create(&shared_ws, "Shared Modes", "gui", &spec_json(5e-7, 4)).unwrap();
-        let slock = WorkflowLock::acquire(&swf.root).unwrap().expect("acquire shared lock");
-        assert_eq!(std::fs::metadata(&swf.root).unwrap().permissions().mode() & 0o7777, 0o2770);
-        assert_eq!(std::fs::metadata(swf.manifest_path()).unwrap().permissions().mode() & 0o7777, 0o660);
-        assert_eq!(std::fs::metadata(swf.root.join("workflow.lock")).unwrap().permissions().mode() & 0o7777, 0o660);
+        let swf =
+            WorkflowDir::create(&shared_ws, "Shared Modes", "gui", &spec_json(5e-7, 4)).unwrap();
+        let slock = WorkflowLock::acquire(&swf.root)
+            .unwrap()
+            .expect("acquire shared lock");
+        assert_eq!(
+            std::fs::metadata(&swf.root).unwrap().permissions().mode() & 0o7777,
+            0o2770
+        );
+        assert_eq!(
+            std::fs::metadata(swf.manifest_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o660
+        );
+        assert_eq!(
+            std::fs::metadata(swf.root.join("workflow.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o660
+        );
         slock.release().unwrap();
 
         let _ = std::fs::remove_dir_all(&base);

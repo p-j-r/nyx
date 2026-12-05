@@ -9,7 +9,6 @@ use crate::linalg::csr::RCsr;
 const PAR_MIN_NNZ32: usize = 40_000;
 const ROW_CHUNK32: usize = 512;
 
-
 /// Compressed rows with 32-bit column indices and single-precision values, for matrix-vector
 /// products that only need to be accurate to about 1e-7 (multigrid cycles used as a
 /// preconditioner): 8 bytes per entry instead of 16, and these products are limited by memory
@@ -21,7 +20,6 @@ pub struct Csr32 {
     pub(super) indices: Vec<u32>,
     pub(super) data: Vec<f32>,
 }
-
 
 impl Csr32 {
     /// Builds a validated `Csr32`, rejecting malformed row pointers, length mismatches, or out-of-range column indices.
@@ -50,7 +48,12 @@ impl Csr32 {
         if indices.iter().any(|&c| (c as usize) >= ncols) {
             return Err("Csr32 column index out of bounds");
         }
-        Ok(Self { nrows, indptr, indices, data })
+        Ok(Self {
+            nrows,
+            indptr,
+            indices,
+            data,
+        })
     }
 
     pub fn from_csr(a: &RCsr) -> Csr32 {
@@ -88,7 +91,6 @@ impl Csr32 {
         y
     }
 }
-
 
 /// Dot product.
 #[inline]

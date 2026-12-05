@@ -5,7 +5,7 @@
 //! crate only sees [`FaerScalar`].
 
 use crate::linalg::dense::{Dense, DenseError};
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use faer::traits::ComplexField;
 use faer::{Mat, MatMut, Par};
 
@@ -60,9 +60,11 @@ impl FaerScalar for C64 {
     }
 }
 
-pub(crate) fn hermitian_eig<T: FaerScalar>(a: &Dense<T>) -> Result<(Vec<f64>, Dense<T>), DenseError> {
+pub(crate) fn hermitian_eig<T: FaerScalar>(
+    a: &Dense<T>,
+) -> Result<(Vec<f64>, Dense<T>), DenseError> {
     use faer::dyn_stack::{MemBuffer, MemStack};
-    use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+    use faer::linalg::evd::{self_adjoint_evd, self_adjoint_evd_scratch, ComputeEigenvectors};
 
     assert_eq!(a.rows(), a.cols());
     let n = a.rows();
@@ -73,7 +75,13 @@ pub(crate) fn hermitian_eig<T: FaerScalar>(a: &Dense<T>) -> Result<(Vec<f64>, De
         return Ok((Vec::new(), Dense::zeros(0, 0)));
     }
     // Mirror the lower triangle so the input is exactly Hermitian whatever the caller stored.
-    let m = Mat::<T::Elem>::from_fn(n, n, |i, j| if i >= j { a[(i, j)].to_faer() } else { a[(j, i)].conj().to_faer() });
+    let m = Mat::<T::Elem>::from_fn(n, n, |i, j| {
+        if i >= j {
+            a[(i, j)].to_faer()
+        } else {
+            a[(j, i)].conj().to_faer()
+        }
+    });
     let par = dense_par_dim(n);
     let mut u = Mat::<T::Elem>::zeros(n, n);
     let mut s = faer::diag::Diag::<T::Elem>::zeros(n);
@@ -115,10 +123,22 @@ pub(crate) fn tile_mult<T: FaerScalar>(
     use faer::linalg::matmul::matmul;
     use faer::{Accum, MatRef};
     let lhs = MatRef::from_column_major_slice(T::faer_slice(&src[..len * nrows]), len, nrows);
-    let rhs =
-        MatRef::from_column_major_slice_with_stride(T::faer_slice(&q[..ldq * (ncols - 1) + nrows]), nrows, ncols, ldq);
-    let dst = MatMut::from_column_major_slice_mut(T::faer_slice_mut(&mut out[..len * ncols]), len, ncols);
-    matmul(dst, Accum::Replace, lhs, rhs, <T::Elem as faer::traits::ComplexField>::one_impl(), Par::Seq);
+    let rhs = MatRef::from_column_major_slice_with_stride(
+        T::faer_slice(&q[..ldq * (ncols - 1) + nrows]),
+        nrows,
+        ncols,
+        ldq,
+    );
+    let dst =
+        MatMut::from_column_major_slice_mut(T::faer_slice_mut(&mut out[..len * ncols]), len, ncols);
+    matmul(
+        dst,
+        Accum::Replace,
+        lhs,
+        rhs,
+        <T::Elem as faer::traits::ComplexField>::one_impl(),
+        Par::Seq,
+    );
     clear_upper_vector_state();
 }
 
@@ -145,9 +165,13 @@ pub(crate) fn clear_upper_vector_state() {}
 
 /// Thin SVD of the `n × cols` complex matrix `data` (column-major, `n ≥ cols`): singular values in
 /// decreasing order and the left singular vectors as an `n × cols` column-major vector.
-pub(crate) fn thin_svd_c64(data: &[C64], n: usize, cols: usize) -> Result<(Vec<f64>, Vec<C64>), DenseError> {
+pub(crate) fn thin_svd_c64(
+    data: &[C64],
+    n: usize,
+    cols: usize,
+) -> Result<(Vec<f64>, Vec<C64>), DenseError> {
     use faer::dyn_stack::{MemBuffer, MemStack};
-    use faer::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
+    use faer::linalg::svd::{svd, svd_scratch, ComputeSvdVectors};
 
     assert!(data.len() >= n * cols && n >= cols);
     if data.iter().any(|v| !v.is_finite()) {
@@ -198,7 +222,7 @@ pub type SvdUv = (Vec<f64>, Vec<C64>, Vec<C64>);
 /// (`cols × cols`, column-major), so that `A = U diag(s) Vᴴ`.
 pub fn thin_svd_uv_c64(data: &[C64], n: usize, cols: usize) -> Result<SvdUv, DenseError> {
     use faer::dyn_stack::{MemBuffer, MemStack};
-    use faer::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
+    use faer::linalg::svd::{svd, svd_scratch, ComputeSvdVectors};
 
     assert!(data.len() >= n * cols && n >= cols);
     if data.iter().any(|v| !v.is_finite()) {
@@ -249,7 +273,10 @@ pub fn thin_svd_uv_c64(data: &[C64], n: usize, cols: usize) -> Result<SvdUv, Den
 
 /// Generalised eigendecomposition `A x = λ B x` of small dense complex matrices. Eigenvalues with
 /// `β = 0` (infinite) are returned as `NaN`.
-pub fn generalized_eig_c64(a: &Dense<C64>, b: &Dense<C64>) -> Result<(Vec<C64>, Dense<C64>), DenseError> {
+pub fn generalized_eig_c64(
+    a: &Dense<C64>,
+    b: &Dense<C64>,
+) -> Result<(Vec<C64>, Dense<C64>), DenseError> {
     let n = a.rows();
     assert!(a.cols() == n && b.rows() == n && b.cols() == n);
     if n == 0 {
@@ -261,12 +288,16 @@ pub fn generalized_eig_c64(a: &Dense<C64>, b: &Dense<C64>) -> Result<(Vec<C64>, 
     if n == 1 {
         // faer 0.24.4's generalised eigensolver panics on a 1×1 pencil (scratch sizing), so the
         // trivial case is handled here.
-        let lam = if b[(0, 0)].norm() == 0.0 { C64::new(f64::NAN, f64::NAN) } else { a[(0, 0)] / b[(0, 0)] };
+        let lam = if b[(0, 0)].norm() == 0.0 {
+            C64::new(f64::NAN, f64::NAN)
+        } else {
+            a[(0, 0)] / b[(0, 0)]
+        };
         return Ok((vec![lam], Dense::identity(1)));
     }
-    use faer::dyn_stack::{MemBuffer, MemStack};
-    use faer::linalg::gevd::{ComputeEigenvectors, gevd_cplx, gevd_scratch};
     use faer::diag::Diag;
+    use faer::dyn_stack::{MemBuffer, MemStack};
+    use faer::linalg::gevd::{gevd_cplx, gevd_scratch, ComputeEigenvectors};
     let par = dense_par_dim(n);
     let mut fa = Mat::<faer::c64>::from_fn(n, n, |i, j| a[(i, j)]);
     let mut fb = Mat::<faer::c64>::from_fn(n, n, |i, j| b[(i, j)]);
@@ -296,7 +327,11 @@ pub fn generalized_eig_c64(a: &Dense<C64>, b: &Dense<C64>) -> Result<(Vec<C64>, 
     let lam = (0..n)
         .map(|i| {
             let (x, y) = (alpha[i], beta[i]);
-            if y.norm() == 0.0 { C64::new(f64::NAN, f64::NAN) } else { x / y }
+            if y.norm() == 0.0 {
+                C64::new(f64::NAN, f64::NAN)
+            } else {
+                x / y
+            }
         })
         .collect();
     Ok((lam, Dense::from_fn(n, n, |i, j| ur[(i, j)])))
@@ -345,9 +380,21 @@ pub(crate) fn dense_lu<T: FaerScalar>(a: &mut [T], n: usize) -> Option<Vec<usize
     }
     let par = dense_par(n * n);
     let (mut perm, mut inv) = (vec![0usize; n], vec![0usize; n]);
-    let mut mem = MemBuffer::new(lu_in_place_scratch::<usize, T::Elem>(n, n, par, Default::default()));
+    let mut mem = MemBuffer::new(lu_in_place_scratch::<usize, T::Elem>(
+        n,
+        n,
+        par,
+        Default::default(),
+    ));
     let m = MatMut::from_column_major_slice_mut(T::faer_slice_mut(a), n, n);
-    let _ = lu_in_place(m, &mut perm, &mut inv, par, MemStack::new(&mut mem), Default::default());
+    let _ = lu_in_place(
+        m,
+        &mut perm,
+        &mut inv,
+        par,
+        MemStack::new(&mut mem),
+        Default::default(),
+    );
     clear_upper_vector_state();
     if (0..n).any(|i| {
         let d = a[i * n + i];
@@ -382,8 +429,13 @@ pub(crate) fn dense_lu_solve<T: FaerScalar>(a: &[T], n: usize, b: &mut [T], nrhs
     }
     let par = dense_par(n * nrhs);
     let lu_ref = faer::MatRef::from_column_major_slice(T::faer_slice(&lu), n, n);
-    let mut b_mut = MatMut::from_column_major_slice_mut(T::faer_slice_mut(&mut b[..n * nrhs]), n, nrhs);
-    faer::linalg::triangular_solve::solve_unit_lower_triangular_in_place(lu_ref, b_mut.as_mut(), par);
+    let mut b_mut =
+        MatMut::from_column_major_slice_mut(T::faer_slice_mut(&mut b[..n * nrhs]), n, nrhs);
+    faer::linalg::triangular_solve::solve_unit_lower_triangular_in_place(
+        lu_ref,
+        b_mut.as_mut(),
+        par,
+    );
     faer::linalg::triangular_solve::solve_upper_triangular_in_place(lu_ref, b_mut, par);
     clear_upper_vector_state();
     b[..n * nrhs].iter().all(|v| v.is_finite())
@@ -418,16 +470,23 @@ pub(crate) fn solve_upper_right<T: FaerScalar>(lu: &[T], n: usize, b: &mut [T], 
 
 /// `C -= A B` for column-major `A: m × k`, `B: k × n`, `C: m × n` (all contiguous).
 pub(crate) fn gemm_sub<T: FaerScalar>(c: &mut [T], a: &[T], b: &[T], m: usize, n: usize, k: usize) {
+    use faer::linalg::matmul::matmul;
     use faer::Accum;
     use faer::MatRef;
-    use faer::linalg::matmul::matmul;
     if m == 0 || n == 0 || k == 0 {
         return;
     }
     let am = MatRef::from_column_major_slice(T::faer_slice(a), m, k);
     let bm = MatRef::from_column_major_slice(T::faer_slice(b), k, n);
     let cm = MatMut::from_column_major_slice_mut(T::faer_slice_mut(c), m, n);
-    matmul(cm, Accum::Add, am, bm, T::to_faer(-T::ONE), dense_par(m * n));
+    matmul(
+        cm,
+        Accum::Add,
+        am,
+        bm,
+        T::to_faer(-T::ONE),
+        dense_par(m * n),
+    );
     clear_upper_vector_state();
 }
 
@@ -439,17 +498,28 @@ mod tests {
     fn generalized_eig_handles_tiny_pencils() {
         for n in 1..=5usize {
             let a = Dense::from_fn(n, n, |i, j| {
-                C64::new((i + 2 * j) as f64 + if i == j { 3.0 } else { 0.0 }, (i as f64 - j as f64) * 0.1)
+                C64::new(
+                    (i + 2 * j) as f64 + if i == j { 3.0 } else { 0.0 },
+                    (i as f64 - j as f64) * 0.1,
+                )
             });
-            let b =
-                Dense::from_fn(n, n, |i, j| if i == j { C64::new(1.0 + i as f64, 0.2) } else { C64::new(0.1, 0.0) });
+            let b = Dense::from_fn(n, n, |i, j| {
+                if i == j {
+                    C64::new(1.0 + i as f64, 0.2)
+                } else {
+                    C64::new(0.1, 0.0)
+                }
+            });
             let (lam, x) = generalized_eig_c64(&a, &b).unwrap();
             for k in 0..n {
                 // A x = λ B x
                 for i in 0..n {
                     let ax = (0..n).fold(C64::ZERO, |s, j| s + a[(i, j)] * x[(j, k)]);
                     let bx = (0..n).fold(C64::ZERO, |s, j| s + b[(i, j)] * x[(j, k)]);
-                    assert!((ax - lam[k] * bx).norm() < 1e-10 * (1.0 + ax.norm()), "n={n} k={k}");
+                    assert!(
+                        (ax - lam[k] * bx).norm() < 1e-10 * (1.0 + ax.norm()),
+                        "n={n} k={k}"
+                    );
                 }
             }
         }
@@ -521,11 +591,20 @@ mod tests {
 
         let (s1, u1, v1) = thin_svd_uv_c64(&a_col, n, cols).unwrap();
         let (l1, x1) = generalized_eig_c64(&mat_a, &mat_b).unwrap();
-        assert!(l1.iter().all(|v| v.is_finite()), "unexpected non-finite gevd eigenvalue: {l1:?}");
+        assert!(
+            l1.iter().all(|v| v.is_finite()),
+            "unexpected non-finite gevd eigenvalue: {l1:?}"
+        );
 
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
         let ((s4, u4, v4), (l4, x4)) = pool.install(|| {
-            (thin_svd_uv_c64(&a_col, n, cols).unwrap(), generalized_eig_c64(&mat_a, &mat_b).unwrap())
+            (
+                thin_svd_uv_c64(&a_col, n, cols).unwrap(),
+                generalized_eig_c64(&mat_a, &mat_b).unwrap(),
+            )
         });
 
         for (a, b) in s1.iter().zip(&s4) {

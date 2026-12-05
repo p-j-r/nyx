@@ -7,25 +7,36 @@
 //!
 //! `NYX_WRITE_CONTRACT=1 cargo test --release -p nyx-store --test contracts` rewrites the exemplars (only with a version bump, ADR 19).
 use nyx_store::model::{Card, Digest, Experiment, Status, Workflow, FORMAT};
-use nyx_store::runs::{Artifact, BuildProvenance, Convergence, RunDiagnosticsSummary, RunRecord, RunStatus, RuntimeProvenance};
+use nyx_store::runs::{
+    Artifact, BuildProvenance, Convergence, RunDiagnosticsSummary, RunRecord, RunStatus,
+    RuntimeProvenance,
+};
 use nyx_store::WorkflowDir;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
 fn contract_file(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/architecture/contracts").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/architecture/contracts")
+        .join(name)
 }
 
 fn check_exemplar(name: &str, got: &Value, pretty: bool) {
     let path = contract_file(name);
     if std::env::var_os("NYX_WRITE_CONTRACT").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let text = if pretty { serde_json::to_string_pretty(got).unwrap() } else { serde_json::to_string(got).unwrap() };
+        let text = if pretty {
+            serde_json::to_string_pretty(got).unwrap()
+        } else {
+            serde_json::to_string(got).unwrap()
+        };
         std::fs::write(&path, format!("{text}\n")).unwrap();
         return;
     }
-    let want_text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let want: Value = serde_json::from_str(&want_text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let want_text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let want: Value =
+        serde_json::from_str(&want_text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert_eq!(&want, got, "{name} no longer matches the contract exemplar; this is a change of a saved format (ADR 19, ADR 26)");
 }
 
@@ -72,8 +83,15 @@ fn store_workflow_manifest_exemplar_is_stable() {
     });
     assert_eq!(wf.nyx, FORMAT);
     assert_eq!(wf.status, Status::Active);
-    check_exemplar("store_workflow.v1.json", &serde_json::to_value(&wf).unwrap(), true);
-    let back: Workflow = serde_json::from_str(&std::fs::read_to_string(contract_file("store_workflow.v1.json")).unwrap()).unwrap();
+    check_exemplar(
+        "store_workflow.v1.json",
+        &serde_json::to_value(&wf).unwrap(),
+        true,
+    );
+    let back: Workflow = serde_json::from_str(
+        &std::fs::read_to_string(contract_file("store_workflow.v1.json")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(back, wf);
 }
 
@@ -143,18 +161,44 @@ fn store_run_record_exemplar_is_stable_and_old_lines_still_read() {
         mesh_hash: None,
         mesh_cells: None,
     };
-    check_exemplar("store_run.v1.json", &serde_json::to_value(&r).unwrap(), false);
+    check_exemplar(
+        "store_run.v1.json",
+        &serde_json::to_value(&r).unwrap(),
+        false,
+    );
     // a line written before `version`, `tags`, `star`, `note` and `artifacts` existed still reads (they are `#[serde(default)]`)
     let old = r#"{"id":"r1","t":"2026-10-31T00:00:00Z","sec":1.0,"status":"ok","spec":"b3:1","femcore":"0.1.0","params":{},"metrics":{}}"#;
     let rec: RunRecord = serde_json::from_str(old).unwrap();
-    assert_eq!((rec.version, rec.star, rec.tags.len(), rec.note.as_str(), rec.artifacts.len()), (0, false, 0, "", 0));
-    assert!(rec.build.is_none() && rec.runtime.is_none() && rec.diagnostics.is_none() && rec.material_hashes.is_none());
+    assert_eq!(
+        (
+            rec.version,
+            rec.star,
+            rec.tags.len(),
+            rec.note.as_str(),
+            rec.artifacts.len()
+        ),
+        (0, false, 0, "", 0)
+    );
+    assert!(
+        rec.build.is_none()
+            && rec.runtime.is_none()
+            && rec.diagnostics.is_none()
+            && rec.material_hashes.is_none()
+    );
     // a store_run 1.0 record still deserializes cleanly under schema 1.1
     let v1_0 = r#"{"id":"r0001_abcd","t":"2026-11-03T00:00:00Z","sec":0.25,"status":"ok","spec":"b3:0000","femcore":"0.1.0","version":2,"params":{"w":5e-7},"metrics":{"neff_re":2.44},"tags":["baseline"],"star":true,"note":"first","artifacts":[{"kind":"fields","path":"r0001_abcd/fields.h5","bytes":1024}]}"#;
     let rec_v1_0: RunRecord = serde_json::from_str(v1_0).unwrap();
     assert_eq!(rec_v1_0.id, "r0001_abcd");
-    assert!(rec_v1_0.build.is_none() && rec_v1_0.runtime.is_none() && rec_v1_0.diagnostics.is_none() && rec_v1_0.material_hashes.is_none());
-    assert_eq!(serde_json::to_value(RunStatus::Cancelled).unwrap(), json!("cancelled"));
+    assert!(
+        rec_v1_0.build.is_none()
+            && rec_v1_0.runtime.is_none()
+            && rec_v1_0.diagnostics.is_none()
+            && rec_v1_0.material_hashes.is_none()
+    );
+    assert_eq!(
+        serde_json::to_value(RunStatus::Cancelled).unwrap(),
+        json!("cancelled")
+    );
 }
 
 #[test]
@@ -162,11 +206,25 @@ fn store_format_gate_refuses_a_newer_manifest() {
     let ws = tmp("gate");
     let d = WorkflowDir::create(&ws, "gate", "gui", &current_project().to_string()).unwrap();
     let text = std::fs::read_to_string(d.manifest_path()).unwrap();
-    assert!(text.contains(&format!("\"nyx\": {FORMAT}")), "the manifest carries its format under the key `nyx`");
-    std::fs::write(d.manifest_path(), text.replace(&format!("\"nyx\": {FORMAT}"), "\"nyx\": 99")).unwrap();
-    assert!(WorkflowDir::open(&d.root).unwrap_err().contains("newer nyx"));
+    assert!(
+        text.contains(&format!("\"nyx\": {FORMAT}")),
+        "the manifest carries its format under the key `nyx`"
+    );
+    std::fs::write(
+        d.manifest_path(),
+        text.replace(&format!("\"nyx\": {FORMAT}"), "\"nyx\": 99"),
+    )
+    .unwrap();
+    assert!(WorkflowDir::open(&d.root)
+        .unwrap_err()
+        .contains("newer nyx"));
     // the files a workflow is made of (ADR 14)
-    assert!(d.spec_path("e1").ends_with("e1/experiment.nyx.json") || d.spec_path("e1").to_string_lossy().replace('\\', "/").ends_with("e1/experiment.nyx.json"));
+    assert!(
+        d.spec_path("e1").ends_with("e1/experiment.nyx.json")
+            || d.spec_path("e1")
+                .to_string_lossy()
+                .replace('\\', "/")
+                .ends_with("e1/experiment.nyx.json")
+    );
     let _ = std::fs::remove_dir_all(&ws);
 }
-

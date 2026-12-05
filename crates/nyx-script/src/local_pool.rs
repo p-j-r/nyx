@@ -24,10 +24,10 @@ use monty_proto::{
     OpeningRequest, ProtoConvertError, PROTOCOL_VERSION,
 };
 use monty_types::{
-    AssertMessageAnnotations, CallArgs, DEFAULT_MAX_SUSPENSIONS, ExcType, ExecutionClock,
-    ExtFunctionResult, IMPORT_STUBS_CALL_ID, MONTY_VERSION, ModuleFile, MontyException,
-    MontyObject, MontyUuid, NameLookupResult, NamedValues, OsFunctionCall, OsPolicy, PrintStream,
-    ResourceLimits, SleepMode, SourceRange, TypeCheckingConfig, OOM_EXIT_CODE,
+    AssertMessageAnnotations, CallArgs, ExcType, ExecutionClock, ExtFunctionResult, ModuleFile,
+    MontyException, MontyObject, MontyUuid, NameLookupResult, NamedValues, OsFunctionCall,
+    OsPolicy, PrintStream, ResourceLimits, SleepMode, SourceRange, TypeCheckingConfig,
+    DEFAULT_MAX_SUSPENSIONS, IMPORT_STUBS_CALL_ID, MONTY_VERSION, OOM_EXIT_CODE,
 };
 
 /// Default grace period added to sandbox feed/turn deadlines before the host kills the worker.
@@ -141,8 +141,12 @@ impl fmt::Display for PoolError {
         match self {
             Self::Crashed { status, cause } => {
                 match cause {
-                    CrashCause::Announced { reason } => write!(f, "monty worker crashed: {reason}")?,
-                    CrashCause::Vanished { context } => write!(f, "monty worker crashed while {context}")?,
+                    CrashCause::Announced { reason } => {
+                        write!(f, "monty worker crashed: {reason}")?
+                    }
+                    CrashCause::Vanished { context } => {
+                        write!(f, "monty worker crashed while {context}")?
+                    }
                 }
                 match status {
                     Some(status) => write!(f, " ({status})"),
@@ -150,12 +154,17 @@ impl fmt::Display for PoolError {
                 }
             }
             Self::Timeout { timeout } => {
-                write!(f, "monty worker killed after exceeding request timeout of {timeout:?}")
+                write!(
+                    f,
+                    "monty worker killed after exceeding request timeout of {timeout:?}"
+                )
             }
             Self::Protocol(msg) => write!(f, "monty worker protocol error: {msg}"),
             Self::Runtime(exc) => write!(f, "{exc}"),
             Self::Typing(diagnostics) => write!(f, "type checking failed:\n{diagnostics}"),
-            Self::Exhausted => f.write_str("no monty worker became available within the checkout timeout"),
+            Self::Exhausted => {
+                f.write_str("no monty worker became available within the checkout timeout")
+            }
             Self::Spawn(msg) => write!(f, "failed to spawn monty worker: {msg}"),
             Self::Configuration(msg) => f.write_str(msg),
             Self::Finished => f.write_str("this checkout has already been finished"),
@@ -969,7 +978,8 @@ impl SessionBudget {
             },
             _ => return None,
         };
-        let delay = self.cap_system_sleep(Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX));
+        let delay =
+            self.cap_system_sleep(Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX));
         let total = self.sleep_used.saturating_add(delay);
         match self.sleep_limit {
             Some(limit) if total > limit => Some((limit, total)),
@@ -984,7 +994,11 @@ impl SessionBudget {
         delay.min(self.system_sleep_max)
     }
 
-    fn backstop_deadline(&self, feed_grace: Option<Duration>, turn_grace: Option<Duration>) -> Option<Duration> {
+    fn backstop_deadline(
+        &self,
+        feed_grace: Option<Duration>,
+        turn_grace: Option<Duration>,
+    ) -> Option<Duration> {
         [
             remaining_deadline(self.feed_budget, self.reported_feed_execution, feed_grace),
             remaining_deadline(self.turn_budget, Duration::ZERO, turn_grace),
@@ -1151,7 +1165,9 @@ impl Checkout {
             ResumeValue::Return(value) => ext_result_to_proto(ExtFunctionResult::Return(value)),
             ResumeValue::Error(exc) => ext_result_to_proto(ExtFunctionResult::Error(exc)),
             ResumeValue::Future => ext_result_to_proto(ExtFunctionResult::Future(call_id)),
-            ResumeValue::NotFound => ext_result_to_proto(ExtFunctionResult::NotFound(function_name)),
+            ResumeValue::NotFound => {
+                ext_result_to_proto(ExtFunctionResult::NotFound(function_name))
+            }
             ResumeValue::ModuleFile(file) => {
                 ext_result_to_proto(ExtFunctionResult::ModuleFile(file))
             }
@@ -1209,9 +1225,7 @@ impl Checkout {
             }
             Some(Pending::Futures) => {}
             _ => {
-                return Err(PoolError::Protocol(
-                    "no suspended futures to resume".into(),
-                ));
+                return Err(PoolError::Protocol("no suspended futures to resume".into()));
             }
         }
         let results = results
@@ -1420,14 +1434,14 @@ impl Checkout {
                         return Err(self.poison_timeout(timeout.unwrap_or(Duration::ZERO)));
                     }
                     Err(RecvError::Frame(FrameError::Decode(err))) => {
-                        return Err(self.protocol_violation(format!(
-                            "invalid payload from worker: {err}"
-                        )));
+                        return Err(
+                            self.protocol_violation(format!("invalid payload from worker: {err}"))
+                        );
                     }
                     Err(RecvError::Frame(err @ FrameError::FrameTooLarge { .. })) => {
-                        return Err(self.protocol_violation(format!(
-                            "invalid payload from worker: {err}"
-                        )));
+                        return Err(
+                            self.protocol_violation(format!("invalid payload from worker: {err}"))
+                        );
                     }
                     Err(RecvError::Frame(_)) => {
                         return Err(self.poison("waiting for a reply"));
@@ -1490,9 +1504,9 @@ impl Checkout {
                     let (call_id, function_call) = match os_call_from_proto(call) {
                         Ok(call) => call,
                         Err(err) => {
-                            return Err(self.protocol_violation(format!(
-                                "invalid OS call payload: {err}"
-                            )));
+                            return Err(
+                                self.protocol_violation(format!("invalid OS call payload: {err}"))
+                            );
                         }
                     };
                     let function_name = function_call.name().to_owned();
@@ -1567,9 +1581,10 @@ impl Checkout {
                     };
                     return match MontyException::try_from(exception) {
                         Ok(exc) => Err(PoolError::Runtime(exc)),
-                        Err(err) => Err(self.protocol_violation(format!(
-                            "invalid exception payload: {err}"
-                        ))),
+                        Err(err) => {
+                            Err(self
+                                .protocol_violation(format!("invalid exception payload: {err}")))
+                        }
                     };
                 }
                 Some(pb::worker_event::Kind::TypingError(typing)) => {
@@ -1611,9 +1626,9 @@ impl Checkout {
                     return Err(self.protocol_violation("subprocess worker sent a ShutdownDump"));
                 }
                 Some(pb::worker_event::Kind::StreamedCalls(_)) => {
-                    return Err(self.protocol_violation(
-                        "worker streamed calls the feed did not ask for",
-                    ));
+                    return Err(
+                        self.protocol_violation("worker streamed calls the feed did not ask for")
+                    );
                 }
                 None => return Err(self.protocol_violation("unexpected event")),
             }
@@ -1651,9 +1666,7 @@ impl Checkout {
         };
         if let Some(pb::worker_event::Kind::OsCall(call)) = &mut event.kind {
             if let Err(err) = os_call_from_proto(mem::take(call)) {
-                return Err(self.protocol_violation(format!(
-                    "invalid OS call payload: {err}"
-                )));
+                return Err(self.protocol_violation(format!("invalid OS call payload: {err}")));
             }
         }
         let abort = request(pb::client_request::Kind::AbortFeed(pb::AbortFeed {
@@ -1681,7 +1694,8 @@ impl Checkout {
         if clock == ExecutionClock::Wall {
             Ok(())
         } else {
-            Err(self.protocol_violation("worker did not acknowledge the configured execution clock"))
+            Err(self
+                .protocol_violation("worker did not acknowledge the configured execution clock"))
         }
     }
 
@@ -1801,7 +1815,9 @@ fn flush_interval_ms(interval: Duration) -> u32 {
     if interval.is_zero() {
         0
     } else {
-        u32::try_from(interval.as_millis()).unwrap_or(u32::MAX).max(1)
+        u32::try_from(interval.as_millis())
+            .unwrap_or(u32::MAX)
+            .max(1)
     }
 }
 
@@ -1926,7 +1942,9 @@ mod tests {
             feed_execution_micros: 2_000_000,
             max_feed_duration_micros: Some(10_000_000), // worker trying to loosen budget must be ignored
             max_suspensions: Some(99),
-            kind: Some(pb::worker_event::Kind::FunctionCall(monty_proto::WireFunctionCall::default())),
+            kind: Some(pb::worker_event::Kind::FunctionCall(
+                monty_proto::WireFunctionCall::default(),
+            )),
             ..Default::default()
         };
         budget.update_from(&ev);

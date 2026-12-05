@@ -14,13 +14,22 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn contract_file(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/architecture/contracts").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/architecture/contracts")
+        .join(name)
 }
 
 /// Sends the lines and returns one reply per request (a line with an `id`).
 fn session(lines: &[Value]) -> Vec<Value> {
     let dir = std::env::temp_dir().join(format!("nyx_mcp_contract_{}", std::process::id()));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nyx-mcp")).arg("--dir").arg(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nyx-mcp"))
+        .arg("--dir")
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     let mut tx = child.stdin.take().unwrap();
     let mut rx = BufReader::new(child.stdout.take().unwrap());
     let mut out = vec![];
@@ -43,7 +52,11 @@ fn init(proto: &str) -> Value {
 }
 
 fn tools_snapshot() -> Value {
-    let r = session(&[init("2025-06-18"), json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })]);
+    let r = session(&[
+        init("2025-06-18"),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    ]);
     let mut tools: Vec<Value> = r[1]["result"]["tools"]
         .as_array()
         .unwrap()
@@ -83,23 +96,42 @@ fn mcp_tool_list_matches_the_contract_snapshot() {
     // compared as values: the order of the keys of an object is not part of the contract (`serde_json` keeps insertion order or sorts,
     // depending on whether any crate of the build enables `preserve_order`)
     let want_value: Value = serde_json::from_str(&want).unwrap();
-    assert_eq!(want_value, tools_snapshot(), "the tool list changed: this is an interface change for every registered host (ADR 19)");
+    assert_eq!(
+        want_value,
+        tools_snapshot(),
+        "the tool list changed: this is an interface change for every registered host (ADR 19)"
+    );
 }
 
 #[test]
 fn mcp_handshake_contract() {
     for proto in ["2024-11-05", "2025-06-18"] {
         let r = session(&[init(proto)]);
-        assert_eq!(r[0]["result"]["protocolVersion"], json!(proto), "a supported protocol version is echoed");
+        assert_eq!(
+            r[0]["result"]["protocolVersion"],
+            json!(proto),
+            "a supported protocol version is echoed"
+        );
         assert_eq!(r[0]["result"]["serverInfo"]["name"], json!("nyx-mcp"));
         assert!(r[0]["result"]["capabilities"]["tools"].is_object());
-        assert!(r[0]["result"]["instructions"].as_str().unwrap().contains("script_run"), "hosts are told to read the api first and that the work is scripts");
+        assert!(
+            r[0]["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("script_run"),
+            "hosts are told to read the api first and that the work is scripts"
+        );
     }
     // an unknown version falls back to a version the server speaks
     let r = session(&[init("1999-01-01")]);
-    assert!(r[0]["result"]["protocolVersion"].as_str().unwrap().starts_with("20"));
+    assert!(r[0]["result"]["protocolVersion"]
+        .as_str()
+        .unwrap()
+        .starts_with("20"));
     // unknown method is a JSON-RPC error, not a crash
-    let r = session(&[init("2025-06-18"), json!({ "jsonrpc": "2.0", "id": 2, "method": "nope" })]);
+    let r = session(&[
+        init("2025-06-18"),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "nope" }),
+    ]);
     assert_eq!(r[1]["error"]["code"], json!(-32601));
 }
-
