@@ -519,3 +519,251 @@ fn lease_loss_cancels_running_solver_child_and_suppresses_state_and_order_writes
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn write_raw_item(
+    q: &SharedQueue,
+    owner: &str,
+    priority: u8,
+    project: &Path,
+    est_bytes: Option<u64>,
+    chain_key: Option<&str>,
+    mesh_dim: Option<u8>,
+    mesh_cells: Option<u64>,
+    timeout_s: Option<f64>,
+) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let items_dir = q.root().join("items");
+    std::fs::create_dir_all(&items_dir).unwrap();
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let id = format!(
+        "{:013}-{:06x}-{:03x}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() + n as u128,
+        std::process::id() & 0xff_ffff,
+        n & 0xfff
+    );
+    let item_dir = q.item_dir(&id);
+    std::fs::create_dir_all(&item_dir).unwrap();
+    std::fs::copy(project, item_dir.join("project.nyx.json")).unwrap();
+    let proj_json = std::fs::read_to_string(project).unwrap();
+    let p: Value = serde_json::from_str(&proj_json).unwrap();
+    let targets: Vec<String> =
+        p["physics"].as_array().unwrap().iter().filter_map(|ph| ph["physics"].as_str().map(String::from)).collect();
+    std::fs::write(
+        item_dir.join("job.json"),
+        json!({ "targets": targets, "materials": {}, "warm": false, "save_fields": false }).to_string(),
+    )
+    .unwrap();
+    let est = est_bytes.map(|b| nyx_engine::estimate::Estimate {
+        bytes: b,
+        bytes_with_margin: b,
+        seconds: Some(2.0),
+        runs: 2,
+        extrapolated: false,
+        exponent: 1.5,
+    });
+    let req = nyx_engine::shared_queue::Request {
+        id: id.clone(),
+        owner: owner.into(),
+        session: None,
+        priority,
+        label: format!("test-{n}"),
+        targets,
+        stamp: format!("stamp-{n}"),
+        submitted_ms: 1_700_000_000_000 + n,
+        force: false,
+        chain_key: chain_key.map(String::from),
+        mesh_dim,
+        mesh_cells,
+        estimate: est,
+        from_pid: std::process::id(),
+        save_fields: false,
+        post_analyses: vec![],
+        memory_wait_timeout_s: timeout_s,
+    };
+    std::fs::write(item_dir.join("request.json"), json!(req).to_string()).unwrap();
+    id
+}
+
+#[test]
+fn multi_slot_concurrent_execution_and_scout_first_same_band_unlock() {
+    use nyx_engine::shared_queue::{run_queue, RunnerOptions};
+    use std::sync::Arc;
+
+    let ws = workspace("multi-scout");
+    let q = SharedQueue::new(&ws);
+    let slow = slow_project(&ws);
+
+    let gib = 1024 * 1024 * 1024u64;
+    let probe: nyx_engine::estimate::MemoryProbe = Arc::new(move || Some((64 * gib, 50 * gib)));
+    let mut opts = RunnerOptions::standard(&ws);
+    opts.worker = worker();
+    opts.idle_exit = Duration::from_millis(600);
+    opts.tick = Duration::from_millis(50);
+    opts.probe = probe;
+    opts.max_concurrent_solves = Some(2);
+
+    // 1) Estimated slow pair runs concurrently in 2 slots with runner_status telemetry
+    let a = write_raw_item(&q, "cli", 2, &slow, Some(500_000_000), None, None, None, None);
+    let b = write_raw_item(&q, "cli", 2, &slow, Some(500_000_000), None, None, None, None);
+    let ws_c = ws.clone();
+    let runner = std::thread::spawn(move || run_queue(&ws_c, &opts).unwrap());
+
+    wait_for("both estimated slow jobs run concurrently", 60, || {
+        q.runner_status().is_some_and(|st| st.active_slots == 2 && st.slots.len() == 2)
+    });
+    wait_for("both multi-slot jobs complete", 90, || state_of(&q, &a) == "done" && state_of(&q, &b) == "done");
+    runner.join().unwrap();
+
+    // 2) Scout-First: unestimated item runs solo even when 2 slots exist, then unlocks same-band parallelism for points 2 & 3
+    let ws2 = workspace("scout-unlock");
+    let q2 = SharedQueue::new(&ws2);
+    let slow2 = slow_project(&ws2);
+    let mut e = Engine::new();
+    e.call("project_open", &json!({ "path": slow2.to_string_lossy() })).unwrap();
+    e.call("set_mesh", &json!({ "h": 0.003 })).unwrap();
+    let p2 = ws2.join("med.nyx.json");
+    e.call("project_save", &json!({ "path": p2.to_string_lossy() })).unwrap();
+    e.call("mesh_build", &json!({})).unwrap();
+    let cells = e.model().unwrap().mesh().n_cells() as u64;
+    let chain = "ems";
+
+    // Pause first so all 3 submit with no prior history rows
+    let s1 = write_raw_item(&q2, "cli", 2, &p2, None, Some(chain), Some(3), Some(cells), None);
+    let s2 = write_raw_item(&q2, "cli", 2, &slow2, None, Some(chain), Some(3), Some(cells), None);
+    let s3 = write_raw_item(&q2, "cli", 2, &slow2, None, Some(chain), Some(3), Some(cells), None);
+
+    let probe2: nyx_engine::estimate::MemoryProbe = Arc::new(move || Some((64 * gib, 50 * gib)));
+    let mut opts2 = RunnerOptions::standard(&ws2);
+    opts2.worker = worker();
+    opts2.idle_exit = Duration::from_millis(800);
+    opts2.tick = Duration::from_millis(40);
+    opts2.probe = probe2;
+    opts2.max_concurrent_solves = Some(2);
+
+    let ws2_c = ws2.clone();
+    let runner2 = std::thread::spawn(move || run_queue(&ws2_c, &opts2).unwrap());
+    wait_for("scout #1 starts solo", 30, || state_of(&q2, &s1) == "running");
+    assert!(
+        q2.runner_status().is_some_and(|st| st.active_slots == 1),
+        "Scout-First must keep slots at 1 while unestimated scout runs"
+    );
+    wait_for("after scout finishes, s2 and s3 unlock multi-slot concurrency", 90, || {
+        state_of(&q2, &s1) == "done" && q2.runner_status().is_some_and(|st| st.active_slots == 2)
+    });
+    wait_for("all scout + same-band items complete", 90, || {
+        state_of(&q2, &s2) == "done" && state_of(&q2, &s3) == "done"
+    });
+    runner2.join().unwrap();
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&ws2);
+}
+
+#[test]
+fn ram_backfill_and_borrowable_p1_fast_lane_and_multi_slot_lease_loss() {
+    use nyx_engine::shared_queue::{run_queue, RunnerOptions};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let gib = 1024 * 1024 * 1024u64;
+
+    // 1) RAM backfill past blocked head + timeout failure on un-runnable head
+    let ws = workspace("backfill");
+    let q = SharedQueue::new(&ws);
+    let head_big = write_raw_item(&q, "cli", 2, &example("01_capacitor"), Some(20 * gib), None, None, None, Some(0.5));
+    let small_1 = write_raw_item(&q, "cli", 2, &example("01_capacitor"), Some(gib), None, None, None, None);
+    let small_2 = write_raw_item(&q, "cli", 2, &example("01_capacitor"), Some(gib), None, None, None, None);
+    let small_3 = write_raw_item(&q, "cli", 2, &example("01_capacitor"), Some(gib), None, None, None, None);
+    let small_4 = write_raw_item(&q, "cli", 2, &example("01_capacitor"), Some(gib), None, None, None, None);
+
+    let free = Arc::new(AtomicU64::new(10 * gib));
+    let free_c = Arc::clone(&free);
+    let mut opts = RunnerOptions::standard(&ws);
+    opts.worker = worker();
+    opts.idle_exit = Duration::from_millis(600);
+    opts.tick = Duration::from_millis(40);
+    opts.probe = Arc::new(move || Some((32 * gib, free_c.load(Ordering::Relaxed))));
+    opts.max_concurrent_solves = Some(4);
+
+    let ws_c = ws.clone();
+    let runner = std::thread::spawn(move || run_queue(&ws_c, &opts).unwrap());
+    wait_for("backfilled small items complete while head_big waits/times out", 90, || {
+        state_of(&q, &small_1) == "done"
+            && state_of(&q, &small_2) == "done"
+            && state_of(&q, &small_3) == "done"
+            && state_of(&q, &small_4) == "done"
+            && state_of(&q, &head_big) == "failed"
+    });
+    let err = q.item(&head_big).unwrap().state.unwrap().error.unwrap().to_string();
+    assert!(err.contains("timed out") && err.contains("waiting for memory"), "{err}");
+    runner.join().unwrap();
+
+    // 2) Borrowable P1 fast-lane preempts full P2 slots and finishes immediately
+    let ws_fl = workspace("fastlane");
+    let q_fl = SharedQueue::new(&ws_fl);
+    let slow = slow_project(&ws_fl);
+    let bg = write_raw_item(&q_fl, "ai", 2, &slow, Some(gib), None, None, None, None);
+    let mut opts_fl = RunnerOptions::standard(&ws_fl);
+    opts_fl.worker = worker();
+    opts_fl.idle_exit = Duration::from_millis(600);
+    opts_fl.tick = Duration::from_millis(40);
+    opts_fl.probe = Arc::new(move || Some((32 * gib, 28 * gib)));
+    opts_fl.max_concurrent_solves = Some(1);
+
+    let ws_fl_c = ws_fl.clone();
+    let runner_fl = std::thread::spawn(move || run_queue(&ws_fl_c, &opts_fl).unwrap());
+    wait_for("background P2 slot occupied", 60, || {
+        q_fl.item(&bg).and_then(|i| i.state).is_some_and(|s| s.state == "running" && s.child_pid.is_some())
+    });
+    let p1 = write_raw_item(&q_fl, "gui", 1, &example("01_capacitor"), Some(500_000_000), None, None, None, None);
+    wait_for("P1 finishes via borrowable fast-lane while P2 runs or finishes", 60, || state_of(&q_fl, &p1) == "done");
+    wait_for("background P2 completes cleanly after P1", 90, || state_of(&q_fl, &bg) == "done");
+    runner_fl.join().unwrap();
+
+    // 3) Multi-slot lease loss kills all active slot children and suppresses post-loss writes
+    let ws_ll = workspace("multi-lease-loss");
+    let q_ll = SharedQueue::new(&ws_ll);
+    let slow_ll = slow_project(&ws_ll);
+    let s_a = write_raw_item(&q_ll, "cli", 2, &slow_ll, Some(500_000_000), None, None, None, None);
+    let s_b = write_raw_item(&q_ll, "cli", 2, &slow_ll, Some(500_000_000), None, None, None, None);
+    let mut opts_ll = RunnerOptions::standard(&ws_ll);
+    opts_ll.worker = worker();
+    opts_ll.idle_exit = Duration::from_secs(5);
+    opts_ll.tick = Duration::from_millis(50);
+    opts_ll.probe = Arc::new(move || Some((32 * gib, 28 * gib)));
+    opts_ll.max_concurrent_solves = Some(2);
+
+    let ws_ll_c = ws_ll.clone();
+    let runner_ll = std::thread::spawn(move || run_queue(&ws_ll_c, &opts_ll).unwrap());
+    wait_for("both slow slots have live child PIDs", 60, || {
+        q_ll.item(&s_a).and_then(|i| i.state).is_some_and(|s| s.state == "running" && s.child_pid.is_some())
+            && q_ll.item(&s_b).and_then(|i| i.state).is_some_and(|s| s.state == "running" && s.child_pid.is_some())
+    });
+    let order_path = q_ll.root().join("order.json");
+    std::fs::write(&order_path, b"[\"sentinel-multi\"]").unwrap();
+    let foreign = json!({
+        "version": 1,
+        "pid": std::process::id(),
+        "token": "multi-thief-token",
+        "started_ms": 1,
+        "host_id": "other-host",
+        "boot_id": "b",
+        "uid": 0,
+        "pid_ns_inode": 0,
+        "epoch": 1,
+        "seq": 1
+    });
+    std::fs::write(q_ll.root().join("runner.lock"), foreign.to_string()).unwrap();
+    runner_ll.join().unwrap();
+    assert_eq!(std::fs::read_to_string(&order_path).unwrap(), "[\"sentinel-multi\"]");
+    for id in [&s_a, &s_b] {
+        let st = q_ll.item(id).unwrap().state.unwrap();
+        assert_eq!(st.state, "running", "post-loss write suppressed for {id}: {st:?}");
+        assert!(st.ended_ms.is_none());
+    }
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&ws_fl);
+    let _ = std::fs::remove_dir_all(&ws_ll);
+}

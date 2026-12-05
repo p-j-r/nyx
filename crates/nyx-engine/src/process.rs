@@ -167,6 +167,48 @@ pub fn peak_memory() -> Option<(u64, u64)> {
     }
 }
 
+/// Instantaneous resident memory (working set / RSS) of the current process in bytes, used for live admission telemetry.
+pub fn current_rss_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set: usize,
+            working_set: usize,
+            quota_peak_paged_pool: usize,
+            quota_paged_pool: usize,
+            quota_peak_nonpaged_pool: usize,
+            quota_nonpaged_pool: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut Counters, cb: u32) -> i32;
+        }
+        let mut c = Counters { cb: std::mem::size_of::<Counters>() as u32, ..Counters::default() };
+        // SAFETY: pseudo handle + valid initialized `Counters` buffer.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        (ok != 0 && c.working_set > 0).then_some(c.working_set as u64)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/status").ok()?;
+        let kb = |key: &str| -> Option<u64> {
+            text.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse::<u64>().ok().map(|k| k * 1024)
+        };
+        kb("VmRSS:").or_else(|| kb("VmHWM:"))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        peak_memory().map(|(ws, _)| ws)
+    }
+}
+
 /// Returns `true` when running inside an HPC batch allocation (`SLURM_JOB_ID`, `PBS_JOBID`, or `LSB_JOBID`).
 pub(crate) fn in_hpc_job() -> bool {
     in_hpc_job_from(&|k| std::env::var(k).ok())

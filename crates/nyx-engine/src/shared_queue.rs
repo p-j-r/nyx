@@ -25,9 +25,9 @@ use crate::estimate::{Estimate, History, MemoryProbe};
 use nyx_physics::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -431,6 +431,13 @@ pub struct Request {
     pub submitted_ms: u64,
     /// start even when the memory estimate says the machine cannot hold it
     pub force: bool,
+    /// Optional mesh metadata so queue coordinator can re-evaluate same-band RAM estimates after scout #1 completes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_dim: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_cells: Option<u64>,
     /// the estimate the front-end made once its mesh was known (the queue worker admits by it)
     pub estimate: Option<Estimate>,
     /// the process that submitted it, for the list ("from window, pid 1234"); not trusted for anything
@@ -443,6 +450,38 @@ pub struct Request {
     pub memory_wait_timeout_s: Option<f64>,
 }
 
+/// Live telemetry for one active queue worker slot written to `<queue>/runner_status.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlotStatus {
+    pub id: String,
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub priority: u8,
+    pub threads: usize,
+    pub factor_threads: usize,
+    pub reserved_ram_bytes: u64,
+    pub live_rss_bytes: u64,
+    pub fast_lane: bool,
+}
+
+/// Live multi-slot coordinator snapshot written atomically to `<queue>/runner_status.json` (`order.json` remains `Vec<String>`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerStatus {
+    pub active_slots: usize,
+    pub max_slots: usize,
+    pub active_threads: usize,
+    pub thread_budget: usize,
+    pub reserved_ram_bytes: u64,
+    pub ram_budget_bytes: u64,
+    pub fast_lane_active: bool,
+    pub queue_depth: usize,
+    #[serde(default)]
+    pub slots: Vec<SlotStatus>,
+    #[serde(default)]
+    pub updated_ms: u64,
+}
+
 /// What a front-end puts in an item besides the frozen project.
 #[derive(Clone, Debug)]
 pub(crate) struct NewItem {
@@ -453,6 +492,9 @@ pub(crate) struct NewItem {
     pub stamp: String,
     pub hold: bool,
     pub force: bool,
+    pub chain_key: Option<String>,
+    pub mesh_dim: Option<u8>,
+    pub mesh_cells: Option<u64>,
     pub estimate: Option<Estimate>,
     pub save_fields: bool,
     pub post_analyses: Vec<Value>,
@@ -820,6 +862,9 @@ impl SharedQueue {
             stamp: n.stamp.clone(),
             submitted_ms: now_ms(),
             force: n.force,
+            chain_key: n.chain_key.clone(),
+            mesh_dim: n.mesh_dim,
+            mesh_cells: n.mesh_cells,
             estimate: n.estimate.clone(),
             from_pid: std::process::id(),
             save_fields: n.save_fields,
@@ -979,6 +1024,15 @@ impl SharedQueue {
         lease_is_alive(&self.root, &self.lease_path())
     }
 
+    /// Reads the latest multi-slot coordinator status snapshot (`runner_status.json`), if present and safe.
+    pub fn runner_status(&self) -> Option<RunnerStatus> {
+        let p = self.root.join("runner_status.json");
+        if !not_symlink(&p) {
+            return None;
+        }
+        read_json(&p)
+    }
+
     /// Starts a queue worker (`program --worker <workspace>`) unless one holds the lease. The program runs on its own (`process::spawn_detached`:
     /// no console, no standard streams, no inherited handles and, on Windows, outside the job object of the program that starts it), so closing
     /// the window or the terminal leaves it running. The queue worker takes the lease itself: when two are started at once one of them ends.
@@ -1006,6 +1060,8 @@ pub struct RunnerOptions {
     pub age: Duration,
     pub probe: MemoryProbe,
     pub history: std::sync::Arc<History>,
+    /// Optional explicit override for maximum concurrent solver slots (`None` uses live `ResolvedComputePlan`).
+    pub max_concurrent_solves: Option<usize>,
 }
 
 impl RunnerOptions {
@@ -1029,6 +1085,7 @@ impl RunnerOptions {
             age: Duration::from_secs(60),
             probe: std::sync::Arc::new(crate::process::system_memory),
             history,
+            max_concurrent_solves: None,
         }
     }
 }
@@ -1303,124 +1360,296 @@ fn write_state(dir: &Path, s: &State, unix_mode: u32) {
     let _ = write_atomic(&dir.join("state.json"), json!(s).to_string().as_bytes(), unix_mode);
 }
 
-/// Runs the queue of `workspace` until it has been idle for `idle_exit`, or another queue worker holds the lease. Returns at once (and `Ok`) when
-/// one does. This is the whole of `nyx --worker <workspace>`.
-#[cfg(feature = "hdf5")]
-pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
-    let q = SharedQueue::new(workspace);
-    let Some(mut lease) = Lease::take(&q) else { return Ok(()) };
-    let file_mode = q.file_mode();
-    // what the last queue worker left running is not running: it died with the lease it held, and its solver child went with it
-    for i in q.items() {
-        if matches!(i.state.as_ref().map(|s| s.state.as_str()), Some("running")) {
-            if !lease.beat() {
-                return Ok(());
-            }
-            let Ok(dir) = q.checked_item_dir(&i.request.id) else { continue };
-            let mut s = i.state.clone().unwrap_or_default();
-            s.state = "failed".into();
-            s.ended_ms = Some(now_ms());
-            s.error = Some(
-                json!({ "code": "solver", "message": "the queue worker that was running this item stopped (it was ended, or the machine restarted); nothing else was affected. Submit it again" }),
-            );
-            write_state(&dir, &s, file_mode);
-        }
+#[cfg(any(feature = "hdf5", test))]
+fn fmt_gb(b: u64) -> String {
+    format!("{:.1} GB", b as f64 / 1e9)
+}
+
+#[cfg(any(feature = "hdf5", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RamAdmission {
+    Admit,
+    Wait,
+    RefuseAbove(String),
+}
+
+/// Evaluates synchronous dual-inequality RAM admission against active slots:
+/// 1) `sum(reserved) + need <= total * ceiling_fraction`
+/// 2) `avail_ram.saturating_sub(sum(reserved - live_rss)) >= need`
+#[cfg(any(feature = "hdf5", test))]
+pub(crate) fn evaluate_ram_admission(
+    active_slots_mem: &[(u64, u64)],
+    need_bytes: u64,
+    force: bool,
+    ceiling_fraction: f64,
+    probe_mem: Option<(u64, u64)>,
+    runs: usize,
+    extrapolated: bool,
+) -> RamAdmission {
+    if force || need_bytes == 0 {
+        return RamAdmission::Admit;
     }
-    let mut served: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tick: u64 = 0;
-    let mut idle_since = std::time::Instant::now();
-    loop {
-        if !lease.beat() {
-            return Ok(());
-        }
-        let items = q.items();
-        // cancelled before they started
-        for i in items.iter().filter(|i| i.state.is_none() && i.cancel_requested) {
-            if !lease.beat() {
-                return Ok(());
-            }
-            if let Ok(dir) = q.checked_item_dir(&i.request.id) {
-                write_state(
-                    &dir,
-                    &State {
-                        state: "cancelled".into(),
-                        ended_ms: Some(now_ms()),
-                        runner_pid: std::process::id(),
-                        ..State::default()
-                    },
-                    file_mode,
-                );
-            }
-        }
-        let mut waiting: Vec<&Item> =
-            items.iter().filter(|i| i.state.is_none() && !i.cancel_requested && !i.held).collect();
-        let now = now_ms();
-        waiting.sort_by_key(|i| {
-            let waited = Duration::from_millis(now.saturating_sub(i.request.submitted_ms));
-            (
-                effective(i.priority, waited, o.age),
-                served.get(&i.request.owner).copied().unwrap_or(0),
-                i.request.id.clone(),
-            )
-        });
-        if lease.is_lost() || !lease.beat() {
-            return Ok(());
-        }
-        let ids: Vec<&str> = waiting.iter().map(|i| i.request.id.as_str()).collect();
-        let _ = write_atomic(&q.root.join("order.json"), json!(ids).to_string().as_bytes(), file_mode);
-        // forget what nobody collected
-        for i in items.iter().filter(|i| i.state.as_ref().is_some_and(State::is_finished)) {
-            let ended = i.state.as_ref().and_then(|s| s.ended_ms).unwrap_or(now);
-            if now.saturating_sub(ended) > KEEP_FINISHED.as_millis() as u64 {
-                if let Ok(dir) = q.checked_item_dir(&i.request.id) {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
-            }
-        }
-        match waiting.first() {
-            Some(head) if !q.paused() => {
-                tick += 1;
-                served.insert(head.request.owner.clone(), tick);
-                if !run_item(&q, head, o, &lease) || lease.is_lost() {
-                    // Lease lost to another worker: exit without touching order.json or unlinking the new owner's lease.
-                    return Ok(());
-                }
-                idle_since = std::time::Instant::now();
-            }
-            Some(_) => idle_since = std::time::Instant::now(),
-            None => {
-                if idle_since.elapsed() >= o.idle_exit {
-                    lease.release();
-                    // an item that was written while the lease was being given up is taken by a queue worker of its own
-                    if q.items().iter().any(|i| i.state.is_none() && !i.cancel_requested && !i.held) {
-                        if let Some(again) = Lease::take(&q) {
-                            lease = again;
-                            idle_since = std::time::Instant::now();
-                            continue;
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        std::thread::sleep(o.tick);
+    let Some((total, avail)) = probe_mem else {
+        return RamAdmission::Admit;
+    };
+    if (need_bytes as f64) > (total as f64) * crate::estimate::REFUSE_ABOVE {
+        return RamAdmission::RefuseAbove(format!(
+            "this solve needs about {} (from {} earlier run{}{}), more than this machine can hold ({} of memory in all), so it was not started; use a coarser mesh, or `force: true` to try anyway",
+            fmt_gb(need_bytes),
+            runs,
+            if runs == 1 { "" } else { "s" },
+            if extrapolated { ", extrapolated" } else { "" },
+            fmt_gb(total)
+        ));
+    }
+    let ram_cap = ((total as f64) * ceiling_fraction.clamp(0.1, 0.95)) as u64;
+    let sum_reserved: u64 = active_slots_mem.iter().map(|&(res, _)| res).sum();
+    let pending_growth: u64 = active_slots_mem.iter().map(|&(res, live)| res.saturating_sub(live)).sum();
+    let fits_ceiling = sum_reserved.saturating_add(need_bytes) <= ram_cap;
+    let fits_avail = avail.saturating_sub(pending_growth) >= need_bytes;
+    if fits_ceiling && fits_avail {
+        RamAdmission::Admit
+    } else {
+        RamAdmission::Wait
     }
 }
 
-/// Runs one item to its end and records the outcome in the item, returning `false` if the worker lease was lost mid-run.
 #[cfg(feature = "hdf5")]
-fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) -> bool {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::Arc;
-    let Ok(dir) = q.checked_item_dir(&item.request.id) else {
-        return !lease.is_lost();
-    };
-    let lease_lost = lease.lost_flag();
-    if lease_lost.load(Ordering::Acquire) || !lease.beat() {
+fn resolve_item_estimate(item: &Item, history: &History) -> Option<Estimate> {
+    item.request.estimate.clone().or_else(|| {
+        let ck = item.request.chain_key.as_deref()?;
+        let dim = item.request.mesh_dim?;
+        let cells = item.request.mesh_cells?;
+        history.estimate_for_queue(ck, dim, cells)
+    })
+}
+
+#[cfg(feature = "hdf5")]
+const MAX_BACKFILL_JUMPS: usize = 3;
+
+#[cfg(feature = "hdf5")]
+struct SlotOutcome {
+    id: String,
+    dir: PathBuf,
+    state: State,
+    row: Option<crate::estimate::Row>,
+}
+
+#[cfg(feature = "hdf5")]
+struct ActiveSlot {
+    id: String,
+    owner: String,
+    session: Option<String>,
+    priority: u8,
+    threads: usize,
+    factor_threads: usize,
+    reserved_bytes: u64,
+    live_rss: Arc<AtomicU64>,
+    child_pid: Arc<AtomicU32>,
+    demoted: bool,
+    throttled: bool,
+    fast_lane: bool,
+    budget_tx: std::sync::mpsc::Sender<usize>,
+    progress: Arc<femcore::progress::Progress>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "hdf5")]
+fn wait_stranded_children_gracefully(q: &SharedQueue, lease: &Lease, file_mode: u32) -> bool {
+    let items = q.items();
+    let mut stranded: Vec<(PathBuf, State)> = Vec::new();
+    let mut live_pids: Vec<u32> = Vec::new();
+    for i in items {
+        if matches!(i.state.as_ref().map(|s| s.state.as_str()), Some("running")) {
+            let Ok(dir) = q.checked_item_dir(&i.request.id) else {
+                continue;
+            };
+            let s = i.state.unwrap_or_default();
+            if let Some(cpid) = s.child_pid.filter(|&p| p > 0 && is_pid_alive(p)) {
+                live_pids.push(cpid);
+            }
+            stranded.push((dir, s));
+        }
+    }
+    if !live_pids.is_empty() {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if !lease.beat() {
+                return false;
+            }
+            if live_pids.iter().all(|&p| !is_pid_alive(p)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    for (dir, mut s) in stranded {
+        if lease.is_lost() || !lease.beat() {
+            return false;
+        }
+        s.state = "failed".into();
+        s.ended_ms = Some(now_ms());
+        s.error = Some(
+            json!({ "code": "solver", "message": "the queue worker that was running this item stopped (it was ended, or the machine restarted); nothing else was affected. Submit it again" }),
+        );
+        write_state(&dir, &s, file_mode);
+    }
+    true
+}
+
+#[cfg(feature = "hdf5")]
+fn terminate_all_slots_and_join(active_slots: &mut Vec<ActiveSlot>) {
+    for slot in active_slots.iter() {
+        slot.progress.cancel();
+    }
+    for slot in active_slots.drain(..) {
+        if let Some(h) = slot.handle {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(feature = "hdf5")]
+fn reconcile_fast_lane_priorities(active_slots: &mut [ActiveSlot], fast_lane_active: bool) {
+    if fast_lane_active {
+        for s in active_slots.iter_mut() {
+            if !s.fast_lane && s.priority >= 2 {
+                let cpid = s.child_pid.load(Ordering::Relaxed);
+                if cpid != 0 && !s.demoted {
+                    crate::process::demote_child_priority(cpid);
+                    s.demoted = true;
+                }
+            }
+        }
+    } else {
+        let restore_solo = active_slots.len() == 1;
+        for s in active_slots.iter_mut() {
+            if s.demoted {
+                let cpid = s.child_pid.load(Ordering::Relaxed);
+                if cpid != 0 {
+                    crate::process::restore_child_priority(cpid);
+                }
+                s.demoted = false;
+            }
+            if restore_solo && s.throttled {
+                let _ = s.budget_tx.send(0);
+                s.throttled = false;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "hdf5")]
+fn drain_completed_slots(
+    done_rx: &std::sync::mpsc::Receiver<SlotOutcome>,
+    active_slots: &mut Vec<ActiveSlot>,
+    in_flight: &mut BTreeSet<String>,
+    memory_wait_since: &mut BTreeMap<String, Instant>,
+    lease: &Lease,
+    history: &History,
+    file_mode: u32,
+) -> bool {
+    while let Ok(outcome) = done_rx.try_recv() {
+        if let Some(pos) = active_slots.iter().position(|s| s.id == outcome.id) {
+            let mut slot = active_slots.remove(pos);
+            if let Some(h) = slot.handle.take() {
+                let _ = h.join();
+            }
+        }
+        in_flight.remove(&outcome.id);
+        memory_wait_since.remove(&outcome.id);
+        if lease.is_lost() || !lease.beat() {
+            return false;
+        }
+        write_state(&outcome.dir, &outcome.state, file_mode);
+        if let Some(row) = outcome.row {
+            history.add(row);
+            history.flush();
+        }
+    }
+    true
+}
+
+#[cfg(feature = "hdf5")]
+fn fail_item_with_error(dir: &Path, message: String, file_mode: u32) {
+    write_state(
+        dir,
+        &State {
+            state: "failed".into(),
+            ended_ms: Some(now_ms()),
+            runner_pid: std::process::id(),
+            error: Some(json!({ "code": "invalid", "message": message })),
+            ..State::default()
+        },
+        file_mode,
+    );
+}
+
+#[cfg(feature = "hdf5")]
+fn publish_status_files(
+    q: &SharedQueue,
+    waiting: &[&Item],
+    active_slots: &[ActiveSlot],
+    max_slots: usize,
+    thread_budget: usize,
+    ram_budget_bytes: u64,
+    lease: &Lease,
+) -> bool {
+    if lease.is_lost() || !lease.beat() {
         return false;
     }
-    let progress = femcore::progress::Progress::new();
-    let pid = Arc::new(AtomicU32::new(0));
+    let file_mode = q.file_mode();
+    let ids: Vec<&str> = waiting.iter().map(|i| i.request.id.as_str()).collect();
+    let _ = write_atomic(&q.root.join("order.json"), json!(ids).to_string().as_bytes(), file_mode);
+    let status = RunnerStatus {
+        active_slots: active_slots.len(),
+        max_slots,
+        active_threads: active_slots.iter().map(|s| s.threads).sum(),
+        thread_budget,
+        reserved_ram_bytes: active_slots.iter().map(|s| s.reserved_bytes).sum(),
+        ram_budget_bytes,
+        fast_lane_active: active_slots.iter().any(|s| s.fast_lane),
+        queue_depth: waiting.len(),
+        slots: active_slots
+            .iter()
+            .map(|s| SlotStatus {
+                id: s.id.clone(),
+                owner: s.owner.clone(),
+                session: s.session.clone(),
+                priority: s.priority,
+                threads: s.threads,
+                factor_threads: s.factor_threads,
+                reserved_ram_bytes: s.reserved_bytes,
+                live_rss_bytes: s.live_rss.load(Ordering::Relaxed),
+                fast_lane: s.fast_lane,
+            })
+            .collect(),
+        updated_ms: now_ms(),
+    };
+    let _ = write_atomic(
+        &q.root.join("runner_status.json"),
+        serde_json::to_vec(&status).unwrap_or_default().as_slice(),
+        file_mode,
+    );
+    true
+}
+
+/// Executes one slot child synchronously without calling `lease.beat()` (coordinator owns the lease).
+#[cfg(feature = "hdf5")]
+#[allow(clippy::too_many_arguments)]
+fn execute_slot(
+    worker: &Path,
+    dir: &Path,
+    threads: usize,
+    factor_threads: usize,
+    progress: Arc<femcore::progress::Progress>,
+    child_pid: Arc<AtomicU32>,
+    live_rss: Arc<AtomicU64>,
+    budget_rx: std::sync::mpsc::Receiver<usize>,
+    lease_lost: Arc<AtomicBool>,
+    file_mode: u32,
+    beat_hook: Option<Lease>,
+) -> Option<(State, Option<crate::estimate::Row>)> {
     let stop = Arc::new(AtomicBool::new(false));
     let started = now_ms();
     let mk = |state: &str, p: &femcore::progress::Progress, child: u32| {
@@ -1437,18 +1666,19 @@ fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) -> b
             ..State::default()
         }
     };
-    let file_mode = q.file_mode();
-    write_state(&dir, &mk("running", &progress, 0), file_mode);
-    // the one writer of state.json while the item runs: it shows the stage, keeps the lease alive and turns the cancel marker into a cancel
     let watcher = {
         let (progress, pid, stop, dir, lease_lost) =
-            (progress.clone(), pid.clone(), stop.clone(), dir.clone(), Arc::clone(&lease_lost));
-        let lease = lease.clone();
+            (progress.clone(), child_pid.clone(), stop.clone(), dir.to_path_buf(), Arc::clone(&lease_lost));
         std::thread::spawn(move || {
             let mut last = String::new();
-            let mut written = std::time::Instant::now();
+            let mut written = Instant::now();
             while !stop.load(Ordering::SeqCst) {
-                if !lease.beat() {
+                if let Some(ref l) = beat_hook {
+                    if !l.beat() {
+                        progress.cancel();
+                        break;
+                    }
+                } else if lease_lost.load(Ordering::Acquire) {
                     progress.cancel();
                     break;
                 }
@@ -1467,26 +1697,30 @@ fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) -> b
                     runner_pid: std::process::id(),
                     ..State::default()
                 };
-                // the seconds in a stage change at every look: write when something else did, and at least once a second
                 let key = format!("{}|{:?}|{}|{:?}", st.stage, st.fraction, st.log.len(), st.child_pid);
                 if (key != last || written.elapsed() >= Duration::from_secs(1)) && !lease_lost.load(Ordering::Acquire) {
                     let _ = write_atomic(&dir.join("state.json"), json!(st).to_string().as_bytes(), file_mode);
                     last = key;
-                    written = std::time::Instant::now();
+                    written = Instant::now();
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
         })
     };
+
+    let env_overrides =
+        [("NYX_THREADS", threads.max(1).to_string()), ("NYX_FACTOR_THREADS", factor_threads.max(1).to_string())];
+    let base = progress.log();
     let outcome: Result<Value, Error> = (|| {
-        if let Some(est) = &item.request.estimate {
-            crate::estimate::admit(est, item.request.force, &o.probe, &progress, item.request.memory_wait_timeout_s)?;
-        }
-        let base = progress.log();
         let end = crate::worker::run_child(
-            &o.worker,
-            &dir,
+            worker,
+            dir,
+            &env_overrides,
+            Some(budget_rx),
             &mut |s| {
+                if let Some(rss) = s.get("rss_bytes").and_then(Value::as_u64) {
+                    live_rss.store(rss, Ordering::Relaxed);
+                }
                 let log = s.get("log").and_then(|l| serde_json::from_value::<Vec<String>>(l.clone()).ok()).map(|l| {
                     let mut all = base.clone();
                     all.extend(l);
@@ -1499,19 +1733,21 @@ fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) -> b
                     log,
                 );
             },
-            &mut |p| pid.store(p, Ordering::SeqCst),
+            &mut |p| child_pid.store(p, Ordering::SeqCst),
             &|| progress.is_cancelled() || lease_lost.load(Ordering::Acquire),
         )?;
         end.done.ok_or_else(|| Error::Solver(crate::worker::stopped_words(&end.status, &end.stderr)))
     })();
+
     stop.store(true, Ordering::SeqCst);
     let _ = watcher.join();
-    if lease_lost.load(Ordering::Acquire) || !lease.beat() {
-        // Another runner has taken over the workspace lease; do not overwrite item state or history.
-        return false;
+    if lease_lost.load(Ordering::Acquire) {
+        return None;
     }
-    let mut s = mk("failed", &progress, pid.load(Ordering::SeqCst));
+
+    let mut s = mk("failed", &progress, child_pid.load(Ordering::SeqCst));
     s.ended_ms = Some(now_ms());
+    let mut row = None;
     match outcome {
         Ok(d) => {
             s.has_results = d["has_results"].as_bool() == Some(true);
@@ -1521,12 +1757,11 @@ fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) -> b
                 None => s.state = "done".into(),
                 Some(e) => s.error = Some(e.clone()),
             }
-            // what the machine learned: the same row a front-end would have added, added here so it is there whoever was watching
             if let (Some(ws), true, Some(sz)) = (s.peak_working_set, s.state == "done", d.get("size")) {
                 if let (Some(chain), Some(dim), Some(cells), Some(dofs)) =
                     (sz["chain"].as_str(), sz["dim"].as_u64(), sz["cells"].as_u64(), sz["dofs"].as_u64())
                 {
-                    o.history.add(crate::estimate::Row {
+                    row = Some(crate::estimate::Row {
                         chain: chain.into(),
                         dim: dim as u8,
                         cells,
@@ -1535,18 +1770,455 @@ fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) -> b
                         peak_commit: s.peak_commit.unwrap_or(0),
                         seconds: sz["seconds"].as_f64().unwrap_or(0.0),
                     });
-                    o.history.flush();
                 }
             }
         }
         Err(Error::Cancelled) => s.state = "cancelled".into(),
         Err(e) => s.error = Some(json!({ "code": e.code(), "message": e.to_string() })),
     }
+    Some((s, row))
+}
+
+#[cfg(all(feature = "hdf5", test))]
+fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) -> bool {
+    let Ok(dir) = q.checked_item_dir(&item.request.id) else {
+        return !lease.is_lost();
+    };
+    let lease_lost = lease.lost_flag();
     if lease_lost.load(Ordering::Acquire) || !lease.beat() {
         return false;
     }
+    let file_mode = q.file_mode();
+    let progress = femcore::progress::Progress::new();
+    write_state(
+        &dir,
+        &State {
+            state: "running".into(),
+            started_ms: Some(now_ms()),
+            runner_pid: std::process::id(),
+            ..State::default()
+        },
+        file_mode,
+    );
+    if let Some(est) = &item.request.estimate {
+        let stop = Arc::new(AtomicBool::new(false));
+        let beat_h = {
+            let lease = lease.clone();
+            let progress = progress.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    if !lease.beat() {
+                        progress.cancel();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            })
+        };
+        let admit_res =
+            crate::estimate::admit(est, item.request.force, &o.probe, &progress, item.request.memory_wait_timeout_s);
+        stop.store(true, Ordering::SeqCst);
+        let _ = beat_h.join();
+        if let Err(e) = admit_res {
+            if lease.is_lost() || !lease.beat() {
+                return false;
+            }
+            fail_item_with_error(&dir, e.to_string(), file_mode);
+            return true;
+        }
+    }
+    let child_pid = Arc::new(AtomicU32::new(0));
+    let live_rss = Arc::new(AtomicU64::new(0));
+    let (_btx, brx) = std::sync::mpsc::channel::<usize>();
+    let Some((s, row)) = execute_slot(
+        &o.worker,
+        &dir,
+        femcore::par::threads(),
+        femcore::par::factor_threads(),
+        progress,
+        child_pid,
+        live_rss,
+        brx,
+        lease_lost.clone(),
+        file_mode,
+        Some(lease.clone()),
+    ) else {
+        return false;
+    };
+    if lease_lost.load(Ordering::Acquire) || !lease.beat() {
+        return false;
+    }
+    if let Some(r) = row {
+        o.history.add(r);
+        o.history.flush();
+    }
     write_state(&dir, &s, file_mode);
     true
+}
+
+/// Runs the queue of `workspace` across concurrent hardware-budgeted slots until it has been idle
+/// for `idle_exit` or another queue worker takes the lease.
+#[cfg(feature = "hdf5")]
+pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
+    let q = SharedQueue::new(workspace);
+    let Some(mut lease) = Lease::take(&q) else { return Ok(()) };
+    let file_mode = q.file_mode();
+    if !wait_stranded_children_gracefully(&q, &lease, file_mode) {
+        return Ok(());
+    }
+
+    let mut plan = nyx_store::compute::resolve_live_compute_plan().1;
+    let mut served_class: BTreeMap<String, u64> = BTreeMap::new();
+    let mut served_session: BTreeMap<(String, Option<String>), u64> = BTreeMap::new();
+    let mut tick: u64 = 0;
+    let mut idle_since = Instant::now();
+    let mut active_slots: Vec<ActiveSlot> = Vec::new();
+    let mut in_flight: BTreeSet<String> = BTreeSet::new();
+    let mut memory_wait_since: BTreeMap<String, Instant> = BTreeMap::new();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<SlotOutcome>();
+
+    loop {
+        if !lease.beat() {
+            terminate_all_slots_and_join(&mut active_slots);
+            return Ok(());
+        }
+        if !drain_completed_slots(
+            &done_rx,
+            &mut active_slots,
+            &mut in_flight,
+            &mut memory_wait_since,
+            &lease,
+            &o.history,
+            file_mode,
+        ) {
+            terminate_all_slots_and_join(&mut active_slots);
+            return Ok(());
+        }
+        let fl = active_slots.iter().any(|s| s.fast_lane);
+        reconcile_fast_lane_priorities(&mut active_slots, fl);
+        if active_slots.is_empty() {
+            plan = nyx_store::compute::resolve_live_compute_plan().1;
+        }
+        let max_slots = o.max_concurrent_solves.unwrap_or(plan.max_concurrent_solves).max(1);
+        let thread_budget = plan.single_job_threads.max(1);
+
+        let items = q.items();
+        for i in items.iter().filter(|i| i.state.is_none() && i.cancel_requested && !in_flight.contains(&i.request.id))
+        {
+            if !lease.beat() {
+                terminate_all_slots_and_join(&mut active_slots);
+                return Ok(());
+            }
+            memory_wait_since.remove(&i.request.id);
+            if let Ok(dir) = q.checked_item_dir(&i.request.id) {
+                write_state(
+                    &dir,
+                    &State {
+                        state: "cancelled".into(),
+                        ended_ms: Some(now_ms()),
+                        runner_pid: std::process::id(),
+                        ..State::default()
+                    },
+                    file_mode,
+                );
+            }
+        }
+        for s in &active_slots {
+            if let Ok(dir) = q.checked_item_dir(&s.id) {
+                if dir.join("cancel").exists() {
+                    s.progress.cancel();
+                }
+            }
+        }
+
+        let mut waiting: Vec<&Item> = items
+            .iter()
+            .filter(|i| i.state.is_none() && !i.cancel_requested && !i.held && !in_flight.contains(&i.request.id))
+            .collect();
+        let waiting_ids: BTreeSet<&str> = waiting.iter().map(|i| i.request.id.as_str()).collect();
+        memory_wait_since.retain(|id, _| waiting_ids.contains(id.as_str()));
+
+        let now = now_ms();
+        waiting.sort_by_key(|i| {
+            let waited = Duration::from_millis(now.saturating_sub(i.request.submitted_ms));
+            (
+                effective(i.priority, waited, o.age),
+                served_class.get(&i.request.owner).copied().unwrap_or(0),
+                served_session.get(&(i.request.owner.clone(), i.request.session.clone())).copied().unwrap_or(0),
+                i.request.id.clone(),
+            )
+        });
+
+        for i in items.iter().filter(|i| i.state.as_ref().is_some_and(State::is_finished)) {
+            let ended = i.state.as_ref().and_then(|s| s.ended_ms).unwrap_or(now);
+            if now.saturating_sub(ended) > KEEP_FINISHED.as_millis() as u64 {
+                if let Ok(dir) = q.checked_item_dir(&i.request.id) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+
+        let probe_mem = (o.probe)();
+        let ram_budget_bytes = probe_mem
+            .map(|(total, _)| ((total as f64) * plan.memory_ceiling_fraction) as u64)
+            .unwrap_or(plan.memory_budget_bytes);
+
+        if !publish_status_files(&q, &waiting, &active_slots, max_slots, thread_budget, ram_budget_bytes, &lease) {
+            terminate_all_slots_and_join(&mut active_slots);
+            return Ok(());
+        }
+
+        if !waiting.is_empty() && !q.paused() {
+            let mut launched_ids = BTreeSet::new();
+            let mut skipped_for_ram = 0usize;
+            for item in &waiting {
+                if lease.is_lost() || !lease.beat() {
+                    terminate_all_slots_and_join(&mut active_slots);
+                    return Ok(());
+                }
+                let Ok(dir) = q.checked_item_dir(&item.request.id) else {
+                    continue;
+                };
+                let cand_est = resolve_item_estimate(item, &o.history);
+                if cand_est.is_none() && !item.request.force && !active_slots.is_empty() {
+                    // Scout-First: unestimated solve waits for an empty machine to run at full solo threads.
+                    break;
+                }
+
+                let need = cand_est.as_ref().map_or(0, |e| e.bytes_with_margin);
+                let (runs, extrapolated) = cand_est.as_ref().map_or((0, false), |e| (e.runs, e.extrapolated));
+                let active_mem: Vec<(u64, u64)> =
+                    active_slots.iter().map(|s| (s.reserved_bytes, s.live_rss.load(Ordering::Relaxed))).collect();
+
+                let can_normal_slot = active_slots.len() < max_slots;
+                let waited = Duration::from_millis(now.saturating_sub(item.request.submitted_ms));
+                let eff_prio = effective(item.priority, waited, o.age);
+                let fast_lane_active = active_slots.iter().any(|s| s.fast_lane);
+                let has_bg_slot = active_slots.iter().any(|s| !s.fast_lane && s.priority >= 2);
+                let is_fast_lane =
+                    !can_normal_slot && eff_prio == 1 && item.priority == 1 && !fast_lane_active && has_bg_slot;
+                if !can_normal_slot && !is_fast_lane {
+                    break;
+                }
+
+                let ceiling_frac = if is_fast_lane {
+                    (plan.memory_ceiling_fraction + 0.05).min(0.92)
+                } else {
+                    plan.memory_ceiling_fraction
+                };
+
+                match evaluate_ram_admission(
+                    &active_mem,
+                    need,
+                    item.request.force,
+                    ceiling_frac,
+                    probe_mem,
+                    runs,
+                    extrapolated,
+                ) {
+                    RamAdmission::RefuseAbove(msg) => {
+                        fail_item_with_error(&dir, msg, file_mode);
+                        launched_ids.insert(item.request.id.clone());
+                        memory_wait_since.remove(&item.request.id);
+                        continue;
+                    }
+                    RamAdmission::Wait => {
+                        let wait_start = *memory_wait_since.entry(item.request.id.clone()).or_insert_with(Instant::now);
+                        if let Ok(Some(limit_s)) =
+                            crate::estimate::resolve_memory_wait_timeout(item.request.memory_wait_timeout_s, None)
+                        {
+                            if wait_start.elapsed() >= Duration::from_secs_f64(limit_s) {
+                                let (total_now, free_now) = probe_mem.unwrap_or((0, 0));
+                                fail_item_with_error(
+                                    &dir,
+                                    format!(
+                                        "timed out after {limit_s:.3} s (timeout_s = {limit_s}) waiting for memory: need {} ({need} B), free {} ({free_now} B), total {} ({total_now} B); free memory, raise `memory_wait_timeout_s`, use a coarser mesh, or pass `force: true`",
+                                        fmt_gb(need),
+                                        fmt_gb(free_now),
+                                        fmt_gb(total_now),
+                                    ),
+                                    file_mode,
+                                );
+                                launched_ids.insert(item.request.id.clone());
+                                memory_wait_since.remove(&item.request.id);
+                                continue;
+                            }
+                        }
+                        skipped_for_ram += 1;
+                        if skipped_for_ram > MAX_BACKFILL_JUMPS {
+                            break;
+                        }
+                        continue;
+                    }
+                    RamAdmission::Admit => {}
+                }
+
+                let is_heavy = cand_est.is_none() || (ram_budget_bytes > 0 && need > (ram_budget_bytes * 55) / 100);
+                let is_solo =
+                    active_slots.is_empty() && (waiting.len().saturating_sub(launched_ids.len()) <= 1 || is_heavy);
+                let (want_t, want_f) = if is_fast_lane {
+                    let t = plan.slot_threads.clamp(2, 4).min(thread_budget);
+                    (t, plan.slot_factor_threads.min(t).max(1))
+                } else if is_solo {
+                    (plan.single_job_threads, plan.single_job_factor_threads)
+                } else {
+                    if !active_slots.is_empty() {
+                        let active_t: usize = active_slots.iter().map(|s| s.threads).sum();
+                        if active_t.saturating_add(plan.slot_threads) > thread_budget {
+                            for s in active_slots.iter_mut() {
+                                if s.threads > plan.slot_threads {
+                                    let _ = s.budget_tx.send(plan.slot_threads);
+                                    s.throttled = true;
+                                    s.threads = plan.slot_threads;
+                                }
+                            }
+                        }
+                    }
+                    let active_t: usize = active_slots.iter().map(|s| s.threads).sum();
+                    let rem_t = thread_budget.saturating_sub(active_t);
+                    if rem_t == 0 && !active_slots.is_empty() {
+                        break;
+                    }
+                    let t = if active_slots.is_empty() {
+                        plan.slot_threads.min(thread_budget).max(1)
+                    } else {
+                        plan.slot_threads.min(rem_t).max(1)
+                    };
+                    (t, plan.slot_factor_threads.min(t).max(1))
+                };
+
+                if is_fast_lane {
+                    for s in active_slots.iter_mut() {
+                        if !s.fast_lane && s.priority >= 2 {
+                            let cpid = s.child_pid.load(Ordering::Relaxed);
+                            if cpid != 0 && !s.demoted {
+                                crate::process::demote_child_priority(cpid);
+                                s.demoted = true;
+                            }
+                            if s.threads > plan.slot_threads && !s.throttled {
+                                let _ = s.budget_tx.send(plan.slot_threads);
+                                s.throttled = true;
+                                s.threads = plan.slot_threads;
+                            }
+                        }
+                    }
+                }
+
+                tick += 1;
+                served_class.insert(item.request.owner.clone(), tick);
+                served_session.insert((item.request.owner.clone(), item.request.session.clone()), tick);
+                memory_wait_since.remove(&item.request.id);
+                in_flight.insert(item.request.id.clone());
+                launched_ids.insert(item.request.id.clone());
+
+                let progress = femcore::progress::Progress::new();
+                write_state(
+                    &dir,
+                    &State {
+                        state: "running".into(),
+                        started_ms: Some(now_ms()),
+                        runner_pid: std::process::id(),
+                        ..State::default()
+                    },
+                    file_mode,
+                );
+                let child_pid = Arc::new(AtomicU32::new(0));
+                let live_rss = Arc::new(AtomicU64::new(0));
+                let (budget_tx, budget_rx) = std::sync::mpsc::channel::<usize>();
+                let slot = ActiveSlot {
+                    id: item.request.id.clone(),
+                    owner: item.request.owner.clone(),
+                    session: item.request.session.clone(),
+                    priority: item.priority,
+                    threads: want_t,
+                    factor_threads: want_f,
+                    reserved_bytes: need,
+                    live_rss: Arc::clone(&live_rss),
+                    child_pid: Arc::clone(&child_pid),
+                    demoted: false,
+                    throttled: false,
+                    fast_lane: is_fast_lane,
+                    budget_tx,
+                    progress: Arc::clone(&progress),
+                    handle: {
+                        let worker = o.worker.clone();
+                        let dir_c = dir.clone();
+                        let id_c = item.request.id.clone();
+                        let lease_lost = lease.lost_flag();
+                        let done_tx = done_tx.clone();
+                        Some(std::thread::spawn(move || {
+                            if let Some((state, row)) = execute_slot(
+                                &worker, &dir_c, want_t, want_f, progress, child_pid, live_rss, budget_rx, lease_lost,
+                                file_mode, None,
+                            ) {
+                                let _ = done_tx.send(SlotOutcome { id: id_c, dir: dir_c, state, row });
+                            }
+                        }))
+                    },
+                };
+                active_slots.push(slot);
+                if cand_est.is_none() || is_fast_lane {
+                    break;
+                }
+            }
+            if !launched_ids.is_empty() {
+                let remaining_waiting: Vec<&Item> =
+                    waiting.iter().copied().filter(|i| !launched_ids.contains(&i.request.id)).collect();
+                if !publish_status_files(
+                    &q,
+                    &remaining_waiting,
+                    &active_slots,
+                    max_slots,
+                    thread_budget,
+                    ram_budget_bytes,
+                    &lease,
+                ) {
+                    terminate_all_slots_and_join(&mut active_slots);
+                    return Ok(());
+                }
+            }
+            idle_since = Instant::now();
+        } else if !active_slots.is_empty() || !waiting.is_empty() {
+            idle_since = Instant::now();
+        } else if idle_since.elapsed() >= o.idle_exit {
+            let _ = std::fs::remove_file(q.root.join("runner_status.json"));
+            lease.release();
+            if q.items().iter().any(|i| i.state.is_none() && !i.cancel_requested && !i.held) {
+                if let Some(again) = Lease::take(&q) {
+                    lease = again;
+                    idle_since = Instant::now();
+                    continue;
+                }
+            }
+            return Ok(());
+        }
+
+        if active_slots.is_empty() {
+            std::thread::sleep(o.tick);
+        } else {
+            if let Ok(outcome) = done_rx.recv_timeout(o.tick) {
+                if let Some(pos) = active_slots.iter().position(|s| s.id == outcome.id) {
+                    let mut slot = active_slots.remove(pos);
+                    if let Some(h) = slot.handle.take() {
+                        let _ = h.join();
+                    }
+                }
+                in_flight.remove(&outcome.id);
+                memory_wait_since.remove(&outcome.id);
+                if lease.is_lost() || !lease.beat() {
+                    terminate_all_slots_and_join(&mut active_slots);
+                    return Ok(());
+                }
+                write_state(&outcome.dir, &outcome.state, file_mode);
+                if let Some(row) = outcome.row {
+                    o.history.add(row);
+                    o.history.flush();
+                }
+                idle_since = Instant::now();
+            }
+        }
+    }
 }
 
 /// Non-blocking watcher state for an item submitted to the workspace queue (`Lane::Shared`).
@@ -2095,6 +2767,9 @@ mod tests {
                 stamp: "s".into(),
                 submitted_ms: now_ms(),
                 force: false,
+                chain_key: None,
+                mesh_dim: None,
+                mesh_cells: None,
                 estimate: Some(Estimate {
                     bytes: 8_000_000_000,
                     bytes_with_margin: 8_000_000_000,
@@ -2117,6 +2792,7 @@ mod tests {
                 age: Duration::from_secs(60),
                 probe: Arc::new(|| Some((16_000_000_000, 1_000_000_000))),
                 history: Arc::new(History::default()),
+                max_concurrent_solves: None,
             };
 
             let steal_lock = lock.clone();
@@ -2161,5 +2837,39 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn dual_inequality_ram_admission_guards_ceiling_and_pending_growth() {
+        let gib = 1024 * 1024 * 1024u64;
+        // 32 GB total, 20 GB free, 85% ceiling (27.2 GB)
+        // Active slot reserved 12 GB but only at 2 GB live RSS -> 10 GB pending growth!
+        // Effective free headroom = 20 - 10 = 10 GB.
+        let active = vec![(12 * gib, 2 * gib)];
+        // Needs 9 GB -> sum(12 + 9 = 21 <= 27.2) AND (20 - 10 = 10 >= 9) -> Admit!
+        assert_eq!(
+            evaluate_ram_admission(&active, 9 * gib, false, 0.85, Some((32 * gib, 20 * gib)), 2, false),
+            RamAdmission::Admit
+        );
+        // Needs 11 GB -> fails live pending growth check (10 < 11) -> Wait!
+        assert_eq!(
+            evaluate_ram_admission(&active, 11 * gib, false, 0.85, Some((32 * gib, 20 * gib)), 2, false),
+            RamAdmission::Wait
+        );
+        // Needs 16 GB with 24 GB free -> fails ceiling (12 + 16 = 28 > 27.2) -> Wait!
+        assert_eq!(
+            evaluate_ram_admission(&active, 16 * gib, false, 0.85, Some((32 * gib, 24 * gib)), 2, false),
+            RamAdmission::Wait
+        );
+        // Needs 30 GB on 32 GB machine -> exceeds 90% REFUSE_ABOVE -> RefuseAbove!
+        assert!(matches!(
+            evaluate_ram_admission(&[], 30 * gib, false, 0.85, Some((32 * gib, 30 * gib)), 2, false),
+            RamAdmission::RefuseAbove(_)
+        ));
+        // Forced bypasses refusal
+        assert_eq!(
+            evaluate_ram_admission(&active, 30 * gib, true, 0.85, Some((32 * gib, 1 * gib)), 2, false),
+            RamAdmission::Admit
+        );
     }
 }

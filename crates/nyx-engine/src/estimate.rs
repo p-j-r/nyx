@@ -100,6 +100,45 @@ pub fn estimate(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Option<Estima
     })
 }
 
+/// Tight same-band RAM estimate for constant-mesh sweeps after point #1 finishes (`0.85..=1.25` cell count ratio).
+///
+/// Uses `max_observed_peak_ws * 1.25` (`extrapolated: false`) so `shared_queue` can unlock multi-slot concurrency
+/// immediately after the first scout solve completes, without changing [`estimate`]'s two-size power-law rule.
+pub fn estimate_same_band(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
+    if cells == 0 {
+        return None;
+    }
+    let matches: Vec<&Row> = rows
+        .iter()
+        .filter(|r| {
+            r.chain == chain
+                && r.dim == dim
+                && r.cells > 0
+                && r.peak_working_set > 0
+                && (0.85..=1.25).contains(&(r.cells as f64 / cells as f64))
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    let max_ws = matches.iter().map(|r| r.peak_working_set).max()?;
+    let pos_secs: Vec<f64> = matches.iter().filter(|r| r.seconds > 0.0).map(|r| r.seconds).collect();
+    let seconds = if pos_secs.is_empty() { None } else { Some(pos_secs.iter().sum::<f64>() / pos_secs.len() as f64) };
+    Some(Estimate {
+        bytes: max_ws,
+        bytes_with_margin: ((max_ws as f64) * 1.25).ceil() as u64,
+        seconds,
+        runs: matches.len(),
+        extrapolated: false,
+        exponent: 1.0,
+    })
+}
+
+/// Power-law estimate first, falling back to tight same-band lookup for queue admission.
+pub fn estimate_for_queue(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
+    estimate(rows, chain, dim, cells).or_else(|| estimate_same_band(rows, chain, dim, cells))
+}
+
 /// What the writer thread of a history is asked to do.
 enum Write {
     Line(PathBuf, String),
@@ -123,8 +162,17 @@ impl Writer {
                         if let Some(d) = p.parent() {
                             let _ = std::fs::create_dir_all(d);
                         }
-                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-                            let _ = f.write_all(line.as_bytes());
+                        for attempt in 0..10 {
+                            match std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+                                Ok(mut f) => {
+                                    if f.write_all(line.as_bytes()).is_ok() {
+                                        break;
+                                    }
+                                }
+                                Err(_) if attempt < 9 => {}
+                                Err(_) => break,
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(15));
                         }
                     }
                     Write::Flush(ack) => {
@@ -206,6 +254,14 @@ impl History {
 
     pub fn estimate(&self, chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
         estimate(&self.rows.lock().expect("history"), chain, dim, cells)
+    }
+
+    pub fn estimate_same_band(&self, chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
+        estimate_same_band(&self.rows.lock().expect("history"), chain, dim, cells)
+    }
+
+    pub fn estimate_for_queue(&self, chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
+        estimate_for_queue(&self.rows.lock().expect("history"), chain, dim, cells)
     }
 }
 
@@ -519,5 +575,20 @@ mod tests {
         ];
         let est_2d = estimate(&rows_2d, "ems", 2, 8_000).unwrap();
         assert!((est_2d.exponent - 1.8).abs() < 1e-12, "{est_2d:?}");
+    }
+
+    #[test]
+    fn same_band_estimate_unlocks_concurrency_after_one_run() {
+        let r1 = row(10_000, 2.0);
+        // Tight band [0.85..=1.25] hits cleanly
+        let est = estimate_same_band(&[r1.clone()], "ems", 3, 10_000).expect("exact cells hit");
+        assert!(!est.extrapolated);
+        assert_eq!(est.runs, 1);
+        assert_eq!(est.bytes, 2_000_000_000);
+        assert_eq!(est.bytes_with_margin, 2_500_000_000);
+        assert!(estimate_same_band(&[r1.clone()], "ems", 3, 11_000).is_some());
+        // Outside 0.85..=1.25 band rejects single-point estimation
+        assert!(estimate_same_band(&[r1.clone()], "ems", 3, 20_000).is_none());
+        assert!(estimate_same_band(&[r1], "ems", 3, 6_000).is_none());
     }
 }
