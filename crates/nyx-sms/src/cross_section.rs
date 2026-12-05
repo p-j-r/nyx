@@ -743,8 +743,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
                     .map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i))
                     .filter(|(f, _)| asm.min_freq_hz <= 0.0 || f.re >= asm.min_freq_hz)
                     .collect();
-                items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
-                items.truncate(n_modes);
+                crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_shift, |x| x.0.re);
                 Ok((items, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim))
             } else {
                 let pairs = if use_mixed_fp32 {
@@ -770,8 +769,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
                         }
                     })
                     .collect();
-                items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
-                items.truncate(n_modes);
+                crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_shift, |x| x.0.re);
                 Ok((
                     items,
                     pairs.vectors.clone(),

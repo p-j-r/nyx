@@ -694,24 +694,26 @@ fn solve_damped_eigenfrequency_simplex(
         }
         let cf = cfull.submatrix(&free, &free).to_complex();
         let q = solve_qep_normalized(&kf, &cf, &mf, f_search, n_ask, 1e-10)?;
-        let (mut freqs, mut vecs, mut residuals) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, w) in q.omegas.iter().enumerate() {
-            let f = *w / (2.0 * std::f64::consts::PI);
-            if spec.min_freq_hz > 0.0 && f.re < spec.min_freq_hz {
-                continue;
-            }
-            freqs.push(f);
-            vecs.push(q.vectors[i].clone());
-            residuals.push(q.residuals[i]);
-            if freqs.len() == n_modes {
-                break;
-            }
-        }
-        if freqs.is_empty() {
+        let mut items: Vec<(C, usize)> = q
+            .omegas
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i))
+            .filter(|(f, _)| spec.min_freq_hz <= 0.0 || f.re >= spec.min_freq_hz)
+            .collect();
+        sort_and_truncate_by_shift(&mut items, n_modes, f_search, |x| x.0.re);
+        if items.is_empty() {
             return Err(format!(
                 "no eigenfrequencies >= min_freq_hz = {} Hz converged near the shift",
                 spec.min_freq_hz
             ));
+        }
+        let (mut freqs, mut vecs, mut residuals) =
+            (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
+        for (f, i) in items {
+            freqs.push(f);
+            vecs.push(q.vectors[i].clone());
+            residuals.push(q.residuals[i]);
         }
         let note = format!("quadratic damped eigenproblem of size {}{}", 2 * free.len(), intrinsic_note.unwrap_or(""));
         return Ok(build_damped_eigen_result(
@@ -758,8 +760,7 @@ fn solve_damped_eigenfrequency_simplex(
         }
         items.push((f, pairs.vectors[i].clone(), r));
     }
-    items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
-    items.truncate(n_modes);
+    sort_and_truncate_by_shift(&mut items, n_modes, f_search, |x| x.0.re);
     if items.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
     }
@@ -852,24 +853,26 @@ fn solve_damped_eigenfrequency_mixed(
         }
         let cf = cfull.submatrix(&free, &free).to_complex();
         let q = solve_qep_normalized(&kf, &cf, &mf, f_search, n_ask, 1e-10)?;
-        let (mut freqs, mut vecs, mut residuals) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, w) in q.omegas.iter().enumerate() {
-            let f = *w / (2.0 * std::f64::consts::PI);
-            if spec.min_freq_hz > 0.0 && f.re < spec.min_freq_hz {
-                continue;
-            }
-            freqs.push(f);
-            vecs.push(q.vectors[i].clone());
-            residuals.push(q.residuals[i]);
-            if freqs.len() == n_modes {
-                break;
-            }
-        }
-        if freqs.is_empty() {
+        let mut items: Vec<(C, usize)> = q
+            .omegas
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i))
+            .filter(|(f, _)| spec.min_freq_hz <= 0.0 || f.re >= spec.min_freq_hz)
+            .collect();
+        sort_and_truncate_by_shift(&mut items, n_modes, f_search, |x| x.0.re);
+        if items.is_empty() {
             return Err(format!(
                 "no eigenfrequencies >= min_freq_hz = {} Hz converged near the shift",
                 spec.min_freq_hz
             ));
+        }
+        let (mut freqs, mut vecs, mut residuals) =
+            (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
+        for (f, i) in items {
+            freqs.push(f);
+            vecs.push(q.vectors[i].clone());
+            residuals.push(q.residuals[i]);
         }
         let note = format!("quadratic damped eigenproblem of size {}{}", 2 * free.len(), intrinsic_note.unwrap_or(""));
         return Ok(build_damped_eigen_result(
@@ -913,8 +916,7 @@ fn solve_damped_eigenfrequency_mixed(
         }
         items.push((f, pairs.vectors[i].clone(), r));
     }
-    items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
-    items.truncate(n_modes);
+    sort_and_truncate_by_shift(&mut items, n_modes, f_search, |x| x.0.re);
     if items.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
     }
@@ -3717,9 +3719,28 @@ fn solve_real_modes_with_amg(
     Ok((pairs, eig_note, solver_kind))
 }
 
-fn filter_real_modes_by_min_freq(values: &[f64], nm: usize, min_freq_hz: f64) -> Result<Vec<usize>, String> {
+/// Selects the `n_modes` eigenvalues closest to `f_search` when `f_search > 0`, then sorts kept modes ascending by frequency.
+pub(crate) fn sort_and_truncate_by_shift<T>(
+    items: &mut Vec<T>,
+    n_modes: usize,
+    f_search: f64,
+    freq_of: impl Fn(&T) -> f64,
+) {
+    if f_search > 0.0 && items.len() > n_modes {
+        items.sort_by(|a, b| (freq_of(a) - f_search).abs().total_cmp(&(freq_of(b) - f_search).abs()));
+        items.truncate(n_modes);
+    }
+    items.sort_by(|a, b| freq_of(a).total_cmp(&freq_of(b)));
+    items.truncate(n_modes);
+}
+
+fn filter_real_modes_by_min_freq(
+    values: &[f64],
+    nm: usize,
+    min_freq_hz: f64,
+    f_search: f64,
+) -> Result<Vec<usize>, String> {
     let mut order_idx: Vec<usize> = (0..values.len()).collect();
-    order_idx.sort_by(|&a, &b| values[a].partial_cmp(&values[b]).unwrap());
     if min_freq_hz > 0.0 {
         order_idx.retain(|&i| {
             let freq = values[i].max(0.0).sqrt() / (2.0 * std::f64::consts::PI);
@@ -3729,7 +3750,9 @@ fn filter_real_modes_by_min_freq(values: &[f64], nm: usize, min_freq_hz: f64) ->
             return Err(format!("no eigenfrequencies >= min_freq_hz = {min_freq_hz:.3e} Hz converged near the shift"));
         }
     }
-    order_idx.truncate(nm);
+    sort_and_truncate_by_shift(&mut order_idx, nm, f_search, |&i| {
+        values[i].max(0.0).sqrt() / (2.0 * std::f64::consts::PI)
+    });
     Ok(order_idx)
 }
 
@@ -5010,7 +5033,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             let nm_ask = if spec.min_freq_hz > 0.0 { (nm + 6).min(free.len().saturating_sub(1)).max(nm) } else { nm };
             let (pairs, eig_note, solver_kind) =
                 solve_real_modes_mixed_ex(mixed, &dof_map, spec, &st, &k, &m, &free, nm_ask, *f_search)?;
-            let order_idx = filter_real_modes_by_min_freq(&pairs.values, nm, spec.min_freq_hz)?;
+            let order_idx = filter_real_modes_by_min_freq(&pairs.values, nm, spec.min_freq_hz, *f_search)?;
             if want_pert {
                 let k_im = if has_sloss {
                     let c6_im: Vec<M6> = st.c6.iter().zip(&eta_s).map(|(c, &e)| scale_m6(c, e)).collect();
@@ -5336,7 +5359,7 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             let nm_ask = if spec.min_freq_hz > 0.0 { (nm + 6).min(free.len().saturating_sub(1)).max(nm) } else { nm };
             let (pairs, eig_note, solver_kind) =
                 solve_real_modes_ex(mesh, spec, &st, &k, &m, &free, nm_ask, *f_search)?;
-            let order_idx = filter_real_modes_by_min_freq(&pairs.values, nm, spec.min_freq_hz)?;
+            let order_idx = filter_real_modes_by_min_freq(&pairs.values, nm, spec.min_freq_hz, *f_search)?;
             if want_pert {
                 let k_im = if has_sloss {
                     let c6_im: Vec<M6> = st.c6.iter().zip(&eta_s).map(|(c, &e)| scale_m6(c, e)).collect();
