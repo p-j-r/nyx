@@ -22,6 +22,7 @@ fn opts() -> Options {
     Options {
         root: d,
         worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        on_print: None,
     }
 }
 

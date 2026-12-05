@@ -22,6 +22,7 @@
 //! environment variable `NYX_SCRIPT_WORKER`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub mod convert;
 pub mod highlight;
@@ -59,13 +60,28 @@ impl Default for Limits {
     }
 }
 
+/// Callback invoked synchronously with each print fragment during script execution.
+pub type PrintCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// How a script is run.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Options {
     /// the folder the file and folder arguments of the script's commands must lie in (the engine's path guard); relative paths are taken from it
     pub root: PathBuf,
     /// the worker program; `None` looks for `nyx-script-worker` next to the running program
     pub worker: Option<PathBuf>,
+    /// optional synchronous callback invoked with each print fragment during script execution
+    pub on_print: Option<PrintCallback>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("root", &self.root)
+            .field("worker", &self.worker)
+            .field("on_print", &self.on_print.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 impl Options {
@@ -73,6 +89,7 @@ impl Options {
         Options {
             root: root.into(),
             worker: None,
+            on_print: None,
         }
     }
 }

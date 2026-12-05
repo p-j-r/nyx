@@ -27,6 +27,7 @@ fn kernel(e: &Engine, limits: Limits) -> Kernel {
     let opts = Options {
         root: root("k"),
         worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        on_print: None,
     };
     Kernel::new(e, limits, opts).unwrap()
 }
@@ -229,6 +230,7 @@ fn commands_that_discard_the_project_need_the_flag() {
     let opts = Options {
         root: root("host_destr"),
         worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        on_print: None,
     };
     for dyn_src in [
         "cmd = 'project_' + 'new'\nnyx.call(cmd, dim=2)",
@@ -366,6 +368,7 @@ fn timeout_validation_rejects_bad_floats_and_clamps_large_durations() {
         let opts = Options {
             root: root("bad_limit"),
             worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+            on_print: None,
         };
         let err = match Kernel::new(
             &e,
@@ -801,6 +804,7 @@ fn kernel_extra_roots_allows_additional_roots_and_restores_prior_engine_roots() 
         Options {
             root: main_root.clone(),
             worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+            on_print: None,
         },
     )
     .unwrap();

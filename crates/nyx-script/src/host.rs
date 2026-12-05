@@ -39,10 +39,23 @@ pub fn run_with_destructive(
     opts: &Options,
     allow_destructive: bool,
 ) -> Result<Outcome, String> {
+    run_with_params(engine, name, src, None, limits, opts, allow_destructive)
+}
+
+/// Runs a script with optional initial `params` JSON input and explicit control over project-discarding commands.
+pub fn run_with_params(
+    engine: &mut Engine,
+    name: &str,
+    src: &str,
+    params: Option<&serde_json::Value>,
+    limits: &Limits,
+    opts: &Options,
+    allow_destructive: bool,
+) -> Result<Outcome, String> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut kernel = Kernel::new(engine, limits.clone(), opts.clone())?;
     kernel.set_script_name(name);
-    match kernel.run(engine, name, src, None, None, allow_destructive)? {
+    match kernel.run(engine, name, src, params, None, allow_destructive)? {
         Step::Done(o) => Ok(o),
         Step::Running(_) => {
             Err("internal error: a script with no time limit is still waiting".to_string())

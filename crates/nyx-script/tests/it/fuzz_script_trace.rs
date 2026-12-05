@@ -224,6 +224,7 @@ fn regression_convert_rejects_deep_nesting_and_shared_dag_without_panic() {
         Options {
             root: root.clone(),
             worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+            on_print: None,
         },
     )
     .unwrap();
