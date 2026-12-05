@@ -8,6 +8,7 @@ mod export;
 mod fuzz_script_trace;
 mod highlight;
 mod kernel;
+mod pr2_script_capabilities;
 mod resilience;
 mod script;
 mod trace;

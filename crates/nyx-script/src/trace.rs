@@ -22,6 +22,8 @@ use serde_json::Value;
 
 /// The arguments of the engine commands that take a formula: a function (or a symbolic value) given for one of them is traced.
 pub const FORMULA_ARGS: &[&str] = &["expr", "a", "b", "fields", "weight"];
+/// Direct or nested parameter-container keys whose entries may carry traced formula expressions (e.g. `load` `traction`, analysis/study `params`).
+const NESTED_FORMULA_ARGS: &[&str] = &["traction", "params", "study_params"];
 /// One value in, the formula function of the same name out (`abs` is Python's own, through `__abs__`).
 pub const FUNCS_1: &[&str] = &[
     "sqrt", "exp", "sin", "cos", "arg", "log", "log10", "tan", "sinh", "cosh", "tanh", "atan",
@@ -97,7 +99,10 @@ pub fn prelude(engine: &Engine) -> String {
             .schema
             .get("properties")
             .and_then(Value::as_object)
-            .is_some_and(|p| FORMULA_ARGS.iter().any(|a| p.contains_key(*a)));
+            .is_some_and(|p| {
+                FORMULA_ARGS.iter().any(|a| p.contains_key(*a))
+                    || NESTED_FORMULA_ARGS.iter().any(|a| p.contains_key(*a))
+            });
         if takes_formula {
             s.push_str(&format!("    def {n}(self, *a, **kw):\n        return _nyx_host.{n}(*_nyx_pos(a), **_nyx_kw(kw))\n\n", n = c.name));
         } else {
@@ -411,7 +416,17 @@ fn roots<'a>(body: &'a [Stmt], defs: &HashMap<String, Vec<&'a StmtFunctionDef>>)
     impl<'a> Visitor<'a> for Find<'a, '_> {
         fn visit_expr(&mut self, e: &'a Expr) {
             if let Expr::Call(c) = e {
-                let to_engine = matches!(&*c.func, Expr::Attribute(a) if matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "nyx"));
+                let to_engine = match &*c.func {
+                    Expr::Attribute(a) => match &*a.value {
+                        Expr::Name(n) => n.id.as_str() == "nyx",
+                        Expr::Attribute(inner) => {
+                            inner.attr.as_str() == "aio"
+                                && matches!(&*inner.value, Expr::Name(n) if n.id.as_str() == "nyx")
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
                 let traces = matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "trace");
                 if to_engine || traces {
                     c.arguments.args.iter().for_each(|x| self.arg(x));

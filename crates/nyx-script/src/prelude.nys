@@ -8,6 +8,8 @@
 
 _nyx_host = nyx
 _NYX_FORMULA_ARGS = ["expr", "a", "b", "fields", "weight"]
+_NYX_NESTED_FORMULA_ARGS = ["traction", "expr", "a", "b", "fields", "weight", "t0"]
+_NYX_PARAM_CONTAINERS = ["params", "study_params"]
 _NYX_NO_BRANCH = "a branch or comparison on a value of the point cannot be traced: the function runs once, not at every point. Write where(cond, a, b) with the conditions lt, gt, le, ge, eq, ne, land, lor, lnot"
 _NYX_NO_NUMBER = "a value of the point is not a number here: the function runs once, not at every point. Build the formula with its operators and the functions sqrt, exp, sin, cos, where, ... of nyx scripts"
 
@@ -122,6 +124,7 @@ class _NyxPoint:
         self.x = Sym("x")
         self.y = Sym("y")
         self.z = Sym("z")
+        self.r = Sym("r")
 
     def __getitem__(self, name):
         return Sym(_nyx_name(name), True)
@@ -158,11 +161,27 @@ def _nyx_conv(v):
     return v
 
 
+def _nyx_conv_params(v):
+    if not isinstance(v, dict):
+        return v
+    out = {}
+    for k, val in v.items():
+        if k in _NYX_NESTED_FORMULA_ARGS:
+            out[k] = _nyx_conv(val)
+        elif isinstance(val, dict):
+            out[k] = _nyx_conv_params(val)
+        else:
+            out[k] = val
+    return out
+
+
 def _nyx_kw(kw):
     out = {}
     for k in kw:
-        if k in _NYX_FORMULA_ARGS:
+        if k in _NYX_FORMULA_ARGS or k == "traction":
             out[k] = _nyx_conv(kw[k])
+        elif k in _NYX_PARAM_CONTAINERS and isinstance(kw[k], dict):
+            out[k] = _nyx_conv_params(kw[k])
         else:
             out[k] = kw[k]
     return out
