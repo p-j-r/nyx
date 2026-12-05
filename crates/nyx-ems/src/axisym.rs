@@ -135,7 +135,7 @@ impl AxiMaterial {
 /// Modes of one azimuthal order.
 pub struct AxiModes {
     pub m: f64,
-    /// real parts of the frequencies (Hz), ascending in distance from the shift
+    /// real parts of the frequencies (Hz), sorted in ascending order
     pub freqs: Vec<f64>,
     /// complex frequencies (Hz): the imaginary part is the radiation loss (with absorbing layers), `Q = Re / (2 |Im|)`
     pub freqs_c: Vec<C>,
@@ -569,16 +569,67 @@ pub fn assemble_axisym_with_bcs_and_sheets_with_temp(
     Ok(AxiAssembly { m, order, a: a_full.submatrix(&free, &free), b: b_full.submatrix(&free, &free), free, n_tot })
 }
 
-/// Stage 2: the `nev` eigenpairs nearest `f_target` (Hz), sorted by closeness to it.
-pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Result<AxiModes, String> {
-    let (m, order, free, n_tot) = (asm.m, asm.order, &asm.free, asm.n_tot);
-    let k0 = 2.0 * std::f64::consts::PI * f_target / C0;
-    let sigma = k0 * k0;
-    let pairs = eigs_complex(&asm.a, &asm.b, c(sigma, 0.0), nev, 1e-9, 800)?;
-    let mut modes: Vec<(C, Vec<C>, f64)> = vec![];
+fn is_hermitian_ccsr(mat: &CCsr) -> bool {
+    if mat.nrows() != mat.ncols() {
+        return false;
+    }
+    let max_abs = mat.values().iter().fold(0.0_f64, |acc, z| acc.max(z.norm()));
+    if max_abs == 0.0 {
+        return true;
+    }
+    let tol = 1e-12 * max_abs;
+    for r in 0..mat.nrows() {
+        let (cols_r, vals_r) = mat.row(r);
+        for (&col_u, &v_rc) in cols_r.iter().zip(vals_r) {
+            let col = col_u as usize;
+            if r == col {
+                if v_rc.im.abs() > tol {
+                    return false;
+                }
+            } else {
+                let (cols_c, vals_c) = mat.row(col);
+                let v_cr = match cols_c.binary_search(&(r as u32)) {
+                    Ok(idx) => vals_c[idx],
+                    Err(_) => c(0.0, 0.0),
+                };
+                if (v_rc - v_cr.conj()).norm() > tol {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn b_has_positive_real_diag(b: &CCsr) -> bool {
+    if b.nrows() == 0 || b.nrows() != b.ncols() {
+        return false;
+    }
+    for r in 0..b.nrows() {
+        let (cols, vals) = b.row(r);
+        match cols.binary_search(&(r as u32)) {
+            Ok(idx) if vals[idx].re > 0.0 && vals[idx].re.is_finite() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_lossless_hermitian_pencil(asm: &AxiAssembly) -> bool {
+    is_hermitian_ccsr(&asm.a) && is_hermitian_ccsr(&asm.b) && b_has_positive_real_diag(&asm.b)
+}
+
+fn collect_valid_axisym_modes(
+    pairs: &femcore::linalg::driver::CEigPairs,
+    sigma_scale: f64,
+    free: &[usize],
+    n_tot: usize,
+) -> Vec<(C, Vec<C>, f64)> {
+    let mut modes = Vec::new();
     for (i, lam) in pairs.values.iter().enumerate() {
         let res_i = pairs.residuals.get(i).copied().unwrap_or(0.0);
-        if lam.re <= 1e-6 * sigma.max(1e-30) || res_i > 1e-5 {
+        if !lam.is_finite() || lam.re <= 1e-6 * sigma_scale || res_i > 1e-5 {
             continue;
         }
         let f = lam.sqrt() * (C0 / (2.0 * std::f64::consts::PI));
@@ -589,8 +640,204 @@ pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Resul
         }
         modes.push((f, x, res_i));
     }
-    modes.sort_by(|a, b| (a.0.re - f_target).abs().partial_cmp(&(b.0.re - f_target).abs()).unwrap());
+    modes
+}
+
+fn merge_axisym_modes(dst: &mut Vec<(C, Vec<C>, f64)>, incoming: Vec<(C, Vec<C>, f64)>) {
+    if dst.is_empty() {
+        *dst = incoming;
+        return;
+    }
+    let base_len = dst.len();
+    for (f_c, x_c, res_c) in incoming {
+        let matches: Vec<usize> =
+            (0..base_len).filter(|&k| (dst[k].0 - f_c).norm() <= 1e-4 * f_c.norm().max(1.0)).collect();
+        if matches.is_empty() {
+            dst.push((f_c, x_c, res_c));
+            continue;
+        }
+        let nc = x_c.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        let mut v = x_c.clone();
+        let mut span: Vec<Vec<C>> = Vec::with_capacity(matches.len());
+        for &k in &matches {
+            let mut u = dst[k].1.clone();
+            for q in &span {
+                let dot: C = q.iter().zip(&u).map(|(qi, ui)| qi.conj() * ui).sum();
+                for (ui, qi) in u.iter_mut().zip(q) {
+                    *ui -= dot * *qi;
+                }
+            }
+            let nu = u.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+            if nu > 1e-14 {
+                let inv = 1.0 / nu;
+                for ui in &mut u {
+                    *ui *= inv;
+                }
+                span.push(u);
+            }
+        }
+        for _pass in 0..2 {
+            for q in &span {
+                let dot: C = q.iter().zip(&v).map(|(qi, vi)| qi.conj() * vi).sum();
+                for (vi, qi) in v.iter_mut().zip(q) {
+                    *vi -= dot * *qi;
+                }
+            }
+        }
+        let rem = v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        if rem > 0.15 * nc.max(1e-300) {
+            dst.push((f_c, x_c, res_c));
+        } else {
+            let best_k = matches
+                .into_iter()
+                .max_by(|&ka, &kb| {
+                    let oa = dst[ka].1.iter().zip(&x_c).map(|(a, b)| a.conj() * b).sum::<C>().norm_sqr();
+                    let ob = dst[kb].1.iter().zip(&x_c).map(|(a, b)| a.conj() * b).sum::<C>().norm_sqr();
+                    oa.total_cmp(&ob)
+                })
+                .unwrap();
+            if res_c < dst[best_k].2 {
+                dst[best_k] = (f_c, x_c, res_c);
+            }
+        }
+    }
+}
+
+/// Stage 2: the `nev` eigenpairs nearest `f_target` (Hz), sorted by ascending `f.re`.
+pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Result<AxiModes, String> {
+    let (m, order, free, n_tot) = (asm.m, asm.order, &asm.free, asm.n_tot);
+    let n_free = free.len();
+    if nev == 0 || n_free < 2 {
+        return Err("number of eigenvalues must be between 1 and n-1".into());
+    }
+    let k0 = 2.0 * std::f64::consts::PI * f_target / C0;
+    let sigma = k0 * k0;
+    let scale = sigma.abs().max(1e-30);
+
+    let hermitian = is_lossless_hermitian_pencil(asm);
+    let real_mats = (hermitian && asm.a.is_real() && asm.b.is_real()).then(|| (asm.a.real_part(), asm.b.real_part()));
+
+    let run_eigs = |sigma_try: f64, ask: usize| -> Result<femcore::linalg::driver::CEigPairs, String> {
+        let ask_capped = ask.clamp(1, n_free - 1);
+        if let Some((ref ar, ref br)) = real_mats {
+            let p = femcore::linalg::driver::eigs_sym_indefinite(
+                ar,
+                br,
+                sigma_try,
+                ask_capped,
+                &femcore::linalg::driver::EigOpts { tol: 1e-9, ..femcore::linalg::driver::EigOpts::default() },
+                None,
+            )?;
+            Ok(femcore::linalg::driver::CEigPairs {
+                values: p.values.into_iter().map(|v| c(v, 0.0)).collect(),
+                vectors: p.vectors.into_iter().map(|v| v.into_iter().map(|x| c(x, 0.0)).collect()).collect(),
+                residuals: p.residuals,
+                dim: p.dim,
+                restarts: p.restarts,
+                matvecs: p.matvecs,
+                converged: p.converged,
+            })
+        } else if hermitian {
+            let opts =
+                femcore::linalg::driver::EigenOptions { tol: 1e-9, ..femcore::linalg::driver::EigenOptions::default() };
+            let p = femcore::linalg::driver::eigs_near(
+                &asm.a,
+                &asm.b,
+                c(sigma_try, 0.0),
+                ask_capped,
+                femcore::linalg::problem::Symmetry::Hermitian,
+                femcore::linalg::direct::Definiteness::General,
+                &opts,
+                None,
+            )?;
+            Ok(femcore::linalg::driver::CEigPairs {
+                values: p.values,
+                vectors: p.vectors,
+                residuals: p.residuals,
+                dim: p.dim,
+                restarts: p.restarts,
+                matvecs: p.matvecs,
+                converged: p.converged,
+            })
+        } else {
+            eigs_complex(&asm.a, &asm.b, c(sigma_try, 0.0), ask_capped, 1e-9, 800)
+        }
+    };
+
+    let ask0 = nev.min(n_free - 1);
+    let (mut modes, mut restarts, mut matvecs, mut converged) = match run_eigs(sigma, ask0) {
+        Ok(pairs) => {
+            let ms = collect_valid_axisym_modes(&pairs, scale, free, n_tot);
+            (ms, pairs.restarts, pairs.matvecs, pairs.converged)
+        }
+        Err(e) if e == femcore::progress::CANCELLED => return Err(e),
+        Err(_) => (Vec::new(), 0, 0, false),
+    };
+
+    // O1-2: If the initial shift hit an eigenvalue (`!converged` or singular shifted factorisation),
+    // retry with a slightly detuned real multiplicative shift (`|sigma_det| > 1e-12 * scale`).
+    if !converged && modes.len() < nev && n_free > 2 {
+        let ask_retry = (nev + 6).max(2 * nev).min(n_free - 1);
+        for factor in [1.0 - 1e-4, 1.0 + 1.37e-4] {
+            let f_det = f_target * factor;
+            let k0_det = 2.0 * std::f64::consts::PI * f_det / C0;
+            let sigma_det = (k0_det * k0_det).max(1e-11 * scale);
+            match run_eigs(sigma_det, ask_retry) {
+                Ok(pr) => {
+                    restarts += pr.restarts;
+                    matvecs += pr.matvecs;
+                    let cand = collect_valid_axisym_modes(&pr, scale, free, n_tot);
+                    merge_axisym_modes(&mut modes, cand);
+                    if pr.converged || modes.len() >= nev {
+                        converged = true;
+                    }
+                    if modes.len() >= nev {
+                        break;
+                    }
+                }
+                Err(e) if e == femcore::progress::CANCELLED => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Because `(grad phi, m phi)` sits at `lambda = 0`, shift-invert at `sigma` sees `lambda = 0`
+    // (`|0 - sigma| = sigma`) before any physical mode above `sqrt(2) * f_target` (`lambda > 2 * sigma`).
+    // When fewer than `nev` positive modes exist below `sqrt(2) * f_target`, step the shift upward
+    // to collect the remaining physical modes above `sqrt(2) * f_target`.
+    if modes.len() < nev && n_free > 2 && f_target > 0.0 {
+        let ask_step = (nev + 6).max(2 * nev).min(n_free - 1);
+        for step_mul in [1.650_137, 2.700_173, 4.400_211] {
+            let f_step = f_target * step_mul;
+            let k0_step = 2.0 * std::f64::consts::PI * f_step / C0;
+            let sigma_step = (k0_step * k0_step).max(1e-11 * scale);
+            match run_eigs(sigma_step, ask_step) {
+                Ok(pr) => {
+                    restarts += pr.restarts;
+                    matvecs += pr.matvecs;
+                    let cand = collect_valid_axisym_modes(&pr, sigma_step.max(scale), free, n_tot);
+                    merge_axisym_modes(&mut modes, cand);
+                    if pr.converged || modes.len() >= nev {
+                        converged = true;
+                    }
+                    if modes.len() >= nev {
+                        modes.sort_by(|a, b| (a.0.re - f_target).abs().total_cmp(&(b.0.re - f_target).abs()));
+                        let nth_dist = (modes[nev - 1].0.re - f_target).abs();
+                        let horizon_dist = (2.0_f64.sqrt() * step_mul - 1.0) * f_target;
+                        if nth_dist <= 0.95 * horizon_dist {
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e == femcore::progress::CANCELLED => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+
+    modes.sort_by(|a, b| (a.0.re - f_target).abs().total_cmp(&(b.0.re - f_target).abs()));
     modes.truncate(nev);
+    modes.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
     if modes.is_empty() {
         return Err("no mode converged near the target frequency".into());
     }
@@ -600,10 +847,10 @@ pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Resul
         freqs_c: modes.iter().map(|x| x.0).collect(),
         residuals: modes.iter().map(|x| x.2).collect(),
         vectors: modes.into_iter().map(|x| x.1).collect(),
-        restarts: pairs.restarts,
-        matvecs: pairs.matvecs,
+        restarts,
+        matvecs,
         order,
-        converged: pairs.converged,
+        converged,
     })
 }
 
@@ -839,8 +1086,10 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
         log.push("warning: the eigensolver did not converge every mode to the requested tolerance".into());
     }
     let _ = TensorKind::Permittivity;
-    let mut diag = crate::diag::EmsDiag::new("shift_invert_complex");
-    diag.record_mode_residuals("shift_invert_complex", modes.residuals.clone(), modes.converged, Some(modes.restarts));
+    let solver_kind =
+        if is_lossless_hermitian_pencil(&asm) { "shift_invert_hermitian" } else { "shift_invert_complex" };
+    let mut diag = crate::diag::EmsDiag::new(solver_kind);
+    diag.record_mode_residuals(solver_kind, modes.residuals.clone(), modes.converged, Some(modes.restarts));
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {
         physics: "ems".into(),
@@ -946,8 +1195,10 @@ pub fn solve_axisymmetric_mixed(
     if !modes.converged {
         log.push("warning: the eigensolver did not converge every mode to the requested tolerance".into());
     }
-    let mut diag = crate::diag::EmsDiag::new("shift_invert_complex");
-    diag.record_mode_residuals("shift_invert_complex", modes.residuals.clone(), modes.converged, Some(modes.restarts));
+    let solver_kind =
+        if is_lossless_hermitian_pencil(&asm) { "shift_invert_hermitian" } else { "shift_invert_complex" };
+    let mut diag = crate::diag::EmsDiag::new(solver_kind);
+    diag.record_mode_residuals(solver_kind, modes.residuals.clone(), modes.converged, Some(modes.restarts));
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {
         physics: "ems".into(),
