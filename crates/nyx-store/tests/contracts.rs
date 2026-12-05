@@ -140,6 +140,7 @@ fn store_run_record_exemplar_is_stable_and_old_lines_still_read() {
             cpu_arch: "x86_64".into(),
             nyx_threads: 4,
             nyx_factor_threads: 4,
+            determinism_mode: String::new(),
             created_utc: "2026-11-03T00:00:00Z".into(),
         }),
         diagnostics: Some(RunDiagnosticsSummary {

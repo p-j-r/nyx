@@ -79,8 +79,8 @@ impl CurlField for Mode<'_> {
         basis3_keyed(self.order, &lam, &[g0, g1, g2, g3], &gid, &mut w, &mut cu);
         let mut e = [C::new(0.0, 0.0); 3];
         let mut c = [C::new(0.0, 0.0); 3];
-        for (s, &dof) in self.ned.cell_dofs[cell].iter().enumerate() {
-            let coef = self.x[dof];
+        for (s, &dof) in self.ned.cell_dofs(cell).iter().enumerate() {
+            let coef = self.x[dof as usize];
             for k in 0..3 {
                 e[k] += coef * w[s][k];
                 c[k] += coef * cu[s][k];

@@ -193,18 +193,21 @@ fn tier_a_ems_modes_cavity_and_driven_are_bit_exact_across_nyx_threads() {
     }
 
     let exe = std::env::current_exe().unwrap();
-    let run_child = |nt: &str| -> Vec<(String, Vec<u64>)> {
-        let out_path = std::env::temp_dir().join(format!("nyx-ems-det-a-{}-t{nt}.bin", std::process::id()));
-        let out = std::process::Command::new(&exe)
-            .args(["--exact", "tier_a_ems_modes_cavity_and_driven_are_bit_exact_across_nyx_threads", "--nocapture"])
+    let run_child = |tag: &str, nt: &str, strict: bool| -> Vec<(String, Vec<u64>)> {
+        let out_path = std::env::temp_dir().join(format!("nyx-ems-det-a-{tag}-{}.bin", std::process::id()));
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", "tier_a_ems_modes_cavity_and_driven_are_bit_exact_across_nyx_threads", "--nocapture"])
             .env("NYX_THREADS", nt)
-            .env_remove("NYX_DETERMINISTIC_FACTOR")
-            .env("NYX_EMS_DET_A_OUT", &out_path)
-            .output()
-            .expect("spawn ems Tier A determinism subprocess");
+            .env("NYX_EMS_DET_A_OUT", &out_path);
+        if strict {
+            cmd.env("NYX_DETERMINISTIC_FACTOR", "1");
+        } else {
+            cmd.env_remove("NYX_DETERMINISTIC_FACTOR");
+        }
+        let out = cmd.output().expect("spawn ems Tier A determinism subprocess");
         assert!(
             out.status.success(),
-            "child NYX_THREADS={nt} failed:\nstdout: {}\nstderr: {}",
+            "child {tag} NYX_THREADS={nt} failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -213,27 +216,35 @@ fn tier_a_ems_modes_cavity_and_driven_are_bit_exact_across_nyx_threads() {
         decode_named_cases(&bytes)
     };
 
-    let c1 = run_child("1");
-    let c4 = run_child("4");
-    assert_eq!(c1.len(), c4.len());
-    assert!(!c1.is_empty());
-    let mut mismatches = Vec::new();
-    for ((n1, w1), (n4, w4)) in c1.iter().zip(&c4) {
-        assert_eq!(n1, n4);
-        if w1 != w4 {
-            let first = w1.iter().zip(w4).position(|(a, b)| a != b).unwrap_or(w1.len().min(w4.len()));
-            let a = w1.get(first).copied().unwrap_or(0);
-            let b = w4.get(first).copied().unwrap_or(0);
-            mismatches.push(format!(
-                "{n1}: len {} vs {}, first diff word[{first}] 0x{a:016x} ({:?}) vs 0x{b:016x} ({:?})",
-                w1.len(),
-                w4.len(),
-                f64::from_bits(a),
-                f64::from_bits(b),
-            ));
+    let c1 = run_child("def1", "1", false);
+    let c4a = run_child("def4a", "4", false);
+    let c4b = run_child("def4b", "4", false);
+    let s1 = run_child("strict1", "1", true);
+    let s4 = run_child("strict4", "4", true);
+    let check_0ulp = |a: &[(String, Vec<u64>)], b: &[(String, Vec<u64>)], label: &str| {
+        assert_eq!(a.len(), b.len());
+        assert!(!a.is_empty());
+        let mut mismatches = Vec::new();
+        for ((n1, w1), (n4, w4)) in a.iter().zip(b) {
+            assert_eq!(n1, n4);
+            if w1 != w4 {
+                let first = w1.iter().zip(w4).position(|(x, y)| x != y).unwrap_or(w1.len().min(w4.len()));
+                let u1 = w1.get(first).copied().unwrap_or(0);
+                let u2 = w4.get(first).copied().unwrap_or(0);
+                mismatches.push(format!(
+                    "{label} {n1}: len {} vs {}, first diff word[{first}] 0x{u1:016x} ({:?}) vs 0x{u2:016x} ({:?})",
+                    w1.len(),
+                    w4.len(),
+                    f64::from_bits(u1),
+                    f64::from_bits(u2),
+                ));
+            }
         }
-    }
-    assert!(mismatches.is_empty(), "nyx-ems Tier A 0-ULP mismatches:\n{}", mismatches.join("\n"));
+        assert!(mismatches.is_empty(), "{label} 0-ULP mismatches:\n{}", mismatches.join("\n"));
+    };
+    check_0ulp(&c4a, &c4b, "same NYX_THREADS=4");
+    check_0ulp(&s1, &s4, "strict NYX_DETERMINISTIC_FACTOR=1 (1 vs 4)");
+    check_0ulp(&c1, &c4a, "default Tier A (1 vs 4)");
 }
 
 struct TierBReport {

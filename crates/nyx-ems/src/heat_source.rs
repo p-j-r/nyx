@@ -35,7 +35,7 @@ use femcore::fem_mixed::{
 use femcore::linalg::csr::{c, C};
 use femcore::material::M3;
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation};
-use femcore::props::Pml;
+use femcore::props::{CellRef, Pml};
 use nyx_physics::{Discretisation, MixedToSimplexProjector};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
@@ -86,8 +86,8 @@ pub fn compute_3d_heat_source_simplex(
     x_phys: &[C],
     freq_hz: f64,
     pml_cells: &[bool],
-    eps_phys_im: &[M3],
-    mur_phys: &[f64],
+    eps_phys_im: CellRef<'_, M3>,
+    mur_phys: CellRef<'_, f64>,
     pec_labels: &[i32],
     surface_impedance: &[SurfaceImpedanceBc],
     f_ibc_default: f64,
@@ -126,8 +126,8 @@ pub fn compute_3d_heat_source_simplex_ext(
     x_phys: &[C],
     freq_hz: f64,
     pml_cells: &[bool],
-    eps_phys_im: &[M3],
-    mur_phys: &[f64],
+    eps_phys_im: CellRef<'_, M3>,
+    mur_phys: CellRef<'_, f64>,
     pec_labels: &[i32],
     surface_impedance: &[SurfaceImpedanceBc],
     f_ibc_default: f64,
@@ -158,8 +158,9 @@ pub fn compute_3d_heat_source_simplex_ext(
         for &ci in slice {
             let cv = mesh.cell(ci);
             let is_pml = pml_cells.get(ci).copied().unwrap_or(false);
-            let e_im = &eps_phys_im[ci];
+            let e_im = eps_phys_im.get_cell(&mesh.cell_labels, ci);
             let cell_has_loss = !is_pml && e_im.iter().flatten().any(|&v| v.abs() > 0.0);
+            let cdofs = ned.cell_dofs(ci);
             let gid = ned.key_pairs(mesh, ci);
             for b in 0..4 {
                 for k in 0..3 {
@@ -180,7 +181,7 @@ pub fn compute_3d_heat_source_simplex_ext(
                         basis3_keyed(ned.order, &lam, &gq, &gid, &mut w, &mut cu);
                         let mut eq = [c(0.0, 0.0); 3];
                         for s in 0..nb {
-                            let cf = x_phys[ned.cell_dofs[ci][s]];
+                            let cf = x_phys[cdofs[s] as usize];
                             for k in 0..3 {
                                 eq[k] += cf * w[s][k];
                             }
@@ -216,7 +217,7 @@ pub fn compute_3d_heat_source_simplex_ext(
                         basis3_keyed(ned.order, &lam, &gs, &gid, &mut w, &mut cu);
                         let mut eq = [c(0.0, 0.0); 3];
                         for s in 0..nb {
-                            let cf = x_phys[ned.cell_dofs[ci][s]];
+                            let cf = x_phys[cdofs[s] as usize];
                             for k in 0..3 {
                                 eq[k] += cf * w[s][k];
                             }
@@ -422,7 +423,7 @@ pub fn compute_3d_heat_source_simplex_ext(
                     let opp = 6 - lf[0] - lf[1] - lf[2];
                     let p_opp = mesh.point(cv[opp] as usize);
                     let sign = if dot(sub(p_opp, p0), n_hat) >= 0.0 { 1.0 } else { -1.0 };
-                    let sign_inv_mur = sign / mur_phys[ci];
+                    let sign_inv_mur = sign / *mur_phys.get_cell(&mesh.cell_labels, ci);
                     let gid = ned.key_pairs(mesh, ci);
                     let mut gs = [[0.0; 3]; 4];
                     for b in 0..4 {
@@ -456,9 +457,10 @@ pub fn compute_3d_heat_source_simplex_ext(
                     } else {
                         basis3_keyed(ned.order, &lam4, &gs, &gid, &mut w, &mut cu);
                     }
+                    let cdofs = ned.cell_dofs(ci);
                     let mut curl_e = [c(0.0, 0.0); 3];
                     for s in 0..nb {
-                        let cf = x_phys[ned.cell_dofs[ci][s]];
+                        let cf = x_phys[cdofs[s] as usize];
                         curl_e[0] += cf * cu[s][0];
                         curl_e[1] += cf * cu[s][1];
                         curl_e[2] += cf * cu[s][2];
@@ -501,7 +503,7 @@ pub fn compute_3d_heat_source_mixed(
     x_phys: &[C],
     freq_hz: f64,
     pml_cells: &[bool],
-    eps_phys_im: &[M3],
+    eps_phys_im: CellRef<'_, M3>,
     pec_labels: &[i32],
     surface_impedance: &[SurfaceImpedanceBc],
     f_ibc_default: f64,
@@ -539,7 +541,7 @@ pub fn compute_3d_heat_source_mixed_ext(
     x_phys: &[C],
     freq_hz: f64,
     pml_cells: &[bool],
-    eps_phys_im: &[M3],
+    eps_phys_im: CellRef<'_, M3>,
     pec_labels: &[i32],
     surface_impedance: &[SurfaceImpedanceBc],
     f_ibc_default: f64,
@@ -578,7 +580,7 @@ pub fn compute_3d_heat_source_mixed_ext(
 
     for mc in 0..mixed.n_cells() {
         let is_pml = pml_cells.get(mc).copied().unwrap_or(false);
-        let e_im = &eps_phys_im[mc];
+        let e_im = eps_phys_im.get_cell(&mixed.cell_labels, mc);
         if is_pml || !e_im.iter().flatten().any(|&v| v.abs() > 0.0) {
             continue;
         }
@@ -1170,10 +1172,10 @@ pub fn compute_2d_waveguide_heat_source_mixed(
         let nloc_e = cdofs.len();
         let nl = pd.len();
         gn.resize(nl, [0.0; 2]);
-        let er = &mats.eps_phys_re[mc];
-        let e_im = &mats.eps_phys_im[mc];
+        let er = mats.eps_phys_re.get_cell(&mixed.cell_labels, mc);
+        let e_im = mats.eps_phys_im.get_cell(&mixed.cell_labels, mc);
         let has_im = e_im.iter().flatten().any(|&v| v.abs() > 0.0);
-        let inv_om_mu = 1.0 / (omega * MU0 * mats.mur_phys[mc]);
+        let inv_om_mu = 1.0 / (omega * MU0 * *mats.mur_phys.get_cell(&mixed.cell_labels, mc));
         let mut cell_loss = vec![0.0_f64; n_modes];
 
         for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {

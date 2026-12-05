@@ -136,6 +136,7 @@ pub struct BuildMetadata {
     pub arch: String,
     pub nyx_threads: usize,
     pub nyx_factor_threads: usize,
+    pub determinism_mode: String,
 }
 
 impl BuildMetadata {
@@ -160,6 +161,7 @@ impl BuildMetadata {
             arch: std::env::consts::ARCH.to_string(),
             nyx_threads: femcore::par::threads(),
             nyx_factor_threads: femcore::par::factor_threads(),
+            determinism_mode: femcore::linalg::direct::determinism_mode().to_string(),
         }
     }
 }
@@ -422,7 +424,8 @@ pub fn vvuq_report_schema() -> Value {
                     "os",
                     "arch",
                     "nyx_threads",
-                    "nyx_factor_threads"
+                    "nyx_factor_threads",
+                    "determinism_mode"
                 ],
                 "properties": {
                     "nyx_version": { "type": "string" },
@@ -435,7 +438,8 @@ pub fn vvuq_report_schema() -> Value {
                     "os": { "type": "string" },
                     "arch": { "type": "string" },
                     "nyx_threads": { "type": "integer", "minimum": 1 },
-                    "nyx_factor_threads": { "type": "integer", "minimum": 1 }
+                    "nyx_factor_threads": { "type": "integer", "minimum": 1 },
+                    "determinism_mode": { "type": "string", "enum": ["same_threads", "strict_0ulp"] }
                 }
             },
             "mesh_check": {
@@ -746,6 +750,7 @@ pub fn vvuq_report_exemplar() -> VvuqReportV1 {
             arch: "x86_64".into(),
             nyx_threads: 4,
             nyx_factor_threads: 4,
+            determinism_mode: "same_threads".into(),
         },
         mesh_check: Some(MeshCheckSummary {
             ok: true,

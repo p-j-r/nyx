@@ -896,7 +896,7 @@ fn cell_3d_nedelec_mass_dots(
                     gs[b][k] = geo.g[ci * 12 + b * 3 + k];
                 }
             }
-            let cdofs = &ned.cell_dofs[ci];
+            let cdofs = ned.cell_dofs(ci);
             let mut acc = c(0.0, 0.0);
             if mesh.cell_is_curved(ci) {
                 let ct = CurvedTet::new(mesh.cell_geometry_nodes(ci));
@@ -909,8 +909,8 @@ fn cell_3d_nedelec_mass_dots(
                     let mut ea = [c(0.0, 0.0); 3];
                     let mut eb = [c(0.0, 0.0); 3];
                     for s in 0..nb {
-                        let ca = vec_a[cdofs[s]];
-                        let cb = vec_b[cdofs[s]];
+                        let ca = vec_a[cdofs[s] as usize];
+                        let cb = vec_b[cdofs[s] as usize];
                         for k in 0..3 {
                             ea[k] += ca * w[s][k];
                             eb[k] += cb * w[s][k];
@@ -932,8 +932,8 @@ fn cell_3d_nedelec_mass_dots(
                     let mut ea = [c(0.0, 0.0); 3];
                     let mut eb = [c(0.0, 0.0); 3];
                     for s in 0..nb {
-                        let ca = vec_a[cdofs[s]];
-                        let cb = vec_b[cdofs[s]];
+                        let ca = vec_a[cdofs[s] as usize];
+                        let cb = vec_b[cdofs[s] as usize];
                         for k in 0..3 {
                             ea[k] += ca * w[s][k];
                             eb[k] += cb * w[s][k];

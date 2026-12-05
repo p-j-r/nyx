@@ -344,6 +344,10 @@ pub struct DgtdConfig {
     /// Minimum total nodal DOFs for `backend = "auto"` to offload uniform-step DGTD to a discrete GPU (`50_000` default).
     #[serde(default = "default_dgtd_gpu_min_dofs")]
     pub gpu_min_dofs: usize,
+    /// Opt-in recording of full volumetric nodal DFT arrays (`dft_e`, `dft_h`, size `n_freqs x total_dofs`).
+    /// Off by default (`ADR 155`) to avoid large CPU/GPU DFT storage when only port/flux/time monitors are needed.
+    #[serde(default)]
+    pub record_volume_dft: bool,
 }
 
 fn default_dgtd_gpu_min_dofs() -> usize {
@@ -372,6 +376,7 @@ impl Default for DgtdConfig {
             precision: crate::problem::TdPrecision::Auto,
             nonlinear: false,
             gpu_min_dofs: default_dgtd_gpu_min_dofs(),
+            record_volume_dft: false,
         }
     }
 }
@@ -519,6 +524,7 @@ pub fn decode_dgtd(sp: &Params, ctx: &Ctx) -> Result<DgtdConfig, Error> {
         crate::problem::TdPrecision::Auto
     };
     let nonlinear = sp.boolean("nonlinear")?;
+    let record_volume_dft = if sp.has("record_volume_dft") { sp.boolean("record_volume_dft")? } else { false };
 
     Ok(DgtdConfig {
         t_final,
@@ -540,6 +546,7 @@ pub fn decode_dgtd(sp: &Params, ctx: &Ctx) -> Result<DgtdConfig, Error> {
         precision,
         nonlinear,
         gpu_min_dofs: default_dgtd_gpu_min_dofs(),
+        record_volume_dft,
     })
 }
 
@@ -1207,11 +1214,23 @@ pub struct DgtdAssembly {
     pub tier_finer_border: Vec<Vec<usize>>,
     pub ports: Vec<DgtdPort>,
     pub dipoles: Vec<DgtdDipoleSource>,
+    /// CSR offsets (`len = cells.len() + 1`) indexing [`dipole_indices`](Self::dipole_indices) per cell.
+    pub dipole_offsets: Vec<usize>,
+    pub dipole_indices: Vec<usize>,
     pub probes: Vec<DgtdProbe>,
     pub flux_monitors: Vec<DgtdFluxMonitor>,
     pub symmetry_factor: f64,
     /// True when at least one non-PML cell has TPA-generated free-carrier FCA/FCD dynamics (`drude_carrier_step`).
     pub has_carrier_dynamics: bool,
+}
+
+impl DgtdAssembly {
+    #[inline]
+    pub fn cell_dipoles(&self, cell_index: usize) -> impl Iterator<Item = &DgtdDipoleSource> {
+        let lo = self.dipole_offsets[cell_index];
+        let hi = self.dipole_offsets[cell_index + 1];
+        self.dipole_indices[lo..hi].iter().map(|&idx| &self.dipoles[idx])
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2926,31 +2945,56 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
         tier_finer_border[ell] = border.into_iter().collect();
     }
 
-    // 9. Point dipole sources
+    // 9. Point dipole sources & 10. FieldTimeMonitor probes via cell AABB BVH lookup
+    let has_dipoles = problem.excitations.iter().any(|spec| matches!(spec.excitation, Excitation::Dipole { .. }));
+    let cell_bvh = if has_dipoles || !config.probes.is_empty() {
+        let boxes: Vec<femcore::meshing::bvh3::Aabb3> = cells
+            .iter()
+            .map(|cell| {
+                let mut b = femcore::meshing::bvh3::Aabb3::EMPTY;
+                for &p in &cell.node_coords {
+                    let q = if dim == 2 { [p[0], p[1], 0.0] } else { p };
+                    b.grow(q);
+                }
+                b.pad(1e-5 * cell.h_scale.max(1e-12) + 1e-12)
+            })
+            .collect();
+        Some(femcore::meshing::bvh3::Bvh3::build(boxes))
+    } else {
+        None
+    };
+    let mut cand_cells: Vec<u32> = Vec::new();
+    let locate_or_nearest = |pos: [f64; 3], cand_cells: &mut Vec<u32>| -> (usize, [f64; 3]) {
+        if let Some(ref bvh) = cell_bvh {
+            cand_cells.clear();
+            let q_pos = if dim == 2 { [pos[0], pos[1], 0.0] } else { pos };
+            let query = femcore::meshing::bvh3::Aabb3::from_point(q_pos).pad(1e-12);
+            bvh.query_aabb(&query, cand_cells);
+            for &c_u32 in cand_cells.iter() {
+                let ci = c_u32 as usize;
+                if let Some(xi) = locate_point_in_cell(&mixed, ci, pos) {
+                    return (ci, xi);
+                }
+            }
+        }
+        let mut best_c = 0usize;
+        let mut best_d2 = f64::INFINITY;
+        for (c_idx, cell) in cells.iter().enumerate() {
+            for p3 in &cell.node_coords {
+                let d2 = dot3(sub3(pos, *p3), sub3(pos, *p3));
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_c = c_idx;
+                }
+            }
+        }
+        (best_c, ref_nodes_center(cells[best_c].cell_type))
+    };
+
     let mut dipoles = Vec::new();
     for spec in &problem.excitations {
         if let Excitation::Dipole { position, moment, magnetic } = &spec.excitation {
-            let mut found_cell = None;
-            for ci in 0..nc {
-                if let Some(xi) = locate_point_in_cell(&mixed, ci, *position) {
-                    found_cell = Some((ci, xi));
-                    break;
-                }
-            }
-            let (ci, xi) = found_cell.unwrap_or_else(|| {
-                let mut best_c = 0usize;
-                let mut best_d2 = f64::INFINITY;
-                for c_idx in 0..nc {
-                    for p3 in &cells[c_idx].node_coords {
-                        let d2 = dot3(sub3(*position, *p3), sub3(*position, *p3));
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                            best_c = c_idx;
-                        }
-                    }
-                }
-                (best_c, ref_nodes_center(cells[best_c].cell_type))
-            });
+            let (ci, xi) = locate_or_nearest(*position, &mut cand_cells);
             dg_shape_into(cells[ci].cell_type, basis_order, &gll, &xi, &mut vals_buf, &mut dxi_buf);
             let n_p = cells[ci].n_p;
             let mut lift_weights = Vec::new();
@@ -2981,30 +3025,26 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
         }
     }
 
+    let mut dipole_counts = vec![0usize; nc];
+    for dip in &dipoles {
+        dipole_counts[dip.cell_index] += 1;
+    }
+    let mut dipole_offsets = vec![0usize; nc + 1];
+    for ci in 0..nc {
+        dipole_offsets[ci + 1] = dipole_offsets[ci] + dipole_counts[ci];
+    }
+    let mut dipole_indices = vec![0usize; dipoles.len()];
+    let mut dipole_cursor = dipole_offsets[..nc].to_vec();
+    for (di, dip) in dipoles.iter().enumerate() {
+        let slot = dipole_cursor[dip.cell_index];
+        dipole_indices[slot] = di;
+        dipole_cursor[dip.cell_index] = slot + 1;
+    }
+
     // 10. FieldTimeMonitor probes
     let mut probes = Vec::with_capacity(config.probes.len());
     for &pos in &config.probes {
-        let mut found = None;
-        for ci in 0..nc {
-            if let Some(xi) = locate_point_in_cell(&mixed, ci, pos) {
-                found = Some((ci, xi));
-                break;
-            }
-        }
-        let (ci, xi) = found.unwrap_or_else(|| {
-            let mut best_c = 0usize;
-            let mut best_d2 = f64::INFINITY;
-            for c_idx in 0..nc {
-                for p3 in &cells[c_idx].node_coords {
-                    let d2 = dot3(sub3(pos, *p3), sub3(pos, *p3));
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_c = c_idx;
-                    }
-                }
-            }
-            (best_c, ref_nodes_center(cells[best_c].cell_type))
-        });
+        let (ci, xi) = locate_or_nearest(pos, &mut cand_cells);
         dg_shape_into(cells[ci].cell_type, basis_order, &gll, &xi, &mut vals_buf, &mut dxi_buf);
         let basis_weights = vals_buf.iter().copied().enumerate().filter(|&(_, v)| v.abs() > 1e-13).collect();
         probes.push(DgtdProbe { position: pos, cell_index: ci, basis_weights });
@@ -3051,6 +3091,8 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
         tier_finer_border,
         ports: solved_ports.into_iter().map(|sp| sp.port).collect(),
         dipoles,
+        dipole_offsets,
+        dipole_indices,
         probes,
         flux_monitors,
         symmetry_factor,
@@ -3165,16 +3207,80 @@ pub struct DgtdSolve {
     pub fallback_warning: Option<String>,
 }
 
+const DGTD_STACK_DOF_MAX: usize = 64;
+
+thread_local! {
+    static DGTD_RHS_SCRATCH: std::cell::RefCell<(Vec<[f64; 3]>, Vec<[f64; 3]>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// Evaluates the time derivative $(\partial_t \mathbf{E}_K, \partial_t \mathbf{H}_K, \partial_t \mathbf{J}_{p,K}, \partial_t \mathbf{P}_{p,K})$
 /// for a single element `cell` at physical time `t_s`, reading neighbor states from `state` (with optional predicted override
 /// for coarse/fine LTS neighbor cells).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_cell_rhs(
     asm: &DgtdAssembly,
     cell: &DgtdCell,
     state: &DgtdState,
     neighbor_override: Option<&dyn Fn(usize, usize) -> ([f64; 3], [f64; 3])>,
     t_s: f64,
+    de_out: &mut [[f64; 3]],
+    dh_out: &mut [[f64; 3]],
+    dj_out: &mut [[f64; 3]],
+    dp_out: &mut [[f64; 3]],
+) {
+    let n_p = cell.n_p;
+    if n_p <= DGTD_STACK_DOF_MAX {
+        let mut stack_d = [[0.0; 3]; DGTD_STACK_DOF_MAX];
+        let mut stack_b = [[0.0; 3]; DGTD_STACK_DOF_MAX];
+        eval_cell_rhs_inner(
+            asm,
+            cell,
+            state,
+            neighbor_override,
+            t_s,
+            &mut stack_d[..n_p],
+            &mut stack_b[..n_p],
+            de_out,
+            dh_out,
+            dj_out,
+            dp_out,
+        );
+    } else {
+        DGTD_RHS_SCRATCH.with(|buf| {
+            let mut guard = buf.borrow_mut();
+            let (d, b) = &mut *guard;
+            d.fill([0.0; 3]);
+            d.resize(n_p, [0.0; 3]);
+            b.fill([0.0; 3]);
+            b.resize(n_p, [0.0; 3]);
+            eval_cell_rhs_inner(
+                asm,
+                cell,
+                state,
+                neighbor_override,
+                t_s,
+                &mut d[..n_p],
+                &mut b[..n_p],
+                de_out,
+                dh_out,
+                dj_out,
+                dp_out,
+            );
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_cell_rhs_inner(
+    asm: &DgtdAssembly,
+    cell: &DgtdCell,
+    state: &DgtdState,
+    neighbor_override: Option<&dyn Fn(usize, usize) -> ([f64; 3], [f64; 3])>,
+    t_s: f64,
+    rhs_d: &mut [[f64; 3]],
+    rhs_b: &mut [[f64; 3]],
     de_out: &mut [[f64; 3]],
     dh_out: &mut [[f64; 3]],
     dj_out: &mut [[f64; 3]],
@@ -3188,8 +3294,6 @@ fn eval_cell_rhs(
     let pol = asm.config.polarization;
 
     // 1. Volume curl: curl_h = D x H, curl_e = D x E
-    let mut rhs_d = vec![[0.0; 3]; n_p];
-    let mut rhs_b = vec![[0.0; 3]; n_p];
     for a in 0..n_p {
         let row = a * n_p;
         let (mut dxh_y, mut dxh_z) = (0.0, 0.0);
@@ -3382,21 +3486,18 @@ fn eval_cell_rhs(
         }
     }
 
-    // 3. Point dipole sources in this cell
-    for dip in &asm.dipoles {
-        if dip.cell_index == cell.cell_index {
-            for &(a, lw) in &dip.lift_weights {
-                let src =
-                    [lw * pulse_now * dip.moment[0], lw * pulse_now * dip.moment[1], lw * pulse_now * dip.moment[2]];
-                if dip.magnetic {
-                    rhs_b[a][0] -= src[0];
-                    rhs_b[a][1] -= src[1];
-                    rhs_b[a][2] -= src[2];
-                } else {
-                    rhs_d[a][0] -= src[0];
-                    rhs_d[a][1] -= src[1];
-                    rhs_d[a][2] -= src[2];
-                }
+    // 3. Point dipole sources in this cell (O(1) bucketed CSR lookup)
+    for dip in asm.cell_dipoles(cell.cell_index) {
+        for &(a, lw) in &dip.lift_weights {
+            let src = [lw * pulse_now * dip.moment[0], lw * pulse_now * dip.moment[1], lw * pulse_now * dip.moment[2]];
+            if dip.magnetic {
+                rhs_b[a][0] -= src[0];
+                rhs_b[a][1] -= src[1];
+                rhs_b[a][2] -= src[2];
+            } else {
+                rhs_d[a][0] -= src[0];
+                rhs_d[a][1] -= src[1];
+                rhs_d[a][2] -= src[2];
             }
         }
     }
@@ -4170,8 +4271,11 @@ pub fn solve_dgtd(asm: &DgtdAssembly) -> Result<DgtdSolve, String> {
     let n_freqs = asm.config.freqs_hz.len();
     let n_ports = asm.ports.len();
     let n_flux = asm.flux_monitors.len();
-    let mut dft_e = vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs];
-    let mut dft_h = vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs];
+    let (mut dft_e, mut dft_h) = if asm.config.record_volume_dft {
+        (vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs], vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs])
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut pulse_dft = vec![c(0.0, 0.0); n_freqs];
     let mut port_dft = vec![vec![(c(0.0, 0.0), c(0.0, 0.0)); n_ports]; n_freqs];
     let mut flux_e_dft: Vec<Vec<Vec<[C; 3]>>> = asm
@@ -4240,17 +4344,19 @@ pub fn solve_dgtd(asm: &DgtdAssembly) -> Result<DgtdSolve, String> {
             let ph = c(c_ang * dt_w, s_ang * dt_w);
             pulse_dft[fi] += ph * s_now;
 
-            let de_f = &mut dft_e[fi];
-            let dh_f = &mut dft_h[fi];
-            for d in 0..ndofs {
-                let ed = st.e[d];
-                let hd = st.h[d];
-                de_f[d][0] += ph * ed[0];
-                de_f[d][1] += ph * ed[1];
-                de_f[d][2] += ph * ed[2];
-                dh_f[d][0] += ph * hd[0];
-                dh_f[d][1] += ph * hd[1];
-                dh_f[d][2] += ph * hd[2];
+            if !dft_e.is_empty() {
+                let de_f = &mut dft_e[fi];
+                let dh_f = &mut dft_h[fi];
+                for d in 0..ndofs {
+                    let ed = st.e[d];
+                    let hd = st.h[d];
+                    de_f[d][0] += ph * ed[0];
+                    de_f[d][1] += ph * ed[1];
+                    de_f[d][2] += ph * ed[2];
+                    dh_f[d][0] += ph * hd[0];
+                    dh_f[d][1] += ph * hd[1];
+                    dh_f[d][2] += ph * hd[2];
+                }
             }
 
             // Port modal projections V_p(omega) and I_p(omega)

@@ -942,10 +942,10 @@ pub fn assemble_axisym_mixed(
     let mut eps_rz = Vec::with_capacity(nc);
     let mut mui_rz = Vec::with_capacity(nc);
     for ci in 0..nc {
-        let re_rz = plane_tensor(&mats.eps_phys_re[ci], 2);
-        let im_rz = plane_tensor(&mats.eps_phys_im[ci], 2);
+        let re_rz = plane_tensor(mats.eps_phys_re.get_cell(&mesh.cell_labels, ci), 2);
+        let im_rz = plane_tensor(mats.eps_phys_im.get_cell(&mesh.cell_labels, ci), 2);
         eps_rz.push(complex_eps_c3(&re_rz, &im_rz));
-        mui_rz.push(iso_mu_inv_c3(mats.mur_phys[ci]));
+        mui_rz.push(iso_mu_inv_c3(*mats.mur_phys.get_cell(&mesh.cell_labels, ci)));
     }
 
     let mut a_coo = CCoo::new(n_tot, n_tot);

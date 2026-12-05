@@ -204,8 +204,9 @@ fn a_constant_field_is_in_the_second_order_space_on_a_quadratic_image_of_a_box()
             let lam = [l[0], l[1], l[2], l[3]];
             let (g, det) = ct.jacobian(&lam);
             basis3(order, &lam, &g, &gid, &mut w, &mut cu);
+            let cdofs = nd.cell_dofs(ci);
             for (s, ws) in w.iter().enumerate() {
-                b[nd.cell_dofs[ci][s]] += wq * det.abs() / 6.0 * (ws[0] * cvec[0] + ws[1] * cvec[1] + ws[2] * cvec[2]);
+                b[cdofs[s] as usize] += wq * det.abs() / 6.0 * (ws[0] * cvec[0] + ws[1] * cvec[1] + ws[2] * cvec[2]);
             }
         }
     }

@@ -178,10 +178,13 @@ pub(crate) fn thin_svd_c64(
         return Err(DenseError::NonFinite);
     }
     let m = Mat::<faer::c64>::from_fn(n, cols, |i, j| data[j * n + i]);
-    let par = if cols <= 128 || n <= crate::linalg::direct::PAR_FACTOR_MIN_N {
+    let par = if n.saturating_mul(cols) <= 65_536
+        || crate::linalg::direct::deterministic_factor_env()
+        || crate::par::threads() <= 1
+    {
         Par::Seq
     } else {
-        dense_par(n * cols)
+        faer::get_global_parallelism()
     };
     let mut s_diag = faer::diag::Diag::<faer::c64>::zeros(cols);
     let mut u = Mat::<faer::c64>::zeros(n, cols);
@@ -229,10 +232,13 @@ pub fn thin_svd_uv_c64(data: &[C64], n: usize, cols: usize) -> Result<SvdUv, Den
         return Err(DenseError::NonFinite);
     }
     let m = Mat::<faer::c64>::from_fn(n, cols, |i, j| data[j * n + i]);
-    let par = if cols <= 128 || n <= crate::linalg::direct::PAR_FACTOR_MIN_N {
+    let par = if n.saturating_mul(cols) <= 65_536
+        || crate::linalg::direct::deterministic_factor_env()
+        || crate::par::threads() <= 1
+    {
         Par::Seq
     } else {
-        dense_par(n * cols)
+        faer::get_global_parallelism()
     };
     let mut s_diag = faer::diag::Diag::<faer::c64>::zeros(cols);
     let mut u = Mat::<faer::c64>::zeros(n, cols);
@@ -341,9 +347,9 @@ pub fn generalized_eig_c64(
 
 /// Dimension threshold up to which small-to-medium dense eigensolves, LU, triangular solves, and GEMMs stay
 /// strictly `Par::Seq` so they are bit-identical across `NYX_THREADS` (`ADR 11`) and avoid Rayon barrier overhead.
-pub(crate) const SMALL_DENSE_SEQ_N: usize = 1024;
+pub(crate) const SMALL_DENSE_SEQ_N: usize = 128;
 
-/// Parallelism for a dense `n × n` decomposition (`n <= 1024` is strictly `Par::Seq`).
+/// Parallelism for a dense `n × n` decomposition (`n <= 128` is strictly `Par::Seq`).
 #[inline]
 pub(crate) fn dense_par_dim(n: usize) -> Par {
     if n <= SMALL_DENSE_SEQ_N
@@ -356,7 +362,7 @@ pub(crate) fn dense_par_dim(n: usize) -> Par {
     }
 }
 
-/// Parallelism for dense BLR/SVD work of size `work` (`<= 512 × 512` is strictly `Par::Seq`).
+/// Parallelism for dense BLR/SVD work of size `work` (`<= 128 × 128` is strictly `Par::Seq`).
 #[inline]
 pub(crate) fn dense_par(work: usize) -> Par {
     if work <= SMALL_DENSE_SEQ_N * SMALL_DENSE_SEQ_N

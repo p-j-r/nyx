@@ -597,21 +597,27 @@ pub fn solve_waveguide_mixed(
         return Err("at least one mode is needed".into());
     }
     let mats = MixedCellMaterials::from_problem(mixed, problem)?;
-    let tens: Vec<_> = mats.eps_phys_re.iter().map(local_tensor).collect();
-    for t in &tens {
+    let tens_prop = mats.eps_phys_re.map(local_tensor);
+    let has_out_of_plane = tens_prop.any(|t| {
         let scale = t[0][0].abs().max(t[1][1].abs()).max(t[2][2].abs()).max(1e-300);
-        if t[0][2].abs() > 1e-9 * scale || t[1][2].abs() > 1e-9 * scale {
-            return crate::modes_complex::solve_waveguide_complex_mixed(mesh, mixed, problem);
-        }
+        t[0][2].abs() > 1e-9 * scale || t[1][2].abs() > 1e-9 * scale
+    });
+    if has_out_of_plane {
+        return crate::modes_complex::solve_waveguide_complex_mixed(mesh, mixed, problem);
     }
-    let eps: Vec<EpsCell> =
-        tens.iter().map(|t| EpsCell { xx: t[0][0], xy: t[0][1], yy: t[1][1], zz: t[2][2] }).collect();
+    let eps: Vec<EpsCell> = (0..mixed.n_cells())
+        .map(|ci| {
+            let t = tens_prop.get_cell(&mixed.cell_labels, ci);
+            EpsCell { xx: t[0][0], xy: t[0][1], yy: t[1][1], zz: t[2][2] }
+        })
+        .collect();
+    let mur_phys = mats.mur_phys.to_cell_vec(&mixed.cell_labels);
 
     let (asm, ned, phi_map) = assemble_modes_mixed(
         mixed,
         freq,
         &eps,
-        &mats.mur_phys,
+        &mur_phys,
         problem.order,
         &problem.pec,
         &problem.surface_impedance,

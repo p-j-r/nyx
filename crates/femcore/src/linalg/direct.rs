@@ -37,7 +37,7 @@ use faer::sparse::linalg::cholesky::{
 use faer::sparse::linalg::lu::{factorize_symbolic_lu, LuRef, NumericLu, SymbolicLu};
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
 use faer::{Accum, Conj, MatMut, MatRef, Par, Side};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,10 +124,17 @@ pub enum Threads {
     Fixed(usize),
 }
 
-/// Dimension threshold above which [`Threads::Global`] may use multi-threaded `faer` sparse
-/// factorisations (paired with deterministic compensated-residual iterative refinement in
-/// [`ShiftedFactorization::solve_block_in_place`] to uphold `ADR 11`).
+/// Fallback dimension threshold above which unsymmetric unknown-fill [`Threads::Global`] LU
+/// factorisations run in parallel.
 pub(crate) const PAR_FACTOR_MIN_N: usize = 60_000;
+
+/// Empirically calibrated Step 2.0 (`faer 0.24.4`) `factor_nnz` crossover for multi-threaded
+/// `COLAMD LU` (`>= 2.0x` speedup starting at 3D `10k`, `fnnz = 2.58M`).
+pub(crate) const PAR_LU_MIN_FNNZ: usize = 2_500_000;
+
+/// Empirically calibrated Step 2.0 (`faer 0.24.4`) `factor_nnz` crossover for multi-threaded
+/// sparse Cholesky (`1T` beats or matches `4T-8T` through `3.85M` at `3D 60k`).
+pub(crate) const PAR_CHOLESKY_MIN_FNNZ: usize = 4_000_000;
 
 /// Returns `true` when `NYX_DETERMINISTIC_FACTOR` requests strictly sequential (`Par::Seq`)
 /// sparse and dense factorisations for bitwise thread-count invariance (`ADR 11`).
@@ -140,6 +147,16 @@ pub(crate) fn deterministic_factor_env() -> bool {
             .map(str::trim),
         Some("1" | "true" | "TRUE" | "yes" | "YES")
     )
+}
+
+/// Active two-tier determinism mode recorded in `vvuq_report.v1`, `RunRecord.runtime`, and `solve_key`.
+#[inline]
+pub fn determinism_mode() -> &'static str {
+    if deterministic_factor_env() {
+        "strict_0ulp"
+    } else {
+        "same_threads"
+    }
 }
 
 impl Threads {
@@ -158,18 +175,44 @@ impl Threads {
         }
     }
 
-    /// Parallelism for factorising a sparse matrix of dimension `n`: under [`Threads::Global`],
-    /// systems up to 60,000 unknowns (or whenever `NYX_DETERMINISTIC_FACTOR=1` is set) factorise
-    /// with `Par::Seq` so direct solves are bit-deterministic across `NYX_THREADS` while avoiding
-    /// supernode thread-synchronisation overhead on small/medium problems.
-    pub(crate) fn par_for_factor(self, n: usize) -> Par {
+    /// Parallelism for supernodal Cholesky factorisation keyed by empirical `factor_nnz`.
+    pub(crate) fn par_for_factor_cholesky(self, factor_nnz: usize) -> Par {
         match self {
-            Threads::Global
-                if n <= PAR_FACTOR_MIN_N
-                    || crate::par::factor_threads() <= 1
-                    || deterministic_factor_env() =>
-            {
-                Par::Seq
+            Threads::Global => {
+                let ft = crate::par::factor_threads();
+                if factor_nnz < PAR_CHOLESKY_MIN_FNNZ || ft <= 1 || deterministic_factor_env() {
+                    Par::Seq
+                } else {
+                    Par::rayon(ft)
+                }
+            }
+            _ => self.par(),
+        }
+    }
+
+    /// Parallelism for `faer::intranode_lblt` (`HermLblt`/`SymLblt`): Step 2.0 measured `1T` to be
+    /// `5x-41x` faster than `4T-8T` across `5k..60k` 2D/3D meshes, so `Threads::Global` stays `Par::Seq`.
+    pub(crate) fn par_for_factor_lblt(self) -> Par {
+        match self {
+            Threads::Global => Par::Seq,
+            _ => self.par(),
+        }
+    }
+
+    /// Parallelism for `COLAMD LU` keyed by empirical `factor_nnz` (`>= PAR_LU_MIN_FNNZ`).
+    pub(crate) fn par_for_factor_lu(self, n: usize, est_nnz: usize) -> Par {
+        match self {
+            Threads::Global => {
+                let ft = crate::par::factor_threads();
+                if ft <= 1
+                    || deterministic_factor_env()
+                    || (est_nnz > 0 && est_nnz < PAR_LU_MIN_FNNZ)
+                    || (est_nnz == 0 && n <= PAR_FACTOR_MIN_N)
+                {
+                    Par::Seq
+                } else {
+                    Par::rayon(ft)
+                }
             }
             _ => self.par(),
         }
@@ -2103,6 +2146,8 @@ pub struct ShiftedFactorization<T: FaerScalar> {
     stats: FactorStats,
     diagnostics: FactorDiagnostics,
     solves: AtomicUsize,
+    first_rhs_checked: AtomicBool,
+    refine_latched: AtomicBool,
     krylov_its: AtomicUsize,
     skip_rcond: bool,
     #[cfg(test)]
@@ -2179,6 +2224,8 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             },
             diagnostics: FactorDiagnostics::default(),
             solves: AtomicUsize::new(0),
+            first_rhs_checked: AtomicBool::new(false),
+            refine_latched: AtomicBool::new(false),
             krylov_its: AtomicUsize::new(0),
             skip_rcond: b.is_some(),
             #[cfg(test)]
@@ -2326,6 +2373,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             let order = nested_dissection(&adj, 100);
             order_to_perm(&order)
         };
+        let avg_nnz_per_row = (2 * lower.row_idx.len()).saturating_sub(n) / n.max(1);
         let (sym, chosen_ord) = match self.ordering {
             FillOrdering::Amd => (
                 amd_sym().map_err(|_| SolverError::OutOfMemory)?,
@@ -2337,7 +2385,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             ),
             FillOrdering::Auto => {
                 let a = amd_sym().map_err(|_| SolverError::OutOfMemory)?;
-                if a.len_val() < 20 * n.max(1) {
+                if (avg_nnz_per_row < 35 && n < 20_000) || a.len_val() < 20 * n.max(1) {
                     (a, FillOrdering::Amd)
                 } else {
                     let b = nd_sym(&make_nd_perm()).map_err(|_| SolverError::OutOfMemory)?;
@@ -2466,32 +2514,48 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
 
     fn try_cholesky(&mut self, sigma: T) -> Result<bool, SolverError> {
         let n = self.n;
-        let par = self.threads.factor.par_for_factor(n);
         self.ensure_sym_llt()?;
+        let factor_nnz = self
+            .sym_llt
+            .as_ref()
+            .ok_or(SolverError::InvalidArgument(
+                "symbolic Cholesky factor missing",
+            ))?
+            .len_val();
+        let par = self.threads.factor.par_for_factor_cholesky(factor_nnz);
         let lower = self.lower.as_ref().ok_or(SolverError::InvalidArgument(
             "lower pattern missing for Cholesky",
         ))?;
         let mut vals = Vec::with_capacity(lower.row_idx.len());
         Self::shifted_values(lower, sigma, &mut vals);
-        let sym = self.sym_llt.as_ref().ok_or(SolverError::InvalidArgument(
-            "symbolic Cholesky factor missing",
-        ))?;
-        let factor_nnz = sym.len_val();
+        let sym = self.sym_llt.as_ref().unwrap();
         let (scale, min_d, max_d, max_e) = lower_scale_and_diag(n, lower, &vals);
         self.diagnostics.matrix_scale = scale;
-        let mat = SparseColMatRef::new(Self::pattern(lower, n), T::faer_slice(&vals));
         let t0 = Instant::now();
-        let mut mem =
-            MemBuffer::new(sym.factorize_numeric_llt_scratch::<T::Elem>(par, Default::default()));
-        let res = sym.factorize_numeric_llt::<T::Elem>(
-            T::faer_slice_mut(&mut self.llt_vals),
-            mat,
-            Side::Lower,
-            Default::default(),
-            par,
-            MemStack::new(&mut mem),
-            Default::default(),
-        );
+        let use_pool = matches!(self.threads.factor, Threads::Global) && par != Par::Seq;
+        let llt_vals = &mut self.llt_vals;
+        let vals_ref: &[T] = &vals;
+        let mut run_llt = move || {
+            let mat = SparseColMatRef::new(Self::pattern(lower, n), T::faer_slice(vals_ref));
+            let mut mem = MemBuffer::new(
+                sym.factorize_numeric_llt_scratch::<T::Elem>(par, Default::default()),
+            );
+            sym.factorize_numeric_llt::<T::Elem>(
+                T::faer_slice_mut(llt_vals),
+                mat,
+                Side::Lower,
+                Default::default(),
+                par,
+                MemStack::new(&mut mem),
+                Default::default(),
+            )
+            .map(|_| ())
+        };
+        let res = if use_pool {
+            crate::par::on_factor_pool(run_llt)
+        } else {
+            run_llt()
+        };
         clear_upper_vector_state();
         self.stats.numeric_secs_last = t0.elapsed().as_secs_f64();
         drop(vals);
@@ -2502,7 +2566,11 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 finalize_pivot_growth(&mut self.diagnostics, min_d, max_d, max_e);
                 self.release_lu_buffers();
                 self.sigma = sigma;
-                self.refine_solves = n > PAR_FACTOR_MIN_N || par != Par::Seq;
+                let init_ir =
+                    deterministic_factor_env() || self.diagnostics.is_anomalous_pivot_growth();
+                self.first_rhs_checked.store(false, Ordering::Relaxed);
+                self.refine_latched.store(init_ir, Ordering::Relaxed);
+                self.refine_solves = init_ir;
                 self.have = Used::Cholesky;
                 self.active = ActiveFactor::Cholesky;
                 self.stats.used = Used::Cholesky;
@@ -2526,7 +2594,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         }
         self.ensure_lower()?;
         self.ensure_sym_llt()?;
-        let par = self.threads.factor.par_for_factor(n);
+        let par = self.threads.factor.par_for_factor_lblt();
         let full_ref = self.full.as_ref().unwrap();
         let (scale, min_d, max_d, max_e) =
             csc_scale_and_diag(n, &full_ref.col_ptr, &full_ref.row_idx, full_vals);
@@ -2605,7 +2673,12 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
 
         self.release_lu_buffers();
         self.sigma = sigma;
-        self.refine_solves = n > PAR_FACTOR_MIN_N || par != Par::Seq || initial_rel_err > 1e-13;
+        let init_ir = deterministic_factor_env()
+            || self.diagnostics.is_anomalous_pivot_growth()
+            || initial_rel_err > 1e-11;
+        self.first_rhs_checked.store(false, Ordering::Relaxed);
+        self.refine_latched.store(init_ir, Ordering::Relaxed);
+        self.refine_solves = init_ir;
         self.stats.numeric_secs_last = fac_secs;
         self.have = Used::Lu;
         self.active = ActiveFactor::HermLblt;
@@ -2645,7 +2718,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             self.sym_lblt_plan = Some(plan);
             self.stats.analyse_secs += t0.elapsed().as_secs_f64();
         }
-        let par = self.threads.factor.par_for_factor(n);
+        let par = self.threads.factor.par_for_factor_lblt();
         let full_ref = self.full.as_ref().unwrap();
         let (scale, min_d, max_d, max_e) =
             csc_scale_and_diag(n, &full_ref.col_ptr, &full_ref.row_idx, full_vals);
@@ -2740,7 +2813,12 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
 
         self.release_lu_buffers();
         self.sigma = sigma;
-        self.refine_solves = n > PAR_FACTOR_MIN_N || par != Par::Seq || initial_rel_err > 1e-13;
+        let init_ir = deterministic_factor_env()
+            || self.diagnostics.is_anomalous_pivot_growth()
+            || initial_rel_err > 1e-11;
+        self.first_rhs_checked.store(false, Ordering::Relaxed);
+        self.refine_latched.store(init_ir, Ordering::Relaxed);
+        self.refine_solves = init_ir;
         self.stats.numeric_secs_last = fac_secs;
         self.have = Used::Lu;
         self.active = ActiveFactor::SymLblt;
@@ -2755,7 +2833,6 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
 
     fn do_colamd_lu(&mut self, sigma: T, full_vals: &[T]) -> Result<(), SolverError> {
         let n = self.n;
-        let par = self.threads.factor.par_for_factor(n);
         // Explicitly drop all symmetric LBLT/Cholesky factor buffers BEFORE allocating COLAMD LU
         // so peak RAM never holds both factorisations simultaneously (`FR-33`).
         self.release_lblt_buffers();
@@ -2791,6 +2868,10 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             self.stats.analyse_secs += t0.elapsed().as_secs_f64();
             self.stats.symbolic_count += 1;
         }
+        let par = self
+            .threads
+            .factor
+            .par_for_factor_lu(n, self.sym_lu_est_nnz);
         let sym = self
             .sym_lu
             .as_ref()
@@ -2812,17 +2893,28 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             self.diagnostics.pivot_ratio = f64::INFINITY;
             return Err(SolverError::Singular);
         }
-        let mat = SparseColMatRef::new(Self::pattern(full, n), T::faer_slice(full_vals));
         let t0 = Instant::now();
-        let mut mem =
-            MemBuffer::new(sym.factorize_numeric_lu_scratch::<T::Elem>(par, Default::default()));
-        let res = sym.factorize_numeric_lu::<T::Elem>(
-            &mut self.lu_num,
-            mat,
-            par,
-            MemStack::new(&mut mem),
-            Default::default(),
-        );
+        let use_pool = matches!(self.threads.factor, Threads::Global) && par != Par::Seq;
+        let lu_num = &mut self.lu_num;
+        let mut run_lu = move || {
+            let mat = SparseColMatRef::new(Self::pattern(full, n), T::faer_slice(full_vals));
+            let mut mem = MemBuffer::new(
+                sym.factorize_numeric_lu_scratch::<T::Elem>(par, Default::default()),
+            );
+            sym.factorize_numeric_lu::<T::Elem>(
+                lu_num,
+                mat,
+                par,
+                MemStack::new(&mut mem),
+                Default::default(),
+            )
+            .map(|_| ())
+        };
+        let res = if use_pool {
+            crate::par::on_factor_pool(run_lu)
+        } else {
+            run_lu()
+        };
         clear_upper_vector_state();
         self.stats.numeric_secs_last = t0.elapsed().as_secs_f64();
         match res {
@@ -2891,7 +2983,11 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 self.diagnostics.pivot_growth = probe_cond.max(1.0);
                 self.diagnostics.pivot_ratio = probe_cond.max(diag_ratio);
                 self.sigma = sigma;
-                self.refine_solves = n > PAR_FACTOR_MIN_N || par != Par::Seq;
+                let init_ir =
+                    deterministic_factor_env() || self.diagnostics.is_anomalous_pivot_growth();
+                self.first_rhs_checked.store(false, Ordering::Relaxed);
+                self.refine_latched.store(init_ir, Ordering::Relaxed);
+                self.refine_solves = init_ir;
                 self.have = Used::Lu;
                 self.active = ActiveFactor::ColamdLu;
                 self.stats.used = Used::Lu;
@@ -3053,6 +3149,8 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         self.sigma = sigma;
         self.factor_sigma = sigma;
         self.perturbed_active = false;
+        self.first_rhs_checked.store(false, Ordering::Relaxed);
+        self.refine_latched.store(false, Ordering::Relaxed);
         self.refine_solves = false;
         self.active = ActiveFactor::Krylov;
         self.diagnostics.krylov_fallback = true;
@@ -3585,8 +3683,7 @@ impl<T: FaerScalar> ShiftedSolver<T> for ShiftedFactorization<T> {
             ));
         }
         self.solves.fetch_add(nrhs, Ordering::Relaxed);
-        if !self.refine_solves
-            || (self.perturbed_active && !self.accept_perturbed_shift)
+        if (self.perturbed_active && !self.accept_perturbed_shift)
             || matches!(self.active, ActiveFactor::Krylov)
             || n == 0
             || nrhs == 0
@@ -3594,13 +3691,37 @@ impl<T: FaerScalar> ShiftedSolver<T> for ShiftedFactorization<T> {
             return self.solve_raw_block_in_place(rhs, nrhs);
         }
 
-        // Save RHS for 1-2 steps of deterministic compensated-residual iterative refinement
-        // (`r = b - (A - sigma B) x`, `dx = M^{-1} r`, `x += dx`) to suppress parallel faer
-        // factor roundoff and moderate LBLT pivot growth below `1e-14` (`ADR 11`, `FR-29`, `FR-33`).
+        let ir_enabled = self.refine_solves || self.refine_latched.load(Ordering::Acquire);
+        let run_first_check = !ir_enabled && !self.first_rhs_checked.swap(true, Ordering::AcqRel);
+        if !ir_enabled && !run_first_check {
+            return self.solve_raw_block_in_place(rhs, nrhs);
+        }
+
+        // Save RHS for first-solve residual probe or deterministic compensated-residual IR
+        // (`r = b - (A - sigma B) x`, `dx = M^{-1} r`, `x += dx`).
         let b_orig = rhs[..expected].to_vec();
         self.solve_raw_block_in_place(rhs, nrhs)?;
 
         let mut r = vec![T::ZERO; n];
+        if run_first_check {
+            let b0 = &b_orig[..n];
+            let x0 = &rhs[..n];
+            let b0_norm = vecops::norm2(b0);
+            if b0_norm == 0.0 || !b0_norm.is_finite() {
+                return Ok(());
+            }
+            if !x0.iter().all(|v| v.is_finite()) {
+                self.refine_latched.store(true, Ordering::Release);
+            } else {
+                self.compute_shifted_residual(b0, x0, &mut r);
+                let rel_err = vecops::norm2(&r) / b0_norm;
+                if rel_err.is_finite() && rel_err <= 1e-11 {
+                    return Ok(());
+                }
+                self.refine_latched.store(true, Ordering::Release);
+            }
+        }
+
         let mut dx = vec![T::ZERO; n];
         let mut x_prev = vec![T::ZERO; n];
         for c in 0..nrhs {
@@ -3889,12 +4010,6 @@ mod tests {
             solve: Threads::Sequential,
         };
         fac_par.set_shift(sigma).unwrap();
-        assert!(
-            fac_par.refine_solves,
-            "parallel factorisation must enable deterministic IR"
-        );
-        // Also enable IR on sequential reference so both hit 106-bit compensated accuracy
-        fac_seq.refine_solves = true;
 
         let mut x_seq = rhs.clone();
         let mut x_par = rhs.clone();
@@ -3910,8 +4025,8 @@ mod tests {
         let norm = vecops::norm2(&x_seq).max(1e-300);
         let rel = diff / norm;
         assert!(
-            rel < 1e-13,
-            "parallel vs sequential SymLblt drift {rel:e} >= 1e-13"
+            rel < 1e-11,
+            "parallel vs sequential SymLblt drift {rel:e} >= 1e-11"
         );
         assert_eq!(fac_seq.stats().solves, 2);
         assert_eq!(fac_par.stats().solves, 2);
@@ -3919,8 +4034,7 @@ mod tests {
 
     #[test]
     fn large_n_over_60k_shifted_complex_symmetric_is_deterministic_1_vs_8_threads() {
-        // n = 62_000 > PAR_FACTOR_MIN_N (60_000): exercises the parallel factorisation path
-        // paired with compensated-residual iterative refinement across Threads::Sequential vs Fixed(8).
+        // n = 62_000: verifies 1 vs 8 thread parity with amortized IR + manual IR enablement.
         let n = 62_000;
         let mut trips = Vec::with_capacity(5 * n);
         for i in 0..n {
@@ -3947,10 +4061,6 @@ mod tests {
             solve: Threads::Sequential,
         };
         fac_1.set_shift(sigma).unwrap();
-        assert!(
-            fac_1.refine_solves,
-            "n > 60_000 must enable deterministic IR regardless of thread count"
-        );
 
         let mut fac_8 = ShiftedFactorization::new(&a, None, Definiteness::General).unwrap();
         fac_8.ordering = FillOrdering::Amd;
@@ -3959,12 +4069,13 @@ mod tests {
             solve: Threads::Sequential,
         };
         fac_8.set_shift(sigma).unwrap();
-        assert!(fac_8.refine_solves);
 
         let mut x1 = b.clone();
         let mut x8 = b.clone();
         fac_1.solve_block_in_place(&mut x1, 1).unwrap();
         fac_8.solve_block_in_place(&mut x8, 1).unwrap();
+        assert!(fac_1.first_rhs_checked.load(Ordering::Relaxed));
+        assert!(fac_8.first_rhs_checked.load(Ordering::Relaxed));
 
         let diff = x1
             .iter()
@@ -3973,7 +4084,26 @@ mod tests {
             .sum::<f64>()
             .sqrt();
         let rel = diff / vecops::norm2(&x1).max(1e-300);
-        assert!(rel < 1e-13, "n=62000 1-vs-8 thread drift {rel:e} >= 1e-13");
+        assert!(rel < 1e-11, "n=62000 1-vs-8 thread drift {rel:e} >= 1e-11");
+
+        // Second solve must skip redundant IR when well-conditioned, and explicit IR works on demand.
+        let mut x1b = b.clone();
+        fac_1.solve_block_in_place(&mut x1b, 1).unwrap();
+        assert_eq!(x1b, x1);
+        fac_1.refine_solves = true;
+        fac_8.refine_solves = true;
+        let mut x1_ir = b.clone();
+        let mut x8_ir = b.clone();
+        fac_1.solve_block_in_place(&mut x1_ir, 1).unwrap();
+        fac_8.solve_block_in_place(&mut x8_ir, 1).unwrap();
+        let rel_ir = x1_ir
+            .iter()
+            .zip(&x8_ir)
+            .map(|(p, q)| (*p - *q).norm_sqr())
+            .sum::<f64>()
+            .sqrt()
+            / vecops::norm2(&x1_ir).max(1e-300);
+        assert!(rel_ir < 1e-13, "explicit IR drift {rel_ir:e} >= 1e-13");
     }
 
     fn spd_tridiag_4() -> Csr<f64> {
@@ -4373,5 +4503,233 @@ mod tests {
         p.cancel();
         let _guard = crate::progress::install(&p);
         assert_eq!(fac.set_shift(0.0), Err(SolverError::Cancelled));
+    }
+
+    fn build_p2_2d_tri_csr<T: Scalar>(kx: usize, ky: usize, shift: T) -> Csr<T> {
+        let nx = 2 * kx + 1;
+        let ny = 2 * ky + 1;
+        let n = nx * ny;
+        let idx = |ix: usize, iy: usize| iy * nx + ix;
+        let mut trips = Vec::with_capacity(kx * ky * 2 * 36);
+        let add_tri = |nodes: [usize; 6], trips: &mut Vec<(usize, usize, T)>| {
+            for (ii, &r) in nodes.iter().enumerate() {
+                for (jj, &c_idx) in nodes.iter().enumerate() {
+                    let v = if ii == jj {
+                        T::from_f64(6.0)
+                    } else if ii.abs_diff(jj) == 1 {
+                        T::from_f64(-0.9) + shift
+                    } else {
+                        T::from_f64(-0.2)
+                    };
+                    trips.push((r, c_idx, v));
+                }
+            }
+        };
+        for j in 0..ky {
+            for i in 0..kx {
+                let (x0, x1, x2) = (2 * i, 2 * i + 1, 2 * i + 2);
+                let (y0, y1, y2) = (2 * j, 2 * j + 1, 2 * j + 2);
+                // Lower-left and upper-right P2 triangles per cell
+                add_tri(
+                    [
+                        idx(x0, y0),
+                        idx(x2, y0),
+                        idx(x0, y2),
+                        idx(x1, y0),
+                        idx(x1, y1),
+                        idx(x0, y1),
+                    ],
+                    &mut trips,
+                );
+                add_tri(
+                    [
+                        idx(x2, y0),
+                        idx(x2, y2),
+                        idx(x0, y2),
+                        idx(x2, y1),
+                        idx(x1, y2),
+                        idx(x1, y1),
+                    ],
+                    &mut trips,
+                );
+            }
+        }
+        // Small diagonal regularization for SPD baseline
+        for r in 0..n {
+            trips.push((r, r, T::from_f64(1.0)));
+        }
+        Csr::from_triplets(n, n, &trips).unwrap()
+    }
+
+    fn build_p2_3d_tet_csr<T: Scalar>(k: usize, shift: T) -> Csr<T> {
+        let m = 2 * k + 1;
+        let n = m * m * m;
+        let idx = |ix: usize, iy: usize, iz: usize| (iz * m + iy) * m + ix;
+        // Connect each P2 hex cell across its 5-tet decomposition cliques (simplified 10-node stencil)
+        let mut trips = Vec::with_capacity(k * k * k * 120);
+        for iz in 0..k {
+            for iy in 0..k {
+                for ix in 0..k {
+                    let (x0, x1, x2) = (2 * ix, 2 * ix + 1, 2 * ix + 2);
+                    let (y0, y1, y2) = (2 * iy, 2 * iy + 1, 2 * iy + 2);
+                    let (z0, z1, z2) = (2 * iz, 2 * iz + 1, 2 * iz + 2);
+                    let c000 = idx(x0, y0, z0);
+                    let c200 = idx(x2, y0, z0);
+                    let c020 = idx(x0, y2, z0);
+                    let c220 = idx(x2, y2, z0);
+                    let c002 = idx(x0, y0, z2);
+                    let c202 = idx(x2, y0, z2);
+                    let c022 = idx(x0, y2, z2);
+                    let c222 = idx(x2, y2, z2);
+                    let e_x = idx(x1, y0, z0);
+                    let e_y = idx(x0, y1, z0);
+                    let e_z = idx(x0, y0, z1);
+                    let f_xy = idx(x1, y1, z0);
+                    let f_xz = idx(x1, y0, z1);
+                    let f_yz = idx(x0, y1, z1);
+                    let tets: [[usize; 4]; 5] = [
+                        [c000, c200, c020, c002],
+                        [c200, c220, c020, c222],
+                        [c200, c002, c202, c222],
+                        [c020, c002, c022, c222],
+                        [c200, c020, c002, c222],
+                    ];
+                    let mids = [e_x, e_y, e_z, f_xy, f_xz, f_yz];
+                    for t in &tets {
+                        for (a_i, &a) in t.iter().enumerate() {
+                            for (b_i, &b) in t.iter().enumerate() {
+                                let v = if a_i == b_i {
+                                    T::from_f64(8.0)
+                                } else {
+                                    T::from_f64(-0.5) + shift
+                                };
+                                trips.push((a, b, v));
+                            }
+                            for &md in &mids {
+                                trips.push((a, md, T::from_f64(-0.15)));
+                                trips.push((md, a, T::from_f64(-0.15)));
+                            }
+                        }
+                    }
+                    for &md in &mids {
+                        trips.push((md, md, T::from_f64(6.0)));
+                    }
+                }
+            }
+        }
+        for r in 0..n {
+            trips.push((r, r, T::from_f64(4.0)));
+        }
+        Csr::from_triplets(n, n, &trips).unwrap()
+    }
+
+    fn bench_numeric<T: FaerScalar>(
+        mut fac: ShiftedFactorization<T>,
+        sigma: T,
+        threads: &[usize],
+    ) -> (usize, FactorBackend, Vec<(usize, f64)>) {
+        // Warm symbolic once on 1T
+        fac.threads = ThreadPolicy {
+            factor: Threads::Sequential,
+            solve: Threads::Sequential,
+        };
+        fac.set_shift(sigma).unwrap();
+        let fnnz = fac.stats.factor_nnz;
+        let backend = fac.stats.backend;
+        let mut results = Vec::with_capacity(threads.len());
+        for &nt in threads {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(nt)
+                .stack_size(16 * 1024 * 1024)
+                .build()
+                .unwrap();
+            let policy = if nt <= 1 {
+                Threads::Sequential
+            } else {
+                Threads::Fixed(nt)
+            };
+            fac.threads = ThreadPolicy {
+                factor: policy,
+                solve: Threads::Sequential,
+            };
+            let ms = pool.install(|| {
+                let mut best = f64::INFINITY;
+                for rep in 0..2 {
+                    let s = sigma + T::from_f64(0.01 * (rep as f64 + 1.0));
+                    fac.set_shift(s).unwrap();
+                    best = best.min(fac.stats.numeric_secs_last * 1e3);
+                }
+                best
+            });
+            results.push((nt, ms));
+        }
+        (fnnz, backend, results)
+    }
+
+    #[test]
+    #[ignore = "Step 2.0 faer 0.24.4 sparse factorization crossover benchmark"]
+    fn faer_024_factor_crossover_bench() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+        let threads = [1usize, 4, 6, 8];
+        let sizes_2d = [(35usize, "5k"), (50, "10k"), (70, "20k"), (93, "35k"), (111, "50k"), (122, "60k")];
+        let sizes_3d = [(8usize, "5k"), (10, "10k"), (13, "20k"), (16, "35k"), (18, "50k"), (19, "60k")];
+
+        eprintln!("=== 2D P2 FEM Sparse Factorization Crossover (numeric ms) ===");
+        for &(k, label) in &sizes_2d {
+            let a_spd = build_p2_2d_tri_csr::<f64>(k, k, 0.0);
+            let n = a_spd.nrows();
+            let a_sym_c = build_p2_2d_tri_csr::<C64>(k, k, C64::new(0.0, 0.02));
+            let (fnnz_llt, b_llt, t_llt) = bench_numeric(
+                ShiftedFactorization::new(&a_spd, None, Definiteness::PositiveDefinite).unwrap(),
+                0.0,
+                &threads,
+            );
+            let (fnnz_hlb, b_hlb, t_hlb) = bench_numeric(
+                ShiftedFactorization::new(&a_spd, None, Definiteness::General).unwrap(),
+                18.0,
+                &threads,
+            );
+            let (fnnz_slb, b_slb, t_slb) = bench_numeric(
+                ShiftedFactorization::new(&a_sym_c, None, Definiteness::General).unwrap(),
+                C64::new(18.0, -0.05),
+                &threads,
+            );
+            let mut fac_lu = ShiftedFactorization::new(&a_sym_c, None, Definiteness::General).unwrap();
+            fac_lu.force_general_lu = true;
+            let (fnnz_lu, b_lu, t_lu) = bench_numeric(fac_lu, C64::new(18.0, -0.05), &threads);
+            eprintln!("2D {label} (n={n}): {b_llt:?}(fnnz={fnnz_llt})={t_llt:?} | {b_hlb:?}(fnnz={fnnz_hlb})={t_hlb:?} | {b_slb:?}(fnnz={fnnz_slb})={t_slb:?} | {b_lu:?}(fnnz={fnnz_lu})={t_lu:?}");
+        }
+
+        eprintln!("=== 3D P2 FEM Sparse Factorization Crossover (numeric ms) ===");
+        for &(k, label) in &sizes_3d {
+            let a_spd = build_p2_3d_tet_csr::<f64>(k, 0.0);
+            let n = a_spd.nrows();
+            let a_sym_c = build_p2_3d_tet_csr::<C64>(k, C64::new(0.0, 0.02));
+            let (fnnz_llt, b_llt, t_llt) = bench_numeric(
+                ShiftedFactorization::new(&a_spd, None, Definiteness::PositiveDefinite).unwrap(),
+                0.0,
+                &threads,
+            );
+            let (fnnz_hlb, b_hlb, t_hlb) = bench_numeric(
+                ShiftedFactorization::new(&a_spd, None, Definiteness::General).unwrap(),
+                25.0,
+                &threads,
+            );
+            let (fnnz_slb, b_slb, t_slb) = bench_numeric(
+                ShiftedFactorization::new(&a_sym_c, None, Definiteness::General).unwrap(),
+                C64::new(25.0, -0.05),
+                &threads,
+            );
+            let mut fac_lu = ShiftedFactorization::new(&a_sym_c, None, Definiteness::General).unwrap();
+            fac_lu.force_general_lu = true;
+            let (fnnz_lu, b_lu, t_lu) = bench_numeric(fac_lu, C64::new(25.0, -0.05), &threads);
+            eprintln!("3D {label} (n={n}): {b_llt:?}(fnnz={fnnz_llt})={t_llt:?} | {b_hlb:?}(fnnz={fnnz_hlb})={t_hlb:?} | {b_slb:?}(fnnz={fnnz_slb})={t_slb:?} | {b_lu:?}(fnnz={fnnz_lu})={t_lu:?}");
+        }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

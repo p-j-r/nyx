@@ -1630,8 +1630,8 @@ pub fn assemble_modes_complex_mixed(
         r
     };
     for ci in 0..nc {
-        eps_loc.push(perm_loc(&mats.eps_0[ci]));
-        mui_loc.push(perm_loc(&mats.mu_inv_0[ci]));
+        eps_loc.push(perm_loc(mats.eps_0.get_cell(&mesh.cell_labels, ci)));
+        mui_loc.push(perm_loc(mats.mu_inv_0.get_cell(&mesh.cell_labels, ci)));
     }
     let is_non_symmetric = mats.is_non_symmetric || problem.sheet_2d.iter().any(Sheet2dBc::is_non_symmetric);
 
@@ -1937,9 +1937,9 @@ pub(crate) fn compute_waveguide_2d_metrics_mixed(
         let nl = pd.len();
         gn.resize(nl, [0.0; 2]);
 
-        let er = &mats.eps_phys_re[ci];
-        let de = &mats.d_omega_eps[ci];
-        let mur = mats.mur_phys[ci];
+        let er = mats.eps_phys_re.get_cell(&mesh.cell_labels, ci);
+        let de = mats.d_omega_eps.get_cell(&mesh.cell_labels, ci);
+        let mur = *mats.mur_phys.get_cell(&mesh.cell_labels, ci);
         let inv_om_mu = 1.0 / (omega * MU0 * mur);
         let d_idx = cell_dom_idx[ci];
 

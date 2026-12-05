@@ -250,6 +250,7 @@ fn build_dgtd_problem(backend: TdBackend, stepper: DgtdTimeStepper, flux: DgtdFl
         precision: Default::default(),
         nonlinear: false,
         gpu_min_dofs: 50_000,
+        record_volume_dft: true,
     };
 
     let mut problem = Problem::new(Study::Dgtd(cfg), 1);
@@ -504,6 +505,8 @@ fn dgtd_gpu_vs_cpu_lserk4_and_rk4_parity_and_fallbacks() {
         );
 
         // 2. Nodal DFT parity (< 1e-4 relative in f32)
+        assert!(!sol_cpu.dft_e.is_empty(), "expected populated CPU volumetric dft_e when record_volume_dft=true");
+        assert!(!sol_gpu.dft_e.is_empty(), "expected populated GPU volumetric dft_e when record_volume_dft=true");
         let mut dft_norm2 = 0.0f64;
         let mut dft_diff2 = 0.0f64;
         for fi in 0..sol_cpu.dft_e.len() {

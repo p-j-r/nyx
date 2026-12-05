@@ -29,4 +29,4 @@ decisions:
 - `material_fetch` enforces HTTPS allowlist and zero redirects (refused in Monty scripts).
 
 ## Known Limits
-- Legacy `DomainTable<T>` (`femcore::props`) has zero external callers today (heavy 3D assemblers still allocate per-cell property vectors until Phase 2).
+- `DomainTable<T>` (`femcore::props`) drives heavy 3D `nyx-sms` and `nyx-ems` assemblers directly; remaining lightweight/2D callers can adopt `DomainTable` opportunistically as needed.

@@ -26,11 +26,16 @@
 use femcore::fem::free_dofs;
 use femcore::linalg::amg::{Amg, AmgF32, AmgOptions, SmootherKind};
 use femcore::linalg::ams::{Ams, AmsF32, AmsFgmresOptions, AmsFgmresSolver, AmsOptions};
-use femcore::linalg::csr::{Csr, CsrError};
+use femcore::linalg::csr::Csr;
+#[cfg(feature = "gpu-linalg")]
+use femcore::linalg::csr::CsrError;
+#[cfg(feature = "gpu-linalg")]
 use femcore::linalg::device::{cg_vec, fgmres_vec, tree_reduce_sum, CpuVec, Csr64, SellCSigma, Vector};
 use femcore::linalg::driver::DirectSolver;
 use femcore::linalg::gpu::{gpu_available, probe_gpu_device};
-use femcore::linalg::ksp::{Cg, CgNorm, CgOptions, GmresOptions, Orthogonalization, PcSide, Tolerances};
+use femcore::linalg::ksp::{Cg, CgNorm, CgOptions, Tolerances};
+#[cfg(feature = "gpu-linalg")]
+use femcore::linalg::ksp::{GmresOptions, Orthogonalization, PcSide};
 use femcore::linalg::maxwell::nedelec_cube;
 use femcore::linalg::scalar::{Scalar, C64};
 use femcore::linalg::vecops;
@@ -46,6 +51,7 @@ fn call(e: &mut Engine, cmd: &str, args: Value) -> Value {
     e.call(cmd, &args).unwrap_or_else(|err| panic!("{cmd}({args}) failed: {err}"))
 }
 
+#[cfg(feature = "gpu-linalg")]
 fn assert_f64_bits_eq(a: &[f64], b: &[f64], ctx: &str) {
     assert_eq!(a.len(), b.len(), "{ctx}: slice length mismatch ({} vs {})", a.len(), b.len());
     for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
@@ -406,27 +412,58 @@ fn fem_dfs_and_ems_csr64_sell_c_sigma_chebyshev_and_mixed_amg_parity() {
     let u_ref = direct.solve(&rhs_free);
     assert!(true_rel_residual(&k_ff, &u_ref, &rhs_free) < 1e-12);
 
-    // 2. Csr64<f64> lossless conversion + > u32::MAX indexing + 0-ULP SpMV parity
-    let k64 = Csr64::from(&k_ff);
-    assert!(!k64.exceeds_u32_limits());
-    let k_back = Csr::try_from(&k64).expect("Csr64 -> Csr roundtrip");
-    assert_eq!(k_ff, k_back);
+    // 2. Sparse format and mixed-precision iterative FEM parity (device abstraction requires `gpu-linalg`)
+    #[cfg(feature = "gpu-linalg")]
+    {
+        let k64 = Csr64::from(&k_ff);
+        assert!(!k64.exceeds_u32_limits());
+        let k_back = Csr::try_from(&k64).expect("Csr64 -> Csr roundtrip");
+        assert_eq!(k_ff, k_back);
 
-    let huge_col = (u32::MAX as u64) + 2_048;
-    let huge_csr = Csr64::from_triplets64(2, huge_col + 8, &[(0, 3, 1.5), (1, huge_col, -2.25)]).expect("Csr64 > 4B");
-    assert!(huge_csr.exceeds_u32_limits());
-    assert_eq!(Csr::try_from(&huge_csr), Err(CsrError::DimensionTooLarge));
+        let huge_col = (u32::MAX as u64) + 2_048;
+        let huge_csr =
+            Csr64::from_triplets64(2, huge_col + 8, &[(0, 3, 1.5), (1, huge_col, -2.25)]).expect("Csr64 > 4B");
+        assert!(huge_csr.exceeds_u32_limits());
+        assert_eq!(Csr::try_from(&huge_csr), Err(CsrError::DimensionTooLarge));
 
-    // 3. SellCSigma<f64> (C = 32, sigma = 128) 0-ULP SpMV parity against Csr<f64> and Csr64<f64>
-    let sell = SellCSigma::from_csr(&k_ff).expect("SellCSigma::from_csr");
-    let (mut y_csr, mut y_csr64, mut y_sell) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-    k_ff.spmv(&u_ref, &mut y_csr);
-    k64.spmv_checked(&u_ref, &mut y_csr64).expect("Csr64 spmv_checked");
-    sell.spmv(&u_ref, &mut y_sell);
-    assert_f64_bits_eq(&y_csr, &y_csr64, "Csr64 vs Csr FEM SpMV");
-    assert_f64_bits_eq(&y_csr, &y_sell, "SellCSigma vs Csr FEM SpMV");
+        let sell = SellCSigma::from_csr(&k_ff).expect("SellCSigma::from_csr");
+        let (mut y_csr, mut y_csr64, mut y_sell) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        k_ff.spmv(&u_ref, &mut y_csr);
+        k64.spmv_checked(&u_ref, &mut y_csr64).expect("Csr64 spmv_checked");
+        sell.spmv(&u_ref, &mut y_sell);
+        assert_f64_bits_eq(&y_csr, &y_csr64, "Csr64 vs Csr FEM SpMV");
+        assert_f64_bits_eq(&y_csr, &y_sell, "SellCSigma vs Csr FEM SpMV");
 
-    // 4. Parallel Chebyshev Amg<f64> + mixed-precision AmgF32 over SellCSigma<f64>
+        let b_vec = CpuVec::new(rhs_free.clone());
+        let mut u_cheb = CpuVec::zeros(n);
+        let amg_cheb_dev =
+            Amg::new(&k_ff, AmgOptions { smoother: SmootherKind::Chebyshev { degree: 3 }, ..Default::default() })
+                .expect("Chebyshev Amg<f64>");
+        let cg_dev_opts = CgOptions {
+            tol: Tolerances { rtol: 1e-11, max_it: 150, ..Default::default() },
+            norm: CgNorm::Unpreconditioned,
+            ..Default::default()
+        };
+        let info_cheb = cg_vec(&sell, &amg_cheb_dev, &b_vec, &mut u_cheb, &cg_dev_opts);
+        assert!(info_cheb.reason.is_converged() && info_cheb.iterations <= 40, "{info_cheb:?}");
+        assert!(true_rel_residual(&k_ff, u_cheb.as_slice(), &rhs_free) < 1e-10);
+
+        let amg_f32_dev = AmgF32::new_chebyshev(&k_ff, 3).expect("Chebyshev AmgF32");
+        let mut u_mixed_fg = CpuVec::zeros(n);
+        let fg_opts = GmresOptions {
+            tol: Tolerances { rtol: 1e-11, max_it: 120, ..Default::default() },
+            restart: 30,
+            side: PcSide::Right,
+            flexible: true,
+            orthog: Orthogonalization::ClassicalGramSchmidtIfNeeded,
+            ..Default::default()
+        };
+        let info_fg = fgmres_vec(&sell, &amg_f32_dev, &b_vec, &mut u_mixed_fg, &fg_opts);
+        assert!(info_fg.reason.is_converged(), "{info_fg:?}");
+        assert!(true_rel_residual(&k_ff, u_mixed_fg.as_slice(), &rhs_free) < 1e-10);
+    }
+
+    // 4. Parallel Chebyshev Amg<f64> + mixed-precision AmgF32
     let amg_cheb =
         Amg::new(&k_ff, AmgOptions { smoother: SmootherKind::Chebyshev { degree: 3 }, ..Default::default() })
             .expect("Chebyshev Amg<f64>");
@@ -437,29 +474,15 @@ fn fem_dfs_and_ems_csr64_sell_c_sigma_chebyshev_and_mixed_amg_parity() {
         norm: CgNorm::Unpreconditioned,
         ..Default::default()
     };
-    let b_vec = CpuVec::new(rhs_free.clone());
-    let mut u_cheb = CpuVec::zeros(n);
-    let info_cheb = cg_vec(&sell, &amg_cheb, &b_vec, &mut u_cheb, &cg_opts);
-    assert!(info_cheb.reason.is_converged() && info_cheb.iterations <= 40, "{info_cheb:?}");
-    assert!(true_rel_residual(&k_ff, u_cheb.as_slice(), &rhs_free) < 1e-10);
+    let mut u_cheb_host = vec![0.0; n];
+    let info_cheb_host = Cg::new(cg_opts.clone()).solve(&k_ff, &amg_cheb, &rhs_free, &mut u_cheb_host);
+    assert!(info_cheb_host.reason.is_converged() && info_cheb_host.iterations <= 40, "{info_cheb_host:?}");
+    assert!(true_rel_residual(&k_ff, &u_cheb_host, &rhs_free) < 1e-10);
 
     let mut u_mixed_pcg = vec![0.0; n];
     let info_mixed = Cg::new(cg_opts).solve(&k_ff, &amg_f32, &rhs_free, &mut u_mixed_pcg);
     assert!(info_mixed.reason.is_converged() && info_mixed.iterations <= 42, "{info_mixed:?}");
     assert!(true_rel_residual(&k_ff, &u_mixed_pcg, &rhs_free) < 1e-10);
-
-    let mut u_mixed_fg = CpuVec::zeros(n);
-    let fg_opts = GmresOptions {
-        tol: Tolerances { rtol: 1e-11, max_it: 120, ..Default::default() },
-        restart: 30,
-        side: PcSide::Right,
-        flexible: true,
-        orthog: Orthogonalization::ClassicalGramSchmidtIfNeeded,
-        ..Default::default()
-    };
-    let info_fg = fgmres_vec(&sell, &amg_f32, &b_vec, &mut u_mixed_fg, &fg_opts);
-    assert!(info_fg.reason.is_converged(), "{info_fg:?}");
-    assert!(true_rel_residual(&k_ff, u_mixed_fg.as_slice(), &rhs_free) < 1e-10);
 
     let mut diff_sq = 0.0f64;
     for (&u_m, &u_r) in u_mixed_pcg.iter().zip(&u_ref) {
@@ -524,25 +547,33 @@ fn run_phase4_determinism_payload() -> String {
     call(&mut e_dgtd, "solve_run", json!({}));
     bits.extend(collect_solve_result_bits(e_dgtd.result("ems").expect("det dgtd").0));
 
-    // 3. 3D FEM stiffness + SellCSigma + Csr64 + Chebyshev AmgF32 + cg_vec + tree_reduce_sum
+    // 3. 3D FEM stiffness + Chebyshev AmgF32 (+ SellCSigma + Csr64 + cg_vec under `gpu-linalg`)
     let (k_ff, rhs_free) = assemble_3d_dfs_capacitor_free_system(0.22, 6);
-    let sell = SellCSigma::from_csr(&k_ff).expect("det sell");
-    let k64 = Csr64::from(&k_ff);
     let amg_f32 = AmgF32::new_chebyshev(&k_ff, 3).expect("det amg_f32");
-    let mut u = CpuVec::zeros(k_ff.nrows());
     let opts = CgOptions {
         tol: Tolerances { rtol: 1e-10, max_it: 120, ..Default::default() },
         norm: CgNorm::Unpreconditioned,
         ..Default::default()
     };
-    let info = cg_vec(&sell, &amg_f32, &CpuVec::new(rhs_free), &mut u, &opts);
-    bits.push(info.iterations as u64);
-    bits.push(tree_reduce_sum(u.as_slice()).to_bits());
-    bits.push(u.norm2_sq().to_bits());
+    let mut u_host = vec![0.0; k_ff.nrows()];
+    let info_host = Cg::new(opts.clone()).solve(&k_ff, &amg_f32, &rhs_free, &mut u_host);
+    bits.push(info_host.iterations as u64);
+    bits.extend(u_host.iter().map(|v| v.to_bits()));
 
-    let mut y64 = vec![0.0; k_ff.nrows()];
-    k64.spmv_checked(u.as_slice(), &mut y64).expect("det spmv64");
-    bits.push(tree_reduce_sum(&y64).to_bits());
+    #[cfg(feature = "gpu-linalg")]
+    {
+        let sell = SellCSigma::from_csr(&k_ff).expect("det sell");
+        let k64 = Csr64::from(&k_ff);
+        let mut u = CpuVec::zeros(k_ff.nrows());
+        let info = cg_vec(&sell, &amg_f32, &CpuVec::new(rhs_free), &mut u, &opts);
+        bits.push(info.iterations as u64);
+        bits.push(tree_reduce_sum(u.as_slice()).to_bits());
+        bits.push(u.norm2_sq().to_bits());
+
+        let mut y64 = vec![0.0; k_ff.nrows()];
+        k64.spmv_checked(u.as_slice(), &mut y64).expect("det spmv64");
+        bits.push(tree_reduce_sum(&y64).to_bits());
+    }
 
     canonical_json(&json!({ "bits": bits })).to_string()
 }
@@ -583,7 +614,9 @@ fn phase4_subprocess_nyx_threads_1_vs_8_determinism() {
 #[cfg(feature = "gpu")]
 mod gpu_integration {
     use super::*;
-    use femcore::linalg::gpu::{GpuAmgF32, GpuContext, GpuSellCSigmaF32, GpuVecF32};
+    use femcore::linalg::gpu::GpuContext;
+    #[cfg(feature = "gpu-linalg")]
+    use femcore::linalg::gpu::{GpuAmgF32, GpuSellCSigmaF32, GpuVecF32};
     use nyx_ems::fdtd::gpu::EmsGpuContext;
     use nyx_physics::check_result_finite;
 
@@ -656,45 +689,49 @@ mod gpu_integration {
         assert!((flx_d2 / flx_n2.max(1e-30)).sqrt() < 1e-4, "FDTD FluxMonitor GPU vs CPU mismatch");
 
         // 3. Interleaved `GpuAmgF32` + `GpuSellCSigmaF32` + outer `f64` PCG on the SAME `shared_ctx`
-        let (k_ff, rhs_free) = assemble_3d_dfs_capacitor_free_system(0.17, 7);
-        let n_fem = k_ff.nrows();
-        assert!(n_fem >= 4_000, "expected >= 4,000 3D P2 FEM free DOFs, got {n_fem}");
+        #[cfg(feature = "gpu-linalg")]
+        let gpu_amg_opt = {
+            let (k_ff, rhs_free) = assemble_3d_dfs_capacitor_free_system(0.17, 7);
+            let n_fem = k_ff.nrows();
+            assert!(n_fem >= 4_000, "expected >= 4,000 3D P2 FEM free DOFs, got {n_fem}");
 
-        let direct = DirectSolver::new(&k_ff, true).expect("DirectSolver FEM reference");
-        let u_direct = direct.solve(&rhs_free);
+            let direct = DirectSolver::new(&k_ff, true).expect("DirectSolver FEM reference");
+            let u_direct = direct.solve(&rhs_free);
 
-        let gpu_amg = GpuAmgF32::new_chebyshev(&shared_ctx, &k_ff, 3).expect("GpuAmgF32 on shared_ctx");
-        assert!(gpu_amg.context().wgpu_device() == &ems_ctx.device);
-        let gpu_sell = GpuSellCSigmaF32::from_csr(&shared_ctx, &k_ff).expect("GpuSellCSigmaF32 on shared_ctx");
+            let gpu_amg = GpuAmgF32::new_chebyshev(&shared_ctx, &k_ff, 3).expect("GpuAmgF32 on shared_ctx");
+            assert!(gpu_amg.context().wgpu_device() == &ems_ctx.device);
+            let gpu_sell = GpuSellCSigmaF32::from_csr(&shared_ctx, &k_ff).expect("GpuSellCSigmaF32 on shared_ctx");
 
-        let cg_opts = CgOptions {
-            tol: Tolerances { rtol: 1e-10, max_it: 150, ..Default::default() },
-            norm: CgNorm::Unpreconditioned,
-            record_history: true,
-            ..Default::default()
+            let cg_opts = CgOptions {
+                tol: Tolerances { rtol: 1e-10, max_it: 150, ..Default::default() },
+                norm: CgNorm::Unpreconditioned,
+                record_history: true,
+                ..Default::default()
+            };
+            let mut u_gpu_pcg1 = vec![0.0; n_fem];
+            let info_pcg1 = Cg::new(cg_opts.clone()).solve(&k_ff, &gpu_amg, &rhs_free, &mut u_gpu_pcg1);
+            assert!(info_pcg1.reason.is_converged() && info_pcg1.iterations <= 45, "{info_pcg1:?}");
+            let rel_res_pcg = true_rel_residual(&k_ff, &u_gpu_pcg1, &rhs_free);
+            assert!(rel_res_pcg < 1e-9, "GpuAmgF32 + f64 PCG FEM residual {rel_res_pcg:e}");
+
+            let err_vs_direct = u_gpu_pcg1.iter().zip(&u_direct).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()
+                / vecops::norm2(&u_direct);
+            assert!(err_vs_direct < 1e-8, "GpuAmgF32 + f64 PCG vs Cholesky FEM error {err_vs_direct:e}");
+
+            // Also run device-resident `cg_vec<GpuVecF32>` on the shared device
+            let b_dev = GpuVecF32::from_f64_slice(&shared_ctx, &rhs_free);
+            let mut x_dev = GpuVecF32::zeros(&shared_ctx, n_fem);
+            let dev_info = cg_vec(
+                &gpu_sell,
+                &gpu_amg,
+                &b_dev,
+                &mut x_dev,
+                &CgOptions { tol: Tolerances { rtol: 1e-5, max_it: 80, ..Default::default() }, ..Default::default() },
+            );
+            assert!(dev_info.reason.is_converged(), "{dev_info:?}");
+            assert!(true_rel_residual(&k_ff, &x_dev.to_host(), &rhs_free) < 1e-4);
+            (k_ff, rhs_free, n_fem, cg_opts, gpu_amg, info_pcg1, u_gpu_pcg1)
         };
-        let mut u_gpu_pcg1 = vec![0.0; n_fem];
-        let info_pcg1 = Cg::new(cg_opts.clone()).solve(&k_ff, &gpu_amg, &rhs_free, &mut u_gpu_pcg1);
-        assert!(info_pcg1.reason.is_converged() && info_pcg1.iterations <= 45, "{info_pcg1:?}");
-        let rel_res_pcg = true_rel_residual(&k_ff, &u_gpu_pcg1, &rhs_free);
-        assert!(rel_res_pcg < 1e-9, "GpuAmgF32 + f64 PCG FEM residual {rel_res_pcg:e}");
-
-        let err_vs_direct = u_gpu_pcg1.iter().zip(&u_direct).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()
-            / vecops::norm2(&u_direct);
-        assert!(err_vs_direct < 1e-8, "GpuAmgF32 + f64 PCG vs Cholesky FEM error {err_vs_direct:e}");
-
-        // Also run device-resident `cg_vec<GpuVecF32>` on the shared device
-        let b_dev = GpuVecF32::from_f64_slice(&shared_ctx, &rhs_free);
-        let mut x_dev = GpuVecF32::zeros(&shared_ctx, n_fem);
-        let dev_info = cg_vec(
-            &gpu_sell,
-            &gpu_amg,
-            &b_dev,
-            &mut x_dev,
-            &CgOptions { tol: Tolerances { rtol: 1e-5, max_it: 80, ..Default::default() }, ..Default::default() },
-        );
-        assert!(dev_info.reason.is_converged(), "{dev_info:?}");
-        assert!(true_rel_residual(&k_ff, &x_dev.to_host(), &rhs_free) < 1e-4);
 
         // 4. End-to-end `Engine` solving `Study::Dgtd` with `backend = "gpu"` vs `backend = "cpu"` on shared context
         let mut e_dgtd_cpu = build_engine_dgtd("cpu", "lserk4", 1, 4.5e-15);
@@ -754,11 +791,15 @@ mod gpu_integration {
             "Repeated Engine DGTD GPU execution on shared GpuContext must be 0-ULP deterministic"
         );
 
-        let mut u_gpu_pcg2 = vec![0.0; n_fem];
-        let info_pcg2 = Cg::new(cg_opts).solve(&k_ff, &gpu_amg, &rhs_free, &mut u_gpu_pcg2);
-        assert_eq!(info_pcg1.iterations, info_pcg2.iterations);
-        assert_f64_bits_eq(&info_pcg1.history, &info_pcg2.history, "GpuAmgF32 PCG history determinism");
-        assert_f64_bits_eq(&u_gpu_pcg1, &u_gpu_pcg2, "GpuAmgF32 PCG solution 0-ULP determinism");
+        #[cfg(feature = "gpu-linalg")]
+        {
+            let (k_ff, rhs_free, n_fem, cg_opts, gpu_amg, info_pcg1, u_gpu_pcg1) = gpu_amg_opt;
+            let mut u_gpu_pcg2 = vec![0.0; n_fem];
+            let info_pcg2 = Cg::new(cg_opts).solve(&k_ff, &gpu_amg, &rhs_free, &mut u_gpu_pcg2);
+            assert_eq!(info_pcg1.iterations, info_pcg2.iterations);
+            assert_f64_bits_eq(&info_pcg1.history, &info_pcg2.history, "GpuAmgF32 PCG history determinism");
+            assert_f64_bits_eq(&u_gpu_pcg1, &u_gpu_pcg2, "GpuAmgF32 PCG solution 0-ULP determinism");
+        }
 
         // 6. Auto-skip `[nonlinear]` by default (`nonlinear = false`) and GPU nonlinear execution (`nonlinear = true`) on silicon_nitride
         let mut e_sin_lin = build_engine_dgtd("gpu", "lserk4", 1, 2.0e-15);

@@ -12,6 +12,13 @@
             "null"
           ]
         },
+        "determinism_mode": {
+          "enum": [
+            "same_threads",
+            "strict_0ulp"
+          ],
+          "type": "string"
+        },
         "git_commit": {
           "type": [
             "string",
@@ -62,7 +69,8 @@
         "os",
         "arch",
         "nyx_threads",
-        "nyx_factor_threads"
+        "nyx_factor_threads",
+        "determinism_mode"
       ],
       "type": "object"
     },

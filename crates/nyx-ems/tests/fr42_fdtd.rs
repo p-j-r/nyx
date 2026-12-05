@@ -1209,6 +1209,90 @@ fn fdtd_solve_is_bitwise_identical_across_thread_counts() {
     assert_eq!(b1, b8, "3D FDTD fields/monitors differed between NYX_THREADS=1 and NYX_THREADS=8");
 }
 
+#[test]
+fn fdtd_cpml_3d_parallel_is_bitwise_identical_across_thread_counts() {
+    let run_cpml = || -> Vec<f64> {
+        let sm = kuhn_3d_mesh([-0.5e-6; 3], [0.5e-6; 3], [2, 2, 2], |_| 1);
+        let mesh = Mesh::from_solver_mesh(&sm).unwrap();
+        let v44: Vec<f64> = (0..=44).map(|i| -0.5e-6 + 1.0e-6 * (i as f64) / 44.0).collect();
+        let f0 = C0 / 1.50e-6;
+        let mut cfg = FdtdStudyConfig {
+            max_steps: 40,
+            shutoff_energy_ratio: 0.0,
+            boundaries: FdtdBoundaries { faces: std::array::from_fn(|_| FdtdBcFace::default_cpml(6)) },
+            ..Default::default()
+        };
+        cfg.grid.explicit_vertices = Some([v44.clone(), v44.clone(), v44]);
+        cfg.sources.push(FdtdSourceSpec::PointDipole {
+            name: "cpml_dip".into(),
+            position: [0.0; 3],
+            component: 2,
+            magnetic: false,
+            waveform: FdtdWaveform::GaussianPulse {
+                f0_hz: f0,
+                fwidth_hz: 0.30 * f0,
+                amplitude: 1.0,
+                phase_rad: 0.0,
+                peak_offset_sigma: 4.0,
+            },
+        });
+        cfg.monitors.push(FdtdMonitorSpec::FluxMonitor {
+            name: "cpml_flux".into(),
+            axis: 1,
+            position_m: 0.15e-6,
+            normal_sign: 1.0,
+            window_lo: None,
+            window_hi: None,
+            freqs_hz: vec![0.9 * f0, f0, 1.1 * f0],
+        });
+        let mut prob = Problem::new(Study::Fdtd(Box::new(cfg)), 1);
+        prob.materials.set(1, "eps_r", 1.5);
+        let asm = nyx_ems::assemble_fdtd(&mesh, &prob).expect("assemble 3D CPML FDTD");
+        let t0 = std::time::Instant::now();
+        let sol = nyx_ems::solve_fdtd(&asm).expect("solve 3D CPML FDTD");
+        eprintln!(
+            "3D CPML FDTD (44x44x44, 40 steps, threads={}) elapsed: {:.3} ms",
+            femcore::par::threads(),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        let md = FdtdMonitorData::of(&nyx_ems::fdtd_fields(&asm, &sol).unwrap()).unwrap();
+        let mut out = md.flux_monitors[0].raw_flux_w_s2.clone();
+        out.extend_from_slice(&sol.fields_re.ex.as_slice()[..asm.grid.slab_len()]);
+        out
+    };
+
+    if let Ok(out_path) = std::env::var("NYX_CPML_DET_OUT") {
+        let vals = run_cpml();
+        let mut bytes = Vec::with_capacity(8 * vals.len());
+        for v in vals {
+            bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        std::fs::write(out_path, bytes).expect("write cpml determinism payload");
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current test binary");
+    let run_child = |nt: &str| -> Vec<u8> {
+        let out_path = std::env::temp_dir().join(format!("nyx-cpml-det-{}-t{nt}.bin", std::process::id()));
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", "fdtd_cpml_3d_parallel_is_bitwise_identical_across_thread_counts", "--nocapture"])
+            .env("NYX_THREADS", nt)
+            .env("NYX_CPML_DET_OUT", &out_path)
+            .output()
+            .expect("spawn CPML determinism subprocess");
+        assert!(out.status.success(), "child NYX_THREADS={nt} failed: {}", String::from_utf8_lossy(&out.stderr));
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        let bytes = std::fs::read(&out_path).expect("read child bytes");
+        let _ = std::fs::remove_file(&out_path);
+        bytes
+    };
+
+    let b1 = run_child("1");
+    let b4 = run_child("4");
+    assert!(!b1.is_empty());
+    assert_eq!(b1, b4, "3D CPML FDTD differed between NYX_THREADS=1 and NYX_THREADS=4");
+}
+
 fn run_determinism_3d_workload() -> Vec<f64> {
     // `28 x 28 x 28` grid (`slab_len = 29^3 = 24_389 > 16_384` and `nx = 28 >= 8`) with non-CPML PEC/Periodic faces
     // so `femcore::par::for_chunks_mut` and `femcore::par::sum_range` multi-threaded paths execute actively!

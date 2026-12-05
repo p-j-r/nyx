@@ -19,20 +19,22 @@
 //! full-space residual certification across all sweep frequencies.
 
 use crate::cavity::{
-    assemble_maxwell_with_pml, assemble_maxwell_with_pml_split, basis3_keyed, gradient_full, safe_curved_jacobian, Ned3,
+    assemble_maxwell_with_pml_ref, assemble_maxwell_with_pml_split_ref, basis3_keyed, gradient_full,
+    safe_curved_jacobian, Ned3,
 };
-use crate::excitation::{assemble_scattered_rhs, excitation_volume_powers, ExcitationSpec, PreparedExcitation};
-use crate::floquet_port::{assemble_floquet_ports_3d, AssembledFloquetPort};
+use crate::excitation::{assemble_scattered_rhs_ref, excitation_volume_powers_ref, ExcitationSpec, PreparedExcitation};
+use crate::floquet_port::{assemble_floquet_ports_3d_ref, AssembledFloquetPort};
 use crate::ibc::{assemble_ibc_and_jj_3d, reduce_real_csr, reduce_real_vec, AssembledJjPort, SheetCellKind, MU0};
 use crate::mixed_ops::{
-    assemble_ibc_and_jj_3d_mixed, assemble_lumped_ports_3d_mixed, assemble_maxwell_mixed, assemble_maxwell_mixed_split,
-    assemble_waveports_3d_mixed, axes_of_3d_periodic_mixed, iso_mu_inv_c3, match_vertices_mixed,
-    simplex_cell_materials_3d, symmetry_facet_flags_mixed, validate_port_contacts_3d_mixed, vertex_keys_mixed,
-    EmPmlTable, MixedCellMaterials,
+    assemble_ibc_and_jj_3d_mixed, assemble_lumped_ports_3d_mixed, assemble_maxwell_mixed_ref,
+    assemble_maxwell_mixed_split_ref, assemble_waveports_3d_mixed, axes_of_3d_periodic_mixed, iso_mu_inv_c3,
+    match_vertices_mixed, symmetry_facet_flags_mixed, validate_port_contacts_3d_mixed, vertex_keys_mixed, EmPmlTable,
+    MixedCellMaterials,
 };
 use crate::modes::C0;
 use crate::ports::{
-    assemble_lumped_ports_3d, assemble_waveports_3d, validate_port_contacts_3d, AssembledLumpedPort, AssembledWavePort,
+    assemble_lumped_ports_3d, assemble_waveports_3d_ref, validate_port_contacts_3d, AssembledLumpedPort,
+    AssembledWavePort,
 };
 use crate::problem::{symmetry_facet_flags, Problem, Study};
 use crate::rom::build_tls_meta;
@@ -53,6 +55,7 @@ use femcore::linalg::prom::{
     PromOperator, SparseDrivenSolver,
 };
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES, TRI_EDGES};
+use femcore::props::CellProp;
 use nyx_physics::{
     cell_fields_of, CircuitRom, DiagnosticSeverity, DiagnosticWarning, Discretisation, DrivenPortData, Field,
     FieldFrame, Mesh, MixedToSimplexProjector, RomPort, Scalar, Solution, SolveResult,
@@ -392,9 +395,9 @@ pub struct DrivenAssembly {
     pub waveports: Vec<AssembledWavePort>,
     pub jj_ports: Vec<AssembledJjPort>,
     pub cell_sheet: Vec<Option<SheetCellKind>>,
-    pub mu_inv: Vec<C3>,
-    pub mur_phys: Vec<f64>,
-    pub eps_phys_im: Vec<[[f64; 3]; 3]>,
+    pub mu_inv: CellProp<C3>,
+    pub mur_phys: CellProp<f64>,
+    pub eps_phys_im: CellProp<[[f64; 3]; 3]>,
     pub pml_cells: Vec<bool>,
     pub pec_labels: Vec<i32>,
     pub surface_impedance: Vec<crate::problem::SurfaceImpedanceBc>,
@@ -411,7 +414,7 @@ pub struct DrivenAssembly {
     pub m_phys_red: RCsr,
     pub m_pml_phys_red: RCsr,
     /// Unstretched complex permittivity tensor per cell (scattered-field contrast, FR-36).
-    pub eps_cells: Vec<C3>,
+    pub eps_cells: CellProp<C3>,
     /// Scattered-field analytical excitations (FR-36).
     pub excitations: Vec<ExcitationSpec>,
     /// Floquet diffraction ports and the `(port, harmonic)` of every DtN term after the waveport terms (FR-36).
@@ -557,14 +560,9 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     }
     validate_port_contacts_3d(mesh, problem)?;
     let order = if problem.order == 1 { 1 } else { 2 };
-    let tens = problem.cell_complex_permittivity(mesh)?;
-    let eps_phys_re: Vec<[[f64; 3]; 3]> = tens.iter().map(|(re, _)| *re).collect();
-    let eps_phys_im: Vec<[[f64; 3]; 3]> = tens.iter().map(|(_, im)| *im).collect();
-    let has_loss = problem.has_loss() || tens.iter().any(|(re, im)| crate::problem::is_lossy_eps_pair(re, im));
-    let mur = problem.materials.cell_values(mesh, "mu_r", Some(1.0))?;
-    let (eps, mu_inv) = simplex_cell_materials_3d(mesh, problem)?;
-    let mut is_non_symmetric =
-        problem.materials.is_non_symmetric() || crate::mixed_ops::is_c3_slice_non_symmetric(&eps, &mu_inv);
+    let mats = MixedCellMaterials::from_simplex_3d(mesh, problem)?;
+    let has_loss = problem.has_loss() || mats.has_lossy_permittivity();
+    let mut is_non_symmetric = mats.is_non_symmetric;
     if is_non_symmetric && solver == "lblt" {
         return Err(
             "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors (A != A^T); use 'auto', 'direct', 'blr', or 'ams_fgmres'"
@@ -584,11 +582,17 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     let ned = Ned3::new(mesh, order, vkey);
     let n = ned.n_dofs();
     let (k, m, pre_pml) = if has_pml {
-        let (k, m, kp, mp, m_ph, m_pm_u) =
-            assemble_maxwell_with_pml_split(mesh, &ned, &eps, &mu_inv, &eps_phys_re, &pml_table);
+        let (k, m, kp, mp, m_ph, m_pm_u) = assemble_maxwell_with_pml_split_ref(
+            mesh,
+            &ned,
+            mats.eps_0.as_ref(),
+            mats.mu_inv_0.as_ref(),
+            mats.eps_phys_re.as_ref(),
+            &pml_table,
+        );
         (k, m, Some((kp, mp, m_ph, m_pm_u)))
     } else {
-        let (k, m) = assemble_maxwell_with_pml(mesh, &ned, &eps, &mu_inv, None);
+        let (k, m) = assemble_maxwell_with_pml_ref(mesh, &ned, mats.eps_0.as_ref(), mats.mu_inv_0.as_ref(), None);
         (k, m, None)
     };
 
@@ -624,15 +628,15 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     }
 
     let mut lumped_ports = assemble_lumped_ports_3d(mesh, &ned, &problem.pec, &problem.lumped_ports)?;
-    let mut waveports = assemble_waveports_3d(
+    let mut waveports = assemble_waveports_3d_ref(
         mesh,
         &ned,
         &problem.pec,
         &problem.pmc,
         &problem.surface_impedance,
         &problem.waveports,
-        &eps_phys_re,
-        &mur,
+        mats.eps_phys_re.as_ref(),
+        mats.mur_phys.as_ref(),
         f_min,
         f_max,
     )?;
@@ -644,15 +648,15 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             ([s(0), s(1), s(2)], p.phase)
         })
         .collect();
-    let floquet_ports = assemble_floquet_ports_3d(
+    let floquet_ports = assemble_floquet_ports_3d_ref(
         mesh,
         &ned,
         &problem.diffraction_ports,
         &problem.pec,
         &periodic_shifts,
-        &eps_phys_re,
-        &eps_phys_im,
-        &mur,
+        mats.eps_phys_re.as_ref(),
+        mats.eps_phys_im.as_ref(),
+        mats.mur_phys.as_ref(),
         f_max,
     )?;
 
@@ -964,9 +968,9 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         waveports,
         jj_ports,
         cell_sheet,
-        mu_inv,
-        mur_phys: mur,
-        eps_phys_im,
+        mu_inv: mats.mu_inv_0,
+        mur_phys: mats.mur_phys,
+        eps_phys_im: mats.eps_phys_im,
         pml_cells,
         pec_labels: problem.pec.clone(),
         surface_impedance: problem.surface_impedance.clone(),
@@ -982,7 +986,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         m_pml_red,
         m_phys_red,
         m_pml_phys_red,
-        eps_cells: eps,
+        eps_cells: mats.eps_0,
         excitations: problem.excitations.clone(),
         floquet_ports,
         floquet_terms,
@@ -1354,8 +1358,9 @@ fn build_driven_solution(
             }
             let mut val = [c(0.0, 0.0); 3];
             let mut cval = [c(0.0, 0.0); 3];
+            let cdofs = asm.ned.cell_dofs(ci);
             for s in 0..nb {
-                let coef = x[asm.ned.cell_dofs[ci][s]];
+                let coef = x[cdofs[s] as usize];
                 for kk in 0..3 {
                     val[kk] += coef * w[s][kk];
                     cval[kk] += coef * cu[s][kk];
@@ -1390,12 +1395,12 @@ fn build_driven_solution(
     let h_prefactor = c(0.0, 1.0 / (omega * MU0));
     let mut h_field = vec![[c(0.0, 0.0); 3]; nc * nloc];
     for ci in 0..nc {
-        let mui = c(1.0 / asm.mur_phys[ci], 0.0);
+        let mui = c(1.0 / *asm.mur_phys.get_cell(&mesh.cell_labels, ci), 0.0);
         for a in 0..nloc {
             let idx = ci * nloc + a;
             let ce = curl_e[idx];
             h_field[idx] = if asm.is_non_symmetric {
-                let mce = crate::mixed_ops::c3_mul_vec(&asm.mu_inv[ci], ce);
+                let mce = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mesh.cell_labels, ci), ce);
                 [mce[0] * h_prefactor, mce[1] * h_prefactor, mce[2] * h_prefactor]
             } else {
                 [ce[0] * mui * h_prefactor, ce[1] * mui * h_prefactor, ce[2] * mui * h_prefactor]
@@ -1727,7 +1732,15 @@ fn excitation_rhs_hat(
             .excitation
             .prepare(omega, exc.eps_bg, exc.mu_bg)
             .map_err(|e| format!("excitation '{}': {e}", exc.name))?;
-        let b = assemble_scattered_rhs(mesh, &asm.ned, exc, &prep, &asm.eps_cells, &asm.mu_inv, &asm.pml_cells)?;
+        let b = assemble_scattered_rhs_ref(
+            mesh,
+            &asm.ned,
+            exc,
+            &prep,
+            asm.eps_cells.as_ref(),
+            asm.mu_inv.as_ref(),
+            &asm.pml_cells,
+        )?;
         let b_red = asm.red.restrict_rhs(&b);
         cols.push(b_red.iter().zip(&asm.d_ruiz).map(|(&v, &d)| v * d).collect());
         preps.push(prep);
@@ -1767,13 +1780,13 @@ fn excitation_records(
         .map(|((exc, prep), y_hat)| {
             let x_red: Vec<C> = y_hat.iter().zip(&asm.d_ruiz).map(|(&y, &d)| y * d).collect();
             let x_full = asm.red.expand(&x_red);
-            let (p_abs, p_ext) = excitation_volume_powers(
+            let (p_abs, p_ext) = excitation_volume_powers_ref(
                 mesh,
                 &asm.ned,
                 exc,
                 prep,
-                &asm.eps_cells,
-                &asm.mu_inv,
+                asm.eps_cells.as_ref(),
+                asm.mu_inv.as_ref(),
                 &asm.pml_cells,
                 &x_full,
             );
@@ -2272,8 +2285,8 @@ pub fn solve_driven_with_options(
                 &x_full,
                 out.f_res_hz,
                 &asm.pml_cells,
-                &asm.eps_phys_im,
-                &asm.mur_phys,
+                asm.eps_phys_im.as_ref(),
+                asm.mur_phys.as_ref(),
                 &asm.pec_labels,
                 &asm.surface_impedance,
                 f_ibc_def,
@@ -2315,8 +2328,8 @@ pub fn solve_driven_with_options(
                         &x_full,
                         freqs_out[k],
                         &asm.pml_cells,
-                        &asm.eps_phys_im,
-                        &asm.mur_phys,
+                        asm.eps_phys_im.as_ref(),
+                        asm.mur_phys.as_ref(),
                         &asm.pec_labels,
                         &asm.surface_impedance,
                         f_ibc_def,
@@ -2524,7 +2537,7 @@ fn build_excitation_solution(
         }
         let curved = mesh.cell_is_curved(ci).then(|| CurvedTet::new(mesh.cell_geometry_nodes(ci)));
         let vs = mesh.cell(ci);
-        let mui = 1.0 / asm.mur_phys[ci];
+        let mui = 1.0 / *asm.mur_phys.get_cell(&mesh.cell_labels, ci);
         for (a, l) in lamn.iter().enumerate() {
             let lam = [l[0], l[1], l[2], l[3]];
             let xq = match &curved {
@@ -2547,8 +2560,9 @@ fn build_excitation_solution(
             };
             let mut val = [c(0.0, 0.0); 3];
             let mut cval = [c(0.0, 0.0); 3];
+            let cdofs = asm.ned.cell_dofs(ci);
             for s in 0..nb {
-                let coef = x[asm.ned.cell_dofs[ci][s]];
+                let coef = x[cdofs[s] as usize];
                 for kk in 0..3 {
                     val[kk] += coef * w[s][kk];
                     cval[kk] += coef * cu[s][kk];
@@ -2639,7 +2653,7 @@ pub fn solve_driven_mixed_with_options(
             &x_full,
             out.f_res_hz,
             &asm.pml_cells,
-            &asm.eps_phys_im,
+            asm.eps_phys_im.as_ref(),
             &asm.pec_labels,
             &asm.surface_impedance,
             f_ibc_def,
@@ -2776,11 +2790,17 @@ pub fn assemble_emw_driven_mixed(
     let ned = NedMixed::with_vkey(mesh, order, vkey);
     let n = ned.n_dofs;
     let (k, m, pre_pml) = if has_pml {
-        let (k, m, kp, mp, m_ph, m_pm_u) =
-            assemble_maxwell_mixed_split(mesh, &ned, &mats.eps_0, &mats.mu_inv_0, &mats.eps_phys_re, &pml_table);
+        let (k, m, kp, mp, m_ph, m_pm_u) = assemble_maxwell_mixed_split_ref(
+            mesh,
+            &ned,
+            mats.eps_0.as_ref(),
+            mats.mu_inv_0.as_ref(),
+            mats.eps_phys_re.as_ref(),
+            &pml_table,
+        );
         (k, m, Some((kp, mp, m_ph, m_pm_u)))
     } else {
-        let (k, m) = assemble_maxwell_mixed(mesh, &ned, &mats.eps_0, &mats.mu_inv_0, None);
+        let (k, m) = assemble_maxwell_mixed_ref(mesh, &ned, mats.eps_0.as_ref(), mats.mu_inv_0.as_ref(), None);
         (k, m, None)
     };
 
@@ -2991,6 +3011,7 @@ pub fn assemble_emw_driven_mixed(
     };
 
     let _ = iso_mu_inv_c3;
+    let has_loss = problem.has_loss() || mats.has_lossy_permittivity();
     Ok((
         DrivenAssembly {
             order,
@@ -3018,19 +3039,14 @@ pub fn assemble_emw_driven_mixed(
             cell_sheet,
             mu_inv: mats.mu_inv_0,
             mur_phys: mats.mur_phys,
-            eps_phys_im: mats.eps_phys_im.clone(),
+            eps_phys_im: mats.eps_phys_im,
             pml_cells,
             pec_labels: problem.pec.clone(),
             surface_impedance: problem.surface_impedance.clone(),
             sheet_2d: problem.sheet_2d.clone(),
             imported_potential: problem.imported_potential.clone(),
             temperature_field: problem.temperature_field.clone(),
-            has_loss: problem.has_loss()
-                || mats
-                    .eps_phys_re
-                    .iter()
-                    .zip(&mats.eps_phys_im)
-                    .any(|(re, im)| crate::problem::is_lossy_eps_pair(re, im)),
+            has_loss,
             has_sheets,
             has_non_symmetric_sheets,
             has_pml,
@@ -3039,7 +3055,7 @@ pub fn assemble_emw_driven_mixed(
             m_pml_red,
             m_phys_red,
             m_pml_phys_red,
-            eps_cells: Vec::new(),
+            eps_cells: CellProp::from_cells(Vec::new()),
             excitations: Vec::new(),
             floquet_ports: Vec::new(),
             floquet_terms: Vec::new(),
@@ -3111,12 +3127,12 @@ fn build_driven_solution_mixed(
     let mut h_field = vec![[c(0.0, 0.0); 3]; nsc * nloc];
     for sc in 0..nsc {
         let mc = proj.parent_cell(sc);
-        let mui = c(1.0 / asm.mur_phys[mc], 0.0);
+        let mui = c(1.0 / *asm.mur_phys.get_cell(&mixed.cell_labels, mc), 0.0);
         for a in 0..nloc {
             let idx = sc * nloc + a;
             let ce = curl_e[idx];
             h_field[idx] = if asm.is_non_symmetric {
-                let mce = crate::mixed_ops::c3_mul_vec(&asm.mu_inv[mc], ce);
+                let mce = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mixed.cell_labels, mc), ce);
                 [mce[0] * h_prefactor, mce[1] * h_prefactor, mce[2] * h_prefactor]
             } else {
                 [ce[0] * mui * h_prefactor, ce[1] * mui * h_prefactor, ce[2] * mui * h_prefactor]

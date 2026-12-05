@@ -274,6 +274,7 @@ fn store_link_persists_run_record_v1_1_provenance_and_gci_convergence() {
     assert_eq!(rt.cpu_arch, std::env::consts::ARCH);
     assert_eq!(rt.nyx_threads, resolved_nyx_threads());
     assert_eq!(rt.nyx_factor_threads, resolved_nyx_factor_threads());
+    assert_eq!(rt.determinism_mode, femcore::linalg::direct::determinism_mode());
     assert_eq!(rt.created_utc, rec.t);
     assert!(nyx_store::util::parse_iso(&rt.created_utc).is_some());
 

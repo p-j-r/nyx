@@ -489,8 +489,8 @@ impl femcore::adapt::maxwell::CurlField for CavityCurlMode<'_> {
         basis3_keyed(self.order, &lam, &[g0, g1, g2, g3], &gid, &mut w, &mut cu);
         let mut e = [C::new(0.0, 0.0); 3];
         let mut c = [C::new(0.0, 0.0); 3];
-        for (s, &dof) in self.ned.cell_dofs[cell].iter().enumerate() {
-            let coef = self.x[dof];
+        for (s, &dof) in self.ned.cell_dofs(cell).iter().enumerate() {
+            let coef = self.x[dof as usize];
             for k in 0..3 {
                 e[k] += coef * w[s][k];
                 c[k] += coef * cu[s][k];
@@ -699,8 +699,9 @@ pub(crate) fn solve_ems_cavity_with_amr(
             let eta_vec = ind.eta.clone();
             (Some(ind), eta_vec, has_sig, line)
         } else {
-            let eps_r: Vec<f64> =
-                asm.eps_phys_re.iter().map(|t| ((t[0][0] + t[1][1] + t[2][2]) / 3.0).max(1.0e-12)).collect();
+            let eps_r_prop = asm.eps_phys_re.map(|t| ((t[0][0] + t[1][1] + t[2][2]) / 3.0).max(1.0e-12));
+            let eps_r = eps_r_prop.to_cell_vec(&sm_cur.cell_labels);
+            let mur_vec = asm.mur_phys.to_cell_vec(&sm_cur.cell_labels);
             let mut pml_doms: HashSet<i32> = problem.materials.pml.keys().copied().collect();
             for (c, &is_pml) in asm.pml_cells.iter().enumerate() {
                 if is_pml {
@@ -750,13 +751,8 @@ pub(crate) fn solve_ems_cavity_with_amr(
                 let skip_fn = |dom: i32| pml_doms.contains(&dom);
                 let nat_fn = |lab: i32| natural_labels.contains(&lab);
                 let skip_face_fn = |lab: i32| skip_face_labels.contains(&lab);
-                let opt = MaxwellOptions {
-                    k0_sq: k0 * k0,
-                    eps_r: &eps_r,
-                    mu_r: &asm.mur_phys,
-                    skip: &skip_fn,
-                    natural: &nat_fn,
-                };
+                let opt =
+                    MaxwellOptions { k0_sq: k0 * k0, eps_r: &eps_r, mu_r: &mur_vec, skip: &skip_fn, natural: &nat_fn };
                 if let Ok(ind) = maxwell_indicators_with_sheets(&sm_cur, &mode, &opt, &skip_face_fn) {
                     if m_pos == 0 {
                         primary_total = ind.total;

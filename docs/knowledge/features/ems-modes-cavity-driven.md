@@ -35,6 +35,4 @@ decisions:
 - Explicit study selection (`modes`, `axisymmetric_modes`, `cavity`, `driven`); non-reciprocal gyrotropic/Hall problems dispatch automatically to general `LuColamd` + biorthogonal left eigenvectors.
 - Hermite Tangential Galerkin + isometric-QR `ImageProm` (`rom.rs`, `driven.rs`) reuses octave sub-band factorizations.
 - Native mixed Nédélec (`edge_mixed`) preserves `||K G||_inf < 1e-13` and `C_4v` doublet degeneracy.
-
-## Known Limits
-- `cavity.rs` `assemble_complex_6` chunked `CCsr` merge and `Ned3::cell_dofs` allocation cliff are critical Phase 2 fixes.
+- `cavity.rs` uses flattened `Ned3::cell_dofs`, two-phase bounded-partition static-pattern CSR assembly (`assemble_complex` / `assemble_complex_6`), and `&DomainTable` material evaluation.

@@ -61,6 +61,8 @@ pub struct RuntimeProvenance {
     pub nyx_threads: usize,
     #[serde(default)]
     pub nyx_factor_threads: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub determinism_mode: String,
     #[serde(default)]
     pub created_utc: String,
 }
@@ -754,6 +756,7 @@ mod tests {
             cpu_arch: "x86_64".into(),
             nyx_threads: 4,
             nyx_factor_threads: 4,
+            determinism_mode: "same_threads".into(),
             created_utc: "2026-11-26T00:00:00Z".into(),
         });
         rec.diagnostics = Some(RunDiagnosticsSummary {

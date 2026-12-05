@@ -233,6 +233,24 @@ impl<T> DomainTable<T> {
             _ => cell_labels.iter().map(|&l| self.get(l).clone()).collect(),
         }
     }
+
+    /// Maps each stored domain entry through `f`, preserving the compact domain-indexed layout.
+    pub fn map<U, F>(&self, mut f: F) -> DomainTable<U>
+    where
+        F: FnMut(&T) -> U,
+    {
+        match self {
+            DomainTable::Uniform(v) => DomainTable::Uniform(f(v)),
+            DomainTable::ByDomain(vec) => DomainTable::ByDomain(vec.iter().map(f).collect()),
+            DomainTable::Sparse { map, fallback } => {
+                let mapped = map.iter().map(|(&d, v)| (d, f(v))).collect();
+                DomainTable::Sparse {
+                    map: mapped,
+                    fallback: f(fallback),
+                }
+            }
+        }
+    }
 }
 
 impl<T> std::ops::Index<i32> for DomainTable<T> {
@@ -240,6 +258,116 @@ impl<T> std::ops::Index<i32> for DomainTable<T> {
     #[inline]
     fn index(&self, domain: i32) -> &Self::Output {
         self.get(domain)
+    }
+}
+
+/// Compact per-domain constitutive property table with optional per-cell override fallback
+/// (used when thermo-optic, electro-optic/photoelastic, or sensitivity fields vary within a domain).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CellProp<T> {
+    Domain(DomainTable<T>),
+    PerCell(Vec<T>),
+}
+
+impl<T> CellProp<T> {
+    #[inline]
+    pub fn from_domain(table: DomainTable<T>) -> Self {
+        CellProp::Domain(table)
+    }
+
+    #[inline]
+    pub fn from_cells(values: Vec<T>) -> Self {
+        CellProp::PerCell(values)
+    }
+
+    #[inline]
+    pub fn as_domain(&self) -> Option<&DomainTable<T>> {
+        match self {
+            CellProp::Domain(t) => Some(t),
+            CellProp::PerCell(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_cell(&self, cell_labels: &[i32], cell: usize) -> &T {
+        match self {
+            CellProp::Domain(t) => t.get_cell(cell_labels, cell),
+            CellProp::PerCell(v) => &v[cell],
+        }
+    }
+
+    #[inline]
+    pub fn any<F>(&self, mut pred: F) -> bool
+    where
+        F: FnMut(&T) -> bool,
+    {
+        match self {
+            CellProp::Domain(DomainTable::Uniform(v)) => pred(v),
+            CellProp::Domain(DomainTable::ByDomain(v)) => v.iter().any(pred),
+            CellProp::Domain(DomainTable::Sparse { map, fallback }) => {
+                pred(fallback) || map.values().any(pred)
+            }
+            CellProp::PerCell(v) => v.iter().any(pred),
+        }
+    }
+
+    pub fn to_cell_vec(&self, cell_labels: &[i32]) -> Vec<T>
+    where
+        T: Clone,
+    {
+        match self {
+            CellProp::Domain(t) => t.to_cell_vec(cell_labels),
+            CellProp::PerCell(v) => v.clone(),
+        }
+    }
+
+    #[inline]
+    pub fn as_ref(&self) -> CellRef<'_, T> {
+        CellRef::from_prop(self)
+    }
+
+    pub fn map<U, F>(&self, f: F) -> CellProp<U>
+    where
+        F: FnMut(&T) -> U,
+    {
+        match self {
+            CellProp::Domain(t) => CellProp::Domain(t.map(f)),
+            CellProp::PerCell(v) => CellProp::PerCell(v.iter().map(f).collect()),
+        }
+    }
+}
+
+/// Borrowed view over either a compact [`DomainTable<T>`] or a per-cell slice `&[T]`.
+#[derive(Debug)]
+pub enum CellRef<'a, T> {
+    Domain(&'a DomainTable<T>),
+    Slice(&'a [T]),
+}
+
+impl<T> Clone for CellRef<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for CellRef<'_, T> {}
+
+impl<'a, T> CellRef<'a, T> {
+    #[inline]
+    pub fn from_prop(prop: &'a CellProp<T>) -> Self {
+        match prop {
+            CellProp::Domain(d) => CellRef::Domain(d),
+            CellProp::PerCell(v) => CellRef::Slice(v),
+        }
+    }
+
+    #[inline]
+    pub fn get_cell(self, cell_labels: &[i32], cell: usize) -> &'a T {
+        match self {
+            CellRef::Domain(d) => d.get_cell(cell_labels, cell),
+            CellRef::Slice(s) => &s[cell],
+        }
     }
 }
 
@@ -908,6 +1036,49 @@ impl Materials {
             by_domain.insert(d, inv);
         }
         Ok(mesh.cell_labels.iter().map(|l| by_domain[l]).collect())
+    }
+
+    /// Compact O(1) domain table for full complex relative permittivity tensors.
+    pub fn domain_full_complex_permittivity_table(
+        &self,
+        cell_labels: &[i32],
+        fallback_re: Option<f64>,
+    ) -> Result<DomainTable<[[crate::linalg::csr::C; 3]; 3]>, String> {
+        DomainTable::try_from_cell_labels(
+            cell_labels,
+            [[crate::linalg::csr::c(fallback_re.unwrap_or(1.0), 0.0); 3]; 3],
+            |d| self.domain_full_complex_permittivity(d, fallback_re),
+        )
+    }
+
+    /// Compact O(1) domain table for inverse complex relative permeability tensors.
+    pub fn domain_full_complex_permeability_inv_table(
+        &self,
+        cell_labels: &[i32],
+        fallback_re: Option<f64>,
+    ) -> Result<DomainTable<[[crate::linalg::csr::C; 3]; 3]>, String> {
+        let inv0 = 1.0 / fallback_re.unwrap_or(1.0);
+        let fallback = [
+            [
+                crate::linalg::csr::c(inv0, 0.0),
+                crate::linalg::csr::c(0.0, 0.0),
+                crate::linalg::csr::c(0.0, 0.0),
+            ],
+            [
+                crate::linalg::csr::c(0.0, 0.0),
+                crate::linalg::csr::c(inv0, 0.0),
+                crate::linalg::csr::c(0.0, 0.0),
+            ],
+            [
+                crate::linalg::csr::c(0.0, 0.0),
+                crate::linalg::csr::c(0.0, 0.0),
+                crate::linalg::csr::c(inv0, 0.0),
+            ],
+        ];
+        DomainTable::try_from_cell_labels(cell_labels, fallback, |d| {
+            let mu = self.domain_full_complex_permeability(d, fallback_re)?;
+            inv3_c(&mu).map_err(|e| format!("domain {d}: {e}"))
+        })
     }
 
     /// Compact O(1) domain `6x6` dynamic viscosity table (`Uniform` or `ByDomain`).

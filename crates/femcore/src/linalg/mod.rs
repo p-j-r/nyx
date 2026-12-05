@@ -34,6 +34,7 @@ pub mod chebfsi;
 pub mod contour;
 pub mod csr;
 pub mod dense;
+#[cfg(feature = "gpu-linalg")]
 pub mod device;
 pub mod direct;
 pub mod driver;
@@ -42,6 +43,9 @@ pub mod equilibrate;
 pub mod expm;
 pub mod faer_glue;
 pub mod gpu;
+pub mod gpu_ctx;
+#[cfg(feature = "gpu-linalg")]
+pub mod gpu_linalg;
 pub mod hmat2d;
 pub mod ilu;
 pub mod jd;
@@ -71,7 +75,7 @@ pub mod snes;
 pub mod ts;
 pub mod vecops;
 
-pub use amg::{Amg, AmgF32, AmgOptions, AmgStats, SmootherKind};
+pub use amg::{Amg, AmgF32, AmgOptions, AmgStats, SmootherKind, CHEBYSHEV_AUTO_THRESHOLD};
 pub use ams::{
     assemble_shifted_curl_curl, solve_ams_fgmres_many, solve_ams_p2_fgmres_many, Ams, AmsF32,
     AmsFgmresOptions, AmsFgmresSolver, AmsFgmresStats, AmsOptions, AmsP2, AmsP2Options,

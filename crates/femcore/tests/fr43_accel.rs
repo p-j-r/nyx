@@ -334,7 +334,7 @@ fn tree_reduce_sum_atomic_free_multi_level_and_thread_determinism() {
 
 #[test]
 fn chebyshev_amg_and_mixed_precision_amg_f32_ams_f32() {
-    assert_eq!(AmgOptions::default().smoother, SmootherKind::GaussSeidel);
+    assert_eq!(AmgOptions::default().smoother, SmootherKind::Auto);
 
     let a = laplacian_3d(20); // 8,000 unknowns
     let b = random_vector::<f64>(a.nrows(), 17);

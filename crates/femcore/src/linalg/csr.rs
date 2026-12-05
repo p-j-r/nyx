@@ -635,6 +635,94 @@ mod tests {
     fn sum_all_rejects_empty() {
         let _ = RCsr::sum_all(Vec::<RCsr>::new());
     }
+
+    #[test]
+    fn static_pattern_batch_assembly_matches_triplets_bit_exact() {
+        let nrows = 97;
+        let ncols = 97;
+        let nc = 140;
+        let cell_dofs: Vec<Vec<u32>> = (0..nc)
+            .map(|ci| {
+                let base = (ci * 3) % (nrows - 8);
+                vec![
+                    base as u32,
+                    ((base + 1) % nrows) as u32,
+                    ((base + 4) % nrows) as u32,
+                    ((base + 7) % nrows) as u32,
+                    ((base + 1) % nrows) as u32, // intentional duplicate DOF inside cell
+                ]
+            })
+            .collect();
+
+        let pat = CsrPattern::from_symmetric_indexed(nrows, ncols, nc, |ci| &cell_dofs[ci]);
+        let bands = CsrRowBands::new(&pat);
+        let mut vals_a = vec![C64::ZERO; pat.nnz()];
+        let mut vals_b = vec![C64::ZERO; pat.nnz()];
+
+        let mut coo_a = CCoo::new(nrows, ncols);
+        let mut coo_b = CCoo::new(nrows, ncols);
+
+        let batch = static_batch_cells::<C64>(5, 2);
+        let mut scratch = StaticScatterScratch::default();
+        for c0 in (0..nc).step_by(batch) {
+            let c1 = (c0 + batch).min(nc);
+            let n_items = c1 - c0;
+            let mut batch_a = vec![C64::ZERO; n_items * 25];
+            let mut batch_b = vec![C64::ZERO; n_items * 25];
+            let mut mat_ptrs = Vec::with_capacity(n_items + 1);
+            mat_ptrs.push(0);
+            let mut items = Vec::with_capacity(n_items);
+            for (rel, ci) in (c0..c1).enumerate() {
+                let dofs_u: Vec<usize> = cell_dofs[ci].iter().map(|&d| d as usize).collect();
+                for r in 0..5 {
+                    for cc in 0..5 {
+                        // Make some entries exactly 0.0 to exercise zero compaction.
+                        let za = if r == 2 && cc == 3 {
+                            C64::ZERO
+                        } else {
+                            C64::new(
+                                ((ci + 1) as f64) * 0.125 + (r as f64) * 0.5 - (cc as f64) * 0.25,
+                                ((ci % 7) as f64) * 0.0625 + (r == cc) as u8 as f64,
+                            )
+                        };
+                        let zb = C64::new((r + cc + 1) as f64 * 0.25, -0.5 * ((ci % 5) as f64));
+                        batch_a[rel * 25 + r * 5 + cc] = za;
+                        batch_b[rel * 25 + r * 5 + cc] = zb;
+                    }
+                }
+                coo_a.push_block(&dofs_u, &dofs_u, &batch_a[rel * 25..(rel + 1) * 25]);
+                coo_b.push_block(&dofs_u, &dofs_u, &batch_b[rel * 25..(rel + 1) * 25]);
+                items.push((ci, rel));
+                mat_ptrs.push((rel + 1) * 25);
+            }
+            scatter_symmetric_batch(
+                &pat,
+                &bands,
+                &mut [&mut vals_a, &mut vals_b],
+                &items,
+                |ci| &cell_dofs[ci],
+                &[&batch_a, &batch_b],
+                &mat_ptrs,
+                &mut scratch,
+            );
+        }
+
+        let got_a = CCsr::from_shared_pattern(&pat, vals_a, true);
+        let got_b = CCsr::from_pattern(pat, vals_b, true);
+        let want_a = coo_a.to_csr();
+        let want_b = coo_b.to_csr();
+
+        assert_eq!(got_a.indptr(), want_a.indptr());
+        assert_eq!(got_a.indices(), want_a.indices());
+        for (g, w) in got_a.values().iter().zip(want_a.values()) {
+            assert!((g - w).norm() <= 1e-14, "a mismatch {g:?} vs {w:?}");
+        }
+        assert_eq!(got_b.indptr(), want_b.indptr());
+        assert_eq!(got_b.indices(), want_b.indices());
+        for (g, w) in got_b.values().iter().zip(want_b.values()) {
+            assert!((g - w).norm() <= 1e-14, "b mismatch {g:?} vs {w:?}");
+        }
+    }
 }
 
 #[cfg(kani)]

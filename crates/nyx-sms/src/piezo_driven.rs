@@ -379,6 +379,12 @@ impl PiezoDrivenAssembly {
     }
 }
 
+#[inline]
+fn is_new_peak(metric: f64, current_max: f64) -> bool {
+    // Guard against 1-ULP IEEE rounding flipping the representative frequency on flat (e = 0) sweeps.
+    current_max < 0.0 || metric > current_max * (1.0 + 1e-12)
+}
+
 pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCoreResult, String> {
     let freqs_hz: Vec<f64> = if let Some(fs) = asm.freqs_hz.as_ref().filter(|v| !v.is_empty()) {
         fs.to_vec()
@@ -410,9 +416,12 @@ pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCo
     let anchor_freqs_hz;
     let max_residual;
     let mut rom_sweep_seconds = 0.0_f64;
-    let mut rep_freq_idx = n_points / 2;
+    let mid_idx = n_points / 2;
+    let mut rep_freq_idx = mid_idx;
     let mut rep_x_red = vec![c(0.0, 0.0); asm.nred];
+    let mut mid_x_red = Vec::new();
     let mut max_ceff_metric = -1.0_f64;
+    let mut min_ceff_metric = f64::INFINITY;
     let mut diag =
         crate::diag::SmsDiag::new(if asm.prom_tol.is_some() { "prom_hermite_galerkin" } else { "direct_lu" });
     if let Some(ref chk) = c0_chk {
@@ -467,10 +476,15 @@ pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCo
                         .collect::<Vec<_>>()
                 });
                 let mut band_best_local = None;
+                let mut band_mid_local = None;
                 for (k_loc, (s_out, z_out, y_out, metric, rep, pass_k, recip_k)) in
                     post_chunks.into_iter().flatten().enumerate()
                 {
-                    if metric > max_ceff_metric {
+                    min_ceff_metric = min_ceff_metric.min(metric);
+                    if band.start + k_loc == mid_idx {
+                        band_mid_local = Some(k_loc);
+                    }
+                    if is_new_peak(metric, max_ceff_metric) {
                         max_ceff_metric = metric;
                         rep_freq_idx = band.start + k_loc;
                         band_best_local = Some(k_loc);
@@ -484,6 +498,9 @@ pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCo
                     s_matrix.push(s_out);
                     z_matrix.push(z_out);
                     y_matrix.push(y_out);
+                }
+                if let Some(km) = band_mid_local {
+                    mid_x_red = prom.reconstruct_unscaled(&xr_band[km][0]);
                 }
                 if let Some(kl) = band_best_local {
                     rep_x_red = prom.reconstruct_unscaled(&xr_band[kl][0]);
@@ -532,7 +549,11 @@ pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCo
                 }
             }
             let metric = y_k[0][0].norm() / w.max(1.0);
-            if metric > max_ceff_metric {
+            min_ceff_metric = min_ceff_metric.min(metric);
+            if k == mid_idx {
+                mid_x_red = x_hat_cols[0].iter().zip(&asm.d_ruiz).map(|(&xi, &di)| xi * di).collect();
+            }
+            if is_new_peak(metric, max_ceff_metric) {
                 max_ceff_metric = metric;
                 rep_freq_idx = k;
                 rep_x_red = x_hat_cols[0].iter().zip(&asm.d_ruiz).map(|(&xi, &di)| xi * di).collect();
@@ -601,6 +622,10 @@ pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCo
         });
     }
 
+    if min_ceff_metric.is_finite() && max_ceff_metric <= min_ceff_metric * (1.0 + 1e-12) && !mid_x_red.is_empty() {
+        rep_freq_idx = mid_idx;
+        rep_x_red = mid_x_red;
+    }
     let f_rep_hz = freqs_hz[rep_freq_idx];
     let driven_data = DrivenPortData {
         freqs_hz,

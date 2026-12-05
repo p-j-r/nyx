@@ -25,5 +25,5 @@ decisions:
 - Coupled piezoelectric saddle-point systems use symmetric Ruiz equilibration + `PiezoSchurPc`.
 
 ## Known Limits
-- `piezo_asm.rs`, `pml.rs`, and `waveguide.rs` contain serial `Coo`/`CCoo` loops scheduled for parallel static-pattern assembly in Phase 2.
+- `solid.rs`, `pml.rs`, and `piezo_asm.rs` use parallel static-pattern CSR assembly and `DomainTable` (`waveguide.rs` static-pattern migration remains optional).
 - Axisymmetric `|m| == 1` axis regularity `u_r + i*m*u_theta = 0` (`axisym.rs`, R6a) remains open.

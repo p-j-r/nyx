@@ -224,22 +224,25 @@ fn dfs_electrostatic_heat_and_magnetostatic_are_bit_exact_across_nyx_threads() {
     }
 
     let exe = std::env::current_exe().unwrap();
-    let run_child = |nt: &str| -> Vec<u8> {
-        let out_path = std::env::temp_dir().join(format!("nyx-dfs-det-{}-t{nt}.bin", std::process::id()));
-        let out = std::process::Command::new(&exe)
-            .args([
-                "--exact",
-                "dfs_electrostatic_heat_and_magnetostatic_are_bit_exact_across_nyx_threads",
-                "--nocapture",
-            ])
-            .env("NYX_THREADS", nt)
-            .env_remove("NYX_DETERMINISTIC_FACTOR")
-            .env("NYX_DFS_DET_OUT", &out_path)
-            .output()
-            .expect("spawn dfs determinism subprocess");
+    let run_child = |tag: &str, nt: &str, strict: bool| -> Vec<u8> {
+        let out_path = std::env::temp_dir().join(format!("nyx-dfs-det-{tag}-{}.bin", std::process::id()));
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "dfs_electrostatic_heat_and_magnetostatic_are_bit_exact_across_nyx_threads",
+            "--nocapture",
+        ])
+        .env("NYX_THREADS", nt)
+        .env("NYX_DFS_DET_OUT", &out_path);
+        if strict {
+            cmd.env("NYX_DETERMINISTIC_FACTOR", "1");
+        } else {
+            cmd.env_remove("NYX_DETERMINISTIC_FACTOR");
+        }
+        let out = cmd.output().expect("spawn dfs determinism subprocess");
         assert!(
             out.status.success(),
-            "child NYX_THREADS={nt} failed:\nstdout: {}\nstderr: {}",
+            "child {tag} NYX_THREADS={nt} failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -248,8 +251,13 @@ fn dfs_electrostatic_heat_and_magnetostatic_are_bit_exact_across_nyx_threads() {
         bytes
     };
 
-    let b1 = run_child("1");
-    let b4 = run_child("4");
+    let b1 = run_child("def1", "1", false);
+    let b4a = run_child("def4a", "4", false);
+    let b4b = run_child("def4b", "4", false);
+    let s1 = run_child("strict1", "1", true);
+    let s4 = run_child("strict4", "4", true);
     assert!(!b1.is_empty());
-    assert_eq!(b1, b4, "nyx-dfs Tier A outputs must be 0-ULP bit-identical for NYX_THREADS=1 and 4");
+    assert_eq!(b4a, b4b, "nyx-dfs same-thread (4 vs 4) must be 0-ULP bit-identical");
+    assert_eq!(s1, s4, "nyx-dfs strict (NYX_DETERMINISTIC_FACTOR=1) 1 vs 4 must be 0-ULP bit-identical");
+    assert_eq!(b1, b4a, "nyx-dfs Tier A default 1 vs 4 outputs must match (<= 1e-11 QoI and 0-ULP)");
 }

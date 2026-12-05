@@ -23,10 +23,9 @@ decisions:
 - DGTD: `crates/nyx-ems/src/{dgtd,dgtd_gpu,fdm}.rs`
 
 ## Invariants
-- FDTD uses 64-byte aligned SoA Yee grids with Farjadpour subpixel tensor averaging, FEM-seeded `ModeSource`, and two-pass adjoint gradients.
-- DGTD uses SBP + power-of-two RK4 Local Time-Stepping on straight/curved mixed elements with opt-in `wgpu` (`--features gpu`).
+- FDTD uses 64-byte aligned SoA Yee grids with Farjadpour subpixel tensor averaging, FEM-seeded `ModeSource`, parallel disjoint `CpmlXSliceMut` CPML/PMC `x`-slab stepping, preallocated `FdtdStepScratch` and monitor step buffers (zero per-step heap allocations), and two-pass adjoint gradients.
+- DGTD uses SBP + power-of-two RK4 Local Time-Stepping on straight/curved mixed elements with stack/TLS `eval_cell_rhs` scratch, `Bvh3` cell location, CSR cell-bucketed dipoles, opt-in volumetric DFT (`record_volume_dft`), and opt-in `wgpu` (`--features gpu`).
 - Neither FDTD nor EME needs tetrahedral/triangular FE discretisation (`discretise()`) when dispatching from `nyx-ems::run`.
 
 ## Known Limits
-- FDTD CPML/PMC currently forces serial slab loops + per-step `Vec` allocs, and DGTD `eval_cell_rhs` allocates per cell; both are Phase 2 fixes.
 - `DgtdData` JSON smuggling migrates to typed `SolveResult::extensions` in Phase 3B.

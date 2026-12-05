@@ -21,11 +21,14 @@ decisions:
 - Facade: `crates/femcore/src/linalg/driver/{mod,direct,eigs,dense,cancel,p2_ams}.rs`
 - Direct & sparse: `crates/femcore/src/linalg/{faer_glue,direct,csr,blr,mixed,hmat2d}.rs`
 - Iterative / eigensolvers: `crates/femcore/src/linalg/{amg,amg_elastic,ams,arnoldi_real,eps,lobpcg,nleigs,prom,equilibrate,ksp}.rs` · `warm.rs`
+- GPU & device abstraction: `crates/femcore/src/linalg/{gpu,gpu_ctx}.rs` (`gpu`); `crates/femcore/src/linalg/{device,gpu_linalg}.rs` (`gpu-linalg`)
 
 ## Invariants
 - Only `faer_glue.rs`, `direct.rs`, `mixed.rs`, `driver/dense.rs`, and `hmat2d.rs` import `faer`; physics crates call the driver facade (`CancelUnwind`, `solve_checked`, `clear_upper_vector_state` AVX `vzeroupper`).
 - Keep `ThreadPolicy::default().solve = Threads::Sequential` and `on_factor_pool()` cap `<= 8`; drop `SymLblt`/`f32` factor buffers before fallback to avoid 2x peak RAM spikes.
+- `FillOrdering::Auto` uses `Amd` when `avg_nnz_per_row < 35 && n < 20_000`; `Amg`/`Ams` default to `SmootherKind::Auto` (`Chebyshev { degree: 2 }` at `n >= 20_000` with runtime `GaussSeidel` fallback, `GaussSeidel` below threshold).
+- Iterative refinement (`refine_solves` above `60k`) is amortized/latched on pivot growth, first-RHS check, or `NYX_DETERMINISTIC_FACTOR=1` under `decisions/0011-two-tier-determinism.md`.
 - `warm.rs` is strictly opt-in (`reuse: "warm"`, tagged `exploratory: true`).
 
 ## Known Limits
-- `PAR_FACTOR_MIN_N` crossover calibration, unconditional double-double IR gating, and `gpu_ctx` vs `gpu-linalg` feature split are addressed in Phase 2.
+- Device-abstracted Krylov (`femcore::linalg::device`) and `gpu_linalg.rs` compile under `--features gpu-linalg`, while `gpu_ctx.rs` handles `--features gpu` runtime discovery cleanly without WGSL linear-algebra pipeline overhead.

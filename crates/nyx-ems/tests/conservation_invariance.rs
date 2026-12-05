@@ -138,7 +138,7 @@ fn check_weak_gauss_and_div_b(mesh: &SimplexMesh, p: &Problem) {
         for (ci, ep) in eps_re.iter().enumerate() {
             let cv = mesh.cell(ci);
             let eids = mesh.cell_edge_ids(ci);
-            let cd = &asm.ned.cell_dofs[ci];
+            let cd = asm.ned.cell_dofs(ci);
             let gid = asm.ned.key_pairs(mesh, ci);
             for (b, row) in gs.iter_mut().enumerate() {
                 row.copy_from_slice(&geo.g[ci * 12 + b * 3..ci * 12 + b * 3 + 3]);
@@ -165,7 +165,7 @@ fn check_weak_gauss_and_div_b(mesh: &SimplexMesh, p: &Problem) {
                 basis3_keyed(asm.order, &lam, &gq, &gid, &mut w, &mut cu);
                 let (mut eh, mut curleh) = ([c(0.0, 0.0); 3], [c(0.0, 0.0); 3]);
                 for s in 0..nb {
-                    let coef = u[cd[s]];
+                    let coef = u[cd[s] as usize];
                     for kk in 0..3 {
                         eh[kk] += coef * w[s][kk];
                         curleh[kk] += coef * cu[s][kk];
