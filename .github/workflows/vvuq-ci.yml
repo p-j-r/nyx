@@ -47,7 +47,7 @@ jobs:
   tier1_pr_fast:
     name: "Tier 1: PR Fast Gate (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       PROFILE_ARGS: ${{ github.event_name == 'pull_request' && '--profile ci' || '--release' }}
     strategy:
@@ -116,6 +116,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ${{ github.event_name == 'pull_request' && 'tier1-ci' || 'tier1-release' }}
+          cache-on-failure: true
 
       - name: Supply-chain dependency ban check (cargo tree)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
