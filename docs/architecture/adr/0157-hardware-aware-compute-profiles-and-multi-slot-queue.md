@@ -1,4 +1,4 @@
-# 156. Hardware-aware compute profiles and multi-slot workspace queue
+# 157. Hardware-aware compute profiles and multi-slot workspace queue
 
 Date: 2026-12-05
 

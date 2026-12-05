@@ -1277,7 +1277,9 @@
       "label": "Mechanical viscosity",
       "name": "eta",
       "needed_by": [
-        "eigenfrequency"
+        "eigenfrequency",
+        "modes",
+        "axisymmetric_eigenfrequency"
       ],
       "unit": "Pa*s"
     },
@@ -1287,7 +1289,8 @@
       "label": "Initial / residual Cauchy stress tensor",
       "name": "residual_stress",
       "needed_by": [
-        "eigenfrequency"
+        "eigenfrequency",
+        "modes"
       ],
       "unit": "Pa"
     },
@@ -2451,6 +2454,11 @@
                     "minimum": 1,
                     "type": "integer"
                   },
+                  "prestress": {
+                    "default": false,
+                    "description": "Prestressed modal. include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+                    "type": "boolean"
+                  },
                   "wavevector": {
                     "default": 0.0,
                     "description": "Longitudinal wavevector [rad/m]. wavevector q along +y; the displacement goes as exp(-j q y)",
@@ -2710,6 +2718,17 @@
           "name": "wavevector",
           "required": false,
           "unit": "rad/m"
+        },
+        {
+          "doc": "include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Prestressed modal",
+          "name": "prestress",
+          "required": false,
+          "unit": ""
         }
       ]
     },

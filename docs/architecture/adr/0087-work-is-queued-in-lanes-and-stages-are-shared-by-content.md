@@ -43,4 +43,4 @@ The runner started every job on a thread of its own at once. The engine refused 
 
 ## Amendment (2026-12-05)
 
-* Superseded on fixed 1-job heavy-lane concurrency and owner permissions by **ADR 156** (`docs/architecture/adr/0156-hardware-aware-compute-profiles-and-multi-slot-queue.md`), adding hardware-aware concurrency planning and `SEC-08` per-session authorization/redaction in shared queues.
+* Superseded on fixed 1-job heavy-lane concurrency and owner permissions by **ADR 157** (`docs/architecture/adr/0157-hardware-aware-compute-profiles-and-multi-slot-queue.md`), adding hardware-aware concurrency planning and `SEC-08` per-session authorization/redaction in shared queues.

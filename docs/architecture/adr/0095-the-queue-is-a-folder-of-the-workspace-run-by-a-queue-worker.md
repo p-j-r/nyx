@@ -43,4 +43,4 @@ ADR 87 gave each `Engine` a queue; ADR 86 put every solve in a child process. Th
 
 ## Amendment (2026-12-05)
 
-* Superseded on strictly 1-item-at-a-time execution, `no backfill`, and isolated named MCP session queues by **ADR 156** (`docs/architecture/adr/0156-hardware-aware-compute-profiles-and-multi-slot-queue.md`), unifying named MCP sessions onto the workspace queue with `SEC-08` session scoping and introducing multi-slot RAM-aware scheduling.
+* Superseded on strictly 1-item-at-a-time execution, `no backfill`, and isolated named MCP session queues by **ADR 157** (`docs/architecture/adr/0157-hardware-aware-compute-profiles-and-multi-slot-queue.md`), unifying named MCP sessions onto the workspace queue with `SEC-08` session scoping and introducing multi-slot RAM-aware scheduling.

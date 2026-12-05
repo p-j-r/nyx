@@ -25,14 +25,14 @@ use std::time::Instant;
 
 /// Base colours: one per triangle (mesh view) or one per vertex (result field).
 pub enum Colors {
-    PerTri(Vec<Color32>),
-    PerVertex(Vec<Color32>),
+    PerTri(Arc<Vec<Color32>>),
+    PerVertex(Arc<Vec<Color32>>),
 }
 
 /// What the data pass produces.
 pub struct SceneData {
     /// world position of every vertex
-    pub pos: Vec<[f32; 3]>,
+    pub pos: Arc<Vec<[f32; 3]>>,
     pub colors: Colors,
 }
 
@@ -47,7 +47,7 @@ pub struct SceneTimes {
 pub struct Scene {
     data_key: u64,
     is3d: bool,
-    pos: Vec<[f32; 3]>,
+    pos: Arc<Vec<[f32; 3]>>,
     colors: Colors,
     closed_orient: Option<f32>,
     cull_backfaces: bool,
@@ -67,8 +67,8 @@ impl Default for Scene {
         Scene {
             data_key: 0,
             is3d: false,
-            pos: vec![],
-            colors: Colors::PerTri(vec![]),
+            pos: Arc::new(vec![]),
+            colors: Colors::PerTri(Arc::new(vec![])),
             closed_orient: None,
             cull_backfaces: false,
             surface_alpha: 1.0,
@@ -357,40 +357,74 @@ impl DepthMask {
             }
         }
         let depth_span = if dmin.is_finite() && dmax.is_finite() { (dmax - dmin).max(1e-6) } else { 1.0 };
-        for &idx in order {
-            let tri = tris[idx as usize];
-            let (sa, sb, sc) = (screen[tri[0] as usize], screen[tri[1] as usize], screen[tri[2] as usize]);
-            let (da, db, dc) = (depth[tri[0] as usize], depth[tri[1] as usize], depth[tri[2] as usize]);
-            let (xmin, xmax) = (sa.x.min(sb.x).min(sc.x), sa.x.max(sb.x).max(sc.x));
-            let (ymin, ymax) = (sa.y.min(sb.y).min(sc.y), sa.y.max(sb.y).max(sc.y));
-            if xmax < rect.left() || xmin > rect.right() || ymax < rect.top() || ymin > rect.bottom() {
-                continue;
-            }
-            let cx0 = (((xmin - rect.left()) / cell).floor() as isize).clamp(0, w as isize - 1) as usize;
-            let cx1 = (((xmax - rect.left()) / cell).ceil() as isize).clamp(0, w as isize - 1) as usize;
-            let cy0 = (((ymin - rect.top()) / cell).floor() as isize).clamp(0, h as isize - 1) as usize;
-            let cy1 = (((ymax - rect.top()) / cell).ceil() as isize).clamp(0, h as isize - 1) as usize;
-            let denom = (sb.y - sc.y) * (sa.x - sc.x) + (sc.x - sb.x) * (sa.y - sc.y);
-            if denom.abs() < 1e-6 {
-                continue;
-            }
-            for cy in cy0..=cy1 {
-                let py = rect.top() + (cy as f32 + 0.5) * cell;
-                for cx in cx0..=cx1 {
-                    let px = rect.left() + (cx as f32 + 0.5) * cell;
-                    let l0 = ((sb.y - sc.y) * (px - sc.x) + (sc.x - sb.x) * (py - sc.y)) / denom;
-                    let l1 = ((sc.y - sa.y) * (px - sc.x) + (sa.x - sc.x) * (py - sc.y)) / denom;
-                    let l2 = 1.0 - l0 - l1;
-                    if l0 >= -0.02 && l1 >= -0.02 && l2 >= -0.02 {
-                        let d = l0 * da + l1 * db + l2 * dc;
-                        let cell_idx = cy * w + cx;
-                        if d < zbuf[cell_idx] {
-                            zbuf[cell_idx] = d;
+
+        struct TriMeta {
+            cx0: usize,
+            cx1: usize,
+            cy0: usize,
+            cy1: usize,
+            sa: Pos2,
+            sb: Pos2,
+            sc: Pos2,
+            da: f32,
+            db: f32,
+            dc: f32,
+            denom: f32,
+        }
+
+        let metas: Vec<TriMeta> = order
+            .par_iter()
+            .filter_map(|&idx| {
+                let tri = tris[idx as usize];
+                let (sa, sb, sc) = (screen[tri[0] as usize], screen[tri[1] as usize], screen[tri[2] as usize]);
+                let (da, db, dc) = (depth[tri[0] as usize], depth[tri[1] as usize], depth[tri[2] as usize]);
+                let (xmin, xmax) = (sa.x.min(sb.x).min(sc.x), sa.x.max(sb.x).max(sc.x));
+                let (ymin, ymax) = (sa.y.min(sb.y).min(sc.y), sa.y.max(sb.y).max(sc.y));
+                if xmax < rect.left() || xmin > rect.right() || ymax < rect.top() || ymin > rect.bottom() {
+                    return None;
+                }
+                let denom = (sb.y - sc.y) * (sa.x - sc.x) + (sc.x - sb.x) * (sa.y - sc.y);
+                if denom.abs() < 1e-6 {
+                    return None;
+                }
+                let cx0 = (((xmin - rect.left()) / cell).floor() as isize).clamp(0, w as isize - 1) as usize;
+                let cx1 = (((xmax - rect.left()) / cell).ceil() as isize).clamp(0, w as isize - 1) as usize;
+                let cy0 = (((ymin - rect.top()) / cell).floor() as isize).clamp(0, h as isize - 1) as usize;
+                let cy1 = (((ymax - rect.top()) / cell).ceil() as isize).clamp(0, h as isize - 1) as usize;
+                Some(TriMeta { cx0, cx1, cy0, cy1, sa, sb, sc, da, db, dc, denom })
+            })
+            .collect();
+
+        let strip_h = (h / rayon::current_num_threads().max(1)).clamp(8, 32);
+        zbuf.par_chunks_mut(strip_h * w).enumerate().for_each(|(strip_idx, chunk)| {
+            let y0 = strip_idx * strip_h;
+            let chunk_rows = chunk.len() / w;
+            let y1 = y0 + chunk_rows.saturating_sub(1);
+            for m in &metas {
+                if m.cy1 < y0 || m.cy0 > y1 {
+                    continue;
+                }
+                let row_start = m.cy0.max(y0);
+                let row_end = m.cy1.min(y1);
+                for cy in row_start..=row_end {
+                    let py = rect.top() + (cy as f32 + 0.5) * cell;
+                    let local_row = (cy - y0) * w;
+                    for cx in m.cx0..=m.cx1 {
+                        let px = rect.left() + (cx as f32 + 0.5) * cell;
+                        let l0 = ((m.sb.y - m.sc.y) * (px - m.sc.x) + (m.sc.x - m.sb.x) * (py - m.sc.y)) / m.denom;
+                        let l1 = ((m.sc.y - m.sa.y) * (px - m.sc.x) + (m.sa.x - m.sc.x) * (py - m.sc.y)) / m.denom;
+                        let l2 = 1.0 - l0 - l1;
+                        if l0 >= -0.02 && l1 >= -0.02 && l2 >= -0.02 {
+                            let d = l0 * m.da + l1 * m.db + l2 * m.dc;
+                            let cell_idx = local_row + cx;
+                            if d < chunk[cell_idx] {
+                                chunk[cell_idx] = d;
+                            }
                         }
                     }
                 }
             }
-        }
+        });
         Self { origin: rect.min, cell, w, h, zbuf, depth_span }
     }
 
@@ -436,7 +470,7 @@ mod tests {
         let mut cam = Camera::default();
         cam.fit(([0.0; 3], [1.0, 1.0, 0.0]), Vec2::new(400.0, 300.0), false, 0.0);
         let mut sc = Scene::default();
-        let make = || SceneData { pos: pos.clone(), colors: Colors::PerTri(vec![Color32::RED, Color32::BLUE]) };
+        let make = || SceneData { pos: Arc::new(pos.clone()), colors: Colors::PerTri(Arc::new(vec![Color32::RED, Color32::BLUE])) };
         let c = Pos2::new(200.0, 150.0);
         let t = sc.update(1, make, &tris, &cam, c);
         assert!(t.data.is_some() && t.rotation.is_some() && t.camera.is_some());
@@ -470,7 +504,7 @@ mod tests {
         cam.pitch = std::f32::consts::FRAC_PI_2;
         let mut sc = Scene::default();
         let c = Pos2::new(200.0, 150.0);
-        sc.update(7, || SceneData { pos: pos.clone(), colors: Colors::PerTri(vec![Color32::GRAY; 4]) }, &tris, &cam, c);
+        sc.update(7, || SceneData { pos: Arc::new(pos.clone()), colors: Colors::PerTri(Arc::new(vec![Color32::GRAY; 4])) }, &tris, &cam, c);
         let d: Vec<f32> = sc.order.iter().map(|&t| tris[t as usize].iter().map(|&v| sc.depth()[v as usize]).sum()).collect();
         assert!(d.windows(2).all(|w| w[0] >= w[1]), "far first: {d:?}");
         let mid = cam.project([0.7, 0.3, 0.5], c).0;

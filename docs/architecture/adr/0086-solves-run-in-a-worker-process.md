@@ -43,4 +43,4 @@ A 3D solve can need more memory than the machine has (the A7 meshes need about 2
 
 ## Amendment (2026-12-05)
 
-* Superseded on single-job concurrency and backfill by **ADR 156** (`docs/architecture/adr/0156-hardware-aware-compute-profiles-and-multi-slot-queue.md`), which introduces hardware-aware per-child thread allocation, native macOS `system_memory`/`peak_memory`, same-band RAM estimation, and bounded backfill across multi-slot shared queues.
+* Superseded on single-job concurrency and backfill by **ADR 157** (`docs/architecture/adr/0157-hardware-aware-compute-profiles-and-multi-slot-queue.md`), which introduces hardware-aware per-child thread allocation, native macOS `system_memory`/`peak_memory`, same-band RAM estimation, and bounded backfill across multi-slot shared queues.

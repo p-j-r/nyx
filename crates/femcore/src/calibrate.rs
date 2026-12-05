@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! Lightweight >L3 DRAM-bandwidth saturation calibration (`ADR 156`).
+//! Lightweight >L3 DRAM-bandwidth saturation calibration (`ADR 157`).
 //!
 //! Runs a strictly out-of-L3-cache STREAM-triad sweep (`a[i] = b[i] + 3.0 * c[i]`) using isolated
 //! temporary `rayon::ThreadPool`s so calling calibration never mutates the global solver pool `OnceLock`.

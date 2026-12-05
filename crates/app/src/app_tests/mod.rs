@@ -1208,7 +1208,8 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     assert_eq!(a.shell.open[&wid].title(), "soi300_blank_gui");
     assert_eq!(a.active().as_deref(), Some("ems"));
 
-    // Click "+ parameter" and inspect frame-1 TextEdit rects & feedback layout stability
+    // Click "+ parameter" on the default Nyxling 2D workflow and inspect frame-1 TextEdit rects & feedback layout stability
+    let initial_params = a.geom_edit.params.len();
     let texts = gui_frame(&mut a, egui::RawInput::default());
     let add_param_rect = gui_find_text(&texts, "+ parameter").expect("+ parameter button");
     // Click "+ parameter" (down + up -> frame 1 of the new parameter row!)
@@ -1241,10 +1242,15 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         .map(|(_, _, r)| r)
         .filter(|r| r.center().y > params_hdr_f1.max.y && r.center().y < add_param_f1.min.y && r.max.x < 700.0)
         .collect();
-    param_boxes_f1.sort_by(|a, b| a.min.x.partial_cmp(&b.min.x).unwrap());
-    assert_eq!(param_boxes_f1.len(), 2, "expected param_name and param_val boxes on frame 1: {param_boxes_f1:?}");
-    assert!(param_boxes_f1[0].width() >= 72.0, "frame-1 param_name width={}", param_boxes_f1[0].width());
-    assert!(param_boxes_f1[1].width() >= 104.0, "frame-1 param_val width={}", param_boxes_f1[1].width());
+    param_boxes_f1.sort_by_key(|a| (a.center().y as i32 / 14, a.min.x as i32));
+    assert_eq!(
+        param_boxes_f1.len(),
+        (initial_params + 1) * 2,
+        "expected 2 boxes per parameter on frame 1: {param_boxes_f1:?}"
+    );
+    let last_pair = &param_boxes_f1[param_boxes_f1.len() - 2..];
+    assert!(last_pair[0].width() >= 72.0, "frame-1 param_name width={}", last_pair[0].width());
+    assert!(last_pair[1].width() >= 104.0, "frame-1 param_val width={}", last_pair[1].width());
 
     // Verify Parameters/Features y-positions shift by 0.0 px while feedback_tick transitions from Pending to Ready
     assert!(matches!(a.feedback.size, crate::feedback::SizeView::Pending), "expected Pending feedback: {:?}", a.feedback.size);
@@ -1263,7 +1269,13 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     assert_eq!(y_params_ready - y_params_pending, 0.0, "Parameters shifted vertically during feedback transition");
     assert_eq!(y_features_ready - y_features_pending, 0.0, "Features shifted vertically during feedback transition");
 
-    // Add 2nd parameter and set w = 500 nm (5e-7) and h_si = 300 nm (3e-7) while Parameters is visible
+    // Clear the default Nyxling 2D features and parameters with one click on "Clear all"
+    gui_click_text(&mut a, "Clear all");
+    assert!(a.geom_edit.features.is_empty(), "Clear all should remove default critter features");
+    assert!(a.geom_edit.params.is_empty(), "Clear all should remove default critter parameters");
+
+    // Add 2 parameters and set w = 500 nm (5e-7) and h_si = 300 nm (3e-7) while Parameters is visible
+    gui_click_text(&mut a, "+ parameter");
     gui_click_text(&mut a, "+ parameter");
     assert_eq!(a.geom_edit.params.len(), 2);
     let texts = gui_frame(&mut a, egui::RawInput::default());
@@ -1317,33 +1329,7 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         .expect("adapt_s TextEdit");
     gui_type_in_rect(&mut a, sf_box, "0.85");
     assert_eq!(a.mesh_edit.adapt_scale, Some(0.85));
-
-    // Scroll the Geometry inspector so the Features section and both "✕" buttons are visible
-    for _ in 0..8 {
-        let t = gui_frame(&mut a, egui::RawInput::default());
-        if let Some(fh) = gui_find_text(&t, "Features") {
-            let rms = t.iter().filter(|(s, r)| s == "✕" && r.max.x < 700.0 && r.center().y > fh.max.y).count();
-            if rms >= 2 {
-                break;
-            }
-        }
-        gui_scroll_inspector(&mut a, 220.0);
-    }
-
-    // Remove the default 'regions' overlay and 'plate_box' rectangle via GUI clicks
-    // (clicking the bottom-most "✕" button in the feature list first removes 'regions', then 'plate_box')
-    for _ in 0..2 {
-        let texts = gui_frame(&mut a, egui::RawInput::default());
-        let features_hdr = gui_find_text(&texts, "Features").expect("Features heading");
-        let rm_rect = texts
-            .iter()
-            .filter(|(t, r)| t == "✕" && r.max.x < 700.0 && r.center().y > features_hdr.max.y)
-            .map(|(_, r)| *r)
-            .max_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap())
-            .expect("remove feature button");
-        gui_click_at(&mut a, rm_rect.center());
-    }
-    assert!(a.geom_edit.features.is_empty(), "default features removed");
+    assert!(a.geom_edit.features.is_empty(), "features already cleared before adding custom waveguide rectangles");
 
     // Build the 3 rectangles: r_box, r_clad, r_si via GUI clicks/edits
     let rect_specs = [
@@ -2365,4 +2351,178 @@ fn e2e_gui_ergonomics_shortcuts_and_calm_affordances() {
     }
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn third_sidebar_picker_esc_priority_inline_materials_and_hud_slice() {
+    let root = std::env::temp_dir().join(format!("nyx-e2e-picker-hud-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut a = app();
+    wait_idle(&mut a, 30);
+    a.attach_workspace(root.clone());
+    assert!(a.shell.active());
+
+    // Create a blank 2D EM waves workflow -> spawns Nyxling 2D automatically
+    gui_click_text(&mut a, "+");
+    gui_click_text(&mut a, "Blank experiment");
+    gui_click_text(&mut a, "EM waves");
+    gui_click_text(&mut a, "2D section");
+    gui_click_text(&mut a, "Create workflow");
+    wait_idle(&mut a, 30);
+
+    // Toggle Overview open (Alt+O), scroll down to "+ add feature", open third sidebar picker, and press Esc:
+    // Esc must close the picker first while leaving Overview open!
+    gui_send_key(&mut a, egui::Key::O, egui::Modifiers::ALT);
+    assert!(a.shell.current_mut().unwrap().overview_open);
+    for _ in 0..8 {
+        let t = gui_frame(&mut a, egui::RawInput::default());
+        if t.iter().any(|(s, r)| s == "+ add feature" && r.max.x < 700.0 && r.max.y <= E2E_SCREEN.y - 20.0) {
+            break;
+        }
+        gui_scroll_inspector(&mut a, -220.0);
+    }
+    gui_click_text(&mut a, "+ add feature");
+    assert_eq!(a.active_picker().open, Some(crate::picker::PickerKind::AddFeature));
+
+    gui_send_key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!a.active_picker().is_open(), "Esc must close third sidebar picker first");
+    assert!(a.shell.current_mut().unwrap().overview_open, "Esc on open picker must not close Overview");
+    // Close Overview for clean canvas and scroll back up to clad_box's inline "silica" pill
+    gui_send_key(&mut a, egui::Key::O, egui::Modifiers::ALT);
+    for _ in 0..8 {
+        let t = gui_frame(&mut a, egui::RawInput::default());
+        if t.iter().any(|(s, r)| s == "silica" && r.max.x < 700.0 && r.min.y >= 245.0) {
+            break;
+        }
+        gui_scroll_inspector(&mut a, 220.0);
+    }
+
+    // Click inline material pill ("silica") on the clad feature -> opens third sidebar Material picker
+    let texts = gui_frame(&mut a, egui::RawInput::default());
+    let silica_pill = texts
+        .iter()
+        .filter(|(t, r)| t == "silica" && r.max.x < 700.0)
+        .map(|(_, r)| *r)
+        .next()
+        .expect("inline material pill 'silica' in Geometry inspector");
+    gui_click_at(&mut a, silica_pill.center());
+    assert!(matches!(
+        a.active_picker().open,
+        Some(crate::picker::PickerKind::Material { target_region: Some(ref r), .. }) if r == "clad"
+    ));
+
+    // Type "silicon" into the auto-focused search box, pick it -> auto-collapses unpinned sidebar & updates "clad"
+    let mut search_in = egui::RawInput::default();
+    search_in.events.push(egui::Event::Text("silicon".into()));
+    let ptexts = gui_frame(&mut a, search_in);
+    let si_stem = ptexts
+        .iter()
+        .rev()
+        .find(|(t, r)| t == "silicon" && r.max.x < 900.0)
+        .map(|(_, r)| *r)
+        .expect("'silicon' row inside third sidebar Material picker");
+    gui_click_at(&mut a, si_stem.center());
+    assert!(!a.active_picker().is_open(), "unpinned Material picker must auto-collapse after pick");
+    assert_eq!(
+        a.engine.project().spec("ems").unwrap().materials.get("clad"),
+        Some(&nyx_engine::facade::physics::MaterialAssign::Named("silicon".into()))
+    );
+
+    // Switch to a 3D solid blank critter (Nyxling3D) via top_bar '+' -> New workflow sheet and click "Slice" -> "Z" in 3D HUD
+    let texts = gui_frame(&mut a, egui::RawInput::default());
+    let top_plus = texts
+        .iter()
+        .filter(|(t, _)| t == "+")
+        .map(|(_, r)| *r)
+        .min_by(|x, y| x.min.y.partial_cmp(&y.min.y).unwrap())
+        .expect("top_bar '+' button");
+    gui_click_at(&mut a, top_plus.center());
+    gui_click_text(&mut a, "Blank experiment");
+    gui_click_text(&mut a, "EM waves");
+    gui_click_text(&mut a, "3D solid (CAD-style)");
+    gui_click_text(&mut a, "Create workflow");
+    wait_idle(&mut a, 30);
+    assert_eq!(a.doc.dim(), 3);
+    assert!(a.doc.mesh.as_ref().is_some_and(|m| m.n_cells() > 0 && m.n_cells() < 15_000));
+
+    gui_click_text(&mut a, "Slice");
+    assert!(a.slice_hud_open, "Slice HUD button must toggle slice popover open");
+    gui_click_text(&mut a, "Z");
+    assert_eq!(a.mesh_clip_axis, Some(2), "Z button in Slice HUD must set Z clip axis");
+    assert_eq!(a.vp.clip_axis, Some(2));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn preview_run_point_switches_to_preview_origin_and_returns_to_live() {
+    use nyx_engine::facade::physics::{Field, Solution, SolveResult};
+    use nyx_engine::facade::SimplexMesh;
+    use std::collections::BTreeMap;
+
+    let mut a = app();
+    let mesh = SimplexMesh::new(
+        2,
+        vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        vec![0, 1, 2],
+        vec![1],
+        vec![0, 1, 1, 2, 2, 0],
+        vec![1, 1, 1],
+    );
+    let live_res = Arc::new(SolveResult {
+        physics: "ems".into(),
+        study: "modes".into(),
+        order: 1,
+        dim: 2,
+        dofs: 3,
+        seconds: 0.05,
+        solutions: vec![Solution {
+            label: "live m1".into(),
+            fields: vec![Field::scalar("|E|", "V/m", vec![1.0, 1.0, 1.0])],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    a.doc.set_preview_mesh(Arc::new(mesh.clone()), None);
+    a.results.push(crate::state::ResultView::new("Modes".into(), Some("ems".into()), live_res, &mesh));
+    a.current = Some(0);
+
+    let prev_res = Arc::new(SolveResult {
+        physics: "ems".into(),
+        study: "modes".into(),
+        order: 1,
+        dim: 2,
+        dofs: 3,
+        seconds: 0.03,
+        solutions: vec![
+            Solution {
+                label: "prev m1".into(),
+                fields: vec![Field::scalar("|E|", "V/m", vec![2.0, 2.0, 2.0])],
+                ..Default::default()
+            },
+            Solution {
+                label: "prev m2".into(),
+                fields: vec![Field::scalar("|E|", "V/m", vec![3.0, 3.0, 3.0])],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    a.enter_preview_result(
+        "w = 450 nm".into(),
+        Some("run-42".into()),
+        Arc::new(mesh.clone()),
+        None,
+        BTreeMap::from([("ems".into(), prev_res)]),
+        1,
+    );
+    assert!(a.is_previewing());
+    assert_eq!(a.results[0].sol, 1);
+    assert_eq!(a.results[0].sols[1].label, "prev m2");
+
+    a.return_to_live_results();
+    assert!(!a.is_previewing());
+    assert_eq!(a.results[0].sols[0].label, "live m1");
 }

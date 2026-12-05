@@ -58,4 +58,4 @@ Several runtime assumptions in existing crates also assumed a flat developer dir
 
 ## Amendment (2026-12-05)
 
-* Amended by **ADR 156** (`docs/architecture/adr/0156-hardware-aware-compute-profiles-and-multi-slot-queue.md`): `nyx-setup` (GUI + CLI) and desktop Settings extend `UserConfig` (`config.json`) via locked read-modify-write with compute profile preferences (`Keep PC Smooth` / `Balanced` / `Max Performance`) and optional non-fatal DRAM-bandwidth calibration without breaking `install_manifest.v1` or `install_report.v1`.
+* Amended by **ADR 157** (`docs/architecture/adr/0157-hardware-aware-compute-profiles-and-multi-slot-queue.md`): `nyx-setup` (GUI + CLI) and desktop Settings extend `UserConfig` (`config.json`) via locked read-modify-write with compute profile preferences (`Keep PC Smooth` / `Balanced` / `Max Performance`) and optional non-fatal DRAM-bandwidth calibration without breaking `install_manifest.v1` or `install_report.v1`.

@@ -58,6 +58,16 @@ pub enum Sheet {
     Feedback,
 }
 
+/// CTA state shown under scatter plots when clicking a point whose stored fields are absent (e.g. 3D sweep point).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewMissCta {
+    pub label: String,
+    pub run_id: Option<String>,
+    pub sweep: Option<(u64, usize)>,
+    pub mode_idx: usize,
+}
+
+/// The workflow tab state (`K2`).
 pub struct OpenWf {
     pub id: String,
     pub dir: Option<WorkflowDir>,
@@ -109,6 +119,9 @@ pub struct OpenWf {
     pub subcard_pos: Option<egui::Pos2>,
     pub split_results: bool,
     pub parked_regions: BTreeSet<String>,
+    pub run_sweep_map: HashMap<String, (u64, usize)>,
+    pub preview_miss_cta: Option<PreviewMissCta>,
+    pub picker: crate::picker::PickerState,
 }
 
 impl OpenWf {
@@ -161,6 +174,9 @@ impl OpenWf {
             subcard_pos: None,
             split_results: false,
             parked_regions: BTreeSet::new(),
+            run_sweep_map: HashMap::new(),
+            preview_miss_cta: None,
+            picker: Default::default(),
         }
     }
 
@@ -177,8 +193,10 @@ impl OpenWf {
             self.runs = r;
             self.runs_bad = bad;
             self.selected.retain(|s| self.runs.iter().any(|r| &r.id == s));
+            self.run_sweep_map.retain(|rid, _| self.runs.iter().any(|r| &r.id == rid));
         } else {
             self.runs.clear();
+            self.run_sweep_map.clear();
         }
     }
 }
@@ -640,6 +658,7 @@ impl App {
     pub fn clear_live_model(&mut self) {
         self.shell.loaded = None;
         self.shell.live_run = None;
+        self.live_preview_backup = None;
         self.engine.set_project(nyx_engine::Project::new("", 2));
         self.doc = crate::state::Doc::default();
         self.results.clear();
@@ -753,6 +772,7 @@ impl App {
 
     /// The engine has a new project (opened, or made): the window takes over its geometry and settings and meshes it.
     fn adopt_project(&mut self) {
+        self.live_preview_backup = None;
         self.doc = crate::state::Doc::default();
         self.results.clear();
         self.current = None;
