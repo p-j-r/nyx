@@ -22,15 +22,16 @@
 
 use crate::excitation::{Excitation, ExcitationSpec};
 use crate::ibc::{sheet2d_tangent_frame_3d, sorted3, EPS0, ETA0, MU0};
+use crate::mixed_ops::mixed_output_space;
 use crate::modes::{assemble_modes_with_bcs, solve_mode_pairs, EpsCell, C0};
 use crate::problem::{symmetry_facet_flags_mixed, Problem, Study};
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::fem::{geometry, CurvedTet};
 use femcore::fem_mixed::{
-    cell_corner_ref_coords, facet_lagrange_shape, facet_rule_mixed, lagrange_shape_into, quad_rule_mixed,
-    transfinite_quad_center, IsoparametricCell, LagrangeSpace,
+    cell_corner_ref_coords, facet_lagrange_shape, facet_rule_mixed, lagrange_ref_nodes, lagrange_shape_into,
+    quad_rule_mixed, transfinite_quad_center, IsoparametricCell, LagrangeSpace,
 };
-use femcore::fields::{local_bary, node_average, CellFields};
+use femcore::fields::{node_average_mixed, CellFields};
 use femcore::linalg::csr::{c, C};
 use femcore::linalg::matfree::Gll;
 use femcore::linalg::prom::s_to_z_and_y_checked;
@@ -43,8 +44,8 @@ use femcore::mesh::SimplexMesh;
 use femcore::props::PmlDir;
 use nyx_physics::decode::Params;
 use nyx_physics::{
-    cell_fields_of, discretise, discretise_mixed, Ctx, DrivenPortData, Error, Field, FieldFrame, Mesh,
-    MixedToSimplexProjector, Scalar, Solution, SolveResult,
+    cell_fields_of, discretise_mixed, Ctx, DrivenPortData, Error, Field, FieldFrame, Mesh, Scalar, Solution,
+    SolveResult,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -4742,20 +4743,19 @@ pub fn solve_dgtd(asm: &DgtdAssembly) -> Result<DgtdSolve, String> {
 /// Stage 3 of the DGTD solver (`ADR 9`, `ADR 144`): extracts broadband modal scattering matrices into
 /// [`DrivenPortData`], packages LTS and time-monitor outputs into [`DgtdData`], and projects frequency-domain
 /// DFT fields onto [`SolveResult`].
-pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<SolveResult, String> {
-    let simplex = discretise(mesh).map_err(|e| e.to_string())?;
-    let nc_s = simplex.n_cells();
-    let nv_s = simplex.n_points();
+pub fn dgtd_fields(_mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<SolveResult, String> {
     let out_order = problem_output_order(asm.basis_order);
-    let nd_s = simplex.n_dofs(out_order);
-    let nloc_s = simplex.nloc(out_order);
-    let bary = local_bary(simplex.dim, out_order);
+    let space = mixed_output_space(out_order);
+    let nc = asm.mixed.n_cells();
+    let stride = asm.mixed.max_lagrange_nloc(space);
+    let ref_table: [Vec<[f64; 3]>; 5] = [
+        lagrange_ref_nodes(CellType::Tri, space),
+        lagrange_ref_nodes(CellType::Quad, space),
+        lagrange_ref_nodes(CellType::Tet, space),
+        lagrange_ref_nodes(CellType::Prism, space),
+        lagrange_ref_nodes(CellType::Hex, space),
+    ];
 
-    let proj = if !asm.mixed.is_pure_simplex() {
-        Some(MixedToSimplexProjector::new(&asm.mixed, &simplex).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
     let gll = Gll::new(asm.basis_order);
     let mut vals_buf = Vec::new();
     let mut dxi_buf = Vec::new();
@@ -4777,30 +4777,27 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
             c(1.0, 0.0)
         };
 
-        let mut e_cell =
-            [vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s]];
+        let mut e_cell = [
+            vec![c(f64::NAN, f64::NAN); nc * stride],
+            vec![c(f64::NAN, f64::NAN); nc * stride],
+            vec![c(f64::NAN, f64::NAN); nc * stride],
+        ];
         let mut h_cell = if asm.compute_cell_fields {
-            Some([vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s], vec![c(0.0, 0.0); nc_s * nloc_s]])
+            Some([
+                vec![c(f64::NAN, f64::NAN); nc * stride],
+                vec![c(f64::NAN, f64::NAN); nc * stride],
+                vec![c(f64::NAN, f64::NAN); nc * stride],
+            ])
         } else {
             None
         };
 
-        for sc in 0..nc_s {
-            let orig_ci = proj.as_ref().map_or(sc, |p| p.parent_cell(sc));
-            let cell = &asm.cells[orig_ci];
+        for ci in 0..nc {
+            let cell = &asm.cells[ci];
             let base = cell.dof_offset;
-            let cv = simplex.cell(sc);
-            for (i, l) in bary.iter().enumerate() {
-                let mut x_pt = [0.0; 3];
-                for (a, &la) in l.iter().enumerate() {
-                    let p_v = simplex.point(cv[a] as usize);
-                    for k in 0..simplex.dim {
-                        x_pt[k] += la * p_v[k];
-                    }
-                }
-                let xi =
-                    locate_point_in_cell(&asm.mixed, orig_ci, x_pt).unwrap_or_else(|| ref_nodes_center(cell.cell_type));
-                dg_shape_into(cell.cell_type, asm.basis_order, &gll, &xi, &mut vals_buf, &mut dxi_buf);
+            let refs = &ref_table[cell.cell_type.code() as usize];
+            for (i, xi) in refs.iter().enumerate() {
+                dg_shape_into(cell.cell_type, asm.basis_order, &gll, xi, &mut vals_buf, &mut dxi_buf);
                 let mut eq = [c(0.0, 0.0); 3];
                 let mut hq = [c(0.0, 0.0); 3];
                 if let (Some(de_f), Some(dh_f)) = (sol.dft_e.get(fi), sol.dft_h.get(fi)) {
@@ -4822,7 +4819,7 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
                         }
                     }
                 }
-                let slot = sc * nloc_s + i;
+                let slot = ci * stride + i;
                 for k in 0..3 {
                     e_cell[k][slot] = eq[k];
                 }
@@ -4847,19 +4844,14 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
         let (ey_re, ey_im) = split_re_im(&e_cell[1]);
         let (ez_re, ez_im) = split_re_im(&e_cell[2]);
 
-        let mut ex_n_re = node_average(&simplex, &ex_re, 1, out_order);
-        let mut ex_n_im = node_average(&simplex, &ex_im, 1, out_order);
-        let mut ey_n_re = node_average(&simplex, &ey_re, 1, out_order);
-        let mut ey_n_im = node_average(&simplex, &ey_im, 1, out_order);
-        let mut ez_n_re = node_average(&simplex, &ez_re, 1, out_order);
-        let mut ez_n_im = node_average(&simplex, &ez_im, 1, out_order);
-        ex_n_re.truncate(nv_s);
-        ex_n_im.truncate(nv_s);
-        ey_n_re.truncate(nv_s);
-        ey_n_im.truncate(nv_s);
-        ez_n_re.truncate(nv_s);
-        ez_n_im.truncate(nv_s);
-        let mag: Vec<f64> = (0..nv_s)
+        let ex_n_re = node_average_mixed(&asm.mixed, &ex_re, 1, space);
+        let ex_n_im = node_average_mixed(&asm.mixed, &ex_im, 1, space);
+        let ey_n_re = node_average_mixed(&asm.mixed, &ey_re, 1, space);
+        let ey_n_im = node_average_mixed(&asm.mixed, &ey_im, 1, space);
+        let ez_n_re = node_average_mixed(&asm.mixed, &ez_re, 1, space);
+        let ez_n_im = node_average_mixed(&asm.mixed, &ez_im, 1, space);
+        let nd_out = ex_n_re.len();
+        let mag: Vec<f64> = (0..nd_out)
             .map(|i| {
                 (ex_n_re[i].powi(2)
                     + ex_n_im[i].powi(2)
@@ -4871,16 +4863,12 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
             })
             .collect();
         let peak = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-30);
-        let pad = |mut v: Vec<f64>| {
-            v.resize(nd_s, 0.0);
-            v
-        };
 
         let cell_fields = if let Some(ref hc) = h_cell {
             let (hx_re, hx_im) = split_re_im(&hc[0]);
             let (hy_re, hy_im) = split_re_im(&hc[1]);
             let (hz_re, hz_im) = split_re_im(&hc[2]);
-            let mut cf = CellFields::new(&simplex, out_order);
+            let mut cf = CellFields::new_mixed(&asm.mixed, out_order);
             cf.push_complex("Ex", "V/m", ex_re, ex_im);
             cf.push_complex("Ey", "V/m", ey_re, ey_im);
             cf.push_complex("Ez", "V/m", ez_re, ez_im);
@@ -4897,10 +4885,10 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
             value: Some(freq_hz),
             eigenvalue: Some([freq_hz, 0.0]),
             fields: vec![
-                Field::scalar("|E|", "a.u.", pad(mag.iter().map(|v| v / peak).collect())),
-                Field::scalar("Re Ex", "a.u.", pad(ex_n_re.iter().map(|v| v / peak).collect())),
-                Field::scalar("Re Ey", "a.u.", pad(ey_n_re.iter().map(|v| v / peak).collect())),
-                Field::scalar("Re Ez", "a.u.", pad(ez_n_re.iter().map(|v| v / peak).collect())),
+                Field::scalar("|E|", "a.u.", mag.iter().map(|v| v / peak).collect()),
+                Field::scalar("Re Ex", "a.u.", ex_n_re.iter().map(|v| v / peak).collect()),
+                Field::scalar("Re Ey", "a.u.", ey_n_re.iter().map(|v| v / peak).collect()),
+                Field::scalar("Re Ez", "a.u.", ez_n_re.iter().map(|v| v / peak).collect()),
             ],
             cell_fields,
         });

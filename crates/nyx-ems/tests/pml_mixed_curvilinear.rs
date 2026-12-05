@@ -7,7 +7,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use femcore::edge_mixed::{eval_cell_basis_2d, nedelec_nloc, NedEvalScratch, NedMixed};
-use femcore::fem_mixed::{quad_rule_mixed, IsoparametricCell};
+use femcore::fem_mixed::{lagrange_nloc, quad_rule_mixed, IsoparametricCell, LagrangeSpace};
 use femcore::linalg::csr::{c, CCoo, C};
 use femcore::linalg::driver::{DirectSolver, IterativeCurlCurlOptions};
 use femcore::mesh::cells::{CellMesh, CellType};
@@ -16,13 +16,13 @@ use femcore::meshing::pml_box::{build_pml, PmlSpec};
 use femcore::props::{Periodic, Pml, PmlCoord, PmlDir, PmlProfile};
 use nyx_ems::mixed_ops::{iso_mu_inv_c3, C3};
 use nyx_ems::{
-    assemble_emw_eigen_mixed, run, solve_cavity_mixed_ams, solve_mixed_curl_curl_iterative, EmPmlTable, Ems,
-    LumpedPortBc, Problem, Study, WavePortBc, C0,
+    assemble_emw_eigen_mixed, run, solve_cavity_mixed_ams, solve_mixed_curl_curl_iterative, DgtdConfig,
+    DgtdPolarization, EmPmlTable, Ems, LumpedPortBc, Problem, Study, WavePortBc, C0,
 };
-use nyx_physics::testkit::cell_fields_reproduce_the_plot_fields;
+use nyx_physics::testkit::cell_fields_reproduce_the_plot_fields_mixed;
 use nyx_physics::{
-    discretise, discretise_mixed, BcSpec, Ctx, DrivenPortData, Error, LabelResolver, MaterialAssign, Mesh, ProblemSpec,
-    Scalar, StudySpec, DRIVEN_PORT_KEY,
+    check_result_finite_mixed, discretise, discretise_mixed, BcSpec, Ctx, DrivenPortData, Error, LabelResolver,
+    MaterialAssign, Mesh, ProblemSpec, Scalar, StudySpec, DRIVEN_PORT_KEY,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -228,7 +228,7 @@ fn build_c4v_symmetric_tet_box(l_xy: f64, h_z: f64, n_xy: usize, n_z: usize) -> 
 fn axisymmetric_empty_sphere_touching_r_zero_matches_bessel_zeros_m0_m1_m2() {
     let r_sphere = 0.05;
     let mesh = build_half_disk_mixed_2d(0.015, 0.035, r_sphere, 14, 3, 2, 1);
-    let simplex = discretise(&mesh).unwrap();
+    let mixed = discretise_mixed(&mesh).unwrap();
     let progress = Arc::new(femcore::progress::Progress::new());
 
     // Exact analytical spherical Bessel cavity roots `k * R`:
@@ -251,7 +251,7 @@ fn axisymmetric_empty_sphere_touching_r_zero_matches_bessel_zeros_m0_m1_m2() {
         p.materials.default.insert("eps_r".into(), 1.0);
         p.materials.default.insert("mu_r".into(), 1.0);
         let res = run(&mesh, &p, &progress).expect("axisymmetric sphere touching r=0");
-        cell_fields_reproduce_the_plot_fields(&simplex, &res);
+        cell_fields_reproduce_the_plot_fields_mixed(&mixed, &res);
 
         let f_got = res
             .solutions
@@ -294,7 +294,7 @@ fn axisymmetric_spherical_pml_touching_r_zero_damps_radiating_quasinormal_modes(
         }
     }
     let mesh = Mesh::D2(cm);
-    let simplex = discretise(&mesh).unwrap();
+    let mixed = discretise_mixed(&mesh).unwrap();
     let progress = Arc::new(femcore::progress::Progress::new());
 
     // Magnetic dipole TE_{01\delta} / TE_{11\delta} resonance of an eps_r = 16 sphere of radius a = 0.02 m sits near k0 a * 4 ~ pi => f ~ 1.87 GHz
@@ -315,7 +315,7 @@ fn axisymmetric_spherical_pml_touching_r_zero_damps_radiating_quasinormal_modes(
             },
         );
         let res = run(&mesh, &p, &progress).expect("axisymmetric spherical PML solve");
-        cell_fields_reproduce_the_plot_fields(&simplex, &res);
+        cell_fields_reproduce_the_plot_fields_mixed(&mixed, &res);
         let eig = res.solutions[0].eigenvalue.expect("complex radiating eigenvalue");
         assert!(eig[0] > 1.5e9 && eig[0] < 2.3e9, "m={m}: unexpected Re(f) = {:.4e}", eig[0]);
         assert!(eig[1] > 1e6, "m={m}: passive outgoing radiation must have Im(f) > 0, got {:.4e}", eig[1]);
@@ -426,12 +426,23 @@ fn cavity_3d_native_tet_prism_hex_preserves_c4v_symmetry_reduces_dofs_and_conver
 
     let progress = Arc::new(femcore::progress::Progress::new());
     let res = run(&mesh, &prob, &progress).expect("3D mixed cavity with PML");
+    let out_space = LagrangeSpace::Order2Serendipity;
+    let stride = mixed.max_lagrange_nloc(out_space);
     for sol in &res.solutions {
         let flat = sol.flat_fields();
         for name in ["Ex", "Ey", "Ez"] {
             let cf = sol.cell_fields.iter().find(|c| c.name == name).unwrap();
-            assert_eq!(cf.re.len(), split.n_cells() * split.nloc(2));
-            let avg = femcore::fields::node_average(&split, &cf.re, 1, 2);
+            assert_eq!(cf.re.len(), mixed.n_cells() * stride);
+            for (ci, &ct) in mixed.cell_types.iter().enumerate() {
+                let cloc = lagrange_nloc(ct, out_space);
+                for a in 0..cloc {
+                    assert!(cf.re[ci * stride + a].is_finite(), "{name} cell {ci} node {a} not finite");
+                }
+                for a in cloc..stride {
+                    assert!(cf.re[ci * stride + a].is_nan(), "{name} cell {ci} pad {a} expected NaN");
+                }
+            }
+            let avg = femcore::fields::node_average_mixed(&mixed, &cf.re, 1, out_space);
             let pf = flat.iter().find(|(n, _, _)| n == &format!("Re {name}")).unwrap();
             let scale = pf.2.iter().fold(0.0_f64, |m, x| m.max(x.abs())).max(1e-30);
             let worst = avg.iter().zip(&pf.2).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
@@ -1464,4 +1475,118 @@ fn option_b_vs_split_tet_lblh_factorization_speedup_and_thread_determinism() {
     assert_eq!(det1.0, det4.0, "eigenvalues differed between 1 and 4 threads");
     assert_eq!(det1.1, det4.1, "nodal fields differed between 1 and 4 threads");
     assert_eq!(det1.2, det4.2, "cell fields differed between 1 and 4 threads");
+}
+
+#[test]
+fn native_mixed_ems_outputs_and_heat_source_without_simplex_projection() {
+    let progress = Arc::new(femcore::progress::Progress::new());
+
+    // 1. Heterogeneous 2D Tri + Quad mesh (`[0, 2e-6] x [0, 1e-6]`):
+    //    left half (`x in [0, 1e-6]`) is Tri (domain 1), right half (`x in [1e-6, 2e-6]`) is Quad (domain 2).
+    let nx_tri = 2usize;
+    let nx_quad = 2usize;
+    let nx = nx_tri + nx_quad;
+    let ny = 3usize;
+    let mut cm2 = CellMesh::<2>::new();
+    let idx = |ix: usize, iy: usize| -> u32 { (iy * (nx + 1) + ix) as u32 };
+    for iy in 0..=ny {
+        let z = (iy as f64 / ny as f64) * 1.0e-6;
+        for ix in 0..=nx {
+            let x = (ix as f64 / nx as f64) * 2.0e-6;
+            cm2.points.push([x, z]);
+        }
+    }
+    for iy in 0..ny {
+        for ix in 0..nx_tri {
+            let v00 = idx(ix, iy);
+            let v10 = idx(ix + 1, iy);
+            let v11 = idx(ix + 1, iy + 1);
+            let v01 = idx(ix, iy + 1);
+            cm2.push_cell(CellType::Tri, &[v00, v10, v11], 1);
+            cm2.push_cell(CellType::Tri, &[v00, v11, v01], 1);
+        }
+        for ix in nx_tri..nx {
+            cm2.push_cell(CellType::Quad, &[idx(ix, iy), idx(ix + 1, iy), idx(ix + 1, iy + 1), idx(ix, iy + 1)], 2);
+        }
+    }
+    for ix in 0..nx {
+        cm2.push_facet(&[idx(ix, 0), idx(ix + 1, 0)], 1);
+        cm2.push_facet(&[idx(ix, ny), idx(ix + 1, ny)], 1);
+    }
+    for iy in 0..ny {
+        cm2.push_facet(&[idx(0, iy), idx(0, iy + 1)], 1);
+        cm2.push_facet(&[idx(nx, iy), idx(nx, iy + 1)], 1);
+    }
+
+    let mesh2 = Mesh::D2(cm2);
+    assert!(!mesh2.is_pure_simplex());
+    let mixed2 = discretise_mixed(&mesh2).unwrap();
+    let split2 = discretise(&mesh2).unwrap();
+    let n_ser_2d = mixed2.n_dofs_lagrange(2);
+    assert_ne!(n_ser_2d, split2.n_dofs(2), "2D Tri+Quad mesh must have different Serendipity vs split-Tri DOF count");
+    let out_space = LagrangeSpace::Order2Serendipity;
+    let stride2 = mixed2.max_lagrange_nloc(out_space);
+    assert_eq!(stride2, 8);
+
+    // 1a. Real 2D `Modes` (`order = 2`)
+    let mut p_real = Problem::new(Study::Modes { freq: 2.0e14, n_target: 3.4, evanescent: false, n_modes: 1 }, 2);
+    p_real.materials.set(1, "eps_r", 12.25);
+    p_real.materials.set(2, "eps_r", 2.25);
+    p_real.materials.default.insert("mu_r".into(), 1.0);
+    p_real.pec = vec![1];
+    let res_real = run(&mesh2, &p_real, &progress).expect("2D Tri+Quad real Modes solve");
+    assert_eq!(res_real.solutions[0].fields[0].values.len(), n_ser_2d);
+    assert_eq!(res_real.solutions[0].cell_fields[0].re.len(), mixed2.n_cells() * stride2);
+    for (ci, &ct) in mixed2.cell_types.iter().enumerate() {
+        let cloc = lagrange_nloc(ct, out_space);
+        for a in cloc..stride2 {
+            assert!(res_real.solutions[0].cell_fields[0].re[ci * stride2 + a].is_nan());
+        }
+    }
+    check_result_finite_mixed(&res_real, &mixed2).unwrap();
+    cell_fields_reproduce_the_plot_fields_mixed(&mixed2, &res_real);
+
+    // 1b. Complex lossy 2D `Modes` + native mixed `Q_opt` (`order = 2`)
+    let mut p_lossy = p_real.clone();
+    p_lossy.materials.set(1, "eps_r_im", 0.05);
+    let res_lossy = run(&mesh2, &p_lossy, &progress).expect("2D Tri+Quad complex lossy Modes solve");
+    let q_opt = res_lossy.solutions[0].field("Q_opt").expect("Q_opt field emitted on lossy 2D Modes");
+    assert_eq!(q_opt.values.len(), n_ser_2d);
+    assert!(q_opt.values.iter().all(|&q| q.is_finite() && q >= 0.0));
+    assert!(q_opt.values.iter().any(|&q| q > 0.0));
+    check_result_finite_mixed(&res_lossy, &mixed2).unwrap();
+    cell_fields_reproduce_the_plot_fields_mixed(&mixed2, &res_lossy);
+
+    // 2. Native 2D `AxisymmetricModes` on `Tri + Quad` half-disk (`order = 2`)
+    let mesh_axi = build_half_disk_mixed_2d(0.015, 0.035, 0.05, 8, 2, 0, 1);
+    let mixed_axi = discretise_mixed(&mesh_axi).unwrap();
+    let split_axi = discretise(&mesh_axi).unwrap();
+    assert_ne!(mixed_axi.n_dofs_lagrange(2), split_axi.n_dofs(2));
+    let mut p_axi = Problem::new(Study::AxisymmetricModes { f_search: 2.7e9, azimuthal_order: 0, n_modes: 1 }, 2);
+    p_axi.materials.default.insert("eps_r".into(), 1.0);
+    p_axi.materials.default.insert("mu_r".into(), 1.0);
+    p_axi.pec = vec![1];
+    let res_axi = run(&mesh_axi, &p_axi, &progress).expect("2D Tri+Quad axisymmetric solve");
+    assert_eq!(res_axi.solutions[0].fields[0].values.len(), mixed_axi.n_dofs_lagrange(2));
+    check_result_finite_mixed(&res_axi, &mixed_axi).unwrap();
+    cell_fields_reproduce_the_plot_fields_mixed(&mixed_axi, &res_axi);
+
+    // 3. Mixed 2D `Dgtd` (`basis_order = 2`, native `Tri + Quad` output fields & `check_result_finite_mixed`)
+    let dgtd_cfg = DgtdConfig {
+        t_final: 2.0e-15,
+        freqs_hz: vec![2.0e14],
+        polarization: DgtdPolarization::Tm,
+        ..Default::default()
+    };
+    let mut p_dgtd = Problem::new(Study::Dgtd(dgtd_cfg), 2);
+    p_dgtd.materials.set(1, "eps_r", 4.0);
+    p_dgtd.materials.set(2, "eps_r", 2.25);
+    p_dgtd.materials.default.insert("mu_r".into(), 1.0);
+    p_dgtd.pec = vec![1];
+    let res_dgtd = run(&mesh2, &p_dgtd, &progress).expect("2D Tri+Quad DGTD solve");
+    assert_eq!(res_dgtd.solutions[0].fields[0].values.len(), n_ser_2d);
+    let ex_cf = res_dgtd.solutions[0].cell_fields.iter().find(|c| c.name == "Ex").unwrap();
+    assert_eq!(ex_cf.re.len(), mixed2.n_cells() * stride2);
+    assert!(ex_cf.re[6].is_nan() && ex_cf.im[6].is_nan(), "DGTD Tri padding must be NaN");
+    check_result_finite_mixed(&res_dgtd, &mixed2).unwrap();
 }

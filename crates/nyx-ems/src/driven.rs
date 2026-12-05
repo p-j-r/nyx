@@ -28,8 +28,8 @@ use crate::ibc::{assemble_ibc_and_jj_3d, reduce_real_csr, reduce_real_vec, Assem
 use crate::mixed_ops::{
     assemble_ibc_and_jj_3d_mixed, assemble_lumped_ports_3d_mixed, assemble_maxwell_mixed_ref,
     assemble_maxwell_mixed_split_ref, assemble_waveports_3d_mixed, axes_of_3d_periodic_mixed, iso_mu_inv_c3,
-    match_vertices_mixed, symmetry_facet_flags_mixed, validate_port_contacts_3d_mixed, vertex_keys_mixed, EmPmlTable,
-    MixedCellMaterials,
+    match_vertices_mixed, mixed_output_space, sample_mixed_cell_nodes, symmetry_facet_flags_mixed,
+    validate_port_contacts_3d_mixed, vertex_keys_mixed, EmPmlTable, MixedCellMaterials,
 };
 use crate::modes::C0;
 use crate::ports::{
@@ -37,14 +37,14 @@ use crate::ports::{
     AssembledWavePort,
 };
 use crate::problem::{symmetry_facet_flags, Problem, Study};
-use crate::rom::build_tls_meta;
+use crate::rom::{build_tls_meta, build_tls_meta_mixed};
 use femcore::edge_mixed::{
     build_ams_p1_from_masks, build_ams_p2_from_masks, eval_cell_basis_3d, ned_mixed_periodic_relations, NedEvalScratch,
     NedMixed,
 };
 use femcore::fem::{geometry, CurvedTet};
-use femcore::fem_mixed::IsoparametricCell;
-use femcore::fields::{local_bary, node_average, CellFields};
+use femcore::fem_mixed::lagrange_nloc;
+use femcore::fields::{local_bary, node_average, node_average_mixed, CellFields};
 use femcore::linalg::ams::{assemble_shifted_curl_curl, AmsFgmresOptions, AmsFgmresSolver, AmsP2Topology};
 use femcore::linalg::csr::{c, CCsr, Coo, RCsr, C};
 use femcore::linalg::driver::{backward_residual_many, dense_eigh, DirectSolveCheck};
@@ -58,7 +58,7 @@ use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES, TRI_EDGES
 use femcore::props::CellProp;
 use nyx_physics::{
     cell_fields_of, CircuitRom, DiagnosticSeverity, DiagnosticWarning, Discretisation, DrivenPortData, Field,
-    FieldFrame, Mesh, MixedToSimplexProjector, RomPort, Scalar, Solution, SolveResult,
+    FieldFrame, Mesh, RomPort, Scalar, Solution, SolveResult,
 };
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
@@ -2622,7 +2622,7 @@ pub fn solve_driven_mixed(mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Pr
 
 /// Like [`solve_driven_mixed`], with optional adaptive resonance-resolving frequency bisection.
 pub fn solve_driven_mixed_with_options(
-    mesh: &Mesh,
+    _mesh: &Mesh,
     mixed: &MixedDiscretisation,
     problem: &Problem,
     opts: &DrivenOptions,
@@ -2632,12 +2632,9 @@ pub fn solve_driven_mixed_with_options(
     let out = run_driven_sweep_core(None, &asm, opts)?;
     let (p_pml_w, layer_fraction) = compute_driven_pml_metrics(&asm, out.f_res_hz, &out.rep_x_red);
 
-    let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, mixed).map_err(|e| e.to_string())?;
     let mut rep_sol = build_driven_solution_mixed(
         mixed,
         &ned_mixed,
-        &simplex,
-        &proj,
         &asm,
         out.f_res_hz,
         &out.rep_x_red,
@@ -2649,8 +2646,6 @@ pub fn solve_driven_mixed_with_options(
         let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_mixed_ext(
             mixed,
             &ned_mixed,
-            &simplex,
-            &proj,
             &x_full,
             out.f_res_hz,
             &asm.pml_cells,
@@ -2702,7 +2697,7 @@ pub fn solve_driven_mixed_with_options(
         scalars.push(("P_loss (W)".into(), Scalar::Num(p_loss_w)));
     }
     if asm.has_sheets {
-        scalars.push(build_tls_meta(&simplex, problem).scalar());
+        scalars.push(build_tls_meta_mixed(mixed, problem).scalar());
     }
     if let Some(ref rom) = out.circuit_rom {
         scalars.push(rom.scalar());
@@ -3071,54 +3066,72 @@ pub fn assemble_emw_driven_mixed(
 fn build_driven_solution_mixed(
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     asm: &DrivenAssembly,
     freq_hz: f64,
     x_red: &[C],
     label: String,
 ) -> Solution {
     let x = asm.red.expand(x_red);
-    let isos: Vec<IsoparametricCell> = (0..mixed.n_cells()).map(|ci| IsoparametricCell::from_mesh(mixed, ci)).collect();
     let order = asm.order;
-    let nsc = simplex.n_cells();
-    let nloc = local_bary(3, order).len();
+    let space = mixed_output_space(order);
+    let nc = mixed.n_cells();
     let mut scratch = NedEvalScratch::new();
     let mut w = Vec::new();
     let mut cu = Vec::new();
 
-    let sampled = proj.sample_simplex_cell_nodes(mixed, order, |mc, xi| {
-        eval_cell_basis_3d(mixed, ned, mc, &isos[mc], xi, &mut scratch, &mut w, &mut cu);
-        let cdofs = ned.cell_dofs(mc);
-        let mut val = [c(0.0, 0.0); 3];
-        let mut cval = [c(0.0, 0.0); 3];
-        for (s, &gd) in cdofs.iter().enumerate() {
-            let coef = x[gd];
-            for kk in 0..3 {
-                val[kk] += coef * w[s][kk];
-                cval[kk] += coef * cu[s][kk];
+    let (stride, sampled) = sample_mixed_cell_nodes(
+        mixed,
+        space,
+        ([c(f64::NAN, f64::NAN); 3], [c(f64::NAN, f64::NAN); 3]),
+        |mc, iso, refs, dst| {
+            let cdofs = ned.cell_dofs(mc);
+            for (loc_i, xi) in refs.iter().enumerate() {
+                eval_cell_basis_3d(mixed, ned, mc, iso, xi, &mut scratch, &mut w, &mut cu);
+                let mut val = [c(0.0, 0.0); 3];
+                let mut cval = [c(0.0, 0.0); 3];
+                for (s, &gd) in cdofs.iter().enumerate() {
+                    let coef = x[gd];
+                    for kk in 0..3 {
+                        val[kk] += coef * w[s][kk];
+                        cval[kk] += coef * cu[s][kk];
+                    }
+                }
+                dst[loc_i] = (val, cval);
             }
-        }
-        (val, cval)
-    });
+        },
+    );
     let e: Vec<[C; 3]> = sampled.iter().map(|p| p.0).collect();
     let curl_e: Vec<[C; 3]> = sampled.iter().map(|p| p.1).collect();
 
-    let big =
-        e.iter().flat_map(|v| v.iter()).cloned().fold(c(0.0, 0.0), |m, z| if z.norm() > m.norm() { z } else { m });
+    let big = e.iter().flat_map(|v| v.iter()).copied().filter(|z| z.is_finite()).fold(c(0.0, 0.0), |m, z| {
+        if z.norm() > m.norm() {
+            z
+        } else {
+            m
+        }
+    });
     let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
-    let mag: Vec<f64> = e.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
-    let s = 1.0 / mag.iter().cloned().fold(0.0, f64::max).max(1e-300);
-    let avg = |vals: Vec<f64>| node_average(simplex, &vals.iter().map(|v| v * s).collect::<Vec<f64>>(), 1, order);
+    let mag: Vec<f64> = e
+        .iter()
+        .map(|v| if v[0].is_finite() { (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt() } else { f64::NAN })
+        .collect();
+    let s = 1.0 / mag.iter().copied().filter(|x| x.is_finite()).fold(0.0, f64::max).max(1e-300);
+    let avg = |vals: Vec<f64>| {
+        let scaled: Vec<f64> = vals.iter().map(|&v| if v.is_finite() { v * s } else { f64::NAN }).collect();
+        node_average_mixed(mixed, &scaled, 1, space)
+    };
+    let rot_re = |k: usize| -> Vec<f64> {
+        e.iter().map(|v| if v[k].is_finite() { (v[k] * rot).re } else { f64::NAN }).collect()
+    };
 
     let fields = vec![
         Field::scalar("|E|", "a.u.", avg(mag)),
-        Field::scalar("Re Ex", "a.u.", avg(e.iter().map(|v| (v[0] * rot).re).collect())),
-        Field::scalar("Re Ey", "a.u.", avg(e.iter().map(|v| (v[1] * rot).re).collect())),
-        Field::scalar("Re Ez", "a.u.", avg(e.iter().map(|v| (v[2] * rot).re).collect())),
+        Field::scalar("Re Ex", "a.u.", avg(rot_re(0))),
+        Field::scalar("Re Ey", "a.u.", avg(rot_re(1))),
+        Field::scalar("Re Ez", "a.u.", avg(rot_re(2))),
     ];
 
-    let mut cells = CellFields::new(simplex, order);
+    let mut cells = CellFields::new_mixed(mixed, order);
     for (k, name) in ["Ex", "Ey", "Ez"].iter().enumerate() {
         let z: Vec<C> = e.iter().map(|v| v[k]).collect();
         cells.push_complex(*name, "V/m", z.iter().map(|v| v.re).collect(), z.iter().map(|v| v.im).collect());
@@ -3126,12 +3139,12 @@ fn build_driven_solution_mixed(
 
     let omega = (2.0 * PI * freq_hz).max(1e-300);
     let h_prefactor = c(0.0, 1.0 / (omega * MU0));
-    let mut h_field = vec![[c(0.0, 0.0); 3]; nsc * nloc];
-    for sc in 0..nsc {
-        let mc = proj.parent_cell(sc);
+    let mut h_field = vec![[c(f64::NAN, f64::NAN); 3]; nc * stride];
+    for mc in 0..nc {
+        let cell_nloc = lagrange_nloc(mixed.cell_type(mc), space);
         let mui = c(1.0 / *asm.mur_phys.get_cell(&mixed.cell_labels, mc), 0.0);
-        for a in 0..nloc {
-            let idx = sc * nloc + a;
+        for a in 0..cell_nloc {
+            let idx = mc * stride + a;
             let ce = curl_e[idx];
             h_field[idx] = if asm.is_non_symmetric {
                 let mce = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mixed.cell_labels, mc), ce);

@@ -270,8 +270,8 @@ pub use prepared::PreparedMesh;
 pub use registry::Registry;
 pub use result::{
     cell_fields_back, cell_fields_of, cell_fields_of_with_order, push_mode_scalar, CellField, DiagnosticSeverity,
-    DiagnosticWarning, Field, MixedToSimplexProjector, ModeScalarMeta, NumericalErrorBudget, Scalar, Solution,
-    SolveResult, SolverDiagnostics, SpatialErrorEstimate,
+    DiagnosticWarning, Field, ModeScalarMeta, NumericalErrorBudget, Scalar, Solution, SolveResult, SolverDiagnostics,
+    SpatialErrorEstimate,
 };
 pub use sensitivity::{
     ConstraintSpec, ContinuationStage, DesignParam, EvaluatedTopologyParam, OptimizeSense, OptimizeSpec,

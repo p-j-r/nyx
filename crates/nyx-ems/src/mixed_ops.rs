@@ -34,8 +34,8 @@ use femcore::edge_mixed::{
 };
 use femcore::fem::{geometry, quad_rule};
 use femcore::fem_mixed::{
-    cell_corner_ref_coords, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, quad_rule_mixed,
-    IsoparametricCell, LagrangeSpace,
+    cell_corner_ref_coords, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_ref_nodes,
+    quad_rule_mixed, IsoparametricCell, LagrangeSpace,
 };
 use femcore::linalg::ams::{Ams, AmsOptions};
 use femcore::linalg::csr::{c, CCsr, Coo, RCsr, C};
@@ -2864,6 +2864,45 @@ fn _bfs_touch(adj: &[Vec<usize>], start: usize) -> Vec<bool> {
         }
     }
     vis
+}
+
+/// Output `CellField` / plot Lagrange space corresponding to `order` on `MixedDiscretisation`.
+#[inline]
+pub(crate) fn mixed_output_space(order: usize) -> LagrangeSpace {
+    if order <= 1 {
+        LagrangeSpace::Order1
+    } else {
+        LagrangeSpace::Order2Serendipity
+    }
+}
+
+/// Evaluates per-cell nodal quantities across every cell of `mixed` in `space`, padding inactive
+/// trailing slots (`cell_nloc..stride`) with `pad` (`f64::NAN` for scalar `CellField` arrays).
+/// Returns `(stride, values)` with length `mixed.n_cells() * stride`.
+pub(crate) fn sample_mixed_cell_nodes<T: Clone>(
+    mixed: &MixedDiscretisation,
+    space: LagrangeSpace,
+    pad: T,
+    mut eval_cell_nodes: impl FnMut(usize, &IsoparametricCell, &[[f64; 3]], &mut [T]),
+) -> (usize, Vec<T>) {
+    let stride = mixed.max_lagrange_nloc(space);
+    let nc = mixed.n_cells();
+    let ref_table: [Vec<[f64; 3]>; 5] = [
+        lagrange_ref_nodes(CellType::Tri, space),
+        lagrange_ref_nodes(CellType::Quad, space),
+        lagrange_ref_nodes(CellType::Tet, space),
+        lagrange_ref_nodes(CellType::Prism, space),
+        lagrange_ref_nodes(CellType::Hex, space),
+    ];
+    let mut out = vec![pad; nc * stride];
+    for ci in 0..nc {
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let refs = &ref_table[ct.code() as usize];
+        let nloc = refs.len();
+        eval_cell_nodes(ci, &iso, refs, &mut out[ci * stride..ci * stride + nloc]);
+    }
+    (stride, out)
 }
 
 #[cfg(test)]

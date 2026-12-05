@@ -75,7 +75,7 @@ impl TransferredField {
         }
     }
 
-    fn infer_mixed_source_space(
+    pub fn infer_mixed_source_space(
         &self,
         src: &crate::MixedDiscretisation,
     ) -> (femcore::fem_mixed::LagrangeSpace, femcore::fem_mixed::MixedLagrangeDofMap) {

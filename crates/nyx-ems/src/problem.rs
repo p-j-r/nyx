@@ -1065,6 +1065,39 @@ impl Problem {
     /// `ctx.transferred_inputs` when the exporting physics was solved on a different mesh (`ADR 135`).
     /// When `ctx.transferred_inputs` is empty or `is_same_mesh(mesh)` is true, this is a zero-cost no-op.
     pub(crate) fn apply_transferred_inputs(&mut self, mesh: &nyx_physics::Mesh, ctx: &Ctx) -> Result<(), Error> {
+        fn with_transferred_source<R>(
+            tf: &nyx_physics::TransferredField,
+            ncomp: usize,
+            f: impl FnOnce(&femcore::transfer::TransferIndex<'_>, femcore::transfer::SourceField<'_>) -> Result<R, Error>,
+        ) -> Result<R, Error> {
+            if !tf.mesh.is_pure_simplex() {
+                let src_mixed = tf.source_mixed()?;
+                let (space, dofs) = tf.infer_mixed_source_space(&src_mixed);
+                let idx = femcore::transfer::TransferIndex::new(
+                    femcore::transfer::SourceMesh::Mixed(&src_mixed),
+                    &tf.domain_names,
+                    femcore::transfer::TransferOptions::default(),
+                )
+                .map_err(|e| Error::from_kernel(e.to_string()))?;
+                let field =
+                    femcore::transfer::SourceField::MixedNodal { dofs: &dofs, space, values: &tf.values, ncomp };
+                f(&idx, field)
+            } else {
+                let src_disc = match &tf.discretisation {
+                    Some(d) => d.clone(),
+                    None => std::sync::Arc::new(nyx_physics::discretise(&tf.mesh)?),
+                };
+                let idx = femcore::transfer::TransferIndex::new(
+                    femcore::transfer::SourceMesh::Simplex(src_disc.as_ref()),
+                    &tf.domain_names,
+                    femcore::transfer::TransferOptions::default(),
+                )
+                .map_err(|e| Error::from_kernel(e.to_string()))?;
+                let field = femcore::transfer::SourceField::Nodal { values: &tf.values, ncomp, order: tf.order };
+                f(&idx, field)
+            }
+        }
+
         if self.fallback_temperature.is_none() {
             self.fallback_temperature = ctx.temperature;
         }
@@ -1077,350 +1110,303 @@ impl Problem {
         if let Some(tf) = ctx.transferred_inputs.get("temperature") {
             if !tf.is_same_mesh(mesh) {
                 self.transferred_temperature = Some(ImportedTransfer(tf.clone()));
-                let src_disc_owned;
-                let src_disc: &Discretisation = match &tf.discretisation {
-                    Some(d) => d.as_ref(),
-                    None => {
-                        src_disc_owned = nyx_physics::discretise(&tf.mesh)?;
-                        &src_disc_owned
-                    }
-                };
-                let src_idx = femcore::transfer::TransferIndex::new(
-                    femcore::transfer::SourceMesh::Simplex(src_disc),
-                    &tf.domain_names,
-                    femcore::transfer::TransferOptions::default(),
-                )
-                .map_err(|e| Error::from_kernel(e.to_string()))?;
-                let src_field = femcore::transfer::SourceField::Nodal {
-                    values: &tf.values,
-                    ncomp: tf.components.max(1),
-                    order: tf.order,
-                };
+                let ncomp = tf.components.max(1);
                 let fallback_t = ctx.temperature.unwrap_or(293.15);
-                if use_mixed {
-                    let nc = mixed.n_cells();
-                    let dim = mixed.dim;
-                    let mut ct = Vec::with_capacity(nc);
-                    for ci in 0..nc {
-                        let dom = mixed.cell_labels[ci];
-                        let cv = mixed.cell(ci);
-                        let mut xc = [0.0_f64; 3];
-                        for &v in cv {
-                            let p = mixed.point(v as usize);
-                            for k in 0..dim {
-                                xc[k] += p[k];
+                with_transferred_source(tf, ncomp, |src_idx, src_field| {
+                    if use_mixed {
+                        let nc = mixed.n_cells();
+                        let dim = mixed.dim;
+                        let mut ct = Vec::with_capacity(nc);
+                        for ci in 0..nc {
+                            let dom = mixed.cell_labels[ci];
+                            let cv = mixed.cell(ci);
+                            let mut xc = [0.0_f64; 3];
+                            for &v in cv {
+                                let p = mixed.point(v as usize);
+                                for k in 0..dim {
+                                    xc[k] += p[k];
+                                }
                             }
-                        }
-                        let inv_n = 1.0 / (cv.len().max(1) as f64);
-                        for xk in xc.iter_mut().take(dim) {
-                            *xk *= inv_n;
-                        }
-                        let tc = if let Some(dname) = self.domain_names.get(&dom) {
-                            let ev = src_idx
-                                .eval_at_points(&src_field, &xc[..dim], &[Some(dname.as_str())])
-                                .map_err(|e| Error::from_kernel(e.to_string()))?;
-                            if ev.found.first().copied() == Some(true) {
-                                ev.values[0]
+                            let inv_n = 1.0 / (cv.len().max(1) as f64);
+                            for xk in xc.iter_mut().take(dim) {
+                                *xk *= inv_n;
+                            }
+                            let tc = if let Some(dname) = self.domain_names.get(&dom) {
+                                let ev = src_idx
+                                    .eval_at_points(&src_field, &xc[..dim], &[Some(dname.as_str())])
+                                    .map_err(|e| Error::from_kernel(e.to_string()))?;
+                                if ev.found.first().copied() == Some(true) {
+                                    ev.values[0]
+                                } else {
+                                    fallback_t
+                                }
                             } else {
                                 fallback_t
-                            }
-                        } else {
-                            fallback_t
-                        };
-                        ct.push(tc);
-                    }
-                    self.cell_temperatures = Some(ct);
-                } else {
-                    let d = nyx_physics::discretise(mesh)?;
-                    let nc = d.n_cells();
-                    let nloc1 = d.nloc(1);
-                    let sampled = tf.sample_cell_nodes(&d, &self.domain_names, 1)?;
-                    let mut ct = Vec::with_capacity(nc);
-                    for ci in 0..nc {
-                        let base = ci * nloc1;
-                        let mut sum = 0.0;
-                        let mut cnt = 0usize;
-                        for a in 0..nloc1 {
-                            if sampled.found[base + a] {
-                                sum += sampled.values[base + a];
-                                cnt += 1;
-                            }
+                            };
+                            ct.push(tc);
                         }
-                        ct.push(if cnt > 0 { sum / (cnt as f64) } else { fallback_t });
+                        self.cell_temperatures = Some(ct);
+                    } else {
+                        let d = nyx_physics::discretise(mesh)?;
+                        let nc = d.n_cells();
+                        let nloc1 = d.nloc(1);
+                        let sampled = src_idx
+                            .sample_cell_nodes(&src_field, &d, &self.domain_names, 1)
+                            .map_err(|e| Error::from_kernel(e.to_string()))?;
+                        let mut ct = Vec::with_capacity(nc);
+                        for ci in 0..nc {
+                            let base = ci * nloc1;
+                            let mut sum = 0.0;
+                            let mut cnt = 0usize;
+                            for a in 0..nloc1 {
+                                if sampled.found[base + a] {
+                                    sum += sampled.values[base + a];
+                                    cnt += 1;
+                                }
+                            }
+                            ct.push(if cnt > 0 { sum / (cnt as f64) } else { fallback_t });
+                        }
+                        self.cell_temperatures = Some(ct);
                     }
-                    self.cell_temperatures = Some(ct);
-                }
+                    Ok(())
+                })?;
             }
         }
 
         if let Some(tf) = ctx.transferred_inputs.get("potential") {
             if !tf.is_same_mesh(mesh) && !self.sheet_2d.is_empty() {
                 self.transferred_potential = Some(ImportedTransfer(tf.clone()));
-                let src_disc_owned;
-                let src_disc: &Discretisation = match &tf.discretisation {
-                    Some(d) => d.as_ref(),
-                    None => {
-                        src_disc_owned = nyx_physics::discretise(&tf.mesh)?;
-                        &src_disc_owned
-                    }
-                };
-                let src_idx = femcore::transfer::TransferIndex::new(
-                    femcore::transfer::SourceMesh::Simplex(src_disc),
-                    &tf.domain_names,
-                    femcore::transfer::TransferOptions::default(),
-                )
-                .map_err(|e| Error::from_kernel(e.to_string()))?;
-                let src_field = femcore::transfer::SourceField::Nodal {
-                    values: &tf.values,
-                    ncomp: tf.components.max(1),
-                    order: tf.order,
-                };
-                if use_mixed {
-                    let nv = mixed.n_points();
-                    let dim = mixed.dim;
-                    let mut coords = Vec::with_capacity(nv * dim);
-                    for v in 0..nv {
-                        coords.extend_from_slice(&mixed.point(v)[..dim]);
-                    }
-                    let ev = src_idx
-                        .eval_at_points(&src_field, &coords, &[])
-                        .map_err(|e| Error::from_kernel(e.to_string()))?;
-                    self.imported_potential = Some(ev.values);
-                } else {
-                    let d = nyx_physics::discretise(mesh)?;
-                    let coords = d.dof_coordinates(2);
-                    let ev = src_idx
-                        .eval_at_points(&src_field, &coords, &[])
-                        .map_err(|e| Error::from_kernel(e.to_string()))?;
-                    let mut sheet_verts = std::collections::BTreeSet::new();
-                    let mut seen_e = std::collections::BTreeSet::new();
-                    for sh in &self.sheet_2d {
-                        if d.dim == 2 {
-                            for (va, vb) in crate::ibc::collect_sheet2d_edges_2d_simplex(&d, sh, &mut seen_e) {
-                                sheet_verts.insert(va as usize);
-                                sheet_verts.insert(vb as usize);
-                            }
-                        } else {
-                            for f in 0..d.n_facets() {
-                                if sh.labels.contains(&d.facet_labels[f]) {
-                                    for &v in d.facet(f) {
-                                        sheet_verts.insert(v as usize);
+                let ncomp = tf.components.max(1);
+                with_transferred_source(tf, ncomp, |src_idx, src_field| {
+                    if use_mixed {
+                        let nv = mixed.n_points();
+                        let dim = mixed.dim;
+                        let mut coords = Vec::with_capacity(nv * dim);
+                        for v in 0..nv {
+                            coords.extend_from_slice(&mixed.point(v)[..dim]);
+                        }
+                        let ev = src_idx
+                            .eval_at_points(&src_field, &coords, &[])
+                            .map_err(|e| Error::from_kernel(e.to_string()))?;
+                        self.imported_potential = Some(ev.values);
+                    } else {
+                        let d = nyx_physics::discretise(mesh)?;
+                        let coords = d.dof_coordinates(2);
+                        let ev = src_idx
+                            .eval_at_points(&src_field, &coords, &[])
+                            .map_err(|e| Error::from_kernel(e.to_string()))?;
+                        let mut sheet_verts = std::collections::BTreeSet::new();
+                        let mut seen_e = std::collections::BTreeSet::new();
+                        for sh in &self.sheet_2d {
+                            if d.dim == 2 {
+                                for (va, vb) in crate::ibc::collect_sheet2d_edges_2d_simplex(&d, sh, &mut seen_e) {
+                                    sheet_verts.insert(va as usize);
+                                    sheet_verts.insert(vb as usize);
+                                }
+                            } else {
+                                for f in 0..d.n_facets() {
+                                    if sh.labels.contains(&d.facet_labels[f]) {
+                                        for &v in d.facet(f) {
+                                            sheet_verts.insert(v as usize);
+                                        }
                                     }
                                 }
                             }
                         }
+                        if let Some(&bad_v) = sheet_verts.iter().find(|&&v| !ev.found.get(v).copied().unwrap_or(false))
+                        {
+                            return Err(Error::invalid(format!(
+                                "the potential imported onto 'ems' does not cover sheet_2d vertex {bad_v} (check `active_domains` of the electrostatic mesh)"
+                            )));
+                        }
+                        self.imported_potential = Some(ev.values);
                     }
-                    if let Some(&bad_v) = sheet_verts.iter().find(|&&v| !ev.found.get(v).copied().unwrap_or(false)) {
-                        return Err(Error::invalid(format!(
-                            "the potential imported onto 'ems' does not cover sheet_2d vertex {bad_v} (check `active_domains` of the electrostatic mesh)"
-                        )));
-                    }
-                    self.imported_potential = Some(ev.values);
-                }
+                    Ok(())
+                })?;
             }
         }
 
         if let Some(tf) = ctx.transferred_inputs.get("electric_field") {
             if !tf.is_same_mesh(mesh) {
                 self.transferred_electric_field = Some(ImportedTransfer(tf.clone()));
-                let src_disc_owned;
-                let src_disc: &Discretisation = match &tf.discretisation {
-                    Some(d) => d.as_ref(),
-                    None => {
-                        src_disc_owned = nyx_physics::discretise(&tf.mesh)?;
-                        &src_disc_owned
-                    }
-                };
-                let src_idx = femcore::transfer::TransferIndex::new(
-                    femcore::transfer::SourceMesh::Simplex(src_disc),
-                    &tf.domain_names,
-                    femcore::transfer::TransferOptions::default(),
-                )
-                .map_err(|e| Error::from_kernel(e.to_string()))?;
                 let ncomp = tf.components.max(1);
-                let src_field = femcore::transfer::SourceField::Nodal { values: &tf.values, ncomp, order: tf.order };
-                if use_mixed {
-                    let nc = mixed.n_cells();
-                    let dim = mixed.dim;
-                    let mut ce = vec![[0.0; 3]; nc];
-                    for ci in 0..nc {
-                        let dom = mixed.cell_labels[ci];
-                        if !self.materials.aniso.get(&dom).is_some_and(|a| a.electro_optic.is_some()) {
-                            continue;
-                        }
-                        let Some(dname) = self.domain_names.get(&dom) else { continue };
-                        let cv = mixed.cell(ci);
-                        let mut pts = Vec::with_capacity((cv.len() + 1) * dim);
-                        let mut xc = [0.0; 3];
-                        for &v in cv {
-                            let p = mixed.point(v as usize);
-                            pts.extend_from_slice(&p[..dim]);
-                            for k in 0..dim {
-                                xc[k] += p[k];
+                with_transferred_source(tf, ncomp, |src_idx, src_field| {
+                    if use_mixed {
+                        let nc = mixed.n_cells();
+                        let dim = mixed.dim;
+                        let mut ce = vec![[0.0; 3]; nc];
+                        for ci in 0..nc {
+                            let dom = mixed.cell_labels[ci];
+                            if !self.materials.aniso.get(&dom).is_some_and(|a| a.electro_optic.is_some()) {
+                                continue;
+                            }
+                            let Some(dname) = self.domain_names.get(&dom) else { continue };
+                            let cv = mixed.cell(ci);
+                            let mut pts = Vec::with_capacity((cv.len() + 1) * dim);
+                            let mut xc = [0.0; 3];
+                            for &v in cv {
+                                let p = mixed.point(v as usize);
+                                pts.extend_from_slice(&p[..dim]);
+                                for k in 0..dim {
+                                    xc[k] += p[k];
+                                }
+                            }
+                            for xk in xc.iter_mut().take(dim) {
+                                *xk /= cv.len().max(1) as f64;
+                            }
+                            pts.extend_from_slice(&xc[..dim]);
+                            let npts = cv.len() + 1;
+                            let dom_filters = vec![Some(dname.as_str()); npts];
+                            let ev = src_idx
+                                .eval_at_points(&src_field, &pts, &dom_filters)
+                                .map_err(|e| Error::from_kernel(e.to_string()))?;
+                            let mut acc = [0.0; 3];
+                            let mut cnt = 0usize;
+                            for p_idx in 0..npts {
+                                if ev.found.get(p_idx).copied() == Some(true) {
+                                    let base = p_idx * ncomp;
+                                    if ncomp == 2 && dim == 2 {
+                                        acc[0] += ev.values[base];
+                                        acc[2] += ev.values[base + 1];
+                                    } else if ncomp >= 3 {
+                                        acc[0] += ev.values[base];
+                                        acc[1] += ev.values[base + 1];
+                                        acc[2] += ev.values[base + 2];
+                                    }
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                let inv = 1.0 / (cnt as f64);
+                                ce[ci] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
                             }
                         }
-                        for xk in xc.iter_mut().take(dim) {
-                            *xk /= cv.len().max(1) as f64;
-                        }
-                        pts.extend_from_slice(&xc[..dim]);
-                        let npts = cv.len() + 1;
-                        let dom_filters = vec![Some(dname.as_str()); npts];
-                        let ev = src_idx
-                            .eval_at_points(&src_field, &pts, &dom_filters)
+                        self.cell_electric_field = Some(ce);
+                    } else {
+                        let d = nyx_physics::discretise(mesh)?;
+                        let nc = d.n_cells();
+                        let nloc2 = d.nloc(2);
+                        let sampled = src_idx
+                            .sample_cell_nodes(&src_field, &d, &self.domain_names, 2)
                             .map_err(|e| Error::from_kernel(e.to_string()))?;
-                        let mut acc = [0.0; 3];
-                        let mut cnt = 0usize;
-                        for p_idx in 0..npts {
-                            if ev.found.get(p_idx).copied() == Some(true) {
-                                let base = p_idx * ncomp;
-                                if ncomp == 2 && dim == 2 {
-                                    acc[0] += ev.values[base];
-                                    acc[2] += ev.values[base + 1];
-                                } else if ncomp >= 3 {
-                                    acc[0] += ev.values[base];
-                                    acc[1] += ev.values[base + 1];
-                                    acc[2] += ev.values[base + 2];
+                        let mut ce = vec![[0.0; 3]; nc];
+                        for ci in 0..nc {
+                            let base_pt = ci * nloc2;
+                            let mut acc = [0.0; 3];
+                            let mut cnt = 0usize;
+                            for a in 0..nloc2 {
+                                let pt_idx = base_pt + a;
+                                if sampled.found[pt_idx] {
+                                    let v_base = pt_idx * ncomp;
+                                    if ncomp == 2 && d.dim == 2 {
+                                        acc[0] += sampled.values[v_base];
+                                        acc[2] += sampled.values[v_base + 1];
+                                    } else if ncomp >= 3 {
+                                        acc[0] += sampled.values[v_base];
+                                        acc[1] += sampled.values[v_base + 1];
+                                        acc[2] += sampled.values[v_base + 2];
+                                    }
+                                    cnt += 1;
                                 }
-                                cnt += 1;
+                            }
+                            if cnt > 0 {
+                                let inv = 1.0 / (cnt as f64);
+                                ce[ci] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
                             }
                         }
-                        if cnt > 0 {
-                            let inv = 1.0 / (cnt as f64);
-                            ce[ci] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
-                        }
+                        self.cell_electric_field = Some(ce);
                     }
-                    self.cell_electric_field = Some(ce);
-                } else {
-                    let d = nyx_physics::discretise(mesh)?;
-                    let nc = d.n_cells();
-                    let nloc2 = d.nloc(2);
-                    let sampled = tf.sample_cell_nodes(&d, &self.domain_names, 2)?;
-                    let mut ce = vec![[0.0; 3]; nc];
-                    for ci in 0..nc {
-                        let base_pt = ci * nloc2;
-                        let mut acc = [0.0; 3];
-                        let mut cnt = 0usize;
-                        for a in 0..nloc2 {
-                            let pt_idx = base_pt + a;
-                            if sampled.found[pt_idx] {
-                                let v_base = pt_idx * ncomp;
-                                if ncomp == 2 && d.dim == 2 {
-                                    acc[0] += sampled.values[v_base];
-                                    acc[2] += sampled.values[v_base + 1];
-                                } else if ncomp >= 3 {
-                                    acc[0] += sampled.values[v_base];
-                                    acc[1] += sampled.values[v_base + 1];
-                                    acc[2] += sampled.values[v_base + 2];
-                                }
-                                cnt += 1;
-                            }
-                        }
-                        if cnt > 0 {
-                            let inv = 1.0 / (cnt as f64);
-                            ce[ci] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
-                        }
-                    }
-                    self.cell_electric_field = Some(ce);
-                }
+                    Ok(())
+                })?;
             }
         }
 
         if let Some(tf) = ctx.transferred_inputs.get("strain") {
             if !tf.is_same_mesh(mesh) {
                 self.transferred_strain = Some(ImportedTransfer(tf.clone()));
-                let src_disc_owned;
-                let src_disc: &Discretisation = match &tf.discretisation {
-                    Some(d) => d.as_ref(),
-                    None => {
-                        src_disc_owned = nyx_physics::discretise(&tf.mesh)?;
-                        &src_disc_owned
-                    }
-                };
-                let src_idx = femcore::transfer::TransferIndex::new(
-                    femcore::transfer::SourceMesh::Simplex(src_disc),
-                    &tf.domain_names,
-                    femcore::transfer::TransferOptions::default(),
-                )
-                .map_err(|e| Error::from_kernel(e.to_string()))?;
                 let ncomp = tf.components.max(1);
-                let src_field = femcore::transfer::SourceField::Nodal { values: &tf.values, ncomp, order: tf.order };
-                if use_mixed {
-                    let nc = mixed.n_cells();
-                    let dim = mixed.dim;
-                    let mut cs = vec![[0.0; 6]; nc];
-                    for ci in 0..nc {
-                        let dom = mixed.cell_labels[ci];
-                        if !self.materials.aniso.get(&dom).is_some_and(|a| a.photoelastic.is_some()) {
-                            continue;
-                        }
-                        let Some(dname) = self.domain_names.get(&dom) else { continue };
-                        let cv = mixed.cell(ci);
-                        let mut pts = Vec::with_capacity((cv.len() + 1) * dim);
-                        let mut xc = [0.0; 3];
-                        for &v in cv {
-                            let p = mixed.point(v as usize);
-                            pts.extend_from_slice(&p[..dim]);
-                            for k in 0..dim {
-                                xc[k] += p[k];
+                with_transferred_source(tf, ncomp, |src_idx, src_field| {
+                    if use_mixed {
+                        let nc = mixed.n_cells();
+                        let dim = mixed.dim;
+                        let mut cs = vec![[0.0; 6]; nc];
+                        for ci in 0..nc {
+                            let dom = mixed.cell_labels[ci];
+                            if !self.materials.aniso.get(&dom).is_some_and(|a| a.photoelastic.is_some()) {
+                                continue;
+                            }
+                            let Some(dname) = self.domain_names.get(&dom) else { continue };
+                            let cv = mixed.cell(ci);
+                            let mut pts = Vec::with_capacity((cv.len() + 1) * dim);
+                            let mut xc = [0.0; 3];
+                            for &v in cv {
+                                let p = mixed.point(v as usize);
+                                pts.extend_from_slice(&p[..dim]);
+                                for k in 0..dim {
+                                    xc[k] += p[k];
+                                }
+                            }
+                            for xk in xc.iter_mut().take(dim) {
+                                *xk /= cv.len().max(1) as f64;
+                            }
+                            pts.extend_from_slice(&xc[..dim]);
+                            let npts = cv.len() + 1;
+                            let dom_filters = vec![Some(dname.as_str()); npts];
+                            let ev = src_idx
+                                .eval_at_points(&src_field, &pts, &dom_filters)
+                                .map_err(|e| Error::from_kernel(e.to_string()))?;
+                            let mut acc = [0.0; 6];
+                            let mut cnt = 0usize;
+                            for p_idx in 0..npts {
+                                if ev.found.get(p_idx).copied() == Some(true) && ncomp >= 6 {
+                                    let base = p_idx * ncomp;
+                                    for k in 0..6 {
+                                        acc[k] += ev.values[base + k];
+                                    }
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                let inv = 1.0 / (cnt as f64);
+                                for k in 0..6 {
+                                    cs[ci][k] = acc[k] * inv;
+                                }
                             }
                         }
-                        for xk in xc.iter_mut().take(dim) {
-                            *xk /= cv.len().max(1) as f64;
-                        }
-                        pts.extend_from_slice(&xc[..dim]);
-                        let npts = cv.len() + 1;
-                        let dom_filters = vec![Some(dname.as_str()); npts];
-                        let ev = src_idx
-                            .eval_at_points(&src_field, &pts, &dom_filters)
+                        self.cell_strain = Some(cs);
+                    } else {
+                        let d = nyx_physics::discretise(mesh)?;
+                        let nc = d.n_cells();
+                        let nloc2 = d.nloc(2);
+                        let sampled = src_idx
+                            .sample_cell_nodes(&src_field, &d, &self.domain_names, 2)
                             .map_err(|e| Error::from_kernel(e.to_string()))?;
-                        let mut acc = [0.0; 6];
-                        let mut cnt = 0usize;
-                        for p_idx in 0..npts {
-                            if ev.found.get(p_idx).copied() == Some(true) && ncomp >= 6 {
-                                let base = p_idx * ncomp;
-                                for k in 0..6 {
-                                    acc[k] += ev.values[base + k];
+                        let mut cs = vec![[0.0; 6]; nc];
+                        for ci in 0..nc {
+                            let base_pt = ci * nloc2;
+                            let mut acc = [0.0; 6];
+                            let mut cnt = 0usize;
+                            for a in 0..nloc2 {
+                                let pt_idx = base_pt + a;
+                                if sampled.found[pt_idx] && ncomp >= 6 {
+                                    let v_base = pt_idx * ncomp;
+                                    for k in 0..6 {
+                                        acc[k] += sampled.values[v_base + k];
+                                    }
+                                    cnt += 1;
                                 }
-                                cnt += 1;
                             }
-                        }
-                        if cnt > 0 {
-                            let inv = 1.0 / (cnt as f64);
-                            for k in 0..6 {
-                                cs[ci][k] = acc[k] * inv;
-                            }
-                        }
-                    }
-                    self.cell_strain = Some(cs);
-                } else {
-                    let d = nyx_physics::discretise(mesh)?;
-                    let nc = d.n_cells();
-                    let nloc2 = d.nloc(2);
-                    let sampled = tf.sample_cell_nodes(&d, &self.domain_names, 2)?;
-                    let mut cs = vec![[0.0; 6]; nc];
-                    for ci in 0..nc {
-                        let base_pt = ci * nloc2;
-                        let mut acc = [0.0; 6];
-                        let mut cnt = 0usize;
-                        for a in 0..nloc2 {
-                            let pt_idx = base_pt + a;
-                            if sampled.found[pt_idx] && ncomp >= 6 {
-                                let v_base = pt_idx * ncomp;
+                            if cnt > 0 {
+                                let inv = 1.0 / (cnt as f64);
                                 for k in 0..6 {
-                                    acc[k] += sampled.values[v_base + k];
+                                    cs[ci][k] = acc[k] * inv;
                                 }
-                                cnt += 1;
                             }
                         }
-                        if cnt > 0 {
-                            let inv = 1.0 / (cnt as f64);
-                            for k in 0..6 {
-                                cs[ci][k] = acc[k] * inv;
-                            }
-                        }
+                        self.cell_strain = Some(cs);
                     }
-                    self.cell_strain = Some(cs);
-                }
+                    Ok(())
+                })?;
             }
         }
         Ok(())

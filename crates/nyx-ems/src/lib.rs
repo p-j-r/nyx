@@ -1428,83 +1428,95 @@ pub fn run_prepared(
             return Err(Error::invalid(format!("the perfectly matched layer of domain {dom} absorbs along y, which is out of the plane of a 2D cross-section (x-z): use z for the direction of the surface normal")));
         }
     }
-    let mut result = if matches!(problem.study, Study::Eme { .. } | Study::Dgtd(_) | Study::Fdtd(..)) {
-        prepared.check_geometry_only()?;
-        let _s = progress::stage(format!(
-            "solving EM waves (time-domain / EME) on a {}D mesh of {} cells",
-            mesh.dim(),
-            mesh.n_cells()
-        ));
-        match problem.study {
-            Study::Eme { .. } => solve_eme(mesh, problem),
-            Study::Dgtd(_) => run_dgtd(mesh, problem),
-            Study::Fdtd(..) => run_fdtd(mesh, problem),
-            _ => unreachable!(),
-        }
-        .map_err(Error::from_kernel)?
-    } else {
-        let _s = progress::stage(format!(
-            "solving EM waves (mode analysis) on a {}D mesh of {} cells",
-            mesh.dim(),
-            mesh.n_cells()
-        ));
-        let mixed = prepared.check_and_mixed()?;
-        let use_mixed = !mixed.is_pure_simplex() || (mesh.dim() == 2 && !mixed.edge_nodes.is_empty());
-        if use_mixed {
-            if mixed.dim == 3 && matches!(problem.study, Study::Cavity { .. } | Study::Driven { .. }) {
-                mixed_ops::validate_port_contacts_3d_mixed(&mixed, problem).map_err(Error::invalid)?;
+    let (mut result, check_mixed): (SolveResult, Option<std::sync::Arc<MixedDiscretisation>>) =
+        if matches!(problem.study, Study::Eme { .. } | Study::Dgtd(_) | Study::Fdtd(..)) {
+            prepared.check_geometry_only()?;
+            let _s = progress::stage(format!(
+                "solving EM waves (time-domain / EME) on a {}D mesh of {} cells",
+                mesh.dim(),
+                mesh.n_cells()
+            ));
+            let res = match problem.study {
+                Study::Eme { .. } => solve_eme(mesh, problem),
+                Study::Dgtd(_) => run_dgtd(mesh, problem),
+                Study::Fdtd(..) => run_fdtd(mesh, problem),
+                _ => unreachable!(),
             }
-            match problem.study {
-                Study::Modes { .. } => solve_waveguide_mixed(mesh, &mixed, problem),
-                Study::AxisymmetricModes { .. } => solve_axisymmetric_mixed(mesh, &mixed, problem),
-                Study::Cavity { .. } => {
-                    if problem.dispersive_qnm.is_some() {
+            .map_err(Error::from_kernel)?;
+            let cm = if matches!(problem.study, Study::Dgtd(_)) && !mesh.is_pure_simplex() {
+                Some(std::sync::Arc::new(nyx_physics::discretise_mixed(mesh)?))
+            } else {
+                None
+            };
+            (res, cm)
+        } else {
+            let _s = progress::stage(format!(
+                "solving EM waves (mode analysis) on a {}D mesh of {} cells",
+                mesh.dim(),
+                mesh.n_cells()
+            ));
+            let mixed = prepared.check_and_mixed()?;
+            let use_mixed = !mixed.is_pure_simplex() || (mesh.dim() == 2 && !mixed.edge_nodes.is_empty());
+            if use_mixed {
+                if mixed.dim == 3 && matches!(problem.study, Study::Cavity { .. } | Study::Driven { .. }) {
+                    mixed_ops::validate_port_contacts_3d_mixed(&mixed, problem).map_err(Error::invalid)?;
+                }
+                let (res, is_native_mixed) = match problem.study {
+                    Study::Modes { .. } => (solve_waveguide_mixed(mesh, &mixed, problem), true),
+                    Study::AxisymmetricModes { .. } => (solve_axisymmetric_mixed(mesh, &mixed, problem), true),
+                    Study::Cavity { .. } => {
+                        if problem.dispersive_qnm.is_some() {
+                            let d = discretise(mesh)?;
+                            validate_port_contacts_3d(&d, problem).map_err(Error::invalid)?;
+                            (solve_dispersive_qnm(&d, problem), false)
+                        } else {
+                            (solve_cavity_mixed(mesh, &mixed, problem), true)
+                        }
+                    }
+                    Study::Bloch { .. } => (solve_bloch_mixed(mesh, &mixed, problem), true),
+                    Study::Driven { .. } => (solve_driven_mixed(mesh, &mixed, problem), true),
+                    Study::Eme { .. } => (solve_eme(mesh, problem), false),
+                    Study::NonlinearDriven(_) => {
                         let d = discretise(mesh)?;
                         validate_port_contacts_3d(&d, problem).map_err(Error::invalid)?;
-                        solve_dispersive_qnm(&d, problem)
-                    } else {
-                        solve_cavity_mixed(mesh, &mixed, problem)
+                        (solve_nonlinear_driven(&d, problem), false)
                     }
-                }
-                Study::Bloch { .. } => solve_bloch_mixed(mesh, &mixed, problem),
-                Study::Driven { .. } => solve_driven_mixed(mesh, &mixed, problem),
-                Study::Eme { .. } => solve_eme(mesh, problem),
-                Study::NonlinearDriven(_) => {
-                    let d = discretise(mesh)?;
+                    Study::NonlinearModes(_) => {
+                        let d = discretise(mesh)?;
+                        (solve_nonlinear_modes(&d, problem), false)
+                    }
+                    Study::Dgtd(_) => (run_dgtd(mesh, problem), !mesh.is_pure_simplex()),
+                    Study::Fdtd(..) => (run_fdtd(mesh, problem), false),
+                };
+                (res.map_err(Error::from_kernel)?, is_native_mixed.then_some(mixed))
+            } else {
+                let d = discretise(mesh)?;
+                if d.dim == 3
+                    && matches!(problem.study, Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_))
+                {
                     validate_port_contacts_3d(&d, problem).map_err(Error::invalid)?;
-                    solve_nonlinear_driven(&d, problem)
                 }
-                Study::NonlinearModes(_) => {
-                    let d = discretise(mesh)?;
-                    solve_nonlinear_modes(&d, problem)
+                let res = match problem.study {
+                    Study::Modes { .. } => solve_waveguide(&d, problem),
+                    Study::AxisymmetricModes { .. } => solve_axisymmetric(&d, problem),
+                    Study::Cavity { .. } => solve_cavity(&d, problem),
+                    Study::Bloch { .. } => solve_bloch(&d, problem),
+                    Study::Driven { .. } => solve_driven(&d, problem),
+                    Study::Eme { .. } => solve_eme(mesh, problem),
+                    Study::NonlinearDriven(_) => solve_nonlinear_driven(&d, problem),
+                    Study::NonlinearModes(_) => solve_nonlinear_modes(&d, problem),
+                    Study::Dgtd(_) => run_dgtd(mesh, problem),
+                    Study::Fdtd(..) => run_fdtd(mesh, problem),
                 }
-                Study::Dgtd(_) => run_dgtd(mesh, problem),
-                Study::Fdtd(..) => run_fdtd(mesh, problem),
+                .map_err(Error::from_kernel)?;
+                (res, None)
             }
-            .map_err(Error::from_kernel)?
-        } else {
-            let d = discretise(mesh)?;
-            if d.dim == 3
-                && matches!(problem.study, Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_))
-            {
-                validate_port_contacts_3d(&d, problem).map_err(Error::invalid)?;
-            }
-            match problem.study {
-                Study::Modes { .. } => solve_waveguide(&d, problem),
-                Study::AxisymmetricModes { .. } => solve_axisymmetric(&d, problem),
-                Study::Cavity { .. } => solve_cavity(&d, problem),
-                Study::Bloch { .. } => solve_bloch(&d, problem),
-                Study::Driven { .. } => solve_driven(&d, problem),
-                Study::Eme { .. } => solve_eme(mesh, problem),
-                Study::NonlinearDriven(_) => solve_nonlinear_driven(&d, problem),
-                Study::NonlinearModes(_) => solve_nonlinear_modes(&d, problem),
-                Study::Dgtd(_) => run_dgtd(mesh, problem),
-                Study::Fdtd(..) => run_fdtd(mesh, problem),
-            }
-            .map_err(Error::from_kernel)?
-        }
-    };
-    check_result_finite(&result)?;
+        };
+    if let Some(ref mixed) = check_mixed {
+        nyx_physics::check_result_finite_mixed(&result, mixed)?;
+    } else {
+        check_result_finite(&result)?;
+    }
     if !problem.compute_cell_fields {
         for sol in &mut result.solutions {
             sol.cell_fields.clear();

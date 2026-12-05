@@ -16,19 +16,20 @@ use crate::cavity::{
 use crate::ibc::{assemble_ibc_and_jj_3d, MU0};
 use crate::mixed_ops::{
     add_bloch_point_c3, assemble_bloch_matrices_mixed_ref, assemble_ibc_and_jj_3d_mixed, match_vertices_mixed,
-    symmetry_facet_flags_mixed, vertex_keys_mixed, EmPmlTable, MixedCellMaterials,
+    mixed_output_space, sample_mixed_cell_nodes, symmetry_facet_flags_mixed, vertex_keys_mixed, EmPmlTable,
+    MixedCellMaterials,
 };
 use crate::modes::C0;
 use crate::problem::{symmetry_facet_flags, Problem, Study};
 use femcore::edge_mixed::{eval_cell_basis_3d, ned_mixed_periodic_relations, NedEvalScratch, NedMixed};
 use femcore::fem::{geometry, quad_rule, quad_rule_collapsed, shape, CurvedTet};
-use femcore::fem_mixed::IsoparametricCell;
-use femcore::fields::{local_bary, node_average, CellFields};
+use femcore::fem_mixed::{lagrange_nloc, IsoparametricCell};
+use femcore::fields::{local_bary, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::{c, CCsr, C};
 use femcore::linalg::driver::eigs_quadratic_complex;
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::{CellProp, CellRef, PmlCoord, PmlDir};
-use nyx_physics::{Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult};
+use nyx_physics::{Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -763,11 +764,11 @@ pub fn bloch_fields_cells(
 // ------------------------------------------------------------------ Native 3D MixedDiscretisation (`Tet + Prism + Hex`) Bloch solver
 
 /// Solves a 3D `Study::Bloch` problem natively on `Tet + Prism + Hex` (`MixedDiscretisation`).
-pub fn solve_bloch_mixed(mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Problem) -> Result<SolveResult, String> {
+pub fn solve_bloch_mixed(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Problem) -> Result<SolveResult, String> {
     let t0 = Instant::now();
     let (asm, ned_mixed) = assemble_bloch_mixed(mixed, problem)?;
     let solved = solve_bloch_eigen(&asm)?;
-    let mut r = bloch_fields_cells_mixed(mesh, mixed, &ned_mixed, problem, &asm, &solved)?;
+    let mut r = bloch_fields_cells_mixed(mixed, &ned_mixed, problem, &asm, &solved)?;
     r.seconds = t0.elapsed().as_secs_f64();
     Ok(r)
 }
@@ -961,7 +962,6 @@ pub fn assemble_bloch_mixed(
 }
 
 pub fn bloch_fields_cells_mixed(
-    mesh: &Mesh,
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
     problem: &Problem,
@@ -971,10 +971,9 @@ pub fn bloch_fields_cells_mixed(
     if solved.modes.is_empty() {
         return Err("no Bloch modes converged near the target index".into());
     }
-    let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, mixed).map_err(|e| e.to_string())?;
+    let space = mixed_output_space(2);
     let isos: Vec<IsoparametricCell> = (0..mixed.n_cells()).map(|ci| IsoparametricCell::from_mesh(mixed, ci)).collect();
-    let nsc = simplex.n_cells();
-    let nloc = 10usize;
+    let nc = mixed.n_cells();
     let omega = (2.0 * PI * asm.freq).max(1e-300);
 
     let mut solutions = Vec::with_capacity(solved.modes.len());
@@ -990,30 +989,38 @@ pub fn bloch_fields_cells_mixed(
         let mut scratch = NedEvalScratch::new();
         let mut w = Vec::new();
         let mut cu = Vec::new();
-        let sampled = proj.sample_simplex_cell_nodes(mixed, 2, |mc, xi| {
-            let jac = eval_cell_basis_3d(mixed, ned, mc, &isos[mc], xi, &mut scratch, &mut w, &mut cu);
-            let cdofs = ned.cell_dofs(mc);
-            let mut val = [c(0.0, 0.0); 3];
-            let mut cval = [c(0.0, 0.0); 3];
-            for (s, &gd) in cdofs.iter().enumerate() {
-                let coef = x[gd];
-                for kk in 0..3 {
-                    val[kk] += coef * w[s][kk];
-                    cval[kk] += coef * cu[s][kk];
+        let (stride, sampled) = sample_mixed_cell_nodes(
+            mixed,
+            space,
+            ([c(f64::NAN, f64::NAN); 3], [c(f64::NAN, f64::NAN); 3]),
+            |mc, iso, refs, dst| {
+                let cdofs = ned.cell_dofs(mc);
+                for (loc_i, xi) in refs.iter().enumerate() {
+                    let jac = eval_cell_basis_3d(mixed, ned, mc, iso, xi, &mut scratch, &mut w, &mut cu);
+                    let mut val = [c(0.0, 0.0); 3];
+                    let mut cval = [c(0.0, 0.0); 3];
+                    for (s, &gd) in cdofs.iter().enumerate() {
+                        let coef = x[gd];
+                        for kk in 0..3 {
+                            val[kk] += coef * w[s][kk];
+                            cval[kk] += coef * cu[s][kk];
+                        }
+                    }
+                    let dy = jac.x[1] - asm.y_min;
+                    let phase_y = (-j_ky * dy).exp();
+                    let ep = [val[0] * phase_y, val[1] * phase_y, val[2] * phase_y];
+                    let ck =
+                        [(cval[0] - j_ky * val[2]) * phase_y, cval[1] * phase_y, (cval[2] + j_ky * val[0]) * phase_y];
+                    dst[loc_i] = (ep, ck);
                 }
-            }
-            let dy = jac.x[1] - asm.y_min;
-            let phase_y = (-j_ky * dy).exp();
-            let ep = [val[0] * phase_y, val[1] * phase_y, val[2] * phase_y];
-            let ck = [(cval[0] - j_ky * val[2]) * phase_y, cval[1] * phase_y, (cval[2] + j_ky * val[0]) * phase_y];
-            (ep, ck)
-        });
+            },
+        );
         let e_phys: Vec<[C; 3]> = sampled.iter().map(|p| p.0).collect();
         let curl_k_phys: Vec<[C; 3]> = sampled.iter().map(|p| p.1).collect();
 
         // Require a clear margin (> 1e-7 rel) before replacing `big` so symmetric twin maxima in
         // periodic unit cells deterministically select the first node across x86_64 and arm64.
-        let big = e_phys.iter().flat_map(|v| v.iter()).cloned().fold(c(0.0, 0.0), |m, z| {
+        let big = e_phys.iter().flat_map(|v| v.iter()).copied().filter(|z| z.is_finite()).fold(c(0.0, 0.0), |m, z| {
             if z.norm() > m.norm() * (1.0 + 1e-7) {
                 z
             } else {
@@ -1022,19 +1029,37 @@ pub fn bloch_fields_cells_mixed(
         });
         let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
         let mag: Vec<f64> =
-            e_phys.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
-        let mag_xz: Vec<f64> = e_phys.iter().map(|v| (v[0].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
-        let mag_y: Vec<f64> = e_phys.iter().map(|v| v[1].norm()).collect();
-        let s = 1.0 / mag.iter().cloned().fold(0.0, f64::max).max(1e-300);
-        let avg = |vals: Vec<f64>| node_average(&simplex, &vals.iter().map(|v| v * s).collect::<Vec<f64>>(), 1, 2);
+            e_phys
+                .iter()
+                .map(|v| {
+                    if v[0].is_finite() {
+                        (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect();
+        let mag_xz: Vec<f64> = e_phys
+            .iter()
+            .map(|v| if v[0].is_finite() { (v[0].norm_sqr() + v[2].norm_sqr()).sqrt() } else { f64::NAN })
+            .collect();
+        let mag_y: Vec<f64> = e_phys.iter().map(|v| if v[1].is_finite() { v[1].norm() } else { f64::NAN }).collect();
+        let s = 1.0 / mag.iter().copied().filter(|x| x.is_finite()).fold(0.0, f64::max).max(1e-300);
+        let avg = |vals: Vec<f64>| {
+            let scaled: Vec<f64> = vals.iter().map(|&v| if v.is_finite() { v * s } else { f64::NAN }).collect();
+            node_average_mixed(mixed, &scaled, 1, space)
+        };
+        let rot_re = |k: usize| -> Vec<f64> {
+            e_phys.iter().map(|v| if v[k].is_finite() { (v[k] * rot).re } else { f64::NAN }).collect()
+        };
 
         let mut fields = vec![
             Field::scalar("|E|", "a.u.", avg(mag)),
             Field::scalar("|Exz|", "a.u.", avg(mag_xz)),
             Field::scalar("|Ey|", "a.u.", avg(mag_y)),
-            Field::scalar("Re Ex", "a.u.", avg(e_phys.iter().map(|v| (v[0] * rot).re).collect())),
-            Field::scalar("Re Ey", "a.u.", avg(e_phys.iter().map(|v| (v[1] * rot).re).collect())),
-            Field::scalar("Re Ez", "a.u.", avg(e_phys.iter().map(|v| (v[2] * rot).re).collect())),
+            Field::scalar("Re Ex", "a.u.", avg(rot_re(0))),
+            Field::scalar("Re Ey", "a.u.", avg(rot_re(1))),
+            Field::scalar("Re Ez", "a.u.", avg(rot_re(2))),
         ];
         if let Some(o) = so {
             for f in &mut fields {
@@ -1043,19 +1068,20 @@ pub fn bloch_fields_cells_mixed(
         }
 
         let e_scale = rot * s;
-        let mut cells = CellFields::new(&simplex, 2);
+        let mut cells = CellFields::new_mixed(mixed, 2);
         for (k, name) in ["Ex", "Ey", "Ez"].iter().enumerate() {
-            let z: Vec<C> = e_phys.iter().map(|v| v[k] * e_scale).collect();
+            let z: Vec<C> =
+                e_phys.iter().map(|v| if v[k].is_finite() { v[k] * e_scale } else { c(f64::NAN, f64::NAN) }).collect();
             cells.push_complex(*name, "a.u.", z.iter().map(|v| v.re).collect(), z.iter().map(|v| v.im).collect());
         }
 
         let h_prefactor = c(0.0, 1.0 / (omega * MU0)) * e_scale;
-        let mut h_phys = vec![[c(0.0, 0.0); 3]; nsc * nloc];
-        for sc in 0..nsc {
-            let mc = proj.parent_cell(sc);
+        let mut h_phys = vec![[c(f64::NAN, f64::NAN); 3]; nc * stride];
+        for mc in 0..nc {
+            let cell_nloc = lagrange_nloc(mixed.cell_type(mc), space);
             let mui = c(1.0 / *asm.mur_phys.get_cell(&mixed.cell_labels, mc), 0.0);
-            for a in 0..nloc {
-                let idx = sc * nloc + a;
+            for a in 0..cell_nloc {
+                let idx = mc * stride + a;
                 let ck = curl_k_phys[idx];
                 h_phys[idx] = if asm.is_non_symmetric {
                     let mck = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mixed.cell_labels, mc), ck);

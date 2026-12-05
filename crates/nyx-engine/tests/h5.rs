@@ -33,6 +33,50 @@ fn attr_string(attrs: &std::collections::HashMap<String, AttrValue>, key: &str) 
         .expect("string attribute")
 }
 
+fn assert_solve_result_bits_eq(context: &str, actual: &nyx_physics::SolveResult, expected: &nyx_physics::SolveResult) {
+    assert_eq!(actual.physics, expected.physics, "{context} physics");
+    assert_eq!(actual.study, expected.study, "{context} study");
+    assert_eq!(actual.order, expected.order, "{context} order");
+    assert_eq!(actual.dim, expected.dim, "{context} dim");
+    assert_eq!(actual.dofs, expected.dofs, "{context} dofs");
+    assert_eq!(actual.seconds.to_bits(), expected.seconds.to_bits(), "{context} seconds");
+    assert_eq!(actual.scalars, expected.scalars, "{context} scalars");
+    assert_eq!(actual.mode_scalars, expected.mode_scalars, "{context} mode_scalars");
+    assert_eq!(actual.log, expected.log, "{context} log");
+    assert_eq!(actual.diagnostics, expected.diagnostics, "{context} diagnostics");
+    assert_eq!(actual.error_budget, expected.error_budget, "{context} error_budget");
+    assert_eq!(actual.extensions, expected.extensions, "{context} extensions");
+    assert_eq!(actual.solutions.len(), expected.solutions.len(), "{context} solutions.len");
+    for (k, (sa, sb)) in actual.solutions.iter().zip(&expected.solutions).enumerate() {
+        assert_eq!(sa.label, sb.label, "{context} sol_{k} label");
+        assert_eq!(sa.value.map(f64::to_bits), sb.value.map(f64::to_bits), "{context} sol_{k} value");
+        assert_eq!(
+            sa.eigenvalue.map(|[a, b]| [a.to_bits(), b.to_bits()]),
+            sb.eigenvalue.map(|[a, b]| [a.to_bits(), b.to_bits()]),
+            "{context} sol_{k} eigenvalue"
+        );
+        assert_eq!(sa.fields.len(), sb.fields.len(), "{context} sol_{k} fields.len");
+        for (fa, fb) in sa.fields.iter().zip(&sb.fields) {
+            assert_eq!(
+                (&fa.name, &fa.unit, &fa.components, fa.sample_order),
+                (&fb.name, &fb.unit, &fb.components, fb.sample_order),
+                "{context} sol_{k} field meta"
+            );
+            assert_f64_bits_eq(&format!("{context}/sol_{k}/field_{}", fa.name), &fa.values, &fb.values).unwrap();
+        }
+        assert_eq!(sa.cell_fields.len(), sb.cell_fields.len(), "{context} sol_{k} cell_fields.len");
+        for (ca, cb) in sa.cell_fields.iter().zip(&sb.cell_fields) {
+            assert_eq!(
+                (&ca.name, &ca.unit, ca.nloc, ca.sample_order),
+                (&cb.name, &cb.unit, cb.nloc, cb.sample_order),
+                "{context} sol_{k} cf meta"
+            );
+            assert_f64_bits_eq(&format!("{context}/sol_{k}/cf_{}/re", ca.name), &ca.re, &cb.re).unwrap();
+            assert_f64_bits_eq(&format!("{context}/sol_{k}/cf_{}/im", ca.name), &ca.im, &cb.im).unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_results_file_reads_back_exactly_and_is_smaller_than_json() {
     for name in ["15_soi_wire", "04_thermal_bar"] {
@@ -304,7 +348,7 @@ fn layouts_l2_l3_and_l1_round_trip_at_zero_ulp_for_real_and_complex_solvers() {
         let mut e = Engine::new();
         e.call("project_open", &json!({ "path": example(name) })).unwrap();
         e.call("solve_run", &json!({})).unwrap();
-        let mesh = e.model().unwrap().solver_mesh();
+        let mixed = e.model().unwrap().mixed_mesh();
         let results: Vec<(String, std::sync::Arc<nyx_physics::SolveResult>)> = e
             .project()
             .physics
@@ -320,20 +364,51 @@ fn layouts_l2_l3_and_l1_round_trip_at_zero_ulp_for_real_and_complex_solvers() {
             FieldStorageLayout::L1LegacyGzip3,
         ] {
             let path = tmp(&format!("rt-{name}-{}.h5", layout.as_str()));
-            nyx_engine::h5io::write_results_with_layout(&path, e.project(), &mesh, &refs, layout).unwrap();
+            nyx_engine::h5io::write_results_mixed(
+                &path,
+                e.project(),
+                &mixed,
+                &std::collections::BTreeMap::new(),
+                &refs,
+                layout,
+                true,
+                None,
+                None,
+            )
+            .unwrap();
             let stored = nyx_engine::h5io::read_results(&path).unwrap();
             assert_eq!(stored.project, e.project().to_json());
-            assert_f64_bits_eq(&format!("{name}/{}/mesh.points", layout.as_str()), &stored.mesh.points, &mesh.points)
+            if mixed.is_pure_simplex() {
+                let mesh = e.model().unwrap().solver_mesh();
+                assert_f64_bits_eq(
+                    &format!("{name}/{}/mesh.points", layout.as_str()),
+                    &stored.mesh.points,
+                    &mesh.points,
+                )
                 .unwrap();
-            assert_eq!(stored.mesh.cells, mesh.cells);
-            assert_eq!(stored.mesh.cell_labels, mesh.cell_labels);
-            assert_eq!(stored.mesh.facets, mesh.facets);
-            assert_eq!(stored.mesh.facet_labels, mesh.facet_labels);
+                assert_eq!(stored.mesh.cells, mesh.cells);
+                assert_eq!(stored.mesh.cell_labels, mesh.cell_labels);
+                assert_eq!(stored.mesh.facets, mesh.facets);
+                assert_eq!(stored.mesh.facet_labels, mesh.facet_labels);
+            } else {
+                let rt_md = stored.mixed_mesh.as_ref().expect("mixed mesh round-trip");
+                assert_f64_bits_eq(
+                    &format!("{name}/{}/mixed_mesh.points", layout.as_str()),
+                    &rt_md.points,
+                    &mixed.points,
+                )
+                .unwrap();
+                assert_eq!(rt_md.cell_types, mixed.cell_types);
+                assert_eq!(rt_md.cell_conn, mixed.cell_conn);
+                assert_eq!(rt_md.cell_labels, mixed.cell_labels);
+                assert_eq!(rt_md.facet_conn, mixed.facet_conn);
+                assert_eq!(rt_md.facet_labels, mixed.facet_labels);
+            }
 
             let mut saw_cf = false;
             for (code, r) in &stored.results {
                 let (orig, _) = e.result(code).unwrap();
-                assert_eq!(r, orig.as_ref(), "{name}/{code}/{:?} SolveResult equality", layout);
+                assert_solve_result_bits_eq(&format!("{name}/{code}/{:?}", layout), r, orig.as_ref());
                 for (k, (sa, sb)) in r.solutions.iter().zip(&orig.solutions).enumerate() {
                     for (fa, fb) in sa.fields.iter().zip(&sb.fields) {
                         assert_f64_bits_eq(&format!("{name}/{code}/sol_{k}/field_{}", fa.name), &fa.values, &fb.values)
@@ -531,15 +606,15 @@ with h5py.File(h5_path, "r") as f:
             serde_json::from_str(&std::fs::read_to_string(dump_dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(meta_val["packed_shape"][4].as_u64().unwrap() as usize, expected_ri, "{name} R dimension in h5py");
 
-        let mesh = e.model().unwrap().solver_mesh();
-        assert_f64_bits_eq(&format!("{name} h5py mesh/points"), &read_f64_bin("mesh_points.bin"), &mesh.points)
+        let mixed = e.model().unwrap().mixed_mesh();
+        assert_f64_bits_eq(&format!("{name} h5py mesh/points"), &read_f64_bin("mesh_points.bin"), &mixed.points)
             .unwrap();
         let (orig, _) = e.result("ems").unwrap();
         let ord = if orig.order == 2 { 2 } else { 1 };
         assert_f64_bits_eq(
             &format!("{name} h5py results/ems/points"),
             &read_f64_bin("ems_points.bin"),
-            &mesh.dof_coordinates(ord),
+            &mixed.dof_coordinates_lagrange(ord),
         )
         .unwrap();
 
@@ -563,7 +638,7 @@ with h5py.File(h5_path, "r") as f:
         .unwrap();
 
         let packed = read_f64_bin("cell_fields_packed.bin");
-        let n_cells = mesh.n_cells();
+        let n_cells = mixed.n_cells();
         let nloc = orig.solutions[0].cell_fields[0].nloc;
         let field_len = n_cells * nloc;
         let c_comp = orig.solutions[0].cell_fields.len();
