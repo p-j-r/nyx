@@ -17,7 +17,7 @@
 use super::elastic::sym_eigenvalues;
 use super::reader::{MaterialError, Section, Tree};
 use super::source::{read_sources, write_sources, Source};
-use super::state_t::{ComponentClamp, PointGroup, TempTensor};
+use super::state_t::{ComponentClamp, PointGroup, TempClampInfo, TempCurve, TempTensor};
 use super::tensor::{Requirement, TensorProp};
 use super::units::{self, Dim};
 use super::{rotate_tensor, Stiffness, M3, M6};
@@ -649,7 +649,14 @@ pub const ELECTRO_OPTIC_KEYS: &[&str] = &[
     "matrix",
     "state",
 ];
-pub const VISCOELASTIC_KEYS: &[&str] = &["source", "unit", "matrix", "cryo_qm_floor"];
+pub const VISCOELASTIC_KEYS: &[&str] = &[
+    "source",
+    "unit",
+    "matrix",
+    "cryo_qm_floor",
+    "viscosity_T",
+    "viscosity_T_unit",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1639,11 +1646,43 @@ pub struct Viscoelastic {
     /// Optional cryogenic mechanical quality factor floor `Q_m`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cryo_qm_floor: Option<f64>,
+    /// Temperature-dependent dynamic viscosity scalar curve `eta(T)` (`Pa*s`, `viscosity_T`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viscosity_t: Option<TempCurve>,
 }
 
 impl Viscoelastic {
     pub fn to_solver_voigt(&self) -> M6 {
         voigt_to_solver_m6(&self.matrix)
+    }
+
+    /// Evaluates the viscosity tensor in textbook Voigt order at `temp_k` (K) together with any curve clamping metadata.
+    pub fn viscosity_at_checked(&self, temp_k: Option<f64>) -> (M6, Option<TempClampInfo>) {
+        match (temp_k, &self.viscosity_t) {
+            (Some(t), Some(vt)) => {
+                let checked = vt.eval_checked(t);
+                let eta_t = if checked.value.is_finite() && checked.value >= 0.0 {
+                    checked.value
+                } else {
+                    0.0
+                };
+                let eta_ref = vt.at_ref();
+                let mut m = self.matrix;
+                let norm = m.iter().flatten().fold(0.0_f64, |a, &v| a.max(v.abs()));
+                if norm > 0.0 && eta_ref.is_finite() && eta_ref > 1e-30 {
+                    let scale = eta_t / eta_ref;
+                    for row in &mut m {
+                        for v in row {
+                            *v *= scale;
+                        }
+                    }
+                    (m, checked.clamp)
+                } else {
+                    (super::isotropic_stiffness(eta_t, 0.0), checked.clamp)
+                }
+            }
+            _ => (self.matrix, None),
+        }
     }
 
     pub fn read(s: &mut Section, pg: Option<PointGroup>) -> Result<Self, MaterialError> {
@@ -1655,12 +1694,26 @@ impl Viscoelastic {
                 return Err(s.err("cryo_qm_floor", "cryo_qm_floor must be positive"));
             }
         }
+        let vt_unit = s.string("viscosity_T_unit")?.or_else(|| unit_str.clone());
+        let viscosity_t =
+            TempCurve::read(s, "viscosity_T", Dim::DynamicViscosity, vt_unit.as_deref())?;
+        if let Some(ref vt) = viscosity_t {
+            let vref = vt.at_ref();
+            if !vref.is_finite() || vref < 0.0 {
+                return Err(s.err(
+                    "viscosity_T",
+                    "viscosity_T reference value must be finite and >= 0",
+                ));
+            }
+        }
 
         let mut known: Vec<String> = vec![
             "source".into(),
             "unit".into(),
             "matrix".into(),
             "cryo_qm_floor".into(),
+            "viscosity_T".into(),
+            "viscosity_T_unit".into(),
         ];
         for i in 1..=6 {
             for j in i..=6 {
@@ -1688,12 +1741,14 @@ impl Viscoelastic {
                 }
             }
             if !any {
-                return Err(s.err(
-                    "",
-                    "write matrix = [...] or named constants like eta11, eta12, eta44",
-                ));
+                if let Some(ref vt) = viscosity_t {
+                    super::isotropic_stiffness(vt.at_ref().max(0.0), 0.0)
+                } else {
+                    return Err(s.err("", "write matrix = [...], named constants like eta11, eta12, eta44, or viscosity_T"));
+                }
+            } else {
+                expand_viscous_named(pg, &raw)
             }
-            expand_viscous_named(pg, &raw)
         };
 
         // Passivity / positive-semidefiniteness check
@@ -1718,6 +1773,7 @@ impl Viscoelastic {
             source,
             matrix,
             cryo_qm_floor,
+            viscosity_t,
         })
     }
 
@@ -1734,6 +1790,9 @@ impl Viscoelastic {
         tbl.insert("matrix".into(), toml::Value::Array(rows));
         if let Some(q) = self.cryo_qm_floor {
             tbl.insert("cryo_qm_floor".into(), toml::Value::Float(q));
+        }
+        if let Some(ref vt) = self.viscosity_t {
+            tbl.insert("viscosity_T".into(), vt.to_toml(Some("Pa*s")));
         }
     }
 }

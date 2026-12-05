@@ -616,11 +616,23 @@
             "null"
           ]
         },
+        "brillouin": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "enabled": {
           "type": "boolean"
         },
         "max_iters": {
           "type": "integer"
+        },
+        "picard_damping": {
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "rtol": {
           "type": "number"

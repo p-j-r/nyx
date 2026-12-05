@@ -701,6 +701,8 @@ pub struct Problem {
     pub cell_temperatures: Option<Vec<f64>>,
     /// optional un-resampled cross-mesh source temperature field (`ADR 135` / `ADR 140`) for exact 2D EME slice sampling
     pub transferred_temperature: Option<ImportedTransfer>,
+    /// optional vertex/P2-sampled cross-mesh temperature field (`K`) for spatially varying `sheet_2d` facets (`ADR 135` / `ADR 137`)
+    pub sheet2d_temperature_field: Option<Vec<f64>>,
     /// optional un-resampled cross-mesh source electrostatic potential field (`ADR 135` / `ADR 140`) for 2D EME slice `sheet_2d` gating
     pub transferred_potential: Option<ImportedTransfer>,
     /// optional uniform fallback / reference temperature (K) from `Ctx::temperature` or `ProblemSpec::params["temperature"]`
@@ -751,6 +753,7 @@ impl Problem {
             temperature_field: None,
             cell_temperatures: None,
             transferred_temperature: None,
+            sheet2d_temperature_field: None,
             transferred_potential: None,
             fallback_temperature: None,
             thermo_optic_domains: BTreeMap::new(),
@@ -1061,6 +1064,12 @@ impl Problem {
         Ok(tens)
     }
 
+    /// Best-available temperature slice (`K`) for spatially varying `sheet_2d` evaluation:
+    /// prefers cross-mesh vertex/P2-sampled `sheet2d_temperature_field` over `temperature_field`.
+    pub fn sheet2d_temperature(&self) -> Option<&[f64]> {
+        self.sheet2d_temperature_field.as_deref().or(self.temperature_field.as_deref())
+    }
+
     /// Populates domain-aware cross-mesh `cell_temperatures` and quadratic `imported_potential` from
     /// `ctx.transferred_inputs` when the exporting physics was solved on a different mesh (`ADR 135`).
     /// When `ctx.transferred_inputs` is empty or `is_same_mesh(mesh)` is true, this is a zero-cost no-op.
@@ -1167,6 +1176,33 @@ impl Problem {
                             ct.push(if cnt > 0 { sum / (cnt as f64) } else { fallback_t });
                         }
                         self.cell_temperatures = Some(ct);
+                    }
+                    if !self.sheet_2d.is_empty() {
+                        let s2d_temps = if use_mixed {
+                            let nv = mixed.n_points();
+                            let dim = mixed.dim;
+                            let mut coords = Vec::with_capacity(nv * dim);
+                            for v in 0..nv {
+                                coords.extend_from_slice(&mixed.point(v)[..dim]);
+                            }
+                            let ev = src_idx
+                                .eval_at_points(&src_field, &coords, &[])
+                                .map_err(|e| Error::from_kernel(e.to_string()))?;
+                            (0..nv)
+                                .map(|v| if ev.found.get(v).copied() == Some(true) { ev.values[v] } else { fallback_t })
+                                .collect()
+                        } else {
+                            let d = nyx_physics::discretise(mesh)?;
+                            let coords = d.dof_coordinates(2);
+                            let n2 = d.n_dofs(2);
+                            let ev = src_idx
+                                .eval_at_points(&src_field, &coords, &[])
+                                .map_err(|e| Error::from_kernel(e.to_string()))?;
+                            (0..n2)
+                                .map(|i| if ev.found.get(i).copied() == Some(true) { ev.values[i] } else { fallback_t })
+                                .collect()
+                        };
+                        self.sheet2d_temperature_field = Some(s2d_temps);
                     }
                     Ok(())
                 })?;
@@ -1632,6 +1668,41 @@ impl Problem {
         if let Some(ref ct) = self.cell_temperatures {
             if ct.iter().any(|v| !v.is_finite()) {
                 return Err("transferred cell temperature field contains NaN or infinity".into());
+            }
+        }
+        if let Some(ref s2t) = self.sheet2d_temperature_field {
+            if s2t.iter().any(|v| !v.is_finite()) {
+                return Err("transferred sheet_2d temperature field contains NaN or infinity".into());
+            }
+        }
+        if let Some(ref ef) = self.electric_field {
+            if ef.iter().any(|v| !v.is_finite()) {
+                return Err("imported electric_field contains NaN or infinity".into());
+            }
+        }
+        if let Some(ref cef) = self.cell_electric_field {
+            if cef.iter().flatten().any(|v| !v.is_finite()) {
+                return Err("transferred cell electric_field contains NaN or infinity".into());
+            }
+        }
+        if let Some(ref tef) = self.transferred_electric_field {
+            if tef.0.values.iter().any(|v| !v.is_finite()) {
+                return Err("transferred source electric_field contains NaN or infinity".into());
+            }
+        }
+        if let Some(ref sf) = self.strain_field {
+            if sf.iter().any(|v| !v.is_finite()) {
+                return Err("imported strain field contains NaN or infinity".into());
+            }
+        }
+        if let Some(ref cs) = self.cell_strain {
+            if cs.iter().flatten().any(|v| !v.is_finite()) {
+                return Err("transferred cell strain field contains NaN or infinity".into());
+            }
+        }
+        if let Some(ref ts) = self.transferred_strain {
+            if ts.0.values.iter().any(|v| !v.is_finite()) {
+                return Err("transferred source strain field contains NaN or infinity".into());
             }
         }
         if let Some(ref tt) = self.transferred_temperature {
@@ -2129,7 +2200,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             }
         }
     }
-    let temperature_field = ctx_eff.inputs.get("temperature").cloned();
+    let temperature_field =
+        ctx_eff.inputs.get("temperature").or_else(|| ctx_eff.inputs.get("ems.temperature")).cloned();
     let electric_field =
         ctx_eff.inputs.get("electric_field").or_else(|| ctx_eff.inputs.get("ems.electric_field")).cloned();
     let strain_field = ctx_eff.inputs.get("strain").or_else(|| ctx_eff.inputs.get("ems.strain")).cloned();
@@ -2822,6 +2894,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         temperature_field,
         cell_temperatures: None,
         transferred_temperature: None,
+        sheet2d_temperature_field: None,
         transferred_potential: None,
         fallback_temperature: temp_k,
         thermo_optic_domains,

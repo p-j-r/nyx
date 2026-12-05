@@ -995,13 +995,33 @@ pub fn audit_active_materials(
         if wants_e {
             if let Some(el) = &mat.elastic {
                 collector.record_sources(region, mat_name, "elastic", &el.source, &mat.source);
+                if let Some(ref ct) = el.c_t {
+                    collector.record_sources(region, mat_name, "elastic.c_T", ct.sources(), &[]);
+                    for &t in &check_temps {
+                        let (_, clamp) = el.stiffness_scale_checked(Some(t));
+                        if let Some(info) = clamp {
+                            collector.record_clamp(region, mat_name, "elastic.c_T", info);
+                        }
+                    }
+                }
             } else {
                 collector.record_sources(region, mat_name, "elastic", &[], &mat.source);
             }
         }
-        if wants_eta {
+        if wants_eta || wants_e {
             if let Some(ve) = &mat.viscoelastic {
-                collector.record_sources(region, mat_name, "viscoelastic", &ve.source, &mat.source);
+                if wants_eta {
+                    collector.record_sources(region, mat_name, "viscoelastic", &ve.source, &mat.source);
+                }
+                if let Some(ref vt) = ve.viscosity_t {
+                    collector.record_sources(region, mat_name, "viscoelastic.viscosity_T", vt.sources(), &[]);
+                    for &t in &check_temps {
+                        let (_, clamp) = ve.viscosity_at_checked(Some(t));
+                        if let Some(info) = clamp {
+                            collector.record_clamp(region, mat_name, "viscoelastic.viscosity_T", info);
+                        }
+                    }
+                }
             }
         }
         if spec.physics == "sms" && piezo_active && uses_prop_in_study(spec, props, "piezo_e") {
@@ -1483,6 +1503,31 @@ fn named(
         if let Some(at) = mat.thermal_expansion_at(temp_k) {
             an.expansion = Some(m3_to_sym_tensor(&at.matrix()));
         }
+        if wants("E") {
+            if let Some(ref el) = mat.elastic {
+                let (s_c, _) = el.stiffness_scale_checked(temp_k);
+                if (s_c - 1.0).abs() > 0.0 {
+                    for &l in labels {
+                        if let Some(e_val) = m.get(l, "E") {
+                            m.set(l, "E", e_val * s_c);
+                        }
+                    }
+                    if let Some(femcore::material::Stiffness::General(ref mut c6)) = an.stiffness {
+                        for row in c6.iter_mut() {
+                            for v in row.iter_mut() {
+                                *v *= s_c;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref ve) = mat.viscoelastic {
+                if ve.viscosity_t.is_some() {
+                    let (v6, _) = ve.viscosity_at_checked(temp_k);
+                    an.viscosity = Some(v6);
+                }
+            }
+        }
     }
     // what the kernels read as scalars stays scalar: crystal data only where the material has a direction in it or is placed at an angle
     let tilted = euler.iter().any(|a| a.abs() > 1e-12);
@@ -1520,6 +1565,10 @@ fn named(
         an.stiffness = None;
         an.viscosity = None;
         an.piezo_e = None;
+        an.loss_factor = None;
+        an.cryo_qm_floor = None;
+        an.stiffness_t = None;
+        an.viscosity_t = None;
     } else if !elastic_aniso && !tilted {
         an.stiffness = None;
     }
@@ -1650,6 +1699,10 @@ fn named(
         || an.expansion.is_some()
         || an.residual_stress.is_some()
         || an.nonlinear.is_some()
+        || an.loss_factor.is_some()
+        || an.cryo_qm_floor.is_some()
+        || an.stiffness_t.is_some()
+        || an.viscosity_t.is_some()
         || an.is_non_symmetric()
     {
         for &l in labels {

@@ -141,20 +141,26 @@ fn tri_barycentric(re: &RefElement, q: usize, order: usize) -> [f64; 3] {
     [nv[0] + 0.5 * (nv[3] + nv[4]), nv[1] + 0.5 * (nv[3] + nv[5]), nv[2] + 0.5 * (nv[4] + nv[5])]
 }
 
-/// Quadrature-point curvilinear `(K, M)` assembly for 2.5D waveguide models on [`SimplexMesh`].
-pub(crate) fn assemble_waveguide_pml_simplex(
+/// Damped 2.5D waveguide assembly returning `(K^*, M, Option<C_visc>)` on [`Discretisation`] (`SimplexMesh`),
+/// supporting structural/cryo loss factor `eta_s`, phonon viscosity `eta6`, and optional curvilinear PMLs.
+pub(crate) fn assemble_waveguide_damped_simplex(
     mesh: &Discretisation,
     c6: &[M6],
+    eta_s: &[f64],
+    eta6: &[M6],
     rho: &[f64],
     order: usize,
     q: f64,
-    resolved: &ResolvedPmlDomains,
+    resolved: Option<&ResolvedPmlDomains>,
     inactive: &[i32],
-) -> Result<(CCsr, CCsr), String> {
+) -> Result<(CCsr, CCsr, Option<CCsr>), String> {
     if mesh.dim != 2 {
         return Err("a waveguide cross-section model needs a 2D mesh".into());
     }
-    let re = RefElement::new(2, order, 2 * order + 4);
+    let has_pml = resolved.is_some();
+    let has_eta = crate::solid::has_any_viscosity(eta6);
+    let deg = if has_pml { 2 * order + 4 } else { 2 * order + 2 };
+    let re = RefElement::new(2, order, deg);
     let geo = geometry(mesh);
     let nloc = re.nloc;
     let nd = 3 * nloc;
@@ -162,6 +168,7 @@ pub(crate) fn assemble_waveguide_pml_simplex(
     let n = 3 * n1;
     let mut kc = CCoo::new(n, n);
     let mut mc = CCoo::new(n, n);
+    let mut cc = if has_eta { Some(CCoo::new(n, n)) } else { None };
     let (mut scratch, mut full) = (Vec::new(), Vec::new());
     let mut grad = vec![0.0; nloc * 2];
     let mut gx_gz = vec![(c(0.0, 0.0), c(0.0, 0.0)); nloc];
@@ -169,6 +176,7 @@ pub(crate) fn assemble_waveguide_pml_simplex(
     let mut b1 = vec![0.0; 6 * nd];
     let mut db = vec![c(0.0, 0.0); 6 * nd];
     let mut ke = vec![c(0.0, 0.0); nd * nd];
+    let mut ce = vec![c(0.0, 0.0); if has_eta { nd * nd } else { 0 }];
     let mut me = vec![c(0.0, 0.0); nloc * nloc];
     let beta = c(0.0, -q);
     let beta_h = c(0.0, q);
@@ -183,27 +191,47 @@ pub(crate) fn assemble_waveguide_pml_simplex(
         let p1 = mesh.point(v[1] as usize);
         let p2 = mesh.point(v[2] as usize);
         let dm = &c6[ci];
+        let eta_cell = eta_s.get(ci).copied().unwrap_or(0.0);
+        let visc_m = eta6.get(ci);
+        let cell_has_eta = visc_m.is_some_and(|m| m.iter().flatten().any(|&v| v != 0.0));
         let vol = geo.vol[ci];
         ke.iter_mut().for_each(|x| *x = c(0.0, 0.0));
+        if cell_has_eta {
+            ce.iter_mut().for_each(|x| *x = c(0.0, 0.0));
+        }
         me.iter_mut().for_each(|x| *x = c(0.0, 0.0));
 
         for qp in 0..re.w.len() {
             shape_gradients(&re, &geo, ci, qp, &mut grad);
-            let lam = tri_barycentric(&re, qp, order);
-            let x = lam[0] * p0[0] + lam[1] * p1[0] + lam[2] * p2[0];
-            let z = lam[0] * p0[1] + lam[1] * p1[1] + lam[2] * p2[1];
-            let (jac, loss) = resolved.eval_jacobian(dom, [x, 0.0, z], 2, false);
+            let (jac, loss) = match resolved {
+                Some(res) => {
+                    let lam = tri_barycentric(&re, qp, order);
+                    let x = lam[0] * p0[0] + lam[1] * p1[0] + lam[2] * p2[0];
+                    let z = lam[0] * p0[1] + lam[1] * p1[1] + lam[2] * p2[1];
+                    res.eval_jacobian(dom, [x, 0.0, z], 2, false)
+                }
+                None => (femcore::pml::PmlJacobian::identity(), c(1.0, 0.0)),
+            };
             for a in 0..nloc {
                 let (dx, dz) = (grad[a * 2], grad[a * 2 + 1]);
                 let gx = jac.j_inv[0][0] * dx + jac.j_inv[1][0] * dz;
                 let gz = jac.j_inv[0][1] * dx + jac.j_inv[1][1] * dz;
                 gx_gz[a] = (gx, gz);
             }
-            let w_k = jac.det * loss * (re.w[qp] * vol);
+            let w_da = re.w[qp] * vol;
+            let w_eta = jac.det * w_da;
+            let w_k = w_eta * loss * c(1.0, eta_cell);
             accumulate_waveguide_qpoint(
                 nloc, dm, beta, beta_h, w_k, &re.n[qp], &gx_gz, &mut b0, &mut b1, &mut db, &mut ke,
             );
-            let w_m = jac.det * (re.w[qp] * vol * rho[ci]);
+            if cell_has_eta {
+                if let Some(em) = visc_m {
+                    accumulate_waveguide_qpoint(
+                        nloc, em, beta, beta_h, w_eta, &re.n[qp], &gx_gz, &mut b0, &mut b1, &mut db, &mut ce,
+                    );
+                }
+            }
+            let w_m = jac.det * (w_da * rho[ci]);
             let nv = &re.n[qp];
             for a in 0..nloc {
                 let wa = w_m * nv[a];
@@ -218,24 +246,31 @@ pub(crate) fn assemble_waveguide_pml_simplex(
             full.extend(scratch.iter().map(|&d| d + k * n1));
         }
         kc.push_block(&full, &full, &ke);
+        if cell_has_eta {
+            if let Some(ref mut ccoo) = cc {
+                ccoo.push_block(&full, &full, &ce);
+            }
+        }
         for k in 0..3 {
             let comp_dofs: Vec<usize> = scratch.iter().map(|&d| d + k * n1).collect();
             mc.push_block(&comp_dofs, &comp_dofs, &me);
         }
     }
-    Ok((kc.to_csr(), mc.to_csr()))
+    Ok((kc.to_csr(), mc.to_csr(), cc.map(|x| x.to_csr())))
 }
 
-/// Native mixed-cell (`Tri` + `Quad`, straight and curved) `(K, M)` assembly for 2.5D waveguide models.
-pub(crate) fn assemble_waveguide_mixed(
+/// Damped mixed-cell 2.5D waveguide assembly returning `(K^*, M, Option<C_visc>)`.
+pub(crate) fn assemble_waveguide_damped_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
     c6: &[M6],
+    eta_s: &[f64],
+    eta6: &[M6],
     rho: &[f64],
     q: f64,
     resolved: Option<&ResolvedPmlDomains>,
     inactive: &[i32],
-) -> Result<(CCsr, CCsr), String> {
+) -> Result<(CCsr, CCsr, Option<CCsr>), String> {
     if mixed.dim != 2 {
         return Err("a waveguide cross-section model needs a 2D mesh".into());
     }
@@ -245,8 +280,10 @@ pub(crate) fn assemble_waveguide_mixed(
     let n = 3 * n1;
     let beta = c(0.0, -q);
     let beta_h = c(0.0, q);
+    let has_eta = crate::solid::has_any_viscosity(eta6);
     let mut kc = CCoo::new(n, n);
     let mut mc = CCoo::new(n, n);
+    let mut cc = if has_eta { Some(CCoo::new(n, n)) } else { None };
 
     let mut vals = Vec::new();
     let mut dxi = Vec::new();
@@ -257,6 +294,7 @@ pub(crate) fn assemble_waveguide_mixed(
     let mut b1 = Vec::new();
     let mut db = Vec::new();
     let mut ke = Vec::new();
+    let mut ce = Vec::new();
     let mut me = Vec::new();
     let mut full = Vec::new();
 
@@ -274,6 +312,9 @@ pub(crate) fn assemble_waveguide_mixed(
         let nloc = cdofs.len();
         let nd = 3 * nloc;
         let dm = &c6[ci];
+        let eta_cell = eta_s.get(ci).copied().unwrap_or(0.0);
+        let visc_m = eta6.get(ci);
+        let cell_has_eta = visc_m.is_some_and(|m| m.iter().flatten().any(|&v| v != 0.0));
 
         gx_gz.resize(nloc, (c(0.0, 0.0), c(0.0, 0.0)));
         b0.resize(6 * nd, c(0.0, 0.0));
@@ -281,6 +322,10 @@ pub(crate) fn assemble_waveguide_mixed(
         db.resize(6 * nd, c(0.0, 0.0));
         ke.clear();
         ke.resize(nd * nd, c(0.0, 0.0));
+        if cell_has_eta {
+            ce.clear();
+            ce.resize(nd * nd, c(0.0, 0.0));
+        }
         me.clear();
         me.resize(nloc * nloc, c(0.0, 0.0));
 
@@ -298,8 +343,16 @@ pub(crate) fn assemble_waveguide_mixed(
                 gx_gz[a] = (gx, gz);
             }
             let w_da = wq * jg.det.abs();
-            let w_k = jac.det * loss * w_da;
+            let w_eta = jac.det * w_da;
+            let w_k = w_eta * loss * c(1.0, eta_cell);
             accumulate_waveguide_qpoint(nloc, dm, beta, beta_h, w_k, &vals, &gx_gz, &mut b0, &mut b1, &mut db, &mut ke);
+            if cell_has_eta {
+                if let Some(em) = visc_m {
+                    accumulate_waveguide_qpoint(
+                        nloc, em, beta, beta_h, w_eta, &vals, &gx_gz, &mut b0, &mut b1, &mut db, &mut ce,
+                    );
+                }
+            }
             let w_m = jac.det * (w_da * rho[ci]);
             for a in 0..nloc {
                 let wa = w_m * vals[a];
@@ -314,12 +367,17 @@ pub(crate) fn assemble_waveguide_mixed(
             full.extend(cdofs.iter().map(|&gd| gd + k * n1));
         }
         kc.push_block(&full, &full, &ke);
+        if cell_has_eta {
+            if let Some(ref mut ccoo) = cc {
+                ccoo.push_block(&full, &full, &ce);
+            }
+        }
         for k in 0..3 {
             let comp_dofs: Vec<usize> = cdofs.iter().map(|&gd| gd + k * n1).collect();
             mc.push_block(&comp_dofs, &comp_dofs, &me);
         }
     }
-    Ok((kc.to_csr(), mc.to_csr()))
+    Ok((kc.to_csr(), mc.to_csr(), cc.map(|x| x.to_csr())))
 }
 
 pub(crate) fn mode_energy_waveguide_mixed(
@@ -448,7 +506,19 @@ fn accumulate_waveguide_piezo_qpoint(
 ) {
     let nd = 3 * nloc;
     if mat.mech_active {
-        accumulate_waveguide_qpoint(nloc, &mat.c6, beta, beta_h, w_k, vals, gx_gz, b0, b1, db, ke_uu);
+        accumulate_waveguide_qpoint(
+            nloc,
+            &mat.c6,
+            beta,
+            beta_h,
+            w_k * c(1.0, mat.eta_s_eff),
+            vals,
+            gx_gz,
+            b0,
+            b1,
+            db,
+            ke_uu,
+        );
         if let Some(ce) = ce_uu {
             if mat.eta.iter().flatten().any(|&v| v != 0.0) {
                 for s in 0..6 {

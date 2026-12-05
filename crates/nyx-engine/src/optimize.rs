@@ -330,8 +330,16 @@ impl Engine {
             .ok_or_else(|| Error::invalid(format!("the project has no problem for '{target}'")))?;
         validate_spec(p, spec)?;
         let report = {
-            let _chain = crate::solve::install_chain_models(chain_models);
-            let mut ctx = crate::solve::build_solve_ctx(&self.registry, &model, p, spec, &library, &progress, &done)?;
+            let mut ctx = crate::solve::build_solve_ctx(
+                &self.registry,
+                &model,
+                p,
+                spec,
+                &library,
+                &progress,
+                &done,
+                &chain_models,
+            )?;
             p.sensitivity(model.mesh(), spec, &mut ctx, &req)?
         };
         report.check_finite()?;
@@ -433,7 +441,6 @@ impl Engine {
                         "eme_segment_length applies only to physics 'ems' (study 'eme'), not '{target}'"
                     )));
                 }
-                let _chain = crate::solve::install_chain_models(chain_models.clone());
                 let mut ctx0 = crate::solve::build_solve_ctx(
                     &registry,
                     &base_model,
@@ -442,6 +449,7 @@ impl Engine {
                     &library,
                     &progress,
                     &done,
+                    &chain_models,
                 )?;
                 base_eme_lengths = nyx_ems::eme_nominal_segment_lengths(base_model.mesh(), &base_spec, &ctx0)?;
                 if pure_eme_lengths {
@@ -757,7 +765,6 @@ impl Engine {
                 None => base_model.as_ref(),
             };
             let rep = {
-                let _chain = crate::solve::install_chain_models(chain_models.clone());
                 let mut ctx = crate::solve::build_solve_ctx(
                     &registry,
                     resolver_model,
@@ -766,6 +773,7 @@ impl Engine {
                     &library,
                     &progress,
                     &done,
+                    &chain_models,
                 )?;
                 #[cfg(feature = "ems")]
                 if !eme_overrides.is_empty() {
@@ -1058,7 +1066,6 @@ impl Engine {
         }
         #[cfg(feature = "ems")]
         if !final_eme_overrides.is_empty() {
-            let _chain = crate::solve::install_chain_models(chain_models.clone());
             let ctx_tmp = crate::solve::build_solve_ctx(
                 &self.registry,
                 &base_model,
@@ -1067,6 +1074,7 @@ impl Engine {
                 &library,
                 &progress,
                 &done,
+                &chain_models,
             )?;
             nyx_ems::eme_set_spec_segment_lengths(
                 &mut updated_spec,
@@ -1094,7 +1102,6 @@ impl Engine {
                 base_model.clone()
             };
             let final_spec = self.project.spec(&target).cloned().unwrap_or(updated_spec);
-            let _chain = crate::solve::install_chain_models(chain_models);
             let mut ctx_solve = crate::solve::build_solve_ctx(
                 &self.registry,
                 &final_model,
@@ -1103,6 +1110,7 @@ impl Engine {
                 &library,
                 &progress,
                 &done,
+                &chain_models,
             )?;
             // If only scalar/shape parameters exist, run `p_phys.solve` so fields reflect the optimized design;
             // if topology densities exist, run `p_phys.solve` and attach the projected `"topology_density"` cell field.

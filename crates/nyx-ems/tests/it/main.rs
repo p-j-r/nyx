@@ -39,6 +39,7 @@ mod maxwell_estimator;
 mod meshing;
 mod mms_maxwell;
 mod moved;
+mod multiphysics_wiring;
 mod nonlinear_adjoints;
 mod photonics;
 mod physics_meshing;

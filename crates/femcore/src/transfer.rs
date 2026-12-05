@@ -1834,6 +1834,15 @@ fn solve_conservative_domain_mass(
     Ok(q)
 }
 
+#[inline]
+fn radial_factor(radial_weight: bool, r: f64) -> f64 {
+    if radial_weight {
+        2.0 * std::f64::consts::PI * r.abs()
+    } else {
+        1.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_scalar_conservative_simplex(
     source: &TransferIndex,
@@ -1842,6 +1851,7 @@ fn project_scalar_conservative_simplex(
     tm: &SimplexMesh,
     order: usize,
     mass: MassKind,
+    radial_weight: bool,
     source_int: &[f64],
     straight: &crate::fem::Quad,
     collapsed: &crate::fem::Quad,
@@ -1916,6 +1926,7 @@ fn project_scalar_conservative_simplex(
             let mut me = vec![0.0; nloc * nloc];
             let mut vol = 0.0;
             for (lam, w) in cell_rule(tm, c, straight, collapsed) {
+                let w = w * radial_factor(radial_weight, target_point(tm, c, &lam[..=d])[0]);
                 let (nn, _) = shape(&lam[..=d], order);
                 vol += w;
                 for a in 0..nloc {
@@ -1942,6 +1953,7 @@ fn project_scalar_conservative_simplex(
         for &c in &cells {
             tm.cell_dofs(c, order, &mut dofs);
             for ((lam, w), qv) in cell_rule(tm, c, straight, collapsed).iter().zip(&qvals[c]) {
+                let w = *w * radial_factor(radial_weight, target_point(tm, c, &lam[..=d])[0]);
                 let (nn, _) = shape(&lam[..=d], order);
                 for (a, &g) in dofs.iter().enumerate() {
                     rhs[local[g] as usize] += w * qv * nn[a];
@@ -1970,6 +1982,7 @@ fn project_scalar_conservative_simplex(
                 cell_values[c * nloc + a] = q[local[g] as usize];
             }
             for (lam, w) in cell_rule(tm, c, straight, collapsed) {
+                let w = w * radial_factor(radial_weight, target_point(tm, c, &lam[..=d])[0]);
                 let (nn, _) = shape(&lam[..=d], order);
                 tint += w * nn
                     .iter()
@@ -1994,6 +2007,7 @@ fn project_scalar_conservative_mixed(
     tm: &MixedDiscretisation,
     order: usize,
     mass: MassKind,
+    radial_weight: bool,
     source_int: &[f64],
     chunk: usize,
 ) -> Result<ConservativeProjection, TransferError> {
@@ -2091,7 +2105,7 @@ fn project_scalar_conservative_mixed(
             let mut vol = 0.0;
             for ((xi, &wq), &qv) in rule.pts.iter().zip(&rule.w).zip(&qvals[c]) {
                 let jac = cell.eval_into(xi, &mut sn, &mut sdn);
-                let det_w = wq * jac.det.abs();
+                let det_w = wq * jac.det.abs() * radial_factor(radial_weight, jac.x[0]);
                 vol += det_w;
                 lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
                 for a in 0..nloc_c {
@@ -2147,7 +2161,7 @@ fn project_scalar_conservative_mixed(
             }
             for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
                 let jac = cell.eval_into(xi, &mut sn, &mut sdn);
-                let det_w = wq * jac.det.abs();
+                let det_w = wq * jac.det.abs() * radial_factor(radial_weight, jac.x[0]);
                 lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
                 tint += det_w
                     * vals[..nloc_c]
@@ -2173,6 +2187,19 @@ pub fn project_scalar_conservative(
     target: &TransferIndex,
     order: usize,
     mass: MassKind,
+) -> Result<Projection, TransferError> {
+    project_scalar_conservative_weighted(source, field, target, order, mass, false)
+}
+
+/// Like [`project_scalar_conservative`], optionally weighting quadrature measures by `2 * pi * |r|`
+/// when `radial_weight` is `true` (axisymmetric `(r, z)` domains conserving total Watts instead of `W/m`).
+pub fn project_scalar_conservative_weighted(
+    source: &TransferIndex,
+    field: &SourceField,
+    target: &TransferIndex,
+    order: usize,
+    mass: MassKind,
+    radial_weight: bool,
 ) -> Result<Projection, TransferError> {
     if source.dim != target.dim {
         return Err(TransferError::Dimension {
@@ -2203,7 +2230,15 @@ pub fn project_scalar_conservative(
             for c in ci * chunk..((ci + 1) * chunk).min(nsc) {
                 let dom = source.cell_domain[c] as usize;
                 let pts: Vec<([f64; 4], f64)> = match source.src {
-                    SourceMesh::Simplex(m) => cell_rule(m, c, &straight, &collapsed),
+                    SourceMesh::Simplex(m) => cell_rule(m, c, &straight, &collapsed)
+                        .into_iter()
+                        .map(|(co, w)| {
+                            (
+                                co,
+                                w * radial_factor(radial_weight, target_point(m, c, &co[..=d])[0]),
+                            )
+                        })
+                        .collect(),
                     SourceMesh::Mixed(_) => {
                         let cell = &source.iso[c];
                         let rule = quad_rule_mixed(cell.cell_type, if cell.curved { 6 } else { 4 });
@@ -2211,7 +2246,11 @@ pub fn project_scalar_conservative(
                             .iter()
                             .zip(&rule.w)
                             .map(|(xi, w)| {
-                                ([xi[0], xi[1], xi[2], 0.0], w * cell.eval(&xi[..]).det.abs())
+                                let ev = cell.eval(&xi[..]);
+                                (
+                                    [xi[0], xi[1], xi[2], 0.0],
+                                    w * ev.det.abs() * radial_factor(radial_weight, ev.x[0]),
+                                )
                             })
                             .collect()
                     }
@@ -2255,6 +2294,7 @@ pub fn project_scalar_conservative(
             tm,
             order,
             mass,
+            radial_weight,
             &source_int,
             &straight,
             &collapsed,
@@ -2267,6 +2307,7 @@ pub fn project_scalar_conservative(
             tm,
             order,
             mass,
+            radial_weight,
             &source_int,
             chunk,
         )?,

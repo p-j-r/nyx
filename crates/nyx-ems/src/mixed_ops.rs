@@ -1890,6 +1890,22 @@ pub fn assemble_sheet2d_3d_mixed(
     f_ref: f64,
     ij: &mut IbcJjAssembly3D,
 ) -> Result<bool, String> {
+    assemble_sheet2d_3d_mixed_with_temp(mesh, ned, pec_labels, sheet_bcs, imported_potential, None, None, f_ref, ij)
+}
+
+/// Like [`assemble_sheet2d_3d_mixed`], also evaluating spatially varying `temperature_field` / `cell_temperatures`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_sheet2d_3d_mixed_with_temp(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    pec_labels: &[i32],
+    sheet_bcs: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
+    f_ref: f64,
+    ij: &mut IbcJjAssembly3D,
+) -> Result<bool, String> {
     if sheet_bcs.is_empty() {
         return Ok(false);
     }
@@ -1939,15 +1955,17 @@ pub fn assemble_sheet2d_3d_mixed(
             let mut sig_rep = [[c(0.0, 0.0); 2]; 2];
 
             for (q, (&wq, xi_f)) in weights.iter().zip(&frule.pts).enumerate() {
+                let (fn1, _) = facet_lagrange_shape(ft, LagrangeSpace::Order1, xi_f);
                 let local_v = imported_potential.and_then(|pot| {
                     if pot.len() >= mesh.n_points() {
-                        let (fn1, _) = facet_lagrange_shape(ft, LagrangeSpace::Order1, xi_f);
                         Some(fn1.iter().zip(fv).map(|(&sh, &vid)| sh * pot[vid as usize]).sum::<f64>())
                     } else {
                         None
                     }
                 });
-                let sig = bc.eval_tensor_at(f_eval, None, local_v)?;
+                let local_t =
+                    crate::ibc::eval_temp_facet_mixed(mesh, &fn1, fv, Some(ci), temperature_field, cell_temperatures);
+                let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
                 if q == 0 {
                     sig_rep = sig;
                 }

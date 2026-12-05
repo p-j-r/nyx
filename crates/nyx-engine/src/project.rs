@@ -242,9 +242,138 @@ fn default_source_scale() -> f64 {
 fn is_one_f64(v: &f64) -> bool {
     (*v - 1.0).abs() <= f64::EPSILON
 }
+fn default_mode_one() -> usize {
+    1
+}
+fn default_scattering() -> String {
+    "backward".to_string()
+}
+fn is_backward_scattering(s: &str) -> bool {
+    s.eq_ignore_ascii_case("backward")
+}
+
+/// Optional Brillouin phonon-heating coupling inside [`CoupledLoopConfig`] (`ems + sms <-> dfs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrillouinLoopConfig {
+    /// Optical pump power $P_p$ ($\text{W}$, default `0.0`).
+    #[serde(default)]
+    pub pump_power_w: f64,
+    /// Optical Stokes (or anti-Stokes) power $P_s$ ($\text{W}$, default `0.0`).
+    #[serde(default)]
+    pub stokes_power_w: f64,
+    /// 1-based optical pump mode index in `ems` solutions (default `1`).
+    #[serde(default = "default_mode_one")]
+    pub optical_mode: usize,
+    /// Optional 1-based optical Stokes mode index in `ems` solutions (defaults to `optical_mode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stokes_mode: Option<usize>,
+    /// 1-based mechanical mode index in `sms` solutions (default `1`).
+    #[serde(default = "default_mode_one")]
+    pub mechanical_mode: usize,
+    /// Scattering propagation alignment: `"forward"` (FSBS) or `"backward"` (BSBS, default).
+    #[serde(default = "default_scattering", skip_serializing_if = "is_backward_scattering")]
+    pub scattering: String,
+    /// Optional out-of-plane waveguide interaction length $L$ ($\text{m}$) for 2D planar depletion cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_m: Option<f64>,
+    /// Optional explicit total mechanical quality factor $Q_m$ override (never silent `1000.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q_mech_override: Option<f64>,
+    /// Optional explicit local viscous heating fraction $f_{\text{visc}} \in [0, 1]$ override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f_visc_override: Option<f64>,
+    /// When `true`, evaluates coherent anti-Stokes phonon annihilation (cooling), clamped by $n_{\text{mech}} \ge 0$.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anti_stokes: bool,
+    /// Track pump and mechanical eigenmode indices across thermal iterations via modal field overlap (default `true`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub track_mode: bool,
+}
+
+impl Default for BrillouinLoopConfig {
+    fn default() -> Self {
+        Self {
+            pump_power_w: 0.0,
+            stokes_power_w: 0.0,
+            optical_mode: 1,
+            stokes_mode: None,
+            mechanical_mode: 1,
+            scattering: default_scattering(),
+            length_m: None,
+            q_mech_override: None,
+            f_visc_override: None,
+            anti_stokes: false,
+            track_mode: true,
+        }
+    }
+}
+
+pub(crate) fn validate_brillouin_loop_config(b: &BrillouinLoopConfig) -> Result<(), Error> {
+    if !(b.pump_power_w >= 0.0 && b.pump_power_w.is_finite()) {
+        return Err(Error::invalid("`coupled_loop.brillouin.pump_power_w` must be finite and >= 0"));
+    }
+    if !(b.stokes_power_w >= 0.0 && b.stokes_power_w.is_finite()) {
+        return Err(Error::invalid("`coupled_loop.brillouin.stokes_power_w` must be finite and >= 0"));
+    }
+    if b.optical_mode < 1 {
+        return Err(Error::invalid("`coupled_loop.brillouin.optical_mode` must be a 1-based integer >= 1"));
+    }
+    if b.stokes_mode.is_some_and(|m| m < 1) {
+        return Err(Error::invalid("`coupled_loop.brillouin.stokes_mode` must be a 1-based integer >= 1"));
+    }
+    if b.mechanical_mode < 1 {
+        return Err(Error::invalid("`coupled_loop.brillouin.mechanical_mode` must be a 1-based integer >= 1"));
+    }
+    let s = b.scattering.trim().to_ascii_lowercase();
+    if !matches!(s.as_str(), "forward" | "fwd" | "fsbs" | "backward" | "bwd" | "bsbs") {
+        return Err(Error::invalid(format!(
+            "`coupled_loop.brillouin.scattering` must be 'forward' or 'backward' (got '{}')",
+            b.scattering
+        )));
+    }
+    if b.length_m.is_some_and(|l| !(l > 0.0 && l.is_finite())) {
+        return Err(Error::invalid("`coupled_loop.brillouin.length_m` must be a positive finite number"));
+    }
+    if b.q_mech_override.is_some_and(|q| !(q > 0.0 && q.is_finite())) {
+        return Err(Error::invalid("`coupled_loop.brillouin.q_mech_override` must be a positive finite number"));
+    }
+    if b.f_visc_override.is_some_and(|f| !(0.0..=1.0).contains(&f) || !f.is_finite()) {
+        return Err(Error::invalid("`coupled_loop.brillouin.f_visc_override` must be in [0, 1]"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_coupled_loop_config(registry: &Registry, cfg: &CoupledLoopConfig) -> Result<(), Error> {
+    if cfg.max_iters < 1 {
+        return Err(Error::invalid("`coupled_loop.max_iters` must be an integer >= 1"));
+    }
+    if !(cfg.rtol > 0.0 && cfg.rtol.is_finite()) {
+        return Err(Error::invalid("`coupled_loop.rtol` must be a positive finite number"));
+    }
+    if cfg.anderson_m > 64 {
+        return Err(Error::invalid("`coupled_loop.anderson_m` must be <= 64"));
+    }
+    if !(cfg.source_scale >= 0.0 && cfg.source_scale.is_finite()) {
+        return Err(Error::invalid("`coupled_loop.source_scale` must be a non-negative finite number"));
+    }
+    if let Some(beta) = cfg.picard_damping {
+        if !(beta > 0.0 && beta <= 1.0 && beta.is_finite()) {
+            return Err(Error::invalid("`coupled_loop.picard_damping` must be a finite number in (0, 1]"));
+        }
+    }
+    if let Some(aux) = &cfg.auxiliary {
+        let p = crate::physics_for(registry, &aux.physics)?;
+        nyx_physics::validate_spec(p, aux)?;
+    }
+    if let Some(b) = &cfg.brillouin {
+        validate_brillouin_loop_config(b)?;
+    }
+    Ok(())
+}
 
 /// Explicit opt-in configuration for two-way Anderson-accelerated self-consistent coupled loops
-/// (photothermal `ems <-> dfs` or electrothermal `dfs::conduction <-> dfs::heat_stationary`, ADR 139).
+/// (photothermal `ems <-> dfs`, electrothermal `dfs::conduction <-> dfs::heat_stationary`, or
+/// Brillouin-thermal `{ems, sms} <-> dfs::heat_stationary`, ADR 139, ADR 156).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CoupledLoopConfig {
     /// Maximum outer Anderson/Picard iterations (`>= 1`, default `25`).
@@ -263,6 +392,12 @@ pub struct CoupledLoopConfig {
     /// Optional multiplier applied to exported `"heat_source"` (`Q_opt` or `Q_joule`) before thermal assembly (default `1.0`).
     #[serde(default = "default_source_scale", skip_serializing_if = "is_one_f64")]
     pub source_scale: f64,
+    /// Optional damping factor $\beta \in (0, 1]$ for automatic damped-Picard fallback when Anderson stalls (default `None` -> `0.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picard_damping: Option<f64>,
+    /// Optional Brillouin phonon-heating coupling configuration (`ems + sms <-> dfs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brillouin: Option<BrillouinLoopConfig>,
 }
 
 impl Default for CoupledLoopConfig {
@@ -273,13 +408,15 @@ impl Default for CoupledLoopConfig {
             anderson_m: default_anderson_m(),
             auxiliary: None,
             source_scale: 1.0,
+            picard_damping: None,
+            brillouin: None,
         }
     }
 }
 
 impl CoupledLoopConfig {
     pub fn new(max_iters: usize, rtol: f64, anderson_m: usize) -> Self {
-        Self { max_iters, rtol, anderson_m, auxiliary: None, source_scale: 1.0 }
+        Self { max_iters, rtol, anderson_m, auxiliary: None, source_scale: 1.0, picard_damping: None, brillouin: None }
     }
 }
 
@@ -459,22 +596,7 @@ impl Project {
             }
         }
         if let Some(cfg) = &self.coupled_loop {
-            if cfg.max_iters < 1 {
-                return Err(Error::invalid("`coupled_loop.max_iters` must be an integer >= 1"));
-            }
-            if !(cfg.rtol > 0.0 && cfg.rtol.is_finite()) {
-                return Err(Error::invalid("`coupled_loop.rtol` must be a positive finite number"));
-            }
-            if cfg.anderson_m > 64 {
-                return Err(Error::invalid("`coupled_loop.anderson_m` must be <= 64"));
-            }
-            if !(cfg.source_scale >= 0.0 && cfg.source_scale.is_finite()) {
-                return Err(Error::invalid("`coupled_loop.source_scale` must be a non-negative finite number"));
-            }
-            if let Some(aux) = &cfg.auxiliary {
-                let p = crate::physics_for(registry, &aux.physics)?;
-                nyx_physics::validate_spec(p, aux)?;
-            }
+            validate_coupled_loop_config(registry, cfg)?;
         }
         Ok(())
     }

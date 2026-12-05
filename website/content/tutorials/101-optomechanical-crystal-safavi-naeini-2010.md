@@ -18,7 +18,7 @@ math = true
 
 An optomechanical crystal traps both near-infrared photons ($195\text{–}205\text{ THz}$, $\lambda \approx 1.5\text{ }\mu\text{m}$) and gigahertz phonons ($5\text{–}10\text{ GHz}$) inside the same `220 nm` thick silicon membrane. When both bandgaps open simultaneously, cutting a line defect creates a waveguide whose optical and mechanical modes interact strongly inside the core.
 
-In this application note we reproduce the core crystal geometries, dispersion curves, and radiation-pressure plus photoelastic coupling of **A. H. Safavi-Naeini and O. Painter (2010)** using `nyx` (`ems::cavity`, `sms::eigenfrequency`, and cross-mesh `analyse(analysis="optomechanics")`). Each section pairs **Desktop GUI** steps with the standalone **`*.nys`** Monty scripts used for the study.
+In this application note we reproduce the core crystal geometries, dispersion curves, and radiation-pressure plus photoelastic coupling of **A. H. Safavi-Naeini and O. Painter (2010)** using `nyx` (`ems::cavity`, `sms::eigenfrequency`, and cross-mesh `analyse(analysis="optomechanics")`). Each section pairs **Desktop GUI** steps with the standalone **`*.nys`** scripts used for the study.
 
 {{ <interactive_figure src="figures/interactive/omc_snowflake_cavity.html" number="FIG A2" title="Interactive Colorfigure: Cross, Snowflake, and W1 Optomechanical Crystal Architectures" meta="Colorfigures · 3D Orbit" caption="Switch **Architecture** between the square Cross crystal, Hexagonal Snowflake lattice, and W1 defect waveguide; toggle **See-through** or **Excite mode** to inspect the internal optical and mechanical fields." height="580" /> }}
 

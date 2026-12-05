@@ -317,6 +317,8 @@ pub struct Problem {
     pub sigma_curves: BTreeMap<i32, (TempTensor, [f64; 3])>,
     /// optional imported volumetric heat source field (`W/m^3`, nodal or cellwise) from `FieldLink` `"heat_source"`
     pub heat_source: Option<Vec<f64>>,
+    /// additional weighted same-mesh imported `heat_source` vectors (`(field, scale)`) when multiple exporters have distinct representations (e.g. P1 + P2)
+    pub heat_source_extra: Vec<(Vec<f64>, f64)>,
     /// optional domain-wise conservatively projected per-cell heat source (`nc * nloc(order)`) from cross-mesh `Ctx::transferred_inputs` (`ADR 135`)
     pub heat_source_cell_nodes: Option<Vec<f64>>,
     /// optional imported temperature field (`K`, nodal or cellwise) from `FieldLink` `"temperature"`
@@ -358,6 +360,7 @@ impl Problem {
             cp_curves: BTreeMap::new(),
             sigma_curves: BTreeMap::new(),
             heat_source: None,
+            heat_source_extra: vec![],
             heat_source_cell_nodes: None,
             temperature_field: None,
             temperature_cell_nodes: None,
@@ -519,6 +522,11 @@ impl Problem {
         if let Some(ref cv) = self.heat_source_cell_nodes {
             if cv.iter().any(|v| !v.is_finite()) {
                 return Err("projected cell heat_source field contains NaN or infinity".into());
+            }
+        }
+        for (hs, scale) in &self.heat_source_extra {
+            if !scale.is_finite() || hs.iter().any(|v| !v.is_finite()) {
+                return Err("imported 'heat_source' field contains NaN or infinity".into());
             }
         }
         if let Some(ref tcn) = self.temperature_cell_nodes {
@@ -1080,12 +1088,37 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             }
         }
     }
+    let mut heat_source_extra: Vec<(Vec<f64>, f64)> = vec![];
     let heat_source = if matches!(study, Study::HeatStationary | Study::HeatTransient { .. }) {
-        if let Some(hs) = ctx.inputs.get("heat_source") {
-            if hs.iter().any(|v| !v.is_finite()) {
-                return Err(Error::NonFinite("imported 'heat_source' field contains NaN or infinity".into()));
+        if let Some(list) = ctx.input_lists.get("heat_source") {
+            let mut primary: Option<Vec<f64>> = None;
+            for (hs, scale) in list {
+                if !scale.is_finite() || hs.iter().any(|v| !v.is_finite()) {
+                    return Err(Error::NonFinite("imported 'heat_source' field contains NaN or infinity".into()));
+                }
+                if hs.is_empty() {
+                    continue;
+                }
+                match &mut primary {
+                    None => primary = Some(hs.iter().map(|&v| v * *scale).collect()),
+                    Some(acc) if acc.len() == hs.len() => {
+                        for (a, &v) in acc.iter_mut().zip(hs) {
+                            *a += v * *scale;
+                        }
+                    }
+                    Some(_) => heat_source_extra.push((hs.clone(), *scale)),
+                }
             }
-            Some(hs.clone())
+            primary
+        } else if !ctx.transferred_input_lists.get("heat_source").is_some_and(|v| !v.is_empty()) {
+            if let Some(hs) = ctx.inputs.get("heat_source") {
+                if hs.iter().any(|v| !v.is_finite()) {
+                    return Err(Error::NonFinite("imported 'heat_source' field contains NaN or infinity".into()));
+                }
+                Some(hs.clone())
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -1142,6 +1175,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         cp_curves,
         sigma_curves,
         heat_source,
+        heat_source_extra,
         heat_source_cell_nodes: None,
         temperature_field,
         temperature_cell_nodes: None,

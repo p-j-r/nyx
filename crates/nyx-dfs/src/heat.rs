@@ -523,17 +523,7 @@ pub fn assemble_heat_with_source<const D: usize, S: SourceField<D>>(
         let extra = q.iter().any(|&x| x != 0.0).then_some(q.as_slice());
         assemble_source_field::<D, S>(mesh, order, source, 0.0, extra)?
     };
-    if let Some(ref cv) = spec.heat_source_cell_nodes {
-        let f_imp = assemble_imported_cell_heat_source_simplex(mesh, order, cv)?;
-        for (fi, &bi) in f.iter_mut().zip(&f_imp) {
-            *fi += bi;
-        }
-    } else if let Some(ref hs) = spec.heat_source {
-        let f_imp = assemble_imported_heat_source_simplex(mesh, order, hs)?;
-        for (fi, &bi) in f.iter_mut().zip(&f_imp) {
-            *fi += bi;
-        }
-    }
+    assemble_imported_heat_loads_simplex(mesh, order, spec, &mut f)?;
     let mut tfix: BTreeMap<i32, f64> = BTreeMap::new();
     let mut dirichlet_labels: BTreeSet<i32> = BTreeSet::new();
     let mut has_convection = false;
@@ -707,6 +697,33 @@ pub(crate) fn assemble_imported_cell_heat_source_simplex(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn assemble_imported_heat_loads_simplex(
+    mesh: &Discretisation,
+    order: usize,
+    spec: &Problem,
+    f: &mut [f64],
+) -> Result<(), String> {
+    if let Some(ref cv) = spec.heat_source_cell_nodes {
+        let f_imp = assemble_imported_cell_heat_source_simplex(mesh, order, cv)?;
+        for (fi, &bi) in f.iter_mut().zip(&f_imp) {
+            *fi += bi;
+        }
+    }
+    if let Some(ref hs) = spec.heat_source {
+        let f_imp = assemble_imported_heat_source_simplex(mesh, order, hs)?;
+        for (fi, &bi) in f.iter_mut().zip(&f_imp) {
+            *fi += bi;
+        }
+    }
+    for (hs, scale) in &spec.heat_source_extra {
+        let f_imp = assemble_imported_heat_source_simplex(mesh, order, hs)?;
+        for (fi, &bi) in f.iter_mut().zip(&f_imp) {
+            *fi += bi * *scale;
+        }
+    }
+    Ok(())
 }
 
 /// Assembles an imported volumetric `heat_source` vector (`W/m^3`, cellwise or P1/P2 nodal) into a consistent
@@ -1498,17 +1515,7 @@ fn solve_nonlinear_heat_states_simplex<const D: usize, S: SourceField<D>>(
                             t_time,
                             &dirichlet_labels,
                         )?;
-                        if let Some(ref cv) = spec.heat_source_cell_nodes {
-                            let f_imp = assemble_imported_cell_heat_source_simplex(mesh, order, cv)?;
-                            for (fi, &bi) in fs.iter_mut().zip(&f_imp) {
-                                *fi += bi;
-                            }
-                        } else if let Some(ref hs) = spec.heat_source {
-                            let f_imp = assemble_imported_heat_source_simplex(mesh, order, hs)?;
-                            for (fi, &bi) in fs.iter_mut().zip(&f_imp) {
-                                *fi += bi;
-                            }
-                        }
+                        let _ = &mut fs;
                         fs
                     };
                     let mut t_hist_full = vec![0.0; n];
@@ -1729,25 +1736,7 @@ fn solve_nonlinear_heat_states_simplex<const D: usize, S: SourceField<D>>(
                     let (f_step, d_next) = if source.is_uniform() {
                         (sys.f.clone(), sys.vals.clone())
                     } else {
-                        let (mut fs, uds) = assemble_heat_forcing_and_dirichlet_at::<D, S>(
-                            mesh,
-                            spec,
-                            source,
-                            t_time,
-                            &dirichlet_labels,
-                        )?;
-                        if let Some(ref cv) = spec.heat_source_cell_nodes {
-                            let f_imp = assemble_imported_cell_heat_source_simplex(mesh, order, cv)?;
-                            for (fi, &bi) in fs.iter_mut().zip(&f_imp) {
-                                *fi += bi;
-                            }
-                        } else if let Some(ref hs) = spec.heat_source {
-                            let f_imp = assemble_imported_heat_source_simplex(mesh, order, hs)?;
-                            for (fi, &bi) in fs.iter_mut().zip(&f_imp) {
-                                *fi += bi;
-                            }
-                        }
-                        (fs, uds)
+                        assemble_heat_forcing_and_dirichlet_at::<D, S>(mesh, spec, source, t_time, &dirichlet_labels)?
                     };
                     // BDF1 on step 1: alpha_0 = 1.0, u_hist = u_cur; BDF2 on step >= 2: alpha_0 = 1.5, u_hist = 2 u_cur - 0.5 u_prev
                     let alpha_0 = if step == 1 { 1.0 } else { 1.5 };
@@ -2039,6 +2028,7 @@ fn assemble_heat_forcing_and_dirichlet_at<const D: usize, S: SourceField<D>>(
     let q = spec.materials.cell_values(mesh, "Q", Some(0.0))?;
     let extra = q.iter().any(|&x| x != 0.0).then_some(q.as_slice());
     let mut f = assemble_source_field::<D, S>(mesh, order, source, t, extra)?;
+    assemble_imported_heat_loads_simplex(mesh, order, spec, &mut f)?;
     for bc in &spec.bcs {
         let l_opt = match &bc.kind {
             BcKind::Flux(q0) => Some(if source.is_uniform() {
@@ -2845,10 +2835,17 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
         for (fi, &bi) in f.iter_mut().zip(&f_imp) {
             *fi += bi;
         }
-    } else if let Some(ref hs) = spec.heat_source {
+    }
+    if let Some(ref hs) = spec.heat_source {
         let f_imp = assemble_imported_heat_source_mixed(&mixed, &dof_map, hs)?;
         for (fi, &bi) in f.iter_mut().zip(&f_imp) {
             *fi += bi;
+        }
+    }
+    for (hs, scale) in &spec.heat_source_extra {
+        let f_imp = assemble_imported_heat_source_mixed(&mixed, &dof_map, hs)?;
+        for (fi, &bi) in f.iter_mut().zip(&f_imp) {
+            *fi += bi * *scale;
         }
     }
 
@@ -3884,7 +3881,26 @@ fn solve_nonlinear_heat_mixed_impl(
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut solutions = Vec::with_capacity(temps_mixed.len());
     for (j, row) in temps_mixed.iter().enumerate() {
-        let (fields, cell_fields) = heat_fields_mixed(mixed, dof_map, row, ktensor, order, spec.compute_cell_fields);
+        let k_eval_opt: Option<Vec<M3>> = if has_k_curve {
+            Some(
+                (0..mixed.n_cells())
+                    .map(|c| {
+                        let dom = mixed.cell_labels[c];
+                        if let Some((curve, euler)) = spec.k_curves.get(&dom) {
+                            let cv = mixed.cell(c);
+                            let tc = cv.iter().map(|&v| row[v as usize]).sum::<f64>() / (cv.len().max(1) as f64);
+                            femcore::section::plane_tensor(&curve.eval_matrix_global(tc, *euler), dim)
+                        } else {
+                            ktensor[c]
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let k_for_q = k_eval_opt.as_deref().unwrap_or(ktensor);
+        let (fields, cell_fields) = heat_fields_mixed(mixed, dof_map, row, k_for_q, order, spec.compute_cell_fields);
         let (a, b) = minmax(row);
         lo = lo.min(a);
         hi = hi.max(b);

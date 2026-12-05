@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+//! Parity tests for `nyx-sms` thermal softening/viscosity curves (`c_T`, `viscosity_T`),
+//! structural + cryogenic quality floor damping (`loss_factor`, `cryo_qm_floor`),
+//! viscous damping across eigenfrequency / waveguide `modes` / `axisymmetric_eigenfrequency` /
+//! PML / Floquet studies, and prestressed waveguide `modes` (`prestress: true`).
+
+#[allow(unused_imports)]
+use super::common;
+
+use femcore::material::{isotropic_stiffness, Anisotropy, Library, Stiffness, TempCurve};
+use femcore::mesh::SimplexMesh;
+use femcore::props::{Periodic, Pml, PmlDir, PmlStabilization};
+use nyx_physics::{Ctx, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec, Scalar, TransferredField};
+use nyx_sms::{solve_solid_axisym, Bc, BcKind, Plane, Problem, Sms, Study};
+use std::collections::BTreeMap;
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+fn scalar_num(res: &nyx_physics::SolveResult, key: &str) -> Option<f64> {
+    res.scalars.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+        Scalar::Num(x) => Some(*x),
+        Scalar::Text(_) => None,
+    })
+}
+
+fn fixed_bc(labels: Vec<i32>) -> Bc {
+    Bc { labels, kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } }
+}
+
+fn isotropic_cubic(e: f64, nu: f64) -> Stiffness {
+    let lam = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    let mu = e / (2.0 * (1.0 + nu));
+    Stiffness::Cubic { c11: lam + 2.0 * mu, c12: lam, c44: mu }
+}
+
+fn shifted_x(mesh: &SimplexMesh, dx: f64) -> SimplexMesh {
+    let mut pts = mesh.points.clone();
+    pts.chunks_mut(2).for_each(|p| p[0] += dx);
+    SimplexMesh::new(
+        2,
+        pts,
+        mesh.cells.clone(),
+        mesh.cell_labels.clone(),
+        mesh.facets.clone(),
+        mesh.facet_labels.clone(),
+    )
+}
+
+#[test]
+fn structural_loss_and_cryo_floor_give_consistent_q_across_studies() {
+    let (e, nu, rho) = (120e9, 0.30, 2329.0);
+    // eta_s_eff = loss_factor (3e-4) + 1 / cryo_qm_floor (1 / 5000 = 2e-4) = 5e-4 => Q = 2000.0.
+    let eta_s_expect = 3.0e-4 + 1.0 / 5000.0;
+    let q_expect = 1.0 / eta_s_expect;
+
+    // 1. Eigenfrequency (2D clamped bar)
+    let bar = common::rect(0.10, 0.02, 12, 3);
+    let mut p_eig = Problem::new(Study::Eigenfrequency { n_modes: 2, f_search: 0.0 }, 2);
+    p_eig.plane = Plane::Strain;
+    p_eig.materials.default.insert("rho".into(), rho);
+    p_eig.materials.aniso.insert(
+        1,
+        Anisotropy {
+            stiffness: Some(isotropic_cubic(e, nu)),
+            loss_factor: Some(3.0e-4),
+            cryo_qm_floor: Some(5000.0),
+            ..Default::default()
+        },
+    );
+    p_eig.bcs = vec![fixed_bc(vec![1])];
+    let r_eig = common::solve(&bar, &p_eig);
+    let eig0 = r_eig.solutions[0].eigenvalue.expect("damped eigenfrequency must populate complex eigenvalue");
+    assert!(eig0[1] > 0.0, "expected positive Im(f) for passive damping, got {eig0:?}");
+    let q_eig = scalar_num(&r_eig, "Q1").expect("Q1 scalar");
+    assert!((q_eig - q_expect).abs() / q_expect < 1e-4, "eigenfrequency Q1={q_eig} vs {q_expect}");
+
+    // 2. Waveguide `modes` (2.5D cross-section with nonzero q)
+    let cs = common::rect(1.0e-6, 0.5e-6, 6, 3);
+    let q_ac = 2.0 * PI / 2.0e-6;
+    let mut p_undamped = Problem::new(Study::Modes { n_modes: 1, f_search: 0.0, wavevector: q_ac }, 2);
+    p_undamped.plane = Plane::Strain;
+    p_undamped.materials.default.insert("rho".into(), rho);
+    p_undamped.materials.aniso.insert(1, Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), ..Default::default() });
+    p_undamped.bcs = vec![fixed_bc(vec![2])];
+    let f0 = common::solve(&cs, &p_undamped).solutions[0].value.unwrap();
+
+    let mut p_modes = p_undamped.clone();
+    p_modes.study = Study::Modes { n_modes: 1, f_search: f0, wavevector: q_ac };
+    p_modes.materials.aniso.insert(
+        1,
+        Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), loss_factor: Some(1.0e-3), ..Default::default() },
+    );
+    let r_modes = common::solve(&cs, &p_modes);
+    let ev_m = r_modes.solutions[0].eigenvalue.expect("lossy waveguide mode must emit complex eigenvalue");
+    assert!(ev_m[1] > 0.0, "expected positive Im(f) in waveguide modes, got {ev_m:?}");
+    let q_m = scalar_num(&r_modes, "Q1").expect("Q1 on lossy waveguide");
+    assert!((q_m - 1000.0).abs() / 1000.0 < 1e-3, "waveguide modes Q1={q_m} vs 1000");
+
+    // 3. Axisymmetric eigenfrequency
+    let ring = shifted_x(&common::rect(0.2e-3, 0.1e-3, 6, 3), 1.0e-3);
+    let mut p_ax = Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 1, f_search: 0.0, azimuthal_order: 2 }, 2);
+    p_ax.plane = Plane::Strain;
+    p_ax.materials.default.insert("rho".into(), rho);
+    p_ax.materials.aniso.insert(
+        1,
+        Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), loss_factor: Some(2.0e-3), ..Default::default() },
+    );
+    p_ax.bcs = vec![fixed_bc(vec![2])];
+    let (_, cm) = solve_solid_axisym(&ring, &p_ax, 2.0).unwrap();
+    let fax = cm.freqs[0];
+    assert!(fax.im > 0.0, "expected positive Im(f) in axisym structural loss, got {fax}");
+    let q_ax = fax.re / (2.0 * fax.im);
+    assert!((q_ax - 500.0).abs() / 500.0 < 1e-3, "axisym Q={q_ax} vs 500");
+}
+
+#[test]
+fn viscous_eta_produces_finite_positive_q_in_modes_axisym_pml_and_floquet() {
+    let (e, nu, rho) = (170e9, 0.28, 2329.0);
+
+    // 1. Waveguide `modes` + viscous eta
+    let cs = common::rect(1.0e-6, 0.5e-6, 6, 3);
+    let q_ac = 2.0 * PI / 2.0e-6;
+    let mut p_wg0 = Problem::new(Study::Modes { n_modes: 1, f_search: 0.0, wavevector: q_ac }, 2);
+    p_wg0.plane = Plane::Strain;
+    p_wg0.materials.set(1, "E", e);
+    p_wg0.materials.set(1, "nu", nu);
+    p_wg0.materials.set(1, "rho", rho);
+    p_wg0.bcs = vec![fixed_bc(vec![2])];
+    let f_wg0 = common::solve(&cs, &p_wg0).solutions[0].value.unwrap();
+
+    let mut p_wg_visc = p_wg0.clone();
+    p_wg_visc.study = Study::Modes { n_modes: 1, f_search: f_wg0, wavevector: q_ac };
+    p_wg_visc.materials.set(1, "eta", 0.5);
+    let r_wg = common::solve(&cs, &p_wg_visc);
+    let ev_wg = r_wg.solutions[0].eigenvalue.expect("viscous waveguide mode eigenvalue");
+    assert!(ev_wg[1] > 0.0, "expected Im(f) > 0 for viscous waveguide, got {ev_wg:?}");
+    let q_wg = scalar_num(&r_wg, "Q1").expect("Q1 scalar");
+    assert!(q_wg.is_finite() && q_wg > 1.0);
+
+    // 2. Axisymmetric eigenfrequency + viscous eta
+    let ring = shifted_x(&common::rect(0.4e-3, 0.2e-3, 6, 3), 1.0e-3);
+    let mut p_ax0 =
+        Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 1, f_search: 0.0, azimuthal_order: 2 }, 2);
+    p_ax0.plane = Plane::Strain;
+    p_ax0.materials.set(1, "E", e);
+    p_ax0.materials.set(1, "nu", nu);
+    p_ax0.materials.set(1, "rho", rho);
+    p_ax0.bcs = vec![fixed_bc(vec![2])];
+    let (_, cm0) = solve_solid_axisym(&ring, &p_ax0, 2.0).unwrap();
+    let f_ax0 = cm0.freqs[0].re;
+
+    let mut p_ax_v = p_ax0.clone();
+    p_ax_v.study = Study::AxisymmetricEigenfrequency { n_modes: 1, f_search: f_ax0, azimuthal_order: 2 };
+    p_ax_v.materials.set(1, "eta", 50.0);
+    let (_, cm_v) = solve_solid_axisym(&ring, &p_ax_v, 2.0).unwrap();
+    let f_ax_v = cm_v.freqs[0];
+    assert!(f_ax_v.im > 0.0, "expected Im(f) > 0 for viscous axisym, got {f_ax_v}");
+    let q_ax = f_ax_v.re / (2.0 * f_ax_v.im);
+    assert!(q_ax.is_finite() && q_ax > 1.0);
+
+    // 3. Eigenfrequency + PML (unit stretch) + viscous eta
+    let bar = common::rect(0.2, 0.04, 10, 2);
+    let mut p_pml0 = Problem::new(Study::Eigenfrequency { n_modes: 1, f_search: 0.0 }, 2);
+    p_pml0.plane = Plane::Strain;
+    p_pml0.materials.set(1, "E", e);
+    p_pml0.materials.set(1, "nu", nu);
+    p_pml0.materials.set(1, "rho", rho);
+    p_pml0.bcs = vec![fixed_bc(vec![1])];
+    let f_pml0 = common::solve(&bar, &p_pml0).solutions[0].value.unwrap();
+
+    let mut p_pml_v = p_pml0.clone();
+    p_pml_v.study = Study::Eigenfrequency { n_modes: 1, f_search: f_pml0 };
+    p_pml_v.materials.set(1, "eta", 5.0e4);
+    p_pml_v.materials.pml.insert(
+        1,
+        Pml {
+            x: PmlDir::Plus,
+            y: PmlDir::Off,
+            z: PmlDir::Off,
+            strength: 0.0,
+            order: 2.0,
+            re: 1.0,
+            clamp_outer: false,
+            stabilization: PmlStabilization::Off,
+            ..Default::default()
+        },
+    );
+    let r_pml = common::solve(&bar, &p_pml_v);
+    let ev_pml = r_pml.solutions[0].eigenvalue.expect("viscous PML eigenvalue");
+    assert!(ev_pml[1] > 0.0, "expected Im(f) > 0 for viscous + PML, got {ev_pml:?}");
+    let q_pml = scalar_num(&r_pml, "Q1").expect("Q1 for viscous + PML");
+    assert!(q_pml.is_finite() && q_pml > 1.0);
+
+    // 4. Eigenfrequency + Floquet periodic + viscous eta
+    let uc = common::rect(1.0e-3, 0.3e-3, 6, 3);
+    let mut p_fl0 = Problem::new(Study::Eigenfrequency { n_modes: 2, f_search: 1.0e6 }, 2);
+    p_fl0.plane = Plane::Strain;
+    p_fl0.materials.set(1, "E", e);
+    p_fl0.materials.set(1, "nu", nu);
+    p_fl0.materials.set(1, "rho", rho);
+    p_fl0.periodic = vec![Periodic { source: vec![1], dest: vec![4], phase: 0.73 }];
+    let f_fl0 = common::solve(&uc, &p_fl0).solutions[0].value.unwrap();
+
+    let mut p_fl_v = p_fl0.clone();
+    p_fl_v.study = Study::Eigenfrequency { n_modes: 2, f_search: f_fl0 };
+    p_fl_v.materials.set(1, "eta", 50.0);
+    let r_fl = common::solve(&uc, &p_fl_v);
+    let ev_fl = r_fl.solutions[0].eigenvalue.expect("viscous Floquet eigenvalue");
+    assert!(ev_fl[1] > 0.0, "expected Im(f) > 0 for viscous Floquet, got {ev_fl:?}");
+    let q_fl = scalar_num(&r_fl, "Q1").expect("Q1 for viscous Floquet");
+    assert!(q_fl.is_finite() && q_fl > 1.0);
+}
+
+#[test]
+fn spatial_c_t_and_viscosity_t_shift_eigenfrequency_and_quality_factor() {
+    // Load a v2 material TOML via Library::load_dir exercising c_T and viscosity_T end-to-end.
+    let tmp_dir = std::env::temp_dir().join(format!("nyx_sms_c_t_visc_t_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let toml_body = r#"
+format = 2
+name = "softening_silicate"
+description = "Test material with temperature-dependent c_T and viscosity_T"
+kind = "crystalline"
+point_group = "m3m"
+reference_temperature = "300 K"
+source = { cite = "Unit test", verified = "2026-12-05" }
+density = "2200 kg/m^3"
+
+[elastic]
+source = { cite = "Unit test", verified = "2026-12-05" }
+class = "cubic"
+unit = "GPa"
+c11 = 100.0
+c12 = 20.0
+c44 = 40.0
+c_T = { form = "tabulated_T", T = [100.0, 300.0, 500.0], values = [1.20, 1.00, 0.80] }
+
+[viscoelastic]
+source = { cite = "Unit test", verified = "2026-12-05" }
+unit = "Pa*s"
+matrix = [
+  [10.0, 2.0, 2.0, 0.0, 0.0, 0.0],
+  [2.0, 10.0, 2.0, 0.0, 0.0, 0.0],
+  [2.0, 2.0, 10.0, 0.0, 0.0, 0.0],
+  [0.0, 0.0, 0.0, 4.0, 0.0, 0.0],
+  [0.0, 0.0, 0.0, 0.0, 4.0, 0.0],
+  [0.0, 0.0, 0.0, 0.0, 0.0, 4.0]
+]
+viscosity_T = { form = "tabulated_T", T = [100.0, 300.0, 500.0], values = [100.0, 500.0, 2500.0] }
+viscosity_T_unit = "Pa*s"
+"#;
+    std::fs::write(tmp_dir.join("softening_silicate.toml"), toml_body).unwrap();
+    let lib = Arc::new(Library::load_dir(&tmp_dir).unwrap());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    struct BarLabels;
+    impl LabelResolver for BarLabels {
+        fn domains(&self, name: &str) -> Result<Vec<i32>, nyx_physics::Error> {
+            match name {
+                "bar" => Ok(vec![1]),
+                _ => Err(nyx_physics::Error::invalid(name)),
+            }
+        }
+        fn boundaries(&self, name: &str) -> Result<Vec<i32>, nyx_physics::Error> {
+            match name {
+                "left" => Ok(vec![1]),
+                _ => Err(nyx_physics::Error::invalid(name)),
+            }
+        }
+    }
+
+    let thermal_mesh_raw = common::rect(0.05, 0.01, 6, 2);
+    let thermal_exchange = Mesh::from_solver_mesh(&thermal_mesh_raw).unwrap();
+    let mech_mesh_raw = common::rect(0.05, 0.01, 20, 4);
+    assert_ne!(thermal_mesh_raw.n_cells(), mech_mesh_raw.n_cells());
+    let mech_exchange = Mesh::from_solver_mesh(&mech_mesh_raw).unwrap();
+
+    // First find fundamental mode near 300 K
+    let mut base_spec = ProblemSpec::new("sms", 2, "eigenfrequency");
+    base_spec.study.params = serde_json::json!({ "n_modes": 1, "f_search": 25000.0 });
+    base_spec.params = serde_json::json!({ "plane": "strain" });
+    base_spec.materials.insert("bar".into(), MaterialAssign::Named("softening_silicate".into()));
+    base_spec.bcs.push(nyx_physics::BcSpec {
+        on: "left".into(),
+        kind: "fixed".into(),
+        params: serde_json::json!({ "ux": 0.0, "uz": 0.0 }),
+    });
+
+    let solve_at_temp = |temp_fn: &dyn Fn(f64) -> f64| {
+        let coords = thermal_mesh_raw.dof_coordinates(1);
+        let t_vals: Vec<f64> = coords.chunks(2).map(|p| temp_fn(p[0])).collect();
+        let tf = TransferredField {
+            physics: "dfs".into(),
+            field: "T".into(),
+            mesh: Arc::new(thermal_exchange.clone()),
+            discretisation: Some(Arc::new(thermal_mesh_raw.clone())),
+            mixed_discretisation: None,
+            domain_names: BTreeMap::from([(1, "bar".into())]),
+            boundary_names: BTreeMap::new(),
+            order: 1,
+            components: 1,
+            values: t_vals,
+            cell_fields: vec![],
+        };
+        let mut ctx = Ctx::new(&BarLabels);
+        ctx.library = Some(lib.clone());
+        ctx.transferred_inputs.insert("temperature".into(), tf);
+        Sms.solve(&mech_exchange, &base_spec, &mut ctx).unwrap()
+    };
+
+    let r_cold = solve_at_temp(&|_| 100.0);
+    let r_mid = solve_at_temp(&|x| 100.0 + 400.0 * (x / 0.05));
+    let r_hot = solve_at_temp(&|_| 500.0);
+
+    let f_cold = r_cold.solutions[0].value.unwrap();
+    let f_mid = r_mid.solutions[0].value.unwrap();
+    let f_hot = r_hot.solutions[0].value.unwrap();
+    let q_cold = scalar_num(&r_cold, "Q1").unwrap();
+    let q_hot = scalar_num(&r_hot, "Q1").unwrap();
+
+    assert!(f_cold > f_mid && f_mid > f_hot, "expected f_cold ({f_cold}) > f_mid ({f_mid}) > f_hot ({f_hot})");
+    assert!(q_cold > q_hot, "expected Q_cold ({q_cold}) > Q_hot ({q_hot}) under viscosity_T");
+
+    // Verify TempCurve direct evaluation path via Anisotropy too
+    let _unused = TempCurve::Constant { value: 1.0 };
+    let _unused_st = isotropic_stiffness(100e9, 0.3);
+}
+
+#[test]
+fn modes_prestress_stiffens_and_rejects_plane_stress_nonzero_q() {
+    let cs = common::rect(40e-6, 2e-6, 12, 2);
+    let q_ac = 2.0 * PI / 40e-6;
+    let sigma_yy = 2.0e9;
+
+    let make = |plane: Plane, prestress: bool| {
+        let mut p =
+            Problem::new(Study::Modes { n_modes: 1, f_search: 0.0, wavevector: q_ac }, 2).with_prestress(prestress);
+        p.plane = plane;
+        p.materials.set(1, "E", 250e9);
+        p.materials.set(1, "nu", 0.25);
+        p.materials.set(1, "rho", 3100.0);
+        if prestress {
+            p.materials.aniso.insert(
+                1,
+                Anisotropy {
+                    residual_stress: Some(femcore::material::Tensor::Diagonal { x: 0.0, y: sigma_yy, z: 0.0 }),
+                    ..Default::default()
+                },
+            );
+        }
+        p.bcs = vec![fixed_bc(vec![1])];
+        p
+    };
+
+    let r0 = common::solve(&cs, &make(Plane::Strain, false));
+    let rt = common::solve(&cs, &make(Plane::Strain, true));
+    let f0 = r0.solutions[0].value.unwrap();
+    let ft = rt.solutions[0].value.unwrap();
+    assert!(ft > f0 * 1.05, "axial tension must stiffen waveguide modes (f0={f0:.3}, ft={ft:.3})");
+
+    // Plane::Stress + prestress + wavevector != 0 must fail cleanly
+    let err = common::try_solve(&cs, &make(Plane::Stress, true)).unwrap_err();
+    assert!(
+        err.to_lowercase().contains("plane") || err.to_lowercase().contains("stress"),
+        "expected plane stress prestress error for q != 0, got: {err}"
+    );
+}

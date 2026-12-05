@@ -224,6 +224,10 @@ pub struct Ctx<'a> {
     pub prepared_mesh: Option<Arc<crate::PreparedMesh>>,
     /// whether the caller needs un-averaged per-cell `Solution::cell_fields` (`false` skips building them on `save_fields: false` / sweeps without cell-field consumers)
     pub compute_cell_fields: bool,
+    /// all imported fields per role with exporter scale factors (used by multi-source `CombineOp::Sum` importers such as `heat_source`)
+    pub input_lists: BTreeMap<String, Vec<(Vec<f64>, f64)>>,
+    /// all cross-mesh imported fields per role with exporter scale factors (multi-source `CombineOp::Sum`, ADR 135)
+    pub transferred_input_lists: BTreeMap<String, Vec<(TransferredField, f64)>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -239,6 +243,8 @@ impl<'a> Ctx<'a> {
             transferred_inputs: BTreeMap::new(),
             prepared_mesh: None,
             compute_cell_fields: true,
+            input_lists: BTreeMap::new(),
+            transferred_input_lists: BTreeMap::new(),
         }
     }
 

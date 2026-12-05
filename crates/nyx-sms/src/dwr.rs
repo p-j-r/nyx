@@ -6,7 +6,7 @@
 use crate::axisym::{average_about_axis, axis_tolerance, axis_tolerance_mixed};
 use crate::pml::ResolvedPmlDomains;
 use crate::problem::{Problem, Study};
-use crate::solid::{cell_rho, d_matrix, mixed_cell_rho, mixed_cell_stiffness_skipping};
+use crate::solid::{cell_rho, d_matrix, mixed_cell_rho, problem_cell_stiffness};
 use femcore::adapt::dwr::{recover_spr_complex_with_groups, recover_spr_complex_with_groups_mixed};
 use femcore::fem::{geometry, quad_rule, shape, shape_gradients, RefElement};
 use femcore::fem_mixed::{
@@ -676,7 +676,7 @@ pub fn compute_sms_dwr_indicator_mixed(
         return Err("compute_sms_dwr_indicator_mixed: near-zero modal frequency".into());
     }
 
-    let mut c6 = mixed_cell_stiffness_skipping(&problem.materials, mesh, &problem.inactive)?;
+    let mut c6 = problem_cell_stiffness(problem, &mesh.cell_labels)?;
     let rho = mixed_cell_rho(&problem.materials, mesh, &problem.inactive)?;
 
     let (resolved, pml_cells) = if problem.materials.has_pml() {

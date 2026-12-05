@@ -13,7 +13,7 @@ owned_files:
 do_not_touch:
   - crates/geom/src
 tests:
-  - cargo test --release -p nyx-engine --locked --test cross_mesh --test dwr_amr --test fr38_coupled_thermal --test fr39_cross_mesh_eoom --test fr40_optimize
+  - cargo test --profile ci -p nyx-engine --locked --test it -- cross_mesh:: dwr_amr:: fr38_coupled_thermal:: fr39_cross_mesh_eoom:: fr40_optimize:: multiphysics_composability:: brillouin_thermal_coupled::
 decisions:
   - ../decisions/0025-physics-trait.md
   - ../decisions/0128-native-mixed-pml.md
@@ -25,8 +25,10 @@ decisions:
 - `crates/nyx-engine/src/{solve,amr,optimize,pml}.rs`
 
 ## Invariants
-- Cross-mesh transfer filters strictly by canonical `geom` domain names so material jumps are never smeared across interfaces.
-- Multi-physics coupling cycles are rejected unless `set_coupled_loop` configures Anderson acceleration explicitly.
+- Cross-mesh transfer filters strictly by canonical `geom` domain names so material jumps are never smeared across interfaces; discontinuous cell-scoped `Q_sbs` transfers via `heat_source_cell_nodes` even on shared meshes to eliminate cladding/PML leakage.
+- Multi-physics coupling uses study-scoped `study_imports`/`study_exports`, `DefaultSolution::{First, Last}`, and `CombineOp::Sum` (`Q_opt + Q_joule + Q_sbs` superposition); cycles require `set_coupled_loop` (`BrillouinLoopConfig`, damped Picard fallback, `track_mode_index`).
+- `exp(+i*omega*t)` damping parity holds across `femcore`, `nyx-sms` (`loss_factor`, `cryo_qm_floor`, `viscosity_T`, `c_T`), and `nyx-analysis` (`compute_brillouin_phonon_heating` 2nd-law zero at zero power/lossless, Manley-Rowe conservation, non-PML `f_visc`).
+- Native mixed-cell DWR AMR (`compute_sms_dwr_indicator_mixed`, `recover_spr_complex_with_groups_mixed`, `extract_physical_simplex_2d_from_mixed`) avoids splitting structured PML quads.
 - Adjoint sensitivities cover shape (`param_var`), material scalars, EME segment length, and PDE-filtered `topology_density` across L-BFGS / NCG / MMA (with Clarke subgradients on degenerate modes).
 
 ## Known Limits

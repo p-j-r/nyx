@@ -1,7 +1,11 @@
 <header class="site-header">
   <div class="container header-inner">
     <a class="brand-lockup" href="{{ get_url(path='/') }}">
-      <img class="brand-logo" src="{{ get_url(path='brand/nyx-mark.png') }}" alt="nyx" width="40" height="40">
+      {% set mark_webp = resize_image(path="brand/nyx-mark.png", width=80, height=80, op="fit", format="webp", quality=88) %}
+      <picture>
+        <source type="image/webp" srcset="{{ mark_webp.url }}">
+        <img class="brand-logo" src="{{ get_url(path='brand/nyx-mark.png') }}" alt="nyx" width="40" height="40" decoding="async">
+      </picture>
     </a>
 
     {% set path_now = current_path | default(value="/") %}

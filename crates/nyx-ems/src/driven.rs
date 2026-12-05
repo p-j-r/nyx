@@ -605,12 +605,14 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         let mut ij =
             assemble_ibc_and_jj_3d(mesh, &ned, &problem.pec, &problem.surface_impedance, &problem.lumped_jj, f0)?;
         if !problem.sheet_2d.is_empty() {
-            has_non_symmetric_sheets = crate::ibc::assemble_sheet2d_3d(
+            has_non_symmetric_sheets = crate::ibc::assemble_sheet2d_3d_with_temp(
                 mesh,
                 &ned,
                 &problem.pec,
                 &problem.sheet_2d,
                 problem.imported_potential.as_deref(),
+                problem.sheet2d_temperature(),
+                problem.cell_temperatures.as_deref(),
                 f0,
                 &mut ij,
             )?;
@@ -976,7 +978,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         surface_impedance: problem.surface_impedance.clone(),
         sheet_2d: problem.sheet_2d.clone(),
         imported_potential: problem.imported_potential.clone(),
-        temperature_field: problem.temperature_field.clone(),
+        temperature_field: problem.sheet2d_temperature().map(|v| v.to_vec()),
         has_loss,
         has_sheets,
         has_non_symmetric_sheets,
@@ -2810,12 +2812,14 @@ pub fn assemble_emw_driven_mixed(
         let mut ij_tuple =
             assemble_ibc_and_jj_3d_mixed(mesh, &ned, &problem.pec, &problem.surface_impedance, &problem.lumped_jj, f0)?;
         if !problem.sheet_2d.is_empty() {
-            has_non_symmetric_sheets = crate::mixed_ops::assemble_sheet2d_3d_mixed(
+            has_non_symmetric_sheets = crate::mixed_ops::assemble_sheet2d_3d_mixed_with_temp(
                 mesh,
                 &ned,
                 &problem.pec,
                 &problem.sheet_2d,
                 problem.imported_potential.as_deref(),
+                problem.sheet2d_temperature(),
+                problem.cell_temperatures.as_deref(),
                 f0,
                 &mut ij_tuple.0,
             )?;
@@ -3042,7 +3046,7 @@ pub fn assemble_emw_driven_mixed(
             surface_impedance: problem.surface_impedance.clone(),
             sheet_2d: problem.sheet_2d.clone(),
             imported_potential: problem.imported_potential.clone(),
-            temperature_field: problem.temperature_field.clone(),
+            temperature_field: problem.sheet2d_temperature().map(|v| v.to_vec()),
             has_loss,
             has_sheets,
             has_non_symmetric_sheets,

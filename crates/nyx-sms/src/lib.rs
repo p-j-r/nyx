@@ -234,6 +234,12 @@ impl Physics for Sms {
                         0.0,
                         "wavevector q along +y; the displacement goes as exp(-j q y)",
                     ),
+                    ParamDesc::boolean(
+                        "prestress",
+                        "Prestressed modal",
+                        false,
+                        "include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+                    ),
                 ],
             },
             StudyDesc {
@@ -403,13 +409,20 @@ impl Physics for Sms {
             PropDesc::new("rho", "Density", "kg/m^3", Scalar, &["eigenfrequency"], None),
             PropDesc::new("alpha", "Thermal expansion", "1/K", Tensor, &["static"], Some(0.0)),
             PropDesc::new("eps_r", "Relative permittivity (clamped)", "", Tensor, &[], Some(1.0)),
-            PropDesc::new("eta", "Mechanical viscosity", "Pa*s", Scalar, &["eigenfrequency"], Some(0.0)),
+            PropDesc::new(
+                "eta",
+                "Mechanical viscosity",
+                "Pa*s",
+                Scalar,
+                &["eigenfrequency", "modes", "axisymmetric_eigenfrequency"],
+                Some(0.0),
+            ),
             PropDesc::new(
                 "residual_stress",
                 "Initial / residual Cauchy stress tensor",
                 "Pa",
                 Tensor,
-                &["eigenfrequency"],
+                &["eigenfrequency", "modes"],
                 Some(0.0),
             ),
             PropDesc::new("piezo_e", "Piezoelectric stress-charge tensor", "C/m^2", Matrix3x6, &[], None),
@@ -522,6 +535,30 @@ impl Physics for Sms {
 
     fn imports(&self) -> Vec<FieldLink> {
         vec![FieldLink::new("sms.temperature", "temperature")]
+    }
+
+    fn study_exports(&self, study: &str) -> Vec<FieldLink> {
+        match study {
+            "static" | "driven" => vec![
+                FieldLink::new("sms.u", "displacement"),
+                FieldLink::new("sms.S", "strain"),
+                FieldLink::new("sms.E", "electric_field"),
+            ],
+            "eigenfrequency" => vec![
+                FieldLink::new("sms.u", "displacement").with_default_solution(nyx_physics::DefaultSolution::First),
+                FieldLink::new("sms.S", "strain").with_default_solution(nyx_physics::DefaultSolution::First),
+                FieldLink::new("sms.E", "electric_field").with_default_solution(nyx_physics::DefaultSolution::First),
+            ],
+            "modes" | "axisymmetric_eigenfrequency" => vec![
+                FieldLink::new("sms.u", "displacement").with_default_solution(nyx_physics::DefaultSolution::First),
+                FieldLink::new("sms.S", "strain").with_default_solution(nyx_physics::DefaultSolution::First),
+            ],
+            _ => self.exports(),
+        }
+    }
+
+    fn study_imports(&self, _study: &str) -> Vec<FieldLink> {
+        self.imports()
     }
 
     fn validate(&self, spec: &ProblemSpec, mesh: &Mesh) -> Result<(), Error> {
@@ -658,7 +695,8 @@ impl Physics for Sms {
         validate_spec(self, spec)?;
         let prepared = ctx.ensure_prepared(mesh);
         self.validate_prepared(spec, &prepared)?;
-        let problem = decode(spec, ctx)?;
+        let mut problem = decode(spec, ctx)?;
+        apply_transferred_inputs_sms(mesh, &mut problem, ctx)?;
         run_prepared(&prepared, &problem, &ctx.progress)
     }
 
@@ -696,6 +734,14 @@ pub fn run_prepared(
         return Err(Error::Cancelled);
     }
     let mesh = prepared.mesh();
+    let mut owned_problem;
+    let problem = if problem.temperature_cells.is_none() && problem.has_temp_curves() {
+        owned_problem = problem.clone();
+        resolve_cell_temperatures_from_inputs(mesh, &mut owned_problem)?;
+        &owned_problem
+    } else {
+        problem
+    };
     if mesh_has_qp(mesh) {
         return Err(Error::Unsupported(
             "sms does not support Barsoum quarter-point singular edges (`qp_edges`); use smooth curved elements without quarter-point shifts"
@@ -773,4 +819,85 @@ pub fn run_prepared(
     }
     result.log.extend(progress.log().into_iter().skip(first_line));
     Ok(result)
+}
+
+fn apply_transferred_inputs_sms(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -> Result<(), Error> {
+    if problem.has_temp_curves() {
+        if let Some(tf) = ctx.transferred_inputs.get("temperature") {
+            if !tf.is_same_mesh(mesh) {
+                let mixed = discretise_mixed(mesh)?;
+                let space = femcore::fem_mixed::LagrangeSpace::Order1;
+                let sampled = tf.sample_cell_nodes_mixed(&mixed, &problem.domain_names, space)?;
+                let stride = mixed.max_lagrange_nloc(space);
+                let fallback = problem.uniform_temp_k.or(ctx.temperature).unwrap_or(293.15);
+                let nc = mixed.n_cells();
+                let mut cells = Vec::with_capacity(nc);
+                for ci in 0..nc {
+                    let nloc_c = mixed.cell(ci).len();
+                    let base = ci * stride;
+                    let mut sum = 0.0_f64;
+                    let mut cnt = 0usize;
+                    for a in 0..nloc_c {
+                        if sampled.found[base + a] {
+                            let val = sampled.values[base + a];
+                            if !val.is_finite() {
+                                return Err(Error::NonFinite(
+                                    "transferred 'temperature' field for sms contains NaN or infinity".into(),
+                                ));
+                            }
+                            sum += val;
+                            cnt += 1;
+                        }
+                    }
+                    cells.push(if cnt > 0 { sum / cnt as f64 } else { fallback });
+                }
+                problem.temperature_cells = Some(cells);
+                return Ok(());
+            } else if problem.imported_temp.is_none() {
+                problem.imported_temp = Some(tf.values.clone());
+            }
+        }
+    }
+    resolve_cell_temperatures_from_inputs(mesh, problem)
+}
+
+fn resolve_cell_temperatures_from_inputs(mesh: &Mesh, problem: &mut Problem) -> Result<(), Error> {
+    if problem.temperature_cells.is_some() || !problem.has_temp_curves() {
+        return Ok(());
+    }
+    let nc = mesh.n_cells();
+    let nodal = problem.imported_temp.as_deref().or(match &problem.thermal {
+        Some(ThermalExpansion { source: ThermalSource::Imported(v), .. }) => Some(v.as_slice()),
+        _ => None,
+    });
+    if let Some(vals) = nodal {
+        if vals.iter().any(|t| !t.is_finite()) {
+            return Err(Error::NonFinite("temperature input field contains NaN or infinity".into()));
+        }
+        if vals.len() == nc {
+            problem.temperature_cells = Some(vals.to_vec());
+            return Ok(());
+        }
+        let mixed = discretise_mixed(mesh)?;
+        let fallback = problem.uniform_temp_k.unwrap_or(293.15);
+        let mut cells = Vec::with_capacity(nc);
+        for ci in 0..nc {
+            let cv = mixed.cell(ci);
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for &v in cv {
+                if let Some(&t) = vals.get(v as usize) {
+                    sum += t;
+                    cnt += 1;
+                }
+            }
+            cells.push(if cnt > 0 { sum / cnt as f64 } else { fallback });
+        }
+        problem.temperature_cells = Some(cells);
+        return Ok(());
+    }
+    if let Some(t_uni) = problem.uniform_temp_k {
+        problem.temperature_cells = Some(vec![t_uni; nc]);
+    }
+    Ok(())
 }

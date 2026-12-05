@@ -25,7 +25,7 @@ use femcore::mesh::cells::canonical_quad_face;
 use femcore::mesh::mixed::{
     cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, sorted_tri_face, FacetType, MixedDiscretisation,
 };
-use nyx_physics::{cell_fields_of, Discretisation, Mesh, Scalar, Solution, SolveResult};
+use nyx_physics::{cell_fields_of, Discretisation, Scalar, Solution, SolveResult};
 use std::collections::HashMap;
 
 /// Relative imaginary-frequency threshold below which `f.im < 0` flags an unphysical amplifying mode.
@@ -445,126 +445,6 @@ pub fn solve_lrb(
     Ok(SolveResult { seconds: t0.elapsed().as_secs_f64(), ..r })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn solve_lrb_mixed(
-    _raw_mesh: &Mesh,
-    mixed: &MixedDiscretisation,
-    dof_map: &MixedLagrangeDofMap,
-    spec: &Problem,
-    c6: &[M6],
-    fixed: &[usize],
-    k: &Csr,
-    m: &Csr,
-    rho_cells: &[f64],
-    labels: &[i32],
-    n_modes: usize,
-    f_search: f64,
-    t0: std::time::Instant,
-) -> Result<SolveResult, String> {
-    if f_search <= 0.0 {
-        return Err(
-            "low-reflecting boundaries and viscoelastic damping need a positive search frequency (the problem is quadratic in the frequency)".into()
-        );
-    }
-    if !spec.periodic.is_empty() {
-        return Err("low-reflecting boundaries cannot be combined with periodic conditions yet".into());
-    }
-    let d = mixed.dim;
-    let n1 = dof_map.n_dofs;
-    let n = d * n1;
-    let free = free_dofs(n, fixed);
-    if n_modes < 1 || n_modes + 1 >= free.len() {
-        return Err("number of modes must be between 1 and the number of free dofs".into());
-    }
-    let kf = to_complex(&k.submatrix(&free, &free));
-    let mf = to_complex(&m.submatrix(&free, &free));
-    let thk = if d == 2 { spec.thickness } else { 1.0 };
-    let mut cfull = damping_matrix_mixed(mixed, dof_map, c6, rho_cells, labels, d, thk);
-    if spec.materials.has_viscosity() {
-        let eta6: Vec<M6> = crate::solid::mixed_cell_viscosity_skipping(&spec.materials, mixed, &spec.inactive)?
-            .iter()
-            .map(|c| femcore::section::plane_stiffness(c, d))
-            .collect();
-        let c_visc = crate::solid::assemble_solid_mixed(mixed, dof_map, &eta6, spec.plane, spec.thickness);
-        cfull = if cfull.nnz() == 0 { c_visc } else { cfull.add_scaled(&c_visc, 1.0) };
-    }
-    let cf = cfull.submatrix(&free, &free);
-    let asm = LrbAssembly { order: spec.order, d, n, kf, mf, cf, free, n_modes, f_search };
-    let solved = solve_lrb_modes(&asm)?;
-
-    let mut order_idx: Vec<usize> = (0..solved.omegas.len()).collect();
-    order_idx.sort_by(|&a, &b| solved.omegas[a].re.partial_cmp(&solved.omegas[b].re).unwrap());
-    let mut solutions = Vec::new();
-    let mut scalars = Vec::new();
-    let mut mode_scalars = Vec::new();
-    let mut unstable_count = 0usize;
-    for (j, &i) in order_idx.iter().enumerate() {
-        let f = solved.omegas[i] / (2.0 * std::f64::consts::PI);
-        let is_amplifying = f.im < -AMPLIFYING_IM_TOL * f.re.abs().max(1e-30);
-        if is_amplifying {
-            unstable_count += 1;
-        }
-        let mut u = vec![c(0.0, 0.0); n];
-        for (a, &dof) in asm.free.iter().enumerate() {
-            u[dof] = solved.vectors[i][a];
-        }
-        let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, asm.order, &u);
-        let q = if f.im.abs() > 0.0 { f.re / (2.0 * f.im) } else { f64::INFINITY };
-        let label = if is_amplifying {
-            format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e}) [AMPLIFYING backward-wave mode]", j + 1, f.re, f.im, q)
-        } else {
-            format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, q)
-        };
-        solutions.push(Solution { label, fields, cell_fields, value: Some(f.re), ..Default::default() });
-        nyx_physics::push_mode_scalar(
-            &mut scalars,
-            &mut mode_scalars,
-            j,
-            "f",
-            "Hz",
-            format!("f{} (Hz)", j + 1),
-            Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
-        );
-        if q.is_finite() {
-            nyx_physics::push_mode_scalar(
-                &mut scalars,
-                &mut mode_scalars,
-                j,
-                "Q",
-                "",
-                format!("Q{}", j + 1),
-                Scalar::Num(q),
-            );
-        }
-    }
-    let mut log = vec![format!(
-        "low-reflecting boundaries: quadratic eigenproblem solved as a pencil of size {}, Krylov dimension {}{}",
-        2 * asm.free.len(),
-        solved.dim,
-        if solved.converged { "" } else { " (not every pair converged; those are omitted)" }
-    )];
-    if unstable_count > 0 {
-        scalars.push(("unstable_modes".into(), Scalar::Num(unstable_count as f64)));
-        log.push(format!("WARNING: {unstable_count} amplifying mode(s) detected (Im f < -1e-9 Re f)"));
-    }
-    let mut diag = crate::diag::SmsDiag::new("shift_invert_qep");
-    diag.record_mode_residuals("shift_invert_qep", solved.residuals.clone(), solved.converged, Some(solved.restarts));
-    let (diagnostics, error_budget) = diag.finish();
-    Ok(SolveResult {
-        order: asm.order as u8,
-        dim: d as u8,
-        solutions,
-        scalars,
-        mode_scalars,
-        log,
-        seconds: t0.elapsed().as_secs_f64(),
-        dofs: n,
-        diagnostics: Some(diagnostics),
-        error_budget: Some(error_budget),
-        ..Default::default()
-    })
-}
-
 /// Stage 1 of the solid kernel with low-reflecting boundaries: stiffness, mass and the boundary damping on the free dofs
 /// (the eigenproblem is quadratic in the frequency).
 pub struct LrbAssembly {
@@ -623,13 +503,9 @@ pub fn assemble_lrb(
     } else {
         damping_matrix(mesh, &st.c6, rho_cells, labels, spec.order, d)
     };
-    if spec.materials.has_viscosity() {
-        let eta6: Vec<M6> = spec
-            .materials
-            .cell_viscosity_skipping(mesh, &spec.inactive)?
-            .iter()
-            .map(|c| femcore::section::plane_stiffness(c, d))
-            .collect();
+    let eta6_raw = crate::solid::problem_cell_viscosity(spec, &mesh.cell_labels)?;
+    if crate::solid::has_any_viscosity(&eta6_raw) {
+        let eta6: Vec<M6> = eta6_raw.iter().map(|c| femcore::section::plane_stiffness(c, d)).collect();
         let c_visc = crate::solid::assemble_solid(mesh, &eta6, spec.order, spec.plane, spec.thickness);
         cfull = if cfull.nnz() == 0 { c_visc } else { cfull.add_scaled(&c_visc, 1.0) };
     }

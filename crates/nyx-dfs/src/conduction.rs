@@ -461,11 +461,11 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
         .temperature_cell_nodes
         .as_deref()
         .filter(|cv| !spec.sigma_curves.is_empty() && cv.len() == mixed.n_cells() * stride);
-    let has_temp_sigma = !spec.sigma_curves.is_empty() && tcn_opt.is_none() && spec.temperature_field.is_some();
+    let has_temp_sigma = !spec.sigma_curves.is_empty() && (spec.temperature_field.is_some() || tcn_opt.is_some());
     let tf = spec.temperature_field.as_deref().unwrap_or(&[]);
 
     // Prolongate P1 nodal temperature onto mixed DOFs if present
-    let t_mixed_opt: Option<Vec<f64>> = has_temp_sigma.then(|| {
+    let t_mixed_opt: Option<Vec<f64>> = (has_temp_sigma && tcn_opt.is_none()).then(|| {
         let nv = mixed.n_points();
         if tf.len() == dof_map.n_dofs {
             tf.to_vec()
@@ -576,6 +576,7 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
 
     let mut b_mixed = vec![0.0; n];
     let mut p_joule = 0.0;
+    let mut sigma_cell = base_sigma.clone();
     {
         let mut vals_s = Vec::new();
         let mut dxi = Vec::new();
@@ -588,6 +589,17 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
             let cdofs = dof_map.cell_dofs(c);
             let nloc_c = cdofs.len();
             let dom = mixed.cell_labels[c];
+            if has_temp_sigma {
+                let tk_mid = if let Some(cv) = tcn_opt {
+                    let row = &cv[c * stride..(c + 1) * stride];
+                    Some(row[..nloc_c].iter().sum::<f64>() / (nloc_c.max(1) as f64))
+                } else {
+                    t_mixed_opt
+                        .as_ref()
+                        .map(|tm| cdofs.iter().map(|&d| tm[d]).sum::<f64>() / (cdofs.len().max(1) as f64))
+                };
+                sigma_cell[c] = eval_sigma_at_simplex_point(dim, dom, &base_sigma[c], spec, tk_mid);
+            }
             for (xi, &wq_ref) in qrule.pts.iter().zip(&qrule.w) {
                 let jac = iso.eval_into(xi, &mut sn, &mut sdn);
                 lagrange_shape_into(ct, space, xi, &mut vals_s, &mut dxi);
@@ -636,7 +648,7 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
 
     let scale_neg = vec![-1.0; mixed.n_cells()];
     let e_cell = sample_mixed_gradients_at_nodes(&mixed, &dof_map, &v_mixed, None, &scale_neg);
-    let j_cell = sample_mixed_gradients_at_nodes(&mixed, &dof_map, &v_mixed, Some(&base_sigma), &scale_neg);
+    let j_cell = sample_mixed_gradients_at_nodes(&mixed, &dof_map, &v_mixed, Some(&sigma_cell), &scale_neg);
     let e_nodal = node_average_mixed(&mixed, &e_cell, dim, space);
     let j_nodal = node_average_mixed(&mixed, &j_cell, dim, space);
     let ec = components(&e_nodal, dim);

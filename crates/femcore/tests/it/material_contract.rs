@@ -127,7 +127,7 @@ fn the_schema_lists_exactly_the_keys_the_loader_knows() {
     assert_eq!(keys(&s1), set(k.top_v1), "v1 top level");
     assert_eq!(
         keys(&s1["properties"]["elastic"]),
-        set(k.elastic),
+        set(k.elastic_v1),
         "v1 [elastic]"
     );
     assert_eq!(

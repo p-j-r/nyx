@@ -273,12 +273,14 @@ pub fn assemble_bloch(mesh: &Discretisation, problem: &Problem) -> Result<BlochA
     let ibc_jj = if has_sheets {
         let mut ij = assemble_ibc_and_jj_3d(mesh, &ned, &problem.pec, &problem.surface_impedance, &[], freq)?;
         if !problem.sheet_2d.is_empty() {
-            let has_non_sym_sheets = crate::ibc::assemble_sheet2d_3d(
+            let has_non_sym_sheets = crate::ibc::assemble_sheet2d_3d_with_temp(
                 mesh,
                 &ned,
                 &problem.pec,
                 &problem.sheet_2d,
                 problem.imported_potential.as_deref(),
+                problem.sheet2d_temperature(),
+                problem.cell_temperatures.as_deref(),
                 freq,
                 &mut ij,
             )?;
@@ -858,12 +860,14 @@ pub fn assemble_bloch_mixed(
         let mut ij_tuple =
             assemble_ibc_and_jj_3d_mixed(mesh, &ned, &problem.pec, &problem.surface_impedance, &[], freq)?;
         if !problem.sheet_2d.is_empty() {
-            has_non_sym_sheets = crate::mixed_ops::assemble_sheet2d_3d_mixed(
+            has_non_sym_sheets = crate::mixed_ops::assemble_sheet2d_3d_mixed_with_temp(
                 mesh,
                 &ned,
                 &problem.pec,
                 &problem.sheet_2d,
                 problem.imported_potential.as_deref(),
+                problem.sheet2d_temperature(),
+                problem.cell_temperatures.as_deref(),
                 freq,
                 &mut ij_tuple.0,
             )?;

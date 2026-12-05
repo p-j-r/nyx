@@ -215,6 +215,24 @@ pub const TOP_KEYS_V1: &[&str] = &[
     "optical",
 ];
 
+pub const ELASTIC_KEYS_V1: &[&str] = &[
+    "source",
+    "unit",
+    "compliance_unit",
+    "class",
+    "unique_axis",
+    "matrix",
+    "compliance",
+    "E",
+    "nu",
+    "lambda",
+    "mu",
+    "K",
+    "G",
+    "c11",
+    "c12",
+    "c44",
+];
 pub const ELASTIC_KEYS: &[&str] = &[
     "source",
     "unit",
@@ -232,6 +250,9 @@ pub const ELASTIC_KEYS: &[&str] = &[
     "c11",
     "c12",
     "c44",
+    "loss_factor",
+    "cryo_qm_floor",
+    "c_T",
 ];
 pub const THERMAL_KEYS: &[&str] = &[
     "source",
@@ -418,8 +439,22 @@ impl MaterialSpec {
         let elastic = match s.sub("elastic")? {
             None => None,
             Some(mut e) => {
+                if fmt == FORMAT_V1 {
+                    for k in ["loss_factor", "cryo_qm_floor", "c_T"] {
+                        if e.value(k).is_some() {
+                            return Err(e.err(
+                                k,
+                                format!("'{k}' requires format = 2 (not supported in format = 1)"),
+                            ));
+                        }
+                    }
+                }
                 let el = Elastic::read(&mut e)?;
-                e.finish(ELASTIC_KEYS)?;
+                e.finish(if fmt == FORMAT_V1 {
+                    ELASTIC_KEYS_V1
+                } else {
+                    ELASTIC_KEYS
+                })?;
                 Some(el)
             }
         };
@@ -1331,6 +1366,19 @@ impl MaterialSpec {
                 .or(self.electrical.mu_gyrotropy_im),
             nonlinear: self.nonlinear.clone(),
             residual_stress: self.residual_stress.as_ref().map(TensorProp::to_legacy),
+            loss_factor: self.elastic.as_ref().and_then(|e| e.loss_factor),
+            cryo_qm_floor: match (
+                self.elastic.as_ref().and_then(|e| e.cryo_qm_floor),
+                self.viscoelastic.as_ref().and_then(|v| v.cryo_qm_floor),
+            ) {
+                (Some(a), Some(b)) => Some(1.0 / (1.0 / a + 1.0 / b)),
+                (a, b) => a.or(b),
+            },
+            stiffness_t: self.elastic.as_ref().and_then(|e| e.c_t.clone()),
+            viscosity_t: self
+                .viscoelastic
+                .as_ref()
+                .and_then(|v| v.viscosity_t.clone()),
         }
     }
 
@@ -2178,6 +2226,7 @@ pub struct Keys {
     pub top: &'static [&'static str],
     pub top_v1: &'static [&'static str],
     pub elastic: &'static [&'static str],
+    pub elastic_v1: &'static [&'static str],
     pub thermal: &'static [&'static str],
     pub electrical: &'static [&'static str],
     pub dielectric: &'static [&'static str],
@@ -2203,6 +2252,7 @@ pub fn keys() -> Keys {
         top: TOP_KEYS,
         top_v1: TOP_KEYS_V1,
         elastic: ELASTIC_KEYS,
+        elastic_v1: ELASTIC_KEYS_V1,
         thermal: THERMAL_KEYS,
         electrical: ELECTRICAL_KEYS,
         dielectric: super::coupled::DIELECTRIC_KEYS,

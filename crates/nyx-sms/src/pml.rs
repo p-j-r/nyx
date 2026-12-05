@@ -1031,7 +1031,21 @@ pub fn solve_solid_pml_mixed(
     let n = d * n1;
     let thk = if d == 2 { spec.thickness } else { 1.0 };
 
-    let c6 = domain_plane_stiffness_table(&spec.materials, &mixed.cell_labels, d, &spec.inactive)?;
+    let c6_store = if spec.temperature_cells.is_some() && spec.has_temp_curves() {
+        Ok(Err(crate::solid::problem_cell_stiffness(spec, &mixed.cell_labels)?
+            .iter()
+            .map(|c| femcore::section::plane_stiffness(c, d))
+            .collect::<Vec<M6>>()))
+    } else {
+        domain_plane_stiffness_table(&spec.materials, &mixed.cell_labels, d, &spec.inactive).map(Ok)
+    }?;
+    let c6 = match &c6_store {
+        Ok(tbl) => CellRef::Domain(tbl),
+        Err(vec) => CellRef::Slice(vec),
+    };
+    let eta_s = crate::solid::problem_cell_loss_factors(spec, &mixed.cell_labels);
+    let eta6_raw = crate::solid::problem_cell_viscosity(spec, &mixed.cell_labels)?;
+    let has_visc = crate::solid::has_any_viscosity(&eta6_raw);
     let rho = domain_rho_table(&spec.materials, &mixed.cell_labels, &spec.inactive)?;
     let resolved = ResolvedPmlDomains::from_mixed(mixed, spec, false, f_search)?;
 
@@ -1128,7 +1142,7 @@ pub fn solve_solid_pml_mixed(
                 b_matrix_c(&s.gc, nloc, d, &mut s.b);
 
                 let w_phys = wq * jg.det.abs() * thk;
-                let w_k = jp.det * loss * w_phys;
+                let w_k = jp.det * loss * c(1.0, eta_s[ci]) * w_phys;
                 let w_m = jp.det * (w_phys * rho_c);
 
                 for r in 0..ns {
@@ -1160,13 +1174,27 @@ pub fn solve_solid_pml_mixed(
             mirror_upper_c(nloc, me);
         },
     );
+    let cfull = if has_visc {
+        let eta6_plane: Vec<M6> = eta6_raw.iter().map(|c| femcore::section::plane_stiffness(c, d)).collect();
+        Some(crate::piezo_asm::assemble_pml_viscous_mixed(
+            mixed,
+            &dof_map,
+            CellRef::Slice(&eta6_plane),
+            spec.plane,
+            spec.thickness,
+            &resolved,
+        ))
+    } else {
+        None
+    };
 
-    let (kff, mff, free, red, n_pairs) = if spec.periodic.is_empty() {
+    let (kff, mff, cff, free, red, n_pairs) = if spec.periodic.is_empty() {
         let free = free_dofs(n, &fixed);
         if n_modes < 1 || n_modes + 1 >= free.len() {
             return Err("number of modes must be between 1 and the number of free dofs".into());
         }
-        (kfull.submatrix(&free, &free), mfull.submatrix(&free, &free), free, None, 0)
+        let cff = cfull.as_ref().map(|cf| cf.submatrix(&free, &free));
+        (kfull.submatrix(&free, &free), mfull.submatrix(&free, &free), cff, free, None, 0)
     } else {
         let mut relations = Vec::new();
         for p in &spec.periodic {
@@ -1178,7 +1206,8 @@ pub fn solve_solid_pml_mixed(
         if n_modes < 1 || n_modes + 1 >= nred {
             return Err("number of modes must be between 1 and the number of free dofs".into());
         }
-        (congruence(&pm, &kfull), congruence(&pm, &mfull), Vec::new(), Some(red), spec.periodic.len())
+        let cff = cfull.as_ref().map(|cf| congruence(&pm, cf));
+        (congruence(&pm, &kfull), congruence(&pm, &mfull), cff, Vec::new(), Some(red), spec.periodic.len())
     };
 
     let any_pml = mixed.cell_labels.iter().any(|&dom| resolved.contains(dom));
@@ -1196,6 +1225,7 @@ pub fn solve_solid_pml_mixed(
         n,
         kff,
         mff,
+        cff,
         free,
         red,
         n_pairs,
@@ -1221,6 +1251,7 @@ pub struct PmlAssembly {
     pub n: usize,
     pub kff: CCsr,
     pub mff: CCsr,
+    pub(crate) cff: Option<CCsr>,
     pub free: Vec<usize>,
     pub red: Option<Reduction>,
     pub n_pairs: usize,
@@ -1254,6 +1285,9 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
         return Err("PML needs the Eigenfrequency study".into());
     };
     let thk = if d == 2 { spec.thickness } else { 1.0 };
+    let eta_s = crate::solid::problem_cell_loss_factors(spec, &mesh.cell_labels);
+    let eta6_raw = crate::solid::problem_cell_viscosity(spec, &mesh.cell_labels)?;
+    let has_visc = crate::solid::has_any_viscosity(&eta6_raw);
     let rho = domain_rho_table(&spec.materials, &mesh.cell_labels, &spec.inactive)?;
     let resolved = ResolvedPmlDomains::from_simplex(mesh, spec, false, f_search)?;
 
@@ -1346,7 +1380,7 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
                         }
                     }
                     b_matrix_c(&s.gc, nloc, d, &mut s.b);
-                    let w_k = jac.det * loss * (re_pml.w[q] * vol_thk);
+                    let w_k = jac.det * loss * c(1.0, eta_s[ci]) * (re_pml.w[q] * vol_thk);
                     let w_m = jac.det * (re_pml.w[q] * vol_thk * rho_c);
 
                     for r in 0..ns {
@@ -1405,10 +1439,11 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
                         }
                     }
                 }
+                let vol_loss = c(vol_thk, vol_thk * eta_s[ci]);
                 for i in 0..nd {
-                    ke[i * nd + i] *= vol_thk;
+                    ke[i * nd + i] *= vol_loss;
                     for j in (i + 1)..nd {
-                        let v = ke[i * nd + j] * vol_thk;
+                        let v = ke[i * nd + j] * vol_loss;
                         ke[i * nd + j] = v;
                         ke[j * nd + i] = v;
                     }
@@ -1420,15 +1455,29 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
             }
         },
     );
+    let cfull = if has_visc {
+        let eta6_plane: Vec<M6> = eta6_raw.iter().map(|c| femcore::section::plane_stiffness(c, d)).collect();
+        Some(crate::piezo_asm::assemble_pml_viscous_simplex(
+            mesh,
+            CellRef::Slice(&eta6_plane),
+            order,
+            spec.plane,
+            spec.thickness,
+            &resolved,
+        ))
+    } else {
+        None
+    };
 
-    let (kff, mff, free, red, n_pairs) = if spec.periodic.is_empty() {
+    let (kff, mff, cff, free, red, n_pairs) = if spec.periodic.is_empty() {
         let free = free_dofs(n, &st.fixed);
         if n_modes < 1 || n_modes + 1 >= free.len() {
             return Err("number of modes must be between 1 and the number of free dofs".into());
         }
         let kff = kfull.submatrix(&free, &free);
         let mff = mfull.submatrix(&free, &free);
-        (kff, mff, free, None, 0)
+        let cff = cfull.as_ref().map(|cf| cf.submatrix(&free, &free));
+        (kff, mff, cff, free, None, 0)
     } else {
         let mut relations = vec![];
         for p in &spec.periodic {
@@ -1443,7 +1492,8 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
         }
         let kff = congruence(&pm, &kfull);
         let mff = congruence(&pm, &mfull);
-        (kff, mff, vec![], Some(red), spec.periodic.len())
+        let cff = cfull.as_ref().map(|cf| congruence(&pm, cf));
+        (kff, mff, cff, vec![], Some(red), spec.periodic.len())
     };
 
     let any_pml = mesh.cell_labels.iter().any(|&dom| resolved.contains(dom));
@@ -1461,6 +1511,7 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
         n,
         kff,
         mff,
+        cff,
         free,
         red,
         n_pairs,
@@ -1477,6 +1528,19 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
 
 /// Stage 2: the complex eigenpairs nearest the search frequency.
 pub fn solve_pml_modes(asm: &PmlAssembly) -> Result<PmlSolve, String> {
+    if let Some(ref cff) = asm.cff {
+        let q = crate::solid::solve_qep_normalized(&asm.kff, cff, &asm.mff, asm.f_search, asm.n_modes, 1e-9)?;
+        let freqs: Vec<(usize, C)> =
+            q.omegas.iter().enumerate().map(|(i, w)| (i, *w / (2.0 * std::f64::consts::PI))).collect();
+        return Ok(PmlSolve {
+            freqs,
+            vectors: q.vectors,
+            residuals: q.residuals,
+            restarts: q.restarts,
+            dim: q.dim,
+            converged: q.converged,
+        });
+    }
     let sigma = if asm.f_search > 0.0 { (2.0 * std::f64::consts::PI * asm.f_search).powi(2) } else { -1.0 };
     let pairs = eigs_complex(&asm.kff, &asm.mff, c(sigma, 0.0), asm.n_modes, 1e-9, 600)?;
     let rg_res = crate::diag::rigal_gaches_complex_residuals(&asm.kff, &asm.mff, &pairs.values, &pairs.vectors);
@@ -1671,7 +1735,7 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
             fields,
             cell_fields: cell_fields_of(&cells),
             value: Some(f_re),
-            ..Default::default()
+            eigenvalue: Some([f_re, raw_f.im]),
         });
     }
     let log = finish_pml_log(asm, solved, unstable_count, &mut scalars);
@@ -1745,7 +1809,7 @@ fn pml_fields_mixed(
             &mut mode_scalars,
             &mut unstable_count,
         );
-        solutions.push(Solution { label, fields, cell_fields, value: Some(f_re), ..Default::default() });
+        solutions.push(Solution { label, fields, cell_fields, value: Some(f_re), eigenvalue: Some([f_re, raw_f.im]) });
     }
     let log = finish_pml_log(asm, solved, unstable_count, &mut scalars);
     let mut diag = crate::diag::SmsDiag::new("shift_invert_complex");

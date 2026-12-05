@@ -77,9 +77,10 @@ pub use network::{
     network, network_applies, network_with_params, BbqMode, NetworkAnalysis, NetworkReport, QepMode, S21CircleFit,
 };
 pub use optomechanics::{
-    average_photoelastic_about_z, optomechanics_applies, optomechanics_with_meshes, optomechanics_with_stokes_meshes,
+    average_photoelastic_about_z, compute_brillouin_phonon_heating, optomechanics_applies, optomechanics_with_meshes,
+    optomechanics_with_stokes_meshes, track_mode_index, BrillouinHeatingField, BrillouinHeatingParams,
     OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, OptomechanicsReport, ScatteringDirection,
-    HBAR,
+    HBAR, KB,
 };
 pub use pce::{eval_pce, fit_pce, PceDistribution, PceOptions, PceParamSpec, PceReport};
 pub use piezo_resonator::{

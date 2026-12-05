@@ -13,6 +13,7 @@ mod axisym_mode_scalars;
 mod axisym_pml;
 mod axisym_study;
 mod cancel_and_log;
+mod damping_and_thermal_parity;
 mod degenerate_subgradient;
 mod determinism;
 mod finite_guard;

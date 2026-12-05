@@ -387,9 +387,70 @@ pub struct Anisotropy {
     /// Built-in residual / initial Cauchy stress tensor in the crystal frame (`Pa`, symmetric).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual_stress: Option<Tensor>,
+    /// Structural damping loss factor $\eta_s \ge 0$ (`C* = C (1 + i \eta_s)` under `e^{+i\omega t}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_factor: Option<f64>,
+    /// Cryogenic mechanical quality factor floor $Q_m > 0$ (contributes `1 / Q_m` to structural loss factor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cryo_qm_floor: Option<f64>,
+    /// Dimensionless temperature-dependent stiffness scaling multiplier $c(T) > 0$.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stiffness_t: Option<state_t::TempCurve>,
+    /// Temperature-dependent dynamic viscosity curve $\eta(T)$ (`Pa*s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viscosity_t: Option<state_t::TempCurve>,
 }
 
 impl Anisotropy {
+    /// Combined dimensionless structural loss factor $\eta_{s,\text{eff}} = \eta_s + 1/Q_{m,\text{floor}}$ (`>= 0`).
+    pub fn effective_loss_factor(&self) -> f64 {
+        let eta_s = self.loss_factor.unwrap_or(0.0).max(0.0);
+        let cryo = self
+            .cryo_qm_floor
+            .filter(|&q| q.is_finite() && q > 0.0)
+            .map_or(0.0, |q| 1.0 / q);
+        eta_s + cryo
+    }
+
+    /// Evaluates the dimensionless stiffness scaling factor `c(T)` at `temp_k` (K), returning `1.0` if absent.
+    pub fn stiffness_scale_at(&self, temp_k: f64) -> f64 {
+        self.stiffness_t.as_ref().map_or(1.0, |c| {
+            let v = c.eval(temp_k);
+            if v.is_finite() && v > 0.0 {
+                v
+            } else {
+                1.0
+            }
+        })
+    }
+
+    /// Evaluates the viscosity tensor in textbook Voigt order at `temp_k` (K).
+    pub fn viscosity_at(&self, temp_k: f64) -> Option<M6> {
+        let Some(ref vt) = self.viscosity_t else {
+            return self.viscosity;
+        };
+        let eta_t = vt.eval(temp_k);
+        let eta_t = if eta_t.is_finite() && eta_t >= 0.0 {
+            eta_t
+        } else {
+            0.0
+        };
+        let eta_ref = vt.at_ref();
+        if let Some(mut m) = self.viscosity {
+            let norm = m.iter().flatten().fold(0.0_f64, |a, &v| a.max(v.abs()));
+            if norm > 0.0 && eta_ref.is_finite() && eta_ref > 1e-30 {
+                let s = eta_t / eta_ref;
+                for row in &mut m {
+                    for v in row {
+                        *v *= s;
+                    }
+                }
+                return Some(m);
+            }
+        }
+        Some(isotropic_stiffness(eta_t, 0.0))
+    }
+
     /// Returns `true` when this domain has a non-zero skew-symmetric electric or magnetic gyrotropic vector.
     pub fn is_non_symmetric(&self) -> bool {
         let nz = |v: Option<[f64; 3]>| v.is_some_and(|g| g.iter().any(|&x| x != 0.0));

@@ -396,12 +396,6 @@
     bindEvents() {
       if (this.stage) {
         this.stage.addEventListener("click", () => this.next(true));
-        this.stage.addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter" || ev.key === " ") {
-            ev.preventDefault();
-            this.next(true);
-          }
-        });
       }
 
       if (this.prevBtn) {
@@ -515,6 +509,10 @@
         if (countEl) {
           countEl.textContent = `${visible} / ${items.length}`;
         }
+        root.querySelectorAll("[data-filter-section]").forEach((sec) => {
+          const secItems = Array.from(sec.querySelectorAll("[data-filter-item]"));
+          sec.hidden = secItems.length > 0 && secItems.every((el) => el.hidden);
+        });
         if (emptyEl) {
           emptyEl.hidden = visible > 0;
         }

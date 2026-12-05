@@ -177,7 +177,7 @@ pub fn solve_cross_section(
 }
 
 pub fn solve_cross_section_mixed(
-    _raw_mesh: &Mesh,
+    raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     spec: &Problem,
     kind: CrossSection,
@@ -200,21 +200,38 @@ pub fn solve_cross_section_mixed(
     let n1 = dof_map.n_dofs;
     let n = 3 * n1;
 
-    let mut c6 = crate::solid::mixed_cell_stiffness_skipping(&spec.materials, mixed, &spec.inactive)?;
+    let mut c6 = crate::solid::problem_cell_stiffness(spec, &mixed.cell_labels)?;
     c6 = c6.iter().map(|c| femcore::section::plane_stiffness(c, 2)).collect();
-    if matches!(kind, CrossSection::Axisymmetric(_)) {
+    let is_axisym = matches!(kind, CrossSection::Axisymmetric(_));
+    if is_axisym {
         for m in c6.iter_mut() {
             *m = crate::axisym::average_about_axis(m, 1, 16);
         }
     }
+    let eta_s = crate::solid::problem_cell_loss_factors(spec, &mixed.cell_labels);
+    let has_sloss = crate::solid::has_any_loss(&eta_s);
+    let mut eta6 = crate::solid::problem_cell_viscosity(spec, &mixed.cell_labels)?;
+    eta6 = eta6.iter().map(|e| femcore::section::plane_stiffness(e, 2)).collect();
+    if is_axisym {
+        for m in eta6.iter_mut() {
+            *m = crate::axisym::average_about_axis(m, 1, 16);
+        }
+    }
+    let has_visc = crate::solid::has_any_viscosity(&eta6);
+    if has_visc && f_search <= 0.0 {
+        return Err(
+            "viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into()
+        );
+    }
     let rho = crate::solid::mixed_cell_rho(&spec.materials, mixed, &spec.inactive)?;
 
-    let is_axisym = matches!(kind, CrossSection::Axisymmetric(_));
     let resolved = if spec.materials.has_pml() {
         Some(ResolvedPmlDomains::from_mixed(mixed, spec, is_axisym, f_search)?)
     } else {
         None
     };
+    let pml_cells: Vec<bool> =
+        (0..mixed.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mixed.cell_labels[ci]))).collect();
 
     let mut fixed_set: BTreeSet<usize> =
         crate::solid::mixed_untouched_dofs(mixed, &dof_map, 3, &spec.inactive).into_iter().collect();
@@ -249,20 +266,40 @@ pub fn solve_cross_section_mixed(
     }
     let fixed: Vec<usize> = fixed_set.into_iter().collect();
 
-    let (k, mc) = match kind {
-        CrossSection::Axisymmetric(m) => {
-            crate::axisym::assemble_axisym_mixed(mixed, &dof_map, &c6, &rho, m, resolved.as_ref(), &spec.inactive)?
-        }
-        CrossSection::Waveguide(q) => crate::waveguide::assemble_waveguide_mixed(
+    let (mut k, mc, c_visc) = match kind {
+        CrossSection::Axisymmetric(m) => crate::axisym::assemble_axisym_damped_mixed(
             mixed,
             &dof_map,
             &c6,
+            &eta_s,
+            &eta6,
+            &rho,
+            m,
+            resolved.as_ref(),
+            &spec.inactive,
+        )?,
+        CrossSection::Waveguide(q) => crate::waveguide::assemble_waveguide_damped_mixed(
+            mixed,
+            &dof_map,
+            &c6,
+            &eta_s,
+            &eta6,
             &rho,
             q,
             resolved.as_ref(),
             &spec.inactive,
         )?,
     };
+    if let CrossSection::Waveguide(q) = kind {
+        if spec.prestress {
+            if resolved.is_some() {
+                return Err("unsupported: prestressed modal analysis with PML is not supported".into());
+            }
+            let (k_sigma, _vm_max) =
+                crate::solid::assemble_waveguide_prestress_mixed(raw_mesh, mixed, &dof_map, spec, q, &pml_cells)?;
+            k = CCsr::axpby(c(1.0, 0.0), &k, c(1.0, 0.0), &k_sigma);
+        }
+    }
 
     let lrb_labels: Vec<i32> = spec
         .bcs
@@ -285,6 +322,26 @@ pub fn solve_cross_section_mixed(
             relations.extend(mixed_nodal_relations(mixed, &dof_map, 3, p)?);
         }
     }
+    let c_lrb = if lrb_labels.is_empty() {
+        None
+    } else {
+        Some(to_complex(&crate::lrb::damping_matrix_mixed_weighted(
+            mixed,
+            &dof_map,
+            &c6,
+            &rho,
+            &lrb_labels,
+            3,
+            1.0,
+            is_axisym,
+        )))
+    };
+    let c_full = match (c_visc, c_lrb) {
+        (Some(cv), Some(cl)) => Some(CCsr::axpby(c(1.0, 0.0), &cv, c(1.0, 0.0), &cl)),
+        (Some(cv), None) => Some(cv),
+        (None, Some(cl)) => Some(cl),
+        (None, None) => None,
+    };
 
     let (free, kf, mf, cf, cf_complex, red) = if !relations.is_empty() {
         let red = femcore::periodic::Reduction::try_build(n, &relations, &fixed)?;
@@ -294,13 +351,7 @@ pub fn solve_cross_section_mixed(
         let pm = red.prolong();
         let kf = femcore::periodic::congruence(&pm, &k);
         let mf = femcore::periodic::congruence(&pm, &mc);
-        let cf_complex = if lrb_labels.is_empty() {
-            None
-        } else {
-            let cfull =
-                crate::lrb::damping_matrix_mixed_weighted(mixed, &dof_map, &c6, &rho, &lrb_labels, 3, 1.0, is_axisym);
-            Some(femcore::periodic::congruence(&pm, &to_complex(&cfull)))
-        };
+        let cf_complex = c_full.as_ref().map(|cf| femcore::periodic::congruence(&pm, cf));
         (vec![], kf, mf, None, cf_complex, Some(red))
     } else {
         let free = free_dofs(n, &fixed);
@@ -309,20 +360,11 @@ pub fn solve_cross_section_mixed(
         }
         let kf = k.submatrix(&free, &free);
         let mf = mc.submatrix(&free, &free);
-        let cf = if lrb_labels.is_empty() {
-            None
-        } else {
-            Some(
-                crate::lrb::damping_matrix_mixed_weighted(mixed, &dof_map, &c6, &rho, &lrb_labels, 3, 1.0, is_axisym)
-                    .submatrix(&free, &free),
-            )
-        };
-        (free, kf, mf, cf, None, None)
+        let cf_complex = c_full.as_ref().map(|cf| cf.submatrix(&free, &free));
+        (free, kf, mf, None, cf_complex, None)
     };
 
-    let pml_cells: Vec<bool> =
-        (0..mixed.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mixed.cell_labels[ci]))).collect();
-    let has_loss = pml_cells.iter().any(|&p| p) || !lrb_labels.is_empty();
+    let has_loss = pml_cells.iter().any(|&p| p) || !lrb_labels.is_empty() || has_sloss || has_visc;
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
 
     let asm = CrossAssembly {
@@ -395,13 +437,28 @@ pub fn assemble_cross_section(
     };
     let order = spec.order;
     check_labels(mesh, &spec.bcs)?;
-    let mut c6 = spec.materials.cell_stiffness_skipping(mesh, &spec.inactive)?;
+    let mut c6 = crate::solid::problem_cell_stiffness(spec, &mesh.cell_labels)?;
     c6 = c6.iter().map(|c| femcore::section::plane_stiffness(c, 2)).collect();
     let is_axisym = matches!(kind, CrossSection::Axisymmetric(_));
     if is_axisym {
         for m in c6.iter_mut() {
             *m = crate::axisym::average_about_axis(m, 1, 16);
         }
+    }
+    let eta_s = crate::solid::problem_cell_loss_factors(spec, &mesh.cell_labels);
+    let has_sloss = crate::solid::has_any_loss(&eta_s);
+    let mut eta6 = crate::solid::problem_cell_viscosity(spec, &mesh.cell_labels)?;
+    eta6 = eta6.iter().map(|e| femcore::section::plane_stiffness(e, 2)).collect();
+    if is_axisym {
+        for m in eta6.iter_mut() {
+            *m = crate::axisym::average_about_axis(m, 1, 16);
+        }
+    }
+    let has_visc = crate::solid::has_any_viscosity(&eta6);
+    if has_visc && f_search <= 0.0 {
+        return Err(
+            "viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into()
+        );
     }
     let rho = crate::solid::cell_rho(&spec.materials, mesh, &spec.inactive)?;
 
@@ -410,6 +467,8 @@ pub fn assemble_cross_section(
     } else {
         None
     };
+    let pml_cells: Vec<bool> =
+        (0..mesh.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mesh.cell_labels[ci]))).collect();
 
     let n1 = mesh.n_dofs(order);
     let n = 3 * n1;
@@ -444,24 +503,39 @@ pub fn assemble_cross_section(
     }
     let fixed: Vec<usize> = fixed_set.into_iter().collect();
 
-    let (k, mc) = match (kind, &resolved) {
-        (CrossSection::Axisymmetric(m), Some(res)) => {
-            crate::axisym::assemble_axisym_pml_simplex(mesh, &c6, &rho, order, m, res, &spec.inactive)?
-        }
-        (CrossSection::Axisymmetric(m), None) => (
-            crate::axisym::assemble_stiffness_axisym(mesh, &c6, order, m, None)?,
-            crate::axisym::assemble_mass_axisym(mesh, &rho, order, None),
-        ),
-        (CrossSection::Waveguide(q), Some(res)) => {
-            crate::waveguide::assemble_waveguide_pml_simplex(mesh, &c6, &rho, order, q, res, &spec.inactive)?
-        }
-        (CrossSection::Waveguide(q), None) => {
-            let k0 = crate::waveguide::assemble_stiffness_waveguide(mesh, &c6, order, q, None)?;
-            let m1 = assemble_mass(mesh, order, &rho);
-            let m0 = to_complex(&Csr::block_diag(&[&m1, &m1, &m1]));
-            (k0, m0)
-        }
+    let (mut k, mc, c_visc) = match kind {
+        CrossSection::Axisymmetric(m) => crate::axisym::assemble_axisym_damped_simplex(
+            mesh,
+            &c6,
+            &eta_s,
+            &eta6,
+            &rho,
+            order,
+            m,
+            resolved.as_ref(),
+            &spec.inactive,
+        )?,
+        CrossSection::Waveguide(q) => crate::waveguide::assemble_waveguide_damped_simplex(
+            mesh,
+            &c6,
+            &eta_s,
+            &eta6,
+            &rho,
+            order,
+            q,
+            resolved.as_ref(),
+            &spec.inactive,
+        )?,
     };
+    if let CrossSection::Waveguide(q) = kind {
+        if spec.prestress {
+            if resolved.is_some() {
+                return Err("unsupported: prestressed modal analysis with PML is not supported".into());
+            }
+            let (k_sigma, _vm_max) = crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells)?;
+            k = CCsr::axpby(c(1.0, 0.0), &k, c(1.0, 0.0), &k_sigma);
+        }
+    }
 
     let lrb_labels: Vec<i32> = spec
         .bcs
@@ -484,12 +558,18 @@ pub fn assemble_cross_section(
             relations.extend(femcore::periodic::nodal_relations(mesh, order, 3, &mt, p.phase)?);
         }
     }
-    let damp_simplex = |labels: &[i32]| {
-        if is_axisym {
-            crate::lrb::damping_matrix_axisym(mesh, &c6, &rho, labels, order, 3)
-        } else {
-            crate::lrb::damping_matrix(mesh, &c6, &rho, labels, order, 3)
-        }
+    let c_lrb = if lrb_labels.is_empty() {
+        None
+    } else if is_axisym {
+        Some(to_complex(&crate::lrb::damping_matrix_axisym(mesh, &c6, &rho, &lrb_labels, order, 3)))
+    } else {
+        Some(to_complex(&crate::lrb::damping_matrix(mesh, &c6, &rho, &lrb_labels, order, 3)))
+    };
+    let c_full = match (c_visc, c_lrb) {
+        (Some(cv), Some(cl)) => Some(CCsr::axpby(c(1.0, 0.0), &cv, c(1.0, 0.0), &cl)),
+        (Some(cv), None) => Some(cv),
+        (None, Some(cl)) => Some(cl),
+        (None, None) => None,
     };
     let (free, kf, mf, cf, cf_complex, red) = if !relations.is_empty() {
         let red = femcore::periodic::Reduction::try_build(n, &relations, &fixed)?;
@@ -499,11 +579,7 @@ pub fn assemble_cross_section(
         let pm = red.prolong();
         let kf = femcore::periodic::congruence(&pm, &k);
         let mf = femcore::periodic::congruence(&pm, &mc);
-        let cf_complex = if lrb_labels.is_empty() {
-            None
-        } else {
-            Some(femcore::periodic::congruence(&pm, &to_complex(&damp_simplex(&lrb_labels))))
-        };
+        let cf_complex = c_full.as_ref().map(|cf| femcore::periodic::congruence(&pm, cf));
         (vec![], kf, mf, None, cf_complex, Some(red))
     } else {
         let free = free_dofs(n, &fixed);
@@ -512,12 +588,10 @@ pub fn assemble_cross_section(
         }
         let kf = k.submatrix(&free, &free);
         let mf = mc.submatrix(&free, &free);
-        let cf = if lrb_labels.is_empty() { None } else { Some(damp_simplex(&lrb_labels).submatrix(&free, &free)) };
-        (free, kf, mf, cf, None, None)
+        let cf_complex = c_full.as_ref().map(|cf| cf.submatrix(&free, &free));
+        (free, kf, mf, None, cf_complex, None)
     };
-    let pml_cells: Vec<bool> =
-        (0..mesh.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mesh.cell_labels[ci]))).collect();
-    let has_loss = pml_cells.iter().any(|&p| p) || !lrb_labels.is_empty();
+    let has_loss = pml_cells.iter().any(|&p| p) || !lrb_labels.is_empty() || has_sloss || has_visc;
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
 
     Ok(CrossAssembly {
@@ -558,35 +632,33 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
     let (kf, mf) = (&asm.kf, &asm.mf);
     let sigma = if f_search > 0.0 { (2.0 * std::f64::consts::PI * f_search).powi(2) } else { -1.0 };
     type Found = (Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize);
-    let (mut modes, vectors, solver_kind, raw_res, restarts, converged, kdim): Found = if let Some(cf_c) =
-        asm.cf_complex.as_ref()
-    {
-        let q =
-            crate::lrb::quadratic_modes_complex_checked(kf, mf, cf_c, 2.0 * std::f64::consts::PI * f_search, n_modes)?;
-        let modes = q.omegas.iter().enumerate().map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i)).collect();
-        (modes, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim)
-    } else if let Some(cf) = asm.cf.as_ref() {
-        let q = crate::lrb::quadratic_modes_checked(kf, mf, cf, 2.0 * std::f64::consts::PI * f_search, n_modes)?;
-        let modes = q.omegas.iter().enumerate().map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i)).collect();
-        (modes, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim)
-    } else {
-        let pairs = femcore::linalg::driver::eigs_complex(kf, mf, c(sigma, 0.0), n_modes, 1e-9, 400)?;
-        let rg_res = crate::diag::rigal_gaches_complex_residuals(kf, mf, &pairs.values, &pairs.vectors);
-        let modes = pairs
-            .values
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
-            .map(|(i, l)| {
-                let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
-                if f.re < 0.0 {
-                    f = -f;
-                }
-                (f, i)
-            })
-            .collect();
-        (modes, pairs.vectors.clone(), "shift_invert_complex", rg_res, pairs.restarts, pairs.converged, pairs.dim)
-    };
+    let (mut modes, vectors, solver_kind, raw_res, restarts, converged, kdim): Found =
+        if let Some(cf_c) = asm.cf_complex.as_ref() {
+            let q = crate::solid::solve_qep_normalized(kf, cf_c, mf, f_search, n_modes, 1e-10)?;
+            let modes = q.omegas.iter().enumerate().map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i)).collect();
+            (modes, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim)
+        } else if let Some(cf) = asm.cf.as_ref() {
+            let q = crate::solid::solve_qep_normalized(kf, &to_complex(cf), mf, f_search, n_modes, 1e-10)?;
+            let modes = q.omegas.iter().enumerate().map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i)).collect();
+            (modes, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim)
+        } else {
+            let pairs = femcore::linalg::driver::eigs_complex(kf, mf, c(sigma, 0.0), n_modes, 1e-9, 400)?;
+            let rg_res = crate::diag::rigal_gaches_complex_residuals(kf, mf, &pairs.values, &pairs.vectors);
+            let modes = pairs
+                .values
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
+                .map(|(i, l)| {
+                    let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
+                    if f.re < 0.0 {
+                        f = -f;
+                    }
+                    (f, i)
+                })
+                .collect();
+            (modes, pairs.vectors.clone(), "shift_invert_complex", rg_res, pairs.restarts, pairs.converged, pairs.dim)
+        };
     modes.sort_by(|a, b| a.0.re.partial_cmp(&b.0.re).unwrap());
     let mut out_freqs: Vec<C> = vec![];
     let mut out_vectors: Vec<Vec<C>> = vec![];
@@ -1475,9 +1547,11 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         rho_out.push(m.rho);
     }
     let has_dielectric_loss = inp.mats.iter().any(|m| m.eps_im.iter().flatten().any(|&v| v != 0.0));
+    let has_structural_loss = inp.mats.iter().any(|m| m.mech_active && m.eta_s_eff > 0.0);
     let has_damping = inp.c_uu_full.is_some();
-    let has_loss = inp.has_pml || !inp.lrb_labels.is_empty() || has_dielectric_loss || has_damping;
-    let is_hermitian = !inp.has_pml && !has_dielectric_loss && !has_damping;
+    let has_loss =
+        inp.has_pml || !inp.lrb_labels.is_empty() || has_dielectric_loss || has_damping || has_structural_loss;
+    let is_hermitian = !inp.has_pml && !has_dielectric_loss && !has_damping && !has_structural_loss;
 
     let (free_out, red_out, n_u_red, n_tot_red, k_red, m_uu_red, c_uu_red) = if rel_all.is_empty() {
         let free_all = free_dofs(n_tot, &fixed_all_vec);
@@ -1580,6 +1654,17 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
     Ok((asm, csolve))
 }
 
+fn pad_complex_top_left(k: &CCsr, size: usize) -> CCsr {
+    let mut pad = femcore::linalg::csr::CCoo::new(size, size);
+    for r in 0..k.nrows() {
+        let (cols, vals) = k.row(r);
+        for (&col, &val) in cols.iter().zip(vals) {
+            pad.push(r, col as usize, val);
+        }
+    }
+    pad.to_csr()
+}
+
 fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Result<SolveResult, String> {
     if mesh.dim != 2 {
         return Err("a waveguide cross-section model needs a 2D mesh".into());
@@ -1627,8 +1712,18 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
         rel_p_local.extend(femcore::periodic::nodal_relations(mesh, order, 1, &mt, p.phase)?);
     }
 
-    let (k_full, m_uu, c_eta) =
+    let pml_cells: Vec<bool> =
+        (0..mesh.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mesh.cell_labels[ci]))).collect();
+    let (mut k_full, m_uu, c_eta) =
         crate::waveguide::assemble_waveguide_piezo_simplex(mesh, &mats, order, q, resolved.as_ref())?;
+    if spec.prestress {
+        if resolved.is_some() {
+            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
+        }
+        let (k_sigma, _) = crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells)?;
+        let ks_pad = pad_complex_top_left(&k_sigma, 4 * n1);
+        k_full = CCsr::axpby(c(1.0, 0.0), &k_full, c(1.0, 0.0), &ks_pad);
+    }
     let c_lrb = if lrb_labels.is_empty() {
         None
     } else {
@@ -1643,8 +1738,6 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
         (None, None) => None,
     };
 
-    let pml_cells: Vec<bool> =
-        (0..mesh.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mesh.cell_labels[ci]))).collect();
     let has_pml = pml_cells.iter().any(|&p| p);
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
 
@@ -1683,7 +1776,7 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
 }
 
 fn solve_waveguide_piezo_mixed(
-    _raw_mesh: &Mesh,
+    raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     spec: &Problem,
     q: f64,
@@ -1736,8 +1829,19 @@ fn solve_waveguide_piezo_mixed(
         rel_p_local.extend(mixed_nodal_relations(mixed, &dof_map, 1, p)?);
     }
 
-    let (k_full, m_uu, c_eta) =
+    let pml_cells: Vec<bool> =
+        (0..mixed.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mixed.cell_labels[ci]))).collect();
+    let (mut k_full, m_uu, c_eta) =
         crate::waveguide::assemble_waveguide_piezo_mixed(mixed, &dof_map, &mats, q, resolved.as_ref())?;
+    if spec.prestress {
+        if resolved.is_some() {
+            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
+        }
+        let (k_sigma, _) =
+            crate::solid::assemble_waveguide_prestress_mixed(raw_mesh, mixed, &dof_map, spec, q, &pml_cells)?;
+        let ks_pad = pad_complex_top_left(&k_sigma, 4 * n1);
+        k_full = CCsr::axpby(c(1.0, 0.0), &k_full, c(1.0, 0.0), &ks_pad);
+    }
     let c_lrb = if lrb_labels.is_empty() {
         None
     } else {
@@ -1752,8 +1856,6 @@ fn solve_waveguide_piezo_mixed(
         (None, None) => None,
     };
 
-    let pml_cells: Vec<bool> =
-        (0..mixed.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mixed.cell_labels[ci]))).collect();
     let has_pml = pml_cells.iter().any(|&p| p);
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
 
