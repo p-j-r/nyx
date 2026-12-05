@@ -50,6 +50,10 @@ pub struct CircuitGraph {
     pub junctions: Vec<JunctionTerm>,
     /// Active node capacitance matrix `W^T diag(c_br) W` (F).
     pub c_nodal_f: Vec<Vec<f64>>,
+    /// Active node shunt/branch conductance matrix `W^T diag(g_br) W` (Siemens).
+    pub g_nodal_s: Vec<Vec<f64>>,
+    /// Per-branch conductances `1 / R` or `1 / Z_0` (Siemens, zero for lossless elements).
+    pub g_br_s: Vec<f64>,
     /// Active node inverse inductance matrix `W_ind^T L_br^{-1} W_ind` (1/H).
     pub l_nodal_inv_h: Vec<Vec<f64>>,
     /// Linear flux bias energy vector `h_flux_hz = phi0_2pi^2 / h * (W_ind^T L_br^{-1} phi_e_ind)` (Hz).
@@ -132,6 +136,7 @@ pub fn build_circuit_graph(spec: &CircuitSpec) -> Result<CircuitGraph, Error> {
     let n_br = spec.branches.len();
     let mut w_nodes = vec![vec![0i128; n_act]; n_br];
     let mut c_br_f = vec![0.0_f64; n_br];
+    let mut g_br_s = vec![0.0_f64; n_br];
     let mut branch_names = Vec::with_capacity(n_br);
     let mut branch_endpoints = Vec::with_capacity(n_br);
     let mut branch_idx_of = BTreeMap::new();
@@ -161,6 +166,12 @@ pub fn build_circuit_graph(spec: &CircuitSpec) -> Result<CircuitGraph, Error> {
             CircuitBranchKind::Junction { c_j_f, .. } => {
                 c_br_f[bi] = *c_j_f;
             }
+            CircuitBranchKind::Resistor { r_ohm } => {
+                g_br_s[bi] = 1.0 / *r_ohm;
+            }
+            CircuitBranchKind::Port { z0_ohm } => {
+                g_br_s[bi] = 1.0 / *z0_ohm;
+            }
         }
     }
 
@@ -183,14 +194,16 @@ pub fn build_circuit_graph(spec: &CircuitSpec) -> Result<CircuitGraph, Error> {
     let l_br_inv = dense_sym_inv_pd(&l_br, "branch inductance")?;
 
     // Spanning tree prioritizing Inductor (0), Junction (1), Capacitor (2)
+    // Spanning tree prioritizing Inductor (0) < Junction (1) < Capacitor (2); exclude dissipative Resistor/Port branches
     let mut sorted_edges: Vec<(u8, usize)> = (0..n_br)
-        .map(|bi| {
+        .filter_map(|bi| {
             let prio = match spec.branches[bi].kind {
-                CircuitBranchKind::Inductor { .. } => 0,
-                CircuitBranchKind::Junction { .. } => 1,
-                CircuitBranchKind::Capacitor { .. } => 2,
-            };
-            (prio, bi)
+                CircuitBranchKind::Inductor { .. } => Some(0),
+                CircuitBranchKind::Junction { .. } => Some(1),
+                CircuitBranchKind::Capacitor { .. } => Some(2),
+                CircuitBranchKind::Resistor { .. } | CircuitBranchKind::Port { .. } => None,
+            }?;
+            Some((prio, bi))
         })
         .collect();
     sorted_edges.sort();
@@ -224,7 +237,8 @@ pub fn build_circuit_graph(spec: &CircuitSpec) -> Result<CircuitGraph, Error> {
         if in_tree[c_bi] {
             continue;
         }
-        if matches!(spec.branches[c_bi].kind, CircuitBranchKind::Capacitor { .. }) {
+        if !matches!(spec.branches[c_bi].kind, CircuitBranchKind::Inductor { .. } | CircuitBranchKind::Junction { .. })
+        {
             continue;
         }
         let (u_c, v_c) = branch_endpoints[c_bi];
@@ -253,7 +267,10 @@ pub fn build_circuit_graph(spec: &CircuitSpec) -> Result<CircuitGraph, Error> {
                 inductive_only = false;
                 break;
             };
-            if matches!(spec.branches[e_idx].kind, CircuitBranchKind::Capacitor { .. }) {
+            if !matches!(
+                spec.branches[e_idx].kind,
+                CircuitBranchKind::Inductor { .. } | CircuitBranchKind::Junction { .. }
+            ) {
                 inductive_only = false;
                 break;
             }
@@ -300,22 +317,27 @@ pub fn build_circuit_graph(spec: &CircuitSpec) -> Result<CircuitGraph, Error> {
     }
 
     // Active nodal capacitance matrix C_nodal = W^T diag(c_br) W
-    let mut c_nodal_f = vec![vec![0.0_f64; n_act]; n_act];
-    for (bi, &cb) in c_br_f.iter().enumerate() {
-        if cb == 0.0 {
-            continue;
-        }
-        for i in 0..n_act {
-            let wi = w_nodes[bi][i] as f64;
-            if wi == 0.0 {
+    let assemble_nodal = |br_vals: &[f64]| -> Vec<Vec<f64>> {
+        let mut mat = vec![vec![0.0_f64; n_act]; n_act];
+        for (bi, &val) in br_vals.iter().enumerate() {
+            if val == 0.0 {
                 continue;
             }
-            for j in 0..n_act {
-                let wj = w_nodes[bi][j] as f64;
-                c_nodal_f[i][j] += cb * wi * wj;
+            for i in 0..n_act {
+                let wi = w_nodes[bi][i] as f64;
+                if wi == 0.0 {
+                    continue;
+                }
+                for j in 0..n_act {
+                    let wj = w_nodes[bi][j] as f64;
+                    mat[i][j] += val * wi * wj;
+                }
             }
         }
-    }
+        mat
+    };
+    let c_nodal_f = assemble_nodal(&c_br_f);
+    let g_nodal_s = assemble_nodal(&g_br_s);
 
     // Build branch external flux matrix B (n_br x n_loops)
     let n_loops = loops.len();
@@ -483,6 +505,8 @@ pub fn build_circuit_graph(spec: &CircuitSpec) -> Result<CircuitGraph, Error> {
         loops,
         junctions,
         c_nodal_f,
+        g_nodal_s,
+        g_br_s,
         l_nodal_inv_h,
         h_flux_hz,
         e_flux_const_hz,

@@ -13,9 +13,12 @@ use crate::circuit::ir::{
 };
 use crate::circuit::kron_op::KronSumOperator;
 use crate::circuit::transform::TransformedCircuit;
+use crate::epr::{E_CHARGE, PHI0, PLANCK_H};
+use femcore::linalg::csr::{c, C};
 use femcore::linalg::dense::Dense;
-use femcore::linalg::driver::svd_c64_dense;
+use femcore::linalg::driver::{dense_eigh, svd_c64_dense};
 use femcore::linalg::linop::LinearOperator;
+use femcore::linalg::prom::solve_dense_complex_multi;
 use femcore::linalg::scalar::{Scalar, C64};
 use femcore::linalg::sens::hungarian_rectangular;
 use femcore::linalg::vecops::dotc;
@@ -1047,6 +1050,474 @@ pub fn compute_spectral_derivatives(
     };
 
     Ok(DerivativeResult { param: param_label, de_dparam, d2e_dparam2, df01_dparam, d2f01_dparam2 })
+}
+
+/// Linearized bare-mode frequencies, pairwise couplings, modal linewidths, and dressed Purcell `T_1`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LinearDissipationSummary {
+    pub bare_freqs_hz: Vec<f64>,
+    pub g_matrix_hz: Vec<Vec<f64>>,
+    pub kappa_hz: Vec<f64>,
+    pub t1_purcell_s: Option<f64>,
+}
+
+fn invert_sym_pd_small(a: &[Vec<f64>], ctx: &str) -> Result<Vec<Vec<f64>>, Error> {
+    let n = a.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    // Jacobi diagonal equilibration makes mixed extended (O(1)) + periodic (O(1e-14 F)) blocks O(1)-conditioned.
+    let mut diag_inv_sqrt = vec![0.0_f64; n];
+    for i in 0..n {
+        let d = a[i][i];
+        if !d.is_finite() || d <= 0.0 {
+            return Err(Error::invalid(format!("{ctx} diagonal entry {i} must be positive finite, got {d:.3e}")));
+        }
+        diag_inv_sqrt[i] = 1.0 / d.sqrt();
+    }
+    let mut flat = Vec::with_capacity(n * n);
+    for i in 0..n {
+        for j in 0..n {
+            flat.push(0.5 * (a[i][j] + a[j][i]) * diag_inv_sqrt[i] * diag_inv_sqrt[j]);
+        }
+    }
+    let (eigs, vecs) = dense_eigh(&flat, n).map_err(Error::from_kernel)?;
+    let max_e = eigs.iter().copied().fold(0.0_f64, f64::max);
+    if max_e <= 0.0 || eigs[0] <= 1.0e-12 * max_e {
+        return Err(Error::invalid(format!("{ctx} normalized matrix is singular (min_eig={:.3e})", eigs[0])));
+    }
+    let mut inv = vec![vec![0.0_f64; n]; n];
+    for (k, &lam) in eigs.iter().enumerate() {
+        let il = 1.0 / lam;
+        for i in 0..n {
+            let vi = vecs[k][i] * diag_inv_sqrt[i];
+            for j in 0..n {
+                inv[i][j] += il * vi * vecs[k][j] * diag_inv_sqrt[j];
+            }
+        }
+    }
+    Ok(inv)
+}
+
+fn find_1d_bare_equilibrium(
+    e_l_ind_hz: f64,
+    terms: &[(f64, f64, &[(u32, f64)], f64)], // (ej1, phi_e, harmonics, coeff)
+    is_periodic: bool,
+) -> f64 {
+    let pot = |phi: f64| -> (f64, f64, f64) {
+        let mut v = 0.5 * e_l_ind_hz * phi * phi;
+        let mut dv = e_l_ind_hz * phi;
+        let mut d2v = e_l_ind_hz;
+        for &(ej1, phi_e, harms, c) in terms {
+            let th = c * phi + phi_e;
+            let mut add = |m: u32, ejm: f64| {
+                let mf = f64::from(m);
+                let ang = mf * th;
+                let s = ang.sin();
+                let cs = ang.cos();
+                v -= ejm * cs;
+                dv += ejm * mf * c * s;
+                d2v += ejm * mf * mf * c * c * cs;
+            };
+            if ej1 != 0.0 {
+                add(1, ej1);
+            }
+            for &(ord, ejm) in harms {
+                if ejm != 0.0 {
+                    add(ord, ejm);
+                }
+            }
+        }
+        (v, dv, d2v)
+    };
+    let (_, dv0, d2v0) = pot(0.0);
+    if dv0.abs() <= 1.0e-9 * d2v0.abs().max(1.0) && d2v0 > 0.0 {
+        return 0.0;
+    }
+    let span = if is_periodic { PI } else { 4.0 * PI };
+    let mut best_phi = 0.0;
+    let mut best_v = f64::INFINITY;
+    for i in 0..=128 {
+        let phi = -span + 2.0 * span * (i as f64) / 128.0;
+        let (v, _, _) = pot(phi);
+        if v < best_v {
+            best_v = v;
+            best_phi = phi;
+        }
+    }
+    let mut phi = best_phi;
+    for _ in 0..20 {
+        let (_, dv, d2v) = pot(phi);
+        if dv.abs() <= 1.0e-12 * d2v.abs().max(1.0) {
+            break;
+        }
+        if d2v > 1.0e-12 {
+            phi -= (dv / d2v).clamp(-0.5, 0.5);
+        } else {
+            break;
+        }
+    }
+    phi
+}
+
+struct BareMode1dSolution {
+    f01_hz: f64,
+    n01: f64,
+    phi01: f64,
+    phi_eq: f64,
+}
+
+fn solve_1d_bare_mode(
+    tc: &TransformedCircuit,
+    mode_idx: usize,
+    e_c_hz: f64,
+    e_l_ind_hz: f64,
+    phi0_scale: f64,
+) -> Result<BareMode1dSolution, Error> {
+    if tc.summary.has_gyrators && mode_idx < tc.n_extended {
+        let f01 = tc.extended_freqs_hz[mode_idx];
+        let phi01 = 2.0_f64.sqrt() * tc.extended_zpf[mode_idx];
+        let n01 = if phi01 > 1.0e-30 { 0.5 / phi01 } else { 0.0 };
+        return Ok(BareMode1dSolution { f01_hz: f01, n01, phi01, phi_eq: 0.0 });
+    }
+
+    let lm = &tc.linear_model;
+    let jjs: Vec<(f64, f64, &[(u32, f64)], f64)> = lm
+        .jj_bare
+        .iter()
+        .filter_map(|jj| {
+            let c = jj.coeff_bare.get(mode_idx).copied().unwrap_or(0.0);
+            if c.abs() > 1.0e-12 {
+                Some((jj.e_j_hz, jj.phi_e_rad, jj.harmonics.as_slice(), c))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if jjs.is_empty() {
+        let f01 = (8.0 * e_c_hz * e_l_ind_hz.max(0.0)).sqrt();
+        let (n01, phi01) = if f01 > 0.0 && e_c_hz > 0.0 {
+            let e_l = e_l_ind_hz.max(1.0e-30);
+            ((e_l / (32.0 * e_c_hz)).powf(0.25), (2.0 * e_c_hz / e_l).powf(0.25))
+        } else {
+            (0.0, 0.0)
+        };
+        return Ok(BareMode1dSolution { f01_hz: f01, n01, phi01, phi_eq: 0.0 });
+    }
+
+    let is_periodic = mode_idx >= tc.n_extended;
+    let phi_eq = find_1d_bare_equilibrium(e_l_ind_hz, &jjs, is_periodic);
+    let all_int_c = jjs.iter().all(|&(_, _, _, c)| (c - c.round()).abs() < 1.0e-9);
+
+    if is_periodic && e_l_ind_hz.abs() <= 1.0e-15 && all_int_c {
+        let n_cut: isize = 16;
+        let dim = (2 * n_cut + 1) as usize;
+        let p_idx = mode_idx - tc.n_extended;
+        let n_g = tc.n_g_per.get(p_idx).copied().unwrap_or(0.0);
+        let mut h = Dense::<C64>::zeros(dim, dim);
+        let mut n_diag = Vec::with_capacity(dim);
+        for (i, k) in (-n_cut..=n_cut).enumerate() {
+            let nk = (k as f64) - n_g;
+            n_diag.push(nk);
+            h[(i, i)] = C64::new(4.0 * e_c_hz * nk * nk, 0.0);
+        }
+        for &(ej1, phi_e, harms, c) in &jjs {
+            let c_int = c.round() as isize;
+            let mut add_cos = |ord: u32, ejm: f64| {
+                let shift = (ord as isize) * c_int;
+                let ang = f64::from(ord) * phi_e;
+                // -0.5 * E_J * (e^{+i phi_e} |k><k-shift| + e^{-i phi_e} |k-shift><k|)
+                let w = C64::new(-0.5 * ejm * ang.cos(), -0.5 * ejm * ang.sin());
+                for i in 0..dim {
+                    let k = -n_cut + (i as isize);
+                    let kp = k - shift;
+                    if kp >= -n_cut && kp <= n_cut {
+                        let j = (kp + n_cut) as usize;
+                        h[(i, j)] += w;
+                        h[(j, i)] += w.conj();
+                    }
+                }
+            };
+            if ej1 != 0.0 {
+                add_cos(1, ej1);
+            }
+            for &(ord, ejm) in harms {
+                if ejm != 0.0 {
+                    add_cos(ord, ejm);
+                }
+            }
+        }
+        let (evals, evecs_dense) = scaled_hermitian_eig(&h)?;
+        let f01 = (evals[1] - evals[0]).max(0.0);
+        let mut n01_c = C64::ZERO;
+        for (i, &nk) in n_diag.iter().enumerate() {
+            n01_c += evecs_dense[(i, 1)].conj() * evecs_dense[(i, 0)] * nk;
+        }
+        let n01 = n01_c.norm();
+        let phi01 = if f01 > 1.0e-12 { (8.0 * e_c_hz * n01 / f01).abs() } else { 0.0 };
+        let _ = phi0_scale;
+        return Ok(BareMode1dSolution { f01_hz: f01, n01, phi01, phi_eq });
+    }
+
+    // General extended / fluxonium / multi-harmonic 1D potential via HO DVR
+    let mut e_l_lin = e_l_ind_hz;
+    for &(ej1, phi_e, harms, c) in &jjs {
+        let th = c * phi_eq + phi_e;
+        if ej1 != 0.0 {
+            e_l_lin += ej1 * c * c * th.cos();
+        }
+        for &(ord, ejm) in harms {
+            if ejm != 0.0 {
+                let mf = f64::from(ord);
+                e_l_lin += ejm * mf * mf * c * c * (mf * th).cos();
+            }
+        }
+    }
+    let e_l_ho = e_l_lin.abs().max(1.0e-3 * e_c_hz).max(1.0);
+    let dim = 35usize;
+    let x_zpf = (2.0 * e_c_hz / e_l_ho).powf(0.25);
+    let p_zpf = 0.5 / x_zpf;
+    let mut x_mat = vec![0.0_f64; dim * dim];
+    for n in 0..(dim - 1) {
+        let val = x_zpf * ((n + 1) as f64).sqrt();
+        x_mat[n * dim + (n + 1)] = val;
+        x_mat[(n + 1) * dim + n] = val;
+    }
+    let (x_grid, q_vecs) = dense_eigh(&x_mat, dim).map_err(Error::from_kernel)?;
+    let mut h_flat = vec![0.0_f64; dim * dim];
+    // Kinetic operator 4 E_C n^2 in HO basis: n = -i p_zpf (a - a^dag), so n^2 couples n <-> n and n <-> n+/-2
+    for n in 0..dim {
+        let diag_n = 4.0 * e_c_hz * p_zpf * p_zpf * ((2 * n + 1) as f64);
+        h_flat[n * dim + n] += diag_n;
+        if n + 2 < dim {
+            let off = -4.0 * e_c_hz * p_zpf * p_zpf * (((n + 1) * (n + 2)) as f64).sqrt();
+            h_flat[n * dim + (n + 2)] += off;
+            h_flat[(n + 2) * dim + n] += off;
+        }
+    }
+    // Transform potential V(phi_eq + x_k) from DVR grid back into HO basis
+    for (k, &xk) in x_grid.iter().enumerate() {
+        let phi = phi_eq + xk;
+        let mut vk = 0.5 * e_l_ind_hz * phi * phi;
+        for &(ej1, phi_e, harms, c) in &jjs {
+            let th = c * phi + phi_e;
+            if ej1 != 0.0 {
+                vk -= ej1 * th.cos();
+            }
+            for &(ord, ejm) in harms {
+                if ejm != 0.0 {
+                    vk -= ejm * (f64::from(ord) * th).cos();
+                }
+            }
+        }
+        for i in 0..dim {
+            let qi = q_vecs[k][i];
+            for j in 0..dim {
+                h_flat[i * dim + j] += vk * qi * q_vecs[k][j];
+            }
+        }
+    }
+    let scale_h = h_flat.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+    let h_sc: Vec<f64> = h_flat.iter().map(|&v| v / scale_h).collect();
+    let (evals_sc, evecs) = dense_eigh(&h_sc, dim).map_err(Error::from_kernel)?;
+    let f01 = ((evals_sc[1] - evals_sc[0]) * scale_h).max(0.0);
+    let mut phi01_acc = 0.0_f64;
+    let mut n01_im = 0.0_f64;
+    for n in 0..(dim - 1) {
+        let sq = ((n + 1) as f64).sqrt();
+        phi01_acc += x_zpf * sq * (evecs[1][n] * evecs[0][n + 1] + evecs[1][n + 1] * evecs[0][n]);
+        n01_im += p_zpf * sq * (evecs[1][n + 1] * evecs[0][n] - evecs[1][n] * evecs[0][n + 1]);
+    }
+    Ok(BareMode1dSolution { f01_hz: f01, n01: n01_im.abs(), phi01: phi01_acc.abs(), phi_eq })
+}
+
+fn compute_effective_conductance_at_omega(tc: &TransformedCircuit, omega_rad_s: f64) -> Option<Vec<Vec<f64>>> {
+    let lm = &tc.linear_model;
+    let n_ep = lm.r_ep.len();
+    let n_free = lm.n_free;
+    if n_free == 0 {
+        return Some(lm.g_eff_s.clone());
+    }
+    let has_free_g = (0..(n_ep + n_free))
+        .any(|i| (n_ep..(n_ep + n_free)).any(|j| lm.g_epf_s[i][j].abs() > 1.0e-30 || lm.g_epf_s[j][i].abs() > 1.0e-30));
+    if !has_free_g {
+        return Some(lm.g_eff_s.clone());
+    }
+    let omega = omega_rad_s.max(1.0);
+    let mut y_ff = Vec::with_capacity(n_free * n_free);
+    for a in 0..n_free {
+        for b in 0..n_free {
+            y_ff.push(c(lm.g_epf_s[n_ep + a][n_ep + b], omega * lm.c_epf_f[n_ep + a][n_ep + b]));
+        }
+    }
+    let rhs_cols: Vec<Vec<C>> = (0..n_ep)
+        .map(|col| (0..n_free).map(|a| c(lm.g_epf_s[n_ep + a][col], omega * lm.c_epf_f[n_ep + a][col])).collect())
+        .collect();
+    let sol_cols = solve_dense_complex_multi(&y_ff, &rhs_cols, n_free)?;
+    let mut g_ep = vec![vec![0.0_f64; n_ep]; n_ep];
+    for i in 0..n_ep {
+        for j in 0..n_ep {
+            let mut corr = 0.0_f64;
+            for a in 0..n_free {
+                let y_ia = c(lm.g_epf_s[i][n_ep + a], omega * lm.c_epf_f[i][n_ep + a]);
+                corr += (y_ia * sol_cols[j][a]).re;
+            }
+            g_ep[i][j] = lm.g_epf_s[i][j] - corr;
+        }
+    }
+    let n_modes = lm.c_eff_f.len();
+    let mut g_eff = vec![vec![0.0_f64; n_modes]; n_modes];
+    for j in 0..n_modes {
+        let mr: Vec<f64> = (0..n_ep).map(|a| (0..n_ep).map(|b| g_ep[a][b] * lm.r_ep[b][j]).sum()).collect();
+        for i in 0..n_modes {
+            g_eff[i][j] = (0..n_ep).map(|a| lm.r_ep[a][i] * mr[a]).sum();
+        }
+    }
+    Some(g_eff)
+}
+
+/// Computes bare subsystem frequencies, pairwise capacitive+inductive couplings `g_matrix_hz`,
+/// linearized modal linewidths `kappa_hz = diag(C_eff^{-1} G_eff) / (2 pi)`, and dressed
+/// Purcell relaxation `t1_purcell_s` matching `gamma_P = sum_m kappa_rad[m] * |U_{m,q}|^2`.
+pub fn analyze_bare_and_dissipation(
+    tc: &TransformedCircuit,
+    spectrum: &SpectralSummary,
+) -> Result<LinearDissipationSummary, Error> {
+    let n_modes = tc.n_extended + tc.n_periodic;
+    if n_modes == 0 {
+        return Ok(LinearDissipationSummary::default());
+    }
+    let lm = &tc.linear_model;
+    let ec_scale = (E_CHARGE * E_CHARGE) / (2.0 * PLANCK_H);
+    let phi0_2pi = PHI0 / (2.0 * PI);
+    let jj_scale = (phi0_2pi * phi0_2pi) / PLANCK_H;
+
+    // Faddeev–Jackiw symplectic reduction mixes (x, p) coordinates in phase space so configuration-space
+    // projection `w_e` alone can be rank-deficient; use extended FJ frequencies + periodic C_pp modes directly.
+    if tc.summary.has_gyrators {
+        let mut bare_freqs_hz = tc.extended_freqs_hz.clone();
+        let c_pp_inv = invert_sym_pd_small(&tc.c_pp_f, "periodic capacitance C_pp")?;
+        for (p, c_row) in c_pp_inv.iter().enumerate().take(tc.n_periodic) {
+            let m = tc.n_extended + p;
+            let e_c_m = ec_scale * c_row[p];
+            let e_l_ind_m = lm.k_ind_inv_h[m][m] * jj_scale;
+            let sol = solve_1d_bare_mode(tc, m, e_c_m, e_l_ind_m, phi0_2pi)?;
+            bare_freqs_hz.push(sol.f01_hz);
+        }
+        return Ok(LinearDissipationSummary {
+            bare_freqs_hz,
+            g_matrix_hz: vec![vec![0.0; n_modes]; n_modes],
+            kappa_hz: vec![0.0; n_modes],
+            t1_purcell_s: None,
+        });
+    }
+
+    let c_inv = invert_sym_pd_small(&lm.c_eff_f, "bare modal capacitance C_eff")?;
+
+    let mut bare_freqs_hz = Vec::with_capacity(n_modes);
+    let mut n01 = Vec::with_capacity(n_modes);
+    let mut phi01 = Vec::with_capacity(n_modes);
+    let mut phi_eq = Vec::with_capacity(n_modes);
+    for m in 0..n_modes {
+        let e_c_m = ec_scale * c_inv[m][m];
+        let e_l_ind_m = lm.k_ind_inv_h[m][m] * jj_scale;
+        let sol = solve_1d_bare_mode(tc, m, e_c_m, e_l_ind_m, phi0_2pi)?;
+        bare_freqs_hz.push(sol.f01_hz);
+        n01.push(sol.n01);
+        phi01.push(sol.phi01);
+        phi_eq.push(sol.phi_eq);
+    }
+
+    let mut e_l_lin = vec![vec![0.0_f64; n_modes]; n_modes];
+    for a in 0..n_modes {
+        for b in 0..n_modes {
+            e_l_lin[a][b] = lm.k_ind_inv_h[a][b] * jj_scale;
+        }
+    }
+    for jj in &lm.jj_bare {
+        let mut phi_j = jj.phi_e_rad;
+        for (a, &ca) in jj.coeff_bare.iter().enumerate() {
+            phi_j += ca * phi_eq[a];
+        }
+        let mut ej_lin = 0.0_f64;
+        if jj.e_j_hz != 0.0 {
+            ej_lin += jj.e_j_hz * phi_j.cos();
+        }
+        for &(ord, ejm) in &jj.harmonics {
+            let mf = f64::from(ord);
+            ej_lin += ejm * mf * mf * (mf * phi_j).cos();
+        }
+        for a in 0..n_modes {
+            let ca = jj.coeff_bare[a];
+            if ca == 0.0 {
+                continue;
+            }
+            for b in 0..n_modes {
+                e_l_lin[a][b] += ej_lin * ca * jj.coeff_bare[b];
+            }
+        }
+    }
+
+    let mut g_matrix_hz = vec![vec![0.0_f64; n_modes]; n_modes];
+    for a in 0..n_modes {
+        for b in (a + 1)..n_modes {
+            let e_c_ab = ec_scale * c_inv[a][b];
+            let g_ab = 8.0 * e_c_ab * n01[a] * n01[b] + e_l_lin[a][b] * phi01[a] * phi01[b];
+            g_matrix_hz[a][b] = g_ab;
+            g_matrix_hz[b][a] = g_ab;
+        }
+    }
+
+    let mut kappa_hz = Vec::with_capacity(n_modes);
+    for m in 0..n_modes {
+        let g_eff = compute_effective_conductance_at_omega(tc, 2.0 * PI * bare_freqs_hz[m].max(1.0))
+            .unwrap_or_else(|| lm.g_eff_s.clone());
+        let gamma_m: f64 = (0..n_modes).map(|b| c_inv[m][b] * g_eff[b][m]).sum();
+        kappa_hz.push((gamma_m / (2.0 * PI)).max(0.0));
+    }
+
+    let mut q_candidates: Vec<(usize, f64, f64)> = Vec::new();
+    for (m, &kappa_m) in kappa_hz.iter().enumerate() {
+        let alpha_abs = spectrum.alpha_hz.get(m).copied().unwrap_or(0.0).abs();
+        let has_jj = lm.jj_bare.iter().any(|jj| jj.coeff_bare.get(m).copied().unwrap_or(0.0).abs() > 1.0e-9);
+        if alpha_abs > 1.0e4 || m >= tc.n_extended || has_jj {
+            q_candidates.push((m, kappa_m, -alpha_abs));
+        }
+    }
+    let has_dissipation = kappa_hz.iter().any(|&k| k > 1.0e-18);
+    let t1_purcell_s = if !has_dissipation || q_candidates.is_empty() {
+        None
+    } else {
+        q_candidates.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+        let q_idx = q_candidates[0].0;
+        let mut h_rwa = vec![0.0_f64; n_modes * n_modes];
+        for a in 0..n_modes {
+            h_rwa[a * n_modes + a] = bare_freqs_hz[a];
+            for b in (a + 1)..n_modes {
+                let g = g_matrix_hz[a][b];
+                h_rwa[a * n_modes + b] = g;
+                h_rwa[b * n_modes + a] = g;
+            }
+        }
+        let scale_rwa = h_rwa.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+        let h_rwa_sc: Vec<f64> = h_rwa.iter().map(|&v| v / scale_rwa).collect();
+        let (_, rwa_evecs) = dense_eigh(&h_rwa_sc, n_modes).map_err(Error::from_kernel)?;
+        let (k_q, _) = rwa_evecs
+            .iter()
+            .enumerate()
+            .max_by(|(_, va), (_, vb)| (va[q_idx] * va[q_idx]).total_cmp(&(vb[q_idx] * vb[q_idx])))
+            .ok_or_else(|| Error::invalid("empty eigenbasis in Purcell hybridization"))?;
+        let gamma_p_rad_s: f64 =
+            (0..n_modes).map(|m| 2.0 * PI * kappa_hz[m] * rwa_evecs[k_q][m] * rwa_evecs[k_q][m]).sum();
+        if gamma_p_rad_s > 1.0e-30 && gamma_p_rad_s.is_finite() {
+            Some(1.0 / gamma_p_rad_s)
+        } else {
+            None
+        }
+    };
+
+    Ok(LinearDissipationSummary { bare_freqs_hz, g_matrix_hz, kappa_hz, t1_purcell_s })
 }
 
 #[cfg(test)]

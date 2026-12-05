@@ -65,6 +65,30 @@ pub struct TransformSummary {
     pub symplectic_err: f64,
 }
 
+/// Reduced unsheared bare-mode linear model `(C_eff, G_eff, K_ind, JJ coeff)` for computing
+/// bare frequencies, couplings, modal linewidths, and Purcell relaxation.
+#[derive(Clone, Debug, Default)]
+pub struct BareJunctionTerm {
+    pub e_j_hz: f64,
+    pub phi_e_rad: f64,
+    pub harmonics: Vec<(u32, f64)>,
+    pub coeff_bare: Vec<f64>,
+}
+
+/// Reduced unsheared `(e_decoupled | p)` capacitance, conductance, inductance, and optional
+/// free-capacitive Schur blocks for AC Norton damping.
+#[derive(Clone, Debug, Default)]
+pub struct LinearModalMatrices {
+    pub c_eff_f: Vec<Vec<f64>>,
+    pub g_eff_s: Vec<Vec<f64>>,
+    pub k_ind_inv_h: Vec<Vec<f64>>,
+    pub jj_bare: Vec<BareJunctionTerm>,
+    pub c_epf_f: Vec<Vec<f64>>,
+    pub g_epf_s: Vec<Vec<f64>>,
+    pub r_ep: Vec<Vec<f64>>,
+    pub n_free: usize,
+}
+
 /// Complete diagonalized-kinetic / decoupled-extended circuit representation ready for IR & basis assembly.
 #[derive(Clone, Debug)]
 pub struct TransformedCircuit {
@@ -97,6 +121,72 @@ pub struct TransformedCircuit {
     pub u_act_to_ep: Vec<Vec<i128>>,
     /// Eigenvector transform `W_e` (`n_e x n_e`) mapping sheared extended fluxes to normalized HO coordinates.
     pub w_e: Vec<Vec<f64>>,
+    /// Linearized bare-mode capacitance, shunt conductance, inductive stiffness, and junction coefficients.
+    pub linear_model: LinearModalMatrices,
+}
+
+fn cong_transform_rect(m: &[Vec<f64>], r: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let nr = r.len();
+    let nc = r.first().map_or(0, Vec::len);
+    let mut out = vec![vec![0.0_f64; nc]; nc];
+    if nr == 0 || nc == 0 {
+        return out;
+    }
+    for j in 0..nc {
+        let mr_j: Vec<f64> = (0..nr).map(|a| (0..nr).map(|b| m[a][b] * r[b][j]).sum()).collect();
+        for i in 0..nc {
+            out[i][j] = (0..nr).map(|a| r[a][i] * mr_j[a]).sum();
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_linear_modal_matrices(
+    c_epf_f: Vec<Vec<f64>>,
+    c_ep: &[Vec<f64>],
+    g_epf_s: Vec<Vec<f64>>,
+    l_inv_epf: &[Vec<f64>],
+    w_e: &[Vec<f64>],
+    n_e_pre: usize,
+    n_extended: usize,
+    n_periodic: usize,
+    n_free: usize,
+    graph_junctions: &[crate::circuit::graph::JunctionTerm],
+    jj_ep_coeffs: &[(Vec<f64>, Vec<i64>)],
+) -> LinearModalMatrices {
+    let n_ep_pre = n_e_pre + n_periodic;
+    let n_modes = n_extended + n_periodic;
+    let mut r_ep = vec![vec![0.0_f64; n_modes]; n_ep_pre];
+    for e in 0..n_e_pre {
+        for alpha in 0..n_extended {
+            r_ep[e][alpha] = w_e[e][alpha];
+        }
+    }
+    for p in 0..n_periodic {
+        r_ep[n_e_pre + p][n_extended + p] = 1.0;
+    }
+    let g_ep: Vec<Vec<f64>> = (0..n_ep_pre).map(|i| g_epf_s[i][..n_ep_pre].to_vec()).collect();
+    let l_inv_ep: Vec<Vec<f64>> = (0..n_ep_pre).map(|i| l_inv_epf[i][..n_ep_pre].to_vec()).collect();
+    let c_eff_f = cong_transform_rect(c_ep, &r_ep);
+    let g_eff_s = cong_transform_rect(&g_ep, &r_ep);
+    let k_ind_inv_h = cong_transform_rect(&l_inv_ep, &r_ep);
+    let jj_bare = graph_junctions
+        .iter()
+        .zip(jj_ep_coeffs)
+        .map(|(jj, (ce, cp))| {
+            let mut coeff_bare = Vec::with_capacity(n_modes);
+            for alpha in 0..n_extended {
+                let s: f64 = (0..n_e_pre).map(|e| ce[e] * w_e[e][alpha]).sum();
+                coeff_bare.push(s);
+            }
+            for &c in cp {
+                coeff_bare.push(c as f64);
+            }
+            BareJunctionTerm { e_j_hz: 0.0, phi_e_rad: jj.phi_e_rad, harmonics: jj.harmonics.clone(), coeff_bare }
+        })
+        .collect();
+    LinearModalMatrices { c_eff_f, g_eff_s, k_ind_inv_h, jj_bare, c_epf_f, g_epf_s, r_ep, n_free }
 }
 
 fn invert_sym_pd(a: &[Vec<f64>], ctx: &str) -> Result<Vec<Vec<f64>>, Error> {
@@ -412,6 +502,7 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
 
     let c_k = transform_sym(&graph.c_nodal_f, &u_kern);
     let c_active: Vec<Vec<f64>> = (0..n_cap_act).map(|i| c_k[i][..n_cap_act].to_vec()).collect();
+    let g_k = transform_sym(&graph.g_nodal_s, &u_kern);
     let l_inv_k = transform_sym(&graph.l_nodal_inv_h, &u_kern);
 
     let mut h_k = vec![0.0_f64; n_act];
@@ -425,7 +516,7 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
     let phi0_2pi = PHI0 / (2.0 * PI);
     let e_l_scale_hz_h = (phi0_2pi * phi0_2pi) / PLANCK_H;
     let mut e_flux_const_hz = graph.e_flux_const_hz;
-    if n_frozen > 0 {
+    let g_active = if n_frozen > 0 {
         let l_ff: Vec<Vec<f64>> = (0..n_frozen).map(|i| l_inv_k[n_cap_act + i][n_cap_act..n_act].to_vec()).collect();
         let l_ff_inv = invert_sym_pd(&l_ff, "frozen inductive submatrix")?;
         for i in 0..n_cap_act {
@@ -440,7 +531,22 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
                 e_flux_const_hz -= 0.5 * h_k[n_cap_act + a] * l_ff_inv[a][b] * h_k[n_cap_act + b] / e_l_scale_hz_h;
             }
         }
-    }
+        let p_kern: Vec<Vec<f64>> = (0..n_act)
+            .map(|r| {
+                if r < n_cap_act {
+                    (0..n_cap_act).map(|c| if r == c { 1.0 } else { 0.0 }).collect()
+                } else {
+                    let f = r - n_cap_act;
+                    (0..n_cap_act)
+                        .map(|c| -(0..n_frozen).map(|b| l_ff_inv[f][b] * l_inv_k[n_cap_act + b][c]).sum::<f64>())
+                        .collect()
+                }
+            })
+            .collect();
+        cong_transform_rect(&g_k, &p_kern)
+    } else {
+        g_k
+    };
 
     // Active inductor & junction matrices under u_kern[:, 0..n_cap_act]
     let m_ind_act: Vec<Vec<i128>> = graph
@@ -550,6 +656,7 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
 
     // Apply U_act_to_ep (and Routhian/Schur eliminate free capacitive coordinates `n_free`)
     let c_epf = transform_sym(&c_active, &u_act_to_ep);
+    let g_epf = transform_sym(&g_active, &u_act_to_ep);
     let n_ep = n_extended + n_periodic;
     let c_ep = schur_complement_rows(&c_epf, n_ep, n_free)?;
     let l_inv_epf = transform_sym(&l_inv_act, &u_act_to_ep);
@@ -684,6 +791,7 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
 
     // Transform all Josephson junctions into (xi_e, tilde_theta_p)
     let mut junctions = Vec::with_capacity(graph.junctions.len());
+    let mut jj_ep_coeffs = Vec::with_capacity(graph.junctions.len());
     for (ji, jj) in graph.junctions.iter().enumerate() {
         let c_e_pre: Vec<f64> = (0..n_extended)
             .map(|e| (0..n_cap_act).map(|r| (m_jj_act[ji][r] as f64) * (u_act_to_ep[r][e] as f64)).sum())
@@ -700,6 +808,7 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
             .collect();
         let coeff_ext: Vec<f64> =
             (0..n_extended).map(|alpha| (0..n_extended).map(|i| tilde_c_e[i] * w_e[i][alpha]).sum()).collect();
+        jj_ep_coeffs.push((c_e_pre, coeff_per.clone()));
         junctions.push(TransformedJunction {
             name: jj.name.clone(),
             phi_e_rad: jj.phi_e_rad,
@@ -710,6 +819,19 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
             raw_edge_node: jj.edge_vec.clone(),
         });
     }
+    let linear_model = build_linear_modal_matrices(
+        c_epf,
+        &c_ep,
+        g_epf,
+        &l_inv_epf,
+        &w_e,
+        n_extended,
+        n_extended,
+        n_periodic,
+        n_free,
+        &graph.junctions,
+        &jj_ep_coeffs,
+    );
 
     let max_periodic_jj_weight = junctions.iter().flat_map(|j| j.coeff_per.iter()).map(|&c| c.abs()).max().unwrap_or(0);
 
@@ -753,6 +875,7 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
         c_pe_f: c_pe,
         u_act_to_ep,
         w_e,
+        linear_model,
     })
 }
 
@@ -864,6 +987,7 @@ fn transform_circuit_gyrator(
     };
 
     let c_epf = transform_mat(&graph.c_nodal_f, &u_act_to_ep);
+    let g_epf = transform_mat(&graph.g_nodal_s, &u_act_to_ep);
     let n_ep_pre = n_e_pre + n_periodic;
     let c_ep = schur_complement_rows(&c_epf, n_ep_pre, n_free)?;
     let l_inv_epf = transform_mat(&graph.l_nodal_inv_h, &u_act_to_ep);
@@ -953,6 +1077,7 @@ fn transform_circuit_gyrator(
     }
 
     let mut junctions = Vec::with_capacity(graph.junctions.len());
+    let mut jj_ep_coeffs = Vec::with_capacity(graph.junctions.len());
     for (ji, jj) in graph.junctions.iter().enumerate() {
         let c_e_pre: Vec<f64> = (0..n_e_pre)
             .map(|e| (0..n_act).map(|r| (m_jj_act[ji][r] as f64) * (u_act_to_ep[r][e] as f64)).sum())
@@ -979,6 +1104,7 @@ fn transform_circuit_gyrator(
                 raw_wb * (sqrt2 * extended_zpf[alpha]) / phi0_2pi
             })
             .collect();
+        jj_ep_coeffs.push((c_e_pre, coeff_per.clone()));
         junctions.push(TransformedJunction {
             name: jj.name.clone(),
             phi_e_rad: jj.phi_e_rad + delta_shift_rad,
@@ -989,6 +1115,19 @@ fn transform_circuit_gyrator(
             raw_edge_node: jj.edge_vec.clone(),
         });
     }
+    let linear_model = build_linear_modal_matrices(
+        c_epf,
+        &c_ep,
+        g_epf,
+        &l_inv_epf,
+        &w_e,
+        n_e_pre,
+        n_extended,
+        n_periodic,
+        n_free,
+        &graph.junctions,
+        &jj_ep_coeffs,
+    );
 
     let max_periodic_jj_weight = junctions.iter().flat_map(|j| j.coeff_per.iter()).map(|&c| c.abs()).max().unwrap_or(0);
     let n_ep = n_extended + n_periodic;
@@ -1032,6 +1171,7 @@ fn transform_circuit_gyrator(
         c_pe_f: c_pe,
         u_act_to_ep,
         w_e,
+        linear_model,
     })
 }
 

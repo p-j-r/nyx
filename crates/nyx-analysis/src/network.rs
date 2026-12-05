@@ -21,7 +21,10 @@
 
 use crate::bode_fano_core::{bode_fano_from_driven_port, BodeFanoReport, BodeFanoRequest};
 use crate::circuit::bode_fano::compute_bode_fano_bounds;
-use crate::epr::{assemble_rom_damping, is_nonlinear_port, jj_inv_l_tot, resolve_ports_with_overrides, C0, EPS0, MU0};
+use crate::epr::{
+    assemble_rom_damping, is_nonlinear_port, jj_flux_scale, jj_inv_l_tot, resolve_ports_with_overrides, C0, EPS0,
+    E_CHARGE, MU0, PLANCK_H,
+};
 use crate::passivity::scaled_hermitian_eig;
 use crate::Analysis;
 use femcore::linalg::dense::{schur, solve_small, Dense};
@@ -66,11 +69,13 @@ pub struct BbqMode {
     pub t1_purcell_s: f64,
     pub foster_zero_residual_s: f64,
     pub foster_zero_rel_residual: f64,
+    pub nu_hz: Option<f64>,
+    pub alpha_hz: Option<f64>,
 }
 
 impl BbqMode {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "port": self.port,
             "f_m_Hz": self.f_m_hz,
             "C_Sigma_F": self.c_sigma_f,
@@ -80,6 +85,51 @@ impl BbqMode {
             "t1_purcell_s": self.t1_purcell_s,
             "foster_zero_residual_S": self.foster_zero_residual_s,
             "foster_zero_rel_residual": self.foster_zero_rel_residual,
+        });
+        if let Some(nu) = self.nu_hz {
+            obj["nu_Hz"] = json!(nu);
+        }
+        if let Some(alpha) = self.alpha_hz {
+            obj["alpha_Hz"] = json!(alpha);
+        }
+        obj
+    }
+}
+
+/// Nigg Black-Box Quantization (PRL 108, 240502 (2012)) report from tabulated 1-port admittance `Y(w)` or `.s1p`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabulatedBbqReport {
+    pub port: String,
+    pub e_j_hz: Option<f64>,
+    pub l_j_h: Option<f64>,
+    pub modes: Vec<BbqMode>,
+    pub f_m_hz: Vec<f64>,
+    pub c_sigma_f: Vec<f64>,
+    pub l_eff_h: Vec<f64>,
+    pub kappa_hz: Vec<f64>,
+    pub q_m: Vec<f64>,
+    pub t1_purcell_s: Vec<f64>,
+    pub nu_hz: Vec<f64>,
+    pub alpha_hz: Vec<f64>,
+    pub chi_matrix_hz: Vec<Vec<f64>>,
+}
+
+impl TabulatedBbqReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "port": self.port,
+            "e_j_Hz": self.e_j_hz,
+            "l_j_H": self.l_j_h,
+            "modes": self.modes.iter().map(BbqMode::to_json).collect::<Vec<_>>(),
+            "f_m_Hz": self.f_m_hz,
+            "C_Sigma_F": self.c_sigma_f,
+            "L_eff_H": self.l_eff_h,
+            "kappa_Hz": self.kappa_hz,
+            "q_m": self.q_m,
+            "t1_purcell_s": self.t1_purcell_s,
+            "nu_Hz": self.nu_hz,
+            "alpha_Hz": self.alpha_hz,
+            "chi_matrix_Hz": self.chi_matrix_hz,
         })
     }
 }
@@ -177,6 +227,9 @@ pub struct NetworkReport {
     pub y_matrix: Vec<Vec<Vec<[f64; 2]>>>,
     pub qep_modes: Vec<QepMode>,
     pub bbq_modes: Vec<BbqMode>,
+    pub nu_hz: Vec<f64>,
+    pub alpha_hz: Vec<f64>,
+    pub chi_matrix_hz: Vec<Vec<f64>>,
     pub max_foster_zero_residual_s: Option<f64>,
     pub s21_fit: Option<S21CircleFit>,
     pub wigner_smith: Option<WignerSmithReport>,
@@ -199,6 +252,15 @@ impl NetworkReport {
             "bbq_modes": self.bbq_modes.iter().map(BbqMode::to_json).collect::<Vec<_>>(),
             "elapsed_s": self.elapsed_s,
         });
+        if !self.nu_hz.is_empty() {
+            obj["nu_Hz"] = json!(self.nu_hz);
+        }
+        if !self.alpha_hz.is_empty() {
+            obj["alpha_Hz"] = json!(self.alpha_hz);
+        }
+        if !self.chi_matrix_hz.is_empty() {
+            obj["chi_matrix_Hz"] = json!(self.chi_matrix_hz);
+        }
         if let Some(res) = self.max_foster_zero_residual_s {
             obj["max_foster_zero_residual_S"] = json!(res);
         }
@@ -291,6 +353,15 @@ struct NetworkParams {
     resonator_branch: ResonatorBranch,
     has_explicit_branch: bool,
     freqs_hz: Option<Vec<f64>>,
+    y_re: Option<Vec<f64>>,
+    y_im: Option<Vec<f64>>,
+    touchstone_input: Option<String>,
+    z0_ohm_override: Option<f64>,
+    e_j_hz: Option<f64>,
+    l_j_h: Option<f64>,
+    c_j_f: f64,
+    shunt_jj: bool,
+    port_name: Option<String>,
     touchstone_format: Option<TouchstoneFormat>,
     wigner_smith: bool,
     bode_fano: Option<BodeFanoRequest>,
@@ -307,6 +378,15 @@ impl NetworkParams {
                 resonator_branch: ResonatorBranch::Hanger,
                 has_explicit_branch: false,
                 freqs_hz: None,
+                y_re: None,
+                y_im: None,
+                touchstone_input: None,
+                z0_ohm_override: None,
+                e_j_hz: None,
+                l_j_h: None,
+                c_j_f: 0.0,
+                shunt_jj: false,
+                port_name: None,
                 touchstone_format: None,
                 wigner_smith: false,
                 bode_fano: None,
@@ -438,6 +518,94 @@ impl NetworkParams {
             _ => return Err(Error::invalid("macromodel must be a JSON object or boolean")),
         };
 
+        let parse_finite_vec = |key: &str| -> Result<Option<Vec<f64>>, Error> {
+            match map.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (i, v) in arr.iter().enumerate() {
+                        let x = v
+                            .as_f64()
+                            .filter(|x| x.is_finite())
+                            .ok_or_else(|| Error::invalid(format!("{key}[{i}] must be a finite number")))?;
+                        out.push(x);
+                    }
+                    Ok(Some(out))
+                }
+                _ => Err(Error::invalid(format!("{key} must be an array of finite numbers"))),
+            }
+        };
+
+        let (mut y_re, mut y_im) = (parse_finite_vec("y_re")?, parse_finite_vec("y_im")?);
+        if y_re.is_none() && y_im.is_none() {
+            if let Some(arr) = map.get("y").filter(|v| !v.is_null()).and_then(Value::as_array) {
+                let mut re = Vec::with_capacity(arr.len());
+                let mut im = Vec::with_capacity(arr.len());
+                for (i, v) in arr.iter().enumerate() {
+                    let pair = v
+                        .as_array()
+                        .filter(|p| p.len() == 2)
+                        .ok_or_else(|| Error::invalid(format!("y[{i}] must be [re, im]")))?;
+                    let yr = pair[0]
+                        .as_f64()
+                        .filter(|x| x.is_finite())
+                        .ok_or_else(|| Error::invalid(format!("y[{i}][0] must be finite")))?;
+                    let yi = pair[1]
+                        .as_f64()
+                        .filter(|x| x.is_finite())
+                        .ok_or_else(|| Error::invalid(format!("y[{i}][1] must be finite")))?;
+                    re.push(yr);
+                    im.push(yi);
+                }
+                y_re = Some(re);
+                y_im = Some(im);
+            }
+        }
+        if y_re.is_some() != y_im.is_some() {
+            return Err(Error::invalid("y_re and y_im must both be supplied together"));
+        }
+
+        let touchstone_input = ["touchstone", "s1p", "touchstone_s1p"]
+            .iter()
+            .find_map(|k| map.get(*k).filter(|v| !v.is_null()))
+            .map(|v| {
+                v.as_str().ok_or_else(|| Error::invalid("touchstone / s1p input must be a string")).map(str::to_string)
+            })
+            .transpose()?;
+
+        let parse_pos_scalar = |key: &str| -> Result<Option<f64>, Error> {
+            match map.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => {
+                    let x = v
+                        .as_f64()
+                        .filter(|x| x.is_finite() && *x > 0.0)
+                        .ok_or_else(|| Error::invalid(format!("{key} must be a positive finite number")))?;
+                    Ok(Some(x))
+                }
+            }
+        };
+        let z0_ohm_override = parse_pos_scalar("z0_ohm")?;
+        let e_j_hz = parse_pos_scalar("e_j_hz")?;
+        let l_j_h = parse_pos_scalar("l_j_h")?;
+        let c_j_f = match map.get("c_j_f") {
+            None | Some(Value::Null) => 0.0,
+            Some(v) => v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .ok_or_else(|| Error::invalid("c_j_f must be a non-negative finite capacitance in F"))?,
+        };
+        let shunt_jj = match map.get("shunt_jj") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err(Error::invalid("shunt_jj must be a boolean")),
+        };
+        let port_name = match map.get("port_name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => return Err(Error::invalid("port_name must be a non-empty string")),
+        };
+
         Ok(Self {
             terminations_ohm,
             active_ports,
@@ -445,6 +613,15 @@ impl NetworkParams {
             resonator_branch,
             has_explicit_branch,
             freqs_hz,
+            y_re,
+            y_im,
+            touchstone_input,
+            z0_ohm_override,
+            e_j_hz,
+            l_j_h,
+            c_j_f,
+            shunt_jj,
+            port_name,
             touchstone_format,
             wigner_smith,
             bode_fano,
@@ -1159,6 +1336,8 @@ fn extract_bbq_modes(
             t1_purcell_s,
             foster_zero_residual_s,
             foster_zero_rel_residual,
+            nu_hz: None,
+            alpha_hz: None,
         })
     };
 
@@ -1265,6 +1444,8 @@ fn extract_bbq_modes(
                             t1_purcell_s,
                             foster_zero_residual_s,
                             foster_zero_rel_residual,
+                            nu_hz: None,
+                            alpha_hz: None,
                         },
                     );
                 }
@@ -1305,6 +1486,319 @@ fn extract_bbq_modes(
 
     modes.sort_by(|a, b| a.f_m_hz.total_cmp(&b.f_m_hz));
     Ok(modes)
+}
+
+fn resolve_optional_jj(e_j_hz: Option<f64>, l_j_h: Option<f64>) -> Result<(Option<f64>, Option<f64>), Error> {
+    if let Some(ej) = e_j_hz {
+        if !ej.is_finite() || ej <= 0.0 {
+            return Err(Error::invalid(format!("e_j_hz must be finite and positive, got {ej}")));
+        }
+    }
+    if let Some(lj) = l_j_h {
+        if !lj.is_finite() || lj <= 0.0 {
+            return Err(Error::invalid(format!("l_j_h must be finite and positive, got {lj}")));
+        }
+    }
+    let scale = jj_flux_scale();
+    match (e_j_hz, l_j_h) {
+        (Some(ej), Some(lj)) => Ok((Some(ej), Some(lj))),
+        (Some(ej), None) => Ok((Some(ej), Some(scale / ej))),
+        (None, Some(lj)) => Ok((Some(scale / lj), Some(lj))),
+        (None, None) => Ok((None, None)),
+    }
+}
+
+/// Computes Nigg et al. (PRL 108, 240502 (2012)) Kerr anharmonicities `alpha_Hz`, cross-Kerr
+/// `chi_matrix_Hz`, and Lamb-shifted transitions `nu_Hz` from extracted Foster modes and `E_J`.
+fn populate_nigg_bbq(modes: &mut [BbqMode], e_j_hz: Option<f64>) -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>>) {
+    let m = modes.len();
+    if m == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let Some(ej) = e_j_hz.filter(|&e| e.is_finite() && e > 0.0) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let phi_sq: Vec<f64> =
+        modes.iter().map(|mode| (2.0 * E_CHARGE * E_CHARGE) / (PLANCK_H * mode.f_m_hz * mode.c_sigma_f)).collect();
+    let alpha_hz: Vec<f64> = phi_sq.iter().map(|&p2| -0.5 * ej * p2 * p2).collect();
+    let mut chi_matrix_hz = vec![vec![0.0; m]; m];
+    for i in 0..m {
+        for j in 0..m {
+            if i != j {
+                chi_matrix_hz[i][j] = -ej * phi_sq[i] * phi_sq[j];
+            }
+        }
+    }
+    let mut nu_hz = Vec::with_capacity(m);
+    for i in 0..m {
+        let sum_chi: f64 = (0..m).filter(|&j| j != i).map(|j| chi_matrix_hz[i][j]).sum();
+        let nu = modes[i].f_m_hz + alpha_hz[i] + 0.5 * sum_chi;
+        nu_hz.push(nu);
+        modes[i].nu_hz = Some(nu);
+        modes[i].alpha_hz = Some(alpha_hz[i]);
+    }
+    (nu_hz, alpha_hz, chi_matrix_hz)
+}
+
+/// Parsed Touchstone 1-port grid `(freqs_hz, y_re, y_im, z0_ohm)`.
+pub type TouchstoneGrid = (Vec<f64>, Vec<f64>, Vec<f64>, f64);
+
+/// Parses a Touchstone v1.1 `.s1p` / `.y1p` / `.z1p` string into `(freqs_hz, y_re, y_im, z0_ohm)`.
+pub fn parse_touchstone_s1p(text: &str, z0_override_ohm: Option<f64>) -> Result<TouchstoneGrid, Error> {
+    if let Some(z0) = z0_override_ohm {
+        if !z0.is_finite() || z0 <= 0.0 {
+            return Err(Error::invalid(format!("z0_ohm must be finite and positive, got {z0}")));
+        }
+    }
+    let mut freq_scale = 1.0e9_f64; // Touchstone default GHz
+    let mut param_kind = 'S';
+    let mut fmt = TouchstoneFormat::Ma;
+    let mut r_ref = 50.0_f64;
+
+    let mut freqs_hz = Vec::new();
+    let mut y_re = Vec::new();
+    let mut y_im = Vec::new();
+
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let no_comment = raw_line.split('!').next().unwrap_or("").trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        if let Some(opt_rest) = no_comment.strip_prefix('#') {
+            let toks: Vec<&str> = opt_rest.split_whitespace().collect();
+            let mut idx = 0;
+            while idx < toks.len() {
+                match toks[idx].to_ascii_uppercase().as_str() {
+                    "HZ" => freq_scale = 1.0,
+                    "KHZ" => freq_scale = 1.0e3,
+                    "MHZ" => freq_scale = 1.0e6,
+                    "GHZ" => freq_scale = 1.0e9,
+                    "S" => param_kind = 'S',
+                    "Y" => param_kind = 'Y',
+                    "Z" => param_kind = 'Z',
+                    "RI" => fmt = TouchstoneFormat::Ri,
+                    "MA" => fmt = TouchstoneFormat::Ma,
+                    "DB" => fmt = TouchstoneFormat::Db,
+                    "R" => {
+                        idx += 1;
+                        if idx >= toks.len() {
+                            return Err(Error::invalid("Touchstone option 'R' requires reference impedance value"));
+                        }
+                        r_ref =
+                            toks[idx].parse::<f64>().ok().filter(|&v| v.is_finite() && v > 0.0).ok_or_else(|| {
+                                Error::invalid(format!("invalid Touchstone reference impedance '{}'", toks[idx]))
+                            })?;
+                    }
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "unrecognized Touchstone option token '{other}' on line {}",
+                            line_no + 1
+                        )));
+                    }
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        if no_comment.starts_with('[') {
+            continue;
+        }
+        let toks: Vec<&str> = no_comment.split_whitespace().collect();
+        if toks.len() < 3 {
+            return Err(Error::invalid(format!(
+                "expected 'freq v1 v2' in 1-port Touchstone data on line {}",
+                line_no + 1
+            )));
+        }
+        let f_raw: f64 = toks[0].parse::<f64>().map_err(|_| {
+            Error::invalid(format!("invalid Touchstone frequency '{}' on line {}", toks[0], line_no + 1))
+        })?;
+        let v1: f64 = toks[1]
+            .parse::<f64>()
+            .map_err(|_| Error::invalid(format!("invalid Touchstone value '{}' on line {}", toks[1], line_no + 1)))?;
+        let v2: f64 = toks[2]
+            .parse::<f64>()
+            .map_err(|_| Error::invalid(format!("invalid Touchstone value '{}' on line {}", toks[2], line_no + 1)))?;
+        let f_hz = f_raw * freq_scale;
+        if !f_hz.is_finite() || f_hz <= 0.0 {
+            return Err(Error::invalid(format!("Touchstone frequency must be positive on line {}", line_no + 1)));
+        }
+        let val = match fmt {
+            TouchstoneFormat::Ri => C64::new(v1, v2),
+            TouchstoneFormat::Ma => {
+                let ang = v2.to_radians();
+                C64::new(v1 * ang.cos(), v1 * ang.sin())
+            }
+            TouchstoneFormat::Db => {
+                let mag = 10.0_f64.powf(v1 / 20.0);
+                let ang = v2.to_radians();
+                C64::new(mag * ang.cos(), mag * ang.sin())
+            }
+        };
+        let z0 = z0_override_ohm.unwrap_or(r_ref);
+        let y = match param_kind {
+            'Y' => val,
+            'Z' => {
+                if val.norm_sqr() <= 1.0e-60 {
+                    return Err(Error::invalid(format!("singular Z=0 in Touchstone on line {}", line_no + 1)));
+                }
+                C64::ONE / val
+            }
+            _ => {
+                let denom = (C64::ONE + val).scale(z0);
+                if denom.norm_sqr() <= 1.0e-60 {
+                    return Err(Error::invalid(format!("singular S11=-1 in Touchstone on line {}", line_no + 1)));
+                }
+                (C64::ONE - val) / denom
+            }
+        };
+        freqs_hz.push(f_hz);
+        y_re.push(y.re);
+        y_im.push(y.im);
+    }
+
+    if freqs_hz.len() < 2 {
+        return Err(Error::invalid("Touchstone 1-port file requires at least 2 frequency points"));
+    }
+    for w in freqs_hz.windows(2) {
+        if w[1] <= w[0] {
+            return Err(Error::invalid("Touchstone frequency points must be strictly ascending"));
+        }
+    }
+    Ok((freqs_hz, y_re, y_im, z0_override_ohm.unwrap_or(r_ref)))
+}
+
+fn driven_from_tabulated_y(
+    port_name: &str,
+    freqs_hz: &[f64],
+    y_re: &[f64],
+    y_im: &[f64],
+    z0_ohm: f64,
+    shunt_lj_h: Option<f64>,
+    c_j_f: f64,
+) -> Result<DrivenPortData, Error> {
+    let n = freqs_hz.len();
+    if n < 2 || y_re.len() != n || y_im.len() != n {
+        return Err(Error::invalid("tabulated Y(w) requires freqs_hz, y_re, and y_im of equal length >= 2"));
+    }
+    if !z0_ohm.is_finite() || z0_ohm <= 0.0 {
+        return Err(Error::invalid(format!("z0_ohm must be finite and positive, got {z0_ohm}")));
+    }
+    let mut y_matrix = Vec::with_capacity(n);
+    let mut z_matrix = Vec::with_capacity(n);
+    let mut s_matrix = Vec::with_capacity(n);
+    let mut z0_vec = Vec::with_capacity(n);
+
+    for k in 0..n {
+        let f = freqs_hz[k];
+        if !f.is_finite() || f <= 0.0 {
+            return Err(Error::invalid(format!("freqs_hz[{k}] must be finite and positive, got {f}")));
+        }
+        if k > 0 && f <= freqs_hz[k - 1] {
+            return Err(Error::invalid("freqs_hz must be strictly ascending"));
+        }
+        let (re, im) = (y_re[k], y_im[k]);
+        if !re.is_finite() || !im.is_finite() {
+            return Err(Error::invalid(format!("tabulated Y[{k}] must be finite")));
+        }
+        let mut y = C64::new(re, im);
+        let omega = 2.0 * PI * f;
+        if c_j_f > 0.0 {
+            y += C64::new(0.0, omega * c_j_f);
+        }
+        if let Some(lj) = shunt_lj_h {
+            y += C64::new(0.0, -1.0 / (omega * lj));
+        }
+        let z = if y.norm_sqr() > 1.0e-60 { C64::ONE / y } else { C64::new(1.0e30, 0.0) };
+        let z0_y = C64::new(z0_ohm, 0.0) * y;
+        let denom = C64::ONE + z0_y;
+        let s = if denom.norm_sqr() > 1.0e-60 { (C64::ONE - z0_y) / denom } else { C64::new(-1.0, 0.0) };
+        y_matrix.push(vec![vec![[y.re, y.im]]]);
+        z_matrix.push(vec![vec![[z.re, z.im]]]);
+        s_matrix.push(vec![vec![[s.re, s.im]]]);
+        z0_vec.push(vec![[z0_ohm, 0.0]]);
+    }
+
+    Ok(DrivenPortData {
+        ports: vec![port_name.to_string()],
+        freqs_hz: freqs_hz.to_vec(),
+        y_matrix,
+        z_matrix,
+        s_matrix,
+        z0_ohm: z0_vec,
+        hdm_solves: n,
+        rom_dim: 0,
+        anchor_freqs_hz: Vec::new(),
+        max_residual: 0.0,
+    })
+}
+
+/// Runs Nigg Black-Box Quantization (PRL 108, 240502 (2012)) directly on tabulated 1-port admittance `Y(w)`.
+pub fn bbq_from_tabulated_admittance(
+    freqs_hz: &[f64],
+    y_re: &[f64],
+    y_im: &[f64],
+    e_j_hz: Option<f64>,
+    l_j_h: Option<f64>,
+    port_name: Option<&str>,
+) -> Result<TabulatedBbqReport, Error> {
+    let (ej_res, lj_res) = resolve_optional_jj(e_j_hz, l_j_h)?;
+    let pname = port_name.unwrap_or("port1");
+    let drv = driven_from_tabulated_y(pname, freqs_hz, y_re, y_im, 50.0, None, 0.0)?;
+    let n = drv.freqs_hz.len();
+    let y_mats: Vec<Dense<C64>> = drv.y_matrix.iter().map(|m| pairs_to_dense(m)).collect();
+    let z_mats: Vec<Dense<C64>> = drv.z_matrix.iter().map(|m| pairs_to_dense(m)).collect();
+    let z0_grid = vec![vec![50.0]; n];
+    let mut modes = extract_bbq_modes(
+        &drv.ports,
+        &drv.freqs_hz,
+        &y_mats,
+        &z_mats,
+        &z0_grid,
+        &[0],
+        &[],
+        &BTreeMap::new(),
+        &[],
+        None,
+    )?;
+    let (nu_hz_opt, alpha_hz_opt, chi_opt) = populate_nigg_bbq(&mut modes, ej_res);
+    let m = modes.len();
+    let f_m_hz: Vec<f64> = modes.iter().map(|x| x.f_m_hz).collect();
+    let c_sigma_f: Vec<f64> = modes.iter().map(|x| x.c_sigma_f).collect();
+    let l_eff_h: Vec<f64> = modes.iter().map(|x| x.l_eff_h).collect();
+    let kappa_hz: Vec<f64> = modes.iter().map(|x| x.kappa_hz).collect();
+    let q_m: Vec<f64> = modes.iter().map(|x| x.q_m).collect();
+    let t1_purcell_s: Vec<f64> = modes.iter().map(|x| x.t1_purcell_s).collect();
+    let nu_hz = if nu_hz_opt.is_empty() { f_m_hz.clone() } else { nu_hz_opt };
+    let alpha_hz = if alpha_hz_opt.is_empty() { vec![0.0; m] } else { alpha_hz_opt };
+    let chi_matrix_hz = if chi_opt.is_empty() { vec![vec![0.0; m]; m] } else { chi_opt };
+    Ok(TabulatedBbqReport {
+        port: pname.to_string(),
+        e_j_hz: ej_res,
+        l_j_h: lj_res,
+        modes,
+        f_m_hz,
+        c_sigma_f,
+        l_eff_h,
+        kappa_hz,
+        q_m,
+        t1_purcell_s,
+        nu_hz,
+        alpha_hz,
+        chi_matrix_hz,
+    })
+}
+
+/// Parses a Touchstone `.s1p` string and runs Nigg Black-Box Quantization (`bbq_from_tabulated_admittance`).
+pub fn bbq_from_touchstone_s1p(
+    touchstone_text: &str,
+    z0_override_ohm: Option<f64>,
+    e_j_hz: Option<f64>,
+    l_j_h: Option<f64>,
+    port_name: Option<&str>,
+) -> Result<TabulatedBbqReport, Error> {
+    let (freqs_hz, y_re, y_im, _) = parse_touchstone_s1p(touchstone_text, z0_override_ohm)?;
+    bbq_from_tabulated_admittance(&freqs_hz, &y_re, &y_im, e_j_hz, l_j_h, port_name)
 }
 
 // ------------------------------------------------------------------ 3. Taubin Algebraic Circle Fit + Phase Fit (Probst et al. 2015)
@@ -1961,15 +2455,33 @@ pub fn network(result: &SolveResult) -> Result<NetworkReport, Error> {
 /// Runs [`NetworkAnalysis`] with optional JSON parameters.
 pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<NetworkReport, Error> {
     let t0 = Instant::now();
+    let net_params = NetworkParams::from_json(params)?;
+    let (tabulated_ej_hz, tabulated_lj_h) = resolve_optional_jj(net_params.e_j_hz, net_params.l_j_h)?;
+
+    let tabulated_driven_opt: Option<DrivenPortData> = if let Some(ref ts_text) = net_params.touchstone_input {
+        let (fs, y_re, y_im, z0) = parse_touchstone_s1p(ts_text, net_params.z0_ohm_override)?;
+        let pname = net_params.port_name.as_deref().unwrap_or("port1");
+        let lj_shunt = if net_params.shunt_jj { tabulated_lj_h } else { None };
+        let cj = if net_params.shunt_jj { net_params.c_j_f } else { 0.0 };
+        Some(driven_from_tabulated_y(pname, &fs, &y_re, &y_im, z0, lj_shunt, cj)?)
+    } else if let (Some(ref y_re), Some(ref y_im)) = (&net_params.y_re, &net_params.y_im) {
+        let fs = net_params.freqs_hz.as_ref().ok_or_else(|| Error::invalid("tabulated y_re/y_im requires freqs_hz"))?;
+        let z0 = net_params.z0_ohm_override.unwrap_or(50.0);
+        let pname = net_params.port_name.as_deref().unwrap_or("port1");
+        let lj_shunt = if net_params.shunt_jj { tabulated_lj_h } else { None };
+        let cj = if net_params.shunt_jj { net_params.c_j_f } else { 0.0 };
+        Some(driven_from_tabulated_y(pname, fs, y_re, y_im, z0, lj_shunt, cj)?)
+    } else {
+        None
+    };
+
     let rom_opt = CircuitRom::of(result);
     let driven_opt = DrivenPortData::of(result);
-    if rom_opt.is_none() && driven_opt.is_none() {
+    if tabulated_driven_opt.is_none() && rom_opt.is_none() && driven_opt.is_none() {
         return Err(Error::invalid(
-            "the result carries neither a CircuitRom nor DrivenPortData (run an ems cavity or driven study)",
+            "the result carries neither a CircuitRom nor DrivenPortData (and no tabulated y_re/y_im or touchstone was provided)",
         ));
     }
-
-    let net_params = NetworkParams::from_json(params)?;
 
     // Resolve CircuitRom ports + QEP if present
     let mut resolved_rom_ports: Option<Vec<RomPort>> = None;
@@ -1997,12 +2509,14 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         resolved_rom_ports = Some(ports_ov);
     }
 
-    // Choose multi-port frequency-domain source: DrivenPortData (when present & no custom freqs_hz override on ROM) or CircuitRom synthesis
+    // Choose multi-port frequency-domain source: tabulated/Touchstone input, DrivenPortData, or CircuitRom synthesis
     enum NetworkSource<'a> {
         Driven(&'a DrivenPortData),
         Rom { rom: &'a CircuitRom, rports: &'a [RomPort] },
     }
-    let source = if driven_opt.is_none() || net_params.freqs_hz.is_some() {
+    let source = if let Some(ref tab_drv) = tabulated_driven_opt {
+        NetworkSource::Driven(tab_drv)
+    } else if driven_opt.is_none() || net_params.freqs_hz.is_some() {
         if let (Some(rom), Some(rports)) = (rom_opt.as_ref(), resolved_rom_ports.as_deref()) {
             NetworkSource::Rom { rom, rports }
         } else if let Some(drv) = driven_opt.as_ref() {
@@ -2185,7 +2699,7 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
     let z0_grid_re: Vec<Vec<f64>> =
         z0_ohm.iter().map(|row| row.iter().map(|pair| pair[0].max(1.0e-12)).collect()).collect();
 
-    let bbq_modes = if !active_idx.is_empty() && freqs_hz.len() >= 2 {
+    let mut bbq_modes = if !active_idx.is_empty() && freqs_hz.len() >= 2 {
         if let NetworkSource::Rom { rom: rom_ref, rports: rports_ref } = source {
             let qep_hints: Vec<f64> = qep_modes.iter().map(|m| m.f_re_hz).collect();
             let z_loads_rom: Vec<f64> = term_idx
@@ -2227,6 +2741,19 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
     } else {
         Vec::new()
     };
+
+    let rom_active_ej = if let NetworkSource::Rom { rports, .. } = source {
+        if active_idx.len() == 1 {
+            let rp = &rports[active_idx[0]];
+            let (_, ej) = crate::epr::resolve_jj_l_and_ej(rp.l_j_h.unwrap_or(0.0), rp.e_j_hz.unwrap_or(0.0));
+            (ej > 0.0).then_some(ej)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (nu_hz, alpha_hz, chi_matrix_hz) = populate_nigg_bbq(&mut bbq_modes, tabulated_ej_hz.or(rom_active_ej));
 
     // Taubin S21 circle fit
     let resolved_s21_ports: Option<[usize; 2]> = if let Some([ref p0, ref p1]) = net_params.s21_ports {
@@ -2349,6 +2876,9 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         y_matrix,
         qep_modes,
         bbq_modes,
+        nu_hz,
+        alpha_hz,
+        chi_matrix_hz,
         max_foster_zero_residual_s,
         s21_fit,
         wigner_smith,
@@ -3091,5 +3621,101 @@ mod tests {
         }
         let rel_ds = diff_sq.sqrt() / ref_sq.sqrt();
         assert!(rel_ds < 1.0e-6, "analytic vs central FD rel err = {rel_ds:.3e}");
+    }
+
+    #[test]
+    fn fr_s9_1_tabulated_and_touchstone_s1p_bbq_extracts_nigg_kerr_and_chi_matrix() {
+        // 1. Single-mode transmon tank (C = 80 fF, E_J = 16 GHz, R_loss = 250 kOhm)
+        let c_q = 80.0e-15_f64;
+        let e_j_hz = 16.0e9_f64;
+        let l_j_h = jj_flux_scale() / e_j_hz;
+        let r_loss = 250_000.0_f64;
+        let f_q = 1.0 / (2.0 * PI * (l_j_h * c_q).sqrt());
+        let e_c_hz = E_CHARGE * E_CHARGE / (2.0 * PLANCK_H * c_q);
+        let freqs1: Vec<f64> = (0..401).map(|k| 0.85 * f_q + 0.30 * f_q * (k as f64) / 400.0).collect();
+        let mut y1_re = Vec::with_capacity(freqs1.len());
+        let mut y1_im = Vec::with_capacity(freqs1.len());
+        for &f in &freqs1 {
+            let w = 2.0 * PI * f;
+            y1_re.push(1.0 / r_loss);
+            y1_im.push(w * c_q - 1.0 / (w * l_j_h));
+        }
+
+        let bbq1 = bbq_from_tabulated_admittance(&freqs1, &y1_re, &y1_im, Some(e_j_hz), None, Some("JJ1")).unwrap();
+        assert_eq!(bbq1.f_m_hz.len(), 1);
+        assert!((bbq1.f_m_hz[0] / f_q - 1.0).abs() < 1.0e-6);
+        assert!((bbq1.c_sigma_f[0] / c_q - 1.0).abs() < 1.0e-5);
+        assert!((bbq1.l_eff_h[0] / l_j_h - 1.0).abs() < 1.0e-5);
+        assert!((bbq1.alpha_hz[0] + e_c_hz).abs() / e_c_hz < 1.0e-4, "alpha={} vs -E_C={}", bbq1.alpha_hz[0], -e_c_hz);
+        assert!((bbq1.nu_hz[0] - (f_q - e_c_hz)).abs() / f_q < 1.0e-4);
+
+        // 2. Two-mode Foster system (transmon C_q = 75 fF, E_J = 15 GHz coupled by C_g = 4 fF to resonator f_r = 7.0 GHz)
+        let c_q2 = 75.0e-15_f64;
+        let c_r2 = 50.0e-15_f64;
+        let c_g2 = 4.0e-15_f64;
+        let e_j2 = 15.0e9_f64;
+        let l_j2 = jj_flux_scale() / e_j2;
+        let f_r2 = 7.0e9_f64;
+        let w_r2 = 2.0 * PI * f_r2;
+        let c_qq = c_q2 + c_g2;
+        let c_rr = c_r2 + c_g2;
+        let l_r2 = 1.0 / (w_r2 * w_r2 * c_rr);
+        let g_r_loss = 2.0e-7_f64;
+
+        let mut freqs2: Vec<f64> = (0..601).map(|k| 4.0e9 + 4.0e9 * (k as f64) / 600.0).collect();
+        for k in 0..201 {
+            freqs2.push(6.95e9 + 0.15e9 * (k as f64) / 200.0);
+        }
+        freqs2.sort_by(|a, b| a.total_cmp(b));
+        freqs2.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+
+        let z0_ts = 50.0_f64;
+        let mut s1p = String::from("! Two-mode qubit + resonator .s1p\n# GHz S MA R 50.0\n");
+        let mut y2_re = Vec::with_capacity(freqs2.len());
+        let mut y2_im = Vec::with_capacity(freqs2.len());
+        for &f in &freqs2 {
+            let w = 2.0 * PI * f;
+            let y_res = C64::new(g_r_loss, w * c_rr - 1.0 / (w * l_r2));
+            let y_c = C64::new(0.0, w * c_g2);
+            let y_tot = C64::new(0.0, w * c_qq - 1.0 / (w * l_j2)) - (y_c * y_c) / y_res;
+            y2_re.push(y_tot.re);
+            y2_im.push(y_tot.im);
+            let z0y = y_tot.scale(z0_ts);
+            let s11 = (C64::ONE - z0y) / (C64::ONE + z0y);
+            let mag = s11.norm();
+            let ang = s11.im.atan2(s11.re).to_degrees();
+            let _ = writeln!(s1p, "{:.9} {:.12e} {:.9}", f * 1.0e-9, mag, ang);
+        }
+
+        let bbq_tab = bbq_from_tabulated_admittance(&freqs2, &y2_re, &y2_im, None, Some(l_j2), None).unwrap();
+        let rep_ts = network_with_params(
+            &SolveResult::default(),
+            &json!({ "touchstone": s1p, "z0_ohm": z0_ts, "e_j_hz": e_j2, "port_name": "Q_JJ" }),
+        )
+        .unwrap();
+        let rep_tab = network_with_params(
+            &SolveResult::default(),
+            &json!({ "freqs_hz": freqs2, "y_re": y2_re, "y_im": y2_im, "e_j_hz": e_j2 }),
+        )
+        .unwrap();
+
+        assert_eq!(bbq_tab.f_m_hz.len(), 2);
+        assert_eq!(rep_ts.bbq_modes.len(), 2);
+        assert_eq!(rep_tab.bbq_modes.len(), 2);
+        for m in 0..2 {
+            assert!((rep_ts.bbq_modes[m].f_m_hz - bbq_tab.f_m_hz[m]).abs() / bbq_tab.f_m_hz[m] < 1.0e-7);
+            assert!((rep_ts.bbq_modes[m].c_sigma_f - bbq_tab.c_sigma_f[m]).abs() / bbq_tab.c_sigma_f[m] < 1.0e-5);
+            assert!((rep_ts.alpha_hz[m] - bbq_tab.alpha_hz[m]).abs() / bbq_tab.alpha_hz[m].abs() < 1.0e-5);
+            assert!((rep_tab.nu_hz[m] - bbq_tab.nu_hz[m]).abs() / bbq_tab.nu_hz[m] < 1.0e-7);
+        }
+        // Negative self-Kerr & cross-Kerr signs matching EPR (-2 sqrt(alpha_0 alpha_1))
+        assert!(rep_ts.alpha_hz[0] < -1.0e8 && rep_ts.alpha_hz[1] < 0.0);
+        let chi01 = rep_ts.chi_matrix_hz[0][1];
+        let want_chi01 = -2.0 * (rep_ts.alpha_hz[0] * rep_ts.alpha_hz[1]).sqrt();
+        assert!((chi01 - want_chi01).abs() / want_chi01.abs() < 1.0e-12);
+        assert_eq!(rep_ts.chi_matrix_hz[0][0], 0.0);
+        assert_eq!(rep_ts.chi_matrix_hz[1][0], chi01);
+        let js = rep_ts.to_json();
+        assert_eq!(js["chi_matrix_Hz"][0][1].as_f64().unwrap(), chi01);
     }
 }

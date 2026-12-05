@@ -29,6 +29,7 @@ use femcore::mesh::mixed::{
     cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, FacetType, MixedDiscretisation,
 };
 use nyx_physics::{CellField, Error, Mesh, Solution, SolveResult, TlsMeta};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
@@ -57,6 +58,16 @@ impl R0PlateauCheck {
     }
 }
 
+/// Cumulative dielectric TLS participation within distance `<= radius_m` from `distance_profile.origin`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TlsDistanceBin {
+    pub radius_m: f64,
+    pub p_ma: f64,
+    pub p_ms: f64,
+    pub p_sa: f64,
+    pub p_total: f64,
+}
+
 /// Typed output of [`tls_participation`] and [`tls_participation_with_params`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TlsReport {
@@ -80,6 +91,7 @@ pub struct TlsReport {
     pub p_sa_edge: f64,
     pub convergence_check: Value,
     pub r0_plateau_check: Option<R0PlateauCheck>,
+    pub distance_profile: Option<Vec<TlsDistanceBin>>,
 }
 
 impl TlsReport {
@@ -114,6 +126,9 @@ impl TlsReport {
         if let Some(ref plateau) = self.r0_plateau_check {
             out["r0_plateau_check"] = plateau.to_json();
         }
+        if let Some(ref bins) = self.distance_profile {
+            out["distance_profile"] = json!(bins);
+        }
         out
     }
 }
@@ -143,6 +158,22 @@ impl QuasiElectrostaticTlsMode {
     }
 }
 
+/// Radial distance-binning configuration (`distance_profile`).
+#[derive(Clone, Debug)]
+pub(crate) struct DistanceProfileSpec {
+    pub(crate) origin: [f64; 3],
+    pub(crate) radii_m: Vec<f64>,
+}
+
+/// Explicit volumetric interface layer label/name mapping (`tagged_layers`).
+#[derive(Clone, Debug)]
+pub(crate) struct TaggedLayersSpec {
+    pub(crate) ma_labels: BTreeSet<i32>,
+    pub(crate) ms_labels: BTreeSet<i32>,
+    pub(crate) sa_labels: BTreeSet<i32>,
+    pub(crate) eps_overrides: BTreeMap<i32, f64>,
+}
+
 /// Parameters for [`tls_participation_with_params`].
 #[derive(Clone, Debug)]
 pub(crate) struct TlsParams {
@@ -160,6 +191,8 @@ pub(crate) struct TlsParams {
     pub(crate) edge_cutoff: Option<f64>,
     pub(crate) trench_depth_m: Option<f64>,
     pub(crate) check_r0_plateau: bool,
+    pub(crate) distance_profile: Option<DistanceProfileSpec>,
+    pub(crate) tagged_layers: Option<TaggedLayersSpec>,
 }
 
 impl TlsParams {
@@ -221,6 +254,8 @@ impl TlsParams {
             None | Some(Value::Null) => false,
             Some(v) => v.as_bool().ok_or_else(|| Error::invalid("parameter 'check_r0_plateau' must be a boolean"))?,
         };
+        let distance_profile = parse_distance_profile_param(params.get("distance_profile"))?;
+        let tagged_layers = parse_tagged_layers_param(params)?;
         Ok(Self {
             solution,
             t_ma: num("t_ma", def_t_ma)?,
@@ -236,8 +271,138 @@ impl TlsParams {
             edge_cutoff,
             trench_depth_m,
             check_r0_plateau,
+            distance_profile,
+            tagged_layers,
         })
     }
+}
+
+fn parse_distance_profile_param(v: Option<&Value>) -> Result<Option<DistanceProfileSpec>, Error> {
+    let Some(val) = v.filter(|x| !x.is_null()) else {
+        return Ok(None);
+    };
+    let obj = val.as_object().ok_or_else(|| Error::invalid("parameter 'distance_profile' must be an object"))?;
+    let origin = match obj.get("origin") {
+        None | Some(Value::Null) => [0.0, 0.0, 0.0],
+        Some(v) => {
+            let arr =
+                v.as_array().ok_or_else(|| Error::invalid("distance_profile.origin must be [x, y] or [x, y, z]"))?;
+            if arr.len() != 2 && arr.len() != 3 {
+                return Err(Error::invalid("distance_profile.origin must have 2 or 3 coordinates"));
+            }
+            let x =
+                arr[0].as_f64().filter(|f| f.is_finite()).ok_or_else(|| Error::invalid("origin[0] must be finite"))?;
+            let y =
+                arr[1].as_f64().filter(|f| f.is_finite()).ok_or_else(|| Error::invalid("origin[1] must be finite"))?;
+            let z = arr
+                .get(2)
+                .map(|vz| {
+                    vz.as_f64().filter(|f| f.is_finite()).ok_or_else(|| Error::invalid("origin[2] must be finite"))
+                })
+                .transpose()?
+                .unwrap_or(0.0);
+            [x, y, z]
+        }
+    };
+    let arr = obj
+        .get("radii_m")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::invalid("distance_profile.radii_m must be an array of non-negative numbers"))?;
+    if arr.is_empty() {
+        return Err(Error::invalid("distance_profile.radii_m must not be empty"));
+    }
+    let mut radii_m = Vec::with_capacity(arr.len());
+    for rv in arr {
+        let r = rv
+            .as_f64()
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .ok_or_else(|| Error::invalid("distance_profile.radii_m entries must be finite and >= 0"))?;
+        radii_m.push(r);
+    }
+    radii_m.sort_by(f64::total_cmp);
+    Ok(Some(DistanceProfileSpec { origin, radii_m }))
+}
+
+fn parse_tagged_layers_param(params: &Value) -> Result<Option<TaggedLayersSpec>, Error> {
+    let Some(val) = params.get("tagged_layers").filter(|x| !x.is_null()) else {
+        return Ok(None);
+    };
+    let obj = val.as_object().ok_or_else(|| Error::invalid("parameter 'tagged_layers' must be an object"))?;
+
+    let mut name_to_id: BTreeMap<String, i32> = BTreeMap::new();
+    let mut eps_overrides: BTreeMap<i32, f64> = BTreeMap::new();
+
+    let ingest_name_map = |m_opt: Option<&serde_json::Map<String, Value>>, map: &mut BTreeMap<String, i32>| {
+        if let Some(m) = m_opt {
+            for (k, v) in m {
+                if let (Ok(id), Some(name)) = (k.parse::<i32>(), v.as_str()) {
+                    map.insert(name.to_string(), id);
+                } else if let Some(id) = v.as_i64() {
+                    map.insert(k.clone(), id as i32);
+                }
+            }
+        }
+    };
+    ingest_name_map(params.get("domain_names").and_then(Value::as_object), &mut name_to_id);
+    ingest_name_map(params.get("region_names").and_then(Value::as_object), &mut name_to_id);
+    ingest_name_map(obj.get("region_names").and_then(Value::as_object), &mut name_to_id);
+    if let Some(doms) = params.get("domains").and_then(Value::as_object) {
+        for (k, v) in doms {
+            let label = k
+                .parse::<i32>()
+                .ok()
+                .or_else(|| v.get("label").and_then(Value::as_i64).map(|x| x as i32))
+                .or_else(|| name_to_id.get(k).copied());
+            if let Some(id) = label {
+                if k.parse::<i32>().is_err() {
+                    name_to_id.insert(k.clone(), id);
+                }
+                if let Some(nm) = v.get("name").and_then(Value::as_str) {
+                    name_to_id.insert(nm.to_string(), id);
+                }
+                if let Some(er) = v.get("eps_r").and_then(Value::as_f64) {
+                    if er.is_finite() && er > 0.0 {
+                        eps_overrides.insert(id, er);
+                    }
+                }
+            }
+        }
+    }
+
+    let resolve_list = |key: &str| -> Result<BTreeSet<i32>, Error> {
+        let mut set = BTreeSet::new();
+        let Some(arr_v) = obj.get(key).filter(|x| !x.is_null()) else {
+            return Ok(set);
+        };
+        let arr = arr_v.as_array().ok_or_else(|| Error::invalid(format!("tagged_layers.{key} must be an array")))?;
+        for item in arr {
+            if let Some(id) = item.as_i64() {
+                set.insert(id as i32);
+            } else if let Some(s) = item.as_str() {
+                if let Ok(id) = s.parse::<i32>() {
+                    set.insert(id);
+                } else if let Some(&id) = name_to_id.get(s) {
+                    set.insert(id);
+                } else {
+                    return Err(Error::invalid(format!(
+                        "tagged_layers.{key} references unknown region '{s}' (pass integer label or map it in region_names / domain_names / domains)"
+                    )));
+                }
+            } else {
+                return Err(Error::invalid(format!(
+                    "tagged_layers.{key} entries must be integer labels or region names"
+                )));
+            }
+        }
+        Ok(set)
+    };
+
+    Ok(Some(TaggedLayersSpec {
+        ma_labels: resolve_list("ma_regions")?,
+        ms_labels: resolve_list("ms_regions")?,
+        sa_labels: resolve_list("sa_regions")?,
+        eps_overrides,
+    }))
 }
 
 /// True when `result` has electric field cell fields (`Ex`) suitable for [`TlsParticipationAnalysis`].
@@ -347,6 +512,17 @@ fn norm_sq3(e: &[C64; 3]) -> f64 {
 
 // ------------------------------------------------------------------ 2D TLS participation
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Tls2dBinAccum {
+    pub(crate) radius_m: f64,
+    pub(crate) ma_eps2_en2: f64,
+    pub(crate) ma_epar2: f64,
+    pub(crate) ms_eps2_en2: f64,
+    pub(crate) ms_epar2: f64,
+    pub(crate) sa_eps2_en2: f64,
+    pub(crate) sa_epar2: f64,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedTls2d {
     pub(crate) u_elec_j: f64,
@@ -364,19 +540,43 @@ pub(crate) struct PreparedTls2d {
     pub(crate) has_singular_corner: bool,
     pub(crate) has_qp_enrichment: bool,
     pub(crate) n_cells: usize,
+    pub(crate) bins: Vec<Tls2dBinAccum>,
 }
 
 impl PreparedTls2d {
     pub(crate) fn eval(&self, p: &TlsParams) -> TlsReport {
-        let ce_eps0 = self.c_e * EPS0;
-        let u_ma = ce_eps0 * p.t_ma * (self.ma_eps2_en2 / p.eps_ma + p.eps_ma * self.ma_epar2);
-        let u_ms = ce_eps0 * p.t_ms * (self.ms_eps2_en2 / p.eps_ms + p.eps_ms * self.ms_epar2);
-        let u_sa = ce_eps0 * p.t_sa * (p.eps_sa * self.sa_epar2 + self.sa_eps2_en2 / p.eps_sa);
-
-        let p_ma = u_ma / self.u_elec_j;
-        let p_ms = u_ms / self.u_elec_j;
-        let p_sa = u_sa / self.u_elec_j;
+        let eval_parts = |ma_n: f64, ma_p: f64, ms_n: f64, ms_p: f64, sa_n: f64, sa_p: f64| -> (f64, f64, f64) {
+            let ce_eps0 = self.c_e * EPS0;
+            let u_ma = ce_eps0 * p.t_ma * (ma_n / p.eps_ma + p.eps_ma * ma_p);
+            let u_ms = ce_eps0 * p.t_ms * (ms_n / p.eps_ms + p.eps_ms * ms_p);
+            let u_sa = ce_eps0 * p.t_sa * (p.eps_sa * sa_p + sa_n / p.eps_sa);
+            (u_ma / self.u_elec_j, u_ms / self.u_elec_j, u_sa / self.u_elec_j)
+        };
+        let (p_ma, p_ms, p_sa) = eval_parts(
+            self.ma_eps2_en2,
+            self.ma_epar2,
+            self.ms_eps2_en2,
+            self.ms_epar2,
+            self.sa_eps2_en2,
+            self.sa_epar2,
+        );
         let p_total = p_ma + p_ms + p_sa;
+        let distance_profile = (!self.bins.is_empty()).then(|| {
+            self.bins
+                .iter()
+                .map(|b| {
+                    let (b_ma, b_ms, b_sa) =
+                        eval_parts(b.ma_eps2_en2, b.ma_epar2, b.ms_eps2_en2, b.ms_epar2, b.sa_eps2_en2, b.sa_epar2);
+                    TlsDistanceBin {
+                        radius_m: b.radius_m,
+                        p_ma: b_ma,
+                        p_ms: b_ms,
+                        p_sa: b_sa,
+                        p_total: b_ma + b_ms + b_sa,
+                    }
+                })
+                .collect()
+        });
         let loss_tan_total = p_ma * p.tan_delta_ma + p_ms * p.tan_delta_ms + p_sa * p.tan_delta_sa;
         let q_tls = if loss_tan_total > 0.0 { 1.0 / loss_tan_total } else { f64::INFINITY };
         let r0_plateau_check = p.check_r0_plateau.then(|| R0PlateauCheck {
@@ -443,6 +643,7 @@ impl PreparedTls2d {
             p_sa_edge: 0.0,
             convergence_check: conv,
             r0_plateau_check,
+            distance_profile,
         }
     }
 }
@@ -452,6 +653,16 @@ fn prepare_tls_2d(
     ef: &EFieldAccessor<'_>,
     meta: &TlsMeta,
     c_e: f64,
+) -> Result<PreparedTls2d, Error> {
+    prepare_tls_2d_with_profile(disc, ef, meta, c_e, None)
+}
+
+fn prepare_tls_2d_with_profile(
+    disc: &MixedDiscretisation,
+    ef: &EFieldAccessor<'_>,
+    meta: &TlsMeta,
+    c_e: f64,
+    dist_prof: Option<&DistanceProfileSpec>,
 ) -> Result<PreparedTls2d, Error> {
     let rules2 = quad_rules_mixed_table(4);
     let shapes_tri: Vec<Vec<f64>> = rules2[CellType::Tri.code() as usize]
@@ -527,6 +738,8 @@ fn prepare_tls_2d(
     });
 
     let f_rule = facet_rule_mixed(FacetType::Edge2, 4);
+    let f_shapes_q1: Vec<Vec<f64>> =
+        f_rule.pts.iter().map(|uv| facet_lagrange_shape(FacetType::Edge2, LagrangeSpace::Order1, uv).0).collect();
     let f_shapes_q2: Vec<(Vec<f64>, Vec<[f64; 2]>)> = f_rule
         .pts
         .iter()
@@ -535,6 +748,10 @@ fn prepare_tls_2d(
     let (mut ma_eps2_en2, mut ma_epar2) = (0.0, 0.0);
     let (mut ms_eps2_en2, mut ms_epar2) = (0.0, 0.0);
     let (mut sa_eps2_en2, mut sa_epar2) = (0.0, 0.0);
+    let mut bins: Vec<Tls2dBinAccum> = dist_prof
+        .map(|dp| dp.radii_m.iter().map(|&r| Tls2dBinAccum { radius_m: r, ..Default::default() }).collect())
+        .unwrap_or_default();
+    let origin = dist_prof.map_or([0.0; 3], |dp| dp.origin);
     let mut iface_len_sum = 0.0;
     let mut iface_cnt = 0usize;
     let mut all_len_sum = 0.0;
@@ -542,45 +759,91 @@ fn prepare_tls_2d(
     let mut cond_edges: Vec<(u32, u32, f64, [f64; 2])> = Vec::new();
     let mut sa_edges: Vec<(u32, u32, f64)> = Vec::new();
 
-    let mut integrate_edge_cell =
-        |v0: u32, v1: u32, ci: usize, mid_opt: Option<[f64; 3]>, p0: &[f64], p1: &[f64], len: f64| -> (f64, f64) {
-            let mut int_en2 = 0.0;
-            let mut int_epar2 = 0.0;
-            let dx = p1[0] - p0[0];
-            let dz = p1[1] - p0[1];
-            let tau0 = [dx / len, dz / len];
-            let n0 = [-tau0[1], tau0[0]];
-            let ct = disc.cell_type(ci);
-            for (q, &uv) in f_rule.pts.iter().enumerate() {
-                let (tau_q, n_hat, ds_q) = if let Some(mid) = mid_opt {
-                    let (_, ref dphi) = f_shapes_q2[q];
-                    let tx = dphi[0][0] * p0[0] + dphi[1][0] * p1[0] + dphi[2][0] * mid[0];
-                    let tz = dphi[0][0] * p0[1] + dphi[1][0] * p1[1] + dphi[2][0] * mid[1];
-                    let ds = tx.hypot(tz);
-                    if ds > 1e-30 {
-                        let tau = [tx / ds, tz / ds];
-                        (tau, [-tau[1], tau[0]], ds)
-                    } else {
-                        (tau0, n0, 0.5 * len)
-                    }
+    #[derive(Clone, Copy)]
+    enum Iface2d {
+        Ma,
+        Ms,
+        Sa,
+    }
+
+    let mut integrate_edge_cell = |v0: u32,
+                                   v1: u32,
+                                   ci: usize,
+                                   mid_opt: Option<[f64; 3]>,
+                                   p0: &[f64],
+                                   p1: &[f64],
+                                   len: f64,
+                                   iface_kind: Iface2d,
+                                   eps_scale: f64|
+     -> (f64, f64) {
+        let mut int_en2 = 0.0;
+        let mut int_epar2 = 0.0;
+        let dx = p1[0] - p0[0];
+        let dz = p1[1] - p0[1];
+        let tau0 = [dx / len, dz / len];
+        let n0 = [-tau0[1], tau0[0]];
+        let ct = disc.cell_type(ci);
+        for (q, &uv) in f_rule.pts.iter().enumerate() {
+            let (tau_q, n_hat, ds_q, pt_q) = if let Some(mid) = mid_opt {
+                let (ref phi, ref dphi) = f_shapes_q2[q];
+                let xq = [
+                    phi[0] * p0[0] + phi[1] * p1[0] + phi[2] * mid[0],
+                    phi[0] * p0[1] + phi[1] * p1[1] + phi[2] * mid[1],
+                    0.0,
+                ];
+                let tx = dphi[0][0] * p0[0] + dphi[1][0] * p1[0] + dphi[2][0] * mid[0];
+                let tz = dphi[0][0] * p0[1] + dphi[1][0] * p1[1] + dphi[2][0] * mid[1];
+                let ds = tx.hypot(tz);
+                if ds > 1e-30 {
+                    let tau = [tx / ds, tz / ds];
+                    (tau, [-tau[1], tau[0]], ds, xq)
                 } else {
-                    (tau0, n0, 0.5 * len)
-                };
-                let Some(xi) = facet_vertices_to_cell_ref(disc, ci, &[v0, v1], uv) else {
-                    continue;
-                };
-                lagrange_shape_into(ct, ef.space, &xi, &mut sn, &mut sdn);
-                let e = ef.eval_with_shapes(ci, &sn);
-                let en = e[0].scale(n_hat[0]) + e[2].scale(n_hat[1]);
-                let et = e[0].scale(tau_q[0]) + e[2].scale(tau_q[1]);
-                let en2 = en.norm_sqr();
-                let epar2 = et.norm_sqr() + e[1].norm_sqr();
-                let wq = f_rule.w[q] * ds_q;
-                int_en2 += wq * en2;
-                int_epar2 += wq * epar2;
+                    (tau0, n0, 0.5 * len, xq)
+                }
+            } else {
+                let phi = &f_shapes_q1[q];
+                let xq = [phi[0] * p0[0] + phi[1] * p1[0], phi[0] * p0[1] + phi[1] * p1[1], 0.0];
+                (tau0, n0, 0.5 * len, xq)
+            };
+            let Some(xi) = facet_vertices_to_cell_ref(disc, ci, &[v0, v1], uv) else {
+                continue;
+            };
+            lagrange_shape_into(ct, ef.space, &xi, &mut sn, &mut sdn);
+            let e = ef.eval_with_shapes(ci, &sn);
+            let en = e[0].scale(n_hat[0]) + e[2].scale(n_hat[1]);
+            let et = e[0].scale(tau_q[0]) + e[2].scale(tau_q[1]);
+            let en2 = en.norm_sqr();
+            let epar2 = et.norm_sqr() + e[1].norm_sqr();
+            let wq = f_rule.w[q] * ds_q;
+            let w_en2 = wq * en2;
+            let w_epar2 = wq * epar2;
+            int_en2 += w_en2;
+            int_epar2 += w_epar2;
+            if !bins.is_empty() {
+                let d_pt = norm3(sub3(pt_q, origin));
+                let eps2 = eps_scale * eps_scale;
+                for b in &mut bins {
+                    if d_pt <= b.radius_m {
+                        match iface_kind {
+                            Iface2d::Ma => {
+                                b.ma_eps2_en2 += eps2 * w_en2;
+                                b.ma_epar2 += w_epar2;
+                            }
+                            Iface2d::Ms => {
+                                b.ms_eps2_en2 += eps2 * w_en2;
+                                b.ms_epar2 += w_epar2;
+                            }
+                            Iface2d::Sa => {
+                                b.sa_eps2_en2 += eps2 * w_en2;
+                                b.sa_epar2 += w_epar2;
+                            }
+                        }
+                    }
+                }
             }
-            (int_en2, int_epar2)
-        };
+        }
+        (int_en2, int_epar2)
+    };
 
     for (&(v0, v1), cells) in &edge_to_cells {
         let p0 = disc.point(v0 as usize);
@@ -606,7 +869,8 @@ fn prepare_tls_2d(
             cond_edges.push((v0, v1, len, tau));
             for &ci in cells {
                 let eps_c = cell_eps[ci];
-                let (int_en2, int_epar2) = integrate_edge_cell(v0, v1, ci, mid_opt, p0, p1, len);
+                let kind = if eps_c <= 1.5 { Iface2d::Ma } else { Iface2d::Ms };
+                let (int_en2, int_epar2) = integrate_edge_cell(v0, v1, ci, mid_opt, p0, p1, len, kind, eps_c);
                 if eps_c <= 1.5 {
                     ma_eps2_en2 += eps_c * eps_c * int_en2;
                     ma_epar2 += int_epar2;
@@ -629,7 +893,8 @@ fn prepare_tls_2d(
                 iface_len_sum += len;
                 iface_cnt += 1;
                 sa_edges.push((v0, v1, len));
-                let (int_en2, int_epar2) = integrate_edge_cell(v0, v1, c_vac, mid_opt, p0, p1, len);
+                let (int_en2, int_epar2) =
+                    integrate_edge_cell(v0, v1, c_vac, mid_opt, p0, p1, len, Iface2d::Sa, eps_vac);
                 sa_eps2_en2 += eps_vac * eps_vac * int_en2;
                 sa_epar2 += int_epar2;
             }
@@ -775,6 +1040,7 @@ fn prepare_tls_2d(
         has_singular_corner,
         has_qp_enrichment,
         n_cells: nc,
+        bins,
     })
 }
 
@@ -785,7 +1051,7 @@ fn run_tls_2d(
     p: &TlsParams,
     c_e: f64,
 ) -> Result<TlsReport, Error> {
-    let prep = prepare_tls_2d(disc, ef, meta, c_e)?;
+    let prep = prepare_tls_2d_with_profile(disc, ef, meta, c_e, p.distance_profile.as_ref())?;
     Ok(prep.eval(p))
 }
 
@@ -1466,6 +1732,24 @@ fn result_is_order_1(ef: &EFieldAccessor<'_>, result: &SolveResult) -> bool {
     ef.order == 1 || result.order == 1
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Tls3dBinAccum {
+    pub(crate) radius_m: f64,
+    pub(crate) u_tube_j: f64,
+    pub(crate) ma_ext_eps2_en2: f64,
+    pub(crate) ma_ext_epar2: f64,
+    pub(crate) ma_col_eps2_en2: f64,
+    pub(crate) ma_col_epar2: f64,
+    pub(crate) ms_ext_eps2_en2: f64,
+    pub(crate) ms_ext_epar2: f64,
+    pub(crate) ms_col_eps2_en2: f64,
+    pub(crate) ms_col_epar2: f64,
+    pub(crate) sa_ext_eps2_en2: f64,
+    pub(crate) sa_ext_epar2: f64,
+    pub(crate) sa_col_eps2_en2: f64,
+    pub(crate) sa_col_epar2: f64,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedTls3d {
     pub(crate) solution: usize,
@@ -1495,22 +1779,41 @@ pub(crate) struct PreparedTls3d {
     pub(crate) sa_ext_epar2: f64,
     pub(crate) sa_col_eps2_en2: f64,
     pub(crate) sa_col_epar2: f64,
+    pub(crate) bins: Vec<Tls3dBinAccum>,
 }
 
 impl PreparedTls3d {
-    fn eval_core(&self, p: &TlsParams, d_film: f64) -> (f64, f64, f64, f64, f64, f64, f64) {
+    #[allow(clippy::too_many_arguments)]
+    fn eval_terms_with(
+        &self,
+        p: &TlsParams,
+        d_film: f64,
+        i_edge_val: f64,
+        ma_ext_n: f64,
+        ma_ext_p: f64,
+        ma_col_n: f64,
+        ma_col_p: f64,
+        ms_ext_n: f64,
+        ms_ext_p: f64,
+        ms_col_n: f64,
+        ms_col_p: f64,
+        sa_ext_n: f64,
+        sa_ext_p: f64,
+        sa_col_n: f64,
+        sa_col_p: f64,
+    ) -> (f64, f64, f64, f64, f64, f64, f64) {
         let ce_eps0 = self.c_e * EPS0;
-        let u_ma_ext = ce_eps0 * p.t_ma * (self.ma_ext_eps2_en2 / p.eps_ma + p.eps_ma * self.ma_ext_epar2);
-        let u_ma_col = ce_eps0 * p.t_ma * (self.ma_col_eps2_en2 / p.eps_ma + p.eps_ma * self.ma_col_epar2);
-        let u_ms_ext = ce_eps0 * p.t_ms * (self.ms_ext_eps2_en2 / p.eps_ms + p.eps_ms * self.ms_ext_epar2);
-        let u_ms_col = ce_eps0 * p.t_ms * (self.ms_col_eps2_en2 / p.eps_ms + p.eps_ms * self.ms_col_epar2);
-        let u_sa_ext = ce_eps0 * p.t_sa * (p.eps_sa * self.sa_ext_epar2 + self.sa_ext_eps2_en2 / p.eps_sa);
-        let u_sa_col = ce_eps0 * p.t_sa * (p.eps_sa * self.sa_col_epar2 + self.sa_col_eps2_en2 / p.eps_sa);
+        let u_ma_ext = ce_eps0 * p.t_ma * (ma_ext_n / p.eps_ma + p.eps_ma * ma_ext_p);
+        let u_ma_col = ce_eps0 * p.t_ma * (ma_col_n / p.eps_ma + p.eps_ma * ma_col_p);
+        let u_ms_ext = ce_eps0 * p.t_ms * (ms_ext_n / p.eps_ms + p.eps_ms * ms_ext_p);
+        let u_ms_col = ce_eps0 * p.t_ms * (ms_col_n / p.eps_ms + p.eps_ms * ms_col_p);
+        let u_sa_ext = ce_eps0 * p.t_sa * (p.eps_sa * sa_ext_p + sa_ext_n / p.eps_sa);
+        let u_sa_col = ce_eps0 * p.t_sa * (p.eps_sa * sa_col_p + sa_col_n / p.eps_sa);
 
         let (mut u_ma_edge, mut u_ms_edge, mut u_sa_edge) = (0.0, 0.0, 0.0);
         let trench_m = p.trench_depth_m.unwrap_or(0.0);
 
-        if self.has_perimeter && self.r0 > 0.0 {
+        if self.has_perimeter && self.r0 > 0.0 && i_edge_val > 0.0 {
             let kappa_ma = ce_eps0 * (p.t_ma / p.eps_ma);
             let kappa_ms = ce_eps0 * (self.eps_sub * self.eps_sub * p.t_ms / p.eps_ms);
             let kappa_sa = ce_eps0 * (p.eps_sa * p.t_sa);
@@ -1526,17 +1829,17 @@ impl PreparedTls3d {
             let ln_2 = 2.0_f64.ln();
 
             let ln_inner = (ln_r0_d - ln_2).max(0.0);
-            let asymp_col_ma = kappa_ma * self.i_edge * ln_2;
-            let asymp_col_ms = kappa_ms * self.i_edge * ln_2;
-            let asymp_col_sa = kappa_sa * self.i_edge * ln_2;
+            let asymp_col_ma = kappa_ma * i_edge_val * ln_2;
+            let asymp_col_ms = kappa_ms * i_edge_val * ln_2;
+            let asymp_col_sa = kappa_sa * i_edge_val * ln_2;
 
             let col_ma = if u_ma_col > 0.0 { 0.5 * (u_ma_col + asymp_col_ma) } else { asymp_col_ma };
             let col_ms = if u_ms_col > 0.0 { 0.5 * (u_ms_col + asymp_col_ms) } else { asymp_col_ms };
             let col_sa = if u_sa_col > 0.0 { 0.5 * (u_sa_col + asymp_col_sa) } else { asymp_col_sa };
 
-            u_ma_edge = (kappa_ma * self.i_edge * (ln_inner + c_ma_corner) + col_ma).max(0.0);
-            u_ms_edge = (kappa_ms * self.i_edge * (ln_inner + c_ms_corner) + col_ms).max(0.0);
-            u_sa_edge = (kappa_sa * self.i_edge * (ln_inner + c_sa_corner) + col_sa).max(0.0);
+            u_ma_edge = (kappa_ma * i_edge_val * (ln_inner + c_ma_corner) + col_ma).max(0.0);
+            u_ms_edge = (kappa_ms * i_edge_val * (ln_inner + c_ms_corner) + col_ms).max(0.0);
+            u_sa_edge = (kappa_sa * i_edge_val * (ln_inner + c_sa_corner) + col_sa).max(0.0);
         }
 
         let p_ma_interior = u_ma_ext / self.u_elec_j;
@@ -1549,6 +1852,26 @@ impl PreparedTls3d {
             + (p_ms_interior + p_ms_edge) * p.tan_delta_ms
             + (p_sa_interior + p_sa_edge) * p.tan_delta_sa;
         (p_ma_interior, p_ms_interior, p_sa_interior, p_ma_edge, p_ms_edge, p_sa_edge, loss_tan_total)
+    }
+
+    fn eval_core(&self, p: &TlsParams, d_film: f64) -> (f64, f64, f64, f64, f64, f64, f64) {
+        self.eval_terms_with(
+            p,
+            d_film,
+            self.i_edge,
+            self.ma_ext_eps2_en2,
+            self.ma_ext_epar2,
+            self.ma_col_eps2_en2,
+            self.ma_col_epar2,
+            self.ms_ext_eps2_en2,
+            self.ms_ext_epar2,
+            self.ms_col_eps2_en2,
+            self.ms_col_epar2,
+            self.sa_ext_eps2_en2,
+            self.sa_ext_epar2,
+            self.sa_col_eps2_en2,
+            self.sa_col_epar2,
+        )
     }
 
     pub(crate) fn eval(
@@ -1596,6 +1919,43 @@ impl PreparedTls3d {
             ));
         }
 
+        let distance_profile = (!self.bins.is_empty()).then(|| {
+            let denom = (self.c_e * EPS0 * PI * (self.eps_sub + 1.0) * self.r0).max(1e-300);
+            self.bins
+                .iter()
+                .map(|b| {
+                    let i_edge_b = if self.r0 > 0.0 { b.u_tube_j / denom } else { 0.0 };
+                    let (ma_i, ms_i, sa_i, ma_e, ms_e, sa_e, _) = self.eval_terms_with(
+                        p,
+                        d_film,
+                        i_edge_b,
+                        b.ma_ext_eps2_en2,
+                        b.ma_ext_epar2,
+                        b.ma_col_eps2_en2,
+                        b.ma_col_epar2,
+                        b.ms_ext_eps2_en2,
+                        b.ms_ext_epar2,
+                        b.ms_col_eps2_en2,
+                        b.ms_col_epar2,
+                        b.sa_ext_eps2_en2,
+                        b.sa_ext_epar2,
+                        b.sa_col_eps2_en2,
+                        b.sa_col_epar2,
+                    );
+                    let b_ma = ma_i + ma_e;
+                    let b_ms = ms_i + ms_e;
+                    let b_sa = sa_i + sa_e;
+                    TlsDistanceBin {
+                        radius_m: b.radius_m,
+                        p_ma: b_ma,
+                        p_ms: b_ms,
+                        p_sa: b_sa,
+                        p_total: b_ma + b_ms + b_sa,
+                    }
+                })
+                .collect()
+        });
+
         TlsReport {
             solution: self.solution,
             u_elec_j: self.u_elec_j,
@@ -1617,6 +1977,7 @@ impl PreparedTls3d {
             p_sa_edge,
             convergence_check: conv,
             r0_plateau_check,
+            distance_profile,
         }
     }
 }
@@ -1742,7 +2103,13 @@ fn integrate_tls_3d(
         let mut s_sh = Vec::new();
         let mut s_dsh = Vec::new();
 
-        let mut integrate_surface_face = |face: &Face3D, ci: usize| -> (f64, f64, f64, f64) {
+        let mut integrate_surface_face = |face: &Face3D,
+                                          ci: usize,
+                                          iface_kind: u8,
+                                          eps_c: f64,
+                                          bins: &mut [Tls3dBinAccum],
+                                          origin: [f64; 3]|
+         -> (f64, f64, f64, f64) {
             let vs = face.slice();
             let (n_hat_flat, flat_area) = face_normal_area(disc, vs);
             if flat_area <= 0.0 {
@@ -1760,8 +2127,9 @@ fn integrate_tls_3d(
             let mut col_en2 = 0.0;
             let mut col_epar2 = 0.0;
             let ct = disc.cell_type(ci);
+            let eps2 = eps_c * eps_c;
 
-            let mut eval_point = |uv: [f64; 2], n_hat: [f64; 3], wq: f64, is_ext: bool| {
+            let mut eval_point = |x_pt: [f64; 3], uv: [f64; 2], n_hat: [f64; 3], wq: f64, is_ext: bool| {
                 let Some(xi) = facet_vertices_to_cell_ref(disc, ci, vs, uv) else {
                     return;
                 };
@@ -1770,12 +2138,47 @@ fn integrate_tls_3d(
                 let en = e[0].scale(n_hat[0]) + e[1].scale(n_hat[1]) + e[2].scale(n_hat[2]);
                 let en2 = en.norm_sqr();
                 let epar2 = (norm_sq3(&e) - en2).max(0.0);
+                let w_en2 = wq * en2;
+                let w_epar2 = wq * epar2;
                 if is_ext {
-                    ext_en2 += wq * en2;
-                    ext_epar2 += wq * epar2;
+                    ext_en2 += w_en2;
+                    ext_epar2 += w_epar2;
                 } else {
-                    col_en2 += wq * en2;
-                    col_epar2 += wq * epar2;
+                    col_en2 += w_en2;
+                    col_epar2 += w_epar2;
+                }
+                if !bins.is_empty() {
+                    let dist = norm3(sub3(x_pt, origin));
+                    for b in bins.iter_mut() {
+                        if dist <= b.radius_m {
+                            match (iface_kind, is_ext) {
+                                (0, true) => {
+                                    b.ma_ext_eps2_en2 += eps2 * w_en2;
+                                    b.ma_ext_epar2 += w_epar2;
+                                }
+                                (0, false) => {
+                                    b.ma_col_eps2_en2 += eps2 * w_en2;
+                                    b.ma_col_epar2 += w_epar2;
+                                }
+                                (1, true) => {
+                                    b.ms_ext_eps2_en2 += eps2 * w_en2;
+                                    b.ms_ext_epar2 += w_epar2;
+                                }
+                                (1, false) => {
+                                    b.ms_col_eps2_en2 += eps2 * w_en2;
+                                    b.ms_col_epar2 += w_epar2;
+                                }
+                                (_, true) => {
+                                    b.sa_ext_eps2_en2 += eps2 * w_en2;
+                                    b.sa_ext_epar2 += w_epar2;
+                                }
+                                (_, false) => {
+                                    b.sa_col_eps2_en2 += eps2 * w_en2;
+                                    b.sa_col_epar2 += w_epar2;
+                                }
+                            }
+                        }
+                    }
                 }
             };
 
@@ -1822,8 +2225,8 @@ fn integrate_tls_3d(
                 };
                 if min_v_dist > r0_val + 1.5 * h_face {
                     for (&uv, &w_ref) in tri_far.pts.iter().zip(&tri_far.w) {
-                        let (_, ds, n_hat) = tri_geom(uv);
-                        eval_point(uv, n_hat, w_ref * ds, true);
+                        let (x, ds, n_hat) = tri_geom(uv);
+                        eval_point(x, uv, n_hat, w_ref * ds, true);
                     }
                 } else {
                     for &(l2, w_bary) in &sub_tri {
@@ -1833,7 +2236,7 @@ fn integrate_tls_3d(
                         if dist_sq <= half_r0_sq {
                             continue;
                         }
-                        eval_point(uv, n_hat, w_bary * 0.5 * ds, dist_sq > r0_sq);
+                        eval_point(x, uv, n_hat, w_bary * 0.5 * ds, dist_sq > r0_sq);
                     }
                 }
             } else if vs.len() == 4 {
@@ -1883,8 +2286,8 @@ fn integrate_tls_3d(
                 };
                 if min_v_dist > r0_val + 1.5 * h_face {
                     for (&uv, &w_ref) in quad_far.pts.iter().zip(&quad_far.w) {
-                        let (_, ds, n_hat) = quad_geom(uv);
-                        eval_point(uv, n_hat, w_ref * ds, true);
+                        let (x, ds, n_hat) = quad_geom(uv);
+                        eval_point(x, uv, n_hat, w_ref * ds, true);
                     }
                 } else {
                     for &(uv, w_ref) in &sub_quad {
@@ -1893,7 +2296,7 @@ fn integrate_tls_3d(
                         if dist_sq <= half_r0_sq {
                             continue;
                         }
-                        eval_point(uv, n_hat, w_ref * ds, dist_sq > r0_sq);
+                        eval_point(x, uv, n_hat, w_ref * ds, dist_sq > r0_sq);
                     }
                 }
             }
@@ -1903,12 +2306,21 @@ fn integrate_tls_3d(
         let (mut ma_ext_eps2_en2, mut ma_ext_epar2, mut ma_col_eps2_en2, mut ma_col_epar2) = (0.0, 0.0, 0.0, 0.0);
         let (mut ms_ext_eps2_en2, mut ms_ext_epar2, mut ms_col_eps2_en2, mut ms_col_epar2) = (0.0, 0.0, 0.0, 0.0);
         let (mut sa_ext_eps2_en2, mut sa_ext_epar2, mut sa_col_eps2_en2, mut sa_col_epar2) = (0.0, 0.0, 0.0, 0.0);
+        let mut bins: Vec<Tls3dBinAccum> = p
+            .distance_profile
+            .as_ref()
+            .filter(|_| !with_plateau_samples || (r0_val - r0).abs() <= 1e-18)
+            .map(|dp| dp.radii_m.iter().map(|&r| Tls3dBinAccum { radius_m: r, ..Default::default() }).collect())
+            .unwrap_or_default();
+        let dp_origin = p.distance_profile.as_ref().map_or([0.0; 3], |dp| dp.origin);
 
         for (key, (face, _)) in &perim.sheet_faces {
             let Some(cells) = perim.face_to_cells.get(key) else { continue };
             for &ci in cells {
                 let eps_c = cell_eps[ci];
-                let (ext_en2, ext_epar2, col_en2, col_epar2) = integrate_surface_face(face, ci);
+                let kind = if eps_c <= 1.5 { 0u8 } else { 1u8 };
+                let (ext_en2, ext_epar2, col_en2, col_epar2) =
+                    integrate_surface_face(face, ci, kind, eps_c, &mut bins, dp_origin);
                 let eps2 = eps_c * eps_c;
                 if eps_c <= 1.5 {
                     ma_ext_eps2_en2 += eps2 * ext_en2;
@@ -1928,7 +2340,8 @@ fn integrate_tls_3d(
             let Some(cells) = perim.face_to_cells.get(key) else { continue };
             if let Some(&c_vac) = cells.iter().find(|&&ci| cell_eps[ci] <= 1.5) {
                 let eps_c = cell_eps[c_vac];
-                let (ext_en2, ext_epar2, col_en2, col_epar2) = integrate_surface_face(face, c_vac);
+                let (ext_en2, ext_epar2, col_en2, col_epar2) =
+                    integrate_surface_face(face, c_vac, 2u8, eps_c, &mut bins, dp_origin);
                 let eps2 = eps_c * eps_c;
                 sa_ext_eps2_en2 += eps2 * ext_en2;
                 sa_ext_epar2 += ext_epar2;
@@ -1946,10 +2359,18 @@ fn integrate_tls_3d(
                 let v = disc.cell(ci);
                 let mut d_min = f64::INFINITY;
                 let mut d_max = 0.0_f64;
+                let mut o_min = f64::INFINITY;
+                let mut o_max = 0.0_f64;
                 for &vi in v {
-                    let d = perim.bvh.min_dist(pt3(disc, vi));
+                    let p3 = pt3(disc, vi);
+                    let d = perim.bvh.min_dist(p3);
                     d_min = d_min.min(d);
                     d_max = d_max.max(d);
+                    if !bins.is_empty() {
+                        let od = norm3(sub3(p3, dp_origin));
+                        o_min = o_min.min(od);
+                        o_max = o_max.max(od);
+                    }
                 }
                 let h_cell = if ct == CellType::Tet { (6.0 * cell_vol[ci]).cbrt() } else { cell_bbox_diag(disc, v) };
                 if d_min > r0_val + h_cell {
@@ -1957,6 +2378,31 @@ fn integrate_tls_3d(
                 }
                 if d_max <= r0_val {
                     u_tube_val += cell_energy[ci];
+                    if !bins.is_empty() {
+                        let need_sub = bins.iter().any(|b| b.radius_m >= o_min && b.radius_m < o_max);
+                        for b in &mut bins {
+                            if o_max <= b.radius_m {
+                                b.u_tube_j += cell_energy[ci];
+                            }
+                        }
+                        if need_sub {
+                            let iso = IsoparametricCell::from_mesh(disc, ci);
+                            let base_scale = c_e * EPS0 * cell_eps[ci];
+                            let sub_pts = &sub_cell_by_ct[idx];
+                            let sub_shapes = &sub_shapes_by_ct[idx];
+                            for (q, &(xi, w_ref)) in sub_pts.iter().enumerate() {
+                                let jac = iso.eval_into(&xi, &mut s_sh, &mut s_dsh);
+                                let od = norm3(sub3(jac.x, dp_origin));
+                                let e = ef.eval_with_shapes(ci, &sub_shapes[q]);
+                                let ue_pt = base_scale * jac.det.abs() * w_ref * norm_sq3(&e);
+                                for b in &mut bins {
+                                    if b.radius_m >= o_min && b.radius_m < o_max && od <= b.radius_m {
+                                        b.u_tube_j += ue_pt;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else {
                     let iso = IsoparametricCell::from_mesh(disc, ci);
                     let base_scale = c_e * EPS0 * cell_eps[ci];
@@ -1966,7 +2412,16 @@ fn integrate_tls_3d(
                         let jac = iso.eval_into(&xi, &mut s_sh, &mut s_dsh);
                         if perim.bvh.min_dist_sq(jac.x) <= r0_sq {
                             let e = ef.eval_with_shapes(ci, &sub_shapes[q]);
-                            u_tube_val += base_scale * jac.det.abs() * w_ref * norm_sq3(&e);
+                            let ue_pt = base_scale * jac.det.abs() * w_ref * norm_sq3(&e);
+                            u_tube_val += ue_pt;
+                            if !bins.is_empty() {
+                                let od = norm3(sub3(jac.x, dp_origin));
+                                for b in &mut bins {
+                                    if od <= b.radius_m {
+                                        b.u_tube_j += ue_pt;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2002,6 +2457,7 @@ fn integrate_tls_3d(
             sa_ext_epar2,
             sa_col_eps2_en2,
             sa_col_epar2,
+            bins,
         }
     };
 
@@ -2308,6 +2764,153 @@ pub fn tls_participation(mesh: &Mesh, result: &SolveResult) -> Result<TlsReport,
     tls_participation_with_params(mesh, result, &Value::Null)
 }
 
+fn run_tls_tagged_layers(
+    disc: &MixedDiscretisation,
+    ef: &EFieldAccessor<'_>,
+    meta: &TlsMeta,
+    p: &TlsParams,
+    tl: &TaggedLayersSpec,
+    c_e: f64,
+) -> Result<TlsReport, Error> {
+    let rules = quad_rules_mixed_table(4);
+    let mut shapes_by_ct: [Vec<Vec<f64>>; 5] = Default::default();
+    let cts: &[CellType] =
+        if disc.dim == 2 { &[CellType::Tri, CellType::Quad] } else { &[CellType::Tet, CellType::Prism, CellType::Hex] };
+    for &ct in cts {
+        let idx = ct.code() as usize;
+        shapes_by_ct[idx] = rules[idx].pts.iter().map(|xi| lagrange_shape(ct, ef.space, xi).0).collect();
+    }
+
+    let mut u_elec_j = 0.0_f64;
+    let mut u_ma = 0.0_f64;
+    let mut u_ms = 0.0_f64;
+    let mut u_sa = 0.0_f64;
+    let (mut ma_cells, mut ms_cells, mut sa_cells) = (0usize, 0usize, 0usize);
+    let n_bins = p.distance_profile.as_ref().map_or(0, |d| d.radii_m.len());
+    let origin = p.distance_profile.as_ref().map_or([0.0; 3], |d| d.origin);
+    let radii = p.distance_profile.as_ref().map(|d| d.radii_m.as_slice()).unwrap_or(&[]);
+    let mut bin_u_ma = vec![0.0_f64; n_bins];
+    let mut bin_u_ms = vec![0.0_f64; n_bins];
+    let mut bin_u_sa = vec![0.0_f64; n_bins];
+
+    let mut sn = Vec::new();
+    let mut sdn = Vec::new();
+    for ci in 0..disc.n_cells() {
+        let dom = disc.cell_labels[ci];
+        let is_ma = tl.ma_labels.contains(&dom);
+        let is_ms = tl.ms_labels.contains(&dom);
+        let is_sa = tl.sa_labels.contains(&dom);
+        if is_ma {
+            ma_cells += 1;
+        }
+        if is_ms {
+            ms_cells += 1;
+        }
+        if is_sa {
+            sa_cells += 1;
+        }
+        let default_eps = if is_ma {
+            p.eps_ma
+        } else if is_sa {
+            p.eps_sa
+        } else if is_ms {
+            p.eps_ms
+        } else {
+            1.0
+        };
+        let eps_r = tl.eps_overrides.get(&dom).or_else(|| meta.domain_eps_r.get(&dom)).copied().unwrap_or(default_eps);
+        let ct = disc.cell_type(ci);
+        let idx = ct.code() as usize;
+        let iso = IsoparametricCell::from_mesh(disc, ci);
+        let rule = &rules[idx];
+        let shs = &shapes_by_ct[idx];
+        for (q, (xi, &wq)) in rule.pts.iter().zip(&rule.w).enumerate() {
+            let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+            let e = ef.eval_with_shapes(ci, &shs[q]);
+            let ue = c_e * EPS0 * eps_r * jac.det.abs() * wq * norm_sq3(&e);
+            u_elec_j += ue;
+            if is_ma {
+                u_ma += ue;
+            }
+            if is_ms {
+                u_ms += ue;
+            }
+            if is_sa {
+                u_sa += ue;
+            }
+            if n_bins > 0 && (is_ma || is_ms || is_sa) {
+                let d_pt = norm3(sub3(jac.x, origin));
+                for (bi, &rad) in radii.iter().enumerate() {
+                    if d_pt <= rad {
+                        if is_ma {
+                            bin_u_ma[bi] += ue;
+                        }
+                        if is_ms {
+                            bin_u_ms[bi] += ue;
+                        }
+                        if is_sa {
+                            bin_u_sa[bi] += ue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !(u_elec_j > 0.0 && u_elec_j.is_finite()) {
+        return Err(Error::invalid("electric field has zero stored energy"));
+    }
+    let p_ma = u_ma / u_elec_j;
+    let p_ms = u_ms / u_elec_j;
+    let p_sa = u_sa / u_elec_j;
+    let p_total = p_ma + p_ms + p_sa;
+    let loss_tan_total = p_ma * p.tan_delta_ma + p_ms * p.tan_delta_ms + p_sa * p.tan_delta_sa;
+    let q_tls = if loss_tan_total > 0.0 { 1.0 / loss_tan_total } else { f64::INFINITY };
+    let distance_profile = (n_bins > 0).then(|| {
+        radii
+            .iter()
+            .enumerate()
+            .map(|(bi, &r)| {
+                let b_ma = bin_u_ma[bi] / u_elec_j;
+                let b_ms = bin_u_ms[bi] / u_elec_j;
+                let b_sa = bin_u_sa[bi] / u_elec_j;
+                TlsDistanceBin { radius_m: r, p_ma: b_ma, p_ms: b_ms, p_sa: b_sa, p_total: b_ma + b_ms + b_sa }
+            })
+            .collect()
+    });
+    let conv = json!({
+        "dim": disc.dim,
+        "mode": "volumetric_tagged_layers",
+        "tagged_layers": true,
+        "ma_cells": ma_cells,
+        "ms_cells": ms_cells,
+        "sa_cells": sa_cells,
+        "edge_singularity_underresolved": false,
+    });
+    Ok(TlsReport {
+        solution: p.solution,
+        u_elec_j,
+        p_ma,
+        p_ms,
+        p_sa,
+        p_total,
+        loss_tan_total,
+        q_tls,
+        edge_cutoff_m: 0.0,
+        r0_m: 0.0,
+        h_edge_mean_m: 0.0,
+        i_edge: 0.0,
+        p_ma_interior: p_ma,
+        p_ms_interior: p_ms,
+        p_sa_interior: p_sa,
+        p_ma_edge: 0.0,
+        p_ms_edge: 0.0,
+        p_sa_edge: 0.0,
+        convergence_check: conv,
+        r0_plateau_check: None,
+        distance_profile,
+    })
+}
+
 /// Computes dielectric TLS surface participation with optional JSON parameters.
 pub fn tls_participation_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -> Result<TlsReport, Error> {
     let meta = TlsMeta::of(result).unwrap_or_default();
@@ -2327,6 +2930,13 @@ pub fn tls_participation_with_params(mesh: &Mesh, result: &SolveResult, params: 
     let ef = EFieldAccessor::new(sol, &disc)?;
     let c_e = if result.physics == "ems" { 0.25 } else { 0.5 };
     let is_p1_field = result_is_order_1(&ef, result);
+
+    if let Some(ref tl) = p.tagged_layers {
+        if disc.dim != 2 && disc.dim != 3 {
+            return Err(Error::invalid(format!("tls_participation supports 2D and 3D meshes, not {}D", disc.dim)));
+        }
+        return run_tls_tagged_layers(&disc, &ef, &meta, &p, tl, c_e);
+    }
 
     match disc.dim {
         2 => run_tls_2d(&disc, &ef, &meta, &p, c_e),
@@ -3004,11 +3614,118 @@ mod tests {
             scalars: vec![meta3.scalar()],
             ..Default::default()
         };
-        let rep3 = tls_participation_with_params(&Mesh::D3(cm3), &res3, &json!({ "d": 200.0e-9 })).unwrap();
+        let rep3 = tls_participation_with_params(&Mesh::D3(cm3.clone()), &res3, &json!({ "d": 200.0e-9 })).unwrap();
         let vol_layer = 30.0e-6 * 30.0e-6 * 10.0e-6;
         let want_u3 = 0.5 * EPS0 * (11.45 + 1.0) * vol_layer * (ex3 * ex3 + ey3 * ey3 + ez3 * ez3);
         assert!((rep3.u_elec_j - want_u3).abs() < 1e-12 * want_u3);
         assert!((rep3.convergence_check["perimeter_len_m"].as_f64().unwrap() - 40.0e-6).abs() < 1e-12);
         assert!(rep3.i_edge > 0.0 && rep3.p_ma > 0.0 && rep3.p_ms > 0.0 && rep3.p_sa > 0.0 && rep3.q_tls.is_finite());
+
+        // Test FR-S7-2 / UX-S3-4 distance_profile on 3D hex mesh
+        let rep3_dp = tls_participation_with_params(
+            &Mesh::D3(cm3.clone()),
+            &res3,
+            &json!({
+                "d": 200.0e-9,
+                "distance_profile": {
+                    "origin": [10.0e-6, 10.0e-6, 0.0],
+                    "radii_m": [5.0e-6, 15.0e-6, 1.0e-3]
+                }
+            }),
+        )
+        .unwrap();
+        let bins = rep3_dp.distance_profile.as_ref().unwrap();
+        assert_eq!(bins.len(), 3);
+        assert!(bins[0].p_total <= bins[1].p_total && bins[1].p_total <= bins[2].p_total);
+        assert!((bins[2].p_ma - rep3.p_ma).abs() <= 1e-12 * rep3.p_ma.max(1e-12));
+        assert!((bins[2].p_ms - rep3.p_ms).abs() <= 1e-12 * rep3.p_ms.max(1e-12));
+        assert!((bins[2].p_sa - rep3.p_sa).abs() <= 1e-12 * rep3.p_sa.max(1e-12));
+        assert!((bins[2].p_total - rep3.p_total).abs() <= 1e-12 * rep3.p_total.max(1e-12));
+
+        // Test UX-S3-4 tagged_layers volumetric region integration
+        let mut cm_tag = CellMesh::<2>::new();
+        // Stack of 3 layers in 2D cross section: MA (label 2, h=0.05um), SA (label 4, h=0.05um), Sub (label 1, h=0.90um), width=1um, uniform Ez=E0
+        cm_tag.points = vec![
+            [0.0, 0.0],
+            [1.0e-6, 0.0],
+            [0.0, 0.05e-6],
+            [1.0e-6, 0.05e-6],
+            [0.0, 0.10e-6],
+            [1.0e-6, 0.10e-6],
+            [0.0, 1.0e-6],
+            [1.0e-6, 1.0e-6],
+        ];
+        cm_tag.push_cell(CellType::Quad, &[0, 1, 3, 2], 2); // MA layer
+        cm_tag.push_cell(CellType::Quad, &[2, 3, 5, 4], 4); // SA layer
+        cm_tag.push_cell(CellType::Quad, &[4, 5, 7, 6], 1); // Sub layer
+        let res_tag = SolveResult {
+            physics: "dfs".into(),
+            study: "electrostatic".into(),
+            order: 1,
+            dim: 2,
+            solutions: vec![Solution {
+                label: "stacked".into(),
+                fields: vec![],
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: 4,
+                        re: vec![0.0; 12],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: 4,
+                        re: vec![1.0e4; 12],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                value: None,
+                eigenvalue: None,
+            }],
+            scalars: vec![],
+            mode_scalars: vec![],
+            log: vec![],
+            seconds: 0.0,
+            dofs: 0,
+            diagnostics: None,
+            error_budget: None,
+            extensions: None,
+        };
+        let rep_tag = tls_participation_with_params(
+            &Mesh::D2(cm_tag),
+            &res_tag,
+            &json!({
+                "domain_names": { "2": "ma_film", "4": "sa_film", "1": "substrate" },
+                "domains": {
+                    "ma_film": { "eps_r": 10.0 },
+                    "sa_film": { "eps_r": 5.0 },
+                    "substrate": { "eps_r": 11.45 }
+                },
+                "tagged_layers": {
+                    "ma_regions": ["ma_film"],
+                    "ms_regions": [],
+                    "sa_regions": [4]
+                },
+                "distance_profile": {
+                    "origin": [0.0, 0.0],
+                    "radii_m": [0.6e-6, 2.0e-6]
+                }
+            }),
+        )
+        .unwrap();
+        let w_ma = 0.05 * 10.0;
+        let w_sa = 0.05 * 5.0;
+        let w_sub = 0.90 * 11.45;
+        let w_tot = w_ma + w_sa + w_sub;
+        assert!((rep_tag.p_ma - w_ma / w_tot).abs() < 1e-12);
+        assert!(rep_tag.p_ms == 0.0);
+        assert!((rep_tag.p_sa - w_sa / w_tot).abs() < 1e-12);
+        let dp_tag = rep_tag.distance_profile.as_ref().unwrap();
+        assert!((dp_tag[1].p_total - rep_tag.p_total).abs() < 1e-12);
     }
 }

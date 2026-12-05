@@ -97,9 +97,28 @@ impl PiezoResonatorReport {
     }
 }
 
-/// True when `result` is a `nyx-sms` driven solve carrying multi-port `DrivenPortData`.
+fn is_eigen_study(result: &SolveResult) -> bool {
+    matches!(result.study.as_str(), "eigenfrequency" | "axisymmetric_eigenfrequency" | "eigen")
+}
+
+fn has_piezo_energy_share(result: &SolveResult) -> bool {
+    result.mode_scalars.iter().any(|ms| ms.base == "electrical energy share")
+        || result
+            .scalars
+            .iter()
+            .any(|(k, _)| k == "electrical energy share" || k.starts_with("electrical energy share "))
+}
+
+/// True when `result` is a `nyx-sms` driven solve carrying `DrivenPortData`, or a coupled
+/// piezoelectric `nyx-sms` eigenfrequency solve carrying `electrical energy share`.
 pub fn piezo_resonator_applies(result: &SolveResult) -> bool {
-    result.physics == "sms" && DrivenPortData::of(result).is_some()
+    if result.physics != "sms" {
+        return false;
+    }
+    if DrivenPortData::of(result).is_some() {
+        return true;
+    }
+    is_eigen_study(result) && !result.solutions.is_empty() && has_piezo_energy_share(result)
 }
 
 /// Evaluates the Larson (2000) 6-parameter mBVD admittance `Y(omega)` for `(C0, R0, Rs, Cm, Lm, Rm)`.
@@ -443,10 +462,200 @@ fn fit_mbvd_gamma_lm(
     ([c0, r0, rs, cm, lm, rm], rms)
 }
 
+fn lookup_mode_scalar(result: &SolveResult, mode_idx: usize, base: &str) -> Option<f64> {
+    if let Some(ms) = result.mode_scalars.iter().find(|m| m.mode_index == Some(mode_idx) && m.base == base) {
+        if let Some(v) = result.scalar(&ms.name) {
+            return Some(v);
+        }
+    }
+    if let Some(v) = result.scalar(&format!("{base} {}", mode_idx + 1)) {
+        return Some(v);
+    }
+    if mode_idx == 0 {
+        return result.scalar(base);
+    }
+    None
+}
+
+fn mode_freq_hz(result: &SolveResult, mode_idx: usize) -> Option<f64> {
+    result
+        .solutions
+        .get(mode_idx)
+        .and_then(|s| s.value.or_else(|| s.eigenvalue.map(|e| e[0])))
+        .or_else(|| lookup_mode_scalar(result, mode_idx, "f re"))
+        .filter(|f| f.is_finite() && *f > 0.0)
+}
+
+fn mode_quality_factor(result: &SolveResult, mode_idx: usize, f_hz: f64) -> Option<f64> {
+    if let Some(q) = lookup_mode_scalar(result, mode_idx, "Q")
+        .or_else(|| result.scalar(&format!("Q{}", mode_idx + 1)))
+        .filter(|q| q.is_finite() && *q > 0.0 && *q < 1.0e9)
+    {
+        return Some(q);
+    }
+    let eig = result.solutions.get(mode_idx).and_then(|s| s.eigenvalue)?;
+    if eig[1].is_finite() && eig[1].abs() > 1.0e-12 * f_hz {
+        let q = 0.5 * f_hz / eig[1].abs();
+        (q.is_finite() && q < 1.0e9).then_some(q)
+    } else {
+        None
+    }
+}
+
+fn piezo_resonator_from_eigen(result: &SolveResult, params: &Value) -> Result<PiezoResonatorReport, Error> {
+    let n_sols = result.solutions.len();
+    let mode_idx = match params.get("mode").or_else(|| params.get("mode_index")).or_else(|| params.get("solution")) {
+        None | Some(Value::Null) => 0usize,
+        Some(v) => {
+            v.as_u64().ok_or_else(|| Error::invalid("parameter 'mode' must be a non-negative integer"))? as usize
+        }
+    };
+    if n_sols > 0 && mode_idx >= n_sols {
+        return Err(Error::invalid(format!("mode index {mode_idx} out of range (n_solutions={n_sols})")));
+    }
+
+    let parse_pos = |key: &str| -> Result<Option<f64>, Error> {
+        match params.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let val = v
+                    .as_f64()
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| Error::invalid(format!("parameter '{key}' must be positive and finite")))?;
+                Ok(Some(val))
+            }
+        }
+    };
+
+    let f_s_override = parse_pos("f_s_hz")?;
+    let f_p_override = parse_pos("f_p_hz")?;
+    let anti_mode_idx = match params.get("antiresonant_mode") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let idx =
+                v.as_u64().ok_or_else(|| Error::invalid("parameter 'antiresonant_mode' must be an integer"))? as usize;
+            if idx >= n_sols {
+                return Err(Error::invalid(format!("antiresonant_mode {idx} out of range (n_solutions={n_sols})")));
+            }
+            Some(idx)
+        }
+    };
+
+    let f_mode = f_s_override.or_else(|| mode_freq_hz(result, mode_idx)).ok_or_else(|| {
+        Error::invalid("eigenfrequency result has no positive mode frequency and no 'f_s_hz' in params")
+    })?;
+
+    let elec_share_opt = match params.get("electrical_energy_share") {
+        None | Some(Value::Null) => lookup_mode_scalar(result, mode_idx, "electrical energy share"),
+        Some(v) => {
+            let x = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0 && *x < 1.0)
+                .ok_or_else(|| Error::invalid("parameter 'electrical_energy_share' must lie in [0, 1)"))?;
+            Some(x)
+        }
+    };
+
+    let open_circuit = params.get("open_circuit").and_then(Value::as_bool).unwrap_or(false);
+
+    let f_p_from_mode = anti_mode_idx.and_then(|idx| mode_freq_hz(result, idx));
+    let (f_s_hz, f_p_hz, k_eff2) = if let Some(f_p) = f_p_override.or(f_p_from_mode) {
+        if f_p <= f_mode {
+            return Err(Error::invalid(format!(
+                "antiresonance f_p_hz ({f_p:.6e}) must exceed series resonance f_s_hz ({f_mode:.6e})"
+            )));
+        }
+        let ke2 = (f_p * f_p - f_mode * f_mode) / (f_p * f_p);
+        (f_mode, f_p, ke2)
+    } else if let Some(elec_share) = elec_share_opt {
+        if !(elec_share.is_finite() && (0.0..1.0).contains(&elec_share)) {
+            return Err(Error::invalid(format!("invalid electrical energy share {elec_share}")));
+        }
+        let ke2 = elec_share;
+        if open_circuit {
+            (f_mode * (1.0 - ke2).sqrt(), f_mode, ke2)
+        } else {
+            (f_mode, f_mode / (1.0 - ke2).max(1.0e-12).sqrt(), ke2)
+        }
+    } else {
+        return Err(Error::invalid(
+            "eigenfrequency piezo_resonator requires 'electrical energy share' scalar or 'f_p_hz' / 'antiresonant_mode' in params",
+        ));
+    };
+
+    let k_t2_ieee = compute_kt2_ieee(f_s_hz, f_p_hz);
+    let q_m = mode_quality_factor(result, mode_idx, f_mode);
+    let fom = q_m.map(|q| k_eff2 * q);
+
+    let c0_f = parse_pos("c0_f")?
+        .or_else(|| result.scalar("C_0 (F)"))
+        .or_else(|| result.scalar("capacitance (F)"))
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .unwrap_or(0.0);
+    let (cm_f, lm_h, rm_ohm) = if c0_f > 0.0 && k_eff2 > 0.0 {
+        let cm = c0_f * k_eff2 / (1.0 - k_eff2).max(1.0e-12);
+        let lm = 1.0 / ((2.0 * PI * f_s_hz).powi(2) * cm);
+        let rm = q_m.map_or(0.0, |q| (2.0 * PI * f_s_hz * lm) / q);
+        (cm, lm, rm)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    let mut additional_modes = Vec::new();
+    for j in 0..n_sols {
+        if j == mode_idx {
+            continue;
+        }
+        let Some(fj) = mode_freq_hz(result, j) else { continue };
+        let Some(es) = lookup_mode_scalar(result, j, "electrical energy share") else { continue };
+        if !(es.is_finite() && (0.0..1.0).contains(&es)) {
+            continue;
+        }
+        let (fsj, fpj) =
+            if open_circuit { (fj * (1.0 - es).sqrt(), fj) } else { (fj, fj / (1.0 - es).max(1.0e-12).sqrt()) };
+        let qj = mode_quality_factor(result, j, fj);
+        additional_modes.push(PiezoModeMetrics {
+            f_s_hz: fsj,
+            f_p_hz: fpj,
+            k_eff2: es,
+            k_t2_ieee: compute_kt2_ieee(fsj, fpj),
+            q_s: qj,
+            q_p: qj,
+        });
+    }
+
+    Ok(PiezoResonatorReport {
+        port: params.get("port").and_then(Value::as_str).unwrap_or("eigenfrequency").to_string(),
+        z_ref_ohm: 50.0,
+        f_s_hz,
+        f_p_hz,
+        k_eff2,
+        k_t2_ieee,
+        c_0_raw_f: c0_f,
+        c0_f,
+        r0_ohm: 0.0,
+        r_s_ohm: 0.0,
+        cm_f,
+        lm_h,
+        rm_ohm,
+        q_s: q_m,
+        q_p: q_m,
+        q_m,
+        fom,
+        fit_residual: 0.0,
+        additional_modes,
+    })
+}
+
 /// Runs piezoelectric resonator extraction & mBVD fitting with optional JSON parameters.
 pub fn piezo_resonator_with_params(result: &SolveResult, params: &Value) -> Result<PiezoResonatorReport, Error> {
+    if result.physics == "sms" && DrivenPortData::of(result).is_none() && is_eigen_study(result) {
+        return piezo_resonator_from_eigen(result, params);
+    }
     if !piezo_resonator_applies(result) {
-        return Err(Error::invalid("piezo_resonator requires a nyx-sms driven solve result with DrivenPortData"));
+        return Err(Error::invalid(
+            "piezo_resonator requires a nyx-sms driven solve (DrivenPortData) or eigenfrequency solve",
+        ));
     }
     let drv = DrivenPortData::of(result).ok_or_else(|| Error::invalid("missing DrivenPortData"))?;
     if drv.ports.is_empty() || drv.freqs_hz.len() < 5 {
@@ -791,5 +1000,68 @@ mod tests {
         assert!(r_short.fit_residual < 1e-3 && r_load.fit_residual < 1e-3 && r_open.fit_residual < 1e-3);
         // Short vs open alters input shunt capacitance across y_coup -> different antiresonance frequency fp
         assert!((r_short.f_p_hz - r_open.f_p_hz).abs() > 1e-4 * r_short.f_p_hz);
+    }
+
+    #[test]
+    fn o5_6_eigenfrequency_piezo_extracts_keff2_from_energy_share_or_fp() {
+        use nyx_physics::{ModeScalarMeta, Solution};
+        // 1. Coupled eigenfrequency with Rayleigh electrical energy share = k_eff^2 = 0.065 (e.g. AlScN FBAR)
+        let f_s_true = 2.45e9_f64;
+        let k2_true = 0.065_f64;
+        let f_p_true = f_s_true / (1.0 - k2_true).sqrt();
+        let res_eig = SolveResult {
+            physics: "sms".into(),
+            study: "eigenfrequency".into(),
+            solutions: vec![
+                Solution {
+                    label: "mode 1".into(),
+                    value: Some(f_s_true),
+                    eigenvalue: Some([f_s_true, 1.225e6]), // Q = f_s / (2 |f_im|) = 1000
+                    ..Default::default()
+                },
+                Solution {
+                    label: "mode 2 (open)".into(),
+                    value: Some(f_p_true),
+                    eigenvalue: Some([f_p_true, 0.0]),
+                    ..Default::default()
+                },
+            ],
+            scalars: vec![
+                ("electrical energy share 1".into(), Scalar::Num(k2_true)),
+                ("mechanical energy share 1".into(), Scalar::Num(1.0 - k2_true)),
+                ("electrical energy share 2".into(), Scalar::Num(0.02)),
+                ("mechanical energy share 2".into(), Scalar::Num(0.98)),
+            ],
+            mode_scalars: vec![
+                ModeScalarMeta {
+                    name: "electrical energy share 1".into(),
+                    base: "electrical energy share".into(),
+                    unit: "".into(),
+                    mode_index: Some(0),
+                },
+                ModeScalarMeta {
+                    name: "electrical energy share 2".into(),
+                    base: "electrical energy share".into(),
+                    unit: "".into(),
+                    mode_index: Some(1),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(PiezoResonatorAnalysis.applies_to(&res_eig));
+
+        let rep_share = piezo_resonator_with_params(&res_eig, &json!({ "c0_f": 1.2e-12 })).unwrap();
+        assert!((rep_share.k_eff2 - k2_true).abs() < 1e-12);
+        assert!((rep_share.f_s_hz - f_s_true).abs() < 1.0);
+        assert!((rep_share.f_p_hz - f_p_true).abs() / f_p_true < 1e-12);
+        assert!((rep_share.k_t2_ieee - compute_kt2_ieee(f_s_true, f_p_true)).abs() < 1e-12);
+        assert!((rep_share.q_m.unwrap() - 1000.0).abs() < 1e-9);
+        assert_eq!(rep_share.additional_modes.len(), 1);
+
+        // 2. Explicit f_p_hz or antiresonant_mode pair recovers exact (f_p^2 - f_s^2)/f_p^2
+        let rep_fp = piezo_resonator_with_params(&res_eig, &json!({ "f_p_hz": f_p_true })).unwrap();
+        let rep_pair = piezo_resonator_with_params(&res_eig, &json!({ "antiresonant_mode": 1 })).unwrap();
+        assert!((rep_fp.k_eff2 - k2_true).abs() < 1e-12);
+        assert!((rep_pair.k_eff2 - k2_true).abs() < 1e-12);
     }
 }

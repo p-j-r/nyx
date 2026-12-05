@@ -46,10 +46,10 @@ pub use dynamics::{
     TimeEvolveRequest,
 };
 pub use effective::{
-    analyze_spectrum, compute_csm_multi_block, compute_matrix_elements, compute_spectral_derivatives,
-    csm_block_diagonalize_matrix, evaluate_operator_ir_matrix, CsmBlockResult, CsmBlockSpec, CsmMultiBlockResult,
-    DerivativeResult, EffectiveHamiltonian, InspectOperatorKind, InspectOperatorTarget, MatrixElementResult,
-    SpectralSummary,
+    analyze_bare_and_dissipation, analyze_spectrum, compute_csm_multi_block, compute_matrix_elements,
+    compute_spectral_derivatives, csm_block_diagonalize_matrix, evaluate_operator_ir_matrix, CsmBlockResult,
+    CsmBlockSpec, CsmMultiBlockResult, DerivativeResult, EffectiveHamiltonian, InspectOperatorKind,
+    InspectOperatorTarget, LinearDissipationSummary, MatrixElementResult, SpectralSummary,
 };
 pub use floquet::{
     build_dimensionless_drive_operator, build_sambe_floquet_matrix, compute_floquet_analysis,
@@ -997,5 +997,110 @@ mod tests {
         .unwrap();
         assert_eq!(sweep.points.len(), 3);
         assert!(sweep.points[1].derivative.is_some());
+    }
+
+    #[test]
+    fn s4_qubit_readout_port_quantizes_kappa_g_bare_freqs_and_purcell_t1() {
+        // Target S4 closed form: kappa = 10 MHz, g = 100 MHz, Delta = 2 GHz -> gamma_P = kappa*(g/Delta)^2 in rad/s
+        // Shunt readout resonator (`C_eff_r = 1 pF`, `f_r = 7 GHz`, `R_eff = 1/(2*pi*10e6*1e-12)`) + transmon (`f_q = 5 GHz`).
+        let f_r_target = 7.0e9_f64;
+        let kappa_target_hz = 10.0e6_f64;
+        let g_target_hz = 100.0e6_f64;
+        let f_q_target = 5.0e9_f64;
+
+        let c_q_tot = 80.0e-15_f64; // E_C ~ 242 MHz
+        let e_c_hz = (E_CHARGE * E_CHARGE) / (2.0 * PLANCK_H * c_q_tot);
+        // Estimate E_J from sqrt(8 E_J E_C) - E_C = f_q_target
+        let e_j_hz = (f_q_target + e_c_hz).powi(2) / (8.0 * e_c_hz);
+        let c_r_tot = 1.0e-12_f64;
+        // C_c from g = 0.5 * (C_c / sqrt(C_q_tot * C_r_tot)) * sqrt(f_q_lin * f_r)
+        let c_c = 2.0 * g_target_hz * (c_q_tot * c_r_tot).sqrt() / ((f_q_target + e_c_hz) * f_r_target).sqrt();
+        let c_q = c_q_tot - c_c;
+        let c_eff_r = c_r_tot - (c_c * c_c) / c_q_tot;
+        let c_r = c_r_tot - c_c;
+        let l_r = 1.0 / ((2.0 * PI * f_r_target).powi(2) * c_eff_r);
+        let z0_port = 1.0 / (2.0 * PI * kappa_target_hz * c_eff_r);
+
+        let spec = CircuitSpec {
+            name: Some("s4_qubit_readout_port".into()),
+            branches: vec![
+                CircuitBranch {
+                    name: "JJ_q".into(),
+                    node_a: "q".into(),
+                    node_b: "gnd".into(),
+                    kind: CircuitBranchKind::Junction { e_j_hz, c_j_f: 0.0, harmonics: vec![] },
+                },
+                CircuitBranch {
+                    name: "C_q".into(),
+                    node_a: "q".into(),
+                    node_b: "gnd".into(),
+                    kind: CircuitBranchKind::Capacitor { c_f: c_q },
+                },
+                CircuitBranch {
+                    name: "C_c".into(),
+                    node_a: "q".into(),
+                    node_b: "r".into(),
+                    kind: CircuitBranchKind::Capacitor { c_f: c_c },
+                },
+                CircuitBranch {
+                    name: "C_r".into(),
+                    node_a: "r".into(),
+                    node_b: "gnd".into(),
+                    kind: CircuitBranchKind::Capacitor { c_f: c_r },
+                },
+                CircuitBranch {
+                    name: "L_r".into(),
+                    node_a: "r".into(),
+                    node_b: "gnd".into(),
+                    kind: CircuitBranchKind::Inductor { l_h: l_r },
+                },
+                CircuitBranch {
+                    name: "Port_ro".into(),
+                    node_a: "r".into(),
+                    node_b: "gnd".into(),
+                    kind: CircuitBranchKind::Port { z0_ohm: z0_port },
+                },
+            ],
+            basis: CircuitBasisConfig { n_ho_cut: 8, n_charge_cut: 10, n_evals: 12, ..Default::default() },
+            ..Default::default()
+        };
+
+        let (rep, _) = quantize_circuit(&spec).unwrap();
+        assert_eq!(rep.chi_convention, "full_shift_2chi");
+        assert_eq!(rep.bare_freqs_hz.len(), 2);
+        assert_eq!(rep.kappa_hz.len(), 2);
+        assert_eq!(rep.g_matrix_hz.len(), 2);
+
+        // Mode 0 = extended readout resonator, Mode 1 = periodic transmon
+        let f_r = rep.bare_freqs_hz[0];
+        let f_q = rep.bare_freqs_hz[1];
+        assert!((f_r - f_r_target).abs() / f_r_target < 1.0e-3, "f_r = {f_r}");
+        assert!((f_q - f_q_target).abs() / f_q_target < 0.02, "f_q = {f_q}");
+
+        let g_meas = rep.g_matrix_hz[0][1];
+        assert!((g_meas - g_target_hz).abs() / g_target_hz < 0.03, "g_meas = {g_meas}");
+        let kappa_r = rep.kappa_hz[0];
+        assert!((kappa_r - kappa_target_hz).abs() / kappa_target_hz < 1.0e-4, "kappa_r = {kappa_r}");
+        assert!(rep.kappa_hz[1].abs() < 1.0e-6);
+
+        let delta = (f_r - f_q).abs();
+        let gamma_closed_form = 2.0 * PI * kappa_r * (g_meas / delta).powi(2);
+        let t1_closed_form = 1.0 / gamma_closed_form;
+        let t1 = rep.t1_purcell_s.expect("t1_purcell_s should be populated");
+        let rel_err = (t1 - t1_closed_form).abs() / t1_closed_form;
+        assert!(rel_err < 0.02, "t1={t1:.4e} vs closed_form={t1_closed_form:.4e} (rel_err={rel_err:.4e})");
+
+        // Backward compatibility: deserialize without the 5 new keys
+        let mut js = serde_json::to_value(&rep).unwrap();
+        let obj = js.as_object_mut().unwrap();
+        obj.remove("bare_freqs_hz");
+        obj.remove("g_matrix_hz");
+        obj.remove("kappa_hz");
+        obj.remove("t1_purcell_s");
+        obj.remove("chi_convention");
+        let compat: CircuitQuantizeReport = serde_json::from_value(js).unwrap();
+        assert_eq!(compat.chi_convention, "full_shift_2chi");
+        assert!(compat.t1_purcell_s.is_none());
+        assert!(compat.bare_freqs_hz.is_empty());
     }
 }
