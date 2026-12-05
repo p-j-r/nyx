@@ -1310,3 +1310,103 @@ fn extensions_eme_and_dgtd_round_trip_v4_h5_with_and_without_save_fields() {
         let _ = std::fs::remove_file(&p);
     }
 }
+
+#[test]
+fn mixed_cell_mesh_round_trips_native_without_simplex_splitting() {
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::mesh::MixedDiscretisation;
+    use hdf5_pure::File;
+    use nyx_physics::{CellField, Field, Solution, SolveResult};
+    use std::collections::BTreeMap;
+
+    let mut cm = CellMesh::<3>::new();
+    cm.points = vec![
+        [0.0, 0.0, 0.0], // 0
+        [1.0, 0.0, 0.0], // 1
+        [1.0, 1.0, 0.0], // 2
+        [0.0, 1.0, 0.0], // 3
+        [0.0, 0.0, 1.0], // 4
+        [1.0, 0.0, 1.0], // 5
+        [1.0, 1.0, 1.0], // 6
+        [0.0, 1.0, 1.0], // 7
+        [2.0, 0.0, 0.0], // 8
+        [2.0, 0.0, 1.0], // 9
+        [1.3, 0.3, 2.0], // 10
+    ];
+    cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+    cm.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+    cm.push_cell(CellType::Tet, &[5, 9, 6, 10], 1);
+    cm.push_facet(&[0, 3, 2, 1], 10);
+    cm.push_facet(&[5, 9, 10], 11);
+    cm.set_edge_nodes([([0, 1], [0.5, -0.02, 0.0]), ([5, 9], [1.5, 0.01, 1.0])]);
+    cm.set_quad_face_nodes([([0, 1, 2, 3], [0.5, 0.5, -0.01])]);
+    cm.qp_edges = vec![[5, 9]];
+
+    let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+    let dofs =
+        femcore::fem_mixed::MixedLagrangeDofMap::new(&md, femcore::fem_mixed::LagrangeSpace::Order2Serendipity).n_dofs;
+    let mut e = Engine::new();
+    e.call("project_open", &json!({ "path": example("14_box_cavity") })).unwrap();
+
+    let cf_len = 3 * 20;
+    let res = SolveResult {
+        physics: "ems".into(),
+        study: "cavity".into(),
+        order: 2,
+        dim: 3,
+        dofs,
+        seconds: 0.12,
+        solutions: vec![Solution {
+            label: "mode_0".into(),
+            value: Some(6.0e9),
+            eigenvalue: Some([6.0e9, 1.0e4]),
+            fields: vec![Field {
+                name: "|E|".into(),
+                unit: "V/m".into(),
+                components: vec![],
+                values: (0..dofs).map(|i| i as f64 * 0.25).collect(),
+                sample_order: Some(2),
+            }],
+            cell_fields: vec![CellField {
+                name: "Ex".into(),
+                unit: "V/m".into(),
+                nloc: 20,
+                re: (0..cf_len).map(|i| i as f64 * 0.5).collect(),
+                im: (0..cf_len).map(|i| -(i as f64) * 0.125).collect(),
+                sample_order: Some(2),
+            }],
+        }],
+        ..Default::default()
+    };
+
+    let p = tmp("native-mixed-3d.h5");
+    nyx_engine::h5io::write_results_mixed(
+        &p,
+        e.project(),
+        &md,
+        &BTreeMap::new(),
+        &[("ems".to_string(), &res)],
+        FieldStorageLayout::L2ShuffleLzfPacked,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let raw = File::open_streaming(&p).unwrap();
+    assert!(raw.dataset("mesh/cell_types").is_ok(), "missing native mixed cell_types");
+    assert!(raw.dataset("mesh/cell_offsets").is_ok(), "missing native mixed cell_offsets");
+    assert!(raw.dataset("mesh/cell_vertices").is_ok(), "missing native mixed cell_vertices");
+    assert!(raw.dataset("mesh/xdmf_topology").is_ok(), "missing native mixed xdmf_topology");
+    assert!(raw.dataset("mesh/cells").is_err(), "mixed mesh should not write simplex mesh/cells");
+
+    let summary = nyx_engine::h5io::read_results_summary(&p).unwrap();
+    assert_eq!((summary.dim, summary.points, summary.cells), (3, 11, 3));
+
+    let stored = nyx_engine::h5io::read_results(&p).unwrap();
+    let rt_md = stored.mixed_mesh.expect("expected native mixed_mesh on Stored");
+    assert_eq!(rt_md.cell_types, md.cell_types);
+    assert_eq!(rt_md.to_cell_mesh::<3>().unwrap(), cm);
+    assert_eq!(stored.results[0].1, res);
+    let _ = std::fs::remove_file(&p);
+}

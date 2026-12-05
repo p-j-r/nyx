@@ -7,8 +7,8 @@ use crate::reader::{attr_i64, attr_str, NyxV3Summary};
 use crate::sweep::write_file_builder_atomic;
 use crate::xdmf::viz_link_name;
 use crate::{
-    cell_order_text, link_name, FieldStorageLayout, MeshData, MeshView, ModeHeader, PackedComponentMeta,
-    PhysicsResultView, ResultsFileRecord, ResultsFileView, ScalarView,
+    cell_order_text, cell_type_n_verts, link_name, FieldStorageLayout, MeshData, MeshView, ModeHeader,
+    PackedComponentMeta, PhysicsResultView, ResultsFileRecord, ResultsFileView, ScalarView,
 };
 use anyhow::{anyhow, bail, Result};
 use hdf5_pure::{
@@ -698,11 +698,65 @@ fn write_v4_mesh_datasets(
             mesh.edge_node_points.len()
         );
     }
+    if mesh.quad_face_node_keys.len() != mesh.quad_face_node_points.len() {
+        bail!(
+            "MeshData quad face node mismatch: {} keys vs {} points",
+            mesh.quad_face_node_keys.len(),
+            mesh.quad_face_node_points.len()
+        );
+    }
     fill_v4_f64(m.create_dataset("points"), mesh.points, d, layout);
-    fill_v4_u32(m.create_dataset("cells"), mesh.cells, d + 1, layout);
-    fill_v4_i32(m.create_dataset("cell_labels"), mesh.cell_labels, 0, layout);
-    fill_v4_u32(m.create_dataset("facets"), mesh.facets, d, layout);
-    fill_v4_i32(m.create_dataset("facet_labels"), mesh.facet_labels, 0, layout);
+    if mesh.is_mixed() {
+        let nc = mesh.cell_types.len();
+        if mesh.cell_labels.len() != nc {
+            bail!("mixed MeshView cell_labels len {} != cell_types len {nc}", mesh.cell_labels.len());
+        }
+        if mesh.cell_offsets.len() != nc + 1 {
+            bail!("mixed MeshView cell_offsets len {} != {}", mesh.cell_offsets.len(), nc + 1);
+        }
+        if mesh.cell_offsets.first().copied() != Some(0) || mesh.cell_offsets[nc] as usize != mesh.cells.len() {
+            bail!("mixed MeshView cell_offsets endpoints invalid for cells len {}", mesh.cells.len());
+        }
+        let mut xdmf_topo = Vec::with_capacity(nc + mesh.cells.len());
+        for c in 0..nc {
+            let ct = mesh.cell_types[c];
+            let nv = cell_type_n_verts(ct)
+                .ok_or_else(|| anyhow!("mixed MeshView cell {c} has unknown topology code {ct}"))?;
+            let a = mesh.cell_offsets[c];
+            let b = mesh.cell_offsets[c + 1];
+            if b < a || (b - a) as usize != nv {
+                bail!("mixed MeshView cell {c}: type {ct} expects {nv} vertices, got {}..{b}", a);
+            }
+            xdmf_topo.push(ct as u32);
+            xdmf_topo.extend_from_slice(&mesh.cells[a as usize..b as usize]);
+        }
+        let nf = mesh.facet_labels.len();
+        if mesh.facet_offsets.len() != nf + 1 {
+            bail!("mixed MeshView facet_offsets len {} != {}", mesh.facet_offsets.len(), nf + 1);
+        }
+        if mesh.facet_offsets.first().copied() != Some(0) || mesh.facet_offsets[nf] as usize != mesh.facets.len() {
+            bail!("mixed MeshView facet_offsets endpoints invalid for facets len {}", mesh.facets.len());
+        }
+        for f in 0..nf {
+            if mesh.facet_offsets[f + 1] < mesh.facet_offsets[f] {
+                bail!("mixed MeshView facet_offsets not monotonic at {f}");
+            }
+        }
+        m.set_attr("cell_topology", text_attr_checked("Mixed")?);
+        fill_v4_u8(m.create_dataset("cell_types"), mesh.cell_types, layout);
+        fill_v4_u32(m.create_dataset("cell_offsets"), mesh.cell_offsets, 0, layout);
+        fill_v4_u32(m.create_dataset("cell_vertices"), mesh.cells, 0, layout);
+        fill_v4_i32(m.create_dataset("cell_labels"), mesh.cell_labels, 0, layout);
+        fill_v4_u32(m.create_dataset("facet_offsets"), mesh.facet_offsets, 0, layout);
+        fill_v4_u32(m.create_dataset("facet_vertices"), mesh.facets, 0, layout);
+        fill_v4_i32(m.create_dataset("facet_labels"), mesh.facet_labels, 0, layout);
+        fill_v4_u32(m.create_dataset("xdmf_topology"), &xdmf_topo, 0, layout);
+    } else {
+        fill_v4_u32(m.create_dataset("cells"), mesh.cells, d + 1, layout);
+        fill_v4_i32(m.create_dataset("cell_labels"), mesh.cell_labels, 0, layout);
+        fill_v4_u32(m.create_dataset("facets"), mesh.facets, d, layout);
+        fill_v4_i32(m.create_dataset("facet_labels"), mesh.facet_labels, 0, layout);
+    }
     if !mesh.edge_node_pairs.is_empty() {
         let pairs: Vec<u32> = mesh.edge_node_pairs.iter().flat_map(|e| *e).collect();
         let pos: Vec<f64> = mesh.edge_node_points.iter().flat_map(|e| *e).collect();
@@ -712,6 +766,12 @@ fn write_v4_mesh_datasets(
     if !mesh.qp_edge_pairs.is_empty() {
         let qp_pairs: Vec<u32> = mesh.qp_edge_pairs.iter().flat_map(|e| *e).collect();
         fill_v4_u32(m.create_dataset("qp_edge_pairs"), &qp_pairs, 2, layout);
+    }
+    if !mesh.quad_face_node_keys.is_empty() {
+        let keys: Vec<u32> = mesh.quad_face_node_keys.iter().flat_map(|k| *k).collect();
+        let pos: Vec<f64> = mesh.quad_face_node_points.iter().flat_map(|p| *p).collect();
+        fill_v4_u32(m.create_dataset("quad_face_node_keys"), &keys, 4, layout);
+        fill_v4_f64(m.create_dataset("quad_face_node_points"), &pos, 3, layout);
     }
     Ok(())
 }

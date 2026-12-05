@@ -831,6 +831,83 @@ impl MixedDiscretisation {
             && self.facet_types.iter().all(|&f| f == want_facet)
     }
 
+    /// Maximum local scalar DOF count across all cells in this mesh under `space` (`0` if empty).
+    pub fn max_lagrange_nloc(&self, space: crate::fem_mixed::LagrangeSpace) -> usize {
+        self.cell_types
+            .iter()
+            .map(|&ct| crate::fem_mixed::lagrange_nloc(ct, space))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Reconstructs the typed [`CellMesh<D>`] from this mixed discretisation without splitting cells.
+    pub fn to_cell_mesh<const D: usize>(&self) -> Result<CellMesh<D>, String> {
+        if self.dim != D {
+            return Err(format!(
+                "MixedDiscretisation::to_cell_mesh<{D}> called on {}D mesh",
+                self.dim
+            ));
+        }
+        let mut points = Vec::with_capacity(self.n_points());
+        for c in self.points.chunks_exact(D) {
+            let mut p = [0.0; D];
+            p.copy_from_slice(c);
+            points.push(p);
+        }
+        let mut cm = CellMesh::<D> {
+            points,
+            types: self.cell_types.clone(),
+            offsets: self.cell_offsets.clone(),
+            conn: self.cell_conn.clone(),
+            label: self.cell_labels.clone(),
+            facet_offsets: self.facet_offsets.clone(),
+            facet_conn: self.facet_conn.clone(),
+            facet_label: self.facet_labels.clone(),
+            ..Default::default()
+        };
+        if !self.edge_nodes.is_empty() {
+            cm.set_edge_nodes(self.edge_nodes.iter().filter_map(|&(eid, p3)| {
+                self.edges.get(eid as usize).map(|&(a, b)| {
+                    let mut p = [0.0; D];
+                    p.copy_from_slice(&p3[..D]);
+                    ([a, b], p)
+                })
+            }));
+        }
+        if !self.quad_face_nodes.is_empty() {
+            cm.set_quad_face_nodes(self.quad_face_nodes.iter().filter_map(|&(id, p3)| {
+                let mut p = [0.0; D];
+                p.copy_from_slice(&p3[..D]);
+                if D == 3 {
+                    self.quad_faces.get(id as usize).map(|&q| (q, p))
+                } else {
+                    let vs = self.cell(id as usize);
+                    (vs.len() == 4).then(|| ([vs[0], vs[1], vs[2], vs[3]], p))
+                }
+            }));
+        }
+        if !self.qp_edges.is_empty() {
+            let mut qp: Vec<[u32; 2]> = self
+                .qp_edges
+                .iter()
+                .filter_map(|&eid| self.edges.get(eid as usize).map(|&(a, b)| [a, b]))
+                .collect();
+            qp.sort_unstable();
+            qp.dedup();
+            cm.qp_edges = qp;
+        }
+        Ok(cm)
+    }
+
+    /// Reconstructs the untyped [`crate::mesh::Mesh`] exchange wrapper from this mixed discretisation.
+    pub fn to_mesh(&self) -> Result<crate::mesh::Mesh, String> {
+        match self.dim {
+            2 => Ok(crate::mesh::Mesh::D2(self.to_cell_mesh::<2>()?)),
+            3 => Ok(crate::mesh::Mesh::D3(self.to_cell_mesh::<3>()?)),
+            d => Err(format!("mesh dimension {d} is not supported")),
+        }
+    }
+
     /// Sorted unique domain labels present in `cell_labels`.
     pub fn domain_labels(&self) -> Vec<i32> {
         self.cell_labels
@@ -1162,5 +1239,60 @@ mod tests {
         let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
         let err = md.validate_conforming().unwrap_err();
         assert!(err.contains("Tri-to-Quad"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn mixed_discretisation_round_trips_cell_mesh_2d_and_3d_losslessly() {
+        // 2D Tri + Quad with curved edge & curved quad center & qp_edge
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+        ];
+        cm2.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        cm2.push_cell(CellType::Quad, &[1, 3, 4, 5], 2);
+        cm2.push_facet(&[0, 1], 10);
+        cm2.push_facet(&[1, 3], 11);
+        cm2.set_edge_nodes([([0, 1], [0.5, 0.01]), ([1, 3], [1.5, 0.02])]);
+        cm2.set_quad_face_nodes([([1, 3, 4, 5], [1.51, 0.51])]);
+        cm2.qp_edges = vec![[0, 1]];
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        let back2 = md2.to_cell_mesh::<2>().unwrap();
+        assert_eq!(back2, cm2);
+
+        // 3D Hex + Prism + Tet with curved quad center, curved edge, and qp_edge
+        let mut cm3 = CellMesh::<3>::new();
+        cm3.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [1.3, 0.3, 2.0],
+        ];
+        cm3.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm3.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm3.push_cell(CellType::Tet, &[5, 9, 6, 10], 3);
+        cm3.push_facet(&[0, 3, 2, 1], 1);
+        cm3.push_facet(&[5, 9, 10], 2);
+        cm3.set_edge_nodes([([0, 1], [0.5, -0.02, 0.0]), ([5, 9], [1.5, 0.01, 1.0])]);
+        cm3.set_quad_face_nodes([([0, 1, 2, 3], [0.5, 0.5, -0.01])]);
+        cm3.qp_edges = vec![[5, 9]];
+        let md3 = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        assert_eq!(
+            md3.max_lagrange_nloc(crate::fem_mixed::LagrangeSpace::Order2Serendipity),
+            20
+        );
+        let back3 = md3.to_cell_mesh::<3>().unwrap();
+        assert_eq!(back3, cm3);
     }
 }

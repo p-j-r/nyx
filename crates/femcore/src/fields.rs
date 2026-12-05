@@ -8,7 +8,10 @@
 //! (3D) or the cells (2D); for P2 results each triangle is split in four so the midpoint values show.
 
 use crate::fem::{geometry, shape, CurvedTet};
-use crate::mesh::SimplexMesh;
+use crate::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+use crate::mesh::cells::CellType;
+use crate::mesh::mixed::FacetType;
+use crate::mesh::{MixedDiscretisation, SimplexMesh};
 
 /// Barycentric coordinates of the local dofs (vertices, then edge midpoints).
 pub fn local_bary(dim: usize, order: usize) -> Vec<Vec<f64>> {
@@ -251,6 +254,147 @@ impl Display {
     pub fn pick(&self, values: &[f64]) -> Vec<f32> {
         self.dofs.iter().map(|&d| values[d] as f32).collect()
     }
+
+    /// Surface display mesh built directly on a [`MixedDiscretisation`] without tetrahedralising
+    /// quadrilaterals or splitting structured surface quads.
+    pub fn from_mixed(mixed: &MixedDiscretisation, order: usize) -> Self {
+        let d = mixed.dim;
+        let ord = if order <= 1 { 1 } else { 2 };
+        let space = if ord == 1 {
+            LagrangeSpace::Order1
+        } else {
+            LagrangeSpace::Order2Serendipity
+        };
+        let dm = MixedLagrangeDofMap::new(mixed, space);
+        let mut tris_dof: Vec<[usize; 3]> = vec![];
+        let mut tri_label: Vec<i32> = vec![];
+
+        fn push_tri(
+            tris_dof: &mut Vec<[usize; 3]>,
+            tri_label: &mut Vec<i32>,
+            v: [usize; 3],
+            e: Option<[usize; 3]>,
+            label: i32,
+        ) {
+            if let Some([e01, e02, e12]) = e {
+                for s in [
+                    [v[0], e01, e02],
+                    [e01, v[1], e12],
+                    [e02, e12, v[2]],
+                    [e01, e12, e02],
+                ] {
+                    tris_dof.push(s);
+                    tri_label.push(label);
+                }
+            } else {
+                tris_dof.push(v);
+                tri_label.push(label);
+            }
+        }
+        fn push_quad(
+            tris_dof: &mut Vec<[usize; 3]>,
+            tri_label: &mut Vec<i32>,
+            v: [usize; 4],
+            e: Option<[usize; 4]>,
+            label: i32,
+        ) {
+            if let Some([e01, e12, e23, e30]) = e {
+                for s in [
+                    [v[0], e01, e30],
+                    [v[1], e12, e01],
+                    [v[2], e23, e12],
+                    [v[3], e30, e23],
+                    [e01, e12, e23],
+                    [e01, e23, e30],
+                ] {
+                    tris_dof.push(s);
+                    tri_label.push(label);
+                }
+            } else {
+                tris_dof.push([v[0], v[1], v[2]]);
+                tri_label.push(label);
+                tris_dof.push([v[0], v[2], v[3]]);
+                tri_label.push(label);
+            }
+        }
+
+        if d == 2 {
+            for c in 0..mixed.n_cells() {
+                let cd = dm.cell_dofs(c);
+                let label = mixed.cell_labels[c];
+                match mixed.cell_type(c) {
+                    CellType::Tri => push_tri(
+                        &mut tris_dof,
+                        &mut tri_label,
+                        [cd[0], cd[1], cd[2]],
+                        (ord == 2).then(|| [cd[3], cd[4], cd[5]]),
+                        label,
+                    ),
+                    CellType::Quad => push_quad(
+                        &mut tris_dof,
+                        &mut tri_label,
+                        [cd[0], cd[1], cd[2], cd[3]],
+                        (ord == 2).then(|| [cd[4], cd[5], cd[6], cd[7]]),
+                        label,
+                    ),
+                    other => unreachable!("2D mixed cell {other:?}"),
+                }
+            }
+        } else {
+            let mut fbuf = Vec::new();
+            for f in 0..mixed.n_facets() {
+                dm.facet_dofs(mixed, f, &mut fbuf);
+                let label = mixed.facet_labels[f];
+                match mixed.facet_type(f) {
+                    FacetType::Tri3 => push_tri(
+                        &mut tris_dof,
+                        &mut tri_label,
+                        [fbuf[0], fbuf[1], fbuf[2]],
+                        (ord == 2).then(|| [fbuf[3], fbuf[4], fbuf[5]]),
+                        label,
+                    ),
+                    FacetType::Quad4 => push_quad(
+                        &mut tris_dof,
+                        &mut tri_label,
+                        [fbuf[0], fbuf[1], fbuf[2], fbuf[3]],
+                        (ord == 2).then(|| [fbuf[4], fbuf[5], fbuf[6], fbuf[7]]),
+                        label,
+                    ),
+                    FacetType::Edge2 => unreachable!("3D mixed facet Edge2"),
+                }
+            }
+        }
+
+        let mut used: Vec<usize> = tris_dof.iter().flatten().copied().collect();
+        used.sort_unstable();
+        used.dedup();
+        let mut map = std::collections::HashMap::with_capacity(used.len());
+        for (i, &dof) in used.iter().enumerate() {
+            map.insert(dof, i as u32);
+        }
+        let co = dm.dof_coordinates(mixed);
+        let points = used
+            .iter()
+            .map(|&dof| {
+                let mut p = [0f32; 3];
+                for k in 0..d {
+                    p[k] = co[dof * d + k] as f32;
+                }
+                p
+            })
+            .collect();
+        let tris = tris_dof
+            .iter()
+            .map(|t| [map[&t[0]], map[&t[1]], map[&t[2]]])
+            .collect();
+        Display {
+            dim: d,
+            dofs: used,
+            points,
+            tris,
+            tri_label,
+        }
+    }
 }
 
 // ------------------------------------------------------------------ per-cell nodal fields (the "fields" stage)
@@ -280,6 +424,20 @@ impl CellFields {
         CellFields {
             order,
             nloc: mesh.nloc(order),
+            fields: vec![],
+        }
+    }
+
+    /// Initializes padded per-cell fields for a [`MixedDiscretisation`] (`nloc = max_lagrange_nloc`).
+    pub fn new_mixed(mixed: &MixedDiscretisation, order: usize) -> Self {
+        let space = if order <= 1 {
+            LagrangeSpace::Order1
+        } else {
+            LagrangeSpace::Order2Serendipity
+        };
+        CellFields {
+            order,
+            nloc: mixed.max_lagrange_nloc(space),
             fields: vec![],
         }
     }
@@ -326,5 +484,68 @@ impl CellFields {
     pub fn node_average(&self, mesh: &SimplexMesh, name: &str) -> Option<Vec<f64>> {
         self.get(name)
             .map(|f| node_average(mesh, &f.re, 1, self.order))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::cells::CellMesh;
+
+    #[test]
+    fn display_from_mixed_matches_simplex_and_covers_mixed_quad_surfaces() {
+        let sm = crate::testkit::rect(1.0, 0.5, 3, 2);
+        let md_simp = MixedDiscretisation::from_simplex_mesh(&sm).unwrap();
+        for ord in [1usize, 2] {
+            let d_ref = Display::new(&sm, ord);
+            let d_mix = Display::from_mixed(&md_simp, ord);
+            assert_eq!(d_mix.dim, d_ref.dim);
+            assert_eq!(d_mix.dofs, d_ref.dofs);
+            assert_eq!(d_mix.points, d_ref.points);
+            assert_eq!(d_mix.tris, d_ref.tris);
+            assert_eq!(d_mix.tri_label, d_ref.tri_label);
+        }
+
+        // 2D Tri + Quad mixed mesh
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+        ];
+        cm2.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        cm2.push_cell(CellType::Quad, &[1, 3, 4, 5], 2);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        assert_eq!(Display::from_mixed(&md2, 1).tris.len(), 1 + 2);
+        assert_eq!(Display::from_mixed(&md2, 2).tris.len(), 4 + 6);
+        assert_eq!(CellFields::new_mixed(&md2, 2).nloc, 8);
+
+        // 3D mixed (Hex + Prism + Tet) with Tri3 + Quad4 facets
+        let mut cm3 = CellMesh::<3>::new();
+        cm3.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [1.3, 0.3, 2.0],
+        ];
+        cm3.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm3.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm3.push_cell(CellType::Tet, &[5, 9, 6, 10], 3);
+        cm3.push_facet(&[0, 3, 2, 1], 10);
+        cm3.push_facet(&[5, 9, 10], 11);
+        let md3 = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        assert_eq!(Display::from_mixed(&md3, 1).tris.len(), 2 + 1);
+        assert_eq!(Display::from_mixed(&md3, 2).tris.len(), 6 + 4);
+        assert_eq!(CellFields::new_mixed(&md3, 2).nloc, 20);
     }
 }

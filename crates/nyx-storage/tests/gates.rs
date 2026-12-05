@@ -657,6 +657,7 @@ fn gate3_ec02_ec06_ec07_ec08_bm5_roundtrip_compression_filters_ieee_sweep() -> R
         edge_node_pairs: vec![[0, 1], [1, 2], [2, 0]],
         edge_node_points: vec![[0.1e-6, 0.2e-6, 0.0], [0.3e-6, 0.4e-6, 0.0], [-0.1e-6, 0.0, 0.0]],
         qp_edge_pairs: Vec::new(),
+        ..Default::default()
     };
     let headers_2d: Vec<ModeHeader> = (0..n_modes_2d)
         .map(|k| ModeHeader {
@@ -745,6 +746,7 @@ fn gate3_ec02_ec06_ec07_ec08_bm5_roundtrip_compression_filters_ieee_sweep() -> R
         edge_node_pairs: Vec::new(),
         edge_node_points: Vec::new(),
         qp_edge_pairs: Vec::new(),
+        ..Default::default()
     };
     let headers_3d: Vec<ModeHeader> = (0..n_modes_3d)
         .map(|k| ModeHeader {
@@ -1169,6 +1171,7 @@ fn gate4_ec09_bounded_memory_600mb_3d_tet10_single_mode_slice() -> Result<()> {
         edge_node_pairs: Vec::new(),
         edge_node_points: Vec::new(),
         qp_edge_pairs: Vec::new(),
+        ..Default::default()
     };
     let headers: Vec<ModeHeader> = (0..n_modes)
         .map(|k| ModeHeader {
@@ -2792,6 +2795,7 @@ fn write_results_v4_view_matches_owned_writer_and_round_trips_extensions_and_ran
             edge_node_pairs: Vec::new(),
             edge_node_points: Vec::new(),
             qp_edge_pairs: Vec::new(),
+            ..Default::default()
         },
         mesh_dim: 2,
         mesh_points_count: 4,
@@ -2915,6 +2919,267 @@ fn write_results_v4_view_matches_owned_writer_and_round_trips_extensions_and_ran
     let rt_rank1 = read_results_v4(&p_rank1, ReadBudgetConfig::default())?;
     assert_eq!(rt_rank1.results[0].1.solutions, rec.results[0].1.solutions);
     assert_eq!(rt_rank1.results[0].1.extensions_json, rec.results[0].1.extensions_json);
+
+    let _ = std::fs::remove_dir_all(&scratch);
+    Ok(())
+}
+
+#[test]
+fn mixed_cell_mesh_v4_round_trip_xdmf_and_budget_checks() -> Result<()> {
+    use nyx_storage::{
+        generate_direct_xdmf, generate_results_xdmf_mixed, read_results_v4, read_results_v4_summary,
+        write_results_v4_view, CellFieldRecord, FieldRecord, ModeHeader, PhysicsResultRecord, ProvenanceRecord,
+        ResultsFileRecord, SolutionRecord, XdmfFieldRef, XdmfPhysicsGrid, XdmfSolutionGrid, XdmfTarget, CELL_TYPE_HEX,
+        CELL_TYPE_PRISM, CELL_TYPE_QUAD, CELL_TYPE_TET, CELL_TYPE_TRI,
+    };
+
+    let scratch = std::env::temp_dir().join(format!("nyx-storage-mixed-v4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch)?;
+
+    // 1. 2D Tri + Quad mixed mesh with curved edge & quad center nodes
+    let mesh_2d = MeshData {
+        cell_topology: "Mixed".into(),
+        element_family: "Lagrange".into(),
+        element_degree: 1,
+        space_dimension: 2,
+        cell_labels: vec![1, 2],
+        cells_shape: [2, 0],
+        cells: vec![0, 1, 2, 1, 3, 4, 2],
+        facet_labels: vec![1, 2],
+        facets_shape: [2, 0],
+        facets: vec![0, 1, 1, 3],
+        points_shape: [5, 2],
+        points: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 2.0, 1.0],
+        edge_node_pairs: vec![[0, 1]],
+        edge_node_points: vec![[0.5, 0.02, 0.0]],
+        qp_edge_pairs: vec![[0, 2]],
+        cell_types: vec![CELL_TYPE_TRI, CELL_TYPE_QUAD],
+        cell_offsets: vec![0, 3, 7],
+        facet_offsets: vec![0, 2, 4],
+        quad_face_node_keys: vec![[1, 2, 3, 4]],
+        quad_face_node_points: vec![[1.51, 0.52, 0.0]],
+    };
+    let rec_2d = ResultsFileRecord {
+        project_json: "{\"format\":1,\"title\":\"mixed-2d\"}".into(),
+        mesh: mesh_2d.clone(),
+        mesh_dim: 2,
+        mesh_points_count: 5,
+        mesh_cells_count: 2,
+        fields_saved: true,
+        provenance: ProvenanceRecord {
+            writer: "serial".into(),
+            processes: 1,
+            nyx_version: "0.5.0".into(),
+            git_commit: "test".into(),
+            rustc_version: "rustc".into(),
+            ..Default::default()
+        },
+        results: vec![(
+            "dfs".into(),
+            PhysicsResultRecord {
+                physics: "dfs".into(),
+                study: "electrostatic".into(),
+                order: 2,
+                dim: 2,
+                dofs: 14,
+                seconds: 0.02,
+                scalars: vec![],
+                log: vec![],
+                diagnostics_json: None,
+                error_budget_json: None,
+                mode_scalars_json: None,
+                extensions_json: None,
+                field_sample_order: None,
+                dof_points: vec![],
+                dof_cells: vec![],
+                cell_nloc: 0,
+                mesh: None,
+                solutions: vec![SolutionRecord {
+                    label: "stationary".into(),
+                    value: None,
+                    eigenvalue: None,
+                    fields: vec![FieldRecord {
+                        name: "V".into(),
+                        unit: "V".into(),
+                        components: vec![],
+                        values: (0..14).map(|i| i as f64 * 0.1).collect(),
+                        sample_order: Some(2),
+                    }],
+                    cell_fields: vec![CellFieldRecord {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: 8,
+                        re: (0..16).map(|i| -(i as f64) * 0.25).collect(),
+                        im: vec![],
+                        sample_order: None,
+                    }],
+                }],
+            },
+        )],
+    };
+    let p2 = scratch.join("mixed_2d.h5");
+    write_results_v4_view(&p2, &rec_2d.as_view(), FieldStorageLayout::L2ShuffleLzfPacked)?;
+    let sum_2d = read_results_v4_summary(&p2, ReadBudgetConfig::default())?;
+    assert_eq!((sum_2d.dim, sum_2d.points, sum_2d.cells), (2, 5, 2));
+    let rt_2d = read_results_v4(&p2, ReadBudgetConfig::default())?;
+    assert_eq!(rt_2d.mesh, mesh_2d);
+    assert_eq!(rt_2d.results[0].1.solutions, rec_2d.results[0].1.solutions);
+
+    // 2. 3D Tet + Prism + Hex mixed mesh + XDMF mixed topology + padded CellField (nloc = 20)
+    // Vertices 0..14: Tet(0,1,2,3), Prism(4,5,6,7,8,9), Hex(4,10,11,5, 7,12,13,8)
+    let mesh_3d = MeshData {
+        cell_topology: "Mixed".into(),
+        element_family: "Lagrange".into(),
+        element_degree: 1,
+        space_dimension: 3,
+        cell_labels: vec![1, 1, 2],
+        cells_shape: [3, 0],
+        cells: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 4, 10, 11, 5, 7, 12, 13, 8],
+        facet_labels: vec![10, 11],
+        facets_shape: [2, 0],
+        facets: vec![0, 1, 2, 4, 10, 11, 5],
+        points_shape: [14, 3],
+        points: (0..42).map(|i| i as f64 * 0.05).collect(),
+        edge_node_pairs: vec![[4, 10]],
+        edge_node_points: vec![[0.5, 0.01, 0.02]],
+        qp_edge_pairs: vec![[0, 3]],
+        cell_types: vec![CELL_TYPE_TET, CELL_TYPE_PRISM, CELL_TYPE_HEX],
+        cell_offsets: vec![0, 4, 10, 18],
+        facet_offsets: vec![0, 3, 7],
+        quad_face_node_keys: vec![[4, 5, 10, 11]],
+        quad_face_node_points: vec![[0.25, 0.25, 0.03]],
+    };
+    let mut cf_re = vec![0.0; 3 * 20];
+    let mut cf_im = vec![0.0; 3 * 20];
+    for (i, (r, im)) in cf_re.iter_mut().zip(cf_im.iter_mut()).enumerate() {
+        *r = (i as f64) * 1.125;
+        *im = -(i as f64) * 0.375;
+    }
+    let rec_3d = ResultsFileRecord {
+        project_json: "{\"format\":1,\"title\":\"mixed-3d\"}".into(),
+        mesh: mesh_3d.clone(),
+        mesh_dim: 3,
+        mesh_points_count: 14,
+        mesh_cells_count: 3,
+        fields_saved: true,
+        provenance: rec_2d.provenance.clone(),
+        results: vec![(
+            "ems".into(),
+            PhysicsResultRecord {
+                physics: "ems".into(),
+                study: "cavity".into(),
+                order: 2,
+                dim: 3,
+                dofs: 50,
+                seconds: 0.15,
+                scalars: vec![],
+                log: vec![],
+                diagnostics_json: None,
+                error_budget_json: None,
+                mode_scalars_json: None,
+                extensions_json: None,
+                field_sample_order: None,
+                dof_points: vec![],
+                dof_cells: vec![],
+                cell_nloc: 0,
+                mesh: None,
+                solutions: vec![SolutionRecord {
+                    label: "mode_0".into(),
+                    value: Some(5.0e9),
+                    eigenvalue: Some([5.0e9, 1.2e5]),
+                    fields: vec![FieldRecord {
+                        name: "|E|".into(),
+                        unit: "V/m".into(),
+                        components: vec![],
+                        values: (0..14).map(|i| (i as f64) + 0.5).collect(),
+                        sample_order: Some(1),
+                    }],
+                    cell_fields: vec![CellFieldRecord {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: 20,
+                        re: cf_re,
+                        im: cf_im,
+                        sample_order: None,
+                    }],
+                }],
+            },
+        )],
+    };
+    let p3 = scratch.join("mixed_3d.h5");
+    write_results_v4_view(&p3, &rec_3d.as_view(), FieldStorageLayout::L2ShuffleLzfPacked)?;
+    let rt_3d = read_results_v4(&p3, ReadBudgetConfig::default())?;
+    assert_eq!(rt_3d.mesh, mesh_3d);
+    assert_eq!(rt_3d.results[0].1.solutions, rec_3d.results[0].1.solutions);
+
+    let xdmf_direct = generate_direct_xdmf(
+        "mixed_3d.h5",
+        &mesh_3d,
+        "ems",
+        &[ModeHeader { mode_index: 0, eig_re: 5.0e9, eig_im: 1.2e5, label: "mode_0".into() }],
+        &[("00_|E|".into(), "|E|".into(), 1)],
+    )?;
+    assert!(xdmf_direct.contains("TopologyType=\"Mixed\" NumberOfElements=\"3\""), "{xdmf_direct}");
+    assert!(
+        xdmf_direct.contains(
+            "Dimensions=\"21\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">mixed_3d.h5:/mesh/xdmf_topology"
+        ),
+        "{xdmf_direct}"
+    );
+    let xdmf_res = generate_results_xdmf_mixed(
+        "mixed_3d.h5",
+        true,
+        14,
+        3,
+        3,
+        &[XdmfPhysicsGrid {
+            code: "ems".into(),
+            study: "cavity".into(),
+            dim: 3,
+            order: 2,
+            n_cells: 3,
+            n_dofs: 50,
+            cell_nloc: 0,
+            solutions: vec![XdmfSolutionGrid {
+                value: Some(5.0e9),
+                fields: vec![XdmfFieldRef { name: "|E|".into(), components: vec![] }],
+            }],
+        }],
+        XdmfTarget::ParaViewStraight,
+        Some(mesh_3d.cell_types.len() + mesh_3d.cells.len()),
+    )?;
+    assert!(xdmf_res.contains("TopologyType=\"Mixed\" NumberOfElements=\"3\""), "{xdmf_res}");
+    assert!(xdmf_res.contains("mixed_3d.h5:/mesh/xdmf_topology"), "{xdmf_res}");
+
+    // 3. Budget & malformed mixed CSR offset rejection
+    let tight = ReadBudgetConfig { max_dataset_bytes: 32, max_total_result_bytes: 64, ..Default::default() };
+    assert!(read_results_v4(&p3, tight).is_err());
+
+    let mut bad_rec = rec_3d.clone();
+    bad_rec.mesh.cell_offsets = vec![0, 5, 10, 18]; // Tet cannot have 5 vertices
+    let bad_write_path = scratch.join("bad_write.h5");
+    assert!(write_results_v4_view(&bad_write_path, &bad_rec.as_view(), FieldStorageLayout::L2ShuffleLzfPacked).is_err());
+
+    let p_bad_csr = scratch.join("bad_mixed_csr.h5");
+    let mut fb = hdf5_pure::FileBuilder::new();
+    fb.set_attr("format", hdf5_pure::AttrValue::VarLenString("nyx-results".into()));
+    fb.set_attr("version", hdf5_pure::AttrValue::I32(4));
+    fb.create_dataset("project").with_u8_data(b"{}");
+    let mut mg = fb.create_group("mesh");
+    mg.create_dataset("points").with_f64_data(&mesh_3d.points).with_shape(&[14, 3]);
+    mg.create_dataset("cell_types").with_u8_data(&mesh_3d.cell_types);
+    mg.create_dataset("cell_offsets").with_u32_data(&[0, 10, 4, 18]); // non-monotonic/mismatch
+    mg.create_dataset("cell_vertices").with_u32_data(&mesh_3d.cells);
+    mg.create_dataset("cell_labels").with_i32_data(&mesh_3d.cell_labels);
+    mg.create_dataset("facet_offsets").with_u32_data(&mesh_3d.facet_offsets);
+    mg.create_dataset("facet_vertices").with_u32_data(&mesh_3d.facets);
+    mg.create_dataset("facet_labels").with_i32_data(&mesh_3d.facet_labels);
+    fb.add_group(mg.finish());
+    let rg = fb.create_group("results");
+    fb.add_group(rg.finish());
+    fb.write(&p_bad_csr)?;
+    assert!(read_results_v4(&p_bad_csr, ReadBudgetConfig::default()).is_err());
 
     let _ = std::fs::remove_dir_all(&scratch);
     Ok(())

@@ -20,8 +20,8 @@ pub use writer::{
     write_results_v4_view,
 };
 pub use xdmf::{
-    generate_direct_xdmf, generate_results_xdmf, viz_link_name, write_direct_xdmf, write_results_xdmf, XdmfFieldRef,
-    XdmfPhysicsGrid, XdmfSolutionGrid, XdmfTarget,
+    generate_direct_xdmf, generate_results_xdmf, generate_results_xdmf_mixed, viz_link_name, write_direct_xdmf,
+    write_results_xdmf, XdmfFieldRef, XdmfPhysicsGrid, XdmfSolutionGrid, XdmfTarget,
 };
 
 /// Dataset storage layout for FEM cell and nodal fields.
@@ -105,6 +105,30 @@ impl ReadBudgetConfig {
     }
 }
 
+/// XDMF topology code for a linear 3-node triangle.
+pub const CELL_TYPE_TRI: u8 = 4;
+/// XDMF topology code for a linear 4-node quadrilateral.
+pub const CELL_TYPE_QUAD: u8 = 5;
+/// XDMF topology code for a linear 4-node tetrahedron.
+pub const CELL_TYPE_TET: u8 = 6;
+/// XDMF topology code for a linear 6-node triangular prism (wedge).
+pub const CELL_TYPE_PRISM: u8 = 8;
+/// XDMF topology code for a linear 8-node hexahedron.
+pub const CELL_TYPE_HEX: u8 = 9;
+
+/// Returns the number of corner vertices for an XDMF cell topology code, or `None` if unknown.
+#[inline]
+pub fn cell_type_n_verts(code: u8) -> Option<usize> {
+    match code {
+        CELL_TYPE_TRI => Some(3),
+        CELL_TYPE_QUAD => Some(4),
+        CELL_TYPE_TET => Some(4),
+        CELL_TYPE_PRISM => Some(6),
+        CELL_TYPE_HEX => Some(8),
+        _ => None,
+    }
+}
+
 /// Complete mesh topology, connectivity, coordinates, and optional curved-edge geometry.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshData {
@@ -126,6 +150,39 @@ pub struct MeshData {
     pub edge_node_points: Vec<[f64; 3]>,
     #[serde(default)]
     pub qp_edge_pairs: Vec<[u32; 2]>,
+    /// XDMF cell type codes (`CELL_TYPE_*`), non-empty only for native mixed-cell meshes.
+    #[serde(default)]
+    pub cell_types: Vec<u8>,
+    /// CSR offsets (`len = n_cells + 1`) into `cells` when [`Self::is_mixed`] is true.
+    #[serde(default)]
+    pub cell_offsets: Vec<u32>,
+    /// CSR offsets (`len = n_facets + 1`) into `facets` when [`Self::is_mixed`] is true.
+    #[serde(default)]
+    pub facet_offsets: Vec<u32>,
+    /// Curved quad-face center node keys (`canonical_quad_face`) for native mixed meshes.
+    #[serde(default)]
+    pub quad_face_node_keys: Vec<[u32; 4]>,
+    /// Curved quad-face center coordinates paired 1:1 with `quad_face_node_keys`.
+    #[serde(default)]
+    pub quad_face_node_points: Vec<[f64; 3]>,
+}
+
+impl MeshData {
+    /// True when the mesh stores variable-shape native mixed cells (`cell_types` populated).
+    #[inline]
+    pub fn is_mixed(&self) -> bool {
+        !self.cell_types.is_empty()
+    }
+
+    /// Number of cells in either pure-simplex or native mixed representation.
+    #[inline]
+    pub fn n_cells(&self) -> usize {
+        if self.is_mixed() {
+            self.cell_types.len()
+        } else {
+            self.cells_shape[0]
+        }
+    }
 }
 
 /// Name usable as an HDF5 link: `/` is the path separator; empty or `"."` is prefixed with `_`.
@@ -282,6 +339,19 @@ pub struct MeshView<'a> {
     pub edge_node_pairs: &'a [[u32; 2]],
     pub edge_node_points: &'a [[f64; 3]],
     pub qp_edge_pairs: &'a [[u32; 2]],
+    pub cell_types: &'a [u8],
+    pub cell_offsets: &'a [u32],
+    pub facet_offsets: &'a [u32],
+    pub quad_face_node_keys: &'a [[u32; 4]],
+    pub quad_face_node_points: &'a [[f64; 3]],
+}
+
+impl MeshView<'_> {
+    /// True when the borrowed mesh carries native mixed cell types/offsets.
+    #[inline]
+    pub fn is_mixed(&self) -> bool {
+        !self.cell_types.is_empty()
+    }
 }
 
 /// Borrowed provenance metadata view used by [`write_results_v4_view`].
@@ -383,6 +453,11 @@ impl MeshData {
             edge_node_pairs: &self.edge_node_pairs,
             edge_node_points: &self.edge_node_points,
             qp_edge_pairs: &self.qp_edge_pairs,
+            cell_types: &self.cell_types,
+            cell_offsets: &self.cell_offsets,
+            facet_offsets: &self.facet_offsets,
+            quad_face_node_keys: &self.quad_face_node_keys,
+            quad_face_node_points: &self.quad_face_node_points,
         }
     }
 }

@@ -29,7 +29,8 @@
 
 use crate::fem::{quad_rule, quad_rule_collapsed, shape, CurvedTet};
 use crate::fem_mixed::{
-    lagrange_shape, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
+    lagrange_nloc, lagrange_shape, quad_rule_mixed, IsoparametricCell, LagrangeSpace,
+    MixedLagrangeDofMap,
 };
 use crate::mesh::cells::{CellMesh, CellType};
 use crate::mesh::{Mesh, MixedDiscretisation, SimplexMesh};
@@ -524,6 +525,12 @@ pub enum SourceField<'f> {
         values: &'f [f64],
         ncomp: usize,
     },
+    /// un-averaged values at the local nodes of every mixed cell, fixed-stride padded to `nloc >= max_lagrange_nloc`
+    MixedCell {
+        space: LagrangeSpace,
+        nloc: usize,
+        values: &'f [f64],
+    },
 }
 
 impl SourceField<'_> {
@@ -533,7 +540,9 @@ impl SourceField<'_> {
             SourceField::Nodal { ncomp, .. } | SourceField::MixedNodal { ncomp, .. } => {
                 (*ncomp).max(1)
             }
-            SourceField::Cell { .. } | SourceField::PerCell { .. } => 1,
+            SourceField::Cell { .. }
+            | SourceField::PerCell { .. }
+            | SourceField::MixedCell { .. } => 1,
         }
     }
 
@@ -542,7 +551,8 @@ impl SourceField<'_> {
             SourceField::Nodal { values, .. }
             | SourceField::Cell { values, .. }
             | SourceField::PerCell { values }
-            | SourceField::MixedNodal { values, .. } => values,
+            | SourceField::MixedNodal { values, .. }
+            | SourceField::MixedCell { values, .. } => values,
         }
     }
 }
@@ -979,12 +989,31 @@ impl<'a> TransferIndex<'a> {
                     }
                 }
             }
+            (
+                SourceField::MixedCell {
+                    space,
+                    nloc,
+                    values,
+                },
+                SourceMesh::Mixed(m),
+            ) => {
+                let req = m.max_lagrange_nloc(*space);
+                if *nloc < req {
+                    return Err(TransferError::Length(format!(
+                        "mixed per-cell field: stride nloc {nloc} < required max_lagrange_nloc {req}"
+                    )));
+                }
+                fit("mixed per-cell field", values.len(), nc * nloc)?;
+            }
             (SourceField::Nodal { .. } | SourceField::Cell { .. }, SourceMesh::Mixed(_)) => {
                 return Err(TransferError::Unsupported(
                     "a simplex nodal or per-cell nodal field on a mixed-cell mesh".into(),
                 ))
             }
-            (SourceField::MixedNodal { .. }, SourceMesh::Simplex(_)) => {
+            (
+                SourceField::MixedNodal { .. } | SourceField::MixedCell { .. },
+                SourceMesh::Simplex(_),
+            ) => {
                 return Err(TransferError::Unsupported(
                     "a mixed-cell Lagrange field on a simplex mesh".into(),
                 ))
@@ -1050,6 +1079,27 @@ impl<'a> TransferIndex<'a> {
                     for k in 0..ncomp.min(out.len()) {
                         out[k] += n[a] * values[d * ncomp + k];
                     }
+                }
+            }
+            (
+                SourceField::MixedCell {
+                    space,
+                    nloc,
+                    values,
+                },
+                SourceMesh::Mixed(_),
+            ) => {
+                let ct = self.iso[c].cell_type;
+                let (n, _) = lagrange_shape(ct, *space, &loc.coords[..3]);
+                let cloc = lagrange_nloc(ct, *space);
+                let base = c * nloc;
+                if let Some(o) = out.first_mut() {
+                    *o = n
+                        .iter()
+                        .take(cloc)
+                        .enumerate()
+                        .map(|(a, w)| w * values[base + a])
+                        .sum();
                 }
             }
             _ => {}
@@ -2564,5 +2614,106 @@ mod tests {
         assert!(restrict_to_domains(&mesh, &[7]).is_err());
         assert!(same_exchange_mesh(&mesh, &mesh.clone()));
         assert!(!same_exchange_mesh(&mesh, &sub));
+    }
+
+    #[test]
+    fn mixed_cell_source_field_reproduces_polynomials_across_2d_and_3d_mixed_cells() {
+        // 2D Tri + Quad quadratic polynomial f(x, y) = 1.5 - 2x + 3y + 0.5 x y + 0.25 x^2
+        let f2 = |x: f64, y: f64| 1.5 - 2.0 * x + 3.0 * y + 0.5 * x * y + 0.25 * x * x;
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+        ];
+        cm2.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        cm2.push_cell(CellType::Quad, &[1, 3, 4, 5], 2);
+        cm2.push_cell(CellType::Tri, &[1, 5, 2], 1);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        let dm2 = MixedLagrangeDofMap::new(&md2, LagrangeSpace::Order2Serendipity);
+        let co2 = dm2.dof_coordinates(&md2);
+        let nloc2 = md2.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+        let mut vals2 = vec![0.0; md2.n_cells() * nloc2];
+        for c in 0..md2.n_cells() {
+            for (a, &d) in dm2.cell_dofs(c).iter().enumerate() {
+                vals2[c * nloc2 + a] = f2(co2[d * 2], co2[d * 2 + 1]);
+            }
+        }
+        let sf2 = SourceField::MixedCell {
+            space: LagrangeSpace::Order2Serendipity,
+            nloc: nloc2,
+            values: &vals2,
+        };
+        let idx2 = TransferIndex::new(
+            SourceMesh::Mixed(&md2),
+            &names2(),
+            TransferOptions::default(),
+        )
+        .unwrap();
+        for (p, dom) in [([0.2, 0.3], "Si"), ([1.6, 0.7], "SiO2"), ([0.7, 0.8], "Si")] {
+            let v = idx2.eval_scalar(&sf2, &p, Some(dom)).unwrap().unwrap();
+            assert!(
+                (v - f2(p[0], p[1])).abs() < 1e-11,
+                "{v} vs {}",
+                f2(p[0], p[1])
+            );
+        }
+
+        // 3D Tet + Prism + Hex padded to nloc = 20
+        let f3 = |x: f64, y: f64, z: f64| 0.5 + 1.2 * x - 0.7 * y + 2.1 * z + 0.3 * x * z;
+        let mut cm3 = CellMesh::<3>::new();
+        cm3.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [1.3, 0.3, 2.0],
+        ];
+        cm3.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm3.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm3.push_cell(CellType::Tet, &[5, 9, 6, 10], 1);
+        let md3 = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        let dm3 = MixedLagrangeDofMap::new(&md3, LagrangeSpace::Order2Serendipity);
+        let co3 = dm3.dof_coordinates(&md3);
+        let nloc3 = md3.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+        assert_eq!(nloc3, 20);
+        let mut vals3 = vec![0.0; md3.n_cells() * nloc3];
+        for c in 0..md3.n_cells() {
+            for (a, &d) in dm3.cell_dofs(c).iter().enumerate() {
+                vals3[c * nloc3 + a] = f3(co3[d * 3], co3[d * 3 + 1], co3[d * 3 + 2]);
+            }
+        }
+        let sf3 = SourceField::MixedCell {
+            space: LagrangeSpace::Order2Serendipity,
+            nloc: nloc3,
+            values: &vals3,
+        };
+        let idx3 = TransferIndex::new(
+            SourceMesh::Mixed(&md3),
+            &names2(),
+            TransferOptions::default(),
+        )
+        .unwrap();
+        for (p, dom) in [
+            ([0.4, 0.5, 0.6], "Si"),
+            ([1.2, 0.2, 0.4], "SiO2"),
+            ([1.4, 0.3, 1.3], "Si"),
+        ] {
+            let v = idx3.eval_scalar(&sf3, &p, Some(dom)).unwrap().unwrap();
+            assert!(
+                (v - f3(p[0], p[1], p[2])).abs() < 1e-11,
+                "{v} vs {}",
+                f3(p[0], p[1], p[2])
+            );
+        }
     }
 }

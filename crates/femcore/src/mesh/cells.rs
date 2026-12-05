@@ -146,7 +146,7 @@ impl CellType {
 }
 
 /// Mixed-cell mesh in `D` dimensions.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CellMesh<const D: usize> {
     /// Vertex coordinates.
     pub points: Vec<[f64; D]>,

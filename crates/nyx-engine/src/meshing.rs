@@ -39,6 +39,8 @@ pub struct MeshedModel {
     amr_adapted: bool,
     /// the solver view of the mesh (edges, P2 numbering), made on first use: what the plots read
     solver: std::sync::OnceLock<Arc<femcore::mesh::SimplexMesh>>,
+    /// cached native mixed-cell discretisation (no simplex splitting for Quad/Prism/Hex)
+    mixed: std::sync::OnceLock<Arc<femcore::mesh::MixedDiscretisation>>,
     /// cached canonical BLAKE3 digest (`blake3:...`) of the solver mesh
     canonical_blake3: std::sync::OnceLock<String>,
 }
@@ -120,6 +122,7 @@ impl MeshedModel {
             report: None,
             amr_adapted: false,
             solver: std::sync::OnceLock::new(),
+            mixed: std::sync::OnceLock::new(),
             canonical_blake3: std::sync::OnceLock::new(),
         })
     }
@@ -178,6 +181,13 @@ impl MeshedModel {
     pub fn solver_mesh(&self) -> Arc<femcore::mesh::SimplexMesh> {
         self.solver
             .get_or_init(|| Arc::new(self.mesh.discretise().expect("a mesh the mesher made can be discretised")))
+            .clone()
+    }
+
+    /// Cached native mixed-cell discretisation (`MixedDiscretisation`) preserving `Quad`, `Prism`, and `Hex` cells.
+    pub fn mixed_mesh(&self) -> Arc<femcore::mesh::MixedDiscretisation> {
+        self.mixed
+            .get_or_init(|| self.prepared.discretise_mixed().expect("a mesh the mesher made can be discretised"))
             .clone()
     }
 
@@ -652,6 +662,10 @@ impl MeshedModel {
         if let Some(s) = self.solver.get() {
             let _ = solver.set(s.clone());
         }
+        let mixed = std::sync::OnceLock::new();
+        if let Some(mx) = self.mixed.get() {
+            let _ = mixed.set(mx.clone());
+        }
         let canonical_blake3 = std::sync::OnceLock::new();
         if let Some(h) = self.canonical_blake3.get() {
             let _ = canonical_blake3.set(h.clone());
@@ -667,6 +681,7 @@ impl MeshedModel {
             report: self.report.clone(),
             amr_adapted: self.amr_adapted,
             solver,
+            mixed,
             canonical_blake3,
         }
     }
@@ -815,6 +830,7 @@ impl MeshedModel {
             report: None,
             amr_adapted: self.amr_adapted,
             solver: std::sync::OnceLock::new(),
+            mixed: std::sync::OnceLock::new(),
             canonical_blake3: std::sync::OnceLock::new(),
         })
     }
