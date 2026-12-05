@@ -937,12 +937,7 @@ impl MixedDiscretisation {
                 self.dim
             ));
         }
-        let mut points = Vec::with_capacity(self.n_points());
-        for c in self.points.chunks_exact(D) {
-            let mut p = [0.0; D];
-            p.copy_from_slice(c);
-            points.push(p);
-        }
+        let points = self.points.as_chunks::<D>().0.to_vec();
         let mut cm = CellMesh::<D> {
             points,
             types: self.cell_types.clone(),

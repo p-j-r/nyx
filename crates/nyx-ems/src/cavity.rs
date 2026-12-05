@@ -336,7 +336,7 @@ fn eval_batch_parallel<const M: usize, S, FInit, FEval>(
     }
     femcore::par::for_each_mut(&mut tasks[..], n_eval_chunks > 1, |(c0_rel, c1_rel, slices)| {
         let mut s = init_scratch();
-        let mut cursor: [&mut [C]; M] = slices.each_mut().map(|sl| std::mem::take(sl));
+        let mut cursor: [&mut [C]; M] = slices.each_mut().map(std::mem::take);
         for rel in *c0_rel..*c1_rel {
             let len = mat_ptrs[rel + 1] - mat_ptrs[rel];
             let mut cell_mats: [&mut [C]; M] = std::array::from_fn(|m| {
@@ -4258,9 +4258,7 @@ mod tests {
         let mut materials = Materials::default();
         materials.set(1, "eps_r", 2.25);
         materials.set(2, "eps_r", 1.0);
-        let mut pml = Pml::default();
-        pml.x = PmlDir::Plus;
-        pml.bounds = Some(([0.5, 0.0, 0.0], [1.0, 1.0, 1.0]));
+        let pml = Pml { x: PmlDir::Plus, bounds: Some(([0.5, 0.0, 0.0], [1.0, 1.0, 1.0])), ..Default::default() };
         materials.pml.insert(2, pml);
 
         let pml_table = EmPmlTable::from_simplex(&disc, &materials, 1.0e9, true, false);

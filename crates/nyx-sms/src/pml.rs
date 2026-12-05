@@ -989,7 +989,7 @@ where
             &bands_m,
             &mut [&mut val_m],
             &items_m,
-            &m_dofs,
+            m_dofs,
             &[&bufs[1]],
             &m_ptrs,
             &mut scratch_m,

@@ -966,11 +966,9 @@ fn eval_complex_strain_at(
     }
 }
 
-fn make_vol_quad_tables(
-    dim: usize,
-    degree_3d: usize,
-    space: LagrangeSpace,
-) -> ([Vec<([f64; 3], f64)>; 5], [Vec<Vec<f64>>; 5]) {
+type MixedQuadTable = ([Vec<([f64; 3], f64)>; 5], [Vec<Vec<f64>>; 5]);
+
+fn make_vol_quad_tables(dim: usize, degree_3d: usize, space: LagrangeSpace) -> MixedQuadTable {
     let mut pts_by_ct: [Vec<([f64; 3], f64)>; 5] = Default::default();
     let mut sh_by_ct: [Vec<Vec<f64>>; 5] = Default::default();
     if dim == 2 {
@@ -999,6 +997,7 @@ fn make_vol_quad_tables(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_cvec3_at(
     disc: &MixedDiscretisation,
     space: LagrangeSpace,
@@ -1282,7 +1281,7 @@ pub fn optomechanics_with_stokes_meshes(
     // Mesh-independent physical sign gauge: compute solid centroid x_cm and radial breathing integral
     let mut mass_tot = 0.0_f64;
     let mut x_cm = [0.0_f64; 3];
-    for ci in 0..nc_mech {
+    for (ci, &vol) in mech_vols.iter().enumerate().take(nc_mech) {
         let dom = mech_disc.cell_labels[ci];
         if mech_outside.contains(&dom) {
             continue;
@@ -1300,7 +1299,7 @@ pub fn optomechanics_with_stokes_meshes(
             }
         }
         let r_wt = if is_axisym { 2.0 * PI * xc[0].max(0.0) } else { ly };
-        let dm = rho * mech_vols[ci] * r_wt;
+        let dm = rho * vol * r_wt;
         mass_tot += dm;
         for k in 0..dim {
             x_cm[k] += dm * xc[k];

@@ -43,7 +43,7 @@ pub enum JobOutput {
         /// outputs of any read-only `post_analyses` run on full in-memory fields before dropping
         post_analyses: Vec<Value>,
         /// pre-written worker `results.h5` staged in a private job dir for O(1) placement into the store
-        staged_h5: Option<crate::worker::StagedJobH5>,
+        staged_h5: Option<Box<crate::worker::StagedJobH5>>,
     },
     /// the answer of a mesh convergence check
     Convergence(Value),

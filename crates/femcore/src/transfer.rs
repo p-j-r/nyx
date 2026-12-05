@@ -1783,6 +1783,9 @@ fn pcg(a: &SpMat, diag: &[f64], b: &[f64], tol: f64, max_iter: usize) -> (Vec<f6
     (x, max_iter, rel)
 }
 
+type ConservativeProjection = (usize, Vec<f64>, BTreeMap<String, f64>, usize);
+
+#[allow(clippy::too_many_arguments)]
 fn solve_conservative_domain_mass(
     tname: &str,
     mass: MassKind,
@@ -1831,6 +1834,7 @@ fn solve_conservative_domain_mass(
     Ok(q)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_scalar_conservative_simplex(
     source: &TransferIndex,
     field: &SourceField,
@@ -1842,7 +1846,7 @@ fn project_scalar_conservative_simplex(
     straight: &crate::fem::Quad,
     collapsed: &crate::fem::Quad,
     chunk: usize,
-) -> Result<(usize, Vec<f64>, BTreeMap<String, f64>, usize), TransferError> {
+) -> Result<ConservativeProjection, TransferError> {
     let d = source.dim;
     let ntc = tm.n_cells();
     let sfilter: Vec<Filter> = target
@@ -1982,6 +1986,7 @@ fn project_scalar_conservative_simplex(
     Ok((nloc, cell_values, target_int, iterations))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_scalar_conservative_mixed(
     source: &TransferIndex,
     field: &SourceField,
@@ -1991,7 +1996,7 @@ fn project_scalar_conservative_mixed(
     mass: MassKind,
     source_int: &[f64],
     chunk: usize,
-) -> Result<(usize, Vec<f64>, BTreeMap<String, f64>, usize), TransferError> {
+) -> Result<ConservativeProjection, TransferError> {
     let space = if order == 1 {
         LagrangeSpace::Order1
     } else {
@@ -3536,7 +3541,12 @@ mod tests {
         let sm_p = crate::testkit::rect(1.0, 0.5, 4, 3);
         let md_p = MixedDiscretisation::from_simplex_mesh(&sm_p).unwrap();
         let co_p = sm_p.dof_coordinates(2);
-        let u_p: Vec<f64> = co_p.chunks_exact(2).map(|p| f2(p[0], p[1])).collect();
+        let u_p: Vec<f64> = co_p
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| f2(p[0], p[1]))
+            .collect();
         let mut pnames = BTreeMap::new();
         pnames.insert(1, "Si".into());
         let idx_sp = TransferIndex::new(

@@ -2075,7 +2075,7 @@ mod seam_tests {
         let (Mesh::D3(cm_full), Mesh::D3(cm_core)) = (&full_mesh, &only_core) else {
             panic!("expected 3D native CellMesh");
         };
-        assert!(cm_full.label.iter().any(|&l| l == air_id));
+        assert!(cm_full.label.contains(&air_id));
         assert!(cm_core.n_cells() > 0 && cm_core.n_cells() < cm_full.n_cells());
         assert!(cm_core.label.iter().all(|&l| l == core_id));
     }

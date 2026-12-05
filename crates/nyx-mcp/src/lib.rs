@@ -480,6 +480,7 @@ pub struct McpSession {
 }
 
 impl McpSession {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         name: &str,
         dir: PathBuf,

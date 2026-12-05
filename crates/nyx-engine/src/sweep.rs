@@ -890,7 +890,7 @@ impl Engine {
                             reuse.as_ref(),
                             fields_saved,
                             &pt_post_analyses,
-                            staged_h5.as_ref().filter(|s| s.fields_saved() == fields_saved).map(|s| s.path()),
+                            staged_h5.as_deref().filter(|s| s.fields_saved() == fields_saved).map(|s| s.path()),
                         );
                         drop(staged_h5);
                         ("done", None, run, numbers, dofs, Some(cells), Some(mesh_hash))

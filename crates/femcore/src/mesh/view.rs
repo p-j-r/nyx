@@ -159,7 +159,8 @@ impl ViewMesh {
         let types = present
             .iter()
             .zip(names)
-            .filter_map(|(&p, name)| p.then(|| name.to_string()))
+            .filter(|&(&p, _)| p)
+            .map(|(_, name)| name.to_string())
             .collect();
         finish(ViewMesh {
             dim: d,

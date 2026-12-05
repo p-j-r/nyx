@@ -405,6 +405,8 @@ fn edge_limit(is3d: bool) -> usize {
     }
 }
 
+type SlicePolyVert = ([f32; 3], f32, usize, usize);
+
 impl Viewport {
     pub fn set_view_preset(&mut self, preset: ViewPreset) {
         if self.cam.is3d {
@@ -1502,7 +1504,7 @@ impl Viewport {
         sm_pts: &[[f32; 3]],
         sm_ds: &[f32],
         ax: usize,
-    ) -> Option<Vec<([f32; 3], f32, usize, usize)>> {
+    ) -> Option<Vec<SlicePolyVert>> {
         let (n_corners, edges) = Self::mixed_cell_corners_and_edges(sm.cell_type(cell_idx))?;
         let vs = sm.cell(cell_idx);
         if vs.len() < n_corners {

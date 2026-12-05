@@ -927,8 +927,8 @@ impl Prep {
         let dim = self.mesh.dim;
         let toward: f64 = (0..dim).map(|k| n_hat[k] * (center[k] - x_q[k])).sum();
         if toward > 0.0 {
-            for k in 0..dim {
-                n_hat[k] = -n_hat[k];
+            for nk in n_hat.iter_mut().take(dim) {
+                *nk = -*nk;
             }
         }
         femcore::section::wafer_point(&n_hat[..dim], dim)

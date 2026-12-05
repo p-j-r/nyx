@@ -206,7 +206,8 @@ fn transfer_leaf(
     let src_names = src_model.domain_name_map();
     let base_names = base_model.domain_name_map();
     let index = TransferIndex::new(SourceMesh::Mixed(src_mesh), &src_names, TransferOptions::default()).map_err(err)?;
-    let mut both = |field: SourceField| -> Result<(Vec<usize>, Vec<f64>, Vec<f64>), Error> {
+    type EvalSample = (Vec<usize>, Vec<f64>, Vec<f64>);
+    let mut both = |field: SourceField| -> Result<EvalSample, Error> {
         let q = index.sample_quadrature_mixed(&field, base_mesh, &base_names, 4).map_err(err)?;
         let n = index.sample_cell_nodes_mixed(&field, base_mesh, &base_names, base_space).map_err(err)?;
         stats.0 += q.sampled.snapped;

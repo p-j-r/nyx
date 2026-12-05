@@ -1014,15 +1014,20 @@ pub(crate) fn solve_sms_with_amr(
             ));
             crate::solve::solve_one_single(registry, project, &current_model, "sms", library, progress, done)?
         };
-        let sm_cur = current_model.solver_mesh();
+        let is_simplex = current_model.mesh().is_pure_simplex();
         #[cfg(feature = "sms")]
         let dwr_ind = if use_dwr {
             let ctx = crate::solve::build_solve_ctx(registry, &current_model, sms_phys, spec, library, progress, done)?;
             let problem = nyx_sms::decode(spec, &ctx)?;
-            Some(
+            let ind = if is_simplex {
+                let sm_cur = current_model.solver_mesh();
                 nyx_sms::dwr::compute_sms_dwr_indicator(&sm_cur, &problem, &result, goal_str)
-                    .map_err(Error::from_kernel)?,
-            )
+            } else {
+                let mm_cur = current_model.mixed_mesh();
+                nyx_sms::dwr::compute_sms_dwr_indicator_mixed(&mm_cur, &problem, &result, goal_str)
+            }
+            .map_err(Error::from_kernel)?;
+            Some(ind)
         } else {
             None
         };
@@ -1051,23 +1056,29 @@ pub(crate) fn solve_sms_with_amr(
             return Ok((current_model, result));
         }
 
-        let g_in = MeshedGeom {
-            mesh: (*sm_cur).clone(),
-            cells: None,
-            labels: current_model.labels().clone(),
-            eval: current_model.evaluated().clone(),
-            warnings: vec![],
-        };
         let target_cells = ((n_cells as f64) * growth).min(max_cells_cap as f64).max((n_cells as f64) + 8.0);
         let adapt_cfg = Adaptive { scale: 1.0, grade, max_cells: Some(max_cells_cap) };
 
         current_model = if let Some(ref ind) = dwr_ind {
             let order = (spec.order as usize).clamp(1, 2);
-            if sm_cur.dim == 2 && !current_model.mesh().is_pure_simplex() {
-                let met2_all = dwr_indicator_metrics_2d(&sm_cur, &ind.eta, order, h_max, 1.0e-4, target_cells, None)
-                    .map_err(Error::Invalid)?;
-                let (g_phys, phys_to_full) =
-                    femcore::meshing::pml_geom::extract_physical_simplex_2d(&g_in).map_err(Error::Invalid)?;
+            if current_model.mesh().dim() == 2 && !is_simplex {
+                let mm = current_model.mixed_mesh();
+                let met2_all = femcore::adapt::dwr::dwr_indicator_metrics_2d_mixed(
+                    &mm,
+                    &ind.eta,
+                    order,
+                    h_max,
+                    1.0e-4,
+                    target_cells,
+                    None,
+                )
+                .map_err(Error::Invalid)?;
+                let (g_phys, phys_to_full) = femcore::meshing::pml_geom::extract_physical_simplex_2d_from_mixed(
+                    &mm,
+                    current_model.evaluated().clone(),
+                    current_model.labels().clone(),
+                )
+                .map_err(Error::Invalid)?;
                 let floor2 = geometry_floor(&g_phys, &geom_opts, &adapt_cfg).map_err(Error::Invalid)?;
                 let met2_phys: Vec<femcore::adapt::metric::Sym<2>> = phys_to_full
                     .iter()
@@ -1091,22 +1102,44 @@ pub(crate) fn solve_sms_with_amr(
                         Arc::new(MeshedModel::new(g_u.mesh, g_u.eval, g_u.labels, false)?.with_amr_adapted())
                     }
                 }
-            } else if sm_cur.dim == 2 {
-                let floor2 = geometry_floor(&g_in, &geom_opts, &adapt_cfg).map_err(Error::Invalid)?;
-                let met2 =
-                    dwr_indicator_metrics_2d(&sm_cur, &ind.eta, order, h_max, 1.0e-4, target_cells, Some(&floor2))
-                        .map_err(Error::Invalid)?;
-                let next_geom = adapt_to_metrics(g_in, &met2, &adapt_cfg).map_err(Error::Invalid)?.0;
-                Arc::new(MeshedModel::new(next_geom.mesh, next_geom.eval, next_geom.labels, false)?.with_amr_adapted())
             } else {
-                let floor3 = geometry_floor3(&g_in, &geom_opts, &adapt_cfg).map_err(Error::Invalid)?;
-                let met3 =
-                    dwr_indicator_metrics_3d(&sm_cur, &ind.eta, order, h_max, 1.0e-4, target_cells, Some(&floor3))
-                        .map_err(Error::Invalid)?;
-                let next_geom = adapt_to_metrics3(g_in, &met3, &adapt_cfg).map_err(Error::Invalid)?.0;
-                Arc::new(MeshedModel::new(next_geom.mesh, next_geom.eval, next_geom.labels, false)?.with_amr_adapted())
+                let sm_cur = current_model.solver_mesh();
+                let g_in = MeshedGeom {
+                    mesh: (*sm_cur).clone(),
+                    cells: None,
+                    labels: current_model.labels().clone(),
+                    eval: current_model.evaluated().clone(),
+                    warnings: vec![],
+                };
+                if sm_cur.dim == 2 {
+                    let floor2 = geometry_floor(&g_in, &geom_opts, &adapt_cfg).map_err(Error::Invalid)?;
+                    let met2 =
+                        dwr_indicator_metrics_2d(&sm_cur, &ind.eta, order, h_max, 1.0e-4, target_cells, Some(&floor2))
+                            .map_err(Error::Invalid)?;
+                    let next_geom = adapt_to_metrics(g_in, &met2, &adapt_cfg).map_err(Error::Invalid)?.0;
+                    Arc::new(
+                        MeshedModel::new(next_geom.mesh, next_geom.eval, next_geom.labels, false)?.with_amr_adapted(),
+                    )
+                } else {
+                    let floor3 = geometry_floor3(&g_in, &geom_opts, &adapt_cfg).map_err(Error::Invalid)?;
+                    let met3 =
+                        dwr_indicator_metrics_3d(&sm_cur, &ind.eta, order, h_max, 1.0e-4, target_cells, Some(&floor3))
+                            .map_err(Error::Invalid)?;
+                    let next_geom = adapt_to_metrics3(g_in, &met3, &adapt_cfg).map_err(Error::Invalid)?.0;
+                    Arc::new(
+                        MeshedModel::new(next_geom.mesh, next_geom.eval, next_geom.labels, false)?.with_amr_adapted(),
+                    )
+                }
             }
         } else {
+            let sm_cur = current_model.solver_mesh();
+            let g_in = MeshedGeom {
+                mesh: (*sm_cur).clone(),
+                cells: None,
+                labels: current_model.labels().clone(),
+                eval: current_model.evaluated().clone(),
+                warnings: vec![],
+            };
             let est = if let Some(sol) = result.solutions.last() {
                 let has_field = |n: &str| sol.fields.iter().any(|f| f.name == n);
                 if has_field("von Mises") {

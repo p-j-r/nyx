@@ -1466,11 +1466,9 @@ pub fn read_results_v4_summary(path: &Path, budget: ReadBudgetConfig) -> Result<
     Ok(ResultsSummaryRecord { project, dim, points, cells, results, materials_json })
 }
 
-fn read_optional_curved_edges(
-    m: &Group,
-    budget: &ReadBudgetConfig,
-    total_read_bytes: &mut u64,
-) -> Result<(Vec<[u32; 2]>, Vec<[f64; 3]>, Vec<[u32; 2]>, Vec<[u32; 4]>, Vec<[f64; 3]>)> {
+type CurvedEdges = (Vec<[u32; 2]>, Vec<[f64; 3]>, Vec<[u32; 2]>, Vec<[u32; 4]>, Vec<[f64; 3]>);
+
+fn read_optional_curved_edges(m: &Group, budget: &ReadBudgetConfig, total_read_bytes: &mut u64) -> Result<CurvedEdges> {
     let mut edge_node_pairs = Vec::new();
     let mut edge_node_points = Vec::new();
     if let (Ok(p), Ok(q)) = (m.dataset("edge_node_pairs"), m.dataset("edge_node_points")) {
@@ -1796,7 +1794,7 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                             && logical[1] > 0
                             && logical[2] > 0
                             && logical[3] > 0
-                            && logical[0] as usize != n_solutions)
+                            && logical[0] != n_solutions)
                     {
                         bail!(
                             "HDF5 cell_fields_packed: bad rank-1 logical shape {logical:?} for {n_solutions} solutions"

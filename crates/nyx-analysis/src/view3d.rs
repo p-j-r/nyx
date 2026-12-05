@@ -227,13 +227,8 @@ impl Mesh3dTopo {
         let is_pure_tet = mesh.is_pure_simplex();
         let domain_labels = mesh.domain_labels();
 
-        let (cell_labels, parent_cells, sub_ref10, geom10, tet_vert_ids): (
-            Vec<i32>,
-            Vec<usize>,
-            Vec<[[f64; 3]; 10]>,
-            Vec<[[f64; 3]; 10]>,
-            Vec<[u32; 4]>,
-        ) = if is_pure_tet {
+        type View3dTetGeometry = (Vec<i32>, Vec<usize>, Vec<[[f64; 3]; 10]>, Vec<[[f64; 3]; 10]>, Vec<[u32; 4]>);
+        let (cell_labels, parent_cells, sub_ref10, geom10, tet_vert_ids): View3dTetGeometry = if is_pure_tet {
             let cell_ids: Vec<usize> = (0..orig_nc).collect();
             let geom_chunks = femcore::par::map_chunks(&cell_ids, 512, |chunk| {
                 chunk.iter().map(|&c| Self::tet_geom_only(mesh, c, curved)).collect::<Vec<_>>()
@@ -365,8 +360,7 @@ impl Mesh3dTopo {
         };
 
         let mut half_faces: Vec<([u32; 3], u32)> = Vec::with_capacity(nc * 4);
-        for c in 0..nc {
-            let v = tet_vert_ids[c];
+        for (c, &v) in tet_vert_ids.iter().enumerate().take(nc) {
             for (f, &(fv, _, _)) in TET_FACES.iter().enumerate() {
                 half_faces.push((sort3([v[fv[0]], v[fv[1]], v[fv[2]]]), (c * 4 + f) as u32));
             }
@@ -996,8 +990,7 @@ fn prepare_mode<'a>(
                     for a in 0..nloc {
                         lagrange_shape_into(cell_t, cf_space, &topo.sub_ref10[st][a], &mut nbuf, &mut dxi_buf);
                         let (mut vr, mut vi) = (0.0, 0.0);
-                        for k in 0..cloc {
-                            let w = nbuf[k];
+                        for (k, &w) in nbuf.iter().enumerate().take(cloc) {
                             vr += w * cf.re[in_base + k];
                             if !s_im.is_empty() {
                                 vi += w * cf.im[in_base + k];

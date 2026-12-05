@@ -14,8 +14,10 @@ use crate::meshing::pml_box::{build_pml, PmlSpec};
 use crate::meshing::pml_common::{facet_key, validate_pml_ray_invariance};
 use crate::meshing::pml_cyl::{build_pml_annulus_2d, CylPmlSpec2d};
 use crate::meshing::pml_sphere::{build_pml_semicircle_2d, SpherePmlSpec2d};
+use geom::labels::LabelMap;
 use geom::model::{PmlCoordKind, PmlGrowMode, PmlRole, RegionKind};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// How the absorbing layers of a model are meshed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,7 +275,7 @@ fn structured_pml_native_with_curved_inner(
     let dropped_cells = g.mesh.n_cells() - phys.n_cells();
     let work = simplex_to_adapt::<2>(&phys)?;
 
-    let outer_edges = collect_outer_geom_edges(&ev, &g, &domain_of_region);
+    let outer_edges = collect_outer_geom_edges(&ev, &g.labels, &domain_of_region);
     let mut parent_of_pml: BTreeMap<i32, i32> = BTreeMap::new();
     for p in pieces {
         if let Some(par) = p.parent {
@@ -386,7 +388,7 @@ fn structured_pml_native_with_curved_inner(
                     } else {
                         nearest_outer_label(
                             &ev,
-                            &g,
+                            &g.labels,
                             &outer_edges,
                             built.mesh.label[owner],
                             [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])],
@@ -403,7 +405,7 @@ fn structured_pml_native_with_curved_inner(
                 } else {
                     nearest_outer_label(
                         &ev,
-                        &g,
+                        &g.labels,
                         &outer_edges,
                         built.mesh.label[owner],
                         [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])],
@@ -492,7 +494,7 @@ fn structured_pml_native_with_curved_inner(
                     Some(&l) => l,
                     None => nearest_outer_label(
                         &ev,
-                        &g,
+                        &g.labels,
                         &outer_edges,
                         built.mesh.label[owner],
                         [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])],
@@ -639,7 +641,7 @@ fn structured_pml_native_with_curved_inner(
                     parent_of_pml.get(&owner_dom).copied().unwrap_or(owner_dom)
                 };
                 let n_out = outward_edge_normal_2d(&built.mesh, owner, [f[0], f[1]]);
-                nearest_outer_label(&ev, &g, &outer_edges, lookup_dom, mid, Some(n_out))?
+                nearest_outer_label(&ev, &g.labels, &outer_edges, lookup_dom, mid, Some(n_out))?
             }
         };
         built.mesh.push_facet(&f, label);
@@ -690,11 +692,11 @@ fn outward_edge_normal_2d(cm: &CellMesh<2>, cell_idx: usize, edge: [u32; 2]) -> 
 
 fn collect_outer_geom_edges(
     ev: &geom::eval::Evaluated,
-    g: &MeshedGeom,
+    labels: &LabelMap,
     domain_of_region: &[i32],
 ) -> BTreeMap<i32, Vec<u32>> {
     let mut nothing = vec![true; ev.regions().len()];
-    for d in &g.labels.domains {
+    for d in &labels.domains {
         nothing[d.region as usize] = matches!(d.kind, RegionKind::Hole | RegionKind::Void);
     }
     let mut m: BTreeMap<i32, Vec<u32>> = BTreeMap::new();
@@ -725,7 +727,7 @@ fn sorted_pair(a: u32, b: u32) -> (u32, u32) {
 /// outward normal aligns with `want_normal` when resolving `Outward` corner facets).
 fn nearest_outer_label(
     ev: &geom::eval::Evaluated,
-    g: &MeshedGeom,
+    labels: &LabelMap,
     outer_edges: &BTreeMap<i32, Vec<u32>>,
     domain: i32,
     p: [f64; 2],
@@ -734,7 +736,7 @@ fn nearest_outer_label(
     let cands = outer_edges.get(&domain).ok_or_else(|| {
         format!(
             "region '{}' has no edge on the outside of the model, but the mesh has a boundary facet on it",
-            g.labels.name_of_domain(domain).unwrap_or("?")
+            labels.name_of_domain(domain).unwrap_or("?")
         )
     })?;
     let cx = ev.complex();
@@ -764,7 +766,7 @@ fn nearest_outer_label(
         }
     }
     let e = best.1.ok_or("no candidate edge")?;
-    g.labels
+    labels
         .label_of_edge(e)
         .ok_or_else(|| format!("edge {e} has no boundary label"))
 }
@@ -775,57 +777,18 @@ type PhysPart2d = (
     Vec<([u32; 2], [f64; 2])>,
 );
 
-/// Extracts the physical 2D simplex interior (`!pml_domains`) from a `MeshedGeom`, preserving
-/// surviving interior facets and restoring boundary labels on newly exposed physical-PML interfaces,
-/// and returns `(physical_geom, phys_to_full_vertex_map)`.
-pub fn extract_physical_simplex_2d(g: &MeshedGeom) -> Result<(MeshedGeom, Vec<usize>), String> {
-    if g.mesh.dim != 2 {
-        return Err("extract_physical_simplex_2d requires a 2D mesh".into());
-    }
-    let pieces = g.eval.pml_regions();
-    let n_pts = g.mesh.n_points();
-    if pieces.is_empty() {
-        return Ok((
-            MeshedGeom {
-                mesh: g.mesh.clone(),
-                cells: None,
-                labels: g.labels.clone(),
-                eval: g.eval.clone(),
-                warnings: g.warnings.clone(),
-            },
-            (0..n_pts).collect(),
-        ));
-    }
-    let domain_of_region: Vec<i32> = {
-        let mut v = vec![i32::MIN; g.eval.regions().len()];
-        for d in &g.labels.domains {
-            v[d.region as usize] = d.id;
-        }
-        v
-    };
-    let pml_domains: BTreeSet<i32> = pieces
-        .iter()
-        .map(|p| domain_of_region[p.region as usize])
-        .collect();
-    let ((mut phys, by_pair, remapped_en), phys_to_full) =
-        physical_part_with_map(&g.mesh, &pml_domains);
-    if phys.n_cells() == 0 {
-        return Err("nothing is left of the model outside its absorbing layers".into());
-    }
-    if phys.n_cells() == g.mesh.n_cells() {
-        return Ok((
-            MeshedGeom {
-                mesh: phys,
-                cells: None,
-                labels: g.labels.clone(),
-                eval: g.eval.clone(),
-                warnings: g.warnings.clone(),
-            },
-            phys_to_full,
-        ));
-    }
-
-    let outer_edges = collect_outer_geom_edges(&g.eval, g, &domain_of_region);
+#[allow(clippy::too_many_arguments)]
+fn finish_extract_physical_2d(
+    mut phys: SimplexMesh,
+    by_pair: BTreeMap<(u32, u32), i32>,
+    remapped_en: Vec<([u32; 2], [f64; 2])>,
+    eval: Arc<geom::eval::Evaluated>,
+    labels: LabelMap,
+    warnings: Vec<String>,
+    domain_of_region: &[i32],
+    phys_to_full: Vec<usize>,
+) -> Result<(MeshedGeom, Vec<usize>), String> {
+    let outer_edges = collect_outer_geom_edges(&eval, &labels, domain_of_region);
     let mut edge_use: BTreeMap<(u32, u32), (usize, usize, u32, u32)> = BTreeMap::new();
     for ci in 0..phys.n_cells() {
         let v = phys.cell(ci);
@@ -862,8 +825,8 @@ pub fn extract_physical_simplex_2d(g: &MeshedGeom) -> Result<(MeshedGeom, Vec<us
             n_out = [-n_out[0], -n_out[1]];
         }
         let lab = nearest_outer_label(
-            &g.eval,
-            g,
+            &eval,
+            &labels,
             &outer_edges,
             phys.cell_labels[owner],
             mid,
@@ -891,12 +854,213 @@ pub fn extract_physical_simplex_2d(g: &MeshedGeom) -> Result<(MeshedGeom, Vec<us
         MeshedGeom {
             mesh: phys,
             cells: None,
-            labels: g.labels.clone(),
-            eval: g.eval.clone(),
-            warnings: g.warnings.clone(),
+            labels,
+            eval,
+            warnings,
         },
         phys_to_full,
     ))
+}
+
+fn domain_of_region_and_pml(
+    eval: &geom::eval::Evaluated,
+    labels: &LabelMap,
+) -> (Vec<i32>, BTreeSet<i32>) {
+    let mut domain_of_region = vec![i32::MIN; eval.regions().len()];
+    for d in &labels.domains {
+        domain_of_region[d.region as usize] = d.id;
+    }
+    let pml_domains = eval
+        .pml_regions()
+        .iter()
+        .map(|p| domain_of_region[p.region as usize])
+        .collect();
+    (domain_of_region, pml_domains)
+}
+
+/// Extracts the physical 2D simplex interior (`!pml_domains`) from a `MeshedGeom`, preserving
+/// surviving interior facets and restoring boundary labels on newly exposed physical-PML interfaces,
+/// and returns `(physical_geom, phys_to_full_vertex_map)`.
+pub fn extract_physical_simplex_2d(g: &MeshedGeom) -> Result<(MeshedGeom, Vec<usize>), String> {
+    if g.mesh.dim != 2 {
+        return Err("extract_physical_simplex_2d requires a 2D mesh".into());
+    }
+    let pieces = g.eval.pml_regions();
+    let n_pts = g.mesh.n_points();
+    if pieces.is_empty() {
+        return Ok((
+            MeshedGeom {
+                mesh: g.mesh.clone(),
+                cells: None,
+                labels: g.labels.clone(),
+                eval: g.eval.clone(),
+                warnings: g.warnings.clone(),
+            },
+            (0..n_pts).collect(),
+        ));
+    }
+    let (domain_of_region, pml_domains) = domain_of_region_and_pml(&g.eval, &g.labels);
+    let ((phys, by_pair, remapped_en), phys_to_full) =
+        physical_part_with_map(&g.mesh, &pml_domains);
+    if phys.n_cells() == 0 {
+        return Err("nothing is left of the model outside its absorbing layers".into());
+    }
+    if phys.n_cells() == g.mesh.n_cells() {
+        return Ok((
+            MeshedGeom {
+                mesh: phys,
+                cells: None,
+                labels: g.labels.clone(),
+                eval: g.eval.clone(),
+                warnings: g.warnings.clone(),
+            },
+            phys_to_full,
+        ));
+    }
+
+    finish_extract_physical_2d(
+        phys,
+        by_pair,
+        remapped_en,
+        g.eval.clone(),
+        g.labels.clone(),
+        g.warnings.clone(),
+        &domain_of_region,
+        phys_to_full,
+    )
+}
+
+/// Extracts the physical 2D simplex interior (`!pml_domains`) from a native [`MixedDiscretisation`]
+/// (`Tri` physical core + `Quad` structured PML), restoring boundary labels on physical-PML interfaces,
+/// and returns `(physical_geom, phys_to_full_vertex_map)`.
+pub fn extract_physical_simplex_2d_from_mixed(
+    md: &MixedDiscretisation,
+    eval: Arc<geom::eval::Evaluated>,
+    labels: LabelMap,
+) -> Result<(MeshedGeom, Vec<usize>), String> {
+    if md.dim != 2 {
+        return Err("extract_physical_simplex_2d_from_mixed requires a 2D mesh".into());
+    }
+    let (domain_of_region, pml_domains) = domain_of_region_and_pml(&eval, &labels);
+    let keep: Vec<usize> = (0..md.n_cells())
+        .filter(|&c| !pml_domains.contains(&md.cell_labels[c]))
+        .collect();
+    if keep.is_empty() {
+        return Err("nothing is left of the model outside its absorbing layers".into());
+    }
+    for &c in &keep {
+        if md.cell_type(c) != CellType::Tri {
+            return Err(format!(
+                "extract_physical_simplex_2d_from_mixed: physical cell {c} is {:?}, expected Tri",
+                md.cell_type(c)
+            ));
+        }
+    }
+
+    let n_pts = md.n_points();
+    let (new_id, points, phys_to_full) = if keep.len() == md.n_cells() {
+        (
+            (0..n_pts as u32).collect::<Vec<_>>(),
+            md.points.clone(),
+            (0..n_pts).collect::<Vec<_>>(),
+        )
+    } else {
+        let mut used = vec![false; n_pts];
+        for &c in &keep {
+            for &v in md.cell(c) {
+                used[v as usize] = true;
+            }
+        }
+        let mut new_id = vec![u32::MAX; n_pts];
+        let mut n = 0u32;
+        let mut points = Vec::new();
+        let mut phys_to_full = Vec::new();
+        for v in 0..n_pts {
+            if used[v] {
+                new_id[v] = n;
+                n += 1;
+                points.extend_from_slice(md.point(v));
+                phys_to_full.push(v);
+            }
+        }
+        (new_id, points, phys_to_full)
+    };
+
+    let mut cells = Vec::with_capacity(keep.len() * 3);
+    let mut cell_labels = Vec::with_capacity(keep.len());
+    let mut edges: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for &c in &keep {
+        let vs = md.cell(c);
+        let mapped = [
+            new_id[vs[0] as usize],
+            new_id[vs[1] as usize],
+            new_id[vs[2] as usize],
+        ];
+        for k in 0..3 {
+            edges.insert(sorted_pair(mapped[k], mapped[(k + 1) % 3]));
+        }
+        cells.extend_from_slice(&mapped);
+        cell_labels.push(md.cell_labels[c]);
+    }
+
+    let mut facets = Vec::new();
+    let mut facet_labels = Vec::new();
+    let mut by_pair = BTreeMap::new();
+    for f in 0..md.n_facets() {
+        let v = md.facet(f);
+        if v.len() != 2 {
+            continue;
+        }
+        let (a, b) = (new_id[v[0] as usize], new_id[v[1] as usize]);
+        if a == u32::MAX || b == u32::MAX || !edges.contains(&sorted_pair(a, b)) {
+            continue;
+        }
+        facets.extend_from_slice(&[a, b]);
+        facet_labels.push(md.facet_labels[f]);
+        by_pair.insert(sorted_pair(a, b), md.facet_labels[f]);
+    }
+
+    let mut remapped_en = Vec::new();
+    for &(eid, pos) in &md.edge_nodes {
+        let (u, v) = md.edges[eid as usize];
+        let (nu, nv) = (new_id[u as usize], new_id[v as usize]);
+        if nu != u32::MAX && nv != u32::MAX && edges.contains(&sorted_pair(nu, nv)) {
+            remapped_en.push(([nu.min(nv), nu.max(nv)], [pos[0], pos[1]]));
+        }
+    }
+
+    let mut phys = SimplexMesh::new(2, points, cells, cell_labels, facets, facet_labels);
+    if !remapped_en.is_empty() {
+        let en3: Vec<([u32; 2], [f64; 3])> = remapped_en
+            .iter()
+            .map(|&(pr, p)| (pr, [p[0], p[1], 0.0]))
+            .collect();
+        phys.set_edge_nodes(&en3);
+    }
+
+    if keep.len() == md.n_cells() {
+        return Ok((
+            MeshedGeom {
+                mesh: phys,
+                cells: None,
+                labels,
+                eval,
+                warnings: vec![],
+            },
+            phys_to_full,
+        ));
+    }
+
+    finish_extract_physical_2d(
+        phys,
+        by_pair,
+        remapped_en,
+        eval,
+        labels,
+        vec![],
+        &domain_of_region,
+        phys_to_full,
+    )
 }
 
 fn physical_part(m: &SimplexMesh, drop: &BTreeSet<i32>) -> PhysPart2d {

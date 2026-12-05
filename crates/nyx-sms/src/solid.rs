@@ -1475,7 +1475,6 @@ fn assemble_geometric_stiffness_from_state(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn assemble_geometric_stiffness_mixed_from_state(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
@@ -2375,10 +2374,8 @@ fn fields_of_mixed(
             }
             let cell_stress = stress_at_nodes(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &eth_cell);
             let cell_strain = strain_at_nodes(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &eth_cell);
-            for a in 0..nloc {
-                s_all[base + a] = cell_stress[a];
-                st_all[base + a] = cell_strain[a];
-            }
+            s_all[base..base + nloc].copy_from_slice(&cell_stress[..nloc]);
+            st_all[base..base + nloc].copy_from_slice(&cell_strain[..nloc]);
         }
 
         let mut vm_padded = vec![f64::NAN; nc * stride];
@@ -2455,9 +2452,7 @@ fn fields_of_mixed(
                 }
             }
             let cell_strain = strain_at_nodes(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &[]);
-            for a in 0..nloc {
-                st_all[base + a] = cell_strain[a];
-            }
+            st_all[base..base + nloc].copy_from_slice(&cell_strain[..nloc]);
         }
         let strain_nodal: Vec<Vec<f64>> = (0..6)
             .map(|k| {

@@ -255,15 +255,7 @@ fn build_mixed_cell_mesh<const D: usize>(d: &MeshData) -> Result<CellMesh<D>, St
     if d.points.len() != n_pts * D {
         return Err(format!("mixed MeshData points length {} != {} * {D}", d.points.len(), n_pts));
     }
-    let points: Vec<[f64; D]> = d
-        .points
-        .chunks_exact(D)
-        .map(|c| {
-            let mut p = [0.0; D];
-            p.copy_from_slice(c);
-            p
-        })
-        .collect();
+    let points: Vec<[f64; D]> = d.points.as_chunks::<D>().0.to_vec();
     let types: Vec<CellType> = d
         .cell_types
         .iter()

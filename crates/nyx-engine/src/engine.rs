@@ -1426,7 +1426,7 @@ impl Engine {
                     Some(mesh),
                     fields_saved,
                     &post_analyses,
-                    staged_h5.as_ref().filter(|s| s.fields_saved() == fields_saved).map(|s| s.path()),
+                    staged_h5.as_deref().filter(|s| s.fields_saved() == fields_saved).map(|s| s.path()),
                 );
                 drop(staged_h5);
                 let run_id = run["id"].as_str().map(str::to_string);
@@ -1879,7 +1879,7 @@ fn finish_solved(
         reuse,
         fields_saved,
         post_analyses,
-        staged_h5,
+        staged_h5: staged_h5.map(Box::new),
     })
 }
 

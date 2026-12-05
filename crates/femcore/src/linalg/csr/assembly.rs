@@ -527,9 +527,10 @@ pub fn scatter_symmetric_batch<'a, T, F>(
         }
     }
 
+    type BandTask<'a, T> = (usize, &'a [(u32, u16, u32)], Vec<&'a mut [T]>);
+
     let mut rest: Vec<&mut [T]> = targets.iter_mut().map(|t| &mut **t).collect();
-    let mut band_tasks: Vec<(usize, &[(u32, u16, u32)], Vec<&mut [T]>)> =
-        Vec::with_capacity(n_bands);
+    let mut band_tasks: Vec<BandTask<'_, T>> = Vec::with_capacity(n_bands);
     for b in 0..n_bands {
         let base_nnz = pattern.indptr[bands.row_bounds[b]];
         let end_nnz = pattern.indptr[bands.row_bounds[b + 1]];
@@ -762,7 +763,7 @@ impl<T: Scalar> Csr<T> {
             indices.len(),
             "Csr::from_pattern values length mismatch"
         );
-        if drop_zeros && values.iter().any(|&v| v == T::ZERO) {
+        if drop_zeros && values.contains(&T::ZERO) {
             let mut w = 0usize;
             let mut prev_end = 0usize;
             for r in 0..nrows {
@@ -791,7 +792,7 @@ impl<T: Scalar> Csr<T> {
             pattern.indices.len(),
             "Csr::from_shared_pattern values length mismatch"
         );
-        if !drop_zeros || !values.iter().any(|&v| v == T::ZERO) {
+        if !drop_zeros || !values.contains(&T::ZERO) {
             return Self::try_new(
                 pattern.nrows,
                 pattern.ncols,
