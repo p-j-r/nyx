@@ -8,7 +8,7 @@
 //!
 //! Supports:
 //! - 3D cavities (`cavity` + `eigenfrequency`),
-//! - 2D straight waveguides (`modes` + `modes` / `eigenfrequency`), both **forward** (FSBS, $q \approx 0$) and **backward** (BSBS, $q = \beta_p - \beta_s = \beta_p + |\beta_s| \approx 2\beta$ with signed $\beta_s < 0$, flipping $E_{s,y} \to -E_{s,y}$ via reciprocity or using a distinct backward optical solve), with full complex displacement $\tilde{\mathbf{u}}$ and out-of-plane strain $-jq\tilde{\mathbf{u}}$,
+//! - 2D straight waveguides (`modes` + `modes` / `eigenfrequency`), both **forward** (FSBS, $q \approx 0$) and **backward** (BSBS, $q = \beta_p - \beta_s = \beta_p + |\beta_s| \approx 2\beta$ with signed $\beta_s < 0$, flipping $E_{s,y} \to -E_{s,y}$ via reciprocity or using a distinct backward optical solve; exported as `q_expected_rad_per_m` and checked by `check_phase_matching` / `phase_matched`), with full complex displacement $\tilde{\mathbf{u}}$ and out-of-plane strain $-jq\tilde{\mathbf{u}}$,
 //! - 2D axisymmetric whispering-gallery cavities / disks / rings (`axisymmetric_modes` + `axisymmetric_eigenfrequency`), with exact $2\pi r$ volume and surface weights, full cylindrical strain $(S_{rr}, S_{\theta\theta}, S_{zz}, \gamma_{r\theta}, \gamma_{\theta z}, \gamma_{rz})$, azimuthal phase-matching enforcement ($m_p - m_s = M$), and azimuthally averaged photoelastic tensors $\bar{p}_{IJ}$.
 
 use crate::Analysis;

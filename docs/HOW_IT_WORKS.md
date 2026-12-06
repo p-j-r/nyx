@@ -175,9 +175,11 @@ materials and PML are handled; `ems_axisym.rs` treats rings (azimuthal order `m`
 (`curl(1/μ curl E) = (2πf/c)² ε E`; the set of gradient fields, which has eigenvalue zero and is not physical, is
 projected out).
 
-## 9. Brillouin scattering (removed)
+**Axisymmetric SRF cavities (`axisymmetric_modes` & `cavity_metrics`):** On an axisymmetric `(r, z)` half-cell (with `x = r >= 0`), half-cell symmetry planes distinguish passband eigenmodes: setting `pmc` vs `pec` on an iris or equator symmetry boundary selects the $\pi$-mode (`pmc` on iris/equator electrical-mirror convention) vs the $0$-mode (`pec` on iris), excluding symmetry/axis walls via `exclude_boundaries` in `analyse("cavity_metrics")` so only physical conducting walls contribute to $P_{\text{wall}}$ and geometry factor $G$. Pass `companion_slot` (from `stash_result`), `f_companion_hz`, or `passband_modes` to compute cell-to-cell coupling $k_{cc} = 2 |f_\pi - f_0| / (f_\pi + f_0)$, `seams` to include brazed/flanged seam admittance losses ($Q_{\text{seam}}$, $Q_{\text{total}}$), and inspect `equipartition_err` (flagging `"h_boundary_underresolved"` above 2%).
 
-Stimulated Brillouin scattering and the ring-chip cross-sections built on it were removed in ADR 24; the last state with them is the tag `sbs-last`. The optical modes (§8) and the elastic modes with an out-of-plane wave number (`nyx-sms`, `cross_section.rs` and `waveguide.rs`) that it combined are still there as separate studies.
+## 9. Brillouin scattering & optomechanics (`nyx-analysis`, ADR 141, ADR 148)
+
+While the legacy coupled solver mentioned in ADR 24 (tag `sbs-last`) was removed, full photoelastic (`g_pe_hz`, plus indirect piezo-Pockels `electro_optic` coupling) and moving-boundary (`g_mb_hz`) optomechanical / stimulated Brillouin scattering analysis is provided post-solve by `analyse("optomechanics", ...)` across 2D waveguides, 2D axisymmetric WGM resonators, and 3D OMC cavities (`m_eff_kg = int rho |u|^2 dV / max |u|^2`). For 2D straight waveguides along `+y`, optical modes obey `exp(-j beta y)` with `beta = n_eff k_0`: forward SBS (`scattering = "forward"`) uses $q = \beta_p - \beta_s \approx 0$, whereas backward SBS (`scattering = "backward"`) uses signed $\beta_s < 0$ so the required phonon wavevector is $q = \beta_p - \beta_s = \beta_p + |\beta_s| \approx 2\beta$ (exported as `q_expected_rad_per_m` and checked by `check_phase_matching` / `phase_matched`), either negating $E_{s,y} \to -E_{s,y}$ automatically on reciprocal non-tilted waveguides or reading an explicit backward solve from `stokes_slot`.
 
 ## 10. From the solution to the picture (`fields.rs`, `app/src/viewport.rs`, `scene.rs`)
 
