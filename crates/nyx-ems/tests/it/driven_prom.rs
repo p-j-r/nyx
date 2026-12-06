@@ -1793,3 +1793,259 @@ fn driven_retains_port_fields_up_to_8_freqs_mixed_and_caps_above_8() {
     let r_cap = solve_driven(&sm, &make(freqs_9)).expect("simplex 9-freq solve");
     assert_eq!(r_cap.solutions.len(), 1);
 }
+
+#[test]
+fn pr1_microstrip_lossless_conservation_and_waveport_z0_renormalization() {
+    use femcore::mesh::mixed::MixedDiscretisation;
+    use nyx_ems::{solve_driven, solve_driven_mixed, Problem, Study, WavePortBc};
+
+    let freq_hz = 10.0e9;
+
+    // 1. Lossless shielded microstrip (dielectric substrate + air + interior PEC strip, 2 ports):
+    // verifies simplex + mixed exact lossless power conservation ||S11|^2 + |S21|^2 - 1| < 1e-10
+    // for both tem=false and tem=true, plus Z_0 alias support.
+    let mut m_ms = Model::new_3d();
+    let sub = m_ms.box_("sub", (-1.0e-3, 0.0, -0.4e-3), (1.0e-3, 3.0e-3, 0.0));
+    let air = m_ms.box_("air", (-1.0e-3, 0.0, 0.0), (1.0e-3, 3.0e-3, 0.8e-3));
+    let strip_2d = m_ms.rect("strip_2d", (-0.25e-3, 0.0), (0.25e-3, 3.0e-3));
+    m_ms.sheet("strip", strip_2d, 0.0);
+    m_ms.overlay(&[("sub", sub), ("air", air)]);
+    let g_ms = mesh_model(&m_ms.list, &MeshPlan::simple(0.35e-3)).expect("shielded microstrip mesh");
+    let ex_ms = Mesh::from_solver_mesh(&g_ms.mesh).unwrap();
+    let res_ms = GeomResolver(&g_ms);
+
+    let mut ms_spec = ProblemSpec::new("ems", 2, "driven");
+    ms_spec.study.params = json!({ "freqs_hz": [freq_hz] });
+    ms_spec.materials.insert("sub".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+    ms_spec.materials.insert("air".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    ms_spec.bcs.push(BcSpec { on: "strip".into(), kind: "pec".into(), params: json!({}) });
+    ms_spec.bcs.push(BcSpec {
+        on: "extreme(-y)".into(),
+        kind: "waveport".into(),
+        params: json!({ "name": "wp1", "mode": 1 }),
+    });
+    ms_spec.bcs.push(BcSpec {
+        on: "extreme(+y)".into(),
+        kind: "waveport".into(),
+        params: json!({ "name": "wp2", "mode": 1 }),
+    });
+    let r_ms_sim = Ems.solve(&ex_ms, &ms_spec, &mut Ctx::new(&res_ms)).expect("lossless microstrip simplex");
+    let d_ms_sim = DrivenPortData::of(&r_ms_sim).unwrap();
+    let s11 = c(d_ms_sim.s_matrix[0][0][0][0], d_ms_sim.s_matrix[0][0][0][1]).norm_sqr();
+    let s21 = c(d_ms_sim.s_matrix[0][1][0][0], d_ms_sim.s_matrix[0][1][0][1]).norm_sqr();
+    assert!((s11 + s21 - 1.0).abs() < 1e-10, "lossless microstrip simplex power deficit = {}", s11 + s21 - 1.0);
+    assert!(s21 > 0.9, "expected high transmission through lossless microstrip, got |S21|^2={s21}");
+
+    // Mixed discretisation parity for lossless microstrip
+    let md_ms = MixedDiscretisation::from_simplex_mesh(&g_ms.mesh).unwrap();
+    let ctx_ms = Ctx::new(&res_ms);
+    let prob_ms = nyx_ems::decode(&ms_spec, &ctx_ms).unwrap();
+    let r_ms_mix = solve_driven_mixed(&ex_ms, &md_ms, &prob_ms).expect("lossless microstrip mixed");
+    let d_ms_mix = DrivenPortData::of(&r_ms_mix).unwrap();
+    let s11_m = c(d_ms_mix.s_matrix[0][0][0][0], d_ms_mix.s_matrix[0][0][0][1]).norm_sqr();
+    let s21_m = c(d_ms_mix.s_matrix[0][1][0][0], d_ms_mix.s_matrix[0][1][0][1]).norm_sqr();
+    assert!((s11_m + s21_m - 1.0).abs() < 1e-10, "lossless microstrip mixed power deficit = {}", s11_m + s21_m - 1.0);
+
+    // Z_0 alias + partial overlap / duplicate mode rejection (PCBF-7, PCBF-1)
+    let mut z0_alias_spec = ms_spec.clone();
+    z0_alias_spec.bcs[1].params = json!({ "name": "wp1", "mode": 1, "Z_0": 50.0 });
+    let r_z0_alias = Ems.solve(&ex_ms, &z0_alias_spec, &mut Ctx::new(&res_ms)).expect("waveport Z_0 alias");
+    let d_z0_alias = DrivenPortData::of(&r_z0_alias).unwrap();
+    assert!((d_z0_alias.z0_ohm[0][0][0] - 50.0).abs() < 1e-9, "Z_0 alias must set z0_ohm=50");
+
+    let mut dup_spec = ms_spec.clone();
+    dup_spec.bcs.push(BcSpec {
+        on: "sub.ymin".into(),
+        kind: "waveport".into(),
+        params: json!({ "name": "wp_overlap", "mode": 1 }),
+    });
+    assert!(
+        Ems.solve(&ex_ms, &dup_spec, &mut Ctx::new(&res_ms)).is_err(),
+        "overlapping faces on different waveports with same mode must be rejected (PCBF-1)"
+    );
+
+    // 2. Square coax (tem=true): explicit z0_ohm triggers Kurokawa S-renormalization while
+    // preserving |S11|^2 + |S21|^2 == 1, and z0_ohm=0 falls back to natural Z0_tem.
+    let mut m_coax = Model::new_3d();
+    let outer = m_coax.box_("outer", (-0.75e-3, -0.75e-3, 0.0), (0.75e-3, 0.75e-3, 3.0e-3));
+    let inner = m_coax.box_("inner", (-0.33e-3, -0.33e-3, 0.0), (0.33e-3, 0.33e-3, 3.0e-3));
+    let coax = m_coax.difference("coax", outer, &[inner]);
+    m_coax.overlay(&[("coax", coax)]);
+    let g_coax = mesh_model(&m_coax.list, &MeshPlan::simple(0.25e-3)).expect("coax mesh");
+    let b1 = g_coax.boundary("outer.zmin");
+    let b2 = g_coax.boundary("outer.zmax");
+
+    let make_coax_prob = |z0_override: Option<f64>| {
+        let mut p = Problem::new(
+            Study::Driven {
+                f_min: freq_hz,
+                f_max: freq_hz,
+                n_points: 1,
+                freqs_hz: Some(vec![freq_hz]),
+                prom_tol: None,
+                max_hdm_solves: 2,
+                strict_prom_tol: false,
+                seed_freqs_hz: Vec::new(),
+                solver: "auto".into(),
+                blr_tol: 1e-6,
+            },
+            2,
+        );
+        p.materials.default.insert("eps_r".into(), 1.0);
+        p.waveports.push(WavePortBc {
+            labels: b1.clone(),
+            name: "p1".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: z0_override,
+            tem: true,
+        });
+        p.waveports.push(WavePortBc {
+            labels: b2.clone(),
+            name: "p2".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: z0_override,
+            tem: true,
+        });
+        p
+    };
+
+    let d_nat = DrivenPortData::of(&solve_driven(&g_coax.mesh, &make_coax_prob(None)).unwrap()).unwrap();
+    let d_zero = DrivenPortData::of(&solve_driven(&g_coax.mesh, &make_coax_prob(Some(0.0))).unwrap()).unwrap();
+    assert!(
+        (d_nat.z0_ohm[0][0][0] - d_zero.z0_ohm[0][0][0]).abs() < 1e-9,
+        "z0_ohm=0 must fall back to physical TEM Z0 ({} vs {})",
+        d_zero.z0_ohm[0][0][0],
+        d_nat.z0_ohm[0][0][0]
+    );
+    let d_renorm = DrivenPortData::of(&solve_driven(&g_coax.mesh, &make_coax_prob(Some(75.0))).unwrap()).unwrap();
+    assert!((d_renorm.z0_ohm[0][0][0] - 75.0).abs() < 1e-9);
+    let s11_r = c(d_renorm.s_matrix[0][0][0][0], d_renorm.s_matrix[0][0][0][1]).norm();
+    let s21_r = c(d_renorm.s_matrix[0][1][0][0], d_renorm.s_matrix[0][1][0][1]).norm();
+    assert!(s11_r > 0.15, "75-Ohm Kurokawa renormalization on ~43-Ohm coax must reflect (got |S11|={s11_r})");
+    assert!((s11_r * s11_r + s21_r * s21_r - 1.0).abs() < 1e-10, "Kurokawa renormalization must conserve power");
+}
+
+#[test]
+fn pr1_lumped_element_thevenin_radiation_symmetry_and_all_off_pml() {
+    let g = build_coupled_feedline_resonator_mesh();
+    let ex = Mesh::from_solver_mesh(&g.mesh).unwrap();
+    let res = GeomResolver(&g);
+
+    let base_driven = |freq_hz: f64| {
+        let mut s = ProblemSpec::new("ems", 1, "driven");
+        s.study.params = json!({ "freqs_hz": [freq_hz] });
+        s.materials.insert("si".into(), MaterialAssign::Props([("eps_r".to_string(), 11.45)].into()));
+        s.materials.insert("air".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+        for sheet in ["feed_trace", "res_pad1", "res_pad2"] {
+            s.bcs.push(BcSpec { on: sheet.into(), kind: "pec".into(), params: json!({}) });
+        }
+        s.bcs.push(BcSpec {
+            on: "port1_sheet".into(),
+            kind: "lumped_port".into(),
+            params: json!({ "name": "p1", "Z_0": 50.0, "direction": [0.0, 1.0, 0.0] }),
+        });
+        s.bcs.push(BcSpec {
+            on: "port2_sheet".into(),
+            kind: "lumped_port".into(),
+            params: json!({ "name": "p2", "Z_0": 50.0, "direction": [0.0, -1.0, 0.0] }),
+        });
+        s
+    };
+
+    // 1. Parallel reactive (lossless) vs resistive lumped_element (PCBD-7)
+    let mut s_react = base_driven(5.5e9);
+    s_react.bcs.push(BcSpec {
+        on: "jj_sheet".into(),
+        kind: "lumped_element".into(),
+        params: json!({ "name": "lc_par", "topology": "parallel", "r_ohm": 0.0, "l_h": 5.0e-9, "c_f": 50.0e-15, "direction": [0.0, 1.0, 0.0] }),
+    });
+    let r_react = Ems.solve(&ex, &s_react, &mut Ctx::new(&res)).expect("reactive parallel lumped_element");
+    let d_react = DrivenPortData::of(&r_react).unwrap();
+    let s11_re = c(d_react.s_matrix[0][0][0][0], d_react.s_matrix[0][0][0][1]).norm_sqr();
+    let s21_re = c(d_react.s_matrix[0][1][0][0], d_react.s_matrix[0][1][0][1]).norm_sqr();
+    assert!((s11_re + s21_re - 1.0).abs() < 1e-10, "reactive lumped_element must be lossless");
+
+    for (topo, r_ohm, l_h, c_f) in [("parallel", 2000.0, 8.0e-9, 35.0e-15), ("series", 10.0, 8.0e-9, 1.0e-11)] {
+        let mut s_lossy = base_driven(5.5e9);
+        s_lossy.bcs.push(BcSpec {
+            on: "jj_sheet".into(),
+            kind: "lumped_element".into(),
+            params: json!({ "name": "rlc", "topology": topo, "r_ohm": r_ohm, "l_h": l_h, "c_f": c_f, "direction": [0.0, 1.0, 0.0] }),
+        });
+        let r_l = Ems.solve(&ex, &s_lossy, &mut Ctx::new(&res)).expect("lossy lumped_element in driven");
+        let d_l = DrivenPortData::of(&r_l).unwrap();
+        let sum = c(d_l.s_matrix[0][0][0][0], d_l.s_matrix[0][0][0][1]).norm_sqr()
+            + c(d_l.s_matrix[0][1][0][0], d_l.s_matrix[0][1][0][1]).norm_sqr();
+        assert!(sum <= 1.0 + 1e-10, "{topo} lossy lumped_element must remain passive (got {sum})");
+
+        let mut cav_le = ProblemSpec::new("ems", 1, "cavity");
+        cav_le.study.params = json!({ "n_modes": 2, "f_search": 5.5e9, "f_min": 1.0e9 });
+        cav_le.materials = s_lossy.materials.clone();
+        cav_le.bcs = s_lossy.bcs.clone();
+        cav_le.bcs.retain(|b| b.kind != "lumped_port");
+        let r_cav = Ems.solve(&ex, &cav_le, &mut Ctx::new(&res)).expect("lumped_element in cavity");
+        assert!(
+            r_cav.scalar("Q1").is_some_and(|q| q > 0.0 && q.is_finite()),
+            "cavity + resistive {topo} lumped_element needs finite Q"
+        );
+    }
+
+    // 2. Thevenin v_source / z_source (including z_source = 0.0) on lumped_port (PCBD-8)
+    for zs in [Some(75.0), Some(0.0)] {
+        let mut s_th = base_driven(5.5e9);
+        s_th.bcs[3].params = json!({
+            "name": "p1", "Z_0": 50.0, "direction": [0.0, 1.0, 0.0],
+            "v_source": 2.0, "v_source_phase_deg": 30.0, "z_source": zs.unwrap()
+        });
+        let r_th = Ems.solve(&ex, &s_th, &mut Ctx::new(&res)).expect("Thevenin lumped_port driven");
+        assert!(DrivenPortData::of(&r_th).is_some());
+    }
+
+    // 3. radiation ABC (PCBF-14), 3D y=0 symmetry (PCBD-4), and Cartesian all-Off PML error (PCBC-2)
+    let blk = femcore::testkit::block(22.86e-3, 12.0e-3, 10.16e-3, 4, 4, 2);
+    let blk_ex = Mesh::from_solver_mesh(&blk).unwrap();
+    let mut s_rad_drv = ProblemSpec::new("ems", 2, "driven");
+    s_rad_drv.study.params = json!({ "freqs_hz": [10.0e9] });
+    s_rad_drv.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    s_rad_drv.bcs.push(BcSpec { on: "y0".into(), kind: "waveport".into(), params: json!({ "name": "in", "mode": 1 }) });
+    s_rad_drv.bcs.push(BcSpec { on: "y1".into(), kind: "radiation".into(), params: json!({}) });
+    let r_rad = Ems.solve(&blk_ex, &s_rad_drv, &mut Ctx::new(&BlockResolver)).expect("radiation ABC in driven");
+    let d_rad = DrivenPortData::of(&r_rad).unwrap();
+    let s11_rad = c(d_rad.s_matrix[0][0][0][0], d_rad.s_matrix[0][0][0][1]).norm();
+    assert!(s11_rad < 0.2, "matched first-order radiation ABC on WR-90 should absorb cleanly (|S11|={s11_rad})");
+
+    // Dielectric-loaded TE101 resonator (eps_r=9 for y in [0, 8 mm], evanescent air buffer for y in [8, 18 mm])
+    // with pmc_y symmetry plane at y=0 and first-order radiation ABC at y=18 mm -> underdamped finite-Q mode ~3.5 GHz.
+    let mut m_rad = Model::new_3d();
+    let d_slab = m_rad.box_("diel", (0.0, 0.0, 0.0), (22.86e-3, 8.0e-3, 10.16e-3));
+    let a_buf = m_rad.box_("air", (0.0, 8.0e-3, 0.0), (22.86e-3, 18.0e-3, 10.16e-3));
+    m_rad.overlay(&[("diel", d_slab), ("air", a_buf)]);
+    let g_rad = mesh_model(&m_rad.list, &MeshPlan::simple(4.5e-3)).expect("dielectric-loaded rad cavity mesh");
+    let ex_rad = Mesh::from_solver_mesh(&g_rad.mesh).unwrap();
+    let res_rad = GeomResolver(&g_rad);
+
+    let mut s_rad_cav = ProblemSpec::new("ems", 2, "cavity");
+    s_rad_cav.study.params = json!({ "n_modes": 1, "f_search": 3.5e9, "symmetry": "pmc_y" });
+    s_rad_cav.materials.insert("diel".into(), MaterialAssign::Props([("eps_r".to_string(), 9.0)].into()));
+    s_rad_cav.materials.insert("air".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    s_rad_cav.bcs.push(BcSpec { on: "extreme(+y)".into(), kind: "radiation".into(), params: json!({}) });
+    let r_rad_cav = Ems.solve(&ex_rad, &s_rad_cav, &mut Ctx::new(&res_rad)).expect("cavity with pmc_y + radiation");
+    assert!(
+        r_rad_cav.scalar("Q1").is_some_and(|q| q > 5.0 && q < 1e4 && q.is_finite()),
+        "cavity with radiation + pmc_y needs finite Q: {:?}",
+        r_rad_cav.scalars
+    );
+
+    let mut s_all_off = ProblemSpec::new("ems", 1, "cavity");
+    s_all_off.study.params = json!({ "n_modes": 1, "f_search": 8.0e9 });
+    s_all_off.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    s_all_off.bcs.push(BcSpec {
+        on: "guide".into(),
+        kind: "pml".into(),
+        params: json!({ "x": "off", "y": "off", "z": "off" }),
+    });
+    let err_off = Ems.solve(&blk_ex, &s_all_off, &mut Ctx::new(&BlockResolver)).unwrap_err().to_string();
+    assert!(err_off.contains("off"), "expected Cartesian all-Off PML error, got: {err_off}");
+}

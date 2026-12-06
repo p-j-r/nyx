@@ -532,10 +532,11 @@ pub fn compute_ems_driven_dwr_indicator(
     let omega = 2.0 * PI * freq_hz;
     let k0 = omega / C0;
     let k0_sq = c(k0 * k0, 0.0);
-    let y_hat: Vec<C> = x_red.iter().zip(&asm.d_ruiz).map(|(&x, &d)| x / d).collect();
 
     let nred = asm.nred;
-    let mut g_hat = vec![c(0.0, 0.0); nred];
+    let nsys = asm.n_sys();
+    let x_red_fem = &x_red[..nred.min(x_red.len())];
+    let mut g_hat = vec![c(0.0, 0.0); nsys];
     let want_energy = matches!(goal, "energy" | "field_power") || asm.ports.is_empty();
     if want_energy {
         let zero_c3: C3 = [[c(0.0, 0.0); 3]; 3];
@@ -553,9 +554,9 @@ pub fn compute_ems_driven_dwr_indicator(
         }
         let (_, m_full) = crate::cavity::assemble_maxwell_with_pml(mesh, &asm.ned, &eps_re, &zero_mui, None);
         let m_red = femcore::periodic::congruence(&asm.red.prolong(), &m_full);
-        let x_conj: Vec<C> = x_red.iter().map(|z| z.conj()).collect();
+        let x_conj: Vec<C> = x_red_fem.iter().map(|z| z.conj()).collect();
         let mx = m_red.matvec(&x_conj);
-        for (r, (&mxi, &d)) in mx.iter().zip(&asm.d_ruiz).enumerate() {
+        for (r, (&mxi, &d)) in mx.iter().zip(&asm.d_ruiz[..nred]).enumerate() {
             g_hat[r] = mxi * d;
         }
     } else {
@@ -564,7 +565,11 @@ pub fn compute_ems_driven_dwr_indicator(
         let (zw_out, _, _, _) = asm.ports[out_port].excitation_coeffs(omega, &asm.waveports, &asm.floquet_ports);
         let inv_sqrt_2z = crate::driven::inv_sqrt_2z(zw_out);
         let delta = if out_port == in_port { c(1.0, 0.0) } else { c(0.0, 0.0) };
-        let s_pq = asm.ports[out_port].recv_dot(&y_hat) * inv_sqrt_2z - delta;
+        let mut y_hat_sys = vec![c(0.0, 0.0); nsys];
+        for (r, (&xr, &d)) in x_red_fem.iter().zip(&asm.d_ruiz[..nred]).enumerate() {
+            y_hat_sys[r] = xr / d;
+        }
+        let s_pq = asm.ports[out_port].recv_dot(&y_hat_sys) * inv_sqrt_2z - delta;
         let pre = s_pq.conj() * (2.0 * inv_sqrt_2z);
         match &asm.ports[out_port].c_hat {
             Some((_, recv_v)) => {
@@ -582,9 +587,9 @@ pub fn compute_ems_driven_dwr_indicator(
 
     let a_hat = asm.assemble_matrix_at(omega);
     let w_hat = solve_complex_transpose_adjoint(&a_hat, &g_hat)?;
-    let w_red: Vec<C> = w_hat.iter().zip(&asm.d_ruiz).map(|(&wi, &di)| wi * di).collect();
+    let w_red: Vec<C> = w_hat.iter().take(nred).zip(&asm.d_ruiz[..nred]).map(|(&wi, &di)| wi * di).collect();
 
-    let x_full = asm.red.expand(x_red);
+    let x_full = asm.red.expand(x_red_fem);
     let w_full = asm.red.expand(&w_red);
     let cell_res = eval_3d_dwr_primal_dual(
         mesh,

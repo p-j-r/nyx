@@ -33,7 +33,9 @@ use crate::linalg::csr::Csr;
 use crate::linalg::device::CpuVec;
 use crate::linalg::direct::SolverError;
 use crate::linalg::faer_glue::FaerScalar;
-use crate::linalg::ksp::{GcroDr, Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances};
+use crate::linalg::ksp::{
+    ConvergedReason, GcroDr, Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances,
+};
 use crate::linalg::linop::Preconditioner;
 use crate::linalg::par;
 use crate::linalg::scalar::{Scalar, C64};
@@ -1025,6 +1027,17 @@ pub struct AmsFgmresStats {
     pub all_converged: bool,
     /// Approximate total sparse non-zeros stored by the `Ams` / `AmsP2` preconditioner hierarchy.
     pub preconditioner_nnz: usize,
+    /// `true` if any solved RHS column exited early with [`ConvergedReason::DivergedStagnation`].
+    pub stagnated: bool,
+    /// Representative Krylov stopping reason (`None` if no RHS columns were solved; prioritizes
+    /// diverging reasons when any RHS column failed to converge).
+    pub reason: Option<ConvergedReason>,
+}
+
+fn merge_stop_reason(acc: &mut Option<ConvergedReason>, next: ConvergedReason) {
+    if acc.is_none() || (next.is_diverged() && acc.is_some_and(|prev| !prev.is_diverged())) {
+        *acc = Some(next);
+    }
 }
 
 enum AmsTopologyKind {
@@ -1244,6 +1257,8 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
                 max_relative_residual: rel,
                 all_converged: converged,
                 preconditioner_nnz: self.pc.nnz_storage(),
+                stagnated: info.reason == ConvergedReason::DivergedStagnation,
+                reason: Some(info.reason),
             },
         )
     }
@@ -1274,10 +1289,16 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
         let mut total_iterations = 0usize;
         let mut max_relative_residual = 0.0f64;
         let mut all_converged = true;
+        let mut stagnated = false;
+        let mut reason = None;
         for (x, st) in solved {
             total_iterations += st.total_iterations;
             max_relative_residual = max_relative_residual.max(st.max_relative_residual);
             all_converged &= st.all_converged;
+            stagnated |= st.stagnated;
+            if let Some(r) = st.reason {
+                merge_stop_reason(&mut reason, r);
+            }
             xs.push(x);
         }
         (
@@ -1287,6 +1308,8 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
                 max_relative_residual,
                 all_converged,
                 preconditioner_nnz: self.pc.nnz_storage(),
+                stagnated,
+                reason,
             },
         )
     }
@@ -1306,6 +1329,8 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
         let mut total_iterations = 0usize;
         let mut max_relative_residual = 0.0_f64;
         let mut all_converged = true;
+        let mut stagnated = false;
+        let mut reason = None;
         let mut r = vec![T::ZERO; n];
         recycler.opts.tol.rtol = self.opts.rtol;
         recycler.opts.tol.atol = self.opts.atol;
@@ -1327,6 +1352,8 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
             total_iterations += info.iterations;
             max_relative_residual = max_relative_residual.max(rel);
             all_converged &= converged;
+            stagnated |= info.reason == ConvergedReason::DivergedStagnation;
+            merge_stop_reason(&mut reason, info.reason);
             xs.push(x);
         }
         (
@@ -1336,6 +1363,8 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
                 max_relative_residual,
                 all_converged,
                 preconditioner_nnz: self.pc.nnz_storage(),
+                stagnated,
+                reason,
             },
         )
     }
@@ -1461,6 +1490,8 @@ mod tests {
             st_1.all_converged,
             "P1 AMS+FGMRES did not converge: {st_1:?}"
         );
+        assert!(!st_1.stagnated);
+        assert!(st_1.reason.is_some_and(|r| r.is_converged()));
         assert!(
             st_1.max_relative_residual < 1e-8,
             "residual {:e}",
@@ -1627,6 +1658,8 @@ mod tests {
             }
             let (_xs, st) = solver.solve_many_gcrodr(&rhs_cols, &mut recycler);
             assert!(st.all_converged, "step {idx} (k0={k0}) failed: {st:?}");
+            assert!(!st.stagnated);
+            assert!(st.reason.is_some_and(|r| r.is_converged()));
             assert!(
                 st.max_relative_residual < 1e-7,
                 "step {idx} res={:e}",
@@ -1634,5 +1667,8 @@ mod tests {
             );
         }
         assert!(recycler.recycled_dim() > 0 || solver.preconditioner_nnz() > 0);
+        let default_stats = AmsFgmresStats::default();
+        assert!(!default_stats.stagnated);
+        assert_eq!(default_stats.reason, None);
     }
 }

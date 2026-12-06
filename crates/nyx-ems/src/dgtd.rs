@@ -3077,8 +3077,7 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
         flux_monitors.push(DgtdFluxMonitor { name: fm.name.clone(), cell_faces });
     }
 
-    let symmetry_factor = (if problem.symmetry.x_is_pec().is_some() { 2.0 } else { 1.0 })
-        * (if problem.symmetry.z_is_pec().is_some() { 2.0 } else { 1.0 });
+    let symmetry_factor = problem.symmetry.power_factor();
     let has_carrier_dynamics = cells
         .iter()
         .any(|c| c.nonlinear.as_ref().is_some_and(|nl| nl.beta_tpa > 0.0 && (nl.sigma_fca > 0.0 || nl.k_fcd != 0.0)));

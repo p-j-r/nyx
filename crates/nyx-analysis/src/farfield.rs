@@ -30,7 +30,7 @@ use femcore::fem_mixed::{
 };
 use femcore::mesh::mixed::{cell_local_quad_faces, cell_local_tri_faces, FacetType, MixedDiscretisation, QUAD_EDGES};
 use femcore::transfer::{SourceMesh, TransferIndex, TransferOptions};
-use nyx_physics::{CellField, Error, FieldFrame, Mesh, SolveResult};
+use nyx_physics::{CellField, DrivenPortData, Error, FieldFrame, Mesh, SolveResult};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
@@ -1130,6 +1130,21 @@ impl Equivalence {
     }
 }
 
+/// Symmetry boundary wall type on a planar image plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymmetryWall {
+    Pec,
+    Pmc,
+}
+
+/// Planar electromagnetic image symmetry specification (`x[axis] = position`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SymmetryPlane {
+    pub axis: usize,
+    pub position: f64,
+    pub wall: SymmetryWall,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Src {
     x: [f64; 3],
@@ -1191,6 +1206,40 @@ impl Radiator {
     /// Wave impedance of the medium.
     pub fn eta(&self) -> f64 {
         self.eta
+    }
+
+    /// Appends analytical mirror-image surface currents across `plane` for all existing sources.
+    pub fn add_symmetry_plane(&mut self, plane: SymmetryPlane) {
+        let axis = plane.axis.min(2);
+        let pos = plane.position;
+        let is_pec = plane.wall == SymmetryWall::Pec;
+        let n_orig = self.srcs.len();
+        self.srcs.reserve(n_orig);
+        for i in 0..n_orig {
+            let s = self.srcs[i];
+            let mut x = s.x;
+            x[axis] = 2.0 * pos - x[axis];
+            let mut j = s.j;
+            let mut m = s.m;
+            if is_pec {
+                for k in 0..3 {
+                    if k != axis {
+                        j[k] = -j[k];
+                    } else {
+                        m[k] = -m[k];
+                    }
+                }
+            } else {
+                for k in 0..3 {
+                    if k == axis {
+                        j[k] = -j[k];
+                    } else {
+                        m[k] = -m[k];
+                    }
+                }
+            }
+            self.srcs.push(Src { x, j, m });
+        }
     }
 
     /// `r E(r^)` (V, Cartesian, the factor `exp(-j k r)` left out) in the unit direction `dir`.
@@ -1554,6 +1603,216 @@ pub fn farfield_applies(result: &SolveResult) -> bool {
         })
 }
 
+fn box_spec_from_value(v: &Value) -> Result<SurfaceSpec, Error> {
+    if let Some(arr) = v.as_array() {
+        if arr.len() == 6 {
+            let nums: Option<Vec<f64>> = arr.iter().map(|x| x.as_f64().filter(|y| y.is_finite())).collect();
+            let nums = nums.ok_or_else(|| Error::invalid("params.box must hold 6 finite numbers"))?;
+            return Ok(SurfaceSpec::Box {
+                lo: [nums[0], nums[1], nums[2]],
+                hi: [nums[3], nums[4], nums[5]],
+                sampling: Sampling::Auto,
+                h: None,
+            });
+        }
+        if arr.len() == 2 {
+            let parse3 = |item: &Value| -> Result<[f64; 3], Error> {
+                let a = item.as_array().ok_or_else(|| Error::invalid("params.box must be [lo, hi]"))?;
+                let n: Option<Vec<f64>> = a.iter().map(|x| x.as_f64().filter(|y| y.is_finite())).collect();
+                match n {
+                    Some(vals) if vals.len() == 3 => Ok([vals[0], vals[1], vals[2]]),
+                    _ => Err(Error::invalid("params.box entries must each have 3 finite numbers")),
+                }
+            };
+            return Ok(SurfaceSpec::Box {
+                lo: parse3(&arr[0])?,
+                hi: parse3(&arr[1])?,
+                sampling: Sampling::Auto,
+                h: None,
+            });
+        }
+        return Err(Error::invalid("params.box array must be [lo, hi] or [xmin, ymin, zmin, xmax, ymax, zmax]"));
+    }
+    if v.is_object() {
+        return Ok(SurfaceSpec::Box {
+            lo: vec3_param(v, "lo")?.ok_or_else(|| Error::invalid("params.box needs lo"))?,
+            hi: vec3_param(v, "hi")?.ok_or_else(|| Error::invalid("params.box needs hi"))?,
+            sampling: sampling_param(v)?,
+            h: opt_f64(v, "h")?,
+        });
+    }
+    Err(Error::invalid("params.box must be an object {lo, hi, ...} or array"))
+}
+
+fn parse_sym_wall(s: &str) -> Option<SymmetryWall> {
+    match s {
+        "pec" | "odd" => Some(SymmetryWall::Pec),
+        "pmc" | "even" => Some(SymmetryWall::Pmc),
+        _ => None,
+    }
+}
+
+fn parse_sym_axis(s: &str) -> Option<usize> {
+    match s {
+        "x" => Some(0),
+        "y" => Some(1),
+        "z" => Some(2),
+        _ => None,
+    }
+}
+
+fn parse_sym_str(s: &str, out: &mut Vec<SymmetryPlane>) -> Result<(), Error> {
+    let low = s.trim().to_ascii_lowercase();
+    if low.is_empty() || low == "none" {
+        return Ok(());
+    }
+    let toks: Vec<&str> = low.split('_').filter(|t| !t.is_empty()).collect();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let (wall, axis) = if let (Some(w), Some(ax)) =
+            (parse_sym_wall(toks[i]), toks.get(i + 1).and_then(|t| parse_sym_axis(t)))
+        {
+            i += 2;
+            if let Some(suffix) = toks.get(i).and_then(|t| parse_sym_wall(t)) {
+                let next_is_axis = toks.get(i + 1).and_then(|t| parse_sym_axis(t)).is_some();
+                if !next_is_axis {
+                    if suffix != w {
+                        return Err(Error::invalid(format!("conflicting symmetry wall/parity suffix in '{s}'")));
+                    }
+                    i += 1;
+                }
+            }
+            (w, ax)
+        } else if let (Some(ax), Some(w)) = (parse_sym_axis(toks[i]), toks.get(i + 1).and_then(|t| parse_sym_wall(t))) {
+            i += 2;
+            (w, ax)
+        } else {
+            return Err(Error::invalid(format!(
+                "invalid symmetry specification '{s}' (expected pec_x/pmc_y/pec_z/pec_x_pmc_z)"
+            )));
+        };
+        if out.iter().any(|p| p.axis == axis) {
+            return Err(Error::invalid(format!("duplicate symmetry axis '{}' in '{s}'", AXIS_NAMES[axis])));
+        }
+        out.push(SymmetryPlane { axis, position: 0.0, wall });
+    }
+    Ok(())
+}
+
+fn parse_sym_obj(v: &Value, out: &mut Vec<SymmetryPlane>) -> Result<(), Error> {
+    if v.get("axis").is_none_or(Value::is_null) {
+        return Err(Error::invalid("symmetry object requires 'axis' ('x', 'y', or 'z')"));
+    }
+    let axis = axis_param(v, "axis", 2)?;
+    let position = match opt_f64(v, "plane")? {
+        Some(p) => p,
+        None => f64_param(v, "position", 0.0)?,
+    };
+    let wall_str =
+        v.get("wall").or_else(|| v.get("parity")).and_then(Value::as_str).ok_or_else(|| {
+            Error::invalid("symmetry object requires 'wall' ('pec'|'pmc') or 'parity' ('even'|'odd')")
+        })?;
+    let wall = parse_sym_wall(&wall_str.trim().to_ascii_lowercase())
+        .ok_or_else(|| Error::invalid(format!("symmetry wall '{wall_str}' must be 'pec', 'pmc', 'even', or 'odd'")))?;
+    if out.iter().any(|p| p.axis == axis) {
+        return Err(Error::invalid(format!("duplicate symmetry axis '{}'", AXIS_NAMES[axis])));
+    }
+    out.push(SymmetryPlane { axis, position, wall });
+    Ok(())
+}
+
+fn parse_symmetry_planes(params: &Value) -> Result<Vec<SymmetryPlane>, Error> {
+    let mut out = Vec::new();
+    match params.get("symmetry") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => parse_sym_str(s, &mut out)?,
+        Some(v @ Value::Object(_)) => parse_sym_obj(v, &mut out)?,
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                match item {
+                    Value::String(s) => parse_sym_str(s, &mut out)?,
+                    v @ Value::Object(_) => parse_sym_obj(v, &mut out)?,
+                    _ => {
+                        return Err(Error::invalid(
+                            "params.symmetry array items must be strings or {axis, plane, wall} objects",
+                        ))
+                    }
+                }
+            }
+        }
+        _ => return Err(Error::invalid("params.symmetry must be a string, {axis, plane, wall} object, or array")),
+    }
+    Ok(out)
+}
+
+fn driven_port_power(dpd: &DrivenPortData, port_index: usize, freq_hz: f64) -> Result<(f64, f64, f64), Error> {
+    if dpd.freqs_hz.is_empty() || dpd.s_matrix.len() != dpd.freqs_hz.len() {
+        return Err(Error::invalid("DrivenPortData has empty or mismatched frequency/S-matrix arrays"));
+    }
+    if port_index >= dpd.ports.len() {
+        return Err(Error::invalid(format!(
+            "port_index {port_index} is out of bounds for {} port(s) {:?}",
+            dpd.ports.len(),
+            dpd.ports
+        )));
+    }
+    let f_idx = dpd
+        .freqs_hz
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - freq_hz).abs().total_cmp(&(*b - freq_hz).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let s_mat = &dpd.s_matrix[f_idx];
+    let sum_s2: f64 = s_mat.iter().filter_map(|row| row.get(port_index)).map(|c| c[0] * c[0] + c[1] * c[1]).sum();
+    let p_inc_w = 1.0_f64;
+    let p_acc_w = (1.0 - sum_s2).max(1.0e-30);
+    let mismatch = (1.0 - sum_s2).clamp(0.0, 1.0);
+    Ok((p_inc_w, p_acc_w, mismatch))
+}
+
+fn eval_phi_cut_json(rad: &Radiator, theta_deg: &[f64], phi_c_deg: f64, p_ff: f64, radius_m: Option<f64>) -> Value {
+    let phi_rad = phi_c_deg.to_radians();
+    let mut dirs = Vec::with_capacity(theta_deg.len());
+    let mut frames = Vec::with_capacity(theta_deg.len());
+    for &t in theta_deg {
+        let f = spherical_frame(t.to_radians(), phi_rad);
+        dirs.push(f.0);
+        frames.push(f);
+    }
+    let re_far = rad.far_many(&dirs);
+    let d_dbi: Vec<f64> = re_far
+        .iter()
+        .map(|e| {
+            let dir_val = if p_ff > 0.0 { 4.0 * PI * rad.intensity(e) / p_ff } else { 0.0 };
+            10.0 * dir_val.max(1.0e-30).log10()
+        })
+        .collect();
+    let e_vecs: Vec<CVec3> = if let Some(r) = radius_m {
+        let pts: Vec<[f64; 3]> = dirs.iter().map(|&d| scale3(d, r)).collect();
+        rad.near_many(&pts).into_iter().map(|(e, _)| e).collect()
+    } else {
+        re_far
+    };
+    let e_th: Vec<C64> = e_vecs.iter().zip(&frames).map(|(e, f)| rdot(f.1, e)).collect();
+    let e_ph: Vec<C64> = e_vecs.iter().zip(&frames).map(|(e, f)| rdot(f.2, e)).collect();
+    let e_th_mag: Vec<f64> = e_th.iter().map(|z| z.abs()).collect();
+    let e_ph_mag: Vec<f64> = e_ph.iter().map(|z| z.abs()).collect();
+    let (e_th_re, e_th_im) = split(&e_th);
+    let (e_ph_re, e_ph_im) = split(&e_ph);
+    json!({
+        "phi_deg": phi_c_deg,
+        "theta_deg": theta_deg,
+        "e_theta": e_th_mag,
+        "e_phi": e_ph_mag,
+        "e_theta_re": e_th_re,
+        "e_theta_im": e_th_im,
+        "e_phi_re": e_ph_re,
+        "e_phi_im": e_ph_im,
+        "directivity_dbi": d_dbi,
+    })
+}
+
 /// The far-field analysis with JSON parameters (see [`FarFieldAnalysis`]).
 pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -> Result<Value, Error> {
     let sel = FieldSelection::from_params(params)?;
@@ -1561,7 +1820,14 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
     let max_t = femcore::par::threads();
     let threads = usize_param(params, "threads", max_t)?.clamp(1, max_t);
     let medium = medium_from_params(params, sampler.solution_value())?;
-    let spec = surface_from_params(params.get("surface"), result, sampler.disc())?;
+    let surface_param = params.get("surface").filter(|v| !v.is_null());
+    let spec = if let Some(sp) = surface_param {
+        surface_from_params(Some(sp), result, sampler.disc())?
+    } else if let Some(bx) = params.get("box").filter(|v| !v.is_null()) {
+        box_spec_from_value(bx)?
+    } else {
+        surface_from_params(None, result, sampler.disc())?
+    };
     let eq = match params.get("equivalence").and_then(Value::as_str) {
         Some(s) => Equivalence::parse(s)?,
         None if matches!(spec, SurfaceSpec::Plane { .. }) => Equivalence::Magnetic,
@@ -1574,10 +1840,66 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
             sel.h_names
         )));
     }
-    let surf = sample_surface(&sampler, &spec)?;
+    let radius_m = match opt_f64(params, "radius_m")? {
+        Some(r) => {
+            if r <= 0.0 {
+                return Err(Error::invalid(format!("params.radius_m must be positive, got {r}")));
+            }
+            Some(r)
+        }
+        None => None,
+    };
+    let sym_planes = parse_symmetry_planes(params)?;
+    let sym_mult = (1usize << sym_planes.len()) as f64;
+    let use_port_power = match params.get("use_port_power") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(Error::invalid("params.use_port_power must be a boolean")),
+    };
+    let port_index = usize_param(params, "port_index", 0)?;
+
+    let cut_mode = match params.get("cut") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "e_plane" | "e" => Some((true, false, None)),
+            "h_plane" | "h" => Some((false, true, None)),
+            "both" => Some((true, true, None)),
+            other => {
+                return Err(Error::invalid(format!(
+                    "params.cut '{other}' must be 'e_plane', 'h_plane', 'both', or a finite phi angle in deg"
+                )));
+            }
+        },
+        Some(v) => {
+            let phi = v
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| Error::invalid("params.cut must be 'e_plane', 'h_plane', 'both', or a number"))?;
+            Some((false, false, Some(phi)))
+        }
+    };
+    let phi_cut_opt = opt_f64(params, "phi_cut_deg")?;
+
+    let mut surf = sample_surface(&sampler, &spec)?;
+    if !sym_planes.is_empty() {
+        let (blo, bhi) = sampler.disc().bbox();
+        let ext = norm3(sub3(bhi, blo)).max(1.0e-12);
+        let sym_tol = 1.0e-6 * ext;
+        surf.samples.retain(|s| {
+            !sym_planes.iter().any(|sp| (s.x[sp.axis] - sp.position).abs() <= sym_tol && s.n[sp.axis].abs() > 0.99)
+        });
+        if surf.samples.is_empty() {
+            return Err(Error::invalid("far-field surface has no samples outside the symmetry plane(s)"));
+        }
+        surf.area = surf.samples.iter().map(|s| s.w).sum();
+    }
+
     let half = if eq == Equivalence::Love { None } else { surf.half_space_normal };
-    let rad = Radiator::new(&surf.samples, &medium, eq, half, threads);
-    let p_flux = surface_flux(&surf.samples);
+    let mut rad = Radiator::new(&surf.samples, &medium, eq, half, threads);
+    for &sp in &sym_planes {
+        rad.add_symmetry_plane(sp);
+    }
+    let p_flux = sym_mult * surface_flux(&surf.samples);
     let pq = params.get("power_quadrature").cloned().unwrap_or(Value::Null);
     let (pole, hemi) = match half {
         Some(n) => (n, true),
@@ -1617,6 +1939,12 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
         d.iter().copied().enumerate().fold((0, f64::NEG_INFINITY), |a, (i, x)| if x > a.1 { (i, x) } else { a });
     let (eth_re, eth_im) = split(&e_th);
     let (eph_re, eph_im) = split(&e_ph);
+    let (imax_re, re_max_v) = re
+        .iter()
+        .map(|e| cnorm2(e).sqrt())
+        .enumerate()
+        .fold((0, f64::NEG_INFINITY), |a, (i, x)| if x > a.1 { (i, x) } else { a });
+
     let (en, hn) = sampler.field_names();
     let outside = FieldFrame::of(result).map(|f| f.outside).unwrap_or_default();
     let domain_names = crate::mode_volume::parse_domain_names(params);
@@ -1638,10 +1966,11 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
             u_mag += 0.25 * MU0 * medium.mu_r * h2 * wt;
         }
     })?;
-    let u_stored_j = if sampler.has_h() { u_elec + u_mag } else { 2.0 * u_elec };
+    let u_stored_j = sym_mult * if sampler.has_h() { u_elec + u_mag } else { 2.0 * u_elec };
     let omega_rad_s = 2.0 * PI * medium.freq_hz;
     let q_rad_farfield = (u_stored_j > 0.0 && p_ff > 0.0).then_some(omega_rad_s * u_stored_j / p_ff);
     let q_rad_flux = (u_stored_j > 0.0 && p_flux > 0.0).then_some(omega_rad_s * u_stored_j / p_flux);
+    let np_safe = np.max(1);
     let mut out = json!({
         "analysis": "farfield",
         "solution": sel.solution, "e_fields": en, "h_fields": hn,
@@ -1652,7 +1981,9 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
         "U_stored_j": u_stored_j, "Q_rad_farfield": q_rad_farfield, "Q_rad_flux": q_rad_flux,
         "power_balance_rel": if p_flux != 0.0 { (p_ff - p_flux).abs() / p_flux.abs() } else { f64::NAN },
         "D_max": dmax, "D_max_dbi": 10.0 * dmax.log10(),
-        "D_max_theta_deg": theta_deg.get(imax / np.max(1)), "D_max_phi_deg": phi_deg.get(imax % np.max(1)),
+        "D_max_theta_deg": theta_deg.get(imax / np_safe), "D_max_phi_deg": phi_deg.get(imax % np_safe),
+        "rE_max_v": re_max_v,
+        "E_max_theta_deg": theta_deg.get(imax_re / np_safe), "E_max_phi_deg": phi_deg.get(imax_re % np_safe),
         "theta_deg": theta_deg, "phi_deg": phi_deg,
         "U_w_per_sr": rows(&u, np), "directivity": rows(&d, np),
         "r_e_theta_re": rows(&eth_re, np), "r_e_theta_im": rows(&eth_im, np),
@@ -1660,7 +1991,62 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
         "note": "far fields are r*E in volts with exp(-j k r) left out; exp(+j w t) convention"
     });
     let o = out.as_object_mut().ok_or_else(|| Error::invalid("internal: report is not an object"))?;
-    if let Some(pin) = opt_f64(params, "input_power_w")? {
+    if !sym_planes.is_empty() {
+        o.insert("symmetry_multiplier".into(), json!(sym_mult));
+    }
+    if let Some(r) = radius_m {
+        let pts: Vec<[f64; 3]> = dirs.iter().map(|&d_dir| scale3(d_dir, r)).collect();
+        let near_eh = rad.near_many(&pts);
+        let near_eth: Vec<C64> = near_eh.iter().zip(&frames).map(|((e, _), f)| rdot(f.1, e)).collect();
+        let near_eph: Vec<C64> = near_eh.iter().zip(&frames).map(|((e, _), f)| rdot(f.2, e)).collect();
+        let (neth_re, neth_im) = split(&near_eth);
+        let (neph_re, neph_im) = split(&near_eph);
+        let (imax_e, e_max_v_per_m) = near_eh
+            .iter()
+            .map(|(e, _)| cnorm2(e).sqrt())
+            .enumerate()
+            .fold((0, f64::NEG_INFINITY), |a, (i, x)| if x > a.1 { (i, x) } else { a });
+        o.insert("radius_m".into(), json!(r));
+        o.insert("E_max_v_per_m".into(), json!(e_max_v_per_m));
+        o.insert("E_max_theta_deg".into(), json!(theta_deg.get(imax_e / np_safe)));
+        o.insert("E_max_phi_deg".into(), json!(phi_deg.get(imax_e % np_safe)));
+        o.insert("e_theta_re".into(), json!(rows(&neth_re, np)));
+        o.insert("e_theta_im".into(), json!(rows(&neth_im, np)));
+        o.insert("e_phi_re".into(), json!(rows(&neph_re, np)));
+        o.insert("e_phi_im".into(), json!(rows(&neph_im, np)));
+    }
+
+    let pin_override = opt_f64(params, "input_power_w")?;
+    let dpd_opt = DrivenPortData::of(result);
+    if use_port_power {
+        let dpd = dpd_opt
+            .as_ref()
+            .ok_or_else(|| Error::invalid("params.use_port_power requires DrivenPortData on the SolveResult"))?;
+        let (p_inc_w, p_acc_w, mismatch) = driven_port_power(dpd, port_index, medium.freq_hz)?;
+        let p_for_gain = match pin_override {
+            Some(pin) if pin > 0.0 => pin,
+            Some(_) => return Err(Error::invalid("params.input_power_w must be positive")),
+            None => p_acc_w,
+        };
+        let g: Vec<f64> = u.iter().map(|x| 4.0 * PI * x / p_for_gain).collect();
+        let gmax = g.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let rg: Vec<f64> = if pin_override.is_some() {
+            g.iter().map(|&gv| gv * mismatch).collect()
+        } else {
+            u.iter().map(|x| 4.0 * PI * x / p_inc_w).collect()
+        };
+        let rgmax = rg.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        o.insert("input_power_w".into(), json!(p_for_gain));
+        o.insert("incident_power_w".into(), json!(p_inc_w));
+        o.insert("accepted_power_w".into(), json!(p_acc_w));
+        o.insert("gain".into(), json!(rows(&g, np)));
+        o.insert("G_max".into(), json!(gmax));
+        o.insert("G_max_dbi".into(), json!(10.0 * gmax.max(1.0e-30).log10()));
+        o.insert("radiation_efficiency".into(), json!(p_ff / p_for_gain));
+        o.insert("realized_gain".into(), json!(rows(&rg, np)));
+        o.insert("G_realized_max".into(), json!(rgmax));
+        o.insert("G_realized_max_dbi".into(), json!(10.0 * rgmax.max(1.0e-30).log10()));
+    } else if let Some(pin) = pin_override {
         if pin > 0.0 {
             let g: Vec<f64> = u.iter().map(|x| 4.0 * PI * x / pin).collect();
             let gmax = g.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -1668,8 +2054,57 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
             o.insert("G_max".into(), json!(gmax));
             o.insert("G_max_dbi".into(), json!(10.0 * gmax.log10()));
             o.insert("radiation_efficiency".into(), json!(p_ff / pin));
+            if let Some(ref dpd) = dpd_opt {
+                if let Ok((_, _, mismatch)) = driven_port_power(dpd, port_index, medium.freq_hz) {
+                    let rg: Vec<f64> = g.iter().map(|&gv| gv * mismatch).collect();
+                    let rgmax = rg.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    o.insert("realized_gain".into(), json!(rows(&rg, np)));
+                    o.insert("G_realized_max".into(), json!(rgmax));
+                    o.insert("G_realized_max_dbi".into(), json!(10.0 * rgmax.max(1.0e-30).log10()));
+                }
+            }
         }
     }
+
+    if cut_mode.is_some() || phi_cut_opt.is_some() {
+        let (want_e, want_h, cut_phi_opt) = cut_mode.unwrap_or((false, false, None));
+        let explicit_phi = phi_cut_opt.or(cut_phi_opt);
+        let r_pk = dirs.get(imax).copied().unwrap_or([0.0, 0.0, 1.0]);
+        let sin_th = (r_pk[0] * r_pk[0] + r_pk[1] * r_pk[1]).sqrt();
+        let (phi_e_deg, phi_h_deg) = if sin_th < 1.0e-3 {
+            let e_pk = re.get(imax).copied().unwrap_or([C64::ZERO; 3]);
+            let a = e_pk[0].norm_sqr() - e_pk[1].norm_sqr();
+            let b = 2.0 * (e_pk[0].re * e_pk[1].re + e_pk[0].im * e_pk[1].im);
+            let mut pe = if a == 0.0 && b == 0.0 { 0.0 } else { 0.5 * b.atan2(a).to_degrees() };
+            pe = ((pe % 180.0) + 180.0) % 180.0;
+            if pe.abs() < 1.0e-12 || (pe - 180.0).abs() < 1.0e-12 {
+                pe = 0.0;
+            }
+            (pe, (pe + 90.0) % 360.0)
+        } else {
+            let phi_pk = phi_deg.get(imax % np_safe).copied().unwrap_or(0.0);
+            let phi_pk = ((phi_pk % 360.0) + 360.0) % 360.0;
+            let eth_pk = e_th.get(imax).map_or(0.0, |z| z.abs());
+            let eph_pk = e_ph.get(imax).map_or(0.0, |z| z.abs());
+            if eth_pk >= eph_pk {
+                (phi_pk, (phi_pk + 90.0) % 360.0)
+            } else {
+                ((phi_pk + 90.0) % 360.0, phi_pk)
+            }
+        };
+        let mut cuts_map = serde_json::Map::new();
+        if want_e {
+            cuts_map.insert("e_plane".into(), eval_phi_cut_json(&rad, &theta_deg, phi_e_deg, p_ff, radius_m));
+        }
+        if want_h {
+            cuts_map.insert("h_plane".into(), eval_phi_cut_json(&rad, &theta_deg, phi_h_deg, p_ff, radius_m));
+        }
+        if let Some(pc) = explicit_phi {
+            cuts_map.insert("phi_cut".into(), eval_phi_cut_json(&rad, &theta_deg, pc, p_ff, radius_m));
+        }
+        o.insert("cuts".into(), Value::Object(cuts_map));
+    }
+
     if let Some(einc) = opt_f64(params, "incident_amplitude_v_per_m")? {
         if einc > 0.0 {
             let rcs: Vec<f64> = re.iter().map(|e| 4.0 * PI * cnorm2(e) / (einc * einc)).collect();
@@ -1995,5 +2430,434 @@ mod tests {
         assert!((out["U_stored_j"].as_f64().unwrap() - u_want).abs() < 1e-12 * u_want);
         assert!((out["P_rad_flux_w"].as_f64().unwrap() - p_want).abs() < 1e-12 * p_want);
         assert!((out["Q_rad_flux"].as_f64().unwrap() - q_want).abs() < 1e-12 * q_want);
+    }
+
+    fn test_dipole(x: [f64; 3], origin: [f64; 3], p: [f64; 3], k: f64) -> (CVec3, CVec3) {
+        let dx = sub3(x, origin);
+        let r = norm3(dx);
+        if r < 1e-12 {
+            return ([C64::ZERO; 3], [C64::ZERO; 3]);
+        }
+        let n = scale3(dx, 1.0 / r);
+        let np = cross3(n, p);
+        let npn = cross3(np, n);
+        let ndp = dot3(n, p);
+        let q = [0, 1, 2].map(|i| 3.0 * n[i] * ndp - p[i]);
+        let ph = C64::cis(-k * r);
+        let hfac = ph * C64::new(1.0, -1.0 / (k * r)) * (C0 * k * k / (4.0 * PI * r));
+        let far = ph * (k * k / r);
+        let near = ph * C64::new(1.0 / (r * r * r), k / (r * r));
+        let e = [0, 1, 2].map(|i| (far * npn[i] + near * q[i]) * (1.0 / (4.0 * PI * EPS0)));
+        let h = [0, 1, 2].map(|i| hfac * np[i]);
+        (e, h)
+    }
+
+    fn build_hex_shell_mesh(
+        lo: [f64; 3],
+        hi: [f64; 3],
+        n: [usize; 3],
+        keep: impl Fn(usize, usize, usize) -> bool,
+    ) -> femcore::mesh::cells::CellMesh<3> {
+        use femcore::mesh::cells::{CellMesh, CellType};
+        let mut cm = CellMesh::<3>::new();
+        let mut vmap = std::collections::HashMap::<(usize, usize, usize), u32>::new();
+        let mut get_v = |i: usize, j: usize, k: usize, pts: &mut Vec<[f64; 3]>| -> u32 {
+            *vmap.entry((i, j, k)).or_insert_with(|| {
+                let id = pts.len() as u32;
+                pts.push([
+                    lo[0] + (hi[0] - lo[0]) * i as f64 / n[0] as f64,
+                    lo[1] + (hi[1] - lo[1]) * j as f64 / n[1] as f64,
+                    lo[2] + (hi[2] - lo[2]) * k as f64 / n[2] as f64,
+                ]);
+                id
+            })
+        };
+        let mut pts = Vec::new();
+        let mut hexes = Vec::new();
+        for k in 0..n[2] {
+            for j in 0..n[1] {
+                for i in 0..n[0] {
+                    if !keep(i, j, k) {
+                        continue;
+                    }
+                    let c = [
+                        get_v(i, j, k, &mut pts),
+                        get_v(i + 1, j, k, &mut pts),
+                        get_v(i + 1, j + 1, k, &mut pts),
+                        get_v(i, j + 1, k, &mut pts),
+                        get_v(i, j, k + 1, &mut pts),
+                        get_v(i + 1, j, k + 1, &mut pts),
+                        get_v(i + 1, j + 1, k + 1, &mut pts),
+                        get_v(i, j + 1, k + 1, &mut pts),
+                    ];
+                    hexes.push(c);
+                }
+            }
+        }
+        cm.points = pts;
+        for c in hexes {
+            cm.push_cell(CellType::Hex, &c, 1);
+        }
+        cm
+    }
+
+    fn mirror_cell_mesh(
+        cm: &femcore::mesh::cells::CellMesh<3>,
+        axis: usize,
+        pos: f64,
+    ) -> femcore::mesh::cells::CellMesh<3> {
+        use femcore::mesh::cells::{CellMesh, CellType};
+        let mut out = CellMesh::<3>::new();
+        out.points = cm.points.clone();
+        let mut v_mir = vec![0u32; cm.points.len()];
+        for (idx, &p) in cm.points.iter().enumerate() {
+            if (p[axis] - pos).abs() <= 1e-12 {
+                v_mir[idx] = idx as u32;
+            } else {
+                let mut mp = p;
+                mp[axis] = 2.0 * pos - mp[axis];
+                let nid = out.points.len() as u32;
+                out.points.push(mp);
+                v_mir[idx] = nid;
+            }
+        }
+        for ci in 0..cm.types.len() {
+            let ct = cm.types[ci];
+            let dom = cm.label[ci];
+            let vs = cm.cell(ci);
+            out.push_cell(ct, vs, dom);
+            let mv: Vec<u32> = vs.iter().map(|&v| v_mir[v as usize]).collect();
+            // Swap top/bottom or pair ordering to keep positive Jacobian if needed; for Hex, swap (0,3)(1,2)(4,7)(5,6)
+            if ct == CellType::Hex {
+                out.push_cell(ct, &[mv[3], mv[2], mv[1], mv[0], mv[7], mv[6], mv[5], mv[4]], dom);
+            } else {
+                out.push_cell(ct, &mv, dom);
+            }
+        }
+        out
+    }
+
+    fn p2_result_from_fn(
+        cm: &femcore::mesh::cells::CellMesh<3>,
+        freq: f64,
+        f: impl Fn([f64; 3]) -> (CVec3, CVec3),
+    ) -> SolveResult {
+        use femcore::fem_mixed::{lagrange_nloc, lagrange_ref_nodes, IsoparametricCell};
+        use femcore::mesh::mixed::MixedDiscretisation;
+        use nyx_physics::{CellField, Solution};
+
+        let md = MixedDiscretisation::from_cell_mesh(cm).unwrap();
+        let space = LagrangeSpace::Order2Serendipity;
+        let stride = md.max_lagrange_nloc(space);
+        let nc = md.n_cells();
+        let mut re = vec![vec![0.0; nc * stride]; 6];
+        let mut im = vec![vec![0.0; nc * stride]; 6];
+        let mut sn = Vec::new();
+        let mut sdn = Vec::new();
+        for ci in 0..nc {
+            let ct = md.cell_type(ci);
+            let nloc = lagrange_nloc(ct, space);
+            let nodes = lagrange_ref_nodes(ct, space);
+            let iso = IsoparametricCell::from_mesh(&md, ci);
+            for a in 0..nloc {
+                let jac = iso.eval_into(&nodes[a], &mut sn, &mut sdn);
+                let (e, h) = f(jac.x);
+                let idx = ci * stride + a;
+                for q in 0..3 {
+                    re[q][idx] = e[q].re;
+                    im[q][idx] = e[q].im;
+                    re[3 + q][idx] = h[q].re;
+                    im[3 + q][idx] = h[q].im;
+                }
+            }
+        }
+        let names = ["Ex", "Ey", "Ez", "Hx", "Hy", "Hz"];
+        let cell_fields = (0..6)
+            .map(|q| CellField {
+                name: names[q].into(),
+                unit: if q < 3 { "V/m".into() } else { "A/m".into() },
+                nloc: stride,
+                re: re[q].clone(),
+                im: im[q].clone(),
+                sample_order: Some(2),
+            })
+            .collect();
+        SolveResult {
+            physics: "ems".into(),
+            study: "driven".into(),
+            dim: 3,
+            order: 2,
+            solutions: vec![Solution { label: "driven".into(), value: Some(freq), cell_fields, ..Default::default() }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pcbd3_radius_m_and_box_shorthand_match_exact_dipole() {
+        let freq = C0; // lambda = 1 m, k = 2 pi
+        let k = 2.0 * PI;
+        let p = [0.0, 0.0, 1.0e-9];
+        let cm = build_hex_shell_mesh([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5], [6, 6, 6], |i, j, k| {
+            i.min(j).min(k) == 0 || i.max(j).max(k) == 5
+        });
+        let res = p2_result_from_fn(&cm, freq, |x| test_dipole(x, [0.0; 3], p, k));
+        let mesh = Mesh::D3(cm);
+
+        // 1. Top-level `box` shorthand without `radius_m`
+        let out_far = farfield_with_params(
+            &mesh,
+            &res,
+            &json!({
+                "box": { "lo": [-0.5, -0.5, -0.5], "hi": [0.5, 0.5, 0.5], "sampling": "faces" },
+                "n_theta": 19,
+                "n_phi": 12
+            }),
+        )
+        .unwrap();
+        let re_max = out_far["rE_max_v"].as_f64().unwrap();
+        assert!(out_far.get("E_max_v_per_m").is_none());
+        assert!((out_far["E_max_theta_deg"].as_f64().unwrap() - 90.0).abs() < 1e-9);
+        assert!(re_max > 0.0);
+
+        // 2. Mid-zone `radius_m = 0.8` m vs far-zone `radius_m = 20.0` m
+        let r_mid = 0.8;
+        let out_mid = farfield_with_params(
+            &mesh,
+            &res,
+            &json!({
+                "box": [[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+                "radius_m": r_mid,
+                "n_theta": 19,
+                "n_phi": 12
+            }),
+        )
+        .unwrap();
+        assert_eq!(out_mid["radius_m"].as_f64().unwrap(), r_mid);
+        assert!(out_mid.get("e_theta_re").is_some() && out_mid.get("e_phi_im").is_some());
+        assert!(out_mid.get("r_e_theta_re").is_some());
+        let (e_exact_mid, _) = test_dipole([r_mid, 0.0, 0.0], [0.0; 3], p, k);
+        let e_exact_mag = (e_exact_mid[0].norm_sqr() + e_exact_mid[1].norm_sqr() + e_exact_mid[2].norm_sqr()).sqrt();
+        let e_got_mag = out_mid["E_max_v_per_m"].as_f64().unwrap();
+        assert!(
+            (e_got_mag - e_exact_mag).abs() / e_exact_mag < 5e-3,
+            "mid-zone E_max={e_got_mag} vs exact={e_exact_mag}"
+        );
+
+        let r_far = 20.0;
+        let out_rfar = farfield_with_params(
+            &mesh,
+            &res,
+            &json!({
+                "box": [-0.5, -0.5, -0.5, 0.5, 0.5, 0.5],
+                "radius_m": r_far,
+                "n_theta": 19,
+                "n_phi": 12
+            }),
+        )
+        .unwrap();
+        let e_far_got = out_rfar["E_max_v_per_m"].as_f64().unwrap();
+        assert!((e_far_got - re_max / r_far).abs() / (re_max / r_far) < 2e-3);
+    }
+
+    #[test]
+    fn pcbd4_symmetry_image_matches_full_space_for_vertical_and_horizontal_dipoles() {
+        let freq = C0; // lambda = 1 m
+        let k = 2.0 * PI;
+        let d = 0.2_f64;
+
+        // Half-mesh in y >= 0: [ -0.45, 0.45 ] x [ 0.0, 0.45 ] x [ -0.45, 0.45 ] (outer shell)
+        let cm_half_y = build_hex_shell_mesh([-0.45, 0.0, -0.45], [0.45, 0.45, 0.45], [4, 2, 4], |i, j, k| {
+            i == 0 || i == 3 || j == 1 || k == 0 || k == 3
+        });
+        let cm_full_y = mirror_cell_mesh(&cm_half_y, 1, 0.0);
+        let mesh_half_y = Mesh::D3(cm_half_y.clone());
+        let mesh_full_y = Mesh::D3(cm_full_y.clone());
+
+        // Case 1: Vertical dipole p = [0, 1e-9, 0] at y = +d over PEC y=0 (image = +[0, 1e-9, 0] at y = -d)
+        // and Horizontal dipole p = [1e-9, 0, 0] at y = +d over PEC y=0 (image = -[1e-9, 0, 0] at y = -d)
+        // and over PMC y=0 (image = +[1e-9, 0, 0] for horizontal, -[0, 1e-9, 0] for vertical)
+        let cases: [(&str, [f64; 3], [f64; 3], Value); 3] = [
+            ("pec_y_vertical", [0.0, 1.0e-9, 0.0], [0.0, 1.0e-9, 0.0], json!("pec_y")),
+            ("pec_y_horizontal", [1.0e-9, 0.0, 0.0], [-1.0e-9, 0.0, 0.0], json!("pec_y")),
+            (
+                "pmc_y_horizontal",
+                [1.0e-9, 0.0, 0.0],
+                [1.0e-9, 0.0, 0.0],
+                json!({ "axis": "y", "plane": 0.0, "wall": "pmc" }),
+            ),
+        ];
+
+        for (label, p_src, p_img, sym_val) in cases {
+            let field_fn = |x: [f64; 3]| {
+                let (e1, h1) = test_dipole(x, [0.0, d, 0.0], p_src, k);
+                let (e2, h2) = test_dipole(x, [0.0, -d, 0.0], p_img, k);
+                ([0, 1, 2].map(|i| e1[i] + e2[i]), [0, 1, 2].map(|i| h1[i] + h2[i]))
+            };
+            let res_half = p2_result_from_fn(&cm_half_y, freq, field_fn);
+            let res_full = p2_result_from_fn(&cm_full_y, freq, field_fn);
+
+            let out_half = farfield_with_params(
+                &mesh_half_y,
+                &res_half,
+                &json!({
+                    "surface": { "kind": "box", "lo": [-0.45, 0.0, -0.45], "hi": [0.45, 0.45, 0.45], "sampling": "faces" },
+                    "symmetry": sym_val,
+                    "n_theta": 19,
+                    "n_phi": 24,
+                    "power_quadrature": { "n_theta": 24, "n_phi": 48 }
+                }),
+            )
+            .unwrap();
+            let out_full = farfield_with_params(
+                &mesh_full_y,
+                &res_full,
+                &json!({
+                    "surface": { "kind": "box", "lo": [-0.45, -0.45, -0.45], "hi": [0.45, 0.45, 0.45], "sampling": "faces" },
+                    "n_theta": 19,
+                    "n_phi": 24,
+                    "power_quadrature": { "n_theta": 24, "n_phi": 48 }
+                }),
+            )
+            .unwrap();
+
+            let pff_h = out_half["P_rad_farfield_w"].as_f64().unwrap();
+            let pff_f = out_full["P_rad_farfield_w"].as_f64().unwrap();
+            let pfl_h = out_half["P_rad_flux_w"].as_f64().unwrap();
+            let pfl_f = out_full["P_rad_flux_w"].as_f64().unwrap();
+            let u_h = out_half["U_stored_j"].as_f64().unwrap();
+            let u_f = out_full["U_stored_j"].as_f64().unwrap();
+            let d_h = out_half["D_max"].as_f64().unwrap();
+            let d_f = out_full["D_max"].as_f64().unwrap();
+
+            assert!((pff_h - pff_f).abs() / pff_f < 1e-10, "{label}: P_ff {pff_h} vs {pff_f}");
+            assert!((pfl_h - pfl_f).abs() / pfl_f < 1e-10, "{label}: P_flux {pfl_h} vs {pfl_f}");
+            assert!((u_h - u_f).abs() / u_f < 1e-10, "{label}: U_stored {u_h} vs {u_f}");
+            assert!((d_h - d_f).abs() / d_f < 1e-10, "{label}: D_max {d_h} vs {d_f}");
+
+            // Check far-field components across the entire theta x phi grid
+            let eth_h = out_half["r_e_theta_re"].as_array().unwrap();
+            let eth_f = out_full["r_e_theta_re"].as_array().unwrap();
+            for (r_h, r_f) in eth_h.iter().zip(eth_f) {
+                for (a, b) in r_h.as_array().unwrap().iter().zip(r_f.as_array().unwrap()) {
+                    assert!(
+                        (a.as_f64().unwrap() - b.as_f64().unwrap()).abs()
+                            < 1e-10 * out_full["rE_max_v"].as_f64().unwrap(),
+                        "{label}: far-field mismatch"
+                    );
+                }
+            }
+        }
+
+        // Case 2: Paired symmetry "pec_x_pmc_z" on quarter mesh x >= 0, z >= 0
+        let cm_q = build_hex_shell_mesh([0.0, -0.45, 0.0], [0.45, 0.45, 0.45], [2, 4, 2], |i, j, k| {
+            i == 1 || j == 0 || j == 3 || k == 1
+        });
+        let cm_half_z = mirror_cell_mesh(&cm_q, 0, 0.0);
+        let cm_full_xz = mirror_cell_mesh(&cm_half_z, 2, 0.0);
+        let p_q = [1.0e-9, 0.0, 0.0];
+        let o_q = [0.15, 0.0, 0.15];
+        // PEC x=0: x -> -x, px -> +px; PMC z=0: z -> -z, px -> +px!
+        let field_xz = |x: [f64; 3]| {
+            let (e1, h1) = test_dipole(x, [o_q[0], o_q[1], o_q[2]], p_q, k);
+            let (e2, h2) = test_dipole(x, [-o_q[0], o_q[1], o_q[2]], [p_q[0], -p_q[1], -p_q[2]], k);
+            let (e3, h3) = test_dipole(x, [o_q[0], o_q[1], -o_q[2]], [p_q[0], p_q[1], -p_q[2]], k);
+            let (e4, h4) = test_dipole(x, [-o_q[0], o_q[1], -o_q[2]], [p_q[0], -p_q[1], p_q[2]], k);
+            ([0, 1, 2].map(|i| e1[i] + e2[i] + e3[i] + e4[i]), [0, 1, 2].map(|i| h1[i] + h2[i] + h3[i] + h4[i]))
+        };
+        let res_q = p2_result_from_fn(&cm_q, freq, field_xz);
+        let res_full_xz = p2_result_from_fn(&cm_full_xz, freq, field_xz);
+        let out_q = farfield_with_params(
+            &Mesh::D3(cm_q),
+            &res_q,
+            &json!({
+                "surface": { "kind": "box", "lo": [0.0, -0.45, 0.0], "hi": [0.45, 0.45, 0.45], "sampling": "faces" },
+                "symmetry": "pec_x_pmc_z",
+                "n_theta": 13,
+                "n_phi": 16
+            }),
+        )
+        .unwrap();
+        let out_full_xz = farfield_with_params(
+            &Mesh::D3(cm_full_xz),
+            &res_full_xz,
+            &json!({
+                "surface": { "kind": "box", "lo": [-0.45, -0.45, -0.45], "hi": [0.45, 0.45, 0.45], "sampling": "faces" },
+                "n_theta": 13,
+                "n_phi": 16
+            }),
+        )
+        .unwrap();
+        assert_eq!(out_q["symmetry_multiplier"].as_f64().unwrap(), 4.0);
+        let pff_q = out_q["P_rad_farfield_w"].as_f64().unwrap();
+        let pff_fxz = out_full_xz["P_rad_farfield_w"].as_f64().unwrap();
+        assert!((pff_q - pff_fxz).abs() / pff_fxz < 1e-10, "quadrant P_ff {pff_q} vs {pff_fxz}");
+        assert!((out_q["D_max"].as_f64().unwrap() - out_full_xz["D_max"].as_f64().unwrap()).abs() < 1e-10);
+    }
+
+    #[test]
+    fn pcbd9_and_fr_g3_use_port_power_realized_gain_and_principal_cuts() {
+        let freq = C0;
+        let k = 2.0 * PI;
+        let p_dip = [1.0e-9, 0.0, 0.0];
+        let cm = build_hex_shell_mesh([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5], [4, 4, 4], |i, j, k| {
+            i.min(j).min(k) == 0 || i.max(j).max(k) == 3
+        });
+        let mut res = p2_result_from_fn(&cm, freq, |x| test_dipole(x, [0.0; 3], p_dip, k));
+        let dpd = DrivenPortData {
+            freqs_hz: vec![freq],
+            ports: vec!["p1".into(), "p2".into()],
+            z0_ohm: vec![vec![[50.0, 0.0], [50.0, 0.0]]],
+            // |S11|^2 + |S21|^2 = 0.16 + 0.09 = 0.25 => p_acc_w = 0.75 W, p_inc_w = 1.0 W
+            s_matrix: vec![vec![vec![[0.4, 0.0], [0.3, 0.0]], vec![[0.3, 0.0], [0.4, 0.0]]]],
+            z_matrix: vec![vec![vec![[50.0, 0.0]; 2]; 2]],
+            y_matrix: vec![vec![vec![[0.02, 0.0]; 2]; 2]],
+            hdm_solves: 1,
+            rom_dim: 0,
+            anchor_freqs_hz: vec![],
+            max_residual: 0.0,
+        };
+        res.scalars.push(dpd.scalar());
+
+        let out = farfield_with_params(
+            &Mesh::D3(cm),
+            &res,
+            &json!({
+                "box": { "lo": [-0.5, -0.5, -0.5], "hi": [0.5, 0.5, 0.5], "sampling": "faces" },
+                "use_port_power": true,
+                "port_index": 0,
+                "cut": "both",
+                "phi_cut_deg": 45.0,
+                "n_theta": 19,
+                "n_phi": 24
+            }),
+        )
+        .unwrap();
+
+        assert!((out["incident_power_w"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+        assert!((out["accepted_power_w"].as_f64().unwrap() - 0.75).abs() < 1e-12);
+        assert!((out["input_power_w"].as_f64().unwrap() - 0.75).abs() < 1e-12);
+        let gmax = out["G_max"].as_f64().unwrap();
+        let rgmax = out["G_realized_max"].as_f64().unwrap();
+        assert!((rgmax - 0.75 * gmax).abs() / gmax < 1e-12);
+        let rad_eff = out["radiation_efficiency"].as_f64().unwrap();
+        let pff = out["P_rad_farfield_w"].as_f64().unwrap();
+        assert!((rad_eff - pff / 0.75).abs() < 1e-12);
+
+        // E-plane of x-dipole is the xz-plane (phi = 0 or 180 deg); H-plane is the yz-plane (phi = 90 or 270 deg)
+        let cuts = &out["cuts"];
+        let ep = &cuts["e_plane"];
+        let hp = &cuts["h_plane"];
+        let ep_mod = ep["phi_deg"].as_f64().unwrap().rem_euclid(180.0);
+        let hp_mod = hp["phi_deg"].as_f64().unwrap().rem_euclid(180.0);
+        assert!(ep_mod < 1e-6 || (180.0 - ep_mod) < 1e-6, "E-plane phi={}", ep["phi_deg"]);
+        assert!((hp_mod - 90.0).abs() < 1e-6, "H-plane phi={}", hp["phi_deg"]);
+        assert_eq!(ep["theta_deg"].as_array().unwrap().len(), 19);
+        assert_eq!(ep["directivity_dbi"].as_array().unwrap().len(), 19);
+        // H-plane of x-dipole has uniform directivity ~1.5 (1.76 dBi) across theta
+        let hp_d = hp["directivity_dbi"].as_array().unwrap();
+        let d_min = hp_d.iter().map(|v| v.as_f64().unwrap()).fold(f64::INFINITY, f64::min);
+        let d_max = hp_d.iter().map(|v| v.as_f64().unwrap()).fold(f64::NEG_INFINITY, f64::max);
+        assert!((d_max - d_min).abs() < 0.02, "H-plane of x-dipole should be uniform, got [{d_min}, {d_max}]");
+        assert!(cuts["phi_cut"]["phi_deg"].as_f64().unwrap() == 45.0);
     }
 }

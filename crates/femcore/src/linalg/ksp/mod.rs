@@ -63,11 +63,44 @@ pub enum ConvergedReason {
     /// Hermitian CG saw `rᴴM⁻¹r` change sign: `M` is not positive definite.
     DivergedIndefinitePc,
     DivergedNanOrInf,
+    /// Residual norm failed to decrease by at least 10% over the sliding stagnation window.
+    DivergedStagnation,
 }
 
 impl ConvergedReason {
     pub fn is_converged(self) -> bool {
         matches!(self, ConvergedReason::Rtol | ConvergedReason::Atol)
+    }
+
+    pub fn is_diverged(self) -> bool {
+        matches!(
+            self,
+            ConvergedReason::DivergedIts
+                | ConvergedReason::DivergedDtol
+                | ConvergedReason::DivergedBreakdown
+                | ConvergedReason::DivergedIndefiniteMat
+                | ConvergedReason::DivergedIndefinitePc
+                | ConvergedReason::DivergedNanOrInf
+                | ConvergedReason::DivergedStagnation
+        )
+    }
+}
+
+impl std::fmt::Display for ConvergedReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConvergedReason::Rtol => write!(f, "converged (rtol)"),
+            ConvergedReason::Atol => write!(f, "converged (atol)"),
+            ConvergedReason::DivergedIts => write!(f, "diverged (max iterations)"),
+            ConvergedReason::DivergedDtol => write!(f, "diverged (dtol)"),
+            ConvergedReason::DivergedBreakdown => write!(f, "diverged (breakdown)"),
+            ConvergedReason::DivergedIndefiniteMat => write!(f, "diverged (indefinite matrix)"),
+            ConvergedReason::DivergedIndefinitePc => {
+                write!(f, "diverged (indefinite preconditioner)")
+            }
+            ConvergedReason::DivergedNanOrInf => write!(f, "diverged (NaN or Inf)"),
+            ConvergedReason::DivergedStagnation => write!(f, "diverged (stagnation)"),
+        }
     }
 }
 
@@ -142,6 +175,49 @@ impl ConvTest {
         } else {
             None
         }
+    }
+}
+
+/// Sliding-window residual stagnation detector for Krylov solvers (`GMRES`, `GCRO-DR`).
+///
+/// After at least `50` iterations have completed, flags stagnation when the current residual
+/// norm has not decreased by at least `10%` over the preceding `40` iterations
+/// (`res_now > 0.90 * res_prev_40`), skipping zero residuals and residuals already below
+/// `1e-3 * rtol`.
+#[derive(Debug, Clone)]
+pub(crate) struct StagnationMonitor {
+    window: std::collections::VecDeque<f64>,
+}
+
+impl StagnationMonitor {
+    const MIN_ITERS: usize = 50;
+    const WINDOW: usize = 40;
+    const DECAY_THRESHOLD: f64 = 0.90;
+
+    pub(crate) fn new(res0: f64) -> Self {
+        let mut window = std::collections::VecDeque::with_capacity(Self::WINDOW + 1);
+        if res0.is_finite() {
+            window.push_back(res0);
+        }
+        Self { window }
+    }
+
+    pub(crate) fn record_and_check(&mut self, its: usize, res_now: f64, rtol: f64) -> bool {
+        if !res_now.is_finite() {
+            return false;
+        }
+        self.window.push_back(res_now);
+        while self.window.len() > Self::WINDOW + 1 {
+            self.window.pop_front();
+        }
+        if its < Self::MIN_ITERS || self.window.len() < Self::WINDOW + 1 {
+            return false;
+        }
+        if res_now == 0.0 || res_now < 1e-3 * rtol {
+            return false;
+        }
+        let res_prev_40 = self.window.front().copied().unwrap_or(res_now);
+        res_now > Self::DECAY_THRESHOLD * res_prev_40
     }
 }
 
