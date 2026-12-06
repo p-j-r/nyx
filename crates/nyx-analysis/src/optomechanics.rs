@@ -8,7 +8,7 @@
 //!
 //! Supports:
 //! - 3D cavities (`cavity` + `eigenfrequency`),
-//! - 2D straight waveguides (`modes` + `modes` / `eigenfrequency`), both **forward** (FSBS, $q \approx 0$) and **backward** (BSBS, $q = \beta_p - \beta_s$, flipping $E_{s,y} \to -E_{s,y}$ via reciprocity or using a distinct backward optical solve), with full complex displacement $\tilde{\mathbf{u}}$ and out-of-plane strain $-jq\tilde{\mathbf{u}}$,
+//! - 2D straight waveguides (`modes` + `modes` / `eigenfrequency`), both **forward** (FSBS, $q \approx 0$) and **backward** (BSBS, $q = \beta_p - \beta_s = \beta_p + |\beta_s| \approx 2\beta$ with signed $\beta_s < 0$, flipping $E_{s,y} \to -E_{s,y}$ via reciprocity or using a distinct backward optical solve), with full complex displacement $\tilde{\mathbf{u}}$ and out-of-plane strain $-jq\tilde{\mathbf{u}}$,
 //! - 2D axisymmetric whispering-gallery cavities / disks / rings (`axisymmetric_modes` + `axisymmetric_eigenfrequency`), with exact $2\pi r$ volume and surface weights, full cylindrical strain $(S_{rr}, S_{\theta\theta}, S_{zz}, \gamma_{r\theta}, \gamma_{\theta z}, \gamma_{rz})$, azimuthal phase-matching enforcement ($m_p - m_s = M$), and azimuthally averaged photoelastic tensors $\bar{p}_{IJ}$.
 
 use crate::Analysis;
@@ -109,13 +109,416 @@ pub fn average_photoelastic_about_z(p_tb: &M6) -> M6 {
     out
 }
 
-/// Per-domain optical, photoelastic, mechanical stiffness/damping, and mass-density properties in the global wafer frame.
+/// Azimuthally averages a textbook-Voigt linear electro-optic Pockels tensor $r^S_{Ik}$ (`6x3`, $\text{m/V}$)
+/// around the wafer $z$-axis (`axis = 2`) for axisymmetric resonator evaluation.
+pub fn average_electro_optic_about_z(r_tb: &[[f64; 3]; 6]) -> [[f64; 3]; 6] {
+    let mut t = [[[0.0_f64; 3]; 3]; 3];
+    for (i, &(a, b)) in TEXTBOOK_VOIGT_PAIRS.iter().enumerate() {
+        for k in 0..3 {
+            t[a][b][k] = r_tb[i][k];
+            t[b][a][k] = r_tb[i][k];
+        }
+    }
+    let samples = 16usize;
+    let inv_s = 1.0 / (samples as f64);
+    let mut avg = [[[0.0_f64; 3]; 3]; 3];
+    for sidx in 0..samples {
+        let theta = 2.0 * PI * (sidx as f64) * inv_s;
+        let (sn, cs) = theta.sin_cos();
+        let r = [[cs, -sn, 0.0], [sn, cs, 0.0], [0.0, 0.0, 1.0]];
+        for i in 0..3 {
+            for j in 0..3 {
+                for k in 0..3 {
+                    let mut acc = 0.0;
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            for c_idx in 0..3 {
+                                acc += r[i][a] * r[j][b] * r[k][c_idx] * t[a][b][c_idx];
+                            }
+                        }
+                    }
+                    avg[i][j][k] += acc * inv_s;
+                }
+            }
+        }
+    }
+    let mut out = [[0.0_f64; 3]; 6];
+    for (i, &(a, b)) in TEXTBOOK_VOIGT_PAIRS.iter().enumerate() {
+        for k in 0..3 {
+            out[i][k] = avg[a][b][k];
+        }
+    }
+    out
+}
+
+/// Parameters for 1D steady-state axial SBS envelope propagation along a waveguide (`propagate_sbs_envelope`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SbsPropagationParams {
+    /// Forward (co-propagating cascaded FSBS) or backward (2-point BVP BSBS) interaction.
+    pub scattering: ScatteringDirection,
+    /// Brillouin gain coefficient $G_B$ ($\text{W}^{-1}\text{m}^{-1}$).
+    pub g_b_w_inv_m_inv: f64,
+    /// Waveguide propagation length $L$ ($\text{m}$).
+    pub length_m: f64,
+    /// Input optical pump power $P_p(0)$ ($\text{W}$).
+    pub pump_power_w: f64,
+    /// Seed Stokes power: $P_s(0)$ for forward, or injected $P_s(L)$ at far end for backward ($\text{W}$).
+    pub stokes_power_w: f64,
+    /// Optical pump linear propagation loss $\alpha_p$ ($\text{m}^{-1}$, default `0.0`).
+    pub alpha_p_per_m: f64,
+    /// Optical Stokes linear propagation loss $\alpha_s$ ($\text{m}^{-1}$, default `0.0`).
+    pub alpha_s_per_m: f64,
+    /// Pump angular frequency $\omega_p$ ($\text{rad/s}$).
+    pub omega_pump: f64,
+    /// First Stokes angular frequency $\omega_s$ ($\text{rad/s}$).
+    pub omega_stokes: f64,
+    /// Number of Stokes cascade orders (`1` for standard 2-wave FSBS/BSBS; `>= 2` supported for Forward cascade).
+    pub stokes_orders: usize,
+    /// Optional explicit seed power ($\text{W}$) on higher Stokes orders $k \ge 2$ (`None` uses $10^{-12} P_s(0)$ when `stokes_orders > 1`).
+    pub cascade_seed_w: Option<f64>,
+    /// Number of RK4 axial integration steps along `[0, L]` (default `200`).
+    pub n_steps: usize,
+}
+
+impl Default for SbsPropagationParams {
+    fn default() -> Self {
+        let f_opt = C0 / 1.55e-6;
+        let f_mech = 10.0e9;
+        Self {
+            scattering: ScatteringDirection::Backward,
+            g_b_w_inv_m_inv: 0.0,
+            length_m: 1.0e-2,
+            pump_power_w: 1.0e-3,
+            stokes_power_w: 1.0e-9,
+            alpha_p_per_m: 0.0,
+            alpha_s_per_m: 0.0,
+            omega_pump: 2.0 * PI * f_opt,
+            omega_stokes: 2.0 * PI * (f_opt - f_mech),
+            stokes_orders: 1,
+            cascade_seed_w: None,
+            n_steps: 200,
+        }
+    }
+}
+
+/// Output profile and Manley-Rowe metrics from 1D axial SBS envelope propagation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SbsPropagationResult {
+    pub scattering: String,
+    pub length_m: f64,
+    pub effective_length_m: f64,
+    pub y_m: Vec<f64>,
+    pub pump_power_w: Vec<f64>,
+    pub stokes_power_w: Vec<f64>,
+    /// All propagated channels `[P_0(y), P_1(y), ..., P_K(y)]`.
+    pub cascade_powers_w: Vec<Vec<f64>>,
+    /// Net first-Stokes amplification gain $10 \log_{10}(P_{s,\text{out}} / P_{s,\text{in}})$ ($\text{dB}$).
+    pub stokes_gain_db: f64,
+    /// Total pump fractional power drop $1 - P_p(L) / P_p(0)$ across `[0, L]`.
+    pub pump_depletion_fraction: f64,
+    /// Total integrated phonon power deposited along `[0, L]` ($\text{W}$).
+    pub total_phonon_power_w: f64,
+    pub converged: bool,
+    pub bvp_residual: f64,
+}
+
+impl SbsPropagationResult {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "scattering": self.scattering,
+            "length_m": self.length_m,
+            "effective_length_m": self.effective_length_m,
+            "y_m": self.y_m,
+            "pump_power_w": self.pump_power_w,
+            "stokes_power_w": self.stokes_power_w,
+            "cascade_powers_w": self.cascade_powers_w,
+            "stokes_gain_db": self.stokes_gain_db,
+            "pump_depletion_fraction": self.pump_depletion_fraction,
+            "total_phonon_power_w": self.total_phonon_power_w,
+            "converged": self.converged,
+            "bvp_residual": self.bvp_residual,
+        })
+    }
+}
+
+/// Solves 1D steady-state coupled-power SBS envelope propagation along `[0, L]` using 4th-order Runge-Kutta
+/// (forward cascaded multi-order ODEs, or shooting-BVP for backward SBS under arbitrary pump depletion).
+pub fn propagate_sbs_envelope(params: &SbsPropagationParams) -> Result<SbsPropagationResult, Error> {
+    if !(params.length_m > 0.0 && params.length_m.is_finite()) {
+        return Err(Error::invalid("propagate_sbs_envelope: length_m must be positive and finite"));
+    }
+    if !(params.g_b_w_inv_m_inv >= 0.0 && params.g_b_w_inv_m_inv.is_finite()) {
+        return Err(Error::invalid("propagate_sbs_envelope: g_b_w_inv_m_inv must be non-negative and finite"));
+    }
+    if !(params.omega_pump > 0.0
+        && params.omega_pump.is_finite()
+        && params.omega_stokes > 0.0
+        && params.omega_stokes.is_finite())
+    {
+        return Err(Error::invalid("propagate_sbs_envelope: optical angular frequencies must be positive and finite"));
+    }
+    if !(params.pump_power_w >= 0.0
+        && params.pump_power_w.is_finite()
+        && params.stokes_power_w >= 0.0
+        && params.stokes_power_w.is_finite())
+    {
+        return Err(Error::invalid("propagate_sbs_envelope: input optical powers must be non-negative and finite"));
+    }
+    if !(params.alpha_p_per_m >= 0.0
+        && params.alpha_p_per_m.is_finite()
+        && params.alpha_s_per_m >= 0.0
+        && params.alpha_s_per_m.is_finite())
+    {
+        return Err(Error::invalid("propagate_sbs_envelope: linear loss coefficients must be non-negative and finite"));
+    }
+    if params.stokes_orders == 0 {
+        return Err(Error::invalid("propagate_sbs_envelope: stokes_orders must be >= 1"));
+    }
+    if params.scattering == ScatteringDirection::Backward && params.stokes_orders > 1 {
+        return Err(Error::invalid(
+            "propagate_sbs_envelope: backward SBS propagation currently supports stokes_orders = 1",
+        ));
+    }
+
+    let n_steps = params.n_steps.max(10);
+    let len = params.length_m;
+    let dy = len / (n_steps as f64);
+    let gb = params.g_b_w_inv_m_inv;
+    let alpha_p = params.alpha_p_per_m;
+    let alpha_s = params.alpha_s_per_m;
+    let eff_len = if alpha_p > 1e-12 { (-expm1_alpha(alpha_p * len)) / alpha_p } else { len };
+    let y_m: Vec<f64> = (0..=n_steps).map(|i| len * (i as f64) / (n_steps as f64)).collect();
+
+    if params.scattering == ScatteringDirection::Forward {
+        let k_max = params.stokes_orders;
+        let n_ch = k_max + 1;
+        let dw = (params.omega_pump - params.omega_stokes).max(0.0);
+        let omegas: Vec<f64> = (0..n_ch)
+            .map(|k| {
+                if k == 0 {
+                    params.omega_pump
+                } else {
+                    (params.omega_pump - (k as f64) * dw).max(1e-3 * params.omega_pump)
+                }
+            })
+            .collect();
+        let alphas: Vec<f64> = (0..n_ch).map(|k| if k == 0 { alpha_p } else { alpha_s }).collect();
+
+        let rhs = |p: &[f64]| -> Vec<f64> {
+            let mut dp = vec![0.0_f64; n_ch];
+            for k in 0..n_ch {
+                let mut d = -alphas[k] * p[k];
+                if k > 0 {
+                    d += (omegas[k] / omegas[k - 1]) * gb * p[k - 1] * p[k];
+                }
+                if k + 1 < n_ch {
+                    d -= gb * p[k] * p[k + 1];
+                }
+                dp[k] = d;
+            }
+            dp
+        };
+
+        let mut cur = vec![0.0_f64; n_ch];
+        cur[0] = params.pump_power_w;
+        cur[1] = params.stokes_power_w;
+        if k_max > 1 {
+            let seed = params.cascade_seed_w.unwrap_or(1e-12 * params.stokes_power_w).max(0.0);
+            for slot in cur.iter_mut().skip(2) {
+                *slot = seed;
+            }
+        }
+        let mut cascade = vec![Vec::with_capacity(n_steps + 1); n_ch];
+        for (c_idx, &v) in cur.iter().enumerate() {
+            cascade[c_idx].push(v);
+        }
+        for _ in 0..n_steps {
+            let k1 = rhs(&cur);
+            let s2: Vec<f64> = cur.iter().zip(&k1).map(|(&y, &k)| (y + 0.5 * dy * k).max(0.0)).collect();
+            let k2 = rhs(&s2);
+            let s3: Vec<f64> = cur.iter().zip(&k2).map(|(&y, &k)| (y + 0.5 * dy * k).max(0.0)).collect();
+            let k3 = rhs(&s3);
+            let s4: Vec<f64> = cur.iter().zip(&k3).map(|(&y, &k)| (y + dy * k).max(0.0)).collect();
+            let k4 = rhs(&s4);
+            for c_idx in 0..n_ch {
+                cur[c_idx] =
+                    (cur[c_idx] + (dy / 6.0) * (k1[c_idx] + 2.0 * k2[c_idx] + 2.0 * k3[c_idx] + k4[c_idx])).max(0.0);
+                cascade[c_idx].push(cur[c_idx]);
+            }
+        }
+        let mut phonon_power = 0.0_f64;
+        for step in 0..n_steps {
+            let mut f0 = 0.0_f64;
+            let mut f1 = 0.0_f64;
+            for k in 1..n_ch {
+                let eta_q = ((omegas[k - 1] - omegas[k]) / omegas[k - 1]).max(0.0);
+                f0 += eta_q * gb * cascade[k - 1][step] * cascade[k][step];
+                f1 += eta_q * gb * cascade[k - 1][step + 1] * cascade[k][step + 1];
+            }
+            phonon_power += 0.5 * dy * (f0 + f1);
+        }
+        let p_in_s = params.stokes_power_w;
+        let p_out_s = cascade[1][n_steps];
+        let stokes_gain_db = if p_in_s > 0.0 && p_out_s > 0.0 { 10.0 * (p_out_s / p_in_s).log10() } else { 0.0 };
+        let pump_depletion_fraction = if params.pump_power_w > 0.0 {
+            (1.0 - cascade[0][n_steps] / params.pump_power_w).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        return Ok(SbsPropagationResult {
+            scattering: "forward".into(),
+            length_m: len,
+            effective_length_m: eff_len,
+            y_m,
+            pump_power_w: cascade[0].clone(),
+            stokes_power_w: cascade[1].clone(),
+            cascade_powers_w: cascade,
+            stokes_gain_db,
+            pump_depletion_fraction,
+            total_phonon_power_w: phonon_power,
+            converged: true,
+            bvp_residual: 0.0,
+        });
+    }
+
+    // Backward SBS 2-point BVP: P_p(0) = P_p0, P_s(L) = P_sL
+    // Stepping +y from 0 -> L:
+    //   dP_p/dy = -alpha_p P_p - G_B P_p P_s
+    //   dP_s/dy = +alpha_s P_s - (omega_s/omega_p) G_B P_p P_s
+    let ratio = params.omega_stokes / params.omega_pump;
+    let integrate_shot = |ps0: f64| -> (Vec<f64>, Vec<f64>, bool) {
+        let mut pp_hist = Vec::with_capacity(n_steps + 1);
+        let mut ps_hist = Vec::with_capacity(n_steps + 1);
+        let (mut pp, mut ps) = (params.pump_power_w, ps0);
+        pp_hist.push(pp);
+        ps_hist.push(ps);
+        let rhs_b = |p: f64, s: f64| -> (f64, f64) { (-alpha_p * p - gb * p * s, alpha_s * s - ratio * gb * p * s) };
+        for _ in 0..n_steps {
+            let (kp1, ks1) = rhs_b(pp, ps);
+            let (kp2, ks2) = rhs_b((pp + 0.5 * dy * kp1).max(0.0), (ps + 0.5 * dy * ks1).max(0.0));
+            let (kp3, ks3) = rhs_b((pp + 0.5 * dy * kp2).max(0.0), (ps + 0.5 * dy * ks2).max(0.0));
+            let (kp4, ks4) = rhs_b((pp + dy * kp3).max(0.0), (ps + dy * ks3).max(0.0));
+            let next_p = pp + (dy / 6.0) * (kp1 + 2.0 * kp2 + 2.0 * kp3 + kp4);
+            let next_s = ps + (dy / 6.0) * (ks1 + 2.0 * ks2 + 2.0 * ks3 + ks4);
+            if !next_p.is_finite() || !next_s.is_finite() || next_s > 1e100 {
+                return (pp_hist, ps_hist, false);
+            }
+            pp = next_p.max(0.0);
+            ps = next_s.max(0.0);
+            pp_hist.push(pp);
+            ps_hist.push(ps);
+        }
+        (pp_hist, ps_hist, true)
+    };
+
+    let (pp_hist, ps_hist, converged, bvp_residual) = if params.stokes_power_w == 0.0 {
+        let (pp, ps, ok) = integrate_shot(0.0);
+        (pp, ps, ok, 0.0)
+    } else if params.pump_power_w == 0.0 {
+        let ps0 = params.stokes_power_w * (-alpha_s * len).exp();
+        let (pp, ps, ok) = integrate_shot(ps0);
+        let res = (ps[n_steps] - params.stokes_power_w).abs() / params.stokes_power_w;
+        (pp, ps, ok && res < 1e-9, res)
+    } else {
+        let target = params.stokes_power_w;
+        let g_exp = (ratio * gb * params.pump_power_w * eff_len - alpha_s * len).clamp(-40.0, 40.0);
+        let guess = (target * g_exp.exp()).max(1e-30);
+        let (mut lo, mut hi) = (guess * 0.5, guess * 2.0);
+        for _ in 0..80 {
+            let (_, ps, ok) = integrate_shot(lo);
+            if ok && ps[n_steps] <= target {
+                break;
+            }
+            lo *= 0.25;
+            if lo < 1e-300 {
+                break;
+            }
+        }
+        for _ in 0..80 {
+            let (_, ps, ok) = integrate_shot(hi);
+            if !ok || ps[n_steps] >= target {
+                break;
+            }
+            hi *= 4.0;
+            if hi > 1e150 {
+                break;
+            }
+        }
+        let mut best_p = Vec::new();
+        let mut best_s = Vec::new();
+        let mut log_lo = lo.max(1e-300).ln();
+        let mut log_hi = hi.max(lo * 1.0001).ln();
+        let mut res = f64::INFINITY;
+        for _ in 0..100 {
+            let log_mid = 0.5 * (log_lo + log_hi);
+            let s_mid = log_mid.exp();
+            let (pp, ps, ok) = integrate_shot(s_mid);
+            if !ok {
+                log_hi = log_mid;
+                continue;
+            }
+            let end_s = ps[n_steps];
+            let err = (end_s - target).abs() / target;
+            if err < res || best_s.is_empty() {
+                res = err;
+                best_p = pp;
+                best_s = ps;
+            }
+            if err < 1e-12 || (log_hi - log_lo).abs() < 1e-14 {
+                break;
+            }
+            if end_s < target {
+                log_lo = log_mid;
+            } else {
+                log_hi = log_mid;
+            }
+        }
+        (best_p, best_s, res < 1e-8, res)
+    };
+
+    let mut phonon_power = 0.0_f64;
+    let eta_q = ((params.omega_pump - params.omega_stokes) / params.omega_pump).max(0.0);
+    for step in 0..n_steps {
+        let f0 = eta_q * gb * pp_hist[step] * ps_hist[step];
+        let f1 = eta_q * gb * pp_hist[step + 1] * ps_hist[step + 1];
+        phonon_power += 0.5 * dy * (f0 + f1);
+    }
+    let ps_out = ps_hist[0];
+    let stokes_gain_db =
+        if params.stokes_power_w > 0.0 && ps_out > 0.0 { 10.0 * (ps_out / params.stokes_power_w).log10() } else { 0.0 };
+    let pump_depletion_fraction =
+        if params.pump_power_w > 0.0 { (1.0 - pp_hist[n_steps] / params.pump_power_w).clamp(0.0, 1.0) } else { 0.0 };
+    let cascade = vec![pp_hist.clone(), ps_hist.clone()];
+    Ok(SbsPropagationResult {
+        scattering: "backward".into(),
+        length_m: len,
+        effective_length_m: eff_len,
+        y_m,
+        pump_power_w: pp_hist,
+        stokes_power_w: ps_hist,
+        cascade_powers_w: cascade,
+        stokes_gain_db,
+        pump_depletion_fraction,
+        total_phonon_power_w: phonon_power,
+        converged,
+        bvp_residual,
+    })
+}
+
+#[inline]
+fn expm1_alpha(x: f64) -> f64 {
+    (-x).exp_m1()
+}
+
+/// Per-domain optical, photoelastic, electro-optic, mechanical stiffness/damping, thermo-optic/elastic curves, and mass-density properties in the global wafer frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OptomechanicsDomainMat {
     /// Relative permittivity tensor $\boldsymbol{\varepsilon}_r$ in global wafer axes `(x, y, z)`.
     pub eps_r: M3,
     /// Optional photoelastic Pockels tensor $p_{IJ}$ in global wafer axes (**textbook Voigt order** `(xx, yy, zz, yz, xz, xy)`).
     pub photoelastic: Option<M6>,
+    /// Optional linear electro-optic Pockels tensor $r^S_{Ik}$ in global wafer axes (**textbook Voigt 6x3**, $\text{m/V}$) for indirect piezoelectric-Pockels SBS coupling.
+    pub electro_optic: Option<[[f64; 3]; 6]>,
     /// Mass density $\rho$ ($\text{kg/m}^3$, `0.0` for vacuum/air cladding).
     pub rho: f64,
     /// Optional elastic stiffness tensor $C_{IJ}$ in global wafer axes (**textbook Voigt order** `(xx, yy, zz, yz, xz, xy)`, $\text{Pa}$).
@@ -126,6 +529,14 @@ pub struct OptomechanicsDomainMat {
     pub loss_factor: f64,
     /// True if this domain represents an artificial absorbing layer (`Pml`) whose strain/dissipation must not contribute physical heating.
     pub is_pml: bool,
+    /// Reference temperature $T_{\text{ref}}$ ($\text{K}$, default `293.15`) at which `eps_r`, `c6`, and `eta6` were evaluated.
+    pub t_ref_k: f64,
+    /// Optional thermo-optic slope $\mathrm{d}n/\mathrm{d}T$ ($\text{K}^{-1}$) for pointwise thermal permittivity shifts at $T(\mathbf{x})$.
+    pub dn_dt_per_k: Option<f64>,
+    /// Optional temperature-dependent stiffness scaling multiplier $c(T)$ for pointwise thermo-elastic $W_{\text{el}}$ evaluation.
+    pub c_temp_curve: Option<femcore::material::TempCurve>,
+    /// Optional temperature-dependent viscosity curve $\eta(T)$ ($\text{Pa}\cdot\text{s}$) for pointwise viscous dissipation evaluation.
+    pub viscosity_temp_curve: Option<femcore::material::TempCurve>,
 }
 
 impl Default for OptomechanicsDomainMat {
@@ -133,11 +544,16 @@ impl Default for OptomechanicsDomainMat {
         Self {
             eps_r: iso_tensor(1.0),
             photoelastic: None,
+            electro_optic: None,
             rho: 0.0,
             c6: None,
             eta6: None,
             loss_factor: 0.0,
             is_pml: false,
+            t_ref_k: 293.15,
+            dn_dt_per_k: None,
+            c_temp_curve: None,
+            viscosity_temp_curve: None,
         }
     }
 }
@@ -167,6 +583,8 @@ pub struct OptomechanicsOptions {
     pub axisymmetric: Option<bool>,
     /// Optional longitudinal acoustic wavevector $q_{\text{ac}}$ ($\text{rad/m}$) for 2D waveguide SBS; inferred from `mech_result` `"wavevector"` scalar when `None`.
     pub acoustic_wavevector: Option<f64>,
+    /// Optional 3D Bloch wavevector $[q_x, q_y, q_z]$ ($\text{rad/m}$) contributing $-i\mathbf{q}\otimes\mathbf{u}$ envelope strain in 3D periodic cells.
+    pub bloch_wavevector_rad_per_m: Option<[f64; 3]>,
     /// Optional optical pump azimuthal order $m_p$; inferred from `opt_result` `"azimuthal_order"` scalar when `None`.
     pub optical_azimuthal_order: Option<i64>,
     /// Optional optical Stokes azimuthal order $m_s$; inferred from distinct Stokes result or $\pm m_p$ when `None`.
@@ -175,7 +593,7 @@ pub struct OptomechanicsOptions {
     pub mechanical_azimuthal_order: Option<i64>,
     /// Enforce axisymmetric azimuthal phase matching ($m_p - m_s = M$, default `true`).
     pub check_phase_matching: bool,
-    /// Azimuthally average the photoelastic tensor $p_{IJ}$ about the $z$-axis in axisymmetric mode (default `true`).
+    /// Azimuthally average the photoelastic tensor $p_{IJ}$ (and $r^S_{Ik}$) about the $z$-axis in axisymmetric mode (default `true`).
     pub average_photoelastic_axisym: bool,
     /// Canonical `domain_id -> region_name` table for the optical pump mesh.
     pub opt_domain_names: BTreeMap<i32, String>,
@@ -195,8 +613,26 @@ pub struct OptomechanicsOptions {
     pub domain_materials_by_id: BTreeMap<i32, OptomechanicsDomainMat>,
     /// Optional uniform effective temperature $T$ ($\text{K}$) for Bose-Einstein phonon bath telemetry $n_{\text{th}}(T_{\text{eff}})$.
     pub temperature_k: Option<f64>,
-    /// Optional nodal/cellwise temperature field $T(\mathbf{x})$ ($\text{K}$) on `mech_mesh` for acoustic kinetic-energy-weighted $T_{\text{eff}}$.
+    /// Optional nodal/cellwise temperature field $T(\mathbf{x})$ ($\text{K}$) on `mech_mesh` for acoustic kinetic-energy-weighted $T_{\text{eff}}$ and pointwise thermo-elasticity.
     pub temperature_field: Option<Vec<f64>>,
+    /// Optional nodal/cellwise temperature field $T(\mathbf{x})$ ($\text{K}$) on `opt_mesh` for pointwise thermo-optic permittivity evaluation.
+    pub opt_temperature_field: Option<Vec<f64>>,
+    /// Optional explicit optical intensity decay linewidth $\kappa_{\text{opt}} / (2\pi)$ ($\text{Hz}$) for cavity cooperativity $C_0$.
+    pub kappa_opt_hz: Option<f64>,
+    /// Optional waveguide propagation length $L$ ($\text{m}$) triggering 1D axial SBS envelope propagation (`propagate_sbs_envelope`).
+    pub propagation_length_m: Option<f64>,
+    /// Input optical pump power $P_p(0)$ ($\text{W}$) for axial SBS envelope propagation.
+    pub pump_power_w: Option<f64>,
+    /// Seed Stokes power ($\text{W}$) for axial SBS envelope propagation.
+    pub stokes_power_w: Option<f64>,
+    /// Pump linear loss coefficient $\alpha_p$ ($\text{m}^{-1}$) for axial SBS propagation (default `0.0`).
+    pub alpha_p_per_m: f64,
+    /// Stokes linear loss coefficient $\alpha_s$ ($\text{m}^{-1}$) for axial SBS propagation (default `0.0`).
+    pub alpha_s_per_m: f64,
+    /// Number of Stokes orders for axial SBS propagation (default `1`).
+    pub stokes_orders: usize,
+    /// Number of axial RK4 integration steps for SBS propagation (default `200`).
+    pub propagation_steps: usize,
     /// When `true`, scans all mechanical solutions in `mech_result` and returns a ranked summary table (`P9-3`).
     pub scan_modes: bool,
 }
@@ -215,6 +651,7 @@ impl Default for OptomechanicsOptions {
             scattering: ScatteringDirection::Forward,
             axisymmetric: None,
             acoustic_wavevector: None,
+            bloch_wavevector_rad_per_m: None,
             optical_azimuthal_order: None,
             stokes_azimuthal_order: None,
             mechanical_azimuthal_order: None,
@@ -230,6 +667,15 @@ impl Default for OptomechanicsOptions {
             domain_materials_by_id: BTreeMap::new(),
             temperature_k: None,
             temperature_field: None,
+            opt_temperature_field: None,
+            kappa_opt_hz: None,
+            propagation_length_m: None,
+            pump_power_w: None,
+            stokes_power_w: None,
+            alpha_p_per_m: 0.0,
+            alpha_s_per_m: 0.0,
+            stokes_orders: 1,
+            propagation_steps: 200,
             scan_modes: false,
         }
     }
@@ -474,6 +920,89 @@ impl OptomechanicsOptions {
             }
             opts.temperature_field = Some(tf);
         }
+        if let Some(v) = obj.get("opt_temperature_field").filter(|v| !v.is_null()) {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| Error::invalid("parameter 'opt_temperature_field' must be an array of numbers"))?;
+            let mut tf = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let x = item.as_f64().filter(|&val| val >= 0.0 && val.is_finite()).ok_or_else(|| {
+                    Error::invalid(format!("opt_temperature_field[{i}] must be a finite number >= 0"))
+                })?;
+                tf.push(x);
+            }
+            opts.opt_temperature_field = Some(tf);
+        }
+        if let Some(v) =
+            obj.get("bloch_wavevector").or_else(|| obj.get("bloch_wavevector_rad_per_m")).filter(|v| !v.is_null())
+        {
+            let arr = v
+                .as_array()
+                .filter(|a| a.len() == 3)
+                .ok_or_else(|| Error::invalid("parameter 'bloch_wavevector' must be [qx, qy, qz] in rad/m"))?;
+            let mut qv = [0.0_f64; 3];
+            for k in 0..3 {
+                qv[k] = arr[k]
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| Error::invalid(format!("bloch_wavevector[{k}] must be finite")))?;
+            }
+            opts.bloch_wavevector_rad_per_m = Some(qv);
+        }
+        if let Some(v) = obj.get("kappa_opt_hz").filter(|v| !v.is_null()) {
+            let k = v
+                .as_f64()
+                .filter(|&x| x > 0.0 && x.is_finite())
+                .ok_or_else(|| Error::invalid("parameter 'kappa_opt_hz' must be positive and finite"))?;
+            opts.kappa_opt_hz = Some(k);
+        }
+        if let Some(v) = obj.get("propagation_length_m").filter(|v| !v.is_null()) {
+            let l = v
+                .as_f64()
+                .filter(|&x| x > 0.0 && x.is_finite())
+                .ok_or_else(|| Error::invalid("parameter 'propagation_length_m' must be positive and finite"))?;
+            opts.propagation_length_m = Some(l);
+        }
+        if let Some(v) = obj.get("pump_power_w").filter(|v| !v.is_null()) {
+            let p = v
+                .as_f64()
+                .filter(|&x| x >= 0.0 && x.is_finite())
+                .ok_or_else(|| Error::invalid("parameter 'pump_power_w' must be non-negative and finite"))?;
+            opts.pump_power_w = Some(p);
+        }
+        if let Some(v) = obj.get("stokes_power_w").filter(|v| !v.is_null()) {
+            let p = v
+                .as_f64()
+                .filter(|&x| x >= 0.0 && x.is_finite())
+                .ok_or_else(|| Error::invalid("parameter 'stokes_power_w' must be non-negative and finite"))?;
+            opts.stokes_power_w = Some(p);
+        }
+        if let Some(v) = obj.get("alpha_p_per_m").filter(|v| !v.is_null()) {
+            opts.alpha_p_per_m = v
+                .as_f64()
+                .filter(|&x| x >= 0.0 && x.is_finite())
+                .ok_or_else(|| Error::invalid("parameter 'alpha_p_per_m' must be non-negative and finite"))?;
+        }
+        if let Some(v) = obj.get("alpha_s_per_m").filter(|v| !v.is_null()) {
+            opts.alpha_s_per_m = v
+                .as_f64()
+                .filter(|&x| x >= 0.0 && x.is_finite())
+                .ok_or_else(|| Error::invalid("parameter 'alpha_s_per_m' must be non-negative and finite"))?;
+        }
+        if let Some(v) = obj.get("stokes_orders").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|&x| x >= 1)
+                .ok_or_else(|| Error::invalid("parameter 'stokes_orders' must be an integer >= 1"))?;
+            opts.stokes_orders = n as usize;
+        }
+        if let Some(v) = obj.get("propagation_steps").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|&x| x >= 1)
+                .ok_or_else(|| Error::invalid("parameter 'propagation_steps' must be an integer >= 1"))?;
+            opts.propagation_steps = n as usize;
+        }
         if let Some(dm) = obj.get("domain_materials").and_then(Value::as_object) {
             for (k, mv) in dm {
                 let Some(mobj) = mv.as_object() else {
@@ -492,6 +1021,32 @@ impl OptomechanicsOptions {
                     }
                     _ => None,
                 };
+                let electro_optic =
+                    match mobj.get("electro_optic").or_else(|| mobj.get("r_eo")).filter(|v| !v.is_null()) {
+                        Some(ev) => {
+                            let arr = ev.as_array().filter(|a| a.len() == 6).ok_or_else(|| {
+                                Error::invalid(format!("domain_materials['{k}'].electro_optic: expected 6x3 matrix"))
+                            })?;
+                            let mut r_mat = [[0.0_f64; 3]; 6];
+                            for (row_i, row) in arr.iter().enumerate() {
+                                let ra = row.as_array().filter(|a| a.len() == 3).ok_or_else(|| {
+                                    Error::invalid(format!(
+                                        "domain_materials['{k}'].electro_optic: expected 6x3 matrix"
+                                    ))
+                                })?;
+                                for col_j in 0..3 {
+                                    r_mat[row_i][col_j] =
+                                        ra[col_j].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                                            Error::invalid(format!(
+                                        "domain_materials['{k}'].electro_optic[{row_i}][{col_j}] must be finite"
+                                    ))
+                                        })?;
+                                }
+                            }
+                            Some(r_mat)
+                        }
+                        None => None,
+                    };
                 let rho = mobj.get("rho").and_then(Value::as_f64).unwrap_or(0.0);
                 let loss_factor = mobj.get("loss_factor").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
                 let is_pml = mobj.get("is_pml").and_then(Value::as_bool).unwrap_or(false);
@@ -503,7 +1058,26 @@ impl OptomechanicsOptions {
                     Some(ev) => Some(parse_m6_value(ev, &format!("domain_materials['{k}'].eta6"))?),
                     None => None,
                 };
-                let mat = OptomechanicsDomainMat { eps_r, photoelastic, rho, c6, eta6, loss_factor, is_pml };
+                let t_ref_k =
+                    mobj.get("t_ref_k").and_then(Value::as_f64).filter(|&x| x.is_finite() && x > 0.0).unwrap_or(293.15);
+                let dn_dt_per_k = mobj
+                    .get("dn_dt_per_k")
+                    .or_else(|| mobj.get("dn_dT"))
+                    .and_then(Value::as_f64)
+                    .filter(|x| x.is_finite());
+                let mat = OptomechanicsDomainMat {
+                    eps_r,
+                    photoelastic,
+                    electro_optic,
+                    rho,
+                    c6,
+                    eta6,
+                    loss_factor,
+                    is_pml,
+                    t_ref_k,
+                    dn_dt_per_k,
+                    ..Default::default()
+                };
                 if let Ok(id) = k.parse::<i32>() {
                     opts.domain_materials_by_id.insert(id, mat.clone());
                 }
@@ -582,17 +1156,25 @@ pub struct OptomechanicsReport {
     pub axisymmetric: bool,
     /// Acoustic longitudinal wavevector $q_{\text{ac}}$ ($\text{rad/m}$) for 2D waveguide SBS.
     pub acoustic_wavevector_rad_per_m: Option<f64>,
+    /// Expected phase-matched acoustic wavevector $q_{\text{expected}} = |\beta_p - \beta_s|$ ($\text{rad/m}$) for 2D waveguide `modes`.
+    pub q_expected_rad_per_m: Option<f64>,
     /// Optical pump azimuthal order $m_p$ for axisymmetric cavities.
     pub optical_azimuthal_order: Option<i64>,
     /// Optical Stokes azimuthal order $m_s$ for axisymmetric cavities.
     pub stokes_azimuthal_order: Option<i64>,
     /// Mechanical azimuthal order $M$ for axisymmetric cavities.
     pub mechanical_azimuthal_order: Option<i64>,
-    /// True when azimuthal selection rule $m_p - m_s = M$ holds (always true outside axisymmetric).
+    /// True when momentum phase matching holds ($m_p - m_s = M$ for axisymmetric, or $|q_{\text{ac}} - q_{\text{expected}}| \le \text{tol}$ for 2D waveguides).
     pub phase_matched: bool,
+    /// True when triple-resonance frequency matching $| |f_p - f_s| - f_m | \le \Delta\nu_{\text{tot}}$ holds within combined linewidth.
+    pub frequency_matched: bool,
+    /// Frequency mismatch $| |f_p - f_s| - f_m |$ ($\text{Hz}$).
+    pub freq_detuning_hz: f64,
+    /// Frequency mismatch normalized by combined mechanical + optical linewidth when positive linewidth is known.
+    pub freq_detuning_over_linewidth: Option<f64>,
     /// Optical energy-weighted effective radius $R_{\text{eff}}$ ($\text{m}$) for axisymmetric cavities.
     pub r_eff_m: Option<f64>,
-    /// Modal effective mass $m_{\text{eff}}$ ($\text{kg}$).
+    /// Modal effective mass $m_{\text{eff}} = \int \rho |\mathbf{u}|^2\,dV / \max|\mathbf{u}|^2$ ($\text{kg}$), normalized to the peak 3D displacement norm $\max|\mathbf{u}|$ on non-PML physical domains.
     pub m_eff_kg: f64,
     /// Zero-point fluctuation amplitude $x_{\text{zpf}} = \sqrt{\hbar / (2 m_{\text{eff}} \Omega_m)}$ ($\text{m}$).
     pub x_zpf_m: f64,
@@ -600,9 +1182,11 @@ pub struct OptomechanicsReport {
     pub u_opt_j: f64,
     /// Gauge-aligned photoelastic frequency pull sensitivity $G_{\text{PE}}$ ($\text{rad}/(\text{s}\cdot\text{m})$).
     pub g_om_pe_rad_s_per_m: f64,
+    /// Gauge-aligned indirect piezoelectric-Pockels electro-optic sensitivity $G_{\text{EO}}$ ($\text{rad}/(\text{s}\cdot\text{m})$).
+    pub g_om_eo_rad_s_per_m: f64,
     /// Gauge-aligned moving-boundary frequency pull sensitivity $G_{\text{MB}}$ ($\text{rad}/(\text{s}\cdot\text{m})$).
     pub g_om_mb_rad_s_per_m: f64,
-    /// Gauge-aligned total optomechanical frequency shift sensitivity $G_{\text{OM}} = G_{\text{PE}} + G_{\text{MB}}$ ($\text{rad}/(\text{s}\cdot\text{m})$).
+    /// Gauge-aligned total optomechanical frequency shift sensitivity $G_{\text{OM}} = G_{\text{PE}} + G_{\text{EO}} + G_{\text{MB}}$ ($\text{rad}/(\text{s}\cdot\text{m})$).
     pub g_om_rad_s_per_m: f64,
     /// Gauge-aligned total optomechanical frequency shift sensitivity $G_{\text{OM}} / (2\pi)$ ($\text{Hz/m}$).
     pub g_om_hz_per_m: f64,
@@ -612,15 +1196,21 @@ pub struct OptomechanicsReport {
     pub g_pe_hz: f64,
     /// Magnitude $|g_{\text{PE}}| / (2\pi)$ ($\text{Hz}$).
     pub g_pe_abs_hz: f64,
+    /// Gauge-aligned indirect piezoelectric-Pockels vacuum optomechanical coupling rate $g_{\text{EO}}$ ($\text{rad/s}$).
+    pub g_eo_rad_s: f64,
+    /// Gauge-aligned indirect piezoelectric-Pockels vacuum optomechanical coupling rate $g_{\text{EO}} / (2\pi)$ ($\text{Hz}$).
+    pub g_eo_hz: f64,
+    /// Magnitude $|g_{\text{EO}}| / (2\pi)$ ($\text{Hz}$).
+    pub g_eo_abs_hz: f64,
     /// Gauge-aligned moving-boundary vacuum optomechanical coupling rate $g_{\text{MB}}$ ($\text{rad/s}$).
     pub g_mb_rad_s: f64,
     /// Gauge-aligned moving-boundary vacuum optomechanical coupling rate $g_{\text{MB}} / (2\pi)$ ($\text{Hz}$).
     pub g_mb_hz: f64,
     /// Magnitude $|g_{\text{MB}}| / (2\pi)$ ($\text{Hz}$).
     pub g_mb_abs_hz: f64,
-    /// Gauge-aligned total vacuum optomechanical coupling rate $g_0 = g_{\text{PE}} + g_{\text{MB}}$ ($\text{rad/s}$).
+    /// Gauge-aligned total vacuum optomechanical coupling rate $g_0 = g_{\text{PE}} + g_{\text{EO}} + g_{\text{MB}}$ ($\text{rad/s}$).
     pub g_0_rad_s: f64,
-    /// Gauge-aligned total vacuum optomechanical coupling rate $g_0 / (2\pi) = (g_{\text{PE}} + g_{\text{MB}}) / (2\pi)$ ($\text{Hz}$).
+    /// Gauge-aligned total vacuum optomechanical coupling rate $g_0 / (2\pi)$ ($\text{Hz}$).
     pub g_0_hz: f64,
     /// Magnitude $|g_0|$ ($\text{rad/s}$).
     pub g_0_abs_rad_s: f64,
@@ -630,6 +1220,10 @@ pub struct OptomechanicsReport {
     pub pe_mb_phase_deg: Option<f64>,
     /// Mechanical quality factor $Q_m$ used for Brillouin gain.
     pub q_mech: f64,
+    /// Provenance of `q_mech` (`"explicit_option"`, `"mechanical_eigenvalue"`, `"viscous_intrinsic"`, or `"default_fallback_1000"`).
+    pub q_mech_source: String,
+    /// Single-photon cavity cooperativity $C_0 = 4 |g_0|^2 / (\sqrt{\kappa_p \kappa_s} \Gamma_m)$ when optical and mechanical linewidths are known.
+    pub cooperativity_c0: Option<f64>,
     /// Brillouin acoustic decay linewidth $\Gamma_B = \Omega_m / Q_m$ ($\text{rad/s}$).
     pub gamma_b_rad_s: Option<f64>,
     /// Brillouin acoustic full-width half-maximum linewidth $\Delta\nu_B = \Gamma_B / (2\pi)$ ($\text{Hz}$).
@@ -652,109 +1246,83 @@ pub struct OptomechanicsReport {
     pub q_pe_um2_inv: Option<f64>,
     /// Normalized signed moving-boundary Brillouin overlap density $Q_{\text{MB}}$ ($\mu\text{m}^{-2}$) in 2D.
     pub q_mb_um2_inv: Option<f64>,
-    /// Number of optical core cells integrated for $g_{\text{PE}}$.
+    /// Number of optical core cells integrated for $g_{\text{PE}}$ / $g_{\text{EO}}$.
     pub active_core_cells: usize,
     /// Number of dielectric interface facets integrated for $g_{\text{MB}}$.
     pub interface_facets: usize,
     /// True when the optical and mechanical discretisations are distinct meshes transferred via `TransferIndex` + `BoundaryIndex`.
     pub cross_mesh: bool,
+    /// Optional 1D axial SBS envelope propagation result when `propagation_length_m` and pump/Stokes powers are supplied.
+    pub propagation: Option<SbsPropagationResult>,
 }
 
 impl OptomechanicsReport {
     pub fn to_json(&self) -> Value {
-        let mut v = json!({
-            "optical_mode": self.optical_mode,
-            "optical_mode_index": self.optical_mode_index,
-            "stokes_mode": self.stokes_mode,
-            "stokes_mode_index": self.stokes_mode_index,
-            "mechanical_mode": self.mechanical_mode,
-            "mechanical_mode_index": self.mechanical_mode_index,
-            "is_rigid_body": self.is_rigid_body,
-            "optical_freq_hz": self.optical_freq_hz,
-            "stokes_freq_hz": self.stokes_freq_hz,
-            "mechanical_freq_hz": self.mechanical_freq_hz,
-            "scattering": self.scattering,
-            "axisymmetric": self.axisymmetric,
-            "phase_matched": self.phase_matched,
-            "m_eff_kg": self.m_eff_kg,
-            "x_zpf_m": self.x_zpf_m,
-            "u_opt_j": self.u_opt_j,
-            "g_om_pe_rad_s_per_m": self.g_om_pe_rad_s_per_m,
-            "g_om_mb_rad_s_per_m": self.g_om_mb_rad_s_per_m,
-            "g_om_rad_s_per_m": self.g_om_rad_s_per_m,
-            "g_om_hz_per_m": self.g_om_hz_per_m,
-            "g_pe_rad_s": self.g_pe_rad_s,
-            "g_pe_hz": self.g_pe_hz,
-            "g_pe_abs_hz": self.g_pe_abs_hz,
-            "g_mb_rad_s": self.g_mb_rad_s,
-            "g_mb_hz": self.g_mb_hz,
-            "g_mb_abs_hz": self.g_mb_abs_hz,
-            "g_0_rad_s": self.g_0_rad_s,
-            "g_0_hz": self.g_0_hz,
-            "g_0_abs_rad_s": self.g_0_abs_rad_s,
-            "g_0_abs_hz": self.g_0_abs_hz,
-            "q_mech": self.q_mech,
-            "active_core_cells": self.active_core_cells,
-            "interface_facets": self.interface_facets,
-            "cross_mesh": self.cross_mesh,
-        });
-        if let Some(o) = v.as_object_mut() {
-            if let Some(q) = self.acoustic_wavevector_rad_per_m {
-                o.insert("acoustic_wavevector_rad_per_m".into(), json!(q));
-            }
-            if let Some(m) = self.optical_azimuthal_order {
-                o.insert("optical_azimuthal_order".into(), json!(m));
-            }
-            if let Some(m) = self.stokes_azimuthal_order {
-                o.insert("stokes_azimuthal_order".into(), json!(m));
-            }
-            if let Some(m) = self.mechanical_azimuthal_order {
-                o.insert("mechanical_azimuthal_order".into(), json!(m));
-            }
-            if let Some(r) = self.r_eff_m {
-                o.insert("r_eff_m".into(), json!(r));
-            }
-            if let Some(ph) = self.pe_mb_phase_deg {
-                o.insert("pe_mb_phase_deg".into(), json!(ph));
-            }
-            if let Some(gb) = self.sbs_gain_w_inv_m_inv {
-                o.insert("sbs_gain_w_inv_m_inv".into(), json!(gb));
-            }
-            if let Some(gb) = self.sbs_gain_pe_w_inv_m_inv {
-                o.insert("sbs_gain_pe_w_inv_m_inv".into(), json!(gb));
-            }
-            if let Some(gb) = self.sbs_gain_mb_w_inv_m_inv {
-                o.insert("sbs_gain_mb_w_inv_m_inv".into(), json!(gb));
-            }
-            if let Some(qp) = self.q_pe_um2_inv {
-                o.insert("q_pe_um2_inv".into(), json!(qp));
-            }
-            if let Some(qm) = self.q_mb_um2_inv {
-                o.insert("q_mb_um2_inv".into(), json!(qm));
-            }
-            if let Some(gb) = self.gamma_b_rad_s {
-                o.insert("gamma_b_rad_s".into(), json!(gb));
-            }
-            if let Some(gh) = self.gamma_b_hz {
-                o.insert("gamma_b_hz".into(), json!(gh));
-            }
-            if let Some(qv) = self.q_visc {
-                o.insert("q_visc".into(), json!(qv));
-            }
-            if let Some(fv) = self.f_visc {
-                o.insert("f_visc".into(), json!(fv));
-            }
-            if let Some(teff) = self.t_eff_k {
-                o.insert("t_eff_k".into(), json!(teff));
-            }
-            if let Some(nth) = self.n_th_phonons {
-                o.insert("n_th_phonons".into(), json!(nth));
-            }
-            if let Some(ref warn) = self.warning {
-                o.insert("warning".into(), json!(warn));
-            }
-        }
-        v
+        let mut m = serde_json::Map::new();
+        m.insert("optical_mode".into(), json!(self.optical_mode));
+        m.insert("optical_mode_index".into(), json!(self.optical_mode_index));
+        m.insert("stokes_mode".into(), json!(self.stokes_mode));
+        m.insert("stokes_mode_index".into(), json!(self.stokes_mode_index));
+        m.insert("mechanical_mode".into(), json!(self.mechanical_mode));
+        m.insert("mechanical_mode_index".into(), json!(self.mechanical_mode_index));
+        m.insert("is_rigid_body".into(), json!(self.is_rigid_body));
+        m.insert("optical_freq_hz".into(), json!(self.optical_freq_hz));
+        m.insert("stokes_freq_hz".into(), json!(self.stokes_freq_hz));
+        m.insert("mechanical_freq_hz".into(), json!(self.mechanical_freq_hz));
+        m.insert("scattering".into(), json!(self.scattering));
+        m.insert("axisymmetric".into(), json!(self.axisymmetric));
+        m.insert("phase_matched".into(), json!(self.phase_matched));
+        m.insert("frequency_matched".into(), json!(self.frequency_matched));
+        m.insert("freq_detuning_hz".into(), json!(self.freq_detuning_hz));
+        m.insert("freq_detuning_over_linewidth".into(), json!(self.freq_detuning_over_linewidth));
+        m.insert("acoustic_wavevector_rad_per_m".into(), json!(self.acoustic_wavevector_rad_per_m));
+        m.insert("q_expected_rad_per_m".into(), json!(self.q_expected_rad_per_m));
+        m.insert("optical_azimuthal_order".into(), json!(self.optical_azimuthal_order));
+        m.insert("stokes_azimuthal_order".into(), json!(self.stokes_azimuthal_order));
+        m.insert("mechanical_azimuthal_order".into(), json!(self.mechanical_azimuthal_order));
+        m.insert("r_eff_m".into(), json!(self.r_eff_m));
+        m.insert("m_eff_kg".into(), json!(self.m_eff_kg));
+        m.insert("x_zpf_m".into(), json!(self.x_zpf_m));
+        m.insert("u_opt_j".into(), json!(self.u_opt_j));
+        m.insert("g_om_pe_rad_s_per_m".into(), json!(self.g_om_pe_rad_s_per_m));
+        m.insert("g_om_eo_rad_s_per_m".into(), json!(self.g_om_eo_rad_s_per_m));
+        m.insert("g_om_mb_rad_s_per_m".into(), json!(self.g_om_mb_rad_s_per_m));
+        m.insert("g_om_rad_s_per_m".into(), json!(self.g_om_rad_s_per_m));
+        m.insert("g_om_hz_per_m".into(), json!(self.g_om_hz_per_m));
+        m.insert("g_pe_rad_s".into(), json!(self.g_pe_rad_s));
+        m.insert("g_pe_hz".into(), json!(self.g_pe_hz));
+        m.insert("g_pe_abs_hz".into(), json!(self.g_pe_abs_hz));
+        m.insert("g_eo_rad_s".into(), json!(self.g_eo_rad_s));
+        m.insert("g_eo_hz".into(), json!(self.g_eo_hz));
+        m.insert("g_eo_abs_hz".into(), json!(self.g_eo_abs_hz));
+        m.insert("g_mb_rad_s".into(), json!(self.g_mb_rad_s));
+        m.insert("g_mb_hz".into(), json!(self.g_mb_hz));
+        m.insert("g_mb_abs_hz".into(), json!(self.g_mb_abs_hz));
+        m.insert("g_0_rad_s".into(), json!(self.g_0_rad_s));
+        m.insert("g_0_hz".into(), json!(self.g_0_hz));
+        m.insert("g_0_abs_rad_s".into(), json!(self.g_0_abs_rad_s));
+        m.insert("g_0_abs_hz".into(), json!(self.g_0_abs_hz));
+        m.insert("pe_mb_phase_deg".into(), json!(self.pe_mb_phase_deg));
+        m.insert("q_mech".into(), json!(self.q_mech));
+        m.insert("q_mech_source".into(), json!(self.q_mech_source));
+        m.insert("cooperativity_c0".into(), json!(self.cooperativity_c0));
+        m.insert("gamma_b_rad_s".into(), json!(self.gamma_b_rad_s));
+        m.insert("gamma_b_hz".into(), json!(self.gamma_b_hz));
+        m.insert("q_visc".into(), json!(self.q_visc));
+        m.insert("f_visc".into(), json!(self.f_visc));
+        m.insert("t_eff_k".into(), json!(self.t_eff_k));
+        m.insert("n_th_phonons".into(), json!(self.n_th_phonons));
+        m.insert("sbs_gain_w_inv_m_inv".into(), json!(self.sbs_gain_w_inv_m_inv));
+        m.insert("sbs_gain_pe_w_inv_m_inv".into(), json!(self.sbs_gain_pe_w_inv_m_inv));
+        m.insert("sbs_gain_mb_w_inv_m_inv".into(), json!(self.sbs_gain_mb_w_inv_m_inv));
+        m.insert("q_pe_um2_inv".into(), json!(self.q_pe_um2_inv));
+        m.insert("q_mb_um2_inv".into(), json!(self.q_mb_um2_inv));
+        m.insert("active_core_cells".into(), json!(self.active_core_cells));
+        m.insert("interface_facets".into(), json!(self.interface_facets));
+        m.insert("cross_mesh".into(), json!(self.cross_mesh));
+        m.insert("propagation".into(), self.propagation.as_ref().map_or(Value::Null, SbsPropagationResult::to_json));
+        m.insert("warning".into(), json!(self.warning));
+        Value::Object(m)
     }
 }
 
@@ -882,6 +1450,14 @@ fn extract_mechanical_cell_u(
     Ok((out, stride))
 }
 
+/// Extracts optional per-cell complex electric potential $\tilde{\phi}(\mathbf{x})$ (`nc * stride`) from a piezoelectric mechanical [`Solution`].
+fn extract_mechanical_cell_phi(disc: &MixedDiscretisation, space: LagrangeSpace, sol: &Solution) -> Option<Vec<C>> {
+    let nc = disc.n_cells();
+    let stride = disc.max_lagrange_nloc(space);
+    find_padded_cell_field(sol, "phi", nc, stride)
+        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, "phi", "Re phi"))
+}
+
 fn infer_optical_freq_hz(
     opt_result: &SolveResult,
     opt_sol: &Solution,
@@ -933,16 +1509,20 @@ fn exact_scalar(res: &SolveResult, key: &str) -> Option<f64> {
     })
 }
 
-/// Returns `(q_mech, inferred_from_loss)` where `inferred_from_loss` is `true` if `q_mech` came from
+/// Returns `(q_mech, inferred_from_loss, source_tag)` where `inferred_from_loss` is `true` if `q_mech` came from
 /// explicit options or solver imaginary frequency / `Q` scalar, and `false` for the lossless `1000.0` default.
-fn infer_q_mech(mech_result: &SolveResult, mode_idx: usize, opts: &OptomechanicsOptions) -> (f64, bool) {
+fn infer_q_mech_with_source(
+    mech_result: &SolveResult,
+    mode_idx: usize,
+    opts: &OptomechanicsOptions,
+) -> (f64, bool, &'static str) {
     if let Some(q) = opts.q_mech.filter(|&q| q > 0.0 && q.is_finite()) {
-        return (q, true);
+        return (q, true, "explicit_option");
     }
     let m1 = mode_idx + 1;
     let q_key = format!("Q{m1}");
     if let Some(q) = exact_scalar(mech_result, &q_key).filter(|&q| q > 0.0 && q < 1.0e9 && q.is_finite()) {
-        return (q, true);
+        return (q, true, "mechanical_eigenvalue");
     }
     let f_re = exact_scalar(mech_result, &format!("f re {m1}"))
         .or_else(|| exact_scalar(mech_result, &format!("f{m1} (Hz)")))
@@ -951,18 +1531,18 @@ fn infer_q_mech(mech_result: &SolveResult, mode_idx: usize, opts: &Optomechanics
     if f_re > 0.0 && f_im.abs() > 5.0e-10 * f_re {
         let q = f_re / (2.0 * f_im.abs());
         if q > 0.0 && q < 1.0e9 && q.is_finite() {
-            return (q, true);
+            return (q, true, "mechanical_eigenvalue");
         }
     }
     if let Some([re, im]) = mech_result.solutions.get(mode_idx).and_then(|s| s.eigenvalue) {
         if re > 0.0 && im.abs() > 5.0e-10 * re {
             let q = re / (2.0 * im.abs());
             if q > 0.0 && q < 1.0e9 && q.is_finite() {
-                return (q, true);
+                return (q, true, "mechanical_eigenvalue");
             }
         }
     }
-    (1000.0, false)
+    (1000.0, false, "default_fallback_1000")
 }
 
 #[inline]
@@ -1073,6 +1653,7 @@ fn eval_complex_strain_at(
     is_axisym: bool,
     q_ac: f64,
     m_mech: i64,
+    q_3d: [f64; 3],
     x_q: &[f64],
     sc: &mut EvalScratch,
 ) -> [C; 6] {
@@ -1107,6 +1688,13 @@ fn eval_complex_strain_at(
     }
 
     if dim == 3 {
+        if q_3d != [0.0; 3] {
+            for comp in 0..3 {
+                for k in 0..3 {
+                    g_u[comp][k] += c(0.0, -q_3d[k]) * u_q[comp];
+                }
+            }
+        }
         [g_u[0][0], g_u[1][1], g_u[2][2], g_u[0][1] + g_u[1][0], g_u[1][2] + g_u[2][1], g_u[0][2] + g_u[2][0]]
     } else if is_axisym {
         let r = x_q[0].max(1e-30);
@@ -1129,6 +1717,115 @@ fn eval_complex_strain_at(
         let g_xz = g_u[0][2] + g_u[2][0];
         [s_xx, s_yy, s_zz, g_xy, g_yz, g_xz]
     }
+}
+
+/// Evaluates complex piezoelectric electric field $\tilde{\mathbf{E}}_{\text{piezo}} = -(\nabla \tilde{\phi} - i\mathbf{q}\tilde{\phi})$
+/// in global wafer coordinates `(Ex, Ey, Ez)` directly at reference coordinates `xi` inside mechanical cell `cell`.
+#[allow(clippy::too_many_arguments)]
+fn eval_complex_piezo_e_at(
+    mech_disc: &MixedDiscretisation,
+    mech_iso: &IsoparametricCell,
+    mech_space: LagrangeSpace,
+    mech_stride: usize,
+    phi_cell: &[C],
+    cell: usize,
+    xi: &[f64],
+    is_axisym: bool,
+    q_ac: f64,
+    m_mech: i64,
+    q_3d: [f64; 3],
+    x_q: &[f64],
+    sc: &mut EvalScratch,
+) -> [C; 3] {
+    let dim = mech_disc.dim;
+    let ct = mech_disc.cell_type(cell);
+    lagrange_shape_into(ct, mech_space, xi, &mut sc.sh, &mut sc.dxi);
+    let jac = mech_iso.eval_safe_into(xi, &mut sc.jsh, &mut sc.jdxi);
+    let base_cell = cell * mech_stride;
+
+    let mut phi_q = c(0.0, 0.0);
+    let mut g_phi = [c(0.0, 0.0); 3];
+    for (a, &na) in sc.sh.iter().enumerate() {
+        let pa = phi_cell[base_cell + a];
+        phi_q += pa * na;
+        let gvec = jac.map_grad(sc.dxi[a]);
+        if dim == 2 {
+            g_phi[0] += pa * gvec[0];
+            g_phi[2] += pa * gvec[1];
+        } else {
+            for k in 0..3 {
+                g_phi[k] += pa * gvec[k];
+            }
+        }
+    }
+    if dim == 3 {
+        [-g_phi[0] + c(0.0, q_3d[0]) * phi_q, -g_phi[1] + c(0.0, q_3d[1]) * phi_q, -g_phi[2] + c(0.0, q_3d[2]) * phi_q]
+    } else if is_axisym {
+        let r = x_q[0].max(1e-30);
+        [-g_phi[0], c(0.0, (m_mech as f64) / r) * phi_q, -g_phi[2]]
+    } else {
+        [-g_phi[0], c(0.0, q_ac) * phi_q, -g_phi[2]]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_temp_at_quad(
+    temp_field: Option<&[f64]>,
+    disc: &MixedDiscretisation,
+    dm: &MixedLagrangeDofMap,
+    ci: usize,
+    hi_sh: &[f64],
+    p1_sh: &[f64],
+    fallback_t: Option<f64>,
+) -> Option<f64> {
+    let t_q = if let Some(tf) = temp_field {
+        if tf.len() == dm.n_dofs {
+            Some(dm.cell_dofs(ci).iter().enumerate().map(|(a, &gd)| hi_sh[a] * tf[gd]).sum::<f64>())
+        } else if tf.len() == disc.n_points() {
+            let cv = disc.cell(ci);
+            Some(p1_sh.iter().enumerate().map(|(i, &w)| w * tf[cv[i] as usize]).sum::<f64>())
+        } else if tf.len() == disc.n_cells() {
+            Some(tf[ci])
+        } else {
+            fallback_t
+        }
+    } else {
+        fallback_t
+    };
+    t_q.filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+#[inline]
+fn eval_opt_eps_at(mat: &OptomechanicsDomainMat, t_q: Option<f64>) -> M3 {
+    let mut eps = mat.eps_r;
+    if let (Some(dn_dt), Some(tq)) = (mat.dn_dt_per_k, t_q) {
+        let dt = tq - mat.t_ref_k;
+        if dt != 0.0 {
+            for (i, row) in eps.iter_mut().enumerate().take(3) {
+                let n0 = row[i].max(1e-12).sqrt();
+                row[i] = (row[i] + 2.0 * n0 * dn_dt * dt).max(1e-12);
+            }
+        }
+    }
+    eps
+}
+
+#[inline]
+fn orthonormal_tangent_basis(n_wafer: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let seed = if n_wafer[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let t1_raw = [
+        seed[1] * n_wafer[2] - seed[2] * n_wafer[1],
+        seed[2] * n_wafer[0] - seed[0] * n_wafer[2],
+        seed[0] * n_wafer[1] - seed[1] * n_wafer[0],
+    ];
+    let len = (t1_raw[0] * t1_raw[0] + t1_raw[1] * t1_raw[1] + t1_raw[2] * t1_raw[2]).sqrt().max(1e-30);
+    let t1 = [t1_raw[0] / len, t1_raw[1] / len, t1_raw[2] / len];
+    let t2 = [
+        n_wafer[1] * t1[2] - n_wafer[2] * t1[1],
+        n_wafer[2] * t1[0] - n_wafer[0] * t1[2],
+        n_wafer[0] * t1[1] - n_wafer[1] * t1[0],
+    ];
+    (t1, t2)
 }
 
 type MixedQuadTable = ([Vec<([f64; 3], f64)>; 5], [Vec<Vec<f64>>; 5]);
@@ -1340,6 +2037,17 @@ fn optomechanics_with_stokes_meshes_core(
     } else {
         0.0
     };
+    let q_3d = if dim == 3 {
+        opts.bloch_wavevector_rad_per_m.unwrap_or_else(|| {
+            [
+                mech_result.scalar("kx").unwrap_or(0.0),
+                mech_result.scalar("ky").unwrap_or(0.0),
+                mech_result.scalar("kz").unwrap_or(0.0),
+            ]
+        })
+    } else {
+        [0.0; 3]
+    };
 
     let m_pump_opt = if is_axisym { infer_azimuthal_order(opt_result, opts.optical_azimuthal_order) } else { None };
     let m_stokes_opt = if is_axisym {
@@ -1359,11 +2067,11 @@ fn optomechanics_with_stokes_meshes_core(
     let m_mech_opt = if is_axisym { infer_azimuthal_order(mech_result, opts.mechanical_azimuthal_order) } else { None };
     let m_mech = m_mech_opt.unwrap_or(0);
 
-    let phase_matched = match (is_axisym, m_pump_opt, m_stokes_opt, m_mech_opt) {
+    let axisym_phase_matched = match (is_axisym, m_pump_opt, m_stokes_opt, m_mech_opt) {
         (true, Some(mp), Some(ms), Some(mm)) => mp - ms == mm,
         _ => true,
     };
-    if is_axisym && opts.check_phase_matching && !phase_matched {
+    if is_axisym && opts.check_phase_matching && !axisym_phase_matched {
         let (mp, ms, mm) = (m_pump_opt.unwrap_or(0), m_stokes_opt.unwrap_or(0), m_mech);
         let hint = if mp + mp == mm && ms == mp {
             " (hint: pass scattering='backward' so m_stokes = -m_pump and m_pump - m_stokes = 2*m_pump)"
@@ -1409,6 +2117,47 @@ fn optomechanics_with_stokes_meshes_core(
         opts.scattering
     };
 
+    // P9-14: compute expected Brillouin wavevector q_expected = |beta_pump - beta_stokes| for 2D waveguides and warn on mismatch.
+    let q_expected_rad_per_m: Option<f64> = if dim == 2 && !is_axisym && opt_result.study == "modes" {
+        opt_sol.eigenvalue.and_then(|[np, _]| {
+            if np.is_finite() && np.abs() > 0.0 {
+                let beta_p = (2.0 * PI * f_pump * np) / C0;
+                let beta_s_opt = if distinct_stokes_result && stokes_result.study == "modes" {
+                    stokes_sol.eigenvalue.and_then(|[ns, _]| ns.is_finite().then_some((2.0 * PI * f_stokes * ns) / C0))
+                } else {
+                    Some(match effective_scattering {
+                        ScatteringDirection::Forward => beta_p,
+                        ScatteringDirection::Backward => -beta_p,
+                    })
+                };
+                beta_s_opt.map(|beta_s| (beta_p - beta_s).abs())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let (phase_matched, wg_phase_warning) = if is_axisym {
+        (axisym_phase_matched, None)
+    } else if let Some(q_exp) = q_expected_rad_per_m {
+        let beta_p_abs = (2.0 * PI * f_pump * opt_sol.eigenvalue.map_or(0.0, |e| e[0].abs())) / C0;
+        let tol = (0.01 * beta_p_abs).max(1.0e-3 * q_exp).max(1.0);
+        let mismatch = (q_ac - q_exp).abs() > tol;
+        if opts.check_phase_matching && mismatch {
+            let warn = format!(
+                "waveguide phase-matching mismatch ({}): acoustic wavevector q_ac = {q_ac:.4e} rad/m vs expected q_expected = |beta_p - beta_s| = {q_exp:.4e} rad/m (tol = {tol:.3e} rad/m; pass check_phase_matching=false to suppress)",
+                effective_scattering.as_str()
+            );
+            (false, Some(warn))
+        } else {
+            (!mismatch, None)
+        }
+    } else {
+        (true, None)
+    };
+
     let opt_outside: BTreeSet<i32> =
         FieldFrame::of(opt_result).map(|f| f.outside.into_iter().collect()).unwrap_or_default();
     let stokes_outside: BTreeSet<i32> =
@@ -1428,8 +2177,9 @@ fn optomechanics_with_stokes_meshes_core(
         }
     }
 
-    // 1. Extract and canonicalize complex mechanical mode displacement u(x) on mech_disc
+    // 1. Extract and canonicalize complex mechanical mode displacement u(x) (and optional piezo potential \tilde{\phi}(x)) on mech_disc
     let (mut u_cell, mech_stride) = extract_mechanical_cell_u(&mech_disc, mech_space, mech_sol)?;
+    let mut phi_cell = extract_mechanical_cell_phi(&mech_disc, mech_space, mech_sol);
     let nc_mech = mech_disc.n_cells();
     let mech_isos: Vec<IsoparametricCell> =
         (0..nc_mech).map(|ci| IsoparametricCell::from_mesh(&mech_disc, ci)).collect();
@@ -1563,6 +2313,9 @@ fn optomechanics_with_stokes_meshes_core(
             u[0] *= norm_scale;
             u[1] *= norm_scale;
             u[2] *= norm_scale;
+            if let Some(ref mut pc) = phi_cell {
+                pc[ci * mech_stride + a] *= norm_scale;
+            }
         }
     }
 
@@ -1609,7 +2362,8 @@ fn optomechanics_with_stokes_meshes_core(
         if is_physical_diss {
             phys_cells[ci] = true;
         }
-        let has_mat_tensor = is_physical_diss && (mmat.c6.is_some() || mmat.eta6.is_some());
+        let has_mat_tensor =
+            is_physical_diss && (mmat.c6.is_some() || mmat.eta6.is_some() || mmat.viscosity_temp_curve.is_some());
         let t_dofs_slice: &[usize] = if is_physical_diss && temp_field_len == Some(ndof_mech) && ndof_mech != nv_mech {
             mech_dm.cell_dofs(ci)
         } else {
@@ -1635,6 +2389,21 @@ fn optomechanics_with_stokes_meshes_core(
             let vol_q = jac.det.abs() * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
             if is_physical_diss {
                 let e_kin_q = rho * u_norm_sq;
+                lagrange_shape_into(ct, LagrangeSpace::Order1, &xi, &mut p1_sh, &mut p1_dxi);
+                let n_v_cell = p1_sh.len();
+                let t_q = if let Some(tf) = opts.temperature_field.as_ref() {
+                    if !t_dofs_slice.is_empty() {
+                        Some(t_dofs_slice.iter().enumerate().map(|(a, &gd)| q_ns[q][a] * tf[gd]).sum::<f64>())
+                    } else if tf.len() == nv_mech {
+                        Some((0..n_v_cell).map(|v_i| p1_sh[v_i] * tf[cv[v_i] as usize]).sum::<f64>())
+                    } else {
+                        Some(tf[ci])
+                    }
+                } else {
+                    opts.temperature_k
+                }
+                .filter(|x| x.is_finite() && *x >= 0.0);
+
                 let (w_el_q, d_loc) = if has_mat_tensor {
                     let s_w = eval_complex_strain_at(
                         &mech_disc,
@@ -1647,12 +2416,45 @@ fn optomechanics_with_stokes_meshes_core(
                         is_axisym,
                         q_ac,
                         m_mech,
+                        q_3d,
                         &jac.x,
                         &mut strain_sc,
                     );
                     let s_tb = [s_w[0], s_w[1], s_w[2], s_w[4], s_w[5], s_w[3]];
-                    let s_c_s = mmat.c6.as_ref().map_or(0.0, |c6| quad_form_m6_re(c6, &s_tb));
-                    let s_eta_s = mmat.eta6.as_ref().map_or(0.0, |eta6| quad_form_m6_re(eta6, &s_tb));
+                    let c_scale = match (mmat.c_temp_curve.as_ref(), t_q) {
+                        (Some(cv_t), Some(tq)) => {
+                            let c_ref = cv_t.at_ref();
+                            if c_ref > 0.0 && c_ref.is_finite() {
+                                (cv_t.eval(tq) / c_ref).max(0.0)
+                            } else {
+                                1.0
+                            }
+                        }
+                        _ => 1.0,
+                    };
+                    let s_c_s = mmat.c6.as_ref().map_or(0.0, |c6| quad_form_m6_re(c6, &s_tb)) * c_scale;
+                    let s_eta_s = match (mmat.eta6.as_ref(), mmat.viscosity_temp_curve.as_ref(), t_q) {
+                        (Some(eta6), Some(vt), Some(tq)) => {
+                            let eta_ref = vt.at_ref();
+                            let scale = if eta_ref.is_finite() && eta_ref > 1e-30 {
+                                (vt.eval(tq) / eta_ref).max(0.0)
+                            } else {
+                                1.0
+                            };
+                            quad_form_m6_re(eta6, &s_tb) * scale
+                        }
+                        (Some(eta6), _, _) => quad_form_m6_re(eta6, &s_tb),
+                        (None, Some(vt), Some(tq)) => {
+                            let eta_t = vt.eval(tq).max(0.0);
+                            if eta_t > 0.0 && eta_t.is_finite() {
+                                let eta_iso = femcore::material::isotropic_stiffness(eta_t, 0.0);
+                                quad_form_m6_re(&eta_iso, &s_tb)
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    };
                     let w_e = 0.25 * s_c_s;
                     let d_l = 0.5 * omega_mech * (mmat.loss_factor * s_c_s + omega_mech * s_eta_s);
                     (w_e, d_l)
@@ -1662,8 +2464,6 @@ fn optomechanics_with_stokes_meshes_core(
                 w_el_tot += vol_q * w_el_q;
                 d_mat_tot += vol_q * d_loc;
                 m_eff_phys += vol_q * e_kin_q;
-                lagrange_shape_into(ct, LagrangeSpace::Order1, &xi, &mut p1_sh, &mut p1_dxi);
-                let n_v_cell = p1_sh.len();
                 for v_i in 0..n_v_cell {
                     let w_v = vol_q * p1_sh[v_i];
                     let vid = cv[v_i] as usize;
@@ -1671,18 +2471,7 @@ fn optomechanics_with_stokes_meshes_core(
                     b_diss_p1[vid] += w_v * d_loc;
                     b_kin_p1[vid] += w_v * e_kin_q;
                 }
-                let t_q = if let Some(tf) = opts.temperature_field.as_ref() {
-                    if !t_dofs_slice.is_empty() {
-                        Some(t_dofs_slice.iter().enumerate().map(|(a, &gd)| q_ns[q][a] * tf[gd]).sum::<f64>())
-                    } else if tf.len() == nv_mech {
-                        Some((0..n_v_cell).map(|v_i| p1_sh[v_i] * tf[cv[v_i] as usize]).sum::<f64>())
-                    } else {
-                        Some(tf[ci])
-                    }
-                } else {
-                    opts.temperature_k
-                };
-                if let Some(tq) = t_q.filter(|x| x.is_finite() && *x >= 0.0) {
+                if let Some(tq) = t_q {
                     t_eff_num += vol_q * e_kin_q * tq;
                     t_eff_den += vol_q * e_kin_q;
                 }
@@ -1743,6 +2532,16 @@ fn optomechanics_with_stokes_meshes_core(
     };
 
     let nc_opt = opt_disc.n_cells();
+    let nv_opt = opt_disc.n_points();
+    let opt_dm = femcore::fem_mixed::MixedLagrangeDofMap::new(&opt_disc, opt_space);
+    let ndof_opt = opt_dm.n_dofs;
+    if let Some(len) = opts.opt_temperature_field.as_ref().map(Vec::len) {
+        if len != nv_opt && len != ndof_opt && len != nc_opt {
+            return Err(Error::invalid(format!(
+                "opt_temperature_field length {len} does not match optical P1 nodes ({nv_opt}), P{opt_order} DOFs ({ndof_opt}), or cells ({nc_opt})"
+            )));
+        }
+    }
     let opt_isos: Vec<IsoparametricCell> = (0..nc_opt).map(|ci| IsoparametricCell::from_mesh(&opt_disc, ci)).collect();
     let (opt_q_by_ct, opt_n_by_ct) = make_vol_quad_tables(dim, 2 * opt_order + 2, opt_space);
 
@@ -1750,6 +2549,7 @@ fn optomechanics_with_stokes_meshes_core(
     let mut u_opt_2 = 0.0_f64;
     let mut r_eff_num = 0.0_f64;
     let mut pe_integral = c(0.0, 0.0);
+    let mut eo_integral = c(0.0, 0.0);
     let mut active_core_cells = 0usize;
     let mut sc = EvalScratch::default();
 
@@ -1759,18 +2559,35 @@ fn optomechanics_with_stokes_meshes_core(
             continue;
         }
         let mat = opts.resolve_opt_mat(dom);
-        let eps_r = &mat.eps_r;
         let dom_filter = opts.opt_domain_names.get(&dom).map(String::as_str);
         let ct = opt_disc.cell_type(ci);
         let idx = ct.code() as usize;
         let opt_q_pts = &opt_q_by_ct[idx];
         let opt_q_ns = &opt_n_by_ct[idx];
         let iso = &opt_isos[ci];
+        let use_opt_temp = mat.dn_dt_per_k.is_some();
 
         for (q, &(xi, wq)) in opt_q_pts.iter().enumerate() {
             let jac = iso.eval_into(&xi, &mut sc.jsh, &mut sc.jdxi);
             let r_q = if is_axisym { jac.x[0].max(0.0) } else { 1.0 };
             let vol_q = jac.det.abs() * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
+            let eps_loc = if use_opt_temp {
+                if opts.opt_temperature_field.as_ref().is_some_and(|tf| tf.len() == nv_opt) {
+                    lagrange_shape_into(ct, LagrangeSpace::Order1, &xi, &mut p1_sh, &mut p1_dxi);
+                }
+                let t_q = eval_temp_at_quad(
+                    opts.opt_temperature_field.as_deref(),
+                    &opt_disc,
+                    &opt_dm,
+                    ci,
+                    &opt_q_ns[q],
+                    &p1_sh,
+                    opts.temperature_k,
+                );
+                eval_opt_eps_at(&mat, t_q)
+            } else {
+                mat.eps_r
+            };
 
             let mut e1_q = [c(0.0, 0.0); 3];
             for (a, &na) in opt_q_ns[q].iter().enumerate() {
@@ -1782,7 +2599,7 @@ fn optomechanics_with_stokes_meshes_core(
             let mut e1_eps_e1 = 0.0_f64;
             for a in 0..3 {
                 for b in 0..3 {
-                    e1_eps_e1 += (e1_q[a].conj() * e1_q[b]).re * eps_r[a][b];
+                    e1_eps_e1 += (e1_q[a].conj() * e1_q[b]).re * eps_loc[a][b];
                 }
             }
             u_opt_1 += vol_q * EPS0 * e1_eps_e1;
@@ -1801,19 +2618,33 @@ fn optomechanics_with_stokes_meshes_core(
                 let mut e2_eps_e2 = 0.0_f64;
                 for a in 0..3 {
                     for b in 0..3 {
-                        e2_eps_e2 += (e2_q[a].conj() * e2_q[b]).re * eps_r[a][b];
+                        e2_eps_e2 += (e2_q[a].conj() * e2_q[b]).re * eps_loc[a][b];
                     }
                 }
                 u_opt_2 += vol_q * EPS0 * e2_eps_e2;
             }
         }
 
-        // Cross-mesh complex photoelastic integral over cells possessing a photoelastic tensor p_IJ
-        let Some(p_raw) = mat.photoelastic else {
+        // Cross-mesh complex photoelastic (p_IJ) and indirect piezo-Pockels (r^S_Ik) integrals
+        let has_pe = mat.photoelastic.is_some();
+        let has_eo = mat.electro_optic.is_some() && phi_cell.is_some();
+        if !has_pe && !has_eo {
             continue;
-        };
-        let p_glob =
-            if is_axisym && opts.average_photoelastic_axisym { average_photoelastic_about_z(&p_raw) } else { p_raw };
+        }
+        let p_glob = mat.photoelastic.map(|p_raw| {
+            if is_axisym && opts.average_photoelastic_axisym {
+                average_photoelastic_about_z(&p_raw)
+            } else {
+                p_raw
+            }
+        });
+        let r_glob = mat.electro_optic.map(|r_raw| {
+            if is_axisym && opts.average_photoelastic_axisym {
+                average_electro_optic_about_z(&r_raw)
+            } else {
+                r_raw
+            }
+        });
         if let Some(dname) = dom_filter {
             if !opts.mech_domain_names.is_empty() && !opts.mech_domain_names.values().any(|v| v == dname) {
                 continue;
@@ -1827,24 +2658,23 @@ fn optomechanics_with_stokes_meshes_core(
                 continue;
             };
             cell_touched = true;
-            let s_q = eval_complex_strain_at(
-                &mech_disc,
-                &mech_isos[loc.cell],
-                mech_space,
-                mech_stride,
-                &u_cell,
-                loc.cell,
-                &loc.coords[..3],
-                is_axisym,
-                q_ac,
-                m_mech,
-                &x_q[..dim],
-                &mut sc,
-            );
-            let s_conj_re = [s_q[0].re, s_q[1].re, s_q[2].re, s_q[3].re, s_q[4].re, s_q[5].re];
-            let s_conj_im = [-s_q[0].im, -s_q[1].im, -s_q[2].im, -s_q[3].im, -s_q[4].im, -s_q[5].im];
-            let d_eps_re = delta_eps_eo_pe(eps_r, None, Some(&p_glob), None, Some(&s_conj_re));
-            let d_eps_im = delta_eps_eo_pe(eps_r, None, Some(&p_glob), None, Some(&s_conj_im));
+            let eps_loc = if use_opt_temp {
+                if opts.opt_temperature_field.as_ref().is_some_and(|tf| tf.len() == nv_opt) {
+                    lagrange_shape_into(ct, LagrangeSpace::Order1, &xi, &mut p1_sh, &mut p1_dxi);
+                }
+                let t_q = eval_temp_at_quad(
+                    opts.opt_temperature_field.as_deref(),
+                    &opt_disc,
+                    &opt_dm,
+                    ci,
+                    &opt_q_ns[q],
+                    &p1_sh,
+                    opts.temperature_k,
+                );
+                eval_opt_eps_at(&mat, t_q)
+            } else {
+                mat.eps_r
+            };
 
             let mut e1_q = [c(0.0, 0.0); 3];
             for (a, &na) in opt_q_ns[q].iter().enumerate() {
@@ -1879,18 +2709,72 @@ fn optomechanics_with_stokes_meshes_core(
             } else {
                 [c(0.0, 0.0); 3]
             };
-
-            let mut e_deps_e = c(0.0, 0.0);
-            for a in 0..3 {
-                let e2c = e2_q[a].conj();
-                for b in 0..3 {
-                    let d_ab = c(d_eps_re[a][b], d_eps_im[a][b]);
-                    e_deps_e += e2c * d_ab * e1_q[b];
-                }
-            }
             let r_q = if is_axisym { x_q[0].max(0.0) } else { 1.0 };
             let vol_q = jac.det.abs() * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
-            pe_integral += e_deps_e * (vol_q * EPS0);
+
+            if let Some(ref p_g) = p_glob {
+                let s_q = eval_complex_strain_at(
+                    &mech_disc,
+                    &mech_isos[loc.cell],
+                    mech_space,
+                    mech_stride,
+                    &u_cell,
+                    loc.cell,
+                    &loc.coords[..3],
+                    is_axisym,
+                    q_ac,
+                    m_mech,
+                    q_3d,
+                    &x_q[..dim],
+                    &mut sc,
+                );
+                let s_conj_re = [s_q[0].re, s_q[1].re, s_q[2].re, s_q[3].re, s_q[4].re, s_q[5].re];
+                let s_conj_im = [-s_q[0].im, -s_q[1].im, -s_q[2].im, -s_q[3].im, -s_q[4].im, -s_q[5].im];
+                let d_eps_re = delta_eps_eo_pe(&eps_loc, None, Some(p_g), None, Some(&s_conj_re));
+                let d_eps_im = delta_eps_eo_pe(&eps_loc, None, Some(p_g), None, Some(&s_conj_im));
+
+                let mut e_deps_e = c(0.0, 0.0);
+                for a in 0..3 {
+                    let e2c = e2_q[a].conj();
+                    for b in 0..3 {
+                        let d_ab = c(d_eps_re[a][b], d_eps_im[a][b]);
+                        e_deps_e += e2c * d_ab * e1_q[b];
+                    }
+                }
+                pe_integral += e_deps_e * (vol_q * EPS0);
+            }
+
+            if let (Some(r_g), Some(phi_c)) = (r_glob.as_ref(), phi_cell.as_ref()) {
+                let e_p = eval_complex_piezo_e_at(
+                    &mech_disc,
+                    &mech_isos[loc.cell],
+                    mech_space,
+                    mech_stride,
+                    phi_c,
+                    loc.cell,
+                    &loc.coords[..3],
+                    is_axisym,
+                    q_ac,
+                    m_mech,
+                    q_3d,
+                    &x_q[..dim],
+                    &mut sc,
+                );
+                let e_p_re = [e_p[0].re, e_p[1].re, e_p[2].re];
+                let e_p_im = [-e_p[0].im, -e_p[1].im, -e_p[2].im];
+                let d_eo_re = delta_eps_eo_pe(&eps_loc, Some(r_g), None, Some(&e_p_re), None);
+                let d_eo_im = delta_eps_eo_pe(&eps_loc, Some(r_g), None, Some(&e_p_im), None);
+
+                let mut e_deo_e = c(0.0, 0.0);
+                for a in 0..3 {
+                    let e2c = e2_q[a].conj();
+                    for b in 0..3 {
+                        let d_ab = c(d_eo_re[a][b], d_eo_im[a][b]);
+                        e_deo_e += e2c * d_ab * e1_q[b];
+                    }
+                }
+                eo_integral += e_deo_e * (vol_q * EPS0);
+            }
         }
         if cell_touched {
             active_core_cells += 1;
@@ -1906,7 +2790,7 @@ fn optomechanics_with_stokes_meshes_core(
                 continue;
             }
             let mat = opts.resolve_stokes_mat(dom);
-            let eps_r = &mat.eps_r;
+            let eps_loc = eval_opt_eps_at(&mat, opts.temperature_k);
             let ct = stokes_disc_ref.cell_type(ci);
             let idx = ct.code() as usize;
             let iso = IsoparametricCell::from_mesh(stokes_disc_ref, ci);
@@ -1926,7 +2810,7 @@ fn optomechanics_with_stokes_meshes_core(
                 let mut e2_eps_e2 = 0.0_f64;
                 for a in 0..3 {
                     for b in 0..3 {
-                        e2_eps_e2 += (e2_q[a].conj() * e2_q[b]).re * eps_r[a][b];
+                        e2_eps_e2 += (e2_q[a].conj() * e2_q[b]).re * eps_loc[a][b];
                     }
                 }
                 u_opt_2 += vol_q * EPS0 * e2_eps_e2;
@@ -1941,6 +2825,7 @@ fn optomechanics_with_stokes_meshes_core(
     let r_eff_m = if is_axisym && u_opt_1 > 0.0 { Some(r_eff_num / u_opt_1) } else { None };
 
     let g_om_pe_c = pe_integral * (-omega_geom / (2.0 * u_opt));
+    let g_om_eo_c = eo_integral * (-omega_geom / (2.0 * u_opt));
 
     // 5. Cross-mesh moving-boundary (radiation-pressure) integral over dielectric interfaces of `opt_disc`
     let mut facet_map: BTreeMap<[u32; 4], MbFaceEntry> = BTreeMap::new();
@@ -2217,16 +3102,6 @@ fn optomechanics_with_stokes_meshes_core(
                 (ds, nw)
             };
 
-            let mut eps1_nn = 0.0_f64;
-            let mut eps2_nn = 0.0_f64;
-            for a in 0..3 {
-                for b in 0..3 {
-                    eps1_nn += n_wafer[a] * eps1[a][b] * n_wafer[b];
-                    eps2_nn += n_wafer[a] * eps2[a][b] * n_wafer[b];
-                }
-            }
-            let inv_eps1_minus_inv_eps2 = (1.0 / (EPS0 * eps1_nn.max(1e-30))) - (1.0 / (EPS0 * eps2_nn.max(1e-30)));
-
             // Sample complex mechanical displacement \tilde{u}(x_q) via BoundaryIndex or TransferIndex
             let u_vec = bname_opt
                 .and_then(|bname| mech_boundary_idx.closest(&x_q[..dim], bname, &solid_mech_labels))
@@ -2269,6 +3144,53 @@ fn optomechanics_with_stokes_meshes_core(
             let Some(xi2) = facet_vertices_to_cell_ref(&opt_disc, c2, fv, uv) else {
                 continue;
             };
+            let t_q_opt = if mat1.dn_dt_per_k.is_some() || mat2.dn_dt_per_k.is_some() {
+                if opts.opt_temperature_field.as_ref().is_some_and(|tf| tf.len() == ndof_opt) {
+                    lagrange_shape_into(opt_disc.cell_type(c1), opt_space, &xi1, &mut sc.sh, &mut sc.dxi);
+                } else if opts.opt_temperature_field.as_ref().is_some_and(|tf| tf.len() == nv_opt) {
+                    lagrange_shape_into(opt_disc.cell_type(c1), LagrangeSpace::Order1, &xi1, &mut p1_sh, &mut p1_dxi);
+                }
+                eval_temp_at_quad(
+                    opts.opt_temperature_field.as_deref(),
+                    &opt_disc,
+                    &opt_dm,
+                    c1,
+                    &sc.sh,
+                    &p1_sh,
+                    opts.temperature_k,
+                )
+            } else {
+                None
+            };
+            let eps1_loc = eval_opt_eps_at(&mat1, t_q_opt);
+            let eps2_loc = eval_opt_eps_at(&mat2, t_q_opt);
+
+            let (t1, t2) = orthonormal_tangent_basis(n_wafer);
+            let split_eps = |eps: &M3| -> (f64, [f64; 2], [[f64; 2]; 2]) {
+                let dot = |u: [f64; 3], v: [f64; 3]| -> f64 {
+                    let mut s = 0.0;
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            s += u[a] * eps[a][b] * v[b];
+                        }
+                    }
+                    s
+                };
+                let enn = dot(n_wafer, n_wafer).max(1e-30);
+                let etn = [dot(t1, n_wafer), dot(t2, n_wafer)];
+                let ett = [[dot(t1, t1), dot(t1, t2)], [dot(t2, t1), dot(t2, t2)]];
+                let inv_enn = 1.0 / enn;
+                let alpha = [etn[0] * inv_enn, etn[1] * inv_enn];
+                let s_mat = [
+                    [ett[0][0] - etn[0] * etn[0] * inv_enn, ett[0][1] - etn[0] * etn[1] * inv_enn],
+                    [ett[1][0] - etn[1] * etn[0] * inv_enn, ett[1][1] - etn[1] * etn[1] * inv_enn],
+                ];
+                (enn, alpha, s_mat)
+            };
+            let (eps1_nn, alpha1, s1) = split_eps(&eps1_loc);
+            let (eps2_nn, alpha2, s2) = split_eps(&eps2_loc);
+            let inv_eps1_minus_inv_eps2 = (1.0 / (EPS0 * eps1_nn)) - (1.0 / (EPS0 * eps2_nn));
+
             let e1_side1 = eval_cvec3_at(&opt_disc, opt_space, opt_stride, &e1_cell, c1, &xi1, &mut sc.sh, &mut sc.dxi);
             let e1_side2 = eval_cvec3_at(&opt_disc, opt_space, opt_stride, &e1_cell, c2, &xi2, &mut sc.sh, &mut sc.dxi);
 
@@ -2299,16 +3221,15 @@ fn optomechanics_with_stokes_meshes_core(
                 ([c(0.0, 0.0); 3], [c(0.0, 0.0); 3])
             };
 
-            let project_par = |e: [C; 3]| -> [C; 3] {
-                let en = e[0] * n_wafer[0] + e[1] * n_wafer[1] + e[2] * n_wafer[2];
-                [e[0] - en * n_wafer[0], e[1] - en * n_wafer[1], e[2] - en * n_wafer[2]]
+            let to_t = |e: [C; 3]| -> [C; 2] {
+                [e[0] * t1[0] + e[1] * t1[1] + e[2] * t1[2], e[0] * t2[0] + e[1] * t2[1] + e[2] * t2[2]]
             };
-            let ep1_a = project_par(e1_side1);
-            let ep1_b = project_par(e1_side2);
-            let ep2_a = project_par(e2_side1);
-            let ep2_b = project_par(e2_side2);
-            let e1_par = [(ep1_a[0] + ep1_b[0]) * 0.5, (ep1_a[1] + ep1_b[1]) * 0.5, (ep1_a[2] + ep1_b[2]) * 0.5];
-            let e2_par = [(ep2_a[0] + ep2_b[0]) * 0.5, (ep2_a[1] + ep2_b[1]) * 0.5, (ep2_a[2] + ep2_b[2]) * 0.5];
+            let et1_a = to_t(e1_side1);
+            let et1_b = to_t(e1_side2);
+            let et2_a = to_t(e2_side1);
+            let et2_b = to_t(e2_side2);
+            let e1_t = [(et1_a[0] + et1_b[0]) * 0.5, (et1_a[1] + et1_b[1]) * 0.5];
+            let e2_t = [(et2_a[0] + et2_b[0]) * 0.5, (et2_a[1] + et2_b[1]) * 0.5];
 
             let normal_d = |eps: &M3, e: [C; 3]| -> C {
                 let mut dn = c(0.0, 0.0);
@@ -2319,20 +3240,25 @@ fn optomechanics_with_stokes_meshes_core(
                 }
                 dn
             };
-            let d1_s1 = normal_d(eps1, e1_side1);
-            let d1_s2 = normal_d(eps2, e1_side2);
-            let d2_s1 = normal_d(eps1, e2_side1);
-            let d2_s2 = normal_d(eps2, e2_side2);
+            let d1_s1 = normal_d(&eps1_loc, e1_side1);
+            let d1_s2 = normal_d(&eps2_loc, e1_side2);
+            let d2_s1 = normal_d(&eps1_loc, e2_side1);
+            let d2_s2 = normal_d(&eps2_loc, e2_side2);
 
-            let mut delta_eps_epar_c = c(0.0, 0.0);
-            for a in 0..3 {
-                let e2c = e2_par[a].conj();
-                for b in 0..3 {
-                    delta_eps_epar_c += e2c * e1_par[b] * (EPS0 * (eps1[a][b] - eps2[a][b]));
+            let mut s_term = c(0.0, 0.0);
+            for a in 0..2 {
+                let e2c = e2_t[a].conj();
+                for b in 0..2 {
+                    s_term += e2c * e1_t[b] * (EPS0 * (s1[a][b] - s2[a][b]));
                 }
             }
+            let d1_avg = (d1_s1 + d1_s2) * 0.5;
+            let d2_avg = (d2_s1 + d2_s2) * 0.5;
+            let da = [alpha1[0] - alpha2[0], alpha1[1] - alpha2[1]];
+            let cross_term = (e2_t[0].conj() * da[0] + e2_t[1].conj() * da[1]) * d1_avg
+                + d2_avg.conj() * (da[0] * e1_t[0] + da[1] * e1_t[1]);
             let d_perp_prod = (d2_s1.conj() * d1_s2 + d2_s2.conj() * d1_s1) * 0.5;
-            let surface_density = delta_eps_epar_c - d_perp_prod * inv_eps1_minus_inv_eps2;
+            let surface_density = s_term + cross_term - d_perp_prod * inv_eps1_minus_inv_eps2;
             let w_surf = wf * ds_q * if is_axisym { 2.0 * PI * x_q[0].max(0.0) } else { ly };
             mb_integral += u_dot_n_conj * surface_density * w_surf;
         }
@@ -2344,12 +3270,14 @@ fn optomechanics_with_stokes_meshes_core(
     let g_om_mb_c = mb_integral * (-omega_geom / (2.0 * u_opt));
 
     let g_pe_c = g_om_pe_c * x_zpf;
+    let g_eo_c = g_om_eo_c * x_zpf;
     let g_mb_c = g_om_mb_c * x_zpf;
-    let g_0_c = g_pe_c + g_mb_c;
+    let g_0_c = g_pe_c + g_eo_c + g_mb_c;
 
     // Preserve exact signed real convention for real standing-wave / q=0 self-coupling,
     // and apply the standard Rakich / NumBAT phase-alignment gauge for complex traveling-wave Brillouin overlaps.
     let is_real_standing = q_ac == 0.0
+        && q_3d == [0.0; 3]
         && m_mech == 0
         && !distinct_stokes_result
         && !flip_stokes_ey
@@ -2357,27 +3285,37 @@ fn optomechanics_with_stokes_meshes_core(
     let phase_ref = if is_real_standing {
         c(1.0, 0.0)
     } else {
-        let ref_c = if g_pe_c.norm() >= g_mb_c.norm() { g_pe_c } else { g_mb_c };
+        let mut ref_c = g_pe_c;
+        if g_eo_c.norm() > ref_c.norm() {
+            ref_c = g_eo_c;
+        }
+        if g_mb_c.norm() > ref_c.norm() {
+            ref_c = g_mb_c;
+        }
         let mut ph = if ref_c.norm() > 1e-30 { c(ref_c.re, -ref_c.im) / ref_c.norm() } else { c(1.0, 0.0) };
-        if (g_pe_c * ph).re + (g_mb_c * ph).re < 0.0 {
+        if (g_pe_c * ph).re + (g_eo_c * ph).re + (g_mb_c * ph).re < 0.0 {
             ph = -ph;
         }
         ph
     };
 
     let g_om_pe = (g_om_pe_c * phase_ref).re;
+    let g_om_eo = (g_om_eo_c * phase_ref).re;
     let g_om_mb = (g_om_mb_c * phase_ref).re;
-    let g_om_tot = g_om_pe + g_om_mb;
+    let g_om_tot = g_om_pe + g_om_eo + g_om_mb;
 
     let g_pe_rad_s = (g_pe_c * phase_ref).re;
+    let g_eo_rad_s = (g_eo_c * phase_ref).re;
     let g_mb_rad_s = (g_mb_c * phase_ref).re;
-    let g_0_rad_s = g_pe_rad_s + g_mb_rad_s;
+    let g_0_rad_s = g_pe_rad_s + g_eo_rad_s + g_mb_rad_s;
 
     let g_pe_hz = g_pe_rad_s / (2.0 * PI);
+    let g_eo_hz = g_eo_rad_s / (2.0 * PI);
     let g_mb_hz = g_mb_rad_s / (2.0 * PI);
     let g_0_hz = g_0_rad_s / (2.0 * PI);
 
     let g_pe_abs_hz = g_pe_c.norm() / (2.0 * PI);
+    let g_eo_abs_hz = g_eo_c.norm() / (2.0 * PI);
     let g_mb_abs_hz = g_mb_c.norm() / (2.0 * PI);
     let g_0_abs_rad_s = g_0_c.norm();
     let g_0_abs_hz = g_0_abs_rad_s / (2.0 * PI);
@@ -2389,13 +3327,21 @@ fn optomechanics_with_stokes_meshes_core(
         None
     };
 
-    let (q_mech, q_from_loss) = infer_q_mech(mech_result, opts.mechanical_mode_index, opts);
-    let gamma_b_rad_s = (!is_rigid_body && q_from_loss && q_mech > 0.0).then_some(omega_mech / q_mech);
-    let gamma_b_hz = gamma_b_rad_s.map(|g| g / (2.0 * PI));
+    let (mut q_mech, mut q_from_loss, mut q_mech_source) =
+        infer_q_mech_with_source(mech_result, opts.mechanical_mode_index, opts);
     let w_ref = if w_el_tot > 0.0 { w_el_tot } else { 0.25 * omega_mech * omega_mech * m_eff_phys };
     let q_visc = (!is_rigid_body && w_ref > 0.0 && d_mat_tot > 0.0)
         .then(|| 2.0 * omega_mech * w_ref / d_mat_tot)
         .filter(|&q| q > 0.0 && q.is_finite());
+    if !q_from_loss {
+        if let Some(qv) = q_visc {
+            q_mech = qv;
+            q_from_loss = true;
+            q_mech_source = "viscous_intrinsic";
+        }
+    }
+    let gamma_b_rad_s = (!is_rigid_body && q_from_loss && q_mech > 0.0).then_some(omega_mech / q_mech);
+    let gamma_b_hz = gamma_b_rad_s.map(|g| g / (2.0 * PI));
     let f_visc = q_visc.and_then(|qv| q_from_loss.then(|| (q_mech / qv).clamp(0.0, 1.0)));
     let t_eff_k = if t_eff_den > 0.0 { Some(t_eff_num / t_eff_den) } else { opts.temperature_k };
     let n_th_phonons = if is_rigid_body || omega_mech <= 0.0 {
@@ -2404,8 +3350,48 @@ fn optomechanics_with_stokes_meshes_core(
         t_eff_k.map(|t| bose_einstein_occupation(omega_mech, t))
     };
 
-    let vg1 = infer_v_g(opt_result, opt_sol, opts.optical_mode_index, opts);
-    let vg2 = infer_v_g(stokes_result, stokes_sol, stokes_idx, opts).or(vg1);
+    let opt_lw_hz = |res: &SolveResult, sol: &Solution| -> f64 {
+        if matches!(res.study.as_str(), "axisymmetric_modes" | "cavity") {
+            sol.eigenvalue.map_or(0.0, |e| 2.0 * e[1].abs())
+        } else {
+            0.0
+        }
+    };
+    let lw_p_hz = opt_lw_hz(opt_result, opt_sol);
+    let lw_s_hz = opt_lw_hz(stokes_result, stokes_sol);
+    let kappa_p_rad_s = opts
+        .kappa_opt_hz
+        .map(|k| 2.0 * PI * k)
+        .filter(|&k| k > 0.0 && k.is_finite())
+        .or_else(|| (lw_p_hz > 0.0 && lw_p_hz.is_finite()).then_some(2.0 * PI * lw_p_hz));
+    let kappa_s_rad_s = opts
+        .kappa_opt_hz
+        .map(|k| 2.0 * PI * k)
+        .filter(|&k| k > 0.0 && k.is_finite())
+        .or_else(|| (lw_s_hz > 0.0 && lw_s_hz.is_finite()).then_some(2.0 * PI * lw_s_hz));
+    let cooperativity_c0 = (!is_rigid_body)
+        .then(|| match (kappa_p_rad_s, kappa_s_rad_s, gamma_b_rad_s) {
+            (Some(kp), Some(ks), Some(gb)) if kp > 0.0 && ks > 0.0 && gb > 0.0 => {
+                Some(4.0 * g_0_c.norm_sqr() / ((kp * ks).sqrt() * gb))
+            }
+            _ => None,
+        })
+        .flatten();
+
+    let axisym_vg_fallback = |m_opt: Option<i64>, omega: f64| -> Option<f64> {
+        if !is_axisym {
+            return None;
+        }
+        let m = m_opt.filter(|&m| m != 0)?;
+        let r = r_eff_m.filter(|&r| r > 0.0 && r.is_finite())?;
+        let vg = (omega * r / (m.abs() as f64)).min(C0);
+        (vg > 0.0 && vg.is_finite()).then_some(vg)
+    };
+    let vg1 = infer_v_g(opt_result, opt_sol, opts.optical_mode_index, opts)
+        .or_else(|| axisym_vg_fallback(m_pump_opt, omega_pump));
+    let vg2 = infer_v_g(stokes_result, stokes_sol, stokes_idx, opts)
+        .or_else(|| axisym_vg_fallback(m_stokes_opt, omega_stokes))
+        .or(vg1);
     let l_eff = if is_axisym { 2.0 * PI * r_eff_m.unwrap_or(1.0) } else { ly };
 
     let (sbs_gain_w_inv_m_inv, sbs_gain_pe_w_inv_m_inv, sbs_gain_mb_w_inv_m_inv) = if is_rigid_body || omega_mech <= 0.0
@@ -2422,13 +3408,47 @@ fn optomechanics_with_stokes_meshes_core(
             _ => (None, None, None),
         }
     };
-    let warning = is_rigid_body.then(|| {
-        format!(
+    let propagation = match (opts.propagation_length_m, sbs_gain_w_inv_m_inv) {
+        (Some(length_m), Some(g_b_w_inv_m_inv)) => Some(propagate_sbs_envelope(&SbsPropagationParams {
+            scattering: effective_scattering,
+            g_b_w_inv_m_inv,
+            length_m,
+            pump_power_w: opts.pump_power_w.unwrap_or(1.0e-3),
+            stokes_power_w: opts.stokes_power_w.unwrap_or(1.0e-9),
+            alpha_p_per_m: opts.alpha_p_per_m,
+            alpha_s_per_m: opts.alpha_s_per_m,
+            omega_pump,
+            omega_stokes,
+            stokes_orders: opts.stokes_orders,
+            cascade_seed_w: None,
+            n_steps: opts.propagation_steps,
+        })?),
+        _ => None,
+    };
+    let df_mech_hz = if !is_rigid_body && f_mech > 0.0 { f_mech / q_mech } else { 0.0 };
+    let combined_lw_hz = df_mech_hz + lw_p_hz + lw_s_hz;
+    let freq_detuning_hz = ((f_pump - f_stokes).abs() - f_mech).abs();
+    let freq_detuning_over_linewidth =
+        (combined_lw_hz > 0.0 && combined_lw_hz.is_finite()).then_some(freq_detuning_hz / combined_lw_hz);
+    let frequency_matched = !is_rigid_body && freq_detuning_over_linewidth.is_some_and(|ratio| ratio <= 1.0);
+
+    let mut warn_parts: Vec<String> = Vec::new();
+    if is_rigid_body {
+        warn_parts.push(format!(
             "mechanical mode {} (0-based {}) has rigid-body-like frequency f_mech = {f_mech:.3e} Hz (<= {RIGID_BODY_FREQ_THRESHOLD_HZ:.0e} Hz); zero-point coupling and SBS gain are suppressed (set min_freq_hz > 0 or add boundary constraints)",
             opts.mechanical_mode_index + 1,
             opts.mechanical_mode_index,
-        )
-    });
+        ));
+    }
+    if interface_facets == 0 && active_core_cells > 0 {
+        warn_parts.push(format!(
+            "no solid-exterior optical interface facets found despite {active_core_cells} active core cell(s); moving-boundary g_MB = 0 (add a cladding/air region or check domain_materials if surface radiation pressure is expected)"
+        ));
+    }
+    if let Some(w) = wg_phase_warning {
+        warn_parts.push(w);
+    }
+    let warning = (!warn_parts.is_empty()).then(|| warn_parts.join("; "));
 
     let (q_pe_um2_inv, q_mb_um2_inv) = if dim == 2 && l_eff > 0.0 && int_u2_vol > 0.0 {
         let area_u2 = int_u2_vol / l_eff;
@@ -2466,21 +3486,29 @@ fn optomechanics_with_stokes_meshes_core(
         scattering: effective_scattering.as_str().into(),
         axisymmetric: is_axisym,
         acoustic_wavevector_rad_per_m: (dim == 2 && !is_axisym).then_some(q_ac),
+        q_expected_rad_per_m,
         optical_azimuthal_order: m_pump_opt,
         stokes_azimuthal_order: m_stokes_opt,
         mechanical_azimuthal_order: m_mech_opt,
         phase_matched,
+        frequency_matched,
+        freq_detuning_hz,
+        freq_detuning_over_linewidth,
         r_eff_m,
         m_eff_kg: m_eff,
         x_zpf_m: x_zpf,
         u_opt_j: u_opt,
         g_om_pe_rad_s_per_m: g_om_pe,
+        g_om_eo_rad_s_per_m: g_om_eo,
         g_om_mb_rad_s_per_m: g_om_mb,
         g_om_rad_s_per_m: g_om_tot,
         g_om_hz_per_m: g_om_tot / (2.0 * PI),
         g_pe_rad_s,
         g_pe_hz,
         g_pe_abs_hz,
+        g_eo_rad_s,
+        g_eo_hz,
+        g_eo_abs_hz,
         g_mb_rad_s,
         g_mb_hz,
         g_mb_abs_hz,
@@ -2490,6 +3518,8 @@ fn optomechanics_with_stokes_meshes_core(
         g_0_abs_hz,
         pe_mb_phase_deg,
         q_mech,
+        q_mech_source: q_mech_source.to_string(),
+        cooperativity_c0,
         gamma_b_rad_s,
         gamma_b_hz,
         q_visc,
@@ -2504,6 +3534,7 @@ fn optomechanics_with_stokes_meshes_core(
         active_core_cells,
         interface_facets,
         cross_mesh: is_cross_mesh,
+        propagation,
     };
     let diss = MechDissipationData {
         b_diss_p1,
@@ -2533,6 +3564,10 @@ pub struct BrillouinHeatingParams {
     pub q_mech_override: Option<f64>,
     /// Optional explicit local viscous heating fraction $f_{\text{visc}} \in [0, 1]$ override.
     pub f_visc_override: Option<f64>,
+    /// Optional explicit optical intensity decay linewidth $\kappa_{\text{opt}} / (2\pi)$ ($\text{Hz}$) for 3D cavity phonon heating.
+    pub kappa_opt_hz: Option<f64>,
+    /// Effective number of degenerate/band-integrated acoustic modes sharing anti-Stokes cooling saturation (default `1.0`).
+    pub n_acoustic_modes: Option<f64>,
     /// When `true`, evaluates coherent anti-Stokes phonon annihilation (cooling), clamped by $n_{\text{mech}} \ge 0$.
     pub anti_stokes: bool,
 }
@@ -2647,10 +3682,46 @@ pub fn compute_brillouin_phonon_heating(
     let nc = diss.phys_cells.len();
     let nloc_p1 = mech_disc.max_lagrange_nloc(LagrangeSpace::Order1);
 
-    let Some(g_b_report) = report.sbs_gain_w_inv_m_inv.filter(|&g| g.is_finite() && g >= 0.0) else {
-        return Err(Error::invalid(
-            "Brillouin phonon heating requires a 2D waveguide or axisymmetric study with finite SBS gain G_B",
-        ));
+    let is_3d_cavity = mech_disc.dim == 3 && !report.axisymmetric;
+    let stokes_res_ref = stokes.map_or(opt_result, |(_, sr)| sr);
+    let stokes_idx = opts.stokes_mode_index.unwrap_or(opts.optical_mode_index);
+    let cavity_lw_rad_s = |res: &SolveResult, idx: usize| -> Option<f64> {
+        if let Some(khz) = params.kappa_opt_hz.or(opts.kappa_opt_hz).filter(|&k| k > 0.0 && k.is_finite()) {
+            return Some(2.0 * PI * khz);
+        }
+        if matches!(res.study.as_str(), "cavity" | "axisymmetric_modes") {
+            if let Some(e) = res.solutions.get(idx).and_then(|s| s.eigenvalue) {
+                let lw_hz = 2.0 * e[1].abs();
+                if lw_hz > 0.0 && lw_hz.is_finite() {
+                    return Some(2.0 * PI * lw_hz);
+                }
+            }
+        }
+        None
+    };
+
+    let (g_b_report, kappa_opt_pair) = if is_3d_cavity {
+        if report.is_rigid_body || report.mechanical_freq_hz <= 0.0 {
+            return Err(Error::invalid(
+                "Brillouin phonon heating in a 3D cavity requires a non-rigid mechanical mode (f_mech > 0)",
+            ));
+        }
+        let kp = cavity_lw_rad_s(opt_result, opts.optical_mode_index).ok_or_else(|| {
+            Error::invalid(
+                "3D cavity Brillouin phonon heating requires positive optical linewidth kappa_opt_hz (or complex optical cavity eigenvalue)",
+            )
+        })?;
+        let ks = cavity_lw_rad_s(stokes_res_ref, stokes_idx).unwrap_or(kp);
+        (0.0, Some((kp, ks)))
+    } else {
+        let Some(g_b) = report.sbs_gain_w_inv_m_inv.filter(|&g| g.is_finite() && g >= 0.0) else {
+            return Err(Error::invalid(
+                "Brillouin phonon heating requires a 2D waveguide, axisymmetric, or 3D cavity study with finite SBS gain / coupling",
+            ));
+        };
+        let kp = cavity_lw_rad_s(opt_result, opts.optical_mode_index);
+        let ks = cavity_lw_rad_s(stokes_res_ref, stokes_idx).or(kp);
+        (g_b, kp.zip(ks))
     };
 
     let q_ov = params.q_mech_override.filter(|&q| q > 0.0 && q.is_finite());
@@ -2664,9 +3735,9 @@ pub fn compute_brillouin_phonon_heating(
             q_sbs_p1: vec![0.0_f64; nv],
             q_sbs_cell_p1: vec![0.0_f64; nc * nloc_p1],
             p_sbs_w: 0.0,
-            p_sbs_w_per_m: (!rep.axisymmetric).then_some(0.0),
+            p_sbs_w_per_m: (!rep.axisymmetric && !is_3d_cavity).then_some(0.0),
             p_heat_w: 0.0,
-            p_heat_w_per_m: (!rep.axisymmetric).then_some(0.0),
+            p_heat_w_per_m: (!rep.axisymmetric && !is_3d_cavity).then_some(0.0),
             sbs_gain_w_inv_m_inv: g_b,
             q_mech_total,
             q_visc: rep.q_visc,
@@ -2687,12 +3758,29 @@ pub fn compute_brillouin_phonon_heating(
     }
 
     let q_total = q_ov.unwrap_or(report.q_mech);
-    let g_b_eff = if report.q_mech > 0.0 { g_b_report * (q_total / report.q_mech) } else { 0.0 };
+    let g_b_eff = if is_3d_cavity {
+        0.0
+    } else if report.q_mech > 0.0 {
+        g_b_report * (q_total / report.q_mech)
+    } else {
+        0.0
+    };
     let gamma_b = omega_mech / q_total;
     report.q_mech = q_total;
+    if q_ov.is_some() {
+        report.q_mech_source = "explicit_option".to_string();
+    }
     report.gamma_b_rad_s = Some(gamma_b);
     report.gamma_b_hz = Some(gamma_b / (2.0 * PI));
-    report.sbs_gain_w_inv_m_inv = Some(g_b_eff);
+    if !is_3d_cavity {
+        report.sbs_gain_w_inv_m_inv = Some(g_b_eff);
+    }
+    if let Some((kp, ks)) = kappa_opt_pair {
+        if gamma_b > 0.0 {
+            let g_0 = 2.0 * PI * report.g_0_abs_hz;
+            report.cooperativity_c0 = Some((4.0 * g_0 * g_0) / ((kp * ks).sqrt() * gamma_b));
+        }
+    }
 
     let f_visc = if let Some(fv) = params.f_visc_override.filter(|x| x.is_finite()) {
         fv.clamp(0.0, 1.0)
@@ -2705,7 +3793,11 @@ pub fn compute_brillouin_phonon_heating(
 
     let p_p = params.pump_power_w;
     let p_s = params.stokes_power_w;
-    if !(p_p > 0.0 && p_p.is_finite() && p_s > 0.0 && p_s.is_finite()) || f_visc <= 0.0 || g_b_eff <= 0.0 {
+    if !(p_p > 0.0 && p_p.is_finite() && p_s > 0.0 && p_s.is_finite())
+        || f_visc <= 0.0
+        || (!is_3d_cavity && g_b_eff <= 0.0)
+        || (is_3d_cavity && report.g_0_abs_hz <= 0.0)
+    {
         return Ok(zero_field(q_total, f_visc, g_b_eff, gamma_b, report));
     }
 
@@ -2722,13 +3814,29 @@ pub fn compute_brillouin_phonon_heating(
         return Ok(zero_field(q_total, 0.0, g_b_eff, gamma_b, report));
     };
 
+    let n_modes = params.n_acoustic_modes.filter(|&n| n > 0.0 && n.is_finite()).unwrap_or(1.0);
     let p_mr_cap_w = ((omega_mech / omega_pump) * p_p).max(0.0);
-    let (p_sbs_w, p_sbs_w_per_m, p_heat_w, p_heat_w_per_m, q_vol_target) = if report.axisymmetric {
+    let (p_sbs_w, p_sbs_w_per_m, p_heat_w, p_heat_w_per_m, q_vol_target) = if is_3d_cavity {
+        let (kp, ks) = kappa_opt_pair.expect("checked for 3D cavity");
+        let n_p = p_p / (HBAR * omega_pump * kp);
+        let n_s = p_s / (HBAR * omega_stokes * ks);
+        let g_0 = 2.0 * PI * report.g_0_abs_hz;
+        let p_raw_w = HBAR * omega_mech * (4.0 * g_0 * g_0 / gamma_b) * n_p * n_s;
+        let p_signed_w = if params.anti_stokes {
+            let n_th = report.n_th_phonons.unwrap_or(0.0).max(0.0);
+            let p_cool_max = (HBAR * omega_mech * gamma_b * n_th * n_modes).max(0.0);
+            -p_raw_w.min(p_cool_max).min(p_mr_cap_w).max(0.0)
+        } else {
+            p_raw_w.min(p_mr_cap_w).max(0.0)
+        };
+        let p_h_w = f_visc * p_signed_w;
+        (p_signed_w, None, p_h_w, None, p_h_w)
+    } else if report.axisymmetric {
         let l_loop = diss.l_eff;
         let p_raw_w = (omega_mech / omega_stokes) * g_b_eff * p_p * p_s * l_loop;
         let p_signed_w = if params.anti_stokes {
             let n_th = report.n_th_phonons.unwrap_or(0.0).max(0.0);
-            let p_cool_max = (HBAR * omega_mech * gamma_b * n_th).max(0.0);
+            let p_cool_max = (HBAR * omega_mech * gamma_b * n_th * n_modes).max(0.0);
             -p_raw_w.min(p_cool_max).min(p_mr_cap_w).max(0.0)
         } else {
             p_raw_w.min(p_mr_cap_w).max(0.0)
@@ -2741,7 +3849,7 @@ pub fn compute_brillouin_phonon_heating(
         let p_cap_per_m = p_mr_cap_w / l_int;
         let p_signed_per_m = if params.anti_stokes {
             let n_th = report.n_th_phonons.unwrap_or(0.0).max(0.0);
-            let p_cool_max_per_m = (HBAR * omega_mech * gamma_b * n_th).max(0.0) / l_int;
+            let p_cool_max_per_m = (HBAR * omega_mech * gamma_b * n_th * n_modes).max(0.0) / l_int;
             -p_raw_per_m.min(p_cool_max_per_m).min(p_cap_per_m).max(0.0)
         } else {
             p_raw_per_m.min(p_cap_per_m).max(0.0)
@@ -2965,6 +4073,9 @@ pub fn optomechanics_scan_modes(
             "mechanical_mode_index": rep.mechanical_mode_index,
             "mechanical_freq_hz": rep.mechanical_freq_hz,
             "is_rigid_body": rep.is_rigid_body,
+            "phase_matched": rep.phase_matched,
+            "frequency_matched": rep.frequency_matched,
+            "q_expected_rad_per_m": rep.q_expected_rad_per_m,
             "g_om_hz_per_m": rep.g_om_hz_per_m,
             "g_pe_hz": rep.g_pe_hz,
             "g_mb_hz": rep.g_mb_hz,

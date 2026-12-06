@@ -922,22 +922,23 @@ impl Engine {
         let mut out = BTreeMap::new();
         for spec in &self.project.physics {
             for (region, assign) in &spec.materials {
-                match assign {
-                    MaterialAssign::Named(name) | MaterialAssign::Oriented { material: name, .. } => {
-                        if !out.contains_key(name) {
-                            if let Some(mat) = lib.get(name) {
-                                out.insert(name.clone(), nyx_store::util::hash_bytes(mat.to_toml().as_bytes()));
-                            } else if let Some(raw) = self.project.materials.get(name) {
-                                out.insert(name.clone(), nyx_store::util::hash_bytes(raw.as_bytes()));
-                            }
+                if let Some(name) = assign.library_name() {
+                    if !out.contains_key(name) {
+                        if let Some(mat) = lib.get(name) {
+                            out.insert(name.to_string(), nyx_store::util::hash_bytes(mat.to_toml().as_bytes()));
+                        } else if let Some(raw) = self.project.materials.get(name) {
+                            out.insert(name.to_string(), nyx_store::util::hash_bytes(raw.as_bytes()));
                         }
                     }
-                    MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => {
-                        let key = format!("inline:{}:{region}", spec.physics);
-                        let v = serde_json::to_value(assign)
-                            .map_err(|e| Error::invalid(format!("material spec '{key}': {e}")))?;
-                        out.insert(key, nyx_store::util::hash_bytes(canonical_json(&v).to_string().as_bytes()));
-                    }
+                }
+                if matches!(
+                    assign,
+                    MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) | MaterialAssign::Override { .. }
+                ) {
+                    let key = format!("inline:{}:{region}", spec.physics);
+                    let v = serde_json::to_value(assign)
+                        .map_err(|e| Error::invalid(format!("material spec '{key}': {e}")))?;
+                    out.insert(key, nyx_store::util::hash_bytes(canonical_json(&v).to_string().as_bytes()));
                 }
             }
             for bc in &spec.bcs {

@@ -267,11 +267,12 @@ pub fn solve_cross_section_mixed(
         }
         CrossSection::Waveguide(_) => (Vec::new(), 0),
     };
-    if let Some(res) = &resolved {
-        for dof in outer_clamped_dofs_mixed(mixed, &dof_map, spec, res, is_axisym, axis_tol) {
-            for k in 0..3 {
-                fixed_set.insert(dof + k * n1);
-            }
+    let pml_clamped = resolved
+        .as_ref()
+        .map_or_else(Vec::new, |r| outer_clamped_dofs_mixed(mixed, &dof_map, spec, r, is_axisym, axis_tol));
+    for &dof in &pml_clamped {
+        for k in 0..3 {
+            fixed_set.insert(dof + k * n1);
         }
     }
     let fixed: Vec<usize> = fixed_set.into_iter().collect();
@@ -302,15 +303,18 @@ pub fn solve_cross_section_mixed(
     };
     let (mut prestress_vm, mut prestress_mats) = (None, None);
     if spec.prestress {
-        if resolved.is_some() {
-            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
-        }
         let (k_sigma, vm_max) = match kind {
-            CrossSection::Waveguide(q) => {
-                crate::solid::assemble_waveguide_prestress_mixed(raw_mesh, mixed, &dof_map, spec, q, &pml_cells)?
-            }
+            CrossSection::Waveguide(q) => crate::solid::assemble_waveguide_prestress_mixed(
+                raw_mesh,
+                mixed,
+                &dof_map,
+                spec,
+                q,
+                &pml_cells,
+                &pml_clamped,
+            )?,
             CrossSection::Axisymmetric(m_az) => {
-                crate::axisym::assemble_axisym_prestress_mixed(mixed, &dof_map, spec, m_az, &pml_cells)?
+                crate::axisym::assemble_axisym_prestress_mixed(mixed, &dof_map, spec, m_az, &pml_cells, &pml_clamped)?
             }
         };
         let k_el = k.clone();
@@ -564,11 +568,12 @@ pub fn assemble_cross_section(
         }
         CrossSection::Waveguide(_) => (Vec::new(), 0),
     };
-    if let Some(res) = &resolved {
-        for dof in outer_clamped_dofs_simplex(mesh, order, spec, res, is_axisym, axis_tol) {
-            for k in 0..3 {
-                fixed_set.insert(dof + k * n1);
-            }
+    let pml_clamped = resolved
+        .as_ref()
+        .map_or_else(Vec::new, |r| outer_clamped_dofs_simplex(mesh, order, spec, r, is_axisym, axis_tol));
+    for &dof in &pml_clamped {
+        for k in 0..3 {
+            fixed_set.insert(dof + k * n1);
         }
     }
     let fixed: Vec<usize> = fixed_set.into_iter().collect();
@@ -599,15 +604,12 @@ pub fn assemble_cross_section(
     };
     let (mut prestress_vm, mut prestress_mats) = (None, None);
     if spec.prestress {
-        if resolved.is_some() {
-            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
-        }
         let (k_sigma, vm_max) = match kind {
             CrossSection::Waveguide(q) => {
-                crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells)?
+                crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells, &pml_clamped)?
             }
             CrossSection::Axisymmetric(m_az) => {
-                crate::axisym::assemble_axisym_prestress_simplex(mesh, spec, m_az, &pml_cells)?
+                crate::axisym::assemble_axisym_prestress_simplex(mesh, spec, m_az, &pml_cells, &pml_clamped)?
             }
         };
         let k_el = k.clone();
@@ -2415,11 +2417,9 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
         crate::waveguide::assemble_waveguide_piezo_simplex(mesh, &mats, order, q, resolved.as_ref())?;
     let (mut prestress_vm, mut prestress_mats) = (None, None);
     if spec.prestress {
-        if resolved.is_some() {
-            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
-        }
         let k_el_uu = crate::piezo_asm::sub_csr(&k_full, 0, 3 * n1, 0, 3 * n1);
-        let (k_sigma, vm_max) = crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells)?;
+        let (k_sigma, vm_max) =
+            crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells, &pml_clamped)?;
         let ks_pad = pad_complex_top_left(&k_sigma, 4 * n1);
         k_full = CCsr::axpby(c(1.0, 0.0), &k_full, c(1.0, 0.0), &ks_pad);
         prestress_vm = Some(vm_max);
@@ -2540,12 +2540,16 @@ fn solve_waveguide_piezo_mixed(
         crate::waveguide::assemble_waveguide_piezo_mixed(mixed, &dof_map, &mats, q, resolved.as_ref())?;
     let (mut prestress_vm, mut prestress_mats) = (None, None);
     if spec.prestress {
-        if resolved.is_some() {
-            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
-        }
         let k_el_uu = crate::piezo_asm::sub_csr(&k_full, 0, 3 * n1, 0, 3 * n1);
-        let (k_sigma, vm_max) =
-            crate::solid::assemble_waveguide_prestress_mixed(raw_mesh, mixed, &dof_map, spec, q, &pml_cells)?;
+        let (k_sigma, vm_max) = crate::solid::assemble_waveguide_prestress_mixed(
+            raw_mesh,
+            mixed,
+            &dof_map,
+            spec,
+            q,
+            &pml_cells,
+            &pml_clamped,
+        )?;
         let ks_pad = pad_complex_top_left(&k_sigma, 4 * n1);
         k_full = CCsr::axpby(c(1.0, 0.0), &k_full, c(1.0, 0.0), &ks_pad);
         prestress_vm = Some(vm_max);

@@ -404,6 +404,52 @@ fn o3_1_axisymmetric_tm010_and_m1_magnetic_fields_simplex_and_mixed() {
 }
 
 #[test]
+fn ax_mech_7_axisymmetric_mixed_domain_energy_shares() {
+    let (r0, r_out, h) = (0.01, 0.09, 0.04);
+    let (nx_tri, nx_quad, ny) = (4usize, 4usize, 4usize);
+    let nx = nx_tri + nx_quad;
+    let mut cm = CellMesh::<2>::new();
+    let idx = |ix: usize, iy: usize| -> u32 { (iy * (nx + 1) + ix) as u32 };
+    for iy in 0..=ny {
+        let z = (iy as f64 / ny as f64) * h;
+        for ix in 0..=nx {
+            let r = r0 + (ix as f64 / nx as f64) * (r_out - r0);
+            cm.points.push([r, z]);
+        }
+    }
+    for iy in 0..ny {
+        for ix in 0..nx_tri {
+            let (v00, v10, v11, v01) = (idx(ix, iy), idx(ix + 1, iy), idx(ix + 1, iy + 1), idx(ix, iy + 1));
+            cm.push_cell(CellType::Tri, &[v00, v10, v11], 1);
+            cm.push_cell(CellType::Tri, &[v00, v11, v01], 1);
+        }
+        for ix in nx_tri..nx {
+            cm.push_cell(CellType::Quad, &[idx(ix, iy), idx(ix + 1, iy), idx(ix + 1, iy + 1), idx(ix, iy + 1)], 2);
+        }
+    }
+    for ix in 0..nx {
+        cm.push_facet(&[idx(ix, 0), idx(ix + 1, 0)], 2);
+        cm.push_facet(&[idx(ix, ny), idx(ix + 1, ny)], 3);
+    }
+    for iy in 0..ny {
+        cm.push_facet(&[idx(0, iy), idx(0, iy + 1)], 1);
+        cm.push_facet(&[idx(nx, iy), idx(nx, iy + 1)], 4);
+    }
+    let mixed_mesh = Mesh::D2(cm);
+    let mixed = discretise_mixed(&mixed_mesh).unwrap();
+    let mut p = Problem::new(Study::AxisymmetricModes { f_search: 1.2e9, azimuthal_order: 2, n_modes: 1 }, 2);
+    p.materials.set(1, "eps_r", 12.0);
+    p.materials.set(2, "eps_r", 1.0);
+    p.pec = vec![1, 2, 3, 4];
+    let res = nyx_ems::solve_axisymmetric_mixed(&mixed_mesh, &mixed, &p).unwrap();
+    let s1 = res.scalar("share in domain 1 1").expect("mixed share in domain 1 1");
+    let s2 = res.scalar("share in domain 2 1").expect("mixed share in domain 2 1");
+    assert!((0.0..=1.0).contains(&s1) && (0.0..=1.0).contains(&s2), "mixed shares out of [0,1]: {s1}, {s2}");
+    assert!(((s1 + s2) - 1.0).abs() < 1e-6, "mixed shares must sum to 1.0: {s1} + {s2}");
+    assert!(s1 > 0.5, "expected core domain 1 dominant mode in mixed solver: s1={s1}, s2={s2}");
+}
+
+#[test]
 fn fr_s2_1_copper_te101_cavity_shift_q_material_and_fixed_point() {
     // S2_TE101_copper: 40 x 20 x 50 mm box (y = 50 mm, x = 40 mm, z = 20 mm -> TE101 at ~4.7996 GHz), sigma = 5.8e7 S/m
     let (a, b, d): (f64, f64, f64) = (0.04, 0.02, 0.05);

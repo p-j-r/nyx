@@ -763,3 +763,109 @@ fn bent_waveguide_and_gyrotropic_biorthogonal_eme_and_network_touchstone() {
     let snp = net_rep.touchstone_snp.expect("Touchstone text");
     assert!(snp.contains("# Hz S RI R 50"), "unexpected Touchstone header: {snp}");
 }
+
+#[test]
+fn repro_d1_1_eme_core_add_size_mmi() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest, MesherRequest};
+    use geom::expr::Expr;
+    use geom::model::{Axis, Model};
+    use geom::select::Selector;
+
+    #[derive(Clone, Copy)]
+    enum CoreShape {
+        BoxStraight,
+        UnionStepped,
+        ExtrudeSteppedZ,
+    }
+
+    let build_and_solve = |h_core: f64, adaptive: bool, shape: CoreShape| -> (usize, usize, f64, f64, f64) {
+        let mut m = Model::new_3d();
+        let clad = m.box_("clad", (-8.0e-6, 0.0, -3.0e-6), (8.0e-6, 2.0e-6, 3.0e-6));
+        let (core, expected_core_vol) = match shape {
+            CoreShape::BoxStraight => (m.box_("core", (-4.0e-6, 0.0, -0.15e-6), (4.0e-6, 2.0e-6, 0.15e-6)), 4.8e-18),
+            CoreShape::UnionStepped => {
+                let core_in = m.box_("core_in", (-4.0e-6, 0.0, -0.15e-6), (4.0e-6, 1.0e-6, 0.15e-6));
+                let core_out = m.box_("core_out", (-2.0e-6, 1.0e-6, -0.15e-6), (2.0e-6, 2.0e-6, 0.15e-6));
+                (m.union("core", &[core_in, core_out]), 3.6e-18)
+            }
+            CoreShape::ExtrudeSteppedZ => {
+                let poly = m.polygon(
+                    "mmi_xy",
+                    &[
+                        (-4.0e-6, 0.0),
+                        (4.0e-6, 0.0),
+                        (4.0e-6, 1.0e-6),
+                        (2.0e-6, 1.0e-6),
+                        (2.0e-6, 2.0e-6),
+                        (-2.0e-6, 2.0e-6),
+                        (-2.0e-6, 1.0e-6),
+                        (-4.0e-6, 1.0e-6),
+                    ],
+                );
+                (m.extrude_along("core", Axis::Z, poly, -0.15e-6, 0.15e-6), 3.6e-18)
+            }
+        };
+        m.overlay(&[("Clad", clad), ("Core", core)]);
+        m.size("core_h", Selector::Region("Core".into()), Some(Expr::Num(h_core)), None, None);
+        let mesher = if adaptive {
+            MesherRequest::Adaptive { scale: 1.0, grade: 0.4, max_cells: Some(2_000_000) }
+        } else {
+            MesherRequest::Simple
+        };
+        let req = MeshRequest { h: 1.5e-6, mesher, ..MeshRequest::default() };
+        let (ex_mesh, .., report, _w) = mesh_request_native(&m.list, &req).expect("D1-1 3D MMI mesh");
+        let (n_cells_3d, core_vol, core_cells) = match &ex_mesh {
+            Mesh::D2(c) => (c.n_cells(), 0.0, 0),
+            Mesh::D3(c) => {
+                let cv: f64 = (0..c.n_cells()).filter(|&i| c.label[i] == 2).map(|i| c.measure(i)).sum();
+                let cc = c.label.iter().filter(|&&l| l == 2).count();
+                (c.n_cells(), cv, cc)
+            }
+        };
+        let vol_err = (core_vol - expected_core_vol).abs() / expected_core_vol;
+        assert!(
+            vol_err < 0.01,
+            "D1-1 adaptive={adaptive} h_core={h_core:e}: Core vol {core_vol:.6e} vs CAD {expected_core_vol:.6e} (err {:.2}%)",
+            100.0 * vol_err
+        );
+        assert!(
+            report.warnings.is_empty(),
+            "D1-1 adaptive={adaptive} h_core={h_core:e}: unexpected warnings {:?}",
+            report.warnings
+        );
+
+        let mut p = Problem::new(
+            Study::Eme {
+                freq: C0 / 1.55e-6,
+                n_target: 2.0,
+                evanescent: false,
+                n_modes: 3,
+                grid: EmeGridSpec::Uniform { n_cells: 2, n_modes: None, bend_radius: None },
+                y_range: None,
+                port_modes: 2,
+                port_z0_ohm: 50.0,
+                reconstruct_fields: false,
+            },
+            2,
+        );
+        p.materials.set(1, "eps_r", 2.1);
+        p.materials.set(2, "eps_r", 4.0);
+        let res = run(&ex_mesh, &p, &femcore::progress::Progress::new()).expect("D1-1 EME solve");
+        let data = EmeData::of(&res).unwrap();
+        (n_cells_3d, core_cells, core_vol, data.unique_slices[0].neff_fwd[0][0], data.unique_slices[0].neff_fwd[1][0])
+    };
+
+    for shape in [CoreShape::BoxStraight, CoreShape::UnionStepped, CoreShape::ExtrudeSteppedZ] {
+        let s25 = build_and_solve(0.25e-6, false, shape);
+        let a25 = build_and_solve(0.25e-6, true, shape);
+        let a15 = build_and_solve(0.15e-6, true, shape);
+        assert!(
+            a15.1 > a25.1 && ((a15.3 - a25.3).abs() > 1e-6 || a15.0 > a25.0),
+            "D1-1 adaptive finer add_size(region(Core)) had no effect: 0.25 -> {a25:?}; 0.15 -> {a15:?}"
+        );
+        assert!(
+            (a25.3 - s25.3).abs() < 1e-3 && (a25.4 - s25.4).abs() < 1e-3,
+            "D1-1 adaptive neff diverged from Simple: simple={s25:?} adaptive={a25:?}"
+        );
+    }
+}

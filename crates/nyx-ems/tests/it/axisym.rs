@@ -208,3 +208,25 @@ fn axisym_allow_empty_and_fewer_modes_warnings_and_eigenvalues() {
     let warns = res_empty.diagnostics.as_ref().map(|d| d.warnings.as_slice()).unwrap_or(&[]);
     assert!(warns.iter().any(|w| w.code == "no_modes_found"), "warnings: {warns:?}");
 }
+
+#[test]
+fn ax_mech_7_axisym_em_emits_normalized_per_domain_energy_shares() {
+    let (r0, r_core, r_out, h) = (0.01, 0.05, 0.09, 0.04);
+    let mesh = common::parts_mesh(
+        &[common::part(r0, 0.0, r_core, h, 1, Some(0.01)), common::part(r_core, 0.0, r_out, h, 2, Some(0.01))],
+        0.01,
+    );
+    let mut p =
+        nyx_ems::Problem::new(nyx_ems::Study::AxisymmetricModes { f_search: 1.2e9, azimuthal_order: 2, n_modes: 1 }, 2);
+    p.materials.set(1, "eps_r", 12.0);
+    p.materials.set(1, "mu_r", 1.0);
+    p.materials.set(2, "eps_r", 1.0);
+    p.materials.set(2, "mu_r", 1.0);
+    let res = common::solve(&mesh, &p).unwrap();
+    assert_eq!(res.solutions.len(), 1);
+    let s1 = res.scalar("share in domain 1 1").expect("share in domain 1 1 scalar");
+    let s2 = res.scalar("share in domain 2 1").expect("share in domain 2 1 scalar");
+    assert!((0.0..=1.0).contains(&s1) && (0.0..=1.0).contains(&s2), "shares out of [0,1]: {s1}, {s2}");
+    assert!(((s1 + s2) - 1.0).abs() < 1e-6, "domain shares must sum to 1.0, got {s1} + {s2} = {}", s1 + s2);
+    assert!(s1 > 0.5, "expected fundamental dielectric mode localized in domain 1, got s1={s1}, s2={s2}");
+}

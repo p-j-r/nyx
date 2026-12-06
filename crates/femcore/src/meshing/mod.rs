@@ -1089,9 +1089,9 @@ fn uses_prismatic_stack_mesher_with_active(
         }
     }
     // Route Z-axis planar layered stacks (`Cap | Lateral` only, full overlay present, no lateral periodic
-    // walls on `Simple` meshes) to the graded prismatic slab mesher when either an active Z-slab is thin
-    // (`< 0.5 * opts.h`) or a region `SizeRule` sets `min_layers > 0` or `h < 0.5 * opts.h`.
-    if !matches!(plan.mesher, Mesher::Simple) || st.axis != geom::model::Axis::Z {
+    // walls or `active_domains` filtering) to the graded prismatic slab mesher when either an active Z-slab
+    // is thin (`< 0.5 * opts.h`) or a region `SizeRule` sets `min_layers > 0` or `h < 0.5 * opts.h`.
+    if active_domains.is_some() || st.axis != geom::model::Axis::Z {
         return false;
     }
     let has_lateral_periodic = ev

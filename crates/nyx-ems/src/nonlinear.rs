@@ -456,13 +456,16 @@ fn clone_problem_at_freq(problem: &Problem, freq_hz: f64) -> Result<Problem, Str
     // while preserving the primary study's decoded permittivity (including any explicit Ctx::wavelength) at orig_freq.
     let lambda_m = C0 / freq_hz.max(1.0);
     let temp_k = problem.fallback_temperature;
-    if (freq_hz - orig_freq).abs() > 1e-12 * orig_freq.max(1.0) && lambda_m <= 3e-4 {
+    if (freq_hz - orig_freq).abs() > 1e-12 * orig_freq.max(1.0) {
         for (&dom, td) in &problem.thermo_optic_domains {
             if let Some(p_td) = p.thermo_optic_domains.get_mut(&dom) {
                 p_td.wavelength_m = Some(lambda_m);
                 p_td.frequency_hz = Some(freq_hz);
             }
-            if td.spec.optical.is_some() {
+            let has_em_section = td.spec.dielectric.is_some()
+                || td.spec.electrical.permittivity.is_some()
+                || td.spec.electrical.conductivity.is_some();
+            if td.spec.optical.is_some() && (lambda_m <= 3e-4 || !has_em_section) {
                 let eps_cryst = td.spec.optical_permittivity(lambda_m, temp_k, [0.0; 3]).map_err(|e| e.to_string())?;
                 let eps_glob =
                     td.spec.optical_permittivity(lambda_m, temp_k, td.euler_deg).map_err(|e| e.to_string())?;

@@ -2027,19 +2027,22 @@ fn point_triangle_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f6
     dist3(p, q)
 }
 
-/// Recursively emits all leaf subsegments of constrained segment `(a, b)` using `children`.
+/// Iteratively emits all leaf subsegments of constrained segment `(a, b)` using `children`.
 fn collect_leaf_subsegments(
     a: u32,
     b: u32,
     children: &BTreeMap<[u32; 2], u32>,
     out: &mut Vec<[u32; 2]>,
 ) {
-    let key = sorted_edge(a, b);
-    if let Some(&m) = children.get(&key) {
-        collect_leaf_subsegments(a, m, children, out);
-        collect_leaf_subsegments(m, b, children, out);
-    } else {
-        out.push(key);
+    let mut stack = vec![(a, b)];
+    while let Some((ca, cb)) = stack.pop() {
+        let key = sorted_edge(ca, cb);
+        if let Some(&m) = children.get(&key) {
+            stack.push((m, cb));
+            stack.push((ca, m));
+        } else {
+            out.push(key);
+        }
     }
 }
 
@@ -2072,16 +2075,19 @@ fn collect_directed_chain_excl_end(
     children: &BTreeMap<[u32; 2], u32>,
     out: &mut Vec<u32>,
 ) {
-    let key = sorted_edge(a, b);
-    if let Some(&m) = children.get(&key) {
-        collect_directed_chain_excl_end(a, m, children, out);
-        collect_directed_chain_excl_end(m, b, children, out);
-    } else {
-        out.push(a);
+    let mut stack = vec![(a, b)];
+    while let Some((ca, cb)) = stack.pop() {
+        let key = sorted_edge(ca, cb);
+        if let Some(&m) = children.get(&key) {
+            stack.push((m, cb));
+            stack.push((ca, m));
+        } else {
+            out.push(ca);
+        }
     }
 }
 
-/// Recursively triangulates a weakly-convex boundary loop `poly` lying in the plane of `t_orig`
+/// Iteratively triangulates a weakly-convex boundary loop `poly` lying in the plane of `t_orig`
 /// (with positive area vector `n_unit`), preferring chords that already exist in `dt_edges` first
 /// and otherwise breaking on the shortest non-degenerate interior diagonal.
 #[allow(clippy::too_many_arguments)]
@@ -2095,108 +2101,108 @@ fn triangulate_plc_polygon_rec(
     out_tris: &mut Vec<PlcTri3>,
     new_chords: &mut Vec<[u32; 2]>,
 ) {
-    let k = poly.len();
-    if k < 3 {
-        return;
-    }
-    if k == 3 {
-        let (p0, p1, p2) = (
-            pts[poly[0] as usize],
-            pts[poly[1] as usize],
-            pts[poly[2] as usize],
-        );
-        let area = dot3(cross3(sub3(p1, p0), sub3(p2, p0)), n_unit);
-        if area.abs() > area_eps {
-            out_tris.push(PlcTri3 {
-                v: [poly[0], poly[1], poly[2]],
-                ..t_orig
-            });
+    let mut work_stack: Vec<Vec<u32>> = vec![poly.to_vec()];
+    while let Some(cur_poly) = work_stack.pop() {
+        let k = cur_poly.len();
+        if k < 3 {
+            continue;
         }
-        return;
-    }
+        if k == 3 {
+            let (p0, p1, p2) = (
+                pts[cur_poly[0] as usize],
+                pts[cur_poly[1] as usize],
+                pts[cur_poly[2] as usize],
+            );
+            let area = dot3(cross3(sub3(p1, p0), sub3(p2, p0)), n_unit);
+            if area.abs() > area_eps {
+                out_tris.push(PlcTri3 {
+                    v: [cur_poly[0], cur_poly[1], cur_poly[2]],
+                    ..t_orig
+                });
+            }
+            continue;
+        }
 
-    // Score key: (!in_dt, len2, (i, j)) so existing DT edges win cleanly with shortest length tie-break.
-    let mut best: Option<(bool, f64, usize, usize)> = None;
-    for i in 0..k {
-        let pi = pts[poly[i] as usize];
-        for j in (i + 2)..k {
-            if i == 0 && j + 1 == k {
-                continue;
-            }
-            let pj = pts[poly[j] as usize];
-            let d = sub3(pj, pi);
-            let mut has_neg = false;
-            let mut has_pos = false;
-            for m in (i + 1)..j {
-                let s = dot3(cross3(d, sub3(pts[poly[m] as usize], pi)), n_unit);
-                if s.abs() > area_eps {
-                    has_neg = true;
-                    break;
+        // Score key: (!in_dt, len2, (i, j)) so existing DT edges win cleanly with shortest length tie-break.
+        let mut best: Option<(bool, f64, usize, usize)> = None;
+        for i in 0..k {
+            let pi = pts[cur_poly[i] as usize];
+            for j in (i + 2)..k {
+                if i == 0 && j + 1 == k {
+                    continue;
                 }
-            }
-            if !has_neg {
-                continue;
-            }
-            for m in (j + 1)..k {
-                let s = dot3(cross3(d, sub3(pts[poly[m] as usize], pi)), n_unit);
-                if s.abs() > area_eps {
-                    has_pos = true;
-                    break;
+                let pj = pts[cur_poly[j] as usize];
+                let d = sub3(pj, pi);
+                let mut has_neg = false;
+                let mut has_pos = false;
+                for m in (i + 1)..j {
+                    let s = dot3(cross3(d, sub3(pts[cur_poly[m] as usize], pi)), n_unit);
+                    if s.abs() > area_eps {
+                        has_neg = true;
+                        break;
+                    }
                 }
-            }
-            if !has_pos {
-                for m in 0..i {
-                    let s = dot3(cross3(d, sub3(pts[poly[m] as usize], pi)), n_unit);
+                if !has_neg {
+                    continue;
+                }
+                for m in (j + 1)..k {
+                    let s = dot3(cross3(d, sub3(pts[cur_poly[m] as usize], pi)), n_unit);
                     if s.abs() > area_eps {
                         has_pos = true;
                         break;
                     }
                 }
-            }
-            if !has_pos {
-                continue;
-            }
-            let ek = sorted_edge(poly[i], poly[j]);
-            let not_in_dt = !dt_edges.contains(&ek);
-            let l2 = dot3(d, d);
-            let better = match best {
-                None => true,
-                Some((b_not, b_l2, bi, bj)) => {
-                    (!not_in_dt && b_not)
-                        || (not_in_dt == b_not
-                            && (l2.total_cmp(&b_l2) == std::cmp::Ordering::Less
-                                || (l2 == b_l2 && (i, j) < (bi, bj))))
+                if !has_pos {
+                    for m in 0..i {
+                        let s = dot3(cross3(d, sub3(pts[cur_poly[m] as usize], pi)), n_unit);
+                        if s.abs() > area_eps {
+                            has_pos = true;
+                            break;
+                        }
+                    }
                 }
-            };
-            if better {
-                best = Some((not_in_dt, l2, i, j));
+                if !has_pos {
+                    continue;
+                }
+                let ek = sorted_edge(cur_poly[i], cur_poly[j]);
+                let not_in_dt = !dt_edges.contains(&ek);
+                let l2 = dot3(d, d);
+                let better = match best {
+                    None => true,
+                    Some((b_not, b_l2, bi, bj)) => {
+                        (!not_in_dt && b_not)
+                            || (not_in_dt == b_not
+                                && (l2.total_cmp(&b_l2) == std::cmp::Ordering::Less
+                                    || (l2 == b_l2 && (i, j) < (bi, bj))))
+                    }
+                };
+                if better {
+                    best = Some((not_in_dt, l2, i, j));
+                }
             }
         }
-    }
 
-    let Some((not_in_dt, _, i, j)) = best else {
-        // Degenerate fallback: emit simple fan from poly[0].
-        for m in 1..(k - 1) {
-            out_tris.push(PlcTri3 {
-                v: [poly[0], poly[m], poly[m + 1]],
-                ..t_orig
-            });
+        let Some((not_in_dt, _, i, j)) = best else {
+            // Degenerate fallback: emit simple fan from cur_poly[0].
+            for m in 1..(k - 1) {
+                out_tris.push(PlcTri3 {
+                    v: [cur_poly[0], cur_poly[m], cur_poly[m + 1]],
+                    ..t_orig
+                });
+            }
+            continue;
+        };
+        if not_in_dt {
+            new_chords.push(sorted_edge(cur_poly[i], cur_poly[j]));
         }
-        return;
-    };
-    if not_in_dt {
-        new_chords.push(sorted_edge(poly[i], poly[j]));
+        let sub1: Vec<u32> = cur_poly[i..=j].to_vec();
+        let mut sub2: Vec<u32> = Vec::with_capacity(k - (j - i) + 2);
+        sub2.extend_from_slice(&cur_poly[j..]);
+        sub2.extend_from_slice(&cur_poly[..=i]);
+        // Push sub2 first so sub1 pops first, matching the original recursive evaluation order.
+        work_stack.push(sub2);
+        work_stack.push(sub1);
     }
-    let sub1: Vec<u32> = poly[i..=j].to_vec();
-    let mut sub2: Vec<u32> = Vec::with_capacity(k - (j - i) + 2);
-    sub2.extend_from_slice(&poly[j..]);
-    sub2.extend_from_slice(&poly[..=i]);
-    triangulate_plc_polygon_rec(
-        t_orig, &sub1, pts, n_unit, area_eps, dt_edges, out_tris, new_chords,
-    );
-    triangulate_plc_polygon_rec(
-        t_orig, &sub2, pts, n_unit, area_eps, dt_edges, out_tris, new_chords,
-    );
 }
 
 fn reconstruct_plc_tris_from_chains(
@@ -6643,6 +6649,80 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
             if !changed {
                 break;
             }
+        }
+    }
+
+    // Peel ultra-flat boundary sliver tets (e.g. `q < 1e-8` from ULP non-planarity across curved sweep caps)
+    // whose exposed outer faces belong to the same exterior boundary surface and whose inner faces stay inside
+    // the same region, promoting those inner faces to carry the peeled boundary label.
+    loop {
+        let mut peeled_any = false;
+        for ti in 0..dt.tets.len() {
+            let t = dt.tets[ti];
+            if !t.alive || t.v.iter().any(|&v| Delaunay3::is_super(v)) {
+                continue;
+            }
+            let reg = tet_tag[ti];
+            if reg == VOID_TAG || reg == UNSET_TAG {
+                continue;
+            }
+            if tet_mean_ratio(&dt.pts, t.v) >= 1e-8 {
+                continue;
+            }
+            let mut ext_template: Option<PlcTri3> = None;
+            let mut n_ext = 0usize;
+            let mut int_fks: Vec<([u32; 3], [u32; 3])> = Vec::with_capacity(2);
+            let mut safe = true;
+            for k in 0..4 {
+                let f = OUTWARD_FACE[k];
+                let raw = [t.v[f[0]], t.v[f[1]], t.v[f[2]]];
+                let fk = sorted_face(raw[0], raw[1], raw[2]);
+                let nb = t.nb[k];
+                let is_ext = nb == NONE
+                    || !dt.tets[nb as usize].alive
+                    || tet_tag[nb as usize] == VOID_TAG
+                    || tet_tag[nb as usize] == UNSET_TAG;
+                if is_ext {
+                    n_ext += 1;
+                    if let Some(&pm) = plc_face_map.get(&fk) {
+                        if pm.is_sheet {
+                            safe = false;
+                            break;
+                        }
+                        if ext_template.is_none() {
+                            ext_template = Some(pm);
+                        }
+                    }
+                } else {
+                    if tet_tag[nb as usize] != reg || plc_face_map.contains_key(&fk) {
+                        safe = false;
+                        break;
+                    }
+                    int_fks.push((fk, raw));
+                }
+            }
+            if !safe || n_ext < 2 || int_fks.is_empty() {
+                continue;
+            }
+            if let Some(tmpl) = ext_template {
+                for (fk, raw) in int_fks {
+                    plc_face_map.insert(
+                        fk,
+                        PlcTri3 {
+                            v: raw,
+                            region_pos: Some(reg),
+                            region_neg: None,
+                            is_sheet: false,
+                            ..tmpl
+                        },
+                    );
+                }
+            }
+            tet_tag[ti] = VOID_TAG;
+            peeled_any = true;
+        }
+        if !peeled_any {
+            break;
         }
     }
 

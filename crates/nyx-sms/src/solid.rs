@@ -1210,6 +1210,41 @@ fn accum_waveguide_geo_stiff_qp(
     }
 }
 
+/// Clones `spec` into an unstressed static problem with PML materials and BCs stripped for prestress equilibrium.
+pub(crate) fn prestress_static_spec(spec: &Problem, study: Study) -> Problem {
+    let mut s = spec.clone();
+    s.study = study;
+    s.prestress = false;
+    s.materials.pml.clear();
+    s.bcs.retain(|b| !matches!(b.kind, BcKind::LowReflecting));
+    s
+}
+
+/// Inserts zero Dirichlet constraints across `0..comps` components for `extra_nodes`, keeping `(fixed, vals)` sorted.
+pub(crate) fn merge_zero_fixed_nodes(
+    fixed: &mut Vec<usize>,
+    vals: &mut Vec<f64>,
+    extra_nodes: &[usize],
+    comps: usize,
+    n1: usize,
+) {
+    if extra_nodes.is_empty() {
+        return;
+    }
+    let mut map: BTreeMap<usize, f64> = fixed.iter().copied().zip(vals.iter().copied()).collect();
+    for &node in extra_nodes {
+        for comp in 0..comps {
+            map.entry(comp * n1 + node).or_insert(0.0);
+        }
+    }
+    fixed.clear();
+    vals.clear();
+    for (dof, v) in map {
+        fixed.push(dof);
+        vals.push(v);
+    }
+}
+
 /// Computes the 2D static prestress state and assembles the 3-component Hermitian waveguide
 /// geometric stiffness matrix `K_sigma` (`3*n1 x 3*n1`) for displacement `u(x, z) exp(-i q y)`.
 pub(crate) fn assemble_waveguide_prestress_simplex(
@@ -1217,16 +1252,16 @@ pub(crate) fn assemble_waveguide_prestress_simplex(
     spec: &Problem,
     q_wv: f64,
     pml_cells: &[bool],
+    pml_clamped: &[usize],
 ) -> Result<(CCsr, f64), String> {
     if mesh.dim != 2 {
         return Err("waveguide prestress requires a 2D mesh".into());
     }
     let order = spec.order;
-    let mut static_spec = spec.clone();
-    static_spec.study = Study::Static;
-    static_spec.prestress = false;
-    let st = setup_with_source::<2, UniformSource>(mesh, &static_spec, &UniformSource)?;
+    let static_spec = prestress_static_spec(spec, Study::Static);
+    let mut st = setup_with_source::<2, UniformSource>(mesh, &static_spec, &UniformSource)?;
     let n1 = st.n1;
+    merge_zero_fixed_nodes(&mut st.fixed, &mut st.vals, pml_clamped, 2, n1);
     let thk = spec.thickness;
     let k_stat = assemble_solid(mesh, &st.c6, order, spec.plane, thk);
     let sigma_res: Vec<M3> = spec
@@ -1235,7 +1270,7 @@ pub(crate) fn assemble_waveguide_prestress_simplex(
         .iter()
         .map(|s| femcore::section::plane_tensor(s, 2))
         .collect();
-    let has_load = spec.bcs.iter().any(|b| b.kind.is_load());
+    let has_load = static_spec.bcs.iter().any(|b| b.kind.is_load());
     let has_thermal = spec.thermal.is_some();
     let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
     let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
@@ -1305,24 +1340,25 @@ pub(crate) fn assemble_waveguide_prestress_mixed(
     spec: &Problem,
     q_wv: f64,
     pml_cells: &[bool],
+    pml_clamped: &[usize],
 ) -> Result<(CCsr, f64), String> {
     if mixed.dim != 2 {
         return Err("waveguide prestress requires a 2D mesh".into());
     }
     let order = spec.order;
-    let mut static_spec = spec.clone();
-    static_spec.study = Study::Static;
-    static_spec.prestress = false;
+    let static_spec = prestress_static_spec(spec, Study::Static);
     let ie_domains = ResolvedIeDomains::default();
-    let st = setup_mixed_with_source::<2, UniformSource>(mixed, dof_map, &static_spec, &ie_domains, &UniformSource)?;
+    let mut st =
+        setup_mixed_with_source::<2, UniformSource>(mixed, dof_map, &static_spec, &ie_domains, &UniformSource)?;
     let n1 = st.n1;
+    merge_zero_fixed_nodes(&mut st.fixed, &mut st.vals, pml_clamped, 2, n1);
     let thk = spec.thickness;
     let k_stat = assemble_solid_mixed_with_ie(mixed, dof_map, &st.c6, spec.plane, thk, &ie_domains, &spec.inactive);
     let sigma_res: Vec<M3> = mixed_cell_tensor(&spec.materials, mixed, TensorKind::ResidualStress, Some(0.0))?
         .iter()
         .map(|s| femcore::section::plane_tensor(s, 2))
         .collect();
-    let has_load = spec.bcs.iter().any(|b| b.kind.is_load());
+    let has_load = static_spec.bcs.iter().any(|b| b.kind.is_load());
     let has_thermal = spec.thermal.is_some();
     let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
     let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
@@ -2635,6 +2671,7 @@ fn assemble_geometric_stiffness_from_state(
     plane: Plane,
     thickness: f64,
     inactive: &[i32],
+    pml_cells: Option<&[bool]>,
 ) -> (Csr, f64) {
     let d = mesh.dim;
     let deg = if order == 1 { 1 } else { 3 * order - 2 };
@@ -2664,7 +2701,7 @@ fn assemble_geometric_stiffness_from_state(
         nc,
         max_nb,
         |c| &flat[ptrs[c]..ptrs[c + 1]],
-        |c| !inactive.contains(&mesh.cell_labels[c]),
+        |c| !inactive.contains(&mesh.cell_labels[c]) && !pml_cells.is_some_and(|p| p[c]),
         || Scratch { dofs: Vec::new(), grad: vec![0.0; nloc * d], grad_u: vec![0.0; d * d] },
         |c, [ke], s| {
             mesh.cell_dofs(c, order, &mut s.dofs);
@@ -2696,7 +2733,7 @@ fn assemble_geometric_stiffness_from_state(
         let mut grad = vec![0.0; nloc * d];
         let mut grad_u = vec![0.0; d * d];
         for c in c0..c1 {
-            if inactive.contains(&mesh.cell_labels[c]) {
+            if inactive.contains(&mesh.cell_labels[c]) || pml_cells.is_some_and(|p| p[c]) {
                 out.push(0.0);
                 continue;
             }
@@ -2739,6 +2776,7 @@ fn assemble_geometric_stiffness_mixed_from_state(
     plane: Plane,
     thickness: f64,
     inactive: &[i32],
+    pml_cells: Option<&[bool]>,
 ) -> (Csr, f64) {
     let d = mixed.dim;
     let space = dof_map.space;
@@ -2765,7 +2803,7 @@ fn assemble_geometric_stiffness_mixed_from_state(
         nc,
         max_nb,
         |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
-        |ci| !inactive.contains(&mixed.cell_labels[ci]),
+        |ci| !inactive.contains(&mixed.cell_labels[ci]) && !pml_cells.is_some_and(|p| p[ci]),
         || Scratch {
             vals: Vec::new(),
             dxi: Vec::new(),
@@ -2817,7 +2855,7 @@ fn assemble_geometric_stiffness_mixed_from_state(
         let mut grad = Vec::new();
         let mut grad_u = vec![0.0; d * d];
         for ci in c0..c1 {
-            if inactive.contains(&mixed.cell_labels[ci]) {
+            if inactive.contains(&mixed.cell_labels[ci]) || pml_cells.is_some_and(|p| p[ci]) {
                 out.push(0.0);
                 continue;
             }
@@ -2859,6 +2897,155 @@ fn assemble_geometric_stiffness_mixed_from_state(
     let max_vm = cell_vm.into_iter().fold(0.0_f64, f64::max);
     let blocks: Vec<&Csr> = (0..d).map(|_| &k1).collect();
     (Csr::block_diag(&blocks), max_vm)
+}
+
+fn assemble_eigen_prestress_simplex_dim<const D: usize>(
+    mesh: &Discretisation,
+    spec: &Problem,
+    pml_cells: &[bool],
+    pml_clamped: &[usize],
+) -> Result<(Csr, f64), String> {
+    let static_spec = prestress_static_spec(spec, Study::Static);
+    let mut st = setup_with_source::<D, UniformSource>(mesh, &static_spec, &UniformSource)?;
+    let n1 = st.n1;
+    let d = st.d;
+    let n = d * n1;
+    merge_zero_fixed_nodes(&mut st.fixed, &mut st.vals, pml_clamped, d, n1);
+    let order = static_spec.order;
+    let thk = static_spec.thickness;
+    let sigma_res: Vec<M3> = static_spec
+        .materials
+        .cell_tensor_skipping(mesh, TensorKind::ResidualStress, Some(0.0), &static_spec.inactive)?
+        .iter()
+        .map(|s| femcore::section::plane_tensor(s, d))
+        .collect();
+    let has_load = static_spec.bcs.iter().any(|b| b.kind.is_load());
+    let has_thermal = static_spec.thermal.is_some();
+    let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
+    let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
+    let (u0, thermal0) = if has_load || has_thermal || has_nonzero_dirichlet || (has_res && !st.fixed.is_empty()) {
+        let k_stat = assemble_solid(mesh, &st.c6, order, static_spec.plane, thk);
+        let mut asm0 =
+            assemble_static_with_source::<D, UniformSource>(mesh, &static_spec, &st, k_stat, &UniformSource)?;
+        if has_res {
+            let f_res = residual_stress_load(mesh, &sigma_res, order, thk, &static_spec.inactive);
+            asm0.f.iter_mut().zip(&f_res).for_each(|(a, b)| *a += b);
+        }
+        let mut direct_spec = static_spec.clone();
+        direct_spec.solver = LinearSolver::Direct;
+        let (u0, _, _) = solve_static_checked(mesh, &direct_spec, &st, &asm0)?;
+        (u0, asm0.thermal)
+    } else {
+        (vec![0.0; n], None)
+    };
+    Ok(assemble_geometric_stiffness_from_state(
+        mesh,
+        order,
+        &st,
+        thermal0.as_ref(),
+        &sigma_res,
+        &u0,
+        static_spec.plane,
+        thk,
+        &static_spec.inactive,
+        Some(pml_cells),
+    ))
+}
+
+pub(crate) fn assemble_eigen_prestress_simplex(
+    mesh: &Discretisation,
+    spec: &Problem,
+    pml_cells: &[bool],
+    pml_clamped: &[usize],
+) -> Result<(Csr, f64), String> {
+    match mesh.dim {
+        2 => assemble_eigen_prestress_simplex_dim::<2>(mesh, spec, pml_cells, pml_clamped),
+        3 => assemble_eigen_prestress_simplex_dim::<3>(mesh, spec, pml_cells, pml_clamped),
+        d => Err(format!("unsupported dimension {d} for prestressed eigenfrequency PML solve")),
+    }
+}
+
+fn assemble_eigen_prestress_mixed_dim<const D: usize>(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    spec: &Problem,
+    pml_cells: &[bool],
+    pml_clamped: &[usize],
+) -> Result<(Csr, f64), String> {
+    let static_spec = prestress_static_spec(spec, Study::Static);
+    let ie_domains = ResolvedIeDomains::default();
+    let mut st =
+        setup_mixed_with_source::<D, UniformSource>(mixed, dof_map, &static_spec, &ie_domains, &UniformSource)?;
+    let n1 = st.n1;
+    let d = st.d;
+    let n = d * n1;
+    merge_zero_fixed_nodes(&mut st.fixed, &mut st.vals, pml_clamped, d, n1);
+    let thk = static_spec.thickness;
+    let c6_table = domain_plane_stiffness_table(&static_spec.materials, &mixed.cell_labels, d, &static_spec.inactive)?;
+    let sigma_res: Vec<M3> = mixed_cell_tensor(&static_spec.materials, mixed, TensorKind::ResidualStress, Some(0.0))?
+        .iter()
+        .map(|s| femcore::section::plane_tensor(s, d))
+        .collect();
+    let has_load = static_spec.bcs.iter().any(|b| b.kind.is_load());
+    let has_thermal = static_spec.thermal.is_some();
+    let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
+    let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
+    let (u0, thermal0) = if has_load || has_thermal || has_nonzero_dirichlet || (has_res && !st.fixed.is_empty()) {
+        let k_stat = assemble_solid_mixed_with_ie_ref(
+            mixed,
+            dof_map,
+            CellRef::Domain(&c6_table),
+            static_spec.plane,
+            thk,
+            &ie_domains,
+            &static_spec.inactive,
+        );
+        let mut asm0 = assemble_static_mixed_with_source::<D, UniformSource>(
+            mixed,
+            dof_map,
+            &static_spec,
+            &st,
+            &ie_domains,
+            k_stat,
+            &UniformSource,
+        )?;
+        if has_res {
+            let f_res = residual_stress_load_mixed(mixed, dof_map, &sigma_res, thk, &static_spec.inactive);
+            asm0.f.iter_mut().zip(&f_res).for_each(|(a, b)| *a += b);
+        }
+        let mut direct_spec = static_spec.clone();
+        direct_spec.solver = LinearSolver::Direct;
+        let (u0, _, _) = solve_static_mixed(mixed, dof_map, &direct_spec, &st, &ie_domains, &asm0)?;
+        (u0, asm0.thermal)
+    } else {
+        (vec![0.0; n], None)
+    };
+    Ok(assemble_geometric_stiffness_mixed_from_state(
+        mixed,
+        dof_map,
+        CellRef::Domain(&c6_table),
+        thermal0.as_ref(),
+        &sigma_res,
+        &u0,
+        static_spec.plane,
+        thk,
+        &static_spec.inactive,
+        Some(pml_cells),
+    ))
+}
+
+pub(crate) fn assemble_eigen_prestress_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    spec: &Problem,
+    pml_cells: &[bool],
+    pml_clamped: &[usize],
+) -> Result<(Csr, f64), String> {
+    match mixed.dim {
+        2 => assemble_eigen_prestress_mixed_dim::<2>(mixed, dof_map, spec, pml_cells, pml_clamped),
+        3 => assemble_eigen_prestress_mixed_dim::<3>(mixed, dof_map, spec, pml_cells, pml_clamped),
+        d => Err(format!("unsupported dimension {d} for prestressed eigenfrequency PML solve")),
+    }
 }
 
 /// Residual-stress load contribution `-int B^T sigma_res h dOmega` (negated for static equilibrium RHS).
@@ -5811,9 +5998,6 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
     let spec = maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
     let order = spec.order;
     if spec.materials.has_pml() {
-        if spec.prestress {
-            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
-        }
         return match spec.study {
             Study::Eigenfrequency { .. } => crate::pml::solve_solid_pml_mixed(raw_mesh, mixed, spec),
             Study::AxisymmetricEigenfrequency { .. } => {
@@ -5980,6 +6164,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     spec.plane,
                     thk,
                     &spec.inactive,
+                    None,
                 );
                 let k_el = k.clone();
                 k = k.add_scaled(&k_sigma, 1.0);
@@ -6238,9 +6423,6 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
     let spec = maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
     let order = spec.order;
     if spec.materials.has_pml() {
-        if spec.prestress {
-            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
-        }
         return match spec.study {
             Study::Eigenfrequency { .. } => crate::pml::solve_solid_pml(mesh, spec),
             Study::AxisymmetricEigenfrequency { .. } => crate::cross_section::solve_axisymmetric(mesh, spec),
@@ -6374,6 +6556,7 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     spec.plane,
                     thk,
                     &spec.inactive,
+                    None,
                 );
                 let k_el = k.clone();
                 k = k.add_scaled(&k_sigma, 1.0);

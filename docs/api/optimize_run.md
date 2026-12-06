@@ -30,8 +30,8 @@ Optimizes CAD geometry parameters, scalar material properties, EME propagation s
 | `params[].beta` | number | no |  | Heaviside tanh projection sharpness beta (>= 0, default 1.0) |
 | `params[].densities` | list of number | no |  | optional explicit per-cell raw densities in [0, 1] |
 | `params[].domain` | text | no |  | design region name or pattern (for topology_density) |
-| `params[].eta` | number | no |  | Heaviside projection threshold eta in [0, 1] (default 0.5) |
-| `params[].filter_radius` | number | no |  | unstructured Helmholtz PDE filter radius l_f in metres (>= 0, default 0) |
+| `params[].eta` | number | no |  | Heaviside projection threshold eta in [0, 1] (default 0.5); volume_fraction constraints and compliance integrate the projected physical density |
+| `params[].filter_radius` | number | no |  | unstructured Helmholtz PDE filter length scale l_f in metres (>= 0, default 0; equivalent cone-filter radius is R = 2*sqrt(3)*l_f) |
 | `params[].initial_density` | number | no |  | uniform initial raw density in [0, 1] when densities is omitted |
 | `params[].kind` | text: `param_var`, `material_scalar`, `eme_segment_length`, `topology_density` | yes |  | design parameter category |
 | `params[].max` | number | no |  | optional upper box bound |

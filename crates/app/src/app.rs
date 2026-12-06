@@ -2519,7 +2519,7 @@ impl App {
     /// switching the physics on show never repaints the model.
     pub fn region_paint(&self, view: &nyx_engine::facade::ViewMesh) -> crate::regions::Paint {
         use crate::regions::{assign, assign_with_pml, keys_by_material};
-        use nyx_engine::facade::physics::{LabelResolver, MaterialAssign};
+        use nyx_engine::facade::physics::LabelResolver;
         use std::collections::BTreeMap;
         if view.dim == 3 {
             let labels = if view.boundary_labels.is_empty() {
@@ -2546,11 +2546,7 @@ impl App {
         if let Some(model) = self.doc.model.as_ref() {
             for spec in &self.engine.project().physics {
                 for (region, m) in &spec.materials {
-                    let material = match m {
-                        MaterialAssign::Named(n) => Some(n.clone()),
-                        MaterialAssign::Oriented { material, .. } => Some(material.clone()),
-                        MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => None,
-                    };
+                    let material = m.library_name().map(str::to_string);
                     let entry = materials.entry(region.clone()).or_insert(None);
                     if entry.is_none() {
                         *entry = material;

@@ -589,6 +589,11 @@ impl Sheet2dBc {
         self.inline_sigma_uv.is_none() && self.sheet.is_non_symmetric()
     }
 
+    /// Whether this 2D sheet's conductivity tensor varies with frequency $\omega$.
+    pub fn is_frequency_dependent(&self) -> bool {
+        self.inline_sigma_uv.is_none() && self.sheet.is_frequency_dependent()
+    }
+
     /// True when the Hermitian part $\frac{1}{2}(\boldsymbol{\sigma}_{2\text{D}} + \boldsymbol{\sigma}_{2\text{D}}^H)$ is non-zero
     /// (or electrostatic gating $C_{\text{ox}} > 0$ can activate conductive loss).
     pub fn has_loss(&self, freq_hz: f64) -> bool {
@@ -684,7 +689,11 @@ impl ThermoOpticDomain {
     /// Evaluates global-frame `(eps_re, eps_im_loss)` at `temp_k` (K).
     pub fn eval_at(&self, temp_k: f64) -> Result<Option<(femcore::material::M3, femcore::material::M3)>, String> {
         let tk = Some(temp_k);
-        if let (Some(_), Some(lam)) = (&self.spec.optical, self.wavelength_m.filter(|&l| l <= 3e-4)) {
+        let has_em_section = self.spec.dielectric.is_some()
+            || self.spec.electrical.permittivity.is_some()
+            || self.spec.electrical.conductivity.is_some();
+        if let (Some(_), Some(lam)) = (&self.spec.optical, self.wavelength_m.filter(|&l| l <= 3e-4 || !has_em_section))
+        {
             let eps_g = self.spec.optical_permittivity(lam, tk, self.euler_deg).map_err(|e| e.to_string())?;
             let re = [
                 [eps_g[0][0].re, eps_g[0][1].re, eps_g[0][2].re],
@@ -1920,6 +1929,26 @@ fn normal_conductor_from_inline_spec<'a>(
             Some(_) => Err(Error::invalid(format!("surface_impedance ('{mat_key}'): '{prop_name}' must be a scalar"))),
         }
     };
+    let read_tensor_props =
+        |map: &std::collections::BTreeMap<String, PropValue>| -> Result<(Option<f64>, Option<f64>), Error> {
+            let sig = read_scalar(map.get("sigma").or_else(|| map.get("sigma_dc")), "sigma")?;
+            if let Some(s) = sig {
+                if !s.is_finite() || s <= 0.0 {
+                    return Err(Error::invalid(format!(
+                        "surface_impedance ('{mat_key}'): bulk conductivity must be positive (got {s})"
+                    )));
+                }
+            }
+            let mu = read_scalar(map.get("mu_r"), "mu_r")?;
+            if let Some(m) = mu {
+                if !m.is_finite() || m <= 0.0 {
+                    return Err(Error::invalid(format!(
+                        "surface_impedance ('{mat_key}'): mu_r must be positive (got {m})"
+                    )));
+                }
+            }
+            Ok((sig, mu))
+        };
     match a {
         MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. } => Ok((None, None, Some(n.as_str()))),
         MaterialAssign::Props(map) => {
@@ -1942,23 +1971,12 @@ fn normal_conductor_from_inline_spec<'a>(
             Ok((sig, mu, None))
         }
         MaterialAssign::PropsTensor(map) => {
-            let sig = read_scalar(map.get("sigma").or_else(|| map.get("sigma_dc")), "sigma")?;
-            if let Some(s) = sig {
-                if !s.is_finite() || s <= 0.0 {
-                    return Err(Error::invalid(format!(
-                        "surface_impedance ('{mat_key}'): bulk conductivity must be positive (got {s})"
-                    )));
-                }
-            }
-            let mu = read_scalar(map.get("mu_r"), "mu_r")?;
-            if let Some(m) = mu {
-                if !m.is_finite() || m <= 0.0 {
-                    return Err(Error::invalid(format!(
-                        "surface_impedance ('{mat_key}'): mu_r must be positive (got {m})"
-                    )));
-                }
-            }
+            let (sig, mu) = read_tensor_props(map)?;
             Ok((sig, mu, None))
+        }
+        MaterialAssign::Override { material, overrides, .. } => {
+            let (sig, mu) = read_tensor_props(overrides)?;
+            Ok((sig, mu, Some(material.as_str())))
         }
     }
 }
@@ -2420,21 +2438,24 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let mut domain_dispersions: BTreeMap<i32, crate::qnm::DomainDispersion> = BTreeMap::new();
     if let Some(lib) = ctx_eff.library.as_ref() {
         for (region, assign) in &spec.materials {
-            let (name, euler) = match assign {
-                MaterialAssign::Named(n) => (n.as_str(), [0.0; 3]),
-                MaterialAssign::Oriented { material, euler_deg } => (material.as_str(), *euler_deg),
-                _ => continue,
-            };
+            let Some((name, euler)) = assign.library_ref() else { continue };
+            let overrides = assign.inline_overrides();
+            let overrides_eps = overrides.is_some_and(|o| o.contains_key("eps_r"));
+            let overrides_loss = overrides.is_some_and(|o| {
+                o.contains_key("eps_r_im") || o.contains_key("loss_tangent") || o.contains_key("tan_delta")
+            });
             let labels = ctx_eff.resolver.domains(region)?;
             let mat = lib.require(name).map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
-            if let Some(opt) = mat.optical.as_ref() {
-                if let Some(dd) = crate::qnm::DomainDispersion::from_optical(opt, euler) {
-                    for &l in &labels {
-                        domain_dispersions.insert(l, dd.clone());
+            if !overrides_eps {
+                if let Some(opt) = mat.optical.as_ref() {
+                    if let Some(dd) = crate::qnm::DomainDispersion::from_optical(opt, euler) {
+                        for &l in &labels {
+                            domain_dispersions.insert(l, dd.clone());
+                        }
                     }
                 }
             }
-            if mat.optical.is_some() || mat.dielectric.is_some() {
+            if !overrides_eps && !overrides_loss && (mat.optical.is_some() || mat.dielectric.is_some()) {
                 let td = ThermoOpticDomain {
                     spec: std::sync::Arc::new(mat.clone()),
                     euler_deg: euler,
@@ -2445,21 +2466,28 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     thermo_optic_domains.insert(l, td.clone());
                 }
             }
-            if let (Some(opt), Some(lambda_m)) = (mat.optical.as_ref(), ctx_eff.wavelength.filter(|&lam| lam <= 3e-4)) {
-                let mut diag = [0.0_f64; 3];
-                for (axis, slot) in diag.iter_mut().enumerate() {
-                    let (n, k, dn_dlam, dk_dlam) = opt
-                        .nk(axis, lambda_m, temp_k)
-                        .map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
-                    let n_tilde = femcore::linalg::csr::c(n, -k);
-                    let dn_tilde = femcore::linalg::csr::c(dn_dlam, -dk_dlam);
-                    let d_om = n_tilde * n_tilde - n_tilde * dn_tilde * (2.0 * lambda_m);
-                    *slot = d_om.re;
-                }
-                let cryst = [[diag[0], 0.0, 0.0], [0.0, diag[1], 0.0], [0.0, 0.0, diag[2]]];
-                let glob = femcore::material::rotate_tensor(&cryst, &femcore::material::rotation(euler));
-                for &l in &labels {
-                    d_omega_eps.insert(l, glob);
+            let has_em_section = mat.dielectric.is_some()
+                || mat.electrical.permittivity.is_some()
+                || mat.electrical.conductivity.is_some();
+            if !overrides_eps {
+                if let (Some(opt), Some(lambda_m)) =
+                    (mat.optical.as_ref(), ctx_eff.wavelength.filter(|&lam| lam <= 3e-4 || !has_em_section))
+                {
+                    let mut diag = [0.0_f64; 3];
+                    for (axis, slot) in diag.iter_mut().enumerate() {
+                        let (n, k, dn_dlam, dk_dlam) = opt
+                            .nk(axis, lambda_m, temp_k)
+                            .map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
+                        let n_tilde = femcore::linalg::csr::c(n, -k);
+                        let dn_tilde = femcore::linalg::csr::c(dn_dlam, -dk_dlam);
+                        let d_om = n_tilde * n_tilde - n_tilde * dn_tilde * (2.0 * lambda_m);
+                        *slot = d_om.re;
+                    }
+                    let cryst = [[diag[0], 0.0, 0.0], [0.0, diag[1], 0.0], [0.0, 0.0, diag[2]]];
+                    let glob = femcore::material::rotate_tensor(&cryst, &femcore::material::rotation(euler));
+                    for &l in &labels {
+                        d_omega_eps.insert(l, glob);
+                    }
                 }
             }
         }
@@ -3166,7 +3194,13 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 if f_ref_given < 0.0 {
                     return Err(Error::invalid(format!("sheet_2d: f_ref must be >= 0 (got {f_ref_given})")));
                 }
-                let f_ref = if f_ref_given > 0.0 { f_ref_given } else { study.reference_freq() };
+                let f_ref = if f_ref_given > 0.0 {
+                    f_ref_given
+                } else if matches!(study, Study::Driven { .. }) {
+                    0.0
+                } else {
+                    study.reference_freq()
+                };
 
                 let interface_domains = parse_interface_domains(&bc_spec.on, ctx_eff.resolver);
                 sheet_2d.push(Sheet2dBc {

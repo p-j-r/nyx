@@ -1462,7 +1462,6 @@ pub(crate) fn detect_sheet_perimeter_3d(
         }
     }
     let sub_span_xy = if has_sub_cells { (sub_hi[0] - sub_lo[0]).max(sub_hi[1] - sub_lo[1]).max(1e-30) } else { span };
-    let sub_z_span = if has_sub_cells { (sub_hi[2] - sub_lo[2]).max(1e-30) } else { span };
     let sub_tol = 1e-6 * sub_span_xy.max(span);
     let is_on_sub_xy_outer = |vs: &[u32]| -> bool {
         has_sub_cells
@@ -1487,22 +1486,10 @@ pub(crate) fn detect_sheet_perimeter_3d(
             }
             let (n_hat, area) = face_normal_area(disc, vs);
             if area > 0.0 && n_hat[2].abs() < 0.99 {
-                let mut z_min_f = f64::INFINITY;
-                let mut z_max_f = f64::NEG_INFINITY;
-                for &vi in vs {
-                    let z = pt3(disc, vi)[2];
-                    z_min_f = z_min_f.min(z);
-                    z_max_f = z_max_f.max(z);
-                }
-                let dz_facet = z_max_f - z_min_f;
-                if !has_sub_cells || (dz_facet < 0.25 * sub_z_span && z_min_f > sub_lo[2] + 0.5 * sub_z_span) {
-                    has_vertical_sa_trench = true;
-                    for_each_face_edge(vs, |e| {
-                        vertical_sa_trench_edges.insert(e);
-                    });
-                } else {
-                    continue;
-                }
+                has_vertical_sa_trench = true;
+                for_each_face_edge(vs, |e| {
+                    vertical_sa_trench_edges.insert(e);
+                });
             }
             sa_faces.push((key, face));
         }
@@ -1897,7 +1884,11 @@ impl PreparedTls3d {
 
         let mut conv = json!({
             "dim": 3,
-            "mode": "matched_asymptotic_edge_tube_3d",
+            "mode": if self.has_resolved_3d_step {
+                "resolved_3d_interface_integral"
+            } else {
+                "matched_asymptotic_edge_tube_3d"
+            },
             "d_film_m": d_film,
             "r0_m": self.r0,
             "h_edge_mean_m": self.h_edge_mean_m,

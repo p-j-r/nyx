@@ -369,7 +369,13 @@ pub fn compute_3d_heat_source_simplex_ext(
             seen_sh.extend(seen_ibc);
             seen_sh.extend(pert_set);
             for bc in sheet_2d {
-                let f_eval = if bc.f_ref > 0.0 { bc.f_ref } else { freq_hz.max(f_ibc_default) };
+                let f_eval = if bc.f_ref > 0.0 {
+                    bc.f_ref
+                } else if freq_hz > 0.0 {
+                    freq_hz
+                } else {
+                    f_ibc_default
+                };
                 for f in 0..mesh.n_facets() {
                     if !bc.labels.contains(&mesh.facet_labels[f]) {
                         continue;
@@ -719,7 +725,8 @@ pub fn compute_3d_heat_source_mixed_ext(
                     continue;
                 };
                 let ftype = mixed.facet_type(f);
-                let frule = facet_rule_mixed(ftype, 4);
+                let fdeg = crate::mixed_ops::mixed_cell_quad_degree(mixed, mc, iso.curved, false);
+                let frule = facet_rule_mixed(ftype, fdeg);
                 let cdofs = ned.cell_dofs(mc);
                 let nb = cdofs.len();
                 let mut p_f = 0.0_f64;
@@ -757,7 +764,13 @@ pub fn compute_3d_heat_source_mixed_ext(
             }
         }
         for bc in sheet_2d {
-            let f_eval = if bc.f_ref > 0.0 { bc.f_ref } else { freq_hz.max(f_ibc_default) };
+            let f_eval = if bc.f_ref > 0.0 {
+                bc.f_ref
+            } else if freq_hz > 0.0 {
+                freq_hz
+            } else {
+                f_ibc_default
+            };
             for f in 0..mixed.n_facets() {
                 if !bc.labels.contains(&mixed.facet_labels[f]) {
                     continue;
@@ -777,7 +790,8 @@ pub fn compute_3d_heat_source_mixed_ext(
                     continue;
                 };
                 let ftype = mixed.facet_type(f);
-                let frule = facet_rule_mixed(ftype, 4);
+                let fdeg = crate::mixed_ops::mixed_cell_quad_degree(mixed, mc, iso.curved, false);
+                let frule = facet_rule_mixed(ftype, fdeg);
                 let cdofs = ned.cell_dofs(mc);
                 let nb = cdofs.len();
                 let mut p_f = 0.0_f64;

@@ -156,11 +156,12 @@ pub fn resolve_materials_with_merged_library(
     for spec in &project.physics {
         for (region, assign) in &spec.materials {
             match assign {
-                MaterialAssign::Named(name) => {
+                MaterialAssign::Named(name) | MaterialAssign::Oriented { material: name, .. } => {
                     named_refs.insert(name.clone());
                 }
-                MaterialAssign::Oriented { material, .. } => {
+                MaterialAssign::Override { material, .. } => {
                     named_refs.insert(material.clone());
+                    out.insert(format!("inline:{}:{region}", spec.physics), inline_entry(assign));
                 }
                 MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => {
                     out.insert(format!("inline:{}:{region}", spec.physics), inline_entry(assign));
@@ -240,7 +241,10 @@ pub fn check_material_drift(
     let mut inline_now: BTreeMap<String, MaterialProvenance> = BTreeMap::new();
     for spec in &project.physics {
         for (region, assign) in &spec.materials {
-            if matches!(assign, MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_)) {
+            if matches!(
+                assign,
+                MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) | MaterialAssign::Override { .. }
+            ) {
                 inline_now.insert(format!("inline:{}:{region}", spec.physics), inline_entry(assign));
             }
         }

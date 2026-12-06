@@ -1009,3 +1009,82 @@ fn h2_4_h1_1_h1_2_polarization_x_variation_and_parity() {
     let has_mixed = (0..r_asym.solutions.len()).any(|i| scalar_text(&r_asym, &format!("parity {}", i + 1)) == "mixed");
     assert!(has_mixed, "asymmetric ridge-on-slab must yield 'mixed' vertical parity");
 }
+
+#[test]
+fn repro_c2_1_arc_sweep_sms_static() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest};
+    use geom::model::SpineSeg;
+
+    for (angle_deg, end_pt) in [
+        (90.0_f64, (0.0, 1.0, 0.0)),
+        (45.0_f64, (std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2, 0.0)),
+    ] {
+        let mut m = Model::new_3d();
+        let prof = m.circle("prof", (0.0, 0.0), 0.05);
+        let ring =
+            m.sweep("ring", prof, vec![SpineSeg::arc((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), angle_deg)]);
+        m.overlay(&[("ring", ring)]);
+        let req = MeshRequest { h: 0.03, ..MeshRequest::default() };
+        let (ex_mesh, labels, ..) = mesh_request_native(&m.list, &req).expect("C2-1 arc sweep mesh");
+
+        let start_id = labels
+            .boundaries
+            .iter()
+            .find(|b| b.name == "ring.start")
+            .unwrap_or_else(|| panic!("missing ring.start in {:?}", labels.boundaries))
+            .id;
+        let end_id = labels
+            .boundaries
+            .iter()
+            .find(|b| b.name == "ring.end")
+            .unwrap_or_else(|| panic!("missing ring.end in {:?}", labels.boundaries))
+            .id;
+        let _ = end_pt;
+
+        for order in [1usize, 2usize] {
+            let mut p = Problem::new(Study::Static, order);
+            p.materials.set(1, "E", 100e9);
+            p.materials.set(1, "nu", 0.3);
+            p.bcs = vec![
+                Bc { labels: vec![start_id], kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } },
+                Bc { labels: vec![end_id], kind: BcKind::Load([0.0, 0.0, -1.0e5]) },
+            ];
+            let res = run(&ex_mesh, &p, &femcore::progress::Progress::new())
+                .unwrap_or_else(|e| panic!("C2-1 P{order} static sms on angle={angle_deg} Arc sweep: {e}"));
+            let sol = &res.solutions[0];
+            let umax = sol.field("u").unwrap().values.iter().fold(0.0_f64, |a, &x| a.max(x.abs()));
+            assert!(
+                umax.is_finite() && umax > 1e-6,
+                "C2-1 angle={angle_deg} P{order} Arc sweep gave degenerate umax={umax:e}"
+            );
+            if order == 2 && (angle_deg - 90.0).abs() < 1e-6 {
+                // Cross-check against identical CubicBezier quarter circle within 2%
+                let mut m_bez = Model::new_3d();
+                let p_bez = m_bez.circle("prof", (0.0, 0.0), 0.05);
+                let kappa = 4.0 * (2.0_f64.sqrt() - 1.0) / 3.0;
+                let r_bez = m_bez.sweep(
+                    "ring",
+                    p_bez,
+                    vec![SpineSeg::cubic((1.0, 0.0, 0.0), (1.0, kappa, 0.0), (kappa, 1.0, 0.0), (0.0, 1.0, 0.0))],
+                );
+                m_bez.overlay(&[("ring", r_bez)]);
+                let (bez_mesh, bez_labels, ..) = mesh_request_native(&m_bez.list, &req).expect("C2-1 CubicBezier mesh");
+                let b_start = bez_labels.boundaries.iter().find(|b| b.name == "ring.start").unwrap().id;
+                let b_end = bez_labels.boundaries.iter().find(|b| b.name == "ring.end").unwrap().id;
+                let mut p_bez_prob = p.clone();
+                p_bez_prob.bcs = vec![
+                    Bc { labels: vec![b_start], kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } },
+                    Bc { labels: vec![b_end], kind: BcKind::Load([0.0, 0.0, -1.0e5]) },
+                ];
+                let res_bez = run(&bez_mesh, &p_bez_prob, &femcore::progress::Progress::new())
+                    .expect("C2-1 CubicBezier reference");
+                let umax_bez =
+                    res_bez.solutions[0].field("u").unwrap().values.iter().fold(0.0_f64, |a, &x| a.max(x.abs()));
+                assert!(
+                    (umax - umax_bez).abs() / umax_bez < 0.02,
+                    "C2-1 90-deg Arc deflection {umax:e} disagrees with CubicBezier {umax_bez:e}"
+                );
+            }
+        }
+    }
+}

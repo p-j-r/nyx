@@ -6246,7 +6246,7 @@
             ],
             "type": "object"
           },
-          "title": "regions in painter order: { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }",
+          "title": "regions in painter order (last wins where they overlap): { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }",
           "type": "array"
         }
       },
@@ -6547,7 +6547,7 @@
           "type": "string"
         },
         "sel": {
-          "title": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md)",
+          "title": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)` (also volumetric refinement via `touching(...)` or `in_box`), combined with `|` union, `&` intersect, `-` diff, `!` not; in 2D use (x, z) coordinates and 3-component `in_box` vectors; see docs/ux/selectors.md)",
           "type": "string"
         }
       },

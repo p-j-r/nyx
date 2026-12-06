@@ -245,10 +245,16 @@ impl Evaluated {
                 let mut pieces: Vec<OutwardPiece> = vec![];
                 if spec.coord == PmlCoordKind::Spherical {
                     if dim == 3 {
-                        let touches = self.complex().faces.iter().any(|f| {
-                            !f.is_conductor_cavity()
-                                && (f.first.is_none() != f.second.is_none())
-                                && f.first.or(f.second) == Some(r_id)
+                        let cx = self.complex();
+                        let touches = cx.faces.iter().enumerate().any(|(fi, f)| {
+                            if f.is_conductor_cavity()
+                                || (f.first.is_none() == f.second.is_none())
+                                || f.first.or(f.second) != Some(r_id)
+                            {
+                                return false;
+                            }
+                            let samples = cx.facet_samples(fi as u32);
+                            samples.iter().any(|&p| norm3(sub3(p, world_center)) >= spec.r_in - tol)
                         });
                         if touches {
                             let r_out = spec.r_in + spec.thickness;
@@ -262,10 +268,20 @@ impl Evaluated {
                             ));
                         }
                     } else {
-                        let touches = self.complex().edges.iter().any(|e| {
-                            (e.left.is_none() != e.right.is_none())
-                                && e.left.or(e.right) == Some(r_id)
-                                && e.bbox.hi[0] > tol
+                        let cx = self.complex();
+                        let touches = cx.edges.iter().enumerate().any(|(ei, e)| {
+                            if (e.left.is_none() == e.right.is_none())
+                                || e.left.or(e.right) != Some(r_id)
+                                || e.bbox.hi[0] <= tol
+                            {
+                                return false;
+                            }
+                            let (c_curve, t0, t1) = cx.curve_of(ei as u32);
+                            [0.0, 0.5, 1.0].into_iter().any(|u| {
+                                let t = t0 + u * (t1 - t0);
+                                let q = cx.wv(to3(c_curve.eval(t)));
+                                (q[0] - world_center[0]).hypot(q[2] - world_center[2]) >= spec.r_in - tol
+                            })
                         });
                         if touches {
                             let r_out = spec.r_in + spec.thickness;
@@ -670,7 +686,20 @@ impl Evaluated {
                         .into_iter()
                         .flat_map(|x| [sb.lo[1], sb.hi[1]].into_iter().map(move |y| (x - c_int[0]).hypot(y - c_int[1])))
                         .fold(0.0_f64, f64::max);
-                    d_max >= r_slice - tol
+                    if d_max < r_slice - tol {
+                        return false;
+                    }
+                    let eval_pt = |p2: [f64; 2]| {
+                        s.expr.eval(&|pi| scene.prims.get(pi).is_some_and(|pr| pr.sdf_near(p2, 0.0) <= tol))
+                    };
+                    if r_slice <= tol {
+                        return eval_pt([c_int[0], c_int[1]]);
+                    }
+                    let r_chk = (r_slice - tol).max(0.0);
+                    (0..72).any(|k| {
+                        let th = std::f64::consts::TAU * (k as f64 + 0.5) / 72.0;
+                        eval_pt([c_int[0] + r_chk * th.cos(), c_int[1] + r_chk * th.sin()])
+                    })
                 });
 
             // In 2D axisymmetric spherical, check if multiple materials touch the semicircle across non-radial interfaces
@@ -703,14 +732,19 @@ impl Evaluated {
             // In 3D spherical, > 1 physical material touching R = r_in or > 1 horizontal stack layer cutting the outer sphere
             let multi_mat_3d = dim == 3
                 && (parents.len() > 1
-                    || cx.faces.iter().any(|f| {
+                    || cx.faces.iter().enumerate().any(|(fi, f)| {
                         let (Some(a), Some(b)) = (f.first, f.second) else { return false };
                         if cx.regions[a as usize].kind == RegionKind::Pml
                             || cx.regions[b as usize].kind == RegionKind::Pml
                         {
                             return false;
                         }
-                        // An interior interface whose bbox reaches the outer sphere radius R = r_in violates d_R eps == 0
+                        if matches!(&f.geom, crate::complex::FaceGeom::Quadric(crate::prim::Body::Sphere { c, .. }) if norm3(sub3(cx.wv(*c), center)) <= tol)
+                        {
+                            return false;
+                        }
+                        // An interior interface whose bbox reaches the outer sphere radius R = r_in may still lie strictly
+                        // inside (e.g. a centered cylinder whose AABB corners stick out); confirm on actual face samples.
                         let fb = f.bbox;
                         let d_max = [fb.lo[0], fb.hi[0]]
                             .into_iter()
@@ -720,7 +754,7 @@ impl Evaluated {
                                 })
                             })
                             .fold(0.0_f64, f64::max);
-                        d_max >= r_in - tol && !matches!(f.geom, crate::complex::FaceGeom::Quadric( crate::prim::Body::Sphere { c, .. }) if norm3(sub3(cx.wv(c), center)) <= tol)
+                        d_max >= r_in - tol && cx.facet_samples(fi as u32).into_iter().any(|p| norm3(sub3(p, center)) >= r_in - tol)
                     }));
 
             if sheet_violates || non_radial_2d || multi_mat_3d {

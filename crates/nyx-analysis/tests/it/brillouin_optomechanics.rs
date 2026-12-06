@@ -4,12 +4,13 @@
 //! and cylindrical axisymmetric optomechanics (`FR-BRI-2`, ADR 148) in `nyx-analysis::optomechanics`.
 
 use femcore::linalg::csr::c;
-use femcore::material::iso_tensor;
+use femcore::material::{iso_tensor, isotropic_stiffness, TempCurve};
 use femcore::mesh::cells::{CellMesh, CellType};
 use femcore::optical::{C0, EPS0};
 use nyx_analysis::{
-    average_photoelastic_about_z, optomechanics_with_meshes, optomechanics_with_stokes_meshes, OptomechanicsDomainMat,
-    OptomechanicsOptions, ScatteringDirection, HBAR,
+    average_electro_optic_about_z, average_photoelastic_about_z, compute_brillouin_phonon_heating,
+    optomechanics_with_meshes, optomechanics_with_stokes_meshes, propagate_sbs_envelope, BrillouinHeatingParams,
+    OptomechanicsDomainMat, OptomechanicsOptions, SbsPropagationParams, ScatteringDirection, HBAR,
 };
 use nyx_physics::{discretise, CellField, Discretisation, Mesh, Scalar, Solution, SolveResult};
 use std::collections::BTreeMap;
@@ -729,4 +730,1443 @@ fn axisym_ring_m2m_backward_matches_explicit_stokes_and_enforces_guardrails() {
         }
     }
     let _ = &mut p_aniso;
+}
+
+#[test]
+fn p9_14_waveguide_phase_matching_checks_q_expected_and_opt_out() {
+    let (w, h, ly) = (2.0e-6, 1.5e-6, 1.0);
+    let lambda0 = 1.55e-6;
+    let f_opt = C0 / lambda0;
+    let n_eff = 1.45_f64;
+    let f_mech = 11.0e9;
+    let q_expected = 2.0 * (2.0 * PI * f_opt * n_eff / C0);
+
+    let mesh = rect_2d_mesh(-0.5 * w, 0.5 * w, -0.5 * h, 0.5 * h, 2, 2, None);
+    let disc = discretise(&mesh).unwrap();
+    let nloc = disc.nloc(2);
+    let n = disc.n_cells() * nloc;
+
+    let opt_res = SolveResult {
+        physics: "ems".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "te0".into(),
+            eigenvalue: Some([n_eff, 0.0]),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![1.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        scalars: vec![("v_g 1 (m/s)".into(), Scalar::Num(C0 / n_eff))],
+        ..Default::default()
+    };
+    let make_mech = |q_ac: f64| SolveResult {
+        physics: "sms".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "ac".into(),
+            value: Some(f_mech),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![1.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        scalars: vec![("wavevector".into(), Scalar::Num(q_ac))],
+        ..Default::default()
+    };
+
+    let mut opts = OptomechanicsOptions {
+        optical_freq_hz: Some(f_opt),
+        length_m: ly,
+        q_mech: Some(1000.0),
+        scattering: ScatteringDirection::Backward,
+        opt_domain_names: BTreeMap::from([(1, "silica".into())]),
+        mech_domain_names: BTreeMap::from([(1, "silica".into())]),
+        ..Default::default()
+    };
+    opts.domain_materials.insert(
+        "silica".into(),
+        OptomechanicsDomainMat {
+            eps_r: iso_tensor(n_eff * n_eff),
+            photoelastic: Some(isotropic_pe(0.121, 0.270, 0.5 * (0.121 - 0.270))),
+            rho: 2203.0,
+            ..Default::default()
+        },
+    );
+
+    let rep_bad = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &make_mech(0.0), &opts).unwrap();
+    assert!(!rep_bad.phase_matched, "expected phase_matched=false when q_ac=0 vs backward 2*beta");
+    let q_exp_got = rep_bad.q_expected_rad_per_m.expect("q_expected_rad_per_m");
+    assert!((q_exp_got - q_expected).abs() / q_expected < 1e-12);
+    assert!(
+        rep_bad.warning.as_deref().is_some_and(|w| w.contains("phase-matching mismatch")),
+        "expected phase-matching warning, got {:?}",
+        rep_bad.warning
+    );
+
+    let mut opts_no_check = opts.clone();
+    opts_no_check.check_phase_matching = false;
+    let rep_suppressed = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &make_mech(0.0), &opts_no_check).unwrap();
+    assert!(!rep_suppressed.phase_matched);
+    assert!(
+        !rep_suppressed.warning.as_deref().unwrap_or("").contains("phase-matching"),
+        "check_phase_matching=false must suppress mismatch warning, got {:?}",
+        rep_suppressed.warning
+    );
+
+    let rep_ok = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &make_mech(q_expected), &opts).unwrap();
+    assert!(rep_ok.phase_matched);
+    assert!(
+        !rep_ok.warning.as_deref().unwrap_or("").contains("phase-matching"),
+        "matched backward wavevector should emit no phase-matching warning, got {:?}",
+        rep_ok.warning
+    );
+}
+
+#[test]
+fn ax_mech_10_11_14_vg_fallback_frequency_matching_and_stable_json_keys() {
+    use std::collections::BTreeSet;
+
+    let (r0, r1, h) = (4.0e-6, 5.0e-6, 0.25e-6);
+    let f_opt = C0 / 1.55e-6;
+    let f_mech = 18.0e9;
+    let q_opt = 1.0e7;
+    let (eps_r, rho) = (12.25, 2329.0);
+    let pe_iso = isotropic_pe(-0.094, 0.017, -0.051);
+
+    let mesh = rect_2d_mesh(r0, r1, -0.5 * h, 0.5 * h, 3, 2, None);
+    let disc = discretise(&mesh).unwrap();
+    let nloc = disc.nloc(2);
+    let n = disc.n_cells() * nloc;
+
+    let make_axisym_opt = |f_re: f64, m_order: i64, etheta_sign: f64| SolveResult {
+        physics: "ems".into(),
+        study: "axisymmetric_modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: format!("m={m_order}"),
+            value: Some(f_re),
+            eigenvalue: Some([f_re, -f_re / (2.0 * q_opt)]),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.8; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![],
+                    im: vec![0.4 * etheta_sign; n],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.25; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        // Deliberately omit `v_g`/`n_g` scalars to exercise AX-MECH-10 azimuthal fallback.
+        scalars: vec![("azimuthal_order".into(), Scalar::Num(m_order as f64))],
+        ..Default::default()
+    };
+
+    let pump_res = make_axisym_opt(f_opt, 50, 1.0);
+    let stokes_res_matched = make_axisym_opt(f_opt - f_mech, -50, -1.0);
+    let mech_res = SolveResult {
+        physics: "sms".into(),
+        study: "axisymmetric_eigenfrequency".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "M=100".into(),
+            value: Some(f_mech),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![1.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![],
+                    im: vec![0.35; n],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.15; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        scalars: vec![("azimuthal_order".into(), Scalar::Num(100.0))],
+        ..Default::default()
+    };
+
+    let mut opts_back = OptomechanicsOptions {
+        scattering: ScatteringDirection::Backward,
+        q_mech: Some(1000.0),
+        opt_domain_names: BTreeMap::from([(1, "si".into())]),
+        mech_domain_names: BTreeMap::from([(1, "si".into())]),
+        ..Default::default()
+    };
+    opts_back.domain_materials.insert(
+        "si".into(),
+        OptomechanicsDomainMat { eps_r: iso_tensor(eps_r), photoelastic: Some(pe_iso), rho, ..Default::default() },
+    );
+
+    // [AX-MECH-10] & [AX-MECH-11]: degenerate pump/stokes still emits sbs_gain via vg fallback and flags frequency_matched=false
+    let rep_back = optomechanics_with_meshes(&mesh, &pump_res, &mesh, &mech_res, &opts_back).unwrap();
+    assert!(
+        rep_back.sbs_gain_w_inv_m_inv.is_some_and(|g| g > 0.0 && g.is_finite()),
+        "expected azimuthal vg fallback gain"
+    );
+    assert!(rep_back.phase_matched);
+    assert!(!rep_back.frequency_matched, "degenerate f_pump==f_stokes should not be frequency_matched");
+    assert!((rep_back.freq_detuning_hz - f_mech).abs() < 1e-3);
+    assert!(rep_back.freq_detuning_over_linewidth.is_some_and(|r| r > 1.0));
+
+    // Resonant pump - stokes == f_mech is frequency_matched
+    let opts_fwd = OptomechanicsOptions { scattering: ScatteringDirection::Forward, ..opts_back.clone() };
+    let rep_res = optomechanics_with_stokes_meshes(
+        &mesh,
+        &pump_res,
+        Some((&mesh, &stokes_res_matched)),
+        &mesh,
+        &mech_res,
+        &opts_fwd,
+    )
+    .unwrap();
+    assert!(rep_res.frequency_matched, "resonant f_pump - f_stokes = f_mech must set frequency_matched=true");
+    assert!(rep_res.freq_detuning_over_linewidth.is_some_and(|r| r < 1e-9));
+
+    // [AX-MECH-14]: 2D waveguide forward, 2D axisym backward, and 3D cavity produce identical JSON key sets
+    let keys_of =
+        |v: serde_json::Value| -> BTreeSet<String> { v.as_object().expect("JSON object").keys().cloned().collect() };
+    let wg_pump = SolveResult {
+        physics: "ems".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "wg".into(),
+            eigenvalue: Some([1.45, 0.0]),
+            cell_fields: pump_res.solutions[0].cell_fields.clone(),
+            ..Default::default()
+        }],
+        scalars: vec![("v_g 1 (m/s)".into(), Scalar::Num(C0 / 1.45))],
+        ..Default::default()
+    };
+    let wg_mech = SolveResult {
+        physics: "sms".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: mech_res.solutions.clone(),
+        scalars: vec![("wavevector".into(), Scalar::Num(0.0))],
+        ..Default::default()
+    };
+    let rep_wg = optomechanics_with_meshes(
+        &mesh,
+        &wg_pump,
+        &mesh,
+        &wg_mech,
+        &OptomechanicsOptions { optical_freq_hz: Some(f_opt), length_m: 1.0, ..opts_fwd.clone() },
+    )
+    .unwrap();
+
+    // Minimal 5-tet 3D unit cube cavity (positively oriented tets + 12 conforming boundary faces)
+    let mut cm3 = CellMesh::<3>::new();
+    cm3.points = vec![
+        [0.0, 0.0, 0.0],
+        [1e-6, 0.0, 0.0],
+        [0.0, 1e-6, 0.0],
+        [1e-6, 1e-6, 0.0],
+        [0.0, 0.0, 1e-6],
+        [1e-6, 0.0, 1e-6],
+        [0.0, 1e-6, 1e-6],
+        [1e-6, 1e-6, 1e-6],
+    ];
+    for mut tet in [[0, 1, 3, 5], [0, 3, 2, 6], [0, 5, 4, 6], [3, 5, 7, 6], [0, 3, 5, 6]] {
+        let p = tet.map(|i| cm3.points[i as usize]);
+        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let (a, b, cv) = (sub(p[1], p[0]), sub(p[2], p[0]), sub(p[3], p[0]));
+        let det = a[0] * (b[1] * cv[2] - b[2] * cv[1]) - a[1] * (b[0] * cv[2] - b[2] * cv[0])
+            + a[2] * (b[0] * cv[1] - b[1] * cv[0]);
+        if det < 0.0 {
+            tet.swap(2, 3);
+        }
+        cm3.push_cell(CellType::Tet, &tet, 1);
+    }
+    for tri in [
+        [0, 1, 3],
+        [0, 3, 2],
+        [4, 5, 6],
+        [5, 7, 6],
+        [0, 2, 6],
+        [0, 6, 4],
+        [1, 3, 5],
+        [3, 7, 5],
+        [0, 1, 5],
+        [0, 5, 4],
+        [2, 3, 6],
+        [3, 7, 6],
+    ] {
+        cm3.push_facet(&tri, 1);
+    }
+    let mesh3 = Mesh::D3(cm3);
+    let disc3 = discretise(&mesh3).unwrap();
+    let n3 = disc3.n_cells() * disc3.nloc(2);
+    let cav_opt = SolveResult {
+        physics: "ems".into(),
+        study: "cavity".into(),
+        order: 2,
+        dim: 3,
+        dofs: disc3.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "cav".into(),
+            eigenvalue: Some([f_opt, -f_opt / (2.0 * q_opt)]),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc: disc3.nloc(2),
+                    re: vec![1.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc: disc3.nloc(2),
+                    re: vec![0.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc: disc3.nloc(2),
+                    re: vec![0.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cav_mech = SolveResult {
+        physics: "sms".into(),
+        study: "eigenfrequency".into(),
+        order: 2,
+        dim: 3,
+        dofs: disc3.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "m0".into(),
+            value: Some(f_mech),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc: disc3.nloc(2),
+                    re: vec![1.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc: disc3.nloc(2),
+                    re: vec![0.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc: disc3.nloc(2),
+                    re: vec![0.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let rep_3d = optomechanics_with_meshes(&mesh3, &cav_opt, &mesh3, &cav_mech, &opts_fwd).unwrap();
+
+    let k_back = keys_of(rep_back.to_json());
+    assert_eq!(k_back, keys_of(rep_res.to_json()));
+    assert_eq!(k_back, keys_of(rep_wg.to_json()));
+    assert_eq!(k_back, keys_of(rep_3d.to_json()));
+}
+
+#[test]
+fn l1_sbs_envelope_propagation_fsbs_logistic_bsbs_bvp_and_cascade() {
+    let f_opt = C0 / 1.55e-6;
+    let f_mech = 10.0e9;
+    let omega_p = 2.0 * PI * f_opt;
+    let omega_s = 2.0 * PI * (f_opt - f_mech);
+    let omega_m = 2.0 * PI * f_mech;
+    let g_b = 500.0;
+    let length_m = 0.02;
+    let p_p0 = 0.5;
+    let p_s0 = 1.0e-3;
+
+    // 1. Lossless Forward SBS two-wave analytic Manley-Rowe & logistic check
+    let fsbs = propagate_sbs_envelope(&SbsPropagationParams {
+        scattering: ScatteringDirection::Forward,
+        g_b_w_inv_m_inv: g_b,
+        length_m,
+        pump_power_w: p_p0,
+        stokes_power_w: p_s0,
+        alpha_p_per_m: 0.0,
+        alpha_s_per_m: 0.0,
+        omega_pump: omega_p,
+        omega_stokes: omega_s,
+        stokes_orders: 1,
+        cascade_seed_w: None,
+        n_steps: 400,
+    })
+    .unwrap();
+    assert!(fsbs.converged);
+    let n_tot_0 = p_p0 / omega_p + p_s0 / omega_s;
+    let p_p_end = *fsbs.pump_power_w.last().unwrap();
+    let p_s_end = *fsbs.stokes_power_w.last().unwrap();
+    let n_tot_end = p_p_end / omega_p + p_s_end / omega_s;
+    assert!((n_tot_end - n_tot_0).abs() / n_tot_0 < 1e-10, "Manley-Rowe photon conservation violated");
+    // Analytical logistic check (degenerate-frequency limit omega_p/omega_s ~ 1):
+    let p_tot = p_p0 + p_s0;
+    let r_exact = (p_s0 / p_p0) * (g_b * p_tot * length_m).exp();
+    let p_s_analytic = p_tot * r_exact / (1.0 + r_exact);
+    assert!((p_s_end - p_s_analytic).abs() / p_s_analytic < 1e-3, "FSBS P_s(L)={p_s_end} vs logistic {p_s_analytic}");
+    let phonon_mr = (omega_m / omega_s) * (p_s_end - p_s0);
+    assert!(
+        (fsbs.total_phonon_power_w - phonon_mr).abs() / phonon_mr.max(1e-30) < 1e-5,
+        "phonon power {} vs {}",
+        fsbs.total_phonon_power_w,
+        phonon_mr
+    );
+
+    // 2. Cascaded Forward SBS (`stokes_orders = 3`) populates second/third Stokes channels and conserves photons
+    let casc = propagate_sbs_envelope(&SbsPropagationParams {
+        scattering: ScatteringDirection::Forward,
+        g_b_w_inv_m_inv: 800.0,
+        length_m: 0.03,
+        pump_power_w: 1.0,
+        stokes_power_w: 1.0e-2,
+        alpha_p_per_m: 0.0,
+        alpha_s_per_m: 0.0,
+        omega_pump: omega_p,
+        omega_stokes: omega_s,
+        stokes_orders: 3,
+        cascade_seed_w: Some(1.0e-4),
+        n_steps: 400,
+    })
+    .unwrap();
+    assert_eq!(casc.cascade_powers_w.len(), 4);
+    assert!(*casc.cascade_powers_w[2].last().unwrap() > 1.0e-3, "2nd Stokes order must grow in cascade");
+    let sum_photons = |step: usize| -> f64 {
+        (0..=3).map(|k| casc.cascade_powers_w[k][step] / (omega_p - (k as f64) * omega_m)).sum()
+    };
+    let ph0 = sum_photons(0);
+    let ph_end = sum_photons(casc.y_m.len() - 1);
+    assert!((ph_end - ph0).abs() / ph0 < 1e-8, "cascade Manley-Rowe photon sum mismatch: {ph0} vs {ph_end}");
+
+    // 3. Backward SBS shooting-BVP converges cleanly under pump depletion and attaches to OptomechanicsReport
+    let bsbs = propagate_sbs_envelope(&SbsPropagationParams {
+        scattering: ScatteringDirection::Backward,
+        g_b_w_inv_m_inv: 500.0,
+        length_m: 0.05,
+        pump_power_w: 0.25,
+        stokes_power_w: 1.0e-3,
+        alpha_p_per_m: 0.0,
+        alpha_s_per_m: 0.0,
+        omega_pump: omega_p,
+        omega_stokes: omega_s,
+        stokes_orders: 1,
+        cascade_seed_w: None,
+        n_steps: 200,
+    })
+    .unwrap();
+    assert!(bsbs.converged && bsbs.bvp_residual < 1e-9, "BSBS BVP did not converge: {:?}", bsbs.bvp_residual);
+    let bs_dp_p = (bsbs.pump_power_w[0] - *bsbs.pump_power_w.last().unwrap()) / omega_p;
+    let bs_dp_s = (bsbs.stokes_power_w[0] - *bsbs.stokes_power_w.last().unwrap()) / omega_s;
+    assert!((bs_dp_p - bs_dp_s).abs() / bs_dp_p.max(1e-30) < 1e-6);
+    assert!(bsbs.stokes_power_w[0] > *bsbs.stokes_power_w.last().unwrap());
+
+    // Integration via OptomechanicsOptions
+    let mesh = rect_2d_mesh(-1e-6, 1e-6, -0.75e-6, 0.75e-6, 2, 2, Some(2e-6));
+    let disc = discretise(&mesh).unwrap();
+    let nloc = disc.nloc(2);
+    let n = disc.n_cells() * nloc;
+    let n_eff = 1.45;
+    let q_exp = 2.0 * (2.0 * PI * f_opt * n_eff / C0);
+    let opt_res = SolveResult {
+        physics: "ems".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "te0".into(),
+            eigenvalue: Some([n_eff, 0.0]),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![1.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        scalars: vec![("v_g 1 (m/s)".into(), Scalar::Num(C0 / n_eff))],
+        ..Default::default()
+    };
+    let mech_res = SolveResult {
+        physics: "sms".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "ac".into(),
+            value: Some(f_mech),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![1.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        scalars: vec![("wavevector".into(), Scalar::Num(q_exp))],
+        ..Default::default()
+    };
+    let mut opts = OptomechanicsOptions {
+        optical_freq_hz: Some(f_opt),
+        q_mech: Some(1000.0),
+        scattering: ScatteringDirection::Backward,
+        opt_domain_names: BTreeMap::from([(1, "core".into()), (2, "clad".into())]),
+        mech_domain_names: BTreeMap::from([(1, "core".into())]),
+        propagation_length_m: Some(0.05),
+        pump_power_w: Some(0.5),
+        stokes_power_w: Some(1.0e-4),
+        ..Default::default()
+    };
+    opts.domain_materials.insert(
+        "core".into(),
+        OptomechanicsDomainMat {
+            eps_r: iso_tensor(n_eff * n_eff),
+            photoelastic: Some(isotropic_pe(0.121, 0.270, 0.5 * (0.121 - 0.270))),
+            rho: 2203.0,
+            ..Default::default()
+        },
+    );
+    let rep = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_res, &opts).unwrap();
+    let prop = rep.propagation.as_ref().expect("OptomechanicsReport.propagation must be populated");
+    assert!(prop.stokes_gain_db > 0.0 && rep.to_json()["propagation"]["converged"] == true);
+}
+
+#[test]
+fn l2_piezo_pockels_indirect_eo_coupling_matches_analytic() {
+    let (w, h, ly) = (2.0e-6, 1.0e-6, 1.0);
+    let n_ref = 2.2_f64;
+    let eps_val = n_ref * n_ref;
+    let r_13 = 10.0e-12_f64;
+    let r_33 = 30.0e-12_f64;
+    let e_p0 = 1.0e5_f64; // V/m for u_z = 1.0 m
+    let rho = 4640.0_f64;
+    let f_opt = C0 / 1.55e-6;
+    let omega_opt = 2.0 * PI * f_opt;
+    let f_mech = 5.0e9_f64;
+
+    let mesh = rect_2d_mesh(0.0, w, 0.0, h, 2, 2, None);
+    let disc = discretise(&mesh).unwrap();
+    let nloc = disc.nloc(2);
+    let n = disc.n_cells() * nloc;
+
+    // Linear potential phi(x, z) = -E_p0 * z gives uniform E_piezo = (0, 0, E_p0) and zero strain S = 0.
+    let mut phi_re = Vec::with_capacity(n);
+    for ci in 0..disc.n_cells() {
+        let v = disc.cell(ci);
+        let z0 = disc.point(v[0] as usize)[1];
+        let z1 = disc.point(v[1] as usize)[1];
+        let z2 = disc.point(v[2] as usize)[1];
+        let zs = [z0, z1, z2, 0.5 * (z0 + z1), 0.5 * (z0 + z2), 0.5 * (z1 + z2)];
+        phi_re.extend(zs.into_iter().map(|z| -e_p0 * z));
+    }
+
+    let opt_res = SolveResult {
+        physics: "ems".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "te0".into(),
+            eigenvalue: Some([n_ref, 0.0]),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![1.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mech_res = SolveResult {
+        physics: "sms".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "pz".into(),
+            value: Some(f_mech),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![1.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField { name: "phi".into(), unit: "V".into(), nloc, re: phi_re, im: vec![], sample_order: None },
+            ],
+            ..Default::default()
+        }],
+        scalars: vec![("wavevector".into(), Scalar::Num(0.0))],
+        ..Default::default()
+    };
+
+    let mut r_mat = [[0.0; 3]; 6];
+    r_mat[0][2] = r_13;
+    r_mat[1][2] = r_13 * 0.6;
+    r_mat[2][2] = r_33;
+
+    // Verify azimuthal z-averaging of r_{Ik}
+    let r_avg = average_electro_optic_about_z(&r_mat);
+    assert!((r_avg[0][2] - 0.5 * (r_mat[0][2] + r_mat[1][2])).abs() < 1e-24);
+    assert!((r_avg[1][2] - r_avg[0][2]).abs() < 1e-24);
+    assert!((r_avg[2][2] - r_33).abs() < 1e-24);
+
+    let mut opts = OptomechanicsOptions {
+        optical_freq_hz: Some(f_opt),
+        length_m: ly,
+        q_mech: Some(1000.0),
+        opt_domain_names: BTreeMap::from([(1, "ln".into())]),
+        mech_domain_names: BTreeMap::from([(1, "ln".into())]),
+        ..Default::default()
+    };
+    opts.domain_materials.insert(
+        "ln".into(),
+        OptomechanicsDomainMat {
+            eps_r: iso_tensor(eps_val),
+            photoelastic: None,
+            electro_optic: Some(r_mat),
+            rho,
+            ..Default::default()
+        },
+    );
+
+    let rep = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_res, &opts).unwrap();
+    let g_om_eo_expected = 0.5 * omega_opt * eps_val * r_13 * e_p0;
+    assert!(
+        (rep.g_om_eo_rad_s_per_m - g_om_eo_expected).abs() / g_om_eo_expected < 1e-10,
+        "G_EO mismatch: got {}, expected {g_om_eo_expected}",
+        rep.g_om_eo_rad_s_per_m
+    );
+    assert_eq!(rep.g_om_pe_rad_s_per_m, 0.0);
+    assert!((rep.g_0_rad_s - rep.g_eo_rad_s).abs() < 1e-12 * rep.g_0_abs_rad_s);
+    assert!(rep.to_json()["g_eo_abs_hz"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
+fn l4_pointwise_temperature_gradient_updates_optomechanics_integrals() {
+    let (w, h, ly) = (2.0e-6, 1.0e-6, 1.0);
+    let n_ref = 3.48_f64;
+    let dn_dt = 1.8e-4_f64;
+    let f_opt = C0 / 1.55e-6;
+    let f_mech = 10.0e9_f64;
+    let q_ac = 1.0e7_f64;
+
+    let mesh = rect_2d_mesh(0.0, w, 0.0, h, 4, 2, Some(3.0e-6));
+    let disc = discretise(&mesh).unwrap();
+    let nloc = disc.nloc(2);
+    let n = disc.n_cells() * nloc;
+
+    let opt_res = SolveResult {
+        physics: "ems".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "te0".into(),
+            eigenvalue: Some([n_ref, 0.0]),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![1.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        scalars: vec![("v_g 1 (m/s)".into(), Scalar::Num(C0 / n_ref))],
+        ..Default::default()
+    };
+    let mech_res = SolveResult {
+        physics: "sms".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "ac".into(),
+            value: Some(f_mech),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![1.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        scalars: vec![("wavevector".into(), Scalar::Num(q_ac))],
+        ..Default::default()
+    };
+
+    // Linear T(x) = 300 + 100 * (x / w) on vertices of core [0, w] -> spatial mean in core = 350 K
+    let t_p1: Vec<f64> = (0..disc.n_points()).map(|i| 300.0 + 100.0 * (disc.point(i)[0] / w)).collect();
+    let c6 = isotropic_stiffness(1.6e11, 0.22);
+    let eta6 = isotropic_stiffness(1.0e-3, 0.0);
+    let c_curve =
+        TempCurve::Tabulated { t: vec![300.0, 400.0], values: vec![1.0, 0.8], t_ref: Some(300.0), source: vec![] };
+    let v_curve = TempCurve::Tabulated {
+        t: vec![300.0, 400.0],
+        values: vec![1.0e-3, 3.0e-3],
+        t_ref: Some(300.0),
+        source: vec![],
+    };
+
+    let mut base_opts = OptomechanicsOptions {
+        optical_freq_hz: Some(f_opt),
+        length_m: ly,
+        opt_domain_names: BTreeMap::from([(1, "si".into()), (2, "air".into())]),
+        mech_domain_names: BTreeMap::from([(1, "si".into())]),
+        temperature_k: Some(300.0),
+        ..Default::default()
+    };
+    base_opts.domain_materials.insert(
+        "si".into(),
+        OptomechanicsDomainMat {
+            eps_r: iso_tensor(n_ref * n_ref),
+            photoelastic: Some(isotropic_pe(-0.09, 0.017, -0.05)),
+            rho: 2329.0,
+            c6: Some(c6),
+            eta6: Some(eta6),
+            loss_factor: 1.0e-4,
+            t_ref_k: 300.0,
+            dn_dt_per_k: Some(dn_dt),
+            c_temp_curve: Some(c_curve),
+            viscosity_temp_curve: Some(v_curve),
+            ..Default::default()
+        },
+    );
+
+    let rep_300 = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_res, &base_opts).unwrap();
+    let mut grad_opts = base_opts.clone();
+    grad_opts.temperature_field = Some(t_p1.clone());
+    grad_opts.opt_temperature_field = Some(t_p1);
+    let rep_grad = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_res, &grad_opts).unwrap();
+
+    // T_eff on uniform u(x) over [0, w] equals 350 K
+    assert!((rep_grad.t_eff_k.unwrap() - 350.0).abs() < 1e-6, "T_eff = {:?}", rep_grad.t_eff_k);
+    // Higher temperature softens c(T) and doubles viscosity -> lower Q_visc (which also becomes q_mech via viscous_intrinsic!)
+    assert!(rep_grad.q_visc.unwrap() < rep_300.q_visc.unwrap(), "Q_visc should drop under heating");
+    assert_eq!(rep_grad.q_mech_source, "viscous_intrinsic");
+    // Positive dn/dT increases eps(T) across core -> larger U_opt and shifted G_PE
+    assert!(rep_grad.u_opt_j > rep_300.u_opt_j, "U_opt must increase under positive dn/dT");
+    assert!(
+        (rep_grad.g_om_pe_rad_s_per_m - rep_300.g_om_pe_rad_s_per_m).abs() > 1e-6 * rep_300.g_om_pe_rad_s_per_m.abs()
+    );
+}
+
+#[test]
+fn l5_3d_bloch_strain_and_3d_cavity_phonon_heating() {
+    let n_ref = 1.45_f64;
+    let p11 = 0.121_f64;
+    let p12 = 0.270_f64;
+    let rho = 2203.0_f64;
+    let f_opt = C0 / 1.55e-6;
+    let omega_opt = 2.0 * PI * f_opt;
+    let f_mech = 10.0e9_f64;
+    let omega_mech = 2.0 * PI * f_mech;
+    let q_opt = 1.0e4_f64;
+    let q_y = 2.0e7_f64;
+
+    let mut cm3 = CellMesh::<3>::new();
+    cm3.points = vec![
+        [0.0, 0.0, 0.0],
+        [1e-6, 0.0, 0.0],
+        [0.0, 1e-6, 0.0],
+        [1e-6, 1e-6, 0.0],
+        [0.0, 0.0, 1e-6],
+        [1e-6, 0.0, 1e-6],
+        [0.0, 1e-6, 1e-6],
+        [1e-6, 1e-6, 1e-6],
+    ];
+    for mut tet in [[0, 1, 3, 5], [0, 3, 2, 6], [0, 5, 4, 6], [3, 5, 7, 6], [0, 3, 5, 6]] {
+        let p = tet.map(|i| cm3.points[i as usize]);
+        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let (a, b, cv) = (sub(p[1], p[0]), sub(p[2], p[0]), sub(p[3], p[0]));
+        let det = a[0] * (b[1] * cv[2] - b[2] * cv[1]) - a[1] * (b[0] * cv[2] - b[2] * cv[0])
+            + a[2] * (b[0] * cv[1] - b[1] * cv[0]);
+        if det < 0.0 {
+            tet.swap(2, 3);
+        }
+        cm3.push_cell(CellType::Tet, &tet, 1);
+    }
+    for tri in [
+        [0, 1, 3],
+        [0, 3, 2],
+        [4, 5, 6],
+        [5, 7, 6],
+        [0, 2, 6],
+        [0, 6, 4],
+        [1, 3, 5],
+        [3, 7, 5],
+        [0, 1, 5],
+        [0, 5, 4],
+        [2, 3, 6],
+        [3, 7, 6],
+    ] {
+        cm3.push_facet(&tri, 1);
+    }
+    let mesh3 = Mesh::D3(cm3);
+    let disc3 = discretise(&mesh3).unwrap();
+    let nloc = disc3.nloc(2);
+    let n3 = disc3.n_cells() * nloc;
+
+    let cav_opt = SolveResult {
+        physics: "ems".into(),
+        study: "cavity".into(),
+        order: 2,
+        dim: 3,
+        dofs: disc3.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "cav".into(),
+            eigenvalue: Some([f_opt, -f_opt / (2.0 * q_opt)]),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![1.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let q_mech = 500.0_f64;
+    let cav_mech = SolveResult {
+        physics: "sms".into(),
+        study: "eigenfrequency".into(),
+        order: 2,
+        dim: 3,
+        dofs: disc3.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "m0".into(),
+            eigenvalue: Some([f_mech, f_mech / (2.0 * q_mech)]),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![1.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n3],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let c6 = isotropic_stiffness(7.3e10, 0.17);
+    let mut opts = OptomechanicsOptions {
+        opt_domain_names: BTreeMap::from([(1, "si".into())]),
+        mech_domain_names: BTreeMap::from([(1, "si".into())]),
+        temperature_k: Some(300.0),
+        ..Default::default()
+    };
+    opts.domain_materials.insert(
+        "si".into(),
+        OptomechanicsDomainMat {
+            eps_r: iso_tensor(n_ref * n_ref),
+            photoelastic: Some(isotropic_pe(p11, p12, 0.5 * (p11 - p12))),
+            rho,
+            c6: Some(c6),
+            loss_factor: 1.0 / 1000.0,
+            ..Default::default()
+        },
+    );
+
+    // Without 3D Bloch wavevector: uniform u has zero strain
+    let rep_q0 = optomechanics_with_meshes(&mesh3, &cav_opt, &mesh3, &cav_mech, &opts).unwrap();
+    assert!(rep_q0.g_pe_abs_hz < 1e-6);
+
+    // With Bloch wavevector q_3d = [0, q_y, 0]: |G_PE| = 0.5 * omega * n^2 * p12 * q_y
+    opts.bloch_wavevector_rad_per_m = Some([0.0, q_y, 0.0]);
+    let rep = optomechanics_with_meshes(&mesh3, &cav_opt, &mesh3, &cav_mech, &opts).unwrap();
+    let g_om_pe_expected = 0.5 * omega_opt * n_ref * n_ref * p12 * q_y;
+    let g_pe_abs_rad_s = 2.0 * PI * rep.g_pe_abs_hz;
+    let g_om_pe_got = g_pe_abs_rad_s / rep.x_zpf_m;
+    assert!(
+        (g_om_pe_got - g_om_pe_expected).abs() / g_om_pe_expected < 1e-6,
+        "3D Bloch |G_PE| mismatch: got {g_om_pe_got}, expected {g_om_pe_expected}"
+    );
+    let kappa_opt = 2.0 * PI * (f_opt / q_opt);
+    let gamma_b = omega_mech / q_mech;
+    let g_0 = 2.0 * PI * rep.g_0_abs_hz;
+    let c0_expected = (4.0 * g_0 * g_0) / (kappa_opt * gamma_b);
+    assert!((rep.cooperativity_c0.unwrap() - c0_expected).abs() / c0_expected < 1e-8);
+
+    // 3D cavity Brillouin phonon heating matches P_raw = hbar * Omega * (4 g_0^2 / Gamma_B) * n_p * n_s * f_visc
+    let p_p = 1.0e-3;
+    let p_s = 1.0e-6;
+    let hf = compute_brillouin_phonon_heating(
+        &mesh3,
+        &cav_opt,
+        None,
+        &mesh3,
+        &cav_mech,
+        &opts,
+        &BrillouinHeatingParams { pump_power_w: p_p, stokes_power_w: p_s, ..Default::default() },
+    )
+    .unwrap();
+    assert!(hf.p_sbs_w_per_m.is_none() && hf.p_heat_w_per_m.is_none());
+    let n_p = p_p / (HBAR * omega_opt * kappa_opt);
+    let n_s = p_s / (HBAR * omega_opt * kappa_opt);
+    let p_sbs_expected = HBAR * omega_mech * (4.0 * g_0 * g_0 / gamma_b) * n_p * n_s;
+    let f_visc_expected = (q_mech / hf.q_visc.unwrap()).clamp(0.0, 1.0);
+    assert!((hf.p_sbs_w - p_sbs_expected).abs() / p_sbs_expected < 1e-6);
+    assert!((hf.p_heat_w - f_visc_expected * p_sbs_expected).abs() / hf.p_heat_w < 1e-6);
+
+    // Anti-Stokes cooling cap scales linearly with n_acoustic_modes under saturation
+    let h_cool_1 = compute_brillouin_phonon_heating(
+        &mesh3,
+        &cav_opt,
+        None,
+        &mesh3,
+        &cav_mech,
+        &opts,
+        &BrillouinHeatingParams {
+            pump_power_w: 1.0,
+            stokes_power_w: 0.5,
+            anti_stokes: true,
+            n_acoustic_modes: Some(1.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let h_cool_3 = compute_brillouin_phonon_heating(
+        &mesh3,
+        &cav_opt,
+        None,
+        &mesh3,
+        &cav_mech,
+        &opts,
+        &BrillouinHeatingParams {
+            pump_power_w: 1.0,
+            stokes_power_w: 0.5,
+            anti_stokes: true,
+            n_acoustic_modes: Some(3.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(h_cool_1.p_sbs_w < 0.0);
+    assert!((h_cool_3.p_sbs_w / h_cool_1.p_sbs_w - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn l6_oblique_anisotropic_mb_schur_jump_and_missing_cladding_warning() {
+    let (w_core, w_tot, h, ly) = (0.5e-6, 1.0e-6, 1.0e-6, 1.0);
+    let f_opt = C0 / 1.55e-6;
+    let omega_opt = 2.0 * PI * f_opt;
+    let f_mech = 10.0e9_f64;
+    let rho = 2200.0_f64;
+
+    // 2-domain mesh: dom 1 (core) x in [0, 0.5 um], dom 2 (air cladding) x in [0.5 um, 1.0 um]
+    let mesh = rect_2d_mesh(0.0, w_core, 0.0, h, 2, 2, Some(w_tot));
+    let disc = discretise(&mesh).unwrap();
+    let nloc = disc.nloc(2);
+    let n = disc.n_cells() * nloc;
+
+    // Anisotropic core eps1 with oblique xz coupling: [[5, 0, 2], [0, 4, 0], [2, 0, 5]], cladding eps2 = 1.
+    // Continuous tangential Ez = 0.5 and continuous normal Dx/eps0 = 5*1 + 2*0.5 = 6.0 (Ex_clad = 6.0)!
+    let eps1 = [[5.0, 0.0, 2.0], [0.0, 4.0, 0.0], [2.0, 0.0, 5.0]];
+    let mut ex_re = Vec::with_capacity(n);
+    for ci in 0..disc.n_cells() {
+        let val = if disc.cell_labels[ci] == 1 { 1.0 } else { 6.0 };
+        ex_re.extend(std::iter::repeat_n(val, nloc));
+    }
+    let opt_res = SolveResult {
+        physics: "ems".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "aniso".into(),
+            eigenvalue: Some([1.8, 0.0]),
+            cell_fields: vec![
+                CellField { name: "Ex".into(), unit: "V/m".into(), nloc, re: ex_re, im: vec![], sample_order: None },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.5; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mech_res = SolveResult {
+        physics: "sms".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "ux".into(),
+            value: Some(f_mech),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![1.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; n],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        scalars: vec![("wavevector".into(), Scalar::Num(0.0))],
+        ..Default::default()
+    };
+    let mut opts = OptomechanicsOptions {
+        optical_freq_hz: Some(f_opt),
+        length_m: ly,
+        q_mech: Some(1000.0),
+        opt_domain_names: BTreeMap::from([(1, "core".into()), (2, "air".into())]),
+        mech_domain_names: BTreeMap::from([(1, "core".into())]),
+        ..Default::default()
+    };
+    opts.domain_materials
+        .insert("core".into(), OptomechanicsDomainMat { eps_r: eps1, photoelastic: None, rho, ..Default::default() });
+    opts.domain_materials.insert("air".into(), OptomechanicsDomainMat { eps_r: iso_tensor(1.0), ..Default::default() });
+
+    let rep = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_res, &opts).unwrap();
+    // Exact Schur surface density / EPS0 = (5 - 4/5 - 1)*0.25 + 2*(2/5)*0.5*6 - (1/5 - 1)*36 = 32.0
+    let e_dens_1 = eps1[0][0] * 1.0 + 2.0 * eps1[0][2] * 0.5 + eps1[2][2] * 0.25;
+    let e_dens_2 = 1.0 * 36.0 + 0.25;
+    let u_opt_exact = EPS0 * ((w_core * h * ly) * e_dens_1 + ((w_tot - w_core) * h * ly) * e_dens_2);
+    let mb_exact = EPS0 * (h * ly) * 32.0;
+    let g_om_mb_expected = (omega_opt / (2.0 * u_opt_exact)) * mb_exact;
+    assert!(
+        (rep.g_om_mb_rad_s_per_m.abs() - g_om_mb_expected).abs() / g_om_mb_expected < 1e-8,
+        "oblique Schur MB mismatch: got {}, expected {g_om_mb_expected}",
+        rep.g_om_mb_rad_s_per_m
+    );
+
+    // Missing cladding mesh (only dom 1, active core cells > 0, interface_facets == 0) emits warning
+    let core_mesh = rect_2d_mesh(0.0, w_core, 0.0, h, 2, 2, None);
+    let core_disc = discretise(&core_mesh).unwrap();
+    let nc_c = core_disc.n_cells() * core_disc.nloc(2);
+    let core_opt = SolveResult {
+        physics: "ems".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: core_disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "c0".into(),
+            eigenvalue: Some([1.8, 0.0]),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![1.0; nc_c],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; nc_c],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: vec![0.0; nc_c],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let core_mech = SolveResult {
+        physics: "sms".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 2,
+        dofs: core_disc.n_dofs(2),
+        seconds: 0.0,
+        solutions: vec![Solution {
+            label: "m0".into(),
+            value: Some(f_mech),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![1.0; nc_c],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; nc_c],
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: vec![0.0; nc_c],
+                    im: vec![],
+                    sample_order: None,
+                },
+            ],
+            ..Default::default()
+        }],
+        scalars: vec![("wavevector".into(), Scalar::Num(0.0))],
+        ..Default::default()
+    };
+    let mut core_opts = OptomechanicsOptions {
+        optical_freq_hz: Some(f_opt),
+        length_m: ly,
+        q_mech: Some(1000.0),
+        opt_domain_names: BTreeMap::from([(1, "core".into())]),
+        mech_domain_names: BTreeMap::from([(1, "core".into())]),
+        ..Default::default()
+    };
+    core_opts.domain_materials.insert(
+        "core".into(),
+        OptomechanicsDomainMat {
+            eps_r: eps1,
+            photoelastic: Some(isotropic_pe(0.1, 0.2, -0.05)),
+            rho,
+            ..Default::default()
+        },
+    );
+    let rep_no_clad = optomechanics_with_meshes(&core_mesh, &core_opt, &core_mesh, &core_mech, &core_opts).unwrap();
+    assert_eq!(rep_no_clad.interface_facets, 0);
+    assert!(rep_no_clad.active_core_cells > 0);
+    assert_eq!(rep_no_clad.g_mb_abs_hz, 0.0);
+    assert!(
+        rep_no_clad.warning.as_deref().is_some_and(|w| w.contains("g_MB = 0")),
+        "expected missing-cladding g_MB=0 warning, got {:?}",
+        rep_no_clad.warning
+    );
 }

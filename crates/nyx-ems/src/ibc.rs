@@ -1302,8 +1302,8 @@ pub fn assemble_sheet2d_3d_with_temp(
     let mut has_non_symmetric = false;
 
     for bc in sheet_bcs {
-        let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { f0 };
-        let omega_ref = (2.0 * PI * f_ref).max(1.0);
+        let f_eval = if bc.f_ref > 0.0 { bc.f_ref } else { f0 };
+        let omega_ref = (2.0 * PI * f0).max(1.0);
         let k0_ref = omega_ref / C0;
         if bc.is_non_symmetric() {
             has_non_symmetric = true;
@@ -1333,7 +1333,7 @@ pub fn assemble_sheet2d_3d_with_temp(
                 let l2 = &quad2.lam[q];
                 let local_v = eval_potential_tri_3d(mesh, key, l2, imported_potential);
                 let local_t = eval_temp_tri_3d(mesh, key, l2, owner_cell, temperature_field, cell_temperatures);
-                let sig = bc.eval_tensor_at(f_ref, local_t, local_v)?;
+                let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
                 if q == 0 {
                     sigma_rep = sig;
                 }
@@ -1404,6 +1404,156 @@ pub fn assemble_sheet2d_3d_with_temp(
         }
     }
     Ok(has_non_symmetric)
+}
+
+/// Cached quadrature-point geometry and local field samples of one 3D `sheet_2d` facet for
+/// complex driven assembly into `C_tot` (so both `Re(sigma)` and `Im(sigma)` scale by `i * omega * mu_0`).
+#[derive(Clone, Debug)]
+pub struct DrivenSheet2dFacet {
+    pub bc_idx: usize,
+    pub bnd_dofs: Vec<usize>,
+    pub weights: Vec<f64>,
+    pub p_uv_q: Vec<Vec<[f64; 2]>>,
+    pub local_t: Vec<Option<f64>>,
+    pub local_v: Vec<Option<f64>>,
+}
+
+/// Evaluates the complex driven `sheet_2d` damping matrix `C_sheet(freq_hz) = int mu_0 c_0 N_t^T sigma(f_eval) N_t dS`
+/// on pre-extracted simplex or mixed facets. Every `(nb x nb)` block is pushed unconditionally so
+/// the CSR sparsity pattern stays invariant across frequency sweeps.
+pub fn eval_sheet2d_driven_c_full(
+    n: usize,
+    sheet_bcs: &[Sheet2dBc],
+    facets: &[DrivenSheet2dFacet],
+    freq_hz: f64,
+) -> Result<(CCsr, bool), String> {
+    let mut c_coo = CCoo::new(n, n);
+    let mut has_non_symmetric = sheet_bcs.iter().any(Sheet2dBc::is_non_symmetric);
+    let mu0_c0 = MU0 * C0;
+    for fc in facets {
+        let bc = &sheet_bcs[fc.bc_idx];
+        let f_eval = if bc.f_ref > 0.0 { bc.f_ref } else { freq_hz };
+        let nb = fc.bnd_dofs.len();
+        let mut loc_c = vec![c(0.0, 0.0); nb * nb];
+        for (q, &wq) in fc.weights.iter().enumerate() {
+            let sig = bc.eval_tensor_at(f_eval, fc.local_t[q], fc.local_v[q])?;
+            if (sig[0][1] - sig[1][0]).norm() > 1e-18 * (sig[0][0].norm() + sig[1][1].norm()).max(1e-30) {
+                has_non_symmetric = true;
+            }
+            let c00 = sig[0][0] * mu0_c0;
+            let c01 = sig[0][1] * mu0_c0;
+            let c10 = sig[1][0] * mu0_c0;
+            let c11 = sig[1][1] * mu0_c0;
+            let pq = &fc.p_uv_q[q];
+            for a in 0..nb {
+                let [au, av] = pq[a];
+                for b in 0..nb {
+                    let [bu, bv] = pq[b];
+                    loc_c[a * nb + b] += (c00 * (au * bu) + c01 * (au * bv) + c10 * (av * bu) + c11 * (av * bv)) * wq;
+                }
+            }
+        }
+        c_coo.push_block(&fc.bnd_dofs, &fc.bnd_dofs, &loc_c);
+    }
+    Ok((c_coo.to_csr(), has_non_symmetric))
+}
+
+/// Extracts `sheet_2d` facets on a 3D simplex `Discretisation` and assembles `C_sheet(f0)` (`CCsr`)
+/// for `driven` frequency sweeps, updating `ij.direct_ibc_labels` and `ij.cell_sheet`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_sheet2d_driven_3d_with_temp(
+    mesh: &Discretisation,
+    ned: &Ned3,
+    pec_labels: &[i32],
+    sheet_bcs: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
+    f0: f64,
+    ij: &mut IbcJjAssembly3D,
+) -> Result<(CCsr, Vec<DrivenSheet2dFacet>, bool), String> {
+    if sheet_bcs.is_empty() {
+        return Ok((CCsr::zeros(ned.n_dofs(), ned.n_dofs()), Vec::new(), false));
+    }
+    let n = ned.n_dofs();
+    let geo = geometry(mesh);
+    let face_to_cell = build_face_to_cell_3d(mesh);
+    let quad2 = quad_rule(2, 4);
+
+    let mut seen: BTreeSet<[u32; 3]> =
+        ij.pec_tris.iter().chain(ij.ibc_tris.iter()).chain(ij.jj_tris.iter()).copied().collect();
+    for pt in &ij.pert_ibc_tris {
+        seen.insert(pt.tri);
+    }
+    for f in 0..mesh.n_facets() {
+        if pec_labels.contains(&mesh.facet_labels[f]) {
+            let fv = mesh.facet(f);
+            seen.insert(sorted3(fv[0], fv[1], fv[2]));
+        }
+    }
+
+    let mut facets = Vec::new();
+    let mut face_sheet_map: HashMap<[u32; 3], SheetCellKind> = HashMap::new();
+    for (bc_idx, bc) in sheet_bcs.iter().enumerate() {
+        ij.direct_ibc_labels.extend(bc.labels.iter().copied());
+        let f_eval = if bc.f_ref > 0.0 { bc.f_ref } else { f0 };
+        for f in 0..mesh.n_facets() {
+            if !bc.labels.contains(&mesh.facet_labels[f]) {
+                continue;
+            }
+            let fv = mesh.facet(f);
+            let key = sorted3(fv[0], fv[1], fv[2]);
+            if !seen.insert(key) {
+                continue;
+            }
+            let (_, n_hat, bnd_dofs, weights, psi_q) =
+                eval_triangle_tangential_basis(mesh, ned, &geo, &face_to_cell, key)?;
+            let owner_cell = face_to_cell.get(&key).map(|&(ci, _)| ci);
+            let (u_hat, v_hat, n_canon) = sheet2d_tangent_frame_3d(n_hat);
+            let mut p_uv_q = Vec::with_capacity(weights.len());
+            let mut local_t_vec = Vec::with_capacity(weights.len());
+            let mut local_v_vec = Vec::with_capacity(weights.len());
+            for (q, _) in weights.iter().enumerate() {
+                let l2 = &quad2.lam[q];
+                local_v_vec.push(eval_potential_tri_3d(mesh, key, l2, imported_potential));
+                local_t_vec.push(eval_temp_tri_3d(mesh, key, l2, owner_cell, temperature_field, cell_temperatures));
+                p_uv_q.push(psi_q[q].iter().map(|&p| [dot3(p, u_hat), dot3(p, v_hat)]).collect());
+            }
+            let sigma_rep = if !weights.is_empty() {
+                bc.eval_tensor_at(f_eval, local_t_vec[0], local_v_vec[0])?
+            } else {
+                [[c(0.0, 0.0); 2]; 2]
+            };
+            face_sheet_map.insert(key, SheetCellKind::Sheet2D { sigma_2d: sigma_rep, u_hat, v_hat, n_hat: n_canon });
+            facets.push(DrivenSheet2dFacet {
+                bc_idx,
+                bnd_dofs,
+                weights,
+                p_uv_q,
+                local_t: local_t_vec,
+                local_v: local_v_vec,
+            });
+        }
+    }
+
+    if !face_sheet_map.is_empty() {
+        for ci in 0..mesh.n_cells() {
+            if ij.cell_sheet[ci].is_some() {
+                continue;
+            }
+            let v = mesh.cell(ci);
+            for f in FACES {
+                let key = sorted3(v[f[0]], v[f[1]], v[f[2]]);
+                if let Some(&kind) = face_sheet_map.get(&key) {
+                    ij.cell_sheet[ci] = Some(kind);
+                    break;
+                }
+            }
+        }
+    }
+
+    let (c_sh, has_non_symmetric) = eval_sheet2d_driven_c_full(n, sheet_bcs, &facets, f0)?;
+    Ok((c_sh, facets, has_non_symmetric))
 }
 
 /// Real congruence transform `P^H A P` for a real matrix `A` under a periodic/Dirichlet reduction `red`.

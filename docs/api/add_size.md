@@ -12,7 +12,7 @@ Sets the element size near the selected boundaries or regions. [naming; dimensio
 | `max_deviation` | number or text | no | `null` | largest distance of a chord from its curve. a number in metres (or the unit of the field) or an expression over the model parameters |
 | `min_layers` | number or text | no | `null` | fewest element layers across a thin region. a number in metres (or the unit of the field) or an expression over the model parameters |
 | `name` | text | no |  | a name for the feature; default the kind and a number (`rect1`) |
-| `sel` | text | yes |  | where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `\|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md). selector text, e.g. `outer & plane(x = 0)` |
+| `sel` | text | yes |  | where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)` (also volumetric refinement via `touching(...)` or `in_box`), combined with `\|` union, `&` intersect, `-` diff, `!` not; in 2D use (x, z) coordinates and 3-component `in_box` vectors; see docs/ux/selectors.md). selector text, e.g. `outer & plane(x = 0)` |
 
 Lengths are in metres and every unit is SI unless the argument says otherwise.
 

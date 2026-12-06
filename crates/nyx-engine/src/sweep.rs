@@ -850,7 +850,7 @@ impl Engine {
                 })
                 .collect::<Vec<_>>()));
         };
-        let id = id.as_u64().ok_or_else(|| Error::invalid("`sweep` is a whole number"))?;
+        let id = id.as_u64().ok_or_else(|| Error::invalid("`sweep` must be a non-negative integer (>= 0)"))?;
         let wait = match args.get("wait_s") {
             None | Some(Value::Null) => Duration::ZERO,
             Some(v) => {
@@ -1520,7 +1520,9 @@ fn schema_has_path_arg(schema: &Value) -> bool {
 }
 
 fn sweep_id(args: &Value) -> Result<u64, Error> {
-    args.get("sweep").and_then(Value::as_u64).ok_or_else(|| Error::invalid("`sweep` is required and a whole number"))
+    args.get("sweep")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::invalid("`sweep` is required and must be a non-negative integer (>= 0)"))
 }
 
 #[cfg(test)]

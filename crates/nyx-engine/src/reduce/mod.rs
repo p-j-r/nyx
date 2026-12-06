@@ -350,7 +350,9 @@ impl Engine {
         };
         let solution = match args.get("solution") {
             None | Some(Value::Null) => 0,
-            Some(v) => v.as_u64().ok_or_else(|| Error::invalid("`solution` must be a whole number"))? as usize,
+            Some(v) => {
+                v.as_u64().ok_or_else(|| Error::invalid("`solution` must be a non-negative integer (>= 0)"))? as usize
+            }
         };
         let wavelength = match args.get("wavelength") {
             None | Some(Value::Null) => None,
@@ -403,7 +405,9 @@ impl Engine {
                 let mut out = Vec::with_capacity(arr.len());
                 for v in arr {
                     let idx = v.as_u64().ok_or_else(|| {
-                        Error::invalid("`solutions` must be \"all\" or a list of whole solution numbers")
+                        Error::invalid(
+                            "`solutions` must be \"all\" or a list of non-negative integer (>= 0) solution indices",
+                        )
                     })? as usize;
                     if idx >= n_sol {
                         return invalid(format!("the result of '{physics}' has {n_sol} solutions; there is no {idx}"));
@@ -412,7 +416,7 @@ impl Engine {
                 }
                 Ok((out, true))
             }
-            _ => invalid("`solutions` must be \"all\" or a list of whole solution numbers"),
+            _ => invalid("`solutions` must be \"all\" or a list of non-negative integer (>= 0) solution indices"),
         }
     }
 
@@ -446,9 +450,10 @@ impl Engine {
                         d.solution
                     } else {
                         match m.get("solution") {
-                            Some(s) => {
-                                s.as_u64().ok_or_else(|| Error::invalid("`solution` must be a whole number"))? as usize
-                            }
+                            Some(s) => s
+                                .as_u64()
+                                .ok_or_else(|| Error::invalid("`solution` must be a non-negative integer (>= 0)"))?
+                                as usize,
                             None => d.solution,
                         }
                     };

@@ -93,9 +93,10 @@ pub use network::{
     TouchstoneGrid,
 };
 pub use optomechanics::{
-    average_photoelastic_about_z, compute_brillouin_phonon_heating, optomechanics_applies, optomechanics_scan_modes,
-    optomechanics_with_meshes, optomechanics_with_stokes_meshes, track_mode_index, BrillouinHeatingField,
-    BrillouinHeatingParams, OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, OptomechanicsReport,
+    average_electro_optic_about_z, average_photoelastic_about_z, compute_brillouin_phonon_heating,
+    optomechanics_applies, optomechanics_scan_modes, optomechanics_with_meshes, optomechanics_with_stokes_meshes,
+    propagate_sbs_envelope, track_mode_index, BrillouinHeatingField, BrillouinHeatingParams, OptomechanicsAnalysis,
+    OptomechanicsDomainMat, OptomechanicsOptions, OptomechanicsReport, SbsPropagationParams, SbsPropagationResult,
     ScatteringDirection, HBAR, KB, RIGID_BODY_FREQ_THRESHOLD_HZ,
 };
 pub use pce::{eval_pce, fit_pce, PceDistribution, PceOptions, PceParamSpec, PceReport};

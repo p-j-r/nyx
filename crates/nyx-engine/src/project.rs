@@ -288,6 +288,15 @@ pub struct BrillouinLoopConfig {
     /// Track pump and mechanical eigenmode indices across thermal iterations via modal field overlap (default `true`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub track_mode: bool,
+    /// Optional separate Stokes optical `ProblemSpec` solved inside the coupled loop alongside the pump `ems` problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stokes_problem: Option<Box<ProblemSpec>>,
+    /// When `true` and `sms` runs a waveguide `modes` study, dynamically recompute `sms` `wavevector` from solved optical modes on every iteration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_wavevector: bool,
+    /// Optional explicit optical intensity decay linewidth $\kappa_{\text{opt}} / (2\pi)$ ($\text{Hz}$) forwarded to Brillouin heating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kappa_opt_hz: Option<f64>,
 }
 
 impl Default for BrillouinLoopConfig {
@@ -304,6 +313,9 @@ impl Default for BrillouinLoopConfig {
             f_visc_override: None,
             anti_stokes: false,
             track_mode: true,
+            stokes_problem: None,
+            update_wavevector: false,
+            kappa_opt_hz: None,
         }
     }
 }
@@ -340,6 +352,17 @@ pub(crate) fn validate_brillouin_loop_config(b: &BrillouinLoopConfig) -> Result<
     if b.f_visc_override.is_some_and(|f| !(0.0..=1.0).contains(&f) || !f.is_finite()) {
         return Err(Error::invalid("`coupled_loop.brillouin.f_visc_override` must be in [0, 1]"));
     }
+    if b.kappa_opt_hz.is_some_and(|k| !(k > 0.0 && k.is_finite())) {
+        return Err(Error::invalid("`coupled_loop.brillouin.kappa_opt_hz` must be a positive finite number"));
+    }
+    if let Some(ref sp) = b.stokes_problem {
+        if sp.physics != "ems" {
+            return Err(Error::invalid(format!(
+                "`coupled_loop.brillouin.stokes_problem.physics` must be \"ems\" (got '{}')",
+                sp.physics
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -367,6 +390,10 @@ pub(crate) fn validate_coupled_loop_config(registry: &Registry, cfg: &CoupledLoo
     }
     if let Some(b) = &cfg.brillouin {
         validate_brillouin_loop_config(b)?;
+        if let Some(ref sp) = b.stokes_problem {
+            let p = crate::physics_for(registry, &sp.physics)?;
+            nyx_physics::validate_spec(p, sp)?;
+        }
     }
     Ok(())
 }

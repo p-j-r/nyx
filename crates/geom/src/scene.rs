@@ -1919,6 +1919,17 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
     })
 }
 
+fn sphere_matches_win(cw: V3, rw: f64, win: &Aabb, tol: f64) -> bool {
+    let sb = Aabb::new(sub3(cw, [rw; 3]), add3(cw, [rw; 3]));
+    (0..3).all(|k| {
+        win.lo[k] >= sb.lo[k] - tol
+            && win.hi[k] <= sb.hi[k] + tol
+            && ((sb.lo[k] - win.lo[k]).abs() <= tol || (cw[k] - win.lo[k]).abs() <= tol)
+            && ((sb.hi[k] - win.hi[k]).abs() <= tol || (cw[k] - win.hi[k]).abs() <= tol)
+            && ((sb.lo[k] - win.lo[k]).abs() <= tol || (sb.hi[k] - win.hi[k]).abs() <= tol)
+    })
+}
+
 /// Auto-detects the canonical coordinate system (`Cartesian`, `Cylindrical`, `Spherical`) and reference parameters
 /// `(center, axis, r_in, z_range, curved_outer)` in the internal sweep frame from the window/host primitives.
 fn detect_pml_shape(
@@ -1929,11 +1940,10 @@ fn detect_pml_shape(
     tol: f64,
 ) -> (PmlCoordKind, [f64; 3], [f64; 3], f64, [f64; 2], bool) {
     if dim == 3 {
-        // 1. Check for outer 3D Sphere host
+        // 1. Check for outer 3D Sphere host (full or symmetry-cut half/quarter/octant)
         for &li in leaves {
             if let Some(Body::Sphere { c, r }) = prims[li].body {
-                let sb = Body::Sphere { c, r }.bbox();
-                if (0..3).all(|k| (sb.lo[k] - win.lo[k]).abs() <= tol && (sb.hi[k] - win.hi[k]).abs() <= tol) {
+                if sphere_matches_win(c, r, win, tol) {
                     return (PmlCoordKind::Spherical, c, [0.0, 0.0, 1.0], r, [c[2] - r, c[2] + r], true);
                 }
             }
@@ -2751,6 +2761,9 @@ pub fn needs_plc3(list: &FeatureList) -> bool {
         .filter(|f| !f.suppressed && reachable.contains(&f.id))
         .any(|f| matches!(f.op, Op::Sphere { .. } | Op::Cone { .. } | Op::Torus { .. } | Op::Revolve { .. }));
     if has_curved_body {
+        if has_active_sheet {
+            return true;
+        }
         let mut tmp_cache = Cache::new();
         let probe = if let Some(norm_list) = crate::planar::normalize_for_stack(list) {
             build_scene(&norm_list, &mut tmp_cache)
@@ -4127,8 +4140,7 @@ pub fn build_plc3_scene(list: &FeatureList, _cache: &mut Cache) -> GeomResult<Pl
                 if let SolidGeom::Body(Body::Sphere { c, r }) = p3.solid {
                     let cw = p3.pose.apply(c);
                     let rw = p3.pose.scale * r;
-                    let sb = Aabb::new(sub3(cw, [rw; 3]), add3(cw, [rw; 3]));
-                    if (0..3).all(|k| (sb.lo[k] - win.lo[k]).abs() <= tol && (sb.hi[k] - win.hi[k]).abs() <= tol) {
+                    if sphere_matches_win(cw, rw, &win, tol) {
                         det_coord = PmlCoordKind::Spherical;
                         det_center = cw;
                         det_r_in = rw;

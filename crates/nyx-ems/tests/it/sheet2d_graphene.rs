@@ -481,3 +481,264 @@ fn magneto_optic_hall_sheet_anisotropic_rotated_sheet_and_thread_determinism() {
         "2D rotated anisotropic Sheet2D mode eigenvalue must be bit-identical for 1 vs 8 threads"
     );
 }
+
+#[test]
+fn g_a2_1_fixed_f_ref_hall_and_warning_and_dispersive_sweep() {
+    let lib = load_repo_material_library();
+    let w = 2.0e-6;
+    let l = 1.0e-9;
+    let g = build_3d_tem_fresnel_sheet_mesh(w, l, 1.2e-6);
+    let exchange = Mesh::from_solver_mesh(&g.mesh).unwrap();
+    let resolver = GeomResolver(&g);
+
+    // Part A: fixed f_ref = 2.42 THz on magnetized Kubo graphene (B_0 = 7 T) solved at 3.747 THz
+    // using periodic boundaries + diffraction_ports so both TM (co-pol) and TE (cross-pol Hall) channels propagate.
+    let p_cell = 2.0e-6;
+    let half_z = 0.5e-6;
+    let mut mp = Model::new_3d();
+    let b_in = mp.box_("box_in", (0.0, 0.0, -half_z), (p_cell, p_cell, 0.0));
+    let b_out = mp.box_("box_out", (0.0, 0.0, 0.0), (p_cell, p_cell, half_z));
+    let gr_2d = mp.rect("gr_rect", (0.0, 0.0), (p_cell, p_cell));
+    mp.sheet("graphene_sheet", gr_2d, 0.0);
+    mp.overlay(&[("vac_in", b_in), ("vac_out", b_out)]);
+    mp.periodic(
+        "px",
+        geom::select::Selector::parse("extreme(-x)").unwrap(),
+        geom::select::Selector::parse("extreme(+x)").unwrap(),
+        (p_cell, 0.0, 0.0),
+    );
+    mp.periodic(
+        "py",
+        geom::select::Selector::parse("extreme(-y)").unwrap(),
+        geom::select::Selector::parse("extreme(+y)").unwrap(),
+        (0.0, p_cell, 0.0),
+    );
+    let gp = mesh_model(&mp.list, &MeshPlan::simple(0.8e-6)).expect("periodic graphene mesh");
+    let ex_p = Mesh::from_solver_mesh(&gp.mesh).unwrap();
+    let res_p = GeomResolver(&gp);
+
+    let f_ref = 2.42e12;
+    let f_solve = 3.747e12;
+    let mu_c_ev = 0.34;
+    let tau_s = 0.5e-12;
+    let temp_k = 300.0;
+    let v_f = 1.0e6;
+    let b_0 = 7.0;
+
+    let (sxx_ref, sxy_ref) =
+        femcore::material::kubo_graphene_tensor(2.0 * PI * f_ref, temp_k, mu_c_ev * EV_TO_J, tau_s, v_f, b_0).unwrap();
+    // Exact normal-incidence Fresnel Jones transmission & reflection for fixed tensor [[sxx, sxy], [-sxy, sxx]]
+    let y0 = 2.0 / ETA0;
+    let m00 = sxx_ref + c(y0, 0.0);
+    let m01 = sxy_ref;
+    let det = m00 * m00 + m01 * m01;
+    let k0_solve = 2.0 * PI * f_solve / C0;
+    let phase = (-c(0.0, k0_solve * 2.0 * half_z)).exp();
+    let t_xx_ex = c(y0, 0.0) * m00 / det * phase;
+    let t_yx_ex = c(y0, 0.0) * m01 / det * phase;
+
+    let mut sp_fixed = ProblemSpec::new("ems", 1, "driven");
+    sp_fixed.study.params = json!({ "freqs_hz": [f_solve], "prom_tol": null });
+    sp_fixed.materials.insert("vac_in".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    sp_fixed.materials.insert("vac_out".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    sp_fixed.bcs.push(BcSpec {
+        on: "extreme(-x)".into(),
+        kind: "periodic".into(),
+        params: json!({ "dest": "extreme(+x)", "phase": 0.0 }),
+    });
+    sp_fixed.bcs.push(BcSpec {
+        on: "extreme(-y)".into(),
+        kind: "periodic".into(),
+        params: json!({ "dest": "extreme(+y)", "phase": 0.0 }),
+    });
+    sp_fixed.bcs.push(BcSpec {
+        on: "extreme(-z)".into(),
+        kind: "diffraction_port".into(),
+        params: json!({ "name": "in", "m_max": 0, "n_max": 0 }),
+    });
+    sp_fixed.bcs.push(BcSpec {
+        on: "extreme(+z)".into(),
+        kind: "diffraction_port".into(),
+        params: json!({ "name": "out", "m_max": 0, "n_max": 0 }),
+    });
+    sp_fixed.bcs.push(BcSpec {
+        on: "graphene_sheet".into(),
+        kind: "sheet_2d".into(),
+        params: json!({
+            "material": "graphene",
+            "mu_c_eV": mu_c_ev,
+            "tau_s": tau_s,
+            "temperature": temp_k,
+            "v_f": v_f,
+            "b_0": b_0,
+            "f_ref": f_ref
+        }),
+    });
+    let mut ctx_p = Ctx::new(&res_p);
+    ctx_p.library = Some(lib.clone());
+    let res_fixed = Ems.solve(&ex_p, &sp_fixed, &mut ctx_p).unwrap();
+    let d_fixed = DrivenPortData::of(&res_fixed).unwrap();
+    assert!(
+        res_fixed.diagnostics.as_ref().is_some_and(|dg| dg.warnings.iter().any(|w| w.code == "sheet2d_f_ref_mismatch")),
+        "expected sheet2d_f_ref_mismatch warning when f_ref differs from solve frequency"
+    );
+    let idx_in_tm = d_fixed.ports.iter().position(|n| n == "in:(0,0)TM").unwrap();
+    let idx_out_tm = d_fixed.ports.iter().position(|n| n == "out:(0,0)TM").unwrap();
+    let idx_out_te = d_fixed.ports.iter().position(|n| n == "out:(0,0)TE").unwrap();
+    let t_xx_fem = c(d_fixed.s_matrix[0][idx_out_tm][idx_in_tm][0], d_fixed.s_matrix[0][idx_out_tm][idx_in_tm][1]);
+    let t_yx_fem = c(d_fixed.s_matrix[0][idx_out_te][idx_in_tm][0], d_fixed.s_matrix[0][idx_out_te][idx_in_tm][1]);
+    assert!((t_xx_fem - t_xx_ex).norm() < 1e-4, "G-A2-1 co-pol t_xx mismatch: fem={t_xx_fem} vs ex={t_xx_ex}");
+    assert!(
+        (t_yx_fem.norm() - t_yx_ex.norm()).abs() < 1e-4,
+        "G-A2-1 Hall cross-pol |t_yx| mismatch: fem={t_yx_fem} vs ex={t_yx_ex}"
+    );
+    let _ = (t_yx_fem + t_yx_ex, t_yx_fem - t_yx_ex);
+    let out_power: f64 = d_fixed.s_matrix[0].iter().map(|row| c(row[idx_in_tm][0], row[idx_in_tm][1]).norm_sqr()).sum();
+    let a_s_fixed = 1.0 - out_power;
+    let p_loss_fixed = res_fixed.scalar("P_loss (W)").unwrap();
+    assert!(
+        (p_loss_fixed - a_s_fixed).abs() < 1e-5,
+        "G-A2-1 fixed f_ref energy balance mismatch: P_loss={p_loss_fixed} vs A_S={a_s_fixed}"
+    );
+
+    // Part B: f_ref omitted (0.0) on dispersive Kubo graphene sweep -> HDM evaluates exact sigma(f_k) at every frequency
+    let g_disp = build_3d_tem_fresnel_sheet_mesh(w, 0.5e-6, 0.5e-6);
+    let ex_disp = Mesh::from_solver_mesh(&g_disp.mesh).unwrap();
+    let res_disp_map = GeomResolver(&g_disp);
+    let mut sp_disp = ProblemSpec::new("ems", 1, "driven");
+    sp_disp.study.params = json!({
+        "f_min": 2.0e12,
+        "f_max": 6.0e12,
+        "n_points": 5,
+        "prom_tol": 1e-4
+    });
+    sp_disp.materials.insert("vac_in".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    sp_disp.materials.insert("vac_out".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    sp_disp.bcs.push(BcSpec { on: "extreme(-x)".into(), kind: "pec".into(), params: json!({}) });
+    sp_disp.bcs.push(BcSpec { on: "extreme(+x)".into(), kind: "pec".into(), params: json!({}) });
+    sp_disp.bcs.push(BcSpec { on: "extreme(-y)".into(), kind: "pmc".into(), params: json!({}) });
+    sp_disp.bcs.push(BcSpec { on: "extreme(+y)".into(), kind: "pmc".into(), params: json!({}) });
+    sp_disp.bcs.push(BcSpec {
+        on: "extreme(-z)".into(),
+        kind: "lumped_port".into(),
+        params: json!({ "name": "p1", "Z_0": ETA0, "direction": [1.0, 0.0, 0.0] }),
+    });
+    sp_disp.bcs.push(BcSpec {
+        on: "extreme(+z)".into(),
+        kind: "lumped_port".into(),
+        params: json!({ "name": "p2", "Z_0": ETA0, "direction": [1.0, 0.0, 0.0] }),
+    });
+    sp_disp.bcs.push(BcSpec {
+        on: "graphene_sheet".into(),
+        kind: "sheet_2d".into(),
+        params: json!({
+            "material": "graphene",
+            "mu_c_eV": 0.40,
+            "tau_s": 0.5e-12,
+            "temperature": 300.0,
+            "v_f": 1.0e6
+        }),
+    });
+    let mut ctx = Ctx::new(&res_disp_map);
+    ctx.library = Some(lib);
+    let res_disp = Ems.solve(&ex_disp, &sp_disp, &mut ctx).unwrap();
+    let _ = (&resolver, &exchange);
+    assert!(
+        res_disp
+            .diagnostics
+            .as_ref()
+            .is_some_and(|dg| dg.warnings.iter().any(|w| w.code == "sheet2d_dispersive_hdm_fallback")),
+        "expected sheet2d_dispersive_hdm_fallback diagnostic on dispersive sweep with prom_tol"
+    );
+    assert_eq!(res_disp.scalar("symbolic_count"), Some(1.0), "dispersive sweep must reuse single symbolic LU");
+    let d_disp = DrivenPortData::of(&res_disp).unwrap();
+    for (k, &f_hz) in d_disp.freqs_hz.iter().enumerate() {
+        let sigma = kubo_graphene_isotropic(2.0 * PI * f_hz, 300.0, 0.40 * EV_TO_J, 0.5e-12).unwrap();
+        let (t_ex, r_ex, a_ex) = sheet2d_fresnel_normal_tra(sigma, 1.0, 1.0);
+        let s11 = c(d_disp.s_matrix[k][0][0][0], d_disp.s_matrix[k][0][0][1]);
+        let s21 = c(d_disp.s_matrix[k][1][0][0], d_disp.s_matrix[k][1][0][1]);
+        assert!((s21.norm_sqr() - t_ex).abs() < 1e-5, "T mismatch at {f_hz} Hz");
+        assert!((s11.norm_sqr() - r_ex).abs() < 1e-5, "R mismatch at {f_hz} Hz");
+        assert!(((1.0 - s11.norm_sqr() - s21.norm_sqr()) - a_ex).abs() < 1e-5, "A mismatch at {f_hz} Hz");
+    }
+}
+
+#[test]
+fn g_a3_1_resonant_graphene_disk_diffraction_energy_balance() {
+    let lib = load_repo_material_library();
+    let p_cell = 120.0e-9;
+    let h_sp = 120.0e-9;
+    let h_air = 120.0e-9;
+    let mut m_disk = Model::new_3d();
+    let b_sp = m_disk.box_("sp", (-0.5 * p_cell, -0.5 * p_cell, -h_sp), (0.5 * p_cell, 0.5 * p_cell, 0.0));
+    let b_air = m_disk.box_("air", (-0.5 * p_cell, -0.5 * p_cell, 0.0), (0.5 * p_cell, 0.5 * p_cell, h_air));
+    let disk = m_disk.circle("disk_2d", (0.0, 0.0), 30.0e-9);
+    m_disk.sheet("graphene_disk", disk, 0.0);
+    m_disk.overlay(&[("spacer", b_sp), ("air", b_air)]);
+    m_disk.periodic(
+        "px",
+        geom::select::Selector::parse("extreme(-x)").unwrap(),
+        geom::select::Selector::parse("extreme(+x)").unwrap(),
+        (p_cell, 0.0, 0.0),
+    );
+    m_disk.periodic(
+        "py",
+        geom::select::Selector::parse("extreme(-y)").unwrap(),
+        geom::select::Selector::parse("extreme(+y)").unwrap(),
+        (0.0, p_cell, 0.0),
+    );
+    let g_disk = mesh_model(&m_disk.list, &MeshPlan::simple(30.0e-9)).expect("graphene disk unit cell mesh");
+    let ex_disk = Mesh::from_solver_mesh(&g_disk.mesh).unwrap();
+    let r_disk = GeomResolver(&g_disk);
+
+    let mut sp_disk = ProblemSpec::new("ems", 2, "driven");
+    sp_disk.study.params = json!({
+        "f_min": 5.0e12,
+        "f_max": 35.0e12,
+        "n_points": 5,
+        "prom_tol": 1e-4
+    });
+    sp_disk.materials.insert("spacer".into(), MaterialAssign::Props([("eps_r".to_string(), 2.1)].into()));
+    sp_disk.materials.insert("air".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    sp_disk.bcs.push(BcSpec {
+        on: "extreme(-x)".into(),
+        kind: "periodic".into(),
+        params: json!({ "dest": "extreme(+x)", "phase": 0.0 }),
+    });
+    sp_disk.bcs.push(BcSpec {
+        on: "extreme(-y)".into(),
+        kind: "periodic".into(),
+        params: json!({ "dest": "extreme(+y)", "phase": 0.0 }),
+    });
+    sp_disk.bcs.push(BcSpec { on: "extreme(-z)".into(), kind: "pec".into(), params: json!({}) });
+    sp_disk.bcs.push(BcSpec {
+        on: "extreme(+z)".into(),
+        kind: "diffraction_port".into(),
+        params: json!({ "name": "top", "m_max": 0, "n_max": 0 }),
+    });
+    sp_disk.bcs.push(BcSpec {
+        on: "graphene_disk".into(),
+        kind: "sheet_2d".into(),
+        params: json!({
+            "material": "graphene",
+            "mu_c_eV": 0.40,
+            "tau_s": 0.5e-12,
+            "temperature": 300.0
+        }),
+    });
+    let mut ctx = Ctx::new(&r_disk);
+    ctx.library = Some(lib);
+    let res = Ems.solve(&ex_disk, &sp_disk, &mut ctx).unwrap();
+    let d = DrivenPortData::of(&res).unwrap();
+    let sol_f = res.solutions[0].value.unwrap();
+    let k_idx = d.freqs_hz.iter().position(|&f| (f - sol_f).abs() < 1.0).unwrap();
+    let idx_tm = d.ports.iter().position(|n| n == "top:(0,0)TM").unwrap();
+    let total_refl: f64 = d.s_matrix[k_idx].iter().map(|row| c(row[idx_tm][0], row[idx_tm][1]).norm_sqr()).sum();
+    let a_s = 1.0 - total_refl;
+    let p_loss = res.scalar("P_loss (W)").unwrap();
+    assert!(
+        (p_loss - a_s).abs() < 1e-4,
+        "G-A3-1 graphene disk energy balance at {:.3} THz: P_loss={p_loss:.6e} vs A_S={a_s:.6e}",
+        sol_f / 1e12
+    );
+}

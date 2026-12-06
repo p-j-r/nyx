@@ -2,7 +2,7 @@
 
 **Add a boundary or domain condition** · access `edit`: changes the project
 
-`on` is a selector over the geometry (`outer & plane(x = 0)`), a boundary name or a region name.
+`on` is a selector over the geometry (`outer & plane(x = 0)`), a boundary name or a region name. Note: `dim=2` models lie in the `(x, z)` cross-section plane (`x` lateral, `z` normal, `plane(x = ...)` / `plane(z = ...)`, `in_box([x0, 0, z0], [x1, 0, z1])`, and 3-component loads/displacements use `[x, y, z]`).
 
 ## Arguments
 

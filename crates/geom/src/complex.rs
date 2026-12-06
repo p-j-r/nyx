@@ -2036,7 +2036,10 @@ impl Complex {
         }
         for (ri, r) in self.regions.iter().enumerate() {
             if r.measure.is_nan() || r.measure < 0.0 {
-                return Err(format!("region '{}' has negative area {}", r.name, r.measure));
+                return Err(format!(
+                    "region '{}' has negative area {} (check add_overlay order: later regions overwrite earlier ones)",
+                    r.name, r.measure
+                ));
             }
             for &l in &r.loops {
                 if (l as usize) >= n_loop {
@@ -2064,7 +2067,10 @@ impl Complex {
                 return Err(format!("region '{}' area {} disagrees with its loops {a}", r.name, r.measure));
             }
             if r.measure < 0.0 {
-                return Err(format!("region '{}' has negative area {}", r.name, r.measure));
+                return Err(format!(
+                    "region '{}' has negative area {} (check add_overlay order: later regions overwrite earlier ones)",
+                    r.name, r.measure
+                ));
             }
             total += r.measure;
         }
