@@ -10,6 +10,7 @@ Evaluates the scalar or composite (`weighted_sum`, `smooth_min`) objective `J(p)
 |---|---|---|---|---|
 | `fd_check` | true or false or object | no |  | optional central finite-difference spot-check against the adjoint gradient |
 | `include_densities` | true or false | no |  | include projected physical densities in the reply when topology parameters are present, default true |
+| `isolate` | true or false | no |  | run in an isolated worker process so out-of-memory stops or cancellation cannot affect the engine (default: follows engine worker isolation policy) |
 | `objective` | object | yes |  | scalar or composite objective (`weighted_sum`, `smooth_min`) differentiated by discrete adjoint or modal sensitivity |
 | `params` | list of object | yes |  | design parameters differentiated or optimized (`param_var`, `material_scalar`, `eme_segment_length`, or `topology_density`). each item: one scalar CAD, scalar material, EME segment-length, or cellwise topology-density design parameter |
 | `params[].beta` | number | no |  | Heaviside tanh projection sharpness beta (>= 0, default 1.0) |
@@ -34,6 +35,7 @@ Evaluates the scalar or composite (`weighted_sum`, `smooth_min`) objective `J(p)
 | `params[].val_min_im` | number | no |  | void imaginary permittivity endpoint at rho_bar = 0 (default 0.0) |
 | `physics` | text: `dfs`, `ems`, `sms` | no |  | the three-letter code of the physics |
 | `shape_step_rel` | number | no |  | optional relative CAD step size for harmonic boundary velocity extraction, default 1e-6 |
+| `wait` | true or false | no |  | wait until finished (default true); when false, start as a background job and return { job } |
 
 Lengths are in metres and every unit is SI unless the argument says otherwise.
 

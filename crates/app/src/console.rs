@@ -137,6 +137,7 @@ mod tests {
             &["--script", "quit"],
             &["--job", "dir"],
             &["--worker"],
+            &["--worker-loop"],
         ] {
             assert!(!wants_console(&args(a)), "{a:?}");
         }

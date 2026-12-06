@@ -149,6 +149,10 @@ fn main() -> eframe::Result {
         let _ = nyx_engine::init_thread_pool_for_role(Some(2));
         std::process::exit(nyx_engine::worker::serve(&args));
     }
+    if args.first().map(String::as_str) == Some("--worker-loop") {
+        let _ = nyx_engine::init_thread_pool();
+        std::process::exit(nyx_engine::worker::serve_loop());
+    }
     if args.first().map(String::as_str) == Some("queue") {
         std::process::exit(nyx_engine::shared_queue::cli(&args[1..]));
     }

@@ -513,3 +513,211 @@ fn workspace_tmp_jobs_stages_worker_h5_on_same_fs_and_cleans_up() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn persistent_worker_loop_reuses_process_across_consecutive_isolated_solves() {
+    let mut e = open("15_soi_wire");
+    let r1 = e.call("solve_run", &json!({ "isolate": true })).unwrap();
+    assert_eq!(r1["worker"]["reused"], json!(false), "{r1}");
+    let pid1 = r1["worker"]["pid"].as_u64().expect("worker.pid on first solve");
+
+    e.call("set_param", &json!({ "name": "w", "value": 5.2e-7 })).unwrap();
+    let r2 = e.call("solve_run", &json!({ "isolate": true })).unwrap();
+    assert_eq!(r2["worker"]["reused"], json!(true), "{r2}");
+    assert_eq!(r2["worker"]["pid"].as_u64(), Some(pid1), "{r2}");
+
+    let mut inproc = open("15_soi_wire");
+    inproc.call("set_param", &json!({ "name": "w", "value": 5.2e-7 })).unwrap();
+    inproc.call("solve_run", &json!({ "isolate": false })).unwrap();
+
+    let (a, stale_a) = inproc.result("ems").unwrap();
+    let (b, stale_b) = e.result("ems").unwrap();
+    assert!(!stale_a && !stale_b);
+    same_numbers(a, b, "persistent worker bit-exactness on 15_soi_wire");
+}
+
+#[test]
+fn cancel_kills_persistent_worker_and_respawns_for_next_job() {
+    let mut e = open("14_box_cavity");
+    e.call("set_mesh", &json!({ "h": 0.008, "sweep": [{ "domain_offset": 0, "n": 3, "thickness": 0.03 }] })).unwrap();
+    let warm = e.call("solve_run", &json!({ "isolate": true })).unwrap();
+    assert_eq!(warm["worker"]["reused"], json!(false), "{warm}");
+    let pid1 = warm["worker"]["pid"].as_u64().expect("warm worker pid");
+
+    e.call("set_mesh", &json!({ "h": 0.003, "sweep": [{ "domain_offset": 0, "n": 8, "thickness": 0.03 }] })).unwrap();
+    let id = e.call("solve_run", &json!({ "isolate": true, "wait": false })).unwrap()["job"].as_u64().unwrap();
+    let started = Instant::now();
+    while e.jobs().info(id).is_some_and(|i| i.stage.is_empty() && i.state == JobState::Running) {
+        assert!(started.elapsed() < Duration::from_secs(30), "the isolated solve never reported a stage");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(e.jobs().info(id).unwrap().state, JobState::Running, "solve finished before cancel could fire");
+    assert!(e.jobs().cancel(id));
+    let asked = Instant::now();
+    let err = e.wait(id).unwrap_err();
+    let cancel_elapsed = asked.elapsed();
+    assert_eq!(err.code(), "cancelled", "{err}");
+    assert!(cancel_elapsed < Duration::from_millis(500), "persistent worker kill on cancel took {:?}", cancel_elapsed);
+
+    e.call("set_mesh", &json!({ "h": 0.008, "sweep": [{ "domain_offset": 0, "n": 3, "thickness": 0.03 }] })).unwrap();
+    let respawned = e.call("solve_run", &json!({ "isolate": true })).unwrap();
+    assert_eq!(respawned["worker"]["reused"], json!(false), "{respawned}");
+    let pid2 = respawned["worker"]["pid"].as_u64().expect("respawned worker pid");
+    assert_ne!(pid2, pid1, "cancelled worker must be replaced by a fresh process");
+}
+
+#[test]
+fn isolated_sensitivity_and_optimize_match_in_process_and_preserve_store_checkpoint_and_topology() {
+    // (a) sensitivity_run parity
+    let sens_args = |isolate: bool| {
+        json!({
+            "physics": "ems",
+            "objective": { "kind": "effective_index", "mode": 0 },
+            "params": [{ "kind": "param_var", "name": "w" }],
+            "isolate": isolate
+        })
+    };
+    let mut s_inproc = open("15_soi_wire");
+    let sens_in = s_inproc.call("sensitivity_run", &sens_args(false)).unwrap();
+    let mut s_iso = open("15_soi_wire");
+    let sens_out = s_iso.call("sensitivity_run", &sens_args(true)).unwrap();
+    assert!(sens_out["worker"]["pid"].as_u64().is_some(), "{sens_out}");
+    let obj_in = sens_in["objective"].as_f64().unwrap();
+    let obj_out = sens_out["objective"].as_f64().unwrap();
+    let grad_in = sens_in["flat_gradient"][0].as_f64().unwrap();
+    let grad_out = sens_out["flat_gradient"][0].as_f64().unwrap();
+    assert!((obj_in - obj_out).abs() < 1e-12, "sensitivity objective mismatch: {obj_in} vs {obj_out}");
+    assert!((grad_in - grad_out).abs() < 1e-12, "sensitivity gradient mismatch: {grad_in} vs {grad_out}");
+
+    // (b) optimize_run parity + wait=false + job_wait + StoreLink + checkpoint_path
+    let ws = std::env::temp_dir().join(format!("nyx-worker-opt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    let ckpt_path = ws.join("opt_checkpoint.json");
+
+    let mut o_inproc = open("15_soi_wire");
+    let opt_in = o_inproc
+        .call(
+            "optimize_run",
+            &json!({
+                "physics": "ems",
+                "algorithm": "lbfgs",
+                "max_iters": 3,
+                "objective": { "kind": "effective_index", "mode": 0, "target_neff": 2.45 },
+                "params": [{ "kind": "param_var", "name": "w", "min": 3e-7, "max": 7e-7 }],
+                "isolate": false
+            }),
+        )
+        .unwrap();
+
+    let mut o_iso = open("15_soi_wire");
+    o_iso.call("store_save", &json!({ "workspace": ws.to_str().unwrap() })).unwrap();
+    let started = o_iso
+        .call(
+            "optimize_run",
+            &json!({
+                "physics": "ems",
+                "algorithm": "lbfgs",
+                "max_iters": 3,
+                "objective": { "kind": "effective_index", "mode": 0, "target_neff": 2.45 },
+                "params": [{ "kind": "param_var", "name": "w", "min": 3e-7, "max": 7e-7 }],
+                "checkpoint_path": ckpt_path.to_str().unwrap(),
+                "isolate": true,
+                "wait": false
+            }),
+        )
+        .unwrap();
+    let job_id = started["job"].as_u64().expect("async optimize_run returns { job }");
+    let opt_out = o_iso.call("job_wait", &json!({ "id": job_id })).unwrap();
+    assert!(opt_out["worker"]["pid"].as_u64().is_some(), "{opt_out}");
+    assert!(
+        (opt_in["initial_objective"].as_f64().unwrap() - opt_out["initial_objective"].as_f64().unwrap()).abs() < 1e-12,
+        "{opt_in} vs {opt_out}"
+    );
+    assert!(
+        (opt_in["final_objective"].as_f64().unwrap() - opt_out["final_objective"].as_f64().unwrap()).abs() < 1e-12,
+        "{opt_in} vs {opt_out}"
+    );
+    assert!(
+        (opt_in["final_params"]["w"].as_f64().unwrap() - opt_out["final_params"]["w"].as_f64().unwrap()).abs() < 1e-12,
+        "{opt_in} vs {opt_out}"
+    );
+    assert!(ckpt_path.is_file(), "checkpoint_path not written by parent Engine");
+    let ckpt_json: Value = serde_json::from_str(&std::fs::read_to_string(&ckpt_path).unwrap()).unwrap();
+    assert!(ckpt_json.is_object(), "{ckpt_json}");
+    let runs = o_iso.call("store_runs", &json!({})).unwrap();
+    let runs_arr = runs.as_array().expect("store_runs array");
+    assert_eq!(runs_arr.len(), 1, "{runs}");
+    assert_eq!(runs_arr[0]["status"], "ok", "{runs}");
+
+    // (c) 2D topology_density MMA preserving topology_density CellField
+    let topo_args = |isolate: bool, max_iters: u64| {
+        json!({
+            "physics": "sms",
+            "algorithm": "mma",
+            "max_iters": max_iters,
+            "objective": { "kind": "compliance" },
+            "params": [{
+                "kind": "topology_density",
+                "domain": "plate",
+                "property": "E",
+                "val_min": 2e8,
+                "val_max": 2e11,
+                "initial_density": 0.5,
+                "filter_radius": 0.04,
+                "simp_penalty": 3.0,
+                "beta": 1.0,
+                "eta": 0.5
+            }],
+            "constraints": [{ "kind": "volume_fraction", "max_fraction": 0.5, "param_index": 0 }],
+            "isolate": isolate
+        })
+    };
+    let mut t_inproc = open("02_cantilever");
+    t_inproc.call("set_mesh", &json!({ "h": 0.05 })).unwrap();
+    let t_in = t_inproc.call("optimize_run", &topo_args(false, 2)).unwrap();
+
+    let mut t_iso = open("02_cantilever");
+    t_iso.call("set_mesh", &json!({ "h": 0.05 })).unwrap();
+    let t_out = t_iso.call("optimize_run", &topo_args(true, 2)).unwrap();
+    assert!(t_out["worker"]["pid"].as_u64().is_some(), "{t_out}");
+    assert!(
+        (t_in["final_objective"].as_f64().unwrap() - t_out["final_objective"].as_f64().unwrap()).abs()
+            <= 1e-10 * t_in["final_objective"].as_f64().unwrap().abs().max(1.0),
+        "topology MMA objective mismatch: {t_in} vs {t_out}"
+    );
+    let cf_in = t_inproc.result("sms").unwrap().0.solutions[0]
+        .cell_fields
+        .iter()
+        .find(|f| f.name == "topology_density")
+        .expect("inproc topology_density CellField");
+    let cf_out = t_iso.result("sms").unwrap().0.solutions[0]
+        .cell_fields
+        .iter()
+        .find(|f| f.name == "topology_density")
+        .expect("isolated topology_density CellField");
+    assert_eq!(cf_in.re.len(), cf_out.re.len());
+    for (a, b) in cf_in.re.iter().zip(&cf_out.re) {
+        assert!((a - b).abs() < 1e-10, "topology_density CellField mismatch: {a} vs {b}");
+    }
+
+    // (d) job_cancel on isolated optimize_run
+    let mut c_iso = open("02_cantilever");
+    c_iso.call("set_mesh", &json!({ "h": 0.025 })).unwrap();
+    let mut cancel_args = topo_args(true, 40);
+    cancel_args["wait"] = json!(false);
+    let cid = c_iso.call("optimize_run", &cancel_args).unwrap()["job"].as_u64().unwrap();
+    let t_wait = Instant::now();
+    while c_iso.jobs().info(cid).is_some_and(|i| i.stage.is_empty() && i.state == JobState::Running) {
+        assert!(t_wait.elapsed() < Duration::from_secs(30), "optimize_run never entered Running stage");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(c_iso.jobs().info(cid).unwrap().state, JobState::Running);
+    assert_eq!(c_iso.call("job_cancel", &json!({ "id": cid })).unwrap()["cancelled"], true);
+    let cancel_err = c_iso.call("job_wait", &json!({ "id": cid })).unwrap_err();
+    assert_eq!(cancel_err.code(), "cancelled", "{cancel_err}");
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

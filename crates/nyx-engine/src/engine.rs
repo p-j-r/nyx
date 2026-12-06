@@ -9,7 +9,7 @@
 //! never has to remember to invalidate them: a result whose key is not the one its physics has now is *stale* and says so. A key is a cache key
 //! (ADR 64, ADR 84): it is never stored in a file or sent to a front-end.
 
-use crate::jobs::{JobId, JobOutput, JobRunner, Lane, Opened};
+use crate::jobs::{JobId, JobOutput, JobRunner, Lane, Opened, OptimizeOutcome};
 use crate::meshing::{FemcoreMesher, MeshedModel, Mesher};
 use crate::project::Project;
 use crate::queue::{solve_key, JobMeta, QueueOpts, SolveSummary, Stages};
@@ -72,6 +72,13 @@ pub(crate) enum Pending {
     Convergence {
         physics: String,
         key: String,
+    },
+    Sensitivity {
+        generation: u64,
+    },
+    Optimize {
+        generation: u64,
+        checkpoint_path: Option<PathBuf>,
     },
     Open,
     Export,
@@ -148,6 +155,8 @@ pub struct Engine {
     pub(crate) circuit_runs: crate::circuit::CircuitRunCache,
     /// bounded 64 MiB LRU cache of solved 2D sweep points (`(sweep_id, index)`) for instant click-to-preview
     pub(crate) sweep_previews: crate::sweep::SweepPreviewCache,
+    /// pool of warm persistent `--worker-loop` child worker processes reused across isolated solves/optimizations
+    pub(crate) worker_pool: Arc<crate::worker::WorkerPool>,
 }
 
 /// What a worker reported, in words for the log of the run.
@@ -367,6 +376,7 @@ impl Engine {
             last_results_h5: None,
             circuit_runs: Default::default(),
             sweep_previews: Default::default(),
+            worker_pool: Arc::new(crate::worker::WorkerPool::new()),
         }
     }
 
@@ -1081,8 +1091,11 @@ impl Engine {
         } else {
             None
         };
+        let remote = remote.map(|spec| (spec, self.worker_pool.clone()));
         // a solve that could not be isolated stays in this process even when the queue is the default
-        let shared = shared_q.zip(remote.clone()).map(|(q, spec)| (q, spec, self.worker.clone().unwrap_or_default()));
+        let shared = shared_q
+            .zip(remote.clone().map(|(s, _)| s))
+            .map(|(q, spec)| (q, spec, self.worker.clone().unwrap_or_default()));
         let (own_items, gate) = (self.shared_own.clone(), self.mesh_gate.clone());
         let shared_id: Arc<std::sync::Mutex<Option<String>>> = Default::default();
         let (owner, session, priority, stamp_now) =
@@ -1244,12 +1257,12 @@ impl Engine {
                         }
                         (r, f, None, save_fields, pa_out, None)
                     }
-                    Some(spec) => {
+                    Some((spec, pool)) => {
                         let mut spec_w = spec.clone();
                         if let Some(rs) = &resolved {
                             spec_w.warm = Some(crate::worker::WarmIo { input: rs.bytes.clone() });
                         }
-                        let done = crate::worker::run_remote(&spec_w, &progress)?;
+                        let done = crate::worker::run_remote_pooled(pool, &spec_w, &progress)?;
                         if resolved.is_some() {
                             warm_done = Some(crate::reuse::WarmDone {
                                 bytes: done.warm_out.clone().map(Arc::new),
@@ -1575,7 +1588,14 @@ impl Engine {
         if let Some(why) = self.job_blocked(id) {
             return Err(Error::invalid(format!("job {id} cannot start: {why}")));
         }
-        let outcome = self.jobs.wait(id);
+        let outcome = loop {
+            if self.cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = self.jobs.cancel(id);
+            }
+            if let Some(res) = self.jobs.wait_timeout(id, std::time::Duration::from_millis(25)) {
+                break res;
+            }
+        };
         self.apply(id, outcome)
     }
 
@@ -1813,6 +1833,114 @@ impl Engine {
                 self.last_results_h5 = Some((self.stamp(), PathBuf::from(&path)));
                 Ok(json!({ "title": self.project.title, "path": path, "cells": cells, "results": physics }))
             }
+            (Pending::Sensitivity { generation }, Ok(JobOutput::Sensitivity { .. }))
+                if generation != self.generation =>
+            {
+                Err(Error::invalid("the project was replaced while this sensitivity run ran; its results were dropped"))
+            }
+            (Pending::Sensitivity { .. }, Ok(JobOutput::Sensitivity { mut reply, worker })) => {
+                if let Some(w) = worker {
+                    reply["worker"] = json!(w);
+                }
+                Ok(reply)
+            }
+            (Pending::Optimize { generation, .. }, Ok(JobOutput::Optimize(_))) if generation != self.generation => {
+                Err(Error::invalid("the project was replaced while this optimization ran; its results were dropped"))
+            }
+            (Pending::Optimize { checkpoint_path, .. }, Ok(JobOutput::Optimize(box_out))) => {
+                let OptimizeOutcome {
+                    mut reply,
+                    target,
+                    apply_project,
+                    updated_project,
+                    final_result,
+                    final_model,
+                    final_mesh_own,
+                    worker,
+                    algorithm,
+                    total_iters,
+                    init_obj,
+                    final_obj,
+                    seconds,
+                } = *box_out;
+                if apply_project {
+                    if let Some(proj) = updated_project {
+                        self.project = proj;
+                    }
+                    let mut resolved_model = None;
+                    if let Some(m) = final_model {
+                        if !final_mesh_own {
+                            self.install_model(self.mesh_key(), Arc::clone(&m));
+                        }
+                        resolved_model = Some(m);
+                    } else if !final_mesh_own {
+                        self.model = None;
+                    }
+                    if let Some(res) = final_result {
+                        let model_for_res = match resolved_model {
+                            Some(m) => m,
+                            None => self.ensure_physics_model(&target)?,
+                        };
+                        let key = self.problem_key(&target).unwrap_or_default();
+                        let final_rec_mesh = model_for_res.result_mixed_mesh(&res);
+                        let results_vec = vec![res];
+                        let log_lines = vec![format!(
+                            "optimize_run ({algorithm}) finished in {total_iters} iterations: J = {init_obj:.6e} -> {final_obj:.6e}"
+                        )];
+                        let run_json = self.record_with_options(
+                            &self.project.clone(),
+                            RunOutcome::Solved(&results_vec),
+                            seconds,
+                            &log_lines,
+                            Some(final_rec_mesh),
+                            true,
+                            &[],
+                        );
+                        let run_id = run_json.get("id").and_then(Value::as_str).map(String::from);
+                        if let Some(rid) = run_id.as_deref() {
+                            if let Some(p) = self
+                                .link
+                                .as_ref()
+                                .map(|l| l.dir.run_dir(&l.experiment, rid).join("results.h5"))
+                                .filter(|p| p.is_file())
+                            {
+                                self.last_results_h5 = Some((self.stamp(), p));
+                            }
+                        }
+                        if let Some(res_item) = results_vec.into_iter().next() {
+                            self.results.insert(
+                                target.clone(),
+                                Stored {
+                                    result: Arc::new(res_item),
+                                    key,
+                                    job: id,
+                                    at: Instant::now(),
+                                    model: model_for_res,
+                                    run: run_id,
+                                },
+                            );
+                        }
+                        if !run_json.is_null() {
+                            reply["run"] = run_json;
+                        }
+                    }
+                }
+                if let Some(w) = worker {
+                    reply["worker"] = json!(w);
+                }
+                if let Some(checked) = checkpoint_path {
+                    if let Some(parent) = checked.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| Error::invalid(format!("{}: {e}", parent.display())))?;
+                    }
+                    let text = serde_json::to_string_pretty(&nyx_physics::canonical_json(&reply))
+                        .map_err(|e| Error::invalid(format!("checkpoint serialization failed: {e}")))?;
+                    crate::path_guard::write_atomic_exclusive(&checked, text.as_bytes())
+                        .map_err(|e| Error::invalid(format!("{}: {e}", checked.display())))?;
+                    reply["checkpoint_path"] = json!(checked.to_string_lossy());
+                }
+                Ok(reply)
+            }
             (Pending::Solve { project, .. }, Err(e)) => {
                 let log = self.jobs.log(id);
                 // a failed or cancelled run is a record too: the table shows what was tried. A request cancelled before it started (replaced by a
@@ -1879,6 +2007,111 @@ impl Engine {
             peak_commit: worker.as_ref().and_then(|w| w.peak_commit).unwrap_or(0),
             seconds: results.iter().map(|r| r.seconds).sum(),
         });
+    }
+
+    pub(crate) fn install_cached_model(&mut self, key: String, model: Arc<MeshedModel>) {
+        self.model = Some((key, model));
+    }
+
+    /// Creates a self-contained in-process clone of engine state for running heavy-lane `sensitivity_run`
+    /// or `optimize_run` jobs without locking or mutating the parent [`Engine`] until [`Engine::apply`].
+    pub(crate) fn snapshot_for_heavy_job(&self) -> Engine {
+        let mut e = Engine::with(self.registry.clone(), self.mesher.clone());
+        e.isolable = self.isolable;
+        e.set_base_library_with_hash(self.base_library().clone(), self.base_library_hash().to_string());
+        e.project = self.project.clone();
+        e.model = self.model.clone();
+        e.results = self.results.clone();
+        e.path_roots = self.path_roots.clone();
+        e.offline = self.offline;
+        e.cancel_flag = self.cancel_flag.clone();
+        e
+    }
+
+    /// Resolves whether a heavy task (`sensitivity_run` / `optimize_run`) on `target` should execute in
+    /// an isolated worker process and prepares its [`RemoteSpec`] + [`WorkerPool`] when so.
+    pub(crate) fn prepare_task_worker(
+        &mut self,
+        target: &str,
+        explicit_isolate: Option<bool>,
+        force_isolate: bool,
+    ) -> Result<Option<(crate::worker::RemoteSpec, Arc<crate::worker::WorkerPool>)>, Error> {
+        let ask_explicit = self.isolate_locked || explicit_isolate == Some(true);
+        let want_worker = if explicit_isolate == Some(false) {
+            false
+        } else if ask_explicit {
+            true
+        } else if !self.isolate_default || self.worker.is_none() || !self.isolable || cfg!(not(feature = "hdf5")) {
+            false
+        } else if force_isolate || std::env::var_os("NYX_WORKER_DRILL").is_some() {
+            true
+        } else {
+            let model = self.ensure_physics_model(target)?;
+            !can_use_local_fast_path(&self.project, &[target.to_string()], model.mesh(), self.isolate_locked, None)
+        };
+        if !want_worker {
+            return Ok(None);
+        }
+        let why_not = if self.worker.is_none() {
+            Some("this engine has no worker program (`Engine::set_worker`: nyx and nyx-mcp use themselves)")
+        } else if !self.isolable {
+            Some("this engine has a registry or mesher of its own, which a worker process cannot rebuild")
+        } else if cfg!(not(feature = "hdf5")) {
+            Some("this build has no HDF5 support, which the worker needs to hand its results back")
+        } else {
+            None
+        };
+        if let Some(why) = why_not {
+            if ask_explicit {
+                return Err(Error::invalid(format!("`isolate` is not possible: {why}")));
+            }
+            return Ok(None);
+        }
+        let Some(worker) = self.worker.clone() else {
+            return Ok(None);
+        };
+        let library = self.library()?;
+        let targets = vec![target.to_string()];
+        let (seed_done, seed_models, _, _) = self.collect_upstream_seeds(&self.project, &targets);
+        let seed = if !seed_done.is_empty() {
+            let primary_m =
+                self.model().cloned().or_else(|| seed_models.values().next().cloned()).map(|m| m.mixed_mesh());
+            primary_m.map(|primary_mesh| {
+                let mut own_meshes = BTreeMap::new();
+                for (code, res) in &seed_done {
+                    if let Some(m) = seed_models.get(code) {
+                        let md = m.result_mixed_mesh(res);
+                        if self.project.has_own_mesh(code) || !crate::worker::same_mixed_mesh(&md, &primary_mesh) {
+                            own_meshes.insert(code.clone(), (*md).clone());
+                        }
+                    }
+                }
+                Arc::new(crate::worker::SeedBundle {
+                    project: self.project.clone(),
+                    primary_mesh: (*primary_mesh).clone(),
+                    own_meshes,
+                    results: seed_done,
+                })
+            })
+        } else {
+            None
+        };
+        Ok(Some((
+            crate::worker::RemoteSpec {
+                worker,
+                project_json: self.project.to_json(),
+                materials: crate::worker::material_texts_for_project(&self.project, &library),
+                targets,
+                warm: None,
+                save_fields: true,
+                post_analyses: vec![],
+                retain_amr_data: false,
+                path_roots: self.path_roots.clone(),
+                job_root: self.job_root(),
+                seed,
+            },
+            self.worker_pool.clone(),
+        )))
     }
 
     /// Makes `model` (built for mesh key `key`) the engine's mesh unless a mesh that is current for the project is already there. True when it

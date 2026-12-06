@@ -55,6 +55,31 @@ pub enum JobOutput {
     QmcSweep(Value),
     /// a superconducting circuit parameter sweep finished on the heavy lane
     CircuitSweep(Value),
+    /// a discrete adjoint sensitivity evaluation finished on the heavy lane (in-process or isolated worker)
+    Sensitivity {
+        reply: Value,
+        worker: Option<WorkerRun>,
+    },
+    /// a gradient-based optimization run finished on the heavy lane (in-process or isolated worker)
+    Optimize(Box<OptimizeOutcome>),
+}
+
+/// Output produced by [`crate::optimize::run_optimize_core`] or an isolated optimization worker,
+/// applied to the parent [`Engine`](crate::Engine) inside `Engine::apply`.
+pub struct OptimizeOutcome {
+    pub reply: Value,
+    pub target: String,
+    pub apply_project: bool,
+    pub updated_project: Option<Project>,
+    pub final_result: Option<SolveResult>,
+    pub final_model: Option<Arc<MeshedModel>>,
+    pub final_mesh_own: bool,
+    pub worker: Option<WorkerRun>,
+    pub algorithm: String,
+    pub total_iters: usize,
+    pub init_obj: f64,
+    pub final_obj: f64,
+    pub seconds: f64,
 }
 
 /// What a worker process measured of its own solve: the most memory it used, in bytes (the in-process job cannot know: the process is shared).
@@ -62,6 +87,12 @@ pub enum JobOutput {
 pub struct WorkerRun {
     pub peak_working_set: Option<u64>,
     pub peak_commit: Option<u64>,
+    /// OS process id of the worker process that executed this job, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// True when this job reused an already-running persistent `--worker-loop` child process.
+    #[serde(default)]
+    pub reused: bool,
     /// the run was done by the queue worker of the workspace, which has added its row to the history itself (Q3)
     #[serde(skip)]
     pub shared: bool,

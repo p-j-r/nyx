@@ -1913,6 +1913,9 @@
         "include_densities": {
           "type": "boolean"
         },
+        "isolate": {
+          "type": "boolean"
+        },
         "objective": {
           "oneOf": [
             {
@@ -2151,6 +2154,9 @@
         },
         "shape_step_rel": {
           "type": "number"
+        },
+        "wait": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -2233,6 +2239,9 @@
         },
         "gtol": {
           "type": "number"
+        },
+        "isolate": {
+          "type": "boolean"
         },
         "max_iters": {
           "type": "integer"
@@ -2491,6 +2500,9 @@
         },
         "shape_step_rel": {
           "type": "number"
+        },
+        "wait": {
+          "type": "boolean"
         },
         "xtol": {
           "type": "number"

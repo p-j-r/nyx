@@ -297,6 +297,39 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Checkout repository for Python package build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build and smoke-test pure-Python nyx-photonics wheel and sdist
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          cargo_ver = tomllib.loads(Path("Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
+          py_ver = tomllib.loads(Path("python/pyproject.toml").read_text("utf-8"))["project"]["version"]
+          if cargo_ver != py_ver:
+              raise SystemExit(f"Version mismatch: Cargo.toml={cargo_ver} vs python/pyproject.toml={py_ver}")
+          print(f"Verified package version consistency: {py_ver}")
+          PY
+          python -m pip install --quiet build==1.2.2.post1 setuptools==78.1.0 wheel==0.45.1
+          rm -rf dist-python
+          python -m build --no-isolation python --outdir dist-python
+          ls -lh dist-python
+          test -n "$(ls dist-python/nyx_photonics-*-py3-none-any.whl 2>/dev/null)"
+          test -n "$(ls dist-python/nyx_photonics-*.tar.gz 2>/dev/null)"
+          python -m venv /tmp/nyx-wheel-venv
+          /tmp/nyx-wheel-venv/bin/python -m pip install --quiet --no-deps dist-python/nyx_photonics-*.whl
+          /tmp/nyx-wheel-venv/bin/python -c "import nyx; assert hasattr(nyx, 'Session') and hasattr(nyx, 'Array2D')"
+          rm -rf /tmp/nyx-wheel-venv
+
       - name: Download all platform release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -308,6 +341,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cp dist-python/nyx_photonics-*.whl dist-python/nyx_photonics-*.tar.gz release-assets/
           cd release-assets
           shopt -s nullglob
           artifacts=()
@@ -317,14 +351,14 @@ jobs:
               *) artifacts+=("$f") ;;
             esac
           done
-          sha256sum "${artifacts[@]}" > SHA256SUMS.txt
+          LC_ALL=C sha256sum "${artifacts[@]}" > SHA256SUMS.txt
           cat *.blake3 > BLAKE3SUMS.txt
           ls -lh
 
           cd ..
           rm -rf public-release
           mkdir -p public-release
-          for f in release-assets/nyx-setup-* release-assets/nyx-*-windows-msvc.zip release-assets/nyx-*-linux-gnu.zip release-assets/nyx-*-apple-darwin.dmg release-assets/nyx-*-apple-darwin.zip; do
+          for f in release-assets/nyx-setup-* release-assets/nyx-*-windows-msvc.zip release-assets/nyx-*-linux-gnu.zip release-assets/nyx-*-apple-darwin.dmg release-assets/nyx-*-apple-darwin.zip release-assets/nyx_photonics-*.whl release-assets/nyx_photonics-*.tar.gz; do
             case "$f" in
               *.blake3) continue ;;
             esac
@@ -332,7 +366,7 @@ jobs:
               cp "$f" public-release/
             fi
           done
-          (cd public-release && LC_ALL=C sha256sum nyx-* > SHA256SUMS.txt)
+          (cd public-release && shopt -s nullglob && LC_ALL=C sha256sum nyx-* nyx_photonics-* > SHA256SUMS.txt)
           ls -lh public-release
 
       - name: Upload combined release artifact bundle
@@ -357,15 +391,48 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
-            Cross-platform binary release of `nyx` (Windows x86_64, Linux x86_64, macOS arm64 & x86_64).
+            Cross-platform binary release of `nyx` (Windows x86_64, Linux x86_64, macOS arm64 & x86_64) plus the pure-Python `nyx-photonics` RPC client wheel & sdist (`AGPL-3.0-only OR LicenseRef-nyx-Commercial`).
 
-            Prebuilt binaries include built-in `wgpu`/WGSL GPU compute acceleration (Vulkan / DirectX 12 / Metal) with automatic CPU fallback, pure-Rust HDF5 storage, and macOS portable `.zip` archives alongside `.dmg`.
+            Prebuilt binaries include built-in `wgpu`/WGSL GPU compute acceleration (Vulkan / DirectX 12 / Metal) with automatic CPU fallback, pure-Rust HDF5 storage, persistent `--worker-loop` isolation, and macOS portable `.zip` archives alongside `.dmg`.
+
+            ### Python Client Installation
+            - Install the zero-dependency RPC client from the attached wheel:
+              `pip install nyx_photonics-*.whl` (requires `nyx-mcp` or `nyx` on `PATH` or `NYX_BIN`).
 
             ### Verification
             - Verify download checksums against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`).
-            - Verify GitHub Actions SLSA build provenance for any binary:
+            - Verify GitHub Actions SLSA build provenance for any binary or wheel:
               `gh attestation verify <downloaded-file> --repo p-j-r/nyx`
 
             ### Notes
             - **macOS (unsigned / ad-hoc signed builds)**: after dragging `Nyx.app` into `Applications`, remove the quarantine attribute before first launch if Gatekeeper prompts:
               `xattr -dr com.apple.quarantine /Applications/Nyx.app`
+
+      - name: Publish Python distribution to PyPI (opt-in Trusted Publishing)
+        if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet twine==6.1.0
+          PYPI_TOKEN=$(python - <<'PY'
+          import json, os, urllib.request
+
+          req_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=pypi"
+          req = urllib.request.Request(
+              req_url,
+              headers={"Authorization": "bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              oidc_jwt = json.loads(resp.read().decode("utf-8"))["value"]
+          mint = urllib.request.Request(
+              "https://pypi.org/_/oidc/mint-token",
+              data=json.dumps({"token": oidc_jwt}).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(mint, timeout=30) as resp:
+              print(json.loads(resp.read().decode("utf-8"))["token"])
+          PY
+          )
+          echo "::add-mask::${PYPI_TOKEN}"
+          TWINE_USERNAME=__token__ TWINE_PASSWORD="${PYPI_TOKEN}" python -m twine upload --non-interactive dist-python/nyx_photonics-*

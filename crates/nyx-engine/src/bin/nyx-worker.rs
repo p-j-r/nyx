@@ -17,6 +17,10 @@ fn main() {
         let _ = nyx_engine::init_thread_pool_for_role(Some(2));
         std::process::exit(nyx_engine::worker::serve(&args));
     }
+    if args.first().map(String::as_str) == Some("--worker-loop") {
+        let _ = nyx_engine::init_thread_pool();
+        std::process::exit(nyx_engine::worker::serve_loop());
+    }
     let sandbox_env = std::env::var("NYX_WORKER_SANDBOX").ok();
     let parsed = nyx_engine::process::parse_worker_args(&args, sandbox_env.as_deref());
     if parsed.sandbox {

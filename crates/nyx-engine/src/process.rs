@@ -429,6 +429,11 @@ mod win_job {
         handle: *mut c_void,
     }
 
+    // SAFETY: A Win32 Job Object HANDLE is a kernel handle safe to move across threads
+    // and access via `&self` (`TerminateJobObject` is thread-safe; `Drop` takes `&mut self`).
+    unsafe impl Send for ChildJob {}
+    unsafe impl Sync for ChildJob {}
+
     impl ChildJob {
         pub(crate) fn kill_on_close_for(child: &std::process::Child) -> Option<Self> {
             use std::os::windows::io::AsRawHandle;
@@ -1372,6 +1377,12 @@ mod tests {
         assert!(p.sandbox);
         let p = super::parse_worker_args(&s(&["--job", "/tmp/job6"]), Some("0"));
         assert!(!p.sandbox);
+
+        // `--worker-loop` is preserved without a job_dir
+        let p = super::parse_worker_args(&s(&["--worker-loop"]), None);
+        assert!(!p.sandbox);
+        assert!(p.job_dir.is_none());
+        assert_eq!(p.forward_args, s(&["--worker-loop"]));
     }
 
     #[test]

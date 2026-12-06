@@ -27,8 +27,16 @@ pub const MAX_BATCH_LEN: usize = 64;
 pub const CHANNEL_CAP: usize = 256;
 const SLICE: Duration = Duration::from_millis(200);
 
-const POLLABLE_CMDS: &[&str] =
-    &["mesh_build", "solve_run", "convergence_check", "export_results", "open_results", "circuit_sweep"];
+const POLLABLE_CMDS: &[&str] = &[
+    "mesh_build",
+    "solve_run",
+    "convergence_check",
+    "export_results",
+    "open_results",
+    "circuit_sweep",
+    "sensitivity_run",
+    "optimize_run",
+];
 
 #[derive(Debug)]
 enum BoundedLine {
