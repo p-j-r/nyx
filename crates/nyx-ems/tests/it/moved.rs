@@ -84,7 +84,7 @@ fn the_lowest_mode_of_a_pec_guide_has_its_field_along_the_short_side_z() {
     s.materials.default.insert("eps_r".into(), 1.0);
     s.study = Study::Modes { freq: 12e9, n_target: 0.9, evanescent: false, n_modes: 1 };
     let r = common::solve(&mesh, &s).unwrap();
-    assert_eq!(names(&r), sorted(&["Ex", "Ey", "Ez", "|E|", "|Ey|", "|Exz|"]));
+    assert_eq!(names(&r), sorted(&["Ex", "Ey", "Ez", "|E|", "|Ey|", "|Exz|", "|H|", "Re Hx", "Re Hy", "Re Hz"]));
     assert!(peak(&r, 0, "Ez") > 20.0 * peak(&r, 0, "Ex"), "Ez {} Ex {}", peak(&r, 0, "Ez"), peak(&r, 0, "Ex"));
 }
 
@@ -100,13 +100,15 @@ fn optical_mode_stages_compose_to_the_one_call_solver() {
     let staged = solve_mode_pairs(&asm, 1.5, false, 3).unwrap();
     assert_eq!(whole.neff, staged.neff);
     let (fields, cells) = mode_fields_cells(&mesh, &staged, 0, 2.0e14, 2);
-    assert_eq!(fields.len(), 6);
+    assert_eq!(fields.len(), 10);
     // the components carry the wafer names: x lateral, z normal, y along the guide
-    for name in ["Ex", "Ez", "Ey"] {
-        let avg = cells.node_average(&mesh, name).unwrap();
-        let plot = fields.iter().find(|f| f.name == name).unwrap();
-        let scale = plot.values.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        assert!(avg.iter().zip(&plot.values).all(|(a, b)| (a - b).abs() < 1e-12 * scale), "{name}");
+    for (cell_name, plot_name) in
+        [("Ex", "Ex"), ("Ez", "Ez"), ("Ey", "Ey"), ("Hx", "Re Hx"), ("Hz", "Re Hz"), ("Hy", "Re Hy")]
+    {
+        let avg = cells.node_average(&mesh, cell_name).unwrap();
+        let plot = fields.iter().find(|f| f.name == plot_name).unwrap();
+        let scale = plot.values.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-300);
+        assert!(avg.iter().zip(&plot.values).all(|(a, b)| (a - b).abs() <= 1e-12 * scale), "{cell_name}");
     }
 }
 
@@ -122,11 +124,14 @@ fn optical_mode_solvers_name_their_components_in_wafer_axes() {
     s.study = Study::Modes { freq: 12e9, n_target: 1.6, evanescent: false, n_modes: 2 };
     // the real solver
     let real = common::solve(&mesh, &s).unwrap();
-    assert_eq!(names_of(&real), set(&["|E|", "|Exz|", "|Ey|", "Ex", "Ey", "Ez"]));
+    assert_eq!(names_of(&real), set(&["|E|", "|Exz|", "|Ey|", "Ex", "Ey", "Ez", "|H|", "Re Hx", "Re Hy", "Re Hz"]));
     // the complex solver (a tilted crystal)
     s.materials.aniso.get_mut(&1).unwrap().euler_deg = [0.0, 30.0, 0.0];
     let complex = common::solve(&mesh, &s).unwrap();
-    assert_eq!(names_of(&complex), set(&["|E|", "|Exz|", "|Ey|", "Re Ex", "Re Ey", "Re Ez"]));
+    assert_eq!(
+        names_of(&complex),
+        set(&["|E|", "|Exz|", "|Ey|", "Re Ex", "Re Ey", "Re Ez", "|H|", "Re Hx", "Re Hy", "Re Hz"])
+    );
 }
 
 #[test]

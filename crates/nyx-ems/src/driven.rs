@@ -2861,7 +2861,7 @@ fn diffraction_channels_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
             let h = &fp.harmonics[harmonic];
             chans.push(serde_json::json!({
                 "index": idx, "name": p.name, "port": fp.bc.name, "m": h.m, "n": h.n,
-                "pol": if h.te { "TE" } else { "TM" }, "kt": h.kt, "n_out": fp.n_out, "eps_r": fp.eps_r,
+                "pol": if h.te { "TE" } else { "TM" }, "kt": h.kt, "n_out": fp.n_out, "eps_r": fp.eps_r.re, "eps_r_im": -fp.eps_r.im,
             }));
         }
     }

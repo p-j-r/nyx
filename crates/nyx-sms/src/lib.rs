@@ -23,13 +23,14 @@ pub mod sensitivity;
 pub mod solid;
 pub mod waveguide;
 
+pub use axisym::{solve_axisymmetric_static, solve_axisymmetric_static_mixed};
 pub use cross_section::{
     solve_axisymmetric, solve_axisymmetric_mixed, solve_solid_axisym, solve_solid_waveguide, solve_waveguide_modes,
     solve_waveguide_modes_mixed, CrossModes,
 };
 pub use problem::{
     decode, Bc, BcKind, ConductorRole, DampingMode, IeProfile, InfiniteElement, PiezoMode, Plane, Problem, Study,
-    SymmetryParity, ThermalExpansion, ThermalSource, DAMPING_MODE_CHOICES, EIGEN_SOLVER_CHOICES,
+    SymmetryParity, ThermalExpansion, ThermalSource, TractionComp, DAMPING_MODE_CHOICES, EIGEN_SOLVER_CHOICES,
 };
 pub use solid::{assemble_geometric_stiffness, solve_solid, solve_solid_mixed, Setup};
 
@@ -216,7 +217,25 @@ impl Physics for Sms {
             ]
         };
         vec![
-            StudyDesc { kind: "static".into(), name: "Static".into(), doc: "Displacement and stress under fixed constraints, loads, thermal expansion, and static infinite elements.".into(), dims: Dims::Both, params: vec![] },
+            StudyDesc {
+                kind: "static".into(),
+                name: "Static".into(),
+                doc: "Displacement and stress under fixed constraints, loads, thermal expansion, and static infinite elements.".into(),
+                dims: Dims::Both,
+                params: vec![ParamDesc::boolean(
+                    "rigid_body_removal",
+                    "Rigid body removal",
+                    false,
+                    "augment floating static bodies without fixed constraints using zero-mean translation and rotation Lagrange multipliers",
+                )],
+            },
+            StudyDesc {
+                kind: "axisymmetric_static".into(),
+                name: "Axisymmetric static".into(),
+                doc: "Axisymmetric linear elasticity on the 2D (r, z) half plane (mesh x = r >= 0, mesh y = z) under fixed constraints, symmetry planes, boundary loads, and thermal expansion.".into(),
+                dims: Dims::Two,
+                params: vec![],
+            },
             StudyDesc {
                 kind: "eigenfrequency".into(),
                 name: "Eigenfrequencies".into(),
@@ -248,6 +267,12 @@ impl Physics for Sms {
                         ParamDesc::number("f_search", "Search around", "Hz", 0.0, "0 finds the lowest modes").range(Some(0.0), None),
                         ParamDesc::integer("azimuthal_order", "Azimuthal order", 0, -100000, "the displacement goes as exp(-j m theta); m > 0 runs along +y")
                             .range(Some(-100000.0), Some(100000.0)),
+                        ParamDesc::boolean(
+                            "prestress",
+                            "Prestressed modal",
+                            false,
+                            "include axisymmetric static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+                        ),
                     ];
                     p.extend(eigen_common_params());
                     p
@@ -335,9 +360,9 @@ impl Physics for Sms {
             BcDesc {
                 kind: "load".into(),
                 name: "Boundary load".into(),
-                doc: "Traction (force per area) in wafer axes.".into(),
+                doc: "Traction (force per area) in wafer axes; components accept numbers or formula strings in (x, y, z, r).".into(),
                 applies: Applies::Boundary,
-                params: vec![ParamDesc::vector("traction", "Traction", "Pa", 3, "x, y, z")],
+                params: vec![ParamDesc::vector("traction", "Traction", "Pa", 3, "x, y, z (number or expression in x, y, z, r)")],
             },
             BcDesc {
                 kind: "low_reflecting".into(),
@@ -458,7 +483,7 @@ impl Physics for Sms {
             PropDesc::new("E", "Young's modulus", "Pa", Scalar, &[], None),
             PropDesc::new("nu", "Poisson's ratio", "", Scalar, &[], None),
             PropDesc::new("rho", "Density", "kg/m^3", Scalar, &["eigenfrequency"], None),
-            PropDesc::new("alpha", "Thermal expansion", "1/K", Tensor, &["static"], Some(0.0)),
+            PropDesc::new("alpha", "Thermal expansion", "1/K", Tensor, &["static", "axisymmetric_static"], Some(0.0)),
             PropDesc::new("eps_r", "Relative permittivity (clamped)", "", Tensor, &[], Some(1.0)),
             PropDesc::new(
                 "eta",
@@ -473,7 +498,7 @@ impl Physics for Sms {
                 "Initial / residual Cauchy stress tensor",
                 "Pa",
                 Tensor,
-                &["eigenfrequency", "modes"],
+                &["eigenfrequency", "modes", "axisymmetric_eigenfrequency"],
                 Some(0.0),
             ),
             PropDesc::new("piezo_e", "Piezoelectric stress-charge tensor", "C/m^2", Matrix3x6, &[], None),
@@ -482,7 +507,13 @@ impl Physics for Sms {
 
     fn params(&self) -> Vec<ParamDesc> {
         vec![
-            ParamDesc::choice("plane", "Plane assumption (2D)", &["strain", "stress"], "strain", ""),
+            ParamDesc::choice(
+                "plane",
+                "Plane assumption (2D)",
+                &["strain", "stress", "generalized"],
+                "strain",
+                "strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z with int sigma_zz dA = 0 (static)",
+            ),
             ParamDesc::number("thickness", "Thickness (2D plane stress)", "m", 1.0, "")
                 .range(Some(f64::MIN_POSITIVE), None),
             ParamDesc::choice(
@@ -529,6 +560,10 @@ impl Physics for Sms {
                 FieldDesc::new("phi", "V", &[], "electric potential (piezoelectric / electro-elastic)"),
                 FieldDesc::new("E", "V/m", &WAFER, "electric field -grad phi (piezoelectric / electro-elastic)"),
                 FieldDesc::new("D", "C/m^2", &WAFER, "electric displacement D (piezoelectric / electro-elastic)"),
+            ],
+            "axisymmetric_static" => vec![
+                FieldDesc::new("u", "m", &WAFER, "displacement (2D axisymmetric: ur and uz)"),
+                FieldDesc::new("von Mises", "Pa", &[], "equivalent stress"),
             ],
             "eigenfrequency" | "driven" => vec![
                 FieldDesc::new("u", "a.u.", &WAFER, "displacement of a mode (normalised)"),
@@ -604,6 +639,7 @@ impl Physics for Sms {
                 FieldLink::new("sms.u", "displacement").with_default_solution(nyx_physics::DefaultSolution::First),
                 FieldLink::new("sms.S", "strain").with_default_solution(nyx_physics::DefaultSolution::First),
             ],
+            "axisymmetric_static" => vec![FieldLink::new("sms.u", "displacement"), FieldLink::new("sms.S", "strain")],
             _ => self.exports(),
         }
     }
@@ -613,6 +649,7 @@ impl Physics for Sms {
     }
 
     fn validate(&self, spec: &ProblemSpec, mesh: &Mesh) -> Result<(), Error> {
+        problem::sanitize_spec_for_validate(spec)?;
         if !(1..=2).contains(&spec.order) {
             return Err(Error::Unsupported(format!("sms supports element order 1 and 2, not {}", spec.order)));
         }
@@ -623,9 +660,11 @@ impl Physics for Sms {
                     .into(),
             ));
         }
-        if spec.study.kind == "axisymmetric_eigenfrequency" && mesh.dim() != 2 {
+        if matches!(spec.study.kind.as_str(), "axisymmetric_static" | "axisymmetric_eigenfrequency") && mesh.dim() != 2
+        {
             return Err(Error::invalid(format!(
-                "the study 'axisymmetric_eigenfrequency' needs a 2D mesh (the (r, z) half plane), this one is {}D",
+                "the study '{}' needs a 2D mesh (the (r, z) half plane), this one is {}D",
+                spec.study.kind,
                 mesh.dim()
             )));
         }
@@ -639,6 +678,7 @@ impl Physics for Sms {
     }
 
     fn validate_prepared(&self, spec: &ProblemSpec, mesh: &PreparedMesh) -> Result<(), Error> {
+        problem::sanitize_spec_for_validate(spec)?;
         if !(1..=2).contains(&spec.order) {
             return Err(Error::Unsupported(format!("sms supports element order 1 and 2, not {}", spec.order)));
         }
@@ -649,9 +689,11 @@ impl Physics for Sms {
                     .into(),
             ));
         }
-        if spec.study.kind == "axisymmetric_eigenfrequency" && mesh.dim() != 2 {
+        if matches!(spec.study.kind.as_str(), "axisymmetric_static" | "axisymmetric_eigenfrequency") && mesh.dim() != 2
+        {
             return Err(Error::invalid(format!(
-                "the study 'axisymmetric_eigenfrequency' needs a 2D mesh (the (r, z) half plane), this one is {}D",
+                "the study '{}' needs a 2D mesh (the (r, z) half plane), this one is {}D",
+                spec.study.kind,
                 mesh.dim()
             )));
         }
@@ -743,7 +785,8 @@ impl Physics for Sms {
     }
 
     fn solve(&self, mesh: &Mesh, spec: &ProblemSpec, ctx: &mut Ctx) -> Result<SolveResult, Error> {
-        validate_spec(self, spec)?;
+        let sanitized = problem::sanitize_spec_for_validate(spec)?;
+        validate_spec(self, sanitized.as_ref())?;
         let prepared = ctx.ensure_prepared(mesh);
         self.validate_prepared(spec, &prepared)?;
         let mut problem = decode(spec, ctx)?;
@@ -802,13 +845,25 @@ pub fn run_prepared(
     problem.check_finite().map_err(Error::NonFinite)?;
     problem.check_study_open_domains()?;
     problem.check_electrical()?;
+    problem.check_static_options()?;
     let (mixed, mut result) = {
         let _s =
             progress::stage(format!("solving solid mechanics on a {}D mesh of {} cells", mesh.dim(), mesh.n_cells()));
         let mixed = prepared.check_and_mixed()?;
         problem.check_wafer(mixed.dim).map_err(Error::invalid)?;
         let use_mixed = !mixed.is_pure_simplex() || mixed.has_curved() || problem.has_infinite_elements();
-        let res = if matches!(problem.study, Study::AxisymmetricEigenfrequency { .. }) {
+        let res = if matches!(problem.study, Study::AxisymmetricStatic) {
+            if mixed.dim != 2 {
+                return Err(Error::invalid("the axisymmetric_static study needs a 2D mesh (the (r, z) half plane)"));
+            }
+            problem.check_axisymmetric()?;
+            if use_mixed {
+                axisym::solve_axisymmetric_static_mixed(mesh, &mixed, problem).map_err(kernel_err)?
+            } else {
+                let d = discretise(mesh)?;
+                axisym::solve_axisymmetric_static(&d, problem).map_err(kernel_err)?
+            }
+        } else if matches!(problem.study, Study::AxisymmetricEigenfrequency { .. }) {
             if mixed.dim != 2 {
                 return Err(Error::invalid("the axisymmetric study needs a 2D mesh (the (r, z) half plane)"));
             }

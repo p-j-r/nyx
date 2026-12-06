@@ -90,6 +90,8 @@ pub struct TopoOptions {
     /// Vertices that are corners whatever their neighbours look like: the vertices of the exact geometry (a tangent junction of a
     /// line and an arc would otherwise count as a smooth chain vertex and be free to slide off its junction).
     pub fixed_vertices: Vec<u32>,
+    /// Facet labels of interior two-sided 2D sheet chains allowed by [`Work2::from_mesh`] (`O2-2` / `G1-1`).
+    pub interior_sheet_labels: Vec<i32>,
 }
 
 impl Default for TopoOptions {
@@ -98,6 +100,7 @@ impl Default for TopoOptions {
             corner_angle_deg: 40.0,
             frozen_labels: Vec::new(),
             fixed_vertices: Vec::new(),
+            interior_sheet_labels: Vec::new(),
         }
     }
 }
@@ -149,7 +152,7 @@ impl Work2 {
         field: &dyn MetricField<2>,
         opt: &TopoOptions,
     ) -> Result<Work2, String> {
-        mesh.check()
+        mesh.check_with_sheets(&opt.interior_sheet_labels)
             .map_err(|e| format!("input mesh invalid: {e}"))?;
         let tris: Vec<[u32; 3]> = (0..mesh.n_cells())
             .map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2]])
@@ -176,6 +179,8 @@ impl Work2 {
         for (e, ts) in &snap.edges {
             let s = if ts[1] < 0 {
                 Some(Sig::Bnd(*facet_label.get(e).unwrap_or(&i32::MIN)))
+            } else if let Some(&lab) = facet_label.get(e) {
+                Some(Sig::Sheet(lab))
             } else {
                 let (l0, l1) = (w.tlabel[ts[0] as usize], w.tlabel[ts[1] as usize]);
                 (l0 != l1).then(|| Sig::Iface(l0.min(l1), l0.max(l1)))
@@ -320,12 +325,20 @@ impl Work2 {
             }
         }
         for (e, ts) in &snap.edges {
-            let constrained =
+            let geom_constrained =
                 ts[1] < 0 || self.tlabel[ts[0] as usize] != self.tlabel[ts[1] as usize];
-            if constrained != self.chain_of.contains_key(e) {
+            let sig = self.chain_of.get(e).map(|&c| self.chains[c as usize].sig);
+            let ok = match sig {
+                Some(Sig::Bnd(_)) => ts[1] < 0,
+                Some(Sig::Iface(_, _)) => {
+                    ts[1] >= 0 && self.tlabel[ts[0] as usize] != self.tlabel[ts[1] as usize]
+                }
+                Some(Sig::Sheet(_)) => ts[1] >= 0,
+                None => !geom_constrained,
+            };
+            if !ok {
                 return Err(format!(
-                    "edge {e:?}: constrained={constrained} but chain entry {}",
-                    self.chain_of.contains_key(e)
+                    "edge {e:?}: geom_constrained={geom_constrained} sig={sig:?}"
                 ));
             }
         }
@@ -392,6 +405,16 @@ impl Work2 {
         }
         for (e, ts) in &snap.edges {
             if ts[1] >= 0 {
+                if let Some(l) =
+                    self.chain_of
+                        .get(e)
+                        .and_then(|&c| match self.chains[c as usize].sig {
+                            Sig::Sheet(l) => Some(l),
+                            _ => None,
+                        })
+                {
+                    out.push_facet(&[newid[e[0] as usize], newid[e[1] as usize]], l);
+                }
                 continue;
             }
             let label = self

@@ -1643,8 +1643,10 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
     }
 
     for bc in ibc_bcs {
-        let omega_bc = if bc.f_ref > 0.0 { 2.0 * PI * bc.f_ref } else { omega_ref };
-        let (inv_l_eff, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, omega_bc);
+        let f_bc = if bc.f_ref > 0.0 { bc.f_ref } else { f_ref };
+        let omega_bc = (2.0 * PI * f_bc).max(1e-30);
+        let (r_s, l_k_sq) = bc.eval_zs_at(f_bc);
+        let (inv_l_eff, g_eff) = ibc_parallel_params(r_s, l_k_sq, omega_bc);
         let k_scale = MU0 * inv_l_eff;
         let c_scale = MU0 * C0 * g_eff;
         let mut bc_facets = Vec::new();
@@ -1702,8 +1704,8 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
         } else {
             f64::INFINITY
         };
-        let lambda_k = bc.l_k_sq / MU0;
-        let z_s_mag = bc.r_s.hypot(omega_ref * bc.l_k_sq);
+        let lambda_k = l_k_sq / MU0;
+        let z_s_mag = r_s.hypot(omega_ref * l_k_sq);
         let use_perturbative = allow_perturbative
             && match bc.ibc_mode.as_str() {
                 "perturbative" => {
@@ -1725,7 +1727,7 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
                 let fv = mesh.facet(f);
                 let tri = sorted3(fv[0], fv[1], fv[2]);
                 pec_tris.push(tri);
-                pert_ibc_tris.push(PerturbativeIbcTri { tri, l_k_sq: bc.l_k_sq, r_s: bc.r_s, f_ref });
+                pert_ibc_tris.push(PerturbativeIbcTri { tri, l_k_sq, r_s, f_ref });
                 let (ci, _, n_out, _, _, _, _) = eval_facet_tangential_basis_3d_mixed(mesh, ned, &face_to_cell, f)?;
                 cell_sheet[ci] = Some(SheetCellKind::Pec { n_hat: n_out });
             }
@@ -1735,7 +1737,7 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
         direct_ibc_labels.extend(bc.labels.iter().copied());
         if allow_perturbative
             && ned.order == 1
-            && ((bc.l_k_sq > 0.0 && h_sheet_mean > 20.0 * lambda_k) || est_tris_across_width < 3.0)
+            && ((l_k_sq > 0.0 && h_sheet_mean > 20.0 * lambda_k) || est_tris_across_width < 3.0)
         {
             warnings.push(format!(
                 "warning: surface_impedance in 'direct' mode at order 1 has coarse strip resolution (h_tri = {h_sheet_mean:.3e} m, L_k_sq/mu_0 = {lambda_k:.3e} m, est_tris_across_width = {est_tris_across_width:.2}); consider ibc_mode = 'perturbative' or 'auto' or order = 2"

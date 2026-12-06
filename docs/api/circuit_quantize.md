@@ -9,7 +9,7 @@ Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circui
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
 | `basis` | object | no |  | basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, n_po_dvr, n_zak_q, n_zak_p, extended_basis ['harmonic' \| 'sinc_dvr' \| 'po_dvr' \| 'zak_modular'], eigensolver ['auto' \| 'dense' \| 'lobpcg' \| 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, adaptive_hd, mode_cutoffs, phi_grid_range) |
-| `branches` | list of object | no |  | lumped-element circuit branches (SI units c_f, l_h, e_j_hz, c_j_f or c_fF, c_pF, e_c_GHz, l_nH, l_uH, e_j_GHz, c_j_fF, harmonics_GHz). each item: one two-terminal circuit element |
+| `branches` | list of object | no |  | lumped-element circuit branches (SI units c_f, l_h, e_j_hz, c_j_f, r_ohm, z0_ohm or c_fF, c_pF, e_c_GHz, l_nH, l_uH, e_j_GHz, c_j_fF, harmonics_GHz, r_kOhm, r_MOhm). each item: one two-terminal circuit element |
 | `branches[].c_f` | number | no |  | capacitance in farads |
 | `branches[].c_fF` | number | no |  | capacitance alias in femtofarads |
 | `branches[].c_j_f` | number | no |  | parallel junction capacitance in farads |
@@ -26,7 +26,11 @@ Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circui
 | `branches[].name` | text | yes |  | unique branch name |
 | `branches[].node_a` | text | yes |  | first endpoint node name |
 | `branches[].node_b` | text | yes |  | second endpoint node name |
-| `branches[].type` | text: `capacitor`, `inductor`, `junction` | yes |  | branch element kind |
+| `branches[].r_MOhm` | number | no |  | resistance alias in mega-ohms (> 0, for type = 'resistor') |
+| `branches[].r_kOhm` | number | no |  | resistance alias in kilo-ohms (> 0, for type = 'resistor') |
+| `branches[].r_ohm` | number | no |  | series/shunt resistor value in ohms (> 0, for type = 'resistor') |
+| `branches[].type` | text: `capacitor`, `inductor`, `junction`, `resistor`, `port` | yes |  | branch element kind |
+| `branches[].z0_ohm` | number | no |  | transmission-line / port reference impedance in ohms (> 0, for type = 'port') |
 | `custom_z` | list of any | no |  | optional custom unimodular integer coordinate transformation matrix Z |
 | `flux_grouping` | text or object | no |  | external flux grouping policy ('auto', 'irrotational', 'closure', or custom branch map) |
 | `from_fem` | object | no |  | synthesize CircuitSpec from solved/stashed 3D FEM results: { cap_slot?, ind_slot?, em_slot?, junctions?, c_j_included_in_fem?, max_modes?, f_min_ghz?, f_max_ghz?, terminal_nodes? } |

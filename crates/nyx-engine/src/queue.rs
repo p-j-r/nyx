@@ -75,6 +75,7 @@ pub const POST_ANALYSIS_CMDS: &[&str] = &[
     "slice_grid",
     "overlap",
     "result_info",
+    "driven_sparams",
     "result_field",
     "list_analyses",
     "field",
@@ -736,6 +737,7 @@ impl Engine {
                             | "overlap"
                             | "field"
                             | "field_op"
+                            | "driven_sparams"
                             | "result_field"
                     )
                 {

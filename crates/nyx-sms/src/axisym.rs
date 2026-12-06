@@ -1461,6 +1461,1059 @@ pub(crate) fn axis_constraints_piezo_mixed(
     axis_constraints_from_coords(&coords, dof_map.n_dofs, tol, m)
 }
 
+#[inline]
+fn axisym_b4(nloc: usize, nv: &[f64], grad: &[f64], r: f64, b: &mut [f64]) {
+    let nd = 2 * nloc;
+    let inv_r = 1.0 / r;
+    b[..4 * nd].fill(0.0);
+    for a in 0..nloc {
+        let gr = grad[a * 2];
+        let gz = grad[a * 2 + 1];
+        // Strain ordering: [eps_rr, eps_zz, eps_tt, gamma_rz], DOFs: [u_r(0..nloc), u_z(nloc..2*nloc)]
+        b[a] = gr;
+        b[nd + nloc + a] = gz;
+        b[2 * nd + a] = nv[a] * inv_r;
+        b[3 * nd + a] = gz;
+        b[3 * nd + nloc + a] = gr;
+    }
+}
+
+#[inline]
+fn axisym_accum_static_qpoint(
+    nloc: usize,
+    nv: &[f64],
+    grad: &[f64],
+    r: f64,
+    w_area: f64,
+    c6_cell: &M6,
+    eth4: Option<&[f64; 4]>,
+    sig_res4: Option<&[f64; 4]>,
+    b: &mut [f64],
+    cb: &mut [f64],
+    ke: Option<&mut [f64]>,
+    fe: Option<&mut [f64]>,
+) {
+    let nd = 2 * nloc;
+    let w_2pir = 2.0 * std::f64::consts::PI * r * w_area;
+    axisym_b4(nloc, nv, grad, r, b);
+    if let Some(ke) = ke {
+        for s in 0..4 {
+            for j in 0..nd {
+                cb[s * nd + j] = (0..4).map(|t| c6_cell[s][t] * b[t * nd + j]).sum();
+            }
+        }
+        for i in 0..nd {
+            for j in i..nd {
+                let acc: f64 = (0..4).map(|s| b[s * nd + i] * cb[s * nd + j]).sum();
+                let v = w_2pir * acc;
+                ke[i * nd + j] += v;
+                if i != j {
+                    ke[j * nd + i] += v;
+                }
+            }
+        }
+    }
+    if let Some(fe) = fe {
+        let mut sig4 = [0.0; 4];
+        if let Some(eth) = eth4 {
+            for s in 0..4 {
+                sig4[s] += (0..4).map(|t| c6_cell[s][t] * eth[t]).sum::<f64>();
+            }
+        }
+        if let Some(sr) = sig_res4 {
+            for s in 0..4 {
+                sig4[s] -= sr[s];
+            }
+        }
+        for i in 0..nd {
+            let acc: f64 = (0..4).map(|s| b[s * nd + i] * sig4[s]).sum();
+            fe[i] += w_2pir * acc;
+        }
+    }
+}
+
+#[inline]
+fn axisym_point_stress_strain(
+    grad_u: &[f64],
+    ur: f64,
+    r_node: f64,
+    axis_tol: f64,
+    c6_cell: &M6,
+    eth4: &[f64; 4],
+    sig_res4: &[f64; 4],
+) -> ([f64; 6], [f64; 6]) {
+    // Total strain in axisymmetric order [rr, zz, tt, rz], with L'Hopital limit eps_tt -> du_r/dr on axis.
+    let dur_dr = grad_u[0];
+    let dur_dz = grad_u[1];
+    let duz_dr = grad_u[2];
+    let duz_dz = grad_u[3];
+    let eps_tt = if r_node <= axis_tol { dur_dr } else { ur / r_node };
+    let e4 = [dur_dr, duz_dz, eps_tt, dur_dz + duz_dr];
+    let m4 = [e4[0] - eth4[0], e4[1] - eth4[1], e4[2] - eth4[2], e4[3] - eth4[3]];
+    let mut stress = [0.0; 6];
+    for s in 0..4 {
+        stress[s] = (0..4).map(|t| c6_cell[s][t] * m4[t]).sum::<f64>() + sig_res4[s];
+    }
+    // Wafer Voigt order [xx, yy, zz, xy, yz, xz] where xx=rr, yy=theta-theta, zz=zz, xz=rz.
+    let mut strain_wafer = [0.0; 6];
+    for i in 0..4 {
+        strain_wafer[femcore::section::PLANE_VOIGT[i]] = m4[i];
+    }
+    (stress, strain_wafer)
+}
+
+#[inline]
+fn axisym_eth4(a: &M3, dt: f64) -> [f64; 4] {
+    [a[0][0] * dt, a[1][1] * dt, a[2][2] * dt, 2.0 * a[0][1] * dt]
+}
+
+#[inline]
+fn axisym_res4(sr: &M3) -> [f64; 4] {
+    [sr[0][0], sr[1][1], sr[2][2], sr[0][1]]
+}
+
+fn axisym_cell_c6(spec: &crate::problem::Problem, cell_labels: &[i32]) -> Result<Vec<M6>, String> {
+    let mut c6: Vec<M6> = crate::solid::problem_cell_stiffness(spec, cell_labels)?
+        .iter()
+        .map(|c| average_about_axis(&femcore::section::plane_stiffness(c, 2), 1, 16))
+        .collect();
+    for m in &mut c6 {
+        // Torsionless static axisymmetric solves use [rr, zz, tt, rz], zeroing any numerical noise in [zt, rt].
+        for i in 0..6 {
+            for j in 0..6 {
+                if i >= 4 || j >= 4 {
+                    if i == j {
+                        m[i][j] = m[i][j].abs();
+                    } else {
+                        m[i][j] = 0.0;
+                    }
+                }
+            }
+        }
+    }
+    Ok(c6)
+}
+
+fn axisym_static_constraints(
+    spec: &crate::problem::Problem,
+    coords: &[f64],
+    n1: usize,
+    tol: f64,
+    untouched: Vec<usize>,
+    mut boundary_dofs_fn: impl FnMut(&[i32]) -> Vec<usize>,
+) -> Result<(Vec<usize>, Vec<f64>, bool), String> {
+    let mut seen: BTreeMap<usize, f64> = BTreeMap::new();
+    for dof in untouched {
+        seen.insert(dof, 0.0);
+    }
+    for (d, x) in coords.as_chunks::<2>().0.iter().enumerate() {
+        if x[0] < -tol {
+            return Err(format!("the mesh of an axisymmetric problem must lie in r >= 0 (dof {d} at r = {})", x[0]));
+        }
+        if x[0] <= tol {
+            seen.entry(d).or_insert(0.0);
+        }
+    }
+    let axes = femcore::section::wafer_axes(2); // [0 (r/x), 2 (z)]
+    let mut has_user_z_constraint = false;
+    for bc in &spec.bcs {
+        if let crate::problem::BcKind::Fixed { fixed, values } = &bc.kind {
+            let bd = boundary_dofs_fn(&bc.labels);
+            for (comp, &w) in axes.iter().enumerate() {
+                if fixed[w] {
+                    if comp == 1 && !bd.is_empty() {
+                        has_user_z_constraint = true;
+                    }
+                    for &dof in &bd {
+                        seen.entry(dof + comp * n1).or_insert(values[w]);
+                    }
+                }
+            }
+        }
+    }
+    let fixed: Vec<usize> = seen.keys().copied().collect();
+    let vals: Vec<f64> = seen.values().copied().collect();
+    Ok((fixed, vals, has_user_z_constraint))
+}
+
+fn solve_axisym_linear_system(
+    k: &femcore::linalg::csr::RCsr,
+    rhs_full: &[f64],
+    fixed: &[usize],
+    vals: &[f64],
+) -> Result<(Vec<f64>, crate::diag::SmsDiag), String> {
+    use femcore::linalg::driver::DirectSolver;
+    let n = k.nrows();
+    let free = free_dofs(n, fixed);
+    let mut u = vec![0.0; n];
+    for (&d, &v) in fixed.iter().zip(vals) {
+        u[d] = v;
+    }
+    let mut diag = crate::diag::SmsDiag::new("direct_chol");
+    if !free.is_empty() {
+        let kff = k.submatrix(&free, &free);
+        let rhs: Vec<f64> = if fixed.is_empty() || vals.iter().all(|&v| v == 0.0) {
+            free.iter().map(|&i| rhs_full[i]).collect()
+        } else {
+            let kfx = k.submatrix(&free, fixed);
+            let kx = kfx.matvec(vals);
+            free.iter().enumerate().map(|(a, &i)| rhs_full[i] - kx[a]).collect()
+        };
+        let solver = DirectSolver::new(&kff, true)?;
+        let (uf, chk) = solver.try_solve_checked(&kff, &rhs)?;
+        diag.absorb_direct(&chk);
+        for (a, &i) in free.iter().enumerate() {
+            u[i] = uf[a];
+        }
+    }
+    Ok((u, diag))
+}
+
+fn add_axisym_load_simplex(
+    mesh: &Discretisation,
+    bcs: &[crate::problem::Bc],
+    order: usize,
+    f: &mut [f64],
+) -> Result<(), String> {
+    use femcore::fem_mixed::facet_rule_mixed;
+    use femcore::mesh::mixed::FacetType;
+    let n1 = mesh.n_dofs(order);
+    let deg = (2 * order + 4).max(6);
+    let frule = facet_rule_mixed(FacetType::Edge2, deg);
+    let axes = femcore::section::wafer_axes(2);
+    let mut dofs = Vec::new();
+    for bc in bcs {
+        let Some(comps) = bc.kind.compile_load()? else { continue };
+        for fc in facets_with(mesh, &bc.labels) {
+            let fv = mesh.facet(fc);
+            let p0 = mesh.point(fv[0] as usize);
+            let p1 = mesh.point(fv[1] as usize);
+            let ds = 0.5 * facet_measure(mesh, fc);
+            if ds <= 0.0 {
+                continue;
+            }
+            mesh.facet_dofs(fc, order, &mut dofs);
+            for (xi, &wq) in frule.pts.iter().zip(&frule.w) {
+                let lam = [0.5 * (1.0 - xi[0]), 0.5 * (1.0 + xi[0])];
+                let r_q = (lam[0] * p0[0] + lam[1] * p1[0]).max(0.0);
+                if r_q == 0.0 {
+                    continue;
+                }
+                let z_q = lam[0] * p0[1] + lam[1] * p1[1];
+                let (nv, _) = shape(&lam, order);
+                let w_fac = wq * ds * (2.0 * std::f64::consts::PI * r_q);
+                for (comp, &w) in axes.iter().enumerate() {
+                    if comps[w].is_zero() {
+                        continue;
+                    }
+                    let tq = comps[w].eval(r_q, 0.0, z_q, r_q)?;
+                    let wt = w_fac * tq;
+                    for (a, &gd) in dofs.iter().enumerate() {
+                        f[comp * n1 + gd] += wt * nv[a];
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_axisym_load_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    bcs: &[crate::problem::Bc],
+    f: &mut [f64],
+) -> Result<(), String> {
+    use femcore::fem_mixed::{eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed};
+    let n1 = dof_map.n_dofs;
+    let deg = (2 * dof_map.space.order() + 4).max(6);
+    let axes = femcore::section::wafer_axes(2);
+    let mut dofs = Vec::new();
+    for bc in bcs {
+        let Some(comps) = bc.kind.compile_load()? else { continue };
+        for fc in 0..mixed.n_facets() {
+            if !bc.labels.contains(&mixed.facet_labels[fc]) {
+                continue;
+            }
+            let ft = mixed.facet_type(fc);
+            dof_map.facet_dofs(mixed, fc, &mut dofs);
+            let rule = facet_rule_mixed(ft, deg);
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let (x_q, ds, _n) = eval_facet_jacobian(mixed, fc, xi);
+                let r_q = x_q[0].max(0.0);
+                if ds <= 0.0 || r_q == 0.0 {
+                    continue;
+                }
+                let z_q = x_q[1];
+                let (nv, _) = facet_lagrange_shape(ft, dof_map.space, xi);
+                let w_fac = wq * ds * (2.0 * std::f64::consts::PI * r_q);
+                for (comp, &w) in axes.iter().enumerate() {
+                    if comps[w].is_zero() {
+                        continue;
+                    }
+                    let tq = comps[w].eval(r_q, 0.0, z_q, r_q)?;
+                    let wt = w_fac * tq;
+                    for (a, &gd) in dofs.iter().enumerate() {
+                        f[comp * n1 + gd] += wt * nv[a];
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct AxisymStaticState {
+    u0: Vec<f64>,
+    c6: Vec<M6>,
+    alpha: Option<Vec<M3>>,
+    t_field: Vec<f64>,
+    tref: f64,
+    sigma_res: Vec<M3>,
+}
+
+fn axisym_static_assemble_solve_simplex(
+    mesh: &Discretisation,
+    spec: &crate::problem::Problem,
+    include_residual_stress: bool,
+) -> Result<(AxisymStaticState, crate::diag::SmsDiag), String> {
+    use crate::problem::ThermalSource;
+    use femcore::linalg::csr::Coo;
+    use femcore::props::TensorKind;
+
+    crate::problem::check_simplex_straight(mesh)?;
+    if mesh.dim != 2 {
+        return Err("the axisymmetric study needs a 2D mesh (the (r, z) half plane)".into());
+    }
+    crate::solid::check_labels_pub(mesh, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
+    let order = spec.order;
+    let n1 = mesh.n_dofs(order);
+    let tol = axis_tolerance(mesh);
+    let coords = mesh.dof_coordinates(order);
+    let untouched = untouched_dofs(mesh, order, 2, &spec.inactive);
+    let (fixed, vals, has_z) =
+        axisym_static_constraints(spec, &coords, n1, tol, untouched, |lbls| boundary_dofs(mesh, lbls, order))?;
+
+    let c6 = axisym_cell_c6(spec, &mesh.cell_labels)?;
+    let sigma_res: Vec<M3> = if include_residual_stress {
+        spec.materials
+            .cell_tensor_skipping(mesh, TensorKind::ResidualStress, Some(0.0), &spec.inactive)?
+            .iter()
+            .map(|s| average_tensor_about_axis(&femcore::section::plane_tensor(s, 2), 1, 16))
+            .collect()
+    } else {
+        vec![[[0.0; 3]; 3]; mesh.n_cells()]
+    };
+    let alpha_opt: Option<Vec<M3>> = if spec.thermal.is_some() {
+        Some(
+            spec.materials
+                .cell_tensor(mesh, TensorKind::Expansion, Some(0.0))?
+                .iter()
+                .map(|a| average_tensor_about_axis(&femcore::section::plane_tensor(a, 2), 1, 16))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let (t_field, tref) = match &spec.thermal {
+        Some(th) => {
+            let t = match &th.source {
+                ThermalSource::Uniform(tv) => vec![*tv; n1],
+                ThermalSource::Imported(t) if t.len() == n1 => t.clone(),
+                ThermalSource::Imported(_) => {
+                    return Err(
+                        "no heat-transfer result on this mesh and element order; solve Heat transfer first".into()
+                    );
+                }
+            };
+            (t, th.t_ref)
+        }
+        None => (Vec::new(), 0.0),
+    };
+
+    let has_load = spec.bcs.iter().any(|b| b.kind.is_load());
+    let has_nz_fixed = vals.iter().any(|&v| v != 0.0);
+    let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
+    let need_solve = if matches!(spec.study, crate::problem::Study::AxisymmetricStatic) {
+        if !has_z {
+            return Err(
+                "axisymmetric_static needs a fixed or symmetry constraint preventing rigid axial translation along z"
+                    .into(),
+            );
+        }
+        true
+    } else {
+        if (has_load || alpha_opt.is_some() || has_nz_fixed) && !has_z {
+            return Err(
+                "prestressed axisymmetric_eigenfrequency with loads, thermal expansion, or non-zero fixed displacements requires an axial (u_z) constraint"
+                    .into(),
+            );
+        }
+        has_load || alpha_opt.is_some() || has_nz_fixed || (has_res && has_z)
+    };
+    if !need_solve {
+        return Ok((
+            AxisymStaticState { u0: vec![0.0; 2 * n1], c6, alpha: alpha_opt, t_field, tref, sigma_res },
+            crate::diag::SmsDiag::new("none"),
+        ));
+    }
+
+    let deg = (2 * order + 4).max(6);
+    let re = RefElement::new(2, order, deg);
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let nd = 2 * nloc;
+    let mut coo = Coo::new(2 * n1, 2 * n1);
+    let mut f = vec![0.0; 2 * n1];
+    let mut dofs = Vec::new();
+    let mut full = Vec::new();
+    let mut grad = vec![0.0; nloc * 2];
+    let mut b = vec![0.0; 4 * nd];
+    let mut cb = vec![0.0; 4 * nd];
+    let mut ke = vec![0.0; nd * nd];
+    let mut fe = vec![0.0; nd];
+
+    for ci in 0..mesh.n_cells() {
+        let dom = mesh.cell_labels[ci];
+        if spec.inactive.contains(&dom) {
+            continue;
+        }
+        let v = mesh.cell(ci);
+        let xs = [mesh.point(v[0] as usize)[0], mesh.point(v[1] as usize)[0], mesh.point(v[2] as usize)[0]];
+        if xs.iter().any(|&x| x < -tol) {
+            return Err(format!("the mesh of an axisymmetric problem must lie in r >= 0 (cell {ci} crosses the axis)"));
+        }
+        mesh.cell_dofs(ci, order, &mut dofs);
+        ke.fill(0.0);
+        fe.fill(0.0);
+        let sr4 = axisym_res4(&sigma_res[ci]);
+        let need_rhs = alpha_opt.is_some() || has_res;
+        for q in 0..re.w.len() {
+            shape_gradients(&re, &geo, ci, q, &mut grad);
+            let lam = barycentric(&re, q, order);
+            let r = lam[0] * xs[0] + lam[1] * xs[1] + lam[2] * xs[2];
+            if r <= 0.0 {
+                return Err(format!(
+                    "cell {ci} of an axisymmetric problem has no extent in r (all vertices on the axis)"
+                ));
+            }
+            let eth4 = alpha_opt.as_ref().map(|aa| {
+                let tq: f64 = (0..nloc).map(|a| re.n[q][a] * t_field[dofs[a]]).sum();
+                axisym_eth4(&aa[ci], tq - tref)
+            });
+            axisym_accum_static_qpoint(
+                nloc,
+                &re.n[q],
+                &grad,
+                r,
+                re.w[q] * geo.vol[ci],
+                &c6[ci],
+                eth4.as_ref(),
+                has_res.then_some(&sr4),
+                &mut b,
+                &mut cb,
+                Some(&mut ke),
+                need_rhs.then_some(&mut fe),
+            );
+        }
+        full.clear();
+        for k in 0..2 {
+            full.extend(dofs.iter().map(|&d| d + k * n1));
+        }
+        coo.push_block(&full, &full, &ke);
+        if need_rhs {
+            for (&gd, &fv) in full.iter().zip(&fe) {
+                f[gd] += fv;
+            }
+        }
+    }
+    add_axisym_load_simplex(mesh, &spec.bcs, order, &mut f)?;
+    let k = coo.to_csr();
+    let (u0, diag) = solve_axisym_linear_system(&k, &f, &fixed, &vals)?;
+    Ok((AxisymStaticState { u0, c6, alpha: alpha_opt, t_field, tref, sigma_res }, diag))
+}
+
+fn axisym_static_assemble_solve_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    spec: &crate::problem::Problem,
+    include_residual_stress: bool,
+) -> Result<(AxisymStaticState, crate::diag::SmsDiag), String> {
+    use crate::problem::ThermalSource;
+    use femcore::linalg::csr::Coo;
+    use femcore::props::TensorKind;
+
+    if mixed.dim != 2 {
+        return Err("the axisymmetric study needs a 2D mesh (the (r, z) half plane)".into());
+    }
+    crate::solid::mixed_check_boundary_labels(mixed, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
+    let space = dof_map.space;
+    let order = space.order();
+    let n1 = dof_map.n_dofs;
+    let tol = axis_tolerance_mixed(mixed);
+    let coords = dof_map.dof_coordinates(mixed);
+    let untouched = crate::solid::mixed_untouched_dofs(mixed, dof_map, 2, &spec.inactive);
+    let (fixed, vals, has_z) =
+        axisym_static_constraints(spec, &coords, n1, tol, untouched, |lbls| dof_map.boundary_dofs(mixed, lbls))?;
+
+    let c6 = axisym_cell_c6(spec, &mixed.cell_labels)?;
+    let sigma_res: Vec<M3> = if include_residual_stress {
+        crate::solid::mixed_cell_tensor(&spec.materials, mixed, TensorKind::ResidualStress, Some(0.0))?
+            .iter()
+            .map(|s| average_tensor_about_axis(&femcore::section::plane_tensor(s, 2), 1, 16))
+            .collect()
+    } else {
+        vec![[[0.0; 3]; 3]; mixed.n_cells()]
+    };
+    let alpha_opt: Option<Vec<M3>> = if spec.thermal.is_some() {
+        Some(
+            crate::solid::mixed_cell_tensor(&spec.materials, mixed, TensorKind::Expansion, Some(0.0))?
+                .iter()
+                .map(|a| average_tensor_about_axis(&femcore::section::plane_tensor(a, 2), 1, 16))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let (t_field, tref) = match &spec.thermal {
+        Some(th) => {
+            let t = match &th.source {
+                ThermalSource::Uniform(tv) => vec![*tv; n1],
+                ThermalSource::Imported(t) if t.len() == n1 => t.clone(),
+                ThermalSource::Imported(_) => {
+                    return Err(
+                        "no heat-transfer result on this mesh and element order; solve Heat transfer first".into()
+                    );
+                }
+            };
+            (t, th.t_ref)
+        }
+        None => (Vec::new(), 0.0),
+    };
+
+    let has_load = spec.bcs.iter().any(|b| b.kind.is_load());
+    let has_nz_fixed = vals.iter().any(|&v| v != 0.0);
+    let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
+    let need_solve = if matches!(spec.study, crate::problem::Study::AxisymmetricStatic) {
+        if !has_z {
+            return Err(
+                "axisymmetric_static needs a fixed or symmetry constraint preventing rigid axial translation along z"
+                    .into(),
+            );
+        }
+        true
+    } else {
+        if (has_load || alpha_opt.is_some() || has_nz_fixed) && !has_z {
+            return Err(
+                "prestressed axisymmetric_eigenfrequency with loads, thermal expansion, or non-zero fixed displacements requires an axial (u_z) constraint"
+                    .into(),
+            );
+        }
+        has_load || alpha_opt.is_some() || has_nz_fixed || (has_res && has_z)
+    };
+    if !need_solve {
+        return Ok((
+            AxisymStaticState { u0: vec![0.0; 2 * n1], c6, alpha: alpha_opt, t_field, tref, sigma_res },
+            crate::diag::SmsDiag::new("none"),
+        ));
+    }
+
+    let deg_base = (2 * order + 4).max(6);
+    let mut coo = Coo::new(2 * n1, 2 * n1);
+    let mut f = vec![0.0; 2 * n1];
+    let mut full = Vec::new();
+    let (mut vals_n, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut grad = Vec::new();
+    let mut b = Vec::new();
+    let mut cb = Vec::new();
+    let mut ke = Vec::new();
+    let mut fe = Vec::new();
+
+    for ci in 0..mixed.n_cells() {
+        let dom = mixed.cell_labels[ci];
+        if spec.inactive.contains(&dom) {
+            continue;
+        }
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let cdofs = dof_map.cell_dofs(ci);
+        let nloc = cdofs.len();
+        let nd = 2 * nloc;
+        let rule = quad_rule_mixed(ct, if iso.curved { deg_base.max(8) } else { deg_base });
+        grad.resize(nloc * 2, 0.0);
+        b.resize(4 * nd, 0.0);
+        cb.resize(4 * nd, 0.0);
+        ke.resize(nd * nd, 0.0);
+        ke.fill(0.0);
+        fe.resize(nd, 0.0);
+        fe.fill(0.0);
+        let sr4 = axisym_res4(&sigma_res[ci]);
+        let need_rhs = alpha_opt.is_some() || has_res;
+
+        for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            if jg.x[0] < -tol {
+                return Err(format!(
+                    "the mesh of an axisymmetric problem must lie in r >= 0 (cell {ci} crosses the axis)"
+                ));
+            }
+            if jg.x[0] <= 0.0 {
+                return Err(format!(
+                    "cell {ci} of an axisymmetric problem has no extent in r (quadrature point at r <= 0)"
+                ));
+            }
+            lagrange_shape_into(ct, space, xi, &mut vals_n, &mut dxi);
+            for a in 0..nloc {
+                let gp = jg.map_grad(dxi[a]);
+                grad[a * 2] = gp[0];
+                grad[a * 2 + 1] = gp[1];
+            }
+            let eth4 = alpha_opt.as_ref().map(|aa| {
+                let tq: f64 = (0..nloc).map(|a| vals_n[a] * t_field[cdofs[a]]).sum();
+                axisym_eth4(&aa[ci], tq - tref)
+            });
+            axisym_accum_static_qpoint(
+                nloc,
+                &vals_n,
+                &grad,
+                jg.x[0],
+                wq * jg.det.abs(),
+                &c6[ci],
+                eth4.as_ref(),
+                has_res.then_some(&sr4),
+                &mut b,
+                &mut cb,
+                Some(&mut ke),
+                need_rhs.then_some(&mut fe),
+            );
+        }
+        full.clear();
+        for k in 0..2 {
+            full.extend(cdofs.iter().map(|&d| d + k * n1));
+        }
+        coo.push_block(&full, &full, &ke);
+        if need_rhs {
+            for (&gd, &fv) in full.iter().zip(&fe) {
+                f[gd] += fv;
+            }
+        }
+    }
+    add_axisym_load_mixed(mixed, dof_map, &spec.bcs, &mut f)?;
+    let k = coo.to_csr();
+    let (u0, diag) = solve_axisym_linear_system(&k, &f, &fixed, &vals)?;
+    Ok((AxisymStaticState { u0, c6, alpha: alpha_opt, t_field, tref, sigma_res }, diag))
+}
+
+fn finish_axisym_static_result(
+    order: usize,
+    n1: usize,
+    u: &[f64],
+    fields: Vec<nyx_physics::Field>,
+    cell_fields: Vec<nyx_physics::CellField>,
+    diag: crate::diag::SmsDiag,
+    t0: std::time::Instant,
+) -> nyx_physics::SolveResult {
+    use nyx_physics::{Scalar, Solution, SolveResult};
+    let umax = (0..n1).map(|i| u[i].hypot(u[n1 + i])).fold(0.0, f64::max);
+    let vmax = fields.iter().find(|f| f.name == "von Mises").unwrap().values.iter().cloned().fold(0.0, f64::max);
+    let (diagnostics, error_budget) = diag.finish();
+    SolveResult {
+        order: order as u8,
+        dim: 2,
+        solutions: vec![Solution { label: "static".into(), fields, cell_fields, ..Default::default() }],
+        scalars: vec![("max |u| (m)".into(), Scalar::Num(umax)), ("max von Mises (Pa)".into(), Scalar::Num(vmax))],
+        seconds: t0.elapsed().as_secs_f64(),
+        dofs: 2 * n1,
+        diagnostics: Some(diagnostics),
+        error_budget: Some(error_budget),
+        ..Default::default()
+    }
+}
+
+/// Solves 2D axisymmetric static linear elasticity (`study.kind = "axisymmetric_static"`, `O4-1`) on `SimplexMesh`.
+pub fn solve_axisymmetric_static(
+    mesh: &Discretisation,
+    spec: &crate::problem::Problem,
+) -> Result<nyx_physics::SolveResult, String> {
+    use femcore::fields::{gradients_at_nodes, node_average, CellFields};
+    use nyx_physics::{cell_fields_of, Field};
+    let t0 = std::time::Instant::now();
+    let order = spec.order;
+    let n1 = mesh.n_dofs(order);
+    let nc = mesh.n_cells();
+    let nloc = mesh.nloc(order);
+    let tol = axis_tolerance(mesh);
+    let (st, diag) = axisym_static_assemble_solve_simplex(mesh, spec, false)?;
+    let coords = mesh.dof_coordinates(order);
+    let grad = gradients_at_nodes(mesh, &st.u0, 2, order);
+    let mut s_all = vec![[0.0; 6]; nc * nloc];
+    let mut st_all = vec![[0.0; 6]; nc * nloc];
+    let mut dofs = Vec::new();
+    for ci in 0..nc {
+        if spec.inactive.contains(&mesh.cell_labels[ci]) {
+            continue;
+        }
+        mesh.cell_dofs(ci, order, &mut dofs);
+        let sr4 = axisym_res4(&st.sigma_res[ci]);
+        for a in 0..nloc {
+            let p = ci * nloc + a;
+            let gd = dofs[a];
+            let r_node = coords[2 * gd];
+            let eth4 = match &st.alpha {
+                Some(aa) => axisym_eth4(&aa[ci], st.t_field[gd] - st.tref),
+                None => [0.0; 4],
+            };
+            let (s, e_w) =
+                axisym_point_stress_strain(&grad[p * 4..p * 4 + 4], st.u0[gd], r_node, tol, &st.c6[ci], &eth4, &sr4);
+            s_all[p] = s;
+            st_all[p] = e_w;
+        }
+    }
+    let vm: Vec<f64> = s_all.iter().map(crate::solid::von_mises).collect();
+    let mut fields = vec![
+        Field::vector("u", "m", &["x", "z"], &[st.u0[..n1].to_vec(), st.u0[n1..2 * n1].to_vec()]),
+        Field::scalar("von Mises", "Pa", node_average(mesh, &vm, 1, order)),
+    ];
+    let mut cells = spec.compute_cell_fields.then(|| CellFields::new(mesh, order));
+    if let Some(cf) = cells.as_mut() {
+        cf.push_real("von Mises", "Pa", vm);
+        for (k, ax) in ["x", "z"].iter().enumerate() {
+            cf.push_real(format!("u{ax}"), "m", cell_values_at_nodes(mesh, &st.u0[k * n1..(k + 1) * n1], order));
+        }
+    }
+    for &idx in &[0usize, 1, 3, 2] {
+        let sname = femcore::section::stress_name(2, idx);
+        let v: Vec<f64> = s_all.iter().map(|s| s[idx]).collect();
+        fields.push(Field::scalar(sname, "Pa", node_average(mesh, &v, 1, order)));
+        if let Some(cf) = cells.as_mut() {
+            cf.push_real(sname, "Pa", v);
+        }
+    }
+    let strain_nodal: Vec<Vec<f64>> = (0..6)
+        .map(|k| {
+            let v: Vec<f64> = st_all.iter().map(|e| e[k]).collect();
+            node_average(mesh, &v, 1, order)
+        })
+        .collect();
+    fields.push(Field::vector("S", "m/m", &["xx", "yy", "zz", "xy", "yz", "xz"], &strain_nodal));
+    let cell_fields = cells.map_or_else(Vec::new, |cf| cell_fields_of(&cf));
+    Ok(finish_axisym_static_result(order, n1, &st.u0, fields, cell_fields, diag, t0))
+}
+
+/// Solves 2D axisymmetric static linear elasticity (`study.kind = "axisymmetric_static"`, `O4-1`) on [`MixedDiscretisation`].
+pub fn solve_axisymmetric_static_mixed(
+    _raw_mesh: &nyx_physics::Mesh,
+    mixed: &MixedDiscretisation,
+    spec: &crate::problem::Problem,
+) -> Result<nyx_physics::SolveResult, String> {
+    use femcore::fem_mixed::lagrange_ref_nodes;
+    use femcore::fields::{node_average_mixed, CellFields};
+    use nyx_physics::{cell_fields_of, Field};
+    let t0 = std::time::Instant::now();
+    let order = spec.order;
+    let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
+    let dof_map = MixedLagrangeDofMap::new(mixed, space);
+    let n1 = dof_map.n_dofs;
+    let nc = mixed.n_cells();
+    let stride = mixed.max_lagrange_nloc(space);
+    let tol = axis_tolerance_mixed(mixed);
+    let (st, diag) = axisym_static_assemble_solve_mixed(mixed, &dof_map, spec, false)?;
+    let coords = dof_map.dof_coordinates(mixed);
+    let mut s_all = vec![[f64::NAN; 6]; nc * stride];
+    let mut st_all = vec![[f64::NAN; 6]; nc * stride];
+    let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for mc in 0..nc {
+        let cdofs = dof_map.cell_dofs(mc);
+        let nloc = cdofs.len();
+        let base = mc * stride;
+        if spec.inactive.contains(&mixed.cell_labels[mc]) {
+            for a in 0..nloc {
+                s_all[base + a] = [0.0; 6];
+                st_all[base + a] = [0.0; 6];
+            }
+            continue;
+        }
+        let ct = mixed.cell_type(mc);
+        let iso = IsoparametricCell::from_mesh(mixed, mc);
+        let ref_nodes = lagrange_ref_nodes(ct, space);
+        let sr4 = axisym_res4(&st.sigma_res[mc]);
+        for (a, xi) in ref_nodes.iter().enumerate() {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+            let mut g_phys = [0.0; 4];
+            for (b_idx, &gd) in cdofs.iter().enumerate() {
+                let gp = jg.map_grad(dxi[b_idx]);
+                for comp in 0..2 {
+                    let uc = st.u0[comp * n1 + gd];
+                    g_phys[comp * 2] += uc * gp[0];
+                    g_phys[comp * 2 + 1] += uc * gp[1];
+                }
+            }
+            let gd_a = cdofs[a];
+            let r_node = coords[2 * gd_a];
+            let eth4 = match &st.alpha {
+                Some(aa) => axisym_eth4(&aa[mc], st.t_field[gd_a] - st.tref),
+                None => [0.0; 4],
+            };
+            let (s, e_w) = axisym_point_stress_strain(&g_phys, st.u0[gd_a], r_node, tol, &st.c6[mc], &eth4, &sr4);
+            s_all[base + a] = s;
+            st_all[base + a] = e_w;
+        }
+    }
+    let extract = |all: &[[f64; 6]], idx: usize| -> Vec<f64> {
+        let mut out = vec![f64::NAN; nc * stride];
+        for mc in 0..nc {
+            let nloc = dof_map.cell_dofs(mc).len();
+            for a in 0..nloc {
+                out[mc * stride + a] = all[mc * stride + a][idx];
+            }
+        }
+        out
+    };
+    let mut vm_padded = vec![f64::NAN; nc * stride];
+    for mc in 0..nc {
+        let nloc = dof_map.cell_dofs(mc).len();
+        for a in 0..nloc {
+            vm_padded[mc * stride + a] = crate::solid::von_mises(&s_all[mc * stride + a]);
+        }
+    }
+    let mut fields = vec![
+        Field::vector("u", "m", &["x", "z"], &[st.u0[..n1].to_vec(), st.u0[n1..2 * n1].to_vec()]),
+        Field::scalar("von Mises", "Pa", node_average_mixed(mixed, &vm_padded, 1, space)),
+    ];
+    let mut cells = spec.compute_cell_fields.then(|| CellFields::new_mixed(mixed, order));
+    if let Some(cf) = cells.as_mut() {
+        cf.push_real("von Mises", "Pa", vm_padded);
+        for (k, ax) in ["x", "z"].iter().enumerate() {
+            cf.push_real(
+                format!("u{ax}"),
+                "m",
+                crate::solid::cell_values_mixed(&dof_map, stride, &st.u0[k * n1..(k + 1) * n1]),
+            );
+        }
+    }
+    for &idx in &[0usize, 1, 3, 2] {
+        let sname = femcore::section::stress_name(2, idx);
+        let comp_padded = extract(&s_all, idx);
+        fields.push(Field::scalar(sname, "Pa", node_average_mixed(mixed, &comp_padded, 1, space)));
+        if let Some(cf) = cells.as_mut() {
+            cf.push_real(sname, "Pa", comp_padded);
+        }
+    }
+    let strain_nodal: Vec<Vec<f64>> =
+        (0..6).map(|k| node_average_mixed(mixed, &extract(&st_all, k), 1, space)).collect();
+    fields.push(Field::vector("S", "m/m", &["xx", "yy", "zz", "xy", "yz", "xz"], &strain_nodal));
+    let cell_fields = cells.map_or_else(Vec::new, |cf| cell_fields_of(&cf));
+    Ok(finish_axisym_static_result(order, n1, &st.u0, fields, cell_fields, diag, t0))
+}
+
+/// Accumulates axisymmetric cylindrical geometric stiffness `K_sigma` (`3*nloc x 3*nloc` Hermitian in
+/// `(u_r, u_z, u_theta)`) at one quadrature point with measure `w_area * r` (matching `assemble_stiffness_axisym`).
+#[inline]
+fn axisym_accum_k_sigma_qp(
+    nv: &[f64],
+    grad: &[f64],
+    nloc: usize,
+    r: f64,
+    w_area: f64,
+    m_az: f64,
+    sig4: &[f64; 4], // [s_rr, s_zz, s_tt, s_rz]
+    ke: &mut [C],
+) {
+    let nd = 3 * nloc;
+    let w_r = w_area * r;
+    let (s_rr, s_zz, s_tt, s_rz) = (sig4[0], sig4[1], sig4[2], sig4[3]);
+    let inv_r2 = 1.0 / (r * r);
+    let m2_r2 = (m_az * m_az) * inv_r2;
+    let m2p1_r2 = (m_az * m_az + 1.0) * inv_r2;
+    let two_m_r2 = (2.0 * m_az) * inv_r2;
+
+    for a in 0..nloc {
+        let (gr_a, gz_a) = (grad[a * 2], grad[a * 2 + 1]);
+        let sg_r = s_rr * gr_a + s_rz * gz_a;
+        let sg_z = s_rz * gr_a + s_zz * gz_a;
+        for b in 0..nloc {
+            let (gr_b, gz_b) = (grad[b * 2], grad[b * 2 + 1]);
+            let k_rz = sg_r * gr_b + sg_z * gz_b;
+            let nn = nv[a] * nv[b];
+            let k00 = w_r * (k_rz + s_tt * m2p1_r2 * nn);
+            let k11 = w_r * (k_rz + s_tt * m2_r2 * nn);
+            let k02_im = -w_r * s_tt * two_m_r2 * nn;
+            ke[a * nd + b] += c(k00, 0.0);
+            ke[(nloc + a) * nd + (nloc + b)] += c(k11, 0.0);
+            ke[(2 * nloc + a) * nd + (2 * nloc + b)] += c(k00, 0.0);
+            // Exact Christoffel coupling between (u_r, u_theta) vanishes identically on rigid x-translation |m| = 1.
+            ke[a * nd + (2 * nloc + b)] += c(0.0, k02_im);
+            ke[(2 * nloc + a) * nd + b] += c(0.0, -k02_im);
+        }
+    }
+}
+
+/// Evaluates axisymmetric Cauchy prestress `[s_rr, s_zz, s_tt, s_rz]` and von Mises stress at `(r_q, z_q)` from static state.
+#[inline]
+fn eval_axisym_cauchy_at_qp(
+    st: &AxisymStaticState,
+    ci: usize,
+    cdofs: &[usize],
+    nv: &[f64],
+    grad: &[f64],
+    r_q: f64,
+    n1: usize,
+) -> ([f64; 4], f64) {
+    let nloc = cdofs.len();
+    let mut dur_dr = 0.0;
+    let mut dur_dz = 0.0;
+    let mut duz_dr = 0.0;
+    let mut duz_dz = 0.0;
+    let mut ur_q = 0.0;
+    for (a, &gd) in cdofs.iter().enumerate() {
+        let (gr, gz) = (grad[a * 2], grad[a * 2 + 1]);
+        let (ur, uz) = (st.u0[gd], st.u0[n1 + gd]);
+        dur_dr += ur * gr;
+        dur_dz += ur * gz;
+        duz_dr += uz * gr;
+        duz_dz += uz * gz;
+        ur_q += nv[a] * ur;
+    }
+    let eth4 = match &st.alpha {
+        Some(aa) => {
+            let tq: f64 = (0..nloc).map(|a| nv[a] * st.t_field[cdofs[a]]).sum();
+            axisym_eth4(&aa[ci], tq - st.tref)
+        }
+        None => [0.0; 4],
+    };
+    let sr4 = axisym_res4(&st.sigma_res[ci]);
+    let (s6, _) =
+        axisym_point_stress_strain(&[dur_dr, dur_dz, duz_dr, duz_dz], ur_q, r_q, 0.0, &st.c6[ci], &eth4, &sr4);
+    let vm = crate::solid::von_mises(&s6);
+    ([s6[0], s6[1], s6[2], s6[3]], vm)
+}
+
+/// Computes axisymmetric static prestress state and assembles `K_sigma` (`3*n1 x 3*n1`) on `SimplexMesh` (`H3-5`).
+pub(crate) fn assemble_axisym_prestress_simplex(
+    mesh: &Discretisation,
+    spec: &crate::problem::Problem,
+    m_az: f64,
+    pml_cells: &[bool],
+) -> Result<(CCsr, f64), String> {
+    let (st, _) = axisym_static_assemble_solve_simplex(mesh, spec, true)?;
+    let order = spec.order;
+    let n1 = mesh.n_dofs(order);
+    let deg = (2 * order + 4).max(6);
+    let re = RefElement::new(2, order, deg);
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let nd = 3 * nloc;
+    let tol = axis_tolerance(mesh);
+    let mut coo = CCoo::new(3 * n1, 3 * n1);
+    let (mut dofs, mut full) = (Vec::new(), Vec::new());
+    let mut grad = vec![0.0; nloc * 2];
+    let mut ke = vec![c(0.0, 0.0); nd * nd];
+    let mut max_vm = 0.0_f64;
+
+    for ci in 0..mesh.n_cells() {
+        if spec.inactive.contains(&mesh.cell_labels[ci]) || pml_cells.get(ci).copied().unwrap_or(false) {
+            continue;
+        }
+        let v = mesh.cell(ci);
+        let xs = [mesh.point(v[0] as usize)[0], mesh.point(v[1] as usize)[0], mesh.point(v[2] as usize)[0]];
+        if xs.iter().any(|&x| x < -tol) {
+            return Err(format!("the mesh of an axisymmetric problem must lie in r >= 0 (cell {ci} crosses the axis)"));
+        }
+        mesh.cell_dofs(ci, order, &mut dofs);
+        ke.fill(c(0.0, 0.0));
+        for q in 0..re.w.len() {
+            shape_gradients(&re, &geo, ci, q, &mut grad);
+            let lam = barycentric(&re, q, order);
+            let r = lam[0] * xs[0] + lam[1] * xs[1] + lam[2] * xs[2];
+            if r <= 0.0 {
+                return Err(format!(
+                    "cell {ci} of an axisymmetric problem has no extent in r (all vertices on the axis)"
+                ));
+            }
+            let (sig4, vm) = eval_axisym_cauchy_at_qp(&st, ci, &dofs, &re.n[q], &grad, r, n1);
+            max_vm = max_vm.max(vm);
+            axisym_accum_k_sigma_qp(&re.n[q], &grad, nloc, r, re.w[q] * geo.vol[ci], m_az, &sig4, &mut ke);
+        }
+        full.clear();
+        for k in 0..3 {
+            full.extend(dofs.iter().map(|&d| d + k * n1));
+        }
+        coo.push_block(&full, &full, &ke);
+    }
+    Ok((coo.to_csr(), max_vm))
+}
+
+/// Computes axisymmetric static prestress state and assembles `K_sigma` (`3*n1 x 3*n1`) on [`MixedDiscretisation`] (`H3-5`).
+pub(crate) fn assemble_axisym_prestress_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    spec: &crate::problem::Problem,
+    m_az: f64,
+    pml_cells: &[bool],
+) -> Result<(CCsr, f64), String> {
+    let (st, _) = axisym_static_assemble_solve_mixed(mixed, dof_map, spec, true)?;
+    let space = dof_map.space;
+    let order = space.order();
+    let n1 = dof_map.n_dofs;
+    let deg_base = (2 * order + 4).max(6);
+    let tol = axis_tolerance_mixed(mixed);
+    let mut coo = CCoo::new(3 * n1, 3 * n1);
+    let mut full = Vec::new();
+    let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut grad = Vec::new();
+    let mut ke = Vec::new();
+    let mut max_vm = 0.0_f64;
+
+    for ci in 0..mixed.n_cells() {
+        if spec.inactive.contains(&mixed.cell_labels[ci]) || pml_cells.get(ci).copied().unwrap_or(false) {
+            continue;
+        }
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let cdofs = dof_map.cell_dofs(ci);
+        let nloc = cdofs.len();
+        let nd = 3 * nloc;
+        let rule = quad_rule_mixed(ct, if iso.curved { deg_base.max(8) } else { deg_base });
+        grad.resize(nloc * 2, 0.0);
+        ke.resize(nd * nd, c(0.0, 0.0));
+        ke.fill(c(0.0, 0.0));
+
+        for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            if jg.x[0] < -tol {
+                return Err(format!(
+                    "the mesh of an axisymmetric problem must lie in r >= 0 (cell {ci} crosses the axis)"
+                ));
+            }
+            if jg.x[0] <= 0.0 {
+                return Err(format!(
+                    "cell {ci} of an axisymmetric problem has no extent in r (quadrature point at r <= 0)"
+                ));
+            }
+            lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+            for a in 0..nloc {
+                let gp = jg.map_grad(dxi[a]);
+                grad[a * 2] = gp[0];
+                grad[a * 2 + 1] = gp[1];
+            }
+            let (sig4, vm) = eval_axisym_cauchy_at_qp(&st, ci, cdofs, &vals, &grad, jg.x[0], n1);
+            max_vm = max_vm.max(vm);
+            axisym_accum_k_sigma_qp(&vals, &grad, nloc, jg.x[0], wq * jg.det.abs(), m_az, &sig4, &mut ke);
+        }
+        full.clear();
+        for k in 0..3 {
+            full.extend(cdofs.iter().map(|&d| d + k * n1));
+        }
+        coo.push_block(&full, &full, &ke);
+    }
+    Ok((coo.to_csr(), max_vm))
+}
+
 #[allow(dead_code)]
 fn _uses_lagrange_space(_: LagrangeSpace) {}
 

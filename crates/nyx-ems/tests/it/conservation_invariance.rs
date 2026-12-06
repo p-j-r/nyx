@@ -306,6 +306,7 @@ fn poynting_power_balance_driven_cavity() {
         film_model: "kerr".into(),
         lossless: false,
         ibc_mode: "direct".into(),
+        ..Default::default()
     });
 
     let res = common::solve(&mesh, &p).unwrap();
@@ -749,6 +750,7 @@ fn rigid_euclidean_invariance_mesh_and_geometry_remesh() {
             film_model: "kerr".into(),
             lossless: false,
             ibc_mode: "direct".into(),
+            ..Default::default()
         });
         p
     };

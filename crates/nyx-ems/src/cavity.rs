@@ -1456,8 +1456,12 @@ pub fn solve_cavity(mesh: &Discretisation, problem: &Problem) -> Result<SolveRes
         return crate::qnm::solve_dispersive_qnm(mesh, problem);
     }
     let t0 = Instant::now();
-    let mut asm = assemble_emw_eigen(mesh, problem)?;
-    let solved = solve_emw_modes(&asm)?;
+    let mut asm = assemble_emw_eigen_at(mesh, problem, None)?;
+    let mut solved = solve_emw_modes(&asm)?;
+    if let Some(f_mode) = problem.fixed_point_ibc_freq(asm.f0, solved.freqs.iter().map(|&(f, _)| f.re)) {
+        asm = assemble_emw_eigen_at(mesh, problem, Some(f_mode))?;
+        solved = solve_emw_modes(&asm)?;
+    }
     // Free assembled global sparse operators promptly before Stage 3 field reconstruction (`P7-1`).
     asm.kc = CCsr::zeros(0, 0);
     asm.mc = CCsr::zeros(0, 0);
@@ -1825,6 +1829,14 @@ fn record_static_dc_modes(
 }
 
 pub fn assemble_emw_eigen(mesh: &Discretisation, problem: &Problem) -> Result<EmwAssembly, String> {
+    assemble_emw_eigen_at(mesh, problem, None)
+}
+
+fn assemble_emw_eigen_at(
+    mesh: &Discretisation,
+    problem: &Problem,
+    f_eval_override: Option<f64>,
+) -> Result<EmwAssembly, String> {
     if mesh.dim != 3 {
         return Err("the cavity study of EM waves needs a 3D mesh".into());
     }
@@ -1838,7 +1850,7 @@ pub fn assemble_emw_eigen(mesh: &Discretisation, problem: &Problem) -> Result<Em
     let mut is_non_symmetric = mats.is_non_symmetric;
     let (lo, hi) = mesh.bbox();
     let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max).max(1e-300);
-    let f0 = if f_search > 0.0 { f_search } else { C0 / (2.0 * size) };
+    let f0 = f_eval_override.unwrap_or_else(|| if f_search > 0.0 { f_search } else { C0 / (2.0 * size) });
     let pml_table = EmPmlTable::from_simplex(mesh, &problem.materials, f0, true, false);
     let pml_cells = pml_table.pml_cells_mask();
     let mut tl = Instant::now();
@@ -3522,8 +3534,12 @@ pub struct MixedCavityMasks {
 /// Solves a 3D `Cavity` study natively on `Tet + Prism + Hex` (`MixedDiscretisation`), projecting Stage-3 display fields onto `SimplexMesh`.
 pub fn solve_cavity_mixed(mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Problem) -> Result<SolveResult, String> {
     let t0 = Instant::now();
-    let (mut asm, ned_mixed, _) = assemble_emw_eigen_mixed(mixed, problem, false)?;
-    let solved = solve_emw_modes(&asm)?;
+    let (mut asm, mut ned_mixed, _) = assemble_emw_eigen_mixed_at(mixed, problem, false, None)?;
+    let mut solved = solve_emw_modes(&asm)?;
+    if let Some(f_mode) = problem.fixed_point_ibc_freq(asm.f0, solved.freqs.iter().map(|&(f, _)| f.re)) {
+        (asm, ned_mixed, _) = assemble_emw_eigen_mixed_at(mixed, problem, false, Some(f_mode))?;
+        solved = solve_emw_modes(&asm)?;
+    }
     // Free assembled global sparse operators promptly before Stage 3 field reconstruction (`P7-1`).
     asm.kc = CCsr::zeros(0, 0);
     asm.mc = CCsr::zeros(0, 0);
@@ -3533,15 +3549,12 @@ pub fn solve_cavity_mixed(mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Pr
     Ok(r)
 }
 
-/// Solves a 3D `Cavity` study natively on `Tet + Prism + Hex` via iterative Jacobi-Davidson preconditioned by `Ams` (`P1`) or `AmsP2` (`P2`),
-/// enforcing the `Rational -> KappaPolynomial { kappa_max: 2.0 }` PML conditioning safeguard.
-pub fn solve_cavity_mixed_ams(
-    mesh: &Mesh,
+fn run_cavity_mixed_ams_pass(
     mixed: &MixedDiscretisation,
     problem: &Problem,
-) -> Result<SolveResult, String> {
-    let t0 = Instant::now();
-    let (mut asm, ned_mixed, masks) = assemble_emw_eigen_mixed(mixed, problem, true)?;
+    f_eval_override: Option<f64>,
+) -> Result<(EmwAssembly, NedMixed, EmwSolve), String> {
+    let (mut asm, ned_mixed, masks) = assemble_emw_eigen_mixed_at(mixed, problem, true, f_eval_override)?;
     if !problem.periodic.is_empty() {
         return Err(
             "solve_cavity_mixed_ams requires non-periodic boundaries (use solve_cavity_mixed for Floquet cells)".into(),
@@ -3606,6 +3619,21 @@ pub fn solve_cavity_mixed_ams(
         dim: pairs.dim,
         converged: pairs.converged,
     };
+    Ok((asm, ned_mixed, solved))
+}
+
+/// Solves a 3D `Cavity` study natively on `Tet + Prism + Hex` via iterative Jacobi-Davidson preconditioned by `Ams` (`P1`) or `AmsP2` (`P2`),
+/// enforcing the `Rational -> KappaPolynomial { kappa_max: 2.0 }` PML conditioning safeguard.
+pub fn solve_cavity_mixed_ams(
+    mesh: &Mesh,
+    mixed: &MixedDiscretisation,
+    problem: &Problem,
+) -> Result<SolveResult, String> {
+    let t0 = Instant::now();
+    let (mut asm, mut ned_mixed, mut solved) = run_cavity_mixed_ams_pass(mixed, problem, None)?;
+    if let Some(f_mode) = problem.fixed_point_ibc_freq(asm.f0, solved.freqs.iter().map(|&(f, _)| f.re)) {
+        (asm, ned_mixed, solved) = run_cavity_mixed_ams_pass(mixed, problem, Some(f_mode))?;
+    }
     let mut r = emw_eigen_fields_mixed(mesh, mixed, &ned_mixed, problem, &asm, &solved)?;
     r.seconds = t0.elapsed().as_secs_f64();
     Ok(r)
@@ -3616,6 +3644,15 @@ pub fn assemble_emw_eigen_mixed(
     mesh: &MixedDiscretisation,
     problem: &Problem,
     is_iterative: bool,
+) -> Result<(EmwAssembly, NedMixed, MixedCavityMasks), String> {
+    assemble_emw_eigen_mixed_at(mesh, problem, is_iterative, None)
+}
+
+fn assemble_emw_eigen_mixed_at(
+    mesh: &MixedDiscretisation,
+    problem: &Problem,
+    is_iterative: bool,
+    f_eval_override: Option<f64>,
 ) -> Result<(EmwAssembly, NedMixed, MixedCavityMasks), String> {
     if mesh.dim != 3 {
         return Err("the cavity study of EM waves needs a 3D mesh".into());
@@ -3628,7 +3665,7 @@ pub fn assemble_emw_eigen_mixed(
     let mats = MixedCellMaterials::from_problem(mesh, problem)?;
     let (lo, hi) = mesh.bbox();
     let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max).max(1e-300);
-    let f0 = if f_search > 0.0 { f_search } else { C0 / (2.0 * size) };
+    let f0 = f_eval_override.unwrap_or_else(|| if f_search > 0.0 { f_search } else { C0 / (2.0 * size) });
     let sigma = (2.0 * PI * f0 / C0).powi(2);
 
     let pml_table = EmPmlTable::from_mixed(mesh, &problem.materials, f0, true, is_iterative);

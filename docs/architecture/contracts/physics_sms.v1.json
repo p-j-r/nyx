@@ -49,12 +49,12 @@
     },
     {
       "applies": "boundary",
-      "doc": "Traction (force per area) in wafer axes.",
+      "doc": "Traction (force per area) in wafer axes; components accept numbers or formula strings in (x, y, z, r).",
       "kind": "load",
       "name": "Boundary load",
       "params": [
         {
-          "doc": "x, y, z",
+          "doc": "x, y, z (number or expression in x, y, z, r)",
           "kind": {
             "default": [
               0.0,
@@ -990,6 +990,24 @@
         "unit": "a.u."
       }
     ],
+    "axisymmetric_static": [
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "displacement (2D axisymmetric: ur and uz)",
+        "name": "u",
+        "unit": "m"
+      },
+      {
+        "components": [],
+        "doc": "equivalent stress",
+        "name": "von Mises",
+        "unit": "Pa"
+      }
+    ],
     "driven": [
       {
         "components": [
@@ -1125,12 +1143,13 @@
   "name": "Solid mechanics",
   "params": [
     {
-      "doc": "",
+      "doc": "strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z with int sigma_zz dA = 0 (static)",
       "kind": {
         "default": "strain",
         "options": [
           "strain",
-          "stress"
+          "stress",
+          "generalized"
         ],
         "type": "choice"
       },
@@ -1282,7 +1301,8 @@
       "label": "Thermal expansion",
       "name": "alpha",
       "needed_by": [
-        "static"
+        "static",
+        "axisymmetric_static"
       ],
       "unit": "1/K"
     },
@@ -1313,7 +1333,8 @@
       "name": "residual_stress",
       "needed_by": [
         "eigenfrequency",
-        "modes"
+        "modes",
+        "axisymmetric_eigenfrequency"
       ],
       "unit": "Pa"
     },
@@ -1375,7 +1396,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Traction (force per area) in wafer axes.",
+              "description": "Traction (force per area) in wafer axes; components accept numbers or formula strings in (x, y, z, r).",
               "properties": {
                 "kind": {
                   "const": "load"
@@ -1393,7 +1414,7 @@
                         0.0,
                         0.0
                       ],
-                      "description": "Traction [Pa]. x, y, z",
+                      "description": "Traction [Pa]. x, y, z (number or expression in x, y, z, r)",
                       "items": {
                         "type": "number"
                       },
@@ -2334,10 +2355,11 @@
           },
           "plane": {
             "default": "strain",
-            "description": "Plane assumption (2D)",
+            "description": "Plane assumption (2D). strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z with int sigma_zz dA = 0 (static)",
             "enum": [
               "strain",
-              "stress"
+              "stress",
+              "generalized"
             ],
             "type": "string"
           },
@@ -2400,6 +2422,31 @@
             "properties": {
               "kind": {
                 "const": "static"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "rigid_body_removal": {
+                    "default": false,
+                    "description": "Rigid body removal. augment floating static bodies without fixed constraints using zero-mean translation and rotation Lagrange multipliers",
+                    "type": "boolean"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Axisymmetric linear elasticity on the 2D (r, z) half plane (mesh x = r >= 0, mesh y = z) under fixed constraints, symmetry planes, boundary loads, and thermal expansion.",
+            "properties": {
+              "kind": {
+                "const": "axisymmetric_static"
               },
               "params": {
                 "additionalProperties": false,
@@ -2524,6 +2571,11 @@
                     "description": "Number of modes",
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  "prestress": {
+                    "default": false,
+                    "description": "Prestressed modal. include axisymmetric static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+                    "type": "boolean"
                   },
                   "solver": {
                     "default": "auto",
@@ -2724,6 +2776,25 @@
       "doc": "Displacement and stress under fixed constraints, loads, thermal expansion, and static infinite elements.",
       "kind": "static",
       "name": "Static",
+      "params": [
+        {
+          "doc": "augment floating static bodies without fixed constraints using zero-mean translation and rotation Lagrange multipliers",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Rigid body removal",
+          "name": "rigid_body_removal",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "dims": "two",
+      "doc": "Axisymmetric linear elasticity on the 2D (r, z) half plane (mesh x = r >= 0, mesh y = z) under fixed constraints, symmetry planes, boundary loads, and thermal expansion.",
+      "kind": "axisymmetric_static",
+      "name": "Axisymmetric static",
       "params": []
     },
     {
@@ -2861,6 +2932,17 @@
           },
           "label": "Azimuthal order",
           "name": "azimuthal_order",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "include axisymmetric static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Prestressed modal",
+          "name": "prestress",
           "required": false,
           "unit": ""
         },

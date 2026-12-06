@@ -294,6 +294,35 @@ impl Tree {
         }
     }
 
+    /// Whether the expression is statically guaranteed to evaluate to a real non-negative value (`>= 0`, zero imaginary part).
+    pub fn is_nonneg_real(&self, leaf_is_complex: &[bool]) -> bool {
+        match self {
+            Tree::Num(z) => z.im == 0.0 && z.re >= 0.0,
+            Tree::Leaf(_) => false,
+            Tree::Neg(_) => false,
+            Tree::Pow(a, n) => {
+                if n % 2 == 0 {
+                    a.is_real_valued(leaf_is_complex)
+                } else {
+                    a.is_nonneg_real(leaf_is_complex)
+                }
+            }
+            Tree::Bin(Op::Add | Op::Mul | Op::Div, a, b) => {
+                a.is_nonneg_real(leaf_is_complex) && b.is_nonneg_real(leaf_is_complex)
+            }
+            Tree::Bin(Op::Sub, _, _) => false,
+            Tree::Bin(Op::And | Op::Or, _, _) | Tree::Cmp(..) => true,
+            Tree::Call(Fun::Abs | Fun::Abs2, _) => true,
+            Tree::Call(Fun::Exp, a) => a.is_real_valued(leaf_is_complex),
+            Tree::Call(Fun::Sqrt, a) => a.is_nonneg_real(leaf_is_complex),
+            Tree::Call(..) => false,
+            Tree::Call2(..) => false,
+            Tree::Where(_, a, b) => {
+                a.is_nonneg_real(leaf_is_complex) && b.is_nonneg_real(leaf_is_complex)
+            }
+        }
+    }
+
     /// Whether the value is real for these leaves: `true` when the tree ends in a function that answers a real value, or reads no imaginary
     /// part. Used to report a real answer as a number, not a pair.
     pub fn is_real_valued(&self, leaf_is_complex: &[bool]) -> bool {
@@ -308,8 +337,8 @@ impl Tree {
             Tree::Call(Fun::Conj | Fun::Exp | Fun::Sin | Fun::Cos, a) => {
                 a.is_real_valued(leaf_is_complex)
             }
-            // the root of a negative real is imaginary
-            Tree::Call(Fun::Sqrt, _) => false,
+            // sqrt of a statically non-negative real expression (e.g., sqrt(abs2(Ex)+abs2(Ey)+abs2(Ez))) is real; general sqrt may be imaginary
+            Tree::Call(Fun::Sqrt, a) => a.is_nonneg_real(leaf_is_complex),
             Tree::Call(..) => true,
             Tree::Where(_, a, b) => {
                 a.is_real_valued(leaf_is_complex) && b.is_real_valued(leaf_is_complex)
@@ -491,5 +520,16 @@ mod tests {
         assert!(Tree::Call(Fun::Log, l(0)).check(&[true]).is_err());
         assert!(Tree::Call(Fun::Exp, l(0)).check(&[true]).is_ok());
         assert!(Tree::Call2(Fun2::Max, l(0), l(0)).check(&[true]).is_err());
+        // O3-4: sqrt of non-negative real expressions (e.g. abs2 sum or even power) is real-valued
+        let norm_e = Tree::Call(
+            Fun::Sqrt,
+            Box::new(Tree::Bin(
+                Op::Add,
+                Box::new(Tree::Call(Fun::Abs2, l(0))),
+                Box::new(Tree::Pow(Box::new(Tree::Call(Fun::Re, l(0))), 2)),
+            )),
+        );
+        assert!(norm_e.is_real_valued(&[true]));
+        assert!(!Tree::Call(Fun::Sqrt, l(0)).is_real_valued(&[false]));
     }
 }

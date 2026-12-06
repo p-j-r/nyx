@@ -39,6 +39,7 @@ fn a_valid_problem_still_solves() {
         film_model: "thin_limit".into(),
         lossless: true,
         ibc_mode: "direct".into(),
+        ..Default::default()
     });
     quoted.lumped_ports.push(LumpedPortBc {
         labels: vec![2],
@@ -349,6 +350,7 @@ fn nan_and_infinite_boundary_conditions_are_refused() {
                 film_model: "thin_limit".into(),
                 lossless: true,
                 ibc_mode: "direct".into(),
+                ..Default::default()
             },
             SurfaceImpedanceBc {
                 labels: vec![1],
@@ -361,6 +363,7 @@ fn nan_and_infinite_boundary_conditions_are_refused() {
                 film_model: "thin_limit".into(),
                 lossless: false,
                 ibc_mode: "direct".into(),
+                ..Default::default()
             },
             SurfaceImpedanceBc {
                 labels: vec![1],
@@ -373,6 +376,7 @@ fn nan_and_infinite_boundary_conditions_are_refused() {
                 film_model: "thin_limit".into(),
                 lossless: true,
                 ibc_mode: "direct".into(),
+                ..Default::default()
             },
             SurfaceImpedanceBc {
                 labels: vec![1],
@@ -385,6 +389,7 @@ fn nan_and_infinite_boundary_conditions_are_refused() {
                 film_model: "thin_limit".into(),
                 lossless: true,
                 ibc_mode: "direct".into(),
+                ..Default::default()
             },
             SurfaceImpedanceBc {
                 labels: vec![1],
@@ -397,7 +402,10 @@ fn nan_and_infinite_boundary_conditions_are_refused() {
                 film_model: "thin_limit".into(),
                 lossless: true,
                 ibc_mode: "direct".into(),
+                ..Default::default()
             },
+            SurfaceImpedanceBc { labels: vec![1], sigma: Some(bad), ..Default::default() },
+            SurfaceImpedanceBc { labels: vec![1], sigma: Some(5.8e7), mu_r: bad, ..Default::default() },
         ];
         for ibc in ibc_cases {
             let mut p = valid_emw_problem();

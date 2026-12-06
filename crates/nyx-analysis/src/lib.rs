@@ -18,7 +18,9 @@ pub mod beam;
 pub mod bode_fano_core;
 pub mod canvas;
 pub mod capacitance;
+pub mod cavity_metrics;
 pub mod circuit;
+pub mod dissipation;
 pub mod epr;
 pub mod farfield;
 pub mod figure;
@@ -38,6 +40,7 @@ pub mod samples;
 pub mod section;
 pub mod thermo_optic;
 pub mod tls;
+pub mod transmission_line;
 pub mod uq;
 pub mod uq_core;
 pub mod view3d;
@@ -51,6 +54,10 @@ pub use capacitance::{
     capacitance_matrix_with_params, extrapolate_open_box_maxwell, inductance_matrix, inductance_matrix_applies,
     CapacitanceMatrixAnalysis, InductanceMatrixAnalysis, OpenBoxExtrapolation,
 };
+pub use cavity_metrics::{
+    cavity_analysis_applies, cavity_metrics, cavity_metrics_with_params, wall_loss, wall_loss_with_params,
+    BoundaryWallLoss, CavityMetricsAnalysis, CavityMetricsReport, WallLossAnalysis, WallLossReport,
+};
 pub use circuit::{
     compute_coherence, export_circuit,
     fem_bridge::{build_circuit_spec_from_fem, circuit_spec_from_rom, FemBridgeOptions, FemJunctionOverlay},
@@ -59,6 +66,10 @@ pub use circuit::{
     CircuitInspectQuery, CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepPoint, CircuitSweepReport,
     CircuitSweepRequest, CoherenceReport, CoherenceRequest, InspectOperatorKind, NoiseChannelRate, PurcellPortInput,
     TlsInterfaceInput,
+};
+pub use dissipation::{
+    dissipation, dissipation_applies, dissipation_with_params, DissipationAnalysis, DissipationReport,
+    DomainDissipation, K_B,
 };
 pub use epr::{epr, epr_applies, epr_with_params, is_nonlinear_port, squid_effective_ej, EprAnalysis, EprReport};
 pub use farfield::{
@@ -77,7 +88,9 @@ pub use macromodel::{
 pub use mode_volume::{mode_volume_applies, mode_volume_with_params, ModeVolumeAnalysis};
 pub use modes::{analyze_modes, AnalysisOptions, GroupReport, ModeAnalysis, ModeInput, ModeRow, ResolveAxis, Resolved};
 pub use network::{
-    network, network_applies, network_with_params, BbqMode, NetworkAnalysis, NetworkReport, QepMode, S21CircleFit,
+    bbq_from_tabulated_admittance, bbq_from_touchstone_s1p, network, network_applies, network_with_params,
+    parse_touchstone_s1p, BbqMode, NetworkAnalysis, NetworkReport, QepMode, S21CircleFit, TabulatedBbqReport,
+    TouchstoneGrid,
 };
 pub use optomechanics::{
     average_photoelastic_about_z, compute_brillouin_phonon_heating, optomechanics_applies, optomechanics_scan_modes,
@@ -94,7 +107,12 @@ pub use samples::{classify_axisymmetric_modes, polarization_input, AxisymmetricM
 pub use thermo_optic::{thermo_optic_applies, thermo_optic_with_params, ThermoOpticAnalysis};
 pub use tls::{
     tls_participation, tls_participation_applies, tls_participation_quasi_electrostatic, tls_participation_with_params,
-    tls_r0_plateau_check, QuasiElectrostaticTlsMode, R0PlateauCheck, TlsParticipationAnalysis, TlsReport,
+    tls_r0_plateau_check, QuasiElectrostaticTlsMode, R0PlateauCheck, TlsDistanceBin, TlsParticipationAnalysis,
+    TlsReport,
+};
+pub use transmission_line::{
+    transmission_line, transmission_line_applies, transmission_line_with_params,
+    transmission_line_with_vacuum_and_params, TransmissionLineAnalysis, TransmissionLineReport,
 };
 pub use uq::{
     ambegaokar_baratoff_ej_hz, uq_cqed, uq_cqed_applies, uq_cqed_with_companion_and_params,

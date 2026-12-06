@@ -794,7 +794,8 @@ fn assemble_ibc_and_jj_3d_with_mode(
         let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { f0 };
         let omega_ref = 2.0 * PI * f_ref;
         let k0_ref = omega_ref / C0;
-        let (inv_l_eff, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, omega_ref);
+        let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
+        let (inv_l_eff, g_eff) = ibc_parallel_params(r_s, l_k_sq, omega_ref);
         let alpha_k = MU0 * inv_l_eff;
         let alpha_c = MU0 * C0 * g_eff;
 
@@ -843,8 +844,8 @@ fn assemble_ibc_and_jj_3d_with_mode(
         } else {
             f64::INFINITY
         };
-        let lambda_k = bc.l_k_sq / MU0;
-        let z_s_mag = bc.r_s.hypot(omega_ref * bc.l_k_sq);
+        let lambda_k = l_k_sq / MU0;
+        let z_s_mag = r_s.hypot(omega_ref * l_k_sq);
         let use_perturbative = allow_perturbative
             && match bc.ibc_mode.as_str() {
                 "perturbative" => true,
@@ -854,7 +855,7 @@ fn assemble_ibc_and_jj_3d_with_mode(
 
         if use_perturbative {
             for &key in &bc_tris {
-                pert_ibc_tris.push(PerturbativeIbcTri { tri: key, l_k_sq: bc.l_k_sq, r_s: bc.r_s, f_ref });
+                pert_ibc_tris.push(PerturbativeIbcTri { tri: key, l_k_sq, r_s, f_ref });
                 if let Some((_, n_hat)) = curved_tri_area_and_normal(mesh, &face_to_cells, key, true) {
                     face_sheet_map.insert(key, SheetCellKind::Pec { n_hat });
                 }
@@ -865,7 +866,7 @@ fn assemble_ibc_and_jj_3d_with_mode(
         direct_ibc_labels.extend(bc.labels.iter().copied());
         if allow_perturbative
             && ned.order == 1
-            && ((bc.l_k_sq > 0.0 && h_sheet_mean > 20.0 * lambda_k) || est_tris_across_width < 3.0)
+            && ((l_k_sq > 0.0 && h_sheet_mean > 20.0 * lambda_k) || est_tris_across_width < 3.0)
         {
             warnings.push(format!(
                 "warning: surface_impedance in 'direct' mode at order 1 has coarse strip resolution (h_tri = {h_sheet_mean:.3e} m, L_k_sq/mu_0 = {lambda_k:.3e} m, est_tris_across_width = {est_tris_across_width:.2}); consider ibc_mode = 'perturbative' or 'auto' or order = 2"
@@ -1676,7 +1677,8 @@ pub fn add_ibc_2d_waveguide(
         let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { freq };
         let omega_ref = 2.0 * PI * f_ref;
         let k0_ref = omega_ref / C0;
-        let (inv_l_eff, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, omega_ref);
+        let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
+        let (inv_l_eff, g_eff) = ibc_parallel_params(r_s, l_k_sq, omega_ref);
         let alpha = c(MU0 * inv_l_eff, k0_ref * MU0 * C0 * g_eff);
         if alpha.norm() == 0.0 {
             continue;
@@ -1773,7 +1775,8 @@ pub fn add_ibc_2d_axisym(
         let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { f_search };
         let omega_ref = 2.0 * PI * f_ref;
         let k0_ref = omega_ref / C0;
-        let (inv_l_eff, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, omega_ref);
+        let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
+        let (inv_l_eff, g_eff) = ibc_parallel_params(r_s, l_k_sq, omega_ref);
         let alpha = c(MU0 * inv_l_eff, k0_ref * MU0 * C0 * g_eff);
         if alpha.norm() == 0.0 {
             continue;
@@ -2326,7 +2329,8 @@ pub fn add_ibc_2d_waveguide_mixed(
         let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { freq };
         let omega_ref = 2.0 * PI * f_ref;
         let k0_ref = omega_ref / C0;
-        let (inv_l_eff, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, omega_ref);
+        let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
+        let (inv_l_eff, g_eff) = ibc_parallel_params(r_s, l_k_sq, omega_ref);
         let alpha = c(MU0 * inv_l_eff, k0_ref * MU0 * C0 * g_eff);
         if alpha.norm() == 0.0 {
             continue;
@@ -2422,7 +2426,8 @@ pub fn add_ibc_2d_axisym_mixed(
         let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { f_search };
         let omega_ref = 2.0 * PI * f_ref;
         let k0_ref = omega_ref / C0;
-        let (inv_l_eff, g_eff) = ibc_parallel_params(bc.r_s, bc.l_k_sq, omega_ref);
+        let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
+        let (inv_l_eff, g_eff) = ibc_parallel_params(r_s, l_k_sq, omega_ref);
         let alpha = c(MU0 * inv_l_eff, k0_ref * MU0 * C0 * g_eff);
         if alpha.norm() == 0.0 {
             continue;

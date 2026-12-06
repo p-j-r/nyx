@@ -163,8 +163,7 @@ fn check_mixed_cell_mesh<const D: usize>(
     let mut tag_roles: std::collections::HashMap<i32, (bool, bool)> = std::collections::HashMap::new();
     if D == 2 {
         let mut edge_inc = vec![FaceIncidence::default(); mixed.edges.len()];
-        for c in 0..cm.n_cells() {
-            let lab = cm.label[c];
+        for (c, &lab) in cm.label.iter().enumerate().take(cm.n_cells()) {
             for &eid in mixed.cell_edge_ids(c) {
                 edge_inc[eid as usize].push(c, lab);
             }
@@ -197,8 +196,7 @@ fn check_mixed_cell_mesh<const D: usize>(
     } else {
         let mut tri_inc = vec![FaceIncidence::default(); mixed.tri_faces.len()];
         let mut quad_inc = vec![FaceIncidence::default(); mixed.quad_faces.len()];
-        for c in 0..cm.n_cells() {
-            let lab = cm.label[c];
+        for (c, &lab) in cm.label.iter().enumerate().take(cm.n_cells()) {
             for &tf in mixed.cell_tri_face_ids(c) {
                 tri_inc[tf as usize].push(c, lab);
             }

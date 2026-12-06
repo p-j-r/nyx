@@ -46,5 +46,6 @@ mod photonics;
 mod physics_meshing;
 mod pml;
 mod pml_mixed_curvilinear;
+mod pr2_ems_capabilities;
 mod sheet2d_graphene;
 mod vvuq_solver_diagnostics;

@@ -404,7 +404,7 @@
     },
     {
       "applies": "boundary",
-      "doc": "Kinetic-inductance and surface-resistance sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `material` is given, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
+      "doc": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 is given (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)). When `material` carries a [superconducting] block, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
       "kind": "surface_impedance",
       "name": "Superconducting / resistive surface impedance",
       "params": [
@@ -435,12 +435,38 @@
           "unit": "Ohm/sq"
         },
         {
-          "doc": "optional material from the library with a [superconducting] block",
+          "doc": "bulk electrical conductivity for normal-metal skin-effect Z_s = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma))",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Bulk electrical conductivity",
+          "name": "sigma",
+          "required": false,
+          "unit": "S/m"
+        },
+        {
+          "doc": "relative permeability used with normal-metal bulk conductivity sigma",
+          "kind": {
+            "default": 1.0,
+            "max": null,
+            "min": 2.2250738585072014e-308,
+            "type": "number"
+          },
+          "label": "Relative permeability",
+          "name": "mu_r",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional material from the library (or inline spec.materials) with [superconducting] or bulk electrical conductivity",
           "kind": {
             "default": "",
             "type": "text"
           },
-          "label": "Superconducting material",
+          "label": "Conductor material",
           "name": "material",
           "required": false,
           "unit": ""
@@ -459,7 +485,7 @@
           "unit": "m"
         },
         {
-          "doc": "operating temperature for BCS surface impedance",
+          "doc": "operating temperature for material surface impedance",
           "kind": {
             "default": 0.01,
             "max": null,
@@ -472,7 +498,7 @@
           "unit": "K"
         },
         {
-          "doc": "reference frequency for Z_s evaluation (0 or null uses the study frequency)",
+          "doc": "reference frequency for Z_s evaluation (0 or null uses the study/mode frequency)",
           "kind": {
             "default": 0.0,
             "max": null,
@@ -501,7 +527,7 @@
           "unit": ""
         },
         {
-          "doc": "zero surface resistance R_s after BCS evaluation so 3D cavity solves use the fast real symmetric eigensolver while retaining L_k_sq",
+          "doc": "zero surface resistance R_s after evaluation so 3D cavity solves use the fast real symmetric eigensolver while retaining reactive inductance",
           "kind": {
             "default": false,
             "type": "bool"
@@ -2064,21 +2090,45 @@
       },
       {
         "components": [],
-        "doc": "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real",
+        "doc": "real part of the radial component, phase chosen so that the largest component is real",
         "name": "Re Ex",
         "unit": "a.u."
       },
       {
         "components": [],
-        "doc": "real part of the y component (2D axisymmetric: azimuthal)",
+        "doc": "real part of the azimuthal component",
         "name": "Re Ey",
         "unit": "a.u."
       },
       {
         "components": [],
-        "doc": "real part of the surface-normal component",
+        "doc": "real part of the axial (z) component",
         "name": "Re Ez",
         "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "magnitude of the magnetic field consistently normalized to |E|_max = 1 V/m",
+        "name": "|H|",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the radial magnetic component",
+        "name": "Re Hx",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the azimuthal magnetic component",
+        "name": "Re Hy",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the axial (z) magnetic component",
+        "name": "Re Hz",
+        "unit": "A/m"
       }
     ],
     "bloch": [
@@ -2128,13 +2178,13 @@
       },
       {
         "components": [],
-        "doc": "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real",
+        "doc": "real part of the lateral component, phase chosen so that the largest component is real",
         "name": "Re Ex",
         "unit": "a.u."
       },
       {
         "components": [],
-        "doc": "real part of the y component (2D axisymmetric: azimuthal)",
+        "doc": "real part of the y component (along the propagation)",
         "name": "Re Ey",
         "unit": "a.u."
       },
@@ -2154,13 +2204,13 @@
       },
       {
         "components": [],
-        "doc": "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real",
+        "doc": "real part of the lateral component, phase chosen so that the largest component is real",
         "name": "Re Ex",
         "unit": "a.u."
       },
       {
         "components": [],
-        "doc": "real part of the y component (2D axisymmetric: azimuthal)",
+        "doc": "real part of the y component",
         "name": "Re Ey",
         "unit": "a.u."
       },
@@ -2169,6 +2219,30 @@
         "doc": "real part of the surface-normal component",
         "name": "Re Ez",
         "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "magnitude of the magnetic field (per-cell complex Hx, Hy, Hz emitted in A/m)",
+        "name": "|H|",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the lateral magnetic component (per-cell Hx emitted in A/m)",
+        "name": "Re Hx",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the y magnetic component (per-cell Hy emitted in A/m)",
+        "name": "Re Hy",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the surface-normal magnetic component (per-cell Hz emitted in A/m)",
+        "name": "Re Hz",
+        "unit": "A/m"
       }
     ],
     "dgtd": [
@@ -2180,13 +2254,13 @@
       },
       {
         "components": [],
-        "doc": "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real",
+        "doc": "real part of the lateral component, phase chosen so that the largest component is real",
         "name": "Re Ex",
         "unit": "a.u."
       },
       {
         "components": [],
-        "doc": "real part of the y component (2D axisymmetric: azimuthal)",
+        "doc": "real part of the y component (along the propagation)",
         "name": "Re Ey",
         "unit": "a.u."
       },
@@ -2206,13 +2280,13 @@
       },
       {
         "components": [],
-        "doc": "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real",
+        "doc": "real part of the lateral component, phase chosen so that the largest component is real",
         "name": "Re Ex",
         "unit": "a.u."
       },
       {
         "components": [],
-        "doc": "real part of the y component (2D axisymmetric: azimuthal)",
+        "doc": "real part of the y component",
         "name": "Re Ey",
         "unit": "a.u."
       },
@@ -2221,6 +2295,30 @@
         "doc": "real part of the surface-normal component",
         "name": "Re Ez",
         "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "magnitude of the magnetic field (per-cell complex Hx, Hy, Hz emitted in A/m)",
+        "name": "|H|",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the lateral magnetic component (per-cell Hx emitted in A/m)",
+        "name": "Re Hx",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the y magnetic component (per-cell Hy emitted in A/m)",
+        "name": "Re Hy",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the surface-normal magnetic component (per-cell Hz emitted in A/m)",
+        "name": "Re Hz",
+        "unit": "A/m"
       }
     ],
     "eme": [
@@ -2232,13 +2330,13 @@
       },
       {
         "components": [],
-        "doc": "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real",
+        "doc": "real part of the lateral component, phase chosen so that the largest component is real",
         "name": "Re Ex",
         "unit": "a.u."
       },
       {
         "components": [],
-        "doc": "real part of the y component (2D axisymmetric: azimuthal)",
+        "doc": "real part of the y component (along the propagation)",
         "name": "Re Ey",
         "unit": "a.u."
       },
@@ -2258,13 +2356,13 @@
       },
       {
         "components": [],
-        "doc": "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real",
+        "doc": "real part of the lateral component, phase chosen so that the largest component is real",
         "name": "Re Ex",
         "unit": "a.u."
       },
       {
         "components": [],
-        "doc": "real part of the y component (2D axisymmetric: azimuthal)",
+        "doc": "real part of the y component (along the propagation)",
         "name": "Re Ey",
         "unit": "a.u."
       },
@@ -2311,6 +2409,30 @@
         "doc": "surface-normal component (real solver; `Re Ez` for a complex mode)",
         "name": "Ez",
         "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "magnitude of the magnetic field consistently normalized to |E|_max = 1 V/m",
+        "name": "|H|",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "lateral magnetic component (real solver; `Re Hx` for a complex mode)",
+        "name": "Hx",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "component along the propagation (real solver; `Re Hy` for a complex mode)",
+        "name": "Hy",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "surface-normal magnetic component (real solver; `Re Hz` for a complex mode)",
+        "name": "Hz",
+        "unit": "A/m"
       }
     ],
     "nonlinear_driven": [
@@ -2322,13 +2444,13 @@
       },
       {
         "components": [],
-        "doc": "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real",
+        "doc": "real part of the lateral component, phase chosen so that the largest component is real",
         "name": "Re Ex",
         "unit": "a.u."
       },
       {
         "components": [],
-        "doc": "real part of the y component (2D axisymmetric: azimuthal)",
+        "doc": "real part of the y component (along the propagation)",
         "name": "Re Ey",
         "unit": "a.u."
       },
@@ -2375,6 +2497,30 @@
         "doc": "real part of the surface-normal component",
         "name": "Re Ez",
         "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "magnitude of the magnetic field consistently normalized to |E|_max = 1 V/m",
+        "name": "|H|",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "lateral magnetic component (real solver; `Re Hx` for a complex mode)",
+        "name": "Hx",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "component along the propagation (real solver; `Re Hy` for a complex mode)",
+        "name": "Hy",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "surface-normal magnetic component (real solver; `Re Hz` for a complex mode)",
+        "name": "Hz",
+        "unit": "A/m"
       }
     ]
   },
@@ -3194,7 +3340,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Kinetic-inductance and surface-resistance sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `material` is given, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
+              "description": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 is given (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)). When `material` carries a [superconducting] block, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
               "properties": {
                 "kind": {
                   "const": "surface_impedance"
@@ -3220,7 +3366,7 @@
                     },
                     "f_ref": {
                       "default": 0.0,
-                      "description": "Reference frequency [Hz]. reference frequency for Z_s evaluation (0 or null uses the study frequency)",
+                      "description": "Reference frequency [Hz]. reference frequency for Z_s evaluation (0 or null uses the study/mode frequency)",
                       "minimum": 0.0,
                       "type": "number"
                     },
@@ -3246,17 +3392,29 @@
                     },
                     "lossless": {
                       "default": false,
-                      "description": "Lossless kinetic inductance. zero surface resistance R_s after BCS evaluation so 3D cavity solves use the fast real symmetric eigensolver while retaining L_k_sq",
+                      "description": "Lossless kinetic inductance. zero surface resistance R_s after evaluation so 3D cavity solves use the fast real symmetric eigensolver while retaining reactive inductance",
                       "type": "boolean"
                     },
                     "material": {
                       "default": "",
-                      "description": "Superconducting material. optional material from the library with a [superconducting] block",
+                      "description": "Conductor material. optional material from the library (or inline spec.materials) with [superconducting] or bulk electrical conductivity",
                       "type": "string"
+                    },
+                    "mu_r": {
+                      "default": 1.0,
+                      "description": "Relative permeability. relative permeability used with normal-metal bulk conductivity sigma",
+                      "minimum": 2.2250738585072014e-308,
+                      "type": "number"
+                    },
+                    "sigma": {
+                      "default": 0.0,
+                      "description": "Bulk electrical conductivity [S/m]. bulk electrical conductivity for normal-metal skin-effect Z_s = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma))",
+                      "minimum": 0.0,
+                      "type": "number"
                     },
                     "temperature": {
                       "default": 0.01,
-                      "description": "Temperature [K]. operating temperature for BCS surface impedance",
+                      "description": "Temperature [K]. operating temperature for material surface impedance",
                       "minimum": 0.0,
                       "type": "number"
                     },

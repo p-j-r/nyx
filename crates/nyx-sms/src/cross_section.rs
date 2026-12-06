@@ -12,14 +12,18 @@ use crate::pml::{outer_clamped_dofs_mixed, outer_clamped_dofs_simplex, ResolvedP
 use crate::problem::*;
 use femcore::fem::check_boundary_labels;
 use femcore::fem::*;
-use femcore::fem_mixed::{assemble_mass_mixed, LagrangeSpace, MixedLagrangeDofMap};
+use femcore::fem_mixed::{
+    assemble_mass_mixed, lagrange_shape, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace,
+    MixedLagrangeDofMap,
+};
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::csr::{c, CCoo, CCsr, C};
 use femcore::linalg::driver::{dense_eigh, eigs_complex, eigs_complex_projected_mixed};
 use femcore::material::M6;
 use femcore::mesh::mixed::MixedDiscretisation;
+use femcore::transfer::{SourceMesh, TransferIndex, TransferOptions};
 use nyx_physics::{cell_fields_of, Discretisation, Field, FieldFrame, Mesh, Scalar, Solution, SolveResult};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 fn check_labels(mesh: &Discretisation, bcs: &[Bc]) -> Result<(), String> {
@@ -296,15 +300,23 @@ pub fn solve_cross_section_mixed(
             &spec.inactive,
         )?,
     };
-    if let CrossSection::Waveguide(q) = kind {
-        if spec.prestress {
-            if resolved.is_some() {
-                return Err("unsupported: prestressed modal analysis with PML is not supported".into());
-            }
-            let (k_sigma, _vm_max) =
-                crate::solid::assemble_waveguide_prestress_mixed(raw_mesh, mixed, &dof_map, spec, q, &pml_cells)?;
-            k = CCsr::axpby(c(1.0, 0.0), &k, c(1.0, 0.0), &k_sigma);
+    let (mut prestress_vm, mut prestress_mats) = (None, None);
+    if spec.prestress {
+        if resolved.is_some() {
+            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
         }
+        let (k_sigma, vm_max) = match kind {
+            CrossSection::Waveguide(q) => {
+                crate::solid::assemble_waveguide_prestress_mixed(raw_mesh, mixed, &dof_map, spec, q, &pml_cells)?
+            }
+            CrossSection::Axisymmetric(m_az) => {
+                crate::axisym::assemble_axisym_prestress_mixed(mixed, &dof_map, spec, m_az, &pml_cells)?
+            }
+        };
+        let k_el = k.clone();
+        k = CCsr::axpby(c(1.0, 0.0), &k, c(1.0, 0.0), &k_sigma);
+        prestress_vm = Some(vm_max);
+        prestress_mats = Some((k_el, k_sigma));
     }
 
     let lrb_labels: Vec<i32> = spec
@@ -419,6 +431,8 @@ pub fn solve_cross_section_mixed(
         eigen_solver: spec.eigen_solver.clone(),
         has_intrinsic_loss,
         pert,
+        prestress_vm,
+        prestress_mats,
     };
     let solved = solve_cross_section_modes(&asm)?;
     let result = cross_section_fields_mixed(mixed, &dof_map, &asm, &solved)?;
@@ -477,6 +491,8 @@ pub struct CrossAssembly {
     pub(crate) eigen_solver: String,
     pub(crate) has_intrinsic_loss: bool,
     pub(crate) pert: Option<CrossPertInfo>,
+    pub(crate) prestress_vm: Option<f64>,
+    pub(crate) prestress_mats: Option<(CCsr, CCsr)>,
 }
 
 pub fn assemble_cross_section(
@@ -581,14 +597,23 @@ pub fn assemble_cross_section(
             &spec.inactive,
         )?,
     };
-    if let CrossSection::Waveguide(q) = kind {
-        if spec.prestress {
-            if resolved.is_some() {
-                return Err("unsupported: prestressed modal analysis with PML is not supported".into());
-            }
-            let (k_sigma, _vm_max) = crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells)?;
-            k = CCsr::axpby(c(1.0, 0.0), &k, c(1.0, 0.0), &k_sigma);
+    let (mut prestress_vm, mut prestress_mats) = (None, None);
+    if spec.prestress {
+        if resolved.is_some() {
+            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
         }
+        let (k_sigma, vm_max) = match kind {
+            CrossSection::Waveguide(q) => {
+                crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells)?
+            }
+            CrossSection::Axisymmetric(m_az) => {
+                crate::axisym::assemble_axisym_prestress_simplex(mesh, spec, m_az, &pml_cells)?
+            }
+        };
+        let k_el = k.clone();
+        k = CCsr::axpby(c(1.0, 0.0), &k, c(1.0, 0.0), &k_sigma);
+        prestress_vm = Some(vm_max);
+        prestress_mats = Some((k_el, k_sigma));
     }
 
     let lrb_labels: Vec<i32> = spec
@@ -708,6 +733,8 @@ pub fn assemble_cross_section(
         eigen_solver: spec.eigen_solver.clone(),
         has_intrinsic_loss,
         pert,
+        prestress_vm,
+        prestress_mats,
     })
 }
 
@@ -1025,6 +1052,267 @@ fn mass_norm(m: &CCsr, u: &[C]) -> f64 {
     acc
 }
 
+#[inline]
+fn simplex_bary_coords(re: &RefElement, q: usize, order: usize) -> [f64; 3] {
+    let nv = &re.n[q];
+    if order == 1 {
+        [nv[0], nv[1], nv[2]]
+    } else {
+        [nv[0] + 0.5 * (nv[3] + nv[4]), nv[1] + 0.5 * (nv[3] + nv[5]), nv[2] + 0.5 * (nv[4] + nv[5])]
+    }
+}
+
+fn physical_cell_mask(nc: usize, pml_cells: &[bool], rho: &[f64]) -> Vec<bool> {
+    let mut phys: Vec<bool> = (0..nc).map(|ci| !pml_cells[ci] && rho[ci] != 0.0).collect();
+    if phys.iter().all(|&b| !b) {
+        phys = (0..nc).map(|ci| rho[ci] != 0.0).collect();
+    }
+    phys
+}
+
+fn finish_x_var_and_parity(
+    q_wv: f64,
+    dx2: &[f64],
+    dz2: &[f64],
+    u2: &[f64],
+    sym_norm: &[f64],
+    anti_norm: &[f64],
+) -> (Vec<f64>, Vec<&'static str>) {
+    let nm = dx2.len();
+    let mut x_var = Vec::with_capacity(nm);
+    let mut parities = Vec::with_capacity(nm);
+    let q2 = q_wv * q_wv;
+    for j in 0..nm {
+        let denom = dx2[j] + dz2[j] + q2 * u2[j];
+        x_var.push(if denom > 0.0 { (dx2[j] / denom).clamp(0.0, 1.0) } else { 0.0 });
+        let tot = sym_norm[j] + anti_norm[j];
+        let s_sym = if tot > 0.0 { sym_norm[j] / tot } else { 0.5 };
+        parities.push(if s_sym >= 0.95 {
+            "symmetric"
+        } else if s_sym <= 0.05 {
+            "antisymmetric"
+        } else {
+            "mixed"
+        });
+    }
+    (x_var, parities)
+}
+
+fn push_waveguide_var_and_parity(
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
+    j: usize,
+    x_var: f64,
+    parity: &str,
+) {
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        j,
+        "x variation share",
+        "",
+        format!("x variation share {}", j + 1),
+        Scalar::Num(x_var),
+    );
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        j,
+        "parity",
+        "",
+        format!("parity {}", j + 1),
+        Scalar::Text(parity.to_owned()),
+    );
+}
+
+fn waveguide_x_var_and_parity_simplex(
+    mesh: &Discretisation,
+    asm: &CrossAssembly,
+    q_wv: f64,
+    modes_vecs: &[Vec<C>],
+) -> Result<(Vec<f64>, Vec<&'static str>), String> {
+    let nc = mesh.n_cells();
+    let order = asm.order;
+    let n1 = asm.n1;
+    let nm = modes_vecs.len();
+    let phys = physical_cell_mask(nc, &asm.pml_cells, &asm.rho);
+    let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for ci in 0..nc {
+        if !phys[ci] {
+            continue;
+        }
+        for &vid in mesh.cell(ci) {
+            let z = mesh.point(vid as usize)[1];
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+    }
+    let z_mid = if z_min.is_finite() { 0.5 * (z_min + z_max) } else { 0.0 };
+    let empty_names = BTreeMap::new();
+    let opts = TransferOptions { snap_rel: 0.0, ..Default::default() };
+    let t_idx = TransferIndex::new(SourceMesh::Simplex(mesh), &empty_names, opts).map_err(|e| e.to_string())?;
+
+    let re = RefElement::new(2, order, 2 * order + 2);
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let mut grad = vec![0.0; nloc * 2];
+    let mut dofs = Vec::new();
+    let mut ref_dofs = Vec::new();
+    let mut dx2 = vec![0.0; nm];
+    let mut dz2 = vec![0.0; nm];
+    let mut u2 = vec![0.0; nm];
+    let mut sym_norm = vec![0.0; nm];
+    let mut anti_norm = vec![0.0; nm];
+    let parity_signs = [1.0_f64, -1.0, 1.0]; // [ux, uz, uy] across z = z_mid reflection
+
+    for ci in 0..nc {
+        if !phys[ci] {
+            continue;
+        }
+        let v = mesh.cell(ci);
+        let pts = [mesh.point(v[0] as usize), mesh.point(v[1] as usize), mesh.point(v[2] as usize)];
+        mesh.cell_dofs(ci, order, &mut dofs);
+        for q in 0..re.w.len() {
+            shape_gradients(&re, &geo, ci, q, &mut grad);
+            let lam = simplex_bary_coords(&re, q, order);
+            let x_q = lam[0] * pts[0][0] + lam[1] * pts[1][0] + lam[2] * pts[2][0];
+            let z_q = lam[0] * pts[0][1] + lam[1] * pts[1][1] + lam[2] * pts[2][1];
+            let z_ref = 2.0 * z_mid - z_q;
+            let ref_hit = t_idx.locate(&[x_q, z_ref], None).filter(|loc| phys[loc.cell]);
+            let nv_ref = if let Some(loc) = ref_hit {
+                mesh.cell_dofs(loc.cell, order, &mut ref_dofs);
+                Some(femcore::fem::shape(&loc.coords[..3], order).0)
+            } else {
+                None
+            };
+            let w = re.w[q] * geo.vol[ci];
+            for (j, u) in modes_vecs.iter().enumerate() {
+                for k in 0..3 {
+                    let mut u_val = c(0.0, 0.0);
+                    let mut dux = c(0.0, 0.0);
+                    let mut duz = c(0.0, 0.0);
+                    for a in 0..nloc {
+                        let ua = u[k * n1 + dofs[a]];
+                        u_val += ua * re.n[q][a];
+                        dux += ua * grad[a * 2];
+                        duz += ua * grad[a * 2 + 1];
+                    }
+                    dx2[j] += w * dux.norm_sqr();
+                    dz2[j] += w * duz.norm_sqr();
+                    u2[j] += w * u_val.norm_sqr();
+
+                    let u_ref = if let Some(ref nr) = nv_ref {
+                        let mut acc = c(0.0, 0.0);
+                        for b in 0..nr.len() {
+                            acc += u[k * n1 + ref_dofs[b]] * nr[b];
+                        }
+                        acc * parity_signs[k]
+                    } else {
+                        c(0.0, 0.0)
+                    };
+                    sym_norm[j] += w * (u_val + u_ref).norm_sqr();
+                    anti_norm[j] += w * (u_val - u_ref).norm_sqr();
+                }
+            }
+        }
+    }
+    Ok(finish_x_var_and_parity(q_wv, &dx2, &dz2, &u2, &sym_norm, &anti_norm))
+}
+
+fn waveguide_x_var_and_parity_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    asm: &CrossAssembly,
+    q_wv: f64,
+    modes_vecs: &[Vec<C>],
+) -> Result<(Vec<f64>, Vec<&'static str>), String> {
+    let nc = mixed.n_cells();
+    let space = dof_map.space;
+    let order = space.order();
+    let n1 = asm.n1;
+    let nm = modes_vecs.len();
+    let phys = physical_cell_mask(nc, &asm.pml_cells, &asm.rho);
+    let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for ci in 0..nc {
+        if !phys[ci] {
+            continue;
+        }
+        for &vid in mixed.cell(ci) {
+            let z = mixed.point(vid as usize)[1];
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+    }
+    let z_mid = if z_min.is_finite() { 0.5 * (z_min + z_max) } else { 0.0 };
+    let empty_names = BTreeMap::new();
+    let opts = TransferOptions { snap_rel: 0.0, ..Default::default() };
+    let t_idx = TransferIndex::new(SourceMesh::Mixed(mixed), &empty_names, opts).map_err(|e| e.to_string())?;
+
+    let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut dx2 = vec![0.0; nm];
+    let mut dz2 = vec![0.0; nm];
+    let mut u2 = vec![0.0; nm];
+    let mut sym_norm = vec![0.0; nm];
+    let mut anti_norm = vec![0.0; nm];
+    let parity_signs = [1.0_f64, -1.0, 1.0];
+
+    for ci in 0..nc {
+        if !phys[ci] {
+            continue;
+        }
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let rule = quad_rule_mixed(ct, if iso.curved { (2 * order + 4).max(6) } else { 2 * order + 2 });
+        let cdofs = dof_map.cell_dofs(ci);
+        let nloc = cdofs.len();
+        for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+            let x_q = jg.x[0];
+            let z_q = jg.x[1];
+            let z_ref = 2.0 * z_mid - z_q;
+            let ref_hit = t_idx.locate(&[x_q, z_ref], None).filter(|loc| phys[loc.cell]);
+            let ref_data = ref_hit.map(|loc| {
+                let rct = mixed.cell_type(loc.cell);
+                let rdofs = dof_map.cell_dofs(loc.cell);
+                let (nr, _) = lagrange_shape(rct, space, &loc.coords[..3]);
+                (rdofs, nr)
+            });
+            let w = wq * jg.det.abs();
+            for (j, u) in modes_vecs.iter().enumerate() {
+                for k in 0..3 {
+                    let mut u_val = c(0.0, 0.0);
+                    let mut dux = c(0.0, 0.0);
+                    let mut duz = c(0.0, 0.0);
+                    for a in 0..nloc {
+                        let gp = jg.map_grad(dxi[a]);
+                        let ua = u[k * n1 + cdofs[a]];
+                        u_val += ua * vals[a];
+                        dux += ua * gp[0];
+                        duz += ua * gp[1];
+                    }
+                    dx2[j] += w * dux.norm_sqr();
+                    dz2[j] += w * duz.norm_sqr();
+                    u2[j] += w * u_val.norm_sqr();
+
+                    let u_ref = if let Some((rdofs, ref nr)) = ref_data {
+                        let mut acc = c(0.0, 0.0);
+                        for b in 0..nr.len() {
+                            acc += u[k * n1 + rdofs[b]] * nr[b];
+                        }
+                        acc * parity_signs[k]
+                    } else {
+                        c(0.0, 0.0)
+                    };
+                    sym_norm[j] += w * (u_val + u_ref).norm_sqr();
+                    anti_norm[j] += w * (u_val - u_ref).norm_sqr();
+                }
+            }
+        }
+    }
+    Ok(finish_x_var_and_parity(q_wv, &dx2, &dz2, &u2, &sym_norm, &anti_norm))
+}
+
 pub fn cross_section_fields(
     mesh: &Discretisation,
     asm: &CrossAssembly,
@@ -1089,6 +1377,10 @@ pub fn cross_section_fields(
     let vol_factor = match asm.kind {
         CrossSection::Axisymmetric(_) => 2.0 * std::f64::consts::PI,
         CrossSection::Waveguide(_) => 1.0,
+    };
+    let wg_metrics = match asm.kind {
+        CrossSection::Waveguide(q_wv) => Some(waveguide_x_var_and_parity_simplex(mesh, asm, q_wv, &modes.vectors)?),
+        CrossSection::Axisymmetric(_) => None,
     };
 
     for (j, &fz_raw) in modes.freqs.iter().enumerate() {
@@ -1281,12 +1573,30 @@ pub fn cross_section_fields(
                 Scalar::Num(share(e[0] + e[1] + e[2])),
             );
         }
+        if let Some((ref x_vars, ref parities)) = wg_metrics {
+            push_waveguide_var_and_parity(&mut scalars, &mut mode_scalars, j, x_vars[j], parities[j]);
+        }
+        if let Some((ref k_el, ref k_sigma)) = asm.prestress_mats {
+            let e_el = crate::solid::quad_energy_ccsr_complex(k_el, u_mech);
+            let e_geom = crate::solid::quad_energy_ccsr_complex(k_sigma, u_mech);
+            crate::solid::push_prestress_energy_scalars(&mut scalars, &mut mode_scalars, j, e_el, e_geom);
+        }
     }
     if solutions.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
     }
     let log = finish_cross_section_log(asm, solved, unstable_count, any_pml, has_interior, &mut scalars);
     let mut diag = crate::diag::SmsDiag::new(solved.solver_kind);
+    if asm.prestress_vm.is_some() {
+        let max_re = solved.modes.freqs.iter().map(|f| f.re.abs()).fold(0.0_f64, f64::max).max(1.0);
+        let buckled = solved.modes.freqs.iter().filter(|f| f.re <= 1e-6 * max_re).count();
+        if buckled > 0 {
+            let msg = format!(
+                "prestressed buckling detected: {buckled} mode(s) with non-positive frequency (reported at f <= 0 Hz)"
+            );
+            diag.push_warning("prestressed_buckling", nyx_physics::DiagnosticSeverity::Warning, &msg);
+        }
+    }
     diag.record_mode_residuals(
         solved.solver_kind,
         solved.residuals.clone(),
@@ -1378,6 +1688,12 @@ fn cross_section_fields_mixed(
     let vol_factor = match asm.kind {
         CrossSection::Axisymmetric(_) => 2.0 * std::f64::consts::PI,
         CrossSection::Waveguide(_) => 1.0,
+    };
+    let wg_metrics = match asm.kind {
+        CrossSection::Waveguide(q_wv) => {
+            Some(waveguide_x_var_and_parity_mixed(mixed, dof_map, asm, q_wv, &modes.vectors)?)
+        }
+        CrossSection::Axisymmetric(_) => None,
     };
 
     let stride = mixed.max_lagrange_nloc(dof_map.space);
@@ -1578,12 +1894,30 @@ fn cross_section_fields_mixed(
                 Scalar::Num(share(e[0] + e[1] + e[2])),
             );
         }
+        if let Some((ref x_vars, ref parities)) = wg_metrics {
+            push_waveguide_var_and_parity(&mut scalars, &mut mode_scalars, j, x_vars[j], parities[j]);
+        }
+        if let Some((ref k_el, ref k_sigma)) = asm.prestress_mats {
+            let e_el = crate::solid::quad_energy_ccsr_complex(k_el, u_mech);
+            let e_geom = crate::solid::quad_energy_ccsr_complex(k_sigma, u_mech);
+            crate::solid::push_prestress_energy_scalars(&mut scalars, &mut mode_scalars, j, e_el, e_geom);
+        }
     }
     if solutions.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
     }
     let log = finish_cross_section_log(asm, solved, unstable_count, any_pml, has_interior, &mut scalars);
     let mut diag = crate::diag::SmsDiag::new(solved.solver_kind);
+    if asm.prestress_vm.is_some() {
+        let max_re = solved.modes.freqs.iter().map(|f| f.re.abs()).fold(0.0_f64, f64::max).max(1.0);
+        let buckled = solved.modes.freqs.iter().filter(|f| f.re <= 1e-6 * max_re).count();
+        if buckled > 0 {
+            let msg = format!(
+                "prestressed buckling detected: {buckled} mode(s) with non-positive frequency (reported at f <= 0 Hz)"
+            );
+            diag.push_warning("prestressed_buckling", nyx_physics::DiagnosticSeverity::Warning, &msg);
+        }
+    }
     diag.record_mode_residuals(
         solved.solver_kind,
         solved.residuals.clone(),
@@ -1659,6 +1993,15 @@ fn finish_cross_section_log(
         FieldFrame { lateral: 0, normal: 2, propagation: 1, left_handed: true, outside: asm.pml_domains.clone() }
             .scalar(),
     );
+    if let Some(vm_max) = asm.prestress_vm {
+        scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm_max)));
+        let max_re = solved.modes.freqs.iter().map(|f| f.re.abs()).fold(0.0_f64, f64::max).max(1.0);
+        let buckled = solved.modes.freqs.iter().filter(|f| f.re <= 1e-6 * max_re).count();
+        if buckled > 0 {
+            scalars.push(("buckled_modes".into(), Scalar::Num(buckled as f64)));
+            log.push(format!("prestressed buckling detected: {buckled} mode(s) with non-positive frequency"));
+        }
+    }
     if unstable_count > 0 || (has_interior && any_pml) {
         scalars.push(("unstable_modes".into(), Scalar::Num(unstable_count as f64)));
     }
@@ -1694,6 +2037,8 @@ struct CrossPiezoSolveInput<'a> {
     c_uu_full: Option<CCsr>,
     n_modes: usize,
     f_search: f64,
+    prestress_vm: Option<f64>,
+    prestress_mats: Option<(CCsr, CCsr)>,
     get_cell_dofs: &'a dyn Fn(usize, &mut Vec<usize>),
     get_bd: &'a dyn Fn(&[i32]) -> Vec<usize>,
 }
@@ -1804,6 +2149,7 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
             BcKind::Fixed { .. }
             | BcKind::Symmetry { .. }
             | BcKind::Load(_)
+            | BcKind::LoadExpr(_)
             | BcKind::LowReflecting
             | BcKind::SurfaceCharge(_) => {}
         }
@@ -1983,6 +2329,8 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         eigen_solver: spec.eigen_solver.clone(),
         has_intrinsic_loss: false,
         pert: None,
+        prestress_vm: inp.prestress_vm,
+        prestress_mats: inp.prestress_mats,
     };
     let csolve = CrossSolve {
         modes: CrossModes {
@@ -2065,13 +2413,17 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
         (0..mesh.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mesh.cell_labels[ci]))).collect();
     let (mut k_full, m_uu, c_eta) =
         crate::waveguide::assemble_waveguide_piezo_simplex(mesh, &mats, order, q, resolved.as_ref())?;
+    let (mut prestress_vm, mut prestress_mats) = (None, None);
     if spec.prestress {
         if resolved.is_some() {
             return Err("unsupported: prestressed modal analysis with PML is not supported".into());
         }
-        let (k_sigma, _) = crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells)?;
+        let k_el_uu = crate::piezo_asm::sub_csr(&k_full, 0, 3 * n1, 0, 3 * n1);
+        let (k_sigma, vm_max) = crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells)?;
         let ks_pad = pad_complex_top_left(&k_sigma, 4 * n1);
         k_full = CCsr::axpby(c(1.0, 0.0), &k_full, c(1.0, 0.0), &ks_pad);
+        prestress_vm = Some(vm_max);
+        prestress_mats = Some((k_el_uu, k_sigma));
     }
     let c_lrb = if lrb_labels.is_empty() {
         None
@@ -2116,6 +2468,8 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
         c_uu_full,
         n_modes,
         f_search,
+        prestress_vm,
+        prestress_mats,
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;
@@ -2184,14 +2538,18 @@ fn solve_waveguide_piezo_mixed(
         (0..mixed.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mixed.cell_labels[ci]))).collect();
     let (mut k_full, m_uu, c_eta) =
         crate::waveguide::assemble_waveguide_piezo_mixed(mixed, &dof_map, &mats, q, resolved.as_ref())?;
+    let (mut prestress_vm, mut prestress_mats) = (None, None);
     if spec.prestress {
         if resolved.is_some() {
             return Err("unsupported: prestressed modal analysis with PML is not supported".into());
         }
-        let (k_sigma, _) =
+        let k_el_uu = crate::piezo_asm::sub_csr(&k_full, 0, 3 * n1, 0, 3 * n1);
+        let (k_sigma, vm_max) =
             crate::solid::assemble_waveguide_prestress_mixed(raw_mesh, mixed, &dof_map, spec, q, &pml_cells)?;
         let ks_pad = pad_complex_top_left(&k_sigma, 4 * n1);
         k_full = CCsr::axpby(c(1.0, 0.0), &k_full, c(1.0, 0.0), &ks_pad);
+        prestress_vm = Some(vm_max);
+        prestress_mats = Some((k_el_uu, k_sigma));
     }
     let c_lrb = if lrb_labels.is_empty() {
         None
@@ -2239,6 +2597,8 @@ fn solve_waveguide_piezo_mixed(
         c_uu_full,
         n_modes,
         f_search,
+        prestress_vm,
+        prestress_mats,
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;
@@ -2248,6 +2608,11 @@ fn solve_waveguide_piezo_mixed(
 }
 
 fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Result<SolveResult, String> {
+    if spec.prestress {
+        return Err(
+            "unsupported: prestressed axisymmetric_eigenfrequency with piezoelectric coupling is not supported".into(),
+        );
+    }
     if mesh.dim != 2 {
         return Err("an axisymmetric model needs a 2D mesh".into());
     }
@@ -2336,6 +2701,8 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
         c_uu_full,
         n_modes,
         f_search,
+        prestress_vm: None,
+        prestress_mats: None,
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;
@@ -2350,6 +2717,11 @@ fn solve_axisymmetric_piezo_mixed(
     spec: &Problem,
     m: f64,
 ) -> Result<SolveResult, String> {
+    if spec.prestress {
+        return Err(
+            "unsupported: prestressed axisymmetric_eigenfrequency with piezoelectric coupling is not supported".into(),
+        );
+    }
     if mixed.dim != 2 {
         return Err("an axisymmetric model needs a 2D mesh".into());
     }
@@ -2454,6 +2826,8 @@ fn solve_axisymmetric_piezo_mixed(
         c_uu_full,
         n_modes,
         f_search,
+        prestress_vm: None,
+        prestress_mats: None,
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;

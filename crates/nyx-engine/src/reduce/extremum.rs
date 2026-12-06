@@ -3,11 +3,14 @@
 //! Interior extremum search, polynomial degree estimation, and quadrature warnings.
 
 use super::dag::Region;
-use super::{Kind, Prep, BLOCK};
-use femcore::fem_mixed::{lagrange_nloc, lagrange_shape_into, IsoparametricCell};
+use super::{Face, Kind, Prep, BLOCK};
+use femcore::fem_mixed::{
+    eval_facet_jacobian_verts, facet_vertices_to_cell_ref, lagrange_nloc, lagrange_shape_into, IsoparametricCell,
+};
 use femcore::fieldexpr::{Fun, Op, Tree};
 use femcore::linalg::csr::C;
 use femcore::mesh::cells::CellType;
+use femcore::mesh::mixed::FacetType;
 use nyx_physics::Error;
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -16,6 +19,20 @@ use serde_json::{json, Value};
 pub(super) struct ExtremumSearch {
     pub(super) nodal: (f64, usize, usize),
     pub(super) interior: Option<(f64, usize, [f64; 3])>,
+}
+
+/// Physical peak sample evaluated on a boundary facet.
+pub(super) struct BoundaryExtremum {
+    pub(super) value: f64,
+    pub(super) cell: usize,
+    pub(super) facet: usize,
+    pub(super) point: Vec<f64>,
+}
+
+/// Result of [`Prep::extremum_boundary_with_interior`]: facet nodal extremum and optional P2 interior refinement.
+pub(super) struct BoundaryExtremumSearch {
+    pub(super) nodal: BoundaryExtremum,
+    pub(super) interior: Option<BoundaryExtremum>,
 }
 
 /// Evaluates whether a formula is an exact polynomial of degree <= 4 under the quadrature rule.
@@ -53,13 +70,14 @@ pub(super) fn quadrature_warnings(
     trees: &[Tree],
     prep: &Prep,
     revolution: bool,
+    active_deg: usize,
 ) -> Vec<nyx_physics::DiagnosticWarning> {
     let extra = usize::from(revolution);
     let mut needs_warn = false;
     let mut max_deg: Option<usize> = Some(0);
     for t in trees {
         match expr_poly_degree(t, prep).map(|d| d + extra) {
-            Some(d) if d <= 4 => {
+            Some(d) if d <= active_deg => {
                 if let Some(cur) = max_deg {
                     max_deg = Some(cur.max(d));
                 }
@@ -78,8 +96,10 @@ pub(super) fn quadrature_warnings(
         return Vec::new();
     }
     let detail = match max_deg {
-        Some(d) => format!("integrand polynomial degree (~{d}) exceeds the degree-4 quadrature rule"),
-        None => "non-polynomial integrand (e.g., sqrt, abs, trig/exp, where, or non-constant quotient) evaluated with degree-4 quadrature".to_string(),
+        Some(d) => format!("integrand polynomial degree (~{d}) exceeds the degree-{active_deg} quadrature rule"),
+        None => format!(
+            "non-polynomial integrand (e.g., sqrt, abs, trig/exp, where, or non-constant quotient) evaluated with degree-{active_deg} quadrature"
+        ),
     };
     vec![nyx_physics::DiagnosticWarning {
         code: "low_quadrature_order_for_formula".into(),
@@ -282,8 +302,10 @@ impl Prep {
             let mut cands: Vec<(f64, usize)> = Vec::new();
             let mut loc = vec![C::new(0.0, 0.0); self.leaves.len() * nloc];
             let mut at = vec![C::new(0.0, 0.0); self.leaves.len()];
-            for c in b * BLOCK..((b + 1) * BLOCK).min(self.mesh.n_cells()) {
-                if !region.mask[c] {
+            for (c, &in_reg) in
+                region.mask.iter().enumerate().take(((b + 1) * BLOCK).min(self.mesh.n_cells())).skip(b * BLOCK)
+            {
+                if !in_reg {
                     continue;
                 }
                 self.gather(c, &mut loc);
@@ -459,5 +481,301 @@ impl Prep {
         }
 
         Ok(ExtremumSearch { nodal, interior })
+    }
+
+    /// Finds the extremum over nodes (and optional P2 interior points) of the given boundary facets.
+    pub(super) fn extremum_boundary_with_interior(
+        &self,
+        tree: &Tree,
+        faces: &[Face],
+        max: bool,
+    ) -> Result<BoundaryExtremumSearch, Error> {
+        let dim = self.mesh.dim;
+        let nloc = self.nloc;
+        let better = |a: f64, b: f64| if max { a > b } else { a < b };
+        const CAND_CAP: usize = 32;
+
+        struct BlockOut {
+            best: Option<BoundaryExtremum>,
+            cands: Vec<(f64, usize)>,
+        }
+
+        let nb = faces.len().div_ceil(BLOCK);
+        let block = |b: usize| -> BlockOut {
+            let mut best: Option<BoundaryExtremum> = None;
+            let mut cands: Vec<(f64, usize)> = Vec::new();
+            let mut loc = vec![C::new(0.0, 0.0); self.leaves.len() * nloc];
+            let mut work = Vec::with_capacity(self.leaves.len());
+            let (mut sh, mut dxi) = (Vec::with_capacity(27), Vec::with_capacity(27));
+            let start = b * BLOCK;
+            let end = ((b + 1) * BLOCK).min(faces.len());
+            for (offset, face) in faces[start..end].iter().enumerate() {
+                let f_idx = start + offset;
+                let c = face.cells[0];
+                let ct = self.mesh.cell_type(c);
+                let fv = &face.v[..face.ftype.nv()];
+                let center = self.cell_center(c);
+                self.gather(c, &mut loc);
+                let mut f_best: Option<f64> = None;
+                for uv in facet_ref_nodes(face.ftype, self.order) {
+                    let (x_q, _, n_hat) = eval_facet_jacobian_verts(&self.mesh, face.ftype, fv, &uv);
+                    let normal = self.orient_normal(n_hat, &x_q, &center);
+                    let Some(cell_xi) = facet_vertices_to_cell_ref(&self.mesh, c, fv, uv) else {
+                        continue;
+                    };
+                    lagrange_shape_into(ct, self.space, &cell_xi, &mut sh, &mut dxi);
+                    let v = self.at_point(tree, &loc, &sh, Some(&normal), &mut work).re;
+                    if v.is_nan() {
+                        return BlockOut {
+                            best: Some(BoundaryExtremum {
+                                value: f64::NAN,
+                                cell: c,
+                                facet: f_idx,
+                                point: x_q[..dim].to_vec(),
+                            }),
+                            cands: vec![],
+                        };
+                    }
+                    if f_best.is_none_or(|bv| better(v, bv)) {
+                        f_best = Some(v);
+                    }
+                    if best.as_ref().is_none_or(|b| better(v, b.value)) {
+                        best = Some(BoundaryExtremum { value: v, cell: c, facet: f_idx, point: x_q[..dim].to_vec() });
+                    }
+                }
+                if self.order == 2 {
+                    if let Some(fv_best) = f_best {
+                        if cands.len() < CAND_CAP || cands.last().is_some_and(|&(w, _)| better(fv_best, w)) {
+                            cands.push((fv_best, f_idx));
+                            cands.sort_by(|x, y| if max { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
+                            if cands.len() > CAND_CAP {
+                                cands.truncate(CAND_CAP);
+                            }
+                        }
+                    }
+                }
+            }
+            BlockOut { best, cands }
+        };
+
+        let parts: Vec<BlockOut> = (0..nb).into_par_iter().map(block).collect();
+        let mut best: Option<BoundaryExtremum> = None;
+        let mut all_cands: Vec<(f64, usize)> = Vec::new();
+        for part in parts {
+            if let Some(p) = part.best {
+                if p.value.is_nan() {
+                    return Err(Error::NonFinite("the expression is NaN on a boundary facet".into()));
+                }
+                if best.as_ref().is_none_or(|b| better(p.value, b.value)) {
+                    best = Some(p);
+                }
+            }
+            all_cands.extend(part.cands);
+        }
+        let nodal = best.ok_or_else(|| Error::invalid("the boundary has no facets to evaluate"))?;
+
+        let mut interior: Option<BoundaryExtremum> = None;
+        if self.order == 2 && !all_cands.is_empty() {
+            all_cands.sort_by(|x, y| if max { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
+            all_cands.truncate(CAND_CAP);
+            let mut loc = vec![C::new(0.0, 0.0); self.leaves.len() * nloc];
+            let mut work = Vec::with_capacity(self.leaves.len());
+            let mut sh = Vec::with_capacity(27);
+            let mut dxi = Vec::with_capacity(27);
+
+            for (_, f_idx) in all_cands {
+                let face = &faces[f_idx];
+                let c = face.cells[0];
+                let ct = self.mesh.cell_type(c);
+                let fv = &face.v[..face.ftype.nv()];
+                let center = self.cell_center(c);
+                let fdim = if face.ftype == FacetType::Edge2 { 1 } else { 2 };
+                self.gather(c, &mut loc);
+                let mut eval_uv = |uv: [f64; 2]| -> Option<(f64, [f64; 3])> {
+                    let (x_q, _, n_hat) = eval_facet_jacobian_verts(&self.mesh, face.ftype, fv, &uv);
+                    let normal = self.orient_normal(n_hat, &x_q, &center);
+                    let cell_xi = facet_vertices_to_cell_ref(&self.mesh, c, fv, uv)?;
+                    lagrange_shape_into(ct, self.space, &cell_xi, &mut sh, &mut dxi);
+                    let v = self.at_point(tree, &loc, &sh, Some(&normal), &mut work).re;
+                    v.is_finite().then_some((v, x_q))
+                };
+
+                let mut cur: Option<(f64, [f64; 2], [f64; 3])> = None;
+                for uv in facet_interior_seeds(face.ftype) {
+                    if let Some((v, xq)) = eval_uv(uv) {
+                        if cur.as_ref().is_none_or(|(bv, _, _)| better(v, *bv)) {
+                            cur = Some((v, uv, xq));
+                        }
+                    }
+                }
+                let Some((mut cur_v, mut cur_uv, mut cur_xq)) = cur else { continue };
+
+                let h = 1.0e-5;
+                for _ in 0..8 {
+                    let mut g = [0.0_f64; 2];
+                    let mut hess = [[0.0_f64; 2]; 2];
+                    for k in 0..fdim {
+                        let mut uv_p = cur_uv;
+                        let mut uv_m = cur_uv;
+                        uv_p[k] += h;
+                        uv_m[k] -= h;
+                        let vp = clamp_facet_if_step(face.ftype, uv_p).and_then(|u| eval_uv(u).map(|x| x.0));
+                        let vm = clamp_facet_if_step(face.ftype, uv_m).and_then(|u| eval_uv(u).map(|x| x.0));
+                        match (vp, vm) {
+                            (Some(vp), Some(vm)) => {
+                                g[k] = (vp - vm) / (2.0 * h);
+                                hess[k][k] = (vp - 2.0 * cur_v + vm) / (h * h);
+                            }
+                            (Some(vp), None) => g[k] = (vp - cur_v) / h,
+                            (None, Some(vm)) => g[k] = (cur_v - vm) / h,
+                            (None, None) => {}
+                        }
+                    }
+                    if fdim == 2 {
+                        let u_pp = clamp_facet_if_step(face.ftype, [cur_uv[0] + h, cur_uv[1] + h]);
+                        let u_pm = clamp_facet_if_step(face.ftype, [cur_uv[0] + h, cur_uv[1] - h]);
+                        let u_mp = clamp_facet_if_step(face.ftype, [cur_uv[0] - h, cur_uv[1] + h]);
+                        let u_mm = clamp_facet_if_step(face.ftype, [cur_uv[0] - h, cur_uv[1] - h]);
+                        if let (Some(fpp), Some(fpm), Some(fmp), Some(fmm)) = (
+                            u_pp.and_then(|u| eval_uv(u).map(|x| x.0)),
+                            u_pm.and_then(|u| eval_uv(u).map(|x| x.0)),
+                            u_mp.and_then(|u| eval_uv(u).map(|x| x.0)),
+                            u_mm.and_then(|u| eval_uv(u).map(|x| x.0)),
+                        ) {
+                            let mix = (fpp - fpm - fmp + fmm) / (4.0 * h * h);
+                            hess[0][1] = mix;
+                            hess[1][0] = mix;
+                        }
+                    }
+                    let mut dirs: Vec<[f64; 2]> = Vec::with_capacity(2);
+                    if fdim == 1 {
+                        if hess[0][0].abs() > 1.0e-18 {
+                            let s = -g[0] / hess[0][0];
+                            if s.is_finite() && s.abs() <= 4.0 {
+                                dirs.push([s, 0.0]);
+                            }
+                        }
+                    } else {
+                        let det = hess[0][0] * hess[1][1] - hess[0][1] * hess[1][0];
+                        if det.is_finite() && det.abs() > 1.0e-18 {
+                            let d0 = (-g[0] * hess[1][1] + g[1] * hess[0][1]) / det;
+                            let d1 = (hess[0][0] * (-g[1]) - (-g[0]) * hess[1][0]) / det;
+                            if d0 * d0 + d1 * d1 <= 16.0 {
+                                dirs.push([d0, d1]);
+                            }
+                        }
+                    }
+                    let g_norm = g[0].hypot(g[1]);
+                    if g_norm > 1.0e-18 {
+                        let sign = if max { 1.0 } else { -1.0 };
+                        dirs.push([sign * 0.25 * g[0] / g_norm, sign * 0.25 * g[1] / g_norm]);
+                    }
+                    let mut improved = false;
+                    for dir in dirs {
+                        let mut alpha = 1.0;
+                        for _ in 0..8 {
+                            let cand =
+                                clamp_facet_uv(face.ftype, [cur_uv[0] + alpha * dir[0], cur_uv[1] + alpha * dir[1]]);
+                            if let Some((cand_v, cand_xq)) = eval_uv(cand) {
+                                if better(cand_v, cur_v) {
+                                    cur_v = cand_v;
+                                    cur_uv = cand;
+                                    cur_xq = cand_xq;
+                                    improved = true;
+                                    break;
+                                }
+                            }
+                            alpha *= 0.5;
+                        }
+                        if improved {
+                            break;
+                        }
+                    }
+                    if !improved {
+                        break;
+                    }
+                }
+
+                let margin = 1.0e-11 * (1.0 + nodal.value.abs());
+                let beats_nodal = if max { cur_v > nodal.value + margin } else { cur_v < nodal.value - margin };
+                if beats_nodal && interior.as_ref().is_none_or(|b| better(cur_v, b.value)) {
+                    interior =
+                        Some(BoundaryExtremum { value: cur_v, cell: c, facet: f_idx, point: cur_xq[..dim].to_vec() });
+                }
+            }
+        }
+
+        Ok(BoundaryExtremumSearch { nodal, interior })
+    }
+}
+
+fn facet_ref_nodes(ft: FacetType, order: usize) -> Vec<[f64; 2]> {
+    match (ft, order >= 2) {
+        (FacetType::Edge2, false) => vec![[-1.0, 0.0], [1.0, 0.0]],
+        (FacetType::Edge2, true) => vec![[-1.0, 0.0], [1.0, 0.0], [0.0, 0.0]],
+        (FacetType::Tri3, false) => vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        (FacetType::Tri3, true) => vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]],
+        (FacetType::Quad4, false) => vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+        (FacetType::Quad4, true) => vec![
+            [-1.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+            [0.0, -1.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [-1.0, 0.0],
+            [0.0, 0.0],
+        ],
+    }
+}
+
+fn facet_interior_seeds(ft: FacetType) -> Vec<[f64; 2]> {
+    match ft {
+        FacetType::Edge2 => (-3..=3).map(|k| [k as f64 * 0.25, 0.0]).collect(),
+        FacetType::Tri3 => {
+            let mut out = Vec::new();
+            for i in 1..6 {
+                for j in 1..(6 - i) {
+                    out.push([i as f64 / 6.0, j as f64 / 6.0]);
+                }
+            }
+            out
+        }
+        FacetType::Quad4 => {
+            let mut out = Vec::new();
+            for i in -2..=2 {
+                for j in -2..=2 {
+                    out.push([i as f64 * 0.4, j as f64 * 0.4]);
+                }
+            }
+            out
+        }
+    }
+}
+
+fn clamp_facet_if_step(ft: FacetType, uv: [f64; 2]) -> Option<[f64; 2]> {
+    let ok = match ft {
+        FacetType::Edge2 => uv[0] >= -1.0 - 1e-12 && uv[0] <= 1.0 + 1e-12,
+        FacetType::Tri3 => uv[0] >= -1e-12 && uv[1] >= -1e-12 && uv[0] + uv[1] <= 1.0 + 1e-12,
+        FacetType::Quad4 => uv[0].abs() <= 1.0 + 1e-12 && uv[1].abs() <= 1.0 + 1e-12,
+    };
+    ok.then(|| clamp_facet_uv(ft, uv))
+}
+
+fn clamp_facet_uv(ft: FacetType, uv: [f64; 2]) -> [f64; 2] {
+    match ft {
+        FacetType::Edge2 => [uv[0].clamp(-1.0, 1.0), 0.0],
+        FacetType::Tri3 => {
+            let mut u = uv[0].max(0.0);
+            let mut v = uv[1].max(0.0);
+            let s = u + v;
+            if s > 1.0 {
+                u /= s;
+                v /= s;
+            }
+            [u, v]
+        }
+        FacetType::Quad4 => [uv[0].clamp(-1.0, 1.0), uv[1].clamp(-1.0, 1.0)],
     }
 }

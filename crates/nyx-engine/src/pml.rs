@@ -39,6 +39,185 @@ fn mode_name(m: PmlGrowMode) -> &'static str {
     }
 }
 
+fn is_absorbing_eigen_study(study_kind: &str) -> bool {
+    !matches!(
+        study_kind,
+        "driven"
+            | "nonlinear_driven"
+            | "dgtd"
+            | "fdtd"
+            | "static"
+            | "electrostatic"
+            | "heat_stationary"
+            | "magnetostatic"
+    )
+}
+
+fn resolved_absorbing_profile(profile: Option<&str>, use_infinite_element: bool, is_eigen: bool) -> String {
+    match profile.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
+        Some(pr) => pr.to_ascii_lowercase(),
+        None if use_infinite_element || !is_eigen => "rational".to_string(),
+        None => "kappa_polynomial".to_string(),
+    }
+}
+
+fn region_wavelength(
+    r: &PmlRegion,
+    labels: &geom::labels::LabelMap,
+    expanded_wavelengths: &BTreeMap<String, f64>,
+) -> Option<f64> {
+    if let Some(dom) = labels.domains.get(r.region as usize) {
+        if let Some(&w) = expanded_wavelengths.get(&dom.name) {
+            if w.is_finite() && w > 0.0 {
+                return Some(w);
+            }
+        }
+    }
+    if let Some(parent_idx) = r.parent {
+        if let Some(parent_dom) = labels.domains.get(parent_idx as usize) {
+            if let Some(&w) = expanded_wavelengths.get(&parent_dom.name) {
+                if w.is_finite() && w > 0.0 {
+                    return Some(w);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn cylindrical_piece_fields(r: &PmlRegion, d_actual: f64, dim2: bool) -> [(&'static str, Value); 9] {
+    let radial_on = matches!(r.role, PmlRole::RadialShell | PmlRole::CornerAnnulus)
+        || r.sides[0] != 0
+        || (!dim2 && r.sides[1] != 0);
+    let axial_side =
+        if matches!(r.role, PmlRole::EndCap | PmlRole::CornerAnnulus) || r.sides[2] != 0 { r.sides[2] } else { 0 };
+    let z_in = if axial_side >= 0 { r.z_range[1] } else { r.z_range[0] };
+    [
+        ("center", json!(r.center)),
+        ("axis", json!(r.axis)),
+        ("r_in", json!(r.r_in)),
+        ("r_thickness", json!(d_actual)),
+        ("thickness", json!(d_actual)),
+        ("radial_on", json!(radial_on)),
+        ("axial", json!(dir_name(axial_side))),
+        ("z_in", json!(z_in)),
+        ("z_thickness", json!(d_actual)),
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncPmlMode {
+    FillOmitted,
+    SyncAll,
+}
+
+fn sync_piece_params_from_region(
+    map: &mut Map<String, Value>,
+    allowed_keys: &BTreeSet<String>,
+    r: &PmlRegion,
+    d_actual: f64,
+    dim2: bool,
+    mode: SyncPmlMode,
+) {
+    let y_dir = if dim2 { "off" } else { dir_name(r.sides[1]) };
+    let is_missing = |m: &Map<String, Value>, k: &str| m.get(k).is_none_or(Value::is_null);
+
+    match r.coord {
+        PmlCoordKind::Auto | PmlCoordKind::Cartesian => {
+            if allowed_keys.contains("bounds_lo") && allowed_keys.contains("bounds_hi") {
+                let (blo, bhi) = cartesian_piece_bounds(r, d_actual, dim2);
+                match mode {
+                    SyncPmlMode::FillOmitted => {
+                        if is_missing(map, "bounds_lo") {
+                            map.insert("bounds_lo".into(), json!(blo));
+                        }
+                        if is_missing(map, "bounds_hi") {
+                            map.insert("bounds_hi".into(), json!(bhi));
+                        }
+                        if is_missing(map, "x") && is_missing(map, "y") && is_missing(map, "z") {
+                            if allowed_keys.contains("x") {
+                                map.insert("x".into(), json!(dir_name(r.sides[0])));
+                            }
+                            if allowed_keys.contains("y") {
+                                map.insert("y".into(), json!(y_dir));
+                            }
+                            if allowed_keys.contains("z") {
+                                map.insert("z".into(), json!(dir_name(r.sides[2])));
+                            }
+                        }
+                    }
+                    SyncPmlMode::SyncAll => {
+                        if map.contains_key("bounds_lo")
+                            || map.contains_key("bounds_hi")
+                            || r.mode == PmlGrowMode::Outward
+                        {
+                            map.insert("bounds_lo".into(), json!(blo));
+                            map.insert("bounds_hi".into(), json!(bhi));
+                        }
+                        for (k, v) in [("x", dir_name(r.sides[0])), ("y", y_dir), ("z", dir_name(r.sides[2]))] {
+                            if allowed_keys.contains(k) && map.contains_key(k) {
+                                map.insert(k.into(), json!(v));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        PmlCoordKind::Cylindrical => {
+            for (k, val) in cylindrical_piece_fields(r, d_actual, dim2) {
+                if !allowed_keys.contains(k) {
+                    continue;
+                }
+                let should_write = match mode {
+                    SyncPmlMode::FillOmitted => is_missing(map, k),
+                    SyncPmlMode::SyncAll => map.contains_key(k),
+                };
+                if should_write {
+                    map.insert(k.into(), val);
+                }
+            }
+        }
+        PmlCoordKind::Spherical => {
+            for (k, val) in [("center", json!(r.center)), ("r_in", json!(r.r_in)), ("thickness", json!(d_actual))] {
+                if !allowed_keys.contains(k) {
+                    continue;
+                }
+                let should_write = match mode {
+                    SyncPmlMode::FillOmitted => is_missing(map, k),
+                    SyncPmlMode::SyncAll => map.contains_key(k),
+                };
+                if should_write {
+                    map.insert(k.into(), val);
+                }
+            }
+        }
+    }
+}
+
+fn matching_pml_regions<'a>(
+    ev: &'a geom::eval::Evaluated,
+    labels: &geom::labels::LabelMap,
+    on: &str,
+) -> Vec<&'a PmlRegion> {
+    let on_trim = on.trim();
+    let exact: Vec<&'a PmlRegion> = ev
+        .pml_regions()
+        .iter()
+        .filter(|r| labels.domains.get(r.region as usize).is_some_and(|d| d.name == on_trim))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    if let Ok(dom_ids) = crate::meshing::resolve_domains(labels, on_trim) {
+        return ev
+            .pml_regions()
+            .iter()
+            .filter(|r| labels.domains.get(r.region as usize).is_some_and(|d| dom_ids.contains(&d.id)))
+            .collect();
+    }
+    Vec::new()
+}
+
 fn cartesian_piece_bounds(r: &PmlRegion, d_actual: f64, dim2: bool) -> ([f64; 3], [f64; 3]) {
     let mut lo = r.window.lo;
     let mut hi = r.window.hi;
@@ -341,6 +520,104 @@ fn cell_mesh_domain_s_dist_bounds<const D: usize>(
     Some([snap_s_dist_endpoint(s_min), snap_s_dist_endpoint(s_max)])
 }
 
+type GroupKey = (u8, [i8; 3], u8);
+
+fn pml_group_key(r: &PmlRegion) -> GroupKey {
+    let c_code = match r.coord {
+        PmlCoordKind::Auto | PmlCoordKind::Cartesian => 0,
+        PmlCoordKind::Cylindrical => 1,
+        PmlCoordKind::Spherical => 2,
+    };
+    (c_code, r.sides, r.role as u8)
+}
+
+struct PmlLambdaTable {
+    by_group: BTreeMap<GroupKey, (f64, f64)>,
+    all_min: f64,
+    all_max: f64,
+}
+
+impl PmlLambdaTable {
+    fn build(
+        p: &dyn nyx_physics::Physics,
+        spec: Option<&nyx_physics::ProblemSpec>,
+        lib: Option<&std::sync::Arc<femcore::material::Library>>,
+        ev: &geom::eval::Evaluated,
+        labels: &geom::labels::LabelMap,
+    ) -> Self {
+        let domain_names: Vec<&str> = labels.domains.iter().map(|d| d.name.as_str()).collect();
+        let expanded_wavelengths: BTreeMap<String, f64> =
+            spec.map(|s| p.sizing(s, lib).expand_wildcards(&domain_names).wavelengths).unwrap_or_default();
+
+        let mut by_group: BTreeMap<GroupKey, (f64, f64)> = BTreeMap::new();
+        for r in ev.pml_regions() {
+            let entry = by_group.entry(pml_group_key(r)).or_insert((f64::INFINITY, 0.0));
+            if let Some(w) = region_wavelength(r, labels, &expanded_wavelengths) {
+                entry.0 = entry.0.min(w);
+                entry.1 = entry.1.max(w);
+            }
+        }
+        let all_min =
+            expanded_wavelengths.values().copied().filter(|&w| w.is_finite() && w > 0.0).fold(f64::INFINITY, f64::min);
+        let all_max =
+            expanded_wavelengths.values().copied().filter(|&w| w.is_finite() && w > 0.0).fold(0.0_f64, f64::max);
+        Self { by_group, all_min, all_max }
+    }
+
+    fn bounds_for(&self, r: &PmlRegion) -> (f64, f64) {
+        let (mut lmin, mut lmax) = self.by_group.get(&pml_group_key(r)).copied().unwrap_or((f64::INFINITY, 0.0));
+        if !lmin.is_finite() || lmax <= 0.0 {
+            if self.all_min.is_finite() && self.all_max > 0.0 {
+                lmin = self.all_min;
+                lmax = self.all_max;
+            } else {
+                let fallback = 2.0 * r.thickness.abs().max(1e-6);
+                lmin = fallback;
+                lmax = fallback;
+            }
+        }
+        (lmin, lmax)
+    }
+}
+
+fn pml_piece_d_actual(
+    r: &PmlRegion,
+    lambdas: &PmlLambdaTable,
+    r0: f64,
+    is_eigen: bool,
+    is_rational: bool,
+) -> (f64, f64, f64, f64) {
+    let (lmin, lmax) = lambdas.bounds_for(r);
+    let d_opt = (r.thickness > 0.0 && r.thickness.is_finite()).then_some(r.thickness);
+    let cal = auto_scale_params(lmin, lmax, d_opt, r.grading, r0, is_eigen, is_rational);
+    let d_actual = d_opt.unwrap_or(cal.d_auto);
+    (d_actual, cal.psi_max, cal.kappa_max, cal.rational_curvature())
+}
+
+fn bc_allowed_keys(p: &dyn nyx_physics::Physics, kind: &str) -> Option<BTreeSet<String>> {
+    p.bc_kinds().into_iter().find(|k| k.kind == kind).map(|d| d.params.into_iter().map(|pd| pd.name).collect())
+}
+
+fn same_pml_geometry(a: &PmlRegion, b: &PmlRegion) -> bool {
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-12;
+    let close3 = |u: [f64; 3], v: [f64; 3]| (0..3).all(|i| close(u[i], v[i]));
+    a.coord == b.coord
+        && a.sides == b.sides
+        && a.role == b.role
+        && close3(a.window.lo, b.window.lo)
+        && close3(a.window.hi, b.window.hi)
+        && close(a.thickness, b.thickness)
+        && close3(a.center, b.center)
+        && close3(a.axis, b.axis)
+        && close(a.r_in, b.r_in)
+        && close(a.z_range[0], b.z_range[0])
+        && close(a.z_range[1], b.z_range[1])
+}
+
+fn has_active_overlay(geometry: &geom::model::FeatureList) -> bool {
+    geometry.features.iter().any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Overlay { .. }))
+}
+
 impl Engine {
     /// Adds a `pml` (or `infinite_element` for static studies) condition for every absorbing piece of the geometry to `physics`
     /// (replacing existing absorbing conditions on those pieces). When `strength <= 0.0`, parameters are jointly auto-calibrated
@@ -382,102 +659,22 @@ impl Engine {
         let dim2 = self.project.geometry.dim == 2;
         let want_auto = auto_scale.unwrap_or_else(|| strength.is_none_or(|s| s <= 0.0));
         let r0 = target_reflection.unwrap_or(1e-6).clamp(1e-15, 0.5);
-        let is_eigen = !matches!(
-            study_kind,
-            "driven"
-                | "nonlinear_driven"
-                | "dgtd"
-                | "fdtd"
-                | "static"
-                | "electrostatic"
-                | "heat_stationary"
-                | "magnetostatic"
-        );
-        let resolved_profile = match profile.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        {
-            Some(pr) => pr.to_ascii_lowercase(),
-            None if use_infinite_element => "rational".to_string(),
-            None if !is_eigen => "rational".to_string(),
-            None => "kappa_polynomial".to_string(),
-        };
+        let is_eigen = is_absorbing_eigen_study(study_kind);
+        let resolved_profile = resolved_absorbing_profile(profile, use_infinite_element, is_eigen);
         let is_rational = resolved_profile == "rational";
 
-        // Collect per-domain wavelengths when a problem spec exists for this physics.
         let lib = self.library().ok();
-        let domain_names: Vec<&str> = labels.domains.iter().map(|d| d.name.as_str()).collect();
-        let expanded_wavelengths: BTreeMap<String, f64> = spec_before
-            .as_ref()
-            .map(|s| p.sizing(s, lib.as_ref()).expand_wildcards(&domain_names).wavelengths)
-            .unwrap_or_default();
-
-        let region_wavelength = |r: &PmlRegion| -> Option<f64> {
-            let dom_name = &labels.domains[r.region as usize].name;
-            if let Some(&w) = expanded_wavelengths.get(dom_name) {
-                if w.is_finite() && w > 0.0 {
-                    return Some(w);
-                }
-            }
-            if let Some(parent_idx) = r.parent {
-                if let Some(parent_dom) = labels.domains.get(parent_idx as usize) {
-                    if let Some(&w) = expanded_wavelengths.get(&parent_dom.name) {
-                        if w.is_finite() && w > 0.0 {
-                            return Some(w);
-                        }
-                    }
-                }
-            }
-            None
-        };
-
-        // Group adjacent materials sharing the same PML slab/shell `(coord, sides, role)` so their
-        // coordinate stretching parameters `(strength, order, profile, kappa_max/curvature, bounds)` are identical.
-        type GroupKey = (u8, [i8; 3], u8);
-        let group_key = |r: &PmlRegion| -> GroupKey {
-            let c_code = match r.coord {
-                PmlCoordKind::Auto | PmlCoordKind::Cartesian => 0,
-                PmlCoordKind::Cylindrical => 1,
-                PmlCoordKind::Spherical => 2,
-            };
-            let r_code = r.role as u8;
-            (c_code, r.sides, r_code)
-        };
-
-        let mut group_lambdas: BTreeMap<GroupKey, (f64, f64)> = BTreeMap::new();
-        for r in ev.pml_regions() {
-            let key = group_key(r);
-            let entry = group_lambdas.entry(key).or_insert((f64::INFINITY, 0.0));
-            if let Some(w) = region_wavelength(r) {
-                entry.0 = entry.0.min(w);
-                entry.1 = entry.1.max(w);
-            }
-        }
-        let all_min =
-            expanded_wavelengths.values().copied().filter(|&w| w.is_finite() && w > 0.0).fold(f64::INFINITY, f64::min);
-        let all_max =
-            expanded_wavelengths.values().copied().filter(|&w| w.is_finite() && w > 0.0).fold(0.0_f64, f64::max);
+        let lambdas = PmlLambdaTable::build(p, spec_before.as_ref(), lib.as_ref(), &ev, &labels);
 
         let mut pieces: Vec<(String, Value)> = Vec::with_capacity(ev.pml_regions().len());
         for r in ev.pml_regions() {
             let name = labels.domains[r.region as usize].name.clone();
             let y_dir = if dim2 { "off" } else { dir_name(r.sides[1]) };
-            let key = group_key(r);
-            let (mut lmin, mut lmax) = group_lambdas.get(&key).copied().unwrap_or((f64::INFINITY, 0.0));
-            if !lmin.is_finite() || lmax <= 0.0 {
-                if all_min.is_finite() && all_max > 0.0 {
-                    lmin = all_min;
-                    lmax = all_max;
-                } else {
-                    let fallback = 2.0 * r.thickness.abs().max(1e-6);
-                    lmin = fallback;
-                    lmax = fallback;
-                }
-            }
-            let d_opt = (r.thickness > 0.0 && r.thickness.is_finite()).then_some(r.thickness);
-            let cal = auto_scale_params(lmin, lmax, d_opt, r.grading, r0, is_eigen, is_rational);
-            let d_actual = d_opt.unwrap_or(cal.d_auto);
+            let (d_actual, psi_max, kappa_max, rational_curv) =
+                pml_piece_d_actual(r, &lambdas, r0, is_eigen, is_rational);
             let strength_val = match strength {
                 Some(s) if s > 0.0 && !want_auto => s,
-                _ => cal.psi_max,
+                _ => psi_max,
             };
 
             let is_legacy_cartesian_inward = !use_infinite_element
@@ -523,24 +720,9 @@ impl Engine {
                     }
                 }
                 PmlCoordKind::Cylindrical => {
-                    let radial_on = matches!(r.role, PmlRole::RadialShell | PmlRole::CornerAnnulus)
-                        || r.sides[0] != 0
-                        || (!dim2 && r.sides[1] != 0);
-                    let axial_side = if matches!(r.role, PmlRole::EndCap | PmlRole::CornerAnnulus) || r.sides[2] != 0 {
-                        r.sides[2]
-                    } else {
-                        0
-                    };
-                    let z_in = if axial_side >= 0 { r.z_range[1] } else { r.z_range[0] };
-                    insert_if_allowed("center", json!(r.center));
-                    insert_if_allowed("axis", json!(r.axis));
-                    insert_if_allowed("r_in", json!(r.r_in));
-                    insert_if_allowed("r_thickness", json!(d_actual));
-                    insert_if_allowed("thickness", json!(d_actual));
-                    insert_if_allowed("radial_on", json!(radial_on));
-                    insert_if_allowed("axial", json!(dir_name(axial_side)));
-                    insert_if_allowed("z_in", json!(z_in));
-                    insert_if_allowed("z_thickness", json!(d_actual));
+                    for (k, val) in cylindrical_piece_fields(r, d_actual, dim2) {
+                        insert_if_allowed(k, val);
+                    }
                 }
                 PmlCoordKind::Spherical => {
                     insert_if_allowed("center", json!(r.center));
@@ -557,9 +739,9 @@ impl Engine {
                 insert_if_allowed("re", json!(1.0));
                 insert_if_allowed("profile", json!(resolved_profile));
                 if is_rational {
-                    insert_if_allowed("curvature", json!(cal.rational_curvature()));
+                    insert_if_allowed("curvature", json!(rational_curv));
                 } else {
-                    insert_if_allowed("kappa_max", json!(cal.kappa_max));
+                    insert_if_allowed("kappa_max", json!(kappa_max));
                 }
                 if want_auto {
                     insert_if_allowed("auto_scale", json!(true));
@@ -583,6 +765,117 @@ impl Engine {
             "auto_scale": want_auto,
             "added": pieces.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()
         }))
+    }
+
+    /// Auto-fills omitted geometric absorbing-layer bounds (`bounds_lo`, `bounds_hi`, etc.) when adding or
+    /// setting a `pml` or `infinite_element` BC that targets an evaluated `<region>.pml_<piece>`.
+    pub(crate) fn fill_omitted_absorbing_bc_bounds(
+        &self,
+        physics: &str,
+        on: &str,
+        kind: &str,
+        params: &mut Value,
+    ) -> Result<(), Error> {
+        if !matches!(kind, "pml" | "infinite_element") || !has_active_overlay(&self.project.geometry) {
+            return Ok(());
+        }
+        let p = crate::physics_for(&self.registry, physics)?;
+        let Some(allowed_keys) = bc_allowed_keys(p, kind) else {
+            return Ok(());
+        };
+        let ev = femcore::meshing::geomdrive::evaluate(&self.project.geometry).map_err(Error::Invalid)?;
+        if ev.pml_regions().is_empty() {
+            return Ok(());
+        }
+        let labels = ev.label_map().map_err(|e| Error::invalid(e.to_string()))?;
+        let matched = matching_pml_regions(&ev, &labels, on);
+        let Some(&first) = matched.first() else {
+            return Ok(());
+        };
+        if !matched[1..].iter().all(|r| same_pml_geometry(first, r)) {
+            return Ok(());
+        }
+
+        if params.is_null() {
+            *params = Value::Object(Map::new());
+        }
+        let Some(map) = params.as_object_mut() else {
+            return Ok(());
+        };
+        let spec = self.project.spec(physics);
+        let study_kind = spec.map(|s| s.study.kind.as_str()).unwrap_or("");
+        let is_eigen = is_absorbing_eigen_study(study_kind);
+        let profile = map.get("profile").and_then(Value::as_str);
+        let resolved_profile = resolved_absorbing_profile(profile, kind == "infinite_element", is_eigen);
+        let r0 = map.get("target_reflection").and_then(Value::as_f64).unwrap_or(1e-6).clamp(1e-15, 0.5);
+        let lib = self.library().ok();
+        let lambdas = PmlLambdaTable::build(p, spec, lib.as_ref(), &ev, &labels);
+        let (d_actual, _, _, _) = pml_piece_d_actual(first, &lambdas, r0, is_eigen, resolved_profile == "rational");
+        let dim2 = self.project.geometry.dim == 2;
+        sync_piece_params_from_region(map, &allowed_keys, first, d_actual, dim2, SyncPmlMode::FillOmitted);
+        Ok(())
+    }
+
+    /// Re-evaluates `PmlRegion` pieces after `update_feature` and syncs `bounds_lo`, `bounds_hi`, and
+    /// (`center`/`axis` when present) on every matching `pml` or `infinite_element` condition.
+    pub(crate) fn sync_absorbing_bcs_after_geometry_update(&mut self) -> Result<(), Error> {
+        let any_absorbing = self
+            .project
+            .physics
+            .iter()
+            .any(|s| s.bcs.iter().any(|b| matches!(b.kind.as_str(), "pml" | "infinite_element")));
+        if !any_absorbing || !has_active_overlay(&self.project.geometry) {
+            return Ok(());
+        }
+        let Ok(ev) = femcore::meshing::geomdrive::evaluate(&self.project.geometry) else {
+            return Ok(());
+        };
+        if ev.pml_regions().is_empty() {
+            return Ok(());
+        }
+        let Ok(labels) = ev.label_map() else {
+            return Ok(());
+        };
+        let lib = self.library().ok();
+        let dim2 = self.project.geometry.dim == 2;
+
+        for idx in 0..self.project.physics.len() {
+            let physics_id = self.project.physics[idx].physics.clone();
+            let Some(p) = self.registry.get(&physics_id) else {
+                continue;
+            };
+            let study_kind = self.project.physics[idx].study.kind.clone();
+            let is_eigen = is_absorbing_eigen_study(&study_kind);
+            let lambdas = PmlLambdaTable::build(p, Some(&self.project.physics[idx]), lib.as_ref(), &ev, &labels);
+            for bc in &mut self.project.physics[idx].bcs {
+                if !matches!(bc.kind.as_str(), "pml" | "infinite_element") {
+                    continue;
+                }
+                let Some(allowed_keys) = bc_allowed_keys(p, &bc.kind) else {
+                    continue;
+                };
+                let matched = matching_pml_regions(&ev, &labels, &bc.on);
+                let Some(&first) = matched.first() else {
+                    continue;
+                };
+                if !matched[1..].iter().all(|r| same_pml_geometry(first, r)) {
+                    continue;
+                }
+                if bc.params.is_null() {
+                    bc.params = Value::Object(Map::new());
+                }
+                let Some(map) = bc.params.as_object_mut() else {
+                    continue;
+                };
+                let profile = map.get("profile").and_then(Value::as_str);
+                let resolved_profile = resolved_absorbing_profile(profile, bc.kind == "infinite_element", is_eigen);
+                let r0 = map.get("target_reflection").and_then(Value::as_f64).unwrap_or(1e-6).clamp(1e-15, 0.5);
+                let (d_actual, _, _, _) =
+                    pml_piece_d_actual(first, &lambdas, r0, is_eigen, resolved_profile == "rational");
+                sync_piece_params_from_region(map, &allowed_keys, first, d_actual, dim2, SyncPmlMode::SyncAll);
+            }
+        }
+        Ok(())
     }
 
     /// Pre-solve and post-mesh absorbing-layer diagnostics: uncut element counts, minimum PML scaled Jacobian,

@@ -557,7 +557,7 @@ fn explicit_protected_facet_labels(spec: &Problem) -> BTreeSet<i32> {
             | BcKind::Terminal { .. } => {
                 out.extend(bc.labels.iter().copied());
             }
-            BcKind::Load(_) | BcKind::Conductor { .. } => {}
+            BcKind::Load(_) | BcKind::LoadExpr(_) | BcKind::Conductor { .. } => {}
         }
     }
     for p in &spec.periodic {
@@ -1224,6 +1224,8 @@ pub fn solve_solid_pml_mixed(
         (0..nc).map(|ci| if resolved.contains(mixed.cell_labels[ci]) { rho_all_t[ci] } else { 0.0 }).collect();
     let m1_all = assemble_mass_mixed(mixed, &dof_map, &rho_all_t);
     let m1_pml = assemble_mass_mixed(mixed, &dof_map, &rho_pml_t);
+    let pml_cells: Vec<bool> = (0..nc).map(|ci| resolved.contains(mixed.cell_labels[ci])).collect();
+    let m1_l2_interior = crate::solid::assemble_unit_l2_mass_mixed(mixed, &dof_map, &spec.inactive, Some(&pml_cells));
 
     let asm = PmlAssembly {
         order,
@@ -1241,6 +1243,7 @@ pub fn solve_solid_pml_mixed(
         diagnostics: resolved.diagnostics,
         m1_phys_all: Some(m1_all),
         m1_phys_pml: Some(m1_pml),
+        m1_l2_interior: Some(m1_l2_interior),
         any_pml,
         has_interior,
     };
@@ -1267,6 +1270,7 @@ pub struct PmlAssembly {
     pub(crate) diagnostics: Vec<String>,
     pub(crate) m1_phys_all: Option<Csr>,
     pub(crate) m1_phys_pml: Option<Csr>,
+    pub(crate) m1_l2_interior: Option<Csr>,
     pub(crate) any_pml: bool,
     pub(crate) has_interior: bool,
 }
@@ -1513,6 +1517,8 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
         (0..nc).map(|ci| if resolved.contains(mesh.cell_labels[ci]) { rho_all_t[ci] } else { 0.0 }).collect();
     let m1_all = assemble_mass(mesh, order, &rho_all_t);
     let m1_pml = assemble_mass(mesh, order, &rho_pml_t);
+    let pml_cells: Vec<bool> = (0..nc).map(|ci| resolved.contains(mesh.cell_labels[ci])).collect();
+    let m1_l2_interior = crate::solid::assemble_unit_l2_mass_simplex(mesh, order, &spec.inactive, Some(&pml_cells));
 
     Ok(PmlAssembly {
         order,
@@ -1530,6 +1536,7 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
         diagnostics: resolved.diagnostics,
         m1_phys_all: Some(m1_all),
         m1_phys_pml: Some(m1_pml),
+        m1_l2_interior: Some(m1_l2_interior),
         any_pml,
         has_interior,
     })
@@ -1739,6 +1746,9 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
             &mut mode_scalars,
             &mut unstable_count,
         );
+        if let Some(m1) = asm.m1_l2_interior.as_ref() {
+            crate::solid::push_directional_shares(m1, d, n1, &u, &mut scalars, &mut mode_scalars, j);
+        }
         solutions.push(Solution {
             label,
             fields,
@@ -1820,6 +1830,9 @@ fn pml_fields_mixed(
             &mut mode_scalars,
             &mut unstable_count,
         );
+        if let Some(m1) = asm.m1_l2_interior.as_ref() {
+            crate::solid::push_directional_shares(m1, d, n1, &u, &mut scalars, &mut mode_scalars, j);
+        }
         solutions.push(Solution { label, fields, cell_fields, value: Some(f_re), eigenvalue: Some([f_re, raw_f.im]) });
     }
     let log = finish_pml_log(asm, solved, unstable_count, &mut scalars);

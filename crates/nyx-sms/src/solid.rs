@@ -26,12 +26,12 @@ use femcore::fem_mixed::{
 };
 use femcore::fields::{gradients_at_nodes, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::{
-    c, scatter_symmetric_batch, static_batch_cells, CCoo, CCsr, Csr as GenericCsr, CsrPattern, CsrRowBands,
+    c, scatter_symmetric_batch, static_batch_cells, CCoo, CCsr, Coo, Csr as GenericCsr, CsrPattern, CsrRowBands,
     RCsr as Csr, StaticScatterScratch, C,
 };
 use femcore::linalg::driver::{
     dense_eigh, eigs_complex, eigs_complex_projected_mixed, eigs_quadratic_complex, eigs_sym, eigs_sym_indefinite,
-    eigs_sym_indefinite_mixed, lobpcg_guarded, EigOpts, EigPairs, STALLED,
+    eigs_sym_indefinite_mixed, lobpcg_guarded, DirectSolver, EigOpts, EigPairs, STALLED,
 };
 use femcore::linalg::scalar::Scalar as AlgScalar;
 use femcore::material::{self, M3, M6};
@@ -43,7 +43,9 @@ use femcore::mesh::mixed::{
 use femcore::pml::{infer_ie_curvilinear_extents, IeJacobian, StaticIeDomain, StaticIeProfile};
 use femcore::props::{CellRef, DomainTable, LinearSolver, Materials, TensorKind};
 use femcore::vvuq::{SourceField, UniformSource};
-use nyx_physics::{cell_fields_of, CellField, Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
+use nyx_physics::{
+    cell_fields_of, CellField, Discretisation, Field, Mesh, ModeScalarMeta, Scalar, Solution, SolveResult,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
@@ -515,6 +517,187 @@ pub(crate) fn structural_loss_k_complex_mixed(
     CCsr::axpby(c(1.0, 0.0), &k_re_total.to_complex(), c(0.0, 1.0), &k_im.to_complex())
 }
 
+/// Unit-density consistent scalar mass matrix `M_1 = int N_a N_b dV` over physical interior cells (`!inactive && !pml`,
+/// falling back to all `!inactive` cells if all active cells are PML) for directional modal shares (`H2-4`).
+pub(crate) fn assemble_unit_l2_mass_simplex(
+    mesh: &Discretisation,
+    order: usize,
+    inactive: &[i32],
+    pml_cells: Option<&[bool]>,
+) -> Csr {
+    let mut w: Vec<f64> = (0..mesh.n_cells())
+        .map(|ci| {
+            let act = !inactive.contains(&mesh.cell_labels[ci]);
+            let pml = pml_cells.and_then(|p| p.get(ci).copied()).unwrap_or(false);
+            if act && !pml {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    if w.iter().all(|&v| v == 0.0) {
+        for (ci, wi) in w.iter_mut().enumerate() {
+            if !inactive.contains(&mesh.cell_labels[ci]) {
+                *wi = 1.0;
+            }
+        }
+    }
+    assemble_mass(mesh, order, &w)
+}
+
+/// Mixed-mesh unit-density consistent scalar mass matrix `M_1` over physical interior cells (`H2-4`).
+pub(crate) fn assemble_unit_l2_mass_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    inactive: &[i32],
+    pml_cells: Option<&[bool]>,
+) -> Csr {
+    let mut w: Vec<f64> = (0..mixed.n_cells())
+        .map(|ci| {
+            let act = !inactive.contains(&mixed.cell_labels[ci]);
+            let pml = pml_cells.and_then(|p| p.get(ci).copied()).unwrap_or(false);
+            if act && !pml {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    if w.iter().all(|&v| v == 0.0) {
+        for (ci, wi) in w.iter_mut().enumerate() {
+            if !inactive.contains(&mixed.cell_labels[ci]) {
+                *wi = 1.0;
+            }
+        }
+    }
+    assemble_mass_mixed(mixed, dof_map, &w)
+}
+
+#[inline]
+pub(crate) fn quad_energy_real(k: &Csr, u: &[f64]) -> f64 {
+    let ku = k.matvec(u);
+    0.5 * u.iter().zip(&ku).map(|(&a, &b)| a * b).sum::<f64>()
+}
+
+#[inline]
+pub(crate) fn quad_energy_csr_complex(k: &Csr, u: &[C]) -> f64 {
+    let n = k.nrows();
+    let (mut ur, mut ui) = (vec![0.0; n], vec![0.0; n]);
+    for (i, z) in u.iter().enumerate() {
+        ur[i] = z.re;
+        ui[i] = z.im;
+    }
+    let kur = k.matvec(&ur);
+    let kui = k.matvec(&ui);
+    0.5 * (0..n).map(|i| ur[i] * kur[i] + ui[i] * kui[i]).sum::<f64>()
+}
+
+#[inline]
+pub(crate) fn quad_energy_ccsr_complex(k: &CCsr, u: &[C]) -> f64 {
+    let ku = k.matvec(u);
+    0.5 * u.iter().zip(&ku).map(|(ui, kui)| (ui.conj() * kui).re).sum::<f64>()
+}
+
+fn emit_directional_shares(
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<ModeScalarMeta>,
+    mode_index: usize,
+    raw: [f64; 3],
+) {
+    let tot: f64 = raw.iter().sum();
+    let shares = if tot > 0.0 { [raw[0] / tot, raw[1] / tot, raw[2] / tot] } else { [0.0; 3] };
+    for (name, val) in [("x share", shares[0]), ("y share", shares[1]), ("z share", shares[2])] {
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            name,
+            "",
+            format!("{name} {}", mode_index + 1),
+            Scalar::Num(val),
+        );
+    }
+}
+
+/// Emits `x share i`, `y share i`, and `z share i` (`int |u_k|^2 / int |u|^2`) for complex `eigenfrequency` vectors (`H2-4`).
+pub(crate) fn push_directional_shares(
+    m1_l2: &Csr,
+    d: usize,
+    n1: usize,
+    u: &[C],
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<ModeScalarMeta>,
+    mode_index: usize,
+) {
+    let mut raw = [0.0; 3];
+    for (comp, &w) in femcore::section::wafer_axes(d).iter().enumerate() {
+        let slice = &u[comp * n1..(comp + 1) * n1];
+        raw[w] = (2.0 * quad_energy_csr_complex(m1_l2, slice)).max(0.0);
+    }
+    emit_directional_shares(scalars, mode_scalars, mode_index, raw);
+}
+
+/// Emits `x share i`, `y share i`, and `z share i` (`int |u_k|^2 / int |u|^2`) for real `eigenfrequency` vectors (`H2-4`).
+pub(crate) fn push_directional_shares_real(
+    m1_l2: &Csr,
+    d: usize,
+    n1: usize,
+    u: &[f64],
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<ModeScalarMeta>,
+    mode_index: usize,
+) {
+    let mut raw = [0.0; 3];
+    for (comp, &w) in femcore::section::wafer_axes(d).iter().enumerate() {
+        let slice = &u[comp * n1..(comp + 1) * n1];
+        raw[w] = (2.0 * quad_energy_real(m1_l2, slice)).max(0.0);
+    }
+    emit_directional_shares(scalars, mode_scalars, mode_index, raw);
+}
+
+/// Emits `elastic energy share i`, `geometric energy share i`, and `dilution factor i` (`E_el / (E_el + E_geom)`)
+/// on prestressed `eigenfrequency`, `modes`, and `axisymmetric_eigenfrequency` solves (`O4-3`).
+pub(crate) fn push_prestress_energy_scalars(
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<ModeScalarMeta>,
+    mode_index: usize,
+    e_el: f64,
+    e_geom: f64,
+) {
+    let denom = e_el + e_geom;
+    let scale = (e_el.abs() + e_geom.abs()).max(1e-300);
+    let (el_share, geom_share, dilution) =
+        if denom.abs() > 1e-30 * scale { (e_el / denom, e_geom / denom, e_el / denom) } else { (0.0, 0.0, 0.0) };
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        mode_index,
+        "elastic energy share",
+        "",
+        format!("elastic energy share {}", mode_index + 1),
+        Scalar::Num(el_share),
+    );
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        mode_index,
+        "geometric energy share",
+        "",
+        format!("geometric energy share {}", mode_index + 1),
+        Scalar::Num(geom_share),
+    );
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        mode_index,
+        "dilution factor",
+        "",
+        format!("dilution factor {}", mode_index + 1),
+        Scalar::Num(dilution),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_damped_eigen_result<F>(
     order: usize,
@@ -530,17 +713,20 @@ pub(crate) fn build_damped_eigen_result<F>(
     restarts: usize,
     note_prefix: Option<&str>,
     prestress_vm: Option<f64>,
+    m1_l2: Option<&Csr>,
+    prestress_mats: Option<(&Csr, &Csr)>,
     t0: Instant,
     mut make_fields: F,
 ) -> SolveResult
 where
     F: FnMut(&[C]) -> (Vec<Field>, Vec<CellField>),
 {
+    let n1 = n / d;
     let mut order_idx: Vec<usize> = (0..freqs_hz.len()).collect();
     order_idx.sort_by(|&a, &b| freqs_hz[a].re.total_cmp(&freqs_hz[b].re));
     let mut solutions = Vec::with_capacity(order_idx.len());
     let mut scalars = Vec::new();
-    let mut mode_scalars = Vec::new();
+    let mut mode_scalars: Vec<ModeScalarMeta> = Vec::new();
     let mut unstable_count = 0usize;
     let mut sorted_res = Vec::with_capacity(order_idx.len());
     for (j, &i) in order_idx.iter().enumerate() {
@@ -618,6 +804,14 @@ where
                 Scalar::Num(q),
             );
         }
+        if let Some(m1) = m1_l2 {
+            push_directional_shares(m1, d, n1, &u, &mut scalars, &mut mode_scalars, j);
+        }
+        if let Some((k_el, k_sigma)) = prestress_mats {
+            let e_el = quad_energy_csr_complex(k_el, &u);
+            let e_geom = quad_energy_csr_complex(k_sigma, &u);
+            push_prestress_energy_scalars(&mut scalars, &mut mode_scalars, j, e_el, e_geom);
+        }
     }
     let mut log = Vec::new();
     if let Some(prefix) = note_prefix {
@@ -683,6 +877,8 @@ fn solve_damped_eigenfrequency_simplex(
     n_modes: usize,
     f_search: f64,
     prestress_vm: Option<f64>,
+    m1_l2: Option<&Csr>,
+    prestress_mats: Option<(&Csr, &Csr)>,
     t0: Instant,
 ) -> Result<SolveResult, String> {
     let (d, n1) = (st.d, st.n1);
@@ -752,6 +948,8 @@ fn solve_damped_eigenfrequency_simplex(
             q.restarts,
             Some(&note),
             prestress_vm,
+            m1_l2,
+            prestress_mats,
             t0,
             |u| {
                 let (flds, cells) = complex_mode_fields(mesh, spec.order, u);
@@ -811,6 +1009,8 @@ fn solve_damped_eigenfrequency_simplex(
         pairs.restarts,
         intrinsic_note.map(|s| s.trim()),
         prestress_vm,
+        m1_l2,
+        prestress_mats,
         t0,
         |u| {
             let (flds, cells) = complex_mode_fields(mesh, spec.order, u);
@@ -835,6 +1035,8 @@ fn solve_damped_eigenfrequency_mixed(
     n_modes: usize,
     f_search: f64,
     prestress_vm: Option<f64>,
+    m1_l2: Option<&Csr>,
+    prestress_mats: Option<(&Csr, &Csr)>,
     t0: Instant,
 ) -> Result<SolveResult, String> {
     let d = mixed.dim;
@@ -915,6 +1117,8 @@ fn solve_damped_eigenfrequency_mixed(
             q.restarts,
             Some(&note),
             prestress_vm,
+            m1_l2,
+            prestress_mats,
             t0,
             |u| complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
         ));
@@ -972,6 +1176,8 @@ fn solve_damped_eigenfrequency_mixed(
         pairs.restarts,
         intrinsic_note.map(|s| s.trim()),
         prestress_vm,
+        m1_l2,
+        prestress_mats,
         t0,
         |u| complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
     ))
@@ -1029,7 +1235,7 @@ pub(crate) fn assemble_waveguide_prestress_simplex(
         .iter()
         .map(|s| femcore::section::plane_tensor(s, 2))
         .collect();
-    let has_load = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Load(_)));
+    let has_load = spec.bcs.iter().any(|b| b.kind.is_load());
     let has_thermal = spec.thermal.is_some();
     let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
     let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
@@ -1116,7 +1322,7 @@ pub(crate) fn assemble_waveguide_prestress_mixed(
         .iter()
         .map(|s| femcore::section::plane_tensor(s, 2))
         .collect();
-    let has_load = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Load(_)));
+    let has_load = spec.bcs.iter().any(|b| b.kind.is_load());
     let has_thermal = spec.thermal.is_some();
     let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
     let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
@@ -1282,7 +1488,7 @@ pub(crate) fn d_matrix(c: &M6, dim: usize, plane: Plane) -> Vec<f64> {
     for (a, &i) in INPLANE.iter().enumerate() {
         for (b, &j) in INPLANE.iter().enumerate() {
             d[a * 3 + b] = match plane {
-                Plane::Strain => c[i][j],
+                Plane::Strain | Plane::Generalized => c[i][j],
                 Plane::Stress => {
                     if c[2][2].abs() <= 1e-30 {
                         0.0
@@ -1309,7 +1515,7 @@ fn thermal_stress(c: &M6, dim: usize, plane: Plane, eth: &[f64; 6]) -> Vec<f64> 
         return (0..6).map(|i| (0..6).map(|j| c[i][j] * eth[j]).sum()).collect();
     }
     match plane {
-        Plane::Strain => INPLANE.iter().map(|&i| (0..6).map(|j| c[i][j] * eth[j]).sum()).collect(),
+        Plane::Strain | Plane::Generalized => INPLANE.iter().map(|&i| (0..6).map(|j| c[i][j] * eth[j]).sum()).collect(),
         Plane::Stress => {
             let d = d_matrix(c, 2, Plane::Stress);
             (0..3).map(|a| (0..3).map(|b| d[a * 3 + b] * eth[INPLANE[b]]).sum()).collect()
@@ -1389,7 +1595,7 @@ pub(crate) fn d_matrix_into(c: &M6, dim: usize, plane: Plane, out: &mut [f64; 36
     for (a, &i) in INPLANE.iter().enumerate() {
         for (b, &j) in INPLANE.iter().enumerate() {
             out[a * 3 + b] = match plane {
-                Plane::Strain => c[i][j],
+                Plane::Strain | Plane::Generalized => c[i][j],
                 Plane::Stress => {
                     if c[2][2].abs() <= 1e-30 {
                         0.0
@@ -2988,6 +3194,19 @@ pub fn strain_at_nodes(
     plane: Plane,
     eth: &[[f64; 6]],
 ) -> Vec<[f64; 6]> {
+    strain_at_nodes_with_eps_z(grad, nc, nloc, d, c6, plane, eth, 0.0)
+}
+
+fn strain_at_nodes_with_eps_z(
+    grad: &[f64],
+    nc: usize,
+    nloc: usize,
+    d: usize,
+    c6: &[M6],
+    plane: Plane,
+    eth: &[[f64; 6]],
+    eps_z: f64,
+) -> Vec<[f64; 6]> {
     let mut out = vec![[0.0; 6]; nc * nloc];
     for c in 0..nc {
         for a in 0..nloc {
@@ -2996,6 +3215,9 @@ pub fn strain_at_nodes(
             let mut e = [0.0; 6];
             for i in 0..d {
                 e[i] = g[i * d + i];
+            }
+            if d == 2 && plane == Plane::Generalized {
+                e[2] = eps_z;
             }
             e[3] = g[1] + g[d];
             if d == 3 {
@@ -3036,6 +3258,19 @@ pub fn stress_at_nodes(
     plane: Plane,
     eth: &[[f64; 6]],
 ) -> Vec<[f64; 6]> {
+    stress_at_nodes_with_eps_z(grad, nc, nloc, d, c6, plane, eth, 0.0)
+}
+
+fn stress_at_nodes_with_eps_z(
+    grad: &[f64],
+    nc: usize,
+    nloc: usize,
+    d: usize,
+    c6: &[M6],
+    plane: Plane,
+    eth: &[[f64; 6]],
+    eps_z: f64,
+) -> Vec<[f64; 6]> {
     let mut out = vec![[0.0; 6]; nc * nloc];
     for c in 0..nc {
         let dm = if d == 2 && plane == Plane::Stress { Some(d_matrix(&c6[c], 2, Plane::Stress)) } else { None };
@@ -3045,6 +3280,9 @@ pub fn stress_at_nodes(
             let mut e = [0.0; 6];
             for i in 0..d {
                 e[i] = g[i * d + i];
+            }
+            if d == 2 && plane == Plane::Generalized {
+                e[2] = eps_z;
             }
             e[3] = g[1] + g[d]; // gamma_xy = du/dy + dv/dx
             if d == 3 {
@@ -3231,6 +3469,21 @@ fn fields_of(
     with_stress: bool,
     with_cell_fields: bool,
 ) -> (Vec<Field>, Vec<CellField>) {
+    fields_of_with_eps_z(mesh, u, order, st, plane, 0.0, thermal, with_stress, with_cell_fields)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fields_of_with_eps_z(
+    mesh: &Discretisation,
+    u: &[f64],
+    order: usize,
+    st: &Setup,
+    plane: Plane,
+    eps_z: f64,
+    thermal: Option<&Thermal>,
+    with_stress: bool,
+    with_cell_fields: bool,
+) -> (Vec<Field>, Vec<CellField>) {
     let d = st.d;
     let n1 = st.n1;
     let nloc = mesh.nloc(order);
@@ -3253,7 +3506,7 @@ fn fields_of(
                 }
             }
         }
-        let s = stress_at_nodes(&grad, nc, nloc, d, &st.c6, plane, &eth);
+        let s = stress_at_nodes_with_eps_z(&grad, nc, nloc, d, &st.c6, plane, &eth, eps_z);
         lap(&mut tl, "  stress at nodes");
         let vm: Vec<f64> = s.iter().map(von_mises).collect();
         fields.push(Field::scalar("von Mises", "Pa", node_average(mesh, &vm, 1, order)));
@@ -3275,7 +3528,7 @@ fn fields_of(
                 cf.push_real(femcore::section::stress_name(d, idx), "Pa", v);
             }
         }
-        let st_all = strain_at_nodes(&grad, nc, nloc, d, &st.c6, plane, &eth);
+        let st_all = strain_at_nodes_with_eps_z(&grad, nc, nloc, d, &st.c6, plane, &eth, eps_z);
         let strain_nodal: Vec<Vec<f64>> = (0..6)
             .map(|k| {
                 let v: Vec<f64> = st_all.iter().map(|x| x[k]).collect();
@@ -3294,7 +3547,7 @@ fn fields_of(
             }
         }
         let grad = gradients_at_nodes(mesh, u, d, order);
-        let st_all = strain_at_nodes(&grad, nc, nloc, d, &st.c6, plane, &[]);
+        let st_all = strain_at_nodes_with_eps_z(&grad, nc, nloc, d, &st.c6, plane, &[], eps_z);
         let strain_nodal: Vec<Vec<f64>> = (0..6)
             .map(|k| {
                 let v: Vec<f64> = st_all.iter().map(|x| x[k]).collect();
@@ -3328,6 +3581,39 @@ fn fields_of_mixed(
     order: usize,
     st: &Setup,
     plane: Plane,
+    thermal: Option<&Thermal>,
+    ie_domains: &ResolvedIeDomains,
+    inactive: &[i32],
+    with_stress: bool,
+    with_cell_fields: bool,
+) -> (Vec<Field>, Vec<CellField>) {
+    fields_of_mixed_with_eps_z(
+        mixed,
+        dof_map,
+        u,
+        u_unit,
+        order,
+        st,
+        plane,
+        0.0,
+        thermal,
+        ie_domains,
+        inactive,
+        with_stress,
+        with_cell_fields,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fields_of_mixed_with_eps_z(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    u: &[f64],
+    u_unit: &str,
+    order: usize,
+    st: &Setup,
+    plane: Plane,
+    eps_z: f64,
     thermal: Option<&Thermal>,
     ie_domains: &ResolvedIeDomains,
     inactive: &[i32],
@@ -3418,8 +3704,10 @@ fn fields_of_mixed(
                     eth_cell.push(thermal_strain(&th.alpha[mc], th.t[cdofs[a]] - th.tref));
                 }
             }
-            let cell_stress = stress_at_nodes(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &eth_cell);
-            let cell_strain = strain_at_nodes(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &eth_cell);
+            let cell_stress =
+                stress_at_nodes_with_eps_z(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &eth_cell, eps_z);
+            let cell_strain =
+                strain_at_nodes_with_eps_z(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &eth_cell, eps_z);
             s_all[base..base + nloc].copy_from_slice(&cell_stress[..nloc]);
             st_all[base..base + nloc].copy_from_slice(&cell_strain[..nloc]);
         }
@@ -3497,7 +3785,7 @@ fn fields_of_mixed(
                     }
                 }
             }
-            let cell_strain = strain_at_nodes(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &[]);
+            let cell_strain = strain_at_nodes_with_eps_z(&grad_cell, 1, nloc, d, &st.c6[mc..mc + 1], plane, &[], eps_z);
             st_all[base..base + nloc].copy_from_slice(&cell_strain[..nloc]);
         }
         let strain_nodal: Vec<Vec<f64>> = (0..6)
@@ -3808,6 +4096,8 @@ fn solve_pert_rayleigh_from_real_modes<F>(
     solver_kind: &str,
     eig_note: Option<&str>,
     prestress_vm: Option<f64>,
+    m1_l2: Option<&Csr>,
+    prestress_mats: Option<(&Csr, &Csr)>,
     t0: Instant,
     make_fields: F,
 ) -> Result<Option<SolveResult>, String>
@@ -3961,6 +4251,8 @@ where
         pairs.restarts,
         Some(&note),
         prestress_vm,
+        m1_l2,
+        prestress_mats,
         t0,
         make_fields,
     )))
@@ -4012,13 +4304,143 @@ fn simplex_outward_normal<const D: usize>(mesh: &Discretisation, fv: &[u32], ci:
     n_out
 }
 
+#[inline]
+fn eval_traction_wafer(comps: &[CompiledTraction; 3], p: &[f64], d: usize) -> Result<[f64; 3], String> {
+    let (x, y, z) = if d == 2 { (p[0], 0.0, p[1]) } else { (p[0], p[1], p[2]) };
+    let r = x.hypot(y);
+    let mut out = [0.0; 3];
+    for (comp, &w) in femcore::section::wafer_axes(d).iter().enumerate() {
+        if !comps[w].is_zero() {
+            out[comp] = comps[w].eval(x, y, z, r)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Integrates all constant (`BcKind::Load`) and formula (`BcKind::LoadExpr`) boundary tractions
+/// onto `f` (`>= d * n1` block layout, components `0..d`) on `SimplexMesh` (`O4-2`).
+pub(crate) fn add_load_bcs_simplex(
+    mesh: &Discretisation,
+    bcs: &[Bc],
+    thk_scale: f64,
+    order: usize,
+    f: &mut [f64],
+) -> Result<(), String> {
+    let d = mesh.dim;
+    let n1 = mesh.n_dofs(order);
+    let f_mech = &mut f[..d * n1];
+    let deg = (2 * order + 4).max(6);
+    let (ft, ref_fac_inv) = if d == 2 { (FacetType::Edge2, 0.5) } else { (FacetType::Tri3, 2.0) };
+    let frule = facet_rule_mixed(ft, deg);
+    let mut dofs = Vec::new();
+    for bc in bcs {
+        let Some(comps) = bc.kind.compile_load()? else { continue };
+        let has_expr = comps.iter().any(CompiledTraction::is_expr);
+        if !has_expr {
+            for (comp, &w) in femcore::section::wafer_axes(d).iter().enumerate() {
+                let tc = comps[w].eval(0.0, 0.0, 0.0, 0.0)? * thk_scale;
+                if tc != 0.0 {
+                    add_boundary_load(mesh, &bc.labels, &|_| tc, order, f_mech, d, comp);
+                }
+            }
+            continue;
+        }
+        for fc in facets_with(mesh, &bc.labels) {
+            let fv = mesh.facet(fc);
+            let area = facet_measure(mesh, fc);
+            if area <= 0.0 {
+                continue;
+            }
+            mesh.facet_dofs(fc, order, &mut dofs);
+            for (xi, &wq) in frule.pts.iter().zip(&frule.w) {
+                let lam = if d == 2 {
+                    vec![0.5 * (1.0 - xi[0]), 0.5 * (1.0 + xi[0])]
+                } else {
+                    vec![1.0 - xi[0] - xi[1], xi[0], xi[1]]
+                };
+                let mut x_q = [0.0; 3];
+                for (i, &v) in fv.iter().enumerate() {
+                    let pv = mesh.point(v as usize);
+                    for k in 0..d {
+                        x_q[k] += lam[i] * pv[k];
+                    }
+                }
+                let tr = eval_traction_wafer(&comps, &x_q[..d], d)?;
+                let (nv, _) = shape(&lam, order);
+                let w_fac = wq * ref_fac_inv * area * thk_scale;
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let wa = w_fac * nv[a];
+                    for comp in 0..d {
+                        f_mech[comp * n1 + gd] += wa * tr[comp];
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Integrates all constant (`BcKind::Load`) and formula (`BcKind::LoadExpr`) boundary tractions
+/// onto `f` (`>= d * n1` block layout, components `0..d`) on [`MixedDiscretisation`] (`O4-2`).
+pub(crate) fn add_load_bcs_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    bcs: &[Bc],
+    thk_scale: f64,
+    f: &mut [f64],
+) -> Result<(), String> {
+    let d = mixed.dim;
+    let n1 = dof_map.n_dofs;
+    let f_mech = &mut f[..d * n1];
+    let order = dof_map.space.order();
+    let mut dofs = Vec::new();
+    for bc in bcs {
+        let Some(comps) = bc.kind.compile_load()? else { continue };
+        let has_expr = comps.iter().any(CompiledTraction::is_expr);
+        if !has_expr {
+            for (comp, &w) in femcore::section::wafer_axes(d).iter().enumerate() {
+                let tc = comps[w].eval(0.0, 0.0, 0.0, 0.0)? * thk_scale;
+                if tc != 0.0 {
+                    add_boundary_load_mixed(mixed, dof_map, &bc.labels, tc, f_mech, comp);
+                }
+            }
+            continue;
+        }
+        let deg = (2 * order + 4).max(6);
+        for fc in 0..mixed.n_facets() {
+            if !bc.labels.contains(&mixed.facet_labels[fc]) {
+                continue;
+            }
+            let ft = mixed.facet_type(fc);
+            dof_map.facet_dofs(mixed, fc, &mut dofs);
+            let rule = facet_rule_mixed(ft, deg);
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let (x3, ds, _n) = eval_facet_jacobian(mixed, fc, xi);
+                if ds <= 0.0 {
+                    continue;
+                }
+                let tr = eval_traction_wafer(&comps, &x3[..d], d)?;
+                let (nv, _) = facet_lagrange_shape(ft, dof_map.space, xi);
+                let w_fac = wq * ds * thk_scale;
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let wa = w_fac * nv[a];
+                    for comp in 0..d {
+                        f_mech[comp * n1 + gd] += wa * tr[comp];
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn add_simplex_mms_loads<const D: usize, S: SourceField<D>>(
     mesh: &Discretisation,
     spec: &Problem,
     thk_scale: f64,
     source: &S,
     f: &mut [f64],
-) {
+) -> Result<(), String> {
     let order = spec.order;
     let n1 = mesh.n_dofs(order);
     let geo = geometry(mesh);
@@ -4060,10 +4482,10 @@ fn add_simplex_mms_loads<const D: usize, S: SourceField<D>>(
         }
     }
 
-    // Spatially varying Neumann traction on `BcKind::Load` boundaries.
-    let has_load = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Load(_)));
+    // Spatially varying Neumann traction on `BcKind::Load` / `BcKind::LoadExpr` boundaries.
+    let has_load = spec.bcs.iter().any(|b| b.kind.is_load());
     if !has_load {
-        return;
+        return Ok(());
     }
     let fkey = |v: &[u32]| -> [u32; 3] {
         let mut k = [u32::MAX; 3];
@@ -4080,9 +4502,9 @@ fn add_simplex_mms_loads<const D: usize, S: SourceField<D>>(
         }
     }
     let (ft, ref_fac_inv) = if D == 2 { (FacetType::Edge2, 0.5) } else { (FacetType::Tri3, 2.0) };
-    let frule = facet_rule_mixed(ft, 6);
+    let frule = facet_rule_mixed(ft, (2 * order + 4).max(6));
     for bc in &spec.bcs {
-        let BcKind::Load(t) = &bc.kind else { continue };
+        let Some(comps) = bc.kind.compile_load()? else { continue };
         for fc in facets_with(mesh, &bc.labels) {
             let fv = mesh.facet(fc);
             let lbl = mesh.facet_labels[fc] as u32;
@@ -4105,16 +4527,18 @@ fn add_simplex_mms_loads<const D: usize, S: SourceField<D>>(
                 }
                 let (nv, _) = shape(&lam, order);
                 let tr = source.neumann_robin_re(x_q, n_out, 0.0, lbl);
+                let tc = eval_traction_wafer(&comps, &x_q, D)?;
                 let w_fac = wq * ref_fac_inv * area * thk_scale;
                 for (a, &gd) in dofs.iter().enumerate() {
                     let wa = w_fac * nv[a];
-                    for (comp, &w) in femcore::section::wafer_axes(D).iter().enumerate() {
-                        f[comp * n1 + gd] += wa * (t[w] + tr[comp]);
+                    for comp in 0..D {
+                        f[comp * n1 + gd] += wa * (tc[comp] + tr[comp]);
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Static assembly supporting monomorphized [`SourceField`].
@@ -4129,26 +4553,18 @@ pub fn assemble_static_with_source<const D: usize, S: SourceField<D>>(
     if st.d != D || mesh.dim != D {
         return Err(format!("SourceField<{D}> dimension mismatch (mesh is {}D)", mesh.dim));
     }
-    if st.fixed.is_empty() {
+    if st.fixed.is_empty() && !spec.rigid_body_removal {
         return Err("a static solid problem needs a fixed boundary (otherwise it floats freely)".into());
     }
     let (d, n1, order, thk) = (st.d, st.n1, spec.order, spec.thickness);
     let n = d * n1;
     let mut f = vec![0.0; n];
     if source.is_uniform() {
-        for bc in &spec.bcs {
-            if let BcKind::Load(t) = &bc.kind {
-                for (comp, &w) in femcore::section::wafer_axes(d).iter().enumerate() {
-                    if t[w] != 0.0 {
-                        let tc = t[w] * if d == 2 { thk } else { 1.0 };
-                        add_boundary_load(mesh, &bc.labels, &|_| tc, order, &mut f, d, comp);
-                    }
-                }
-            }
-        }
+        let thk_scale = if d == 2 { thk } else { 1.0 };
+        add_load_bcs_simplex(mesh, &spec.bcs, thk_scale, order, &mut f)?;
     } else {
         let thk_scale = if d == 2 { thk } else { 1.0 };
-        add_simplex_mms_loads::<D, S>(mesh, spec, thk_scale, source, &mut f);
+        add_simplex_mms_loads::<D, S>(mesh, spec, thk_scale, source, &mut f)?;
     }
     let mut thermal: Option<Thermal> = None;
     if let Some(th) = &spec.thermal {
@@ -4220,7 +4636,7 @@ fn add_mixed_mms_loads<const D: usize, S: SourceField<D>>(
     thk_scale: f64,
     source: &S,
     f: &mut [f64],
-) {
+) -> Result<(), String> {
     let n1 = dof_map.n_dofs;
     let space = dof_map.space;
     let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -4252,9 +4668,9 @@ fn add_mixed_mms_loads<const D: usize, S: SourceField<D>>(
         }
     }
 
-    let has_load = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Load(_)));
+    let has_load = spec.bcs.iter().any(|b| b.kind.is_load());
     if !has_load {
-        return;
+        return Ok(());
     }
     let mut edge_cell: HashMap<(u32, u32), usize> = HashMap::new();
     let mut tri_cell: HashMap<[u32; 3], usize> = HashMap::new();
@@ -4292,7 +4708,7 @@ fn add_mixed_mms_loads<const D: usize, S: SourceField<D>>(
     };
     let mut dofs = Vec::new();
     for bc in &spec.bcs {
-        let BcKind::Load(t) = &bc.kind else { continue };
+        let Some(comps) = bc.kind.compile_load()? else { continue };
         for fc in 0..mixed.n_facets() {
             if !bc.labels.contains(&mixed.facet_labels[fc]) {
                 continue;
@@ -4307,7 +4723,7 @@ fn add_mixed_mms_loads<const D: usize, S: SourceField<D>>(
             };
             let xc = ci_opt.map(cell_centroid);
             dof_map.facet_dofs(mixed, fc, &mut dofs);
-            let rule = facet_rule_mixed(ft, 6);
+            let rule = facet_rule_mixed(ft, (2 * space.order() + 4).max(6));
             for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
                 let (x3, ds, n3) = eval_facet_jacobian(mixed, fc, xi);
                 if ds <= 0.0 {
@@ -4327,16 +4743,18 @@ fn add_mixed_mms_loads<const D: usize, S: SourceField<D>>(
                 }
                 let (nv, _) = facet_lagrange_shape(ft, space, xi);
                 let tr = source.neumann_robin_re(x_q, n_out, 0.0, lbl);
+                let tc = eval_traction_wafer(&comps, &x_q, D)?;
                 let w_fac = wq * ds * thk_scale;
                 for (a, &gd) in dofs.iter().enumerate() {
                     let wa = w_fac * nv[a];
-                    for (comp, &w) in femcore::section::wafer_axes(D).iter().enumerate() {
-                        f[comp * n1 + gd] += wa * (t[w] + tr[comp]);
+                    for comp in 0..D {
+                        f[comp * n1 + gd] += wa * (tc[comp] + tr[comp]);
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn assemble_static_mixed_with_source<const D: usize, S: SourceField<D>>(
@@ -4351,26 +4769,18 @@ fn assemble_static_mixed_with_source<const D: usize, S: SourceField<D>>(
     if st.d != D || mixed.dim != D {
         return Err(format!("SourceField<{D}> dimension mismatch (mesh is {}D)", mixed.dim));
     }
-    if st.fixed.is_empty() && !ie_domains.has_exponential_robin() {
+    if st.fixed.is_empty() && !ie_domains.has_exponential_robin() && !spec.rigid_body_removal {
         return Err("a static solid problem needs a fixed boundary (otherwise it floats freely)".into());
     }
     let (d, n1, thk) = (st.d, st.n1, spec.thickness);
     let n = d * n1;
     let mut f = vec![0.0; n];
     if source.is_uniform() {
-        for bc in &spec.bcs {
-            if let BcKind::Load(t) = &bc.kind {
-                for (comp, &w) in femcore::section::wafer_axes(d).iter().enumerate() {
-                    if t[w] != 0.0 {
-                        let tc = t[w] * if d == 2 { thk } else { 1.0 };
-                        add_boundary_load_mixed(mixed, dof_map, &bc.labels, tc, &mut f, comp);
-                    }
-                }
-            }
-        }
+        let thk_scale = if d == 2 { thk } else { 1.0 };
+        add_load_bcs_mixed(mixed, dof_map, &spec.bcs, thk_scale, &mut f)?;
     } else {
         let thk_scale = if d == 2 { thk } else { 1.0 };
-        add_mixed_mms_loads::<D, S>(mixed, dof_map, spec, ie_domains, thk_scale, source, &mut f);
+        add_mixed_mms_loads::<D, S>(mixed, dof_map, spec, ie_domains, thk_scale, source, &mut f)?;
     }
     let mut thermal: Option<Thermal> = None;
     if let Some(th) = &spec.thermal {
@@ -4761,6 +5171,521 @@ fn solve_static_mixed(
     Ok((u, Some(note), diag))
 }
 
+/// Global scalar out-of-plane DOF system `(k_uz, k_zz, f_z)` for 2D `Plane::Generalized` (`G5-1`),
+/// enforcing zero net axial force `int sigma_yy dA = 0`.
+pub(crate) struct GenPlaneStrain {
+    pub k_uz: Vec<f64>,
+    pub k_zz: f64,
+    pub f_z: f64,
+}
+
+fn accum_gen_plane_strain_qp(
+    grad: &[f64],
+    nv: &[f64],
+    dofs: &[usize],
+    n1: usize,
+    c6_cell: &M6,
+    alpha_cell: Option<&M3>,
+    t_field: &[f64],
+    tref: f64,
+    w_eff: f64,
+    b: &mut [f64],
+    gen: &mut GenPlaneStrain,
+) {
+    let nloc = dofs.len();
+    let nd = 2 * nloc;
+    b_matrix(grad, nloc, 2, b);
+    for comp in 0..2 {
+        for a in 0..nloc {
+            let i = comp * nloc + a;
+            let val = b[i] * c6_cell[0][2] + b[nd + i] * c6_cell[1][2] + b[2 * nd + i] * c6_cell[3][2];
+            gen.k_uz[comp * n1 + dofs[a]] += w_eff * val;
+        }
+    }
+    gen.k_zz += w_eff * c6_cell[2][2];
+    if let Some(a_m3) = alpha_cell {
+        let tq: f64 = (0..nloc).map(|a| nv[a] * t_field[dofs[a]]).sum();
+        let eth = thermal_strain(a_m3, tq - tref);
+        let sig_th_zz: f64 = (0..6).map(|j| c6_cell[2][j] * eth[j]).sum();
+        gen.f_z += w_eff * sig_th_zz;
+    }
+}
+
+fn assemble_gen_plane_strain_simplex(
+    mesh: &Discretisation,
+    spec: &Problem,
+    st: &Setup,
+    thermal: Option<&Thermal>,
+) -> Result<GenPlaneStrain, String> {
+    let order = spec.order;
+    let n1 = st.n1;
+    let thk = spec.thickness;
+    let re = RefElement::new(2, order, 2 * order + 2);
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let mut grad = vec![0.0; nloc * 2];
+    let mut b = vec![0.0; 3 * 2 * nloc];
+    let mut dofs = Vec::new();
+    let mut gen = GenPlaneStrain { k_uz: vec![0.0; 2 * n1], k_zz: 0.0, f_z: 0.0 };
+
+    for ci in 0..mesh.n_cells() {
+        if spec.inactive.contains(&mesh.cell_labels[ci]) {
+            continue;
+        }
+        mesh.cell_dofs(ci, order, &mut dofs);
+        let alpha_c = thermal.map(|th| &th.alpha[ci]);
+        let (t_field, tref) = thermal.map_or((&[][..], 0.0), |th| (th.t.as_slice(), th.tref));
+        for q in 0..re.w.len() {
+            shape_gradients(&re, &geo, ci, q, &mut grad);
+            accum_gen_plane_strain_qp(
+                &grad,
+                &re.n[q],
+                &dofs,
+                n1,
+                &st.c6[ci],
+                alpha_c,
+                t_field,
+                tref,
+                re.w[q] * geo.vol[ci] * thk,
+                &mut b,
+                &mut gen,
+            );
+        }
+    }
+    if gen.k_zz <= 0.0 {
+        return Err("plane = 'generalized' requires positive active domain axial stiffness".into());
+    }
+    Ok(gen)
+}
+
+fn assemble_gen_plane_strain_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    spec: &Problem,
+    st: &Setup,
+    thermal: Option<&Thermal>,
+) -> Result<GenPlaneStrain, String> {
+    let space = dof_map.space;
+    let order = space.order();
+    let n1 = st.n1;
+    let thk = spec.thickness;
+    let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut grad = Vec::new();
+    let mut b = Vec::new();
+    let mut gen = GenPlaneStrain { k_uz: vec![0.0; 2 * n1], k_zz: 0.0, f_z: 0.0 };
+
+    for ci in 0..mixed.n_cells() {
+        if spec.inactive.contains(&mixed.cell_labels[ci]) {
+            continue;
+        }
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let cdofs = dof_map.cell_dofs(ci);
+        let nloc = cdofs.len();
+        let rule = quad_rule_mixed(ct, if iso.curved { 2 * order + 4 } else { 2 * order + 2 });
+        grad.resize(nloc * 2, 0.0);
+        b.resize(3 * 2 * nloc, 0.0);
+        let alpha_c = thermal.map(|th| &th.alpha[ci]);
+        let (t_field, tref) = thermal.map_or((&[][..], 0.0), |th| (th.t.as_slice(), th.tref));
+        for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+            for a in 0..nloc {
+                let gp = jg.map_grad(dxi[a]);
+                grad[a * 2] = gp[0];
+                grad[a * 2 + 1] = gp[1];
+            }
+            accum_gen_plane_strain_qp(
+                &grad,
+                &vals,
+                cdofs,
+                n1,
+                &st.c6[ci],
+                alpha_c,
+                t_field,
+                tref,
+                wq * jg.det.abs() * thk,
+                &mut b,
+                &mut gen,
+            );
+        }
+    }
+    if gen.k_zz <= 0.0 {
+        return Err("plane = 'generalized' requires positive active domain axial stiffness".into());
+    }
+    Ok(gen)
+}
+
+/// Consistent integrated zero-mean translation & rotation constraints (`G4-1`).
+pub(crate) struct RbrData {
+    rows_full: Vec<Vec<f64>>,
+    z_modes: Vec<Vec<f64>>,
+}
+
+#[inline]
+fn rigid_body_vec(dim: usize, p: &[f64], xc: &[f64; 3], mode: usize, comp: usize) -> f64 {
+    if mode < dim {
+        return if comp == mode { 1.0 } else { 0.0 };
+    }
+    if dim == 2 {
+        return if comp == 0 { -(p[1] - xc[1]) } else { p[0] - xc[0] };
+    }
+    let (dx, dy, dz) = (p[0] - xc[0], p[1] - xc[1], p[2] - xc[2]);
+    match (mode, comp) {
+        (3, 1) => -dz,
+        (3, 2) => dy,
+        (4, 0) => dz,
+        (4, 2) => -dx,
+        (5, 0) => -dy,
+        (5, 1) => dx,
+        _ => 0.0,
+    }
+}
+
+fn build_rbr_z_modes(dim: usize, n1: usize, coords: &[f64], xc: &[f64; 3]) -> Vec<Vec<f64>> {
+    let m_rb = if dim == 2 { 3 } else { 6 };
+    let n = dim * n1;
+    let mut z_modes = vec![vec![0.0; n]; m_rb];
+    for gd in 0..n1 {
+        let p = &coords[gd * dim..gd * dim + dim];
+        for mode in 0..m_rb {
+            for comp in 0..dim {
+                z_modes[mode][comp * n1 + gd] = rigid_body_vec(dim, p, xc, mode, comp);
+            }
+        }
+    }
+    z_modes
+}
+
+fn assemble_rbr_simplex(mesh: &Discretisation, spec: &Problem) -> Result<RbrData, String> {
+    let d = mesh.dim;
+    let order = spec.order;
+    let n1 = mesh.n_dofs(order);
+    let n = d * n1;
+    let thk = if d == 2 { spec.thickness } else { 1.0 };
+    let re = RefElement::new(d, order, 2 * order + 2);
+    let geo = geometry(mesh);
+    let mut vol = 0.0_f64;
+    let mut mom = [0.0_f64; 3];
+    for ci in 0..mesh.n_cells() {
+        if spec.inactive.contains(&mesh.cell_labels[ci]) {
+            continue;
+        }
+        let v = mesh.cell(ci);
+        let cv = geo.vol[ci] * thk;
+        vol += cv;
+        for &vid in v {
+            let pt = mesh.point(vid as usize);
+            let w = cv / (v.len() as f64);
+            for k in 0..d {
+                mom[k] += w * pt[k];
+            }
+        }
+    }
+    if vol <= 0.0 {
+        return Err("rigid_body_removal requires positive active domain volume".into());
+    }
+    let xc = [mom[0] / vol, mom[1] / vol, mom[2] / vol];
+    let coords = mesh.dof_coordinates(order);
+    let m_rb = if d == 2 { 3 } else { 6 };
+    let mut rows_full = vec![vec![0.0; n]; m_rb];
+    let mut dofs = Vec::new();
+    for ci in 0..mesh.n_cells() {
+        if spec.inactive.contains(&mesh.cell_labels[ci]) {
+            continue;
+        }
+        mesh.cell_dofs(ci, order, &mut dofs);
+        for q in 0..re.w.len() {
+            let mut x_q = [0.0; 3];
+            for (a, &gd) in dofs.iter().enumerate() {
+                let w_shape = re.n[q][a];
+                for k in 0..d {
+                    x_q[k] += w_shape * coords[d * gd + k];
+                }
+            }
+            let w_eff = re.w[q] * geo.vol[ci] * thk;
+            for mode in 0..m_rb {
+                for comp in 0..d {
+                    let wm = w_eff * rigid_body_vec(d, &x_q[..d], &xc, mode, comp);
+                    if wm != 0.0 {
+                        for (a, &gd) in dofs.iter().enumerate() {
+                            rows_full[mode][comp * n1 + gd] += wm * re.n[q][a];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let z_modes = build_rbr_z_modes(d, n1, &coords, &xc);
+    Ok(RbrData { rows_full, z_modes })
+}
+
+fn assemble_rbr_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    spec: &Problem,
+) -> Result<RbrData, String> {
+    let d = mixed.dim;
+    let space = dof_map.space;
+    let order = space.order();
+    let n1 = dof_map.n_dofs;
+    let n = d * n1;
+    let thk = if d == 2 { spec.thickness } else { 1.0 };
+    let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+    let mut vol = 0.0_f64;
+    let mut mom = [0.0_f64; 3];
+    for ci in 0..mixed.n_cells() {
+        if spec.inactive.contains(&mixed.cell_labels[ci]) {
+            continue;
+        }
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let rule = quad_rule_mixed(ct, if iso.curved { 2 * order + 4 } else { 2 * order + 2 });
+        for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            let w_eff = wq * jg.det.abs() * thk;
+            vol += w_eff;
+            for k in 0..d {
+                mom[k] += w_eff * jg.x[k];
+            }
+        }
+    }
+    if vol <= 0.0 {
+        return Err("rigid_body_removal requires positive active domain volume".into());
+    }
+    let xc = [mom[0] / vol, mom[1] / vol, mom[2] / vol];
+    let m_rb = if d == 2 { 3 } else { 6 };
+    let mut rows_full = vec![vec![0.0; n]; m_rb];
+    for ci in 0..mixed.n_cells() {
+        if spec.inactive.contains(&mixed.cell_labels[ci]) {
+            continue;
+        }
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let cdofs = dof_map.cell_dofs(ci);
+        let rule = quad_rule_mixed(ct, if iso.curved { 2 * order + 4 } else { 2 * order + 2 });
+        for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+            let w_eff = wq * jg.det.abs() * thk;
+            for mode in 0..m_rb {
+                for comp in 0..d {
+                    let wm = w_eff * rigid_body_vec(d, &jg.x[..d], &xc, mode, comp);
+                    if wm != 0.0 {
+                        for (a, &gd) in cdofs.iter().enumerate() {
+                            rows_full[mode][comp * n1 + gd] += wm * vals[a];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let coords = dof_map.dof_coordinates(mixed);
+    let z_modes = build_rbr_z_modes(d, n1, &coords, &xc);
+    Ok(RbrData { rows_full, z_modes })
+}
+
+fn active_rbr_rows(
+    kff: &Csr,
+    free: &[usize],
+    st: &Setup,
+    untouched_set: &BTreeSet<usize>,
+    rbr: &RbrData,
+) -> Result<Vec<Vec<f64>>, String> {
+    let nf = free.len();
+    if nf == 0 {
+        return Ok(Vec::new());
+    }
+    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(&x, &y)| x * y).sum() };
+    let c_free: Vec<Vec<f64>> = rbr.rows_full.iter().map(|row| free.iter().map(|&i| row[i]).collect()).collect();
+    let has_active_essential = st.fixed.iter().any(|dof| !untouched_set.contains(dof));
+    if !has_active_essential {
+        return Ok(c_free.into_iter().filter(|r| dot(r, r) > 0.0).collect());
+    }
+
+    // Partial BCs coexist with rigid_body_removal: orthonormalize candidate RB vectors restricted to free
+    // and extract ker(K_ff) so already-constrained rigid modes are never overconstrained.
+    let mut z_ortho: Vec<Vec<f64>> = Vec::with_capacity(c_free.len());
+    let mut c_ortho: Vec<Vec<f64>> = Vec::with_capacity(c_free.len());
+    for (k, raw_z) in rbr.z_modes.iter().enumerate() {
+        let mut zf: Vec<f64> = free.iter().map(|&i| raw_z[i]).collect();
+        let mut cf = c_free[k].clone();
+        let norm0 = dot(&zf, &zf).sqrt();
+        if norm0 <= 1e-30 {
+            continue;
+        }
+        for _pass in 0..2 {
+            for (zb, cb) in z_ortho.iter().zip(&c_ortho) {
+                let coeff = dot(&zf, zb);
+                for i in 0..nf {
+                    zf[i] -= coeff * zb[i];
+                    cf[i] -= coeff * cb[i];
+                }
+            }
+        }
+        let norm1 = dot(&zf, &zf).sqrt();
+        if norm1 > 1e-10 * norm0 {
+            let inv = 1.0 / norm1;
+            zf.iter_mut().for_each(|x| *x *= inv);
+            cf.iter_mut().for_each(|x| *x *= inv);
+            z_ortho.push(zf);
+            c_ortho.push(cf);
+        }
+    }
+    let m = z_ortho.len();
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+    let kz: Vec<Vec<f64>> = z_ortho.iter().map(|z| kff.matvec(z)).collect();
+    let mut g = vec![0.0; m * m];
+    for a in 0..m {
+        for b in 0..=a {
+            let val = dot(&z_ortho[a], &kz[b]);
+            g[a * m + b] = val;
+            g[b * m + a] = val;
+        }
+    }
+    let (eigvals, evecs) = dense_eigh(&g, m)?;
+    let k_diag_mean = (kff.diagonal().iter().map(|v| v.abs()).sum::<f64>() / nf as f64).max(1e-30);
+    let tol = 1e-8 * k_diag_mean;
+    let mut out = Vec::new();
+    for (idx, &lam) in eigvals.iter().enumerate() {
+        if lam <= tol {
+            let mut row = vec![0.0; nf];
+            for a in 0..m {
+                let w = evecs[idx][a];
+                if w != 0.0 {
+                    for i in 0..nf {
+                        row[i] += w * c_ortho[a][i];
+                    }
+                }
+            }
+            if dot(&row, &row) > 0.0 {
+                out.push(row);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_static_augmented(
+    spec: &Problem,
+    st: &Setup,
+    asm: &StaticAssembly,
+    gen: Option<&GenPlaneStrain>,
+    rbr: Option<(&RbrData, &BTreeSet<usize>)>,
+) -> Result<(Vec<f64>, f64, Option<String>, crate::diag::SmsDiag), String> {
+    let n = asm.k.nrows();
+    let free = free_dofs(n, &st.fixed);
+    let nf = free.len();
+    let mut u = vec![0.0; n];
+    for (&d, &v) in st.fixed.iter().zip(&st.vals) {
+        u[d] = v;
+    }
+
+    let kff = if nf > 0 { asm.k.submatrix(&free, &free) } else { Csr::zeros(0, 0) };
+    let rbr_rows = if let Some((rbr_data, untouched_set)) = rbr {
+        active_rbr_rows(&kff, &free, st, untouched_set, rbr_data)?
+    } else {
+        Vec::new()
+    };
+
+    if spec.solver == LinearSolver::Iterative && !rbr_rows.is_empty() {
+        return Err(
+            "the iterative solver cannot solve saddle-point rigid_body_removal KKT systems; choose 'direct' or 'auto'"
+                .into(),
+        );
+    }
+
+    let mut f_z_red = gen.map_or(0.0, |g| g.f_z);
+    if let Some(g) = gen {
+        for (&d, &v) in st.fixed.iter().zip(&st.vals) {
+            f_z_red -= g.k_uz[d] * v;
+        }
+    }
+    if nf == 0 {
+        let eps_z = gen.map_or(0.0, |g| f_z_red / g.k_zz);
+        return Ok((u, eps_z, None, crate::diag::SmsDiag::new("direct_chol")));
+    }
+
+    let rhs_f: Vec<f64> = if st.fixed.is_empty() || st.vals.iter().all(|&v| v == 0.0) {
+        free.iter().map(|&i| asm.f[i]).collect()
+    } else {
+        let kfx = asm.k.submatrix(&free, &st.fixed);
+        let kx = kfx.matvec(&st.vals);
+        free.iter().enumerate().map(|(a, &i)| asm.f[i] - kx[a]).collect()
+    };
+
+    let nc = rbr_rows.len();
+    let is_spd = nc == 0;
+    let k_scale = (kff.diagonal().iter().map(|v| v.abs()).sum::<f64>() / nf as f64).max(1e-30);
+    let k_aug = if is_spd {
+        kff
+    } else {
+        let n_aug = nf + nc;
+        let mut coo = Coo::new(n_aug, n_aug);
+        for row in 0..nf {
+            let (cols, vals) = kff.row(row);
+            for (&col, &val) in cols.iter().zip(vals) {
+                coo.push(row, col as usize, val);
+            }
+        }
+        for (j, r) in rbr_rows.iter().enumerate() {
+            let r_norm = r.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
+            let scale = k_scale / r_norm;
+            let lag_dof = nf + j;
+            for (col, &val) in r.iter().enumerate() {
+                if val != 0.0 {
+                    let s = val * scale;
+                    coo.push(col, lag_dof, s);
+                    coo.push(lag_dof, col, s);
+                }
+            }
+        }
+        coo.to_csr()
+    };
+
+    let mut b1 = vec![0.0; nf + nc];
+    b1[..nf].copy_from_slice(&rhs_f);
+    let mut diag = crate::diag::SmsDiag::new(if is_spd { "direct_chol" } else { "direct_kkt_rbr" });
+
+    let (uf, eps_z) = if let Some(g) = gen {
+        let mut b2 = vec![0.0; nf + nc];
+        for (a, &i) in free.iter().enumerate() {
+            b2[a] = g.k_uz[i];
+        }
+        let solver = DirectSolver::new(&k_aug, is_spd)?;
+        let (sols, chk) = solver.try_solve_many_checked(&k_aug, &[b1, b2])?;
+        diag.absorb_direct(&chk);
+        let mut num = f_z_red;
+        let mut den = g.k_zz;
+        for (a, &i) in free.iter().enumerate() {
+            let ku = g.k_uz[i];
+            num -= ku * sols[0][a];
+            den -= ku * sols[1][a];
+        }
+        if den.abs() <= 1e-30 * g.k_zz.abs().max(1e-300) {
+            return Err("generalized plane strain Schur complement is singular".into());
+        }
+        let ez = num / den;
+        let uf: Vec<f64> = (0..nf).map(|a| sols[0][a] - ez * sols[1][a]).collect();
+        (uf, ez)
+    } else {
+        let solver = DirectSolver::new(&k_aug, is_spd)?;
+        let (sol, chk) = solver.try_solve_checked(&k_aug, &b1)?;
+        diag.absorb_direct(&chk);
+        (sol[..nf].to_vec(), 0.0)
+    };
+
+    for (a, &i) in free.iter().enumerate() {
+        u[i] = uf[a];
+    }
+    let note = (!is_spd).then(|| format!("rigid_body_removal: {nc} zero-mean Lagrange multiplier constraint(s)"));
+    Ok((u, eps_z, note, diag))
+}
+
 pub(crate) use femcore::progress::lap_since as lap;
 
 /// Density per cell; domains in `inactive` get `0.0` without requiring `"rho"`, while active domains without `"rho"` return an error.
@@ -4792,6 +5717,14 @@ pub fn solve_solid_with_source<const D: usize, S: SourceField<D>>(
         return Err(format!("SourceField<{D}> dimension mismatch (mesh is {}D)", mesh.dim));
     }
     spec.check_study_open_domains().map_err(|e| e.to_string())?;
+    if matches!(spec.study, Study::AxisymmetricStatic) {
+        spec.check_axisymmetric().map_err(|e| e.to_string())?;
+        let mut result = crate::axisym::solve_axisymmetric_static(mesh, spec)?;
+        result.physics = "sms".into();
+        result.study = spec.study.kind().into();
+        crate::diag::finalize_sms_result(spec, &mut result);
+        return Ok(result);
+    }
     if matches!(spec.study, Study::AxisymmetricEigenfrequency { .. }) {
         return crate::cross_section::solve_axisymmetric(mesh, spec);
     }
@@ -4833,6 +5766,14 @@ pub fn solve_solid_mixed_with_source<const D: usize, S: SourceField<D>>(
         return Err(format!("SourceField<{D}> dimension mismatch (mesh is {}D)", mixed.dim));
     }
     spec.check_study_open_domains().map_err(|e| e.to_string())?;
+    if matches!(spec.study, Study::AxisymmetricStatic) {
+        spec.check_axisymmetric().map_err(|e| e.to_string())?;
+        let mut result = crate::axisym::solve_axisymmetric_static_mixed(raw_mesh, mixed, spec)?;
+        result.physics = "sms".into();
+        result.study = spec.study.kind().into();
+        crate::diag::finalize_sms_result(spec, &mut result);
+        return Ok(result);
+    }
     if matches!(spec.study, Study::AxisymmetricEigenfrequency { .. }) {
         return crate::cross_section::solve_axisymmetric_mixed(raw_mesh, mixed, spec);
     }
@@ -4911,6 +5852,9 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
     lap(tl, "stiffness assembly");
 
     match &spec.study {
+        Study::AxisymmetricStatic => {
+            Err("the axisymmetric_static study is solved by axisym::solve_axisymmetric_static_mixed".into())
+        }
         Study::AxisymmetricEigenfrequency { .. } => {
             Err("the axisymmetric study is solved by cross_section::solve_axisymmetric_mixed".into())
         }
@@ -4918,11 +5862,33 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             Err("the waveguide modes study is solved by cross_section::solve_waveguide_modes_mixed".into())
         }
         Study::Static => {
+            if spec.plane == Plane::Generalized && D != 2 {
+                return Err("unsupported: plane = 'generalized' is only supported on 2D meshes".into());
+            }
+            if spec.rigid_body_removal && spec.has_infinite_elements() {
+                return Err("rigid_body_removal cannot be used with infinite_element domains".into());
+            }
             let asm = assemble_static_mixed_with_source::<D, S>(mixed, &dof_map, spec, &st, &ie_domains, k, source)?;
             lap(tl, "loads");
-            let (u, note, diag) = solve_static_mixed(mixed, &dof_map, spec, &st, &ie_domains, &asm)?;
+            let gen = if spec.plane == Plane::Generalized {
+                Some(assemble_gen_plane_strain_mixed(mixed, &dof_map, spec, &st, asm.thermal.as_ref())?)
+            } else {
+                None
+            };
+            let rbr = if spec.rigid_body_removal { Some(assemble_rbr_mixed(mixed, &dof_map, spec)?) } else { None };
+            let untouched_set: BTreeSet<usize> = if rbr.is_some() {
+                mixed_untouched_dofs(mixed, &dof_map, d, &spec.inactive).into_iter().collect()
+            } else {
+                BTreeSet::new()
+            };
+            let (u, eps_z, note, diag) = if gen.is_some() || rbr.is_some() {
+                solve_static_augmented(spec, &st, &asm, gen.as_ref(), rbr.as_ref().map(|r| (r, &untouched_set)))?
+            } else {
+                let (u, note, diag) = solve_static_mixed(mixed, &dof_map, spec, &st, &ie_domains, &asm)?;
+                (u, 0.0, note, diag)
+            };
             lap(tl, "linear solve");
-            let (fields, cell_fields) = fields_of_mixed(
+            let (fields, cell_fields) = fields_of_mixed_with_eps_z(
                 mixed,
                 &dof_map,
                 &u,
@@ -4930,6 +5896,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 order,
                 &st,
                 spec.plane,
+                eps_z,
                 asm.thermal.as_ref(),
                 &ie_domains,
                 &spec.inactive,
@@ -4943,33 +5910,41 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 fields.iter().find(|f| f.name == "von Mises").unwrap().values.iter().cloned().fold(0.0, f64::max);
             let mut log = ie_domains.diagnostics;
             log.extend(note);
+            let mut scalars =
+                vec![("max |u| (m)".into(), Scalar::Num(umax)), ("max von Mises (Pa)".into(), Scalar::Num(vmax))];
+            let mut dofs_total = n;
+            if gen.is_some() {
+                scalars.push(("eps_z".into(), Scalar::Num(eps_z)));
+                dofs_total += 1;
+            }
             let (diagnostics, error_budget) = diag.finish();
             Ok(SolveResult {
                 order: order as u8,
                 dim: d as u8,
                 solutions: vec![Solution { label: "static".into(), fields, cell_fields, ..Default::default() }],
-                scalars: vec![
-                    ("max |u| (m)".into(), Scalar::Num(umax)),
-                    ("max von Mises (Pa)".into(), Scalar::Num(vmax)),
-                ],
+                scalars,
                 log,
                 seconds: t0.elapsed().as_secs_f64(),
-                dofs: n,
+                dofs: dofs_total,
                 diagnostics: Some(diagnostics),
                 error_budget: Some(error_budget),
                 ..Default::default()
             })
         }
         Study::Eigenfrequency { n_modes, f_search } => {
+            if spec.plane == Plane::Generalized && D != 2 {
+                return Err("unsupported: plane = 'generalized' is only supported on 2D meshes".into());
+            }
             let mut k = k;
             let mut prestress_vm: Option<f64> = None;
+            let mut prestress_mats: Option<(Csr, Csr)> = None;
             if spec.prestress {
                 let sigma_res: Vec<M3> =
                     mixed_cell_tensor(&spec.materials, mixed, TensorKind::ResidualStress, Some(0.0))?
                         .iter()
                         .map(|s| femcore::section::plane_tensor(s, d))
                         .collect();
-                let has_load = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Load(_)));
+                let has_load = spec.bcs.iter().any(|b| b.kind.is_load());
                 let has_thermal = spec.thermal.is_some();
                 let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
                 let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
@@ -5006,10 +5981,14 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     thk,
                     &spec.inactive,
                 );
+                let k_el = k.clone();
                 k = k.add_scaled(&k_sigma, 1.0);
+                prestress_mats = Some((k_el, k_sigma));
                 prestress_vm = Some(vm_max);
                 lap(tl, "geometric stiffness K_sigma");
             }
+            let pm_ref = prestress_mats.as_ref().map(|(ke, ks)| (ke, ks));
+            let m1_l2 = assemble_unit_l2_mass_mixed(mixed, &dof_map, &spec.inactive, None);
             let rho = mixed_cell_rho(&spec.materials, mixed, &spec.inactive)?;
             let rho_t: Vec<f64> = rho.iter().map(|r| r * if d == 2 { thk } else { 1.0 }).collect();
             let m1 = assemble_mass_mixed(mixed, &dof_map, &rho_t);
@@ -5027,6 +6006,8 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     *n_modes,
                     *f_search,
                     prestress_vm,
+                    Some(&m1_l2),
+                    pm_ref,
                     t0,
                 );
             }
@@ -5061,6 +6042,8 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     *n_modes,
                     *f_search,
                     prestress_vm,
+                    Some(&m1_l2),
+                    pm_ref,
                     t0,
                 );
             }
@@ -5114,6 +6097,8 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     solver_kind,
                     eig_note.as_deref(),
                     prestress_vm,
+                    Some(&m1_l2),
+                    pm_ref,
                     t0,
                     |u| complex_mode_fields_mixed(mixed, &dof_map, order, u),
                 )? {
@@ -5134,6 +6119,8 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     *n_modes,
                     *f_search,
                     prestress_vm,
+                    Some(&m1_l2),
+                    pm_ref,
                     t0,
                 );
             }
@@ -5180,6 +6167,16 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     format!("f{} (Hz)", j + 1),
                     Scalar::Num(freq),
                 );
+                push_directional_shares_real(&m1_l2, d, n1, &u, &mut scalars, &mut mode_scalars, j);
+                if let Some((k_el, k_sigma)) = pm_ref {
+                    push_prestress_energy_scalars(
+                        &mut scalars,
+                        &mut mode_scalars,
+                        j,
+                        quad_energy_real(k_el, &u),
+                        quad_energy_real(k_sigma, &u),
+                    );
+                }
             }
             let mut log = Vec::new();
             if solver_kind != "lobpcg_amg" && pairs.dim > 0 {
@@ -5262,6 +6259,9 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
     let k = assemble_solid(mesh, &st.c6, order, spec.plane, thk);
     lap(tl, "stiffness assembly");
     match &spec.study {
+        Study::AxisymmetricStatic => {
+            Err("the axisymmetric_static study is solved by axisym::solve_axisymmetric_static".into())
+        }
         Study::AxisymmetricEigenfrequency { .. } => {
             Err("the axisymmetric study is solved by cross_section::solve_axisymmetric".into())
         }
@@ -5269,37 +6269,76 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             Err("the waveguide modes study is solved by cross_section::solve_waveguide_modes".into())
         }
         Study::Static => {
+            if spec.plane == Plane::Generalized && D != 2 {
+                return Err("unsupported: plane = 'generalized' is only supported on 2D meshes".into());
+            }
+            if spec.rigid_body_removal && spec.has_infinite_elements() {
+                return Err("rigid_body_removal cannot be used with infinite_element domains".into());
+            }
             let asm = assemble_static_with_source::<D, S>(mesh, spec, &st, k, source)?;
             lap(tl, "loads");
-            let (u, note, diag) = solve_static_checked(mesh, spec, &st, &asm)?;
+            let gen = if spec.plane == Plane::Generalized {
+                Some(assemble_gen_plane_strain_simplex(mesh, spec, &st, asm.thermal.as_ref())?)
+            } else {
+                None
+            };
+            let rbr = if spec.rigid_body_removal { Some(assemble_rbr_simplex(mesh, spec)?) } else { None };
+            let untouched_set: BTreeSet<usize> = if rbr.is_some() {
+                untouched_dofs(mesh, order, d, &spec.inactive).into_iter().collect()
+            } else {
+                BTreeSet::new()
+            };
+            let (u, eps_z, note, diag) = if gen.is_some() || rbr.is_some() {
+                solve_static_augmented(spec, &st, &asm, gen.as_ref(), rbr.as_ref().map(|r| (r, &untouched_set)))?
+            } else {
+                let (u, note, diag) = solve_static_checked(mesh, spec, &st, &asm)?;
+                (u, 0.0, note, diag)
+            };
             lap(tl, "linear solve");
-            let (fields, cell_fields) =
-                fields_of(mesh, &u, order, &st, spec.plane, asm.thermal.as_ref(), true, spec.compute_cell_fields);
+            let (fields, cell_fields) = fields_of_with_eps_z(
+                mesh,
+                &u,
+                order,
+                &st,
+                spec.plane,
+                eps_z,
+                asm.thermal.as_ref(),
+                true,
+                spec.compute_cell_fields,
+            );
             lap(tl, "fields (gradients, stress, averaging)");
             let unorm = |i: usize| (0..d).map(|k| u[k * n1 + i] * u[k * n1 + i]).sum::<f64>().sqrt();
             let umax = (0..n1).map(unorm).fold(0.0, f64::max);
             let vmax =
                 fields.iter().find(|f| f.name == "von Mises").unwrap().values.iter().cloned().fold(0.0, f64::max);
+            let mut scalars =
+                vec![("max |u| (m)".into(), Scalar::Num(umax)), ("max von Mises (Pa)".into(), Scalar::Num(vmax))];
+            let mut dofs_total = n;
+            if gen.is_some() {
+                scalars.push(("eps_z".into(), Scalar::Num(eps_z)));
+                dofs_total += 1;
+            }
             let (diagnostics, error_budget) = diag.finish();
             Ok(SolveResult {
                 order: order as u8,
                 dim: d as u8,
                 solutions: vec![Solution { label: "static".into(), fields, cell_fields, ..Default::default() }],
-                scalars: vec![
-                    ("max |u| (m)".into(), Scalar::Num(umax)),
-                    ("max von Mises (Pa)".into(), Scalar::Num(vmax)),
-                ],
+                scalars,
                 log: note.into_iter().collect(),
                 seconds: t0.elapsed().as_secs_f64(),
-                dofs: n,
+                dofs: dofs_total,
                 diagnostics: Some(diagnostics),
                 error_budget: Some(error_budget),
                 ..Default::default()
             })
         }
         Study::Eigenfrequency { n_modes, f_search } => {
+            if spec.plane == Plane::Generalized && D != 2 {
+                return Err("unsupported: plane = 'generalized' is only supported on 2D meshes".into());
+            }
             let mut k = k;
             let mut prestress_vm: Option<f64> = None;
+            let mut prestress_mats: Option<(Csr, Csr)> = None;
             if spec.prestress {
                 let sigma_res: Vec<M3> = spec
                     .materials
@@ -5307,7 +6346,7 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     .iter()
                     .map(|s| femcore::section::plane_tensor(s, d))
                     .collect();
-                let has_load = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Load(_)));
+                let has_load = spec.bcs.iter().any(|b| b.kind.is_load());
                 let has_thermal = spec.thermal.is_some();
                 let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
                 let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
@@ -5336,10 +6375,14 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     thk,
                     &spec.inactive,
                 );
+                let k_el = k.clone();
                 k = k.add_scaled(&k_sigma, 1.0);
+                prestress_mats = Some((k_el, k_sigma));
                 prestress_vm = Some(vm_max);
                 lap(tl, "geometric stiffness K_sigma");
             }
+            let pm_ref = prestress_mats.as_ref().map(|(ke, ks)| (ke, ks));
+            let m1_l2 = assemble_unit_l2_mass_simplex(mesh, order, &spec.inactive, None);
             let rho = cell_rho(&spec.materials, mesh, &spec.inactive)?;
             let rho_t: Vec<f64> = rho.iter().map(|r| r * if d == 2 { thk } else { 1.0 }).collect();
             let m1 = assemble_mass(mesh, order, &rho_t);
@@ -5355,6 +6398,8 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     *n_modes,
                     *f_search,
                     prestress_vm,
+                    Some(&m1_l2),
+                    pm_ref,
                     t0,
                 );
             }
@@ -5387,6 +6432,8 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     *n_modes,
                     *f_search,
                     prestress_vm,
+                    Some(&m1_l2),
+                    pm_ref,
                     t0,
                 );
             }
@@ -5426,6 +6473,8 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     solver_kind,
                     eig_note.as_deref(),
                     prestress_vm,
+                    Some(&m1_l2),
+                    pm_ref,
                     t0,
                     |u| {
                         let (flds, cells) = complex_mode_fields(mesh, order, u);
@@ -5447,6 +6496,8 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     *n_modes,
                     *f_search,
                     prestress_vm,
+                    Some(&m1_l2),
+                    pm_ref,
                     t0,
                 );
             }
@@ -5481,6 +6532,16 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     format!("f{} (Hz)", j + 1),
                     Scalar::Num(freq),
                 );
+                push_directional_shares_real(&m1_l2, d, n1, &u, &mut scalars, &mut mode_scalars, j);
+                if let Some((k_el, k_sigma)) = pm_ref {
+                    push_prestress_energy_scalars(
+                        &mut scalars,
+                        &mut mode_scalars,
+                        j,
+                        quad_energy_real(k_el, &u),
+                        quad_energy_real(k_sigma, &u),
+                    );
+                }
             }
             let mut log = Vec::new();
             if solver_kind != "lobpcg_amg" && pairs.dim > 0 {

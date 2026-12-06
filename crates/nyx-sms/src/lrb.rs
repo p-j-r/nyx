@@ -530,6 +530,8 @@ pub fn solve_lrb_modes(asm: &LrbAssembly) -> Result<LrbSolve, String> {
 /// Stage 3: plot fields and per-cell complex displacement of every mode, the frequencies and signed Q.
 pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -> Result<SolveResult, String> {
     let (n, d) = (asm.n, asm.d);
+    let n1 = n / d;
+    let m1_l2 = crate::solid::assemble_unit_l2_mass_simplex(mesh, asm.order, &[], None);
     let (omegas, vecs, free) = (&solved.omegas, &solved.vectors, &asm.free);
     let (converged, dim) = (solved.converged, solved.dim);
     let mut order_idx: Vec<usize> = (0..omegas.len()).collect();
@@ -600,6 +602,7 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
                 Scalar::Num(q),
             );
         }
+        crate::solid::push_directional_shares(&m1_l2, d, n1, &u, &mut scalars, &mut mode_scalars, j);
     }
     let mut log = vec![format!(
         "low-reflecting boundaries: quadratic eigenproblem solved as a pencil of size {}, Krylov dimension {dim}{}",

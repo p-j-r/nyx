@@ -24,7 +24,7 @@
 //! elements on the same mesh.
 
 use crate::ibc::{
-    add_ibc_2d_waveguide, add_ibc_2d_waveguide_mixed, pec_edges_and_nodes_2d, pec_edges_and_nodes_2d_mixed,
+    add_ibc_2d_waveguide, add_ibc_2d_waveguide_mixed, pec_edges_and_nodes_2d, pec_edges_and_nodes_2d_mixed, MU0,
 };
 use crate::mixed_ops::{mixed_output_space, sample_mixed_cell_nodes, MixedCellMaterials};
 use crate::problem::{pec_edges_and_nodes_2d_with_symmetry, Problem, Study, SurfaceImpedanceBc, Symmetry};
@@ -33,7 +33,7 @@ use femcore::edge_mixed::{eval_cell_basis_2d, nedelec_nloc, NedEvalScratch, NedM
 use femcore::fem::*;
 use femcore::fem_mixed::{lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap};
 use femcore::fields::{local_bary, node_average, node_average_mixed, CellFields};
-use femcore::linalg::csr::{c, CCoo, Coo, RCsr as Csr};
+use femcore::linalg::csr::{c, CCoo, Coo, RCsr as Csr, C};
 use femcore::linalg::driver::eigs_general;
 use femcore::linalg::driver::EigOpts;
 use femcore::mesh::mixed::MixedDiscretisation;
@@ -345,8 +345,9 @@ pub fn mode_fields(mesh: &Discretisation, modes: &Modes, j: usize, freq: f64, or
     mode_fields_cells(mesh, modes, j, freq, order).0
 }
 
-/// Stage 3: `mode_fields` and, next to them, the components `Ex`, `Ez` (in the plane) and `Ey` (along the guide) at the
-/// local dofs of every cell, with the same scale and sign as the plot fields (whose node average they reproduce).
+/// Stage 3: `mode_fields` and, next to them, the components `Ex`, `Ez`, `Ey` (V/m a.u.) and `Hx`, `Hz`, `Hy` (A/m) at
+/// the local dofs of every cell, scaled consistently with `E` so `H = (i / (omega * mu0 * mu_r)) (curl E - i beta y_hat x E)`
+/// satisfies Faraday's law.
 pub fn mode_fields_cells(
     mesh: &Discretisation,
     modes: &Modes,
@@ -354,7 +355,19 @@ pub fn mode_fields_cells(
     freq: f64,
     order: usize,
 ) -> (Vec<Field>, CellFields) {
-    let k0 = 2.0 * std::f64::consts::PI * freq / C0;
+    mode_fields_cells_with_mu(mesh, modes, j, freq, order, None)
+}
+
+fn mode_fields_cells_with_mu(
+    mesh: &Discretisation,
+    modes: &Modes,
+    j: usize,
+    freq: f64,
+    order: usize,
+    mur: Option<&[f64]>,
+) -> (Vec<Field>, CellFields) {
+    let omega = (2.0 * std::f64::consts::PI * freq).max(1e-300);
+    let k0 = omega / C0;
     let (nc, nloc) = (mesh.n_cells(), mesh.nloc(order));
     let geo = geometry(mesh);
     let cd = cell_data(mesh, order);
@@ -364,35 +377,61 @@ pub fn mode_fields_cells(
     let mut curl = vec![0.0; nloc_e];
     let mut etx = vec![0.0; nc * nloc];
     let mut ety = vec![0.0; nc * nloc];
-    for c in 0..nc {
-        let g = tri_g(&geo, c);
+    let beta = (modes.neff[j].0 * k0, modes.neff[j].1 * k0);
+    let beta_c = c(beta.0, beta.1);
+    let mut hx_c = vec![c(0.0, 0.0); nc * nloc];
+    let mut hz_c = vec![c(0.0, 0.0); nc * nloc];
+    let mut hy_c = vec![c(0.0, 0.0); nc * nloc];
+    let mut pd = Vec::new();
+    for ci in 0..nc {
+        let g = tri_g(&geo, ci);
+        let gb = ci * 6;
+        mesh.cell_dofs(ci, order, &mut pd);
+        let mu_r = mur.map_or(1.0, |m| m[ci]);
+        let inv_om_mu = 1.0 / (omega * MU0 * mu_r);
         for (a, l) in lam.iter().enumerate() {
-            edge_basis(l, &g, &cd.sign[c], order, &mut w, &mut curl);
-            let (mut x, mut y) = (0.0, 0.0);
+            edge_basis(l, &g, &cd.sign[ci], order, &mut w, &mut curl);
+            let (_, dn) = shape(l, order);
+            let (mut x, mut y, mut curl_2d) = (0.0, 0.0, 0.0);
             for s in 0..nloc_e {
-                let coef = modes.et[j][cd.gdofs[c][s]];
+                let coef = modes.et[j][cd.gdofs[ci][s]];
                 x += coef * w[s][0];
                 y += coef * w[s][1];
+                curl_2d += coef * curl[s];
             }
-            etx[c * nloc + a] = x;
-            ety[c * nloc + a] = y;
+            let (mut dphi_dx, mut dphi_dz) = (0.0, 0.0);
+            for b_i in 0..pd.len() {
+                let pf = modes.phi[j][pd[b_i]];
+                let mut gx = 0.0;
+                let mut gz = 0.0;
+                for k in 0..3 {
+                    gx += dn[b_i * 3 + k] * geo.g[gb + k * 2];
+                    gz += dn[b_i * 3 + k] * geo.g[gb + k * 2 + 1];
+                }
+                dphi_dx += pf * gx;
+                dphi_dz += pf * gz;
+            }
+            let idx = ci * nloc + a;
+            etx[idx] = x;
+            ety[idx] = y;
+            hx_c[idx] = beta_c * c(y + dphi_dz, 0.0) * inv_om_mu;
+            hz_c[idx] = -beta_c * c(x + dphi_dx, 0.0) * inv_om_mu;
+            hy_c[idx] = c(0.0, -curl_2d * inv_om_mu);
         }
     }
     // Ez = j beta phi: signed amplitude along +y for propagating modes (negative beta flips Ey),
     // or |beta| phi for evanescent modes
-    let beta = (modes.neff[j].0 * k0, modes.neff[j].1 * k0);
     let ez_scale = if beta.0 != 0.0 { beta.0 } else { beta.1 };
     let ezs: Vec<f64> = modes.phi[j].iter().map(|p| ez_scale * p).collect(); // signed profile of Ez up to a phase
     let n = mesh.n_dofs(order);
     let ez_nodal_signed = ezs;
-    let mut pd = Vec::new();
     let mut etn_c = vec![0.0; nc * nloc];
     let mut ezn_c = vec![0.0; nc * nloc];
-    for c in 0..nc {
-        mesh.cell_dofs(c, order, &mut pd);
+    for c_i in 0..nc {
+        mesh.cell_dofs(c_i, order, &mut pd);
         for a in 0..nloc {
-            etn_c[c * nloc + a] = etx[c * nloc + a].hypot(ety[c * nloc + a]);
-            ezn_c[c * nloc + a] = ez_nodal_signed[pd[a]].abs();
+            etn_c[c_i * nloc + a] = etx[c_i * nloc + a].hypot(ety[c_i * nloc + a]);
+            ezn_c[c_i * nloc + a] = ez_nodal_signed[pd[a]].abs();
         }
     }
     let etn = node_average(mesh, &etn_c, 1, order);
@@ -406,26 +445,63 @@ pub fn mode_fields_cells(
     let big = etxn.iter().chain(etyn.iter()).cloned().fold(0.0f64, |m, x| if x.abs() > m.abs() { x } else { m });
     let sg = if big < 0.0 { -1.0 } else { 1.0 };
     let f = |name: &str, v: Vec<f64>| Field::scalar(name, "a.u.", v);
+    let fh = |name: &str, v: Vec<f64>| Field::scalar(name, "A/m", v);
     let (lat, nor, prop) = (local_component(0), local_component(1), local_component(2));
     let mut cells = CellFields::new(mesh, order);
     let ez_cell: Vec<f64> = (0..nc)
-        .flat_map(|c| {
-            let mut pd = Vec::new();
-            mesh.cell_dofs(c, order, &mut pd);
-            pd.into_iter().take(nloc).map(|d| ez_nodal_signed[d] * s * sg * prop.1).collect::<Vec<_>>()
+        .flat_map(|c_i| {
+            let mut pd_loc = Vec::new();
+            mesh.cell_dofs(c_i, order, &mut pd_loc);
+            pd_loc.into_iter().take(nloc).map(|d| ez_nodal_signed[d] * s * sg * prop.1).collect::<Vec<_>>()
         })
         .collect();
     cells.push_real(format!("E{}", lat.0), "a.u.", etx.iter().map(|x| x * s * sg * lat.1).collect());
     cells.push_real(format!("E{}", nor.0), "a.u.", ety.iter().map(|x| x * s * sg * nor.1).collect());
     cells.push_real(format!("E{}", prop.0), "a.u.", ez_cell);
-    let fields = vec![
+    let hmag_c: Vec<f64> =
+        (0..nc * nloc).map(|i| (hx_c[i].norm_sqr() + hy_c[i].norm_sqr() + hz_c[i].norm_sqr()).sqrt()).collect();
+    let hmag_n = sc(&node_average(mesh, &hmag_c, 1, order));
+    let mut fields = vec![
         f("|E|", sc(&tot)),
         f("|Exz|", sc(&etn)),
         f(&format!("|E{}|", prop.0), sc(&ezn)),
         f(&format!("E{}", prop.0), ez_nodal_signed.iter().map(|x| x * s * sg * prop.1).collect()),
         f(&format!("E{}", lat.0), etxn.iter().map(|x| x * s * sg * lat.1).collect()),
         f(&format!("E{}", nor.0), etyn.iter().map(|x| x * s * sg * nor.1).collect()),
+        fh("|H|", hmag_n),
     ];
+    if beta.1 == 0.0 {
+        // Real propagating waveguide solver: keep `cell_fields` strictly real (`im = []`, HDF5 `R = 1`)
+        // by storing longitudinal `Hy` in its signed real quadrature amplitude, mirroring `Ey`.
+        let mut push_h_real = |comp: (&str, f64), arr: &[C], use_im: bool| -> Vec<f64> {
+            let factor = s * sg * comp.1;
+            let vals: Vec<f64> = arr.iter().map(|z| (if use_im { z.im } else { z.re }) * factor).collect();
+            let avg = node_average(mesh, &vals, 1, order);
+            cells.push_real(format!("H{}", comp.0), "A/m", vals);
+            avg
+        };
+        let hx_v = push_h_real(lat, &hx_c, false);
+        let hz_v = push_h_real(nor, &hz_c, false);
+        let hy_v = push_h_real(prop, &hy_c, true);
+        fields.push(fh(&format!("H{}", lat.0), hx_v));
+        fields.push(fh(&format!("H{}", prop.0), hy_v));
+        fields.push(fh(&format!("H{}", nor.0), hz_v));
+    } else {
+        let mut push_h_comp = |comp: (&str, f64), arr: &[C]| -> Vec<f64> {
+            let factor = s * sg * comp.1;
+            let scaled_re: Vec<f64> = arr.iter().map(|z| z.re * factor).collect();
+            let scaled_im: Vec<f64> = arr.iter().map(|z| z.im * factor).collect();
+            let avg_re = node_average(mesh, &scaled_re, 1, order);
+            cells.push_complex(format!("H{}", comp.0), "A/m", scaled_re, scaled_im);
+            avg_re
+        };
+        let re_hx = push_h_comp(lat, &hx_c);
+        let re_hz = push_h_comp(nor, &hz_c);
+        let re_hy = push_h_comp(prop, &hy_c);
+        fields.push(fh(&format!("Re H{}", lat.0), re_hx));
+        fields.push(fh(&format!("Re H{}", prop.0), re_hy));
+        fields.push(fh(&format!("Re H{}", nor.0), re_hz));
+    }
     (fields, cells)
 }
 
@@ -445,7 +521,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
         || problem.materials.is_non_symmetric()
         || problem.materials.has_tensor(TensorKind::Permeability)
         || problem.materials.has_tensor(TensorKind::PermeabilityIm)
-        || problem.surface_impedance.iter().any(|b| b.r_s > 0.0)
+        || problem.surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy)
         || !problem.sheet_2d.is_empty()
     {
         return crate::modes_complex::solve_waveguide_complex(mesh, problem);
@@ -513,7 +589,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
     for j in 0..modes.neff.len() {
         let (re, im) = modes.neff[j];
         let txt = if im.abs() > 1e-9 * re.abs().max(1.0) { format!("{re:.6} {im:+.4}i") } else { format!("{re:.6}") };
-        let (fields, cell_fields) = mode_fields_cells(mesh, &modes, j, freq, problem.order);
+        let (fields, cell_fields) = mode_fields_cells_with_mu(mesh, &modes, j, freq, problem.order, Some(&mur));
         solutions.push(Solution {
             label: format!("mode {}: neff = {txt}", j + 1),
             fields,
@@ -580,7 +656,7 @@ pub fn solve_waveguide_mixed(
         || problem.materials.is_non_symmetric()
         || problem.materials.has_tensor(TensorKind::Permeability)
         || problem.materials.has_tensor(TensorKind::PermeabilityIm)
-        || problem.surface_impedance.iter().any(|b| b.r_s > 0.0)
+        || problem.surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy)
         || !problem.sheet_2d.is_empty()
     {
         return crate::modes_complex::solve_waveguide_complex_mixed(mesh, mixed, problem);
@@ -644,7 +720,8 @@ pub fn solve_waveguide_mixed(
     for j in 0..modes.neff.len() {
         let (re, im) = modes.neff[j];
         let txt = if im.abs() > 1e-9 * re.abs().max(1.0) { format!("{re:.6} {im:+.4}i") } else { format!("{re:.6}") };
-        let (fields, cell_fields) = mode_fields_cells_mixed(mixed, &ned, &phi_map, &modes, j, freq, problem.order);
+        let (fields, cell_fields) =
+            mode_fields_cells_mixed(mixed, &ned, &phi_map, &mur_phys, &modes, j, freq, problem.order);
         solutions.push(Solution {
             label: format!("mode {}: neff = {txt}", j + 1),
             fields,
@@ -824,14 +901,17 @@ fn mode_fields_cells_mixed(
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
     phi_map: &MixedLagrangeDofMap,
+    mur_phys: &[f64],
     modes: &Modes,
     j: usize,
     freq: f64,
     order: usize,
 ) -> (Vec<Field>, CellFields) {
     let space = mixed_output_space(order);
-    let k0 = 2.0 * std::f64::consts::PI * freq / C0;
+    let omega = (2.0 * std::f64::consts::PI * freq).max(1e-300);
+    let k0 = omega / C0;
     let beta = (modes.neff[j].0 * k0, modes.neff[j].1 * k0);
+    let beta_c = c(beta.0, beta.1);
     let ez_scale = if beta.0 != 0.0 { beta.0 } else { beta.1 };
     let mut scratch = NedEvalScratch::new();
     let mut w = Vec::new();
@@ -839,28 +919,38 @@ fn mode_fields_cells_mixed(
     let mut nv_s = Vec::new();
     let mut dxi_s = Vec::new();
 
-    let (_, sampled) = sample_mixed_cell_nodes(mixed, space, [f64::NAN; 3], |mc, iso, refs, dst| {
+    let (_, sampled) = sample_mixed_cell_nodes(mixed, space, [[c(f64::NAN, f64::NAN); 3]; 2], |mc, iso, refs, dst| {
         let cdofs = ned.cell_dofs(mc);
         let pd = phi_map.cell_dofs(mc);
+        let inv_om_mu = 1.0 / (omega * MU0 * mur_phys[mc]);
         for (loc_i, xi) in refs.iter().enumerate() {
-            eval_cell_basis_2d(mixed, ned, mc, iso, xi, &mut scratch, &mut w, &mut curl);
+            let jac = eval_cell_basis_2d(mixed, ned, mc, iso, xi, &mut scratch, &mut w, &mut curl);
             lagrange_shape_into(iso.cell_type, phi_map.space, xi, &mut nv_s, &mut dxi_s);
-            let (mut x, mut y, mut pval) = (0.0, 0.0, 0.0);
+            let (mut x, mut y, mut curl_2d) = (0.0, 0.0, 0.0);
             for (s, &gd) in cdofs.iter().enumerate() {
                 let cf = modes.et[j][gd];
                 x += cf * w[s][0];
                 y += cf * w[s][1];
+                curl_2d += cf * curl[s];
             }
+            let (mut pval, mut dphi_dx, mut dphi_dz) = (0.0, 0.0, 0.0);
             for (a, &gp) in pd.iter().enumerate() {
-                pval += modes.phi[j][gp] * nv_s[a];
+                let pf = modes.phi[j][gp];
+                pval += pf * nv_s[a];
+                let g3 = jac.map_grad(dxi_s[a]);
+                dphi_dx += pf * g3[0];
+                dphi_dz += pf * g3[1];
             }
-            dst[loc_i] = [x, y, ez_scale * pval];
+            let hx = beta_c * c(y + dphi_dz, 0.0) * inv_om_mu;
+            let hz = -beta_c * c(x + dphi_dx, 0.0) * inv_om_mu;
+            let hy = c(0.0, -curl_2d * inv_om_mu);
+            dst[loc_i] = [[c(x, 0.0), c(y, 0.0), c(ez_scale * pval, 0.0)], [hx, hz, hy]];
         }
     });
 
-    let etx: Vec<f64> = sampled.iter().map(|v| v[0]).collect();
-    let ety: Vec<f64> = sampled.iter().map(|v| v[1]).collect();
-    let ez_cell_raw: Vec<f64> = sampled.iter().map(|v| v[2]).collect();
+    let etx: Vec<f64> = sampled.iter().map(|v| v[0][0].re).collect();
+    let ety: Vec<f64> = sampled.iter().map(|v| v[0][1].re).collect();
+    let ez_cell_raw: Vec<f64> = sampled.iter().map(|v| v[0][2].re).collect();
     let etn_c: Vec<f64> =
         (0..etx.len()).map(|i| if etx[i].is_finite() { etx[i].hypot(ety[i]) } else { f64::NAN }).collect();
     let ezn_c: Vec<f64> = ez_cell_raw.iter().map(|&v| if v.is_finite() { v.abs() } else { f64::NAN }).collect();
@@ -878,18 +968,75 @@ fn mode_fields_cells_mixed(
     let big = etxn.iter().chain(etyn.iter()).copied().fold(0.0f64, |m, x| if x.abs() > m.abs() { x } else { m });
     let sg = if big < 0.0 { -1.0 } else { 1.0 };
     let f = |name: &str, v: Vec<f64>| Field::scalar(name, "a.u.", v);
+    let fh = |name: &str, v: Vec<f64>| Field::scalar(name, "A/m", v);
     let (lat, nor, prop) = (local_component(0), local_component(1), local_component(2));
     let mut cells = CellFields::new_mixed(mixed, order);
     cells.push_real(format!("E{}", lat.0), "a.u.", etx.iter().map(|x| x * s * sg * lat.1).collect());
     cells.push_real(format!("E{}", nor.0), "a.u.", ety.iter().map(|x| x * s * sg * nor.1).collect());
     cells.push_real(format!("E{}", prop.0), "a.u.", ez_cell_raw.iter().map(|x| x * s * sg * prop.1).collect());
-    let fields = vec![
+
+    let hmag_c: Vec<f64> = sampled
+        .iter()
+        .map(|v| {
+            let h = v[1];
+            if h[0].is_finite() {
+                (h[0].norm_sqr() + h[1].norm_sqr() + h[2].norm_sqr()).sqrt()
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+    let hmag_n = sc(&node_average_mixed(mixed, &hmag_c, 1, space));
+    let mut fields = vec![
         f("|E|", sc(&tot)),
         f("|Exz|", sc(&etn)),
         f(&format!("|E{}|", prop.0), sc(&ezn)),
         f(&format!("E{}", prop.0), ez_nodal_signed.iter().map(|x| x * s * sg * prop.1).collect()),
         f(&format!("E{}", lat.0), etxn.iter().map(|x| x * s * sg * lat.1).collect()),
         f(&format!("E{}", nor.0), etyn.iter().map(|x| x * s * sg * nor.1).collect()),
+        fh("|H|", hmag_n),
     ];
+    if beta.1 == 0.0 {
+        let mut push_h_real = |comp: (&str, f64), k: usize, use_im: bool| -> Vec<f64> {
+            let factor = s * sg * comp.1;
+            let vals: Vec<f64> = sampled
+                .iter()
+                .map(|v| {
+                    let cval = if use_im { v[1][k].im } else { v[1][k].re };
+                    if cval.is_finite() {
+                        cval * factor
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect();
+            let avg = node_average_mixed(mixed, &vals, 1, space);
+            cells.push_real(format!("H{}", comp.0), "A/m", vals);
+            avg
+        };
+        let hx_v = push_h_real(lat, 0, false);
+        let hz_v = push_h_real(nor, 1, false);
+        let hy_v = push_h_real(prop, 2, true);
+        fields.push(fh(&format!("H{}", lat.0), hx_v));
+        fields.push(fh(&format!("H{}", prop.0), hy_v));
+        fields.push(fh(&format!("H{}", nor.0), hz_v));
+    } else {
+        let mut push_h_comp = |comp: (&str, f64), k: usize| -> Vec<f64> {
+            let factor = s * sg * comp.1;
+            let scaled_re: Vec<f64> =
+                sampled.iter().map(|v| if v[1][k].is_finite() { v[1][k].re * factor } else { f64::NAN }).collect();
+            let scaled_im: Vec<f64> =
+                sampled.iter().map(|v| if v[1][k].is_finite() { v[1][k].im * factor } else { f64::NAN }).collect();
+            let avg_re = node_average_mixed(mixed, &scaled_re, 1, space);
+            cells.push_complex(format!("H{}", comp.0), "A/m", scaled_re, scaled_im);
+            avg_re
+        };
+        let re_hx = push_h_comp(lat, 0);
+        let re_hz = push_h_comp(nor, 1);
+        let re_hy = push_h_comp(prop, 2);
+        fields.push(fh(&format!("Re H{}", lat.0), re_hx));
+        fields.push(fh(&format!("Re H{}", prop.0), re_hy));
+        fields.push(fh(&format!("Re H{}", nor.0), re_hz));
+    }
     (fields, cells)
 }

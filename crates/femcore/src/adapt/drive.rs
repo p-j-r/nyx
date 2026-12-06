@@ -242,7 +242,7 @@ pub fn adapt2_with<G: Geometry2>(
     w.check()
         .map_err(|e| format!("internal error after adaptation: {e}"))?;
     let (out, metrics) = w.to_mesh();
-    out.check()
+    out.check_with_sheets(&opt.topo.interior_sheet_labels)
         .map_err(|e| format!("adapted mesh invalid: {e}"))?;
     Ok(Adapted {
         mesh: out,

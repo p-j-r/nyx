@@ -4,7 +4,7 @@
 
 use super::dag::{dot_n, dot_n_complex, BatchSum, ConfinementBatch, DomainMap, FastLeaf, FlatDag, Region, Sum};
 use super::{cell_vol_simplex, interp, invalid, Face, Kind, Prep, SideSpec, BLOCK};
-use femcore::fem::{facet_rule, quad_rule, shape, RefElement};
+use femcore::fem::{facet_rule, facet_rule_degree, quad_rule, shape, RefElement};
 use femcore::fem_mixed::{
     eval_facet_jacobian_verts, facet_rule_mixed, facet_vertices_to_cell_ref, lagrange_nloc, lagrange_ref_nodes,
     lagrange_shape_into, quad_rules_mixed_table, IsoparametricCell,
@@ -192,9 +192,62 @@ impl Prep {
         self.leaves.iter().map(|l| l.complex).collect()
     }
 
-    /// Precomputes mixed degree-4 shape function tables `[cell_type.code()][q][a]` for `self.space`.
-    fn mixed_quad_shapes(&self) -> ([femcore::fem_mixed::MixedQuadRule; 5], [Vec<Vec<f64>>; 5]) {
-        let rules = quad_rules_mixed_table(4);
+    pub(super) fn has_transferred_leaf(&self) -> bool {
+        self.leaves.iter().any(|l| matches!(l.kind, Kind::Transferred { .. }))
+    }
+
+    pub(super) fn vol_quad_degree(&self, trees: &[Tree], revolution: bool) -> usize {
+        if self.mesh.dim != 2 || self.has_transferred_leaf() {
+            return 4;
+        }
+        let extra = usize::from(revolution);
+        let mut deg = 4usize;
+        for t in trees {
+            match super::extremum::expr_poly_degree(t, self).map(|d| d + extra) {
+                Some(d) if d <= 4 => {}
+                Some(d) if d <= 6 => deg = deg.max(6),
+                Some(_) => return 8,
+                None => {
+                    if revolution {
+                        return 8;
+                    }
+                }
+            }
+        }
+        deg
+    }
+
+    pub(super) fn facet_quad_degree(&self, trees: &[Tree], revolution: bool) -> usize {
+        if self.mesh.dim != 2 || self.has_transferred_leaf() {
+            return 4;
+        }
+        let extra = usize::from(revolution);
+        let mut max_d = 0usize;
+        let mut non_poly_rev = false;
+        for t in trees {
+            match super::extremum::expr_poly_degree(t, self).map(|d| d + extra) {
+                Some(d) => max_d = max_d.max(d),
+                None => {
+                    if revolution {
+                        non_poly_rev = true;
+                    }
+                }
+            }
+        }
+        if non_poly_rev || max_d > 8 {
+            9
+        } else if max_d > 6 {
+            8
+        } else if max_d > 4 {
+            6
+        } else {
+            4
+        }
+    }
+
+    /// Precomputes mixed shape function tables `[cell_type.code()][q][a]` for `self.space` at `degree`.
+    fn mixed_quad_shapes(&self, degree: usize) -> ([femcore::fem_mixed::MixedQuadRule; 5], [Vec<Vec<f64>>; 5]) {
+        let rules = quad_rules_mixed_table(degree);
         let mut sh = Vec::with_capacity(27);
         let mut dxi = Vec::with_capacity(27);
         let mut shape_table: [Vec<Vec<f64>>; 5] = [vec![], vec![], vec![], vec![], vec![]];
@@ -210,7 +263,7 @@ impl Prep {
         (rules, shape_table)
     }
 
-    /// `sum over the region of tree dV` (reproducing straight-simplex degree-4 quadrature bits identically).
+    /// `sum over the region of tree dV` (reproducing straight-simplex degree-4 quadrature bits identically when `deg <= 4`).
     pub(super) fn integrate(&self, tree: &Tree, region: &Region, revolution: bool) -> Result<Sum, Error> {
         self.reject_normal()?;
         let dim = self.mesh.dim;
@@ -218,9 +271,10 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         femcore::par::threads();
-        let el = RefElement::new(dim, self.order, 4);
-        let quad = quad_rule(dim, 4);
-        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes();
+        let qdeg = self.vol_quad_degree(std::slice::from_ref(tree), revolution);
+        let el = RefElement::new(dim, self.order, qdeg);
+        let quad = quad_rule(dim, qdeg);
+        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes(qdeg);
         let nloc = self.nloc;
         let nb = self.mesh.n_cells().div_ceil(BLOCK);
         let block = |b: usize| -> Sum {
@@ -228,8 +282,10 @@ impl Prep {
             let mut loc = vec![C::new(0.0, 0.0); self.leaves.len() * nloc];
             let mut work = Vec::with_capacity(self.leaves.len());
             let (mut sn, mut sdn) = (Vec::with_capacity(27), Vec::with_capacity(27));
-            for c in b * BLOCK..((b + 1) * BLOCK).min(self.mesh.n_cells()) {
-                if !region.mask[c] {
+            for (c, &in_reg) in
+                region.mask.iter().enumerate().take(((b + 1) * BLOCK).min(self.mesh.n_cells())).skip(b * BLOCK)
+            {
+                if !in_reg {
                     continue;
                 }
                 self.gather(c, &mut loc);
@@ -388,9 +444,10 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         let nthreads = femcore::par::threads();
-        let el = RefElement::new(dim, self.order, 4);
-        let quad = quad_rule(dim, 4);
-        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes();
+        let qdeg = self.vol_quad_degree(trees, revolution);
+        let el = RefElement::new(dim, self.order, qdeg);
+        let quad = quad_rule(dim, qdeg);
+        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes(qdeg);
         let nloc = self.nloc;
         let n_trees = trees.len();
         let n_doms = dom_map.map_or(0, |m| m.names.len());
@@ -407,8 +464,10 @@ impl Prep {
             let mut work = vec![C::new(0.0, 0.0); work_len];
             let mut cell_acc = vec![(0.0, 0.0); n_trees];
             let (mut sn, mut sdn) = (Vec::with_capacity(27), Vec::with_capacity(27));
-            for c in b * BLOCK..((b + 1) * BLOCK).min(self.mesh.n_cells()) {
-                if !region.mask[c] {
+            for (c, &in_reg) in
+                region.mask.iter().enumerate().take(((b + 1) * BLOCK).min(self.mesh.n_cells())).skip(b * BLOCK)
+            {
+                if !in_reg {
                     continue;
                 }
                 if has_slow {
@@ -563,9 +622,10 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         let nthreads = femcore::par::threads();
-        let el = RefElement::new(dim, self.order, 4);
-        let quad = quad_rule(dim, 4);
-        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes();
+        let qdeg = self.vol_quad_degree(power_trees, revolution);
+        let el = RefElement::new(dim, self.order, qdeg);
+        let quad = quad_rule(dim, qdeg);
+        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes(qdeg);
         let nloc = self.nloc;
         let n_sols = power_trees.len();
         let n_regs = regions.len();
@@ -699,7 +759,7 @@ impl Prep {
         Ok(())
     }
 
-    fn cell_center(&self, c: usize) -> [f64; 3] {
+    pub(super) fn cell_center(&self, c: usize) -> [f64; 3] {
         let vs = self.mesh.cell(c);
         let mut center = [0.0; 3];
         for &v in vs {
@@ -923,7 +983,7 @@ impl Prep {
     }
 
     /// Evaluates boundary quadrature normal oriented out of `cell` at `x_q`.
-    fn orient_normal(&self, mut n_hat: [f64; 3], x_q: &[f64; 3], center: &[f64; 3]) -> [f64; 3] {
+    pub(super) fn orient_normal(&self, mut n_hat: [f64; 3], x_q: &[f64; 3], center: &[f64; 3]) -> [f64; 3] {
         let dim = self.mesh.dim;
         let toward: f64 = (0..dim).map(|k| n_hat[k] * (center[k] - x_q[k])).sum();
         if toward > 0.0 {
@@ -941,9 +1001,10 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         femcore::par::threads();
-        let simp_rule = facet_rule(dim - 1);
+        let qdeg = self.facet_quad_degree(std::slice::from_ref(tree), revolution);
+        let simp_rule = if qdeg <= 4 { facet_rule(dim - 1) } else { facet_rule_degree(dim - 1, qdeg) };
         let mixed_facet_rules = [
-            facet_rule_mixed(FacetType::Edge2, 4),
+            facet_rule_mixed(FacetType::Edge2, qdeg),
             facet_rule_mixed(FacetType::Tri3, 4),
             facet_rule_mixed(FacetType::Quad4, 4),
         ];
@@ -1046,9 +1107,10 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         femcore::par::threads();
-        let simp_rule = facet_rule(dim - 1);
+        let qdeg = self.facet_quad_degree(trees, revolution);
+        let simp_rule = if qdeg <= 4 { facet_rule(dim - 1) } else { facet_rule_degree(dim - 1, qdeg) };
         let mixed_facet_rules = [
-            facet_rule_mixed(FacetType::Edge2, 4),
+            facet_rule_mixed(FacetType::Edge2, qdeg),
             facet_rule_mixed(FacetType::Tri3, 4),
             facet_rule_mixed(FacetType::Quad4, 4),
         ];

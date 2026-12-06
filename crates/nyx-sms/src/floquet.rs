@@ -257,23 +257,6 @@ pub(crate) fn mixed_nodal_relations(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn solve_floquet(
-    mesh: &Discretisation,
-    spec: &Problem,
-    st: &Setup,
-    k: &Csr,
-    m: &Csr,
-    n_modes: usize,
-    f_search: f64,
-    t0: Instant,
-) -> Result<SolveResult, String> {
-    let asm = assemble_floquet(mesh, spec, st, k, m, n_modes, f_search)?;
-    let solved = solve_floquet_modes(&asm)?;
-    let r = floquet_fields(mesh, &asm, &solved)?;
-    Ok(SolveResult { seconds: t0.elapsed().as_secs_f64(), ..r })
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_floquet_with_loss(
     mesh: &Discretisation,
     spec: &Problem,
@@ -283,17 +266,19 @@ pub(crate) fn solve_floquet_with_loss(
     n_modes: usize,
     f_search: f64,
     prestress_vm: Option<f64>,
+    m1_l2: Option<&Csr>,
+    prestress_mats: Option<(&Csr, &Csr)>,
     t0: Instant,
 ) -> Result<SolveResult, String> {
     let eta_s = crate::solid::problem_cell_loss_factors(spec, &mesh.cell_labels);
     let eta6_raw = crate::solid::problem_cell_viscosity(spec, &mesh.cell_labels)?;
     let has_visc = crate::solid::has_any_viscosity(&eta6_raw);
     let has_sloss = crate::solid::has_any_loss(&eta_s);
-    if !has_visc && !has_sloss && prestress_vm.is_none() {
-        return solve_floquet(mesh, spec, st, k, m, n_modes, f_search, t0);
-    }
     if !has_visc && !has_sloss {
-        let mut r = solve_floquet(mesh, spec, st, k, m, n_modes, f_search, t0)?;
+        let asm = assemble_floquet(mesh, spec, st, k, m, n_modes, f_search)?;
+        let solved = solve_floquet_modes(&asm)?;
+        let mut r = floquet_fields_ex(mesh, &asm, &solved, m1_l2, prestress_mats)?;
+        r.seconds = t0.elapsed().as_secs_f64();
         if let Some(vm) = prestress_vm {
             r.scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm)));
         }
@@ -342,6 +327,8 @@ pub(crate) fn solve_floquet_with_loss(
             q.restarts,
             Some(&prefix),
             prestress_vm,
+            m1_l2,
+            prestress_mats,
             t0,
             |u| {
                 let (flds, cells) = crate::solid::complex_mode_fields(mesh, order, u);
@@ -396,6 +383,8 @@ pub(crate) fn solve_floquet_with_loss(
         pairs.restarts,
         Some(&prefix),
         prestress_vm,
+        m1_l2,
+        prestress_mats,
         t0,
         |u| {
             let (flds, cells) = crate::solid::complex_mode_fields(mesh, order, u);
@@ -418,6 +407,8 @@ pub(crate) fn solve_floquet_mixed_with_loss(
     n_modes: usize,
     f_search: f64,
     prestress_vm: Option<f64>,
+    m1_l2: Option<&Csr>,
+    prestress_mats: Option<(&Csr, &Csr)>,
     t0: Instant,
 ) -> Result<SolveResult, String> {
     let eta_s = crate::solid::problem_cell_loss_factors(spec, &mixed.cell_labels);
@@ -425,7 +416,20 @@ pub(crate) fn solve_floquet_mixed_with_loss(
     let has_visc = crate::solid::has_any_viscosity(&eta6_raw);
     let has_sloss = crate::solid::has_any_loss(&eta_s);
     if !has_visc && !has_sloss {
-        let mut r = solve_floquet_mixed(raw_mesh, mixed, dof_map, spec, &st.fixed, k, m, n_modes, f_search, t0)?;
+        let mut r = solve_floquet_mixed_ex(
+            raw_mesh,
+            mixed,
+            dof_map,
+            spec,
+            &st.fixed,
+            k,
+            m,
+            n_modes,
+            f_search,
+            m1_l2,
+            prestress_mats,
+            t0,
+        )?;
         if let Some(vm) = prestress_vm {
             r.scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm)));
         }
@@ -487,6 +491,8 @@ pub(crate) fn solve_floquet_mixed_with_loss(
             q.restarts,
             Some(&prefix),
             prestress_vm,
+            m1_l2,
+            prestress_mats,
             t0,
             |u| crate::solid::complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
         );
@@ -538,6 +544,8 @@ pub(crate) fn solve_floquet_mixed_with_loss(
         pairs.restarts,
         Some(&prefix),
         prestress_vm,
+        m1_l2,
+        prestress_mats,
         t0,
         |u| crate::solid::complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
     );
@@ -546,7 +554,25 @@ pub(crate) fn solve_floquet_mixed_with_loss(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn solve_floquet_mixed(
+    raw_mesh: &Mesh,
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    spec: &Problem,
+    fixed: &[usize],
+    k: &Csr,
+    m: &Csr,
+    n_modes: usize,
+    f_search: f64,
+    t0: Instant,
+) -> Result<SolveResult, String> {
+    let m1_l2 = crate::solid::assemble_unit_l2_mass_mixed(mixed, dof_map, &spec.inactive, None);
+    solve_floquet_mixed_ex(raw_mesh, mixed, dof_map, spec, fixed, k, m, n_modes, f_search, Some(&m1_l2), None, t0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_floquet_mixed_ex(
     _raw_mesh: &Mesh,
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
@@ -556,6 +582,8 @@ pub(crate) fn solve_floquet_mixed(
     m: &Csr,
     n_modes: usize,
     f_search: f64,
+    m1_l2: Option<&Csr>,
+    prestress_mats: Option<(&Csr, &Csr)>,
     t0: Instant,
 ) -> Result<SolveResult, String> {
     let d = mixed.dim;
@@ -624,6 +652,14 @@ pub(crate) fn solve_floquet_mixed(
             format!("f{} (Hz)", j + 1),
             Scalar::Num(freq),
         );
+        if let Some(m1) = m1_l2 {
+            crate::solid::push_directional_shares(m1, d, n1, &u, &mut scalars, &mut mode_scalars, j);
+        }
+        if let Some((k_el, k_sigma)) = prestress_mats {
+            let e_el = crate::solid::quad_energy_csr_complex(k_el, &u);
+            let e_geom = crate::solid::quad_energy_csr_complex(k_sigma, &u);
+            crate::solid::push_prestress_energy_scalars(&mut scalars, &mut mode_scalars, j, e_el, e_geom);
+        }
     }
     let kind_desc =
         if asm.real_km.is_some() { "real symmetric eigenproblem" } else { "complex Hermitian eigenproblem" };
@@ -850,8 +886,20 @@ pub fn floquet_fields(
     asm: &FloquetAssembly,
     solved: &FloquetSolve,
 ) -> Result<SolveResult, String> {
+    let m1_l2 = crate::solid::assemble_unit_l2_mass_simplex(mesh, asm.order, &[], None);
+    floquet_fields_ex(mesh, asm, solved, Some(&m1_l2), None)
+}
+
+fn floquet_fields_ex(
+    mesh: &Discretisation,
+    asm: &FloquetAssembly,
+    solved: &FloquetSolve,
+    m1_l2: Option<&Csr>,
+    prestress_mats: Option<(&Csr, &Csr)>,
+) -> Result<SolveResult, String> {
     let (order, n, nred) = (asm.order, asm.n, asm.nred);
     let d = mesh.dim;
+    let n1 = n / d;
     let mut solutions = vec![];
     let mut scalars = vec![];
     let mut mode_scalars = vec![];
@@ -874,6 +922,14 @@ pub fn floquet_fields(
             format!("f{} (Hz)", j + 1),
             Scalar::Num(freq),
         );
+        if let Some(m1) = m1_l2 {
+            crate::solid::push_directional_shares(m1, d, n1, &u, &mut scalars, &mut mode_scalars, j);
+        }
+        if let Some((k_el, k_sigma)) = prestress_mats {
+            let e_el = crate::solid::quad_energy_csr_complex(k_el, &u);
+            let e_geom = crate::solid::quad_energy_csr_complex(k_sigma, &u);
+            crate::solid::push_prestress_energy_scalars(&mut scalars, &mut mode_scalars, j, e_el, e_geom);
+        }
     }
     let kind_desc =
         if asm.real_km.is_some() { "real symmetric eigenproblem" } else { "complex Hermitian eigenproblem" };

@@ -185,8 +185,10 @@ pub fn names(list: &FeatureList) -> Result<Value, Error> {
         .map_err(|e| Error::invalid(format!("the geometry does not evaluate: {e}")))?;
     let labels = ev.label_map().map_err(|e| Error::invalid(format!("the geometry has no consistent names: {e}")))?;
     let mut boundaries: Vec<String> = labels.boundaries.iter().map(|b| b.name.clone()).collect();
-    for s in ev.complex().sheet_names() {
-        boundaries.push(format!("{s}:edge"));
+    if ev.complex().dim == 3 {
+        for s in ev.complex().sheet_names() {
+            boundaries.push(format!("{s}:edge"));
+        }
     }
     boundaries.sort_unstable();
     boundaries.dedup();

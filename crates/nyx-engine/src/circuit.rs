@@ -168,9 +168,35 @@ fn normalize_branch(obj: &mut Map<String, Value>, idx: usize) -> Result<(), Erro
                 obj.insert("harmonics".into(), Value::Array(scaled));
             }
         }
+        "resistor" => {
+            if obj.contains_key("r_ohm") && (obj.contains_key("r_kOhm") || obj.contains_key("r_MOhm")) {
+                return Err(Error::invalid(format!(
+                    "branches[{idx}]: specify either SI `r_ohm` or a unit suffix, not both"
+                )));
+            }
+            if obj.contains_key("r_kOhm") && obj.contains_key("r_MOhm") {
+                return Err(Error::invalid(format!("branches[{idx}]: multiple resistance aliases provided")));
+            }
+            if let Some(v) = obj.remove("r_kOhm") {
+                obj.insert("r_ohm".into(), json!(require_finite_pos(&v, "r_kOhm")? * 1.0e3));
+            } else if let Some(v) = obj.remove("r_MOhm") {
+                obj.insert("r_ohm".into(), json!(require_finite_pos(&v, "r_MOhm")? * 1.0e6));
+            } else if let Some(v) = obj.get("r_ohm") {
+                require_finite_pos(v, "r_ohm")?;
+            } else {
+                return Err(Error::invalid(format!("branches[{idx}]: resistor requires positive finite `r_ohm`")));
+            }
+        }
+        "port" => {
+            if let Some(v) = obj.get("z0_ohm") {
+                require_finite_pos(v, "z0_ohm")?;
+            } else {
+                return Err(Error::invalid(format!("branches[{idx}]: port requires positive finite `z0_ohm`")));
+            }
+        }
         other => {
             return Err(Error::invalid(format!(
-                "branches[{idx}] unknown type '{other}' (expected 'capacitor', 'inductor', or 'junction')"
+                "branches[{idx}] unknown type '{other}' (expected 'capacitor', 'inductor', 'junction', 'resistor', or 'port')"
             )));
         }
     }
@@ -283,6 +309,18 @@ fn parse_sweep_axis(val: &Value, name: &str) -> Result<CircuitSweepAxis, Error> 
             axis.param_kind = "l_h".into();
             for v in &mut axis.values {
                 *v *= 1.0e-9;
+            }
+        }
+        "r_kOhm" => {
+            axis.param_kind = "r_ohm".into();
+            for v in &mut axis.values {
+                *v *= 1.0e3;
+            }
+        }
+        "r_MOhm" => {
+            axis.param_kind = "r_ohm".into();
+            for v in &mut axis.values {
+                *v *= 1.0e6;
             }
         }
         _ => {}

@@ -208,7 +208,7 @@ fn the_study_is_listed_with_its_three_parameters_and_sizes_like_an_eigenfrequenc
     let sd = Sms.studies().into_iter().find(|s| s.kind == "axisymmetric_eigenfrequency").expect("study");
     assert_eq!(sd.dims, Dims::Two);
     let names: Vec<&str> = sd.params.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names, ["n_modes", "f_search", "azimuthal_order"]);
+    assert_eq!(names, ["n_modes", "f_search", "azimuthal_order", "prestress", "damping", "min_freq_hz", "solver"]);
     assert!(!Sms.fields("axisymmetric_eigenfrequency").is_empty());
     // physics-driven sizing: a search frequency gives a wavelength per active region; none gives nothing
     let sz = Sms.sizing(&spec(0, 715e6), None);

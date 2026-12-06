@@ -25,6 +25,14 @@ pub enum CircuitBranchKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         harmonics: Vec<(u32, f64)>,
     },
+    /// Linear shunt or coupling resistor with conductance `1 / r_ohm` (S).
+    Resistor {
+        r_ohm: f64,
+    },
+    /// Matched microwave port termination with characteristic impedance `z0_ohm` (Ohm).
+    Port {
+        z0_ohm: f64,
+    },
 }
 
 /// Directed two-terminal circuit branch between `node_a` and `node_b`.
@@ -294,6 +302,16 @@ pub fn validate_circuit_spec(spec: &CircuitSpec) -> Result<(), Error> {
                     }
                 }
             }
+            CircuitBranchKind::Resistor { r_ohm } => {
+                if !r_ohm.is_finite() || *r_ohm <= 0.0 {
+                    return Err(Error::invalid(format!("resistor '{name}' r_ohm must be finite and > 0, got {r_ohm}")));
+                }
+            }
+            CircuitBranchKind::Port { z0_ohm } => {
+                if !z0_ohm.is_finite() || *z0_ohm <= 0.0 {
+                    return Err(Error::invalid(format!("port '{name}' z0_ohm must be finite and > 0, got {z0_ohm}")));
+                }
+            }
         }
         nodes.insert(b.node_a.as_str());
         nodes.insert(b.node_b.as_str());
@@ -527,5 +545,83 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_circuit_spec(&neg_cap).is_err());
+    }
+
+    #[test]
+    fn resistor_and_port_branches_validate_and_round_trip() {
+        let valid = CircuitSpec {
+            branches: vec![
+                CircuitBranch {
+                    name: "C_r".into(),
+                    node_a: "res".into(),
+                    node_b: "gnd".into(),
+                    kind: CircuitBranchKind::Capacitor { c_f: 300.0e-15 },
+                },
+                CircuitBranch {
+                    name: "L_r".into(),
+                    node_a: "res".into(),
+                    node_b: "gnd".into(),
+                    kind: CircuitBranchKind::Inductor { l_h: 2.0e-9 },
+                },
+                CircuitBranch {
+                    name: "R_loss".into(),
+                    node_a: "res".into(),
+                    node_b: "gnd".into(),
+                    kind: CircuitBranchKind::Resistor { r_ohm: 1.0e5 },
+                },
+                CircuitBranch {
+                    name: "P_out".into(),
+                    node_a: "res".into(),
+                    node_b: "gnd".into(),
+                    kind: CircuitBranchKind::Port { z0_ohm: 50.0 },
+                },
+            ],
+            ..Default::default()
+        };
+        validate_circuit_spec(&valid).unwrap();
+        let js = serde_json::to_string(&valid).unwrap();
+        let back: CircuitSpec = serde_json::from_str(&js).unwrap();
+        assert_eq!(back.branches[2].kind, CircuitBranchKind::Resistor { r_ohm: 1.0e5 });
+        assert_eq!(back.branches[3].kind, CircuitBranchKind::Port { z0_ohm: 50.0 });
+
+        for bad in [0.0, -50.0, f64::NAN, f64::INFINITY] {
+            let bad_r = CircuitSpec {
+                branches: vec![
+                    CircuitBranch {
+                        name: "C_r".into(),
+                        node_a: "res".into(),
+                        node_b: "gnd".into(),
+                        kind: CircuitBranchKind::Capacitor { c_f: 300.0e-15 },
+                    },
+                    CircuitBranch {
+                        name: "R_bad".into(),
+                        node_a: "res".into(),
+                        node_b: "gnd".into(),
+                        kind: CircuitBranchKind::Resistor { r_ohm: bad },
+                    },
+                ],
+                ..Default::default()
+            };
+            assert!(validate_circuit_spec(&bad_r).is_err());
+
+            let bad_p = CircuitSpec {
+                branches: vec![
+                    CircuitBranch {
+                        name: "C_r".into(),
+                        node_a: "res".into(),
+                        node_b: "gnd".into(),
+                        kind: CircuitBranchKind::Capacitor { c_f: 300.0e-15 },
+                    },
+                    CircuitBranch {
+                        name: "P_bad".into(),
+                        node_a: "res".into(),
+                        node_b: "gnd".into(),
+                        kind: CircuitBranchKind::Port { z0_ohm: bad },
+                    },
+                ],
+                ..Default::default()
+            };
+            assert!(validate_circuit_spec(&bad_p).is_err());
+        }
     }
 }

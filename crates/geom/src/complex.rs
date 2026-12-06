@@ -67,6 +67,13 @@ pub struct Edge {
     pub bbox: Aabb,
 }
 
+impl Edge {
+    /// True when this 2D edge fragment comes from a zero-thickness 2D `Op::Sheet` feature.
+    pub fn is_sheet(&self) -> bool {
+        self.prov.iter().any(|p| p.role == "sheet")
+    }
+}
+
 /// A 3D face fragment of a prismatic model.
 #[derive(Clone, Debug)]
 pub enum FaceGeom {
@@ -361,16 +368,32 @@ impl Complex {
         let p = crate::scene::axis_perm(self.axis);
         [v[p[0]], v[p[1]], v[p[2]]]
     }
-    /// True when the complex contains at least one 2D sheet cap face.
+    /// True when the complex contains at least one sheet boundary (2D edge or 3D face).
     pub fn has_sheets(&self) -> bool {
-        self.faces.iter().any(|f| f.is_sheet())
+        if self.dim == 2 {
+            self.edges.iter().any(Edge::is_sheet)
+        } else {
+            self.faces.iter().any(|f| f.is_sheet())
+        }
     }
-    /// Sorted, deduplicated names of all 2D sheet features present in the complex.
+    /// Sorted, deduplicated names of all sheet features present in the complex.
     pub fn sheet_names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.faces.iter().filter(|f| f.is_sheet()).map(|f| f.name.clone()).collect();
+        let mut v: Vec<String> = if self.dim == 2 {
+            self.edges.iter().filter(|e| e.is_sheet()).map(|e| e.name.clone()).collect()
+        } else {
+            self.faces.iter().filter(|f| f.is_sheet()).map(|f| f.name.clone()).collect()
+        };
         v.sort();
         v.dedup();
         v
+    }
+    /// True when facet `i` (edge in 2D, face in 3D) comes from an `Op::Sheet` feature.
+    pub fn facet_is_sheet(&self, i: u32) -> bool {
+        if self.dim == 2 {
+            self.edges.get(i as usize).is_some_and(Edge::is_sheet)
+        } else {
+            self.faces.get(i as usize).is_some_and(Face::is_sheet)
+        }
     }
     /// 3D edge indices (`edges3`) forming the exterior 1D perimeter of `<sheet>`'s union of cap cells
     /// at its horizontal cap plane(s) (excluding internal fragment seams shared by two cap cells of the same sheet).
@@ -1940,7 +1963,7 @@ impl Complex {
         let n_loop = self.loops.len();
 
         for (i, e) in self.edges.iter().enumerate() {
-            if e.left == e.right {
+            if e.left == e.right && (!e.is_sheet() || e.left.is_none()) {
                 return Err(format!("edge {i} ('{}') has the same region on both sides", e.name));
             }
             if e.length.is_nan() || e.length <= 0.0 {

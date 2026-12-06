@@ -71,6 +71,7 @@ struct SampledPoints {
     im: Option<Vec<f64>>,
     inside: Vec<bool>,
     cells: Vec<Option<usize>>,
+    cell_counts: Option<Vec<usize>>,
     complex: bool,
 }
 
@@ -1147,7 +1148,8 @@ impl Engine {
                 "measure": s.measure, "cells": region.cells, "revolution": rev, "region": Self::region_arg(args),
             });
             self.axisym_note(&p, rev, &mut out);
-            attach_quadrature_warnings(&mut out, quadrature_warnings(std::slice::from_ref(&tree), &p, rev));
+            let active_deg = p.vol_quad_degree(std::slice::from_ref(&tree), rev);
+            attach_quadrature_warnings(&mut out, quadrature_warnings(std::slice::from_ref(&tree), &p, rev, active_deg));
             self.decorate(&mut out, &p);
             return Ok(out);
         }
@@ -1247,7 +1249,8 @@ impl Engine {
             }
         }
         self.axisym_note(&p, rev, &mut out);
-        attach_quadrature_warnings(&mut out, quadrature_warnings(&trees, &p, rev));
+        let active_deg = p.vol_quad_degree(&trees, rev);
+        attach_quadrature_warnings(&mut out, quadrature_warnings(&trees, &p, rev, active_deg));
         self.decorate(&mut out, &p);
         Ok(out)
     }
@@ -1264,7 +1267,8 @@ impl Engine {
             "normal": "nx, ny, nz: the unit normal in wafer axes, out of the cell each facet is read in",
         });
         self.axisym_note(p, rev, &mut out);
-        attach_quadrature_warnings(&mut out, quadrature_warnings(std::slice::from_ref(tree), p, rev));
+        let active_deg = p.facet_quad_degree(std::slice::from_ref(tree), rev);
+        attach_quadrature_warnings(&mut out, quadrature_warnings(std::slice::from_ref(tree), p, rev, active_deg));
         self.decorate(&mut out, p);
         Ok(out)
     }
@@ -1339,7 +1343,8 @@ impl Engine {
             }
         }
         self.axisym_note(p, rev, &mut out);
-        attach_quadrature_warnings(&mut out, quadrature_warnings(trees, p, rev));
+        let active_deg = p.facet_quad_degree(trees, rev);
+        attach_quadrature_warnings(&mut out, quadrature_warnings(trees, p, rev, active_deg));
         self.decorate(&mut out, p);
         Ok(out)
     }
@@ -1392,6 +1397,63 @@ impl Engine {
             None | Some(Value::Null) => false,
             Some(v) => v.as_bool().ok_or_else(|| Error::invalid("`interior` must be true or false"))?,
         };
+        if let Some(b) = args.get("boundary").filter(|v| !v.is_null()) {
+            let (name, side_arg, facets) = Self::resolve_boundary_facets(args, &p, b)?;
+            if facets.is_empty() {
+                return invalid(format!("boundary '{name}' has no facets"));
+            }
+            let found = p.extremum_boundary_with_interior(&tree, &facets, op == "max")?;
+            let nodal = &found.nodal;
+            let mut out = json!({
+                "op": op,
+                "value": nodal.value,
+                "cell": nodal.cell,
+                "facet": nodal.facet,
+                "node": Value::Null,
+                "point": nodal.point,
+                "boundary": name,
+                "side": side_arg,
+                "facets": facets.len(),
+                "at": "the nodes of the boundary facets",
+            });
+            if let Some(ie) = found.interior {
+                let rel_diff = (ie.value - nodal.value).abs() / ie.value.abs().max(nodal.value.abs()).max(1.0e-30);
+                if use_interior {
+                    out["nodal_value"] = json!(nodal.value);
+                    out["value"] = json!(ie.value);
+                    out["cell"] = json!(ie.cell);
+                    out["facet"] = json!(ie.facet);
+                    out["point"] = json!(ie.point);
+                    out["at"] = json!("P2 boundary facet interior (sub-sampled and refined over candidate facets)");
+                } else {
+                    out["interior_extremum"] = json!({
+                        "value": ie.value,
+                        "cell": ie.cell,
+                        "facet": ie.facet,
+                        "point": ie.point,
+                        "rel_diff": rel_diff,
+                    });
+                    let sev = if rel_diff > 1.0e-4 {
+                        nyx_physics::DiagnosticSeverity::Warning
+                    } else {
+                        nyx_physics::DiagnosticSeverity::Info
+                    };
+                    out["warnings"] = json!([nyx_physics::DiagnosticWarning {
+                        code: "p2_interior_extremum_exceeds_nodal".into(),
+                        severity: sev,
+                        message: format!(
+                            "P2 interior boundary {op} ({:.6e} on facet {}) exceeds nodal extremum ({:.6e}) by {:.2e} relative; pass `interior: true` to promote it",
+                            ie.value, ie.facet, nodal.value, rel_diff
+                        ),
+                    }]);
+                }
+            }
+            self.decorate(&mut out, &p);
+            return Ok(out);
+        }
+        if args.get("side").is_some_and(|v| !v.is_null()) {
+            return invalid("`side` goes with `boundary`: the region an interface is read in");
+        }
         let region = p.region(Self::region_arg(args))?;
         let found = p.extremum_with_interior(&tree, &region, op == "max")?;
         let (v, c, a) = found.nodal;
@@ -1450,8 +1512,8 @@ impl Engine {
         Ok(out)
     }
 
-    /// Sample points on `p.mesh` once; outside points store `NaN`.
-    fn sample_raw(&self, p: &Prep, tree: &Tree, points: &[Vec<f64>]) -> SampledPoints {
+    /// Sample points on `p.mesh` once, optionally averaging overlapping hits; outside points store `NaN`.
+    fn sample_raw_with_average(&self, p: &Prep, tree: &Tree, points: &[Vec<f64>], average: bool) -> SampledPoints {
         let loc = Locator::new(&p.mesh);
         let nloc = p.nloc;
         let flags = p.complex_flags();
@@ -1461,37 +1523,78 @@ impl Engine {
         let mut im = if complex { Some(Vec::with_capacity(n)) } else { None };
         let mut inside = Vec::with_capacity(n);
         let mut cells = Vec::with_capacity(n);
+        let mut cell_counts = if average { Some(Vec::with_capacity(n)) } else { None };
         let mut local = vec![C::new(0.0, 0.0); p.leaves.len() * nloc];
         let mut work = Vec::with_capacity(p.leaves.len());
         let (mut sh, mut dxi) = (Vec::with_capacity(27), Vec::with_capacity(27));
         for pt in points {
-            match locate(&loc, pt) {
-                Some(l) => {
-                    p.gather(l.cell, &mut local);
-                    lagrange_shape_into(p.mesh.cell_type(l.cell), p.space, &l.xi, &mut sh, &mut dxi);
-                    let v = p.at_point(tree, &local, &sh, None, &mut work);
-                    re.push(v.re);
-                    if let Some(ref mut imv) = im {
-                        imv.push(v.im);
-                    }
-                    inside.push(true);
-                    cells.push(Some(l.cell));
-                }
-                None => {
+            if average {
+                let hits = loc.locate_all(pt);
+                if hits.is_empty() {
                     re.push(f64::NAN);
                     if let Some(ref mut imv) = im {
                         imv.push(f64::NAN);
                     }
                     inside.push(false);
                     cells.push(None);
+                    if let Some(ref mut cc) = cell_counts {
+                        cc.push(0);
+                    }
+                } else {
+                    let mut sum_re = 0.0;
+                    let mut sum_im = 0.0;
+                    for l in &hits {
+                        p.gather(l.cell, &mut local);
+                        lagrange_shape_into(p.mesh.cell_type(l.cell), p.space, &l.xi, &mut sh, &mut dxi);
+                        let v = p.at_point(tree, &local, &sh, None, &mut work);
+                        sum_re += v.re;
+                        sum_im += v.im;
+                    }
+                    let inv = 1.0 / (hits.len() as f64);
+                    re.push(sum_re * inv);
+                    if let Some(ref mut imv) = im {
+                        imv.push(sum_im * inv);
+                    }
+                    inside.push(true);
+                    cells.push(Some(hits[0].cell));
+                    if let Some(ref mut cc) = cell_counts {
+                        cc.push(hits.len());
+                    }
+                }
+            } else {
+                match locate(&loc, pt) {
+                    Some(l) => {
+                        p.gather(l.cell, &mut local);
+                        lagrange_shape_into(p.mesh.cell_type(l.cell), p.space, &l.xi, &mut sh, &mut dxi);
+                        let v = p.at_point(tree, &local, &sh, None, &mut work);
+                        re.push(v.re);
+                        if let Some(ref mut imv) = im {
+                            imv.push(v.im);
+                        }
+                        inside.push(true);
+                        cells.push(Some(l.cell));
+                    }
+                    None => {
+                        re.push(f64::NAN);
+                        if let Some(ref mut imv) = im {
+                            imv.push(f64::NAN);
+                        }
+                        inside.push(false);
+                        cells.push(None);
+                    }
                 }
             }
         }
-        SampledPoints { re, im, inside, cells, complex }
+        SampledPoints { re, im, inside, cells, cell_counts, complex }
     }
 
-    fn sample(&self, p: &Prep, tree: &Tree, points: &[Vec<f64>]) -> Value {
-        let sampled = self.sample_raw(p, tree, points);
+    /// Sample points on `p.mesh` once; outside points store `NaN`.
+    fn sample_raw(&self, p: &Prep, tree: &Tree, points: &[Vec<f64>]) -> SampledPoints {
+        self.sample_raw_with_average(p, tree, points, false)
+    }
+
+    fn sample(&self, p: &Prep, tree: &Tree, points: &[Vec<f64>], average: bool) -> Value {
+        let sampled = self.sample_raw_with_average(p, tree, points, average);
         let json_vals = |vals: &[f64]| -> Vec<Value> {
             vals.iter().zip(&sampled.inside).map(|(&v, &ins)| if ins { json!(v) } else { Value::Null }).collect()
         };
@@ -1502,6 +1605,9 @@ impl Engine {
             "cells": cell_vals,
             "complex": sampled.complex,
         });
+        if let Some(cc) = sampled.cell_counts {
+            out["cell_counts"] = json!(cc);
+        }
         if let Some(imv) = sampled.im {
             out["im"] = json!(json_vals(&imv));
         }
@@ -1512,6 +1618,10 @@ impl Engine {
         let (tree, p) = self.one_expr(args, "expr")?;
         p.reject_normal()?;
         let dim = p.mesh.dim;
+        let average = match args.get("average") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| Error::invalid("`average` must be true or false"))?,
+        };
         let pts = args
             .get("points")
             .and_then(Value::as_array)
@@ -1520,8 +1630,9 @@ impl Engine {
             return invalid(format!("`points` holds 1 to {MAX_POINTS} points"));
         }
         let points: Vec<Vec<f64>> = pts.iter().map(|x| number_array(x, "points", dim)).collect::<Result<_, _>>()?;
-        let mut out = self.sample(&p, &tree, &points);
+        let mut out = self.sample(&p, &tree, &points, average);
         out["points"] = json!(points);
+        out["average"] = json!(average);
         self.decorate(&mut out, &p);
         Ok(out)
     }
@@ -1545,7 +1656,7 @@ impl Engine {
                 (0..dim).map(|k| from[k] + (to[k] - from[k]) * t).collect()
             })
             .collect();
-        let mut out = self.sample(&p, &tree, &points);
+        let mut out = self.sample(&p, &tree, &points, false);
         out["s"] = json!(s);
         out["from"] = json!(from);
         out["to"] = json!(to);

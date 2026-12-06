@@ -11,13 +11,13 @@
 
 use crate::ibc::resolve_jj_l_and_ej;
 use crate::Ems;
-use femcore::material::{bcs_surface_impedance, FilmModel};
+use femcore::material::{bcs_surface_impedance, FilmModel, TensorProp};
 use femcore::props::{Materials, Periodic, Pml, PmlCoord, PmlDir, PmlProfile, TensorKind};
 use nyx_physics::decode::{
     domain_names_by_label, materials_by_label, resolve_conditions, tls_interfaces_from_spec, Params,
 };
 use nyx_physics::{
-    Ctx, Discretisation, Error, MaterialAssign, MixedDiscretisation, Physics, ProblemSpec, TlsInterfaces,
+    Ctx, Discretisation, Error, MaterialAssign, MixedDiscretisation, Physics, ProblemSpec, PropValue, TlsInterfaces,
 };
 use std::collections::BTreeMap;
 
@@ -450,7 +450,7 @@ impl TdPrecision {
     }
 }
 
-/// Kinetic-inductance / surface-impedance sheet boundary condition (`Z_s = R_s + i omega L_k_sq`).
+/// Kinetic-inductance / surface-impedance / normal-metal sheet boundary condition (`Z_s = R_s + i omega L_k_sq`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceImpedanceBc {
     pub labels: Vec<i32>,
@@ -463,6 +463,61 @@ pub struct SurfaceImpedanceBc {
     pub film_model: String,
     pub lossless: bool,
     pub ibc_mode: String,
+    /// Optional bulk electrical conductivity `sigma` (S/m) for normal-metal skin-effect
+    /// `Z_s(omega) = (1 + i) sqrt(omega * mu_0 * mu_r / (2 * sigma))`.
+    pub sigma: Option<f64>,
+    /// Relative permeability `mu_r > 0` paired with bulk `sigma` (defaults to `1.0`).
+    pub mu_r: f64,
+}
+
+impl Default for SurfaceImpedanceBc {
+    fn default() -> Self {
+        Self {
+            labels: Vec::new(),
+            l_k_sq: 0.0,
+            r_s: 0.0,
+            material: String::new(),
+            thickness: 0.0,
+            temperature: 0.01,
+            f_ref: 0.0,
+            film_model: "two_sided".into(),
+            lossless: false,
+            ibc_mode: "direct".into(),
+            sigma: None,
+            mu_r: 1.0,
+        }
+    }
+}
+
+impl SurfaceImpedanceBc {
+    /// True when surface impedance is computed dynamically from bulk conductivity `sigma`.
+    #[inline]
+    pub fn is_conductivity_driven(&self) -> bool {
+        self.sigma.is_some_and(|s| s > 0.0)
+    }
+
+    /// True when surface resistance dissipates electromagnetic power (`!lossless` with `R_s > 0` or `sigma > 0`).
+    #[inline]
+    pub fn is_lossy(&self) -> bool {
+        !self.lossless && (self.r_s > 0.0 || self.is_conductivity_driven())
+    }
+
+    /// Evaluates `(R_s, L_k_sq)` at `study_freq_hz` (Hz), honoring `self.f_ref` when `self.f_ref > 0.0`
+    /// and computing normal-metal `Z_s(omega) = (1 + i) sqrt(omega * mu_0 * mu_r / (2 * sigma))` when `sigma > 0`.
+    #[inline]
+    pub fn eval_zs_at(&self, study_freq_hz: f64) -> (f64, f64) {
+        if let Some(sigma) = self.sigma.filter(|&s| s > 0.0) {
+            let f_eval = if self.f_ref > 0.0 { self.f_ref } else { study_freq_hz };
+            let omega = 2.0 * std::f64::consts::PI * f_eval;
+            if omega > 0.0 {
+                let mu0 = 4.0e-7 * std::f64::consts::PI;
+                let r_s = (omega * mu0 * self.mu_r.max(1e-300) / (2.0 * sigma)).sqrt();
+                let l_k_sq = r_s / omega;
+                return (if self.lossless { 0.0 } else { r_s }, l_k_sq);
+            }
+        }
+        (if self.lossless { 0.0 } else { self.r_s }, self.l_k_sq)
+    }
 }
 
 /// Lumped Josephson junction / nonlinear port boundary condition (`cavity` and `driven` studies).
@@ -822,9 +877,23 @@ impl Problem {
     pub fn has_loss(&self) -> bool {
         let f_ref = self.study.reference_freq();
         self.materials.has_complex_permittivity()
-            || self.surface_impedance.iter().any(|b| b.r_s > 0.0)
+            || self.surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy)
             || self.thermo_optic_domains.values().any(ThermoOpticDomain::has_loss)
             || self.sheet_2d.iter().any(|s| s.has_loss(f_ref))
+    }
+
+    /// Returns a 1-step fixed-point modal frequency `f_mode` (Hz) when at least one dynamic
+    /// conductivity-driven (`sigma`, `f_ref <= 0`) `surface_impedance` BC is active and the physical
+    /// eigenmode nearest `f_eval` shifted by more than `1e-4` relative to `f_eval`.
+    pub fn fixed_point_ibc_freq(&self, f_eval: f64, freqs_hz: impl IntoIterator<Item = f64>) -> Option<f64> {
+        if f_eval <= 0.0 || !self.surface_impedance.iter().any(|b| b.is_conductivity_driven() && b.f_ref <= 0.0) {
+            return None;
+        }
+        let best = freqs_hz
+            .into_iter()
+            .filter(|&f| f.is_finite() && f > 1e-6 * f_eval)
+            .min_by(|a, b| (a - f_eval).abs().total_cmp(&(b - f_eval).abs()))?;
+        (((best - f_eval).abs() / f_eval) > 1e-4).then_some(best)
     }
 
     /// True when a spatially varying imported `temperature_field` (or cross-mesh `cell_temperatures` / `transferred_temperature`) drives at least one thermo-optic domain.
@@ -1577,12 +1646,18 @@ impl Problem {
             for (k, v) in [
                 ("L_k_sq", ibc.l_k_sq),
                 ("R_s", ibc.r_s),
+                ("mu_r", ibc.mu_r),
                 ("thickness", ibc.thickness),
                 ("temperature", ibc.temperature),
                 ("f_ref", ibc.f_ref),
             ] {
                 if !v.is_finite() {
                     return Err(format!("surface_impedance parameter '{k}' is {v}: it must be a finite number"));
+                }
+            }
+            if let Some(s) = ibc.sigma {
+                if !s.is_finite() {
+                    return Err(format!("surface_impedance parameter 'sigma' is {s}: it must be a finite number"));
                 }
             }
         }
@@ -1805,6 +1880,86 @@ impl Problem {
             );
         }
         Ok(())
+    }
+}
+
+fn scalar_tensor_prop(tp: &TensorProp) -> Result<f64, String> {
+    match *tp {
+        TensorProp::Scalar(v) => Ok(v),
+        TensorProp::Diagonal([x, y, z]) => {
+            let tol = 1e-12 * x.abs().max(y.abs()).max(z.abs()).max(1.0);
+            if (x - y).abs() <= tol && (x - z).abs() <= tol {
+                Ok(x)
+            } else {
+                Err("requires isotropic conductivity".into())
+            }
+        }
+        TensorProp::Uniaxial { perp, par } => {
+            let tol = 1e-12 * perp.abs().max(par.abs()).max(1.0);
+            if (perp - par).abs() <= tol {
+                Ok(perp)
+            } else {
+                Err("requires isotropic conductivity".into())
+            }
+        }
+        TensorProp::Symmetric(_) => Err("requires isotropic conductivity".into()),
+    }
+}
+
+fn normal_conductor_from_inline_spec<'a>(
+    assign: Option<&'a MaterialAssign>,
+    mat_key: &str,
+) -> Result<(Option<f64>, Option<f64>, Option<&'a str>), Error> {
+    let Some(a) = assign else {
+        return Ok((None, None, None));
+    };
+    let read_scalar = |v: Option<&PropValue>, prop_name: &str| -> Result<Option<f64>, Error> {
+        match v {
+            None => Ok(None),
+            Some(&PropValue::Scalar(x)) => Ok(Some(x)),
+            Some(_) => Err(Error::invalid(format!("surface_impedance ('{mat_key}'): '{prop_name}' must be a scalar"))),
+        }
+    };
+    match a {
+        MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. } => Ok((None, None, Some(n.as_str()))),
+        MaterialAssign::Props(map) => {
+            let sig = map.get("sigma").or_else(|| map.get("sigma_dc")).copied();
+            if let Some(s) = sig {
+                if !s.is_finite() || s <= 0.0 {
+                    return Err(Error::invalid(format!(
+                        "surface_impedance ('{mat_key}'): bulk conductivity must be positive (got {s})"
+                    )));
+                }
+            }
+            let mu = map.get("mu_r").copied();
+            if let Some(m) = mu {
+                if !m.is_finite() || m <= 0.0 {
+                    return Err(Error::invalid(format!(
+                        "surface_impedance ('{mat_key}'): mu_r must be positive (got {m})"
+                    )));
+                }
+            }
+            Ok((sig, mu, None))
+        }
+        MaterialAssign::PropsTensor(map) => {
+            let sig = read_scalar(map.get("sigma").or_else(|| map.get("sigma_dc")), "sigma")?;
+            if let Some(s) = sig {
+                if !s.is_finite() || s <= 0.0 {
+                    return Err(Error::invalid(format!(
+                        "surface_impedance ('{mat_key}'): bulk conductivity must be positive (got {s})"
+                    )));
+                }
+            }
+            let mu = read_scalar(map.get("mu_r"), "mu_r")?;
+            if let Some(m) = mu {
+                if !m.is_finite() || m <= 0.0 {
+                    return Err(Error::invalid(format!(
+                        "surface_impedance ('{mat_key}'): mu_r must be positive (got {m})"
+                    )));
+                }
+            }
+            Ok((sig, mu, None))
+        }
     }
 }
 
@@ -2536,11 +2691,25 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "surface_impedance" => {
                 let mut l_k_sq = p.number("L_k_sq")?;
                 let mut r_s = p.number("R_s")?;
+                let sigma_given = p.optional_number("sigma")?;
+                if let Some(s) = sigma_given {
+                    if !s.is_finite() || s < 0.0 {
+                        return Err(Error::invalid(
+                            "surface_impedance requires non-negative bulk conductivity 'sigma'",
+                        ));
+                    }
+                }
+                let mut sigma_eff = sigma_given.filter(|&s| s > 0.0);
+                let has_mu_r_param = p.has("mu_r");
+                let mut mu_r = p.optional_number("mu_r")?.unwrap_or(1.0);
+                if !mu_r.is_finite() || mu_r <= 0.0 {
+                    return Err(Error::invalid("surface_impedance requires positive relative permeability 'mu_r'"));
+                }
                 let material = p.text("material")?;
                 let mut thickness = p.number("thickness")?;
                 let temperature = p.number("temperature")?;
                 let f_ref_given = p.optional_number("f_ref")?.unwrap_or(0.0);
-                let f_ref = if f_ref_given > 0.0 { f_ref_given } else { study.reference_freq() };
+                let mut f_ref = if f_ref_given > 0.0 { f_ref_given } else { study.reference_freq() };
                 let lossless = p.boolean("lossless")?;
                 let ibc_mode_raw = p.text("ibc_mode")?;
                 let ibc_mode = if ibc_mode_raw.is_empty() { "direct".to_string() } else { ibc_mode_raw };
@@ -2556,34 +2725,103 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     ))
                 })?;
                 if !material.trim().is_empty() {
-                    let lib = ctx.library.as_ref().ok_or_else(|| {
-                        Error::Unsupported(format!(
-                            "surface_impedance: material '{material}' needs a material library, and this run has none"
-                        ))
-                    })?;
-                    let mat =
-                        lib.require(material.trim()).map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
-                    let sc = mat.superconducting.as_ref().ok_or_else(|| {
-                        Error::invalid(format!(
-                            "surface_impedance: material '{}' has no [superconducting] section",
-                            material.trim()
-                        ))
-                    })?;
-                    if thickness <= 0.0 {
-                        thickness = sc.nominal_thickness.unwrap_or(0.0);
+                    let mat_key = material.trim();
+                    let (inline_sigma, inline_mu_r, lib_alias) =
+                        normal_conductor_from_inline_spec(spec.materials.get(mat_key), mat_key)?;
+                    if !has_mu_r_param {
+                        if let Some(m) = inline_mu_r {
+                            mu_r = m;
+                        }
                     }
-                    if !p.has("film_model") {
-                        fm = sc.film_model.unwrap_or(fm);
+                    if let Some(s) = inline_sigma {
+                        if sigma_eff.is_none() {
+                            sigma_eff = Some(s);
+                        }
+                        f_ref = f_ref_given;
+                    } else {
+                        let lib_name = lib_alias.unwrap_or(mat_key);
+                        let lib = ctx.library.as_ref().ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "surface_impedance: material '{lib_name}' needs a material library, and this run has none"
+                            ))
+                        })?;
+                        let mat =
+                            lib.require(lib_name).map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
+                        if let Some(sc) = mat.superconducting.as_ref() {
+                            if sigma_eff.is_some() {
+                                return Err(Error::invalid(
+                                    "surface_impedance: specify either a superconducting material or bulk conductivity 'sigma', not both",
+                                ));
+                            }
+                            if thickness <= 0.0 {
+                                thickness = sc.nominal_thickness.unwrap_or(0.0);
+                            }
+                            if !p.has("film_model") {
+                                fm = sc.film_model.unwrap_or(fm);
+                            }
+                            if f_ref <= 0.0 {
+                                return Err(Error::invalid(
+                                    "surface_impedance with a superconducting material requires a positive f_ref or study search frequency",
+                                ));
+                            }
+                            let eval = bcs_surface_impedance(sc, f_ref, temperature, thickness, fm)
+                                .map_err(|e| Error::invalid(format!("surface_impedance ('{lib_name}'): {e}")))?;
+                            l_k_sq = eval.l_k_sq;
+                            r_s = eval.r_s;
+                        } else {
+                            let eff_temp = if p.has("temperature") { Some(temperature) } else { temp_k };
+                            let tp = mat.electrical_conductivity_at(eff_temp).ok_or_else(|| {
+                                Error::invalid(format!(
+                                    "surface_impedance: material '{lib_name}' has neither [superconducting] nor [electrical].conductivity"
+                                ))
+                            })?;
+                            let mat_sigma = scalar_tensor_prop(&tp)
+                                .map_err(|e| Error::invalid(format!("surface_impedance ('{lib_name}'): {e}")))?;
+                            if !mat_sigma.is_finite() || mat_sigma <= 0.0 {
+                                return Err(Error::invalid(format!(
+                                    "surface_impedance ('{lib_name}'): bulk conductivity sigma must be positive (got {mat_sigma})"
+                                )));
+                            }
+                            if sigma_eff.is_none() {
+                                sigma_eff = Some(mat_sigma);
+                            }
+                            if !has_mu_r_param && inline_mu_r.is_none() {
+                                if let Some(m) = mat.electrical.permeability {
+                                    mu_r = m;
+                                }
+                            }
+                            f_ref = f_ref_given;
+                        }
                     }
-                    if f_ref <= 0.0 {
+                } else if sigma_eff.is_some() {
+                    f_ref = f_ref_given;
+                }
+                if sigma_eff.is_some() {
+                    if l_k_sq > 0.0 || r_s > 0.0 {
                         return Err(Error::invalid(
-                            "surface_impedance with a superconducting material requires a positive f_ref or study search frequency",
+                            "surface_impedance: specify either bulk conductivity 'sigma' (or a normal-conductor material) or explicit (R_s, L_k_sq), not both",
                         ));
                     }
-                    let eval = bcs_surface_impedance(sc, f_ref, temperature, thickness, fm)
-                        .map_err(|e| Error::invalid(format!("surface_impedance ('{}'): {e}", material.trim())))?;
-                    l_k_sq = eval.l_k_sq;
-                    r_s = eval.r_s;
+                    let f_init = if f_ref > 0.0 { f_ref } else { study.reference_freq() };
+                    if f_init > 0.0 {
+                        let tmp = SurfaceImpedanceBc {
+                            labels: Vec::new(),
+                            l_k_sq: 0.0,
+                            r_s: 0.0,
+                            material: String::new(),
+                            thickness: 0.0,
+                            temperature: 0.0,
+                            f_ref,
+                            film_model: fm.as_str().to_string(),
+                            lossless,
+                            ibc_mode: ibc_mode.clone(),
+                            sigma: sigma_eff,
+                            mu_r,
+                        };
+                        let (rs0, lk0) = tmp.eval_zs_at(f_init);
+                        r_s = rs0;
+                        l_k_sq = lk0;
+                    }
                 }
                 if lossless {
                     r_s = 0.0;
@@ -2602,6 +2840,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     film_model: fm.as_str().to_string(),
                     lossless,
                     ibc_mode,
+                    sigma: sigma_eff,
+                    mu_r,
                 });
             }
             "lumped_jj" => {
