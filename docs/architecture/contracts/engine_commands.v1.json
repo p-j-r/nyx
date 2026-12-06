@@ -4186,7 +4186,10 @@
             "regions",
             "bcs",
             "ports",
-            "pml"
+            "pml",
+            "quality",
+            "lambda_per_h",
+            "curved_jacobian"
           ],
           "type": "string"
         },

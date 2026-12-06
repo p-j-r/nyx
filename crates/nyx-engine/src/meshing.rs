@@ -788,8 +788,10 @@ impl FemcoreMesher {
                 Some((&eval, &labels)),
             )
             .map_err(mesh_error)?;
-            let swept_report = update_report_for_2d_sweep(report, &sm, &labels);
-            return Ok(MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis))?.with_report(swept_report));
+            let swept_model = MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis))?;
+            let swept_report =
+                update_report_for_2d_sweep(report, swept_model.mesh().as_ref(), &swept_model.labels, &swept_model.eval);
+            return Ok(swept_model.with_report(swept_report));
         }
         Ok(MeshedModel::from_exchange_swept(mesh, eval, labels, None)?.with_report(report))
     }
@@ -899,12 +901,16 @@ fn cell_type_key(t: femcore::mesh::cells::CellType) -> &'static str {
 
 fn update_report_for_2d_sweep(
     mut report: femcore::meshing::request::MeshReport,
-    sm: &femcore::mesh::SimplexMesh,
+    mesh: &Mesh,
     labels: &LabelMap,
+    eval: &Evaluated,
 ) -> femcore::meshing::request::MeshReport {
-    use femcore::meshing::request::{CurvedSummary, DomainReport};
+    use femcore::meshing::request::{mesh_dihedral_stats, mesh_max_surface_deviation, CurvedSummary, DomainReport};
     use std::collections::BTreeMap;
 
+    let Mesh::D3(cm) = mesh else {
+        unreachable!("2D swept mesh always converts to Mesh::D3");
+    };
     let mut wave_by_id = BTreeMap::new();
     for d in &report.domains {
         if let Some(w) = d.wave_size {
@@ -912,13 +918,15 @@ fn update_report_for_2d_sweep(
         }
     }
     let mut element_counts = BTreeMap::new();
-    if sm.n_cells() > 0 {
-        element_counts.insert("tet".to_string(), sm.n_cells());
+    for (ct, cnt) in cm.counts() {
+        if cnt > 0 {
+            element_counts.insert(cell_type_key(ct).to_string(), cnt);
+        }
     }
     report.dim = 3;
-    report.vertices = sm.points.len() / sm.dim.max(1);
-    report.cells = sm.n_cells();
-    report.facets = sm.n_facets();
+    report.vertices = cm.n_points();
+    report.cells = cm.n_cells();
+    report.facets = cm.n_facets();
     report.element_counts = element_counts;
     report.domains = labels
         .domains
@@ -926,22 +934,32 @@ fn update_report_for_2d_sweep(
         .map(|d| DomainReport {
             id: d.id,
             name: d.name.clone(),
-            cells: sm.cell_labels.iter().filter(|&&l| l == d.id).count(),
+            cells: cm.label.iter().filter(|&&l| l == d.id).count(),
             wave_size: wave_by_id.get(&d.id).copied(),
         })
         .filter(|d| d.cells > 0 || d.wave_size.is_some())
         .collect();
-    report.curved = CurvedSummary::from_mesh(sm);
+    let sm = mesh.discretise().ok();
+    report.curved = sm.as_ref().and_then(CurvedSummary::from_mesh);
+    report.dihedrals = mesh_dihedral_stats(cm);
+    report.angles_2d = None;
+    report.mesher_requested = Some("sweep2d".to_string());
+    report.mesher_used = Some("sweep2d".to_string());
+    report.fallback_reason = None;
+    report.max_surface_deviation = mesh_max_surface_deviation(mesh, labels, eval);
     report
 }
 
 fn update_report_for_restricted_mesh(
     mut report: femcore::meshing::request::MeshReport,
     mesh: &Mesh,
+    labels: &LabelMap,
+    eval: &Evaluated,
 ) -> femcore::meshing::request::MeshReport {
+    use femcore::meshing::request::{mesh_angle_stats_2d, mesh_dihedral_stats, mesh_max_surface_deviation};
     use std::collections::BTreeMap;
 
-    let (vertices, cells, facets, cell_labels, element_counts) = match mesh {
+    let (vertices, cells, facets, cell_labels, element_counts, dihedrals, angles_2d) = match mesh {
         Mesh::D2(cm) => {
             let mut counts = BTreeMap::new();
             for (ct, cnt) in cm.counts() {
@@ -949,7 +967,7 @@ fn update_report_for_restricted_mesh(
                     counts.insert(cell_type_key(ct).to_string(), cnt);
                 }
             }
-            (cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts)
+            (cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts, None, mesh_angle_stats_2d(cm))
         }
         Mesh::D3(cm) => {
             let mut counts = BTreeMap::new();
@@ -958,7 +976,7 @@ fn update_report_for_restricted_mesh(
                     counts.insert(cell_type_key(ct).to_string(), cnt);
                 }
             }
-            (cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts)
+            (cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts, mesh_dihedral_stats(cm), None)
         }
     };
     report.vertices = vertices;
@@ -969,6 +987,9 @@ fn update_report_for_restricted_mesh(
         d.cells = cell_labels.iter().filter(|&&l| l == d.id).count();
     }
     report.domains.retain(|d| d.cells > 0 || d.wave_size.is_some());
+    report.dihedrals = dihedrals;
+    report.angles_2d = angles_2d;
+    report.max_surface_deviation = mesh_max_surface_deviation(mesh, labels, eval);
     report
 }
 
@@ -1157,6 +1178,16 @@ fn build_swept_3d_report(
         min_pml_scaled_jacobian: pml_rep.and_then(|pr| pr.min_pml_scaled_jacobian),
         pml_warnings,
         curved,
+        dihedrals: femcore::meshing::request::mesh_dihedral_stats(cm),
+        angles_2d: None,
+        mesher_requested: Some("sweep3d".to_string()),
+        mesher_used: Some("sweep3d".to_string()),
+        fallback_reason: None,
+        max_surface_deviation: femcore::meshing::request::mesh_max_surface_deviation(
+            model.mesh().as_ref(),
+            labels,
+            eval,
+        ),
         warnings,
     }
 }
@@ -1324,7 +1355,7 @@ impl MeshedModel {
                 }
             }
         }
-        let report = self.report.map(|r| update_report_for_restricted_mesh(r, &mesh));
+        let report = self.report.map(|r| update_report_for_restricted_mesh(r, &mesh, &self.labels, &self.eval));
         let mesh = Arc::new(mesh);
         let prepared = Arc::new(nyx_physics::PreparedMesh::new(mesh.clone()));
         Ok(MeshedModel {

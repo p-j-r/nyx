@@ -10,8 +10,11 @@ use crate::modeview::{align, AlignOptions, AlignedMode};
 use crate::raster::{raster_field, text_width, ColouredTri};
 use crate::section::Section;
 pub use crate::view3d::{Camera3d, ClipBox, EdgeMode, PlaneSpec};
-use femcore::mesh::cells::CellType;
+use femcore::mesh::cells::{CellMesh, CellType};
 use femcore::mesh::mixed::MixedDiscretisation;
+use femcore::mesh::quality::cell_scaled_jacobian_min;
+use femcore::mesh::SimplexMesh;
+use femcore::meshing::{curve2, curve3, pml_geom::mixed_cell_scaled_jacobian_min};
 use geom::eval::Evaluated;
 use geom::labels::LabelMap;
 use geom::model::RegionKind;
@@ -150,6 +153,9 @@ pub enum OverlayKind {
     Bcs,
     Ports,
     Pml,
+    Quality,
+    LambdaPerH,
+    CurvedJacobian,
 }
 
 impl OverlayKind {
@@ -159,6 +165,9 @@ impl OverlayKind {
             "bcs" | "bc" => Some(OverlayKind::Bcs),
             "ports" | "port" => Some(OverlayKind::Ports),
             "pml" => Some(OverlayKind::Pml),
+            "quality" => Some(OverlayKind::Quality),
+            "lambda_per_h" | "lambda/h" => Some(OverlayKind::LambdaPerH),
+            "curved_jacobian" => Some(OverlayKind::CurvedJacobian),
             _ => None,
         }
     }
@@ -169,7 +178,14 @@ impl OverlayKind {
             OverlayKind::Bcs => "bcs",
             OverlayKind::Ports => "ports",
             OverlayKind::Pml => "pml",
+            OverlayKind::Quality => "quality",
+            OverlayKind::LambdaPerH => "lambda_per_h",
+            OverlayKind::CurvedJacobian => "curved_jacobian",
         }
+    }
+
+    pub fn is_heatmap(self) -> bool {
+        matches!(self, OverlayKind::Quality | OverlayKind::LambdaPerH | OverlayKind::CurvedJacobian)
     }
 }
 
@@ -231,6 +247,8 @@ pub struct FigureOptions {
     pub periodic_phase: f64,
     /// semantic overlay coloring for geometry and mesh inspection views
     pub overlay: OverlayKind,
+    /// optional per-domain wave wavelength in metres (required by `OverlayKind::LambdaPerH`)
+    pub domain_wavelengths: BTreeMap<i32, f64>,
     /// optional anisotropic z exaggeration around z-midpoint for thin-film geometries
     pub z_scale: Option<f64>,
     /// optional focus region/bounds zoom and point markers
@@ -262,6 +280,7 @@ impl Default for FigureOptions {
             periodic_shift: None,
             periodic_phase: 0.0,
             overlay: OverlayKind::Regions,
+            domain_wavelengths: BTreeMap::new(),
             z_scale: None,
             focus: None,
         }
@@ -414,6 +433,8 @@ pub struct Figure {
     pub bbox: Option<[[f64; 3]; 2]>,
     /// true when the figure uses discrete region/BC/Port/PML colors rather than a continuous scalar colormap
     pub discrete_palette: bool,
+    /// diagnostic warnings raised while rendering pre-solve overlays (e.g., curved Jacobian checks)
+    pub warnings: Vec<String>,
 }
 
 /// Renders a pre-solve mesh inspection figure (2D or 3D) on a [`MixedDiscretisation`].
@@ -441,6 +462,12 @@ pub fn geometry_figure(
     overlay_tags: &[OverlayTag],
 ) -> Result<Figure, Error> {
     let _ = validate_z_scale(o.z_scale)?;
+    if o.overlay.is_heatmap() {
+        return Err(Error::invalid(format!(
+            "`overlay = \"{}\"` requires a mesh (`source = \"mesh\"`), not geometry",
+            o.overlay.as_str()
+        )));
+    }
     let cx = ev.complex();
     match cx.dim {
         2 => render_geometry_2d(ev, labels, o, title, overlay_tags),
@@ -763,6 +790,7 @@ pub fn mode_figure_on_mixed(
         regions_shown: Vec::new(),
         bbox: None,
         discrete_palette: false,
+        warnings: Vec::new(),
     })
 }
 
@@ -1187,7 +1215,7 @@ impl OverlayStyle {
                             non_port
                         }
                     }
-                    _ => unreachable!(),
+                    _ => Vec::new(),
                 };
                 if !matched.is_empty() {
                     for (idx, t) in matched.iter().enumerate() {
@@ -1229,6 +1257,7 @@ impl OverlayStyle {
                     push_shown(&mut legend, "background domains".into(), MUTED_REGION_COLOR, false);
                 }
             }
+            OverlayKind::Quality | OverlayKind::LambdaPerH | OverlayKind::CurvedJacobian => {}
         }
 
         OverlayStyle { domain_names, domain_colors, domain_highlighted, boundary_colors, legend, regions_shown }
@@ -1239,6 +1268,382 @@ impl OverlayStyle {
             .get(&lab)
             .copied()
             .unwrap_or_else(|| REGION_PALETTE[(lab.unsigned_abs() as usize) % REGION_PALETTE.len()])
+    }
+}
+
+pub(crate) const NEUTRAL_CELL_COLOR: [f32; 3] = [0.39, 0.45, 0.54];
+
+pub(crate) struct CellHeatmap {
+    pub(crate) cell_values: Vec<Option<f64>>,
+    pub(crate) vmin: f64,
+    pub(crate) vmax: f64,
+    pub(crate) cmap: Cmap,
+    pub(crate) colorbar_label: String,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) has_active_subset: bool,
+}
+
+impl CellHeatmap {
+    pub(crate) fn color_for_cell(&self, c: usize) -> Option<[f32; 3]> {
+        let v = self.cell_values.get(c).copied().flatten()?;
+        let span = self.vmax - self.vmin;
+        let t = if span.is_finite() && span > 0.0 { ((v - self.vmin) / span).clamp(0.0, 1.0) } else { 0.5 };
+        Some(self.cmap.at(t))
+    }
+
+    pub(crate) fn extra_legend(&self) -> Vec<LegendSwatch> {
+        if self.has_active_subset {
+            vec![LegendSwatch { label: "straight / unweighted cells".into(), color: NEUTRAL_CELL_COLOR }]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn max_cell_edge_len(mesh: &MixedDiscretisation, c: usize) -> f64 {
+    let dim = mesh.dim;
+    let dist = |a: u32, b: u32| -> f64 {
+        let pa = mesh.point(a as usize);
+        let pb = mesh.point(b as usize);
+        (0..dim).map(|k| (pb[k] - pa[k]).powi(2)).sum::<f64>().sqrt()
+    };
+    let eids = mesh.cell_edge_ids(c);
+    if !eids.is_empty() {
+        let mut h = 0.0_f64;
+        for &eid in eids {
+            if let Some(&(a, b)) = mesh.edges.get(eid as usize) {
+                h = h.max(dist(a, b));
+            }
+        }
+        return h;
+    }
+    let vs = mesh.cell(c);
+    let mut h = 0.0_f64;
+    for i in 0..vs.len() {
+        for j in (i + 1)..vs.len() {
+            h = h.max(dist(vs[i], vs[j]));
+        }
+    }
+    h
+}
+
+fn single_simplex_cell_curved_jacobian(mesh: &MixedDiscretisation, c: usize) -> Option<f64> {
+    let vs = mesh.cell(c);
+    match (mesh.dim, mesh.cell_type(c)) {
+        (2, CellType::Tri) if vs.len() >= 3 => {
+            let mut one = CellMesh::<2>::new();
+            one.points = vs[..3]
+                .iter()
+                .map(|&v| {
+                    let p = mesh.point(v as usize);
+                    [p[0], p[1]]
+                })
+                .collect();
+            one.push_cell(CellType::Tri, &[0, 1, 2], mesh.cell_labels[c]);
+            one.push_facet(&[0, 1], 1);
+            let mut en = Vec::new();
+            let mut qp = Vec::new();
+            for &(i, j) in &[(0usize, 1usize), (1, 2), (2, 0)] {
+                if let Some(eid) = mesh.edge_index(vs[i], vs[j]) {
+                    if let Some(m) = mesh.edge_node(eid) {
+                        en.push(([i as u32, j as u32], [m[0], m[1]]));
+                    }
+                    if mesh.edge_is_qp(eid) {
+                        qp.push([i as u32, j as u32]);
+                    }
+                }
+            }
+            one.set_edge_nodes(en);
+            one.qp_edges = qp;
+            let sm = SimplexMesh::from_cells(&one).ok()?;
+            Some(if sm.cell_is_qp(0) {
+                curve2::scaled_jacobian_min_interior_2d(&sm, 0)
+            } else {
+                curve2::scaled_jacobian_min_2d(&sm, 0)
+            })
+        }
+        (3, CellType::Tet) if vs.len() >= 4 => {
+            let mut one = CellMesh::<3>::new();
+            one.points = vs[..4].iter().map(|&v| mesh.point3(v as usize)).collect();
+            one.push_cell(CellType::Tet, &[0, 1, 2, 3], mesh.cell_labels[c]);
+            one.push_facet(&[0, 1, 2], 1);
+            let mut en = Vec::new();
+            let mut qp = Vec::new();
+            for &(i, j) in &[(0usize, 1usize), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+                if let Some(eid) = mesh.edge_index(vs[i], vs[j]) {
+                    if let Some(m) = mesh.edge_node(eid) {
+                        en.push(([i as u32, j as u32], m));
+                    }
+                    if mesh.edge_is_qp(eid) {
+                        qp.push([i as u32, j as u32]);
+                    }
+                }
+            }
+            one.set_edge_nodes(en);
+            one.qp_edges = qp;
+            let sm = SimplexMesh::from_cells(&one).ok()?;
+            Some(if sm.cell_is_qp(0) {
+                curve3::scaled_jacobian_min_interior_q8(&sm, 0)
+            } else {
+                curve3::scaled_jacobian_min(&sm, 0)
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn compute_cell_heatmap(
+    mesh: &MixedDiscretisation,
+    o: &FigureOptions,
+) -> Result<Option<CellHeatmap>, Error> {
+    if !o.overlay.is_heatmap() {
+        return Ok(None);
+    }
+    let nc = mesh.n_cells();
+    match o.overlay {
+        OverlayKind::Quality => {
+            let mut vals = Vec::with_capacity(nc);
+            let mut min_raw = f64::INFINITY;
+            let mut non_pos = 0usize;
+            if mesh.dim == 2 {
+                let cm = mesh.to_cell_mesh::<2>().map_err(Error::invalid)?;
+                for c in 0..nc {
+                    let q = cell_scaled_jacobian_min(&cm, c);
+                    min_raw = min_raw.min(q);
+                    if !q.is_finite() || q <= 0.0 {
+                        non_pos += 1;
+                    }
+                    vals.push(Some(if q.is_finite() { q.clamp(0.0, 1.0) } else { 0.0 }));
+                }
+            } else {
+                let cm = mesh.to_cell_mesh::<3>().map_err(Error::invalid)?;
+                for c in 0..nc {
+                    let q = cell_scaled_jacobian_min(&cm, c);
+                    min_raw = min_raw.min(q);
+                    if !q.is_finite() || q <= 0.0 {
+                        non_pos += 1;
+                    }
+                    vals.push(Some(if q.is_finite() { q.clamp(0.0, 1.0) } else { 0.0 }));
+                }
+            }
+            let mut warnings = Vec::new();
+            if non_pos > 0 {
+                warnings.push(format!("{non_pos} cell(s) have non-positive scaled Jacobian (min {min_raw:.3e})"));
+            }
+            let min_disp = if min_raw.is_finite() { min_raw } else { 0.0 };
+            Ok(Some(CellHeatmap {
+                cell_values: vals,
+                vmin: 0.0,
+                vmax: 1.0,
+                cmap: o.cmap,
+                colorbar_label: format!("element quality (scaled Jacobian, min {min_disp:.2})"),
+                warnings,
+                has_active_subset: false,
+            }))
+        }
+        OverlayKind::LambdaPerH => {
+            if o.domain_wavelengths.is_empty() {
+                return Err(Error::invalid(
+                    "`lambda_per_h` overlay requires active wave-study domain wavelengths (none found on the project)",
+                ));
+            }
+            let mut vals = Vec::with_capacity(nc);
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for c in 0..nc {
+                let lambda =
+                    o.domain_wavelengths.get(&mesh.cell_labels[c]).copied().filter(|w| w.is_finite() && *w > 0.0);
+                let h = max_cell_edge_len(mesh, c);
+                let v = lambda.and_then(|l| (h > 0.0 && h.is_finite()).then_some(l / h));
+                if let Some(val) = v {
+                    lo = lo.min(val);
+                    hi = hi.max(val);
+                }
+                vals.push(v);
+            }
+            if !lo.is_finite() || !hi.is_finite() {
+                return Err(Error::invalid(
+                    "`lambda_per_h` overlay matched zero mesh cells with a positive domain wavelength",
+                ));
+            }
+            let (vmin, vmax) = if hi <= lo + 1e-12 * lo.abs().max(1.0) { (0.0, hi.max(1e-12)) } else { (lo, hi) };
+            let has_active_subset = vals.iter().any(Option::is_none);
+            Ok(Some(CellHeatmap {
+                cell_values: vals,
+                vmin,
+                vmax,
+                cmap: o.cmap,
+                colorbar_label: format!("lambda / h (cells per wavelength, min {lo:.2})"),
+                warnings: Vec::new(),
+                has_active_subset,
+            }))
+        }
+        OverlayKind::CurvedJacobian => {
+            if !mesh.has_curved() {
+                return Ok(Some(CellHeatmap {
+                    cell_values: vec![None; nc],
+                    vmin: 0.0,
+                    vmax: 1.0,
+                    cmap: o.cmap,
+                    colorbar_label: "curved P2 scaled Jacobian (no curved edges)".to_string(),
+                    warnings: vec![
+                        "mesh has no curved edges; curved_jacobian shows straight-cell neutral styling".to_string()
+                    ],
+                    has_active_subset: true,
+                }));
+            }
+            let mut vals = vec![None; nc];
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            let mut non_pos = 0usize;
+            let mut record_curved = |slot: &mut Option<f64>, q: f64| {
+                if !q.is_finite() || q <= 0.0 {
+                    non_pos += 1;
+                }
+                if q.is_finite() {
+                    lo = lo.min(q);
+                    hi = hi.max(q);
+                    *slot = Some(q);
+                } else {
+                    lo = lo.min(-1.0);
+                    *slot = Some(-1.0);
+                }
+            };
+            if mesh.dim == 2 {
+                let cm = mesh.to_cell_mesh::<2>().map_err(Error::invalid)?;
+                let sm = mesh.is_pure_simplex().then(|| SimplexMesh::from_cells(&cm).ok()).flatten();
+                for (c, slot) in vals.iter_mut().enumerate() {
+                    if !mesh.cell_is_curved(c) {
+                        continue;
+                    }
+                    let q = match mesh.cell_type(c) {
+                        CellType::Tri => {
+                            if let Some(s) = sm.as_ref() {
+                                if mesh.cell_is_qp(c) {
+                                    curve2::scaled_jacobian_min_interior_2d(s, c)
+                                } else {
+                                    curve2::scaled_jacobian_min_2d(s, c)
+                                }
+                            } else {
+                                single_simplex_cell_curved_jacobian(mesh, c).unwrap_or(0.0)
+                            }
+                        }
+                        CellType::Quad => mixed_cell_scaled_jacobian_min(&cm, mesh, c),
+                        _ => 0.0,
+                    };
+                    record_curved(slot, q);
+                }
+            } else {
+                let cm = mesh.to_cell_mesh::<3>().map_err(Error::invalid)?;
+                let sm = mesh.is_pure_simplex().then(|| SimplexMesh::from_cells(&cm).ok()).flatten();
+                for (c, slot) in vals.iter_mut().enumerate() {
+                    if !mesh.cell_is_curved(c) {
+                        continue;
+                    }
+                    let q = match mesh.cell_type(c) {
+                        CellType::Tet => {
+                            if let Some(s) = sm.as_ref() {
+                                if mesh.cell_is_qp(c) {
+                                    curve3::scaled_jacobian_min_interior_q8(s, c)
+                                } else {
+                                    curve3::scaled_jacobian_min(s, c)
+                                }
+                            } else {
+                                single_simplex_cell_curved_jacobian(mesh, c).unwrap_or(0.0)
+                            }
+                        }
+                        CellType::Prism | CellType::Hex => mixed_cell_scaled_jacobian_min(&cm, mesh, c),
+                        _ => 0.0,
+                    };
+                    record_curved(slot, q);
+                }
+            }
+            let mut warnings = Vec::new();
+            if !lo.is_finite() {
+                warnings
+                    .push("mesh has no curved cells; curved_jacobian shows straight-cell neutral styling".to_string());
+                lo = 0.0;
+                hi = 1.0;
+            } else if non_pos > 0 {
+                warnings.push(format!("{non_pos} curved cell(s) have non-positive scaled Jacobian (min {lo:.3e})"));
+            }
+            let vmin = if lo < 0.0 { lo } else { 0.0 };
+            let vmax = hi.max(1.0);
+            let has_active_subset = vals.iter().any(Option::is_none);
+            Ok(Some(CellHeatmap {
+                cell_values: vals,
+                vmin,
+                vmax,
+                cmap: o.cmap,
+                colorbar_label: format!("curved P2 scaled Jacobian (min {lo:.2})"),
+                warnings,
+                has_active_subset,
+            }))
+        }
+        OverlayKind::Regions | OverlayKind::Bcs | OverlayKind::Ports | OverlayKind::Pml => Ok(None),
+    }
+}
+
+pub(crate) fn format_scalar_tick(v: f64) -> String {
+    if !v.is_finite() {
+        return "NaN".into();
+    }
+    if v == 0.0 {
+        return "0".into();
+    }
+    let a = v.abs();
+    if !(1e-3..1e4).contains(&a) {
+        format!("{v:.2e}")
+    } else if a >= 100.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+pub(crate) fn draw_colorbar_range(cv: &mut Canvas, x0: f64, ky: f64, cmap: Cmap, vmin: f64, vmax: f64, label: &str) {
+    let kw = 180.0;
+    let steps = 40;
+    for i in 0..steps {
+        let t = i as f64 / (steps - 1) as f64;
+        cv.push(Item::Rect {
+            x: x0 + i as f64 * kw / steps as f64,
+            y: ky,
+            w: kw / steps as f64 + 0.6,
+            h: 10.0,
+            fill: Some(bytes(cmap.at(t))),
+            stroke: None,
+        });
+    }
+    cv.text(x0, ky + 24.0, &format_scalar_tick(vmin), 10.5, MUTED, Anchor::Start);
+    cv.text(x0 + kw, ky + 24.0, &format_scalar_tick(vmax), 10.5, MUTED, Anchor::End);
+    cv.text(x0 + kw + 12.0, ky + 9.0, label, 11.0, MUTED, Anchor::Start);
+}
+
+pub(crate) fn heatmap_footer_size(hm: &CellHeatmap, max_w: f64) -> (f64, f64) {
+    let extra = hm.extra_legend();
+    let (_, ex_h) = layout_legend(&extra, max_w);
+    let mut req_w = 180.0 + 12.0 + text_width(&hm.colorbar_label, 11.0);
+    for w in &hm.warnings {
+        req_w = req_w.max(text_width(&format!("warning: {w}"), 10.5));
+    }
+    let warn_h = if hm.warnings.is_empty() { 0.0 } else { 6.0 + 15.0 * (hm.warnings.len() as f64) };
+    let extra_h = if extra.is_empty() { 0.0 } else { 6.0 + ex_h };
+    (req_w, 30.0 + extra_h + warn_h)
+}
+
+pub(crate) fn draw_heatmap_footer(cv: &mut Canvas, hm: &CellHeatmap, x0: f64, y0: f64, max_w: f64) {
+    draw_colorbar_range(cv, x0, y0, hm.cmap, hm.vmin, hm.vmax, &hm.colorbar_label);
+    let mut cy = y0 + 34.0;
+    let extra = hm.extra_legend();
+    if !extra.is_empty() {
+        draw_wrapped_legend(cv, &extra, x0, cy, max_w);
+        let (_, ex_h) = layout_legend(&extra, max_w);
+        cy += ex_h + 4.0;
+    }
+    for w in &hm.warnings {
+        cv.text(x0, cy + 10.0, &format!("warning: {w}"), 10.5, [248, 113, 113, 255], Anchor::Start);
+        cy += 15.0;
     }
 }
 
@@ -1371,10 +1776,28 @@ fn render_mesh_2d(
     overlay_tags: &[OverlayTag],
 ) -> Result<Figure, Error> {
     let z_scale = validate_z_scale(o.z_scale)?;
+    let heatmap = compute_cell_heatmap(mesh, o)?;
     let order = if mesh.has_curved() { 2 } else { 1 };
     let section = Section::new(mesh, order, None).map_err(Error::invalid)?;
     let tris = section.linear_tris();
     let tri_labels = section.linear_labels();
+    let mut linear_cells = Vec::new();
+    if heatmap.is_some() {
+        linear_cells.reserve(tris.len());
+        let kt = if section.nt == 6 { 4 } else { 1 };
+        let kq = if section.nq == 8 { 6 } else { 2 };
+        let mut quad_cells = Vec::new();
+        for c in 0..mesh.n_cells() {
+            match mesh.cell_type(c) {
+                CellType::Tri => linear_cells.extend(std::iter::repeat_n(c, kt)),
+                CellType::Quad => quad_cells.push(c),
+                _ => {}
+            }
+        }
+        for c in quad_cells {
+            linear_cells.extend(std::iter::repeat_n(c, kq));
+        }
+    }
     let doms = mesh.domain_labels();
     let boundary_ids = mesh.boundary_labels();
     let style = OverlayStyle::build(o.overlay, &doms, labels, &BTreeMap::new(), &boundary_ids, overlay_tags);
@@ -1459,8 +1882,14 @@ fn render_mesh_2d(
     let (left, lab, right_pad, top_title, head_h, foot_pad) = (14.0, 44.0, 18.0, 42.0, 14.0, 26.0);
     let z_note = format_z_scale_note(z_scale);
     let head = format!("{} ({} cells, {} domains{z_note})", title.unwrap_or("2D mesh"), mesh.n_cells(), doms.len());
-    let (_, leg_h) = layout_legend(&style.legend, pw + lab);
-    let width = (left + lab + pw + right_pad).max(left + text_width(&head, 16.0) + 18.0);
+    let (hm_req_w, leg_h) = if let Some(hm) = heatmap.as_ref() {
+        heatmap_footer_size(hm, (pw + lab).max(320.0))
+    } else {
+        let (_, lh) = layout_legend(&style.legend, pw + lab);
+        (0.0, lh)
+    };
+    let width =
+        (left + lab + pw + right_pad).max(left + text_width(&head, 16.0) + 18.0).max(left + lab + hm_req_w + right_pad);
     let height = top_title + head_h + ph + foot_pad + leg_h + 16.0;
     let mut cv = Canvas::new(width, height);
     cv.bold(left, 28.0, &head, 16.0, INK, Anchor::Start);
@@ -1476,7 +1905,11 @@ fn render_mesh_2d(
         .iter()
         .enumerate()
         .map(|(ti, t)| {
-            let c = style.domain_color(tri_labels[ti]);
+            let c = if let Some(hm) = heatmap.as_ref() {
+                linear_cells.get(ti).and_then(|&ci| hm.color_for_cell(ci)).unwrap_or(NEUTRAL_CELL_COLOR)
+            } else {
+                style.domain_color(tri_labels[ti])
+            };
             (
                 [
                     to_img(section.xz[t[0] as usize]),
@@ -1553,7 +1986,13 @@ fn render_mesh_2d(
         .unwrap_or_default();
     draw_2d_panel_common(&mut cv, &fr_disp, img_tris, &segs, unit, (z_mid, z_scale), &markers);
     cv.text(px_x + pw, px_y + ph + 15.0, uname, 10.0, MUTED, Anchor::End);
-    draw_wrapped_legend(&mut cv, &style.legend, left + lab, px_y + ph + foot_pad, width - left - lab - right_pad);
+    let warnings = if let Some(hm) = heatmap.as_ref() {
+        draw_heatmap_footer(&mut cv, hm, left + lab, px_y + ph + foot_pad, width - left - lab - right_pad);
+        hm.warnings.clone()
+    } else {
+        draw_wrapped_legend(&mut cv, &style.legend, left + lab, px_y + ph + foot_pad, width - left - lab - right_pad);
+        Vec::new()
+    };
 
     Ok(Figure {
         canvas: cv,
@@ -1562,7 +2001,8 @@ fn render_mesh_2d(
         at: None,
         regions_shown: style.regions_shown,
         bbox: Some([[phys_bb[0], 0.0, phys_bb[2]], [phys_bb[1], 0.0, phys_bb[3]]]),
-        discrete_palette: true,
+        discrete_palette: heatmap.is_none(),
+        warnings,
     })
 }
 
@@ -1770,5 +2210,6 @@ fn render_geometry_2d(
         regions_shown: style.regions_shown,
         bbox: Some([b.lo, b.hi]),
         discrete_palette: true,
+        warnings: Vec::new(),
     })
 }

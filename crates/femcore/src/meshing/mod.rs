@@ -343,7 +343,7 @@ pub fn mesh_evaluated_native_report_with_active(
 ) -> Result<NativeMeshTuple, String> {
     let (mesh, labels, eval, adapt, pml_rep, warnings) =
         mesh_evaluated_native_inner_with_active(ev, plan, active_domains)?;
-    let report = crate::meshing::request::summarise_native_mesh(
+    let report = crate::meshing::request::summarise_native_mesh_with_active(
         &mesh,
         &labels,
         &eval,
@@ -352,6 +352,7 @@ pub fn mesh_evaluated_native_report_with_active(
         pml_rep.as_ref(),
         &[],
         &warnings,
+        active_domains,
     );
     let warnings = report.warnings.clone();
     Ok((mesh, labels, eval, adapt, report, warnings))
@@ -471,7 +472,7 @@ pub fn mesh_for_sizing_native_with_active(
         .into_iter()
         .map(|h| h.is_finite().then_some(h))
         .collect();
-    let report = crate::meshing::request::summarise_native_mesh(
+    let report = crate::meshing::request::summarise_native_mesh_with_active(
         &mesh,
         &labels,
         &eval,
@@ -480,6 +481,7 @@ pub fn mesh_for_sizing_native_with_active(
         pml_rep.as_ref(),
         &wave_sizes,
         &warnings,
+        active_domains,
     );
     let warnings = report.warnings.clone();
     Ok((mesh, labels, eval, adapt, report, warnings))
@@ -1031,7 +1033,7 @@ pub(crate) fn uses_prismatic_stack_mesher(
     uses_prismatic_stack_mesher_with_active(ev, plan, use_structured, None)
 }
 
-fn uses_prismatic_stack_mesher_with_active(
+pub(crate) fn uses_prismatic_stack_mesher_with_active(
     ev: &Evaluated,
     plan: &MeshPlan,
     use_structured: bool,

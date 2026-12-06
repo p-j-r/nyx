@@ -6,6 +6,7 @@
 mod common;
 
 mod adapt3d;
+mod adversarial_mesh3d;
 mod anisotropic;
 mod curved;
 mod electro_amr;

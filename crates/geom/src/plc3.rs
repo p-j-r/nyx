@@ -153,13 +153,13 @@ pub(crate) fn build_prims3_with_taper(
             }
         }
     }
-    let diag = world_bb.diagonal().max(1e-9);
-    let delta_eff = delta.unwrap_or_else(|| (5e-4 * diag).max(1e-12));
-    let tol = (1e-10 * diag).max(1e-14);
-    let ssi_tol = (1e-9 * diag).max(1e-12);
-    let weld_tol = (1e-9 * diag).max(1e-13);
-    let plane_eps = (1e-11 * diag).max(1e-14);
-    let coplanar_tol = (1e-10 * diag).max(1e-13);
+    let diag = world_bb.diagonal().max(1e-30);
+    let delta_eff = delta.unwrap_or_else(|| (5e-4 * diag).max(1e-30));
+    let tol = (1e-10 * diag).max(1e-30);
+    let ssi_tol = (1e-9 * diag).max(1e-30);
+    let weld_tol = (1e-9 * diag).max(1e-30);
+    let plane_eps = (1e-11 * diag).max(1e-30);
+    let coplanar_tol = (1e-10 * diag).max(1e-30);
 
     // 1. Fold finite-thickness conductor cavity sheets (`thickness > 0`) and oblique cuts into `all_prims` + `eff_regions`.
     let mut all_prims: Vec<Prim3> = prims.to_vec();
@@ -514,7 +514,7 @@ struct VertexWelder {
 
 impl VertexWelder {
     fn new(origin: V3, tol: f64) -> Self {
-        let cell_size = (8.0 * tol).max(1e-15);
+        let cell_size = (8.0 * tol).max(1e-30);
         Self { verts: Vec::new(), origin, tol, cell_size, grid: BTreeMap::new() }
     }
 
@@ -548,7 +548,8 @@ impl VertexWelder {
                                 best = match best {
                                     None => Some((d2, vid)),
                                     Some((bd2, bvid)) => {
-                                        if d2 < bd2 - 1e-30 || ((d2 - bd2).abs() <= 1e-30 && vid < bvid) {
+                                        let eps2 = (1e-12 * tol2).max(f64::MIN_POSITIVE);
+                                        if d2 < bd2 - eps2 || ((d2 - bd2).abs() <= eps2 && vid < bvid) {
                                             Some((d2, vid))
                                         } else {
                                             Some((bd2, bvid))
@@ -735,7 +736,7 @@ fn effective_solid_delta(p: &Prim3, delta_global: f64, explicit_delta: bool) -> 
         }
     };
     match min_r {
-        Some(r) if r > 0.0 => delta_global.min(2e-3 * r).max(1e-12),
+        Some(r) if r > 0.0 => delta_global.min(2e-3 * r).max(1e-30),
         _ => delta_global,
     }
 }
@@ -783,7 +784,8 @@ fn emit_tri(
     let p0 = weld.verts[tri_v[0] as usize];
     let p1 = weld.verts[tri_v[1] as usize];
     let p2 = weld.verts[tri_v[2] as usize];
-    if norm3(cross3(sub3(p1, p0), sub3(p2, p0))) <= 1e-28 {
+    let area_eps = (1e-4 * weld.tol) * (1e-4 * weld.tol);
+    if norm3(cross3(sub3(p1, p0), sub3(p2, p0))) <= area_eps {
         return;
     }
     let bb = &mut surf_bbox[surface_id.0 as usize];
@@ -819,7 +821,7 @@ fn build_cut_prim(n: V3, off: f64, keep: Keep, feature: FeatureId, name: &str, m
     let v = cross3(n, u);
     let mc = if mb.is_empty() { [0.0; 3] } else { mb.center() };
     let dist_mc = (dot3(n, mc) - off).abs();
-    let big = if mb.is_empty() { 10.0 * off.abs().max(1.0) } else { (10.0 * (diag + dist_mc)).max(1e-6) };
+    let big = if mb.is_empty() { 10.0 * off.abs().max(1.0) } else { (10.0 * (diag + dist_mc)).max(1e-30) };
     let q = sub3(mc, mul3(n, dot3(n, mc) - off));
     let corner =
         |x: f64, y: f64, z: f64| add3(add3(q, add3(mul3(u, x * big), mul3(v, y * big))), mul3(n, sgn * z * big));
@@ -985,7 +987,7 @@ fn discretize_dgeom_2d(geom: &DGeom, delta_loc: f64) -> Vec<V2> {
                 sub_q(p0, m01, m, tol, depth + 1, out);
                 sub_q(m, m12, p2, tol, depth + 1, out);
             }
-            sub_q(p0, p1, p2, delta_loc.max(1e-12), 0, &mut out);
+            sub_q(p0, p1, p2, delta_loc.max(1e-30), 0, &mut out);
             out
         }
         DGeom::CubicBezier { p0, p1, p2, p3 } => {
@@ -1008,7 +1010,7 @@ fn discretize_dgeom_2d(geom: &DGeom, delta_loc: f64) -> Vec<V2> {
                 sub_c(p0, m01, a, m, tol, depth + 1, out);
                 sub_c(m, b, m23, p3, tol, depth + 1, out);
             }
-            sub_c(p0, p1, p2, p3, delta_loc.max(1e-12), 0, &mut out);
+            sub_c(p0, p1, p2, p3, delta_loc.max(1e-30), 0, &mut out);
             out
         }
     }
@@ -1035,7 +1037,7 @@ fn decompose_prim3(
                 return Ok(());
             }
             let segs = shape_world_segs_2d(shape, xf, *style, *axis);
-            let delta_loc = (delta / p.pose.scale.max(1e-30)).max(1e-13);
+            let delta_loc = (delta / p.pose.scale.max(1e-30)).max(1e-30);
 
             // Discretize 2D perimeter first.
             let mut perim_2d: Vec<V2> = Vec::new();
@@ -1048,22 +1050,15 @@ fn decompose_prim3(
                 }
                 let start_idx = perim_2d.len();
                 for (k, &pt) in pts.iter().enumerate() {
-                    if k == 0
-                        && !perim_2d.is_empty()
-                        && dist2(*perim_2d.last().unwrap(), pt) <= 1e-11 * delta_loc.max(1.0)
-                    {
+                    if k == 0 && !perim_2d.is_empty() && dist2(*perim_2d.last().unwrap(), pt) <= 1e-8 * delta_loc {
                         continue;
                     }
-                    if k + 1 == pts.len()
-                        && !perim_2d.is_empty()
-                        && dist2(perim_2d[0], pt) <= 1e-11 * delta_loc.max(1.0)
-                    {
+                    if k + 1 == pts.len() && !perim_2d.is_empty() && dist2(perim_2d[0], pt) <= 1e-8 * delta_loc {
                         continue;
                     }
                     perim_2d.push(pt);
                 }
-                let seg_start = if start_idx > 0 && dist2(perim_2d[start_idx - 1], pts[0]) <= 1e-11 * delta_loc.max(1.0)
-                {
+                let seg_start = if start_idx > 0 && dist2(perim_2d[start_idx - 1], pts[0]) <= 1e-8 * delta_loc {
                     start_idx - 1
                 } else {
                     start_idx
@@ -1654,12 +1649,13 @@ fn decompose_revolved(
     }
     let rpose = right_handed_axis_pose(&p.pose, p.pose.apply(rev.c));
     let r_max = rev.pts.iter().map(|q| q[0]).fold(0.0_f64, f64::max);
+    let r_scale = r_max.max(rev.pts.iter().map(|q| q[1].abs()).fold(0.0_f64, f64::max)).max(1e-30);
     let n_phi = angular_steps_for_chord(p.pose.scale * r_max, TAU, delta, 24, 160);
 
     // Pre-allocate shared rings for every profile vertex so adjacent revolved segments are 100% conforming.
     let mut rings: Vec<Vec<u32>> = Vec::with_capacity(n_pts);
     for &pt in &rev.pts {
-        if pt[0] <= 1e-15 {
+        if pt[0] <= 1e-15 * r_scale {
             rings.push(vec![weld.insert(rpose.apply([0.0, 0.0, pt[1]]))]);
         } else {
             let r: Vec<u32> = (0..n_phi)
@@ -1675,11 +1671,11 @@ fn decompose_revolved(
     for i in 0..n_pts {
         let j = (i + 1) % n_pts;
         let (a, b) = (rev.pts[i], rev.pts[j]);
-        if a[0] <= 1e-15 && b[0] <= 1e-15 {
+        if a[0] <= 1e-15 * r_scale && b[0] <= 1e-15 * r_scale {
             continue;
         }
         let seg_len = dist2(a, b);
-        if seg_len <= 1e-15 {
+        if seg_len <= 1e-15 * r_scale {
             continue;
         }
         let dr = b[0] - a[0];
@@ -1779,15 +1775,15 @@ fn decompose_sheet_leaf(
 
     if let SolidGeom::Prism { shape, xf, axis, style, .. } = &leaf.solid {
         let segs = shape_world_segs_2d(shape, xf, *style, *axis);
-        let delta_loc = (delta / leaf.pose.scale.max(1e-30)).max(1e-13);
+        let delta_loc = (delta / leaf.pose.scale.max(1e-30)).max(1e-30);
         let mut ring_2d: Vec<V2> = Vec::new();
         for seg in &segs {
             let pts = discretize_dgeom_2d(&seg.geom, delta_loc);
             for (k, &pt) in pts.iter().enumerate() {
-                if k == 0 && !ring_2d.is_empty() && dist2(*ring_2d.last().unwrap(), pt) <= 1e-11 * delta_loc.max(1.0) {
+                if k == 0 && !ring_2d.is_empty() && dist2(*ring_2d.last().unwrap(), pt) <= 1e-8 * delta_loc {
                     continue;
                 }
-                if k + 1 == pts.len() && !ring_2d.is_empty() && dist2(ring_2d[0], pt) <= 1e-11 * delta_loc.max(1.0) {
+                if k + 1 == pts.len() && !ring_2d.is_empty() && dist2(ring_2d[0], pt) <= 1e-8 * delta_loc {
                     continue;
                 }
                 ring_2d.push(pt);
@@ -2469,7 +2465,7 @@ impl TriPlane2d {
     fn from_tri(a: V3, b: V3, c: V3) -> Option<Self> {
         let cr = cross3(sub3(b, a), sub3(c, a));
         let len = norm3(cr);
-        if len <= 1e-28 {
+        if !(len > 1e-300 && len.is_finite()) {
             return None;
         }
         let n = mul3(cr, 1.0 / len);
@@ -3047,7 +3043,7 @@ fn arrange_triangles_exact(
             }
         }
 
-        let span = dist2(pts2[0], pts2[1]).max(dist2(pts2[1], pts2[2])).max(dist2(pts2[2], pts2[0])).max(1e-12);
+        let span = dist2(pts2[0], pts2[1]).max(dist2(pts2[1], pts2[2])).max(dist2(pts2[2], pts2[0])).max(1e-30);
         let sub = cdt_2d(&pts2, vec![[0, 1, 2]], &boundary_chains, &interior_verts, &c_edges, span);
         for [a, b, c] in sub {
             out_tris.push(ArrangedTri { v: [local_ids[a], local_ids[b], local_ids[c]], owners: vec![owner.clone()] });
@@ -3083,7 +3079,7 @@ fn arrange_triangles_exact(
             pts2.push(p2);
             interior_verts.push(lid);
         }
-        let span = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).max(diag).max(1e-9);
+        let span = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).max(diag).max(1e-30);
         let cx = 0.5 * (lo[0] + hi[0]);
         let cy = 0.5 * (lo[1] + hi[1]);
         let r = 8.0 * span;
@@ -3256,7 +3252,7 @@ fn classify_arranged_triangles(
         })
         .collect();
     let solid_bvh = AabbBvh3::build(solid_boxes);
-    let pad = 4.0 * diag * 1e-6 + 1e-9;
+    let pad = (4.0e-6 * diag).max(1e-30);
 
     let mut kept: Vec<KeptTri> = Vec::with_capacity(arranged.len());
 
@@ -3822,7 +3818,7 @@ fn snap_outward_pml_outer_vertices(
     };
 
     let curved_eps = (4.0 * delta).max(1e-6 * diag);
-    let plane_eps = (1e-6 * diag).max(1e-12);
+    let plane_eps = (1e-6 * diag).max(1e-30);
     let area_min = 1e-24 * diag * diag;
 
     let mut proposed = verts.to_vec();
@@ -3956,7 +3952,7 @@ fn build_crease_geom_for_chain(
         }
     }
 
-    let end_guard = (64.0 * 1e-9 * diag + 5e-8 * diag).max(1e-18);
+    let end_guard = (1.14e-7 * diag).max(1e-30);
     let endpoints_match = |cr: &CreaseGeom, cverts: &[u32]| -> bool {
         let a = plc_verts[cverts[0] as usize];
         let b = plc_verts[*cverts.last().unwrap() as usize];
@@ -4075,7 +4071,7 @@ fn build_crease_geom_for_chain(
             let a12 = dot3(v1, v2);
             let a22 = dot3(v2, v2);
             let det = a11 * a22 - a12 * a12;
-            if det.abs() > 1e-24 {
+            if det.abs() > 1e-12 * a11 * a22 {
                 let alpha = (rhs1 * a22 - rhs2 * a12) / det;
                 let beta = (a11 * rhs2 - a12 * rhs1) / det;
                 let center = add3(p_a, add3(mul3(v1, alpha), mul3(v2, beta)));

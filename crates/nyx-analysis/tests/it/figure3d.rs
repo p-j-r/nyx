@@ -1094,3 +1094,181 @@ fn mesh_figure_on_mixed_100k_mixed_cells_finishes_under_one_second() {
         }
     }
 }
+
+#[test]
+fn pre_solve_heatmaps_quality_lambda_per_h_and_curved_jacobian_render_2d_and_3d() {
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::mesh::mixed::MixedDiscretisation;
+    use nyx_analysis::figure::{geometry_figure, mesh_figure_on_mixed, FigureFocus, OverlayKind};
+    use std::collections::BTreeMap;
+
+    // 1. 2D mixed Tri+Quad mesh
+    let mut cm2 = CellMesh::<2>::new();
+    cm2.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [2.0, 0.0], [2.0, 1.0]];
+    cm2.push_cell(CellType::Quad, &[0, 1, 2, 3], 1);
+    cm2.push_cell(CellType::Tri, &[1, 4, 2], 2);
+    cm2.push_cell(CellType::Tri, &[4, 5, 2], 2);
+    let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+
+    let fig2_q = mesh_figure_on_mixed(
+        &md2,
+        None,
+        &FigureOptions { kind: Kind::Quad, overlay: OverlayKind::Quality, ..Default::default() },
+        Some("2D Quality"),
+        &[],
+    )
+    .unwrap();
+    assert!(!fig2_q.discrete_palette);
+    assert!(fig2_q.warnings.is_empty());
+    let (w2q, h2q, px2q) = decode_png(&fig2_q.canvas.to_png(1.0).unwrap());
+    assert!(w2q > 120 && h2q > 120 && count_non_bg_pixels(&px2q, [255, 255, 255]) > 500);
+
+    let mut wl2 = BTreeMap::new();
+    wl2.insert(1, 10.0);
+    wl2.insert(2, 6.0);
+    let fig2_lh = mesh_figure_on_mixed(
+        &md2,
+        None,
+        &FigureOptions {
+            kind: Kind::Quad,
+            overlay: OverlayKind::LambdaPerH,
+            domain_wavelengths: wl2,
+            ..Default::default()
+        },
+        Some("2D Lambda/h"),
+        &[],
+    )
+    .unwrap();
+    assert!(!fig2_lh.discrete_palette);
+    let (_, _, px2lh) = decode_png(&fig2_lh.canvas.to_png(1.0).unwrap());
+    assert!(count_non_bg_pixels(&px2lh, [255, 255, 255]) > 500);
+
+    assert!(
+        mesh_figure_on_mixed(
+            &md2,
+            None,
+            &FigureOptions { kind: Kind::Quad, overlay: OverlayKind::LambdaPerH, ..Default::default() },
+            None,
+            &[],
+        )
+        .is_err(),
+        "lambda_per_h without domain_wavelengths must fail cleanly"
+    );
+
+    let fig2_str_cj = mesh_figure_on_mixed(
+        &md2,
+        None,
+        &FigureOptions { kind: Kind::Quad, overlay: OverlayKind::CurvedJacobian, ..Default::default() },
+        Some("2D Straight CJ"),
+        &[],
+    )
+    .unwrap();
+    assert!(!fig2_str_cj.discrete_palette);
+    assert!(fig2_str_cj.warnings.iter().any(|w| w.contains("no curved edges")));
+
+    // 2. 3D Tet mesh: Quality, LambdaPerH, and Worst-Cell Focus
+    let sm3 = brick_mesh_3d(3, 3, 3, [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], None);
+    let md3 = MixedDiscretisation::from_simplex_mesh(&sm3).unwrap();
+
+    for kind in [Kind::Mesh3d, Kind::Cutaway3d] {
+        let mut opts = FigureOptions {
+            kind,
+            overlay: OverlayKind::Quality,
+            focus: Some(FigureFocus {
+                target: Some("worst_cells".into()),
+                bounds: Some([0.1, 0.7, 0.1, 0.7, 0.1, 0.7]),
+                markers: vec![([0.35, 0.35, 0.35], "#1 J=0.50".into())],
+            }),
+            ..Default::default()
+        };
+        if kind == Kind::Cutaway3d {
+            opts.clip = Some(ClipBox { xmax: Some(0.6), ..Default::default() });
+        }
+        let fig = mesh_figure_on_mixed(&md3, None, &opts, Some("3D Quality"), &[]).unwrap();
+        assert!(!fig.discrete_palette);
+        let (w, h, px) = decode_png(&fig.canvas.to_png(1.0).unwrap());
+        assert!(w > 150 && h > 150 && count_non_bg_pixels(&px, [255, 255, 255]) > 1500);
+    }
+
+    let mut wl3 = BTreeMap::new();
+    wl3.insert(1, 2.0);
+    wl3.insert(2, 1.0);
+    let fig3_lh = mesh_figure_on_mixed(
+        &md3,
+        None,
+        &FigureOptions {
+            kind: Kind::Mesh3d,
+            overlay: OverlayKind::LambdaPerH,
+            domain_wavelengths: wl3,
+            ..Default::default()
+        },
+        Some("3D Lambda/h"),
+        &[],
+    )
+    .unwrap();
+    let (_, _, px3lh) = decode_png(&fig3_lh.canvas.to_png(1.0).unwrap());
+    assert!(count_non_bg_pixels(&px3lh, [255, 255, 255]) > 1500);
+
+    // 3. Curved P2 3D single/two-tet mesh: valid vs inverted curved Jacobian warning
+    let mut cm_valid = CellMesh::<3>::new();
+    cm_valid.points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    cm_valid.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+    cm_valid.push_facet(&[0, 1, 2], 1);
+    cm_valid.set_edge_nodes([([0, 1], [0.5, -0.005, -0.005])]);
+    let md_valid = MixedDiscretisation::from_cell_mesh(&cm_valid).unwrap();
+    let fig_cv_ok = mesh_figure_on_mixed(
+        &md_valid,
+        None,
+        &FigureOptions { kind: Kind::Mesh3d, overlay: OverlayKind::CurvedJacobian, ..Default::default() },
+        Some("Curved P2 OK"),
+        &[],
+    )
+    .unwrap();
+    assert!(!fig_cv_ok.discrete_palette);
+    assert!(fig_cv_ok.warnings.is_empty(), "unexpected warnings: {:?}", fig_cv_ok.warnings);
+    let (_, _, px_cv_ok) = decode_png(&fig_cv_ok.canvas.to_png(1.0).unwrap());
+    assert!(count_non_bg_pixels(&px_cv_ok, [255, 255, 255]) > 500);
+
+    // Pull edge midpoint past opposite face to invert P2 Bernstein Jacobian
+    let mut cm_bad = CellMesh::<3>::new();
+    cm_bad.points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    cm_bad.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+    cm_bad.push_facet(&[0, 1, 2], 1);
+    cm_bad.set_edge_nodes([([0, 1], [0.5, 1.5, 0.0])]);
+    let md_bad = MixedDiscretisation::from_cell_mesh(&cm_bad).unwrap();
+    let fig_cv_bad = mesh_figure_on_mixed(
+        &md_bad,
+        None,
+        &FigureOptions { kind: Kind::Mesh3d, overlay: OverlayKind::CurvedJacobian, ..Default::default() },
+        Some("Curved P2 Bad"),
+        &[],
+    )
+    .unwrap();
+    assert!(!fig_cv_bad.discrete_palette);
+    assert!(
+        fig_cv_bad.warnings.iter().any(|w| w.contains("non-positive scaled Jacobian")),
+        "expected non-positive curved Jacobian warning, got {:?}",
+        fig_cv_bad.warnings
+    );
+    let (_, _, px_cv_bad) = decode_png(&fig_cv_bad.canvas.to_png(1.0).unwrap());
+    assert!(count_non_bg_pixels(&px_cv_bad, [255, 255, 255]) > 500);
+
+    // 4. geometry_figure refuses mesh-only heatmap overlays cleanly
+    let mut gm = geom::model::Model::new_3d();
+    let bx = gm.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    gm.overlay(&[("dom", bx)]);
+    let gev = gm.eval(geom::eval::Tier::Complex).unwrap();
+    for ov in [OverlayKind::Quality, OverlayKind::LambdaPerH, OverlayKind::CurvedJacobian] {
+        assert!(
+            geometry_figure(
+                &gev,
+                None,
+                &FigureOptions { kind: Kind::Quad, overlay: ov, ..Default::default() },
+                None,
+                &[]
+            )
+            .is_err(),
+            "geometry_figure must reject heatmap overlay {ov:?}"
+        );
+    }
+}

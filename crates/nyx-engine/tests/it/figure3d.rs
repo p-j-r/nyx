@@ -522,3 +522,76 @@ fn figure_geometry_and_mesh_2d_and_3d_inline_side_channel_overlays_focus_and_z_s
     assert!(e3.call("figure", &json!({ "source": "unknown" })).is_err());
     assert!(e3.call("figure", &json!({ "source": "result" })).is_err());
 }
+
+#[test]
+fn engine_figure_mesh_heatmaps_and_focus_worst_cells() {
+    // 1. Wave project (`ems` driven study at 193 THz) with curved cylinder core
+    let mut e = Engine::new();
+    e.call("project_new", &json!({ "title": "Curved Fiber", "dim": 3, "h": 0.45e-6, "curved": true })).unwrap();
+    e.call("add_box", &json!({ "name": "clad", "min": [-1.2e-6, 0.0, -1.2e-6], "max": [1.2e-6, 1.0e-6, 1.2e-6] }))
+        .unwrap();
+    e.call("add_cylinder", &json!({ "name": "core", "base": [0.0, 0.0, 0.0], "axis": "Y", "r": 0.45e-6, "h": 1.0e-6 }))
+        .unwrap();
+    e.call(
+        "add_overlay",
+        &json!({ "regions": [{ "name": "SiO2", "input": "clad" }, { "name": "Si", "input": "core" }] }),
+    )
+    .unwrap();
+    e.call(
+        "add_physics",
+        &json!({ "physics": "ems", "study": "driven", "order": 2, "study_params": { "freqs_hz": [193.4e12] } }),
+    )
+    .unwrap();
+    e.call("set_material", &json!({ "physics": "ems", "region": "SiO2", "material": { "eps_r": 2.1 } })).unwrap();
+    e.call("set_material", &json!({ "physics": "ems", "region": "Si", "material": { "eps_r": 12.0 } })).unwrap();
+
+    for ov in ["quality", "lambda_per_h", "curved_jacobian"] {
+        let rep = e.call("figure", &json!({ "source": "mesh", "overlay": ov, "kind": "mesh3d" })).unwrap();
+        assert_eq!(rep["overlay"], ov);
+        assert_eq!(rep["inline_attached"], true, "overlay {ov} inline_attached failed: {rep}");
+        let imgs = e.take_inline_images();
+        assert_eq!(imgs.len(), 1);
+        assert_inline_png_valid(&imgs[0]);
+    }
+
+    // `focus: "worst_cells"` returns worst cell stats & tighter bounds
+    let rep_all = e.call("figure", &json!({ "source": "mesh", "kind": "mesh3d", "inline": false })).unwrap();
+    let rep_wc = e
+        .call("figure", &json!({ "source": "mesh", "kind": "mesh3d", "overlay": "quality", "focus": "worst_cells" }))
+        .unwrap();
+    assert_eq!(rep_wc["inline_attached"], true);
+    assert!(rep_wc["worst_cells"].is_object(), "expected worst_cells manifest field: {rep_wc}");
+    assert!(rep_wc["worst_cells"]["min_scaled_jacobian"].as_f64().is_some());
+    assert!(rep_wc["worst_cells"]["min_dihedral_deg"].as_f64().is_some());
+    assert!(rep_wc["worst_cells"]["cells"].as_array().is_some_and(|a| !a.is_empty()));
+    let w_all = rep_all["window"].as_array().unwrap();
+    let w_wc = rep_wc["window"].as_array().unwrap();
+    let span_all = w_all[1].as_f64().unwrap() - w_all[0].as_f64().unwrap();
+    let span_wc = w_wc[1].as_f64().unwrap() - w_wc[0].as_f64().unwrap();
+    assert!(span_wc < span_all, "worst_cells focus should zoom in ({span_wc} vs {span_all})");
+    let wc_imgs = e.take_inline_images();
+    assert_eq!(wc_imgs.len(), 1);
+    assert_inline_png_valid(&wc_imgs[0]);
+
+    // Pre-solve mesh-only heatmaps & worst_cells rejected on geometry
+    assert!(e.call("figure", &json!({ "source": "geometry", "overlay": "quality" })).is_err());
+    assert!(e.call("figure", &json!({ "source": "geometry", "focus": "worst_cells" })).is_err());
+
+    // 2. Non-wave electrostatics project (`dfs`): `lambda_per_h` fails clearly, `curved_jacobian` warns on linear mesh
+    let mut e_dfs = Engine::new();
+    e_dfs.call("project_new", &json!({ "title": "Electrostatics Box", "dim": 3, "h": 0.4, "curved": false })).unwrap();
+    e_dfs.call("add_box", &json!({ "name": "box", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] })).unwrap();
+    e_dfs.call("add_overlay", &json!({ "regions": [{ "name": "Air", "input": "box" }] })).unwrap();
+    e_dfs.call("add_physics", &json!({ "physics": "dfs", "study": "electrostatics", "order": 1 })).unwrap();
+    e_dfs.call("set_material", &json!({ "physics": "dfs", "region": "Air", "material": { "eps_r": 1.0 } })).unwrap();
+
+    let err_lh = e_dfs.call("figure", &json!({ "source": "mesh", "overlay": "lambda_per_h" })).unwrap_err();
+    assert!(err_lh.to_string().contains("wavelength"), "unexpected error: {err_lh}");
+
+    let rep_cj_lin =
+        e_dfs.call("figure", &json!({ "source": "mesh", "kind": "mesh3d", "overlay": "curved_jacobian" })).unwrap();
+    assert!(
+        rep_cj_lin["warnings"].as_array().is_some_and(|w| !w.is_empty()),
+        "expected curved_jacobian warning on linear mesh: {rep_cj_lin}"
+    );
+}

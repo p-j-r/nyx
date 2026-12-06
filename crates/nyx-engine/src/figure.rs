@@ -18,7 +18,7 @@ use nyx_analysis::figure::{
 };
 use nyx_physics::{BcSpec, Error, LabelResolver, Scalar, SolveResult};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const MAX_INLINE_PIXELS: usize = 1_048_576;
@@ -596,6 +596,193 @@ fn build_lint_focus(
     (Some(FigureFocus { target: Some("lint".to_string()), bounds, markers }), Some(report), None)
 }
 
+fn build_worst_cells_focus(
+    mixed_mesh: &femcore::mesh::mixed::MixedDiscretisation,
+    labels: &LabelMap,
+    base: FigureFocus,
+) -> Result<(Option<FigureFocus>, Option<Value>), Error> {
+    use femcore::mesh::quality::{
+        cell_angles_2d_deg, cell_dihedral_range_deg, cell_scaled_jacobian_min, ANGLE_POOR_MAX_DEG_2D,
+        ANGLE_POOR_MIN_DEG_2D, DIHEDRAL_SLIVER_MAX_DEG, DIHEDRAL_SLIVER_MIN_DEG,
+    };
+
+    let nc = mixed_mesh.n_cells();
+    if nc == 0 {
+        return Ok((None, None));
+    }
+
+    struct CellRank {
+        c: usize,
+        q: f64,
+        ang_min: f64,
+        ang_max: f64,
+        xyz: [f64; 3],
+        lo: [f64; 3],
+        hi: [f64; 3],
+    }
+
+    let (mlo, mhi) = mixed_mesh.bbox();
+    let mesh_diag =
+        ((mhi[0] - mlo[0]).powi(2) + (mhi[1] - mlo[1]).powi(2) + (mhi[2] - mlo[2]).powi(2)).sqrt().max(1e-30);
+
+    let mut ranked = Vec::with_capacity(nc);
+    let mut poor_count = 0usize;
+    let mut global_ang_min = f64::INFINITY;
+    let mut global_ang_max = f64::NEG_INFINITY;
+
+    if mixed_mesh.dim == 2 {
+        let cm = mixed_mesh.to_cell_mesh::<2>().map_err(Error::invalid)?;
+        for c in 0..nc {
+            let q = cell_scaled_jacobian_min(&cm, c);
+            let (amin, amax) = cell_angles_2d_deg(&cm, c);
+            if amin.is_finite() {
+                global_ang_min = global_ang_min.min(amin);
+            }
+            if amax.is_finite() {
+                global_ang_max = global_ang_max.max(amax);
+            }
+            if !q.is_finite() || q <= 0.0 || amin < ANGLE_POOR_MIN_DEG_2D || amax > ANGLE_POOR_MAX_DEG_2D {
+                poor_count += 1;
+            }
+            let vs = cm.cell(c);
+            let mut sum = [0.0; 2];
+            let mut lo = [f64::INFINITY, 0.0, f64::INFINITY];
+            let mut hi = [f64::NEG_INFINITY, 0.0, f64::NEG_INFINITY];
+            for &v in vs {
+                let p = cm.points[v as usize];
+                sum[0] += p[0];
+                sum[1] += p[1];
+                lo[0] = lo[0].min(p[0]);
+                hi[0] = hi[0].max(p[0]);
+                lo[2] = lo[2].min(p[1]);
+                hi[2] = hi[2].max(p[1]);
+            }
+            let n = vs.len().max(1) as f64;
+            ranked.push(CellRank { c, q, ang_min: amin, ang_max: amax, xyz: [sum[0] / n, 0.0, sum[1] / n], lo, hi });
+        }
+    } else {
+        let cm = mixed_mesh.to_cell_mesh::<3>().map_err(Error::invalid)?;
+        for c in 0..nc {
+            let q = cell_scaled_jacobian_min(&cm, c);
+            let (dmin, dmax) = cell_dihedral_range_deg(&cm, c);
+            if dmin.is_finite() {
+                global_ang_min = global_ang_min.min(dmin);
+            }
+            if dmax.is_finite() {
+                global_ang_max = global_ang_max.max(dmax);
+            }
+            if !q.is_finite() || q <= 0.0 || dmin < DIHEDRAL_SLIVER_MIN_DEG || dmax > DIHEDRAL_SLIVER_MAX_DEG {
+                poor_count += 1;
+            }
+            let vs = cm.cell(c);
+            let mut sum = [0.0; 3];
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for &v in vs {
+                let p = cm.points[v as usize];
+                for k in 0..3 {
+                    sum[k] += p[k];
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            let n = vs.len().max(1) as f64;
+            ranked.push(CellRank {
+                c,
+                q,
+                ang_min: dmin,
+                ang_max: dmax,
+                xyz: [sum[0] / n, sum[1] / n, sum[2] / n],
+                lo,
+                hi,
+            });
+        }
+    }
+
+    ranked.sort_by(|a, b| a.q.total_cmp(&b.q).then(a.c.cmp(&b.c)));
+    let top_k = ranked.len().min(5);
+    let anchor = &ranked[0];
+    let mut box_lo = anchor.lo;
+    let mut box_hi = anchor.hi;
+    let cluster_r2 = (0.15 * mesh_diag).powi(2);
+    for cr in &ranked[1..top_k] {
+        let d2 = (0..3).map(|k| (cr.xyz[k] - anchor.xyz[k]).powi(2)).sum::<f64>();
+        if d2 <= cluster_r2 {
+            for k in 0..3 {
+                box_lo[k] = box_lo[k].min(cr.lo[k]);
+                box_hi[k] = box_hi[k].max(cr.hi[k]);
+            }
+        }
+    }
+
+    let bounds = base.bounds.unwrap_or_else(|| {
+        let cluster_diag =
+            ((box_hi[0] - box_lo[0]).powi(2) + (box_hi[1] - box_lo[1]).powi(2) + (box_hi[2] - box_lo[2]).powi(2))
+                .sqrt();
+        let pad = (0.5 * cluster_diag).max(0.04 * mesh_diag);
+        let edge_tol = 0.02 * mesh_diag;
+        let clamp_k = |k: usize| {
+            let lo = (box_lo[k] - pad).max(mlo[k] - edge_tol);
+            let hi = (box_hi[k] + pad).min(mhi[k] + edge_tol);
+            (lo, hi)
+        };
+        if mixed_mesh.dim == 2 {
+            let (x0, x1) = clamp_k(0);
+            let (z0, z1) = clamp_k(2);
+            [x0, x1, 0.0, 0.0, z0, z1]
+        } else {
+            let (x0, x1) = clamp_k(0);
+            let (y0, y1) = clamp_k(1);
+            let (z0, z1) = clamp_k(2);
+            [x0, x1, y0, y1, z0, z1]
+        }
+    });
+
+    let mut markers = Vec::with_capacity(top_k);
+    for (rank, cr) in ranked[..top_k].iter().enumerate() {
+        let in_win = cr.xyz[0] >= bounds[0]
+            && cr.xyz[0] <= bounds[1]
+            && cr.xyz[2] >= bounds[4]
+            && cr.xyz[2] <= bounds[5]
+            && (mixed_mesh.dim == 2 || (cr.xyz[1] >= bounds[2] && cr.xyz[1] <= bounds[3]));
+        if in_win || rank == 0 {
+            markers.push((cr.xyz, format!("#{} J={:.2}", rank + 1, cr.q)));
+        }
+    }
+
+    let ang_min_key = if mixed_mesh.dim == 2 { "min_angle_deg" } else { "min_dihedral_deg" };
+    let ang_max_key = if mixed_mesh.dim == 2 { "max_angle_deg" } else { "max_dihedral_deg" };
+    let cells_json: Vec<Value> = ranked[..top_k]
+        .iter()
+        .map(|cr| {
+            let dom_id = mixed_mesh.cell_labels[cr.c];
+            let dom_name = labels
+                .domains
+                .iter()
+                .find(|d| d.id == dom_id)
+                .map_or_else(|| format!("domain {dom_id}"), |d| d.name.clone());
+            json!({
+                "cell": cr.c,
+                "domain": dom_name,
+                "scaled_jacobian": cr.q,
+                ang_min_key: cr.ang_min,
+                ang_max_key: cr.ang_max,
+                "xyz": cr.xyz,
+            })
+        })
+        .collect();
+
+    let stats = json!({
+        "min_scaled_jacobian": anchor.q,
+        ang_min_key: global_ang_min,
+        ang_max_key: global_ang_max,
+        "poor_count": poor_count,
+        "focus_bounds": bounds,
+        "cells": cells_json,
+    });
+    Ok((Some(FigureFocus { target: Some("worst_cells".to_string()), bounds: Some(bounds), markers }), Some(stats)))
+}
+
 fn resolve_bc_overlay_tag(
     ev: &Evaluated,
     labels: Option<&LabelMap>,
@@ -810,6 +997,39 @@ fn encode_compact_inline(canvas: &Canvas, requested_scale: f64) -> Result<Encode
 }
 
 impl Engine {
+    fn resolve_domain_wavelengths(&self, physics: Option<&str>, labels: &LabelMap) -> BTreeMap<i32, f64> {
+        let lib = self.library().ok();
+        let sizings: Vec<nyx_physics::Sizing> = if let Some(p) = physics {
+            self.registry
+                .get(p)
+                .and_then(|ph| self.project.spec(p).map(|sp| ph.sizing(sp, lib.as_ref())))
+                .into_iter()
+                .collect()
+        } else {
+            self.project
+                .physics
+                .iter()
+                .filter_map(|spec| self.registry.get(&spec.physics).map(|ph| ph.sizing(spec, lib.as_ref())))
+                .collect()
+        };
+        let names: Vec<&str> = labels.domains.iter().map(|d| d.name.as_str()).collect();
+        let mut out = BTreeMap::new();
+        for sz in sizings {
+            if sz.wavelengths.is_empty() {
+                continue;
+            }
+            let exp = sz.expand_wildcards(&names);
+            for d in &labels.domains {
+                if let Some(&lam) = exp.wavelengths.get(&d.name) {
+                    if lam.is_finite() && lam > 0.0 {
+                        out.entry(d.id).and_modify(|cur: &mut f64| *cur = cur.min(lam)).or_insert(lam);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn figure_mesh_model(&self, physics: Option<&str>) -> Result<Arc<MeshedModel>, Error> {
         self.project.geometry.validate().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
         if let Some(p) = physics {
@@ -998,10 +1218,19 @@ impl Engine {
         o.overlay = match args.get("overlay") {
             None | Some(Value::Null) => OverlayKind::Regions,
             Some(Value::String(s)) => OverlayKind::parse(s).ok_or_else(|| {
-                Error::invalid(format!("there is no `overlay` mode '{s}' (regions, bcs, ports, pml)"))
+                Error::invalid(format!(
+                    "there is no `overlay` mode '{s}' (regions, bcs, ports, pml, quality, lambda_per_h, curved_jacobian)"
+                ))
             })?,
-            Some(_) => return Err(Error::invalid("`overlay` must be 'regions', 'bcs', 'ports', or 'pml'")),
+            Some(_) => {
+                return Err(Error::invalid(
+                    "`overlay` must be 'regions', 'bcs', 'ports', 'pml', 'quality', 'lambda_per_h', or 'curved_jacobian'",
+                ))
+            }
         };
+        if source != FigureSource::Mesh && o.overlay.is_heatmap() {
+            return Err(Error::invalid(format!("`overlay = \"{}\"` requires `source: \"mesh\"`", o.overlay.as_str())));
+        }
         o.z_scale = real(args, "z_scale")?;
         if let Some(zs) = o.z_scale {
             if !(zs.is_finite() && zs > 0.0) {
@@ -1028,8 +1257,16 @@ impl Engine {
 
         let mut lint_report_out: Option<crate::lint::UnifiedLintReport> = None;
         let mut lint_note: Option<String> = None;
+        let mut worst_cells_out: Option<Value> = None;
         let is_lint_focus =
             parsed_focus.as_ref().and_then(|f| f.target.as_deref()).is_some_and(|t| t.eq_ignore_ascii_case("lint"));
+        let is_worst_cells_focus = parsed_focus
+            .as_ref()
+            .and_then(|f| f.target.as_deref())
+            .is_some_and(|t| t.eq_ignore_ascii_case("worst_cells"));
+        if is_worst_cells_focus && source != FigureSource::Mesh {
+            return Err(Error::invalid("`focus: \"worst_cells\"` is only supported with `source: \"mesh\"`"));
+        }
 
         let fig = match source {
             FigureSource::Geometry => {
@@ -1061,6 +1298,9 @@ impl Engine {
                 let ev = model.evaluated();
                 let labels = model.labels();
                 let overlay_tags = collect_overlay_tags(&self.project, physics, ev, Some(labels), Some(&model));
+                if o.overlay == OverlayKind::LambdaPerH {
+                    o.domain_wavelengths = self.resolve_domain_wavelengths(physics, labels);
+                }
                 let swept_y = if ev.list.dim == 2 && mixed_mesh.dim == 3 {
                     let (lo, hi) = mixed_mesh.bbox();
                     Some((lo[1], hi[1]))
@@ -1072,6 +1312,11 @@ impl Engine {
                     let (f, rep, note) = build_lint_focus(self, ev, base, swept_y);
                     lint_report_out = rep;
                     lint_note = note;
+                    f
+                } else if is_worst_cells_focus {
+                    let base = parsed_focus.expect("is_worst_cells_focus implies Some");
+                    let (f, wc_stats) = build_worst_cells_focus(&mixed_mesh, labels, base)?;
+                    worst_cells_out = wc_stats;
                     f
                 } else {
                     resolve_focus_for_eval(parsed_focus, ev, Some(labels), &overlay_tags, swept_y)
@@ -1315,6 +1560,12 @@ impl Engine {
         }
         if let Some(note) = lint_note {
             out.insert("note".into(), json!(note));
+        }
+        if let Some(wc) = worst_cells_out {
+            out.insert("worst_cells".into(), wc);
+        }
+        if !fig.warnings.is_empty() {
+            out.insert("warnings".into(), json!(fig.warnings));
         }
         Ok(Value::Object(out))
     }

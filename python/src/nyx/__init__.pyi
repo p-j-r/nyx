@@ -1409,7 +1409,7 @@ class Session:
     def figure(self, *, arrows: Any = ..., at: Any = ..., camera: Any = ..., clip: Any = ..., cmap: Any = ..., columns: Any = ..., core: Any = ..., expr: Any = ..., family: Any = ..., focus: Any = ..., inline: Any = ..., isosurfaces: Any = ..., kind: Any = ..., max_modes: Any = ..., modes: Any = ..., overlay: Any = ..., panel_width: Any = ..., path: Any = ..., periodic_phase: Any = ..., periodic_shift: Any = ..., physics: Any = ..., plane: Any = ..., repeat_periodic: Any = ..., scale: Any = ..., show_edges: Any = ..., source: Any = ..., warp: Any = ..., window: Any = ..., z_scale: Any = ...) -> Any:
         """Draw geometry, mesh, or result fields
 
-        Renders a 2D or 3D figure of solved fields (`source: "result"`, default), the discretised mesh (`source: "mesh"`), or the evaluated CAD/B-rep geometry (`source: "geometry"`), written to `path` (.svg or .png) or rendered in-memory as a compact inline PNG (`path` omitted, `inline: true` by default; capped at 1 MP, <= 128 KiB, max 2 per call) alongside a compact spatial JSON manifest. Pre-solve `geometry` and `mesh` views default to `kind: "quad"` (2x2 Front XZ, Right YZ, Top XY, and Iso views in 3D, or cross-section in 2D) and support `overlay` (`"regions"`, `"bcs"`, `"ports"`, `"pml"`), `focus` (`"all"`, region/boundary/feature name, or `{ target?, bounds? }`), and `z_scale` exaggeration. Result views default to `kind: "gallery"`, with 2D kinds (`gallery`, `components`) aligning each mode's phase and 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`) evaluating `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` with optional `camera`, `show_edges`, and zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).
+        Renders a 2D or 3D figure of solved fields (`source: "result"`, default), the discretised mesh (`source: "mesh"`), or the evaluated CAD/B-rep geometry (`source: "geometry"`), written to `path` (.svg or .png) or rendered in-memory as a compact inline PNG (`path` omitted, `inline: true` by default; capped at 1 MP, <= 128 KiB, max 2 per call) alongside a compact spatial JSON manifest. Pre-solve `geometry` and `mesh` views default to `kind: "quad"` (2x2 Front XZ, Right YZ, Top XY, and Iso views in 3D, or cross-section in 2D) and support `overlay` (`"regions"`, `"bcs"`, `"ports"`, `"pml"`, plus mesh-only pre-solve heatmaps `"quality"`, `"lambda_per_h"`, `"curved_jacobian"`), `focus` (`"all"`, `"lint"`, `"worst_cells"` on meshes, region/boundary/feature name, or `{ target?, bounds? }`), and `z_scale` exaggeration. Result views default to `kind: "gallery"`, with 2D kinds (`gallery`, `components`) aligning each mode's phase and 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`) evaluating `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` with optional `camera`, `show_edges`, and zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).
 
         arrows: arrows of the in-plane motion, default true
 
@@ -1429,7 +1429,7 @@ class Session:
 
         family: the vector field to draw, by its prefix (u, E); default the first
 
-        focus: optional framing target: "all", "lint" (frames lint findings with markers), a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres
+        focus: optional framing target: "all", "lint" (frames lint findings with markers), "worst_cells" (frames lowest-quality cells with markers on `source: "mesh"`), a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres
 
         inline: attach an inline PNG image to the engine side-channel (capped at 1 MP, <= 128 KiB, max 2 per call); defaults to true when `path` is omitted, false when `path` is given
 
@@ -1441,7 +1441,7 @@ class Session:
 
         modes: the modes to draw, numbered from 1; default the first max_modes
 
-        overlay: semantic coloring mode for geometry, mesh, and result mesh views: "regions" (default), "bcs" (boundary conditions), "ports" (wave/lumped/diffraction ports), or "pml" (absorbing layers)
+        overlay: semantic or pre-solve heatmap coloring mode: "regions" (default), "bcs" (boundary conditions), "ports" (wave/lumped/diffraction ports), "pml" (absorbing layers), or mesh-only heatmaps "quality" (scaled Jacobian), "lambda_per_h" (cells per wavelength), and "curved_jacobian" (curved P2 Bernstein scaled Jacobian)
 
         panel_width: width of a panel in drawing units, default 250
 

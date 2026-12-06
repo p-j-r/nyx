@@ -8,6 +8,14 @@
     "q_min": "number"
   },
   "cells": "integer",
+  "dihedrals": {
+    "max_deg": "number",
+    "min_deg": "number",
+    "sliver_count": "integer",
+    "worst_cell_xyz": [
+      "number"
+    ]
+  },
   "dim": "integer",
   "domains": [
     {
@@ -23,6 +31,9 @@
     "tet": "integer"
   },
   "facets": "integer",
+  "max_surface_deviation": "number",
+  "mesher_requested": "string",
+  "mesher_used": "string",
   "min_pml_scaled_jacobian": "number",
   "pml_warnings": [
     "string"

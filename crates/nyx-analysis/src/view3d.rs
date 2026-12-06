@@ -9,10 +9,10 @@
 
 use crate::canvas::{Anchor, Canvas, Item, Rgba, INK, MUTED};
 use crate::figure::{
-    bytes, clip, draw_marker_canvas, draw_ticks, draw_ticks_phys, draw_wrapped_legend, fit_aspect, format_z_scale_note,
-    layout_legend, length_unit, mode_lines, si, validate_z_scale, Cmap, Figure, FigureFocus, FigureOptions, Frame,
-    Kind, LegendSwatch, ModeNote, OverlayKind, OverlayStyle, OverlayTag, MUTED_REGION_COLOR, OUTLINE, PANEL_BG,
-    SHEET_COLOR,
+    bytes, clip, compute_cell_heatmap, draw_heatmap_footer, draw_marker_canvas, draw_ticks, draw_ticks_phys,
+    draw_wrapped_legend, fit_aspect, format_z_scale_note, heatmap_footer_size, layout_legend, length_unit, mode_lines,
+    si, validate_z_scale, CellHeatmap, Cmap, Figure, FigureFocus, FigureOptions, Frame, Kind, LegendSwatch, ModeNote,
+    OverlayKind, OverlayStyle, OverlayTag, MUTED_REGION_COLOR, NEUTRAL_CELL_COLOR, OUTLINE, PANEL_BG, SHEET_COLOR,
 };
 use crate::raster::{raster_field, raster_field_3d, text_width, ColouredTri, Tri3d};
 use femcore::fem_mixed::{
@@ -1881,6 +1881,7 @@ fn render_slice_3d(
         regions_shown: Vec::new(),
         bbox: Some([tot_lo, tot_hi]),
         discrete_palette: false,
+        warnings: Vec::new(),
     })
 }
 
@@ -2535,6 +2536,7 @@ fn render_cutaway_3d(
         regions_shown: Vec::new(),
         bbox: Some([tot_lo, tot_hi]),
         discrete_palette: false,
+        warnings: Vec::new(),
     })
 }
 
@@ -2665,6 +2667,7 @@ fn render_isosurface_3d(
         regions_shown: Vec::new(),
         bbox: Some([tot_lo, tot_hi]),
         discrete_palette: false,
+        warnings: Vec::new(),
     })
 }
 
@@ -2695,6 +2698,7 @@ struct SurfaceScene3d {
     regions_shown: Vec<String>,
     summary: String,
     window_fallback: [f64; 4],
+    heatmap: Option<CellHeatmap>,
 }
 
 #[inline]
@@ -2866,8 +2870,13 @@ fn render_surface_scene_3d(scene: SurfaceScene3d, o: &FigureOptions, title_prefi
         let stride_x = lab + pw + col_gap;
         let stride_y = head_h + ph + row_gap;
         let grid_w = left + 2.0 * stride_x;
-        let width = grid_w.max(left + text_width(&head, 16.0) + 18.0);
-        let (_, leg_h) = layout_legend(&scene.legend, width - left - lab - 18.0);
+        let (hm_req_w, leg_h) = if let Some(hm) = scene.heatmap.as_ref() {
+            heatmap_footer_size(hm, (grid_w - left - lab - 18.0).max(320.0))
+        } else {
+            let (_, lh) = layout_legend(&scene.legend, grid_w - left - lab - 18.0);
+            (0.0, lh)
+        };
+        let width = grid_w.max(left + text_width(&head, 16.0) + 18.0).max(left + lab + hm_req_w + 18.0);
         let height = top_title + 2.0 * stride_y + foot_pad + leg_h + 12.0;
 
         let mut cv = Canvas::new(width, height);
@@ -2913,7 +2922,13 @@ fn render_surface_scene_3d(scene: SurfaceScene3d, o: &FigureOptions, title_prefi
             }
         }
         let leg_y = top_title + 2.0 * stride_y + 8.0;
-        draw_wrapped_legend(&mut cv, &scene.legend, left + lab, leg_y, width - left - lab - 18.0);
+        let warnings = if let Some(hm) = scene.heatmap.as_ref() {
+            draw_heatmap_footer(&mut cv, hm, left + lab, leg_y, width - left - lab - 18.0);
+            hm.warnings.clone()
+        } else {
+            draw_wrapped_legend(&mut cv, &scene.legend, left + lab, leg_y, width - left - lab - 18.0);
+            Vec::new()
+        };
         return Ok(Figure {
             canvas: cv,
             modes: Vec::new(),
@@ -2921,7 +2936,8 @@ fn render_surface_scene_3d(scene: SurfaceScene3d, o: &FigureOptions, title_prefi
             at: None,
             regions_shown: scene.regions_shown,
             bbox: Some([scene.phys_lo, scene.phys_hi]),
-            discrete_palette: true,
+            discrete_palette: scene.heatmap.is_none(),
+            warnings,
         });
     }
 
@@ -2931,8 +2947,13 @@ fn render_surface_scene_3d(scene: SurfaceScene3d, o: &FigureOptions, title_prefi
     let pw = o.panel_width.max(120.0);
     let ph = pw * aspect;
     let (left, head_h, top_title, foot_pad) = (18.0, 24.0, 44.0, 18.0);
-    let width = (left + pw + 18.0).max(left + text_width(&head, 16.0) + 18.0);
-    let (_, leg_h) = layout_legend(&scene.legend, width - 2.0 * left);
+    let (hm_req_w, leg_h) = if let Some(hm) = scene.heatmap.as_ref() {
+        heatmap_footer_size(hm, pw.max(320.0))
+    } else {
+        let (_, lh) = layout_legend(&scene.legend, pw);
+        (0.0, lh)
+    };
+    let width = (left + pw + 18.0).max(left + text_width(&head, 16.0) + 18.0).max(left + hm_req_w + 18.0);
     let height = top_title + head_h + ph + foot_pad + leg_h + 12.0;
 
     let mut cv = Canvas::new(width, height);
@@ -2956,7 +2977,13 @@ fn render_surface_scene_3d(scene: SurfaceScene3d, o: &FigureOptions, title_prefi
         z_scale,
         &markers_scaled,
     );
-    draw_wrapped_legend(&mut cv, &scene.legend, left, py + ph + foot_pad, width - 2.0 * left);
+    let warnings = if let Some(hm) = scene.heatmap.as_ref() {
+        draw_heatmap_footer(&mut cv, hm, left, py + ph + foot_pad, width - 2.0 * left);
+        hm.warnings.clone()
+    } else {
+        draw_wrapped_legend(&mut cv, &scene.legend, left, py + ph + foot_pad, width - 2.0 * left);
+        Vec::new()
+    };
 
     Ok(Figure {
         canvas: cv,
@@ -2965,7 +2992,8 @@ fn render_surface_scene_3d(scene: SurfaceScene3d, o: &FigureOptions, title_prefi
         at: None,
         regions_shown: scene.regions_shown,
         bbox: Some([scene.phys_lo, scene.phys_hi]),
-        discrete_palette: true,
+        discrete_palette: scene.heatmap.is_none(),
+        warnings,
     })
 }
 
@@ -2982,6 +3010,7 @@ pub(crate) fn mesh_figure_3d_on(
         return Err(Error::invalid(format!("`{}` requires a 3D mesh (this mesh is {}D)", o.kind.as_str(), mesh.dim)));
     }
     let _ = validate_z_scale(o.z_scale)?;
+    let heatmap = compute_cell_heatmap(mesh, o)?;
     let doms = mesh.domain_labels();
     let bnds = mesh.boundary_labels();
     let style = OverlayStyle::build(o.overlay, &doms, labels, &BTreeMap::new(), &bnds, overlay_tags);
@@ -3001,11 +3030,11 @@ pub(crate) fn mesh_figure_3d_on(
     let title_prefix = title.unwrap_or("3D mesh");
 
     if o.clip.is_none() && matches!(o.kind, Kind::Mesh3d | Kind::Quad) {
-        let scene = build_fast_mesh_surface_scene(mesh, &style, o, shift, repeat, tot_lo, tot_hi, focus_box);
+        let scene = build_fast_mesh_surface_scene(mesh, &style, heatmap, o, shift, repeat, tot_lo, tot_hi, focus_box);
         return render_surface_scene_3d(scene, o, title_prefix);
     }
 
-    let scene = build_clipped_mesh_surface_scene(mesh, &style, o, shift, repeat, tot_lo, tot_hi, focus_box)?;
+    let scene = build_clipped_mesh_surface_scene(mesh, &style, heatmap, o, shift, repeat, tot_lo, tot_hi, focus_box)?;
     render_surface_scene_3d(scene, o, title_prefix)
 }
 
@@ -3073,6 +3102,7 @@ fn focus_bounds_3d_for_mesh(
 fn build_fast_mesh_surface_scene(
     mesh: &MixedDiscretisation,
     style: &OverlayStyle,
+    heatmap: Option<CellHeatmap>,
     o: &FigureOptions,
     shift: [f64; 3],
     repeat: usize,
@@ -3140,26 +3170,55 @@ fn build_fast_mesh_surface_scene(
         .any(|id| tri_count[id] >= 2 && tri_flab[id].is_some_and(|l| style.boundary_colors.contains_key(&l)))
         || (0..nqf)
             .any(|id| quad_count[id] >= 2 && quad_flab[id].is_some_and(|l| style.boundary_colors.contains_key(&l)));
+    let has_interior_heatmap_iface = heatmap.as_ref().is_some_and(|hm| {
+        hm.has_active_subset
+            && ((0..ntf).any(|id| {
+                tri_count[id] >= 2 && tri_c1[id] != u32::MAX && {
+                    let c0 = tri_c0[id] as usize;
+                    let c1 = tri_c1[id] as usize;
+                    mesh.cell_labels[c0] != mesh.cell_labels[c1]
+                        && (hm.color_for_cell(c0).is_some() || hm.color_for_cell(c1).is_some())
+                }
+            }) || (0..nqf).any(|id| {
+                quad_count[id] >= 2 && quad_c1[id] != u32::MAX && {
+                    let c0 = quad_c0[id] as usize;
+                    let c1 = quad_c1[id] as usize;
+                    mesh.cell_labels[c0] != mesh.cell_labels[c1]
+                        && (hm.color_for_cell(c0).is_some() || hm.color_for_cell(c1).is_some())
+                }
+            }))
+    });
     let include_interior_domain_interfaces =
         o.focus.as_ref().and_then(|f| f.target.as_ref()).is_some() || o.overlay == OverlayKind::Pml;
 
-    let face_style = |dom0: i32, dom1: Option<i32>, flab: Option<i32>| -> ([f32; 3], f32, i32) {
-        if let Some(col) = flab.and_then(|l| style.boundary_colors.get(&l).copied()) {
-            return (col, 1.0, dom0);
-        }
-        let chosen_dom = if let Some(d1) = dom1 {
-            if style.domain_highlighted.contains(&d1) && !style.domain_highlighted.contains(&dom0) {
-                d1
+    let face_style_for =
+        |c0: usize, c1_opt: Option<usize>, dom0: i32, dom1: Option<i32>, flab: Option<i32>| -> ([f32; 3], f32, i32) {
+            if let Some(hm) = heatmap.as_ref() {
+                if let Some(col0) = hm.color_for_cell(c0) {
+                    return (col0, 1.0, dom0);
+                }
+                if let Some(col1) = c1_opt.and_then(|c1| hm.color_for_cell(c1)) {
+                    return (col1, 1.0, dom1.unwrap_or(dom0));
+                }
+                let alpha = if has_interior_heatmap_iface { 0.25 } else { 1.0 };
+                return (NEUTRAL_CELL_COLOR, alpha, dom0);
+            }
+            if let Some(col) = flab.and_then(|l| style.boundary_colors.get(&l).copied()) {
+                return (col, 1.0, dom0);
+            }
+            let chosen_dom = if let Some(d1) = dom1 {
+                if style.domain_highlighted.contains(&d1) && !style.domain_highlighted.contains(&dom0) {
+                    d1
+                } else {
+                    dom0
+                }
             } else {
                 dom0
-            }
-        } else {
-            dom0
+            };
+            let col = style.domain_color(chosen_dom);
+            let alpha = if has_interior_highlighted_facet { 0.25 } else { 1.0 };
+            (col, alpha, chosen_dom)
         };
-        let col = style.domain_color(chosen_dom);
-        let alpha = if has_interior_highlighted_facet { 0.25 } else { 1.0 };
-        (col, alpha, chosen_dom)
-    };
 
     let curved = mesh.has_curved();
     let collect_mesh_edges = o.show_edges == EdgeMode::Mesh;
@@ -3220,13 +3279,20 @@ fn build_fast_mesh_surface_scene(
         let is_hl_facet = flab.is_some_and(|l| style.boundary_colors.contains_key(&l));
         let c0 = tri_c0[tf_id] as usize;
         let dom0 = mesh.cell_labels[c0];
-        let dom1 =
-            if cnt >= 2 && tri_c1[tf_id] != u32::MAX { Some(mesh.cell_labels[tri_c1[tf_id] as usize]) } else { None };
+        let c1_opt = (cnt >= 2 && tri_c1[tf_id] != u32::MAX).then_some(tri_c1[tf_id] as usize);
+        let dom1 = c1_opt.map(|c1| mesh.cell_labels[c1]);
+        let is_heatmap_iface = heatmap.as_ref().is_some_and(|hm| {
+            hm.has_active_subset
+                && c1_opt.is_some_and(|c1| {
+                    dom1.is_some_and(|d1| d1 != dom0)
+                        && (hm.color_for_cell(c0).is_some() || hm.color_for_cell(c1).is_some())
+                })
+        });
         let is_dom_iface = dom1.is_some_and(|d1| d1 != dom0)
             && (include_interior_domain_interfaces
                 || dom1.is_some_and(|d1| style.domain_highlighted.contains(&d1))
                 || style.domain_highlighted.contains(&dom0));
-        if !(is_ext || is_hl_facet || (is_dom_iface && !has_interior_highlighted_facet)) {
+        if !(is_ext || is_hl_facet || is_heatmap_iface || (is_dom_iface && !has_interior_highlighted_facet)) {
             continue;
         }
 
@@ -3242,7 +3308,7 @@ fn build_fast_mesh_surface_scene(
             pts.swap(1, 2);
         }
         let fnrm = normalize3(cross3(sub3(pts[1], pts[0]), sub3(pts[2], pts[0])));
-        let (col, alpha, used_dom) = face_style(dom0, dom1, flab);
+        let (col, alpha, used_dom) = face_style_for(c0, c1_opt, dom0, dom1, flab);
 
         let mid = |a: u32, b: u32| -> Option<[f64; 3]> {
             if !curved {
@@ -3283,13 +3349,20 @@ fn build_fast_mesh_surface_scene(
         let is_hl_facet = flab.is_some_and(|l| style.boundary_colors.contains_key(&l));
         let c0 = quad_c0[qf_id] as usize;
         let dom0 = mesh.cell_labels[c0];
-        let dom1 =
-            if cnt >= 2 && quad_c1[qf_id] != u32::MAX { Some(mesh.cell_labels[quad_c1[qf_id] as usize]) } else { None };
+        let c1_opt = (cnt >= 2 && quad_c1[qf_id] != u32::MAX).then_some(quad_c1[qf_id] as usize);
+        let dom1 = c1_opt.map(|c1| mesh.cell_labels[c1]);
+        let is_heatmap_iface = heatmap.as_ref().is_some_and(|hm| {
+            hm.has_active_subset
+                && c1_opt.is_some_and(|c1| {
+                    dom1.is_some_and(|d1| d1 != dom0)
+                        && (hm.color_for_cell(c0).is_some() || hm.color_for_cell(c1).is_some())
+                })
+        });
         let is_dom_iface = dom1.is_some_and(|d1| d1 != dom0)
             && (include_interior_domain_interfaces
                 || dom1.is_some_and(|d1| style.domain_highlighted.contains(&d1))
                 || style.domain_highlighted.contains(&dom0));
-        if !(is_ext || is_hl_facet || (is_dom_iface && !has_interior_highlighted_facet)) {
+        if !(is_ext || is_hl_facet || is_heatmap_iface || (is_dom_iface && !has_interior_highlighted_facet)) {
             continue;
         }
 
@@ -3310,7 +3383,7 @@ fn build_fast_mesh_surface_scene(
             pts = [pts[0], pts[3], pts[2], pts[1]];
         }
         let fnrm = normalize3(cross3(sub3(pts[1], pts[0]), sub3(pts[2], pts[0])));
-        let (col, alpha, used_dom) = face_style(dom0, dom1, flab);
+        let (col, alpha, used_dom) = face_style_for(c0, c1_opt, dom0, dom1, flab);
 
         let mid = |a: u32, b: u32| -> Option<[f64; 3]> {
             if !curved {
@@ -3407,6 +3480,7 @@ fn build_fast_mesh_surface_scene(
         regions_shown: style.regions_shown.clone(),
         summary,
         window_fallback: [-1.0, 1.0, -1.0, 1.0],
+        heatmap,
     }
 }
 
@@ -3414,6 +3488,7 @@ fn build_fast_mesh_surface_scene(
 fn build_clipped_mesh_surface_scene(
     mesh: &MixedDiscretisation,
     style: &OverlayStyle,
+    heatmap: Option<CellHeatmap>,
     o: &FigureOptions,
     shift: [f64; 3],
     repeat: usize,
@@ -3475,6 +3550,7 @@ fn build_clipped_mesh_surface_scene(
 
     type RawClipEdge = ([i64; 3], [i64; 3], [f64; 3], [f64; 3]);
 
+    let hm_ref = heatmap.as_ref();
     let chunks = femcore::par::map_chunks(&cell_ids, 256, |chunk| {
         let mut tris: Vec<SurfaceTri3d> = Vec::new();
         let mut raw_edges: Vec<RawClipEdge> = Vec::new();
@@ -3484,7 +3560,11 @@ fn build_clipped_mesh_surface_scene(
 
         for &c in chunk {
             let dom = topo.cell_labels[c];
-            let dom_c = style.domain_color(dom);
+            let parent_c = if topo.is_pure_tet { c } else { topo.parent_cells[c] };
+            let dom_c = hm_ref.map_or_else(
+                || style.domain_color(dom),
+                |hm| hm.color_for_cell(parent_c).unwrap_or(NEUTRAL_CELL_COLOR),
+            );
             let dom_alpha = if has_interior_hl { 0.25 } else { 1.0 };
             let g0 = &topo.geom10[c];
             let has_ext = (0..4).any(|f| topo.face_neighbor[c * 4 + f] == u32::MAX);
@@ -3687,6 +3767,7 @@ fn build_clipped_mesh_surface_scene(
         regions_shown: style.regions_shown.clone(),
         summary,
         window_fallback: [-1.0, 1.0, -1.0, 1.0],
+        heatmap,
     })
 }
 
@@ -3905,6 +3986,12 @@ pub(crate) fn geometry_figure_3d(
     overlay_tags: &[OverlayTag],
 ) -> Result<Figure, Error> {
     let _ = validate_z_scale(o.z_scale)?;
+    if o.overlay.is_heatmap() {
+        return Err(Error::invalid(format!(
+            "`overlay = \"{}\"` requires a mesh (`source = \"mesh\"`), not geometry",
+            o.overlay.as_str()
+        )));
+    }
     let cx = ev.complex();
     if cx.dim != 3 {
         return Err(Error::invalid(format!("expected 3D Evaluated model, got {}D", cx.dim)));
@@ -4255,6 +4342,7 @@ pub(crate) fn geometry_figure_3d(
         regions_shown: style.regions_shown,
         summary,
         window_fallback: [-1.0, 1.0, -1.0, 1.0],
+        heatmap: None,
     };
     render_surface_scene_3d(scene, o, title.unwrap_or("3D geometry"))
 }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Pure-Rust Shewchuk adaptive exact floating-point expansion arithmetic and geometric predicates
-//! (`orient2d`, `orient3d`, `incircle`) with pure IEEE-754 Dekker 27-bit splitting (no hardware FMA
-//! dependency) and power-of-2 exponent scaling for extreme coordinate magnitudes.
+//! (`orient2d`, `orient3d`, `incircle`, `insphere`, `tet_orient`, `in_circumsphere_sos`) with pure
+//! IEEE-754 Dekker 27-bit splitting (no hardware FMA dependency) and power-of-2 exponent scaling
+//! for extreme coordinate magnitudes.
 
 const SPLITTER: f64 = 134_217_729.0; // 2^27 + 1
 const EPSILON: f64 = f64::EPSILON * 0.5; // 2^-53
@@ -16,6 +17,8 @@ const O3D_ERRBOUND_C: f64 = (26.0 + 288.0 * EPSILON) * EPSILON * EPSILON;
 const ICC_ERRBOUND_A: f64 = (10.0 + 96.0 * EPSILON) * EPSILON;
 const ICC_ERRBOUND_B: f64 = (4.0 + 48.0 * EPSILON) * EPSILON;
 const ICC_ERRBOUND_C: f64 = (44.0 + 576.0 * EPSILON) * EPSILON * EPSILON;
+const ISP_ERRBOUND_A: f64 = (16.0 + 224.0 * EPSILON) * EPSILON;
+const ISP_ERRBOUND_B: f64 = (5.0 + 72.0 * EPSILON) * EPSILON;
 
 /// Error-free transformation for addition: returns `(x, y)` with `x = fl(a + b)` and `x + y = a + b`.
 #[inline]
@@ -59,7 +62,7 @@ fn two_diff_tail(a: f64, b: f64, x: f64) -> f64 {
 
 /// Splits a normal IEEE-754 `f64` into `(hi, lo)` with at most 26 significant bits in `hi` via Dekker's 27-bit splitter.
 #[inline]
-fn split(a: f64) -> (f64, f64) {
+pub fn split(a: f64) -> (f64, f64) {
     let c = SPLITTER * a;
     let abig = c - a;
     let ahi = c - abig;
@@ -342,6 +345,102 @@ fn compress_slice(e: &[f64], out: &mut [f64]) -> usize {
     top
 }
 
+/// Returns the exact negation `-e` of an expansion `e`.
+pub fn expansion_neg(e: &[f64]) -> Vec<f64> {
+    e.iter().map(|&x| -x).collect()
+}
+
+/// Returns the exact difference expansion `e - f`, compressed when large.
+pub fn expansion_sub(e: &[f64], f: &[f64]) -> Vec<f64> {
+    let nf = expansion_neg(f);
+    let sum = expansion_sum(e, &nf);
+    if sum.len() > 8 {
+        compress_expansion(&sum)
+    } else {
+        sum
+    }
+}
+
+/// Compresses an expansion via Shewchuk's `Compress` (Theorem 23) so the top component
+/// carries the exact sign and the sum is accurate to 1 ULP.
+pub fn compress_expansion(e: &[f64]) -> Vec<f64> {
+    let mut work: Vec<f64> = e.iter().copied().filter(|&x| x != 0.0).collect();
+    if work.len() <= 1 {
+        return work;
+    }
+    let n = work.len();
+    let mut bottom = n - 1;
+    let mut q = work[n - 1];
+    for i in (0..n - 1).rev() {
+        let (new_q, small) = two_sum(q, work[i]);
+        if small != 0.0 {
+            work[bottom] = new_q;
+            bottom -= 1;
+            q = small;
+        } else {
+            q = new_q;
+        }
+    }
+    work[bottom] = q;
+
+    let mut top = 0usize;
+    let mut q2 = work[bottom];
+    for i in (bottom + 1)..n {
+        let (new_q, small) = two_sum(work[i], q2);
+        if small != 0.0 {
+            work[top] = small;
+            top += 1;
+        }
+        q2 = new_q;
+    }
+    if q2 != 0.0 {
+        work[top] = q2;
+        top += 1;
+    }
+    work.truncate(top);
+    work
+}
+
+/// Multiplies two non-overlapping expansions `e` and `f` exactly.
+pub fn expansion_mul(e: &[f64], f: &[f64]) -> Vec<f64> {
+    if e.is_empty() || f.is_empty() {
+        return Vec::new();
+    }
+    let (long, short) = if e.len() >= f.len() { (e, f) } else { (f, e) };
+    let mut acc = Vec::new();
+    for &b in short {
+        if b == 0.0 {
+            continue;
+        }
+        let term = scale_expansion(long, b);
+        acc = expansion_sum(&acc, &term);
+        if acc.len() > 8 {
+            acc = compress_expansion(&acc);
+        }
+    }
+    acc
+}
+
+/// Exact two-term expansion for `a - b` (zeros omitted).
+pub fn diff_exp(a: f64, b: f64) -> Vec<f64> {
+    let (hi, lo) = two_diff(a, b);
+    let mut v = Vec::with_capacity(2);
+    if lo != 0.0 {
+        v.push(lo);
+    }
+    if hi != 0.0 {
+        v.push(hi);
+    }
+    v
+}
+
+/// Exact expansion for 2x2 determinant `a * d - b * c`.
+pub fn det2_exp(a: &[f64], b: &[f64], c: &[f64], d: &[f64]) -> Vec<f64> {
+    let ad = expansion_mul(a, d);
+    let bc = expansion_mul(b, c);
+    expansion_sub(&ad, &bc)
+}
+
 /// Returns a 1-ULP-accurate `f64` estimate of an expansion `e` (ordered from smallest to largest magnitude).
 #[inline]
 pub fn estimate(e: &[f64]) -> f64 {
@@ -350,6 +449,20 @@ pub fn estimate(e: &[f64]) -> f64 {
         q += x;
     }
     q
+}
+
+/// Evaluates the exact sign-preserving `f64` value of an expansion (strictly `0.0` iff the exact sum is zero).
+pub fn expansion_estimate(e: &[f64]) -> f64 {
+    let c = compress_expansion(e);
+    if c.is_empty() {
+        return 0.0;
+    }
+    let s: f64 = c.iter().sum();
+    if s == 0.0 {
+        *c.last().unwrap()
+    } else {
+        s
+    }
 }
 
 #[inline]
@@ -555,7 +668,63 @@ pub fn orient2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     unscale_result(res, shift, 2)
 }
 
-fn orient3d_exact(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3]) -> f64 {
+fn compress_and_estimate(e: &[f64]) -> f64 {
+    if e.len() > 1152 {
+        return expansion_estimate(e);
+    }
+    let mut work = [0.0; 1152];
+    let mut n = 0usize;
+    for &x in e {
+        if x != 0.0 {
+            work[n] = x;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return work[0];
+    }
+    let mut bottom = n - 1;
+    let mut q = work[n - 1];
+    for i in (0..n - 1).rev() {
+        let (new_q, small) = two_sum(q, work[i]);
+        if small != 0.0 {
+            work[bottom] = new_q;
+            bottom -= 1;
+            q = small;
+        } else {
+            q = new_q;
+        }
+    }
+    work[bottom] = q;
+    let mut top = 0usize;
+    let mut q2 = work[bottom];
+    for i in (bottom + 1)..n {
+        let (new_q, small) = two_sum(work[i], q2);
+        if small != 0.0 {
+            work[top] = small;
+            top += 1;
+        }
+        q2 = new_q;
+    }
+    if q2 != 0.0 {
+        work[top] = q2;
+        top += 1;
+    }
+    if top == 0 {
+        return 0.0;
+    }
+    let s: f64 = work[..top].iter().sum();
+    if s == 0.0 {
+        work[top - 1]
+    } else {
+        s
+    }
+}
+
+fn orient3d_exact_core(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3]) -> f64 {
     let adx = two_diff(pa[0], pd[0]);
     let ady = two_diff(pa[1], pd[1]);
     let adz = two_diff(pa[2], pd[2]);
@@ -584,7 +753,26 @@ fn orient3d_exact(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3]) -> f64
     let nabdet = expansion_sum_slice(&adet[..nadet], &bdet[..nbdet], &mut abdet);
     let mut fin = [0.0; 192];
     let nfin = expansion_sum_slice(&abdet[..nabdet], &cdet[..ncdet], &mut fin);
-    estimate(&fin[..nfin])
+    compress_and_estimate(&fin[..nfin])
+}
+
+/// Exact expansion-arithmetic `orient3d(pa, pb, pc, pd)` (zero rounding error, with exponent scaling).
+pub fn orient3d_exact(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3]) -> f64 {
+    let (max_abs, min_nz) =
+        coord_bounds(&[pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], pc[0], pc[1], pc[2], pd[0], pd[1], pd[2]]);
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    if max_abs <= 1e85 && min_nz >= 1e-85 {
+        return orient3d_exact_core(pa, pb, pc, pd);
+    }
+    let shift = compute_scale_shift(max_abs, min_nz);
+    let sa = [scale_pow2(pa[0], shift), scale_pow2(pa[1], shift), scale_pow2(pa[2], shift)];
+    let sb = [scale_pow2(pb[0], shift), scale_pow2(pb[1], shift), scale_pow2(pb[2], shift)];
+    let sc = [scale_pow2(pc[0], shift), scale_pow2(pc[1], shift), scale_pow2(pc[2], shift)];
+    let sd = [scale_pow2(pd[0], shift), scale_pow2(pd[1], shift), scale_pow2(pd[2], shift)];
+    let res = orient3d_exact_core(sa, sb, sc, sd);
+    unscale_result(res, shift, 3)
 }
 
 fn orient3d_adapt(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3], permanent: f64) -> f64 {
@@ -623,7 +811,7 @@ fn orient3d_adapt(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3], perman
 
     let mut det = estimate(&fin[..nfin]);
     let errbound_b = O3D_ERRBOUND_B * permanent;
-    if det >= errbound_b || -det >= errbound_b {
+    if permanent > 0.0 && permanent.is_finite() && (det > errbound_b || -det > errbound_b) {
         return det;
     }
 
@@ -647,7 +835,7 @@ fn orient3d_adapt(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3], perman
         && bdztail == 0.0
         && cdztail == 0.0
     {
-        return det;
+        return compress_and_estimate(&fin[..nfin]);
     }
 
     let errbound_c = O3D_ERRBOUND_C * permanent + RESULT_ERRBOUND * det.abs();
@@ -657,11 +845,11 @@ fn orient3d_adapt(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3], perman
             + bdztail * (cdx * ady - cdy * adx))
         + (cdz * ((adx * bdytail + bdy * adxtail) - (ady * bdxtail + bdx * adytail))
             + cdztail * (adx * bdy - ady * bdx));
-    if det >= errbound_c || -det >= errbound_c {
+    if permanent > 0.0 && permanent.is_finite() && (det > errbound_c || -det > errbound_c) {
         return det;
     }
 
-    orient3d_exact(pa, pb, pc, pd)
+    orient3d_exact_core(pa, pb, pc, pd)
 }
 
 /// Exact adaptive 3D orientation predicate (`det[(a-d); (b-d); (c-d)]`):
@@ -960,6 +1148,429 @@ pub fn incircle(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
     unscale_result(res, shift, 4)
 }
 
+/// Signed right-handed volume measure `det(v1 - v0, v2 - v0, v3 - v0) = orient3d(v1, v2, v3, v0) = -orient3d(v0, v1, v2, v3)`.
+#[inline]
+pub fn tet_orient(v0: [f64; 3], v1: [f64; 3], v2: [f64; 3], v3: [f64; 3]) -> f64 {
+    orient3d(v1, v2, v3, v0)
+}
+
+fn insphere_exact_core(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3], pe: [f64; 3]) -> f64 {
+    let aex = diff_exp(pa[0], pe[0]);
+    let bex = diff_exp(pb[0], pe[0]);
+    let cex = diff_exp(pc[0], pe[0]);
+    let dex = diff_exp(pd[0], pe[0]);
+
+    let aey = diff_exp(pa[1], pe[1]);
+    let bey = diff_exp(pb[1], pe[1]);
+    let cey = diff_exp(pc[1], pe[1]);
+    let dey = diff_exp(pd[1], pe[1]);
+
+    let aez = diff_exp(pa[2], pe[2]);
+    let bez = diff_exp(pb[2], pe[2]);
+    let cez = diff_exp(pc[2], pe[2]);
+    let dez = diff_exp(pd[2], pe[2]);
+
+    let ab = det2_exp(&aex, &aey, &bex, &bey);
+    let bc = det2_exp(&bex, &bey, &cex, &cey);
+    let cd = det2_exp(&cex, &cey, &dex, &dey);
+    let da = det2_exp(&dex, &dey, &aex, &aey);
+    let ac = det2_exp(&aex, &aey, &cex, &cey);
+    let bd = det2_exp(&bex, &bey, &dex, &dey);
+
+    let abc =
+        expansion_sum(&expansion_sub(&expansion_mul(&aez, &bc), &expansion_mul(&bez, &ac)), &expansion_mul(&cez, &ab));
+    let bcd =
+        expansion_sum(&expansion_sub(&expansion_mul(&bez, &cd), &expansion_mul(&cez, &bd)), &expansion_mul(&dez, &bc));
+    let cda =
+        expansion_sum(&expansion_sum(&expansion_mul(&cez, &da), &expansion_mul(&dez, &ac)), &expansion_mul(&aez, &cd));
+    let dab =
+        expansion_sum(&expansion_sum(&expansion_mul(&dez, &ab), &expansion_mul(&aez, &bd)), &expansion_mul(&bez, &da));
+
+    let lift = |dx: &[f64], dy: &[f64], dz: &[f64]| -> Vec<f64> {
+        let sxy = expansion_sum(&expansion_mul(dx, dx), &expansion_mul(dy, dy));
+        expansion_sum(&sxy, &expansion_mul(dz, dz))
+    };
+    let alift = lift(&aex, &aey, &aez);
+    let blift = lift(&bex, &bey, &bez);
+    let clift = lift(&cex, &cey, &cez);
+    let dlift = lift(&dex, &dey, &dez);
+
+    let term1 = expansion_sub(&expansion_mul(&dlift, &abc), &expansion_mul(&clift, &dab));
+    let term2 = expansion_sub(&expansion_mul(&blift, &cda), &expansion_mul(&alift, &bcd));
+    let det = expansion_sum(&term1, &term2);
+    expansion_estimate(&det)
+}
+
+/// Exact expansion-arithmetic `insphere(pa, pb, pc, pd, pe)` (zero rounding error, with exponent scaling).
+pub fn insphere_exact(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3], pe: [f64; 3]) -> f64 {
+    let (max_abs, min_nz) = coord_bounds(&[
+        pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], pc[0], pc[1], pc[2], pd[0], pd[1], pd[2], pe[0], pe[1], pe[2],
+    ]);
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    if max_abs <= 1e55 && min_nz >= 1e-55 {
+        return insphere_exact_core(pa, pb, pc, pd, pe);
+    }
+    let shift = compute_scale_shift(max_abs, min_nz);
+    let sa = [scale_pow2(pa[0], shift), scale_pow2(pa[1], shift), scale_pow2(pa[2], shift)];
+    let sb = [scale_pow2(pb[0], shift), scale_pow2(pb[1], shift), scale_pow2(pb[2], shift)];
+    let sc = [scale_pow2(pc[0], shift), scale_pow2(pc[1], shift), scale_pow2(pc[2], shift)];
+    let sd = [scale_pow2(pd[0], shift), scale_pow2(pd[1], shift), scale_pow2(pd[2], shift)];
+    let se = [scale_pow2(pe[0], shift), scale_pow2(pe[1], shift), scale_pow2(pe[2], shift)];
+    let res = insphere_exact_core(sa, sb, sc, sd, se);
+    unscale_result(res, shift, 5)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn det3_z_adapt(
+    xy0: &[f64; 4],
+    z0: f64,
+    xy1: &[f64; 4],
+    z1: f64,
+    xy2: &[f64; 4],
+    z2: f64,
+    out: &mut [f64; 24],
+) -> usize {
+    let mut t0 = [0.0; 8];
+    let n0 = scale_expansion_slice(xy0, z0, &mut t0);
+    let mut t1 = [0.0; 8];
+    let n1 = scale_expansion_slice(xy1, z1, &mut t1);
+    let mut t2 = [0.0; 8];
+    let n2 = scale_expansion_slice(xy2, z2, &mut t2);
+    let mut s01 = [0.0; 16];
+    let n01 = expansion_sum_slice(&t0[..n0], &t1[..n1], &mut s01);
+    expansion_sum_slice(&s01[..n01], &t2[..n2], out)
+}
+
+fn lift_scale_3d(e: &[f64], dx: f64, dy: f64, dz: f64, negate: bool, out: &mut [f64; 288]) -> usize {
+    let mut tmp = [0.0; 48];
+    let nx = scale_expansion_slice(e, dx, &mut tmp);
+    let mut xx = [0.0; 96];
+    let nxx = scale_expansion_slice(&tmp[..nx], dx, &mut xx);
+
+    let ny = scale_expansion_slice(e, dy, &mut tmp);
+    let mut yy = [0.0; 96];
+    let nyy = scale_expansion_slice(&tmp[..ny], dy, &mut yy);
+
+    let nz = scale_expansion_slice(e, dz, &mut tmp);
+    let mut zz = [0.0; 96];
+    let nzz = scale_expansion_slice(&tmp[..nz], dz, &mut zz);
+
+    let mut xy = [0.0; 192];
+    let nxy = expansion_sum_slice(&xx[..nxx], &yy[..nyy], &mut xy);
+    let n = expansion_sum_slice(&xy[..nxy], &zz[..nzz], out);
+    if negate {
+        for v in &mut out[..n] {
+            *v = -*v;
+        }
+    }
+    n
+}
+
+fn insphere_adapt(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3], pe: [f64; 3], permanent: f64) -> f64 {
+    let aex = pa[0] - pe[0];
+    let bex = pb[0] - pe[0];
+    let cex = pc[0] - pe[0];
+    let dex = pd[0] - pe[0];
+    let aey = pa[1] - pe[1];
+    let bey = pb[1] - pe[1];
+    let cey = pc[1] - pe[1];
+    let dey = pd[1] - pe[1];
+    let aez = pa[2] - pe[2];
+    let bez = pb[2] - pe[2];
+    let cez = pc[2] - pe[2];
+    let dez = pd[2] - pe[2];
+
+    let (aexbey1, aexbey0) = two_prod(aex, bey);
+    let (bexaey1, bexaey0) = two_prod(bex, aey);
+    let ab = two_two_diff(aexbey1, aexbey0, bexaey1, bexaey0);
+
+    let (bexcey1, bexcey0) = two_prod(bex, cey);
+    let (cexbey1, cexbey0) = two_prod(cex, bey);
+    let bc = two_two_diff(bexcey1, bexcey0, cexbey1, cexbey0);
+
+    let (cexdey1, cexdey0) = two_prod(cex, dey);
+    let (dexcey1, dexcey0) = two_prod(dex, cey);
+    let cd = two_two_diff(cexdey1, cexdey0, dexcey1, dexcey0);
+
+    let (dexaey1, dexaey0) = two_prod(dex, aey);
+    let (aexdey1, aexdey0) = two_prod(aex, dey);
+    let da = two_two_diff(dexaey1, dexaey0, aexdey1, aexdey0);
+
+    let (aexcey1, aexcey0) = two_prod(aex, cey);
+    let (cexaey1, cexaey0) = two_prod(cex, aey);
+    let ac = two_two_diff(aexcey1, aexcey0, cexaey1, cexaey0);
+
+    let (bexdey1, bexdey0) = two_prod(bex, dey);
+    let (dexbey1, dexbey0) = two_prod(dex, bey);
+    let bd = two_two_diff(bexdey1, bexdey0, dexbey1, dexbey0);
+
+    let mut abc = [0.0; 24];
+    let nabc = det3_z_adapt(&bc, aez, &ac, -bez, &ab, cez, &mut abc);
+    let mut bcd = [0.0; 24];
+    let nbcd = det3_z_adapt(&cd, bez, &bd, -cez, &bc, dez, &mut bcd);
+    let mut cda = [0.0; 24];
+    let ncda = det3_z_adapt(&da, cez, &ac, dez, &cd, aez, &mut cda);
+    let mut dab = [0.0; 24];
+    let ndab = det3_z_adapt(&ab, dez, &bd, aez, &da, bez, &mut dab);
+
+    let mut adet = [0.0; 288];
+    let nadet = lift_scale_3d(&bcd[..nbcd], aex, aey, aez, true, &mut adet);
+    let mut bdet = [0.0; 288];
+    let nbdet = lift_scale_3d(&cda[..ncda], bex, bey, bez, false, &mut bdet);
+    let mut cdet = [0.0; 288];
+    let ncdet = lift_scale_3d(&dab[..ndab], cex, cey, cez, true, &mut cdet);
+    let mut ddet = [0.0; 288];
+    let nddet = lift_scale_3d(&abc[..nabc], dex, dey, dez, false, &mut ddet);
+
+    let mut ab_det = [0.0; 576];
+    let nab_det = expansion_sum_slice(&adet[..nadet], &bdet[..nbdet], &mut ab_det);
+    let mut cd_det = [0.0; 576];
+    let ncd_det = expansion_sum_slice(&cdet[..ncdet], &ddet[..nddet], &mut cd_det);
+    let mut fin = [0.0; 1152];
+    let nfin = expansion_sum_slice(&ab_det[..nab_det], &cd_det[..ncd_det], &mut fin);
+
+    let det = estimate(&fin[..nfin]);
+    let errbound_b = ISP_ERRBOUND_B * permanent;
+    if permanent > 0.0 && permanent.is_finite() && (det > errbound_b || -det > errbound_b) {
+        return det;
+    }
+
+    let aextail = two_diff_tail(pa[0], pe[0], aex);
+    let aeytail = two_diff_tail(pa[1], pe[1], aey);
+    let aeztail = two_diff_tail(pa[2], pe[2], aez);
+    let bextail = two_diff_tail(pb[0], pe[0], bex);
+    let beytail = two_diff_tail(pb[1], pe[1], bey);
+    let beztail = two_diff_tail(pb[2], pe[2], bez);
+    let cextail = two_diff_tail(pc[0], pe[0], cex);
+    let ceytail = two_diff_tail(pc[1], pe[1], cey);
+    let ceztail = two_diff_tail(pc[2], pe[2], cez);
+    let dextail = two_diff_tail(pd[0], pe[0], dex);
+    let deytail = two_diff_tail(pd[1], pe[1], dey);
+    let deztail = two_diff_tail(pd[2], pe[2], dez);
+
+    if aextail == 0.0
+        && aeytail == 0.0
+        && aeztail == 0.0
+        && bextail == 0.0
+        && beytail == 0.0
+        && beztail == 0.0
+        && cextail == 0.0
+        && ceytail == 0.0
+        && ceztail == 0.0
+        && dextail == 0.0
+        && deytail == 0.0
+        && deztail == 0.0
+    {
+        return compress_and_estimate(&fin[..nfin]);
+    }
+
+    insphere_exact_core(pa, pb, pc, pd, pe)
+}
+
+/// Adaptive-precision exact Shewchuk (1997) `insphere(pa, pb, pc, pd, pe)`.
+///
+/// Computes the exact sign of:
+/// ```text
+/// det [ pa - pe, ||pa - pe||^2 ]
+///     [ pb - pe, ||pb - pe||^2 ]
+///     [ pc - pe, ||pc - pe||^2 ]
+///     [ pd - pe, ||pd - pe||^2 ]
+/// ```
+/// For a right-handed tet `(v0, v1, v2, v3)` (`tet_orient(v0, v1, v2, v3) > 0`, i.e., `orient3d < 0`),
+/// `pe` lies strictly INSIDE the circumsphere iff `insphere(v0, v1, v2, v3, pe) < 0.0`.
+pub fn insphere(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3], pe: [f64; 3]) -> f64 {
+    let aex = pa[0] - pe[0];
+    let bex = pb[0] - pe[0];
+    let cex = pc[0] - pe[0];
+    let dex = pd[0] - pe[0];
+    let aey = pa[1] - pe[1];
+    let bey = pb[1] - pe[1];
+    let cey = pc[1] - pe[1];
+    let dey = pd[1] - pe[1];
+    let aez = pa[2] - pe[2];
+    let bez = pb[2] - pe[2];
+    let cez = pc[2] - pe[2];
+    let dez = pd[2] - pe[2];
+
+    let aexbey = aex * bey;
+    let bexaey = bex * aey;
+    let ab = aexbey - bexaey;
+    let bexcey = bex * cey;
+    let cexbey = cex * bey;
+    let bc = bexcey - cexbey;
+    let cexdey = cex * dey;
+    let dexcey = dex * cey;
+    let cd = cexdey - dexcey;
+    let dexaey = dex * aey;
+    let aexdey = aex * dey;
+    let da = dexaey - aexdey;
+
+    let aexcey = aex * cey;
+    let cexaey = cex * aey;
+    let ac = aexcey - cexaey;
+    let bexdey = bex * dey;
+    let dexbey = dex * bey;
+    let bd = bexdey - dexbey;
+
+    let abc = aez * bc - bez * ac + cez * ab;
+    let bcd = bez * cd - cez * bd + dez * bc;
+    let cda = cez * da + dez * ac + aez * cd;
+    let dab = dez * ab + aez * bd + bez * da;
+
+    let alift = aex * aex + aey * aey + aez * aez;
+    let blift = bex * bex + bey * bey + bez * bez;
+    let clift = cex * cex + cey * cey + cez * cez;
+    let dlift = dex * dex + dey * dey + dez * dez;
+
+    let det = (dlift * abc - clift * dab) + (blift * cda - alift * bcd);
+
+    let aezplus = aez.abs();
+    let bezplus = bez.abs();
+    let cezplus = cez.abs();
+    let dezplus = dez.abs();
+    let aexbeyplus = aexbey.abs();
+    let bexaeyplus = bexaey.abs();
+    let bexceyplus = bexcey.abs();
+    let cexbeyplus = cexbey.abs();
+    let cexdeyplus = cexdey.abs();
+    let dexceyplus = dexcey.abs();
+    let dexaeyplus = dexaey.abs();
+    let aexdeyplus = aexdey.abs();
+    let aexceyplus = aexcey.abs();
+    let cexaeyplus = cexaey.abs();
+    let bexdeyplus = bexdey.abs();
+    let dexbeyplus = dexbey.abs();
+
+    let permanent = ((cexdeyplus + dexceyplus) * bezplus
+        + (dexbeyplus + bexdeyplus) * cezplus
+        + (bexceyplus + cexbeyplus) * dezplus)
+        * alift
+        + ((dexaeyplus + aexdeyplus) * cezplus
+            + (aexceyplus + cexaeyplus) * dezplus
+            + (cexdeyplus + dexceyplus) * aezplus)
+            * blift
+        + ((aexbeyplus + bexaeyplus) * dezplus
+            + (bexdeyplus + dexbeyplus) * aezplus
+            + (dexaeyplus + aexdeyplus) * bezplus)
+            * clift
+        + ((bexceyplus + cexbeyplus) * aezplus
+            + (cexaeyplus + aexceyplus) * bezplus
+            + (aexbeyplus + bexaeyplus) * cezplus)
+            * dlift;
+
+    let (max_abs, min_nz) = coord_bounds(&[
+        pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], pc[0], pc[1], pc[2], pd[0], pd[1], pd[2], pe[0], pe[1], pe[2],
+    ]);
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+
+    let safe_range = max_abs <= 1e55 && min_nz >= 1e-55;
+    if safe_range && det.is_finite() && permanent.is_finite() && det.abs() >= 1e-250 {
+        let errbound = ISP_ERRBOUND_A * permanent;
+        if det > errbound || -det > errbound {
+            return det;
+        }
+        return insphere_adapt(pa, pb, pc, pd, pe, permanent);
+    }
+
+    if safe_range {
+        return insphere_adapt(pa, pb, pc, pd, pe, permanent);
+    }
+
+    let shift = compute_scale_shift(max_abs, min_nz);
+    let sa = [scale_pow2(pa[0], shift), scale_pow2(pa[1], shift), scale_pow2(pa[2], shift)];
+    let sb = [scale_pow2(pb[0], shift), scale_pow2(pb[1], shift), scale_pow2(pb[2], shift)];
+    let sc = [scale_pow2(pc[0], shift), scale_pow2(pc[1], shift), scale_pow2(pc[2], shift)];
+    let sd = [scale_pow2(pd[0], shift), scale_pow2(pd[1], shift), scale_pow2(pd[2], shift)];
+    let se = [scale_pow2(pe[0], shift), scale_pow2(pe[1], shift), scale_pow2(pe[2], shift)];
+
+    let aex = sa[0] - se[0];
+    let bex = sb[0] - se[0];
+    let cex = sc[0] - se[0];
+    let dex = sd[0] - se[0];
+    let aey = sa[1] - se[1];
+    let bey = sb[1] - se[1];
+    let cey = sc[1] - se[1];
+    let dey = sd[1] - se[1];
+    let aez = sa[2] - se[2];
+    let bez = sb[2] - se[2];
+    let cez = sc[2] - se[2];
+    let dez = sd[2] - se[2];
+    let alift_s = aex * aex + aey * aey + aez * aez;
+    let blift_s = bex * bex + bey * bey + bez * bez;
+    let clift_s = cex * cex + cey * cey + cez * cez;
+    let dlift_s = dex * dex + dey * dey + dez * dez;
+    let perm_s = (((cex * dey).abs() + (dex * cey).abs()) * bez.abs()
+        + ((dex * bey).abs() + (bex * dey).abs()) * cez.abs()
+        + ((bex * cey).abs() + (cex * bey).abs()) * dez.abs())
+        * alift_s
+        + (((dex * aey).abs() + (aex * dey).abs()) * cez.abs()
+            + ((aex * cey).abs() + (cex * aey).abs()) * dez.abs()
+            + ((cex * dey).abs() + (dex * cey).abs()) * aez.abs())
+            * blift_s
+        + (((aex * bey).abs() + (bex * aey).abs()) * dez.abs()
+            + ((bex * dey).abs() + (dex * bey).abs()) * aez.abs()
+            + ((dex * aey).abs() + (aex * dey).abs()) * bez.abs())
+            * clift_s
+        + (((bex * cey).abs() + (cex * bey).abs()) * aez.abs()
+            + ((cex * aey).abs() + (aex * cey).abs()) * bez.abs()
+            + ((aex * bey).abs() + (bex * aey).abs()) * cez.abs())
+            * dlift_s;
+
+    let res = insphere_adapt(sa, sb, sc, sd, se, perm_s);
+    unscale_result(res, shift, 5)
+}
+
+/// Deterministic Simulation of Simplicity (Edelsbrunner–Mücke) tie-breaking for `insphere` on a
+/// positively oriented tetrahedron `(v0, v1, v2, v3)` (`tet_orient > 0`).
+///
+/// Returns `true` iff vertex `vp` lies inside the symbolically perturbed circumsphere of `tet`.
+/// Because the perturbation depends solely on the global vertex indices, all tetrahedra make
+/// globally consistent decisions on cospherical configurations (cubes, grids, cylinders).
+pub fn in_circumsphere_sos(pts: &[[f64; 3]], tet: [u32; 4], vp: u32) -> bool {
+    let val = insphere(
+        pts[tet[0] as usize],
+        pts[tet[1] as usize],
+        pts[tet[2] as usize],
+        pts[tet[3] as usize],
+        pts[vp as usize],
+    );
+    if val != 0.0 {
+        return val < 0.0;
+    }
+    let mut arr = [tet[0], tet[1], tet[2], tet[3], vp];
+    let mut swaps = 0usize;
+    for i in 1..5 {
+        let mut j = i;
+        while j > 0 && arr[j - 1] > arr[j] {
+            arr.swap(j - 1, j);
+            swaps += 1;
+            j -= 1;
+        }
+    }
+    let perm_sign = if swaps.is_multiple_of(2) { 1.0 } else { -1.0 };
+    for drop_k in 0..5 {
+        let mut q = [[0.0f64; 3]; 4];
+        let mut m = 0usize;
+        for (idx, &vid) in arr.iter().enumerate() {
+            if idx != drop_k {
+                q[m] = pts[vid as usize];
+                m += 1;
+            }
+        }
+        let o = orient3d(q[0], q[1], q[2], q[3]);
+        if o != 0.0 {
+            let cof_sign = if drop_k.is_multiple_of(2) { -1.0 } else { 1.0 };
+            let perturbed = perm_sign * cof_sign * o;
+            return perturbed < 0.0;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1218,6 +1829,63 @@ mod tests {
             assert!(incircle(i0, i1, i2, [2.0 * s, 0.0]) < 0.0, "icc out {s}");
             assert_eq!(incircle(i0, i1, i2, [0.0, -s]), 0.0, "icc on {s}");
             assert!(incircle(i0, i1, i2, [0.0, -s + 1e-14 * s]) > 0.0, "icc near in {s}");
+
+            // insphere & orient3d_exact
+            let p0 = [s, 0.0, 0.0];
+            let p1 = [0.0, s, 0.0];
+            let p2 = [-s, 0.0, 0.0];
+            let p3 = [0.0, 0.0, s];
+            assert!(tet_orient(p0, p1, p2, p3) > 0.0, "tet_orient scale {s}");
+            assert!(orient3d_exact(p1, p2, p3, p0) > 0.0, "o3d_exact scale {s}");
+            assert_eq!(insphere(p0, p1, p2, p3, [0.0, -s, 0.0]), 0.0, "isp on {s}");
+            assert!(insphere(p0, p1, p2, p3, [0.0, 0.0, 0.0]) < 0.0, "isp in {s}");
+            assert!(insphere(p0, p1, p2, p3, [0.0, -2.0 * s, 0.0]) > 0.0, "isp out {s}");
+            assert!(insphere_exact(p0, p1, p2, p3, [0.0, -s + 1e-14 * s, 0.0]) < 0.0, "isp_exact near in {s}");
+            assert!(insphere_exact(p0, p1, p2, p3, [0.0, -s - 1e-14 * s, 0.0]) > 0.0, "isp_exact near out {s}");
         }
+    }
+
+    #[test]
+    fn insphere_exact_stage_d_and_sos_consistency() {
+        // Near-cospherical at large offset with 1e-15 radial perturbation
+        let s = 1.0e7_f64;
+        let a = [s, s, 0.0];
+        let b = [s + 1.0, s, 0.0];
+        let c = [s, s + 1.0, 0.0];
+        assert!(tet_orient(a, b, c, [s + 0.5, s + 0.5, 1e-15]) > 0.0);
+        assert_eq!(orient3d_exact(a, b, c, [s + 0.5, s + 0.5, 0.0]), 0.0);
+
+        let p0 = [1.0, 0.0, 0.0];
+        let p1 = [0.0, 1.0, 0.0];
+        let p2 = [-1.0, 0.0, 0.0];
+        let p3 = [0.0, 0.0, 1.0];
+        assert!(tet_orient(p0, p1, p2, p3) > 0.0);
+        assert_eq!(insphere(p0, p1, p2, p3, [0.0, -1.0, 0.0]), 0.0);
+        assert!(insphere(p0, p1, p2, p3, [0.0, -1.0 + 1e-14, 0.0]) < 0.0);
+        assert!(insphere(p0, p1, p2, p3, [0.0, -1.0 - 1e-14, 0.0]) > 0.0);
+
+        // Stage D cancellation on sphere x^2 + y^2 + z^2 - 2x - 2y - 2z = 0
+        // Passes through (2,0,0), (0,2,0), (0,0,2), (2,2,0), (0,0,0)
+        // Note tet_orient([2,0,0], [0,2,0], [2,2,0], [0,0,2]):
+        // det([[-2,2,0],[0,2,0],[-2,0,2]]) = 2*(-2*2) = -8 < 0, so swap first two -> positive tet!
+        let sa = [0.0, 2.0, 0.0];
+        let sb = [2.0, 0.0, 0.0];
+        let sc = [2.0, 2.0, 0.0];
+        let sd = [0.0, 0.0, 2.0];
+        assert!(tet_orient(sa, sb, sc, sd) > 0.0);
+        assert_eq!(insphere(sa, sb, sc, sd, [0.0, 0.0, 0.0]), 0.0);
+        let t = 2.0_f64.powi(-60);
+        // At e = (t, -t, 0): x^2+y^2+z^2 - 2x - 2y - 2z = 2*t^2 > 0 => outside (> 0)
+        assert!(insphere(sa, sb, sc, sd, [t, -t, 0.0]) > 0.0);
+        // At e = (t, -t + 2^-110, 0): < 0 => inside (< 0)
+        assert!(insphere(sa, sb, sc, sd, [t, -t + 2.0_f64.powi(-110), 0.0]) < 0.0);
+
+        // SoS tie-breaking invariance under even vertex permutations
+        let pts = [p0, p1, p2, p3, [0.0, -1.0, 0.0]];
+        let s1 = in_circumsphere_sos(&pts, [0, 1, 2, 3], 4);
+        let s2 = in_circumsphere_sos(&pts, [1, 2, 0, 3], 4);
+        let s3 = in_circumsphere_sos(&pts, [2, 3, 0, 1], 4);
+        assert_eq!(s1, s2);
+        assert_eq!(s1, s3);
     }
 }

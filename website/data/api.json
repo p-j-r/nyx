@@ -1,6 +1,6 @@
 {
   "command_count": 133,
-  "catalog_hash": "b3:edbdc3b77dff983a307bf50d6045a641",
+  "catalog_hash": "b3:8320bf76aa253031f6295d0eab3488dc",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -3606,8 +3606,8 @@
       "category": "Analyses & Fields",
       "access": "read",
       "summary": "Draw geometry, mesh, or result fields",
-      "description": "Renders a 2D or 3D figure of solved fields (`source: \"result\"`, default), the discretised mesh (`source: \"mesh\"`), or the evaluated CAD/B-rep geometry (`source: \"geometry\"`), written to `path` (.svg or .png) or rendered in-memory as a compact inline PNG (`path` omitted, `inline: true` by default; capped at 1 MP, <= 128 KiB, max 2 per call) alongside a compact spatial JSON manifest. Pre-solve `geometry` and `mesh` views default to `kind: \"quad\"` (2x2 Front XZ, Right YZ, Top XY, and Iso views in 3D, or cross-section in 2D) and support `overlay` (`\"regions\"`, `\"bcs\"`, `\"ports\"`, `\"pml\"`), `focus` (`\"all\"`, region/boundary/feature name, or `{ target?, bounds? }`), and `z_scale` exaggeration. Result views default to `kind: \"gallery\"`, with 2D kinds (`gallery`, `components`) aligning each mode's phase and 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`) evaluating `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` with optional `camera`, `show_edges`, and zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).",
-      "signature": "figure([arrows: true or false], [at: number], [camera: object or list of 2 (number)], [clip: object or list of 6 (number or null)], [cmap: text: `inferno`, `viridis`, `cividis`, `coolwarm`], [columns: integer], [core: list of integer], [expr: text], [family: text], [focus: text or object], [inline: true or false], [isosurfaces: list of number], [kind: text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`], [max_modes: integer], [modes: list of integer], [overlay: text: `regions`, `bcs`, `ports`, `pml`], [panel_width: number], [path: text], [periodic_phase: number], [periodic_shift: list of 3 (number)], [physics: text: `dfs`, `ems`, `sms`], [plane: text or object], [repeat_periodic: integer], [scale: number], [show_edges: text or true or false], [source: text: `result`, `mesh`, `geometry`], [warp: number], [window: list of number], [z_scale: number])",
+      "description": "Renders a 2D or 3D figure of solved fields (`source: \"result\"`, default), the discretised mesh (`source: \"mesh\"`), or the evaluated CAD/B-rep geometry (`source: \"geometry\"`), written to `path` (.svg or .png) or rendered in-memory as a compact inline PNG (`path` omitted, `inline: true` by default; capped at 1 MP, <= 128 KiB, max 2 per call) alongside a compact spatial JSON manifest. Pre-solve `geometry` and `mesh` views default to `kind: \"quad\"` (2x2 Front XZ, Right YZ, Top XY, and Iso views in 3D, or cross-section in 2D) and support `overlay` (`\"regions\"`, `\"bcs\"`, `\"ports\"`, `\"pml\"`, plus mesh-only pre-solve heatmaps `\"quality\"`, `\"lambda_per_h\"`, `\"curved_jacobian\"`), `focus` (`\"all\"`, `\"lint\"`, `\"worst_cells\"` on meshes, region/boundary/feature name, or `{ target?, bounds? }`), and `z_scale` exaggeration. Result views default to `kind: \"gallery\"`, with 2D kinds (`gallery`, `components`) aligning each mode's phase and 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`) evaluating `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` with optional `camera`, `show_edges`, and zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).",
+      "signature": "figure([arrows: true or false], [at: number], [camera: object or list of 2 (number)], [clip: object or list of 6 (number or null)], [cmap: text: `inferno`, `viridis`, `cividis`, `coolwarm`], [columns: integer], [core: list of integer], [expr: text], [family: text], [focus: text or object], [inline: true or false], [isosurfaces: list of number], [kind: text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`], [max_modes: integer], [modes: list of integer], [overlay: text: `regions`, `bcs`, `ports`, `pml`, `quality`, `lambda_per_h`, `curved_jacobian`], [panel_width: number], [path: text], [periodic_phase: number], [periodic_shift: list of 3 (number)], [physics: text: `dfs`, `ems`, `sms`], [plane: text or object], [repeat_periodic: integer], [scale: number], [show_edges: text or true or false], [source: text: `result`, `mesh`, `geometry`], [warp: number], [window: list of number], [z_scale: number])",
       "arguments": [
         {
           "name": "arrows",
@@ -3677,7 +3677,7 @@
           "type": "text or object",
           "required": false,
           "default": null,
-          "description": "optional framing target: \"all\", \"lint\" (frames lint findings with markers), a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres"
+          "description": "optional framing target: \"all\", \"lint\" (frames lint findings with markers), \"worst_cells\" (frames lowest-quality cells with markers on `source: \"mesh\"`), a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres"
         },
         {
           "name": "inline",
@@ -3716,10 +3716,10 @@
         },
         {
           "name": "overlay",
-          "type": "text: `regions`, `bcs`, `ports`, `pml`",
+          "type": "text: `regions`, `bcs`, `ports`, `pml`, `quality`, `lambda_per_h`, `curved_jacobian`",
           "required": false,
           "default": null,
-          "description": "semantic coloring mode for geometry, mesh, and result mesh views: \"regions\" (default), \"bcs\" (boundary conditions), \"ports\" (wave/lumped/diffraction ports), or \"pml\" (absorbing layers)"
+          "description": "semantic or pre-solve heatmap coloring mode: \"regions\" (default), \"bcs\" (boundary conditions), \"ports\" (wave/lumped/diffraction ports), \"pml\" (absorbing layers), or mesh-only heatmaps \"quality\" (scaled Jacobian), \"lambda_per_h\" (cells per wavelength), and \"curved_jacobian\" (curved P2 Bernstein scaled Jacobian)"
         },
         {
           "name": "panel_width",
