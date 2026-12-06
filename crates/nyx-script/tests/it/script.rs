@@ -96,6 +96,26 @@ fn every_command_of_the_catalog_is_in_the_stub_and_the_stub_is_valid_python() {
     let _ = std::fs::remove_dir_all(&r);
 }
 
+#[test]
+fn python_client_stub_matches_checked_in_pyi() {
+    let e = Engine::new();
+    let pyi = stubs::nyx_client_pyi(&e);
+    for c in e.catalog() {
+        assert!(
+            pyi.contains(&format!("def {}(self", c.name)),
+            "{} is not in the client stub",
+            c.name
+        );
+    }
+    assert!(!pyi.contains("class _NyxAio"));
+    assert!(!pyi.contains("params ="));
+    let checked_in = include_str!("../../../../python/src/nyx/__init__.pyi").replace("\r\n", "\n");
+    assert_eq!(
+        pyi, checked_in,
+        "regenerate python/src/nyx/__init__.pyi with `nyx api stubs --client`"
+    );
+}
+
 // ------------------------------------------------------------------------------------------------------------------------ the static check
 
 #[test]

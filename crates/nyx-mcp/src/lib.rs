@@ -2038,7 +2038,7 @@ fn serve(
 
 fn usage() {
     println!(
-        "nyx-mcp {VERSION}\n\nUSAGE\n  nyx-mcp [--dir PATH] [--root PATH] [--max-wait SECONDS] [--read-only]   serve MCP on stdio: the tools script_run, script_wait, script_check and api\n\nWorkflows and saved scripts go to --dir (default {}, or <root>/.nyx_mcp when --root is given without --dir). The files a script's commands may name must lie in --root (default: --dir, plus the default workspace for the default session when neither --dir nor --root is given).\nWith --read-only, scripts and calls are restricted to read-only inspection (`save_as`, `allow_destructive`, edits, solves, and file writes are refused).\nA call never waits longer than --max-wait seconds (default {MAX_WAIT_S}, at most {LIMIT_WAIT_S}) whatever its wait_s says: keep it under your host's tool timeout; script_wait continues.\nThe program nyx-script-worker must sit next to this one (or be named in NYX_SCRIPT_WORKER).",
+        "nyx-mcp {VERSION}\n\nUSAGE\n  nyx-mcp [--dir PATH] [--root PATH] [--max-wait SECONDS] [--read-only]   serve MCP on stdio: the tools script_run, script_wait, script_check and api\n  nyx-mcp --rpc [--workspace DIR] [--no-store] [--sandbox DIR] [--isolate]    serve persistent Engine JSON-RPC + binary arrays over stdio\n\nWorkflows and saved scripts go to --dir (default {}, or <root>/.nyx_mcp when --root is given without --dir). The files a script's commands may name must lie in --root (default: --dir, plus the default workspace for the default session when neither --dir nor --root is given).\nWith --read-only, scripts and calls are restricted to read-only inspection (`save_as`, `allow_destructive`, edits, solves, and file writes are refused).\nA call never waits longer than --max-wait seconds (default {MAX_WAIT_S}, at most {LIMIT_WAIT_S}) whatever its wait_s says: keep it under your host's tool timeout; script_wait continues.\nThe program nyx-script-worker must sit next to this one (or be named in NYX_SCRIPT_WORKER).",
         default_dir().display()
     );
 }
@@ -2076,6 +2076,9 @@ pub fn cli_main() {
     if args.first().map(String::as_str) == Some("--worker") {
         let _ = nyx_engine::init_thread_pool_for_role(Some(2));
         std::process::exit(nyx_engine::worker::serve(&args));
+    }
+    if args.first().map(String::as_str) == Some("--rpc") {
+        std::process::exit(nyx_engine::rpc::cli(&args[1..]));
     }
     let read_only = take_flag(&mut args, "--read-only");
     let dir_arg = take_opt(&mut args, "--dir");

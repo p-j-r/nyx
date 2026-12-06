@@ -473,6 +473,7 @@ impl Engine {
                             | "extremum"
                             | "probe"
                             | "line_cut"
+                            | "slice_grid"
                             | "overlap"
                             | "confinement"
                     ) && !results_unknown

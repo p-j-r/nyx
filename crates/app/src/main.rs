@@ -124,7 +124,8 @@ fn main() -> eframe::Result {
                nyx check FILE [--json]             Validate a command list or .nys script without running\n\
                nyx run FILE [OPTIONS]              Execute a command list or .nys script headlessly\n\
                  (--workspace DIR, --no-store, --isolate, --param KEY=VAL, --params JSON, --json, --seconds N, --memory MB, --calls N)\n\
-               nyx api <list|show COMMAND>         Print the engine command catalog reference\n\
+               nyx api <list|show|stubs|python>    Print the engine command catalog reference, stubs, or Python client\n\
+               nyx rpc [OPTIONS]                   Serve persistent Engine JSON-RPC + binary arrays on stdio\n\
                nyx material <SUBCOMMAND>           Inspect, evaluate, or import materials\n\
                nyx queue <SUBCOMMAND>              Manage the shared workspace solver queue\n\
                nyx --calibrate [--json] [--save]   Measure memory bandwidth and update system profile\n\
@@ -150,6 +151,9 @@ fn main() -> eframe::Result {
     }
     if args.first().map(String::as_str) == Some("queue") {
         std::process::exit(nyx_engine::shared_queue::cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("rpc") {
+        std::process::exit(nyx_engine::rpc::cli(&args[1..]));
     }
     if args.first().map(|a| a.as_str()) == Some("--batch") {
         let _ = nyx_engine::init_thread_pool();

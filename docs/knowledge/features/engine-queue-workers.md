@@ -5,6 +5,7 @@ crate: nyx-engine
 owned_files:
   - crates/nyx-engine/src/engine.rs
   - crates/nyx-engine/src/commands.rs
+  - crates/nyx-engine/src/rpc.rs
   - crates/nyx-engine/src/project.rs
   - crates/nyx-engine/src/jobs.rs
   - crates/nyx-engine/src/queue.rs
@@ -35,6 +36,7 @@ decisions:
 ## Entry Points
 - Core & catalog: `crates/nyx-engine/src/{engine,commands,project,commandlist,apiref,validated,provenance,vvuq_report,store_link}.rs`
 - Execution & reductions: `crates/nyx-engine/src/{jobs,queue,shared_queue,worker,estimate,process,reuse,sweep,qmc,preview,figure}.rs`, `reduce/`, `convergence/`
+- Headless stdio RPC: `crates/nyx-engine/src/rpc.rs` (`nyx-mcp --rpc`, `nyx rpc`; NDJSON JSON-RPC 2.0 + binary array streaming + cooperative cancellation)
 
 ## Invariants
 - Single command catalog drives GUI, `.nys` scripts, CLI, and `docs/api/`; persisted artifacts obey `format: 1`, `b3:` identity, and per-physics `problem_key` staleness.

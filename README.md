@@ -80,12 +80,14 @@ physics. A project holds the geometry (one `geom` model, regions and boundaries 
 ```
 nyx --batch model.nyx.json [--physics ems,sms]   # solve without a window; prints the summary and the stage log
 nyx check FILE.nys ; nyx run FILE.nys [--workspace DIR] [--param K=V ...] [--params JSON]   # scripts (live print streaming; quiet exit on EPIPE)
+nyx rpc  |  nyx-mcp --rpc                        # persistent stdio JSON-RPC 2.0 + binary array server
 nyx api list ; nyx api show COMMAND [--json]     # the command reference, same text as docs/api
+nyx api stubs [--client] ; nyx api python        # type stubs (.nys or Python Session) and single-file pure-Python client
 nyx queue submit WORKSPACE PROJECT.nyx.json [PHYSICS...] [--priority 1|2|3] [--hold]   # the queue shared by several programs
 ```
 
-**Scripts and AI hosts.** A `*.nys` script calls the engine commands (`nyx.project_open(path=...)`, `nyx.solve_run(...)`, ...); samples are in
-[`docs/scripting-samples`](docs/scripting-samples). The MCP server has four tools (`script_run`, `script_wait`, `script_check`, `api`) over one script
+**Scripts, Python RPC client and AI hosts.** A `*.nys` script calls the engine commands (`nyx.project_open(path=...)`, `nyx.solve_run(...)`, ...); samples are in
+[`docs/scripting-samples`](docs/scripting-samples). From external Python workflows, the zero-dependency package in [`python/`](python/README.md) (`nyx.Session`, dual-licensed alongside the Rust workspace) keeps one headless `nyx-mcp --rpc` (or `nyx rpc`) session open across commands, defaults `solve_run` to `save_fields=False`, evaluates reductions such as `slice_grid` in Rust, and streams `slice_grid_array`, `field_array`, and `mesh_points` directly over stdio without temp HDF5 files (`nyx api python` prints `_client.py`, and `nyx api stubs --client` emits `nyx/__init__.pyi`). The MCP server has four tools (`script_run`, `script_wait`, `script_check`, `api`) over one script
 session; `nyx-connect list | connect <app|all> | disconnect | test | instructions | snippet` (and the Connect menu) wire it into Claude Code,
 Claude Desktop, Cursor, VS Code, Windsurf and Antigravity. What costs time with an AI host is in [`docs/HOST_SETUP.md`](docs/HOST_SETUP.md).
 
