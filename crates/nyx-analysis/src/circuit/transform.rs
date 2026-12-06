@@ -176,10 +176,7 @@ fn build_linear_modal_matrices(
         .zip(jj_ep_coeffs)
         .map(|(jj, (ce, cp))| {
             let mut coeff_bare = Vec::with_capacity(n_modes);
-            for alpha in 0..n_extended {
-                let s: f64 = (0..n_e_pre).map(|e| ce[e] * w_e[e][alpha]).sum();
-                coeff_bare.push(s);
-            }
+            coeff_bare.extend((0..n_extended).map(|alpha| (0..n_e_pre).map(|e| ce[e] * w_e[e][alpha]).sum::<f64>()));
             for &c in cp {
                 coeff_bare.push(c as f64);
             }

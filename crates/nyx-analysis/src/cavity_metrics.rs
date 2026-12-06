@@ -181,8 +181,7 @@ impl<'a> FieldEvalCtx<'a> {
             eval_cf3(h_cf, base, &sc.fn_sh[..cloc])
         } else {
             let mut de = [[C64::ZERO; 3]; 3];
-            for comp in 0..3 {
-                let cf = self.e[comp];
+            for (comp, &cf) in self.e.iter().enumerate() {
                 let end = (base + cloc).min(cf.re.len());
                 let re = &cf.re[base..end];
                 let im_opt = (base + cloc <= cf.im.len()).then(|| &cf.im[base..base + cloc]);

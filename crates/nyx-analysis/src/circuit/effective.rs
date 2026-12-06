@@ -1099,9 +1099,11 @@ fn invert_sym_pd_small(a: &[Vec<f64>], ctx: &str) -> Result<Vec<Vec<f64>>, Error
     Ok(inv)
 }
 
+type BareJjTerm<'a> = (f64, f64, &'a [(u32, f64)], f64);
+
 fn find_1d_bare_equilibrium(
     e_l_ind_hz: f64,
-    terms: &[(f64, f64, &[(u32, f64)], f64)], // (ej1, phi_e, harmonics, coeff)
+    terms: &[BareJjTerm<'_>], // (ej1, phi_e, harmonics, coeff)
     is_periodic: bool,
 ) -> f64 {
     let pot = |phi: f64| -> (f64, f64, f64) {
@@ -1182,7 +1184,7 @@ fn solve_1d_bare_mode(
     }
 
     let lm = &tc.linear_model;
-    let jjs: Vec<(f64, f64, &[(u32, f64)], f64)> = lm
+    let jjs: Vec<BareJjTerm<'_>> = lm
         .jj_bare
         .iter()
         .filter_map(|jj| {
@@ -1356,22 +1358,24 @@ fn compute_effective_conductance_at_omega(tc: &TransformedCircuit, omega_rad_s: 
         .collect();
     let sol_cols = solve_dense_complex_multi(&y_ff, &rhs_cols, n_free)?;
     let mut g_ep = vec![vec![0.0_f64; n_ep]; n_ep];
-    for i in 0..n_ep {
-        for j in 0..n_ep {
+    for (i, g_row) in g_ep.iter_mut().enumerate().take(n_ep) {
+        for (j, sol_col) in sol_cols.iter().enumerate().take(n_ep) {
             let mut corr = 0.0_f64;
-            for a in 0..n_free {
+            for (a, &sol_ja) in sol_col.iter().enumerate().take(n_free) {
                 let y_ia = c(lm.g_epf_s[i][n_ep + a], omega * lm.c_epf_f[i][n_ep + a]);
-                corr += (y_ia * sol_cols[j][a]).re;
+                corr += (y_ia * sol_ja).re;
             }
-            g_ep[i][j] = lm.g_epf_s[i][j] - corr;
+            g_row[j] = lm.g_epf_s[i][j] - corr;
         }
     }
     let n_modes = lm.c_eff_f.len();
+    let mr_cols: Vec<Vec<f64>> = (0..n_modes)
+        .map(|j| (0..n_ep).map(|a| (0..n_ep).map(|b| g_ep[a][b] * lm.r_ep[b][j]).sum()).collect())
+        .collect();
     let mut g_eff = vec![vec![0.0_f64; n_modes]; n_modes];
-    for j in 0..n_modes {
-        let mr: Vec<f64> = (0..n_ep).map(|a| (0..n_ep).map(|b| g_ep[a][b] * lm.r_ep[b][j]).sum()).collect();
-        for i in 0..n_modes {
-            g_eff[i][j] = (0..n_ep).map(|a| lm.r_ep[a][i] * mr[a]).sum();
+    for (i, g_row) in g_eff.iter_mut().enumerate().take(n_modes) {
+        for (cell, mr) in g_row.iter_mut().zip(&mr_cols) {
+            *cell = (0..n_ep).map(|a| lm.r_ep[a][i] * mr[a]).sum();
         }
     }
     Some(g_eff)
@@ -1419,8 +1423,8 @@ pub fn analyze_bare_and_dissipation(
     let mut n01 = Vec::with_capacity(n_modes);
     let mut phi01 = Vec::with_capacity(n_modes);
     let mut phi_eq = Vec::with_capacity(n_modes);
-    for m in 0..n_modes {
-        let e_c_m = ec_scale * c_inv[m][m];
+    for (m, c_row) in c_inv.iter().enumerate().take(n_modes) {
+        let e_c_m = ec_scale * c_row[m];
         let e_l_ind_m = lm.k_ind_inv_h[m][m] * jj_scale;
         let sol = solve_1d_bare_mode(tc, m, e_c_m, e_l_ind_m, phi0_2pi)?;
         bare_freqs_hz.push(sol.f01_hz);
@@ -1430,9 +1434,9 @@ pub fn analyze_bare_and_dissipation(
     }
 
     let mut e_l_lin = vec![vec![0.0_f64; n_modes]; n_modes];
-    for a in 0..n_modes {
-        for b in 0..n_modes {
-            e_l_lin[a][b] = lm.k_ind_inv_h[a][b] * jj_scale;
+    for (e_row, k_row) in e_l_lin.iter_mut().zip(&lm.k_ind_inv_h).take(n_modes) {
+        for (cell, &k_ab) in e_row.iter_mut().zip(k_row).take(n_modes) {
+            *cell = k_ab * jj_scale;
         }
     }
     for jj in &lm.jj_bare {
@@ -1448,13 +1452,12 @@ pub fn analyze_bare_and_dissipation(
             let mf = f64::from(ord);
             ej_lin += ejm * mf * mf * (mf * phi_j).cos();
         }
-        for a in 0..n_modes {
-            let ca = jj.coeff_bare[a];
+        for (&ca, e_row) in jj.coeff_bare.iter().zip(e_l_lin.iter_mut()).take(n_modes) {
             if ca == 0.0 {
                 continue;
             }
-            for b in 0..n_modes {
-                e_l_lin[a][b] += ej_lin * ca * jj.coeff_bare[b];
+            for (&cb, cell) in jj.coeff_bare.iter().zip(e_row.iter_mut()).take(n_modes) {
+                *cell += ej_lin * ca * cb;
             }
         }
     }
