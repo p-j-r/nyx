@@ -138,6 +138,10 @@ pub struct Engine {
     pub(crate) offline: bool,
     /// the script (name, text) driving this engine, when one does: the runs it makes keep the text and its hash (`store_link.rs`)
     pub(crate) script: Option<(String, String)>,
+    /// origin tag recorded when auto-creating a workspace workflow (`"ai"` when unset; `"python"` for Python RPC sessions)
+    pub(crate) workspace_origin: Option<String>,
+    /// cooperative cancellation flag shared with background stdin readers for synchronous engine calls
+    pub(crate) cancel_flag: Arc<std::sync::atomic::AtomicBool>,
     /// most recently saved, opened, or run-recorded `results.h5` path paired with the project stamp it came from
     pub(crate) last_results_h5: Option<(String, PathBuf)>,
     /// bounded LRU cache of solved circuit quantization handles (`circuit_quantize` / `inspect` / `export`)
@@ -358,6 +362,8 @@ impl Engine {
             isolate_locked: false,
             offline: false,
             script: None,
+            workspace_origin: None,
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_results_h5: None,
             circuit_runs: Default::default(),
             sweep_previews: Default::default(),
@@ -538,10 +544,30 @@ impl Engine {
     }
 
     /// Names the workspace folder workflows are stored in. With `auto_store` the project is bound to a new workflow there at the first solve and
-    /// every solve is recorded in its run table (origin `ai`).
+    /// every solve is recorded in its run table (using `workspace_origin`, defaulting to `ai`).
     pub fn set_workspace(&mut self, root: PathBuf, auto_store: bool) {
         self.workspace = Some(root);
         self.auto_store = auto_store;
+    }
+
+    /// Sets the workflow origin label (`"ai"`, `"cli"`, `"python"`, `"gui"`) recorded when `save_to_workspace` creates a workflow.
+    pub fn set_workspace_origin(&mut self, origin: impl Into<String>) {
+        self.workspace_origin = Some(origin.into());
+    }
+
+    /// Returns the shared cooperative cancellation flag used to interrupt synchronous calls (`optimize_run`, `sensitivity_run`).
+    pub fn cancel_token(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.cancel_flag.clone()
+    }
+
+    /// Requests cooperative cancellation for any active synchronous optimization/sensitivity call.
+    pub fn request_cancel(&self) {
+        self.cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Clears the cooperative cancellation flag prior to starting a fresh call.
+    pub fn clear_cancel(&self) {
+        self.cancel_flag.store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// What the physics of the project want the mesh to resolve, merged: the shortest wavelength of each region, the highest order and the
@@ -1553,6 +1579,19 @@ impl Engine {
         self.apply(id, outcome)
     }
 
+    /// Polls `id` for at most `timeout` and applies its result once complete; returns `None` while still open.
+    pub(crate) fn wait_step(&mut self, id: JobId, timeout: std::time::Duration) -> Option<Result<Value, Error>> {
+        if !self.pending.contains_key(&id) {
+            return Some(Err(Error::invalid(format!(
+                "job {id} is not waiting to be applied (it was applied already, or there is no such job)"
+            ))));
+        }
+        if let Some(why) = self.job_blocked(id) {
+            return Some(Err(Error::invalid(format!("job {id} cannot start: {why}"))));
+        }
+        self.jobs.wait_timeout(id, timeout).map(|outcome| self.apply(id, outcome))
+    }
+
     pub(crate) fn apply(&mut self, id: JobId, outcome: Result<JobOutput, Error>) -> Result<Value, Error> {
         let pending = self.pending.remove(&id).expect("a pending job");
         let seconds = self.jobs.info(id).map(|i| i.seconds).unwrap_or(0.0);
@@ -1945,7 +1984,8 @@ impl Engine {
             .or_else(|| self.workspace.clone())
             .ok_or_else(|| Error::invalid("name a workspace folder (`workspace`) to save into"))?;
         std::fs::create_dir_all(&root).map_err(|e| Error::invalid(format!("{}: {e}", root.display())))?;
-        let link = StoreLink::create(&root, &self.project, "ai")?;
+        let wf_origin = self.workspace_origin.as_deref().unwrap_or("ai");
+        let link = StoreLink::create(&root, &self.project, wf_origin)?;
         let v = json!({ "workflow": link.dir.wf.id, "folder": link.dir.root, "experiment": link.experiment, "version": link.dir.wf.version, "changed": true });
         self.workspace = Some(root);
         self.link = Some(link);

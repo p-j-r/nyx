@@ -15,6 +15,7 @@ use crate::linalg::csr::Csr;
 use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, SolverError};
 use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::dotc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -102,9 +103,10 @@ fn wolfe_search(
     x_new: &mut [f64],
     g_new: &mut [f64],
     evals: &mut usize,
+    cancel: Option<&AtomicBool>,
 ) -> Option<(f64, f64)> {
     let dg0 = dot(g0, d);
-    if dg0 >= 0.0 {
+    if dg0 >= 0.0 || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return None;
     }
     let mut eval = |a: f64, xn: &mut [f64], gn: &mut [f64]| -> (f64, f64) {
@@ -119,7 +121,13 @@ fn wolfe_search(
     let (mut a_prev, mut f_prev, mut dg_prev) = (0.0, f0, dg0);
     let mut a = alpha_init;
     for i in 0..40 {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return None;
+        }
         let (f, dg) = eval(a, x_new, g_new);
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return None;
+        }
         if !f.is_finite() {
             a = 0.5 * (a_prev + a);
             continue;
@@ -129,6 +137,7 @@ fn wolfe_search(
         if f > f0 + c1 * a * dg0 + round || (i > 0 && f >= f_prev + round) {
             return zoom(
                 &mut eval, a_prev, f_prev, dg_prev, a, f, dg, f0, dg0, c1, c2, round, x_new, g_new,
+                cancel,
             );
         }
         if dg.abs() <= -c2 * dg0 {
@@ -137,6 +146,7 @@ fn wolfe_search(
         if dg >= 0.0 {
             return zoom(
                 &mut eval, a, f, dg, a_prev, f_prev, dg_prev, f0, dg0, c1, c2, round, x_new, g_new,
+                cancel,
             );
         }
         a_prev = a;
@@ -163,8 +173,12 @@ fn zoom(
     round: f64,
     x_new: &mut [f64],
     g_new: &mut [f64],
+    cancel: Option<&AtomicBool>,
 ) -> Option<(f64, f64)> {
     for _ in 0..40 {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return None;
+        }
         // cubic interpolation between lo and hi (safeguarded to the inner 80 %)
         let (d1, d2);
         let dd = hi - lo;
@@ -181,6 +195,9 @@ fn zoom(
             a = 0.5 * (lo + hi);
         }
         let (f, dg) = eval(a, x_new, g_new);
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return None;
+        }
         if f > f0 + c1 * a * dg0 + round || f >= flo + round {
             hi = a;
             fhi = f;
@@ -207,7 +224,12 @@ fn zoom(
 
 /// L-BFGS. `fg(x, g)` writes the gradient and returns the objective.
 pub fn lbfgs(fg: Fg, x0: &[f64], opts: &MinOptions) -> MinResult {
-    minimise(fg, x0, opts, Method::Lbfgs)
+    minimise(fg, x0, opts, Method::Lbfgs, None)
+}
+
+/// Like [`lbfgs`], aborting cleanly when `cancel` becomes `true`.
+pub fn lbfgs_cancellable(fg: Fg, x0: &[f64], opts: &MinOptions, cancel: &AtomicBool) -> MinResult {
+    minimise(fg, x0, opts, Method::Lbfgs, Some(cancel))
 }
 
 /// Nonlinear conjugate gradients, Polak–Ribière⁺ with restarts (use `opts.c2 = 0.1`).
@@ -220,6 +242,26 @@ pub fn nonlinear_cg(fg: Fg, x0: &[f64], opts: &MinOptions) -> MinResult {
             ..opts.clone()
         },
         Method::Cg,
+        None,
+    )
+}
+
+/// Like [`nonlinear_cg`], aborting cleanly when `cancel` becomes `true`.
+pub fn nonlinear_cg_cancellable(
+    fg: Fg,
+    x0: &[f64],
+    opts: &MinOptions,
+    cancel: &AtomicBool,
+) -> MinResult {
+    minimise(
+        fg,
+        x0,
+        &MinOptions {
+            c2: opts.c2.min(0.4),
+            ..opts.clone()
+        },
+        Method::Cg,
+        Some(cancel),
     )
 }
 
@@ -229,10 +271,27 @@ enum Method {
     Cg,
 }
 
-fn minimise(fg: Fg, x0: &[f64], opts: &MinOptions, method: Method) -> MinResult {
+fn minimise(
+    fg: Fg,
+    x0: &[f64],
+    opts: &MinOptions,
+    method: Method,
+    cancel: Option<&AtomicBool>,
+) -> MinResult {
     let n = x0.len();
     let mut x = x0.to_vec();
     let mut g = vec![0.0; n];
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return MinResult {
+            x,
+            f: f64::NAN,
+            grad_norm: 0.0,
+            iterations: 0,
+            evaluations: 0,
+            reason: StopReason::LineSearchFailed,
+            history: vec![],
+        };
+    }
     let mut f = fg(&x, &mut g);
     let mut evals = 1usize;
     let mut history = vec![f];
@@ -245,6 +304,9 @@ fn minimise(fg: Fg, x0: &[f64], opts: &MinOptions, method: Method) -> MinResult 
     let mut reason = StopReason::MaxIterations;
     let mut it = 0;
     while it < opts.max_it {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
         if norm(&g) <= opts.gtol * norm(&x).max(1.0) {
             reason = StopReason::GradientTolerance;
             break;
@@ -312,8 +374,11 @@ fn minimise(fg: Fg, x0: &[f64], opts: &MinOptions, method: Method) -> MinResult 
             1.0
         };
         let Some((alpha, fnew)) = wolfe_search(
-            &mut *fg, &x, &d, f, &g, alpha0, opts.c1, opts.c2, &mut xn, &mut gn, &mut evals,
+            &mut *fg, &x, &d, f, &g, alpha0, opts.c1, opts.c2, &mut xn, &mut gn, &mut evals, cancel,
         ) else {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
             // a steepest-descent restart if a quasi-Newton/CG direction failed
             if !s_hist.is_empty() {
                 s_hist.clear();
@@ -842,6 +907,25 @@ impl Subproblem<'_> {
 
 /// Method of moving asymptotes. `eval(x)` returns the objective, constraints and gradients.
 pub fn mma(eval: &mut dyn FnMut(&[f64]) -> MmaEval, x0: &[f64], opts: &MmaOptions) -> MmaResult {
+    mma_impl(eval, x0, opts, None)
+}
+
+/// Like [`mma`], aborting cleanly when `cancel` becomes `true`.
+pub fn mma_cancellable(
+    eval: &mut dyn FnMut(&[f64]) -> MmaEval,
+    x0: &[f64],
+    opts: &MmaOptions,
+    cancel: &AtomicBool,
+) -> MmaResult {
+    mma_impl(eval, x0, opts, Some(cancel))
+}
+
+fn mma_impl(
+    eval: &mut dyn FnMut(&[f64]) -> MmaEval,
+    x0: &[f64],
+    opts: &MmaOptions,
+    cancel: Option<&AtomicBool>,
+) -> MmaResult {
     let n = x0.len();
     let range: Vec<f64> = (0..n)
         .map(|j| (opts.xmax[j] - opts.xmin[j]).max(1e-12))
@@ -851,10 +935,23 @@ pub fn mma(eval: &mut dyn FnMut(&[f64]) -> MmaEval, x0: &[f64], opts: &MmaOption
     let (mut low, mut upp) = (vec![0.0; n], vec![0.0; n]);
     let mut history = Vec::new();
     let mut reason = StopReason::MaxIterations;
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return MmaResult {
+            x,
+            f0: f64::NAN,
+            constraints: vec![],
+            iterations: 0,
+            history,
+            reason,
+        };
+    }
     let mut last = eval(&x);
     let m = last.c.len();
     let mut iterations = 0;
     for k in 1..=opts.max_it {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
         history.push(last.f0);
         // asymptotes
         for j in 0..n {

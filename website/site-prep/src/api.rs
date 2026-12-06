@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXPECTED_COMMAND_COUNT: usize = 129;
-const EXPECTED_CATALOG_HASH: &str = "b3:16c32fadb10ff5ffdaa0d5c8c3a86a2d";
+const EXPECTED_COMMAND_COUNT: usize = 130;
+const EXPECTED_CATALOG_HASH: &str = "b3:9da2c64d8c9359097bd9186b7e6463b6";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {

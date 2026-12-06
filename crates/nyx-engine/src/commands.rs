@@ -227,7 +227,7 @@ fn continuation_schedule_schema() -> Value {
 fn post_analyses_schema() -> Value {
     json!({
         "type": "array",
-        "description": "read-only post-solve analyses or field reductions run on full in-memory fields before fields are dropped (either { \"analysis\": \"...\", \"physics\"?: \"...\", \"params\"?: {...} } shorthand or { \"cmd\": \"analyse\" | \"eme_sweep\" | \"integrate\" | \"confinement\" | \"extremum\" | \"probe\" | \"line_cut\" | \"overlap\", \"args\": {...} })",
+        "description": "read-only post-solve analyses or field reductions run on full in-memory fields before fields are dropped (either { \"analysis\": \"...\", \"physics\"?: \"...\", \"params\"?: {...} } shorthand or { \"cmd\": \"analyse\" | \"eme_sweep\" | \"integrate\" | \"confinement\" | \"extremum\" | \"probe\" | \"line_cut\" | \"slice_grid\" | \"overlap\", \"args\": {...} })",
         "items": {
             "type": "object",
             "description": "one read-only post-solve analysis or field-reduction request",
@@ -235,7 +235,7 @@ fn post_analyses_schema() -> Value {
                 "analysis": text("shorthand analysis id to run via `analyse` (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics)"),
                 "physics": text("three-letter physics code for shorthand `analysis`; defaults to the solved physics that supports the analysis"),
                 "params": object("optional parameters object for shorthand `analysis`"),
-                "cmd": text("explicit read-only post-solve command name (analyse, eme_sweep, integrate, confinement, extremum, probe, line_cut, overlap, result_info, result_field, list_analyses, field, field_op)"),
+                "cmd": text("explicit read-only post-solve command name (analyse, eme_sweep, integrate, confinement, extremum, probe, line_cut, slice_grid, overlap, result_info, result_field, list_analyses, field, field_op)"),
                 "args": object("arguments object passed to `cmd`"),
                 "label": text("optional label attached to this post-analysis entry in the reply")
             },
@@ -657,6 +657,21 @@ impl Engine {
                 schema(vec![("expr", expr_schema("a formula text such as \"abs(Ex)^2 * eps_r\" (see integrate), a handle, a field name, a number or {op, args}")), ("points", json!({ "type": "array", "description": "a list of points, each a list of coordinates", "items": { "type": "array", "items": { "type": "number" } } })), ("wavelength", wl()), ("physics", phys()), ("solution", int("default 0"))], &["expr", "points"])),
             cmd("line_cut", "Values of an expression along a line", "The value of an expression at `n` equally spaced points from `from` to `to` (inclusive), with the distance `s` along the line. Points outside the mesh answer `inside: false`.", Read,
                 schema(vec![("expr", expr_schema("a formula text such as \"abs(Ex)^2 * eps_r\" (see integrate), a handle, a field name, a number or {op, args}")), ("from", json!({ "type": "array", "items": { "type": "number" }, "description": "start point: [x, z] on a 2D mesh, [x, y, z] on a 3D one" })), ("to", json!({ "type": "array", "items": { "type": "number" }, "description": "end point" })), ("n", int("number of points, default 101")), ("wavelength", wl()), ("physics", phys()), ("solution", int("default 0"))], &["expr", "from", "to"])),
+            cmd("slice_grid", "Values of an expression on a 2D regular grid", "Evaluates an expression across a regular `ny x nx` grid in mesh coordinates (2D wafer `(x, z)` or a 2D slice plane in 3D via `plane`/`offset` or `origin`/`u`/`v`), returning `values` in row-major `[ny, nx]` order with coordinates and an `inside` mask.", Read,
+                schema(vec![
+                    ("expr", expr_schema("a formula text such as \"abs2(Ex)\" (see integrate), a handle, a field name, a number or {op, args}")),
+                    ("nx", int("number of grid samples along u (default 64, 2 to 1024)")),
+                    ("ny", int("number of grid samples along v (default 64, 2 to 1024)")),
+                    ("bounds", json!({ "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } }, "description": "optional [[u0, v0], [u1, v1]] corners (metres) clipping the 2D plane" })),
+                    ("plane", json!({ "type": "string", "enum": ["xy", "xz", "yz"], "description": "on a 3D mesh, slice plane orientation (default \"xy\")" })),
+                    ("offset", number("on a 3D mesh with `plane`, coordinate along the plane normal in metres (default mid-plane of mesh bounds)")),
+                    ("origin", json!({ "type": "array", "items": { "type": "number" }, "description": "explicit slice origin point in mesh coordinates (must be paired with `u` and `v`)" })),
+                    ("u", json!({ "type": "array", "items": { "type": "number" }, "description": "explicit slice u-axis span vector in mesh coordinates" })),
+                    ("v", json!({ "type": "array", "items": { "type": "number" }, "description": "explicit slice v-axis span vector in mesh coordinates" })),
+                    ("wavelength", wl()),
+                    ("physics", phys()),
+                    ("solution", int("default 0")),
+                ], &["expr"])),
             cmd("overlap", "Overlap of two fields", "The overlap integral of two fields (or two lists of components, e.g. [Ex, Ey, Ez]) over a region: the complex integral of sum_k conj(a_k) b_k, the two norms (integrals of sum_k |c_k|^2) and the coefficient |overlap|^2 / (norm_a norm_b), a number from 0 to 1.", Read,
                 schema(vec![("a", expr_schema("a field, a formula, an expression, or a list of components")), ("b", expr_schema("a field, a formula, an expression, or a list of components")), ("region", text("region name(s); default all")), ("revolution", boolean("weight by 2 pi r, default false")), ("wavelength", wl()), ("physics", phys()), ("solution", int("default 0"))], &["a", "b"])),
             cmd("confinement", "Fraction of a field in a region", "The integral of sum_k |c_k|^2 over one or more regions divided by the same over the whole mesh, for the components `fields` (e.g. [Ex, Ey, Ez]). Without `weight` it has no material weight; give `weight` a real formula such as \"eps_r\" for the energy fraction (the integrand is weight * sum_k |c_k|^2, in each region and over the whole mesh). Pass `solutions` (`\"all\"` or a list of 0-based indices), `by_region: true`, or `regions` (`[str]`) to accumulate all requested solutions and regions in a single bit-exact quadrature pass.", Read,
@@ -1287,6 +1302,7 @@ impl Engine {
             "extremum" => self.cmd_extremum(args),
             "probe" => self.cmd_probe(args),
             "line_cut" => self.cmd_line_cut(args),
+            "slice_grid" => self.cmd_slice_grid(args),
             "overlap" => self.cmd_overlap(args),
             "confinement" => self.cmd_confinement(args),
             "get_guide" => {

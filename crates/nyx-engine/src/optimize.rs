@@ -13,7 +13,9 @@ use crate::meshing::MeshedModel;
 use crate::physics_for;
 use crate::store_link::RunOutcome;
 use femcore::fem_mixed::{cell_measure_mixed, lagrange_nloc, LagrangeSpace};
-use femcore::linalg::opt::{lbfgs, mma, nonlinear_cg, MinOptions, MmaEval, MmaOptions, StopReason};
+use femcore::linalg::opt::{
+    lbfgs_cancellable, mma_cancellable, nonlinear_cg_cancellable, MinOptions, MmaEval, MmaOptions, StopReason,
+};
 use femcore::progress::Progress;
 use femcore::topology::{compute_shape_velocity, displace_mesh, HelmholtzFilter, ShapeVelocityField};
 use nyx_physics::{
@@ -24,6 +26,7 @@ use nyx_physics::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -456,6 +459,10 @@ impl Engine {
     /// Evaluates exact discrete adjoint sensitivities (`J(p)` and `dJ/dp`) on the current project.
     pub fn sensitivity_run(&mut self, args: &Value) -> Result<Value, Error> {
         let t0 = Instant::now();
+        let cancel = self.cancel_flag.clone();
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         let target = self.resolve_target_physics(args)?;
         self.project.check(&self.registry)?;
         let (objective, params) = parse_objective_and_params(args)?;
@@ -496,7 +503,15 @@ impl Engine {
                        params_cur: &[DesignParam],
                        vels: &BTreeMap<String, ShapeVelocityField>|
          -> Result<SensitivityReport, Error> {
+            if cancel.load(Ordering::Acquire) {
+                progress.cancel();
+                return Err(Error::Cancelled);
+            }
             eval_composite_with(&objective, &mut |leaf| {
+                if cancel.load(Ordering::Acquire) {
+                    progress.cancel();
+                    return Err(Error::Cancelled);
+                }
                 let mut req = SensitivityRequest::new(leaf.clone(), params_cur.to_vec());
                 req.shape_velocities = vels.clone();
                 let mut ctx = crate::solve::build_solve_ctx(
@@ -707,6 +722,10 @@ impl Engine {
             let mut entries = Vec::with_capacity(chosen.len());
             let mut max_rel_err = 0.0_f64;
             for idx in chosen {
+                if cancel.load(Ordering::Acquire) {
+                    progress.cancel();
+                    return Err(Error::Cancelled);
+                }
                 let target_item = targets_map.get(idx).ok_or_else(|| {
                     Error::invalid(format!("fd_check index {idx} unavailable (mapped {})", targets_map.len()))
                 })?;
@@ -777,6 +796,10 @@ impl Engine {
     /// and optionally writes an optimization checkpoint JSON file (`checkpoint_path`).
     pub fn optimize_run(&mut self, args: &Value) -> Result<Value, Error> {
         let t0 = Instant::now();
+        let cancel = self.cancel_flag.clone();
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         let target = self.resolve_target_physics(args)?;
         self.project.check(&self.registry)?;
         if self.should_auto_store() {
@@ -1030,6 +1053,10 @@ impl Engine {
         let mut evaluate_candidate = |x_cand: &[f64],
                                       params_stage: &[DesignParam]|
          -> Result<SensitivityReport, Error> {
+            if cancel.load(Ordering::Acquire) {
+                progress.cancel();
+                return Err(Error::Cancelled);
+            }
             if let Some((ref x_prev, ref p_prev, ref rep_prev)) = last_good_report {
                 if x_prev == x_cand && p_prev == params_stage {
                     return Ok(rep_prev.clone());
@@ -1267,7 +1294,7 @@ impl Engine {
                                 sense_sign * rep.objective
                             }
                             Err(e) => {
-                                if first_eval_in_stage {
+                                if matches!(e, Error::Cancelled) || first_eval_in_stage {
                                     eval_error = Some(e);
                                 }
                                 g_out.fill(0.0);
@@ -1276,12 +1303,15 @@ impl Engine {
                         }
                     };
                     let res = if opt_spec.algorithm == "lbfgs" {
-                        lbfgs(&mut fg, &u_cur, &min_opts)
+                        lbfgs_cancellable(&mut fg, &u_cur, &min_opts, &cancel)
                     } else {
-                        nonlinear_cg(&mut fg, &u_cur, &min_opts)
+                        nonlinear_cg_cancellable(&mut fg, &u_cur, &min_opts, &cancel)
                     };
                     if let Some(err) = eval_error.take() {
                         return Err(err);
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(Error::Cancelled);
                     }
                     x_cur = res.x.iter().zip(&var_scales).map(|(&u, &s)| u * s).collect();
                     total_iters += res.iterations;
@@ -1369,7 +1399,7 @@ impl Engine {
                                 MmaEval { f0: sense_sign * rep.objective * inv_scale, g0, c: c_vals, gc: gc_vecs }
                             }
                             Err(e) => {
-                                if first_eval_in_stage {
+                                if matches!(e, Error::Cancelled) || first_eval_in_stage {
                                     eval_error = Some(e);
                                 }
                                 MmaEval {
@@ -1381,9 +1411,12 @@ impl Engine {
                             }
                         }
                     };
-                    let res = mma(&mut mma_cb, &x_cur, &mma_opts);
+                    let res = mma_cancellable(&mut mma_cb, &x_cur, &mma_opts, &cancel);
                     if let Some(err) = eval_error.take() {
                         return Err(err);
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(Error::Cancelled);
                     }
                     let s_out = stage_obj_scale.unwrap_or(1.0);
                     x_cur = res.x;
@@ -1652,5 +1685,59 @@ impl Engine {
         }
 
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooperative_cancel_aborts_sensitivity_and_optimize_cleanly() {
+        let mut e = Engine::new();
+        let mut call = |cmd: &str, args: Value| e.call(cmd, &args).unwrap();
+        call("project_new", json!({ "title": "Cancel Opt Test", "dim": 2, "h": 0.25e-6 }));
+        call("set_param", json!({ "name": "w", "value": 450e-9 }));
+        call("add_rect", json!({ "name": "clad", "min": [-1.5e-6, -1.0e-6], "max": [1.5e-6, 1.0e-6] }));
+        call("add_rect", json!({ "name": "core", "min": ["-w/2", 0.0], "max": ["w/2", 220e-9] }));
+        call(
+            "add_overlay",
+            json!({ "regions": [{ "name": "sio2", "input": "clad" }, { "name": "si", "input": "core" }] }),
+        );
+        call(
+            "add_physics",
+            json!({ "physics": "ems", "study": "modes", "order": 1, "study_params": { "freq": 1.934e14, "n_modes": 1 } }),
+        );
+        call("set_material", json!({ "physics": "ems", "region": "sio2", "material": { "eps_r": 2.085 } }));
+        call("set_material", json!({ "physics": "ems", "region": "si", "material": { "eps_r": 12.08 } }));
+
+        e.request_cancel();
+        let sens_err = e
+            .call(
+                "sensitivity_run",
+                &json!({
+                    "physics": "ems",
+                    "objective": { "kind": "eigenvalue_re", "mode": 0 },
+                    "params": [{ "kind": "param_var", "name": "w" }]
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(sens_err, Error::Cancelled), "expected Cancelled, got {sens_err:?}");
+
+        let opt_err = e
+            .call(
+                "optimize_run",
+                &json!({
+                    "physics": "ems",
+                    "objective": { "kind": "eigenvalue_re", "mode": 0 },
+                    "params": [{ "kind": "param_var", "name": "w", "min": 350e-9, "max": 600e-9 }],
+                    "max_iters": 5
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(opt_err, Error::Cancelled), "expected Cancelled, got {opt_err:?}");
+
+        e.clear_cancel();
+        assert!(!e.cancel_token().load(Ordering::Acquire));
     }
 }

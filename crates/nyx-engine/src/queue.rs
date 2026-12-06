@@ -72,6 +72,7 @@ pub const POST_ANALYSIS_CMDS: &[&str] = &[
     "extremum",
     "probe",
     "line_cut",
+    "slice_grid",
     "overlap",
     "result_info",
     "result_field",
@@ -731,6 +732,7 @@ impl Engine {
                             | "extremum"
                             | "probe"
                             | "line_cut"
+                            | "slice_grid"
                             | "overlap"
                             | "field"
                             | "field_op"
