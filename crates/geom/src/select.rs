@@ -100,6 +100,7 @@ pub enum Selector {
     InBox([Expr; 3], [Expr; 3], BoxMode),
     InBox2([Expr; 2], [Expr; 2], BoxMode),
     Adjacent(Box<Selector>),
+    Sharp(Expr),
     Id(i32),
     Union(Box<Selector>, Box<Selector>),
     Inter(Box<Selector>, Box<Selector>),
@@ -209,6 +210,7 @@ fn is_selector_keyword(word: &str) -> bool {
             | "normal"
             | "extreme"
             | "in_box"
+            | "sharp"
             | "id"
     )
 }
@@ -509,6 +511,10 @@ impl Parser<'_> {
                     }
                 }
             }
+            "sharp" => {
+                need(1, 1)?;
+                Selector::Sharp(parse_expr(&args[0]))
+            }
             "id" => {
                 need(1, 1)?;
                 Selector::Id(
@@ -616,6 +622,7 @@ impl std::fmt::Display for Selector {
                 )
             }
             Selector::Adjacent(s) => write!(f, "adjacent({s})"),
+            Selector::Sharp(deg) => write!(f, "sharp({})", pe(deg)),
             Selector::Id(i) => write!(f, "id({i})"),
             Selector::Union(a, b) => bin(f, a, "|", b),
             Selector::Inter(a, b) => bin(f, a, "&", b),
@@ -1295,6 +1302,33 @@ impl Ctx<'_> {
                     }
                 }
             }
+            Selector::Sharp(deg_expr) => {
+                let deg = num(self.ev, deg_expr, "sharp()")?;
+                if !deg.is_finite() || !(0.0..=180.0).contains(&deg) {
+                    return bad(format!(
+                        "selector sharp(...) threshold {deg} must be finite and in [0.0, 180.0] degrees"
+                    ));
+                }
+                if self.ev.list.dim == 3 {
+                    let pool: Vec<u32> = match universe {
+                        Some(u) if u.kind == EntityKind::Edges => u.ids.clone(),
+                        _ => (0..cx.edges3.len() as u32).collect(),
+                    };
+                    let ids = pool.into_iter().filter(|&ei| edge3_max_dihedral_deg(self.ev, ei) > deg + 1e-9).collect();
+                    self.empty_warn(s, EntitySet::new(EntityKind::Edges, ids))
+                } else {
+                    let turn = vertex_max_turning_deg_2d(cx);
+                    let pool: Vec<u32> = match universe {
+                        Some(u) if u.kind == EntityKind::Vertices => u.ids.clone(),
+                        _ => (0..cx.vertices.len() as u32).collect(),
+                    };
+                    let ids = pool
+                        .into_iter()
+                        .filter(|&vi| turn.get(vi as usize).copied().unwrap_or(0.0) + 1e-9 >= deg)
+                        .collect();
+                    self.empty_warn(s, EntitySet::new(EntityKind::Vertices, ids))
+                }
+            }
             Selector::Id(n) => {
                 if self.no_id {
                     return bad("id(...) cannot be used inside a label pin");
@@ -1910,6 +1944,137 @@ fn curved_extreme_normal_align(cx: &Complex, i: u32, dir_world: V3, best: f64, t
     }
 }
 
+/// World-frame unit normal of 3D face `fi` at `p_world`, oriented from `first` (`region_neg`) to `second` (`region_pos`).
+pub(crate) fn face_normal_f2s_at(cx: &Complex, fi: u32, p_world: V3) -> V3 {
+    let Some(f) = cx.faces.get(fi as usize) else {
+        return [0.0, 0.0, 1.0];
+    };
+    let n_ref = if cx.stack.is_none() && cx.planar.is_empty() {
+        if let Some(plc) = cx.complex3().and_then(|c| c.tagged_plc.as_ref()) {
+            let mut best_d2 = f64::INFINITY;
+            let mut best_n = [0.0, 0.0, 1.0];
+            for t in &plc.tris {
+                if t.face_id.0 != fi {
+                    continue;
+                }
+                let a = plc.verts[t.v[0] as usize];
+                let b = plc.verts[t.v[1] as usize];
+                let c = plc.verts[t.v[2] as usize];
+                let mut cr = cross3(sub3(b, a), sub3(c, a));
+                if t.region_neg == f.second && t.region_pos == f.first {
+                    cr = mul3(cr, -1.0);
+                }
+                let len2 = dot3(cr, cr);
+                if len2 <= 1e-300 {
+                    continue;
+                }
+                let q = crate::complex::closest_point_on_tri3(p_world, a, b, c);
+                let d = sub3(p_world, q);
+                let d2 = dot3(d, d);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_n = mul3(cr, 1.0 / len2.sqrt());
+                }
+            }
+            best_n
+        } else {
+            [0.0, 0.0, 1.0]
+        }
+    } else {
+        let pi = cx.iv(p_world);
+        let n_int = match f.geom {
+            FaceGeom::Planar { plane, .. } => cx.planar[plane as usize].n,
+            FaceGeom::Cap { .. } => [0.0, 0.0, 1.0],
+            FaceGeom::Lateral { edge, .. } => {
+                let ov = &cx.stack.as_ref().expect("stack").overlay;
+                let (t, _) = ov.edge_closest(edge, [pi[0], pi[1]]);
+                to3(ov.edge_normal(edge, t))
+            }
+            FaceGeom::Quadric(b) => b.normal(pi),
+        };
+        unit3(cx.wv(n_int))
+    };
+    if let Some(surf) = cx.facet_surface(fi) {
+        let sn = unit3(surf.normal(p_world));
+        if norm3(sn) > 0.5 {
+            return if dot3(sn, n_ref) >= 0.0 { sn } else { mul3(sn, -1.0) };
+        }
+    }
+    n_ref
+}
+
+/// Maximum dihedral turning angle (degrees in `[0, 180]`) between adjacent faces along 3D edge `ei` at its midpoint.
+fn edge3_max_dihedral_deg(ev: &Evaluated, ei: u32) -> f64 {
+    let cx = ev.complex();
+    let Some(e) = cx.edges3.get(ei as usize) else {
+        return 0.0;
+    };
+    if e.faces.len() < 2 {
+        return 0.0;
+    }
+    let mid = ev.edge3_eval(ei, 0.5);
+    let normals: Vec<V3> = e.faces.iter().map(|&fi| face_normal_f2s_at(cx, fi, mid)).collect();
+    let mut max_deg = 0.0f64;
+    for i in 0..e.faces.len() {
+        let fi = e.faces[i];
+        let fa = &cx.faces[fi as usize];
+        let na = normals[i];
+        for (&fj, &nb) in e.faces.iter().zip(normals.iter()).skip(i + 1) {
+            let fb = &cx.faces[fj as usize];
+            if fa.first != fa.second && fb.first != fb.second {
+                for s in [fa.first, fa.second] {
+                    if fb.first == s || fb.second == s {
+                        let va = if fa.first == s { na } else { mul3(na, -1.0) };
+                        let vb = if fb.first == s { nb } else { mul3(nb, -1.0) };
+                        let ang = dot3(va, vb).clamp(-1.0, 1.0).acos().to_degrees();
+                        max_deg = max_deg.max(ang);
+                    }
+                }
+            } else {
+                let ang = dot3(na, nb).abs().clamp(0.0, 1.0).acos().to_degrees();
+                max_deg = max_deg.max(ang);
+            }
+        }
+    }
+    max_deg
+}
+
+/// Maximum turning angle (degrees in `[0, 180]`) between incident edges at each 2D vertex.
+fn vertex_max_turning_deg_2d(cx: &Complex) -> Vec<f64> {
+    let mut max_turn = vec![0.0f64; cx.vertices.len()];
+    for lp in &cx.loops {
+        let m = lp.edges.len();
+        if m == 0 {
+            continue;
+        }
+        for k in 0..m {
+            let (ea, fwd_a) = lp.edges[k];
+            let (eb, fwd_b) = lp.edges[(k + 1) % m];
+            let ed_a = &cx.edges[ea as usize];
+            let ed_b = &cx.edges[eb as usize];
+            if ea == eb && fwd_a != fwd_b {
+                continue;
+            }
+            let vi = if fwd_a { ed_a.v1 } else { ed_a.v0 };
+            let vx = &cx.vertices[vi as usize];
+            if vx.edges.len() < 2 && ed_a.v0 != ed_a.v1 {
+                continue;
+            }
+            let ca = &cx.curves[ed_a.curve as usize];
+            let cb = &cx.curves[ed_b.curve as usize];
+            let ta_end = if fwd_a { ed_a.t1 } else { ed_a.t0 };
+            let tb_start = if fwd_b { ed_b.t0 } else { ed_b.t1 };
+            let t_in = mul2(ca.tangent(ta_end), if fwd_a { 1.0 } else { -1.0 });
+            let t_out = mul2(cb.tangent(tb_start), if fwd_b { 1.0 } else { -1.0 });
+            let ang = dot2(t_in, t_out).clamp(-1.0, 1.0).acos().to_degrees();
+            if ang > max_turn[vi as usize] {
+                max_turn[vi as usize] = ang;
+            }
+        }
+    }
+    max_turn
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2114,5 +2279,93 @@ mod tests {
 
         // Also check rotated polyhedron unused helper import sanity
         let _ = TStep::Translate([Expr::Num(0.0), Expr::Num(0.0), Expr::Num(0.0)]);
+    }
+
+    #[test]
+    fn sharp_parses_round_trips_and_resolves_2d_and_3d() {
+        for txt in ["sharp(30)", "sharp(0)", "sharp(180)", "sharp(45.5)"] {
+            let s = Selector::parse(txt).unwrap();
+            let printed = s.to_string();
+            assert_eq!(Selector::parse(&printed).unwrap(), s);
+            assert_eq!(Selector::parse(&printed).unwrap().to_string(), printed);
+            let j = serde_json::to_string(&s).unwrap();
+            assert_eq!(serde_json::from_str::<Selector>(&j).unwrap(), s);
+            assert_eq!(s.atoms(), 1);
+        }
+        assert!(Selector::parse("sharp").is_err());
+        assert!(Selector::parse("sharp()").is_err());
+        assert!(Selector::parse("sharp(10, 20)").is_err());
+
+        // 1. 3D box (12 right-angle edges) vs chamfered (45 deg) vs filleted (tangent 0 deg vertical seams)
+        let mut m3 = Model::new_3d();
+        let bx = m3.box_("bx", (0.0, 0.0, 0.0), (2.0, 2.0, 1.0));
+        m3.overlay(&[("bx", bx)]);
+        let ev_box = m3.eval(Tier::Complex).unwrap();
+        let sh30 = ev_box.resolve(&Selector::parse("sharp(30)").unwrap()).unwrap().set;
+        assert_eq!(sh30.kind, EntityKind::Edges);
+        assert_eq!(sh30.ids.len(), 12);
+        let sh90 = ev_box.resolve(&Selector::parse("sharp(90)").unwrap()).unwrap().set;
+        assert!(sh90.ids.is_empty());
+
+        // Validation: negative or > 180 or NaN threshold is BadSelector
+        let err_neg = ev_box.resolve(&Selector::parse("sharp(-5)").unwrap()).unwrap_err();
+        assert_eq!(err_neg.kind(), GeomErrorKind::BadSelector);
+        let err_hi = ev_box.resolve(&Selector::parse("sharp(181)").unwrap()).unwrap_err();
+        assert_eq!(err_hi.kind(), GeomErrorKind::BadSelector);
+
+        // Chamfered 2D octagon extruded in Z: 8 chamfer edges at 45 deg, 16 cap edges at 90 deg
+        let mut mc = Model::new_3d();
+        let ch = mc.polygon(
+            "ch",
+            &[(0.2, 0.0), (1.8, 0.0), (2.0, 0.2), (2.0, 1.8), (1.8, 2.0), (0.2, 2.0), (0.0, 1.8), (0.0, 0.2)],
+        );
+        let ext_ch = mc.extrude_along("ext_ch", Axis::Z, ch, 0.0, 1.0);
+        mc.overlay(&[("ch", ext_ch)]);
+        let ev_ch = mc.eval(Tier::Complex).unwrap();
+        let ch30 = ev_ch.resolve(&Selector::parse("sharp(30)").unwrap()).unwrap().set;
+        let ch60 = ev_ch.resolve(&Selector::parse("sharp(60)").unwrap()).unwrap().set;
+        assert_eq!(ch30.ids.len(), 24); // 8 vertical (45 deg) + 16 cap (90 deg)
+        assert_eq!(ch60.ids.len(), 16); // only 16 cap edges (90 > 60), excludes 8 chamfer edges (45 < 60)
+
+        // Filleted 2D RoundedRect extruded in Z: 8 vertical tangent edges (0 deg), 16 cap edges (90 deg)
+        let mut mf = Model::new_3d();
+        let rr = mf.rounded_rect("rr", (0.0, 0.0), (2.0, 2.0), 0.3);
+        let ext_rr = mf.extrude_along("ext_rr", Axis::Z, rr, 0.0, 1.0);
+        mf.overlay(&[("rr", ext_rr)]);
+        let ev_rr = mf.eval(Tier::Complex).unwrap();
+        let rr30 = ev_rr.resolve(&Selector::parse("sharp(30)").unwrap()).unwrap().set;
+        let rr0 = ev_rr.resolve(&Selector::parse("sharp(0)").unwrap()).unwrap().set;
+        assert_eq!(rr30.ids.len(), 16);
+        assert_eq!(rr0.ids.len(), 16); // tangent vertical seams have 0 deg dihedral angle
+
+        // 3D curved plc3: slanted cut cylinder -> curved intersection crease between Cylinder3 and Plane3
+        let mut mp = Model::new_3d();
+        let cyl = mp.cylinder("pin", (0.0, 0.0, 0.0), 0.5, 1.0);
+        mp.overlay(&[("pin", cyl)]);
+        mp.cut("slant", (0.4, 0.0, 1.0), 0.5, Keep::Below);
+        let ev_plc = mp.eval(Tier::Complex).unwrap();
+        assert!(ev_plc.tagged_plc().is_some());
+        let plc30 = ev_plc.resolve(&Selector::parse("sharp(30)").unwrap()).unwrap().set;
+        assert_eq!(plc30.kind, EntityKind::Edges);
+        assert!(!plc30.ids.is_empty());
+
+        // 2D corners: rect (4 vertices >= 90), chamfer (8 vertices >= 45, 0 >= 60), rounded_rect (0 >= 30)
+        let mut m2 = Model::new_2d();
+        let r2 = m2.rect("r2", (0.0, 0.0), (2.0, 1.0));
+        m2.overlay(&[("r2", r2)]);
+        let ev2 = m2.eval(Tier::Complex).unwrap();
+        let v30 = ev2.resolve(&Selector::parse("sharp(30)").unwrap()).unwrap().set;
+        let v90 = ev2.resolve(&Selector::parse("sharp(90)").unwrap()).unwrap().set;
+        let v91 = ev2.resolve(&Selector::parse("sharp(91)").unwrap()).unwrap().set;
+        assert_eq!(v30.kind, EntityKind::Vertices);
+        assert_eq!(v30.ids.len(), 4);
+        assert_eq!(v90.ids.len(), 4);
+        assert!(v91.ids.is_empty());
+
+        let mut m2f = Model::new_2d();
+        let rr2 = m2f.rounded_rect("rr2", (0.0, 0.0), (2.0, 2.0), 0.3);
+        m2f.overlay(&[("rr2", rr2)]);
+        let ev2f = m2f.eval(Tier::Complex).unwrap();
+        assert!(ev2f.resolve(&Selector::parse("sharp(1)").unwrap()).unwrap().set.ids.is_empty());
     }
 }

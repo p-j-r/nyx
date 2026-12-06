@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:a28adbd297ccc0d259afd760d8614457` · 131 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:edbdc3b77dff983a307bf50d6045a641` · 133 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
@@ -60,7 +60,9 @@ Catalog hash: `b3:a28adbd297ccc0d259afd760d8614457` · 131 commands. `nyx api li
 | [`field`](field.md) | read | A handle to a field |
 | [`field_op`](field_op.md) | read | Arithmetic on handles |
 | [`figure`](figure.md) | read | Draw geometry, mesh, or result fields |
+| [`geometry_clearance`](geometry_clearance.md) | read | Exact minimum clearance between two selectors |
 | [`geometry_names`](geometry_names.md) | read | Evaluate the geometry and list its names |
+| [`geometry_probe`](geometry_probe.md) | read | Probe regions and SDF bounds at sample points |
 | [`get_guide`](get_guide.md) | read | Read a nyx guide |
 | [`import_gds`](import_gds.md) | edit | Import GDSII conductive sheets |
 | [`import_material`](import_material.md) | edit | Import an external material record |

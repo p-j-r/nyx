@@ -248,6 +248,22 @@ class Session:
 
         Evaluates the model and returns the region names (with label, kind, area/volume `measure`, and per-region `bbox` `{ min, max }`), boundary names, groups, and overall bounding box a problem can use. Instant; it reports a geometry that does not evaluate."""
         ...
+    def geometry_clearance(self, *, sel_a: Any, sel_b: Any) -> Any:
+        """Exact minimum clearance between two selectors
+
+        Evaluates the geometry at Tier::Complex and computes exact minimum Euclidean distance, clearance status (`Flush`, `NearGap`, `Intersecting`, `Disjoint`), and closest world-space witness points `[x, y, z]` between `sel_a` and `sel_b` without meshing.
+
+        sel_a: first selector (region, boundary, feature, or selector expression such as "sharp(30)")
+
+        sel_b: second selector (region, boundary, feature, or selector expression)"""
+        ...
+    def geometry_probe(self, *, points: Any) -> Any:
+        """Probe regions and SDF bounds at sample points
+
+        Evaluates points `[x, z]` (2D, mapped to `[x, 0, z]`) or `[x, y, z]` at `Tier::Classify` without building the boundary complex or mesh, returning per-point `{ point, region, region_id, sdf_bound }`.
+
+        points: array of [x, z] (2D) or [x, y, z] (3D) points in metres"""
+        ...
     def list_physics(self) -> Any:
         """List the physics of this build
 
@@ -1413,7 +1429,7 @@ class Session:
 
         family: the vector field to draw, by its prefix (u, E); default the first
 
-        focus: optional framing target: "all", a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres
+        focus: optional framing target: "all", "lint" (frames lint findings with markers), a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres
 
         inline: attach an inline PNG image to the engine side-channel (capped at 1 MP, <= 128 KiB, max 2 per call); defaults to true when `path` is omitted, false when `path` is given
 

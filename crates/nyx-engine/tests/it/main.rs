@@ -36,6 +36,7 @@ mod h5;
 mod import_gds;
 mod jobs;
 mod latency;
+mod lint;
 mod make_examples;
 mod materials;
 mod multiphysics_composability;

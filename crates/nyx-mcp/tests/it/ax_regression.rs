@@ -497,3 +497,71 @@ fn inline_signature_hint_recovery_names_did_you_mean_and_usage_line() {
     ));
     assert_eq!(valid["value"]["inline_attached"], true);
 }
+
+#[test]
+fn atomic_script_run_rolls_back_on_error_and_disarms_on_mesh() {
+    worker_present();
+    let mut h = Host::start(false);
+
+    // 1. Seed SOI model and verify atomic property is advertised in tools/list schema
+    let tools = h.request("tools/list", json!({}));
+    let script_run_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "script_run")
+        .unwrap();
+    assert_eq!(
+        script_run_tool["inputSchema"]["properties"]["atomic"]["type"],
+        "boolean"
+    );
+
+    let seed_src = [
+        SOI_MODEL,
+        "nyx.set_param(name='w', value=5.0e-7)",
+        "[p['value'] for p in nyx.project_info()['params'] if p['name'] == 'w'][0]",
+    ]
+    .join("\n");
+    let seed = ok(&h.tool(
+        "script_run",
+        json!({ "source": seed_src, "allow_destructive": true }),
+    ));
+    let orig_w = seed["value"].as_f64().unwrap();
+    let orig_hash = seed["nyx"]["project_hash"].as_str().unwrap().to_string();
+
+    // 2. Failed atomic script rolls back project_hash AND Python VM variable
+    let failed = failure(&h.tool(
+        "script_run",
+        json!({
+            "source": "ephemeral_var = 42\nnyx.set_param(name='w', value=9.0e-7)\nraise RuntimeError('abort')",
+            "atomic": true
+        }),
+    ));
+    assert!(failed.contains("abort"), "{failed}");
+
+    let check = ok(&h.tool(
+        "script_run",
+        json!({ "source": "[p['value'] for p in nyx.project_info()['params'] if p['name'] == 'w'][0]" }),
+    ));
+    assert_eq!(check["nyx"]["project_hash"], orig_hash);
+    assert_eq!(check["value"], orig_w);
+    let gone = failure(&h.tool("script_run", json!({ "source": "ephemeral_var" })));
+    assert!(gone.contains("ephemeral_var"), "{gone}");
+
+    // 3. Disarms on mesh_build so post-mesh Python error preserves mesh + parameter change
+    let post_mesh = failure(&h.tool(
+        "script_run",
+        json!({
+            "source": "nyx.set_param(name='w', value=4.5e-7)\nnyx.mesh_build()\nraise RuntimeError('after mesh')",
+            "atomic": true
+        }),
+    ));
+    assert!(post_mesh.contains("after mesh"), "{post_mesh}");
+
+    let kept = ok(&h.tool(
+        "script_run",
+        json!({ "source": "[p['value'] for p in nyx.project_info()['params'] if p['name'] == 'w'][0]" }),
+    ));
+    assert!((kept["value"].as_f64().unwrap() - 4.5e-7).abs() < 1e-15);
+    assert_ne!(kept["nyx"]["project_hash"], orig_hash);
+}

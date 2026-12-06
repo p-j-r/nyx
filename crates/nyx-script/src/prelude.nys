@@ -227,3 +227,16 @@ def _nyx_mesh_figure(**kw):
     if "kind" not in d or d["kind"] is None:
         d["kind"] = "quad"
     return _nyx_host.figure(**d)
+
+
+class _NyxTxn:
+    def __enter__(self):
+        _nyx_host._txn_begin()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            _nyx_host._txn_commit()
+        else:
+            _nyx_host._txn_rollback()
+        return False

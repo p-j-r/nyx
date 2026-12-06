@@ -345,6 +345,53 @@
   },
   {
     "access": "read",
+    "name": "geometry_clearance",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "sel_a": {
+          "type": "string"
+        },
+        "sel_b": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sel_a",
+        "sel_b"
+      ],
+      "type": "object"
+    },
+    "title": "Exact minimum clearance between two selectors"
+  },
+  {
+    "access": "read",
+    "name": "geometry_probe",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "points": {
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 2,
+            "type": "array"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "points"
+      ],
+      "type": "object"
+    },
+    "title": "Probe regions and SDF bounds at sample points"
+  },
+  {
+    "access": "read",
     "name": "list_physics",
     "schema": {
       "additionalProperties": false,

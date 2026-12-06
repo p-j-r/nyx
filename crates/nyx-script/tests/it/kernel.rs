@@ -1020,3 +1020,227 @@ nyx.set_material(physics='ems', region='Si', material='silicon')
 
     let _ = std::fs::remove_dir_all(&r);
 }
+
+#[test]
+fn atomic_script_rollback_and_with_transaction_semantics() {
+    let mut e = Engine::new();
+    let mut k = kernel(&e, Limits::default());
+    // Seed initial solved model + stashed slot (`saved_results`) + Python variable
+    go(&mut k, &mut e, &format!("{MODEL}\nnyx.solve_run(physics='ems')\nnyx.stash_result(physics='ems', name='keep_slot')\nkept_var = 77")).unwrap();
+
+    let stamp_before = e.stamp();
+    let gen_before = e.generation();
+    assert_eq!(e.saved_result_names(), vec!["keep_slot".to_string()]);
+
+    // 1. atomic=true failure restores Engine stamp, bumps generation, preserves saved_results, AND rolls back Python VM globals!
+    let err = k
+        .run_with_atomic(
+            &mut e,
+            "atomic_fail.nys",
+            "dirty_var = 999\nnyx.set_param(name='w', value=1.23e-6)\nnyx.geometry_figure()\nraise RuntimeError('boom')",
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap_err();
+    assert!(err.message.contains("boom"), "{}", err.message);
+    assert_eq!(
+        e.stamp(),
+        stamp_before,
+        "atomic rollback must restore bit-identical stamp"
+    );
+    assert!(
+        e.generation() > gen_before,
+        "atomic rollback must bump generation"
+    );
+    assert_eq!(
+        e.saved_result_names(),
+        vec!["keep_slot".to_string()],
+        "saved_results must survive rollback"
+    );
+    assert!(
+        e.take_inline_images().is_empty(),
+        "rollback must clear inline images"
+    );
+
+    // Verify kept_var survived and dirty_var was rolled back via pre-script worker dump
+    assert_eq!(go(&mut k, &mut e, "kept_var").unwrap(), json!(77));
+    let dirty_err = go(&mut k, &mut e, "dirty_var").unwrap_err();
+    assert!(
+        dirty_err.message.contains("dirty_var"),
+        "expected dirty_var rolled back, got: {}",
+        dirty_err.message
+    );
+
+    // 2. Python `with nyx.transaction():` + nested transaction rollback
+    let txn_src = r#"
+with nyx.transaction():
+    nyx.set_param(name='w', value=0.6e-6)
+    try:
+        with nyx.transaction():
+            nyx.set_param(name='w', value=0.9e-6)
+            raise ValueError('inner fail')
+    except ValueError:
+        pass
+    # outer transaction stays at 0.6e-6 and commits on exit
+[p['value'] for p in nyx.project_info()['params'] if p['name'] == 'w'][0]
+"#;
+    let txn_out = go(&mut k, &mut e, txn_src).unwrap();
+    assert!(
+        (txn_out.as_f64().unwrap() - 0.6e-6).abs() < 1e-12,
+        "{txn_out}"
+    );
+
+    // Outer `with nyx.transaction():` unhandled exception rolls back engine before propagation
+    let stamp_mid = e.stamp();
+    let gen_mid = e.generation();
+    let outer_err = k
+        .run(
+            &mut e,
+            "with_fail.nys",
+            "with nyx.transaction():\n    nyx.set_param(name='w', value=0.123e-6)\n    raise RuntimeError('outer fail')",
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        outer_err.message.contains("outer fail"),
+        "{}",
+        outer_err.message
+    );
+    assert_eq!(
+        e.stamp(),
+        stamp_mid,
+        "`with nyx.transaction():` error must roll back Engine"
+    );
+    assert!(e.generation() > gen_mid);
+    assert_eq!(e.saved_result_names(), vec!["keep_slot".to_string()]);
+}
+
+#[test]
+fn atomic_transaction_disarms_on_pollable_and_disk_exports() {
+    let dir = root("atomic_disarm");
+    let mut e = Engine::new();
+    let mut k = Kernel::new(
+        &e,
+        Limits::default(),
+        Options {
+            root: dir.clone(),
+            worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+            on_print: None,
+        },
+    )
+    .unwrap();
+    go(&mut k, &mut e, MODEL).unwrap();
+
+    let param_w = |eng: &mut Engine| -> f64 {
+        let info = eng.call("project_info", &json!({})).unwrap();
+        info["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "w")
+            .unwrap()["value"]
+            .as_f64()
+            .unwrap()
+    };
+
+    // 1. Disarms on mesh_build -> post-mesh Python failure keeps mutated param + mesh!
+    let err_mesh = k
+        .run_with_atomic(
+            &mut e,
+            "mesh_then_fail.nys",
+            "nyx.set_param(name='w', value=0.45e-6)\nnyx.mesh_build()\nraise RuntimeError('post-mesh oops')",
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        err_mesh.message.contains("post-mesh oops"),
+        "{}",
+        err_mesh.message
+    );
+    assert!(
+        (param_w(&mut e) - 0.45e-6).abs() < 1e-12,
+        "mesh_build must disarm atomic rollback"
+    );
+
+    // 2. Disarms inside `with nyx.transaction():` on solve_run -> finished solve survives!
+    let err_solve = k
+        .run_with_atomic(
+            &mut e,
+            "solve_then_fail.nys",
+            "with nyx.transaction():\n    nyx.set_param(name='w', value=0.55e-6)\n    nyx.solve_run(physics='ems')\n    raise RuntimeError('post-solve oops')",
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        err_solve.message.contains("post-solve oops"),
+        "{}",
+        err_solve.message
+    );
+    assert!(
+        (param_w(&mut e) - 0.55e-6).abs() < 1e-12,
+        "solve_run must disarm transaction"
+    );
+    assert!(
+        e.result("ems").is_some(),
+        "finished solve must survive post-solve error"
+    );
+
+    // 3. Disarms on disk-writing export (`project_save`) -> keeps param edit + written file
+    let err_save = k
+        .run_with_atomic(
+            &mut e,
+            "save_then_fail.nys",
+            "nyx.set_param(name='w', value=0.65e-6)\nnyx.project_save(path='saved.nyx.json')\nraise RuntimeError('post-save oops')",
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        err_save.message.contains("post-save oops"),
+        "{}",
+        err_save.message
+    );
+    assert!(dir.join("saved.nyx.json").is_file());
+    assert!(
+        (param_w(&mut e) - 0.65e-6).abs() < 1e-12,
+        "project_save must disarm atomic rollback"
+    );
+
+    // 4. Inline figure (no path) does NOT disarm atomic rollback
+    let stamp_before_inline = e.stamp();
+    let err_fig = k
+        .run_with_atomic(
+            &mut e,
+            "inline_then_fail.nys",
+            "nyx.set_param(name='w', value=0.75e-6)\nnyx.geometry_figure()\nraise RuntimeError('after inline fig')",
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        err_fig.message.contains("after inline fig"),
+        "{}",
+        err_fig.message
+    );
+    assert_eq!(
+        e.stamp(),
+        stamp_before_inline,
+        "path-free inline figure must NOT disarm atomic rollback"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

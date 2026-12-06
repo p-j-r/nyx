@@ -1397,7 +1397,7 @@ impl Complex {
         }
         self.wv(self.facet_project_internal(i, self.iv(p)))
     }
-    fn facet_project_internal(&self, i: u32, p: V3) -> V3 {
+    pub(crate) fn facet_project_internal(&self, i: u32, p: V3) -> V3 {
         if self.dim == 2 {
             return to3(self.project_edge(i, [p[0], p[1]]));
         }
@@ -2092,7 +2092,7 @@ impl Complex {
 }
 
 /// Exact Voronoi-region closest point on 3D triangle `(a, b, c)` to `p`.
-fn closest_point_on_tri3(p: V3, a: V3, b: V3, c: V3) -> V3 {
+pub(crate) fn closest_point_on_tri3(p: V3, a: V3, b: V3, c: V3) -> V3 {
     let ab = sub3(b, a);
     let ac = sub3(c, a);
     let ap = sub3(p, a);

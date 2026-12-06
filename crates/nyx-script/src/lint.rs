@@ -355,6 +355,7 @@ pub fn check(name: &str, src: &str, engine: &Engine) -> Result<(), String> {
             crate::stubs::figure_alias_desc(fig, "mesh_figure", "mesh"),
         );
     }
+    aliases.insert("transaction", crate::stubs::transaction_alias_desc());
     let cmd_names: Vec<&str> = catalog.iter().map(|c| c.name.as_str()).collect();
     let alias_names: Vec<&str> = aliases.keys().copied().collect();
     let mut linter = Linter {

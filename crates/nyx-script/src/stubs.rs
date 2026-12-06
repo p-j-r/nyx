@@ -104,6 +104,21 @@ pub(crate) fn figure_alias_desc(
     c
 }
 
+/// Descriptor for the script-only `nyx.transaction()` context manager.
+pub(crate) fn transaction_alias_desc() -> CommandDesc {
+    CommandDesc {
+        name: "transaction".to_string(),
+        title: "Open an atomic transaction (`with nyx.transaction():`)".to_string(),
+        description: "Snapshots project, mesh, results, and check state on entry and restores them on exception unless disarmed by a pollable solve/mesh or disk export.".to_string(),
+        access: nyx_engine::Access::Edit,
+        schema: serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+    }
+}
+
 fn method(c: &CommandDesc) -> String {
     let layout = param_layout(c);
     let mut params: Vec<String> = layout
@@ -178,7 +193,7 @@ pub fn nyx_pyi(engine: &Engine) -> String {
     {
         s.push_str(&method(&c).replacen("    def ", "    async def ", 1));
     }
-    s.push_str("\nclass _Nyx:\n    aio: _NyxAio\n");
+    s.push_str("\nclass _NyxTxn:\n    \"\"\"Context manager for rollback-safe engine transactions (`with nyx.transaction():`).\"\"\"\n    def __enter__(self) -> _NyxTxn: ...\n    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool: ...\n\nclass _Nyx:\n    aio: _NyxAio\n");
     s.push_str("    def call(self, name: str, args: dict[str, Any] = ..., /, **kwargs: Any) -> Any:\n        \"\"\"Any command by name, with its arguments as keywords or as one dict.\"\"\"\n        ...\n");
     let catalog = engine.catalog();
     let fig_desc = catalog.iter().find(|c| c.name == "figure");
@@ -193,6 +208,7 @@ pub fn nyx_pyi(engine: &Engine) -> String {
         )));
         s.push_str(&method(&figure_alias_desc(fig, "mesh_figure", "mesh")));
     }
+    s.push_str("    def transaction(self) -> _NyxTxn:\n        \"\"\"Open an atomic transaction (`with nyx.transaction():`). Rolls back project/mesh/results/checks on exception unless auto-committed/disarmed by starting a pollable solve/mesh or disk export.\"\"\"\n        ...\n");
     s.push_str("\nnyx: _Nyx\nparams: dict[str, Any]  # the values given to the script (script_run params); a script reads params.get(\"w\", 500e-9)\n");
     s.push_str(&crate::trace::stub());
     cache

@@ -548,6 +548,54 @@ fn resolve_focus_for_eval(
     focus
 }
 
+fn build_lint_focus(
+    engine: &Engine,
+    ev: &Evaluated,
+    base: FigureFocus,
+    swept_y: Option<(f64, f64)>,
+) -> (Option<FigureFocus>, Option<crate::lint::UnifiedLintReport>, Option<String>) {
+    let lib = engine.library().ok();
+    let opts = crate::lint::lint_options_for_project(&engine.project, ev);
+    let report = crate::lint::lint_project(&engine.project, ev, &engine.registry, lib.as_deref(), &opts);
+    if report.findings.is_empty() {
+        return (None, None, Some("no lint findings to focus on; framing full geometry".to_string()));
+    }
+    let mut markers = Vec::with_capacity(report.findings.len());
+    let mut box_acc = geom::math::Aabb::EMPTY;
+    for f in &report.findings {
+        let mut p = f.xyz;
+        if let Some((y0, y1)) = swept_y {
+            p[1] = 0.5 * (y0 + y1);
+        }
+        markers.push((p, f.code_label().to_string()));
+        if p.iter().all(|v| v.is_finite()) {
+            box_acc = box_acc.union(&geom::math::Aabb { lo: p, hi: p });
+        }
+    }
+    let bounds = base.bounds.or_else(|| {
+        if box_acc.is_empty() {
+            return None;
+        }
+        let dom_diag = ev.bounds().diagonal().max(1e-9);
+        let is_2d = ev.list.dim == 2 && swept_y.is_none();
+        if is_2d {
+            let span = (box_acc.hi[0] - box_acc.lo[0]).max(box_acc.hi[2] - box_acc.lo[2]);
+            let pad = (0.3 * span).max(0.08 * dom_diag);
+            Some([box_acc.lo[0] - pad, box_acc.hi[0] + pad, 0.0, 0.0, box_acc.lo[2] - pad, box_acc.hi[2] + pad])
+        } else {
+            let span = box_acc.diagonal();
+            let pad = (0.3 * span).max(0.08 * dom_diag);
+            let (ylo, yhi) = if let Some((y0, y1)) = swept_y {
+                (y0.min(y1), y0.max(y1))
+            } else {
+                (box_acc.lo[1] - pad, box_acc.hi[1] + pad)
+            };
+            Some([box_acc.lo[0] - pad, box_acc.hi[0] + pad, ylo, yhi, box_acc.lo[2] - pad, box_acc.hi[2] + pad])
+        }
+    });
+    (Some(FigureFocus { target: Some("lint".to_string()), bounds, markers }), Some(report), None)
+}
+
 fn resolve_bc_overlay_tag(
     ev: &Evaluated,
     labels: Option<&LabelMap>,
@@ -978,6 +1026,11 @@ impl Engine {
             )));
         }
 
+        let mut lint_report_out: Option<crate::lint::UnifiedLintReport> = None;
+        let mut lint_note: Option<String> = None;
+        let is_lint_focus =
+            parsed_focus.as_ref().and_then(|f| f.target.as_deref()).is_some_and(|t| t.eq_ignore_ascii_case("lint"));
+
         let fig = match source {
             FigureSource::Geometry => {
                 self.project.geometry.validate().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
@@ -986,7 +1039,15 @@ impl Engine {
                     .map_err(|e| Error::invalid(format!("the geometry does not evaluate: {e}")))?;
                 let labels = ev.label_map().ok();
                 let overlay_tags = collect_overlay_tags(&self.project, physics, &ev, labels.as_ref(), None);
-                o.focus = resolve_focus_for_eval(parsed_focus, &ev, labels.as_ref(), &overlay_tags, None);
+                o.focus = if is_lint_focus {
+                    let base = parsed_focus.expect("is_lint_focus implies Some");
+                    let (f, rep, note) = build_lint_focus(self, &ev, base, None);
+                    lint_report_out = rep;
+                    lint_note = note;
+                    f
+                } else {
+                    resolve_focus_for_eval(parsed_focus, &ev, labels.as_ref(), &overlay_tags, None)
+                };
                 o.periodic_shift = explicit_shift;
                 if let Some(ph) = explicit_phase {
                     o.periodic_phase = ph;
@@ -1006,7 +1067,15 @@ impl Engine {
                 } else {
                     None
                 };
-                o.focus = resolve_focus_for_eval(parsed_focus, ev, Some(labels), &overlay_tags, swept_y);
+                o.focus = if is_lint_focus {
+                    let base = parsed_focus.expect("is_lint_focus implies Some");
+                    let (f, rep, note) = build_lint_focus(self, ev, base, swept_y);
+                    lint_report_out = rep;
+                    lint_note = note;
+                    f
+                } else {
+                    resolve_focus_for_eval(parsed_focus, ev, Some(labels), &overlay_tags, swept_y)
+                };
                 o.periodic_shift = explicit_shift.or_else(|| {
                     (o.repeat_periodic > 1).then(|| ev.periodic_pairs().first().map(|p| p.translation)).flatten()
                 });
@@ -1061,7 +1130,15 @@ impl Engine {
                     let labels = model.labels();
                     let overlay_tags = collect_overlay_tags(&self.project, Some(phys), ev, Some(labels), Some(&model));
                     let swept_y = if ev.list.dim == 2 && mixed_mesh.dim == 3 { Some((lo[1], hi[1])) } else { None };
-                    o.focus = resolve_focus_for_eval(parsed_focus, ev, Some(labels), &overlay_tags, swept_y);
+                    o.focus = if is_lint_focus {
+                        let base = parsed_focus.expect("is_lint_focus implies Some");
+                        let (f, rep, note) = build_lint_focus(self, ev, base, swept_y);
+                        lint_report_out = rep;
+                        lint_note = note;
+                        f
+                    } else {
+                        resolve_focus_for_eval(parsed_focus, ev, Some(labels), &overlay_tags, swept_y)
+                    };
                     let title = format!("{phys}: {}D mesh", mixed_mesh.dim);
                     mesh_figure_on_mixed(&mixed_mesh, Some(labels), &o, Some(&title), &overlay_tags)?
                 } else {
@@ -1074,21 +1151,35 @@ impl Engine {
                                 Some(model.labels()),
                                 Some(&model),
                             );
-                            let rf = resolve_focus_for_eval(
-                                Some(foc),
-                                model.evaluated(),
-                                Some(model.labels()),
-                                &overlay_tags,
-                                None,
-                            );
-                            if let Some(b) = rf.and_then(|f| f.bounds) {
+                            let rf = if is_lint_focus {
+                                let (f, rep, note) = build_lint_focus(self, model.evaluated(), foc, None);
+                                lint_report_out = rep;
+                                lint_note = note;
+                                f
+                            } else {
+                                resolve_focus_for_eval(
+                                    Some(foc),
+                                    model.evaluated(),
+                                    Some(model.labels()),
+                                    &overlay_tags,
+                                    None,
+                                )
+                            };
+                            if let Some(b) = rf.as_ref().and_then(|f| f.bounds) {
                                 let (x0, x1) = (b[0].min(b[1]), b[0].max(b[1]));
                                 let (z0, z1) = (b[4].min(b[5]), b[4].max(b[5]));
                                 if x1 > x0 && z1 > z0 {
                                     o.window = Some([x0, x1, z0, z1]);
                                 }
                             }
+                            o.focus = rf;
                         }
+                    } else if is_lint_focus {
+                        let base = parsed_focus.expect("is_lint_focus implies Some");
+                        let (f, rep, note) = build_lint_focus(self, model.evaluated(), base, None);
+                        lint_report_out = rep;
+                        lint_note = note;
+                        o.focus = f;
                     }
                     mode_figure_on_mixed(&mixed_mesh, &result, &o)?
                 }
@@ -1218,6 +1309,12 @@ impl Engine {
             out.insert("age_s".into(), json!(self.result_age(phys)));
         } else if let Some(p) = physics {
             out.insert("physics".into(), json!(p));
+        }
+        if let Some(ref rep) = lint_report_out {
+            crate::lint::attach_lint_json(&mut out, rep);
+        }
+        if let Some(note) = lint_note {
+            out.insert("note".into(), json!(note));
         }
         Ok(Value::Object(out))
     }

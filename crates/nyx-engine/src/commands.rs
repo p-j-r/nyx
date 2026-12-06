@@ -445,6 +445,42 @@ impl Engine {
                 schema(vec![("name", text("parameter name")), ("value", json!({ "oneOf": [{ "type": "number" }, { "type": "string" }], "description": "a number in metres (or the unit the features give it), or an expression over other parameters" }))], &["name", "value"])),
             cmd("remove_param", "Remove a model parameter", "", Edit, schema(vec![("name", text("parameter name"))], &["name"])),
             cmd("geometry_names", "Evaluate the geometry and list its names", "Evaluates the model and returns the region names (with label, kind, area/volume `measure`, and per-region `bbox` `{ min, max }`), boundary names, groups, and overall bounding box a problem can use. Instant; it reports a geometry that does not evaluate.", Read, schema(vec![], &[])),
+            cmd(
+                "geometry_clearance",
+                "Exact minimum clearance between two selectors",
+                "Evaluates the geometry at Tier::Complex and computes exact minimum Euclidean distance, clearance status (`Flush`, `NearGap`, `Intersecting`, `Disjoint`), and closest world-space witness points `[x, y, z]` between `sel_a` and `sel_b` without meshing.",
+                Read,
+                schema(
+                    vec![
+                        ("sel_a", text("first selector (region, boundary, feature, or selector expression such as \"sharp(30)\")")),
+                        ("sel_b", text("second selector (region, boundary, feature, or selector expression)")),
+                    ],
+                    &["sel_a", "sel_b"],
+                ),
+            ),
+            cmd(
+                "geometry_probe",
+                "Probe regions and SDF bounds at sample points",
+                "Evaluates points `[x, z]` (2D, mapped to `[x, 0, z]`) or `[x, y, z]` at `Tier::Classify` without building the boundary complex or mesh, returning per-point `{ point, region, region_id, sdf_bound }`.",
+                Read,
+                schema(
+                    vec![(
+                        "points",
+                        json!({
+                            "type": "array",
+                            "description": "array of [x, z] (2D) or [x, y, z] (3D) points in metres",
+                            "items": {
+                                "type": "array",
+                                "items": { "type": "number" },
+                                "minItems": 2,
+                                "maxItems": 3
+                            },
+                            "minItems": 1
+                        }),
+                    )],
+                    &["points"],
+                ),
+            ),
             cmd("list_physics", "List the physics of this build", "The physics compiled in, their studies, and which the project loads.", Read, schema(vec![], &[])),
             cmd("describe_physics", "Describe a physics", "Studies, conditions, properties, fields and couplings of one physics, and the JSON Schema of its problem.", Read, schema(vec![("physics", phys())], &["physics"])),
             cmd("add_physics", "Add a physics to the project", "Adds a problem for a physics (a project loads one to three). The study defaults to the first the physics lists.", Edit,
@@ -847,7 +883,7 @@ impl Engine {
                     ("path", text("optional output location ending in .svg or .png; omit for in-memory inline PNG rendering with zero disk writes")),
                     ("kind", json!({ "type": "string", "enum": ["gallery", "components", "slice3d", "cutaway3d", "isosurface3d", "mesh3d", "quad"], "description": "figure layout: gallery (default for source=\"result\"), quad (2x2 Front XZ / Right YZ / Top XY / Iso views, default for source=\"geometry\" or \"mesh\"), components, slice3d (3D planar slice), cutaway3d (3D clipped cutaway), isosurface3d (3D translucent marching-tets isosurfaces), or mesh3d (3D region/element surface view)" })),
                     ("overlay", json!({ "type": "string", "enum": ["regions", "bcs", "ports", "pml"], "description": "semantic coloring mode for geometry, mesh, and result mesh views: \"regions\" (default), \"bcs\" (boundary conditions), \"ports\" (wave/lumped/diffraction ports), or \"pml\" (absorbing layers)" })),
-                    ("focus", json!({ "oneOf": [{ "type": "string" }, { "type": "object", "properties": { "target": { "type": "string", "description": "region, boundary, or feature name to frame" }, "bounds": { "type": "array", "items": { "type": "number" }, "minItems": 6, "maxItems": 6, "description": "explicit [xmin, xmax, ymin, ymax, zmin, zmax] bounds in metres" } } }], "description": "optional framing target: \"all\", a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres" })),
+                    ("focus", json!({ "oneOf": [{ "type": "string" }, { "type": "object", "properties": { "target": { "type": "string", "description": "\"lint\", or region, boundary, or feature name to frame" }, "bounds": { "type": "array", "items": { "type": "number" }, "minItems": 6, "maxItems": 6, "description": "explicit [xmin, xmax, ymin, ymax, zmin, zmax] bounds in metres" } } }], "description": "optional framing target: \"all\", \"lint\" (frames lint findings with markers), a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres" })),
                     ("z_scale", number("optional positive vertical (z) visual exaggeration factor around z-midpoint for thin-film geometries (default 1.0)")),
                     ("inline", boolean("attach an inline PNG image to the engine side-channel (capped at 1 MP, <= 128 KiB, max 2 per call); defaults to true when `path` is omitted, false when `path` is given")),
                     ("modes", json!({ "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "the modes to draw, numbered from 1; default the first max_modes" })),
@@ -1152,6 +1188,28 @@ impl Engine {
                 ok()
             }
             "geometry_names" => self.geometry_names(),
+            "geometry_clearance" => geometry::clearance(&self.project.geometry, get_str(args, "sel_a")?, get_str(args, "sel_b")?),
+            "geometry_probe" => {
+                let arr = args
+                    .get("points")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| Error::invalid("`points` must be an array of [x, z] or [x, y, z] coordinates"))?;
+                let mut pts = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let row = item
+                        .as_array()
+                        .ok_or_else(|| Error::invalid(format!("`points[{i}]` must be an array of numbers")))?;
+                    let mut coords = Vec::with_capacity(row.len());
+                    for (j, v) in row.iter().enumerate() {
+                        let x = v
+                            .as_f64()
+                            .ok_or_else(|| Error::invalid(format!("`points[{i}][{j}]` must be a number")))?;
+                        coords.push(x);
+                    }
+                    pts.push(coords);
+                }
+                geometry::probe(&self.project.geometry, &pts)
+            }
             "list_physics" => Ok(json!(self.registry.ids().iter().map(|id| {
                 let p = self.registry.get(id).expect("listed");
                 json!({ "physics": id, "name": p.name(), "studies": p.studies().iter().map(|s| s.kind.clone()).collect::<Vec<_>>(), "in_project": self.project.spec(id).is_some() })
@@ -1583,7 +1641,7 @@ impl Engine {
     }
 
     fn geometry_names(&self) -> R {
-        let mut v = geometry::names(&self.project.geometry)?;
+        let (mut v, ev) = geometry::names_with_eval(&self.project.geometry)?;
         let mut sweep_ends: Vec<String> = Vec::new();
         if self.project.mesh.sweep.is_some() {
             let (lo, hi) = crate::meshing::sweep_end_names(self.project.mesh.resolved_sweep_axis());
@@ -1615,6 +1673,11 @@ impl Engine {
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("sweep_ends".into(), json!(sweep_ends));
             }
+        }
+        let opts = crate::lint::lint_options_for_project(&self.project, &ev);
+        let lint = crate::lint::UnifiedLintReport::from_geom(crate::lint::lint_evaluated(&ev, &opts));
+        if let Some(obj) = v.as_object_mut() {
+            crate::lint::attach_lint_json(obj, &lint);
         }
         Ok(v)
     }
@@ -2209,7 +2272,18 @@ impl Engine {
                 }
             }
         }
-        Ok(json!({ "ok": true, "warnings": warnings }))
+        let mut out = json!({ "ok": true, "warnings": warnings });
+        if !self.project.geometry.features.is_empty() {
+            if let Ok(ev) = geom::eval::Evaluator::new().eval(&self.project.geometry, geom::eval::Tier::Complex) {
+                let lib = self.library().ok();
+                let opts = crate::lint::lint_options_for_project(&self.project, &ev);
+                let report = crate::lint::lint_project(&self.project, &ev, &self.registry, lib.as_deref(), &opts);
+                if let Some(map) = out.as_object_mut() {
+                    crate::lint::attach_lint_json(map, &report);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn add_condition(&mut self, args: &Value) -> R {

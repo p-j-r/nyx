@@ -64,6 +64,9 @@
         "allow_destructive": {
           "type": "boolean"
         },
+        "atomic": {
+          "type": "boolean"
+        },
         "params": {
           "type": "object"
         },

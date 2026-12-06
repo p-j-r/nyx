@@ -180,6 +180,11 @@ pub fn describe(list: &FeatureList) -> Value {
 
 /// Evaluates the model and returns the names a problem can refer to: regions and boundaries, before any mesh exists.
 pub fn names(list: &FeatureList) -> Result<Value, Error> {
+    names_with_eval(list).map(|(v, _)| v)
+}
+
+/// Evaluates the model at `Tier::Complex` and returns both the `geometry_names` JSON payload and the evaluated model.
+pub fn names_with_eval(list: &FeatureList) -> Result<(Value, geom::eval::Evaluated), Error> {
     let ev = geom::eval::Evaluator::new()
         .eval(list, geom::eval::Tier::Complex)
         .map_err(|e| Error::invalid(format!("the geometry does not evaluate: {e}")))?;
@@ -208,12 +213,107 @@ pub fn names(list: &FeatureList) -> Result<Value, Error> {
         })
         .collect();
     let b = ev.bounds();
-    Ok(json!({
+    let out = json!({
         "regions": regions,
         "boundaries": boundaries,
         "groups": labels.groups.iter().map(|g| json!({ "name": g.name, "rule": g.rule })).collect::<Vec<_>>(),
         "bounds": { "min": b.lo, "max": b.hi },
+    });
+    Ok((out, ev))
+}
+
+fn resolve_clearance_selector(ev: &geom::eval::Evaluated, raw: &str) -> Result<geom::select::Selector, Error> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(Error::invalid("selector cannot be empty"));
+    }
+    if let Ok(sel) = geom::select::Selector::parse(s) {
+        return Ok(sel);
+    }
+    if let Some((lhs, rhs)) = s.split_once('|') {
+        if !lhs.contains('(') && !rhs.contains('(') && !rhs.contains('|') {
+            return Ok(geom::select::Selector::Interface(lhs.trim().to_string(), Some(rhs.trim().to_string())));
+        }
+    }
+    if ev.regions().iter().any(|r| r.name == s) {
+        return Ok(geom::select::Selector::Region(s.to_string()));
+    }
+    if ev.list.features.iter().any(|f| !f.suppressed && f.name == s) {
+        return Ok(geom::select::Selector::Name(s.to_string()));
+    }
+    geom::select::Selector::parse(s).map_err(|e| Error::invalid(format!("invalid selector '{s}': {e}")))
+}
+
+/// Computes exact minimum Euclidean clearance between two resolved selector strings without meshing.
+pub fn clearance(list: &FeatureList, sel_a: &str, sel_b: &str) -> Result<Value, Error> {
+    let ev = geom::eval::Evaluator::new()
+        .eval(list, geom::eval::Tier::Complex)
+        .map_err(|e| Error::invalid(format!("the geometry does not evaluate: {e}")))?;
+    let sa = resolve_clearance_selector(&ev, sel_a)?;
+    let sb = resolve_clearance_selector(&ev, sel_b)?;
+    let rep = ev
+        .clearance(&sa, &sb)
+        .map_err(|e| Error::invalid(format!("clearance between '{sel_a}' and '{sel_b}': {e}")))?;
+    Ok(json!({
+        "distance": rep.distance,
+        "status": rep.status,
+        "witness_a": rep.witness_a,
+        "witness_b": rep.witness_b,
     }))
+}
+
+/// Fast point-in-region and primitive SDF bound probe (`Tier::Classify`, no arrangement/mesh built).
+pub fn probe(list: &FeatureList, points: &[Vec<f64>]) -> Result<Value, Error> {
+    if points.is_empty() {
+        return Err(Error::invalid("points must be a non-empty array of [x, z] or [x, y, z] coordinates"));
+    }
+    let mut coords = Vec::with_capacity(points.len());
+    for (idx, p) in points.iter().enumerate() {
+        let pt3 = match p.as_slice() {
+            [x, z] => [*x, 0.0, *z],
+            [x, y, z] => [*x, *y, *z],
+            _ => {
+                return Err(Error::invalid(format!(
+                    "points[{idx}] must have 2 ([x, z]) or 3 ([x, y, z]) coordinates, got {}",
+                    p.len()
+                )));
+            }
+        };
+        if !pt3.iter().all(|v| v.is_finite()) {
+            return Err(Error::invalid(format!("points[{idx}] contains non-finite coordinates")));
+        }
+        coords.push(pt3);
+    }
+    let ev = geom::eval::Evaluator::new()
+        .eval(list, geom::eval::Tier::Classify)
+        .map_err(|e| Error::invalid(format!("the geometry does not evaluate: {e}")))?;
+    let b = ev.bounds();
+    let diag = if b.is_empty() { 1.0 } else { b.diagonal().max(1.0) };
+    let center = if b.is_empty() { [0.0, 0.0, 0.0] } else { b.center() };
+
+    let mut out = Vec::with_capacity(coords.len());
+    for pt3 in coords {
+        let region_id = ev.classify(pt3);
+        let region = region_id.and_then(|id| {
+            if let Some(ps) = &ev.plc3_scene {
+                ps.regions.get(id as usize).map(|r| r.name.clone())
+            } else {
+                ev.scene().regions.get(id as usize).map(|r| r.name.clone())
+            }
+        });
+        let dx = pt3[0] - center[0];
+        let dy = pt3[1] - center[1];
+        let dz = pt3[2] - center[2];
+        let margin = (dx * dx + dy * dy + dz * dz).sqrt() + 2.0 * diag;
+        let sdf_bound = ev.sdf_bound(pt3, margin);
+        out.push(json!({
+            "point": pt3,
+            "region": region,
+            "region_id": region_id,
+            "sdf_bound": sdf_bound,
+        }));
+    }
+    Ok(json!({ "points": out }))
 }
 
 /// Replaces the whole feature list (the window edits it as a whole); it must be a valid list of the same dimension class (2 or 3).

@@ -98,6 +98,7 @@ pub fn prelude(engine: &Engine) -> String {
         "    def geometry_figure(self, **kw):\n        return _nyx_geometry_figure(**kw)\n\n",
     );
     s.push_str("    def mesh_figure(self, **kw):\n        return _nyx_mesh_figure(**kw)\n\n");
+    s.push_str("    def transaction(self):\n        return _NyxTxn()\n\n");
     for c in engine.catalog() {
         let takes_formula = c
             .schema

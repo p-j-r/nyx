@@ -1,6 +1,6 @@
 {
-  "command_count": 131,
-  "catalog_hash": "b3:a28adbd297ccc0d259afd760d8614457",
+  "command_count": 133,
+  "catalog_hash": "b3:edbdc3b77dff983a307bf50d6045a641",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -3677,7 +3677,7 @@
           "type": "text or object",
           "required": false,
           "default": null,
-          "description": "optional framing target: \"all\", a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres"
+          "description": "optional framing target: \"all\", \"lint\" (frames lint findings with markers), a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres"
         },
         {
           "name": "inline",
@@ -3817,6 +3817,32 @@
       "doc_file": "docs/api/figure.md"
     },
     {
+      "name": "geometry_clearance",
+      "category": "Geometry & Meshing",
+      "access": "read",
+      "summary": "Exact minimum clearance between two selectors",
+      "description": "Evaluates the geometry at Tier::Complex and computes exact minimum Euclidean distance, clearance status (`Flush`, `NearGap`, `Intersecting`, `Disjoint`), and closest world-space witness points `[x, y, z]` between `sel_a` and `sel_b` without meshing.",
+      "signature": "geometry_clearance(sel_a: text, sel_b: text)",
+      "arguments": [
+        {
+          "name": "sel_a",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "first selector (region, boundary, feature, or selector expression such as \"sharp(30)\")"
+        },
+        {
+          "name": "sel_b",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "second selector (region, boundary, feature, or selector expression)"
+        }
+      ],
+      "example": "{\"cmd\":\"geometry_clearance\",\"args\":{\"sel_a\":\"<sel_a>\",\"sel_b\":\"<sel_b>\"}}",
+      "doc_file": "docs/api/geometry_clearance.md"
+    },
+    {
       "name": "geometry_names",
       "category": "Geometry & Meshing",
       "access": "read",
@@ -3826,6 +3852,25 @@
       "arguments": [],
       "example": "{\"cmd\":\"geometry_names\",\"args\":{}}",
       "doc_file": "docs/api/geometry_names.md"
+    },
+    {
+      "name": "geometry_probe",
+      "category": "Geometry & Meshing",
+      "access": "read",
+      "summary": "Probe regions and SDF bounds at sample points",
+      "description": "Evaluates points `[x, z]` (2D, mapped to `[x, 0, z]`) or `[x, y, z]` at `Tier::Classify` without building the boundary complex or mesh, returning per-point `{ point, region, region_id, sdf_bound }`.",
+      "signature": "geometry_probe(points: list of list of number)",
+      "arguments": [
+        {
+          "name": "points",
+          "type": "list of list of number",
+          "required": true,
+          "default": null,
+          "description": "array of [x, z] (2D) or [x, y, z] (3D) points in metres"
+        }
+      ],
+      "example": "{\"cmd\":\"geometry_probe\",\"args\":{\"points\":[[0.0,0.0]]}}",
+      "doc_file": "docs/api/geometry_probe.md"
     },
     {
       "name": "get_guide",

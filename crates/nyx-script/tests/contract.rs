@@ -68,6 +68,7 @@ fn current() -> Value {
             "worker_loss": "a worker that dies is replaced and restored from the dump taken after the last script that finished",
             "check": "type-checks in a copy of the session; what the part of the script before its first command raises at run time (it has no params) is not an error of the check",
             "guard_limit_kernel": "the traced-function guard reads one script: a function defined by an earlier script and given as a formula in a later one is not seen",
+            "transactions": "opt-in two-tier CoW rollback via Kernel::run_with_atomic(..., atomic=true) or Python `with nyx.transaction():` context manager; auto-commits and disarms all active frames as soon as any POLLABLE command starts or a disk-writing export succeeds",
         },
     })
 }

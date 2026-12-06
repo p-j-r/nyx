@@ -87,6 +87,7 @@ fn tools(max_wait: f64) -> Value {
                 "allow_destructive": { "type": "boolean", "description": "allow project_new, project_load, project_open, store_open, open_results and remove_* (they discard the project or a part of it); ask the person first" },
                 "save_as": { "type": "string", "description": "also save `source` in the workspace under this name, to run again with `path`" },
                 "reset_session": { "type": "boolean", "description": "clear the script session's variables and functions before running (or without `source`/`path` to reset alone); the engine project and results are kept" },
+                "atomic": { "type": "boolean", "description": "rollback project/VM edits on error unless a solve, mesh, or disk export starts (default false)" },
                 "session": session
             } },
             "annotations": { "title": "Run a script", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
@@ -424,6 +425,7 @@ enum Go {
         src: String,
         params: Option<Value>,
         allow: bool,
+        atomic: bool,
     },
     Wait,
 }
@@ -1593,7 +1595,16 @@ impl Server {
                     src,
                     params,
                     allow,
-                } => kernel.run(engine, &name, &src, params.as_ref(), Some(slice), allow),
+                    atomic,
+                } => kernel.run_with_atomic(
+                    engine,
+                    &name,
+                    &src,
+                    params.as_ref(),
+                    Some(slice),
+                    allow,
+                    atomic,
+                ),
                 Go::Wait => kernel.wait(engine, Some(slice)),
             }
         };
@@ -1855,6 +1866,11 @@ impl Server {
             .get("allow_destructive")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let atomic = match args.get("atomic") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return self.answer(&sname, Err("`atomic` is a boolean".to_string())),
+        };
         let r = self.drive(
             &sname,
             Go::Run {
@@ -1862,6 +1878,7 @@ impl Server {
                 src,
                 params,
                 allow,
+                atomic,
             },
             wait,
         );

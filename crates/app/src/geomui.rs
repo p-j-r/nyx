@@ -140,6 +140,28 @@ impl State {
         {
             Ok((ev, lm)) => {
                 self.warnings = ev.warnings.clone();
+                let lint_rep = nyx_engine::lint::lint_evaluated(
+                    &ev,
+                    &nyx_engine::lint::LintOptions::default(),
+                );
+                for f in lint_rep.findings {
+                    let sev = match f.severity {
+                        nyx_engine::lint::LintSeverity::Info => "info",
+                        nyx_engine::lint::LintSeverity::Warning => "warning",
+                        nyx_engine::lint::LintSeverity::Error => "error",
+                    };
+                    let code = nyx_engine::lint::LintCode::Geometry(f.code);
+                    let quoted: Vec<String> = f.entities.iter().map(|e| format!("'{e}'")).collect();
+                    let ents = if quoted.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", quoted.join(", "))
+                    };
+                    let w = format!("[{sev}] {code}{ents}: {} — {}", f.message, f.suggested_fix);
+                    if !self.warnings.contains(&w) {
+                        self.warnings.push(w);
+                    }
+                }
                 self.preview = preview(&ev, &lm).map(Arc::new);
                 self.ev = Some(ev);
                 self.domains = lm

@@ -29,6 +29,15 @@ pub struct InlineImage {
     pub label: String,
 }
 
+/// CoW transaction snapshot of mutable project, mesh, result, and check state in [`Engine`].
+#[derive(Clone)]
+pub struct EngineSnapshot {
+    project: Project,
+    model: Option<(String, Arc<MeshedModel>)>,
+    results: BTreeMap<String, Stored>,
+    checks: BTreeMap<String, crate::validated::Check>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Stored {
     pub result: Arc<SolveResult>,
@@ -394,6 +403,37 @@ impl Engine {
     /// Clears all inline images accumulated in the side-channel for the current call.
     pub fn clear_inline_images(&self) {
         self.inline_images.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Captures a cheap O(1) CoW snapshot of `project`, `model`, `results`, and `checks`.
+    pub fn snapshot_state(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            project: self.project.clone(),
+            model: self.model.clone(),
+            results: self.results.clone(),
+            checks: self.checks.clone(),
+        }
+    }
+
+    /// Restores a previously captured [`EngineSnapshot`], bumping `generation`, clearing `inline_images`,
+    /// and strictly preserving `saved_results`.
+    pub fn restore_state(&mut self, snap: EngineSnapshot) {
+        self.project = snap.project;
+        self.model = snap.model;
+        self.results = snap.results;
+        self.checks = snap.checks;
+        self.generation = self.generation.wrapping_add(1);
+        self.clear_inline_images();
+    }
+
+    /// Monotonic project generation counter (incremented on replacement or transaction rollback).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Names of all stashed result slots (`stash_result`), sorted deterministically.
+    pub fn saved_result_names(&self) -> Vec<String> {
+        self.saved_results.keys().cloned().collect()
     }
 
     /// Drains and returns all inline images accumulated in the side-channel during the current call.
@@ -1664,10 +1704,14 @@ impl Engine {
                         "large problem warning: estimated ~{dofs} DOFs; direct sparse LU typically uses ~{est_gb:.1} GB RAM (~80 kB/dof) — consider order=1, mixed_fp32, iterative solvers (ams_jd / amg_lobpcg), or symmetry planes"
                     ));
                 }
+                let ev = Arc::clone(m.evaluated());
                 let current = self.install_model(key, m);
                 // what a solve on this mesh is expected to cost, so a script can decide before it starts one (L3)
                 let cost = self.cost_json(&targets, dim, cells);
-                Ok(json!({
+                let lib = self.library().ok();
+                let opts = crate::lint::lint_options_for_project(&self.project, &ev);
+                let lint = crate::lint::lint_project(&self.project, &ev, &self.registry, lib.as_deref(), &opts);
+                let mut out = json!({
                     "job": id,
                     "state": "done",
                     "mesh": info,
@@ -1676,7 +1720,11 @@ impl Engine {
                     "current": current,
                     "cost": cost,
                     "estimated_dofs": est_dofs
-                }))
+                });
+                if let Some(map) = out.as_object_mut() {
+                    crate::lint::attach_lint_json(map, &lint);
+                }
+                Ok(out)
             }
             (Pending::Solve { generation, .. }, Ok(JobOutput::Solved { .. })) if generation != self.generation => {
                 Err(Error::invalid("the project was replaced while this solve ran; its results were dropped"))

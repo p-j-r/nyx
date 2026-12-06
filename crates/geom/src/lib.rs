@@ -13,6 +13,7 @@ pub mod eval;
 pub mod expr;
 pub mod gds;
 pub mod labels;
+pub mod lint;
 pub mod math;
 pub mod model;
 pub mod planar;

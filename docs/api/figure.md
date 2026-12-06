@@ -17,7 +17,7 @@ Renders a 2D or 3D figure of solved fields (`source: "result"`, default), the di
 | `core` | list of integer | no |  | domain numbers that carry the mode (the guide, not the substrate): the phase and the scale are taken over them; default all |
 | `expr` | text | no |  | 3D scalar formula string evaluated per-cell without vertex averaging, e.g. "re(Ex)", "abs2(E)", "im(Hz)"; default \|u\| or \|E\| |
 | `family` | text | no |  | the vector field to draw, by its prefix (u, E); default the first |
-| `focus` | text or object | no |  | optional framing target: "all", a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres |
+| `focus` | text or object | no |  | optional framing target: "all", "lint" (frames lint findings with markers), a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres |
 | `inline` | true or false | no |  | attach an inline PNG image to the engine side-channel (capped at 1 MP, <= 128 KiB, max 2 per call); defaults to true when `path` is omitted, false when `path` is given |
 | `isosurfaces` | list of number | no |  | threshold levels for isosurface3d (default [0.25, 0.6] of peak, or [-0.6, -0.25, 0.25, 0.6] on signed formulas) |
 | `kind` | text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad` | no |  | figure layout: gallery (default for source="result"), quad (2x2 Front XZ / Right YZ / Top XY / Iso views, default for source="geometry" or "mesh"), components, slice3d (3D planar slice), cutaway3d (3D clipped cutaway), isosurface3d (3D translucent marching-tets isosurfaces), or mesh3d (3D region/element surface view) |
