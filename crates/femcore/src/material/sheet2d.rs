@@ -849,6 +849,17 @@ impl Sheet2d {
         }
     }
 
+    /// Whether this 2D sheet's surface conductivity depends on evaluation frequency $\omega$.
+    pub fn is_frequency_dependent(&self) -> bool {
+        match &self.model {
+            Sheet2dModel::KuboGraphene { .. } => true,
+            Sheet2dModel::Anisotropic {
+                poles_u, poles_v, ..
+            } => !poles_u.is_empty() || !poles_v.is_empty(),
+            Sheet2dModel::Tabulated { omega, .. } => omega.len() > 1,
+        }
+    }
+
     /// Checks `temperature_k` against `t_range` (when present) and returns the effective temperature with clamping metadata.
     pub fn check_temperature(&self, temperature_k: f64) -> CheckedTempEval<f64> {
         match self.t_range {
@@ -1017,16 +1028,31 @@ pub fn kubo_graphene_tensor(
         }
     };
 
-    // Semiclassical / Dirac Kubo cyclotron frequency omega_c = e B_0 v_F^2 / Delta_intra
+    // Semiclassical / Dirac Kubo cyclotron frequency magnitude omega_c = e B_0 v_F^2 / Delta_intra
+    // and signed intraband Hall weight: electrons (mu_c > 0) and holes (mu_c < 0) deflect
+    // oppositely under Lorentz force, cancelling at charge neutrality (mu_c = 0).
     let denom_energy = delta_intra.max(K_B * 1.0);
     let omega_c = E_CHARGE * b_0_t * v_f * v_f / denom_energy;
+    let hall_sign = if mu_c_j == 0.0 {
+        0.0
+    } else if kbt <= 1e-30 * abs_mu.max(EV_TO_J * 1e-6) {
+        mu_c_j.signum()
+    } else {
+        (mu_c_j / (2.0 * kbt)).tanh()
+    };
 
-    let prefactor_intra = (E_CHARGE * E_CHARGE / (PI * HBAR * HBAR)) * delta_intra;
-    // In exp(+i omega t), 1 / (gamma + i omega) gives Re > 0 and Im < 0 (inductive).
-    let g_plus_iw = Complex64::new(gamma, omega);
-    let denom_mag = g_plus_iw * g_plus_iw + Complex64::new(omega_c * omega_c, 0.0);
-    let sigma_intra_xx = prefactor_intra * g_plus_iw / denom_mag;
-    let sigma_intra_xy = -prefactor_intra * Complex64::new(omega_c, 0.0) / denom_mag;
+    let (sigma_intra_xx, sigma_intra_xy) = if delta_intra == 0.0 || (gamma == 0.0 && omega == 0.0) {
+        (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0))
+    } else {
+        let prefactor_intra = (E_CHARGE * E_CHARGE / (PI * HBAR * HBAR)) * delta_intra;
+        // In exp(+i omega t), 1 / (gamma + i omega) gives Re > 0 and Im < 0 (inductive).
+        let g_plus_iw = Complex64::new(gamma, omega);
+        let denom_mag = g_plus_iw * g_plus_iw + Complex64::new(omega_c * omega_c, 0.0);
+        (
+            prefactor_intra * g_plus_iw / denom_mag,
+            -prefactor_intra * Complex64::new(hall_sign * omega_c, 0.0) / denom_mag,
+        )
+    };
 
     let sigma_inter = kubo_graphene_interband(omega, temp_k, abs_mu, gamma);
     let sigma_xx = sigma_intra_xx + sigma_inter;
@@ -1362,5 +1388,44 @@ poles_v = [[0.0, 2.0, 1.0]]
             t_a[0][1].norm() > 1e-6,
             "30-deg rotation produces symmetric off-diagonal coupling"
         );
+    }
+
+    #[test]
+    fn kubo_graphene_hall_sign_odd_in_mu_c_and_zero_at_neutrality() {
+        let omega = 2.0 * PI * 3.0e12;
+        let tau = 0.5e-12;
+        let v_f = 1.0e6;
+        let b_0 = 7.0;
+
+        for &temp_k in &[0.0, 10.0, 300.0] {
+            let (sxx_p, sxy_p) =
+                kubo_graphene_tensor(omega, temp_k, 0.34 * EV_TO_J, tau, v_f, b_0).unwrap();
+            let (sxx_n, sxy_n) =
+                kubo_graphene_tensor(omega, temp_k, -0.34 * EV_TO_J, tau, v_f, b_0).unwrap();
+            let (sxx_0, sxy_0) = kubo_graphene_tensor(omega, temp_k, 0.0, tau, v_f, b_0).unwrap();
+
+            assert!(
+                (sxx_p - sxx_n).norm() <= 1e-14 * sxx_p.norm().max(1e-30),
+                "sigma_xx must be even in mu_c at T={temp_k} K: +mu={sxx_p}, -mu={sxx_n}"
+            );
+            assert!(
+                (sxy_p + sxy_n).norm() <= 1e-14 * sxy_p.norm().max(1e-30),
+                "sigma_xy must be odd in mu_c at T={temp_k} K: +mu={sxy_p}, -mu={sxy_n}"
+            );
+            assert!(
+                sxy_p.norm() > 1e-6,
+                "non-zero Hall conductivity expected at mu_c=0.34 eV, B_0=7 T, T={temp_k} K"
+            );
+            assert!(
+                sxy_0.norm() <= 1e-30,
+                "sigma_xy must vanish at charge neutrality mu_c=0, T={temp_k} K (got {sxy_0})"
+            );
+            // Passivity check for Hermitian part: Re(sigma_xx) >= 0 and sxx_p.re >= 0.
+            assert!(sxx_p.re >= 0.0 && sxx_n.re >= 0.0 && sxx_0.re >= 0.0);
+            assert!(
+                sxx_p.re * sxx_p.re - (sxy_p.im).powi(2) >= -1e-24,
+                "Hermitian dissipation part must stay passive at T={temp_k} K"
+            );
+        }
     }
 }

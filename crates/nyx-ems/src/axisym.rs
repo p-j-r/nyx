@@ -1009,6 +1009,146 @@ fn push_axisym_vg_scalars(
     }
 }
 
+fn push_axisym_domain_share_scalars(
+    mode_num: usize,
+    shares: &[(i32, f64)],
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
+) {
+    let mode_index = mode_num.saturating_sub(1);
+    for &(label, share) in shares {
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "share in domain",
+            "",
+            format!("share in domain {label} {mode_num}"),
+            Scalar::Num(share),
+        );
+    }
+}
+
+fn normalize_domain_energy_map(by_dom: std::collections::BTreeMap<i32, f64>) -> Vec<(i32, f64)> {
+    let total: f64 = by_dom.values().copied().sum();
+    if total > 0.0 && total.is_finite() {
+        by_dom.into_iter().map(|(lab, u)| (lab, (u / total).clamp(0.0, 1.0))).collect()
+    } else {
+        by_dom.into_keys().map(|lab| (lab, 0.0)).collect()
+    }
+}
+
+/// Computes normalized non-PML electric energy shares $\int_{\Omega_d} \mathrm{Re}(\mathbf{E}^* \cdot \mathbf{D})\,r\,dr\,dz / \sum_k$ per domain.
+fn axisym_domain_energy_shares(
+    mesh: &Discretisation,
+    mat: &AxiMaterial,
+    modes: &AxiModes,
+    j: usize,
+) -> Vec<(i32, f64)> {
+    let ctx = AxiCtx::new(mesh, modes.order);
+    let (pts, wts) = fine_rule();
+    let omega = (2.0 * std::f64::consts::PI * modes.freqs[j]).max(1e-300);
+    let mut by_dom = std::collections::BTreeMap::<i32, f64>::new();
+    for ci in 0..mesh.n_cells() {
+        if mat.pml.as_ref().is_some_and(|p| p.is_pml(ci)) {
+            continue;
+        }
+        let lab = mesh.cell_labels[ci];
+        let entry = by_dom.entry(lab).or_insert(0.0);
+        let area = ctx.geo.vol[ci];
+        let v = mesh.cell(ci);
+        let (r0, r1, r2) = (mesh.point(v[0] as usize)[0], mesh.point(v[1] as usize)[0], mesh.point(v[2] as usize)[0]);
+        for (l, &w) in pts.iter().zip(&wts) {
+            let r = (l[0] * r0 + l[1] * r1 + l[2] * r2).max(0.0);
+            let f = ctx.fields(&modes.vectors[j], modes.m, omega, mat, ci, l);
+            let u_e = (f.e[0].conj() * f.d[0] + f.e[1].conj() * f.d[1] + f.e[2].conj() * f.d[2]).re.max(0.0);
+            *entry += w * area * r * u_e;
+        }
+    }
+    normalize_domain_energy_map(by_dom)
+}
+
+/// Mixed Tri+Quad counterpart of [`axisym_domain_energy_shares`].
+fn axisym_mixed_domain_energy_shares(
+    mixed: &MixedDiscretisation,
+    ned: &NedMixed,
+    phi_map: &MixedLagrangeDofMap,
+    eps_rz: &[C3],
+    pml: Option<&EmPmlTable>,
+    modes: &AxiModes,
+    j: usize,
+) -> Vec<(i32, f64)> {
+    let mut by_dom = std::collections::BTreeMap::<i32, f64>::new();
+    let m = modes.m;
+    let m_abs_round = m.abs().round() as i64;
+    let (lo, hi) = mixed.bbox();
+    let r_tol = 1e-11 * (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-30);
+    let net = ned.n_dofs;
+    let x = &modes.vectors[j];
+
+    let mut scratch = NedEvalScratch::new();
+    let mut w = Vec::new();
+    let mut curl = Vec::new();
+    let mut vals = Vec::new();
+    let mut dxi = Vec::new();
+
+    for ci in 0..mixed.n_cells() {
+        if pml.is_some_and(|p| p.is_pml(ci)) {
+            continue;
+        }
+        let lab = mixed.cell_labels[ci];
+        let entry = by_dom.entry(lab).or_insert(0.0);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let rule = quad_rule_mixed(iso.cell_type, 6);
+        let cdofs = ned.cell_dofs(ci);
+        let pd = phi_map.cell_dofs(ci);
+        let ec = eps_rz[ci];
+        for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+            let jac = eval_cell_basis_2d(mixed, ned, ci, &iso, xi, &mut scratch, &mut w, &mut curl);
+            lagrange_shape_into(iso.cell_type, phi_map.space, xi, &mut vals, &mut dxi);
+            let (mut er, mut ez) = (c(0.0, 0.0), c(0.0, 0.0));
+            for (s, &gd) in cdofs.iter().enumerate() {
+                let cf = x[gd];
+                er += cf * w[s][0];
+                ez += cf * w[s][1];
+            }
+            let (mut psi, mut dpsi_dr) = (c(0.0, 0.0), c(0.0, 0.0));
+            for (a, &gp) in pd.iter().enumerate() {
+                let cf = x[net + gp];
+                psi += cf * vals[a];
+                dpsi_dr += cf * jac.map_grad(dxi[a])[0];
+            }
+            let r = jac.x[0].max(0.0);
+            let et = if r > r_tol {
+                c(0.0, -1.0) * psi / r
+            } else {
+                if m_abs_round != 1 {
+                    er = c(0.0, 0.0);
+                }
+                if m_abs_round != 0 {
+                    ez = c(0.0, 0.0);
+                }
+                if m_abs_round == 1 {
+                    c(0.0, -1.0) * dpsi_dr
+                } else {
+                    c(0.0, 0.0)
+                }
+            };
+            let e_loc = [er, ez, et];
+            let mut u_e = 0.0;
+            for a in 0..3 {
+                let mut d_a = c(0.0, 0.0);
+                for b in 0..3 {
+                    d_a += ec[a][b] * e_loc[b];
+                }
+                u_e += (e_loc[a].conj() * d_a).re;
+            }
+            *entry += w_ref * jac.det.abs() * r * u_e.max(0.0);
+        }
+    }
+    normalize_domain_energy_map(by_dom)
+}
+
 /// Stage 3 on `SimplexMesh`: plot fields (`|E|`, `Re Ex..Ez`, `|H|`, `Re Hx..Hz`) and complex cell fields (`Ex..Ez`, `Hx..Hz`).
 pub fn axisym_fields_cells(
     mesh: &Discretisation,
@@ -1168,6 +1308,8 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
             );
         }
         push_axisym_vg_scalars(j + 1, axisym_mode_vg(mesh, &mat, &modes, j), &mut scalars, &mut mode_scalars);
+        let shares = axisym_domain_energy_shares(mesh, &mat, &modes, j);
+        push_axisym_domain_share_scalars(j + 1, &shares, &mut scalars, &mut mode_scalars);
     }
     scalars.push(("azimuthal_order".into(), Scalar::Num(azimuthal_order as f64)));
     let mut log = vec![format!("azimuthal order {azimuthal_order}, {} dofs, shift {:.4e} Hz", asm.n_tot, f_search)];
@@ -1227,6 +1369,13 @@ pub fn solve_axisymmetric_mixed(
     }
 
     let mats_f = MixedCellMaterials::from_problem(mixed, problem)?;
+    let eps_rz: Vec<C3> = (0..mixed.n_cells())
+        .map(|ci| {
+            let re_rz = plane_tensor(mats_f.eps_phys_re.get_cell(&mixed.cell_labels, ci), 2);
+            let im_rz = plane_tensor(mats_f.eps_phys_im.get_cell(&mixed.cell_labels, ci), 2);
+            complex_eps_c3(&re_rz, &im_rz)
+        })
+        .collect();
     let mui_rz: Vec<C3> =
         (0..mixed.n_cells()).map(|ci| iso_mu_inv_c3(*mats_f.mur_phys.get_cell(&mixed.cell_labels, ci))).collect();
     let pml_table_f = EmPmlTable::from_mixed(mixed, &problem.materials, f_eval, true, false);
@@ -1288,6 +1437,8 @@ pub fn solve_axisymmetric_mixed(
                 Scalar::Num(f.re),
             );
         }
+        let shares = axisym_mixed_domain_energy_shares(mixed, &ned, &phi_map, &eps_rz, pml_f, &modes, j);
+        push_axisym_domain_share_scalars(j + 1, &shares, &mut scalars, &mut mode_scalars);
     }
     scalars.push(("azimuthal_order".into(), Scalar::Num(azimuthal_order as f64)));
     let mut log = vec![format!(

@@ -324,7 +324,18 @@ fn solve_spec_with_inputs_opts(
         }
     }
     let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
-    let mut result = p.solve_prepared(model.prepared(), spec, &mut ctx)?;
+    let mut result = p.solve_prepared(model.prepared(), spec, &mut ctx).map_err(|e| {
+        if e.to_string().contains("do not exist in this mesh")
+            && (project.has_own_mesh(&spec.physics) || project.mesh_for(&spec.physics).active_domains.is_some())
+        {
+            Error::invalid(format!(
+                "{e} (hint: physics '{}' uses per-physics mesh/active_domains settings; restrict boundary selectors with boundary(region(...)) so they exist on this reduced mesh)",
+                spec.physics
+            ))
+        } else {
+            e
+        }
+    })?;
     if result.physics.is_empty() {
         result.physics = spec.physics.clone();
     }
@@ -340,6 +351,8 @@ fn solve_spec_with_inputs_opts(
 fn mesh_warning_code(msg: &str) -> &'static str {
     if msg.contains("meshed volume") && msg.contains("CAD volume") {
         "mesh_volume_mismatch"
+    } else if msg.contains("is empty: nothing of it is left") {
+        "geom_empty_region"
     } else if msg.contains("has 0 facets in the 3D mesh") {
         "mesh_missing_boundary"
     } else if msg.contains("narrow coplanar sheet gap") {
@@ -508,6 +521,28 @@ fn attach_brillouin_scalars(res: &mut SolveResult, bf: &BrillouinHeatingField) {
     res.scalars.push(("coupled_brillouin_peak_q_w_per_m3".into(), Scalar::Num(bf.peak_q_sbs_w_per_m3)));
     res.scalars.push(("coupled_brillouin_optical_mode".into(), Scalar::Num(bf.report.optical_mode as f64)));
     res.scalars.push(("coupled_brillouin_mechanical_mode".into(), Scalar::Num(bf.report.mechanical_mode as f64)));
+}
+
+fn infer_opt_freq_for_loop(spec: &ProblemSpec, res: &SolveResult, idx: usize) -> Option<f64> {
+    let solved = matches!(res.study.as_str(), "cavity" | "axisymmetric_modes" | "driven")
+        .then(|| {
+            res.solutions.get(idx).and_then(|sol| {
+                sol.value
+                    .filter(|f| *f > 0.0 && f.is_finite())
+                    .or_else(|| sol.eigenvalue.map(|e| e[0]).filter(|f| *f > 0.0 && f.is_finite()))
+            })
+        })
+        .flatten();
+    solved.or_else(|| {
+        spec.study
+            .params
+            .get("freq")
+            .or_else(|| spec.study.params.get("f_search"))
+            .or_else(|| spec.params.get("freq"))
+            .or_else(|| spec.params.get("f_search"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|f| *f > 0.0 && f.is_finite())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -694,8 +729,149 @@ fn solve_coupled_multi_models_opts(
                 _ => None,
             };
 
+            let stokes_spec_opt = cfg.brillouin.as_ref().and_then(|b| b.stokes_problem.as_deref());
+            let stokes_res = match (ems_src, ems_view.as_ref(), stokes_spec_opt) {
+                (Some((em, _)), Some(ev), Some(stokes_spec)) => match solve_spec_with_inputs_opts(
+                    registry,
+                    ev,
+                    em,
+                    stokes_spec,
+                    library,
+                    progress,
+                    done_before,
+                    &loop_models,
+                    std::slice::from_ref(&temp_extra),
+                    true,
+                ) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        *captured_err.borrow_mut() = Some(e);
+                        gu.fill(f64::NAN);
+                        return;
+                    }
+                },
+                _ => None,
+            };
+
+            let brillouin_pre = if let Some(b_cfg) = &cfg.brillouin {
+                let (em, espec) = ems_src.expect("validated above");
+                let er = ems_res.as_ref().expect("solved above");
+                let req_opt = b_cfg.optical_mode.saturating_sub(1);
+                if req_opt >= er.solutions.len() {
+                    *captured_err.borrow_mut() = Some(Error::invalid(format!(
+                        "coupled_loop.brillouin.optical_mode {} out of bounds (ems has {} solution(s))",
+                        b_cfg.optical_mode,
+                        er.solutions.len()
+                    )));
+                    gu.fill(f64::NAN);
+                    return;
+                }
+                let stokes_target = stokes_res.as_ref().unwrap_or(er);
+                let stokes_spec_ref = stokes_spec_opt.unwrap_or(espec);
+                let req_stokes =
+                    b_cfg.stokes_mode.map(|m| m.saturating_sub(1)).or_else(|| stokes_res.as_ref().map(|_| 0));
+                if let Some(si) = req_stokes {
+                    if si >= stokes_target.solutions.len() {
+                        *captured_err.borrow_mut() = Some(Error::invalid(format!(
+                            "coupled_loop.brillouin.stokes_mode {} out of bounds (stokes has {} solution(s))",
+                            si + 1,
+                            stokes_target.solutions.len()
+                        )));
+                        gu.fill(f64::NAN);
+                        return;
+                    }
+                }
+                let mut ts = track_state.borrow_mut();
+                let opt_idx = if b_cfg.track_mode {
+                    if let Some((ref r_res, r_idx)) = ts.opt_ref {
+                        match track_mode_index(em.mesh(), r_res, r_idx, er) {
+                            Ok((idx, _)) => idx,
+                            Err(e) => {
+                                *captured_err.borrow_mut() = Some(e);
+                                gu.fill(f64::NAN);
+                                return;
+                            }
+                        }
+                    } else {
+                        ts.opt_ref = Some((er.clone(), req_opt));
+                        req_opt
+                    }
+                } else {
+                    req_opt
+                };
+                let stokes_idx = match req_stokes {
+                    Some(si) if b_cfg.track_mode => {
+                        if let Some((ref r_res, r_idx)) = ts.stokes_ref {
+                            match track_mode_index(em.mesh(), r_res, r_idx, stokes_target) {
+                                Ok((idx, _)) => Some(idx),
+                                Err(e) => {
+                                    *captured_err.borrow_mut() = Some(e);
+                                    gu.fill(f64::NAN);
+                                    return;
+                                }
+                            }
+                        } else {
+                            ts.stokes_ref = Some((stokes_target.clone(), si));
+                            Some(si)
+                        }
+                    }
+                    other => other,
+                };
+                drop(ts);
+
+                let dynamic_q_ac = if b_cfg.update_wavevector && sms_src.is_some_and(|(_, ss)| ss.study.kind == "modes")
+                {
+                    let f_p = infer_opt_freq_for_loop(espec, er, opt_idx);
+                    let neff_p = er.solutions.get(opt_idx).and_then(|s| s.eigenvalue.map(|e| e[0]));
+                    let s_idx = stokes_idx.unwrap_or(opt_idx);
+                    let f_s = infer_opt_freq_for_loop(stokes_spec_ref, stokes_target, s_idx).or(f_p);
+                    let neff_s = stokes_target.solutions.get(s_idx).and_then(|s| s.eigenvalue.map(|e| e[0])).or(neff_p);
+                    if let (Some(fp), Some(np), Some(fs), Some(ns)) = (f_p, neff_p, f_s, neff_s) {
+                        let beta_p = (2.0 * std::f64::consts::PI * fp * np) / femcore::optical::C0;
+                        let q_ac = if stokes_res.is_some() && stokes_target.study == "modes" {
+                            let beta_s = (2.0 * std::f64::consts::PI * fs * ns) / femcore::optical::C0;
+                            (beta_p - beta_s).abs()
+                        } else {
+                            let beta_s_mag = (2.0 * std::f64::consts::PI * fs * ns.abs()) / femcore::optical::C0;
+                            let is_fwd = matches!(
+                                b_cfg.scattering.trim().to_ascii_lowercase().as_str(),
+                                "forward" | "fwd" | "fsbs"
+                            );
+                            if is_fwd {
+                                (beta_p.abs() - beta_s_mag).abs()
+                            } else {
+                                beta_p.abs() + beta_s_mag
+                            }
+                        };
+                        q_ac.is_finite().then_some(q_ac)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Some((opt_idx, stokes_idx, dynamic_q_ac))
+            } else {
+                None
+            };
+
+            let mut sspec_eff_storage: Option<ProblemSpec> = None;
             let sms_res = match (sms_src, sms_view.as_ref()) {
                 (Some((sm, sspec)), Some(sv)) => {
+                    let sspec_eff: &ProblemSpec = if let Some((_, _, Some(q_ac))) = brillouin_pre {
+                        if sspec.study.kind == "modes" {
+                            let mut s = sspec.clone();
+                            if let Some(obj) = s.study.params.as_object_mut() {
+                                obj.insert("wavevector".into(), serde_json::json!(q_ac));
+                            }
+                            sspec_eff_storage = Some(s);
+                            sspec_eff_storage.as_ref().unwrap()
+                        } else {
+                            sspec
+                        }
+                    } else {
+                        sspec
+                    };
                     let mut sms_done = done_before.to_vec();
                     if let Some(ref er) = ems_res {
                         sms_done.push(("ems".into(), er.clone()));
@@ -704,7 +880,7 @@ fn solve_coupled_multi_models_opts(
                         registry,
                         sv,
                         sm,
-                        sspec,
+                        sspec_eff,
                         library,
                         progress,
                         &sms_done,
@@ -782,31 +958,11 @@ fn solve_coupled_multi_models_opts(
             if let Some(b_cfg) = &cfg.brillouin {
                 let (em, espec) = ems_src.expect("validated above");
                 let (sm, sspec) = sms_src.expect("validated above");
+                let sspec_for_opts = sspec_eff_storage.as_ref().unwrap_or(sspec);
                 let er = ems_res.as_ref().expect("solved above");
                 let sr = sms_res.as_ref().expect("solved above");
+                let (opt_idx, stokes_idx, _) = brillouin_pre.expect("validated above");
 
-                let req_opt = b_cfg.optical_mode.saturating_sub(1);
-                if req_opt >= er.solutions.len() {
-                    *captured_err.borrow_mut() = Some(Error::invalid(format!(
-                        "coupled_loop.brillouin.optical_mode {} out of bounds (ems has {} solution(s))",
-                        b_cfg.optical_mode,
-                        er.solutions.len()
-                    )));
-                    gu.fill(f64::NAN);
-                    return;
-                }
-                let req_stokes = b_cfg.stokes_mode.map(|m| m.saturating_sub(1));
-                if let Some(si) = req_stokes {
-                    if si >= er.solutions.len() {
-                        *captured_err.borrow_mut() = Some(Error::invalid(format!(
-                            "coupled_loop.brillouin.stokes_mode {} out of bounds (ems has {} solution(s))",
-                            si + 1,
-                            er.solutions.len()
-                        )));
-                        gu.fill(f64::NAN);
-                        return;
-                    }
-                }
                 let req_mech = b_cfg.mechanical_mode.saturating_sub(1);
                 if req_mech >= sr.solutions.len() {
                     *captured_err.borrow_mut() = Some(Error::invalid(format!(
@@ -819,41 +975,6 @@ fn solve_coupled_multi_models_opts(
                 }
 
                 let mut ts = track_state.borrow_mut();
-                let opt_idx = if b_cfg.track_mode {
-                    if let Some((ref r_res, r_idx)) = ts.opt_ref {
-                        match track_mode_index(em.mesh(), r_res, r_idx, er) {
-                            Ok((idx, _)) => idx,
-                            Err(e) => {
-                                *captured_err.borrow_mut() = Some(e);
-                                gu.fill(f64::NAN);
-                                return;
-                            }
-                        }
-                    } else {
-                        ts.opt_ref = Some((er.clone(), req_opt));
-                        req_opt
-                    }
-                } else {
-                    req_opt
-                };
-                let stokes_idx = match req_stokes {
-                    Some(si) if b_cfg.track_mode => {
-                        if let Some((ref r_res, r_idx)) = ts.stokes_ref {
-                            match track_mode_index(em.mesh(), r_res, r_idx, er) {
-                                Ok((idx, _)) => Some(idx),
-                                Err(e) => {
-                                    *captured_err.borrow_mut() = Some(e);
-                                    gu.fill(f64::NAN);
-                                    return;
-                                }
-                            }
-                        } else {
-                            ts.stokes_ref = Some((er.clone(), si));
-                            Some(si)
-                        }
-                    }
-                    other => other,
-                };
                 let mech_idx = if b_cfg.track_mode {
                     if let Some((ref r_res, r_idx)) = ts.mech_ref {
                         match track_mode_index(sm.mesh(), r_res, r_idx, sr) {
@@ -886,8 +1007,24 @@ fn solve_coupled_multi_models_opts(
                     mechanical_mode_index: mech_idx,
                     length_m: b_cfg.length_m.unwrap_or(dflt.length_m),
                     scattering,
+                    kappa_opt_hz: b_cfg.kappa_opt_hz,
                     ..dflt
                 };
+                if let (Some(ref sr_stokes), Some(s_spec)) = (&stokes_res, stokes_spec_opt) {
+                    let s_idx = stokes_idx.unwrap_or(0);
+                    opts.stokes_domain_names = em.domain_name_map();
+                    opts.stokes_boundary_names = em.boundary_name_map();
+                    if let Some(f) = infer_opt_freq_for_loop(s_spec, sr_stokes, s_idx) {
+                        opts.stokes_freq_hz = Some(f);
+                    }
+                    if let Some(m) = sr_stokes
+                        .scalar("azimuthal_order")
+                        .map(|x| x.round() as i64)
+                        .or_else(|| s_spec.study.params.get("azimuthal_order").and_then(serde_json::Value::as_i64))
+                    {
+                        opts.stokes_azimuthal_order = Some(m);
+                    }
+                }
 
                 let mut temp_res = heat_init.clone();
                 if let Some(sol0) = temp_res.solutions.first_mut() {
@@ -903,7 +1040,7 @@ fn solve_coupled_multi_models_opts(
                     Some(espec),
                     er,
                     sm.as_ref(),
-                    Some(sspec),
+                    Some(sspec_for_opts),
                     sr,
                     Some((heat_model.as_ref(), &temp_res)),
                     &empty_keys,
@@ -915,17 +1052,26 @@ fn solve_coupled_multi_models_opts(
                     length_m: b_cfg.length_m,
                     q_mech_override: b_cfg.q_mech_override,
                     f_visc_override: b_cfg.f_visc_override,
+                    kappa_opt_hz: b_cfg.kappa_opt_hz,
                     anti_stokes: b_cfg.anti_stokes,
+                    ..Default::default()
                 };
-                let b_field =
-                    match compute_brillouin_phonon_heating(em.mesh(), er, None, sm.mesh(), sr, &opts, &b_params) {
-                        Ok(bf) => bf,
-                        Err(e) => {
-                            *captured_err.borrow_mut() = Some(e);
-                            gu.fill(f64::NAN);
-                            return;
-                        }
-                    };
+                let b_field = match compute_brillouin_phonon_heating(
+                    em.mesh(),
+                    er,
+                    stokes_res.as_ref().map(|r| (em.mesh().as_ref(), r)),
+                    sm.mesh(),
+                    sr,
+                    &opts,
+                    &b_params,
+                ) {
+                    Ok(bf) => bf,
+                    Err(e) => {
+                        *captured_err.borrow_mut() = Some(e);
+                        gu.fill(f64::NAN);
+                        return;
+                    }
+                };
                 let same_sms_heat = std::ptr::eq(Arc::as_ptr(sm), Arc::as_ptr(heat_model))
                     || same_mixed_mesh(&sm.mixed_mesh(), &heat_model.mixed_mesh());
                 let (q_sbs_for_input, q_sbs_order) = if same_sms_heat && heat_target_order > 1 {

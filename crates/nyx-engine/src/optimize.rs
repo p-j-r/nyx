@@ -66,7 +66,7 @@ fn read_and_promote_material_scalar(
                     return Ok(v);
                 }
             }
-            MaterialAssign::PropsTensor(map) => {
+            MaterialAssign::PropsTensor(map) | MaterialAssign::Override { overrides: map, .. } => {
                 if let Some(PropValue::Scalar(v)) = map.get(property) {
                     return Ok(*v);
                 }
@@ -80,10 +80,16 @@ fn read_and_promote_material_scalar(
     let doms = nyx_physics::LabelResolver::domains(model, region)?;
     if let Some(&d0) = doms.first() {
         if let Some(v) = mats.get(d0, property) {
-            if !matches!(spec.materials.get(region), Some(MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_))) {
-                let mut inline = mats.domains.get(&d0).cloned().unwrap_or_default();
-                inline.insert(property.to_string(), v);
-                spec.materials.insert(region.to_string(), MaterialAssign::Props(inline));
+            match spec.materials.get(region) {
+                Some(MaterialAssign::Override { .. }) => {
+                    set_spec_material_scalar(spec, region, property, v);
+                }
+                Some(MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_)) => {}
+                Some(MaterialAssign::Named(_) | MaterialAssign::Oriented { .. }) | None => {
+                    let mut inline = mats.domains.get(&d0).cloned().unwrap_or_default();
+                    inline.insert(property.to_string(), v);
+                    spec.materials.insert(region.to_string(), MaterialAssign::Props(inline));
+                }
             }
             return Ok(v);
         }
@@ -98,7 +104,7 @@ fn set_spec_material_scalar(spec: &mut ProblemSpec, region: &str, property: &str
         Some(MaterialAssign::Props(map)) => {
             map.insert(property.to_string(), val);
         }
-        Some(MaterialAssign::PropsTensor(map)) => {
+        Some(MaterialAssign::PropsTensor(map) | MaterialAssign::Override { overrides: map, .. }) => {
             map.insert(property.to_string(), PropValue::Scalar(val));
         }
         Some(MaterialAssign::Named(_)) | Some(MaterialAssign::Oriented { .. }) | None => {

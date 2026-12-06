@@ -10,7 +10,7 @@ Configures or disables an explicit opt-in two-way Anderson-accelerated self-cons
 |---|---|---|---|---|
 | `anderson_m` | integer | no |  | Anderson type-II history depth m (0..=64; 0 is Picard), default 5 |
 | `auxiliary` | object or null | no |  | optional auxiliary source ProblemSpec (e.g. dfs conduction problem for intra-physics electrothermal V <-> T coupling); null clears auxiliary |
-| `brillouin` | object or null | no |  | optional Brillouin phonon-heating coupling object ({ pump_power_w, stokes_power_w, optical_mode, stokes_mode, mechanical_mode, scattering, length_m, q_mech_override, f_visc_override, anti_stokes, track_mode }) for ems + sms <-> dfs self-consistent heating; null clears |
+| `brillouin` | object or null | no |  | optional Brillouin phonon-heating coupling object ({ pump_power_w, stokes_power_w, optical_mode, stokes_mode, mechanical_mode, scattering, length_m, q_mech_override, f_visc_override, anti_stokes, track_mode, stokes_problem, update_wavevector, kappa_opt_hz }) for ems + sms <-> dfs self-consistent heating; null clears |
 | `enabled` | true or false | no |  | when false, clears coupled_loop so solve_run enforces acyclic one-way chains; default true |
 | `max_iters` | integer | no |  | maximum outer Anderson iterations (>= 1), default 25 |
 | `picard_damping` | number or null | no |  | optional relaxation damping factor beta in (0, 1] used for automatic damped-Picard fallback when Anderson stalls; null clears |

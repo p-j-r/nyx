@@ -240,9 +240,14 @@ impl MeshedModel {
         self.report.as_ref()
     }
 
-    /// Deduplicated mesh and absorbing-layer warnings emitted during mesh construction (`MeshReport::warnings` + `MeshReport::pml_warnings`).
+    /// Deduplicated geometry, mesh, and absorbing-layer warnings emitted during evaluation and mesh construction.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        for w in &self.eval.warnings {
+            if !out.contains(w) {
+                out.push(w.clone());
+            }
+        }
         if let Some(rep) = &self.report {
             for w in rep.warnings.iter().chain(rep.pml_warnings.iter()) {
                 if !out.contains(w) {
@@ -385,7 +390,12 @@ pub(crate) fn check_boundary_selector(
             v.sort_unstable();
             v.dedup();
             if v.is_empty() {
-                return Err(Error::invalid(format!("'{s}' selects no boundary of this model")));
+                let hint = if eval.complex().dim == 2 {
+                    " (2D models lie in the (x, z) plane; use x or z coordinates, and 3-component vectors for in_box)"
+                } else {
+                    ""
+                };
+                return Err(Error::invalid(format!("'{s}' selects no boundary of this model{hint}")));
             }
             Ok(v.len())
         }
@@ -447,7 +457,12 @@ impl LabelResolver for MeshedModel {
                 v.sort_unstable();
                 v.dedup();
                 if v.is_empty() {
-                    return Err(Error::invalid(format!("'{s}' selects no boundary of this model")));
+                    let hint = if self.eval.complex().dim == 2 {
+                        " (2D models lie in the (x, z) plane; use x or z coordinates, and 3-component vectors for in_box)"
+                    } else {
+                        ""
+                    };
+                    return Err(Error::invalid(format!("'{s}' selects no boundary of this model{hint}")));
                 }
                 Ok(v)
             }

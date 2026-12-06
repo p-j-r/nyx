@@ -270,6 +270,7 @@ pub fn build_pml<const D: usize>(
     // boundary facets of the physical mesh and the plane each one lies on
     let fc = phys.facet_cells();
     let mut bfacets: Vec<(Vec<u32>, usize, usize, i32)> = Vec::new(); // (verts, axis, side, owner label)
+    let mut non_box_facets: Vec<Vec<u32>> = Vec::new();
     let mut keys: Vec<(&FacetKey, &Vec<u32>)> = fc.iter().filter(|(_, cs)| cs.len() == 1).collect();
     keys.sort_unstable_by_key(|(k, _)| **k);
     for (k, cs) in keys {
@@ -300,9 +301,50 @@ pub fn build_pml<const D: usize>(
                     }
                 }
             }
-            None => {
+            None => non_box_facets.push(vs),
+        }
+    }
+    if !non_box_facets.is_empty() {
+        // Distinguish disconnected strictly-interior holes (no vertex on any outer bbox face) from
+        // non-box outer boundaries (like an L-shape notch whose facets meet the outer bbox).
+        let on_any_bbox = |v: u32| {
+            let p = &phys.points[v as usize];
+            (0..D).any(|a| on_plane(p, a, 0) || on_plane(p, a, 1))
+        };
+        let mut vert_to_facets: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (fi, vs) in non_box_facets.iter().enumerate() {
+            for &v in vs {
+                vert_to_facets.entry(v).or_default().push(fi);
+            }
+        }
+        let mut visited = vec![false; non_box_facets.len()];
+        let mut stack = Vec::new();
+        for start in 0..non_box_facets.len() {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            stack.push(start);
+            let mut touches_outer_bbox = false;
+            while let Some(fi) = stack.pop() {
+                for &v in &non_box_facets[fi] {
+                    if on_any_bbox(v) {
+                        touches_outer_bbox = true;
+                    }
+                    if let Some(adj) = vert_to_facets.get(&v) {
+                        for &nf in adj {
+                            if !visited[nf] {
+                                visited[nf] = true;
+                                stack.push(nf);
+                            }
+                        }
+                    }
+                }
+            }
+            if touches_outer_bbox {
+                let sample = &non_box_facets[start];
                 return Err(format!(
-                    "physical boundary facet {vs:?} does not lie on a face of the bounding box; the domain must be box-shaped"
+                    "physical boundary facet {sample:?} does not lie on a face of the bounding box; the domain must be box-shaped"
                 ));
             }
         }

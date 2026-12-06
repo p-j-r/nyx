@@ -132,10 +132,11 @@ pub fn build_pml_semicircle_2d(
 
     let z0 = spec.center_z;
     let tol_abs = (spec.tol * spec.r_in).max(1e-12);
+    let axis_tol = (1e-8 * spec.r_in).max(1e-14);
     let rad_of = |p: [f64; 2]| p[0].hypot(p[1] - z0);
 
     for (vi, p) in phys.points.iter().enumerate() {
-        if p[0] < -tol_abs {
+        if p[0] < -axis_tol {
             return Err(format!(
                 "physical vertex {vi} has negative radial coordinate r = {:.4e}; 2D axisymmetric spherical PML requires r >= 0",
                 p[0]
@@ -167,8 +168,10 @@ pub fn build_pml_semicircle_2d(
 
     let mut arc_edges = Vec::new();
     let mut arc_verts_set: BTreeSet<u32> = BTreeSet::new();
+    let mut axis_verts: BTreeSet<u32> = BTreeSet::new();
     let mut north_axis_best: Option<(f64, i32)> = None;
     let mut south_axis_best: Option<(f64, i32)> = None;
+    let mut eq_cut_label: Option<i32> = None;
 
     for (fk, cell_idx) in ext_keys {
         let cf = phys.cell_facets(cell_idx as usize);
@@ -180,8 +183,10 @@ pub fn build_pml_semicircle_2d(
             }
         }
         let (pu, pv) = (phys.points[vs[0] as usize], phys.points[vs[1] as usize]);
-        let on_axis = pu[0].abs() <= tol_abs && pv[0].abs() <= tol_abs;
+        let on_axis = pu[0].abs() <= axis_tol && pv[0].abs() <= axis_tol;
         if on_axis {
+            axis_verts.insert(vs[0]);
+            axis_verts.insert(vs[1]);
             if let Some(&lab) = phys_facet_label.get(&fk) {
                 let z_mid = 0.5 * (pu[1] + pv[1]);
                 if north_axis_best.is_none_or(|(bz, _)| z_mid > bz) {
@@ -194,6 +199,23 @@ pub fn build_pml_semicircle_2d(
             continue;
         }
         let (ru, rv) = (rad_of(pu), rad_of(pv));
+        if ru > spec.r_in + tol_abs || rv > spec.r_in + tol_abs {
+            return Err(format!(
+                "physical boundary edge {vs:?} has radii ({ru:.4e}, {rv:.4e}), expected semicircle R = {:.4e}",
+                spec.r_in
+            ));
+        }
+        let on_equator = (pu[1] - z0).abs() <= axis_tol && (pv[1] - z0).abs() <= axis_tol;
+        if on_equator {
+            if let Some(&lab) = phys_facet_label.get(&fk) {
+                eq_cut_label.get_or_insert(lab);
+            }
+            continue;
+        }
+        if ru < spec.r_in - tol_abs && rv < spec.r_in - tol_abs {
+            // Strictly interior hole boundary: do not extrude; original phys_facet_label stays preserved.
+            continue;
+        }
         if (ru - spec.r_in).abs() > tol_abs || (rv - spec.r_in).abs() > tol_abs {
             return Err(format!(
                 "physical boundary edge {vs:?} has radii ({ru:.4e}, {rv:.4e}), expected semicircle R = {:.4e}",
@@ -233,9 +255,12 @@ pub fn build_pml_semicircle_2d(
     out.facet_conn.clear();
     out.facet_label.clear();
 
-    // Clamp physical axis vertices strictly to exact IEEE `+0.0`.
+    // Clamp genuine symmetry-axis vertices and sub-roundoff negative r strictly to exact IEEE `+0.0`.
+    for &v in &axis_verts {
+        out.points[v as usize][0] = 0.0;
+    }
     for p in &mut out.points {
-        if p[0].abs() <= tol_abs {
+        if p[0] < 0.0 && p[0] >= -axis_tol {
             p[0] = 0.0;
         }
     }
@@ -257,8 +282,21 @@ pub fn build_pml_semicircle_2d(
         let p0 = out.points[v as usize];
         if p0[0] == 0.0 {
             pole_verts.push((v, p0[1] >= z0));
+        } else if (p0[1] - z0).abs() <= tol_abs {
+            if let Some(eq_lab) = eq_cut_label {
+                pole_verts.push((v, false)); // handled below if eq_cut_label
+                let _ = eq_lab;
+            }
         }
     }
+    let eq_verts: Vec<u32> = arc_verts
+        .iter()
+        .copied()
+        .filter(|&v| {
+            let p0 = out.points[v as usize];
+            p0[0] > 0.0 && (p0[1] - z0).abs() <= tol_abs
+        })
+        .collect();
 
     for k in 1..=spec.layers {
         let rk = spec.r_in + offsets[k];
@@ -281,6 +319,17 @@ pub fn build_pml_semicircle_2d(
 
     let mut boundary_label_map: BTreeMap<FacetKey, i32> = phys_facet_label;
     for &(vp, is_north) in &pole_verts {
+        let p0 = out.points[vp as usize];
+        if p0[0] != 0.0 {
+            if let Some(eq_lab) = eq_cut_label {
+                for k in 0..spec.layers {
+                    let a = shell_vid[&(vp, k)];
+                    let b = shell_vid[&(vp, k + 1)];
+                    boundary_label_map.insert(facet_key(&[a, b]), eq_lab);
+                }
+            }
+            continue;
+        }
         let sym_opt = if is_north {
             north_sym_label
         } else {
@@ -294,6 +343,7 @@ pub fn build_pml_semicircle_2d(
             }
         }
     }
+    let _ = eq_verts;
 
     let mut edge_nodes: Vec<([u32; 2], [f64; 2])> = Vec::new();
     let mut quad_face_nodes: Vec<([u32; 4], [f64; 2])> = Vec::new();
@@ -515,6 +565,7 @@ pub fn build_pml_sphere_3d_with_edges(
     let mut stris = Vec::with_capacity(ext_keys.len());
     let mut surf_verts_set: BTreeSet<u32> = BTreeSet::new();
     let mut surf_edges_set: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut sym_rim_edges: BTreeMap<(u32, u32), Option<i32>> = BTreeMap::new();
 
     for (fk, cell_idx) in ext_keys {
         let cf = phys.cell_facets(cell_idx as usize);
@@ -525,22 +576,57 @@ pub fn build_pml_sphere_3d_with_edges(
                 break;
             }
         }
-        for &v in &vs {
-            let rv = norm3(sub3(phys.points[v as usize], c0));
-            if (rv - spec.r_in).abs() > tol_abs {
-                return Err(format!(
-                    "physical surface vertex {v} has radius {rv:.4e}, expected sphere R = {:.4e}",
-                    spec.r_in
-                ));
-            }
-            surf_verts_set.insert(v);
+        let rs = vs.map(|v| norm3(sub3(phys.points[v as usize], c0)));
+        if let Some((&v, &rv)) = vs.iter().zip(&rs).find(|(_, &r)| r > spec.r_in + tol_abs) {
+            return Err(format!(
+                "physical surface vertex {v} has radius {rv:.4e}, expected sphere R = {:.4e}",
+                spec.r_in
+            ));
         }
-        // Orient outward along `+(p0 - c0)`.
+        if rs.iter().all(|&r| r < spec.r_in - tol_abs) {
+            // Strictly interior hole surface: skip radial extrusion; original phys_facet_label stays preserved.
+            continue;
+        }
         let (p0, p1, p2) = (
             phys.points[vs[0] as usize],
             phys.points[vs[1] as usize],
             phys.points[vs[2] as usize],
         );
+        if rs.iter().any(|&r| (r - spec.r_in).abs() > tol_abs) {
+            let cr = cross3(sub3(p1, p0), sub3(p2, p0));
+            let cr_norm = norm3(cr);
+            let is_sym_cut = cr_norm > 1e-30 && {
+                let inv = 1.0 / cr_norm;
+                let n_hat = [cr[0] * inv, cr[1] * inv, cr[2] * inv];
+                [p0, p1, p2]
+                    .iter()
+                    .all(|p| dot3(n_hat, sub3(*p, c0)).abs() <= tol_abs)
+            };
+            if !is_sym_cut {
+                if let Some((&v, &rv)) = vs
+                    .iter()
+                    .zip(&rs)
+                    .find(|(_, &r)| (r - spec.r_in).abs() > tol_abs)
+                {
+                    return Err(format!(
+                        "physical surface vertex {v} has radius {rv:.4e}, expected sphere R = {:.4e}",
+                        spec.r_in
+                    ));
+                }
+            }
+            let cut_lab = phys_facet_label.get(&fk).copied().or(spec.outer_label);
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                if (rs[i] - spec.r_in).abs() <= tol_abs && (rs[j] - spec.r_in).abs() <= tol_abs {
+                    let (a, b) = (vs[i], vs[j]);
+                    sym_rim_edges.entry((a.min(b), a.max(b))).or_insert(cut_lab);
+                }
+            }
+            continue;
+        }
+        for &v in &vs {
+            surf_verts_set.insert(v);
+        }
+        // Orient outward along `+(p0 - c0)`.
         if dot3(cross3(sub3(p1, p0), sub3(p2, p0)), sub3(p0, c0)) < 0.0 {
             vs.swap(1, 2);
         }
@@ -556,6 +642,10 @@ pub fn build_pml_sphere_3d_with_edges(
             mat,
             bnd_label: phys_facet_label.get(&fk).copied().or(spec.outer_label),
         });
+    }
+
+    if stris.is_empty() {
+        return Err("no exterior surface triangles found on sphere R = r_in".into());
     }
 
     let offsets = spec.layer_offsets();
@@ -594,6 +684,20 @@ pub fn build_pml_sphere_3d_with_edges(
             if k + 1 == spec.layers {
                 if let Some(bl) = st.bnd_label {
                     outer_face_label.insert(facet_key(&hi), bl);
+                }
+            }
+        }
+    }
+    for (&(a, b), &lab_opt) in &sym_rim_edges {
+        if let Some(bl) = lab_opt {
+            for k in 0..spec.layers {
+                if let (Some(&ak), Some(&bk), Some(&bk1), Some(&ak1)) = (
+                    shell_vid.get(&(a, k)),
+                    shell_vid.get(&(b, k)),
+                    shell_vid.get(&(b, k + 1)),
+                    shell_vid.get(&(a, k + 1)),
+                ) {
+                    outer_face_label.insert(facet_key(&[ak, bk, bk1, ak1]), bl);
                 }
             }
         }

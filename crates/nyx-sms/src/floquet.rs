@@ -246,7 +246,7 @@ pub(crate) fn mixed_nodal_relations(
                 let es = mixed.edge_index(a, b).ok_or("source boundary facet edge missing from MixedDiscretisation")?;
                 let et = mixed
                     .edge_index(map[&a], map[&b])
-                    .ok_or("an edge of the source boundary has no counterpart on the destination boundary")?;
+                    .ok_or("an edge of the source boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)")?;
                 for k in 0..ncomp {
                     out.push((nv + et + k * n1, nv + es + k * n1, f));
                 }

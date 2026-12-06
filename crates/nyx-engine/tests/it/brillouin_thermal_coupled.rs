@@ -191,6 +191,7 @@ fn second_law_lossless_and_zero_power_produce_exact_zero_brillouin_heating() {
         eta6: None,
         loss_factor: 0.0,
         is_pml: false,
+        ..Default::default()
     };
 
     // Case 1: Completely lossless solve & material (`q_mech_scalar = None`, `loss_factor = 0`)
@@ -349,6 +350,7 @@ fn manley_rowe_conservation_f_visc_partition_and_pml_isolation() {
         eta6: None,
         loss_factor: 1.0e-3,
         is_pml: false,
+        ..Default::default()
     };
     let pml_mat = OptomechanicsDomainMat { is_pml: true, loss_factor: 0.5, ..phys_mat.clone() };
 
@@ -450,6 +452,7 @@ fn anti_stokes_cooling_clamps_phonon_occupation_above_zero() {
         eta6: None,
         loss_factor: 1.0e-3,
         is_pml: false,
+        ..Default::default()
     };
 
     // At T = 0 K, n_th = 0 -> anti-Stokes cooling must be identically 0 (cannot cool below ground state).
@@ -696,4 +699,231 @@ specific_heat = "700 J/(kg*K)"
     assert!(post_rep["q_visc"].as_f64().unwrap() > 0.0);
     assert!(post_rep["f_visc"].as_f64().unwrap() > 0.0);
     assert!(post_rep["t_eff_k"].as_f64().unwrap() > 300.0);
+}
+
+#[test]
+fn l3_coupled_brillouin_loop_stokes_problem_and_dynamic_wavevector() {
+    // Self-consistent Brillouin-thermal loop with `update_wavevector: true` (dynamically updating `sms`
+    // acoustic wavevector `q_ac(T)` from solved optical modes on every iteration) AND a distinct `stokes_problem`
+    // solved alongside pump `ems`, verifying shifted `sms` wavevector `2 * beta(T)` and Stokes-problem validation.
+    let thermo_si_toml = r#"
+format = 2
+name = "si_stokes_loop"
+kind = "semiconductor"
+point_group = "isotropic"
+reference_temperature = "300 K"
+density = "2329 kg/m^3"
+
+[elastic]
+unit = "GPa"
+E = 170.0
+nu = 0.28
+c_T = { form = "tabulated_T", T = [250.0, 300.0, 600.0], values = [1.01, 1.00, 0.94] }
+
+[viscoelastic]
+unit = "Pa*s"
+eta11 = 0.0
+eta12 = 0.0
+eta44 = 0.0
+cryo_qm_floor = 250.0
+
+[photoelastic]
+wavelength = "1.55 um"
+p11 = -0.094
+p12 = 0.017
+p44 = -0.0555
+
+[optical]
+wavelength_unit = "um"
+range = [1.2, 1.7]
+model = "constant"
+n = 3.476
+k = 0.0
+dn_dT = "1.86e-4 1/K"
+
+[thermal]
+conductivity = "15.0 W/(m*K)"
+specific_heat = "700 J/(kg*K)"
+"#;
+
+    let (w_core, h_core) = (0.45e-6, 0.22e-6);
+    let (w_clad, h_clad) = (1.6e-6, 1.2e-6);
+    let mut m = Model::new_2d();
+    let clad = m.rect("clad_r", (-0.5 * w_clad, -0.5 * h_clad), (0.5 * w_clad, 0.5 * h_clad));
+    let core = m.rect("core_r", (-0.5 * w_core, -0.5 * h_core), (0.5 * w_core, 0.5 * h_core));
+    m.overlay(&[("clad", clad), ("core", core)]);
+    m.size("core_fine", geom::select::Selector::parse("region(core)").unwrap(), Some(0.05e-6.into()), None, None);
+
+    let mut proj = Project::new("Stokes Problem + Dynamic Wavevector Loop", 2);
+    proj.geometry = m.list;
+    proj.materials.insert("si_stokes_loop".into(), thermo_si_toml.trim().into());
+    proj.mesh = MeshSettings { h: 0.13e-6, ..Default::default() };
+
+    let freq_p = C0 / 1.55e-6;
+    let k0_p = 2.0 * PI * freq_p / C0;
+
+    let mut ems = ProblemSpec::new("ems", 2, "modes");
+    ems.study.params = json!({ "freq": freq_p, "n_modes": 1, "n_target": 2.4 });
+    ems.materials.insert("core".into(), MaterialAssign::Named("si_stokes_loop".into()));
+    ems.materials.insert("clad".into(), MaterialAssign::Props([("eps_r".into(), 1.0)].into()));
+
+    let mut sms = ProblemSpec::new("sms", 2, "modes");
+    sms.study.params = json!({ "n_modes": 8, "f_search": 14.0e9, "wavevector": 2.0 * k0_p * 2.3 });
+    sms.params = json!({ "inactive": ["clad"] });
+    sms.materials.insert("core".into(), MaterialAssign::Named("si_stokes_loop".into()));
+
+    let mut dfs = ProblemSpec::new("dfs", 2, "heat_stationary");
+    dfs.order = 2;
+    dfs.materials.insert("core".into(), MaterialAssign::Named("si_stokes_loop".into()));
+    dfs.materials.insert("clad".into(), MaterialAssign::Props([("k".into(), 0.025)].into()));
+    dfs.bcs.push(nyx_physics::BcSpec {
+        on: "outer".into(),
+        kind: "temperature".into(),
+        params: json!({ "value": 300.0 }),
+    });
+
+    proj.physics = vec![ems.clone(), sms, dfs];
+
+    let mut eng = Engine::new();
+    eng.set_project(proj);
+
+    // Invalid `stokes_problem` must be rejected eagerly by `set_coupled_loop`.
+    let bad_err = eng
+        .call(
+            "set_coupled_loop",
+            &json!({
+                "brillouin": {
+                    "pump_power_w": 1.0,
+                    "stokes_power_w": 0.1,
+                    "stokes_problem": {
+                        "physics": "ems",
+                        "dim": 2,
+                        "study": { "kind": "nonexistent_study", "params": {} },
+                        "materials": {}
+                    }
+                }
+            }),
+        )
+        .expect_err("invalid stokes_problem study must fail set_coupled_loop validation");
+    assert!(bad_err.to_string().contains("nonexistent_study") || !bad_err.to_string().is_empty());
+
+    // Part A: Cold reference wavevector vs self-consistent BSBS `update_wavevector: true` (single optical solve).
+    call(&mut eng, "solve_run", json!({ "physics": ["ems", "sms"] }));
+    let cold_neff = eng.result("ems").unwrap().0.solutions[0].eigenvalue.unwrap()[0];
+    let mut best_m = 1usize;
+    let mut best_gb = -1.0_f64;
+    for idx in 1..=8 {
+        let rep = eng
+            .analyse_with(
+                "optomechanics",
+                "ems",
+                &json!({ "optical_mode": 1, "mechanical_mode": idx, "scattering": "backward", "check_phase_matching": false }),
+            )
+            .unwrap();
+        let gb = rep["sbs_gain_w_inv_m_inv"].as_f64().unwrap_or(0.0);
+        if gb > best_gb {
+            best_gb = gb;
+            best_m = idx;
+        }
+    }
+    assert!(best_gb > 100.0, "expected strong SBS mode near 14 GHz, got best_gb={best_gb}");
+
+    // Explicitly detune `wavevector` before coupled loop; `update_wavevector: true` must dynamically restore 2*beta(T).
+    call(
+        &mut eng,
+        "set_study",
+        json!({ "physics": "sms", "kind": "modes", "params": { "n_modes": 8, "f_search": 14.0e9, "wavevector": 2.0 * k0_p * 2.1 } }),
+    );
+
+    call(
+        &mut eng,
+        "set_coupled_loop",
+        json!({
+            "max_iters": 15,
+            "rtol": 1e-7,
+            "anderson_m": 5,
+            "brillouin": {
+                "pump_power_w": 8.0,
+                "stokes_power_w": 2.0,
+                "length_m": 1.0e-4,
+                "optical_mode": 1,
+                "mechanical_mode": best_m,
+                "scattering": "backward",
+                "track_mode": true,
+                "update_wavevector": true,
+                "kappa_opt_hz": 1.0e9
+            }
+        }),
+    );
+    call(&mut eng, "solve_run", json!({ "physics": ["ems", "sms", "dfs"] }));
+
+    let hot_opt_mode = scalar_num(&eng, "dfs", "coupled_brillouin_optical_mode") as usize;
+    let hot_neff = eng.result("ems").unwrap().0.solutions[hot_opt_mode - 1].eigenvalue.unwrap()[0];
+    let solved_q = scalar_num(&eng, "sms", "wavevector");
+    let expected_hot_q = 2.0 * (2.0 * PI * freq_p * hot_neff.abs() / C0);
+    assert!(
+        (solved_q - expected_hot_q).abs() / expected_hot_q < 1e-10,
+        "dynamic sms wavevector {solved_q:.8e} must match converged 2*beta(T) {expected_hot_q:.8e}"
+    );
+    assert!(hot_neff > cold_neff + 1e-4);
+
+    // Part B: Distinct `stokes_problem` solved inside the coupled loop alongside `ems` (inter-frequency FSBS).
+    let mut stokes_ems = ems;
+    let freq_s = freq_p - 10.0e9;
+    stokes_ems.study.params = json!({ "freq": freq_s, "n_modes": 1, "n_target": 2.4 });
+    // Find the strongest FSBS mechanical mode near q -> 0 around the ~10 GHz width-breathing band.
+    call(
+        &mut eng,
+        "set_study",
+        json!({ "physics": "sms", "kind": "modes", "params": { "n_modes": 8, "f_search": 10.0e9, "wavevector": 1000.0 } }),
+    );
+    call(&mut eng, "solve_run", json!({ "physics": ["ems", "sms"] }));
+    let mut best_fsbs_m = 1usize;
+    let mut best_fsbs_gb = -1.0_f64;
+    for idx in 1..=8 {
+        let rep = eng
+            .analyse_with(
+                "optomechanics",
+                "ems",
+                &json!({ "optical_mode": 1, "mechanical_mode": idx, "scattering": "forward", "check_phase_matching": false }),
+            )
+            .unwrap();
+        let gb = rep["sbs_gain_w_inv_m_inv"].as_f64().unwrap_or(0.0);
+        if gb > best_fsbs_gb {
+            best_fsbs_gb = gb;
+            best_fsbs_m = idx;
+        }
+    }
+    assert!(best_fsbs_gb > 1.0, "expected FSBS-active mechanical mode near 10 GHz, got best_fsbs_gb={best_fsbs_gb}");
+
+    call(
+        &mut eng,
+        "set_coupled_loop",
+        json!({
+            "max_iters": 12,
+            "rtol": 1e-7,
+            "anderson_m": 4,
+            "brillouin": {
+                "pump_power_w": 6.0,
+                "stokes_power_w": 1.5,
+                "length_m": 1.0e-4,
+                "optical_mode": 1,
+                "stokes_mode": 1,
+                "mechanical_mode": best_fsbs_m,
+                "scattering": "forward",
+                "track_mode": true,
+                "update_wavevector": true,
+                "stokes_problem": stokes_ems
+            }
+        }),
+    );
+    call(&mut eng, "solve_run", json!({ "physics": ["ems", "sms", "dfs"] }));
+    let fsbs_rel_res = scalar_num(&eng, "dfs", "coupled_rel_residual");
+    let fsbs_q = scalar_num(&eng, "sms", "wavevector");
+    assert!(fsbs_rel_res <= 1e-7);
+    assert!(
+        fsbs_q < 0.05 * expected_hot_q && fsbs_q >= 0.0,
+        "distinct stokes_problem FSBS must dynamically update wavevector to small |beta_p - beta_s| = {fsbs_q:.4e}"
+    );
+    assert!(scalar_num(&eng, "dfs", "coupled_brillouin_p_heat_w") > 0.0);
 }

@@ -110,7 +110,7 @@ fn ned_relations(
             }
             let es = mesh.edge_index(vs[i], vs[j]);
             let et = mesh.edges().binary_search(&(vt[i].min(vt[j]), vt[i].max(vt[j]))).map_err(|_| {
-                "an edge of the source boundary has no counterpart on the destination boundary".to_string()
+                "an edge of the source boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)".to_string()
             })?;
             if ned.order == 1 {
                 out.push((et, es, f));
@@ -381,6 +381,94 @@ fn append_floquet_terms(
 /// Stage 1 of the 3D driven frequency-domain solver: Nedelec numbering, PEC/periodic reduction,
 /// Ruiz-equilibrated affine system matrices $(\hat{\mathbf{K}}_{\text{tot}}, \hat{\mathbf{C}}_{\text{tot}}, \hat{\mathbf{M}}_{\text{tot}}, \hat{\mathbf{W}}_w)$,
 /// and assembled lumped/waveguide ports.
+/// Pre-extracted reduced `sheet_2d` state for dispersive frequency sweeps where `bc.f_ref <= 0.0`.
+#[derive(Clone)]
+pub struct DispersiveSheet2dState {
+    pub pmat: CCsr,
+    pub c_bulk_red: CCsr,
+    pub sheet_mask_red: CCsr,
+    pub facets: Vec<crate::ibc::DrivenSheet2dFacet>,
+}
+
+fn collect_sheet2d_fref_warnings(
+    sheet_2d: &[crate::problem::Sheet2dBc],
+    freqs_hz: Option<&Vec<f64>>,
+    f_min: f64,
+    f_max: f64,
+    warnings: &mut Vec<DiagnosticWarning>,
+) {
+    for bc in sheet_2d {
+        if bc.f_ref > 0.0 && bc.is_frequency_dependent() {
+            let mismatch = if let Some(fs) = freqs_hz.filter(|v| !v.is_empty()) {
+                fs.iter().any(|&f| (f - bc.f_ref).abs() > 1e-6 * bc.f_ref)
+            } else {
+                (f_min - bc.f_ref).abs() > 1e-6 * bc.f_ref || (f_max - bc.f_ref).abs() > 1e-6 * bc.f_ref
+            };
+            if mismatch {
+                warnings.push(DiagnosticWarning {
+                    code: "sheet2d_f_ref_mismatch".into(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "sheet_2d specifies fixed f_ref={:.4e} Hz on a dispersive model while driven sweeps [{:.4e}..{:.4e}] Hz; holding constant sigma(f_ref) across the band (omit f_ref to evaluate sigma(f) at each sweep frequency)",
+                        bc.f_ref, f_min, f_max
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn build_driven_c_tot_and_dispersive_state(
+    n: usize,
+    pmat: &CCsr,
+    c_tot_r_full: &RCsr,
+    sheet_2d: &[crate::problem::Sheet2dBc],
+    sheet_driven: Option<(CCsr, Vec<crate::ibc::DrivenSheet2dFacet>)>,
+) -> (CCsr, Option<DispersiveSheet2dState>) {
+    let mut c_bulk_full = if c_tot_r_full.nnz() > 0 { c_tot_r_full.to_complex() } else { CCsr::zeros(n, n) };
+    let nred = pmat.ncols();
+    let any_dispersive = sheet_2d.iter().any(|bc| bc.f_ref <= 0.0 && bc.is_frequency_dependent());
+    let Some((c_sh_full, facets)) = sheet_driven else {
+        let c_tot_red = if c_bulk_full.nnz() > 0 {
+            femcore::periodic::congruence(pmat, &c_bulk_full)
+        } else {
+            CCsr::zeros(nred, nred)
+        };
+        return (c_tot_red, None);
+    };
+    if any_dispersive && !facets.is_empty() {
+        let mut mask_coo = femcore::linalg::csr::CCoo::new(n, n);
+        for fc in &facets {
+            let nb = fc.bnd_dofs.len();
+            let block = vec![c(1.0, 0.0); nb * nb];
+            mask_coo.push_block(&fc.bnd_dofs, &fc.bnd_dofs, &block);
+        }
+        let mask_full = mask_coo.to_csr();
+        let c_bulk_red = if c_bulk_full.nnz() > 0 {
+            femcore::periodic::congruence(pmat, &c_bulk_full)
+        } else {
+            CCsr::zeros(nred, nred)
+        };
+        let sheet_mask_red = femcore::periodic::congruence(pmat, &mask_full);
+        let c_sh_red =
+            if c_sh_full.nnz() > 0 { femcore::periodic::congruence(pmat, &c_sh_full) } else { CCsr::zeros(nred, nred) };
+        let c_tot_red =
+            sheet_mask_red.scaled(c(0.0, 0.0)).add_scaled(&c_bulk_red, c(1.0, 0.0)).add_scaled(&c_sh_red, c(1.0, 0.0));
+        let disp = DispersiveSheet2dState { pmat: pmat.clone(), c_bulk_red, sheet_mask_red, facets };
+        (c_tot_red, Some(disp))
+    } else {
+        if c_sh_full.nnz() > 0 {
+            c_bulk_full = c_bulk_full.add_scaled(&c_sh_full, c(1.0, 0.0));
+        }
+        let c_tot_red = if c_bulk_full.nnz() > 0 {
+            femcore::periodic::congruence(pmat, &c_bulk_full)
+        } else {
+            CCsr::zeros(nred, nred)
+        };
+        (c_tot_red, None)
+    }
+}
+
 pub struct DrivenAssembly {
     pub order: usize,
     pub n: usize,
@@ -438,9 +526,32 @@ pub struct DrivenAssembly {
     pub floquet_terms: Vec<(usize, usize)>,
     /// Power multiplier of the midplane symmetry (2 per mirror plane) for whole-structure powers and cross-sections.
     pub symmetry_factor: f64,
+    /// Optional dispersive `sheet_2d` state when at least one `sheet_2d` omits `f_ref` on a dispersive model.
+    pub(crate) dispersive_sheet2d: Option<DispersiveSheet2dState>,
 }
 
 impl DrivenAssembly {
+    pub(crate) fn is_sheet2d_dispersive_multi(&self, freqs_hz: &[f64]) -> bool {
+        self.dispersive_sheet2d.is_some()
+            && freqs_hz.windows(2).any(|w| (w[1] - w[0]).abs() > 1e-12 * w[0].abs().max(1.0))
+    }
+
+    pub(crate) fn c_tot_hat_at(&self, freq_hz: f64) -> Result<Option<CCsr>, String> {
+        let Some(ref d) = self.dispersive_sheet2d else {
+            return Ok(None);
+        };
+        let (c_sheet_full, _) = crate::ibc::eval_sheet2d_driven_c_full(self.n, &self.sheet_2d, &d.facets, freq_hz)?;
+        let c_sheet_red = femcore::periodic::congruence(&d.pmat, &c_sheet_full);
+        let c_tot_red = d
+            .sheet_mask_red
+            .scaled(c(0.0, 0.0))
+            .add_scaled(&d.c_bulk_red, c(1.0, 0.0))
+            .add_scaled(&c_sheet_red, c(1.0, 0.0));
+        let unit_ruiz = self.d_ruiz.iter().all(|&v| v == 1.0);
+        let c_tot_hat = if unit_ruiz { c_tot_red } else { scale_symmetric(&c_tot_red, &self.d_ruiz) };
+        Ok(Some(c_tot_hat))
+    }
+
     /// Evaluates the complex scalar coefficients $(\alpha_m(\omega), \alpha_m'(\omega), \alpha_m''(\omega))$ for each term $\hat{\mathbf{A}}_m$.
     pub fn term_coeffs(&self, omega: f64) -> Vec<(C, C, C)> {
         let k0 = omega / C0;
@@ -468,11 +579,16 @@ impl DrivenAssembly {
     /// on the fixed union CSR sparsity pattern of all non-empty affine terms (preserving explicit zeros so
     /// `DirectSolver::update_matrix` can reuse its symbolic LU factorization across every anchor frequency).
     pub fn assemble_matrix_at(&self, omega: f64) -> CCsr {
+        self.assemble_matrix_at_with_c(omega, None)
+    }
+
+    pub(crate) fn assemble_matrix_at_with_c(&self, omega: f64, c_override: Option<&CCsr>) -> CCsr {
         let coeffs = self.term_coeffs(omega);
         let mut mat = self.terms_hat[0].scaled(coeffs[0].0);
         for (m, &(alpha, _, _)) in coeffs.iter().enumerate().skip(1) {
-            if self.terms_hat[m].nnz() > 0 {
-                mat = mat.add_scaled(&self.terms_hat[m], alpha);
+            let term = if m == 1 { c_override.unwrap_or(&self.terms_hat[1]) } else { &self.terms_hat[m] };
+            if term.nnz() > 0 {
+                mat = mat.add_scaled(term, alpha);
             }
         }
         mat
@@ -666,11 +782,12 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         || !problem.lumped_jj.is_empty()
         || !problem.sheet_2d.is_empty();
     let mut has_non_symmetric_sheets = false;
+    let mut sheet_driven: Option<(CCsr, Vec<crate::ibc::DrivenSheet2dFacet>)> = None;
     let mut ibc_jj = if has_sheets {
         let mut ij =
             assemble_ibc_and_jj_3d(mesh, &ned, &problem.pec, &problem.surface_impedance, &problem.lumped_jj, f0)?;
         if !problem.sheet_2d.is_empty() {
-            has_non_symmetric_sheets = crate::ibc::assemble_sheet2d_3d_with_temp(
+            let (c_sh, facets, non_sym) = crate::ibc::assemble_sheet2d_driven_3d_with_temp(
                 mesh,
                 &ned,
                 &problem.pec,
@@ -681,6 +798,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
                 f0,
                 &mut ij,
             )?;
+            has_non_symmetric_sheets = non_sym;
+            sheet_driven = Some((c_sh, facets));
         }
         Some(ij)
     } else {
@@ -765,6 +884,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     }
 
     let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
+    collect_sheet2d_fref_warnings(&problem.sheet_2d, freqs_hz.as_ref(), f_min, f_max, &mut init_warnings);
     let mut auto_ams_fallback = false;
     let mut solver = solver;
     let (lo, hi) = mesh.bbox();
@@ -877,11 +997,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
 
     let k_tot_red = femcore::periodic::congruence(&pmat, &k_tot_full);
     let m_tot_red = femcore::periodic::congruence(&pmat, &m_tot_full);
-    let c_tot_red = if c_tot_r_full.nnz() > 0 {
-        femcore::periodic::congruence(&pmat, &c_tot_r_full.to_complex())
-    } else {
-        CCsr::zeros(nred, nred)
-    };
+    let (c_tot_red, dispersive_sheet2d) =
+        build_driven_c_tot_and_dispersive_state(n, &pmat, &c_tot_r_full, &problem.sheet_2d, sheet_driven);
 
     // Compute iterative symmetric Ruiz diagonal equilibration at midband omega_mid (skipped for `ams_fgmres`)
     let (d_ruiz, mut terms_hat, mut ports) = equilibrate_driven_system(
@@ -1111,6 +1228,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             floquet_ports,
             floquet_terms: ft_eq,
             symmetry_factor,
+            dispersive_sheet2d: dispersive_sheet2d.clone(),
         });
     }
 
@@ -1174,6 +1292,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         floquet_ports,
         floquet_terms,
         symmetry_factor,
+        dispersive_sheet2d,
     })
 }
 
@@ -1236,10 +1355,11 @@ impl DrivenLinearSolver {
         asm: &DrivenAssembly,
         omega: f64,
         a_mat: &CCsr,
+        c_override: Option<&CCsr>,
         enable_recycle: bool,
         warnings: &mut Vec<DiagnosticWarning>,
     ) -> Result<(), String> {
-        match Self::build_or_update_with_recycle(slot, asm, omega, a_mat, enable_recycle) {
+        match Self::build_or_update_with_recycle(slot, asm, omega, a_mat, c_override, enable_recycle) {
             Ok(()) => Ok(()),
             Err(err) if asm.auto_ams_fallback => Self::fallback_to_sparse(slot, asm, a_mat, &err, warnings),
             Err(err) => Err(err),
@@ -1251,6 +1371,7 @@ impl DrivenLinearSolver {
         asm: &DrivenAssembly,
         omega: f64,
         a_mat: &CCsr,
+        c_override: Option<&CCsr>,
         enable_recycle: bool,
     ) -> Result<(), String> {
         // Once an auto-selected `ams_fgmres` run has fallen back to `SparseDrivenSolver`,
@@ -1274,6 +1395,7 @@ impl DrivenLinearSolver {
                 let has_extra_terms = coeffs.iter().enumerate().skip(3).any(|(m_idx, &(alpha, _, _))| {
                     asm.terms_hat[m_idx].nnz() > 0 && (alpha.re != 0.0 || alpha.im != 0.0)
                 });
+                let c_src = c_override.unwrap_or(&asm.terms_hat[1]);
                 let k_owned;
                 let c_owned;
                 let m_owned;
@@ -1290,7 +1412,7 @@ impl DrivenLinearSolver {
                     } else {
                         &asm.terms_hat[0]
                     };
-                    let c_ref = (asm.terms_hat[1].nnz() > 0).then_some(&asm.terms_hat[1]);
+                    let c_ref = (c_src.nnz() > 0).then_some(c_src);
                     (k_ref, c_ref, &asm.terms_hat[2])
                 } else {
                     let mut k_acc = unscale_sym_c(&asm.terms_hat[0], &asm.d_ruiz);
@@ -1301,7 +1423,7 @@ impl DrivenLinearSolver {
                         }
                     }
                     k_owned = k_acc;
-                    c_owned = (asm.terms_hat[1].nnz() > 0).then(|| unscale_sym_c(&asm.terms_hat[1], &asm.d_ruiz));
+                    c_owned = (c_src.nnz() > 0).then(|| unscale_sym_c(c_src, &asm.d_ruiz));
                     m_owned = unscale_sym_c(&asm.terms_hat[2], &asm.d_ruiz);
                     (&k_owned, c_owned.as_ref(), &m_owned)
                 };
@@ -1591,6 +1713,7 @@ impl PromLinearSolver for EmsPromSolver<'_> {
             self.asm,
             omega,
             a_mat,
+            None,
             false,
             &mut st.warnings,
         )?;
@@ -2175,9 +2298,18 @@ fn eval_driven_sweep_pass(
     let mut rep_freq_idx = n_points / 2;
     let mut rep_x_red: Vec<C> = vec![c(0.0, 0.0); asm.nred];
 
+    let is_dispersive_multi = asm.is_sheet2d_dispersive_multi(freqs_hz);
+    let eff_prom_tol = asm.prom_tol.filter(|_| p_ports > 0 && !is_dispersive_multi);
     let mut diag =
-        crate::diag::EmsDiag::new(if asm.prom_tol.is_some() { "prom_hermite_galerkin" } else { "direct_lu" });
+        crate::diag::EmsDiag::new(if eff_prom_tol.is_some() { "prom_hermite_galerkin" } else { "direct_lu" });
     diag.warnings.extend(asm.init_warnings.iter().cloned());
+    if is_dispersive_multi && asm.prom_tol.is_some() {
+        diag.warnings.push(DiagnosticWarning {
+            code: "sheet2d_dispersive_hdm_fallback".into(),
+            severity: DiagnosticSeverity::Info,
+            message: "dispersive sheet_2d without fixed f_ref requires per-frequency sigma(f) updates; solving sweep at full order (HDM) with symbolic LU reuse".into(),
+        });
+    }
     for wp in &asm.waveports {
         diag.max_algebraic_residual = diag.max_algebraic_residual.max(wp.max_eigen_residual);
         diag.warnings.extend(wp.warnings.iter().cloned());
@@ -2215,7 +2347,7 @@ fn eval_driven_sweep_pass(
         _ => None,
     };
 
-    if let Some(tol) = asm.prom_tol.filter(|_| p_ports > 0) {
+    if let Some(tol) = eff_prom_tol {
         let mut solver = EmsPromSolver::new(asm);
         let mut min_s_metric = f64::INFINITY;
         const SWEEP_CHUNK: usize = 32;
@@ -2330,6 +2462,7 @@ fn eval_driven_sweep_pass(
                     asm,
                     w,
                     &a_mat,
+                    None,
                     monotonic,
                     &mut diag.warnings,
                 )?;
@@ -2355,12 +2488,14 @@ fn eval_driven_sweep_pass(
         let mut worst_bw = 0.0_f64;
         for (k, &w) in omegas.iter().enumerate() {
             femcore::progress::check()?;
-            let a_mat = asm.assemble_matrix_at(w);
+            let c_override = asm.c_tot_hat_at(freqs_hz[k])?;
+            let a_mat = asm.assemble_matrix_at_with_c(w, c_override.as_ref());
             DrivenLinearSolver::build_or_update_with_fallback(
                 &mut solver,
                 asm,
                 w,
                 &a_mat,
+                c_override.as_ref(),
                 monotonic,
                 &mut diag.warnings,
             )?;
@@ -3258,11 +3393,12 @@ pub fn assemble_emw_driven_mixed(
         || !problem.lumped_jj.is_empty()
         || !problem.sheet_2d.is_empty();
     let mut has_non_symmetric_sheets = false;
+    let mut sheet_driven: Option<(CCsr, Vec<crate::ibc::DrivenSheet2dFacet>)> = None;
     let mut ibc_jj = if has_sheets {
         let mut ij_tuple =
             assemble_ibc_and_jj_3d_mixed(mesh, &ned, &problem.pec, &problem.surface_impedance, &problem.lumped_jj, f0)?;
         if !problem.sheet_2d.is_empty() {
-            has_non_symmetric_sheets = crate::mixed_ops::assemble_sheet2d_3d_mixed_with_temp(
+            let (c_sh, facets, non_sym) = crate::mixed_ops::assemble_sheet2d_driven_3d_mixed_with_temp(
                 mesh,
                 &ned,
                 &problem.pec,
@@ -3273,6 +3409,8 @@ pub fn assemble_emw_driven_mixed(
                 f0,
                 &mut ij_tuple.0,
             )?;
+            has_non_symmetric_sheets = non_sym;
+            sheet_driven = Some((c_sh, facets));
         }
         Some(ij_tuple)
     } else {
@@ -3366,6 +3504,7 @@ pub fn assemble_emw_driven_mixed(
     }
 
     let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
+    collect_sheet2d_fref_warnings(&problem.sheet_2d, freqs_hz.as_ref(), f_min, f_max, &mut init_warnings);
     let mut auto_ams_fallback = false;
     let mut solver = solver;
     let (lo, hi) = mesh.bbox();
@@ -3448,11 +3587,8 @@ pub fn assemble_emw_driven_mixed(
 
     let k_tot_red = femcore::periodic::congruence(&pmat, &k_tot_full);
     let m_tot_red = femcore::periodic::congruence(&pmat, &m_tot_full);
-    let c_tot_red = if c_tot_r_full.nnz() > 0 {
-        femcore::periodic::congruence(&pmat, &c_tot_r_full.to_complex())
-    } else {
-        CCsr::zeros(nred, nred)
-    };
+    let (c_tot_red, dispersive_sheet2d) =
+        build_driven_c_tot_and_dispersive_state(n, &pmat, &c_tot_r_full, &problem.sheet_2d, sheet_driven);
 
     let (k_pml_red, m_pml_red, m_phys_red, m_pml_phys_red) = if let Some((kp, mp, m_ph, m_pm_u)) = pre_pml {
         (
@@ -3569,6 +3705,7 @@ pub fn assemble_emw_driven_mixed(
             floquet_ports: Vec::new(),
             floquet_terms: Vec::new(),
             symmetry_factor: 1.0,
+            dispersive_sheet2d,
         },
         ned,
     ))

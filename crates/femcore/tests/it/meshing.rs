@@ -944,3 +944,215 @@ fn rhombic_periodic_cell_matches_slanted_and_horizontal_walls() {
     );
     check_model("scatterer_rhombus", &m_hole);
 }
+
+#[test]
+fn repro_h1_2_stack_overflow_on_2mb_thread() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest, MesherRequest};
+    use geom::expr::Expr;
+    use geom::model::{PmlCoordKind, RegionDef};
+    use geom::select::Selector;
+
+    let hdl = std::thread::Builder::new()
+        .name("worker-1mb".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            for (h_bnd, mesher) in [
+                (0.2, MesherRequest::Simple),
+                (0.1, MesherRequest::Simple),
+                (
+                    0.2,
+                    MesherRequest::Adaptive {
+                        scale: 1.0,
+                        grade: 0.4,
+                        max_cells: Some(2_000_000),
+                    },
+                ),
+            ] {
+                let mut m = Model::new_3d();
+                let outer = m.sphere("outer", (0.0, 0.0, 0.0), 2.0);
+                let cube = m.box_("body", (-0.4, -0.4, -0.4), (0.4, 0.4, 0.4));
+                let outer_shell = m.difference("outer_d", outer, &[cube]);
+                m.overlay_defs(
+                    vec![
+                        RegionDef {
+                            name: "Air".into(),
+                            input: outer_shell,
+                            kind: RegionKind::Material,
+                            pinned_id: None,
+                        },
+                        RegionDef {
+                            name: "Body".into(),
+                            input: cube,
+                            kind: RegionKind::Material,
+                            pinned_id: None,
+                        },
+                    ],
+                    vec![],
+                );
+                m.absorbing_layer("ie", PmlCoordKind::Spherical, 0.5, 4.0);
+                m.size(
+                    "s_bnd",
+                    Selector::parse("boundary(region(Body))").unwrap(),
+                    Some(Expr::Num(h_bnd)),
+                    None,
+                    None,
+                );
+                m.size(
+                    "s_reg",
+                    Selector::Region("Body".into()),
+                    Some(Expr::Num(0.4)),
+                    None,
+                    None,
+                );
+                let req = MeshRequest {
+                    h: 0.4,
+                    mesher,
+                    ..MeshRequest::default()
+                };
+                let (ex_mesh, ..) =
+                    mesh_request_native(&m.list, &req).expect("H1-2 1MB thread mesh");
+                let femcore::mesh::Mesh::D3(cm) = ex_mesh else {
+                    panic!("D3")
+                };
+                assert!(cm.n_cells() > 0);
+            }
+        })
+        .expect("spawn 1MB worker");
+    hdl.join()
+        .expect("H1-2 worker panicked or overflowed stack");
+}
+
+fn assert_all_cells_positive_2d(tag: &str, ex_mesh: &femcore::mesh::Mesh) {
+    let femcore::mesh::Mesh::D2(cm) = ex_mesh else {
+        panic!("D2")
+    };
+    assert!(cm.n_cells() > 0, "{tag}: empty mesh");
+    for c in 0..cm.n_cells() {
+        let meas = cm.measure(c);
+        if !(meas.is_finite() && meas > 0.0) {
+            let vs = cm.cell(c);
+            let pts: Vec<_> = vs.iter().map(|&v| (v, cm.points[v as usize])).collect();
+            panic!(
+                "{tag}: cell {c} ({:?}, label={}) has non-positive measure {meas:e}, verts={pts:?}, total_cells={}",
+                cm.types[c],
+                cm.label[c],
+                cm.n_cells()
+            );
+        }
+    }
+    let md = femcore::mesh::MixedDiscretisation::from_cell_mesh(cm).expect("MixedDiscretisation");
+    md.validate_conforming().expect("validate_conforming");
+}
+
+#[test]
+fn repro_ax_em_2_nanorod_2d_measure() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest, MesherRequest};
+    use geom::expr::Expr;
+    use geom::model::{Keep, PmlCoordKind};
+    use geom::select::Selector;
+
+    for (r_dom, h_rod, h_glob) in [(400e-9, 3e-9, 30e-9), (500e-9, 4e-9, 30e-9)] {
+        for mesher in [
+            MesherRequest::Simple,
+            MesherRequest::Adaptive {
+                scale: 1.0,
+                grade: 0.4,
+                max_cells: Some(2_000_000),
+            },
+        ] {
+            let mut m = Model::new_2d();
+            let dom = m.circle("air", (0.0, 0.0), r_dom);
+            let rod = m.rect("rod", (0.0, -50e-9), (15e-9, 50e-9));
+            m.overlay(&[("air", dom), ("rod", rod)]);
+            m.cut("axis", (1.0, 0.0, 0.0), 0.0, Keep::Above);
+            m.absorbing_layer("pml", PmlCoordKind::Spherical, 250e-9, 4.0);
+            m.size(
+                "rod_h",
+                Selector::Region("rod".into()),
+                Some(Expr::Num(h_rod)),
+                None,
+                None,
+            );
+            let req = MeshRequest {
+                h: h_glob,
+                mesher,
+                ..MeshRequest::default()
+            };
+            let (ex_mesh, ..) =
+                mesh_request_native(&m.list, &req).expect("AX-EM-2 nanorod 2D mesh");
+            assert_all_cells_positive_2d(&format!("AX-EM-2 r={r_dom:e} h_rod={h_rod:e}"), &ex_mesh);
+        }
+    }
+}
+
+#[test]
+fn repro_ax_mech_2_half_circle_boundary_size() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest, MesherRequest};
+    use geom::expr::Expr;
+    use geom::model::{Keep, PmlCoordKind};
+    use geom::select::Selector;
+
+    for with_pml in [false, true] {
+        for mesher in [
+            MesherRequest::Simple,
+            MesherRequest::Adaptive {
+                scale: 1.0,
+                grade: 0.4,
+                max_cells: Some(2_000_000),
+            },
+        ] {
+            let mut m = Model::new_2d();
+            let sph = m.circle("sphere", (0.0, 0.0), 10e-6);
+            m.overlay(&[("sphere", sph)]);
+            m.cut("axis", (1.0, 0.0, 0.0), 0.0, Keep::Above);
+            if with_pml {
+                m.absorbing_layer("pml", PmlCoordKind::Spherical, 2e-6, 4.0);
+            }
+            m.size(
+                "rim",
+                Selector::parse("boundary(region(sphere))").unwrap(),
+                Some(Expr::Num(0.05e-6)),
+                None,
+                None,
+            );
+            let req = MeshRequest {
+                h: 0.5e-6,
+                mesher,
+                ..MeshRequest::default()
+            };
+            let (ex_mesh, ..) = mesh_request_native(&m.list, &req)
+                .expect("AX-MECH-2 half-circle boundary h=0.05um");
+            assert_all_cells_positive_2d(&format!("AX-MECH-2 pml={with_pml}"), &ex_mesh);
+        }
+    }
+}
+
+#[test]
+fn repro_ax_mech_1_union_rect_circle_toroid() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest};
+    use geom::model::Keep;
+
+    for (z_half, center_r, r_tube) in [
+        (1.0e-6, 33.0e-6, 3.5e-6),
+        (1.0e-6, 32.5e-6, 3.5e-6),
+        (0.8e-6, 33.0e-6, 3.5e-6),
+        (1.0e-6, 33.0e-6, 3.35e-6),
+    ] {
+        let mut m = Model::new_2d();
+        let disk = m.rect("disk", (0.0, -z_half), (32.0e-6, z_half));
+        let tube = m.circle("tube", (center_r, 0.0), r_tube);
+        let tor = m.union("toroid", &[disk, tube]);
+        m.overlay(&[("toroid", tor)]);
+        m.cut("axis", (1.0, 0.0, 0.0), 0.0, Keep::Above);
+        for h in [0.6e-6, 0.35e-6, 0.25e-6, 0.2e-6] {
+            let req = MeshRequest {
+                h,
+                ..MeshRequest::default()
+            };
+            let (ex_mesh, ..) = mesh_request_native(&m.list, &req).unwrap_or_else(|e| {
+                panic!("AX-MECH-1 failed at ({z_half:e}, {center_r:e}, {r_tube:e}, h={h:e}): {e}")
+            });
+            assert_all_cells_positive_2d("AX-MECH-1", &ex_mesh);
+        }
+    }
+}

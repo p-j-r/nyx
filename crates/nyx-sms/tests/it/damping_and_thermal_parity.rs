@@ -277,9 +277,9 @@ viscosity_T_unit = "Pa*s"
     assert_ne!(thermal_mesh_raw.n_cells(), mech_mesh_raw.n_cells());
     let mech_exchange = Mesh::from_solver_mesh(&mech_mesh_raw).unwrap();
 
-    // First find fundamental mode near 300 K
+    // First find Mode 2 near its 300 K center frequency (~22.6 kHz) so softening at 500 K stays locked on the same mode
     let mut base_spec = ProblemSpec::new("sms", 2, "eigenfrequency");
-    base_spec.study.params = serde_json::json!({ "n_modes": 1, "f_search": 25000.0 });
+    base_spec.study.params = serde_json::json!({ "n_modes": 1, "f_search": 22500.0 });
     base_spec.params = serde_json::json!({ "plane": "strain" });
     base_spec.materials.insert("bar".into(), MaterialAssign::Named("softening_silicate".into()));
     base_spec.bcs.push(nyx_physics::BcSpec {
@@ -584,4 +584,192 @@ fn eigen_solver_mixed_fp32_and_amg_lobpcg_and_uniform_eigenvalue() {
         let ev = r.solutions[0].eigenvalue.expect("undamped eigenfrequency must populate uniform eigenvalue");
         assert!((ev[0] - f_dir).abs() / f_dir < 1e-4 && ev[1] == 0.0, "unexpected eigenvalue {ev:?}");
     }
+}
+
+#[test]
+fn l7_prestress_with_elastic_pml_waveguide_axisym_and_eigenfrequency() {
+    use femcore::material::Tensor;
+
+    let split_rect =
+        |r0: f64, w_core: f64, w_pml: f64, h: f64, nx_core: usize, nx_pml: usize, ny: usize| -> SimplexMesh {
+            let nx = nx_core + nx_pml;
+            let mut xs = Vec::with_capacity(nx + 1);
+            for i in 0..=nx_core {
+                xs.push(r0 + w_core * (i as f64) / (nx_core as f64));
+            }
+            for i in 1..=nx_pml {
+                xs.push(r0 + w_core + w_pml * (i as f64) / (nx_pml as f64));
+            }
+            let mut pts = Vec::new();
+            for j in 0..=ny {
+                let y = h * (j as f64) / (ny as f64);
+                for &x in &xs {
+                    pts.push(x);
+                    pts.push(y);
+                }
+            }
+            let vid = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
+            let mut cells = Vec::new();
+            let mut cell_labels = Vec::new();
+            for j in 0..ny {
+                for i in 0..nx {
+                    let dom = if i < nx_core { 1 } else { 2 };
+                    let (v00, v10, v11, v01) = (vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1));
+                    cells.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+                    cell_labels.extend_from_slice(&[dom, dom]);
+                }
+            }
+            // Boundary labels matching common::rect convention: bottom=1, right=2, top=3, left=4
+            let mut facets = Vec::new();
+            let mut facet_labels = Vec::new();
+            for i in 0..nx {
+                facets.extend_from_slice(&[vid(i, 0), vid(i + 1, 0)]);
+                facet_labels.push(1);
+                facets.extend_from_slice(&[vid(i, ny), vid(i + 1, ny)]);
+                facet_labels.push(3);
+            }
+            for j in 0..ny {
+                facets.extend_from_slice(&[vid(nx, j), vid(nx, j + 1)]);
+                facet_labels.push(2);
+                facets.extend_from_slice(&[vid(0, j), vid(0, j + 1)]);
+                facet_labels.push(4);
+            }
+            SimplexMesh::new(2, pts, cells, cell_labels, facets, facet_labels)
+        };
+
+    let (e, nu, rho) = (250e9, 0.25, 3100.0);
+    let pml_plus_x = Pml {
+        x: PmlDir::Plus,
+        y: PmlDir::Off,
+        z: PmlDir::Off,
+        strength: 1.5,
+        order: 2.0,
+        re: 1.0,
+        clamp_outer: true,
+        stabilization: PmlStabilization::Auto,
+        ..Default::default()
+    };
+
+    // 1. Waveguide `modes` + elastic PML + tensile residual stress
+    let wg_mesh = split_rect(0.0, 20e-6, 10e-6, 2e-6, 8, 4, 2);
+    let q_ac = 2.0 * PI / 40e-6;
+    let mut wg0 = Problem::new(Study::Modes { n_modes: 1, f_search: 0.0, wavevector: q_ac }, 2);
+    wg0.plane = Plane::Strain;
+    wg0.materials.default.insert("E".into(), e);
+    wg0.materials.default.insert("nu".into(), nu);
+    wg0.materials.default.insert("rho".into(), rho);
+    wg0.bcs = vec![fixed_bc(vec![4])];
+    let f_wg_base = common::solve(&wg_mesh, &wg0).solutions[0].value.unwrap();
+
+    let make_wg_pml = |prestress: bool| {
+        let mut p = Problem::new(Study::Modes { n_modes: 2, f_search: f_wg_base, wavevector: q_ac }, 2)
+            .with_prestress(prestress);
+        p.plane = Plane::Strain;
+        p.materials.default.insert("E".into(), e);
+        p.materials.default.insert("nu".into(), nu);
+        p.materials.default.insert("rho".into(), rho);
+        p.materials.pml.insert(2, pml_plus_x.clone());
+        if prestress {
+            p.materials.aniso.insert(
+                1,
+                Anisotropy {
+                    residual_stress: Some(Tensor::Diagonal { x: 0.0, y: 2.0e9, z: 0.0 }),
+                    ..Default::default()
+                },
+            );
+        }
+        p.bcs = vec![fixed_bc(vec![4])];
+        p
+    };
+    let r_wg0 = common::solve(&wg_mesh, &make_wg_pml(false));
+    let r_wg_pre = common::solve(&wg_mesh, &make_wg_pml(true));
+    let f_wg0 = r_wg0.solutions[0].value.unwrap();
+    let f_wg_pre = r_wg_pre.solutions[0].value.unwrap();
+    assert!(f_wg_pre > f_wg0 * 1.02, "waveguide prestress+PML must stiffen: {f_wg_pre} vs {f_wg0}");
+    assert!(
+        scalar_num(&r_wg_pre, "max prestress von Mises (Pa)").is_some_and(|v| v > 1.0e8),
+        "expected max prestress von Mises scalar on waveguide+PML"
+    );
+
+    // 2. Axisymmetric eigenfrequency + radial PML + prestress
+    let ax_mesh = split_rect(10e-6, 15e-6, 8e-6, 2e-6, 8, 4, 2);
+    let mut ax_seed =
+        Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 1, f_search: 0.0, azimuthal_order: 1 }, 2);
+    ax_seed.plane = Plane::Strain;
+    ax_seed.materials.default.insert("E".into(), e);
+    ax_seed.materials.default.insert("nu".into(), nu);
+    ax_seed.materials.default.insert("rho".into(), rho);
+    ax_seed.bcs = vec![fixed_bc(vec![4])];
+    let f_ax_base = solve_solid_axisym(&ax_mesh, &ax_seed, 1.0).unwrap().1.freqs[0].re;
+
+    let make_ax_pml = |prestress: bool| {
+        let mut p =
+            Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 1, f_search: f_ax_base, azimuthal_order: 1 }, 2)
+                .with_prestress(prestress);
+        p.plane = Plane::Strain;
+        p.materials.default.insert("E".into(), e);
+        p.materials.default.insert("nu".into(), nu);
+        p.materials.default.insert("rho".into(), rho);
+        p.materials.pml.insert(2, pml_plus_x.clone());
+        if prestress {
+            p.materials.aniso.insert(
+                1,
+                Anisotropy {
+                    residual_stress: Some(Tensor::Diagonal { x: 2.0e9, y: 2.0e9, z: 2.0e9 }),
+                    ..Default::default()
+                },
+            );
+        }
+        p.bcs = vec![fixed_bc(vec![4])];
+        p
+    };
+    let (_, cm_ax0) = solve_solid_axisym(&ax_mesh, &make_ax_pml(false), 1.0).unwrap();
+    let (res_ax_pre, cm_ax_pre) = solve_solid_axisym(&ax_mesh, &make_ax_pml(true), 1.0).unwrap();
+    assert!(
+        cm_ax_pre.freqs[0].re > cm_ax0.freqs[0].re * 1.001,
+        "axisym prestress+PML must stiffen: {:?} vs {:?}",
+        cm_ax_pre.freqs[0],
+        cm_ax0.freqs[0]
+    );
+    assert!(scalar_num(&res_ax_pre, "max prestress von Mises (Pa)").is_some_and(|v| v > 1.0e8));
+
+    // 3. 2D Eigenfrequency + elastic PML + tensile prestress
+    let eig_mesh = split_rect(0.0, 20e-6, 10e-6, 2e-6, 8, 4, 2);
+    let mut eig_seed = Problem::new(Study::Eigenfrequency { n_modes: 1, f_search: 0.0 }, 2);
+    eig_seed.plane = Plane::Strain;
+    eig_seed.materials.default.insert("E".into(), e);
+    eig_seed.materials.default.insert("nu".into(), nu);
+    eig_seed.materials.default.insert("rho".into(), rho);
+    eig_seed.bcs = vec![fixed_bc(vec![4])];
+    let f_eig_base = common::solve(&eig_mesh, &eig_seed).solutions[0].value.unwrap();
+
+    let make_eig_pml = |prestress: bool| {
+        let mut p =
+            Problem::new(Study::Eigenfrequency { n_modes: 1, f_search: f_eig_base }, 2).with_prestress(prestress);
+        p.plane = Plane::Strain;
+        p.materials.default.insert("E".into(), e);
+        p.materials.default.insert("nu".into(), nu);
+        p.materials.default.insert("rho".into(), rho);
+        p.materials.pml.insert(2, pml_plus_x.clone());
+        if prestress {
+            p.materials.aniso.insert(
+                1,
+                Anisotropy {
+                    residual_stress: Some(Tensor::Diagonal { x: 2.0e9, y: 0.0, z: 0.0 }),
+                    ..Default::default()
+                },
+            );
+        }
+        p.bcs = vec![fixed_bc(vec![4])];
+        p
+    };
+    let r_eig0 = common::solve(&eig_mesh, &make_eig_pml(false));
+    let r_eig_pre = common::solve(&eig_mesh, &make_eig_pml(true));
+    let f_eig0 = r_eig0.solutions[0].value.unwrap();
+    let f_eig_pre = r_eig_pre.solutions[0].value.unwrap();
+    assert!(
+        f_eig_pre > f_eig0,
+        "eigenfrequency prestress+PML must stiffen under axial tension: {f_eig_pre} vs {f_eig0}"
+    );
+    assert!(scalar_num(&r_eig_pre, "max prestress von Mises (Pa)").is_some_and(|v| v > 1.0e8));
 }

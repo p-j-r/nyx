@@ -233,8 +233,8 @@ pub fn all() -> Vec<OpDesc> {
             req("b", Features, "the features removed"),
         ]),
         d("Intersect", "Intersection", "The common part of features.", Build, &[2, 3], vec![req("ids", Features, "the features to intersect")]),
-        d("Overlay", "Regions (overlay)", "The root of the model: names the regions, in painter order (a later region wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries.", Labels, &[2, 3], vec![
-            req("regions", Regions, "regions in painter order: { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }"),
+        d("Overlay", "Regions (overlay)", "The root of the model: names the regions, in painter order (last wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries.", Labels, &[2, 3], vec![
+            req("regions", Regions, "regions in painter order (last wins where they overlap): { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }"),
             opt("pins", Pins, "label pins: { sel (selector text), id }", json!([])),
             opt("naming", Naming, "how boundary faces against the void are named", json!("Feature")),
         ]),
@@ -262,7 +262,7 @@ pub fn all() -> Vec<OpDesc> {
             req("translation", Exprs(3), "the translation from A to B"),
         ]),
         d("Size", "Mesh size", "Sets the element size near the selected boundaries or regions.", Labels, &[2, 3], vec![
-            req("sel", Selector, "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md)"),
+            req("sel", Selector, "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)` (also volumetric refinement via `touching(...)` or `in_box`), combined with `|` union, `&` intersect, `-` diff, `!` not; in 2D use (x, z) coordinates and 3-component `in_box` vectors; see docs/ux/selectors.md)"),
             opt("h", Expr, "element size", Value::Null),
             opt("max_deviation", Expr, "largest distance of a chord from its curve", Value::Null),
             opt("min_layers", Expr, "fewest element layers across a thin region", Value::Null),

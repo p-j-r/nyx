@@ -300,7 +300,12 @@ fn extrude_overlay_2d_inner(
         } else {
             h_layer_xy
         };
+        let sdz0 = sheet_dz_at(l.z0, h_layer);
+        let sdz1 = sheet_dz_at(l.z1, h_layer);
+        let dz0 = sdz0.unwrap_or(h_layer);
+        let dz1 = sdz1.unwrap_or(h_layer);
         let is_thin_sheet_slab = has_thick_or_etch
+            && span <= 1.5 * dz0.min(dz1).min(h_layer)
             && (l.is_conductor_cavity.iter().any(|&b| b)
                 || scene_sheets.iter().any(|sh| {
                     (sh.thickness > 0.0 && l.z0 >= sh.z - tol && l.z1 <= sh.z + sh.thickness + tol)
@@ -308,10 +313,6 @@ fn extrude_overlay_2d_inner(
                             && l.z0 >= sh.z - sh.etch_depth - tol
                             && l.z1 <= sh.z + tol)
                 }));
-        let sdz0 = sheet_dz_at(l.z0, h_layer);
-        let sdz1 = sheet_dz_at(l.z1, h_layer);
-        let dz0 = sdz0.unwrap_or(h_layer);
-        let dz1 = sdz1.unwrap_or(h_layer);
         active_layers.push((
             k,
             l.z0,

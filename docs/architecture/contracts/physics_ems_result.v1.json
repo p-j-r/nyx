@@ -3,6 +3,7 @@
     "physics": "ems",
     "scalars": [
       "f1 (Hz)",
+      "share in domain 1 1",
       "azimuthal_order"
     ],
     "solutions": [

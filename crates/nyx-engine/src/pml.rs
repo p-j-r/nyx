@@ -945,6 +945,13 @@ impl Engine {
                             .strip_suffix('*')
                             .is_some_and(|base| d_name == base || d_name.starts_with(&format!("{base}.")))
                 })?;
+                let scalar_prop =
+                    |map: &std::collections::BTreeMap<String, nyx_physics::PropValue>, key: &str| -> Option<f64> {
+                        match map.get(key) {
+                            Some(nyx_physics::PropValue::Scalar(x)) => Some(*x),
+                            _ => None,
+                        }
+                    };
                 match assign {
                     MaterialAssign::Named(mat_name) => {
                         let ms = lib.as_ref()?.get(mat_name)?;
@@ -958,13 +965,33 @@ impl Engine {
                         let el = ms.elastic.as_ref()?;
                         Some((rotate_m6_global(&el.c, *euler_deg), rho))
                     }
+                    MaterialAssign::Override { material, euler_deg, overrides } => {
+                        if let (Some(rho), Some(e), Some(nu)) =
+                            (scalar_prop(overrides, "rho"), scalar_prop(overrides, "E"), scalar_prop(overrides, "nu"))
+                        {
+                            Some((isotropic_stiffness(e, nu), rho))
+                        } else {
+                            let ms = lib.as_ref()?.get(material)?;
+                            let rho = scalar_prop(overrides, "rho").or(ms.density)?;
+                            let c = match (scalar_prop(overrides, "E"), scalar_prop(overrides, "nu")) {
+                                (Some(e), Some(nu)) => isotropic_stiffness(e, nu),
+                                _ => rotate_m6_global(&ms.elastic.as_ref()?.c, euler_deg.unwrap_or([0.0; 3])),
+                            };
+                            Some((c, rho))
+                        }
+                    }
                     MaterialAssign::Props(map) => {
                         let rho = *map.get("rho")?;
                         let e = *map.get("E")?;
                         let nu = *map.get("nu")?;
                         Some((isotropic_stiffness(e, nu), rho))
                     }
-                    MaterialAssign::PropsTensor(_) => None,
+                    MaterialAssign::PropsTensor(map) => {
+                        let rho = scalar_prop(map, "rho")?;
+                        let e = scalar_prop(map, "E")?;
+                        let nu = scalar_prop(map, "nu")?;
+                        Some((isotropic_stiffness(e, nu), rho))
+                    }
                 }
             };
             try_dom(r.region).or_else(|| r.parent.and_then(try_dom))

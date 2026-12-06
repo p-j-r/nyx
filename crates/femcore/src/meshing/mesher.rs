@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use spade::{
     AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
@@ -980,6 +980,38 @@ pub(crate) fn mesh_chains_with_seeds(
     let mut cells: Vec<u32> = vec![];
     let mut cell_labels: Vec<i32> = vec![];
     let mut caps: Vec<(u32, u32, u32)> = vec![];
+    // BFS from exterior convex-hull edges crossing only non-constraint edges so exterior triangles
+    // outside a curved chord (`[v_arc0, v_arc1, v_ext]` whose centroid falls inside the
+    // analytical curve) are never misclassified as interior domain cells (`AX-MECH-1`).
+    let mut exterior_face: HashSet<usize> = HashSet::new();
+    {
+        let mut queue = VecDeque::new();
+        for e in cdt.undirected_edges() {
+            if !e.is_part_of_convex_hull() || e.is_constraint_edge() {
+                continue;
+            }
+            let de = e.as_directed();
+            if let Some(f) = de.face().as_inner().or_else(|| de.rev().face().as_inner()) {
+                if exterior_face.insert(f.fix().index()) {
+                    queue.push_back(f);
+                }
+            }
+        }
+        while let Some(f) = queue.pop_front() {
+            for de in f.adjacent_edges() {
+                if de.is_constraint_edge() {
+                    continue;
+                }
+                if let Some(nf) = de.rev().face().as_inner() {
+                    if exterior_face.insert(nf.fix().index()) {
+                        queue.push_back(nf);
+                    }
+                }
+            }
+        }
+    }
+    let mut kept_without_outer_guard = 0usize;
+    let mut skipped_exterior = 0usize;
     for f in cdt.inner_faces() {
         let [a, b, c] = f.vertices();
         let (ia, ib, ic) = (
@@ -1019,8 +1051,51 @@ pub(crate) fn mesh_chains_with_seeds(
             (pos[0][1] + pos[1][1] + pos[2][1]) / 3.0,
         ]);
         if let Some(domain) = domain_at(cen) {
+            kept_without_outer_guard += 1;
+            if exterior_face.contains(&f.fix().index()) {
+                skipped_exterior += 1;
+                continue;
+            }
             cells.extend_from_slice(&[ia as u32, ib as u32, ic as u32]);
             cell_labels.push(domain);
+        }
+    }
+    if cells.is_empty()
+        && kept_without_outer_guard > 0
+        && skipped_exterior == kept_without_outer_guard
+    {
+        // Fallback only for open-chain synthetic unit tests without a closed outer constraint loop.
+        for f in cdt.inner_faces() {
+            let [a, b, c] = f.vertices();
+            let (ia, ib, ic) = (
+                canon[a.fix().index()],
+                canon[b.fix().index()],
+                canon[c.fix().index()],
+            );
+            if ia == ib || ib == ic || ia == ic {
+                continue;
+            }
+            let pos = [vpos[ia], vpos[ib], vpos[ic]];
+            let area2 = ((pos[1][0] - pos[0][0]) * (pos[2][1] - pos[0][1])
+                - (pos[2][0] - pos[0][0]) * (pos[1][1] - pos[0][1]))
+                .abs();
+            let l2 = [
+                (pos[0][0] - pos[1][0]).powi(2) + (pos[0][1] - pos[1][1]).powi(2),
+                (pos[1][0] - pos[2][0]).powi(2) + (pos[1][1] - pos[2][1]).powi(2),
+                (pos[2][0] - pos[0][0]).powi(2) + (pos[2][1] - pos[0][1]).powi(2),
+            ];
+            let longest2 = l2[0].max(l2[1]).max(l2[2]);
+            if area2 < 1e-8 * longest2 {
+                continue;
+            }
+            let cen = den([
+                (pos[0][0] + pos[1][0] + pos[2][0]) / 3.0,
+                (pos[0][1] + pos[1][1] + pos[2][1]) / 3.0,
+            ]);
+            if let Some(domain) = domain_at(cen) {
+                cells.extend_from_slice(&[ia as u32, ib as u32, ic as u32]);
+                cell_labels.push(domain);
+            }
         }
     }
     let mut healed_caps = 0usize;

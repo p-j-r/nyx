@@ -839,3 +839,140 @@ fn ray_invariance_guard_rejects_spherical_on_layered_wafer_and_cylindrical_on_pi
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn repro_h1_1_inner_holes_spherical_and_cartesian() {
+    // 3D sphere with inner spherical conductor hole + outward spherical absorbing layer
+    let mut m_sph = Model::new_3d();
+    let outer = m_sph.sphere("outer", (0.0, 0.0, 0.0), 2.0);
+    let inner = m_sph.sphere("inner", (0.0, 0.0, 0.0), 0.5);
+    let body = m_sph.difference("body", outer, &[inner]);
+    m_sph.overlay(&[("Body", body)]);
+    m_sph.absorbing_layer("ie", PmlCoordKind::Spherical, 0.5, 4.0);
+    let req = MeshRequest {
+        h: 0.6,
+        ..MeshRequest::default()
+    };
+    let (Mesh::D3(cm_sph), labels_sph, ..) =
+        mesh_request_native(&m_sph.list, &req).expect("H1-1 spherical hole")
+    else {
+        panic!("D3");
+    };
+    assert!(labels_sph
+        .boundaries
+        .iter()
+        .any(|b| b.name.contains("inner")));
+    MixedDiscretisation::from_cell_mesh(&cm_sph)
+        .unwrap()
+        .validate_conforming()
+        .unwrap();
+
+    // 3D box with inner spherical conductor hole + outward Cartesian absorbing layer
+    let mut m_box = Model::new_3d();
+    let outer_b = m_box.box_("outer_b", (-2.0, -2.0, -2.0), (2.0, 2.0, 2.0));
+    let inner_b = m_box.sphere("inner_b", (0.0, 0.0, 0.0), 0.5);
+    let body_b = m_box.difference("body_b", outer_b, &[inner_b]);
+    m_box.overlay(&[("Body", body_b)]);
+    m_box.absorbing_layer("ie", PmlCoordKind::Cartesian, 0.5, 4.0);
+    let (Mesh::D3(cm_box), labels_box, ..) =
+        mesh_request_native(&m_box.list, &req).expect("H1-1 cartesian hole")
+    else {
+        panic!("D3");
+    };
+    assert!(labels_box
+        .boundaries
+        .iter()
+        .any(|b| b.name.contains("inner_b")));
+    MixedDiscretisation::from_cell_mesh(&cm_box)
+        .unwrap()
+        .validate_conforming()
+        .unwrap();
+}
+
+#[test]
+fn repro_ax_em_3_4_sphere_with_embedded_rod_and_quarter_cuts() {
+    // Full sphere (R = 0.4) holding an embedded cylinder (r = 0.015, z in [-0.05, 0.05])
+    let mut m_full = Model::new_3d();
+    let sph = m_full.sphere("sph", (0.0, 0.0, 0.0), 0.4);
+    let rod = m_full.cylinder("rod", (0.0, 0.0, -0.05), 0.015, 0.10);
+    m_full.overlay(&[("air", sph), ("gold", rod)]);
+    m_full.absorbing_layer("pml", PmlCoordKind::Spherical, 0.25, 4.0);
+    let req = MeshRequest {
+        h: 0.12,
+        ..MeshRequest::default()
+    };
+    let (Mesh::D3(cm_full), ..) =
+        mesh_request_native(&m_full.list, &req).expect("AX-EM-4 full sphere + rod")
+    else {
+        panic!("D3");
+    };
+    MixedDiscretisation::from_cell_mesh(&cm_full)
+        .unwrap()
+        .validate_conforming()
+        .unwrap();
+
+    // Quarter-space sphere + embedded cylinder (x >= 0, y >= 0)
+    let mut m_q = Model::new_3d();
+    let sph_q = m_q.sphere("sph", (0.0, 0.0, 0.0), 0.4);
+    let rod_q = m_q.cylinder("rod", (0.0, 0.0, -0.05), 0.015, 0.10);
+    m_q.overlay(&[("air", sph_q), ("gold", rod_q)]);
+    m_q.cut("cut_x", (1.0, 0.0, 0.0), 0.0, Keep::Above);
+    m_q.cut("cut_y", (0.0, 1.0, 0.0), 0.0, Keep::Above);
+    m_q.absorbing_layer("pml", PmlCoordKind::Spherical, 0.25, 4.0);
+    let (Mesh::D3(cm_q), labels_q, ..) =
+        mesh_request_native(&m_q.list, &req).expect("AX-EM-3/4 quarter-space sphere + rod")
+    else {
+        panic!("D3");
+    };
+    MixedDiscretisation::from_cell_mesh(&cm_q)
+        .unwrap()
+        .validate_conforming()
+        .unwrap();
+    assert!(labels_q.boundaries.iter().any(|b| b.name.contains("cut_x")));
+    assert!(labels_q.boundaries.iter().any(|b| b.name.contains("cut_y")));
+}
+
+#[test]
+fn repro_h2_1_centered_disk_sheet_inside_spherical_pml() {
+    // 1. Single region containing centered zero-thickness disk sheet + Spherical PML
+    let mut m_one = Model::new_3d();
+    let sph = m_one.sphere("sph", (0.0, 0.0, 0.0), 1.5);
+    let sh_c = m_one.circle("disk", (0.0, 0.0), 0.5);
+    m_one.sheet("sh", sh_c, 0.0);
+    m_one.overlay(&[("air", sph)]);
+    m_one.absorbing_layer("ie", PmlCoordKind::Spherical, 0.5, 4.0);
+    let req = MeshRequest {
+        h: 0.4,
+        ..MeshRequest::default()
+    };
+    let res_one = mesh_request_native(&m_one.list, &req);
+    assert!(
+        res_one.is_ok(),
+        "H2-1 single region + centered disk sheet failed: {:?}",
+        res_one.err()
+    );
+    let (Mesh::D3(cm), labels, ..) = res_one.unwrap() else {
+        panic!("D3")
+    };
+    assert!(
+        labels.boundaries.iter().any(|b| b.name == "sh"),
+        "H2-1 sheet boundary missing in single region: {:?}",
+        labels.boundaries
+    );
+    assert!(!cm.facet_conn.is_empty());
+
+    // 2. Centered square sheet whose bounding-box corners exceed r_slice? No, disk of r = 1.1 in R = 1.5 sphere:
+    // r_disk = 1.1 < 1.5 (physically strictly inside sphere!), yet bbox corner hypot(1.1, 1.1) = 1.5556 > 1.5!
+    let mut m_wide = Model::new_3d();
+    let sph_w = m_wide.sphere("sph", (0.0, 0.0, 0.0), 1.5);
+    let sh_w = m_wide.circle("disk_w", (0.0, 0.0), 1.1);
+    m_wide.sheet("sh_w", sh_w, 0.0);
+    m_wide.overlay(&[("air", sph_w)]);
+    m_wide.absorbing_layer("ie", PmlCoordKind::Spherical, 0.5, 4.0);
+    let res_wide = mesh_request_native(&m_wide.list, &req);
+    assert!(
+        res_wide.is_ok(),
+        "H2-1 r=1.1 disk inside R=1.5 sphere failed due to AABB corners: {:?}",
+        res_wide.err()
+    );
+}

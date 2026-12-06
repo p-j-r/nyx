@@ -8,7 +8,7 @@ use crate::Sms;
 use femcore::material::{Elastic, Viscoelastic};
 use femcore::props::{LinearSolver, Materials, Periodic, Pml, PmlCoord, PmlDir, PmlProfile, PmlStabilization};
 use nyx_physics::decode::{materials_by_label, resolve_conditions, Params};
-use nyx_physics::{Ctx, Error, MaterialAssign, Physics, ProblemSpec};
+use nyx_physics::{Ctx, Error, Physics, ProblemSpec};
 use std::collections::BTreeMap;
 
 /// Refuses curved or quarter-point `SimplexMesh` inputs on affine simplex fast paths (`R32`).
@@ -871,18 +871,10 @@ impl Problem {
                         "a Floquet-periodic pair has no meaning in an axisymmetric model (no translation to repeat)",
                     ));
                 }
-                if self.prestress {
-                    if !self.materials.pml.is_empty() {
-                        return Err(Error::Unsupported(
-                            "prestressed axisymmetric_eigenfrequency is not supported with 'pml' domains".into(),
-                        ));
-                    }
-                    if self.uses_piezoelectric() {
-                        return Err(Error::Unsupported(
-                            "prestressed axisymmetric_eigenfrequency with piezoelectric coupling is not supported"
-                                .into(),
-                        ));
-                    }
+                if self.prestress && self.uses_piezoelectric() {
+                    return Err(Error::Unsupported(
+                        "prestressed axisymmetric_eigenfrequency with piezoelectric coupling is not supported".into(),
+                    ));
                 }
                 for bc in &self.bcs {
                     match &bc.kind {
@@ -1355,24 +1347,24 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         for &l in &labels {
             domain_names.insert(l, region.clone());
         }
-        let (mat_name, euler) = match assign {
-            MaterialAssign::Named(n) => (Some(n.as_str()), [0.0; 3]),
-            MaterialAssign::Oriented { material, euler_deg } => (Some(material.as_str()), *euler_deg),
-            MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => (None, [0.0; 3]),
-        };
-        if let (Some(name), Some(lib)) = (mat_name, ctx.library.as_ref()) {
+        let overrides = assign.inline_overrides();
+        if let (Some((name, euler)), Some(lib)) = (assign.library_ref(), ctx.library.as_ref()) {
             if let Ok(mat) = lib.require(name) {
-                if let Some(ref el) = mat.elastic {
-                    if el.c_t.is_some() {
-                        for &l in &labels {
-                            stiffness_curves.insert(l, (el.clone(), euler));
+                if !overrides.is_some_and(|o| o.contains_key("E") || o.contains_key("nu")) {
+                    if let Some(ref el) = mat.elastic {
+                        if el.c_t.is_some() {
+                            for &l in &labels {
+                                stiffness_curves.insert(l, (el.clone(), euler));
+                            }
                         }
                     }
                 }
-                if let Some(ref ve) = mat.viscoelastic {
-                    if ve.viscosity_t.is_some() {
-                        for &l in &labels {
-                            viscosity_curves.insert(l, (ve.clone(), euler));
+                if !overrides.is_some_and(|o| o.contains_key("eta")) {
+                    if let Some(ref ve) = mat.viscoelastic {
+                        if ve.viscosity_t.is_some() {
+                            for &l in &labels {
+                                viscosity_curves.insert(l, (ve.clone(), euler));
+                            }
                         }
                     }
                 }

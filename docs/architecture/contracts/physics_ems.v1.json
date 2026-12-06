@@ -4889,7 +4889,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r.",
+            "description": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0).",
             "properties": {
               "kind": {
                 "const": "axisymmetric_modes"
@@ -6101,7 +6101,7 @@
     },
     {
       "dims": "two",
-      "doc": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r.",
+      "doc": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0).",
       "kind": "axisymmetric_modes",
       "name": "Axisymmetric modes",
       "params": [

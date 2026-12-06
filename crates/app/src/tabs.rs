@@ -1089,6 +1089,9 @@ impl App {
                                 let lbl = match ma {
                                     MaterialAssign::Named(n)
                                     | MaterialAssign::Oriented { material: n, .. } => n.clone(),
+                                    MaterialAssign::Override { material, .. } => {
+                                        format!("{material} (modified)")
+                                    }
                                     MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => {
                                         "Custom".into()
                                     }
@@ -1908,6 +1911,7 @@ impl App {
                         let shown = match &cur {
                             Some(MaterialAssign::Named(n)) => n.clone(),
                             Some(MaterialAssign::Oriented { material, .. }) => format!("{material} (rotated)"),
+                            Some(MaterialAssign::Override { material, .. }) => format!("{material} (modified)"),
                             Some(MaterialAssign::Props(_)) | Some(MaterialAssign::PropsTensor(_)) => "Custom values".into(),
                             None => "none".into(),
                         };
@@ -1938,8 +1942,8 @@ impl App {
                         {
                             park_req = Some(base.clone());
                         }
-                        if let Some(MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. }) = &cur {
-                            if let Some(ent) = entries.iter().find(|e| &e.name == n) {
+                        if let Some(n) = cur.as_ref().and_then(|m| m.library_name()) {
+                            if let Some(ent) = entries.iter().find(|e| e.name == n) {
                                 if !ent.preview.is_empty() {
                                     ui.weak(&ent.preview);
                                 }
@@ -2009,6 +2013,26 @@ impl App {
                                     ui.weak(format!(
                                         "Bunge angles: [{:.1}°, {:.1}°, {:.1}°]",
                                         euler_deg[0], euler_deg[1], euler_deg[2]
+                                    ));
+                                }
+                            }
+                            Some(MaterialAssign::Override {
+                                material,
+                                euler_deg,
+                                overrides,
+                            }) => {
+                                if expanded {
+                                    self.material_summary(ui, &material, &mut spec, key, euler_deg);
+                                    for (ov_name, ov_val) in &overrides {
+                                        ui.horizontal(|ui| {
+                                            ui.label(ov_name);
+                                            ui.monospace(format!("{ov_val:?}"));
+                                        });
+                                    }
+                                } else if let Some(ed) = euler_deg {
+                                    ui.weak(format!(
+                                        "Bunge angles: [{:.1}°, {:.1}°, {:.1}°]",
+                                        ed[0], ed[1], ed[2]
                                     ));
                                 }
                             }
@@ -2189,9 +2213,7 @@ impl App {
                 }
 
                 if let Some(ma) = apply_assign_all {
-                    if let MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. } =
-                        &ma
-                    {
+                    if let Some(n) = ma.library_name() {
                         record_recent(&mut recent, n);
                     }
                     for (_, k) in &regions {
@@ -2701,6 +2723,17 @@ impl App {
                 .engine
                 .describe_material(n)
                 .is_ok_and(|d| d["piezoelectric"] == true),
+            MaterialAssign::Override {
+                material,
+                overrides,
+                ..
+            } => {
+                overrides.contains_key("piezo_e")
+                    || self
+                        .engine
+                        .describe_material(material)
+                        .is_ok_and(|d| d["piezoelectric"] == true)
+            }
             MaterialAssign::PropsTensor(m) => m.contains_key("piezo_e"),
             MaterialAssign::Props(m) => m.contains_key("piezo_e"),
         })

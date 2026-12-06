@@ -2026,6 +2026,95 @@ pub fn assemble_sheet2d_3d_mixed_with_temp(
     Ok(has_non_symmetric)
 }
 
+/// Extracts `sheet_2d` facets on a 3D `MixedDiscretisation` and assembles `C_sheet(f_ref)` (`CCsr`)
+/// for `driven` frequency sweeps, updating `ij.direct_ibc_labels` and `ij.cell_sheet`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_sheet2d_driven_3d_mixed_with_temp(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    pec_labels: &[i32],
+    sheet_bcs: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
+    f_ref: f64,
+    ij: &mut IbcJjAssembly3D,
+) -> Result<(CCsr, Vec<crate::ibc::DrivenSheet2dFacet>, bool), String> {
+    if sheet_bcs.is_empty() {
+        return Ok((CCsr::zeros(ned.n_dofs, ned.n_dofs), Vec::new(), false));
+    }
+    let n = ned.n_dofs;
+    let face_to_cell = build_face_to_cell_3d_mixed(mesh);
+
+    let mut seen = BTreeSet::new();
+    for f in 0..mesh.n_facets() {
+        if pec_labels.contains(&mesh.facet_labels[f]) {
+            seen.insert(MixedFaceKey::from_slice(mesh.facet(f)));
+        }
+    }
+
+    let mut facets = Vec::new();
+    for (bc_idx, bc) in sheet_bcs.iter().enumerate() {
+        let f_eval = if bc.f_ref > 0.0 { bc.f_ref } else { f_ref };
+        ij.direct_ibc_labels.extend(bc.labels.iter().copied());
+
+        for f in 0..mesh.n_facets() {
+            if !bc.labels.contains(&mesh.facet_labels[f]) {
+                continue;
+            }
+            let fv = mesh.facet(f);
+            let ft = mesh.facet_type(f);
+            let key = MixedFaceKey::from_slice(fv);
+            if !seen.insert(key) {
+                continue;
+            }
+            let (ci, _, n_out, bnd_dofs, _, weights, psi_q) =
+                eval_facet_tangential_basis_3d_mixed(mesh, ned, &face_to_cell, f)?;
+            let (u_hat, v_hat, _) = sheet2d_tangent_frame_3d(n_out);
+            let iso = IsoparametricCell::from_mesh(mesh, ci);
+            let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, false);
+            let frule = facet_rule_mixed(ft, deg);
+
+            let mut p_uv_q = Vec::with_capacity(weights.len());
+            let mut local_t_vec = Vec::with_capacity(weights.len());
+            let mut local_v_vec = Vec::with_capacity(weights.len());
+            for (q, xi_f) in frule.pts.iter().enumerate() {
+                let (fn1, _) = facet_lagrange_shape(ft, LagrangeSpace::Order1, xi_f);
+                local_v_vec.push(imported_potential.and_then(|pot| {
+                    (pot.len() >= mesh.n_points())
+                        .then(|| fn1.iter().zip(fv).map(|(&sh, &vid)| sh * pot[vid as usize]).sum::<f64>())
+                }));
+                local_t_vec.push(crate::ibc::eval_temp_facet_mixed(
+                    mesh,
+                    &fn1,
+                    fv,
+                    Some(ci),
+                    temperature_field,
+                    cell_temperatures,
+                ));
+                p_uv_q.push(psi_q[q].iter().map(|&p| [dot3(p, u_hat), dot3(p, v_hat)]).collect());
+            }
+            let sig_rep = if !weights.is_empty() {
+                bc.eval_tensor_at(f_eval, local_t_vec[0], local_v_vec[0])?
+            } else {
+                [[c(0.0, 0.0); 2]; 2]
+            };
+            ij.cell_sheet[ci] = Some(SheetCellKind::Sheet2D { sigma_2d: sig_rep, u_hat, v_hat, n_hat: n_out });
+            facets.push(crate::ibc::DrivenSheet2dFacet {
+                bc_idx,
+                bnd_dofs,
+                weights,
+                p_uv_q,
+                local_t: local_t_vec,
+                local_v: local_v_vec,
+            });
+        }
+    }
+
+    let (c_2d, has_non_symmetric) = crate::ibc::eval_sheet2d_driven_c_full(n, sheet_bcs, &facets, f_ref)?;
+    Ok((c_2d, facets, has_non_symmetric))
+}
+
 /// Assembles `lumped_port` conditions on a 3D `MixedDiscretisation`.
 pub fn assemble_lumped_ports_3d_mixed(
     mesh: &MixedDiscretisation,

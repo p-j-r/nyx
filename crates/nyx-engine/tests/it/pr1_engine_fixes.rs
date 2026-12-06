@@ -449,3 +449,96 @@ fn ux_s1_6_and_s3_3_selector_validation_and_sweep_cap_whitelist() {
     });
     assert!(unkn_proj.check(e.registry()).is_err());
 }
+
+#[test]
+fn step7_ux_e3_3_g1_1_ax_mech_3_and_5_hints_and_warnings() {
+    let mut e = Engine::new();
+    e.call("project_new", &json!({ "title": "Step7UX", "dim": 2, "h": 0.2 })).unwrap();
+    e.call("add_rect", &json!({ "name": "inner", "min": [0.2, 0.2], "max": [0.8, 0.8] })).unwrap();
+    e.call("add_rect", &json!({ "name": "outer_box", "min": [0.0, 0.0], "max": [1.0, 1.0] })).unwrap();
+    // [AX-MECH-3]: `outer_box` painted AFTER `inner` leaves `inner` empty (`last wins`) -> surfaces geom_empty_region warning.
+    e.call(
+        "add_overlay",
+        &json!({ "regions": [{ "name": "inner_reg", "input": "inner" }, { "name": "outer_reg", "input": "outer_box" }] }),
+    )
+    .unwrap();
+    e.call("add_physics", &json!({ "physics": "dfs", "study": "heat_stationary" })).unwrap();
+    e.call("set_material", &json!({ "physics": "dfs", "region": "outer_reg", "material": { "k": 1.0 } })).unwrap();
+
+    // [G1-1]: 2D selector on `plane(y = 1.0)` explains 2D `(x, z)` cross-section plane in both warning and error.
+    let g1_warn = e
+        .call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "plane(y = 1.0)", "kind": "temperature", "params": { "value": 300.0 } }),
+        )
+        .unwrap();
+    assert_eq!(g1_warn["matched_boundaries"], 0);
+    assert!(
+        g1_warn["warning"].as_str().unwrap_or("").contains("(x, z)"),
+        "expected 2D (x, z) hint in add_condition warning: {g1_warn}"
+    );
+    e.call("remove_condition", &json!({ "physics": "dfs", "index": 0 })).unwrap();
+    let g1_err = e
+        .call(
+            "set_condition",
+            &json!({ "physics": "dfs", "on": "plane(y = 1.0)", "kind": "temperature", "params": { "value": 300.0 } }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        g1_err.contains("selects no boundary of this model") && g1_err.contains("(x, z)"),
+        "expected 2D (x, z) hint in G1-1 error, got: {g1_err}"
+    );
+
+    e.call(
+        "add_condition",
+        &json!({ "physics": "dfs", "on": "outer", "kind": "temperature", "params": { "value": 300.0 } }),
+    )
+    .unwrap();
+
+    let mb = e.call("mesh_build", &json!({})).unwrap();
+    let mb_warns: Vec<&str> = mb["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(
+        mb_warns.iter().any(|w| w.contains("inner_reg") && w.contains("empty")),
+        "expected AX-MECH-3 overwritten overlay warning in mesh_build, got: {mb_warns:?}"
+    );
+
+    let sr = e.call("solve_run", &json!({})).unwrap();
+    let diag_warns = sr["results"][0]["diagnostics"]["warnings"].as_array().unwrap();
+    assert!(
+        diag_warns.iter().any(|w| w["code"] == "geom_empty_region"),
+        "expected geom_empty_region warning in solve diagnostics, got: {diag_warns:?}"
+    );
+
+    // [UX-E3-3]: negative integer index reports non-negative integer (>= 0), never misleading "whole number".
+    let idx_err =
+        e.call("integrate", &json!({ "physics": "dfs", "solution": -1, "expr": "T" })).unwrap_err().to_string();
+    assert!(
+        idx_err.contains("non-negative integer (>= 0)") && !idx_err.contains("whole number"),
+        "unexpected solution=-1 error: {idx_err}"
+    );
+
+    // [AX-MECH-5]: per-physics `active_domains` subset with outer selector emits helpful hint on solve failure.
+    let mut ax5 = Engine::new();
+    ax5.call("project_new", &json!({ "title": "AxMech5", "dim": 2, "h": 0.2 })).unwrap();
+    ax5.call("add_rect", &json!({ "name": "air", "min": [0.0, 0.0], "max": [2.0, 2.0] })).unwrap();
+    ax5.call("add_rect", &json!({ "name": "core", "min": [0.5, 0.0], "max": [1.5, 1.0] })).unwrap();
+    ax5.call(
+        "add_overlay",
+        &json!({ "regions": [{ "name": "air", "input": "air" }, { "name": "core", "input": "core" }] }),
+    )
+    .unwrap();
+    ax5.call("add_physics", &json!({ "physics": "sms", "study": "static" })).unwrap();
+    ax5.call(
+        "set_material",
+        &json!({ "physics": "sms", "region": "core", "material": { "E": 1.7e11, "nu": 0.28, "rho": 2329.0 } }),
+    )
+    .unwrap();
+    ax5.call("set_mesh", &json!({ "physics": "sms", "active_domains": ["core"] })).unwrap();
+    ax5.call("add_condition", &json!({ "physics": "sms", "on": "outer & plane(z = 0.0)", "kind": "fixed" })).unwrap();
+    let ax5_err = ax5.call("solve_run", &json!({ "physics": "sms" })).unwrap_err().to_string();
+    assert!(
+        ax5_err.contains("active_domains") && ax5_err.contains("boundary(region("),
+        "expected AX-MECH-5 active_domains hint, got: {ax5_err}"
+    );
+}

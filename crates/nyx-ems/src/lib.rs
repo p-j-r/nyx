@@ -235,7 +235,7 @@ impl Physics for Ems {
             StudyDesc {
                 kind: "axisymmetric_modes".into(),
                 name: "Axisymmetric modes".into(),
-                doc: "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r.".into(),
+                doc: "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0).".into(),
                 dims: Dims::Two,
                 params: vec![
                     ParamDesc::number("f_search", "Search around", "Hz", 1.934e14, "the modes nearest this frequency are returned")

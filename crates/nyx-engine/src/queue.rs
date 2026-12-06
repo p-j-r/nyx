@@ -487,7 +487,7 @@ impl Engine {
         let id = || {
             args.get("id")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| Error::invalid("`id` is required and must be a whole number"))
+                .ok_or_else(|| Error::invalid("`id` is required and must be a non-negative integer (>= 0)"))
         };
         match name {
             "queue_submit" => {
