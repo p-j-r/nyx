@@ -385,6 +385,20 @@ impl Physics for Sms {
                 )],
             },
             BcDesc {
+                kind: "roller".into(),
+                name: "Roller support".into(),
+                doc: "Constrains normal displacement (u . n = 0) while leaving tangential motion free (supports axis-aligned and oblique boundaries).".into(),
+                applies: Applies::Boundary,
+                params: vec![],
+            },
+            BcDesc {
+                kind: "pinned".into(),
+                name: "Pinned (simply-supported) support".into(),
+                doc: "Constrains tangential displacement (u_t = 0) on the boundary and normal displacement (u . n = 0) at the boundary centroid node, allowing rotation about the support.".into(),
+                applies: Applies::Boundary,
+                params: vec![],
+            },
+            BcDesc {
                 kind: "pml".into(),
                 name: "Perfectly matched layer".into(),
                 doc: "Absorbing layer by curvilinear complex coordinate stretching in the region (supports eigenfrequency, axisymmetric_eigenfrequency, waveguide modes, and driven studies).".into(),

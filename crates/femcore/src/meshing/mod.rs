@@ -710,7 +710,26 @@ fn try_mesh_3d_via_cdt_raw(
             }
         }
     }
+    let mut box_sizes: Vec<([f64; 3], [f64; 3], Option<Vec<u32>>, f64)> = Vec::new();
     for rule in ev.size_rules() {
+        if let Some([b_lo, b_hi]) = rule.region_box {
+            if let Some(rh) = rule.h {
+                let lo = [
+                    b_lo[0].min(b_hi[0]),
+                    b_lo[1].min(b_hi[1]),
+                    b_lo[2].min(b_hi[2]),
+                ];
+                let hi = [
+                    b_lo[0].max(b_hi[0]),
+                    b_lo[1].max(b_hi[1]),
+                    b_lo[2].max(b_hi[2]),
+                ];
+                let rf =
+                    (rule.entities.kind == EntityKind::Regions).then(|| rule.entities.ids.clone());
+                box_sizes.push((lo, hi, rf, rh));
+            }
+            continue;
+        }
         match rule.entities.kind {
             EntityKind::Regions => {
                 if let Some(rh) = rule.h {
@@ -768,7 +787,9 @@ fn try_mesh_3d_via_cdt_raw(
         }
     }
 
-    let plc_in = cdt3d::plc_input_from_tagged_filtered(plc, ev, labels, &region_h, &face_h, skip);
+    let mut plc_in =
+        cdt3d::plc_input_from_tagged_filtered(plc, ev, labels, &region_h, &face_h, skip);
+    plc_in.box_sizes = box_sizes;
     if plc_in.verts.len() < 4 || plc_in.tris.is_empty() {
         return Err("filtered TaggedPlc has fewer than 4 vertices or 0 triangles".into());
     }
@@ -1180,7 +1201,8 @@ fn uses_prismatic_stack_mesher_with_active(
         span > 0.0 && span < h_half && l.region_of.iter().flatten().any(|&r| is_meshable(r))
     });
     let has_region_rule = ev.size_rules().iter().any(|rule| {
-        rule.entities.kind == geom::select::EntityKind::Regions
+        rule.region_box.is_none()
+            && rule.entities.kind == geom::select::EntityKind::Regions
             && rule.entities.ids.iter().any(|&r| is_meshable(r))
             && (rule.min_layers.is_some_and(|ml| ml > 0.0)
                 || rule.h.is_some_and(|rh| rh > 0.0 && rh < h_half))

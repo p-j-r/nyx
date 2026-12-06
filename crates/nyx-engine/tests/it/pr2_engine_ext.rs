@@ -912,3 +912,113 @@ fn pr2_fr_s4_1_circuit_resistor_port_and_o4_2_load_traction() {
     let check_ok = cmd(&mut e_sms, "check_project", json!({}));
     assert_ne!(check_ok["ok"], json!(false), "{check_ok}");
 }
+
+#[test]
+fn bench_pr3_add_cpw_add_contour_add_size_box_and_cavity_companion_slot_e2e() {
+    // 1. O3-5 + O2-1 + O3-2: 2D axisymmetric SRF elliptical-arc cavity built with `add_contour` + `add_size(box=...)`,
+    //    solved twice (iris PMC vs PEC for pi/0 passband), and analysed via `cavity_metrics` `companion_slot`.
+    let (r_eq, a_iris, l_half) = (0.10_f64, 0.035_f64, 0.055_f64);
+    let mut ec = Engine::new();
+    cmd(&mut ec, "project_new", json!({ "title": "PR3 SRF Contour", "dim": 2, "h": 0.015, "ephemeral": true }));
+    cmd(
+        &mut ec,
+        "add_contour",
+        json!({
+            "name": "cav",
+            "segs": [
+                { "Line": { "p0": [0.0, 0.0], "p1": [r_eq, 0.0], "role": "equator" } },
+                { "EllArc": { "center": [0.05, 0.0], "radii": [r_eq - 0.05, l_half * 0.7], "angle_deg": 0.0, "a0_deg": 0.0, "sweep_deg": 90.0, "role": "dome" } },
+                { "Line": { "p0": [0.05, l_half * 0.7], "p1": [a_iris, l_half], "role": "iris_wall" } },
+                { "Line": { "p0": [a_iris, l_half], "p1": [0.0, l_half], "role": "iris_plane" } },
+                { "Line": { "p0": [0.0, l_half], "p1": [0.0, 0.0], "role": "axis" } }
+            ]
+        }),
+    );
+    cmd(&mut ec, "add_overlay", json!({ "regions": [{ "name": "vac", "input": "cav" }] }));
+    cmd(
+        &mut ec,
+        "add_size",
+        json!({
+            "name": "iris_refine",
+            "sel": "region(vac)",
+            "h": 0.006,
+            "box": [[a_iris - 0.01, 0.0, l_half * 0.6], [r_eq, 0.0, l_half]]
+        }),
+    );
+    cmd(
+        &mut ec,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "axisymmetric_modes",
+            "order": 2,
+            "study_params": { "n_modes": 1, "f_search": 1.1e9, "azimuthal_order": 0 }
+        }),
+    );
+    cmd(&mut ec, "set_material", json!({ "physics": "ems", "region": "vac", "material": { "eps_r": 1.0 } }));
+    // Solve 0-mode (PEC on iris_plane, default outer PEC):
+    cmd(&mut ec, "solve_run", json!({ "physics": "ems" }));
+    cmd(&mut ec, "stash_result", json!({ "physics": "ems", "name": "cav_zero" }));
+    let f0_info = cmd(&mut ec, "result_info", json!({ "physics": "ems" }));
+    let f_zero = f0_info[0]["solutions"][0]["eigenvalue"][0]
+        .as_f64()
+        .or_else(|| f0_info[0]["solutions"][0]["value"].as_f64())
+        .unwrap();
+
+    // Switch iris_plane to PMC for pi-mode companion:
+    cmd(&mut ec, "add_condition", json!({ "physics": "ems", "on": "cav.iris_plane", "kind": "pmc", "params": {} }));
+    cmd(&mut ec, "solve_run", json!({ "physics": "ems" }));
+    let cm_rep = cmd(
+        &mut ec,
+        "analyse",
+        json!({
+            "analysis": "cavity_metrics",
+            "physics": "ems",
+            "params": {
+                "r_s_ohm": 2.0e-8,
+                "companion_slot": "cav_zero",
+                "exclude_boundaries": ["cav.iris_plane", "cav.axis"]
+            }
+        }),
+    );
+    let f_pi = cm_rep["freq_hz"].as_f64().unwrap();
+    let expected_kcc = 2.0 * (f_pi - f_zero).abs() / (f_pi + f_zero);
+    assert!((cm_rep["k_cc"].as_f64().unwrap() - expected_kcc).abs() < 1e-12);
+    assert!(cm_rep["equipartition_err"].as_f64().unwrap() < 0.05);
+
+    // 2. FR-S6-1: Zero-thickness (`t = 0`) and finite-thickness (`t = 0.2e-6`) CPW via `add_cpw` + `transmission_line`.
+    for (label, t_val) in [("sheet_cpw", 0.0_f64), ("thick_cpw", 0.2e-6_f64)] {
+        let mut e = Engine::new();
+        cmd(&mut e, "project_new", json!({ "title": label, "dim": 2, "ephemeral": true }));
+        let cpw_info = cmd(
+            &mut e,
+            "add_cpw",
+            json!({
+                "w": 10.0e-6,
+                "s": 6.0e-6,
+                "t": t_val,
+                "layers": [
+                    { "name": "sio2", "thickness": 0.55e-6, "material": { "eps_r": 3.9 } },
+                    { "name": "si", "thickness": 150.0e-6, "material": { "eps_r": 11.45 } }
+                ],
+                "air_height": 150.0e-6,
+                "half_width": 150.0e-6
+            }),
+        );
+        assert_eq!(cpw_info["dfs_configured"], json!(true));
+        cmd(&mut e, "solve_run", json!({ "physics": "dfs" }));
+        let tl = cmd(
+            &mut e,
+            "analyse",
+            json!({
+                "analysis": "transmission_line",
+                "physics": "dfs",
+                "params": { "vacuum_solve": true }
+            }),
+        );
+        let z0 = tl["z0_ohm"].as_f64().unwrap();
+        let eps_eff = tl["eps_eff"].as_f64().unwrap();
+        assert!(z0 > 35.0 && z0 < 75.0, "{label}: unexpected CPW Z0 = {z0} Ohm");
+        assert!(eps_eff > 4.0 && eps_eff < 7.0, "{label}: unexpected CPW eps_eff = {eps_eff}");
+    }
+}

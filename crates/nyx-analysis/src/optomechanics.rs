@@ -4594,4 +4594,214 @@ mod tests {
         assert_eq!(scan["best_mode"]["mechanical_mode"].as_u64(), Some(2));
         assert!(scan["best_mode"]["sbs_gain_w_inv_m_inv"].as_f64().is_some_and(|g| g > 0.0 && g.is_finite()));
     }
+
+    #[test]
+    fn p9_14_waveguide_2d_phase_matching_checks_backward_and_suppresses_on_opt_out() {
+        let mut p11 = [[0.0_f64; 6]; 6];
+        p11[0][0] = 0.1;
+        let l = 1.0e-6;
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![[0.0, 0.0], [l, 0.0], [l, l], [0.0, l]];
+        cm2.push_cell(CellType::Quad, &[0, 1, 2, 3], 1);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        let stride = md2.max_lagrange_nloc(LagrangeSpace::Order1);
+        let nc = md2.n_cells();
+        let mut ex = vec![0.0; nc * stride];
+        let mut ux = vec![0.0; nc * stride];
+        for ci in 0..nc {
+            for (a, &vi) in md2.cell(ci).iter().enumerate() {
+                ex[ci * stride + a] = 1.0e5;
+                ux[ci * stride + a] = 1.0e-3 * md2.point(vi as usize)[0];
+            }
+        }
+        let z = vec![0.0; nc * stride];
+        let f_pump = C0 / 1.55e-6;
+        let f_mech = 10.0e9;
+        let f_stokes = f_pump - f_mech;
+        let n_p = 2.4_f64;
+        let n_s = -2.4_f64;
+        let opt_res = SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                value: Some(n_p),
+                eigenvalue: Some([n_p, 0.0]),
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: ex.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ey".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            scalars: vec![("frequency".into(), nyx_physics::Scalar::Num(f_pump))],
+            ..Default::default()
+        };
+        let stokes_res = SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                value: Some(n_s),
+                eigenvalue: Some([n_s, 0.0]),
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: ex,
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ey".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            scalars: vec![("frequency".into(), nyx_physics::Scalar::Num(f_stokes))],
+            ..Default::default()
+        };
+        let q_expected = (2.0 * PI * f_pump * n_p) / C0 + (2.0 * PI * f_stokes * n_s.abs()) / C0;
+        let make_mech = |q_ac: f64| SolveResult {
+            physics: "sms".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                value: Some(f_mech),
+                eigenvalue: Some([f_mech, 0.0]),
+                cell_fields: vec![
+                    CellField {
+                        name: "ux".into(),
+                        unit: "m".into(),
+                        nloc: stride,
+                        re: ux.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "uy".into(),
+                        unit: "m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "uz".into(),
+                        unit: "m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            scalars: vec![("wavevector".into(), nyx_physics::Scalar::Num(q_ac))],
+            ..Default::default()
+        };
+        let mut opts = OptomechanicsOptions {
+            length_m: 1.0,
+            optical_freq_hz: Some(f_pump),
+            stokes_freq_hz: Some(f_stokes),
+            opt_domain_names: [(1, "Core".into())].into_iter().collect(),
+            mech_domain_names: [(1, "Core".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        opts.domain_materials.insert(
+            "Core".into(),
+            OptomechanicsDomainMat {
+                eps_r: iso_tensor(12.0),
+                photoelastic: Some(p11),
+                rho: 2330.0,
+                ..Default::default()
+            },
+        );
+        let mesh = Mesh::D2(cm2);
+
+        // 1. Matched q_ac == beta_p - beta_s = beta_p + |beta_s|
+        let rep_ok = optomechanics_with_stokes_meshes(
+            &mesh,
+            &opt_res,
+            Some((&mesh, &stokes_res)),
+            &mesh,
+            &make_mech(q_expected),
+            &opts,
+        )
+        .unwrap();
+        assert!((rep_ok.q_expected_rad_per_m.unwrap() - q_expected).abs() < 1e-6);
+        assert!(rep_ok.phase_matched);
+        assert!(rep_ok.warning.as_deref().is_none_or(|w| !w.contains("phase-matching")));
+
+        // 2. Mismatched q_ac (forward q ~ 0 on backward Stokes pair) triggers phase_matched = false + warning.
+        let rep_bad = optomechanics_with_stokes_meshes(
+            &mesh,
+            &opt_res,
+            Some((&mesh, &stokes_res)),
+            &mesh,
+            &make_mech(0.0),
+            &opts,
+        )
+        .unwrap();
+        assert!((rep_bad.q_expected_rad_per_m.unwrap() - q_expected).abs() < 1e-6);
+        assert!(!rep_bad.phase_matched);
+        assert!(
+            rep_bad.warning.as_deref().unwrap_or("").contains("waveguide phase-matching mismatch"),
+            "expected phase-matching warning, got {:?}",
+            rep_bad.warning
+        );
+
+        // 3. check_phase_matching = false suppresses warning while preserving phase_matched = false & q_expected.
+        opts.check_phase_matching = false;
+        let rep_optout = optomechanics_with_stokes_meshes(
+            &mesh,
+            &opt_res,
+            Some((&mesh, &stokes_res)),
+            &mesh,
+            &make_mech(0.0),
+            &opts,
+        )
+        .unwrap();
+        assert!((rep_optout.q_expected_rad_per_m.unwrap() - q_expected).abs() < 1e-6);
+        assert!(!rep_optout.phase_matched);
+        assert!(rep_optout.warning.as_deref().is_none_or(|w| !w.contains("phase-matching")));
+    }
 }

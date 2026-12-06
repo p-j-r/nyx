@@ -66,6 +66,10 @@ pub enum Ty {
     LoftSections,
     /// axial interpolation law (`"Linear"`, `"CatmullRom"`, `"CubicSplineC2"`, `"SmoothStepC2"`) for `Loft`
     LoftInterp,
+    /// ordered 2D contour segments (`ContourSeg`) for `Contour`
+    ContourSegs,
+    /// axis-aligned box `[[x0, z0], [x1, z1]]` (2D) or `[[x0, y0, z0], [x1, y1, z1]]` (3D)
+    Box3,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,8 +132,8 @@ const SWEEP_AXIS_DOC: &str = "the axis of the sweep";
 pub fn all() -> Vec<OpDesc> {
     use Group::{Boundary, Build, Labels, Shape};
     use Ty::{
-        Axis, Bool, Expr, Exprs, Feature, Features, Keep, LoftInterp, LoftSections, Naming, Pattern, Pins, PmlCoord,
-        PmlMode, Points, Regions, Rings, Selector, Sides, Spine, Steps, Text, TextList,
+        Axis, Bool, Box3, ContourSegs, Expr, Exprs, Feature, Features, Keep, LoftInterp, LoftSections, Naming, Pattern,
+        Pins, PmlCoord, PmlMode, Points, Regions, Rings, Selector, Sides, Spine, Steps, Text, TextList,
     };
     let d = |kind, title, doc, group, dims, fields| OpDesc { kind, title, doc, group, dims, fields };
     vec![
@@ -161,6 +165,9 @@ pub fn all() -> Vec<OpDesc> {
             req("min", Exprs(2), "lower-left corner (x, z)"),
             req("max", Exprs(2), "upper-right corner (x, z)"),
             req("r", Expr, "corner radius"),
+        ]),
+        d("Contour", "Curved contour", "A closed 2D profile built from connected line, circular-arc, elliptical-arc, and Bézier segments.", Shape, &[2], vec![
+            req("segs", ContourSegs, "ordered boundary segments (`Line`, `Arc`, `EllArc`, `QuadBezier`, `CubicBezier`) forming a closed loop"),
         ]),
         d("Box", "Box", "An axis-aligned box (3D). Face roles: xmin xmax ymin ymax zmin zmax.", Shape, &[3], vec![
             req("min", Exprs(3), "lower corner (x, y, z)"),
@@ -266,6 +273,7 @@ pub fn all() -> Vec<OpDesc> {
             opt("h", Expr, "element size", Value::Null),
             opt("max_deviation", Expr, "largest distance of a chord from its curve", Value::Null),
             opt("min_layers", Expr, "fewest element layers across a thin region", Value::Null),
+            opt("box", Box3, "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)", Value::Null),
         ]),
         d("Tag", "Tag", "Gives a selection a name (a boundary group) to refer to later.", Labels, &[2, 3], vec![
             req("sel", Selector, "what to tag"),
@@ -282,6 +290,7 @@ pub fn kind_of(op: &Op) -> &'static str {
         Op::Ellipse { .. } => "Ellipse",
         Op::Polygon { .. } => "Polygon",
         Op::Polygons { .. } => "Polygons",
+        Op::Contour { .. } => "Contour",
         Op::RoundedRect { .. } => "RoundedRect",
         Op::Box { .. } => "Box",
         Op::Cylinder { .. } => "Cylinder",
@@ -413,6 +422,21 @@ fn ty_schema(t: Ty) -> Value {
             }
         }),
         Ty::LoftInterp => json!({ "enum": ["Linear", "CatmullRom", "CubicSplineC2", "SmoothStepC2"] }),
+        Ty::ContourSegs => json!({
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "description": "{\"Line\": {p0, p1, role?}} | {\"Arc\": {center, r, a0_deg, sweep_deg, role?}} | {\"EllArc\": {center, radii, angle_deg?, a0_deg, sweep_deg, role?}} | {\"QuadBezier\": {p0, p1, p2, role?}} | {\"CubicBezier\": {p0, p1, p2, p3, role?}}"
+            }
+        }),
+        Ty::Box3 => json!({
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "array", "items": expr_schema(), "minItems": 2, "maxItems": 3 },
+            "description": "two corners [min, max] in metres: [x, z] (2D) or [x, y, z] (3D)"
+        }),
     }
 }
 
@@ -543,6 +567,47 @@ fn convert(list: &FeatureList, f: &FieldDesc, v: &Value, kind: &str) -> GeomResu
                 out.push(Value::Object(o));
             }
             Value::Array(out)
+        }
+        Ty::ContourSegs => {
+            let mut out = vec![];
+            for seg in items(v)? {
+                let o = seg.as_object().ok_or_else(|| {
+                    inv(format!(
+                        "{what}: each segment must be an object (`{{\"Line\": ...}}` or `{{\"kind\": \"Line\", ...}}`)"
+                    ))
+                })?;
+                if let Some(kind_val) = o.get("kind") {
+                    let kind_str =
+                        kind_val.as_str().ok_or_else(|| inv(format!("{what}: segment `kind` must be a string")))?;
+                    let mut body = o.clone();
+                    body.remove("kind");
+                    let mut wrapped = Map::new();
+                    wrapped.insert(kind_str.to_string(), Value::Object(body));
+                    out.push(Value::Object(wrapped));
+                } else {
+                    out.push(seg.clone());
+                }
+            }
+            Value::Array(out)
+        }
+        Ty::Box3 => {
+            let corners = items(v)?;
+            if corners.len() != 2 {
+                return Err(inv(format!("{what}: box must have 2 corner points [min, max]")));
+            }
+            let promote = |pt: &Value| -> GeomResult<Value> {
+                let arr = pt.as_array().ok_or_else(|| inv(format!("{what}: box corner must be a point array")))?;
+                if arr.len() == 2 && list.dim == 2 {
+                    Ok(json!([arr[0], 0.0, arr[1]]))
+                } else if arr.len() == 3 {
+                    Ok(pt.clone())
+                } else if arr.len() == 2 {
+                    Ok(json!([arr[0], 0.0, arr[1]]))
+                } else {
+                    Err(inv(format!("{what}: box corner must have 2 (in 2D) or 3 coordinates")))
+                }
+            };
+            json!([promote(&corners[0])?, promote(&corners[1])?])
         }
         Ty::Exprs(3) if kind == "Pml" && f.name == "center" => {
             if let Some(arr) = v.as_array() {

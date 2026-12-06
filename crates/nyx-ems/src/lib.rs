@@ -1311,6 +1311,15 @@ impl Physics for Ems {
                 ),
                 FieldDesc::new("Re Ey", "a.u.", &[], "real part of the y component (along the propagation)"),
                 FieldDesc::new("Re Ez", "a.u.", &[], "real part of the surface-normal component"),
+                FieldDesc::new(
+                    "|H|",
+                    "A/m",
+                    &[],
+                    "magnitude of the magnetic field consistently normalized to |E|_max = 1 V/m (per-cell complex Hx, Hy, Hz emitted in A/m)",
+                ),
+                FieldDesc::new("Re Hx", "A/m", &[], "real part of the lateral magnetic component"),
+                FieldDesc::new("Re Hy", "A/m", &[], "real part of the y magnetic component"),
+                FieldDesc::new("Re Hz", "A/m", &[], "real part of the surface-normal magnetic component"),
             ],
             "nonlinear_modes" => vec![
                 FieldDesc::new("|E|", "a.u.", &[], "magnitude of the electric field, scaled to a maximum of 1"),

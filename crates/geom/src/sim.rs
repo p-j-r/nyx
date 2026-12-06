@@ -40,6 +40,7 @@ pub struct SizeRule {
     pub h: Option<f64>,
     pub max_dev: Option<f64>,
     pub min_layers: Option<f64>,
+    pub region_box: Option<[V3; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,7 +118,7 @@ impl Evaluated {
         };
         for f in self.list.features.iter().filter(|f| !f.suppressed) {
             match &f.op {
-                Op::Size { sel, h, max_deviation, min_layers } => {
+                Op::Size { sel, h, max_deviation, min_layers, region_box } => {
                     let r = self.resolve(sel)?;
                     warnings.extend(r.warnings.iter().map(|w| format!("feature '{}': {w}", f.name)));
                     let (h, md, ml) = (
@@ -137,7 +138,29 @@ impl Evaluated {
                             f.name
                         )));
                     }
-                    sim.size.push(SizeRule { feature: f.id, entities: r.set, h, max_dev: md, min_layers: ml });
+                    let rb = if let Some([b0, b1]) = region_box {
+                        let ev3 = |p: &[crate::expr::Expr; 3], what: &str| -> GeomResult<V3> {
+                            Ok([env.eval(&p[0], what)?, env.eval(&p[1], what)?, env.eval(&p[2], what)?])
+                        };
+                        let p0 = ev3(b0, &format!("box min of '{}'", f.name))?;
+                        let p1 = ev3(b1, &format!("box max of '{}'", f.name))?;
+                        let lo = [p0[0].min(p1[0]), p0[1].min(p1[1]), p0[2].min(p1[2])];
+                        let hi = [p0[0].max(p1[0]), p0[1].max(p1[1]), p0[2].max(p1[2])];
+                        if (0..3).all(|k| (hi[k] - lo[k]) <= 0.0) {
+                            return Err(GeomError(format!("Size '{}' box has zero extent", f.name)));
+                        }
+                        Some([lo, hi])
+                    } else {
+                        None
+                    };
+                    sim.size.push(SizeRule {
+                        feature: f.id,
+                        entities: r.set,
+                        h,
+                        max_dev: md,
+                        min_layers: ml,
+                        region_box: rb,
+                    });
                 }
                 Op::Periodic { sel_a, sel_b, translation } => {
                     let (ra, rb) = (self.resolve(sel_a)?, self.resolve(sel_b)?);

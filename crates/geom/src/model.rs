@@ -278,6 +278,151 @@ impl SpineSeg {
     }
 }
 
+/// One directed segment of a mixed curved/straight closed 2D [`Op::Contour`] boundary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ContourSeg {
+    Line {
+        p0: [Expr; 2],
+        p1: [Expr; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+    Arc {
+        center: [Expr; 2],
+        r: Expr,
+        a0_deg: Expr,
+        sweep_deg: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+    EllArc {
+        center: [Expr; 2],
+        radii: [Expr; 2],
+        #[serde(default = "default_zero_expr")]
+        angle_deg: Expr,
+        a0_deg: Expr,
+        sweep_deg: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+    QuadBezier {
+        p0: [Expr; 2],
+        p1: [Expr; 2],
+        p2: [Expr; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+    CubicBezier {
+        p0: [Expr; 2],
+        p1: [Expr; 2],
+        p2: [Expr; 2],
+        p3: [Expr; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+}
+
+impl ContourSeg {
+    pub fn line(p0: (impl Into<Expr>, impl Into<Expr>), p1: (impl Into<Expr>, impl Into<Expr>)) -> Self {
+        Self::Line { p0: e2(p0), p1: e2(p1), role: None }
+    }
+
+    pub fn line_named(
+        p0: (impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>),
+        role: &str,
+    ) -> Self {
+        Self::Line { p0: e2(p0), p1: e2(p1), role: Some(role.to_string()) }
+    }
+
+    pub fn arc(
+        center: (impl Into<Expr>, impl Into<Expr>),
+        r: impl Into<Expr>,
+        a0_deg: impl Into<Expr>,
+        sweep_deg: impl Into<Expr>,
+    ) -> Self {
+        Self::Arc { center: e2(center), r: r.into(), a0_deg: a0_deg.into(), sweep_deg: sweep_deg.into(), role: None }
+    }
+
+    pub fn arc_named(
+        center: (impl Into<Expr>, impl Into<Expr>),
+        r: impl Into<Expr>,
+        a0_deg: impl Into<Expr>,
+        sweep_deg: impl Into<Expr>,
+        role: &str,
+    ) -> Self {
+        Self::Arc {
+            center: e2(center),
+            r: r.into(),
+            a0_deg: a0_deg.into(),
+            sweep_deg: sweep_deg.into(),
+            role: Some(role.to_string()),
+        }
+    }
+
+    pub fn ell_arc(
+        center: (impl Into<Expr>, impl Into<Expr>),
+        radii: (impl Into<Expr>, impl Into<Expr>),
+        angle_deg: impl Into<Expr>,
+        a0_deg: impl Into<Expr>,
+        sweep_deg: impl Into<Expr>,
+    ) -> Self {
+        Self::EllArc {
+            center: e2(center),
+            radii: e2(radii),
+            angle_deg: angle_deg.into(),
+            a0_deg: a0_deg.into(),
+            sweep_deg: sweep_deg.into(),
+            role: None,
+        }
+    }
+
+    pub fn ell_arc_named(
+        center: (impl Into<Expr>, impl Into<Expr>),
+        radii: (impl Into<Expr>, impl Into<Expr>),
+        angle_deg: impl Into<Expr>,
+        a0_deg: impl Into<Expr>,
+        sweep_deg: impl Into<Expr>,
+        role: &str,
+    ) -> Self {
+        Self::EllArc {
+            center: e2(center),
+            radii: e2(radii),
+            angle_deg: angle_deg.into(),
+            a0_deg: a0_deg.into(),
+            sweep_deg: sweep_deg.into(),
+            role: Some(role.to_string()),
+        }
+    }
+
+    pub fn quad(
+        p0: (impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>),
+        p2: (impl Into<Expr>, impl Into<Expr>),
+    ) -> Self {
+        Self::QuadBezier { p0: e2(p0), p1: e2(p1), p2: e2(p2), role: None }
+    }
+
+    pub fn cubic(
+        p0: (impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>),
+        p2: (impl Into<Expr>, impl Into<Expr>),
+        p3: (impl Into<Expr>, impl Into<Expr>),
+    ) -> Self {
+        Self::CubicBezier { p0: e2(p0), p1: e2(p1), p2: e2(p2), p3: e2(p3), role: None }
+    }
+
+    pub fn role(&self) -> Option<&str> {
+        match self {
+            Self::Line { role, .. }
+            | Self::Arc { role, .. }
+            | Self::EllArc { role, .. }
+            | Self::QuadBezier { role, .. }
+            | Self::CubicBezier { role, .. } => role.as_deref(),
+        }
+    }
+}
+
 /// Axial interpolation law for [`Op::Loft`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum LoftInterp {
@@ -336,6 +481,10 @@ pub enum Op {
         min_hole_area: Expr,
         #[serde(default = "default_zero_expr")]
         arc_tol: Expr,
+    },
+    /// mixed curved/straight closed 2D contour built from line, arc, elliptical-arc, and Bézier segments
+    Contour {
+        segs: Vec<ContourSeg>,
     },
     RoundedRect {
         min: [Expr; 2],
@@ -500,6 +649,8 @@ pub enum Op {
         h: Option<Expr>,
         max_deviation: Option<Expr>,
         min_layers: Option<Expr>,
+        #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
+        region_box: Option<[[Expr; 3]; 2]>,
     },
     Tag {
         sel: Selector,
@@ -515,6 +666,7 @@ impl Op {
             Op::Ellipse { .. } => "Ellipse",
             Op::Polygon { .. } => "Polygon",
             Op::Polygons { .. } => "Polygons",
+            Op::Contour { .. } => "Contour",
             Op::RoundedRect { .. } => "RoundedRect",
             Op::Box { .. } => "Box",
             Op::Sphere { .. } => "Sphere",
@@ -609,6 +761,25 @@ impl Op {
                 .flatten()
                 .chain([simplify_tol, min_hole_area, arc_tol])
                 .collect(),
+            Op::Contour { segs } => {
+                let mut v = Vec::new();
+                for s in segs {
+                    match s {
+                        ContourSeg::Line { p0, p1, .. } => v.extend(p0.iter().chain(p1)),
+                        ContourSeg::Arc { center, r, a0_deg, sweep_deg, .. } => {
+                            v.extend(center.iter().chain([r, a0_deg, sweep_deg]));
+                        }
+                        ContourSeg::EllArc { center, radii, angle_deg, a0_deg, sweep_deg, .. } => {
+                            v.extend(center.iter().chain(radii).chain([angle_deg, a0_deg, sweep_deg]));
+                        }
+                        ContourSeg::QuadBezier { p0, p1, p2, .. } => v.extend(p0.iter().chain(p1).chain(p2)),
+                        ContourSeg::CubicBezier { p0, p1, p2, p3, .. } => {
+                            v.extend(p0.iter().chain(p1).chain(p2).chain(p3));
+                        }
+                    }
+                }
+                v
+            }
             Op::Sheet { z, thickness, etch_depth, .. } => vec![z, thickness, etch_depth],
             Op::Transform { steps, .. } => steps
                 .iter()
@@ -635,8 +806,12 @@ impl Op {
             }
             Op::Cut { normal, offset, .. } => normal.iter().chain([offset]).collect(),
             Op::Periodic { translation, .. } => translation.iter().collect(),
-            Op::Size { h, max_deviation, min_layers, .. } => {
-                [h, max_deviation, min_layers].into_iter().flatten().collect()
+            Op::Size { h, max_deviation, min_layers, region_box, .. } => {
+                let mut v: Vec<&Expr> = [h, max_deviation, min_layers].into_iter().flatten().collect();
+                if let Some(b) = region_box {
+                    v.extend(b.iter().flatten());
+                }
+                v
             }
             Op::Union { .. } | Op::Difference { .. } | Op::Intersect { .. } | Op::Overlay { .. } | Op::Tag { .. } => {
                 vec![]
@@ -778,6 +953,16 @@ impl FeatureList {
                 Op::Polygon { names, .. } => {
                     for n in names {
                         check_name("polygon edge", n)?;
+                    }
+                }
+                Op::Contour { segs } => {
+                    if segs.is_empty() {
+                        return Err(GeomError(format!("Contour '{}' needs at least one segment", f.name)));
+                    }
+                    for s in segs {
+                        if let Some(r) = s.role() {
+                            check_name("contour edge", r)?;
+                        }
                     }
                 }
                 Op::Sweep { spine, .. } if spine.is_empty() => {
@@ -1317,6 +1502,9 @@ impl Model {
     pub fn cut(&mut self, name: &str, normal: (f64, f64, f64), offset: impl Into<Expr>, keep: Keep) -> FeatureId {
         self.push(name, Op::Cut { normal: e3(normal), offset: offset.into(), keep })
     }
+    pub fn contour(&mut self, name: &str, segs: Vec<ContourSeg>) -> FeatureId {
+        self.push(name, Op::Contour { segs })
+    }
     pub fn periodic(
         &mut self,
         name: &str,
@@ -1334,7 +1522,19 @@ impl Model {
         max_deviation: Option<Expr>,
         min_layers: Option<Expr>,
     ) -> FeatureId {
-        self.push(name, Op::Size { sel, h, max_deviation, min_layers })
+        self.push(name, Op::Size { sel, h, max_deviation, min_layers, region_box: None })
+    }
+    pub fn size_in_box(
+        &mut self,
+        name: &str,
+        sel: Selector,
+        h: Option<Expr>,
+        max_deviation: Option<Expr>,
+        min_layers: Option<Expr>,
+        min: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        max: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+    ) -> FeatureId {
+        self.push(name, Op::Size { sel, h, max_deviation, min_layers, region_box: Some([e3(min), e3(max)]) })
     }
     pub fn tag(&mut self, name: &str, sel: Selector, tag: &str) -> FeatureId {
         self.push(name, Op::Tag { sel, name: tag.to_string() })

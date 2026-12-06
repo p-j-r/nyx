@@ -305,6 +305,9 @@ pub(crate) fn size_map_with_skip(ev: &Evaluated, h: f64, skip: &[bool]) -> SizeM
     let two_d = ev.complex().dim == 2;
     let mut edge_rule: Vec<Option<f64>> = vec![None; ev.edges().len()];
     for rule in ev.size_rules() {
+        if rule.region_box.is_some() {
+            continue;
+        }
         match rule.entities.kind {
             EntityKind::Regions => {
                 for &r in &rule.entities.ids {
@@ -1075,12 +1078,93 @@ pub fn mesh_geom_2d_with_skip(
         max_dev,
         b_extent,
     );
+    let box_dist2 = |p: [f64; 2], blo: [f64; 2], bhi: [f64; 2]| -> f64 {
+        let dx = (blo[0] - p[0]).max(p[0] - bhi[0]).max(0.0);
+        let dy = (blo[1] - p[1]).max(p[1] - bhi[1]).max(0.0);
+        dx.hypot(dy)
+    };
+    let box_rules: Vec<([f64; 2], [f64; 2], Option<Vec<u32>>, Option<Vec<u32>>, f64)> = ev
+        .size_rules()
+        .iter()
+        .filter_map(|rule| {
+            let [b_lo, b_hi] = rule.region_box?;
+            let rh = rule.h?;
+            let lo2 = [b_lo[0].min(b_hi[0]), b_lo[2].min(b_hi[2])];
+            let hi2 = [b_lo[0].max(b_hi[0]), b_lo[2].max(b_hi[2])];
+            let (rf, ef) = match rule.entities.kind {
+                EntityKind::Regions => (Some(rule.entities.ids.clone()), None),
+                EntityKind::Edges => (None, Some(rule.entities.ids.clone())),
+                _ => (None, None),
+            };
+            Some((lo2, hi2, rf, ef, rh))
+        })
+        .collect();
+    let is_periodic_edge: Vec<bool> = (0..ev.edges().len())
+        .map(|i| {
+            periodic_copy[i].is_some()
+                || periodic_copy
+                    .iter()
+                    .any(|opt| opt.is_some_and(|(src, _)| src == i))
+        })
+        .collect();
     let mut chains = Vec::with_capacity(ev.edges().len());
     let mut sheet_labels = std::collections::HashSet::new();
     for (i, ed) in ev.edges().iter().enumerate() {
-        let Some(pts) = chain_pts_by_edge[i].take() else {
+        let Some(mut pts) = chain_pts_by_edge[i].take() else {
             continue;
         };
+        if !box_rules.is_empty() && !is_periodic_edge[i] && pts.len() >= 2 {
+            let cx = ev.complex();
+            let edge_local_h = |mid: [f64; 2]| -> Option<f64> {
+                let mut best = f64::INFINITY;
+                for (lo2, hi2, rf, ef, rh) in &box_rules {
+                    let applies = match (rf, ef) {
+                        (Some(rids), _) => [ed.left, ed.right]
+                            .into_iter()
+                            .flatten()
+                            .any(|r| rids.contains(&r)),
+                        (None, Some(eids)) => eids.contains(&(i as u32)),
+                        (None, None) => true,
+                    };
+                    if applies {
+                        let d = box_dist2(mid, *lo2, *hi2);
+                        let loc = rh + 0.3 * d;
+                        if loc < opts.h {
+                            best = best.min(loc);
+                        }
+                    }
+                }
+                (best < opts.h).then_some(best)
+            };
+            let curve = &cx.curves[ed.curve as usize];
+            let mut refined = Vec::with_capacity(pts.len());
+            refined.push(pts[0]);
+            for w in pts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+                let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+                if let Some(target) = edge_local_h(mid) {
+                    if len > 1.25 * target {
+                        let n = ((len / target).ceil() as usize).clamp(2, 256);
+                        for k in 1..n {
+                            let t = (k as f64) / (n as f64);
+                            let q_lin = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+                            let q_curve = if matches!(curve, geom::curve::Curve::Line { .. }) {
+                                q_lin
+                            } else {
+                                let iv = cx.iv([q_lin[0], 0.0, q_lin[1]]);
+                                let (_, on_c) = curve.closest([iv[0], iv[1]]);
+                                let w3 = cx.wv([on_c[0], on_c[1], 0.0]);
+                                [w3[0], w3[2]]
+                            };
+                            refined.push(q_curve);
+                        }
+                    }
+                }
+                refined.push(b);
+            }
+            pts = refined;
+        }
         let label = labels
             .label_of_edge(i as u32)
             .ok_or_else(|| format!("edge '{}' has no boundary label", ed.name))?;
@@ -1119,7 +1203,7 @@ pub fn mesh_geom_2d_with_skip(
     };
 
     // finer regions get a lattice of interior points
-    let fills: Vec<Fill> = (0..ev.regions().len())
+    let mut fills: Vec<Fill> = (0..ev.regions().len())
         .filter(|&r| domain_of[r].is_some() && region_h[r] < opts.h * 0.999)
         .map(|r| {
             let bb = ev.regions()[r].bbox;
@@ -1132,10 +1216,45 @@ pub fn mesh_geom_2d_with_skip(
             }
         })
         .collect();
-    let h_fine_min = (0..ev.regions().len())
+    let mut h_fine_min = (0..ev.regions().len())
         .filter(|&r| domain_of[r].is_some())
         .map(|r| region_h[r])
         .fold(opts.h, f64::min);
+    for (lo2, hi2, rf, _ef, rh) in &box_rules {
+        if *rh >= opts.h * 0.999 {
+            continue;
+        }
+        for r in 0..ev.regions().len() {
+            if domain_of[r].is_none() {
+                continue;
+            }
+            if let Some(rids) = rf {
+                if !rids.contains(&(r as u32)) {
+                    continue;
+                }
+            }
+            let bb = ev.regions()[r].bbox;
+            let clip_lo = [lo2[0].max(bb.lo[0]), lo2[1].max(bb.lo[2])];
+            let clip_hi = [hi2[0].min(bb.hi[0]), hi2[1].min(bb.hi[2])];
+            if clip_lo[0] < clip_hi[0] && clip_lo[1] < clip_hi[1] {
+                let (b_lo, b_hi) = (*lo2, *hi2);
+                let ev = &ev;
+                fills.push(Fill {
+                    lo: clip_lo,
+                    hi: clip_hi,
+                    h: *rh,
+                    owner: Box::new(move |p| {
+                        p[0] >= b_lo[0]
+                            && p[0] <= b_hi[0]
+                            && p[1] >= b_lo[1]
+                            && p[1] <= b_hi[1]
+                            && ev.classify([p[0], 0.0, p[1]]) == Some(r as u32)
+                    }),
+                });
+                h_fine_min = h_fine_min.min(*rh);
+            }
+        }
+    }
     let periodic_edges: Vec<PeriodicEdge2> = periodic_copy
         .iter()
         .enumerate()

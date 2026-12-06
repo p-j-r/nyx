@@ -257,6 +257,16 @@ pub fn solve_cross_section_mixed(
             }
         }
     }
+    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Pinned)) {
+        let mut pin_map = BTreeMap::new();
+        crate::solid::collect_axis_aligned_pinned_mixed(mixed, &dof_map, &spec.bcs, &mut pin_map)?;
+        fixed_set.extend(pin_map.keys().copied());
+        for bc in spec.bcs.iter().filter(|b| matches!(b.kind, BcKind::Pinned)) {
+            for &dof in &dof_map.boundary_dofs(mixed, &bc.labels) {
+                fixed_set.insert(dof + 2 * n1);
+            }
+        }
+    }
     let axis_tol = if is_axisym { crate::axisym::axis_tolerance_mixed(mixed) } else { 0.0 };
     let (axis_rels, axis_dofs) = match kind {
         CrossSection::Axisymmetric(m_az) => {
@@ -556,6 +566,16 @@ pub fn assemble_cross_section(
                         fixed_set.insert(dof + k * n1);
                     }
                 }
+            }
+        }
+    }
+    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Pinned)) {
+        let mut pin_map = BTreeMap::new();
+        crate::solid::collect_axis_aligned_pinned_simplex(mesh, order, &spec.bcs, &mut pin_map)?;
+        fixed_set.extend(pin_map.keys().copied());
+        for bc in spec.bcs.iter().filter(|b| matches!(b.kind, BcKind::Pinned)) {
+            for &dof in &boundary_dofs(mesh, &bc.labels, order) {
+                fixed_set.insert(dof + 2 * n1);
             }
         }
     }
@@ -2150,6 +2170,8 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
             }
             BcKind::Fixed { .. }
             | BcKind::Symmetry { .. }
+            | BcKind::Roller
+            | BcKind::Pinned
             | BcKind::Load(_)
             | BcKind::LoadExpr(_)
             | BcKind::LowReflecting

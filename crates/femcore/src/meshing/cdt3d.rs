@@ -590,6 +590,8 @@ pub struct PlcInput3 {
     pub face_sizes: BTreeMap<u32, f64>,
     /// Optional explicit region seeds supplementing `PlcTri3::{region_pos, region_neg}`.
     pub region_seeds: Vec<RegionSeed3>,
+    /// Optional box-scoped target edge lengths: `(lo, hi, optional region_ids, h)` (`O2-1`).
+    pub box_sizes: Vec<([f64; 3], [f64; 3], Option<Vec<u32>>, f64)>,
 }
 
 impl From<&geom::surface3::TaggedPlc> for PlcInput3 {
@@ -629,6 +631,7 @@ impl From<&geom::surface3::TaggedPlc> for PlcInput3 {
             region_sizes: BTreeMap::new(),
             face_sizes: BTreeMap::new(),
             region_seeds: Vec::new(),
+            box_sizes: Vec::new(),
         }
     }
 }
@@ -750,6 +753,7 @@ pub fn plc_input_from_tagged_filtered(
         region_sizes,
         face_sizes,
         region_seeds: Vec::new(),
+        box_sizes: Vec::new(),
     }
 }
 
@@ -2306,6 +2310,29 @@ fn classify_feature_edges(
     features
 }
 
+fn box_dist3(p: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let dx = (lo[0] - p[0]).max(p[0] - hi[0]).max(0.0);
+    let dy = (lo[1] - p[1]).max(p[1] - hi[1]).max(0.0);
+    let dz = (lo[2] - p[2]).max(p[2] - hi[2]).max(0.0);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn aabb_box_dist3(alo: [f64; 3], ahi: [f64; 3], blo: [f64; 3], bhi: [f64; 3]) -> f64 {
+    let gap = |a0: f64, a1: f64, b0: f64, b1: f64| -> f64 {
+        if a1 < b0 {
+            b0 - a1
+        } else if b1 < a0 {
+            a0 - b1
+        } else {
+            0.0
+        }
+    };
+    let dx = gap(alo[0], ahi[0], blo[0], bhi[0]);
+    let dy = gap(alo[1], ahi[1], blo[1], bhi[1]);
+    let dz = gap(alo[2], ahi[2], blo[2], bhi[2]);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
 /// Conformally subdivides PLC feature edges exceeding `1.5 * local_h` (up to 5 passes).
 fn subdivide_plc_long_edges(
     pts: &mut Vec<[f64; 3]>,
@@ -2314,7 +2341,7 @@ fn subdivide_plc_long_edges(
     plc: &PlcInput3,
     opts: &Cdt3dOptions,
 ) {
-    let tri_target_h = |t: &PlcTri3| -> f64 {
+    let tri_target_h = |t: &PlcTri3, pts: &[[f64; 3]]| -> f64 {
         let mut h_tri = opts.max_edge_len.unwrap_or(f64::INFINITY);
         if let Some(rp) = t.region_pos {
             if let Some(&rh) = plc.region_sizes.get(&rp) {
@@ -2333,6 +2360,33 @@ fn subdivide_plc_long_edges(
         if let Some(&fh) = plc.face_sizes.get(&t.face_id) {
             if fh > 0.0 && fh.is_finite() {
                 h_tri = h_tri.min(fh);
+            }
+        }
+        if !plc.box_sizes.is_empty() {
+            let p0 = pts[t.v[0] as usize];
+            let p1 = pts[t.v[1] as usize];
+            let p2 = pts[t.v[2] as usize];
+            let tlo = [
+                p0[0].min(p1[0]).min(p2[0]),
+                p0[1].min(p1[1]).min(p2[1]),
+                p0[2].min(p1[2]).min(p2[2]),
+            ];
+            let thi = [
+                p0[0].max(p1[0]).max(p2[0]),
+                p0[1].max(p1[1]).max(p2[1]),
+                p0[2].max(p1[2]).max(p2[2]),
+            ];
+            for (blo, bhi, rf, bh) in &plc.box_sizes {
+                let applies = rf.as_ref().is_none_or(|rids| {
+                    [t.region_pos, t.region_neg]
+                        .into_iter()
+                        .flatten()
+                        .any(|r| rids.contains(&r))
+                });
+                if applies && *bh > 0.0 && bh.is_finite() {
+                    let d = aabb_box_dist3(tlo, thi, *blo, *bhi);
+                    h_tri = h_tri.min(*bh + 0.3 * d);
+                }
             }
         }
         h_tri
@@ -2453,7 +2507,7 @@ fn subdivide_plc_long_edges(
         let feature_edges = classify_feature_edges(pts, tris, creases);
         let mut edge_h: BTreeMap<[u32; 2], f64> = BTreeMap::new();
         for t in tris.iter() {
-            let h_tri = tri_target_h(t);
+            let h_tri = tri_target_h(t, pts);
             if !h_tri.is_finite() {
                 continue;
             }
@@ -5932,11 +5986,17 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
             .collect(),
     );
     let mut steiner_int = 0usize;
-    let target_h_for = |reg: u32| -> f64 {
+    let target_h_for = |reg: u32, cen: [f64; 3]| -> f64 {
         let mut h = opts.max_edge_len.unwrap_or(f64::INFINITY);
         if let Some(&rh) = plc.region_sizes.get(&reg) {
             if rh > 0.0 && rh.is_finite() {
                 h = h.min(rh);
+            }
+        }
+        for (blo, bhi, rf, bh) in &plc.box_sizes {
+            if rf.as_ref().is_none_or(|rids| rids.contains(&reg)) && *bh > 0.0 && bh.is_finite() {
+                let d = box_dist3(cen, *blo, *bhi);
+                h = h.min(*bh + 0.3 * d);
             }
         }
         h
@@ -5944,6 +6004,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
     let want_refine = opts.max_edge_len.is_some()
         || !plc.region_sizes.is_empty()
         || !plc.face_sizes.is_empty()
+        || !plc.box_sizes.is_empty()
         || opts.max_radius_edge_ratio.is_finite();
     if want_refine && opts.max_refine_points > 0 {
         let mut min_plc_edge = f64::INFINITY;
@@ -5994,7 +6055,12 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
             if r <= min_r_floor {
                 return None;
             }
-            let th = target_h_for(tag);
+            let tet_cen = [
+                0.25 * (p[0][0] + p[1][0] + p[2][0] + p[3][0]),
+                0.25 * (p[0][1] + p[1][1] + p[2][1] + p[3][1]),
+                0.25 * (p[0][2] + p[1][2] + p[2][2] + p[3][2]),
+            ];
+            let th = target_h_for(tag, tet_cen);
             let size_violation = if th.is_finite() && lmax > th {
                 lmax / th
             } else {
