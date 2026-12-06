@@ -228,11 +228,11 @@
     "dims": [
       2
     ],
-    "doc": "A closed polygon in the x-z cross-section; counter-clockwise or clockwise. Edge i goes from point i to point i+1.",
+    "doc": "A closed polygon or open polyline/segment in the x-z cross-section. Use >= 3 points for a closed domain polygon, or >= 2 points as an open wire input to 2D `Sheet`. Edge i goes from point i to point i+1.",
     "fields": [
       {
         "default": null,
-        "doc": "the corners (x, z)",
+        "doc": "the vertices (x, z)",
         "name": "pts",
         "required": true,
         "type": "Points(2)"
@@ -275,8 +275,8 @@
             "minItems": 2,
             "type": "array"
           },
-          "minItems": 3,
-          "title": "the corners (x, z)",
+          "minItems": 2,
+          "title": "the vertices (x, z)",
           "type": "array"
         }
       },
@@ -1423,34 +1423,35 @@
   },
   {
     "dims": [
+      2,
       3
     ],
-    "doc": "Embeds a 2D profile or boolean feature at plane z (3D) as a zero-thickness conductive sheet (default) or a conformal finite-thickness conductor slab (`thickness > 0`) with optional substrate over-etch trench (`etch_depth > 0`).",
+    "doc": "Embeds a 2D open/closed wire or profile at offset z in 2D (`dim = 2`, zero-thickness interior/boundary 1D sheet edges with `thickness = 0`, `etch_depth = 0`), or embeds a 2D profile/boolean at plane z in 3D (`dim = 3`) as a zero-thickness conductive sheet (`thickness = 0`) or a conformal finite-thickness conductor slab (`thickness > 0`) with optional substrate over-etch trench (`etch_depth > 0`).",
     "fields": [
       {
         "default": null,
-        "doc": "the 2D profile or boolean feature",
+        "doc": "the 2D profile, open polygon/polyline, or boolean feature",
         "name": "input",
         "required": true,
         "type": "Feature"
       },
       {
         "default": 0.0,
-        "doc": "z coordinate of the sheet plane in metres",
+        "doc": "z coordinate of the 3D sheet plane, or 2D local z shift, in metres",
         "name": "z",
         "required": false,
         "type": "Expr"
       },
       {
         "default": 0.0,
-        "doc": "conformal metal film thickness above z in metres (0 for zero-thickness sheet)",
+        "doc": "3D conformal metal film thickness above z in metres (must be 0 in 2D or for zero-thickness sheets)",
         "name": "thickness",
         "required": false,
         "type": "Expr"
       },
       {
         "default": 0.0,
-        "doc": "substrate over-etch trench depth below z in metres (0 for unetched interface)",
+        "doc": "3D substrate over-etch trench depth below z in metres (0 for unetched interface)",
         "name": "etch_depth",
         "required": false,
         "type": "Expr"
@@ -1472,7 +1473,7 @@
               "type": "string"
             }
           ],
-          "title": "substrate over-etch trench depth below z in metres (0 for unetched interface)"
+          "title": "3D substrate over-etch trench depth below z in metres (0 for unetched interface)"
         },
         "input": {
           "description": "the name of an earlier feature (or its id)",
@@ -1484,7 +1485,7 @@
               "type": "integer"
             }
           ],
-          "title": "the 2D profile or boolean feature"
+          "title": "the 2D profile, open polygon/polyline, or boolean feature"
         },
         "thickness": {
           "default": 0.0,
@@ -1497,7 +1498,7 @@
               "type": "string"
             }
           ],
-          "title": "conformal metal film thickness above z in metres (0 for zero-thickness sheet)"
+          "title": "3D conformal metal film thickness above z in metres (must be 0 in 2D or for zero-thickness sheets)"
         },
         "z": {
           "default": 0.0,
@@ -1510,7 +1511,7 @@
               "type": "string"
             }
           ],
-          "title": "z coordinate of the sheet plane in metres"
+          "title": "z coordinate of the 3D sheet plane, or 2D local z shift, in metres"
         }
       },
       "required": [
@@ -1518,7 +1519,7 @@
       ],
       "type": "object"
     },
-    "title": "2D sheet or conformal slab in 3D",
+    "title": "Zero-thickness sheet or conformal slab",
     "tool": "add_sheet"
   },
   {

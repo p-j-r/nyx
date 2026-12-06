@@ -2537,6 +2537,37 @@
   },
   {
     "access": "read",
+    "name": "driven_sparams",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "physics": {
+          "enum": [
+            "dfs",
+            "ems",
+            "sms"
+          ],
+          "type": "string"
+        },
+        "port": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "minimum": 0,
+              "type": "integer"
+            }
+          ]
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "title": "Read driven port S-parameters and power"
+  },
+  {
+    "access": "read",
     "name": "result_field",
     "schema": {
       "additionalProperties": false,
@@ -2731,6 +2762,9 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "boundary": {
+          "type": "string"
+        },
         "expr": {
           "type": [
             "string",
@@ -2760,6 +2794,9 @@
         "region": {
           "type": "string"
         },
+        "side": {
+          "type": "string"
+        },
         "solution": {
           "type": "integer"
         },
@@ -2780,6 +2817,9 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "average": {
+          "type": "boolean"
+        },
         "expr": {
           "type": [
             "string",
@@ -4112,13 +4152,27 @@
               "node_b": {
                 "type": "string"
               },
+              "r_MOhm": {
+                "type": "number"
+              },
+              "r_kOhm": {
+                "type": "number"
+              },
+              "r_ohm": {
+                "type": "number"
+              },
               "type": {
                 "enum": [
                   "capacitor",
                   "inductor",
-                  "junction"
+                  "junction",
+                  "resistor",
+                  "port"
                 ],
                 "type": "string"
+              },
+              "z0_ohm": {
+                "type": "number"
               }
             },
             "required": [
@@ -4250,7 +4304,11 @@
                 "c_f",
                 "c_fF",
                 "l_h",
-                "l_nH"
+                "l_nH",
+                "r_ohm",
+                "r_kOhm",
+                "r_MOhm",
+                "z0_ohm"
               ],
               "type": "string"
             },
@@ -4283,7 +4341,11 @@
                 "c_f",
                 "c_fF",
                 "l_h",
-                "l_nH"
+                "l_nH",
+                "r_ohm",
+                "r_kOhm",
+                "r_MOhm",
+                "z0_ohm"
               ],
               "type": "string"
             },
@@ -4356,13 +4418,27 @@
               "node_b": {
                 "type": "string"
               },
+              "r_MOhm": {
+                "type": "number"
+              },
+              "r_kOhm": {
+                "type": "number"
+              },
+              "r_ohm": {
+                "type": "number"
+              },
               "type": {
                 "enum": [
                   "capacitor",
                   "inductor",
-                  "junction"
+                  "junction",
+                  "resistor",
+                  "port"
                 ],
                 "type": "string"
+              },
+              "z0_ohm": {
+                "type": "number"
               }
             },
             "required": [
@@ -4956,8 +5032,8 @@
             "minItems": 2,
             "type": "array"
           },
-          "minItems": 3,
-          "title": "the corners (x, z)",
+          "minItems": 2,
+          "title": "the vertices (x, z)",
           "type": "array"
         }
       },
@@ -5758,7 +5834,7 @@
               "type": "string"
             }
           ],
-          "title": "substrate over-etch trench depth below z in metres (0 for unetched interface)"
+          "title": "3D substrate over-etch trench depth below z in metres (0 for unetched interface)"
         },
         "input": {
           "oneOf": [
@@ -5769,7 +5845,7 @@
               "type": "integer"
             }
           ],
-          "title": "the 2D profile or boolean feature"
+          "title": "the 2D profile, open polygon/polyline, or boolean feature"
         },
         "name": {
           "type": "string"
@@ -5784,7 +5860,7 @@
               "type": "string"
             }
           ],
-          "title": "conformal metal film thickness above z in metres (0 for zero-thickness sheet)"
+          "title": "3D conformal metal film thickness above z in metres (must be 0 in 2D or for zero-thickness sheets)"
         },
         "z": {
           "default": 0.0,
@@ -5796,7 +5872,7 @@
               "type": "string"
             }
           ],
-          "title": "z coordinate of the sheet plane in metres"
+          "title": "z coordinate of the 3D sheet plane, or 2D local z shift, in metres"
         }
       },
       "required": [
@@ -5804,7 +5880,7 @@
       ],
       "type": "object"
     },
-    "title": "2D sheet or conformal slab in 3D"
+    "title": "Zero-thickness sheet or conformal slab"
   },
   {
     "access": "edit",

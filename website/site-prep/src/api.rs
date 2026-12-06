@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXPECTED_COMMAND_COUNT: usize = 129;
-const EXPECTED_CATALOG_HASH: &str = "b3:16c32fadb10ff5ffdaa0d5c8c3a86a2d";
+const EXPECTED_COMMAND_COUNT: usize = 130;
+const EXPECTED_CATALOG_HASH: &str = "b3:fc6c93721ab4abe1bdf5386cf26cb6e9";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -321,9 +321,10 @@ fn categorize_command(name: &str) -> &'static str {
         | "optimize_run" | "sensitivity_run" | "solve_run" | "sweep_cancel" | "sweep_run"
         | "sweep_table" => "Solving & Sweeps",
 
-        "analyse" | "circuit_export" | "circuit_inspect" | "confinement" | "extremum" | "field"
-        | "field_op" | "figure" | "integrate" | "line_cut" | "list_analyses" | "overlap"
-        | "probe" | "result_field" | "result_info" | "vvuq_export" => "Analyses & Fields",
+        "analyse" | "circuit_export" | "circuit_inspect" | "confinement" | "driven_sparams"
+        | "extremum" | "field" | "field_op" | "figure" | "integrate" | "line_cut"
+        | "list_analyses" | "overlap" | "probe" | "result_field" | "result_info"
+        | "vvuq_export" => "Analyses & Fields",
 
         "check_project" | "export_results" | "open_results" | "project_info" | "project_json"
         | "project_load" | "project_new" | "project_open" | "project_save" | "project_script"

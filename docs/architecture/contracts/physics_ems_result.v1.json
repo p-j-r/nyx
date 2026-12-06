@@ -10,7 +10,10 @@
         "cell_fields": [
           "Ex",
           "Ey",
-          "Ez"
+          "Ez",
+          "Hx",
+          "Hy",
+          "Hz"
         ],
         "fields": [
           {
@@ -32,6 +35,26 @@
             "components": [],
             "name": "Re Ez",
             "unit": "a.u."
+          },
+          {
+            "components": [],
+            "name": "|H|",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hx",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hy",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hz",
+            "unit": "A/m"
           }
         ],
         "has_eigenvalue": true,
@@ -443,7 +466,10 @@
         "cell_fields": [
           "Ex",
           "Ez",
-          "Ey"
+          "Ey",
+          "Hx",
+          "Hz",
+          "Hy"
         ],
         "fields": [
           {
@@ -475,6 +501,26 @@
             "components": [],
             "name": "Re Ey",
             "unit": "a.u."
+          },
+          {
+            "components": [],
+            "name": "|H|",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hx",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hz",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hy",
+            "unit": "A/m"
           }
         ],
         "has_eigenvalue": true,
@@ -485,7 +531,10 @@
         "cell_fields": [
           "Ex",
           "Ez",
-          "Ey"
+          "Ey",
+          "Hx",
+          "Hz",
+          "Hy"
         ],
         "fields": [
           {
@@ -517,6 +566,26 @@
             "components": [],
             "name": "Re Ey",
             "unit": "a.u."
+          },
+          {
+            "components": [],
+            "name": "|H|",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hx",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hz",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hy",
+            "unit": "A/m"
           }
         ],
         "has_eigenvalue": true,
@@ -552,7 +621,10 @@
         "cell_fields": [
           "Ex",
           "Ez",
-          "Ey"
+          "Ey",
+          "Hx",
+          "Hz",
+          "Hy"
         ],
         "fields": [
           {
@@ -584,6 +656,26 @@
             "components": [],
             "name": "Ez",
             "unit": "a.u."
+          },
+          {
+            "components": [],
+            "name": "|H|",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Hx",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Hy",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Hz",
+            "unit": "A/m"
           }
         ],
         "has_eigenvalue": true,
@@ -594,7 +686,10 @@
         "cell_fields": [
           "Ex",
           "Ez",
-          "Ey"
+          "Ey",
+          "Hx",
+          "Hz",
+          "Hy"
         ],
         "fields": [
           {
@@ -626,6 +721,26 @@
             "components": [],
             "name": "Ez",
             "unit": "a.u."
+          },
+          {
+            "components": [],
+            "name": "|H|",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Hx",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Hy",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Hz",
+            "unit": "A/m"
           }
         ],
         "has_eigenvalue": true,
@@ -716,7 +831,10 @@
         "cell_fields": [
           "Ex",
           "Ez",
-          "Ey"
+          "Ey",
+          "Hx",
+          "Hz",
+          "Hy"
         ],
         "fields": [
           {
@@ -748,6 +866,26 @@
             "components": [],
             "name": "Re Ey",
             "unit": "a.u."
+          },
+          {
+            "components": [],
+            "name": "|H|",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hx",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hz",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hy",
+            "unit": "A/m"
           }
         ],
         "has_eigenvalue": true,

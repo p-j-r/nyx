@@ -703,6 +703,76 @@
     }
   ],
   "fields": {
+    "axisymmetric_conduction": [
+      {
+        "components": [],
+        "doc": "electric potential",
+        "name": "V",
+        "unit": "V"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "electric field (2D: x and z; axisymmetric: r and z)",
+        "name": "E",
+        "unit": "V/m"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "current density (2D: x and z; axisymmetric: r and z)",
+        "name": "J",
+        "unit": "A/m^2"
+      },
+      {
+        "components": [],
+        "doc": "volumetric Joule heating power density",
+        "name": "Q_joule",
+        "unit": "W/m^3"
+      }
+    ],
+    "axisymmetric_electrostatic": [
+      {
+        "components": [],
+        "doc": "electric potential",
+        "name": "V",
+        "unit": "V"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "electric field (2D: x and z; axisymmetric: r and z)",
+        "name": "E",
+        "unit": "V/m"
+      }
+    ],
+    "axisymmetric_heat_stationary": [
+      {
+        "components": [],
+        "doc": "temperature",
+        "name": "T",
+        "unit": "K"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "heat flux (2D: x and z; axisymmetric: r and z)",
+        "name": "q",
+        "unit": "W/m^2"
+      }
+    ],
     "conduction": [
       {
         "components": [],
@@ -716,7 +786,7 @@
           "y",
           "z"
         ],
-        "doc": "electric field (2D: x and z)",
+        "doc": "electric field (2D: x and z; axisymmetric: r and z)",
         "name": "E",
         "unit": "V/m"
       },
@@ -726,7 +796,7 @@
           "y",
           "z"
         ],
-        "doc": "current density (2D: x and z)",
+        "doc": "current density (2D: x and z; axisymmetric: r and z)",
         "name": "J",
         "unit": "A/m^2"
       },
@@ -750,7 +820,7 @@
           "y",
           "z"
         ],
-        "doc": "electric field (2D: x and z)",
+        "doc": "electric field (2D: x and z; axisymmetric: r and z)",
         "name": "E",
         "unit": "V/m"
       }
@@ -768,7 +838,7 @@
           "y",
           "z"
         ],
-        "doc": "heat flux (2D: x and z)",
+        "doc": "heat flux (2D: x and z; axisymmetric: r and z)",
         "name": "q",
         "unit": "W/m^2"
       }
@@ -786,7 +856,7 @@
           "y",
           "z"
         ],
-        "doc": "heat flux (2D: x and z)",
+        "doc": "heat flux (2D: x and z; axisymmetric: r and z)",
         "name": "q",
         "unit": "W/m^2"
       }
@@ -871,7 +941,8 @@
       "label": "Relative permittivity",
       "name": "eps_r",
       "needed_by": [
-        "electrostatic"
+        "electrostatic",
+        "axisymmetric_electrostatic"
       ],
       "unit": ""
     },
@@ -881,7 +952,8 @@
       "label": "Dielectric loss tangent",
       "name": "tan_delta",
       "needed_by": [
-        "electrostatic"
+        "electrostatic",
+        "axisymmetric_electrostatic"
       ],
       "unit": ""
     },
@@ -892,7 +964,9 @@
       "name": "sigma",
       "needed_by": [
         "electrostatic",
-        "conduction"
+        "axisymmetric_electrostatic",
+        "conduction",
+        "axisymmetric_conduction"
       ],
       "unit": "S/m"
     },
@@ -902,7 +976,8 @@
       "label": "Charge density",
       "name": "rho_v",
       "needed_by": [
-        "electrostatic"
+        "electrostatic",
+        "axisymmetric_electrostatic"
       ],
       "unit": "C/m^3"
     },
@@ -913,6 +988,7 @@
       "name": "k",
       "needed_by": [
         "heat_stationary",
+        "axisymmetric_heat_stationary",
         "heat_transient"
       ],
       "unit": "W/(m K)"
@@ -944,9 +1020,46 @@
       "name": "Q",
       "needed_by": [
         "heat_stationary",
+        "axisymmetric_heat_stationary",
         "heat_transient"
       ],
       "unit": "W/m^3"
+    },
+    {
+      "default": 0.0,
+      "kind": "scalar",
+      "label": "Blood perfusion coefficient",
+      "name": "w_b",
+      "needed_by": [
+        "heat_stationary",
+        "axisymmetric_heat_stationary",
+        "heat_transient"
+      ],
+      "unit": "W/(m^3 K)"
+    },
+    {
+      "default": 0.0,
+      "kind": "scalar",
+      "label": "Blood perfusion coefficient (alias for w_b)",
+      "name": "perfusion",
+      "needed_by": [
+        "heat_stationary",
+        "axisymmetric_heat_stationary",
+        "heat_transient"
+      ],
+      "unit": "W/(m^3 K)"
+    },
+    {
+      "default": 310.15,
+      "kind": "scalar",
+      "label": "Blood reference temperature",
+      "name": "t_blood",
+      "needed_by": [
+        "heat_stationary",
+        "axisymmetric_heat_stationary",
+        "heat_transient"
+      ],
+      "unit": "K"
     },
     {
       "default": 1.0,
@@ -1782,6 +1895,10 @@
                   "description": "Relative permeability []",
                   "type": "number"
                 },
+                "perfusion": {
+                  "description": "Blood perfusion coefficient (alias for w_b) [W/(m^3 K)]",
+                  "type": "number"
+                },
                 "rho": {
                   "description": "Density [kg/m^3]",
                   "type": "number"
@@ -1827,6 +1944,10 @@
                     }
                   ]
                 },
+                "t_blood": {
+                  "description": "Blood reference temperature [K]",
+                  "type": "number"
+                },
                 "tan_delta": {
                   "description": "Dielectric loss tangent []",
                   "oneOf": [
@@ -1863,6 +1984,10 @@
                       "type": "array"
                     }
                   ]
+                },
+                "w_b": {
+                  "description": "Blood perfusion coefficient [W/(m^3 K)]",
+                  "type": "number"
                 }
               },
               "type": "object"
@@ -2022,7 +2147,42 @@
                   },
                   "singular_edges": {
                     "default": "none",
-                    "description": "Singular edge enrichment. quarter_point: Barsoum 1/4-point mid-edge node shift on 3D P2 elements meeting open conductor sheet perimeter edges",
+                    "description": "Singular edge enrichment. quarter_point: Barsoum 1/4-point mid-edge node shift on P2 elements meeting open conductor sheet tips/rim edges",
+                    "enum": [
+                      "none",
+                      "quarter_point"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Axisymmetric electrostatics in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure): 1/r d/dr(r eps dV/dr) + d/dz(eps dV/dz) = -rho_v.",
+            "properties": {
+              "kind": {
+                "const": "axisymmetric_electrostatic"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "freq": {
+                    "default": 0.0,
+                    "description": "Operating frequency [Hz]. operating frequency for AC quasi-static dielectric loss (G and Q_diel; 0 for DC)",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "singular_edges": {
+                    "default": "none",
+                    "description": "Singular edge enrichment. quarter_point: Barsoum 1/4-point mid-edge node shift on P2 elements meeting open conductor sheet tips/rim edges",
                     "enum": [
                       "none",
                       "quarter_point"
@@ -2060,10 +2220,10 @@
           },
           {
             "additionalProperties": false,
-            "description": "Temperature for fixed temperatures, fluxes, convection and sources: div(k grad T) + Q = 0.",
+            "description": "Axisymmetric steady Ohmic current flow and Joule heating in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure).",
             "properties": {
               "kind": {
-                "const": "heat_stationary"
+                "const": "axisymmetric_conduction"
               },
               "params": {
                 "additionalProperties": false,
@@ -2079,7 +2239,81 @@
           },
           {
             "additionalProperties": false,
-            "description": "Temperature in time from an initial field: rho Cp dT/dt = div(k grad T) + Q.",
+            "description": "Temperature for fixed temperatures, fluxes, convection, Pennes perfusion and sources: -div(k grad T) + w_b (T - T_blood) = Q.",
+            "properties": {
+              "kind": {
+                "const": "heat_stationary"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "perfusion": {
+                    "default": 0.0,
+                    "description": "Blood perfusion coefficient (alias) [W/(m^3 K)]. alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "t_blood": {
+                    "default": 310.15,
+                    "description": "Blood reference temperature [K]. arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+                    "type": "number"
+                  },
+                  "w_b": {
+                    "default": 0.0,
+                    "description": "Blood perfusion coefficient [W/(m^3 K)]. default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+                    "minimum": 0.0,
+                    "type": "number"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Axisymmetric stationary heat transfer in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure) with optional Pennes bioheat perfusion.",
+            "properties": {
+              "kind": {
+                "const": "axisymmetric_heat_stationary"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "perfusion": {
+                    "default": 0.0,
+                    "description": "Blood perfusion coefficient (alias) [W/(m^3 K)]. alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "t_blood": {
+                    "default": 310.15,
+                    "description": "Blood reference temperature [K]. arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+                    "type": "number"
+                  },
+                  "w_b": {
+                    "default": 0.0,
+                    "description": "Blood perfusion coefficient [W/(m^3 K)]. default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+                    "minimum": 0.0,
+                    "type": "number"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Temperature in time from an initial field: rho Cp dT/dt = div(k grad T) + Q + w_b (T_blood - T).",
             "properties": {
               "kind": {
                 "const": "heat_transient"
@@ -2093,10 +2327,21 @@
                     "minimum": 1,
                     "type": "integer"
                   },
+                  "perfusion": {
+                    "default": 0.0,
+                    "description": "Blood perfusion coefficient (alias) [W/(m^3 K)]. alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
                   "t0": {
                     "default": "293.15",
                     "description": "Initial temperature. an expression in x, y, z (m), giving kelvin",
                     "type": "string"
+                  },
+                  "t_blood": {
+                    "default": 310.15,
+                    "description": "Blood reference temperature [K]. arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+                    "type": "number"
                   },
                   "t_end": {
                     "default": 1.0,
@@ -2112,6 +2357,12 @@
                       "adaptive"
                     ],
                     "type": "string"
+                  },
+                  "w_b": {
+                    "default": 0.0,
+                    "description": "Blood perfusion coefficient [W/(m^3 K)]. default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+                    "minimum": 0.0,
+                    "type": "number"
                   }
                 },
                 "required": [
@@ -2191,7 +2442,7 @@
           "unit": ""
         },
         {
-          "doc": "quarter_point: Barsoum 1/4-point mid-edge node shift on 3D P2 elements meeting open conductor sheet perimeter edges",
+          "doc": "quarter_point: Barsoum 1/4-point mid-edge node shift on P2 elements meeting open conductor sheet tips/rim edges",
           "kind": {
             "default": "none",
             "options": [
@@ -2332,6 +2583,42 @@
       ]
     },
     {
+      "dims": "two",
+      "doc": "Axisymmetric electrostatics in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure): 1/r d/dr(r eps dV/dr) + d/dz(eps dV/dz) = -rho_v.",
+      "kind": "axisymmetric_electrostatic",
+      "name": "Electrostatics, axisymmetric",
+      "params": [
+        {
+          "doc": "quarter_point: Barsoum 1/4-point mid-edge node shift on P2 elements meeting open conductor sheet tips/rim edges",
+          "kind": {
+            "default": "none",
+            "options": [
+              "none",
+              "quarter_point"
+            ],
+            "type": "choice"
+          },
+          "label": "Singular edge enrichment",
+          "name": "singular_edges",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "operating frequency for AC quasi-static dielectric loss (G and Q_diel; 0 for DC)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Operating frequency",
+          "name": "freq",
+          "required": false,
+          "unit": "Hz"
+        }
+      ]
+    },
+    {
       "dims": "both",
       "doc": "Steady Ohmic current flow and Joule heating: -div(sigma(T) grad V) = 0.",
       "kind": "conduction",
@@ -2339,15 +2626,109 @@
       "params": []
     },
     {
-      "dims": "both",
-      "doc": "Temperature for fixed temperatures, fluxes, convection and sources: div(k grad T) + Q = 0.",
-      "kind": "heat_stationary",
-      "name": "Heat transfer, stationary",
+      "dims": "two",
+      "doc": "Axisymmetric steady Ohmic current flow and Joule heating in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure).",
+      "kind": "axisymmetric_conduction",
+      "name": "Steady electrical conduction, axisymmetric",
       "params": []
     },
     {
       "dims": "both",
-      "doc": "Temperature in time from an initial field: rho Cp dT/dt = div(k grad T) + Q.",
+      "doc": "Temperature for fixed temperatures, fluxes, convection, Pennes perfusion and sources: -div(k grad T) + w_b (T - T_blood) = Q.",
+      "kind": "heat_stationary",
+      "name": "Heat transfer, stationary",
+      "params": [
+        {
+          "doc": "default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Blood perfusion coefficient",
+          "name": "w_b",
+          "required": false,
+          "unit": "W/(m^3 K)"
+        },
+        {
+          "doc": "alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Blood perfusion coefficient (alias)",
+          "name": "perfusion",
+          "required": false,
+          "unit": "W/(m^3 K)"
+        },
+        {
+          "doc": "arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+          "kind": {
+            "default": 310.15,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Blood reference temperature",
+          "name": "t_blood",
+          "required": false,
+          "unit": "K"
+        }
+      ]
+    },
+    {
+      "dims": "two",
+      "doc": "Axisymmetric stationary heat transfer in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure) with optional Pennes bioheat perfusion.",
+      "kind": "axisymmetric_heat_stationary",
+      "name": "Heat transfer, stationary axisymmetric",
+      "params": [
+        {
+          "doc": "default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Blood perfusion coefficient",
+          "name": "w_b",
+          "required": false,
+          "unit": "W/(m^3 K)"
+        },
+        {
+          "doc": "alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Blood perfusion coefficient (alias)",
+          "name": "perfusion",
+          "required": false,
+          "unit": "W/(m^3 K)"
+        },
+        {
+          "doc": "arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+          "kind": {
+            "default": 310.15,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Blood reference temperature",
+          "name": "t_blood",
+          "required": false,
+          "unit": "K"
+        }
+      ]
+    },
+    {
+      "dims": "both",
+      "doc": "Temperature in time from an initial field: rho Cp dT/dt = div(k grad T) + Q + w_b (T_blood - T).",
       "kind": "heat_transient",
       "name": "Heat transfer, transient",
       "params": [
@@ -2402,6 +2783,45 @@
           "name": "time_stepper",
           "required": false,
           "unit": ""
+        },
+        {
+          "doc": "default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Blood perfusion coefficient",
+          "name": "w_b",
+          "required": false,
+          "unit": "W/(m^3 K)"
+        },
+        {
+          "doc": "alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Blood perfusion coefficient (alias)",
+          "name": "perfusion",
+          "required": false,
+          "unit": "W/(m^3 K)"
+        },
+        {
+          "doc": "arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+          "kind": {
+            "default": 310.15,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Blood reference temperature",
+          "name": "t_blood",
+          "required": false,
+          "unit": "K"
         }
       ]
     },

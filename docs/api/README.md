@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:16c32fadb10ff5ffdaa0d5c8c3a86a2d` · 129 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:fc6c93721ab4abe1bdf5386cf26cb6e9` · 130 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
@@ -32,7 +32,7 @@ Catalog hash: `b3:16c32fadb10ff5ffdaa0d5c8c3a86a2d` · 129 commands. `nyx api li
 | [`add_rect`](add_rect.md) | edit | Rectangle |
 | [`add_revolve`](add_revolve.md) | edit | Revolve |
 | [`add_rounded_rect`](add_rounded_rect.md) | edit | Rounded rectangle |
-| [`add_sheet`](add_sheet.md) | edit | 2D sheet or conformal slab in 3D |
+| [`add_sheet`](add_sheet.md) | edit | Zero-thickness sheet or conformal slab |
 | [`add_size`](add_size.md) | edit | Mesh size |
 | [`add_sphere`](add_sphere.md) | edit | Sphere |
 | [`add_sweep`](add_sweep.md) | edit | Sweep |
@@ -51,6 +51,7 @@ Catalog hash: `b3:16c32fadb10ff5ffdaa0d5c8c3a86a2d` · 129 commands. `nyx api li
 | [`convergence_check`](convergence_check.md) | expensive | Check mesh convergence |
 | [`describe_material`](describe_material.md) | read | Describe a material |
 | [`describe_physics`](describe_physics.md) | read | Describe a physics |
+| [`driven_sparams`](driven_sparams.md) | read | Read driven port S-parameters and power |
 | [`eme_sweep`](eme_sweep.md) | read | Run an analytical EME sweep |
 | [`evaluate_material`](evaluate_material.md) | read | Evaluate a material at temperature, frequency and wavelength |
 | [`export_results`](export_results.md) | expensive | Write the results to an HDF5 file |
