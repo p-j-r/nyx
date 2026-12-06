@@ -361,8 +361,22 @@ fn lossy_wr90_driven_waveport_s21_attenuation_and_phase() {
     );
     p.materials.default.insert("eps_r".into(), eps_r);
     p.materials.default.insert("eps_r_im".into(), eps_r_im);
-    p.waveports.push(WavePortBc { labels: vec![2], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
-    p.waveports.push(WavePortBc { labels: vec![5], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
+    p.waveports.push(WavePortBc {
+        labels: vec![2],
+        name: "p1".into(),
+        mode: 1,
+        n_eff_guess: None,
+        z0_ohm: None,
+        tem: false,
+    });
+    p.waveports.push(WavePortBc {
+        labels: vec![5],
+        name: "p2".into(),
+        mode: 1,
+        n_eff_guess: None,
+        z0_ohm: None,
+        tem: false,
+    });
 
     let res = solve_problem(&mesh, &p);
     let data = DrivenPortData::of(&res).expect("DrivenPortData emitted");

@@ -204,7 +204,8 @@ fn r32_curved_meshes_are_refused_by_unsupported_non_cavity_kernels() {
     )]);
     let vkey: Vec<u32> = (0..m3.n_points() as u32).collect();
     let ned = Ned3::new(&m3, 1, vkey);
-    let wp = vec![WavePortBc { name: "wp1".into(), labels: vec![2], mode: 1, n_eff_guess: None, z0_ohm: None }];
+    let wp =
+        vec![WavePortBc { name: "wp1".into(), labels: vec![2], mode: 1, n_eff_guess: None, z0_ohm: None, tem: false }];
     let eps3 = vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; m3.n_cells()];
     let mur3 = vec![1.0; m3.n_cells()];
     let err = assemble_waveports_3d(&m3, &ned, &[], &[], &[], &wp, &eps3, &mur3, 8e9, 12e9).unwrap_err();

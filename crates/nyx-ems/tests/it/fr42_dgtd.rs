@@ -233,8 +233,8 @@ fn broadband_s_parameters_match_frequency_domain_driven_across_telecom_band() {
     p_driven.pec = vec![3, 6];
     p_driven.pmc = vec![1, 4];
     p_driven.waveports = vec![
-        WavePortBc { name: "p1".into(), labels: vec![2], mode: 1, n_eff_guess: None, z0_ohm: None },
-        WavePortBc { name: "p2".into(), labels: vec![5], mode: 1, n_eff_guess: None, z0_ohm: None },
+        WavePortBc { name: "p1".into(), labels: vec![2], mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+        WavePortBc { name: "p2".into(), labels: vec![5], mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
     ];
     let res_driven =
         nyx_ems::run(&mesh, &p_driven, &femcore::progress::Progress::new()).expect("driven reference solve");
@@ -516,8 +516,8 @@ fn central_flux_conserves_cavity_energy_and_sheet2d_matches_fresnel_transmission
     p_sh.pec = vec![3, 6];
     p_sh.pmc = vec![1, 4];
     p_sh.waveports = vec![
-        WavePortBc { name: "p1".into(), labels: vec![2], mode: 1, n_eff_guess: None, z0_ohm: None },
-        WavePortBc { name: "p2".into(), labels: vec![5], mode: 1, n_eff_guess: None, z0_ohm: None },
+        WavePortBc { name: "p1".into(), labels: vec![2], mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+        WavePortBc { name: "p2".into(), labels: vec![5], mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
     ];
     let sigma_s = 1.0_f64 / ETA0;
     p_sh.sheet_2d.push(Sheet2dBc {

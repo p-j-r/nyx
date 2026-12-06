@@ -122,8 +122,8 @@ fn ems_driven_hdm_prom_bisection_and_waveport_cutoff_diagnostics() {
         2,
     );
     p_hdm.waveports = vec![
-        WavePortBc { labels: vec![2], name: "wp1".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
-        WavePortBc { labels: vec![5], name: "wp2".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+        WavePortBc { labels: vec![2], name: "wp1".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+        WavePortBc { labels: vec![5], name: "wp2".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
     ];
     let r_hdm = run(&Mesh::from_solver_mesh(&mesh).unwrap(), &p_hdm, &femcore::progress::Progress::new()).unwrap();
     assert_diag(&r_hdm, "ems_driven_hdm");

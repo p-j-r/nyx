@@ -14,16 +14,70 @@
 
 use crate::cavity::{basis3_keyed, safe_curved_jacobian, Ned3};
 use crate::ibc::{build_face_to_cell_3d, sorted3, MU0};
-use crate::modes::{assemble_modes_with_bcs, solve_mode_pairs, EpsCell, C0};
+use crate::modes::{assemble_modes_with_bcs, solve_mode_pairs, EpsCell};
 use crate::problem::{symmetry_facet_flags, LumpedPortBc, Problem, SurfaceImpedanceBc, WavePortBc};
 use femcore::edge::{cell_data, edge_basis, tri_g};
-use femcore::fem::{geometry, quad_rule, CurvedTet};
+use femcore::fem::{
+    assemble_laplace, assemble_laplace_tensor, dirichlet_constraints, geometry, quad_rule, shape, solve_dirichlet,
+    CurvedTet, Geometry,
+};
 use femcore::linalg::csr::{Coo, RCsr};
 use femcore::mesh::SimplexMesh;
+use femcore::optical::{C0, EPS0};
 use femcore::props::CellRef;
 use nyx_physics::Discretisation;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::f64::consts::PI;
+
+pub(crate) const WAVEPORT_COPLANAR_MIN_DOT: f64 = 0.95;
+
+/// Verifies that all waveport facets share a common planar normal within `WAVEPORT_COPLANAR_MIN_DOT`,
+/// returning an actionable diagnostic identifying the failing facet count, worst facet index, centroid,
+/// mean normal, worst facet normal, and tolerance when non-coplanar facets exist.
+pub(crate) fn check_waveport_coplanarity(
+    port_name: &str,
+    n_out: [f64; 3],
+    facet_normals_and_centroids: &[([f64; 3], [f64; 3])],
+) -> Result<(), String> {
+    let total = facet_normals_and_centroids.len();
+    let mut bad_count = 0usize;
+    let mut worst_idx = 0usize;
+    let mut worst_dot = f64::INFINITY;
+    let mut worst_normal = n_out;
+    let mut worst_centroid = [0.0; 3];
+    for (idx, &(n_f, centroid)) in facet_normals_and_centroids.iter().enumerate() {
+        let d = dot3(n_out, n_f);
+        if d < WAVEPORT_COPLANAR_MIN_DOT {
+            bad_count += 1;
+        }
+        if d < worst_dot {
+            worst_dot = d;
+            worst_idx = idx;
+            worst_normal = n_f;
+            worst_centroid = centroid;
+        }
+    }
+    if bad_count > 0 {
+        let max_angle_deg = worst_dot.clamp(-1.0, 1.0).acos().to_degrees();
+        let tol_angle_deg = WAVEPORT_COPLANAR_MIN_DOT.acos().to_degrees();
+        return Err(format!(
+            "waveport '{port_name}' facets are not coplanar: {bad_count}/{total} facet(s) exceed normal tolerance \
+             (min dot = {worst_dot:.4}, max deviation = {max_angle_deg:.2} deg > tol {tol_angle_deg:.2} deg \
+             [dot >= {WAVEPORT_COPLANAR_MIN_DOT:.2}]); mean normal = [{:.4}, {:.4}, {:.4}], worst facet #{worst_idx} \
+             at [{:.6e}, {:.6e}, {:.6e}] m has normal [{:.4}, {:.4}, {:.4}]",
+            n_out[0],
+            n_out[1],
+            n_out[2],
+            worst_centroid[0],
+            worst_centroid[1],
+            worst_centroid[2],
+            worst_normal[0],
+            worst_normal[1],
+            worst_normal[2],
+        ));
+    }
+    Ok(())
+}
 
 #[inline]
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -99,6 +153,20 @@ pub struct AssembledWavePort {
     pub eigen_residuals: Vec<f64>,
     /// Structured waveport diagnostics (e.g. mode overlap drop, below-cutoff dispersion warnings).
     pub warnings: Vec<nyx_physics::DiagnosticWarning>,
+    /// True when solved via 2D electrostatic Laplace TEM (`bc.tem == true`).
+    pub is_tem: bool,
+    /// Characteristic impedance $Z_0 = \sqrt{L'/C'}$ computed from the 2D electrostatic Laplace TEM solve, if `is_tem`.
+    pub z0_tem_ohm: Option<f64>,
+    /// TEM per-unit-length capacitance $C'$ (F/m), if `is_tem`.
+    pub tem_c_per_m: Option<f64>,
+    /// TEM per-unit-length inductance $L'$ (H/m), if `is_tem`.
+    pub tem_l_per_m: Option<f64>,
+    /// Number of disjoint 2D conductor boundary components detected on the port cross-section.
+    pub conductor_loops: usize,
+    /// Midband modal effective refractive index $n_{\text{eff}} = \beta(f_{\text{mid}}) / k_0$.
+    pub n_eff_mid: f64,
+    /// Midband modal wave impedance $Z_{\text{wave}} = \omega \mu_0 / \beta$ (Ohm).
+    pub z_wave_mid_ohm: f64,
 }
 
 impl AssembledWavePort {
@@ -873,6 +941,317 @@ fn mode_overlap(e1: &[Vec<[f64; 3]>], e2: &[Vec<[f64; 3]>], mu_r_2d: &[f64], tri
     acc
 }
 
+/// 2D electrostatic Laplace TEM mode solution on a waveport cross-section with $\ge 2$ disjoint
+/// conductor boundary components.
+#[derive(Clone, Debug)]
+pub(crate) struct TemPortMode2d {
+    pub phi: Vec<f64>,
+    pub norm: f64,
+    pub order: usize,
+    pub n_eff: f64,
+    pub z0_ohm: f64,
+    pub c_per_m: f64,
+    pub l_per_m: f64,
+    pub residual: f64,
+}
+
+impl TemPortMode2d {
+    /// Evaluates the power-normalized transverse TEM electric field
+    /// $\hat{\mathbf{e}}_t = -\nabla_t \phi / \|\nabla_t \phi\|_{\mu_r^{-1}}$
+    /// at barycentric point `lam` inside 2D triangle `cell`.
+    #[inline]
+    pub fn eval_e_2d(
+        &self,
+        mesh_2d: &SimplexMesh,
+        geo_2d: &Geometry,
+        cell: usize,
+        lam: &[f64],
+        dofs_buf: &mut Vec<usize>,
+    ) -> [f64; 2] {
+        mesh_2d.cell_dofs(cell, self.order, dofs_buf);
+        let (_, dn) = shape(lam, self.order);
+        let nloc = dofs_buf.len();
+        let mut grad_phi = [0.0; 2];
+        for a in 0..nloc {
+            let coef = self.phi[dofs_buf[a]];
+            for b in 0..3 {
+                let dnab = dn[a * 3 + b];
+                let gbase = cell * 6 + b * 2;
+                grad_phi[0] += coef * dnab * geo_2d.g[gbase];
+                grad_phi[1] += coef * dnab * geo_2d.g[gbase + 1];
+            }
+        }
+        [-grad_phi[0] / self.norm, -grad_phi[1] / self.norm]
+    }
+}
+
+/// Partitions 1D conductor boundary facets (`label == 1` PEC or `label >= 3` IBC; ignoring PMC `label == 2`)
+/// into connected components, ordered deterministically with Component `0` as the reference ground conductor
+/// (largest 2D bounding-box span) and Components `1..` as interior/signal conductors sorted by distance from
+/// the 2D port centroid.
+pub(crate) fn conductor_components_2d(mesh_2d: &SimplexMesh) -> Vec<Vec<usize>> {
+    let nf = mesh_2d.n_facets();
+    let mut cond_facets = Vec::new();
+    let mut vert_to_facets: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for fi in 0..nf {
+        let lbl = mesh_2d.facet_labels[fi];
+        if lbl != 1 && lbl < 3 {
+            continue;
+        }
+        let fv = mesh_2d.facet(fi);
+        if fv.len() < 2 {
+            continue;
+        }
+        cond_facets.push(fi);
+        vert_to_facets.entry(fv[0]).or_default().push(fi);
+        vert_to_facets.entry(fv[1]).or_default().push(fi);
+    }
+    if cond_facets.is_empty() {
+        return Vec::new();
+    }
+
+    let mut visited = vec![false; nf];
+    let mut comps_raw: Vec<Vec<usize>> = Vec::new();
+    for &start_fi in &cond_facets {
+        if visited[start_fi] {
+            continue;
+        }
+        visited[start_fi] = true;
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
+        q.push_back(start_fi);
+        while let Some(fi) = q.pop_front() {
+            comp.push(fi);
+            let fv = mesh_2d.facet(fi);
+            for &v in fv {
+                if let Some(nbrs) = vert_to_facets.get(&v) {
+                    for &nfi in nbrs {
+                        if !visited[nfi] {
+                            visited[nfi] = true;
+                            q.push_back(nfi);
+                        }
+                    }
+                }
+            }
+        }
+        comp.sort_unstable();
+        comps_raw.push(comp);
+    }
+
+    // Area-weighted centroid and bounding span of the whole 2D port mesh
+    let mut port_u_acc = 0.0;
+    let mut port_v_acc = 0.0;
+    let mut port_area = 0.0;
+    let mut p_u_min = f64::INFINITY;
+    let mut p_u_max = f64::NEG_INFINITY;
+    let mut p_v_min = f64::INFINITY;
+    let mut p_v_max = f64::NEG_INFINITY;
+    for c in 0..mesh_2d.n_cells() {
+        let cv = mesh_2d.cell(c);
+        let p0 = mesh_2d.point(cv[0] as usize);
+        let p1 = mesh_2d.point(cv[1] as usize);
+        let p2 = mesh_2d.point(cv[2] as usize);
+        let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+        port_area += area;
+        port_u_acc += area * (p0[0] + p1[0] + p2[0]) / 3.0;
+        port_v_acc += area * (p0[1] + p1[1] + p2[1]) / 3.0;
+        for p in [p0, p1, p2] {
+            p_u_min = p_u_min.min(p[0]);
+            p_u_max = p_u_max.max(p[0]);
+            p_v_min = p_v_min.min(p[1]);
+            p_v_max = p_v_max.max(p[1]);
+        }
+    }
+    let u_port = if port_area > 0.0 { port_u_acc / port_area } else { 0.0 };
+    let v_port = if port_area > 0.0 { port_v_acc / port_area } else { 0.0 };
+    let port_span = (p_u_max - p_u_min).hypot(p_v_max - p_v_min).max(1e-12);
+
+    struct CompMeta {
+        facets: Vec<usize>,
+        diag: f64,
+        u_c: f64,
+        v_c: f64,
+        min_v: u32,
+        dist_port: f64,
+    }
+
+    let mut metas: Vec<CompMeta> = comps_raw
+        .into_iter()
+        .map(|facets| {
+            let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut len_sum, mut u_w, mut v_w) = (0.0, 0.0, 0.0);
+            let mut min_v = u32::MAX;
+            for &fi in &facets {
+                let fv = mesh_2d.facet(fi);
+                let pa = mesh_2d.point(fv[0] as usize);
+                let pb = mesh_2d.point(fv[1] as usize);
+                min_v = min_v.min(fv[0]).min(fv[1]);
+                for p in [pa, pb] {
+                    u_min = u_min.min(p[0]);
+                    u_max = u_max.max(p[0]);
+                    v_min = v_min.min(p[1]);
+                    v_max = v_max.max(p[1]);
+                }
+                let seg_len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+                len_sum += seg_len;
+                u_w += seg_len * 0.5 * (pa[0] + pb[0]);
+                v_w += seg_len * 0.5 * (pa[1] + pb[1]);
+            }
+            let diag = (u_max - u_min).hypot(v_max - v_min);
+            let u_c = if len_sum > 0.0 { u_w / len_sum } else { 0.5 * (u_min + u_max) };
+            let v_c = if len_sum > 0.0 { v_w / len_sum } else { 0.5 * (v_min + v_max) };
+            let dist_port = (u_c - u_port).hypot(v_c - v_port);
+            CompMeta { facets, diag, u_c, v_c, min_v, dist_port }
+        })
+        .collect();
+
+    let tie_tol = 1e-9 * port_span;
+    let quant = |x: f64| -> i64 { (x / tie_tol).round() as i64 };
+    // Reference ground: largest bounding-box diagonal; break near-ties by smaller v_c, u_c, min_v.
+    let ground_idx = metas
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (-quant(a.diag))
+                .cmp(&(-quant(b.diag)))
+                .then_with(|| quant(a.v_c).cmp(&quant(b.v_c)))
+                .then_with(|| quant(a.u_c).cmp(&quant(b.u_c)))
+                .then_with(|| a.min_v.cmp(&b.min_v))
+        })
+        .map_or(0, |(i, _)| i);
+
+    let ground = metas.swap_remove(ground_idx);
+    metas.sort_by(|a, b| {
+        quant(a.dist_port)
+            .cmp(&quant(b.dist_port))
+            .then_with(|| quant(a.diag).cmp(&quant(b.diag)))
+            .then_with(|| quant(a.u_c).cmp(&quant(b.u_c)))
+            .then_with(|| quant(a.v_c).cmp(&quant(b.v_c)))
+            .then_with(|| a.min_v.cmp(&b.min_v))
+    });
+
+    let mut ordered = Vec::with_capacity(1 + metas.len());
+    ordered.push(ground.facets);
+    for m in metas {
+        ordered.push(m.facets);
+    }
+    ordered
+}
+
+#[inline]
+fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn free_dirichlet_rel_residual(k: &RCsr, u: &[f64], fixed: &[usize], vals: &[f64]) -> f64 {
+    let n = u.len();
+    let mut is_fixed = vec![false; n];
+    for &i in fixed {
+        is_fixed[i] = true;
+    }
+    let mut u_dir = vec![0.0; n];
+    for (&i, &v) in fixed.iter().zip(vals) {
+        u_dir[i] = v;
+    }
+    let ku = k.matvec(u);
+    let kd = k.matvec(&u_dir);
+    let mut r2 = 0.0;
+    let mut b2 = 0.0;
+    for i in 0..n {
+        if !is_fixed[i] {
+            r2 += ku[i] * ku[i];
+            b2 += kd[i] * kd[i];
+        }
+    }
+    r2.sqrt() / b2.sqrt().max(1e-30)
+}
+
+/// Solves the 2D electrostatic Laplace TEM mode between disjoint conductor components on `mesh_2d`,
+/// returning normalized field potential `phi`, effective index `n_eff`, characteristic impedance
+/// `Z_0 = sqrt(L'/C')`, `C'`, and `L'`.
+pub(crate) fn solve_tem_port_mode_2d(
+    port_name: &str,
+    mesh_2d: &SimplexMesh,
+    eps_2d: &[EpsCell],
+    mur_2d: &[f64],
+    order: usize,
+    mode_idx: usize,
+) -> Result<TemPortMode2d, String> {
+    let comps = conductor_components_2d(mesh_2d);
+    let conductor_loops = comps.len();
+    if conductor_loops < 2 {
+        return Err(format!(
+            "waveport '{port_name}' with tem=true requires at least 2 disjoint conductor boundary components \
+             on the 2D port cross-section, found {conductor_loops} (hollow single-conductor waveguides have no \
+             TEM mode; set tem=false)"
+        ));
+    }
+    let max_tem_modes = conductor_loops - 1;
+    if mode_idx == 0 || mode_idx > max_tem_modes {
+        return Err(format!(
+            "waveport '{port_name}' with tem=true requested mode {mode_idx}, but {conductor_loops} disjoint \
+             conductor components support at most {max_tem_modes} TEM mode(s)"
+        ));
+    }
+
+    let mut tem_labels = mesh_2d.facet_labels.clone();
+    for (ci, comp) in comps.iter().enumerate() {
+        let tag = if ci == mode_idx { 101 } else { 100 };
+        for &fi in comp {
+            tem_labels[fi] = tag;
+        }
+    }
+    let tem_mesh = SimplexMesh::new(
+        2,
+        mesh_2d.points.clone(),
+        mesh_2d.cells.clone(),
+        mesh_2d.cell_labels.clone(),
+        mesh_2d.facets.clone(),
+        tem_labels,
+    );
+    let dir_map = BTreeMap::from([(100, 0.0_f64), (101, 1.0_f64)]);
+    let (fixed, vals) = dirichlet_constraints(&tem_mesh, &dir_map, order);
+    let n_dofs = tem_mesh.n_dofs(order);
+    let rhs_zero = vec![0.0; n_dofs];
+
+    let eps_tensors: Vec<[[f64; 3]; 3]> =
+        eps_2d.iter().map(|e| [[e.xx, e.xy, 0.0], [e.xy, e.yy, 0.0], [0.0, 0.0, e.zz]]).collect();
+    let k_eps = assemble_laplace_tensor(&tem_mesh, order, &eps_tensors);
+    let phi = solve_dirichlet(&k_eps, &rhs_zero, &fixed, &vals)?;
+    let res_eps = free_dirichlet_rel_residual(&k_eps, &phi, &fixed, &vals);
+    let w_eps = dot_slice(&phi, &k_eps.matvec(&phi));
+    if !(w_eps > 0.0 && w_eps.is_finite()) {
+        return Err(format!(
+            "waveport '{port_name}' TEM Laplace solve yielded non-positive dielectric energy ({w_eps:.3e})"
+        ));
+    }
+    let c_per_m = EPS0 * w_eps;
+
+    let inv_mur: Vec<f64> = mur_2d.iter().map(|&m| 1.0 / m.max(1e-30)).collect();
+    let k_vac = assemble_laplace(&tem_mesh, order, &inv_mur);
+    let phi0 = solve_dirichlet(&k_vac, &rhs_zero, &fixed, &vals)?;
+    let res_vac = free_dirichlet_rel_residual(&k_vac, &phi0, &fixed, &vals);
+    let w_vac = dot_slice(&phi0, &k_vac.matvec(&phi0));
+    if !(w_vac > 0.0 && w_vac.is_finite()) {
+        return Err(format!(
+            "waveport '{port_name}' TEM reference Laplace solve yielded non-positive magnetic energy ({w_vac:.3e})"
+        ));
+    }
+    let l_per_m = MU0 / w_vac;
+
+    let n_eff = C0 * (l_per_m * c_per_m).sqrt();
+    let z0_ohm = (l_per_m / c_per_m).sqrt();
+    let norm_sq = dot_slice(&phi, &k_vac.matvec(&phi));
+    if !(norm_sq > 0.0 && norm_sq.is_finite()) {
+        return Err(format!("waveport '{port_name}' TEM mode has zero gradient energy (degenerate port potential)"));
+    }
+    let norm = norm_sq.sqrt();
+    let residual = res_eps.max(res_vac);
+
+    Ok(TemPortMode2d { phi, norm, order, n_eff, z0_ohm, c_per_m, l_per_m, residual })
+}
+
 /// Assembles all 3D `waveport` boundary conditions by extracting the 2D boundary mesh on each waveport plane
 /// and solving the 2D waveguide mode problem (`nyx_ems::modes`) with smooth phase alignment across anchor frequencies.
 #[allow(clippy::too_many_arguments)]
@@ -1023,11 +1402,19 @@ pub(crate) fn assemble_waveports_3d_ref(
             return Err(format!("waveport '{}' triangles have zero normal", bc.name));
         }
         let n_out = [n_acc[0] / nl, n_acc[1] / nl, n_acc[2] / nl];
-        for (_, _, n_tri, _, _, _) in &tri_evals {
-            if dot3(n_out, *n_tri) < 0.95 {
-                return Err(format!("waveport '{}' facets are not coplanar", bc.name));
-            }
-        }
+        let facet_geom: Vec<([f64; 3], [f64; 3])> = port_tris
+            .iter()
+            .zip(&tri_evals)
+            .map(|(&tri, eval)| {
+                let p0 = pt3(mesh, tri[0]);
+                let p1 = pt3(mesh, tri[1]);
+                let p2 = pt3(mesh, tri[2]);
+                let centroid =
+                    [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
+                (eval.2, centroid)
+            })
+            .collect();
+        check_waveport_coplanarity(&bc.name, n_out, &facet_geom)?;
 
         let (u_hat, v_hat) = canonical_plane_axes(n_out);
 
@@ -1120,160 +1507,260 @@ pub(crate) fn assemble_waveports_3d_ref(
             }
         }
 
-        let n_max =
-            eps_2d.iter().zip(&mur_2d).map(|(e, &m)| ((e.xx.max(e.yy)) * m).max(1.0).sqrt()).fold(1.0_f64, f64::max);
-        let (n_search, k_ask) = if let Some(ng) = bc.n_eff_guess {
-            (ng, (bc.mode + 6).max(8))
+        let conductor_loops = conductor_components_2d(&mesh_2d).len();
+        let mut warnings = Vec::new();
+        let (
+            ref_e_field,
+            beta2_poly,
+            min_mode_overlap,
+            max_eigen_residual,
+            eigen_residuals,
+            is_tem,
+            z0_tem_ohm,
+            tem_c_per_m,
+            tem_l_per_m,
+            n_eff_mid,
+            z_wave_mid_ohm,
+        ) = if bc.tem {
+            let tem = solve_tem_port_mode_2d(&bc.name, &mesh_2d, &eps_2d, &mur_2d, order, bc.mode)?;
+            let geo_2d = geometry(&mesh_2d);
+            let quad2 = quad_rule(2, 4);
+            let mut dofs_buf = Vec::new();
+            let mut e_field = Vec::with_capacity(nc_2d);
+            let mut norm2_acc = 0.0;
+            for c_idx in 0..nc_2d {
+                let imu = 1.0 / mur_2d[c_idx];
+                let mut cell_q = Vec::with_capacity(quad2.w.len());
+                for (q, l2) in quad2.lam.iter().enumerate() {
+                    let e2 = tem.eval_e_2d(&mesh_2d, &geo_2d, c_idx, l2, &mut dofs_buf);
+                    let e3 = [
+                        e2[0] * u_hat[0] + e2[1] * v_hat[0],
+                        e2[0] * u_hat[1] + e2[1] * v_hat[1],
+                        e2[0] * u_hat[2] + e2[1] * v_hat[2],
+                    ];
+                    norm2_acc += tri_weights[c_idx][q] * imu * dot3(e3, e3);
+                    cell_q.push(e3);
+                }
+                e_field.push(cell_q);
+            }
+            if norm2_acc > 0.0 {
+                let inv_norm = 1.0 / norm2_acc.sqrt();
+                for cq in &mut e_field {
+                    for v in cq {
+                        v[0] *= inv_norm;
+                        v[1] *= inv_norm;
+                        v[2] *= inv_norm;
+                    }
+                }
+            }
+            let omega_mid = (2.0 * PI * f_mid).max(1e-30);
+            let beta_mid = (omega_mid * tem.n_eff / C0).max(1e-30);
+            let z_wave_mid = (omega_mid * MU0 / beta_mid).max(1e-12);
+            (
+                e_field,
+                [0.0, tem.n_eff * tem.n_eff, 0.0],
+                1.0,
+                tem.residual,
+                vec![tem.residual],
+                true,
+                Some(tem.z0_ohm),
+                Some(tem.c_per_m),
+                Some(tem.l_per_m),
+                tem.n_eff,
+                z_wave_mid,
+            )
         } else {
-            (1.02 * n_max, (bc.mode + 3).max(4))
-        };
+            let n_max = eps_2d
+                .iter()
+                .zip(&mur_2d)
+                .map(|(e, &m)| ((e.xx.max(e.yy)) * m).max(1.0).sqrt())
+                .fold(1.0_f64, f64::max);
+            let (n_search, k_ask) = if let Some(ng) = bc.n_eff_guess {
+                (ng, (bc.mode + 6).max(8))
+            } else {
+                (1.02 * n_max, (bc.mode + 3).max(4))
+            };
 
-        let solve_2d_at = |freq: f64| -> Result<Vec<(f64, Vec<Vec<[f64; 3]>>, f64)>, String> {
-            let asm2 = assemble_modes_with_bcs(&mesh_2d, freq, &eps_2d, &mur_2d, order, &[1], &ibc_2d, &[2])?;
-            let k_actual = k_ask.min(asm2.free.len().saturating_sub(2)).max(1);
-            let modes = solve_mode_pairs(&asm2, n_search, false, k_actual)?;
-            if modes.neff.is_empty() {
-                return Err(format!("waveport '{}': no 2D guided modes converged at {:.4} GHz", bc.name, freq / 1e9));
-            }
-            let k0 = 2.0 * PI * freq / C0;
-            let mut candidates: Vec<(f64, f64, Vec<Vec<[f64; 3]>>, f64)> = Vec::with_capacity(modes.neff.len());
-            for (m_i, &(n_re, n_im)) in modes.neff.iter().enumerate() {
-                let beta2 = if n_re > 0.0 { (n_re * k0).powi(2) } else { -(n_im * k0).powi(2) };
-                let (e_field, score) = evaluate_and_normalize_2d_mode(
-                    &mesh_2d,
-                    order,
-                    &modes.et[m_i],
-                    u_hat,
-                    v_hat,
-                    &mur_2d,
-                    &tri_weights,
-                );
-                let res = modes.residuals.get(m_i).copied().unwrap_or(0.0);
-                candidates.push((beta2, score, e_field, res));
-            }
-            if let Some(ng) = bc.n_eff_guess {
-                // Sort propagating modes (beta^2 > 0) by |n_eff - n_eff_guess| ascending, breaking ties by orientation score
-                candidates.sort_by(|a, b| match (a.0 > 0.0, b.0 > 0.0) {
-                    (true, false) => std::cmp::Ordering::Less,
-                    (false, true) => std::cmp::Ordering::Greater,
-                    (true, true) => {
-                        let da = (a.0.sqrt() / k0 - ng).abs();
-                        let db = (b.0.sqrt() / k0 - ng).abs();
-                        if (da - db).abs() > 1e-6 * ng.max(1.0) {
-                            da.total_cmp(&db)
+            let solve_2d_at = |freq: f64| -> Result<Vec<(f64, Vec<Vec<[f64; 3]>>, f64)>, String> {
+                let asm2 = assemble_modes_with_bcs(&mesh_2d, freq, &eps_2d, &mur_2d, order, &[1], &ibc_2d, &[2])?;
+                let k_actual = k_ask.min(asm2.free.len().saturating_sub(2)).max(1);
+                let modes = solve_mode_pairs(&asm2, n_search, false, k_actual)?;
+                if modes.neff.is_empty() {
+                    return Err(format!(
+                        "waveport '{}': no 2D guided modes converged at {:.4} GHz",
+                        bc.name,
+                        freq / 1e9
+                    ));
+                }
+                let k0 = 2.0 * PI * freq / C0;
+                let mut candidates: Vec<(f64, f64, Vec<Vec<[f64; 3]>>, f64)> = Vec::with_capacity(modes.neff.len());
+                for (m_i, &(n_re, n_im)) in modes.neff.iter().enumerate() {
+                    let beta2 = if n_re > 0.0 { (n_re * k0).powi(2) } else { -(n_im * k0).powi(2) };
+                    let (e_field, score) = evaluate_and_normalize_2d_mode(
+                        &mesh_2d,
+                        order,
+                        &modes.et[m_i],
+                        u_hat,
+                        v_hat,
+                        &mur_2d,
+                        &tri_weights,
+                    );
+                    let res = modes.residuals.get(m_i).copied().unwrap_or(0.0);
+                    candidates.push((beta2, score, e_field, res));
+                }
+                if let Some(ng) = bc.n_eff_guess {
+                    // Sort propagating modes (beta^2 > 0) by |n_eff - n_eff_guess| ascending, breaking ties by orientation score
+                    candidates.sort_by(|a, b| match (a.0 > 0.0, b.0 > 0.0) {
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        (true, true) => {
+                            let da = (a.0.sqrt() / k0 - ng).abs();
+                            let db = (b.0.sqrt() / k0 - ng).abs();
+                            if (da - db).abs() > 1e-6 * ng.max(1.0) {
+                                da.total_cmp(&db)
+                            } else {
+                                b.1.total_cmp(&a.1)
+                            }
+                        }
+                        (false, false) => b.0.total_cmp(&a.0),
+                    });
+                } else {
+                    // Sort by descending beta^2 (fundamental guided mode first), breaking ties deterministically by orientation score
+                    candidates.sort_by(|a, b| {
+                        let scale = a.0.abs().max(b.0.abs()).max(1.0);
+                        if (a.0 - b.0).abs() > 1e-5 * scale {
+                            b.0.total_cmp(&a.0)
                         } else {
                             b.1.total_cmp(&a.1)
                         }
-                    }
-                    (false, false) => b.0.total_cmp(&a.0),
-                });
-            } else {
-                // Sort by descending beta^2 (fundamental guided mode first), breaking ties deterministically by orientation score
-                candidates.sort_by(|a, b| {
-                    let scale = a.0.abs().max(b.0.abs()).max(1.0);
-                    if (a.0 - b.0).abs() > 1e-5 * scale {
-                        b.0.total_cmp(&a.0)
-                    } else {
-                        b.1.total_cmp(&a.1)
-                    }
-                });
+                    });
+                }
+                Ok(candidates.into_iter().map(|(b2, _, ef, r)| (b2, ef, r)).collect())
+            };
+
+            let mid_modes = solve_2d_at(f_mid)?;
+            if bc.mode > mid_modes.len() {
+                return Err(format!(
+                    "waveport '{}' requested mode {}, but only {} modes were found",
+                    bc.name,
+                    bc.mode,
+                    mid_modes.len()
+                ));
             }
-            Ok(candidates.into_iter().map(|(b2, _, ef, r)| (b2, ef, r)).collect())
-        };
+            let (beta2_mid, ref_e_field, mid_res) = mid_modes[bc.mode - 1].clone();
+            if beta2_mid <= 0.0 {
+                return Err(format!(
+                    "waveport '{}' mode {} is evanescent (below cutoff) at midband {:.4} GHz",
+                    bc.name,
+                    bc.mode,
+                    f_mid / 1e9
+                ));
+            }
 
-        let mid_modes = solve_2d_at(f_mid)?;
-        if bc.mode > mid_modes.len() {
-            return Err(format!(
-                "waveport '{}' requested mode {}, but only {} modes were found",
-                bc.name,
-                bc.mode,
-                mid_modes.len()
-            ));
-        }
-        let (beta2_mid, ref_e_field, mid_res) = mid_modes[bc.mode - 1].clone();
-        if beta2_mid <= 0.0 {
-            return Err(format!(
-                "waveport '{}' mode {} is evanescent (below cutoff) at midband {:.4} GHz",
-                bc.name,
-                bc.mode,
-                f_mid / 1e9
-            ));
-        }
-
-        // Evaluate dispersion at f_min and f_max with phase/mode tracking against ref_e_field
-        let track_beta2_at = |freq: f64| -> Result<(f64, f64, f64), String> {
-            let cands = solve_2d_at(freq)?;
-            let mut best_ov = -1.0_f64;
-            let mut best_b2 = beta2_mid;
-            let mut best_res = mid_res;
-            for (b2, mut ef, r) in cands {
-                let ov = mode_overlap(&ef, &ref_e_field, &mur_2d, &tri_weights);
-                // Enforce smooth phase alignment across anchors: flip sign if inner product < 0
-                if ov < 0.0 {
-                    for cq in &mut ef {
-                        for v in cq {
-                            v[0] = -v[0];
-                            v[1] = -v[1];
-                            v[2] = -v[2];
+            // Evaluate dispersion at f_min and f_max with phase/mode tracking against ref_e_field
+            let track_beta2_at = |freq: f64| -> Result<(f64, f64, f64), String> {
+                let cands = solve_2d_at(freq)?;
+                let mut best_ov = -1.0_f64;
+                let mut best_b2 = beta2_mid;
+                let mut best_res = mid_res;
+                for (b2, mut ef, r) in cands {
+                    let ov = mode_overlap(&ef, &ref_e_field, &mur_2d, &tri_weights);
+                    // Enforce smooth phase alignment across anchors: flip sign if inner product < 0
+                    if ov < 0.0 {
+                        for cq in &mut ef {
+                            for v in cq {
+                                v[0] = -v[0];
+                                v[1] = -v[1];
+                                v[2] = -v[2];
+                            }
                         }
                     }
+                    if ov.abs() > best_ov {
+                        best_ov = ov.abs();
+                        best_b2 = b2;
+                        best_res = r;
+                    }
                 }
-                if ov.abs() > best_ov {
-                    best_ov = ov.abs();
-                    best_b2 = b2;
-                    best_res = r;
-                }
-            }
-            Ok((best_b2, best_ov.max(0.0), best_res))
-        };
+                Ok((best_b2, best_ov.max(0.0), best_res))
+            };
 
-        let mut min_mode_overlap = 1.0_f64;
-        let mut eigen_residuals = vec![mid_res];
-        let beta2_poly = if (f_max - f_min).abs() <= 1e-9 * f_mid {
-            let s_mid = (2.0 * PI * f_mid / C0).powi(2);
-            [0.0, beta2_mid / s_mid.max(1e-300), 0.0]
-        } else {
-            let (b2_min, ov_min, res_min) = track_beta2_at(f_min)?;
-            let (b2_max, ov_max, res_max) = track_beta2_at(f_max)?;
-            min_mode_overlap = ov_min.min(ov_max);
-            eigen_residuals.push(res_min);
-            eigen_residuals.push(res_max);
-            let s0 = (2.0 * PI * f_min / C0).powi(2);
-            let s1 = (2.0 * PI * f_mid / C0).powi(2);
-            let s2 = (2.0 * PI * f_max / C0).powi(2);
-            // 3-point Lagrange quadratic fit of beta^2(s) through (s0, b2_min), (s1, beta2_mid), (s2, b2_max)
-            let l0_denom = (s0 - s1) * (s0 - s2);
-            let l1_denom = (s1 - s0) * (s1 - s2);
-            let l2_denom = (s2 - s0) * (s2 - s1);
-            let w0 = b2_min / l0_denom;
-            let w1 = beta2_mid / l1_denom;
-            let w2 = b2_max / l2_denom;
-            let c2 = w0 + w1 + w2;
-            let c1 = -(w0 * (s1 + s2) + w1 * (s0 + s2) + w2 * (s0 + s1));
-            let c0 = w0 * s1 * s2 + w1 * s0 * s2 + w2 * s0 * s1;
-            [c0, c1, c2]
+            let mut min_mode_overlap = 1.0_f64;
+            let mut eigen_residuals = vec![mid_res];
+            let beta2_poly = if (f_max - f_min).abs() <= 1e-9 * f_mid {
+                let s_mid = (2.0 * PI * f_mid / C0).powi(2);
+                [0.0, beta2_mid / s_mid.max(1e-300), 0.0]
+            } else {
+                let (b2_min, ov_min, res_min) = track_beta2_at(f_min)?;
+                let (b2_max, ov_max, res_max) = track_beta2_at(f_max)?;
+                min_mode_overlap = ov_min.min(ov_max);
+                eigen_residuals.push(res_min);
+                eigen_residuals.push(res_max);
+                let s0 = (2.0 * PI * f_min / C0).powi(2);
+                let s1 = (2.0 * PI * f_mid / C0).powi(2);
+                let s2 = (2.0 * PI * f_max / C0).powi(2);
+                // 3-point Lagrange quadratic fit of beta^2(s) through (s0, b2_min), (s1, beta2_mid), (s2, b2_max)
+                let l0_denom = (s0 - s1) * (s0 - s2);
+                let l1_denom = (s1 - s0) * (s1 - s2);
+                let l2_denom = (s2 - s0) * (s2 - s1);
+                let w0 = b2_min / l0_denom;
+                let w1 = beta2_mid / l1_denom;
+                let w2 = b2_max / l2_denom;
+                let c2 = w0 + w1 + w2;
+                let c1 = -(w0 * (s1 + s2) + w1 * (s0 + s2) + w2 * (s0 + s1));
+                let c0 = w0 * s1 * s2 + w1 * s0 * s2 + w2 * s0 * s1;
+                [c0, c1, c2]
+            };
+            let max_eigen_residual = eigen_residuals.iter().copied().fold(0.0_f64, f64::max);
+            if min_mode_overlap < 0.80 {
+                warnings.push(nyx_physics::DiagnosticWarning {
+                    code: "waveport_mode_overlap_low".into(),
+                    severity: nyx_physics::DiagnosticSeverity::Error,
+                    message: format!(
+                        "waveport '{}' mode {} modal overlap dropped to {:.3} (< 0.80) across sweep endpoints",
+                        bc.name, bc.mode, min_mode_overlap
+                    ),
+                });
+            } else if min_mode_overlap < 0.90 {
+                warnings.push(nyx_physics::DiagnosticWarning {
+                    code: "waveport_mode_overlap_low".into(),
+                    severity: nyx_physics::DiagnosticSeverity::Warning,
+                    message: format!(
+                        "waveport '{}' mode {} modal overlap dropped to {:.3} (< 0.90) across sweep endpoints",
+                        bc.name, bc.mode, min_mode_overlap
+                    ),
+                });
+            }
+            let omega_mid = (2.0 * PI * f_mid).max(1e-30);
+            let k0_mid = (omega_mid / C0).max(1e-30);
+            let beta_mid = beta2_mid.sqrt();
+            let n_eff_mid = beta_mid / k0_mid;
+            let z_wave_mid = (omega_mid * MU0 / beta_mid).max(1e-12);
+            if conductor_loops >= 2 && bc.z0_ohm.is_none() {
+                warnings.push(nyx_physics::DiagnosticWarning {
+                    code: "waveport_tem_available".into(),
+                    severity: nyx_physics::DiagnosticSeverity::Info,
+                    message: format!(
+                        "waveport '{}' cross-section has {conductor_loops} disjoint conductor components and \
+                         defaults z0_ohm to modal wave impedance {z_wave_mid:.2} Ohm (set tem=true to use the \
+                         2D Laplace TEM solver and compute Z_0 = sqrt(L'/C'))",
+                        bc.name
+                    ),
+                });
+            }
+            (
+                ref_e_field,
+                beta2_poly,
+                min_mode_overlap,
+                max_eigen_residual,
+                eigen_residuals,
+                false,
+                None,
+                None,
+                None,
+                n_eff_mid,
+                z_wave_mid,
+            )
         };
-        let max_eigen_residual = eigen_residuals.iter().copied().fold(0.0_f64, f64::max);
-        let mut warnings = Vec::new();
-        if min_mode_overlap < 0.80 {
-            warnings.push(nyx_physics::DiagnosticWarning {
-                code: "waveport_mode_overlap_low".into(),
-                severity: nyx_physics::DiagnosticSeverity::Error,
-                message: format!(
-                    "waveport '{}' mode {} modal overlap dropped to {:.3} (< 0.80) across sweep endpoints",
-                    bc.name, bc.mode, min_mode_overlap
-                ),
-            });
-        } else if min_mode_overlap < 0.90 {
-            warnings.push(nyx_physics::DiagnosticWarning {
-                code: "waveport_mode_overlap_low".into(),
-                severity: nyx_physics::DiagnosticSeverity::Warning,
-                message: format!(
-                    "waveport '{}' mode {} modal overlap dropped to {:.3} (< 0.90) across sweep endpoints",
-                    bc.name, bc.mode, min_mode_overlap
-                ),
-            });
-        }
 
         // Assemble 3D waveport boundary matrix W_p and modal vector b_p.
         // For a single-mode face (K = 1), W_1 = M_Gamma. When K > 1 waveports share the same face,
@@ -1321,6 +1808,13 @@ pub(crate) fn assemble_waveports_3d_ref(
             max_eigen_residual,
             eigen_residuals,
             warnings,
+            is_tem,
+            z0_tem_ohm,
+            tem_c_per_m,
+            tem_l_per_m,
+            conductor_loops,
+            n_eff_mid,
+            z_wave_mid_ohm,
         });
     }
 

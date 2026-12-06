@@ -160,10 +160,10 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
     let ex3_3db = Mesh::from_solver_mesh(&mesh3_3db).expect("exchange mesh");
 
     let waveports = vec![
-        WavePortBc { labels: vec![101], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0) },
-        WavePortBc { labels: vec![102], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0) },
-        WavePortBc { labels: vec![103], name: "p3".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0) },
-        WavePortBc { labels: vec![104], name: "p4".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0) },
+        WavePortBc { labels: vec![101], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc { labels: vec![102], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc { labels: vec![103], name: "p3".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc { labels: vec![104], name: "p4".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
     ];
 
     // Solve EME with 6 segments & 5 modes (`TE_{1..5, 0}` guided + box modes) to verify BLAKE3 deduplication (`unique_slices == 1`)
@@ -339,8 +339,15 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
     let ex_step = Mesh::from_solver_mesh(&mesh3_step).unwrap();
 
     let step_wps = vec![
-        WavePortBc { labels: vec![201], name: "in".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0) },
-        WavePortBc { labels: vec![202], name: "out".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0) },
+        WavePortBc { labels: vec![201], name: "in".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            labels: vec![202],
+            name: "out".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+        },
     ];
 
     // Shift n_target = 2.12 keeps all 7 propagating TE_{1..7, 0} modes (4 symmetric + 3 antisymmetric) strictly closer to sigma than lambda = 0!
@@ -440,8 +447,15 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
     let ex_taper = Mesh::from_solver_mesh(&mesh3_taper).unwrap();
 
     let taper_wps = vec![
-        WavePortBc { labels: vec![201], name: "in".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0) },
-        WavePortBc { labels: vec![202], name: "out".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0) },
+        WavePortBc { labels: vec![201], name: "in".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            labels: vec![202],
+            name: "out".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+        },
     ];
 
     let mut p_taper_eme = Problem::new(

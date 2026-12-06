@@ -68,6 +68,7 @@ fn a_valid_problem_still_solves() {
         mode: 1,
         n_eff_guess: Some(1.0),
         z0_ohm: Some(50.0),
+        tem: false,
     });
     assert!(quoted.check_finite().is_ok());
 }
@@ -465,8 +466,22 @@ fn nan_and_infinite_boundary_conditions_are_refused() {
         }
 
         for wp in [
-            WavePortBc { labels: vec![3], name: "wp1".into(), mode: 1, n_eff_guess: Some(bad), z0_ohm: None },
-            WavePortBc { labels: vec![3], name: "wp1".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(bad) },
+            WavePortBc {
+                labels: vec![3],
+                name: "wp1".into(),
+                mode: 1,
+                n_eff_guess: Some(bad),
+                z0_ohm: None,
+                tem: false,
+            },
+            WavePortBc {
+                labels: vec![3],
+                name: "wp1".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: Some(bad),
+                tem: false,
+            },
         ] {
             let mut p = valid_emw_problem();
             p.waveports.push(wp);

@@ -1442,20 +1442,63 @@ fn canonical_port_axes(n_out: [f64; 3], dim: usize) -> ([f64; 3], [f64; 3]) {
     (u_hat, v_hat)
 }
 
-/// Solves a 3D `waveport` modal cross-section using `nyx_ems::modes` (or TEM fallback if all boundaries are PMC),
+/// Solves a 3D `waveport` modal cross-section using `nyx_ems::modes` (or 2D Laplace TEM / uniform fallback),
 /// returning `(DgtdPort, modal_evaluator_triangles)` so every face quadrature point on the port gets its exact
 /// modal $(\hat{\mathbf{e}}_{t,p}(\mathbf{x}_q), \hat{\mathbf{h}}_{t,p}^{\text{in}}(\mathbf{x}_q))$ profile!
 struct SolvedPortProfile {
     port: DgtdPort,
-    /// For 3D ports: `(tri_2d_coords, cell_2d_index)`, 2D mesh, edge coefficients `et`, `order`, and scale `inv_norm`.
+    /// For 3D guided ports: `(mesh_2d, order, ref_et, scale)`.
     mode_2d: Option<(SimplexMesh, usize, Vec<f64>, f64)>,
+    /// For 3D `tem = true` Laplace ports: `(mesh_2d, TemPortMode2d)`.
+    tem_2d: Option<(SimplexMesh, crate::ports::TemPortMode2d)>,
     /// For 2D or uniform TEM ports: constant normalized electric polarization vector `e_const`.
     e_const: [f64; 3],
 }
 
+fn locate_uv_in_mesh_2d(mesh_2d: &SimplexMesh, u: f64, v: f64) -> (usize, [f64; 3]) {
+    let mut best_c = 0usize;
+    let mut best_l = [1.0 / 3.0; 3];
+    let mut best_min_l = f64::NEG_INFINITY;
+    for c_idx in 0..mesh_2d.n_cells() {
+        let cv = mesh_2d.cell(c_idx);
+        let p0 = mesh_2d.point(cv[0] as usize);
+        let p1 = mesh_2d.point(cv[1] as usize);
+        let p2 = mesh_2d.point(cv[2] as usize);
+        let det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        if det.abs() <= 1e-30 {
+            continue;
+        }
+        let l1 = ((u - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (v - p0[1])) / det;
+        let l2 = ((p1[0] - p0[0]) * (v - p0[1]) - (u - p0[0]) * (p1[1] - p0[1])) / det;
+        let l0 = 1.0 - l1 - l2;
+        let min_l = l0.min(l1).min(l2);
+        if min_l > best_min_l {
+            best_min_l = min_l;
+            best_c = c_idx;
+            best_l = [l0.clamp(0.0, 1.0), l1.clamp(0.0, 1.0), l2.clamp(0.0, 1.0)];
+        }
+        if min_l >= -1e-7 {
+            break;
+        }
+    }
+    (best_c, best_l)
+}
+
 impl SolvedPortProfile {
     fn eval_at(&self, x: [f64; 3]) -> ([f64; 3], [f64; 3]) {
-        let e_t = if let Some((ref mesh_2d, order, ref et, scale)) = self.mode_2d {
+        let e_t = if let Some((ref mesh_2d, ref tem)) = self.tem_2d {
+            let u = dot3(x, self.port.u_hat);
+            let v = dot3(x, self.port.v_hat);
+            let geo_2d = geometry(mesh_2d);
+            let (best_c, best_l) = locate_uv_in_mesh_2d(mesh_2d, u, v);
+            let mut dofs_buf = Vec::new();
+            let [eu, ev] = tem.eval_e_2d(mesh_2d, &geo_2d, best_c, &best_l, &mut dofs_buf);
+            [
+                eu * self.port.u_hat[0] + ev * self.port.v_hat[0],
+                eu * self.port.u_hat[1] + ev * self.port.v_hat[1],
+                eu * self.port.u_hat[2] + ev * self.port.v_hat[2],
+            ]
+        } else if let Some((ref mesh_2d, order, ref et, scale)) = self.mode_2d {
             let u = dot3(x, self.port.u_hat);
             let v = dot3(x, self.port.v_hat);
             let geo_2d = geometry(mesh_2d);
@@ -1463,31 +1506,7 @@ impl SolvedPortProfile {
             let nloc_e = if order == 1 { 3 } else { 8 };
             let mut w2 = vec![[0.0; 2]; nloc_e];
             let mut curl2 = vec![0.0; nloc_e];
-            let mut best_c = 0usize;
-            let mut best_l = [1.0 / 3.0; 3];
-            let mut best_min_l = f64::NEG_INFINITY;
-            for c_idx in 0..mesh_2d.n_cells() {
-                let cv = mesh_2d.cell(c_idx);
-                let p0 = mesh_2d.point(cv[0] as usize);
-                let p1 = mesh_2d.point(cv[1] as usize);
-                let p2 = mesh_2d.point(cv[2] as usize);
-                let det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
-                if det.abs() <= 1e-30 {
-                    continue;
-                }
-                let l1 = ((u - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (v - p0[1])) / det;
-                let l2 = ((p1[0] - p0[0]) * (v - p0[1]) - (u - p0[0]) * (p1[1] - p0[1])) / det;
-                let l0 = 1.0 - l1 - l2;
-                let min_l = l0.min(l1).min(l2);
-                if min_l > best_min_l {
-                    best_min_l = min_l;
-                    best_c = c_idx;
-                    best_l = [l0.clamp(0.0, 1.0), l1.clamp(0.0, 1.0), l2.clamp(0.0, 1.0)];
-                }
-                if min_l >= -1e-7 {
-                    break;
-                }
-            }
+            let (best_c, best_l) = locate_uv_in_mesh_2d(mesh_2d, u, v);
             let g2 = tri_g(&geo_2d, best_c);
             edge_basis(&best_l, &g2, &cd_2d.sign[best_c], order, &mut w2, &mut curl2);
             let (mut eu, mut ev) = (0.0, 0.0);
@@ -1524,6 +1543,7 @@ fn build_dgtd_port_profile(
     mode_idx: usize,
     n_eff_guess: Option<f64>,
     z0_override: Option<f64>,
+    is_tem: bool,
     is_lumped: bool,
     lumped_dir: Option<[f64; 3]>,
     cell_eps: &[[[f64; 3]; 3]],
@@ -1626,6 +1646,7 @@ fn build_dgtd_port_profile(
                 is_lumped,
             },
             mode_2d: None,
+            tem_2d: None,
             e_const,
         }
     };
@@ -1757,6 +1778,30 @@ fn build_dgtd_port_profile(
 
     let mesh_2d = SimplexMesh::new(2, points_2d, cells_2d, cell_labels_2d, facets_2d, facet_labels_2d);
     let mode_order = problem.order.clamp(1, 2);
+    if is_tem {
+        let tem = crate::ports::solve_tem_port_mode_2d(name, &mesh_2d, &eps_2d, &mur_2d, mode_order, mode_idx)?;
+        let omega_0 = 2.0 * PI * f0;
+        let beta_0 = (omega_0 * tem.n_eff / C0).max(1e-12);
+        let y0_carrier = beta_0 / (omega_0 * MU0);
+        let beta2_poly = [0.0, tem.n_eff * tem.n_eff, 0.0];
+        let eff_z0_override = z0_override.or(Some(tem.z0_ohm));
+        return Ok(SolvedPortProfile {
+            port: DgtdPort {
+                name: name.to_string(),
+                labels: labels.to_vec(),
+                n_out,
+                u_hat,
+                v_hat,
+                beta2_poly,
+                z0_override: eff_z0_override,
+                y0_carrier,
+                is_lumped: false,
+            },
+            mode_2d: None,
+            tem_2d: Some((mesh_2d, tem)),
+            e_const: [0.0; 3],
+        });
+    }
     let n_max =
         eps_2d.iter().zip(&mur_2d).map(|(e, &m)| ((e.xx.max(e.yy)) * m).max(1.0).sqrt()).fold(1.0_f64, f64::max);
     let (n_search, k_ask) =
@@ -1976,6 +2021,7 @@ fn build_dgtd_port_profile(
             is_lumped: false,
         },
         mode_2d: Some((mesh_2d, mode_order, ref_et, ref_scale)),
+        tem_2d: None,
         e_const: [0.0; 3],
     })
 }
@@ -2339,6 +2385,7 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
             wp.mode,
             wp.n_eff_guess,
             wp.z0_ohm,
+            wp.tem,
             false,
             None,
             &cell_eps_re,
@@ -2356,6 +2403,7 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
             1,
             None,
             Some(lp.z0),
+            false,
             true,
             Some(lp.direction),
             &cell_eps_re,

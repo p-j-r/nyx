@@ -12,6 +12,7 @@ mod backward_modes;
 mod bloch3d;
 mod bragg_stack;
 mod closed_forms;
+mod coax_tem_waveport;
 mod conservation_invariance;
 mod convergence;
 mod curved;

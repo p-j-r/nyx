@@ -926,10 +926,116 @@ fn mesh_3d_physical_interior(
     Ok((g, report, use_structured))
 }
 
+fn layer_has_union_hole(st: &geom::stack::LayerStack) -> bool {
+    use std::collections::{BTreeMap, VecDeque};
+
+    let n_reg = st.overlay.regions.len();
+    if n_reg == 0 {
+        return false;
+    }
+
+    for l in &st.layers {
+        let active: Vec<bool> = (0..n_reg)
+            .map(|c| l.region_of.get(c).copied().flatten().is_some())
+            .collect();
+        if !active.iter().any(|&a| a) {
+            continue;
+        }
+
+        let mut cell_adj = vec![Vec::new(); n_reg];
+        let mut ext_edges = Vec::new();
+        for (ei, e) in st.overlay.edges.iter().enumerate() {
+            let la = e
+                .left
+                .is_some_and(|c| active.get(c as usize).copied().unwrap_or(false));
+            let ra = e
+                .right
+                .is_some_and(|c| active.get(c as usize).copied().unwrap_or(false));
+            if la && ra {
+                let (lc, rc) = (e.left.unwrap() as usize, e.right.unwrap() as usize);
+                if lc != rc {
+                    cell_adj[lc].push(rc);
+                    cell_adj[rc].push(lc);
+                }
+            } else if la ^ ra {
+                ext_edges.push(ei);
+            }
+        }
+
+        let mut cell_vis = vec![false; n_reg];
+        let mut n_cell_comps = 0usize;
+        let mut cq = VecDeque::new();
+        for start in 0..n_reg {
+            if !active[start] || cell_vis[start] {
+                continue;
+            }
+            n_cell_comps += 1;
+            cell_vis[start] = true;
+            cq.push_back(start);
+            while let Some(c) = cq.pop_front() {
+                for &nc in &cell_adj[c] {
+                    if !cell_vis[nc] {
+                        cell_vis[nc] = true;
+                        cq.push_back(nc);
+                    }
+                }
+            }
+        }
+
+        let mut vert_to_ext: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (idx, &ei) in ext_edges.iter().enumerate() {
+            let e = &st.overlay.edges[ei];
+            vert_to_ext.entry(e.v0).or_default().push(idx);
+            if e.v1 != e.v0 {
+                vert_to_ext.entry(e.v1).or_default().push(idx);
+            }
+        }
+        let mut edge_vis = vec![false; ext_edges.len()];
+        let mut n_bnd_comps = 0usize;
+        let mut eq = VecDeque::new();
+        for start in 0..ext_edges.len() {
+            if edge_vis[start] {
+                continue;
+            }
+            n_bnd_comps += 1;
+            edge_vis[start] = true;
+            eq.push_back(start);
+            while let Some(idx) = eq.pop_front() {
+                let e = &st.overlay.edges[ext_edges[idx]];
+                for v in [e.v0, e.v1] {
+                    if let Some(nbrs) = vert_to_ext.get(&v) {
+                        for &n_idx in nbrs {
+                            if !edge_vis[n_idx] {
+                                edge_vis[n_idx] = true;
+                                eq.push_back(n_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if n_bnd_comps > n_cell_comps {
+            return true;
+        }
+    }
+
+    false
+}
+
 pub(crate) fn uses_prismatic_stack_mesher(
     ev: &Evaluated,
     plan: &MeshPlan,
     use_structured: bool,
+) -> bool {
+    uses_prismatic_stack_mesher_with_active(ev, plan, use_structured, None)
+}
+
+fn uses_prismatic_stack_mesher_with_active(
+    ev: &Evaluated,
+    plan: &MeshPlan,
+    use_structured: bool,
+    active_domains: Option<&[String]>,
 ) -> bool {
     let cx = ev.complex();
     if cx.has_sheets() {
@@ -955,13 +1061,37 @@ pub(crate) fn uses_prismatic_stack_mesher(
     {
         return true;
     }
+    if st.overlay.regions.is_empty() {
+        return false;
+    }
+    if active_domains.is_none() && ev.periodic_pairs().is_empty() {
+        // Route non-periodic pure-prismatic stacks with holed/annular faces or z-sandwiched cavities
+        // (such as coaxial lines, through-vias, or hollow bores) through the conformal 2.5D prism-split
+        // mesher so sharp hole rims are never chamfered by the BCC lattice fallback.
+        let has_holed_cap = layer_has_union_hole(st);
+        let has_z_cavity = (0..st.overlay.regions.len()).any(|c| {
+            let mut saw_solid_below = false;
+            let mut saw_void_after_solid = false;
+            for l in &st.layers {
+                if l.region_of.get(c).copied().flatten().is_some() {
+                    if saw_void_after_solid {
+                        return true;
+                    }
+                    saw_solid_below = true;
+                } else if saw_solid_below {
+                    saw_void_after_solid = true;
+                }
+            }
+            false
+        });
+        if has_holed_cap || has_z_cavity {
+            return true;
+        }
+    }
     // Route Z-axis planar layered stacks (`Cap | Lateral` only, full overlay present, no lateral periodic
     // walls on `Simple` meshes) to the graded prismatic slab mesher when either an active Z-slab is thin
     // (`< 0.5 * opts.h`) or a region `SizeRule` sets `min_layers > 0` or `h < 0.5 * opts.h`.
-    if !matches!(plan.mesher, Mesher::Simple)
-        || st.axis != geom::model::Axis::Z
-        || st.overlay.regions.is_empty()
-    {
+    if !matches!(plan.mesher, Mesher::Simple) || st.axis != geom::model::Axis::Z {
         return false;
     }
     let has_lateral_periodic = ev
@@ -1029,7 +1159,7 @@ fn mesh_3d_plan_native(
     active_domains: Option<&[String]>,
 ) -> Result<NativeRawTuple, String> {
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
-    if uses_prismatic_stack_mesher(&ev, plan, use_structured) {
+    if uses_prismatic_stack_mesher_with_active(&ev, plan, use_structured, active_domains) {
         return sheet3d::mesh_sheet_stack_3d_native(ev, plan, waves);
     }
     let (g, report, use_structured) = mesh_3d_physical_interior(ev, plan, waves, active_domains)?;
