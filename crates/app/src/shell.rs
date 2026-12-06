@@ -2120,10 +2120,6 @@ impl App {
                 )
                 .show(ui, |ui| self.sheet_script(ui));
         } else {
-            // the script is a dock on the right, beside the workflow page, not a sheet over it (ADR 124)
-            if self.nys.open && matches!(self.shell.page, Page::Workflow(_)) {
-                self.script_dock(ui);
-            }
             match self.shell.page.clone() {
                 Page::Dashboard => self.dashboard_ui(ui),
                 Page::Workflow(id) => self.workflow_ui(ui, &id),
@@ -2415,12 +2411,16 @@ impl App {
             let mut open_recent = None;
             let gap = ui.spacing().item_spacing.x;
             let font_btn = egui::TextStyle::Button.resolve(ui.style());
-            let settings_w = ui
-                .painter()
-                .layout_no_wrap("Settings".into(), font_btn.clone(), theme::text(&ctx))
-                .size()
-                .x
-                + 28.0;
+            let compact_lbl = self.shell.settings().compact_labels;
+            let settings_w = if compact_lbl {
+                32.0
+            } else {
+                ui.painter()
+                    .layout_no_wrap("Settings".into(), font_btn.clone(), theme::text(&ctx))
+                    .size()
+                    .x
+                    + 46.0
+            };
             let feedback_w = ui
                 .painter()
                 .layout_no_wrap("Feedback".into(), font_btn.clone(), theme::text(&ctx))
@@ -2761,9 +2761,18 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                if ui
-                    .add(egui::Button::new("Settings").min_size(Vec2::new(0.0, 32.0)))
-                    .clicked()
+                if crate::kit::action_button(
+                    ui,
+                    &crate::commands::CMD_SETTINGS,
+                    crate::kit::ActionOpts {
+                        show_label: !compact_lbl,
+                        selected: self.shell.page == Page::Settings,
+                        group: "topbar",
+                        min_height: Some(32.0),
+                        ..Default::default()
+                    },
+                )
+                .activated
                 {
                     self.flush();
                     if self.shell.page != Page::Settings {
