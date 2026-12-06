@@ -1806,5 +1806,6 @@ pub fn run_prepared(
         }
     }
     result.log.extend(progress.log().into_iter().skip(first_line));
+    diag::maybe_warn_fewer_modes(problem, &mut result);
     Ok(result)
 }

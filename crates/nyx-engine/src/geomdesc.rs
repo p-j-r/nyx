@@ -424,6 +424,12 @@ pub fn schema(d: &OpDesc) -> Value {
         let mut s = ty_schema(f.ty);
         if let Value::Object(o) = &mut s {
             o.insert("title".into(), json!(f.doc));
+            if f.name == "min_layers" {
+                o.insert(
+                    "description".into(),
+                    json!("a dimensionless layer count (>= 1) or an expression over the model parameters"),
+                );
+            }
             if f.required && matches!(f.ty, Ty::Rings(_)) {
                 o.insert("minItems".into(), json!(1));
             }

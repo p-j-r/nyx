@@ -760,7 +760,7 @@ pub(crate) fn looks_like_bare_boundary_name(s: &str, dim: u8) -> bool {
     }
     if dim == 3 {
         if let Some((_, side)) = s.split_once('.') {
-            if matches!(side, "bottom" | "top" | "left" | "right") {
+            if matches!(side, "left" | "right") {
                 return false;
             }
         }

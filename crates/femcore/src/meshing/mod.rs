@@ -684,6 +684,32 @@ fn try_mesh_3d_via_cdt_raw(
     }
     let mut face_h: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
     let cx = ev.complex();
+    if let Some(md) = plan.opts.max_dev {
+        for fi in 0..cx.faces.len() as u32 {
+            if let Some(rad) = cx.facet_radius(fi) {
+                let hc = 2.0 * (2.0 * rad * md).sqrt();
+                if hc.is_finite() && hc > 0.0 {
+                    face_h
+                        .entry(fi)
+                        .and_modify(|h| *h = h.min(hc))
+                        .or_insert(hc);
+                }
+            }
+        }
+        for (ei, e3) in cx.edges3.iter().enumerate() {
+            if let Some(rad) = geomdrive3::edge3_radius(cx, ei) {
+                let hc = 2.0 * (2.0 * rad * md).sqrt();
+                if hc.is_finite() && hc > 0.0 {
+                    for &fi in &e3.faces {
+                        face_h
+                            .entry(fi)
+                            .and_modify(|h| *h = h.min(hc))
+                            .or_insert(hc);
+                    }
+                }
+            }
+        }
+    }
     for rule in ev.size_rules() {
         match rule.entities.kind {
             EntityKind::Regions => {
@@ -704,12 +730,41 @@ fn try_mesh_3d_via_cdt_raw(
                     if let (Some(md), Some(rad)) = (rule.max_dev, cx.facet_radius(fi)) {
                         hf = hf.min(2.0 * (2.0 * rad * md).sqrt());
                     }
+                    if let Some(md) = rule.max_dev {
+                        for (ei, e3) in cx.edges3.iter().enumerate() {
+                            if e3.faces.contains(&fi) {
+                                if let Some(rad) = geomdrive3::edge3_radius(cx, ei) {
+                                    hf = hf.min(2.0 * (2.0 * rad * md).sqrt());
+                                }
+                            }
+                        }
+                    }
                     if hf.is_finite() && hf > 0.0 {
                         face_h.insert(fi, hf);
                     }
                 }
             }
-            EntityKind::Edges | EntityKind::Vertices => {}
+            EntityKind::Edges => {
+                for &ei in &rule.entities.ids {
+                    let mut he = rule.h.unwrap_or(f64::INFINITY);
+                    if let (Some(md), Some(rad)) =
+                        (rule.max_dev, geomdrive3::edge3_radius(cx, ei as usize))
+                    {
+                        he = he.min(2.0 * (2.0 * rad * md).sqrt());
+                    }
+                    if he.is_finite() && he > 0.0 {
+                        if let Some(e3) = cx.edges3.get(ei as usize) {
+                            for &fi in &e3.faces {
+                                face_h
+                                    .entry(fi)
+                                    .and_modify(|h| *h = h.min(he))
+                                    .or_insert(he);
+                            }
+                        }
+                    }
+                }
+            }
+            EntityKind::Vertices => {}
         }
     }
 

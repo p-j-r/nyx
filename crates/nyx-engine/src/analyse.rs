@@ -750,12 +750,14 @@ impl Engine {
             (mv, mf)
         };
 
+        let enriched_tls =
+            self.populate_post_params("tls_participation", &electro_phys, &electro_model, &electro_result, params);
         let modes = tls_participation_quasi_electrostatic(
             electro_model.mesh(),
             &electro_result,
             &modal_voltages,
             &modal_freqs_hz,
-            params,
+            &enriched_tls,
         )?;
         let sel = match params.get("solution").filter(|v| !v.is_null()) {
             None => 0usize,
@@ -912,7 +914,7 @@ impl Engine {
             let enriched_params;
             let effective_params = if matches!(
                 analysis,
-                "thermo_optic" | "mode_volume" | "wall_loss" | "cavity_metrics" | "dissipation"
+                "thermo_optic" | "mode_volume" | "wall_loss" | "cavity_metrics" | "dissipation" | "tls_participation"
             ) {
                 enriched_params = self.populate_post_params(analysis, physics, &model, &result, params);
                 &enriched_params
@@ -1640,13 +1642,16 @@ impl Engine {
                 dn_map.entry(id.to_string()).or_insert_with(|| json!(name));
             }
         }
-        if matches!(analysis, "wall_loss" | "cavity_metrics") {
+        if matches!(analysis, "wall_loss" | "cavity_metrics" | "tls_participation") {
             let bn_entry = obj.entry("boundary_names").or_insert_with(|| json!({}));
             if let Some(bn_map) = bn_entry.as_object_mut() {
                 for (id, name) in model.boundary_name_map() {
                     bn_map.entry(id.to_string()).or_insert_with(|| json!(name));
                 }
             }
+        }
+        if analysis == "tls_participation" {
+            return Value::Object(obj);
         }
 
         let spec_opt = self.project.spec(physics);

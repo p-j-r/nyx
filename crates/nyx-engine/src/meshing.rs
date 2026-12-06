@@ -313,6 +313,39 @@ pub(crate) fn resolve_domains(labels: &LabelMap, pattern: &str) -> Result<Vec<i3
     Ok(v)
 }
 
+/// Resolves a bare boundary name, `a|b` interface name (either side order), or tag group,
+/// falling back in 3D to `.zmin`/`.zmax` when `.bottom`/`.top` matches no native boundary name
+/// (preserving native `.bottom`/`.top` faces on 3D cylinders, cones, prisms, and extrudes).
+pub(crate) fn resolve_named_boundary_labels(labels: &LabelMap, dim: u8, s: &str) -> Vec<i32> {
+    let named = labels.boundary(s);
+    if !named.is_empty() {
+        return named;
+    }
+    if let Some((lhs, rhs)) = s.split_once('|') {
+        if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
+            let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
+            let named_swapped = labels.boundary(&swapped);
+            if !named_swapped.is_empty() {
+                return named_swapped;
+            }
+        }
+    }
+    if dim == 3 && !s.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '|' | '&' | '-')) {
+        if let Some(prefix) = s.strip_suffix(".bottom") {
+            let z = labels.boundary(&format!("{prefix}.zmin"));
+            if !z.is_empty() {
+                return z;
+            }
+        } else if let Some(prefix) = s.strip_suffix(".top") {
+            let z = labels.boundary(&format!("{prefix}.zmax"));
+            if !z.is_empty() {
+                return z;
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Validates a boundary selector against `eval`, `labels`, and `mesh` before meshing, returning the count of matched boundary/region entities.
 /// Explicitly whitelists `sweep_end_names(mesh.resolved_sweep_axis())` when `mesh.sweep.is_some()`.
 pub(crate) fn check_boundary_selector(
@@ -331,18 +364,9 @@ pub(crate) fn check_boundary_selector(
             return Ok(1);
         }
     }
-    let named = labels.boundary(s);
+    let named = resolve_named_boundary_labels(labels, eval.complex().dim as u8, s);
     if !named.is_empty() {
         return Ok(named.len());
-    }
-    if let Some((lhs, rhs)) = s.split_once('|') {
-        if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
-            let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
-            let named_swapped = labels.boundary(&swapped);
-            if !named_swapped.is_empty() {
-                return Ok(named_swapped.len());
-            }
-        }
     }
     if is_sweep_cap_name(s) {
         return if mesh.sweep.is_some() {
@@ -430,19 +454,10 @@ impl LabelResolver for MeshedModel {
         } else if s == "ymin" || s == "ymax" {
             return Err(Error::invalid("ymin and ymax are the ends of a model swept along y; this model is not swept"));
         }
-        // a boundary name (`rib.top`, `air|rib`) or a tag first; these are not always valid selector text
-        let named = self.labels.boundary(s);
+        // a boundary name (`rib.top`, `air|rib`, or 3D box `.bottom`/`.top` alias) or a tag first
+        let named = resolve_named_boundary_labels(&self.labels, self.eval.complex().dim as u8, s);
         if !named.is_empty() {
             return Ok(named);
-        }
-        if let Some((lhs, rhs)) = s.split_once('|') {
-            if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
-                let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
-                let named_swapped = self.labels.boundary(&swapped);
-                if !named_swapped.is_empty() {
-                    return Ok(named_swapped);
-                }
-            }
         }
         let sel = Selector::parse(s).map_err(|e| Error::invalid(format!("selector '{s}': {e}")))?;
         let r = self.eval.resolve(&sel).map_err(|e| Error::invalid(format!("selector '{s}': {e}")))?;

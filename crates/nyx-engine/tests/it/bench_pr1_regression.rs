@@ -160,7 +160,11 @@ fn g7_1_and_g7_2_euv_mosi_2d_and_3d_periodic_scale_free_mesh() {
     cmd(&mut e2, "add_rect", json!({ "name": "vac_r", "min": [0.0, z], "max": [p, z + 4.0e-6] }));
     regs2.push(json!({ "name": "vac", "input": "vac_r" }));
     cmd(&mut e2, "add_overlay", json!({ "regions": regs2 }));
-    cmd(&mut e2, "add_size", json!({ "name": "mo_layers", "sel": "region(mo*)", "h": 0.6e-6, "min_layers": 2 }));
+    cmd(
+        &mut e2,
+        "add_size",
+        json!({ "name": "mo_layers", "sel": "region(mo0) | region(mo1)", "h": 0.6e-6, "min_layers": 2 }),
+    );
     cmd(
         &mut e2,
         "add_periodic",

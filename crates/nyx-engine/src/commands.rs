@@ -1122,6 +1122,7 @@ impl Engine {
             }
             "remove_feature" => {
                 geometry::remove_feature(&mut self.project.geometry, get_str(args, "name")?)?;
+                self.sync_absorbing_bcs_after_geometry_update()?;
                 ok()
             }
             "rename_feature" => {
@@ -1130,6 +1131,7 @@ impl Engine {
             }
             "suppress_feature" => {
                 geometry::suppress_feature(&mut self.project.geometry, get_str(args, "name")?, opt_bool(args, "suppressed", true))?;
+                self.sync_absorbing_bcs_after_geometry_update()?;
                 ok()
             }
             "tag_feature" => {
@@ -1138,10 +1140,12 @@ impl Engine {
             }
             "set_param" => {
                 geometry::set_param(&mut self.project.geometry, get_str(args, "name")?, args.get("value").unwrap_or(&Value::Null))?;
+                self.sync_absorbing_bcs_after_geometry_update()?;
                 ok()
             }
             "remove_param" => {
                 geometry::remove_param(&mut self.project.geometry, get_str(args, "name")?)?;
+                self.sync_absorbing_bcs_after_geometry_update()?;
                 ok()
             }
             "geometry_names" => self.geometry_names(),
@@ -1557,25 +1561,30 @@ impl Engine {
 
     /// Refuses a region name that the overlay of the geometry does not have (names of absorbing pieces, with a dot, are not checked).
     fn check_region(&self, region: &str) -> Result<(), Error> {
-        let names: Vec<&str> = self
+        let names: Vec<String> = self
             .project
             .geometry
             .features
             .iter()
             .filter_map(|f| match &f.op {
-                geom::model::Op::Overlay { regions, .. } => Some(regions.iter().map(|r| r.name.as_str())),
+                geom::model::Op::Overlay { regions, .. } => Some(regions.iter().map(|r| r.name.clone())),
                 _ => None,
             })
             .flatten()
             .collect();
         let base = region.trim_end_matches('*');
-        if names.is_empty() || region.contains('.') || region.contains(',') || names.contains(&base) {
+        if names.is_empty() || region.contains('.') || region.contains(',') || names.iter().any(|n| n == base) {
             return Ok(());
         }
-        Err(Error::invalid(format!(
+        let near = crate::apiref::nearest(&names, base);
+        let mut msg = format!(
             "the geometry has no region '{region}' (the regions are: {}); add the overlay first",
             names.join(", ")
-        )))
+        );
+        if !near.is_empty() {
+            msg.push_str(&format!("; did you mean: {}?", near.join(", ")));
+        }
+        Err(Error::invalid(msg))
     }
 
     fn geometry_names(&self) -> R {
@@ -1697,16 +1706,9 @@ impl Engine {
         } else if s == "ymin" || s == "ymax" {
             return Err(Error::invalid("ymin and ymax are the ends of a model swept along y; this model is not swept"));
         }
-        if !labels.boundary(s).is_empty() {
+        let named = crate::meshing::resolve_named_boundary_labels(labels, ev.complex().dim as u8, s);
+        if !named.is_empty() {
             return Ok(());
-        }
-        if let Some((lhs, rhs)) = s.split_once('|') {
-            if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
-                let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
-                if !labels.boundary(&swapped).is_empty() {
-                    return Ok(());
-                }
-            }
         }
         if ev.complex().dim == 3 && ev.complex().sheet_names().iter().any(|sh| format!("{sh}:edge") == s) {
             return Ok(());
@@ -1716,6 +1718,13 @@ impl Engine {
             candidates.push(g.name.clone());
         }
         if ev.complex().dim == 3 {
+            for b in &labels.boundaries {
+                if let Some(p) = b.name.strip_suffix(".zmin") {
+                    candidates.push(format!("{p}.bottom"));
+                } else if let Some(p) = b.name.strip_suffix(".zmax") {
+                    candidates.push(format!("{p}.top"));
+                }
+            }
             for sh in ev.complex().sheet_names() {
                 candidates.push(format!("{sh}:edge"));
             }
@@ -2226,12 +2235,28 @@ impl Engine {
             self.project.need_spec(&physics_id)?;
         }
         let p = crate::physics_for(&self.registry, &physics_id)?;
-        let applies = p
-            .bc_kinds()
-            .into_iter()
-            .find(|d| d.kind == kind)
-            .map(|d| d.applies)
-            .unwrap_or(nyx_physics::Applies::Boundary);
+        let kinds = p.bc_kinds();
+        let bc_desc = kinds.iter().find(|k| k.kind == kind).ok_or_else(|| {
+            let names: Vec<String> = kinds.iter().map(|k| k.kind.clone()).collect();
+            let near = crate::apiref::nearest(&names, &kind);
+            let mut msg = format!("{} has no condition '{}' (it has: {})", p.name(), kind, names.join(", "));
+            if !near.is_empty() {
+                msg.push_str(&format!("; did you mean: {}?", near.join(", ")));
+            }
+            Error::Unsupported(msg)
+        })?;
+        let applies = bc_desc.applies;
+
+        self.fill_omitted_absorbing_bc_bounds(&physics_id, &on_raw, &kind, &mut params)?;
+        if let Some(spec) = self.project.spec(&physics_id) {
+            let resolved_study = crate::project::resolve_spec_param_exprs(&self.project.geometry, spec)
+                .map(|s| s.study.params)
+                .unwrap_or_else(|_| spec.study.params.clone());
+            let env = crate::project::build_param_env(&self.project.geometry, &resolved_study, &spec.params)?;
+            let tmp_bc = BcSpec { on: on_raw.clone(), kind: kind.clone(), params: params.clone() };
+            let resolved_bc = crate::project::resolve_bc_param_exprs(&env, &tmp_bc, true)?;
+            nyx_physics::validate::check_params(&resolved_bc.params, &bc_desc.params, &format!("condition '{kind}'"))?;
+        }
 
         let mut matched: Option<usize> = None;
         let mut warning: Option<String> = None;
@@ -2249,7 +2274,15 @@ impl Engine {
                     let ev = femcore::meshing::geomdrive::evaluate(&self.project.geometry)
                         .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                     let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
-                    let doms = crate::meshing::resolve_domains(&labels, on_trim)?;
+                    let doms = crate::meshing::resolve_domains(&labels, on_trim).map_err(|err| {
+                        let dom_names: Vec<String> = labels.domains.iter().map(|d| d.name.clone()).collect();
+                        let near = crate::apiref::nearest(&dom_names, on_trim);
+                        if near.is_empty() {
+                            err
+                        } else {
+                            Error::invalid(format!("{err}; did you mean: {}?", near.join(", ")))
+                        }
+                    })?;
                     matched = Some(doms.len());
                 }
             }
@@ -2271,7 +2304,8 @@ impl Engine {
                             let n = crate::meshing::check_boundary_selector(on_trim, &ev, &labels, mesh_settings)?;
                             matched = Some(n);
                         } else {
-                            let named = labels.boundary(on_trim);
+                            let named =
+                                crate::meshing::resolve_named_boundary_labels(&labels, ev.complex().dim as u8, on_trim);
                             if !named.is_empty() {
                                 matched = Some(named.len());
                             } else {
@@ -2282,21 +2316,48 @@ impl Engine {
                             }
                         }
                     } else {
-                        let named = labels.boundary(on_trim);
-                        let swapped = on_trim.split_once('|').and_then(|(lhs, rhs)| {
-                            if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
-                                let sw = format!("{}|{}", rhs.trim(), lhs.trim());
-                                let v = labels.boundary(&sw);
-                                (!v.is_empty()).then_some(v)
-                            } else {
-                                None
-                            }
-                        });
+                        let named =
+                            crate::meshing::resolve_named_boundary_labels(&labels, ev.complex().dim as u8, on_trim);
                         if !named.is_empty() {
                             matched = Some(named.len());
-                        } else if let Some(sw) = swapped {
-                            matched = Some(sw.len());
+                        } else if ev.complex().dim == 3
+                            && ev.complex().sheet_names().iter().any(|sh| format!("{sh}:edge") == on_trim)
+                        {
+                            matched = Some(1);
                         } else {
+                            let mut candidates: Vec<String> =
+                                labels.boundaries.iter().map(|b| b.name.clone()).collect();
+                            for g in &labels.groups {
+                                candidates.push(g.name.clone());
+                            }
+                            if ev.complex().dim == 3 {
+                                for b in &labels.boundaries {
+                                    if let Some(p) = b.name.strip_suffix(".zmin") {
+                                        candidates.push(format!("{p}.bottom"));
+                                    } else if let Some(p) = b.name.strip_suffix(".zmax") {
+                                        candidates.push(format!("{p}.top"));
+                                    }
+                                }
+                                for sh in ev.complex().sheet_names() {
+                                    candidates.push(format!("{sh}:edge"));
+                                }
+                            }
+                            if mesh_settings.sweep.is_some() {
+                                let (lo, hi) = crate::meshing::sweep_end_names(mesh_settings.resolved_sweep_axis());
+                                candidates.push(lo.into());
+                                candidates.push(hi.into());
+                            }
+                            candidates.sort_unstable();
+                            candidates.dedup();
+                            let with_suggestion = |msg: String| -> Error {
+                                let near = crate::apiref::nearest(&candidates, on_trim);
+                                if near.is_empty() {
+                                    Error::invalid(msg)
+                                } else {
+                                    Error::invalid(format!("{msg} (did you mean: {}?)", near.join(", ")))
+                                }
+                            };
+
                             let sel = geom::select::Selector::parse(on_trim).map_err(|e| {
                                 if labels.domain(on_trim).is_some() {
                                     Error::invalid(format!(
@@ -2305,17 +2366,17 @@ impl Engine {
                                 } else if ev.list.dim == 3
                                     && on_trim
                                         .split_once('.')
-                                        .is_some_and(|(_, side)| matches!(side, "bottom" | "top" | "left" | "right"))
+                                        .is_some_and(|(_, side)| matches!(side, "left" | "right"))
                                 {
                                     Error::invalid(format!(
                                         "selector '{on_trim}': {e} (in 3D, box faces use `.xmin`, `.xmax`, `.ymin`, `.ymax`, `.zmin`, `.zmax`)"
                                     ))
                                 } else {
-                                    Error::invalid(format!("selector '{on_trim}': {e}"))
+                                    with_suggestion(format!("selector '{on_trim}': {e}"))
                                 }
                             })?;
                             let r =
-                                ev.resolve(&sel).map_err(|e| Error::invalid(format!("selector '{on_trim}': {e}")))?;
+                                ev.resolve(&sel).map_err(|e| with_suggestion(format!("selector '{on_trim}': {e}")))?;
                             match r.set.kind {
                                 geom::select::EntityKind::Regions => {
                                     matched = Some(r.set.ids.len());
@@ -2360,18 +2421,20 @@ impl Engine {
                             if dest_trim.is_empty() {
                                 return Err(Error::invalid("`periodic` condition `dest` selector cannot be empty"));
                             }
-                            if !crate::meshing::is_sweep_cap_name(dest_trim) && labels.boundary(dest_trim).is_empty() {
-                                let swapped_ok = dest_trim.split_once('|').is_some_and(|(lhs, rhs)| {
-                                    !labels.boundary(&format!("{}|{}", rhs.trim(), lhs.trim())).is_empty()
-                                });
-                                if !swapped_ok {
-                                    let sel = geom::select::Selector::parse(dest_trim).map_err(|e| {
-                                        Error::invalid(format!("periodic `dest` selector '{dest_trim}': {e}"))
-                                    })?;
-                                    ev.resolve(&sel).map_err(|e| {
-                                        Error::invalid(format!("periodic `dest` selector '{dest_trim}': {e}"))
-                                    })?;
-                                }
+                            if !crate::meshing::is_sweep_cap_name(dest_trim)
+                                && crate::meshing::resolve_named_boundary_labels(
+                                    &labels,
+                                    ev.complex().dim as u8,
+                                    dest_trim,
+                                )
+                                .is_empty()
+                            {
+                                let sel = geom::select::Selector::parse(dest_trim).map_err(|e| {
+                                    Error::invalid(format!("periodic `dest` selector '{dest_trim}': {e}"))
+                                })?;
+                                ev.resolve(&sel).map_err(|e| {
+                                    Error::invalid(format!("periodic `dest` selector '{dest_trim}': {e}"))
+                                })?;
                             }
                         }
                     }
@@ -2380,7 +2443,7 @@ impl Engine {
                 {
                     if self.project.geometry.dim == 3 {
                         if let Some((feat, side)) = on_trim.split_once('.') {
-                            if matches!(side, "bottom" | "top" | "left" | "right") {
+                            if matches!(side, "left" | "right") {
                                 return Err(Error::invalid(format!(
                                     "selector '{on_trim}': 2D side '.{side}' is not valid in 3D; use '{feat}.zmin', '{feat}.zmax', '{feat}.xmin', '{feat}.xmax', '{feat}.ymin', or '{feat}.ymax'"
                                 )));
@@ -2393,7 +2456,6 @@ impl Engine {
             }
         }
 
-        self.fill_omitted_absorbing_bc_bounds(&physics_id, &on_raw, &kind, &mut params)?;
         let bc = BcSpec { on: on_raw, kind, params };
         let spec = self.project.need_spec(&physics_id)?;
         spec.bcs.push(bc);

@@ -302,18 +302,52 @@ pub(crate) fn size_map_with_skip(ev: &Evaluated, h: f64, skip: &[bool]) -> SizeM
             region_h[p.region as usize] = region_h[p.region as usize].min(p.thickness / p.layers);
         }
     }
+    let two_d = ev.complex().dim == 2;
     let mut edge_rule: Vec<Option<f64>> = vec![None; ev.edges().len()];
     for rule in ev.size_rules() {
-        let Some(h) = rule.h else { continue };
         match rule.entities.kind {
             EntityKind::Regions => {
                 for &r in &rule.entities.ids {
-                    region_h[r as usize] = region_h[r as usize].min(h);
+                    let ri = r as usize;
+                    if let Some(rh) = rule.h {
+                        region_h[ri] = region_h[ri].min(rh);
+                    }
+                    if two_d {
+                        if let Some(ml) = rule.min_layers.filter(|&m| m.is_finite() && m >= 1.0) {
+                            let reg = &ev.regions()[ri];
+                            // 2D cross-sections lie in (x, z); never use y span (`hi[1] - lo[1] == 0`).
+                            let dx = (reg.bbox.hi[0] - reg.bbox.lo[0]).abs();
+                            let dz = (reg.bbox.hi[2] - reg.bbox.lo[2]).abs();
+                            let t_box = dx.min(dz);
+                            let perim: f64 = reg
+                                .loops
+                                .iter()
+                                .flat_map(|&li| &ev.complex().loops[li as usize].edges)
+                                .map(|&(ei, _)| ev.edges()[ei as usize].length)
+                                .sum();
+                            let t_hyd = if perim > 0.0 && reg.measure > 0.0 {
+                                2.0 * reg.measure / perim
+                            } else {
+                                0.0
+                            };
+                            let thickness = if t_hyd > 0.0 && t_box > 0.0 {
+                                t_hyd.min(t_box)
+                            } else {
+                                t_box.max(t_hyd)
+                            };
+                            if thickness.is_finite() && thickness > 0.0 {
+                                region_h[ri] = region_h[ri].min(thickness / ml);
+                            }
+                        }
+                    }
                 }
             }
             EntityKind::Edges => {
-                for &e in &rule.entities.ids {
-                    edge_rule[e as usize] = Some(edge_rule[e as usize].map_or(h, |x| x.min(h)));
+                if let Some(rh) = rule.h {
+                    for &e in &rule.entities.ids {
+                        edge_rule[e as usize] =
+                            Some(edge_rule[e as usize].map_or(rh, |x| x.min(rh)));
+                    }
                 }
             }
             _ => {}

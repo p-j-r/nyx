@@ -423,6 +423,15 @@ impl<'a> GeomDomain3<'a> {
                         if let (Some(md), Some(r)) = (rule.max_dev, cx.facet_radius(i as u32)) {
                             face_h[i] = face_h[i].min(chord_size(r, md));
                         }
+                        if let Some(md) = rule.max_dev {
+                            for (ei, e3) in cx.edges3.iter().enumerate() {
+                                if e3.faces.contains(&(i as u32)) {
+                                    if let Some(r) = edge3_radius(cx, ei) {
+                                        face_h[i] = face_h[i].min(chord_size(r, md));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 EntityKind::Edges => {
@@ -435,7 +444,13 @@ impl<'a> GeomDomain3<'a> {
                             edge3_h[i] = edge3_h[i].min(rh);
                         }
                         if let (Some(md), Some(r)) = (rule.max_dev, edge3_radius(cx, i)) {
-                            edge3_h[i] = edge3_h[i].min(chord_size(r, md));
+                            let hc = chord_size(r, md);
+                            edge3_h[i] = edge3_h[i].min(hc);
+                            for &fi in &cx.edges3[i].faces {
+                                if let Some(fh) = face_h.get_mut(fi as usize) {
+                                    *fh = fh.min(hc);
+                                }
+                            }
                         }
                     }
                 }
@@ -606,9 +621,21 @@ impl<'a> GeomDomain3<'a> {
     /// (ADR 83). `None`: no limit, so a mesh without face rules is the mesh it always was.
     pub fn with_max_dev(mut self, max_dev: Option<f64>) -> Self {
         if let Some(md) = max_dev {
+            let cx = self.ev.complex();
             for i in 0..self.face_h.len() {
-                if let Some(r) = self.ev.complex().facet_radius(i as u32) {
+                if let Some(r) = cx.facet_radius(i as u32) {
                     self.face_h[i] = self.face_h[i].min(chord_size(r, md));
+                }
+            }
+            for i in 0..self.edge3_h.len() {
+                if let Some(r) = edge3_radius(cx, i) {
+                    let hc = chord_size(r, md);
+                    self.edge3_h[i] = self.edge3_h[i].min(hc);
+                    for &fi in &cx.edges3[i].faces {
+                        if let Some(fh) = self.face_h.get_mut(fi as usize) {
+                            *fh = fh.min(hc);
+                        }
+                    }
                 }
             }
             self.rebuild_size_bvhs();
