@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:56dc58c5df0cdcad887b0a450927efa4` · 131 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:a28adbd297ccc0d259afd760d8614457` · 131 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
@@ -59,7 +59,7 @@ Catalog hash: `b3:56dc58c5df0cdcad887b0a450927efa4` · 131 commands. `nyx api li
 | [`fetch_material`](fetch_material.md) | expensive | Download a material from an open database |
 | [`field`](field.md) | read | A handle to a field |
 | [`field_op`](field_op.md) | read | Arithmetic on handles |
-| [`figure`](figure.md) | read | Draw the modes or 3D fields of a result |
+| [`figure`](figure.md) | read | Draw geometry, mesh, or result fields |
 | [`geometry_names`](geometry_names.md) | read | Evaluate the geometry and list its names |
 | [`get_guide`](get_guide.md) | read | Read a nyx guide |
 | [`import_gds`](import_gds.md) | edit | Import GDSII conductive sheets |

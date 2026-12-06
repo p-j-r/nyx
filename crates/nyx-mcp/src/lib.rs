@@ -1126,6 +1126,63 @@ fn redact_absolute_host_paths(msg: &str) -> String {
     out
 }
 
+fn is_read_only_figure_cmd(name: &str) -> bool {
+    matches!(name, "figure" | "geometry_figure" | "mesh_figure")
+}
+
+fn validate_read_only_figure_args(
+    target: &str,
+    arguments: &ruff_python_ast::Arguments,
+    is_call_wrapper: bool,
+) -> Result<(), String> {
+    let pos_start = usize::from(is_call_wrapper);
+    let pos_args = &arguments.args[pos_start.min(arguments.args.len())..];
+
+    if pos_args.len() > 1 {
+        return Err(format!(
+            "read-only mode: `nyx.{target}` only permits path-free keyword arguments or a single literal dict"
+        ));
+    }
+    if let Some(arg) = pos_args.first() {
+        let Expr::Dict(d) = arg else {
+            return Err(format!(
+                "read-only mode: `nyx.{target}` requires literal arguments so `path` can be verified statically"
+            ));
+        };
+        for item in &d.items {
+            let Some(key) = &item.key else {
+                return Err(format!(
+                    "read-only mode: `nyx.{target}` cannot unpack a dict in read-only mode"
+                ));
+            };
+            let Expr::StringLiteral(key_lit) = key else {
+                return Err(format!(
+                    "read-only mode: `nyx.{target}` requires literal string dict keys in read-only mode"
+                ));
+            };
+            if key_lit.value.to_str() == "path" && !matches!(item.value, Expr::NoneLiteral(_)) {
+                return Err(format!(
+                    "read-only mode: `nyx.{target}` may not write a file (`path` must be omitted or `None`)"
+                ));
+            }
+        }
+    }
+
+    for kw in &arguments.keywords {
+        let Some(arg_ident) = &kw.arg else {
+            return Err(format!(
+                "read-only mode: `nyx.{target}` cannot use `**kwargs` in read-only mode"
+            ));
+        };
+        if arg_ident.as_str() == "path" && !matches!(kw.value, Expr::NoneLiteral(_)) {
+            return Err(format!(
+                "read-only mode: `nyx.{target}` may not write a file (`path` must be omitted or `None`)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_read_only_script(src: &str, engine: &Engine) -> Result<(), String> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let parsed = ruff_python_parser::parse_module(src)
@@ -1187,7 +1244,16 @@ fn validate_read_only_script(src: &str, engine: &Engine) -> Result<(), String> {
                                 match c.arguments.args.first() {
                                     Some(Expr::StringLiteral(lit)) => {
                                         let target = lit.value.to_str();
-                                        if !self.allowed.contains(target) {
+                                        if is_read_only_figure_cmd(target) {
+                                            if let Err(m) = validate_read_only_figure_args(
+                                                target,
+                                                &c.arguments,
+                                                true,
+                                            ) {
+                                                self.err = Some(m);
+                                                return;
+                                            }
+                                        } else if !self.allowed.contains(target) {
                                             self.err = Some(format!(
                                                 "read-only mode: `nyx.{target}` is not allowed (only read-only commands are permitted)"
                                             ));
@@ -1200,6 +1266,13 @@ fn validate_read_only_script(src: &str, engine: &Engine) -> Result<(), String> {
                                         );
                                         return;
                                     }
+                                }
+                            } else if is_read_only_figure_cmd(attr) {
+                                if let Err(m) =
+                                    validate_read_only_figure_args(attr, &c.arguments, false)
+                                {
+                                    self.err = Some(m);
+                                    return;
                                 }
                             } else if !self.allowed.contains(attr) {
                                 self.err = Some(format!(
@@ -1401,12 +1474,12 @@ impl Server {
         sname: &str,
         r: Result<Step, RunError>,
         cut: Option<f64>,
-    ) -> (Value, bool) {
-        let (mut v, is_error) = self.answer(sname, r);
+    ) -> (Value, bool, Vec<nyx_engine::InlineImage>) {
+        let (mut v, is_error, images) = self.answer(sname, r);
         if let Some(asked) = cut {
             v["wait_s"] = json!({ "asked": asked, "used": self.max_wait, "note": "a wait is cut to the server's longest; script_wait continues" });
         }
-        (v, is_error)
+        (v, is_error, images)
     }
 
     /// Handles queued non-blocking requests (`api`, `ping`, `tools/list`, `initialize`, and idle `script_check`) between wait slices
@@ -1603,8 +1676,12 @@ impl Server {
         }
     }
 
-    /// The JSON the host gets for one answer of the kernel.
-    fn answer(&mut self, sname: &str, r: Result<Step, impl Into<RunError>>) -> (Value, bool) {
+    /// The JSON the host gets for one answer of the kernel, plus any inline PNG images produced in this turn.
+    fn answer(
+        &mut self,
+        sname: &str,
+        r: Result<Step, impl Into<RunError>>,
+    ) -> (Value, bool, Vec<nyx_engine::InlineImage>) {
         let r: Result<Step, RunError> = r.map_err(Into::into);
         let note = self.note.take();
         let sanitized_err = match &r {
@@ -1625,7 +1702,7 @@ impl Server {
             Ok(_) => None,
         };
         let sess = self.session_mut(sname);
-        let (mut v, is_error) = match r {
+        let (mut v, is_error, images) = match r {
             Ok(Step::Done(o)) => {
                 if o.calls > 0 {
                     sess.revision += 1;
@@ -1633,6 +1710,7 @@ impl Server {
                 (
                     json!({ "status": "done", "value": cap_value(o.value), "printed": o.printed, "calls": o.calls }),
                     false,
+                    o.images,
                 )
             }
             Ok(Step::Running(p)) => {
@@ -1669,9 +1747,13 @@ impl Server {
                     }
                     v["job"] = Value::Object(job);
                 }
-                (v, false)
+                let images = sess.engine.take_inline_images();
+                (v, false, images)
             }
             Err(_) => {
+                if !sess.kernel.as_ref().is_some_and(|k| k.waiting().is_some()) {
+                    sess.engine.clear_inline_images();
+                }
                 let (msg, sp, calls) = sanitized_err.unwrap_or_default();
                 if calls > 0 {
                     sess.revision += 1;
@@ -1683,14 +1765,14 @@ impl Server {
                 if calls > 0 {
                     v["calls"] = json!(calls);
                 }
-                (v, true)
+                (v, true, Vec::new())
             }
         };
         v["nyx"] = sess.header();
-        (v, is_error)
+        (v, is_error, images)
     }
 
-    fn script_run(&mut self, args: &Value) -> (Value, bool) {
+    fn script_run(&mut self, args: &Value) -> (Value, bool, Vec<nyx_engine::InlineImage>) {
         let sname = match session_name(args) {
             Ok(s) => s,
             Err(m) => return self.answer("default", Err(m)),
@@ -1726,7 +1808,7 @@ impl Server {
             }
             let mut v = json!({ "ok": true, "reset_session": true, "status": "done" });
             v["nyx"] = self.header_for(&sname);
-            return (v, false);
+            return (v, false, Vec::new());
         }
         let prepared = (|| {
             let (src, name) = self.script_of(&sname, args)?;
@@ -1783,14 +1865,14 @@ impl Server {
             },
             wait,
         );
-        let (mut v, is_error) = self.answer_wait(&sname, r, cut);
+        let (mut v, is_error, images) = self.answer_wait(&sname, r, cut);
         if reset && !is_error {
             v["reset_session"] = json!(true);
         }
-        (v, is_error)
+        (v, is_error, images)
     }
 
-    fn script_wait(&mut self, args: &Value) -> (Value, bool) {
+    fn script_wait(&mut self, args: &Value) -> (Value, bool, Vec<nyx_engine::InlineImage>) {
         let sname = match session_name(args) {
             Ok(s) => s,
             Err(m) => return self.answer("default", Err(m)),
@@ -1813,11 +1895,12 @@ impl Server {
         if cancel {
             return match kernel.cancel(&mut sess.engine) {
                 Ok(()) => {
+                    sess.engine.clear_inline_images();
                     sess.printed_bytes = 0;
                     sess.printed_truncated = false;
                     let mut v = json!({ "status": "cancelled" });
                     v["nyx"] = sess.header();
-                    (v, false)
+                    (v, false, Vec::new())
                 }
                 Err(m) => self.answer(&sname, Err(m)),
             };
@@ -1829,7 +1912,7 @@ impl Server {
         self.answer_wait(&sname, r, cut)
     }
 
-    fn script_check(&mut self, args: &Value) -> (Value, bool) {
+    fn script_check(&mut self, args: &Value) -> (Value, bool, Vec<nyx_engine::InlineImage>) {
         let sname = match session_name(args) {
             Ok(s) => s,
             Err(m) => return self.answer("default", Err(m)),
@@ -1851,7 +1934,7 @@ impl Server {
             Ok(()) => {
                 let mut v = json!({ "status": "ok" });
                 v["nyx"] = self.header_for(&sname);
-                (v, false)
+                (v, false, Vec::new())
             }
             Err(m) => self.answer(&sname, Err(m)),
         }
@@ -1903,12 +1986,12 @@ impl Server {
             "script_wait" => Some(self.script_wait(&args)),
             "script_check" => Some(self.script_check(&args)),
             "api" => Some(match self.api(&args) {
-                Ok(text) => (json!({ "text": text }), false),
-                Err(m) => (json!({ "status": "error", "message": m }), true),
+                Ok(text) => (json!({ "text": text }), false, Vec::new()),
+                Err(m) => (json!({ "status": "error", "message": m }), true, Vec::new()),
             }),
             _ => None,
         }));
-        let Some((value, is_error)) = (match out {
+        let Some((value, is_error, images)) = (match out {
             Ok(x) => x,
             Err(_) => {
                 let sname = target_session.as_deref().unwrap_or("default");
@@ -1920,17 +2003,35 @@ impl Server {
                         "nyx": self.header_for(sname),
                     }),
                     true,
+                    Vec::new(),
                 ))
             }
         }) else {
             return Err((-32602, format!("unknown tool '{name}'")));
         };
-        // one copy of the answer, as text: a guide is plain text, everything else compact JSON
+        // one copy of the answer, as text: a guide is plain text, everything else compact JSON; plus up to 2 bounded inline PNG blocks
         let text = match (name.as_str(), value.get("text").and_then(Value::as_str)) {
             ("api", Some(t)) if !is_error => t.to_string(),
             _ => value.to_string(),
         };
-        Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+        let mut content = vec![json!({ "type": "text", "text": text })];
+        if !is_error {
+            for img in images.into_iter().take(2) {
+                let pixels = (img.width as usize).saturating_mul(img.height as usize);
+                if pixels > 0
+                    && pixels <= 1_048_576
+                    && !img.png.is_empty()
+                    && img.png.len() <= 128 * 1024
+                {
+                    content.push(json!({
+                        "type": "image",
+                        "data": nyx_engine::analysis::canvas::to_base64(&img.png),
+                        "mimeType": "image/png",
+                    }));
+                }
+            }
+        }
+        Ok(json!({ "content": content, "isError": is_error }))
     }
 
     /// One incoming message; `None` means no reply (notifications).
@@ -2356,8 +2457,9 @@ mod tests {
             ],
             calls: 2,
         };
-        let (ans, is_err) = server.answer("s1", Err(err));
+        let (ans, is_err, images) = server.answer("s1", Err(err));
         assert!(is_err);
+        assert!(images.is_empty());
         assert_eq!(ans["status"], json!("error"));
         let msg_out = ans["message"].as_str().unwrap();
         assert!(
@@ -2380,16 +2482,41 @@ mod tests {
     #[test]
     fn validate_read_only_script_allows_reads_and_blocks_mutations_and_escapes() {
         let engine = Engine::new();
-        assert!(validate_read_only_script(
+        for ok_src in [
             "1 + 1\nnyx.project_info()\nnyx.call('list_commands')",
-            &engine
-        )
-        .is_ok());
+            "nyx.figure(source='geometry')",
+            "nyx.figure(source='geometry', kind='quad', path=None)",
+            "nyx.geometry_figure(kind='quad')",
+            "nyx.geometry_figure(kind='quad', path=None)",
+            "nyx.mesh_figure(kind='quad', overlay='regions')",
+            "nyx.call('figure', source='geometry')",
+            "nyx.call('figure', {'source': 'geometry', 'path': None})",
+            "nyx.call('geometry_figure', kind='quad')",
+            "nyx.call('mesh_figure', {'kind': 'quad', 'path': None})",
+        ] {
+            assert!(
+                validate_read_only_script(ok_src, &engine).is_ok(),
+                "must allow: {ok_src}"
+            );
+        }
         for bad in [
             "nyx.set_param(name='w', value=1)",
             "nyx.project_new(dim=2)",
             "nyx.solve_run()",
             "nyx.figure(physics='ems', path='out.png')",
+            "nyx.figure(source='geometry', path='escape.png')",
+            "nyx.geometry_figure(path='out.png')",
+            "nyx.mesh_figure(path='out.png')",
+            "p = 'out.png'\nnyx.geometry_figure(path=p)",
+            "kw = {'path': 'out.png'}\nnyx.figure(**kw)",
+            "kw = {'path': 'out.png'}\nnyx.geometry_figure(**kw)",
+            "kw = {'path': 'out.png'}\nnyx.call('figure', **kw)",
+            "d = {'path': 'out.png'}\nnyx.call('figure', d)",
+            "d = {'path': 'out.png'}\nnyx.call('figure', {**d})",
+            "k = 'path'\nnyx.call('figure', {k: 'out.png'})",
+            "nyx.call('figure', {'source': 'geometry', 'path': 'escape.png'})",
+            "nyx.call('geometry_figure', path='out.png')",
+            "args = [{'path': 'out.png'}]\nnyx.call('figure', *args)",
             "nyx.aio.solve_run()",
             "nyx.call('set_param', name='w', value=1)",
             "cmd = 'project_info'\nnyx.call(cmd)",

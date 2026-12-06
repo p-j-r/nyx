@@ -111,7 +111,7 @@ impl Canvas {
                 }
                 Item::Image { x, y, w: iw, h, px, py, rgba } => {
                     let png = encode_png(*px, *py, rgba)?;
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+                    let b64 = to_base64(&png);
                     w(&mut s, format_args!("<image x=\"{x:.2}\" y=\"{y:.2}\" width=\"{iw:.2}\" height=\"{h:.2}\" preserveAspectRatio=\"none\" xlink:href=\"data:image/png;base64,{b64}\"/>\n"));
                 }
             }
@@ -125,17 +125,108 @@ impl Canvas {
         let (w, h, rgba) = crate::raster::render(self, scale)?;
         encode_png(w, h, &rgba)
     }
+
+    /// The figure as maximally compressed lossless PNG bytes (`Compression::High`).
+    pub fn to_png_compact(&self, scale: f64) -> Result<Vec<u8>, String> {
+        let (w, h, rgba) = crate::raster::render(self, scale)?;
+        encode_png_compact(w, h, &rgba)
+    }
 }
 
-/// A PNG of RGBA pixels.
-pub fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+/// Encodes a byte slice as standard Base64.
+pub fn to_base64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn try_build_indexed(rgba: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let n_px = rgba.len() / 4;
+    const TABLE_MASK: usize = 1023;
+    const OCCUPIED: u32 = 0x0100_0000;
+    let mut table = [(0u32, 0u8); 1024];
+    let mut palette = Vec::with_capacity(256 * 3);
+    let mut indices = Vec::with_capacity(n_px);
+    let mut count = 0usize;
+    let mut last_key = u32::MAX;
+    let mut last_idx = 0u8;
+
+    for p in rgba.as_chunks::<4>().0 {
+        let key = ((u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2])) | OCCUPIED;
+        if key == last_key {
+            indices.push(last_idx);
+            continue;
+        }
+        let mut slot = (key.wrapping_mul(0x9E37_79B1) >> 22) as usize & TABLE_MASK;
+        let idx = loop {
+            let (entry_key, entry_idx) = table[slot];
+            if entry_key == key {
+                break entry_idx;
+            }
+            if entry_key == 0 {
+                if count == 256 {
+                    return None;
+                }
+                let new_idx = count as u8;
+                table[slot] = (key, new_idx);
+                palette.extend_from_slice(&p[..3]);
+                count += 1;
+                break new_idx;
+            }
+            slot = (slot + 1) & TABLE_MASK;
+        };
+        last_key = key;
+        last_idx = idx;
+        indices.push(idx);
+    }
+    Some((palette, indices))
+}
+
+fn encode_png_with(w: u32, h: u32, rgba: &[u8], compression: png::Compression) -> Result<Vec<u8>, String> {
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| format!("PNG: image dimensions {w}x{h} overflow"))?;
+    if rgba.len() != expected {
+        return Err(format!("PNG: expected {expected} RGBA bytes for {w}x{h}, got {}", rgba.len()));
+    }
+    let all_opaque = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w, h);
-        enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
-        let mut wr = enc.write_header().map_err(|e| format!("PNG: {e}"))?;
-        wr.write_image_data(rgba).map_err(|e| format!("PNG: {e}"))?;
+        enc.set_compression(compression);
+        if all_opaque {
+            if let Some((palette, indices)) = try_build_indexed(rgba) {
+                enc.set_color(png::ColorType::Indexed);
+                enc.set_palette(palette);
+                enc.set_filter(png::Filter::NoFilter);
+                let mut wr = enc.write_header().map_err(|e| format!("PNG: {e}"))?;
+                wr.write_image_data(&indices).map_err(|e| format!("PNG: {e}"))?;
+            } else {
+                let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+                for p in rgba.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&p[..3]);
+                }
+                enc.set_color(png::ColorType::Rgb);
+                enc.set_filter(png::Filter::Paeth);
+                let mut wr = enc.write_header().map_err(|e| format!("PNG: {e}"))?;
+                wr.write_image_data(&rgb).map_err(|e| format!("PNG: {e}"))?;
+            }
+        } else {
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_filter(png::Filter::Paeth);
+            let mut wr = enc.write_header().map_err(|e| format!("PNG: {e}"))?;
+            wr.write_image_data(rgba).map_err(|e| format!("PNG: {e}"))?;
+        }
     }
     Ok(out)
+}
+
+/// An optimized lossless PNG of RGBA pixels (Indexed if opaque with <= 256 colors, RGB if opaque, else RGBA).
+pub fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    encode_png_with(w, h, rgba, png::Compression::Balanced)
+}
+
+/// An optimized lossless PNG of RGBA pixels using maximum DEFLATE compression (`Compression::High`).
+pub fn encode_png_compact(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    encode_png_with(w, h, rgba, png::Compression::High)
 }

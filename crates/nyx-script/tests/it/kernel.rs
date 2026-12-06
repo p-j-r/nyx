@@ -925,3 +925,98 @@ fn run_error_preserves_printed_lines_on_soft_and_fatal_failures_and_run_with_par
 
     let _ = std::fs::remove_dir_all(&r);
 }
+
+#[test]
+fn figure_wrappers_compact_signature_lint_usage_and_outcome_images() {
+    let mut e = Engine::new();
+    let r = root("fig-wrappers");
+    let opts = Options {
+        root: r.clone(),
+        worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        on_print: None,
+    };
+    let mut k = Kernel::new(&e, Limits::default(), opts).unwrap();
+
+    // 1. compact_signature includes required and optional params on a single line
+    let catalog = e.catalog();
+    let set_param = catalog.iter().find(|c| c.name == "set_param").unwrap();
+    let sp_sig = nyx_script::stubs::compact_signature(set_param);
+    assert!(!sp_sig.contains('\n'), "{sp_sig}");
+    assert!(
+        sp_sig.starts_with("nyx.set_param(*,")
+            && sp_sig.contains("name")
+            && sp_sig.contains("value"),
+        "{sp_sig}"
+    );
+    let fig_desc = catalog.iter().find(|c| c.name == "figure").unwrap();
+    let fig_sig = nyx_script::stubs::compact_signature(fig_desc);
+    assert!(!fig_sig.contains('\n'), "{fig_sig}");
+    assert!(
+        fig_sig.starts_with("nyx.figure(*,")
+            && fig_sig.contains("source=...")
+            && fig_sig.contains("kind=...")
+            && fig_sig.contains("z_scale=..."),
+        "{fig_sig}"
+    );
+
+    // 2. Unknown kwarg and invalid enum fail fast with both did-you-mean and usage line
+    for (src, needle_usage) in [
+        (
+            "nyx.geometry_figure(bogus=1)",
+            "usage: nyx.geometry_figure(",
+        ),
+        ("nyx.mesh_figure(bogus=1)", "usage: nyx.mesh_figure("),
+        ("nyx.figure(kind='bad_kind')", "usage: nyx.figure("),
+    ] {
+        let chk = k.check(&mut e, "bad_fig.nys", src).unwrap_err();
+        assert!(
+            chk.contains("did you mean") && chk.contains(needle_usage),
+            "{src}: {chk}"
+        );
+        let run_err = k
+            .run(&mut e, "bad_fig.nys", src, None, None, true)
+            .unwrap_err();
+        assert!(
+            run_err.contains("did you mean") && run_err.contains(needle_usage),
+            "{src}: {run_err}"
+        );
+    }
+
+    // 3. geometry_figure and mesh_figure pass static check and attach Outcome.images
+    let ok_src = r#"
+nyx.project_new(dim=2, title='wrap', h=0.25e-6)
+nyx.add_rect(name='box', min=[-1e-6, -1e-6], max=[1e-6, 1e-6])
+nyx.add_overlay(regions=[{'name': 'Si', 'input': 'box'}])
+nyx.add_physics(physics='ems', study='modes', order=1)
+nyx.set_material(physics='ems', region='Si', material='silicon')
+[nyx.geometry_figure(), nyx.mesh_figure()]
+"#;
+    k.check(&mut e, "good_fig.nys", ok_src).unwrap();
+    let Step::Done(out) = k
+        .run(&mut e, "good_fig.nys", ok_src, None, None, true)
+        .unwrap()
+    else {
+        panic!("expected Step::Done");
+    };
+    assert_eq!(out.images.len(), 2, "expected 2 inline images");
+    assert!(
+        e.take_inline_images().is_empty(),
+        "engine buffer must be drained"
+    );
+    assert_eq!(out.value[0]["source"], "geometry");
+    assert_eq!(out.value[0]["kind"], "quad");
+    assert_eq!(out.value[1]["source"], "mesh");
+    assert_eq!(out.value[1]["kind"], "quad");
+
+    // 4. Error after inline image clears side-channel
+    let err_src = "nyx.geometry_figure()\nraise ValueError('boom')";
+    assert!(k
+        .run(&mut e, "err_fig.nys", err_src, None, None, true)
+        .is_err());
+    assert!(
+        e.take_inline_images().is_empty(),
+        "failed script must clear inline images"
+    );
+
+    let _ = std::fs::remove_dir_all(&r);
+}

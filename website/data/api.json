@@ -1,6 +1,6 @@
 {
   "command_count": 131,
-  "catalog_hash": "b3:56dc58c5df0cdcad887b0a450927efa4",
+  "catalog_hash": "b3:a28adbd297ccc0d259afd760d8614457",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -357,7 +357,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Cone frustum",
-      "description": "A cone frustum (3D) along the axis from `base`; either radius may be 0. Faces side, bottom, top. [shape; dimensions [3]]",
+      "description": "A cone frustum (3D) along `axis` (default Z) from `base`; either radius may be 0. Faces side, bottom, top; supports 3D Booleans and flush/transverse intersections (grazing tangency is refused). [shape; dimensions [3]]",
       "signature": "add_cone(base: list of 3 (number or text), h: number or text, r0: number or text, r1: number or text, [axis: text: `X`, `Y`, `Z`], [name: text])",
       "arguments": [
         {
@@ -365,7 +365,7 @@
           "type": "text: `X`, `Y`, `Z`",
           "required": false,
           "default": "Z",
-          "description": "the axis of the cone"
+          "description": "the axis of the cone (`X`, `Y`, or `Z`, default `Z`)"
         },
         {
           "name": "base",
@@ -451,7 +451,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Cylinder",
-      "description": "A cylinder (3D) from `base` along +z. Face roles: side bottom top. [shape; dimensions [3]]",
+      "description": "A cylinder (3D) from `base` along `axis` (default Z). Face roles: side, bottom, top (`ymin`/`ymax` when swept along Y). [shape; dimensions [3]]",
       "signature": "add_cylinder(base: list of 3 (number or text), h: number or text, r: number or text, [axis: text: `X`, `Y`, `Z`], [name: text])",
       "arguments": [
         {
@@ -459,7 +459,7 @@
           "type": "text: `X`, `Y`, `Z`",
           "required": false,
           "default": "Z",
-          "description": "this build: z only"
+          "description": "cylinder axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         {
           "name": "base",
@@ -1355,7 +1355,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Revolve",
-      "description": "A full turn of a Rect or Polygon profile about the axis through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height. [build; dimensions [3]]",
+      "description": "A full turn of a Rect or Polygon profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height; supports 3D Booleans and flush/transverse intersections. [build; dimensions [3]]",
       "signature": "add_revolve(center: list of 3 (number or text), profile: text or integer, [axis: text: `X`, `Y`, `Z`], [name: text])",
       "arguments": [
         {
@@ -1363,7 +1363,7 @@
           "type": "text: `X`, `Y`, `Z`",
           "required": false,
           "default": "Z",
-          "description": "the axis of revolution"
+          "description": "the axis of revolution (`X`, `Y`, or `Z`, default `Z`)"
         },
         {
           "name": "center",
@@ -1529,7 +1529,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Sphere",
-      "description": "A sphere (3D). One face, `surface`; it must not touch any other face. [shape; dimensions [3]]",
+      "description": "A sphere (3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused). [shape; dimensions [3]]",
       "signature": "add_sphere(center: list of 3 (number or text), r: number or text, [name: text])",
       "arguments": [
         {
@@ -1649,7 +1649,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Torus",
-      "description": "A torus along `axis` (default z, 3D). One face, `surface`. [shape; dimensions [3]]",
+      "description": "A torus along `axis` (default Z, 3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused). [shape; dimensions [3]]",
       "signature": "add_torus(center: list of 3 (number or text), major: number or text, minor: number or text, [axis: text: `X`, `Y`, `Z`], [name: text])",
       "arguments": [
         {
@@ -1657,7 +1657,7 @@
           "type": "text: `X`, `Y`, `Z`",
           "required": false,
           "default": "Z",
-          "description": "symmetry axis"
+          "description": "symmetry axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         {
           "name": "center",
@@ -3605,9 +3605,9 @@
       "name": "figure",
       "category": "Analyses & Fields",
       "access": "read",
-      "summary": "Draw the modes or 3D fields of a result",
-      "description": "Writes a 2D or 3D figure of the latest result of a physics as SVG or PNG (the extension of `path` decides). 2D kinds (`gallery`, `components`) align each mode's phase and draw on the mesh section with region outlines and in-plane arrows. 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`) evaluate `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` so normal-field discontinuities across material interfaces stay sharp, render with Z-buffered/translucent orthographic projection (`camera`, `show_edges`), and support zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).",
-      "signature": "figure(path: text, physics: text: `dfs`, `ems`, `sms`, [arrows: true or false], [at: number], [camera: object or list of 2 (number)], [clip: object or list of 6 (number or null)], [cmap: text: `inferno`, `viridis`, `cividis`, `coolwarm`], [columns: integer], [core: list of integer], [expr: text], [family: text], [isosurfaces: list of number], [kind: text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`], [max_modes: integer], [modes: list of integer], [panel_width: number], [periodic_phase: number], [periodic_shift: list of 3 (number)], [plane: text or object], [repeat_periodic: integer], [scale: number], [show_edges: text or true or false], [warp: number], [window: list of number])",
+      "summary": "Draw geometry, mesh, or result fields",
+      "description": "Renders a 2D or 3D figure of solved fields (`source: \"result\"`, default), the discretised mesh (`source: \"mesh\"`), or the evaluated CAD/B-rep geometry (`source: \"geometry\"`), written to `path` (.svg or .png) or rendered in-memory as a compact inline PNG (`path` omitted, `inline: true` by default; capped at 1 MP, <= 128 KiB, max 2 per call) alongside a compact spatial JSON manifest. Pre-solve `geometry` and `mesh` views default to `kind: \"quad\"` (2x2 Front XZ, Right YZ, Top XY, and Iso views in 3D, or cross-section in 2D) and support `overlay` (`\"regions\"`, `\"bcs\"`, `\"ports\"`, `\"pml\"`), `focus` (`\"all\"`, region/boundary/feature name, or `{ target?, bounds? }`), and `z_scale` exaggeration. Result views default to `kind: \"gallery\"`, with 2D kinds (`gallery`, `components`) aligning each mode's phase and 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`) evaluating `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` with optional `camera`, `show_edges`, and zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).",
+      "signature": "figure([arrows: true or false], [at: number], [camera: object or list of 2 (number)], [clip: object or list of 6 (number or null)], [cmap: text: `inferno`, `viridis`, `cividis`, `coolwarm`], [columns: integer], [core: list of integer], [expr: text], [family: text], [focus: text or object], [inline: true or false], [isosurfaces: list of number], [kind: text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`], [max_modes: integer], [modes: list of integer], [overlay: text: `regions`, `bcs`, `ports`, `pml`], [panel_width: number], [path: text], [periodic_phase: number], [periodic_shift: list of 3 (number)], [physics: text: `dfs`, `ems`, `sms`], [plane: text or object], [repeat_periodic: integer], [scale: number], [show_edges: text or true or false], [source: text: `result`, `mesh`, `geometry`], [warp: number], [window: list of number], [z_scale: number])",
       "arguments": [
         {
           "name": "arrows",
@@ -3673,6 +3673,20 @@
           "description": "the vector field to draw, by its prefix (u, E); default the first"
         },
         {
+          "name": "focus",
+          "type": "text or object",
+          "required": false,
+          "default": null,
+          "description": "optional framing target: \"all\", a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres"
+        },
+        {
+          "name": "inline",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "attach an inline PNG image to the engine side-channel (capped at 1 MP, <= 128 KiB, max 2 per call); defaults to true when `path` is omitted, false when `path` is given"
+        },
+        {
           "name": "isosurfaces",
           "type": "list of number",
           "required": false,
@@ -3681,10 +3695,10 @@
         },
         {
           "name": "kind",
-          "type": "text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`",
+          "type": "text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`",
           "required": false,
           "default": null,
-          "description": "figure layout: gallery (default), components, slice3d (3D planar slice), cutaway3d (3D clipped cutaway), isosurface3d (3D translucent marching-tets isosurfaces) or mesh3d (3D region/element surface view)"
+          "description": "figure layout: gallery (default for source=\"result\"), quad (2x2 Front XZ / Right YZ / Top XY / Iso views, default for source=\"geometry\" or \"mesh\"), components, slice3d (3D planar slice), cutaway3d (3D clipped cutaway), isosurface3d (3D translucent marching-tets isosurfaces), or mesh3d (3D region/element surface view)"
         },
         {
           "name": "max_modes",
@@ -3701,6 +3715,13 @@
           "description": "the modes to draw, numbered from 1; default the first max_modes"
         },
         {
+          "name": "overlay",
+          "type": "text: `regions`, `bcs`, `ports`, `pml`",
+          "required": false,
+          "default": null,
+          "description": "semantic coloring mode for geometry, mesh, and result mesh views: \"regions\" (default), \"bcs\" (boundary conditions), \"ports\" (wave/lumped/diffraction ports), or \"pml\" (absorbing layers)"
+        },
+        {
           "name": "panel_width",
           "type": "number",
           "required": false,
@@ -3710,9 +3731,9 @@
         {
           "name": "path",
           "type": "text",
-          "required": true,
+          "required": false,
           "default": null,
-          "description": "file to write, .svg or .png"
+          "description": "optional output location ending in .svg or .png; omit for in-memory inline PNG rendering with zero disk writes"
         },
         {
           "name": "periodic_phase",
@@ -3731,9 +3752,9 @@
         {
           "name": "physics",
           "type": "text: `dfs`, `ems`, `sms`",
-          "required": true,
+          "required": false,
           "default": null,
-          "description": "the three-letter code of the physics"
+          "description": "three-letter physics code (required when `source` is \"result\"; optional for \"mesh\" or \"geometry\" to scope mesh and BC/port overlays)"
         },
         {
           "name": "plane",
@@ -3764,6 +3785,13 @@
           "description": "3D wireframe overlay: \"regions\" (default for field views), \"mesh\" (default for mesh3d, or true) or \"none\" (or false)"
         },
         {
+          "name": "source",
+          "type": "text: `result`, `mesh`, `geometry`",
+          "required": false,
+          "default": null,
+          "description": "what to draw: \"result\" (default, solved fields of `physics`), \"mesh\" (pre-solve 2D/3D discretisation), or \"geometry\" (pre-solve evaluated CAD/B-rep)"
+        },
+        {
           "name": "warp",
           "type": "number",
           "required": false,
@@ -3776,9 +3804,16 @@
           "required": false,
           "default": null,
           "description": "[x0, x1, z0, z1] in metres; default the extent of the modes"
+        },
+        {
+          "name": "z_scale",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "optional positive vertical (z) visual exaggeration factor around z-midpoint for thin-film geometries (default 1.0)"
         }
       ],
-      "example": "{\"cmd\":\"figure\",\"args\":{\"path\":\"<path>\",\"physics\":\"dfs\"}}",
+      "example": "{\"cmd\":\"figure\",\"args\":{}}",
       "doc_file": "docs/api/figure.md"
     },
     {
@@ -3786,7 +3821,7 @@
       "category": "Geometry & Meshing",
       "access": "read",
       "summary": "Evaluate the geometry and list its names",
-      "description": "Evaluates the model and returns the region and boundary names a problem can use, and the bounding box. Instant; it reports a geometry that does not evaluate.",
+      "description": "Evaluates the model and returns the region names (with label, kind, area/volume `measure`, and per-region `bbox` `{ min, max }`), boundary names, groups, and overall bounding box a problem can use. Instant; it reports a geometry that does not evaluate.",
       "signature": "geometry_names()",
       "arguments": [],
       "example": "{\"cmd\":\"geometry_names\",\"args\":{}}",

@@ -27,15 +27,21 @@ fn doc_line(s: &str) -> String {
         .replace(['\n', '\r'], " ")
 }
 
-fn method(c: &CommandDesc) -> String {
+struct ParamLayout<'a> {
+    required: Vec<&'a str>,
+    optional: Vec<&'a str>,
+    docs: Vec<String>,
+    open: bool,
+}
+
+fn param_layout(c: &CommandDesc) -> ParamLayout<'_> {
     let props = c.schema.get("properties").and_then(Value::as_object);
-    let required: Vec<&str> = c
+    let required_list: Vec<&str> = c
         .schema
         .get("required")
         .and_then(Value::as_array)
         .map(|r| r.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let mut params = Vec::new();
     // a name that is a Python keyword cannot be written as `name=value`: the script uses `nyx.call("command", **{"from": 1})` and the stub accepts it
     let mut open = c
         .schema
@@ -44,29 +50,76 @@ fn method(c: &CommandDesc) -> String {
         .unwrap_or(false);
     let mut prop_entries: Vec<(&String, &Value)> = props.into_iter().flatten().collect();
     prop_entries.sort_by_key(|(k, _)| k.as_str());
+    let mut required = Vec::new();
+    let mut optional = Vec::new();
     let mut docs = Vec::new();
-    for (key, def) in &prop_entries {
+    for (key, def) in prop_entries {
         let d = def.get("description").and_then(Value::as_str).unwrap_or("");
         docs.push(format!("{key}: {}", doc_line(d)));
         if KEYWORDS.contains(&key.as_str())
             || !key.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
         {
             open = true;
-        } else if required.contains(&key.as_str()) {
-            params.push(format!("{key}: Any"));
+        } else if required_list.contains(&key.as_str()) {
+            required.push(key.as_str());
+        } else {
+            optional.push(key.as_str());
         }
     }
+    ParamLayout {
+        required,
+        optional,
+        docs,
+        open,
+    }
+}
+
+/// Compact single-line Python signature for inline error recovery hints (`usage: nyx.<cmd>(...)`).
+pub fn compact_signature(c: &CommandDesc) -> String {
+    let layout = param_layout(c);
+    let mut params: Vec<String> = layout.required.iter().map(|k| (*k).to_string()).collect();
+    params.extend(layout.optional.iter().map(|k| format!("{k}=...")));
+    match (params.is_empty(), layout.open) {
+        (true, false) => format!("nyx.{}()", c.name),
+        (true, true) => format!("nyx.{}(**kwargs)", c.name),
+        (false, false) => format!("nyx.{}(*, {})", c.name, params.join(", ")),
+        (false, true) => format!("nyx.{}(*, {}, **kwargs)", c.name, params.join(", ")),
+    }
+}
+
+/// Derives a script-only figure wrapper descriptor (`geometry_figure` or `mesh_figure`) from `figure`'s catalog entry, keeping `physics` optional.
+pub(crate) fn figure_alias_desc(
+    figure: &CommandDesc,
+    name: &str,
+    default_source: &str,
+) -> CommandDesc {
+    let mut c = figure.clone();
+    c.name = name.to_string();
+    c.title = format!(
+        "Draw pre-solve {default_source} view (defaults to source=\"{default_source}\", kind=\"quad\"; physics is optional)"
+    );
+    if let Some(obj) = c.schema.as_object_mut() {
+        obj.insert("required".to_string(), Value::Array(Vec::new()));
+    }
+    c
+}
+
+fn method(c: &CommandDesc) -> String {
+    let layout = param_layout(c);
+    let mut params: Vec<String> = layout
+        .required
+        .iter()
+        .map(|key| format!("{key}: Any"))
+        .collect();
     // required first, then the optional ones (a keyword-only parameter may follow another without a default, but keeping the order is clearer)
-    for (key, _) in &prop_entries {
-        if !required.contains(&key.as_str())
-            && !KEYWORDS.contains(&key.as_str())
-            && key.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
-        {
-            params.push(format!("{key}: Any = ..."));
-        }
-    }
+    params.extend(
+        layout
+            .optional
+            .iter()
+            .map(|key| format!("{key}: Any = ...")),
+    );
     // `*` must be followed by a named parameter, so a command with none takes `**more` alone
-    let sig = match (params.is_empty(), open) {
+    let sig = match (params.is_empty(), layout.open) {
         (true, false) => String::new(),
         (true, true) => ", **more: Any".to_string(),
         (false, false) => format!(", *, {}", params.join(", ")),
@@ -78,7 +131,7 @@ fn method(c: &CommandDesc) -> String {
     if !c.description.is_empty() {
         s.push_str(&format!("\n\n        {}", doc_line(&c.description)));
     }
-    for d in docs {
+    for d in layout.docs {
         s.push_str(&format!("\n\n        {d}"));
     }
     s.push_str("\"\"\"\n        ...\n");
@@ -127,8 +180,18 @@ pub fn nyx_pyi(engine: &Engine) -> String {
     }
     s.push_str("\nclass _Nyx:\n    aio: _NyxAio\n");
     s.push_str("    def call(self, name: str, args: dict[str, Any] = ..., /, **kwargs: Any) -> Any:\n        \"\"\"Any command by name, with its arguments as keywords or as one dict.\"\"\"\n        ...\n");
-    for c in engine.catalog() {
-        s.push_str(&method(&c));
+    let catalog = engine.catalog();
+    let fig_desc = catalog.iter().find(|c| c.name == "figure");
+    for c in &catalog {
+        s.push_str(&method(c));
+    }
+    if let Some(fig) = fig_desc {
+        s.push_str(&method(&figure_alias_desc(
+            fig,
+            "geometry_figure",
+            "geometry",
+        )));
+        s.push_str(&method(&figure_alias_desc(fig, "mesh_figure", "mesh")));
     }
     s.push_str("\nnyx: _Nyx\nparams: dict[str, Any]  # the values given to the script (script_run params); a script reads params.get(\"w\", 500e-9)\n");
     s.push_str(&crate::trace::stub());

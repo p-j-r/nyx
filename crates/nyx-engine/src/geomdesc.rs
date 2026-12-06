@@ -166,31 +166,31 @@ pub fn all() -> Vec<OpDesc> {
             req("min", Exprs(3), "lower corner (x, y, z)"),
             req("max", Exprs(3), "upper corner (x, y, z)"),
         ]),
-        d("Cylinder", "Cylinder", "A cylinder (3D) from `base` along +z. Face roles: side bottom top.", Shape, &[3], vec![
+        d("Cylinder", "Cylinder", "A cylinder (3D) from `base` along `axis` (default Z). Face roles: side, bottom, top (`ymin`/`ymax` when swept along Y).", Shape, &[3], vec![
             req("base", Exprs(3), "centre of the bottom face"),
-            opt("axis", Axis, "this build: z only", json!("Z")),
+            opt("axis", Axis, "cylinder axis (`X`, `Y`, or `Z`, default `Z`)", json!("Z")),
             req("r", Expr, "radius"),
             req("h", Expr, "height"),
         ]),
-        d("Sphere", "Sphere", "A sphere (3D). One face, `surface`; it must not touch any other face.", Shape, &[3], vec![
+        d("Sphere", "Sphere", "A sphere (3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused).", Shape, &[3], vec![
             req("center", Exprs(3), "centre"),
             req("r", Expr, "radius"),
         ]),
-        d("Cone", "Cone frustum", "A cone frustum (3D) along the axis from `base`; either radius may be 0. Faces side, bottom, top.", Shape, &[3], vec![
+        d("Cone", "Cone frustum", "A cone frustum (3D) along `axis` (default Z) from `base`; either radius may be 0. Faces side, bottom, top; supports 3D Booleans and flush/transverse intersections (grazing tangency is refused).", Shape, &[3], vec![
             req("base", Exprs(3), "centre of the bottom face"),
-            opt("axis", Axis, "the axis of the cone", json!("Z")),
+            opt("axis", Axis, "the axis of the cone (`X`, `Y`, or `Z`, default `Z`)", json!("Z")),
             req("r0", Expr, "radius at the bottom"),
             req("r1", Expr, "radius at the top"),
             req("h", Expr, "height"),
         ]),
-        d("Revolve", "Revolve", "A full turn of a Rect or Polygon profile about the axis through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height.", Build, &[3], vec![
+        d("Revolve", "Revolve", "A full turn of a Rect or Polygon profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height; supports 3D Booleans and flush/transverse intersections.", Build, &[3], vec![
             req("profile", Feature, "the 2D profile feature"),
-            opt("axis", Axis, "the axis of revolution", json!("Z")),
+            opt("axis", Axis, "the axis of revolution (`X`, `Y`, or `Z`, default `Z`)", json!("Z")),
             req("center", Exprs(3), "a point on the axis"),
         ]),
-        d("Torus", "Torus", "A torus along `axis` (default z, 3D). One face, `surface`.", Shape, &[3], vec![
+        d("Torus", "Torus", "A torus along `axis` (default Z, 3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused).", Shape, &[3], vec![
             req("center", Exprs(3), "centre"),
-            opt("axis", Axis, "symmetry axis", json!("Z")),
+            opt("axis", Axis, "symmetry axis (`X`, `Y`, or `Z`, default `Z`)", json!("Z")),
             req("major", Expr, "major radius"),
             req("minor", Expr, "minor radius"),
         ]),

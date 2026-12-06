@@ -651,6 +651,7 @@ impl Kernel {
         if let Some(w) = self.waiting() {
             return Err(RunError::new(format!("a script is still running, waiting for {w}: continue it with script_wait, or abandon it with script_wait cancel")));
         }
+        engine.clear_inline_images();
         self.active_script_name = name.to_string();
         self.calls = 0;
         self.allow_destructive = allow_destructive;
@@ -710,6 +711,7 @@ impl Kernel {
         }
         self.session_suspensions = 0;
         self.restore_engine(engine);
+        engine.clear_inline_images();
         self.out.lock().unwrap_or_else(|p| p.into_inner()).clear();
         Ok(())
     }
@@ -888,6 +890,7 @@ impl Kernel {
             self.paused = None;
             self.cancel_futures(engine);
             self.restore_engine(engine);
+            engine.clear_inline_images();
         }
     }
 
@@ -968,6 +971,7 @@ impl Kernel {
                         value,
                         printed: self.take_printed(),
                         calls: self.calls,
+                        images: engine.take_inline_images(),
                     }));
                 }
                 Next::Event(TurnEvent::FunctionCall {

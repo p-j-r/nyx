@@ -598,7 +598,7 @@
     "dims": [
       3
     ],
-    "doc": "A cylinder (3D) from `base` along +z. Face roles: side bottom top.",
+    "doc": "A cylinder (3D) from `base` along `axis` (default Z). Face roles: side, bottom, top (`ymin`/`ymax` when swept along Y).",
     "fields": [
       {
         "default": null,
@@ -609,7 +609,7 @@
       },
       {
         "default": "Z",
-        "doc": "this build: z only",
+        "doc": "cylinder axis (`X`, `Y`, or `Z`, default `Z`)",
         "name": "axis",
         "required": false,
         "type": "Axis"
@@ -641,7 +641,7 @@
             "Y",
             "Z"
           ],
-          "title": "this build: z only"
+          "title": "cylinder axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         "base": {
           "items": {
@@ -699,7 +699,7 @@
     "dims": [
       3
     ],
-    "doc": "A sphere (3D). One face, `surface`; it must not touch any other face.",
+    "doc": "A sphere (3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused).",
     "fields": [
       {
         "default": null,
@@ -764,7 +764,7 @@
     "dims": [
       3
     ],
-    "doc": "A cone frustum (3D) along the axis from `base`; either radius may be 0. Faces side, bottom, top.",
+    "doc": "A cone frustum (3D) along `axis` (default Z) from `base`; either radius may be 0. Faces side, bottom, top; supports 3D Booleans and flush/transverse intersections (grazing tangency is refused).",
     "fields": [
       {
         "default": null,
@@ -775,7 +775,7 @@
       },
       {
         "default": "Z",
-        "doc": "the axis of the cone",
+        "doc": "the axis of the cone (`X`, `Y`, or `Z`, default `Z`)",
         "name": "axis",
         "required": false,
         "type": "Axis"
@@ -814,7 +814,7 @@
             "Y",
             "Z"
           ],
-          "title": "the axis of the cone"
+          "title": "the axis of the cone (`X`, `Y`, or `Z`, default `Z`)"
         },
         "base": {
           "items": {
@@ -885,7 +885,7 @@
     "dims": [
       3
     ],
-    "doc": "A full turn of a Rect or Polygon profile about the axis through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height.",
+    "doc": "A full turn of a Rect or Polygon profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height; supports 3D Booleans and flush/transverse intersections.",
     "fields": [
       {
         "default": null,
@@ -896,7 +896,7 @@
       },
       {
         "default": "Z",
-        "doc": "the axis of revolution",
+        "doc": "the axis of revolution (`X`, `Y`, or `Z`, default `Z`)",
         "name": "axis",
         "required": false,
         "type": "Axis"
@@ -921,7 +921,7 @@
             "Y",
             "Z"
           ],
-          "title": "the axis of revolution"
+          "title": "the axis of revolution (`X`, `Y`, or `Z`, default `Z`)"
         },
         "center": {
           "items": {
@@ -966,7 +966,7 @@
     "dims": [
       3
     ],
-    "doc": "A torus along `axis` (default z, 3D). One face, `surface`.",
+    "doc": "A torus along `axis` (default Z, 3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused).",
     "fields": [
       {
         "default": null,
@@ -977,7 +977,7 @@
       },
       {
         "default": "Z",
-        "doc": "symmetry axis",
+        "doc": "symmetry axis (`X`, `Y`, or `Z`, default `Z`)",
         "name": "axis",
         "required": false,
         "type": "Axis"
@@ -1009,7 +1009,7 @@
             "Y",
             "Z"
           ],
-          "title": "symmetry axis"
+          "title": "symmetry axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         "center": {
           "items": {

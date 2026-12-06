@@ -2,7 +2,7 @@
 
 **Sphere** · access `edit`: changes the project
 
-A sphere (3D). One face, `surface`; it must not touch any other face. [shape; dimensions [3]]
+A sphere (3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused). [shape; dimensions [3]]
 
 ## Arguments
 

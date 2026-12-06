@@ -2,7 +2,7 @@
 
 **Evaluate the geometry and list its names** · access `read`: reads the project or the results
 
-Evaluates the model and returns the region and boundary names a problem can use, and the bounding box. Instant; it reports a geometry that does not evaluate.
+Evaluates the model and returns the region names (with label, kind, area/volume `measure`, and per-region `bbox` `{ min, max }`), boundary names, groups, and overall bounding box a problem can use. Instant; it reports a geometry that does not evaluate.
 
 ## Arguments
 

@@ -246,7 +246,7 @@ class Session:
     def geometry_names(self) -> Any:
         """Evaluate the geometry and list its names
 
-        Evaluates the model and returns the region and boundary names a problem can use, and the bounding box. Instant; it reports a geometry that does not evaluate."""
+        Evaluates the model and returns the region names (with label, kind, area/volume `measure`, and per-region `bbox` `{ min, max }`), boundary names, groups, and overall bounding box a problem can use. Instant; it reports a geometry that does not evaluate."""
         ...
     def list_physics(self) -> Any:
         """List the physics of this build
@@ -1390,10 +1390,10 @@ class Session:
 
         physics: the three-letter code of the physics"""
         ...
-    def figure(self, *, path: Any, physics: Any, arrows: Any = ..., at: Any = ..., camera: Any = ..., clip: Any = ..., cmap: Any = ..., columns: Any = ..., core: Any = ..., expr: Any = ..., family: Any = ..., isosurfaces: Any = ..., kind: Any = ..., max_modes: Any = ..., modes: Any = ..., panel_width: Any = ..., periodic_phase: Any = ..., periodic_shift: Any = ..., plane: Any = ..., repeat_periodic: Any = ..., scale: Any = ..., show_edges: Any = ..., warp: Any = ..., window: Any = ...) -> Any:
-        """Draw the modes or 3D fields of a result
+    def figure(self, *, arrows: Any = ..., at: Any = ..., camera: Any = ..., clip: Any = ..., cmap: Any = ..., columns: Any = ..., core: Any = ..., expr: Any = ..., family: Any = ..., focus: Any = ..., inline: Any = ..., isosurfaces: Any = ..., kind: Any = ..., max_modes: Any = ..., modes: Any = ..., overlay: Any = ..., panel_width: Any = ..., path: Any = ..., periodic_phase: Any = ..., periodic_shift: Any = ..., physics: Any = ..., plane: Any = ..., repeat_periodic: Any = ..., scale: Any = ..., show_edges: Any = ..., source: Any = ..., warp: Any = ..., window: Any = ..., z_scale: Any = ...) -> Any:
+        """Draw geometry, mesh, or result fields
 
-        Writes a 2D or 3D figure of the latest result of a physics as SVG or PNG (the extension of `path` decides). 2D kinds (`gallery`, `components`) align each mode's phase and draw on the mesh section with region outlines and in-plane arrows. 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`) evaluate `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` so normal-field discontinuities across material interfaces stay sharp, render with Z-buffered/translucent orthographic projection (`camera`, `show_edges`), and support zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).
+        Renders a 2D or 3D figure of solved fields (`source: "result"`, default), the discretised mesh (`source: "mesh"`), or the evaluated CAD/B-rep geometry (`source: "geometry"`), written to `path` (.svg or .png) or rendered in-memory as a compact inline PNG (`path` omitted, `inline: true` by default; capped at 1 MP, <= 128 KiB, max 2 per call) alongside a compact spatial JSON manifest. Pre-solve `geometry` and `mesh` views default to `kind: "quad"` (2x2 Front XZ, Right YZ, Top XY, and Iso views in 3D, or cross-section in 2D) and support `overlay` (`"regions"`, `"bcs"`, `"ports"`, `"pml"`), `focus` (`"all"`, region/boundary/feature name, or `{ target?, bounds? }`), and `z_scale` exaggeration. Result views default to `kind: "gallery"`, with 2D kinds (`gallery`, `components`) aligning each mode's phase and 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`) evaluating `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` with optional `camera`, `show_edges`, and zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).
 
         arrows: arrows of the in-plane motion, default true
 
@@ -1413,23 +1413,29 @@ class Session:
 
         family: the vector field to draw, by its prefix (u, E); default the first
 
+        focus: optional framing target: "all", a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres
+
+        inline: attach an inline PNG image to the engine side-channel (capped at 1 MP, <= 128 KiB, max 2 per call); defaults to true when `path` is omitted, false when `path` is given
+
         isosurfaces: threshold levels for isosurface3d (default [0.25, 0.6] of peak, or [-0.6, -0.25, 0.25, 0.6] on signed formulas)
 
-        kind: figure layout: gallery (default), components, slice3d (3D planar slice), cutaway3d (3D clipped cutaway), isosurface3d (3D translucent marching-tets isosurfaces) or mesh3d (3D region/element surface view)
+        kind: figure layout: gallery (default for source="result"), quad (2x2 Front XZ / Right YZ / Top XY / Iso views, default for source="geometry" or "mesh"), components, slice3d (3D planar slice), cutaway3d (3D clipped cutaway), isosurface3d (3D translucent marching-tets isosurfaces), or mesh3d (3D region/element surface view)
 
         max_modes: how many modes when `modes` is not given, default 12
 
         modes: the modes to draw, numbered from 1; default the first max_modes
 
+        overlay: semantic coloring mode for geometry, mesh, and result mesh views: "regions" (default), "bcs" (boundary conditions), "ports" (wave/lumped/diffraction ports), or "pml" (absorbing layers)
+
         panel_width: width of a panel in drawing units, default 250
 
-        path: file to write, .svg or .png
+        path: optional output location ending in .svg or .png; omit for in-memory inline PNG rendering with zero disk writes
 
         periodic_phase: explicit Bloch phase advance per period in radians for repeat_periodic; auto-detected from result scalars or periodic BC when omitted
 
         periodic_shift: explicit [dx, dy, dz] lattice translation in metres for repeat_periodic; auto-detected from periodic faces or y-extent when omitted
 
-        physics: the three-letter code of the physics
+        physics: three-letter physics code (required when `source` is "result"; optional for "mesh" or "geometry" to scope mesh and BC/port overlays)
 
         plane: slice plane for slice3d: "x"/"y"/"z", { "axis": "x"|"y"|"z", "at": metres }, or { "origin": [x, y, z], "normal": [nx, ny, nz] }
 
@@ -1439,9 +1445,13 @@ class Session:
 
         show_edges: 3D wireframe overlay: "regions" (default for field views), "mesh" (default for mesh3d, or true) or "none" (or false)
 
+        source: what to draw: "result" (default, solved fields of `physics`), "mesh" (pre-solve 2D/3D discretisation), or "geometry" (pre-solve evaluated CAD/B-rep)
+
         warp: largest motion of the deformed shape as a fraction of the window width; default 0.05 for a displacement (vector field `u`) and 0 for any other field; 0 draws the undeformed section
 
-        window: [x0, x1, z0, z1] in metres; default the extent of the modes"""
+        window: [x0, x1, z0, z1] in metres; default the extent of the modes
+
+        z_scale: optional positive vertical (z) visual exaggeration factor around z-midpoint for thin-film geometries (default 1.0)"""
         ...
     def circuit_quantize(self, *, basis: Any = ..., branches: Any = ..., custom_z: Any = ..., flux_grouping: Any = ..., from_fem: Any = ..., ground_node: Any = ..., gyrators: Any = ..., loop_flux_phi0: Any = ..., mutual_inductances: Any = ..., name: Any = ..., offset_charges: Any = ..., singular_policy: Any = ...) -> Any:
         """Quantize a superconducting circuit
@@ -1732,7 +1742,7 @@ class Session:
     def add_cylinder(self, *, base: Any, h: Any, r: Any, axis: Any = ..., name: Any = ...) -> Any:
         """Cylinder
 
-        A cylinder (3D) from `base` along +z. Face roles: side bottom top. [shape; dimensions [3]]
+        A cylinder (3D) from `base` along `axis` (default Z). Face roles: side, bottom, top (`ymin`/`ymax` when swept along Y). [shape; dimensions [3]]
 
         axis: 
 
@@ -1747,7 +1757,7 @@ class Session:
     def add_sphere(self, *, center: Any, r: Any, name: Any = ...) -> Any:
         """Sphere
 
-        A sphere (3D). One face, `surface`; it must not touch any other face. [shape; dimensions [3]]
+        A sphere (3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused). [shape; dimensions [3]]
 
         center: 
 
@@ -1758,7 +1768,7 @@ class Session:
     def add_cone(self, *, base: Any, h: Any, r0: Any, r1: Any, axis: Any = ..., name: Any = ...) -> Any:
         """Cone frustum
 
-        A cone frustum (3D) along the axis from `base`; either radius may be 0. Faces side, bottom, top. [shape; dimensions [3]]
+        A cone frustum (3D) along `axis` (default Z) from `base`; either radius may be 0. Faces side, bottom, top; supports 3D Booleans and flush/transverse intersections (grazing tangency is refused). [shape; dimensions [3]]
 
         axis: 
 
@@ -1775,7 +1785,7 @@ class Session:
     def add_revolve(self, *, center: Any, profile: Any, axis: Any = ..., name: Any = ...) -> Any:
         """Revolve
 
-        A full turn of a Rect or Polygon profile about the axis through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height. [build; dimensions [3]]
+        A full turn of a Rect or Polygon profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height; supports 3D Booleans and flush/transverse intersections. [build; dimensions [3]]
 
         axis: 
 
@@ -1788,7 +1798,7 @@ class Session:
     def add_torus(self, *, center: Any, major: Any, minor: Any, axis: Any = ..., name: Any = ...) -> Any:
         """Torus
 
-        A torus along `axis` (default z, 3D). One face, `surface`. [shape; dimensions [3]]
+        A torus along `axis` (default Z, 3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused). [shape; dimensions [3]]
 
         axis: 
 

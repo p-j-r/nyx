@@ -60,7 +60,7 @@ pub mod vvuq_report;
 pub mod worker;
 
 pub use commands::{Access, CommandDesc};
-pub use engine::Engine;
+pub use engine::{Engine, InlineImage};
 pub use estimate::{Estimate, History};
 pub use jobs::{JobId, JobInfo, JobOutput, JobRunner, JobState, Lane, Submit, WorkerRun};
 pub use meshing::{FemcoreMesher, MeshedModel, Mesher};

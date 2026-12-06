@@ -112,7 +112,9 @@ struct Linter<'a> {
     name: &'a str,
     src: &'a str,
     catalog: &'a HashMap<&'a str, &'a CommandDesc>,
+    aliases: &'a HashMap<&'a str, CommandDesc>,
     cmd_names: &'a [&'a str],
+    alias_names: &'a [&'a str],
     in_try_body: usize,
     problems: Vec<String>,
 }
@@ -127,6 +129,7 @@ impl Linter<'_> {
     fn check_enum(
         &mut self,
         cmd: &str,
+        desc: &CommandDesc,
         param: &str,
         param_schema: &Value,
         val: &str,
@@ -154,8 +157,9 @@ impl Linter<'_> {
             .map(|c| format!("'{c}'"))
             .collect::<Vec<_>>()
             .join(", ");
+        let usage = crate::stubs::compact_signature(desc);
         self.push(format!(
-            "{}:{line}: invalid value '{val}' for `{param}` in `nyx.{cmd}`{hint} (expected one of: {valid})",
+            "{}:{line}: invalid value '{val}' for `{param}` in `nyx.{cmd}`{hint} (expected one of: {valid})\nusage: {usage}",
             self.name
         ));
     }
@@ -163,6 +167,7 @@ impl Linter<'_> {
     fn check_unknown_kwarg(
         &mut self,
         cmd: &str,
+        desc: &CommandDesc,
         kw: &str,
         props: Option<&serde_json::Map<String, Value>>,
         offset: usize,
@@ -172,8 +177,9 @@ impl Linter<'_> {
             .and_then(|p| closest(kw, p.keys().map(String::as_str)))
             .map(|(best, _)| format!("; did you mean '{best}'?"))
             .unwrap_or_default();
+        let usage = crate::stubs::compact_signature(desc);
         self.push(format!(
-            "{}:{line}: unknown keyword argument '{kw}' for `nyx.{cmd}`{hint}",
+            "{}:{line}: unknown keyword argument '{kw}' for `nyx.{cmd}`{hint}\nusage: {usage}",
             self.name
         ));
     }
@@ -186,10 +192,21 @@ impl Linter<'_> {
         arguments: &Arguments,
         offset: usize,
     ) {
-        let Some(desc) = self.catalog.get(cmd) else {
+        let desc = self
+            .catalog
+            .get(cmd)
+            .copied()
+            .or_else(|| (!is_aio).then(|| self.aliases.get(cmd)).flatten());
+        let Some(desc) = desc else {
             let line = line_of(self.src, offset);
             let prefix = if is_aio { "aio." } else { "" };
-            let hint = closest(cmd, self.cmd_names.iter().copied())
+            let candidates = self.cmd_names.iter().copied().chain(
+                (!is_aio)
+                    .then_some(self.alias_names.iter().copied())
+                    .into_iter()
+                    .flatten(),
+            );
+            let hint = closest(cmd, candidates)
                 .filter(|(_, dist)| *dist <= 3)
                 .map(|(best, _)| format!("; did you mean `nyx.{prefix}{best}`?"))
                 .unwrap_or_default();
@@ -218,6 +235,7 @@ impl Linter<'_> {
                 if let Expr::StringLiteral(s) = &k.value {
                     self.check_enum(
                         cmd,
+                        desc,
                         param,
                         param_schema,
                         s.value.to_str(),
@@ -225,7 +243,7 @@ impl Linter<'_> {
                     );
                 }
             } else if !allow_additional && !has_kw_splat {
-                self.check_unknown_kwarg(cmd, param, props, k_offset);
+                self.check_unknown_kwarg(cmd, desc, param, props, k_offset);
             }
         }
 
@@ -244,6 +262,7 @@ impl Linter<'_> {
                         if let Expr::StringLiteral(val_lit) = &item.value {
                             self.check_enum(
                                 cmd,
+                                desc,
                                 param,
                                 param_schema,
                                 val_lit.value.to_str(),
@@ -251,7 +270,7 @@ impl Linter<'_> {
                             );
                         }
                     } else if !allow_additional && !has_dict_splat {
-                        self.check_unknown_kwarg(cmd, param, props, k_offset);
+                        self.check_unknown_kwarg(cmd, desc, param, props, k_offset);
                     }
                 }
             }
@@ -325,12 +344,26 @@ pub fn check(name: &str, src: &str, engine: &Engine) -> Result<(), String> {
     let catalog = engine.catalog();
     let by_name: HashMap<&str, &CommandDesc> =
         catalog.iter().map(|c| (c.name.as_str(), c)).collect();
+    let mut aliases = HashMap::new();
+    if let Some(&fig) = by_name.get("figure") {
+        aliases.insert(
+            "geometry_figure",
+            crate::stubs::figure_alias_desc(fig, "geometry_figure", "geometry"),
+        );
+        aliases.insert(
+            "mesh_figure",
+            crate::stubs::figure_alias_desc(fig, "mesh_figure", "mesh"),
+        );
+    }
     let cmd_names: Vec<&str> = catalog.iter().map(|c| c.name.as_str()).collect();
+    let alias_names: Vec<&str> = aliases.keys().copied().collect();
     let mut linter = Linter {
         name,
         src,
         catalog: &by_name,
+        aliases: &aliases,
         cmd_names: &cmd_names,
+        alias_names: &alias_names,
         in_try_body: 0,
         problems: Vec::new(),
     };

@@ -65,11 +65,13 @@ pub struct HighlightResult {
     pub diagnostics: Vec<DiagnosticSpan>,
 }
 
-/// Returns the set of valid attribute names on `nyx`: every engine catalog command name plus `"call"` and `"aio"`.
+/// Returns the set of valid attribute names on `nyx`: every engine catalog command name plus `"call"`, `"aio"`, `"geometry_figure"`, and `"mesh_figure"`.
 pub fn command_names(engine: &Engine) -> HashSet<String> {
     let mut names: HashSet<String> = engine.catalog().into_iter().map(|c| c.name).collect();
     names.insert("call".to_string());
     names.insert("aio".to_string());
+    names.insert("geometry_figure".to_string());
+    names.insert("mesh_figure".to_string());
     names
 }
 

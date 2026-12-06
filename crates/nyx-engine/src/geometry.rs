@@ -192,9 +192,24 @@ pub fn names(list: &FeatureList) -> Result<Value, Error> {
     }
     boundaries.sort_unstable();
     boundaries.dedup();
+    let regions: Vec<Value> = labels
+        .domains
+        .iter()
+        .map(|d| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("label".into(), json!(d.id));
+            obj.insert("name".into(), json!(d.name));
+            obj.insert("kind".into(), json!(format!("{:?}", d.kind)));
+            if let Some(r) = ev.regions().get(d.region as usize) {
+                obj.insert("measure".into(), json!(r.measure));
+                obj.insert("bbox".into(), json!({ "min": r.bbox.lo, "max": r.bbox.hi }));
+            }
+            Value::Object(obj)
+        })
+        .collect();
     let b = ev.bounds();
     Ok(json!({
-        "regions": labels.domains.iter().map(|d| json!({ "label": d.id, "name": d.name, "kind": format!("{:?}", d.kind) })).collect::<Vec<_>>(),
+        "regions": regions,
         "boundaries": boundaries,
         "groups": labels.groups.iter().map(|g| json!({ "name": g.name, "rule": g.rule })).collect::<Vec<_>>(),
         "bounds": { "min": b.lo, "max": b.hi },

@@ -4079,6 +4079,32 @@
         "family": {
           "type": "string"
         },
+        "focus": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "properties": {
+                "bounds": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "maxItems": 6,
+                  "minItems": 6,
+                  "type": "array"
+                },
+                "target": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "inline": {
+          "type": "boolean"
+        },
         "isosurfaces": {
           "items": {
             "type": "number"
@@ -4092,7 +4118,8 @@
             "slice3d",
             "cutaway3d",
             "isosurface3d",
-            "mesh3d"
+            "mesh3d",
+            "quad"
           ],
           "type": "string"
         },
@@ -4106,6 +4133,15 @@
             "type": "integer"
           },
           "type": "array"
+        },
+        "overlay": {
+          "enum": [
+            "regions",
+            "bcs",
+            "ports",
+            "pml"
+          ],
+          "type": "string"
         },
         "panel_width": {
           "type": "number"
@@ -4169,6 +4205,14 @@
             }
           ]
         },
+        "source": {
+          "enum": [
+            "result",
+            "mesh",
+            "geometry"
+          ],
+          "type": "string"
+        },
         "warp": {
           "minimum": 0,
           "type": "number"
@@ -4178,15 +4222,15 @@
             "type": "number"
           },
           "type": "array"
+        },
+        "z_scale": {
+          "type": "number"
         }
       },
-      "required": [
-        "physics",
-        "path"
-      ],
+      "required": [],
       "type": "object"
     },
-    "title": "Draw the modes or 3D fields of a result"
+    "title": "Draw geometry, mesh, or result fields"
   },
   {
     "access": "expensive",
@@ -5366,7 +5410,7 @@
             "Y",
             "Z"
           ],
-          "title": "this build: z only"
+          "title": "cylinder axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         "base": {
           "items": {
@@ -5477,7 +5521,7 @@
             "Y",
             "Z"
           ],
-          "title": "the axis of the cone"
+          "title": "the axis of the cone (`X`, `Y`, or `Z`, default `Z`)"
         },
         "base": {
           "items": {
@@ -5555,7 +5599,7 @@
             "Y",
             "Z"
           ],
-          "title": "the axis of revolution"
+          "title": "the axis of revolution (`X`, `Y`, or `Z`, default `Z`)"
         },
         "center": {
           "items": {
@@ -5609,7 +5653,7 @@
             "Y",
             "Z"
           ],
-          "title": "symmetry axis"
+          "title": "symmetry axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         "center": {
           "items": {

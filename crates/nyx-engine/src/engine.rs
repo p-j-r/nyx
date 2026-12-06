@@ -21,6 +21,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[derive(Clone, Debug)]
+pub struct InlineImage {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub label: String,
+}
+
 #[derive(Clone)]
 pub(crate) struct Stored {
     pub result: Arc<SolveResult>,
@@ -157,6 +165,8 @@ pub struct Engine {
     pub(crate) sweep_previews: crate::sweep::SweepPreviewCache,
     /// pool of warm persistent `--worker-loop` child worker processes reused across isolated solves/optimizations
     pub(crate) worker_pool: Arc<crate::worker::WorkerPool>,
+    /// in-memory inline PNG images attached during the current script/tool call (max 2 per call)
+    pub(crate) inline_images: std::sync::Mutex<Vec<InlineImage>>,
 }
 
 /// What a worker reported, in words for the log of the run.
@@ -377,7 +387,28 @@ impl Engine {
             circuit_runs: Default::default(),
             sweep_previews: Default::default(),
             worker_pool: Arc::new(crate::worker::WorkerPool::new()),
+            inline_images: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Clears all inline images accumulated in the side-channel for the current call.
+    pub fn clear_inline_images(&self) {
+        self.inline_images.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Drains and returns all inline images accumulated in the side-channel during the current call.
+    pub fn take_inline_images(&self) -> Vec<InlineImage> {
+        std::mem::take(&mut *self.inline_images.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Attaches an inline image to the side-channel, enforcing a maximum of 2 images per call.
+    pub(crate) fn push_inline_image(&self, img: InlineImage) -> Result<(), &'static str> {
+        let mut guard = self.inline_images.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 2 {
+            return Err("max 2 inline images per call");
+        }
+        guard.push(img);
+        Ok(())
     }
 
     /// Names the script that drives this engine (`name`, `text`): every run recorded while it is set keeps the text, with its hash in the file name,
