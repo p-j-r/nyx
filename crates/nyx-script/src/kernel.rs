@@ -43,6 +43,8 @@ pub const POLLABLE: &[&str] = &[
     "job_wait",
     "queue_wait",
     "circuit_sweep",
+    "sensitivity_run",
+    "optimize_run",
 ];
 
 /// How often the host asks the engine whether a job has finished.
@@ -387,7 +389,7 @@ fn start_poll(engine: &mut Engine, cmd: &str, a: &Value) -> Result<Option<Poll>,
     };
     match cmd {
         "solve_run" | "convergence_check" | "mesh_build" | "export_results" | "open_results"
-        | "circuit_sweep" => {
+        | "circuit_sweep" | "sensitivity_run" | "optimize_run" => {
             if a.get("wait").and_then(Value::as_bool) == Some(false) {
                 return Ok(None);
             }

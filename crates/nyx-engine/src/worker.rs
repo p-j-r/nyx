@@ -15,7 +15,8 @@
 //! same round trip as opening a results file. The worker exits when its standard input closes, so it never outlives the process that started it.
 
 use crate::engine::Engine;
-use crate::jobs::WorkerRun;
+use crate::jobs::{OptimizeOutcome, WorkerRun};
+use crate::meshing::MeshedModel;
 use crate::project::Project;
 use femcore::progress::Progress;
 use nyx_physics::{Error, SolveResult};
@@ -191,18 +192,23 @@ pub(crate) fn parse_stdin_budget_cmd(line: &str) -> Option<usize> {
 }
 
 /// The worker program: `nyx-worker --job FOLDER` solves one job; `nyx-worker --worker WORKSPACE` is the queue worker of a workspace (Q3,
-/// `shared_queue::run_queue`). Returns the exit code (0 when it ran, whatever the solve's outcome: the outcome is in the `done` message).
+/// `shared_queue::run_queue`); `nyx-worker --worker-loop` serves multiple sequential job folders over stdio. Returns the exit code (0 when it
+/// ran cleanly, whatever the job's outcome: the outcome is in the `done` message).
 pub fn serve(args: &[String]) -> i32 {
     if let [flag, workspace] = args {
         if flag == "--worker" {
             return serve_queue(Path::new(workspace));
         }
     }
+    if matches!(args, [flag] if flag == "--worker-loop") {
+        return serve_loop();
+    }
     let dir = match args {
         [flag, dir] if flag == "--job" => PathBuf::from(dir),
         _ => {
             eprintln!("usage: nyx-worker --job FOLDER   (a folder written by an engine: project.nyx.json and job.json; this program is started by nyx, not by hand)
-       nyx-worker --worker WORKSPACE   (the queue worker of a workspace folder)");
+       nyx-worker --worker WORKSPACE   (the queue worker of a workspace folder)
+       nyx-worker --worker-loop        (persistent worker loop serving job folders over stdio)");
             return 2;
         }
     };
@@ -228,11 +234,100 @@ pub fn serve(args: &[String]) -> i32 {
         Ok(()) => 0,
         Err(message) => {
             say(
-                &json!({ "done": { "ok": false, "error": { "code": "solver", "message": message }, "has_results": false } }),
+                &json!({ "done": { "ok": false, "error": { "code": "solver", "message": message }, "has_results": false, "pid": std::process::id() } }),
             );
             1
         }
     }
+}
+
+/// Persistent worker entrypoint (`nyx-worker --worker-loop`, `nyx-mcp --worker-loop`, `nyx --worker-loop`):
+/// prints `@nyx {"ready":true,"pid":...}`, keeps loaded materials, cached meshes, Rayon pool, and `femcore`
+/// symbolic factorizations warm in RAM across sequential jobs received as `{"cmd":"job","dir":"..."}` lines on stdin,
+/// and exits cleanly on `{"cmd":"shutdown"}` or parent stdin EOF.
+#[cfg(feature = "hdf5")]
+pub fn serve_loop() -> i32 {
+    use std::io::BufRead;
+    use std::sync::mpsc;
+
+    enum LoopCmd {
+        Job(PathBuf),
+        Shutdown,
+    }
+
+    let mut state = LoopState::new();
+    let pid = std::process::id();
+    let (tx, rx) = mpsc::channel::<LoopCmd>();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => std::process::exit(3),
+                Ok(_) => {
+                    if let Some(threads) = parse_stdin_budget_cmd(&line) {
+                        femcore::par::set_active_budget(threads);
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                        continue;
+                    };
+                    match v.get("cmd").and_then(Value::as_str) {
+                        Some("job") => {
+                            if let Some(dir) = v.get("dir").and_then(Value::as_str) {
+                                if tx.send(LoopCmd::Job(PathBuf::from(dir))).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Some("shutdown") => {
+                            let _ = tx.send(LoopCmd::Shutdown);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    say(&json!({ "ready": true, "pid": pid }));
+    while let Ok(cmd) = rx.recv() {
+        let LoopCmd::Job(dir) = cmd else {
+            break;
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job_dir(&dir, &mut state)));
+        match res {
+            Ok(Ok(done)) => say(&json!({ "done": done })),
+            Ok(Err(message)) => say(&json!({
+                "done": {
+                    "ok": false,
+                    "error": { "code": "solver", "message": message },
+                    "has_results": false,
+                    "pid": pid
+                }
+            })),
+            Err(_) => {
+                say(&json!({
+                    "done": {
+                        "ok": false,
+                        "error": { "code": "solver", "message": "worker panicked while running the job" },
+                        "has_results": false,
+                        "pid": pid
+                    }
+                }));
+                return 101;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(not(feature = "hdf5"))]
+pub fn serve_loop() -> i32 {
+    eprintln!("this build of nyx-worker has no HDF5 support, so it cannot hand results back");
+    1
 }
 
 /// The queue worker: runs the items of the workspace queue until it has been idle for a while (`NYX_QUEUE_IDLE_SECS`, 30 by default). Unlike a
@@ -278,37 +373,56 @@ fn job_file_mode(dir: &Path) -> u32 {
 }
 
 #[cfg(feature = "hdf5")]
-fn serve_job(dir: &Path) -> Result<(), String> {
-    let file_mode = job_file_mode(dir);
-    let read =
-        |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
-    let job: Value = serde_json::from_str(&read("job.json")?).map_err(|e| format!("job.json: {e}"))?;
-    let targets: Vec<String> = job["targets"]
-        .as_array()
-        .ok_or("job.json has no targets")?
-        .iter()
-        .filter_map(|t| t.as_str().map(String::from))
-        .collect();
-    let texts: BTreeMap<String, String> = job["materials"]
-        .as_object()
-        .ok_or("job.json has no materials")?
-        .iter()
-        .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_string())))
-        .collect();
-    let project = Project::from_json(&read("project.nyx.json")?).map_err(|e| e.to_string())?;
-    let base_dirs = crate::materials::default_dirs();
-    let library = if base_dirs.is_empty() {
-        femcore::material::Library::default().with_texts(&texts)
-    } else {
-        let (base_lib, _) = crate::materials::load_library(&base_dirs);
-        femcore::material::BaseLibrary::from_library(base_lib).to_library().with_texts(&texts)
+struct LoopState {
+    base: Option<Arc<femcore::material::BaseLibrary>>,
+    plain_library: Arc<femcore::material::Library>,
+    plain_library_hash: String,
+    cached_model: Option<(String, Arc<crate::meshing::MeshedModel>)>,
+}
+
+#[cfg(feature = "hdf5")]
+impl LoopState {
+    fn new() -> Self {
+        let base_dirs = crate::materials::default_dirs();
+        if base_dirs.is_empty() {
+            let plain_library = Arc::new(femcore::material::Library::default());
+            let plain_library_hash = crate::engine::hash_library(&plain_library);
+            Self { base: None, plain_library, plain_library_hash, cached_model: None }
+        } else {
+            let (base_lib, _) = crate::materials::load_library(&base_dirs);
+            let base = femcore::material::BaseLibrary::from_library(base_lib);
+            let plain_library = Arc::new(base.to_library());
+            let plain_library_hash = crate::engine::hash_library(&plain_library);
+            Self { base: Some(base), plain_library, plain_library_hash, cached_model: None }
+        }
     }
-    .map_err(|errs| {
-        format!("the materials do not read: {}", errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "))
-    })?;
-    let mut e = Engine::with(crate::registry(), Arc::new(crate::meshing::FemcoreMesher));
-    e.set_base_library(library);
-    e.set_project(project);
+
+    fn build_engine(&self, project: Project, texts: &BTreeMap<String, String>) -> Result<Engine, String> {
+        let mut e = if texts.is_empty() {
+            Engine::with_base_library(Arc::clone(&self.plain_library), self.plain_library_hash.clone())
+        } else {
+            let library = match &self.base {
+                Some(base) => base.to_library().with_texts(texts),
+                None => femcore::material::Library::default().with_texts(texts),
+            }
+            .map_err(|errs| {
+                format!(
+                    "the materials do not read: {}",
+                    errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ")
+                )
+            })?;
+            let mut eng = Engine::with(crate::registry(), Arc::new(crate::meshing::FemcoreMesher));
+            eng.isolable = true;
+            eng.set_base_library(library);
+            eng
+        };
+        e.set_project(project);
+        Ok(e)
+    }
+}
+
+#[cfg(feature = "hdf5")]
+fn apply_job_path_roots(e: &mut Engine, job: &Value) -> Result<(), String> {
     if let Some(arr) = job.get("path_roots").and_then(Value::as_array) {
         let roots: Vec<PathBuf> = arr
             .iter()
@@ -322,36 +436,14 @@ fn serve_job(dir: &Path) -> Result<(), String> {
     } else if let Some(root) = job.get("path_root").and_then(Value::as_str) {
         e.set_path_root(Some(Path::new(root)))?;
     }
-    if job.get("seed_results").and_then(Value::as_bool) == Some(true) {
-        let seed_path = dir.join("seed_results.h5");
-        if seed_path.is_file() {
-            let stored = crate::h5io::read_results(&seed_path)?;
-            e.install_seeded_results(&stored).map_err(|err| err.to_string())?;
-        }
-    }
-    if std::env::var("NYX_WORKER_DRILL").as_deref() == Ok("abort") {
-        // a crash drill for the tests: the process dies the way one does when the allocator gives up, with no answer
-        std::process::abort();
-    }
-    // a point of a warm sweep (P5b): start from the modes in `warm_in.bin` when there are some, and leave this solve's in `warm_out.bin`
-    let warm_on = job["warm"].as_bool() == Some(true);
-    let save_fields = job.get("save_fields").and_then(Value::as_bool).unwrap_or(true);
-    let retain_amr_data = job.get("retain_amr_data").and_then(Value::as_bool).unwrap_or(false);
-    let post_analyses: Vec<Value> = job.get("post_analyses").and_then(Value::as_array).cloned().unwrap_or_default();
-    let warm_cell = crate::reuse::WarmCell::new();
-    let mut opts = crate::queue::QueueOpts {
-        retain_amr_data,
-        save_fields: save_fields || !post_analyses.is_empty(),
-        ..Default::default()
-    };
-    if warm_on {
-        let input = std::fs::read(dir.join("warm_in.bin")).ok().map(Arc::new);
-        opts.warm = Some(crate::reuse::WarmLink::for_worker(input, warm_cell.clone()));
-    }
-    let id = e.start_solve_with(Some(targets.clone()), &opts).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn wait_and_stream_status(e: &mut Engine, id: u64) -> Result<Value, Error> {
     let mut sent_log = 0usize;
     let mut sent_last = String::new();
-    let outcome = loop {
+    loop {
         match e.wait_timeout(id, std::time::Duration::from_millis(100)) {
             Ok(v) if v.get("waiting") == Some(&json!(true)) => {
                 if let Some(p) = e.jobs().progress(id) {
@@ -373,9 +465,179 @@ fn serve_job(dir: &Path) -> Result<(), String> {
                     say(&json!({ "status": m }));
                 }
             }
-            other => break other,
+            other => return other,
         }
+    }
+}
+
+#[cfg(feature = "hdf5")]
+fn error_done_json(err: &Error) -> Value {
+    json!({
+        "ok": false,
+        "error": { "code": err.code(), "message": err.to_string() },
+        "has_results": false,
+        "pid": std::process::id(),
+    })
+}
+
+#[cfg(feature = "hdf5")]
+fn write_snapshot_h5(
+    dir: &Path,
+    s: &crate::results_file::Snapshot,
+    save_fields: bool,
+    #[cfg_attr(not(unix), allow(unused_variables))] file_mode: u32,
+) -> Result<(), String> {
+    let refs: Vec<(String, &SolveResult)> = s.results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
+    let (primary_mesh, own_mixed_meshes) = crate::meshing::snapshot_mixed_mesh(&s.model, &refs, &s.own_models);
+    let own_mesh_refs: BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
+        own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
+    let h5_path = dir.join("results.h5");
+    crate::h5io::write_results_mixed(
+        &h5_path,
+        &s.project,
+        &primary_mesh,
+        &own_mesh_refs,
+        &refs,
+        crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
+        save_fields,
+        Some(&s.checks),
+        Some(&s.materials),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&h5_path, std::fs::Permissions::from_mode(file_mode));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn serve_job(dir: &Path) -> Result<(), String> {
+    let mut state = LoopState::new();
+    let done = run_job_dir(dir, &mut state)?;
+    say(&json!({ "done": done }));
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn run_job_dir(dir: &Path, state: &mut LoopState) -> Result<Value, String> {
+    let file_mode = job_file_mode(dir);
+    let read =
+        |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
+    let job: Value = serde_json::from_str(&read("job.json")?).map_err(|e| format!("job.json: {e}"))?;
+    if std::env::var("NYX_WORKER_DRILL").as_deref() == Ok("abort")
+        || job.get("drill").and_then(Value::as_str) == Some("abort")
+    {
+        // a crash drill for the tests: the process dies the way one does when the allocator gives up, with no answer
+        std::process::abort();
+    }
+    let kind = job.get("kind").and_then(Value::as_str).unwrap_or("solve");
+    let targets: Vec<String> = job["targets"]
+        .as_array()
+        .ok_or("job.json has no targets")?
+        .iter()
+        .filter_map(|t| t.as_str().map(String::from))
+        .collect();
+    let texts: BTreeMap<String, String> = job["materials"]
+        .as_object()
+        .ok_or("job.json has no materials")?
+        .iter()
+        .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_string())))
+        .collect();
+    let project = Project::from_json(&read("project.nyx.json")?).map_err(|e| e.to_string())?;
+    let mut e = state.build_engine(project, &texts)?;
+    apply_job_path_roots(&mut e, &job)?;
+
+    let has_own_mesh = e.project().physics.iter().any(|s| e.project().has_own_mesh(&s.physics));
+    let uses_amr = crate::amr::project_uses_amr(e.project(), &targets);
+    let mesh_key = e.mesh_key();
+    if !has_own_mesh && !uses_amr {
+        if let Some((ref ck, ref cm)) = state.cached_model {
+            if *ck == mesh_key {
+                e.install_cached_model(ck.clone(), Arc::clone(cm));
+            }
+        }
+    }
+    if job.get("seed_results").and_then(Value::as_bool) == Some(true) {
+        let seed_path = dir.join("seed_results.h5");
+        if seed_path.is_file() {
+            let stored = crate::h5io::read_results(&seed_path)?;
+            e.install_seeded_results(&stored).map_err(|err| err.to_string())?;
+        }
+    }
+
+    if kind == "sensitivity" || kind == "optimize" {
+        let task_args = job.get("args").cloned().unwrap_or_else(|| json!({}));
+        let id = match if kind == "sensitivity" {
+            e.start_sensitivity_job(&task_args, true)
+        } else {
+            e.start_optimize_job(&task_args, true)
+        } {
+            Ok(id) => id,
+            Err(err) => return Ok(error_done_json(&err)),
+        };
+        let reply = match wait_and_stream_status(&mut e, id) {
+            Ok(v) => v,
+            Err(err) => return Ok(error_done_json(&err)),
+        };
+        let reply_bytes = serde_json::to_vec(&reply).map_err(|err| format!("reply.json: {err}"))?;
+        crate::path_guard::write_atomic_exclusive_with_mode(&dir.join("reply.json"), &reply_bytes, Some(file_mode))
+            .map_err(|err| format!("reply.json: {err}"))?;
+
+        let mut has_results = false;
+        let mut has_project_out = false;
+        if kind == "optimize" {
+            let apply_project = task_args.get("apply").and_then(Value::as_bool).unwrap_or(true);
+            if apply_project {
+                crate::path_guard::write_atomic_exclusive_with_mode(
+                    &dir.join("project_out.nyx.json"),
+                    e.project().to_json().as_bytes(),
+                    Some(file_mode),
+                )
+                .map_err(|err| format!("project_out.nyx.json: {err}"))?;
+                has_project_out = true;
+                if let Ok(s) = e.results_snapshot() {
+                    if !has_own_mesh {
+                        state.cached_model = Some((e.mesh_key(), Arc::clone(&s.model)));
+                    }
+                    write_snapshot_h5(dir, &s, true, file_mode)?;
+                    has_results = true;
+                }
+            }
+        } else if !has_own_mesh {
+            if let Some(m) = e.model() {
+                state.cached_model = Some((mesh_key, Arc::clone(m)));
+            }
+        }
+        let (ws, commit) = crate::process::peak_memory().unzip();
+        return Ok(json!({
+            "ok": true,
+            "error": Value::Null,
+            "has_reply": true,
+            "has_results": has_results,
+            "has_project_out": has_project_out,
+            "peak_working_set": ws, "peak_commit": commit,
+            "pid": std::process::id(),
+        }));
+    }
+
+    // a point of a warm sweep (P5b): start from the modes in `warm_in.bin` when there are some, and leave this solve's in `warm_out.bin`
+    let warm_on = job["warm"].as_bool() == Some(true);
+    let save_fields = job.get("save_fields").and_then(Value::as_bool).unwrap_or(true);
+    let retain_amr_data = job.get("retain_amr_data").and_then(Value::as_bool).unwrap_or(false);
+    let post_analyses: Vec<Value> = job.get("post_analyses").and_then(Value::as_array).cloned().unwrap_or_default();
+    let warm_cell = crate::reuse::WarmCell::new();
+    let mut opts = crate::queue::QueueOpts {
+        retain_amr_data,
+        save_fields: save_fields || !post_analyses.is_empty(),
+        ..Default::default()
     };
+    if warm_on {
+        let input = std::fs::read(dir.join("warm_in.bin")).ok().map(Arc::new);
+        opts.warm = Some(crate::reuse::WarmLink::for_worker(input, warm_cell.clone()));
+    }
+    let id = e.start_solve_with(Some(targets.clone()), &opts).map_err(|e| e.to_string())?;
+    let outcome = wait_and_stream_status(&mut e, id);
     let mut error = outcome.err();
     if error.is_none() && !post_analyses.is_empty() {
         match e.run_post_analyses(&post_analyses, &targets) {
@@ -395,27 +657,10 @@ fn serve_job(dir: &Path) -> Result<(), String> {
     }
     let has_results = match e.results_snapshot() {
         Ok(s) => {
-            let refs: Vec<(String, &SolveResult)> = s.results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
-            let (primary_mesh, own_mixed_meshes) = crate::meshing::snapshot_mixed_mesh(&s.model, &refs, &s.own_models);
-            let own_mesh_refs: BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
-                own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
-            let h5_path = dir.join("results.h5");
-            crate::h5io::write_results_mixed(
-                &h5_path,
-                &s.project,
-                &primary_mesh,
-                &own_mesh_refs,
-                &refs,
-                crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
-                save_fields,
-                Some(&s.checks),
-                Some(&s.materials),
-            )?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&h5_path, std::fs::Permissions::from_mode(file_mode));
+            if error.is_none() && !has_own_mesh && !uses_amr {
+                state.cached_model = Some((mesh_key, Arc::clone(&s.model)));
             }
+            write_snapshot_h5(dir, &s, save_fields, file_mode)?;
             true
         }
         Err(_) => false,
@@ -448,15 +693,15 @@ fn serve_job(dir: &Path) -> Result<(), String> {
             "seconds": s.results.iter().map(|(_, r)| r.seconds).sum::<f64>(),
         })
     });
-    say(&json!({ "done": {
+    Ok(json!({
         "ok": error.is_none(),
         "error": error.as_ref().map(|e| json!({ "code": e.code(), "message": e.to_string() })),
         "has_results": has_results,
         "fields_saved": save_fields,
         "peak_working_set": ws, "peak_commit": commit,
+        "pid": std::process::id(),
         "size": size,
-    } }));
-    Ok(())
+    }))
 }
 
 #[cfg(not(feature = "hdf5"))]
@@ -513,6 +758,16 @@ pub(crate) struct ChildEnd {
 /// Writes what a worker is given into `dir` using `unix_mode` for the created files on Unix.
 #[cfg(feature = "hdf5")]
 pub(crate) fn write_job_files_with_mode(dir: &Path, spec: &RemoteSpec, unix_mode: u32) -> Result<(), Error> {
+    write_job_files_kind(dir, spec, None, unix_mode)
+}
+
+#[cfg(feature = "hdf5")]
+fn write_job_files_kind(
+    dir: &Path,
+    spec: &RemoteSpec,
+    task: Option<(&str, &Value)>,
+    unix_mode: u32,
+) -> Result<(), Error> {
     let io = |what: &str, e: std::io::Error| Error::Solver(format!("{what}: {e}"));
     crate::path_guard::write_private_file_with_mode(
         &dir.join("project.nyx.json"),
@@ -520,7 +775,7 @@ pub(crate) fn write_job_files_with_mode(dir: &Path, spec: &RemoteSpec, unix_mode
         unix_mode,
     )
     .map_err(|e| io("writing the job's project", e))?;
-    let job_bytes = json!({
+    let mut job_val = json!({
         "targets": spec.targets,
         "materials": spec.materials,
         "warm": spec.warm.is_some(),
@@ -530,8 +785,15 @@ pub(crate) fn write_job_files_with_mode(dir: &Path, spec: &RemoteSpec, unix_mode
         "post_analyses": spec.post_analyses,
         "path_roots": spec.path_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         "path_root": spec.path_roots.first().map(|p| p.to_string_lossy().into_owned()),
-    })
-    .to_string();
+    });
+    if let Some((kind, args)) = task {
+        job_val["kind"] = json!(kind);
+        job_val["args"] = args.clone();
+    }
+    if let Some(drill) = std::env::var("NYX_WORKER_DRILL").ok().filter(|s| !s.is_empty()) {
+        job_val["drill"] = json!(drill);
+    }
+    let job_bytes = job_val.to_string();
     crate::path_guard::write_private_file_with_mode(&dir.join("job.json"), job_bytes.as_bytes(), unix_mode)
         .map_err(|e| io("writing the job's description", e))?;
     if let Some(seed) = &spec.seed {
@@ -663,6 +925,438 @@ pub(crate) fn apply_env_overrides(
     base
 }
 
+#[cfg(feature = "hdf5")]
+struct ChildGuard {
+    #[cfg(windows)]
+    job: Option<crate::process::ChildJob>,
+    in_hpc: bool,
+}
+
+#[cfg(feature = "hdf5")]
+impl ChildGuard {
+    fn for_child(_child: &std::process::Child, in_hpc: bool) -> Self {
+        Self {
+            #[cfg(windows)]
+            job: if !in_hpc { crate::process::ChildJob::kill_on_close_for(_child) } else { None },
+            in_hpc,
+        }
+    }
+
+    fn terminate(&self, child: &mut std::process::Child) {
+        #[cfg(windows)]
+        if let Some(ref job) = self.job {
+            job.terminate(1);
+        }
+        #[cfg(unix)]
+        if !self.in_hpc {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            if let Ok(pgid) = i32::try_from(child.id()) {
+                if pgid > 1 {
+                    // SAFETY: child was spawned into its own process group (`process_group(0)`); `-pgid` kills only that group.
+                    unsafe {
+                        let _ = kill(-pgid, 9);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = self.in_hpc;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(feature = "hdf5")]
+fn configure_child_command(
+    cmd: &mut std::process::Command,
+    abs_dir: &Path,
+    worker_tmp: &Path,
+    env_overrides: &[(&str, String)],
+    in_hpc: bool,
+    pdeathsig: bool,
+) {
+    cmd.env_clear();
+    let clean_env =
+        apply_env_overrides(build_clean_worker_env(std::env::vars_os(), abs_dir, worker_tmp), env_overrides);
+    for (k, v) in clean_env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // no console window flashing up beside the application; never pass CREATE_BREAKAWAY_FROM_JOB
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        if !in_hpc {
+            cmd.process_group(0);
+        }
+        // On Linux, `PR_SET_PDEATHSIG` triggers when the *spawning thread* exits (`JobRunner` spawns ephemeral
+        // threads per job), so persistent `--worker-loop` workers rely on `serve_loop`'s stdin-EOF watchdog instead.
+        #[cfg(target_os = "linux")]
+        if pdeathsig {
+            const PR_SET_PDEATHSIG: i32 = 1;
+            const SIGKILL: usize = 9;
+            extern "C" {
+                fn prctl(option: i32, ...) -> i32;
+                fn getppid() -> i32;
+                fn _exit(status: i32) -> !;
+            }
+            let expected_ppid = std::process::id();
+            // SAFETY: post-fork `pre_exec` hook uses only async-signal-safe `prctl`, `getppid`, and `_exit`.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if prctl(PR_SET_PDEATHSIG, SIGKILL, 0usize, 0usize, 0usize) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if getppid() as u32 != expected_ppid {
+                        _exit(127);
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = in_hpc;
+    #[cfg(not(target_os = "linux"))]
+    let _ = pdeathsig;
+}
+
+#[cfg(feature = "hdf5")]
+fn mirror_worker_status(s: &Value, base: &[String], progress: &Arc<Progress>) {
+    let log = s.get("log").and_then(|l| serde_json::from_value::<Vec<String>>(l.clone()).ok()).map(|l| {
+        let mut all = base.to_vec();
+        all.extend(l);
+        all
+    });
+    progress.mirror(
+        s.get("stage").and_then(Value::as_str).unwrap_or(""),
+        s.get("stage_seconds").and_then(Value::as_f64).unwrap_or(0.0),
+        s.get("fraction").and_then(Value::as_f64),
+        log,
+    );
+}
+
+#[cfg(feature = "hdf5")]
+fn allowed_env_fingerprint(overrides: &[(&str, String)]) -> Vec<(String, String)> {
+    let clean =
+        apply_env_overrides(build_clean_worker_env(std::env::vars_os(), Path::new(""), Path::new("")), overrides);
+    let mut out: Vec<(String, String)> = clean
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let ks = k.to_string_lossy().into_owned();
+            if matches!(ks.as_str(), "HOME" | "TEMP" | "TMP" | "TMPDIR") || ks.eq_ignore_ascii_case("NYX_WORKER_DRILL")
+            {
+                None
+            } else {
+                Some((ks, v.to_string_lossy().into_owned()))
+            }
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[cfg(feature = "hdf5")]
+const MAX_IDLE_WORKERS: usize = 2;
+
+#[cfg(feature = "hdf5")]
+struct PersistentWorker {
+    program: PathBuf,
+    env_fingerprint: Vec<(String, String)>,
+    _loop_dir: JobDir,
+    child: std::process::Child,
+    pid: u32,
+    stdin: Option<std::process::ChildStdin>,
+    stdout_rx: std::sync::mpsc::Receiver<String>,
+    stderr_buf: Arc<std::sync::Mutex<String>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
+    guard: ChildGuard,
+}
+
+#[cfg(feature = "hdf5")]
+enum SpawnWorker {
+    Ready(Box<PersistentWorker>),
+    Unsupported,
+}
+
+#[cfg(feature = "hdf5")]
+impl PersistentWorker {
+    fn spawn(
+        program: &Path,
+        env_overrides: &[(&str, String)],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SpawnWorker, Error> {
+        use std::io::{BufRead, Read};
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let loop_dir = new_job_dir(None)?;
+        let worker_tmp = loop_dir.0.join("tmp");
+        crate::path_guard::ensure_private_dir(&worker_tmp, 0o700)
+            .map_err(|e| Error::Solver(format!("making the worker's temp folder: {e}")))?;
+
+        let in_hpc = crate::process::in_hpc_job();
+        let mut cmd = Command::new(program);
+        cmd.arg("--worker-loop").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        configure_child_command(&mut cmd, &loop_dir.0, &worker_tmp, env_overrides, in_hpc, false);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            Error::Solver(format!(
+                "could not start the worker program {}: {e} (the solve was not run; run it in this process instead)",
+                program.display()
+            ))
+        })?;
+        let guard = ChildGuard::for_child(&child, in_hpc);
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().ok_or_else(|| Error::Solver("the worker has no output".into()))?;
+        let stderr = child.stderr.take().ok_or_else(|| Error::Solver("the worker has no error output".into()))?;
+
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr_sink = Arc::clone(&stderr_buf);
+        let stderr_thread = std::thread::spawn(move || {
+            let mut r = std::io::BufReader::new(stderr);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let s = String::from_utf8_lossy(&chunk[..n]);
+                        if let Ok(mut buf) = stderr_sink.lock() {
+                            if buf.len() > 64 * 1024 {
+                                let keep_from = buf.len() - 32 * 1024;
+                                if let Some(cut) = buf[keep_from..].find('\n') {
+                                    buf.drain(..keep_from + cut + 1);
+                                } else {
+                                    buf.drain(..keep_from);
+                                }
+                            }
+                            buf.push_str(&s);
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut pw = Self {
+            program: program.to_path_buf(),
+            env_fingerprint: allowed_env_fingerprint(env_overrides),
+            _loop_dir: loop_dir,
+            child,
+            pid,
+            stdin,
+            stdout_rx: rx,
+            stderr_buf,
+            stderr_thread: Some(stderr_thread),
+            guard,
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if cancelled() {
+                pw.guard.terminate(&mut pw.child);
+                return Err(Error::Cancelled);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                pw.guard.terminate(&mut pw.child);
+                return Ok(SpawnWorker::Unsupported);
+            }
+            match pw.stdout_rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                Ok(line) => {
+                    if let Some(Ok(m)) = line.strip_prefix(PREFIX).map(serde_json::from_str::<Value>) {
+                        if m.get("ready").and_then(Value::as_bool) == Some(true) {
+                            if let Some(reported) =
+                                m.get("pid").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())
+                            {
+                                pw.pid = reported;
+                            }
+                            return Ok(SpawnWorker::Ready(Box::new(pw)));
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = pw.child.wait();
+                    return Ok(SpawnWorker::Unsupported);
+                }
+            }
+        }
+    }
+
+    fn send_line(&mut self, json_line: &str) -> bool {
+        use std::io::Write;
+        let Some(ref mut stdin) = self.stdin else {
+            return false;
+        };
+        if stdin.write_all(json_line.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() || stdin.flush().is_err() {
+            self.stdin = None;
+            return false;
+        }
+        true
+    }
+
+    fn clear_job_buffers(&mut self) {
+        if let Ok(mut b) = self.stderr_buf.lock() {
+            b.clear();
+        }
+        while self.stdout_rx.try_recv().is_ok() {}
+    }
+
+    fn terminate_and_wait(&mut self) {
+        self.stdin.take();
+        self.guard.terminate(&mut self.child);
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+    }
+
+    fn finish_dead(mut self) -> Result<(std::process::ExitStatus, String), Error> {
+        self.stdin.take();
+        let status = self.child.wait().map_err(|e| {
+            self.guard.terminate(&mut self.child);
+            Error::Solver(format!("waiting for the worker: {e}"))
+        })?;
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+        let stderr = self.stderr_buf.lock().map(|s| s.clone()).unwrap_or_default();
+        Ok((status, stderr))
+    }
+
+    fn shutdown(mut self) {
+        use std::time::{Duration, Instant};
+        let _ = self.send_line(r#"{"cmd":"shutdown"}"#);
+        self.stdin.take();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    self.guard.terminate(&mut self.child);
+                    break;
+                }
+            }
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(feature = "hdf5")]
+impl Drop for PersistentWorker {
+    fn drop(&mut self) {
+        if self.stderr_thread.is_some() {
+            self.terminate_and_wait();
+        }
+    }
+}
+
+#[cfg(feature = "hdf5")]
+#[derive(Default)]
+struct PoolInner {
+    idle: Vec<PersistentWorker>,
+    unsupported_programs: std::collections::HashSet<PathBuf>,
+}
+
+/// Process-local pool of warm persistent `--worker-loop` child worker processes owned by an [`Engine`].
+pub struct WorkerPool {
+    #[cfg(feature = "hdf5")]
+    inner: std::sync::Mutex<PoolInner>,
+}
+
+impl Default for WorkerPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkerPool {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(feature = "hdf5")]
+            inner: std::sync::Mutex::new(PoolInner::default()),
+        }
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn is_unsupported(&self, program: &Path) -> bool {
+        self.inner.lock().map(|g| g.unsupported_programs.contains(program)).unwrap_or(false)
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn mark_unsupported(&self, program: &Path) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.unsupported_programs.insert(program.to_path_buf());
+        }
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn checkout_idle(&self, program: &Path, env_fp: &[(String, String)]) -> Option<PersistentWorker> {
+        let mut g = self.inner.lock().ok()?;
+        let mut i = g.idle.len();
+        while i > 0 {
+            i -= 1;
+            let matches = g.idle[i].program == program && g.idle[i].env_fingerprint == env_fp;
+            if !matches {
+                continue;
+            }
+            let mut w = g.idle.remove(i);
+            if matches!(w.child.try_wait(), Ok(None)) {
+                return Some(w);
+            }
+            w.terminate_and_wait();
+        }
+        None
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn checkin(&self, worker: PersistentWorker) {
+        let mut evicted = None;
+        if let Ok(mut g) = self.inner.lock() {
+            if g.idle.len() >= MAX_IDLE_WORKERS {
+                evicted = Some(g.idle.remove(0));
+            }
+            g.idle.push(worker);
+        } else {
+            worker.shutdown();
+            return;
+        }
+        if let Some(old) = evicted {
+            old.shutdown();
+        }
+    }
+}
+
+#[cfg(feature = "hdf5")]
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.inner.lock() {
+            for w in std::mem::take(&mut g.idle) {
+                w.shutdown();
+            }
+        }
+    }
+}
+
 /// Runs `worker --job dir` as a child and waits for it. Every `status` message goes to `on_status`; `on_spawn` gets the child's process id once
 /// it runs; when `cancelled` says so the child is killed at once (the whole point of a worker: no factorisation has to be waited for) and the
 /// answer is `Cancelled`. Optional `env_overrides` inject per-slot thread budgets and `budget_rx` streams mid-solve `{"cmd":"budget","threads":N}` commands.
@@ -693,58 +1387,15 @@ pub(crate) fn run_child(
         .map_err(|e| io("making the worker's log file", e))?;
     let in_hpc = crate::process::in_hpc_job();
     let mut cmd = Command::new(worker);
-    cmd.arg("--job").arg(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(stderr)).env_clear();
-    let clean_env =
-        apply_env_overrides(build_clean_worker_env(std::env::vars_os(), &abs_dir, &worker_tmp), env_overrides);
-    for (k, v) in clean_env {
-        cmd.env(k, v);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // no console window flashing up beside the application; never pass CREATE_BREAKAWAY_FROM_JOB
-        cmd.creation_flags(0x0800_0000);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        if !in_hpc {
-            cmd.process_group(0);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            const PR_SET_PDEATHSIG: i32 = 1;
-            const SIGKILL: usize = 9;
-            extern "C" {
-                fn prctl(option: i32, ...) -> i32;
-                fn getppid() -> i32;
-                fn _exit(status: i32) -> !;
-            }
-            let expected_ppid = std::process::id();
-            // SAFETY: post-fork `pre_exec` hook uses only async-signal-safe `prctl`, `getppid`, and `_exit`.
-            unsafe {
-                cmd.pre_exec(move || {
-                    if prctl(PR_SET_PDEATHSIG, SIGKILL, 0usize, 0usize, 0usize) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if getppid() as u32 != expected_ppid {
-                        _exit(127);
-                    }
-                    Ok(())
-                });
-            }
-        }
-    }
+    cmd.arg("--job").arg(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(stderr));
+    configure_child_command(&mut cmd, &abs_dir, &worker_tmp, env_overrides, in_hpc, true);
     let mut child = cmd.spawn().map_err(|e| {
         Error::Solver(format!(
             "could not start the worker program {}: {e} (the solve was not run; run it in this process instead)",
             worker.display()
         ))
     })?;
-    #[cfg(windows)]
-    let _child_job = if !in_hpc { crate::process::ChildJob::kill_on_close_for(&child) } else { None };
-    #[cfg(not(any(windows, unix)))]
-    let _ = in_hpc;
+    let guard = ChildGuard::for_child(&child, in_hpc);
     on_spawn(child.id());
     // keeping this end open is what tells the worker its parent is alive, and delivers optional budget updates
     let mut alive_stdin = child.stdin.take();
@@ -783,26 +1434,7 @@ pub(crate) fn run_child(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if cancelled() {
-            #[cfg(windows)]
-            if let Some(ref job) = _child_job {
-                job.terminate(1);
-            }
-            #[cfg(unix)]
-            if !in_hpc {
-                extern "C" {
-                    fn kill(pid: i32, sig: i32) -> i32;
-                }
-                if let Ok(pgid) = i32::try_from(child.id()) {
-                    if pgid > 1 {
-                        // SAFETY: child was spawned into its own process group (`process_group(0)`); `-pgid` kills only that group.
-                        unsafe {
-                            let _ = kill(-pgid, 9);
-                        }
-                    }
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            guard.terminate(&mut child);
             return Err(Error::Cancelled);
         }
     }
@@ -844,6 +1476,8 @@ pub(crate) fn read_done(d: &Value, dir: &Path, progress: Option<&Arc<Progress>>)
     let run = WorkerRun {
         peak_working_set: d.get("peak_working_set").and_then(Value::as_u64),
         peak_commit: d.get("peak_commit").and_then(Value::as_u64),
+        pid: d.get("pid").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
+        reused: false,
         shared: false,
     };
     let warm_out = std::fs::read(dir.join("warm_out.bin")).ok();
@@ -884,19 +1518,7 @@ pub(crate) fn run_remote(spec: &RemoteSpec, progress: &Arc<Progress>) -> Result<
         &dir.0,
         &[],
         None,
-        &mut |s| {
-            let log = s.get("log").and_then(|l| serde_json::from_value::<Vec<String>>(l.clone()).ok()).map(|l| {
-                let mut all = base.clone();
-                all.extend(l);
-                all
-            });
-            progress.mirror(
-                s.get("stage").and_then(Value::as_str).unwrap_or(""),
-                s.get("stage_seconds").and_then(Value::as_f64).unwrap_or(0.0),
-                s.get("fraction").and_then(Value::as_f64),
-                log,
-            );
-        },
+        &mut |s| mirror_worker_status(s, &base, progress),
         &mut |_| {},
         &|| progress.is_cancelled(),
     )?;
@@ -913,11 +1535,304 @@ pub(crate) fn run_remote(spec: &RemoteSpec, progress: &Arc<Progress>) -> Result<
     Ok(done)
 }
 
+#[cfg(feature = "hdf5")]
+enum PooledOutcome {
+    Finished { done: Value, pid: u32, reused: bool },
+    Unsupported,
+}
+
+#[cfg(feature = "hdf5")]
+fn execute_in_pool(
+    pool: &Arc<WorkerPool>,
+    program: &Path,
+    job_dir: &Path,
+    base_log: &[String],
+    progress: &Arc<Progress>,
+) -> Result<PooledOutcome, Error> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let env_fp = allowed_env_fingerprint(&[]);
+    let (mut worker, reused) = match pool.checkout_idle(program, &env_fp) {
+        Some(w) => (w, true),
+        None => match PersistentWorker::spawn(program, &[], &|| progress.is_cancelled())? {
+            SpawnWorker::Ready(w) => (*w, false),
+            SpawnWorker::Unsupported => {
+                pool.mark_unsupported(program);
+                return Ok(PooledOutcome::Unsupported);
+            }
+        },
+    };
+
+    worker.clear_job_buffers();
+    let cmd_line = json!({ "cmd": "job", "dir": job_dir }).to_string();
+    let mut used_reused = reused;
+    if !worker.send_line(&cmd_line) {
+        if used_reused {
+            worker.terminate_and_wait();
+            worker = match PersistentWorker::spawn(program, &[], &|| progress.is_cancelled())? {
+                SpawnWorker::Ready(w) => {
+                    used_reused = false;
+                    *w
+                }
+                SpawnWorker::Unsupported => {
+                    pool.mark_unsupported(program);
+                    return Ok(PooledOutcome::Unsupported);
+                }
+            };
+            worker.clear_job_buffers();
+            if !worker.send_line(&cmd_line) {
+                let (status, stderr) = worker.finish_dead()?;
+                return Err(Error::Solver(stopped_words(&status, &stderr)));
+            }
+        } else {
+            let (status, stderr) = worker.finish_dead()?;
+            return Err(Error::Solver(stopped_words(&status, &stderr)));
+        }
+    }
+
+    let mut done_val: Option<Value> = None;
+    loop {
+        if progress.is_cancelled() {
+            worker.terminate_and_wait();
+            return Err(Error::Cancelled);
+        }
+        match worker.stdout_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(line) => {
+                if let Some(Ok(m)) = line.strip_prefix(PREFIX).map(serde_json::from_str::<Value>) {
+                    if let Some(s) = m.get("status") {
+                        mirror_worker_status(s, base_log, progress);
+                    } else if let Some(d) = m.get("done") {
+                        done_val = Some(d.clone());
+                        break;
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let Some(done) = done_val else {
+        let (status, stderr) = worker.finish_dead()?;
+        return Err(Error::Solver(stopped_words(&status, &stderr)));
+    };
+    let pid = worker.pid;
+    pool.checkin(worker);
+    Ok(PooledOutcome::Finished { done, pid, reused: used_reused })
+}
+
+/// Outcome read back from an isolated `sensitivity_run` or `optimize_run` worker execution.
+pub(crate) enum TaskDone {
+    Sensitivity { reply: Value, worker: WorkerRun },
+    Optimize(Box<OptimizeOutcome>),
+}
+
+#[cfg(feature = "hdf5")]
+fn execute_staged_dir(
+    pool: &Arc<WorkerPool>,
+    worker_program: &Path,
+    dir: &Path,
+    base_log: &[String],
+    progress: &Arc<Progress>,
+) -> Result<(Value, Option<u32>, bool), Error> {
+    let use_single_shot = crate::process::is_sandbox_env_enabled(std::env::var("NYX_WORKER_SANDBOX").ok().as_deref())
+        || std::env::var("NYX_WORKER_PERSISTENT").as_deref() == Ok("0")
+        || pool.is_unsupported(worker_program);
+    if !use_single_shot {
+        match execute_in_pool(pool, worker_program, dir, base_log, progress)? {
+            PooledOutcome::Finished { done, pid, reused } => return Ok((done, Some(pid), reused)),
+            PooledOutcome::Unsupported => {}
+        }
+    }
+    let end = run_child(
+        worker_program,
+        dir,
+        &[],
+        None,
+        &mut |s| mirror_worker_status(s, base_log, progress),
+        &mut |_| {},
+        &|| progress.is_cancelled(),
+    )?;
+    let Some(d) = end.done else {
+        return Err(Error::Solver(stopped_words(&end.status, &end.stderr)));
+    };
+    let pid = d.get("pid").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+    Ok((d, pid, false))
+}
+
+#[cfg(feature = "hdf5")]
+fn worker_run_from_done(d: &Value, pid: Option<u32>, reused: bool) -> WorkerRun {
+    WorkerRun {
+        peak_working_set: d.get("peak_working_set").and_then(Value::as_u64),
+        peak_commit: d.get("peak_commit").and_then(Value::as_u64),
+        pid: d.get("pid").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).or(pid),
+        reused,
+        shared: false,
+    }
+}
+
+#[cfg(feature = "hdf5")]
+fn build_model_from_stored(
+    proj: &Project,
+    target: &str,
+    stored: &crate::h5io::Stored,
+) -> Result<Option<Arc<MeshedModel>>, Error> {
+    let md = stored
+        .mixed_meshes
+        .get(target)
+        .cloned()
+        .or_else(|| stored.mixed_mesh.clone())
+        .or_else(|| femcore::mesh::MixedDiscretisation::from_simplex_mesh(&stored.mesh).ok());
+    let Some(md) = md else {
+        return Ok(None);
+    };
+    let ev = Arc::new(
+        geom::eval::Evaluator::new()
+            .eval(&proj.geometry, geom::eval::Tier::Complex)
+            .map_err(|e| Error::invalid(format!("worker geometry eval failed: {e}")))?,
+    );
+    let labels = ev.label_map().map_err(|e| Error::invalid(format!("worker label map failed: {e}")))?;
+    let ms = proj.mesh_for(target);
+    let sweep_axis = ms.sweep.as_ref().map(|_| ms.resolved_sweep_axis());
+    Ok(Some(Arc::new(MeshedModel::from_mixed_swept(md, ev, labels, sweep_axis)?)))
+}
+
+/// Solves `spec` using a persistent `--worker-loop` worker in `pool` when available (keeping materials,
+/// cached meshes, Rayon pool, and `femcore` symbolic cache warm across sequential solves), falling back
+/// cleanly to single-shot [`run_remote`] when `NYX_WORKER_SANDBOX` is enabled, `NYX_WORKER_PERSISTENT=0`,
+/// or a custom worker binary does not implement `--worker-loop`.
+#[cfg(feature = "hdf5")]
+pub(crate) fn run_remote_pooled(
+    pool: &Arc<WorkerPool>,
+    spec: &RemoteSpec,
+    progress: &Arc<Progress>,
+) -> Result<RemoteDone, Error> {
+    if progress.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let dir = new_job_dir(spec.job_root.as_deref())?;
+    write_job_files(&dir.0, spec)?;
+    let base = progress.log();
+    let (d, pid, reused) = execute_staged_dir(pool, &spec.worker, &dir.0, &base, progress)?;
+    let mut done = read_done(&d, &dir.0, Some(progress))?;
+    done.run.pid = done.run.pid.or(pid);
+    done.run.reused = reused;
+    if d.get("has_results").and_then(Value::as_bool) == Some(true) {
+        let h5_path = dir.0.join("results.h5");
+        if h5_path.is_file() {
+            done.staged_h5 = Some(StagedJobH5 { _dir: dir, path: h5_path, fields_saved: done.fields_saved });
+        }
+    }
+    Ok(done)
+}
+
+/// Runs `sensitivity_run` or `optimize_run` in an isolated `--worker-loop` / `--job` worker process.
+#[cfg(feature = "hdf5")]
+pub(crate) fn run_remote_task_pooled(
+    pool: &Arc<WorkerPool>,
+    spec: &RemoteSpec,
+    kind: &str,
+    args: &Value,
+    progress: &Arc<Progress>,
+) -> Result<TaskDone, Error> {
+    if progress.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let dir = new_job_dir(spec.job_root.as_deref())?;
+    write_job_files_kind(&dir.0, spec, Some((kind, args)), 0o600)?;
+    let base = progress.log();
+    let (d, pid, reused) = execute_staged_dir(pool, &spec.worker, &dir.0, &base, progress)?;
+    if let Some(err) = d.get("error").filter(|e| !e.is_null()) {
+        return Err(error_from(
+            err.get("code").and_then(Value::as_str).unwrap_or("solver"),
+            err.get("message").and_then(Value::as_str).unwrap_or("the worker failed").to_string(),
+        ));
+    }
+    let worker = worker_run_from_done(&d, pid, reused);
+    let reply_text = std::fs::read_to_string(dir.0.join("reply.json"))
+        .map_err(|e| Error::Solver(format!("reading worker reply.json: {e}")))?;
+    let reply: Value =
+        serde_json::from_str(&reply_text).map_err(|e| Error::Solver(format!("parsing worker reply.json: {e}")))?;
+
+    if kind == "sensitivity" {
+        return Ok(TaskDone::Sensitivity { reply, worker });
+    }
+
+    let apply_project = d.get("has_project_out").and_then(Value::as_bool) == Some(true);
+    let updated_project = if apply_project {
+        let p_text = std::fs::read_to_string(dir.0.join("project_out.nyx.json"))
+            .map_err(|e| Error::Solver(format!("reading worker project_out.nyx.json: {e}")))?;
+        Some(Project::from_json(&p_text).map_err(|e| Error::Solver(e.to_string()))?)
+    } else {
+        None
+    };
+
+    let target = reply
+        .get("physics")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| spec.targets.first().cloned().unwrap_or_default());
+    let final_mesh_own = updated_project.as_ref().is_some_and(|p| p.has_own_mesh(&target));
+
+    let (final_result, final_model) = if d.get("has_results").and_then(Value::as_bool) == Some(true) {
+        let _installed = femcore::progress::install(progress);
+        let _s = femcore::progress::stage("reading the results of the worker");
+        let stored = crate::h5io::read_results(&dir.0.join("results.h5")).map_err(Error::Solver)?;
+        let res = stored.results.iter().find(|(c, _)| c == &target).map(|(_, r)| r.clone());
+        let mdl = match updated_project.as_ref() {
+            Some(proj) => build_model_from_stored(proj, &target, &stored)?,
+            None => None,
+        };
+        (res, mdl)
+    } else {
+        (None, None)
+    };
+
+    Ok(TaskDone::Optimize(Box::new(OptimizeOutcome {
+        target,
+        apply_project,
+        updated_project,
+        final_result,
+        final_model,
+        final_mesh_own,
+        worker: Some(worker),
+        algorithm: reply.get("algorithm").and_then(Value::as_str).unwrap_or("lbfgs").to_string(),
+        total_iters: reply.get("iterations").and_then(Value::as_u64).unwrap_or(0) as usize,
+        init_obj: reply.get("initial_objective").and_then(Value::as_f64).unwrap_or(0.0),
+        final_obj: reply.get("final_objective").and_then(Value::as_f64).unwrap_or(0.0),
+        seconds: reply.get("seconds").and_then(Value::as_f64).unwrap_or(0.0),
+        reply,
+    })))
+}
+
 #[cfg(not(feature = "hdf5"))]
 pub(crate) fn run_remote(_spec: &RemoteSpec, _progress: &Arc<Progress>) -> Result<RemoteDone, Error> {
     Err(Error::Unsupported(
         "this build of nyx has no HDF5 support, which a worker needs to hand results back; solve in this process"
             .into(),
+    ))
+}
+
+#[cfg(not(feature = "hdf5"))]
+pub(crate) fn run_remote_pooled(
+    _pool: &Arc<WorkerPool>,
+    spec: &RemoteSpec,
+    progress: &Arc<Progress>,
+) -> Result<RemoteDone, Error> {
+    run_remote(spec, progress)
+}
+
+#[cfg(not(feature = "hdf5"))]
+pub(crate) fn run_remote_task_pooled(
+    _pool: &Arc<WorkerPool>,
+    _spec: &RemoteSpec,
+    _kind: &str,
+    _args: &Value,
+    _progress: &Arc<Progress>,
+) -> Result<TaskDone, Error> {
+    Err(Error::Unsupported(
+        "this build of nyx has no HDF5 support, which a worker needs to hand results back; run in this process".into(),
     ))
 }
 

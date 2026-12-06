@@ -1,6 +1,6 @@
 {
   "command_count": 131,
-  "catalog_hash": "b3:18b177b0bc2b23976c618564248af909",
+  "catalog_hash": "b3:56dc58c5df0cdcad887b0a450927efa4",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -4376,7 +4376,7 @@
       "access": "expensive",
       "summary": "Run gradient-based shape, material, or topology optimization",
       "description": "Optimizes CAD geometry parameters, scalar material properties, EME propagation segment lengths (`eme_segment_length`), or unstructured Helmholtz-filtered cellwise topology densities using `lbfgs`, `ncg` (Polak-Ribiere+), or constrained `mma` (method of moving asymptotes) driven by exact discrete adjoint / analytical Redheffer gradients, optional Heaviside `beta` continuation stages, and modal eigenvector tracking (ADR 140, ADR 142). Stores the final solved result (attaching `topology_density` when present) and optionally writes a JSON checkpoint to `checkpoint_path`.",
-      "signature": "optimize_run(objective: object, params: list of object, [algorithm: text: `lbfgs`, `ncg`, `mma`], [apply: true or false], [checkpoint_path: text], [constraints: list of object], [continuation_schedule: list of object], [ftol: number], [gtol: number], [max_iters: integer], [move_limit: number], [optimize: object], [physics: text: `dfs`, `ems`, `sms`], [remesh: true or false], [sense: text: `minimize`, `maximize`], [shape_step_rel: number], [xtol: number])",
+      "signature": "optimize_run(objective: object, params: list of object, [algorithm: text: `lbfgs`, `ncg`, `mma`], [apply: true or false], [checkpoint_path: text], [constraints: list of object], [continuation_schedule: list of object], [ftol: number], [gtol: number], [isolate: true or false], [max_iters: integer], [move_limit: number], [optimize: object], [physics: text: `dfs`, `ems`, `sms`], [remesh: true or false], [sense: text: `minimize`, `maximize`], [shape_step_rel: number], [wait: true or false], [xtol: number])",
       "arguments": [
         {
           "name": "algorithm",
@@ -4468,6 +4468,13 @@
           "required": false,
           "default": null,
           "description": "relative gradient norm convergence threshold (> 0) for lbfgs and ncg, default 1e-6"
+        },
+        {
+          "name": "isolate",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "run in an isolated worker process so out-of-memory stops or cancellation cannot affect the engine (default: follows engine worker isolation policy)"
         },
         {
           "name": "max_iters",
@@ -4671,6 +4678,13 @@
           "required": false,
           "default": null,
           "description": "optional relative CAD step size for harmonic boundary velocity extraction, default 1e-6"
+        },
+        {
+          "name": "wait",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "wait until finished (default true); when false, start as a background job and return { job }"
         },
         {
           "name": "xtol",
@@ -5724,7 +5738,7 @@
       "access": "expensive",
       "summary": "Compute discrete adjoint sensitivities",
       "description": "Evaluates the scalar or composite (`weighted_sum`, `smooth_min`) objective `J(p)` and its exact discrete adjoint, modal, or analytical Redheffer EME sensitivity gradient `dJ/dp` across named CAD parameters (`param_var`, via harmonic mesh-velocity extension), scalar material properties (`material_scalar`), EME segment lengths (`eme_segment_length`, via `dP_c/dL_c = -j beta_c P_c`), and Helmholtz-filtered SIMP/RAMP/optical cellwise densities (`topology_density`) without finite-difference solve loops (ADR 140, ADR 142). Pass `fd_check` (`true` or `{ step, params? }`) to spot-check central finite differences against the adjoint gradient.",
-      "signature": "sensitivity_run(objective: object, params: list of object, [fd_check: true or false or object], [include_densities: true or false], [physics: text: `dfs`, `ems`, `sms`], [shape_step_rel: number])",
+      "signature": "sensitivity_run(objective: object, params: list of object, [fd_check: true or false or object], [include_densities: true or false], [isolate: true or false], [physics: text: `dfs`, `ems`, `sms`], [shape_step_rel: number], [wait: true or false])",
       "arguments": [
         {
           "name": "fd_check",
@@ -5739,6 +5753,13 @@
           "required": false,
           "default": null,
           "description": "include projected physical densities in the reply when topology parameters are present, default true"
+        },
+        {
+          "name": "isolate",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "run in an isolated worker process so out-of-memory stops or cancellation cannot affect the engine (default: follows engine worker isolation policy)"
         },
         {
           "name": "objective",
@@ -5907,6 +5928,13 @@
           "required": false,
           "default": null,
           "description": "optional relative CAD step size for harmonic boundary velocity extraction, default 1e-6"
+        },
+        {
+          "name": "wait",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "wait until finished (default true); when false, start as a background job and return { job }"
         }
       ],
       "example": "{\"cmd\":\"sensitivity_run\",\"args\":{\"objective\":{\"kind\":\"eigenfrequency\"},\"params\":[{\"kind\":\"param_var\"}]}}",

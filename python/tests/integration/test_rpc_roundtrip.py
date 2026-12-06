@@ -251,6 +251,45 @@ class TestRpcRoundtrip(unittest.TestCase):
         self.assertIsNotNone(rc)
         self.assertEqual(rc, 0)
 
+    def test_worker_loop_reuse_and_async_optimize_sensitivity_isolation(self) -> None:
+        bin_path = _primary_binary()
+        with nyx.Session(bin_path, ephemeral=True) as s:
+            _setup_soi_waveguide(s, width_m=500e-9, h_m=150e-9, order=1)
+
+            r1 = s.solve_run(isolate=True)
+            self.assertIn("worker", r1)
+            self.assertIs(r1["worker"]["reused"], False)
+            pid1 = r1["worker"]["pid"]
+            self.assertIsInstance(pid1, int)
+
+            r2 = s.solve_run(isolate=True)
+            self.assertIs(r2["worker"]["reused"], True)
+            self.assertEqual(r2["worker"]["pid"], pid1)
+
+            sens = s.sensitivity_run(
+                physics="ems",
+                objective={"kind": "effective_index", "mode": 0},
+                params=[{"kind": "param_var", "name": "w"}],
+                isolate=True,
+            )
+            self.assertIn("worker", sens)
+            self.assertEqual(sens["worker"]["pid"], pid1)
+            self.assertIs(sens["worker"]["reused"], True)
+            self.assertEqual(len(sens["flat_gradient"]), 1)
+
+            started = s.optimize_run(
+                physics="ems",
+                objective={"kind": "effective_index", "mode": 0, "target_neff": 2.4},
+                params=[{"kind": "param_var", "name": "w", "min": 300e-9, "max": 700e-9}],
+                max_iters=2,
+                isolate=True,
+                wait=False,
+            )
+            self.assertIn("job", started)
+            opt = s.job_wait(id=started["job"])
+            self.assertIn("worker", opt)
+            self.assertIn("final_objective", opt)
+
 
 if __name__ == "__main__":
     unittest.main()

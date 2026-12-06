@@ -21,6 +21,7 @@ Optimizes CAD geometry parameters, scalar material properties, EME propagation s
 | `continuation_schedule[].max_iters` | integer | yes |  | maximum optimizer iterations in this stage (>= 1) |
 | `ftol` | number | no |  | relative objective change threshold (> 0) for lbfgs and ncg, default 1e-12 |
 | `gtol` | number | no |  | relative gradient norm convergence threshold (> 0) for lbfgs and ncg, default 1e-6 |
+| `isolate` | true or false | no |  | run in an isolated worker process so out-of-memory stops or cancellation cannot affect the engine (default: follows engine worker isolation policy) |
 | `max_iters` | integer | no |  | maximum optimizer iterations per stage (>= 1), default 50 |
 | `move_limit` | number | no |  | fractional per-iteration box move limit (> 0) for mma, default 0.2 |
 | `objective` | object | yes |  | scalar or composite objective (`weighted_sum`, `smooth_min`) differentiated by discrete adjoint or modal sensitivity |
@@ -50,6 +51,7 @@ Optimizes CAD geometry parameters, scalar material properties, EME propagation s
 | `remesh` | true or false | no |  | rebuild the CAD mesh at every shape evaluation instead of smooth harmonic mesh morphing, default false |
 | `sense` | text: `minimize`, `maximize` | no |  | optimization direction: minimize (default) or maximize |
 | `shape_step_rel` | number | no |  | optional relative CAD step size for harmonic boundary velocity extraction, default 1e-6 |
+| `wait` | true or false | no |  | wait until finished (default true); when false, start as a background job and return { job } |
 | `xtol` | number | no |  | maximum design variable step threshold (> 0) for mma, default 1e-6 |
 
 Lengths are in metres and every unit is SI unless the argument says otherwise.

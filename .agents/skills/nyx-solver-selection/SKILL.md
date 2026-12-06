@@ -152,3 +152,18 @@ Use this guide **before** writing a `.nys` script or calling MCP `script_run` to
   2. Never quote `stale: true` results or `noise` imaginary parts on lossless tilted crystals.
   3. Confirm physical mode class via `analyse("polarization")`, `layer fraction N`, or `share in <region> N`.
   4. Always report geometry, materials, mesh size, frequency/wavelength, and convergence status (`validated` tier / GCI / Prager–Synge bracket) alongside quoted numbers.
+
+---
+
+## 5. Choosing `.nys` / `nyx-mcp` vs External Python (`nyx.Session`)
+
+Route workflows to the lightest interface that keeps geometry, materials, and solvers warm in memory:
+
+- **Use `nyx-mcp` (`script_run` / `script_check` / `.nys`) when:**
+  - Operating inside an interactive AI-agent session, desktop workflow dashboard, or standalone `.nys` CLI run (`nyx check` / `nyx run`).
+  - Only `nyx`'s built-in reductions, analyses, and mode figures (`figure`) are needed — no external Python libraries (`numpy`, `scipy`, `torch`) required.
+- **Use External Python (`nyx.Session` over `nyx-mcp --rpc` or `nyx rpc`, from `python/` / `nyx-photonics`) when:**
+  - Coupling `nyx` with external Python packages (`numpy`, `scipy`, `torch`, `jax`, `gdsfactory`), Jupyter notebooks, or custom outer optimization/ML loops.
+  - Extracting dense spatial fields without writing temporary HDF5 files: pass `slice_grid` in `post_analyses` or call `slice_grid_array`, `field_array`, and `mesh_points` directly over the stdio binary-array stream.
+  - Running multi-iteration sweeps or optimizations: always hold one `with nyx.Session(...) as s:` (with `s.ephemeral_loop()` for scratch sweeps) so the host engine AND its persistent `--worker-loop` child worker keep materials, cached meshes, and `femcore` symbolic factorizations warm across calls — **never** shell out `nyx --batch` inside a loop.
+  - Pass `wait=False` on `solve_run`, `sensitivity_run`, `optimize_run`, `mesh_build`, or `convergence_check` and monitor/abort cleanly with `job_status`, `job_wait`, or `job_cancel`; regenerate IDE stubs anytime via `nyx api stubs --client`.

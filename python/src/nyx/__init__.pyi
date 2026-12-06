@@ -782,7 +782,7 @@ class Session:
 
         sweep: the sweep's number"""
         ...
-    def sensitivity_run(self, *, objective: Any, params: Any, fd_check: Any = ..., include_densities: Any = ..., physics: Any = ..., shape_step_rel: Any = ...) -> Any:
+    def sensitivity_run(self, *, objective: Any, params: Any, fd_check: Any = ..., include_densities: Any = ..., isolate: Any = ..., physics: Any = ..., shape_step_rel: Any = ..., wait: Any = ...) -> Any:
         """Compute discrete adjoint sensitivities
 
         Evaluates the scalar or composite (`weighted_sum`, `smooth_min`) objective `J(p)` and its exact discrete adjoint, modal, or analytical Redheffer EME sensitivity gradient `dJ/dp` across named CAD parameters (`param_var`, via harmonic mesh-velocity extension), scalar material properties (`material_scalar`), EME segment lengths (`eme_segment_length`, via `dP_c/dL_c = -j beta_c P_c`), and Helmholtz-filtered SIMP/RAMP/optical cellwise densities (`topology_density`) without finite-difference solve loops (ADR 140, ADR 142). Pass `fd_check` (`true` or `{ step, params? }`) to spot-check central finite differences against the adjoint gradient.
@@ -791,15 +791,19 @@ class Session:
 
         include_densities: include projected physical densities in the reply when topology parameters are present, default true
 
+        isolate: run in an isolated worker process so out-of-memory stops or cancellation cannot affect the engine (default: follows engine worker isolation policy)
+
         objective: scalar or composite objective (`weighted_sum`, `smooth_min`) differentiated by discrete adjoint or modal sensitivity
 
         params: design parameters differentiated or optimized (`param_var`, `material_scalar`, `eme_segment_length`, or `topology_density`)
 
         physics: the three-letter code of the physics
 
-        shape_step_rel: optional relative CAD step size for harmonic boundary velocity extraction, default 1e-6"""
+        shape_step_rel: optional relative CAD step size for harmonic boundary velocity extraction, default 1e-6
+
+        wait: wait until finished (default true); when false, start as a background job and return { job }"""
         ...
-    def optimize_run(self, *, objective: Any, params: Any, algorithm: Any = ..., apply: Any = ..., checkpoint_path: Any = ..., constraints: Any = ..., continuation_schedule: Any = ..., ftol: Any = ..., gtol: Any = ..., max_iters: Any = ..., move_limit: Any = ..., optimize: Any = ..., physics: Any = ..., remesh: Any = ..., sense: Any = ..., shape_step_rel: Any = ..., xtol: Any = ...) -> Any:
+    def optimize_run(self, *, objective: Any, params: Any, algorithm: Any = ..., apply: Any = ..., checkpoint_path: Any = ..., constraints: Any = ..., continuation_schedule: Any = ..., ftol: Any = ..., gtol: Any = ..., isolate: Any = ..., max_iters: Any = ..., move_limit: Any = ..., optimize: Any = ..., physics: Any = ..., remesh: Any = ..., sense: Any = ..., shape_step_rel: Any = ..., wait: Any = ..., xtol: Any = ...) -> Any:
         """Run gradient-based shape, material, or topology optimization
 
         Optimizes CAD geometry parameters, scalar material properties, EME propagation segment lengths (`eme_segment_length`), or unstructured Helmholtz-filtered cellwise topology densities using `lbfgs`, `ncg` (Polak-Ribiere+), or constrained `mma` (method of moving asymptotes) driven by exact discrete adjoint / analytical Redheffer gradients, optional Heaviside `beta` continuation stages, and modal eigenvector tracking (ADR 140, ADR 142). Stores the final solved result (attaching `topology_density` when present) and optionally writes a JSON checkpoint to `checkpoint_path`.
@@ -818,6 +822,8 @@ class Session:
 
         gtol: relative gradient norm convergence threshold (> 0) for lbfgs and ncg, default 1e-6
 
+        isolate: run in an isolated worker process so out-of-memory stops or cancellation cannot affect the engine (default: follows engine worker isolation policy)
+
         max_iters: maximum optimizer iterations per stage (>= 1), default 50
 
         move_limit: fractional per-iteration box move limit (> 0) for mma, default 0.2
@@ -835,6 +841,8 @@ class Session:
         sense: optimization direction: minimize (default) or maximize
 
         shape_step_rel: optional relative CAD step size for harmonic boundary velocity extraction, default 1e-6
+
+        wait: wait until finished (default true); when false, start as a background job and return { job }
 
         xtol: maximum design variable step threshold (> 0) for mma, default 1e-6"""
         ...

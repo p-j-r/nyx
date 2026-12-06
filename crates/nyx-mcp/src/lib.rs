@@ -2077,6 +2077,10 @@ pub fn cli_main() {
         let _ = nyx_engine::init_thread_pool_for_role(Some(2));
         std::process::exit(nyx_engine::worker::serve(&args));
     }
+    if args.first().map(String::as_str) == Some("--worker-loop") {
+        let _ = nyx_engine::init_thread_pool();
+        std::process::exit(nyx_engine::worker::serve_loop());
+    }
     if args.first().map(String::as_str) == Some("--rpc") {
         std::process::exit(nyx_engine::rpc::cli(&args[1..]));
     }

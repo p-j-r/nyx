@@ -37,7 +37,9 @@ use faer::sparse::linalg::cholesky::{
 use faer::sparse::linalg::lu::{factorize_symbolic_lu, LuRef, NumericLu, SymbolicLu};
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
 use faer::{Accum, Conj, MatMut, MatRef, Par, Side};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2085,6 +2087,156 @@ fn solve_simplicial_sym_ldlt<T: Scalar>(
     }
 }
 
+const SYMBOLIC_CACHE_MAX_ENTRIES: usize = 4;
+const SYMBOLIC_CACHE_MAX_PATTERN_ELEMS: usize = 16_000_000;
+
+static SYMBOLIC_CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
+
+struct PatternCacheEntry<V> {
+    n: usize,
+    tag: u64,
+    hash: u64,
+    col_ptr: Vec<u32>,
+    row_idx: Vec<u32>,
+    value: V,
+}
+
+struct PatternCache<V> {
+    entries: VecDeque<PatternCacheEntry<V>>,
+    total_elems: usize,
+}
+
+impl<V: Clone> PatternCache<V> {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(SYMBOLIC_CACHE_MAX_ENTRIES),
+            total_elems: 0,
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        n: usize,
+        tag: u64,
+        hash: u64,
+        col_ptr: &[u32],
+        row_idx: &[u32],
+    ) -> Option<V> {
+        let pos = self.entries.iter().position(|e| {
+            e.n == n
+                && e.tag == tag
+                && e.hash == hash
+                && e.col_ptr == col_ptr
+                && e.row_idx == row_idx
+        })?;
+        let entry = self.entries.remove(pos)?;
+        let out = entry.value.clone();
+        self.entries.push_back(entry);
+        SYMBOLIC_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        Some(out)
+    }
+
+    fn insert(
+        &mut self,
+        n: usize,
+        tag: u64,
+        hash: u64,
+        col_ptr: &[u32],
+        row_idx: &[u32],
+        value: V,
+    ) {
+        let cost = col_ptr.len().saturating_add(row_idx.len());
+        if cost > SYMBOLIC_CACHE_MAX_PATTERN_ELEMS {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.n == n
+                && e.tag == tag
+                && e.hash == hash
+                && e.col_ptr == col_ptr
+                && e.row_idx == row_idx
+        }) {
+            if let Some(mut entry) = self.entries.remove(pos) {
+                entry.value = value;
+                self.entries.push_back(entry);
+            }
+            return;
+        }
+        while self.entries.len() >= SYMBOLIC_CACHE_MAX_ENTRIES
+            || (self.total_elems.saturating_add(cost) > SYMBOLIC_CACHE_MAX_PATTERN_ELEMS
+                && !self.entries.is_empty())
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_elems = self
+                    .total_elems
+                    .saturating_sub(evicted.col_ptr.len().saturating_add(evicted.row_idx.len()));
+            }
+        }
+        self.total_elems = self.total_elems.saturating_add(cost);
+        self.entries.push_back(PatternCacheEntry {
+            n,
+            tag,
+            hash,
+            col_ptr: col_ptr.to_vec(),
+            row_idx: row_idx.to_vec(),
+            value,
+        });
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_elems = 0;
+    }
+}
+
+fn pattern_hash(n: usize, tag: u64, col_ptr: &[u32], row_idx: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, word: u64| {
+        *h ^= word;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&mut h, n as u64);
+    mix(&mut h, tag);
+    mix(&mut h, col_ptr.len() as u64);
+    mix(&mut h, row_idx.len() as u64);
+    for &c in col_ptr {
+        mix(&mut h, u64::from(c));
+    }
+    for &r in row_idx {
+        mix(&mut h, u64::from(r));
+    }
+    h
+}
+
+type SymCholeskyCache = PatternCache<(Arc<SymbolicCholesky<u32>>, FillOrdering)>;
+type SymLuCache = PatternCache<(Arc<SymbolicLu<u32>>, usize)>;
+
+fn sym_cholesky_cache() -> &'static Mutex<SymCholeskyCache> {
+    static CACHE: OnceLock<Mutex<SymCholeskyCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PatternCache::new()))
+}
+
+fn sym_lu_cache() -> &'static Mutex<SymLuCache> {
+    static CACHE: OnceLock<Mutex<SymLuCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PatternCache::new()))
+}
+
+/// Cumulative count of cross-solve symbolic Cholesky/LU cache hits in this process.
+pub fn symbolic_cache_hits() -> usize {
+    SYMBOLIC_CACHE_HITS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub fn clear_symbolic_cache() {
+    if let Ok(mut g) = sym_cholesky_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = sym_lu_cache().lock() {
+        g.clear();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveFactor {
     None,
@@ -2134,9 +2286,9 @@ pub struct ShiftedFactorization<T: FaerScalar> {
     /// iterative refinement (`r = b - (A - sigma B) x`) to eliminate parallel factor roundoff or
     /// moderately conditioned LBLT pivot growth (`ADR 11`, `FR-29`, `FR-33`).
     refine_solves: bool,
-    sym_lu: Option<SymbolicLu<u32>>,
+    sym_lu: Option<Arc<SymbolicLu<u32>>>,
     sym_lu_est_nnz: usize,
-    sym_llt: Option<SymbolicCholesky<u32>>,
+    sym_llt: Option<Arc<SymbolicCholesky<u32>>>,
     sym_llt_ord: FillOrdering,
     sym_lblt_plan: Option<SymLbltPlan>,
     lu_num: NumericLu<u32, T::Elem>,
@@ -2369,6 +2521,24 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             "lower pattern missing for symbolic Cholesky",
         ))?;
         let t0 = Instant::now();
+        let ordering_tag = match self.ordering {
+            FillOrdering::Auto => 0u64,
+            FillOrdering::Amd => 1u64,
+            FillOrdering::NestedDissection => 2u64,
+        };
+        let hash = pattern_hash(n, ordering_tag, &lower.col_ptr, &lower.row_idx);
+        if let Ok(mut guard) = sym_cholesky_cache().lock() {
+            if let Some((cached_sym, chosen_ord)) =
+                guard.lookup(n, ordering_tag, hash, &lower.col_ptr, &lower.row_idx)
+            {
+                self.llt_vals = vec![T::ZERO; cached_sym.len_val()];
+                self.sym_llt_ord = chosen_ord;
+                self.sym_llt = Some(cached_sym);
+                self.stats.analyse_secs += t0.elapsed().as_secs_f64();
+                self.stats.symbolic_count += 1;
+                return Ok(());
+            }
+        }
         let pattern = Self::pattern(lower, n);
         let amd_sym = || {
             factorize_symbolic_cholesky(
@@ -2415,6 +2585,17 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 }
             }
         };
+        let sym = Arc::new(sym);
+        if let Ok(mut guard) = sym_cholesky_cache().lock() {
+            guard.insert(
+                n,
+                ordering_tag,
+                hash,
+                &lower.col_ptr,
+                &lower.row_idx,
+                (Arc::clone(&sym), chosen_ord),
+            );
+        }
         self.llt_vals = vec![T::ZERO; sym.len_val()];
         self.sym_llt_ord = chosen_ord;
         self.sym_llt = Some(sym);
@@ -2546,7 +2727,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         ))?;
         let mut vals = Vec::with_capacity(lower.row_idx.len());
         Self::shifted_values(lower, sigma, &mut vals);
-        let sym = self.sym_llt.as_ref().ok_or(SolverError::InvalidArgument(
+        let sym = self.sym_llt.as_deref().ok_or(SolverError::InvalidArgument(
             "symbolic Cholesky factor missing",
         ))?;
         let (scale, min_d, max_d, max_e) = lower_scale_and_diag(n, lower, &vals);
@@ -2573,7 +2754,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         drop(vals);
         match res {
             Ok(_) => {
-                let sym = self.sym_llt.as_ref().unwrap();
+                let sym = self.sym_llt.as_deref().unwrap();
                 record_cholesky_diagnostics(sym, &self.llt_vals, scale, &mut self.diagnostics);
                 finalize_pivot_growth(&mut self.diagnostics, min_d, max_d, max_e);
                 self.release_lu_buffers();
@@ -2622,7 +2803,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             self.lblt_perm_fwd.resize(n, 0);
             self.lblt_perm_inv.resize(n, 0);
 
-            let sym = self.sym_llt.as_ref().ok_or(SolverError::InvalidArgument(
+            let sym = self.sym_llt.as_deref().ok_or(SolverError::InvalidArgument(
                 "symbolic Cholesky factor missing for LBL^H",
             ))?;
             let factor_nnz = sym.len_val();
@@ -2726,7 +2907,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             let lower = self.lower.as_ref().ok_or(SolverError::InvalidArgument(
                 "lower pattern missing for LBL^T plan",
             ))?;
-            let sym = self.sym_llt.as_ref().ok_or(SolverError::InvalidArgument(
+            let sym = self.sym_llt.as_deref().ok_or(SolverError::InvalidArgument(
                 "symbolic Cholesky factor missing for LBL^T plan",
             ))?;
             let plan = build_sym_lblt_plan(lower, sym, n);
@@ -2749,7 +2930,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             self.lblt_perm_fwd.resize(n, 0);
             self.lblt_perm_inv.resize(n, 0);
 
-            let sym = self.sym_llt.as_ref().ok_or(SolverError::InvalidArgument(
+            let sym = self.sym_llt.as_deref().ok_or(SolverError::InvalidArgument(
                 "symbolic Cholesky factor missing for LBL^T",
             ))?;
             let factor_nnz = sym.len_val();
@@ -2855,27 +3036,60 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         self.release_lblt_buffers();
         if self.sym_lu.is_none() {
             let t0 = Instant::now();
-            let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
-                "full matrix pattern missing for LU",
-            ))?;
-            let sym = factorize_symbolic_lu(Self::pattern(full, n), Default::default())
-                .map_err(|_| SolverError::OutOfMemory)?;
-            // Estimate COLAMD symmetric fill when structurally symmetric so factor_nnz is comparable.
-            let est_nnz = if self.tmap.as_ref().is_some_and(|t| t.structurally_symmetric) {
-                self.ensure_lower()?;
-                let lower = self.lower.as_ref().ok_or(SolverError::InvalidArgument(
-                    "lower pattern missing for LU fill estimate",
+            let sym_sym = self.tmap.as_ref().is_some_and(|t| t.structurally_symmetric);
+            let lu_tag = u64::from(sym_sym);
+            let cached = {
+                let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
+                    "full matrix pattern missing for LU",
                 ))?;
-                factorize_symbolic_cholesky(
-                    Self::pattern(lower, n),
-                    Side::Lower,
-                    SymmetricOrdering::Custom(sym.col_perm()),
-                    Default::default(),
-                )
-                .map(|c| (2 * c.len_val()).saturating_sub(n))
-                .unwrap_or(0)
+                let hash = pattern_hash(n, lu_tag, &full.col_ptr, &full.row_idx);
+                sym_lu_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.lookup(n, lu_tag, hash, &full.col_ptr, &full.row_idx))
+            };
+            let (sym, est_nnz) = if let Some((sym, est_nnz)) = cached {
+                (sym, est_nnz)
             } else {
-                0
+                let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
+                    "full matrix pattern missing for LU",
+                ))?;
+                let hash = pattern_hash(n, lu_tag, &full.col_ptr, &full.row_idx);
+                let sym = Arc::new(
+                    factorize_symbolic_lu(Self::pattern(full, n), Default::default())
+                        .map_err(|_| SolverError::OutOfMemory)?,
+                );
+                // Estimate COLAMD symmetric fill when structurally symmetric so factor_nnz is comparable.
+                let est_nnz = if sym_sym {
+                    self.ensure_lower()?;
+                    let lower = self.lower.as_ref().ok_or(SolverError::InvalidArgument(
+                        "lower pattern missing for LU fill estimate",
+                    ))?;
+                    factorize_symbolic_cholesky(
+                        Self::pattern(lower, n),
+                        Side::Lower,
+                        SymmetricOrdering::Custom(sym.col_perm()),
+                        Default::default(),
+                    )
+                    .map(|c| (2 * c.len_val()).saturating_sub(n))
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                if let Ok(mut guard) = sym_lu_cache().lock() {
+                    let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
+                        "full matrix pattern missing for LU",
+                    ))?;
+                    guard.insert(
+                        n,
+                        lu_tag,
+                        hash,
+                        &full.col_ptr,
+                        &full.row_idx,
+                        (Arc::clone(&sym), est_nnz),
+                    );
+                }
+                (sym, est_nnz)
             };
             if self.definiteness != Definiteness::PositiveDefinite {
                 self.lower = None;
@@ -2891,7 +3105,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             .par_for_factor_lu(n, self.sym_lu_est_nnz);
         let sym = self
             .sym_lu
-            .as_ref()
+            .as_deref()
             .ok_or(SolverError::InvalidArgument("symbolic LU factor missing"))?;
         let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
             "full matrix pattern missing for LU",
@@ -3289,7 +3503,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                     n,
                     nrhs,
                 );
-                let sym = self.sym_llt.as_ref().ok_or(SolverError::NotFactored)?;
+                let sym = self.sym_llt.as_deref().ok_or(SolverError::NotFactored)?;
                 let mut mem = MemBuffer::new(sym.solve_in_place_scratch::<T::Elem>(nrhs, par));
                 LltRef::new(sym, T::faer_slice(&self.llt_vals)).solve_in_place_with_conj(
                     Conj::No,
@@ -3304,7 +3518,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                     n,
                     nrhs,
                 );
-                let sym = self.sym_llt.as_ref().ok_or(SolverError::NotFactored)?;
+                let sym = self.sym_llt.as_deref().ok_or(SolverError::NotFactored)?;
                 let mut mem = MemBuffer::new(sym.solve_in_place_scratch::<T::Elem>(nrhs, par));
                 let perm = PermRef::new_checked(&self.lblt_perm_fwd, &self.lblt_perm_inv, n);
                 IntranodeLbltRef::new(
@@ -3321,7 +3535,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 );
             }
             ActiveFactor::SymLblt => {
-                let sym = self.sym_llt.as_ref().ok_or(SolverError::NotFactored)?;
+                let sym = self.sym_llt.as_deref().ok_or(SolverError::NotFactored)?;
                 match sym.raw() {
                     SymbolicCholeskyRaw::Supernodal(sup) => solve_supernodal_sym_lblt(
                         sym,
@@ -3349,7 +3563,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                     n,
                     nrhs,
                 );
-                let sym = self.sym_lu.as_ref().ok_or(SolverError::NotFactored)?;
+                let sym = self.sym_lu.as_deref().ok_or(SolverError::NotFactored)?;
                 let mut mem = MemBuffer::new(sym.solve_in_place_scratch::<T::Elem>(nrhs, par));
                 LuRef::new_unchecked(sym, &self.lu_num).solve_in_place_with_conj(
                     Conj::No,
@@ -3378,7 +3592,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                     n,
                     nrhs,
                 );
-                let sym = self.sym_llt.as_ref().ok_or(SolverError::NotFactored)?;
+                let sym = self.sym_llt.as_deref().ok_or(SolverError::NotFactored)?;
                 let mut mem = MemBuffer::new(sym.solve_in_place_scratch::<T::Elem>(nrhs, par));
                 let conj = if T::IS_COMPLEX { Conj::Yes } else { Conj::No };
                 LltRef::new(sym, T::faer_slice(&self.llt_vals)).solve_in_place_with_conj(
@@ -3394,7 +3608,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                     n,
                     nrhs,
                 );
-                let sym = self.sym_llt.as_ref().ok_or(SolverError::NotFactored)?;
+                let sym = self.sym_llt.as_deref().ok_or(SolverError::NotFactored)?;
                 let mut mem = MemBuffer::new(sym.solve_in_place_scratch::<T::Elem>(nrhs, par));
                 let perm = PermRef::new_checked(&self.lblt_perm_fwd, &self.lblt_perm_inv, n);
                 let conj = if T::IS_COMPLEX { Conj::Yes } else { Conj::No };
@@ -3415,7 +3629,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                     n,
                     nrhs,
                 );
-                let sym = self.sym_lu.as_ref().ok_or(SolverError::NotFactored)?;
+                let sym = self.sym_lu.as_deref().ok_or(SolverError::NotFactored)?;
                 let mut mem =
                     MemBuffer::new(sym.solve_transpose_in_place_scratch::<T::Elem>(nrhs, par));
                 LuRef::new_unchecked(sym, &self.lu_num).solve_transpose_in_place_with_conj(
@@ -4833,5 +5047,89 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn symbolic_cache_reuses_analysis_and_preserves_bit_exact_solves() {
+        let _guard = clear_and_serialize_cache_test();
+        let n = 23;
+        let mut spd_trips = Vec::new();
+        let mut lu_trips = Vec::new();
+        for i in 0..n {
+            spd_trips.push((i, i, 4.0 + 0.05 * i as f64));
+            lu_trips.push((i, i, 5.0 + 0.03 * i as f64));
+            if i + 1 < n {
+                spd_trips.push((i, i + 1, -1.0));
+                spd_trips.push((i + 1, i, -1.0));
+                lu_trips.push((i, i + 1, -0.8));
+                lu_trips.push((i + 1, i, -1.3));
+            }
+            if i + 3 < n {
+                spd_trips.push((i, i + 3, -0.2));
+                spd_trips.push((i + 3, i, -0.2));
+                lu_trips.push((i, i + 3, 0.15));
+            }
+        }
+        let spd_a = Csr::from_triplets(n, n, &spd_trips).unwrap();
+        let lu_a = Csr::from_triplets(n, n, &lu_trips).unwrap();
+        let rhs: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin() + 0.5).collect();
+
+        // 1. Symmetric Positive Definite (Cholesky) cache hit + bit-identical solve.
+        clear_symbolic_cache();
+        let hits0 = symbolic_cache_hits();
+        let mut s1 =
+            ShiftedFactorization::new(&spd_a, None, Definiteness::PositiveDefinite).unwrap();
+        s1.set_shift(0.1).unwrap();
+        assert_eq!(s1.stats().symbolic_count, 1);
+        let mut x1 = rhs.clone();
+        s1.solve_block_in_place(&mut x1, 1).unwrap();
+
+        let mut s2 =
+            ShiftedFactorization::new(&spd_a, None, Definiteness::PositiveDefinite).unwrap();
+        s2.set_shift(0.1).unwrap();
+        assert_eq!(s2.stats().symbolic_count, 1);
+        let hits1 = symbolic_cache_hits();
+        assert!(
+            hits1 > hits0,
+            "expected Cholesky symbolic cache hit ({hits0} -> {hits1})"
+        );
+        let mut x2 = rhs.clone();
+        s2.solve_block_in_place(&mut x2, 1).unwrap();
+        assert_eq!(
+            x1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            x2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "cached Cholesky solve must remain bit-identical"
+        );
+
+        // 2. Unsymmetric general (COLAMD LU) cache hit + bit-identical solve.
+        let hits2 = symbolic_cache_hits();
+        let mut l1 = ShiftedFactorization::new(&lu_a, None, Definiteness::General).unwrap();
+        l1.force_general_lu = true;
+        l1.set_shift(0.2).unwrap();
+        assert_eq!(l1.stats().symbolic_count, 1);
+        let mut y1 = rhs.clone();
+        l1.solve_block_in_place(&mut y1, 1).unwrap();
+
+        let mut l2 = ShiftedFactorization::new(&lu_a, None, Definiteness::General).unwrap();
+        l2.force_general_lu = true;
+        l2.set_shift(0.2).unwrap();
+        assert_eq!(l2.stats().symbolic_count, 1);
+        let hits3 = symbolic_cache_hits();
+        assert!(
+            hits3 > hits2,
+            "expected COLAMD LU symbolic cache hit ({hits2} -> {hits3})"
+        );
+        let mut y2 = rhs;
+        l2.solve_block_in_place(&mut y2, 1).unwrap();
+        assert_eq!(
+            y1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            y2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "cached COLAMD LU solve must remain bit-identical"
+        );
+    }
+
+    fn clear_and_serialize_cache_test() -> std::sync::MutexGuard<'static, ()> {
+        static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
     }
 }

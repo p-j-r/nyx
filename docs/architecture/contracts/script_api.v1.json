@@ -27,7 +27,9 @@
         "open_results",
         "job_wait",
         "queue_wait",
-        "circuit_sweep"
+        "circuit_sweep",
+        "sensitivity_run",
+        "optimize_run"
       ],
       "missing_in_monty_1_6_0": [
         "asyncio.gather(return_exceptions=True)",
@@ -48,7 +50,9 @@
       "open_results",
       "job_wait",
       "queue_wait",
-      "circuit_sweep"
+      "circuit_sweep",
+      "sensitivity_run",
+      "optimize_run"
     ],
     "waiting_rule": "started without waiting, then polled by the host; when the caller's time is spent the script stays paused at the call and the run answers `running`; the value is the value of the blocking call; the polling is not a script command",
     "worker_loss": "a worker that dies is replaced and restored from the dump taken after the last script that finished"
