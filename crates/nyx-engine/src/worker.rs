@@ -934,10 +934,10 @@ struct ChildGuard {
 
 #[cfg(feature = "hdf5")]
 impl ChildGuard {
-    fn for_child(child: &std::process::Child, in_hpc: bool) -> Self {
+    fn for_child(_child: &std::process::Child, in_hpc: bool) -> Self {
         Self {
             #[cfg(windows)]
-            job: if !in_hpc { crate::process::ChildJob::kill_on_close_for(child) } else { None },
+            job: if !in_hpc { crate::process::ChildJob::kill_on_close_for(_child) } else { None },
             in_hpc,
         }
     }
