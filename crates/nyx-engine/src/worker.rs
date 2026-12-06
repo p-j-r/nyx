@@ -975,6 +975,7 @@ fn configure_child_command(
     worker_tmp: &Path,
     env_overrides: &[(&str, String)],
     in_hpc: bool,
+    pdeathsig: bool,
 ) {
     cmd.env_clear();
     let clean_env =
@@ -994,8 +995,10 @@ fn configure_child_command(
         if !in_hpc {
             cmd.process_group(0);
         }
+        // On Linux, `PR_SET_PDEATHSIG` triggers when the *spawning thread* exits (`JobRunner` spawns ephemeral
+        // threads per job), so persistent `--worker-loop` workers rely on `serve_loop`'s stdin-EOF watchdog instead.
         #[cfg(target_os = "linux")]
-        {
+        if pdeathsig {
             const PR_SET_PDEATHSIG: i32 = 1;
             const SIGKILL: usize = 9;
             extern "C" {
@@ -1020,6 +1023,8 @@ fn configure_child_command(
     }
     #[cfg(not(unix))]
     let _ = in_hpc;
+    #[cfg(not(target_os = "linux"))]
+    let _ = pdeathsig;
 }
 
 #[cfg(feature = "hdf5")]
@@ -1100,7 +1105,7 @@ impl PersistentWorker {
         let in_hpc = crate::process::in_hpc_job();
         let mut cmd = Command::new(program);
         cmd.arg("--worker-loop").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        configure_child_command(&mut cmd, &loop_dir.0, &worker_tmp, env_overrides, in_hpc);
+        configure_child_command(&mut cmd, &loop_dir.0, &worker_tmp, env_overrides, in_hpc, false);
 
         let mut child = cmd.spawn().map_err(|e| {
             Error::Solver(format!(
@@ -1383,7 +1388,7 @@ pub(crate) fn run_child(
     let in_hpc = crate::process::in_hpc_job();
     let mut cmd = Command::new(worker);
     cmd.arg("--job").arg(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(stderr));
-    configure_child_command(&mut cmd, &abs_dir, &worker_tmp, env_overrides, in_hpc);
+    configure_child_command(&mut cmd, &abs_dir, &worker_tmp, env_overrides, in_hpc, true);
     let mut child = cmd.spawn().map_err(|e| {
         Error::Solver(format!(
             "could not start the worker program {}: {e} (the solve was not run; run it in this process instead)",
