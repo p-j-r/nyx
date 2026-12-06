@@ -184,6 +184,10 @@ class TestBinaryDiscovery(unittest.TestCase):
             }
             with mock.patch.dict(os.environ, base_env, clear=True), mock.patch.object(
                 Path, "home", return_value=root / "home"
+            ), mock.patch.object(
+                Path, "cwd", return_value=root / "isolated"
+            ), mock.patch.object(
+                _client, "__file__", str(root / "isolated" / "_client.py")
             ):
                 # 1. Explicit executable wins over NYX_BIN & NYX_MCP
                 argv, exe = nyx.find_nyx_binary(explicit_nyx)
@@ -263,6 +267,8 @@ class TestBinaryDiscovery(unittest.TestCase):
                 clear=True,
             ), mock.patch.object(Path, "home", return_value=fake_home), mock.patch.object(
                 Path, "cwd", return_value=local_cwd
+            ), mock.patch.object(
+                _client, "__file__", str(local_cwd / "python" / "src" / "nyx" / "_client.py")
             ), mock.patch.object(_client.shutil, "which", return_value=None):
                 # Test Windows install-manifest.json discovery
                 with mock.patch.object(_client.sys, "platform", "win32"):

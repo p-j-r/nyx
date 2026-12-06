@@ -113,6 +113,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Python RPC unit tests
+        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true' || steps.changes.outputs.python == 'true'
+        shell: bash
+        run: PYTHONPATH=python/src python -m unittest discover -s python/tests/unit -v
+
       - name: Install pinned Python h5py & numpy for HDF5 interop tests
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         run: |
@@ -193,11 +198,6 @@ jobs:
           cargo test ${PROFILE_ARGS} -p femcore --test it -- linalg_contract:: material_contract::
           cargo test ${PROFILE_ARGS} -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-store -p nyx-mcp -p nyx-connect -p nyx-install --test contracts
           cargo test ${PROFILE_ARGS} -p nyx-script --test contract
-
-      - name: Python RPC unit tests
-        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true' || steps.changes.outputs.python == 'true'
-        shell: bash
-        run: PYTHONPATH=python/src python -m unittest discover -s python/tests/unit -v
 
       - name: Engine RPC, stub parity & live Python RPC integration tests
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
