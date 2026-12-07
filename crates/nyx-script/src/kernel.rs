@@ -269,7 +269,77 @@ fn os_policy() -> OsPolicy {
 }
 
 fn session_suspension_cap(limits: &Limits) -> usize {
-    limits.calls.saturating_mul(16).max(200_000)
+    limits.calls.saturating_mul(64).max(2_000_000)
+}
+
+fn is_ignorable_dynamic_type_error(rule: &str, block: &str) -> bool {
+    match rule {
+        "invalid-syntax"
+        | "unresolved-import"
+        | "unresolved-reference"
+        | "missing-argument"
+        | "unknown-argument"
+        | "too-many-positional-arguments"
+        | "duplicate-kwarg" => false,
+        "unresolved-attribute" => {
+            !block.contains("_Nyx") && !block.contains("`nyx`") && !block.contains("Module `")
+        }
+        "unsupported-operator"
+        | "not-subscriptable"
+        | "unsupported-subscripting"
+        | "no-matching-overload"
+        | "invalid-argument-type"
+        | "not-iterable"
+        | "unsupported-bool-conversion"
+        | "invalid-assignment"
+        | "invalid-return-type"
+        | "invalid-key"
+        | "invalid-type-arguments"
+        | "call-non-callable"
+        | "possibly-missing-attribute"
+        | "possibly-missing-implicit-call"
+        | "possibly-unbound-attribute"
+        | "index-out-of-bounds"
+        | "redundant-cast"
+        | "conflicting-declarations"
+        | "unused-ignore-comment" => true,
+        _ => false,
+    }
+}
+
+/// Returns true when Ruff `ty` diagnostics consist exclusively of dynamic-Python value inference false positives
+/// (`UX-E3-4`, e.g. mixed list/tuple dict subtraction or `sorted(..., reverse=True)`), with no structural/name/syntax errors.
+fn is_dynamic_type_noise_only(diagnostics: &str) -> bool {
+    let mut blocks: Vec<(&str, String)> = Vec::new();
+    let mut in_error_block = false;
+    for line in diagnostics.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("error[") {
+            if let Some(end_bracket) = rest.find("]:") {
+                let rule = &rest[..end_bracket];
+                blocks.push((rule, line.to_string()));
+                in_error_block = true;
+                continue;
+            }
+        }
+        if trimmed.starts_with("warning[")
+            || trimmed.starts_with("info[")
+            || trimmed.starts_with("Found ")
+        {
+            in_error_block = false;
+            continue;
+        }
+        if in_error_block {
+            if let Some((_, ref mut body)) = blocks.last_mut() {
+                body.push('\n');
+                body.push_str(line);
+            }
+        }
+    }
+    !blocks.is_empty()
+        && blocks
+            .iter()
+            .all(|(rule, block)| is_ignorable_dynamic_type_error(rule, block))
 }
 
 fn repl_config(engine: &Engine, limits: &Limits) -> Result<ReplConfig, String> {
@@ -317,6 +387,17 @@ fn nyx_module(engine: &Engine) -> NamedValues {
         }),
     );
     attrs.push((MontyObject::string("aio"), aio));
+    let special = MontyObject::module(
+        "nyx.special",
+        MontyUuid::from_u128(0x006e_7978_7370_6563),
+        crate::special::FUNCTIONS.iter().map(|n| {
+            (
+                MontyObject::string(*n),
+                MontyObject::function(format!("special_{n}"), None),
+            )
+        }),
+    );
+    attrs.push((MontyObject::string("special"), special));
     let module = MontyObject::module(
         "nyx",
         MontyUuid::from_u128(0x6e79_785f_7363_7269_7074),
@@ -869,7 +950,13 @@ impl Kernel {
         let mut on_print = printer!(self);
         // the check happens before the first instruction; a script that passes it is stopped at its first engine command, which `check`
         // never answers
-        let r = s.feed(src, params_input(&json!({}))?, vec![], false, &mut on_print);
+        let r = match s.feed(src, params_input(&json!({}))?, vec![], false, &mut on_print) {
+            Ok(ev) => Ok(ev),
+            Err(PoolError::Typing(diag)) if is_dynamic_type_noise_only(&diag) => {
+                s.feed(src, params_input(&json!({}))?, vec![], true, &mut on_print)
+            }
+            Err(e) => Err(e),
+        };
         let _ = s.finish();
         self.out.lock().unwrap_or_else(|p| p.into_inner()).clear();
         match r {
@@ -957,7 +1044,13 @@ impl Kernel {
             None => self.open_session(engine)?,
         };
         let mut on_print = printer!(self);
-        let first = s.feed(src, params_input(params)?, vec![], false, &mut on_print);
+        let first = match s.feed(src, params_input(params)?, vec![], false, &mut on_print) {
+            Ok(ev) => Ok(ev),
+            Err(PoolError::Typing(diag)) if is_dynamic_type_noise_only(&diag) => {
+                s.feed(src, params_input(params)?, vec![], true, &mut on_print)
+            }
+            Err(e) => Err(e),
+        };
         let r = match first {
             Ok(ev) => self.advance(&mut s, engine, Next::Event(ev), deadline),
             Err(e) => Err(self.pool_fail(e)),
@@ -1101,29 +1194,38 @@ impl Kernel {
                     call_id,
                     ..
                 }) => {
-                    if !matches!(
-                        function_name.as_str(),
-                        "_txn_begin" | "_txn_commit" | "_txn_rollback"
-                    ) {
-                        self.calls += 1;
+                    if let Some(spec_fn) = function_name.strip_prefix("special_") {
                         self.session_suspensions += 1;
-                        if self.calls > self.limits.calls as u64 {
-                            return Err(Fail::Fatal(format!(
-                                "call limit {} exceeded for this turn",
-                                self.limits.calls
-                            )));
+                        let rv = match crate::special::call_monty(spec_fn, &args) {
+                            Ok(obj) => ResumeValue::Return(obj),
+                            Err(exc) => ResumeValue::Error(exc),
+                        };
+                        Next::Event(s.resume(rv, &mut on_print).map_err(|e| self.pool_fail(e))?)
+                    } else {
+                        if !matches!(
+                            function_name.as_str(),
+                            "_txn_begin" | "_txn_commit" | "_txn_rollback"
+                        ) {
+                            self.calls += 1;
+                            self.session_suspensions += 1;
+                            if self.calls > self.limits.calls as u64 {
+                                return Err(Fail::Fatal(format!(
+                                    "call limit {} exceeded for this turn",
+                                    self.limits.calls
+                                )));
+                            }
                         }
-                    }
-                    match self.act(engine, &function_name, call_id, &args) {
-                        Act::Value(r) => Next::Event(
-                            s.resume(reply(&function_name, r), &mut on_print)
-                                .map_err(|e| self.pool_fail(e))?,
-                        ),
-                        Act::Future => Next::Event(
-                            s.resume(ResumeValue::Future, &mut on_print)
-                                .map_err(|e| self.pool_fail(e))?,
-                        ),
-                        Act::Poll(p) => Next::PollCall(p),
+                        match self.act(engine, &function_name, call_id, &args) {
+                            Act::Value(r) => Next::Event(
+                                s.resume(reply(&function_name, r), &mut on_print)
+                                    .map_err(|e| self.pool_fail(e))?,
+                            ),
+                            Act::Future => Next::Event(
+                                s.resume(ResumeValue::Future, &mut on_print)
+                                    .map_err(|e| self.pool_fail(e))?,
+                            ),
+                            Act::Poll(p) => Next::PollCall(p),
+                        }
                     }
                 }
                 Next::Event(TurnEvent::ResolveFutures {
@@ -1272,8 +1374,10 @@ impl Kernel {
         p: &Poll,
         deadline: Option<Instant>,
     ) -> Option<Result<Value, String>> {
+        let mut progress_state = nyx_engine::ProgressStreamState::default();
         loop {
             if let PollKind::Job(job) = p.kind {
+                engine.stream_job_progress(job, &mut progress_state);
                 if p.timeout.is_none() {
                     if let Some(why) = engine.job_blocked(job) {
                         return Some(Err(format!("job {job} cannot start: {why}")));
@@ -1284,12 +1388,17 @@ impl Kernel {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
+                let tick_cap = if engine.has_progress_sink() {
+                    Duration::from_millis(150)
+                } else {
+                    Duration::from_millis(500)
+                };
                 let now = Instant::now();
-                let wait = next.map_or(Duration::from_millis(500), |t| {
-                    t.saturating_duration_since(now)
-                });
+                let wait =
+                    next.map_or(tick_cap, |t| t.saturating_duration_since(now).min(tick_cap));
                 match engine.wait_timeout(job, wait) {
                     Ok(v) if v.get("waiting").and_then(Value::as_bool) == Some(true) => {
+                        engine.stream_job_progress(job, &mut progress_state);
                         if let Some(t) = p.timeout {
                             if p.started.elapsed() >= t {
                                 return Some(Ok(v));
@@ -1301,8 +1410,14 @@ impl Kernel {
                             return None;
                         }
                     }
-                    Ok(v) => return Some(Ok(v)),
-                    Err(e) => return Some(Err(e.to_string())),
+                    Ok(v) => {
+                        engine.stream_job_progress(job, &mut progress_state);
+                        return Some(Ok(v));
+                    }
+                    Err(e) => {
+                        engine.stream_job_progress(job, &mut progress_state);
+                        return Some(Err(e.to_string()));
+                    }
                 }
                 continue;
             }
@@ -1328,6 +1443,7 @@ impl Kernel {
         ids: &[u32],
         deadline: Option<Instant>,
     ) -> Option<Vec<(u32, ResumeValue)>> {
+        let mut progress_states: HashMap<u32, nyx_engine::ProgressStreamState> = HashMap::new();
         loop {
             let mut out: Vec<(u32, ResumeValue)> = vec![];
             for id in ids {
@@ -1336,14 +1452,26 @@ impl Kernel {
                         Some(Fut::Ready(r)) => Some(("nyx.aio".to_string(), r)),
                         _ => None,
                     },
-                    Some(Fut::Poll(p)) => match poll_once(engine, p) {
-                        Polled::Done(r) => {
-                            let cmd = p.cmd.clone();
-                            self.futs.remove(id);
-                            Some((cmd, r))
+                    Some(Fut::Poll(p)) => {
+                        if let PollKind::Job(job) = p.kind {
+                            engine
+                                .stream_job_progress(job, progress_states.entry(*id).or_default());
                         }
-                        Polled::Pending => None,
-                    },
+                        match poll_once(engine, p) {
+                            Polled::Done(r) => {
+                                if let PollKind::Job(job) = p.kind {
+                                    engine.stream_job_progress(
+                                        job,
+                                        progress_states.entry(*id).or_default(),
+                                    );
+                                }
+                                let cmd = p.cmd.clone();
+                                self.futs.remove(id);
+                                Some((cmd, r))
+                            }
+                            Polled::Pending => None,
+                        }
+                    }
                     None => Some((
                         "nyx.aio".to_string(),
                         Err("this future is not known to the host".to_string()),

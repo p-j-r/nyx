@@ -290,3 +290,122 @@ fn piezo_axisymmetric_supports_low_reflecting_boundary_r6b() {
         "expected damped complex eigenmodes from axisymmetric piezo LRB"
     );
 }
+
+/// Builds a convex half-circle sphere cross-section (`r >= 0, z in [-R, R]`) with CCW triangles.
+fn sphere_half_mesh(radius: f64, nr: usize, nt: usize) -> SimplexMesh {
+    let mut pts = Vec::with_capacity(2 * (1 + nr * (nt + 1)));
+    pts.push(0.0);
+    pts.push(0.0);
+    let vid = |ir: usize, it: usize| -> u32 {
+        if ir == 0 {
+            0
+        } else {
+            (1 + (ir - 1) * (nt + 1) + it) as u32
+        }
+    };
+    for ir in 1..=nr {
+        let rr = radius * (ir as f64) / (nr as f64);
+        for it in 0..=nt {
+            let th = std::f64::consts::PI * (it as f64) / (nt as f64);
+            let r = if it == 0 || it == nt { 0.0 } else { rr * th.sin() };
+            let z = rr * th.cos();
+            pts.push(r);
+            pts.push(z);
+        }
+    }
+    let mut cells = Vec::new();
+    let mut cell_labels = Vec::new();
+    for it in 0..nt {
+        cells.extend_from_slice(&[vid(0, 0), vid(1, it + 1), vid(1, it)]);
+        cell_labels.push(1);
+    }
+    for ir in 1..nr {
+        for it in 0..nt {
+            let (a, b, c, d) = (vid(ir, it), vid(ir, it + 1), vid(ir + 1, it + 1), vid(ir + 1, it));
+            cells.extend_from_slice(&[a, b, c]);
+            cell_labels.push(1);
+            cells.extend_from_slice(&[a, c, d]);
+            cell_labels.push(1);
+        }
+    }
+    let mut facets = Vec::new();
+    let mut facet_labels = Vec::new();
+    for it in 0..nt {
+        facets.extend_from_slice(&[vid(nr, it), vid(nr, it + 1)]);
+        facet_labels.push(1);
+    }
+    facets.extend_from_slice(&[vid(0, 0), vid(1, 0)]);
+    facet_labels.push(2);
+    facets.extend_from_slice(&[vid(1, nt), vid(0, 0)]);
+    facet_labels.push(2);
+    for ir in 1..nr {
+        facets.extend_from_slice(&[vid(ir, 0), vid(ir + 1, 0)]);
+        facet_labels.push(2);
+        facets.extend_from_slice(&[vid(ir + 1, nt), vid(ir, nt)]);
+        facet_labels.push(2);
+    }
+    SimplexMesh::new(2, pts, cells, cell_labels, facets, facet_labels)
+}
+
+#[test]
+fn ax_6_axisymmetric_sphere_classifies_toroidal_and_spheroidal_modes() {
+    let mesh = sphere_half_mesh(0.01, 6, 16);
+    let ex = exchange(&mesh);
+
+    let text_scalar = |r: &SolveResult, name: &str| -> Option<String> {
+        r.scalars.iter().find(|(n, _)| n == name).and_then(|(_, v)| match v {
+            Scalar::Text(s) => Some(s.clone()),
+            _ => None,
+        })
+    };
+
+    // M = 0 sphere: search around T_{1,2}^0 (~125 kHz) and S_{1,2}^0 (~132 kHz)
+    let mut p0 =
+        Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 4, f_search: 120.0e3, azimuthal_order: 0 }, 2);
+    for (k, v) in [("E", 70e9), ("nu", 0.30), ("rho", 2700.0)] {
+        p0.materials.set(1, k, v);
+    }
+    p0.min_freq_hz = 50.0e3;
+    let r0 = nyx_sms::run(&ex, &p0, &femcore::progress::Progress::new()).unwrap();
+    let mut saw_tor_m0 = false;
+    let mut saw_sph_m0 = false;
+    for j in 1..=r0.solutions.len() {
+        let cls = text_scalar(&r0, &format!("mode class {j}")).expect("mode class");
+        let par = text_scalar(&r0, &format!("axial parity {j}")).expect("axial parity");
+        let ts = scalar(&r0, &format!("toroidal share {j}")).expect("toroidal share");
+        let ls = scalar(&r0, &format!("longitudinal share {j}")).expect("longitudinal share");
+        assert!(matches!(par.as_str(), "symmetric" | "antisymmetric" | "mixed"));
+        if cls == "toroidal" {
+            saw_tor_m0 = true;
+            assert!(ls < 0.02, "toroidal mode should be nearly divergence-free, got long={ls}");
+            let ang = scalar(&r0, &format!("angular order {j}")).expect("angular order");
+            assert!(ang >= 1.0, "toroidal angular order must be >= 1, got {ang}");
+        } else if matches!(cls.as_str(), "spheroidal" | "quasi-longitudinal") {
+            saw_sph_m0 = true;
+            assert!(ts < 0.25, "spheroidal mode should have low toroidal share, got {ts}");
+        }
+    }
+    assert!(saw_tor_m0 && saw_sph_m0, "M=0 sphere must expose both toroidal and spheroidal families");
+
+    // M = 2 sphere: toroidal and spheroidal modes BOTH mix u_r, u_z, u_theta, yet classification separates them
+    let mut p2 = p0.clone();
+    p2.study = Study::AxisymmetricEigenfrequency { n_modes: 4, f_search: 125.0e3, azimuthal_order: 2 };
+    let r2 = nyx_sms::run(&ex, &p2, &femcore::progress::Progress::new()).unwrap();
+    let mut saw_tor_m2 = false;
+    let mut saw_sph_m2 = false;
+    for j in 1..=r2.solutions.len() {
+        let cls = text_scalar(&r2, &format!("mode class {j}")).expect("mode class");
+        let ts = scalar(&r2, &format!("toroidal share {j}")).expect("toroidal share");
+        let sr = scalar(&r2, &format!("spheroidal radial share {j}")).expect("spheroidal radial share");
+        let rn = scalar(&r2, &format!("radial nodes {j}")).expect("radial nodes");
+        assert!(rn >= 0.0 && rn.is_finite());
+        if cls == "toroidal" {
+            saw_tor_m2 = true;
+            assert!(ts > 0.5 && sr < 0.15, "M=2 toroidal mismatch: ts={ts}, sr={sr}");
+        } else if matches!(cls.as_str(), "spheroidal" | "quasi-longitudinal") {
+            saw_sph_m2 = true;
+            assert!(ts < 0.20, "M=2 spheroidal mismatch: ts={ts}");
+        }
+    }
+    assert!(saw_tor_m2 && saw_sph_m2, "M=2 sphere must cleanly separate toroidal vs spheroidal families");
+}

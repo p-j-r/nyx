@@ -22,7 +22,7 @@
 use super::ade_pml::FdtdBcFace;
 use super::grid::{FdtdDim, Pol2d, YeeFields, C0, EPS0};
 use super::modes_bridge::rh_uv_axes;
-use super::sources_monitors::{find_resonances_prony, Aux1dYeeLine, CompiledSource, StaggeredStencil8};
+use super::sources_monitors::{Aux1dYeeLine, CompiledSource, StaggeredStencil8};
 use super::{FdtdAssembly, FdtdSolve};
 use crate::problem::TdPrecision;
 use bytemuck::{Pod, Zeroable};
@@ -578,6 +578,9 @@ pub fn try_solve_fdtd_gpu(asm: &FdtdAssembly, require_discrete: bool) -> Result<
     }
     if asm.vol_dfts.len() > 1 {
         return Ok(Err("FDTD multiple volumetric FieldMonitors configured; falling back to CPU FDTD".into()));
+    }
+    if !asm.point_dfts.is_empty() {
+        return Ok(Err("FDTD point FieldMonitor DFT falling back to CPU FDTD".into()));
     }
 
     let ctx = match EmsGpuContext::acquire_default() {
@@ -1768,7 +1771,7 @@ where
         }
     }
 
-    let mut time_traces = Vec::with_capacity(asm.time_monitors.len());
+    let mut raw_traces: Vec<(Vec<f64>, Vec<f64>)> = vec![(Vec::new(), Vec::new()); asm.time_monitors.len()];
     if total_time_samples > 0 {
         let raw_time: Vec<R> = ctx.copy_and_read_typed_checked(&time_out_buf, total_time_samples)?;
         for (mi, tm) in asm.time_monitors.iter().enumerate() {
@@ -1786,25 +1789,10 @@ where
                     vs.push(raw_time[w_off + s_idx].to_f64());
                 }
             }
-            let resonances = if let Some(frange) = tm.prony_freq_range_hz {
-                let t_start = tm.prony_start_time_s.unwrap_or(1.15 * asm.pulse_end_s);
-                let start_idx = ts.iter().position(|&t| t >= t_start).unwrap_or(0);
-                let dt_samp = asm.dt * (stride as f64);
-                if vs.len() > start_idx + 16 {
-                    if tm.resonance_finder.as_deref() == Some("fdm") {
-                        crate::fdm::find_resonances_fdm(&vs[start_idx..], dt_samp, frange, 8)
-                    } else {
-                        find_resonances_prony(&vs[start_idx..], dt_samp, frange, 8)
-                    }
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-            time_traces.push((ts, vs, resonances));
+            raw_traces[mi] = (ts, vs);
         }
     }
+    let (time_traces, stacked_resonances) = super::extract_all_time_monitor_resonances(asm, &raw_traces);
 
     let primary_inc = primary_inc_trace.map(|mut tr| {
         tr.truncate(n_steps_run);
@@ -1820,8 +1808,10 @@ where
         fields_im: None,
         planar_dfts,
         vol_dfts,
+        point_dfts: Vec::new(),
         primary_inc_trace: primary_inc,
         time_traces,
+        stacked_resonances,
         solve_seconds: t0.elapsed().as_secs_f64(),
         backend_used: "gpu",
         gpu_adapter: Some(format!("{}, precision={}", ctx.adapter_summary(), if use_f64 { "f64" } else { "f32" })),

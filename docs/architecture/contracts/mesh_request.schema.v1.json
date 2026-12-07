@@ -22,7 +22,7 @@
       "type": "boolean"
     },
     "dz_min": {
-      "description": "3D sheet mesher: floor on initial vertical z-slab thickness near sheet planes (m)",
+      "description": "3D sheet mesher: floor on initial vertical z-slab thickness near sheet planes (m); controls vertical slab count alongside max_z_slabs",
       "exclusiveMinimum": 0,
       "type": [
         "number",
@@ -38,7 +38,7 @@
       ]
     },
     "gap_cells": {
-      "description": "3D sheet mesher: target number of cells across narrow coplanar gaps",
+      "description": "3D sheet mesher: target number of cells across narrow coplanar gaps (multiplies 3D DOF/cell count by active z-slabs; pair with z_coarsen=true and/or max_z_slabs/dz_min to control memory)",
       "exclusiveMinimum": 0,
       "type": [
         "number",
@@ -83,7 +83,7 @@
       ]
     },
     "max_z_slabs": {
-      "description": "3D sheet mesher: maximum total number of horizontal z-slabs across active stack layers",
+      "description": "3D sheet mesher: maximum total number of horizontal z-slabs across active stack layers (bounds gap_cells * n_slabs cell multiplication)",
       "minimum": 1,
       "type": [
         "integer",
@@ -235,7 +235,7 @@
     },
     "z_coarsen": {
       "default": false,
-      "description": "3D sheet mesher: conforming pure-tetrahedral vertical coarsening away from sheet planes",
+      "description": "3D sheet mesher: conforming pure-tetrahedral vertical coarsening away from sheet planes (recommended when using gap_cells)",
       "type": "boolean"
     },
     "z_growth_ratio": {

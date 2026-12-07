@@ -2519,7 +2519,7 @@ impl App {
     /// switching the physics on show never repaints the model.
     pub fn region_paint(&self, view: &nyx_engine::facade::ViewMesh) -> crate::regions::Paint {
         use crate::regions::{assign, assign_with_pml, keys_by_material};
-        use nyx_engine::facade::physics::{LabelResolver, MaterialAssign};
+        use nyx_engine::facade::physics::LabelResolver;
         use std::collections::BTreeMap;
         if view.dim == 3 {
             let labels = if view.boundary_labels.is_empty() {
@@ -2546,11 +2546,7 @@ impl App {
         if let Some(model) = self.doc.model.as_ref() {
             for spec in &self.engine.project().physics {
                 for (region, m) in &spec.materials {
-                    let material = match m {
-                        MaterialAssign::Named(n) => Some(n.clone()),
-                        MaterialAssign::Oriented { material, .. } => Some(material.clone()),
-                        MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => None,
-                    };
+                    let material = m.library_name().map(str::to_string);
                     let entry = materials.entry(region.clone()).or_insert(None);
                     if entry.is_none() {
                         *entry = material;
@@ -3138,7 +3134,7 @@ impl App {
                 self.show_edges = false;
                 ui.close();
             }
-            if ui.button("Show # Mesh").clicked() {
+            if ui.button("Show Mesh Edges").clicked() {
                 self.show_results = false;
                 self.show_edges = true;
                 ui.close();
@@ -3372,8 +3368,20 @@ impl App {
 
     pub(crate) fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_kb = ctx.egui_wants_keyboard_input();
+        let top_ephemeral = crate::commands::has_active_callout(ctx)
+            || crate::commands::is_vernier_open(ctx)
+            || crate::kit::has_open_row_tray(ctx);
+        let modal_owns_esc = self.show_queue
+            || self.shell.sheet != crate::shell::Sheet::None
+            || self.shell.confirm_cancel
+            || self.nys.confirm_destructive.is_some();
+        let dock_owns_esc = self.nys.open && self.picking.is_none() && self.busy.is_none();
+        let capture_esc = top_ephemeral || (!modal_owns_esc && !dock_owns_esc);
         let (
             f5,
+            f1,
+            f6_next,
+            f6_prev,
             esc,
             ctrl_shift_r,
             alt1,
@@ -3391,7 +3399,10 @@ impl App {
         ) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
-                i.key_pressed(egui::Key::Escape),
+                !wants_kb && i.consume_key(egui::Modifiers::NONE, egui::Key::F1),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F6),
+                i.consume_key(egui::Modifiers::SHIFT, egui::Key::F6),
+                capture_esc && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                     egui::Key::R,
@@ -3417,6 +3428,14 @@ impl App {
         if f5 {
             self.shell_compute();
         }
+        if f1 {
+            crate::commands::toggle_vernier(ctx);
+        }
+        if f6_prev {
+            crate::commands::cycle_landmark(ctx, true);
+        } else if f6_next {
+            crate::commands::cycle_landmark(ctx, false);
+        }
         if ctrl_shift_r {
             self.toggle_nys_script();
         }
@@ -3439,15 +3458,24 @@ impl App {
             }
         }
         if esc {
-            self.handle_escape();
+            self.handle_escape(ctx);
         }
     }
 
-    pub(crate) fn handle_escape(&mut self) {
+    pub(crate) fn handle_escape(&mut self, ctx: &egui::Context) {
+        if crate::commands::dismiss_callout(ctx) || crate::commands::close_vernier(ctx) {
+            return;
+        }
+        if crate::kit::close_row_tray(ctx) {
+            return;
+        }
         let modal_owns_esc = self.show_queue
             || self.shell.sheet != crate::shell::Sheet::None
             || self.shell.confirm_cancel
             || self.nys.confirm_destructive.is_some();
+        if modal_owns_esc {
+            return;
+        }
         let picker_owns_esc = !self.nys.open && self.active_picker().is_open();
         let floating_owns_esc = !self.nys.open
             && matches!(
@@ -3455,13 +3483,20 @@ impl App {
                 crate::shell::Page::Workflow(id)
                     if self.shell.open.get(id).is_some_and(|w| w.subcard.is_some() || w.overview_open)
             );
-        if self.picking.is_some() && !modal_owns_esc {
+        if self.picking.is_some() {
             self.picking = None;
             self.picked.clear();
             self.suggestions.clear();
-        } else if picker_owns_esc && !modal_owns_esc {
-            self.active_picker_mut().close();
-        } else if floating_owns_esc && !modal_owns_esc {
+        } else if picker_owns_esc {
+            self.active_picker_mut().pop_or_close(ctx);
+            if let crate::shell::Page::Workflow(ref id) = self.shell.page.clone() {
+                let open_now =
+                    self.active_picker().open == Some(crate::picker::PickerKind::Overview);
+                if let Some(w) = self.shell.open.get_mut(id) {
+                    w.overview_open = open_now;
+                }
+            }
+        } else if floating_owns_esc {
             if let crate::shell::Page::Workflow(ref id) = self.shell.page.clone() {
                 if let Some(w) = self.shell.open.get_mut(id) {
                     if w.subcard.is_some() {
@@ -3473,8 +3508,8 @@ impl App {
             }
         } else if self.busy.is_some() {
             if self.shell.active() {
-                // Esc never cancels silently in the shell: it asks first, unless a dialog/sheet/queue already owns Esc
-                if !modal_owns_esc && !self.cancel_requested() {
+                // Esc never cancels silently in the shell: it asks first, unless a dialog/sheet/queue/callout/tray already owns Esc
+                if !self.cancel_requested() {
                     self.shell.confirm_cancel = true;
                 }
             } else if !self.cancel_requested() {
@@ -3488,13 +3523,22 @@ impl App {
         self.track_surface_and_pointer(ui.ctx(), true);
         self.sync_look(ui.ctx());
         self.handle_zoom_shortcuts(ui.ctx());
+        crate::commands::begin_frame(ui.ctx());
         ui.ctx()
             .layer_painter(egui::LayerId::background())
             .rect_filled(ui.ctx().content_rect(), 0.0, crate::theme::page(ui.ctx()));
         crate::spans::span("queue_panel", || self.queue_panel(ui.ctx()));
         if self.shell.active() {
-            egui::Panel::top("shell_menubar").show(ui, |ui| self.bar_ui(ui));
+            if !self.shell.has_native_menu() {
+                egui::Panel::top("shell_menubar").show(ui, |ui| self.bar_ui(ui));
+            }
             crate::spans::span("shell_ui", || self.shell_ui(ui));
+            if self.shell.sheet != crate::shell::Sheet::Palette {
+                crate::commands::set_spotlight(ui.ctx(), None);
+            }
+            crate::commands::render_spotlight(ui.ctx());
+            crate::commands::render_vernier_legend(ui.ctx());
+            crate::commands::render_callout(ui.ctx());
             let cur_tab = match &self.shell.page {
                 crate::shell::Page::Workflow(id) => {
                     self.shell.open.get(id).map(|w| w.tab).unwrap_or(self.tab)
@@ -3557,6 +3601,12 @@ impl App {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport_ui(ui));
         crate::picker::render_floating_area(self, ui.ctx(), None, classic_anchor, true, post_avail);
+        if self.shell.sheet != crate::shell::Sheet::Palette {
+            crate::commands::set_spotlight(ui.ctx(), None);
+        }
+        crate::commands::render_spotlight(ui.ctx());
+        crate::commands::render_vernier_legend(ui.ctx());
+        crate::commands::render_callout(ui.ctx());
         if self.tab != self.last_signal_tab {
             self.last_signal_tab = self.tab;
             self.session_signals.record_tab_switch();

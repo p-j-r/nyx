@@ -562,6 +562,18 @@
     "dielectric": {
       "additionalProperties": false,
       "properties": {
+        "debye_poles": {
+          "description": "Debye relaxation poles [delta_eps, tau_s]",
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "type": "array"
+        },
         "eps_T": {
           "anyOf": [
             {
@@ -783,8 +795,66 @@
             }
           ]
         },
+        "f_high": {
+          "description": "upper pole cutoff frequency for Djordjevic-Sarkar dispersion, Hz",
+          "oneOf": [
+            {
+              "description": "a number with its unit, for example \"496.8 GPa\"",
+              "type": "string"
+            },
+            {
+              "description": "a bare number: needs the unit declared in a sibling key `<name>_unit` (or `unit` in [elastic]), unless dimensionless",
+              "type": "number"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "unit": {
+                  "type": "string"
+                },
+                "value": {}
+              },
+              "required": [
+                "value"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "f_high_unit": {
+          "type": "string"
+        },
+        "f_low": {
+          "description": "lower pole cutoff frequency for Djordjevic-Sarkar dispersion, Hz",
+          "oneOf": [
+            {
+              "description": "a number with its unit, for example \"496.8 GPa\"",
+              "type": "string"
+            },
+            {
+              "description": "a bare number: needs the unit declared in a sibling key `<name>_unit` (or `unit` in [elastic]), unless dimensionless",
+              "type": "number"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "unit": {
+                  "type": "string"
+                },
+                "value": {}
+              },
+              "required": [
+                "value"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "f_low_unit": {
+          "type": "string"
+        },
         "loss_ref_freq": {
-          "description": "reference frequency for bulk loss tangent, Hz",
+          "description": "reference frequency for bulk loss tangent / Djordjevic-Sarkar dispersion, Hz",
           "oneOf": [
             {
               "description": "a number with its unit, for example \"496.8 GPa\"",
@@ -837,6 +907,14 @@
               },
               "type": "object"
             }
+          ]
+        },
+        "model": {
+          "default": "constant",
+          "enum": [
+            "constant",
+            "djordjevic_sarkar",
+            "debye"
           ]
         },
         "source": {
@@ -6450,6 +6528,16 @@
           },
           "type": "array"
         },
+        "data_xy": {
+          "description": "rows [freq, sigma_xy_re, sigma_xy_im] for antisymmetric Hall sigma_xy = -sigma_yx",
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
         "frequency_unit": {
           "type": "string"
         },
@@ -6601,6 +6689,12 @@
         },
         "sigma_vv_re": {
           "description": "principal-axis v sheet conductivity real part, S or array for tabulated"
+        },
+        "sigma_xy_im": {
+          "description": "antisymmetric Hall sheet conductivity sigma_xy = -sigma_yx imaginary part, S or array for tabulated"
+        },
+        "sigma_xy_re": {
+          "description": "antisymmetric Hall sheet conductivity sigma_xy = -sigma_yx real part, S or array for tabulated"
         },
         "source": {
           "$ref": "#/$defs/source"

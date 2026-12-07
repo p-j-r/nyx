@@ -7,7 +7,8 @@
       "x": "lateral",
       "y": "propagation (+y, exp(-j beta y))",
       "z": "wafer surface normal",
-      "solid_voigt_order": "(x, z, y)"
+      "solid_voigt_order": "(x, z, y)",
+      "script_prelude_complex": "cplx, cplx_re, cplx_im, cplx_add, cplx_sub, cplx_mul, cplx_div, cplx_abs, cplx_arg, cplx_conj, cplx_exp, cplx_sqrt"
     },
     "domains": [
       {
@@ -448,7 +449,7 @@
           "gap_cells": 1.05,
           "z_coarsen": false
         },
-        "notes": "Use P2 + singular_edges='quarter_point' + far_field(order=2) for highest single-grid accuracy (~0.6-1.5% vs Q3D). Turn singular_edges='none' for FR-11 metal_thickness_m, 3D tls_participation, or AMR + flux_bounds='midpoint'. Switch to formulation='planar_bem' with richardson=True for narrow-gap (< 3 um) filleted IDCs."
+        "notes": "Use P2 + singular_edges='quarter_point' + far_field(order=2) for highest single-grid accuracy (~0.6-1.5% vs Q3D), or add_cpw (with add_size(box=...) gap refinement) + analyse('transmission_line', vacuum_solve=True) for 2D CPW cross-sections. Turn singular_edges='none' for FR-11 metal_thickness_m, 3D tls_participation (distance_profile accepts origin/region/boundary + radii_m), or AMR + flux_bounds='midpoint'. Switch to formulation='planar_bem' with richardson=True for narrow-gap (< 3 um) filleted IDCs."
       },
       "conditions": [
         {
@@ -514,6 +515,7 @@
       ],
       "analyses": [
         "capacitance_matrix",
+        "transmission_line",
         "tls_participation",
         "uq_cqed"
       ],
@@ -973,7 +975,7 @@
           "physics_sizing": true,
           "pml_mode": "auto"
         },
-        "notes": "Mesh the (r, z) half-plane with x = r >= 0. Add cylindrical PML on outer +r and +/-z boundaries for bend-radiation Q. Emits 'azimuthal_order' scalar automatically for axisymmetric Brillouin optomechanics."
+        "notes": "Mesh the (r, z) half-plane with x = r >= 0 (use add_contour for curved Line/Arc/EllArc SRF cells with <contour>.<role> boundary names and add_size(box=...) at irises). Add cylindrical PML on outer +r and +/-z boundaries for bend-radiation Q, or pmc on iris/equator symmetry planes for pi vs 0 passband modes. Emits 'azimuthal_order' scalar automatically for axisymmetric Brillouin optomechanics."
       },
       "conditions": [
         {
@@ -996,6 +998,9 @@
       ],
       "analyses": [
         "polarization",
+        "mode_volume",
+        "wall_loss",
+        "cavity_metrics",
         "optomechanics"
       ],
       "verification": "Filter physical WGM modes from PML modes via 'layer fraction N', verify polarization, and run convergence_check(physics='ems', match='nearest').",
@@ -1107,12 +1112,14 @@
         "epr",
         "hamiltonian",
         "network",
+        "wall_loss",
+        "cavity_metrics",
         "tls_participation",
         "uq_cqed",
         "mode_volume",
         "farfield"
       ],
-      "verification": "Check equipartition_error (< 1e-8) in analyse('epr'), use craig_bampton in analyse('hamiltonian') for fluxonium/SQUID/strongly anharmonic circuits, and run convergence_check(physics='ems', match='nearest').",
+      "verification": "Check equipartition_error (< 1e-8) in analyse('epr') or equipartition_err (< 0.02; flags 'h_boundary_underresolved' warning if > 2%) in analyse('cavity_metrics', seams=[...], companion_slot=...), use craig_bampton in analyse('hamiltonian') for fluxonium/SQUID/strongly anharmonic circuits, and run convergence_check(physics='ems', match='nearest').",
       "references": [
         "ADR 82",
         "ADR 104",
@@ -1806,7 +1813,14 @@
           "kind": "fixed",
           "on_example": "anchor",
           "params": {},
-          "note": "Zero-displacement clamp (required to eliminate rigid-body nullspace)."
+          "note": "Zero-displacement clamp (pinned is an alias enforcing u = 0 across P1/P2)."
+        },
+        {
+          "physics": "sms",
+          "kind": "symmetry",
+          "on_example": "oblique_face",
+          "params": {},
+          "note": "Roller / symmetry slide u . n = 0 (supports explicit normal or averaged outward facet normal on oblique and curved faces)."
         },
         {
           "physics": "sms",
@@ -1903,7 +1917,7 @@
           "sweep_axis": "Z (for planar OMC slabs)",
           "solver": "auto | amg_lobpcg | mixed_fp32"
         },
-        "notes": "Always restrict sms to solid domains via set_mesh(physics='sms', active_domains=[...]) when sharing geometry with air/vacuum EM domains. For planar 3D OMC slabs with thin acute slots, use sweep_axis='Z' conformal prisms instead of non-swept mesh_geom_3d. Direct 3D shift-invert consumes ~80 kB/DOF: use symmetry BCs ('even'/'odd') on mirror planes or switch solver to 'amg_lobpcg' / 'mixed_fp32', and set min_freq_hz to drop rigid-body modes or damping='off' to omit intrinsic [viscoelastic] loss."
+        "notes": "Always restrict sms to solid domains via set_mesh(physics='sms', active_domains=[...]) when sharing geometry with air/vacuum EM domains. For planar 3D OMC slabs with thin acute slots, use sweep_axis='Z' conformal prisms instead of non-swept mesh_geom_3d. Direct 3D shift-invert consumes ~80 kB/DOF: use symmetry/roller BCs (explicit normal or auto-averaged on oblique facets) or pinned/fixed clamps, switch solver to 'amg_lobpcg' / 'mixed_fp32', pass prestress=True (residual_stress or static_slot), and set min_freq_hz to drop rigid-body modes or damping='off' to omit intrinsic [viscoelastic] loss."
       },
       "conditions": [
         {
@@ -1911,7 +1925,7 @@
           "kind": "fixed",
           "on_example": "clamp",
           "params": {},
-          "note": "Fixed mechanical anchor or outer PML clamp."
+          "note": "Fixed mechanical anchor (`pinned` is an equivalent zero-displacement alias) or outer PML clamp."
         },
         {
           "physics": "sms",
@@ -1957,8 +1971,10 @@
           "note": "Open-circuit floating electrode for piezoelectric anti-resonance f_p."
         }
       ],
-      "analyses": [],
-      "verification": "Filter resonator modes from PML modes via 'layer fraction N', verify signed Q > 0 (no backward-wave amplification), and run convergence_check(physics='sms', match='nearest').",
+      "analyses": [
+        "dissipation"
+      ],
+      "verification": "Filter resonator modes from PML modes via 'layer fraction N', verify signed Q > 0 (no backward-wave amplification), inspect analyse('dissipation'), and run convergence_check(physics='sms', match='nearest').",
       "references": [
         "ADR 42",
         "ADR 101",
@@ -2345,7 +2361,7 @@
         {
           "physics": "sms",
           "study": "modes",
-          "role": "2D waveguide FSBS/BSBS mechanical modes (q = 0 or q = beta_p - beta_s)"
+          "role": "2D waveguide FSBS/BSBS mechanical modes (q = 0 or q = beta_p - beta_s = beta_p + |beta_s| ~ 2 beta with signed beta_s < 0)"
         },
         {
           "physics": "ems",
@@ -2407,7 +2423,7 @@
         "optomechanics",
         "polarization"
       ],
-      "verification": "Confirm phase_matched=True (m_p - m_s = M or q = beta_p - beta_s), inspect pe_mb_phase_deg (constructive vs destructive PE/MB interference), and verify both optical and mechanical convergence via convergence_check.",
+      "verification": "Confirm phase_matched=True (m_p - m_s = M or q = beta_p - beta_s = q_expected_rad_per_m with signed beta_s < 0), inspect pe_mb_phase_deg (constructive vs destructive PE/MB interference), and verify both optical and mechanical convergence via convergence_check.",
       "references": [
         "ADR 135",
         "ADR 141",

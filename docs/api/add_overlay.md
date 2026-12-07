@@ -2,7 +2,7 @@
 
 **Regions (overlay)** · access `edit`: changes the project
 
-The root of the model: names the regions, in painter order (a later region wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries. [naming; dimensions [2, 3]]
+The root of the model: names the regions, in painter order (last wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries. [naming; dimensions [2, 3]]
 
 ## Arguments
 
@@ -13,7 +13,7 @@ The root of the model: names the regions, in painter order (a later region wins 
 | `pins` | list of object | no | `[]` | label pins: { sel (selector text), id } |
 | `pins[].id` | integer | yes |  |  |
 | `pins[].sel` | text | yes |  |  |
-| `regions` | list of object | yes |  | regions in painter order: { name, input (feature name), kind (Material \| Hole \| Pml \| Void), pinned_id } |
+| `regions` | list of object | yes |  | regions in painter order (last wins where they overlap): { name, input (feature name), kind (Material \| Hole \| Pml \| Void), pinned_id } |
 | `regions[].input` | text or integer | yes |  |  |
 | `regions[].kind` | text: `Material`, `Hole`, `Pml`, `Void` | no | `Material` |  |
 | `regions[].name` | text | yes |  |  |

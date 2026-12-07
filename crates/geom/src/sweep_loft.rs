@@ -68,6 +68,25 @@ pub enum SpineSeg3 {
     },
 }
 
+#[inline]
+fn clean_sincos(ang: f64) -> (f64, f64) {
+    let (mut s, mut c) = ang.sin_cos();
+    let snap = |v: f64| -> f64 {
+        if v.abs() <= 1e-14 {
+            0.0
+        } else if (v - 1.0).abs() <= 1e-14 {
+            1.0
+        } else if (v + 1.0).abs() <= 1e-14 {
+            -1.0
+        } else {
+            v
+        }
+    };
+    s = snap(s);
+    c = snap(c);
+    (s, c)
+}
+
 impl SpineSeg3 {
     /// Constructs a circular arc from `center`, `start` point, rotation `axis`, and signed `sweep_rad`.
     pub fn arc_from_points(center: V3, start: V3, axis: V3, sweep_rad: f64) -> GeomResult<Self> {
@@ -94,7 +113,7 @@ impl SpineSeg3 {
             Self::Line { p0, p1 } => add3(p0, mul3(sub3(p1, p0), t)),
             Self::Arc { center, u0, axis, r, sweep } => {
                 let v0 = cross3(axis, u0);
-                let (s, c) = (t * sweep).sin_cos();
+                let (s, c) = clean_sincos(t * sweep);
                 add3(center, mul3(add3(mul3(u0, c), mul3(v0, s)), r))
             }
             Self::QuadBezier { p0, p1, p2 } => {
@@ -517,7 +536,7 @@ impl SegEvaluator {
             Self::Arc { center, r_vec, v_arc, axis, r, sweep, u0, v0, len } => {
                 let tau = if len > 0.0 { (s_local / len).clamp(0.0, 1.0) } else { 0.0 };
                 let ang = tau * sweep;
-                let (s, c) = ang.sin_cos();
+                let (s, c) = clean_sincos(ang);
                 let pos = add3(center, mul3(add3(mul3(r_vec, c), mul3(v_arc, s)), r));
                 let rot = Aff3::rotation(axis, ang, [0.0; 3]);
                 let t0 = unit3(mul3(v_arc, sweep));
@@ -756,6 +775,7 @@ impl ProfileSeg2 {
             DGeom::Line { p0, p1 } => Self::Line { p0, p1 },
             DGeom::Arc { c, r, a0, sweep } => Self::Arc { c, r, a0, sweep },
             DGeom::Ell { c, a, b, phi } => Self::EllArc { c, a, b, phi, t0: 0.0, t1: TAU },
+            DGeom::EllArc { c, a, b, phi, a0, sweep } => Self::EllArc { c, a, b, phi, t0: a0, t1: a0 + sweep },
             DGeom::QuadBezier { p0, p1, p2 } => Self::QuadBezier { p: [p0, p1, p2] },
             DGeom::CubicBezier { p0, p1, p2, p3 } => Self::CubicBezier { p: [p0, p1, p2, p3] },
         }
@@ -2409,10 +2429,17 @@ impl SweepSolid {
                     break;
                 }
                 let f = bishop.eval(u_val);
+                let is_cap = !is_truly_closed && (iu == 0 || iu == m);
                 let mut ring = Vec::with_capacity(n_ring);
                 for &q in &perim_2d {
                     let vid = verts.len() as u32;
-                    verts.push(add3(f.c, add3(mul3(f.u, q[0]), mul3(f.v, q[1]))));
+                    let mut pt = add3(f.c, add3(mul3(f.u, q[0]), mul3(f.v, q[1])));
+                    if is_cap {
+                        // Project start/end cap ring vertices strictly onto the planar cap plane so
+                        // floating-point frame arithmetic cannot leave `1e-17` non-planarity slivers.
+                        pt = sub3(pt, mul3(f.t, dot3(sub3(pt, f.c), f.t)));
+                    }
+                    verts.push(pt);
                     ring.push(vid);
                 }
                 rings.push(ring);

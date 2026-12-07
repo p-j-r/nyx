@@ -528,11 +528,11 @@
     "dims": [
       2
     ],
-    "doc": "Closed parametric 2D contour in the x-z cross-section with `Line`, circular `Arc`, `QuadBezier`, and `CubicBezier` segments.",
+    "doc": "A closed 2D profile built from connected line, circular-arc, elliptical-arc, and Bézier segments.",
     "fields": [
       {
         "default": null,
-        "doc": "ordered 2D contour segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
+        "doc": "ordered boundary segments (`Line`, `Arc`, `EllArc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
         "name": "segs",
         "required": true,
         "type": "ContourSegs"
@@ -545,13 +545,11 @@
       "properties": {
         "segs": {
           "items": {
-            "description": "{\"Line\": {p0, p1, role?}} | {\"Arc\": {p0, p1, center, ccw, role?}} | {\"QuadBezier\": {p0, p1, p2, role?}} | {\"CubicBezier\": {p0, p1, p2, p3, role?}}",
-            "maxProperties": 1,
-            "minProperties": 1,
+            "description": "{\"Line\": {p0, p1, role?}} | {\"Arc\": {center, r, a0_deg, sweep_deg, role?}} | {\"EllArc\": {center, radii, angle_deg?, a0_deg, sweep_deg, role?}} | {\"QuadBezier\": {p0, p1, p2, role?}} | {\"CubicBezier\": {p0, p1, p2, p3, role?}}",
             "type": "object"
           },
           "minItems": 1,
-          "title": "ordered 2D contour segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
+          "title": "ordered boundary segments (`Line`, `Arc`, `EllArc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
           "type": "array"
         }
       },
@@ -560,7 +558,7 @@
       ],
       "type": "object"
     },
-    "title": "Contour",
+    "title": "Curved contour",
     "tool": "add_contour"
   },
   {
@@ -2529,11 +2527,11 @@
       2,
       3
     ],
-    "doc": "The root of the model: names the regions, in painter order (a later region wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries.",
+    "doc": "The root of the model: names the regions, in painter order (last wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries.",
     "fields": [
       {
         "default": null,
-        "doc": "regions in painter order: { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }",
+        "doc": "regions in painter order (last wins where they overlap): { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }",
         "name": "regions",
         "required": true,
         "type": "Regions"
@@ -2627,7 +2625,7 @@
             ],
             "type": "object"
           },
-          "title": "regions in painter order: { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }",
+          "title": "regions in painter order (last wins where they overlap): { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }",
           "type": "array"
         }
       },
@@ -3037,7 +3035,7 @@
     "fields": [
       {
         "default": null,
-        "doc": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md)",
+        "doc": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)` (also volumetric refinement via `touching(...)` or `in_box`), combined with `|` union, `&` intersect, `-` diff, `!` not; in 2D use (x, z) coordinates and 3-component `in_box` vectors; see docs/ux/selectors.md)",
         "name": "sel",
         "required": true,
         "type": "Selector"
@@ -3083,6 +3081,13 @@
         "name": "growth_ratio",
         "required": false,
         "type": "Expr"
+      },
+      {
+        "default": null,
+        "doc": "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)",
+        "name": "box",
+        "required": false,
+        "type": "Box3"
       }
     ],
     "group": "naming",
@@ -3102,6 +3107,30 @@
             }
           ],
           "title": "number of 3D boundary-layer prism layers (>= 1)"
+        },
+        "box": {
+          "default": null,
+          "description": "two corners [min, max] in metres: [x, z] (2D) or [x, y, z] (3D)",
+          "items": {
+            "items": {
+              "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "maxItems": 3,
+            "minItems": 2,
+            "type": "array"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)",
+          "type": "array"
         },
         "first_layer": {
           "default": null,
@@ -3157,7 +3186,7 @@
         },
         "min_layers": {
           "default": null,
-          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "description": "a dimensionless layer count (>= 1) or an expression over the model parameters",
           "oneOf": [
             {
               "type": "number"
@@ -3170,7 +3199,7 @@
         },
         "sel": {
           "description": "selector text, e.g. `outer & plane(x = 0)`",
-          "title": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md)",
+          "title": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)` (also volumetric refinement via `touching(...)` or `in_box`), combined with `|` union, `&` intersect, `-` diff, `!` not; in 2D use (x, z) coordinates and 3-component `in_box` vectors; see docs/ux/selectors.md)",
           "type": "string"
         }
       },

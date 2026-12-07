@@ -123,10 +123,10 @@ pub fn material_texts_for_project(project: &Project, lib: &femcore::material::Li
     let mut out = BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut stack: Vec<String> = Vec::new();
-    let push_assign = |m: &nyx_physics::MaterialAssign, stack: &mut Vec<String>| match m {
-        nyx_physics::MaterialAssign::Named(n) => stack.push(n.clone()),
-        nyx_physics::MaterialAssign::Oriented { material, .. } => stack.push(material.clone()),
-        nyx_physics::MaterialAssign::Props(_) | nyx_physics::MaterialAssign::PropsTensor(_) => {}
+    let push_assign = |m: &nyx_physics::MaterialAssign, stack: &mut Vec<String>| {
+        if let Some(name) = m.library_name() {
+            stack.push(name.to_string());
+        }
     };
     for s in &project.physics {
         for m in s.materials.values() {

@@ -60,6 +60,18 @@ fn all_names() -> Vec<(String, usize)> {
         ("region".into(), 1),
         ("trace".into(), 1),
         ("lnot".into(), 1),
+        ("cplx".into(), 2),
+        ("cplx_re".into(), 1),
+        ("cplx_im".into(), 1),
+        ("cplx_add".into(), 2),
+        ("cplx_sub".into(), 2),
+        ("cplx_mul".into(), 2),
+        ("cplx_div".into(), 2),
+        ("cplx_abs".into(), 1),
+        ("cplx_arg".into(), 1),
+        ("cplx_conj".into(), 1),
+        ("cplx_exp".into(), 1),
+        ("cplx_sqrt".into(), 1),
     ];
     v.extend(FUNCS_1.iter().map(|n| (n.to_string(), 1)));
     v.extend(FUNCS_2.iter().map(|(n, _)| (n.to_string(), 2)));
@@ -92,7 +104,13 @@ pub fn prelude(engine: &Engine) -> String {
             "    def {n}(self, *a, **kw):\n        return _nyx_host.aio.{n}(*a, **kw)\n\n"
         ));
     }
-    s.push_str("\nclass _Nyx:\n    def __init__(self):\n        self.aio = _NyxAio()\n\n");
+    s.push_str("\nclass _NyxSpecial:\n");
+    for n in crate::special::FUNCTIONS {
+        s.push_str(&format!(
+            "    def {n}(self, *a, **kw):\n        return _nyx_host.special.{n}(*a, **kw)\n\n"
+        ));
+    }
+    s.push_str("\nclass _Nyx:\n    def __init__(self):\n        self.aio = _NyxAio()\n        self.special = _NyxSpecial()\n\n");
     s.push_str("    def call(self, *a, **kw):\n        if len(a) == 0:\n            return _nyx_host.call(**_nyx_kw(kw))\n        if a[0] == \"geometry_figure\":\n            if len(a) == 2 and type(a[1]).__name__ == \"dict\" and len(kw) == 0:\n                return _nyx_geometry_figure(**a[1])\n            if len(a) == 1:\n                return _nyx_geometry_figure(**kw)\n        if a[0] == \"mesh_figure\":\n            if len(a) == 2 and type(a[1]).__name__ == \"dict\" and len(kw) == 0:\n                return _nyx_mesh_figure(**a[1])\n            if len(a) == 1:\n                return _nyx_mesh_figure(**kw)\n        return _nyx_host.call(a[0], *_nyx_pos(a[1:]), **_nyx_kw(kw))\n\n");
     s.push_str(
         "    def geometry_figure(self, **kw):\n        return _nyx_geometry_figure(**kw)\n\n",
@@ -425,7 +443,7 @@ fn roots<'a>(body: &'a [Stmt], defs: &HashMap<String, Vec<&'a StmtFunctionDef>>)
                     Expr::Attribute(a) => match &*a.value {
                         Expr::Name(n) => n.id.as_str() == "nyx",
                         Expr::Attribute(inner) => {
-                            inner.attr.as_str() == "aio"
+                            matches!(inner.attr.as_str(), "aio" | "special")
                                 && matches!(&*inner.value, Expr::Name(n) if n.id.as_str() == "nyx")
                         }
                         _ => false,

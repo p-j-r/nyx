@@ -41,25 +41,41 @@ fn contour_segs(v: &[ContourSeg]) -> String {
         .map(|s| match s {
             ContourSeg::Line { p0, p1, role: None } => format!("ContourSeg::line({}, {})", t2(p0), t2(p1)),
             ContourSeg::Line { p0, p1, role: Some(r) } => {
-                format!("ContourSeg::line_role({}, {}, {r:?})", t2(p0), t2(p1))
+                format!("ContourSeg::line_named({}, {}, {r:?})", t2(p0), t2(p1))
             }
-            ContourSeg::Arc { p0, p1, center, ccw, role: None } => {
-                format!("ContourSeg::arc({}, {}, {}, {ccw})", t2(p0), t2(p1), t2(center))
+            ContourSeg::Arc { center, r, a0_deg, sweep_deg, role: None } => {
+                format!("ContourSeg::arc({}, {}, {}, {})", t2(center), e(r), e(a0_deg), e(sweep_deg))
             }
-            ContourSeg::Arc { p0, p1, center, ccw, role: Some(r) } => {
-                format!("ContourSeg::arc_role({}, {}, {}, {ccw}, {r:?})", t2(p0), t2(p1), t2(center))
+            ContourSeg::Arc { center, r, a0_deg, sweep_deg, role: Some(role) } => {
+                format!("ContourSeg::arc_named({}, {}, {}, {}, {role:?})", t2(center), e(r), e(a0_deg), e(sweep_deg))
             }
+            ContourSeg::EllArc { center, radii, angle_deg, a0_deg, sweep_deg, role: None } => format!(
+                "ContourSeg::ell_arc({}, {}, {}, {}, {})",
+                t2(center),
+                t2(radii),
+                e(angle_deg),
+                e(a0_deg),
+                e(sweep_deg)
+            ),
+            ContourSeg::EllArc { center, radii, angle_deg, a0_deg, sweep_deg, role: Some(role) } => format!(
+                "ContourSeg::ell_arc_named({}, {}, {}, {}, {}, {role:?})",
+                t2(center),
+                t2(radii),
+                e(angle_deg),
+                e(a0_deg),
+                e(sweep_deg)
+            ),
             ContourSeg::QuadBezier { p0, p1, p2, role: None } => {
                 format!("ContourSeg::quad({}, {}, {})", t2(p0), t2(p1), t2(p2))
             }
             ContourSeg::QuadBezier { p0, p1, p2, role: Some(r) } => {
-                format!("ContourSeg::quad_role({}, {}, {}, {r:?})", t2(p0), t2(p1), t2(p2))
+                format!("ContourSeg::quad_named({}, {}, {}, {r:?})", t2(p0), t2(p1), t2(p2))
             }
             ContourSeg::CubicBezier { p0, p1, p2, p3, role: None } => {
                 format!("ContourSeg::cubic({}, {}, {}, {})", t2(p0), t2(p1), t2(p2), t2(p3))
             }
             ContourSeg::CubicBezier { p0, p1, p2, p3, role: Some(r) } => {
-                format!("ContourSeg::cubic_role({}, {}, {}, {}, {r:?})", t2(p0), t2(p1), t2(p2), t2(p3))
+                format!("ContourSeg::cubic_named({}, {}, {}, {}, {r:?})", t2(p0), t2(p1), t2(p2), t2(p3))
             }
         })
         .collect();
@@ -324,16 +340,27 @@ pub fn to_rust(l: &FeatureList) -> String {
                 sel_b.to_string(),
                 t3(translation)
             ),
-            Op::Size { sel, h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio }
+            Op::Size { sel, h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio, region_box }
                 if boundary_layers.is_none() && first_layer.is_none() && growth_ratio.is_none() =>
             {
-                format!(
-                    "m.size({n}, Selector::parse({:?})?, {}, {}, {})",
-                    sel.to_string(),
-                    opt(h),
-                    opt(max_deviation),
-                    opt(min_layers)
-                )
+                match region_box {
+                    None => format!(
+                        "m.size({n}, Selector::parse({:?})?, {}, {}, {})",
+                        sel.to_string(),
+                        opt(h),
+                        opt(max_deviation),
+                        opt(min_layers)
+                    ),
+                    Some([b0, b1]) => format!(
+                        "m.size_in_box({n}, Selector::parse({:?})?, {}, {}, {}, {}, {})",
+                        sel.to_string(),
+                        opt(h),
+                        opt(max_deviation),
+                        opt(min_layers),
+                        t3(b0),
+                        t3(b1),
+                    ),
+                }
             }
             Op::Size {
                 sel,
@@ -343,6 +370,7 @@ pub fn to_rust(l: &FeatureList) -> String {
                 boundary_layers,
                 first_layer,
                 growth_ratio,
+                region_box: None,
             } => format!(
                 "m.size_boundary_layers({n}, Selector::parse({:?})?, {}, {}, {})",
                 sel.to_string(),
@@ -350,7 +378,16 @@ pub fn to_rust(l: &FeatureList) -> String {
                 opt(first_layer),
                 opt(growth_ratio)
             ),
-            Op::Size { sel, h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio } => format!(
+            Op::Size {
+                sel,
+                h,
+                max_deviation,
+                min_layers,
+                boundary_layers,
+                first_layer,
+                growth_ratio,
+                region_box: None,
+            } => format!(
                 "m.size_with_boundary_layers({n}, Selector::parse({:?})?, {}, {}, {}, {}, {}, {})",
                 sel.to_string(),
                 opt(h),

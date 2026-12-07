@@ -950,3 +950,414 @@ fn rhombic_periodic_cell_matches_slanted_and_horizontal_walls() {
     );
     check_model("scatterer_rhombus", &m_hole);
 }
+
+#[test]
+fn repro_h1_2_stack_overflow_on_2mb_thread() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest, MesherRequest};
+    use geom::expr::Expr;
+    use geom::model::{PmlCoordKind, RegionDef};
+    use geom::select::Selector;
+
+    let hdl = std::thread::Builder::new()
+        .name("worker-1mb".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            for (h_bnd, mesher) in [
+                (0.2, MesherRequest::Simple),
+                (0.1, MesherRequest::Simple),
+                (
+                    0.2,
+                    MesherRequest::Adaptive {
+                        scale: 1.0,
+                        grade: 0.4,
+                        max_cells: Some(2_000_000),
+                    },
+                ),
+            ] {
+                let mut m = Model::new_3d();
+                let outer = m.sphere("outer", (0.0, 0.0, 0.0), 2.0);
+                let cube = m.box_("body", (-0.4, -0.4, -0.4), (0.4, 0.4, 0.4));
+                let outer_shell = m.difference("outer_d", outer, &[cube]);
+                m.overlay_defs(
+                    vec![
+                        RegionDef {
+                            name: "Air".into(),
+                            input: outer_shell,
+                            kind: RegionKind::Material,
+                            pinned_id: None,
+                        },
+                        RegionDef {
+                            name: "Body".into(),
+                            input: cube,
+                            kind: RegionKind::Material,
+                            pinned_id: None,
+                        },
+                    ],
+                    vec![],
+                );
+                m.absorbing_layer("ie", PmlCoordKind::Spherical, 0.5, 4.0);
+                m.size(
+                    "s_bnd",
+                    Selector::parse("boundary(region(Body))").unwrap(),
+                    Some(Expr::Num(h_bnd)),
+                    None,
+                    None,
+                );
+                m.size(
+                    "s_reg",
+                    Selector::Region("Body".into()),
+                    Some(Expr::Num(0.4)),
+                    None,
+                    None,
+                );
+                let req = MeshRequest {
+                    h: 0.4,
+                    mesher,
+                    ..MeshRequest::default()
+                };
+                let (ex_mesh, ..) =
+                    mesh_request_native(&m.list, &req).expect("H1-2 1MB thread mesh");
+                let femcore::mesh::Mesh::D3(cm) = ex_mesh else {
+                    panic!("D3")
+                };
+                assert!(cm.n_cells() > 0);
+            }
+        })
+        .expect("spawn 1MB worker");
+    hdl.join()
+        .expect("H1-2 worker panicked or overflowed stack");
+}
+
+fn assert_all_cells_positive_2d(tag: &str, ex_mesh: &femcore::mesh::Mesh) {
+    let femcore::mesh::Mesh::D2(cm) = ex_mesh else {
+        panic!("D2")
+    };
+    assert!(cm.n_cells() > 0, "{tag}: empty mesh");
+    for c in 0..cm.n_cells() {
+        let meas = cm.measure(c);
+        if !(meas.is_finite() && meas > 0.0) {
+            let vs = cm.cell(c);
+            let pts: Vec<_> = vs.iter().map(|&v| (v, cm.points[v as usize])).collect();
+            panic!(
+                "{tag}: cell {c} ({:?}, label={}) has non-positive measure {meas:e}, verts={pts:?}, total_cells={}",
+                cm.types[c],
+                cm.label[c],
+                cm.n_cells()
+            );
+        }
+    }
+    let md = femcore::mesh::MixedDiscretisation::from_cell_mesh(cm).expect("MixedDiscretisation");
+    md.validate_conforming().expect("validate_conforming");
+}
+
+#[test]
+fn repro_ax_em_2_nanorod_2d_measure() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest, MesherRequest};
+    use geom::expr::Expr;
+    use geom::model::{Keep, PmlCoordKind};
+    use geom::select::Selector;
+
+    for (r_dom, h_rod, h_glob) in [(400e-9, 3e-9, 30e-9), (500e-9, 4e-9, 30e-9)] {
+        for mesher in [
+            MesherRequest::Simple,
+            MesherRequest::Adaptive {
+                scale: 1.0,
+                grade: 0.4,
+                max_cells: Some(2_000_000),
+            },
+        ] {
+            let mut m = Model::new_2d();
+            let dom = m.circle("air", (0.0, 0.0), r_dom);
+            let rod = m.rect("rod", (0.0, -50e-9), (15e-9, 50e-9));
+            m.overlay(&[("air", dom), ("rod", rod)]);
+            m.cut("axis", (1.0, 0.0, 0.0), 0.0, Keep::Above);
+            m.absorbing_layer("pml", PmlCoordKind::Spherical, 250e-9, 4.0);
+            m.size(
+                "rod_h",
+                Selector::Region("rod".into()),
+                Some(Expr::Num(h_rod)),
+                None,
+                None,
+            );
+            let req = MeshRequest {
+                h: h_glob,
+                mesher,
+                ..MeshRequest::default()
+            };
+            let (ex_mesh, ..) =
+                mesh_request_native(&m.list, &req).expect("AX-EM-2 nanorod 2D mesh");
+            assert_all_cells_positive_2d(&format!("AX-EM-2 r={r_dom:e} h_rod={h_rod:e}"), &ex_mesh);
+        }
+    }
+}
+
+#[test]
+fn repro_ax_mech_2_half_circle_boundary_size() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest, MesherRequest};
+    use geom::expr::Expr;
+    use geom::model::{Keep, PmlCoordKind};
+    use geom::select::Selector;
+
+    for with_pml in [false, true] {
+        for mesher in [
+            MesherRequest::Simple,
+            MesherRequest::Adaptive {
+                scale: 1.0,
+                grade: 0.4,
+                max_cells: Some(2_000_000),
+            },
+        ] {
+            let mut m = Model::new_2d();
+            let sph = m.circle("sphere", (0.0, 0.0), 10e-6);
+            m.overlay(&[("sphere", sph)]);
+            m.cut("axis", (1.0, 0.0, 0.0), 0.0, Keep::Above);
+            if with_pml {
+                m.absorbing_layer("pml", PmlCoordKind::Spherical, 2e-6, 4.0);
+            }
+            m.size(
+                "rim",
+                Selector::parse("boundary(region(sphere))").unwrap(),
+                Some(Expr::Num(0.05e-6)),
+                None,
+                None,
+            );
+            let req = MeshRequest {
+                h: 0.5e-6,
+                mesher,
+                ..MeshRequest::default()
+            };
+            let (ex_mesh, ..) = mesh_request_native(&m.list, &req)
+                .expect("AX-MECH-2 half-circle boundary h=0.05um");
+            assert_all_cells_positive_2d(&format!("AX-MECH-2 pml={with_pml}"), &ex_mesh);
+        }
+    }
+}
+
+#[test]
+fn repro_ax_mech_1_union_rect_circle_toroid() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest};
+    use geom::model::Keep;
+
+    for (z_half, center_r, r_tube) in [
+        (1.0e-6, 33.0e-6, 3.5e-6),
+        (1.0e-6, 32.5e-6, 3.5e-6),
+        (0.8e-6, 33.0e-6, 3.5e-6),
+        (1.0e-6, 33.0e-6, 3.35e-6),
+    ] {
+        let mut m = Model::new_2d();
+        let disk = m.rect("disk", (0.0, -z_half), (32.0e-6, z_half));
+        let tube = m.circle("tube", (center_r, 0.0), r_tube);
+        let tor = m.union("toroid", &[disk, tube]);
+        m.overlay(&[("toroid", tor)]);
+        m.cut("axis", (1.0, 0.0, 0.0), 0.0, Keep::Above);
+        for h in [0.6e-6, 0.35e-6, 0.25e-6, 0.2e-6] {
+            let req = MeshRequest {
+                h,
+                ..MeshRequest::default()
+            };
+            let (ex_mesh, ..) = mesh_request_native(&m.list, &req).unwrap_or_else(|e| {
+                panic!("AX-MECH-1 failed at ({z_half:e}, {center_r:e}, {r_tube:e}, h={h:e}): {e}")
+            });
+            assert_all_cells_positive_2d("AX-MECH-1", &ex_mesh);
+        }
+    }
+}
+
+#[test]
+fn curved_cylinder_and_sliver_healing_produce_valid_2d_meshes() {
+    // FR-B-2: Convex cylinder r=15 inside air box across several element sizes (curved chord slivers)
+    let mut m = Model::new_2d();
+    let air = m.rect("air", (-30.0, -30.0), (30.0, 30.0));
+    let cyl = m.circle("cyl", (0.0, 0.0), 15.0);
+    m.overlay(&[("air", air), ("cyl", cyl)]);
+    for h in [5.0, 3.1, 1.7] {
+        let g = mesh_geom_2d(evaluate(&m.list).unwrap(), &GeomMeshOpts::new(h))
+            .unwrap_or_else(|e| panic!("2D curved cylinder r=15 failed at h={h}: {e}"));
+        assert!(g.mesh.n_cells() > 0);
+        g.mesh
+            .check()
+            .unwrap_or_else(|e| panic!("FR-B-2 cyl h={h} invalid mesh: {e}"));
+    }
+
+    // Concave hole inside a union around a circle also stays watertight with no boundary-edge failure
+    let mut mh = Model::new_2d();
+    let plate = mh.rect("plate", (-20.0, -20.0), (20.0, 20.0));
+    let hole = mh.circle("via", (0.0, 0.0), 5.0);
+    let plate_cut = mh.difference("plate_cut", plate, &[hole]);
+    mh.overlay(&[("plate", plate_cut)]);
+    for h in [3.5, 1.8] {
+        let gh = mesh_geom_2d(evaluate(&mh.list).unwrap(), &GeomMeshOpts::new(h))
+            .unwrap_or_else(|e| panic!("2D circular hole failed at h={h}: {e}"));
+        assert!(gh.mesh.n_cells() > 0);
+        gh.mesh
+            .check()
+            .unwrap_or_else(|e| panic!("FR-B-2 hole h={h} invalid mesh: {e}"));
+    }
+}
+
+#[test]
+fn narrow_2d_sheet_gap_warns_by_default_and_refines_under_gap_cells() {
+    let mut m = Model::new_2d();
+    let box_ = m.rect("box", (-20e-6, -20e-6), (20e-6, 20e-6));
+    let s0 = m.segment("s0", (-10e-6, 0.0), (10e-6, 0.0));
+    let s1 = m.segment("s1", (-10e-6, 1.0e-6), (10e-6, 1.0e-6));
+    m.sheet("bot_plate", s0, 0.0);
+    m.sheet("top_plate", s1, 0.0);
+    m.overlay(&[("box", box_)]);
+
+    let g_coarse = mesh_geom_2d(evaluate(&m.list).unwrap(), &GeomMeshOpts::new(10e-6)).unwrap();
+    assert!(
+        g_coarse
+            .warnings
+            .iter()
+            .any(|w| w.contains("narrow 2D gap")),
+        "expected narrow 2D gap warning (PCB-A-3), got {:?}",
+        g_coarse.warnings
+    );
+
+    let mut opts_gap = GeomMeshOpts::new(10e-6);
+    opts_gap.gap_cells = Some(3.0);
+    let g_fine = mesh_geom_2d(evaluate(&m.list).unwrap(), &opts_gap).unwrap();
+    assert!(
+        !g_fine.warnings.iter().any(|w| w.contains("narrow 2D gap")),
+        "unexpected narrow 2D gap warning when gap_cells=3: {:?}",
+        g_fine.warnings
+    );
+    assert!(g_fine.mesh.n_cells() > g_coarse.mesh.n_cells());
+}
+
+#[test]
+fn o2_1_size_in_box_refines_locally_in_2d_and_3d_without_global_leakage() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest};
+    use geom::select::Selector;
+
+    // 1. 2D: box-scoped size rule refines strictly around (0.4..0.6)^2 while leaving (0..0.2)^2 coarse
+    let mut m2 = Model::new_2d();
+    m2.param("h_loc", "0.025");
+    let sq = m2.rect("sq", (0.0, 0.0), (1.0, 1.0));
+    m2.overlay(&[("sq", sq)]);
+    m2.size_in_box(
+        "box_fine",
+        Selector::parse("region(sq)").unwrap(),
+        Some("h_loc".into()),
+        None,
+        None,
+        (0.4, 0.0, 0.4),
+        (0.6, 0.0, 0.6),
+    );
+    let (m2_mesh, ..) = mesh_request_native(
+        &m2.list,
+        &MeshRequest {
+            h: 0.25,
+            ..MeshRequest::default()
+        },
+    )
+    .unwrap();
+    let femcore::mesh::Mesh::D2(cm2) = &m2_mesh else {
+        panic!("expected D2 mesh");
+    };
+    let mut inner_edges = Vec::new();
+    let mut corner_edges = Vec::new();
+    for ci in 0..cm2.n_cells() {
+        let vs = cm2.cell(ci);
+        let cx: f64 = vs.iter().map(|&v| cm2.points[v as usize][0]).sum::<f64>() / 3.0;
+        let cz: f64 = vs.iter().map(|&v| cm2.points[v as usize][1]).sum::<f64>() / 3.0;
+        let max_e = (0..3)
+            .map(|k| {
+                let p0 = cm2.points[vs[k] as usize];
+                let p1 = cm2.points[vs[(k + 1) % 3] as usize];
+                (p1[0] - p0[0]).hypot(p1[1] - p0[1])
+            })
+            .fold(0.0_f64, f64::max);
+        if (0.42..=0.58).contains(&cx) && (0.42..=0.58).contains(&cz) {
+            inner_edges.push(max_e);
+        } else if cx <= 0.2 && cz <= 0.2 {
+            corner_edges.push(max_e);
+        }
+    }
+    assert!(
+        !inner_edges.is_empty(),
+        "expected refined cells inside 2D box"
+    );
+    let inner_mean = inner_edges.iter().sum::<f64>() / inner_edges.len() as f64;
+    assert!(
+        inner_mean < 0.055,
+        "2D box interior should be refined (mean edge {inner_mean})"
+    );
+    if !corner_edges.is_empty() {
+        let corner_mean = corner_edges.iter().sum::<f64>() / corner_edges.len() as f64;
+        assert!(
+            corner_mean > 0.12,
+            "2D box rule must not leak globally (corner mean {corner_mean})"
+        );
+    }
+
+    // 2. 3D: lattice + CDT3D honor box-scoped size with parametric expression without leaking globally
+    let mut m3 = Model::new_3d();
+    m3.param("h_fine", "0.08");
+    let b = m3.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    m3.overlay(&[("b", b)]);
+    m3.size_in_box(
+        "box_fine3",
+        Selector::parse("region(b)").unwrap(),
+        Some("h_fine".into()),
+        None,
+        None,
+        (0.4, 0.4, 0.4),
+        (0.6, 0.6, 0.6),
+    );
+    let ev3 = femcore::meshing::geomdrive::evaluate(&m3.list).unwrap();
+    let (m3_mesh, ..) = mesh_request_native(
+        &m3.list,
+        &MeshRequest {
+            h: 0.4,
+            ..MeshRequest::default()
+        },
+    )
+    .unwrap();
+    let femcore::mesh::Mesh::D3(cm3) = &m3_mesh else {
+        panic!("expected D3 mesh");
+    };
+    let mut inner_3 = Vec::new();
+    let mut outer_3 = Vec::new();
+    for ci in 0..cm3.n_cells() {
+        let vs = cm3.cell(ci);
+        let cen =
+            [0, 1, 2].map(|k| vs.iter().map(|&v| cm3.points[v as usize][k]).sum::<f64>() / 4.0);
+        let d_center = (cen[0] - 0.5)
+            .abs()
+            .max((cen[1] - 0.5).abs())
+            .max((cen[2] - 0.5).abs());
+        let d_corner = cen[0].hypot(cen[1]).hypot(cen[2]);
+        let mut max_e = 0.0_f64;
+        for i in 0..vs.len() {
+            for j in (i + 1)..vs.len() {
+                let p0 = cm3.points[vs[i] as usize];
+                let p1 = cm3.points[vs[j] as usize];
+                max_e = max_e.max(
+                    ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2))
+                        .sqrt(),
+                );
+            }
+        }
+        if d_center < 0.08 {
+            inner_3.push(max_e);
+        } else if d_corner < 0.25 {
+            outer_3.push(max_e);
+        }
+    }
+    assert!(!inner_3.is_empty(), "expected refined 3D tets inside box");
+    let inner3_mean = inner_3.iter().sum::<f64>() / inner_3.len() as f64;
+    assert!(
+        inner3_mean < 0.14,
+        "3D box interior should be refined (mean {inner3_mean})"
+    );
+    if !outer_3.is_empty() {
+        let outer3_mean = outer_3.iter().sum::<f64>() / outer_3.len() as f64;
+        assert!(
+            outer3_mean > 0.22,
+            "3D box rule must not leak globally (corner mean {outer3_mean})"
+        );
+    }
+    let _ = ev3;
+}

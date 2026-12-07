@@ -30,7 +30,10 @@ use femcore::meshing::{mesh_model, MeshPlan};
 use femcore::testkit::block;
 use geom::model::Model;
 use nyx_ems::ibc::{EPS0, MU0};
-use nyx_ems::nonlinear::{assemble_nonlinear_driven, eval_chi2_residual_and_jacobian, eval_chi3_residual_and_jacobian};
+use nyx_ems::nonlinear::{
+    assemble_nonlinear_driven, chi2_domains_from_problem_specs, compute_chi2_overlap, eval_chi2_residual_and_jacobian,
+    eval_chi3_residual_and_jacobian, Chi2OverlapOptions, WaferCutOrientation,
+};
 use nyx_ems::{Ems, C0};
 use nyx_physics::{
     discretise, BcSpec, Ctx, DrivenPortData, Error, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec, Scalar,
@@ -161,10 +164,10 @@ fn wirtinger_frechet_jacobians_match_central_finite_differences() {
     let prob_chi3 = nyx_ems::decode(&spec_chi3, &ctx).unwrap();
     let asm_chi3 = assemble_nonlinear_driven(&disc, &prob_chi3).unwrap();
     let pat_chi3 = asm_chi3.single_pattern.as_ref().unwrap();
-    let nred = asm_chi3.harmonics[0].nred;
-    let y0_chi3: Vec<f64> = (0..(2 * nred)).map(|k| 2.5e7 * ((0.73 * (k as f64) + 0.41).sin())).collect();
-    let rhs_hat: Vec<_> = (0..nred).map(|k| c(0.3 * (k as f64).cos(), -0.2 * (k as f64).sin())).collect();
-    let mut f_chi3 = vec![0.0; 2 * nred];
+    let nsys = asm_chi3.harmonics[0].n_sys();
+    let y0_chi3: Vec<f64> = (0..(2 * nsys)).map(|k| 2.5e7 * ((0.73 * (k as f64) + 0.41).sin())).collect();
+    let rhs_hat: Vec<_> = (0..nsys).map(|k| c(0.3 * (k as f64).cos(), -0.2 * (k as f64).sin())).collect();
+    let mut f_chi3 = vec![0.0; 2 * nsys];
     let mut jv_chi3 = pat_chi3.zero_values();
     let max_nc = eval_chi3_residual_and_jacobian(&asm_chi3, &y0_chi3, &rhs_hat, &mut f_chi3, Some(&mut jv_chi3));
     assert!(max_nc > 1e20, "expected strong steady-state TPA carrier density in Jacobian check, got {max_nc:e}");
@@ -195,9 +198,9 @@ fn wirtinger_frechet_jacobians_match_central_finite_differences() {
     let prob_sfg = nyx_ems::decode(&spec_sfg, &ctx).unwrap();
     let asm_sfg = assemble_nonlinear_driven(&disc, &prob_sfg).unwrap();
     let pat_sfg = asm_sfg.coupled_pattern.as_ref().unwrap();
-    let n_tot_sfg: usize = asm_sfg.harmonics.iter().map(|h| 2 * h.nred).sum();
+    let n_tot_sfg: usize = asm_sfg.harmonics.iter().map(|h| 2 * h.n_sys()).sum();
     let y0_sfg: Vec<f64> = (0..n_tot_sfg).map(|k| 1.5e8 * ((1.13 * (k as f64) - 0.27).cos())).collect();
-    let rhs_sfg: Vec<Vec<_>> = asm_sfg.harmonics.iter().map(|h| vec![c(0.1, -0.05); h.nred]).collect();
+    let rhs_sfg: Vec<Vec<_>> = asm_sfg.harmonics.iter().map(|h| vec![c(0.1, -0.05); h.n_sys()]).collect();
     let mut f_sfg = vec![0.0; n_tot_sfg];
     let mut jv_sfg = pat_sfg.zero_values();
     eval_chi2_residual_and_jacobian(&asm_sfg, &y0_sfg, &rhs_sfg, true, &mut f_sfg, Some(&mut jv_sfg));
@@ -221,9 +224,9 @@ fn wirtinger_frechet_jacobians_match_central_finite_differences() {
     let prob_xpm = nyx_ems::decode(&spec_xpm, &ctx).unwrap();
     let asm_xpm = assemble_nonlinear_driven(&disc, &prob_xpm).unwrap();
     let pat_xpm = asm_xpm.coupled_pattern.as_ref().unwrap();
-    let n_tot_xpm: usize = asm_xpm.harmonics.iter().map(|h| 2 * h.nred).sum();
+    let n_tot_xpm: usize = asm_xpm.harmonics.iter().map(|h| 2 * h.n_sys()).sum();
     let y0_xpm: Vec<f64> = (0..n_tot_xpm).map(|k| 4.0e8 * ((0.91 * (k as f64) + 0.17).sin())).collect();
-    let rhs_xpm: Vec<Vec<_>> = asm_xpm.harmonics.iter().map(|h| vec![c(0.2, 0.1); h.nred]).collect();
+    let rhs_xpm: Vec<Vec<_>> = asm_xpm.harmonics.iter().map(|h| vec![c(0.2, 0.1); h.n_sys()]).collect();
     let mut f_xpm = vec![0.0; n_tot_xpm];
     let mut jv_xpm = pat_xpm.zero_values();
     eval_chi2_residual_and_jacobian(&asm_xpm, &y0_xpm, &rhs_xpm, true, &mut f_xpm, Some(&mut jv_xpm));
@@ -1001,4 +1004,150 @@ fn subprocess_thread_count_determinism_nyx_threads_1_vs_8() {
     let b1 = run_sub(1);
     let b8 = run_sub(8);
     assert_eq!(b1, b8, "nonlinear_driven & nonlinear_modes outputs must be bit-identical between NYX_THREADS=1 and 8");
+}
+
+#[test]
+fn chi2_overlap_recipe_matches_analytical_shg_qpm_gvm_and_acceptance_bandwidth() {
+    let lib = load_library();
+    let ln = lib.get("lithium_niobate").expect("lithium_niobate in library");
+
+    // 1. Uniform 2D LiNbO3 waveguide cross section (PEC top/bottom, PMC left/right):
+    //    exact TEM/TE0 plane-wave mode at omega_1 (1.55 um) and omega_2 (775 nm) polarized along +x = crystal +Z.
+    let w = 0.8e-6;
+    let h = 0.8e-6;
+    let area = w * h;
+    let mut m = Model::new_2d();
+    let core = m.rect("core_r", (-0.5 * w, -0.5 * h), (0.5 * w, 0.5 * h));
+    m.overlay(&[("core", core)]);
+    let g = mesh_model(&m.list, &MeshPlan::simple(0.20e-6)).expect("mesh 2D LN SHG box");
+    let mesh = Mesh::from_solver_mesh(&g.mesh).unwrap();
+    let resolver = GeomResolver(&g);
+
+    let lam1 = 1.55e-6;
+    let lam2 = 0.5 * lam1;
+    let f1 = C0 / lam1;
+    let f2 = 2.0 * f1;
+    let omega1 = 2.0 * PI * f1;
+    let euler = WaferCutOrientation::XCutYProp.euler_deg();
+
+    let n1_exact = ln.optical_permittivity(lam1, None, euler).unwrap()[0][0].re.sqrt();
+    let n2_exact = ln.optical_permittivity(lam2, None, euler).unwrap()[0][0].re.sqrt();
+    let d33_abs = 25.2e-12_f64;
+
+    let make_mode_spec = |freq_hz: f64, n_guess: f64| -> ProblemSpec {
+        let mut sp = ProblemSpec::new("ems", 2, "modes");
+        sp.study.params = json!({
+            "freq": freq_hz,
+            "n_target": n_guess,
+            "n_modes": 1,
+        });
+        sp.materials
+            .insert("core".into(), MaterialAssign::Oriented { material: "lithium_niobate".into(), euler_deg: euler });
+        sp.bcs = vec![
+            BcSpec { on: "extreme(-z)".into(), kind: "pmc".into(), params: json!({}) },
+            BcSpec { on: "extreme(+z)".into(), kind: "pmc".into(), params: json!({}) },
+        ];
+        sp
+    };
+
+    let spec1 = make_mode_spec(f1, n1_exact);
+    let spec2 = make_mode_spec(f2, n2_exact);
+
+    let mut ctx1 = Ctx::new(&resolver);
+    ctx1.library = Some(lib.clone());
+    let res1 = Ems.solve(&mesh, &spec1, &mut ctx1).expect("omega1 modes");
+
+    let mut ctx2 = Ctx::new(&resolver);
+    ctx2.library = Some(lib.clone());
+    let res2 = Ems.solve(&mesh, &spec2, &mut ctx2).expect("omega2 modes");
+
+    let dom_mats = chi2_domains_from_problem_specs(&mesh, &spec1, &spec2, Some(&lib), &resolver, f1, f2).unwrap();
+    let length_m = 4.0e-3;
+    let rep = compute_chi2_overlap(
+        &mesh,
+        &res1,
+        &res2,
+        &dom_mats,
+        &Chi2OverlapOptions {
+            freq_1_hz: Some(f1),
+            freq_2_hz: Some(f2),
+            length_m,
+            pump_power_w: 1.0e-3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Verify exact d_eff, d_eff_QPM = (2/pi)*|d33|, A_eff = W*H, eta_QPM, and QPM period
+    assert!((rep.d_eff_m_per_v - d33_abs).abs() / d33_abs < 5e-3);
+    let d_qpm_exact = (2.0 / PI) * d33_abs;
+    assert!((rep.d_eff_qpm_m_per_v - d_qpm_exact).abs() / d_qpm_exact < 5e-3);
+    assert!((rep.a_eff_m2 - area).abs() / area < 5e-3);
+
+    let eta_qpm_exact = (2.0 * omega1 * omega1 * d_qpm_exact * d_qpm_exact)
+        / (n1_exact * n1_exact * n2_exact * EPS0 * C0.powi(3) * area);
+    let rel_eta = (rep.eta_qpm_per_w_m2 - eta_qpm_exact).abs() / eta_qpm_exact;
+    assert!(
+        rel_eta < 0.01,
+        "eta_QPM {:.4e} vs analytical {:.4e} (rel_err {:.3}%)",
+        rep.eta_qpm_per_w_m2,
+        eta_qpm_exact,
+        rel_eta * 100.0
+    );
+    assert!((rep.eta_qpm_pct_per_w_cm2 - rep.eta_qpm_per_w_m2 * 1e-2).abs() < 1e-9);
+
+    let lam_qpm_exact = lam1 / (2.0 * (n2_exact - n1_exact).abs());
+    assert!((rep.qpm_period_ideal_m - lam_qpm_exact).abs() / lam_qpm_exact < 1e-4);
+    assert!((rep.sinc2_acceptance - 1.0).abs() < 1e-12, "ideal QPM period must give unit sinc^2 acceptance");
+
+    // Check GVM and sinc^2 FWHM wavelength acceptance bandwidth against Zelmon Sellmeier modes' n_g
+    let ng1 = num_scalar(&res1, "n_g 1");
+    let ng2 = num_scalar(&res2, "n_g 1");
+    let gvm_expected = (ng2 - ng1) / C0;
+    assert!((rep.gvm_s_per_m.unwrap() - gvm_expected).abs() / gvm_expected.abs() < 1e-9);
+    let bw_nm_expected = (1.391_557_378_251_500_3 * lam1 * lam1) / (PI * (ng2 - ng1).abs() * length_m) * 1e9;
+    assert!((rep.bandwidth_fwhm_nm.unwrap() - bw_nm_expected).abs() / bw_nm_expected < 1e-6);
+
+    // Check duty-cycle Fourier factor (D = 0.25 => sin(pi/4) = 1/sqrt(2) amplitude, 1/2 efficiency)
+    let rep_d25 = compute_chi2_overlap(
+        &mesh,
+        &res1,
+        &res2,
+        &dom_mats,
+        &Chi2OverlapOptions {
+            freq_1_hz: Some(f1),
+            freq_2_hz: Some(f2),
+            qpm_duty_cycle: Some(0.25),
+            length_m,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(((rep_d25.eta_qpm_per_w_m2 / rep.eta_qpm_per_w_m2) - 0.5).abs() < 1e-6);
+
+    // Check half-width sinc^2 detuning roll-off: Delta k = 2 * 1.391557378 / L => sinc^2 = 0.5
+    let dk_half = (2.0 * 1.391_557_378_251_500_3) / length_m;
+    let delta_beta = rep.delta_beta_rad_per_m;
+    let sign_b = if delta_beta >= 0.0 { 1.0 } else { -1.0 };
+    let k_qpm_detuned = (delta_beta * sign_b) - dk_half;
+    let lam_detuned = 2.0 * PI / k_qpm_detuned;
+    let rep_half = compute_chi2_overlap(
+        &mesh,
+        &res1,
+        &res2,
+        &dom_mats,
+        &Chi2OverlapOptions {
+            freq_1_hz: Some(f1),
+            freq_2_hz: Some(f2),
+            qpm_period_m: Some(lam_detuned),
+            length_m,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        (rep_half.sinc2_acceptance - 0.5).abs() < 1e-4,
+        "detuned QPM at FWHM point must give sinc^2 = 0.5, got {}",
+        rep_half.sinc2_acceptance
+    );
 }

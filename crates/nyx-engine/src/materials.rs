@@ -387,6 +387,36 @@ impl Engine {
         film_model: Option<&str>,
         euler_deg: Option<[f64; 3]>,
     ) -> Result<Value, Error> {
+        self.evaluate_material_with_sheet(
+            name,
+            temperature_k,
+            frequency_hz,
+            wavelength_m,
+            e_field_v_per_m,
+            thickness_m,
+            film_model,
+            euler_deg,
+            None,
+            None,
+        )
+    }
+
+    /// Evaluates a material's multi-physics properties with optional `[sheet_2d]` chemical-potential (`mu_c_ev`)
+    /// and magnetic-bias (`b_0_t`) overrides (`G-A2-4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_material_with_sheet(
+        &self,
+        name: &str,
+        temperature_k: Option<f64>,
+        frequency_hz: Option<f64>,
+        wavelength_m: Option<f64>,
+        e_field_v_per_m: Option<f64>,
+        thickness_m: Option<f64>,
+        film_model: Option<&str>,
+        euler_deg: Option<[f64; 3]>,
+        mu_c_ev: Option<f64>,
+        b_0_t: Option<f64>,
+    ) -> Result<Value, Error> {
         use femcore::material::{bcs_surface_impedance, FilmModel};
         let lib = self.library()?;
         let m = lib.require(name).map_err(|e| Error::invalid(e.to_string()))?;
@@ -606,6 +636,28 @@ impl Engine {
                     );
                 }
             }
+        }
+
+        // 2D conductive sheet evaluation if [sheet_2d] is present (G-A2-4)
+        if let Some(sh) = &m.sheet_2d {
+            let f_eval = frequency_hz
+                .or_else(|| wavelength_m.filter(|&w| w > 0.0 && w.is_finite()).map(|w| 299_792_458.0 / w))
+                .unwrap_or(1.0e12);
+            let mu_c_j = mu_c_ev.map(|v| v * 1.602_176_634e-19);
+            let ev = sh.evaluate(f_eval, t_k, mu_c_j, b_0_t).map_err(Error::invalid)?;
+            out.insert(
+                "sheet_2d".into(),
+                json!({
+                    "freq_hz": ev.freq_hz,
+                    "omega": ev.omega,
+                    "sigma_xx": ev.sigma_xx,
+                    "sigma_xy": ev.sigma_xy,
+                    "sigma_yx": ev.sigma_yx,
+                    "sigma_yy": ev.sigma_yy,
+                    "is_non_symmetric": ev.is_non_symmetric,
+                    "is_frequency_dependent": ev.is_frequency_dependent,
+                }),
+            );
         }
 
         Ok(Value::Object(out))

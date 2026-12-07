@@ -252,16 +252,38 @@ fn asked_points(args: &Value) -> Result<Vec<Asked>, Error> {
                 Some(Value::Object(o)) => o.clone(),
                 Some(_) => return Err(Error::invalid("`series.args` is an object")),
             };
-            Ok(values
-                .iter()
-                .map(|v| {
-                    let mut a = base.clone();
-                    a.insert(field.to_string(), v.clone());
-                    Asked { label: format!("{field}={v}"), edits: vec![json!({ "cmd": cmd, "args": a })] }
-                })
-                .collect())
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                let mut a = base.clone();
+                insert_field_path(&mut a, field, v.clone())?;
+                out.push(Asked { label: format!("{field}={v}"), edits: vec![json!({ "cmd": cmd, "args": a })] });
+            }
+            Ok(out)
         }
     }
+}
+
+fn insert_field_path(map: &mut Map<String, Value>, field: &str, value: Value) -> Result<(), Error> {
+    if field.is_empty() || field.split('.').any(str::is_empty) {
+        return Err(Error::invalid(format!("invalid sweep field path '{field}'")));
+    }
+    if !field.contains('.') {
+        map.insert(field.to_string(), value);
+        return Ok(());
+    }
+    let segs: Vec<&str> = field.split('.').collect();
+    let mut cur = map;
+    for &seg in &segs[..segs.len() - 1] {
+        let entry = cur.entry(seg.to_string()).or_insert_with(|| Value::Object(Map::new()));
+        if entry.is_null() {
+            *entry = Value::Object(Map::new());
+        }
+        cur = entry
+            .as_object_mut()
+            .ok_or_else(|| Error::invalid(format!("sweep field path '{field}': '{seg}' is not a JSON object")))?;
+    }
+    cur.insert(segs[segs.len() - 1].to_string(), value);
+    Ok(())
 }
 
 fn parse_qmc_plan(s_val: &Value, allowed: &[String]) -> Result<QmcPlan, Error> {
@@ -314,6 +336,9 @@ fn parse_qmc_plan(s_val: &Value, allowed: &[String]) -> Result<QmcPlan, Error> {
             Some(_) => return Err(Error::invalid(format!("sampling.parameters[{i}].args must be an object"))),
         };
         let field = po.get("field").and_then(Value::as_str).unwrap_or("value").to_string();
+        if field.is_empty() || field.split('.').any(str::is_empty) {
+            return Err(Error::invalid(format!("sampling.parameters[{i}]: invalid field path '{field}'")));
+        }
         let raw_col = po
             .get("name")
             .and_then(Value::as_str)
@@ -410,7 +435,7 @@ fn sample_edits_for(dims: &[QmcParamDim], coords: &[f64]) -> Vec<Value> {
         .zip(coords)
         .map(|(d, &v)| {
             let mut args = d.base_args.clone();
-            args.insert(d.field.clone(), json!(v));
+            let _ = insert_field_path(&mut args, &d.field, json!(v));
             json!({ "cmd": d.cmd, "args": args })
         })
         .collect()
@@ -746,6 +771,7 @@ impl Engine {
         let offline = self.offline;
         let history = Arc::clone(&self.history);
         let memory_probe = Arc::clone(&self.memory_probe);
+        let memory_ceiling = self.memory_ceiling;
         let wait_timeout =
             crate::estimate::resolve_memory_wait_timeout(opts.memory_wait_timeout_s, self.memory_wait_timeout)?;
         let force = opts.force && !isolate_locked;
@@ -770,6 +796,7 @@ impl Engine {
                 offline,
                 history,
                 memory_probe,
+                memory_ceiling,
                 wait_timeout,
                 force,
                 worker_exe,
@@ -851,7 +878,7 @@ impl Engine {
                 })
                 .collect::<Vec<_>>()));
         };
-        let id = id.as_u64().ok_or_else(|| Error::invalid("`sweep` is a whole number"))?;
+        let id = id.as_u64().ok_or_else(|| Error::invalid("`sweep` must be a non-negative integer (>= 0)"))?;
         let wait = match args.get("wait_s") {
             None | Some(Value::Null) => Duration::ZERO,
             Some(v) => {
@@ -1133,6 +1160,7 @@ fn run_streaming_qmc_job(
     offline: bool,
     history: Arc<crate::estimate::History>,
     memory_probe: crate::estimate::MemoryProbe,
+    memory_ceiling: Option<u64>,
     wait_timeout: Option<f64>,
     force: bool,
     worker_exe: Option<std::path::PathBuf>,
@@ -1264,7 +1292,11 @@ fn run_streaming_qmc_job(
             model.mesh().n_cells() as u64,
         );
         if let Some(est) = &est {
-            crate::estimate::admit(est, force, &memory_probe, &progress, wait_timeout)?;
+            crate::estimate::admit_with_ceiling(est, force, &memory_probe, &progress, wait_timeout, memory_ceiling)?;
+        } else if let Some(cold) =
+            crate::estimate::analytical_cold_start_estimate(&sample_eng.project, &chain, model.mesh())
+        {
+            crate::estimate::admit_cold_start(&cold, force, &memory_probe, &progress, memory_ceiling)?;
         }
 
         let use_worker = worker_exe.as_ref().filter(|_| {
@@ -1522,7 +1554,9 @@ fn schema_has_path_arg(schema: &Value) -> bool {
 }
 
 fn sweep_id(args: &Value) -> Result<u64, Error> {
-    args.get("sweep").and_then(Value::as_u64).ok_or_else(|| Error::invalid("`sweep` is required and a whole number"))
+    args.get("sweep")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::invalid("`sweep` is required and must be a non-negative integer (>= 0)"))
 }
 
 #[cfg(test)]

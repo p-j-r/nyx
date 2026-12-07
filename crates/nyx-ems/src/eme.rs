@@ -322,7 +322,7 @@ pub fn conformal_bend_coord(x: f64, r_bend: f64) -> Result<f64, String> {
 /// Applies the exact Ward–Pendry cylindrical bend metric `J_b(x) = diag(1, h_y(x), 1)` (`h_y = 1 + x / R_bend`)
 /// to a wafer-frame permittivity or permeability tensor `t`: `T_bend = J_b^-1 T J_b^-T det(J_b)`.
 #[inline]
-fn apply_bend_metric_wafer(t: &C3, h_y: f64) -> C3 {
+pub(crate) fn apply_bend_metric_wafer(t: &C3, h_y: f64) -> C3 {
     let h = c(h_y, 0.0);
     let inv_h = c(1.0 / h_y, 0.0);
     [[t[0][0] * h, t[0][1], t[0][2] * h], [t[1][0], t[1][1] * inv_h, t[1][2]], [t[2][0] * h, t[2][1], t[2][2] * h]]
@@ -330,7 +330,7 @@ fn apply_bend_metric_wafer(t: &C3, h_y: f64) -> C3 {
 
 /// Applies the inverse cylindrical bend metric `T_bend^-1 = (1 / h_y) J_b^T T^-1 J_b` to a wafer-frame inverse permeability `mui`.
 #[inline]
-fn apply_bend_metric_inv_wafer(mui: &C3, h_y: f64) -> C3 {
+pub(crate) fn apply_bend_metric_inv_wafer(mui: &C3, h_y: f64) -> C3 {
     let h = c(h_y, 0.0);
     let inv_h = c(1.0 / h_y, 0.0);
     [
@@ -340,12 +340,141 @@ fn apply_bend_metric_inv_wafer(mui: &C3, h_y: f64) -> C3 {
     ]
 }
 
+/// Validates every vertex of a 2D cross-section mesh against the cylindrical bend singularity `1 + x / R_bend > 1e-3`.
+pub(crate) fn validate_bend_mesh_2d(mesh: &SimplexMesh, r_bend: f64) -> Result<(), String> {
+    for v in 0..mesh.n_points() {
+        let x = mesh.point(v)[0];
+        let _ = conformal_bend_coord(x, r_bend)?;
+    }
+    Ok(())
+}
+
+/// Polarization and modal-confinement classification for one solved EME slice eigenmode (`D1-3`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmeModeClassification {
+    /// 1-based mode index on the unique slice.
+    pub mode_index: usize,
+    /// Real part of effective index `Re(n_eff)`.
+    pub neff_re: f64,
+    /// Imaginary part of effective index `Im(n_eff)`.
+    pub neff_im: f64,
+    /// Transverse TE-like Stokes fraction `(S0 + S1) / (2 S0) = int |Ex|^2 dS / int (|Ex|^2 + |Ez|^2) dS`.
+    pub te_fraction: f64,
+    /// Longitudinal field energy fraction `int |Ey|^2 dS / int |E|^2 dS`.
+    pub long_fraction: f64,
+    /// Normalized Stokes degree of polarization `sqrt(S1^2 + S2^2 + S3^2) / S0`.
+    pub dop: f64,
+    /// Fraction of physical electric energy localized inside high-index core regions (`[0, 1]`).
+    pub core_fraction: f64,
+    /// Estimated non-PML outer cladding refractive index cutoff `n_clad` (`0` for homogeneous boxes).
+    pub cladding_n_eff_cutoff: f64,
+    /// Polarization label matching `nyx_analysis::polarization` (`"quasi-TE (x)"`, `"quasi-TM (z)"`, `"hybrid"`, etc.).
+    pub polarization: String,
+    /// Confinement classification: `"guided"`, `"cladding_box"`, or `"evanescent"`.
+    pub confinement: String,
+}
+
+/// Local extremum (peak or trough) detected on an analytical EME sweep curve with 3-point Lagrange quadratic interpolation (`D1-4`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmeSweepExtremum {
+    /// Sampled sweep parameter value (`points[sample_index].parameter`).
+    pub sample_parameter: f64,
+    /// Sample index in [`EmeSweepReport::points`].
+    pub sample_index: usize,
+    /// Sampled power `power_from_port0[port_index]` at `sample_index`.
+    pub sample_value: f64,
+    /// 3-point Lagrange quadratically refined extremum coordinate.
+    pub refined_parameter: f64,
+    /// 3-point Lagrange quadratically refined extremum value.
+    pub refined_value: f64,
+}
+
+/// Peak and trough summary for one output port across an [`EmeSweepReport`] (`D1-4`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmeSweepPortPeaks {
+    /// Destination port index (`0..ports.len()`).
+    pub port_index: usize,
+    /// Destination port name.
+    pub port_name: String,
+    /// Global maximum across the sweep (quadratically refined when interior).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_max: Option<EmeSweepExtremum>,
+    /// Global minimum across the sweep (quadratically refined when interior).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_min: Option<EmeSweepExtremum>,
+    /// All local maxima along the sweep ordered by parameter.
+    pub maxima: Vec<EmeSweepExtremum>,
+    /// All local minima along the sweep ordered by parameter.
+    pub minima: Vec<EmeSweepExtremum>,
+}
+
+/// Single-interface step reflection diagnostic comparing 3D vectorial EME mode matching against 1D effective-index Fresnel (`D2-1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmeInterfaceCoupling {
+    /// Left unique slice index (`0`-based).
+    pub left_slice: usize,
+    /// Right unique slice index (`0`-based).
+    pub right_slice: usize,
+    /// Fundamental mode real effective index `Re(n_eff)` of the left slice.
+    pub neff_left_re: f64,
+    /// Fundamental mode real effective index `Re(n_eff)` of the right slice.
+    pub neff_right_re: f64,
+    /// Full vectorial EME interface fundamental-mode reflection magnitude `|S_{if}[0, 0]|`.
+    pub step_r_eme: f64,
+    /// Full vectorial EME interface fundamental-mode transmission magnitude `|S_{if}[n_L, 0]|`.
+    pub step_t_eme: f64,
+    /// 1D scalar effective-index Fresnel step reflection magnitude `|(n_R - n_L) / (n_R + n_L)|`.
+    pub step_r_eff_index: f64,
+    /// Ratio `step_r_eme / step_r_eff_index` (`1.0` when `step_r_eff_index == 0`).
+    pub overlap_to_fresnel_ratio: f64,
+}
+
+/// Floquet–Bloch coupled-mode grating coupling coefficient `kappa` extracted from an EME periodic unit cell (`D2-1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmeGratingCoupling {
+    /// Periodic subgrid index (`0`-based, or `0` for an alternating explicit composite grating).
+    pub subgrid_index: usize,
+    /// Number of periods in the nominal grating.
+    pub num_reps: usize,
+    /// Physical unit-cell period `Lambda` (metres).
+    pub unit_length_m: f64,
+    /// Total grating length `L = num_reps * Lambda` (metres).
+    pub total_length_m: f64,
+    /// True when the unit-cell Bloch trace lies inside the Bragg stopband (`|Re(Tr(M)/2)| >= 1`).
+    pub in_stopband: bool,
+    /// Exact Floquet/coupled-mode coupling coefficient `kappa_EME` (`m^-1`) extracted from the vectorial 3D EME unit-cell cascade.
+    pub kappa_eme_m_inv: f64,
+    /// Scalar 1D effective-index TMM coupling coefficient `kappa_eff_index` (`m^-1`) for direct comparison (`D2-1`).
+    pub kappa_eff_index_m_inv: f64,
+    /// Vectorial-to-scalar coupling ratio `kappa_eme_m_inv / kappa_eff_index_m_inv`.
+    pub kappa_ratio: f64,
+    /// Integrated grating strength `kappa_EME * L`.
+    pub kappa_l: f64,
+    /// Floquet stopband attenuation constant `gamma_B` (`m^-1`, `0` inside a passband).
+    pub bloch_decay_m_inv: f64,
+    /// Single-period unit-cell fundamental reflection magnitude `|S_{uc, 11}|`.
+    pub unit_cell_r_mag: f64,
+    /// Single-period unit-cell fundamental transmission magnitude `|S_{uc, 21}|`.
+    pub unit_cell_t_mag: f64,
+    /// Average step reflection magnitude `|S_{if}[0, 0]|` across transitions in the unit cell.
+    pub step_r_eme: f64,
+    /// 1D scalar Fresnel step reflection magnitude `|(n_2 - n_1) / (n_2 + n_1)|` between the two grating sections.
+    pub step_r_eff_index: f64,
+    /// Coupled-mode Bragg-resonance reflectance `tanh^2(kappa_EME * L)` at zero detuning.
+    pub bragg_r_cmt: f64,
+    /// Actual EME reflectance `|S_{11}|^2` at the nominal grating frequency and repetition count.
+    pub eme_reflection_nominal: f64,
+    /// Fundamental real effective indices `Re(n_eff)` of the distinct unique slices participating in the unit cell.
+    pub neff_slices_re: Vec<f64>,
+}
+
 /// One evaluated point in an analytical post-solve EME sweep (`length`, `periodicity`, or `modes`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EmeSweepPoint {
     /// Swept parameter value (`length` in metres, `num_reps`, or `n_modes`).
     pub parameter: f64,
-    /// `P x P` complex terminal scattering matrix `[re, im]`.
+    /// `P x P` complex terminal scattering matrix `[re, im]` (omitted when `include_s_matrix = false`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub s_matrix: Vec<Vec<[f64; 2]>>,
     /// Power transmission `|S_{p, 0}|^2` from port 0 to every port `p`.
     pub power_from_port0: Vec<f64>,
@@ -365,6 +494,12 @@ pub struct EmeSweepReport {
     pub port_z0_ohm: Vec<f64>,
     pub points: Vec<EmeSweepPoint>,
     pub elapsed_s: f64,
+    /// Optional extrema/peak summaries per port on `power_from_port0` (`D1-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peaks: Option<Vec<EmeSweepPortPeaks>>,
+    /// Optional Floquet–Bloch / coupled-mode grating coupling diagnostics (`kappa`, `D2-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grating_coupling: Option<EmeGratingCoupling>,
 }
 
 // ------------------------------------------------------------------------------------------------------------- Stage 1: Slicing & Deduplication
@@ -456,6 +591,8 @@ pub struct SolvedSliceModes {
     pub phi_left: Vec<Vec<C>>,
     pub d_self: Vec<C>,
     pub d_self_tilde: Vec<C>,
+    /// Polarization & confinement classification per mode (`D1-3`).
+    pub mode_info: Vec<EmeModeClassification>,
     pub residuals: Vec<f64>,
     pub restarts: usize,
     pub converged: bool,
@@ -781,6 +918,7 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
     };
 
     let mut unique_slices: Vec<EmeUniqueSlice> = Vec::new();
+    let mut unique_canon_infos: Vec<SliceCanonicalInfo> = Vec::new();
     let mut by_hash: HashMap<String, Vec<usize>> = HashMap::new();
 
     for seg in &mut raw_segments {
@@ -789,10 +927,7 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
         seg.y_sample = y_actual;
 
         if let Some(r_bend) = seg.bend_radius_m {
-            for v in 0..mesh_2d.n_points() {
-                let x = mesh_2d.point(v)[0];
-                let _ = conformal_bend_coord(x, r_bend)?;
-            }
+            validate_bend_mesh_2d(&mesh_2d, r_bend)?;
         }
 
         // Sample domain-filtered temperatures T(x_q, y_c, z_q) when thermo-optic coupling is active
@@ -826,7 +961,7 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
             None
         };
 
-        let hash = compute_slice_blake3(
+        let canon = build_slice_canonical_info(
             &mesh_2d,
             problem,
             freq,
@@ -838,8 +973,10 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
             slice_potential.as_deref(),
         )?;
 
-        let matched_uid = by_hash.get(&hash).and_then(|cands| {
-            cands.iter().copied().find(|&uid| slices_geometrically_compatible(&unique_slices[uid].mesh_2d, &mesh_2d))
+        let matched_uid = by_hash.get(&canon.bucket_hash).and_then(|cands| {
+            cands.iter().copied().find(|&uid| {
+                slices_physically_equivalent(&unique_slices[uid].mesh_2d, &unique_canon_infos[uid], &mesh_2d, &canon)
+            })
         });
 
         if let Some(uid) = matched_uid {
@@ -850,10 +987,12 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
         } else {
             let uid = unique_slices.len();
             seg.unique_slice = uid;
-            by_hash.entry(hash.clone()).or_default().push(uid);
+            by_hash.entry(canon.bucket_hash.clone()).or_default().push(uid);
+            let blake3_hash = canon.blake3_hash.clone();
+            unique_canon_infos.push(canon);
             unique_slices.push(EmeUniqueSlice {
                 unique_id: uid,
-                blake3_hash: hash,
+                blake3_hash,
                 sample_y_m: seg.y_sample,
                 mesh_2d,
                 max_modes: seg.n_modes,
@@ -1805,11 +1944,64 @@ fn sample_slice_potential(
     Ok(sampled.values)
 }
 
-/// Computes a deterministic BLAKE3 digest of a 2D slice's canonical geometry, boundary conditions,
-/// cylindrical bend radius, local constitutive tensors (including thermo-optic `T`, electro-optic `E_DC`,
-/// and photoelastic `S`), and gated sheets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SliceEdgeBcKind {
+    InteriorInterface,
+    ExteriorDefaultPec,
+    Pec,
+    Pmc,
+    Ibc(usize),
+    Sheet(usize),
+}
+
+#[derive(Clone, Debug)]
+struct SliceSkeletonSegment {
+    p0: [f64; 2],
+    p1: [f64; 2],
+    d_left: u32,
+    d_right: Option<u32>,
+    bc: SliceEdgeBcKind,
+}
+
+#[derive(Clone, Debug)]
+struct SliceSkeleton {
+    canon_dom_sigs: Vec<[u8; 32]>,
+    canon_dom_areas: Vec<f64>,
+    total_area: f64,
+    bbox_lo: [f64; 2],
+    bbox_hi: [f64; 2],
+    diag: f64,
+    segments: Vec<SliceSkeletonSegment>,
+}
+
+#[derive(Clone, Debug)]
+struct SliceCanonicalInfo {
+    bucket_hash: String,
+    blake3_hash: String,
+    skeleton: Option<SliceSkeleton>,
+}
+
+#[derive(Clone, Copy)]
+struct RawSkelEdge {
+    u: usize,
+    v: usize,
+    d_left: u32,
+    d_right: Option<u32>,
+    bc: SliceEdgeBcKind,
+    alive: bool,
+}
+
+impl RawSkelEdge {
+    #[inline]
+    fn tag(self) -> (u32, Option<u32>, SliceEdgeBcKind) {
+        (self.d_left, self.d_right, self.bc)
+    }
+}
+
+/// Evaluates canonical per-cell physics, boundary-condition equivalence, and simplified domain/interface
+/// boundary skeleton for deduplicating physically identical 2D cross-sections across unstructured 3D meshes (`D1-2`).
 #[allow(clippy::too_many_arguments)]
-fn compute_slice_blake3(
+fn build_slice_canonical_info(
     mesh_2d: &SimplexMesh,
     problem: &Problem,
     freq: f64,
@@ -1819,49 +2011,41 @@ fn compute_slice_blake3(
     cell_quad4_e_dc: &[Vec<[f64; 3]>],
     cell_quad4_strain: &[Vec<[f64; 6]>],
     slice_potential: Option<&[f64]>,
-) -> Result<String, String> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"nyx-eme-slice-v1");
-    hasher.update(&(problem.order as u64).to_le_bytes());
-    hasher.update(&quantize_f64(freq, 1e-9).to_le_bytes());
-    hasher.update(problem.symmetry.as_str().as_bytes());
-
+) -> Result<SliceCanonicalInfo, String> {
+    let mut base_hasher = blake3::Hasher::new();
+    base_hasher.update(b"nyx-eme-bucket-v2");
+    base_hasher.update(&(problem.order as u64).to_le_bytes());
+    base_hasher.update(&quantize_f64(freq, 1e-9).to_le_bytes());
+    base_hasher.update(problem.symmetry.as_str().as_bytes());
     match bend_radius {
         Some(r) => {
-            hasher.update(&[1u8]);
-            hasher.update(&quantize_f64(r, 1e-12).to_le_bytes());
+            base_hasher.update(&[1u8]);
+            base_hasher.update(&quantize_f64(r, 1e-12).to_le_bytes());
         }
         None => {
-            hasher.update(&[0u8]);
+            base_hasher.update(&[0u8]);
         }
     }
-
-    let (lo, hi) = mesh_2d.bbox();
-    let diag = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).max(1e-12);
-    let coord_unit = 1e-11 * diag;
-    hasher.update(&(mesh_2d.n_points() as u64).to_le_bytes());
-    for &c_val in &mesh_2d.points {
-        hasher.update(&quantize_f64(c_val, coord_unit).to_le_bytes());
+    for &pl in &problem.pec {
+        base_hasher.update(&pl.to_le_bytes());
     }
-    hasher.update(&(mesh_2d.cells.len() as u64).to_le_bytes());
-    for &vi in &mesh_2d.cells {
-        hasher.update(&vi.to_le_bytes());
+    for &pml_l in &problem.pmc {
+        base_hasher.update(&pml_l.to_le_bytes());
     }
-    for &cl in &mesh_2d.cell_labels {
-        hasher.update(&cl.to_le_bytes());
+    for ibc in &problem.surface_impedance {
+        base_hasher.update(format!("{ibc:?}").as_bytes());
     }
-    hasher.update(&(mesh_2d.facets.len() as u64).to_le_bytes());
-    for &fi in &mesh_2d.facets {
-        hasher.update(&fi.to_le_bytes());
-    }
-    for &fl in &mesh_2d.facet_labels {
-        hasher.update(&fl.to_le_bytes());
+    for sh in &problem.sheet_2d {
+        base_hasher.update(format!("{sh:?}").as_bytes());
     }
 
-    // Hash evaluated constitutive tensors per cell (incorporating local thermo-optic, EO, and PE perturbations!)
     let eps_base = problem.materials.cell_full_complex_permittivity(mesh_2d, Some(1.0))?;
     let mui_base = problem.materials.cell_full_complex_permeability_inv(mesh_2d, Some(1.0))?;
-    for ci in 0..mesh_2d.n_cells() {
+    let nc = mesh_2d.n_cells();
+
+    let mut cell_digests: Vec<[u8; 32]> = Vec::with_capacity(nc);
+    let mut cell_uniform_q = true;
+    for ci in 0..nc {
         let dom = mesh_2d.cell_labels[ci];
         let td_opt = problem.thermo_optic_domains.get(&dom);
         let eo_pe_opt = eo_pe_domains.get(&dom);
@@ -1870,8 +2054,11 @@ fn compute_slice_blake3(
         let qs = cell_quad4_strain.get(ci);
         let has_to = td_opt.is_some() && qtemps.is_some();
         let has_eope = eo_pe_opt.is_some() && (qe.is_some() || qs.is_some());
+
+        let mut cell_h = blake3::Hasher::new();
         if has_to || has_eope {
             let nq = qtemps.map_or(0, Vec::len).max(qe.map_or(0, Vec::len)).max(qs.map_or(0, Vec::len));
+            let mut eval_eps = Vec::with_capacity(nq);
             for q in 0..nq {
                 let mut ep = eps_base[ci];
                 if let (Some(td), Some(qt)) = (td_opt, qtemps) {
@@ -1888,37 +2075,549 @@ fn compute_slice_blake3(
                     let s_q = qs.and_then(|v| v.get(q));
                     ep = apply_eo_pe_to_c3(ep, r_g.as_ref(), p_g.as_ref(), e_q, s_q);
                 }
-                hash_c3(&mut hasher, &ep);
+                eval_eps.push(ep);
+            }
+            let same_in_cell = eval_eps.first().is_none_or(|e0| eval_eps.iter().all(|e| c3_approx_eq(e, e0, 1e-9)));
+            if same_in_cell {
+                if let Some(e0) = eval_eps.first() {
+                    hash_c3(&mut cell_h, e0);
+                } else {
+                    hash_c3(&mut cell_h, &eps_base[ci]);
+                }
+            } else {
+                cell_uniform_q = false;
+                for ep in &eval_eps {
+                    hash_c3(&mut cell_h, ep);
+                }
             }
         } else {
-            hash_c3(&mut hasher, &eps_base[ci]);
+            hash_c3(&mut cell_h, &eps_base[ci]);
         }
-        hash_c3(&mut hasher, &mui_base[ci]);
+        hash_c3(&mut cell_h, &mui_base[ci]);
         if let Some(pml) = problem.materials.pml.get(&dom) {
-            hasher.update(format!("{pml:?}").as_bytes());
+            cell_h.update(format!("{pml:?}").as_bytes());
+        }
+        cell_digests.push(*cell_h.finalize().as_bytes());
+    }
+
+    let pot_uniform =
+        slice_potential.is_none_or(|pot| pot.first().is_none_or(|&v0| pot.iter().all(|&v| (v - v0).abs() <= 1e-9)));
+    if let Some(pot) = slice_potential {
+        if let Some(&v0) = pot.first() {
+            if pot_uniform && !problem.sheet_2d.is_empty() {
+                base_hasher.update(&quantize_f64(v0, 1e-9).to_le_bytes());
+            }
         }
     }
 
-    for &pl in &problem.pec {
-        hasher.update(&pl.to_le_bytes());
+    let mut dom_first_sig: BTreeMap<i32, [u8; 32]> = BTreeMap::new();
+    let mut is_piecewise_uniform = cell_uniform_q && pot_uniform && nc > 0;
+    if is_piecewise_uniform {
+        for (ci, &dom) in mesh_2d.cell_labels.iter().enumerate() {
+            match dom_first_sig.get(&dom) {
+                Some(&prev) if prev != cell_digests[ci] => {
+                    is_piecewise_uniform = false;
+                    break;
+                }
+                None => {
+                    dom_first_sig.insert(dom, cell_digests[ci]);
+                }
+                _ => {}
+            }
+        }
     }
-    for &pml_l in &problem.pmc {
-        hasher.update(&pml_l.to_le_bytes());
+
+    if is_piecewise_uniform {
+        let mut unique_sigs: Vec<[u8; 32]> = cell_digests.clone();
+        unique_sigs.sort_unstable();
+        unique_sigs.dedup();
+
+        let mut sig_to_canon: HashMap<[u8; 32], u32> = HashMap::with_capacity(unique_sigs.len());
+        for (i, &sig) in unique_sigs.iter().enumerate() {
+            sig_to_canon.insert(sig, i as u32);
+        }
+        let canon_cells: Vec<u32> = cell_digests.iter().map(|s| sig_to_canon[s]).collect();
+        let skel = extract_slice_skeleton(mesh_2d, problem, &canon_cells, unique_sigs);
+
+        base_hasher.update(&(skel.canon_dom_sigs.len() as u64).to_le_bytes());
+        for sig in &skel.canon_dom_sigs {
+            base_hasher.update(sig);
+        }
+        let bucket_hash = base_hasher.finalize().to_hex().to_string();
+
+        let mut full_hasher = blake3::Hasher::new();
+        full_hasher.update(b"nyx-eme-skel-v2");
+        full_hasher.update(bucket_hash.as_bytes());
+        let coord_unit = 1e-6 * skel.diag;
+        let area_unit = 1e-5 * skel.total_area.max(1e-30);
+        full_hasher.update(&quantize_f64(skel.bbox_lo[0], coord_unit).to_le_bytes());
+        full_hasher.update(&quantize_f64(skel.bbox_lo[1], coord_unit).to_le_bytes());
+        full_hasher.update(&quantize_f64(skel.bbox_hi[0], coord_unit).to_le_bytes());
+        full_hasher.update(&quantize_f64(skel.bbox_hi[1], coord_unit).to_le_bytes());
+        for &a in &skel.canon_dom_areas {
+            full_hasher.update(&quantize_f64(a, area_unit).to_le_bytes());
+        }
+        let mut sorted_segs: Vec<([i64; 4], u32, Option<u32>, SliceEdgeBcKind)> = skel
+            .segments
+            .iter()
+            .map(|s| {
+                let mut q0 = [quantize_f64(s.p0[0], coord_unit), quantize_f64(s.p0[1], coord_unit)];
+                let mut q1 = [quantize_f64(s.p1[0], coord_unit), quantize_f64(s.p1[1], coord_unit)];
+                if s.d_right == Some(s.d_left) && q1 < q0 {
+                    std::mem::swap(&mut q0, &mut q1);
+                }
+                ([q0[0], q0[1], q1[0], q1[1]], s.d_left, s.d_right, s.bc)
+            })
+            .collect();
+        sorted_segs.sort_unstable_by_key(|k| (k.1, k.2, k.3, k.0));
+        full_hasher.update(&(sorted_segs.len() as u64).to_le_bytes());
+        for (coords, dl, dr, bc) in sorted_segs {
+            for c_q in coords {
+                full_hasher.update(&c_q.to_le_bytes());
+            }
+            full_hasher.update(&dl.to_le_bytes());
+            full_hasher.update(&dr.unwrap_or(u32::MAX).to_le_bytes());
+            full_hasher.update(format!("{bc:?}").as_bytes());
+        }
+        let blake3_hash = full_hasher.finalize().to_hex().to_string();
+
+        return Ok(SliceCanonicalInfo { bucket_hash, blake3_hash, skeleton: Some(skel) });
     }
-    for ibc in &problem.surface_impedance {
-        hasher.update(format!("{ibc:?}").as_bytes());
+
+    // Spatially heterogeneous fields (e.g. non-uniform T(x, z), E_dc(x, z), strain, or gated sheet_2d potential V):
+    // keep exact cell/vertex-level hashing and strict triangulation matching.
+    let mut raw_h = base_hasher;
+    raw_h.update(b"raw-field");
+    let (lo, hi) = mesh_2d.bbox();
+    let diag = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).max(1e-12);
+    let coord_unit = 1e-11 * diag;
+    raw_h.update(&(mesh_2d.n_points() as u64).to_le_bytes());
+    for &c_val in &mesh_2d.points {
+        raw_h.update(&quantize_f64(c_val, coord_unit).to_le_bytes());
     }
-    for sh in &problem.sheet_2d {
-        hasher.update(format!("{sh:?}").as_bytes());
+    raw_h.update(&(mesh_2d.cells.len() as u64).to_le_bytes());
+    for &vi in &mesh_2d.cells {
+        raw_h.update(&vi.to_le_bytes());
+    }
+    for &cl in &mesh_2d.cell_labels {
+        raw_h.update(&cl.to_le_bytes());
+    }
+    raw_h.update(&(mesh_2d.facets.len() as u64).to_le_bytes());
+    for &fi in &mesh_2d.facets {
+        raw_h.update(&fi.to_le_bytes());
+    }
+    for &fl in &mesh_2d.facet_labels {
+        raw_h.update(&fl.to_le_bytes());
+    }
+    for d in &cell_digests {
+        raw_h.update(d);
     }
     if let Some(pot) = slice_potential {
-        hasher.update(&(pot.len() as u64).to_le_bytes());
+        raw_h.update(&(pot.len() as u64).to_le_bytes());
         for &pv in pot {
-            hasher.update(&quantize_f64(pv, 1e-10).to_le_bytes());
+            raw_h.update(&quantize_f64(pv, 1e-10).to_le_bytes());
+        }
+    }
+    let hex = raw_h.finalize().to_hex().to_string();
+    Ok(SliceCanonicalInfo { bucket_hash: hex.clone(), blake3_hash: hex, skeleton: None })
+}
+
+#[inline]
+fn c3_approx_eq(a: &C3, b: &C3, tol: f64) -> bool {
+    for r in 0..3 {
+        for c_i in 0..3 {
+            if (a[r][c_i] - b[r][c_i]).norm() > tol {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Builds the boundary + inter-domain skeleton graph of `mesh_2d` and collapses degree-2 collinear splits.
+fn extract_slice_skeleton(
+    mesh_2d: &SimplexMesh,
+    problem: &Problem,
+    canon_cells: &[u32],
+    canon_dom_sigs: Vec<[u8; 32]>,
+) -> SliceSkeleton {
+    let geo = geometry(mesh_2d);
+    let nc = mesh_2d.n_cells();
+    let n_canon = canon_dom_sigs.len();
+    let mut canon_dom_areas = vec![0.0_f64; n_canon];
+    for ci in 0..nc {
+        canon_dom_areas[canon_cells[ci] as usize] += geo.vol[ci];
+    }
+    let total_area = canon_dom_areas.iter().sum::<f64>();
+    let (bbox_lo, bbox_hi) = mesh_2d.bbox();
+    let diag = (bbox_hi[0] - bbox_lo[0]).hypot(bbox_hi[1] - bbox_lo[1]).max(1e-12);
+
+    let pec_set: BTreeSet<i32> = problem.pec.iter().copied().collect();
+    let pmc_set: BTreeSet<i32> = problem.pmc.iter().copied().collect();
+    let mut ibc_label_map: HashMap<i32, usize> = HashMap::new();
+    for (idx, ibc) in problem.surface_impedance.iter().enumerate() {
+        for &lab in &ibc.labels {
+            ibc_label_map.insert(lab, idx);
+        }
+    }
+    let mut sheet_label_map: HashMap<i32, usize> = HashMap::new();
+    for (idx, sh) in problem.sheet_2d.iter().enumerate() {
+        for &lab in &sh.labels {
+            sheet_label_map.insert(lab, idx);
         }
     }
 
-    Ok(hasher.finalize().to_hex().to_string())
+    let classify_facet = |lab: i32| -> Option<SliceEdgeBcKind> {
+        if pec_set.contains(&lab) {
+            Some(SliceEdgeBcKind::Pec)
+        } else if let Some(&idx) = ibc_label_map.get(&lab) {
+            Some(SliceEdgeBcKind::Ibc(idx))
+        } else if let Some(&idx) = sheet_label_map.get(&lab) {
+            Some(SliceEdgeBcKind::Sheet(idx))
+        } else if pmc_set.contains(&lab) {
+            Some(SliceEdgeBcKind::Pmc)
+        } else {
+            None
+        }
+    };
+
+    let mut facet_bc_map: HashMap<[u32; 2], SliceEdgeBcKind> = HashMap::new();
+    for fi in 0..mesh_2d.n_facets() {
+        if let Some(bc) = classify_facet(mesh_2d.facet_labels[fi]) {
+            let fv = mesh_2d.facet(fi);
+            facet_bc_map.insert([fv[0].min(fv[1]), fv[0].max(fv[1])], bc);
+        }
+    }
+
+    let mut edge_adj: HashMap<[u32; 2], Vec<(u32, u32, u32)>> = HashMap::new();
+    for ci in 0..nc {
+        let cv = mesh_2d.cell(ci);
+        let p0 = mesh_2d.point(cv[0] as usize);
+        let p1 = mesh_2d.point(cv[1] as usize);
+        let p2 = mesh_2d.point(cv[2] as usize);
+        let det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+        let halfs = if det >= 0.0 {
+            [(cv[0], cv[1]), (cv[1], cv[2]), (cv[2], cv[0])]
+        } else {
+            [(cv[0], cv[2]), (cv[2], cv[1]), (cv[1], cv[0])]
+        };
+        let d_c = canon_cells[ci];
+        for (a, b) in halfs {
+            edge_adj.entry([a.min(b), a.max(b)]).or_default().push((a, b, d_c));
+        }
+    }
+
+    let mut vert_remap: HashMap<u32, usize> = HashMap::new();
+    let mut skel_pts: Vec<[f64; 2]> = Vec::new();
+    let mut intern_v = |orig: u32| -> usize {
+        if let Some(&idx) = vert_remap.get(&orig) {
+            idx
+        } else {
+            let idx = skel_pts.len();
+            let p = mesh_2d.point(orig as usize);
+            skel_pts.push([p[0], p[1]]);
+            vert_remap.insert(orig, idx);
+            idx
+        }
+    };
+
+    let mut edges: Vec<RawSkelEdge> = Vec::new();
+    for (ekey, adj) in edge_adj {
+        let explicit_bc = facet_bc_map.get(&ekey).copied();
+        match adj.as_slice() {
+            [(u, v, d_l)] => {
+                let su = intern_v(*u);
+                let sv = intern_v(*v);
+                edges.push(RawSkelEdge {
+                    u: su,
+                    v: sv,
+                    d_left: *d_l,
+                    d_right: None,
+                    bc: explicit_bc.unwrap_or(SliceEdgeBcKind::ExteriorDefaultPec),
+                    alive: true,
+                });
+            }
+            [(u0, v0, d0), (u1, v1, d1)] => {
+                if d0 == d1 && explicit_bc.is_none() {
+                    continue;
+                }
+                let (su, sv, d_l, d_r) = if d0 < d1 {
+                    (intern_v(*u0), intern_v(*v0), *d0, *d1)
+                } else if d1 < d0 {
+                    (intern_v(*u1), intern_v(*v1), *d1, *d0)
+                } else {
+                    let pu = mesh_2d.point(ekey[0] as usize);
+                    let pv = mesh_2d.point(ekey[1] as usize);
+                    let (a, b) = if [pu[0], pu[1]] <= [pv[0], pv[1]] { (ekey[0], ekey[1]) } else { (ekey[1], ekey[0]) };
+                    (intern_v(a), intern_v(b), *d0, *d1)
+                };
+                edges.push(RawSkelEdge {
+                    u: su,
+                    v: sv,
+                    d_left: d_l,
+                    d_right: Some(d_r),
+                    bc: explicit_bc.unwrap_or(SliceEdgeBcKind::InteriorInterface),
+                    alive: true,
+                });
+            }
+            _ => {
+                for &(u, v, d_l) in &adj {
+                    let su = intern_v(u);
+                    let sv = intern_v(v);
+                    edges.push(RawSkelEdge {
+                        u: su,
+                        v: sv,
+                        d_left: d_l,
+                        d_right: None,
+                        bc: explicit_bc.unwrap_or(SliceEdgeBcKind::InteriorInterface),
+                        alive: true,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut adj_edges: Vec<Vec<usize>> = vec![Vec::new(); skel_pts.len()];
+    for (ei, e) in edges.iter().enumerate() {
+        adj_edges[e.u].push(ei);
+        adj_edges[e.v].push(ei);
+    }
+
+    // Collapse collinear degree-2 vertices joining two edges of identical domain-side/BC tag
+    loop {
+        let mut changed = false;
+        for vid in 0..skel_pts.len() {
+            if adj_edges[vid].len() != 2 {
+                continue;
+            }
+            let e1 = adj_edges[vid][0];
+            let e2 = adj_edges[vid][1];
+            if e1 == e2 || !edges[e1].alive || !edges[e2].alive || edges[e1].tag() != edges[e2].tag() {
+                continue;
+            }
+            let undirected = edges[e1].d_right == Some(edges[e1].d_left);
+            let (e_in, e_out, a, b) = if edges[e1].v == vid && edges[e2].u == vid {
+                (e1, e2, edges[e1].u, edges[e2].v)
+            } else if edges[e2].v == vid && edges[e1].u == vid {
+                (e2, e1, edges[e2].u, edges[e1].v)
+            } else if undirected {
+                let oa = if edges[e1].u == vid { edges[e1].v } else { edges[e1].u };
+                let ob = if edges[e2].u == vid { edges[e2].v } else { edges[e2].u };
+                (e1, e2, oa, ob)
+            } else {
+                continue;
+            };
+            if a == b || a == vid || b == vid {
+                continue;
+            }
+
+            let pa = skel_pts[a];
+            let pv = skel_pts[vid];
+            let pb = skel_pts[b];
+            let d1 = [pv[0] - pa[0], pv[1] - pa[1]];
+            let d2 = [pb[0] - pv[0], pb[1] - pv[1]];
+            let d12 = [pb[0] - pa[0], pb[1] - pa[1]];
+            let l1 = d1[0].hypot(d1[1]);
+            let l2 = d2[0].hypot(d2[1]);
+            let l12 = d12[0].hypot(d12[1]);
+            let collinear = if l1 <= 1e-13 * diag || l2 <= 1e-13 * diag {
+                true
+            } else if l12 <= 1e-13 * diag {
+                false
+            } else {
+                let dot = d1[0] * d2[0] + d1[1] * d2[1];
+                let cross = (d1[0] * d2[1] - d1[1] * d2[0]).abs();
+                let h_perp = cross / l12;
+                let sin_th = cross / (l1 * l2);
+                dot > 0.0 && h_perp <= 1e-7 * diag && sin_th <= 1e-6
+            };
+            if !collinear {
+                continue;
+            }
+
+            edges[e_in].u = a;
+            edges[e_in].v = b;
+            edges[e_out].alive = false;
+            adj_edges[vid].clear();
+            for slot in &mut adj_edges[b] {
+                if *slot == e_out {
+                    *slot = e_in;
+                }
+            }
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let segments = edges
+        .into_iter()
+        .filter(|e| e.alive)
+        .map(|e| SliceSkeletonSegment {
+            p0: skel_pts[e.u],
+            p1: skel_pts[e.v],
+            d_left: e.d_left,
+            d_right: e.d_right,
+            bc: e.bc,
+        })
+        .collect();
+
+    SliceSkeleton {
+        canon_dom_sigs,
+        canon_dom_areas,
+        total_area,
+        bbox_lo: [bbox_lo[0], bbox_lo[1]],
+        bbox_hi: [bbox_hi[0], bbox_hi[1]],
+        diag,
+        segments,
+    }
+}
+
+/// Compares two 2D slices for physical equivalence: fast-path identical triangulation check,
+/// followed by canonical cross-section skeleton comparison tolerating unstructured tet triangulation splits (`D1-2`).
+fn slices_physically_equivalent(
+    mesh_a: &SimplexMesh,
+    info_a: &SliceCanonicalInfo,
+    mesh_b: &SimplexMesh,
+    info_b: &SliceCanonicalInfo,
+) -> bool {
+    if info_a.blake3_hash == info_b.blake3_hash && slices_geometrically_compatible(mesh_a, mesh_b) {
+        return true;
+    }
+    let (Some(sa), Some(sb)) = (&info_a.skeleton, &info_b.skeleton) else {
+        return false;
+    };
+    if sa.canon_dom_sigs != sb.canon_dom_sigs || sa.canon_dom_areas.len() != sb.canon_dom_areas.len() {
+        return false;
+    }
+    let diag = sa.diag.max(sb.diag).max(1e-12);
+    let tol_coord = 1e-6 * diag;
+    if (sa.bbox_lo[0] - sb.bbox_lo[0]).abs() > tol_coord
+        || (sa.bbox_lo[1] - sb.bbox_lo[1]).abs() > tol_coord
+        || (sa.bbox_hi[0] - sb.bbox_hi[0]).abs() > tol_coord
+        || (sa.bbox_hi[1] - sb.bbox_hi[1]).abs() > tol_coord
+    {
+        return false;
+    }
+    let tol_area = 1e-5 * sa.total_area.max(sb.total_area).max(1e-30);
+    for (aa, ab) in sa.canon_dom_areas.iter().zip(&sb.canon_dom_areas) {
+        if (aa - ab).abs() > tol_area {
+            return false;
+        }
+    }
+
+    let mut ga: BTreeMap<(u32, Option<u32>, SliceEdgeBcKind), Vec<&SliceSkeletonSegment>> = BTreeMap::new();
+    let mut gb: BTreeMap<(u32, Option<u32>, SliceEdgeBcKind), Vec<&SliceSkeletonSegment>> = BTreeMap::new();
+    for s in &sa.segments {
+        ga.entry((s.d_left, s.d_right, s.bc)).or_default().push(s);
+    }
+    for s in &sb.segments {
+        gb.entry((s.d_left, s.d_right, s.bc)).or_default().push(s);
+    }
+    if ga.len() != gb.len() {
+        return false;
+    }
+    for (tag, segs_a) in &ga {
+        let Some(segs_b) = gb.get(tag) else {
+            return false;
+        };
+        let len_a: f64 = segs_a.iter().map(|s| (s.p1[0] - s.p0[0]).hypot(s.p1[1] - s.p0[1])).sum();
+        let len_b: f64 = segs_b.iter().map(|s| (s.p1[0] - s.p0[0]).hypot(s.p1[1] - s.p0[1])).sum();
+        if (len_a - len_b).abs() > 1e-5 * len_a.max(len_b).max(tol_coord) {
+            return false;
+        }
+
+        let undirected = tag.1 == Some(tag.0);
+        let mut matched_1to1 = segs_a.len() == segs_b.len();
+        if matched_1to1 {
+            let mut used = vec![false; segs_b.len()];
+            for s1 in segs_a {
+                let found = (0..segs_b.len()).find(|&j| {
+                    if used[j] {
+                        return false;
+                    }
+                    let s2 = segs_b[j];
+                    let fwd = (s1.p0[0] - s2.p0[0]).hypot(s1.p0[1] - s2.p0[1]) <= tol_coord
+                        && (s1.p1[0] - s2.p1[0]).hypot(s1.p1[1] - s2.p1[1]) <= tol_coord;
+                    let rev = undirected
+                        && (s1.p0[0] - s2.p1[0]).hypot(s1.p0[1] - s2.p1[1]) <= tol_coord
+                        && (s1.p1[0] - s2.p0[0]).hypot(s1.p1[1] - s2.p0[1]) <= tol_coord;
+                    fwd || rev
+                });
+                if let Some(j) = found {
+                    used[j] = true;
+                } else {
+                    matched_1to1 = false;
+                    break;
+                }
+            }
+        }
+        if !matched_1to1
+            && (!segments_hausdorff_within(segs_a, segs_b, tol_coord)
+                || !segments_hausdorff_within(segs_b, segs_a, tol_coord))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn point_to_segment_dist_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dz = b[1] - a[1];
+    let l2 = dx * dx + dz * dz;
+    if l2 <= 1e-30 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / l2).clamp(0.0, 1.0);
+    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dz))
+}
+
+fn segments_hausdorff_within(src: &[&SliceSkeletonSegment], dst: &[&SliceSkeletonSegment], tol: f64) -> bool {
+    if src.is_empty() || dst.is_empty() {
+        return src.is_empty() && dst.is_empty();
+    }
+    for s in src {
+        let mid = [0.5 * (s.p0[0] + s.p1[0]), 0.5 * (s.p0[1] + s.p1[1])];
+        for pt in [s.p0, mid, s.p1] {
+            let min_d = dst.iter().map(|t| point_to_segment_dist_2d(pt, t.p0, t.p1)).fold(f64::INFINITY, f64::min);
+            if min_d > tol {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Computes a deterministic BLAKE3 digest of a 2D slice's canonical geometry, boundary conditions,
+/// cylindrical bend radius, local constitutive tensors (including thermo-optic `T`, electro-optic `E_DC`,
+/// and photoelastic `S`), and gated sheets.
+#[allow(clippy::too_many_arguments, dead_code)]
+fn compute_slice_blake3(
+    mesh_2d: &SimplexMesh,
+    problem: &Problem,
+    freq: f64,
+    bend_radius: Option<f64>,
+    eo_pe_domains: &BTreeMap<i32, (Option<[[f64; 3]; 6]>, Option<femcore::material::M6>)>,
+    cell_quad4_temps: &[Vec<f64>],
+    cell_quad4_e_dc: &[Vec<[f64; 3]>],
+    cell_quad4_strain: &[Vec<[f64; 6]>],
+    slice_potential: Option<&[f64]>,
+) -> Result<String, String> {
+    Ok(build_slice_canonical_info(
+        mesh_2d,
+        problem,
+        freq,
+        bend_radius,
+        eo_pe_domains,
+        cell_quad4_temps,
+        cell_quad4_e_dc,
+        cell_quad4_strain,
+        slice_potential,
+    )?
+    .blake3_hash)
 }
 
 #[inline]
@@ -2352,6 +3051,11 @@ fn solve_unique_slice_modes(
     };
 
     finalize_slice_modes(us, problem, freq, k0, has_pml, &pml_cells, &eps_base_w, &mui_phys_wafer, mc_fwd, mc_bwd)
+}
+
+/// Returns per-unique-slice mode polarization and confinement classifications (`D1-3`).
+pub fn eme_slice_classifications(cascade: &EmeCascade) -> Vec<Vec<EmeModeClassification>> {
+    cascade.slice_modes.iter().map(|s| s.mode_info.clone()).collect()
 }
 
 /// Quadrature-point complex 2D waveguide assembly incorporating `ThermoOpticDomain` `T(x_q, y_c, z_q)`,
@@ -2865,6 +3569,19 @@ fn finalize_slice_modes(
         d_self_tilde.push(dmt);
     }
 
+    let mode_info = classify_eme_slice_modes(
+        mesh,
+        order,
+        us.bend_radius_m,
+        pml_cells,
+        eps_base_w,
+        mui_phys_wafer,
+        &neff_fwd,
+        &beta_fwd,
+        &mc.et,
+        &mc.phi,
+    );
+
     Ok(SolvedSliceModes {
         mesh_2d: mesh.clone(),
         order,
@@ -2882,11 +3599,223 @@ fn finalize_slice_modes(
         phi_left: mc.phi_left,
         d_self,
         d_self_tilde,
+        mode_info,
         residuals: mc.residuals,
         restarts: mc.restarts,
         converged: mc.converged,
         is_non_symmetric: mc.is_non_symmetric,
     })
+}
+
+/// Computes integrated Stokes polarization (`quasi-TE (x)`, `quasi-TM (z)`, `hybrid`, etc.), longitudinal fraction,
+/// core energy confinement, and cladding-box vs guided classification for every eigenmode on a 2D EME slice (`D1-3`).
+#[allow(clippy::too_many_arguments)]
+fn classify_eme_slice_modes(
+    mesh: &SimplexMesh,
+    order: usize,
+    bend_radius_m: Option<f64>,
+    pml_cells: &[bool],
+    eps_base_w: &[C3],
+    mui_phys_wafer: &[C3],
+    neff_fwd: &[C],
+    beta_fwd: &[C],
+    et: &[Vec<C>],
+    phi: &[Vec<C>],
+) -> Vec<EmeModeClassification> {
+    let m_count = neff_fwd.len();
+    if m_count == 0 {
+        return Vec::new();
+    }
+    let nc = mesh.n_cells();
+    let mut cell_n_mat = vec![1.0_f64; nc];
+    let mut cell_eps_re = vec![1.0_f64; nc];
+    let mut n_min = f64::INFINITY;
+    let mut n_max = 0.0_f64;
+
+    for ci in 0..nc {
+        let cv = mesh.cell(ci);
+        let xc = (mesh.point(cv[0] as usize)[0] + mesh.point(cv[1] as usize)[0] + mesh.point(cv[2] as usize)[0]) / 3.0;
+        let hy = bend_radius_m.map_or(1.0, |r| (1.0 + xc / r).max(1e-3));
+        let ep_max = eps_base_w[ci][0][0].re.max(eps_base_w[ci][1][1].re).max(eps_base_w[ci][2][2].re).max(0.0);
+        let mui0 = (mui_phys_wafer[ci][0][0].re * hy).abs().max(1e-12);
+        let mui2 = (mui_phys_wafer[ci][2][2].re * hy).abs().max(1e-12);
+        let mu_max = (1.0 / mui0.min(mui2)).max(0.0);
+        let n_m = (ep_max * mu_max).sqrt();
+        cell_n_mat[ci] = n_m;
+        cell_eps_re[ci] = ep_max.max(1.0);
+        if !pml_cells[ci] {
+            n_min = n_min.min(n_m);
+            n_max = n_max.max(n_m);
+        }
+    }
+
+    let n_clad_cutoff = if n_max - n_min <= 1e-4 || !n_min.is_finite() {
+        0.0
+    } else {
+        let exterior = mesh.exterior_facets();
+        let mut ext_verts = vec![false; mesh.n_points()];
+        for (fi, &is_ext) in exterior.iter().enumerate() {
+            if is_ext {
+                let fv = mesh.facet(fi);
+                ext_verts[fv[0] as usize] = true;
+                ext_verts[fv[1] as usize] = true;
+            }
+        }
+        let mut n_ext_max = 0.0_f64;
+        let mut n_sub_max = 0.0_f64;
+        for ci in 0..nc {
+            if pml_cells[ci] {
+                continue;
+            }
+            let cv = mesh.cell(ci);
+            let touches_ext = cv.iter().any(|&v| ext_verts[v as usize]);
+            if touches_ext {
+                n_ext_max = n_ext_max.max(cell_n_mat[ci]);
+            }
+            if cell_n_mat[ci] < n_max - 1e-4 {
+                n_sub_max = n_sub_max.max(cell_n_mat[ci]);
+            }
+        }
+        if n_ext_max > 0.0 && n_ext_max < n_max - 1e-4 {
+            n_ext_max
+        } else {
+            n_sub_max
+        }
+    };
+
+    let is_core: Vec<bool> =
+        (0..nc).map(|ci| !pml_cells[ci] && (n_clad_cutoff == 0.0 || cell_n_mat[ci] > n_clad_cutoff + 1e-4)).collect();
+
+    let geo = geometry(mesh);
+    let cd = cell_data(mesh, order);
+    let quad = quad_rule(2, 6);
+    let tab: Vec<(Vec<f64>, Vec<f64>)> = quad.lam.iter().map(|l| shape(l, order)).collect();
+    let nloc_e = if order == 1 { 3 } else { 8 };
+    let nl = mesh.nloc(order);
+    let mut w = vec![[0.0; 2]; nloc_e];
+    let mut curl = vec![0.0; nloc_e];
+    let mut pd = Vec::new();
+
+    let mut s0 = vec![0.0_f64; m_count];
+    let mut s1 = vec![0.0_f64; m_count];
+    let mut s2 = vec![0.0_f64; m_count];
+    let mut s3 = vec![0.0_f64; m_count];
+    let mut long_e2 = vec![0.0_f64; m_count];
+    let mut u_phys = vec![0.0_f64; m_count];
+    let mut u_core = vec![0.0_f64; m_count];
+
+    for ci in 0..nc {
+        if pml_cells[ci] {
+            continue;
+        }
+        let g = tri_g(&geo, ci);
+        let area = geo.vol[ci];
+        let ep_c = cell_eps_re[ci];
+        let core_c = is_core[ci];
+        mesh.cell_dofs(ci, order, &mut pd);
+        for (q, l) in quad.lam.iter().enumerate() {
+            edge_basis(l, &g, &cd.sign[ci], order, &mut w, &mut curl);
+            let (nv_, _) = &tab[q];
+            let w_s = quad.w[q] * area;
+            let w_u = w_s * ep_c;
+            for m in 0..m_count {
+                let (mut ex, mut ez) = (c(0.0, 0.0), c(0.0, 0.0));
+                for s in 0..nloc_e {
+                    let cf = et[m][cd.gdofs[ci][s]];
+                    ex += cf * w[s][0];
+                    ez += cf * w[s][1];
+                }
+                let mut phi_q = c(0.0, 0.0);
+                for a in 0..nl {
+                    phi_q += phi[m][pd[a]] * nv_[a];
+                }
+                let ey = c(0.0, 1.0) * beta_fwd[m] * phi_q;
+                let ex2 = ex.norm_sqr();
+                let ez2 = ez.norm_sqr();
+                let ey2 = ey.norm_sqr();
+                let cross = ex.conj() * ez;
+                s0[m] += w_s * (ex2 + ez2);
+                s1[m] += w_s * (ex2 - ez2);
+                s2[m] += w_s * (2.0 * cross.re);
+                s3[m] += w_s * (-2.0 * cross.im);
+                long_e2[m] += w_s * ey2;
+                let e2 = ex2 + ey2 + ez2;
+                u_phys[m] += w_u * e2;
+                if core_c {
+                    u_core[m] += w_u * e2;
+                }
+            }
+        }
+    }
+
+    (0..m_count)
+        .map(|m| {
+            let te_fraction = if s0[m] > 0.0 { (0.5 * (1.0 + s1[m] / s0[m])).clamp(0.0, 1.0) } else { 0.5 };
+            let e_tot = s0[m] + long_e2[m];
+            let long_fraction = if e_tot > 0.0 { (long_e2[m] / e_tot).clamp(0.0, 1.0) } else { 0.0 };
+            let core_fraction = if u_phys[m] > 0.0 { (u_core[m] / u_phys[m]).clamp(0.0, 1.0) } else { 0.0 };
+            let (dop, polarization) = if s0[m] <= 1e-300 {
+                (0.0, "hybrid".to_string())
+            } else {
+                let sn1 = s1[m] / s0[m];
+                let sn2 = s2[m] / s0[m];
+                let sn3 = s3[m] / s0[m];
+                let dop_val = (sn1 * sn1 + sn2 * sn2 + sn3 * sn3).sqrt().min(1.0);
+                let label = if dop_val < 0.8 {
+                    "hybrid"
+                } else {
+                    let circ = sn3 / dop_val;
+                    if circ.abs() >= 0.9 {
+                        if sn3 > 0.0 {
+                            "circular CCW"
+                        } else {
+                            "circular CW"
+                        }
+                    } else if circ.abs() >= 0.3 {
+                        if sn3 > 0.0 {
+                            "elliptical CCW"
+                        } else {
+                            "elliptical CW"
+                        }
+                    } else if sn1.abs() >= sn2.abs() {
+                        if sn1 >= 0.0 {
+                            "quasi-TE (x)"
+                        } else {
+                            "quasi-TM (z)"
+                        }
+                    } else if sn2 >= 0.0 {
+                        "linear +45 deg"
+                    } else {
+                        "linear -45 deg"
+                    }
+                };
+                (dop_val, label.to_string())
+            };
+            let nf = neff_fwd[m];
+            let is_evanescent = nf.re.abs() < 1e-5 * nf.norm().max(1e-30) || nf.im.abs() > 20.0 * nf.re.abs();
+            let confinement = if is_evanescent {
+                "evanescent"
+            } else if n_clad_cutoff > 0.0 && (nf.re <= n_clad_cutoff - 1e-4 || core_fraction < 0.15) {
+                "cladding_box"
+            } else {
+                "guided"
+            }
+            .to_string();
+
+            EmeModeClassification {
+                mode_index: m + 1,
+                neff_re: nf.re,
+                neff_im: nf.im,
+                te_fraction,
+                long_fraction,
+                dop,
+                core_fraction,
+                cladding_n_eff_cutoff: n_clad_cutoff,
+                polarization,
+                confinement,
+            }
+        })
+        .collect()
 }
 
 fn is_slice_hermitian(eps_w: &[C3], mui_w: &[C3], sheets: &[Sheet2dBc], freq: f64) -> bool {
@@ -3708,6 +4637,7 @@ fn build_explicit_waveport_couplings(
         sm.phi_left = vec![sm.phi_left[sel].clone()];
         sm.d_self = vec![sm.d_self[sel]];
         sm.d_self_tilde = vec![sm.d_self_tilde[sel]];
+        sm.mode_info = vec![sm.mode_info[sel].clone()];
         sm.residuals = vec![sm.residuals[sel]];
         Ok(sm)
     };
@@ -4175,16 +5105,11 @@ fn redheffer_pow(block: &ScatterBlock, mut exp: usize) -> Result<ScatterBlock, S
     acc.ok_or_else(|| "redheffer_pow internal state empty".into())
 }
 
-/// Evaluates the full `P x P` terminal scattering matrix from cached [`EmeData`] with optional overrides:
-/// - `length_override`: `Some((segment_index, new_length_m))`
-/// - `reps_override`: `Some((subgrid_index, new_num_reps))`
-/// - `mode_cap`: `Some(max_modes_per_slice)`
-fn evaluate_eme_terminal_s(
+/// Builds cached Redheffer interface blocks from [`EmeData`] truncated to `mode_cap`.
+fn build_cached_interface_map(
     data: &EmeData,
-    length_override: Option<(usize, f64)>,
-    reps_override: Option<(usize, usize)>,
     mode_cap: Option<usize>,
-) -> Result<Vec<Vec<C>>, String> {
+) -> Result<HashMap<(usize, usize, usize, usize), ScatterBlock>, String> {
     let mut if_map: HashMap<(usize, usize, usize, usize), ScatterBlock> = HashMap::new();
     for ov in &data.interfaces {
         let k_l = mode_cap.map_or(ov.n_left, |mc| mc.min(ov.n_left)).max(1);
@@ -4196,6 +5121,20 @@ fn evaluate_eme_terminal_s(
         };
         if_map.insert((ov.left_id, ov.right_id, k_l, k_r), ScatterBlock { n_left: k_l, n_right: k_r, s: s_mat });
     }
+    Ok(if_map)
+}
+
+/// Evaluates the full `P x P` terminal scattering matrix from cached [`EmeData`] with optional overrides:
+/// - `length_override`: `Some((segment_index, new_length_m))`
+/// - `reps_override`: `Some((subgrid_index, new_num_reps))`
+/// - `mode_cap`: `Some(max_modes_per_slice)`
+fn evaluate_eme_terminal_s(
+    data: &EmeData,
+    length_override: Option<(usize, f64)>,
+    reps_override: Option<(usize, usize)>,
+    mode_cap: Option<usize>,
+) -> Result<Vec<Vec<C>>, String> {
+    let if_map = build_cached_interface_map(data, mode_cap)?;
 
     let (mut core_block, first_u, first_k, last_u, last_k) =
         eval_cascade_node(&data.tree, &data.unique_slices, &if_map, length_override, reps_override, mode_cap)?;
@@ -4315,6 +5254,18 @@ fn eval_cascade_node(
 
 /// Zero-re-solve analytical length sweep over segment `segment_index` (`lengths` in metres, `>= 0`).
 pub fn eme_length_sweep(data: &EmeData, segment_index: usize, lengths: &[f64]) -> Result<EmeSweepReport, String> {
+    eme_length_sweep_with_options(data, segment_index, lengths, false, true)
+}
+
+/// Zero-re-solve analytical length sweep over segment `segment_index` with optional peak detection
+/// (`compute_peaks`, `D1-4`) and optional full `s_matrix` suppression (`include_s_matrix = false`).
+pub fn eme_length_sweep_with_options(
+    data: &EmeData,
+    segment_index: usize,
+    lengths: &[f64],
+    compute_peaks: bool,
+    include_s_matrix: bool,
+) -> Result<EmeSweepReport, String> {
     let t0 = Instant::now();
     if segment_index >= data.total_segments {
         return Err(format!(
@@ -4331,21 +5282,25 @@ pub fn eme_length_sweep(data: &EmeData, segment_index: usize, lengths: &[f64]) -
             return Err(format!("eme_length_sweep: lengths[{i}] = {len} must be finite and >= 0"));
         }
         let s_mat = evaluate_eme_terminal_s(data, Some((segment_index, len)), None, None)?;
-        points.push(build_sweep_point(len, &s_mat));
+        points.push(build_sweep_point(len, &s_mat, include_s_matrix));
     }
-    Ok(EmeSweepReport {
-        mode: "length".into(),
-        target_index: segment_index,
-        freq_hz: data.freq_hz,
-        ports: data.ports.clone(),
-        port_z0_ohm: data.port_z0_ohm.clone(),
-        points,
-        elapsed_s: t0.elapsed().as_secs_f64(),
-    })
+    finalize_sweep_report("length", segment_index, data, points, compute_peaks, t0)
 }
 
 /// Zero-re-solve `O(log N_rep)` binary-exponentiation periodicity sweep over `PeriodicSubgrid` `subgrid_index`.
 pub fn eme_periodicity_sweep(data: &EmeData, subgrid_index: usize, reps: &[usize]) -> Result<EmeSweepReport, String> {
+    eme_periodicity_sweep_with_options(data, subgrid_index, reps, false, true)
+}
+
+/// Zero-re-solve periodicity sweep over `PeriodicSubgrid` `subgrid_index` with optional peak extraction
+/// and optional `s_matrix` omission (`D1-4`), automatically attaching coupled-mode `grating_coupling` (`D2-1`).
+pub fn eme_periodicity_sweep_with_options(
+    data: &EmeData,
+    subgrid_index: usize,
+    reps: &[usize],
+    compute_peaks: bool,
+    include_s_matrix: bool,
+) -> Result<EmeSweepReport, String> {
     let t0 = Instant::now();
     if subgrid_index >= data.total_periodic_subgrids {
         return Err(format!(
@@ -4362,21 +5317,35 @@ pub fn eme_periodicity_sweep(data: &EmeData, subgrid_index: usize, reps: &[usize
             return Err(format!("eme_periodicity_sweep: reps[{i}] must be >= 1"));
         }
         let s_mat = evaluate_eme_terminal_s(data, None, Some((subgrid_index, r)), None)?;
-        points.push(build_sweep_point(r as f64, &s_mat));
+        points.push(build_sweep_point(r as f64, &s_mat, include_s_matrix));
     }
-    Ok(EmeSweepReport {
-        mode: "periodicity".into(),
-        target_index: subgrid_index,
-        freq_hz: data.freq_hz,
-        ports: data.ports.clone(),
-        port_z0_ohm: data.port_z0_ohm.clone(),
-        points,
-        elapsed_s: t0.elapsed().as_secs_f64(),
-    })
+    finalize_sweep_report("periodicity", subgrid_index, data, points, compute_peaks, t0)
 }
 
 /// Zero-re-solve modal truncation convergence sweep truncating every slice to `1 <= k <= M_max` modes.
+///
+/// # Convergence Note (`D1-3`)
+/// In closed metallic (PEC-walled) domains without outer PML absorbers, eigenmodes are ordered by descending
+/// `Re(n_eff)`: once `k` exceeds the number of core-guided modes and discrete cladding/box standing-wave modes
+/// (`n_eff < n_clad`, labeled `"cladding_box"` in [`EmeModeClassification::confinement`]) enter the expansion,
+/// transmission/reflection versus `k` is physically **non-monotonic** (staircase/Gibbs interference among
+/// box-quantized continuum waves), whereas guided-only counts or PML-terminated domains converge smoothly.
+/// Inspect [`SolvedSliceModes::mode_info`] (or [`eme_slice_classifications`]) to separate TE/TM and
+/// `"guided"` vs `"cladding_box"` modes before truncating.
 pub fn eme_mode_sweep(data: &EmeData, mode_counts: &[usize]) -> Result<EmeSweepReport, String> {
+    eme_mode_sweep_with_options(data, mode_counts, false, true)
+}
+
+/// Zero-re-solve modal truncation convergence sweep with optional peak extraction and `s_matrix` omission (`D1-4`).
+///
+/// See [`eme_mode_sweep`] regarding expected non-monotonic oscillations when closed PEC box modes
+/// (`n_eff < n_clad`) enter the basis (`D1-3`).
+pub fn eme_mode_sweep_with_options(
+    data: &EmeData,
+    mode_counts: &[usize],
+    compute_peaks: bool,
+    include_s_matrix: bool,
+) -> Result<EmeSweepReport, String> {
     let t0 = Instant::now();
     if mode_counts.is_empty() {
         return Err("eme_mode_sweep requires at least one mode count".into());
@@ -4387,29 +5356,487 @@ pub fn eme_mode_sweep(data: &EmeData, mode_counts: &[usize]) -> Result<EmeSweepR
             return Err(format!("eme_mode_sweep: mode_counts[{i}] must be >= 1"));
         }
         let s_mat = evaluate_eme_terminal_s(data, None, None, Some(k))?;
-        points.push(build_sweep_point(k as f64, &s_mat));
+        points.push(build_sweep_point(k as f64, &s_mat, include_s_matrix));
     }
-    Ok(EmeSweepReport {
-        mode: "modes".into(),
-        target_index: 0,
+    finalize_sweep_report("modes", 0, data, points, compute_peaks, t0)
+}
+
+fn finalize_sweep_report(
+    mode: &str,
+    target_index: usize,
+    data: &EmeData,
+    points: Vec<EmeSweepPoint>,
+    compute_peaks: bool,
+    t0: Instant,
+) -> Result<EmeSweepReport, String> {
+    let grating_coupling = if mode == "periodicity" {
+        eme_grating_coupling_for_subgrid(data, Some(target_index))?
+    } else {
+        eme_grating_coupling(data)?
+    };
+    let mut report = EmeSweepReport {
+        mode: mode.into(),
+        target_index,
         freq_hz: data.freq_hz,
         ports: data.ports.clone(),
         port_z0_ohm: data.port_z0_ohm.clone(),
         points,
         elapsed_s: t0.elapsed().as_secs_f64(),
-    })
+        peaks: None,
+        grating_coupling,
+    };
+    if compute_peaks {
+        report.peaks = Some(compute_eme_sweep_peaks(&report));
+    }
+    Ok(report)
 }
 
-fn build_sweep_point(param: f64, s_mat: &[Vec<C>]) -> EmeSweepPoint {
+fn build_sweep_point(param: f64, s_mat: &[Vec<C>], include_s_matrix: bool) -> EmeSweepPoint {
     let (sigma_max, recip_err) = s_matrix_passivity_and_reciprocity(s_mat);
     let p = s_mat.len();
     let power_from_port0 = if p > 0 { (0..p).map(|r| s_mat[r][0].norm_sqr()).collect() } else { Vec::new() };
     EmeSweepPoint {
         parameter: param,
-        s_matrix: c_mat_to_pairs(s_mat),
+        s_matrix: if include_s_matrix { c_mat_to_pairs(s_mat) } else { Vec::new() },
         power_from_port0,
         passivity_max_sigma: sigma_max,
         reciprocity_rel_err: recip_err,
+    }
+}
+
+/// Extracts local and global peaks/troughs across every port in `report.points[*].power_from_port0`,
+/// using 3-point non-uniform Lagrange quadratic interpolation around bracketed interior extrema (`D1-4`).
+pub fn compute_eme_sweep_peaks(report: &EmeSweepReport) -> Vec<EmeSweepPortPeaks> {
+    let n_pts = report.points.len();
+    if n_pts == 0 || report.ports.is_empty() {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..n_pts).collect();
+    order.sort_by(|&a, &b| report.points[a].parameter.total_cmp(&report.points[b].parameter));
+
+    report
+        .ports
+        .iter()
+        .enumerate()
+        .map(|(p_idx, port_name)| {
+            let ys: Vec<f64> = order
+                .iter()
+                .map(|&idx| report.points[idx].power_from_port0.get(p_idx).copied().unwrap_or(0.0))
+                .collect();
+            let xs: Vec<f64> = order.iter().map(|&idx| report.points[idx].parameter).collect();
+            let y_span = ys.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs())).max(1.0);
+            let flat_tol = 1e-13 * y_span;
+
+            let mut maxima = Vec::new();
+            let mut minima = Vec::new();
+            let mut i = 1usize;
+            while i + 1 < n_pts {
+                // Group consecutive flat plateau samples `[i..=end]` so symmetric discrete peaks resolve cleanly
+                let mut end = i;
+                while end + 1 < n_pts - 1 && (ys[end + 1] - ys[i]).abs() <= flat_tol {
+                    end += 1;
+                }
+                let mid = i + (end - i) / 2;
+                let left_v = ys[i - 1];
+                let mid_v = ys[mid];
+                let right_v = ys[end + 1];
+                let orig_idx = order[mid];
+
+                if mid_v > left_v + flat_tol && mid_v > right_v + flat_tol {
+                    let (ref_p, ref_v) =
+                        refine_lagrange_extremum(xs[i - 1], left_v, xs[mid], mid_v, xs[end + 1], right_v, true);
+                    maxima.push(EmeSweepExtremum {
+                        sample_parameter: xs[mid],
+                        sample_index: orig_idx,
+                        sample_value: mid_v,
+                        refined_parameter: ref_p,
+                        refined_value: ref_v,
+                    });
+                } else if mid_v + flat_tol < left_v && mid_v + flat_tol < right_v {
+                    let (ref_p, ref_v) =
+                        refine_lagrange_extremum(xs[i - 1], left_v, xs[mid], mid_v, xs[end + 1], right_v, false);
+                    minima.push(EmeSweepExtremum {
+                        sample_parameter: xs[mid],
+                        sample_index: orig_idx,
+                        sample_value: mid_v,
+                        refined_parameter: ref_p,
+                        refined_value: ref_v,
+                    });
+                }
+                i = end + 1;
+            }
+
+            let global_max = (0..n_pts).max_by(|&a, &b| ys[a].total_cmp(&ys[b])).map(|best_ord| {
+                let orig_idx = order[best_ord];
+                if let Some(m) = maxima.iter().find(|e| e.sample_index == orig_idx) {
+                    m.clone()
+                } else {
+                    EmeSweepExtremum {
+                        sample_parameter: xs[best_ord],
+                        sample_index: orig_idx,
+                        sample_value: ys[best_ord],
+                        refined_parameter: xs[best_ord],
+                        refined_value: ys[best_ord],
+                    }
+                }
+            });
+            let global_min = (0..n_pts).min_by(|&a, &b| ys[a].total_cmp(&ys[b])).map(|best_ord| {
+                let orig_idx = order[best_ord];
+                if let Some(m) = minima.iter().find(|e| e.sample_index == orig_idx) {
+                    m.clone()
+                } else {
+                    EmeSweepExtremum {
+                        sample_parameter: xs[best_ord],
+                        sample_index: orig_idx,
+                        sample_value: ys[best_ord],
+                        refined_parameter: xs[best_ord],
+                        refined_value: ys[best_ord],
+                    }
+                }
+            });
+
+            EmeSweepPortPeaks {
+                port_index: p_idx,
+                port_name: port_name.clone(),
+                global_max,
+                global_min,
+                maxima,
+                minima,
+            }
+        })
+        .collect()
+}
+
+fn refine_lagrange_extremum(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, want_max: bool) -> (f64, f64) {
+    let u0 = x0 - x1;
+    let u2 = x2 - x1;
+    if !(u0 < 0.0 && u2 > 0.0) {
+        return (x1, y1);
+    }
+    let denom = u0 * u2 * (u2 - u0);
+    if denom.abs() <= 1e-36 {
+        return (x1, y1);
+    }
+    let dy0 = y0 - y1;
+    let dy2 = y2 - y1;
+    let b = (dy0 * u2 * u2 - dy2 * u0 * u0) / denom;
+    let a = (u0 * dy2 - u2 * dy0) / denom;
+    let curvature_ok = if want_max { a < -1e-30 } else { a > 1e-30 };
+    if !curvature_ok {
+        return (x1, y1);
+    }
+    let u_peak = -b / (2.0 * a);
+    if !u_peak.is_finite() || u_peak < u0 || u_peak > u2 {
+        return (x1, y1);
+    }
+    let y_peak = (y1 + b * u_peak + a * u_peak * u_peak).max(0.0);
+    (x1 + u_peak, y_peak)
+}
+
+/// Reports per-interface vectorial step reflection `|S_{if}[0, 0]|` alongside 1D effective-index Fresnel
+/// `|(n_R - n_L) / (n_R + n_L)|` for every distinct-slice transition in `data.interfaces` (`D2-1`).
+pub fn eme_interface_couplings(data: &EmeData) -> Vec<EmeInterfaceCoupling> {
+    let mut out = Vec::new();
+    for ov in &data.interfaces {
+        if ov.left_id == ov.right_id {
+            continue;
+        }
+        let n_l = data.unique_slices.get(ov.left_id).and_then(|s| s.neff_fwd.first()).map_or(0.0, |n| n[0]);
+        let n_r = data.unique_slices.get(ov.right_id).and_then(|s| s.neff_fwd.first()).map_or(0.0, |n| n[0]);
+        let step_r_eme = ov.s_interface.first().and_then(|r| r.first()).map_or(0.0, |&[re, im]| c(re, im).norm());
+        let step_t_eme =
+            ov.s_interface.get(ov.n_left).and_then(|r| r.first()).map_or(0.0, |&[re, im]| c(re, im).norm());
+        let denom = (n_r + n_l).abs();
+        let step_r_eff_index = if denom > 1e-12 { ((n_r - n_l) / (n_r + n_l)).abs() } else { 0.0 };
+        let overlap_to_fresnel_ratio = if step_r_eff_index > 1e-12 { step_r_eme / step_r_eff_index } else { 1.0 };
+        out.push(EmeInterfaceCoupling {
+            left_slice: ov.left_id,
+            right_slice: ov.right_id,
+            neff_left_re: n_l,
+            neff_right_re: n_r,
+            step_r_eme,
+            step_t_eme,
+            step_r_eff_index,
+            overlap_to_fresnel_ratio,
+        });
+    }
+    out
+}
+
+/// Extracts Floquet–Bloch coupled-mode grating coupling `kappa` from the periodic unit cell of [`EmeData`] (`D2-1`).
+///
+/// Works automatically on both [`EmeGridSpec::PeriodicSubgrid`] cascades and repeating alternating 2-slice
+/// [`EmeGridSpec::Explicit`] cascades (`[A, B, A, B, ...]` with `>= 2` periods). Returns `Ok(None)` when
+/// the cascade has no periodic grating structure.
+pub fn eme_grating_coupling(data: &EmeData) -> Result<Option<EmeGratingCoupling>, String> {
+    eme_grating_coupling_for_subgrid(data, None)
+}
+
+fn eme_grating_coupling_for_subgrid(
+    data: &EmeData,
+    target_subgrid: Option<usize>,
+) -> Result<Option<EmeGratingCoupling>, String> {
+    let Some((subgrid_index, num_reps, unit_cell_owned)) = find_periodic_unit_cell(&data.tree, target_subgrid) else {
+        return Ok(None);
+    };
+    let unit_length_m = sum_node_lengths(&unit_cell_owned);
+    if !(unit_length_m > 0.0 && unit_length_m.is_finite()) {
+        return Ok(None);
+    }
+
+    let if_map = build_cached_interface_map(data, None)?;
+    let (cell_blk, first_u, first_k, last_u, last_k) =
+        eval_cascade_node(&unit_cell_owned, &data.unique_slices, &if_map, None, None, None)?;
+    let Some(s_wrap) = if_map.get(&(last_u, first_u, last_k, first_k)) else {
+        return Ok(None);
+    };
+    let step = redheffer_star(&cell_blk, s_wrap)?;
+    let (in_stopband, kappa_eme_m_inv, bloch_decay_m_inv, unit_cell_r_mag, unit_cell_t_mag) =
+        extract_floquet_kappa_from_block(&step, unit_length_m);
+
+    // Compute 1D scalar effective-index TMM unit-cell kappa & interface Fresnel comparison when 2 alternating slices exist
+    let mut cell_segs = Vec::new();
+    collect_node_leaf_segments(&unit_cell_owned, &mut cell_segs);
+    let mut distinct_slices = Vec::new();
+    for &(u, _) in &cell_segs {
+        if !distinct_slices.contains(&u) {
+            distinct_slices.push(u);
+        }
+    }
+    let neff_slices_re: Vec<f64> =
+        distinct_slices.iter().filter_map(|&u| data.unique_slices.get(u)?.neff_fwd.first().map(|n| n[0])).collect();
+
+    let (kappa_eff_index_m_inv, step_r_eff_index) = if cell_segs.len() == 2 && cell_segs[0].0 != cell_segs[1].0 {
+        let (u_a, l_a) = cell_segs[0];
+        let (u_b, l_b) = cell_segs[1];
+        let n_a = data.unique_slices.get(u_a).and_then(|s| s.neff_fwd.first()).map_or(0.0, |n| n[0].abs());
+        let n_b = data.unique_slices.get(u_b).and_then(|s| s.neff_fwd.first()).map_or(0.0, |n| n[0].abs());
+        let k0 = 2.0 * PI * data.freq_hz / C0;
+        if n_a > 0.0 && n_b > 0.0 {
+            let r_fres = (n_a - n_b) / (n_a + n_b);
+            let t_fres = (1.0 - r_fres * r_fres).max(0.0).sqrt();
+            let s_ab = ScatterBlock {
+                n_left: 1,
+                n_right: 1,
+                s: vec![vec![c(r_fres, 0.0), c(t_fres, 0.0)], vec![c(t_fres, 0.0), c(-r_fres, 0.0)]],
+            };
+            let s_ba = ScatterBlock {
+                n_left: 1,
+                n_right: 1,
+                s: vec![vec![c(-r_fres, 0.0), c(t_fres, 0.0)], vec![c(t_fres, 0.0), c(r_fres, 0.0)]],
+            };
+            let pa = propagation_block(&[[k0 * n_a, 0.0]], &[[k0 * n_a, 0.0]], 1, l_a);
+            let pb = propagation_block(&[[k0 * n_b, 0.0]], &[[k0 * n_b, 0.0]], 1, l_b);
+            let uc_1d = redheffer_star(&redheffer_star(&pa, &s_ab)?, &pb)?;
+            let step_1d = redheffer_star(&uc_1d, &s_ba)?;
+            let (_, k_eff, ..) = extract_floquet_kappa_from_block(&step_1d, unit_length_m);
+            (k_eff, r_fres.abs())
+        } else {
+            (0.0, 0.0)
+        }
+    } else if neff_slices_re.len() == 2 {
+        let (n_a, n_b) = (neff_slices_re[0].abs(), neff_slices_re[1].abs());
+        let r_fres = if n_a + n_b > 0.0 { ((n_a - n_b) / (n_a + n_b)).abs() } else { 0.0 };
+        (2.0 * r_fres / unit_length_m, r_fres)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let if_couplings = eme_interface_couplings(data);
+    let mut step_r_sum = 0.0_f64;
+    let mut step_r_cnt = 0usize;
+    for win in cell_segs.windows(2) {
+        if win[0].0 != win[1].0 {
+            if let Some(ic) = if_couplings.iter().find(|ic| ic.left_slice == win[0].0 && ic.right_slice == win[1].0) {
+                step_r_sum += ic.step_r_eme;
+                step_r_cnt += 1;
+            }
+        }
+    }
+    if last_u != first_u {
+        if let Some(ic) = if_couplings.iter().find(|ic| ic.left_slice == last_u && ic.right_slice == first_u) {
+            step_r_sum += ic.step_r_eme;
+            step_r_cnt += 1;
+        }
+    }
+    let step_r_eme = if step_r_cnt > 0 { step_r_sum / (step_r_cnt as f64) } else { 0.5 * unit_cell_r_mag };
+    let kappa_ratio = if kappa_eff_index_m_inv > 1e-12 { kappa_eme_m_inv / kappa_eff_index_m_inv } else { 1.0 };
+    let total_length_m = (num_reps as f64) * unit_length_m;
+    let kappa_l = kappa_eme_m_inv * total_length_m;
+    let bragg_r_cmt = kappa_l.tanh().powi(2);
+
+    let eme_reflection_nominal = evaluate_eme_terminal_s(data, None, None, None)
+        .ok()
+        .and_then(|s| s.first().and_then(|r| r.first()).map(|z| z.norm_sqr()))
+        .unwrap_or(0.0);
+
+    Ok(Some(EmeGratingCoupling {
+        subgrid_index,
+        num_reps,
+        unit_length_m,
+        total_length_m,
+        in_stopband,
+        kappa_eme_m_inv,
+        kappa_eff_index_m_inv,
+        kappa_ratio,
+        kappa_l,
+        bloch_decay_m_inv,
+        unit_cell_r_mag,
+        unit_cell_t_mag,
+        step_r_eme,
+        step_r_eff_index,
+        bragg_r_cmt,
+        eme_reflection_nominal,
+        neff_slices_re,
+    }))
+}
+
+/// Extracts Floquet–Bloch attenuation & exact coupled-mode `kappa` from a 1-period fundamental-mode block:
+/// `|Tr(M_uc)/2| = cosh(gamma_B Lambda)` in stopbands, `cos(k_B Lambda)` in passbands, and
+/// `kappa = (|r11 / t21| / Lambda) / (sinhc(theta))`.
+fn extract_floquet_kappa_from_block(step: &ScatterBlock, unit_length_m: f64) -> (bool, f64, f64, f64, f64) {
+    let n_l = step.n_left;
+    if n_l == 0 || step.n_right == 0 || unit_length_m <= 0.0 {
+        return (false, 0.0, 0.0, 0.0, 0.0);
+    }
+    let r11 = step.s[0][0];
+    let t12 = step.s[0][n_l];
+    let t21 = step.s[n_l][0];
+    let r22 = step.s[n_l][n_l];
+    let r_mag = r11.norm();
+    let t_mag = t21.norm();
+    let t_prod = t12 * t21;
+    if t_prod.norm() <= 1e-30 || t_mag <= 1e-30 {
+        return (false, 0.0, 0.0, r_mag, t_mag);
+    }
+    let mut t_geom = t_prod.sqrt();
+    if (t_geom * t21.conj()).re < 0.0 {
+        t_geom = -t_geom;
+    }
+    let tau = (c(1.0, 0.0) + t_prod - r11 * r22) / (c(2.0, 0.0) * t_geom);
+    let tau_abs = tau.re.abs();
+    let r_over_t = (r11 / t21).norm();
+    if tau_abs >= 1.0 {
+        let theta = tau_abs.acosh();
+        let sinhc = if theta < 1e-5 { 1.0 + (theta * theta) / 6.0 } else { theta.sinh() / theta };
+        let kappa = (r_over_t / sinhc) / unit_length_m;
+        (true, kappa, theta / unit_length_m, r_mag, t_mag)
+    } else {
+        let theta = tau_abs.clamp(0.0, 1.0).acos();
+        let sinc = if theta < 1e-5 { 1.0 - (theta * theta) / 6.0 } else { theta.sin() / theta };
+        let kappa = if sinc.abs() > 1e-12 { (r_over_t / sinc) / unit_length_m } else { r_over_t / unit_length_m };
+        (false, kappa, 0.0, r_mag, t_mag)
+    }
+}
+
+fn find_periodic_unit_cell(
+    node: &EmeCascadeNode,
+    target_subgrid: Option<usize>,
+) -> Option<(usize, usize, EmeCascadeNode)> {
+    if let Some(res) = find_explicit_periodic_node(node, target_subgrid) {
+        return Some(res);
+    }
+    if target_subgrid.is_some() {
+        return None;
+    }
+    // Fallback for gratings specified as an Explicit alternating sequence `[A, B, A, B, ...]` (>= 2 periods)
+    let mut segs: Vec<EmeCascadeNode> = Vec::new();
+    flatten_segment_nodes(node, &mut segs);
+    if segs.len() < 4 {
+        return None;
+    }
+    let mut best: Option<(usize, usize, usize)> = None; // (start_idx, n_reps, end_idx)
+    let mut i = 0usize;
+    while i + 3 < segs.len() {
+        let (u0, l0) = seg_slice_len(&segs[i])?;
+        let (u1, l1) = seg_slice_len(&segs[i + 1])?;
+        let tol = 1e-9 * (l0 + l1).max(1e-12);
+        if u0 == u1 {
+            i += 1;
+            continue;
+        }
+        let mut reps = 1usize;
+        let mut j = i + 2;
+        while j + 1 < segs.len() {
+            let (ua, la) = seg_slice_len(&segs[j])?;
+            let (ub, lb) = seg_slice_len(&segs[j + 1])?;
+            if ua == u0 && ub == u1 && (la - l0).abs() <= tol && (lb - l1).abs() <= tol {
+                reps += 1;
+                j += 2;
+            } else {
+                break;
+            }
+        }
+        if reps >= 2 && best.is_none_or(|(_, br, _)| reps > br) {
+            best = Some((i, reps, j));
+        }
+        i = if reps >= 2 { j } else { i + 1 };
+    }
+    let (start, reps, _) = best?;
+    let unit = EmeCascadeNode::Composite { children: vec![segs[start].clone(), segs[start + 1].clone()] };
+    Some((0, reps, unit))
+}
+
+fn find_explicit_periodic_node(
+    node: &EmeCascadeNode,
+    target_subgrid: Option<usize>,
+) -> Option<(usize, usize, EmeCascadeNode)> {
+    match node {
+        EmeCascadeNode::Segment { .. } => None,
+        EmeCascadeNode::Periodic { subgrid_index, unit_cell, num_reps } => {
+            if target_subgrid.is_none_or(|t| t == *subgrid_index) {
+                Some((*subgrid_index, *num_reps, (**unit_cell).clone()))
+            } else {
+                find_explicit_periodic_node(unit_cell, target_subgrid)
+            }
+        }
+        EmeCascadeNode::Composite { children } => {
+            children.iter().find_map(|c_node| find_explicit_periodic_node(c_node, target_subgrid))
+        }
+    }
+}
+
+fn flatten_segment_nodes(node: &EmeCascadeNode, out: &mut Vec<EmeCascadeNode>) {
+    match node {
+        EmeCascadeNode::Segment { .. } => out.push(node.clone()),
+        EmeCascadeNode::Composite { children } => {
+            for ch in children {
+                flatten_segment_nodes(ch, out);
+            }
+        }
+        EmeCascadeNode::Periodic { unit_cell, num_reps, .. } => {
+            for _ in 0..(*num_reps).min(8) {
+                flatten_segment_nodes(unit_cell, out);
+            }
+        }
+    }
+}
+
+#[inline]
+fn seg_slice_len(node: &EmeCascadeNode) -> Option<(usize, f64)> {
+    match node {
+        EmeCascadeNode::Segment { unique_slice, length_m, .. } => Some((*unique_slice, *length_m)),
+        _ => None,
+    }
+}
+
+fn sum_node_lengths(node: &EmeCascadeNode) -> f64 {
+    match node {
+        EmeCascadeNode::Segment { length_m, .. } => *length_m,
+        EmeCascadeNode::Composite { children } => children.iter().map(sum_node_lengths).sum(),
+        EmeCascadeNode::Periodic { unit_cell, num_reps, .. } => sum_node_lengths(unit_cell) * (*num_reps as f64),
+    }
+}
+
+fn collect_node_leaf_segments(node: &EmeCascadeNode, out: &mut Vec<(usize, f64)>) {
+    match node {
+        EmeCascadeNode::Segment { unique_slice, length_m, .. } => out.push((*unique_slice, *length_m)),
+        EmeCascadeNode::Composite { children } => {
+            for ch in children {
+                collect_node_leaf_segments(ch, out);
+            }
+        }
+        EmeCascadeNode::Periodic { unit_cell, .. } => collect_node_leaf_segments(unit_cell, out),
     }
 }
 
@@ -5126,6 +6553,14 @@ pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Resu
             scalars.push((format!("slice_{}_neff1_im", u_idx + 1), Scalar::Num(nf0.im)));
         }
     }
+    let grating_coupling = eme_grating_coupling(&cascade.data).ok().flatten();
+    if let Some(ref gc) = grating_coupling {
+        scalars.push(("grating_kappa_m_inv".into(), Scalar::Num(gc.kappa_eme_m_inv)));
+        scalars.push(("grating_kappa_eff_index_m_inv".into(), Scalar::Num(gc.kappa_eff_index_m_inv)));
+        scalars.push(("grating_kappa_ratio".into(), Scalar::Num(gc.kappa_ratio)));
+        scalars.push(("grating_kappa_L".into(), Scalar::Num(gc.kappa_l)));
+        scalars.push(("grating_bragg_R_cmt".into(), Scalar::Num(gc.bragg_r_cmt)));
+    }
     scalars.push(crate::optical::mode_frame(&asm.problem).scalar());
     scalars.push(driven_data.scalar());
 
@@ -5137,6 +6572,48 @@ pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Resu
         p_count,
         passivity_max_sv
     )];
+    for (u_idx, sm) in cascade.slice_modes.iter().enumerate() {
+        for mc in &sm.mode_info {
+            log.push(format!(
+                "slice {} mode {}: neff = {:.6}{:+.6}j, {} (te={:.3}, long={:.3}, core={:.3}, {})",
+                u_idx + 1,
+                mc.mode_index,
+                mc.neff_re,
+                mc.neff_im,
+                mc.polarization,
+                mc.te_fraction,
+                mc.long_fraction,
+                mc.core_fraction,
+                mc.confinement
+            ));
+        }
+    }
+    for ic in eme_interface_couplings(&cascade.data) {
+        log.push(format!(
+            "interface {}->{}: neff = {:.6}->{:.6}, step |S11| = {:.4e} vs 1D Fresnel {:.4e} (ratio = {:.4})",
+            ic.left_slice + 1,
+            ic.right_slice + 1,
+            ic.neff_left_re,
+            ic.neff_right_re,
+            ic.step_r_eme,
+            ic.step_r_eff_index,
+            ic.overlap_to_fresnel_ratio
+        ));
+    }
+    if let Some(gc) = grating_coupling {
+        log.push(format!(
+            "grating coupled-mode ({} periods, Lambda = {:.4e} m, stopband = {}): kappa_EME = {:.2} m^-1 vs kappa_eff_index = {:.2} m^-1 (ratio = {:.4}), kappa*L = {:.4}, R_CMT_Bragg = {:.6}, R_EME = {:.6}",
+            gc.num_reps,
+            gc.unit_length_m,
+            gc.in_stopband,
+            gc.kappa_eme_m_inv,
+            gc.kappa_eff_index_m_inv,
+            gc.kappa_ratio,
+            gc.kappa_l,
+            gc.bragg_r_cmt,
+            gc.eme_reflection_nominal
+        ));
+    }
     for w in conv_rep.warning_messages {
         log.push(format!("network warning: {w}"));
     }
@@ -5473,4 +6950,167 @@ pub fn solve_eme(mesh: &Mesh, problem: &Problem) -> Result<SolveResult, String> 
     let mut res = eme_fields(mesh, &asm, &cascade)?;
     res.seconds = t0.elapsed().as_secs_f64();
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect_tri_mesh_with_split(
+        x_splits: &[f64],
+        z_splits: &[f64],
+        core_bounds: Option<[f64; 4]>,
+        flip_diag: bool,
+    ) -> SimplexMesh {
+        let nx = x_splits.len() - 1;
+        let nz = z_splits.len() - 1;
+        let stride = nx + 1;
+        let mut pts = Vec::with_capacity(2 * (nx + 1) * (nz + 1));
+        for &z in z_splits {
+            for &x in x_splits {
+                pts.push(x);
+                pts.push(z);
+            }
+        }
+        let vid = |ix: usize, iz: usize| -> u32 { (iz * stride + ix) as u32 };
+        let mut cells = Vec::new();
+        let mut cell_labels = Vec::new();
+        for iz in 0..nz {
+            let zc = 0.5 * (z_splits[iz] + z_splits[iz + 1]);
+            for ix in 0..nx {
+                let xc = 0.5 * (x_splits[ix] + x_splits[ix + 1]);
+                let dom = match core_bounds {
+                    Some([x0, x1, z0, z1]) if xc > x0 && xc < x1 && zc > z0 && zc < z1 => 2,
+                    _ => 1,
+                };
+                let (v00, v10, v11, v01) = (vid(ix, iz), vid(ix + 1, iz), vid(ix + 1, iz + 1), vid(ix, iz + 1));
+                if flip_diag {
+                    cells.extend_from_slice(&[v00, v10, v01, v10, v11, v01]);
+                } else {
+                    cells.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+                }
+                cell_labels.push(dom);
+                cell_labels.push(dom);
+            }
+        }
+        let mut facets = Vec::new();
+        let mut facet_labels = Vec::new();
+        for iz in 0..nz {
+            facets.extend_from_slice(&[vid(0, iz), vid(0, iz + 1), vid(nx, iz), vid(nx, iz + 1)]);
+            facet_labels.extend_from_slice(&[1, 2]);
+        }
+        for ix in 0..nx {
+            facets.extend_from_slice(&[vid(ix, 0), vid(ix + 1, 0), vid(ix, nz), vid(ix + 1, nz)]);
+            facet_labels.extend_from_slice(&[3, 4]);
+        }
+        SimplexMesh::new(2, pts, cells, cell_labels, facets, facet_labels)
+    }
+
+    #[test]
+    fn d1_2_canonical_skeleton_collapses_collinear_splits_and_distinguishes_width_change() {
+        let freq = C0 / 1.55e-6;
+        let mut p = Problem::new(Study::Modes { freq, n_target: 2.0, evanescent: false, n_modes: 1 }, 1);
+        p.materials.set(1, "eps_r", 2.1);
+        p.materials.set(2, "eps_r", 12.0);
+        let eo_pe = BTreeMap::new();
+
+        let m_a = rect_tri_mesh_with_split(
+            &[-2.0e-6, -0.5e-6, 0.5e-6, 2.0e-6],
+            &[-1.0e-6, -0.15e-6, 0.15e-6, 1.0e-6],
+            Some([-0.5e-6, 0.5e-6, -0.15e-6, 0.15e-6]),
+            false,
+        );
+        let m_b = rect_tri_mesh_with_split(
+            &[-2.0e-6, -1.2e-6, -0.5e-6, -0.1e-6, 0.25e-6, 0.5e-6, 1.3e-6, 2.0e-6],
+            &[-1.0e-6, -0.4e-6, -0.15e-6, 0.02e-6, 0.15e-6, 0.6e-6, 1.0e-6],
+            Some([-0.5e-6, 0.5e-6, -0.15e-6, 0.15e-6]),
+            true,
+        );
+        let m_wider = rect_tri_mesh_with_split(
+            &[-2.0e-6, -0.55e-6, 0.55e-6, 2.0e-6],
+            &[-1.0e-6, -0.15e-6, 0.15e-6, 1.0e-6],
+            Some([-0.55e-6, 0.55e-6, -0.15e-6, 0.15e-6]),
+            false,
+        );
+
+        let ia = build_slice_canonical_info(&m_a, &p, freq, None, &eo_pe, &[], &[], &[], None).unwrap();
+        let ib = build_slice_canonical_info(&m_b, &p, freq, None, &eo_pe, &[], &[], &[], None).unwrap();
+        let iw = build_slice_canonical_info(&m_wider, &p, freq, None, &eo_pe, &[], &[], &[], None).unwrap();
+
+        assert_eq!(ia.skeleton.as_ref().unwrap().segments.len(), 8);
+        assert_eq!(ib.skeleton.as_ref().unwrap().segments.len(), 8);
+        assert_eq!(ia.blake3_hash, ib.blake3_hash);
+        assert!(slices_physically_equivalent(&m_a, &ia, &m_b, &ib));
+        assert!(!slices_physically_equivalent(&m_a, &ia, &m_wider, &iw));
+    }
+
+    #[test]
+    fn d1_4_lagrange_peak_refinement_recovers_exact_vertex() {
+        let xs = [0.0_f64, 1.0, 2.0, 3.0, 4.0];
+        let x_star = 1.73_f64;
+        let rep = EmeSweepReport {
+            mode: "length".into(),
+            target_index: 0,
+            freq_hz: 1.93e14,
+            ports: vec!["p1_m1".into(), "p2_m1".into()],
+            port_z0_ohm: vec![50.0, 50.0],
+            points: xs
+                .iter()
+                .map(|&x| {
+                    let p2 = 0.95 - 0.12 * (x - x_star).powi(2);
+                    EmeSweepPoint {
+                        parameter: x,
+                        s_matrix: Vec::new(),
+                        power_from_port0: vec![1.0 - p2, p2],
+                        passivity_max_sigma: 1.0,
+                        reciprocity_rel_err: 0.0,
+                    }
+                })
+                .collect(),
+            elapsed_s: 0.0,
+            peaks: None,
+            grating_coupling: None,
+        };
+        let peaks = compute_eme_sweep_peaks(&rep);
+        let gmax = peaks[1].global_max.as_ref().expect("port 1 max");
+        assert!((gmax.refined_parameter - x_star).abs() < 1e-12);
+        assert!((gmax.refined_value - 0.95).abs() < 1e-12);
+    }
+
+    #[test]
+    fn d2_1_floquet_kappa_matches_quarter_wave_bragg_exact() {
+        let (n_a, n_b, lam) = (2.2_f64, 1.5_f64, 1.55e-6_f64);
+        let l_a = lam / (4.0 * n_a);
+        let l_b = lam / (4.0 * n_b);
+        let period = l_a + l_b;
+        let k0 = 2.0 * PI / lam;
+        let r = (n_a - n_b) / (n_a + n_b);
+        let t = (1.0 - r * r).sqrt();
+        let s_ab =
+            ScatterBlock { n_left: 1, n_right: 1, s: vec![vec![c(r, 0.0), c(t, 0.0)], vec![c(t, 0.0), c(-r, 0.0)]] };
+        let s_ba =
+            ScatterBlock { n_left: 1, n_right: 1, s: vec![vec![c(-r, 0.0), c(t, 0.0)], vec![c(t, 0.0), c(r, 0.0)]] };
+        let pa = propagation_block(&[[k0 * n_a, 0.0]], &[[k0 * n_a, 0.0]], 1, l_a);
+        let pb = propagation_block(&[[k0 * n_b, 0.0]], &[[k0 * n_b, 0.0]], 1, l_b);
+        let step = redheffer_star(&redheffer_star(&redheffer_star(&pa, &s_ab).unwrap(), &pb).unwrap(), &s_ba).unwrap();
+        let (stop, kappa, gamma_b, ..) = extract_floquet_kappa_from_block(&step, period);
+        let kappa_exact = (n_a / n_b).ln() / period;
+        assert!(stop);
+        assert!((kappa - kappa_exact).abs() / kappa_exact < 1e-10);
+        assert!((gamma_b - kappa_exact).abs() / kappa_exact < 1e-10);
+    }
+
+    #[test]
+    fn c1_1_validate_bend_mesh_and_metric_sanity() {
+        let m = rect_tri_mesh_with_split(&[-1.0e-6, 1.0e-6], &[-0.5e-6, 0.5e-6], None, false);
+        assert!(validate_bend_mesh_2d(&m, 5.0e-6).is_ok());
+        assert!(validate_bend_mesh_2d(&m, 0.5e-6).is_err());
+        let id = [
+            [c(2.0, 0.0), c(0.0, 0.0), c(0.0, 0.0)],
+            [c(0.0, 0.0), c(2.0, 0.0), c(0.0, 0.0)],
+            [c(0.0, 0.0), c(0.0, 0.0), c(2.0, 0.0)],
+        ];
+        let bt = apply_bend_metric_wafer(&id, 1.25);
+        assert!((bt[0][0].re - 2.5).abs() < 1e-12 && (bt[1][1].re - 1.6).abs() < 1e-12);
+    }
 }

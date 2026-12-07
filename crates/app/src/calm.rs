@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 
 /// Which secondary panel floats beside the primary drawer in the 2B layered pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub enum SubCard {
     Sweep,
     Guardrails,
@@ -125,6 +126,7 @@ pub struct Guardrail {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum RailIcon {
     Overview,
     Geom,
@@ -622,104 +624,228 @@ pub fn unpark_all_regions(app: &mut App, w: &mut OpenWf) {
 }
 
 /// Draws a crisp vector icon for the 5-stage navigation rail (zero emoji glyphs).
+#[allow(dead_code)]
 pub fn paint_rail_icon(ui: &egui::Ui, c: Pos2, kind: RailIcon, color: Color32) {
-    let p = ui.painter();
-    let s = Stroke::new(1.5, color);
-    match kind {
-        RailIcon::Overview => {
-            // 2x2 rounded square dashboard glyph
-            for (dx, dy) in [(-4.0, -4.0), (1.0, -4.0), (-4.0, 1.0), (1.0, 1.0)] {
-                let r = egui::Rect::from_min_size(c + Vec2::new(dx, dy), Vec2::splat(3.5));
-                p.rect_stroke(r, 1.0, s, egui::StrokeKind::Middle);
+    use crate::icons::{paint_icon, Icon};
+    let icon = match kind {
+        RailIcon::Overview => Icon::Overview,
+        RailIcon::Geom => Icon::Geom,
+        RailIcon::Physics => Icon::Physics,
+        RailIcon::Study => Icon::Study,
+        RailIcon::Results => Icon::Results,
+        RailIcon::ThemeDark => Icon::ThemeDark,
+        RailIcon::ThemeLight => Icon::ThemeLight,
+        RailIcon::Guardrail => Icon::Guardrail,
+    };
+    paint_icon(ui, c, 13.5, icon, color);
+}
+
+/// Shared Decision Ledger & Model Overview body rendered inside Sidebar 3 `StageBay` (or legacy Overview card).
+pub fn render_overview_body(
+    ui: &mut egui::Ui,
+    readiness: &ModelReadiness,
+    allow_actions: bool,
+    open_guardrails_in_bay: &mut bool,
+    jump_tab: &mut Option<Tab>,
+    dismiss: &mut bool,
+    show_hide_btn: bool,
+) {
+    let ctx = ui.ctx().clone();
+    kit::kv_row(ui, "Study", &readiness.study_summary);
+    kit::kv_row(ui, "Mesh", &readiness.mesh_summary);
+    kit::kv_row(ui, "Consequence", &readiness.cost_summary);
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("DECISION LEDGER")
+            .size(11.0)
+            .strong()
+            .color(theme::muted(&ctx)),
+    );
+    ui.add_space(3.0);
+    for item in &readiness.items {
+        let row = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            kit::glyph(ui, item.state.glyph_state());
+            ui.label(
+                RichText::new(&item.label)
+                    .size(12.5)
+                    .color(theme::text(&ctx)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&item.detail)
+                            .size(11.5)
+                            .color(theme::muted(&ctx)),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+        let hit = ui
+            .interact(
+                row.response.rect,
+                ui.make_persistent_id(("ov_row", &item.label)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Jump to {}", item.stage.name()));
+        if hit.has_focus() {
+            kit::paint_dual_focus_ring(ui, row.response.rect, 6.0);
+        }
+        if hit.clicked() {
+            *jump_tab = Some(item.stage);
+        }
+    }
+    if allow_actions {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if show_hide_btn && kit::ghost(ui, "Hide Overview").clicked() {
+                *dismiss = true;
             }
-        }
-        RailIcon::Geom => {
-            // Isometric layer slab / box outline
-            let pts = vec![
-                c + Vec2::new(0.0, -6.5),
-                c + Vec2::new(6.0, -3.0),
-                c + Vec2::new(6.0, 3.5),
-                c + Vec2::new(0.0, 6.5),
-                c + Vec2::new(-6.0, 3.5),
-                c + Vec2::new(-6.0, -3.0),
-                c + Vec2::new(0.0, -6.5),
-            ];
-            p.add(egui::Shape::line(pts, s));
-            p.line_segment([c + Vec2::new(-6.0, -3.0), c], s);
-            p.line_segment([c + Vec2::new(6.0, -3.0), c], s);
-            p.line_segment([c, c + Vec2::new(0.0, 6.5)], s);
-        }
-        RailIcon::Physics => {
-            // Field wave curve + node circle
-            let pts: Vec<Pos2> = (-6..=6)
-                .map(|i| {
-                    let t = i as f32 / 6.0;
-                    c + Vec2::new(i as f32, -(t * std::f32::consts::PI).sin() * 4.5)
-                })
-                .collect();
-            p.add(egui::Shape::line(pts, s));
-            p.circle_stroke(c + Vec2::new(-5.5, 0.0), 1.8, s);
-            p.circle_stroke(c + Vec2::new(5.5, 0.0), 1.8, s);
-        }
-        RailIcon::Study => {
-            // Play/compute slider lines with active node
-            p.line_segment([c + Vec2::new(-6.0, -3.5), c + Vec2::new(6.0, -3.5)], s);
-            p.line_segment([c + Vec2::new(-6.0, 0.0), c + Vec2::new(6.0, 0.0)], s);
-            p.line_segment([c + Vec2::new(-6.0, 3.5), c + Vec2::new(6.0, 3.5)], s);
-            p.circle_filled(c + Vec2::new(2.0, -3.5), 2.0, color);
-            p.circle_filled(c + Vec2::new(-2.5, 0.0), 2.0, color);
-            p.circle_filled(c + Vec2::new(3.0, 3.5), 2.0, color);
-        }
-        RailIcon::Results => {
-            // 3 ascending chart bars
-            p.rect_stroke(
-                egui::Rect::from_min_max(c + Vec2::new(-5.5, 1.0), c + Vec2::new(-2.5, 5.5)),
-                0.5,
-                s,
-                egui::StrokeKind::Middle,
-            );
-            p.rect_stroke(
-                egui::Rect::from_min_max(c + Vec2::new(-1.5, -2.5), c + Vec2::new(1.5, 5.5)),
-                0.5,
-                s,
-                egui::StrokeKind::Middle,
-            );
-            p.rect_stroke(
-                egui::Rect::from_min_max(c + Vec2::new(2.5, -5.5), c + Vec2::new(5.5, 5.5)),
-                0.5,
-                s,
-                egui::StrokeKind::Middle,
-            );
-        }
-        RailIcon::ThemeDark => {
-            // Crescent moon
-            p.circle_stroke(c, 5.5, s);
-            p.circle_filled(c + Vec2::new(2.2, -1.5), 3.0, color);
-        }
-        RailIcon::ThemeLight => {
-            // Sun circle + cardinal rays
-            p.circle_stroke(c, 3.2, s);
-            for (dx, dy) in [(0.0, -6.0), (0.0, 6.0), (-6.0, 0.0), (6.0, 0.0)] {
-                let dir = Vec2::new(dx, dy);
-                p.line_segment([c + dir * 0.72, c + dir], s);
-            }
-        }
-        RailIcon::Guardrail => {
-            // Triangle alert
-            let pts = vec![
-                c + Vec2::new(0.0, -5.5),
-                c + Vec2::new(5.5, 4.5),
-                c + Vec2::new(-5.5, 4.5),
-                c + Vec2::new(0.0, -5.5),
-            ];
-            p.add(egui::Shape::line(pts, s));
-            p.line_segment([c + Vec2::new(0.0, -2.0), c + Vec2::new(0.0, 1.2)], s);
-            p.circle_filled(c + Vec2::new(0.0, 2.8), 1.0, color);
-        }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::secondary_accent(ui, "Guardrails").clicked() {
+                    *open_guardrails_in_bay = true;
+                }
+            });
+        });
     }
 }
 
-/// Free-floating `fit-content` Overview card (Look 1B refined / Paper `F02`) rendered over the dark stage.
+/// Shared Guardrails list rendered inside Stage Bay (and legacy SubCard).
+pub fn render_guardrails_body(
+    ui: &mut egui::Ui,
+    guardrails: &[Guardrail],
+    locked: bool,
+) -> Option<GuardrailFix> {
+    let mut pending_fix = None;
+    if guardrails.is_empty() {
+        kit::status(ui, State::Done, "All solver & mesh guardrails clear.");
+    } else {
+        for g in guardrails {
+            let gtone = if g.severity == GuardrailSeverity::Blocking {
+                SectionTone::Blocking
+            } else {
+                SectionTone::Warning
+            };
+            let badge = if g.severity == GuardrailSeverity::Blocking {
+                "Blocking"
+            } else {
+                "Advisory"
+            };
+            kit::shaded_section(ui, gtone, g.id, Some(badge), |ui| {
+                ui.label(RichText::new(&g.title).strong().size(12.5));
+                ui.label(kit::muted(ui, &g.detail).size(12.0));
+                ui.add_space(4.0);
+                if !locked && kit::secondary_accent(ui, g.fix_label).clicked() {
+                    pending_fix = Some(g.fix);
+                }
+            });
+            ui.add_space(6.0);
+        }
+    }
+    pending_fix
+}
+
+/// Shared Mesh Convergence Check (GCI) body rendered inside Stage Bay (and legacy SubCard).
+pub fn render_convergence_body(ui: &mut egui::Ui, app: &mut App, locked: bool) -> bool {
+    let mut start_conv = false;
+    let active = app.active().unwrap_or_default();
+    let v = app.validated_of(&active);
+    kit::status(
+        ui,
+        crate::activity::validation_state(v.state),
+        crate::activity::validation_state(v.state).word(),
+    );
+    ui.label(kit::muted(ui, &v.reason).size(12.0));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("Finer ×");
+        crate::tabs::num_id(ui, "sub_conv_f", &mut app.conv_factor);
+        ui.label("Tol");
+        crate::tabs::num_id(ui, "sub_conv_tol", &mut app.conv_tol);
+    });
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut app.conv_grids, 2, "2 grids");
+        ui.selectable_value(&mut app.conv_grids, 3, "3 (GCI)");
+    });
+    ui.add_space(4.0);
+    let can =
+        app.job_kind != Some(crate::app::JobKind::Open) && v.state != Validation::NotAffordable;
+    if ui
+        .add_enabled(can && !locked, egui::Button::new("Run convergence check"))
+        .clicked()
+    {
+        start_conv = true;
+    }
+    start_conv
+}
+
+/// Shared Recent Runs & Compare body rendered inside Stage Bay (and legacy SubCard).
+pub fn render_run_compare_body(
+    ui: &mut egui::Ui,
+    app: &App,
+    runs: &[nyx_engine::facade::store::runs::RunRecord],
+    acts: &mut Vec<Act>,
+) -> bool {
+    let mut close = false;
+    let ctx = ui.ctx().clone();
+    let units = fmt::DisplayUnits::from_settings(
+        &app.shell.settings().length_unit,
+        &app.shell.settings().frequency_unit,
+    );
+    if runs.is_empty() {
+        ui.label(
+            kit::muted(
+                ui,
+                "No cached runs yet. Press Compute (F5) to create a baseline run.",
+            )
+            .size(12.5),
+        );
+    } else {
+        for r in runs.iter().rev().take(6) {
+            let ok = r.status == RunStatus::Ok;
+            let short = r.id.split('_').next().unwrap_or(&r.id);
+            let first_m = r
+                .metrics
+                .iter()
+                .find(|(k, _)| !matches!(k.as_str(), "dofs" | "n_solutions" | "seconds"))
+                .map(|(k, val)| {
+                    format!(
+                        "{}={}",
+                        fmt::key_label(k),
+                        fmt::metric_value_with(k, *val, units)
+                    )
+                })
+                .unwrap_or_default();
+            kit::card(ui, theme::raised(&ctx), theme::line(&ctx), 8, |ui| {
+                ui.horizontal(|ui| {
+                    kit::glyph(ui, if ok { State::Done } else { State::Failed });
+                    ui.label(kit::mono(format!("{short} · v{}", r.version)).size(12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ok && ui.small_button("View").clicked() {
+                            acts.push(Act::Field(r.id.clone()));
+                        }
+                    });
+                });
+                if !first_m.is_empty() {
+                    ui.label(kit::mono(first_m).size(11.5).color(theme::muted(&ctx)));
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if kit::ghost(ui, "Open Runs & Plots table").clicked() {
+            acts.push(Act::Sub(crate::shell::Sub::Runs));
+            close = true;
+        }
+    }
+    close
+}
+
+/// Free-floating `fit-content` Overview card (legacy fallback; primary v0.8 UI renders Overview inside Stage Bay).
+#[allow(dead_code)]
 pub fn render_overview_card(
     app: &mut App,
     ctx: &egui::Context,
@@ -896,69 +1022,18 @@ pub fn render_overview_card(
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            kit::kv_row(ui, "Study", &readiness.study_summary);
-                            kit::kv_row(ui, "Mesh", &readiness.mesh_summary);
-                            kit::kv_row(ui, "Consequence", &readiness.cost_summary);
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("DECISION LEDGER")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(theme::muted(ctx)),
+                            let mut open_g = false;
+                            render_overview_body(
+                                ui,
+                                readiness,
+                                app.error.is_none() && w.load_error.is_none(),
+                                &mut open_g,
+                                &mut jump_tab,
+                                &mut close,
+                                true,
                             );
-                            ui.add_space(3.0);
-                            for item in &readiness.items {
-                                let row = ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    kit::glyph(ui, item.state.glyph_state());
-                                    ui.label(
-                                        RichText::new(&item.label)
-                                            .size(12.5)
-                                            .color(theme::text(ctx)),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&item.detail)
-                                                        .size(11.5)
-                                                        .color(theme::muted(ctx)),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                });
-                                let hit = ui
-                                    .interact(
-                                        row.response.rect,
-                                        ui.make_persistent_id(("ov_row", &item.label)),
-                                        Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(format!("Jump to {}", item.stage.name()));
-                                if hit.clicked() {
-                                    jump_tab = Some(item.stage);
-                                }
-                            }
-                            if app.error.is_none() && w.load_error.is_none() {
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if kit::ghost(ui, "Hide Overview").clicked() {
-                                        close = true;
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if kit::secondary_accent(ui, "Guardrails").clicked() {
-                                                w.subcard = Some(SubCard::Guardrails);
-                                            }
-                                        },
-                                    );
-                                });
+                            if open_g {
+                                w.subcard = Some(SubCard::Guardrails);
                             }
                         });
                 });
@@ -994,6 +1069,7 @@ pub fn render_overview_card(
 }
 
 /// Renders the 2B detached floating sub-card next to the primary drawer (or tucked 34 px edge tab).
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_subcard(
     app: &mut App,
@@ -1042,36 +1118,80 @@ pub fn render_subcard(
                     let mut close_left = f32::INFINITY;
                     let hdr = egui::Frame::new()
                         .fill(pal.header_bg)
-                        .corner_radius(CornerRadius { nw: 13, ne: 13, sw: 0, se: 0 })
-                        .inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 8 })
+                        .corner_radius(CornerRadius {
+                            nw: 13,
+                            ne: 13,
+                            sw: 0,
+                            se: 0,
+                        })
+                        .inner_margin(Margin {
+                            left: 10,
+                            right: 10,
+                            top: 8,
+                            bottom: 8,
+                        })
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(RichText::new("⋮⋮").size(12.5).color(theme::muted(ctx)));
-                                ui.label(RichText::new(kind.title()).size(13.5).strong().color(pal.title_fg));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let cr = ui
-                                        .add(egui::Button::new(RichText::new("× Esc").size(11.5).color(theme::muted(ctx))).min_size(Vec2::new(42.0, 22.0)));
-                                    close_left = cr.rect.left();
-                                    if cr.clicked() {
-                                        close = true;
-                                    }
-                                });
+                                ui.label(
+                                    RichText::new(kind.title())
+                                        .size(13.5)
+                                        .strong()
+                                        .color(pal.title_fg),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let cr = ui.add(
+                                            egui::Button::new(
+                                                RichText::new("× Esc")
+                                                    .size(11.5)
+                                                    .color(theme::muted(ctx)),
+                                            )
+                                            .min_size(Vec2::new(42.0, 22.0)),
+                                        );
+                                        close_left = cr.rect.left();
+                                        if cr.clicked() {
+                                            close = true;
+                                        }
+                                    },
+                                );
                             });
                         });
                     let hr = hdr.response.rect;
                     ui.painter().rect_filled(
                         egui::Rect::from_min_max(hr.min, egui::pos2(hr.left() + 3.5, hr.bottom())),
-                        CornerRadius { nw: 12, sw: 0, ne: 0, se: 0 },
+                        CornerRadius {
+                            nw: 12,
+                            sw: 0,
+                            ne: 0,
+                            se: 0,
+                        },
                         pal.bar,
                     );
-                    ui.painter().line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, pal.outline));
-                    let hdr_drag_rect = egui::Rect::from_min_max(hr.min, egui::pos2((close_left - 4.0).min(hr.right()).max(hr.left() + 40.0), hr.bottom()));
+                    ui.painter().line_segment(
+                        [hr.left_bottom(), hr.right_bottom()],
+                        Stroke::new(1.0, pal.outline),
+                    );
+                    let hdr_drag_rect = egui::Rect::from_min_max(
+                        hr.min,
+                        egui::pos2(
+                            (close_left - 4.0).min(hr.right()).max(hr.left() + 40.0),
+                            hr.bottom(),
+                        ),
+                    );
                     let hdr_hit = ui
-                        .interact(hdr_drag_rect, Id::unique(("subcard_hdr_drag", &w.id)), Sense::click_and_drag())
+                        .interact(
+                            hdr_drag_rect,
+                            Id::unique(("subcard_hdr_drag", &w.id)),
+                            Sense::click_and_drag(),
+                        )
                         .on_hover_cursor(egui::CursorIcon::Grab)
-                        .on_hover_text("Drag to move · double-click to re-dock · right-click for menu");
+                        .on_hover_text(
+                            "Drag to move · double-click to re-dock · right-click for menu",
+                        );
                     if hdr_hit.double_clicked() {
                         reset_pos = true;
                     }
@@ -1088,7 +1208,8 @@ pub fn render_subcard(
                     if hdr_hit.dragged() {
                         let next = pos + hdr_hit.drag_delta();
                         w.subcard_pos = Some(Pos2::new(
-                            next.x.clamp(66.0, (screen.right() - card_w - 10.0).max(66.0)),
+                            next.x
+                                .clamp(66.0, (screen.right() - card_w - 10.0).max(66.0)),
                             next.y.clamp(44.0, (screen.bottom() - 120.0).max(44.0)),
                         ));
                     }
@@ -1098,97 +1219,30 @@ pub fn render_subcard(
                         .max_height((max_h - 54.0).max(160.0))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                match kind {
-                                    SubCard::Sweep => {
-                                        ui.add_enabled_ui(!locked, |ui| {
-                                            app.sweep_section(ui, w, acts);
-                                        });
-                                    }
-                                    SubCard::Guardrails => {
-                                        if guardrails.is_empty() {
-                                            kit::status(ui, State::Done, "All solver & mesh guardrails clear.");
-                                        } else {
-                                            for g in guardrails {
-                                                let gtone = if g.severity == GuardrailSeverity::Blocking {
-                                                    SectionTone::Blocking
-                                                } else {
-                                                    SectionTone::Warning
-                                                };
-                                                let badge = if g.severity == GuardrailSeverity::Blocking { "Blocking" } else { "Advisory" };
-                                                kit::shaded_section(ui, gtone, g.id, Some(badge), |ui| {
-                                                    ui.label(RichText::new(&g.title).strong().size(12.5));
-                                                    ui.label(kit::muted(ui, &g.detail).size(12.0));
-                                                    ui.add_space(4.0);
-                                                    if !locked && kit::secondary_accent(ui, g.fix_label).clicked() {
-                                                        pending_fix = Some(g.fix);
-                                                    }
-                                                });
-                                                ui.add_space(6.0);
-                                            }
+                            egui::Frame::new()
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    match kind {
+                                        SubCard::Sweep => {
+                                            ui.add_enabled_ui(!locked, |ui| {
+                                                app.sweep_section(ui, w, acts);
+                                            });
                                         }
-                                    }
-                                    SubCard::Convergence => {
-                                        let active = app.active().unwrap_or_default();
-                                        let v = app.validated_of(&active);
-                                        kit::status(ui, crate::activity::validation_state(v.state), crate::activity::validation_state(v.state).word());
-                                        ui.label(kit::muted(ui, &v.reason).size(12.0));
-                                        ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Finer ×");
-                                            crate::tabs::num_id(ui, "sub_conv_f", &mut app.conv_factor);
-                                            ui.label("Tol");
-                                            crate::tabs::num_id(ui, "sub_conv_tol", &mut app.conv_tol);
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.selectable_value(&mut app.conv_grids, 2, "2 grids");
-                                            ui.selectable_value(&mut app.conv_grids, 3, "3 (GCI)");
-                                        });
-                                        ui.add_space(4.0);
-                                        let can = app.job_kind != Some(crate::app::JobKind::Open) && v.state != Validation::NotAffordable;
-                                        if ui.add_enabled(can && !locked, egui::Button::new("Run convergence check")).clicked() {
-                                            start_conv = true;
+                                        SubCard::Guardrails => {
+                                            pending_fix =
+                                                render_guardrails_body(ui, guardrails, locked);
                                         }
-                                    }
-                                    SubCard::RunCompare => {
-                                        let units = fmt::DisplayUnits::from_settings(&app.shell.settings().length_unit, &app.shell.settings().frequency_unit);
-                                        if w.runs.is_empty() {
-                                            ui.label(kit::muted(ui, "No cached runs yet. Press Compute (F5) to create a baseline run.").size(12.5));
-                                        } else {
-                                            for r in w.runs.iter().rev().take(6) {
-                                                let ok = r.status == RunStatus::Ok;
-                                                let short = r.id.split('_').next().unwrap_or(&r.id);
-                                                let first_m = r
-                                                    .metrics
-                                                    .iter()
-                                                    .find(|(k, _)| !matches!(k.as_str(), "dofs" | "n_solutions" | "seconds"))
-                                                    .map(|(k, val)| format!("{}={}", fmt::key_label(k), fmt::metric_value_with(k, *val, units)))
-                                                    .unwrap_or_default();
-                                                kit::card(ui, theme::raised(ctx), theme::line(ctx), 8, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        kit::glyph(ui, if ok { State::Done } else { State::Failed });
-                                                        ui.label(kit::mono(format!("{short} · v{}", r.version)).size(12.0));
-                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                            if ok && ui.small_button("View").clicked() {
-                                                                acts.push(Act::Field(r.id.clone()));
-                                                            }
-                                                        });
-                                                    });
-                                                    if !first_m.is_empty() {
-                                                        ui.label(kit::mono(first_m).size(11.5).color(theme::muted(ctx)));
-                                                    }
-                                                });
-                                                ui.add_space(4.0);
-                                            }
-                                            if kit::ghost(ui, "Open Runs & Plots table").clicked() {
-                                                acts.push(Act::Sub(crate::shell::Sub::Runs));
+                                        SubCard::Convergence => {
+                                            start_conv = render_convergence_body(ui, app, locked);
+                                        }
+                                        SubCard::RunCompare => {
+                                            if render_run_compare_body(ui, app, &w.runs, acts) {
                                                 close = true;
                                             }
                                         }
                                     }
-                                }
-                            });
+                                });
                         });
                 });
         });
@@ -1335,6 +1389,29 @@ pub fn render_viewport_hud(
         }
     }
 
+    let active_clip_label = if is_3d && (app.slice_hud_open || clip_active_now) {
+        let (ax, off) = if app.show_results {
+            app.current
+                .and_then(|i| app.results.get(i))
+                .map_or((None, 0.5), |rv| (rv.clip_axis, rv.clip_offset))
+        } else {
+            (app.mesh_clip_axis, app.mesh_clip_offset)
+        };
+        let axis_name = match ax {
+            Some(0) => "X",
+            Some(1) => "Y",
+            Some(2) => "Z",
+            _ => "Plane",
+        };
+        Some(if ax.is_some() {
+            format!("Slice {axis_name}={off:.2}")
+        } else {
+            "Slice View".into()
+        })
+    } else {
+        None
+    };
+
     egui::Area::new(Id::unique(("calm_vp_hud", &w.id)))
         .order(egui::Order::Middle)
         .anchor(
@@ -1355,97 +1432,160 @@ pub fn render_viewport_hud(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let reg_on = w.sub == crate::shell::Sub::Main
-                            && !app.show_results
-                            && !app.show_edges;
-                        if kit::hud_toggle(ui, reg_on, "Regions", hud_h - 10.0)
-                            .on_hover_text("Display physical material regions")
-                            .clicked()
-                        {
-                            app.show_edges = false;
-                            app.show_results = false;
-                            w.sub = crate::shell::Sub::Main;
+                        let mut any_deviation = false;
+                        // Exception-Only Deviation Chips: appear only when non-default display overrides are active.
+                        if !app.show_results && app.show_edges && w.sub == crate::shell::Sub::Main {
+                            any_deviation = true;
+                            let chip = kit::hud_toggle(ui, true, "Mesh Edges ×", hud_h - 6.0)
+                                .on_hover_text("Mesh Edges active — click to return to Regions");
+                            if chip.clicked() {
+                                app.show_edges = false;
+                            }
                         }
-                        let mesh_on =
-                            w.sub == crate::shell::Sub::Main && !app.show_results && app.show_edges;
-                        if kit::hud_toggle(ui, mesh_on, "# Mesh", hud_h - 10.0)
-                            .on_hover_text("Display finite-element mesh overlay")
-                            .clicked()
-                        {
-                            app.show_edges = true;
-                            app.show_results = false;
-                            w.sub = crate::shell::Sub::Main;
+                        if has_result && app.show_results && w.sub == crate::shell::Sub::Main {
+                            any_deviation = true;
+                            let chip =
+                                kit::hud_toggle(ui, true, format!("{map_lbl} ×"), hud_h - 6.0)
+                                    .on_hover_text(
+                                        "Solved field overlay active — click to return to Regions",
+                                    );
+                            if chip.clicked() {
+                                app.show_results = false;
+                            }
                         }
-                        if ui
-                            .add_enabled_ui(has_result, |ui| {
-                                kit::hud_toggle(
-                                    ui,
-                                    has_result && app.show_results,
-                                    map_lbl,
-                                    hud_h - 10.0,
-                                )
-                            })
-                            .inner
-                            .on_disabled_hover_text("Compute first to display solved field map")
-                            .clicked()
-                        {
-                            app.show_results = true;
-                            w.sub = crate::shell::Sub::Main;
-                        }
-                        ui.separator();
-                        if !app.show_results
-                            && kit::hud_toggle(ui, app.show_numbers, "Labels", hud_h - 10.0)
-                                .on_hover_text("Toggle boundary and region number chips")
-                                .clicked()
-                        {
-                            app.show_numbers = !app.show_numbers;
-                        }
-                        if is_3d
-                            && kit::hud_toggle(
-                                ui,
-                                app.slice_hud_open || clip_active_now,
-                                "Slice",
-                                hud_h - 10.0,
-                            )
-                            .on_hover_text("Interactive 3D section plane (X, Y, Z)")
-                            .clicked()
-                        {
-                            app.slice_hud_open = !app.slice_hud_open;
-                        }
-                        if (has_result || !w.runs.is_empty())
-                            && kit::hud_toggle(ui, w.split_results, "Split", hud_h - 10.0)
+                        if !app.show_results && app.show_numbers {
+                            any_deviation = true;
+                            let chip = kit::hud_toggle(ui, true, "Labels ×", hud_h - 6.0)
                                 .on_hover_text(
-                                    "Split stage: viewport + live dispersion / sweep plot (Alt+S)",
-                                )
-                                .clicked()
-                        {
-                            w.split_results = !w.split_results;
+                                    "Boundary & region number labels active — click to hide",
+                                );
+                            if chip.clicked() {
+                                app.show_numbers = false;
+                            }
                         }
-                        if ok_runs > 0
-                            && kit::hud_toggle(
-                                ui,
-                                w.sub == crate::shell::Sub::Runs,
-                                format!("Runs ({ok_runs})"),
-                                hud_h - 10.0,
-                            )
-                            .on_hover_text("Open Runs table, plots & comparison (Alt+7)")
-                            .clicked()
-                        {
-                            acts.push(Act::Sub(crate::shell::Sub::Runs));
+                        if let Some(slice_txt) = active_clip_label {
+                            any_deviation = true;
+                            let chip =
+                                kit::hud_toggle(ui, true, format!("{slice_txt} ×"), hud_h - 6.0)
+                                    .on_hover_text("3D section slice active — click to turn off");
+                            if chip.clicked() {
+                                app.slice_hud_open = false;
+                                app.mesh_clip_axis = None;
+                                if let Some(i) = app.current {
+                                    if let Some(rv) = app.results.get_mut(i) {
+                                        rv.clip_axis = None;
+                                    }
+                                }
+                            }
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Fit").size(12.0))
-                                    .min_size(Vec2::new(34.0, hud_h - 10.0)),
-                            )
-                            .on_hover_text("Fit model to viewport")
-                            .clicked()
-                        {
+                        if (has_result || !w.runs.is_empty()) && w.split_results {
+                            any_deviation = true;
+                            let chip = kit::hud_toggle(ui, true, "Split View ×", hud_h - 6.0)
+                                .on_hover_text(
+                                    "Split dispersion / sweep view active (Alt+S) — click to close",
+                                );
+                            if chip.clicked() {
+                                w.split_results = false;
+                            }
+                        }
+                        if any_deviation {
+                            ui.separator();
+                        }
+
+                        let fit = kit::action_button(
+                            ui,
+                            &crate::commands::CMD_VIEW_FIT,
+                            kit::ActionOpts {
+                                show_label: true,
+                                group: "hud",
+                                min_height: Some(28.0),
+                                ..Default::default()
+                            },
+                        );
+                        crate::commands::record_landmark_focus(
+                            &ctx,
+                            crate::commands::Landmark::CanvasHud,
+                            fit.response.id,
+                        );
+                        if fit.activated {
                             app.vp.fit_bbox = None;
                             app.vp.fit_token += 1;
                         }
-                        ui.menu_button(RichText::new("View ▾").size(12.0), |ui| {
-                            if ui.button("Fit view").clicked() {
+
+                        let view_menu = ui.menu_button(RichText::new("View ▾").size(12.0), |ui| {
+                            let reg_on = w.sub == crate::shell::Sub::Main
+                                && !app.show_results
+                                && !app.show_edges;
+                            if ui.selectable_label(reg_on, "Regions").clicked() {
+                                app.show_edges = false;
+                                app.show_results = false;
+                                w.sub = crate::shell::Sub::Main;
+                                ui.close();
+                            }
+                            let mesh_on = w.sub == crate::shell::Sub::Main
+                                && !app.show_results
+                                && app.show_edges;
+                            if ui.selectable_label(mesh_on, "Mesh Edges").clicked() {
+                                app.show_edges = true;
+                                app.show_results = false;
+                                w.sub = crate::shell::Sub::Main;
+                                ui.close();
+                            }
+                            let field_btn = ui.add_enabled(
+                                has_result,
+                                egui::Button::selectable(has_result && app.show_results, &map_lbl),
+                            );
+                            if field_btn
+                                .on_disabled_hover_text("Compute first to display solved field map")
+                                .clicked()
+                            {
+                                app.show_results = true;
+                                w.sub = crate::shell::Sub::Main;
+                                ui.close();
+                            }
+                            if !app.show_results
+                                && ui
+                                    .selectable_label(
+                                        app.show_numbers,
+                                        "Labels (regions & boundaries)",
+                                    )
+                                    .clicked()
+                            {
+                                app.show_numbers = !app.show_numbers;
+                                ui.close();
+                            }
+                            if is_3d
+                                && ui
+                                    .selectable_label(
+                                        app.slice_hud_open || clip_active_now,
+                                        "Slice View (3D clip plane)",
+                                    )
+                                    .clicked()
+                            {
+                                app.slice_hud_open = !app.slice_hud_open;
+                                ui.close();
+                            }
+                            if (has_result || !w.runs.is_empty())
+                                && ui
+                                    .selectable_label(w.split_results, "Split View (Alt+S)")
+                                    .clicked()
+                            {
+                                w.split_results = !w.split_results;
+                                ui.close();
+                            }
+                            if ok_runs > 0
+                                && ui
+                                    .selectable_label(
+                                        w.sub == crate::shell::Sub::Runs,
+                                        format!("Runs ({ok_runs}) · Alt+7"),
+                                    )
+                                    .clicked()
+                            {
+                                acts.push(Act::Sub(crate::shell::Sub::Runs));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Fit View").clicked() {
                                 app.vp.fit_bbox = None;
                                 app.vp.fit_token += 1;
                                 ui.close();
@@ -1483,16 +1623,27 @@ pub fn render_viewport_hud(
                                 }
                             }
                             ui.separator();
-                            if ui.button("Reset floating cards").clicked() {
-                                w.overview_pos = None;
-                                w.subcard_pos = None;
-                                ui.close();
-                            }
                             if ui.button("Toggle Light / Dark look").clicked() {
                                 app.toggle_theme_mode(&ctx);
                                 ui.close();
                             }
                         });
+                        if view_menu.response.has_focus() {
+                            kit::paint_dual_focus_ring(ui, view_menu.response.rect, 8.0);
+                        }
+                        crate::commands::record_rect(
+                            &ctx,
+                            crate::commands::CMD_VIEW_MENU.id,
+                            "hud",
+                            view_menu.response.rect,
+                            None,
+                        );
+                        crate::commands::register_callout(
+                            ui,
+                            &crate::commands::CMD_VIEW_MENU,
+                            &view_menu.response,
+                            None,
+                        );
                     });
                 });
         });

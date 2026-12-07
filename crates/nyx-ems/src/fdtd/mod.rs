@@ -35,9 +35,11 @@ pub use grid::{
 };
 pub use modes_bridge::{rh_uv_axes, solve_yee_plane_mode, ModePatchSample, YeeModeProfile};
 pub use sources_monitors::{
-    find_resonances_prony, Aux1dYeeLine, CompiledSource, DiffractionMonitorResult, DiffractionOrderRow,
-    FdtdMonitorData, FdtdMonitorSpec, FdtdSourceSpec, FdtdWaveform, FluxMonitorResult, ModeMonitorResult,
-    PronyResonance, TimeMonitorResult, FDTD_DATA_KEY,
+    dft_trace_at_freqs, find_resonances_prony, find_resonances_prony_stacked, find_resonances_prony_with_opts,
+    Aux1dYeeLine, CompiledSource, DiffractionMonitorResult, DiffractionOrderRow, FdtdMonitorData, FdtdMonitorSpec,
+    FdtdSourceSpec, FdtdWaveform, FieldMonitorResult, FluxMonitorResult, ModeMonitorResult, PointFieldDft,
+    PronyResonance, ResonanceExtractionOpts, ResonanceFinderConfig, TimeMonitorDftResult, TimeMonitorResult,
+    FDTD_DATA_KEY,
 };
 pub use subpixel::{DomainMedium, FdtdGeometryOracle, PointClass, SubpixelMode, YeeMaterialCoeffs};
 
@@ -54,7 +56,10 @@ use nyx_physics::{
     SpatialErrorEstimate,
 };
 use serde::{Deserialize, Serialize};
-use sources_monitors::{evaluate_diffraction_orders, sample_probe_component, PlanarDftAccumulator, VolumeFieldDft};
+use sources_monitors::{
+    apply_window_in_place, evaluate_diffraction_orders, is_point_field_monitor, sample_probe_component,
+    time_slice_bounds, PlanarDftAccumulator, VolumeFieldDft,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -126,6 +131,9 @@ pub struct FdtdStudyConfig {
     /// Minimum Yee cell count for `backend = "auto"` to offload to a discrete GPU when compiled with `--features gpu` (`250_000` default).
     #[serde(default = "default_gpu_min_cells")]
     pub gpu_min_cells: usize,
+    /// Global resonance-finder order, windowing, stability filter, and stacked multi-probe fit controls (`PCBC-6`).
+    #[serde(default, skip_serializing_if = "ResonanceFinderConfig::is_default")]
+    pub resonance_finder: ResonanceFinderConfig,
 }
 
 fn default_courant() -> f64 {
@@ -168,6 +176,7 @@ impl Default for FdtdStudyConfig {
             precision: crate::problem::TdPrecision::Auto,
             nonlinear: false,
             gpu_min_cells: default_gpu_min_cells(),
+            resonance_finder: ResonanceFinderConfig::default(),
         }
     }
 }
@@ -209,6 +218,7 @@ impl FdtdStudyConfig {
         }
         self.grid.check_finite()?;
         self.boundaries.check_finite()?;
+        self.resonance_finder.check_finite()?;
         for s in &self.sources {
             s.check_finite()?;
         }
@@ -226,14 +236,19 @@ impl FdtdStudyConfig {
                 | FdtdMonitorSpec::FluxMonitor { freqs_hz, .. }
                 | FdtdMonitorSpec::ModeMonitor { freqs_hz, .. }
                 | FdtdMonitorSpec::DiffractionMonitor { freqs_hz, .. } => freqs_hz.as_slice(),
-                FdtdMonitorSpec::FieldTimeMonitor { prony_freq_range_hz: Some(r), .. } => {
+                FdtdMonitorSpec::FieldTimeMonitor { prony_freq_range_hz: Some(r), .. }
+                | FdtdMonitorSpec::FieldTimeMonitorConfigured { prony_freq_range_hz: Some(r), .. } => {
                     return 0.5 * (r[0] + r[1]);
                 }
-                FdtdMonitorSpec::FieldTimeMonitor { prony_freq_range_hz: None, .. } => &[],
+                FdtdMonitorSpec::FieldTimeMonitor { prony_freq_range_hz: None, .. }
+                | FdtdMonitorSpec::FieldTimeMonitorConfigured { prony_freq_range_hz: None, .. } => &[],
             };
             if !fs.is_empty() {
                 return 0.5 * (fs[0] + fs[fs.len() - 1]);
             }
+        }
+        if let Some(r) = self.resonance_finder.freq_range_hz {
+            return 0.5 * (r[0] + r[1]);
         }
         if let Some(s) = self.sources.first() {
             return s.waveform().center_freq_hz();
@@ -277,7 +292,13 @@ pub struct PreparedTimeMonitor {
     pub sample_stride: usize,
     pub prony_freq_range_hz: Option<[f64; 2]>,
     pub prony_start_time_s: Option<f64>,
+    pub prony_end_time_s: Option<f64>,
     pub resonance_finder: Option<String>,
+    pub max_modes: Option<usize>,
+    pub order: Option<usize>,
+    pub window: Option<String>,
+    pub stability_filter: bool,
+    pub min_amplitude_ratio: Option<f64>,
 }
 
 /// Stage 1 output of `Study::Fdtd` (`ADR 9`): assembled Yee grid, subpixel materials, ADE/CPML operators,
@@ -298,12 +319,14 @@ pub struct FdtdAssembly {
     pub primary_waveform: FdtdWaveform,
     pub planar_dfts: Vec<PlanarDftAccumulator>,
     pub vol_dfts: Vec<VolumeFieldDft>,
+    pub point_dfts: Vec<PointFieldDft>,
     pub flux_monitors: Vec<PreparedFluxMonitor>,
     pub mode_monitors: Vec<PreparedModeMonitor>,
     pub diff_monitors: Vec<PreparedDiffractionMonitor>,
     pub time_monitors: Vec<PreparedTimeMonitor>,
     pub absorbing_domains: Vec<i32>,
     pub compute_cell_fields: bool,
+    pub assembly_warnings: Vec<(&'static str, String)>,
 }
 
 /// Stage 2 output of `Study::Fdtd` (`ADR 9`): completed DFT accumulators, final Yee fields, time traces, and Prony resonances.
@@ -316,8 +339,10 @@ pub struct FdtdSolve {
     pub fields_im: Option<YeeFields>,
     pub planar_dfts: Vec<PlanarDftAccumulator>,
     pub vol_dfts: Vec<VolumeFieldDft>,
+    pub point_dfts: Vec<PointFieldDft>,
     pub primary_inc_trace: Option<Vec<f64>>,
     pub time_traces: Vec<(Vec<f64>, Vec<f64>, Vec<PronyResonance>)>,
+    pub stacked_resonances: Vec<PronyResonance>,
     pub solve_seconds: f64,
     /// Execution backend actually used (`"cpu"` or `"gpu"`).
     pub backend_used: &'static str,
@@ -369,7 +394,7 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
                     cfg.grid.snap_planes.push((a, hi[a]));
                 }
             }
-            FdtdSourceSpec::PointDipole { .. } => {}
+            FdtdSourceSpec::PointDipole { .. } | FdtdSourceSpec::PointDipoleWithMoment { .. } => {}
         }
     }
     for m in &cfg.monitors {
@@ -393,7 +418,16 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
         let labels = femcore::geom::labels::compile(&ev).map_err(|e| e.to_string())?;
         let g = YeeGrid::from_geom(&ev, &labels, cfg.polarization_2d, &cfg.grid, &domain_n_max, periodic)?;
         let bnd = g.bounds();
-        let orac = FdtdGeometryOracle::from_geom(ev, &labels, pec_dom_set, cfg.outside_is_pec, periodic, bnd);
+        let pec_sheet_ref = (!pec_facet_set.is_empty()).then_some((&d_simplex, &pec_facet_set));
+        let orac = FdtdGeometryOracle::from_geom_with_pec_sheets(
+            ev,
+            &labels,
+            pec_dom_set,
+            cfg.outside_is_pec,
+            periodic,
+            bnd,
+            pec_sheet_ref,
+        );
         (g, orac)
     } else {
         let g = YeeGrid::from_mesh(mesh, cfg.polarization_2d, &cfg.grid, &domain_n_max, periodic)?;
@@ -420,6 +454,11 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
         cfg.conformal_pec,
         cfg.dm_min_edge_frac,
     );
+
+    let mut assembly_warnings: Vec<(&'static str, String)> = Vec::new();
+    for msg in subpixel::detect_thin_pec_warnings(&grid, &mats) {
+        assembly_warnings.push(("fdtd_thin_pec_feature", msg));
+    }
 
     let dt = grid.cfl_dt(cfg.courant, mats.min_refractive_index, mats.conformal_cfl_scale);
     if !(dt > 0.0 && dt.is_finite()) {
@@ -490,16 +529,34 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
     }
 
     let primary_waveform = cfg.sources[0].waveform().clone();
+    for s in &cfg.sources {
+        if let Some(dc) = s.waveform().gaussian_dc_fraction().filter(|&dc| dc > 1e-3) {
+            let (f0, fw) = match s.waveform() {
+                FdtdWaveform::GaussianPulse { f0_hz, fwidth_hz, .. } => (*f0_hz, *fwidth_hz),
+                _ => (0.0, 1.0),
+            };
+            assembly_warnings.push((
+                "fdtd_gaussian_dc_content",
+                format!(
+                    "FDTD source '{}' uses GaussianPulse with f0/fwidth = {:.3} (DC fraction exp(-0.5*(f0/fwidth)^2) = {:.3e} > 1e-3); residual DC charge creates a persistent static electric field offset in PEC structures/enclosures. Consider FdtdWaveform::Ricker (zero-DC) or increase f0_hz/fwidth_hz >= 3.8.",
+                    s.name(),
+                    f0 / fw.max(1e-30),
+                    dc
+                ),
+            ));
+        }
+    }
     let mut sources = Vec::with_capacity(cfg.sources.len());
     for s in &cfg.sources {
         femcore::progress::check()?;
         sources.push(CompiledSource::compile(s, &grid, &oracle, problem, &cfg.boundaries, &media, default_medium, dt)?);
     }
 
-    // Compile monitors (and add one default full-domain FieldMonitor at `reference_freq_hz` if no FieldMonitor exists,
+    // Compile monitors (and add one default full-domain FieldMonitor at `reference_freq_hz` if no volumetric FieldMonitor exists,
     // so `SolveResult::solutions` always emits at least one solution with `Ex..Hz` cell_fields!)
     let mut planar_dfts = Vec::new();
     let mut vol_dfts = Vec::new();
+    let mut point_dfts = Vec::new();
     let mut flux_monitors = Vec::new();
     let mut mode_monitors = Vec::new();
     let mut diff_monitors = Vec::new();
@@ -509,7 +566,11 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
         femcore::progress::check()?;
         match m {
             FdtdMonitorSpec::FieldMonitor { name, lo, hi, freqs_hz } => {
-                vol_dfts.push(VolumeFieldDft::new(name.clone(), &grid, *lo, *hi, freqs_hz.clone()));
+                if is_point_field_monitor(*lo, *hi) {
+                    point_dfts.push(PointFieldDft::new(name.clone(), &grid, lo.unwrap(), freqs_hz.clone()));
+                } else {
+                    vol_dfts.push(VolumeFieldDft::new(name.clone(), &grid, *lo, *hi, freqs_hz.clone()));
+                }
             }
             FdtdMonitorSpec::FluxMonitor { name, axis, position_m, normal_sign, window_lo, window_hi, freqs_hz } => {
                 let dft_index = planar_dfts.len();
@@ -613,7 +674,44 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
                     sample_stride: (*sample_stride).max(1),
                     prony_freq_range_hz: *prony_freq_range_hz,
                     prony_start_time_s: *prony_start_time_s,
+                    prony_end_time_s: None,
                     resonance_finder: resonance_finder.clone(),
+                    max_modes: None,
+                    order: None,
+                    window: None,
+                    stability_filter: false,
+                    min_amplitude_ratio: None,
+                });
+            }
+            FdtdMonitorSpec::FieldTimeMonitorConfigured {
+                name,
+                position,
+                component,
+                sample_stride,
+                prony_freq_range_hz,
+                prony_start_time_s,
+                prony_end_time_s,
+                resonance_finder,
+                max_modes,
+                order,
+                window,
+                stability_filter,
+                min_amplitude_ratio,
+            } => {
+                time_monitors.push(PreparedTimeMonitor {
+                    name: name.clone(),
+                    position: *position,
+                    component: *component,
+                    sample_stride: (*sample_stride).max(1),
+                    prony_freq_range_hz: *prony_freq_range_hz,
+                    prony_start_time_s: *prony_start_time_s,
+                    prony_end_time_s: *prony_end_time_s,
+                    resonance_finder: resonance_finder.clone(),
+                    max_modes: *max_modes,
+                    order: *order,
+                    window: window.clone(),
+                    stability_filter: *stability_filter,
+                    min_amplitude_ratio: *min_amplitude_ratio,
                 });
             }
         }
@@ -639,12 +737,14 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
         primary_waveform,
         planar_dfts,
         vol_dfts,
+        point_dfts,
         flux_monitors,
         mode_monitors,
         diff_monitors,
         time_monitors,
         absorbing_domains: crate::optical::absorbing_domains(problem),
         compute_cell_fields: problem.compute_cell_fields,
+        assembly_warnings,
     })
 }
 
@@ -694,6 +794,7 @@ pub fn solve_fdtd(asm: &FdtdAssembly) -> Result<FdtdSolve, String> {
     let mut sources = asm.sources.clone();
     let mut planar_dfts = asm.planar_dfts.clone();
     let mut vol_dfts = asm.vol_dfts.clone();
+    let mut point_dfts = asm.point_dfts.clone();
 
     let mut trace_times: Vec<Vec<f64>> = vec![Vec::new(); asm.time_monitors.len()];
     let mut trace_vals: Vec<Vec<f64>> = vec![Vec::new(); asm.time_monitors.len()];
@@ -729,6 +830,15 @@ pub fn solve_fdtd(asm: &FdtdAssembly) -> Result<FdtdSolve, String> {
         n_steps_run = step + 1;
         let t_now = (n_steps_run as f64) * asm.dt;
 
+        if !point_dfts.is_empty() {
+            let t_e = t_now;
+            let t_h = t_now - 0.5 * asm.dt;
+            let f_im = fields_im.as_ref();
+            for pd in &mut point_dfts {
+                pd.accumulate(&fields_re, f_im, t_e, t_h, asm.dt);
+            }
+        }
+
         for (mi, tm) in asm.time_monitors.iter().enumerate() {
             if step % tm.sample_stride == 0 {
                 let t_probe = if tm.component < 3 { t_now } else { t_now - 0.5 * asm.dt };
@@ -756,29 +866,9 @@ pub fn solve_fdtd(asm: &FdtdAssembly) -> Result<FdtdSolve, String> {
         }
     }
 
-    // Run SVD Matrix-Pencil / Prony `ResonanceFinder` on `FieldTimeMonitor` ringdown tails!
-    let mut time_traces = Vec::with_capacity(asm.time_monitors.len());
-    for (mi, tm) in asm.time_monitors.iter().enumerate() {
-        let ts = std::mem::take(&mut trace_times[mi]);
-        let vs = std::mem::take(&mut trace_vals[mi]);
-        let resonances = if let Some(frange) = tm.prony_freq_range_hz {
-            let t_start = tm.prony_start_time_s.unwrap_or(1.15 * asm.pulse_end_s);
-            let start_idx = ts.iter().position(|&t| t >= t_start).unwrap_or(0);
-            let dt_samp = asm.dt * (tm.sample_stride as f64);
-            if vs.len() > start_idx + 16 {
-                if tm.resonance_finder.as_deref() == Some("fdm") {
-                    crate::fdm::find_resonances_fdm(&vs[start_idx..], dt_samp, frange, 8)
-                } else {
-                    find_resonances_prony(&vs[start_idx..], dt_samp, frange, 8)
-                }
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        time_traces.push((ts, vs, resonances));
-    }
+    // Run SVD Matrix-Pencil / Prony `ResonanceFinder` on `FieldTimeMonitor` ringdown tails (single-probe and optional stacked fit)!
+    let raw_traces: Vec<(Vec<f64>, Vec<f64>)> = trace_times.into_iter().zip(trace_vals).collect();
+    let (time_traces, stacked_resonances) = extract_all_time_monitor_resonances(asm, &raw_traces);
 
     let primary_inc_trace = sources.first().and_then(|s| match s {
         CompiledSource::PlaneSheet { aux, .. } | CompiledSource::TfsfBox { aux, .. } if !aux.inc_e_trace.is_empty() => {
@@ -796,13 +886,141 @@ pub fn solve_fdtd(asm: &FdtdAssembly) -> Result<FdtdSolve, String> {
         fields_im,
         planar_dfts,
         vol_dfts,
+        point_dfts,
         primary_inc_trace,
         time_traces,
+        stacked_resonances,
         solve_seconds: t0.elapsed().as_secs_f64(),
         backend_used: "cpu",
         gpu_adapter: None,
         fallback_warning,
     })
+}
+
+/// Shared CPU/GPU resonance extraction pipeline over recorded `FieldTimeMonitor` traces (`PCBC-6`).
+pub(crate) fn extract_all_time_monitor_resonances(
+    asm: &FdtdAssembly,
+    raw_traces: &[(Vec<f64>, Vec<f64>)],
+) -> (Vec<(Vec<f64>, Vec<f64>, Vec<PronyResonance>)>, Vec<PronyResonance>) {
+    let gcfg = &asm.config.resonance_finder;
+    let stack_active = gcfg.stacked || gcfg.method.as_deref() == Some("prony_stacked");
+    let mut out_traces = Vec::with_capacity(asm.time_monitors.len());
+
+    for (mi, tm) in asm.time_monitors.iter().enumerate() {
+        let (ts, vs) = raw_traces.get(mi).map_or((&[][..], &[][..]), |(t, v)| (t.as_slice(), v.as_slice()));
+        // When `stacked` is active and monitor did not specify a dedicated per-probe `prony_freq_range_hz`,
+        // defer to the joint stacked fit below to avoid N redundant high-order fits.
+        let eff_frange = if stack_active && tm.prony_freq_range_hz.is_none() {
+            None
+        } else {
+            tm.prony_freq_range_hz.or(gcfg.freq_range_hz)
+        };
+        let resonances = if let Some(frange) = eff_frange {
+            let t_start = tm.prony_start_time_s.or(gcfg.start_time_s).unwrap_or(1.15 * asm.pulse_end_s);
+            let t_end = tm.prony_end_time_s.or(gcfg.end_time_s);
+            let (s_idx, e_idx) = time_slice_bounds(ts, Some(t_start), t_end);
+            let dt_samp = asm.dt * (tm.sample_stride as f64);
+            if e_idx > s_idx + 16 {
+                let method = tm.resonance_finder.as_deref().or(gcfg.method.as_deref());
+                let max_modes = tm.max_modes.or(gcfg.max_modes).unwrap_or(8).max(1);
+                let win = tm.window.as_deref().or(gcfg.window.as_deref());
+                if method == Some("fdm") {
+                    let mut seg = vs[s_idx..e_idx].to_vec();
+                    apply_window_in_place(&mut seg, win);
+                    crate::fdm::find_resonances_fdm(&seg, dt_samp, frange, max_modes)
+                } else {
+                    let opts = ResonanceExtractionOpts {
+                        max_modes,
+                        order: tm.order.or(gcfg.order),
+                        window: win.map(str::to_string),
+                        stability_filter: tm.stability_filter || gcfg.stability_filter,
+                        min_amplitude_ratio: tm.min_amplitude_ratio.or(gcfg.min_amplitude_ratio),
+                    };
+                    find_resonances_prony_with_opts(&vs[s_idx..e_idx], dt_samp, frange, &opts)
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        out_traces.push((ts.to_vec(), vs.to_vec(), resonances));
+    }
+
+    let stacked_resonances = if stack_active && !asm.time_monitors.is_empty() {
+        let stack_frange =
+            gcfg.freq_range_hz.or_else(|| asm.time_monitors.iter().find_map(|tm| tm.prony_freq_range_hz));
+        if let Some(frange) = stack_frange {
+            let t_start = gcfg.start_time_s.unwrap_or(1.15 * asm.pulse_end_s);
+            let t_end = gcfg.end_time_s;
+            let mut clipped: Vec<(&[f64], &[f64], usize, bool)> = Vec::new();
+            for (mi, tm) in asm.time_monitors.iter().enumerate() {
+                if let Some((ts, vs)) = raw_traces.get(mi) {
+                    let (s_idx, e_idx) = time_slice_bounds(ts, Some(t_start), t_end);
+                    if e_idx > s_idx + 16 {
+                        clipped.push((&ts[s_idx..e_idx], &vs[s_idx..e_idx], tm.sample_stride, tm.component < 3));
+                    }
+                }
+            }
+            if !clipped.is_empty() {
+                let same_grid = clipped
+                    .iter()
+                    .all(|c_i| c_i.2 == clipped[0].2 && c_i.3 == clipped[0].3 && c_i.0.len() == clipped[0].0.len());
+                let stack_opts = ResonanceExtractionOpts {
+                    max_modes: gcfg.max_modes.unwrap_or(8).max(1),
+                    order: gcfg.order,
+                    window: gcfg.window.clone(),
+                    stability_filter: gcfg.stability_filter,
+                    min_amplitude_ratio: gcfg.min_amplitude_ratio,
+                };
+                if same_grid {
+                    let dt_common = asm.dt * (clipped[0].2 as f64);
+                    let refs: Vec<&[f64]> = clipped.iter().map(|c_i| c_i.1).collect();
+                    find_resonances_prony_stacked(&refs, dt_common, frange, &stack_opts)
+                } else {
+                    let max_stride = clipped.iter().map(|c_i| c_i.2).max().unwrap_or(1);
+                    let dt_common = asm.dt * (max_stride as f64);
+                    let t_lo = clipped.iter().map(|c_i| c_i.0[0]).fold(f64::NEG_INFINITY, f64::max);
+                    let t_hi = clipped.iter().map(|c_i| *c_i.0.last().unwrap()).fold(f64::INFINITY, f64::min);
+                    if t_hi > t_lo + 16.0 * dt_common {
+                        let n_common = (((t_hi - t_lo) / dt_common).floor() as usize + 1).max(1);
+                        let mut resampled: Vec<Vec<f64>> = Vec::with_capacity(clipped.len());
+                        for (ts_m, vs_m, _, _) in &clipped {
+                            let mut rm = Vec::with_capacity(n_common);
+                            let mut cur = 0usize;
+                            for k in 0..n_common {
+                                let t_q = t_lo + (k as f64) * dt_common;
+                                while cur + 1 < ts_m.len() && ts_m[cur + 1] < t_q {
+                                    cur += 1;
+                                }
+                                let val = if cur + 1 >= ts_m.len() || t_q <= ts_m[0] {
+                                    vs_m[cur.min(vs_m.len() - 1)]
+                                } else {
+                                    let denom = (ts_m[cur + 1] - ts_m[cur]).max(1e-30);
+                                    let w = ((t_q - ts_m[cur]) / denom).clamp(0.0, 1.0);
+                                    (1.0 - w) * vs_m[cur] + w * vs_m[cur + 1]
+                                };
+                                rm.push(val);
+                            }
+                            resampled.push(rm);
+                        }
+                        let refs: Vec<&[f64]> = resampled.iter().map(Vec::as_slice).collect();
+                        find_resonances_prony_stacked(&refs, dt_common, frange, &stack_opts)
+                    } else {
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    (out_traces, stacked_resonances)
 }
 
 /// Stage 3 (`ADR 9`): extracts normalized spectra, `DrivenPortData`, Prony `(f_0, Q)` scalars, and `Mesh` `CellFields`.
@@ -941,9 +1159,16 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
         diff_results.push(res);
     }
 
-    // 4. Package TimeMonitors & Prony resonance scalars (`f1 (Hz)`, `Q1`, ...)
+    // 4. Package TimeMonitors, Point FieldMonitors (`lo == hi`), & Prony resonance scalars (`f1 (Hz)`, `Q1`, ...)
     let mut time_results = Vec::with_capacity(asm.time_monitors.len());
     let mut emitted_prony = false;
+    if !solved.stacked_resonances.is_empty() {
+        emitted_prony = true;
+        for (ri, r) in solved.stacked_resonances.iter().enumerate() {
+            scalars.push((format!("f{} (Hz)", ri + 1), Scalar::Num(r.freq_hz)));
+            scalars.push((format!("Q{}", ri + 1), Scalar::Num(r.q_factor)));
+        }
+    }
     for (mi, tm) in asm.time_monitors.iter().enumerate() {
         let (ref ts, ref vs, ref res_list) = solved.time_traces[mi];
         if !emitted_prony && !res_list.is_empty() {
@@ -964,6 +1189,13 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
         });
     }
 
+    let mut field_results = Vec::with_capacity(solved.point_dfts.len());
+    for pd in &solved.point_dfts {
+        let src_spec = eval_src_spec(&pd.freqs_hz);
+        field_results.push(pd.to_result(&src_spec, s_carrier_peak));
+    }
+
+    let include_wf = !time_results.is_empty() || !field_results.is_empty();
     let mon_payload = FdtdMonitorData {
         n_steps_run: solved.n_steps_run,
         dt_s: asm.dt,
@@ -971,6 +1203,14 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
         flux_monitors: flux_results,
         mode_monitors: mode_results,
         diffraction_monitors: diff_results,
+        field_monitors: field_results,
+        stacked_resonances: solved.stacked_resonances.clone(),
+        primary_waveform: include_wf.then(|| asm.primary_waveform.clone()),
+        source_trace_e: if time_results.is_empty() {
+            Vec::new()
+        } else {
+            solved.primary_inc_trace.clone().unwrap_or_default()
+        },
         time_monitors: time_results,
     };
     if let Ok(txt) = serde_json::to_string(&mon_payload) {
@@ -1100,6 +1340,9 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
     let dl_max = asm.grid.max_step_m();
     let solver_name = if solved.backend_used == "gpu" { "yee_subpixel_fdtd_gpu" } else { "yee_subpixel_fdtd" };
     let mut diag = crate::diag::EmsDiag::new(solver_name);
+    for &(code, ref msg) in &asm.assembly_warnings {
+        diag.push_warning(code, nyx_physics::DiagnosticSeverity::Warning, msg.clone());
+    }
     if let Some(ref warn_msg) = solved.fallback_warning {
         diag.push_warning("gpu_fallback_to_cpu", nyx_physics::DiagnosticSeverity::Warning, warn_msg.clone());
     }

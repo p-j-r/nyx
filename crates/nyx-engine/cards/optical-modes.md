@@ -1,14 +1,13 @@
 Optical modes of a 2D cross-section (x-z plane; the mode travels along y) with physics ems, study "modes".
 
-- Study parameters: freq (Hz; c / wavelength), n_target (the solver returns the modes whose effective index is nearest it; put it just below the highest index of the cores, for silicon on oxide about 2.8 to 3.0), n_modes (keep it small; a mode near the cladding index is slow), evanescent.
-- Materials come from the library at the study wavelength: set_material {physics:"ems", region:"Si", material:"silicon"}. Dispersion models are evaluated at c / freq, so the wavelength you set is the one used. A lossy material is refused by the real-mode solver; use an absorbing layer (add_pml) for loss.
-- The outer boundary is a perfect conductor unless you add a pml condition; keep it at least a micron from the core.
-- Mesh: h about 0.1 um with adapt_scale 0.4 resolves a 500 x 300 nm silicon wire; set_mesh {physics_sizing:true} sizes elements from the wavelength in each material. Repeat with a finer mesh to check the number (the TE index of the reference wire changes by about 1e-3 between 50 nm and 30 nm elements).
-- result_info: each solution has eigenvalue [re, im] = effective index. Real materials give real indices; loss in dB/cm = 8.686 * k0 * Im(neff) / 100 with k0 = 2 pi / wavelength in 1/m.
-- analyse {analysis:"polarization", physics:"ems"}: Stokes class (quasi-TE/TM/hybrid), te_fraction, dop, degenerate groups; for axisymmetric_modes also `axisymmetric_class`. On symmetric degenerate structures individual `psi_deg` (+-45 deg) is arbitrary basis choice; use `groups` instead.
-- Photon/cavity analyses: `thermo_optic` (dn_eff/dT, Gamma_i, n_g, d_lambda/dT), `mode_volume` (`v_eff_m3`/`v_eff_lambda_n3`, `a_eff_m2`), `farfield` (`Q_rad_flux`), `overlap_beam` (`P_field_w` 0.5 Re flux -> eff `eta * P_field_w`).
-- 2D photonic bands: study `bloch_bands` (TM/TE, `kx`, `kz`, optional `ky`, `k_path`, `v_g`). Use `exclude_static=true` in `cavity` to drop static omega=0 modes; `curved=true` gives quadratic boundary cells in 2D and swept 3D.
-- result_info: `time_convention` exp(+j omega t) (Im > 0 decays), `Q` (null if lossless), `n_g`, `multiplicity`, `degeneracy_groups`, `ports.s21_db`.
-- Reference: a 500 nm x 300 nm silicon wire in silica at 1550 nm has TE0 about 2.67 and TM0 about 2.33 (silicon 3.4757, silica 1.444); wider wires approach the slab index.
-- A rib or a slab guide has lateral slab modes between TE0 and TM0: aim n_target at the mode you want and keep n_modes 1 or 2, one solve each, instead of scanning with 8 to 12 modes.
-- Energy confinement in a crystal with a tensor permittivity: confinement weight "eps_r" is refused (it names eps_r_xx ... eps_r_yz); integrate the contraction Re(E* . eps E) over the region and over all, e.g. expr "re(conj(Ex)*(eps_r_xx*Ex + eps_r_xy*Ey + eps_r_xz*Ez) + conj(Ey)*(eps_r_xy*Ex + eps_r_yy*Ey + eps_r_yz*Ez) + conj(Ez)*(eps_r_xz*Ex + eps_r_yz*Ey + eps_r_zz*Ez))".
+- Study parameters: freq (Hz; c / wavelength), n_target (put just below the highest core index, ~2.8-3.0 for Si/SiO2), n_modes (keep small; cladding modes are slow), evanescent.
+- Materials load at c / freq: set_material {physics:"ems", region:"Si", material:"silicon"}. Lossy/gyrotropic/tilted crystals use add_pml or complex mode solver.
+- Outer boundary is PEC unless add_pml is present; keep cladding >= 1 um from core.
+- Mesh: h ~ 0.1 um, adapt_scale 0.4 resolves a 500 x 300 nm Si wire; set_mesh {physics_sizing:true} sizes by wavelength in each material.
+- result_info: eigenvalue [re, im] = effective index; loss (dB/cm) = 8.686 * k0 * Im(neff) / 100. `time_convention` exp(+j omega t) (Im > 0 decays), `Q`, `n_g`, `multiplicity`, `degeneracy_groups`, `ports.s21_db`.
+- analyse {analysis:"polarization", physics:"ems"}: quasi-TE/TM/hybrid, `te_fraction`, `dop`, degenerate `groups`, `axisymmetric_class`.
+- Photon/nonlinear/isolator analyses: `thermo_optic` (`dn_eff_dT_per_k`, `n_g`), `mode_volume` (`v_eff_m3`, `a_eff_m2`), `farfield` (`Q_rad_flux`), `overlap_beam` (eff `eta * P_field_w`), `chi2_overlap` (`fundamental_slot`, `harmonic_slot`, QPM `eta_qpm_pct_per_w_cm2`, `gvm_fs_per_mm`), `eo_vpi` (`mode_slot`, `dc_slot`/`dc_physics`, `v_pi_l_push_pull_v_cm`), `nrps` (`fwd_slot`, `bwd_slot`, `delta_beta_rad_per_m`, `l_pi_half_m`, `isolation_push_pull_db`).
+- EME & stashing: `eme_sweep` sweeps `length`/`periodicity`/`modes` on cached EME data (`compute_peaks`, `include_s_matrix: false`). Use `stash_result` to save modal solves (`` `slot:field` `` / `` `slot:sol:field` `` in formulas and `material("slot:eps_r")` work in `integrate`, `field_op`, `probe`).
+- 2D bands: `bloch_bands` (TM/TE, `kx`, `kz`, `ky`, `k_path`, `v_g`); `cavity` `exclude_static=true` drops static modes; `curved=true` enables quadratic boundary cells.
+- Reference (500 x 300 nm Si/SiO2, 1550 nm): TE0 ~ 2.67, TM0 ~ 2.33; target narrow n_target bands with n_modes 1-2 on rib/slab guides.
+- Tensor permittivity: integrate Re(E* . eps E) explicitly with `eps_r_xx`..`eps_r_zz` rather than scalar `"eps_r"`.

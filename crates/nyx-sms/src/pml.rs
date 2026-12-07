@@ -549,6 +549,8 @@ fn explicit_protected_facet_labels(spec: &Problem) -> BTreeSet<i32> {
         match bc.kind {
             BcKind::Fixed { .. }
             | BcKind::Symmetry { .. }
+            | BcKind::Roller
+            | BcKind::Pinned
             | BcKind::LowReflecting
             | BcKind::Ground
             | BcKind::Potential(_)
@@ -1069,7 +1071,13 @@ pub fn solve_solid_pml_mixed(
             }
         }
     }
-    for dof in outer_clamped_dofs_mixed(mixed, &dof_map, spec, &resolved, false, 0.0) {
+    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Pinned)) {
+        let mut pin_map = BTreeMap::new();
+        crate::solid::collect_axis_aligned_pinned_mixed(mixed, &dof_map, &spec.bcs, &mut pin_map)?;
+        fixed_set.extend(pin_map.keys().copied());
+    }
+    let pml_clamped = outer_clamped_dofs_mixed(mixed, &dof_map, spec, &resolved, false, 0.0);
+    for &dof in &pml_clamped {
         for k in 0..d {
             fixed_set.insert(dof + k * n1);
         }
@@ -1095,7 +1103,7 @@ pub fn solve_solid_pml_mixed(
         db: Vec<C>,
     }
 
-    let (kfull, mfull) = assemble_pml_km_pair(
+    let (mut kfull, mfull) = assemble_pml_km_pair(
         n,
         nc,
         d,
@@ -1180,6 +1188,15 @@ pub fn solve_solid_pml_mixed(
             mirror_upper_c(nloc, me);
         },
     );
+    let pml_cells: Vec<bool> = (0..nc).map(|ci| resolved.contains(mixed.cell_labels[ci])).collect();
+    let prestress_vm = if spec.prestress {
+        let (k_sigma, vm_max) =
+            crate::solid::assemble_eigen_prestress_mixed(mixed, &dof_map, spec, &pml_cells, &pml_clamped)?;
+        kfull = CCsr::axpby(c(1.0, 0.0), &kfull, c(1.0, 0.0), &k_sigma.to_complex());
+        Some(vm_max)
+    } else {
+        None
+    };
     let cfull = if has_visc {
         let eta6_plane: Vec<M6> = eta6_raw.iter().map(|c| femcore::section::plane_stiffness(c, d)).collect();
         Some(crate::piezo_asm::assemble_pml_viscous_mixed(
@@ -1224,7 +1241,6 @@ pub fn solve_solid_pml_mixed(
         (0..nc).map(|ci| if resolved.contains(mixed.cell_labels[ci]) { rho_all_t[ci] } else { 0.0 }).collect();
     let m1_all = assemble_mass_mixed(mixed, &dof_map, &rho_all_t);
     let m1_pml = assemble_mass_mixed(mixed, &dof_map, &rho_pml_t);
-    let pml_cells: Vec<bool> = (0..nc).map(|ci| resolved.contains(mixed.cell_labels[ci])).collect();
     let m1_l2_interior = crate::solid::assemble_unit_l2_mass_mixed(mixed, &dof_map, &spec.inactive, Some(&pml_cells));
 
     let asm = PmlAssembly {
@@ -1240,6 +1256,7 @@ pub fn solve_solid_pml_mixed(
         n_modes,
         f_search,
         has_fixed: !fixed.is_empty(),
+        prestress_vm,
         diagnostics: resolved.diagnostics,
         m1_phys_all: Some(m1_all),
         m1_phys_pml: Some(m1_pml),
@@ -1267,6 +1284,7 @@ pub struct PmlAssembly {
     pub n_modes: usize,
     pub f_search: f64,
     pub has_fixed: bool,
+    pub(crate) prestress_vm: Option<f64>,
     pub(crate) diagnostics: Vec<String>,
     pub(crate) m1_phys_all: Option<Csr>,
     pub(crate) m1_phys_pml: Option<Csr>,
@@ -1307,7 +1325,7 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
     let outer_clamped = outer_clamped_dofs_simplex(mesh, order, spec, &resolved, false, 0.0);
     if !outer_clamped.is_empty() {
         let mut fixed_set: BTreeSet<usize> = st.fixed.iter().copied().collect();
-        for dof in outer_clamped {
+        for &dof in &outer_clamped {
             for k in 0..d {
                 fixed_set.insert(dof + k * n1);
             }
@@ -1348,7 +1366,7 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
     }
 
     let c6_ref = CellRef::Slice(&st.c6);
-    let (kfull, mfull) = assemble_pml_km_pair(
+    let (mut kfull, mfull) = assemble_pml_km_pair(
         n,
         nc,
         d,
@@ -1468,6 +1486,14 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
             }
         },
     );
+    let pml_cells: Vec<bool> = (0..nc).map(|ci| resolved.contains(mesh.cell_labels[ci])).collect();
+    let prestress_vm = if spec.prestress {
+        let (k_sigma, vm_max) = crate::solid::assemble_eigen_prestress_simplex(mesh, spec, &pml_cells, &outer_clamped)?;
+        kfull = CCsr::axpby(c(1.0, 0.0), &kfull, c(1.0, 0.0), &k_sigma.to_complex());
+        Some(vm_max)
+    } else {
+        None
+    };
     let cfull = if has_visc {
         let eta6_plane: Vec<M6> = eta6_raw.iter().map(|c| femcore::section::plane_stiffness(c, d)).collect();
         Some(crate::piezo_asm::assemble_pml_viscous_simplex(
@@ -1517,7 +1543,6 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
         (0..nc).map(|ci| if resolved.contains(mesh.cell_labels[ci]) { rho_all_t[ci] } else { 0.0 }).collect();
     let m1_all = assemble_mass(mesh, order, &rho_all_t);
     let m1_pml = assemble_mass(mesh, order, &rho_pml_t);
-    let pml_cells: Vec<bool> = (0..nc).map(|ci| resolved.contains(mesh.cell_labels[ci])).collect();
     let m1_l2_interior = crate::solid::assemble_unit_l2_mass_simplex(mesh, order, &spec.inactive, Some(&pml_cells));
 
     Ok(PmlAssembly {
@@ -1533,6 +1558,7 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
         n_modes,
         f_search,
         has_fixed: !st.fixed.is_empty(),
+        prestress_vm,
         diagnostics: resolved.diagnostics,
         m1_phys_all: Some(m1_all),
         m1_phys_pml: Some(m1_pml),
@@ -1689,6 +1715,9 @@ fn finish_pml_log(
     });
     if !asm.has_fixed {
         log.push("no fixed boundary: the lowest modes are rigid-body motions".into());
+    }
+    if let Some(vm_max) = asm.prestress_vm {
+        scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm_max)));
     }
     if unstable_count > 0 || (asm.has_interior && asm.any_pml) {
         scalars.push(("unstable_modes".into(), Scalar::Num(unstable_count as f64)));

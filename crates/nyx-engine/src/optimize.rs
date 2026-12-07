@@ -45,10 +45,86 @@ fn stop_reason_name(r: StopReason) -> &'static str {
 /// Metadata describing how one entry in `SensitivityRequest::params` maps onto the flat optimizer vector `x`.
 #[derive(Clone)]
 enum ParamSlot {
-    ParamVar { name: String, offset: usize, base_val: f64, min: Option<f64>, max: Option<f64> },
-    MaterialScalar { region: String, property: String, offset: usize, min: Option<f64>, max: Option<f64> },
-    EmeSegmentLength { segment: usize, offset: usize, min: Option<f64>, max: Option<f64> },
-    Topology { param_idx: usize, domain: String, offset: usize, len: usize, filter: Arc<HelmholtzFilter> },
+    ParamVar {
+        name: String,
+        offset: usize,
+        base_val: f64,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    MaterialScalar {
+        region: String,
+        property: String,
+        offset: usize,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    EmeSegmentLength {
+        segment: usize,
+        offset: usize,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    Topology {
+        param_idx: usize,
+        domain: String,
+        offset: usize,
+        len: usize,
+        filter: Arc<HelmholtzFilter>,
+        cell_vols: Vec<f64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TopologyMetrics {
+    raw_greyness: f64,
+    physical_greyness: f64,
+    vf_normalized_greyness: f64,
+}
+
+fn compute_topology_metrics(raw: &[f64], projected: Option<&[f64]>, vols: &[f64], vf: f64) -> TopologyMetrics {
+    let weighted_mnd = |vals: &[f64]| -> f64 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        if vols.len() == vals.len() {
+            let (mut num, mut den) = (0.0_f64, 0.0_f64);
+            for (&r, &v) in vals.iter().zip(vols) {
+                let rc = r.clamp(0.0, 1.0);
+                let w = v.max(0.0);
+                num += w * (4.0 * rc * (1.0 - rc));
+                den += w;
+            }
+            if den > 0.0 {
+                return num / den;
+            }
+        }
+        vals.iter()
+            .map(|&r| {
+                let rc = r.clamp(0.0, 1.0);
+                4.0 * rc * (1.0 - rc)
+            })
+            .sum::<f64>()
+            / vals.len() as f64
+    };
+    let raw_greyness = weighted_mnd(raw);
+    let physical_greyness = projected.map(weighted_mnd).unwrap_or(raw_greyness);
+    let vf_normalized_greyness = if vf > 1e-12 { physical_greyness / vf } else { physical_greyness };
+    TopologyMetrics { raw_greyness, physical_greyness, vf_normalized_greyness }
+}
+
+fn flatten_projected_densities(map: &BTreeMap<usize, Vec<f64>>) -> Option<Vec<f64>> {
+    if map.is_empty() {
+        return None;
+    }
+    if map.len() == 1 {
+        return map.values().next().cloned();
+    }
+    let mut flat = Vec::new();
+    for v in map.values() {
+        flat.extend_from_slice(v);
+    }
+    Some(flat)
 }
 
 fn read_and_promote_material_scalar(
@@ -66,7 +142,7 @@ fn read_and_promote_material_scalar(
                     return Ok(v);
                 }
             }
-            MaterialAssign::PropsTensor(map) => {
+            MaterialAssign::PropsTensor(map) | MaterialAssign::Override { overrides: map, .. } => {
                 if let Some(PropValue::Scalar(v)) = map.get(property) {
                     return Ok(*v);
                 }
@@ -80,10 +156,16 @@ fn read_and_promote_material_scalar(
     let doms = nyx_physics::LabelResolver::domains(model, region)?;
     if let Some(&d0) = doms.first() {
         if let Some(v) = mats.get(d0, property) {
-            if !matches!(spec.materials.get(region), Some(MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_))) {
-                let mut inline = mats.domains.get(&d0).cloned().unwrap_or_default();
-                inline.insert(property.to_string(), v);
-                spec.materials.insert(region.to_string(), MaterialAssign::Props(inline));
+            match spec.materials.get(region) {
+                Some(MaterialAssign::Override { .. }) => {
+                    set_spec_material_scalar(spec, region, property, v);
+                }
+                Some(MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_)) => {}
+                Some(MaterialAssign::Named(_) | MaterialAssign::Oriented { .. }) | None => {
+                    let mut inline = mats.domains.get(&d0).cloned().unwrap_or_default();
+                    inline.insert(property.to_string(), v);
+                    spec.materials.insert(region.to_string(), MaterialAssign::Props(inline));
+                }
             }
             return Ok(v);
         }
@@ -98,7 +180,7 @@ fn set_spec_material_scalar(spec: &mut ProblemSpec, region: &str, property: &str
         Some(MaterialAssign::Props(map)) => {
             map.insert(property.to_string(), val);
         }
-        Some(MaterialAssign::PropsTensor(map)) => {
+        Some(MaterialAssign::PropsTensor(map) | MaterialAssign::Override { overrides: map, .. }) => {
             map.insert(property.to_string(), PropValue::Scalar(val));
         }
         Some(MaterialAssign::Named(_)) | Some(MaterialAssign::Oriented { .. }) | None => {
@@ -109,8 +191,10 @@ fn set_spec_material_scalar(spec: &mut ProblemSpec, region: &str, property: &str
     }
 }
 
-fn parse_optimize_spec(args: &Value) -> Result<OptimizeSpec, Error> {
-    let mut opt: OptimizeSpec = match args.get("optimize").filter(|v| !v.is_null()) {
+fn parse_optimize_spec(args: &Value) -> Result<(OptimizeSpec, bool), Error> {
+    let opt_obj = args.get("optimize").filter(|v| !v.is_null());
+    let mut explicit_ftol = opt_obj.and_then(|v| v.get("ftol")).is_some_and(|v| !v.is_null());
+    let mut opt: OptimizeSpec = match opt_obj {
         Some(v) => serde_json::from_value(v.clone()).map_err(|e| Error::invalid(format!("`optimize`: {e}")))?,
         None => OptimizeSpec::default(),
     };
@@ -128,6 +212,7 @@ fn parse_optimize_spec(args: &Value) -> Result<OptimizeSpec, Error> {
     }
     if let Some(f) = args.get("ftol").and_then(Value::as_f64) {
         opt.ftol = f;
+        explicit_ftol = true;
     }
     if let Some(xt) = args.get("xtol").and_then(Value::as_f64) {
         opt.xtol = xt;
@@ -144,7 +229,7 @@ fn parse_optimize_spec(args: &Value) -> Result<OptimizeSpec, Error> {
             .map_err(|e| Error::invalid(format!("`continuation_schedule`: {e}")))?;
     }
     opt.validate_finite()?;
-    Ok(opt)
+    Ok((opt, explicit_ftol))
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -537,7 +622,7 @@ impl Engine {
         self.project.check(&self.registry)?;
         let (objective, params) = parse_objective_and_params(args)?;
         objective.validate(&params)?;
-        let _opt_spec = parse_optimize_spec(args)?;
+        let (_opt_spec, _) = parse_optimize_spec(args)?;
 
         let remesh = args.get("remesh").and_then(Value::as_bool).unwrap_or(false);
         let has_topology = params.iter().any(|p| matches!(p, DesignParam::TopologyDensity { .. }));
@@ -683,7 +768,46 @@ pub(crate) fn run_sensitivity_core(
         })
     };
 
-    let report = eval_at(model.mesh(), &model, &spec, &params, &shape_velocities)?;
+    let mut report = eval_at(model.mesh(), &model, &spec, &params, &shape_velocities)?;
+    if !report.projected_densities.is_empty() {
+        let mixed0 = model.mixed_mesh();
+        for (p_idx, prm) in params.iter().enumerate() {
+            if let DesignParam::TopologyDensity { domain, initial_density, densities, .. } = prm {
+                let dom_labels = model.domains(domain)?;
+                let design_cells: Vec<usize> = mixed0
+                    .cell_labels
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| dom_labels.contains(l))
+                    .map(|(ci, _)| ci)
+                    .collect();
+                let nc = design_cells.len();
+                let vols: Vec<f64> = design_cells.iter().map(|&ci| cell_measure_mixed(&mixed0, ci)).collect();
+                let raw_vec: Vec<f64> =
+                    if densities.len() == nc { densities.clone() } else { vec![initial_density.unwrap_or(0.5); nc] };
+                let vf = report.volume_fractions.get(&p_idx).copied().unwrap_or(0.0);
+                let metrics = compute_topology_metrics(
+                    &raw_vec,
+                    report.projected_densities.get(&p_idx).map(Vec::as_slice),
+                    &vols,
+                    vf,
+                );
+                report.aux_scalars.entry("raw_greyness".into()).or_insert(metrics.raw_greyness);
+                report.aux_scalars.entry("physical_greyness".into()).or_insert(metrics.physical_greyness);
+                report.aux_scalars.entry("vf_normalized_greyness".into()).or_insert(metrics.vf_normalized_greyness);
+                report.aux_scalars.entry("volume_fraction".into()).or_insert(vf);
+                let comp_opt = report.aux_scalars.get("compliance").copied().or_else(|| {
+                    matches!(objective, CompositeObjective::Leaf(SensitivityObjective::Compliance { target: None }))
+                        .then_some(report.objective)
+                });
+                if let Some(c_val) = comp_opt {
+                    if c_val.is_finite() {
+                        report.aux_scalars.entry("compliance_vf_normalized".into()).or_insert(c_val * vf);
+                    }
+                }
+            }
+        }
+    }
 
     let fd_json = if let Some(fd_val) = fd_opt {
         let (explicit_step, explicit_indices): (Option<f64>, Option<Vec<usize>>) = match &fd_val {
@@ -936,6 +1060,9 @@ pub(crate) fn run_sensitivity_core(
     });
     if include_densities && !report.projected_densities.is_empty() {
         out["projected_densities"] = json!(report.projected_densities);
+        if let Some(flat_d) = flatten_projected_densities(&report.projected_densities) {
+            out["densities"] = json!(flat_d);
+        }
     }
     if let Some(fd) = fd_json {
         out["fd_check"] = fd;
@@ -957,7 +1084,7 @@ pub(crate) fn run_optimize_core(
 
     let (objective, mut params) = parse_objective_and_params(args)?;
     objective.validate(&params)?;
-    let opt_spec = parse_optimize_spec(args)?;
+    let (opt_spec, explicit_ftol) = parse_optimize_spec(args)?;
 
     let _installed = femcore::progress::install(progress);
     let _opt_stage = femcore::progress::stage(format!("optimizing {target} ({})", opt_spec.algorithm));
@@ -1134,8 +1261,17 @@ pub(crate) fn run_optimize_core(
                 x0.extend_from_slice(&init_vec);
                 xmin.extend(std::iter::repeat_n(0.0, nc));
                 xmax.extend(std::iter::repeat_n(1.0, nc));
+                let cell_vols: Vec<f64> =
+                    filter.design_cells().iter().map(|&ci| cell_measure_mixed(&mixed0, ci)).collect();
                 topology_filters.insert(idx, filter.clone());
-                slots.push(ParamSlot::Topology { param_idx: idx, domain: domain.clone(), offset, len: nc, filter });
+                slots.push(ParamSlot::Topology {
+                    param_idx: idx,
+                    domain: domain.clone(),
+                    offset,
+                    len: nc,
+                    filter,
+                    cell_vols,
+                });
             }
         }
     }
@@ -1470,11 +1606,23 @@ pub(crate) fn run_optimize_core(
                 mma_opts.move_limit = opt_spec.move_limit;
                 mma_opts.max_it = stage.max_iters;
                 mma_opts.xtol = opt_spec.xtol;
+                let ftol_eff = if explicit_ftol { opt_spec.ftol } else { 1e-6 };
+                let mma_cancel = AtomicBool::new(cancel.load(Ordering::Acquire));
                 let mut first_eval_in_stage = true;
                 // Normalize `(f0, g0)` by initial L1 gradient norm so `sum |g0_scaled| == 1 == sum |gc|`
                 // across arbitrary SI units (aF..GHz..MJ), keeping dual multipliers well inside `[0, penalty]`.
                 let mut stage_obj_scale: Option<f64> = None;
+                let mut prev_x: Option<Vec<f64>> = None;
+                let mut prev_obj: Option<f64> = None;
+                let mut stage_iter: usize = 0;
+                let mut ftol_streak: usize = 0;
+                let mut max_step_last: f64 = f64::NAN;
+                let mut rel_obj_last: f64 = f64::NAN;
+                let mut custom_stop_reason: Option<StopReason> = None;
                 let mut mma_cb = |x_try: &[f64]| -> MmaEval {
+                    if cancel.load(Ordering::Acquire) {
+                        mma_cancel.store(true, Ordering::Release);
+                    }
                     match evaluate_candidate(x_try, &params_stage) {
                         Ok(rep) => {
                             if initial_objective.is_none() {
@@ -1518,9 +1666,46 @@ pub(crate) fn run_optimize_core(
                                     }
                                 }
                             }
+                            let max_viol = c_vals.iter().copied().fold(0.0_f64, f64::max);
+                            if let (Some(px), Some(pobj)) = (&prev_x, prev_obj) {
+                                stage_iter += 1;
+                                let max_dx =
+                                    x_try.iter().zip(px.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+                                let rel_df =
+                                    (rep.objective - pobj).abs() / rep.objective.abs().max(pobj.abs()).max(1e-30);
+                                max_step_last = max_dx;
+                                rel_obj_last = rel_df;
+                                femcore::progress::note(format!(
+                                    "stage {stage_idx} iter {stage_iter}: obj={:.6e}, rel_df={:.2e}, max_dx={:.2e}, max_viol={:.2e}",
+                                    rep.objective, rel_df, max_dx, max_viol
+                                ));
+                                if stage_iter >= 3 && max_viol <= 1e-4 {
+                                    if ftol_eff > 0.0 && rel_df <= ftol_eff {
+                                        ftol_streak += 1;
+                                    } else {
+                                        ftol_streak = 0;
+                                    }
+                                    if ftol_streak >= 3 && max_dx > mma_opts.xtol {
+                                        custom_stop_reason = Some(StopReason::FunctionTolerance);
+                                        mma_cancel.store(true, Ordering::Release);
+                                    }
+                                } else {
+                                    ftol_streak = 0;
+                                }
+                            } else {
+                                femcore::progress::note(format!(
+                                    "stage {stage_idx} init (beta={}): obj={:.6e}, max_viol={:.2e}",
+                                    stage.beta, rep.objective, max_viol
+                                ));
+                            }
+                            prev_x = Some(x_try.to_vec());
+                            prev_obj = Some(rep.objective);
                             MmaEval { f0: sense_sign * rep.objective * inv_scale, g0, c: c_vals, gc: gc_vecs }
                         }
                         Err(e) => {
+                            if matches!(e, Error::Cancelled) {
+                                mma_cancel.store(true, Ordering::Release);
+                            }
                             if matches!(e, Error::Cancelled) || first_eval_in_stage {
                                 eval_error = Some(e);
                             }
@@ -1533,7 +1718,7 @@ pub(crate) fn run_optimize_core(
                         }
                     }
                 };
-                let res = mma_cancellable(&mut mma_cb, &x_cur, &mma_opts, cancel);
+                let res = mma_cancellable(&mut mma_cb, &x_cur, &mma_opts, &mma_cancel);
                 if let Some(err) = eval_error.take() {
                     return Err(err);
                 }
@@ -1541,9 +1726,10 @@ pub(crate) fn run_optimize_core(
                     return Err(Error::Cancelled);
                 }
                 let s_out = stage_obj_scale.unwrap_or(1.0);
+                let stage_reason = custom_stop_reason.unwrap_or(res.reason);
                 x_cur = res.x;
                 total_iters += res.iterations;
-                final_reason = res.reason;
+                final_reason = stage_reason;
                 let phys_hist: Vec<f64> = res.history.iter().map(|&v| sense_sign * s_out * v).collect();
                 if stage_idx == 0 {
                     cumulative_history.extend_from_slice(&phys_hist);
@@ -1558,7 +1744,9 @@ pub(crate) fn run_optimize_core(
                     "iterations": res.iterations,
                     "objective": sense_sign * s_out * res.f0,
                     "constraints": res.constraints,
-                    "stop_reason": stop_reason_name(res.reason),
+                    "max_step": max_step_last.is_finite().then_some(max_step_last),
+                    "rel_obj_change": rel_obj_last.is_finite().then_some(rel_obj_last),
+                    "stop_reason": stop_reason_name(stage_reason),
                 }));
             }
             other => {
@@ -1568,15 +1756,20 @@ pub(crate) fn run_optimize_core(
     }
 
     // Ensure we have the exact sensitivity report at the final `x_cur` (cached hit if `x_cur` was last evaluated).
-    let final_report = evaluate_candidate(&x_cur, &params)?;
+    let mut final_report = evaluate_candidate(&x_cur, &params)?;
     drop(evaluate_candidate);
     let init_obj = initial_objective.unwrap_or(final_report.objective);
+    let compliance_val = final_report.aux_scalars.get("compliance").copied().or_else(|| {
+        matches!(objective, CompositeObjective::Leaf(SensitivityObjective::Compliance { target: None }))
+            .then_some(final_report.objective)
+    });
 
     // Build final parameter summary map and optionally apply optimal scalar/CAD parameters to `self.project`.
     let mut final_params_map = serde_json::Map::new();
     let mut updated_spec = base_spec.clone();
     let mut has_spec_slots = false;
     let mut final_eme_overrides: Vec<(usize, f64)> = Vec::new();
+    let mut primary_topology_metrics: Option<(TopologyMetrics, f64)> = None;
     for slot in &slots {
         match slot {
             ParamSlot::ParamVar { name, offset, .. } => {
@@ -1598,29 +1791,42 @@ pub(crate) fn run_optimize_core(
                 final_eme_overrides.push((*segment, v));
                 has_spec_slots = true;
             }
-            ParamSlot::Topology { param_idx, domain, offset, len, .. } => {
+            ParamSlot::Topology { param_idx, domain, offset, len, cell_vols, .. } => {
                 let vf = final_report.volume_fractions.get(param_idx).copied().unwrap_or(0.0);
-                let grey: f64 = final_report
-                    .projected_densities
-                    .get(param_idx)
-                    .map(|rb| {
-                        if rb.is_empty() {
-                            0.0
-                        } else {
-                            rb.iter().map(|&r| 4.0 * r * (1.0 - r)).sum::<f64>() / rb.len() as f64
-                        }
-                    })
-                    .unwrap_or(0.0);
-                final_params_map.insert(
-                    format!("topology:{domain}"),
-                    json!({
-                        "cells": len,
-                        "volume_fraction": vf,
-                        "greyness": grey,
-                        "min_raw": x_cur[*offset..*offset + *len].iter().copied().fold(1.0f64, f64::min),
-                        "max_raw": x_cur[*offset..*offset + *len].iter().copied().fold(0.0f64, f64::max),
-                    }),
+                let raw_slice = &x_cur[*offset..*offset + *len];
+                let metrics = compute_topology_metrics(
+                    raw_slice,
+                    final_report.projected_densities.get(param_idx).map(Vec::as_slice),
+                    cell_vols,
+                    vf,
                 );
+                if primary_topology_metrics.is_none() {
+                    primary_topology_metrics = Some((metrics, vf));
+                }
+                final_report.aux_scalars.entry("raw_greyness".into()).or_insert(metrics.raw_greyness);
+                final_report.aux_scalars.entry("physical_greyness".into()).or_insert(metrics.physical_greyness);
+                final_report
+                    .aux_scalars
+                    .entry("vf_normalized_greyness".into())
+                    .or_insert(metrics.vf_normalized_greyness);
+                final_report.aux_scalars.entry("volume_fraction".into()).or_insert(vf);
+                if let Some(c_val) = compliance_val.filter(|v| v.is_finite()) {
+                    final_report.aux_scalars.entry("compliance_vf_normalized".into()).or_insert(c_val * vf);
+                }
+                let mut topo_json = json!({
+                    "cells": len,
+                    "volume_fraction": vf,
+                    "greyness": metrics.physical_greyness,
+                    "raw_greyness": metrics.raw_greyness,
+                    "physical_greyness": metrics.physical_greyness,
+                    "vf_normalized_greyness": metrics.vf_normalized_greyness,
+                    "min_raw": raw_slice.iter().copied().fold(1.0f64, f64::min),
+                    "max_raw": raw_slice.iter().copied().fold(0.0f64, f64::max),
+                });
+                if let Some(c_val) = compliance_val.filter(|v| v.is_finite()) {
+                    topo_json["compliance_vf_normalized"] = json!(c_val * vf);
+                }
+                final_params_map.insert(format!("topology:{domain}"), topo_json);
             }
         }
     }
@@ -1675,6 +1881,15 @@ pub(crate) fn run_optimize_core(
             solved.scalars.push(("opt_initial_objective".into(), Scalar::Num(init_obj)));
             solved.scalars.push(("opt_final_objective".into(), Scalar::Num(final_report.objective)));
             solved.scalars.push(("opt_iterations".into(), Scalar::Num(total_iters as f64)));
+            if let Some((metrics, vf)) = primary_topology_metrics {
+                solved.scalars.push(("opt_volume_fraction".into(), Scalar::Num(vf)));
+                solved.scalars.push(("opt_raw_greyness".into(), Scalar::Num(metrics.raw_greyness)));
+                solved.scalars.push(("opt_physical_greyness".into(), Scalar::Num(metrics.physical_greyness)));
+                solved.scalars.push(("opt_vf_normalized_greyness".into(), Scalar::Num(metrics.vf_normalized_greyness)));
+                if let Some(c_val) = compliance_val.filter(|v| v.is_finite()) {
+                    solved.scalars.push(("opt_compliance_vf_normalized".into(), Scalar::Num(c_val * vf)));
+                }
+            }
 
             if has_topology {
                 let mixed = final_model.mixed_mesh();
@@ -1751,6 +1966,9 @@ pub(crate) fn run_optimize_core(
     });
     if !final_report.projected_densities.is_empty() {
         reply["projected_densities"] = json!(final_report.projected_densities);
+        if let Some(flat_d) = flatten_projected_densities(&final_report.projected_densities) {
+            reply["densities"] = json!(flat_d);
+        }
     }
 
     Ok(OptimizeOutcome {

@@ -45,6 +45,21 @@ const CHIP_STACK_ALLOWED_FIELDS: &[&str] = &[
     "overlay",
 ];
 
+const CPW_ALLOWED_FIELDS: &[&str] = &[
+    "w",
+    "s",
+    "t",
+    "layers",
+    "air_height",
+    "half_width",
+    "ground",
+    "gap_mesh_size",
+    "air_material",
+    "setup_dfs",
+    "order",
+    "overlay",
+];
+
 fn parse_layer_pair(v: &Value, what: &str) -> Result<(i16, i16), Error> {
     let arr = v
         .as_array()
@@ -493,6 +508,334 @@ impl Engine {
             "regions": region_names,
         }))
     }
+
+    /// Builds a 2D coplanar waveguide (CPW) cross-section (`dim == 2`) with layered substrate stack,
+    /// finite- or zero-thickness center and ground conductors (`t >= 0`), local gap mesh sizing box
+    /// (`Op::Size { region_box }`), and optional `dfs` electrostatic terminal/ground setup (`FR-S6-1`).
+    pub fn add_cpw(&mut self, args: &Value) -> Result<Value, Error> {
+        let obj = args
+            .as_object()
+            .ok_or_else(|| Error::invalid(format!("add_cpw: arguments must be a JSON object, got {args}")))?;
+        for k in obj.keys() {
+            if !CPW_ALLOWED_FIELDS.contains(&k.as_str()) {
+                return Err(Error::invalid(format!(
+                    "add_cpw: unknown field '{k}' (expected: {})",
+                    CPW_ALLOWED_FIELDS.join(", ")
+                )));
+            }
+        }
+        if self.project.geometry.dim != 2 {
+            return Err(Error::invalid(format!(
+                "add_cpw requires a 2D cross-section project (`project_new` with `dim: 2`), but current project has dim = {}",
+                self.project.geometry.dim
+            )));
+        }
+
+        let pos_f64 = |key: &str| -> Result<f64, Error> {
+            obj.get(key)
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid(format!("add_cpw: `{key}` is required and must be a finite number > 0")))
+        };
+        let w = pos_f64("w")?;
+        let s = pos_f64("s")?;
+        let t = match obj.get("t") {
+            None | Some(Value::Null) => 0.0,
+            Some(v) => v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .ok_or_else(|| Error::invalid("add_cpw: `t` must be a finite number >= 0"))?,
+        };
+
+        struct CpwLayerSpec {
+            name: String,
+            thickness: f64,
+            material: Option<Value>,
+        }
+        let layers: Vec<CpwLayerSpec> = match obj.get("layers") {
+            None | Some(Value::Null) => vec![CpwLayerSpec {
+                name: "substrate".into(),
+                thickness: (10.0 * (w + 2.0 * s)).max(500.0e-6),
+                material: Some(json!({ "eps_r": 11.45 })),
+            }],
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .ok_or_else(|| Error::invalid("add_cpw: `layers` must be a non-empty array"))?;
+                let mut out = Vec::with_capacity(arr.len());
+                let mut seen_names = std::collections::BTreeSet::new();
+                for (i, item) in arr.iter().enumerate() {
+                    let lo = item
+                        .as_object()
+                        .ok_or_else(|| Error::invalid(format!("add_cpw: layers[{i}] must be an object")))?;
+                    let nm = lo
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|nm| !nm.is_empty())
+                        .ok_or_else(|| Error::invalid(format!("add_cpw: layers[{i}].name must be a non-empty string")))?
+                        .to_string();
+                    if nm == "air" || !seen_names.insert(nm.clone()) {
+                        return Err(Error::invalid(format!("add_cpw: duplicate or reserved layer name '{nm}'")));
+                    }
+                    let thk =
+                        lo.get("thickness").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0).ok_or_else(
+                            || Error::invalid(format!("add_cpw: layers[{i}].thickness must be finite and > 0")),
+                        )?;
+                    let mat = lo.get("material").filter(|m| !m.is_null()).cloned();
+                    out.push(CpwLayerSpec { name: nm, thickness: thk, material: mat });
+                }
+                out
+            }
+        };
+        let total_sub_thickness: f64 = layers.iter().map(|l| l.thickness).sum();
+        let air_height = match obj.get("air_height") {
+            None | Some(Value::Null) => (10.0 * (w + 2.0 * s)).max(total_sub_thickness).max(2.0 * t + 10.0 * s),
+            Some(v) => v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > t)
+                .ok_or_else(|| Error::invalid("add_cpw: `air_height` must be finite and > t"))?,
+        };
+        let half_width = match obj.get("half_width") {
+            None | Some(Value::Null) => (10.0 * (w + 2.0 * s)).max(5.0 * w + 10.0 * s),
+            Some(v) => v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.5 * w + s)
+                .ok_or_else(|| Error::invalid("add_cpw: `half_width` must be finite and > w/2 + s"))?,
+        };
+        let ground_mode = match obj.get("ground") {
+            None | Some(Value::Null) => "outer",
+            Some(v) => match v.as_str() {
+                Some("outer") => "outer",
+                Some("planes") => "planes",
+                _ => return Err(Error::invalid("add_cpw: `ground` must be \"outer\" or \"planes\"")),
+            },
+        };
+        let gap_mesh_size = match obj.get("gap_mesh_size") {
+            None | Some(Value::Null) => {
+                if t > 0.0 {
+                    (s / 6.0).min(t.max(s / 12.0))
+                } else {
+                    s / 6.0
+                }
+            }
+            Some(v) => v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid("add_cpw: `gap_mesh_size` must be finite and > 0"))?,
+        };
+        let setup_dfs = match obj.get("setup_dfs") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err(Error::invalid("add_cpw: `setup_dfs` must be true or false")),
+        };
+        let order = match obj.get("order") {
+            None | Some(Value::Null) => 2u64,
+            Some(v) => match v.as_u64() {
+                Some(1 | 2) => v.as_u64().unwrap(),
+                _ => return Err(Error::invalid("add_cpw: `order` must be 1 or 2")),
+            },
+        };
+        let add_overlay = match obj.get("overlay") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err(Error::invalid("add_cpw: `overlay` must be true or false")),
+        };
+        let air_material =
+            obj.get("air_material").filter(|m| !m.is_null()).cloned().unwrap_or_else(|| json!({ "eps_r": 1.0 }));
+
+        let mut copy = self.project.geometry.clone();
+        let mut regions: Vec<Value> = Vec::new();
+        let mut region_names: Vec<String> = Vec::with_capacity(layers.len() + 1);
+        let mut z_cur = 0.0_f64;
+        for layer in &layers {
+            let z_bot = z_cur - layer.thickness;
+            let rect_name = free_feature_name(&copy, &format!("{}_rect", layer.name));
+            geometry::add_feature(
+                &mut copy,
+                "Rect",
+                Some(&rect_name),
+                &json!({ "min": [-half_width, z_bot], "max": [half_width, z_cur] }),
+            )?;
+            regions.push(json!({ "name": layer.name, "input": rect_name }));
+            region_names.push(layer.name.clone());
+            z_cur = z_bot;
+        }
+        let z_bottom = z_cur;
+
+        let (center_selector, ground_selectors, air_feat_name) = if t == 0.0 {
+            let air_name = free_feature_name(&copy, "air_box");
+            geometry::add_feature(
+                &mut copy,
+                "Rect",
+                Some(&air_name),
+                &json!({ "min": [-half_width, 0.0], "max": [half_width, air_height] }),
+            )?;
+
+            let make_sheet =
+                |list: &mut geom::model::FeatureList, base: &str, x0: f64, x1: f64| -> Result<String, Error> {
+                    let pname = free_feature_name(list, &format!("{base}_wire"));
+                    geometry::add_feature(list, "Polygon", Some(&pname), &json!({ "pts": [[x0, 0.0], [x1, 0.0]] }))?;
+                    let sname = free_feature_name(list, base);
+                    geometry::add_feature(list, "Sheet", Some(&sname), &json!({ "input": pname, "z": 0.0 }))?;
+                    Ok(sname)
+                };
+            let center_sh = make_sheet(&mut copy, "cpw_center", -0.5 * w, 0.5 * w)?;
+            let gnd_l_sh = make_sheet(&mut copy, "cpw_gnd_left", -half_width, -(0.5 * w + s))?;
+            let gnd_r_sh = make_sheet(&mut copy, "cpw_gnd_right", 0.5 * w + s, half_width)?;
+
+            let mut gnds = vec![gnd_l_sh, gnd_r_sh];
+            if ground_mode == "outer" {
+                gnds.push("outer".into());
+            }
+            (center_sh, gnds, air_name)
+        } else {
+            let air_raw = free_feature_name(&copy, "air_raw");
+            geometry::add_feature(
+                &mut copy,
+                "Rect",
+                Some(&air_raw),
+                &json!({ "min": [-half_width, 0.0], "max": [half_width, air_height] }),
+            )?;
+            let ctr_r = free_feature_name(&copy, "cpw_center_rect");
+            geometry::add_feature(
+                &mut copy,
+                "Rect",
+                Some(&ctr_r),
+                &json!({ "min": [-0.5 * w, 0.0], "max": [0.5 * w, t] }),
+            )?;
+            let gl_r = free_feature_name(&copy, "cpw_gnd_left_rect");
+            geometry::add_feature(
+                &mut copy,
+                "Rect",
+                Some(&gl_r),
+                &json!({ "min": [-half_width, 0.0], "max": [-(0.5 * w + s), t] }),
+            )?;
+            let gr_r = free_feature_name(&copy, "cpw_gnd_right_rect");
+            geometry::add_feature(
+                &mut copy,
+                "Rect",
+                Some(&gr_r),
+                &json!({ "min": [0.5 * w + s, 0.0], "max": [half_width, t] }),
+            )?;
+            let air_cut = free_feature_name(&copy, "air_box");
+            geometry::add_feature(
+                &mut copy,
+                "Difference",
+                Some(&air_cut),
+                &json!({ "a": air_raw, "b": [ctr_r, gl_r, gr_r] }),
+            )?;
+
+            let tol = (0.25 * s).min(0.25 * (air_height - t).max(1e-12)).min(0.25 * total_sub_thickness).max(1e-12);
+            let center_sel = format!(
+                "outer & in_box([{:.12e}, 0, {:.12e}], [{:.12e}, 0, {:.12e}])",
+                -0.5 * w - tol,
+                -tol,
+                0.5 * w + tol,
+                t + tol
+            );
+            let gnds = if ground_mode == "outer" {
+                vec![format!(
+                    "outer & !in_box([{:.12e}, 0, {:.12e}], [{:.12e}, 0, {:.12e}])",
+                    -0.5 * w - tol,
+                    -tol,
+                    0.5 * w + tol,
+                    t + tol
+                )]
+            } else {
+                vec![
+                    format!(
+                        "outer & in_box([{:.12e}, 0, {:.12e}], [{:.12e}, 0, {:.12e}])",
+                        -half_width - tol,
+                        -tol,
+                        -(0.5 * w + 0.75 * s),
+                        t + tol
+                    ),
+                    format!(
+                        "outer & in_box([{:.12e}, 0, {:.12e}], [{:.12e}, 0, {:.12e}])",
+                        0.5 * w + 0.75 * s,
+                        -tol,
+                        half_width + tol,
+                        t + tol
+                    ),
+                ]
+            };
+            (center_sel, gnds, air_cut)
+        };
+
+        regions.push(json!({ "name": "air", "input": air_feat_name }));
+        region_names.push("air".into());
+
+        if add_overlay {
+            if let Some(existing_ov) =
+                copy.features.iter().find(|f| matches!(f.op, geom::model::Op::Overlay { .. })).map(|f| f.name.clone())
+            {
+                geometry::update_feature(&mut copy, &existing_ov, &json!({ "regions": regions }))?;
+            } else {
+                geometry::add_feature(&mut copy, "Overlay", None, &json!({ "regions": regions }))?;
+            }
+        }
+
+        let pad = 0.5 * s;
+        let z_pad = 0.5 * s;
+        let gap_box = [[-0.5 * w - s - pad, 0.0, -z_pad], [0.5 * w + s + pad, 0.0, t + z_pad]];
+        let size_feat = free_feature_name(&copy, "cpw_gap_size");
+        let size_sel = format!("region(air) | region({})", layers[0].name);
+        geometry::add_feature(
+            &mut copy,
+            "Size",
+            Some(&size_feat),
+            &json!({ "sel": size_sel, "h": gap_mesh_size, "box": gap_box }),
+        )?;
+
+        copy.validate().map_err(|e| Error::invalid(format!("add_cpw: {e}")))?;
+        self.project.geometry = copy;
+
+        if setup_dfs {
+            let default_h = crate::project::MeshSettings::default().h;
+            if !self.project.mesh.h.is_finite()
+                || self.project.mesh.h <= 0.0
+                || (self.project.mesh.h - default_h).abs() <= 1e-18
+                || self.project.mesh.h > 0.5 * half_width
+            {
+                self.project.mesh.h = (0.25 * half_width).max(12.0 * gap_mesh_size);
+            }
+            if self.project.spec("dfs").is_none() {
+                self.call("add_physics", &json!({ "physics": "dfs", "study": "electrostatic", "order": order }))?;
+            } else {
+                self.call("set_study", &json!({ "physics": "dfs", "kind": "electrostatic", "order": order }))?;
+            }
+            self.call("set_material", &json!({ "physics": "dfs", "region": "air", "material": air_material }))?;
+            for layer in &layers {
+                if let Some(ref mat) = layer.material {
+                    self.call("set_material", &json!({ "physics": "dfs", "region": layer.name, "material": mat }))?;
+                }
+            }
+            self.call(
+                "add_condition",
+                &json!({ "physics": "dfs", "on": center_selector, "kind": "terminal", "params": { "name": "center" } }),
+            )?;
+            for gsel in &ground_selectors {
+                self.call("add_condition", &json!({ "physics": "dfs", "on": gsel, "kind": "ground", "params": {} }))?;
+            }
+        }
+
+        Ok(json!({
+            "regions": region_names,
+            "center_selector": center_selector,
+            "ground_selectors": ground_selectors,
+            "gap_size_feature": size_feat,
+            "gap_box": gap_box,
+            "gap_mesh_size": gap_mesh_size,
+            "half_width": half_width,
+            "air_height": air_height,
+            "z_bottom": z_bottom,
+            "total_substrate_thickness": total_sub_thickness,
+            "t": t,
+            "dfs_configured": setup_dfs,
+        }))
+    }
 }
 
 fn infer_xy_bbox(list: &geom::model::FeatureList) -> Result<[f64; 4], Error> {
@@ -540,35 +883,41 @@ fn infer_xy_bbox(list: &geom::model::FeatureList) -> Result<[f64; 4], Error> {
                     include(val(&p[0])?, val(&p[1])?);
                 }
             }
-            Op::Polygons { polygons, .. } => {
-                for ring in polygons {
-                    for p in ring {
-                        include(val(&p[0])?, val(&p[1])?);
-                    }
-                }
-            }
             Op::Contour { segs } => {
-                for seg in segs {
-                    match seg {
+                for s in segs {
+                    match s {
                         geom::model::ContourSeg::Line { p0, p1, .. } => {
                             include(val(&p0[0])?, val(&p0[1])?);
                             include(val(&p1[0])?, val(&p1[1])?);
                         }
-                        geom::model::ContourSeg::Arc { p0, p1, .. } => {
-                            include(val(&p0[0])?, val(&p0[1])?);
-                            include(val(&p1[0])?, val(&p1[1])?);
+                        geom::model::ContourSeg::Arc { center, r, .. } => {
+                            let (cx, cy, rv) = (val(&center[0])?, val(&center[1])?, val(r)?.abs());
+                            include(cx - rv, cy - rv);
+                            include(cx + rv, cy + rv);
+                        }
+                        geom::model::ContourSeg::EllArc { center, radii, .. } => {
+                            let (cx, cy) = (val(&center[0])?, val(&center[1])?);
+                            let rm = val(&radii[0])?.abs().max(val(&radii[1])?.abs());
+                            include(cx - rm, cy - rm);
+                            include(cx + rm, cy + rm);
                         }
                         geom::model::ContourSeg::QuadBezier { p0, p1, p2, .. } => {
-                            include(val(&p0[0])?, val(&p0[1])?);
-                            include(val(&p1[0])?, val(&p1[1])?);
-                            include(val(&p2[0])?, val(&p2[1])?);
+                            for p in [p0, p1, p2] {
+                                include(val(&p[0])?, val(&p[1])?);
+                            }
                         }
                         geom::model::ContourSeg::CubicBezier { p0, p1, p2, p3, .. } => {
-                            include(val(&p0[0])?, val(&p0[1])?);
-                            include(val(&p1[0])?, val(&p1[1])?);
-                            include(val(&p2[0])?, val(&p2[1])?);
-                            include(val(&p3[0])?, val(&p3[1])?);
+                            for p in [p0, p1, p2, p3] {
+                                include(val(&p[0])?, val(&p[1])?);
+                            }
                         }
+                    }
+                }
+            }
+            Op::Polygons { polygons, .. } => {
+                for ring in polygons {
+                    for p in ring {
+                        include(val(&p[0])?, val(&p[1])?);
                     }
                 }
             }

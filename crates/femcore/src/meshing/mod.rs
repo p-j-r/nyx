@@ -802,7 +802,14 @@ fn try_mesh_3d_via_cdt_raw(
     want: &[f64],
     skip: &[bool],
     use_structured: bool,
-) -> Result<(SimplexMesh, Option<crate::adapt::topo3::TaggedTopo3>), String> {
+) -> Result<
+    (
+        SimplexMesh,
+        Option<crate::adapt::topo3::TaggedTopo3>,
+        Vec<String>,
+    ),
+    String,
+> {
     let nr = ev.regions().len();
     let mut region_h = vec![plan.opts.h; nr];
     if !use_structured {
@@ -822,7 +829,52 @@ fn try_mesh_3d_via_cdt_raw(
     }
     let mut face_h: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
     let cx = ev.complex();
+    if let Some(md) = plan.opts.max_dev {
+        for fi in 0..cx.faces.len() as u32 {
+            if let Some(rad) = cx.facet_radius(fi) {
+                let hc = 2.0 * (2.0 * rad * md).sqrt();
+                if hc.is_finite() && hc > 0.0 {
+                    face_h
+                        .entry(fi)
+                        .and_modify(|h| *h = h.min(hc))
+                        .or_insert(hc);
+                }
+            }
+        }
+        for (ei, e3) in cx.edges3.iter().enumerate() {
+            if let Some(rad) = geomdrive3::edge3_radius(cx, ei) {
+                let hc = 2.0 * (2.0 * rad * md).sqrt();
+                if hc.is_finite() && hc > 0.0 {
+                    for &fi in &e3.faces {
+                        face_h
+                            .entry(fi)
+                            .and_modify(|h| *h = h.min(hc))
+                            .or_insert(hc);
+                    }
+                }
+            }
+        }
+    }
+    let mut box_sizes: Vec<cdt3d::BoxSizeRule3> = Vec::new();
     for rule in ev.size_rules() {
+        if let Some([b_lo, b_hi]) = rule.region_box {
+            if let Some(rh) = rule.h {
+                let lo = [
+                    b_lo[0].min(b_hi[0]),
+                    b_lo[1].min(b_hi[1]),
+                    b_lo[2].min(b_hi[2]),
+                ];
+                let hi = [
+                    b_lo[0].max(b_hi[0]),
+                    b_lo[1].max(b_hi[1]),
+                    b_lo[2].max(b_hi[2]),
+                ];
+                let rf =
+                    (rule.entities.kind == EntityKind::Regions).then(|| rule.entities.ids.clone());
+                box_sizes.push((lo, hi, rf, rh));
+            }
+            continue;
+        }
         match rule.entities.kind {
             EntityKind::Regions => {
                 if let Some(rh) = rule.h {
@@ -842,24 +894,79 @@ fn try_mesh_3d_via_cdt_raw(
                     if let (Some(md), Some(rad)) = (rule.max_dev, cx.facet_radius(fi)) {
                         hf = hf.min(2.0 * (2.0 * rad * md).sqrt());
                     }
+                    if let Some(md) = rule.max_dev {
+                        for (ei, e3) in cx.edges3.iter().enumerate() {
+                            if e3.faces.contains(&fi) {
+                                if let Some(rad) = geomdrive3::edge3_radius(cx, ei) {
+                                    hf = hf.min(2.0 * (2.0 * rad * md).sqrt());
+                                }
+                            }
+                        }
+                    }
                     if hf.is_finite() && hf > 0.0 {
                         face_h.insert(fi, hf);
                     }
                 }
             }
-            EntityKind::Edges | EntityKind::Vertices => {}
+            EntityKind::Edges => {
+                for &ei in &rule.entities.ids {
+                    let mut he = rule.h.unwrap_or(f64::INFINITY);
+                    if let (Some(md), Some(rad)) =
+                        (rule.max_dev, geomdrive3::edge3_radius(cx, ei as usize))
+                    {
+                        he = he.min(2.0 * (2.0 * rad * md).sqrt());
+                    }
+                    if he.is_finite() && he > 0.0 {
+                        if let Some(e3) = cx.edges3.get(ei as usize) {
+                            for &fi in &e3.faces {
+                                face_h
+                                    .entry(fi)
+                                    .and_modify(|h| *h = h.min(he))
+                                    .or_insert(he);
+                            }
+                        }
+                    }
+                }
+            }
+            EntityKind::Vertices => {}
         }
     }
 
-    let plc_in = cdt3d::plc_input_from_tagged_filtered(plc, ev, labels, &region_h, &face_h, skip);
+    let mut plc_in =
+        cdt3d::plc_input_from_tagged_filtered(plc, ev, labels, &region_h, &face_h, skip);
+    plc_in.box_sizes = box_sizes;
     if plc_in.verts.len() < 4 || plc_in.tris.is_empty() {
         return Err("filtered TaggedPlc has fewer than 4 vertices or 0 triangles".into());
     }
+    let eff_max_cells = plan
+        .opts
+        .max_cells
+        .unwrap_or_else(|| effective_simple_max_cells(None));
+    let (max_refine_points, max_steiner_points) = if let Some(mc) = plan.opts.max_cells {
+        ((mc / 3).max(5_000), mc.max(10_000))
+    } else {
+        (
+            (eff_max_cells / 4).max(250_000),
+            (eff_max_cells / 2).max(500_000),
+        )
+    };
     let cdt_opts = cdt3d::Cdt3dOptions {
         max_edge_len: Some(plan.opts.h),
+        max_refine_points,
+        max_steiner_points,
         ..cdt3d::Cdt3dOptions::default()
     };
     let cdt_out = cdt3d::tetrahedralize_plc(&plc_in, &cdt_opts)?;
+    let mut warnings = Vec::new();
+    if cdt_out.report.refine_capped {
+        let total_steiner = cdt_out.report.steiner_segment_points
+            + cdt_out.report.steiner_facet_points
+            + cdt_out.report.steiner_interior_points;
+        warnings.push(format!(
+            "3D Delaunay refinement hit Steiner point cap (interior={}, total={total_steiner}, max_refine_points={max_refine_points}, max_steiner_points={max_steiner_points}); increase h or raise max_cells",
+            cdt_out.report.steiner_interior_points,
+        ));
+    }
     let tags = if matches!(plan.mesher, Mesher::Adaptive(_)) {
         let (_work_mesh, tags) = cdt_out.to_tagged_adapt_mesh(labels)?;
         Some(tags)
@@ -867,8 +974,23 @@ fn try_mesh_3d_via_cdt_raw(
         None
     };
     let solver_mesh = cdt_out.to_solver_mesh_with_labels(labels)?;
+    for &fi in face_h.keys() {
+        if let Some(lab) = labels.label_of_edge(fi) {
+            let count = solver_mesh
+                .facet_labels
+                .iter()
+                .filter(|&&l| l == lab)
+                .count();
+            if count > 0 && count < 4 {
+                warnings.push(format!(
+                    "refined face '{}' (label {lab}) produced only {count} boundary triangle(s); reduce the face Size h or max_dev for port/interface accuracy",
+                    cx.facet_name(fi)
+                ));
+            }
+        }
+    }
     pml_geom3::verify_tagged_plc_pml_shell_tolerance(ev, labels, &solver_mesh)?;
-    Ok((solver_mesh, tags))
+    Ok((solver_mesh, tags, warnings))
 }
 
 fn mesh_3d_physical_interior(
@@ -910,14 +1032,14 @@ fn mesh_3d_physical_interior(
         });
     if let Some(res) = cdt_outcome {
         match res {
-            Ok((solver_mesh, tags)) => {
+            Ok((solver_mesh, tags, cdt_warnings)) => {
                 let cells = Mesh::from_solver_mesh(&solver_mesh)?;
                 let g0 = MeshedGeom {
                     mesh: solver_mesh,
                     cells: Some(cells),
                     labels,
                     eval: std::sync::Arc::new(ev),
-                    warnings: Vec::new(),
+                    warnings: cdt_warnings,
                 };
                 let (mut g, report) = match plan.mesher {
                     Mesher::Simple => (g0, None),
@@ -1235,9 +1357,9 @@ pub(crate) fn uses_prismatic_stack_mesher_with_active(
         }
     }
     // Route Z-axis planar layered stacks (`Cap | Lateral` only, full overlay present, no lateral periodic
-    // walls on `Simple` meshes) to the graded prismatic slab mesher when either an active Z-slab is thin
-    // (`< 0.5 * opts.h`) or a region `SizeRule` sets `min_layers > 0` or `h < 0.5 * opts.h`.
-    if !matches!(plan.mesher, Mesher::Simple) || st.axis != geom::model::Axis::Z {
+    // walls or `active_domains` filtering) to the graded prismatic slab mesher when either an active Z-slab
+    // is thin (`< 0.5 * opts.h`) or a region `SizeRule` sets `min_layers > 0` or `h < 0.5 * opts.h`.
+    if active_domains.is_some() || st.axis != geom::model::Axis::Z {
         return false;
     }
     let has_lateral_periodic = ev
@@ -1271,7 +1393,8 @@ pub(crate) fn uses_prismatic_stack_mesher_with_active(
         span > 0.0 && span < h_half && l.region_of.iter().flatten().any(|&r| is_meshable(r))
     });
     let has_region_rule = ev.size_rules().iter().any(|rule| {
-        rule.entities.kind == geom::select::EntityKind::Regions
+        rule.region_box.is_none()
+            && rule.entities.kind == geom::select::EntityKind::Regions
             && rule.entities.ids.iter().any(|&r| is_meshable(r))
             && (rule.min_layers.is_some_and(|ml| ml > 0.0)
                 || rule.h.is_some_and(|rh| rh > 0.0 && rh < h_half))

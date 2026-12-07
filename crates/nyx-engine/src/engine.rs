@@ -9,7 +9,7 @@
 //! never has to remember to invalidate them: a result whose key is not the one its physics has now is *stale* and says so. A key is a cache key
 //! (ADR 64, ADR 84): it is never stored in a file or sent to a front-end.
 
-use crate::jobs::{JobId, JobOutput, JobRunner, Lane, Opened, OptimizeOutcome};
+use crate::jobs::{JobId, JobOutput, JobRunner, JobState, Lane, Opened, OptimizeOutcome};
 use crate::meshing::{FemcoreMesher, MeshedModel, Mesher};
 use crate::project::Project;
 use crate::queue::{solve_key, JobMeta, QueueOpts, SolveSummary, Stages};
@@ -37,6 +37,9 @@ pub struct EngineSnapshot {
     results: BTreeMap<String, Stored>,
     checks: BTreeMap<String, crate::validated::Check>,
 }
+
+/// Callback invoked with human-readable live progress lines during queued jobs (`--progress`).
+pub type ProgressSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct Stored {
@@ -101,6 +104,15 @@ pub(crate) enum Pending {
     Export,
 }
 
+/// Incremental cursor tracking streamed job stages, notes, and completion lines for `--progress`.
+#[derive(Clone, Debug, Default)]
+pub struct ProgressStreamState {
+    emitted: Vec<String>,
+    last_stage: String,
+    last_pct: Option<u8>,
+    header_emitted: bool,
+}
+
 pub struct Engine {
     pub(crate) registry: Registry,
     pub(crate) mesher: Arc<dyn Mesher>,
@@ -150,6 +162,10 @@ pub struct Engine {
     /// what solves of this machine have cost, learned from the workers (`estimate.rs`), and how the engine asks the machine about its memory
     pub(crate) history: Arc<crate::estimate::History>,
     pub(crate) memory_probe: crate::estimate::MemoryProbe,
+    /// Optional explicit solver RAM ceiling in bytes (configured via CLI `--memory MB`).
+    pub(crate) memory_ceiling: Option<u64>,
+    /// Optional live progress line sink (used by CLI `--progress`).
+    pub(crate) progress_sink: Option<ProgressSink>,
     /// default timeout in seconds when waiting for free memory during admission (`None` waits indefinitely unless `NYX_MEMORY_WAIT_TIMEOUT_S` is set)
     pub(crate) memory_wait_timeout: Option<f64>,
     /// what the mesh-convergence checks of this session found, by the problem key they were made for (`validated.rs`)
@@ -384,6 +400,8 @@ impl Engine {
             isolable: false,
             history: Arc::new(crate::estimate::History::default()),
             memory_probe: Arc::new(crate::process::system_memory),
+            memory_ceiling: None,
+            progress_sink: None,
             memory_wait_timeout: None,
             checks: BTreeMap::new(),
             path_roots: Vec::new(),
@@ -523,6 +541,74 @@ impl Engine {
     /// Returns the engine's caller-level default `memory_wait_timeout_s`.
     pub fn memory_wait_timeout(&self) -> Option<f64> {
         self.memory_wait_timeout
+    }
+
+    /// Sets an explicit upper RAM ceiling in bytes for solver admission guards (for CLI `--memory MB`).
+    pub fn set_memory_ceiling(&mut self, bytes: Option<u64>) {
+        self.memory_ceiling = bytes;
+    }
+
+    /// Returns the explicit solver RAM ceiling in bytes, if configured.
+    pub fn memory_ceiling(&self) -> Option<u64> {
+        self.memory_ceiling
+    }
+
+    /// Sets a live sink invoked with human-readable progress lines while waiting on jobs (`--progress`).
+    pub fn set_progress_sink(&mut self, sink: Option<ProgressSink>) {
+        self.progress_sink = sink;
+    }
+
+    /// Returns true when a live progress sink is configured.
+    pub fn has_progress_sink(&self) -> bool {
+        self.progress_sink.is_some()
+    }
+
+    /// Streams any newly logged or updated job progress stages/notes to `self.progress_sink`, if set.
+    pub fn stream_job_progress(&self, id: JobId, state: &mut ProgressStreamState) {
+        let Some(sink) = &self.progress_sink else { return };
+        let info = self.jobs.info(id);
+        if !state.header_emitted {
+            if let Some(ref i) = info {
+                let status_str = match i.state {
+                    JobState::Queued => "queued",
+                    JobState::Running => "running",
+                    JobState::Done => "done",
+                    JobState::Cancelled => "cancelled",
+                    JobState::Failed(_) => "failed",
+                };
+                sink(&format!("job {id}: {} [{status_str}]", i.label));
+                state.header_emitted = true;
+            }
+        }
+        let log = self.jobs.log(id);
+        for (idx, line) in log.iter().enumerate() {
+            if idx < state.emitted.len() {
+                if state.emitted[idx] != *line {
+                    sink(line);
+                    state.emitted[idx] = line.clone();
+                }
+            } else {
+                sink(line);
+                state.emitted.push(line.clone());
+            }
+        }
+        if let Some(i) = info {
+            let pct = i.fraction.map(|f| (f.clamp(0.0, 1.0) * 100.0).round() as u8);
+            let pct_advanced = pct.is_some_and(|p| state.last_pct.is_none_or(|lp| p >= lp.saturating_add(10)));
+            if !i.stage.is_empty() && (i.stage != state.last_stage || pct_advanced) {
+                let open_stage = format!("{} ...", i.stage);
+                let already_in_log = state.emitted.iter().any(|l| l.trim() == open_stage);
+                if !already_in_log || pct_advanced {
+                    if let Some(p) = pct {
+                        sink(&format!("{} ({p}%, {:.1} s)", i.stage, i.stage_seconds));
+                    } else {
+                        sink(&format!("{} ({:.1} s)", i.stage, i.stage_seconds));
+                    }
+                }
+                state.last_stage = i.stage;
+                state.last_pct = pct;
+            }
+        }
     }
 
     /// Names the worker program (`nyx-worker`, built from this crate) that solves run in when they are isolated: a solve in a child process
@@ -843,6 +929,50 @@ impl Engine {
     /// The mesh the latest result of `physics` was solved on.
     pub fn result_model(&self, physics: &str) -> Option<&Arc<MeshedModel>> {
         Some(&self.results.get(physics)?.model)
+    }
+
+    /// Looks up a solved result by active physics id (`results`) or stashed slot name (`saved_results`).
+    pub(crate) fn stored_result(&self, key: &str) -> Option<&Stored> {
+        self.results.get(key).or_else(|| self.saved_results.get(key).map(|(s, _)| s))
+    }
+
+    /// Looks up a solved result and any stashed problem spec by active physics id or stashed slot name.
+    pub(crate) fn stored_result_with_spec(&self, key: &str) -> Option<(&Stored, Option<&nyx_physics::ProblemSpec>)> {
+        if let Some(s) = self.results.get(key) {
+            return Some((s, self.project.spec(key)));
+        }
+        self.saved_results.get(key).map(|(s, spec)| (s, spec.as_ref()))
+    }
+
+    /// All available result keys: active physics ids followed by distinct stashed slot names.
+    pub(crate) fn available_result_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.results.keys().cloned().collect();
+        for slot in self.saved_results.keys() {
+            if !self.results.contains_key(slot) {
+                keys.push(slot.clone());
+            }
+        }
+        keys
+    }
+
+    /// Formatted suffix listing currently solved or stashed result keys when non-empty.
+    pub(crate) fn available_results_suffix(&self) -> String {
+        let keys = self.available_result_keys();
+        if keys.is_empty() {
+            String::new()
+        } else {
+            format!(" (the results are: {})", keys.join(", "))
+        }
+    }
+
+    /// Returns the stored active or stashed result for `key`, or a user-facing error naming available keys.
+    pub(crate) fn require_stored_result(&self, key: &str) -> Result<&Stored, Error> {
+        self.stored_result(key).ok_or_else(|| {
+            Error::invalid(format!(
+                "there is no result for '{key}' yet; solve first{}",
+                self.available_results_suffix()
+            ))
+        })
     }
 
     /// Saves a named snapshot of the latest solved result (and its problem spec) of `physics`
@@ -1194,8 +1324,8 @@ impl Engine {
         let warm_link = opts.warm.clone();
         let jobs_handle = self.jobs.clone();
         let estimate_slot: Arc<std::sync::Mutex<Option<crate::estimate::Estimate>>> = Default::default();
-        let (history, probe, force, slot) =
-            (self.history.clone(), self.memory_probe.clone(), opts.force, estimate_slot.clone());
+        let (history, probe, memory_ceiling, force, slot) =
+            (self.history.clone(), self.memory_probe.clone(), self.memory_ceiling, opts.force, estimate_slot.clone());
         let slot_id = shared_id.clone();
         let used_shared = shared.is_some();
         let id = if let Some((q, spec, program)) = shared {
@@ -1210,6 +1340,8 @@ impl Engine {
                 project: project.clone(),
                 sizing,
                 history,
+                probe,
+                memory_ceiling,
                 chain,
                 slot,
                 warm_link,
@@ -1240,15 +1372,16 @@ impl Engine {
                 let mut model =
                     resolve_solve_mesh(cached, &stages, &mesh_key, None, &mesher, &project, &sizing, &progress)?;
                 stages.put_mesh(&mesh_key, &model);
-                // what this solve is expected to cost, from the solves this machine has run; it starts only when the memory is there
-                let est = history.estimate(
-                    &crate::estimate::chain_key_for_project(&project, &chain),
-                    model.mesh().dim() as u8,
-                    model.mesh().n_cells() as u64,
-                );
+                // what this solve is expected to cost, from the solves this machine has run; else an analytical cold-start guard
+                let chain_key = crate::estimate::chain_key_for_project(&project, &chain);
+                let est = history.estimate(&chain_key, model.mesh().dim() as u8, model.mesh().n_cells() as u64);
                 if let Some(est) = &est {
                     *slot.lock().expect("estimate") = Some(est.clone());
-                    crate::estimate::admit(est, force, &probe, &progress, wait_timeout)?;
+                    crate::estimate::admit_with_ceiling(est, force, &probe, &progress, wait_timeout, memory_ceiling)?;
+                } else if let Some(cold) =
+                    crate::estimate::analytical_cold_start_estimate(&project, &chain, model.mesh())
+                {
+                    crate::estimate::admit_cold_start(&cold, force, &probe, &progress, memory_ceiling)?;
                 }
                 // what a warm sweep hands from one point to the next: the cell is filled when this job ends, however it ends
                 let _cell_guard = warm_link.as_ref().map(|l| l.guard());
@@ -1677,14 +1810,17 @@ impl Engine {
         if let Some(why) = self.job_blocked(id) {
             return Err(Error::invalid(format!("job {id} cannot start: {why}")));
         }
+        let mut progress_state = ProgressStreamState::default();
         let outcome = loop {
             if self.cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                 let _ = self.jobs.cancel(id);
             }
+            self.stream_job_progress(id, &mut progress_state);
             if let Some(res) = self.jobs.wait_timeout(id, std::time::Duration::from_millis(25)) {
                 break res;
             }
         };
+        self.stream_job_progress(id, &mut progress_state);
         self.apply(id, outcome)
     }
 
@@ -1714,13 +1850,40 @@ impl Engine {
                     ));
                 }
                 let (cells, dim) = (m.mesh().n_cells() as u64, m.mesh().dim() as u8);
+                if dim == 3 && self.project.mesh.adapt_scale.is_some() && !self.project.mesh.physics_sizing {
+                    warnings.push(
+                        "3D adaptive meshing warning: `adapt_scale` in 3D runs iterative tetrahedral metric adaptation (~70x slower than the default 3D mesher); prefer `add_size` without `adapt_scale` in 3D (`adapt_scale` is primarily for 2D)".into(),
+                    );
+                }
                 let targets = self.default_targets();
                 let est_dofs = estimated_dofs_for_mesh(&self.project, &targets, m.mesh());
                 if let Some(dofs) = est_dofs.filter(|&d| d > 100_000) {
-                    let est_gb = (dofs as f64) * 80.0e-6;
-                    warnings.push(format!(
-                        "large problem warning: estimated ~{dofs} DOFs; direct sparse LU typically uses ~{est_gb:.1} GB RAM (~80 kB/dof) — consider order=1, mixed_fp32, iterative solvers (ams_jd / amg_lobpcg), or symmetry planes"
-                    ));
+                    let cold = crate::estimate::analytical_cold_start_estimate(&self.project, &targets, m.mesh());
+                    let msg = match cold {
+                        Some(ref c) if !c.is_direct_lu => {
+                            let est_gb = (c.typical_bytes as f64) / 1e9;
+                            let kb_per_dof = c.bytes_per_dof_typical / 1_000;
+                            let lu_gb = (dofs as f64) * 80.0e-6;
+                            format!(
+                                "large problem warning: estimated ~{dofs} DOFs ({}: typically ~{est_gb:.1} GB RAM (~{kb_per_dof} kB/dof) vs ~{lu_gb:.1} GB at ~80 kB/dof direct sparse LU) — consider order=1, coarsening mesh, or symmetry planes",
+                                c.solver_path
+                            )
+                        }
+                        Some(ref c) => {
+                            let est_gb = (dofs as f64) * 80.0e-6;
+                            format!(
+                                "large problem warning: estimated ~{dofs} DOFs ({}); direct sparse LU typically uses ~{est_gb:.1} GB RAM (~80 kB/dof) — consider order=1, mixed_fp32, iterative solvers (ams_jd / amg_lobpcg), or symmetry planes",
+                                c.solver_path
+                            )
+                        }
+                        None => {
+                            let est_gb = (dofs as f64) * 80.0e-6;
+                            format!(
+                                "large problem warning: estimated ~{dofs} DOFs; direct sparse LU typically uses ~{est_gb:.1} GB RAM (~80 kB/dof) — consider order=1, mixed_fp32, iterative solvers (ams_jd / amg_lobpcg), or symmetry planes"
+                            )
+                        }
+                    };
+                    warnings.push(msg);
                 }
                 let ev = Arc::clone(m.evaluated());
                 let current = self.install_model(key, m);
@@ -2541,6 +2704,8 @@ struct SharedSolve {
     project: Project,
     sizing: Option<Sizing>,
     history: Arc<crate::estimate::History>,
+    probe: crate::estimate::MemoryProbe,
+    memory_ceiling: Option<u64>,
     chain: Vec<String>,
     slot: Arc<std::sync::Mutex<Option<crate::estimate::Estimate>>>,
     warm_link: Option<crate::reuse::WarmLink>,
@@ -2596,6 +2761,31 @@ impl SharedSolve {
                     let est = self.history.estimate_for_queue(&chain_key, mesh_dim, mesh_cells);
                     if let Some(est) = &est {
                         *self.slot.lock().expect("estimate") = Some(est.clone());
+                        if !self.force {
+                            if let Some(ceiling) = self.memory_ceiling {
+                                if est.bytes_with_margin > ceiling {
+                                    return PollStep::done(Err(Error::invalid(format!(
+                                        "this solve needs about {:.1} GB (from {} earlier run{}), which exceeds the configured memory limit ({:.1} GB); coarsen the mesh, raise `--memory`, or pass `force: true`",
+                                        est.bytes_with_margin as f64 / 1e9,
+                                        est.runs,
+                                        if est.runs == 1 { "" } else { "s" },
+                                        ceiling as f64 / 1e9,
+                                    ))));
+                                }
+                            }
+                        }
+                    } else if let Some(cold) =
+                        crate::estimate::analytical_cold_start_estimate(&self.project, &self.chain, model.mesh())
+                    {
+                        if let Err(e) = crate::estimate::admit_cold_start(
+                            &cold,
+                            self.force,
+                            &self.probe,
+                            progress,
+                            self.memory_ceiling,
+                        ) {
+                            return PollStep::done(Err(e));
+                        }
                     }
                     self.phase =
                         SharedPhase::WaitingWarm { model, chain_key, mesh_dim, mesh_cells, est, since: Instant::now() };

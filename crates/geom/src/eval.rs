@@ -193,6 +193,15 @@ impl Evaluator {
         ev.warnings = warnings;
         if tier >= Tier::Complex {
             ev.compute_sim()?;
+            let hole_overlaps = ev
+                .plc3_scene
+                .as_ref()
+                .map_or_else(|| ev.scene().find_filled_hole_overlaps(), |ps| ps.find_filled_hole_overlaps());
+            for (mat, hole) in hole_overlaps {
+                ev.warnings.push(format!(
+                    "region '{mat}' overlaps Hole region '{hole}' later in overlay painter order without subtracting it, filling part or all of the hole"
+                ));
+            }
             if let Some(cx) = ev.complex.as_mut() {
                 if cx.dim == 3 && cx.complex3.as_ref().is_some_and(|c3| c3.regions.len() != cx.regions.len()) {
                     if cx.complex3.as_ref().is_some_and(|c3| c3.tagged_plc.is_some()) {

@@ -24,19 +24,25 @@ use crate::cavity::{
 };
 use crate::excitation::{assemble_scattered_rhs_ref, excitation_volume_powers_ref, ExcitationSpec, PreparedExcitation};
 use crate::floquet_port::{assemble_floquet_ports_3d_ref, AssembledFloquetPort};
-use crate::ibc::{assemble_ibc_and_jj_3d, reduce_real_csr, reduce_real_vec, AssembledJjPort, SheetCellKind, MU0};
+use crate::ibc::{
+    assemble_ibc_and_jj_3d_driven, ibc_parallel_params, reduce_real_csr, reduce_real_vec, AssembledJjPort,
+    SheetCellKind, MU0,
+};
 use crate::mixed_ops::{
-    assemble_ibc_and_jj_3d_mixed, assemble_lumped_ports_3d_mixed, assemble_maxwell_mixed_ref,
-    assemble_maxwell_mixed_split_ref, assemble_waveports_3d_mixed, axes_of_3d_periodic_mixed, iso_mu_inv_c3,
-    match_vertices_mixed, mixed_output_space, sample_mixed_cell_nodes, symmetry_facet_flags_mixed,
-    validate_port_contacts_3d_mixed, vertex_keys_mixed, EmPmlTable, MixedCellMaterials,
+    assemble_ibc_and_jj_3d_mixed_driven, assemble_lumped_elements_3d_mixed, assemble_lumped_ports_3d_mixed,
+    assemble_maxwell_mixed_ref, assemble_maxwell_mixed_split_ref, assemble_radiation_abc_3d_mixed,
+    assemble_waveports_3d_mixed, axes_of_3d_periodic_mixed, iso_mu_inv_c3, match_vertices_mixed, mixed_output_space,
+    sample_mixed_cell_nodes, symmetry_facet_flags_mixed, validate_port_contacts_3d_mixed, vertex_keys_mixed,
+    EmPmlTable, MixedCellMaterials,
 };
 use crate::modes::C0;
 use crate::ports::{
-    assemble_lumped_ports_3d, assemble_waveports_3d_ref, validate_port_contacts_3d, AssembledLumpedPort,
-    AssembledWavePort,
+    add_rank1_b_to_coo, assemble_lumped_elements_3d, assemble_lumped_ports_3d, assemble_radiation_abc_3d_ref,
+    assemble_waveports_3d_ref, lumped_element_kcm_scalars, lumped_element_needs_series_border,
+    validate_port_contacts_3d, AssembledLumpedElement, AssembledLumpedPort, AssembledWavePort,
 };
-use crate::problem::{symmetry_facet_flags, Problem, Study};
+use crate::problem::{symmetry_facet_flags, LumpedPortSource, Problem, Study, SurfaceImpedanceBc};
+use crate::qnm::DomainDispersion;
 use crate::rom::{build_tls_meta, build_tls_meta_mixed};
 use femcore::edge_mixed::{
     build_ams_p1_from_masks, build_ams_p2_from_masks, eval_cell_basis_3d, ned_mixed_periodic_relations, NedEvalScratch,
@@ -51,8 +57,8 @@ use femcore::linalg::driver::{backward_residual_many, dense_eigh, DirectSolveChe
 use femcore::linalg::equilibrate::{ruiz_symmetric_terms, scale_symmetric, scale_vec, RuizTerm, DEFAULT_RUIZ_PASSES};
 use femcore::linalg::ksp::{GcroDr, GcroDrOptions};
 use femcore::linalg::prom::{
-    run_greedy_prom_sweep, s_matrix_passivity_and_reciprocity, s_to_z_and_y_checked, ImageProm, PromLinearSolver,
-    PromOperator, SparseDrivenSolver,
+    run_greedy_prom_sweep, s_matrix_passivity_and_reciprocity, s_to_z_and_y_checked, y_to_z_and_s_checked, ImageProm,
+    NetworkConversionReport, PromLinearSolver, PromOperator, SparseDrivenSolver,
 };
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES, TRI_EDGES};
 use femcore::props::CellProp;
@@ -60,7 +66,7 @@ use nyx_physics::{
     cell_fields_of, CircuitRom, DiagnosticSeverity, DiagnosticWarning, Discretisation, DrivenPortData, Field,
     FieldFrame, Mesh, RomPort, Scalar, Solution, SolveResult,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -110,7 +116,7 @@ fn ned_relations(
             }
             let es = mesh.edge_index(vs[i], vs[j]);
             let et = mesh.edges().binary_search(&(vt[i].min(vt[j]), vt[i].max(vt[j]))).map_err(|_| {
-                "an edge of the source boundary has no counterpart on the destination boundary".to_string()
+                "an edge of the source boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)".to_string()
             })?;
             if ned.order == 1 {
                 out.push((et, es, f));
@@ -220,16 +226,14 @@ impl DrivenPortEntry {
             }
         }
     }
-    /// Returns the circuit reference impedance `Z_0` used for `DrivenPortData::z0_ohm` and `S -> Z/Y` conversion.
-    /// Precedence for `waveport`: explicit `bc.z0_ohm`, then TEM Laplace `z0_tem_ohm` (when `tem = true`), then
-    /// modal wave impedance `z_wave = omega mu_0 / beta`. Power-wave `excitation_coeffs` and `s_k` continue to use `z_wave`.
+    /// Returns the physical wave or line characteristic impedance `Z_phys` before user `z0_ohm` circuit renormalization.
     #[inline]
-    pub fn circuit_z0(&self, z_wave: f64, waveports: &[AssembledWavePort]) -> f64 {
+    pub fn phys_z0(&self, z_wave: f64, waveports: &[AssembledWavePort]) -> f64 {
         match self.kind {
             DrivenPortKind::Lumped { z0 } => z0,
             DrivenPortKind::Wave { wave_index } => {
                 let wp = &waveports[wave_index];
-                wp.bc.z0_ohm.or(wp.z0_tem_ohm).unwrap_or(z_wave)
+                wp.z0_tem_ohm.or_else(|| wp.bc.z0_ohm.filter(|&z| z.is_finite() && z > 0.0)).unwrap_or(z_wave)
             }
             DrivenPortKind::Floquet { .. } => {
                 if z_wave.is_finite() {
@@ -240,6 +244,44 @@ impl DrivenPortEntry {
             }
         }
     }
+
+    /// Returns the circuit reference impedance `Z_0` used for `DrivenPortData::z0_ohm`, `S`, and `S -> Z/Y` conversion.
+    /// Precedence for `waveport`: explicit `bc.z0_ohm`, then TEM Laplace `z0_tem_ohm` (when `tem = true`), then
+    /// modal wave impedance `z_wave = omega mu_0 / beta`.
+    #[inline]
+    pub fn circuit_z0(&self, z_wave: f64, waveports: &[AssembledWavePort]) -> f64 {
+        match self.kind {
+            DrivenPortKind::Lumped { z0 } => z0,
+            DrivenPortKind::Wave { wave_index } => {
+                let wp = &waveports[wave_index];
+                wp.bc.z0_ohm.filter(|&z| z.is_finite() && z > 0.0).or(wp.z0_tem_ohm).unwrap_or(z_wave)
+            }
+            DrivenPortKind::Floquet { .. } => {
+                if z_wave.is_finite() {
+                    z_wave
+                } else {
+                    1e30
+                }
+            }
+        }
+    }
+}
+
+/// Pads an `m x m` complex CSR matrix with zero rows/columns up to `n_new x n_new` (`n_new >= m`).
+pub(crate) fn pad_ccsr_to(mat: &CCsr, n_new: usize) -> CCsr {
+    let m = mat.nrows();
+    if n_new <= m || (mat.nrows() == 0 && mat.ncols() == 0) {
+        if mat.nrows() == 0 && mat.ncols() == 0 {
+            return CCsr::zeros(n_new, n_new);
+        }
+        return mat.clone();
+    }
+    let mut indptr = Vec::with_capacity(n_new + 1);
+    indptr.extend_from_slice(mat.indptr());
+    let nnz = *mat.indptr().last().unwrap_or(&0);
+    indptr.resize(n_new + 1, nnz);
+    let indices: Vec<usize> = mat.indices().iter().map(|&c_idx| c_idx as usize).collect();
+    CCsr::from_raw(n_new, n_new, indptr, indices, mat.values().to_vec())
 }
 
 /// Auxiliary-space topology for `solver == "ams_fgmres"` on $P_1$ or $P_2$ Nedelec spaces (`FR-33`).
@@ -257,80 +299,165 @@ fn equilibrate_driven_system(
     m_tot_red: &CCsr,
     lumped_ports: &[AssembledLumpedPort],
     waveports: &[AssembledWavePort],
+    lumped_elements: &[AssembledLumpedElement],
     skip_ruiz: bool,
-) -> (Vec<f64>, Vec<CCsr>, Vec<DrivenPortEntry>) {
-    if skip_ruiz {
-        let d_ruiz = vec![1.0; nred];
-        let mut terms_hat = Vec::with_capacity(3 + waveports.len());
-        terms_hat.push(k_tot_red.clone());
-        terms_hat.push(c_tot_red.clone());
-        terms_hat.push(m_tot_red.clone());
-        for wp in waveports {
-            terms_hat.push(wp.w_red.to_complex());
-        }
-        let mut ports = Vec::with_capacity(lumped_ports.len() + waveports.len());
-        for lp in lumped_ports {
-            ports.push(DrivenPortEntry {
-                name: lp.bc.name.clone(),
-                kind: DrivenPortKind::Lumped { z0: lp.bc.z0 },
-                b_hat: lp.b_red.clone(),
-                c_hat: None,
-            });
-        }
-        for (wave_index, wp) in waveports.iter().enumerate() {
-            ports.push(DrivenPortEntry {
-                name: wp.bc.name.clone(),
-                kind: DrivenPortKind::Wave { wave_index },
-                b_hat: wp.b_red.clone(),
-                c_hat: None,
-            });
-        }
-        return (d_ruiz, terms_hat, ports);
-    }
-
+    allow_bordering: bool,
+) -> (usize, Vec<f64>, Vec<CCsr>, Vec<DrivenPortEntry>, Option<CCsr>) {
     let omega_mid = 2.0 * PI * f0;
     let k0_mid = (omega_mid / C0).max(1.0);
     let k0_mid2 = k0_mid * k0_mid;
-    let wp_betas_mid: Vec<f64> = waveports.iter().map(|wp| wp.beta_and_derivs(omega_mid).0).collect();
 
-    let mut ruiz_terms = vec![
-        RuizTerm::Complex(k_tot_red, 1.0),
-        RuizTerm::Complex(c_tot_red, k0_mid),
-        RuizTerm::Complex(m_tot_red, k0_mid2),
-    ];
-    for (w_idx, wp) in waveports.iter().enumerate() {
-        if wp.w_red.nnz() > 0 {
-            ruiz_terms.push(RuizTerm::Real(&wp.w_red, wp_betas_mid[w_idx]));
+    let d_nred = if skip_ruiz {
+        vec![1.0; nred]
+    } else {
+        let ruiz_terms = vec![
+            RuizTerm::Complex(k_tot_red, 1.0),
+            RuizTerm::Complex(c_tot_red, k0_mid),
+            RuizTerm::Complex(m_tot_red, k0_mid2),
+        ];
+        ruiz_symmetric_terms(nred, &ruiz_terms, DEFAULT_RUIZ_PASSES)
+    };
+
+    let scale_mat = |m: &CCsr| -> CCsr {
+        if skip_ruiz {
+            m.clone()
+        } else {
+            scale_symmetric(m, &d_nred)
         }
-    }
-    let d_ruiz = ruiz_symmetric_terms(nred, &ruiz_terms, DEFAULT_RUIZ_PASSES);
+    };
+    let scale_b = |v: &[f64]| -> Vec<f64> {
+        if skip_ruiz {
+            v.to_vec()
+        } else {
+            scale_vec(v, &d_nred)
+        }
+    };
+
+    let k_nred_hat = scale_mat(k_tot_red);
+    let c_nred_hat = scale_mat(c_tot_red);
+    let m_nred_hat = scale_mat(m_tot_red);
+
+    let series_aux_indices: Vec<usize> = lumped_elements
+        .iter()
+        .enumerate()
+        .filter_map(|(i, el)| lumped_element_needs_series_border(&el.bc).then_some(i))
+        .collect();
+
+    let n_aux = if allow_bordering { waveports.len() + series_aux_indices.len() } else { 0 };
+    let n_sys = nred + n_aux;
+
+    let mut d_ruiz = Vec::with_capacity(n_sys);
+    d_ruiz.extend_from_slice(&d_nred);
+    d_ruiz.resize(n_sys, 1.0);
+
+    let mut k_coo = femcore::linalg::csr::CCoo::new(n_sys, n_sys);
+    let mut c_coo = femcore::linalg::csr::CCoo::new(n_sys, n_sys);
+    let mut m_coo = femcore::linalg::csr::CCoo::new(n_sys, n_sys);
+    let mut c_aux_coo = femcore::linalg::csr::CCoo::new(n_sys, n_sys);
+    let push_ccsr = |dst: &mut femcore::linalg::csr::CCoo, src: &CCsr| {
+        for r in 0..src.nrows() {
+            let (cols, vals) = src.row(r);
+            for (&col, &val) in cols.iter().zip(vals) {
+                dst.push(r, col as usize, val);
+            }
+        }
+    };
+    push_ccsr(&mut k_coo, &k_nred_hat);
+    push_ccsr(&mut c_coo, &c_nred_hat);
+    push_ccsr(&mut m_coo, &m_nred_hat);
 
     let mut terms_hat = Vec::with_capacity(3 + waveports.len());
-    terms_hat.push(scale_symmetric(k_tot_red, &d_ruiz));
-    terms_hat.push(scale_symmetric(c_tot_red, &d_ruiz));
-    terms_hat.push(scale_symmetric(m_tot_red, &d_ruiz));
-    for wp in waveports {
-        terms_hat.push(scale_symmetric(&wp.w_red.to_complex(), &d_ruiz));
+    // Reserve slots 0..3 for padded/series-augmented K, C, M
+    terms_hat.push(CCsr::zeros(n_sys, n_sys));
+    terms_hat.push(CCsr::zeros(n_sys, n_sys));
+    terms_hat.push(CCsr::zeros(n_sys, n_sys));
+
+    for (w_idx, wp) in waveports.iter().enumerate() {
+        let bw_hat = scale_b(&wp.b_red);
+        let mut w_coo = femcore::linalg::csr::CCoo::new(n_sys, n_sys);
+        if allow_bordering {
+            // 1-DOF bordered complex-symmetric modal DtN: (i, a) = (a, i) = b_w_hat[i], (a, a) = -1.
+            let a = nred + w_idx;
+            for (i, &bi) in bw_hat.iter().enumerate() {
+                if bi.abs() > 0.0 {
+                    w_coo.push(i, a, c(bi, 0.0));
+                    w_coo.push(a, i, c(bi, 0.0));
+                }
+            }
+            w_coo.push(a, a, c(-1.0, 0.0));
+        } else {
+            // Explicit rank-1 b_w b_w^T on 0..nred for unbordered iterative solver (`ams_fgmres`):
+            let nz: Vec<(usize, f64)> = bw_hat.iter().copied().enumerate().filter(|&(_, v)| v.abs() > 0.0).collect();
+            for &(r, br) in &nz {
+                for &(col, bc) in &nz {
+                    w_coo.push(r, col, c(br * bc, 0.0));
+                }
+            }
+        }
+        terms_hat.push(w_coo.to_csr());
     }
+
+    if allow_bordering && !series_aux_indices.is_empty() {
+        let sqrt_mu0 = MU0.sqrt();
+        for (k_ser, &el_idx) in series_aux_indices.iter().enumerate() {
+            let el = &lumped_elements[el_idx];
+            let be_hat = scale_b(&el.b_red);
+            let b_norm = be_hat.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+            let s_a = 1.0 / (k0_mid * sqrt_mu0 * b_norm).sqrt().max(1e-12);
+            let a = nred + waveports.len() + k_ser;
+            let vk = if el.bc.c_f > 0.0 { -1.0 / (el.bc.c_f * C0 * C0) } else { 0.0 };
+            let vc = -el.bc.r_ohm / C0;
+            let vm = -el.bc.l_h;
+            if vk != 0.0 {
+                k_coo.push(a, a, c(s_a * s_a * vk, 0.0));
+            }
+            for (i, &bi) in be_hat.iter().enumerate() {
+                if bi.abs() > 0.0 {
+                    let off = c(s_a * sqrt_mu0 * bi, 0.0);
+                    c_coo.push(i, a, off);
+                    c_coo.push(a, i, off);
+                    c_aux_coo.push(i, a, off);
+                    c_aux_coo.push(a, i, off);
+                }
+            }
+            if vc != 0.0 {
+                c_coo.push(a, a, c(s_a * s_a * vc, 0.0));
+                c_aux_coo.push(a, a, c(s_a * s_a * vc, 0.0));
+            }
+            if vm != 0.0 {
+                m_coo.push(a, a, c(s_a * s_a * vm, 0.0));
+            }
+        }
+    }
+
+    terms_hat[0] = k_coo.to_csr();
+    terms_hat[1] = c_coo.to_csr();
+    terms_hat[2] = m_coo.to_csr();
 
     let mut ports = Vec::with_capacity(lumped_ports.len() + waveports.len());
     for lp in lumped_ports {
+        let mut b_hat = scale_b(&lp.b_red);
+        b_hat.resize(n_sys, 0.0);
         ports.push(DrivenPortEntry {
             name: lp.bc.name.clone(),
             kind: DrivenPortKind::Lumped { z0: lp.bc.z0 },
-            b_hat: scale_vec(&lp.b_red, &d_ruiz),
+            b_hat,
             c_hat: None,
         });
     }
     for (wave_index, wp) in waveports.iter().enumerate() {
+        let mut b_hat = scale_b(&wp.b_red);
+        b_hat.resize(n_sys, 0.0);
         ports.push(DrivenPortEntry {
             name: wp.bc.name.clone(),
             kind: DrivenPortKind::Wave { wave_index },
-            b_hat: scale_vec(&wp.b_red, &d_ruiz),
+            b_hat,
             c_hat: None,
         });
     }
-    (d_ruiz, terms_hat, ports)
+
+    let c_series_aux_hat = (allow_bordering && !series_aux_indices.is_empty()).then(|| c_aux_coo.to_csr());
+    (n_aux, d_ruiz, terms_hat, ports, c_series_aux_hat)
 }
 
 /// Appends the Floquet DtN terms `c_hat t_hat^T` (one per harmonic, in `floquet_terms` order) and the propagating channels of every
@@ -338,13 +465,14 @@ fn equilibrate_driven_system(
 fn append_floquet_terms(
     red: &femcore::periodic::Reduction,
     n_full: usize,
+    nred: usize,
+    n_sys: usize,
     d_ruiz: &[f64],
     floquet: &[AssembledFloquetPort],
     f_max: f64,
     terms_hat: &mut Vec<CCsr>,
     ports: &mut Vec<DrivenPortEntry>,
 ) -> Vec<(usize, usize)> {
-    let nred = d_ruiz.len();
     let mut floquet_terms = Vec::new();
     let omega_max = 2.0 * PI * f_max;
     for (pi, fp) in floquet.iter().enumerate() {
@@ -354,15 +482,17 @@ fn append_floquet_terms(
                 dense[d] = v;
             }
             let c_red = red.restrict_rhs(&dense);
-            let drive: Vec<C> = c_red.iter().zip(d_ruiz).map(|(&v, &d)| v * d).collect();
-            let recv: Vec<C> = drive.iter().map(|v| v.conj()).collect();
+            let mut drive: Vec<C> = c_red.iter().zip(&d_ruiz[..nred]).map(|(&v, &d)| v * d).collect();
+            let mut recv: Vec<C> = drive.iter().map(|v| v.conj()).collect();
             let nz: Vec<usize> = (0..nred).filter(|&i| drive[i].norm() > 0.0).collect();
-            let mut coo = femcore::linalg::csr::CCoo::new(nred, nred);
+            let mut coo = femcore::linalg::csr::CCoo::new(n_sys, n_sys);
             for &i in &nz {
                 for &j in &nz {
                     coo.push(i, j, drive[i] * recv[j]);
                 }
             }
+            drive.resize(n_sys, c(0.0, 0.0));
+            recv.resize(n_sys, c(0.0, 0.0));
             terms_hat.push(coo.to_csr());
             floquet_terms.push((pi, hi));
             if fp.propagating(hi, omega_max) {
@@ -378,13 +508,239 @@ fn append_floquet_terms(
     floquet_terms
 }
 
+/// Equilibrates an `nred x nred` field-block operator with `d_ruiz[..nred]` and zero-pads to `d_ruiz.len()`.
+#[inline]
+fn scale_top_left_to_sys(mat: &CCsr, d_ruiz: &[f64]) -> CCsr {
+    let nr = mat.nrows();
+    let scaled = scale_symmetric(mat, &d_ruiz[..nr]);
+    pad_ccsr_to(&scaled, d_ruiz.len())
+}
+
+/// Appends frequency-independent tangential Gramians for dispersive (`f_ref <= 0`, normal-metal or BCS)
+/// `surface_impedance` sheets onto `terms_hat`, symmetric-scaled by `d_ruiz`.
+fn append_dispersive_ibc_terms(
+    pmat: &CCsr,
+    d_ruiz: &[f64],
+    dispersive_grams: &[(usize, RCsr)],
+    ibc_bcs: &[SurfaceImpedanceBc],
+    terms_hat: &mut Vec<CCsr>,
+) -> Vec<SurfaceImpedanceBc> {
+    let mut out = Vec::with_capacity(dispersive_grams.len());
+    for (bc_idx, g_full) in dispersive_grams {
+        if g_full.nnz() == 0 {
+            continue;
+        }
+        let g_red = femcore::periodic::congruence(pmat, &g_full.to_complex());
+        if g_red.nnz() == 0 {
+            continue;
+        }
+        terms_hat.push(scale_top_left_to_sys(&g_red, d_ruiz));
+        out.push(ibc_bcs[*bc_idx].clone());
+    }
+    out
+}
+
+#[inline]
+fn dispersive_ibc_alpha(bc: &SurfaceImpedanceBc, omega: f64) -> C {
+    let omega_eff = omega.max(1e-30);
+    let freq_hz = omega_eff / (2.0 * PI);
+    let (r_s, l_k_sq) = bc.eval_zs_at(freq_hz);
+    let (inv_l_eff, g_eff) = ibc_parallel_params(r_s, l_k_sq, omega_eff);
+    let k0 = omega_eff / C0;
+    c(MU0 * inv_l_eff, k0 * MU0 * C0 * g_eff)
+}
+
+#[inline]
+fn dispersive_ibc_alpha_and_derivs(bc: &SurfaceImpedanceBc, omega: f64) -> (C, C, C) {
+    let a0 = dispersive_ibc_alpha(bc, omega);
+    let h = 1e-4 * omega.abs().max(1.0);
+    let ap = dispersive_ibc_alpha(bc, omega + h);
+    let am = dispersive_ibc_alpha(bc, (omega - h).max(1e-12));
+    let d1 = (ap - am) / (2.0 * h);
+    let d2 = (ap - a0 * 2.0 + am) / (h * h);
+    (a0, d1, d2)
+}
+
+#[derive(Clone)]
+pub(crate) struct DispersiveDomainTerm {
+    pub disp: DomainDispersion,
+    pub eps_base: C,
+}
+
+fn build_dispersive_domain_terms_raw<F>(
+    cell_labels: &[i32],
+    pml_cells: &[bool],
+    eps_0: &CellProp<C3>,
+    domain_dispersions: &BTreeMap<i32, DomainDispersion>,
+    mut assemble_proj: F,
+) -> Vec<(DispersiveDomainTerm, CCsr)>
+where
+    F: FnMut(i32, C3) -> CCsr,
+{
+    let mut out = Vec::new();
+    let z = c(0.0, 0.0);
+    let eye = [[c(1.0, 0.0), z, z], [z, c(1.0, 0.0), z], [z, z, c(1.0, 0.0)]];
+    let quad_form = |m: &C3, v: [f64; 3]| -> C {
+        let mut s = c(0.0, 0.0);
+        for a in 0..3 {
+            for b in 0..3 {
+                s += m[a][b].scale(v[a] * v[b]);
+            }
+        }
+        s
+    };
+    for (&dom, disp) in domain_dispersions {
+        let Some(first_ci) = (0..cell_labels.len()).find(|&ci| !pml_cells[ci] && cell_labels[ci] == dom) else {
+            continue;
+        };
+        let eps_assembled = *eps_0.get_cell(cell_labels, first_ci);
+        match disp {
+            DomainDispersion::AnisotropicAxes { axes, euler_deg } => {
+                let rot = femcore::material::rotation(*euler_deg);
+                for axis_idx in 0..3 {
+                    let v = [rot[0][axis_idx], rot[1][axis_idx], rot[2][axis_idx]];
+                    let mut proj = [[z; 3]; 3];
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            proj[a][b] = c(v[a] * v[b], 0.0);
+                        }
+                    }
+                    let m_ax = assemble_proj(dom, proj);
+                    if m_ax.nnz() > 0 {
+                        out.push((
+                            DispersiveDomainTerm {
+                                disp: (*axes[axis_idx]).clone(),
+                                eps_base: quad_form(&eps_assembled, v),
+                            },
+                            m_ax,
+                        ));
+                    }
+                }
+            }
+            _ => {
+                let m_dom = assemble_proj(dom, eye);
+                if m_dom.nnz() > 0 {
+                    let eps_base = (eps_assembled[0][0] + eps_assembled[1][1] + eps_assembled[2][2]).scale(1.0 / 3.0);
+                    out.push((DispersiveDomainTerm { disp: disp.clone(), eps_base }, m_dom));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn append_dispersive_domain_terms(
+    d_ruiz: &[f64],
+    raw: &[(DispersiveDomainTerm, CCsr)],
+    terms_hat: &mut Vec<CCsr>,
+) -> Vec<DispersiveDomainTerm> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (desc, m_red) in raw {
+        terms_hat.push(scale_top_left_to_sys(m_red, d_ruiz));
+        out.push(desc.clone());
+    }
+    out
+}
+
 /// Stage 1 of the 3D driven frequency-domain solver: Nedelec numbering, PEC/periodic reduction,
 /// Ruiz-equilibrated affine system matrices $(\hat{\mathbf{K}}_{\text{tot}}, \hat{\mathbf{C}}_{\text{tot}}, \hat{\mathbf{M}}_{\text{tot}}, \hat{\mathbf{W}}_w)$,
 /// and assembled lumped/waveguide ports.
+/// Pre-extracted reduced `sheet_2d` state for dispersive frequency sweeps where `bc.f_ref <= 0.0`.
+#[derive(Clone)]
+pub struct DispersiveSheet2dState {
+    pub pmat: CCsr,
+    pub c_bulk_red: CCsr,
+    pub sheet_mask_red: CCsr,
+    pub facets: Vec<crate::ibc::DrivenSheet2dFacet>,
+    pub c_series_aux_hat: Option<CCsr>,
+}
+
+fn collect_sheet2d_fref_warnings(
+    sheet_2d: &[crate::problem::Sheet2dBc],
+    freqs_hz: Option<&Vec<f64>>,
+    f_min: f64,
+    f_max: f64,
+    warnings: &mut Vec<DiagnosticWarning>,
+) {
+    for bc in sheet_2d {
+        if bc.f_ref > 0.0 && bc.is_frequency_dependent() {
+            let mismatch = if let Some(fs) = freqs_hz.filter(|v| !v.is_empty()) {
+                fs.iter().any(|&f| (f - bc.f_ref).abs() > 1e-6 * bc.f_ref)
+            } else {
+                (f_min - bc.f_ref).abs() > 1e-6 * bc.f_ref || (f_max - bc.f_ref).abs() > 1e-6 * bc.f_ref
+            };
+            if mismatch {
+                warnings.push(DiagnosticWarning {
+                    code: "sheet2d_f_ref_mismatch".into(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "sheet_2d specifies fixed f_ref={:.4e} Hz on a dispersive model while driven sweeps [{:.4e}..{:.4e}] Hz; holding constant sigma(f_ref) across the band (omit f_ref to evaluate sigma(f) at each sweep frequency)",
+                        bc.f_ref, f_min, f_max
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn build_driven_c_tot_and_dispersive_state(
+    n: usize,
+    pmat: &CCsr,
+    c_tot_r_full: &RCsr,
+    sheet_2d: &[crate::problem::Sheet2dBc],
+    sheet_driven: Option<(CCsr, Vec<crate::ibc::DrivenSheet2dFacet>)>,
+) -> (CCsr, Option<DispersiveSheet2dState>) {
+    let mut c_bulk_full = if c_tot_r_full.nnz() > 0 { c_tot_r_full.to_complex() } else { CCsr::zeros(n, n) };
+    let nred = pmat.ncols();
+    let any_dispersive = sheet_2d.iter().any(|bc| bc.f_ref <= 0.0 && bc.is_frequency_dependent());
+    let Some((c_sh_full, facets)) = sheet_driven else {
+        let c_tot_red = if c_bulk_full.nnz() > 0 {
+            femcore::periodic::congruence(pmat, &c_bulk_full)
+        } else {
+            CCsr::zeros(nred, nred)
+        };
+        return (c_tot_red, None);
+    };
+    if any_dispersive && !facets.is_empty() {
+        let mut mask_coo = femcore::linalg::csr::CCoo::new(n, n);
+        for fc in &facets {
+            let nb = fc.bnd_dofs.len();
+            let block = vec![c(1.0, 0.0); nb * nb];
+            mask_coo.push_block(&fc.bnd_dofs, &fc.bnd_dofs, &block);
+        }
+        let mask_full = mask_coo.to_csr();
+        let c_bulk_red = if c_bulk_full.nnz() > 0 {
+            femcore::periodic::congruence(pmat, &c_bulk_full)
+        } else {
+            CCsr::zeros(nred, nred)
+        };
+        let sheet_mask_red = femcore::periodic::congruence(pmat, &mask_full);
+        let c_sh_red =
+            if c_sh_full.nnz() > 0 { femcore::periodic::congruence(pmat, &c_sh_full) } else { CCsr::zeros(nred, nred) };
+        let c_tot_red =
+            sheet_mask_red.scaled(c(0.0, 0.0)).add_scaled(&c_bulk_red, c(1.0, 0.0)).add_scaled(&c_sh_red, c(1.0, 0.0));
+        let disp =
+            DispersiveSheet2dState { pmat: pmat.clone(), c_bulk_red, sheet_mask_red, facets, c_series_aux_hat: None };
+        (c_tot_red, Some(disp))
+    } else {
+        if c_sh_full.nnz() > 0 {
+            c_bulk_full = c_bulk_full.add_scaled(&c_sh_full, c(1.0, 0.0));
+        }
+        let c_tot_red = if c_bulk_full.nnz() > 0 {
+            femcore::periodic::congruence(pmat, &c_bulk_full)
+        } else {
+            CCsr::zeros(nred, nred)
+        };
+        (c_tot_red, None)
+    }
+}
+
 pub struct DrivenAssembly {
     pub order: usize,
     pub n: usize,
     pub nred: usize,
+    /// Number of bordered auxiliary scalar DOFs (one per waveport and multi-component series RLC `lumped_element`).
+    pub n_aux: usize,
     pub ned: Ned3,
     pub red: femcore::periodic::Reduction,
     pub f_min: f64,
@@ -402,12 +758,15 @@ pub struct DrivenAssembly {
     pub blr_tol: f64,
     pub d_ruiz: Vec<f64>,
     /// Affine operator terms $\hat{\mathbf{A}}_m = \mathbf{D} \mathbf{A}_m \mathbf{D}$ ($m = 0 \dots 3 + P_{\text{wave}} - 1$):
-    /// `[K_tot, C_tot, M_tot, W_0, ..., W_{P_wave - 1}]`.
+    /// `[K_tot, C_tot, M_tot, W_0, ..., W_{P_wave - 1}]` (size `n_sys() x n_sys()`).
     pub terms_hat: Vec<CCsr>,
     /// Optional reduced interior gradient / prolongation topology for `solver == "ams_fgmres"` (`order == 1` or `2`).
     pub ams_data: Option<DrivenAmsTopology>,
     pub ports: Vec<DrivenPortEntry>,
     pub lumped_ports: Vec<AssembledLumpedPort>,
+    pub lumped_elements: Vec<AssembledLumpedElement>,
+    pub lumped_port_sources: BTreeMap<String, LumpedPortSource>,
+    pub has_radiation: bool,
     pub waveports: Vec<AssembledWavePort>,
     pub jj_ports: Vec<AssembledJjPort>,
     pub cell_sheet: Vec<Option<SheetCellKind>>,
@@ -438,14 +797,59 @@ pub struct DrivenAssembly {
     pub floquet_terms: Vec<(usize, usize)>,
     /// Power multiplier of the midplane symmetry (2 per mirror plane) for whole-structure powers and cross-sections.
     pub symmetry_factor: f64,
+    /// Optional dispersive `sheet_2d` state when at least one `sheet_2d` omits `f_ref` on a dispersive model.
+    pub(crate) dispersive_sheet2d: Option<DispersiveSheet2dState>,
+    /// Dispersive `surface_impedance` descriptors corresponding to extra Gramian terms in `terms_hat`.
+    pub dispersive_ibc_terms: Vec<SurfaceImpedanceBc>,
+    /// Dispersive dielectric domain models and raw cell-subset terms corresponding to extra mass terms in `terms_hat`.
+    pub domain_dispersions: BTreeMap<i32, DomainDispersion>,
+    pub(crate) dispersive_domain_terms: Vec<DispersiveDomainTerm>,
 }
 
 impl DrivenAssembly {
+    /// Total reduced system dimension including bordered auxiliary port / series-RLC scalar DOFs (`nred + n_aux`).
+    #[inline]
+    pub fn n_sys(&self) -> usize {
+        self.nred + self.n_aux
+    }
+
+    pub(crate) fn is_sheet2d_dispersive_multi(&self, freqs_hz: &[f64]) -> bool {
+        self.dispersive_sheet2d.is_some()
+            && freqs_hz.windows(2).any(|w| (w[1] - w[0]).abs() > 1e-12 * w[0].abs().max(1.0))
+    }
+
+    pub(crate) fn c_tot_hat_at(&self, freq_hz: f64) -> Result<Option<CCsr>, String> {
+        let Some(ref d) = self.dispersive_sheet2d else {
+            return Ok(None);
+        };
+        let (c_sheet_full, _) = crate::ibc::eval_sheet2d_driven_c_full(self.n, &self.sheet_2d, &d.facets, freq_hz)?;
+        let c_sheet_red = femcore::periodic::congruence(&d.pmat, &c_sheet_full);
+        let c_tot_red = d
+            .sheet_mask_red
+            .scaled(c(0.0, 0.0))
+            .add_scaled(&d.c_bulk_red, c(1.0, 0.0))
+            .add_scaled(&c_sheet_red, c(1.0, 0.0));
+        let unit_ruiz = self.d_ruiz[..self.nred].iter().all(|&v| v == 1.0);
+        let mut c_tot_hat = if unit_ruiz { c_tot_red } else { scale_symmetric(&c_tot_red, &self.d_ruiz[..self.nred]) };
+        if self.n_aux > 0 {
+            c_tot_hat = pad_ccsr_to(&c_tot_hat, self.n_sys());
+            if let Some(ref aux) = d.c_series_aux_hat {
+                c_tot_hat = c_tot_hat.add_scaled(aux, c(1.0, 0.0));
+            }
+        }
+        Ok(Some(c_tot_hat))
+    }
+
     /// Evaluates the complex scalar coefficients $(\alpha_m(\omega), \alpha_m'(\omega), \alpha_m''(\omega))$ for each term $\hat{\mathbf{A}}_m$.
     pub fn term_coeffs(&self, omega: f64) -> Vec<(C, C, C)> {
         let k0 = omega / C0;
         let dk0 = 1.0 / C0;
-        let mut out = Vec::with_capacity(3 + self.waveports.len() + self.floquet_terms.len());
+        let mut out = Vec::with_capacity(
+            3 + self.waveports.len()
+                + self.floquet_terms.len()
+                + self.dispersive_ibc_terms.len()
+                + self.dispersive_domain_terms.len(),
+        );
         // Term 0: K_tot * 1
         out.push((c(1.0, 0.0), c(0.0, 0.0), c(0.0, 0.0)));
         // Term 1: C_tot * (i k_0)
@@ -461,18 +865,64 @@ impl DrivenAssembly {
         for &(p, h) in &self.floquet_terms {
             out.push(self.floquet_ports[p].gamma(h, omega));
         }
+        // Dispersive surface_impedance sheet terms: G_b * alpha_b(omega)
+        for bc in &self.dispersive_ibc_terms {
+            out.push(dispersive_ibc_alpha_and_derivs(bc, omega));
+        }
+        // Dispersive dielectric domain terms: M_dom * (-k_0^2 * (eps(omega) - eps_base))
+        let w_c = c(omega, 0.0);
+        for dt in &self.dispersive_domain_terms {
+            let delta = dt.disp.eval_scalar(w_c) - dt.eps_base;
+            let d1_eps = dt.disp.deriv_scalar(w_c);
+            let d2_eps = dt.disp.d2eval_scalar(w_c);
+            let alpha = delta.scale(-k0 * k0);
+            let d1 = delta.scale(-2.0 * k0 * dk0) + d1_eps.scale(-k0 * k0);
+            let d2 = delta.scale(-2.0 * dk0 * dk0) + d1_eps.scale(-4.0 * k0 * dk0) + d2_eps.scale(-k0 * k0);
+            out.push((alpha, d1, d2));
+        }
         out
+    }
+
+    pub(crate) fn effective_eps_im_at(&self, cell_labels: &[i32], freq_hz: f64) -> Option<CellProp<[[f64; 3]; 3]>> {
+        if self.domain_dispersions.is_empty() {
+            return None;
+        }
+        let w_c = c(2.0 * PI * freq_hz.max(1.0), 0.0);
+        let mut override_im: BTreeMap<i32, [[f64; 3]; 3]> = BTreeMap::new();
+        for (&dom, disp) in &self.domain_dispersions {
+            let t = disp.eval_tensor(w_c);
+            let mut im = [[0.0_f64; 3]; 3];
+            for a in 0..3 {
+                for b in 0..3 {
+                    im[a][b] = (-t[a][b].im).max(0.0);
+                }
+            }
+            override_im.insert(dom, im);
+        }
+        let cells: Vec<[[f64; 3]; 3]> = cell_labels
+            .iter()
+            .enumerate()
+            .map(|(ci, dom)| {
+                override_im.get(dom).copied().unwrap_or_else(|| *self.eps_phys_im.get_cell(cell_labels, ci))
+            })
+            .collect();
+        Some(CellProp::from_cells(cells))
     }
 
     /// Assembles the full equilibrated matrix $\hat{\mathbf{A}}(\omega) = \sum_m \alpha_m(\omega) \hat{\mathbf{A}}_m$
     /// on the fixed union CSR sparsity pattern of all non-empty affine terms (preserving explicit zeros so
     /// `DirectSolver::update_matrix` can reuse its symbolic LU factorization across every anchor frequency).
     pub fn assemble_matrix_at(&self, omega: f64) -> CCsr {
+        self.assemble_matrix_at_with_c(omega, None)
+    }
+
+    pub(crate) fn assemble_matrix_at_with_c(&self, omega: f64, c_override: Option<&CCsr>) -> CCsr {
         let coeffs = self.term_coeffs(omega);
         let mut mat = self.terms_hat[0].scaled(coeffs[0].0);
         for (m, &(alpha, _, _)) in coeffs.iter().enumerate().skip(1) {
-            if self.terms_hat[m].nnz() > 0 {
-                mat = mat.add_scaled(&self.terms_hat[m], alpha);
+            let term = if m == 1 { c_override.unwrap_or(&self.terms_hat[1]) } else { &self.terms_hat[m] };
+            if term.nnz() > 0 {
+                mat = mat.add_scaled(term, alpha);
             }
         }
         mat
@@ -481,7 +931,7 @@ impl DrivenAssembly {
     /// Computes $\mathbf{y} = \hat{\mathbf{A}}'(\omega) \mathbf{x}$ or $\hat{\mathbf{A}}''(\omega) \mathbf{x}$.
     pub fn apply_matrix_deriv(&self, omega: f64, order_deriv: usize, x: &[C]) -> Vec<C> {
         let coeffs = self.term_coeffs(omega);
-        let mut out = vec![c(0.0, 0.0); self.nred];
+        let mut out = vec![c(0.0, 0.0); self.n_sys()];
         for (m, &(_, d1, d2)) in coeffs.iter().enumerate() {
             let coeff = if order_deriv == 1 { d1 } else { d2 };
             if (coeff.re == 0.0 && coeff.im == 0.0) || self.terms_hat[m].nnz() == 0 {
@@ -498,7 +948,7 @@ impl DrivenAssembly {
 
 impl PromOperator for DrivenAssembly {
     fn n_dofs(&self) -> usize {
-        self.nred
+        self.n_sys()
     }
 
     fn n_ports(&self) -> usize {
@@ -599,13 +1049,41 @@ pub(crate) fn should_auto_select_ams_fgmres(
         && f_max.is_finite()
         && f_max > 0.0
         && electrical_wavelengths.is_finite()
-        && electrical_wavelengths <= 3.0
+        && (0.02..=3.0).contains(&electrical_wavelengths)
         && problem.periodic.is_empty()
         && problem.diffraction_ports.is_empty()
+        && !problem.lumped_elements.iter().any(lumped_element_needs_series_border)
         && !is_non_symmetric
         && !mur_phys.any(|&m| !m.is_finite() || m <= 0.0)
         && !eps_cells.any(|t| !is_c3_real_part_spd(t))
         && !mu_inv_cells.any(|t| !is_c3_real_part_spd(t))
+}
+
+fn collect_weak_contact_warnings(lumped_ports: &[AssembledLumpedPort], warnings: &mut Vec<DiagnosticWarning>) {
+    for lp in lumped_ports {
+        let full_norm = lp.b_full.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let red_norm = lp.b_red.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if full_norm > 0.0 && (red_norm / full_norm) < 0.05 {
+            warnings.push(DiagnosticWarning {
+                code: "lumped_port_weak_contact".into(),
+                severity: DiagnosticSeverity::Warning,
+                message: format!(
+                    "lumped_port '{}' lost >95% of its terminal functional after PEC elimination (||b_red||/||b_full|| = {:.3e}); check whether the port face touches a trace rim or lies along a PEC edge",
+                    lp.bc.name,
+                    red_norm / full_norm
+                ),
+            });
+        }
+    }
+}
+
+fn format_ams_failure(prefix: &str, st: &femcore::linalg::ams::AmsFgmresStats) -> String {
+    let stag = if st.stagnated { " [stagnated]" } else { "" };
+    let rsn = st.reason.map(|r| format!(", reason={r}")).unwrap_or_default();
+    format!(
+        "{prefix} after {} total iterations (max relative residual {:.3e}{stag}{rsn})",
+        st.total_iterations, st.max_relative_residual
+    )
 }
 
 /// Assembles Stage 1 (`DrivenAssembly`) for a 3D `Study::Driven` problem.
@@ -643,15 +1121,24 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     validate_port_contacts_3d(mesh, problem)?;
     let order = if problem.order == 1 { 1 } else { 2 };
     let mats = MixedCellMaterials::from_simplex_3d(mesh, problem)?;
-    let has_loss = problem.has_loss() || mats.has_lossy_permittivity();
+    let f0 = 0.5 * (f_min + f_max);
+    let has_disp_loss = problem.domain_dispersions.values().any(|d| {
+        (-d.eval_scalar(c(2.0 * PI * f_min, 0.0)).im) > 1e-15 || (-d.eval_scalar(c(2.0 * PI * f_max, 0.0)).im) > 1e-15
+    });
+    let has_loss = problem.has_loss() || mats.has_lossy_permittivity() || has_disp_loss;
     let mut is_non_symmetric = mats.is_non_symmetric;
+    if solver == "ams_fgmres" && problem.lumped_elements.iter().any(lumped_element_needs_series_border) {
+        return Err(
+            "driven solver 'ams_fgmres' cannot be used with multi-component series lumped_element RLC branches; use 'auto', 'direct', 'lblt', or 'blr'"
+                .into(),
+        );
+    }
     if is_non_symmetric && solver == "lblt" {
         return Err(
             "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors (A != A^T); use 'auto', 'direct', 'blr', or 'ams_fgmres'"
                 .into(),
         );
     }
-    let f0 = 0.5 * (f_min + f_max);
 
     let mut matches = vec![];
     for p in &problem.periodic {
@@ -666,11 +1153,18 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         || !problem.lumped_jj.is_empty()
         || !problem.sheet_2d.is_empty();
     let mut has_non_symmetric_sheets = false;
+    let mut sheet_driven: Option<(CCsr, Vec<crate::ibc::DrivenSheet2dFacet>)> = None;
     let mut ibc_jj = if has_sheets {
-        let mut ij =
-            assemble_ibc_and_jj_3d(mesh, &ned, &problem.pec, &problem.surface_impedance, &problem.lumped_jj, f0)?;
+        let mut ij = assemble_ibc_and_jj_3d_driven(
+            mesh,
+            &ned,
+            &problem.pec,
+            &problem.surface_impedance,
+            &problem.lumped_jj,
+            f0,
+        )?;
         if !problem.sheet_2d.is_empty() {
-            has_non_symmetric_sheets = crate::ibc::assemble_sheet2d_3d_with_temp(
+            let (c_sh, facets, non_sym) = crate::ibc::assemble_sheet2d_driven_3d_with_temp(
                 mesh,
                 &ned,
                 &problem.pec,
@@ -681,6 +1175,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
                 f0,
                 &mut ij,
             )?;
+            has_non_symmetric_sheets = non_sym;
+            sheet_driven = Some((c_sh, facets));
         }
         Some(ij)
     } else {
@@ -705,6 +1201,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         .collect();
     let jj_labels: Vec<i32> = problem.lumped_jj.iter().flat_map(|b| b.labels.iter().copied()).collect();
     let lp_labels: Vec<i32> = problem.lumped_ports.iter().flat_map(|b| b.labels.iter().copied()).collect();
+    let le_labels: Vec<i32> = problem.lumped_elements.iter().flat_map(|b| b.labels.iter().copied()).collect();
     let wp_labels: Vec<i32> = problem
         .waveports
         .iter()
@@ -727,7 +1224,9 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
                     && !ibc_labels.contains(&label)
                     && !jj_labels.contains(&label)
                     && !lp_labels.contains(&label)
-                    && !wp_labels.contains(&label)))
+                    && !le_labels.contains(&label)
+                    && !wp_labels.contains(&label)
+                    && !problem.radiation.contains(&label)))
         {
             let fv = mesh.facet(f);
             for d in ned.boundary_dofs(mesh, [fv[0], fv[1], fv[2]]) {
@@ -765,6 +1264,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     }
 
     let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
+    collect_sheet2d_fref_warnings(&problem.sheet_2d, freqs_hz.as_ref(), f_min, f_max, &mut init_warnings);
     let mut auto_ams_fallback = false;
     let mut solver = solver;
     let (lo, hi) = mesh.bbox();
@@ -787,6 +1287,12 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     }
 
     let pml_table = EmPmlTable::from_simplex(mesh, &problem.materials, f0, false, solver == "ams_fgmres");
+    if !pml_table.inactive_domains.is_empty() {
+        return Err(format!(
+            "pml domain(s) {:?} have no active absorbing directions (set x/y/z or coord='spherical'/'cylindrical')",
+            pml_table.inactive_domains
+        ));
+    }
     let pml_cells = pml_table.pml_cells_mask();
     let has_pml = pml_table.has_any();
     let (k, m, pre_pml) = if has_pml {
@@ -805,6 +1311,15 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     };
 
     let mut lumped_ports = assemble_lumped_ports_3d(mesh, &ned, &problem.pec, &problem.lumped_ports)?;
+    let mut lumped_elements = assemble_lumped_elements_3d(mesh, &ned, &problem.pec, &problem.lumped_elements)?;
+    let c_rad_full = assemble_radiation_abc_3d_ref(
+        mesh,
+        &ned,
+        &problem.pec,
+        &problem.radiation,
+        mats.eps_phys_re.as_ref(),
+        mats.mur_phys.as_ref(),
+    )?;
     let mut waveports = assemble_waveports_3d_ref(
         mesh,
         &ned,
@@ -812,6 +1327,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         &problem.pmc,
         &problem.surface_impedance,
         &problem.waveports,
+        &problem.radiation,
         mats.eps_phys_re.as_ref(),
         mats.mur_phys.as_ref(),
         f_min,
@@ -841,7 +1357,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     let mut m_tot_full = m;
     let mut c_tot_r_full = RCsr::zeros(n, n);
 
-    let (jj_ports, cell_sheet) = if let Some(ref mut ij) = ibc_jj {
+    let (jj_ports, cell_sheet, dispersive_ibc_grams) = if let Some(ref mut ij) = ibc_jj {
         if ij.k_ibc_full.nnz() > 0 {
             k_tot_full = k_tot_full.add_scaled(&ij.k_ibc_full.to_complex(), c(1.0, 0.0));
         }
@@ -859,9 +1375,13 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             port.k_jj_red = reduce_real_csr(&red, &pmat, &port.k_jj_red);
             port.m_jj_red = reduce_real_csr(&red, &pmat, &port.m_jj_red);
         }
-        (std::mem::take(&mut ij.jj_ports), std::mem::take(&mut ij.cell_sheet))
+        (
+            std::mem::take(&mut ij.jj_ports),
+            std::mem::take(&mut ij.cell_sheet),
+            std::mem::take(&mut ij.dispersive_ibc_grams),
+        )
     } else {
-        (Vec::new(), vec![None; mesh.n_cells()])
+        (Vec::new(), vec![None; mesh.n_cells()], Vec::new())
     };
 
     for lp in &mut lumped_ports {
@@ -870,21 +1390,48 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             c_tot_r_full = c_tot_r_full.add_scaled(&lp.c_port_full, 1.0);
         }
     }
+    collect_weak_contact_warnings(&lumped_ports, &mut init_warnings);
+    if !lumped_elements.is_empty() {
+        let mut k_le = Coo::new(n, n);
+        let mut c_le = Coo::new(n, n);
+        let mut m_le = Coo::new(n, n);
+        for el in &mut lumped_elements {
+            el.b_red = reduce_real_vec(&red, &el.b_full);
+            if !lumped_element_needs_series_border(&el.bc) {
+                let (ak, ac, am) = lumped_element_kcm_scalars(&el.bc, None);
+                add_rank1_b_to_coo(&mut k_le, &el.b_full, ak);
+                add_rank1_b_to_coo(&mut c_le, &el.b_full, ac);
+                add_rank1_b_to_coo(&mut m_le, &el.b_full, am);
+            }
+        }
+        let kr = k_le.to_csr();
+        let cr = c_le.to_csr();
+        let mr = m_le.to_csr();
+        if kr.nnz() > 0 {
+            k_tot_full = k_tot_full.add_scaled(&kr.to_complex(), c(1.0, 0.0));
+        }
+        if cr.nnz() > 0 {
+            c_tot_r_full = c_tot_r_full.add_scaled(&cr, 1.0);
+        }
+        if mr.nnz() > 0 {
+            m_tot_full = m_tot_full.add_scaled(&mr.to_complex(), c(1.0, 0.0));
+        }
+    }
+    if c_rad_full.nnz() > 0 {
+        c_tot_r_full = c_tot_r_full.add_scaled(&c_rad_full, 1.0);
+    }
     for wp in &mut waveports {
         wp.b_red = reduce_real_vec(&red, &wp.b_full);
-        wp.w_red = reduce_real_csr(&red, &pmat, &wp.w_full);
     }
 
     let k_tot_red = femcore::periodic::congruence(&pmat, &k_tot_full);
     let m_tot_red = femcore::periodic::congruence(&pmat, &m_tot_full);
-    let c_tot_red = if c_tot_r_full.nnz() > 0 {
-        femcore::periodic::congruence(&pmat, &c_tot_r_full.to_complex())
-    } else {
-        CCsr::zeros(nred, nred)
-    };
+    let (c_tot_red, mut dispersive_sheet2d) =
+        build_driven_c_tot_and_dispersive_state(n, &pmat, &c_tot_r_full, &problem.sheet_2d, sheet_driven);
 
     // Compute iterative symmetric Ruiz diagonal equilibration at midband omega_mid (skipped for `ams_fgmres`)
-    let (d_ruiz, mut terms_hat, mut ports) = equilibrate_driven_system(
+    let allow_bordering = solver != "ams_fgmres";
+    let (mut n_aux, mut d_ruiz, mut terms_hat, mut ports, mut c_series_aux_hat) = equilibrate_driven_system(
         nred,
         f0,
         &k_tot_red,
@@ -892,11 +1439,34 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         &m_tot_red,
         &lumped_ports,
         &waveports,
+        &lumped_elements,
         solver == "ams_fgmres",
+        allow_bordering,
     );
-    let floquet_terms = append_floquet_terms(&red, n, &d_ruiz, &floquet_ports, f_max, &mut terms_hat, &mut ports);
-    let symmetry_factor =
-        2f64.powi(problem.symmetry.x_is_pec().is_some() as i32 + problem.symmetry.z_is_pec().is_some() as i32);
+    let floquet_terms =
+        append_floquet_terms(&red, n, nred, nred + n_aux, &d_ruiz, &floquet_ports, f_max, &mut terms_hat, &mut ports);
+    let dispersive_ibc_terms =
+        append_dispersive_ibc_terms(&pmat, &d_ruiz, &dispersive_ibc_grams, &problem.surface_impedance, &mut terms_hat);
+    let disp_dom_raw = if problem.domain_dispersions.is_empty() {
+        Vec::new()
+    } else {
+        let zero_c3 = [[c(0.0, 0.0); 3]; 3];
+        build_dispersive_domain_terms_raw(
+            &mesh.cell_labels,
+            &pml_cells,
+            &mats.eps_0,
+            &problem.domain_dispersions,
+            |dom, proj| {
+                crate::qnm::assemble_cell_subset_red(mesh, &ned, &pmat, 1, &|_| proj, &|_| zero_c3, &|ci| {
+                    !pml_cells[ci] && mesh.cell_labels[ci] == dom
+                })
+            },
+        )
+    };
+    let dispersive_domain_terms = append_dispersive_domain_terms(&d_ruiz, &disp_dom_raw, &mut terms_hat);
+    let symmetry_factor = problem.symmetry.power_factor();
+    let has_radiation = !problem.radiation.is_empty();
+    let lumped_port_sources = problem.lumped_port_sources.clone();
 
     let ams_data = if solver == "ams_fgmres" && problem.periodic.is_empty() {
         let nv = mesh.n_points();
@@ -1043,9 +1613,29 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     if auto_ams_fallback && ams_data.is_none() {
         solver = "auto".to_string();
         auto_ams_fallback = false;
-        let (d_eq, mut t_eq, mut p_eq) =
-            equilibrate_driven_system(nred, f0, &k_tot_red, &c_tot_red, &m_tot_red, &lumped_ports, &waveports, false);
-        let ft_eq = append_floquet_terms(&red, n, &d_eq, &floquet_ports, f_max, &mut t_eq, &mut p_eq);
+        let (na_eq, d_eq, mut t_eq, mut p_eq, cs_eq) = equilibrate_driven_system(
+            nred,
+            f0,
+            &k_tot_red,
+            &c_tot_red,
+            &m_tot_red,
+            &lumped_ports,
+            &waveports,
+            &lumped_elements,
+            false,
+            true,
+        );
+        n_aux = na_eq;
+        d_ruiz = d_eq;
+        c_series_aux_hat = cs_eq;
+        if let Some(ref mut ds) = dispersive_sheet2d {
+            ds.c_series_aux_hat = c_series_aux_hat.clone();
+        }
+        let ft_eq =
+            append_floquet_terms(&red, n, nred, nred + n_aux, &d_ruiz, &floquet_ports, f_max, &mut t_eq, &mut p_eq);
+        let disp_ibc_eq =
+            append_dispersive_ibc_terms(&pmat, &d_ruiz, &dispersive_ibc_grams, &problem.surface_impedance, &mut t_eq);
+        let disp_dom_eq = append_dispersive_domain_terms(&d_ruiz, &disp_dom_raw, &mut t_eq);
         init_warnings.push(DiagnosticWarning {
             code: "ams_fgmres_fallback".into(),
             severity: DiagnosticSeverity::Warning,
@@ -1065,6 +1655,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             order,
             n,
             nred,
+            n_aux,
             ned,
             red,
             f_min,
@@ -1080,11 +1671,14 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             init_warnings,
             ams_max_it_override: None,
             blr_tol,
-            d_ruiz: d_eq,
+            d_ruiz,
             terms_hat: t_eq,
             ams_data: None,
             ports: p_eq,
             lumped_ports,
+            lumped_elements,
+            lumped_port_sources,
+            has_radiation,
             waveports,
             jj_ports,
             cell_sheet,
@@ -1111,9 +1705,16 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             floquet_ports,
             floquet_terms: ft_eq,
             symmetry_factor,
+            dispersive_sheet2d: dispersive_sheet2d.clone(),
+            dispersive_ibc_terms: disp_ibc_eq,
+            domain_dispersions: problem.domain_dispersions.clone(),
+            dispersive_domain_terms: disp_dom_eq,
         });
     }
 
+    if let Some(ref mut ds) = dispersive_sheet2d {
+        ds.c_series_aux_hat = c_series_aux_hat.clone();
+    }
     let (k_pml_red, m_pml_red, m_phys_red, m_pml_phys_red) = if let Some((kp, mp, m_ph, m_pm_u)) = pre_pml {
         (
             femcore::periodic::congruence(&pmat, &kp),
@@ -1128,6 +1729,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         order,
         n,
         nred,
+        n_aux,
         ned,
         red,
         f_min,
@@ -1148,6 +1750,9 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         ams_data,
         ports,
         lumped_ports,
+        lumped_elements,
+        lumped_port_sources,
+        has_radiation,
         waveports,
         jj_ports,
         cell_sheet,
@@ -1174,13 +1779,18 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         floquet_ports,
         floquet_terms,
         symmetry_factor,
+        dispersive_sheet2d,
+        dispersive_ibc_terms,
+        domain_dispersions: problem.domain_dispersions.clone(),
+        dispersive_domain_terms,
     })
 }
 
 /// Unified linear solver backend for 3D driven frequency-domain solves (FR-33).
 enum DrivenLinearSolver {
-    /// Sparse direct / LBLT / BLR / mixed-precision LU via shared `femcore::linalg::prom::SparseDrivenSolver`.
-    Sparse(Box<SparseDrivenSolver>),
+    /// Sparse direct / LBLT / BLR / mixed-precision LU via shared `femcore::linalg::prom::SparseDrivenSolver`,
+    /// with optional runtime symmetric Ruiz equilibration used on `ams_fgmres` -> sparse fallback.
+    Sparse { solver: Box<SparseDrivenSolver>, ruiz_d: Option<Vec<f64>> },
     /// Auxiliary-space Maxwell (`Ams<C>` / `AmsP2<C>`) preconditioned deterministic FGMRES or
     /// recycled GCRO-DR (`ams_fgmres`) on the unscaled complex curl-curl operator (`order == 1` and `order == 2`).
     AmsFgmres {
@@ -1217,7 +1827,7 @@ impl DrivenLinearSolver {
         warnings: &mut Vec<DiagnosticWarning>,
     ) -> Result<(), String> {
         let msg = format!(
-            "auto-selected driven solver 'ams_fgmres' failed ({reason}); automatically falling back to SparseDrivenSolver"
+            "auto-selected driven solver 'ams_fgmres' failed ({reason}); automatically falling back to SparseDrivenSolver with Ruiz equilibration"
         );
         warnings.push(DiagnosticWarning {
             code: "ams_fgmres_fallback".into(),
@@ -1225,9 +1835,15 @@ impl DrivenLinearSolver {
             message: msg,
         });
         let non_sym = !PromOperator::is_symmetric(asm);
+        let ruiz_d = if asm.d_ruiz.iter().all(|&d| (d - 1.0).abs() <= 1e-12) {
+            Some(ruiz_symmetric_terms(a_mat.nrows(), &[RuizTerm::Complex(a_mat, 1.0)], DEFAULT_RUIZ_PASSES))
+        } else {
+            None
+        };
+        let a_scaled = ruiz_d.as_ref().map(|d| scale_symmetric(a_mat, d));
         let mut sp = SparseDrivenSolver::new_with_symmetry("auto", asm.blr_tol, non_sym);
-        sp.update_matrix(a_mat)?;
-        *slot = Some(Self::Sparse(Box::new(sp)));
+        sp.update_matrix(a_scaled.as_ref().unwrap_or(a_mat))?;
+        *slot = Some(Self::Sparse { solver: Box::new(sp), ruiz_d });
         Ok(())
     }
 
@@ -1236,14 +1852,29 @@ impl DrivenLinearSolver {
         asm: &DrivenAssembly,
         omega: f64,
         a_mat: &CCsr,
+        c_override: Option<&CCsr>,
         enable_recycle: bool,
         warnings: &mut Vec<DiagnosticWarning>,
     ) -> Result<(), String> {
-        match Self::build_or_update_with_recycle(slot, asm, omega, a_mat, enable_recycle) {
+        let was_blr = matches!(slot.as_ref(), Some(Self::Sparse { solver: sp, .. }) if sp.is_blr_active());
+        let res = match Self::build_or_update_with_recycle(slot, asm, omega, a_mat, c_override, enable_recycle) {
             Ok(()) => Ok(()),
             Err(err) if asm.auto_ams_fallback => Self::fallback_to_sparse(slot, asm, a_mat, &err, warnings),
             Err(err) => Err(err),
+        };
+        if res.is_ok()
+            && !was_blr
+            && asm.solver == "auto"
+            && matches!(slot.as_ref(), Some(Self::Sparse { solver: sp, .. }) if sp.is_blr_active())
+            && !warnings.iter().any(|w| w.code == "auto_direct_oom_blr_fallback")
+        {
+            warnings.push(DiagnosticWarning {
+                code: "auto_direct_oom_blr_fallback".into(),
+                severity: DiagnosticSeverity::Warning,
+                message: "auto-selected sparse direct solver exceeded factor memory budget; automatically falling back to BLR".into(),
+            });
         }
+        res
     }
 
     fn build_or_update_with_recycle(
@@ -1251,13 +1882,17 @@ impl DrivenLinearSolver {
         asm: &DrivenAssembly,
         omega: f64,
         a_mat: &CCsr,
+        c_override: Option<&CCsr>,
         enable_recycle: bool,
     ) -> Result<(), String> {
         // Once an auto-selected `ams_fgmres` run has fallen back to `SparseDrivenSolver`,
         // reuse the sparse solver across all subsequent frequencies in the sweep.
         if asm.auto_ams_fallback {
-            if let Some(Self::Sparse(sp)) = slot.as_mut() {
-                return sp.update_matrix(a_mat);
+            if let Some(Self::Sparse { solver: sp, ruiz_d }) = slot.as_mut() {
+                return match ruiz_d {
+                    Some(d) => sp.update_matrix(&scale_symmetric(a_mat, d)),
+                    None => sp.update_matrix(a_mat),
+                };
             }
         }
         match asm.solver.as_str() {
@@ -1274,6 +1909,7 @@ impl DrivenLinearSolver {
                 let has_extra_terms = coeffs.iter().enumerate().skip(3).any(|(m_idx, &(alpha, _, _))| {
                     asm.terms_hat[m_idx].nnz() > 0 && (alpha.re != 0.0 || alpha.im != 0.0)
                 });
+                let c_src = c_override.unwrap_or(&asm.terms_hat[1]);
                 let k_owned;
                 let c_owned;
                 let m_owned;
@@ -1290,7 +1926,7 @@ impl DrivenLinearSolver {
                     } else {
                         &asm.terms_hat[0]
                     };
-                    let c_ref = (asm.terms_hat[1].nnz() > 0).then_some(&asm.terms_hat[1]);
+                    let c_ref = (c_src.nnz() > 0).then_some(c_src);
                     (k_ref, c_ref, &asm.terms_hat[2])
                 } else {
                     let mut k_acc = unscale_sym_c(&asm.terms_hat[0], &asm.d_ruiz);
@@ -1301,7 +1937,7 @@ impl DrivenLinearSolver {
                         }
                     }
                     k_owned = k_acc;
-                    c_owned = (asm.terms_hat[1].nnz() > 0).then(|| unscale_sym_c(&asm.terms_hat[1], &asm.d_ruiz));
+                    c_owned = (c_src.nnz() > 0).then(|| unscale_sym_c(c_src, &asm.d_ruiz));
                     m_owned = unscale_sym_c(&asm.terms_hat[2], &asm.d_ruiz);
                     (&k_owned, c_owned.as_ref(), &m_owned)
                 };
@@ -1379,7 +2015,10 @@ impl DrivenLinearSolver {
                 }
             }
             _ => match slot.as_mut() {
-                Some(Self::Sparse(sp)) => sp.update_matrix(a_mat),
+                Some(Self::Sparse { solver: sp, ruiz_d }) => match ruiz_d {
+                    Some(d) => sp.update_matrix(&scale_symmetric(a_mat, d)),
+                    None => sp.update_matrix(a_mat),
+                },
                 _ => {
                     let non_sym = !PromOperator::is_symmetric(asm);
                     if non_sym && asm.solver == "lblt" {
@@ -1391,7 +2030,7 @@ impl DrivenLinearSolver {
                     *slot = None;
                     let mut sp = SparseDrivenSolver::new_with_symmetry(&asm.solver, asm.blr_tol, non_sym);
                     sp.update_matrix(a_mat)?;
-                    *slot = Some(Self::Sparse(Box::new(sp)));
+                    *slot = Some(Self::Sparse { solver: Box::new(sp), ruiz_d: None });
                     Ok(())
                 }
             },
@@ -1400,14 +2039,14 @@ impl DrivenLinearSolver {
 
     fn symbolic_count(&self) -> usize {
         match self {
-            Self::Sparse(sp) => sp.symbolic_count(),
+            Self::Sparse { solver: sp, .. } => sp.symbolic_count(),
             Self::AmsFgmres { symbolic_count, .. } => *symbolic_count,
         }
     }
 
     fn backend_name(&self) -> String {
         match self {
-            Self::Sparse(sp) => sp.backend_name(),
+            Self::Sparse { solver: sp, .. } => sp.backend_name(),
             Self::AmsFgmres { gcrodr: Some(_), .. } => "AmsFgmres+GCRO-DR".to_string(),
             Self::AmsFgmres { .. } => "AmsFgmres".to_string(),
         }
@@ -1415,15 +2054,20 @@ impl DrivenLinearSolver {
 
     fn solve_many(&self, rhs_cols: &[Vec<C>]) -> Result<Vec<Vec<C>>, String> {
         match self {
-            Self::Sparse(sp) => sp.solve_many(rhs_cols),
+            Self::Sparse { solver: sp, ruiz_d } => match ruiz_d {
+                None => sp.solve_many(rhs_cols),
+                Some(d) => {
+                    let rhs_sc: Vec<Vec<C>> =
+                        rhs_cols.iter().map(|b| b.iter().zip(d).map(|(&bi, &di)| bi * di).collect()).collect();
+                    let xs_sc = sp.solve_many(&rhs_sc)?;
+                    Ok(xs_sc.into_iter().map(|y| y.into_iter().zip(d).map(|(yi, &di)| yi * di).collect()).collect())
+                }
+            },
             Self::AmsFgmres { solver, d_ruiz, unit_ruiz, .. } => {
                 if *unit_ruiz {
                     let (xs, st) = solver.solve_many(rhs_cols);
                     if !st.all_converged {
-                        return Err(format!(
-                            "driven solver 'ams_fgmres' failed to converge after {} total iterations (max relative residual {:.3e})",
-                            st.total_iterations, st.max_relative_residual
-                        ));
+                        return Err(format_ams_failure("driven solver 'ams_fgmres' failed to converge", &st));
                     }
                     return Ok(xs);
                 }
@@ -1431,10 +2075,7 @@ impl DrivenLinearSolver {
                     rhs_cols.iter().map(|b_hat| b_hat.iter().zip(d_ruiz).map(|(&bi, &di)| bi / di).collect()).collect();
                 let (xs_unscaled, st) = solver.solve_many(&rhs_unscaled);
                 if !st.all_converged {
-                    return Err(format!(
-                        "driven solver 'ams_fgmres' failed to converge after {} total iterations (max relative residual {:.3e})",
-                        st.total_iterations, st.max_relative_residual
-                    ));
+                    return Err(format_ams_failure("driven solver 'ams_fgmres' failed to converge", &st));
                 }
                 let out: Vec<Vec<C>> = xs_unscaled
                     .into_iter()
@@ -1451,10 +2092,25 @@ impl DrivenLinearSolver {
         rhs_cols: &[Vec<C>],
     ) -> Result<(Vec<Vec<C>>, DirectSolveCheck, Option<usize>), String> {
         match self {
-            Self::Sparse(sp) => {
-                let (xs, chk) = sp.solve_many_checked(a_mat, rhs_cols)?;
-                Ok((xs, chk, None))
-            }
+            Self::Sparse { solver: sp, ruiz_d } => match ruiz_d {
+                None => {
+                    let (xs, chk) = sp.solve_many_checked(a_mat, rhs_cols)?;
+                    Ok((xs, chk, None))
+                }
+                Some(d) => {
+                    let a_sc = scale_symmetric(a_mat, d);
+                    let rhs_sc: Vec<Vec<C>> =
+                        rhs_cols.iter().map(|b| b.iter().zip(d.iter()).map(|(&bi, &di)| bi * di).collect()).collect();
+                    let (xs_sc, mut chk) = sp.solve_many_checked(&a_sc, &rhs_sc)?;
+                    let xs: Vec<Vec<C>> = xs_sc
+                        .into_iter()
+                        .map(|y| y.into_iter().zip(d.iter()).map(|(yi, &di)| yi * di).collect())
+                        .collect();
+                    chk.algebraic_residual = backward_residual_many(a_mat, rhs_cols, &xs);
+                    chk.solver_kind = "direct_ruiz_fallback";
+                    Ok((xs, chk, None))
+                }
+            },
             Self::AmsFgmres { solver, d_ruiz, unit_ruiz, gcrodr, .. } => {
                 let mut solve_vec = |rhs_in: &[Vec<C>]| {
                     if let Some(g) = gcrodr.as_mut() {
@@ -1466,10 +2122,7 @@ impl DrivenLinearSolver {
                 let (out, st) = if *unit_ruiz {
                     let (xs, st) = solve_vec(rhs_cols);
                     if !st.all_converged {
-                        return Err(format!(
-                            "driven solver 'ams_fgmres' failed to converge after {} total iterations (max relative residual {:.3e})",
-                            st.total_iterations, st.max_relative_residual
-                        ));
+                        return Err(format_ams_failure("driven solver 'ams_fgmres' failed to converge", &st));
                     }
                     (xs, st)
                 } else {
@@ -1479,10 +2132,7 @@ impl DrivenLinearSolver {
                         .collect();
                     let (xs_unscaled, st) = solve_vec(&rhs_unscaled);
                     if !st.all_converged {
-                        return Err(format!(
-                            "driven solver 'ams_fgmres' failed to converge after {} total iterations (max relative residual {:.3e})",
-                            st.total_iterations, st.max_relative_residual
-                        ));
+                        return Err(format_ams_failure("driven solver 'ams_fgmres' failed to converge", &st));
                     }
                     let out: Vec<Vec<C>> = xs_unscaled
                         .into_iter()
@@ -1591,6 +2241,7 @@ impl PromLinearSolver for EmsPromSolver<'_> {
             self.asm,
             omega,
             a_mat,
+            None,
             false,
             &mut st.warnings,
         )?;
@@ -1642,7 +2293,7 @@ fn build_driven_solution(
     x_red: &[C],
     label: String,
 ) -> Solution {
-    let x = asm.red.expand(x_red);
+    let x = asm.red.expand(&x_red[..asm.nred.min(x_red.len())]);
     let geo = geometry(mesh);
     let lamn = local_bary(3, asm.order);
     let nloc = lamn.len();
@@ -1732,6 +2383,7 @@ fn build_driven_solution(
 
 /// Evaluates `(P_pml_watts, layer_fraction)` at `freq_hz` for unscaled reduced field `x_red`.
 fn compute_driven_pml_metrics(asm: &DrivenAssembly, freq_hz: f64, x_red: &[C]) -> (f64, f64) {
+    let x_red = &x_red[..asm.nred.min(x_red.len())];
     if !asm.has_pml || x_red.is_empty() {
         return (0.0, 0.0);
     }
@@ -1882,6 +2534,9 @@ fn project_basis_change(
 fn extract_driven_circuit_rom(asm: &DrivenAssembly, prom: &ImageProm<'_, DrivenAssembly>) -> Option<CircuitRom> {
     let r = prom.dim();
     if r == 0
+        || asm.n_aux > 0
+        || asm.has_radiation
+        || !asm.lumped_elements.is_empty()
         || asm.is_non_symmetric
         || asm.has_non_symmetric_sheets
         || !asm.waveports.is_empty()
@@ -2061,7 +2716,9 @@ fn excitation_rhs_hat(
             &asm.pml_cells,
         )?;
         let b_red = asm.red.restrict_rhs(&b);
-        cols.push(b_red.iter().zip(&asm.d_ruiz).map(|(&v, &d)| v * d).collect());
+        let mut col: Vec<C> = b_red.iter().zip(&asm.d_ruiz[..asm.nred]).map(|(&v, &d)| v * d).collect();
+        col.resize(asm.n_sys(), c(0.0, 0.0));
+        cols.push(col);
         preps.push(prep);
     }
     Ok((preps, cols))
@@ -2069,6 +2726,7 @@ fn excitation_rhs_hat(
 
 /// Power absorbed by the PML from an (unscaled, reduced) field: `Im(x^H (K_pml - k0^2 M_pml) x) / (2 omega mu0)`.
 fn pml_absorbed_power(asm: &DrivenAssembly, omega: f64, x_red: &[C]) -> f64 {
+    let x_red = &x_red[..asm.nred.min(x_red.len())];
     if !asm.has_pml || x_red.is_empty() {
         return 0.0;
     }
@@ -2097,7 +2755,8 @@ fn excitation_records(
         .zip(preps)
         .zip(y_hat_cols)
         .map(|((exc, prep), y_hat)| {
-            let x_red: Vec<C> = y_hat.iter().zip(&asm.d_ruiz).map(|(&y, &d)| y * d).collect();
+            let x_red: Vec<C> =
+                y_hat.iter().take(asm.nred).zip(&asm.d_ruiz[..asm.nred]).map(|(&y, &d)| y * d).collect();
             let x_full = asm.red.expand(&x_red);
             let (p_abs, p_ext) = excitation_volume_powers_ref(
                 mesh,
@@ -2150,6 +2809,177 @@ fn zero_inactive_channels(asm: &DrivenAssembly, omega: f64, s_k: &mut [Vec<C>]) 
     }
 }
 
+/// Converts modal/physical power-wave scattering `s_k` (referenced to `z_phys_k`) to circuit reference
+/// impedances `z_circ_k` via `Y` when any port specifies a distinct `z0_ohm`, returning
+/// `(passivity, reciprocity, s_out, z_out, y_out, report)`.
+fn postprocess_port_matrices(
+    s_k: &[Vec<C>],
+    z_phys_k: &[f64],
+    z_circ_k: &[f64],
+) -> (f64, f64, Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>, NetworkConversionReport) {
+    let need_renorm = z_circ_k.iter().zip(z_phys_k).any(|(&zc, &zp)| (zc - zp).abs() > 1e-12 * zc.max(zp).max(1e-30));
+    if !need_renorm {
+        let (pass_k, recip_k) = s_matrix_passivity_and_reciprocity(s_k);
+        let (s_out, z_out, y_out, rep) = s_to_z_and_y_checked(s_k, z_circ_k);
+        return (pass_k, recip_k, s_out, z_out, y_out, rep);
+    }
+    let (_, _, y_phys, rep_zy) = s_to_z_and_y_checked(s_k, z_phys_k);
+    let y_c: Vec<Vec<C>> = y_phys.iter().map(|row| row.iter().map(|&[re, im]| c(re, im)).collect()).collect();
+    let (s_out, z_out, y_out, rep_ys) = y_to_z_and_s_checked(&y_c, z_circ_k);
+    let s_renorm: Vec<Vec<C>> = s_out.iter().map(|row| row.iter().map(|&[re, im]| c(re, im)).collect()).collect();
+    let (pass_k, recip_k) = s_matrix_passivity_and_reciprocity(&s_renorm);
+    let rep = NetworkConversionReport {
+        used_regularization: rep_zy.used_regularization || rep_ys.used_regularization,
+        singular_fallback: rep_zy.singular_fallback || rep_ys.singular_fallback,
+        max_solve_residual: rep_zy.max_solve_residual.max(rep_ys.max_solve_residual),
+        max_pivot_ratio: rep_zy.max_pivot_ratio.max(rep_ys.max_pivot_ratio),
+        warning_messages: rep_zy.warning_messages.into_iter().chain(rep_ys.warning_messages).collect(),
+    };
+    (pass_k, recip_k, s_out, z_out, y_out, rep)
+}
+
+/// Solves a single-frequency driven field with user-specified Thevenin / Norton sources (`PCBD-8`).
+///
+/// For any `lumped_port` without an explicit `LumpedPortSource`, the port remains passively
+/// terminated in its reference `Z_0`. Ideal voltage sources (`z_source == 0.0`) enforce
+/// $\hat{\mathbf{b}}_p^T \hat{\mathbf{y}} = V_{\text{src}}$ via one bordered Lagrange multiplier.
+fn solve_lumped_thevenin_field(asm: &DrivenAssembly, omega: f64) -> Result<(Vec<C>, serde_json::Value), String> {
+    let f_hz = omega / (2.0 * PI);
+    let n_sys = asm.n_sys();
+    let c_ovr = asm.c_tot_hat_at(f_hz)?;
+    let a_base = asm.assemble_matrix_at_with_c(omega, c_ovr.as_ref());
+
+    #[derive(Clone, Copy)]
+    enum PortSolveMode {
+        IdealVoltage { aux: usize, alpha: f64, v_src: C, z0: f64 },
+        FiniteBordered { v_src: C, z_src: f64 },
+        FiniteMatched { v_src: C, z_src: f64 },
+        Passive { z0: f64 },
+    }
+
+    let mut modes = Vec::with_capacity(asm.ports.len());
+    let mut n_ext = n_sys;
+    for port in &asm.ports {
+        let DrivenPortKind::Lumped { z0 } = port.kind else {
+            continue;
+        };
+        let Some(src) = asm.lumped_port_sources.get(&port.name) else {
+            modes.push((port, PortSolveMode::Passive { z0 }));
+            continue;
+        };
+        let v_src = c(src.v_source[0], src.v_source[1]);
+        let z_src = src.z_source.unwrap_or(z0);
+        if !z_src.is_finite() || z_src < 0.0 {
+            return Err(format!("lumped_port '{}' has invalid z_source {z_src}", port.name));
+        }
+        if z_src == 0.0 {
+            let alpha = (omega * MU0 / z0.max(1e-30)).max(1.0);
+            modes.push((port, PortSolveMode::IdealVoltage { aux: n_ext, alpha, v_src, z0 }));
+            n_ext += 1;
+        } else if (z_src - z0).abs() > 1e-12 * z0.max(1.0) {
+            modes.push((port, PortSolveMode::FiniteBordered { v_src, z_src }));
+            n_ext += 1;
+        } else {
+            modes.push((port, PortSolveMode::FiniteMatched { v_src, z_src }));
+        }
+    }
+
+    let mut coo = femcore::linalg::csr::CCoo::new(n_ext, n_ext);
+    for r in 0..a_base.nrows() {
+        let (cols, vals) = a_base.row(r);
+        for (&col, &val) in cols.iter().zip(vals) {
+            coo.push(r, col as usize, val);
+        }
+    }
+    let mut rhs = vec![c(0.0, 0.0); n_ext];
+    let mut next_diff_aux =
+        modes.iter().filter(|(_, m)| matches!(m, PortSolveMode::IdealVoltage { .. })).count() + n_sys;
+
+    for &(port, mode) in &modes {
+        let DrivenPortKind::Lumped { z0 } = port.kind else {
+            continue;
+        };
+        match mode {
+            PortSolveMode::IdealVoltage { aux, alpha, v_src, .. } => {
+                for (i, &bi) in port.b_hat.iter().enumerate() {
+                    if bi.abs() > 0.0 {
+                        let e = c(alpha * bi, 0.0);
+                        coo.push(i, aux, e);
+                        coo.push(aux, i, e);
+                    }
+                }
+                rhs[aux] = c(alpha, 0.0) * v_src;
+            }
+            PortSolveMode::FiniteMatched { v_src, z_src } => {
+                let g = c(0.0, omega * MU0) * (v_src / z_src);
+                for (i, &bi) in port.b_hat.iter().enumerate() {
+                    if bi.abs() > 0.0 {
+                        rhs[i] += g * bi;
+                    }
+                }
+            }
+            PortSolveMode::FiniteBordered { v_src, z_src } => {
+                let aux = next_diff_aux;
+                next_diff_aux += 1;
+                let dy = 1.0 / z_src - 1.0 / z0;
+                let alpha = (omega * MU0 * dy.abs()).max(1.0);
+                for (i, &bi) in port.b_hat.iter().enumerate() {
+                    if bi.abs() > 0.0 {
+                        let e = c(alpha * bi, 0.0);
+                        coo.push(i, aux, e);
+                        coo.push(aux, i, e);
+                    }
+                }
+                coo.push(aux, aux, c(0.0, alpha * alpha / (omega * MU0 * dy)));
+                let g = c(0.0, omega * MU0) * (v_src / z_src);
+                for (i, &bi) in port.b_hat.iter().enumerate() {
+                    if bi.abs() > 0.0 {
+                        rhs[i] += g * bi;
+                    }
+                }
+            }
+            PortSolveMode::Passive { .. } => {}
+        }
+    }
+
+    let a_ext = coo.to_csr();
+    let non_sym = !PromOperator::is_symmetric(asm);
+    let mut sp = SparseDrivenSolver::new_with_symmetry("direct", asm.blr_tol, non_sym);
+    sp.update_matrix(&a_ext)?;
+    let ys = sp.solve_many(&[rhs])?;
+    let y_ext = &ys[0];
+    let x_red: Vec<C> = y_ext[..asm.nred].iter().zip(&asm.d_ruiz[..asm.nred]).map(|(&yi, &di)| yi * di).collect();
+
+    let mut port_json = Vec::with_capacity(modes.len());
+    for (port, mode) in modes {
+        let v_term = port.recv_dot(&y_ext[..n_sys]);
+        let (v_src_json, z_src_json, i_term) = match mode {
+            PortSolveMode::IdealVoltage { aux, alpha, v_src, z0 } => {
+                let i_in = -(c(alpha, 0.0) * y_ext[aux]) / c(0.0, omega * MU0) - v_src / z0;
+                (serde_json::json!([v_src.re, v_src.im]), serde_json::json!(0.0), i_in)
+            }
+            PortSolveMode::FiniteBordered { v_src, z_src } | PortSolveMode::FiniteMatched { v_src, z_src } => {
+                let i_in = (v_src - v_term) / z_src;
+                (serde_json::json!([v_src.re, v_src.im]), serde_json::json!(z_src), i_in)
+            }
+            PortSolveMode::Passive { z0 } => {
+                let i_in = -v_term / z0;
+                (serde_json::Value::Null, serde_json::json!(z0), i_in)
+            }
+        };
+        let p_deliv = 0.5 * (v_term * i_term.conj()).re * asm.symmetry_factor;
+        port_json.push(serde_json::json!({
+            "name": port.name,
+            "v_source": v_src_json,
+            "z_source_ohm": z_src_json,
+            "v_terminal": [v_term.re, v_term.im],
+            "i_terminal": [i_term.re, i_term.im],
+            "p_delivered_w": p_deliv,
+        }));
+    }
+    Ok((x_red, serde_json::json!({ "freq_hz": f_hz, "ports": port_json })))
+}
+
 fn eval_driven_sweep_pass(
     mesh: Option<&Discretisation>,
     asm: &DrivenAssembly,
@@ -2175,9 +3005,18 @@ fn eval_driven_sweep_pass(
     let mut rep_freq_idx = n_points / 2;
     let mut rep_x_red: Vec<C> = vec![c(0.0, 0.0); asm.nred];
 
+    let is_dispersive_multi = asm.is_sheet2d_dispersive_multi(freqs_hz);
+    let eff_prom_tol = asm.prom_tol.filter(|_| p_ports > 0 && !is_dispersive_multi);
     let mut diag =
-        crate::diag::EmsDiag::new(if asm.prom_tol.is_some() { "prom_hermite_galerkin" } else { "direct_lu" });
+        crate::diag::EmsDiag::new(if eff_prom_tol.is_some() { "prom_hermite_galerkin" } else { "direct_lu" });
     diag.warnings.extend(asm.init_warnings.iter().cloned());
+    if is_dispersive_multi && asm.prom_tol.is_some() {
+        diag.warnings.push(DiagnosticWarning {
+            code: "sheet2d_dispersive_hdm_fallback".into(),
+            severity: DiagnosticSeverity::Info,
+            message: "dispersive sheet_2d without fixed f_ref requires per-frequency sigma(f) updates; solving sweep at full order (HDM) with symbolic LU reuse".into(),
+        });
+    }
     for wp in &asm.waveports {
         diag.max_algebraic_residual = diag.max_algebraic_residual.max(wp.max_eigen_residual);
         diag.warnings.extend(wp.warnings.iter().cloned());
@@ -2202,6 +3041,10 @@ fn eval_driven_sweep_pass(
     let mut max_conv_pivot = 1.0_f64;
     let mut max_passivity = 0.0_f64;
     let mut max_reciprocity = 0.0_f64;
+    let mut min_col_sum2 = f64::INFINITY;
+    let mut saw_active_col = false;
+    let mut min_lumped_s11 = f64::INFINITY;
+    let mut saw_lumped_port = false;
     let mut circuit_rom: Option<CircuitRom> = None;
 
     let n_exc = asm.excitations.len();
@@ -2215,7 +3058,7 @@ fn eval_driven_sweep_pass(
         _ => None,
     };
 
-    if let Some(tol) = asm.prom_tol.filter(|_| p_ports > 0) {
+    if let Some(tol) = eff_prom_tol {
         let mut solver = EmsPromSolver::new(asm);
         let mut min_s_metric = f64::INFINITY;
         const SWEEP_CHUNK: usize = 32;
@@ -2240,12 +3083,15 @@ fn eval_driven_sweep_pass(
                             let w = b_omegas[k];
                             let xr_k = &xr_band[k];
                             let mut z_wave_k = Vec::with_capacity(p_ports);
+                            let mut z_phys_k = Vec::with_capacity(p_ports);
                             let mut z_circ_k = Vec::with_capacity(p_ports);
                             let mut z0_pairs_k = Vec::with_capacity(p_ports);
                             for port in &asm.ports {
                                 let (z_wave_p, _, _, _) = port.excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
+                                let z_phys_p = port.phys_z0(z_wave_p, &asm.waveports);
                                 let z_circ_p = port.circuit_z0(z_wave_p, &asm.waveports);
                                 z_wave_k.push(z_wave_p);
+                                z_phys_k.push(z_phys_p);
                                 z_circ_k.push(z_circ_p);
                                 z0_pairs_k.push([z_circ_p, 0.0]);
                             }
@@ -2263,24 +3109,79 @@ fn eval_driven_sweep_pass(
                                 }
                             }
                             zero_inactive_channels(asm, w, &mut s_k);
+                            let mut k_col_min = f64::INFINITY;
+                            let mut k_has_active = false;
+                            for (q, port_q) in asm.ports.iter().enumerate() {
+                                if port_q.is_active(w, &asm.floquet_ports) {
+                                    let sum2: f64 = (0..p_ports).map(|p| s_k[p][q].norm_sqr()).sum();
+                                    k_col_min = k_col_min.min(sum2);
+                                    k_has_active = true;
+                                }
+                            }
+                            let mut k_lp_min = f64::INFINITY;
+                            let mut k_has_lp = false;
+                            for (p, port_p) in asm.ports.iter().enumerate() {
+                                if matches!(port_p.kind, DrivenPortKind::Lumped { .. }) {
+                                    k_lp_min = k_lp_min.min(s_k[p][p].norm());
+                                    k_has_lp = true;
+                                }
+                            }
                             let metric = if p_ports >= 2 { s_k[1][0].norm() } else { s_k[0][0].norm() };
-                            let (pass_k, recip_k) = s_matrix_passivity_and_reciprocity(&s_k);
-                            let (s_out, z_out, y_out, rep) = s_to_z_and_y_checked(&s_k, &z_circ_k);
-                            (z0_pairs_k, s_out, z_out, y_out, metric, rep, pass_k, recip_k)
+                            let (pass_k, recip_k, s_out, z_out, y_out, rep) =
+                                postprocess_port_matrices(&s_k, &z_phys_k, &z_circ_k);
+                            (
+                                z0_pairs_k,
+                                s_out,
+                                z_out,
+                                y_out,
+                                metric,
+                                rep,
+                                pass_k,
+                                recip_k,
+                                k_col_min,
+                                k_has_active,
+                                k_lp_min,
+                                k_has_lp,
+                            )
                         })
                         .collect::<Vec<_>>()
                 });
                 let mut band_best_local = None;
-                for (k_loc, (z0_pairs_k, s_out, z_out, y_out, metric, rep, pass_k, recip_k)) in
-                    post_chunks.into_iter().flatten().enumerate()
+                for (
+                    k_loc,
+                    (
+                        z0_pairs_k,
+                        s_out,
+                        z_out,
+                        y_out,
+                        metric,
+                        rep,
+                        pass_k,
+                        recip_k,
+                        k_col_min,
+                        k_has_active,
+                        k_lp_min,
+                        k_has_lp,
+                    ),
+                ) in post_chunks.into_iter().flatten().enumerate()
                 {
+                    if k_has_active {
+                        saw_active_col = true;
+                        min_col_sum2 = min_col_sum2.min(k_col_min);
+                    }
+                    if k_has_lp {
+                        saw_lumped_port = true;
+                        min_lumped_s11 = min_lumped_s11.min(k_lp_min);
+                    }
                     if metric < min_s_metric {
                         min_s_metric = metric;
                         rep_freq_idx = band.start + k_loc;
                         band_best_local = Some(k_loc);
                     }
                     if keep_all_port_fields {
-                        port_fields.push((band.start + k_loc, prom.reconstruct_unscaled(&xr_band[k_loc][0])));
+                        let mut x_k = prom.reconstruct_unscaled(&xr_band[k_loc][0]);
+                        x_k.truncate(asm.nred);
+                        port_fields.push((band.start + k_loc, x_k));
                     }
                     any_conv_reg |= rep.used_regularization;
                     any_conv_sing |= rep.singular_fallback;
@@ -2295,6 +3196,7 @@ fn eval_driven_sweep_pass(
                 }
                 if let Some(kl) = band_best_local {
                     rep_x_red = prom.reconstruct_unscaled(&xr_band[kl][0]);
+                    rep_x_red.truncate(asm.nred);
                 }
                 if band.end == n_points {
                     circuit_rom = extract_driven_circuit_rom(asm, prom);
@@ -2330,6 +3232,7 @@ fn eval_driven_sweep_pass(
                     asm,
                     w,
                     &a_mat,
+                    None,
                     monotonic,
                     &mut diag.warnings,
                 )?;
@@ -2355,12 +3258,14 @@ fn eval_driven_sweep_pass(
         let mut worst_bw = 0.0_f64;
         for (k, &w) in omegas.iter().enumerate() {
             femcore::progress::check()?;
-            let a_mat = asm.assemble_matrix_at(w);
+            let c_override = asm.c_tot_hat_at(freqs_hz[k])?;
+            let a_mat = asm.assemble_matrix_at_with_c(w, c_override.as_ref());
             DrivenLinearSolver::build_or_update_with_fallback(
                 &mut solver,
                 asm,
                 w,
                 &a_mat,
+                c_override.as_ref(),
                 monotonic,
                 &mut diag.warnings,
             )?;
@@ -2368,13 +3273,16 @@ fn eval_driven_sweep_pass(
             anchor_freqs_hz.push(freqs_hz[k]);
 
             let mut z_wave_k = Vec::with_capacity(p_ports);
+            let mut z_phys_k = Vec::with_capacity(p_ports);
             let mut z_circ_k = Vec::with_capacity(p_ports);
             let mut z0_pairs_k = Vec::with_capacity(p_ports);
             let mut rhs_cols = Vec::with_capacity(p_ports + n_exc);
             for port in &asm.ports {
                 let (z_wave_p, g0, _, _) = port.excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
+                let z_phys_p = port.phys_z0(z_wave_p, &asm.waveports);
                 let z_circ_p = port.circuit_z0(z_wave_p, &asm.waveports);
                 z_wave_k.push(z_wave_p);
+                z_phys_k.push(z_phys_p);
                 z_circ_k.push(z_circ_p);
                 z0_pairs_k.push([z_circ_p, 0.0]);
                 rhs_cols.push(port.drive_hat().into_iter().map(|b| g0 * b).collect::<Vec<C>>());
@@ -2416,13 +3324,27 @@ fn eval_driven_sweep_pass(
                 }
             }
             zero_inactive_channels(asm, w, &mut s_k);
+            for (q, port_q) in asm.ports.iter().enumerate() {
+                if port_q.is_active(w, &asm.floquet_ports) {
+                    let sum2: f64 = (0..p_ports).map(|p| s_k[p][q].norm_sqr()).sum();
+                    min_col_sum2 = min_col_sum2.min(sum2);
+                    saw_active_col = true;
+                }
+            }
+            for (p, port_p) in asm.ports.iter().enumerate() {
+                if matches!(port_p.kind, DrivenPortKind::Lumped { .. }) {
+                    min_lumped_s11 = min_lumped_s11.min(s_k[p][p].norm());
+                    saw_lumped_port = true;
+                }
+            }
             let metric = match p_ports {
                 0 => 0.0,
                 1 => s_k[0][0].norm(),
                 _ => s_k[1][0].norm(),
             };
             if p_ports > 0 && (metric < min_s_metric || keep_all_port_fields) {
-                let x_red_k: Vec<C> = y_cols[0].iter().zip(&asm.d_ruiz).map(|(&yi, &di)| yi * di).collect();
+                let x_red_k: Vec<C> =
+                    y_cols[0].iter().take(asm.nred).zip(&asm.d_ruiz[..asm.nred]).map(|(&yi, &di)| yi * di).collect();
                 if metric < min_s_metric {
                     min_s_metric = metric;
                     rep_freq_idx = k;
@@ -2432,10 +3354,9 @@ fn eval_driven_sweep_pass(
                     port_fields.push((k, x_red_k));
                 }
             }
-            let (pass_k, recip_k) = s_matrix_passivity_and_reciprocity(&s_k);
+            let (pass_k, recip_k, s_out, z_out, y_out, rep) = postprocess_port_matrices(&s_k, &z_phys_k, &z_circ_k);
             max_passivity = max_passivity.max(pass_k);
             max_reciprocity = max_reciprocity.max(recip_k);
-            let (s_out, z_out, y_out, rep) = s_to_z_and_y_checked(&s_k, &z_circ_k);
             any_conv_reg |= rep.used_regularization;
             any_conv_sing |= rep.singular_fallback;
             max_conv_res = max_conv_res.max(rep.max_solve_residual);
@@ -2491,6 +3412,24 @@ fn eval_driven_sweep_pass(
             severity: DiagnosticSeverity::Warning,
             message: format!(
                 "driven S-matrix violates reciprocity: max ||S - S^T||_F / max(||S||_F, 1) = {max_reciprocity:.2e}"
+            ),
+        });
+    }
+    if saw_active_col && !asm.has_loss && !asm.has_pml && !asm.has_radiation && p_ports > 0 && min_col_sum2 < 0.995 {
+        diag.warnings.push(DiagnosticWarning {
+            code: "lossless_power_deficit".into(),
+            severity: DiagnosticSeverity::Warning,
+            message: format!(
+                "lossless driven sweep without absorbers shows port power deficit: min column sum_p |S_pq|^2 = {min_col_sum2:.6}"
+            ),
+        });
+    }
+    if saw_lumped_port && min_lumped_s11 > 0.999 {
+        diag.warnings.push(DiagnosticWarning {
+            code: "lumped_port_high_reflection".into(),
+            severity: DiagnosticSeverity::Warning,
+            message: format!(
+                "lumped_port reflection remains near unity across the entire sweep (min |S_pp| = {min_lumped_s11:.6}); check terminal contact with conductor/trace edges"
             ),
         });
     }
@@ -2613,6 +3552,37 @@ pub fn solve_driven(mesh: &Discretisation, problem: &Problem) -> Result<SolveRes
 }
 
 /// Like [`solve_driven`], with optional adaptive resonance-resolving frequency bisection.
+fn resolve_driven_port_fields(
+    asm: &DrivenAssembly,
+    out: &DrivenSweepCoreOut,
+    freqs_out: &[f64],
+) -> Result<(Vec<C>, Vec<(usize, Vec<C>)>, Option<serde_json::Value>), String> {
+    if asm.ports.is_empty() {
+        return Ok((out.rep_x_red.clone(), Vec::new(), None));
+    }
+    if asm.lumped_port_sources.is_empty() {
+        let port_list = if !out.port_fields.is_empty() {
+            out.port_fields.clone()
+        } else {
+            vec![(out.rep_freq_idx, out.rep_x_red.clone())]
+        };
+        return Ok((out.rep_x_red.clone(), port_list, None));
+    }
+    let (rep_x_red, thev_meta) = solve_lumped_thevenin_field(asm, 2.0 * PI * out.f_res_hz)?;
+    let port_list = if !out.port_fields.is_empty() {
+        let mut out_fields = Vec::with_capacity(out.port_fields.len());
+        for &(fk, _) in &out.port_fields {
+            let (xk, _) = solve_lumped_thevenin_field(asm, 2.0 * PI * freqs_out[fk])?;
+            out_fields.push((fk, xk));
+        }
+        out_fields
+    } else {
+        vec![(out.rep_freq_idx, rep_x_red.clone())]
+    };
+    Ok((rep_x_red, port_list, Some(thev_meta)))
+}
+
+/// Like [`solve_driven`], with optional adaptive resonance-resolving frequency bisection.
 pub fn solve_driven_with_options(
     mesh: &Discretisation,
     problem: &Problem,
@@ -2621,52 +3591,50 @@ pub fn solve_driven_with_options(
     let t0 = Instant::now();
     let asm = assemble_emw_driven(mesh, problem)?;
     let out = run_driven_sweep_core(Some(mesh), &asm, opts)?;
-    let (p_pml_w, layer_fraction) = compute_driven_pml_metrics(&asm, out.f_res_hz, &out.rep_x_red);
+    let freqs_out = out.driven_data.freqs_hz.clone();
+    let (rep_x_red, port_list, thev_meta) = resolve_driven_port_fields(&asm, &out, &freqs_out)?;
+    let (p_pml_w, layer_fraction) = compute_driven_pml_metrics(&asm, out.f_res_hz, &rep_x_red);
 
-    let f_ibc_def = 0.5 * (asm.f_min + asm.f_max);
     let mut solutions = Vec::new();
     let mut p_loss_opt = None;
-    let freqs_out = out.driven_data.freqs_hz.clone();
-    if !asm.ports.is_empty() {
-        let fallback_rep = [(out.rep_freq_idx, out.rep_x_red.clone())];
-        let port_list = if !out.port_fields.is_empty() { &out.port_fields[..] } else { &fallback_rep[..] };
-        for (fk, x_red) in port_list {
-            let f_hz = freqs_out[*fk];
-            let mut sol = build_driven_solution(
+    for (fk, x_red) in &port_list {
+        let f_hz = freqs_out[*fk];
+        let mut sol = build_driven_solution(
+            mesh,
+            &asm,
+            f_hz,
+            x_red,
+            format!("driven ({}): {:.6} GHz", asm.ports[0].name, f_hz / 1e9),
+        );
+        if asm.has_loss {
+            let x_full = asm.red.expand(x_red);
+            let eps_im_dyn = asm.effective_eps_im_at(&mesh.cell_labels, f_hz);
+            let eps_im_ref = eps_im_dyn.as_ref().unwrap_or(&asm.eps_phys_im);
+            let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_simplex_ext(
                 mesh,
-                &asm,
+                &asm.ned,
+                &x_full,
                 f_hz,
-                x_red,
-                format!("driven ({}): {:.6} GHz", asm.ports[0].name, f_hz / 1e9),
-            );
-            if asm.has_loss {
-                let x_full = asm.red.expand(x_red);
-                let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_simplex_ext(
-                    mesh,
-                    &asm.ned,
-                    &x_full,
-                    f_hz,
-                    &asm.pml_cells,
-                    asm.eps_phys_im.as_ref(),
-                    asm.mur_phys.as_ref(),
-                    &asm.pec_labels,
-                    &asm.surface_impedance,
-                    f_ibc_def,
-                    &[],
-                    0.0,
-                    &asm.sheet_2d,
-                    asm.imported_potential.as_deref(),
-                    asm.temperature_field.as_deref(),
-                    None,
-                    asm.order,
-                )?;
-                sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
-                if p_loss_opt.is_none() {
-                    p_loss_opt = Some(p_loss_w);
-                }
+                &asm.pml_cells,
+                eps_im_ref.as_ref(),
+                asm.mur_phys.as_ref(),
+                &asm.pec_labels,
+                &asm.surface_impedance,
+                f_hz,
+                &[],
+                0.0,
+                &asm.sheet_2d,
+                asm.imported_potential.as_deref(),
+                asm.temperature_field.as_deref(),
+                None,
+                asm.order,
+            )?;
+            sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
+            if p_loss_opt.is_none() {
+                p_loss_opt = Some(p_loss_w);
             }
-            solutions.push(sol);
         }
+        solutions.push(sol);
     }
     for (k, recs) in out.exc_records.iter().enumerate() {
         for (e, rec) in recs.iter().enumerate() {
@@ -2686,17 +3654,19 @@ pub fn solve_driven_with_options(
                 if asm.has_loss {
                     let x_full = asm.red.expand(x_red);
                     let inc_fn = |xq: [f64; 3]| prep.field(xq).0;
+                    let eps_im_dyn = asm.effective_eps_im_at(&mesh.cell_labels, freqs_out[k]);
+                    let eps_im_ref = eps_im_dyn.as_ref().unwrap_or(&asm.eps_phys_im);
                     let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_simplex_ext(
                         mesh,
                         &asm.ned,
                         &x_full,
                         freqs_out[k],
                         &asm.pml_cells,
-                        asm.eps_phys_im.as_ref(),
+                        eps_im_ref.as_ref(),
                         asm.mur_phys.as_ref(),
                         &asm.pec_labels,
                         &asm.surface_impedance,
-                        f_ibc_def,
+                        freqs_out[k],
                         &[],
                         0.0,
                         &asm.sheet_2d,
@@ -2758,6 +3728,9 @@ pub fn solve_driven_with_options(
     if !asm.waveports.is_empty() {
         scalars.push(waveport_modes_scalar(&asm));
     }
+    if let Some(ref meta) = thev_meta {
+        scalars.push(("lumped_port_excitation".into(), Scalar::Text(meta.to_string())));
+    }
 
     let mut log = vec![format!(
         "driven sweep [{:.4}..{:.4} GHz, {} points, {} port(s), {} excitation(s), solver={}, backend={}]: {} HDM solve(s), ROM dim {}, max residual {:.2e}, ROM sweep {:.4} s",
@@ -2775,7 +3748,7 @@ pub fn solve_driven_with_options(
     )];
     log.extend(waveport_log_lines(&asm));
     for w in &out.diag.warnings {
-        if w.code == "ams_fgmres_fallback" {
+        if matches!(w.code.as_str(), "ams_fgmres_fallback" | "auto_direct_oom_blr_fallback") {
             log.push(w.message.clone());
         }
     }
@@ -2854,14 +3827,40 @@ fn scattering_scalars(asm: &DrivenAssembly, freqs_hz: &[f64], recs: &[Vec<Excita
 
 /// JSON scalar `diffraction_channels`: the Rayleigh-Floquet channel of every Floquet S-matrix port (FR-36).
 fn diffraction_channels_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
+    let unit_axis = |ax: usize| -> [f64; 3] {
+        let mut v = [0.0; 3];
+        if ax < 3 {
+            v[ax] = 1.0;
+        }
+        v
+    };
+    let cross3 = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
     let mut chans = Vec::new();
     for (idx, p) in asm.ports.iter().enumerate() {
         if let DrivenPortKind::Floquet { port, harmonic } = p.kind {
             let fp = &asm.floquet_ports[port];
             let h = &fp.harmonics[harmonic];
+            let a_n = unit_axis(fp.axis_n);
+            let (tm_hat, te_hat) = if h.te { (cross3(h.u_hat, a_n), h.u_hat) } else { (h.u_hat, cross3(a_n, h.u_hat)) };
             chans.push(serde_json::json!({
-                "index": idx, "name": p.name, "port": fp.bc.name, "m": h.m, "n": h.n,
-                "pol": if h.te { "TE" } else { "TM" }, "kt": h.kt, "n_out": fp.n_out, "eps_r": fp.eps_r.re, "eps_r_im": -fp.eps_r.im,
+                "index": idx,
+                "name": p.name,
+                "port": fp.bc.name,
+                "m": h.m,
+                "n": h.n,
+                "pol": if h.te { "TE" } else { "TM" },
+                "kt": h.kt,
+                "u_hat": h.u_hat,
+                "polarisation_axes": {
+                    "tm_hat": tm_hat,
+                    "te_hat": te_hat,
+                    "axis_n": a_n,
+                },
+                "n_out": fp.n_out,
+                "eps_r": fp.eps_r.re,
+                "eps_r_im": -fp.eps_r.im,
             }));
         }
     }
@@ -2869,9 +3868,22 @@ fn diffraction_channels_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
         .floquet_ports
         .iter()
         .map(|fp| {
+            let a_n = unit_axis(fp.axis_n);
+            let e1 = unit_axis(fp.axes_t[0]);
+            let e2 = cross3(a_n, e1);
             serde_json::json!({
-                "name": fp.bc.name, "lattice": fp.lattice, "kt0": fp.kt0, "n_harmonics": fp.harmonics.len(),
-                "axis_n": fp.axis_n, "axes_t": fp.axes_t
+                "name": fp.bc.name,
+                "lattice": fp.lattice,
+                "kt0": fp.kt0,
+                "n_harmonics": fp.harmonics.len(),
+                "axis_n": fp.axis_n,
+                "axes_t": fp.axes_t,
+                "polarisation_axes": {
+                    "normal_tm_hat": e1,
+                    "normal_te_hat": e2,
+                    "axis_n": a_n,
+                    "basis_convention": "S[to][from]; tm_hat = kt/|kt| or axes_t[0] at normal incidence (kt=0), te_hat = axis_n x tm_hat",
+                },
             })
         })
         .collect();
@@ -2886,8 +3898,9 @@ fn waveport_modes_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
         .waveports
         .iter()
         .map(|wp| {
-            let z0_ohm = wp.bc.z0_ohm.or(wp.z0_tem_ohm).unwrap_or(wp.z_wave_mid_ohm);
-            let z0_source = if wp.bc.z0_ohm.is_some() {
+            let z0_override = wp.bc.z0_ohm.filter(|&z| z.is_finite() && z > 0.0);
+            let z0_ohm = z0_override.or(wp.z0_tem_ohm).unwrap_or(wp.z_wave_mid_ohm);
+            let z0_source = if z0_override.is_some() {
                 "override"
             } else if wp.z0_tem_ohm.is_some() {
                 "tem_laplace"
@@ -2924,7 +3937,7 @@ fn waveport_log_lines(asm: &DrivenAssembly) -> Vec<String> {
         .iter()
         .map(|wp| {
             let kind = if wp.is_tem { "tem" } else { "guided" };
-            let z0 = wp.bc.z0_ohm.or(wp.z0_tem_ohm).unwrap_or(wp.z_wave_mid_ohm);
+            let z0 = wp.bc.z0_ohm.filter(|&z| z.is_finite() && z > 0.0).or(wp.z0_tem_ohm).unwrap_or(wp.z_wave_mid_ohm);
             if let (Some(cp), Some(lp)) = (wp.tem_c_per_m, wp.tem_l_per_m) {
                 format!(
                     "waveport '{}' [{kind}, mode={}, conductors={}, facets={}]: n_eff={:.4}, Z0={:.2} Ohm (Z_wave={:.2} Ohm), C'={:.2} pF/m, L'={:.1} nH/m",
@@ -2966,7 +3979,7 @@ fn build_excitation_solution(
     x_red: &[C],
     label: String,
 ) -> Solution {
-    let x = asm.red.expand(x_red);
+    let x = asm.red.expand(&x_red[..asm.nred.min(x_red.len())]);
     let geo = geometry(mesh);
     let lamn = local_bary(3, asm.order);
     let nloc = lamn.len();
@@ -3080,50 +4093,49 @@ pub fn solve_driven_mixed_with_options(
     let t0 = Instant::now();
     let (asm, ned_mixed) = assemble_emw_driven_mixed(mixed, problem)?;
     let out = run_driven_sweep_core(None, &asm, opts)?;
-    let (p_pml_w, layer_fraction) = compute_driven_pml_metrics(&asm, out.f_res_hz, &out.rep_x_red);
+    let freqs_out = out.driven_data.freqs_hz.clone();
+    let (rep_x_red, port_list, thev_meta) = resolve_driven_port_fields(&asm, &out, &freqs_out)?;
+    let (p_pml_w, layer_fraction) = compute_driven_pml_metrics(&asm, out.f_res_hz, &rep_x_red);
 
     let mut solutions = Vec::new();
     let mut p_loss_opt = None;
-    let f_ibc_def = 0.5 * (asm.f_min + asm.f_max);
-    if !asm.ports.is_empty() {
-        let fallback_rep = [(out.rep_freq_idx, out.rep_x_red.clone())];
-        let port_list = if !out.port_fields.is_empty() { &out.port_fields[..] } else { &fallback_rep[..] };
-        for (fk, x_red) in port_list {
-            let f_hz = out.driven_data.freqs_hz[*fk];
-            let mut sol = build_driven_solution_mixed(
+    for (fk, x_red) in &port_list {
+        let f_hz = freqs_out[*fk];
+        let mut sol = build_driven_solution_mixed(
+            mixed,
+            &ned_mixed,
+            &asm,
+            f_hz,
+            x_red,
+            format!("driven ({}): {:.6} GHz", asm.ports[0].name, f_hz / 1e9),
+        );
+        if asm.has_loss {
+            let x_full = asm.red.expand(x_red);
+            let eps_im_dyn = asm.effective_eps_im_at(&mixed.cell_labels, f_hz);
+            let eps_im_ref = eps_im_dyn.as_ref().unwrap_or(&asm.eps_phys_im);
+            let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_mixed_ext(
                 mixed,
                 &ned_mixed,
-                &asm,
+                &x_full,
                 f_hz,
-                x_red,
-                format!("driven ({}): {:.6} GHz", asm.ports[0].name, f_hz / 1e9),
-            );
-            if asm.has_loss {
-                let x_full = asm.red.expand(x_red);
-                let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_mixed_ext(
-                    mixed,
-                    &ned_mixed,
-                    &x_full,
-                    f_hz,
-                    &asm.pml_cells,
-                    asm.eps_phys_im.as_ref(),
-                    &asm.pec_labels,
-                    &asm.surface_impedance,
-                    f_ibc_def,
-                    0.0,
-                    &[],
-                    &asm.sheet_2d,
-                    asm.imported_potential.as_deref(),
-                    asm.temperature_field.as_deref(),
-                    asm.order,
-                )?;
-                sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
-                if p_loss_opt.is_none() {
-                    p_loss_opt = Some(p_loss_w);
-                }
+                &asm.pml_cells,
+                eps_im_ref.as_ref(),
+                &asm.pec_labels,
+                &asm.surface_impedance,
+                f_hz,
+                0.0,
+                &[],
+                &asm.sheet_2d,
+                asm.imported_potential.as_deref(),
+                asm.temperature_field.as_deref(),
+                asm.order,
+            )?;
+            sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
+            if p_loss_opt.is_none() {
+                p_loss_opt = Some(p_loss_w);
             }
-            solutions.push(sol);
         }
+        solutions.push(sol);
     }
 
     let n_points = out.driven_data.freqs_hz.len();
@@ -3165,6 +4177,9 @@ pub fn solve_driven_mixed_with_options(
     if !asm.waveports.is_empty() {
         scalars.push(waveport_modes_scalar(&asm));
     }
+    if let Some(ref meta) = thev_meta {
+        scalars.push(("lumped_port_excitation".into(), Scalar::Text(meta.to_string())));
+    }
 
     let mut log = vec![format!(
         "driven mixed sweep [{:.4}..{:.4} GHz, {} points, {} port(s), solver={}, backend={}]: {} HDM solve(s), ROM dim {}, max residual {:.2e}, ROM sweep {:.4} s",
@@ -3181,7 +4196,7 @@ pub fn solve_driven_mixed_with_options(
     )];
     log.extend(waveport_log_lines(&asm));
     for w in &out.diag.warnings {
-        if w.code == "ams_fgmres_fallback" {
+        if matches!(w.code.as_str(), "ams_fgmres_fallback" | "auto_direct_oom_blr_fallback") {
             log.push(w.message.clone());
         }
     }
@@ -3243,6 +4258,12 @@ pub fn assemble_emw_driven_mixed(
     validate_port_contacts_3d_mixed(mesh, problem)?;
     let order = if problem.order == 1 { 1 } else { 2 };
     let mats = MixedCellMaterials::from_problem(mesh, problem)?;
+    if solver == "ams_fgmres" && problem.lumped_elements.iter().any(lumped_element_needs_series_border) {
+        return Err(
+            "driven solver 'ams_fgmres' cannot be used with multi-component series lumped_element RLC branches; use 'auto', 'direct', 'lblt', or 'blr'"
+                .into(),
+        );
+    }
     let f0 = 0.5 * (f_min + f_max);
 
     let mut matches = Vec::with_capacity(problem.periodic.len());
@@ -3258,11 +4279,18 @@ pub fn assemble_emw_driven_mixed(
         || !problem.lumped_jj.is_empty()
         || !problem.sheet_2d.is_empty();
     let mut has_non_symmetric_sheets = false;
+    let mut sheet_driven: Option<(CCsr, Vec<crate::ibc::DrivenSheet2dFacet>)> = None;
     let mut ibc_jj = if has_sheets {
-        let mut ij_tuple =
-            assemble_ibc_and_jj_3d_mixed(mesh, &ned, &problem.pec, &problem.surface_impedance, &problem.lumped_jj, f0)?;
+        let mut ij_tuple = assemble_ibc_and_jj_3d_mixed_driven(
+            mesh,
+            &ned,
+            &problem.pec,
+            &problem.surface_impedance,
+            &problem.lumped_jj,
+            f0,
+        )?;
         if !problem.sheet_2d.is_empty() {
-            has_non_symmetric_sheets = crate::mixed_ops::assemble_sheet2d_3d_mixed_with_temp(
+            let (c_sh, facets, non_sym) = crate::mixed_ops::assemble_sheet2d_driven_3d_mixed_with_temp(
                 mesh,
                 &ned,
                 &problem.pec,
@@ -3273,6 +4301,8 @@ pub fn assemble_emw_driven_mixed(
                 f0,
                 &mut ij_tuple.0,
             )?;
+            has_non_symmetric_sheets = non_sym;
+            sheet_driven = Some((c_sh, facets));
         }
         Some(ij_tuple)
     } else {
@@ -3296,6 +4326,7 @@ pub fn assemble_emw_driven_mixed(
         .collect();
     let jj_labels: Vec<i32> = problem.lumped_jj.iter().flat_map(|b| b.labels.iter().copied()).collect();
     let lp_labels: Vec<i32> = problem.lumped_ports.iter().flat_map(|b| b.labels.iter().copied()).collect();
+    let le_labels: Vec<i32> = problem.lumped_elements.iter().flat_map(|b| b.labels.iter().copied()).collect();
     let wp_labels: Vec<i32> = problem.waveports.iter().flat_map(|b| b.labels.iter().copied()).collect();
     let (sym_pec, sym_pmc) = symmetry_facet_flags_mixed(mesh, problem.symmetry)?;
 
@@ -3336,7 +4367,9 @@ pub fn assemble_emw_driven_mixed(
                     && !ibc_labels.contains(&label)
                     && !jj_labels.contains(&label)
                     && !lp_labels.contains(&label)
-                    && !wp_labels.contains(&label)))
+                    && !le_labels.contains(&label)
+                    && !wp_labels.contains(&label)
+                    && !problem.radiation.contains(&label)))
         {
             for d in ned.facet_dofs(mesh, f) {
                 fixed_set.insert(d);
@@ -3366,6 +4399,7 @@ pub fn assemble_emw_driven_mixed(
     }
 
     let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
+    collect_sheet2d_fref_warnings(&problem.sheet_2d, freqs_hz.as_ref(), f_min, f_max, &mut init_warnings);
     let mut auto_ams_fallback = false;
     let mut solver = solver;
     let (lo, hi) = mesh.bbox();
@@ -3388,6 +4422,12 @@ pub fn assemble_emw_driven_mixed(
     }
 
     let pml_table = EmPmlTable::from_mixed(mesh, &problem.materials, f0, false, solver == "ams_fgmres");
+    if !pml_table.inactive_domains.is_empty() {
+        return Err(format!(
+            "pml domain(s) {:?} have no active absorbing directions (set x/y/z or coord='spherical'/'cylindrical')",
+            pml_table.inactive_domains
+        ));
+    }
     let pml_cells = pml_table.pml_cells_mask();
     let has_pml = pml_table.has_any();
     let (k, m, pre_pml) = if has_pml {
@@ -3406,13 +4446,16 @@ pub fn assemble_emw_driven_mixed(
     };
 
     let (mut lumped_ports, _) = assemble_lumped_ports_3d_mixed(mesh, &ned, &problem.pec, &problem.lumped_ports)?;
+    let (mut lumped_elements, _) =
+        assemble_lumped_elements_3d_mixed(mesh, &ned, &problem.pec, &problem.lumped_elements)?;
+    let c_rad_full = assemble_radiation_abc_3d_mixed(mesh, &ned, &problem.pec, &problem.radiation, &mats)?;
     let (mut waveports, _) = assemble_waveports_3d_mixed(mesh, &ned, problem, f_min, f_max)?;
 
     let mut k_tot_full = k;
     let mut m_tot_full = m;
     let mut c_tot_r_full = RCsr::zeros(n, n);
 
-    let (jj_ports, cell_sheet) = if let Some((ref mut ij, _, _, _)) = ibc_jj {
+    let (jj_ports, cell_sheet, dispersive_ibc_grams) = if let Some((ref mut ij, _, _, _)) = ibc_jj {
         if ij.k_ibc_full.nnz() > 0 {
             k_tot_full = k_tot_full.add_scaled(&ij.k_ibc_full.to_complex(), c(1.0, 0.0));
         }
@@ -3430,9 +4473,13 @@ pub fn assemble_emw_driven_mixed(
             port.k_jj_red = reduce_real_csr(&red, &pmat, &port.k_jj_red);
             port.m_jj_red = reduce_real_csr(&red, &pmat, &port.m_jj_red);
         }
-        (std::mem::take(&mut ij.jj_ports), std::mem::take(&mut ij.cell_sheet))
+        (
+            std::mem::take(&mut ij.jj_ports),
+            std::mem::take(&mut ij.cell_sheet),
+            std::mem::take(&mut ij.dispersive_ibc_grams),
+        )
     } else {
-        (Vec::new(), vec![None; mesh.n_cells()])
+        (Vec::new(), vec![None; mesh.n_cells()], Vec::new())
     };
 
     for lp in &mut lumped_ports {
@@ -3441,6 +4488,36 @@ pub fn assemble_emw_driven_mixed(
             c_tot_r_full = c_tot_r_full.add_scaled(&lp.c_port_full, 1.0);
         }
     }
+    collect_weak_contact_warnings(&lumped_ports, &mut init_warnings);
+    if !lumped_elements.is_empty() {
+        let mut k_le = Coo::new(n, n);
+        let mut c_le = Coo::new(n, n);
+        let mut m_le = Coo::new(n, n);
+        for el in &mut lumped_elements {
+            el.b_red = reduce_real_vec(&red, &el.b_full);
+            if !lumped_element_needs_series_border(&el.bc) {
+                let (ak, ac, am) = lumped_element_kcm_scalars(&el.bc, None);
+                add_rank1_b_to_coo(&mut k_le, &el.b_full, ak);
+                add_rank1_b_to_coo(&mut c_le, &el.b_full, ac);
+                add_rank1_b_to_coo(&mut m_le, &el.b_full, am);
+            }
+        }
+        let kr = k_le.to_csr();
+        let cr = c_le.to_csr();
+        let mr = m_le.to_csr();
+        if kr.nnz() > 0 {
+            k_tot_full = k_tot_full.add_scaled(&kr.to_complex(), c(1.0, 0.0));
+        }
+        if cr.nnz() > 0 {
+            c_tot_r_full = c_tot_r_full.add_scaled(&cr, 1.0);
+        }
+        if mr.nnz() > 0 {
+            m_tot_full = m_tot_full.add_scaled(&mr.to_complex(), c(1.0, 0.0));
+        }
+    }
+    if c_rad_full.nnz() > 0 {
+        c_tot_r_full = c_tot_r_full.add_scaled(&c_rad_full, 1.0);
+    }
     for wp in &mut waveports {
         wp.b_red = reduce_real_vec(&red, &wp.b_full);
         wp.w_red = reduce_real_csr(&red, &pmat, &wp.w_full);
@@ -3448,11 +4525,8 @@ pub fn assemble_emw_driven_mixed(
 
     let k_tot_red = femcore::periodic::congruence(&pmat, &k_tot_full);
     let m_tot_red = femcore::periodic::congruence(&pmat, &m_tot_full);
-    let c_tot_red = if c_tot_r_full.nnz() > 0 {
-        femcore::periodic::congruence(&pmat, &c_tot_r_full.to_complex())
-    } else {
-        CCsr::zeros(nred, nred)
-    };
+    let (c_tot_red, mut dispersive_sheet2d) =
+        build_driven_c_tot_and_dispersive_state(n, &pmat, &c_tot_r_full, &problem.sheet_2d, sheet_driven);
 
     let (k_pml_red, m_pml_red, m_phys_red, m_pml_phys_red) = if let Some((kp, mp, m_ph, m_pm_u)) = pre_pml {
         (
@@ -3465,7 +4539,8 @@ pub fn assemble_emw_driven_mixed(
         (CCsr::zeros(0, 0), CCsr::zeros(0, 0), RCsr::zeros(0, 0), RCsr::zeros(0, 0))
     };
 
-    let (mut d_ruiz, mut terms_hat, mut ports) = equilibrate_driven_system(
+    let allow_bordering = solver != "ams_fgmres";
+    let (mut n_aux, mut d_ruiz, mut terms_hat, mut ports, c_series_aux_hat) = equilibrate_driven_system(
         nred,
         f0,
         &k_tot_red,
@@ -3473,8 +4548,31 @@ pub fn assemble_emw_driven_mixed(
         &m_tot_red,
         &lumped_ports,
         &waveports,
+        &lumped_elements,
         solver == "ams_fgmres",
+        allow_bordering,
     );
+    if let Some(ref mut ds) = dispersive_sheet2d {
+        ds.c_series_aux_hat = c_series_aux_hat;
+    }
+    let mut dispersive_ibc_terms =
+        append_dispersive_ibc_terms(&pmat, &d_ruiz, &dispersive_ibc_grams, &problem.surface_impedance, &mut terms_hat);
+    let disp_dom_raw = if problem.domain_dispersions.is_empty() {
+        Vec::new()
+    } else {
+        build_dispersive_domain_terms_raw(
+            &mesh.cell_labels,
+            &pml_cells,
+            &mats.eps_0,
+            &problem.domain_dispersions,
+            |dom, proj| {
+                crate::mixed_ops::assemble_cell_subset_mass_mixed_red(mesh, &ned, &pmat, proj, &|ci| {
+                    !pml_cells[ci] && mesh.cell_labels[ci] == dom
+                })
+            },
+        )
+    };
+    let mut dispersive_domain_terms = append_dispersive_domain_terms(&d_ruiz, &disp_dom_raw, &mut terms_hat);
 
     let ams_data = if solver == "ams_fgmres" && problem.periodic.is_empty() {
         if !fixed_verts.iter().any(|&v| v) && nv > 0 {
@@ -3504,11 +4602,28 @@ pub fn assemble_emw_driven_mixed(
     if auto_ams_fallback && ams_data.is_none() {
         solver = "auto".to_string();
         auto_ams_fallback = false;
-        let (d_eq, t_eq, p_eq) =
-            equilibrate_driven_system(nred, f0, &k_tot_red, &c_tot_red, &m_tot_red, &lumped_ports, &waveports, false);
+        let (na_eq, d_eq, mut t_eq, p_eq, cs_eq) = equilibrate_driven_system(
+            nred,
+            f0,
+            &k_tot_red,
+            &c_tot_red,
+            &m_tot_red,
+            &lumped_ports,
+            &waveports,
+            &lumped_elements,
+            false,
+            true,
+        );
+        n_aux = na_eq;
+        dispersive_ibc_terms =
+            append_dispersive_ibc_terms(&pmat, &d_eq, &dispersive_ibc_grams, &problem.surface_impedance, &mut t_eq);
+        dispersive_domain_terms = append_dispersive_domain_terms(&d_eq, &disp_dom_raw, &mut t_eq);
         d_ruiz = d_eq;
         terms_hat = t_eq;
         ports = p_eq;
+        if let Some(ref mut ds) = dispersive_sheet2d {
+            ds.c_series_aux_hat = cs_eq;
+        }
         init_warnings.push(DiagnosticWarning {
             code: "ams_fgmres_fallback".into(),
             severity: DiagnosticSeverity::Warning,
@@ -3517,12 +4632,16 @@ pub fn assemble_emw_driven_mixed(
     }
 
     let _ = iso_mu_inv_c3;
-    let has_loss = problem.has_loss() || mats.has_lossy_permittivity();
+    let has_disp_loss = problem.domain_dispersions.values().any(|d| {
+        (-d.eval_scalar(c(2.0 * PI * f_min, 0.0)).im) > 1e-15 || (-d.eval_scalar(c(2.0 * PI * f_max, 0.0)).im) > 1e-15
+    });
+    let has_loss = problem.has_loss() || mats.has_lossy_permittivity() || has_disp_loss;
     Ok((
         DrivenAssembly {
             order,
             n,
             nred,
+            n_aux,
             ned: Ned3::empty(order),
             red,
             f_min,
@@ -3543,6 +4662,9 @@ pub fn assemble_emw_driven_mixed(
             ams_data,
             ports,
             lumped_ports,
+            lumped_elements,
+            lumped_port_sources: problem.lumped_port_sources.clone(),
+            has_radiation: !problem.radiation.is_empty(),
             waveports,
             jj_ports,
             cell_sheet,
@@ -3568,7 +4690,11 @@ pub fn assemble_emw_driven_mixed(
             excitations: Vec::new(),
             floquet_ports: Vec::new(),
             floquet_terms: Vec::new(),
-            symmetry_factor: 1.0,
+            symmetry_factor: problem.symmetry.power_factor(),
+            dispersive_sheet2d,
+            dispersive_ibc_terms,
+            domain_dispersions: problem.domain_dispersions.clone(),
+            dispersive_domain_terms,
         },
         ned,
     ))
@@ -3583,7 +4709,7 @@ fn build_driven_solution_mixed(
     x_red: &[C],
     label: String,
 ) -> Solution {
-    let x = asm.red.expand(x_red);
+    let x = asm.red.expand(&x_red[..asm.nred.min(x_red.len())]);
     let order = asm.order;
     let space = mixed_output_space(order);
     let nc = mixed.n_cells();
@@ -3823,5 +4949,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pcbf12_copper_roughness_and_fr_g4_djordjevic_sarkar_driven_prom_match_hdm() {
+        let mesh = femcore::testkit::block(0.02286, 0.025, 0.01016, 3, 3, 2);
+
+        // 1. PCBF-12: rough copper walls increase driven insertion loss relative to smooth copper and PROM matches HDM.
+        let mut p_smooth = base_driven_problem("direct", Some(1e-5));
+        p_smooth.surface_impedance.push(SurfaceImpedanceBc {
+            labels: vec![1, 3, 4, 6],
+            sigma: Some(5.8e7),
+            mu_r: 1.0,
+            roughness_model: "none".into(),
+            ..Default::default()
+        });
+        let mut p_rough = base_driven_problem("direct", Some(1e-5));
+        p_rough.surface_impedance.push(SurfaceImpedanceBc {
+            labels: vec![1, 3, 4, 6],
+            sigma: Some(5.8e7),
+            mu_r: 1.0,
+            roughness_model: "hammerstad".into(),
+            roughness_rq: 2.0e-6,
+            ..Default::default()
+        });
+        let p_rough_hdm = {
+            let mut q = base_driven_problem("direct", None);
+            q.surface_impedance = p_rough.surface_impedance.clone();
+            q
+        };
+        let r_sm = run_driven_sweep_core(
+            Some(&mesh),
+            &assemble_emw_driven(&mesh, &p_smooth).unwrap(),
+            &DrivenOptions::default(),
+        )
+        .unwrap();
+        let r_rg_prom = run_driven_sweep_core(
+            Some(&mesh),
+            &assemble_emw_driven(&mesh, &p_rough).unwrap(),
+            &DrivenOptions::default(),
+        )
+        .unwrap();
+        let r_rg_hdm = run_driven_sweep_core(
+            Some(&mesh),
+            &assemble_emw_driven(&mesh, &p_rough_hdm).unwrap(),
+            &DrivenOptions::default(),
+        )
+        .unwrap();
+        let s21_norm = |out: &DrivenSweepCoreOut, k: usize| {
+            let v = out.driven_data.s_matrix[k][1][0];
+            v[0].hypot(v[1])
+        };
+        for k in 0..r_rg_prom.driven_data.freqs_hz.len() {
+            assert!(s21_norm(&r_rg_prom, k) < s21_norm(&r_sm, k));
+            assert!((s21_norm(&r_rg_prom, k) - s21_norm(&r_rg_hdm, k)).abs() < 1e-4);
+        }
+
+        // 2. FR-G-4 / PCBF-11: causal Djordjevic-Sarkar dielectric domain dispersion in driven PROM matches direct HDM.
+        let f_ref = 1.0e9;
+        let w_ref = 2.0 * PI * f_ref;
+        let omega1 = 2.0 * PI * 1.0e3;
+        let omega2 = 2.0 * PI * 1.0e12;
+        let tan_d = 0.025;
+        let eps_ref = 4.4;
+        let atan_ref = (w_ref / omega1).atan() - (w_ref / omega2).atan();
+        let k_ds = (eps_ref * tan_d) / atan_ref;
+        let log_term_ref = 0.5 * ((omega2 * omega2 + w_ref * w_ref) / (omega1 * omega1 + w_ref * w_ref)).ln();
+        let disp = DomainDispersion::DjordjevicSarkar { eps_ref, k_ds, omega1, omega2, log_term_ref };
+
+        let mut p_ds = base_driven_problem("direct", Some(1e-5));
+        p_ds.materials.default.insert("eps_r".into(), eps_ref);
+        p_ds.domain_dispersions.insert(1, disp.clone());
+        let mut p_ds_hdm = base_driven_problem("direct", None);
+        p_ds_hdm.materials.default.insert("eps_r".into(), eps_ref);
+        p_ds_hdm.domain_dispersions.insert(1, disp.clone());
+        let out_prom =
+            run_driven_sweep_core(Some(&mesh), &assemble_emw_driven(&mesh, &p_ds).unwrap(), &DrivenOptions::default())
+                .unwrap();
+        let out_hdm = run_driven_sweep_core(
+            Some(&mesh),
+            &assemble_emw_driven(&mesh, &p_ds_hdm).unwrap(),
+            &DrivenOptions::default(),
+        )
+        .unwrap();
+        for k in 0..out_prom.driven_data.freqs_hz.len() {
+            let a = out_prom.driven_data.s_matrix[k][1][0];
+            let b = out_hdm.driven_data.s_matrix[k][1][0];
+            assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4);
+        }
+        // Check Djordjevic-Sarkar analytic derivatives match central finite differences.
+        let w0 = 2.0 * PI * 10.0e9;
+        let h = 2.0e7;
+        let f_p = disp.eval_scalar(c(w0 + h, 0.0));
+        let f_0 = disp.eval_scalar(c(w0, 0.0));
+        let f_m = disp.eval_scalar(c(w0 - h, 0.0));
+        let d1_fd = (f_p - f_m) / c(2.0 * h, 0.0);
+        let d2_fd = (f_p - f_0.scale(2.0) + f_m) / c(h * h, 0.0);
+        let d1_an = disp.deriv_scalar(c(w0, 0.0));
+        let d2_an = disp.d2eval_scalar(c(w0, 0.0));
+        assert!((d1_an - d1_fd).norm() < 1e-6 * d1_fd.norm());
+        assert!((d2_an - d2_fd).norm() < 1e-5 * d2_fd.norm());
     }
 }

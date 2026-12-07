@@ -94,7 +94,7 @@ fn m4_engine_commands_contour_fillet_chamfer_offset_revolve_imprint_split_and_sc
             "name": "stadium",
             "segs": [
                 { "Line": { "p0": [0.0, 0.0], "p1": [2.0, 0.0], "role": "bot" } },
-                { "Arc": { "p0": [2.0, 0.0], "p1": [2.0, 1.0], "center": [2.0, 0.5], "ccw": true, "role": "cap" } },
+                { "Arc": { "center": [2.0, 0.5], "r": 0.5, "a0_deg": -90.0, "sweep_deg": 180.0, "role": "cap" } },
                 { "Line": { "p0": [2.0, 1.0], "p1": [0.0, 1.0], "role": "top" } },
                 { "Line": { "p0": [0.0, 1.0], "p1": [0.0, 0.0], "role": "left" } }
             ]

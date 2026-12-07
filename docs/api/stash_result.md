@@ -2,7 +2,7 @@
 
 **Stash a solved result under a name** · access `edit`: changes the project
 
-Saves an in-memory snapshot of the latest solved result (and its problem spec) for `physics` under `name` so subsequent solves can overwrite `physics` (for example with another azimuthal order, wavevector, or backward effective-index target) and `analyse("optomechanics", ...)` can pair them via `optical_slot`, `stokes_slot`, or `mechanical_slot`.
+Saves an in-memory snapshot of the latest solved result (and its problem spec) for `physics` under `name` so subsequent solves can overwrite `physics` (for example with another azimuthal order, wavevector, or backward effective-index target). Field reductions (`integrate`, `field_op`, `field`, `probe`, `line_cut`, `slice_grid`, `extremum`) can reference stashed slots via backtick-quoted targets `` `slot:field` `` / `` `slot:sol:field` `` (or `material("slot:eps_r")` / `{"physics": slot, "field": ...}` handles), and `analyse` can pair stashed slots across `optomechanics`, `saw`, `chi2_overlap`, `eo_vpi`, and `nrps`.
 
 ## Arguments
 

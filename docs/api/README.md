@@ -2,10 +2,13 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:4e828104e29a9c6633e21418a04b6247` · 150 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:9d2fe93728800e13a4e4e2f829a008b2` · 152 commands. `nyx api list` and `nyx api show <command>` print the same text.
+
+Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section plane (`in_box([x0, z0], [x1, z1])` or `[x0, 0, z0]`), expose `<contour>.<role>` segment names from `add_contour`, and support bounded local refinement via `add_size(..., box=[min3, max3])`.
 
 | Command | Access | What it does |
 |---|---|---|
+| [`active_reflection`](active_reflection.md) | expensive | Run a Floquet active-reflection scan |
 | [`add_absorbing_layer`](add_absorbing_layer.md) | edit | Add an outward absorbing layer |
 | [`add_box`](add_box.md) | edit | Box |
 | [`add_chamfer2d`](add_chamfer2d.md) | edit | 2D chamfer |
@@ -14,7 +17,8 @@ Catalog hash: `b3:4e828104e29a9c6633e21418a04b6247` · 150 commands. `nyx api li
 | [`add_circle`](add_circle.md) | edit | Circle |
 | [`add_condition`](add_condition.md) | edit | Add a boundary or domain condition |
 | [`add_cone`](add_cone.md) | edit | Cone frustum |
-| [`add_contour`](add_contour.md) | edit | Contour |
+| [`add_contour`](add_contour.md) | edit | Curved contour |
+| [`add_cpw`](add_cpw.md) | edit | Add a 2D CPW cross-section |
 | [`add_cut`](add_cut.md) | edit | Cut by a plane |
 | [`add_cylinder`](add_cylinder.md) | edit | Cylinder |
 | [`add_difference`](add_difference.md) | edit | Difference |

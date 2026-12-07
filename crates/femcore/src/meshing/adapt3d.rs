@@ -917,11 +917,14 @@ pub fn adapt_to_metrics3(
     };
     // F0.3: preserve exact CAD corners on ALL 3D models (not gated on `sheet_labels`), alongside interior sheets when present.
     let fixed_vertices = geometry_vertices3(&g.eval, &old);
-    // The geometry is known exactly, so the dihedral angle of a coarse facetted sphere is no reason to call its edges creases (they would
-    // pin the vertices to the chords): faces of different labels still meet in creases whatever the angle, and a vertex of a patch is
-    // projected onto the nearest exact face of its label.
+    // The geometry is known exactly, so on curved models the dihedral angle of a coarse facetted sphere
+    // or cylinder is no reason to call interior chord edges creases (they would pin vertices to chords).
+    // On purely planar 3D models (boxes, extrusions), keep `40.0` so sharp 90-degree edges between faces
+    // of a shared signature/interface are preserved as creases during adaptation.
+    let cx = g.eval.complex();
+    let has_curved_faces = (0..cx.facet_count() as u32).any(|fi| cx.facet_kind(fi) != "plane");
     let topo = TopoOptions3 {
-        crease_angle_deg: 120.0,
+        crease_angle_deg: if has_curved_faces { 120.0 } else { 40.0 },
         corner_angle_deg: if sheet_labels.is_empty() { 40.0 } else { 75.0 },
         frozen_labels: crate::meshing::periodic_labels(&g),
         fixed_vertices,
@@ -1132,7 +1135,24 @@ pub fn vertex_sizes3(
     }
     let mut edge3_h = vec![f64::INFINITY; cx.edges3.len()];
     let mut vert_h = vec![f64::INFINITY; g.eval.vertices().len()];
+    let mut box_rules: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
     for rule in g.eval.size_rules() {
+        if let Some([b_lo, b_hi]) = rule.region_box {
+            if let Some(rh) = rule.h {
+                let lo = [
+                    b_lo[0].min(b_hi[0]),
+                    b_lo[1].min(b_hi[1]),
+                    b_lo[2].min(b_hi[2]),
+                ];
+                let hi = [
+                    b_lo[0].max(b_hi[0]),
+                    b_lo[1].max(b_hi[1]),
+                    b_lo[2].max(b_hi[2]),
+                ];
+                box_rules.push((lo, hi, rh));
+            }
+            continue;
+        }
         match rule.entities.kind {
             EntityKind::Faces => {
                 for &i in &rule.entities.ids {
@@ -1255,6 +1275,19 @@ pub fn vertex_sizes3(
                 } else if d < cap {
                     vh[v] = vh[v].min(hv + grade * d);
                 }
+            }
+        }
+    }
+    if !box_rules.is_empty() {
+        let grade = a.grade.max(0.3);
+        for v in 0..m.n_points() {
+            let p = [m.points[3 * v], m.points[3 * v + 1], m.points[3 * v + 2]];
+            for &(blo, bhi, bh) in &box_rules {
+                let dx = (blo[0] - p[0]).max(p[0] - bhi[0]).max(0.0);
+                let dy = (blo[1] - p[1]).max(p[1] - bhi[1]).max(0.0);
+                let dz = (blo[2] - p[2]).max(p[2] - bhi[2]).max(0.0);
+                let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                vh[v] = vh[v].min(bh + grade * d);
             }
         }
     }
@@ -1587,5 +1620,71 @@ mod tests {
             checked_crease,
             "expected at least one analytic crease in Complex3Oracle"
         );
+    }
+
+    #[test]
+    fn d1_1_adaptive_mmi_preserves_core_volume() {
+        use crate::meshing::request::{mesh_request_native, MeshRequest, MesherRequest};
+        use geom::expr::Expr;
+        use geom::model::Model;
+        use geom::select::Selector;
+
+        for (stepped, expected_vol) in [(false, 4.8e-18_f64), (true, 3.6e-18_f64)] {
+            let mut m = Model::new_3d();
+            let clad = m.box_("clad", (-8.0e-6, 0.0, -3.0e-6), (8.0e-6, 2.0e-6, 3.0e-6));
+            let core_in = m.box_(
+                "core_in",
+                (-4.0e-6, 0.0, -0.15e-6),
+                (4.0e-6, 1.0e-6, 0.15e-6),
+            );
+            let core = if stepped {
+                let core_out = m.box_(
+                    "core_out",
+                    (-2.0e-6, 1.0e-6, -0.15e-6),
+                    (2.0e-6, 2.0e-6, 0.15e-6),
+                );
+                m.union("core", &[core_in, core_out])
+            } else {
+                m.box_("core", (-4.0e-6, 0.0, -0.15e-6), (4.0e-6, 2.0e-6, 0.15e-6))
+            };
+            m.overlay(&[("Clad", clad), ("Core", core)]);
+            m.size(
+                "core_h",
+                Selector::Region("Core".into()),
+                Some(Expr::Num(0.25e-6)),
+                None,
+                None,
+            );
+
+            let req = MeshRequest {
+                h: 1.5e-6,
+                mesher: MesherRequest::Adaptive {
+                    scale: 1.0,
+                    grade: 0.4,
+                    max_cells: Some(2_000_000),
+                },
+                ..MeshRequest::default()
+            };
+            let (ex_mesh, _labels, _ev, _adapt, report, _w) =
+                mesh_request_native(&m.list, &req).expect("adaptive MMI mesh");
+            let core_vol: f64 = match &ex_mesh {
+                crate::mesh::Mesh::D3(cm) => (0..cm.n_cells())
+                    .filter(|&c| cm.label[c] == 2)
+                    .map(|c| cm.measure(c))
+                    .sum(),
+                crate::mesh::Mesh::D2(_) => panic!("expected 3D mesh"),
+            };
+            let rel_err = (core_vol - expected_vol).abs() / expected_vol;
+            assert!(
+                rel_err < 0.01,
+                "stepped={stepped}: adaptive Core volume {core_vol:.6e} differs from CAD {expected_vol:.6e} by {:.2}%",
+                100.0 * rel_err
+            );
+            assert!(
+                report.warnings.is_empty(),
+                "stepped={stepped}: unexpected warnings {:?}",
+                report.warnings
+            );
+        }
     }
 }

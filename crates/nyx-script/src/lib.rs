@@ -30,6 +30,7 @@ pub mod host;
 pub mod kernel;
 pub mod lint;
 pub(crate) mod local_pool;
+pub mod special;
 pub mod stubs;
 pub mod trace;
 

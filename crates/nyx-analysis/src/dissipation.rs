@@ -12,7 +12,7 @@
 //! Note: Under harmonic pressure of peak amplitude $F_0$, $w_{\text{el}} = \frac{1}{2}\boldsymbol{\sigma}:\boldsymbol{\varepsilon}$ is the
 //! peak elastic energy density and $W_{\text{diss}} = \omega \phi U_{\text{el}}$ is the cycle-averaged dissipated power,
 //! giving factor **8** in single-sided $S_x(f)$ (consistent with Levin's Gaussian half-space closed form
-//! $S_x(f) = 2 k_B T \phi (1 - \sigma^2) / (\pi^{3/2} f E w)$ where $a = w / \sqrt{2}$).
+//! $S_x(f) = 2\sqrt{2}\, k_B T \phi (1 - \sigma^2) / (\pi^{3/2} f E w) = 2 k_B T \phi (1 - \sigma^2) / (\pi^{3/2} f E a)$ where $a = w / \sqrt{2}$).
 
 use crate::Analysis;
 use femcore::fem_mixed::{

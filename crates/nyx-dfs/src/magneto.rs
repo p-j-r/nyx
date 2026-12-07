@@ -16,7 +16,7 @@
 use crate::common::{
     assemble_boundary_load_mixed, assemble_boundary_mass_mixed, assemble_farfield_robin_mixed,
     assemble_ie_outer_robin_mixed, assemble_laplace_ie_mixed, boundary_measure_mixed, build_facet_to_cell_mixed,
-    cell_gradient, cell_values_at_nodes_mixed, cell_values_mixed, check_boundary_labels_mixed,
+    cell_gradient, cell_values_at_nodes_mixed, cell_values_mixed, check_bcs_active_mixed, check_bcs_active_simplex,
     classify_ie_outer_facets_mixed, components, farfield_centroid_mixed, mesh_has_curved_edges, minmax, norm_of,
     quad_seg_high, resolve_ie_domains_mixed, sample_mixed_gradients_at_nodes, ResolvedIeDomain,
 };
@@ -198,13 +198,7 @@ fn solve_cross_section(mesh: &Discretisation, spec: &Problem) -> Result<SolveRes
         return Err("the 'cross_section' magnetostatic formulation requires a 2D mesh".into());
     }
     let order = spec.order;
-    check_boundary_labels(
-        mesh,
-        spec.bcs
-            .iter()
-            .filter(|b| !matches!(b.kind, BcKind::InfiniteElement(_)))
-            .flat_map(|b| b.labels.iter().copied()),
-    )?;
+    check_bcs_active_simplex(mesh, &spec.bcs, &[])?;
     let excitations = collect_excitations(spec)?;
     let mu_r = spec.materials.cell_values(mesh, "mu_r", Some(1.0))?;
     if mu_r.iter().any(|&m| m <= 0.0) {
@@ -546,7 +540,7 @@ fn solve_planar_stream_with_threshold(
         return Err("the 'planar_stream' magnetostatic formulation requires a 2D mesh".into());
     }
     let order = spec.order;
-    check_boundary_labels(mesh, spec.bcs.iter().flat_map(|b| b.labels.iter().copied()))?;
+    check_bcs_active_simplex(mesh, &spec.bcs, &[])?;
     let excitations = collect_excitations(spec)?;
 
     let mut l_k_sq = 0.0_f64;
@@ -1636,13 +1630,7 @@ fn solve_mixed_3d_impl<S: SourceField<3>>(
     }
     reject_mixed_3d_higher_order(spec.order)?;
     let order = spec.order;
-    check_boundary_labels(
-        mesh,
-        spec.bcs
-            .iter()
-            .filter(|b| !matches!(b.kind, BcKind::InfiniteElement(_)))
-            .flat_map(|b| b.labels.iter().copied()),
-    )?;
+    check_bcs_active_simplex(mesh, &spec.bcs, &[])?;
     let excitations = if source.is_uniform() { collect_excitations(spec)? } else { vec![] };
     let mu_r = spec.materials.cell_values(mesh, "mu_r", Some(1.0))?;
     if mu_r.iter().any(|&m| m <= 0.0) {
@@ -2115,13 +2103,7 @@ fn solve_cross_section_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult,
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(&mixed, space);
 
-    check_boundary_labels_mixed(
-        &mixed,
-        spec.bcs
-            .iter()
-            .filter(|b| !matches!(b.kind, BcKind::InfiniteElement(_)))
-            .flat_map(|b| b.labels.iter().copied()),
-    )?;
+    check_bcs_active_mixed(&mixed, &spec.bcs, &[])?;
     let excitations = collect_excitations(spec)?;
     let ie_map = resolve_ie_domains_mixed(&mixed, spec)?;
     let mu_r = cell_values_mixed(&spec.materials, &mixed, "mu_r", Some(1.0))?;
@@ -2504,13 +2486,7 @@ fn solve_mixed_3d_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
     let ned = NedMixed::new(&mixed, 1);
 
-    check_boundary_labels_mixed(
-        &mixed,
-        spec.bcs
-            .iter()
-            .filter(|b| !matches!(b.kind, BcKind::InfiniteElement(_)))
-            .flat_map(|b| b.labels.iter().copied()),
-    )?;
+    check_bcs_active_mixed(&mixed, &spec.bcs, &[])?;
     let excitations = collect_excitations(spec)?;
     let ie_map = resolve_ie_domains_mixed(&mixed, spec)?;
     let mu_r = cell_values_mixed(&spec.materials, &mixed, "mu_r", Some(1.0))?;

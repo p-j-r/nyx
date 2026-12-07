@@ -650,49 +650,58 @@ fn diff_param_affects_feature_respects_active_conditional_branch() {
     assert!(param_affects_feature(&flipped, "w_inactive", b));
 }
 
+fn check_2d_edges_vn(
+    label: &str,
+    h_fd: f64,
+    ev0: &Evaluated,
+    ev_p: &Evaluated,
+    ev_m: &Evaluated,
+    vel: &geom::velocity::DesignVelocityField,
+) {
+    let cx0 = ev0.complex();
+    for ei in 0..cx0.edges.len() as u32 {
+        let e = &cx0.edges[ei as usize];
+        let tm = 0.5 * (e.t0 + e.t1);
+        let pm = ev0.edge_eval(ei, tm);
+        let pm_2d = [pm[0], pm[2]];
+        let n2 = cx0.outward_normal(ei, tm);
+        let nw = unit3(cx0.wv([n2[0], n2[1], 0.0]));
+        let closest_world = |ev: &Evaluated| -> V3 {
+            let cx = ev.complex();
+            let mut best: Option<(f64, V3)> = None;
+            for ej in 0..cx.edges.len() as u32 {
+                let (t_j, q2) = cx.edge_closest(ej, pm_2d);
+                let nj = cx.outward_normal(ej, t_j);
+                if nj[0] * n2[0] + nj[1] * n2[1] < 0.99 {
+                    continue;
+                }
+                let d = ((q2[0] - pm_2d[0]).powi(2) + (q2[1] - pm_2d[1]).powi(2)).sqrt();
+                let wj = cx.wv([q2[0], q2[1], 0.0]);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, wj));
+                }
+            }
+            best.expect("matching 2d edge").1
+        };
+        let vn_fd = dot3(sub3(closest_world(ev_p), closest_world(ev_m)), nw) / (2.0 * h_fd);
+        let vn_ad = vel.edge_normal_velocity(ev0, ei, tm);
+        assert!(
+            rel_err(vn_ad, vn_fd) < 1e-7,
+            "{label} edge {ei}: ad={vn_ad}, fd={vn_fd}, rel={:.3e}",
+            rel_err(vn_ad, vn_fd)
+        );
+    }
+}
+
 #[test]
 fn velocity_2d_contour_fillet_chamfer_offset_scale_imprint_vs_fd() {
     let h_fd = 1e-6;
-
-    // Helper checking all 2D edges' edge_normal_velocity against FD closest point
     let check_2d_edges_vn = |label: &str,
                              ev0: &Evaluated,
                              ev_p: &Evaluated,
                              ev_m: &Evaluated,
                              vel: &geom::velocity::DesignVelocityField| {
-        let cx0 = ev0.complex();
-        for ei in 0..cx0.edges.len() as u32 {
-            let e = &cx0.edges[ei as usize];
-            let tm = 0.5 * (e.t0 + e.t1);
-            let pm = ev0.edge_eval(ei, tm);
-            let pm_2d = [pm[0], pm[2]];
-            let n2 = cx0.outward_normal(ei, tm);
-            let nw = unit3(cx0.wv([n2[0], n2[1], 0.0]));
-            let closest_world = |ev: &Evaluated| -> V3 {
-                let cx = ev.complex();
-                let mut best: Option<(f64, V3)> = None;
-                for ej in 0..cx.edges.len() as u32 {
-                    let (t_j, q2) = cx.edge_closest(ej, pm_2d);
-                    let nj = cx.outward_normal(ej, t_j);
-                    if nj[0] * n2[0] + nj[1] * n2[1] < 0.99 {
-                        continue;
-                    }
-                    let d = ((q2[0] - pm_2d[0]).powi(2) + (q2[1] - pm_2d[1]).powi(2)).sqrt();
-                    let wj = cx.wv([q2[0], q2[1], 0.0]);
-                    if best.is_none_or(|(bd, _)| d < bd) {
-                        best = Some((d, wj));
-                    }
-                }
-                best.expect("matching 2d edge").1
-            };
-            let vn_fd = dot3(sub3(closest_world(ev_p), closest_world(ev_m)), nw) / (2.0 * h_fd);
-            let vn_ad = vel.edge_normal_velocity(ev0, ei, tm);
-            assert!(
-                rel_err(vn_ad, vn_fd) < 1e-7,
-                "{label} edge {ei}: ad={vn_ad}, fd={vn_fd}, rel={:.3e}",
-                rel_err(vn_ad, vn_fd)
-            );
-        }
+        check_2d_edges_vn(label, h_fd, ev0, ev_p, ev_m, vel);
     };
 
     // 1. 2D Contour (Line + Arc + CubicBezier) + ScaleAniso + Imprint
@@ -702,7 +711,7 @@ fn velocity_2d_contour_fillet_chamfer_offset_scale_imprint_vs_fd() {
         "prof",
         vec![
             ContourSeg::line(("0", "0"), ("w", "0")),
-            ContourSeg::arc(("w", "0"), ("w + r_arc", "r_arc"), ("w", "r_arc"), true),
+            ContourSeg::arc(("w", "r_arc"), "r_arc", -90.0, 90.0),
             ContourSeg::line(("w + r_arc", "r_arc"), ("w + r_arc", "h_top")),
             ContourSeg::cubic(
                 ("w + r_arc", "h_top"),
@@ -741,7 +750,7 @@ fn velocity_2d_contour_fillet_chamfer_offset_scale_imprint_vs_fd() {
         "fprof",
         vec![
             ContourSeg::line(("0", "0"), ("w", "0")),
-            ContourSeg::arc(("w", "0"), ("w + r_arc", "r_arc"), ("w", "r_arc"), true),
+            ContourSeg::arc(("w", "r_arc"), "r_arc", -90.0, 90.0),
             ContourSeg::line(("w + r_arc", "r_arc"), ("w + r_arc", "h_top")),
             ContourSeg::cubic(
                 ("w + r_arc", "h_top"),
@@ -857,7 +866,7 @@ fn velocity_2d_contour_fillet_chamfer_offset_scale_imprint_vs_fd() {
         "cp2",
         vec![
             ContourSeg::line((0.0, 0.0), ("w", 0.0)),
-            ContourSeg::arc(("w", 0.0), ("w + 0.5", 0.5), ("w", 0.5), true),
+            ContourSeg::arc(("w", 0.5), 0.5, -90.0, 90.0),
             ContourSeg::line(("w + 0.5", 0.5), ("w + 0.5", 1.2)),
             ContourSeg::line(("w + 0.5", 1.2), (0.0, 1.2)),
             ContourSeg::line((0.0, 1.2), (0.0, 0.0)),
@@ -888,7 +897,7 @@ fn velocity_3d_revolve_partial_and_curved_vs_fd() {
         vec![
             ContourSeg::line(("r_in", 0.0), ("r_out", 0.0)),
             ContourSeg::line(("r_out", 0.0), ("r_out", "h - r_arc")),
-            ContourSeg::arc(("r_out", "h - r_arc"), ("r_out - r_arc", "h"), ("r_out - r_arc", "h - r_arc"), true),
+            ContourSeg::arc(("r_out - r_arc", "h - r_arc"), "r_arc", 0.0, 90.0),
             ContourSeg::line(("r_out - r_arc", "h"), ("r_in", "h")),
             ContourSeg::line(("r_in", "h"), ("r_in", 0.0)),
         ],
@@ -958,6 +967,82 @@ fn velocity_3d_revolve_partial_and_curved_vs_fd() {
             "revolve_bezier/{param} vol: ad={dv_ad}, exact={dv_exact}, rel={:.3e}",
             rel_err(dv_ad, dv_exact)
         );
+    }
+}
+
+#[test]
+fn velocity_ell_arc_contour_2d_and_3d_vs_fd() {
+    let h_fd = 1e-6;
+
+    // 1. 2D Contour with EllArc
+    let mut m2 = Model::new_2d();
+    m2.param("w", 1.5).param("rx", 0.9).param("ry", 0.7);
+    let c2 = m2.contour(
+        "ell_prof",
+        vec![
+            ContourSeg::line((0.0, 0.0), ("w", 0.0)),
+            ContourSeg::ell_arc(("w", "ry"), ("rx", "ry"), 0.0, -90.0, 180.0),
+            ContourSeg::line(("w", "2 * ry"), (0.0, "2 * ry")),
+            ContourSeg::line((0.0, "2 * ry"), (0.0, 0.0)),
+        ],
+    );
+    m2.overlay(&[("dom", c2)]);
+
+    for &(param, val) in &[("w", 1.5), ("rx", 0.9), ("ry", 0.7)] {
+        let (ev0, ev_p, ev_m, dp_fd) = fd_vertex_velocities_with_evals(&m2.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("2d_ell_arc/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "dom").unwrap() as u32;
+        let da_ad = vel.region_area_sensitivity(&ev0, ri);
+        let vp = ev_p.regions().iter().find(|r| r.name == "dom").unwrap().measure;
+        let vm = ev_m.regions().iter().find(|r| r.name == "dom").unwrap().measure;
+        let da_fd = (vp - vm) / (2.0 * h_fd);
+        assert!(rel_err(da_ad, da_fd) < 1e-7, "2d_ell_arc/{param} area: ad={da_ad}, fd={da_fd}");
+        check_2d_edges_vn(&format!("2d_ell_arc/{param}"), h_fd, &ev0, &ev_p, &ev_m, &vel);
+    }
+
+    // 2. 3D Extrude of EllArc contour (`DualExtrudeWall2d::EllArc2` lateral wall)
+    let mut me = Model::new_3d();
+    me.param("w", 1.5).param("rx", 0.9).param("ry", 0.7).param("hz", 1.2);
+    let ce = me.contour(
+        "ce",
+        vec![
+            ContourSeg::line((0.0, 0.0), ("w", 0.0)),
+            ContourSeg::ell_arc(("w", "ry"), ("rx", "ry"), 0.0, -90.0, 180.0),
+            ContourSeg::line(("w", "2 * ry"), (0.0, "2 * ry")),
+            ContourSeg::line((0.0, "2 * ry"), (0.0, 0.0)),
+        ],
+    );
+    let ext = me.extrude("ext", ce, 0.0, "hz");
+    me.overlay(&[("ext", ext)]);
+
+    for &(param, val) in &[("rx", 0.9), ("ry", 0.7), ("hz", 1.2)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&me.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("extrude_ell_arc/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd(&format!("extrude_ell_arc/{param}"), &me.list, param, val, h_fd, 1e-7);
+    }
+
+    // 3. 3D Partial Revolve of EllArc contour (`RevolvedCurve3` + `DualExtrudeWall2d::EllArc2`)
+    let mut mr = Model::new_3d();
+    mr.param("r_in", 0.6).param("w", 1.4).param("rx", 0.45).param("ry", 0.6).param("ang", 120.0);
+    let cr = mr.contour(
+        "cr",
+        vec![
+            ContourSeg::line(("r_in", 0.0), ("w", 0.0)),
+            ContourSeg::ell_arc(("w", "ry"), ("rx", "ry"), 0.0, -90.0, 180.0),
+            ContourSeg::line(("w", "2 * ry"), ("r_in", "2 * ry")),
+            ContourSeg::line(("r_in", "2 * ry"), ("r_in", 0.0)),
+        ],
+    );
+    let rev = mr.revolve_sector("rev", Axis::Y, cr, (0.0, 0.0, 0.0), 10.0, "ang");
+    mr.overlay(&[("rev", rev)]);
+
+    for &(param, val) in &[("rx", 0.45), ("ry", 0.6), ("ang", 120.0)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&mr.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("revolve_ell_arc/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd(&format!("revolve_ell_arc/{param}"), &mr.list, param, val, h_fd, 1e-7);
     }
 }
 

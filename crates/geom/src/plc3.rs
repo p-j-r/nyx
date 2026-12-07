@@ -821,7 +821,7 @@ fn effective_solid_delta(p: &Prim3, delta_global: f64, explicit_delta: bool) -> 
                 .iter()
                 .filter_map(|s| match s.geom {
                     DGeom::Arc { r, .. } => Some(r.abs()),
-                    DGeom::Ell { a, b, .. } => {
+                    DGeom::Ell { a, b, .. } | DGeom::EllArc { a, b, .. } => {
                         let big = a.max(b).max(1e-30);
                         let sm = a.min(b);
                         Some(sm * sm / big)
@@ -1011,31 +1011,7 @@ fn shape_world_segs_2d(shape: &LShape, xf: &Xf2, style: Style, axis: usize) -> V
         LShape::Contour { segs } => segs.iter().map(|s| (s.geom.clone(), s.role.clone())).collect(),
     };
 
-    let map_geom = |g: &DGeom| -> DGeom {
-        match g {
-            DGeom::Line { p0, p1 } => DGeom::Line { p0: xf.apply(*p0), p1: xf.apply(*p1) },
-            DGeom::Arc { c, r, a0, sweep } => {
-                let c2 = xf.apply(*c);
-                let at = |a: f64| xf.apply([c[0] + r * a.cos(), c[1] + r * a.sin()]);
-                let start = if xf.mirrored() { at(a0 + sweep) } else { at(*a0) };
-                let v = sub2(start, c2);
-                DGeom::Arc { c: c2, r: r * xf.scale(), a0: v[1].atan2(v[0]), sweep: *sweep }
-            }
-            DGeom::Ell { c, a, b, phi } => {
-                let (sp, cp) = phi.sin_cos();
-                let e1 = xf.apply_dir([cp, sp]);
-                DGeom::Ell { c: xf.apply(*c), a: a * xf.scale(), b: b * xf.scale(), phi: e1[1].atan2(e1[0]) }
-            }
-            DGeom::QuadBezier { p0, p1, p2 } => {
-                DGeom::QuadBezier { p0: xf.apply(*p0), p1: xf.apply(*p1), p2: xf.apply(*p2) }
-            }
-            DGeom::CubicBezier { p0, p1, p2, p3 } => {
-                DGeom::CubicBezier { p0: xf.apply(*p0), p1: xf.apply(*p1), p2: xf.apply(*p2), p3: xf.apply(*p3) }
-            }
-        }
-    };
-
-    let mut segs: Vec<DSeg> = raw.into_iter().map(|(g, role)| DSeg { geom: map_geom(&g), role }).collect();
+    let mut segs: Vec<DSeg> = raw.into_iter().map(|(g, role)| DSeg { geom: g.map(xf), role }).collect();
     if xf.mirrored() {
         for s in &mut segs {
             match &mut s.geom {
@@ -1045,7 +1021,7 @@ fn shape_world_segs_2d(shape: &LShape, xf: &Xf2, style: Style, axis: usize) -> V
                     std::mem::swap(p0, p3);
                     std::mem::swap(p1, p2);
                 }
-                DGeom::Arc { .. } | DGeom::Ell { .. } => {}
+                DGeom::Arc { .. } | DGeom::Ell { .. } | DGeom::EllArc { .. } => {}
             }
         }
         segs.reverse();
@@ -1098,6 +1074,23 @@ fn discretize_dgeom_2d(geom: &DGeom, delta_loc: f64) -> Vec<V2> {
                 let lx = a * th.cos();
                 let ly = b * th.sin();
                 pts.push([c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]);
+            }
+            pts
+        }
+        DGeom::EllArc { c, a, b, phi, a0, sweep } => {
+            let r_min = (a.min(b).powi(2) / a.max(b).max(1e-30)).max(1e-30);
+            let min_s = if sweep.abs() >= TAU - 1e-9 { 32 } else { 8 };
+            let n = angular_steps_for_chord(r_min, sweep, delta_loc, min_s, 256);
+            let (sp, cp) = phi.sin_cos();
+            let mut pts = Vec::with_capacity(n + 1);
+            for k in 0..=n {
+                let th = a0 + sweep * (k as f64) / (n as f64);
+                let lx = a * th.cos();
+                let ly = b * th.sin();
+                pts.push([c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]);
+            }
+            if sweep.abs() >= TAU - 1e-12 {
+                *pts.last_mut().unwrap() = pts[0];
             }
             pts
         }
@@ -1287,7 +1280,8 @@ fn decompose_prim3(
                             Arc::new(Cone3::new(cpose, r, r1, zhi - zlo, sweep < 0.0))
                         }
                     }
-                    DGeom::Ell { c, a, b, phi } => {
+                    DGeom::Ell { c, a, b, phi } | DGeom::EllArc { c, a, b, phi, .. } => {
+                        let cw = matches!(seg.geom, DGeom::EllArc { sweep, .. } if sweep < 0.0);
                         if off == 0.0 {
                             let (sp, cp) = phi.sin_cos();
                             let e0 = unit3(p.pose.apply_dir([cp, sp, 0.0]));
@@ -1305,7 +1299,7 @@ fn decompose_prim3(
                                 b,
                                 (z_sign * zlo).min(z_sign * zhi),
                                 (z_sign * zlo).max(z_sign * zhi),
-                                false,
+                                cw,
                             ))
                         } else {
                             let e0 = unit3(p.pose.axes[0]);
@@ -1313,7 +1307,17 @@ fn decompose_prim3(
                             let e1 = cross3(e2, e0);
                             let flip_y = dot3(e1, p.pose.axes[1]) < 0.0;
                             let map_pt = |q: V2| if flip_y { [q[0], -q[1]] } else { q };
-                            let wall = ExtrudeWall2d::Ell2 { c: map_pt(c), a, b, phi: if flip_y { -phi } else { phi } };
+                            let wall = match seg.geom {
+                                DGeom::EllArc { a0, sweep, .. } => ExtrudeWall2d::EllArc2 {
+                                    c: map_pt(c),
+                                    a,
+                                    b,
+                                    phi: if flip_y { -phi } else { phi },
+                                    a0: if flip_y { -a0 } else { a0 },
+                                    sweep: if flip_y { -sweep } else { sweep },
+                                },
+                                _ => ExtrudeWall2d::Ell2 { c: map_pt(c), a, b, phi: if flip_y { -phi } else { phi } },
+                            };
                             let ext_pose = Pose3 { origin: p.pose.origin, axes: [e0, e1, e2], scale: p.pose.scale };
                             Arc::new(Extrude3::new(ext_pose, wall, zlo, zhi, taper_rad, flip_y))
                         }
@@ -2021,6 +2025,17 @@ fn decompose_revolved_solid(
             DGeom::Ell { c, a, b, phi } => {
                 let wall = ExtrudeWall2d::Ell2 { c: [c[0], mz(c[1])], a, b, phi: if flip_pose { -phi } else { phi } };
                 Arc::new(RevolvedCurve3::new(rh_pose, wall, [0.0, TAU], false))
+            }
+            DGeom::EllArc { c, a, b, phi, a0, sweep } => {
+                let wall = ExtrudeWall2d::EllArc2 {
+                    c: [c[0], mz(c[1])],
+                    a,
+                    b,
+                    phi: if flip_pose { -phi } else { phi },
+                    a0: if flip_pose { -a0 } else { a0 },
+                    sweep: if flip_pose { -sweep } else { sweep },
+                };
+                Arc::new(RevolvedCurve3::new(rh_pose, wall, [0.0, 1.0], flip_pose))
             }
             DGeom::QuadBezier { p0, p1, p2 } => {
                 let wall = ExtrudeWall2d::Quad2 { p: [[p0[0], mz(p0[1])], [p1[0], mz(p1[1])], [p2[0], mz(p2[1])]] };

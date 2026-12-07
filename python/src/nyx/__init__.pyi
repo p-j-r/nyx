@@ -337,7 +337,7 @@ class Session:
     def set_material(self, *, material: Any, physics: Any, region: Any) -> Any:
         """Assign a material to a region
 
-        A material by name (library or project: list_materials), a named material placed at an angle (`{"material": "sapphire", "euler_deg": [0, 57.6, 0]}`, Bunge Z-X-Z angles in degrees), or inline scalar/tensor properties by descriptor name (`{"E": 1.7e11, "nu": 0.28}`, diagonal `{"eps_r": [9.4, 9.4, 11.6]}`, symmetric 6-vector `{"eps_r": [xx, yy, zz, xy, xz, yz]}`, or symmetric 3x3 matrix `{"eps_r": [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]}`). In 2D waveguide cross-sections the wafer field frame is lateral `x`, normal `z`, propagation `+y` (left-handed): e.g. a [110] SOI wire on a (001) wafer uses `euler_deg: [45, 0, 0]`. Optical `[optical] dn_dT` is applied as a linear shift `dn_dT * (T - T_ref)`; photoelastic perturbations obey `Delta eps_r = -eps_r * (p : S) * eps_r`. Library materials with `[viscoelastic]` (e.g. `silicon`) yield finite intrinsic mechanical Q under `sms::eigenfrequency` unless `damping: "off"` is set, and `[residual_stress]` (e.g. `silicon_nitride`) activates with `prestress: true`.
+        A material by name (library or project: list_materials), a named material placed at an angle (`{"material": "sapphire", "euler_deg": [0, 57.6, 0]}`, Bunge Z-X-Z angles in degrees), or inline scalar/tensor properties by descriptor name (`{"E": 1.7e11, "nu": 0.28}`, diagonal `{"eps_r": [9.4, 9.4, 11.6]}`, symmetric 6-vector `{"eps_r": [xx, yy, zz, xy, xz, yz]}`, symmetric 3x3 matrix `{"eps_r": [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]}`, or loss/conductivity keys `{"eps_r": -37.0, "eps_r_im": 2.4}`, `loss_tangent`, `sigma`). Under `exp(+j*omega*t)` (`eps* = eps_r - j*eps_r_im`), positive `eps_r_im` / `loss_tangent` represent passive absorption while negative `eps_r_im` is permitted for optical gain / QNM analytic continuation. In 2D waveguide cross-sections the wafer field frame is lateral `x`, normal `z`, propagation `+y` (left-handed): e.g. a [110] SOI wire on a (001) wafer uses `euler_deg: [45, 0, 0]`. Optical `[optical] dn_dT` is applied as a linear shift `dn_dT * (T - T_ref)`; photoelastic perturbations obey `Delta eps_r = -eps_r * (p : S) * eps_r`. Library materials with `[viscoelastic]` (e.g. `silicon`) yield finite intrinsic mechanical Q under `sms::eigenfrequency` unless `damping: "off"` is set, and `[residual_stress]` (e.g. `silicon_nitride`) activates with `prestress: true`.
 
         material: material name, { material, euler_deg }, or inline scalar/tensor property map (scalar, [xx, yy, zz], [xx, yy, zz, xy, xz, yz], or symmetric 3x3 matrix)
 
@@ -348,7 +348,7 @@ class Session:
     def add_condition(self, *, kind: Any, on: Any, physics: Any, params: Any = ...) -> Any:
         """Add a boundary or domain condition
 
-        `on` is a selector over the geometry (`outer & plane(x = 0)`), a boundary name or a region name.
+        `on` is a selector over the geometry (`outer & plane(x = 0)`), a boundary name or a region name. Note: `dim=2` models lie in the `(x, z)` cross-section plane (`x` lateral, `z` normal, `plane(x = ...)` / `plane(z = ...)`, `in_box([x0, 0, z0], [x1, 0, z1])`, and 3-component loads/displacements use `[x, y, z]`).
 
         kind: condition kind (see describe_physics)
 
@@ -410,7 +410,7 @@ class Session:
 
         auxiliary: optional auxiliary source ProblemSpec (e.g. dfs conduction problem for intra-physics electrothermal V <-> T coupling); null clears auxiliary
 
-        brillouin: optional Brillouin phonon-heating coupling object ({ pump_power_w, stokes_power_w, optical_mode, stokes_mode, mechanical_mode, scattering, length_m, q_mech_override, f_visc_override, anti_stokes, track_mode }) for ems + sms <-> dfs self-consistent heating; null clears
+        brillouin: optional Brillouin phonon-heating coupling object ({ pump_power_w, stokes_power_w, optical_mode, stokes_mode, mechanical_mode, scattering, length_m, q_mech_override, f_visc_override, anti_stokes, track_mode, stokes_problem, update_wavevector, kappa_opt_hz }) for ems + sms <-> dfs self-consistent heating; null clears
 
         enabled: when false, clears coupled_loop so solve_run enforces acyclic one-way chains; default true
 
@@ -550,6 +550,35 @@ class Session:
         vac_top_thickness: alias for h_vac_top: top vacuum thickness in metres
 
         z: wafer-normal z coordinate of the top substrate interface in metres, default 0"""
+        ...
+    def add_cpw(self, *, s: Any, w: Any, air_height: Any = ..., air_material: Any = ..., gap_mesh_size: Any = ..., ground: Any = ..., half_width: Any = ..., layers: Any = ..., order: Any = ..., overlay: Any = ..., setup_dfs: Any = ..., t: Any = ...) -> Any:
+        """Add a 2D CPW cross-section
+
+        Builds a 2D coplanar waveguide (CPW) cross-section (`dim: 2`) with a layered substrate stack (`layers`), finite- or zero-thickness center and ground conductors (`t >= 0`), a local `Size { box }` mesh refinement box covering both gaps (`O2-1`), and optional `dfs` electrostatic terminal/ground setup (`setup_dfs: true`, `order: 2`) ready for `analyse("transmission_line", ...)`.
+
+        air_height: vacuum/air height above z = 0 in metres (> t), default max(10*(w+2*s), total_sub_thickness)
+
+        air_material: material assignment for the air region (name or property map), default { "eps_r": 1.0 }
+
+        gap_mesh_size: local mesh element size h in the gap refinement box in metres (> 0)
+
+        ground: ground boundary extent: "outer" (ground planes + outer box walls, default) or "planes" (coplanar ground planes only)
+
+        half_width: lateral half-width in metres (> w/2 + s), default max(10*(w+2*s), 5*w+10*s)
+
+        layers: substrate layers stacked top-to-bottom below z = 0, each { name, thickness, material? }
+
+        order: element order for auto-configured `dfs` study, default 2
+
+        overlay: create or update the project's Overlay feature with the CPW regions, default true
+
+        s: coplanar gap width in metres (> 0)
+
+        setup_dfs: configure `dfs` electrostatic study, layer materials, terminal, and ground BCs automatically, default true
+
+        t: metal conductor thickness in metres (>= 0; 0 creates zero-thickness 2D Sheet edges, > 0 carves conductor pockets out of air), default 0
+
+        w: center conductor width in metres (> 0)"""
         ...
     def set_mesh(self, *, active_domains: Any = ..., adapt_goal: Any = ..., adapt_grade: Any = ..., adapt_growth: Any = ..., adapt_max_cells: Any = ..., adapt_passes: Any = ..., adapt_rel_tol: Any = ..., adapt_scale: Any = ..., boundary_layers: Any = ..., corner_grading: Any = ..., curved: Any = ..., dz_min: Any = ..., first_layer: Any = ..., gap_cells: Any = ..., growth_ratio: Any = ..., h: Any = ..., max_cells: Any = ..., max_dev: Any = ..., max_steiner_multiplier: Any = ..., max_z_slabs: Any = ..., own: Any = ..., physics: Any = ..., physics_sizing: Any = ..., pml_mode: Any = ..., points_per_wavelength: Any = ..., quarter_point_xi: Any = ..., retain_amr_data: Any = ..., singular_edges: Any = ..., strict_mesh: Any = ..., structured_pml: Any = ..., sweep: Any = ..., sweep_axis: Any = ..., target_tol: Any = ..., z_coarsen: Any = ..., z_growth_ratio: Any = ...) -> Any:
         """Set the mesh settings
@@ -935,14 +964,18 @@ class Session:
 
         physics: the three-letter code of the physics"""
         ...
-    def driven_sparams(self, *, physics: Any = ..., port: Any = ...) -> Any:
+    def driven_sparams(self, *, physics: Any = ..., port: Any = ..., z_ref: Any = ..., z_ref_ohm: Any = ...) -> Any:
         """Read driven port S-parameters and power
 
-        Returns structured complex S-parameters (`ports` as a list of verbatim port names preserving commas such as `top:(0,0)TE`, `freqs_hz`, `z0_ohm`, `s_matrix` as `[re, im]` pairs, `s21_db`) together with per-port/channel power (`channel_power`) and summed logical-port power `reflectance` and `transmittance` for the selected incident `port` (index or verbatim name, default 0).
+        Returns structured complex S-parameters (`ports` as a list of verbatim port names preserving commas such as `top:(0,0)TE`, `freqs_hz`, `z0_ohm`, `s_matrix` as `[re, im]` pairs, `s21_db`, optionally renormalized to `z_ref_ohm`) together with per-port/channel power (`channel_power`) and summed logical-port power `reflectance` and `transmittance` for the selected incident `port` (index or verbatim name, default 0).
 
         physics: the three-letter code of the physics
 
-        port: optional incident port name (preserved verbatim, including commas such as 'top:(0,0)TE') or 0-based port index; default 0"""
+        port: optional incident port name (preserved verbatim, including commas such as 'top:(0,0)TE') or 0-based port index; default 0
+
+        z_ref: alias for `z_ref_ohm`
+
+        z_ref_ohm: optional scalar or per-port target circuit reference impedance Z_ref (Ohm) for Kurokawa S-matrix renormalization"""
         ...
     def result_field(self, *, field: Any, physics: Any, max_values: Any = ..., solution: Any = ...) -> Any:
         """Read a field
@@ -995,7 +1028,7 @@ class Session:
     def integrate(self, *, expr: Any, boundary: Any = ..., by_region: Any = ..., physics: Any = ..., region: Any = ..., revolution: Any = ..., side: Any = ..., solution: Any = ..., solutions: Any = ..., wavelength: Any = ...) -> Any:
         """Integrate an expression over a region
 
-        The integral of an expression of fields over a region (a region name, comma list or `name*`; default the whole mesh), with the finite-element quadrature rule (degree 4 on 3D and low-degree 2D formulas; automatically promoted to degree 6 or degree 8 on 2D triangles and up to degree 9 on 1D boundary edges for higher-degree expressions or `revolution: true`). A real expression answers a number, a complex one [re, im]. `measure` is the area or volume of the region. `revolution: true` weights by 2 pi r for a body of revolution (a 2D r-z mesh). BATCH REDUCTIONS: pass `solutions` (`"all"` or a list of 0-based indices), `by_region: true`, or a batch `expr` list `["abs2(Ex)", "abs2(Ey)"]` / named map `{"energy": "...", "ex2": "..."}` to evaluate every `(solution, region, expr)` combination in a single bit-exact quadrature pass. Answers `stale` and `age_s` of what it read. FORMULAS (every `expr` of the reductions takes one): a text such as `abs(Ex)^2 * eps_r` or `where(x > 0, T, 0)`, parsed once and evaluated at each point in Rust. Numbers (`2j` is imaginary), `pi`, `e`, `+ - * / ^`, comparisons, `and or not`; functions `abs abs2 re im conj sqrt exp sin cos arg log log10 tan sinh cosh tanh atan step min max atan2` and `where(cond, a, b)` (only the branch that applies is evaluated, so `where(x != 0, 1/x, 0)` is safe). Names: the coordinates `x y z`; the fields of the result (`Ex`, `T`; in backticks when the name is not an identifier, `` `|E|` ``; `` `ems:Ex` `` or `` `ems:1:Ex` `` in backticks for another physics or solution); material values by their descriptor name (`eps_r`, `rho`; `eps` means `eps_r`; `material("rho")` to be explicit); `region("Si")` is 1 inside the region and 0 outside. A name like `E` stands for the vector (Ex, Ey, Ez) when the solution has those components: `dot(a, b)`, `inner(a, b)` (conjugates a), `cross`, `norm(v)`, `norm2(v)`, `E.x`. Orders, comparisons, `log` and `tan` read real values: wrap a complex one in `abs`, `re` or `im`. A material value is the one the solver saw in each cell. A tensor property (`eps_r`, `k`, `alpha`) has its entries as `eps_r_xx`, `eps_r_yy`, `eps_r_zz`, `eps_r_xy`, `eps_r_xz`, `eps_r_yz` in wafer axes with the crystal orientation applied (an isotropic material is the scalar times the identity); the plain `eps_r` is refused on a mesh where some material is a tensor. BOUNDARY INTEGRALS: with `boundary` (an outer boundary such as "window.top", an interface "oxide|silicon", or an interior 3D sheet) the sum is over the facets of the boundary instead of the cells: a line integral on a 2D mesh, a surface integral on a 3D one, with `revolution` weighting by 2 pi r. The formula may use `nx`, `ny`, `nz`, the unit normal in wafer axes, so the flux of a vector F is `dot(F, [nx, ny, nz])`. At an interface or interior sheet give `side` (a region name, or "+z"/"-z" for a sheet inside one region); the normal points out of it. On an outer boundary no `side` is needed. `wavelength` (m) reads the material values at that wavelength, not the study's; the fields stay those of the solve.
+        The integral of an expression of fields over a region (a region name, comma list or `name*`; default the whole mesh), with the finite-element quadrature rule (degree 4 on 3D and low-degree 2D formulas; automatically promoted to degree 6 or degree 8 on 2D triangles and up to degree 9 on 1D boundary edges for higher-degree expressions or `revolution: true`). A real expression answers a number, a complex one [re, im]. `measure` is the area or volume of the region. `revolution: true` weights by 2 pi r for a body of revolution (a 2D r-z mesh). BATCH REDUCTIONS: pass `solutions` (`"all"` or a list of 0-based indices), `by_region: true`, or a batch `expr` list `["abs2(Ex)", "abs2(Ey)"]` / named map `{"energy": "...", "ex2": "..."}` to evaluate every `(solution, region, expr)` combination in a single bit-exact quadrature pass. Answers `stale` and `age_s` of what it read. FORMULAS (every `expr` of the reductions takes one): a text such as `abs(Ex)^2 * eps_r` or `where(x > 0, T, 0)`, parsed once and evaluated at each point in Rust. Numbers (`2j` is imaginary), `pi`, `e`, `mu_0`, `eps_0`, `c_0`, `+ - * / ^`, comparisons, `and or not`; functions `abs abs2 re im conj sqrt exp sin cos arg log log10 tan sinh cosh tanh atan step min max atan2` and `where(cond, a, b)` (only the branch that applies is evaluated, so `where(x != 0, 1/x, 0)` is safe). Names: the coordinates `x y z`; the fields of the result (`Ex`, `T`; in backticks when the name is not an identifier, `` `|E|` ``; `` `ems:Ex` `` or `` `ems:1:Ex` `` in backticks for another physics or solution); material values by their descriptor name (`eps_r`, `rho`; `eps` means `eps_r`; `material("rho")` to be explicit); `region("Si")` is 1 inside the region and 0 outside. A name like `E` stands for the vector (Ex, Ey, Ez) when the solution has those components: `dot(a, b)`, `inner(a, b)` (conjugates a), `cross`, `norm(v)`, `norm2(v)`, `E.x`. Orders, comparisons, `log` and `tan` read real values: wrap a complex one in `abs`, `re` or `im`. A material value is the one the solver saw in each cell. A tensor property (`eps_r`, `k`, `alpha`) has its entries as `eps_r_xx`, `eps_r_yy`, `eps_r_zz`, `eps_r_xy`, `eps_r_xz`, `eps_r_yz` in wafer axes with the crystal orientation applied (an isotropic material is the scalar times the identity); the plain `eps_r` is refused on a mesh where some material is a tensor. BOUNDARY INTEGRALS: with `boundary` (an outer boundary such as "window.top", an interface "oxide|silicon", or an interior 3D sheet) the sum is over the facets of the boundary instead of the cells: a line integral on a 2D mesh, a surface integral on a 3D one, with `revolution` weighting by 2 pi r. The formula may use `nx`, `ny`, `nz`, the unit normal in wafer axes, so the flux of a vector F is `dot(F, [nx, ny, nz])`. At an interface or interior sheet give `side` (a region name, or "+z"/"-z" for a sheet inside one region); the normal points out of it. On an outer boundary no `side` is needed. `wavelength` (m) reads the material values at that wavelength, not the study's; the fields stay those of the solve.
 
         boundary: integrate over the facets of this boundary (an outer boundary name, an interface "a|b", or a 3D sheet) instead of over cells: a line integral on a 2D mesh, a surface integral on 3D. The formula may use nx, ny, nz, the unit normal. Not with region or by_region
 
@@ -1174,7 +1207,7 @@ class Session:
 
         regions: regions to extrude (empty: all)
 
-        sides: active sides (empty: all)
+        sides: active sides from ["XMin", "XMax", "YMin", "YMax", "ZMin", "ZMax"] (in 2D `(x, z)` cross-sections use XMin/XMax/ZMin/ZMax; empty: all)
 
         thickness: layer thickness in metres, or "auto" (default "auto")
 
@@ -1198,7 +1231,7 @@ class Session:
     def pml_diagnostics(self) -> Any:
         """Absorbing-layer mesh and stability diagnostics
 
-        Returns absorbing-layer diagnostics across all PML domains: uncut `element_counts`, `min_pml_scaled_jacobian`, `pml_warnings`, normalized penetration depth `s_dist_bounds` `[0.0, 1.0]`, and pre-solve Christoffel backward-wave check (`has_backward_wave`, `min_projection`, `recommended_mpml_ratio`)."""
+        Returns absorbing-layer diagnostics across all PML domains: uncut `element_counts`, `min_pml_scaled_jacobian`, `pml_warnings`, normalized penetration depth `s_dist_bounds` `[0.0, 1.0]`, analytical electrical thickness (`electrical_thickness_min`) and reflection estimate (`theoretical_r0_max`, `theoretical_r0_db`), conductor/port clearance (`min_conductor_clearance_m`, `min_port_clearance_m`), `suggestions`, and pre-solve Christoffel backward-wave check (`has_backward_wave`, `min_projection`, `recommended_mpml_ratio`)."""
         ...
     def list_materials(self) -> Any:
         """List the materials
@@ -1288,10 +1321,12 @@ class Session:
 
         source: database filter, default all"""
         ...
-    def evaluate_material(self, *, name: Any, e_field: Any = ..., euler_deg: Any = ..., film_model: Any = ..., frequency: Any = ..., temperature: Any = ..., thickness: Any = ..., wavelength: Any = ...) -> Any:
+    def evaluate_material(self, *, name: Any, b_0_t: Any = ..., e_field: Any = ..., euler_deg: Any = ..., film_model: Any = ..., frequency: Any = ..., mu_c_ev: Any = ..., temperature: Any = ..., thickness: Any = ..., wavelength: Any = ...) -> Any:
         """Evaluate a material at temperature, frequency and wavelength
 
-        Evaluates a material's temperature-, frequency-, wavelength- and electric-field-dependent properties: thermal curves at T, optical (n, k) and complex permittivity at (wavelength, T), microwave complex permittivity and TLS loss tangent at (frequency, T, e_field), piezoelectric Legendre duals (eps_clamped, eps_free, C^E, C^D), photoelastic, electro-optic, viscoelastic, and BCS superconducting surface impedance.
+        Evaluates a material's temperature-, frequency-, wavelength- and electric-field-dependent properties: thermal curves at T, optical (n, k) and complex permittivity at (wavelength, T), microwave complex permittivity and TLS loss tangent at (frequency, T, e_field), piezoelectric Legendre duals (eps_clamped, eps_free, C^E, C^D), photoelastic, electro-optic, viscoelastic, BCS superconducting surface impedance, and `[sheet_2d]` tensor conductivity (`sigma_xx`, `sigma_xy`, `sigma_yx`, `sigma_yy`).
+
+        b_0_t: out-of-plane magnetic bias override in Tesla for Kubo/Hall [sheet_2d] conductivity
 
         e_field: electric-field amplitude in V/m for saturable TLS dielectric loss
 
@@ -1299,7 +1334,9 @@ class Session:
 
         film_model: thin-film boundary formula for BCS sheet impedance, default kerr
 
-        frequency: evaluation frequency in Hz for microwave dielectric and BCS superconducting models
+        frequency: evaluation frequency in Hz for microwave dielectric, BCS superconducting, and [sheet_2d] models
+
+        mu_c_ev: chemical potential override in eV for Kubo [sheet_2d] graphene conductivity
 
         name: material name in the library or active project
 
@@ -1307,7 +1344,7 @@ class Session:
 
         thickness: film thickness in m for BCS superconducting sheet impedance
 
-        wavelength: evaluation free-space wavelength in m for optical dispersion models"""
+        wavelength: evaluation free-space wavelength in m for optical and [sheet_2d] dispersion models"""
         ...
     def bcs_surface_impedance(self, *, freq: Any, thickness: Any, dynes_gamma: Any = ..., film_model: Any = ..., gap_0: Any = ..., gap_0_eV: Any = ..., lambda_L: Any = ..., material: Any = ..., mean_free_path: Any = ..., r_res: Any = ..., sigma_n: Any = ..., tc: Any = ..., temperature: Any = ..., x_qp_floor: Any = ..., xi_0: Any = ...) -> Any:
         """BCS thin-film surface impedance
@@ -1486,12 +1523,16 @@ class Session:
     def list_analyses(self) -> Any:
         """List the analyses
 
-        The analyses of results (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics, transmission_line, wall_loss, cavity_metrics, dissipation), which solved physics each applies to and, per physics, whether its result is `stale`."""
+        The analyses of results (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, saw, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics, transmission_line, wall_loss, cavity_metrics, dissipation, chi2_overlap, eo_vpi, nrps), which solved physics each applies to and, per physics, whether its result is `stale`."""
         ...
-    def eme_sweep(self, *, mode: Any, lengths: Any = ..., mode_counts: Any = ..., physics: Any = ..., reps: Any = ..., segment: Any = ..., subgrid: Any = ...) -> Any:
+    def eme_sweep(self, *, mode: Any, compute_peaks: Any = ..., include_s_matrix: Any = ..., lengths: Any = ..., mode_counts: Any = ..., physics: Any = ..., reps: Any = ..., segment: Any = ..., subgrid: Any = ...) -> Any:
         """Run an analytical EME sweep
 
-        Evaluates an analytical post-solve Eigenmode Expansion sweep (`length`, `periodicity`, or `modes`) on the cached `EmeData` of a solved `eme` study without re-solving 2D cross-section eigenmodes. `length` sweeps the propagation length of segment `segment`, `periodicity` sweeps `PeriodicSubgrid` `subgrid` repetitions in O(log N) Redheffer star products, and `modes` sweeps modal truncation counts across cached interface overlaps. The reply carries `stale`, `age_s`, and `validated` of the result it was run on.
+        Evaluates an analytical post-solve Eigenmode Expansion sweep (`length`, `periodicity`, or `modes`) on the cached `EmeData` of a solved `eme` study without re-solving 2D cross-section eigenmodes. `length` sweeps the propagation length of segment `segment`, `periodicity` sweeps `PeriodicSubgrid` `subgrid` repetitions in O(log N) Redheffer star products, and `modes` sweeps modal truncation counts across cached interface overlaps. Set `compute_peaks` (default `true`) to locate resonance extrema/peaks via quadratic Lagrange refinement, and `include_s_matrix: false` for compact power-only output. The reply carries `stale`, `age_s`, and `validated` of the result it was run on.
+
+        compute_peaks: detect resonance peaks/dips via quadratic Lagrange refinement, default true
+
+        include_s_matrix: include full complex S-matrices at each sweep point (set false for compact output), default true
 
         lengths: segment lengths in metres (>= 0) for mode = 'length'
 
@@ -1507,10 +1548,25 @@ class Session:
 
         subgrid: 0-based PeriodicSubgrid index for mode = 'periodicity', default 0"""
         ...
+    def active_reflection(self, *, angles: Any = ..., phi_deg: Any = ..., physics: Any = ..., port: Any = ..., theta_deg: Any = ...) -> Any:
+        """Run a Floquet active-reflection scan
+
+        Sweeps oblique Floquet scan angles `(theta_deg, phi_deg)` on the configured 3D `ems` unit-cell `driven` problem with `periodic` Bloch pairs and `diffraction_port`, returning `(0,0)` TE/TM active reflection coefficient `s00`, `active_reflection_mag`, `active_reflection_db`, `scan_vswr`, `scan_loss_db`, and normalized `scan_impedance_norm`.
+
+        angles: explicit [theta_deg, phi_deg] scan pairs (alternative to theta_deg x phi_deg)
+
+        phi_deg: azimuthal scan plane angle(s) in degrees (default [0])
+
+        physics: the three-letter code of the physics
+
+        port: optional diffraction_port name when multiple Floquet ports exist
+
+        theta_deg: polar scan angle(s) from broadside in degrees (e.g. [0, 15, 30, 45])"""
+        ...
     def stash_result(self, *, name: Any, physics: Any) -> Any:
         """Stash a solved result under a name
 
-        Saves an in-memory snapshot of the latest solved result (and its problem spec) for `physics` under `name` so subsequent solves can overwrite `physics` (for example with another azimuthal order, wavevector, or backward effective-index target) and `analyse("optomechanics", ...)` can pair them via `optical_slot`, `stokes_slot`, or `mechanical_slot`.
+        Saves an in-memory snapshot of the latest solved result (and its problem spec) for `physics` under `name` so subsequent solves can overwrite `physics` (for example with another azimuthal order, wavevector, or backward effective-index target). Field reductions (`integrate`, `field_op`, `field`, `probe`, `line_cut`, `slice_grid`, `extremum`) can reference stashed slots via backtick-quoted targets `` `slot:field` `` / `` `slot:sol:field` `` (or `material("slot:eps_r")` / `{"physics": slot, "field": ...}` handles), and `analyse` can pair stashed slots across `optomechanics`, `saw`, `chi2_overlap`, `eo_vpi`, and `nrps`.
 
         name: slot name (1..64 ASCII alphanumeric, '_', or '-')
 
@@ -1519,11 +1575,11 @@ class Session:
     def analyse(self, *, analysis: Any, physics: Any, params: Any = ...) -> Any:
         """Analyse a result
 
-        Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics, transmission_line, wall_loss, cavity_metrics, or dissipation. For `polarization`, degenerate eigenmodes on symmetric structures span an invariant subspace whose individual linear `psi_deg` angles (e.g. +-45 deg) reflect the solver's arbitrary basis choice (inspect `groups` for basis-independent metrics); for `axisymmetric_modes`, each row also carries `axisymmetric_class` (`pol`, `m`, `n_r`, `n_z`, `l_est`, `radial_e_fraction`, `azimuthal_fraction`). For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: "drop" | "floating_schur"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres), and passing `electrostatic_physics` (e.g. `"dfs"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), Wigner–Smith time-delay matrices (`wigner_smith`), Bode–Fano broadband matching bounds (`bode_fano`), and Touchstone v1.1 (`.sNp`) text from `CircuitRom`, `DrivenPortData`, or tabulated/Touchstone `Y(w)` (`freqs_hz` + `y_re`/`y_im` or `touchstone`/`s1p`, even without a prior FEM solve). For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `farfield`, computes Stratton–Chu / equivalence far-field radiation patterns, directivity, RCS, and closed-surface Poynting-flux radiation Q estimates (`Q_rad_flux`, `Q_rad_farfield`, `P_rad_flux_w`, `U_stored_j`) for 3D PEC-box cavities. For `overlap_beam`, evaluates four-field Poynting coupling efficiency `eta` against `gaussian`, `thin_lens`, or `lp` beams on a `plane` (`axis`, `position`, `lo`, `hi`, `n` or `h`, `normal_sign`); `P_field_w = 0.5 Re int (E x H*) . n` is the real time-averaged Poynting flux for a unit-power waveport, so total coupling efficiency is `eta * P_field_w`. For `thermo_optic`, evaluates confinement factors `gamma`, group index `n_g` (via Poynting energy ratio), effective thermo-optic slope `dn_eff_dT_per_k`, `delta_n_eff`, and `d_lambda_dT_pm_per_k` (auto-importing solved `dfs` temperature fields or taking `delta_t_k`). For `mode_volume`, computes effective mode volume `v_eff_m3` / `v_eff_lambda_n3` (3D/axisymmetric) or effective area `a_eff_m2` (2D), `localisation_fraction`, and per-domain `confinement_by_domain`. For `optomechanics`, evaluates photoelastic (`g_pe_hz`), moving-boundary (`g_mb_hz`), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg`, `x_zpf_m`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting 2D waveguides (FSBS/BSBS), 2D axisymmetric WGM disks/rings ($2\\pi r$ weighting, $m_p - m_s = M$), and 3D swept/native cavities (ADR 141, ADR 148). Note that `optical_mode`, `stokes_mode`, and `mechanical_mode` are 1-based (`0` is rejected), while `optical_mode_index`, `stokes_mode_index`, and `mechanical_mode_index` are 0-based; pass `scan_modes: true` to scan all non-rigid mechanical modes (`> 1 kHz`). For `transmission_line`, computes per-unit-length `c_per_m`, `c0_per_m`, `l_per_m`, characteristic impedance `z0_ohm`, effective permittivity `eps_eff`, and phase velocity `v_phase_m_s` from solved `dfs` capacitance (pass `vacuum_solve: true` to run the matched $\\varepsilon_r = 1$ vacuum solve automatically, or provide `c0_per_m` / `vacuum_result`). For `wall_loss`, integrates surface magnetic-field conductive wall losses `P_wall = 0.5 R_s \\int |H_t|^2 dS`, total power `p_total_w`, and conductor quality factor `q_c` on selected boundaries (with `r_s_ohm` and optional `boundaries`/`exclude_boundaries`/`solution`/`beta`). For `cavity_metrics`, evaluates SRF geometry factor `g_ohm`, `q0`, stored energy `u_j`, peak surface magnetic/electric fields `b_pk_t`/`e_pk_v_m`, `e_acc_v_m`, `r_over_q_ohm`, and `r_shunt_ohm` on `ems` cavity/eigenmode solves. For `dissipation`, evaluates structural/piezoelectric harmonic strain energy and material loss-angle dissipation `phi_eff`, `q_mech`, `p_loss_w`, and per-domain loss fractions on `sms` solves. The reply carries `stale`, `age_s`, and `validated` of the result it was run on.
+        Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, jones, piezo_resonator, saw, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics, transmission_line, kinetic_inductance, wall_loss, cavity_metrics, dissipation, chi2_overlap, eo_vpi, nrps, fdtd_time_monitor, or fdtd_field_monitor. For `polarization`, degenerate eigenmodes on symmetric structures span an invariant subspace whose individual linear `psi_deg` angles (e.g. +-45 deg) reflect the solver's arbitrary basis choice (inspect `groups` for basis-independent metrics); for `axisymmetric_modes`, each row also carries `axisymmetric_class` (`pol`, `m`, `n_r`, `n_z`, `l_est`, `radial_e_fraction`, `azimuthal_fraction`) and normalized non-PML electric energy shares (`share in <region> N`). For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: "drop" | "floating_schur"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres), `boundary_overrides`/`region_overrides`/`sa_zone_overrides`, and `distance_profile` (`{ origin | region | boundary, radii_m }`, where `origin` is `[x, y(, z)]`, `region` is a domain name/ID/array, and `boundary` is a boundary name/ID/array), and passing `electrostatic_physics` (e.g. `"dfs"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), Wigner–Smith time-delay matrices (`wigner_smith`), Bode–Fano broadband matching bounds (`bode_fano`), Touchstone v1.1/v2.0 (`.sNp`, `touchstone_version`, `frequency_scale`, `z_ref_ohm`), mixed-mode balanced S-parameters (`mixed_mode`), IEEE Std 370 quality metrics (`quality: "p370"`), causal DC extrapolation (`include_dc`), and fixture `deembed` (`plane_shifts`, `2x_thru`, `1x_reflect`) from `CircuitRom`, `DrivenPortData`, or tabulated/Touchstone inputs (`freqs_hz` + `y_re`/`y_im` or `touchstone`/`s1p`/`s2p`, even without a prior FEM solve). For `jones`, extracts 2x2 Jones matrices and Faraday/Kerr rotation and ellipticity angles from `diffraction_port` driven solves (`tx_port`, `rx_port`, `m`, `n`). For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `saw`, scores surface-acoustic-wave (SAW / SH-SAW) localization, computes open/short coupling `k2_saw` (`open_slot`/`short_slot`), and sweeps Bloch phase-advance dispersion (`bloch_sweep`) across stashed or inline open/short results. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `farfield`, computes Stratton–Chu / equivalence far-field radiation patterns (and near/mid-zone fields at `radius_m`), directivity, gain, radiation efficiency (`use_port_power`), `realized_gain`, principal `cut` (`e_plane`, `h_plane`, `both`, `phi_cut_deg`), image `symmetry`, RCS, and closed-surface Poynting-flux radiation Q estimates (`Q_rad_flux`, `Q_rad_farfield`, `P_rad_flux_w`, `U_stored_j`) for 3D PEC-box cavities and driven PML results. For `overlap_beam`, evaluates four-field Poynting coupling efficiency `eta` against `gaussian`, `thin_lens`, or `lp` beams on a `plane` (`axis`, `position`, `lo`, `hi`, `n` or `h`, `normal_sign`); `P_field_w = 0.5 Re int (E x H*) . n` is the real time-averaged Poynting flux for a unit-power waveport, so total coupling efficiency is `eta * P_field_w`. For `thermo_optic`, evaluates confinement factors `gamma`, group index `n_g` (via Poynting energy ratio), effective thermo-optic slope `dn_eff_dT_per_k`, `delta_n_eff`, and `d_lambda_dT_pm_per_k` (auto-importing solved `dfs` temperature fields or taking `delta_t_k`). For `mode_volume`, computes effective mode volume `v_eff_m3` / `v_eff_lambda_n3` (3D/axisymmetric) or effective area `a_eff_m2` (2D), `localisation_fraction`, and per-domain `confinement_by_domain`. For `optomechanics`, evaluates photoelastic (`g_pe_hz`, plus indirect piezo-Pockels `electro_optic` contribution when piezoelectricity + `r^S_Ik` are present), moving-boundary (`g_mb_hz`, via anisotropic Schur complement), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg = \\int \\rho |u|^2 dV / \\max |u|^2` normalized to peak displacement which also sets `x_zpf_m` and `g_0_hz`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting 2D waveguides (FSBS/BSBS with signed $\\beta_s < 0$, $q = \\beta_p - \\beta_s = \\beta_p + |\\beta_s| \\approx 2\\beta$ exported as `q_expected_rad_per_m` and checked by `phase_matched`), 2D axisymmetric WGM disks/rings ($2\\pi r$ weighting, $m_p - m_s = M$, azimuthal `v_g` fallback for `sbs_gain_w_inv_m_inv`), and 3D swept/native/periodic Bloch cavities (`bloch_wavevector`, `kappa_opt_hz` for cooperativity $C_0$, ADR 141, ADR 148). Pass `scan_triple: true` (with `optical_slots`/`mechanical_slots`) to scan and rank phase- and frequency-matched `(pump, stokes, mechanical)` triples across stashed or active solves. Pointwise thermal fields (`temperature_field`, `opt_temperature_field`) and domain properties (`t_ref_k`, `dn_dt_per_k`, `c_temp_curve`, `viscosity_temp_curve`, `electro_optic`) auto-load from solved `dfs`/material specs; pass `propagation_length_m` (+ `pump_power_w`, `stokes_power_w`, `alpha_p_per_m`, `alpha_s_per_m`, `stokes_orders`, `propagation_steps`) to integrate 1D axial SBS envelope evolution. Every report emits a stable nullable schema (`frequency_matched`, `freq_detuning_hz`, `freq_detuning_over_linewidth` for triple-resonance checks, `q_expected_rad_per_m`, `sbs_gain_*`). Note that `optical_mode`, `stokes_mode`, and `mechanical_mode` are 1-based (`0` is rejected), while `optical_mode_index`, `stokes_mode_index`, and `mechanical_mode_index` are 0-based; pass `scan_modes: true` to scan all non-rigid mechanical modes (`> 1 kHz`). For `transmission_line`, computes per-unit-length `c_per_m`, `c0_per_m`, `l_per_m`, `v_phase_ki_m_s`, `l_k_per_m`, `l_tot_per_m`, `z0_ki_ohm`, `alpha_k`, characteristic impedance `z0_ohm`, effective permittivity `eps_eff`, and phase velocity `v_phase_m_s` from solved `dfs` capacitance (pass `vacuum_solve: true` to run the matched $\\varepsilon_r = 1$ vacuum solve automatically, or provide `c0_per_m` / `vacuum_result`). For `kinetic_inductance`, extracts kinetic inductance fraction `alpha_k`, `l_k_per_m`, and resonant frequency shifts relative to PEC references (`f_pec_hz`, `pec_result`, `length_sweep`). For `wall_loss`, integrates surface magnetic-field conductive wall losses `P_wall = 0.5 R_s \\int |H_t|^2 dS`, total power `p_total_w`, and conductor quality factor `q_c` on selected boundaries (with `r_s_ohm` and optional `boundaries`/`exclude_boundaries`/`solution`/`beta`). For `cavity_metrics`, evaluates SRF geometry factor `g_ohm`, `q0`, stored energies (`u_j`, `u_e_j`, `u_m_j`, `equipartition_err`, emitting `"h_boundary_underresolved"` warning when > 2%), optional seam losses via `seams` (`[{ name, boundary | point, g_seam_s_per_m | r_seam_ohm_m | r_s_ohm, width_m?, length_m? }]` -> `p_seam_w`, `q_wall`, `q_seam`, `q_total`, `y_seam_per_ohm_m`), cell-to-cell coupling `k_cc` (from `f_companion_hz`, `companion_slot`, or `passband_modes`), peak surface magnetic/electric fields `b_pk_t`/`e_pk_v_m`, `e_acc_v_m`, `v_acc_v`, `transit_time_factor`, `r_over_q_ohm` / `r_over_q_linac_ohm` / `r_over_q_circuit_ohm`, and `r_shunt_ohm` on `ems` cavity/eigenmode solves. For `dissipation`, evaluates structural/piezoelectric harmonic strain energy and material loss-angle dissipation `phi_eff`, `q_mech`, `p_loss_w`, and per-domain loss fractions on `sms` solves. For `chi2_overlap`, evaluates 2D-to-1D $\\chi^{(2)}$ SHG coupling (`d_eff_pm_per_v`, `eta_qpm_pct_per_w_cm2`, `qpm_period_ideal_m`, `gvm_fs_per_mm`, `bandwidth_fwhm_nm`, `shg_conversion_depleted`) between fundamental (`fundamental_slot`) and harmonic (`harmonic_slot`) modes. For `eo_vpi`, evaluates Pockels modulation efficiency (`v_pi_l_single_v_cm`, `v_pi_l_push_pull_v_cm`, `dn_eff_d_v_per_v`, `eo_overlap_gamma`) pairing optical `ems::modes` (`mode_slot`) with DC `dfs::electrostatic` (`dc_slot`/`dc_physics`). For `nrps`, evaluates non-reciprocal phase shift (`delta_beta_rad_per_m`, `l_pi_m`, `l_pi_half_m`, `isolation_push_pull_db`, `insertion_loss_db`) pairing forward (`fwd_slot`) and backward (`bwd_slot`) magneto-optic waveguide modes. For `fdtd_time_monitor`, extracts recorded `FieldTimeMonitor` waveforms or evaluates arbitrary windowed source-normalized DFT spectra (`name`, `freqs_hz`, `normalize`, `start_time_s`, `end_time_s`, `window`); for `fdtd_field_monitor`, returns exact staggered Yee-grid point DFT spectra and stacked Prony resonances (`name?`). The reply carries `stale`, `age_s`, and `validated` of the result it was run on.
 
         analysis: analysis id (list_analyses)
 
-        params: optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, y_re, y_im, touchstone, s1p, terminations_ohm, active_ports, s21_ports, resonator_branch, touchstone_format, wigner_smith, bode_fano; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; farfield: surface, radius_m, box, theta_deg, phi_deg, solution; overlap_beam: plane {axis, position, lo, hi, n, h, normal_sign}, beam {kind, waist_m, na, focus, direction, polarization, l, m, core_radius_m, n_core, n_clad}, mode, solution; thermo_optic: solution, n_g, delta_t_k, t_ref_k, temperature_field, delta_t_field, wavelength_m; mode_volume: solution, regions, excluded_domains, wavelength_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode (1-based) or optical_mode_index (0-based), stokes_mode (1-based) or stokes_mode_index (0-based), mechanical_mode (1-based) or mechanical_mode_index (0-based), scan_modes, scattering, axisymmetric, wavevector, check_phase_matching, q_mech, domain_materials, core_domains, interface_boundaries, acoustic_q; transmission_line: vacuum_solve, c0_per_m, vacuum_result, length_m, dv_v, voltage_v, terminal, terminal_index, mode, terminal_a, terminal_b; wall_loss: r_s_ohm, boundaries, exclude_boundaries, solution, beta, freq_hz; cavity_metrics: r_s_ohm, boundaries, exclude_boundaries, solution, b0_axis, azimuthal_order, axisymmetric, length_m, cell_count, v_acc_v; dissipation: phi, loss_angle, loss_angles, domains, e_pa, nu, temperature_k, freq_hz, f0_n, axisymmetric, plane, thickness_m, inactive, solution; epr options)
+        params: optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, distance_profile, tagged_layers, boundary_overrides, region_overrides, sa_zone_overrides, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, y_re, y_im, touchstone, s1p, s2p, terminations_ohm, z_ref_ohm, active_ports, s21_ports, resonator_branch, touchstone_format, touchstone_version, frequency_scale, mixed_mode, quality, include_dc, deembed, wigner_smith, bode_fano; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; saw: open_slot, short_slot, bloch_sweep, surface, polarization, skin_depth_m, wavevector, period_m, min_freq_hz, open_mode_index, short_mode_index; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; farfield: surface, radius_m, box, symmetry, use_port_power, cut, phi_cut_deg, theta_deg, phi_deg, solution; overlap_beam: plane {axis, position, lo, hi, n, h, normal_sign}, beam {kind, waist_m, na, focus, direction, polarization, l, m, core_radius_m, n_core, n_clad}, mode, solution; thermo_optic: solution, n_g, delta_t_k, t_ref_k, temperature_field, delta_t_field, wavelength_m; mode_volume: solution, regions, excluded_domains, wavelength_m; optomechanics: optical_physics, mechanical_physics, optical_slot, optical_slots, stokes_slot, mechanical_slot, mechanical_slots, scan_triple, max_detuning_over_linewidth, max_rel_detuning, max_candidates, optical_mode (1-based) or optical_mode_index (0-based), stokes_mode (1-based) or stokes_mode_index (0-based), mechanical_mode (1-based) or mechanical_mode_index (0-based), scan_modes, scattering, axisymmetric, wavevector, bloch_wavevector, check_phase_matching, q_mech, kappa_opt_hz, temperature_k, temperature_field, opt_temperature_field, propagation_length_m, pump_power_w, stokes_power_w, alpha_p_per_m, alpha_s_per_m, stokes_orders, propagation_steps, domain_materials, core_domains, interface_boundaries, acoustic_q; transmission_line: vacuum_solve, c0_per_m, vacuum_result, length_m, dv_v, voltage_v, terminal, terminal_index, mode, terminal_a, terminal_b; wall_loss: r_s_ohm, boundaries, exclude_boundaries, solution, beta, freq_hz; cavity_metrics: r_s_ohm, boundaries, exclude_boundaries, seams, f_companion_hz, companion_slot, companion_solution, passband_modes, solution, b0_axis, azimuthal_order, axisymmetric, length_m, cell_count, v_acc_v, z_range, beam_origin, beta; dissipation: phi, loss_angle, loss_angles, domains, e_pa, nu, temperature_k, freq_hz, f0_n, axisymmetric, plane, thickness_m, inactive, solution; chi2_overlap: fundamental_slot, fundamental_physics, fundamental_mode, harmonic_slot, harmonic_physics, harmonic_mode, freq_1_hz, freq_2_hz, qpm_period_m, qpm_order, qpm_duty_cycle, length_m, pump_power_w; eo_vpi: mode_slot, optical_physics, mode, dc_slot, dc_physics, dc_solution, freq_hz, voltage_v, gap_m, length_m; nrps: fwd_slot, fwd_physics, fwd_mode, bwd_slot, bwd_physics, bwd_mode, freq_hz, length_m, excess_loss_db; epr options)
 
         physics: the three-letter code of the physics"""
         ...
@@ -1866,9 +1922,9 @@ class Session:
         r: a number in metres (or the unit of the field) or an expression over the model parameters"""
         ...
     def add_contour(self, *, segs: Any, name: Any = ...) -> Any:
-        """Contour
+        """Curved contour
 
-        Closed parametric 2D contour in the x-z cross-section with `Line`, circular `Arc`, `QuadBezier`, and `CubicBezier` segments. [shape; dimensions [2]]
+        A closed 2D profile built from connected line, circular-arc, elliptical-arc, and Bézier segments. [shape; dimensions [2]]
 
         name: a name for the feature; default the kind and a number (`rect1`)
 
@@ -2189,7 +2245,7 @@ class Session:
     def add_overlay(self, *, regions: Any, name: Any = ..., naming: Any = ..., pins: Any = ...) -> Any:
         """Regions (overlay)
 
-        The root of the model: names the regions, in painter order (a later region wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries. [naming; dimensions [2, 3]]
+        The root of the model: names the regions, in painter order (last wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries. [naming; dimensions [2, 3]]
 
         name: a name for the feature; default the kind and a number (`rect1`)
 
@@ -2254,12 +2310,14 @@ class Session:
 
         translation: """
         ...
-    def add_size(self, *, sel: Any, boundary_layers: Any = ..., first_layer: Any = ..., growth_ratio: Any = ..., h: Any = ..., max_deviation: Any = ..., min_layers: Any = ..., name: Any = ...) -> Any:
+    def add_size(self, *, sel: Any, boundary_layers: Any = ..., box: Any = ..., first_layer: Any = ..., growth_ratio: Any = ..., h: Any = ..., max_deviation: Any = ..., min_layers: Any = ..., name: Any = ...) -> Any:
         """Mesh size
 
         Sets the element size or 3D boundary-layer prism stack near the selected boundaries or regions. [naming; dimensions [2, 3]]
 
         boundary_layers: a number in metres (or the unit of the field) or an expression over the model parameters
+
+        box: two corners [min, max] in metres: [x, z] (2D) or [x, y, z] (3D)
 
         first_layer: a number in metres (or the unit of the field) or an expression over the model parameters
 
@@ -2269,7 +2327,7 @@ class Session:
 
         max_deviation: a number in metres (or the unit of the field) or an expression over the model parameters
 
-        min_layers: a number in metres (or the unit of the field) or an expression over the model parameters
+        min_layers: a dimensionless layer count (>= 1) or an expression over the model parameters
 
         name: a name for the feature; default the kind and a number (`rect1`)
 

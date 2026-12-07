@@ -1723,7 +1723,9 @@ impl<'a> StepBrepBuilder<'a> {
                     );
                     return self.add_surface_from_surface3(&cone, sample);
                 }
-                ExtrudeWall2d::Ell2 { c, a, b, phi } if ex.taper_rad.abs() <= 1e-12 => {
+                ExtrudeWall2d::Ell2 { c, a, b, phi } | ExtrudeWall2d::EllArc2 { c, a, b, phi, .. }
+                    if ex.taper_rad.abs() <= 1e-12 =>
+                {
                     let (sp, cp) = phi.sin_cos();
                     let u0 = unit3(ex.pose.apply_dir([cp, sp, 0.0]));
                     let v0 = unit3(ex.pose.apply_dir([-sp, cp, 0.0]));
@@ -2339,7 +2341,7 @@ impl<'a> StepBrepBuilder<'a> {
             ExtrudeWall2d::Arc2 { c, r, .. } => {
                 StepCurve::Circle { center: lift(c), u: rad_dir, v: z_dir, r: r * pose.scale }
             }
-            ExtrudeWall2d::Ell2 { c, a, b, phi: ephi } => {
+            ExtrudeWall2d::Ell2 { c, a, b, phi: ephi } | ExtrudeWall2d::EllArc2 { c, a, b, phi: ephi, .. } => {
                 let (sep, cep) = ephi.sin_cos();
                 let u0 = unit3(add3(mul3(rad_dir, cep), mul3(z_dir, sep)));
                 let v0 = unit3(add3(mul3(rad_dir, -sep), mul3(z_dir, cep)));
@@ -2956,7 +2958,7 @@ fn classify_periodic_surface(any: &dyn std::any::Any) -> Option<PeriodicKind<'_>
         return Some(PeriodicKind::Pose(r.pose));
     }
     if let Some(ex) = any.downcast_ref::<Extrude3>() {
-        if let ExtrudeWall2d::Ell2 { c, .. } = ex.seg {
+        if let ExtrudeWall2d::Ell2 { c, .. } | ExtrudeWall2d::EllArc2 { c, .. } = ex.seg {
             return Some(PeriodicKind::Pose(Pose3 { origin: ex.pose.apply([c[0], c[1], 0.0]), ..ex.pose }));
         }
     }
@@ -3547,7 +3549,7 @@ fn extrude_wall_to_meridian_curve(pose: &Pose3, seg: &ExtrudeWall2d) -> GeomResu
             Ok(StepCurve::Line { p0: pa, dir: unit3(sub3(pb, pa)) })
         }
         ExtrudeWall2d::Arc2 { c, r, .. } => Ok(StepCurve::Circle { center: lift(c), u: e0, v: e2, r: r * pose.scale }),
-        ExtrudeWall2d::Ell2 { c, a, b, phi } => {
+        ExtrudeWall2d::Ell2 { c, a, b, phi } | ExtrudeWall2d::EllArc2 { c, a, b, phi, .. } => {
             let (sp, cp) = phi.sin_cos();
             let u0 = unit3(add3(mul3(e0, cp), mul3(e2, sp)));
             let v0 = unit3(add3(mul3(e0, -sp), mul3(e2, cp)));

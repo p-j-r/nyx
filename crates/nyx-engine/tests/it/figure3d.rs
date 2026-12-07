@@ -446,7 +446,7 @@ fn figure_geometry_and_mesh_2d_and_3d_inline_side_channel_overlays_focus_and_z_s
     e3.call("set_material", &json!({ "physics": "ems", "region": "Si*", "material": { "eps_r": 12.0 } })).unwrap();
     e3.call(
         "add_condition",
-        &json!({ "physics": "ems", "on": "plane(y = 0.0)", "kind": "waveport", "params": { "n_modes": 1 } }),
+        &json!({ "physics": "ems", "on": "plane(y = 0.0)", "kind": "waveport", "params": { "name": "port1", "mode": 1 } }),
     )
     .unwrap();
     e3.call("add_condition", &json!({ "physics": "ems", "on": "extreme(+z)", "kind": "pec" })).unwrap();

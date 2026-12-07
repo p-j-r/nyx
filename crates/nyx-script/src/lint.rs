@@ -317,15 +317,31 @@ impl<'a> Visitor<'a> for Linter<'_> {
                                     offset,
                                 );
                             }
-                        } else if attr != "aio" {
+                        } else if !matches!(attr, "aio" | "special") {
                             self.check_call(attr, false, false, &c.arguments, offset);
                         }
                     }
                 } else if let Expr::Attribute(inner) = &*outer.value {
-                    if matches!(&*inner.value, Expr::Name(n) if n.id.as_str() == "nyx")
-                        && inner.attr.as_str() == "aio"
-                    {
-                        self.check_call(outer.attr.as_str(), true, false, &c.arguments, offset);
+                    if matches!(&*inner.value, Expr::Name(n) if n.id.as_str() == "nyx") {
+                        if inner.attr.as_str() == "aio" {
+                            self.check_call(outer.attr.as_str(), true, false, &c.arguments, offset);
+                        } else if inner.attr.as_str() == "special" {
+                            let fn_name = outer.attr.as_str();
+                            if !crate::special::FUNCTIONS.contains(&fn_name) {
+                                let line = line_of(self.src, offset);
+                                let hint =
+                                    closest(fn_name, crate::special::FUNCTIONS.iter().copied())
+                                        .filter(|(_, dist)| *dist <= 3)
+                                        .map(|(best, _)| {
+                                            format!("; did you mean `nyx.special.{best}`?")
+                                        })
+                                        .unwrap_or_default();
+                                self.push(format!(
+                                    "{}:{line}: unknown function `nyx.special.{fn_name}`{hint}",
+                                    self.name
+                                ));
+                            }
+                        }
                     }
                 }
             }

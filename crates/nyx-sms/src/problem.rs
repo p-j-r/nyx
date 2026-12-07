@@ -8,7 +8,7 @@ use crate::Sms;
 use femcore::material::{Elastic, Viscoelastic};
 use femcore::props::{LinearSolver, Materials, Periodic, Pml, PmlCoord, PmlDir, PmlProfile, PmlStabilization};
 use nyx_physics::decode::{materials_by_label, resolve_conditions, Params};
-use nyx_physics::{Ctx, Error, MaterialAssign, Physics, ProblemSpec};
+use nyx_physics::{Ctx, Error, Physics, ProblemSpec};
 use std::collections::BTreeMap;
 
 /// Refuses curved or quarter-point `SimplexMesh` inputs on affine simplex fast paths (`R32`).
@@ -177,6 +177,10 @@ pub enum BcKind {
     Fixed { fixed: [bool; 3], values: [f64; 3] },
     /// axis-aligned mirror symmetry plane (`even`: `u_n = 0`; `odd`: `u_t = 0`)
     Symmetry { parity: SymmetryParity },
+    /// roller support (`u . n = 0`, tangential displacement free; supports axis-aligned and oblique boundaries)
+    Roller,
+    /// simply-supported / hinged support (`u_t = 0` on the boundary, `u . n = 0` at the boundary centroid node)
+    Pinned,
     /// boundary load (force per area), in wafer axes
     Load([f64; 3]),
     /// spatially varying boundary load (force per area) in wafer axes; components may be constants or formulas in `(x, y, z, r)` (`O4-2`)
@@ -202,6 +206,8 @@ impl BcKind {
         match self {
             BcKind::Fixed { .. } => "Fixed constraint",
             BcKind::Symmetry { .. } => "Mirror symmetry plane",
+            BcKind::Roller => "Roller support",
+            BcKind::Pinned => "Pinned support",
             BcKind::Load(_) | BcKind::LoadExpr(_) => "Boundary load",
             BcKind::LowReflecting => "Low-reflecting boundary",
             BcKind::Ground => "Ground",
@@ -464,6 +470,8 @@ pub struct Problem {
     pub min_freq_hz: f64,
     /// Eigensolver backend for eigenfrequency / mode studies (`"auto"`, `"direct"`, `"iterative"`, `"amg_lobpcg"`, `"mixed_fp32"`).
     pub eigen_solver: String,
+    /// Active permittivity model provenance per library-backed region (`AX-8`).
+    pub permittivity_provenance: Vec<nyx_physics::PermittivityChoice>,
 }
 
 impl Problem {
@@ -494,6 +502,7 @@ impl Problem {
             damping: DampingMode::Auto,
             min_freq_hz: 0.0,
             eigen_solver: "auto".into(),
+            permittivity_provenance: Vec::new(),
         }
     }
 
@@ -602,7 +611,9 @@ impl Problem {
                     }
                     v
                 }
-                BcKind::LowReflecting | BcKind::Ground | BcKind::Symmetry { .. } => vec![],
+                BcKind::LowReflecting | BcKind::Ground | BcKind::Symmetry { .. } | BcKind::Roller | BcKind::Pinned => {
+                    vec![]
+                }
                 BcKind::Potential(v) | BcKind::SurfaceCharge(v) | BcKind::FloatingPotential { charge: v } => vec![*v],
                 BcKind::Terminal { z0_ohm, .. } => vec![*z0_ohm],
                 BcKind::Conductor { value, charge, z0_ohm, .. } => vec![*value, *charge, *z0_ohm],
@@ -871,18 +882,10 @@ impl Problem {
                         "a Floquet-periodic pair has no meaning in an axisymmetric model (no translation to repeat)",
                     ));
                 }
-                if self.prestress {
-                    if !self.materials.pml.is_empty() {
-                        return Err(Error::Unsupported(
-                            "prestressed axisymmetric_eigenfrequency is not supported with 'pml' domains".into(),
-                        ));
-                    }
-                    if self.uses_piezoelectric() {
-                        return Err(Error::Unsupported(
-                            "prestressed axisymmetric_eigenfrequency with piezoelectric coupling is not supported"
-                                .into(),
-                        ));
-                    }
+                if self.prestress && self.uses_piezoelectric() {
+                    return Err(Error::Unsupported(
+                        "prestressed axisymmetric_eigenfrequency with piezoelectric coupling is not supported".into(),
+                    ));
                 }
                 for bc in &self.bcs {
                     match &bc.kind {
@@ -907,6 +910,8 @@ impl Problem {
                         | BcKind::Load(_)
                         | BcKind::LoadExpr(_)
                         | BcKind::Symmetry { .. }
+                        | BcKind::Roller
+                        | BcKind::Pinned
                         | BcKind::Ground
                         | BcKind::Potential(_)
                         | BcKind::SurfaceCharge(_)
@@ -985,6 +990,8 @@ impl Problem {
                 }
                 BcKind::Ground
                 | BcKind::Symmetry { .. }
+                | BcKind::Roller
+                | BcKind::Pinned
                 | BcKind::Potential(_)
                 | BcKind::SurfaceCharge(_)
                 | BcKind::FloatingPotential { .. }
@@ -995,21 +1002,29 @@ impl Problem {
         Ok(())
     }
 
-    /// Validates `plane = 'generalized'` (`G5-1`) and `rigid_body_removal` (`G4-1`) study/option compatibility.
+    /// Validates `plane = 'generalized'` (`G5-1`, `F1-2`, `F2-1`) and `rigid_body_removal` (`G4-1`) study/option compatibility.
     pub fn check_static_options(&self) -> Result<(), Error> {
         if self.plane == Plane::Generalized {
-            if !matches!(self.study, Study::Static) {
-                return Err(Error::invalid("plane = 'generalized' is only supported on the 2D 'static' study"));
-            }
-            if self.has_infinite_elements() {
-                return Err(Error::Unsupported(
-                    "plane = 'generalized' with infinite_element domains is not supported".into(),
-                ));
-            }
-            if self.uses_piezoelectric() {
-                return Err(Error::Unsupported(
-                    "plane = 'generalized' with piezoelectric coupling is not supported".into(),
-                ));
+            match self.study {
+                Study::Static => {
+                    if self.has_infinite_elements() {
+                        return Err(Error::Unsupported(
+                            "plane = 'generalized' with infinite_element domains is not supported".into(),
+                        ));
+                    }
+                    if self.uses_piezoelectric() {
+                        return Err(Error::Unsupported(
+                            "plane = 'generalized' with piezoelectric coupling on the 'static' study is not supported"
+                                .into(),
+                        ));
+                    }
+                }
+                Study::Eigenfrequency { .. } => {}
+                _ => {
+                    return Err(Error::invalid(
+                        "plane = 'generalized' is only supported on the 2D 'static' and 'eigenfrequency' studies",
+                    ));
+                }
             }
         }
         if self.rigid_body_removal {
@@ -1135,26 +1150,81 @@ pub(crate) fn parse_load_params_json(params: &serde_json::Value) -> Result<BcKin
     Ok(if has_expr { BcKind::LoadExpr(comps) } else { BcKind::Load(all_const) })
 }
 
-/// Validates `"load"` formula strings in a `ProblemSpec` and replaces string entries inside `load.traction`
-/// with `0.0` in a cloned spec so `nyx_physics::validate_spec` can validate the numeric `ParamKind::Vector` schema (`O4-2`).
+/// Resolves an optional `"z0_ohm"` alias on `"terminal"` or `"conductor"` JSON parameters (`PCBF-7`).
+///
+/// Validates positivity/finiteness when supplied, overrides omitted or default `50.0` `Z_0`, and
+/// refuses mismatched custom `Z_0 != 50.0`.
+fn resolve_z0_ohm_from_json(params: &serde_json::Value, kind: &str) -> Result<Option<f64>, Error> {
+    let Some(obj) = params.as_object() else {
+        return Ok(None);
+    };
+    let Some(z0_alias_raw) = obj.get("z0_ohm").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(z0_ohm) = z0_alias_raw.as_f64().filter(|v| v.is_finite() && *v > 0.0) else {
+        return Err(Error::invalid(format!(
+            "condition '{kind}': parameter 'z0_ohm' must be a positive finite number, got {z0_alias_raw}"
+        )));
+    };
+    if let Some(z0_raw) = obj.get("Z_0").filter(|v| !v.is_null()) {
+        let Some(z0) = z0_raw.as_f64().filter(|v| v.is_finite() && *v > 0.0) else {
+            return Err(Error::invalid(format!(
+                "condition '{kind}': parameter 'Z_0' must be a positive finite number, got {z0_raw}"
+            )));
+        };
+        let is_default_z0 = (z0 - 50.0).abs() <= 1e-12;
+        if !is_default_z0 && (z0 - z0_ohm).abs() > 1e-12 {
+            return Err(Error::invalid(format!(
+                "condition '{kind}': conflicting 'Z_0' ({z0}) and 'z0_ohm' ({z0_ohm}); omit one or match them"
+            )));
+        }
+    }
+    Ok(Some(z0_ohm))
+}
+
+fn decode_terminal_z0_ohm(raw_params: &serde_json::Value, p: &Params, kind: &str) -> Result<f64, Error> {
+    let val = match resolve_z0_ohm_from_json(raw_params, kind)? {
+        Some(v) => v,
+        None => p.number("Z_0")?,
+    };
+    if !val.is_finite() || val <= 0.0 {
+        return Err(Error::invalid(format!(
+            "condition '{kind}': reference impedance must be positive and finite, got {val}"
+        )));
+    }
+    Ok(val)
+}
+
+/// Validates `"load"` formula strings and `"z0_ohm"` impedance aliases in a `ProblemSpec`, normalizing them
+/// in a cloned spec so `nyx_physics::validate_spec` checks the canonical descriptor schema (`O4-2`, `PCBF-7`).
 pub(crate) fn sanitize_spec_for_validate<'a>(
     spec: &'a ProblemSpec,
 ) -> Result<std::borrow::Cow<'a, ProblemSpec>, Error> {
     let mut cloned: Option<ProblemSpec> = None;
     for (idx, bc) in spec.bcs.iter().enumerate() {
-        if bc.kind != "load" {
-            continue;
-        }
-        parse_load_params_json(&bc.params)?;
-        if let Some(arr) = bc.params.get("traction").and_then(|v| v.as_array()) {
-            if arr.iter().any(|item| item.is_string()) {
-                let s = cloned.get_or_insert_with(|| spec.clone());
-                if let Some(target_arr) = s.bcs[idx].params.get_mut("traction").and_then(|v| v.as_array_mut()) {
-                    for item in target_arr.iter_mut() {
-                        if item.is_string() {
-                            *item = serde_json::json!(0.0);
+        if bc.kind == "load" {
+            parse_load_params_json(&bc.params)?;
+            if let Some(arr) = bc.params.get("traction").and_then(|v| v.as_array()) {
+                if arr.iter().any(|item| item.is_string()) {
+                    let s = cloned.get_or_insert_with(|| spec.clone());
+                    if let Some(target_arr) = s.bcs[idx].params.get_mut("traction").and_then(|v| v.as_array_mut()) {
+                        for item in target_arr.iter_mut() {
+                            if item.is_string() {
+                                *item = serde_json::json!(0.0);
+                            }
                         }
                     }
+                }
+            }
+        } else if matches!(bc.kind.as_str(), "terminal" | "conductor")
+            && bc.params.as_object().is_some_and(|m| m.contains_key("z0_ohm"))
+        {
+            let z0_opt = resolve_z0_ohm_from_json(&bc.params, &bc.kind)?;
+            let s = cloned.get_or_insert_with(|| spec.clone());
+            if let Some(map) = s.bcs[idx].params.as_object_mut() {
+                map.remove("z0_ohm");
+                if let Some(z0) = z0_opt {
+                    map.insert("Z_0".into(), serde_json::json!(z0));
                 }
             }
         }
@@ -1347,6 +1417,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     ctx_eff.inputs = ctx.inputs.clone();
     ctx_eff.progress = ctx.progress.clone();
     let mut materials = materials_by_label(spec, &ctx_eff, &sms.properties())?;
+    let permittivity_provenance = nyx_physics::describe_permittivity_choices(spec, &ctx_eff, &sms.properties());
     let mut domain_names = BTreeMap::new();
     let mut stiffness_curves = BTreeMap::new();
     let mut viscosity_curves = BTreeMap::new();
@@ -1355,24 +1426,24 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         for &l in &labels {
             domain_names.insert(l, region.clone());
         }
-        let (mat_name, euler) = match assign {
-            MaterialAssign::Named(n) => (Some(n.as_str()), [0.0; 3]),
-            MaterialAssign::Oriented { material, euler_deg } => (Some(material.as_str()), *euler_deg),
-            MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => (None, [0.0; 3]),
-        };
-        if let (Some(name), Some(lib)) = (mat_name, ctx.library.as_ref()) {
+        let overrides = assign.inline_overrides();
+        if let (Some((name, euler)), Some(lib)) = (assign.library_ref(), ctx.library.as_ref()) {
             if let Ok(mat) = lib.require(name) {
-                if let Some(ref el) = mat.elastic {
-                    if el.c_t.is_some() {
-                        for &l in &labels {
-                            stiffness_curves.insert(l, (el.clone(), euler));
+                if !overrides.is_some_and(|o| o.contains_key("E") || o.contains_key("nu")) {
+                    if let Some(ref el) = mat.elastic {
+                        if el.c_t.is_some() {
+                            for &l in &labels {
+                                stiffness_curves.insert(l, (el.clone(), euler));
+                            }
                         }
                     }
                 }
-                if let Some(ref ve) = mat.viscoelastic {
-                    if ve.viscosity_t.is_some() {
-                        for &l in &labels {
-                            viscosity_curves.insert(l, (ve.clone(), euler));
+                if !overrides.is_some_and(|o| o.contains_key("eta")) {
+                    if let Some(ref ve) = mat.viscoelastic {
+                        if ve.viscosity_t.is_some() {
+                            for &l in &labels {
+                                viscosity_curves.insert(l, (ve.clone(), euler));
+                            }
                         }
                     }
                 }
@@ -1424,6 +1495,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     }
                 };
                 bcs.push(Bc { labels: r.labels, kind: BcKind::Symmetry { parity } });
+            }
+            "roller" => {
+                bcs.push(Bc { labels: r.labels, kind: BcKind::Roller });
+            }
+            "pinned" => {
+                bcs.push(Bc { labels: r.labels, kind: BcKind::Pinned });
             }
             "load" => {
                 if !(matches!(study, Study::Static | Study::AxisymmetricStatic) || prestress) {
@@ -1519,7 +1596,10 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "terminal" => {
                 bcs.push(Bc {
                     labels: r.labels,
-                    kind: BcKind::Terminal { name: p.text("name")?, z0_ohm: p.number("Z_0")? },
+                    kind: BcKind::Terminal {
+                        name: p.text("name")?,
+                        z0_ohm: decode_terminal_z0_ohm(&r.params, &p, "terminal")?,
+                    },
                 });
             }
             "conductor" => {
@@ -1536,7 +1616,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         value: p.number("value")?,
                         charge: p.number("charge")?,
                         name: p.text("name")?,
-                        z0_ohm: p.number("Z_0")?,
+                        z0_ohm: decode_terminal_z0_ohm(&r.params, &p, "conductor")?,
                     },
                 });
             }
@@ -1579,6 +1659,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         damping,
         min_freq_hz,
         eigen_solver,
+        permittivity_provenance,
     };
     problem.check_study_open_domains()?;
     problem.check_electrical()?;
@@ -1586,4 +1667,98 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     problem.check_modes()?;
     problem.check_static_options()?;
     Ok(problem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyx_physics::{validate_spec, BcSpec, LabelResolver, MaterialAssign, StudySpec};
+    use serde_json::json;
+
+    struct DummyResolver;
+    impl LabelResolver for DummyResolver {
+        fn domains(&self, region: &str) -> Result<Vec<i32>, Error> {
+            match region {
+                "piezo" => Ok(vec![1]),
+                "elec" => Ok(vec![2]),
+                other => Err(Error::invalid(format!("unknown domain '{other}'"))),
+            }
+        }
+        fn boundaries(&self, selector: &str) -> Result<Vec<i32>, Error> {
+            match selector {
+                "port1" => Ok(vec![10]),
+                other => Err(Error::invalid(format!("unknown boundary '{other}'"))),
+            }
+        }
+    }
+
+    fn base_driven_spec(bcs: Vec<BcSpec>) -> ProblemSpec {
+        let mut mat = BTreeMap::new();
+        mat.insert("E".into(), 1.0e11);
+        mat.insert("nu".into(), 0.3);
+        mat.insert("rho".into(), 3000.0);
+        mat.insert("eps_r".into(), 10.0);
+        let mut spec = ProblemSpec::new("sms", 2, "driven");
+        spec.study = StudySpec { kind: "driven".into(), params: json!({ "f_min": 1.0e9, "f_max": 2.0e9 }) };
+        spec.materials.insert("piezo".into(), MaterialAssign::Props(mat.clone()));
+        spec.materials.insert("elec".into(), MaterialAssign::Props(mat));
+        spec.bcs = bcs;
+        spec
+    }
+
+    #[test]
+    fn z0_ohm_alias_works_on_terminal_and_conductor_with_validate_and_decode() {
+        let spec = base_driven_spec(vec![
+            BcSpec { on: "port1".into(), kind: "terminal".into(), params: json!({ "name": "P1", "z0_ohm": 75.0 }) },
+            BcSpec {
+                on: "elec".into(),
+                kind: "conductor".into(),
+                params: json!({ "role": "terminal", "name": "P2", "Z_0": 50.0, "z0_ohm": 100.0 }),
+            },
+        ]);
+
+        // Sanitization translates z0_ohm -> Z_0 so descriptor validate_spec succeeds.
+        let sanitized = sanitize_spec_for_validate(&spec).unwrap();
+        validate_spec(&Sms, &sanitized).unwrap();
+        assert_eq!(sanitized.bcs[0].params["Z_0"], json!(75.0));
+        assert!(sanitized.bcs[0].params.get("z0_ohm").is_none());
+        assert_eq!(sanitized.bcs[1].params["Z_0"], json!(100.0));
+
+        // Direct decode also honors z0_ohm (including overriding default Z_0 = 50.0).
+        let ctx = Ctx::new(&DummyResolver);
+        let prob = decode(&spec, &ctx).unwrap();
+        assert!(
+            matches!(prob.bcs[0].kind, BcKind::Terminal { ref name, z0_ohm } if name == "P1" && (z0_ohm - 75.0).abs() < 1e-12)
+        );
+        assert!(matches!(
+            prob.bcs[1].kind,
+            BcKind::Conductor { role: ConductorRole::Terminal, ref name, z0_ohm, .. }
+                if name == "P2" && (z0_ohm - 100.0).abs() < 1e-12
+        ));
+    }
+
+    #[test]
+    fn z0_ohm_rejects_non_positive_and_conflicting_z0() {
+        let resolver = DummyResolver;
+        let ctx = Ctx::new(&resolver);
+
+        for bad in [json!(0.0), json!(-50.0), json!("50")] {
+            let spec = base_driven_spec(vec![BcSpec {
+                on: "port1".into(),
+                kind: "terminal".into(),
+                params: json!({ "name": "P1", "z0_ohm": bad }),
+            }]);
+            assert!(sanitize_spec_for_validate(&spec).is_err());
+            assert!(decode(&spec, &ctx).is_err());
+        }
+
+        // Conflicting customized Z_0 (!= 50.0) and z0_ohm must fail.
+        let conflict = base_driven_spec(vec![BcSpec {
+            on: "elec".into(),
+            kind: "conductor".into(),
+            params: json!({ "role": "terminal", "name": "P2", "Z_0": 75.0, "z0_ohm": 100.0 }),
+        }]);
+        assert!(sanitize_spec_for_validate(&conflict).is_err());
+        assert!(decode(&conflict, &ctx).is_err());
+    }
 }

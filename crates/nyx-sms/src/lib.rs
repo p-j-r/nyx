@@ -25,8 +25,8 @@ pub mod waveguide;
 
 pub use axisym::{solve_axisymmetric_static, solve_axisymmetric_static_mixed};
 pub use cross_section::{
-    solve_axisymmetric, solve_axisymmetric_mixed, solve_solid_axisym, solve_solid_waveguide, solve_waveguide_modes,
-    solve_waveguide_modes_mixed, CrossModes,
+    solve_axisymmetric, solve_axisymmetric_mixed, solve_generalized_eigen, solve_generalized_eigen_mixed,
+    solve_solid_axisym, solve_solid_waveguide, solve_waveguide_modes, solve_waveguide_modes_mixed, CrossModes,
 };
 pub use problem::{
     decode, Bc, BcKind, ConductorRole, DampingMode, IeProfile, InfiniteElement, PiezoMode, Plane, Problem, Study,
@@ -385,6 +385,20 @@ impl Physics for Sms {
                 )],
             },
             BcDesc {
+                kind: "roller".into(),
+                name: "Roller support".into(),
+                doc: "Constrains normal displacement (u . n = 0) while leaving tangential motion free (supports axis-aligned and oblique boundaries).".into(),
+                applies: Applies::Boundary,
+                params: vec![],
+            },
+            BcDesc {
+                kind: "pinned".into(),
+                name: "Pinned (simply-supported) support".into(),
+                doc: "Constrains tangential displacement (u_t = 0) on the boundary and normal displacement (u . n = 0) at the boundary centroid node, allowing rotation about the support.".into(),
+                applies: Applies::Boundary,
+                params: vec![],
+            },
+            BcDesc {
                 kind: "pml".into(),
                 name: "Perfectly matched layer".into(),
                 doc: "Absorbing layer by curvilinear complex coordinate stretching in the region (supports eigenfrequency, axisymmetric_eigenfrequency, waveguide modes, and driven studies).".into(),
@@ -512,7 +526,7 @@ impl Physics for Sms {
                 "Plane assumption (2D)",
                 &["strain", "stress", "generalized"],
                 "strain",
-                "strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z with int sigma_zz dA = 0 (static)",
+                "strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z (static) or 3-displacement (ux, uz, uy) with d/dy = 0 (eigenfrequency)",
             ),
             ParamDesc::number("thickness", "Thickness (2D plane stress)", "m", 1.0, "")
                 .range(Some(f64::MIN_POSITIVE), None),
@@ -892,6 +906,18 @@ pub fn run_prepared(
                 let d = discretise(mesh)?;
                 piezo_driven::solve_piezo_driven(&d, problem).map_err(kernel_err)?
             }
+        } else if problem.plane == Plane::Generalized && matches!(problem.study, Study::Eigenfrequency { .. }) {
+            if mixed.dim != 2 {
+                return Err(Error::invalid(
+                    "plane = 'generalized' eigenfrequency requires a 2D (x, z) cross-section mesh",
+                ));
+            }
+            if use_mixed {
+                cross_section::solve_generalized_eigen_mixed(mesh, &mixed, problem).map_err(kernel_err)?
+            } else {
+                let d = discretise(mesh)?;
+                cross_section::solve_generalized_eigen(&d, problem).map_err(kernel_err)?
+            }
         } else if problem.uses_piezoelectric() {
             if use_mixed {
                 piezo::solve_piezo_mixed(mesh, &mixed, problem).map_err(kernel_err)?
@@ -924,13 +950,13 @@ pub fn run_prepared(
         );
     }
     result.log.extend(progress.log().into_iter().skip(first_line));
-    if result.physics.is_empty() {
-        result.physics = "sms".into();
-    }
-    if result.study.is_empty() {
-        result.study = problem.study.kind().into();
-    }
-    diag::maybe_warn_ignored_residual_stress(problem, &mut result);
+    diag::finalize_sms_result(problem, &mut result);
+    nyx_physics::append_permittivity_provenance(
+        &problem.permittivity_provenance,
+        "sms",
+        problem.study.kind(),
+        &mut result,
+    );
     Ok(result)
 }
 

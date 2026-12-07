@@ -10,10 +10,10 @@ use crate::error::Error;
 use crate::physics::Ctx;
 use crate::result::{DiagnosticSeverity, DiagnosticWarning};
 use crate::spec::{BcSpec, MaterialAssign, ProblemSpec, PropValue};
-use femcore::material::{MaterialSpec, Source, TempClampInfo};
+use femcore::material::{EoState, MaterialSpec, Source, TempClampInfo};
 use femcore::props::Materials;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Typed access to the parameters of a study, a condition or the physics: returns the given value or the descriptor default,
 /// rejecting unknown names or mismatched JSON types cleanly with [`Error::Invalid`].
@@ -229,6 +229,68 @@ impl MaterialAudit {
     }
 }
 
+/// Permittivity model provenance for one active library-backed region (`AX-8`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermittivityChoice {
+    pub region: String,
+    pub material: String,
+    /// `"optical"` (Sellmeier / optical curve) or `"dielectric"` (RF/microwave permittivity).
+    pub model: String,
+    pub has_both_optical_and_rf: bool,
+    pub summary: String,
+}
+
+impl PermittivityChoice {
+    pub fn to_info_warning(&self) -> DiagnosticWarning {
+        DiagnosticWarning {
+            code: "permittivity_model_selected".into(),
+            severity: DiagnosticSeverity::Info,
+            message: format!("region '{}' (material '{}'): {}", self.region, self.material, self.summary),
+        }
+    }
+}
+
+/// Appends active permittivity model provenance (`AX-8`) to `result.log`, and for materials carrying
+/// both `[optical]` and RF `[dielectric]`/`[electrical]` models surfaces `permittivity_model (<region>)`
+/// scalar + `permittivity_model_selected` info diagnostic so `result_info` displays the chosen model.
+pub fn append_permittivity_provenance(
+    choices: &[PermittivityChoice],
+    physics: &str,
+    study: &str,
+    result: &mut crate::SolveResult,
+) {
+    if choices.is_empty() {
+        return;
+    }
+    for pc in choices {
+        let line = format!("region '{}' (material '{}'): active permittivity = {}", pc.region, pc.material, pc.summary);
+        if !result.log.iter().any(|existing| existing == &line) {
+            result.log.push(line);
+        }
+        if pc.has_both_optical_and_rf {
+            let key = format!("permittivity_model ({})", pc.region);
+            if !result.scalars.iter().any(|(k, _)| k == &key) {
+                result.scalars.push((key, crate::Scalar::Text(pc.summary.clone())));
+            }
+            let warn = pc.to_info_warning();
+            let diag = result.diagnostics.get_or_insert_with(|| crate::SolverDiagnostics {
+                solver_kind: format!("{physics}.{study}"),
+                converged: true,
+                iterations: None,
+                restarts: None,
+                max_algebraic_residual: 0.0,
+                per_mode_residuals: Vec::new(),
+                rcond_estimate: None,
+                cholesky_fallbacks: 0,
+                warnings: Vec::new(),
+            });
+            if !diag.warnings.iter().any(|w| w.code == warn.code && w.message == warn.message) {
+                diag.warnings.push(warn);
+            }
+        }
+    }
+}
+
 /// Resolves `spec.materials` per domain label and returns both [`Materials`] and the active-study [`MaterialAudit`].
 pub fn materials_by_label_checked(
     spec: &ProblemSpec,
@@ -387,8 +449,10 @@ pub fn materials_by_label_checked(
     };
     let find_prop_kind = |name: &str| -> Option<PropKind> {
         if has_eps_r
-            && (matches!(name, "loss_tangent" | "tan_delta" | "sigma" | "eps_r_im" | "mu_r_im")
-                || is_gyro_key(name)
+            && (matches!(
+                name,
+                "loss_tangent" | "tan_delta" | "sigma" | "eps_r_im" | "mu_r_im" | "faraday_rotation_deg_per_cm"
+            ) || is_gyro_key(name)
                 || (spec.physics == "ems" && name == "mu_r"))
         {
             Some(PropKind::Tensor)
@@ -498,10 +562,387 @@ pub fn materials_by_label_checked(
     };
     let freq_hz = effective_freq_hz(spec, ctx, is_quasi_static_electro);
     let temp_k = effective_temp_k(spec, ctx);
+    let faraday_lambda_m =
+        ctx.wavelength.or_else(|| freq_hz.filter(|&f| f > 0.0 && f.is_finite()).map(|f| 299_792_458.0 / f));
+    let default_eps = props.iter().find(|d| d.name == "eps_r").and_then(|d| d.default).unwrap_or(1.0);
+    let apply_faraday = |m: &mut Materials,
+                         region: &str,
+                         labels: &[i32],
+                         theta_deg_per_cm: [f64; 3]|
+     -> Result<(), Error> {
+        let lam_m = faraday_lambda_m.filter(|&l| l > 0.0 && l.is_finite()).ok_or_else(|| {
+            Error::invalid(format!(
+                "region '{region}': 'faraday_rotation_deg_per_cm' requires a study frequency or wavelength"
+            ))
+        })?;
+        for &l in labels {
+            let eps_avg = m
+                .aniso
+                .get(&l)
+                .and_then(|a| a.permittivity.as_ref())
+                .map(|t| {
+                    let mat = t.matrix();
+                    (mat[0][0] + mat[1][1] + mat[2][2]) / 3.0
+                })
+                .or_else(|| m.get(l, "eps_r"))
+                .unwrap_or(default_eps);
+            if !eps_avg.is_finite() || eps_avg <= 0.0 {
+                return Err(Error::invalid(format!(
+                    "region '{region}': 'faraday_rotation_deg_per_cm' requires positive real permittivity to compute refractive index, got {eps_avg}"
+                )));
+            }
+            let n = eps_avg.sqrt();
+            // theta [rad/m] = theta [deg/cm] * (pi / 180) * 100; g = n * lambda_m * theta / pi
+            let scale = n * lam_m * (100.0 / 180.0);
+            let g = [theta_deg_per_cm[0] * scale, theta_deg_per_cm[1] * scale, theta_deg_per_cm[2] * scale];
+            m.aniso.entry(l).or_default().gyrotropy = Some(g);
+        }
+        Ok(())
+    };
+    let clear_override_aniso = |m: &mut Materials, labels: &[i32], name: &str| {
+        for &l in labels {
+            if let Some(an) = m.aniso.get_mut(&l) {
+                match name {
+                    "eps_r" => an.permittivity = None,
+                    "eps_r_im" => an.permittivity_im = None,
+                    "mu_r" => an.permeability = None,
+                    "mu_r_im" => an.permeability_im = None,
+                    "E" => {
+                        an.stiffness = None;
+                        an.stiffness_t = None;
+                    }
+                    "eta" => {
+                        an.viscosity = None;
+                        an.viscosity_t = None;
+                    }
+                    "k" => an.conductivity = None,
+                    "sigma" => an.electrical_conductivity = None,
+                    "alpha" => an.expansion = None,
+                    _ => {}
+                }
+            }
+        }
+    };
+    let apply_tensor_map = |m: &mut Materials,
+                            region: &str,
+                            labels: &[i32],
+                            map: &std::collections::BTreeMap<String, crate::spec::PropValue>,
+                            is_override: bool|
+     -> Result<(), Error> {
+        if map.contains_key("faraday_rotation_deg_per_cm")
+            && (map.contains_key("gyrotropy") || map.contains_key("gyro_e"))
+        {
+            return Err(Error::invalid(format!(
+                "region '{region}': cannot specify both 'faraday_rotation_deg_per_cm' and 'gyrotropy'/'gyro_e'"
+            )));
+        }
+        for (name, v) in map {
+            let Some(prop_kind) = find_prop_kind(name) else {
+                return Err(Error::invalid(format!("region '{region}': unknown property '{name}'")));
+            };
+            match v {
+                PropValue::Scalar(s) => {
+                    if prop_kind == PropKind::Matrix3x6 {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be a 3x6 matrix, not a scalar number"
+                        )));
+                    }
+                    if !s.is_finite() {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' is not a finite number"
+                        )));
+                    }
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") && *s < 0.0 {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be non-negative, got {s}"
+                        )));
+                    }
+                    if is_gyro_key(name) {
+                        apply_gyro_vec(m, labels, name, [0.0, 0.0, *s]);
+                    } else if is_eo_pe_key(name) {
+                        apply_eo_pe_scalar(m, labels, name, *s);
+                    } else if is_nl_key(name) {
+                        apply_nl_scalar(m, labels, name, *s)?;
+                    } else if name == "faraday_rotation_deg_per_cm" {
+                        // Resolved after loop once final eps_r on the region is set.
+                    } else {
+                        for &l in labels {
+                            m.set(l, name, *s);
+                            if name == "tan_delta" && !map.contains_key("loss_tangent") {
+                                m.set(l, "loss_tangent", *s);
+                            }
+                        }
+                        if is_override {
+                            clear_override_aniso(m, labels, name);
+                        }
+                    }
+                }
+                PropValue::Diag([x, y, z]) => {
+                    if prop_kind != PropKind::Tensor {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be a scalar number, not a tensor"
+                        )));
+                    }
+                    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' has a non-finite tensor component"
+                        )));
+                    }
+                    if is_gyro_key(name) {
+                        apply_gyro_vec(m, labels, name, [*x, *y, *z]);
+                        continue;
+                    }
+                    if name == "faraday_rotation_deg_per_cm" {
+                        continue;
+                    }
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") && (*x < 0.0 || *y < 0.0 || *z < 0.0) {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be non-negative in every direction"
+                        )));
+                    }
+                    let diag_m3 = [[*x, 0.0, 0.0], [0.0, *y, 0.0], [0.0, 0.0, *z]];
+                    if is_isotropic_m3(&diag_m3) {
+                        for &l in labels {
+                            m.set(l, name, *x);
+                            if name == "tan_delta" && !map.contains_key("loss_tangent") {
+                                m.set(l, "loss_tangent", *x);
+                            }
+                        }
+                        if is_override {
+                            clear_override_aniso(m, labels, name);
+                        }
+                    } else if !matches!(name.as_str(), "loss_tangent" | "tan_delta") {
+                        let tensor = femcore::material::Tensor::Diagonal { x: *x, y: *y, z: *z };
+                        set_inline_tensor(m, region, labels, name, tensor)?;
+                    }
+                }
+                PropValue::Sym6([xx, yy, zz, xy, xz, yz]) => {
+                    if name == "faraday_rotation_deg_per_cm" {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property 'faraday_rotation_deg_per_cm' must be a scalar number or 3-component vector [tx, ty, tz]"
+                        )));
+                    }
+                    if prop_kind != PropKind::Tensor {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be a scalar number, not a tensor"
+                        )));
+                    }
+                    if [*xx, *yy, *zz, *xy, *xz, *yz].iter().any(|v| !v.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' has a non-finite tensor component"
+                        )));
+                    }
+                    let sym_m3 = [[*xx, *xy, *xz], [*xy, *yy, *yz], [*xz, *yz, *zz]];
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") {
+                        femcore::material::tensor::TensorProp::Symmetric([*xx, *yy, *zz, *yz, *xz, *xy])
+                            .check(femcore::material::tensor::Requirement::NonNegative, name)
+                            .map_err(|msg| Error::invalid(format!("region '{region}': {msg}")))?;
+                    }
+                    if is_isotropic_m3(&sym_m3) {
+                        for &l in labels {
+                            m.set(l, name, *xx);
+                            if name == "tan_delta" && !map.contains_key("loss_tangent") {
+                                m.set(l, "loss_tangent", *xx);
+                            }
+                        }
+                        if is_override {
+                            clear_override_aniso(m, labels, name);
+                        }
+                    } else if !matches!(name.as_str(), "loss_tangent" | "tan_delta") {
+                        let tensor = femcore::material::Tensor::Symmetric {
+                            xx: *xx,
+                            yy: *yy,
+                            zz: *zz,
+                            xy: *xy,
+                            yz: *yz,
+                            xz: *xz,
+                        };
+                        set_inline_tensor(m, region, labels, name, tensor)?;
+                    }
+                }
+                PropValue::Matrix(mat) => {
+                    if name == "faraday_rotation_deg_per_cm" {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property 'faraday_rotation_deg_per_cm' must be a scalar number or 3-component vector [tx, ty, tz]"
+                        )));
+                    }
+                    if prop_kind != PropKind::Tensor {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be a scalar number, not a tensor"
+                        )));
+                    }
+                    if mat.iter().flatten().any(|x| !x.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' has a non-finite tensor component"
+                        )));
+                    }
+                    let max_abs = mat.iter().flatten().fold(0.0_f64, |acc, x| acc.max(x.abs()));
+                    let tol = 1e-12 * max_abs.max(1.0);
+                    if is_gyro_key(name) {
+                        let g = femcore::material::axial_from_skew(mat);
+                        apply_gyro_vec(m, labels, name, g);
+                        continue;
+                    }
+                    let is_asym = (mat[0][1] - mat[1][0]).abs() > tol
+                        || (mat[0][2] - mat[2][0]).abs() > tol
+                        || (mat[1][2] - mat[2][1]).abs() > tol;
+                    let allow_non_sym =
+                        spec.physics == "ems" && matches!(name.as_str(), "eps_r" | "eps_r_im" | "mu_r" | "mu_r_im");
+                    if is_asym && !allow_non_sym {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': tensor property '{name}' must be symmetric"
+                        )));
+                    }
+                    if is_asym {
+                        let g_skew = femcore::material::axial_from_skew(mat);
+                        for &l in labels {
+                            let an = m.aniso.entry(l).or_default();
+                            match name.as_str() {
+                                // Re(eps)_skew = -(g_im)_x => g_im = -axial_from_skew(Re(eps))
+                                "eps_r" => an.gyrotropy_im = Some([-g_skew[0], -g_skew[1], -g_skew[2]]),
+                                // Im(eps) = -eps_r_im; if eps = eps_re - i eps_r_im, skew of -eps_r_im is +G_x => g_re = -axial_from_skew(eps_r_im)
+                                "eps_r_im" => an.gyrotropy = Some([-g_skew[0], -g_skew[1], -g_skew[2]]),
+                                "mu_r" => an.mu_gyrotropy_im = Some([-g_skew[0], -g_skew[1], -g_skew[2]]),
+                                "mu_r_im" => an.mu_gyrotropy = Some([-g_skew[0], -g_skew[1], -g_skew[2]]),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") {
+                        femcore::material::tensor::TensorProp::Symmetric([
+                            mat[0][0],
+                            mat[1][1],
+                            mat[2][2],
+                            0.5 * (mat[1][2] + mat[2][1]),
+                            0.5 * (mat[0][2] + mat[2][0]),
+                            0.5 * (mat[0][1] + mat[1][0]),
+                        ])
+                        .check(femcore::material::tensor::Requirement::NonNegative, name)
+                        .map_err(|msg| Error::invalid(format!("region '{region}': {msg}")))?;
+                    }
+                    let sym_mat = symmetrize_m3(mat);
+                    if is_isotropic_m3(&sym_mat) && !is_asym {
+                        for &l in labels {
+                            m.set(l, name, sym_mat[0][0]);
+                            if name == "tan_delta" && !map.contains_key("loss_tangent") {
+                                m.set(l, "loss_tangent", sym_mat[0][0]);
+                            }
+                        }
+                        if is_override {
+                            clear_override_aniso(m, labels, name);
+                        }
+                    } else if !matches!(name.as_str(), "loss_tangent" | "tan_delta") {
+                        let tensor = femcore::material::Tensor::Symmetric {
+                            xx: sym_mat[0][0],
+                            yy: sym_mat[1][1],
+                            zz: sym_mat[2][2],
+                            xy: sym_mat[0][1],
+                            yz: sym_mat[1][2],
+                            xz: sym_mat[0][2],
+                        };
+                        set_inline_tensor(m, region, labels, name, tensor)?;
+                    }
+                }
+                PropValue::Matrix3x6(mat) => {
+                    if prop_kind != PropKind::Matrix3x6 {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' cannot use a 3x6 matrix"
+                        )));
+                    }
+                    if mat.iter().flatten().any(|x| !x.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' has a non-finite 3x6 matrix component"
+                        )));
+                    }
+                    if name == "piezo_e" {
+                        for &l in labels {
+                            m.aniso.entry(l).or_default().piezo_e = Some(*mat);
+                        }
+                    } else if name == "chi2_d" {
+                        for &l in labels {
+                            let nl = m.aniso.entry(l).or_default().nonlinear.get_or_insert_with(Default::default);
+                            nl.chi2 = Some(femcore::material::Chi2 {
+                                source: Vec::new(),
+                                wavelength: None,
+                                kleinman: false,
+                                broken_centrosymmetry: true,
+                                d: *mat,
+                            });
+                        }
+                    } else {
+                        return Err(Error::invalid(format!("region '{region}': unsupported 3x6 property '{name}'")));
+                    }
+                }
+            }
+        }
+        let loss_td_opt = map.get("loss_tangent").or_else(|| map.get("tan_delta"));
+        if let Some(td_val) = loss_td_opt {
+            if !map.contains_key("eps_r_im") {
+                let default_eps = props.iter().find(|d| d.name == "eps_r").and_then(|d| d.default).unwrap_or(1.0);
+                for &l in labels {
+                    let eps_re_m3 = match map.get("eps_r") {
+                        Some(ev) => prop_value_to_m3(ev),
+                        None if is_override => m
+                            .aniso
+                            .get(&l)
+                            .and_then(|a| a.permittivity.as_ref())
+                            .map(femcore::material::Tensor::matrix)
+                            .unwrap_or_else(|| femcore::material::iso_tensor(m.get(l, "eps_r").unwrap_or(default_eps))),
+                        None => femcore::material::iso_tensor(m.get(l, "eps_r").unwrap_or(default_eps)),
+                    };
+                    let td_m3 = prop_value_to_m3(td_val);
+                    let eps_im_m3 = symmetrize_m3(&mul_m3(&eps_re_m3, &td_m3));
+                    let has_im = eps_im_m3.iter().flatten().any(|&v| v.abs() > 0.0);
+                    if has_im {
+                        if is_isotropic_m3(&eps_im_m3) {
+                            m.set(l, "eps_r_im", eps_im_m3[0][0]);
+                            if m.aniso.get(&l).is_some_and(|a| a.permittivity.is_some()) {
+                                m.aniso.entry(l).or_default().permittivity_im = Some(m3_to_sym_tensor(&eps_im_m3));
+                            } else if is_override {
+                                if let Some(an) = m.aniso.get_mut(&l) {
+                                    an.permittivity_im = None;
+                                }
+                            }
+                        } else {
+                            set_inline_tensor(m, region, &[l], "eps_r_im", m3_to_sym_tensor(&eps_im_m3))?;
+                        }
+                    } else if is_override {
+                        m.set(l, "eps_r_im", 0.0);
+                        m.set(l, "tan_delta", 0.0);
+                        m.set(l, "loss_tangent", 0.0);
+                        if let Some(an) = m.aniso.get_mut(&l) {
+                            an.permittivity_im = None;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(fv) = map.get("faraday_rotation_deg_per_cm") {
+            let theta = match fv {
+                PropValue::Scalar(s) => [0.0, 0.0, *s],
+                PropValue::Diag(d) => *d,
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "region '{region}': property 'faraday_rotation_deg_per_cm' must be a scalar number or 3-component vector [tx, ty, tz]"
+                    )));
+                }
+            };
+            apply_faraday(m, region, labels, theta)?;
+        }
+        Ok(())
+    };
+    let eo_state = decode_eo_state(spec)?;
     for (region, assign) in &spec.materials {
         let labels = ctx.resolver.domains(region)?;
         match assign {
             MaterialAssign::Props(map) => {
+                if map.contains_key("faraday_rotation_deg_per_cm")
+                    && (map.contains_key("gyrotropy") || map.contains_key("gyro_e"))
+                {
+                    return Err(Error::invalid(format!(
+                        "region '{region}': cannot specify both 'faraday_rotation_deg_per_cm' and 'gyrotropy'/'gyro_e'"
+                    )));
+                }
                 for (name, v) in map {
                     let Some(prop_kind) = find_prop_kind(name) else {
                         return Err(Error::invalid(format!("region '{region}': unknown property '{name}'")));
@@ -516,9 +957,9 @@ pub fn materials_by_label_checked(
                             "region '{region}': property '{name}' is not a finite number"
                         )));
                     }
-                    if name == "loss_tangent" && *v < 0.0 {
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") && *v < 0.0 {
                         return Err(Error::invalid(format!(
-                            "region '{region}': property 'loss_tangent' must be non-negative, got {v}"
+                            "region '{region}': property '{name}' must be non-negative, got {v}"
                         )));
                     }
                     if is_gyro_key(name) {
@@ -527,13 +968,18 @@ pub fn materials_by_label_checked(
                         apply_eo_pe_scalar(&mut m, &labels, name, *v);
                     } else if is_nl_key(name) {
                         apply_nl_scalar(&mut m, &labels, name, *v)?;
+                    } else if name == "faraday_rotation_deg_per_cm" {
+                        // Resolved after loop once final eps_r on the region is set.
                     } else {
                         for &l in &labels {
                             m.set(l, name, *v);
+                            if name == "tan_delta" && !map.contains_key("loss_tangent") {
+                                m.set(l, "loss_tangent", *v);
+                            }
                         }
                     }
                 }
-                if let Some(&td) = map.get("loss_tangent") {
+                if let Some(&td) = map.get("loss_tangent").or_else(|| map.get("tan_delta")) {
                     if td > 0.0 && !map.contains_key("eps_r_im") {
                         let eps_re = map
                             .get("eps_r")
@@ -548,252 +994,14 @@ pub fn materials_by_label_checked(
                         }
                     }
                 }
+                if let Some(&theta) = map.get("faraday_rotation_deg_per_cm") {
+                    apply_faraday(&mut m, region, &labels, [0.0, 0.0, theta])?;
+                }
+                apply_inline_dielectric_dispersion(&mut m, region, &labels, freq_hz, temp_k)?;
             }
             MaterialAssign::PropsTensor(map) => {
-                let mut inline_td_tensor: Option<femcore::material::Tensor> = None;
-                for (name, v) in map {
-                    let Some(prop_kind) = find_prop_kind(name) else {
-                        return Err(Error::invalid(format!("region '{region}': unknown property '{name}'")));
-                    };
-                    match v {
-                        PropValue::Scalar(s) => {
-                            if prop_kind == PropKind::Matrix3x6 {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' must be a 3x6 matrix, not a scalar number"
-                                )));
-                            }
-                            if !s.is_finite() {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' is not a finite number"
-                                )));
-                            }
-                            if name == "loss_tangent" && *s < 0.0 {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property 'loss_tangent' must be non-negative, got {s}"
-                                )));
-                            }
-                            if is_gyro_key(name) {
-                                apply_gyro_vec(&mut m, &labels, name, [0.0, 0.0, *s]);
-                            } else if is_eo_pe_key(name) {
-                                apply_eo_pe_scalar(&mut m, &labels, name, *s);
-                            } else if is_nl_key(name) {
-                                apply_nl_scalar(&mut m, &labels, name, *s)?;
-                            } else {
-                                for &l in &labels {
-                                    m.set(l, name, *s);
-                                }
-                            }
-                        }
-                        PropValue::Diag([x, y, z]) => {
-                            if prop_kind != PropKind::Tensor {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' must be a scalar number, not a tensor"
-                                )));
-                            }
-                            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' has a non-finite tensor component"
-                                )));
-                            }
-                            if is_gyro_key(name) {
-                                apply_gyro_vec(&mut m, &labels, name, [*x, *y, *z]);
-                                continue;
-                            }
-                            if name == "loss_tangent" && (*x < 0.0 || *y < 0.0 || *z < 0.0) {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property 'loss_tangent' must be non-negative in every direction"
-                                )));
-                            }
-                            let diag_m3 = [[*x, 0.0, 0.0], [0.0, *y, 0.0], [0.0, 0.0, *z]];
-                            if is_isotropic_m3(&diag_m3) {
-                                for &l in &labels {
-                                    m.set(l, name, *x);
-                                }
-                            } else if name != "loss_tangent" {
-                                let tensor = femcore::material::Tensor::Diagonal { x: *x, y: *y, z: *z };
-                                if name == "tan_delta" {
-                                    inline_td_tensor = Some(tensor);
-                                } else {
-                                    set_inline_tensor(&mut m, region, &labels, name, tensor)?;
-                                }
-                            }
-                        }
-                        PropValue::Sym6([xx, yy, zz, xy, xz, yz]) => {
-                            if prop_kind != PropKind::Tensor {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' must be a scalar number, not a tensor"
-                                )));
-                            }
-                            if [*xx, *yy, *zz, *xy, *xz, *yz].iter().any(|v| !v.is_finite()) {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' has a non-finite tensor component"
-                                )));
-                            }
-                            let sym_m3 = [[*xx, *xy, *xz], [*xy, *yy, *yz], [*xz, *yz, *zz]];
-                            if name == "loss_tangent" {
-                                femcore::material::tensor::TensorProp::Symmetric([*xx, *yy, *zz, *yz, *xz, *xy])
-                                    .check(femcore::material::tensor::Requirement::NonNegative, "loss_tangent")
-                                    .map_err(|msg| Error::invalid(format!("region '{region}': {msg}")))?;
-                            }
-                            if is_isotropic_m3(&sym_m3) {
-                                for &l in &labels {
-                                    m.set(l, name, *xx);
-                                }
-                            } else if name != "loss_tangent" {
-                                let tensor = femcore::material::Tensor::Symmetric {
-                                    xx: *xx,
-                                    yy: *yy,
-                                    zz: *zz,
-                                    xy: *xy,
-                                    yz: *yz,
-                                    xz: *xz,
-                                };
-                                if name == "tan_delta" {
-                                    inline_td_tensor = Some(tensor);
-                                } else {
-                                    set_inline_tensor(&mut m, region, &labels, name, tensor)?;
-                                }
-                            }
-                        }
-                        PropValue::Matrix(mat) => {
-                            if prop_kind != PropKind::Tensor {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' must be a scalar number, not a tensor"
-                                )));
-                            }
-                            if mat.iter().flatten().any(|x| !x.is_finite()) {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' has a non-finite tensor component"
-                                )));
-                            }
-                            let max_abs = mat.iter().flatten().fold(0.0_f64, |acc, x| acc.max(x.abs()));
-                            let tol = 1e-12 * max_abs.max(1.0);
-                            if is_gyro_key(name) {
-                                let g = femcore::material::axial_from_skew(mat);
-                                apply_gyro_vec(&mut m, &labels, name, g);
-                                continue;
-                            }
-                            let is_asym = (mat[0][1] - mat[1][0]).abs() > tol
-                                || (mat[0][2] - mat[2][0]).abs() > tol
-                                || (mat[1][2] - mat[2][1]).abs() > tol;
-                            let allow_non_sym = spec.physics == "ems"
-                                && matches!(name.as_str(), "eps_r" | "eps_r_im" | "mu_r" | "mu_r_im");
-                            if is_asym && !allow_non_sym {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': tensor property '{name}' must be symmetric"
-                                )));
-                            }
-                            if is_asym {
-                                let g_skew = femcore::material::axial_from_skew(mat);
-                                for &l in &labels {
-                                    let an = m.aniso.entry(l).or_default();
-                                    match name.as_str() {
-                                        // Re(eps)_skew = -(g_im)_x => g_im = -axial_from_skew(Re(eps))
-                                        "eps_r" => an.gyrotropy_im = Some([-g_skew[0], -g_skew[1], -g_skew[2]]),
-                                        // Im(eps) = -eps_r_im; if eps = eps_re - i eps_r_im, skew of -eps_r_im is +G_x => g_re = -axial_from_skew(eps_r_im)
-                                        "eps_r_im" => an.gyrotropy = Some([-g_skew[0], -g_skew[1], -g_skew[2]]),
-                                        "mu_r" => an.mu_gyrotropy_im = Some([-g_skew[0], -g_skew[1], -g_skew[2]]),
-                                        "mu_r_im" => an.mu_gyrotropy = Some([-g_skew[0], -g_skew[1], -g_skew[2]]),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            if name == "loss_tangent" {
-                                femcore::material::tensor::TensorProp::Symmetric([
-                                    mat[0][0],
-                                    mat[1][1],
-                                    mat[2][2],
-                                    0.5 * (mat[1][2] + mat[2][1]),
-                                    0.5 * (mat[0][2] + mat[2][0]),
-                                    0.5 * (mat[0][1] + mat[1][0]),
-                                ])
-                                .check(femcore::material::tensor::Requirement::NonNegative, "loss_tangent")
-                                .map_err(|msg| Error::invalid(format!("region '{region}': {msg}")))?;
-                            }
-                            let sym_mat = symmetrize_m3(mat);
-                            if is_isotropic_m3(&sym_mat) && !is_asym {
-                                for &l in &labels {
-                                    m.set(l, name, sym_mat[0][0]);
-                                }
-                            } else if name != "loss_tangent" {
-                                let tensor = femcore::material::Tensor::Symmetric {
-                                    xx: sym_mat[0][0],
-                                    yy: sym_mat[1][1],
-                                    zz: sym_mat[2][2],
-                                    xy: sym_mat[0][1],
-                                    yz: sym_mat[1][2],
-                                    xz: sym_mat[0][2],
-                                };
-                                if name == "tan_delta" {
-                                    inline_td_tensor = Some(tensor);
-                                } else {
-                                    set_inline_tensor(&mut m, region, &labels, name, tensor)?;
-                                }
-                            }
-                        }
-                        PropValue::Matrix3x6(mat) => {
-                            if prop_kind != PropKind::Matrix3x6 {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' cannot use a 3x6 matrix"
-                                )));
-                            }
-                            if mat.iter().flatten().any(|x| !x.is_finite()) {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' has a non-finite 3x6 matrix component"
-                                )));
-                            }
-                            if name == "piezo_e" {
-                                for &l in &labels {
-                                    m.aniso.entry(l).or_default().piezo_e = Some(*mat);
-                                }
-                            } else if name == "chi2_d" {
-                                for &l in &labels {
-                                    let nl =
-                                        m.aniso.entry(l).or_default().nonlinear.get_or_insert_with(Default::default);
-                                    nl.chi2 = Some(femcore::material::Chi2 {
-                                        source: Vec::new(),
-                                        wavelength: None,
-                                        kleinman: false,
-                                        broken_centrosymmetry: true,
-                                        d: *mat,
-                                    });
-                                }
-                            } else {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': unsupported 3x6 property '{name}'"
-                                )));
-                            }
-                        }
-                    }
-                }
-                if let Some(td_val) = map.get("loss_tangent") {
-                    if !map.contains_key("eps_r_im") {
-                        let eps_re_m3 = match map.get("eps_r") {
-                            Some(ev) => prop_value_to_m3(ev),
-                            None => {
-                                let d = props.iter().find(|d| d.name == "eps_r").and_then(|d| d.default).unwrap_or(1.0);
-                                femcore::material::iso_tensor(d)
-                            }
-                        };
-                        let td_m3 = prop_value_to_m3(td_val);
-                        let eps_im_m3 = symmetrize_m3(&mul_m3(&eps_re_m3, &td_m3));
-                        let has_im = eps_im_m3.iter().flatten().any(|&v| v.abs() > 0.0);
-                        if has_im {
-                            if is_isotropic_m3(&eps_im_m3) {
-                                for &l in &labels {
-                                    m.set(l, "eps_r_im", eps_im_m3[0][0]);
-                                    if m.aniso.get(&l).is_some_and(|a| a.permittivity.is_some()) {
-                                        m.aniso.entry(l).or_default().permittivity_im =
-                                            Some(m3_to_sym_tensor(&eps_im_m3));
-                                    }
-                                }
-                            } else {
-                                set_inline_tensor(&mut m, region, &labels, "eps_r_im", m3_to_sym_tensor(&eps_im_m3))?;
-                            }
-                        }
-                    }
-                }
-                apply_inline_tan_delta_tensors(&mut m, &labels, inline_td_tensor.as_ref());
+                apply_tensor_map(&mut m, region, &labels, map, false)?;
+                apply_inline_dielectric_dispersion(&mut m, region, &labels, freq_hz, temp_k)?;
             }
             MaterialAssign::Named(n) => named(
                 &mut m,
@@ -807,6 +1015,7 @@ pub fn materials_by_label_checked(
                 props,
                 is_quasi_static_electro,
                 &spec.physics,
+                eo_state,
             )?,
             MaterialAssign::Oriented { material, euler_deg } => named(
                 &mut m,
@@ -820,12 +1029,236 @@ pub fn materials_by_label_checked(
                 props,
                 is_quasi_static_electro,
                 &spec.physics,
+                eo_state,
             )?,
+            MaterialAssign::Override { material, euler_deg, overrides } => {
+                named(
+                    &mut m,
+                    region,
+                    &labels,
+                    material,
+                    euler_deg.unwrap_or([0.0; 3]),
+                    ctx,
+                    freq_hz,
+                    temp_k,
+                    props,
+                    is_quasi_static_electro,
+                    &spec.physics,
+                    eo_state,
+                )?;
+                apply_tensor_map(&mut m, region, &labels, overrides, true)?;
+                apply_override_dielectric_dispersion(
+                    &mut m,
+                    region,
+                    &labels,
+                    material,
+                    euler_deg.unwrap_or([0.0; 3]),
+                    overrides,
+                    ctx,
+                    freq_hz,
+                    temp_k,
+                    eo_state,
+                )?;
+            }
         }
     }
     let temps: Vec<f64> = temp_k.into_iter().collect();
     let audit = audit_active_materials(spec, ctx, props, &temps)?;
     Ok((m, audit))
+}
+
+fn apply_inline_dielectric_dispersion(
+    m: &mut Materials,
+    region: &str,
+    labels: &[i32],
+    freq_hz: Option<f64>,
+    temp_k: Option<f64>,
+) -> Result<(), Error> {
+    use femcore::material::{tensor::TensorProp, Dielectric, Tensor};
+    for &l in labels {
+        let ds_flag = m.get(l, "djordjevic_sarkar").unwrap_or(0.0);
+        let debye_de = m.get(l, "debye_delta_eps").unwrap_or(0.0);
+        let debye_tau = m.get(l, "debye_tau").unwrap_or(0.0);
+        if ds_flag < 0.0 {
+            return Err(Error::invalid(format!("region '{region}': djordjevic_sarkar must be >= 0 (got {ds_flag})")));
+        }
+        if ds_flag == 0.0 && debye_tau == 0.0 && debye_de == 0.0 {
+            continue;
+        }
+        if debye_de < 0.0 || debye_tau < 0.0 || (debye_de > 0.0 && debye_tau <= 0.0) {
+            return Err(Error::invalid(format!(
+                "region '{region}': Debye dispersion requires debye_delta_eps >= 0 and debye_tau > 0"
+            )));
+        }
+        if ds_flag > 0.0 && debye_tau > 0.0 {
+            return Err(Error::invalid(format!(
+                "region '{region}': cannot enable both djordjevic_sarkar and debye_tau simultaneously"
+            )));
+        }
+        let f_ref = m.get(l, "loss_ref_freq").unwrap_or(1.0e9);
+        let f_lo = m.get(l, "f_low").unwrap_or(1.0e3);
+        let f_hi = m.get(l, "f_high").unwrap_or(1.0e12);
+        if ds_flag > 0.0 {
+            if !f_ref.is_finite() || f_ref <= 0.0 {
+                return Err(Error::invalid(format!("region '{region}': loss_ref_freq must be > 0 (got {f_ref})")));
+            }
+            if !f_lo.is_finite() || f_lo <= 0.0 || !f_hi.is_finite() || f_hi <= f_lo {
+                return Err(Error::invalid(format!(
+                    "region '{region}': Djordjevic-Sarkar requires 0 < f_low < f_high (got f_low={f_lo}, f_high={f_hi})"
+                )));
+            }
+        }
+        let an_opt = m.aniso.get(&l);
+        let eps_re_mat = an_opt
+            .and_then(|a| a.permittivity.as_ref())
+            .map(Tensor::matrix)
+            .unwrap_or_else(|| femcore::material::iso_tensor(m.get(l, "eps_r").unwrap_or(1.0)));
+        let td_mat = if let Some(td_s) = m.get(l, "loss_tangent").or_else(|| m.get(l, "tan_delta")) {
+            femcore::material::iso_tensor(td_s)
+        } else if let Some(im_t) = an_opt.and_then(|a| a.permittivity_im.as_ref()) {
+            let im = im_t.matrix();
+            [
+                [im[0][0] / eps_re_mat[0][0].max(1e-30), 0.0, 0.0],
+                [0.0, im[1][1] / eps_re_mat[1][1].max(1e-30), 0.0],
+                [0.0, 0.0, im[2][2] / eps_re_mat[2][2].max(1e-30)],
+            ]
+        } else {
+            let im_s = m.get(l, "eps_r_im").unwrap_or(0.0);
+            femcore::material::iso_tensor(im_s / eps_re_mat[0][0].max(1e-30))
+        };
+        let to_tp = |mat: [[f64; 3]; 3]| {
+            TensorProp::Symmetric([mat[0][0], mat[1][1], mat[2][2], mat[1][2], mat[0][2], mat[0][1]])
+        };
+        let dielec = Dielectric {
+            eps_r: Some(to_tp(eps_re_mat)),
+            loss_tangent: Some(to_tp(td_mat)),
+            loss_ref_freq: Some(f_ref),
+            model: Some(if ds_flag > 0.0 { "djordjevic_sarkar" } else { "debye" }.to_string()),
+            f_low: Some(f_lo),
+            f_high: Some(f_hi),
+            debye_poles: if debye_tau > 0.0 { vec![[debye_de, debye_tau]] } else { Vec::new() },
+            ..Default::default()
+        };
+        if let Some(((re_eval, im_eval), _)) = dielec.complex_permittivity_checked(freq_hz, temp_k, None, false) {
+            m.set(l, "eps_r", re_eval[0][0]);
+            if !is_isotropic_m3(&re_eval) || m.aniso.get(&l).is_some_and(|a| a.permittivity.is_some()) {
+                m.aniso.entry(l).or_default().permittivity = Some(m3_to_sym_tensor(&re_eval));
+            }
+            m.set(l, "eps_r_im", im_eval[0][0]);
+            if !is_isotropic_m3(&im_eval) || m.aniso.get(&l).is_some_and(|a| a.permittivity_im.is_some()) {
+                m.aniso.entry(l).or_default().permittivity_im = Some(m3_to_sym_tensor(&im_eval));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_override_dielectric_dispersion(
+    m: &mut Materials,
+    region: &str,
+    labels: &[i32],
+    material: &str,
+    euler_deg: [f64; 3],
+    overrides: &BTreeMap<String, PropValue>,
+    ctx: &Ctx,
+    freq_hz: Option<f64>,
+    temp_k: Option<f64>,
+    eo_state: femcore::material::EoState,
+) -> Result<(), Error> {
+    let touches_dispersion = overrides.contains_key("djordjevic_sarkar")
+        || overrides.contains_key("loss_ref_freq")
+        || overrides.contains_key("f_low")
+        || overrides.contains_key("f_high")
+        || overrides.contains_key("debye_delta_eps")
+        || overrides.contains_key("debye_tau")
+        || overrides.contains_key("loss_tangent")
+        || overrides.contains_key("tan_delta")
+        || overrides.contains_key("eps_r");
+    if !touches_dispersion {
+        return Ok(());
+    }
+    let Some(lib) = ctx.library.as_ref() else {
+        return apply_inline_dielectric_dispersion(m, region, labels, freq_hz, temp_k);
+    };
+    let Ok(mat) = lib.require(material) else {
+        return apply_inline_dielectric_dispersion(m, region, labels, freq_hz, temp_k);
+    };
+    let Some(mut dielec) = mat.dielectric.clone() else {
+        return apply_inline_dielectric_dispersion(m, region, labels, freq_hz, temp_k);
+    };
+    let prefer_free = eo_state == femcore::material::EoState::Free;
+    let override_disp = overrides.contains_key("djordjevic_sarkar")
+        || overrides.contains_key("loss_ref_freq")
+        || overrides.contains_key("f_low")
+        || overrides.contains_key("f_high")
+        || overrides.contains_key("debye_delta_eps")
+        || overrides.contains_key("debye_tau");
+    if !dielec.is_frequency_dependent() && !override_disp {
+        return Ok(());
+    }
+    let scalar_or_mat_tp = |pv: &PropValue| {
+        let mat3 = prop_value_to_m3(pv);
+        femcore::material::tensor::TensorProp::Symmetric([
+            mat3[0][0], mat3[1][1], mat3[2][2], mat3[1][2], mat3[0][2], mat3[0][1],
+        ])
+    };
+    if let Some(ev) = overrides.get("eps_r") {
+        let tp = scalar_or_mat_tp(ev);
+        dielec.eps_r = Some(tp.clone());
+        dielec.eps_clamped = Some(tp.clone());
+        dielec.eps_free = Some(tp);
+    }
+    if let Some(tdv) = overrides.get("loss_tangent").or_else(|| overrides.get("tan_delta")) {
+        dielec.loss_tangent = Some(scalar_or_mat_tp(tdv));
+    }
+    let scalar = |k: &str| match overrides.get(k) {
+        Some(&PropValue::Scalar(x)) => Some(x),
+        _ => None,
+    };
+    if let Some(f) = scalar("loss_ref_freq") {
+        dielec.loss_ref_freq = Some(f);
+    }
+    if let Some(fl) = scalar("f_low") {
+        dielec.f_low = Some(fl);
+    }
+    if let Some(fh) = scalar("f_high") {
+        dielec.f_high = Some(fh);
+    }
+    if let Some(ds) = scalar("djordjevic_sarkar") {
+        if ds > 0.0 {
+            dielec.model = Some("djordjevic_sarkar".to_string());
+        } else {
+            dielec.model = Some("constant".to_string());
+        }
+    }
+    if let Some(tau) = scalar("debye_tau") {
+        if tau > 0.0 {
+            let de = scalar("debye_delta_eps").unwrap_or(0.0);
+            dielec.model = Some("debye".to_string());
+            dielec.debye_poles = vec![[de, tau]];
+        }
+    }
+    if !dielec.is_frequency_dependent() {
+        return Ok(());
+    }
+    let evaluated_cryst = dielec.complex_permittivity_checked(freq_hz, temp_k, None, prefer_free);
+    if let Some(((re_c, im_c), _)) = evaluated_cryst {
+        let r = femcore::material::rotation(euler_deg);
+        let re_g = femcore::material::rotate_tensor(&re_c, &r);
+        let im_g = femcore::material::rotate_tensor(&im_c, &r);
+        for &l in labels {
+            m.set(l, "eps_r", re_g[0][0]);
+            m.set(l, "eps_r_im", im_g[0][0]);
+            if !is_isotropic_m3(&re_g) || m.aniso.get(&l).is_some_and(|a| a.permittivity.is_some()) {
+                m.aniso.entry(l).or_default().permittivity = Some(m3_to_sym_tensor(&re_g));
+            }
+            if !is_isotropic_m3(&im_g) || m.aniso.get(&l).is_some_and(|a| a.permittivity_im.is_some()) {
+                m.aniso.entry(l).or_default().permittivity_im = Some(m3_to_sym_tensor(&im_g));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The material properties of every region as numbers per domain label: a region name or pattern (`sapphire*`) can match several
@@ -980,11 +1413,7 @@ pub fn audit_active_materials(
         || (spec.physics == "ems" && matches!(spec.study.kind.as_str(), "cavity" | "driven"));
 
     for (region, assign) in &spec.materials {
-        let (mat_name, euler) = match assign {
-            MaterialAssign::Named(n) => (n.as_str(), [0.0; 3]),
-            MaterialAssign::Oriented { material, euler_deg } => (material.as_str(), *euler_deg),
-            MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => continue,
-        };
+        let Some((mat_name, euler)) = assign.library_ref() else { continue };
         let Some(lib) = ctx.library.as_ref() else { continue };
         let Ok(mat) = lib.require(mat_name) else { continue };
         let mat: &MaterialSpec = mat;
@@ -1074,10 +1503,14 @@ pub fn audit_active_materials(
             }
         }
 
+        let has_em_section =
+            mat.dielectric.is_some() || mat.electrical.permittivity.is_some() || mat.electrical.conductivity.is_some();
+        let overridden_eps = assign.inline_overrides().is_some_and(|o| o.contains_key("eps_r"));
         let optical_active = wants_eps_r
             && !is_quasi_static_electro
+            && !overridden_eps
             && mat.optical.is_some()
-            && ctx.wavelength.is_some_and(|l| l <= 3e-4);
+            && ctx.wavelength.is_some_and(|l| l <= 3e-4 || !has_em_section);
         if optical_active {
             if let Some(opt) = &mat.optical {
                 let mut opt_sources = opt.source.clone();
@@ -1301,11 +1734,7 @@ pub fn tls_interfaces_from_spec(spec: &ProblemSpec, ctx: &Ctx) -> TlsInterfaces 
         }
     };
     for assign in spec.materials.values() {
-        let mat_name = match assign {
-            MaterialAssign::Named(n) => Some(n.as_str()),
-            MaterialAssign::Oriented { material, .. } => Some(material.as_str()),
-            MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => None,
-        };
+        let mat_name = assign.library_name();
         if let Some(ifaces) = mat_name.and_then(|n| tls_interface_from_material_name(n, ctx)) {
             merge(ifaces);
         }
@@ -1385,38 +1814,14 @@ fn set_inline_tensor(
     Ok(())
 }
 
-fn apply_inline_tan_delta_tensors(
-    m: &mut Materials,
-    labels: &[i32],
-    inline_td_tensor: Option<&femcore::material::Tensor>,
-) {
-    let Some(td_t) = inline_td_tensor else { return };
-    let td_m = femcore::material::tensor_global(td_t, [0.0; 3]);
-    for &l in labels {
-        let eps_m = m
-            .aniso
-            .get(&l)
-            .and_then(|an| an.permittivity.as_ref())
-            .map(|t| femcore::material::tensor_global(t, [0.0; 3]))
-            .unwrap_or_else(|| {
-                let s = m.get(l, "eps_r").unwrap_or(1.0);
-                [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]]
-            });
-        let mut im = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                let mut s1 = 0.0;
-                let mut s2 = 0.0;
-                for k in 0..3 {
-                    s1 += eps_m[i][k] * td_m[k][j];
-                    s2 += td_m[i][k] * eps_m[k][j];
-                }
-                im[i][j] = 0.5 * (s1 + s2);
-            }
-        }
-        let an = m.aniso.entry(l).or_default();
-        an.permittivity_im = Some(m3_to_sym_tensor(&im));
-    }
+fn decode_eo_state(spec: &ProblemSpec) -> Result<EoState, Error> {
+    let raw = spec.params.get("eo_state").or_else(|| spec.study.params.get("eo_state")).filter(|v| !v.is_null());
+    let Some(val) = raw else {
+        return Ok(EoState::Clamped);
+    };
+    let s =
+        val.as_str().ok_or_else(|| Error::invalid("parameter 'eo_state' must be a string ('clamped' or 'free')"))?;
+    EoState::parse(s).map_err(Error::invalid)
 }
 
 fn m3_to_sym_tensor(m: &femcore::material::M3) -> femcore::material::Tensor {
@@ -1449,6 +1854,7 @@ fn named(
     props: &[PropDesc],
     is_quasi_static_electro: bool,
     physics: &str,
+    eo_state: EoState,
 ) -> Result<(), Error> {
     use femcore::material::{Class, Tensor};
     let lib = ctx.library.as_ref().ok_or_else(|| {
@@ -1495,7 +1901,7 @@ fn named(
             }
         }
     }
-    let mut an = mat.anisotropy(euler);
+    let mut an = mat.anisotropy_with_eo_state(euler, eo_state);
     if temp_k.is_some() {
         if let Some(kt) = mat.thermal_conductivity_at(temp_k) {
             an.conductivity = Some(m3_to_sym_tensor(&kt.matrix()));
@@ -1583,10 +1989,12 @@ fn named(
         an.mu_gyrotropy_im = None;
         an.nonlinear = None;
     } else {
-        // Optical dispersion applies when an optical/THz wavelength (<= 300 um, f >= 1 THz) is given and the material has [optical],
-        // never for quasi-static dfs electrostatic or sms solid/piezoelectric studies.
+        // Optical dispersion applies at optical/THz wavelengths (<= 300 um, f >= 1 THz) or when a material
+        // defines [optical] without a microwave [dielectric] or [electrical] section, never for quasi-static studies.
+        let has_em_section =
+            mat.dielectric.is_some() || mat.electrical.permittivity.is_some() || mat.electrical.conductivity.is_some();
         if let (false, Some(opt), Some(lambda)) =
-            (is_quasi_static_electro, &mat.optical, ctx.wavelength.filter(|&lam| lam <= 3e-4))
+            (is_quasi_static_electro, &mat.optical, ctx.wavelength.filter(|&lam| lam <= 3e-4 || !has_em_section))
         {
             an.permittivity_im = None;
             let eps_cryst = mat
@@ -1766,6 +2174,120 @@ pub fn materials_by_region(
     ctx.wavelength = wavelength;
     let m = materials_by_label(spec, &ctx, props)?;
     Ok((names, m))
+}
+
+/// Summarizes which permittivity model (`optical` Sellmeier/dispersion vs RF/microwave `[dielectric]`)
+/// was active for each library-backed region in `spec` (`AX-8`).
+pub fn describe_permittivity_choices(spec: &ProblemSpec, ctx: &Ctx, props: &[PropDesc]) -> Vec<PermittivityChoice> {
+    let Some(lib) = ctx.library.as_ref() else {
+        return Vec::new();
+    };
+    if !props.iter().any(|d| d.name == "eps_r") {
+        return Vec::new();
+    }
+    let is_quasi_static_electro =
+        (spec.physics == "dfs" && spec.study.kind == "electrostatic") || spec.physics == "sms";
+    let freq_hz = effective_freq_hz(spec, ctx, is_quasi_static_electro);
+    let temp_k = effective_temp_k(spec, ctx);
+    let piezo_active = spec.physics != "sms"
+        || spec.study.kind == "driven"
+        || spec.params.get("piezoelectric").and_then(Value::as_str) == Some("on")
+        || (spec.params.get("piezoelectric").and_then(Value::as_str) != Some("off")
+            && spec.bcs.iter().any(|bc| {
+                matches!(
+                    bc.kind.as_str(),
+                    "ground" | "potential" | "surface_charge" | "floating_potential" | "terminal" | "conductor"
+                )
+            }));
+    if spec.physics == "sms" && !piezo_active {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for (region, assign) in &spec.materials {
+        let Some((mat_name, euler)) = assign.library_ref() else {
+            continue;
+        };
+        let Ok(mat) = lib.require(mat_name) else {
+            continue;
+        };
+        let overrides_eps = assign.inline_overrides().is_some_and(|o| o.contains_key("eps_r"));
+        let has_em_section =
+            mat.dielectric.is_some() || mat.electrical.permittivity.is_some() || mat.electrical.conductivity.is_some();
+        let has_both = mat.optical.is_some() && has_em_section;
+        if overrides_eps {
+            continue;
+        }
+        if let (false, Some(opt), Some(lambda)) =
+            (is_quasi_static_electro, &mat.optical, ctx.wavelength.filter(|&lam| lam <= 3e-4 || !has_em_section))
+        {
+            if let Ok(eps_cryst) = mat.optical_permittivity(lambda, temp_k, euler) {
+                let eps_xx = eps_cryst[0][0].re;
+                let eps_zz = eps_cryst[2][2].re;
+                let n0 = opt.nk(0, lambda, temp_k).ok().map(|v| v.0);
+                let model_tag = match &opt.axes {
+                    femcore::material::optics::Axes::Isotropic(ax) => match ax.dispersion {
+                        femcore::material::optics::Dispersion::Sellmeier { .. } => "Sellmeier",
+                        femcore::material::optics::Dispersion::Cauchy { .. } => "Cauchy",
+                        femcore::material::optics::Dispersion::Schott { .. } => "Schott",
+                        femcore::material::optics::Dispersion::Herzberger { .. } => "Herzberger",
+                        femcore::material::optics::Dispersion::RiiFormula4 { .. } => "RII-4",
+                        femcore::material::optics::Dispersion::RiiFormula5 { .. } => "RII-5",
+                        femcore::material::optics::Dispersion::RiiFormula6 { .. } => "RII-6",
+                        femcore::material::optics::Dispersion::Oscillators { .. } => "Drude-Lorentz",
+                        femcore::material::optics::Dispersion::Tabulated { .. } => "tabulated",
+                        femcore::material::optics::Dispersion::Constant { .. } => "constant",
+                    },
+                    _ => "anisotropic",
+                };
+                let lam_um = lambda * 1e6;
+                let val_desc = if (eps_xx - eps_zz).abs() <= 1e-6 * eps_xx.abs().max(1.0) {
+                    if let Some(n) = n0 {
+                        format!("n={n:.5}, eps_r={eps_xx:.5}")
+                    } else {
+                        format!("eps_r={eps_xx:.5}")
+                    }
+                } else {
+                    format!("eps_xx={eps_xx:.5}, eps_zz={eps_zz:.5}")
+                };
+                out.push(PermittivityChoice {
+                    region: region.clone(),
+                    material: mat.name.clone(),
+                    model: "optical".into(),
+                    has_both_optical_and_rf: has_both,
+                    summary: format!("optical ({model_tag}) @ lambda={lam_um:.4} um ({val_desc})"),
+                });
+                continue;
+            }
+        }
+        if let Some((re, _)) = mat.complex_microwave_permittivity(freq_hz, temp_k, None, false, euler) {
+            let eps_xx = re[0][0];
+            let eps_zz = re[2][2];
+            let which = mat.dielectric.as_ref().map_or("electrical.permittivity", |d| {
+                if d.eps_clamped.is_some() {
+                    "dielectric.eps_clamped"
+                } else if d.eps_free.is_some() {
+                    "dielectric.eps_free"
+                } else {
+                    "dielectric.eps_r"
+                }
+            });
+            let val_desc = if (eps_xx - eps_zz).abs() <= 1e-6 * eps_xx.abs().max(1.0) {
+                format!("eps_r={eps_xx:.5}")
+            } else {
+                format!("eps_xx={eps_xx:.5}, eps_zz={eps_zz:.5}")
+            };
+            let f_desc = freq_hz.map_or_else(|| "quasi-static".into(), |f| format!("f={f:.4e} Hz"));
+            out.push(PermittivityChoice {
+                region: region.clone(),
+                material: mat.name.clone(),
+                model: "dielectric".into(),
+                has_both_optical_and_rf: has_both,
+                summary: format!("RF/microwave {which} @ {f_desc} ({val_desc})"),
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1949,5 +2471,235 @@ mod tests {
         let an2 = m_sep.aniso.get(&2).expect("sapphire aniso");
         assert_eq!(an2.electrical_conductivity, None);
         assert_eq!(an2.conductivity, None, "sapphire thermal k must not masquerade as sigma in electrostatic");
+    }
+
+    #[test]
+    fn ux_e2_3_library_material_with_inline_overrides_roundtrips_and_preserves_base() {
+        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let lib = Arc::new(femcore::material::Library::load_dir(&lib_dir).expect("load material library"));
+
+        // 1. {"material": "silicon", "loss_tangent": 1e-4} decodes eps_r = 11.45 and eps_r_im = 11.45 * 1e-4
+        let raw_si = json!({
+            "physics": "ems",
+            "order": 2,
+            "study": { "kind": "cavity", "f_search": 5.0e9 },
+            "materials": {
+                "sub": { "material": "silicon", "loss_tangent": 1.0e-4 },
+                "vac": { "material": "lithium_niobate_mgo", "euler_deg": [0.0, 90.0, 0.0], "r33": 15.4e-12 }
+            }
+        });
+        let spec: ProblemSpec = serde_json::from_value(raw_si.clone()).expect("deserialize MaterialAssign::Override");
+        assert!(matches!(spec.materials.get("sub"), Some(MaterialAssign::Override { .. })));
+        let ser = serde_json::to_value(&spec).expect("serialize MaterialAssign::Override");
+        let roundtrip: ProblemSpec = serde_json::from_value(ser).expect("roundtrip MaterialAssign::Override");
+        assert_eq!(spec, roundtrip);
+
+        let ems_props = vec![
+            PropDesc::new("eps_r", "Permittivity", "", PropKind::Tensor, &[], Some(1.0)),
+            PropDesc::new("mu_r", "Permeability", "", PropKind::Tensor, &[], Some(1.0)),
+        ];
+        let mut ctx = Ctx::new(&DummyResolver);
+        ctx.library = Some(lib.clone());
+        ctx.frequency = Some(5.0e9);
+        ctx.wavelength = Some(299_792_458.0 / 5.0e9);
+
+        let m = materials_by_label(&spec, &ctx, &ems_props).expect("decode Override materials");
+        let si_eps = m.get(1, "eps_r").expect("silicon base eps_r preserved");
+        let si_im = m.get(1, "eps_r_im").expect("loss_tangent sets eps_r_im");
+        assert!((si_eps - 11.7).abs() < 1e-6, "expected 11.7, got {si_eps}");
+        assert!((si_im - si_eps * 1.0e-4).abs() < 1e-10, "expected {}, got {si_im}", si_eps * 1e-4);
+
+        let ln_an = m.aniso.get(&2).expect("lithium niobate aniso preserved");
+        assert_eq!(ln_an.euler_deg, [0.0, 90.0, 0.0]);
+        assert!(ln_an.permittivity.is_some(), "permittivity preserved from library");
+        let eo = ln_an.electro_optic.expect("electro_optic preserved and overridden");
+        assert!((eo[2][2] - 15.4e-12).abs() < 1e-18);
+        assert!(eo[0][2] > 0.0, "other crystal EO components (r13) preserved from library");
+
+        // 2. Scalar eps_r override clears library anisotropic crystal permittivity tensor
+        let mut sap_spec = ProblemSpec::new("ems", 2, "cavity");
+        sap_spec.materials.insert(
+            "sub".into(),
+            MaterialAssign::Override {
+                material: "sapphire".into(),
+                euler_deg: None,
+                overrides: [("eps_r".into(), crate::spec::PropValue::Scalar(12.0))].into(),
+            },
+        );
+        let m_sap = materials_by_label(&sap_spec, &ctx, &ems_props).expect("sapphire scalar override");
+        assert!((m_sap.get(1, "eps_r").unwrap() - 12.0).abs() < 1e-12);
+        assert!(m_sap.aniso.get(&1).and_then(|a| a.permittivity.as_ref()).is_none());
+    }
+
+    #[test]
+    fn ax_em_6_optical_only_custom_material_works_at_microwave_while_dual_materials_preserve_microwave_dielectric() {
+        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let base_lib = femcore::material::Library::load_dir(&lib_dir).expect("load material library");
+        let custom_texts = std::collections::BTreeMap::from([(
+            "custom_opt_only".to_string(),
+            r#"
+format = 2
+name = "custom_opt_only"
+[optical]
+model = "constant"
+n = 1.6
+k = 0.02
+reference_temperature = "293.15 K"
+"#
+            .to_string(),
+        )]);
+        let custom_lib = base_lib.with_texts(&custom_texts).expect("add optical-only custom material");
+
+        let ems_props = vec![
+            PropDesc::new("eps_r", "Permittivity", "", PropKind::Tensor, &[], Some(1.0)),
+            PropDesc::new("mu_r", "Permeability", "", PropKind::Tensor, &[], Some(1.0)),
+        ];
+        let mut ctx = Ctx::new(&DummyResolver);
+        ctx.library = Some(Arc::new(custom_lib));
+        ctx.frequency = Some(10.0e9);
+        ctx.wavelength = Some(299_792_458.0 / 10.0e9); // 3 cm >> 300 um
+
+        let mut spec = ProblemSpec::new("ems", 2, "driven");
+        spec.materials.insert("sub".into(), MaterialAssign::Named("custom_opt_only".into()));
+        spec.materials.insert("vac".into(), MaterialAssign::Named("silicon".into()));
+
+        let m = materials_by_label(&spec, &ctx, &ems_props).expect("decode optical-only at microwave");
+        // (1.6 - 0.02i)^2 = (2.56 - 0.0004) - i*(0.064)
+        assert!((m.get(1, "eps_r").unwrap() - (1.6 * 1.6 - 0.02 * 0.02)).abs() < 1e-12);
+        assert!((m.get(1, "eps_r_im").unwrap() - (2.0 * 1.6 * 0.02)).abs() < 1e-12);
+        // silicon still uses microwave [dielectric] (11.7), NOT [optical] (3.48^2 ~ 12.1)
+        assert!((m.get(2, "eps_r").unwrap() - 11.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn e2_tan_delta_aliases_loss_tangent_and_populates_eps_r_im() {
+        let ems_props = vec![
+            PropDesc::new("eps_r", "Permittivity", "", PropKind::Tensor, &[], Some(1.0)),
+            PropDesc::new("eps_r_im", "Imaginary permittivity", "", PropKind::Tensor, &[], Some(0.0)),
+            PropDesc::new("loss_tangent", "Loss tangent", "", PropKind::Tensor, &[], Some(0.0)),
+            PropDesc::new("mu_r", "Permeability", "", PropKind::Tensor, &[], Some(1.0)),
+        ];
+        let mut ctx = Ctx::new(&DummyResolver);
+
+        // 1. Scalar Props map {"eps_r": 3.48, "tan_delta": 0.0037}
+        let mut spec_props = ProblemSpec::new("ems", 2, "driven");
+        spec_props
+            .materials
+            .insert("sub".into(), MaterialAssign::Props([("eps_r".into(), 3.48), ("tan_delta".into(), 0.0037)].into()));
+        let m_props = materials_by_label(&spec_props, &ctx, &ems_props).expect("Props tan_delta");
+        let expected_im = 3.48 * 0.0037;
+        assert!((m_props.get(1, "eps_r_im").unwrap() - expected_im).abs() < 1e-12);
+        assert!((m_props.get(1, "loss_tangent").unwrap() - 0.0037).abs() < 1e-12);
+
+        // 2. PropsTensor scalar {"eps_r": 3.48, "tan_delta": 0.0037}
+        let mut spec_tensor = ProblemSpec::new("ems", 2, "driven");
+        spec_tensor.materials.insert(
+            "sub".into(),
+            MaterialAssign::PropsTensor(
+                [("eps_r".into(), PropValue::Scalar(3.48)), ("tan_delta".into(), PropValue::Scalar(0.0037))].into(),
+            ),
+        );
+        let m_tensor = materials_by_label(&spec_tensor, &ctx, &ems_props).expect("PropsTensor tan_delta");
+        assert!((m_tensor.get(1, "eps_r_im").unwrap() - expected_im).abs() < 1e-12);
+
+        // 3. Negative tan_delta rejected cleanly
+        let mut spec_neg = ProblemSpec::new("ems", 2, "driven");
+        spec_neg
+            .materials
+            .insert("sub".into(), MaterialAssign::Props([("eps_r".into(), 3.48), ("tan_delta".into(), -0.01)].into()));
+        assert!(materials_by_label(&spec_neg, &ctx, &ems_props).is_err());
+
+        // 4. AX-8 + FR-E2-4 check: silica provenance + clamped vs free EO tensor on lithium_niobate_mgo
+        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let lib = femcore::material::Library::load_dir(&lib_dir).expect("load library");
+        ctx.library = Some(Arc::new(lib));
+        ctx.wavelength = Some(1.55e-6);
+        ctx.frequency = Some(299_792_458.0 / 1.55e-6);
+
+        let mut opt_spec = ProblemSpec::new("ems", 2, "modes");
+        opt_spec.materials.insert("sub".into(), MaterialAssign::Named("silica".into()));
+        let choices = describe_permittivity_choices(&opt_spec, &ctx, &ems_props);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].model, "optical");
+        assert!(choices[0].has_both_optical_and_rf);
+        assert!(choices[0].summary.contains("Sellmeier"), "{}", choices[0].summary);
+
+        let mut eo_clamped = ProblemSpec::new("ems", 2, "modes");
+        eo_clamped.materials.insert("sub".into(), MaterialAssign::Named("lithium_niobate_mgo".into()));
+        let m_clamped = materials_by_label(&eo_clamped, &ctx, &ems_props).unwrap();
+        let mut eo_free = eo_clamped.clone();
+        eo_free.params = json!({ "eo_state": "free" });
+        let m_free = materials_by_label(&eo_free, &ctx, &ems_props).unwrap();
+        let r33_clamped = m_clamped.aniso[&1].electro_optic.unwrap()[2][2];
+        let r33_free = m_free.aniso[&1].electro_optic.unwrap()[2][2];
+        assert!(r33_free > r33_clamped, "expected free r33 ({r33_free}) > clamped r33 ({r33_clamped})");
+    }
+
+    #[test]
+    fn ux_e3_2_faraday_rotation_deg_per_cm_converts_to_gyrotropy() {
+        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let lib = Arc::new(femcore::material::Library::load_dir(&lib_dir).expect("load library"));
+        let ems_props = vec![
+            PropDesc::new("eps_r", "Permittivity", "", PropKind::Tensor, &[], Some(1.0)),
+            PropDesc::new("mu_r", "Permeability", "", PropKind::Tensor, &[], Some(1.0)),
+        ];
+        let lam0 = 1.55e-6;
+        let freq = 299_792_458.0 / lam0;
+        let theta_deg_cm = 4500.0;
+        let mut ctx = Ctx::new(&DummyResolver);
+        ctx.library = Some(lib);
+        ctx.frequency = Some(freq);
+        ctx.wavelength = Some(lam0);
+
+        // 1. Scalar inline faraday_rotation_deg_per_cm maps to +z gyrotropy
+        let mut spec_scalar = ProblemSpec::new("ems", 2, "modes");
+        spec_scalar.materials.insert(
+            "sub".into(),
+            MaterialAssign::Props(
+                [("eps_r".into(), 4.84), ("faraday_rotation_deg_per_cm".into(), theta_deg_cm)].into(),
+            ),
+        );
+        let m_scalar = materials_by_label(&spec_scalar, &ctx, &ems_props).expect("decode scalar faraday rotation");
+        let n = 4.84_f64.sqrt();
+        let expected_g = n * lam0 * (theta_deg_cm * std::f64::consts::PI / 180.0 * 100.0) / std::f64::consts::PI;
+        let g_scalar = m_scalar.aniso.get(&1).and_then(|a| a.gyrotropy).expect("scalar gyrotropy set");
+        assert_eq!(g_scalar[0], 0.0);
+        assert_eq!(g_scalar[1], 0.0);
+        assert!((g_scalar[2] - expected_g).abs() < 1e-12);
+
+        // 2. 3-vector Diag([0, theta, 0]) and Override on named material
+        let mut spec_diag = ProblemSpec::new("ems", 2, "modes");
+        spec_diag.materials.insert(
+            "sub".into(),
+            MaterialAssign::Override {
+                material: "silicon".into(),
+                euler_deg: None,
+                overrides: [(
+                    "faraday_rotation_deg_per_cm".into(),
+                    crate::spec::PropValue::Diag([0.0, -theta_deg_cm, 0.0]),
+                )]
+                .into(),
+            },
+        );
+        let m_diag = materials_by_label(&spec_diag, &ctx, &ems_props).expect("decode diag override faraday");
+        let n_si = m_diag.get(1, "eps_r").unwrap().sqrt();
+        let expected_gy = n_si * lam0 * (-theta_deg_cm * 100.0 / 180.0);
+        let g_diag = m_diag.aniso.get(&1).and_then(|a| a.gyrotropy).expect("diag gyrotropy set");
+        assert!((g_diag[1] - expected_gy).abs() < 1e-12);
+
+        // 3. Missing frequency/wavelength returns clear error
+        let no_freq_ctx = Ctx::new(&DummyResolver);
+        assert!(materials_by_label(&spec_scalar, &no_freq_ctx, &ems_props).is_err());
+
+        // 4. Simultaneous faraday_rotation_deg_per_cm and gyrotropy rejected
+        let mut spec_conflict = ProblemSpec::new("ems", 2, "modes");
+        spec_conflict.materials.insert(
+            "sub".into(),
+            MaterialAssign::Props(
+                [("eps_r".into(), 4.84), ("faraday_rotation_deg_per_cm".into(), 100.0), ("gyrotropy".into(), 0.01)]
+                    .into(),
+            ),
+        );
+        assert!(materials_by_label(&spec_conflict, &ctx, &ems_props).is_err());
     }
 }

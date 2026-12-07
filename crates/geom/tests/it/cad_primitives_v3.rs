@@ -26,10 +26,10 @@ fn aniso(factors: [f64; 3], about: [f64; 3]) -> TStep {
 fn contour_mixed_profile_2d_extrude_sweep_loft_fillet_chamfer_offset_and_refusals() {
     // 1. Mixed Line + CCW semicircle Arc stadium: [0,0]->[2,0] + arc centered (2,0.5) -> [2,1] -> [0,1] -> [0,0].
     let segs = vec![
-        ContourSeg::line_role((0.0, 0.0), (2.0, 0.0), "bot"),
-        ContourSeg::arc_role((2.0, 0.0), (2.0, 1.0), (2.0, 0.5), true, "endcap"),
-        ContourSeg::line_role((2.0, 1.0), (0.0, 1.0), "top"),
-        ContourSeg::line_role((0.0, 1.0), (0.0, 0.0), "left"),
+        ContourSeg::line_named((0.0, 0.0), (2.0, 0.0), "bot"),
+        ContourSeg::arc_named((2.0, 0.5), 0.5, -90.0, 180.0, "endcap"),
+        ContourSeg::line_named((2.0, 1.0), (0.0, 1.0), "top"),
+        ContourSeg::line_named((0.0, 1.0), (0.0, 0.0), "left"),
     ];
     let exact_area = 2.0 + 0.5 * PI * 0.25;
 
@@ -48,7 +48,7 @@ fn contour_mixed_profile_2d_extrude_sweep_loft_fillet_chamfer_offset_and_refusal
     let cw_segs = vec![
         ContourSeg::line((0.0, 0.0), (0.0, 1.0)),
         ContourSeg::line((0.0, 1.0), (2.0, 1.0)),
-        ContourSeg::arc((2.0, 1.0), (2.0, 0.0), (2.0, 0.5), false),
+        ContourSeg::arc((2.0, 0.5), 0.5, 90.0, -180.0),
         ContourSeg::line((2.0, 0.0), (0.0, 0.0)),
     ];
     let mut m_cw = Model::new_2d();
@@ -75,12 +75,42 @@ fn contour_mixed_profile_2d_extrude_sweep_loft_fillet_chamfer_offset_and_refusal
     );
     let _ = (ch_st, off_st);
 
+    // 3b. EllArc Contour in 2D, Fillet2d/Chamfer2d/Offset2d, ScaleAniso, Extrude, and Revolve.
+    let ell_segs = vec![
+        ContourSeg::line_named((0.0, 0.0), (2.0, 0.0), "bot"),
+        ContourSeg::ell_arc_named((2.0, 1.0), (1.5, 1.0), 0.0, -90.0, 180.0, "nose"),
+        ContourSeg::line_named((2.0, 2.0), (0.0, 2.0), "top"),
+        ContourSeg::line_named((0.0, 2.0), (0.0, 0.0), "left"),
+    ];
+    let exact_ell_area = 4.0 + 0.5 * PI * 1.5 * 1.0;
+    let mut m_ea = Model::new_2d();
+    let c_ea = m_ea.contour("ell_st", ell_segs.clone());
+    let f_ea = m_ea.fillet_2d("f_ea", c_ea, 0.1, &[0, 3]);
+    let o_ea = m_ea.offset_2d("o_ea", c_ea, 0.1, OffsetJoin::Round);
+    let s_ea = m_ea.scale_aniso("s_ea", c_ea, (2.0, 1.0, 1.0), (0.0, 0.0, 0.0));
+    m_ea.overlay(&[("base", c_ea)]);
+    let ev_ea = m_ea.eval(Tier::Complex).expect("2D EllArc Contour evaluates");
+    ev_ea.complex().check_topo().unwrap();
+    assert!((ev_ea.regions()[0].measure - exact_ell_area).abs() < 1e-10);
+    let mut m_ea_ops = Model::new_2d();
+    let c_ea2 = m_ea_ops.contour("ell_st", ell_segs.clone());
+    let f_ea2 = m_ea_ops.fillet_2d("f_ea", c_ea2, 0.1, &[0, 3]);
+    let ch_ea2 = m_ea_ops.chamfer_2d("ch_ea", f_ea2, 0.1, &[0]);
+    let o_ea2 = m_ea_ops.offset_2d("o_ea", ch_ea2, 0.05, OffsetJoin::Round);
+    let s_ea2 = m_ea_ops.scale_aniso("s_ea", o_ea2, (1.5, 1.0, 1.0), (0.0, 0.0, 0.0));
+    m_ea_ops.overlay(&[("ea_ops", s_ea2)]);
+    let ev_ea_ops =
+        m_ea_ops.eval(Tier::Complex).expect("EllArc + Fillet2d + Chamfer2d + Offset2d + ScaleAniso evaluates");
+    ev_ea_ops.complex().check_topo().unwrap();
+    assert!(ev_ea_ops.regions()[0].measure > exact_ell_area);
+    let _ = (f_ea, o_ea, s_ea);
+
     // 4. Bezier D-profile (Line + QuadBezier + CubicBezier) in 2D, Extrude, Sweep, and Loft.
     let bez_segs = vec![
-        ContourSeg::line_role((0.0, 0.0), (2.0, 0.0), "base"),
-        ContourSeg::quad_role((2.0, 0.0), (3.0, 1.0), (2.0, 2.0), "right_q"),
-        ContourSeg::cubic_role((2.0, 2.0), (1.2, 2.6), (0.6, 2.4), (0.0, 2.0), "top_c"),
-        ContourSeg::line_role((0.0, 2.0), (0.0, 0.0), "left"),
+        ContourSeg::line_named((0.0, 0.0), (2.0, 0.0), "base"),
+        ContourSeg::quad_named((2.0, 0.0), (3.0, 1.0), (2.0, 2.0), "right_q"),
+        ContourSeg::cubic_named((2.0, 2.0), (1.2, 2.6), (0.6, 2.4), (0.0, 2.0), "top_c"),
+        ContourSeg::line_named((0.0, 2.0), (0.0, 0.0), "left"),
     ];
     let mut m_bez = Model::new_2d();
     let bz2 = m_bez.contour("bez", bez_segs.clone());
@@ -363,10 +393,10 @@ fn revolve_partial_and_curved_torus_ellipse_bezier_and_refusals() {
     let bell_c = m_bez_rev.contour(
         "horn",
         vec![
-            ContourSeg::line_role((0.0, 0.0), (1.0, 0.0), "bot"),
-            ContourSeg::cubic_role((1.0, 0.0), (1.2, 0.5), (1.8, 1.0), (2.0, 1.5), "flare"),
-            ContourSeg::line_role((2.0, 1.5), (0.0, 1.5), "top"),
-            ContourSeg::line_role((0.0, 1.5), (0.0, 0.0), "axis"),
+            ContourSeg::line_named((0.0, 0.0), (1.0, 0.0), "bot"),
+            ContourSeg::cubic_named((1.0, 0.0), (1.2, 0.5), (1.8, 1.0), (2.0, 1.5), "flare"),
+            ContourSeg::line_named((2.0, 1.5), (0.0, 1.5), "top"),
+            ContourSeg::line_named((0.0, 1.5), (0.0, 0.0), "axis"),
         ],
     );
     let rev_bez = m_bez_rev.revolve_arc("horn_rev", Axis::Z, bell_c, (0.0, 0.0, 0.0), 180.0);
@@ -509,7 +539,7 @@ fn scale_aniso_supported_shapes_and_unsupported_op_refusals() {
         "c",
         vec![
             ContourSeg::line((0.0, 0.0), (2.0, 0.0)),
-            ContourSeg::arc((2.0, 0.0), (2.0, 2.0), (2.0, 1.0), true),
+            ContourSeg::arc((2.0, 1.0), 1.0, -90.0, 180.0),
             ContourSeg::line((2.0, 2.0), (0.0, 2.0)),
             ContourSeg::line((0.0, 2.0), (0.0, 0.0)),
         ],

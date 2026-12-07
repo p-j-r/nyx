@@ -11,7 +11,10 @@
 
 use crate::ibc::resolve_jj_l_and_ej;
 use crate::Ems;
-use femcore::material::{bcs_surface_impedance, FilmModel, TensorProp};
+use femcore::material::{
+    bcs_surface_impedance, normal_metal_surface_impedance, FilmModel, RoughnessModel, Superconducting, TensorProp,
+    EV_TO_J,
+};
 use femcore::props::{Materials, Periodic, Pml, PmlCoord, PmlDir, PmlProfile, TensorKind};
 use nyx_physics::decode::{
     domain_names_by_label, materials_by_label, resolve_conditions, tls_interfaces_from_spec, Params,
@@ -47,11 +50,38 @@ pub struct BlochBandsSpec {
     pub k_path: Vec<BlochKPoint>,
 }
 
-/// Allowed values for the midplane `symmetry` parameter on `modes`, `cavity`, `bloch`, and `bloch_bands`.
-pub const SYMMETRY_CHOICES: [&str; 9] =
-    ["none", "pec_x", "pmc_x", "pec_z", "pmc_z", "pec_x_pmc_z", "pmc_x_pec_z", "pmc_x_pmc_z", "pec_x_pec_z"];
+/// Allowed values for the midplane `symmetry` parameter on `modes`, `cavity`, `bloch`, `bloch_bands`, and `driven`.
+pub const SYMMETRY_CHOICES: [&str; 27] = [
+    "none",
+    "pec_x",
+    "pmc_x",
+    "pec_y",
+    "pmc_y",
+    "pec_z",
+    "pmc_z",
+    "pec_x_pec_y",
+    "pec_x_pmc_y",
+    "pmc_x_pec_y",
+    "pmc_x_pmc_y",
+    "pec_x_pmc_z",
+    "pmc_x_pec_z",
+    "pmc_x_pmc_z",
+    "pec_x_pec_z",
+    "pec_y_pec_z",
+    "pec_y_pmc_z",
+    "pmc_y_pec_z",
+    "pmc_y_pmc_z",
+    "pec_x_pec_y_pec_z",
+    "pec_x_pec_y_pmc_z",
+    "pec_x_pmc_y_pec_z",
+    "pec_x_pmc_y_pmc_z",
+    "pmc_x_pec_y_pec_z",
+    "pmc_x_pec_y_pmc_z",
+    "pmc_x_pmc_y_pec_z",
+    "pmc_x_pmc_y_pmc_z",
+];
 
-/// Midplane PEC/PMC symmetry condition on exterior facets lying on `x = 0` and/or `z = 0`.
+/// Midplane PEC/PMC symmetry condition on exterior facets lying on `x = 0`, `y = 0`, and/or `z = 0`.
 /// On a quarter mesh `x >= 0, z >= 0`, fundamental `TE0` is `PecXPmcZ` (`pec_x_pmc_z`) and `TM0` is `PmcXPecZ` (`pmc_x_pec_z`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Symmetry {
@@ -59,116 +89,235 @@ pub enum Symmetry {
     None,
     PecX,
     PmcX,
+    PecY,
+    PmcY,
     PecZ,
     PmcZ,
+    PecXPecY,
+    PecXPmcY,
+    PmcXPecY,
+    PmcXPmcY,
     PecXPmcZ,
     PmcXPecZ,
     PmcXPmcZ,
     PecXPecZ,
+    PecYPecZ,
+    PecYPmcZ,
+    PmcYPecZ,
+    PmcYPmcZ,
+    PecXPecYPecZ,
+    PecXPecYPmcZ,
+    PecXPmcYPecZ,
+    PecXPmcYPmcZ,
+    PmcXPecYPecZ,
+    PmcXPecYPmcZ,
+    PmcXPmcYPecZ,
+    PmcXPmcYPmcZ,
 }
 
 impl Symmetry {
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "none" | "" => Ok(Self::None),
-            "pec_x" => Ok(Self::PecX),
-            "pmc_x" => Ok(Self::PmcX),
-            "pec_z" => Ok(Self::PecZ),
-            "pmc_z" => Ok(Self::PmcZ),
-            "pec_x_pmc_z" => Ok(Self::PecXPmcZ),
-            "pmc_x_pec_z" => Ok(Self::PmcXPecZ),
-            "pmc_x_pmc_z" => Ok(Self::PmcXPmcZ),
-            "pec_x_pec_z" => Ok(Self::PecXPecZ),
-            other => Err(format!("unknown symmetry '{other}' (expected one of {SYMMETRY_CHOICES:?})")),
+    /// Constructs a [`Symmetry`] variant from per-axis flags (`Some(true)` = PEC, `Some(false)` = PMC, `None` = inactive).
+    pub const fn from_axes(x: Option<bool>, y: Option<bool>, z: Option<bool>) -> Self {
+        match (x, y, z) {
+            (None, None, None) => Self::None,
+            (Some(true), None, None) => Self::PecX,
+            (Some(false), None, None) => Self::PmcX,
+            (None, Some(true), None) => Self::PecY,
+            (None, Some(false), None) => Self::PmcY,
+            (None, None, Some(true)) => Self::PecZ,
+            (None, None, Some(false)) => Self::PmcZ,
+            (Some(true), Some(true), None) => Self::PecXPecY,
+            (Some(true), Some(false), None) => Self::PecXPmcY,
+            (Some(false), Some(true), None) => Self::PmcXPecY,
+            (Some(false), Some(false), None) => Self::PmcXPmcY,
+            (Some(true), None, Some(false)) => Self::PecXPmcZ,
+            (Some(false), None, Some(true)) => Self::PmcXPecZ,
+            (Some(false), None, Some(false)) => Self::PmcXPmcZ,
+            (Some(true), None, Some(true)) => Self::PecXPecZ,
+            (None, Some(true), Some(true)) => Self::PecYPecZ,
+            (None, Some(true), Some(false)) => Self::PecYPmcZ,
+            (None, Some(false), Some(true)) => Self::PmcYPecZ,
+            (None, Some(false), Some(false)) => Self::PmcYPmcZ,
+            (Some(true), Some(true), Some(true)) => Self::PecXPecYPecZ,
+            (Some(true), Some(true), Some(false)) => Self::PecXPecYPmcZ,
+            (Some(true), Some(false), Some(true)) => Self::PecXPmcYPecZ,
+            (Some(true), Some(false), Some(false)) => Self::PecXPmcYPmcZ,
+            (Some(false), Some(true), Some(true)) => Self::PmcXPecYPecZ,
+            (Some(false), Some(true), Some(false)) => Self::PmcXPecYPmcZ,
+            (Some(false), Some(false), Some(true)) => Self::PmcXPmcYPecZ,
+            (Some(false), Some(false), Some(false)) => Self::PmcXPmcYPmcZ,
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    /// Returns `[x, y, z]` per-axis rules (`Some(true)` = PEC, `Some(false)` = PMC, `None` = inactive).
+    pub const fn axes(self) -> [Option<bool>; 3] {
+        match self {
+            Self::None => [None, None, None],
+            Self::PecX => [Some(true), None, None],
+            Self::PmcX => [Some(false), None, None],
+            Self::PecY => [None, Some(true), None],
+            Self::PmcY => [None, Some(false), None],
+            Self::PecZ => [None, None, Some(true)],
+            Self::PmcZ => [None, None, Some(false)],
+            Self::PecXPecY => [Some(true), Some(true), None],
+            Self::PecXPmcY => [Some(true), Some(false), None],
+            Self::PmcXPecY => [Some(false), Some(true), None],
+            Self::PmcXPmcY => [Some(false), Some(false), None],
+            Self::PecXPmcZ => [Some(true), None, Some(false)],
+            Self::PmcXPecZ => [Some(false), None, Some(true)],
+            Self::PmcXPmcZ => [Some(false), None, Some(false)],
+            Self::PecXPecZ => [Some(true), None, Some(true)],
+            Self::PecYPecZ => [None, Some(true), Some(true)],
+            Self::PecYPmcZ => [None, Some(true), Some(false)],
+            Self::PmcYPecZ => [None, Some(false), Some(true)],
+            Self::PmcYPmcZ => [None, Some(false), Some(false)],
+            Self::PecXPecYPecZ => [Some(true), Some(true), Some(true)],
+            Self::PecXPecYPmcZ => [Some(true), Some(true), Some(false)],
+            Self::PecXPmcYPecZ => [Some(true), Some(false), Some(true)],
+            Self::PecXPmcYPmcZ => [Some(true), Some(false), Some(false)],
+            Self::PmcXPecYPecZ => [Some(false), Some(true), Some(true)],
+            Self::PmcXPecYPmcZ => [Some(false), Some(true), Some(false)],
+            Self::PmcXPmcYPecZ => [Some(false), Some(false), Some(true)],
+            Self::PmcXPmcYPmcZ => [Some(false), Some(false), Some(false)],
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "none" || lower.is_empty() {
+            return Ok(Self::None);
+        }
+        let tokens: Vec<&str> = lower.split('_').collect();
+        if tokens.is_empty() || !tokens.len().is_multiple_of(2) || tokens.len() > 6 {
+            return Err(format!("unknown symmetry '{s}' (expected one of {SYMMETRY_CHOICES:?})"));
+        }
+        let mut axes: [Option<bool>; 3] = [None, None, None];
+        for pair in tokens.as_chunks::<2>().0 {
+            let is_pec = match pair[0] {
+                "pec" | "odd" => true,
+                "pmc" | "even" => false,
+                _ => return Err(format!("unknown symmetry '{s}' (expected one of {SYMMETRY_CHOICES:?})")),
+            };
+            let axis_idx = match pair[1] {
+                "x" => 0,
+                "y" => 1,
+                "z" => 2,
+                _ => return Err(format!("unknown symmetry '{s}' (expected one of {SYMMETRY_CHOICES:?})")),
+            };
+            if axes[axis_idx].is_some() {
+                return Err(format!("duplicate axis '{}' in symmetry '{s}'", pair[1]));
+            }
+            axes[axis_idx] = Some(is_pec);
+        }
+        Ok(Self::from_axes(axes[0], axes[1], axes[2]))
+    }
+
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::PecX => "pec_x",
             Self::PmcX => "pmc_x",
+            Self::PecY => "pec_y",
+            Self::PmcY => "pmc_y",
             Self::PecZ => "pec_z",
             Self::PmcZ => "pmc_z",
+            Self::PecXPecY => "pec_x_pec_y",
+            Self::PecXPmcY => "pec_x_pmc_y",
+            Self::PmcXPecY => "pmc_x_pec_y",
+            Self::PmcXPmcY => "pmc_x_pmc_y",
             Self::PecXPmcZ => "pec_x_pmc_z",
             Self::PmcXPecZ => "pmc_x_pec_z",
             Self::PmcXPmcZ => "pmc_x_pmc_z",
             Self::PecXPecZ => "pec_x_pec_z",
+            Self::PecYPecZ => "pec_y_pec_z",
+            Self::PecYPmcZ => "pec_y_pmc_z",
+            Self::PmcYPecZ => "pmc_y_pec_z",
+            Self::PmcYPmcZ => "pmc_y_pmc_z",
+            Self::PecXPecYPecZ => "pec_x_pec_y_pec_z",
+            Self::PecXPecYPmcZ => "pec_x_pec_y_pmc_z",
+            Self::PecXPmcYPecZ => "pec_x_pmc_y_pec_z",
+            Self::PecXPmcYPmcZ => "pec_x_pmc_y_pmc_z",
+            Self::PmcXPecYPecZ => "pmc_x_pec_y_pec_z",
+            Self::PmcXPecYPmcZ => "pmc_x_pec_y_pmc_z",
+            Self::PmcXPmcYPecZ => "pmc_x_pmc_y_pec_z",
+            Self::PmcXPmcYPmcZ => "pmc_x_pmc_y_pmc_z",
         }
     }
 
     /// `Some(true)` for PEC on `x = 0`, `Some(false)` for PMC on `x = 0`, `None` otherwise.
-    pub fn x_is_pec(self) -> Option<bool> {
-        match self {
-            Self::PecX | Self::PecXPmcZ | Self::PecXPecZ => Some(true),
-            Self::PmcX | Self::PmcXPecZ | Self::PmcXPmcZ => Some(false),
-            Self::None | Self::PecZ | Self::PmcZ => None,
-        }
+    pub const fn x_is_pec(self) -> Option<bool> {
+        self.axes()[0]
+    }
+
+    /// `Some(true)` for PEC on `y = 0`, `Some(false)` for PMC on `y = 0`, `None` otherwise.
+    pub const fn y_is_pec(self) -> Option<bool> {
+        self.axes()[1]
     }
 
     /// `Some(true)` for PEC on `z = 0`, `Some(false)` for PMC on `z = 0`, `None` otherwise.
-    pub fn z_is_pec(self) -> Option<bool> {
-        match self {
-            Self::PecZ | Self::PmcXPecZ | Self::PecXPecZ => Some(true),
-            Self::PmcZ | Self::PecXPmcZ | Self::PmcXPmcZ => Some(false),
-            Self::None | Self::PecX | Self::PmcX => None,
-        }
+    pub const fn z_is_pec(self) -> Option<bool> {
+        self.axes()[2]
+    }
+
+    /// Number of active symmetry planes (0..=3).
+    pub const fn plane_count(self) -> i32 {
+        let [x, y, z] = self.axes();
+        x.is_some() as i32 + y.is_some() as i32 + z.is_some() as i32
+    }
+
+    /// Domain volume / full-structure power multiplier `2^(active symmetry planes)`.
+    pub fn power_factor(self) -> f64 {
+        2f64.powi(self.plane_count())
     }
 }
 
-/// Auto-detects exterior facets lying on `x = 0` (when `|xmin| <= tol` or `|xmax| <= tol`) and/or
-/// `z = 0` (when `|zmin| <= tol` or `|zmax| <= tol`), returning `(sym_pec_facets, sym_pmc_facets)`.
-pub fn symmetry_facet_flags(mesh: &Discretisation, symmetry: Symmetry) -> Result<(Vec<bool>, Vec<bool>), String> {
-    let nf = mesh.n_facets();
+fn symmetry_flags_impl<'a>(
+    nf: usize,
+    dim: usize,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    symmetry: Symmetry,
+    is_exterior: impl Fn(usize) -> bool,
+    facet: impl Fn(usize) -> &'a [u32],
+    point: impl Fn(usize) -> [f64; 3],
+) -> Result<(Vec<bool>, Vec<bool>), String> {
     let mut sym_pec = vec![false; nf];
     let mut sym_pmc = vec![false; nf];
     if symmetry == Symmetry::None {
         return Ok((sym_pec, sym_pmc));
     }
-    let (lo, hi) = mesh.bbox();
-    let extent = (0..mesh.dim).map(|k| hi[k] - lo[k]).fold(0.0, f64::max).max(1e-300);
+    let extent = (0..dim).map(|k| hi[k] - lo[k]).fold(0.0, f64::max).max(1e-300);
     let tol = 1e-6 * extent;
-    let x_idx = 0usize;
-    let z_idx = if mesh.dim == 2 { 1usize } else { 2usize };
-    let x_rule = symmetry.x_is_pec();
-    let z_rule = symmetry.z_is_pec();
-    if x_rule.is_some() && !(lo[x_idx].abs() <= tol || hi[x_idx].abs() <= tol) {
-        return Err(format!(
-            "symmetry '{}' requires an exterior boundary on x = 0 (mesh x spans [{:.3e}, {:.3e}])",
-            symmetry.as_str(),
-            lo[x_idx],
-            hi[x_idx]
-        ));
+    let [x_rule, y_rule, z_rule] = symmetry.axes();
+    if y_rule.is_some() && dim < 3 {
+        return Err(format!("symmetry '{}' includes a y = 0 mirror plane which requires a 3D mesh", symmetry.as_str()));
     }
-    if z_rule.is_some() && !(lo[z_idx].abs() <= tol || hi[z_idx].abs() <= tol) {
-        return Err(format!(
-            "symmetry '{}' requires an exterior boundary on z = 0 (mesh z spans [{:.3e}, {:.3e}])",
-            symmetry.as_str(),
-            lo[z_idx],
-            hi[z_idx]
-        ));
+    let z_idx = if dim == 2 { 1usize } else { 2usize };
+    let rules = [(0usize, 'x', x_rule), (1usize, 'y', y_rule), (z_idx, 'z', z_rule)];
+    for &(coord_idx, axis_name, rule) in &rules {
+        if rule.is_some() && !(lo[coord_idx].abs() <= tol || hi[coord_idx].abs() <= tol) {
+            return Err(format!(
+                "symmetry '{}' requires an exterior boundary on {axis_name} = 0 (mesh {axis_name} spans [{:.3e}, {:.3e}])",
+                symmetry.as_str(),
+                lo[coord_idx],
+                hi[coord_idx]
+            ));
+        }
     }
-    let exterior = mesh.exterior_facets();
     for f in 0..nf {
-        if !exterior[f] {
+        if !is_exterior(f) {
             continue;
         }
-        let fv = mesh.facet(f);
-        if let Some(is_pec) = x_rule {
-            if fv.iter().all(|&v| mesh.point(v as usize)[x_idx].abs() <= tol) {
-                if is_pec {
-                    sym_pec[f] = true;
-                } else {
-                    sym_pmc[f] = true;
-                }
-            }
-        }
-        if let Some(is_pec) = z_rule {
-            if fv.iter().all(|&v| mesh.point(v as usize)[z_idx].abs() <= tol) {
-                if is_pec {
-                    sym_pec[f] = true;
-                } else {
-                    sym_pmc[f] = true;
+        let fv = facet(f);
+        for &(coord_idx, _, rule) in &rules {
+            if let Some(is_pec) = rule {
+                if fv.iter().all(|&v| point(v as usize)[coord_idx].abs() <= tol) {
+                    if is_pec {
+                        sym_pec[f] = true;
+                    } else {
+                        sym_pmc[f] = true;
+                    }
                 }
             }
         }
@@ -176,65 +325,44 @@ pub fn symmetry_facet_flags(mesh: &Discretisation, symmetry: Symmetry) -> Result
     Ok((sym_pec, sym_pmc))
 }
 
-/// Auto-detects exterior facets lying on `x = 0` and/or `z = 0` on a native [`MixedDiscretisation`].
+/// Auto-detects exterior facets lying on `x = 0`, `y = 0`, and/or `z = 0`, returning `(sym_pec_facets, sym_pmc_facets)`.
+pub fn symmetry_facet_flags(mesh: &Discretisation, symmetry: Symmetry) -> Result<(Vec<bool>, Vec<bool>), String> {
+    let (lo, hi) = mesh.bbox();
+    let exterior = mesh.exterior_facets();
+    symmetry_flags_impl(
+        mesh.n_facets(),
+        mesh.dim,
+        lo,
+        hi,
+        symmetry,
+        |f| exterior[f],
+        |f| mesh.facet(f),
+        |v| {
+            let p = mesh.point(v);
+            [p[0], p[1], p.get(2).copied().unwrap_or(0.0)]
+        },
+    )
+}
+
+/// Auto-detects exterior facets lying on `x = 0`, `y = 0`, and/or `z = 0` on a native [`MixedDiscretisation`].
 pub fn symmetry_facet_flags_mixed(
     mesh: &MixedDiscretisation,
     symmetry: Symmetry,
 ) -> Result<(Vec<bool>, Vec<bool>), String> {
-    let nf = mesh.n_facets();
-    let mut sym_pec = vec![false; nf];
-    let mut sym_pmc = vec![false; nf];
-    if symmetry == Symmetry::None {
-        return Ok((sym_pec, sym_pmc));
-    }
     let (lo, hi) = mesh.bbox();
-    let extent = (0..mesh.dim).map(|k| hi[k] - lo[k]).fold(0.0, f64::max).max(1e-300);
-    let tol = 1e-6 * extent;
-    let x_idx = 0usize;
-    let z_idx = if mesh.dim == 2 { 1usize } else { 2usize };
-    let x_rule = symmetry.x_is_pec();
-    let z_rule = symmetry.z_is_pec();
-    if x_rule.is_some() && !(lo[x_idx].abs() <= tol || hi[x_idx].abs() <= tol) {
-        return Err(format!(
-            "symmetry '{}' requires an exterior boundary on x = 0 (mesh x spans [{:.3e}, {:.3e}])",
-            symmetry.as_str(),
-            lo[x_idx],
-            hi[x_idx]
-        ));
-    }
-    if z_rule.is_some() && !(lo[z_idx].abs() <= tol || hi[z_idx].abs() <= tol) {
-        return Err(format!(
-            "symmetry '{}' requires an exterior boundary on z = 0 (mesh z spans [{:.3e}, {:.3e}])",
-            symmetry.as_str(),
-            lo[z_idx],
-            hi[z_idx]
-        ));
-    }
-    for f in 0..nf {
-        if !mesh.exterior_facets[f] {
-            continue;
-        }
-        let fv = mesh.facet(f);
-        if let Some(is_pec) = x_rule {
-            if fv.iter().all(|&v| mesh.point(v as usize)[x_idx].abs() <= tol) {
-                if is_pec {
-                    sym_pec[f] = true;
-                } else {
-                    sym_pmc[f] = true;
-                }
-            }
-        }
-        if let Some(is_pec) = z_rule {
-            if fv.iter().all(|&v| mesh.point(v as usize)[z_idx].abs() <= tol) {
-                if is_pec {
-                    sym_pec[f] = true;
-                } else {
-                    sym_pmc[f] = true;
-                }
-            }
-        }
-    }
-    Ok((sym_pec, sym_pmc))
+    symmetry_flags_impl(
+        mesh.n_facets(),
+        mesh.dim,
+        lo,
+        hi,
+        symmetry,
+        |f| mesh.exterior_facets[f],
+        |f| mesh.facet(f),
+        |v| {
+            let p = mesh.point(v);
+            [p[0], p[1], p.get(2).copied().unwrap_or(0.0)]
+        },
+    )
 }
 
 /// Collects PEC boundary edge indices `be` and vertex indices `bn` for a 2D mesh, honoring explicit `pec`
@@ -369,7 +497,7 @@ impl Study {
 }
 
 /// Allowed values for `surface_impedance` `ibc_mode`.
-pub const IBC_MODE_CHOICES: [&str; 3] = ["direct", "perturbative", "auto"];
+pub const IBC_MODE_CHOICES: [&str; 4] = ["direct", "perturbative", "auto", "perturbative_q"];
 
 /// Allowed values for `Study::Driven` `solver`.
 pub const DRIVEN_SOLVER_CHOICES: [&str; 6] = ["auto", "direct", "lblt", "blr", "mixed", "ams_fgmres"];
@@ -468,6 +596,20 @@ pub struct SurfaceImpedanceBc {
     pub sigma: Option<f64>,
     /// Relative permeability `mu_r > 0` paired with bulk `sigma` (defaults to `1.0`).
     pub mu_r: f64,
+    /// Surface roughness model name (`""` = infer, `"none"`, `"hammerstad"`, or `"huray"`).
+    pub roughness_model: String,
+    /// Hammerstad-Jensen RMS roughness height `R_q` (m).
+    pub roughness_rq: f64,
+    /// Huray snowball nodule sphere radius `a` (m).
+    pub huray_radius: f64,
+    /// Huray snowball area ratio `N * 4 pi a^2 / A_flat`.
+    pub huray_ratio: f64,
+    /// PCB copper foil preset flag.
+    pub copper_foil: bool,
+    /// Optional BCS superconducting model for self-consistent frequency/temperature evaluation.
+    pub bcs: Option<Superconducting>,
+    /// True when the caller explicitly fixed `f_ref > 0.0` (suppressing frequency tracking).
+    pub f_ref_fixed: bool,
 }
 
 impl Default for SurfaceImpedanceBc {
@@ -485,6 +627,13 @@ impl Default for SurfaceImpedanceBc {
             ibc_mode: "direct".into(),
             sigma: None,
             mu_r: 1.0,
+            roughness_model: String::new(),
+            roughness_rq: 0.0,
+            huray_radius: 0.0,
+            huray_ratio: 0.0,
+            copper_foil: false,
+            bcs: None,
+            f_ref_fixed: false,
         }
     }
 }
@@ -496,28 +645,70 @@ impl SurfaceImpedanceBc {
         self.sigma.is_some_and(|s| s > 0.0)
     }
 
-    /// True when surface resistance dissipates electromagnetic power (`!lossless` with `R_s > 0` or `sigma > 0`).
+    /// True when surface impedance is evaluated dynamically from bulk `sigma` or BCS `bcs` parameters.
+    #[inline]
+    pub fn is_dispersive_eval(&self) -> bool {
+        self.is_conductivity_driven() || self.bcs.is_some()
+    }
+
+    /// Returns the parsed conductor surface roughness model (honoring nonzero inline roughness fields
+    /// or `copper_foil` when `roughness_model` is empty, while `"none"` forces smooth `None`).
+    #[inline]
+    pub fn roughness(&self) -> RoughnessModel {
+        let model = self.roughness_model.trim().to_ascii_lowercase();
+        if model.is_empty() {
+            if self.roughness_rq > 0.0 {
+                return RoughnessModel::Hammerstad { rq_m: self.roughness_rq };
+            }
+            if self.huray_radius > 0.0 && self.huray_ratio > 0.0 {
+                return RoughnessModel::Huray { radius_m: self.huray_radius, ratio: self.huray_ratio };
+            }
+            if self.copper_foil {
+                return RoughnessModel::Hammerstad { rq_m: 1.0e-6 };
+            }
+            return RoughnessModel::None;
+        }
+        RoughnessModel::from_params(&model, self.roughness_rq, self.huray_radius, self.huray_ratio)
+            .unwrap_or(RoughnessModel::None)
+    }
+
+    /// True when surface resistance dissipates electromagnetic power (`!lossless` with `R_s > 0` or dispersive model).
     #[inline]
     pub fn is_lossy(&self) -> bool {
-        !self.lossless && (self.r_s > 0.0 || self.is_conductivity_driven())
+        !self.lossless && (self.r_s > 0.0 || self.is_dispersive_eval())
     }
 
     /// Evaluates `(R_s, L_k_sq)` at `study_freq_hz` (Hz), honoring `self.f_ref` when `self.f_ref > 0.0`
-    /// and computing normal-metal `Z_s(omega) = (1 + i) sqrt(omega * mu_0 * mu_r / (2 * sigma))` when `sigma > 0`.
+    /// and computing normal-metal `Z_s(omega) = (1 + i) sqrt(omega * mu_0 * mu_r / (2 * sigma))` with roughness
+    /// or arbitrary-purity BCS `Z_s(omega, T)` when active.
     #[inline]
     pub fn eval_zs_at(&self, study_freq_hz: f64) -> (f64, f64) {
+        let f_eval = if self.f_ref > 0.0 { self.f_ref } else { study_freq_hz };
         if let Some(sigma) = self.sigma.filter(|&s| s > 0.0) {
-            let f_eval = if self.f_ref > 0.0 { self.f_ref } else { study_freq_hz };
-            let omega = 2.0 * std::f64::consts::PI * f_eval;
-            if omega > 0.0 {
-                let mu0 = 4.0e-7 * std::f64::consts::PI;
-                let r_s = (omega * mu0 * self.mu_r.max(1e-300) / (2.0 * sigma)).sqrt();
-                let l_k_sq = r_s / omega;
+            if f_eval > 0.0 {
+                let (r_s, l_k_sq) =
+                    normal_metal_surface_impedance(sigma, self.mu_r.max(1e-300), f_eval, self.roughness());
                 return (if self.lossless { 0.0 } else { r_s }, l_k_sq);
+            }
+        }
+        if let Some(ref sc) = self.bcs {
+            if f_eval > 0.0 {
+                let fm = FilmModel::parse(&self.film_model).unwrap_or(FilmModel::TwoSided);
+                if let Ok(ev) = bcs_surface_impedance(sc, f_eval, self.temperature, self.thickness, fm) {
+                    return (if self.lossless { 0.0 } else { ev.r_s }, ev.l_k_sq);
+                }
             }
         }
         (if self.lossless { 0.0 } else { self.r_s }, self.l_k_sq)
     }
+}
+
+/// 2D cylindrical asymptotic outer boundary condition (`du/dn + (1/(2r)) u = 0`) for waveguide `modes` (`PCB-A-4`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenBc {
+    pub labels: Vec<i32>,
+    pub origin: Option<[f64; 3]>,
+    pub eps_ext: f64,
 }
 
 /// Lumped Josephson junction / nonlinear port boundary condition (`cavity` and `driven` studies).
@@ -558,6 +749,46 @@ pub struct WavePortBc {
     pub tem: bool,
 }
 
+/// Connection topology of a lumped passive RLC sheet element.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LumpedElementTopology {
+    #[default]
+    Parallel,
+    Series,
+}
+
+/// Passive lumped RLC sheet boundary condition (`cavity` and `driven` studies, `PCBD-7`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LumpedElementBc {
+    pub labels: Vec<i32>,
+    pub name: String,
+    /// Resistance in Ohms (`0.0` means absent/not connected: open in parallel, short in series).
+    pub r_ohm: f64,
+    /// Inductance in Henries (`0.0` means absent).
+    pub l_h: f64,
+    /// Capacitance in Farads (`0.0` means absent).
+    pub c_f: f64,
+    pub topology: LumpedElementTopology,
+    pub direction: [f64; 3],
+    pub mode: String,
+}
+
+impl LumpedElementBc {
+    /// True when the passive element has a finite dissipative resistance.
+    pub fn has_loss(&self) -> bool {
+        self.r_ohm > 0.0
+    }
+}
+
+/// Optional Thevenin / Norton source excitation attached to a [`LumpedPortBc`] (`PCBD-8`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LumpedPortSource {
+    /// Complex open-circuit voltage phasor `[V_re, V_im]` (Volts).
+    pub v_source: [f64; 2],
+    /// Optional internal source impedance in Ohms (`None` uses the port `z0`; `Some(0.0)` is an ideal voltage source).
+    pub z_source: Option<f64>,
+}
+
 /// Zero-thickness 2D material sheet boundary/interface condition (`"sheet_2d"`, ADR 137).
 ///
 /// Assembles the penetrable tangential surface conductivity jump form
@@ -587,6 +818,11 @@ impl Sheet2dBc {
     /// Whether this 2D sheet has a non-symmetric conductivity tensor ($\sigma_{uv} \neq \sigma_{vu}$, e.g. Hall bias $B_0 \neq 0$).
     pub fn is_non_symmetric(&self) -> bool {
         self.inline_sigma_uv.is_none() && self.sheet.is_non_symmetric()
+    }
+
+    /// Whether this 2D sheet's conductivity tensor varies with frequency $\omega$.
+    pub fn is_frequency_dependent(&self) -> bool {
+        self.inline_sigma_uv.is_none() && self.sheet.is_frequency_dependent()
     }
 
     /// True when the Hermitian part $\frac{1}{2}(\boldsymbol{\sigma}_{2\text{D}} + \boldsymbol{\sigma}_{2\text{D}}^H)$ is non-zero
@@ -684,7 +920,11 @@ impl ThermoOpticDomain {
     /// Evaluates global-frame `(eps_re, eps_im_loss)` at `temp_k` (K).
     pub fn eval_at(&self, temp_k: f64) -> Result<Option<(femcore::material::M3, femcore::material::M3)>, String> {
         let tk = Some(temp_k);
-        if let (Some(_), Some(lam)) = (&self.spec.optical, self.wavelength_m.filter(|&l| l <= 3e-4)) {
+        let has_em_section = self.spec.dielectric.is_some()
+            || self.spec.electrical.permittivity.is_some()
+            || self.spec.electrical.conductivity.is_some();
+        if let (Some(_), Some(lam)) = (&self.spec.optical, self.wavelength_m.filter(|&l| l <= 3e-4 || !has_em_section))
+        {
             let eps_g = self.spec.optical_permittivity(lam, tk, self.euler_deg).map_err(|e| e.to_string())?;
             let re = [
                 [eps_g[0][0].re, eps_g[0][1].re, eps_g[0][2].re],
@@ -758,10 +998,18 @@ pub struct Problem {
     pub pec: Vec<i32>,
     /// superconducting / resistive surface-impedance boundary conditions
     pub surface_impedance: Vec<SurfaceImpedanceBc>,
+    /// 2D cylindrical asymptotic open boundary conditions (waveguide `modes`)
+    pub open: Vec<OpenBc>,
     /// lumped Josephson junction boundary conditions (cavity / driven study)
     pub lumped_jj: Vec<LumpedJjBc>,
     /// lumped port boundary conditions (cavity / driven study)
     pub lumped_ports: Vec<LumpedPortBc>,
+    /// passive lumped RLC sheet elements (cavity / driven study)
+    pub lumped_elements: Vec<LumpedElementBc>,
+    /// optional Thevenin / Norton source excitations keyed by lumped port name
+    pub lumped_port_sources: BTreeMap<String, LumpedPortSource>,
+    /// first-order Silver-Müller radiation absorbing boundary face labels
+    pub radiation: Vec<i32>,
     /// waveguide port boundary conditions (driven / eme study)
     pub waveports: Vec<WavePortBc>,
     /// zero-thickness 2D material sheet boundary/interface conditions
@@ -819,8 +1067,20 @@ pub struct Problem {
     pub cavity_solver: String,
     /// whether 3D `cavity` excludes near-zero static modes (`f < 1e-6 * f_search`, `P3-2`)
     pub cavity_exclude_static: bool,
+    /// whether 3D `cavity` omits imaginary damping in Stage 1/2 to solve real symmetric and computes Q perturbatively in Stage 3 (`UX-K1`)
+    pub perturbative_q: bool,
     /// whether `axisymmetric_modes` returns an empty result with warning instead of an error when no mode converges (`P2-1`)
     pub axisym_allow_empty: bool,
+    /// active permittivity model provenance per library-backed region (`AX-8`)
+    pub permittivity_provenance: Vec<nyx_physics::PermittivityChoice>,
+    /// optional cylindrical waveguide bend radius in metres along `+x` for conformal bent-mode solving (`Study::Modes`, `C1-1`)
+    pub bend_radius: Option<f64>,
+    /// optional domain labels filtering 2D waveguide modes by confinement fraction (`Study::Modes`, `UX-E2-1`)
+    pub guided_domains: Vec<i32>,
+    /// minimum electric-energy fraction in `guided_domains` when filtering 2D waveguide modes (`Study::Modes`, `UX-E2-1`)
+    pub min_fraction: f64,
+    /// sort 2D waveguide modes by descending `Re(n_eff)` and annotate `mode class N` (`Study::Modes`, `UX-E2-1`)
+    pub sort_by_neff: bool,
 }
 
 impl Problem {
@@ -833,8 +1093,12 @@ impl Problem {
             pmc: vec![],
             pec: vec![],
             surface_impedance: vec![],
+            open: vec![],
             lumped_jj: vec![],
             lumped_ports: vec![],
+            lumped_elements: vec![],
+            lumped_port_sources: BTreeMap::new(),
+            radiation: vec![],
             waveports: vec![],
             sheet_2d: vec![],
             imported_potential: None,
@@ -863,7 +1127,13 @@ impl Problem {
             compute_cell_fields: true,
             cavity_solver: "auto".into(),
             cavity_exclude_static: false,
+            perturbative_q: false,
             axisym_allow_empty: false,
+            permittivity_provenance: vec![],
+            bend_radius: None,
+            guided_domains: vec![],
+            min_fraction: 0.0,
+            sort_by_neff: false,
         }
     }
 
@@ -873,20 +1143,24 @@ impl Problem {
         self
     }
 
-    /// True when physical dielectric, surface-impedance, or 2D sheet electromagnetic dissipation is active.
+    /// True when physical dielectric, surface-impedance, 2D sheet, resistive lumped-element, or radiation dissipation is active.
     pub fn has_loss(&self) -> bool {
         let f_ref = self.study.reference_freq();
         self.materials.has_complex_permittivity()
             || self.surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy)
             || self.thermo_optic_domains.values().any(ThermoOpticDomain::has_loss)
             || self.sheet_2d.iter().any(|s| s.has_loss(f_ref))
+            || self.lumped_elements.iter().any(LumpedElementBc::has_loss)
+            || !self.radiation.is_empty()
     }
 
-    /// Returns a 1-step fixed-point modal frequency `f_mode` (Hz) when at least one dynamic
-    /// conductivity-driven (`sigma`, `f_ref <= 0`) `surface_impedance` BC is active and the physical
+    /// Returns a fixed-point modal frequency `f_mode` (Hz) when at least one dynamic dispersive
+    /// (`sigma` or BCS `[superconducting]` with `f_ref <= 0`) `surface_impedance` BC is active and the physical
     /// eigenmode nearest `f_eval` shifted by more than `1e-4` relative to `f_eval`.
     pub fn fixed_point_ibc_freq(&self, f_eval: f64, freqs_hz: impl IntoIterator<Item = f64>) -> Option<f64> {
-        if f_eval <= 0.0 || !self.surface_impedance.iter().any(|b| b.is_conductivity_driven() && b.f_ref <= 0.0) {
+        if f_eval <= 0.0
+            || !self.surface_impedance.iter().any(|b| b.is_dispersive_eval() && !b.f_ref_fixed && b.f_ref <= 0.0)
+        {
             return None;
         }
         let best = freqs_hz
@@ -1191,7 +1465,7 @@ impl Problem {
     /// Populates domain-aware cross-mesh `cell_temperatures` and quadratic `imported_potential` from
     /// `ctx.transferred_inputs` when the exporting physics was solved on a different mesh (`ADR 135`).
     /// When `ctx.transferred_inputs` is empty or `is_same_mesh(mesh)` is true, this is a zero-cost no-op.
-    pub(crate) fn apply_transferred_inputs(&mut self, mesh: &nyx_physics::Mesh, ctx: &Ctx) -> Result<(), Error> {
+    pub fn apply_transferred_inputs(&mut self, mesh: &nyx_physics::Mesh, ctx: &Ctx) -> Result<(), Error> {
         fn with_transferred_source<R>(
             tf: &nyx_physics::TransferredField,
             ncomp: usize,
@@ -1642,6 +1916,14 @@ impl Problem {
                 return Err("the study's minimum frequency is NaN or infinite".into());
             }
         }
+        if let Some(br) = self.bend_radius {
+            if !br.is_finite() || br == 0.0 {
+                return Err("modes: bend_radius must be a non-zero finite number".into());
+            }
+        }
+        if !self.min_fraction.is_finite() {
+            return Err("modes: min_fraction must be finite".into());
+        }
         for ibc in &self.surface_impedance {
             for (k, v) in [
                 ("L_k_sq", ibc.l_k_sq),
@@ -1650,6 +1932,9 @@ impl Problem {
                 ("thickness", ibc.thickness),
                 ("temperature", ibc.temperature),
                 ("f_ref", ibc.f_ref),
+                ("roughness_rq", ibc.roughness_rq),
+                ("huray_radius", ibc.huray_radius),
+                ("huray_ratio", ibc.huray_ratio),
             ] {
                 if !v.is_finite() {
                     return Err(format!("surface_impedance parameter '{k}' is {v}: it must be a finite number"));
@@ -1659,6 +1944,37 @@ impl Problem {
                 if !s.is_finite() {
                     return Err(format!("surface_impedance parameter 'sigma' is {s}: it must be a finite number"));
                 }
+            }
+            if let Some(ref sc) = ibc.bcs {
+                for (k, v) in [
+                    ("tc", Some(sc.tc)),
+                    ("gap_0", sc.gap_0),
+                    ("lambda_l", sc.lambda_l),
+                    ("xi_0", sc.xi_0),
+                    ("mean_free_path", sc.mean_free_path),
+                    ("sigma_n", sc.sigma_n),
+                    ("dynes_gamma", sc.dynes_gamma),
+                    ("r_res", sc.r_res),
+                    ("x_qp_floor", sc.x_qp_floor),
+                ] {
+                    if let Some(x) = v {
+                        if !x.is_finite() {
+                            return Err(format!(
+                                "surface_impedance BCS parameter '{k}' is {x}: it must be a finite number"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for op in &self.open {
+            if let Some(o) = op.origin {
+                if o.iter().any(|x| !x.is_finite()) {
+                    return Err("open boundary 'origin' contains NaN or infinity".into());
+                }
+            }
+            if !op.eps_ext.is_finite() {
+                return Err(format!("open boundary parameter 'eps_ext' is {}: it must be a finite number", op.eps_ext));
             }
         }
         for jj in &self.lumped_jj {
@@ -1751,11 +2067,20 @@ impl Problem {
                         }
                     }
                 }
-                femcore::material::Sheet2dModel::Anisotropic { sigma_uu_0, sigma_vv_0, poles_u, poles_v, .. } => {
+                femcore::material::Sheet2dModel::Anisotropic {
+                    sigma_uu_0,
+                    sigma_vv_0,
+                    sigma_xy_0,
+                    poles_u,
+                    poles_v,
+                    ..
+                } => {
                     if !sigma_uu_0[0].is_finite()
                         || !sigma_uu_0[1].is_finite()
                         || !sigma_vv_0[0].is_finite()
                         || !sigma_vv_0[1].is_finite()
+                        || !sigma_xy_0[0].is_finite()
+                        || !sigma_xy_0[1].is_finite()
                     {
                         return Err("sheet_2d baseline conductivity contains NaN or infinity".into());
                     }
@@ -1771,6 +2096,8 @@ impl Problem {
                     sigma_uu_im,
                     sigma_vv_re,
                     sigma_vv_im,
+                    sigma_xy_re,
+                    sigma_xy_im,
                     ..
                 } => {
                     if omega.iter().any(|v| !v.is_finite())
@@ -1778,6 +2105,8 @@ impl Problem {
                         || sigma_uu_im.iter().any(|v| !v.is_finite())
                         || sigma_vv_re.iter().any(|v| !v.is_finite())
                         || sigma_vv_im.iter().any(|v| !v.is_finite())
+                        || sigma_xy_re.iter().any(|v| !v.is_finite())
+                        || sigma_xy_im.iter().any(|v| !v.is_finite())
                     {
                         return Err("sheet_2d tabulated data contains NaN or infinity".into());
                     }
@@ -1920,6 +2249,26 @@ fn normal_conductor_from_inline_spec<'a>(
             Some(_) => Err(Error::invalid(format!("surface_impedance ('{mat_key}'): '{prop_name}' must be a scalar"))),
         }
     };
+    let read_tensor_props =
+        |map: &std::collections::BTreeMap<String, PropValue>| -> Result<(Option<f64>, Option<f64>), Error> {
+            let sig = read_scalar(map.get("sigma").or_else(|| map.get("sigma_dc")), "sigma")?;
+            if let Some(s) = sig {
+                if !s.is_finite() || s <= 0.0 {
+                    return Err(Error::invalid(format!(
+                        "surface_impedance ('{mat_key}'): bulk conductivity must be positive (got {s})"
+                    )));
+                }
+            }
+            let mu = read_scalar(map.get("mu_r"), "mu_r")?;
+            if let Some(m) = mu {
+                if !m.is_finite() || m <= 0.0 {
+                    return Err(Error::invalid(format!(
+                        "surface_impedance ('{mat_key}'): mu_r must be positive (got {m})"
+                    )));
+                }
+            }
+            Ok((sig, mu))
+        };
     match a {
         MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. } => Ok((None, None, Some(n.as_str()))),
         MaterialAssign::Props(map) => {
@@ -1942,23 +2291,68 @@ fn normal_conductor_from_inline_spec<'a>(
             Ok((sig, mu, None))
         }
         MaterialAssign::PropsTensor(map) => {
-            let sig = read_scalar(map.get("sigma").or_else(|| map.get("sigma_dc")), "sigma")?;
-            if let Some(s) = sig {
-                if !s.is_finite() || s <= 0.0 {
-                    return Err(Error::invalid(format!(
-                        "surface_impedance ('{mat_key}'): bulk conductivity must be positive (got {s})"
-                    )));
-                }
-            }
-            let mu = read_scalar(map.get("mu_r"), "mu_r")?;
-            if let Some(m) = mu {
-                if !m.is_finite() || m <= 0.0 {
-                    return Err(Error::invalid(format!(
-                        "surface_impedance ('{mat_key}'): mu_r must be positive (got {m})"
-                    )));
-                }
-            }
+            let (sig, mu) = read_tensor_props(map)?;
             Ok((sig, mu, None))
+        }
+        MaterialAssign::Override { material, overrides, .. } => {
+            let (sig, mu) = read_tensor_props(overrides)?;
+            Ok((sig, mu, Some(material.as_str())))
+        }
+    }
+}
+
+fn superconducting_from_inline_spec(
+    assign: Option<&MaterialAssign>,
+    mat_key: &str,
+) -> Result<Option<Superconducting>, Error> {
+    let Some(a) = assign else {
+        return Ok(None);
+    };
+    let read_from_scalars = |get: &dyn Fn(&str) -> Option<f64>| -> Result<Option<Superconducting>, Error> {
+        let tc_opt = get("tc");
+        let gap_ev = get("gap_0_eV");
+        let gap_j = get("gap_0");
+        let lambda_l = get("lambda_l").or_else(|| get("lambda_L"));
+        let xi_0 = get("xi_0");
+        let ell = get("mean_free_path");
+        let sigma_n = get("sigma_n");
+        let dynes_ev = get("dynes_gamma_eV");
+        let dynes_j = get("dynes_gamma");
+        let r_res = get("r_res");
+        let x_qp = get("x_qp_floor");
+        let any_sc = [tc_opt, gap_ev, gap_j, lambda_l, xi_0, ell, sigma_n, dynes_ev, dynes_j, r_res, x_qp]
+            .iter()
+            .any(Option::is_some);
+        if !any_sc {
+            return Ok(None);
+        }
+        let tc = tc_opt.ok_or_else(|| {
+            Error::invalid(format!("surface_impedance ('{mat_key}'): inline BCS material requires positive 'tc'"))
+        })?;
+        if !tc.is_finite() || tc <= 0.0 {
+            return Err(Error::invalid(format!("surface_impedance ('{mat_key}'): tc must be positive (got {tc})")));
+        }
+        Ok(Some(Superconducting {
+            tc,
+            gap_0: gap_ev.map(|v| v * EV_TO_J).or(gap_j),
+            lambda_l,
+            xi_0,
+            mean_free_path: ell,
+            sigma_n,
+            dynes_gamma: dynes_ev.map(|v| v * EV_TO_J).or(dynes_j),
+            r_res,
+            x_qp_floor: x_qp,
+            ..Default::default()
+        }))
+    };
+    match a {
+        MaterialAssign::Named(_) | MaterialAssign::Oriented { .. } => Ok(None),
+        MaterialAssign::Props(map) => read_from_scalars(&|k| map.get(k).copied()),
+        MaterialAssign::PropsTensor(map) | MaterialAssign::Override { overrides: map, .. } => {
+            read_from_scalars(&|k| match map.get(k) {
+                Some(&PropValue::Scalar(x)) => Some(x),
+                _ => None,
+            })
         }
     }
 }
@@ -1969,6 +2363,25 @@ fn pml_dir(text: &str) -> PmlDir {
         "minus" => PmlDir::Minus,
         _ => PmlDir::Off,
     }
+}
+
+fn decode_gap_dir_and_mode(kind: &str, name: &str, p: &Params<'_>) -> Result<([f64; 3], String), Error> {
+    let dir_vec = p.vector("direction")?;
+    if dir_vec.len() != 3 {
+        return Err(Error::invalid(format!("{kind} '{name}': direction must have 3 components")));
+    }
+    let dnorm = (dir_vec[0] * dir_vec[0] + dir_vec[1] * dir_vec[1] + dir_vec[2] * dir_vec[2]).sqrt();
+    if !(dnorm > 0.0 && dnorm.is_finite()) {
+        return Err(Error::invalid(format!("{kind} '{name}': direction vector must be non-zero")));
+    }
+    let direction = [dir_vec[0] / dnorm, dir_vec[1] / dnorm, dir_vec[2] / dnorm];
+    let mode = p.text("mode")?;
+    if mode != "single" && mode != "cpw_even" {
+        return Err(Error::invalid(format!(
+            "{kind} '{name}': unknown mode '{mode}' (expected 'single' or 'cpw_even')"
+        )));
+    }
+    Ok((direction, mode))
 }
 
 /// Reads the envelope. The structural checks against the descriptors (`validate_spec`) are the engine's job; this resolves names and
@@ -2313,6 +2726,10 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     freqs_hz: fs,
                 });
             }
+            if cfg.geom_feature_list.is_none() && ctx.geom_feature_list.as_ref().is_some_and(|g| !g.features.is_empty())
+            {
+                cfg.geom_feature_list = ctx.geom_feature_list.clone();
+            }
             cfg.check_finite().map_err(Error::invalid)?;
             Study::Fdtd(Box::new(cfg))
         }
@@ -2347,6 +2764,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         "auto".into()
     };
     let cavity_exclude_static = if sd.kind == "cavity" { sp.boolean("exclude_static")? } else { false };
+    let perturbative_q = if sd.kind == "cavity" {
+        sp.boolean("perturbative_q")?
+            || spec.params.get("perturbative_q").and_then(serde_json::Value::as_bool).unwrap_or(false)
+    } else {
+        false
+    };
     let axisym_allow_empty = if sd.kind == "axisymmetric_modes" { sp.boolean("allow_empty")? } else { false };
 
     let cavity_f_min = if sd.kind == "cavity" {
@@ -2361,17 +2784,20 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         None
     };
 
-    let dispersive_qnm = if sd.kind == "cavity" && sp.boolean("dispersive")? {
+    let dispersive_qnm = if matches!(sd.kind.as_str(), "cavity" | "axisymmetric_modes") && sp.boolean("dispersive")? {
+        let sk = &sd.kind;
         let radius_frac = sp.number("qnm_radius_frac")?;
         if !(radius_frac > 0.0 && radius_frac < 0.95 && radius_frac.is_finite()) {
             return Err(Error::invalid(format!(
-                "cavity study requires qnm_radius_frac in (0, 0.95) (got {radius_frac})"
+                "{sk} study requires qnm_radius_frac in (0, 0.95) (got {radius_frac})"
             )));
         }
         let probe = match sp.optional_numbers("qnm_probe")? {
             Some(v) => {
                 if v.len() != 3 || v.iter().any(|x| !x.is_finite()) {
-                    return Err(Error::invalid("cavity study 'qnm_probe' must have 3 finite coordinates (x, y, z)"));
+                    return Err(Error::invalid(format!(
+                        "{sk} study 'qnm_probe' must have 3 finite coordinates (x, y, z)"
+                    )));
                 }
                 Some([v[0], v[1], v[2]])
             }
@@ -2380,11 +2806,13 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         let dipole = match sp.optional_numbers("qnm_dipole")? {
             Some(v) => {
                 if v.len() != 3 || v.iter().any(|x| !x.is_finite()) {
-                    return Err(Error::invalid("cavity study 'qnm_dipole' must have 3 finite components (ux, uy, uz)"));
+                    return Err(Error::invalid(format!(
+                        "{sk} study 'qnm_dipole' must have 3 finite components (ux, uy, uz)"
+                    )));
                 }
                 let n2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
                 if n2 <= 1e-30 {
-                    return Err(Error::invalid("cavity study 'qnm_dipole' vector must be non-zero"));
+                    return Err(Error::invalid(format!("{sk} study 'qnm_dipole' vector must be non-zero")));
                 }
                 Some([v[0], v[1], v[2]])
             }
@@ -2400,6 +2828,36 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         None
     };
 
+    let (bend_radius, guided_domains, min_fraction, sort_by_neff) = if sd.kind == "modes" {
+        let br = sp.number("bend_radius")?;
+        if !br.is_finite() {
+            return Err(Error::invalid(format!("modes: 'bend_radius' must be finite (got {br})")));
+        }
+        let bend_radius = (br != 0.0).then_some(br);
+        let g_sel = sp.text("guided_in")?;
+        let mut g_doms = Vec::new();
+        for part in g_sel.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for l in ctx.resolver.domains(part)? {
+                if !g_doms.contains(&l) {
+                    g_doms.push(l);
+                }
+            }
+        }
+        let mut mf = sp.number("min_fraction")?;
+        if !mf.is_finite() || !(0.0..=1.0).contains(&mf) {
+            return Err(Error::invalid(format!("modes: 'min_fraction' must lie in [0, 1] (got {mf})")));
+        }
+        if !g_doms.is_empty() && !sp.has("min_fraction") {
+            mf = 0.2;
+        }
+        if g_doms.is_empty() && mf > 0.0 {
+            return Err(Error::invalid("modes: 'min_fraction' > 0 requires specifying 'guided_in' region(s)"));
+        }
+        (bend_radius, g_doms, mf, sp.boolean("sort_by_neff")?)
+    } else {
+        (None, Vec::new(), 0.0, false)
+    };
+
     let f_ref = study.reference_freq();
     let derived_lambda = (f_ref > 0.0 && f_ref.is_finite()).then(|| crate::modes::C0 / f_ref);
     let mut ctx_eff = Ctx::new(ctx.resolver);
@@ -2411,6 +2869,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     ctx_eff.progress = ctx.progress.clone();
 
     let mut materials = materials_by_label(spec, &ctx_eff, &ems.properties())?;
+    let permittivity_provenance = nyx_physics::describe_permittivity_choices(spec, &ctx_eff, &ems.properties());
     let domain_names = domain_names_by_label(spec, &ctx_eff)?;
     let temp_k = ctx_eff.temperature.or_else(|| {
         spec.params.get("temperature").and_then(serde_json::Value::as_f64).filter(|&t| t > 0.0 && t.is_finite())
@@ -2418,48 +2877,179 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let mut d_omega_eps: BTreeMap<i32, [[f64; 3]; 3]> = BTreeMap::new();
     let mut thermo_optic_domains: BTreeMap<i32, ThermoOpticDomain> = BTreeMap::new();
     let mut domain_dispersions: BTreeMap<i32, crate::qnm::DomainDispersion> = BTreeMap::new();
-    if let Some(lib) = ctx_eff.library.as_ref() {
-        for (region, assign) in &spec.materials {
-            let (name, euler) = match assign {
-                MaterialAssign::Named(n) => (n.as_str(), [0.0; 3]),
-                MaterialAssign::Oriented { material, euler_deg } => (material.as_str(), *euler_deg),
-                _ => continue,
+    let prefer_free = matches!(
+        spec.params
+            .get("eo_state")
+            .or_else(|| spec.study.params.get("eo_state"))
+            .and_then(serde_json::Value::as_str),
+        Some(s) if s.eq_ignore_ascii_case("free")
+    );
+    let prop_val_to_tp = |pv: &PropValue| -> TensorProp {
+        let mut mat3 = [[0.0_f64; 3]; 3];
+        match pv {
+            &PropValue::Scalar(s) => {
+                mat3[0][0] = s;
+                mat3[1][1] = s;
+                mat3[2][2] = s;
+            }
+            &PropValue::Diag([x, y, z]) => {
+                mat3[0][0] = x;
+                mat3[1][1] = y;
+                mat3[2][2] = z;
+            }
+            &PropValue::Sym6([xx, yy, zz, xy, xz, yz]) => {
+                mat3 = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
+            }
+            &PropValue::Matrix(m) => mat3 = m,
+            PropValue::Matrix3x6(_) => {}
+        }
+        TensorProp::Symmetric([mat3[0][0], mat3[1][1], mat3[2][2], mat3[1][2], mat3[0][2], mat3[0][1]])
+    };
+    let build_inline_dielec = |base: Option<&femcore::material::Dielectric>,
+                               get: &dyn Fn(&str) -> Option<PropValue>|
+     -> Option<femcore::material::Dielectric> {
+        let scalar = |k: &str| match get(k) {
+            Some(PropValue::Scalar(x)) => Some(x),
+            _ => None,
+        };
+        let ds_opt = scalar("djordjevic_sarkar");
+        let tau_opt = scalar("debye_tau");
+        let de_opt = scalar("debye_delta_eps");
+        let touches_disp = ds_opt.is_some()
+            || tau_opt.is_some()
+            || scalar("loss_ref_freq").is_some()
+            || scalar("f_low").is_some()
+            || scalar("f_high").is_some();
+        let mut d = base.cloned().unwrap_or_default();
+        if !d.is_frequency_dependent() && !touches_disp {
+            return None;
+        }
+        if let Some(ev) = get("eps_r") {
+            let tp = prop_val_to_tp(&ev);
+            d.eps_r = Some(tp.clone());
+            d.eps_clamped = Some(tp.clone());
+            d.eps_free = Some(tp);
+        } else if d.eps_r.is_none() && d.eps_clamped.is_none() && d.eps_free.is_none() {
+            d.eps_r = Some(TensorProp::Scalar(1.0));
+        }
+        if let Some(tdv) = get("loss_tangent").or_else(|| get("tan_delta")) {
+            d.loss_tangent = Some(prop_val_to_tp(&tdv));
+        } else if let (None, Some(PropValue::Scalar(im_s))) = (&d.loss_tangent, get("eps_r_im")) {
+            let re0 = match get("eps_r") {
+                Some(PropValue::Scalar(s)) if s > 0.0 => s,
+                _ => 1.0,
             };
-            let labels = ctx_eff.resolver.domains(region)?;
-            let mat = lib.require(name).map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
-            if let Some(opt) = mat.optical.as_ref() {
-                if let Some(dd) = crate::qnm::DomainDispersion::from_optical(opt, euler) {
-                    for &l in &labels {
-                        domain_dispersions.insert(l, dd.clone());
+            d.loss_tangent = Some(TensorProp::Scalar((im_s / re0).max(0.0)));
+        }
+        if let Some(f) = scalar("loss_ref_freq") {
+            d.loss_ref_freq = Some(f);
+        }
+        if let Some(fl) = scalar("f_low") {
+            d.f_low = Some(fl);
+        }
+        if let Some(fh) = scalar("f_high") {
+            d.f_high = Some(fh);
+        }
+        if let Some(ds) = ds_opt {
+            d.model = Some(if ds > 0.0 { "djordjevic_sarkar" } else { "constant" }.to_string());
+        }
+        if let Some(tau) = tau_opt {
+            if tau > 0.0 {
+                d.model = Some("debye".to_string());
+                d.debye_poles = vec![[de_opt.unwrap_or(0.0), tau]];
+            }
+        }
+        d.is_frequency_dependent().then_some(d)
+    };
+    for (region, assign) in &spec.materials {
+        let labels = ctx_eff.resolver.domains(region)?;
+        match assign {
+            MaterialAssign::Props(map) => {
+                if let Some(d) = build_inline_dielec(None, &|k| map.get(k).copied().map(PropValue::Scalar)) {
+                    if let Some(dd) =
+                        crate::qnm::DomainDispersion::from_dielectric(&d, [0.0; 3], temp_k, None, prefer_free)
+                    {
+                        for &l in &labels {
+                            domain_dispersions.insert(l, dd.clone());
+                        }
                     }
                 }
             }
-            if mat.optical.is_some() || mat.dielectric.is_some() {
-                let td = ThermoOpticDomain {
-                    spec: std::sync::Arc::new(mat.clone()),
-                    euler_deg: euler,
-                    wavelength_m: ctx_eff.wavelength,
-                    frequency_hz: ctx_eff.frequency,
-                };
-                for &l in &labels {
-                    thermo_optic_domains.insert(l, td.clone());
+            MaterialAssign::PropsTensor(map) => {
+                if let Some(d) = build_inline_dielec(None, &|k| map.get(k).copied()) {
+                    if let Some(dd) =
+                        crate::qnm::DomainDispersion::from_dielectric(&d, [0.0; 3], temp_k, None, prefer_free)
+                    {
+                        for &l in &labels {
+                            domain_dispersions.insert(l, dd.clone());
+                        }
+                    }
                 }
             }
-            if let (Some(opt), Some(lambda_m)) = (mat.optical.as_ref(), ctx_eff.wavelength.filter(|&lam| lam <= 3e-4)) {
-                let mut diag = [0.0_f64; 3];
-                for (axis, slot) in diag.iter_mut().enumerate() {
-                    let (n, k, dn_dlam, dk_dlam) = opt
-                        .nk(axis, lambda_m, temp_k)
-                        .map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
-                    let n_tilde = femcore::linalg::csr::c(n, -k);
-                    let dn_tilde = femcore::linalg::csr::c(dn_dlam, -dk_dlam);
-                    let d_om = n_tilde * n_tilde - n_tilde * dn_tilde * (2.0 * lambda_m);
-                    *slot = d_om.re;
+            MaterialAssign::Named(_) | MaterialAssign::Oriented { .. } | MaterialAssign::Override { .. } => {
+                let Some(lib) = ctx_eff.library.as_ref() else { continue };
+                let Some((name, euler)) = assign.library_ref() else { continue };
+                let overrides = assign.inline_overrides();
+                let overrides_eps = overrides.is_some_and(|o| o.contains_key("eps_r"));
+                let overrides_loss = overrides.is_some_and(|o| {
+                    o.contains_key("eps_r_im") || o.contains_key("loss_tangent") || o.contains_key("tan_delta")
+                });
+                let mat = lib.require(name).map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
+                if !overrides_eps {
+                    if let Some(opt) = mat.optical.as_ref() {
+                        if let Some(dd) = crate::qnm::DomainDispersion::from_optical(opt, euler) {
+                            for &l in &labels {
+                                domain_dispersions.insert(l, dd.clone());
+                            }
+                        }
+                    }
                 }
-                let cryst = [[diag[0], 0.0, 0.0], [0.0, diag[1], 0.0], [0.0, 0.0, diag[2]]];
-                let glob = femcore::material::rotate_tensor(&cryst, &femcore::material::rotation(euler));
-                for &l in &labels {
-                    d_omega_eps.insert(l, glob);
+                if let Some(d_eff) = match overrides {
+                    Some(ov) => build_inline_dielec(mat.dielectric.as_ref(), &|k| ov.get(k).copied()),
+                    None => mat.dielectric.as_ref().filter(|d| d.is_frequency_dependent()).cloned(),
+                } {
+                    if let Some(dd) =
+                        crate::qnm::DomainDispersion::from_dielectric(&d_eff, euler, temp_k, None, prefer_free)
+                    {
+                        for &l in &labels {
+                            domain_dispersions.insert(l, dd.clone());
+                        }
+                    }
+                }
+                if !overrides_eps && !overrides_loss && (mat.optical.is_some() || mat.dielectric.is_some()) {
+                    let td = ThermoOpticDomain {
+                        spec: std::sync::Arc::new(mat.clone()),
+                        euler_deg: euler,
+                        wavelength_m: ctx_eff.wavelength,
+                        frequency_hz: ctx_eff.frequency,
+                    };
+                    for &l in &labels {
+                        thermo_optic_domains.insert(l, td.clone());
+                    }
+                }
+                let has_em_section = mat.dielectric.is_some()
+                    || mat.electrical.permittivity.is_some()
+                    || mat.electrical.conductivity.is_some();
+                if !overrides_eps {
+                    if let (Some(opt), Some(lambda_m)) =
+                        (mat.optical.as_ref(), ctx_eff.wavelength.filter(|&lam| lam <= 3e-4 || !has_em_section))
+                    {
+                        let mut diag = [0.0_f64; 3];
+                        for (axis, slot) in diag.iter_mut().enumerate() {
+                            let (n, k, dn_dlam, dk_dlam) = opt
+                                .nk(axis, lambda_m, temp_k)
+                                .map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
+                            let n_tilde = femcore::linalg::csr::c(n, -k);
+                            let dn_tilde = femcore::linalg::csr::c(dn_dlam, -dk_dlam);
+                            let d_om = n_tilde * n_tilde - n_tilde * dn_tilde * (2.0 * lambda_m);
+                            *slot = d_om.re;
+                        }
+                        let cryst = [[diag[0], 0.0, 0.0], [0.0, diag[1], 0.0], [0.0, 0.0, diag[2]]];
+                        let glob = femcore::material::rotate_tensor(&cryst, &femcore::material::rotation(euler));
+                        for &l in &labels {
+                            d_omega_eps.insert(l, glob);
+                        }
+                    }
                 }
             }
         }
@@ -2474,8 +3064,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let mut pmc: Vec<i32> = vec![];
     let mut pec: Vec<i32> = vec![];
     let mut surface_impedance: Vec<SurfaceImpedanceBc> = vec![];
+    let mut open: Vec<OpenBc> = vec![];
     let mut lumped_jj: Vec<LumpedJjBc> = vec![];
     let mut lumped_ports: Vec<LumpedPortBc> = vec![];
+    let mut lumped_elements: Vec<LumpedElementBc> = vec![];
+    let mut lumped_port_sources: BTreeMap<String, LumpedPortSource> = BTreeMap::new();
+    let mut radiation: Vec<i32> = vec![];
     let mut waveports: Vec<WavePortBc> = vec![];
     let mut sheet_2d: Vec<Sheet2dBc> = vec![];
     let imported_potential = ctx.inputs.get("potential").or_else(|| ctx.inputs.get("ems.potential")).cloned();
@@ -2531,7 +3125,15 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 let center = [center_vec[0], center_vec[1], center_vec[2]];
 
                 let coord = match resolved_coord {
-                    "cartesian" => PmlCoord::Cartesian,
+                    "cartesian" => {
+                        if x_dir == PmlDir::Off && y_dir == PmlDir::Off && z_dir == PmlDir::Off {
+                            return Err(Error::invalid(
+                                "pml: Cartesian PML has all axes (x, y, z) set to 'off'; specify at least one \
+                                 absorbing direction ('plus'/'minus'), use coord='spherical'/'cylindrical', or use add_pml_shell",
+                            ));
+                        }
+                        PmlCoord::Cartesian
+                    }
                     "cylindrical" => {
                         let axis_vec = if p.has("axis") {
                             p.vector("axis")?
@@ -2679,6 +3281,30 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "pec" => {
                 pec.extend(r.labels);
             }
+            "open" => {
+                if !matches!(study, Study::Modes { .. }) {
+                    return Err(Error::Unsupported(format!(
+                        "open boundary condition in ems is supported for 2D 'modes' studies, not '{}'",
+                        study.kind()
+                    )));
+                }
+                let origin = if p.has("origin") {
+                    let v = p.vector("origin")?;
+                    if v.len() != 3 || v.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::invalid("open boundary 'origin' must be 3 finite numbers [x, y, z]"));
+                    }
+                    Some([v[0], v[1], v[2]])
+                } else {
+                    None
+                };
+                let eps_ext = if p.has("eps_ext") { p.number("eps_ext")? } else { 1.0 };
+                if !eps_ext.is_finite() || eps_ext <= 0.0 {
+                    return Err(Error::invalid(format!(
+                        "open boundary parameter 'eps_ext' must be finite and > 0 (got {eps_ext})"
+                    )));
+                }
+                open.push(OpenBc { labels: r.labels, origin, eps_ext });
+            }
             "symmetry" => match p.text("parity")?.as_str() {
                 "even" | "" => pmc.extend(r.labels),
                 "odd" => pec.extend(r.labels),
@@ -2699,17 +3325,50 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         ));
                     }
                 }
+                let copper_foil = p.boolean("copper_foil")?;
                 let mut sigma_eff = sigma_given.filter(|&s| s > 0.0);
+                if copper_foil && sigma_eff.is_none() {
+                    sigma_eff = Some(5.8e7);
+                }
                 let has_mu_r_param = p.has("mu_r");
                 let mut mu_r = p.optional_number("mu_r")?.unwrap_or(1.0);
                 if !mu_r.is_finite() || mu_r <= 0.0 {
                     return Err(Error::invalid("surface_impedance requires positive relative permeability 'mu_r'"));
                 }
+                let roughness_model_given = p.has("roughness_model");
+                let roughness_model_raw = p.text("roughness_model")?;
+                let mut roughness_rq = p.number("roughness_rq")?;
+                let huray_radius = p.number("huray_radius")?;
+                let huray_ratio = p.number("huray_ratio")?;
+                let roughness_model = if roughness_model_given {
+                    let norm = roughness_model_raw.trim().to_ascii_lowercase();
+                    RoughnessModel::from_params(&norm, roughness_rq, huray_radius, huray_ratio)
+                        .map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
+                    if norm.is_empty() {
+                        "none".to_string()
+                    } else {
+                        norm
+                    }
+                } else if p.has("huray_radius") || p.has("huray_ratio") {
+                    RoughnessModel::from_params("huray", roughness_rq, huray_radius, huray_ratio)
+                        .map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
+                    "huray".to_string()
+                } else if p.has("roughness_rq") && roughness_rq > 0.0 {
+                    RoughnessModel::from_params("hammerstad", roughness_rq, huray_radius, huray_ratio)
+                        .map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
+                    "hammerstad".to_string()
+                } else if copper_foil {
+                    roughness_rq = 1.0e-6;
+                    "hammerstad".to_string()
+                } else {
+                    "none".to_string()
+                };
                 let material = p.text("material")?;
                 let mut thickness = p.number("thickness")?;
-                let temperature = p.number("temperature")?;
+                let temperature = if p.has("temperature") { p.number("temperature")? } else { temp_k.unwrap_or(0.01) };
                 let f_ref_given = p.optional_number("f_ref")?.unwrap_or(0.0);
-                let mut f_ref = if f_ref_given > 0.0 { f_ref_given } else { study.reference_freq() };
+                let f_ref = f_ref_given;
+                let f_ref_fixed = f_ref_given > 0.0;
                 let lossless = p.boolean("lossless")?;
                 let ibc_mode_raw = p.text("ibc_mode")?;
                 let ibc_mode = if ibc_mode_raw.is_empty() { "direct".to_string() } else { ibc_mode_raw };
@@ -2724,79 +3383,170 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         "surface_impedance: unknown film_model '{film_model}' (expected 'two_sided', 'kerr' or 'thin_limit')"
                     ))
                 })?;
+                let inline_tc = p.number("tc")?;
+                let inline_gap_ev = p.number("gap_0_eV")?;
+                let inline_lambda_l = p.number("lambda_l")?;
+                let inline_xi_0 = p.number("xi_0")?;
+                let inline_ell = p.number("mean_free_path")?;
+                let inline_sigma_n = p.number("sigma_n")?;
+                let inline_dynes_ev = p.number("dynes_gamma_eV")?;
+                let inline_r_res = p.number("r_res")?;
+                let inline_x_qp = p.number("x_qp_floor")?;
+                let any_inline_bcs = p.has("tc")
+                    || p.has("gap_0_eV")
+                    || p.has("lambda_l")
+                    || p.has("xi_0")
+                    || p.has("mean_free_path")
+                    || p.has("sigma_n")
+                    || p.has("dynes_gamma_eV")
+                    || p.has("r_res")
+                    || p.has("x_qp_floor");
+
+                let mut bcs_model: Option<Superconducting> = None;
                 if !material.trim().is_empty() {
                     let mat_key = material.trim();
-                    let (inline_sigma, inline_mu_r, lib_alias) =
-                        normal_conductor_from_inline_spec(spec.materials.get(mat_key), mat_key)?;
-                    if !has_mu_r_param {
-                        if let Some(m) = inline_mu_r {
-                            mu_r = m;
-                        }
-                    }
-                    if let Some(s) = inline_sigma {
-                        if sigma_eff.is_none() {
-                            sigma_eff = Some(s);
-                        }
-                        f_ref = f_ref_given;
+                    let inline_sc = superconducting_from_inline_spec(spec.materials.get(mat_key), mat_key)?;
+                    if let Some(sc) = inline_sc {
+                        bcs_model = Some(sc);
                     } else {
-                        let lib_name = lib_alias.unwrap_or(mat_key);
-                        let lib = ctx.library.as_ref().ok_or_else(|| {
-                            Error::Unsupported(format!(
-                                "surface_impedance: material '{lib_name}' needs a material library, and this run has none"
-                            ))
-                        })?;
-                        let mat =
-                            lib.require(lib_name).map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
-                        if let Some(sc) = mat.superconducting.as_ref() {
-                            if sigma_eff.is_some() {
-                                return Err(Error::invalid(
-                                    "surface_impedance: specify either a superconducting material or bulk conductivity 'sigma', not both",
-                                ));
+                        let (inline_sigma, inline_mu_r, lib_alias) =
+                            normal_conductor_from_inline_spec(spec.materials.get(mat_key), mat_key)?;
+                        if !has_mu_r_param {
+                            if let Some(m) = inline_mu_r {
+                                mu_r = m;
                             }
-                            if thickness <= 0.0 {
-                                thickness = sc.nominal_thickness.unwrap_or(0.0);
+                        }
+                        if let Some(s) = inline_sigma {
+                            if sigma_eff.is_none() {
+                                sigma_eff = Some(s);
                             }
-                            if !p.has("film_model") {
-                                fm = sc.film_model.unwrap_or(fm);
-                            }
-                            if f_ref <= 0.0 {
-                                return Err(Error::invalid(
-                                    "surface_impedance with a superconducting material requires a positive f_ref or study search frequency",
-                                ));
-                            }
-                            let eval = bcs_surface_impedance(sc, f_ref, temperature, thickness, fm)
-                                .map_err(|e| Error::invalid(format!("surface_impedance ('{lib_name}'): {e}")))?;
-                            l_k_sq = eval.l_k_sq;
-                            r_s = eval.r_s;
                         } else {
-                            let eff_temp = if p.has("temperature") { Some(temperature) } else { temp_k };
-                            let tp = mat.electrical_conductivity_at(eff_temp).ok_or_else(|| {
-                                Error::invalid(format!(
-                                    "surface_impedance: material '{lib_name}' has neither [superconducting] nor [electrical].conductivity"
+                            let lib_name = lib_alias.unwrap_or(mat_key);
+                            let lib = ctx.library.as_ref().ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "surface_impedance: material '{lib_name}' needs a material library, and this run has none"
                                 ))
                             })?;
-                            let mat_sigma = scalar_tensor_prop(&tp)
-                                .map_err(|e| Error::invalid(format!("surface_impedance ('{lib_name}'): {e}")))?;
-                            if !mat_sigma.is_finite() || mat_sigma <= 0.0 {
-                                return Err(Error::invalid(format!(
-                                    "surface_impedance ('{lib_name}'): bulk conductivity sigma must be positive (got {mat_sigma})"
-                                )));
-                            }
-                            if sigma_eff.is_none() {
-                                sigma_eff = Some(mat_sigma);
-                            }
-                            if !has_mu_r_param && inline_mu_r.is_none() {
-                                if let Some(m) = mat.electrical.permeability {
-                                    mu_r = m;
+                            let mat =
+                                lib.require(lib_name).map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
+                            if let Some(sc) = mat.superconducting.as_ref() {
+                                bcs_model = Some(sc.clone());
+                            } else {
+                                let eff_temp = if p.has("temperature") { Some(temperature) } else { temp_k };
+                                let tp = mat.electrical_conductivity_at(eff_temp).ok_or_else(|| {
+                                    Error::invalid(format!(
+                                        "surface_impedance: material '{lib_name}' has neither [superconducting] nor [electrical].conductivity"
+                                    ))
+                                })?;
+                                let mat_sigma = scalar_tensor_prop(&tp)
+                                    .map_err(|e| Error::invalid(format!("surface_impedance ('{lib_name}'): {e}")))?;
+                                if !mat_sigma.is_finite() || mat_sigma <= 0.0 {
+                                    return Err(Error::invalid(format!(
+                                        "surface_impedance ('{lib_name}'): bulk conductivity sigma must be positive (got {mat_sigma})"
+                                    )));
+                                }
+                                if sigma_eff.is_none() {
+                                    sigma_eff = Some(mat_sigma);
+                                }
+                                if !has_mu_r_param && inline_mu_r.is_none() {
+                                    if let Some(m) = mat.electrical.permeability {
+                                        mu_r = m;
+                                    }
                                 }
                             }
-                            f_ref = f_ref_given;
                         }
                     }
-                } else if sigma_eff.is_some() {
-                    f_ref = f_ref_given;
                 }
-                if sigma_eff.is_some() {
+
+                if any_inline_bcs {
+                    let sc = if let Some(mut existing) = bcs_model {
+                        if p.has("tc") {
+                            if !inline_tc.is_finite() || inline_tc <= 0.0 {
+                                return Err(Error::invalid("surface_impedance: 'tc' must be positive"));
+                            }
+                            existing.tc = inline_tc;
+                        }
+                        if p.has("gap_0_eV") && inline_gap_ev > 0.0 {
+                            existing.gap_0 = Some(inline_gap_ev * EV_TO_J);
+                        }
+                        if p.has("lambda_l") && inline_lambda_l > 0.0 {
+                            existing.lambda_l = Some(inline_lambda_l);
+                        }
+                        if p.has("xi_0") && inline_xi_0 > 0.0 {
+                            existing.xi_0 = Some(inline_xi_0);
+                        }
+                        if p.has("mean_free_path") && inline_ell > 0.0 {
+                            existing.mean_free_path = Some(inline_ell);
+                        }
+                        if p.has("sigma_n") && inline_sigma_n > 0.0 {
+                            existing.sigma_n = Some(inline_sigma_n);
+                        }
+                        if p.has("dynes_gamma_eV") {
+                            existing.dynes_gamma = Some(inline_dynes_ev * EV_TO_J);
+                        }
+                        if p.has("r_res") {
+                            existing.r_res = Some(inline_r_res);
+                        }
+                        if p.has("x_qp_floor") {
+                            existing.x_qp_floor = Some(inline_x_qp);
+                        }
+                        existing
+                    } else {
+                        if !inline_tc.is_finite() || inline_tc <= 0.0 {
+                            return Err(Error::invalid(
+                                "surface_impedance inline BCS parameters require positive critical temperature 'tc'",
+                            ));
+                        }
+                        Superconducting {
+                            tc: inline_tc,
+                            gap_0: (p.has("gap_0_eV") && inline_gap_ev > 0.0).then_some(inline_gap_ev * EV_TO_J),
+                            lambda_l: (p.has("lambda_l") && inline_lambda_l > 0.0).then_some(inline_lambda_l),
+                            xi_0: (p.has("xi_0") && inline_xi_0 > 0.0).then_some(inline_xi_0),
+                            mean_free_path: (p.has("mean_free_path") && inline_ell > 0.0).then_some(inline_ell),
+                            sigma_n: (p.has("sigma_n") && inline_sigma_n > 0.0).then_some(inline_sigma_n),
+                            dynes_gamma: p.has("dynes_gamma_eV").then_some(inline_dynes_ev * EV_TO_J),
+                            r_res: p.has("r_res").then_some(inline_r_res),
+                            x_qp_floor: p.has("x_qp_floor").then_some(inline_x_qp),
+                            ..Default::default()
+                        }
+                    };
+                    bcs_model = Some(sc);
+                }
+
+                if let Some(ref sc) = bcs_model {
+                    if sigma_eff.is_some() {
+                        return Err(Error::invalid(
+                            "surface_impedance: specify either superconducting BCS parameters or bulk conductivity 'sigma'/'copper_foil', not both",
+                        ));
+                    }
+                    if l_k_sq > 0.0 || r_s > 0.0 {
+                        return Err(Error::invalid(
+                            "surface_impedance: specify either superconducting BCS parameters or explicit (R_s, L_k_sq), not both",
+                        ));
+                    }
+                    if roughness_model != "none" {
+                        return Err(Error::invalid(
+                            "surface_impedance: roughness correction requires bulk conductivity 'sigma', a normal-conductor material, or copper_foil = true",
+                        ));
+                    }
+                    if thickness <= 0.0 {
+                        thickness = sc.nominal_thickness.unwrap_or(0.0);
+                    }
+                    if !p.has("film_model") {
+                        fm = sc.film_model.unwrap_or(fm);
+                    }
+                    let f_init = if f_ref > 0.0 { f_ref } else { study.reference_freq() };
+                    if f_init <= 0.0 {
+                        return Err(Error::invalid(
+                            "surface_impedance with a superconducting material requires a positive f_ref or study search frequency",
+                        ));
+                    }
+                    let mat_label = if material.trim().is_empty() { "inline_bcs" } else { material.trim() };
+                    let eval = bcs_surface_impedance(sc, f_init, temperature, thickness, fm)
+                        .map_err(|e| Error::invalid(format!("surface_impedance ('{mat_label}'): {e}")))?;
+                    l_k_sq = eval.l_k_sq;
+                    r_s = eval.r_s;
+                } else if sigma_eff.is_some() {
                     if l_k_sq > 0.0 || r_s > 0.0 {
                         return Err(Error::invalid(
                             "surface_impedance: specify either bulk conductivity 'sigma' (or a normal-conductor material) or explicit (R_s, L_k_sq), not both",
@@ -2805,23 +3555,27 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     let f_init = if f_ref > 0.0 { f_ref } else { study.reference_freq() };
                     if f_init > 0.0 {
                         let tmp = SurfaceImpedanceBc {
-                            labels: Vec::new(),
-                            l_k_sq: 0.0,
-                            r_s: 0.0,
-                            material: String::new(),
-                            thickness: 0.0,
-                            temperature: 0.0,
+                            sigma: sigma_eff,
+                            mu_r,
                             f_ref,
                             film_model: fm.as_str().to_string(),
                             lossless,
                             ibc_mode: ibc_mode.clone(),
-                            sigma: sigma_eff,
-                            mu_r,
+                            roughness_model: roughness_model.clone(),
+                            roughness_rq,
+                            huray_radius,
+                            huray_ratio,
+                            copper_foil,
+                            ..Default::default()
                         };
                         let (rs0, lk0) = tmp.eval_zs_at(f_init);
                         r_s = rs0;
                         l_k_sq = lk0;
                     }
+                } else if roughness_model != "none" {
+                    return Err(Error::invalid(
+                        "surface_impedance: roughness correction requires bulk conductivity 'sigma', a normal-conductor material, or copper_foil = true",
+                    ));
                 }
                 if lossless {
                     r_s = 0.0;
@@ -2842,6 +3596,13 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     ibc_mode,
                     sigma: sigma_eff,
                     mu_r,
+                    roughness_model,
+                    roughness_rq,
+                    huray_radius,
+                    huray_ratio,
+                    copper_foil,
+                    bcs: bcs_model,
+                    f_ref_fixed,
                 });
             }
             "lumped_jj" => {
@@ -2932,27 +3693,135 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 {
                     return Err(Error::invalid(format!("duplicate port name '{name}'")));
                 }
-                let z0 = p.number("Z_0")?;
-                if !(z0 > 0.0 && z0.is_finite()) {
-                    return Err(Error::invalid(format!("lumped_port '{name}': Z_0 must be positive (got {z0})")));
+                let z0 = if p.has("Z_0") && p.has("z0_ohm") {
+                    let a = p.number("Z_0")?;
+                    let b = p.number("z0_ohm")?;
+                    if !(a > 0.0 && a.is_finite() && b > 0.0 && b.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "lumped_port '{name}': Z_0 / z0_ohm must be positive (got Z_0={a}, z0_ohm={b})"
+                        )));
+                    }
+                    if (a - b).abs() > 1e-12 * a.max(b) {
+                        return Err(Error::invalid(format!(
+                            "lumped_port '{name}': Z_0 ({a}) and z0_ohm ({b}) disagree"
+                        )));
+                    }
+                    a
+                } else if p.has("z0_ohm") {
+                    let v = p.number("z0_ohm")?;
+                    if !(v > 0.0 && v.is_finite()) {
+                        return Err(Error::invalid(format!("lumped_port '{name}': z0_ohm must be positive (got {v})")));
+                    }
+                    v
+                } else {
+                    let v = p.number("Z_0")?;
+                    if !(v > 0.0 && v.is_finite()) {
+                        return Err(Error::invalid(format!("lumped_port '{name}': Z_0 must be positive (got {v})")));
+                    }
+                    v
+                };
+                if p.has("v_source") || p.has("z_source") {
+                    let v_amp = p.number("v_source")?;
+                    let phase_deg = p.number("v_source_phase_deg")?;
+                    if !v_amp.is_finite() || !phase_deg.is_finite() {
+                        return Err(Error::invalid(format!(
+                            "lumped_port '{name}': v_source and v_source_phase_deg must be finite"
+                        )));
+                    }
+                    let phase_rad = phase_deg.to_radians();
+                    let z_source = if p.has("z_source") {
+                        let zs = p.number("z_source")?;
+                        if !(zs >= 0.0 && zs.is_finite()) {
+                            return Err(Error::invalid(format!(
+                                "lumped_port '{name}': z_source must be finite and >= 0 (got {zs})"
+                            )));
+                        }
+                        Some(zs)
+                    } else {
+                        None
+                    };
+                    lumped_port_sources.insert(
+                        name.clone(),
+                        LumpedPortSource { v_source: [v_amp * phase_rad.cos(), v_amp * phase_rad.sin()], z_source },
+                    );
                 }
-                let dir_vec = p.vector("direction")?;
-                if dir_vec.len() != 3 {
-                    return Err(Error::invalid(format!("lumped_port '{name}': direction must have 3 components")));
-                }
-                let dnorm = (dir_vec[0] * dir_vec[0] + dir_vec[1] * dir_vec[1] + dir_vec[2] * dir_vec[2]).sqrt();
-                if !(dnorm > 0.0 && dnorm.is_finite()) {
-                    return Err(Error::invalid(format!("lumped_port '{name}': direction vector must be non-zero")));
-                }
-                let direction = [dir_vec[0] / dnorm, dir_vec[1] / dnorm, dir_vec[2] / dnorm];
-                let complex_damping = p.boolean("complex_damping")?;
-                let mode = p.text("mode")?;
-                if mode != "single" && mode != "cpw_even" {
+                let (direction, mode) = decode_gap_dir_and_mode("lumped_port", &name, &p)?;
+                lumped_ports.push(LumpedPortBc {
+                    labels: r.labels,
+                    name,
+                    z0,
+                    direction,
+                    complex_damping: p.boolean("complex_damping")?,
+                    mode,
+                });
+            }
+            "lumped_element" => {
+                if !matches!(
+                    study,
+                    Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_) | Study::Dgtd(_)
+                ) {
                     return Err(Error::invalid(format!(
-                        "lumped_port '{name}': unknown mode '{mode}' (expected 'single' or 'cpw_even')"
+                        "a lumped_element condition belongs to the cavity or driven study, not to '{}'",
+                        study.kind()
                     )));
                 }
-                lumped_ports.push(LumpedPortBc { labels: r.labels, name, z0, direction, complex_damping, mode });
+                let raw_name = p.text("name")?;
+                let name = if raw_name.trim().is_empty() {
+                    format!("lumped_element_{}", lumped_elements.len() + 1)
+                } else {
+                    raw_name
+                };
+                if lumped_elements.iter().any(|le| le.name == name) {
+                    return Err(Error::invalid(format!("duplicate lumped_element name '{name}'")));
+                }
+                let r_ohm = p.number("r_ohm")?;
+                let l_h = p.number("l_h")?;
+                let c_f = p.number("c_f")?;
+                for (k, v) in [("r_ohm", r_ohm), ("l_h", l_h), ("c_f", c_f)] {
+                    if !(v >= 0.0 && v.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "lumped_element '{name}': {k} must be finite and >= 0 (got {v})"
+                        )));
+                    }
+                }
+                if r_ohm == 0.0 && l_h == 0.0 && c_f == 0.0 {
+                    return Err(Error::invalid(format!(
+                        "lumped_element '{name}' requires at least one positive R, L, or C value"
+                    )));
+                }
+                let topo_str = p.text("topology")?;
+                let topology = match topo_str.as_str() {
+                    "parallel" | "" => LumpedElementTopology::Parallel,
+                    "series" => LumpedElementTopology::Series,
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "lumped_element '{name}': unknown topology '{other}' (expected 'parallel' or 'series')"
+                        )));
+                    }
+                };
+                let (direction, mode) = decode_gap_dir_and_mode("lumped_element", &name, &p)?;
+                lumped_elements.push(LumpedElementBc {
+                    labels: r.labels,
+                    name,
+                    r_ohm,
+                    l_h,
+                    c_f,
+                    topology,
+                    direction,
+                    mode,
+                });
+            }
+            "radiation" => {
+                if !matches!(
+                    study,
+                    Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_) | Study::Dgtd(_)
+                ) {
+                    return Err(Error::invalid(format!(
+                        "a radiation condition belongs to a 3D EM study (cavity or driven), not to '{}'",
+                        study.kind()
+                    )));
+                }
+                radiation.extend(r.labels);
             }
             "waveport" => {
                 if !matches!(
@@ -2982,21 +3851,40 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 let mode = p.integer("mode")?.max(1) as usize;
                 let n_eff_guess = if p.has("n_eff_guess") {
                     let v = p.number("n_eff_guess")?;
-                    if !(v > 0.0 && v.is_finite()) {
+                    if !v.is_finite() || v < 0.0 {
                         return Err(Error::invalid(format!(
-                            "waveport '{name}': n_eff_guess must be positive (got {v})"
+                            "waveport '{name}': n_eff_guess must be non-negative (got {v})"
                         )));
                     }
-                    Some(v)
+                    (v > 0.0).then_some(v)
                 } else {
                     None
                 };
-                let z0_ohm = if p.has("z0_ohm") {
-                    let v = p.number("z0_ohm")?;
-                    if !(v > 0.0 && v.is_finite()) {
-                        return Err(Error::invalid(format!("waveport '{name}': z0_ohm must be positive (got {v})")));
+                let parse_wp_z0 = |key: &str| -> Result<Option<f64>, Error> {
+                    let v = p.number(key)?;
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(Error::invalid(format!(
+                            "waveport '{name}': {key} must be finite and >= 0 (got {v})"
+                        )));
                     }
-                    Some(v)
+                    Ok((v > 0.0).then_some(v))
+                };
+                let z0_ohm = if p.has("z0_ohm") && p.has("Z_0") {
+                    let a = parse_wp_z0("z0_ohm")?;
+                    let b = parse_wp_z0("Z_0")?;
+                    match (a, b) {
+                        (Some(va), Some(vb)) if (va - vb).abs() > 1e-12 * va.max(vb) => {
+                            return Err(Error::invalid(format!(
+                                "waveport '{name}': z0_ohm ({va}) and Z_0 ({vb}) disagree"
+                            )));
+                        }
+                        (Some(v), _) | (_, Some(v)) => Some(v),
+                        (None, None) => None,
+                    }
+                } else if p.has("z0_ohm") {
+                    parse_wp_z0("z0_ohm")?
+                } else if p.has("Z_0") {
+                    parse_wp_z0("Z_0")?
                 } else {
                     None
                 };
@@ -3056,16 +3944,21 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                             let su_im = p.number("sigma_uu_im")?;
                             let sv_re = if p.has("sigma_vv_re") { p.number("sigma_vv_re")? } else { su_re };
                             let sv_im = if p.has("sigma_vv_im") { p.number("sigma_vv_im")? } else { su_im };
+                            let sxy_re = p.number("sigma_xy_re")?;
+                            let sxy_im = p.number("sigma_xy_im")?;
                             if su_re < 0.0 || sv_re < 0.0 {
                                 return Err(Error::invalid(format!(
                                     "sheet_2d requires non-negative real sheet conductivity (got sigma_uu_re={su_re}, sigma_vv_re={sv_re})"
                                 )));
                             }
-                            inline_sigma_uv = Some([[su_re, su_im], [sv_re, sv_im]]);
+                            if sxy_re == 0.0 && sxy_im == 0.0 {
+                                inline_sigma_uv = Some([[su_re, su_im], [sv_re, sv_im]]);
+                            }
                             femcore::material::Sheet2d {
                                 model: femcore::material::Sheet2dModel::Anisotropic {
                                     sigma_uu_0: [su_re, su_im],
                                     sigma_vv_0: [sv_re, sv_im],
+                                    sigma_xy_0: [sxy_re, sxy_im],
                                     poles_u: Vec::new(),
                                     poles_v: Vec::new(),
                                     frequency_unit: "rad/s".to_string(),
@@ -3138,17 +4031,37 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         ));
                     }
                 }
-                if p.has("sigma_uu_re") || p.has("sigma_uu_im") || p.has("sigma_vv_re") || p.has("sigma_vv_im") {
+                if p.has("sigma_uu_re")
+                    || p.has("sigma_uu_im")
+                    || p.has("sigma_vv_re")
+                    || p.has("sigma_vv_im")
+                    || p.has("sigma_xy_re")
+                    || p.has("sigma_xy_im")
+                {
                     let su_re = p.number("sigma_uu_re")?;
                     let su_im = p.number("sigma_uu_im")?;
                     let sv_re = if p.has("sigma_vv_re") { p.number("sigma_vv_re")? } else { su_re };
                     let sv_im = if p.has("sigma_vv_im") { p.number("sigma_vv_im")? } else { su_im };
+                    let sxy_re = p.number("sigma_xy_re")?;
+                    let sxy_im = p.number("sigma_xy_im")?;
                     if su_re < 0.0 || sv_re < 0.0 {
                         return Err(Error::invalid(format!(
                             "sheet_2d requires non-negative real sheet conductivity (got sigma_uu_re={su_re}, sigma_vv_re={sv_re})"
                         )));
                     }
-                    inline_sigma_uv = Some([[su_re, su_im], [sv_re, sv_im]]);
+                    if sxy_re == 0.0 && sxy_im == 0.0 {
+                        inline_sigma_uv = Some([[su_re, su_im], [sv_re, sv_im]]);
+                    } else {
+                        inline_sigma_uv = None;
+                        sheet.model = femcore::material::Sheet2dModel::Anisotropic {
+                            sigma_uu_0: [su_re, su_im],
+                            sigma_vv_0: [sv_re, sv_im],
+                            sigma_xy_0: [sxy_re, sxy_im],
+                            poles_u: Vec::new(),
+                            poles_v: Vec::new(),
+                            frequency_unit: "rad/s".to_string(),
+                        };
+                    }
                 }
 
                 let mut c_ox = p.number("c_ox")?;
@@ -3166,7 +4079,13 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 if f_ref_given < 0.0 {
                     return Err(Error::invalid(format!("sheet_2d: f_ref must be >= 0 (got {f_ref_given})")));
                 }
-                let f_ref = if f_ref_given > 0.0 { f_ref_given } else { study.reference_freq() };
+                let f_ref = if f_ref_given > 0.0 {
+                    f_ref_given
+                } else if matches!(study, Study::Driven { .. }) {
+                    0.0
+                } else {
+                    study.reference_freq()
+                };
 
                 let interface_domains = parse_interface_domains(&bc_spec.on, ctx_eff.resolver);
                 sheet_2d.push(Sheet2dBc {
@@ -3232,6 +4151,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     pmc.dedup();
     pec.sort_unstable();
     pec.dedup();
+    radiation.sort_unstable();
+    radiation.dedup();
     Ok(Problem {
         order: spec.order as usize,
         study,
@@ -3240,8 +4161,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         pmc,
         pec,
         surface_impedance,
+        open,
         lumped_jj,
         lumped_ports,
+        lumped_elements,
+        lumped_port_sources,
+        radiation,
         waveports,
         sheet_2d,
         imported_potential,
@@ -3270,7 +4195,13 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         compute_cell_fields: ctx.compute_cell_fields,
         cavity_solver,
         cavity_exclude_static,
+        perturbative_q,
         axisym_allow_empty,
+        permittivity_provenance,
+        bend_radius,
+        guided_domains,
+        min_fraction,
+        sort_by_neff,
     })
 }
 
@@ -3400,4 +4331,97 @@ fn decode_excitation(kind: &str, p: &Params, labels: Vec<i32>) -> Result<crate::
         mu_bg,
         keep_scattered: p.boolean("keep_scattered")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::material::normal_metal_surface_impedance;
+    use nyx_physics::{BcSpec, Ctx, Error, LabelResolver, MaterialAssign, ProblemSpec};
+
+    struct TestResolver;
+    impl LabelResolver for TestResolver {
+        fn domains(&self, r: &str) -> Result<Vec<i32>, Error> {
+            match r {
+                "vac" => Ok(vec![1]),
+                _ => Err(Error::invalid(format!("unknown region {r}"))),
+            }
+        }
+        fn boundaries(&self, s: &str) -> Result<Vec<i32>, Error> {
+            match s {
+                "cond" => Ok(vec![1]),
+                _ => Err(Error::invalid(format!("unknown selector {s}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn pcbf12_roughness_and_fr_k5_inline_bcs_decode_and_eval() {
+        // PCBF-12: copper_foil preset defaults to Hammerstad R_q = 1 um and increases R_s vs smooth copper.
+        let mut spec = ProblemSpec::new("ems", 2, "cavity");
+        spec.study.params = serde_json::json!({ "f_search": 10.0e9, "n_modes": 1 });
+        spec.materials.insert("vac".into(), MaterialAssign::Named("vacuum".into()));
+        let lib = femcore::material::Library::load_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials"),
+        )
+        .expect("material library");
+        spec.bcs.push(BcSpec {
+            on: "cond".into(),
+            kind: "surface_impedance".into(),
+            params: serde_json::json!({ "copper_foil": true }),
+        });
+        let mut ctx = Ctx::new(&TestResolver);
+        ctx.library = Some(std::sync::Arc::new(lib));
+        let prob_foil = decode(&spec, &ctx).unwrap();
+        let bc_foil = &prob_foil.surface_impedance[0];
+        assert!(bc_foil.copper_foil);
+        assert_eq!(bc_foil.roughness_model, "hammerstad");
+        assert!((bc_foil.roughness_rq - 1.0e-6).abs() < 1e-18);
+        let (r_foil, l_foil) = bc_foil.eval_zs_at(10.0e9);
+        let (r_smooth, l_smooth) = normal_metal_surface_impedance(5.8e7, 1.0, 10.0e9, RoughnessModel::None);
+        assert!(r_foil > 1.3 * r_smooth && (l_foil - l_smooth).abs() < 1e-24);
+
+        // Explicit roughness_model = "none" overrides copper_foil default roughness.
+        spec.bcs[0].params = serde_json::json!({ "copper_foil": true, "roughness_model": "none" });
+        let prob_smooth = decode(&spec, &ctx).unwrap();
+        let (r_cu_smooth, _) = prob_smooth.surface_impedance[0].eval_zs_at(10.0e9);
+        assert!((r_cu_smooth - r_smooth).abs() < 1e-12);
+
+        // Huray model increases resistance monotonically above smooth copper.
+        spec.bcs[0].params = serde_json::json!({
+            "sigma": 5.8e7,
+            "roughness_model": "huray",
+            "huray_radius": 0.5e-6,
+            "huray_ratio": 1.5
+        });
+        let prob_hu = decode(&spec, &ctx).unwrap();
+        let (r_hu, _) = prob_hu.surface_impedance[0].eval_zs_at(10.0e9);
+        assert!(r_hu > r_smooth);
+
+        // FR-K5: inline BCS superconductor without library material + temp_k inheritance + fixed-point f_ref.
+        let mut spec_bcs = ProblemSpec::new("ems", 2, "cavity");
+        spec_bcs.study.params = serde_json::json!({ "f_search": 5.0e9, "n_modes": 1 });
+        spec_bcs.params = serde_json::json!({ "temperature": 1.2 });
+        spec_bcs.materials.insert("vac".into(), MaterialAssign::Props([("eps_r".into(), 1.0)].into()));
+        spec_bcs.bcs.push(BcSpec {
+            on: "cond".into(),
+            kind: "surface_impedance".into(),
+            params: serde_json::json!({
+                "tc": 9.2,
+                "lambda_l": 40.0e-9,
+                "thickness": 100.0e-9,
+                "film_model": "kerr",
+                "r_res": 10.0e-9,
+            }),
+        });
+        let ctx_nolib = Ctx::new(&TestResolver);
+        let prob_bcs = decode(&spec_bcs, &ctx_nolib).unwrap();
+        let bc_sc = &prob_bcs.surface_impedance[0];
+        assert!(bc_sc.bcs.is_some());
+        assert!((bc_sc.temperature - 1.2).abs() < 1e-12);
+        assert!(!bc_sc.f_ref_fixed && bc_sc.f_ref == 0.0);
+        assert!(bc_sc.l_k_sq > 0.0 && bc_sc.r_s >= 10.0e-9);
+        let fp = prob_bcs.fixed_point_ibc_freq(5.0e9, [5.15e9]);
+        assert_eq!(fp, Some(5.15e9));
+    }
 }

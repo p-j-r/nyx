@@ -751,6 +751,23 @@ pub fn arrange_with(
                     let id = curves.add(canonical_ellipse(*c, *ea, *eb, *phi, 0.0));
                     (cid, a, b, in_left, closed, ends) = (id, 0.0, TAU, true, true, None);
                 }
+                DGeom::EllArc { c, a: ea, b: eb, phi, a0, sweep } => {
+                    let (cv_cand, t0, t1) = crate::prim::canonical_ellipse_range(*c, *ea, *eb, *phi, *a0, *sweep);
+                    if cv_cand.length(t0, t1) <= min_feature_floor {
+                        return Err(GeomError(format!(
+                            "{} is shorter than {:.1e} m: it has no usable length",
+                            who(),
+                            min_feature_floor
+                        )));
+                    }
+                    let id = curves.add(cv_cand);
+                    let span = t1 - t0;
+                    closed = span >= TAU - 1e-12;
+                    let left = *sweep >= 0.0;
+                    let cv = &curves.list[id as usize];
+                    ends = if closed { None } else { Some((cv.eval(t0), cv.eval(t1))) };
+                    (cid, a, b, in_left) = (id, t0, t1, left);
+                }
                 DGeom::QuadBezier { p0, p1, p2 } => {
                     let cv_cand = Curve::QuadraticBezier { p0: *p0, p1: *p1, p2: *p2 };
                     if cv_cand.length(0.0, 1.0) <= min_feature_floor {
@@ -2359,13 +2376,15 @@ pub(crate) fn eval_offset_2d(
                     pieces.push(DSeg { geom: DGeom::Arc { c, r: r_off, a0, sweep }, role: s.role.clone() });
                 }
             }
-            DGeom::Ell { .. } | DGeom::QuadBezier { .. } | DGeom::CubicBezier { .. } => {
+            DGeom::Ell { .. } | DGeom::EllArc { .. } | DGeom::QuadBezier { .. } | DGeom::CubicBezier { .. } => {
                 let (cv, a, b) = s.geom.curve_range();
-                let n_sub = if matches!(s.geom, DGeom::Ell { .. }) { 64usize } else { 32usize };
+                let rev_t = matches!(s.geom, DGeom::EllArc { sweep, .. } if sweep < 0.0);
+                let (t_start, t_end, tan_dir) = if rev_t { (b, a, -1.0) } else { (a, b, 1.0) };
+                let n_sub = if matches!(s.geom, DGeom::Ell { .. } | DGeom::EllArc { .. }) { 64usize } else { 32usize };
                 let off_pt = |u: f64| -> (V2, V2) {
-                    let t = a + (b - a) * u;
+                    let t = t_start + (t_end - t_start) * u;
                     let p = cv.eval(t);
-                    let tan = cv.tangent(t);
+                    let tan = mul2(cv.tangent(t), tan_dir);
                     (add2(p, mul2(n_out(tan), delta)), tan)
                 };
                 let (mut prev_p, mut prev_t) = off_pt(0.0);
@@ -2405,7 +2424,10 @@ pub(crate) fn eval_offset_2d(
     let ns = spans.len();
     for i in 0..ns {
         raw.extend(spans[i].pieces.iter().cloned());
-        if ns == 1 && matches!(ccw_segs[0].geom, DGeom::Ell { .. }) {
+        if ns == 1
+            && (matches!(ccw_segs[0].geom, DGeom::Ell { .. })
+                || matches!(ccw_segs[0].geom, DGeom::EllArc { sweep, .. } if sweep.abs() >= TAU - 1e-12))
+        {
             // Single closed smooth curve already wraps seamlessly
             let p_last = raw.last().map(|s| s.geom.endpoints().1).unwrap_or(spans[0].q_end);
             let p_first = raw.first().map(|s| s.geom.endpoints().0).unwrap_or(spans[0].q_start);
@@ -2591,6 +2613,27 @@ pub(crate) fn trim_offset_contour(
                     bb: cv.bbox(0.0, TAU).pad(band),
                     va: 0,
                     vb: 0,
+                    role: ds.role.clone(),
+                });
+            }
+            DGeom::EllArc { c, a: ea, b: eb, phi, a0, sweep } => {
+                let (cv_cand, t_lo, t_hi) = crate::prim::canonical_ellipse_range(c, ea, eb, phi, a0, sweep);
+                if cv_cand.length(t_lo, t_hi) <= min_floor {
+                    continue;
+                }
+                let cid = curves.add(cv_cand);
+                let closed = (t_hi - t_lo) >= TAU - 1e-12;
+                let cv = &curves.list[cid as usize];
+                let (va, vb) = if closed { (0, 0) } else { (push_rv(cv.eval(t_lo)), push_rv(cv.eval(t_hi))) };
+                segs.push(RSeg {
+                    cid,
+                    a: t_lo,
+                    b: t_hi,
+                    fwd: sweep >= 0.0,
+                    closed,
+                    bb: cv.bbox(t_lo, t_hi).pad(band),
+                    va,
+                    vb,
                     role: ds.role.clone(),
                 });
             }
@@ -3144,7 +3187,16 @@ pub(crate) fn trim_offset_contour(
                     DGeom::Arc { c, r, a0: t1, sweep: -span }
                 }
             }
-            Curve::Ellipse { c, a, b, phi } => DGeom::Ell { c, a, b, phi },
+            Curve::Ellipse { c, a, b, phi } => {
+                let span = t1 - t0;
+                if span >= TAU - 1e-12 {
+                    DGeom::Ell { c, a, b, phi }
+                } else if fwd {
+                    DGeom::EllArc { c, a, b, phi, a0: t0, sweep: span }
+                } else {
+                    DGeom::EllArc { c, a, b, phi, a0: t1, sweep: -span }
+                }
+            }
             Curve::QuadraticBezier { p0, p1, p2 } => {
                 let g =
                     DGeom::QuadBezier { p0, p1, p2 }.trim_params(t0, t1).unwrap_or(DGeom::QuadBezier { p0, p1, p2 });

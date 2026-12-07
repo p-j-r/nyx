@@ -58,7 +58,7 @@ fn extrude_overlay_2d_inner(
     waves: Option<(&Sizing, &PhysicsSizing)>,
     sheet_dz_override: Option<f64>,
     infer_dz_from_m2: bool,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> Result<MeshedGeom, String> {
     if ev.list.dim != 3 || m2.dim != 2 {
         return Err(
@@ -299,7 +299,12 @@ fn extrude_overlay_2d_inner(
         } else {
             h_layer_xy
         };
+        let sdz0 = sheet_dz_at(l.z0, h_layer);
+        let sdz1 = sheet_dz_at(l.z1, h_layer);
+        let dz0 = sdz0.unwrap_or(h_layer);
+        let dz1 = sdz1.unwrap_or(h_layer);
         let is_thin_sheet_slab = has_thick_or_etch
+            && span <= 1.5 * dz0.min(dz1).min(h_layer)
             && (l.is_conductor_cavity.iter().any(|&b| b)
                 || scene_sheets.iter().any(|sh| {
                     (sh.thickness > 0.0 && l.z0 >= sh.z - tol && l.z1 <= sh.z + sh.thickness + tol)
@@ -307,10 +312,6 @@ fn extrude_overlay_2d_inner(
                             && l.z0 >= sh.z - sh.etch_depth - tol
                             && l.z1 <= sh.z + tol)
                 }));
-        let sdz0 = sheet_dz_at(l.z0, h_layer);
-        let sdz1 = sheet_dz_at(l.z1, h_layer);
-        let dz0 = sdz0.unwrap_or(h_layer);
-        let dz1 = sdz1.unwrap_or(h_layer);
         active_layers.push((
             k,
             l.z0,
@@ -757,6 +758,15 @@ fn extrude_overlay_2d_inner(
                 "3D sheet mesh exceeds max_cells limit: n_tri2={ntri2}, n_slabs={n_active_slabs}, projected_tets={projected_tets} > max_cells={max_cells}; increase h / dz_min / z_growth_ratio, lower max_z_slabs, enable z_coarsen, or raise max_cells"
             ));
         }
+        if plan.opts.gap_cells.is_some()
+            && (projected_tets > 150_000
+                || (eff_max_cells.is_some() && projected_tets * 5 > max_cells as u128))
+        {
+            warnings.push(format!(
+                "3D sheet mesh with gap_cells={:.2} and {n_active_slabs} z-slabs projects {projected_tets} tets (cell count scales ~ n_tri2 * n_slabs); consider enabling z_coarsen=True, capping max_z_slabs, or increasing dz_min",
+                plan.opts.gap_cells.unwrap_or(0.0)
+            ));
+        }
         // Default exact prismatic Dompierre path (bit-identical to baseline when AF-2/5/6 flags are off)
         let mut used_v = vec![u32::MAX; nz * n2];
         for (s, &layer_opt) in slab_layer.iter().enumerate() {
@@ -1119,6 +1129,15 @@ fn extrude_overlay_2d_inner(
         if min_uncoarsened_tets > max_cells as u128 {
             return Err(format!(
                 "3D sheet mesh exceeds max_cells limit: n_tri2={ntri2}, n_slabs={n_active_slabs}, projected_tets={min_uncoarsened_tets} > max_cells={max_cells}; increase h / dz_min / z_growth_ratio, lower max_z_slabs, or raise max_cells"
+            ));
+        }
+        if plan.opts.gap_cells.is_some()
+            && (min_uncoarsened_tets > 150_000
+                || (eff_max_cells.is_some() && min_uncoarsened_tets * 5 > max_cells as u128))
+        {
+            warnings.push(format!(
+                "3D sheet mesh with gap_cells={:.2} and {n_active_slabs} z-slabs projects {min_uncoarsened_tets} near-sheet tets (cell count scales ~ n_tri2 * n_slabs); consider capping max_z_slabs or increasing dz_min",
+                plan.opts.gap_cells.unwrap_or(0.0)
             ));
         }
     }

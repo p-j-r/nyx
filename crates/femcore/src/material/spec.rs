@@ -15,7 +15,7 @@ use super::elastic::Elastic;
 use super::nonlinear::{Nonlinear, CHI2_KEYS, CHI3_KEYS, NONLINEAR_KEYS, QPM_KEYS};
 use super::optics::{self, Optical, OpticsError};
 use super::reader::{MaterialError, Section};
-use super::sheet2d::{Sheet2d, SHEET_2D_KEYS};
+use super::sheet2d::{Sheet2d, Sheet2dEval, SHEET_2D_KEYS};
 use super::source::{read_sources, write_sources, Source};
 use super::state_t::{CrystalSetting, MaterialKind, PointGroup, TempCurve, TempTensor};
 use super::tensor::{Requirement, TensorProp};
@@ -26,6 +26,29 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+
+/// Strain/stress boundary condition used when resolving the linear electro-optic (Pockels) tensor `r_Ij`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EoState {
+    /// High-frequency / clamped (constant-strain) electro-optic tensor `r^S`.
+    #[default]
+    Clamped,
+    /// Low-frequency / unclamped (constant-stress) electro-optic tensor `r^T = r^S + p d`.
+    Free,
+}
+
+impl EoState {
+    /// Parses `"clamped"` (or `""`) as [`EoState::Clamped`] and `"free"` as [`EoState::Free`].
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "clamped" => Ok(Self::Clamped),
+            "free" => Ok(Self::Free),
+            other => Err(format!(
+                "unknown eo_state '{other}' (expected 'clamped' or 'free')"
+            )),
+        }
+    }
+}
 
 /// Current primary version of the material file format (`format = 2`).
 pub const FORMAT: i64 = 2;
@@ -1277,8 +1300,36 @@ impl MaterialSpec {
             })
     }
 
-    /// The material in the `Anisotropy` form placed with Bunge angles in degrees.
+    /// Evaluates the structured `[sheet_2d]` conductivity tensor summary at `freq_hz` (`Hz`) (`G-A2-4`).
+    pub fn evaluate_sheet2d(
+        &self,
+        freq_hz: f64,
+        temp_k: Option<f64>,
+        mu_c_j: Option<f64>,
+        b_0_t: Option<f64>,
+    ) -> Result<Sheet2dEval, MaterialError> {
+        let sh = self.sheet_2d.as_ref().ok_or_else(|| MaterialError {
+            material: self.name.clone(),
+            path: "sheet_2d".into(),
+            message: "this material has no [sheet_2d] section".into(),
+        })?;
+        sh.evaluate(freq_hz, temp_k, mu_c_j, b_0_t)
+            .map_err(|message| MaterialError {
+                material: self.name.clone(),
+                path: "sheet_2d".into(),
+                message,
+            })
+    }
+
+    /// The material in the `Anisotropy` form placed with Bunge angles in degrees,
+    /// using the clamped (`r^S`) electro-optic tensor by default.
     pub fn anisotropy(&self, euler_deg: [f64; 3]) -> Anisotropy {
+        self.anisotropy_with_eo_state(euler_deg, EoState::Clamped)
+    }
+
+    /// The material in the `Anisotropy` form placed with Bunge angles in degrees, choosing either
+    /// the clamped (`r^S`) or free (`r^T = r^S + p d`) linear electro-optic Pockels tensor.
+    pub fn anisotropy_with_eo_state(&self, euler_deg: [f64; 3], eo_state: EoState) -> Anisotropy {
         let perm_cryst = self.permittivity_clamped();
         let perm_im = self
             .dielectric
@@ -1312,10 +1363,10 @@ impl MaterialSpec {
             .piezoelectric
             .as_ref()
             .and_then(|pz| pz.strain_charge(ce_voigt.as_ref()).ok());
-        let electro_optic = self
-            .electro_optic
-            .as_ref()
-            .and_then(|eo| eo.resolved_clamped(self.photoelastic.as_ref(), piezo_d.as_ref()));
+        let electro_optic = self.electro_optic.as_ref().and_then(|eo| match eo_state {
+            EoState::Clamped => eo.resolved_clamped(self.photoelastic.as_ref(), piezo_d.as_ref()),
+            EoState::Free => eo.resolved_free(self.photoelastic.as_ref(), piezo_d.as_ref()),
+        });
         Anisotropy {
             stiffness: self.elastic.as_ref().map(|e| Stiffness::General(e.c)),
             conductivity: self
@@ -2107,6 +2158,8 @@ fn merge_subtable(section: &str, base: &toml::Table, over: &toml::Table) -> toml
                 "sigma_uu_im",
                 "sigma_vv_re",
                 "sigma_vv_im",
+                "sigma_xy_re",
+                "sigma_xy_im",
                 "sigma_unit",
                 "frequency_unit",
                 "poles_u",
@@ -2115,6 +2168,7 @@ fn merge_subtable(section: &str, base: &toml::Table, over: &toml::Table) -> toml
                 "data",
                 "data_uu",
                 "data_vv",
+                "data_xy",
             ] {
                 r.remove(k);
             }

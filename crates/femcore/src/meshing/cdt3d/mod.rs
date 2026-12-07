@@ -37,8 +37,8 @@ use crate::mesh::cells::{CellMesh, CellType};
 use crate::mesh::SimplexMesh;
 use delaunay::Delaunay3;
 use predicates::{
-    cross3, dist3, dot3, sorted_edge, sorted_face, sub3, tet_det6_f64, NONE, OUTWARD_FACE,
-    UNSET_TAG, VOID_TAG,
+    cross3, dist3, dot3, sorted_edge, sorted_face, sub3, tet_det6_f64, tet_mean_ratio, NONE,
+    OUTWARD_FACE, UNSET_TAG, VOID_TAG,
 };
 use recovery::{
     classify_feature_edges, classify_regions, collect_leaf_subsegments, recover_facets,
@@ -100,6 +100,9 @@ pub struct PeriodicFacePair3 {
     pub translation: [f64; 3],
 }
 
+/// Box-scoped target edge length rule: `(lo, hi, optional region_ids, h)`.
+pub type BoxSizeRule3 = ([f64; 3], [f64; 3], Option<Vec<u32>>, f64);
+
 /// Self-contained 3D Piecewise Linear Complex input for [`tetrahedralize_plc`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlcInput3 {
@@ -116,6 +119,8 @@ pub struct PlcInput3 {
     /// Optional periodic translation face pairs (`b = a + translation`) enforced synchronously
     /// across surface partitioning, segment recovery, facet recovery, and boundary locking.
     pub periodic_pairs: Vec<PeriodicFacePair3>,
+    /// Optional box-scoped target edge lengths: `(lo, hi, optional region_ids, h)` (`O2-1`).
+    pub box_sizes: Vec<BoxSizeRule3>,
 }
 
 impl From<&geom::surface3::TaggedPlc> for PlcInput3 {
@@ -156,6 +161,7 @@ impl From<&geom::surface3::TaggedPlc> for PlcInput3 {
             face_sizes: BTreeMap::new(),
             region_seeds: Vec::new(),
             periodic_pairs: Vec::new(),
+            box_sizes: Vec::new(),
         }
     }
 }
@@ -311,6 +317,7 @@ pub fn plc_input_from_tagged_filtered(
         face_sizes,
         region_seeds: Vec::new(),
         periodic_pairs,
+        box_sizes: Vec::new(),
     }
 }
 
@@ -377,6 +384,7 @@ pub struct Cdt3dReport {
     pub output_tets: usize,
     pub output_facets: usize,
     pub regions: usize,
+    pub refine_capped: bool,
 }
 
 /// Complete output of [`tetrahedralize_plc`] carrying exact tetrahedral connectivity, 1-based domain
@@ -754,7 +762,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
     // Stage 5: Constrained interior Delaunay refinement.
     dt.compact_with_tags(&mut tet_tag);
     let blocked_faces: BTreeSet<[u32; 3]> = plc_face_map.keys().copied().collect();
-    let mut steiner_int = refine_interior(
+    let (mut steiner_int, refine_capped) = refine_interior(
         &mut dt,
         &mut tet_tag,
         &blocked_faces,
@@ -779,6 +787,80 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
         &mut steiner_int,
         diag,
     )?;
+
+    // Peel ultra-flat boundary sliver tets (e.g. `q < 1e-8` from ULP non-planarity across curved sweep caps)
+    // whose exposed outer faces belong to the same exterior boundary surface and whose inner faces stay inside
+    // the same region, promoting those inner faces to carry the peeled boundary label.
+    loop {
+        let mut peeled_any = false;
+        for ti in 0..dt.tets.len() {
+            let t = dt.tets[ti];
+            if !t.alive || t.v.iter().any(|&v| Delaunay3::is_super(v)) {
+                continue;
+            }
+            let reg = tet_tag[ti];
+            if reg == VOID_TAG || reg == UNSET_TAG {
+                continue;
+            }
+            if tet_mean_ratio(&dt.pts, t.v) >= 1e-8 {
+                continue;
+            }
+            let mut ext_template: Option<PlcTri3> = None;
+            let mut n_ext = 0usize;
+            let mut int_fks: Vec<([u32; 3], [u32; 3])> = Vec::with_capacity(2);
+            let mut safe = true;
+            for k in 0..4 {
+                let f = OUTWARD_FACE[k];
+                let raw = [t.v[f[0]], t.v[f[1]], t.v[f[2]]];
+                let fk = sorted_face(raw[0], raw[1], raw[2]);
+                let nb = t.nb[k];
+                let is_ext = nb == NONE
+                    || !dt.tets[nb as usize].alive
+                    || tet_tag[nb as usize] == VOID_TAG
+                    || tet_tag[nb as usize] == UNSET_TAG;
+                if is_ext {
+                    n_ext += 1;
+                    if let Some(&pm) = plc_face_map.get(&fk) {
+                        if pm.is_sheet || orbits.periodic_face_ids.contains(&pm.face_id) {
+                            safe = false;
+                            break;
+                        }
+                        if ext_template.is_none() {
+                            ext_template = Some(pm);
+                        }
+                    }
+                } else {
+                    if tet_tag[nb as usize] != reg || plc_face_map.contains_key(&fk) {
+                        safe = false;
+                        break;
+                    }
+                    int_fks.push((fk, raw));
+                }
+            }
+            if !safe || n_ext < 2 || int_fks.is_empty() {
+                continue;
+            }
+            if let Some(tmpl) = ext_template {
+                for (fk, raw) in int_fks {
+                    plc_face_map.insert(
+                        fk,
+                        PlcTri3 {
+                            v: raw,
+                            region_pos: Some(reg),
+                            region_neg: None,
+                            is_sheet: false,
+                            ..tmpl
+                        },
+                    );
+                }
+            }
+            tet_tag[ti] = VOID_TAG;
+            peeled_any = true;
+        }
+        if !peeled_any {
+            break;
+        }
+    }
 
     // Stage 6: Compact output vertices, tets, domain IDs, and tagged boundary/sheet/crease/corner metadata.
     let mut kept_tets: Vec<([u32; 4], u32)> = Vec::new();
@@ -1053,6 +1135,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
         output_tets: out_tets.len(),
         output_facets: out_facets.len(),
         regions: region_set.len(),
+        refine_capped,
     };
 
     let _ = tet_det6_f64;
@@ -1581,7 +1664,7 @@ mod tests {
         dt.debug_verify_adjacency().expect("post-stage4 adjacency");
 
         let blocked_faces: BTreeSet<[u32; 3]> = plc_face_map.keys().copied().collect();
-        let mut steiner_int = refine_interior(
+        let (mut steiner_int, _) = refine_interior(
             &mut dt,
             &mut tet_tag,
             &blocked_faces,
@@ -2125,6 +2208,7 @@ mod tests {
                     translation: [sx, sy, 0.0],
                 },
             ],
+            box_sizes: Vec::new(),
         };
         let out_obl = tetrahedralize_plc(
             &plc_obl,

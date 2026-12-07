@@ -33,9 +33,10 @@ fn sample(t: Ty) -> Value {
         Ty::Spine => json!([{ "Line": { "p0": [0.0, 0.0, 0.0], "p1": [0.0, 0.0, 1.0] } }]),
         Ty::LoftSections => json!([{ "profile": "p", "origin": [0.0, 0.0, 0.0] }]),
         Ty::LoftInterp => json!("Linear"),
-        Ty::ContourSegs => json!([{ "Line": { "p0": [0.0, 0.0], "p1": [1.0, 0.0] } }]),
+        Ty::ContourSegs => json!([{ "Line": { "p0": [0.0, 0.0], "p1": [1.0, 0.0], "role": "b" } }]),
         Ty::Indices => json!([0, 1]),
         Ty::OffsetJoin => json!("Miter"),
+        Ty::Box3 => json!([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
     }
 }
 

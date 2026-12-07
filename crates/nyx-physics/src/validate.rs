@@ -108,14 +108,165 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
     };
     let is_aux_em_tensor = |name: &str| {
         has_eps_r
-            && (matches!(name, "loss_tangent" | "tan_delta" | "sigma" | "eps_r_im" | "mu_r_im")
-                || is_gyro_key(name)
+            && (matches!(
+                name,
+                "loss_tangent" | "tan_delta" | "sigma" | "eps_r_im" | "mu_r_im" | "faraday_rotation_deg_per_cm"
+            ) || is_gyro_key(name)
                 || is_eo_pe_key(name)
                 || (p.id() == "ems" && name == "mu_r"))
+    };
+    let check_faraday_gyro_conflict = |region: &str, has_faraday: bool, has_gyro: bool| -> Result<(), Error> {
+        if has_faraday && has_gyro {
+            return Err(Error::invalid(format!(
+                "region '{region}': cannot specify both 'faraday_rotation_deg_per_cm' and 'gyrotropy'/'gyro_e'"
+            )));
+        }
+        Ok(())
+    };
+    let validate_tensor_map = |region: &str,
+                               map: &std::collections::BTreeMap<String, crate::spec::PropValue>|
+     -> Result<(), Error> {
+        check_faraday_gyro_conflict(
+            region,
+            map.contains_key("faraday_rotation_deg_per_cm"),
+            map.contains_key("gyrotropy") || map.contains_key("gyro_e"),
+        )?;
+        for (name, v) in map {
+            let desc_kind = if is_aux_em_tensor(name) {
+                PropKind::Tensor
+            } else if let Some(desc) = props.iter().find(|d| &d.name == name) {
+                desc.kind
+            } else {
+                return Err(Error::invalid(format!(
+                    "region '{region}': {} does not read a property '{name}' (it reads: {})",
+                    p.name(),
+                    props.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")
+                )));
+            };
+            let allow_non_symmetric = (p.id() == "ems"
+                && matches!(name.as_str(), "eps_r" | "eps_r_im" | "mu_r" | "mu_r_im"))
+                || is_gyro_key(name);
+            match v {
+                PropValue::Scalar(x) => {
+                    if desc_kind == PropKind::Matrix3x6 {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be a 3x6 matrix, not a scalar number"
+                        )));
+                    }
+                    if !x.is_finite() {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' is not a finite number"
+                        )));
+                    }
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") && *x < 0.0 {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be non-negative, got {x}"
+                        )));
+                    }
+                }
+                PropValue::Diag(d) => {
+                    if desc_kind != PropKind::Tensor {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be a scalar number, not a tensor"
+                        )));
+                    }
+                    if d.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' has a non-finite tensor component"
+                        )));
+                    }
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") && d.iter().any(|&x| x < 0.0) {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be non-negative in every direction"
+                        )));
+                    }
+                }
+                PropValue::Sym6(s6) => {
+                    if name == "faraday_rotation_deg_per_cm" {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property 'faraday_rotation_deg_per_cm' must be a scalar number or 3-component vector [tx, ty, tz]"
+                        )));
+                    }
+                    if desc_kind != PropKind::Tensor {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be a scalar number, not a tensor"
+                        )));
+                    }
+                    if s6.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' has a non-finite tensor component"
+                        )));
+                    }
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") {
+                        femcore::material::tensor::TensorProp::Symmetric([s6[0], s6[1], s6[2], s6[5], s6[4], s6[3]])
+                            .check(femcore::material::tensor::Requirement::NonNegative, name)
+                            .map_err(|msg| Error::invalid(format!("region '{region}': {msg}")))?;
+                    }
+                }
+                PropValue::Matrix(mat) => {
+                    if name == "faraday_rotation_deg_per_cm" {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property 'faraday_rotation_deg_per_cm' must be a scalar number or 3-component vector [tx, ty, tz]"
+                        )));
+                    }
+                    if desc_kind != PropKind::Tensor {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' must be a scalar number, not a tensor"
+                        )));
+                    }
+                    if mat.iter().flatten().any(|x| !x.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' has a non-finite tensor component"
+                        )));
+                    }
+                    let max_abs = mat.iter().flatten().fold(0.0_f64, |acc, x| acc.max(x.abs()));
+                    let tol = 1e-12 * max_abs.max(1.0);
+                    if !allow_non_symmetric
+                        && ((mat[0][1] - mat[1][0]).abs() > tol
+                            || (mat[0][2] - mat[2][0]).abs() > tol
+                            || (mat[1][2] - mat[2][1]).abs() > tol)
+                    {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': tensor property '{name}' must be symmetric"
+                        )));
+                    }
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") {
+                        femcore::material::tensor::TensorProp::Symmetric([
+                            mat[0][0],
+                            mat[1][1],
+                            mat[2][2],
+                            0.5 * (mat[1][2] + mat[2][1]),
+                            0.5 * (mat[0][2] + mat[2][0]),
+                            0.5 * (mat[0][1] + mat[1][0]),
+                        ])
+                        .check(femcore::material::tensor::Requirement::NonNegative, name)
+                        .map_err(|msg| Error::invalid(format!("region '{region}': {msg}")))?;
+                    }
+                }
+                PropValue::Matrix3x6(mat) => {
+                    if desc_kind != PropKind::Matrix3x6 {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' cannot use a 3x6 matrix"
+                        )));
+                    }
+                    if mat.iter().flatten().any(|x| !x.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property '{name}' has a non-finite 3x6 matrix component"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     };
     for (region, m) in &spec.materials {
         match m {
             MaterialAssign::Props(map) => {
+                check_faraday_gyro_conflict(
+                    region,
+                    map.contains_key("faraday_rotation_deg_per_cm"),
+                    map.contains_key("gyrotropy") || map.contains_key("gyro_e"),
+                )?;
                 for (name, v) in map {
                     let desc = props.iter().find(|d| &d.name == name);
                     let allowed = desc.is_some() || is_aux_em_tensor(name);
@@ -136,132 +287,26 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                             "region '{region}': property '{name}' is not a finite number"
                         )));
                     }
-                    if name == "loss_tangent" && *v < 0.0 {
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") && *v < 0.0 {
                         return Err(Error::invalid(format!(
-                            "region '{region}': property 'loss_tangent' must be non-negative, got {v}"
+                            "region '{region}': property '{name}' must be non-negative, got {v}"
                         )));
                     }
                 }
             }
-            MaterialAssign::PropsTensor(map) => {
-                for (name, v) in map {
-                    let desc_kind = if is_aux_em_tensor(name) {
-                        PropKind::Tensor
-                    } else if let Some(desc) = props.iter().find(|d| &d.name == name) {
-                        desc.kind
-                    } else {
+            MaterialAssign::PropsTensor(map) => validate_tensor_map(region, map)?,
+            MaterialAssign::Override { material, euler_deg, overrides } => {
+                if material.trim().is_empty() {
+                    return Err(Error::invalid(format!("region '{region}': material name cannot be empty")));
+                }
+                if let Some(angles) = euler_deg {
+                    if angles.iter().any(|x| !x.is_finite()) {
                         return Err(Error::invalid(format!(
-                            "region '{region}': {} does not read a property '{name}' (it reads: {})",
-                            p.name(),
-                            props.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")
+                            "region '{region}': euler_deg must contain finite numbers"
                         )));
-                    };
-                    let allow_non_symmetric = (p.id() == "ems"
-                        && matches!(name.as_str(), "eps_r" | "eps_r_im" | "mu_r" | "mu_r_im"))
-                        || is_gyro_key(name);
-                    match v {
-                        PropValue::Scalar(x) => {
-                            if desc_kind == PropKind::Matrix3x6 {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' must be a 3x6 matrix, not a scalar number"
-                                )));
-                            }
-                            if !x.is_finite() {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' is not a finite number"
-                                )));
-                            }
-                            if name == "loss_tangent" && *x < 0.0 {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property 'loss_tangent' must be non-negative, got {x}"
-                                )));
-                            }
-                        }
-                        PropValue::Diag(d) => {
-                            if desc_kind != PropKind::Tensor {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' must be a scalar number, not a tensor"
-                                )));
-                            }
-                            if d.iter().any(|x| !x.is_finite()) {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' has a non-finite tensor component"
-                                )));
-                            }
-                            if name == "loss_tangent" && d.iter().any(|&x| x < 0.0) {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property 'loss_tangent' must be non-negative in every direction"
-                                )));
-                            }
-                        }
-                        PropValue::Sym6(s6) => {
-                            if desc_kind != PropKind::Tensor {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' must be a scalar number, not a tensor"
-                                )));
-                            }
-                            if s6.iter().any(|x| !x.is_finite()) {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' has a non-finite tensor component"
-                                )));
-                            }
-                            if name == "loss_tangent" {
-                                femcore::material::tensor::TensorProp::Symmetric([
-                                    s6[0], s6[1], s6[2], s6[5], s6[4], s6[3],
-                                ])
-                                .check(femcore::material::tensor::Requirement::NonNegative, "loss_tangent")
-                                .map_err(|msg| Error::invalid(format!("region '{region}': {msg}")))?;
-                            }
-                        }
-                        PropValue::Matrix(mat) => {
-                            if desc_kind != PropKind::Tensor {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' must be a scalar number, not a tensor"
-                                )));
-                            }
-                            if mat.iter().flatten().any(|x| !x.is_finite()) {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' has a non-finite tensor component"
-                                )));
-                            }
-                            let max_abs = mat.iter().flatten().fold(0.0_f64, |acc, x| acc.max(x.abs()));
-                            let tol = 1e-12 * max_abs.max(1.0);
-                            if !allow_non_symmetric
-                                && ((mat[0][1] - mat[1][0]).abs() > tol
-                                    || (mat[0][2] - mat[2][0]).abs() > tol
-                                    || (mat[1][2] - mat[2][1]).abs() > tol)
-                            {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': tensor property '{name}' must be symmetric"
-                                )));
-                            }
-                            if name == "loss_tangent" {
-                                femcore::material::tensor::TensorProp::Symmetric([
-                                    mat[0][0],
-                                    mat[1][1],
-                                    mat[2][2],
-                                    0.5 * (mat[1][2] + mat[2][1]),
-                                    0.5 * (mat[0][2] + mat[2][0]),
-                                    0.5 * (mat[0][1] + mat[1][0]),
-                                ])
-                                .check(femcore::material::tensor::Requirement::NonNegative, "loss_tangent")
-                                .map_err(|msg| Error::invalid(format!("region '{region}': {msg}")))?;
-                            }
-                        }
-                        PropValue::Matrix3x6(mat) => {
-                            if desc_kind != PropKind::Matrix3x6 {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' cannot use a 3x6 matrix"
-                                )));
-                            }
-                            if mat.iter().flatten().any(|x| !x.is_finite()) {
-                                return Err(Error::invalid(format!(
-                                    "region '{region}': property '{name}' has a non-finite 3x6 matrix component"
-                                )));
-                            }
-                        }
                     }
                 }
+                validate_tensor_map(region, overrides)?;
             }
             MaterialAssign::Named(_) | MaterialAssign::Oriented { .. } => {}
         }

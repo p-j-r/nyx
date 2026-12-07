@@ -43,6 +43,7 @@ pub struct SizeRule {
     pub boundary_layers: Option<usize>,
     pub first_layer: Option<f64>,
     pub growth_ratio: Option<f64>,
+    pub region_box: Option<[V3; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,7 +121,16 @@ impl Evaluated {
         };
         for f in self.list.features.iter().filter(|f| !f.suppressed) {
             match &f.op {
-                Op::Size { sel, h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio } => {
+                Op::Size {
+                    sel,
+                    h,
+                    max_deviation,
+                    min_layers,
+                    boundary_layers,
+                    first_layer,
+                    growth_ratio,
+                    region_box,
+                } => {
                     let r = self.resolve(sel)?;
                     warnings.extend(r.warnings.iter().map(|w| format!("feature '{}': {w}", f.name)));
                     let (h, md, ml, bl_raw, fl, gr) = (
@@ -165,6 +175,21 @@ impl Evaluated {
                     if gr.is_some_and(|v| !(v >= 1.0 && v.is_finite())) {
                         return Err(GeomError(format!("Size '{}' needs growth_ratio >= 1.0 and finite", f.name)));
                     }
+                    let rb = if let Some([b0, b1]) = region_box {
+                        let ev3 = |p: &[crate::expr::Expr; 3], what: &str| -> GeomResult<V3> {
+                            Ok([env.eval(&p[0], what)?, env.eval(&p[1], what)?, env.eval(&p[2], what)?])
+                        };
+                        let p0 = ev3(b0, &format!("box min of '{}'", f.name))?;
+                        let p1 = ev3(b1, &format!("box max of '{}'", f.name))?;
+                        let lo = [p0[0].min(p1[0]), p0[1].min(p1[1]), p0[2].min(p1[2])];
+                        let hi = [p0[0].max(p1[0]), p0[1].max(p1[1]), p0[2].max(p1[2])];
+                        if (0..3).all(|k| (hi[k] - lo[k]) <= 0.0) {
+                            return Err(GeomError(format!("Size '{}' box has zero extent", f.name)));
+                        }
+                        Some([lo, hi])
+                    } else {
+                        None
+                    };
                     sim.size.push(SizeRule {
                         feature: f.id,
                         entities: r.set,
@@ -174,6 +199,7 @@ impl Evaluated {
                         boundary_layers: bl,
                         first_layer: fl,
                         growth_ratio: gr,
+                        region_box: rb,
                     });
                 }
                 Op::Periodic { sel_a, sel_b, translation } => {
@@ -282,10 +308,16 @@ impl Evaluated {
                 let mut pieces: Vec<OutwardPiece> = vec![];
                 if spec.coord == PmlCoordKind::Spherical {
                     if dim == 3 {
-                        let touches = self.complex().faces.iter().any(|f| {
-                            !f.is_conductor_cavity()
-                                && (f.first.is_none() != f.second.is_none())
-                                && f.first.or(f.second) == Some(r_id)
+                        let cx = self.complex();
+                        let touches = cx.faces.iter().enumerate().any(|(fi, f)| {
+                            if f.is_conductor_cavity()
+                                || (f.first.is_none() == f.second.is_none())
+                                || f.first.or(f.second) != Some(r_id)
+                            {
+                                return false;
+                            }
+                            let samples = cx.facet_samples(fi as u32);
+                            samples.iter().any(|&p| norm3(sub3(p, world_center)) >= spec.r_in - tol)
                         });
                         if touches {
                             let r_out = spec.r_in + spec.thickness;
@@ -299,10 +331,20 @@ impl Evaluated {
                             ));
                         }
                     } else {
-                        let touches = self.complex().edges.iter().any(|e| {
-                            (e.left.is_none() != e.right.is_none())
-                                && e.left.or(e.right) == Some(r_id)
-                                && e.bbox.hi[0] > tol
+                        let cx = self.complex();
+                        let touches = cx.edges.iter().enumerate().any(|(ei, e)| {
+                            if (e.left.is_none() == e.right.is_none())
+                                || e.left.or(e.right) != Some(r_id)
+                                || e.bbox.hi[0] <= tol
+                            {
+                                return false;
+                            }
+                            let (c_curve, t0, t1) = cx.curve_of(ei as u32);
+                            [0.0, 0.5, 1.0].into_iter().any(|u| {
+                                let t = t0 + u * (t1 - t0);
+                                let q = cx.wv(to3(c_curve.eval(t)));
+                                (q[0] - world_center[0]).hypot(q[2] - world_center[2]) >= spec.r_in - tol
+                            })
                         });
                         if touches {
                             let r_out = spec.r_in + spec.thickness;
@@ -692,23 +734,65 @@ impl Evaluated {
             // the scene's internal sweep frame (`axis_perm(scene.axis)`: profile plane first, sweep axis last) while `center` is
             // in world coordinates, so the centre is taken to the internal frame before comparing.
             let c_int = cx.iv(center);
-            let sheet_violates = dim == 3
-                && scene.sheets.iter().any(|s| {
+            let scene_sheet_violating = if dim == 3 {
+                scene.sheets.iter().find_map(|s| {
                     let sb = s.expr.bbox(&scene.prims);
                     if sb.is_empty() {
-                        return false;
+                        return None;
                     }
                     let dz = s.z - c_int[2];
                     if dz.abs() > r_in + tol {
-                        return false;
+                        return None;
                     }
                     let r_slice = (r_in * r_in - dz * dz).max(0.0).sqrt();
                     let d_max = [sb.lo[0], sb.hi[0]]
                         .into_iter()
                         .flat_map(|x| [sb.lo[1], sb.hi[1]].into_iter().map(move |y| (x - c_int[0]).hypot(y - c_int[1])))
                         .fold(0.0_f64, f64::max);
-                    d_max >= r_slice - tol
-                });
+                    if d_max < r_slice - tol {
+                        return None;
+                    }
+                    let eval_pt = |p2: [f64; 2]| {
+                        s.expr.eval(&|pi| scene.prims.get(pi).is_some_and(|pr| pr.sdf_near(p2, 0.0) <= tol))
+                    };
+                    let hits = if r_slice <= tol {
+                        eval_pt([c_int[0], c_int[1]])
+                    } else {
+                        let r_chk = (r_slice - tol).max(0.0);
+                        (0..72).any(|k| {
+                            let th = std::f64::consts::TAU * (k as f64 + 0.5) / 72.0;
+                            eval_pt([c_int[0] + r_chk * th.cos(), c_int[1] + r_chk * th.sin()])
+                        })
+                    };
+                    hits.then(|| s.name.clone())
+                })
+            } else {
+                None
+            };
+            let plc3_sheet_violating = if dim == 3 && scene_sheet_violating.is_none() && self.plc3_scene.is_some() {
+                cx.faces.iter().enumerate().find_map(|(fi, f)| {
+                    if !f.is_sheet() {
+                        return None;
+                    }
+                    let bb = f.bbox;
+                    if bb.is_empty() {
+                        return None;
+                    }
+                    let corners_inside = [bb.lo[0], bb.hi[0]].into_iter().all(|x| {
+                        [bb.lo[1], bb.hi[1]].into_iter().all(|y| {
+                            [bb.lo[2], bb.hi[2]].into_iter().all(|z| norm3(sub3([x, y, z], center)) < r_in - tol)
+                        })
+                    });
+                    if corners_inside {
+                        return None;
+                    }
+                    let hits = cx.facet_samples(fi as u32).into_iter().any(|p| norm3(sub3(p, center)) >= r_in - tol);
+                    hits.then(|| f.prov.first().map(|p| p.instance.clone()).unwrap_or_else(|| f.name.clone()))
+                })
+            } else {
+                None
+            };
+            let violating_sheet = scene_sheet_violating.or(plc3_sheet_violating);
 
             // In 2D axisymmetric spherical, check if multiple materials touch the semicircle across non-radial interfaces
             let mut non_radial_2d = false;
@@ -740,14 +824,19 @@ impl Evaluated {
             // In 3D spherical, > 1 physical material touching R = r_in or > 1 horizontal stack layer cutting the outer sphere
             let multi_mat_3d = dim == 3
                 && (parents.len() > 1
-                    || cx.faces.iter().any(|f| {
+                    || cx.faces.iter().enumerate().any(|(fi, f)| {
                         let (Some(a), Some(b)) = (f.first, f.second) else { return false };
                         if cx.regions[a as usize].kind == RegionKind::Pml
                             || cx.regions[b as usize].kind == RegionKind::Pml
                         {
                             return false;
                         }
-                        // An interior interface whose bbox reaches the outer sphere radius R = r_in violates d_R eps == 0
+                        if matches!(&f.geom, crate::complex::FaceGeom::Quadric(crate::prim::Body::Sphere { c, .. }) if norm3(sub3(cx.wv(*c), center)) <= tol)
+                        {
+                            return false;
+                        }
+                        // An interior interface whose bbox reaches the outer sphere radius R = r_in may still lie strictly
+                        // inside (e.g. a centered cylinder whose AABB corners stick out); confirm on actual face samples.
                         let fb = f.bbox;
                         let d_max = [fb.lo[0], fb.hi[0]]
                             .into_iter()
@@ -757,10 +846,16 @@ impl Evaluated {
                                 })
                             })
                             .fold(0.0_f64, f64::max);
-                        d_max >= r_in - tol && !matches!(f.geom, crate::complex::FaceGeom::Quadric( crate::prim::Body::Sphere { c, .. }) if norm3(sub3(cx.wv(c), center)) <= tol)
+                        d_max >= r_in - tol && cx.facet_samples(fi as u32).into_iter().any(|p| norm3(sub3(p, center)) >= r_in - tol)
                     }));
 
-            if sheet_violates || non_radial_2d || multi_mat_3d {
+            if let Some(sname) = violating_sheet {
+                return Err(GeomError(format!(
+                    "Spherical PML violates analytic-continuation ray invariance (d_R eps != 0): Sheet '{sname}' reaches or intersects the spherical boundary R = {:.3e} m around center ({:.3e}, {:.3e}, {:.3e}). Use Cartesian PML (coord = Cartesian) or keep sheets strictly inside R < r_in.",
+                    r_in, center[0], center[1], center[2]
+                )));
+            }
+            if non_radial_2d || multi_mat_3d {
                 return Err(GeomError(format!(
                     "Spherical PML violates analytic-continuation ray invariance (d_R eps != 0): multiple material layers or off-center interfaces/sheets intersect the spherical boundary R = {:.3e} m around center ({:.3e}, {:.3e}, {:.3e}). Use Cylindrical PML (coord = Cylindrical) for horizontally layered wafers/disks, or Cartesian PML (coord = Cartesian) when waveguides/conductors pierce the boundary.",
                     r_in, center[0], center[1], center[2]

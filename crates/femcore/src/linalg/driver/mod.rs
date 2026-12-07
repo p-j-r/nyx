@@ -21,7 +21,9 @@ mod p2_ams;
 pub use crate::linalg::arnoldi_real::{EigOpts, EigPairs};
 pub use crate::linalg::direct::{FactorBackend, FactorDiagnostics, FactorStats, Used};
 pub use cancel::{cancel_point, catching_cancel};
-pub use dense::{dense_eigh, dense_gen_eigh, pinv_f64, svd_c64_dense, thin_svd_c64, thin_svd_f64};
+pub use dense::{
+    dense_eig_f64, dense_eigh, dense_gen_eigh, pinv_f64, svd_c64_dense, thin_svd_c64, thin_svd_f64,
+};
 pub use direct::{
     backward_residual, backward_residual_many, backward_residual_with_fro, DirectSolveCheck,
     DirectSolver,

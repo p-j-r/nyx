@@ -25,6 +25,9 @@ pub mod epr;
 pub mod farfield;
 pub mod figure;
 pub mod hamiltonian;
+pub mod ieee370;
+pub mod jones;
+pub mod kinetic_inductance;
 pub mod macromodel;
 pub mod mode_volume;
 pub mod modes;
@@ -75,11 +78,18 @@ pub use epr::{epr, epr_applies, epr_with_params, is_nonlinear_port, squid_effect
 pub use farfield::{
     farfield_applies, farfield_with_params, medium_from_params, sample_surface, surface_flux, surface_from_params,
     CellSampler, Equivalence, FarFieldAnalysis, FieldSelection, Medium, Radiator, SampledSurface, Sampling,
-    SurfaceSample, SurfaceSpec,
+    SurfaceSample, SurfaceSpec, SymmetryPlane, SymmetryWall,
 };
 pub use hamiltonian::{
     hamiltonian, hamiltonian_applies, hamiltonian_with_params, resolve_sweep_port, FluxSweepPoint, HamiltonianAnalysis,
     HamiltonianReport,
+};
+pub use ieee370::{compute_p370_quality, P370QualityReport};
+pub use jones::{jones, jones_applies, jones_with_params, JonesAnalysis, JonesFreqRow, JonesReport};
+pub use kinetic_inductance::{
+    kinetic_inductance, kinetic_inductance_applies, kinetic_inductance_with_params,
+    kinetic_inductance_with_pec_and_params, KineticInductanceAnalysis, KineticInductanceReport, KineticModeRow,
+    LengthSweepFit,
 };
 pub use macromodel::{
     emit_spice_subcircuit, emit_verilog_a, eval_macromodel_s, fit_s_macromodel, verify_spice_subcircuit_s_matrix,
@@ -89,19 +99,23 @@ pub use mode_volume::{mode_volume_applies, mode_volume_with_params, ModeVolumeAn
 pub use modes::{analyze_modes, AnalysisOptions, GroupReport, ModeAnalysis, ModeInput, ModeRow, ResolveAxis, Resolved};
 pub use network::{
     bbq_from_tabulated_admittance, bbq_from_touchstone_s1p, network, network_applies, network_with_params,
-    parse_touchstone_s1p, BbqMode, NetworkAnalysis, NetworkReport, QepMode, S21CircleFit, TabulatedBbqReport,
-    TouchstoneGrid,
+    parse_touchstone_s1p, BbqMode, MixedModeReport, NetworkAnalysis, NetworkReport, QepMode, S21CircleFit,
+    TabulatedBbqReport, TouchstoneGrid,
 };
 pub use optomechanics::{
-    average_photoelastic_about_z, compute_brillouin_phonon_heating, optomechanics_applies, optomechanics_scan_modes,
-    optomechanics_with_meshes, optomechanics_with_stokes_meshes, track_mode_index, BrillouinHeatingField,
-    BrillouinHeatingParams, OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, OptomechanicsReport,
-    ScatteringDirection, HBAR, KB, RIGID_BODY_FREQ_THRESHOLD_HZ,
+    average_electro_optic_about_z, average_photoelastic_about_z, compute_brillouin_phonon_heating,
+    optomechanics_applies, optomechanics_scan_modes, optomechanics_scan_pairs, optomechanics_scan_triple_resonances,
+    optomechanics_with_meshes, optomechanics_with_stokes_meshes, propagate_sbs_envelope, track_mode_index,
+    BrillouinHeatingField, BrillouinHeatingParams, OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions,
+    OptomechanicsReport, OptomechanicsTripleCandidate, SbsPropagationParams, SbsPropagationResult, ScatteringDirection,
+    TripleResonanceOptions, TripleResonanceScanReport, HBAR, KB, RIGID_BODY_FREQ_THRESHOLD_HZ,
 };
 pub use pce::{eval_pce, fit_pce, PceDistribution, PceOptions, PceParamSpec, PceReport};
 pub use piezo_resonator::{
-    mbvd_admittance, piezo_resonator_applies, piezo_resonator_with_params, PiezoModeMetrics, PiezoResonatorAnalysis,
-    PiezoResonatorReport,
+    analyze_saw_bloch_sweep, analyze_saw_modes, analyze_saw_pair, mbvd_admittance, piezo_resonator_applies,
+    piezo_resonator_with_params, saw_applies, saw_with_params, PiezoModeMetrics, PiezoResonatorAnalysis,
+    PiezoResonatorReport, SawAnalysis, SawBlochPoint, SawBlochPointInput, SawBlochSweepReport, SawModeCandidate,
+    SawOptions, SawPairReport, SawPolarization, SawResultReport, SawSurface,
 };
 pub use samples::{classify_axisymmetric_modes, polarization_input, AxisymmetricModeClass, PolarizationInput};
 pub use thermo_optic::{thermo_optic_applies, thermo_optic_with_params, ThermoOpticAnalysis};

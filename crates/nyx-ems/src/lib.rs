@@ -44,9 +44,11 @@ pub mod rom;
 pub mod sensitivity;
 
 pub use axisym::{
-    assemble_axisym, assemble_axisym_mixed, assemble_axisym_with_bcs, axisym_fields_cells, power_along_theta,
-    solve_axisym_modes, solve_axisym_pairs, solve_axisymmetric, solve_axisymmetric_mixed, AxiAssembly, AxiMaterial,
-    AxiModes,
+    assemble_axisym, assemble_axisym_dispersive_qnm, assemble_axisym_mixed, assemble_axisym_with_bcs,
+    axisym_fields_cells, axisym_gradient_matrix, axisym_magnetic_flux_b, axisym_mixed_magnetic_flux_b,
+    power_along_theta, solve_axisym_dispersive_qnm, solve_axisym_dispersive_qnm_modes, solve_axisym_modes,
+    solve_axisym_pairs, solve_axisymmetric, solve_axisymmetric_mixed, AxiAssembly, AxiMaterial, AxiModes,
+    AxiQnmAssembly, AxisymModeSummary,
 };
 pub use bloch::{
     assemble_bloch, assemble_bloch_mixed, bloch_fields_cells, solve_bloch, solve_bloch_eigen, solve_bloch_mixed,
@@ -69,18 +71,24 @@ pub use driven::{
     solve_driven_with_options, DrivenAssembly, DrivenOptions,
 };
 pub use eme::{
-    assemble_eme, conformal_bend_coord, eme_fields, eme_length_sweep, eme_mode_sweep, eme_nominal_segment_lengths,
-    eme_periodicity_sweep, eme_set_spec_segment_lengths, evaluate_eme_length_sensitivity_from_data, solve_eme,
-    solve_eme_cascade, EmeAssembly, EmeCascade, EmeCascadeNode, EmeData, EmeGridSpec, EmeInterfaceOverlap,
-    EmeSweepPoint, EmeSweepReport, EmeUniqueSliceSummary, EME_DATA_KEY, EME_GRID_KIND_CHOICES,
+    assemble_eme, compute_eme_sweep_peaks, conformal_bend_coord, eme_fields, eme_grating_coupling,
+    eme_interface_couplings, eme_length_sweep, eme_length_sweep_with_options, eme_mode_sweep,
+    eme_mode_sweep_with_options, eme_nominal_segment_lengths, eme_periodicity_sweep,
+    eme_periodicity_sweep_with_options, eme_set_spec_segment_lengths, eme_slice_classifications,
+    evaluate_eme_length_sensitivity_from_data, solve_eme, solve_eme_cascade, EmeAssembly, EmeCascade, EmeCascadeNode,
+    EmeData, EmeGratingCoupling, EmeGridSpec, EmeInterfaceCoupling, EmeInterfaceOverlap, EmeModeClassification,
+    EmeSweepExtremum, EmeSweepPoint, EmeSweepPortPeaks, EmeSweepReport, EmeUniqueSliceSummary, EME_DATA_KEY,
+    EME_GRID_KIND_CHOICES,
 };
 pub use excitation::{BeamModel, Excitation, ExcitationSpec, PreparedExcitation};
 pub use fdm::find_resonances_fdm;
 pub use fdtd::{
-    assemble_fdtd, fdtd_fields, find_resonances_prony, run_fdtd, solve_fdtd, DispersiveDomainSpec, FdtdAssembly,
-    FdtdBcFace, FdtdBoundaries, FdtdDim, FdtdMonitorData, FdtdMonitorSpec, FdtdSolve, FdtdSourceSpec, FdtdStudyConfig,
-    FdtdWaveform, GridOverrideBox, GridSpec, LayerRefinementSpec, Pol2d, PronyResonance, SubpixelMode,
-    SusceptibilityPole, YeeFields, YeeGrid, FDTD_DATA_KEY,
+    assemble_fdtd, dft_trace_at_freqs, fdtd_fields, find_resonances_prony, find_resonances_prony_stacked,
+    find_resonances_prony_with_opts, run_fdtd, solve_fdtd, DispersiveDomainSpec, FdtdAssembly, FdtdBcFace,
+    FdtdBoundaries, FdtdDim, FdtdMonitorData, FdtdMonitorSpec, FdtdSolve, FdtdSourceSpec, FdtdStudyConfig,
+    FdtdWaveform, FieldMonitorResult, GridOverrideBox, GridSpec, LayerRefinementSpec, PointFieldDft, Pol2d,
+    PronyResonance, ResonanceExtractionOpts, ResonanceFinderConfig, SubpixelMode, SusceptibilityPole,
+    TimeMonitorDftResult, YeeFields, YeeGrid, FDTD_DATA_KEY,
 };
 pub use floquet_port::{assemble_floquet_ports_3d, AssembledFloquetPort, FloquetHarmonic};
 pub use mixed_ops::{eigs_mixed_curl_curl_ams, solve_mixed_curl_curl_iterative, EmPmlTable};
@@ -91,27 +99,32 @@ pub use modes::{
 };
 pub use modes_complex::{
     assemble_modes_complex, assemble_modes_complex_mixed, assemble_modes_complex_with_bcs,
-    biorthogonal_poynting_overlap, mode_fields_complex, mode_fields_complex_cells, solve_mode_pairs_complex,
-    solve_modes_complex, solve_waveguide_complex, solve_waveguide_complex_mixed, ModeAssemblyC, ModesC,
+    biorthogonal_poynting_overlap, classify_mode_class, compute_nrps_report, filter_and_sort_guided_modes,
+    mode_fields_complex, mode_fields_complex_cells, read_mode_freq_hz, solve_mode_pairs_complex, solve_modes_complex,
+    solve_waveguide_complex, solve_waveguide_complex_mixed, GuidedModeFilter, ModeAssemblyC, ModesC, NrpsModePair,
+    NrpsOptions, NrpsReport, WaveguideModeClass,
 };
 pub use nonlinear::{
-    assemble_nonlinear_driven, assemble_nonlinear_modes, eval_chi2_residual_and_jacobian,
-    eval_chi3_residual_and_jacobian, nonlinear_driven_fields, nonlinear_modes_fields, solve_nonlinear_driven,
-    solve_nonlinear_driven_system, solve_nonlinear_modes, solve_nonlinear_modes_continuation, Chi2CouplingMode,
-    NonlinearContinuation, NonlinearDrivenAssembly, NonlinearDrivenSolve, NonlinearDrivenSpec, NonlinearDrivenStep,
-    NonlinearModeStep, NonlinearModesAssembly, NonlinearModesSolve, NonlinearModesSpec, NonlinearProcess,
-    NonlinearSolverKind, StaticRealPattern, CHI2_COUPLING_CHOICES, NONLINEAR_CONTINUATION_CHOICES,
-    NONLINEAR_PROCESS_CHOICES, NONLINEAR_SOLVER_CHOICES,
+    assemble_nonlinear_driven, assemble_nonlinear_modes, chi2_domains_from_problem_specs, chi2_domains_from_problems,
+    compute_chi2_overlap, compute_eo_vpi, eo_domains_from_problem, eo_domains_from_problem_spec,
+    euler_from_crystal_axes, eval_chi2_residual_and_jacobian, eval_chi3_residual_and_jacobian, nonlinear_driven_fields,
+    nonlinear_modes_fields, solve_nonlinear_driven, solve_nonlinear_driven_system, solve_nonlinear_modes,
+    solve_nonlinear_modes_continuation, Chi2CouplingMode, Chi2OverlapDomainMaterial, Chi2OverlapOptions,
+    Chi2OverlapReport, EoVpiDomainMaterial, EoVpiOptions, EoVpiReport, NonlinearContinuation, NonlinearDrivenAssembly,
+    NonlinearDrivenSolve, NonlinearDrivenSpec, NonlinearDrivenStep, NonlinearModeStep, NonlinearModesAssembly,
+    NonlinearModesSolve, NonlinearModesSpec, NonlinearProcess, NonlinearSolverKind, StaticRealPattern,
+    WaferCutOrientation, CHI2_COUPLING_CHOICES, NONLINEAR_CONTINUATION_CHOICES, NONLINEAR_PROCESS_CHOICES,
+    NONLINEAR_SOLVER_CHOICES,
 };
 pub use optical::{solve_optical, solve_optical_wafer};
 pub use ports::{
     assemble_lumped_ports_3d, assemble_waveports_3d, validate_port_contacts_3d, AssembledLumpedPort, AssembledWavePort,
 };
 pub use problem::{
-    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, DiffractionPortBc, LumpedJjBc, LumpedPortBc, Problem,
-    Sheet2dBc, Study, SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc,
-    BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, IBC_MODE_CHOICES, SYMMETRY_CHOICES,
-    TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
+    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, DiffractionPortBc, LumpedElementBc,
+    LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, Problem, Sheet2dBc, Study, SurfaceImpedanceBc,
+    Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc, BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES,
+    DRIVEN_SOLVER_CHOICES, IBC_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
 };
 pub use qnm::{
     assemble_dispersive_qnm, solve_dispersive_qnm, solve_dispersive_qnm_modes, DispersiveQnmAssembly,
@@ -222,20 +235,47 @@ impl Physics for Ems {
             StudyDesc {
                 kind: "modes".into(),
                 name: "Waveguide modes".into(),
-                doc: "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k).".into(),
+                doc: "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`) and region-confined mode filtering/sorting (`guided_in`, `min_fraction`, `sort_by_neff`).".into(),
                 dims: Dims::Two,
                 params: vec![
                     ParamDesc::number("freq", "Frequency", "Hz", 1.934e14, "").required().range(Some(f64::MIN_POSITIVE), None),
                     ParamDesc::number("n_target", "Effective index near", "", 1.0, "the modes are searched around this index"),
                     ParamDesc::boolean("evanescent", "Evanescent target", false, "search an imaginary effective index"),
                     ParamDesc::integer("n_modes", "Number of modes", 4, 1, ""),
+                    ParamDesc::number(
+                        "bend_radius",
+                        "Cylindrical bend radius",
+                        "m",
+                        0.0,
+                        "optional in-plane bend radius R_bend in metres along x (0 disables bending)",
+                    ),
+                    ParamDesc::text(
+                        "guided_in",
+                        "Guided region(s)",
+                        "",
+                        "optional region name or comma-separated region list to filter guided modes by power fraction",
+                    ),
+                    ParamDesc::number(
+                        "min_fraction",
+                        "Minimum guided fraction",
+                        "",
+                        0.0,
+                        "minimum electric-energy fraction in `guided_in` region(s) required to retain a mode (defaults to 0.2 when `guided_in` is set)",
+                    )
+                    .range(Some(0.0), Some(1.0)),
+                    ParamDesc::boolean(
+                        "sort_by_neff",
+                        "Sort modes by Re(n_eff)",
+                        false,
+                        "sort kept modes by descending Re(n_eff) and annotate `mode class N`",
+                    ),
                     sym_param(),
                 ],
             },
             StudyDesc {
                 kind: "axisymmetric_modes".into(),
                 name: "Axisymmetric modes".into(),
-                doc: "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r.".into(),
+                doc: "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0). Set dispersive = true for split-term Drude/Lorentz/Sellmeier + rational-PML TOAR-NLEIGS quasinormal modes and Sauvan/Lalanne V_eff / Purcell F_P.".into(),
                 dims: Dims::Two,
                 params: vec![
                     ParamDesc::number("f_search", "Search around", "Hz", 1.934e14, "the modes nearest this frequency are returned")
@@ -245,6 +285,10 @@ impl Physics for Ems {
                         .range(Some(-100000.0), Some(100000.0)),
                     ParamDesc::integer("n_modes", "Number of modes", 4, 1, ""),
                     ParamDesc::boolean("allow_empty", "Allow empty result", false, "return an empty solutions list with a warning instead of an error when no modes converge near f_search"),
+                    ParamDesc::boolean("dispersive", "Dispersive QNM solver", false, "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization"),
+                    ParamDesc::number("qnm_radius_frac", "QNM search radius fraction", "", 0.25, "fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true").range(Some(0.01), Some(0.94)),
+                    ParamDesc::numbers("qnm_probe", "QNM probe position", "m", "optional [r, z, 0] or [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P"),
+                    ParamDesc::numbers("qnm_dipole", "QNM dipole orientation", "", "optional dipole orientation [ux, uy, uz] at qnm_probe"),
                 ],
             },
             StudyDesc {
@@ -269,6 +313,12 @@ impl Physics for Ems {
                         "filter out near-zero-frequency curl-free/DC static modes (f < 1e-6 * f_search) before taking n_modes",
                     ),
                     ParamDesc::number("f_min", "Minimum frequency", "Hz", 0.0, "optional minimum frequency cutoff in Hz to filter static DC / low-frequency modes (0 or null keeps all modes)").range(Some(0.0), None),
+                    ParamDesc::boolean(
+                        "perturbative_q",
+                        "Perturbative Q (real eigensolve)",
+                        false,
+                        "solve the lossless reactive real symmetric eigenproblem (retaining reactive kinetic inductance and real permittivity) and compute quality factor Q perturbatively in Stage 3 without complex factorization",
+                    ),
                     ParamDesc::boolean("dispersive", "Dispersive QNM solver", false, "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization"),
                     ParamDesc::number("qnm_radius_frac", "QNM search radius fraction", "", 0.25, "fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true").range(Some(0.01), Some(0.94)),
                     ParamDesc::numbers("qnm_probe", "QNM probe position", "m", "optional [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P"),
@@ -934,6 +984,29 @@ impl Physics for Ems {
                 params: vec![],
             },
             BcDesc {
+                kind: "open".into(),
+                name: "Open boundary (2D asymptotic)".into(),
+                doc: "2D cylindrical asymptotic outer boundary condition (du/dn + (1/(2r)) u = 0) for waveguide 'modes' studies; replaces the default outer PEC wall so guided modes decay radially without artificial box reflections (unsupported on 3D studies).".into(),
+                applies: Applies::Boundary,
+                params: vec![
+                    ParamDesc::vector(
+                        "origin",
+                        "Reference center",
+                        "m",
+                        3,
+                        "Optional reference origin [x, y, z] for radial distance r; defaults to mesh bounding-box centroid",
+                    ),
+                    ParamDesc::number(
+                        "eps_ext",
+                        "Exterior relative permittivity",
+                        "",
+                        1.0,
+                        "Exterior relative permittivity used to characterize radiative cutoff (default 1.0)",
+                    )
+                    .range(Some(f64::MIN_POSITIVE), None),
+                ],
+            },
+            BcDesc {
                 kind: "symmetry".into(),
                 name: "Mirror symmetry plane".into(),
                 doc: "Electromagnetic mirror symmetry on any boundary plane: 'even' imposes PMC (tangential E even, normal E odd; H_y = 0 in TE) and 'odd' imposes PEC (tangential E odd, tangential E = 0; E_y = 0 in TM).".into(),
@@ -949,26 +1022,40 @@ impl Physics for Ems {
             BcDesc {
                 kind: "surface_impedance".into(),
                 name: "Superconducting / resistive surface impedance".into(),
-                doc: "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 is given (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)). When `material` carries a [superconducting] block, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.".into(),
+                doc: "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.".into(),
                 applies: Applies::Boundary,
                 params: vec![
                     ParamDesc::number("L_k_sq", "Sheet kinetic inductance", "H/sq", 0.0, "sheet kinetic inductance per square").range(Some(0.0), None),
                     ParamDesc::number("R_s", "Surface resistance", "Ohm/sq", 0.0, "sheet surface resistance per square").range(Some(0.0), None),
                     ParamDesc::number("sigma", "Bulk electrical conductivity", "S/m", 0.0, "bulk electrical conductivity for normal-metal skin-effect Z_s = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma))").range(Some(0.0), None),
+                    ParamDesc::boolean("copper_foil", "Copper foil preset", false, "PCB copper foil preset (sigma = 5.8e7 S/m, mu_r = 1, defaulting to Hammerstad roughness R_q = 1 um when roughness_model is omitted)"),
                     ParamDesc::number("mu_r", "Relative permeability", "", 1.0, "relative permeability used with normal-metal bulk conductivity sigma").range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::choice("roughness_model", "Surface roughness model", &["none", "hammerstad", "huray"], "none", "conductor surface roughness model scaling skin-effect R_s"),
+                    ParamDesc::number("roughness_rq", "RMS surface roughness R_q", "m", 0.0, "Hammerstad-Jensen RMS roughness height R_q").range(Some(0.0), None),
+                    ParamDesc::number("huray_radius", "Huray sphere radius a", "m", 0.0, "Huray snowball nodule sphere radius a").range(Some(0.0), None),
+                    ParamDesc::number("huray_ratio", "Huray snowball area ratio", "", 0.0, "Huray snowball surface area ratio N * 4 pi a^2 / A_flat").range(Some(0.0), None),
                     ParamDesc::text("material", "Conductor material", "", "optional material from the library (or inline spec.materials) with [superconducting] or bulk electrical conductivity"),
                     ParamDesc::number("thickness", "Film thickness", "m", 0.0, "film thickness for BCS surface impedance").range(Some(0.0), None),
-                    ParamDesc::number("temperature", "Temperature", "K", 0.01, "operating temperature for material surface impedance").range(Some(0.0), None),
-                    ParamDesc::number("f_ref", "Reference frequency", "Hz", 0.0, "reference frequency for Z_s evaluation (0 or null uses the study/mode frequency)").range(Some(0.0), None),
+                    ParamDesc::number("temperature", "Temperature", "K", 0.01, "operating temperature for material surface impedance (defaults to global params.temp_k when present)").range(Some(0.0), None),
+                    ParamDesc::number("f_ref", "Reference frequency", "Hz", 0.0, "reference frequency for Z_s evaluation (0 or null uses the study/mode/sweep frequency)").range(Some(0.0), None),
                     ParamDesc::choice("film_model", "Thin-film model", &["two_sided", "kerr", "thin_limit"], "two_sided", "thin-film current distribution model"),
                     ParamDesc::boolean("lossless", "Lossless kinetic inductance", false, "zero surface resistance R_s after evaluation so 3D cavity solves use the fast real symmetric eigensolver while retaining reactive inductance"),
                     ParamDesc::choice(
                         "ibc_mode",
                         "IBC formulation mode",
-                        &["direct", "perturbative", "auto"],
+                        &["direct", "perturbative", "auto", "perturbative_q"],
                         "direct",
-                        "surface-impedance formulation: 'direct' adds Robin stiffness directly to the system matrix, 'perturbative' enforces strong PEC during eigensolve and computes Wheeler surface-current shifts in Stage 3, and 'auto' selects 'perturbative' for sub-grid P1 thin films",
+                        "surface-impedance formulation: 'direct' adds Robin stiffness directly to the system matrix, 'perturbative' enforces strong PEC during eigensolve and computes Wheeler surface-current shifts in Stage 3, 'perturbative_q' keeps reactive inductance in a real symmetric eigensolve and computes resistive Q in Stage 3, and 'auto' selects 'perturbative' for sub-grid P1 thin films",
                     ),
+                    ParamDesc::number("tc", "BCS critical temperature T_c", "K", 0.0, "inline BCS superconductor critical temperature T_c (> 0 enables inline BCS surface impedance)").range(Some(0.0), None),
+                    ParamDesc::number("gap_0_eV", "BCS zero-T gap Delta(0)", "eV", 0.0, "inline zero-temperature superconducting gap in eV (0 uses 1.7638 k_B T_c)").range(Some(0.0), None),
+                    ParamDesc::number("lambda_l", "London penetration depth lambda_L", "m", 0.0, "inline clean-limit London penetration depth").range(Some(0.0), None),
+                    ParamDesc::number("xi_0", "BCS coherence length xi_0", "m", 0.0, "inline Pippard/BCS coherence length").range(Some(0.0), None),
+                    ParamDesc::number("mean_free_path", "Electron mean free path ell", "m", 0.0, "inline electron mean free path").range(Some(0.0), None),
+                    ParamDesc::number("sigma_n", "Normal-state conductivity sigma_n", "S/m", 0.0, "inline normal-state conductivity just above T_c").range(Some(0.0), None),
+                    ParamDesc::number("dynes_gamma_eV", "Dynes broadening Gamma", "eV", 0.0, "inline Dynes pair-breaking broadening Gamma in eV").range(Some(0.0), None),
+                    ParamDesc::number("r_res", "Residual surface resistance R_res", "Ohm/sq", 0.0, "inline non-BCS residual sheet resistance floor").range(Some(0.0), None),
+                    ParamDesc::number("x_qp_floor", "Quasiparticle floor x_qp", "", 0.0, "inline normalized excess quasiparticle density floor").range(Some(0.0), None),
                 ],
             },
             BcDesc {
@@ -997,10 +1084,36 @@ impl Physics for Ems {
                 params: vec![
                     ParamDesc::text("name", "Port name", "", "unique port identifier").required(),
                     ParamDesc::number("Z_0", "Reference impedance", "Ohm", 50.0, "reference port impedance").range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::number("z0_ohm", "Reference impedance alias", "Ohm", 0.0, "optional alias for Z_0 in Ohms").range(Some(0.0), None),
+                    ParamDesc::number("v_source", "Open-circuit source voltage", "V", 0.0, "optional Thevenin open-circuit voltage amplitude V_s for driven field excitation"),
+                    ParamDesc::number("v_source_phase_deg", "Source voltage phase", "deg", 0.0, "phase of the Thevenin open-circuit source voltage in degrees"),
+                    ParamDesc::number("z_source", "Source internal impedance", "Ohm", 0.0, "optional internal source impedance Z_s in Ohms (omit to use port Z_0; 0 selects an ideal voltage source)").range(Some(0.0), None),
                     ParamDesc::vector("direction", "Direction", "", 3, "unit vector along port current flow").default_vector(vec![1.0, 0.0, 0.0]),
                     ParamDesc::boolean("complex_damping", "Complex port damping", false, "include resistive port damping directly in 3D cavity eigensolve (when false, cavity stays real and exports port damping in CircuitRom)"),
                     ParamDesc::choice("mode", "Port mode", &["single", "cpw_even"], "single", "single-gap port ('single') or balanced two-slot CPW even mode ('cpw_even')"),
                 ],
+            },
+            BcDesc {
+                kind: "lumped_element".into(),
+                name: "Passive lumped RLC element".into(),
+                doc: "Passive lumped resistor/inductor/capacitor sheet across two conductors in a 3D cavity or driven study (parallel or series R-L-C branch).".into(),
+                applies: Applies::Boundary,
+                params: vec![
+                    ParamDesc::text("name", "Element name", "", "optional passive element identifier"),
+                    ParamDesc::number("r_ohm", "Resistance", "Ohm", 0.0, "lumped resistance R in Ohms (0 leaves resistive branch unconnected)").range(Some(0.0), None),
+                    ParamDesc::number("l_h", "Inductance", "H", 0.0, "lumped inductance L in Henries (0 omits inductive branch)").range(Some(0.0), None),
+                    ParamDesc::number("c_f", "Capacitance", "F", 0.0, "lumped capacitance C in Farads (0 omits capacitive branch)").range(Some(0.0), None),
+                    ParamDesc::choice("topology", "Branch topology", &["parallel", "series"], "parallel", "connection topology of the active R, L, and C components"),
+                    ParamDesc::vector("direction", "Direction", "", 3, "unit vector along element current flow").default_vector(vec![1.0, 0.0, 0.0]),
+                    ParamDesc::choice("mode", "Gap mode", &["single", "cpw_even"], "single", "single-gap sheet ('single') or balanced two-slot CPW even mode ('cpw_even')"),
+                ],
+            },
+            BcDesc {
+                kind: "radiation".into(),
+                name: "First-order radiation absorbing boundary".into(),
+                doc: "First-order Silver-Müller / Sommerfeld absorbing boundary condition (n x (curl E) + i k_0 sqrt(eps_r/mu_r) E_t = 0) on an exterior radiation box face.".into(),
+                applies: Applies::Boundary,
+                params: vec![],
             },
             BcDesc {
                 kind: "waveport".into(),
@@ -1012,6 +1125,7 @@ impl Physics for Ems {
                     ParamDesc::integer("mode", "Mode index", 1, 1, "1-based index of the guided/TEM boundary mode"),
                     ParamDesc::number("n_eff_guess", "Effective index guess", "", 0.0, "optional target effective index for 2D boundary-mode selection (sorts propagating modes by |n_eff - n_eff_guess|)").range(Some(0.0), None),
                     ParamDesc::number("z0_ohm", "Reference circuit impedance", "Ohm", 0.0, "optional circuit reference impedance Z_0 for DrivenPortData and S->Z/Y conversion (0 or null uses TEM Laplace Z_0 when tem=true or modal wave impedance otherwise)").range(Some(0.0), None),
+                    ParamDesc::number("Z_0", "Reference circuit impedance alias", "Ohm", 0.0, "optional alias for z0_ohm").range(Some(0.0), None),
                     ParamDesc::boolean("tem", "TEM mode", false, "solve the 2D electrostatic Laplace problem between disjoint port conductors for a TEM / quasi-TEM mode and compute characteristic impedance Z_0 = sqrt(L'/C')"),
                 ],
             },
@@ -1034,6 +1148,8 @@ impl Physics for Ems {
                     ParamDesc::number("sigma_uu_im", "Principal-u imag conductivity", "S", 0.0, "inline imaginary sheet conductivity along principal axis u"),
                     ParamDesc::number("sigma_vv_re", "Principal-v real conductivity", "S", 0.0, "inline real sheet conductivity along principal axis v").range(Some(0.0), None),
                     ParamDesc::number("sigma_vv_im", "Principal-v imag conductivity", "S", 0.0, "inline imaginary sheet conductivity along principal axis v"),
+                    ParamDesc::number("sigma_xy_re", "Antisymmetric Hall real conductivity", "S", 0.0, "inline antisymmetric Hall real part sigma_xy = -sigma_yx"),
+                    ParamDesc::number("sigma_xy_im", "Antisymmetric Hall imag conductivity", "S", 0.0, "inline antisymmetric Hall imaginary part sigma_xy = -sigma_yx"),
                     ParamDesc::number("c_ox", "Gate oxide capacitance", "F/m^2", 0.0, "gate oxide capacitance per unit area C_ox for electrostatic chemical-potential gating").range(Some(0.0), None),
                     ParamDesc::number("eps_ox", "Gate oxide relative permittivity", "", 0.0, "gate oxide relative permittivity eps_ox (used with d_ox when c_ox is 0)").range(Some(0.0), None),
                     ParamDesc::number("d_ox", "Gate oxide thickness", "m", 0.0, "gate oxide thickness d_ox in metres (used with eps_ox when c_ox is 0)").range(Some(0.0), None),
@@ -1045,7 +1161,7 @@ impl Physics for Ems {
             BcDesc {
                 kind: "diffraction_port".into(),
                 name: "Floquet diffraction port".into(),
-                doc: "Planar unit-cell face of a transversely Floquet-periodic driven study expanded in orthonormal TE/TM Rayleigh-Floquet harmonics; every propagating order is an S-matrix channel ('name:(m,n)TE|TM', |S|^2 = diffraction efficiency), evanescent orders enter the exact DtN operator.".into(),
+                doc: "Planar unit-cell face of a transversely Floquet-periodic driven study expanded in orthonormal TE/TM Rayleigh-Floquet harmonics; every propagating order is an S-matrix channel ('name:(m,n)TE|TM', |S|^2 = diffraction efficiency, S[to][from]), evanescent orders enter the exact DtN operator. Polarisation basis: tm_hat = kt/|kt| for oblique modes or axes_t[0] (e1, +x on a z-normal face) at normal incidence kt=0; te_hat = a_n x tm_hat (+y on a z-normal face with a_n=+z).".into(),
                 applies: Applies::Boundary,
                 params: vec![
                     ParamDesc::text("name", "Port name", "", "unique port identifier").required(),
@@ -1094,6 +1210,19 @@ impl Physics for Ems {
             PropDesc::new("eps_r_im", "Imaginary permittivity", "", Tensor, &[], Some(0.0)),
             PropDesc::new("loss_tangent", "Dielectric loss tangent", "", Tensor, &[], Some(0.0)),
             PropDesc::new("mu_r", "Relative permeability", "", Scalar, &[], Some(1.0)),
+            PropDesc::new(
+                "djordjevic_sarkar",
+                "Enable Djordjevic-Sarkar dispersion (0 or 1)",
+                "",
+                Scalar,
+                &[],
+                Some(0.0),
+            ),
+            PropDesc::new("loss_ref_freq", "Dispersion loss reference frequency", "Hz", Scalar, &[], Some(1.0e9)),
+            PropDesc::new("f_low", "Djordjevic-Sarkar lower cutoff frequency", "Hz", Scalar, &[], Some(1.0e3)),
+            PropDesc::new("f_high", "Djordjevic-Sarkar upper cutoff frequency", "Hz", Scalar, &[], Some(1.0e12)),
+            PropDesc::new("debye_delta_eps", "Single-pole Debye relaxation strength", "", Scalar, &[], Some(0.0)),
+            PropDesc::new("debye_tau", "Single-pole Debye relaxation time", "s", Scalar, &[], Some(0.0)),
             // FR-41 (ADR 143) inline chi^(3) Kerr, TPA, FCA/FCD, chi^(2) d_iJ, and QPM properties (shared by harmonic-balance and time-domain solvers):
             PropDesc::new(
                 "n_2",
@@ -1253,7 +1382,13 @@ impl Physics for Ems {
     }
 
     fn params(&self) -> Vec<ParamDesc> {
-        vec![]
+        vec![ParamDesc::choice(
+            "eo_state",
+            "Electro-optic strain state",
+            &["clamped", "free"],
+            "clamped",
+            "selects high-frequency clamped linear electro-optic Pockels tensor r^S ('clamped') or low-frequency free tensor r^T = r^S + p d ('free')",
+        )]
     }
 
     fn fields(&self, study: &str) -> Vec<FieldDesc> {
@@ -1311,6 +1446,15 @@ impl Physics for Ems {
                 ),
                 FieldDesc::new("Re Ey", "a.u.", &[], "real part of the y component (along the propagation)"),
                 FieldDesc::new("Re Ez", "a.u.", &[], "real part of the surface-normal component"),
+                FieldDesc::new(
+                    "|H|",
+                    "A/m",
+                    &[],
+                    "magnitude of the magnetic field consistently normalized to |E|_max = 1 V/m (per-cell complex Hx, Hy, Hz emitted in A/m)",
+                ),
+                FieldDesc::new("Re Hx", "A/m", &[], "real part of the lateral magnetic component"),
+                FieldDesc::new("Re Hy", "A/m", &[], "real part of the y magnetic component"),
+                FieldDesc::new("Re Hz", "A/m", &[], "real part of the surface-normal magnetic component"),
             ],
             "nonlinear_modes" => vec![
                 FieldDesc::new("|E|", "a.u.", &[], "magnitude of the electric field, scaled to a maximum of 1"),
@@ -1755,7 +1899,14 @@ pub fn run_prepared(
                 }
                 let (res, is_native_mixed) = match problem.study {
                     Study::Modes { .. } => (solve_waveguide_mixed(mesh, &mixed, problem), true),
-                    Study::AxisymmetricModes { .. } => (solve_axisymmetric_mixed(mesh, &mixed, problem), true),
+                    Study::AxisymmetricModes { .. } => {
+                        if problem.dispersive_qnm.is_some() {
+                            let d = discretise(mesh)?;
+                            (solve_axisym_dispersive_qnm(&d, problem), false)
+                        } else {
+                            (solve_axisymmetric_mixed(mesh, &mixed, problem), true)
+                        }
+                    }
                     Study::Cavity { .. } => {
                         if problem.dispersive_qnm.is_some() {
                             let d = nyx_physics::discretise_simplex_only(mesh, "dispersive QNM cavity solver")?;
@@ -1808,6 +1959,21 @@ pub fn run_prepared(
                 (res, None)
             }
         };
+    if matches!(problem.study, Study::Modes { .. })
+        && (!problem.guided_domains.is_empty() || problem.min_fraction > 0.0 || problem.sort_by_neff)
+    {
+        filter_and_sort_guided_modes(
+            &mut result,
+            &GuidedModeFilter {
+                guided_domains: problem.guided_domains.clone(),
+                min_fraction: problem.min_fraction,
+                max_layer_fraction: None,
+                sort_by_neff: problem.sort_by_neff,
+                max_modes: None,
+            },
+        )
+        .map_err(Error::from_kernel)?;
+    }
     if let Some(ref mixed) = check_mixed {
         nyx_physics::check_result_finite_mixed(&result, mixed)?;
     } else {
@@ -1819,6 +1985,13 @@ pub fn run_prepared(
             sol.cell_fields.shrink_to_fit();
         }
     }
+    nyx_physics::append_permittivity_provenance(
+        &problem.permittivity_provenance,
+        "ems",
+        problem.study.kind(),
+        &mut result,
+    );
     result.log.extend(progress.log().into_iter().skip(first_line));
+    diag::maybe_warn_fewer_modes(problem, &mut result);
     Ok(result)
 }

@@ -718,3 +718,71 @@ err_analyse = msg(lambda: nyx.analyse(analysis="polarization", physics="ems", pa
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn g7_4_complex_helpers_in_prelude_work_and_pass_typecheck() {
+    let script = r#"
+import math
+
+z1 = cplx(3.0, 4.0)
+z2 = [1.0, -2.0]
+add_r = cplx_add(z1, 2.0)
+sub_r = cplx_sub(z1, z2)
+mul_r = cplx_mul(z1, z2)       # (3+4j)(1-2j) = 11 - 2j
+div_r = cplx_div(mul_r, z2)    # should recover 3 + 4j
+abs_r = cplx_abs(z1)
+arg_r = cplx_arg(cplx(-1.0, 1.0))
+conj_r = cplx_conj(z1)
+exp_r = cplx_exp([0.0, math.pi]) # e^(i pi) = -1 + 0j
+sqrt_r = cplx_sqrt([0.0, 2.0])  # sqrt(2j) = 1 + 1j
+sqrt_neg = cplx_sqrt(-4.0)      # sqrt(-4) = 0 + 2j
+
+{
+    "add": add_r,
+    "sub": sub_r,
+    "mul": mul_r,
+    "div": div_r,
+    "re": cplx_re(z1),
+    "im": cplx_im(z1),
+    "abs": abs_r,
+    "arg": arg_r,
+    "conj": conj_r,
+    "exp": exp_r,
+    "sqrt": sqrt_r,
+    "sqrt_neg": sqrt_neg,
+}
+"#;
+    let out = run_checked("g7_4_cplx", script);
+    let pair = |key: &str| -> [f64; 2] {
+        let arr = out[key].as_array().unwrap();
+        [arr[0].as_f64().unwrap(), arr[1].as_f64().unwrap()]
+    };
+    assert_eq!(pair("add"), [5.0, 4.0]);
+    assert_eq!(pair("sub"), [2.0, 6.0]);
+    assert_eq!(pair("mul"), [11.0, -2.0]);
+    let div = pair("div");
+    assert!(
+        (div[0] - 3.0).abs() < 1e-12 && (div[1] - 4.0).abs() < 1e-12,
+        "div={div:?}"
+    );
+    assert_eq!(out["re"].as_f64().unwrap(), 3.0);
+    assert_eq!(out["im"].as_f64().unwrap(), 4.0);
+    assert!((out["abs"].as_f64().unwrap() - 5.0).abs() < 1e-12);
+    assert!((out["arg"].as_f64().unwrap() - 0.75 * std::f64::consts::PI).abs() < 1e-12);
+    assert_eq!(pair("conj"), [3.0, -4.0]);
+    let exp = pair("exp");
+    assert!(
+        (exp[0] + 1.0).abs() < 1e-12 && exp[1].abs() < 1e-12,
+        "exp={exp:?}"
+    );
+    let sq = pair("sqrt");
+    assert!(
+        (sq[0] - 1.0).abs() < 1e-12 && (sq[1] - 1.0).abs() < 1e-12,
+        "sqrt={sq:?}"
+    );
+    let sqn = pair("sqrt_neg");
+    assert!(
+        sqn[0].abs() < 1e-12 && (sqn[1] - 2.0).abs() < 1e-12,
+        "sqrt_neg={sqn:?}"
+    );
+}

@@ -1776,6 +1776,7 @@ fn axisym_static_assemble_solve_simplex(
     mesh: &Discretisation,
     spec: &crate::problem::Problem,
     include_residual_stress: bool,
+    pml_clamped: &[usize],
 ) -> Result<(AxisymStaticState, crate::diag::SmsDiag), String> {
     use crate::problem::ThermalSource;
     use femcore::linalg::csr::Coo;
@@ -1785,6 +1786,8 @@ fn axisym_static_assemble_solve_simplex(
     if mesh.dim != 2 {
         return Err("the axisymmetric study needs a 2D mesh (the (r, z) half plane)".into());
     }
+    let static_owned = crate::solid::prestress_static_spec(spec, spec.study.clone());
+    let spec = &static_owned;
     crate::solid::check_labels_pub(mesh, &spec.bcs)?;
     let mut spec_owned = None;
     let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
@@ -1793,8 +1796,22 @@ fn axisym_static_assemble_solve_simplex(
     let tol = axis_tolerance(mesh);
     let coords = mesh.dof_coordinates(order);
     let untouched = untouched_dofs(mesh, order, 2, &spec.inactive);
-    let (fixed, vals, has_z) =
+    let (mut fixed, mut vals, mut has_z) =
         axisym_static_constraints(spec, &coords, n1, tol, untouched, |lbls| boundary_dofs(mesh, lbls, order))?;
+    if spec.bcs.iter().any(|b| matches!(b.kind, crate::problem::BcKind::Pinned)) {
+        let mut pin_map: BTreeMap<usize, f64> = fixed.iter().copied().zip(vals.iter().copied()).collect();
+        let before_z = pin_map.keys().filter(|&&k| k >= n1).count();
+        crate::solid::collect_axis_aligned_pinned_simplex(mesh, order, &spec.bcs, &mut pin_map)?;
+        if pin_map.keys().filter(|&&k| k >= n1).count() > before_z {
+            has_z = true;
+        }
+        fixed = pin_map.keys().copied().collect();
+        vals = pin_map.values().copied().collect();
+    }
+    if !pml_clamped.is_empty() {
+        crate::solid::merge_zero_fixed_nodes(&mut fixed, &mut vals, pml_clamped, 2, n1);
+        has_z = true;
+    }
 
     let c6 = axisym_cell_c6(spec, &mesh.cell_labels)?;
     let sigma_res: Vec<M3> = if include_residual_stress {
@@ -1940,6 +1957,7 @@ fn axisym_static_assemble_solve_mixed(
     dof_map: &MixedLagrangeDofMap,
     spec: &crate::problem::Problem,
     include_residual_stress: bool,
+    pml_clamped: &[usize],
 ) -> Result<(AxisymStaticState, crate::diag::SmsDiag), String> {
     use crate::problem::ThermalSource;
     use femcore::linalg::csr::Coo;
@@ -1948,6 +1966,8 @@ fn axisym_static_assemble_solve_mixed(
     if mixed.dim != 2 {
         return Err("the axisymmetric study needs a 2D mesh (the (r, z) half plane)".into());
     }
+    let static_owned = crate::solid::prestress_static_spec(spec, spec.study.clone());
+    let spec = &static_owned;
     crate::solid::mixed_check_boundary_labels(mixed, &spec.bcs)?;
     let mut spec_owned = None;
     let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
@@ -1957,8 +1977,22 @@ fn axisym_static_assemble_solve_mixed(
     let tol = axis_tolerance_mixed(mixed);
     let coords = dof_map.dof_coordinates(mixed);
     let untouched = crate::solid::mixed_untouched_dofs(mixed, dof_map, 2, &spec.inactive);
-    let (fixed, vals, has_z) =
+    let (mut fixed, mut vals, mut has_z) =
         axisym_static_constraints(spec, &coords, n1, tol, untouched, |lbls| dof_map.boundary_dofs(mixed, lbls))?;
+    if spec.bcs.iter().any(|b| matches!(b.kind, crate::problem::BcKind::Pinned)) {
+        let mut pin_map: BTreeMap<usize, f64> = fixed.iter().copied().zip(vals.iter().copied()).collect();
+        let before_z = pin_map.keys().filter(|&&k| k >= n1).count();
+        crate::solid::collect_axis_aligned_pinned_mixed(mixed, dof_map, &spec.bcs, &mut pin_map)?;
+        if pin_map.keys().filter(|&&k| k >= n1).count() > before_z {
+            has_z = true;
+        }
+        fixed = pin_map.keys().copied().collect();
+        vals = pin_map.values().copied().collect();
+    }
+    if !pml_clamped.is_empty() {
+        crate::solid::merge_zero_fixed_nodes(&mut fixed, &mut vals, pml_clamped, 2, n1);
+        has_z = true;
+    }
 
     let c6 = axisym_cell_c6(spec, &mixed.cell_labels)?;
     let sigma_res: Vec<M3> = if include_residual_stress {
@@ -2147,7 +2181,7 @@ pub fn solve_axisymmetric_static(
     let nc = mesh.n_cells();
     let nloc = mesh.nloc(order);
     let tol = axis_tolerance(mesh);
-    let (st, diag) = axisym_static_assemble_solve_simplex(mesh, spec, false)?;
+    let (st, diag) = axisym_static_assemble_solve_simplex(mesh, spec, false, &[])?;
     let coords = mesh.dof_coordinates(order);
     let grad = gradients_at_nodes(mesh, &st.u0, 2, order);
     let mut s_all = vec![[0.0; 6]; nc * nloc];
@@ -2221,7 +2255,7 @@ pub fn solve_axisymmetric_static_mixed(
     let nc = mixed.n_cells();
     let stride = mixed.max_lagrange_nloc(space);
     let tol = axis_tolerance_mixed(mixed);
-    let (st, diag) = axisym_static_assemble_solve_mixed(mixed, &dof_map, spec, false)?;
+    let (st, diag) = axisym_static_assemble_solve_mixed(mixed, &dof_map, spec, false, &[])?;
     let coords = dof_map.dof_coordinates(mixed);
     let mut s_all = vec![[f64::NAN; 6]; nc * stride];
     let mut st_all = vec![[f64::NAN; 6]; nc * stride];
@@ -2399,8 +2433,9 @@ pub(crate) fn assemble_axisym_prestress_simplex(
     spec: &crate::problem::Problem,
     m_az: f64,
     pml_cells: &[bool],
+    pml_clamped: &[usize],
 ) -> Result<(CCsr, f64), String> {
-    let (st, _) = axisym_static_assemble_solve_simplex(mesh, spec, true)?;
+    let (st, _) = axisym_static_assemble_solve_simplex(mesh, spec, true, pml_clamped)?;
     let order = spec.order;
     let n1 = mesh.n_dofs(order);
     let deg = (2 * order + 4).max(6);
@@ -2455,8 +2490,9 @@ pub(crate) fn assemble_axisym_prestress_mixed(
     spec: &crate::problem::Problem,
     m_az: f64,
     pml_cells: &[bool],
+    pml_clamped: &[usize],
 ) -> Result<(CCsr, f64), String> {
-    let (st, _) = axisym_static_assemble_solve_mixed(mixed, dof_map, spec, true)?;
+    let (st, _) = axisym_static_assemble_solve_mixed(mixed, dof_map, spec, true, pml_clamped)?;
     let space = dof_map.space;
     let order = space.order();
     let n1 = dof_map.n_dofs;

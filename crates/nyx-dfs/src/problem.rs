@@ -11,7 +11,7 @@ use femcore::props::{LinearSolver, Materials, PmlDir};
 use nyx_physics::decode::{
     domain_names_by_label, materials_by_label, resolve_conditions, tls_interfaces_from_spec, Params,
 };
-use nyx_physics::{Ctx, Error, MaterialAssign, Physics, ProblemSpec, TlsInterfaces};
+use nyx_physics::{Ctx, Error, Physics, ProblemSpec, TlsInterfaces};
 use std::collections::BTreeMap;
 
 /// Exact CODATA 2018 Stefan-Boltzmann constant `sigma_SB` in `W / (m^2 K^4)`.
@@ -1121,9 +1121,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             ));
         }
         if formulation == "planar_bem" {
-            if bcs.iter().any(|bc| matches!(bc.kind, BcKind::FarField { .. } | BcKind::InfiniteElement(_))) {
+            if bcs
+                .iter()
+                .any(|bc| matches!(bc.kind, BcKind::Open { .. } | BcKind::FarField { .. } | BcKind::InfiniteElement(_)))
+            {
                 return Err(Error::Unsupported(
-                    "planar_bem models open half-spaces via its layered Green's function and does not support volumetric 'far_field' or 'infinite_element' conditions".into(),
+                    "planar_bem models open half-spaces via its layered Green's function and does not support volumetric 'open', 'far_field', or 'infinite_element' conditions".into(),
                 ));
             }
             if flux_bounds != "none" {
@@ -1174,46 +1177,47 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             TempTensor::Uniaxial { perp, par } => is_nonconst_curve(perp) || is_nonconst_curve(par),
         };
         for (region, assign) in &spec.materials {
-            let (mat_name, euler) = match assign {
-                MaterialAssign::Named(n) => (n.as_str(), [0.0; 3]),
-                MaterialAssign::Oriented { material, euler_deg } => (material.as_str(), *euler_deg),
-                _ => continue,
-            };
+            let Some((mat_name, euler)) = assign.library_ref() else { continue };
+            let overrides = assign.inline_overrides();
             let labels = ctx.resolver.domains(region)?;
             let mat = lib.require(mat_name).map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
             if study.is_heat() {
-                if mat.thermal.conductivity.is_none() && mat.thermal.conductivity_t.is_none() {
-                    return Err(Error::invalid(format!(
-                        "region '{region}': material '{}' has no thermal conductivity ('k' / [thermal] conductivity) and cannot be used in {}",
-                        mat.name,
-                        study.kind()
-                    )));
-                }
-                if let Some(kt) = mat.thermal.conductivity_t.as_ref().filter(|t| is_nonconst_tensor(t)) {
-                    for &l in &labels {
-                        k_curves.insert(l, (kt.clone(), euler));
+                if !overrides.is_some_and(|o| o.contains_key("k")) {
+                    if mat.thermal.conductivity.is_none() && mat.thermal.conductivity_t.is_none() {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': material '{}' has no thermal conductivity ('k' / [thermal] conductivity) and cannot be used in {}",
+                            mat.name,
+                            study.kind()
+                        )));
+                    }
+                    if let Some(kt) = mat.thermal.conductivity_t.as_ref().filter(|t| is_nonconst_tensor(t)) {
+                        for &l in &labels {
+                            k_curves.insert(l, (kt.clone(), euler));
+                        }
                     }
                 }
                 if matches!(study, Study::HeatTransient { .. }) {
-                    if mat.density.is_none() {
+                    if !overrides.is_some_and(|o| o.contains_key("rho")) && mat.density.is_none() {
                         return Err(Error::invalid(format!(
                             "region '{region}': material '{}' has no density ('rho') and cannot be used in heat_transient",
                             mat.name
                         )));
                     }
-                    if mat.thermal.specific_heat.is_none() && mat.thermal.specific_heat_t.is_none() {
-                        return Err(Error::invalid(format!(
-                            "region '{region}': material '{}' has no specific_heat ('Cp' / [thermal] specific_heat) and cannot be used in heat_transient",
-                            mat.name
-                        )));
-                    }
-                    if let Some(cpt) = mat.thermal.specific_heat_t.as_ref().filter(|c| is_nonconst_curve(c)) {
-                        for &l in &labels {
-                            cp_curves.insert(l, cpt.clone());
+                    if !overrides.is_some_and(|o| o.contains_key("cp")) {
+                        if mat.thermal.specific_heat.is_none() && mat.thermal.specific_heat_t.is_none() {
+                            return Err(Error::invalid(format!(
+                                "region '{region}': material '{}' has no specific_heat ('Cp' / [thermal] specific_heat) and cannot be used in heat_transient",
+                                mat.name
+                            )));
+                        }
+                        if let Some(cpt) = mat.thermal.specific_heat_t.as_ref().filter(|c| is_nonconst_curve(c)) {
+                            for &l in &labels {
+                                cp_curves.insert(l, cpt.clone());
+                            }
                         }
                     }
                 }
-            } else if study.is_conduction() {
+            } else if study.is_conduction() && !overrides.is_some_and(|o| o.contains_key("sigma")) {
                 if let Some(st) = mat.electrical.conductivity_t.as_ref().filter(|t| is_nonconst_tensor(t)) {
                     for &l in &labels {
                         sigma_curves.insert(l, (st.clone(), euler));

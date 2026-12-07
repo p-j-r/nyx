@@ -616,3 +616,63 @@ fn o4_4_levin_dissipation_and_gaussian_half_space_factor_8_oracle() {
         .unwrap();
     assert!((rep_json["s_x_m2_Hz"].as_f64().unwrap() - rep.s_x_m2_hz).abs() < 1.0e-35);
 }
+
+#[test]
+fn ux_s5_3_normal_fock_convergence_check() {
+    use nyx_analysis::epr::project_rom_modes;
+    use nyx_analysis::hamiltonian_with_params;
+    use nyx_physics::{CircuitRom, RomPort};
+    // Transmon matching C_j = 32.308 fF, alpha ~ -344.77 MHz (E_J/h = 15 GHz, C_shunt = 30.0 fF -> C_tot ~ 62.308 fF)
+    let ej_hz = 15.0e9_f64;
+    let c_q = 62.308e-15_f64;
+    let c_r = 70.0e-15_f64;
+    let c_g = 3.0e-15_f64;
+    let omega_r = 2.0 * PI * 6.8e9_f64;
+    let l_r_inv = omega_r * omega_r * (c_r + c_g);
+    let scale = jj_flux_scale();
+    let mut rom = CircuitRom {
+        ports: vec![RomPort {
+            name: "jj1".into(),
+            kind: "lumped_jj".into(),
+            l_j_h: Some(scale / ej_hz),
+            e_j_hz: Some(ej_hz),
+            c_j_f: 32.308e-15,
+            e_l_hz: None,
+            phi_ext_rad: 0.0,
+            n_g: 0.0,
+            squid_asymmetry: None,
+            z0_ohm: None,
+            direction: [0.0, 1.0, 0.0],
+            formulation: "rank1".into(),
+            dc_shunted: None,
+        }],
+        r_static: 0,
+        r_dyn: 2,
+        k_r: vec![vec![0.0, 0.0], vec![0.0, MU0 * l_r_inv]],
+        c_r: vec![],
+        m_r: vec![vec![(c_q + c_g) / EPS0, -c_g / EPS0], vec![-c_g / EPS0, (c_r + c_g) / EPS0]],
+        b_r: vec![vec![1.0], vec![0.0]],
+        c_port_f: vec![],
+        modes: vec![],
+    };
+    rom.modes = project_rom_modes(&rom, &rom.ports).unwrap();
+    let res = SolveResult { scalars: vec![rom.scalar()], ..Default::default() };
+    let mut alphas = Vec::new();
+    for &n in &[4usize, 5, 6, 7, 8, 10, 12, 14, 16, 20] {
+        let rep = hamiltonian_with_params(&res, &json!({ "basis": "normal_fock", "fock_trunc": [n, 5] })).unwrap();
+        eprintln!(
+            "UX-S5-3 N={n:2}: f01={:.6} GHz, alpha={:.4} MHz, bnd_occ={:.3e}, warn={:?}",
+            rep.f01_hz[0] / 1e9,
+            rep.alpha_hz[0] / 1e6,
+            rep.max_fock_boundary_occupation,
+            rep.fock_truncation_warning
+        );
+        alphas.push((n, rep.alpha_hz[0], rep.max_fock_boundary_occupation));
+    }
+    let alpha_12 = alphas.iter().find(|x| x.0 == 12).unwrap().1;
+    let alpha_20 = alphas.iter().find(|x| x.0 == 20).unwrap().1;
+    assert!(
+        (alpha_12 - alpha_20).abs() / alpha_20.abs() < 1e-3,
+        "normal_fock N=12 vs N=20 diverged: {alpha_12} vs {alpha_20}"
+    );
+}

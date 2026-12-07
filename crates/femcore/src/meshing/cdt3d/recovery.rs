@@ -16,19 +16,22 @@ use super::predicates::{
 use super::{Cdt3dOptions, PlcCrease3, PlcInput3, PlcTri3};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Recursively emits all leaf subsegments of constrained segment `(a, b)` using `children`.
+/// Iteratively emits all leaf subsegments of constrained segment `(a, b)` using `children`.
 pub(super) fn collect_leaf_subsegments(
     a: u32,
     b: u32,
     children: &BTreeMap<[u32; 2], u32>,
     out: &mut Vec<[u32; 2]>,
 ) {
-    let key = sorted_edge(a, b);
-    if let Some(&m) = children.get(&key) {
-        collect_leaf_subsegments(a, m, children, out);
-        collect_leaf_subsegments(m, b, children, out);
-    } else {
-        out.push(key);
+    let mut stack = vec![(a, b)];
+    while let Some((ca, cb)) = stack.pop() {
+        let key = sorted_edge(ca, cb);
+        if let Some(&m) = children.get(&key) {
+            stack.push((m, cb));
+            stack.push((ca, m));
+        } else {
+            out.push(key);
+        }
     }
 }
 
@@ -58,12 +61,15 @@ fn collect_directed_chain_excl_end(
     children: &BTreeMap<[u32; 2], u32>,
     out: &mut Vec<u32>,
 ) {
-    let key = sorted_edge(a, b);
-    if let Some(&m) = children.get(&key) {
-        collect_directed_chain_excl_end(a, m, children, out);
-        collect_directed_chain_excl_end(m, b, children, out);
-    } else {
-        out.push(a);
+    let mut stack = vec![(a, b)];
+    while let Some((ca, cb)) = stack.pop() {
+        let key = sorted_edge(ca, cb);
+        if let Some(&m) = children.get(&key) {
+            stack.push((m, cb));
+            stack.push((ca, m));
+        } else {
+            out.push(ca);
+        }
     }
 }
 
@@ -77,144 +83,148 @@ fn triangulate_plc_polygon_rec(
     out_tris: &mut Vec<PlcTri3>,
     new_chords: &mut Vec<[u32; 2]>,
 ) {
-    let k = poly.len();
-    if k < 3 {
-        return;
-    }
-    if k == 3 {
-        let (p0, p1, p2) = (
-            dt.pts[poly[0] as usize],
-            dt.pts[poly[1] as usize],
-            dt.pts[poly[2] as usize],
-        );
-        let area = dot3(cross3(sub3(p1, p0), sub3(p2, p0)), n_unit);
-        if area.abs() > area_eps {
-            out_tris.push(PlcTri3 {
-                v: [poly[0], poly[1], poly[2]],
-                ..t_orig
-            });
+    let mut work_stack: Vec<Vec<u32>> = vec![poly.to_vec()];
+    while let Some(cur_poly) = work_stack.pop() {
+        let k = cur_poly.len();
+        if k < 3 {
+            continue;
         }
-        return;
-    }
+        if k == 3 {
+            let (p0, p1, p2) = (
+                dt.pts[cur_poly[0] as usize],
+                dt.pts[cur_poly[1] as usize],
+                dt.pts[cur_poly[2] as usize],
+            );
+            let area = dot3(cross3(sub3(p1, p0), sub3(p2, p0)), n_unit);
+            if area.abs() > area_eps {
+                out_tris.push(PlcTri3 {
+                    v: [cur_poly[0], cur_poly[1], cur_poly[2]],
+                    ..t_orig
+                });
+            }
+            continue;
+        }
 
-    let mut best: Option<(bool, f64, usize, usize)> = None;
-    for i in 0..k {
-        let pi = dt.pts[poly[i] as usize];
-        for j in (i + 2)..k {
-            if i == 0 && j + 1 == k {
-                continue;
-            }
-            let pj = dt.pts[poly[j] as usize];
-            let d = sub3(pj, pi);
-            let mut has_neg = false;
-            let mut has_pos = false;
-            for &pv in &poly[(i + 1)..j] {
-                let s = dot3(cross3(d, sub3(dt.pts[pv as usize], pi)), n_unit);
-                if s.abs() > area_eps {
-                    has_neg = true;
-                    break;
+        let mut best: Option<(bool, f64, usize, usize)> = None;
+        for i in 0..k {
+            let pi = dt.pts[cur_poly[i] as usize];
+            for j in (i + 2)..k {
+                if i == 0 && j + 1 == k {
+                    continue;
                 }
-            }
-            if !has_neg {
-                continue;
-            }
-            for &pv in &poly[(j + 1)..k] {
-                let s = dot3(cross3(d, sub3(dt.pts[pv as usize], pi)), n_unit);
-                if s.abs() > area_eps {
-                    has_pos = true;
-                    break;
+                let pj = dt.pts[cur_poly[j] as usize];
+                let d = sub3(pj, pi);
+                let mut has_neg = false;
+                let mut has_pos = false;
+                for &pv in &cur_poly[(i + 1)..j] {
+                    let s = dot3(cross3(d, sub3(dt.pts[pv as usize], pi)), n_unit);
+                    if s.abs() > area_eps {
+                        has_neg = true;
+                        break;
+                    }
                 }
-            }
-            if !has_pos {
-                for &pv in &poly[..i] {
+                if !has_neg {
+                    continue;
+                }
+                for &pv in &cur_poly[(j + 1)..k] {
                     let s = dot3(cross3(d, sub3(dt.pts[pv as usize], pi)), n_unit);
                     if s.abs() > area_eps {
                         has_pos = true;
                         break;
                     }
                 }
-            }
-            if !has_pos {
-                continue;
-            }
-            let not_in_dt = !dt.has_edge(poly[i], poly[j]);
-            let l2 = dot3(d, d);
-            let better = match best {
-                None => true,
-                Some((b_not, b_l2, bi, bj)) => {
-                    (!not_in_dt && b_not)
-                        || (not_in_dt == b_not
-                            && (l2.total_cmp(&b_l2) == std::cmp::Ordering::Less
-                                || (l2 == b_l2 && (i, j) < (bi, bj))))
-                }
-            };
-            if better {
-                best = Some((not_in_dt, l2, i, j));
-            }
-        }
-    }
-
-    let Some((not_in_dt, _, i, j)) = best else {
-        // Choose fan apex maximizing valid non-collinear triangle count and minimum area; skip
-        // degenerate collinear triangles (`|area| <= area_eps`).
-        let tri_area = |a: u32, b: u32, c: u32| -> f64 {
-            let pa = dt.pts[a as usize];
-            let pb = dt.pts[b as usize];
-            let pc = dt.pts[c as usize];
-            dot3(cross3(sub3(pb, pa), sub3(pc, pa)), n_unit)
-        };
-        let mut best_apex = 0usize;
-        let mut best_key: (usize, f64) = (0, -1.0);
-        for apex in 0..k {
-            let mut cnt = 0usize;
-            let mut min_a = f64::INFINITY;
-            let mut ok_signs = true;
-            let mut sign = 0.0f64;
-            for m in 1..(k - 1) {
-                let b = (apex + m) % k;
-                let c = (apex + m + 1) % k;
-                let a = tri_area(poly[apex], poly[b], poly[c]);
-                if a.abs() > area_eps {
-                    if sign == 0.0 {
-                        sign = a.signum();
-                    } else if a * sign < 0.0 {
-                        ok_signs = false;
-                        break;
+                if !has_pos {
+                    for &pv in &cur_poly[..i] {
+                        let s = dot3(cross3(d, sub3(dt.pts[pv as usize], pi)), n_unit);
+                        if s.abs() > area_eps {
+                            has_pos = true;
+                            break;
+                        }
                     }
-                    cnt += 1;
-                    min_a = min_a.min(a.abs());
+                }
+                if !has_pos {
+                    continue;
+                }
+                let not_in_dt = !dt.has_edge(cur_poly[i], cur_poly[j]);
+                let l2 = dot3(d, d);
+                let better = match best {
+                    None => true,
+                    Some((b_not, b_l2, bi, bj)) => {
+                        (!not_in_dt && b_not)
+                            || (not_in_dt == b_not
+                                && (l2.total_cmp(&b_l2) == std::cmp::Ordering::Less
+                                    || (l2 == b_l2 && (i, j) < (bi, bj))))
+                    }
+                };
+                if better {
+                    best = Some((not_in_dt, l2, i, j));
                 }
             }
-            if !ok_signs || cnt == 0 {
-                continue;
-            }
-            let key = (cnt, min_a);
-            if key.0 > best_key.0 || (key.0 == best_key.0 && key.1 > best_key.1) {
-                best_key = key;
-                best_apex = apex;
-            }
         }
-        for m in 1..(k - 1) {
-            let b = (best_apex + m) % k;
-            let c = (best_apex + m + 1) % k;
-            if tri_area(poly[best_apex], poly[b], poly[c]).abs() > area_eps {
-                out_tris.push(PlcTri3 {
-                    v: [poly[best_apex], poly[b], poly[c]],
-                    ..t_orig
-                });
+
+        let Some((not_in_dt, _, i, j)) = best else {
+            // Choose fan apex maximizing valid non-collinear triangle count and minimum area; skip
+            // degenerate collinear triangles (`|area| <= area_eps`).
+            let tri_area = |a: u32, b: u32, c: u32| -> f64 {
+                let pa = dt.pts[a as usize];
+                let pb = dt.pts[b as usize];
+                let pc = dt.pts[c as usize];
+                dot3(cross3(sub3(pb, pa), sub3(pc, pa)), n_unit)
+            };
+            let mut best_apex = 0usize;
+            let mut best_key: (usize, f64) = (0, -1.0);
+            for apex in 0..k {
+                let mut cnt = 0usize;
+                let mut min_a = f64::INFINITY;
+                let mut ok_signs = true;
+                let mut sign = 0.0f64;
+                for m in 1..(k - 1) {
+                    let b = (apex + m) % k;
+                    let c = (apex + m + 1) % k;
+                    let a = tri_area(cur_poly[apex], cur_poly[b], cur_poly[c]);
+                    if a.abs() > area_eps {
+                        if sign == 0.0 {
+                            sign = a.signum();
+                        } else if a * sign < 0.0 {
+                            ok_signs = false;
+                            break;
+                        }
+                        cnt += 1;
+                        min_a = min_a.min(a.abs());
+                    }
+                }
+                if !ok_signs || cnt == 0 {
+                    continue;
+                }
+                let key = (cnt, min_a);
+                if key.0 > best_key.0 || (key.0 == best_key.0 && key.1 > best_key.1) {
+                    best_key = key;
+                    best_apex = apex;
+                }
             }
+            for m in 1..(k - 1) {
+                let b = (best_apex + m) % k;
+                let c = (best_apex + m + 1) % k;
+                if tri_area(cur_poly[best_apex], cur_poly[b], cur_poly[c]).abs() > area_eps {
+                    out_tris.push(PlcTri3 {
+                        v: [cur_poly[best_apex], cur_poly[b], cur_poly[c]],
+                        ..t_orig
+                    });
+                }
+            }
+            continue;
+        };
+        if not_in_dt {
+            new_chords.push(sorted_edge(cur_poly[i], cur_poly[j]));
         }
-        return;
-    };
-    if not_in_dt {
-        new_chords.push(sorted_edge(poly[i], poly[j]));
+        let sub1: Vec<u32> = cur_poly[i..=j].to_vec();
+        let mut sub2: Vec<u32> = Vec::with_capacity(k - (j - i) + 2);
+        sub2.extend_from_slice(&cur_poly[j..]);
+        sub2.extend_from_slice(&cur_poly[..=i]);
+        // Push sub2 first so sub1 pops first, matching the original recursive evaluation order.
+        work_stack.push(sub2);
+        work_stack.push(sub1);
     }
-    let sub1: Vec<u32> = poly[i..=j].to_vec();
-    let mut sub2: Vec<u32> = Vec::with_capacity(k - (j - i) + 2);
-    sub2.extend_from_slice(&poly[j..]);
-    sub2.extend_from_slice(&poly[..=i]);
-    triangulate_plc_polygon_rec(t_orig, &sub1, dt, n_unit, area_eps, out_tris, new_chords);
-    triangulate_plc_polygon_rec(t_orig, &sub2, dt, n_unit, area_eps, out_tris, new_chords);
 }
 
 fn reconstruct_plc_tris_from_chains(
@@ -316,7 +326,23 @@ pub(super) fn classify_feature_edges(
     features
 }
 
-/// Conformally subdivides PLC feature edges exceeding `1.5 * local_h` (up to 5 passes).
+fn aabb_box_dist3(alo: [f64; 3], ahi: [f64; 3], blo: [f64; 3], bhi: [f64; 3]) -> f64 {
+    let gap = |a0: f64, a1: f64, b0: f64, b1: f64| -> f64 {
+        if a1 < b0 {
+            b0 - a1
+        } else if b1 < a0 {
+            a0 - b1
+        } else {
+            0.0
+        }
+    };
+    let dx = gap(alo[0], ahi[0], blo[0], bhi[0]);
+    let dy = gap(alo[1], ahi[1], blo[1], bhi[1]);
+    let dz = gap(alo[2], ahi[2], blo[2], bhi[2]);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Conformally subdivides PLC feature edges exceeding `1.5 * local_h` (up to 10 passes).
 pub(super) fn subdivide_plc_long_edges(
     pts: &mut Vec<[f64; 3]>,
     tris: &mut Vec<PlcTri3>,
@@ -325,7 +351,7 @@ pub(super) fn subdivide_plc_long_edges(
     opts: &Cdt3dOptions,
     orbits: &mut PeriodicOrbits3,
 ) {
-    let tri_target_h = |t: &PlcTri3| -> f64 {
+    let tri_target_h = |t: &PlcTri3, pts: &[[f64; 3]]| -> f64 {
         let mut h_tri = opts.max_edge_len.unwrap_or(f64::INFINITY);
         if let Some(rp) = t.region_pos {
             if let Some(&rh) = plc.region_sizes.get(&rp) {
@@ -344,6 +370,33 @@ pub(super) fn subdivide_plc_long_edges(
         if let Some(&fh) = plc.face_sizes.get(&t.face_id) {
             if fh > 0.0 && fh.is_finite() {
                 h_tri = h_tri.min(fh);
+            }
+        }
+        if !plc.box_sizes.is_empty() {
+            let p0 = pts[t.v[0] as usize];
+            let p1 = pts[t.v[1] as usize];
+            let p2 = pts[t.v[2] as usize];
+            let tlo = [
+                p0[0].min(p1[0]).min(p2[0]),
+                p0[1].min(p1[1]).min(p2[1]),
+                p0[2].min(p1[2]).min(p2[2]),
+            ];
+            let thi = [
+                p0[0].max(p1[0]).max(p2[0]),
+                p0[1].max(p1[1]).max(p2[1]),
+                p0[2].max(p1[2]).max(p2[2]),
+            ];
+            for (blo, bhi, rf, bh) in &plc.box_sizes {
+                let applies = rf.as_ref().is_none_or(|rids| {
+                    [t.region_pos, t.region_neg]
+                        .into_iter()
+                        .flatten()
+                        .any(|r| rids.contains(&r))
+                });
+                if applies && *bh > 0.0 && bh.is_finite() {
+                    let d = aabb_box_dist3(tlo, thi, *blo, *bhi);
+                    h_tri = h_tri.min(*bh + 0.3 * d);
+                }
             }
         }
         h_tri
@@ -456,14 +509,15 @@ pub(super) fn subdivide_plc_long_edges(
             *tris = next_tris;
         };
 
-    for _pass in 0..5 {
-        if pts.len() >= 8_000 {
+    let max_plc_pts = (opts.max_steiner_points / 8).clamp(8_000, 64_000);
+    for _pass in 0..10 {
+        if pts.len() >= max_plc_pts {
             break;
         }
         let feature_edges = classify_feature_edges(pts, tris, creases);
         let mut edge_h: BTreeMap<[u32; 2], f64> = BTreeMap::new();
         for t in tris.iter() {
-            let h_tri = tri_target_h(t);
+            let h_tri = tri_target_h(t, pts);
             if !h_tri.is_finite() {
                 continue;
             }

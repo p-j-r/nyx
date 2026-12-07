@@ -1089,6 +1089,9 @@ impl App {
                                 let lbl = match ma {
                                     MaterialAssign::Named(n)
                                     | MaterialAssign::Oriented { material: n, .. } => n.clone(),
+                                    MaterialAssign::Override { material, .. } => {
+                                        format!("{material} (modified)")
+                                    }
                                     MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => {
                                         "Custom".into()
                                     }
@@ -1908,6 +1911,7 @@ impl App {
                         let shown = match &cur {
                             Some(MaterialAssign::Named(n)) => n.clone(),
                             Some(MaterialAssign::Oriented { material, .. }) => format!("{material} (rotated)"),
+                            Some(MaterialAssign::Override { material, .. }) => format!("{material} (modified)"),
                             Some(MaterialAssign::Props(_)) | Some(MaterialAssign::PropsTensor(_)) => "Custom values".into(),
                             None => "none".into(),
                         };
@@ -1938,49 +1942,79 @@ impl App {
                         {
                             park_req = Some(base.clone());
                         }
-                        if let Some(MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. }) = &cur {
-                            if let Some(ent) = entries.iter().find(|e| &e.name == n) {
+                        if let Some(n) = cur.as_ref().and_then(|m| m.library_name()) {
+                            if let Some(ent) = entries.iter().find(|e| e.name == n) {
                                 if !ent.preview.is_empty() {
                                     ui.weak(&ent.preview);
                                 }
                             }
                         }
-                        if !is_props && cur.is_some() && ui.small_button(if expanded { "▾" } else { "▸" }).on_hover_text("Details, orientation & evaluator").clicked() {
+                        if !is_props
+                            && cur.is_some()
+                            && kit::icon_button(
+                                ui,
+                                ("mat_exp_btn", &active, key),
+                                if expanded {
+                                    crate::icons::Icon::ChevronDown
+                                } else {
+                                    crate::icons::Icon::ChevronRight
+                                },
+                                "Details, orientation & evaluator",
+                                true,
+                                false,
+                            )
+                            .activated
+                        {
                             expanded = !expanded;
                         }
-                        ui.menu_button("⋯", |ui| {
-                            if ui.add_enabled(cur_for_menu.is_some(), egui::Button::new("Apply to all regions")).clicked() {
-                                apply_assign_all = cur_for_menu.clone();
-                                ui.close();
-                            }
-                            if ui.add_enabled(!is_props, egui::Button::new("Switch to Custom values")).clicked() {
-                                make_custom = Some(key_clone.clone());
-                                expanded = true;
-                                ui.close();
-                            }
-                            if is_parked {
-                                if ui.button("Restore region").clicked() {
-                                    unpark_req = Some(base_clone.clone());
-                                    ui.close();
-                                }
-                            } else if can_park && ui.button("Park region").clicked() {
-                                park_req = Some(base_clone.clone());
-                                ui.close();
-                            }
-                            if ui.add_enabled(cur_for_menu.is_some(), egui::Button::new("Clear material")).clicked() {
-                                clear_mat = Some((key_clone.clone(), base_clone.clone()));
-                                ui.close();
-                            }
-                            if ui.button("Copy region name").clicked() {
-                                ui.ctx().copy_text(base_clone.clone());
-                                ui.close();
-                            }
-                        })
-                        .response
-                        .on_hover_text("Region actions");
+                        let mat_tray_key = format!("mat_{active}_{key}");
+                        kit::row_overflow_button(ui, &mat_tray_key, "Region actions");
                     });
                         if row.response.hovered() {
                             hovered_domains.push(dom_id);
+                        }
+                        if kit::is_row_tray_open(ui.ctx(), &format!("mat_{active}_{key}")) {
+                            kit::show_row_tray(ui, ("mat_tray", &active, key), |ui| {
+                                if kit::tray_button(
+                                    ui,
+                                    "Apply to all regions",
+                                    cur_for_menu.is_some(),
+                                    false,
+                                )
+                                .activated
+                                {
+                                    apply_assign_all = cur_for_menu.clone();
+                                }
+                                if kit::tray_button(ui, "Switch to Custom values", !is_props, false)
+                                    .activated
+                                {
+                                    make_custom = Some(key_clone.clone());
+                                    expanded = true;
+                                }
+                                if is_parked {
+                                    if kit::tray_button(ui, "Restore region", true, false).activated
+                                    {
+                                        unpark_req = Some(base_clone.clone());
+                                    }
+                                } else if can_park
+                                    && kit::tray_button(ui, "Park region", true, false).activated
+                                {
+                                    park_req = Some(base_clone.clone());
+                                }
+                                if kit::tray_button(
+                                    ui,
+                                    "Clear material",
+                                    cur_for_menu.is_some(),
+                                    true,
+                                )
+                                .activated
+                                {
+                                    clear_mat = Some((key_clone.clone(), base_clone.clone()));
+                                }
+                                if kit::tray_button(ui, "Copy region name", true, false).activated {
+                                    ui.ctx().copy_text(base_clone.clone());
+                                }
+                            });
                         }
 
                         // Expanded details or custom properties editor
@@ -2009,6 +2043,26 @@ impl App {
                                     ui.weak(format!(
                                         "Bunge angles: [{:.1}°, {:.1}°, {:.1}°]",
                                         euler_deg[0], euler_deg[1], euler_deg[2]
+                                    ));
+                                }
+                            }
+                            Some(MaterialAssign::Override {
+                                material,
+                                euler_deg,
+                                overrides,
+                            }) => {
+                                if expanded {
+                                    self.material_summary(ui, &material, &mut spec, key, euler_deg);
+                                    for (ov_name, ov_val) in &overrides {
+                                        ui.horizontal(|ui| {
+                                            ui.label(ov_name);
+                                            ui.monospace(format!("{ov_val:?}"));
+                                        });
+                                    }
+                                } else if let Some(ed) = euler_deg {
+                                    ui.weak(format!(
+                                        "Bunge angles: [{:.1}°, {:.1}°, {:.1}°]",
+                                        ed[0], ed[1], ed[2]
                                     ));
                                 }
                             }
@@ -2189,9 +2243,7 @@ impl App {
                 }
 
                 if let Some(ma) = apply_assign_all {
-                    if let MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. } =
-                        &ma
-                    {
+                    if let Some(n) = ma.library_name() {
                         record_recent(&mut recent, n);
                     }
                     for (_, k) in &regions {
@@ -2701,6 +2753,17 @@ impl App {
                 .engine
                 .describe_material(n)
                 .is_ok_and(|d| d["piezoelectric"] == true),
+            MaterialAssign::Override {
+                material,
+                overrides,
+                ..
+            } => {
+                overrides.contains_key("piezo_e")
+                    || self
+                        .engine
+                        .describe_material(material)
+                        .is_ok_and(|d| d["piezoelectric"] == true)
+            }
             MaterialAssign::PropsTensor(m) => m.contains_key("piezo_e"),
             MaterialAssign::Props(m) => m.contains_key("piezo_e"),
         })
@@ -3102,36 +3165,54 @@ impl App {
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").on_hover_text("remove this condition").clicked() {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if kit::icon_button(
+                                ui,
+                                ("bc_rm", &active, i),
+                                crate::icons::Icon::Trash,
+                                "Remove condition",
+                                true,
+                                true,
+                            )
+                            .activated
+                            {
                                 remove_range = Some(i..i + 1);
                             }
-                            ui.menu_button("⋯", |ui| {
-                                if ui.button("Duplicate condition").clicked() {
-                                    dup_idx = Some(i);
-                                    ui.close();
-                                }
-                                if is_boundary && has_mesh
-                                    && ui
-                                        .button(if is_picking_this { "Stop picking" } else { "Pick on mesh" })
-                                        .clicked()
-                                {
-                                    pick = Some(if is_picking_this { None } else { Some(i) });
-                                    ui.close();
-                                }
-                                if !on_snap.trim().is_empty() && ui.button("Copy selector").clicked() {
-                                    ui.ctx().copy_text(on_snap.clone());
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("Remove condition").clicked() {
-                                    remove_range = Some(i..i + 1);
-                                    ui.close();
-                                }
-                            })
-                            .response
-                            .on_hover_text("Condition actions");
+                            let bc_tray_key = format!("bc_{active}_{i}");
+                            kit::row_overflow_button(ui, &bc_tray_key, "Condition actions");
                         });
                     });
+                if kit::is_row_tray_open(ui.ctx(), &format!("bc_{active}_{i}")) {
+                    kit::show_row_tray(ui, ("bc_tray", &active, i), |ui| {
+                        if kit::tray_button(ui, "Duplicate condition", true, false).activated {
+                            dup_idx = Some(i);
+                        }
+                        if is_boundary
+                            && has_mesh
+                            && kit::tray_button(
+                                ui,
+                                if is_picking_this {
+                                    "Stop picking"
+                                } else {
+                                    "Pick on mesh"
+                                },
+                                true,
+                                false,
+                            )
+                            .activated
+                        {
+                            pick = Some(if is_picking_this { None } else { Some(i) });
+                        }
+                        if !on_snap.trim().is_empty()
+                            && kit::tray_button(ui, "Copy selector", true, false).activated
+                        {
+                            ui.ctx().copy_text(on_snap.clone());
+                        }
+                        if kit::tray_button(ui, "Remove condition", true, true).activated {
+                            remove_range = Some(i..i + 1);
+                        }
+                    });
+                }
                 if let Some(k) = &kind {
                     if !k.doc.is_empty() {
                         ui.weak(&k.doc);

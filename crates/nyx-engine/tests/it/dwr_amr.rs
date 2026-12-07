@@ -164,7 +164,7 @@ fn setup_ems_cavity_pml_engine(h: f64, adapt_passes: Option<usize>) -> Engine {
     e
 }
 
-fn setup_ems_driven_pml_engine(h: f64, adapt_passes: Option<usize>) -> Engine {
+fn setup_ems_driven_pml_engine_with(h: f64, order: usize, adapt_passes: Option<usize>) -> Engine {
     let mut e = Engine::new();
     c(&mut e, "project_new", json!({ "title": "ScattererPmlDrivenDWR", "dim": 3, "h": h }));
     c(&mut e, "add_box", json!({ "name": "cav", "min": [0.0, 0.0, 0.0], "max": [0.020, 0.024, 0.008] }));
@@ -214,7 +214,7 @@ fn setup_ems_driven_pml_engine(h: f64, adapt_passes: Option<usize>) -> Engine {
         json!({
             "physics": "ems",
             "study": "driven",
-            "order": 1,
+            "order": order,
             "study_params": { "freqs_hz": [9.0e9], "prom_tol": 0.0 }
         }),
     );
@@ -407,9 +407,15 @@ fn ems_cavity_pml_dwr_amr_reduces_q_error_with_pml_share() {
     assert!(err_amr < err_uni, "expected DWR Q error ({err_amr:.3}) < uniform ({err_uni:.3})");
 }
 
+fn setup_ems_driven_pml_engine(h: f64, adapt_passes: Option<usize>) -> Engine {
+    setup_ems_driven_pml_engine_with(h, 1, adapt_passes)
+}
+
 #[test]
 fn ems_driven_pml_dwr_amr_reduces_s21_error_with_pml_share() {
-    let mut e_ref = setup_ems_driven_pml_engine(0.00125, None);
+    // Use order-2 Nédélec elements for the reference solve so |S21|_ref is free of
+    // order-1 discretization bias around the sharp 90-degree dielectric post corners.
+    let mut e_ref = setup_ems_driven_pml_engine_with(0.0022, 2, None);
     c(&mut e_ref, "solve_run", json!({}));
     let res_ref = e_ref.result("ems").unwrap().0;
     let s21_ref = s21_mag(res_ref);

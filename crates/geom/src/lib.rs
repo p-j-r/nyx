@@ -36,4 +36,4 @@ pub mod tess;
 pub mod topo3;
 pub mod velocity;
 pub use error::{GeomError, GeomResult};
-pub use model::SteppedAirbridge;
+pub use model::{Microstrip, SteppedAirbridge};

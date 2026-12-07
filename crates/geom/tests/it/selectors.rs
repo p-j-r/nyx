@@ -489,3 +489,37 @@ fn deep_slab_stack_edges3_and_vertices_are_scale_invariant_down_to_nanometers() 
     assert_eq!(c_m, c_nm, "1 m vs 1 nm topology mismatch");
     assert_eq!(c_m, c_pm, "1 m vs 1 pm topology mismatch");
 }
+
+#[test]
+fn empty_y_axis_selector_in_2d_hints_xz_frame() {
+    let mut m = Model::new_2d();
+    let air = m.rect("air", (0.0, 0.0), (10.0, 5.0));
+    m.overlay(&[("air", air)]);
+    let ev = m.eval(Tier::Complex).unwrap();
+
+    for sel_str in ["plane(y = 0)", "normal(+y)", "extreme(+y)"] {
+        let res = ev.resolve(&Selector::parse(sel_str).unwrap()).unwrap();
+        assert!(res.set.ids.is_empty(), "{sel_str} unexpectedly matched in 2D");
+        assert!(
+            res.warnings.iter().any(|w| w.contains("(x, z)") && w.contains("y = 0")),
+            "expected 2D (x, z) coordinate hint for {sel_str}, got {:?}",
+            res.warnings
+        );
+    }
+}
+
+#[test]
+fn rect_with_split_edge_isolates_named_patch() {
+    let mut m = Model::new_2d();
+    let sub = m.rect_with_split_edge("sub", (0.0, -5.0), (20.0, 0.0), Side::ZMax, (6.0, 14.0), "gate_pad").unwrap();
+    let air = m.rect("air", (0.0, 0.0), (20.0, 5.0));
+    m.overlay(&[("sub", sub), ("air", air)]);
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+
+    let res = ev.resolve(&Selector::parse("name(sub.gate_pad)").unwrap()).unwrap();
+    assert_eq!(res.set.kind, EntityKind::Edges);
+    assert_eq!(res.set.ids.len(), 1);
+    let len = ev.edges()[res.set.ids[0] as usize].length;
+    assert!((len - 8.0).abs() < 1e-11, "expected split patch length 8.0, got {len}");
+}

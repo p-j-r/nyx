@@ -16,6 +16,14 @@ use crate::meshing::mis::{
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 
+#[inline]
+fn box_dist3(p: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let dx = (lo[0] - p[0]).max(p[0] - hi[0]).max(0.0);
+    let dy = (lo[1] - p[1]).max(p[1] - hi[1]).max(0.0);
+    let dz = (lo[2] - p[2]).max(p[2] - hi[2]).max(0.0);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn eval_tet_refine(
@@ -62,6 +70,19 @@ fn eval_tet_refine(
             th = th.min(rh);
         }
     }
+    if !plc.box_sizes.is_empty() {
+        let tet_cen = [
+            0.25 * (p[0][0] + p[1][0] + p[2][0] + p[3][0]),
+            0.25 * (p[0][1] + p[1][1] + p[2][1] + p[3][1]),
+            0.25 * (p[0][2] + p[1][2] + p[2][2] + p[3][2]),
+        ];
+        for (blo, bhi, rf, bh) in &plc.box_sizes {
+            if rf.as_ref().is_none_or(|rids| rids.contains(&tag)) && *bh > 0.0 && bh.is_finite() {
+                let d = box_dist3(tet_cen, *blo, *bhi);
+                th = th.min(*bh + 0.3 * d);
+            }
+        }
+    }
     let size_violation = if th.is_finite() && lmax > th {
         lmax / th
     } else {
@@ -95,13 +116,14 @@ pub(super) fn refine_interior(
     steiner_seg: usize,
     steiner_fac: usize,
     diag: f64,
-) -> Result<usize, String> {
+) -> Result<(usize, bool), String> {
     let want_refine = opts.max_edge_len.is_some()
         || !plc.region_sizes.is_empty()
         || !plc.face_sizes.is_empty()
+        || !plc.box_sizes.is_empty()
         || opts.max_radius_edge_ratio.is_finite();
     if !want_refine || opts.max_refine_points == 0 {
-        return Ok(0);
+        return Ok((0, false));
     }
 
     let plc_face_list: Vec<[u32; 3]> = blocked_faces.iter().copied().collect();
@@ -351,5 +373,29 @@ pub(super) fn refine_interior(
         }
     }
 
-    Ok(steiner_int)
+    let mut refine_capped = false;
+    if steiner_int >= opts.max_refine_points
+        || steiner_seg + steiner_fac + steiner_int >= opts.max_steiner_points
+    {
+        while let Some((_, Reverse(ti))) = heap.pop() {
+            if !rejected_tets.contains(&ti)
+                && eval_tet_refine(
+                    dt,
+                    tet_tag,
+                    ti,
+                    plc,
+                    opts,
+                    min_r_floor,
+                    min_plc_r_floor,
+                    min_l_floor,
+                )
+                .is_some()
+            {
+                refine_capped = true;
+                break;
+            }
+        }
+    }
+
+    Ok((steiner_int, refine_capped))
 }

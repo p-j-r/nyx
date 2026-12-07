@@ -841,6 +841,7 @@ pub enum ExtrudeWall2d {
     Line2 { p0: V2, p1: V2 },
     Arc2 { c: V2, r: f64, a0: f64, sweep: f64 },
     Ell2 { c: V2, a: f64, b: f64, phi: f64 },
+    EllArc2 { c: V2, a: f64, b: f64, phi: f64, a0: f64, sweep: f64 },
     Quad2 { p: [V2; 3] },
     Cubic2 { p: [V2; 4] },
 }
@@ -856,6 +857,14 @@ impl ExtrudeWall2d {
             ExtrudeWall2d::Ell2 { c, a, b, phi } => {
                 let (sp, cp) = phi.sin_cos();
                 let (st, ct) = t.sin_cos();
+                let lx = a * ct;
+                let ly = b * st;
+                [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+            }
+            ExtrudeWall2d::EllArc2 { c, a, b, phi, a0, sweep } => {
+                let th = a0 + t * sweep;
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = th.sin_cos();
                 let lx = a * ct;
                 let ly = b * st;
                 [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
@@ -893,6 +902,14 @@ impl ExtrudeWall2d {
                 let ly = b * ct;
                 [cp * lx - sp * ly, sp * lx + cp * ly]
             }
+            ExtrudeWall2d::EllArc2 { a, b, phi, a0, sweep, .. } => {
+                let th = a0 + t * sweep;
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = th.sin_cos();
+                let lx = -a * sweep * st;
+                let ly = b * sweep * ct;
+                [cp * lx - sp * ly, sp * lx + cp * ly]
+            }
             ExtrudeWall2d::Quad2 { p } => {
                 let u = 1.0 - t;
                 [
@@ -924,6 +941,15 @@ impl ExtrudeWall2d {
                 let (st, ct) = t.sin_cos();
                 let lx = -a * ct;
                 let ly = -b * st;
+                [cp * lx - sp * ly, sp * lx + cp * ly]
+            }
+            ExtrudeWall2d::EllArc2 { a, b, phi, a0, sweep, .. } => {
+                let th = a0 + t * sweep;
+                let s2 = sweep * sweep;
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = th.sin_cos();
+                let lx = -a * s2 * ct;
+                let ly = -b * s2 * st;
                 [cp * lx - sp * ly, sp * lx + cp * ly]
             }
             ExtrudeWall2d::Quad2 { p } => {
@@ -1080,7 +1106,9 @@ impl ExtrudeWall2d {
                 let (theta, _) = closest_point_ellipse_2d(a, b, ql);
                 (theta, self.eval(theta), true)
             }
-            ExtrudeWall2d::Quad2 { .. } | ExtrudeWall2d::Cubic2 { .. } => self.closest_bezier(q),
+            ExtrudeWall2d::Quad2 { .. } | ExtrudeWall2d::Cubic2 { .. } | ExtrudeWall2d::EllArc2 { .. } => {
+                self.closest_bezier(q)
+            }
         }
     }
 }
@@ -1133,7 +1161,10 @@ impl Surface3 for Extrude3 {
         let samples = match self.seg {
             ExtrudeWall2d::Line2 { .. } => return None,
             ExtrudeWall2d::Arc2 { .. } => 1,
-            ExtrudeWall2d::Ell2 { .. } | ExtrudeWall2d::Quad2 { .. } | ExtrudeWall2d::Cubic2 { .. } => 32,
+            ExtrudeWall2d::Ell2 { .. }
+            | ExtrudeWall2d::EllArc2 { .. }
+            | ExtrudeWall2d::Quad2 { .. }
+            | ExtrudeWall2d::Cubic2 { .. } => 32,
         };
         let z_vals = [self.z0, self.z1];
         let mut best: Option<f64> = None;
@@ -2197,6 +2228,7 @@ pub enum DualExtrudeWall2d {
     Line2 { p0: [Dual; 2], p1: [Dual; 2] },
     Arc2 { c: [Dual; 2], r: Dual, a0: Dual, sweep: Dual },
     Ell2 { c: [Dual; 2], a: Dual, b: Dual, phi: Dual },
+    EllArc2 { c: [Dual; 2], a: Dual, b: Dual, phi: Dual, a0: Dual, sweep: Dual },
     Quad2 { p: [[Dual; 2]; 3] },
     Cubic2 { p: [[Dual; 2]; 4] },
 }
@@ -2211,6 +2243,14 @@ impl DualExtrudeWall2d {
             Self::Ell2 { c, a, b, phi } => {
                 ExtrudeWall2d::Ell2 { c: [c[0].val, c[1].val], a: a.val, b: b.val, phi: phi.val }
             }
+            Self::EllArc2 { c, a, b, phi, a0, sweep } => ExtrudeWall2d::EllArc2 {
+                c: [c[0].val, c[1].val],
+                a: a.val,
+                b: b.val,
+                phi: phi.val,
+                a0: a0.val,
+                sweep: sweep.val,
+            },
             Self::Quad2 { p } => ExtrudeWall2d::Quad2 { p: p.map(|q| [q[0].val, q[1].val]) },
             Self::Cubic2 { p } => ExtrudeWall2d::Cubic2 { p: p.map(|q| [q[0].val, q[1].val]) },
         }
@@ -2226,6 +2266,14 @@ impl DualExtrudeWall2d {
             Self::Ell2 { c, a, b, phi } => {
                 let (sp, cp) = phi.sin_cos();
                 let (st, ct) = t.sin_cos();
+                let lx = a * ct;
+                let ly = b * st;
+                [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+            }
+            Self::EllArc2 { c, a, b, phi, a0, sweep } => {
+                let th = a0 + t * sweep;
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = th.sin_cos();
                 let lx = a * ct;
                 let ly = b * st;
                 [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
@@ -2260,6 +2308,14 @@ impl DualExtrudeWall2d {
                 let (st, ct) = t.sin_cos();
                 let lx = -a * st;
                 let ly = b * ct;
+                [cp * lx - sp * ly, sp * lx + cp * ly]
+            }
+            Self::EllArc2 { a, b, phi, a0, sweep, .. } => {
+                let th = a0 + t * sweep;
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = th.sin_cos();
+                let lx = -a * sweep * st;
+                let ly = b * sweep * ct;
                 [cp * lx - sp * ly, sp * lx + cp * ly]
             }
             Self::Quad2 { p } => {

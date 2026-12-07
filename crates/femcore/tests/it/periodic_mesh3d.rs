@@ -1208,3 +1208,98 @@ fn m5_periodic_sheet3d_metasurface_z_coarsen_and_nanoscale() {
     );
     verify_cell_mesh_parity(&gn);
 }
+
+#[test]
+fn sheet3d_periodic_boundaries_stay_congruent_with_and_without_z_coarsen() {
+    let p = 100e-6;
+    let mut m = Model::new_3d();
+    let sub = m.box_("sub", (0.0, 0.0, -30e-6), (p, p, 0.0));
+    let air = m.box_("air", (0.0, 0.0, 0.0), (p, p, 50e-6));
+    let pad = m.rect("pad", (25e-6, 20e-6), (75e-6, 80e-6));
+    m.sheet("resonator", pad, 0.0);
+    m.overlay(&[("sub", sub), ("air", air)]);
+    m.periodic(
+        "px",
+        Selector::parse("plane(x = 0)").unwrap(),
+        Selector::parse(&format!("plane(x = {p:e})")).unwrap(),
+        (p, 0.0, 0.0),
+    );
+    m.periodic(
+        "py",
+        Selector::parse("plane(y = 0)").unwrap(),
+        Selector::parse(&format!("plane(y = {p:e})")).unwrap(),
+        (0.0, p, 0.0),
+    );
+    m.size(
+        "pad_fine",
+        Selector::parse("name(resonator)").unwrap(),
+        Some(12e-6.into()),
+        None,
+        None,
+    );
+
+    for z_coarsen in [false, true] {
+        let mut plan = MeshPlan::simple(35e-6);
+        plan.opts.z_coarsen = z_coarsen;
+        plan.opts.dz_min = Some(5e-6);
+        let g = mesh_model(&m.list, &plan).unwrap();
+        assert_periodic_congruence(
+            &g,
+            "plane(x = 0)",
+            &format!("plane(x = {p:e})"),
+            [p, 0.0, 0.0],
+        );
+        assert_periodic_congruence(
+            &g,
+            "plane(y = 0)",
+            &format!("plane(y = {p:e})"),
+            [0.0, p, 0.0],
+        );
+    }
+}
+
+#[test]
+fn periodic_mesh_caps_h_above_half_period_with_warning() {
+    // 1. 2D periodic cell with h = 0.8 > period / 2 (= 0.5)
+    let mut m2 = Model::new_2d();
+    let r = m2.rect("cell", (0.0, 0.0), (1.0, 2.0));
+    m2.overlay(&[("cell", r)]);
+    m2.periodic(
+        "px",
+        Selector::parse("name(cell.left)").unwrap(),
+        Selector::parse("name(cell.right)").unwrap(),
+        (1.0, 0.0, 0.0),
+    );
+    let ev2 = evaluate(&m2.list).unwrap();
+    let g2 = femcore::meshing::geomdrive::mesh_geom_2d(ev2, &GeomMeshOpts::new(0.8)).unwrap();
+    assert!(g2.mesh.n_cells() > 0);
+    assert!(
+        g2.warnings
+            .iter()
+            .any(|w| w.contains("period") && w.contains("capping")),
+        "expected 2D periodic h-cap warning, got {:?}",
+        g2.warnings
+    );
+
+    // 2. 3D sheet stack with h = 0.8 > period / 2 (= 0.5)
+    let mut m3 = Model::new_3d();
+    let bx = m3.box_("cell", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    let s = m3.rect("pad", (0.25, 0.25), (0.75, 0.75));
+    m3.sheet("pad_s", s, 0.5);
+    m3.overlay(&[("cell", bx)]);
+    m3.periodic(
+        "px",
+        Selector::parse("plane(x = 0)").unwrap(),
+        Selector::parse("plane(x = 1)").unwrap(),
+        (1.0, 0.0, 0.0),
+    );
+    let g3 = mesh_model(&m3.list, &MeshPlan::simple(0.8)).unwrap();
+    assert_periodic_congruence(&g3, "plane(x = 0)", "plane(x = 1)", [1.0, 0.0, 0.0]);
+    assert!(
+        g3.warnings
+            .iter()
+            .any(|w| w.contains("period") && w.contains("capping")),
+        "expected 3D sheet3d periodic h-cap warning, got {:?}",
+        g3.warnings
+    );
+}

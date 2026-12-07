@@ -564,7 +564,16 @@ impl DualSegGeom2 {
                 Some((DualExtrudeWall2d::Arc2 { c: *c, r: *r, a0: *a0, sweep: *sweep }, [0.0, 1.0], *aff))
             }
             Self::EllArc { c, a, b, phi, t0, t1, aff } => {
-                Some((DualExtrudeWall2d::Ell2 { c: *c, a: *a, b: *b, phi: *phi }, [t0.val, t1.val], *aff))
+                if t0.val.abs() <= 1e-12 && t0.deriv == 0.0 && (t1.val - t0.val - TAU).abs() <= 1e-12 && t1.deriv == 0.0
+                {
+                    Some((DualExtrudeWall2d::Ell2 { c: *c, a: *a, b: *b, phi: *phi }, [t0.val, t1.val], *aff))
+                } else {
+                    Some((
+                        DualExtrudeWall2d::EllArc2 { c: *c, a: *a, b: *b, phi: *phi, a0: *t0, sweep: *t1 - *t0 },
+                        [0.0, 1.0],
+                        *aff,
+                    ))
+                }
             }
             Self::QuadBezier { p } => Some((DualExtrudeWall2d::Quad2 { p: *p }, [0.0, 1.0], DualAff2::ID)),
             Self::CubicBezier { p } => Some((DualExtrudeWall2d::Cubic2 { p: *p }, [0.0, 1.0], DualAff2::ID)),
@@ -894,8 +903,20 @@ impl DualSegGeom2 {
             Self::Arc { c, r, a0, sweep, .. } => {
                 Some(crate::prim::DGeom::Arc { c: [c[0].val, c[1].val], r: r.val, a0: a0.val, sweep: sweep.val })
             }
-            Self::EllArc { c, a, b, phi, .. } => {
-                Some(crate::prim::DGeom::Ell { c: [c[0].val, c[1].val], a: a.val, b: b.val, phi: phi.val })
+            Self::EllArc { c, a, b, phi, t0, t1, .. } => {
+                let sweep = t1.val - t0.val;
+                if t0.val.abs() <= 1e-12 && sweep.abs() >= TAU - 1e-12 {
+                    Some(crate::prim::DGeom::Ell { c: [c[0].val, c[1].val], a: a.val, b: b.val, phi: phi.val })
+                } else {
+                    Some(crate::prim::DGeom::EllArc {
+                        c: [c[0].val, c[1].val],
+                        a: a.val,
+                        b: b.val,
+                        phi: phi.val,
+                        a0: t0.val,
+                        sweep,
+                    })
+                }
             }
             Self::QuadBezier { p } => Some(crate::prim::DGeom::QuadBezier {
                 p0: [p[0][0].val, p[0][1].val],
@@ -1568,17 +1589,30 @@ impl<'a> DualSurfaceCollector<'a> {
                                 p0: self.denv.eval2_dual(p0, "contour line start").ok()?,
                                 p1: self.denv.eval2_dual(p1, "contour line end").ok()?,
                             }),
-                            ContourSeg::Arc { p0, p1, center, ccw, .. } => {
-                                let q0 = self.denv.eval2_dual(p0, "contour arc start").ok()?;
-                                let q1 = self.denv.eval2_dual(p1, "contour arc end").ok()?;
+                            ContourSeg::Arc { center, r, a0_deg, sweep_deg, .. } => {
                                 let c = self.denv.eval2_dual(center, "contour arc center").ok()?;
-                                let r0 = dual_norm2([q0[0] - c[0], q0[1] - c[1]]);
-                                let r1 = dual_norm2([q1[0] - c[0], q1[1] - c[1]]);
-                                let r_avg = (r0 + r1) * Dual::constant(0.5);
-                                let a0 = (q0[1] - c[1]).atan2(q0[0] - c[0]);
-                                let a1 = (q1[1] - c[1]).atan2(q1[0] - c[0]);
-                                let sweep = dual_arc_sweep(a0, a1, *ccw);
-                                Some(DualSegGeom2::Arc { c, r: r_avg, a0, sweep, aff: DualAff2::ID })
+                                let rv = self.denv.eval_dual(r, "contour arc radius").ok()?;
+                                let a0 = self.denv.eval_dual(a0_deg, "contour arc start angle").ok()?.to_radians();
+                                let sweep =
+                                    self.denv.eval_dual(sweep_deg, "contour arc sweep angle").ok()?.to_radians();
+                                Some(DualSegGeom2::Arc { c, r: rv, a0, sweep, aff: DualAff2::ID })
+                            }
+                            ContourSeg::EllArc { center, radii, angle_deg, a0_deg, sweep_deg, .. } => {
+                                let c = self.denv.eval2_dual(center, "contour ell arc center").ok()?;
+                                let ab = self.denv.eval2_dual(radii, "contour ell arc radii").ok()?;
+                                let phi = self.denv.eval_dual(angle_deg, "contour ell arc angle").ok()?.to_radians();
+                                let a0 = self.denv.eval_dual(a0_deg, "contour ell arc start angle").ok()?.to_radians();
+                                let sweep =
+                                    self.denv.eval_dual(sweep_deg, "contour ell arc sweep angle").ok()?.to_radians();
+                                Some(DualSegGeom2::EllArc {
+                                    c,
+                                    a: ab[0],
+                                    b: ab[1],
+                                    phi,
+                                    t0: a0,
+                                    t1: a0 + sweep,
+                                    aff: DualAff2::ID,
+                                })
                             }
                             ContourSeg::QuadBezier { p0, p1, p2, .. } => Some(DualSegGeom2::QuadBezier {
                                 p: [
@@ -3278,6 +3312,16 @@ impl<'a> DualSurfaceCollector<'a> {
                                     DualExtrudeWall2d::Ell2 { c, a, b, phi } => {
                                         DualExtrudeWall2d::Ell2 { c: [c[0], c[1] * z_sgn], a, b, phi: phi * z_sgn }
                                     }
+                                    DualExtrudeWall2d::EllArc2 { c, a, b, phi, a0, sweep } => {
+                                        DualExtrudeWall2d::EllArc2 {
+                                            c: [c[0], c[1] * z_sgn],
+                                            a,
+                                            b,
+                                            phi: phi * z_sgn,
+                                            a0: a0 * z_sgn,
+                                            sweep: sweep * z_sgn,
+                                        }
+                                    }
                                     DualExtrudeWall2d::Quad2 { p } => {
                                         DualExtrudeWall2d::Quad2 { p: p.map(|q| [q[0], q[1] * z_sgn]) }
                                     }
@@ -3290,7 +3334,7 @@ impl<'a> DualSurfaceCollector<'a> {
                                     },
                                 };
                                 let _ = aff2;
-                                if let Some(rc) = DualRevolvedCurve3::new(r_aff, wall, t_range, flip_pose) {
+                                if let Some(rc) = DualRevolvedCurve3::new(rh_aff, wall, t_range, flip_pose) {
                                     self.push(owners.clone(), role, SurfaceVelocity::DualSurface(Arc::new(rc)));
                                 }
                             }

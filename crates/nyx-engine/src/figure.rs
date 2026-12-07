@@ -60,9 +60,10 @@ fn numbers(a: &Value, k: &str) -> Result<Option<Vec<f64>>, Error> {
 fn whole(a: &Value, k: &str) -> Result<Option<usize>, Error> {
     match a.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            v.as_u64().map(|x| Some(x as usize)).ok_or_else(|| Error::invalid(format!("`{k}` must be a whole number")))
-        }
+        Some(v) => v
+            .as_u64()
+            .map(|x| Some(x as usize))
+            .ok_or_else(|| Error::invalid(format!("`{k}` must be a non-negative integer (>= 0)"))),
     }
 }
 

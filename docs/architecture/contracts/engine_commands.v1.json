@@ -1236,6 +1236,79 @@
   },
   {
     "access": "edit",
+    "name": "add_cpw",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "air_height": {
+          "type": "number"
+        },
+        "air_material": {},
+        "gap_mesh_size": {
+          "type": "number"
+        },
+        "ground": {
+          "enum": [
+            "outer",
+            "planes"
+          ],
+          "type": "string"
+        },
+        "half_width": {
+          "type": "number"
+        },
+        "layers": {
+          "items": {
+            "properties": {
+              "material": {},
+              "name": {
+                "type": "string"
+              },
+              "thickness": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "name",
+              "thickness"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "order": {
+          "enum": [
+            1,
+            2
+          ],
+          "type": "integer"
+        },
+        "overlay": {
+          "type": "boolean"
+        },
+        "s": {
+          "type": "number"
+        },
+        "setup_dfs": {
+          "type": "boolean"
+        },
+        "t": {
+          "type": "number"
+        },
+        "w": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "w",
+        "s"
+      ],
+      "type": "object"
+    },
+    "title": "Add a 2D CPW cross-section"
+  },
+  {
+    "access": "edit",
     "name": "set_mesh",
     "schema": {
       "additionalProperties": false,
@@ -2896,6 +2969,38 @@
               "type": "integer"
             }
           ]
+        },
+        "z_ref": {
+          "oneOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "items": {
+                "exclusiveMinimum": 0.0,
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ]
+        },
+        "z_ref_ohm": {
+          "oneOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "items": {
+                "exclusiveMinimum": 0.0,
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ]
         }
       },
       "required": [],
@@ -3881,6 +3986,9 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "b_0_t": {
+          "type": "number"
+        },
         "e_field": {
           "type": "number"
         },
@@ -3901,6 +4009,9 @@
           "type": "string"
         },
         "frequency": {
+          "type": "number"
+        },
+        "mu_c_ev": {
           "type": "number"
         },
         "name": {
@@ -4343,6 +4454,12 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "compute_peaks": {
+          "type": "boolean"
+        },
+        "include_s_matrix": {
+          "type": "boolean"
+        },
         "lengths": {
           "items": {
             "minimum": 0.0,
@@ -4396,6 +4513,69 @@
       "type": "object"
     },
     "title": "Run an analytical EME sweep"
+  },
+  {
+    "access": "expensive",
+    "name": "active_reflection",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "angles": {
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "phi_deg": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ]
+        },
+        "physics": {
+          "enum": [
+            "dfs",
+            "ems",
+            "sms"
+          ],
+          "type": "string"
+        },
+        "port": {
+          "type": "string"
+        },
+        "theta_deg": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ]
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "title": "Run a Floquet active-reflection scan"
   },
   {
     "access": "edit",
@@ -5819,12 +5999,10 @@
         },
         "segs": {
           "items": {
-            "maxProperties": 1,
-            "minProperties": 1,
             "type": "object"
           },
           "minItems": 1,
-          "title": "ordered 2D contour segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
+          "title": "ordered boundary segments (`Line`, `Arc`, `EllArc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
           "type": "array"
         }
       },
@@ -5833,7 +6011,7 @@
       ],
       "type": "object"
     },
-    "title": "Contour"
+    "title": "Curved contour"
   },
   {
     "access": "edit",
@@ -7208,7 +7386,7 @@
             ],
             "type": "object"
           },
-          "title": "regions in painter order: { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }",
+          "title": "regions in painter order (last wins where they overlap): { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }",
           "type": "array"
         }
       },
@@ -7481,6 +7659,28 @@
           ],
           "title": "number of 3D boundary-layer prism layers (>= 1)"
         },
+        "box": {
+          "default": null,
+          "items": {
+            "items": {
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "maxItems": 3,
+            "minItems": 2,
+            "type": "array"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)",
+          "type": "array"
+        },
         "first_layer": {
           "default": null,
           "oneOf": [
@@ -7545,7 +7745,7 @@
           "type": "string"
         },
         "sel": {
-          "title": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md)",
+          "title": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)` (also volumetric refinement via `touching(...)` or `in_box`), combined with `|` union, `&` intersect, `-` diff, `!` not; in 2D use (x, z) coordinates and 3-component `in_box` vectors; see docs/ux/selectors.md)",
           "type": "string"
         }
       },

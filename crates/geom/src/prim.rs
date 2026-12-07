@@ -44,6 +44,15 @@ pub enum DGeom {
         b: f64,
         phi: f64,
     },
+    /// counter-clockwise or clockwise elliptical arc in local parameter `t` from `a0` over `sweep`
+    EllArc {
+        c: V2,
+        a: f64,
+        b: f64,
+        phi: f64,
+        a0: f64,
+        sweep: f64,
+    },
     /// quadratic Bézier curve from `p0` to `p2` with control point `p1`
     QuadBezier {
         p0: V2,
@@ -1285,6 +1294,66 @@ impl LShape {
                                 inside = !inside;
                             }
                         }
+                        DGeom::EllArc { c, a, b, phi, a0, sweep } => {
+                            let span = sweep.abs();
+                            if span >= TAU - 1e-12 {
+                                let ed = Curve::Ellipse { c: *c, a: *a, b: *b, phi: *phi }.sdf(p).unwrap_or(0.0);
+                                d = d.min(ed.abs());
+                                if ed < 0.0 {
+                                    inside = !inside;
+                                }
+                            } else {
+                                let (cv, t_lo, t_hi) = canonical_ellipse_range(*c, *a, *b, *phi, *a0, *sweep);
+                                let p_lo = cv.eval(t_lo);
+                                let p_hi = cv.eval(t_hi);
+                                d = d.min(dist2(p, p_lo)).min(dist2(p, p_hi));
+                                let (t_cl, q_cl) = cv.closest(p);
+                                if cv.in_range(t_cl, t_lo, t_hi, 0.0) {
+                                    d = d.min(dist2(p, q_cl));
+                                }
+                                let (aa, bb, pphi) = match cv {
+                                    Curve::Ellipse { a, b, phi, .. } => (a, b, phi),
+                                    _ => (1.0, 1.0, 0.0),
+                                };
+                                // Exact interior roots of y'(t) = -a*sin(phi)*sin(t) + b*cos(phi)*cos(t) = 0
+                                let t_ext = (bb * pphi.cos()).atan2(aa * pphi.sin());
+                                let mut cuts = [t_lo, t_hi, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                                let mut n_cuts = 2usize;
+                                let pi = std::f64::consts::PI;
+                                let k0 = ((t_lo - t_ext) / pi).floor() as i64 - 1;
+                                let k1 = ((t_hi - t_ext) / pi).ceil() as i64 + 1;
+                                for k in k0..=k1 {
+                                    let tk = t_ext + (k as f64) * pi;
+                                    if tk > t_lo + 1e-12 && tk < t_hi - 1e-12 && n_cuts < cuts.len() {
+                                        cuts[n_cuts] = tk;
+                                        n_cuts += 1;
+                                    }
+                                }
+                                cuts[..n_cuts].sort_by(|x, y| x.total_cmp(y));
+                                for w in cuts[..n_cuts].windows(2) {
+                                    let (t0, t1) = (w[0], w[1]);
+                                    let q0 = if t0 == t_lo { p_lo } else { cv.eval(t0) };
+                                    let q1 = if t1 == t_hi { p_hi } else { cv.eval(t1) };
+                                    if (q0[1] > p[1]) != (q1[1] > p[1]) {
+                                        let mut lo = t0;
+                                        let mut hi = t1;
+                                        let lo_above = q0[1] > p[1];
+                                        for _ in 0..60 {
+                                            let mid = 0.5 * (lo + hi);
+                                            if (cv.eval(mid)[1] > p[1]) == lo_above {
+                                                lo = mid;
+                                            } else {
+                                                hi = mid;
+                                            }
+                                        }
+                                        let x_hit = cv.eval(0.5 * (lo + hi))[0];
+                                        if p[0] < x_hit {
+                                            inside = !inside;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         DGeom::QuadBezier { p0, p1, p2 } => {
                             let c = Curve::QuadraticBezier { p0: *p0, p1: *p1, p2: *p2 };
                             let (t_cl, q_cl) = c.closest(p);
@@ -1435,6 +1504,9 @@ impl LShape {
                         DGeom::Ell { c, a, b, phi } => {
                             h.u64(3).f64(c[0]).f64(c[1]).f64(*a).f64(*b).f64(*phi);
                         }
+                        DGeom::EllArc { c, a, b, phi, a0, sweep } => {
+                            h.u64(6).f64(c[0]).f64(c[1]).f64(*a).f64(*b).f64(*phi).f64(*a0).f64(*sweep);
+                        }
                         DGeom::QuadBezier { p0, p1, p2 } => {
                             h.u64(4).f64(p0[0]).f64(p0[1]).f64(p1[0]).f64(p1[1]).f64(p2[0]).f64(p2[1]);
                         }
@@ -1457,6 +1529,29 @@ impl LShape {
     }
 }
 
+/// Maps an ellipse arc `(c, a, b, phi, a0, sweep)` onto the canonical `Curve::Ellipse` (`a >= b`,
+/// `phi in (-pi/2, pi/2]`) and returns `(curve, t_lo, t_hi)` with `t_hi >= t_lo`.
+pub(crate) fn canonical_ellipse_range(c: V2, a: f64, b: f64, phi: f64, a0: f64, sweep: f64) -> (Curve, f64, f64) {
+    let cv = crate::curve::canonical_ellipse(c, a, b, phi, 0.0);
+    let (phi_swapped, swap_shift) =
+        if a >= b { (phi, 0.0) } else { (phi + std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2) };
+    let pphi = match cv {
+        Curve::Ellipse { phi, .. } => phi,
+        _ => phi_swapped,
+    };
+    let pi_k = ((pphi - phi_swapped) / std::f64::consts::PI).round() as i64;
+    let pi_shift = if pi_k.rem_euclid(2) != 0 { std::f64::consts::PI } else { 0.0 };
+    let t_start = a0 + swap_shift + pi_shift;
+    let (t_lo, t_hi) = if sweep >= 0.0 {
+        let lo = t_start.rem_euclid(TAU);
+        (lo, lo + sweep)
+    } else {
+        let lo = (t_start + sweep).rem_euclid(TAU);
+        (lo, lo - sweep)
+    };
+    (cv, t_lo, t_hi)
+}
+
 impl DGeom {
     pub fn curve_range(&self) -> (Curve, f64, f64) {
         match self {
@@ -1476,6 +1571,7 @@ impl DGeom {
                 }
             }
             DGeom::Ell { c, a, b, phi } => (crate::curve::canonical_ellipse(*c, *a, *b, *phi, 0.0), 0.0, TAU),
+            DGeom::EllArc { c, a, b, phi, a0, sweep } => canonical_ellipse_range(*c, *a, *b, *phi, *a0, *sweep),
             DGeom::QuadBezier { p0, p1, p2 } => (Curve::QuadraticBezier { p0: *p0, p1: *p1, p2: *p2 }, 0.0, 1.0),
             DGeom::CubicBezier { p0, p1, p2, p3 } => {
                 (Curve::CubicBezier { p0: *p0, p1: *p1, p2: *p2, p3: *p3 }, 0.0, 1.0)
@@ -1492,9 +1588,23 @@ impl DGeom {
                 let v = sub2(start, c2);
                 DGeom::Arc { c: c2, r: r * xf.scale(), a0: v[1].atan2(v[0]), sweep: *sweep }
             }
-            DGeom::Ell { c, a, b, .. } => {
-                let e1 = xf.apply_dir([1.0, 0.0]);
+            DGeom::Ell { c, a, b, phi } => {
+                let (sp, cp) = phi.sin_cos();
+                let e1 = xf.apply_dir([cp, sp]);
                 DGeom::Ell { c: xf.apply(*c), a: a * xf.scale(), b: b * xf.scale(), phi: e1[1].atan2(e1[0]) }
+            }
+            DGeom::EllArc { c, a, b, phi, a0, sweep } => {
+                let (sp, cp) = phi.sin_cos();
+                let e1 = xf.apply_dir([cp, sp]);
+                let new_a0 = if xf.mirrored() { -(a0 + sweep) } else { *a0 };
+                DGeom::EllArc {
+                    c: xf.apply(*c),
+                    a: a * xf.scale(),
+                    b: b * xf.scale(),
+                    phi: e1[1].atan2(e1[0]),
+                    a0: new_a0,
+                    sweep: *sweep,
+                }
             }
             DGeom::QuadBezier { p0, p1, p2 } => {
                 DGeom::QuadBezier { p0: xf.apply(*p0), p1: xf.apply(*p1), p2: xf.apply(*p2) }
@@ -1517,6 +1627,15 @@ impl DGeom {
                 let _ = b;
                 (p, p)
             }
+            DGeom::EllArc { c, a, b, phi, a0, sweep } => {
+                let (sp, cp) = phi.sin_cos();
+                let eval_e = |th: f64| -> V2 {
+                    let (st, ct) = th.sin_cos();
+                    let (lx, ly) = (a * ct, b * st);
+                    [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+                };
+                (eval_e(a0), eval_e(a0 + sweep))
+            }
             DGeom::QuadBezier { p0, p2, .. } => (p0, p2),
             DGeom::CubicBezier { p0, p3, .. } => (p0, p3),
         }
@@ -1527,6 +1646,7 @@ impl DGeom {
             DGeom::Line { p0, p1 } => DGeom::Line { p0: p1, p1: p0 },
             DGeom::Arc { c, r, a0, sweep } => DGeom::Arc { c, r, a0: a0 + sweep, sweep: -sweep },
             DGeom::Ell { c, a, b, phi } => DGeom::Ell { c, a, b, phi },
+            DGeom::EllArc { c, a, b, phi, a0, sweep } => DGeom::EllArc { c, a, b, phi, a0: a0 + sweep, sweep: -sweep },
             DGeom::QuadBezier { p0, p1, p2 } => DGeom::QuadBezier { p0: p2, p1, p2: p0 },
             DGeom::CubicBezier { p0, p1, p2, p3 } => DGeom::CubicBezier { p0: p3, p1: p2, p2: p1, p3: p0 },
         }
@@ -1536,7 +1656,7 @@ impl DGeom {
         match *self {
             DGeom::Line { p0, p1 } => dist2(p0, p1),
             DGeom::Arc { r, sweep, .. } => r * sweep.abs(),
-            DGeom::Ell { .. } | DGeom::QuadBezier { .. } | DGeom::CubicBezier { .. } => {
+            DGeom::Ell { .. } | DGeom::EllArc { .. } | DGeom::QuadBezier { .. } | DGeom::CubicBezier { .. } => {
                 let (c, a, b) = self.curve_range();
                 c.length(a, b)
             }
@@ -1552,6 +1672,13 @@ impl DGeom {
                 [c[0] + r * ang.cos(), c[1] + r * ang.sin()]
             }
             DGeom::Ell { c, a, b, phi } => Curve::Ellipse { c, a, b, phi }.eval(u * TAU),
+            DGeom::EllArc { c, a, b, phi, a0, sweep } => {
+                let th = a0 + sweep * u;
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = th.sin_cos();
+                let (lx, ly) = (a * ct, b * st);
+                [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+            }
             DGeom::QuadBezier { p0, p1, p2 } => Curve::QuadraticBezier { p0, p1, p2 }.eval(u),
             DGeom::CubicBezier { p0, p1, p2, p3 } => Curve::CubicBezier { p0, p1, p2, p3 }.eval(u),
         }
@@ -1566,6 +1693,13 @@ impl DGeom {
                 [-r * sweep * ang.sin(), r * sweep * ang.cos()]
             }
             DGeom::Ell { c, a, b, phi } => mul2(Curve::Ellipse { c, a, b, phi }.deriv(u * TAU), TAU),
+            DGeom::EllArc { a, b, phi, a0, sweep, .. } => {
+                let th = a0 + sweep * u;
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = th.sin_cos();
+                let (lx, ly) = (-a * sweep * st, b * sweep * ct);
+                [cp * lx - sp * ly, sp * lx + cp * ly]
+            }
             DGeom::QuadBezier { p0, p1, p2 } => Curve::QuadraticBezier { p0, p1, p2 }.deriv(u),
             DGeom::CubicBezier { p0, p1, p2, p3 } => Curve::CubicBezier { p0, p1, p2, p3 }.deriv(u),
         }
@@ -1593,7 +1727,7 @@ impl DGeom {
     pub(crate) fn green_signed(&self, o: V2) -> f64 {
         match *self {
             DGeom::Line { p0, p1 } => cross2(sub2(p0, o), sub2(p1, o)),
-            DGeom::Arc { sweep, .. } => {
+            DGeom::Arc { sweep, .. } | DGeom::EllArc { sweep, .. } => {
                 let (c, a, b) = self.curve_range();
                 let g = c.green(a, b, o);
                 if sweep < 0.0 {
@@ -1621,12 +1755,14 @@ impl DGeom {
         match *self {
             DGeom::Line { .. } | DGeom::Arc { .. } => (s_from_start / total).clamp(0.0, 1.0),
             _ => {
+                let rev = matches!(*self, DGeom::EllArc { sweep, .. } if sweep < 0.0);
+                let target_from_a = if rev { total - s_from_start } else { s_from_start };
                 let (cv, a, b) = self.curve_range();
                 let mut lo = a;
                 let mut hi = b;
-                let mut u = a + (b - a) * (s_from_start / total);
+                let mut u = a + (b - a) * (target_from_a / total);
                 for _ in 0..48 {
-                    let cur = cv.length(a, u) - s_from_start;
+                    let cur = cv.length(a, u) - target_from_a;
                     if cur.abs() <= 1e-13 * total || (hi - lo) <= 1e-14 * (b - a).abs() {
                         break;
                     }
@@ -1639,7 +1775,12 @@ impl DGeom {
                     let next = if sp > 1e-30 { u - cur / sp } else { 0.5 * (lo + hi) };
                     u = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
                 }
-                ((u - a) / (b - a)).clamp(0.0, 1.0)
+                let frac = ((u - a) / (b - a)).clamp(0.0, 1.0);
+                if rev {
+                    1.0 - frac
+                } else {
+                    frac
+                }
             }
         }
     }
@@ -1657,6 +1798,9 @@ impl DGeom {
                 p1: [p0[0] + (p1[0] - p0[0]) * u1, p0[1] + (p1[1] - p0[1]) * u1],
             },
             DGeom::Arc { c, r, a0, sweep } => DGeom::Arc { c, r, a0: a0 + sweep * u0, sweep: sweep * (u1 - u0) },
+            DGeom::EllArc { c, a, b, phi, a0, sweep } => {
+                DGeom::EllArc { c, a, b, phi, a0: a0 + sweep * u0, sweep: sweep * (u1 - u0) }
+            }
             DGeom::QuadBezier { p0, p1, p2 } => {
                 let lerp = |a: V2, b: V2, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
                 let blossom = |s: f64, t: f64| {
@@ -1718,6 +1862,19 @@ pub(crate) fn dgeom_dist(g: &DGeom, p: V2) -> f64 {
             d
         }
         DGeom::Ell { c, a, b, phi } => Curve::Ellipse { c, a, b, phi }.sdf(p).unwrap_or(0.0).abs(),
+        DGeom::EllArc { sweep, .. } => {
+            let (cv, a_lo, a_hi) = g.curve_range();
+            if sweep.abs() >= TAU - 1e-12 {
+                return cv.sdf(p).unwrap_or(0.0).abs();
+            }
+            let (p_start, p_end) = g.endpoints();
+            let mut d = dist2(p, p_start).min(dist2(p, p_end));
+            let (t_cl, q_cl) = cv.closest(p);
+            if cv.in_range(t_cl, a_lo, a_hi, 0.0) {
+                d = d.min(dist2(p, q_cl));
+            }
+            d
+        }
         DGeom::QuadBezier { p0, p1, p2 } => {
             let cv = Curve::QuadraticBezier { p0, p1, p2 };
             let (t, q) = cv.closest(p);
@@ -1809,7 +1966,7 @@ pub(crate) fn validate_and_orient_contour(mut segs: Vec<DSeg>, op_name: &str) ->
         return Err(GeomError(format!("Contour '{}' cannot be empty", op_name)));
     }
     let bb = dsegs_bbox(&segs);
-    let span = bb.diagonal().max(1e-6);
+    let span = bb.diagonal().max(1e-12);
     let n = segs.len();
     for (i, s) in segs.iter().enumerate() {
         let len = s.geom.length();
@@ -1830,12 +1987,15 @@ pub(crate) fn validate_and_orient_contour(mut segs: Vec<DSeg>, op_name: &str) ->
     }
     if n == 1 {
         let single_closed = matches!(segs[0].geom, DGeom::Ell { .. })
-            || matches!(segs[0].geom, DGeom::Arc { sweep, .. } if sweep.abs() >= TAU - 1e-12);
+            || matches!(
+                segs[0].geom,
+                DGeom::Arc { sweep, .. } | DGeom::EllArc { sweep, .. } if sweep.abs() >= TAU - 1e-12
+            );
         if !single_closed {
             return Err(GeomError(format!("Contour '{}' has a single open segment and is not closed", op_name)));
         }
     } else {
-        let gap_tol = 1e-7 * span;
+        let gap_tol = 1e-6 * span.max(1e-9);
         for i in 0..n {
             let j = (i + 1) % n;
             let (_, e0) = segs[i].geom.endpoints();
@@ -1913,6 +2073,7 @@ pub(crate) fn eval_contour_shape(
     if raw_segs.is_empty() {
         return Err(GeomError(format!("Contour '{}' must not be empty", op_name)));
     }
+    let ev1 = |e: &crate::expr::Expr, what: &str| env.eval(e, &format!("{what} of '{op_name}'"));
     let mut segs = Vec::with_capacity(raw_segs.len());
     for (i, seg) in raw_segs.iter().enumerate() {
         let role = seg.role().map(str::to_string).unwrap_or_else(|| format!("e{i}"));
@@ -1920,48 +2081,51 @@ pub(crate) fn eval_contour_shape(
             crate::model::ContourSeg::Line { p0, p1, .. } => {
                 DGeom::Line { p0: env.eval2(p0, "contour line start")?, p1: env.eval2(p1, "contour line end")? }
             }
-            crate::model::ContourSeg::Arc { p0, p1, center, ccw, .. } => {
-                let q0 = env.eval2(p0, "contour arc start")?;
-                let q1 = env.eval2(p1, "contour arc end")?;
-                let c = env.eval2(center, "contour arc center")?;
-                let r0 = dist2(q0, c);
-                let r1 = dist2(q1, c);
-                let r_avg = 0.5 * (r0 + r1);
-                if !r0.is_finite() || !r1.is_finite() || r_avg <= 1e-15 {
+            crate::model::ContourSeg::Arc { center, r, a0_deg, sweep_deg, .. } => {
+                let c = env.eval2(center, "contour arc centre")?;
+                let rv = ev1(r, "contour arc radius")?;
+                if !rv.is_finite() || rv <= 0.0 {
                     return Err(GeomError(format!(
-                        "Contour '{}' arc segment {i} has zero or non-finite radius",
+                        "Contour '{}' arc segment {i} needs positive finite radius, got {rv}",
                         op_name
                     )));
                 }
-                if (r0 - r1).abs() > 1e-6 * r_avg.max(1e-12) {
+                let a0_d = ev1(a0_deg, "contour arc start angle")?;
+                let sweep_d = ev1(sweep_deg, "contour arc sweep angle")?;
+                if !a0_d.is_finite() || !sweep_d.is_finite() || sweep_d.abs() <= 0.0 {
                     return Err(GeomError(format!(
-                        "Contour '{}' arc segment {i} endpoints differ in radius ({r0:.6e} vs {r1:.6e})",
+                        "Contour '{}' arc segment {i} needs finite nonzero sweep angle",
                         op_name
                     )));
                 }
-                let a0 = (q0[1] - c[1]).atan2(q0[0] - c[0]);
-                let a1 = (q1[1] - c[1]).atan2(q1[0] - c[0]);
-                let sweep = if dist2(q0, q1) <= 1e-12 * r_avg {
-                    if *ccw {
-                        TAU
-                    } else {
-                        -TAU
-                    }
-                } else {
-                    let da = (a1 - a0).rem_euclid(TAU);
-                    if *ccw {
-                        if da <= 1e-12 {
-                            TAU
-                        } else {
-                            da
-                        }
-                    } else if (TAU - da) <= 1e-12 {
-                        -TAU
-                    } else {
-                        -(TAU - da)
-                    }
-                };
-                DGeom::Arc { c, r: r_avg, a0, sweep }
+                DGeom::Arc { c, r: rv, a0: a0_d.to_radians(), sweep: sweep_d.to_radians() }
+            }
+            crate::model::ContourSeg::EllArc { center, radii, angle_deg, a0_deg, sweep_deg, .. } => {
+                let c = env.eval2(center, "contour elliptical arc centre")?;
+                let ab = env.eval2(radii, "contour elliptical arc radii")?;
+                if !ab[0].is_finite() || !ab[1].is_finite() || ab[0] <= 0.0 || ab[1] <= 0.0 {
+                    return Err(GeomError(format!(
+                        "Contour '{}' elliptical arc segment {i} needs finite positive radii",
+                        op_name
+                    )));
+                }
+                let phi_d = ev1(angle_deg, "contour elliptical arc angle")?;
+                let a0_d = ev1(a0_deg, "contour elliptical arc start angle")?;
+                let sweep_d = ev1(sweep_deg, "contour elliptical arc sweep angle")?;
+                if !phi_d.is_finite() || !a0_d.is_finite() || !sweep_d.is_finite() || sweep_d.abs() <= 0.0 {
+                    return Err(GeomError(format!(
+                        "Contour '{}' elliptical arc segment {i} needs finite nonzero sweep angle",
+                        op_name
+                    )));
+                }
+                DGeom::EllArc {
+                    c,
+                    a: ab[0],
+                    b: ab[1],
+                    phi: phi_d.to_radians(),
+                    a0: a0_d.to_radians(),
+                    sweep: sweep_d.to_radians(),
+                }
             }
             crate::model::ContourSeg::QuadBezier { p0, p1, p2, .. } => DGeom::QuadBezier {
                 p0: env.eval2(p0, "contour quad p0")?,
@@ -2297,7 +2461,7 @@ impl Prim {
                         std::mem::swap(p0, p3);
                         std::mem::swap(p1, p2);
                     }
-                    DGeom::Arc { .. } | DGeom::Ell { .. } => {}
+                    DGeom::Arc { .. } | DGeom::Ell { .. } | DGeom::EllArc { .. } => {}
                 }
             }
             segs.reverse();
@@ -3184,5 +3348,52 @@ mod tests {
         // Outside sector at -45 deg, r = 1.5, z = 0.5 -> perpendicular distance to phi=0 cap = 1.5 * sin(45 deg)
         let pout = [1.5 * ang.cos(), -1.5 * ang.sin(), 0.5];
         assert!((rev.sdf(pout) - 1.5 * ang.sin()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ellarc_dgeom_contour_sdf_mirror_and_curve_range() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let c = [0.0, 0.0];
+        let a = 1.0;
+        let b = 2.0; // a < b triggers swap in canonical_ellipse_range
+        let phi = 30.0_f64.to_radians();
+        let a0 = 0.0;
+        let sweep = FRAC_PI_2;
+        let eval_ell = |th: f64| -> V2 {
+            let (sp, cp) = phi.sin_cos();
+            let (st, ct) = th.sin_cos();
+            let (lx, ly) = (a * ct, b * st);
+            [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+        };
+        let p_start = eval_ell(a0);
+        let p_mid = eval_ell(a0 + 0.5 * sweep);
+        let p_end = eval_ell(a0 + sweep);
+        let seg = DGeom::EllArc { c, a, b, phi, a0, sweep };
+        let (cv, t_lo, t_hi) = seg.curve_range();
+        assert!(matches!(cv, Curve::Ellipse { .. }));
+        assert!(dist2(cv.eval(t_lo), p_start) < 1e-12);
+        assert!(dist2(cv.eval(0.5 * (t_lo + t_hi)), p_mid) < 1e-12);
+        assert!(dist2(cv.eval(t_hi), p_end) < 1e-12);
+
+        let contour = LShape::Contour {
+            segs: vec![
+                DSeg { geom: DGeom::Line { p0: c, p1: p_start }, role: "r0".into() },
+                DSeg { geom: seg, role: "arc".into() },
+                DSeg { geom: DGeom::Line { p0: p_end, p1: c }, role: "r1".into() },
+            ],
+        };
+        let p = Prim::new(12, "ell_sec".into(), contour.clone(), Xf2::ID, false).unwrap();
+        let p_in = [0.5 * p_mid[0], 0.5 * p_mid[1]];
+        let p_out = [1.5 * p_mid[0], 1.5 * p_mid[1]];
+        assert!(p.sdf(p_in) < -1e-3, "inside sector: {}", p.sdf(p_in));
+        assert!(p.sdf(p_mid).abs() < 1e-10, "on ell arc: {}", p.sdf(p_mid));
+        assert!(p.sdf(p_out) > 1e-3, "outside sector: {}", p.sdf(p_out));
+
+        let m = Xf2::mirror(0, 0.0);
+        let pm = Prim::new(13, "ell_sec_mir".into(), contour, m, false).unwrap();
+        assert!((pm.sdf(m.apply(p_in)) - p.sdf(p_in)).abs() < 1e-11);
+        assert!((pm.sdf(m.apply(p_mid)) - p.sdf(p_mid)).abs() < 1e-10);
+        assert!((pm.sdf(m.apply(p_out)) - p.sdf(p_out)).abs() < 1e-11);
+        let _ = PI;
     }
 }

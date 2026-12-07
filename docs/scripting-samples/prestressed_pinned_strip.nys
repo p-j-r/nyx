@@ -1,0 +1,28 @@
+# prestressed_pinned_strip.nys -- Prestressed high-tensile Si3N4 beam with `pinned` end constraints.
+#
+# Uses `sms::eigenfrequency(prestress=True)` with `silicon_nitride` (`residual_stress = 1 GPa`) and P2 elements,
+# pinning left/right anchors with `kind="pinned"`.
+# Check syntax: nyx check docs/scripting-samples/prestressed_pinned_strip.nys --workspace .
+
+nyx.project_new(title="Prestressed pinned Si3N4 strip", dim=2, ephemeral=True)
+
+nyx.add_rect(name="beam", min=[0.0, 0.0], max=[250.0e-6, 0.5e-6])
+nyx.add_overlay(regions=[{"name": "SiN", "input": "beam"}])
+nyx.set_mesh(h=2.5e-6)
+
+nyx.add_physics(
+    physics="sms",
+    study="eigenfrequency",
+    order=2,
+    study_params={"n_modes": 3, "f_search": 1.0e6, "prestress": True},
+)
+nyx.set_physics_params(physics="sms", params={"plane": "strain"})
+nyx.set_material(physics="sms", region="SiN", material="silicon_nitride")
+nyx.add_condition(physics="sms", on="plane(x = 0)", kind="pinned", params={})
+nyx.add_condition(physics="sms", on="plane(x = 250e-6)", kind="pinned", params={})
+
+nyx.solve_run(physics="sms")
+info = nyx.result_info(physics="sms")[0]
+freqs = [s["value"] for s in info["solutions"]]
+print("Prestressed pinned frequencies (Hz):", freqs)
+freqs

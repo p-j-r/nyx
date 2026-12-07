@@ -3,7 +3,7 @@
 //! Headless runs without a window, for workstations and clusters:
 //!
 //! ```text
-//! nyx --batch model.nyx.json [--physics ems,sms]
+//! nyx --batch model.nyx.json [--physics ems,sms] [--progress] [--memory MB]
 //! ```
 //!
 //! The project is read, meshed and solved by the engine, the same code as the window and the MCP server, and the summary and the stage log
@@ -16,26 +16,55 @@ use serde_json::json;
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut path = None;
     let mut physics: Option<Vec<String>> = None;
+    let mut progress = false;
+    let mut memory_mb: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--physics" => {
-                i += 1;
-                let v = args.get(i).ok_or("--physics needs the code of a physics (dfs, sms, ems), or several separated by commas")?;
-                physics = Some(
-                    v.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect(),
-                );
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--memory=") {
+            memory_mb = Some(
+                v.parse::<u64>()
+                    .map_err(|_| "--memory needs a number of megabytes")?,
+            );
+        } else {
+            match arg {
+                "--physics" => {
+                    i += 1;
+                    let v = args.get(i).ok_or("--physics needs the code of a physics (dfs, sms, ems), or several separated by commas")?;
+                    physics = Some(
+                        v.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                    );
+                }
+                "--progress" => progress = true,
+                "--memory" => {
+                    i += 1;
+                    let v = args.get(i).ok_or("--memory needs a number of megabytes")?;
+                    memory_mb = Some(
+                        v.parse::<u64>()
+                            .map_err(|_| "--memory needs a number of megabytes")?,
+                    );
+                }
+                a if a.starts_with("--") => return Err(format!("unknown option {a}")),
+                a => path = Some(a.to_string()),
             }
-            a if a.starts_with("--") => return Err(format!("unknown option {a}")),
-            a => path = Some(a.to_string()),
         }
         i += 1;
     }
-    let path = path.ok_or("usage: nyx --batch PROJECT.nyx.json [--physics dfs|sms|ems[,...]]")?;
+    let path = path.ok_or("usage: nyx --batch PROJECT.nyx.json [--physics dfs|sms|ems[,...]] [--progress] [--memory MB]")?;
     let mut engine = Engine::new();
+    if let Some(mb) = memory_mb {
+        engine.set_memory_ceiling(Some(mb << 20));
+    }
+    if progress {
+        engine.set_progress_sink(Some(std::sync::Arc::new(|line: &str| {
+            use std::io::Write as _;
+            eprintln!("[progress] {line}");
+            let _ = std::io::stderr().flush();
+        })));
+    }
     engine
         .call("project_open", &json!({ "path": path }))
         .map_err(|e| e.to_string())?;

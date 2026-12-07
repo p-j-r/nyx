@@ -973,7 +973,7 @@ pub fn ned_mixed_periodic_relations(
                     .ok_or_else(|| format!("source vertex {bsrc} missing from periodic map"))?,
             );
             let et = mesh.edge_index(adst, bdst).ok_or_else(|| {
-                "an edge of the source periodic boundary has no counterpart on the destination boundary".to_string()
+                "an edge of the source periodic boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)".to_string()
             })?;
             let src_fwd = ned.key_of(asrc) < ned.key_of(bsrc);
             let dst_fwd = ned.key_of(adst) < ned.key_of(bdst);
@@ -1087,7 +1087,7 @@ pub fn ned_mixed_periodic_prolongation(
                         .ok_or_else(|| format!("vertex {bsrc} missing in vmap"))?,
                 );
                 let et = mesh.edge_index(adst, bdst).ok_or_else(|| {
-                    "an edge of the source periodic boundary has no counterpart on the destination boundary"
+                    "an edge of the source periodic boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)"
                         .to_string()
                 })?;
                 let sgn = if (ned.key_of(asrc) < ned.key_of(bsrc))

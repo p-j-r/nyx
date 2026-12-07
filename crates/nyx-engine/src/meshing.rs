@@ -262,9 +262,14 @@ impl MeshedModel {
         self.report.as_ref()
     }
 
-    /// Deduplicated mesh and absorbing-layer warnings emitted during mesh construction (`MeshReport::warnings` + `MeshReport::pml_warnings`).
+    /// Deduplicated geometry, mesh, and absorbing-layer warnings emitted during evaluation and mesh construction.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        for w in &self.eval.warnings {
+            if !out.contains(w) {
+                out.push(w.clone());
+            }
+        }
         if let Some(rep) = &self.report {
             for w in rep.warnings.iter().chain(rep.pml_warnings.iter()) {
                 if !out.contains(w) {
@@ -330,6 +335,39 @@ pub(crate) fn resolve_domains(labels: &LabelMap, pattern: &str) -> Result<Vec<i3
     Ok(v)
 }
 
+/// Resolves a bare boundary name, `a|b` interface name (either side order), or tag group,
+/// falling back in 3D to `.zmin`/`.zmax` when `.bottom`/`.top` matches no native boundary name
+/// (preserving native `.bottom`/`.top` faces on 3D cylinders, cones, prisms, and extrudes).
+pub(crate) fn resolve_named_boundary_labels(labels: &LabelMap, dim: u8, s: &str) -> Vec<i32> {
+    let named = labels.boundary(s);
+    if !named.is_empty() {
+        return named;
+    }
+    if let Some((lhs, rhs)) = s.split_once('|') {
+        if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
+            let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
+            let named_swapped = labels.boundary(&swapped);
+            if !named_swapped.is_empty() {
+                return named_swapped;
+            }
+        }
+    }
+    if dim == 3 && !s.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '|' | '&' | '-')) {
+        if let Some(prefix) = s.strip_suffix(".bottom") {
+            let z = labels.boundary(&format!("{prefix}.zmin"));
+            if !z.is_empty() {
+                return z;
+            }
+        } else if let Some(prefix) = s.strip_suffix(".top") {
+            let z = labels.boundary(&format!("{prefix}.zmax"));
+            if !z.is_empty() {
+                return z;
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Validates a boundary selector against `eval`, `labels`, and `mesh` before meshing, returning the count of matched boundary/region entities.
 /// Explicitly whitelists `sweep_end_names(mesh.resolved_sweep_axis())` when `mesh.sweep.is_some()`.
 pub(crate) fn check_boundary_selector(
@@ -348,18 +386,9 @@ pub(crate) fn check_boundary_selector(
             return Ok(1);
         }
     }
-    let named = labels.boundary(s);
+    let named = resolve_named_boundary_labels(labels, eval.complex().dim, s);
     if !named.is_empty() {
         return Ok(named.len());
-    }
-    if let Some((lhs, rhs)) = s.split_once('|') {
-        if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
-            let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
-            let named_swapped = labels.boundary(&swapped);
-            if !named_swapped.is_empty() {
-                return Ok(named_swapped.len());
-            }
-        }
     }
     if is_sweep_cap_name(s) {
         return if mesh.sweep.is_some() {
@@ -407,9 +436,29 @@ pub(crate) fn check_boundary_selector(
             v.sort_unstable();
             v.dedup();
             if v.is_empty() {
-                return Err(Error::invalid(format!("'{s}' selects no boundary of this model")));
+                let hint = if eval.complex().dim == 2 {
+                    " (2D models lie in the (x, z) plane; use x or z coordinates, and 3-component vectors for in_box)"
+                } else {
+                    ""
+                };
+                return Err(Error::invalid(format!("'{s}' selects no boundary of this model{hint}")));
             }
             Ok(v.len())
+        }
+    }
+}
+
+impl MeshedModel {
+    fn retain_active_facets(&self, labels: Vec<i32>) -> Vec<i32> {
+        let active: std::collections::BTreeSet<i32> = match self.mesh.as_ref() {
+            Mesh::D2(cm) => cm.facet_label.iter().copied().collect(),
+            Mesh::D3(cm) => cm.facet_label.iter().copied().collect(),
+        };
+        let kept: Vec<i32> = labels.iter().copied().filter(|l| active.contains(l)).collect();
+        if kept.is_empty() {
+            labels
+        } else {
+            kept
         }
     }
 }
@@ -428,7 +477,7 @@ impl LabelResolver for MeshedModel {
                     return Ok(vec![a]);
                 }
                 if let Some((a, _)) = &self.ends_3d {
-                    return Ok(a.clone());
+                    return Ok(self.retain_active_facets(a.clone()));
                 }
             }
             if s == max_name {
@@ -436,23 +485,23 @@ impl LabelResolver for MeshedModel {
                     return Ok(vec![b]);
                 }
                 if let Some((_, b)) = &self.ends_3d {
-                    return Ok(b.clone());
+                    return Ok(self.retain_active_facets(b.clone()));
                 }
             }
         } else if s == "ymin" || s == "ymax" {
             return Err(Error::invalid("ymin and ymax are the ends of a model swept along y; this model is not swept"));
         }
-        // a boundary name (`rib.top`, `air|rib`) or a tag first; these are not always valid selector text
-        let named = self.labels.boundary(s);
+        // a boundary name (`rib.top`, `air|rib`, or 3D box `.bottom`/`.top` alias) or a tag first
+        let named = resolve_named_boundary_labels(&self.labels, self.eval.complex().dim, s);
         if !named.is_empty() {
-            return Ok(named);
+            return Ok(self.retain_active_facets(named));
         }
         if let Some((lhs, rhs)) = s.split_once('|') {
             if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
                 let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
                 let named_swapped = self.labels.boundary(&swapped);
                 if !named_swapped.is_empty() {
-                    return Ok(named_swapped);
+                    return Ok(self.retain_active_facets(named_swapped));
                 }
             }
         }
@@ -469,9 +518,14 @@ impl LabelResolver for MeshedModel {
                 v.sort_unstable();
                 v.dedup();
                 if v.is_empty() {
-                    return Err(Error::invalid(format!("'{s}' selects no boundary of this model")));
+                    let hint = if self.eval.complex().dim == 2 {
+                        " (2D models lie in the (x, z) plane; use x or z coordinates, and 3-component vectors for in_box)"
+                    } else {
+                        ""
+                    };
+                    return Err(Error::invalid(format!("'{s}' selects no boundary of this model{hint}")));
                 }
-                Ok(v)
+                Ok(self.retain_active_facets(v))
             }
         }
     }

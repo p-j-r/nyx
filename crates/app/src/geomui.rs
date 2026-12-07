@@ -1083,9 +1083,58 @@ fn step_form(ui: &mut Ui, s: &mut TStep, dim: u8, chk: Option<FieldCheck<'_>>) -
 fn contour_seg_end(seg: &ContourSeg) -> [Expr; 2] {
     match seg {
         ContourSeg::Line { p1, .. }
-        | ContourSeg::Arc { p1, .. }
         | ContourSeg::QuadBezier { p2: p1, .. }
         | ContourSeg::CubicBezier { p3: p1, .. } => p1.clone(),
+        ContourSeg::Arc {
+            center,
+            r,
+            a0_deg,
+            sweep_deg,
+            ..
+        } => {
+            if let (Expr::Num(cx), Expr::Num(cz), Expr::Num(rv), Expr::Num(a0), Expr::Num(sw)) =
+                (&center[0], &center[1], r, a0_deg, sweep_deg)
+            {
+                let a1 = (a0 + sw).to_radians();
+                e2(
+                    round_clean(cx + rv * a1.cos()),
+                    round_clean(cz + rv * a1.sin()),
+                )
+            } else {
+                center.clone()
+            }
+        }
+        ContourSeg::EllArc {
+            center,
+            radii,
+            angle_deg,
+            a0_deg,
+            sweep_deg,
+            ..
+        } => {
+            if let (
+                Expr::Num(cx),
+                Expr::Num(cz),
+                Expr::Num(rx),
+                Expr::Num(rz),
+                Expr::Num(ang),
+                Expr::Num(a0),
+                Expr::Num(sw),
+            ) = (
+                &center[0], &center[1], &radii[0], &radii[1], angle_deg, a0_deg, sweep_deg,
+            ) {
+                let a1 = (a0 + sw).to_radians();
+                let lx = rx * a1.cos();
+                let lz = rz * a1.sin();
+                let (sa, ca) = ang.to_radians().sin_cos();
+                e2(
+                    round_clean(cx + ca * lx - sa * lz),
+                    round_clean(cz + sa * lx + ca * lz),
+                )
+            } else {
+                center.clone()
+            }
+        }
     }
 }
 
@@ -1120,16 +1169,31 @@ fn contour_seg_form(ui: &mut Ui, seg: &mut ContourSeg, chk: Option<FieldCheck<'_
             c |= optional_role_edit(ui, role);
         }
         ContourSeg::Arc {
-            p0,
-            p1,
             center,
-            ccw,
+            r,
+            a0_deg,
+            sweep_deg,
             role,
         } => {
-            c |= exprs(ui, "p0 (x, z)", "[m]", p0, chk);
-            c |= exprs(ui, "p1 (x, z)", "[m]", p1, chk);
             c |= exprs(ui, "center (x, z)", "[m]", center, chk);
-            c |= ui.checkbox(ccw, "counter-clockwise (CCW)").changed();
+            c |= one(ui, "radius", "[m]", r, chk);
+            c |= one(ui, "start angle", "[deg]", a0_deg, chk);
+            c |= one(ui, "sweep angle", "[deg]", sweep_deg, chk);
+            c |= optional_role_edit(ui, role);
+        }
+        ContourSeg::EllArc {
+            center,
+            radii,
+            angle_deg,
+            a0_deg,
+            sweep_deg,
+            role,
+        } => {
+            c |= exprs(ui, "center (x, z)", "[m]", center, chk);
+            c |= exprs(ui, "radii (rx, rz)", "[m]", radii, chk);
+            c |= one(ui, "tilt angle", "[deg]", angle_deg, chk);
+            c |= one(ui, "start angle", "[deg]", a0_deg, chk);
+            c |= one(ui, "sweep angle", "[deg]", sweep_deg, chk);
             c |= optional_role_edit(ui, role);
         }
         ContourSeg::QuadBezier { p0, p1, p2, role } => {
@@ -1388,6 +1452,7 @@ fn op_form(
                 let kind_lbl = match seg {
                     ContourSeg::Line { .. } => "Line",
                     ContourSeg::Arc { .. } => "Arc",
+                    ContourSeg::EllArc { .. } => "EllArc",
                     ContourSeg::QuadBezier { .. } => "QuadBezier",
                     ContourSeg::CubicBezier { .. } => "CubicBezier",
                 };
@@ -1441,10 +1506,21 @@ fn op_form(
                 }
                 if ui.small_button("+ arc").clicked() {
                     segs.push(ContourSeg::Arc {
-                        p0: tail.clone(),
-                        p1: tail.clone(),
-                        center: e2(0.0, 0.0),
-                        ccw: true,
+                        center: tail.clone(),
+                        r: Expr::Num(0.5),
+                        a0_deg: Expr::Num(0.0),
+                        sweep_deg: Expr::Num(90.0),
+                        role: None,
+                    });
+                    c = true;
+                }
+                if ui.small_button("+ ell arc").clicked() {
+                    segs.push(ContourSeg::EllArc {
+                        center: tail.clone(),
+                        radii: e2(0.5, 0.25),
+                        angle_deg: Expr::Num(0.0),
+                        a0_deg: Expr::Num(0.0),
+                        sweep_deg: Expr::Num(90.0),
                         role: None,
                     });
                     c = true;
@@ -2375,6 +2451,7 @@ fn op_form(
             boundary_layers,
             first_layer,
             growth_ratio,
+            region_box,
         } => {
             c |= row(ui, "applies to", |ui| {
                 selector_edit(ui, "size_sel", sel, ev)
@@ -2385,6 +2462,9 @@ fn op_form(
             c |= optional(ui, "3D boundary layers", "", boundary_layers, chk);
             c |= optional(ui, "first BL thickness", "[m]", first_layer, chk);
             c |= optional(ui, "BL growth ratio", "", growth_ratio, chk);
+            if region_box.is_some() {
+                ui.label(RichText::new("scoped to axis-aligned box").weak().small());
+            }
         }
         Op::Tag { sel, name } => {
             c |= row(ui, "applies to", |ui| selector_edit(ui, "tag_sel", sel, ev));
@@ -2939,6 +3019,7 @@ pub(crate) fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>)
             boundary_layers: None,
             first_layer: None,
             growth_ratio: None,
+            region_box: None,
         },
         "Tag" => Op::Tag {
             sel: Selector::parse("outer").ok()?,
@@ -3125,6 +3206,7 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             }
         }
         Op::Polygon { pts, .. } => crate::fmt::plural(pts.len(), "point"),
+        Op::Contour { segs } => crate::fmt::plural(segs.len(), "segment"),
         Op::Polygons {
             polygons, holes, ..
         } => {
@@ -3138,7 +3220,6 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
                 )
             }
         }
-        Op::Contour { segs } => crate::fmt::plural(segs.len(), "segment"),
         Op::Fillet2d {
             target,
             radius,
@@ -3410,6 +3491,7 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             boundary_layers,
             first_layer,
             growth_ratio,
+            region_box,
         } => {
             let mut parts = Vec::new();
             if let Some(h) = h {
@@ -3429,6 +3511,9 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             }
             if let Some(gr) = growth_ratio {
                 parts.push(format!("r={}", v(gr)));
+            }
+            if region_box.is_some() {
+                parts.push("box".into());
             }
             if parts.is_empty() {
                 sel.to_string()
@@ -4143,24 +4228,40 @@ pub fn show_with_ext(
                                 });
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("✕")
-                                .on_hover_text("Remove feature")
-                                .clicked()
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if crate::kit::icon_button(
+                                ui,
+                                ("feat_rm", f_id),
+                                crate::icons::Icon::Trash,
+                                "Remove feature",
+                                true,
+                                true,
+                            )
+                            .activated
                             {
                                 remove = Some(k);
                             }
-                            if ui
-                                .add_enabled(k + 1 < n_features, egui::Button::new("↓").small())
-                                .on_hover_text("Move down")
-                                .clicked()
+                            if crate::kit::icon_button(
+                                ui,
+                                ("feat_dn", f_id),
+                                crate::icons::Icon::MoveDown,
+                                "Move down",
+                                k + 1 < n_features,
+                                false,
+                            )
+                            .activated
                             {
                                 move_by = Some((k, 1));
                             }
-                            if ui
-                                .add_enabled(k > 0, egui::Button::new("↑").small())
-                                .on_hover_text("Move up")
-                                .clicked()
+                            if crate::kit::icon_button(
+                                ui,
+                                ("feat_up", f_id),
+                                crate::icons::Icon::MoveUp,
+                                "Move up",
+                                k > 0,
+                                false,
+                            )
+                            .activated
                             {
                                 move_by = Some((k, -1));
                             }
@@ -4172,57 +4273,41 @@ pub fn show_with_ext(
                             {
                                 f.suppressed = !on;
                             }
-                            ui.menu_button("⋯", |ui| {
-                                if ui
-                                    .add_enabled(
-                                        !f_is_overlay,
-                                        egui::Button::new("Duplicate feature"),
-                                    )
-                                    .clicked()
-                                {
-                                    duplicate = Some(k);
-                                    ui.close();
-                                }
-                                if ui
-                                    .button(if f_suppressed {
-                                        "Enable feature"
-                                    } else {
-                                        "Suppress feature"
-                                    })
-                                    .clicked()
-                                {
-                                    toggle_suppress = Some(k);
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(k > 0, egui::Button::new("Move up"))
-                                    .clicked()
-                                {
-                                    move_by = Some((k, -1));
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(k + 1 < n_features, egui::Button::new("Move down"))
-                                    .clicked()
-                                {
-                                    move_by = Some((k, 1));
-                                    ui.close();
-                                }
-                                if ui.button("Copy feature name").clicked() {
-                                    ui.ctx().copy_text(f_name.clone());
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("Remove feature").clicked() {
-                                    remove = Some(k);
-                                    ui.close();
-                                }
-                            })
-                            .response
-                            .on_hover_text("Feature actions");
+                            let feat_tray_key = format!("feat_{f_id}");
+                            crate::kit::row_overflow_button(ui, &feat_tray_key, "Feature actions");
                         });
                     })
                     .response;
+
+                if crate::kit::is_row_tray_open(ui.ctx(), &format!("feat_{f_id}")) {
+                    crate::kit::show_row_tray(ui, ("feat_tray", f_id), |ui| {
+                        if crate::kit::tray_button(ui, "Duplicate feature", !f_is_overlay, false)
+                            .activated
+                        {
+                            duplicate = Some(k);
+                        }
+                        if crate::kit::tray_button(
+                            ui,
+                            if f_suppressed {
+                                "Enable feature"
+                            } else {
+                                "Suppress feature"
+                            },
+                            true,
+                            false,
+                        )
+                        .activated
+                        {
+                            toggle_suppress = Some(k);
+                        }
+                        if crate::kit::tray_button(ui, "Copy feature name", true, false).activated {
+                            ui.ctx().copy_text(f_name.clone());
+                        }
+                        if crate::kit::tray_button(ui, "Remove feature", true, true).activated {
+                            remove = Some(k);
+                        }
+                    });
+                }
 
                 if st.scroll_to_feature == Some(f_id) || st.last_added == Some(f_id) {
                     line1_resp.scroll_to_me(Some(egui::Align::Center));
@@ -5194,7 +5279,7 @@ mod tests {
             "c",
             vec![
                 ContourSeg::line((1.0, 0.0), (2.0, 0.0)),
-                ContourSeg::arc((2.0, 0.0), (2.0, 1.0), (2.0, 0.5), true),
+                ContourSeg::arc_from_points((2.0, 0.0), (2.0, 1.0), (2.0, 0.5), true),
                 ContourSeg::line((2.0, 1.0), (1.0, 1.0)),
                 ContourSeg::line((1.0, 1.0), (1.0, 0.0)),
             ],

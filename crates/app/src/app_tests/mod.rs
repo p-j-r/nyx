@@ -2944,77 +2944,91 @@ fn e2e_gui_calm_v05_rail_overview_tuck_subcard_guardrails_and_light_theme() {
         "left rail must render Overview"
     );
 
-    // 1. Free-floating Overview card toggle
+    // 1. Overview Stage Bay cartridge toggle (via rail + Esc)
     gui_click_text(&mut a, "Overview");
     let texts = gui_frame(&mut a, Default::default());
+    assert_eq!(
+        a.active_picker().open,
+        Some(crate::picker::PickerKind::Overview),
+        "clicking Overview must open Stage Bay Overview cartridge"
+    );
     assert!(
         a.shell.current_mut().unwrap().overview_open,
-        "clicking Overview must open overview card"
+        "clicking Overview must sync overview_open"
     );
     assert!(
         gui_find_text(&texts, "Model Overview").is_some(),
-        "Overview card title missing"
+        "Overview cartridge title missing"
     );
     assert!(
         gui_find_text(&texts, "DECISION LEDGER").is_some(),
         "Decision Ledger header missing"
     );
 
-    gui_click_text(&mut a, "Hide Overview");
+    gui_send_key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
     let _ = gui_frame(&mut a, Default::default());
+    assert_eq!(
+        a.active_picker().open,
+        None,
+        "Esc must close Overview Stage Bay cartridge"
+    );
     assert!(
         !a.shell.current_mut().unwrap().overview_open,
-        "Hide Overview must close overview card"
+        "Esc must sync overview_open = false"
     );
 
-    // 2. Study stage -> detached Sweep sub-card -> 2B drawer tuck -> expand -> Esc dismissal
+    // 2. Study stage -> Stage Bay Sweep cartridge -> 2B drawer tuck -> expand -> Esc dismissal
     gui_click_text(&mut a, "Study");
     let texts = gui_frame(&mut a, Default::default());
     assert_eq!(a.tab, Tab::Study);
     assert!(
-        gui_find_text(&texts, "Sweep ↗").is_some(),
-        "Study header must expose Sweep ↗ trigger"
+        gui_find_text(&texts, "Sweep").is_some(),
+        "Study header must expose Sweep trigger"
     );
 
-    gui_click_text(&mut a, "Sweep ↗");
+    gui_click_text(&mut a, "Sweep");
     let texts = gui_frame(&mut a, Default::default());
     assert_eq!(
-        a.shell.current_mut().unwrap().subcard,
-        Some(crate::calm::SubCard::Sweep)
+        a.active_picker().open,
+        Some(crate::picker::PickerKind::Sweep)
     );
     assert!(
         gui_find_text(&texts, "Parameter Sweep").is_some(),
-        "Detached Sweep sub-card must render"
+        "Sweep Stage Bay cartridge must render"
     );
 
-    gui_click_text(&mut a, "‹");
+    let tuck_rect = crate::commands::prev_rect(&a.ctx, crate::commands::CMD_TUCK.id)
+        .expect("vector Tuck button rect must be registered");
+    gui_click_at(&mut a, tuck_rect.center());
     let texts = gui_frame(&mut a, Default::default());
     assert!(
         a.shell.current_mut().unwrap().drawer_tucked,
-        "clicking ‹ must tuck primary drawer"
+        "clicking Tuck icon must tuck primary drawer"
     );
     assert!(
         gui_find_text(&texts, "Parameter Sweep").is_some(),
-        "Sweep sub-card must stay open while drawer is tucked"
+        "Sweep Stage Bay must stay open while drawer is tucked"
     );
     assert!(
-        gui_find_text(&texts, "›").is_some(),
-        "tucked edge tab must show › expand button"
+        crate::commands::prev_rect(&a.ctx, crate::commands::CMD_EXPAND.id).is_some(),
+        "tucked edge tab must register vector Expand button rect"
     );
 
-    gui_click_text(&mut a, "›");
+    let exp_rect = crate::commands::prev_rect(&a.ctx, crate::commands::CMD_EXPAND.id)
+        .expect("vector Expand button rect");
+    gui_click_at(&mut a, exp_rect.center());
     let _ = gui_frame(&mut a, Default::default());
     assert!(
         !a.shell.current_mut().unwrap().drawer_tucked,
-        "clicking › must expand primary drawer"
+        "clicking Expand icon must expand primary drawer"
     );
 
     gui_send_key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
     let _ = gui_frame(&mut a, Default::default());
     assert_eq!(
-        a.shell.current_mut().unwrap().subcard,
+        a.active_picker().open,
         None,
-        "Esc must dismiss active sub-card"
+        "Esc must dismiss active Stage Bay cartridge"
     );
 
     // 3. INC-03 guardrail surfaces in Study and applies one-click fix
@@ -3041,29 +3055,43 @@ fn e2e_gui_calm_v05_rail_overview_tuck_subcard_guardrails_and_light_theme() {
         "one-click fix must set singular_edges = none"
     );
 
-    // 4. Floating Viewport Display Layers HUD
-    gui_click_text(&mut a, "# Mesh");
+    // 4. Exception-only Viewport HUD: View ▾ menu -> Deviation Chip -> Fit View
+    gui_click_text(&mut a, "View ▾");
     let _ = gui_frame(&mut a, Default::default());
-    assert!(a.show_edges, "clicking # Mesh must enable mesh edges");
+    gui_click_text(&mut a, "Mesh Edges");
+    let texts = gui_frame(&mut a, Default::default());
+    assert!(
+        a.show_edges,
+        "selecting Mesh Edges from View menu must enable mesh edges"
+    );
+    assert!(
+        gui_find_text(&texts, "Mesh Edges ×").is_some(),
+        "active mesh overlay must appear as Exception-Only Deviation Chip"
+    );
 
-    gui_click_text(&mut a, "Regions");
+    gui_click_text(&mut a, "Mesh Edges ×");
     let _ = gui_frame(&mut a, Default::default());
-    assert!(!a.show_edges, "clicking Regions must disable mesh edges");
+    assert!(
+        !a.show_edges,
+        "clicking Mesh Edges × deviation chip must restore default Regions view"
+    );
 
     let labels_before = a.show_numbers;
-    gui_click_text(&mut a, "Labels");
+    gui_click_text(&mut a, "View ▾");
+    let _ = gui_frame(&mut a, Default::default());
+    gui_click_text(&mut a, "Labels (regions & boundaries)");
     let _ = gui_frame(&mut a, Default::default());
     assert_eq!(
         a.show_numbers, !labels_before,
-        "clicking Labels must toggle show_numbers"
+        "toggling Labels in View menu must flip show_numbers"
     );
 
     let fit_before = a.vp.fit_token;
-    gui_click_text(&mut a, "Fit");
+    gui_click_text(&mut a, "Fit View");
     let _ = gui_frame(&mut a, Default::default());
     assert!(
         a.vp.fit_token > fit_before,
-        "clicking Fit must increment fit_token"
+        "clicking Fit View must increment fit_token"
     );
 
     // 5. F08 Light Editorial <-> Dark toggle preserving dark instrument stage
@@ -3238,9 +3266,13 @@ fn third_sidebar_picker_esc_priority_inline_materials_and_hud_slice() {
     gui_click_text(&mut a, "Create workflow");
     wait_idle(&mut a, 30);
 
-    // Toggle Overview open (Alt+O), scroll down to "+ add feature", open third sidebar picker, and press Esc:
-    // Esc must close the picker first while leaving Overview open!
+    // Toggle Overview open in Stage Bay (Alt+O), scroll to "+ add feature", push AddFeature onto the cartridge stack, and press Esc:
+    // First Esc must pop AddFeature and restore Overview without closing Stage Bay!
     gui_send_key(&mut a, egui::Key::O, egui::Modifiers::ALT);
+    assert_eq!(
+        a.active_picker().open,
+        Some(crate::picker::PickerKind::Overview)
+    );
     assert!(a.shell.current_mut().unwrap().overview_open);
     for _ in 0..8 {
         let t = gui_frame(&mut a, egui::RawInput::default());
@@ -3258,16 +3290,18 @@ fn third_sidebar_picker_esc_priority_inline_materials_and_hud_slice() {
     );
 
     gui_send_key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
-    assert!(
-        !a.active_picker().is_open(),
-        "Esc must close third sidebar picker first"
+    assert_eq!(
+        a.active_picker().open,
+        Some(crate::picker::PickerKind::Overview),
+        "Esc must pop AddFeature and restore stacked Overview cartridge"
     );
     assert!(
         a.shell.current_mut().unwrap().overview_open,
-        "Esc on open picker must not close Overview"
+        "Esc popping top cartridge must keep Overview active"
     );
     // Close Overview for clean canvas and scroll back up to clad_box's inline "silica" pill
     gui_send_key(&mut a, egui::Key::O, egui::Modifiers::ALT);
+    assert!(!a.active_picker().is_open());
     for _ in 0..8 {
         let t = gui_frame(&mut a, egui::RawInput::default());
         if t.iter()
@@ -3340,10 +3374,12 @@ fn third_sidebar_picker_esc_priority_inline_materials_and_hud_slice() {
         .as_ref()
         .is_some_and(|m| m.n_cells() > 0 && m.n_cells() < 15_000));
 
-    gui_click_text(&mut a, "Slice");
+    gui_click_text(&mut a, "View ▾");
+    let _ = gui_frame(&mut a, Default::default());
+    gui_click_text(&mut a, "Slice View (3D clip plane)");
     assert!(
         a.slice_hud_open,
-        "Slice HUD button must toggle slice popover open"
+        "Slice View in View menu must toggle slice popover open"
     );
     gui_click_text(&mut a, "Z");
     assert_eq!(
@@ -3484,6 +3520,115 @@ fn idle_frames_avoid_csg_eval_and_undo_spec_serialization() {
         a.undo_spec_json_count.get(),
         1,
         "set_problem edit must invalidate the undo snapshot gate"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_v08_lifo_esc_slide_over_canvas_floor_and_live_scrub_undo_purity() {
+    let root = std::env::temp_dir().join(format!("nyx-v08-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let mut a = app();
+    wait_idle(&mut a, 30);
+    a.attach_workspace(root.clone());
+    a.new_draft(
+        "v0.8 Checks",
+        crate::shell::Start::Blank {
+            physics: "ems".into(),
+            three_d: false,
+        },
+    );
+    wait_idle(&mut a, 30);
+    let _ = gui_frame(&mut a, Default::default());
+    let _ = gui_frame(&mut a, Default::default());
+
+    // 1. Strict LIFO Esc: Vernier Legend (F1) & inline Row Action Tray dismiss before confirm_cancel
+    a.busy = Some(("solve".into(), Instant::now()));
+    gui_send_key(&mut a, egui::Key::F1, egui::Modifiers::NONE);
+    assert!(
+        crate::commands::is_vernier_open(&a.ctx),
+        "F1 must open Vernier Legend"
+    );
+    gui_send_key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(
+        !crate::commands::is_vernier_open(&a.ctx),
+        "Esc must dismiss Vernier Legend first"
+    );
+    assert!(
+        !a.shell.confirm_cancel,
+        "Esc closing Vernier Legend must not trigger solver cancel dialog"
+    );
+
+    crate::kit::toggle_row_tray(&a.ctx, "feat_test_row");
+    assert!(crate::kit::has_open_row_tray(&a.ctx));
+    gui_send_key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(
+        !crate::kit::has_open_row_tray(&a.ctx),
+        "Esc must dismiss inline Row Action Tray before cancel confirmation"
+    );
+    assert!(
+        !a.shell.confirm_cancel,
+        "Esc closing Row Action Tray must not trigger solver cancel dialog"
+    );
+    a.busy = None;
+
+    // 2. 960x540 narrow viewport (200% zoom) forces Stage Bay slide-over & protects >= 420 px canvas
+    gui_send_key(&mut a, egui::Key::O, egui::Modifiers::ALT);
+    assert_eq!(
+        a.active_picker().open,
+        Some(crate::picker::PickerKind::Overview)
+    );
+    let _ = gui_frame_sized(&mut a, Default::default(), egui::vec2(960.0, 540.0));
+    let narrow_texts = gui_frame_sized(&mut a, Default::default(), egui::vec2(960.0, 540.0));
+    assert!(crate::picker::should_slide_over(960.0));
+    assert!(
+        gui_find_text(&narrow_texts, "Back to Geometry").is_some(),
+        "960 px viewport with open Stage Bay must render in-place slide-over over Inspector"
+    );
+    assert!(
+        crate::picker::effective_canvas_width(960.0, 64.0, 380.0, true, 320.0)
+            >= crate::picker::MIN_VIEWPORT_WIDTH
+    );
+    gui_send_key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
+    let _ = gui_frame(&mut a, Default::default());
+
+    // 3. Live-scrub in Material cartridge performs zero undo snapshots / problem edits until applied
+    let ctx = a.ctx.clone();
+    let undo_before = a
+        .shell
+        .current_mut()
+        .map(|w| w.undo.get(&w.exp).map_or(0, Vec::len))
+        .unwrap_or(0);
+    let spec_before = a.engine.project().spec("ems").cloned();
+    a.open_picker(
+        &ctx,
+        crate::picker::PickerKind::Material {
+            target_region: Some("clad".into()),
+            physics_id: "ems".into(),
+            allow_custom: true,
+        },
+    );
+    let _ = gui_frame(&mut a, Default::default());
+    gui_send_key(&mut a, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert!(
+        a.active_picker().live_scrub.is_some(),
+        "ArrowDown in Material cartridge must populate live_scrub indicator"
+    );
+    let undo_after = a
+        .shell
+        .current_mut()
+        .map(|w| w.undo.get(&w.exp).map_or(0, Vec::len))
+        .unwrap_or(0);
+    assert_eq!(
+        undo_after, undo_before,
+        "live_scrub navigation must never push undo snapshots"
+    );
+    assert_eq!(
+        a.engine.project().spec("ems").cloned(),
+        spec_before,
+        "live_scrub navigation must not mutate project spec before Enter/click"
     );
 
     let _ = std::fs::remove_dir_all(&root);

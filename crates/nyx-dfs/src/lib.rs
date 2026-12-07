@@ -297,13 +297,13 @@ impl Physics for Dfs {
             b(
                 "open",
                 "Open boundary",
-                "Spherical 1/r asymptotic Robin open boundary (3D electrostatics).",
+                "Asymptotic open-boundary Robin condition (3D spherical 1/r or 2D / axisymmetric cylindrical decay in electrostatics).",
                 vec![ParamDesc::vector(
                     "origin",
                     "Far-field origin",
                     "m",
                     3,
-                    "Origin r0 for spherical 1/r open-boundary Robin condition; defaults to mesh bounding-box centroid",
+                    "Origin r0 for spherical / cylindrical open-boundary Robin condition; defaults to mesh bounding-box centroid",
                 )],
             ),
             b(
@@ -1040,24 +1040,8 @@ pub fn run_prepared(
             problem.perfusion
         )));
     }
-    if mesh_has_curved(mesh) || mixed.has_curved() {
-        match &problem.study {
-            Study::Conduction
-            | Study::AxisymmetricConduction
-            | Study::HeatStationary
-            | Study::AxisymmetricHeatStationary
-            | Study::HeatTransient { .. }
-                if mesh.is_pure_simplex() && mesh.dim() != 2 =>
-            {
-                return Err(Error::Unsupported(
-                    "heat transfer and steady conduction do not support 3D curved simplex edge nodes (R32)".into(),
-                ));
-            }
-            Study::Magnetostatic { .. } => {
-                return Err(Error::Unsupported("magnetostatics does not support curved edges (R32)".into()));
-            }
-            _ => {}
-        }
+    if (mesh_has_curved(mesh) || mixed.has_curved()) && matches!(&problem.study, Study::Magnetostatic { .. }) {
+        return Err(Error::Unsupported("magnetostatics does not support curved edges (R32)".into()));
     }
     if problem.study.is_electrostatic() {
         if !(problem.adapt_rel_tol > 0.0

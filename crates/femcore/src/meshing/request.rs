@@ -963,23 +963,28 @@ pub(crate) fn summarise_native_mesh_with_bl(
     let mut warnings = base_warnings.to_vec();
     if dim == 2 {
         for rule in eval.size_rules() {
+            let name = eval
+                .list
+                .features
+                .iter()
+                .find(|f| f.id == rule.feature)
+                .map_or(String::new(), |f| f.name.clone());
             if rule.boundary_layers.is_some()
                 || rule.first_layer.is_some()
                 || rule.growth_ratio.is_some()
             {
-                let name = eval
-                    .list
-                    .features
-                    .iter()
-                    .find(|f| f.id == rule.feature)
-                    .map_or(String::new(), |f| f.name.clone());
                 warnings.push(format!(
                     "size rule '{name}': boundary_layers/first_layer/growth_ratio apply to 3D surfaces and are ignored in 2D"
                 ));
             }
+            if rule.min_layers.is_some() && rule.entities.kind != geom::select::EntityKind::Regions
+            {
+                warnings.push(format!(
+                    "size rule '{name}': min_layers in 2D applies only to `region(...)` selections and is ignored on edges/vertices"
+                ));
+            }
         }
-    }
-    if dim == 3 {
+    } else if dim == 3 {
         let use_structured = plan.pml.is_structured(!eval.pml_regions().is_empty());
         let honors_min_layers =
             crate::meshing::uses_prismatic_stack_mesher(eval, plan, use_structured);
@@ -1276,11 +1281,11 @@ pub fn request_schema() -> Value {
         }),
     );
     props.insert("curved".into(), json!({ "type": "boolean", "default": false, "description": "3D / curvilinear shells: quadratic (isoparametric) geometry for the cells on a curved surface" }));
-    props.insert("gap_cells".into(), json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "3D sheet mesher: target number of cells across narrow coplanar gaps" }));
-    props.insert("z_coarsen".into(), json!({ "type": "boolean", "default": false, "description": "3D sheet mesher: conforming pure-tetrahedral vertical coarsening away from sheet planes" }));
+    props.insert("gap_cells".into(), json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "3D sheet mesher: target number of cells across narrow coplanar gaps (multiplies 3D DOF/cell count by active z-slabs; pair with z_coarsen=true and/or max_z_slabs/dz_min to control memory)" }));
+    props.insert("z_coarsen".into(), json!({ "type": "boolean", "default": false, "description": "3D sheet mesher: conforming pure-tetrahedral vertical coarsening away from sheet planes (recommended when using gap_cells)" }));
     props.insert("max_cells".into(), json!({ "type": ["integer", "null"], "minimum": 1, "description": "maximum number of cells allowed before aborting meshing" }));
-    props.insert("dz_min".into(), json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "3D sheet mesher: floor on initial vertical z-slab thickness near sheet planes (m)" }));
-    props.insert("max_z_slabs".into(), json!({ "type": ["integer", "null"], "minimum": 1, "description": "3D sheet mesher: maximum total number of horizontal z-slabs across active stack layers" }));
+    props.insert("dz_min".into(), json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "3D sheet mesher: floor on initial vertical z-slab thickness near sheet planes (m); controls vertical slab count alongside max_z_slabs" }));
+    props.insert("max_z_slabs".into(), json!({ "type": ["integer", "null"], "minimum": 1, "description": "3D sheet mesher: maximum total number of horizontal z-slabs across active stack layers (bounds gap_cells * n_slabs cell multiplication)" }));
     props.insert("z_growth_ratio".into(), json!({ "type": ["number", "null"], "exclusiveMinimum": 1.0, "description": "3D sheet mesher: geometric growth ratio for z-slab thickness away from sheet planes (default 1.35)" }));
     props.insert("max_steiner_multiplier".into(), json!({ "type": ["integer", "null"], "minimum": 0, "description": "2D Ruppert refinement: cap on additional Steiner vertices as a multiple of initial vertices" }));
     props.insert("strict_mesh".into(), json!({ "type": "boolean", "default": true, "description": "fail meshing if 2D Ruppert refinement terminates early or drops unhealed collinear sliver triangles" }));

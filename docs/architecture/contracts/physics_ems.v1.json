@@ -381,6 +381,43 @@
     },
     {
       "applies": "boundary",
+      "doc": "2D cylindrical asymptotic outer boundary condition (du/dn + (1/(2r)) u = 0) for waveguide 'modes' studies; replaces the default outer PEC wall so guided modes decay radially without artificial box reflections (unsupported on 3D studies).",
+      "kind": "open",
+      "name": "Open boundary (2D asymptotic)",
+      "params": [
+        {
+          "doc": "Optional reference origin [x, y, z] for radial distance r; defaults to mesh bounding-box centroid",
+          "kind": {
+            "default": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "len": 3,
+            "type": "vector"
+          },
+          "label": "Reference center",
+          "name": "origin",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "Exterior relative permittivity used to characterize radiative cutoff (default 1.0)",
+          "kind": {
+            "default": 1.0,
+            "max": null,
+            "min": 2.2250738585072014e-308,
+            "type": "number"
+          },
+          "label": "Exterior relative permittivity",
+          "name": "eps_ext",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "applies": "boundary",
       "doc": "Electromagnetic mirror symmetry on any boundary plane: 'even' imposes PMC (tangential E even, normal E odd; H_y = 0 in TE) and 'odd' imposes PEC (tangential E odd, tangential E = 0; E_y = 0 in TM).",
       "kind": "symmetry",
       "name": "Mirror symmetry plane",
@@ -404,7 +441,7 @@
     },
     {
       "applies": "boundary",
-      "doc": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 is given (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)). When `material` carries a [superconducting] block, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
+      "doc": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
       "kind": "surface_impedance",
       "name": "Superconducting / resistive surface impedance",
       "params": [
@@ -448,6 +485,17 @@
           "unit": "S/m"
         },
         {
+          "doc": "PCB copper foil preset (sigma = 5.8e7 S/m, mu_r = 1, defaulting to Hammerstad roughness R_q = 1 um when roughness_model is omitted)",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Copper foil preset",
+          "name": "copper_foil",
+          "required": false,
+          "unit": ""
+        },
+        {
           "doc": "relative permeability used with normal-metal bulk conductivity sigma",
           "kind": {
             "default": 1.0,
@@ -457,6 +505,61 @@
           },
           "label": "Relative permeability",
           "name": "mu_r",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "conductor surface roughness model scaling skin-effect R_s",
+          "kind": {
+            "default": "none",
+            "options": [
+              "none",
+              "hammerstad",
+              "huray"
+            ],
+            "type": "choice"
+          },
+          "label": "Surface roughness model",
+          "name": "roughness_model",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "Hammerstad-Jensen RMS roughness height R_q",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "RMS surface roughness R_q",
+          "name": "roughness_rq",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "Huray snowball nodule sphere radius a",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Huray sphere radius a",
+          "name": "huray_radius",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "Huray snowball surface area ratio N * 4 pi a^2 / A_flat",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Huray snowball area ratio",
+          "name": "huray_ratio",
           "required": false,
           "unit": ""
         },
@@ -485,7 +588,7 @@
           "unit": "m"
         },
         {
-          "doc": "operating temperature for material surface impedance",
+          "doc": "operating temperature for material surface impedance (defaults to global params.temp_k when present)",
           "kind": {
             "default": 0.01,
             "max": null,
@@ -498,7 +601,7 @@
           "unit": "K"
         },
         {
-          "doc": "reference frequency for Z_s evaluation (0 or null uses the study/mode frequency)",
+          "doc": "reference frequency for Z_s evaluation (0 or null uses the study/mode/sweep frequency)",
           "kind": {
             "default": 0.0,
             "max": null,
@@ -538,18 +641,136 @@
           "unit": ""
         },
         {
-          "doc": "surface-impedance formulation: 'direct' adds Robin stiffness directly to the system matrix, 'perturbative' enforces strong PEC during eigensolve and computes Wheeler surface-current shifts in Stage 3, and 'auto' selects 'perturbative' for sub-grid P1 thin films",
+          "doc": "surface-impedance formulation: 'direct' adds Robin stiffness directly to the system matrix, 'perturbative' enforces strong PEC during eigensolve and computes Wheeler surface-current shifts in Stage 3, 'perturbative_q' keeps reactive inductance in a real symmetric eigensolve and computes resistive Q in Stage 3, and 'auto' selects 'perturbative' for sub-grid P1 thin films",
           "kind": {
             "default": "direct",
             "options": [
               "direct",
               "perturbative",
-              "auto"
+              "auto",
+              "perturbative_q"
             ],
             "type": "choice"
           },
           "label": "IBC formulation mode",
           "name": "ibc_mode",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "inline BCS superconductor critical temperature T_c (> 0 enables inline BCS surface impedance)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "BCS critical temperature T_c",
+          "name": "tc",
+          "required": false,
+          "unit": "K"
+        },
+        {
+          "doc": "inline zero-temperature superconducting gap in eV (0 uses 1.7638 k_B T_c)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "BCS zero-T gap Delta(0)",
+          "name": "gap_0_eV",
+          "required": false,
+          "unit": "eV"
+        },
+        {
+          "doc": "inline clean-limit London penetration depth",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "London penetration depth lambda_L",
+          "name": "lambda_l",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "inline Pippard/BCS coherence length",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "BCS coherence length xi_0",
+          "name": "xi_0",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "inline electron mean free path",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Electron mean free path ell",
+          "name": "mean_free_path",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "inline normal-state conductivity just above T_c",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Normal-state conductivity sigma_n",
+          "name": "sigma_n",
+          "required": false,
+          "unit": "S/m"
+        },
+        {
+          "doc": "inline Dynes pair-breaking broadening Gamma in eV",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Dynes broadening Gamma",
+          "name": "dynes_gamma_eV",
+          "required": false,
+          "unit": "eV"
+        },
+        {
+          "doc": "inline non-BCS residual sheet resistance floor",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Residual surface resistance R_res",
+          "name": "r_res",
+          "required": false,
+          "unit": "Ohm/sq"
+        },
+        {
+          "doc": "inline normalized excess quasiparticle density floor",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Quasiparticle floor x_qp",
+          "name": "x_qp_floor",
           "required": false,
           "unit": ""
         }
@@ -727,6 +948,58 @@
           "unit": "Ohm"
         },
         {
+          "doc": "optional alias for Z_0 in Ohms",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Reference impedance alias",
+          "name": "z0_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "optional Thevenin open-circuit voltage amplitude V_s for driven field excitation",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Open-circuit source voltage",
+          "name": "v_source",
+          "required": false,
+          "unit": "V"
+        },
+        {
+          "doc": "phase of the Thevenin open-circuit source voltage in degrees",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Source voltage phase",
+          "name": "v_source_phase_deg",
+          "required": false,
+          "unit": "deg"
+        },
+        {
+          "doc": "optional internal source impedance Z_s in Ohms (omit to use port Z_0; 0 selects an ideal voltage source)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Source internal impedance",
+          "name": "z_source",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
           "doc": "unit vector along port current flow",
           "kind": {
             "default": [
@@ -769,6 +1042,117 @@
           "unit": ""
         }
       ]
+    },
+    {
+      "applies": "boundary",
+      "doc": "Passive lumped resistor/inductor/capacitor sheet across two conductors in a 3D cavity or driven study (parallel or series R-L-C branch).",
+      "kind": "lumped_element",
+      "name": "Passive lumped RLC element",
+      "params": [
+        {
+          "doc": "optional passive element identifier",
+          "kind": {
+            "default": "",
+            "type": "text"
+          },
+          "label": "Element name",
+          "name": "name",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "lumped resistance R in Ohms (0 leaves resistive branch unconnected)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Resistance",
+          "name": "r_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "lumped inductance L in Henries (0 omits inductive branch)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Inductance",
+          "name": "l_h",
+          "required": false,
+          "unit": "H"
+        },
+        {
+          "doc": "lumped capacitance C in Farads (0 omits capacitive branch)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Capacitance",
+          "name": "c_f",
+          "required": false,
+          "unit": "F"
+        },
+        {
+          "doc": "connection topology of the active R, L, and C components",
+          "kind": {
+            "default": "parallel",
+            "options": [
+              "parallel",
+              "series"
+            ],
+            "type": "choice"
+          },
+          "label": "Branch topology",
+          "name": "topology",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "unit vector along element current flow",
+          "kind": {
+            "default": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "len": 3,
+            "type": "vector"
+          },
+          "label": "Direction",
+          "name": "direction",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "single-gap sheet ('single') or balanced two-slot CPW even mode ('cpw_even')",
+          "kind": {
+            "default": "single",
+            "options": [
+              "single",
+              "cpw_even"
+            ],
+            "type": "choice"
+          },
+          "label": "Gap mode",
+          "name": "mode",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "applies": "boundary",
+      "doc": "First-order Silver-Müller / Sommerfeld absorbing boundary condition (n x (curl E) + i k_0 sqrt(eps_r/mu_r) E_t = 0) on an exterior radiation box face.",
+      "kind": "radiation",
+      "name": "First-order radiation absorbing boundary",
+      "params": []
     },
     {
       "applies": "boundary",
@@ -823,6 +1207,19 @@
           },
           "label": "Reference circuit impedance",
           "name": "z0_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "optional alias for z0_ohm",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Reference circuit impedance alias",
+          "name": "Z_0",
           "required": false,
           "unit": "Ohm"
         },
@@ -1016,6 +1413,32 @@
           "unit": "S"
         },
         {
+          "doc": "inline antisymmetric Hall real part sigma_xy = -sigma_yx",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Antisymmetric Hall real conductivity",
+          "name": "sigma_xy_re",
+          "required": false,
+          "unit": "S"
+        },
+        {
+          "doc": "inline antisymmetric Hall imaginary part sigma_xy = -sigma_yx",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Antisymmetric Hall imag conductivity",
+          "name": "sigma_xy_im",
+          "required": false,
+          "unit": "S"
+        },
+        {
           "doc": "gate oxide capacitance per unit area C_ox for electrostatic chemical-potential gating",
           "kind": {
             "default": 0.0,
@@ -1097,7 +1520,7 @@
     },
     {
       "applies": "boundary",
-      "doc": "Planar unit-cell face of a transversely Floquet-periodic driven study expanded in orthonormal TE/TM Rayleigh-Floquet harmonics; every propagating order is an S-matrix channel ('name:(m,n)TE|TM', |S|^2 = diffraction efficiency), evanescent orders enter the exact DtN operator.",
+      "doc": "Planar unit-cell face of a transversely Floquet-periodic driven study expanded in orthonormal TE/TM Rayleigh-Floquet harmonics; every propagating order is an S-matrix channel ('name:(m,n)TE|TM', |S|^2 = diffraction efficiency, S[to][from]), evanescent orders enter the exact DtN operator. Polarisation basis: tm_hat = kt/|kt| for oblique modes or axes_t[0] (e1, +x on a z-normal face) at normal incidence kt=0; te_hat = a_n x tm_hat (+y on a z-normal face with a_n=+z).",
       "kind": "diffraction_port",
       "name": "Floquet diffraction port",
       "params": [
@@ -2167,6 +2590,30 @@
         "doc": "real part of the surface-normal component",
         "name": "Re Ez",
         "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "magnitude of the magnetic field consistently normalized to |E|_max = 1 V/m (per-cell complex Hx, Hy, Hz emitted in A/m)",
+        "name": "|H|",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the lateral magnetic component",
+        "name": "Re Hx",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the y magnetic component",
+        "name": "Re Hy",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the surface-normal magnetic component",
+        "name": "Re Hz",
+        "unit": "A/m"
       }
     ],
     "bloch_bands": [
@@ -2544,7 +2991,23 @@
     }
   ],
   "name": "Electromagnetic waves",
-  "params": [],
+  "params": [
+    {
+      "doc": "selects high-frequency clamped linear electro-optic Pockels tensor r^S ('clamped') or low-frequency free tensor r^T = r^S + p d ('free')",
+      "kind": {
+        "default": "clamped",
+        "options": [
+          "clamped",
+          "free"
+        ],
+        "type": "choice"
+      },
+      "label": "Electro-optic strain state",
+      "name": "eo_state",
+      "required": false,
+      "unit": ""
+    }
+  ],
   "properties": [
     {
       "default": 1.0,
@@ -2577,6 +3040,54 @@
       "name": "mu_r",
       "needed_by": [],
       "unit": ""
+    },
+    {
+      "default": 0.0,
+      "kind": "scalar",
+      "label": "Enable Djordjevic-Sarkar dispersion (0 or 1)",
+      "name": "djordjevic_sarkar",
+      "needed_by": [],
+      "unit": ""
+    },
+    {
+      "default": 1000000000.0,
+      "kind": "scalar",
+      "label": "Dispersion loss reference frequency",
+      "name": "loss_ref_freq",
+      "needed_by": [],
+      "unit": "Hz"
+    },
+    {
+      "default": 1000.0,
+      "kind": "scalar",
+      "label": "Djordjevic-Sarkar lower cutoff frequency",
+      "name": "f_low",
+      "needed_by": [],
+      "unit": "Hz"
+    },
+    {
+      "default": 1000000000000.0,
+      "kind": "scalar",
+      "label": "Djordjevic-Sarkar upper cutoff frequency",
+      "name": "f_high",
+      "needed_by": [],
+      "unit": "Hz"
+    },
+    {
+      "default": 0.0,
+      "kind": "scalar",
+      "label": "Single-pole Debye relaxation strength",
+      "name": "debye_delta_eps",
+      "needed_by": [],
+      "unit": ""
+    },
+    {
+      "default": 0.0,
+      "kind": "scalar",
+      "label": "Single-pole Debye relaxation time",
+      "name": "debye_tau",
+      "needed_by": [],
+      "unit": "s"
     },
     {
       "default": 0.0,
@@ -3306,6 +3817,51 @@
             },
             {
               "additionalProperties": false,
+              "description": "2D cylindrical asymptotic outer boundary condition (du/dn + (1/(2r)) u = 0) for waveguide 'modes' studies; replaces the default outer PEC wall so guided modes decay radially without artificial box reflections (unsupported on 3D studies).",
+              "properties": {
+                "kind": {
+                  "const": "open"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "eps_ext": {
+                      "default": 1.0,
+                      "description": "Exterior relative permittivity. Exterior relative permittivity used to characterize radiative cutoff (default 1.0)",
+                      "minimum": 2.2250738585072014e-308,
+                      "type": "number"
+                    },
+                    "origin": {
+                      "default": [
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "description": "Reference center [m]. Optional reference origin [x, y, z] for radial distance r; defaults to mesh bounding-box centroid",
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "Electromagnetic mirror symmetry on any boundary plane: 'even' imposes PMC (tangential E even, normal E odd; H_y = 0 in TE) and 'odd' imposes PEC (tangential E odd, tangential E = 0; E_y = 0 in TM).",
               "properties": {
                 "kind": {
@@ -3340,7 +3896,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 is given (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)). When `material` carries a [superconducting] block, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
+              "description": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
               "properties": {
                 "kind": {
                   "const": "surface_impedance"
@@ -3364,9 +3920,20 @@
                       "minimum": 0.0,
                       "type": "number"
                     },
+                    "copper_foil": {
+                      "default": false,
+                      "description": "Copper foil preset. PCB copper foil preset (sigma = 5.8e7 S/m, mu_r = 1, defaulting to Hammerstad roughness R_q = 1 um when roughness_model is omitted)",
+                      "type": "boolean"
+                    },
+                    "dynes_gamma_eV": {
+                      "default": 0.0,
+                      "description": "Dynes broadening Gamma [eV]. inline Dynes pair-breaking broadening Gamma in eV",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "f_ref": {
                       "default": 0.0,
-                      "description": "Reference frequency [Hz]. reference frequency for Z_s evaluation (0 or null uses the study/mode frequency)",
+                      "description": "Reference frequency [Hz]. reference frequency for Z_s evaluation (0 or null uses the study/mode/sweep frequency)",
                       "minimum": 0.0,
                       "type": "number"
                     },
@@ -3380,15 +3947,40 @@
                       ],
                       "type": "string"
                     },
+                    "gap_0_eV": {
+                      "default": 0.0,
+                      "description": "BCS zero-T gap Delta(0) [eV]. inline zero-temperature superconducting gap in eV (0 uses 1.7638 k_B T_c)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "huray_radius": {
+                      "default": 0.0,
+                      "description": "Huray sphere radius a [m]. Huray snowball nodule sphere radius a",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "huray_ratio": {
+                      "default": 0.0,
+                      "description": "Huray snowball area ratio. Huray snowball surface area ratio N * 4 pi a^2 / A_flat",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "ibc_mode": {
                       "default": "direct",
-                      "description": "IBC formulation mode. surface-impedance formulation: 'direct' adds Robin stiffness directly to the system matrix, 'perturbative' enforces strong PEC during eigensolve and computes Wheeler surface-current shifts in Stage 3, and 'auto' selects 'perturbative' for sub-grid P1 thin films",
+                      "description": "IBC formulation mode. surface-impedance formulation: 'direct' adds Robin stiffness directly to the system matrix, 'perturbative' enforces strong PEC during eigensolve and computes Wheeler surface-current shifts in Stage 3, 'perturbative_q' keeps reactive inductance in a real symmetric eigensolve and computes resistive Q in Stage 3, and 'auto' selects 'perturbative' for sub-grid P1 thin films",
                       "enum": [
                         "direct",
                         "perturbative",
-                        "auto"
+                        "auto",
+                        "perturbative_q"
                       ],
                       "type": "string"
+                    },
+                    "lambda_l": {
+                      "default": 0.0,
+                      "description": "London penetration depth lambda_L [m]. inline clean-limit London penetration depth",
+                      "minimum": 0.0,
+                      "type": "number"
                     },
                     "lossless": {
                       "default": false,
@@ -3400,10 +3992,38 @@
                       "description": "Conductor material. optional material from the library (or inline spec.materials) with [superconducting] or bulk electrical conductivity",
                       "type": "string"
                     },
+                    "mean_free_path": {
+                      "default": 0.0,
+                      "description": "Electron mean free path ell [m]. inline electron mean free path",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "mu_r": {
                       "default": 1.0,
                       "description": "Relative permeability. relative permeability used with normal-metal bulk conductivity sigma",
                       "minimum": 2.2250738585072014e-308,
+                      "type": "number"
+                    },
+                    "r_res": {
+                      "default": 0.0,
+                      "description": "Residual surface resistance R_res [Ohm/sq]. inline non-BCS residual sheet resistance floor",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "roughness_model": {
+                      "default": "none",
+                      "description": "Surface roughness model. conductor surface roughness model scaling skin-effect R_s",
+                      "enum": [
+                        "none",
+                        "hammerstad",
+                        "huray"
+                      ],
+                      "type": "string"
+                    },
+                    "roughness_rq": {
+                      "default": 0.0,
+                      "description": "RMS surface roughness R_q [m]. Hammerstad-Jensen RMS roughness height R_q",
+                      "minimum": 0.0,
                       "type": "number"
                     },
                     "sigma": {
@@ -3412,15 +4032,39 @@
                       "minimum": 0.0,
                       "type": "number"
                     },
+                    "sigma_n": {
+                      "default": 0.0,
+                      "description": "Normal-state conductivity sigma_n [S/m]. inline normal-state conductivity just above T_c",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "tc": {
+                      "default": 0.0,
+                      "description": "BCS critical temperature T_c [K]. inline BCS superconductor critical temperature T_c (> 0 enables inline BCS surface impedance)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "temperature": {
                       "default": 0.01,
-                      "description": "Temperature [K]. operating temperature for material surface impedance",
+                      "description": "Temperature [K]. operating temperature for material surface impedance (defaults to global params.temp_k when present)",
                       "minimum": 0.0,
                       "type": "number"
                     },
                     "thickness": {
                       "default": 0.0,
                       "description": "Film thickness [m]. film thickness for BCS surface impedance",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "x_qp_floor": {
+                      "default": 0.0,
+                      "description": "Quasiparticle floor x_qp. inline normalized excess quasiparticle density floor",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "xi_0": {
+                      "default": 0.0,
+                      "description": "BCS coherence length xi_0 [m]. inline Pippard/BCS coherence length",
                       "minimum": 0.0,
                       "type": "number"
                     }
@@ -3583,11 +4227,137 @@
                       "default": "",
                       "description": "Port name. unique port identifier",
                       "type": "string"
+                    },
+                    "v_source": {
+                      "default": 0.0,
+                      "description": "Open-circuit source voltage [V]. optional Thevenin open-circuit voltage amplitude V_s for driven field excitation",
+                      "type": "number"
+                    },
+                    "v_source_phase_deg": {
+                      "default": 0.0,
+                      "description": "Source voltage phase [deg]. phase of the Thevenin open-circuit source voltage in degrees",
+                      "type": "number"
+                    },
+                    "z0_ohm": {
+                      "default": 0.0,
+                      "description": "Reference impedance alias [Ohm]. optional alias for Z_0 in Ohms",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "z_source": {
+                      "default": 0.0,
+                      "description": "Source internal impedance [Ohm]. optional internal source impedance Z_s in Ohms (omit to use port Z_0; 0 selects an ideal voltage source)",
+                      "minimum": 0.0,
+                      "type": "number"
                     }
                   },
                   "required": [
                     "name"
                   ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Passive lumped resistor/inductor/capacitor sheet across two conductors in a 3D cavity or driven study (parallel or series R-L-C branch).",
+              "properties": {
+                "kind": {
+                  "const": "lumped_element"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "c_f": {
+                      "default": 0.0,
+                      "description": "Capacitance [F]. lumped capacitance C in Farads (0 omits capacitive branch)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "direction": {
+                      "default": [
+                        1.0,
+                        0.0,
+                        0.0
+                      ],
+                      "description": "Direction. unit vector along element current flow",
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    },
+                    "l_h": {
+                      "default": 0.0,
+                      "description": "Inductance [H]. lumped inductance L in Henries (0 omits inductive branch)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "mode": {
+                      "default": "single",
+                      "description": "Gap mode. single-gap sheet ('single') or balanced two-slot CPW even mode ('cpw_even')",
+                      "enum": [
+                        "single",
+                        "cpw_even"
+                      ],
+                      "type": "string"
+                    },
+                    "name": {
+                      "default": "",
+                      "description": "Element name. optional passive element identifier",
+                      "type": "string"
+                    },
+                    "r_ohm": {
+                      "default": 0.0,
+                      "description": "Resistance [Ohm]. lumped resistance R in Ohms (0 leaves resistive branch unconnected)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "topology": {
+                      "default": "parallel",
+                      "description": "Branch topology. connection topology of the active R, L, and C components",
+                      "enum": [
+                        "parallel",
+                        "series"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "First-order Silver-Müller / Sommerfeld absorbing boundary condition (n x (curl E) + i k_0 sqrt(eps_r/mu_r) E_t = 0) on an exterior radiation box face.",
+              "properties": {
+                "kind": {
+                  "const": "radiation"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {},
+                  "required": [],
                   "type": "object"
                 }
               },
@@ -3611,6 +4381,12 @@
                 "params": {
                   "additionalProperties": false,
                   "properties": {
+                    "Z_0": {
+                      "default": 0.0,
+                      "description": "Reference circuit impedance alias [Ohm]. optional alias for z0_ohm",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "mode": {
                       "default": 1,
                       "description": "Mode index. 1-based index of the guided/TEM boundary mode",
@@ -3743,6 +4519,16 @@
                       "minimum": 0.0,
                       "type": "number"
                     },
+                    "sigma_xy_im": {
+                      "default": 0.0,
+                      "description": "Antisymmetric Hall imag conductivity [S]. inline antisymmetric Hall imaginary part sigma_xy = -sigma_yx",
+                      "type": "number"
+                    },
+                    "sigma_xy_re": {
+                      "default": 0.0,
+                      "description": "Antisymmetric Hall real conductivity [S]. inline antisymmetric Hall real part sigma_xy = -sigma_yx",
+                      "type": "number"
+                    },
                     "tau_s": {
                       "default": 5e-13,
                       "description": "Relaxation time [s]. carrier momentum relaxation time tau in seconds",
@@ -3789,7 +4575,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Planar unit-cell face of a transversely Floquet-periodic driven study expanded in orthonormal TE/TM Rayleigh-Floquet harmonics; every propagating order is an S-matrix channel ('name:(m,n)TE|TM', |S|^2 = diffraction efficiency), evanescent orders enter the exact DtN operator.",
+              "description": "Planar unit-cell face of a transversely Floquet-periodic driven study expanded in orthonormal TE/TM Rayleigh-Floquet harmonics; every propagating order is an S-matrix channel ('name:(m,n)TE|TM', |S|^2 = diffraction efficiency, S[to][from]), evanescent orders enter the exact DtN operator. Polarisation basis: tm_hat = kt/|kt| for oblique modes or axes_t[0] (e1, +x on a z-normal face) at normal incidence kt=0; te_hat = a_n x tm_hat (+y on a z-normal face with a_n=+z).",
               "properties": {
                 "kind": {
                   "const": "diffraction_port"
@@ -4632,6 +5418,18 @@
                   "description": "d36 [m/V]",
                   "type": "number"
                 },
+                "debye_delta_eps": {
+                  "description": "Single-pole Debye relaxation strength []",
+                  "type": "number"
+                },
+                "debye_tau": {
+                  "description": "Single-pole Debye relaxation time [s]",
+                  "type": "number"
+                },
+                "djordjevic_sarkar": {
+                  "description": "Enable Djordjevic-Sarkar dispersion (0 or 1) []",
+                  "type": "number"
+                },
                 "eps_r": {
                   "description": "Relative permittivity []",
                   "oneOf": [
@@ -4706,8 +5504,20 @@
                     }
                   ]
                 },
+                "f_high": {
+                  "description": "Djordjevic-Sarkar upper cutoff frequency [Hz]",
+                  "type": "number"
+                },
+                "f_low": {
+                  "description": "Djordjevic-Sarkar lower cutoff frequency [Hz]",
+                  "type": "number"
+                },
                 "k_fcd": {
                   "description": "Free-carrier dispersion coefficient [m^3]",
+                  "type": "number"
+                },
+                "loss_ref_freq": {
+                  "description": "Dispersion loss reference frequency [Hz]",
                   "type": "number"
                 },
                 "loss_tangent": {
@@ -4818,7 +5628,17 @@
       },
       "params": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "eo_state": {
+            "default": "clamped",
+            "description": "Electro-optic strain state. selects high-frequency clamped linear electro-optic Pockels tensor r^S ('clamped') or low-frequency free tensor r^T = r^S + p d ('free')",
+            "enum": [
+              "clamped",
+              "free"
+            ],
+            "type": "string"
+          }
+        },
         "required": [],
         "type": "object"
       },
@@ -4829,7 +5649,7 @@
         "oneOf": [
           {
             "additionalProperties": false,
-            "description": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k).",
+            "description": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`) and region-confined mode filtering/sorting (`guided_in`, `min_fraction`, `sort_by_neff`).",
             "properties": {
               "kind": {
                 "const": "modes"
@@ -4837,6 +5657,11 @@
               "params": {
                 "additionalProperties": false,
                 "properties": {
+                  "bend_radius": {
+                    "default": 0.0,
+                    "description": "Cylindrical bend radius [m]. optional in-plane bend radius R_bend in metres along x (0 disables bending)",
+                    "type": "number"
+                  },
                   "evanescent": {
                     "default": false,
                     "description": "Evanescent target. search an imaginary effective index",
@@ -4846,6 +5671,18 @@
                     "default": 193400000000000.0,
                     "description": "Frequency [Hz]",
                     "minimum": 2.2250738585072014e-308,
+                    "type": "number"
+                  },
+                  "guided_in": {
+                    "default": "",
+                    "description": "Guided region(s). optional region name or comma-separated region list to filter guided modes by power fraction",
+                    "type": "string"
+                  },
+                  "min_fraction": {
+                    "default": 0.0,
+                    "description": "Minimum guided fraction. minimum electric-energy fraction in `guided_in` region(s) required to retain a mode (defaults to 0.2 when `guided_in` is set)",
+                    "maximum": 1.0,
+                    "minimum": 0.0,
                     "type": "number"
                   },
                   "n_modes": {
@@ -4859,6 +5696,11 @@
                     "description": "Effective index near. the modes are searched around this index",
                     "type": "number"
                   },
+                  "sort_by_neff": {
+                    "default": false,
+                    "description": "Sort modes by Re(n_eff). sort kept modes by descending Re(n_eff) and annotate `mode class N`",
+                    "type": "boolean"
+                  },
                   "symmetry": {
                     "default": "none",
                     "description": "Midplane symmetry. auto-detect exterior facets on x = 0 and/or z = 0 and apply PEC or PMC symmetry (on x >= 0, z >= 0: TE0 is pec_x_pmc_z, TM0 is pmc_x_pec_z)",
@@ -4866,12 +5708,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -4889,7 +5749,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r.",
+            "description": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0). Set dispersive = true for split-term Drude/Lorentz/Sellmeier + rational-PML TOAR-NLEIGS quasinormal modes and Sauvan/Lalanne V_eff / Purcell F_P.",
             "properties": {
               "kind": {
                 "const": "axisymmetric_modes"
@@ -4909,6 +5769,11 @@
                     "minimum": -100000,
                     "type": "integer"
                   },
+                  "dispersive": {
+                    "default": false,
+                    "description": "Dispersive QNM solver. solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization",
+                    "type": "boolean"
+                  },
                   "f_search": {
                     "default": 193400000000000.0,
                     "description": "Search around [Hz]. the modes nearest this frequency are returned",
@@ -4920,6 +5785,29 @@
                     "description": "Number of modes",
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  "qnm_dipole": {
+                    "default": [],
+                    "description": "QNM dipole orientation. optional dipole orientation [ux, uy, uz] at qnm_probe",
+                    "items": {
+                      "type": "number"
+                    },
+                    "type": "array"
+                  },
+                  "qnm_probe": {
+                    "default": [],
+                    "description": "QNM probe position [m]. optional [r, z, 0] or [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P",
+                    "items": {
+                      "type": "number"
+                    },
+                    "type": "array"
+                  },
+                  "qnm_radius_frac": {
+                    "default": 0.25,
+                    "description": "QNM search radius fraction. fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true",
+                    "maximum": 0.94,
+                    "minimum": 0.01,
+                    "type": "number"
                   }
                 },
                 "required": [
@@ -4971,6 +5859,11 @@
                     "minimum": 1,
                     "type": "integer"
                   },
+                  "perturbative_q": {
+                    "default": false,
+                    "description": "Perturbative Q (real eigensolve). solve the lossless reactive real symmetric eigenproblem (retaining reactive kinetic inductance and real permittivity) and compute quality factor Q perturbatively in Stage 3 without complex factorization",
+                    "type": "boolean"
+                  },
                   "qnm_dipole": {
                     "default": [],
                     "description": "QNM dipole orientation. optional dipole orientation [ux, uy, uz] at qnm_probe",
@@ -5012,12 +5905,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5072,12 +5983,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5152,12 +6081,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5259,12 +6206,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5376,12 +6341,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   },
@@ -5570,12 +6553,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5656,12 +6657,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5828,12 +6847,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   },
@@ -5982,12 +7019,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   },
@@ -6021,7 +7076,7 @@
   "studies": [
     {
       "dims": "two",
-      "doc": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k).",
+      "doc": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`) and region-confined mode filtering/sorting (`guided_in`, `min_fraction`, `sort_by_neff`).",
       "kind": "modes",
       "name": "Waveguide modes",
       "params": [
@@ -6076,6 +7131,54 @@
           "unit": ""
         },
         {
+          "doc": "optional in-plane bend radius R_bend in metres along x (0 disables bending)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Cylindrical bend radius",
+          "name": "bend_radius",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "optional region name or comma-separated region list to filter guided modes by power fraction",
+          "kind": {
+            "default": "",
+            "type": "text"
+          },
+          "label": "Guided region(s)",
+          "name": "guided_in",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "minimum electric-energy fraction in `guided_in` region(s) required to retain a mode (defaults to 0.2 when `guided_in` is set)",
+          "kind": {
+            "default": 0.0,
+            "max": 1.0,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Minimum guided fraction",
+          "name": "min_fraction",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "sort kept modes by descending Re(n_eff) and annotate `mode class N`",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Sort modes by Re(n_eff)",
+          "name": "sort_by_neff",
+          "required": false,
+          "unit": ""
+        },
+        {
           "doc": "auto-detect exterior facets on x = 0 and/or z = 0 and apply PEC or PMC symmetry (on x >= 0, z >= 0: TE0 is pec_x_pmc_z, TM0 is pmc_x_pec_z)",
           "kind": {
             "default": "none",
@@ -6083,12 +7186,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -6101,7 +7222,7 @@
     },
     {
       "dims": "two",
-      "doc": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r.",
+      "doc": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0). Set dispersive = true for split-term Drude/Lorentz/Sellmeier + rational-PML TOAR-NLEIGS quasinormal modes and Sauvan/Lalanne V_eff / Purcell F_P.",
       "kind": "axisymmetric_modes",
       "name": "Axisymmetric modes",
       "params": [
@@ -6152,6 +7273,52 @@
           },
           "label": "Allow empty result",
           "name": "allow_empty",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Dispersive QNM solver",
+          "name": "dispersive",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true",
+          "kind": {
+            "default": 0.25,
+            "max": 0.94,
+            "min": 0.01,
+            "type": "number"
+          },
+          "label": "QNM search radius fraction",
+          "name": "qnm_radius_frac",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional [r, z, 0] or [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P",
+          "kind": {
+            "default": [],
+            "type": "numbers"
+          },
+          "label": "QNM probe position",
+          "name": "qnm_probe",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "optional dipole orientation [ux, uy, uz] at qnm_probe",
+          "kind": {
+            "default": [],
+            "type": "numbers"
+          },
+          "label": "QNM dipole orientation",
+          "name": "qnm_dipole",
           "required": false,
           "unit": ""
         }
@@ -6231,6 +7398,17 @@
           "unit": "Hz"
         },
         {
+          "doc": "solve the lossless reactive real symmetric eigenproblem (retaining reactive kinetic inductance and real permittivity) and compute quality factor Q perturbatively in Stage 3 without complex factorization",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Perturbative Q (real eigensolve)",
+          "name": "perturbative_q",
+          "required": false,
+          "unit": ""
+        },
+        {
           "doc": "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization",
           "kind": {
             "default": false,
@@ -6284,12 +7462,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -6366,12 +7562,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -6487,12 +7701,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -6647,12 +7879,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -6854,12 +8104,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -7164,12 +8432,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -7294,12 +8580,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -7605,12 +8909,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -7834,12 +9156,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },

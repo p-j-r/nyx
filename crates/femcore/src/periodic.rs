@@ -412,7 +412,7 @@ pub fn nodal_relations(
                         continue;
                     }
                     let es = mesh.edge_index(a, b);
-                    let et = try_edge(mesh, m.map[&a], m.map[&b]).ok_or("an edge of the source boundary has no counterpart on the destination boundary")?;
+                    let et = try_edge(mesh, m.map[&a], m.map[&b]).ok_or("an edge of the source boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)")?;
                     for k in 0..ncomp {
                         out.push((nv + et + k * n1, nv + es + k * n1, f));
                     }

@@ -275,7 +275,9 @@ fn assemble_2d_waveguide_for_sens(
                     || p.profile != femcore::props::PmlProfile::KappaPolynomial { kappa_max: 1.0 })
         });
 
-    if (needs_quad_pml || problem.has_cell_material_perturbation()) && eps_overrides.is_empty() {
+    if (needs_quad_pml || problem.has_cell_material_perturbation() || problem.bend_radius.is_some())
+        && eps_overrides.is_empty()
+    {
         return assemble_modes_complex_quad_pml(mesh, problem, freq, &pml_table);
     }
 
@@ -1588,7 +1590,8 @@ fn assemble_driven_for_sens(
     if !eps_overrides.is_empty() {
         let dm_full = build_3d_delta_eps_mass_full(mesh, &asm.ned, problem, eps_overrides)?;
         let dm_red = femcore::periodic::congruence(&asm.red.prolong(), &dm_full);
-        let dm_hat = scale_symmetric(&dm_red, &asm.d_ruiz);
+        let dm_hat = scale_symmetric(&dm_red, &asm.d_ruiz[..asm.nred]);
+        let dm_hat = if asm.n_aux > 0 { crate::driven::pad_ccsr_to(&dm_hat, asm.n_sys()) } else { dm_hat };
         asm.terms_hat[2] = asm.terms_hat[2].add_scaled(&dm_hat, c(1.0, 0.0));
     }
     Ok(asm)
@@ -1900,9 +1903,12 @@ fn driven_sensitivity(
                 // J = x_red^H M_dom x_red => dJ = 2 Re( (M_dom^T conj(x_red))^T dx_red )
                 // Since M_dom is real symmetric (or Hermitian `M_dom^T = conj(M_dom)`):
                 // `(x_red^H M_dom) dx_red = sum_j (sum_i conj(x_i) M_{ij}) dx_j = (M_dom^T conj(x_red))^T dx_red`!
-                let x_conj: Vec<C> = x_red.iter().map(|z| z.conj()).collect();
+                let x_conj: Vec<C> = x_red[..asm.nred].iter().map(|z| z.conj()).collect();
                 let g_red = m_dom_red.transpose().matvec(&x_conj);
-                let g_hat: Vec<C> = g_red.iter().zip(&asm.d_ruiz).map(|(&g, &d)| g * d).collect();
+                let mut g_hat = vec![c(0.0, 0.0); asm.n_sys()];
+                for (r, (&g, &d)) in g_red.iter().zip(&asm.d_ruiz[..asm.nred]).enumerate() {
+                    g_hat[r] = g * d;
+                }
                 adj_rhs_cols.push(g_hat);
             } else {
                 for &p in &needed_out_ports {
@@ -1987,12 +1993,13 @@ fn driven_sensitivity(
                 obj += 0.5 * (mean_mags[mi] - eff_targets[mi]).powi(2);
             }
             for (fi, w, x_red, s_col, z_map) in freq_records {
-                let mut lam_red = vec![c(0.0, 0.0); asm.nred];
+                let nsys = asm.n_sys();
+                let mut lam_red = vec![c(0.0, 0.0); nsys];
                 let mut pw = Vec::with_capacity(m_out);
                 for (mi, &p) in out_ports.iter().enumerate() {
                     let mu = s_col[p].conj() * ((mean_mags[mi] - eff_targets[mi]) / nf);
                     let z_p = &z_map[&p];
-                    for i in 0..asm.nred {
+                    for i in 0..nsys {
                         lam_red[i] += mu * z_p[i];
                     }
                     pw.push((p, mu));
@@ -2014,7 +2021,7 @@ fn driven_sensitivity(
                 (0..simplex.n_cells()).filter(|&c| doms.contains(&simplex.cell_labels[c])).collect();
             let mut total_pow = 0.0;
             for (fi, w, x_red, _, z_map) in freq_records {
-                let x_full = asm.red.expand(&x_red);
+                let x_full = asm.red.expand(&x_red[..asm.nred]);
                 let cell_pows = cell_3d_nedelec_mass_dots(&simplex, &asm.ned, &x_full, &x_full, true, &dom_cells);
                 let pow_k: f64 = cell_pows.iter().map(|z| z.re).sum();
                 total_pow += pow_k / nf;
@@ -2059,7 +2066,8 @@ fn driven_sensitivity(
             let dm_hat = asm_m.ports[pair.in_port].drive_hat();
 
             let mut inner = c(0.0, 0.0);
-            for i in 0..asm.nred {
+            let n_min = asm_p.n_sys().min(asm_m.n_sys()).min(pair.lam_red.len());
+            for i in 0..n_min {
                 let r_p = gp * (dp_hat[i] / asm_p.d_ruiz[i]);
                 let r_m = gm * (dm_hat[i] / asm_m.d_ruiz[i]);
                 let dr_i = (r_p - r_m) * inv_2h;
@@ -2079,7 +2087,7 @@ fn driven_sensitivity(
 
             // Explicit geometric variation of `FieldPower` domain volume if `ParamVar` deforms `domain`
             if let (Some((mp, mm)), Some(ref dom_cells)) = (mp_opt, &field_power_domain) {
-                let x_full = asm.red.expand(&pair.x_red);
+                let x_full = asm.red.expand(&pair.x_red[..asm.nred]);
                 let pp: f64 = cell_3d_nedelec_mass_dots(mp, &asm_p.ned, &x_full, &x_full, true, dom_cells)
                     .iter()
                     .map(|z| z.re)
@@ -2163,8 +2171,8 @@ fn driven_sensitivity(
                 for pair in &adj_pairs {
                     let k0 = pair.omega / C0;
                     let k0_2 = k0 * k0;
-                    let x_full = asm.red.expand(&pair.x_red);
-                    let lam_full = expand_conj_prolong(&asm.red, &pair.lam_red);
+                    let x_full = asm.red.expand(&pair.x_red[..asm.nred]);
+                    let lam_full = expand_conj_prolong(&asm.red, &pair.lam_red[..asm.nred]);
                     let edots = cell_3d_nedelec_mass_dots(&simplex, &asm.ned, &lam_full, &x_full, false, dcells);
                     for (k, (&rb, &edot)) in st.rho_bar.iter().zip(&edots).enumerate() {
                         let (_, deps) = optical_interp_of_param(

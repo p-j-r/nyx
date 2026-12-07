@@ -9,8 +9,8 @@
 
 use crate::common::{
     assemble_boundary_load_mixed_weighted, assemble_mass_mixed_weighted, axi_weight, cell_values_at_nodes_mixed,
-    cell_values_mixed, check_boundary_labels_mixed, components, mesh_has_curved_edges, minmax, plane_tensors,
-    sample_mixed_gradients_at_nodes, validate_axisymmetric_mixed,
+    cell_values_mixed, check_bcs_active_mixed, check_bcs_active_simplex, components, mesh_has_curved_edges, minmax,
+    plane_tensors, sample_mixed_gradients_at_nodes, validate_axisymmetric_mixed,
 };
 use crate::diag::{solve_spd_checked, solve_spd_mixed_checked, DfsDiag};
 use crate::problem::{BcKind, Problem, Study};
@@ -124,7 +124,7 @@ pub fn assemble_conduction(mesh: &Discretisation, spec: &Problem) -> Result<Cond
     }
     let order = spec.order;
     let dim = mesh.dim;
-    check_boundary_labels(mesh, spec.bcs.iter().flat_map(|b| b.labels.iter().copied()))?;
+    check_bcs_active_simplex(mesh, &spec.bcs, &[])?;
     let base_sigma = cell_sigma_tensors_simplex(mesh, &spec.materials)?;
 
     let has_temp_sigma =
@@ -404,7 +404,7 @@ fn conduction_fields_inner(
 
 /// Runs all three stages of steady electrical conduction (`Study::Conduction` or `Study::AxisymmetricConduction`) on a `SimplexMesh`.
 pub fn solve_conduction(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
-    if spec.study.is_axisymmetric() || (mesh.dim == 2 && mesh.has_curved()) {
+    if spec.study.is_axisymmetric() || mesh.has_curved() {
         let m = Mesh::from_solver_mesh(mesh).map_err(|e| e.to_string())?;
         return solve_conduction_mixed(&m, spec);
     }
@@ -440,25 +440,21 @@ pub fn solve_conduction(mesh: &Discretisation, spec: &Problem) -> Result<SolveRe
 }
 
 /// Solves `Study::Conduction` or `Study::AxisymmetricConduction` natively on mixed (`Tri`/`Quad`/`Prism`/`Hex`),
-/// 2D curved simplex (`Tri6`), and axisymmetric meshes, delegating straight Cartesian simplices to [`solve_conduction`].
+/// 2D/3D curved simplex (`Tri6`/`Tet10`), and axisymmetric meshes, delegating straight Cartesian simplices to [`solve_conduction`].
 pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, String> {
     if !spec.study.is_conduction() {
         return Err("solve_conduction_mixed requires Study::Conduction or Study::AxisymmetricConduction".into());
     }
     let axisymmetric = spec.study.is_axisymmetric();
-    if mesh.is_pure_simplex() {
-        if mesh.dim() != 2 && mesh_has_curved_edges(mesh) {
-            return Err("unsupported: steady conduction does not support 3D curved simplex edge nodes (R32)".into());
-        }
-        if !axisymmetric && !(mesh.dim() == 2 && mesh_has_curved_edges(mesh)) {
-            let d = discretise(mesh).map_err(|e| e.to_string())?;
-            return solve_conduction(&d, spec);
-        }
+    if mesh.is_pure_simplex() && !axisymmetric && !mesh_has_curved_edges(mesh) {
+        let d = discretise(mesh).map_err(|e| e.to_string())?;
+        return solve_conduction(&d, spec);
     }
 
     let t0 = Instant::now();
     let order = spec.order;
     let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
+    crate::common::validate_curved_tets_mixed(&mixed)?;
     if axisymmetric {
         validate_axisymmetric_mixed(&mixed)?;
     }
@@ -466,7 +462,7 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
     let dof_map = MixedLagrangeDofMap::new(&mixed, space);
     let stride = mixed.max_lagrange_nloc(space);
     let dim = mixed.dim;
-    check_boundary_labels_mixed(&mixed, spec.bcs.iter().flat_map(|b| b.labels.iter().copied()))?;
+    check_bcs_active_mixed(&mixed, &spec.bcs, &[])?;
 
     let base_sigma = cell_sigma_tensors_mixed(&mixed, &spec.materials)?;
     let _ = cell_values_mixed(&spec.materials, &mixed, "sigma", Some(0.0))?;

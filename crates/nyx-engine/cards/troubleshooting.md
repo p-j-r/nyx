@@ -17,3 +17,5 @@ An error is JSON with an "error" code and a message that says what to change.
 - convergence_check {dry_run:true} builds both meshes and tells the cells and the expected seconds (null until this machine has solved a few); {max_cells, max_seconds} refuse the check before any solve. Factor 0.6 gives an adaptive 2D mesh 6 to 8 times the cells.
 - A lossless guide on a tilted crystal has an imaginary part of 1e-10 and Q of 1e10 that are rounding: convergence_check marks those rows `noise` and leaves them out of `converged`; do not quote that Q.
 - A script is refused when a loop variable is given different literal lists in turn: use a new name for each loop.
+- Driven ports: overlap sheets across `lumped_port` faces so vertices match (`pml_diagnostics` checks PML clearance).
+- `nyx run FILE --progress --memory MB` streams stages to stderr and checks RAM before LU.

@@ -449,3 +449,327 @@ fn ux_s1_6_and_s3_3_selector_validation_and_sweep_cap_whitelist() {
     });
     assert!(unkn_proj.check(e.registry()).is_err());
 }
+
+#[test]
+fn step7_ux_e3_3_g1_1_ax_mech_3_and_5_hints_and_warnings() {
+    let mut e = Engine::new();
+    e.call("project_new", &json!({ "title": "Step7UX", "dim": 2, "h": 0.2 })).unwrap();
+    e.call("add_rect", &json!({ "name": "inner", "min": [0.2, 0.2], "max": [0.8, 0.8] })).unwrap();
+    e.call("add_rect", &json!({ "name": "outer_box", "min": [0.0, 0.0], "max": [1.0, 1.0] })).unwrap();
+    // [AX-MECH-3]: `outer_box` painted AFTER `inner` leaves `inner` empty (`last wins`) -> surfaces geom_empty_region warning.
+    e.call(
+        "add_overlay",
+        &json!({ "regions": [{ "name": "inner_reg", "input": "inner" }, { "name": "outer_reg", "input": "outer_box" }] }),
+    )
+    .unwrap();
+    e.call("add_physics", &json!({ "physics": "dfs", "study": "heat_stationary" })).unwrap();
+    e.call("set_material", &json!({ "physics": "dfs", "region": "outer_reg", "material": { "k": 1.0 } })).unwrap();
+
+    // [G1-1]: 2D selector on `plane(y = 1.0)` explains 2D `(x, z)` cross-section plane in both warning and error.
+    let g1_warn = e
+        .call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "plane(y = 1.0)", "kind": "temperature", "params": { "value": 300.0 } }),
+        )
+        .unwrap();
+    assert_eq!(g1_warn["matched_boundaries"], 0);
+    assert!(
+        g1_warn["warning"].as_str().unwrap_or("").contains("(x, z)"),
+        "expected 2D (x, z) hint in add_condition warning: {g1_warn}"
+    );
+    e.call("remove_condition", &json!({ "physics": "dfs", "index": 0 })).unwrap();
+    let g1_err = e
+        .call(
+            "set_condition",
+            &json!({ "physics": "dfs", "on": "plane(y = 1.0)", "kind": "temperature", "params": { "value": 300.0 } }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        g1_err.contains("selects no boundary of this model") && g1_err.contains("(x, z)"),
+        "expected 2D (x, z) hint in G1-1 error, got: {g1_err}"
+    );
+
+    e.call(
+        "add_condition",
+        &json!({ "physics": "dfs", "on": "outer", "kind": "temperature", "params": { "value": 300.0 } }),
+    )
+    .unwrap();
+
+    let mb = e.call("mesh_build", &json!({})).unwrap();
+    let mb_warns: Vec<&str> = mb["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(
+        mb_warns.iter().any(|w| w.contains("inner_reg") && w.contains("empty")),
+        "expected AX-MECH-3 overwritten overlay warning in mesh_build, got: {mb_warns:?}"
+    );
+
+    let sr = e.call("solve_run", &json!({})).unwrap();
+    let diag_warns = sr["results"][0]["diagnostics"]["warnings"].as_array().unwrap();
+    assert!(
+        diag_warns.iter().any(|w| w["code"] == "geom_empty_region"),
+        "expected geom_empty_region warning in solve diagnostics, got: {diag_warns:?}"
+    );
+
+    // [UX-E3-3]: negative integer index reports non-negative integer (>= 0), never misleading "whole number".
+    let idx_err =
+        e.call("integrate", &json!({ "physics": "dfs", "solution": -1, "expr": "T" })).unwrap_err().to_string();
+    assert!(
+        idx_err.contains("non-negative integer (>= 0)") && !idx_err.contains("whole number"),
+        "unexpected solution=-1 error: {idx_err}"
+    );
+
+    // [AX-MECH-5]: per-physics `active_domains` subset with outer selector emits helpful hint on solve failure.
+    let mut ax5 = Engine::new();
+    ax5.call("project_new", &json!({ "title": "AxMech5", "dim": 2, "h": 0.2 })).unwrap();
+    ax5.call("add_rect", &json!({ "name": "air", "min": [0.0, 0.0], "max": [2.0, 2.0] })).unwrap();
+    ax5.call("add_rect", &json!({ "name": "core", "min": [0.5, 0.0], "max": [1.5, 1.0] })).unwrap();
+    ax5.call(
+        "add_overlay",
+        &json!({ "regions": [{ "name": "air", "input": "air" }, { "name": "core", "input": "core" }] }),
+    )
+    .unwrap();
+    ax5.call("add_physics", &json!({ "physics": "sms", "study": "static" })).unwrap();
+    ax5.call(
+        "set_material",
+        &json!({ "physics": "sms", "region": "core", "material": { "E": 1.7e11, "nu": 0.28, "rho": 2329.0 } }),
+    )
+    .unwrap();
+    ax5.call("set_mesh", &json!({ "physics": "sms", "active_domains": ["core"] })).unwrap();
+    ax5.call("add_condition", &json!({ "physics": "sms", "on": "outer & plane(z = 0.0)", "kind": "fixed" })).unwrap();
+    let ax5_err = ax5.call("solve_run", &json!({ "physics": "sms" })).unwrap_err().to_string();
+    assert!(
+        ax5_err.contains("active_domains") && ax5_err.contains("boundary(region("),
+        "expected AX-MECH-5 active_domains hint, got: {ax5_err}"
+    );
+}
+
+#[test]
+fn pr3_step_a1_fixes_ux_s3_3_s3_4_g2_1_g2a_5_h6_1_h2_5_and_p2_4() {
+    // 1. UX-S3-4: analyse("tls_participation") with tagged_layers region names through Engine
+    let mut e_tls = Engine::new();
+    e_tls.call("project_new", &json!({ "title": "TlsTagged", "dim": 2, "h": 0.2e-6, "ephemeral": true })).unwrap();
+    e_tls.call("add_rect", &json!({ "name": "sub_r", "min": [0.0, 0.0], "max": [1.0e-6, 0.4e-6] })).unwrap();
+    e_tls.call("add_rect", &json!({ "name": "film_r", "min": [0.0, 0.4e-6], "max": [1.0e-6, 0.41e-6] })).unwrap();
+    e_tls.call("add_rect", &json!({ "name": "vac_r", "min": [0.0, 0.41e-6], "max": [1.0e-6, 1.0e-6] })).unwrap();
+    e_tls
+        .call(
+            "add_overlay",
+            &json!({ "regions": [
+                { "name": "sub", "input": "sub_r" },
+                { "name": "ma_film", "input": "film_r" },
+                { "name": "vac", "input": "vac_r" }
+            ] }),
+        )
+        .unwrap();
+    // G2-1: 2D add_size(min_layers=2) without explicit `h` refines `ma_film` without blowing up `sub`/`vac`
+    e_tls.call("add_size", &json!({ "name": "film_ml", "sel": "region(ma_film)", "min_layers": 2 })).unwrap();
+    let mb_tls = e_tls.call("mesh_build", &json!({})).unwrap();
+    let m_tls = e_tls.model().unwrap();
+    let film_id = m_tls.regions().into_iter().find(|(_, n)| n == "ma_film").unwrap().0;
+    let film_cells = m_tls.mixed_mesh().cell_labels.iter().filter(|&&l| l == film_id).count();
+    let total_cells = mb_tls["mesh"]["cells"].as_u64().unwrap();
+    assert!(film_cells >= 200, "2D min_layers=2 must refine 10nm film, got {film_cells} cells (total={total_cells})");
+    e_tls.call("add_physics", &json!({ "physics": "dfs", "study": "electrostatic", "order": 2 })).unwrap();
+    e_tls.call("set_material", &json!({ "physics": "dfs", "region": "sub", "material": { "eps_r": 11.45 } })).unwrap();
+    e_tls
+        .call("set_material", &json!({ "physics": "dfs", "region": "ma_film", "material": { "eps_r": 10.0 } }))
+        .unwrap();
+    e_tls.call("set_material", &json!({ "physics": "dfs", "region": "vac", "material": { "eps_r": 1.0 } })).unwrap();
+    e_tls.call("add_condition", &json!({ "physics": "dfs", "on": "sub_r.bottom", "kind": "ground" })).unwrap();
+    e_tls
+        .call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "vac_r.top", "kind": "potential", "params": { "value": 1.0 } }),
+        )
+        .unwrap();
+    e_tls.call("solve_run", &json!({})).unwrap();
+    let tls_out = e_tls
+        .call(
+            "analyse",
+            &json!({
+                "physics": "dfs",
+                "analysis": "tls_participation",
+                "params": { "tagged_layers": { "ma_regions": ["ma_film"] } }
+            }),
+        )
+        .unwrap();
+    assert!(tls_out["p_ma"].as_f64().unwrap() > 1e-4, "tagged_layers region name failed: {tls_out}");
+
+    // 2. UX-S3-3 + G2a-5: 3D box.bottom/top alias vs cyl.bottom/top native, box.left rejection, and 3D adapt_scale warning
+    let mut e3 = Engine::new();
+    e3.call("project_new", &json!({ "title": "BoxAndCyl3D", "dim": 3, "h": 0.4, "ephemeral": true })).unwrap();
+    e3.call("add_box", &json!({ "name": "bx", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] })).unwrap();
+    e3.call("add_cylinder", &json!({ "name": "cy", "base": [2.0, 0.5, 0.0], "r": 0.3, "h": 1.0 })).unwrap();
+    e3.call("add_overlay", &json!({ "regions": [{ "name": "r1", "input": "bx" }, { "name": "r2", "input": "cy" }] }))
+        .unwrap();
+    e3.call("add_physics", &json!({ "physics": "dfs", "study": "heat_stationary", "order": 1 })).unwrap();
+    e3.call("set_material", &json!({ "physics": "dfs", "region": "r1", "material": { "k": 1.0 } })).unwrap();
+    e3.call("set_material", &json!({ "physics": "dfs", "region": "r2", "material": { "k": 1.0 } })).unwrap();
+    let c_box = e3
+        .call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "bx.bottom", "kind": "temperature", "params": { "value": 300.0 } }),
+        )
+        .unwrap();
+    assert_eq!(c_box["matched_boundaries"], 1);
+    let c_cyl = e3
+        .call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "cy.top", "kind": "temperature", "params": { "value": 310.0 } }),
+        )
+        .unwrap();
+    assert_eq!(c_cyl["matched_boundaries"], 1);
+    let left_err = e3
+        .call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "bx.left", "kind": "temperature", "params": { "value": 300.0 } }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(left_err.contains(".xmin"), "expected .xmin hint for 3D bx.left, got: {left_err}");
+    e3.call("solve_run", &json!({})).unwrap();
+    let area_box_bot =
+        e3.call("integrate", &json!({ "physics": "dfs", "boundary": "bx.bottom", "expr": "1.0" })).unwrap()["value"]
+            .as_f64()
+            .unwrap();
+    let area_box_zmin =
+        e3.call("integrate", &json!({ "physics": "dfs", "boundary": "bx.zmin", "expr": "1.0" })).unwrap()["value"]
+            .as_f64()
+            .unwrap();
+    let area_cyl_top = e3.call("integrate", &json!({ "physics": "dfs", "boundary": "cy.top", "expr": "1.0" })).unwrap()
+        ["value"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (area_box_bot - area_box_zmin).abs() < 1e-12 && area_box_bot > 0.9,
+        "bx.bottom ({area_box_bot}) must match bx.zmin ({area_box_zmin})"
+    );
+    assert!(area_cyl_top > 0.15, "cy.top area={area_cyl_top}");
+    e3.call("set_mesh", &json!({ "adapt_scale": 1.0 })).unwrap();
+    let mb3 = e3.call("mesh_build", &json!({})).unwrap();
+    assert!(
+        mb3["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("adapt_scale")),
+        "expected G2a-5 3D adapt_scale warning in mesh_build: {mb3}"
+    );
+
+    // 3. H6-1: set_param syncs PML bounds
+    let mut e_pml = Engine::new();
+    e_pml.call("project_new", &json!({ "title": "H61SetParam", "dim": 2, "h": 0.25, "ephemeral": true })).unwrap();
+    e_pml.call("set_param", &json!({ "name": "L", "value": 1.0 })).unwrap();
+    e_pml.call("add_rect", &json!({ "name": "win", "min": [0.0, 0.0], "max": ["L", 1.0] })).unwrap();
+    e_pml.call("add_overlay", &json!({ "regions": [{ "name": "air", "input": "win" }] })).unwrap();
+    e_pml.call("add_pml", &json!({ "thickness": 0.5, "layers": 5, "sides": ["XMax"] })).unwrap();
+    e_pml
+        .call("add_physics", &json!({ "physics": "ems", "study": "driven", "study_params": { "f": 2.0e14 } }))
+        .unwrap();
+    e_pml.call("set_material", &json!({ "physics": "ems", "region": "air*", "material": { "eps_r": 1.0 } })).unwrap();
+    e_pml.call("add_condition", &json!({ "physics": "ems", "on": "air.pml_xmax", "kind": "pml" })).unwrap();
+    e_pml.call("set_param", &json!({ "name": "L", "value": 2.0 })).unwrap();
+    let bcs = e_pml.project().spec("ems").unwrap().bcs[0].params.clone();
+    assert!(
+        (bcs["bounds_lo"][0].as_f64().unwrap() - 2.0).abs() < 1e-9,
+        "set_param must sync PML bounds_lo[0] to 2.0: {bcs}"
+    );
+
+    // 4. H2-5: nested dotted path "params.phase" in sweep_run series
+    let mut e_sw = Engine::new();
+    e_sw.call("project_new", &json!({ "title": "SweepNested", "dim": 2, "h": 0.25, "ephemeral": true })).unwrap();
+    e_sw.call("add_rect", &json!({ "name": "cell", "min": [0.0, 0.0], "max": [1.0, 1.0] })).unwrap();
+    e_sw.call("add_overlay", &json!({ "regions": [{ "name": "si", "input": "cell" }] })).unwrap();
+    e_sw
+        .call(
+            "add_periodic",
+            &json!({ "name": "px", "sel_a": "name(cell.left)", "sel_b": "name(cell.right)", "translation": [1.0, 0.0, 0.0] }),
+        )
+        .unwrap();
+    e_sw.call("add_physics", &json!({ "physics": "sms", "study": "eigenfrequency", "order": 1, "study_params": { "n_modes": 2, "f_search": 100.0 } })).unwrap();
+    e_sw.call(
+        "set_material",
+        &json!({ "physics": "sms", "region": "si", "material": { "E": 170e9, "nu": 0.28, "rho": 2329.0 } }),
+    )
+    .unwrap();
+    e_sw.call("add_condition", &json!({ "physics": "sms", "on": "cell.bottom", "kind": "fixed" })).unwrap();
+    e_sw
+        .call(
+            "add_condition",
+            &json!({ "physics": "sms", "on": "cell.left", "kind": "periodic", "params": { "dest": "cell.right", "phase": 0.0 } }),
+        )
+        .unwrap();
+    let sw = e_sw
+        .call(
+            "sweep_run",
+            &json!({
+                "series": {
+                    "cmd": "set_condition",
+                    "field": "params.phase",
+                    "args": { "physics": "sms", "on": "cell.left", "kind": "periodic", "params": { "dest": "cell.right" } },
+                    "values": [0.0, 1.5]
+                }
+            }),
+        )
+        .unwrap();
+    let t_sw = e_sw.call("sweep_table", &json!({ "sweep": sw["sweep"], "wait_s": 300.0 })).unwrap();
+    assert_eq!(t_sw["complete"], json!(true), "{t_sw}");
+    let points = t_sw["points"].as_array().unwrap();
+    assert_eq!(points.len(), 2);
+    assert!(
+        points.iter().all(|p| p["state"] == json!("done")),
+        "expected both nested params.phase sweep points to solve ok: {t_sw}"
+    );
+    let f0 = points[0]["metrics"]["eigenvalue_re"].as_f64().unwrap();
+    let f1 = points[1]["metrics"]["eigenvalue_re"].as_f64().unwrap();
+    assert!(
+        (f1 - f0).abs() / f0.max(1.0) > 1e-3,
+        "changing params.phase must shift Bloch eigenfrequency: f0={f0}, f1={f1}"
+    );
+
+    // 5. P2-4: non-axisymmetric SMS and EMS eigenmode studies emit `fewer_modes_found` when fewer modes exist than requested
+    let mut e_p24_sms = Engine::new();
+    e_p24_sms.call("project_new", &json!({ "title": "P24Sms", "dim": 2, "h": 0.5, "ephemeral": true })).unwrap();
+    e_p24_sms.call("add_rect", &json!({ "name": "b", "min": [0.0, 0.0], "max": [1.0, 1.0] })).unwrap();
+    e_p24_sms.call("add_overlay", &json!({ "regions": [{ "name": "si", "input": "b" }] })).unwrap();
+    e_p24_sms
+        .call(
+            "add_physics",
+            &json!({ "physics": "sms", "study": "modes", "order": 1, "study_params": { "wavevector": 1.0, "n_modes": 14, "f_search": 100.0, "min_freq_hz": 6000.0 } }),
+        )
+        .unwrap();
+    e_p24_sms
+        .call(
+            "set_material",
+            &json!({ "physics": "sms", "region": "si", "material": { "E": 170e9, "nu": 0.28, "rho": 2329.0 } }),
+        )
+        .unwrap();
+    e_p24_sms.call("add_condition", &json!({ "physics": "sms", "on": "b.bottom", "kind": "fixed" })).unwrap();
+    let sr_sms = e_p24_sms.call("solve_run", &json!({})).unwrap();
+    let sms_warns = sr_sms["results"][0]["diagnostics"]["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing diagnostics warnings in SMS solve_run: {sr_sms}"));
+    assert!(
+        sms_warns.iter().any(|w| w["code"] == "fewer_modes_found"),
+        "expected P2-4 fewer_modes_found in non-axisymmetric SMS modes, got: {sms_warns:?}"
+    );
+
+    let mut e_p24_ems = Engine::new();
+    e_p24_ems.call("project_new", &json!({ "title": "P24Ems", "dim": 3, "h": 0.038, "ephemeral": true })).unwrap();
+    e_p24_ems.call("add_box", &json!({ "name": "cav", "min": [0.0, 0.0, 0.0], "max": [0.1, 0.1, 0.1] })).unwrap();
+    e_p24_ems.call("add_overlay", &json!({ "regions": [{ "name": "vac", "input": "cav" }] })).unwrap();
+    e_p24_ems
+        .call(
+            "add_physics",
+            &json!({ "physics": "ems", "study": "cavity", "order": 1, "study_params": { "n_modes": 7, "f_search": 2.2e9, "f_min": 2.75e9 } }),
+        )
+        .unwrap();
+    e_p24_ems
+        .call("set_material", &json!({ "physics": "ems", "region": "vac", "material": { "eps_r": 1.0 } }))
+        .unwrap();
+    e_p24_ems.call("add_condition", &json!({ "physics": "ems", "on": "outer", "kind": "pec" })).unwrap();
+    let sr_ems = e_p24_ems.call("solve_run", &json!({})).unwrap();
+    let ems_warns = sr_ems["results"][0]["diagnostics"]["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing diagnostics warnings in EMS solve_run: {sr_ems}"));
+    assert!(
+        ems_warns.iter().any(|w| w["code"] == "fewer_modes_found"),
+        "expected P2-4 fewer_modes_found in 3D EMS eigenfrequency, got: {ems_warns:?}"
+    );
+}

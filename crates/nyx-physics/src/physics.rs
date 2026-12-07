@@ -228,6 +228,8 @@ pub struct Ctx<'a> {
     pub input_lists: BTreeMap<String, Vec<(Vec<f64>, f64)>>,
     /// all cross-mesh imported fields per role with exporter scale factors (multi-source `CombineOp::Sum`, ADR 135)
     pub transferred_input_lists: BTreeMap<String, Vec<(TransferredField, f64)>>,
+    /// optional raw CAD feature list for conformal FDTD subpixel discretization without tessellation (`PCBC-11`)
+    pub geom_feature_list: Option<femcore::geom::model::FeatureList>,
 }
 
 impl<'a> Ctx<'a> {
@@ -245,6 +247,7 @@ impl<'a> Ctx<'a> {
             compute_cell_fields: true,
             input_lists: BTreeMap::new(),
             transferred_input_lists: BTreeMap::new(),
+            geom_feature_list: None,
         }
     }
 

@@ -362,3 +362,170 @@ fn dispersive_qnm_envelope_solve_via_ems_trait() {
     assert!(res.scalars.iter().any(|(k, _)| k == "QNM amplifying 1"));
     assert!(res.scalars.iter().any(|(k, _)| k == "QNM residual 1"));
 }
+
+#[test]
+fn ax_1_axisym_drude_cavity_gradient_exactness_veff_and_determinism() {
+    use femcore::testkit::rect;
+    use nyx_ems::axisym::{
+        assemble_axisym_dispersive_qnm, solve_axisym_dispersive_qnm, solve_axisym_dispersive_qnm_modes,
+    };
+
+    // Cylindrical Drude cavity r in [0, R], z in [0, h], pmc on r=0 (label 1 in rect), PEC on walls (2,3,4).
+    // TM010 obeys omega^2 * eps(omega) = (chi_01 * c_0 / R)^2.
+    let (r_max, h) = (0.04, 0.03);
+    let chi_01 = 2.404_825_557_695_773;
+    let mesh = rect(r_max, h, 8, 6);
+
+    let eps_inf = 2.1;
+    let wp = 2.0 * PI * 3.0e9;
+    let gamma = 2.0 * PI * 0.25e9;
+    let wc = c0() * chi_01 / r_max;
+    let disp = DomainDispersion::DrudeLorentz { eps_inf, plasma: wp, drude: Some([1.0, gamma]), lorentz: Vec::new() };
+    let eps_eval = |w: C64| -> C64 {
+        let j = c(0.0, 1.0);
+        c(eps_inf, 0.0) - c(wp * wp, 0.0) / (w * w - j * (w * gamma))
+    };
+    let w_guess = ((wc * wc + wp * wp) / eps_inf).sqrt();
+    let w_exact = newton_complex_root(c(w_guess, 0.5 * gamma), |w| w * w * eps_eval(w) - c(wc * wc, 0.0));
+    let f_exact = w_exact.scale(1.0 / (2.0 * PI));
+
+    let mut prob = Problem::new(Study::AxisymmetricModes { f_search: f_exact.re, azimuthal_order: 0, n_modes: 1 }, 2);
+    prob.pmc = vec![1];
+    prob.domain_dispersions.insert(1, disp);
+    prob.dispersive_qnm = Some(DispersiveQnmConfig {
+        radius_frac: 0.25,
+        probe: Some([0.0, 0.0, 0.5 * h]),
+        dipole: Some([0.0, 0.0, 1.0]),
+        ..DispersiveQnmConfig::default()
+    });
+
+    let asm = assemble_axisym_dispersive_qnm(&mesh, &prob).unwrap();
+    assert!(asm.g_red.ncols() > 0 && asm.g_red.nrows() == asm.nred);
+    // Exact de Rham nullspace verification: (T(w2)/c2 - T(w1)/c1) is proportional to K_phys, or K_0 * G_0 = 0
+    // Verify saddle-point NEP eliminates static DC nullspace and K_phys * G_red = 0.
+    let k_phys = &asm.phys_nep.terms[0].matrix;
+    let g_col = femcore::periodic::ccsr_mul(k_phys, &asm.g_red);
+    let max_kg = g_col.values().iter().fold(0.0_f64, |acc, v| acc.max(v.norm()));
+    let max_k = k_phys.values().iter().fold(0.0_f64, |acc, v| acc.max(v.norm())).max(1e-30);
+    assert!(max_kg / max_k < 1e-13, "discrete curl(grad phi) must vanish: rel={:.3e}", max_kg / max_k);
+
+    let solved_a = solve_axisym_dispersive_qnm_modes(&mesh, &asm).unwrap();
+    let solved_b = solve_axisym_dispersive_qnm_modes(&mesh, &asm).unwrap();
+    assert_eq!(solved_a.modes.len(), 1);
+    let m0 = &solved_a.modes[0];
+    let rel_f = (m0.freq_hz - f_exact).norm() / f_exact.norm();
+    assert!(rel_f < 2e-3, "axisym Drude TM010 QNM {:.6e} vs exact {:.6e} (rel {rel_f:.2e})", m0.freq_hz, f_exact);
+    assert!(m0.q_signed > 0.0 && !m0.amplifying);
+    assert!(m0.v_eff.re > 0.0 && m0.v_eff.norm().is_finite());
+    assert!(m0.purcell_fp > 0.0 && m0.purcell_fp.is_finite());
+    // 0-ULP determinism check
+    assert_eq!(m0.freq_hz.re.to_bits(), solved_b.modes[0].freq_hz.re.to_bits());
+    assert_eq!(m0.freq_hz.im.to_bits(), solved_b.modes[0].freq_hz.im.to_bits());
+
+    // End-to-end solve_axisym_dispersive_qnm SolveResult check
+    let res = solve_axisym_dispersive_qnm(&mesh, &prob).unwrap();
+    assert_eq!(res.study, "axisymmetric_modes");
+    assert_eq!(res.solutions.len(), 1);
+    assert!(res.scalars.iter().any(|(k, _)| k == "QNM V_eff re 1 (m^3)"));
+    assert!(res.scalars.iter().any(|(k, _)| k == "QNM Purcell F_P 1"));
+    assert!(res.scalars.iter().any(|(k, _)| k == "E_meridian share 1"));
+    assert!(res.solutions[0].fields.iter().any(|f| f.name == "|H|" && f.unit == "A/m"));
+
+    // Verify m = 1 axisym dispersive QNM (with r = 0 regularized E_z = 0 & Psi = 0) also solves & satisfies K G_1 = 0
+    let mut prob_m1 = prob.clone();
+    prob_m1.pmc.clear();
+    prob_m1.study = Study::AxisymmetricModes { f_search: 4.0e9, azimuthal_order: 1, n_modes: 1 };
+    prob_m1.dispersive_qnm = Some(DispersiveQnmConfig {
+        radius_frac: 0.35,
+        probe: Some([0.5 * r_max, 0.0, 0.5 * h]),
+        dipole: Some([0.0, 0.0, 1.0]),
+        ..DispersiveQnmConfig::default()
+    });
+    let asm_m1 = assemble_axisym_dispersive_qnm(&mesh, &prob_m1).unwrap();
+    let solved_m1 = solve_axisym_dispersive_qnm_modes(&mesh, &asm_m1).unwrap();
+    assert!(!solved_m1.modes.is_empty(), "m=1 dispersive QNM should converge");
+}
+
+#[test]
+fn ax_1_axisym_open_lorentz_with_rational_pml_and_amplifying_gain() {
+    use nyx_ems::axisym::solve_axisym_dispersive_qnm;
+
+    // Dielectric core + Lorentz dispersion (domain 1) inside air buffer (domain 2) and rational PML (domain 3)
+    let r_rod = 0.04;
+    let r_air = 0.08;
+    let r_pml = 0.13;
+    let h = 0.04;
+    let mesh = common::parts_mesh(
+        &[
+            common::part(0.0, 0.0, r_rod, h, 1, Some(0.01)),
+            common::part(r_rod, 0.0, r_air, h, 2, Some(0.01)),
+            common::part(r_air, 0.0, r_pml, h, 3, Some(0.012)),
+        ],
+        0.012,
+    );
+
+    let wp = 2.0 * PI * 2.0e9;
+    let w0 = 2.0 * PI * 2.5e9;
+    let gamma = 2.0 * PI * 0.2e9;
+    let pml_spec = Pml {
+        coord: femcore::props::PmlCoord::Cartesian,
+        x: PmlDir::Plus,
+        strength: 4.0,
+        order: 2.0,
+        re: 1.0,
+        profile: PmlProfile::KappaPolynomial { kappa_max: 1.0 },
+        stabilization: PmlStabilization::Off,
+        ..Pml::default()
+    };
+
+    // Seed search frequency directly on the open dielectric cylinder's static TM_010 QNM
+    let mut p_seed = Problem::new(Study::AxisymmetricModes { f_search: 0.78e9, azimuthal_order: 0, n_modes: 1 }, 2);
+    p_seed.materials.set(1, "eps_r", 9.6);
+    p_seed.materials.set(2, "eps_r", 1.0);
+    p_seed.materials.set(3, "eps_r", 1.0);
+    p_seed.materials.pml.insert(3, pml_spec.clone());
+    let f_seed = common::solve(&mesh, &p_seed).unwrap().solutions[0].value.unwrap();
+
+    let mut p = Problem::new(Study::AxisymmetricModes { f_search: f_seed, azimuthal_order: 0, n_modes: 1 }, 2);
+    p.materials.set(2, "eps_r", 1.0);
+    p.materials.set(3, "eps_r", 1.0);
+    p.materials.pml.insert(3, pml_spec);
+    p.domain_dispersions.insert(
+        1,
+        DomainDispersion::DrudeLorentz { eps_inf: 9.0, plasma: wp, drude: None, lorentz: vec![[0.6, w0, gamma]] },
+    );
+    p.dispersive_qnm = Some(DispersiveQnmConfig {
+        radius_frac: 0.45,
+        probe: Some([0.5 * r_rod, 0.0, 0.5 * h]),
+        dipole: Some([0.0, 0.0, 1.0]),
+        rational_pml: true,
+        ..DispersiveQnmConfig::default()
+    });
+
+    let res = solve_axisym_dispersive_qnm(&mesh, &p).unwrap();
+    assert_eq!(res.solutions.len(), 1);
+    let q_val = match res.scalars.iter().find(|(k, _)| k == "Q1") {
+        Some((_, Scalar::Num(q))) => *q,
+        other => panic!("missing Q1 in {:?}", other),
+    };
+    assert!(q_val > 0.0 && q_val.is_finite(), "passive Lorentz + rational PML QNM must have Q > 0, got {q_val}");
+
+    // Negative imaginary permittivity (gain in closed cavity) produces amplifying QNM with signed Q < 0
+    let mut p_gain = p.clone();
+    p_gain.materials.pml.clear();
+    p_gain.domain_dispersions.clear();
+    p_gain.materials.set(1, "eps_r", 9.0);
+    p_gain.materials.set(1, "eps_r_im", -0.5);
+    let res_g = solve_axisym_dispersive_qnm(&mesh, &p_gain).unwrap();
+    assert_eq!(res_g.solutions.len(), 1);
+    let q_g = match res_g.scalars.iter().find(|(k, _)| k == "Q1") {
+        Some((_, Scalar::Num(q))) => *q,
+        other => panic!("missing Q1 in {:?}", other),
+    };
+    assert!(q_g < 0.0 && q_g.is_finite(), "gain QNM must have signed Q < 0, got {q_g}");
+    let amp = match res_g.scalars.iter().find(|(k, _)| k == "QNM amplifying 1") {
+        Some((_, Scalar::Num(a))) => *a,
+        _ => 0.0,
+    };
+    assert_eq!(amp, 1.0, "gain domain must yield amplifying QNM");
+}

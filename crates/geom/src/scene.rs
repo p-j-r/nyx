@@ -376,6 +376,33 @@ impl Scene {
         None
     }
 
+    /// Returns `(material_name, hole_name)` for each `Material` region that appears after a `Hole`
+    /// region in painter order and actually paints over part of that hole instead of subtracting it.
+    pub fn find_filled_hole_overlaps(&self) -> Vec<(String, String)> {
+        collect_filled_hole_overlaps(
+            self.dim,
+            &self.regions,
+            &|i| self.prims.get(i).map_or(Aabb::EMPTY, |q| q.bbox3()),
+            &|p, hi, mi| {
+                if self.prims.is_empty() {
+                    return false;
+                }
+                let qp = if self.dim == 2 { [p[0], p[1], 0.0] } else { p };
+                let pad = 1e-9 * self.bounds.diagonal().max(1.0);
+                let mut hits: Vec<usize> = Vec::new();
+                self.prim_bvh().query_point(qp, pad, |id| {
+                    let idx = id as usize;
+                    if self.prims[idx].sdf3(qp, 0.0) < 0.0 {
+                        hits.push(idx);
+                    }
+                });
+                hits.sort_unstable();
+                let bit = |i: usize| hits.binary_search(&i).is_ok();
+                self.regions[hi].expr.eval(&bit) && self.region_of(&bit) == Some(mi)
+            },
+        )
+    }
+
     /// Smallest distance from `p` to any primitive boundary, capped at `margin`.
     pub fn sdf_bound(&self, p: V3, margin: f64) -> f64 {
         if margin <= 0.0 || self.prims.is_empty() {
@@ -692,6 +719,59 @@ fn apply_aff2_to_dgeom(g: &DGeom, aff: &Aff2) -> Vec<DGeom> {
                 let p3 = [c[0] + r * c1, c[1] + r * s1];
                 let p1 = [p0[0] - k * r * s0, p0[1] + k * r * c0];
                 let p2 = [p3[0] + k * r * s1, p3[1] - k * r * c1];
+                out.push(DGeom::CubicBezier {
+                    p0: aff.apply(p0),
+                    p1: aff.apply(p1),
+                    p2: aff.apply(p2),
+                    p3: aff.apply(p3),
+                });
+            }
+            out
+        }
+        DGeom::EllArc { c, a, b, phi, a0, sweep } => {
+            if sweep.abs() >= TAU - 1e-12 {
+                return apply_aff2_to_dgeom(&DGeom::Ell { c, a, b, phi }, aff);
+            }
+            if aff.m[0][1].abs() <= 1e-12
+                && aff.m[1][0].abs() <= 1e-12
+                && aff.m[0][0] > 0.0
+                && aff.m[1][1] > 0.0
+                && phi.abs() <= 1e-12
+            {
+                return vec![DGeom::EllArc {
+                    c: aff.apply(c),
+                    a: a * aff.m[0][0],
+                    b: b * aff.m[1][1],
+                    phi: 0.0,
+                    a0,
+                    sweep,
+                }];
+            }
+            let (sp, cp) = phi.sin_cos();
+            let eval_e = |th: f64| -> V2 {
+                let (st, ct) = th.sin_cos();
+                let (lx, ly) = (a * ct, b * st);
+                [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+            };
+            let deriv_e = |th: f64| -> V2 {
+                let (st, ct) = th.sin_cos();
+                let (lx, ly) = (-a * st, b * ct);
+                [cp * lx - sp * ly, sp * lx + cp * ly]
+            };
+            let max_step = std::f64::consts::PI / 48.0;
+            let n = ((sweep.abs() / max_step).ceil() as usize).max(1);
+            let dt = sweep / (n as f64);
+            let k = (4.0 / 3.0) * (0.25 * dt).tan();
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let t0 = a0 + (i as f64) * dt;
+                let t1 = t0 + dt;
+                let p0 = eval_e(t0);
+                let p3 = eval_e(t1);
+                let d0 = deriv_e(t0);
+                let d1 = deriv_e(t1);
+                let p1 = [p0[0] + k * d0[0], p0[1] + k * d0[1]];
+                let p2 = [p3[0] - k * d1[0], p3[1] - k * d1[1]];
                 out.push(DGeom::CubicBezier {
                     p0: aff.apply(p0),
                     p1: aff.apply(p1),
@@ -1946,6 +2026,7 @@ impl Builder<'_> {
                 let open_by_zero_area =
                     in_2d_sheet && names.is_empty() && p.len() >= 3 && polygon_area(&p).abs() <= area_tol;
                 if open_by_names || open_by_zero_area {
+                    validate_polygon_segments(&f.name, &p, false)?;
                     let nm: Vec<String> = if names.is_empty() {
                         (0..p.len() - 1).map(|i| format!("s{i}")).collect()
                     } else {
@@ -1969,6 +2050,7 @@ impl Builder<'_> {
                 if (0..nm.len()).any(|i| nm[..i].contains(&nm[i])) {
                     return Err(GeomError(format!("Polygon '{}' has repeated edge names", f.name)));
                 }
+                validate_polygon_segments(&f.name, &p, true)?;
                 if polygon_area(&p).abs() <= area_tol {
                     return Err(GeomError(format!("Polygon '{}' has zero area", f.name)));
                 }
@@ -2394,7 +2476,15 @@ impl Builder<'_> {
             Op::Chamfer3d { .. } | Op::Fillet3d { .. } | Op::Shell { .. } => {
                 Err(GeomError(format!("{} '{}' requires a 3D model", f.op.kind(), f.name)))
             }
-            op => Err(GeomError(format!("feature '{}' ({}) cannot be used as a shape", f.name, op.kind()))),
+            op => {
+                if matches!(op, Op::Sheet { .. }) {
+                    return Err(GeomError(format!(
+                        "feature '{}' (Sheet) cannot be used as a shape; place transforms, patterns, or booleans on the 2D profile inside Sheet instead",
+                        f.name
+                    )));
+                }
+                Err(GeomError(format!("feature '{}' ({}) cannot be used as a shape", f.name, op.kind())))
+            }
         }
     }
 
@@ -2649,9 +2739,195 @@ impl Builder<'_> {
     }
 }
 
+/// Validates that consecutive polygon/polyline segments have finite coordinates and non-zero length.
+fn validate_polygon_segments(name: &str, pts: &[V2], closed: bool) -> GeomResult<()> {
+    if pts.is_empty() {
+        return Ok(());
+    }
+    let (mut min_x, mut max_x, mut min_y, mut max_y, mut max_abs) =
+        (pts[0][0], pts[0][0], pts[0][1], pts[0][1], 0.0_f64);
+    for (i, q) in pts.iter().enumerate() {
+        if !q[0].is_finite() || !q[1].is_finite() {
+            return Err(GeomError(format!("Polygon '{name}' has non-finite vertex {i}")));
+        }
+        min_x = min_x.min(q[0]);
+        max_x = max_x.max(q[0]);
+        min_y = min_y.min(q[1]);
+        max_y = max_y.max(q[1]);
+        max_abs = max_abs.max(q[0].abs()).max(q[1].abs());
+    }
+    let extent = (max_x - min_x).hypot(max_y - min_y);
+    let tol = (1e-10 * extent).max(64.0 * f64::EPSILON * max_abs).max(1e-30);
+    let seg_count = if closed { pts.len() } else { pts.len().saturating_sub(1) };
+    for i in 0..seg_count {
+        let next = (i + 1) % pts.len();
+        let len = (pts[next][0] - pts[i][0]).hypot(pts[next][1] - pts[i][1]);
+        if len <= tol {
+            return Err(GeomError(format!(
+                "Polygon '{name}' has zero-length or duplicate consecutive edge from vertex {i} to {next} at ({:.6e}, {:.6e})",
+                pts[i][0], pts[i][1]
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses operations (`Transform`, `Pattern`, booleans, `Extrude`, `Revolve`, `Sweep`, `Loft`, `Sheet`, `Pml`)
+/// whose input directly or transitively references an active `Op::Sheet` feature (which cannot be evaluated
+/// outside its own `Sheet` node and would otherwise be silently ignored if unreferenced by `Overlay`).
+fn check_no_ops_on_sheets(list: &FeatureList) -> GeomResult<()> {
+    let mut sheet_source: BTreeMap<FeatureId, String> = BTreeMap::new();
+    for f in list.features.iter().filter(|f| !f.suppressed) {
+        if matches!(f.op, Op::Sheet { .. }) {
+            for inp in f.op.inputs() {
+                if let Some(sh) = sheet_source.get(&inp) {
+                    return Err(GeomError(format!(
+                        "{} '{}' cannot take Sheet '{}' as an input; place transforms, patterns, or booleans on the 2D profile inside Sheet instead",
+                        f.op.kind(),
+                        f.name,
+                        sh
+                    )));
+                }
+            }
+            sheet_source.insert(f.id, f.name.clone());
+            continue;
+        }
+        if matches!(f.op, Op::Overlay { .. }) {
+            // `Overlay` regions calling `Sheet` directly fail in `inst_op` with `"cannot be used as a shape"`;
+            // however, any `Transform`/`Pattern`/boolean wrapping a `Sheet` already records `sheet_source` below.
+            continue;
+        }
+        let check_inputs: Vec<FeatureId> = match &f.op {
+            // `Imprint` and `Split` legitimately consume a `Sheet` as their cutting/imprinting `tool`.
+            Op::Imprint { target, .. } | Op::Split { target, .. } => vec![*target],
+            other => other.inputs(),
+        };
+        for inp in check_inputs {
+            if let Some(sh) = sheet_source.get(&inp) {
+                return Err(GeomError(format!(
+                    "{} '{}' cannot take Sheet '{}' as an input (cannot be used as a shape); apply transforms, patterns, or booleans to the 2D profile inside Sheet instead",
+                    f.op.kind(),
+                    f.name,
+                    sh
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn node_aabb_with(n: &Node, prim_bbox: &dyn Fn(usize) -> Aabb) -> Aabb {
+    match n {
+        Node::Empty => Aabb::EMPTY,
+        Node::Prim(i) => prim_bbox(*i),
+        Node::Union(v) => v.iter().fold(Aabb::EMPTY, |a, c| a.union(&node_aabb_with(c, prim_bbox))),
+        Node::Inter(v) => {
+            let mut r: Option<Aabb> = None;
+            for c in v {
+                let b = node_aabb_with(c, prim_bbox);
+                r = Some(match r {
+                    None => b,
+                    Some(a) => Aabb {
+                        lo: [0, 1, 2].map(|k| a.lo[k].max(b.lo[k])),
+                        hi: [0, 1, 2].map(|k| a.hi[k].min(b.hi[k])),
+                    },
+                });
+            }
+            r.unwrap_or(Aabb::EMPTY)
+        }
+        Node::Diff(a, _) => node_aabb_with(a, prim_bbox),
+    }
+}
+
+fn collect_filled_hole_overlaps(
+    dim: u8,
+    regions: &[RegionX],
+    prim_bbox: &dyn Fn(usize) -> Aabb,
+    probe: &dyn Fn(V3, usize, usize) -> bool,
+) -> Vec<(String, String)> {
+    let intersect_box = |a: &Aabb, b: &Aabb| -> Option<Aabb> {
+        if a.is_empty() || b.is_empty() {
+            return None;
+        }
+        let lo = [0, 1, 2].map(|k| a.lo[k].max(b.lo[k]));
+        let hi = [0, 1, 2].map(|k| a.hi[k].min(b.hi[k]));
+        let d = (dim as usize).min(3);
+        for k in 0..d {
+            if lo[k] >= hi[k] {
+                return None;
+            }
+        }
+        if dim == 2 && lo[2] > hi[2] {
+            return None;
+        }
+        Some(Aabb { lo, hi })
+    };
+    let mut out = Vec::new();
+    let mut hole_boxes: Vec<Option<Aabb>> = vec![None; regions.len()];
+    for (i, r) in regions.iter().enumerate() {
+        if matches!(r.kind, RegionKind::Hole) {
+            hole_boxes[i] = Some(node_aabb_with(&r.expr, prim_bbox));
+        }
+    }
+    let mat_boxes: Vec<Option<Aabb>> = regions
+        .iter()
+        .map(|r| if matches!(r.kind, RegionKind::Material) { Some(node_aabb_with(&r.expr, prim_bbox)) } else { None })
+        .collect();
+    for hi in 0..regions.len() {
+        let Some(hb) = &hole_boxes[hi] else { continue };
+        if hb.is_empty() {
+            continue;
+        }
+        let mut leaves = Vec::new();
+        regions[hi].expr.leaves(&mut leaves);
+        leaves.sort_unstable();
+        leaves.dedup();
+        for mi in (hi + 1)..regions.len() {
+            let Some(mb) = &mat_boxes[mi] else { continue };
+            let Some(ov) = intersect_box(hb, mb) else { continue };
+            let mut filled = false;
+            for &li in &leaves {
+                let lb = prim_bbox(li);
+                if let Some(lv) = intersect_box(&lb, mb) {
+                    let mut c = lv.center();
+                    if dim == 2 {
+                        c[2] = 0.0;
+                    }
+                    if probe(c, hi, mi) {
+                        filled = true;
+                        break;
+                    }
+                }
+            }
+            if !filled {
+                let (nx, ny, nz) = (5usize, 5usize, if dim == 3 { 3usize } else { 1usize });
+                'grid: for iz in 0..nz {
+                    let pz =
+                        if dim == 2 { 0.0 } else { ov.lo[2] + (iz as f64 + 0.5) / (nz as f64) * (ov.hi[2] - ov.lo[2]) };
+                    for iy in 0..ny {
+                        let py = ov.lo[1] + (iy as f64 + 0.5) / (ny as f64) * (ov.hi[1] - ov.lo[1]);
+                        for ix in 0..nx {
+                            let px = ov.lo[0] + (ix as f64 + 0.5) / (nx as f64) * (ov.hi[0] - ov.lo[0]);
+                            if probe([px, py, pz], hi, mi) {
+                                filled = true;
+                                break 'grid;
+                            }
+                        }
+                    }
+                }
+            }
+            if filled {
+                out.push((regions[mi].name.clone(), regions[hi].name.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// Builds the scene of a feature list (validates it first).
 pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
     list.validate()?;
+    check_no_ops_on_sheets(list)?;
     let dim = list.dim as usize;
     let mut env = Env::default();
     for p in &list.params {
@@ -3422,6 +3698,17 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
     })
 }
 
+fn sphere_matches_win(cw: V3, rw: f64, win: &Aabb, tol: f64) -> bool {
+    let sb = Aabb::new(sub3(cw, [rw; 3]), add3(cw, [rw; 3]));
+    (0..3).all(|k| {
+        win.lo[k] >= sb.lo[k] - tol
+            && win.hi[k] <= sb.hi[k] + tol
+            && ((sb.lo[k] - win.lo[k]).abs() <= tol || (cw[k] - win.lo[k]).abs() <= tol)
+            && ((sb.hi[k] - win.hi[k]).abs() <= tol || (cw[k] - win.hi[k]).abs() <= tol)
+            && ((sb.lo[k] - win.lo[k]).abs() <= tol || (sb.hi[k] - win.hi[k]).abs() <= tol)
+    })
+}
+
 /// Auto-detects the canonical coordinate system (`Cartesian`, `Cylindrical`, `Spherical`) and reference parameters
 /// `(center, axis, r_in, z_range, curved_outer)` in the internal sweep frame from the window/host primitives.
 fn detect_pml_shape(
@@ -3432,11 +3719,10 @@ fn detect_pml_shape(
     tol: f64,
 ) -> (PmlCoordKind, [f64; 3], [f64; 3], f64, [f64; 2], bool) {
     if dim == 3 {
-        // 1. Check for outer 3D Sphere host
+        // 1. Check for outer 3D Sphere host (full or symmetry-cut half/quarter/octant)
         for &li in leaves {
             if let Some(Body::Sphere { c, r }) = prims[li].body {
-                let sb = Body::Sphere { c, r }.bbox();
-                if (0..3).all(|k| (sb.lo[k] - win.lo[k]).abs() <= tol && (sb.hi[k] - win.hi[k]).abs() <= tol) {
+                if sphere_matches_win(c, r, win, tol) {
                     return (PmlCoordKind::Spherical, c, [0.0, 0.0, 1.0], r, [c[2] - r, c[2] + r], true);
                 }
             }
@@ -3713,6 +3999,32 @@ impl Plc3Scene {
             }
         }
         Some(reg)
+    }
+
+    /// Returns `(material_name, hole_name)` for each `Material` region that appears after a `Hole`
+    /// region in painter order and actually paints over part of that hole instead of subtracting it.
+    pub fn find_filled_hole_overlaps(&self) -> Vec<(String, String)> {
+        collect_filled_hole_overlaps(
+            self.dim,
+            &self.regions,
+            &|i| self.prims3.get(i).map_or(Aabb::EMPTY, |p| p.bbox),
+            &|p_world, hi, mi| {
+                if self.prims3.is_empty() {
+                    return false;
+                }
+                let pad = 1e-9 * self.bounds.diagonal().max(1.0);
+                let mut hits: Vec<usize> = Vec::new();
+                self.prim_bvh().query_point(p_world, pad, |id| {
+                    let idx = id as usize;
+                    if self.prim_contains(idx, p_world) {
+                        hits.push(idx);
+                    }
+                });
+                hits.sort_unstable();
+                let bit = |i: usize| hits.binary_search(&i).is_ok();
+                self.regions[hi].expr.eval(&bit) && self.region_of(&bit) == Some(mi)
+            },
+        )
     }
 
     /// Conservative world-frame unsigned distance bound capped at `margin`.
@@ -4024,7 +4336,7 @@ fn stack_can_place_curved_bodies(scene: &Scene) -> bool {
                                 [p0[0].max(p1[0]), p0[1].max(p1[1]), 0.0],
                             ),
                             DGeom::Arc { c, r, .. } => Aabb::new([c[0] - r, c[1] - r, 0.0], [c[0] + r, c[1] + r, 0.0]),
-                            DGeom::Ell { c, a, b, .. } => {
+                            DGeom::Ell { c, a, b, .. } | DGeom::EllArc { c, a, b, .. } => {
                                 let rm = a.max(b);
                                 Aabb::new([c[0] - rm, c[1] - rm, 0.0], [c[0] + rm, c[1] + rm, 0.0])
                             }
@@ -4317,6 +4629,9 @@ pub fn needs_plc3(list: &FeatureList) -> bool {
         .filter(|f| !f.suppressed && reachable.contains(&f.id))
         .any(|f| matches!(f.op, Op::Sphere { .. } | Op::Cone { .. } | Op::Torus { .. } | Op::Revolve { .. }));
     if has_curved_body {
+        if has_active_sheet {
+            return true;
+        }
         let mut tmp_cache = Cache::new();
         let probe = if let Some(norm_list) = crate::planar::normalize_for_stack(list) {
             build_scene(&norm_list, &mut tmp_cache)
@@ -4707,6 +5022,7 @@ impl Plc3Builder<'_> {
                 if (0..nm.len()).any(|i| nm[..i].contains(&nm[i])) {
                     return Err(GeomError(format!("Polygon '{}' has repeated edge names", f.name)));
                 }
+                validate_polygon_segments(&f.name, &p, true)?;
                 if polygon_area(&p).abs()
                     <= 1e-12 * p.iter().map(|q| q[0].abs().max(q[1].abs())).fold(0.0, f64::max).powi(2)
                 {
@@ -4714,6 +5030,10 @@ impl Plc3Builder<'_> {
                 }
                 let (pts_ccw, nm_ccw) = ccw_polygon(&p, &nm);
                 Ok((LShape::Poly { pts: pts_ccw, names: nm_ccw }, Xf2::ID))
+            }
+            Op::Contour { segs } => {
+                let shape = eval_contour_shape(&f.name, segs, self.env)?;
+                Ok((shape, Xf2::ID))
             }
             op => Err(GeomError(format!("feature '{}' ({}) is not a basic 2D profile", f.name, op.kind()))),
         }
@@ -4890,13 +5210,14 @@ impl Plc3Builder<'_> {
             return Err(GeomError(format!("feature '{}' is nested more than 256 levels deep", f.name)));
         }
         match &f.op {
-            Op::Rect { .. } | Op::RoundedRect { .. } | Op::Circle { .. } | Op::Ellipse { .. } | Op::Polygon { .. } => {
+            Op::Rect { .. }
+            | Op::RoundedRect { .. }
+            | Op::Circle { .. }
+            | Op::Ellipse { .. }
+            | Op::Polygon { .. }
+            | Op::Contour { .. } => {
                 let (shape, local_xf) = self.eval_basic_profile_shape(f)?;
                 Ok(ProfileExpr2::Leaf { fid: f.id, shape, xf: xf2.after(&local_xf), tag: tag.to_string() })
-            }
-            Op::Contour { segs } => {
-                let shape = eval_contour_shape(&f.name, segs, self.env)?;
-                Ok(ProfileExpr2::Leaf { fid: f.id, shape, xf: xf2, tag: tag.to_string() })
             }
             Op::Polygons { .. } => {
                 let (outers, holes) = self.eval_polygons_lshapes(f, scale)?;
@@ -5672,13 +5993,14 @@ impl Plc3Builder<'_> {
         };
 
         match &f.op {
-            Op::Rect { .. } | Op::RoundedRect { .. } | Op::Circle { .. } | Op::Ellipse { .. } | Op::Polygon { .. } => {
+            Op::Rect { .. }
+            | Op::RoundedRect { .. }
+            | Op::Circle { .. }
+            | Op::Ellipse { .. }
+            | Op::Polygon { .. }
+            | Op::Contour { .. } => {
                 let (shape, xf2) = self.eval_basic_profile_shape(f)?;
                 self.emit_profile(f, shape, xf2, pose, suffix)
-            }
-            Op::Contour { segs } => {
-                let shape = eval_contour_shape(&f.name, segs, self.env)?;
-                self.emit_profile(f, shape, Xf2::ID, pose, suffix)
             }
             Op::Fillet2d { .. } | Op::Chamfer2d { .. } | Op::Offset2d { .. } => {
                 if self.extrude.is_none() && self.sheet.is_none() {
@@ -6275,7 +6597,15 @@ impl Plc3Builder<'_> {
                 }
                 Ok(if nodes.len() == 1 { nodes.remove(0) } else { Node::Union(nodes) })
             }
-            op => Err(GeomError(format!("feature '{}' ({}) cannot be used as a shape", f.name, op.kind()))),
+            op => {
+                if matches!(op, Op::Sheet { .. }) {
+                    return Err(GeomError(format!(
+                        "feature '{}' (Sheet) cannot be used as a shape; place transforms, patterns, or booleans on the 2D profile inside Sheet instead",
+                        f.name
+                    )));
+                }
+                Err(GeomError(format!("feature '{}' ({}) cannot be used as a shape", f.name, op.kind())))
+            }
         }
     }
 
@@ -6473,6 +6803,7 @@ pub fn build_plc3_scene_with_assets(
     _cache: &mut Cache,
 ) -> GeomResult<Plc3Scene> {
     list.validate()?;
+    check_no_ops_on_sheets(list)?;
     if list.dim != 3 {
         return Err(GeomError("build_plc3_scene requires a 3D FeatureList".into()));
     }
@@ -6715,8 +7046,7 @@ pub fn build_plc3_scene_with_assets(
                 if let SolidGeom::Body(Body::Sphere { c, r }) = p3.solid {
                     let cw = p3.pose.apply(c);
                     let rw = p3.pose.scale * r;
-                    let sb = Aabb::new(sub3(cw, [rw; 3]), add3(cw, [rw; 3]));
-                    if (0..3).all(|k| (sb.lo[k] - win.lo[k]).abs() <= tol && (sb.hi[k] - win.hi[k]).abs() <= tol) {
+                    if sphere_matches_win(cw, rw, &win, tol) {
                         det_coord = PmlCoordKind::Spherical;
                         det_center = cw;
                         det_r_in = rw;

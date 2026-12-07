@@ -3,7 +3,18 @@
     "physics": "ems",
     "scalars": [
       "f1 (Hz)",
-      "azimuthal_order"
+      "f re 1 (Hz)",
+      "f im 1 (Hz)",
+      "E_theta share 1",
+      "E_meridian share 1",
+      "pol 1",
+      "V_eff 1 (m^3)",
+      "share in domain 1 1",
+      "azimuthal_order",
+      "converged_modes",
+      "search_min_hz",
+      "search_max_hz",
+      "nullspace_filtered"
     ],
     "solutions": [
       {
@@ -141,6 +152,26 @@
             "components": [],
             "name": "Re Ez",
             "unit": "a.u."
+          },
+          {
+            "components": [],
+            "name": "|H|",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hx",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hy",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hz",
+            "unit": "A/m"
           }
         ],
         "has_eigenvalue": true,
@@ -186,6 +217,26 @@
             "components": [],
             "name": "Re Ez",
             "unit": "a.u."
+          },
+          {
+            "components": [],
+            "name": "|H|",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hx",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hy",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hz",
+            "unit": "A/m"
           }
         ],
         "has_eigenvalue": true,
@@ -448,6 +499,7 @@
       "Ex share 1",
       "Ey share 1",
       "Ez share 1",
+      "mode class 1",
       "share in domain 1 1",
       "layer fraction 1",
       "neff 2",
@@ -457,8 +509,10 @@
       "Ex share 2",
       "Ey share 2",
       "Ez share 2",
+      "mode class 2",
       "share in domain 1 2",
       "layer fraction 2",
+      "freq (Hz)",
       "field frame"
     ],
     "solutions": [
@@ -604,6 +658,7 @@
       "Ex share 1",
       "Ey share 1",
       "Ez share 1",
+      "mode class 1",
       "share in domain 1 1",
       "layer fraction 1",
       "neff 2",
@@ -612,8 +667,10 @@
       "Ex share 2",
       "Ey share 2",
       "Ez share 2",
+      "mode class 2",
       "share in domain 1 2",
       "layer fraction 2",
+      "freq (Hz)",
       "field frame"
     ],
     "solutions": [

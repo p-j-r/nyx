@@ -74,6 +74,9 @@ pub struct Settings {
     /// unix timestamp (seconds) of the last completed update check
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_check_secs: Option<u64>,
+    /// explicit user preference for secondary icon-only control density (`false` = Standard labels ON)
+    #[serde(default)]
+    pub compact_labels: bool,
 }
 
 impl Default for Settings {
@@ -102,6 +105,7 @@ impl Default for Settings {
             inspector_width: None,
             check_updates: true,
             last_update_check_secs: None,
+            compact_labels: false,
         }
     }
 }
