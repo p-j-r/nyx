@@ -8,6 +8,7 @@
 //! - Stage 4: Multi-region BFS flood-fill with zero-thickness `is_sheet` preservation.
 
 use super::delaunay::Delaunay3;
+use super::periodic::PeriodicOrbits3;
 use super::predicates::{
     cross3, dist3, dot3, sorted_edge, sorted_face, sub3, tet_det6_f64, tet_orient, NONE,
     OUTWARD_FACE, TET_EDGES, UNSET_TAG, VOID_TAG,
@@ -322,6 +323,7 @@ pub(super) fn subdivide_plc_long_edges(
     creases: &mut Vec<PlcCrease3>,
     plc: &PlcInput3,
     opts: &Cdt3dOptions,
+    orbits: &mut PeriodicOrbits3,
 ) {
     let tri_target_h = |t: &PlcTri3| -> f64 {
         let mut h_tri = opts.max_edge_len.unwrap_or(f64::INFINITY);
@@ -481,18 +483,60 @@ pub(super) fn subdivide_plc_long_edges(
         if edge_h.is_empty() {
             break;
         }
+        if !orbits.is_empty() {
+            let keys: Vec<[u32; 2]> = edge_h.keys().copied().collect();
+            for ek in keys {
+                if let Some(siblings) = orbits.edge_orbit_in_set(ek[0], ek[1], &feature_edges) {
+                    let min_h = siblings
+                        .iter()
+                        .filter_map(|&(u, v, _)| edge_h.get(&sorted_edge(u, v)).copied())
+                        .fold(f64::INFINITY, f64::min);
+                    if min_h.is_finite() {
+                        for &(u, v, _) in &siblings {
+                            edge_h.insert(sorted_edge(u, v), min_h);
+                        }
+                    }
+                }
+            }
+        }
         let mut split_mid: BTreeMap<[u32; 2], u32> = BTreeMap::new();
         for (&ek, &h) in &edge_h {
+            if split_mid.contains_key(&ek) {
+                continue;
+            }
             if dist3(pts[ek[0] as usize], pts[ek[1] as usize]) > 1.5 * h {
-                let pa = pts[ek[0] as usize];
-                let pb = pts[ek[1] as usize];
-                let mv = pts.len() as u32;
-                pts.push([
-                    0.5 * (pa[0] + pb[0]),
-                    0.5 * (pa[1] + pb[1]),
-                    0.5 * (pa[2] + pb[2]),
-                ]);
-                split_mid.insert(ek, mv);
+                if let Some(siblings) = orbits.edge_orbit_in_set(ek[0], ek[1], &feature_edges) {
+                    let (u_rep, v_rep, _) = siblings[0];
+                    let pa = pts[u_rep as usize];
+                    let pb = pts[v_rep as usize];
+                    let mid_rep = [
+                        0.5 * (pa[0] + pb[0]),
+                        0.5 * (pa[1] + pb[1]),
+                        0.5 * (pa[2] + pb[2]),
+                    ];
+                    let mut orbit_members = Vec::with_capacity(siblings.len());
+                    for (ui, vi, sh) in siblings {
+                        let ek_i = sorted_edge(ui, vi);
+                        if let std::collections::btree_map::Entry::Vacant(e) = split_mid.entry(ek_i)
+                        {
+                            let mv_i = pts.len() as u32;
+                            pts.push([mid_rep[0] + sh[0], mid_rep[1] + sh[1], mid_rep[2] + sh[2]]);
+                            e.insert(mv_i);
+                            orbit_members.push((mv_i, sh));
+                        }
+                    }
+                    orbits.register_vertex_orbit(orbit_members);
+                } else {
+                    let pa = pts[ek[0] as usize];
+                    let pb = pts[ek[1] as usize];
+                    let mv = pts.len() as u32;
+                    pts.push([
+                        0.5 * (pa[0] + pb[0]),
+                        0.5 * (pa[1] + pb[1]),
+                        0.5 * (pa[2] + pb[2]),
+                    ]);
+                    split_mid.insert(ek, mv);
+                }
             }
         }
         if split_mid.is_empty() {
@@ -516,6 +560,9 @@ pub(super) fn subdivide_plc_long_edges(
         }
         *creases = next_creases;
     }
+    if !orbits.is_empty() {
+        orbits.sync_periodic_patches(tris, pts, creases, true);
+    }
 }
 
 #[inline]
@@ -536,6 +583,7 @@ fn recognize_coplanar_dt_faces(
     seg_children: &BTreeMap<[u32; 2], u32>,
     dt: &Delaunay3,
     diag: f64,
+    orbits: &PeriodicOrbits3,
 ) -> (Vec<PlcTri3>, Vec<Vec<PlcTri3>>) {
     let mut normals: Vec<[f64; 3]> = Vec::with_capacity(orig_tris.len());
     let mut areas: Vec<f64> = Vec::with_capacity(orig_tris.len());
@@ -609,21 +657,37 @@ fn recognize_coplanar_dt_faces(
 
     let mut rebuilt = Vec::with_capacity(orig_tris.len() * 2);
     let mut pending_patches = Vec::new();
+    let mut periodic_recon: Vec<Vec<PlcTri3>> = Vec::new();
     let plane_tol = 1e-6 * diag;
 
     for patch in patches {
+        let is_periodic = !orbits.is_empty()
+            && patch
+                .first()
+                .is_some_and(|&ti| orbits.is_periodic_face(orig_tris[ti].face_id));
         if patch.len() == 1 {
             let t = orig_tris[patch[0]];
             let unsplit = !seg_children.contains_key(&sorted_edge(t.v[0], t.v[1]))
                 && !seg_children.contains_key(&sorted_edge(t.v[1], t.v[2]))
                 && !seg_children.contains_key(&sorted_edge(t.v[2], t.v[0]));
             if unsplit {
-                rebuilt.push(t);
-                if !dt.has_face(t.v[0], t.v[1], t.v[2]) {
-                    pending_patches.push(vec![t]);
+                if is_periodic {
+                    periodic_recon.push(vec![t]);
+                } else {
+                    rebuilt.push(t);
+                    if !dt.has_face(t.v[0], t.v[1], t.v[2]) {
+                        pending_patches.push(vec![t]);
+                    }
                 }
                 continue;
             }
+        }
+        if is_periodic {
+            let p_orig: Vec<PlcTri3> = patch.into_iter().map(|ti| orig_tris[ti]).collect();
+            let (mut p_tris, _) = reconstruct_plc_tris_from_chains(&p_orig, seg_children, dt);
+            lawson_flip_plc_tris(&mut p_tris, &dt.pts);
+            periodic_recon.push(p_tris);
+            continue;
         }
 
         let Some(&best_ti) = patch
@@ -801,6 +865,79 @@ fn recognize_coplanar_dt_faces(
             rebuilt.extend_from_slice(&p_tris);
             if any_missing {
                 pending_patches.push(p_tris);
+            }
+        }
+    }
+
+    if !periodic_recon.is_empty() {
+        let p_orbits = orbits.group_pending_patch_orbits(&periodic_recon, &dt.pts);
+        let mut in_orbit = vec![false; periodic_recon.len()];
+        for grp in p_orbits {
+            let rep_idx = grp[0].0;
+            let rep_tris = periodic_recon[rep_idx].clone();
+            let mut synced: Vec<Vec<PlcTri3>> = Vec::with_capacity(grp.len());
+            for &(pi, sh) in &grp {
+                in_orbit[pi] = true;
+                if pi == rep_idx {
+                    synced.push(rep_tris.clone());
+                } else {
+                    let img_tris = &periodic_recon[pi];
+                    let img_template = img_tris[0];
+                    let mut n_sum = [0.0f64; 3];
+                    for &t in img_tris {
+                        let tn = cross3(
+                            sub3(dt.pts[t.v[1] as usize], dt.pts[t.v[0] as usize]),
+                            sub3(dt.pts[t.v[2] as usize], dt.pts[t.v[0] as usize]),
+                        );
+                        n_sum = [n_sum[0] + tn[0], n_sum[1] + tn[1], n_sum[2] + tn[2]];
+                    }
+                    let mut mapped_ok = true;
+                    let mut out_img = Vec::with_capacity(rep_tris.len());
+                    for &rt in &rep_tris {
+                        let (Some(m0), Some(m1), Some(m2)) = (
+                            orbits.map_vertex_shift(rt.v[0], sh),
+                            orbits.map_vertex_shift(rt.v[1], sh),
+                            orbits.map_vertex_shift(rt.v[2], sh),
+                        ) else {
+                            mapped_ok = false;
+                            break;
+                        };
+                        let mut v = [m0, m1, m2];
+                        let tn = cross3(
+                            sub3(dt.pts[v[1] as usize], dt.pts[v[0] as usize]),
+                            sub3(dt.pts[v[2] as usize], dt.pts[v[0] as usize]),
+                        );
+                        if dot3(tn, n_sum) < 0.0 {
+                            v.swap(1, 2);
+                        }
+                        out_img.push(PlcTri3 { v, ..img_template });
+                    }
+                    if mapped_ok {
+                        synced.push(out_img);
+                    } else {
+                        synced.push(img_tris.clone());
+                    }
+                }
+            }
+            let any_missing = synced.iter().any(|pts_list| {
+                pts_list
+                    .iter()
+                    .any(|t| !dt.has_face(t.v[0], t.v[1], t.v[2]))
+            });
+            for p_tris in synced {
+                rebuilt.extend_from_slice(&p_tris);
+                if any_missing {
+                    pending_patches.push(p_tris);
+                }
+            }
+        }
+        for (pi, p_tris) in periodic_recon.into_iter().enumerate() {
+            if !in_orbit[pi] {
+                let any_missing = p_tris.iter().any(|t| !dt.has_face(t.v[0], t.v[1], t.v[2]));
+                rebuilt.extend_from_slice(&p_tris);
+                if any_missing {
+                    pending_patches.push(p_tris);
+                }
             }
         }
     }
@@ -1792,7 +1929,7 @@ fn planar_patch_frame(tris: &[PlcTri3], pts: &[[f64; 3]]) -> Option<PlanarFrame>
     Some((p0_ref, u_axis, v_axis, n_unit))
 }
 
-fn lawson_flip_plc_tris(tris: &mut Vec<PlcTri3>, pts: &[[f64; 3]]) {
+pub(super) fn lawson_flip_plc_tris(tris: &mut Vec<PlcTri3>, pts: &[[f64; 3]]) {
     if tris.len() < 2 {
         return;
     }
@@ -2340,6 +2477,7 @@ fn recover_cavity_for_patch(
     recovered_faces: &BTreeSet<[u32; 3]>,
     steiner_fac: &mut usize,
     diag: f64,
+    allow_lawson_flip: bool,
 ) -> Option<Vec<[u32; 3]>> {
     if patch_tris.is_empty() {
         return Some(Vec::new());
@@ -2400,7 +2538,9 @@ fn recover_cavity_for_patch(
         }
         oriented_patch.push(tv);
     }
-    lawson_flip_2d_patch(&mut oriented_patch, &dt.pts, &proj2d);
+    if allow_lawson_flip {
+        lawson_flip_2d_patch(&mut oriented_patch, &dt.pts, &proj2d);
+    }
     for &tv in &oriented_patch {
         p_verts.extend(tv.iter().copied());
         let q = tv.map(|v| proj2d(dt.pts[v as usize]));
@@ -3089,6 +3229,7 @@ pub(super) fn recover_segments(
     steiner_fac: usize,
     opts: &Cdt3dOptions,
     diag: f64,
+    orbits: &mut PeriodicOrbits3,
 ) -> Result<(), String> {
     let min_seg_len = 1e-6 * diag;
     let mut flip_passes = 0usize;
@@ -3129,10 +3270,57 @@ pub(super) fn recover_segments(
         }
         let mut inserted_any = false;
         for [a, b] in still_missing {
-            if dt.has_edge(a, b) {
+            let ek_ab = sorted_edge(a, b);
+            if !seg_set.contains(&ek_ab) || dt.has_edge(a, b) {
                 continue;
             }
             if dist3(dt.pts[a as usize], dt.pts[b as usize]) <= min_seg_len {
+                continue;
+            }
+            if let Some(siblings) = orbits.edge_orbit_in_set(a, b, seg_set) {
+                if *steiner_seg + steiner_fac + siblings.len() > opts.max_steiner_points {
+                    return Err("cdt3d: exceeded max_steiner_points during segment recovery".into());
+                }
+                let (u_rep, v_rep, _) = siblings[0];
+                if siblings.iter().any(|&(ui, vi, _)| {
+                    dist3(dt.pts[ui as usize], dt.pts[vi as usize]) <= min_seg_len
+                }) {
+                    continue;
+                }
+                let mid_rep = segment_split_point(
+                    dt.pts[u_rep as usize],
+                    dt.pts[v_rep as usize],
+                    acute_verts.contains(&u_rep),
+                    acute_verts.contains(&v_rep),
+                );
+                let dt_snap = dt.clone();
+                let mut mvs = Vec::with_capacity(siblings.len());
+                let mut ok = true;
+                for &(ui, vi, sh) in &siblings {
+                    let pt_i = [mid_rep[0] + sh[0], mid_rep[1] + sh[1], mid_rep[2] + sh[2]];
+                    let mv_i = dt.push_point(pt_i);
+                    if !dt.insert_vertex(mv_i, None, None) {
+                        ok = false;
+                        break;
+                    }
+                    mvs.push((ui, vi, sh, mv_i));
+                }
+                if ok {
+                    let mut new_members = Vec::with_capacity(mvs.len());
+                    for (ui, vi, sh, mv_i) in mvs {
+                        let key_i = sorted_edge(ui, vi);
+                        seg_set.remove(&key_i);
+                        seg_set.insert(sorted_edge(ui, mv_i));
+                        seg_set.insert(sorted_edge(mv_i, vi));
+                        seg_children.insert(key_i, mv_i);
+                        new_members.push((mv_i, sh));
+                        *steiner_seg += 1;
+                    }
+                    orbits.register_vertex_orbit(new_members);
+                    inserted_any = true;
+                } else {
+                    *dt = dt_snap;
+                }
                 continue;
             }
             if *steiner_seg + steiner_fac >= opts.max_steiner_points {
@@ -3146,10 +3334,10 @@ pub(super) fn recover_segments(
             );
             let mv = dt.push_point(mid);
             if dt.insert_vertex(mv, None, None) {
-                seg_set.remove(&[a, b]);
+                seg_set.remove(&ek_ab);
                 seg_set.insert(sorted_edge(a, mv));
                 seg_set.insert(sorted_edge(mv, b));
-                seg_children.insert([a, b], mv);
+                seg_children.insert(ek_ab, mv);
                 *steiner_seg += 1;
                 inserted_any = true;
             } else {
@@ -3182,9 +3370,22 @@ pub(super) fn recover_facets(
     steiner_fac: &mut usize,
     opts: &Cdt3dOptions,
     diag: f64,
+    orbits: &mut PeriodicOrbits3,
 ) -> Result<Vec<PlcTri3>, String> {
-    let (init_active, mut pending_patches) =
-        recognize_coplanar_dt_faces(orig_tris, initial_feature_edges, seg_children, dt, diag);
+    let (init_active, mut pending_patches) = recognize_coplanar_dt_faces(
+        orig_tris,
+        initial_feature_edges,
+        seg_children,
+        dt,
+        diag,
+        orbits,
+    );
+    let mut periodic_orbit_map: BTreeMap<usize, Vec<(usize, [f64; 3])>> = BTreeMap::new();
+    for grp in orbits.group_pending_patch_orbits(&pending_patches, &dt.pts) {
+        for &(pi, _) in &grp {
+            periodic_orbit_map.insert(pi, grp.clone());
+        }
+    }
 
     // Maintain `active_slots` + `active_map` for O(log |F|) triangle replacement while keeping order.
     let mut active_slots: Vec<Option<PlcTri3>> = Vec::with_capacity(init_active.len() * 2);
@@ -3363,7 +3564,7 @@ pub(super) fn recover_facets(
             let mut recovered_any = false;
             let mut tried_single: BTreeSet<[u32; 3]> = BTreeSet::new();
 
-            for p_tris in &mut pending_patches {
+            for (p_idx, p_tris) in pending_patches.iter_mut().enumerate() {
                 let p_miss: Vec<PlcTri3> = p_tris
                     .iter()
                     .copied()
@@ -3372,19 +3573,35 @@ pub(super) fn recover_facets(
                 if p_miss.is_empty() {
                     continue;
                 }
+                let is_periodic_patch = periodic_orbit_map.contains_key(&p_idx)
+                    || (!orbits.is_empty() && orbits.is_periodic_face(p_miss[0].face_id));
                 for comp in group_missing_components(&p_miss) {
-                    if let Some(harv_faces) = harvest_existing_dt_faces_for_comp(dt, &comp, diag) {
-                        recovered_any = true;
-                        replace_active_comp(&mut active_slots, &mut active_map, &comp, &harv_faces);
-                        replace_patch_comp(p_tris, &comp, &harv_faces);
-                        for &fv in &harv_faces {
-                            recovered_faces.insert(sorted_face(fv[0], fv[1], fv[2]));
+                    if !is_periodic_patch {
+                        if let Some(harv_faces) =
+                            harvest_existing_dt_faces_for_comp(dt, &comp, diag)
+                        {
+                            recovered_any = true;
+                            replace_active_comp(
+                                &mut active_slots,
+                                &mut active_map,
+                                &comp,
+                                &harv_faces,
+                            );
+                            replace_patch_comp(p_tris, &comp, &harv_faces);
+                            for &fv in &harv_faces {
+                                recovered_faces.insert(sorted_face(fv[0], fv[1], fv[2]));
+                            }
+                            continue;
                         }
-                        continue;
                     }
-                    if let Some(new_faces) =
-                        recover_cavity_for_patch(dt, &comp, &recovered_faces, steiner_fac, diag)
-                    {
+                    if let Some(new_faces) = recover_cavity_for_patch(
+                        dt,
+                        &comp,
+                        &recovered_faces,
+                        steiner_fac,
+                        diag,
+                        !is_periodic_patch,
+                    ) {
                         recovered_any = true;
                         replace_active_comp(&mut active_slots, &mut active_map, &comp, &new_faces);
                         replace_patch_comp(p_tris, &comp, &new_faces);
@@ -3403,6 +3620,7 @@ pub(super) fn recover_facets(
                                 &recovered_faces,
                                 steiner_fac,
                                 diag,
+                                !is_periodic_patch,
                             )
                             .is_some()
                             {
@@ -3431,7 +3649,16 @@ pub(super) fn recover_facets(
                 if recovered_faces.contains(&fk) || !tried_single.insert(fk) {
                     continue;
                 }
-                if recover_cavity_for_patch(dt, &[t], &recovered_faces, steiner_fac, diag).is_some()
+                let allow_flip = orbits.is_empty() || !orbits.is_periodic_face(t.face_id);
+                if recover_cavity_for_patch(
+                    dt,
+                    &[t],
+                    &recovered_faces,
+                    steiner_fac,
+                    diag,
+                    allow_flip,
+                )
+                .is_some()
                 {
                     recovered_any = true;
                     recovered_faces.insert(fk);
@@ -3575,6 +3802,140 @@ pub(super) fn recover_facets(
                     {
                         continue;
                     }
+                    if let Some(orbit) = p_idx.and_then(|pi| periodic_orbit_map.get(&pi)) {
+                        let pi = p_idx.unwrap();
+                        if steiner_seg + *steiner_fac + orbit.len() > opts.max_steiner_points {
+                            break;
+                        }
+                        let my_sh = orbit
+                            .iter()
+                            .find(|&&(i, _)| i == pi)
+                            .map(|&(_, sh)| sh)
+                            .unwrap_or([0.0; 3]);
+                        struct ChordImg {
+                            img_pi: usize,
+                            sh: [f64; 3],
+                            ek_m: [u32; 2],
+                            fk1_m: [u32; 3],
+                            fk2_m: [u32; 3],
+                            t1_m: PlcTri3,
+                            t2_m: PlcTri3,
+                            pt_m: [f64; 3],
+                        }
+                        let mut imgs: Vec<ChordImg> = Vec::with_capacity(orbit.len());
+                        let mut valid_map = true;
+                        for &(img_pi, img_sh) in orbit {
+                            let delta = [
+                                img_sh[0] - my_sh[0],
+                                img_sh[1] - my_sh[1],
+                                img_sh[2] - my_sh[2],
+                            ];
+                            let (Some(e0), Some(e1)) = (
+                                orbits.map_vertex_shift(ek[0], delta),
+                                orbits.map_vertex_shift(ek[1], delta),
+                            ) else {
+                                valid_map = false;
+                                break;
+                            };
+                            let (Some(a0), Some(a1), Some(a2)) = (
+                                orbits.map_vertex_shift(t1.v[0], delta),
+                                orbits.map_vertex_shift(t1.v[1], delta),
+                                orbits.map_vertex_shift(t1.v[2], delta),
+                            ) else {
+                                valid_map = false;
+                                break;
+                            };
+                            let (Some(b0), Some(b1), Some(b2)) = (
+                                orbits.map_vertex_shift(t2.v[0], delta),
+                                orbits.map_vertex_shift(t2.v[1], delta),
+                                orbits.map_vertex_shift(t2.v[2], delta),
+                            ) else {
+                                valid_map = false;
+                                break;
+                            };
+                            let fk1_m = sorted_face(a0, a1, a2);
+                            let fk2_m = sorted_face(b0, b1, b2);
+                            let (Some(&s1), Some(&s2)) =
+                                (active_map.get(&fk1_m), active_map.get(&fk2_m))
+                            else {
+                                valid_map = false;
+                                break;
+                            };
+                            let (Some(t1_m), Some(t2_m)) = (active_slots[s1], active_slots[s2])
+                            else {
+                                valid_map = false;
+                                break;
+                            };
+                            imgs.push(ChordImg {
+                                img_pi,
+                                sh: delta,
+                                ek_m: [e0, e1],
+                                fk1_m,
+                                fk2_m,
+                                t1_m,
+                                t2_m,
+                                pt_m: [mid[0] + delta[0], mid[1] + delta[1], mid[2] + delta[2]],
+                            });
+                        }
+                        if !valid_map {
+                            continue;
+                        }
+                        let mut rec_tmp = recovered_faces.clone();
+                        for im in &imgs {
+                            rec_tmp.remove(&im.fk1_m);
+                            rec_tmp.remove(&im.fk2_m);
+                        }
+                        let dt_snap = dt.clone();
+                        let mut built: Vec<(ChordImg, u32, [PlcTri3; 4])> =
+                            Vec::with_capacity(imgs.len());
+                        let mut ins_ok = true;
+                        for im in imgs {
+                            let vid = dt.push_point(im.pt_m);
+                            let (Some(subs1), Some(subs2)) = (
+                                split_tri_along_edge(im.t1_m, im.ek_m[0], im.ek_m[1], vid),
+                                split_tri_along_edge(im.t2_m, im.ek_m[0], im.ek_m[1], vid),
+                            ) else {
+                                ins_ok = false;
+                                break;
+                            };
+                            if !dt.insert_vertex(vid, Some(&rec_tmp), None) {
+                                ins_ok = false;
+                                break;
+                            }
+                            let subs = [subs1[0], subs1[1], subs2[0], subs2[1]];
+                            built.push((im, vid, subs));
+                        }
+                        if !ins_ok {
+                            *dt = dt_snap;
+                            continue;
+                        }
+                        let mut orbit_members = Vec::with_capacity(built.len());
+                        for (im, vid, subs) in built {
+                            recovered_faces.remove(&im.fk1_m);
+                            recovered_faces.remove(&im.fk2_m);
+                            for fk in [im.fk1_m, im.fk2_m] {
+                                if let Some(pos) = active_map.remove(&fk) {
+                                    active_slots[pos] = None;
+                                }
+                            }
+                            for sub in subs {
+                                let fk = sorted_face(sub.v[0], sub.v[1], sub.v[2]);
+                                let pos = active_slots.len();
+                                active_slots.push(Some(sub));
+                                active_map.insert(fk, pos);
+                            }
+                            pending_patches[im.img_pi].retain(|t| {
+                                let fk = sorted_face(t.v[0], t.v[1], t.v[2]);
+                                fk != im.fk1_m && fk != im.fk2_m
+                            });
+                            pending_patches[im.img_pi].extend_from_slice(&subs);
+                            orbit_members.push((vid, im.sh));
+                            *steiner_fac += 1;
+                        }
+                        orbits.register_vertex_orbit(orbit_members);
+                        inserted_any = true;
+                        continue;
+                    }
                     let vid = dt.push_point(mid);
                     let (Some(subs1), Some(subs2)) = (
                         split_tri_along_edge(t1, ek[0], ek[1], vid),
@@ -3621,6 +3982,119 @@ pub(super) fn recover_facets(
                 } => {
                     let fk_pick = sorted_face(t_pick.v[0], t_pick.v[1], t_pick.v[2]);
                     if recovered_faces.contains(&fk_pick) || !active_map.contains_key(&fk_pick) {
+                        continue;
+                    }
+                    if let Some(orbit) = p_idx.and_then(|pi| periodic_orbit_map.get(&pi)) {
+                        let pi = p_idx.unwrap();
+                        if steiner_seg + *steiner_fac + orbit.len() > opts.max_steiner_points {
+                            break;
+                        }
+                        let my_sh = orbit
+                            .iter()
+                            .find(|&&(i, _)| i == pi)
+                            .map(|&(_, sh)| sh)
+                            .unwrap_or([0.0; 3]);
+                        struct FaceImg {
+                            img_pi: usize,
+                            sh: [f64; 3],
+                            fk_m: [u32; 3],
+                            t_m: PlcTri3,
+                            pt_m: [f64; 3],
+                        }
+                        let mut imgs: Vec<FaceImg> = Vec::with_capacity(orbit.len());
+                        let mut valid_map = true;
+                        for &(img_pi, img_sh) in orbit {
+                            let delta = [
+                                img_sh[0] - my_sh[0],
+                                img_sh[1] - my_sh[1],
+                                img_sh[2] - my_sh[2],
+                            ];
+                            let (Some(v0), Some(v1), Some(v2)) = (
+                                orbits.map_vertex_shift(t_pick.v[0], delta),
+                                orbits.map_vertex_shift(t_pick.v[1], delta),
+                                orbits.map_vertex_shift(t_pick.v[2], delta),
+                            ) else {
+                                valid_map = false;
+                                break;
+                            };
+                            let fk_m = sorted_face(v0, v1, v2);
+                            let Some(&slot) = active_map.get(&fk_m) else {
+                                valid_map = false;
+                                break;
+                            };
+                            let Some(t_m) = active_slots[slot] else {
+                                valid_map = false;
+                                break;
+                            };
+                            imgs.push(FaceImg {
+                                img_pi,
+                                sh: delta,
+                                fk_m,
+                                t_m,
+                                pt_m: [
+                                    p_new[0] + delta[0],
+                                    p_new[1] + delta[1],
+                                    p_new[2] + delta[2],
+                                ],
+                            });
+                        }
+                        if !valid_map {
+                            continue;
+                        }
+                        let mut rec_tmp = recovered_faces.clone();
+                        for im in &imgs {
+                            rec_tmp.remove(&im.fk_m);
+                        }
+                        let dt_snap = dt.clone();
+                        let mut built: Vec<(FaceImg, u32, [PlcTri3; 3])> =
+                            Vec::with_capacity(imgs.len());
+                        let mut ins_ok = true;
+                        for im in imgs {
+                            let vid = dt.push_point(im.pt_m);
+                            if !dt.insert_vertex(vid, Some(&rec_tmp), None) {
+                                ins_ok = false;
+                                break;
+                            }
+                            let subs = [
+                                PlcTri3 {
+                                    v: [im.t_m.v[0], im.t_m.v[1], vid],
+                                    ..im.t_m
+                                },
+                                PlcTri3 {
+                                    v: [im.t_m.v[1], im.t_m.v[2], vid],
+                                    ..im.t_m
+                                },
+                                PlcTri3 {
+                                    v: [im.t_m.v[2], im.t_m.v[0], vid],
+                                    ..im.t_m
+                                },
+                            ];
+                            built.push((im, vid, subs));
+                        }
+                        if !ins_ok {
+                            *dt = dt_snap;
+                            continue;
+                        }
+                        let mut orbit_members = Vec::with_capacity(built.len());
+                        for (im, vid, subs) in built {
+                            recovered_faces.remove(&im.fk_m);
+                            if let Some(pos) = active_map.remove(&im.fk_m) {
+                                active_slots[pos] = None;
+                            }
+                            for sub in subs {
+                                let fk = sorted_face(sub.v[0], sub.v[1], sub.v[2]);
+                                let pos = active_slots.len();
+                                active_slots.push(Some(sub));
+                                active_map.insert(fk, pos);
+                            }
+                            pending_patches[im.img_pi]
+                                .retain(|t| sorted_face(t.v[0], t.v[1], t.v[2]) != im.fk_m);
+                            pending_patches[im.img_pi].extend_from_slice(&subs);
+                            orbit_members.push((vid, im.sh));
+                            *steiner_fac += 1;
+                        }
+                        orbits.register_vertex_orbit(orbit_members);
+                        inserted_any = true;
                         continue;
                     }
                     let vid = dt.push_point(p_new);

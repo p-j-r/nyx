@@ -7,7 +7,10 @@ use super::bvh::{
     GapZone,
 };
 use crate::mesh::SimplexMesh;
-use crate::meshing::mesher::{mesh_chains_with_seeds, Chain, Fill, MeshParams, SheetChainExtras};
+use crate::meshing::geomdrive::{synchronize_periodic_chains_2d, PeriodicFrame2d};
+use crate::meshing::mesher::{
+    mesh_chains_with_seeds, Chain, Fill, MeshParams, PeriodicEdge2, SheetChainExtras,
+};
 use crate::meshing::physics_size::PhysicsSizing;
 use crate::meshing::{wave_sizes_by_region, MeshPlan, Mesher, Sizing};
 use geom::complex::{EdgeGeom, FaceGeom};
@@ -829,6 +832,44 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
     // reference frame exists (`ref_frame.is_some()`, FR-31), order interior edges first in deterministic
     // geometric order so interior CDT topology is outer-box invariant; otherwise preserve natural `0..nedge`
     // order so coarse single-box benchmarks stay bit-identical.
+    use std::collections::BTreeMap;
+    let mut face_to_oe: BTreeMap<u32, u32> = BTreeMap::new();
+    for (fi, f) in cx.faces.iter().enumerate() {
+        if let FaceGeom::Lateral { edge, .. } = f.geom {
+            face_to_oe.insert(fi as u32, edge);
+        }
+    }
+    let pair_sets: Vec<(Vec<u32>, Vec<u32>, [f64; 2])> = ev
+        .periodic_pairs()
+        .iter()
+        .filter(|pp| {
+            pp.a.kind == EntityKind::Faces
+                && pp.b.kind == EntityKind::Faces
+                && (pp.translation[0].abs() > cx.tol || pp.translation[1].abs() > cx.tol)
+        })
+        .filter_map(|pp| {
+            let mut a_oes: Vec<u32> =
+                pp.a.ids
+                    .iter()
+                    .filter_map(|fi| face_to_oe.get(fi).copied())
+                    .collect();
+            let mut b_oes: Vec<u32> =
+                pp.b.ids
+                    .iter()
+                    .filter_map(|fi| face_to_oe.get(fi).copied())
+                    .collect();
+            a_oes.sort_unstable();
+            a_oes.dedup();
+            b_oes.sort_unstable();
+            b_oes.dedup();
+            (!a_oes.is_empty() && !b_oes.is_empty()).then_some((
+                a_oes,
+                b_oes,
+                [pp.translation[0], pp.translation[1]],
+            ))
+        })
+        .collect();
+
     let mut edge_order: Vec<usize> = (0..nedge).collect();
     if ref_frame.is_some() {
         edge_order.sort_by(|&a, &b| {
@@ -840,43 +881,188 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
     }
     let mut chains = Vec::with_capacity(nedge);
     let mut chain_owner = Vec::with_capacity(nedge);
-    for e in edge_order {
-        let ed = &ov.edges[e];
-        let eh = sz.ov_edge_h[e];
-        let mut t_pts = ov.discretize_edge(
-            e as u32,
-            DiscretizeOpts {
-                max_dev,
-                max_len: eh,
+    let mut periodic_edges: Vec<PeriodicEdge2> = Vec::new();
+    let mut ov_bb = Aabb::EMPTY;
+    for r in &ov.regions {
+        ov_bb = ov_bb.union(&r.bbox);
+    }
+
+    if pair_sets.is_empty() {
+        for e in edge_order {
+            let ed = &ov.edges[e];
+            let eh = sz.ov_edge_h[e];
+            let mut t_pts = ov.discretize_edge(
+                e as u32,
+                DiscretizeOpts {
+                    max_dev,
+                    max_len: eh,
+                },
+            );
+            let curve = &ov.curves[ed.curve as usize];
+            let mut k = 0;
+            while k + 1 < t_pts.len() && t_pts.len() < 20_000 {
+                let (ta, pa) = (t_pts[k].0, [t_pts[k].1[0], t_pts[k].1[1]]);
+                let (tb, pb) = (t_pts[k + 1].0, [t_pts[k + 1].1[0], t_pts[k + 1].1[1]]);
+                let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+                let want = local_h_2d(mid).min(eh);
+                if dist2(pa, pb) > 1.25 * want {
+                    let tm = 0.5 * (ta + tb);
+                    let pm = curve.eval(tm);
+                    t_pts.insert(k + 1, (tm, [pm[0], pm[1], 0.0]));
+                } else {
+                    k += 1;
+                }
+            }
+            let mut pts: Vec<V2> = t_pts.into_iter().map(|(_, p)| [p[0], p[1]]).collect();
+            let last = pts.len() - 1;
+            let v0p = ov.vertices[ed.v0 as usize].p;
+            let v1p = ov.vertices[ed.v1 as usize].p;
+            pts[0] = [v0p[0], v0p[1]];
+            pts[last] = [v1p[0], v1p[1]];
+            chains.push(Chain {
+                pts,
+                label: (e + 1) as i32,
+                part: e,
+            });
+            chain_owner.push(sz.edge_sheet_owner[e]);
+        }
+    } else {
+        let ov_extent = (ov_bb.hi[0] - ov_bb.lo[0])
+            .hypot(ov_bb.hi[1] - ov_bb.lo[1])
+            .max(f64::MIN_POSITIVE);
+        let mut edge_h: Vec<Option<f64>> = sz.ov_edge_h.iter().map(|&h| Some(h)).collect();
+        let mut sync = synchronize_periodic_chains_2d(
+            ov,
+            PeriodicFrame2d {
+                vert_to2: |p| [p[0], p[1]],
+                curve_to2: |_, p| [p[0], p[1]],
+                from2: |_, q| q,
             },
+            &pair_sets,
+            &mut edge_h,
+            max_dev,
+            ov_extent,
         );
-        let curve = &ov.curves[ed.curve as usize];
-        let mut k = 0;
-        while k + 1 < t_pts.len() && t_pts.len() < 20_000 {
-            let (ta, pa) = (t_pts[k].0, [t_pts[k].1[0], t_pts[k].1[1]]);
-            let (tb, pb) = (t_pts[k + 1].0, [t_pts[k + 1].1[0], t_pts[k + 1].1[1]]);
-            let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
-            let want = local_h_2d(mid).min(eh);
-            if dist2(pa, pb) > 1.25 * want {
-                let tm = 0.5 * (ta + tb);
-                let pm = curve.eval(tm);
-                t_pts.insert(k + 1, (tm, [pm[0], pm[1], 0.0]));
-            } else {
-                k += 1;
+        let mut children_of: Vec<Vec<(usize, [f64; 2])>> = vec![Vec::new(); nedge];
+        for (dst_e, opt) in sync.periodic_copy.iter().enumerate() {
+            if let Some((root_e, sh)) = *opt {
+                children_of[root_e].push((dst_e, sh));
             }
         }
-        let mut pts: Vec<V2> = t_pts.into_iter().map(|(_, p)| [p[0], p[1]]).collect();
-        let last = pts.len() - 1;
-        let v0p = ov.vertices[ed.v0 as usize].p;
-        let v1p = ov.vertices[ed.v1 as usize].p;
-        pts[0] = [v0p[0], v0p[1]];
-        pts[last] = [v1p[0], v1p[1]];
-        chains.push(Chain {
-            pts,
-            label: (e + 1) as i32,
-            part: e,
-        });
-        chain_owner.push(sz.edge_sheet_owner[e]);
+        // Refine root / non-child edges against `local_h_2d` evaluated symmetrically over all periodic twins.
+        for e in 0..nedge {
+            if sync.periodic_copy[e].is_some() {
+                continue;
+            }
+            let Some(mut pts) = sync.chains[e].take() else {
+                continue;
+            };
+            let eh_base = edge_h[e].unwrap_or(sz.ov_edge_h[e]);
+            let mut k = 0usize;
+            while k + 1 < pts.len() && pts.len() < 20_000 {
+                let (pa, pb) = (pts[k], pts[k + 1]);
+                let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+                let mut want = local_h_2d(mid).min(eh_base);
+                for &(dst_e, sh) in &children_of[e] {
+                    want = want
+                        .min(local_h_2d([mid[0] + sh[0], mid[1] + sh[1]]).min(sz.ov_edge_h[dst_e]));
+                }
+                if dist2(pa, pb) > 1.25 * want {
+                    let seg_len = dist2(pa, pb);
+                    let mut q = ov.project_edge(e as u32, mid);
+                    if !q[0].is_finite()
+                        || !q[1].is_finite()
+                        || dist2(q, pa) <= 1e-12 * seg_len
+                        || dist2(q, pb) <= 1e-12 * seg_len
+                        || dist2(q, mid) > 0.5 * seg_len
+                    {
+                        q = mid;
+                    }
+                    pts.insert(k + 1, q);
+                } else {
+                    k += 1;
+                }
+            }
+            if pts.len() >= 2 && children_of[e].is_empty() {
+                let ed = &ov.edges[e];
+                let v0p = ov.vertices[ed.v0 as usize].p;
+                let v1p = ov.vertices[ed.v1 as usize].p;
+                let last = pts.len() - 1;
+                pts[0] = [v0p[0], v0p[1]];
+                pts[last] = [v1p[0], v1p[1]];
+            }
+            sync.chains[e] = Some(pts);
+        }
+        // Copy refined canonical root chains onto all image edges modulo exact shift.
+        for (dst_e, opt) in sync.periodic_copy.iter().enumerate() {
+            if let Some((root_e, sh)) = *opt {
+                if let Some(root_pts) = sync.chains[root_e].as_ref() {
+                    let mut dst_pts: Vec<V2> = root_pts
+                        .iter()
+                        .map(|p| [p[0] + sh[0], p[1] + sh[1]])
+                        .collect();
+                    let ed = &ov.edges[dst_e];
+                    let v0p = [
+                        ov.vertices[ed.v0 as usize].p[0],
+                        ov.vertices[ed.v0 as usize].p[1],
+                    ];
+                    let v1p = [
+                        ov.vertices[ed.v1 as usize].p[0],
+                        ov.vertices[ed.v1 as usize].p[1],
+                    ];
+                    if dst_pts.len() >= 2
+                        && dist2(dst_pts[0], v1p) + dist2(*dst_pts.last().unwrap(), v0p)
+                            < dist2(dst_pts[0], v0p) + dist2(*dst_pts.last().unwrap(), v1p)
+                    {
+                        dst_pts.reverse();
+                    }
+                    sync.chains[dst_e] = Some(dst_pts);
+                }
+            }
+        }
+        for e in edge_order {
+            if let Some(pts) = sync.chains[e].take() {
+                chains.push(Chain {
+                    pts,
+                    label: (e + 1) as i32,
+                    part: e,
+                });
+                chain_owner.push(sz.edge_sheet_owner[e]);
+            }
+        }
+        let mut seen_pe = std::collections::BTreeSet::new();
+        for (dst_e, opt) in sync.periodic_copy.iter().enumerate() {
+            if let Some((src_e, shift)) = *opt {
+                if seen_pe.insert((src_e, dst_e)) {
+                    periodic_edges.push(PeriodicEdge2 {
+                        src_part: src_e,
+                        dst_part: dst_e,
+                        shift,
+                    });
+                }
+            }
+        }
+        // Also wire asymmetric multi-segment periodic pairs so `G7-2` Ruppert mirroring checks all overlaps.
+        for (a_oes, b_oes, shift) in &pair_sets {
+            let has_asym = a_oes.iter().chain(b_oes.iter()).any(|&e| {
+                sync.periodic_copy
+                    .get(e as usize)
+                    .is_some_and(|x| x.is_none())
+            });
+            if has_asym {
+                for &ea in a_oes {
+                    for &eb in b_oes {
+                        if ea != eb && seen_pe.insert((ea as usize, eb as usize)) {
+                            periodic_edges.push(PeriodicEdge2 {
+                                src_part: ea as usize,
+                                dst_part: eb as usize,
+                                shift: *shift,
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Snap fill lattice origins to an origin-anchored grid `(k * h, 2 * m * dy)` when `ref_frame.is_some()`
@@ -956,11 +1142,6 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
                 });
             }
         }
-    }
-
-    let mut ov_bb = Aabb::EMPTY;
-    for r in &ov.regions {
-        ov_bb = ov_bb.union(&r.bbox);
     }
 
     let corner_h_min = corners_ref
@@ -1048,7 +1229,7 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
             max_steiner_multiplier: plan.opts.max_steiner_multiplier,
             strict_mesh: plan.opts.strict_mesh,
             max_cells: max_cells_2d,
-            periodic_edges: Vec::new(),
+            periodic_edges,
             sheet_labels: HashSet::new(),
         },
         &domain_at,

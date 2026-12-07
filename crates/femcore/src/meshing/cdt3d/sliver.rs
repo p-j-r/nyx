@@ -1662,6 +1662,7 @@ pub(super) fn eliminate_slivers(
     tet_tag: &mut Vec<u32>,
     plc_face_map: &mut BTreeMap<[u32; 3], PlcTri3>,
     shifted_creases: &[PlcCrease3],
+    periodic_face_ids: &BTreeSet<u32>,
     n_in: usize,
     opts: &Cdt3dOptions,
     steiner_seg: usize,
@@ -1680,8 +1681,9 @@ pub(super) fn eliminate_slivers(
         crease_edges.insert(ek);
     }
     let mut blocked_verts: BTreeSet<u32> = (0..((4 + n_in) as u32)).collect();
-    for fk in &blocked_faces {
+    for (fk, tri) in plc_face_map.iter() {
         blocked_verts.extend(fk.iter().copied());
+        let is_periodic_face = periodic_face_ids.contains(&tri.face_id);
         for ek in [
             sorted_edge(fk[0], fk[1]),
             sorted_edge(fk[1], fk[2]),
@@ -1689,6 +1691,9 @@ pub(super) fn eliminate_slivers(
         ] {
             blocked_edges.insert(ek);
             edge_plc_faces.entry(ek).or_default().push(*fk);
+            if is_periodic_face {
+                crease_edges.insert(ek);
+            }
         }
     }
     for &[a, b] in &blocked_edges {

@@ -761,14 +761,12 @@ fn mesh_3d_physical_interior(
     };
     let _ = eff_sz_opt;
 
-    // F2.2: Dispatch watertight non-periodic `TaggedPlc` solids through pure-Rust `cdt3d` ->
-    // `Work3::from_tagged_mesh` -> `Complex3Oracle` -> `curve3` (with diagnostic fallback on error).
+    // F2.2 / M5: Dispatch watertight `TaggedPlc` solids (including periodic-orbit models) through
+    // pure-Rust `cdt3d` -> `Work3::from_tagged_mesh` -> `Complex3Oracle` -> `curve3` (with diagnostic fallback on error).
     let mut cdt_fallback_warning: Option<String> = None;
     let cdt_outcome = ev
         .tagged_plc()
-        .filter(|plc| {
-            !plc.tris.is_empty() && ev.periodic_pairs().is_empty() && plc.watertight_check().is_ok()
-        })
+        .filter(|plc| !plc.tris.is_empty() && plc.watertight_check().is_ok())
         .map(|plc| {
             try_mesh_3d_via_cdt_raw(&ev, &labels, plc, plan, waves, &want, &skip, use_structured)
         });

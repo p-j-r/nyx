@@ -16,6 +16,7 @@ pub(super) struct Tet {
     pub alive: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Delaunay3 {
     pub pts: Vec<[f64; 3]>,
     pub tets: Vec<Tet>,

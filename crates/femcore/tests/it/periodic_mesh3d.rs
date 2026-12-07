@@ -586,3 +586,625 @@ fn g7_2_2d_and_swept_3d_periodic_mirror_asymmetric_ruppert_splits() {
         [pitch, 0.0, 0.0],
     );
 }
+
+fn assert_periodic_congruence_full(
+    g: &MeshedGeom,
+    src_sel: &str,
+    dst_sel: &str,
+    expected_shift: [f64; 3],
+    check_curved_edges: bool,
+) {
+    use femcore::periodic::match_vertices_for_eval;
+
+    let m = &g.mesh;
+    let source = g.select(src_sel).unwrap();
+    let dest = g.select(dst_sel).unwrap();
+    assert!(
+        !source.is_empty() && !dest.is_empty(),
+        "empty periodic selector: src='{src_sel}' ({}) dst='{dst_sel}' ({})",
+        source.len(),
+        dest.len()
+    );
+
+    let (lo, hi) = m.bbox();
+    let extent = (0..3)
+        .map(|k| hi[k] - lo[k])
+        .fold(0.0f64, f64::max)
+        .max(1e-300);
+
+    let per = Periodic {
+        source: source.clone(),
+        dest: dest.clone(),
+        phase: 0.0,
+    };
+    let matched = match_vertices_for_eval(m, &per, &g.eval, &g.labels)
+        .expect("match_vertices_for_eval must succeed");
+    for k in 0..3 {
+        assert!(
+            (matched.shift[k] - expected_shift[k]).abs() <= 1e-12 * extent,
+            "shift mismatch on axis {k}: got {:?}, expected {:?}",
+            matched.shift,
+            expected_shift
+        );
+    }
+
+    let mut max_drift = 0.0f64;
+    for (&sv, &dv) in &matched.map {
+        let ps = pt(m, sv);
+        let pd = pt(m, dv);
+        let drift = ((pd[0] - (ps[0] + expected_shift[0])).powi(2)
+            + (pd[1] - (ps[1] + expected_shift[1])).powi(2)
+            + (pd[2] - (ps[2] + expected_shift[2])).powi(2))
+        .sqrt();
+        max_drift = max_drift.max(drift);
+    }
+    assert!(
+        max_drift < 1e-12 * extent,
+        "periodic vertex drift {max_drift:.3e} >= 1e-12 * extent ({:.3e})",
+        1e-12 * extent
+    );
+
+    let mut all_cell_faces: BTreeSet<[u32; 3]> = BTreeSet::new();
+    for ci in 0..m.n_cells() {
+        let v = m.cell(ci);
+        assert!(
+            geom::predicates::orient3d(pt(m, v[0]), pt(m, v[1]), pt(m, v[2]), pt(m, v[3])) != 0.0,
+            "degenerate tet {ci}"
+        );
+        for f in [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]] {
+            all_cell_faces.insert(sorted3([v[f[0]], v[f[1]], v[f[2]]]));
+        }
+    }
+
+    let dst_facets: BTreeSet<[u32; 3]> = (0..m.n_facets())
+        .filter(|&f| dest.contains(&m.facet_labels[f]))
+        .map(|f| {
+            let v = m.facet(f);
+            sorted3([v[0], v[1], v[2]])
+        })
+        .collect();
+    assert_eq!(
+        matched.src_facets.len(),
+        dst_facets.len(),
+        "source/dest periodic triangle counts differ: {} vs {}",
+        matched.src_facets.len(),
+        dst_facets.len()
+    );
+
+    let en_map: std::collections::BTreeMap<[u32; 2], [f64; 3]> =
+        m.edge_node_list().into_iter().collect();
+    for &fc in &matched.src_facets {
+        let v = m.facet(fc);
+        let vs = [v[0], v[1], v[2]];
+        let vt = [
+            matched.map[&vs[0]],
+            matched.map[&vs[1]],
+            matched.map[&vs[2]],
+        ];
+        for (i, j) in [(0, 1), (1, 2), (0, 2)] {
+            let src_ek = [vs[i].min(vs[j]), vs[i].max(vs[j])];
+            let dst_ek = [vt[i].min(vt[j]), vt[i].max(vt[j])];
+            assert!(
+                m.edges().binary_search(&(dst_ek[0], dst_ek[1])).is_ok(),
+                "mapped edge {dst_ek:?} missing on destination"
+            );
+            if check_curved_edges {
+                match (en_map.get(&src_ek), en_map.get(&dst_ek)) {
+                    (Some(qs), Some(qd)) => {
+                        let d = ((qd[0] - (qs[0] + expected_shift[0])).powi(2)
+                            + (qd[1] - (qs[1] + expected_shift[1])).powi(2)
+                            + (qd[2] - (qs[2] + expected_shift[2])).powi(2))
+                        .sqrt();
+                        assert!(
+                            d < 1e-11 * extent,
+                            "curved edge node drift {d:.3e} on {src_ek:?}->{dst_ek:?}"
+                        );
+                    }
+                    (None, None) => {}
+                    (s, d) => panic!(
+                        "curved edge parity mismatch between {src_ek:?} ({s:?}) and {dst_ek:?} ({d:?})"
+                    ),
+                }
+            }
+        }
+        let tri_key = sorted3(vt);
+        assert!(dst_facets.contains(&tri_key));
+        assert!(all_cell_faces.contains(&tri_key));
+    }
+}
+
+fn verify_cell_mesh_parity(g: &MeshedGeom) {
+    let cm = match g.cells.as_ref().expect("MeshedGeom::cells populated") {
+        femcore::mesh::Mesh::D3(c) => c,
+        _ => panic!("expected 3D CellMesh"),
+    };
+    assert_eq!(cm.n_cells(), g.mesh.n_cells());
+    assert_eq!(cm.label, g.mesh.cell_labels);
+    assert_eq!(cm.facet_label, g.mesh.facet_labels);
+    for c in 0..cm.n_cells() {
+        let cv = cm.cell(c);
+        assert!(
+            geom::predicates::orient3d(
+                cm.points[cv[0] as usize],
+                cm.points[cv[1] as usize],
+                cm.points[cv[2] as usize],
+                cm.points[cv[3] as usize],
+            ) < 0.0,
+            "negative or zero tet volume at cell {c}"
+        );
+    }
+}
+
+fn cdt3d_periodic_1d_model(pitch: f64) -> geom::model::FeatureList {
+    let mut m = Model::new_3d();
+    let host = m.box_("host", (-0.5, 0.0, -0.5), (0.5, pitch, 0.5));
+    let plane = m.box_(
+        "splitter",
+        (-0.6, 0.45 * pitch, -0.6),
+        (0.6, 0.55 * pitch, 0.6),
+    );
+    let split = m.split("cell_split", host, plane);
+    m.overlay(&[("Cell", split)]);
+    m.periodic(
+        "py",
+        Selector::parse("outer & plane(y = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(y = {pitch:e})")).unwrap(),
+        (0.0, pitch, 0.0),
+    );
+    m.list
+}
+
+fn cdt3d_periodic_2d_rect_curved_model(px: f64, py: f64) -> geom::model::FeatureList {
+    let mut m = Model::new_3d();
+    let host = m.box_("host", (0.0, 0.0, -0.45), (px, py, 0.45));
+    let hole_cyl = m.cylinder_along(
+        "cyl",
+        geom::model::Axis::Z,
+        (0.5 * px, 0.5 * py, -0.45),
+        0.22 * px.min(py),
+        0.90,
+    );
+    let mid_bar = m.box_("bar", (-0.1, 0.0, -0.45), (px + 0.1, py, 0.0));
+    let spl = m.split("split_cell", host, mid_bar);
+    m.overlay(&[("Host", spl), ("Core", hole_cyl)]);
+    m.periodic(
+        "px",
+        Selector::parse("outer & plane(x = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(x = {px:e})")).unwrap(),
+        (px, 0.0, 0.0),
+    );
+    m.periodic(
+        "py",
+        Selector::parse("outer & plane(y = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(y = {py:e})")).unwrap(),
+        (0.0, py, 0.0),
+    );
+    m.list
+}
+
+fn cdt3d_periodic_2d_oblique_model() -> (geom::model::FeatureList, [f64; 3], [f64; 3]) {
+    let ax = 1.0;
+    let bx = 0.35;
+    let bz = 0.85;
+    let ly = 0.8;
+    let mut m = Model::new_3d();
+    let prof = m.polygon(
+        "obl_prof",
+        &[(0.0, 0.0), (ax, 0.0), (ax + bx, bz), (bx, bz)],
+    );
+    let body = m.extrude("cell", prof, 0.0, ly);
+    let sp = m.box_("sp", (-0.5, 0.70, -0.5), (2.0, ly + 0.2, bz + 0.5));
+    let spl = m.split("obl_split", body, sp);
+    let core = m.sphere("core", (0.5 * (ax + bx), 0.32, 0.5 * bz), 0.20);
+    m.overlay(&[("Matrix", spl), ("Core", core)]);
+    m.periodic(
+        "p_left_right",
+        Selector::parse(&format!("outer & plane([-{bz:e}, 0, {bx:e}], 0)")).unwrap(),
+        Selector::parse(&format!(
+            "outer & plane([-{bz:e}, 0, {bx:e}], {:e})",
+            -bz * ax
+        ))
+        .unwrap(),
+        (ax, 0.0, 0.0),
+    );
+    m.periodic(
+        "p_bot_top",
+        Selector::parse("outer & plane(z = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(z = {bz:e})")).unwrap(),
+        (bx, 0.0, bz),
+    );
+    (m.list, [ax, 0.0, 0.0], [bx, 0.0, bz])
+}
+
+fn cdt3d_periodic_hex_model() -> (geom::model::FeatureList, Vec<(String, String, [f64; 3])>) {
+    let r = 1.0;
+    let pts: Vec<(f64, f64)> = (0..6)
+        .map(|k| {
+            let th = (k as f64) * std::f64::consts::PI / 3.0;
+            (r * th.cos(), r * th.sin())
+        })
+        .collect();
+    let mut m = Model::new_3d();
+    let prof = m.polygon("hex_prof", &pts);
+    let body = m.extrude("hex", prof, 0.0, 0.7);
+    let sp = m.box_("split", (-1.5, 0.35, -1.5), (1.5, 0.75, 1.5));
+    let spl = m.split("hex_split", body, sp);
+    m.overlay(&[("Hex", spl)]);
+
+    let apothem = r * 3.0_f64.sqrt() * 0.5;
+    let pitch = 2.0 * apothem;
+    let mut pairs = Vec::new();
+    for k in 0..3usize {
+        let th = ((k as f64) + 0.5) * std::f64::consts::PI / 3.0;
+        let nx = th.cos();
+        let nz = th.sin();
+        let shift = [pitch * nx, 0.0, pitch * nz];
+        let src = format!("outer & plane([{nx:e}, 0, {nz:e}], {:e})", -apothem);
+        let dst = format!("outer & plane([{nx:e}, 0, {nz:e}], {:e})", apothem);
+        m.periodic(
+            &format!("phex_{k}"),
+            Selector::parse(&src).unwrap(),
+            Selector::parse(&dst).unwrap(),
+            (shift[0], shift[1], shift[2]),
+        );
+        pairs.push((src, dst, shift));
+    }
+    (m.list, pairs)
+}
+
+fn cdt3d_periodic_3d_bravais_model() -> geom::model::FeatureList {
+    let mut m = Model::new_3d();
+    let host = m.box_("host", (0.0, 0.0, 0.0), (1.0, 1.1, 0.9));
+    let sp = m.box_("sp", (-0.1, -0.1, 0.78), (1.1, 1.2, 1.0));
+    let spl = m.split("bravais_split", host, sp);
+    let core = m.sphere("core", (0.5, 0.55, 0.40), 0.22);
+    m.overlay(&[("Host", spl), ("Core", core)]);
+    m.periodic(
+        "px",
+        Selector::parse("outer & plane(x = 0)").unwrap(),
+        Selector::parse("outer & plane(x = 1)").unwrap(),
+        (1.0, 0.0, 0.0),
+    );
+    m.periodic(
+        "py",
+        Selector::parse("outer & plane(y = 0)").unwrap(),
+        Selector::parse("outer & plane(y = 1.1)").unwrap(),
+        (0.0, 1.1, 0.0),
+    );
+    m.periodic(
+        "pz",
+        Selector::parse("outer & plane(z = 0)").unwrap(),
+        Selector::parse("outer & plane(z = 0.9)").unwrap(),
+        (0.0, 0.0, 0.9),
+    );
+    m.list
+}
+
+#[test]
+fn m5_cdt3d_1d_2d_oblique_hex_and_3d_bravais_congruence() {
+    use femcore::meshing::request::{mesh_request, MeshRequest, MesherRequest};
+
+    let req_simple = |h: f64, curved: bool| MeshRequest {
+        h,
+        curved,
+        mesher: MesherRequest::Simple,
+        ..MeshRequest::default()
+    };
+    let req_adaptive = |h: f64, curved: bool| MeshRequest {
+        h,
+        curved,
+        mesher: MesherRequest::Adaptive {
+            scale: 0.7,
+            grade: 0.4,
+            max_cells: None,
+        },
+        ..MeshRequest::default()
+    };
+
+    let l1 = cdt3d_periodic_1d_model(0.9);
+    for req in [req_simple(0.32, false), req_adaptive(0.35, false)] {
+        let (g, rep) = mesh_request(&l1, &req).unwrap();
+        assert_eq!(rep.mesher_used.as_deref(), Some("cdt3d"));
+        assert_eq!(rep.fallback_reason, None, "unexpected cdt3d fallback");
+        assert_periodic_congruence_full(
+            &g,
+            "outer & plane(y = 0)",
+            "outer & plane(y = 0.9)",
+            [0.0, 0.9, 0.0],
+            false,
+        );
+        verify_cell_mesh_parity(&g);
+    }
+
+    let l2 = cdt3d_periodic_2d_rect_curved_model(1.0, 1.2);
+    for req in [req_simple(0.28, true), req_adaptive(0.30, true)] {
+        let (g, rep) = mesh_request(&l2, &req).unwrap();
+        assert_eq!(rep.mesher_used.as_deref(), Some("cdt3d"));
+        assert_eq!(rep.fallback_reason, None);
+        assert!(
+            g.mesh.has_curved(),
+            "expected curved edges on periodic cylinder"
+        );
+        assert_periodic_congruence_full(
+            &g,
+            "outer & plane(x = 0)",
+            "outer & plane(x = 1)",
+            [1.0, 0.0, 0.0],
+            true,
+        );
+        assert_periodic_congruence_full(
+            &g,
+            "outer & plane(y = 0)",
+            "outer & plane(y = 1.2)",
+            [0.0, 1.2, 0.0],
+            true,
+        );
+        verify_cell_mesh_parity(&g);
+    }
+
+    let (l_obl, sh_a, sh_b) = cdt3d_periodic_2d_oblique_model();
+    let (g_obl, rep_obl) = mesh_request(&l_obl, &req_simple(0.25, true)).unwrap();
+    assert_eq!(rep_obl.mesher_used.as_deref(), Some("cdt3d"));
+    assert_eq!(rep_obl.fallback_reason, None);
+    let bz = sh_b[2];
+    let bx = sh_b[0];
+    let ax = sh_a[0];
+    assert_periodic_congruence_full(
+        &g_obl,
+        &format!("outer & plane([-{bz:e}, 0, {bx:e}], 0)"),
+        &format!("outer & plane([-{bz:e}, 0, {bx:e}], {:e})", -bz * ax),
+        sh_a,
+        true,
+    );
+    assert_periodic_congruence_full(
+        &g_obl,
+        "outer & plane(z = 0)",
+        &format!("outer & plane(z = {bz:e})"),
+        sh_b,
+        true,
+    );
+    verify_cell_mesh_parity(&g_obl);
+
+    let (l_hex, hex_pairs) = cdt3d_periodic_hex_model();
+    let (g_hex, rep_hex) = mesh_request(&l_hex, &req_simple(0.40, false)).unwrap();
+    assert_eq!(rep_hex.mesher_used.as_deref(), Some("cdt3d"));
+    assert_eq!(rep_hex.fallback_reason, None);
+    for (src, dst, sh) in &hex_pairs {
+        assert_periodic_congruence_full(&g_hex, src, dst, *sh, false);
+    }
+    verify_cell_mesh_parity(&g_hex);
+
+    let l3 = cdt3d_periodic_3d_bravais_model();
+    for req in [req_simple(0.24, true), req_adaptive(0.26, true)] {
+        let (g3, rep3) = mesh_request(&l3, &req).unwrap();
+        assert_eq!(rep3.mesher_used.as_deref(), Some("cdt3d"));
+        assert_eq!(rep3.fallback_reason, None);
+        assert!(g3.mesh.has_curved(), "expected curved internal sphere");
+        assert_periodic_congruence_full(
+            &g3,
+            "outer & plane(x = 0)",
+            "outer & plane(x = 1)",
+            [1.0, 0.0, 0.0],
+            true,
+        );
+        assert_periodic_congruence_full(
+            &g3,
+            "outer & plane(y = 0)",
+            "outer & plane(y = 1.1)",
+            [0.0, 1.1, 0.0],
+            true,
+        );
+        assert_periodic_congruence_full(
+            &g3,
+            "outer & plane(z = 0)",
+            "outer & plane(z = 0.9)",
+            [0.0, 0.0, 0.9],
+            true,
+        );
+        verify_cell_mesh_parity(&g3);
+    }
+}
+
+#[test]
+fn m5_cdt3d_periodic_zero_ulp_1_vs_4_threads() {
+    use femcore::meshing::request::{mesh_request, MeshRequest, MesherRequest};
+
+    let append_mesh_bits = |buf: &mut Vec<u8>, m: &SimplexMesh| {
+        buf.extend_from_slice(&(m.n_points() as u64).to_le_bytes());
+        buf.extend_from_slice(&(m.n_cells() as u64).to_le_bytes());
+        buf.extend_from_slice(&(m.n_facets() as u64).to_le_bytes());
+        for &p in &m.points {
+            buf.extend_from_slice(&p.to_bits().to_le_bytes());
+        }
+        for &c in &m.cells {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+        for &l in &m.cell_labels {
+            buf.extend_from_slice(&l.to_le_bytes());
+        }
+        for &f in &m.facets {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        for &fl in &m.facet_labels {
+            buf.extend_from_slice(&fl.to_le_bytes());
+        }
+        for (ek, q) in m.edge_node_list() {
+            buf.extend_from_slice(&ek[0].to_le_bytes());
+            buf.extend_from_slice(&ek[1].to_le_bytes());
+            for x in q {
+                buf.extend_from_slice(&x.to_bits().to_le_bytes());
+            }
+        }
+    };
+
+    if let Ok(out_path) = std::env::var("NYX_M5_CDT3D_OUT") {
+        let mut buf = Vec::new();
+        let (l_obl, _, _) = cdt3d_periodic_2d_oblique_model();
+        let (g_obl, rep_obl) = mesh_request(
+            &l_obl,
+            &MeshRequest {
+                h: 0.25,
+                curved: true,
+                mesher: MesherRequest::Simple,
+                ..MeshRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_obl.mesher_used.as_deref(), Some("cdt3d"));
+        append_mesh_bits(&mut buf, &g_obl.mesh);
+
+        let l3 = cdt3d_periodic_3d_bravais_model();
+        let (g3, rep3) = mesh_request(
+            &l3,
+            &MeshRequest {
+                h: 0.26,
+                curved: true,
+                mesher: MesherRequest::Adaptive {
+                    scale: 0.7,
+                    grade: 0.4,
+                    max_cells: None,
+                },
+                ..MeshRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep3.mesher_used.as_deref(), Some("cdt3d"));
+        append_mesh_bits(&mut buf, &g3.mesh);
+        std::fs::write(out_path, buf).unwrap();
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let run_with_threads = |nt: &str| -> Vec<u8> {
+        let out_file =
+            std::env::temp_dir().join(format!("nyx-m5-cdt3d-det-{}-t{nt}.bin", std::process::id()));
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "periodic_mesh3d::m5_cdt3d_periodic_zero_ulp_1_vs_4_threads",
+                "--nocapture",
+            ])
+            .env("NYX_THREADS", nt)
+            .env("NYX_M5_CDT3D_OUT", &out_file)
+            .status()
+            .unwrap();
+        assert!(status.success(), "child process NYX_THREADS={nt} failed");
+        let bytes = std::fs::read(&out_file).unwrap();
+        let _ = std::fs::remove_file(&out_file);
+        bytes
+    };
+
+    let b1 = run_with_threads("1");
+    let b4 = run_with_threads("4");
+    assert!(!b1.is_empty());
+    assert_eq!(
+        b1, b4,
+        "periodic cdt3d must be 0-ULP identical across NYX_THREADS=1 and 4"
+    );
+}
+
+#[test]
+fn m5_periodic_sheet3d_metasurface_z_coarsen_and_nanoscale() {
+    use femcore::meshing::request::{mesh_request, MeshRequest, MesherRequest};
+
+    let px = 4.0e-6;
+    let py = 4.0e-6;
+    let mut m = Model::new_3d();
+    let sub = m.box_("sub", (0.0, 0.0, -3.5e-6), (px, py, 0.0));
+    let vac = m.box_("vac", (0.0, 0.0, 0.0), (px, py, 3.5e-6));
+    let disk = m.circle("patch_disk", (0.42 * px, 0.55 * py), 0.75e-6);
+    m.sheet("meta_patch", disk, 0.0);
+    m.overlay(&[("substrate", sub), ("vacuum", vac)]);
+    m.size(
+        "fine_left",
+        Selector::parse("outer & plane(x = 0)").unwrap(),
+        Some(0.25e-6.into()),
+        None,
+        None,
+    );
+    m.periodic(
+        "px",
+        Selector::parse("outer & plane(x = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(x = {px:e})")).unwrap(),
+        (px, 0.0, 0.0),
+    );
+    m.periodic(
+        "py",
+        Selector::parse("outer & plane(y = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(y = {py:e})")).unwrap(),
+        (0.0, py, 0.0),
+    );
+    let req = MeshRequest {
+        h: 0.9e-6,
+        mesher: MesherRequest::Simple,
+        z_coarsen: true,
+        curved: true,
+        ..MeshRequest::default()
+    };
+    let (g, rep) = mesh_request(&m.list, &req).unwrap();
+    assert_eq!(rep.mesher_used.as_deref(), Some("sheet3d"));
+    assert_eq!(rep.fallback_reason, None);
+    assert!(
+        g.mesh.has_curved(),
+        "expected curved edges on periodic sheet3d disk"
+    );
+    assert_periodic_congruence_full(
+        &g,
+        "outer & plane(x = 0)",
+        &format!("outer & plane(x = {px:e})"),
+        [px, 0.0, 0.0],
+        true,
+    );
+    assert_periodic_congruence_full(
+        &g,
+        "outer & plane(y = 0)",
+        &format!("outer & plane(y = {py:e})"),
+        [0.0, py, 0.0],
+        true,
+    );
+    verify_cell_mesh_parity(&g);
+
+    let n_p = 80e-9;
+    let mut mn = Model::new_3d();
+    let sn = mn.box_("sub", (0.0, 0.0, -100e-9), (n_p, n_p, 0.0));
+    let vn = mn.box_("vac", (0.0, 0.0, 0.0), (n_p, n_p, 100e-9));
+    let rn = mn.rect("nano_strip", (20e-9, 25e-9), (60e-9, 55e-9));
+    mn.sheet("nano_sheet", rn, 0.0);
+    mn.overlay(&[("substrate", sn), ("vacuum", vn)]);
+    mn.periodic(
+        "px",
+        Selector::parse("outer & plane(x = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(x = {n_p:e})")).unwrap(),
+        (n_p, 0.0, 0.0),
+    );
+    mn.periodic(
+        "py",
+        Selector::parse("outer & plane(y = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(y = {n_p:e})")).unwrap(),
+        (0.0, n_p, 0.0),
+    );
+    let req_n = MeshRequest {
+        h: 22e-9,
+        mesher: MesherRequest::Simple,
+        z_coarsen: true,
+        ..MeshRequest::default()
+    };
+    let (gn, rep_n) = mesh_request(&mn.list, &req_n).unwrap();
+    assert_eq!(rep_n.mesher_used.as_deref(), Some("sheet3d"));
+    assert_eq!(rep_n.fallback_reason, None);
+    assert_periodic_congruence_full(
+        &gn,
+        "outer & plane(x = 0)",
+        &format!("outer & plane(x = {n_p:e})"),
+        [n_p, 0.0, 0.0],
+        false,
+    );
+    assert_periodic_congruence_full(
+        &gn,
+        "outer & plane(y = 0)",
+        &format!("outer & plane(y = {n_p:e})"),
+        [0.0, n_p, 0.0],
+        false,
+    );
+    verify_cell_mesh_parity(&gn);
+}

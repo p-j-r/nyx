@@ -33,7 +33,7 @@ use crate::meshing::{MeshPlan, Sizing};
 use geom::complex::{EdgeGeom, FaceGeom};
 use geom::eval::Evaluated;
 use geom::math::{cross3, dist2, dot3, sub3, V2, V3};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod bvh;
 mod post_enrich;
@@ -254,7 +254,6 @@ fn extrude_overlay_2d_inner(
 
     let z_ratio = plan.opts.z_growth_ratio.unwrap_or(1.35);
     let auto_stack_z_coarsen = !cx.has_sheets()
-        && ev.periodic_pairs().is_empty()
         && region_h
             .iter()
             .enumerate()
@@ -584,16 +583,23 @@ fn extrude_overlay_2d_inner(
         .collect();
 
     // Canonical Dompierre vertex ordering synchronized across 2D horizontal periodic boundary twins
-    // so vertical side-wall quad diagonals agree vertex-for-vertex on paired source/dest boundaries.
-    let dompierre_rank: Vec<usize> = {
+    // (transitive orbit BFS across all 1D/2D/oblique pairs) so vertical side-wall quad diagonals
+    // agree vertex-for-vertex across all paired source/dest boundaries and corner orbits.
+    let (dompierre_rank, periodic_wall_oes): (Vec<usize>, BTreeSet<u32>) = {
         let mut rank: Vec<usize> = (0..n2).collect();
+        let mut per_oes: BTreeSet<u32> = BTreeSet::new();
         let pairs = ev.periodic_pairs();
         if !pairs.is_empty() && n2 > 0 {
-            let mut face_to_oes: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut face_to_oes: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
             for (&(oe, _), &fi) in &lat_at {
                 face_to_oes.entry(fi as u32).or_default().push(oe);
             }
-            let mut oe_verts: HashMap<u32, Vec<u32>> = HashMap::new();
+            for (fi, f) in cx.faces.iter().enumerate() {
+                if let FaceGeom::Lateral { edge, .. } = f.geom {
+                    face_to_oes.entry(fi as u32).or_default().push(edge);
+                }
+            }
+            let mut oe_verts: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
             for &(a, b, oe) in &bnd_edges2 {
                 oe_verts.entry(oe).or_default().extend([a, b]);
             }
@@ -607,7 +613,7 @@ fn extrude_overlay_2d_inner(
             }
             let xy_ext = (bhi[0] - blo[0]).max(bhi[1] - blo[1]).max(1e-300);
             let tol2 = 1e-6 * xy_ext;
-            let cell2 = (4.0 * tol2).max(1e-12);
+            let cell2 = (4.0 * tol2).max(f64::MIN_POSITIVE);
             let clamp_coord = |v: f64| -> i64 {
                 let q = (v / cell2).floor();
                 if q.is_finite() {
@@ -617,7 +623,7 @@ fn extrude_overlay_2d_inner(
                 }
             };
             let gkey = |p: V2| -> (i64, i64) { (clamp_coord(p[0]), clamp_coord(p[1])) };
-            let mut direct_parent: Vec<Option<u32>> = vec![None; n2];
+            let mut adj: BTreeMap<u32, Vec<(u32, [f64; 2])>> = BTreeMap::new();
             for pp in pairs {
                 if pp.a.kind != geom::select::EntityKind::Faces
                     || pp.b.kind != geom::select::EntityKind::Faces
@@ -625,21 +631,23 @@ fn extrude_overlay_2d_inner(
                 {
                     continue;
                 }
-                let mut src_v = std::collections::BTreeSet::new();
+                let mut src_v = BTreeSet::new();
                 for &fi in &pp.a.ids {
                     if let Some(oes) = face_to_oes.get(&fi) {
-                        for oe in oes {
-                            if let Some(vs) = oe_verts.get(oe) {
+                        for &oe in oes {
+                            per_oes.insert(oe);
+                            if let Some(vs) = oe_verts.get(&oe) {
                                 src_v.extend(vs.iter().copied());
                             }
                         }
                     }
                 }
-                let mut dst_v = std::collections::BTreeSet::new();
+                let mut dst_v = BTreeSet::new();
                 for &fi in &pp.b.ids {
                     if let Some(oes) = face_to_oes.get(&fi) {
-                        for oe in oes {
-                            if let Some(vs) = oe_verts.get(oe) {
+                        for &oe in oes {
+                            per_oes.insert(oe);
+                            if let Some(vs) = oe_verts.get(&oe) {
                                 dst_v.extend(vs.iter().copied());
                             }
                         }
@@ -648,7 +656,7 @@ fn extrude_overlay_2d_inner(
                 if src_v.is_empty() || dst_v.is_empty() {
                     continue;
                 }
-                let mut grid: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
+                let mut grid: BTreeMap<(i64, i64), Vec<u32>> = BTreeMap::new();
                 for &sv in &src_v {
                     grid.entry(gkey(pt2(sv))).or_default().push(sv);
                 }
@@ -667,7 +675,9 @@ fn extrude_overlay_2d_inner(
                                         && (ps[1] - target[1]).abs() <= tol2
                                     {
                                         let d = dist2(ps, target);
-                                        if best.is_none_or(|(bd, _)| d < bd) {
+                                        if best
+                                            .is_none_or(|(bd, bv)| d < bd || (d == bd && sv < bv))
+                                        {
                                             best = Some((d, sv));
                                         }
                                     }
@@ -676,33 +686,60 @@ fn extrude_overlay_2d_inner(
                         }
                     }
                     if let Some((_, sv)) = best {
-                        direct_parent[dv as usize].get_or_insert(sv);
+                        if sv != dv {
+                            adj.entry(sv).or_default().push((dv, sh));
+                            adj.entry(dv).or_default().push((sv, [-sh[0], -sh[1]]));
+                        }
                     }
                 }
             }
-            let max_hops = pairs.len().min(6);
-            let mut order: Vec<(u32, u32)> = (0..n2 as u32)
-                .map(|v| {
-                    let mut cur = v;
-                    for _ in 0..max_hops {
-                        if let Some(pv) = direct_parent[cur as usize] {
-                            if pv == cur {
-                                break;
+            for list in adj.values_mut() {
+                list.sort_by_key(|&(nb, _)| nb);
+                list.dedup_by_key(|x| x.0);
+            }
+            let mut visited = vec![false; n2];
+            let mut orbit_root: Vec<u32> = (0..n2 as u32).collect();
+            for root in 0..n2 {
+                let r = root as u32;
+                if visited[root] || !adj.contains_key(&r) {
+                    continue;
+                }
+                visited[root] = true;
+                let mut comp = vec![r];
+                let mut q = VecDeque::from([(r, [0.0f64; 2])]);
+                while let Some((cur, sh_cur)) = q.pop_front() {
+                    if let Some(nbs) = adj.get(&cur) {
+                        for &(nb, step) in nbs {
+                            if !visited[nb as usize] {
+                                let sh_nb = [sh_cur[0] + step[0], sh_cur[1] + step[1]];
+                                let pr = pt2(r);
+                                let exp = [pr[0] + sh_nb[0], pr[1] + sh_nb[1]];
+                                if dist2(exp, pt2(nb)) <= 1e-4 * xy_ext {
+                                    visited[nb as usize] = true;
+                                    comp.push(nb);
+                                    q.push_back((nb, sh_nb));
+                                }
                             }
-                            cur = pv;
-                        } else {
-                            break;
                         }
                     }
-                    (cur, v)
-                })
+                }
+                if comp.len() >= 2 {
+                    comp.sort_unstable();
+                    let can = comp[0];
+                    for v in comp {
+                        orbit_root[v as usize] = can;
+                    }
+                }
+            }
+            let mut order: Vec<(u32, u32)> = (0..n2 as u32)
+                .map(|v| (orbit_root[v as usize], v))
                 .collect();
             order.sort_unstable();
             for (r, &(_, v)) in order.iter().enumerate() {
                 rank[v as usize] = r;
             }
         }
-        rank
+        (rank, per_oes)
     };
 
     if !use_z_coarsen {
@@ -1011,10 +1048,20 @@ fn extrude_overlay_2d_inner(
             }
         }
     }
+    let mut forbid_keep = vec![false; n2];
     for &(a, b, oe) in &bnd_edges2 {
-        if (0..st.layers.len()).any(|k| lat_at.contains_key(&(oe, k))) {
+        let in_lat = (0..st.layers.len()).any(|k| lat_at.contains_key(&(oe, k)));
+        let is_periodic_oe = periodic_wall_oes.contains(&oe);
+        if in_lat || is_periodic_oe {
             frozen_v[a as usize] = true;
             frozen_v[b as usize] = true;
+        }
+        if is_periodic_oe {
+            if dompierre_rank[a as usize] < dompierre_rank[b as usize] {
+                forbid_keep[b as usize] = true;
+            } else if dompierre_rank[b as usize] < dompierre_rank[a as usize] {
+                forbid_keep[a as usize] = true;
+            }
         }
     }
     let comp_of_cell: Vec<usize> = (0..ncell).map(|c| dsu_find(&mut dsu_parent, c)).collect();
@@ -1144,6 +1191,7 @@ fn extrude_overlay_2d_inner(
             &levels_2d[m],
             &pts2,
             &frozen_v,
+            &forbid_keep,
             &dompierre_rank,
             h_target,
             h_layer_max,

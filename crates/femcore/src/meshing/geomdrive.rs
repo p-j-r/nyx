@@ -437,7 +437,7 @@ pub(crate) fn synchronize_periodic_chains_2d(
     } = frame;
     let ne = cx.edges.len();
     let nv = cx.vertices.len();
-    let match_tol = 1e-4 * b_extent.max(1e-12);
+    let match_tol = 1e-4 * b_extent.max(f64::MIN_POSITIVE);
     let dist2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
 
     let orig_vert_pos: Vec<[f64; 2]> = cx.vertices.iter().map(|v| vert_to2(v.p)).collect();
@@ -1003,7 +1003,9 @@ pub fn mesh_geom_2d_with_skip(
     }
     let b_extent = {
         let b = ev.bounds();
-        (b.hi[0] - b.lo[0]).hypot(b.hi[2] - b.lo[2]).max(1e-12)
+        (b.hi[0] - b.lo[0])
+            .hypot(b.hi[2] - b.lo[2])
+            .max(f64::MIN_POSITIVE)
     };
     let pair_sets: Vec<(Vec<u32>, Vec<u32>, [f64; 2])> = ev
         .periodic_pairs()

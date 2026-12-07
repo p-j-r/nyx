@@ -483,3 +483,103 @@ fn bloch_bands_2d_photonic_crystal_k_path_detects_band_gap_and_ky_dispersion() {
         .insert("core".into(), MaterialAssign::Props([("eps_r".into(), 12.0), ("eps_r_im".into(), 0.01)].into()));
     assert!(Ems.spec_exports(&driven_lossy, None).iter().any(|l| l.role == "heat_source"));
 }
+
+#[test]
+fn cdt3d_periodic_box_bloch_and_cavity_dispersion_within_1e4() {
+    use femcore::meshing::request::{mesh_request, MeshRequest, MesherRequest};
+    use nyx_ems::{Problem as EmsProblem, Study as EmsStudy};
+
+    // Build a uniform dielectric (`n = 1.5`, `eps_r = 2.25`) periodic box routed through `plc3` -> `cdt3d`
+    // via an `Imprint`/`Split` interior plane across `z = 0.5 * Lz`.
+    let lx = 0.16e-6;
+    let ly = 0.36e-6;
+    let lz = 0.16e-6;
+    let n_diel = 1.5_f64;
+    let lambda0 = 1.55e-6;
+    let freq = C0 / lambda0;
+
+    let mut m = Model::new_3d();
+    let box_id = m.box_("box", (0.0, 0.0, 0.0), (lx, ly, lz));
+    let splitter = m.box_("sp", (-0.1e-6, -0.1e-6, 0.5 * lz), (lx + 0.1e-6, ly + 0.1e-6, lz + 0.1e-6));
+    let split = m.split("diel_split", box_id, splitter);
+    m.overlay(&[("Diel", split)]);
+    m.periodic(
+        "px",
+        Selector::parse("outer & plane(x = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(x = {lx:e})")).unwrap(),
+        (lx, 0.0, 0.0),
+    );
+    m.periodic(
+        "py",
+        Selector::parse("outer & plane(y = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(y = {ly:e})")).unwrap(),
+        (0.0, ly, 0.0),
+    );
+    m.periodic(
+        "pz",
+        Selector::parse("outer & plane(z = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(z = {lz:e})")).unwrap(),
+        (0.0, 0.0, lz),
+    );
+
+    let (g, rep) =
+        mesh_request(&m.list, &MeshRequest { h: 0.042e-6, mesher: MesherRequest::Simple, ..MeshRequest::default() })
+            .unwrap();
+    assert_eq!(rep.mesher_used.as_deref(), Some("cdt3d"));
+    assert_eq!(rep.fallback_reason, None, "cdt3d periodic box must not fall back");
+    assert!(!g.labels.domains.is_empty());
+
+    let per_x = Periodic {
+        source: g.select("outer & plane(x = 0)").unwrap(),
+        dest: g.select(&format!("outer & plane(x = {lx:e})")).unwrap(),
+        phase: 0.0,
+    };
+    let per_y = Periodic {
+        source: g.select("outer & plane(y = 0)").unwrap(),
+        dest: g.select(&format!("outer & plane(y = {ly:e})")).unwrap(),
+        phase: 0.0,
+    };
+    let per_z = Periodic {
+        source: g.select("outer & plane(z = 0)").unwrap(),
+        dest: g.select(&format!("outer & plane(z = {lz:e})")).unwrap(),
+        phase: 0.0,
+    };
+
+    // 1. Check `Study::Bloch` (BZ=1 & BZ=2) analytical index `n_B == 1.5` and `1.5 + lambda0 / L_y` to < 1e-4!
+    let mut pb1 = EmsProblem::new(EmsStudy::Bloch { freq, n_target: n_diel + 0.02, n_modes: 2, brillouin_zone: 1 }, 2);
+    for d in &g.labels.domains {
+        pb1.materials.set(d.id, "eps_r", n_diel * n_diel);
+    }
+    pb1.periodic = vec![per_x.clone(), per_y.clone(), per_z.clone()];
+    let rb1 = common::solve(&g.mesh, &pb1).unwrap();
+    let nb1 = rb1.solutions[0].eigenvalue.unwrap()[0];
+    let err_b1 = ((nb1 - n_diel) / n_diel).abs();
+    assert!(err_b1 < 1e-4, "cdt3d Bloch BZ=1 n_B={nb1:.8} vs {n_diel} (rel {err_b1:.2e})");
+
+    let mut pb2 = pb1.clone();
+    pb2.study = EmsStudy::Bloch { freq, n_target: n_diel + 0.02, n_modes: 2, brillouin_zone: 2 };
+    let rb2 = common::solve(&g.mesh, &pb2).unwrap();
+    let nb2 = rb2.solutions[0].eigenvalue.unwrap()[0];
+    let want_nb2 = n_diel + lambda0 / ly;
+    let err_b2 = ((nb2 - want_nb2) / want_nb2).abs();
+    assert!(err_b2 < 1e-4, "cdt3d Bloch BZ=2 n_B={nb2:.8} vs {want_nb2:.8} (rel {err_b2:.2e})");
+
+    // 2. Check `Study::Cavity` Floquet-Bloch empty/dielectric box fundamental dispersion `f = c * k_x / (2 * pi * n)`:
+    let theta_x = 0.30 * std::f64::consts::PI;
+    let f_exact = C0 * (theta_x / lx) / (2.0 * std::f64::consts::PI * n_diel);
+    let mut pc = EmsProblem::new(EmsStudy::Cavity { f_search: 0.9 * f_exact, n_modes: 4 }, 2);
+    for d in &g.labels.domains {
+        pc.materials.set(d.id, "eps_r", n_diel * n_diel);
+    }
+    pc.periodic = vec![Periodic { phase: theta_x, ..per_x }, per_y, per_z];
+    let rc = common::solve(&g.mesh, &pc).unwrap();
+    let f_fem = rc
+        .solutions
+        .iter()
+        .filter_map(|s| s.eigenvalue.map(|ev| ev[0]))
+        .filter(|f| *f > 0.5 * f_exact)
+        .min_by(|a, b| (a - f_exact).abs().total_cmp(&(b - f_exact).abs()))
+        .expect("cdt3d Floquet cavity eigenvalue");
+    let err_c = ((f_fem - f_exact) / f_exact).abs();
+    assert!(err_c < 1e-4, "cdt3d Floquet cavity f_fem={f_fem:.6e} vs exact {f_exact:.6e} (rel {err_c:.2e})");
+}

@@ -973,6 +973,9 @@ impl Domain3 for GeomDomain3<'_> {
     fn periodic_axes(&self) -> Vec<PeriodicAxis3> {
         self.periodic_axes.clone()
     }
+    fn periodic_pairs_3d(&self) -> Vec<(Vec<i32>, Vec<i32>, [f64; 3])> {
+        crate::meshing::curve3::periodic_pairs_from_eval(self.ev, self.labels)
+    }
 }
 
 /// The element size at which a chord of a surface with radius of curvature `r` stays within `max_dev` of it (the formula of the adaptive

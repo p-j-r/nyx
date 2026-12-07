@@ -23,6 +23,7 @@
 //!    interior vertex smoothing, and safe sliver-targeted splitting.
 
 mod delaunay;
+mod periodic;
 pub mod predicates;
 mod recovery;
 mod refine;
@@ -88,6 +89,17 @@ pub struct RegionSeed3 {
     pub region_id: u32,
 }
 
+/// Periodic translation pairing between two sets of PLC logical faces (`b = a + translation`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PeriodicFacePair3 {
+    /// Source logical `face_id`s (`PlcTri3::face_id`).
+    pub faces_a: Vec<u32>,
+    /// Destination logical `face_id`s (`faces_a` shifted by `translation`).
+    pub faces_b: Vec<u32>,
+    /// Exact Euclidean translation vector mapping `faces_a` onto `faces_b`.
+    pub translation: [f64; 3],
+}
+
 /// Self-contained 3D Piecewise Linear Complex input for [`tetrahedralize_plc`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlcInput3 {
@@ -101,6 +113,9 @@ pub struct PlcInput3 {
     pub face_sizes: BTreeMap<u32, f64>,
     /// Optional explicit region seeds supplementing `PlcTri3::{region_pos, region_neg}`.
     pub region_seeds: Vec<RegionSeed3>,
+    /// Optional periodic translation face pairs (`b = a + translation`) enforced synchronously
+    /// across surface partitioning, segment recovery, facet recovery, and boundary locking.
+    pub periodic_pairs: Vec<PeriodicFacePair3>,
 }
 
 impl From<&geom::surface3::TaggedPlc> for PlcInput3 {
@@ -140,6 +155,7 @@ impl From<&geom::surface3::TaggedPlc> for PlcInput3 {
             region_sizes: BTreeMap::new(),
             face_sizes: BTreeMap::new(),
             region_seeds: Vec::new(),
+            periodic_pairs: Vec::new(),
         }
     }
 }
@@ -250,6 +266,42 @@ pub fn plc_input_from_tagged_filtered(
         }
     }
 
+    let kept_faces: BTreeSet<u32> = kept_tris.iter().map(|t| t.face_id).collect();
+    let mut periodic_pairs = Vec::new();
+    for pp in ev.periodic_pairs() {
+        if pp.a.kind == geom::select::EntityKind::Faces
+            && pp.b.kind == geom::select::EntityKind::Faces
+        {
+            let t_len = dot3(pp.translation, pp.translation).sqrt();
+            if !(t_len > 0.0 && t_len.is_finite()) {
+                continue;
+            }
+            let mut faces_a: Vec<u32> =
+                pp.a.ids
+                    .iter()
+                    .copied()
+                    .filter(|fid| kept_faces.contains(fid))
+                    .collect();
+            let mut faces_b: Vec<u32> =
+                pp.b.ids
+                    .iter()
+                    .copied()
+                    .filter(|fid| kept_faces.contains(fid))
+                    .collect();
+            faces_a.sort_unstable();
+            faces_a.dedup();
+            faces_b.sort_unstable();
+            faces_b.dedup();
+            if !faces_a.is_empty() && !faces_b.is_empty() {
+                periodic_pairs.push(PeriodicFacePair3 {
+                    faces_a,
+                    faces_b,
+                    translation: pp.translation,
+                });
+            }
+        }
+    }
+
     PlcInput3 {
         verts,
         tris: kept_tris,
@@ -258,6 +310,7 @@ pub fn plc_input_from_tagged_filtered(
         region_sizes,
         face_sizes,
         region_seeds: Vec::new(),
+        periodic_pairs,
     }
 }
 
@@ -559,7 +612,20 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
 
     let mut work_tris = plc.tris.clone();
     let mut work_creases = plc.creases.clone();
-    subdivide_plc_long_edges(&mut input_pts, &mut work_tris, &mut work_creases, plc, opts);
+    let mut orbits = periodic::pre_stage_sync_periodic(
+        &mut input_pts,
+        &mut work_tris,
+        &mut work_creases,
+        &plc.periodic_pairs,
+    );
+    subdivide_plc_long_edges(
+        &mut input_pts,
+        &mut work_tris,
+        &mut work_creases,
+        plc,
+        opts,
+        &mut orbits,
+    );
     let n_in = input_pts.len();
 
     let mut lo = [f64::INFINITY; 3];
@@ -623,6 +689,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
             ..*c
         })
         .collect();
+    orbits.shift_vertices(4);
 
     let initial_feature_edges = classify_feature_edges(&dt.pts, &active_tris_in, &shifted_creases);
     let mut seg_set: BTreeSet<[u32; 2]> = initial_feature_edges.clone();
@@ -657,6 +724,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
             }
         }
     }
+    orbits.close_vertex_set(&mut acute_verts);
 
     let mut seg_children: BTreeMap<[u32; 2], u32> = BTreeMap::new();
     let mut steiner_seg = 0usize;
@@ -672,6 +740,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
         steiner_fac,
         opts,
         diag,
+        &mut orbits,
     )?;
 
     // Stage 3: Constrained facet recovery.
@@ -684,6 +753,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
         &mut steiner_fac,
         opts,
         diag,
+        &mut orbits,
     )?;
 
     // Stage 4: Multi-region BFS flood-fill.
@@ -709,6 +779,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
         &mut tet_tag,
         &mut plc_face_map,
         &shifted_creases,
+        &orbits.periodic_face_ids,
         n_in,
         opts,
         steiner_seg,
@@ -1425,12 +1496,14 @@ mod tests {
         let mut work_tris = plc.tris.clone();
         let mut work_creases = plc.creases.clone();
         let mut input_pts = plc.verts.clone();
+        let mut orbits = periodic::PeriodicOrbits3::default();
         subdivide_plc_long_edges(
             &mut input_pts,
             &mut work_tris,
             &mut work_creases,
             &plc,
             &opts,
+            &mut orbits,
         );
         let n_in = input_pts.len();
         let mut lo = [f64::INFINITY; 3];
@@ -1492,6 +1565,7 @@ mod tests {
             steiner_fac,
             &opts,
             diag,
+            &mut orbits,
         )
         .unwrap();
         dt.debug_verify_adjacency().expect("post-stage2 adjacency");
@@ -1505,6 +1579,7 @@ mod tests {
             &mut steiner_fac,
             &opts,
             diag,
+            &mut orbits,
         )
         .unwrap();
         dt.debug_verify_adjacency().expect("post-stage3 adjacency");
@@ -1532,6 +1607,7 @@ mod tests {
             &mut tet_tag,
             &mut plc_face_map,
             &creases,
+            &orbits.periodic_face_ids,
             n_in,
             &opts,
             steiner_seg,
@@ -1616,6 +1692,7 @@ mod tests {
             &mut tet_tag,
             &mut plc_face_map,
             &[],
+            &BTreeSet::new(),
             7,
             &Cdt3dOptions::default(),
             0,
@@ -1723,6 +1800,7 @@ mod tests {
             &mut tag2,
             &mut faces2,
             &[],
+            &BTreeSet::new(),
             6,
             &Cdt3dOptions::default(),
             0,
@@ -1810,5 +1888,315 @@ mod tests {
             max_deg < 179.0,
             "expected max dihedral < 179 deg, got {max_deg}"
         );
+    }
+
+    fn verify_periodic_cdt3d_face_congruence(
+        out: &Cdt3dOutput,
+        faces_a: &[u32],
+        faces_b: &[u32],
+        translation: [f64; 3],
+    ) {
+        let mut pts_a: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+        let mut verts_a: BTreeSet<u32> = BTreeSet::new();
+        let mut verts_b: BTreeSet<u32> = BTreeSet::new();
+        let mut tris_a: BTreeSet<[u32; 3]> = BTreeSet::new();
+        let mut tris_b: BTreeSet<[u32; 3]> = BTreeSet::new();
+        for f in &out.facets {
+            let fk = sorted_face(f.v[0], f.v[1], f.v[2]);
+            if faces_a.contains(&f.face_id) {
+                tris_a.insert(fk);
+                verts_a.extend(f.v.iter().copied());
+            }
+            if faces_b.contains(&f.face_id) {
+                tris_b.insert(fk);
+                verts_b.extend(f.v.iter().copied());
+            }
+        }
+        assert!(!tris_a.is_empty() && !tris_b.is_empty());
+        assert_eq!(
+            verts_a.len(),
+            verts_b.len(),
+            "periodic vertex count mismatch"
+        );
+        assert_eq!(
+            tris_a.len(),
+            tris_b.len(),
+            "periodic triangle count mismatch"
+        );
+        let _ = &mut pts_a;
+        let mut v_map: BTreeMap<u32, u32> = BTreeMap::new();
+        for &va in &verts_a {
+            let pa = out.verts[va as usize];
+            let target = [
+                pa[0] + translation[0],
+                pa[1] + translation[1],
+                pa[2] + translation[2],
+            ];
+            let mut best: Option<(f64, u32)> = None;
+            for &vb in &verts_b {
+                let d = dist3(out.verts[vb as usize], target);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, vb));
+                }
+            }
+            let (d, vb) = best.unwrap();
+            assert!(d < 1e-11, "periodic vertex drift {d:.3e} >= 1e-11");
+            v_map.insert(va, vb);
+        }
+        for fk in &tris_a {
+            let mapped = sorted_face(v_map[&fk[0]], v_map[&fk[1]], v_map[&fk[2]]);
+            assert!(
+                tris_b.contains(&mapped),
+                "periodic triangle {fk:?} -> {mapped:?} missing on destination face"
+            );
+        }
+    }
+
+    #[test]
+    fn cdt3d_periodic_orbits_1d_2d_oblique_and_3d_bravais_congruent() {
+        // 1. Oblique parallelogram prism (2D oblique Bravais lattice with 4-way corner orbits),
+        //    plus deliberately mismatched diagonals AND an asymmetrical split vertex on one periodic face edge!
+        let sx = 0.35;
+        let sy = 0.90;
+        let lx = 1.0;
+        let lz = 0.8;
+        let mut verts = vec![
+            [0.0, 0.0, 0.0],           // 0
+            [lx, 0.0, 0.0],            // 1
+            [lx + sx, sy, 0.0],        // 2
+            [sx, sy, 0.0],             // 3
+            [0.0, 0.0, lz],            // 4
+            [lx, 0.0, lz],             // 5
+            [lx + sx, sy, lz],         // 6
+            [sx, sy, lz],              // 7
+            [0.5 * sx, 0.5 * sy, 0.0], // 8: asymmetric split ONLY on face 0 (Y-tilt left) bottom edge!
+        ];
+        // Face IDs: 0=left(Y-tilt), 1=right(Y-tilt + lx), 2=front(Y=0), 3=back(Y=sy), 4=Z0, 5=Z1
+        let tris = vec![
+            // Left face (fid=0) uses split vertex 8 AND diagonal 8-4 / 8-7
+            PlcTri3 {
+                v: [0, 8, 4],
+                face_id: 0,
+                surface_id: 0,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            PlcTri3 {
+                v: [8, 3, 7],
+                face_id: 0,
+                surface_id: 0,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            PlcTri3 {
+                v: [8, 7, 4],
+                face_id: 0,
+                surface_id: 0,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            // Right face (fid=1) WITHOUT vertex 8 AND opposite diagonal (1-6)
+            PlcTri3 {
+                v: [1, 2, 6],
+                face_id: 1,
+                surface_id: 1,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            PlcTri3 {
+                v: [1, 6, 5],
+                face_id: 1,
+                surface_id: 1,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            // Front face (fid=2) diagonal 0-5
+            PlcTri3 {
+                v: [0, 1, 5],
+                face_id: 2,
+                surface_id: 2,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            PlcTri3 {
+                v: [0, 5, 4],
+                face_id: 2,
+                surface_id: 2,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            // Back face (fid=3) OPPOSITE diagonal (3-6)
+            PlcTri3 {
+                v: [3, 6, 2],
+                face_id: 3,
+                surface_id: 3,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            PlcTri3 {
+                v: [3, 7, 6],
+                face_id: 3,
+                surface_id: 3,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            // Bottom Z=0 (fid=4) honoring split vertex 8
+            PlcTri3 {
+                v: [0, 3, 8],
+                face_id: 4,
+                surface_id: 4,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            PlcTri3 {
+                v: [0, 8, 1],
+                face_id: 4,
+                surface_id: 4,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            PlcTri3 {
+                v: [1, 8, 2],
+                face_id: 4,
+                surface_id: 4,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            PlcTri3 {
+                v: [8, 3, 2],
+                face_id: 4,
+                surface_id: 4,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            // Top Z=lz (fid=5)
+            PlcTri3 {
+                v: [4, 5, 6],
+                face_id: 5,
+                surface_id: 5,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+            PlcTri3 {
+                v: [4, 6, 7],
+                face_id: 5,
+                surface_id: 5,
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            },
+        ];
+        // Clean bottom tris to non-overlapping partition: [0, 8, 1], [8, 2, 1], [8, 3, 2]
+        let mut tris = tris;
+        tris.retain(|t| !(t.face_id == 4 && t.v == [0, 3, 8]));
+        tris.push(PlcTri3 {
+            v: [8, 2, 1],
+            face_id: 4,
+            surface_id: 4,
+            region_pos: None,
+            region_neg: Some(0),
+            is_sheet: false,
+        });
+        tris.retain(|t| !(t.face_id == 4 && t.v == [1, 8, 2]));
+        let _ = &mut verts;
+        let plc_obl = PlcInput3 {
+            verts,
+            tris,
+            creases: Vec::new(),
+            corners: Vec::new(),
+            region_sizes: BTreeMap::new(),
+            face_sizes: BTreeMap::new(),
+            region_seeds: Vec::new(),
+            periodic_pairs: vec![
+                PeriodicFacePair3 {
+                    faces_a: vec![0],
+                    faces_b: vec![1],
+                    translation: [lx, 0.0, 0.0],
+                },
+                PeriodicFacePair3 {
+                    faces_a: vec![2],
+                    faces_b: vec![3],
+                    translation: [sx, sy, 0.0],
+                },
+            ],
+        };
+        let out_obl = tetrahedralize_plc(
+            &plc_obl,
+            &Cdt3dOptions {
+                max_edge_len: Some(0.35),
+                ..Default::default()
+            },
+        )
+        .expect("oblique 2D periodic PLC CDT");
+        let _ = out_obl.to_simplex_mesh().expect("valid SimplexMesh");
+        verify_periodic_cdt3d_face_congruence(&out_obl, &[0], &[1], [lx, 0.0, 0.0]);
+        verify_periodic_cdt3d_face_congruence(&out_obl, &[2], &[3], [sx, sy, 0.0]);
+
+        // 2. 3D Bravais cube (8-way corner orbits) with deliberately flipped diagonals on ALL 3 pairs
+        let mut plc_3d = PlcInput3::default();
+        add_box_plc(
+            &mut plc_3d,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            0,
+            Some(0),
+            None,
+        );
+        // Flip diagonal on +Z (face_id 1), +Y (face_id 3), +X (face_id 5) relative to base add_box_plc
+        for pair_idx in [1u32, 3, 5] {
+            let idxs: Vec<usize> = plc_3d
+                .tris
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| (t.face_id == pair_idx).then_some(i))
+                .collect();
+            let a = plc_3d.tris[idxs[0]].v;
+            let b = plc_3d.tris[idxs[1]].v;
+            plc_3d.tris[idxs[0]].v = [a[1], a[2], b[2]];
+            plc_3d.tris[idxs[1]].v = [a[0], a[1], b[2]];
+        }
+        plc_3d.periodic_pairs = vec![
+            PeriodicFacePair3 {
+                faces_a: vec![4],
+                faces_b: vec![5],
+                translation: [1.0, 0.0, 0.0],
+            },
+            PeriodicFacePair3 {
+                faces_a: vec![2],
+                faces_b: vec![3],
+                translation: [0.0, 1.0, 0.0],
+            },
+            PeriodicFacePair3 {
+                faces_a: vec![0],
+                faces_b: vec![1],
+                translation: [0.0, 0.0, 1.0],
+            },
+        ];
+        let out_3d = tetrahedralize_plc(
+            &plc_3d,
+            &Cdt3dOptions {
+                max_edge_len: Some(0.32),
+                ..Default::default()
+            },
+        )
+        .expect("3D Bravais periodic PLC CDT");
+        let _ = out_3d.to_simplex_mesh().expect("valid SimplexMesh");
+        verify_periodic_cdt3d_face_congruence(&out_3d, &[4], &[5], [1.0, 0.0, 0.0]);
+        verify_periodic_cdt3d_face_congruence(&out_3d, &[2], &[3], [0.0, 1.0, 0.0]);
+        verify_periodic_cdt3d_face_congruence(&out_3d, &[0], &[1], [0.0, 0.0, 1.0]);
     }
 }

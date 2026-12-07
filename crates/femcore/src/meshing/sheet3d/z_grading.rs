@@ -4,7 +4,7 @@
 
 use super::bvh::{cross2_pts, det3, tet_scaled_jacobian, tri_quality_ccw};
 use geom::math::{dist2, sub3, V2};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Subdivides `[z0, z1]` into graded z-levels starting at step `dz0` near `z0` and `dz1` near `z1`,
 /// growing by `ratio` (typically `1.35`) per slab up to `h_max`.
@@ -171,6 +171,7 @@ pub(super) fn coarsen_2d_once(
     cur: &Level2D,
     pts2: &[V2],
     frozen_v: &[bool],
+    forbid_keep: &[bool],
     dompierre_rank: &[usize],
     h_target: f64,
     h_max_edge: f64,
@@ -193,7 +194,7 @@ pub(super) fn coarsen_2d_once(
     }
 
     // Build initial candidate half-edges `(v -> u)` sorted deterministically by length
-    let mut seen_undir: HashSet<(u32, u32)> = HashSet::new();
+    let mut seen_undir: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut candidates: Vec<(u64, u32, u32)> = Vec::new();
     for &(v, _) in &cur.tris {
         for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
@@ -206,10 +207,10 @@ pub(super) fn coarsen_2d_once(
                 continue;
             }
             let lbits = len.to_bits();
-            if !frozen_v[b as usize] {
+            if !frozen_v[b as usize] && !forbid_keep[a as usize] {
                 candidates.push((lbits, b, a));
             }
-            if !frozen_v[a as usize] {
+            if !frozen_v[a as usize] && !forbid_keep[b as usize] {
                 candidates.push((lbits, a, b));
             }
         }
@@ -240,7 +241,7 @@ pub(super) fn coarsen_2d_once(
     };
 
     for (_, v_rem, u_keep) in candidates {
-        if frozen_v[v_rem as usize] {
+        if frozen_v[v_rem as usize] || forbid_keep[u_keep as usize] {
             continue;
         }
         if collapse_pair_of[v_rem as usize].is_some() || collapse_pair_of[u_keep as usize].is_some()

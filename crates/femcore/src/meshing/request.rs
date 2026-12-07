@@ -623,7 +623,7 @@ fn infer_mesher_provenance(
     });
 
     if let Some(plc) = eval.tagged_plc() {
-        if !plc.tris.is_empty() && eval.periodic_pairs().is_empty() {
+        if !plc.tris.is_empty() {
             if let Some(reason) = fallback_reason.take() {
                 return ("cdt3d".to_string(), "lattice".to_string(), Some(reason));
             }
