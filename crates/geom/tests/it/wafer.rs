@@ -410,3 +410,61 @@ fn pml_serde_backward_and_outward_round_trip() {
     let back: FeatureList = serde_json::from_str(&json_text).unwrap();
     assert_eq!(back, m.list);
 }
+
+#[test]
+fn o3_5_contour_elliptical_cavity_2d_extrude_and_revolve() {
+    use geom::curve::Curve;
+    use geom::model::ContourSeg;
+
+    // TESLA-style quarter/half-cell cross-section in (r, z) using Line + EllArc:
+    // Axis segment at r = 0..0.035 iris bottom, elliptical iris arc from (0.035, 0.01) to (0.055, 0.03),
+    // straight wall to equator ellipse center, elliptical equator arc, closing back along r = 0 axis.
+    let segs = vec![
+        ContourSeg::line_named((0.0, 0.0), (0.04, 0.0), "iris_plane"),
+        ContourSeg::ell_arc_named((0.04, 0.02), (0.015, 0.02), 0.0, -90.0, 90.0, "iris"),
+        ContourSeg::line_named((0.055, 0.02), (0.055, 0.04), "wall"),
+        ContourSeg::ell_arc_named((0.055, 0.06), (0.035, 0.02), 0.0, -90.0, 180.0, "equator"),
+        ContourSeg::line_named((0.055, 0.08), (0.0, 0.08), "top"),
+        ContourSeg::line_named((0.0, 0.08), (0.0, 0.0), "axis"),
+    ];
+
+    // 1. 2D Contour preserves exact Curve::Ellipse provenance
+    let mut m2 = Model::new_2d();
+    let prof = m2.contour("cav", segs.clone());
+    m2.overlay(&[("vac", prof)]);
+    let ev2 = m2.eval(Tier::Complex).unwrap();
+    let cx2 = ev2.complex();
+    assert!(ev2.regions()[0].measure > 0.0);
+    let n_ell = cx2.edges.iter().filter(|e| matches!(cx2.curves[e.curve as usize], Curve::Ellipse { .. })).count();
+    assert!(n_ell >= 2, "expected >= 2 exact Curve::Ellipse edges on Contour, got {n_ell}");
+
+    // 2. Clockwise segment list auto-reverses to positive CCW region measure
+    let mut m_cw = Model::new_2d();
+    let cw_segs = vec![
+        ContourSeg::line_named((0.0, 0.0), (0.0, 0.08), "axis"),
+        ContourSeg::line_named((0.0, 0.08), (0.055, 0.08), "top"),
+        ContourSeg::ell_arc_named((0.055, 0.06), (0.035, 0.02), 0.0, 90.0, -180.0, "equator"),
+        ContourSeg::line_named((0.055, 0.04), (0.055, 0.02), "wall"),
+        ContourSeg::ell_arc_named((0.04, 0.02), (0.015, 0.02), 0.0, 0.0, -90.0, "iris"),
+        ContourSeg::line_named((0.04, 0.0), (0.0, 0.0), "iris_plane"),
+    ];
+    let prof_cw = m_cw.contour("cav_cw", cw_segs);
+    m_cw.overlay(&[("vac", prof_cw)]);
+    let ev_cw = m_cw.eval(Tier::Complex).unwrap();
+    assert!((ev_cw.regions()[0].measure - ev2.regions()[0].measure).abs() < 1e-12);
+
+    // 3. 3D Extrude(Contour) + 3D Revolve(Contour)
+    let mut m3e = Model::new_3d();
+    let p3e = m3e.contour("cav_p", segs.clone());
+    let ext = m3e.extrude_along("cav_ext", Axis::Y, p3e, -0.01, 0.01);
+    m3e.overlay(&[("vac", ext)]);
+    let ev3e = m3e.eval(Tier::Complex).unwrap();
+    assert!((ev3e.regions()[0].measure - 0.02 * ev2.regions()[0].measure).abs() < 1e-8);
+
+    let mut m3r = Model::new_3d();
+    let p3r = m3r.contour("cav_r", segs);
+    let rev = m3r.revolve("cav_rev", p3r, (0.0, 0.0, 0.0));
+    m3r.overlay(&[("vac", rev)]);
+    let ev3r = m3r.eval(Tier::Complex).unwrap();
+    assert!(ev3r.regions()[0].measure > 1e-5);
+}

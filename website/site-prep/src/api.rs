@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXPECTED_COMMAND_COUNT: usize = 132;
-const EXPECTED_CATALOG_HASH: &str = "b3:ec731534543029a60e485d3f89fe3c0f";
+const EXPECTED_COMMAND_COUNT: usize = 134;
+const EXPECTED_CATALOG_HASH: &str = "b3:6e4bb3b76f4b66df2ecfa30d0f340065";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -256,6 +256,8 @@ fn categorize_command(name: &str) -> &'static str {
         | "add_chip_stack"
         | "add_circle"
         | "add_cone"
+        | "add_contour"
+        | "add_cpw"
         | "add_cut"
         | "add_cylinder"
         | "add_difference"

@@ -608,7 +608,7 @@ impl PB<'_> {
                 let b = b.iter().map(|i| self.inst(*i, xf, suffix)).collect::<GeomResult<Vec<_>>>()?;
                 Ok(Node::Diff(Box::new(a), b.into_iter().filter(|n| *n != Node::Empty).collect()))
             }
-            Op::Rect { .. } | Op::Polygon { .. } => Err(GeomError(format!("{} '{}' is a 2D profile: in a 3D model it must be the input of an Extrude", f.op.kind(), f.name))),
+            Op::Rect { .. } | Op::Polygon { .. } | Op::Contour { .. } => Err(GeomError(format!("{} '{}' is a 2D profile: in a 3D model it must be the input of an Extrude", f.op.kind(), f.name))),
             op => Err(GeomError(format!(
                 "{} '{}' cannot be combined with rotated, tapered or slanted geometry in this build (curved surfaces need the prismatic or the body path)",
                 op.kind(),

@@ -749,6 +749,23 @@ pub fn arrange_with(
                     let id = curves.add(canonical_ellipse(*c, *ea, *eb, *phi, 0.0));
                     (cid, a, b, in_left, closed, ends) = (id, 0.0, TAU, true, true, None);
                 }
+                DGeom::EllArc { c, a: ea, b: eb, phi, a0, sweep } => {
+                    let (cv_cand, t0, t1) = crate::prim::canonical_ellipse_range(*c, *ea, *eb, *phi, *a0, *sweep);
+                    if cv_cand.length(t0, t1) <= min_feature_floor {
+                        return Err(GeomError(format!(
+                            "{} is shorter than {:.1e} m: it has no usable length",
+                            who(),
+                            min_feature_floor
+                        )));
+                    }
+                    let id = curves.add(cv_cand);
+                    let span = t1 - t0;
+                    closed = span >= TAU - 1e-12;
+                    let left = *sweep >= 0.0;
+                    let cv = &curves.list[id as usize];
+                    ends = if closed { None } else { Some((cv.eval(t0), cv.eval(t1))) };
+                    (cid, a, b, in_left) = (id, t0, t1, left);
+                }
                 DGeom::QuadBezier { p0, p1, p2 } => {
                     let cv_cand = Curve::QuadraticBezier { p0: *p0, p1: *p1, p2: *p2 };
                     if cv_cand.length(0.0, 1.0) <= min_feature_floor {

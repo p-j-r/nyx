@@ -30,7 +30,7 @@ Selectors resolve an evaluated geometry in the wafer frame (`x` lateral, `+y` pr
 | `plane([nx, ny, nz], d [, tol])` | Facets | Facets on general plane `n . p = d` |
 | `normal(+x \| -z \| [nx, ny, nz] [, tol_deg])` | Facets | Facets whose outward normal points along direction |
 | `extreme(+x \| -z)` | Subset | Entities in the preceding intersected set farthest along `±axis` (e.g. `boundary(region(Si)) & extreme(+z)`) |
-| `in_box([x0, y0, z0], [x1, y1, z1] [, within \| touching])` | Entities | Entities inside (`within`, default) or intersecting (`touching`) the box |
+| `in_box([x0, y0, z0], [x1, y1, z1] [, within \| touching])` or `in_box([x0, z0], [x1, z1] [, within \| touching])` | Entities | Entities inside (`within`, default) or intersecting (`touching`) the 3D box or 2D `(x, z)` rectangle |
 | `kind(plane \| cylinder \| elliptic_cylinder \| cone \| sphere \| torus \| line \| circle \| ellipse)` | Facets | Surface or curve analytic kind |
 | `radius(r [, tol])` | Facets | Cylindrical/spherical/circular facets of radius `r` |
 | `area(< \| <= \| > \| >= val)` | Facets | Facets matching area (3D) or length (2D) comparison |
@@ -42,3 +42,6 @@ Selectors resolve an evaluated geometry in the wafer frame (`x` lateral, `+y` pr
 - **Overlay input names (`P4-3`):** Outer rectangles retain their input feature edge name (e.g. `box.bottom`, `clad.top`); call `geometry_names()` to list all valid region and boundary names.
 - **Swept 2D cross-sections (`P5-1`):** `set_mesh(sweep=[...], sweep_axis="Y")` adds swept end-cap boundaries `ymin` / `ymax` (`xmin` / `xmax` for `X`, `zmin` / `zmax` for `Z`), also listed in `geometry_names()`.
 - **Condition validation (`GEN-3`):** `add_condition` and `set_condition` validate `on` immediately against the evaluated model and suggest closest valid names on typos.
+- **2D `in_box` vectors:** In `dim = 2` (`(x, z)` cross-sections), `in_box` accepts either 2D `[x0, z0], [x1, z1]` or 3D `[x0, 0, z0], [x1, 0, z1]` bounds.
+- **`add_contour` segment roles:** Naming `role` on a segment (`Line`, `Arc`, `EllArc`) in `add_contour` exposes `<contour>.<role>` boundary names directly (select via `name(<contour>.<role>)` or bare `<contour>.<role>`).
+- **Local `add_size` bounding boxes:** `add_size` accepts `box: [[x0, y0, z0], [x1, y1, z1]]` (use `y = 0` in 2D) to restrict local element sizing inside a bounding box without partitioning geometry regions.

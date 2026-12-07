@@ -1798,6 +1798,16 @@ fn axisym_static_assemble_solve_simplex(
     let untouched = untouched_dofs(mesh, order, 2, &spec.inactive);
     let (mut fixed, mut vals, mut has_z) =
         axisym_static_constraints(spec, &coords, n1, tol, untouched, |lbls| boundary_dofs(mesh, lbls, order))?;
+    if spec.bcs.iter().any(|b| matches!(b.kind, crate::problem::BcKind::Pinned)) {
+        let mut pin_map: BTreeMap<usize, f64> = fixed.iter().copied().zip(vals.iter().copied()).collect();
+        let before_z = pin_map.keys().filter(|&&k| k >= n1).count();
+        crate::solid::collect_axis_aligned_pinned_simplex(mesh, order, &spec.bcs, &mut pin_map)?;
+        if pin_map.keys().filter(|&&k| k >= n1).count() > before_z {
+            has_z = true;
+        }
+        fixed = pin_map.keys().copied().collect();
+        vals = pin_map.values().copied().collect();
+    }
     if !pml_clamped.is_empty() {
         crate::solid::merge_zero_fixed_nodes(&mut fixed, &mut vals, pml_clamped, 2, n1);
         has_z = true;
@@ -1969,6 +1979,16 @@ fn axisym_static_assemble_solve_mixed(
     let untouched = crate::solid::mixed_untouched_dofs(mixed, dof_map, 2, &spec.inactive);
     let (mut fixed, mut vals, mut has_z) =
         axisym_static_constraints(spec, &coords, n1, tol, untouched, |lbls| dof_map.boundary_dofs(mixed, lbls))?;
+    if spec.bcs.iter().any(|b| matches!(b.kind, crate::problem::BcKind::Pinned)) {
+        let mut pin_map: BTreeMap<usize, f64> = fixed.iter().copied().zip(vals.iter().copied()).collect();
+        let before_z = pin_map.keys().filter(|&&k| k >= n1).count();
+        crate::solid::collect_axis_aligned_pinned_mixed(mixed, dof_map, &spec.bcs, &mut pin_map)?;
+        if pin_map.keys().filter(|&&k| k >= n1).count() > before_z {
+            has_z = true;
+        }
+        fixed = pin_map.keys().copied().collect();
+        vals = pin_map.values().copied().collect();
+    }
     if !pml_clamped.is_empty() {
         crate::solid::merge_zero_fixed_nodes(&mut fixed, &mut vals, pml_clamped, 2, n1);
         has_z = true;

@@ -13,6 +13,214 @@ use crate::prim::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
+fn sample_dgeom_open_pts(g: &DGeom, max_steps: usize) -> Vec<V2> {
+    match *g {
+        DGeom::Line { p0, .. } => vec![p0],
+        DGeom::Arc { c, r, a0, sweep } => {
+            let n = ((sweep.abs() / std::f64::consts::FRAC_PI_8).ceil() as usize).clamp(4, max_steps);
+            (0..n)
+                .map(|k| {
+                    let th = a0 + sweep * (k as f64) / (n as f64);
+                    [c[0] + r * th.cos(), c[1] + r * th.sin()]
+                })
+                .collect()
+        }
+        DGeom::Ell { c, a, b, phi } => {
+            let n = max_steps.max(16);
+            let (sp, cp) = phi.sin_cos();
+            (0..n)
+                .map(|k| {
+                    let th = TAU * (k as f64) / (n as f64);
+                    let (lx, ly) = (a * th.cos(), b * th.sin());
+                    [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+                })
+                .collect()
+        }
+        DGeom::EllArc { c, a, b, phi, a0, sweep } => {
+            let n = ((sweep.abs() / std::f64::consts::FRAC_PI_8).ceil() as usize).clamp(4, max_steps);
+            let (sp, cp) = phi.sin_cos();
+            (0..n)
+                .map(|k| {
+                    let th = a0 + sweep * (k as f64) / (n as f64);
+                    let (lx, ly) = (a * th.cos(), b * th.sin());
+                    [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+                })
+                .collect()
+        }
+        DGeom::QuadBezier { p0, p1, p2 } => {
+            let n = (max_steps / 2).max(8);
+            (0..n)
+                .map(|k| {
+                    let t = (k as f64) / (n as f64);
+                    let u = 1.0 - t;
+                    [
+                        u * u * p0[0] + 2.0 * u * t * p1[0] + t * t * p2[0],
+                        u * u * p0[1] + 2.0 * u * t * p1[1] + t * t * p2[1],
+                    ]
+                })
+                .collect()
+        }
+        DGeom::CubicBezier { p0, p1, p2, p3 } => {
+            let n = (max_steps / 2).max(8);
+            (0..n)
+                .map(|k| {
+                    let t = (k as f64) / (n as f64);
+                    let u = 1.0 - t;
+                    let (u2, t2) = (u * u, t * t);
+                    let (b0, b1, b2, b3) = (u2 * u, 3.0 * u2 * t, 3.0 * u * t2, t2 * t);
+                    [
+                        b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+                        b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+                    ]
+                })
+                .collect()
+        }
+    }
+}
+
+fn eval_contour_segs(env: &Env, fname: &str, segs: &[ContourSeg]) -> GeomResult<Vec<DSeg>> {
+    if segs.is_empty() {
+        return Err(GeomError(format!("Contour '{}' needs at least one segment", fname)));
+    }
+    let ev1 = |e: &crate::expr::Expr, what: &str| env.eval(e, &format!("{what} of '{fname}'"));
+    let ev2 = |p: &[crate::expr::Expr; 2], what: &str| -> GeomResult<V2> { Ok([ev1(&p[0], what)?, ev1(&p[1], what)?]) };
+    let mut out = Vec::with_capacity(segs.len());
+    let mut ends: Vec<(V2, V2)> = Vec::with_capacity(segs.len());
+    let mut scale = 0.0_f64;
+    for (idx, seg) in segs.iter().enumerate() {
+        let role = seg.role().map_or_else(|| format!("e{idx}"), str::to_string);
+        let (geom, p_start, p_end) = match seg {
+            ContourSeg::Line { p0, p1, .. } => {
+                let q0 = ev2(p0, "line start")?;
+                let q1 = ev2(p1, "line end")?;
+                if dist2(q0, q1) <= 0.0 {
+                    return Err(GeomError(format!("Contour '{}' segment {idx} has zero length", fname)));
+                }
+                (DGeom::Line { p0: q0, p1: q1 }, q0, q1)
+            }
+            ContourSeg::Arc { center, r, a0_deg, sweep_deg, .. } => {
+                let c = ev2(center, "arc centre")?;
+                let rv = ev1(r, "arc radius")?;
+                if rv <= 0.0 {
+                    return Err(GeomError(format!(
+                        "Contour '{}' arc segment {idx} needs positive radius, got {rv}",
+                        fname
+                    )));
+                }
+                let a0 = ev1(a0_deg, "arc start angle")?.to_radians();
+                let sweep = ev1(sweep_deg, "arc sweep angle")?.to_radians();
+                if sweep.abs() <= 0.0 {
+                    return Err(GeomError(format!("Contour '{}' arc segment {idx} needs nonzero sweep angle", fname)));
+                }
+                let p0 = [c[0] + rv * a0.cos(), c[1] + rv * a0.sin()];
+                let p1 = [c[0] + rv * (a0 + sweep).cos(), c[1] + rv * (a0 + sweep).sin()];
+                scale = scale.max(c[0].abs() + rv).max(c[1].abs() + rv);
+                (DGeom::Arc { c, r: rv, a0, sweep }, p0, p1)
+            }
+            ContourSeg::EllArc { center, radii, angle_deg, a0_deg, sweep_deg, .. } => {
+                let c = ev2(center, "elliptical arc centre")?;
+                let ab = ev2(radii, "elliptical arc radii")?;
+                if ab[0] <= 0.0 || ab[1] <= 0.0 {
+                    return Err(GeomError(format!(
+                        "Contour '{}' elliptical arc segment {idx} needs positive radii",
+                        fname
+                    )));
+                }
+                let phi = ev1(angle_deg, "elliptical arc angle")?.to_radians();
+                let a0 = ev1(a0_deg, "elliptical arc start angle")?.to_radians();
+                let sweep = ev1(sweep_deg, "elliptical arc sweep angle")?.to_radians();
+                if sweep.abs() <= 0.0 {
+                    return Err(GeomError(format!(
+                        "Contour '{}' elliptical arc segment {idx} needs nonzero sweep angle",
+                        fname
+                    )));
+                }
+                let (sp, cp) = phi.sin_cos();
+                let eval_e = |th: f64| -> V2 {
+                    let (st, ct) = th.sin_cos();
+                    let (lx, ly) = (ab[0] * ct, ab[1] * st);
+                    [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+                };
+                let p0 = eval_e(a0);
+                let p1 = eval_e(a0 + sweep);
+                let rm = ab[0].max(ab[1]);
+                scale = scale.max(c[0].abs() + rm).max(c[1].abs() + rm);
+                (DGeom::EllArc { c, a: ab[0], b: ab[1], phi, a0, sweep }, p0, p1)
+            }
+            ContourSeg::QuadBezier { p0, p1, p2, .. } => {
+                let q0 = ev2(p0, "quad p0")?;
+                let q1 = ev2(p1, "quad p1")?;
+                let q2 = ev2(p2, "quad p2")?;
+                scale = scale.max(q1[0].abs()).max(q1[1].abs());
+                (DGeom::QuadBezier { p0: q0, p1: q1, p2: q2 }, q0, q2)
+            }
+            ContourSeg::CubicBezier { p0, p1, p2, p3, .. } => {
+                let q0 = ev2(p0, "cubic p0")?;
+                let q1 = ev2(p1, "cubic p1")?;
+                let q2 = ev2(p2, "cubic p2")?;
+                let q3 = ev2(p3, "cubic p3")?;
+                scale = scale.max(q1[0].abs()).max(q1[1].abs()).max(q2[0].abs()).max(q2[1].abs());
+                (DGeom::CubicBezier { p0: q0, p1: q1, p2: q2, p3: q3 }, q0, q3)
+            }
+        };
+        scale = scale.max(p_start[0].abs()).max(p_start[1].abs()).max(p_end[0].abs()).max(p_end[1].abs());
+        ends.push((p_start, p_end));
+        out.push(DSeg { geom, role });
+    }
+    let closure_tol = 1e-6 * scale.max(1e-9);
+    let n = out.len();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let gap = dist2(ends[i].1, ends[j].0);
+        if gap > closure_tol {
+            return Err(GeomError(format!(
+                "Contour '{}' is not closed/continuous between segment {} end {:?} and segment {} start {:?} (gap {:.3e})",
+                fname, i, ends[i].1, j, ends[j].0, gap
+            )));
+        }
+    }
+    let mut ring = Vec::new();
+    for s in &out {
+        ring.extend(sample_dgeom_open_pts(&s.geom, 16));
+    }
+    let area = polygon_area(&ring);
+    if area.abs() <= (1e-12 * scale * scale).max(1e-300) {
+        return Err(GeomError(format!("Contour '{}' has zero area", fname)));
+    }
+    if area < 0.0 {
+        for s in &mut out {
+            match &mut s.geom {
+                DGeom::Line { p0, p1 } => std::mem::swap(p0, p1),
+                DGeom::Arc { a0, sweep, .. } | DGeom::EllArc { a0, sweep, .. } => {
+                    *a0 += *sweep;
+                    *sweep = -*sweep;
+                }
+                DGeom::QuadBezier { p0, p2, .. } => std::mem::swap(p0, p2),
+                DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                    std::mem::swap(p0, p3);
+                    std::mem::swap(p1, p2);
+                }
+                DGeom::Ell { .. } => {}
+            }
+        }
+        out.reverse();
+    }
+    Ok(out)
+}
+
+fn contour_to_polyline(segs: &[DSeg]) -> (Vec<V2>, Vec<String>) {
+    let mut pts = Vec::new();
+    let mut roles = Vec::new();
+    for s in segs {
+        let sub = sample_dgeom_open_pts(&s.geom, 32);
+        for p in sub {
+            pts.push(p);
+            roles.push(s.role.clone());
+        }
+    }
+    (pts, roles)
+}
+
 /// Boolean expression over primitive indices.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Node {
@@ -602,8 +810,12 @@ impl Builder<'_> {
                 }
                 Ok(ccw_polygon(&p, &nm))
             }
+            Op::Contour { segs } => {
+                let dsegs = eval_contour_segs(self.env, &f.name, segs)?;
+                Ok(contour_to_polyline(&dsegs))
+            }
             op => Err(GeomError(format!(
-                "{} '{}' cannot be revolved: only Rect and Polygon profiles can",
+                "{} '{}' cannot be revolved: only Rect, Polygon and Contour profiles can",
                 op.kind(),
                 f.name
             ))),
@@ -764,6 +976,10 @@ impl Builder<'_> {
                 }
                 let (pts, names) = ccw_polygon(&p, &nm);
                 self.profile(f, LShape::Poly { pts, names }, xf, suffix)
+            }
+            Op::Contour { segs } => {
+                let dsegs = eval_contour_segs(self.env, &f.name, segs)?;
+                self.profile(f, LShape::Contour { segs: dsegs }, xf, suffix)
             }
             Op::Polygons { polygons, holes, simplify_tol, min_hole_area, arc_tol } => {
                 if polygons.is_empty() {
@@ -2515,7 +2731,7 @@ fn stack_can_place_curved_bodies(scene: &Scene) -> bool {
                                 [p0[0].max(p1[0]), p0[1].max(p1[1]), 0.0],
                             ),
                             DGeom::Arc { c, r, .. } => Aabb::new([c[0] - r, c[1] - r, 0.0], [c[0] + r, c[1] + r, 0.0]),
-                            DGeom::Ell { c, a, b, .. } => {
+                            DGeom::Ell { c, a, b, .. } | DGeom::EllArc { c, a, b, .. } => {
                                 let rm = a.max(b);
                                 Aabb::new([c[0] - rm, c[1] - rm, 0.0], [c[0] + rm, c[1] + rm, 0.0])
                             }
@@ -2631,7 +2847,8 @@ pub fn needs_plc3(list: &FeatureList) -> bool {
             | Op::Circle { .. }
             | Op::Ellipse { .. }
             | Op::Polygon { .. }
-            | Op::Polygons { .. } => false,
+            | Op::Polygons { .. }
+            | Op::Contour { .. } => false,
             Op::Transform { input, .. } | Op::Pattern { input, .. } => is_3d_solid_tree(*input, by_id, depth + 1),
             Op::Union { ids } | Op::Intersect { ids } => ids.iter().all(|&c| is_3d_solid_tree(c, by_id, depth + 1)),
             Op::Difference { a, b } => {
@@ -2721,6 +2938,7 @@ pub fn needs_plc3(list: &FeatureList) -> bool {
                 | Op::Circle { .. }
                 | Op::Ellipse { .. }
                 | Op::RoundedRect { .. }
+                | Op::Contour { .. }
                 | Op::Polygons { .. } => true,
                 Op::Extrude { profile, taper_deg: Some(t), .. } => {
                     if env.eval(t, "").is_ok_and(|tv| tv.abs() > 0.0) {
@@ -2934,8 +3152,12 @@ impl Plc3Builder<'_> {
                 }
                 Ok(ccw_polygon(&p, &nm))
             }
+            Op::Contour { segs } => {
+                let dsegs = eval_contour_segs(self.env, &f.name, segs)?;
+                Ok(contour_to_polyline(&dsegs))
+            }
             op => Err(GeomError(format!(
-                "{} '{}' cannot be revolved: only Rect and Polygon profiles can",
+                "{} '{}' cannot be revolved: only Rect, Polygon and Contour profiles can",
                 op.kind(),
                 f.name
             ))),
@@ -3089,6 +3311,10 @@ impl Plc3Builder<'_> {
                 let (pts_ccw, nm_ccw) = ccw_polygon(&p, &nm);
                 Ok((LShape::Poly { pts: pts_ccw, names: nm_ccw }, Xf2::ID))
             }
+            Op::Contour { segs } => {
+                let dsegs = eval_contour_segs(self.env, &f.name, segs)?;
+                Ok((LShape::Contour { segs: dsegs }, Xf2::ID))
+            }
             op => Err(GeomError(format!("feature '{}' ({}) is not a basic 2D profile", f.name, op.kind()))),
         }
     }
@@ -3212,7 +3438,12 @@ impl Plc3Builder<'_> {
             return Err(GeomError(format!("feature '{}' is nested more than 256 levels deep", f.name)));
         }
         match &f.op {
-            Op::Rect { .. } | Op::RoundedRect { .. } | Op::Circle { .. } | Op::Ellipse { .. } | Op::Polygon { .. } => {
+            Op::Rect { .. }
+            | Op::RoundedRect { .. }
+            | Op::Circle { .. }
+            | Op::Ellipse { .. }
+            | Op::Polygon { .. }
+            | Op::Contour { .. } => {
                 let (shape, local_xf) = self.eval_basic_profile_shape(f)?;
                 Ok(ProfileExpr2::Leaf { fid: f.id, shape, xf: xf2.after(&local_xf), tag: tag.to_string() })
             }
@@ -3601,7 +3832,12 @@ impl Plc3Builder<'_> {
         };
 
         match &f.op {
-            Op::Rect { .. } | Op::RoundedRect { .. } | Op::Circle { .. } | Op::Ellipse { .. } | Op::Polygon { .. } => {
+            Op::Rect { .. }
+            | Op::RoundedRect { .. }
+            | Op::Circle { .. }
+            | Op::Ellipse { .. }
+            | Op::Polygon { .. }
+            | Op::Contour { .. } => {
                 let (shape, xf2) = self.eval_basic_profile_shape(f)?;
                 self.emit_profile(f, shape, xf2, pose, suffix)
             }

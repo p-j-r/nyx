@@ -367,6 +367,8 @@ pub struct GeomDomain3<'a> {
     sized_edges: Vec<(usize, f64)>,
     size_vert_bvh: Bvh3,
     sized_verts: Vec<([f64; 3], f64)>,
+    /// box-scoped size rules (`lo`, `hi`, optional allowed region IDs, target `h`)
+    box_rules: Vec<crate::meshing::cdt3d::BoxSizeRule3>,
     /// axis-aligned periodic face pairs whose planes are aligned and enforced parent->child by the lattice mesher
     periodic_axes: Vec<PeriodicAxis3>,
 }
@@ -400,7 +402,26 @@ impl<'a> GeomDomain3<'a> {
         let mut face_h = vec![f64::INFINITY; cx.facet_count()];
         let mut edge3_h = vec![f64::INFINITY; cx.edges3.len()];
         let mut vert_h = vec![f64::INFINITY; ev.vertices().len()];
+        let mut box_rules: Vec<crate::meshing::cdt3d::BoxSizeRule3> = Vec::new();
         for rule in ev.size_rules() {
+            if let Some([b_lo, b_hi]) = rule.region_box {
+                if let Some(rh) = rule.h {
+                    let lo = [
+                        b_lo[0].min(b_hi[0]),
+                        b_lo[1].min(b_hi[1]),
+                        b_lo[2].min(b_hi[2]),
+                    ];
+                    let hi = [
+                        b_lo[0].max(b_hi[0]),
+                        b_lo[1].max(b_hi[1]),
+                        b_lo[2].max(b_hi[2]),
+                    ];
+                    let rf = (rule.entities.kind == EntityKind::Regions)
+                        .then(|| rule.entities.ids.clone());
+                    box_rules.push((lo, hi, rf, rh));
+                }
+                continue;
+            }
             match rule.entities.kind {
                 EntityKind::Regions => {
                     if let Some(rh) = rule.h {
@@ -423,6 +444,15 @@ impl<'a> GeomDomain3<'a> {
                         if let (Some(md), Some(r)) = (rule.max_dev, cx.facet_radius(i as u32)) {
                             face_h[i] = face_h[i].min(chord_size(r, md));
                         }
+                        if let Some(md) = rule.max_dev {
+                            for (ei, e3) in cx.edges3.iter().enumerate() {
+                                if e3.faces.contains(&(i as u32)) {
+                                    if let Some(r) = edge3_radius(cx, ei) {
+                                        face_h[i] = face_h[i].min(chord_size(r, md));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 EntityKind::Edges => {
@@ -435,7 +465,13 @@ impl<'a> GeomDomain3<'a> {
                             edge3_h[i] = edge3_h[i].min(rh);
                         }
                         if let (Some(md), Some(r)) = (rule.max_dev, edge3_radius(cx, i)) {
-                            edge3_h[i] = edge3_h[i].min(chord_size(r, md));
+                            let hc = chord_size(r, md);
+                            edge3_h[i] = edge3_h[i].min(hc);
+                            for &fi in &cx.edges3[i].faces {
+                                if let Some(fh) = face_h.get_mut(fi as usize) {
+                                    *fh = fh.min(hc);
+                                }
+                            }
                         }
                     }
                 }
@@ -519,6 +555,7 @@ impl<'a> GeomDomain3<'a> {
             sized_edges: Vec::new(),
             size_vert_bvh: Bvh3::default(),
             sized_verts: Vec::new(),
+            box_rules,
             periodic_axes,
         };
         dom.rebuild_size_bvhs();
@@ -606,9 +643,21 @@ impl<'a> GeomDomain3<'a> {
     /// (ADR 83). `None`: no limit, so a mesh without face rules is the mesh it always was.
     pub fn with_max_dev(mut self, max_dev: Option<f64>) -> Self {
         if let Some(md) = max_dev {
+            let cx = self.ev.complex();
             for i in 0..self.face_h.len() {
-                if let Some(r) = self.ev.complex().facet_radius(i as u32) {
+                if let Some(r) = cx.facet_radius(i as u32) {
                     self.face_h[i] = self.face_h[i].min(chord_size(r, md));
+                }
+            }
+            for i in 0..self.edge3_h.len() {
+                if let Some(r) = edge3_radius(cx, i) {
+                    let hc = chord_size(r, md);
+                    self.edge3_h[i] = self.edge3_h[i].min(hc);
+                    for &fi in &cx.edges3[i].faces {
+                        if let Some(fh) = self.face_h.get_mut(fi as usize) {
+                            *fh = fh.min(hc);
+                        }
+                    }
                 }
             }
             self.rebuild_size_bvhs();
@@ -864,12 +913,33 @@ impl Domain3 for GeomDomain3<'_> {
                 .vert_h
                 .iter()
                 .any(|&h| h.is_finite() && h < 0.999 * h_glob)
+            || self
+                .box_rules
+                .iter()
+                .any(|&(_, _, _, h)| h.is_finite() && h < 0.999 * h_glob)
     }
     fn size_at(&self, p: [f64; 3]) -> Option<f64> {
-        // Smallest graded size requested by any face, 3D edge, or 3D vertex via `Bvh3` (`F0.2`, `F0.5`).
+        // Smallest graded size requested by any face, 3D edge, 3D vertex, or box-scoped rule (`F0.2`, `F0.5`, `O2-1`).
         let h_glob = self.coarsest_meshed_size();
         let mut best: Option<f64> = None;
         let qbox = Aabb3::from_point(p);
+
+        for (blo, bhi, reg_filter, bh) in &self.box_rules {
+            if let Some(rids) = reg_filter {
+                if !self.ev.classify(p).is_some_and(|r| rids.contains(&r)) {
+                    continue;
+                }
+            }
+            let cap = (h_glob - bh) / 0.3;
+            let dx = (blo[0] - p[0]).max(p[0] - bhi[0]).max(0.0);
+            let dy = (blo[1] - p[1]).max(p[1] - bhi[1]).max(0.0);
+            let dz = (blo[2] - p[2]).max(p[2] - bhi[2]).max(0.0);
+            let d = (dx * dx + dy * dy + dz * dz).sqrt();
+            if d < cap {
+                let s = bh + 0.3 * d;
+                best = Some(best.map_or(s, |b: f64| b.min(s)));
+            }
+        }
 
         if !self.size_face_bvh.is_empty() {
             self.size_face_bvh.visit_aabb(&qbox, |idx| {

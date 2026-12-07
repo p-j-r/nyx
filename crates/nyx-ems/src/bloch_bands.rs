@@ -647,6 +647,10 @@ pub fn solve_bloch_bands_mixed(
 
     let mut diag = crate::diag::EmsDiag::new("hermitian_shift_invert");
     diag.record_mode_residuals("hermitian_shift_invert", last_residuals, all_converged, Some(last_restarts));
+    if n_bands_out < spec.n_modes {
+        let msg = format!("requested {} bloch_bands mode(s) per k-point, found at least {n_bands_out}", spec.n_modes);
+        diag.push_warning("fewer_modes_found", nyx_physics::DiagnosticSeverity::Warning, &msg);
+    }
     let (diagnostics, error_budget) = diag.finish();
 
     let log = vec![format!(

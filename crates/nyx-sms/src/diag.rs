@@ -330,7 +330,34 @@ pub(crate) fn maybe_warn_ignored_residual_stress(problem: &crate::problem::Probl
     }
 }
 
-/// Populates `physics` / `study` if unset and attaches cross-study diagnostics such as `ignored_residual_stress`.
+/// Emits a structured `"fewer_modes_found"` warning whenever an SMS eigenmode study returns
+/// fewer modes than requested (`P2-4`).
+pub(crate) fn maybe_warn_fewer_modes(problem: &crate::problem::Problem, result: &mut SolveResult) {
+    let requested = match problem.study {
+        crate::problem::Study::Eigenfrequency { n_modes, .. }
+        | crate::problem::Study::AxisymmetricEigenfrequency { n_modes, .. }
+        | crate::problem::Study::Modes { n_modes, .. } => n_modes,
+        _ => return,
+    };
+    let found = result.solutions.len();
+    if found >= requested {
+        return;
+    }
+    let diag = result.diagnostics.get_or_insert_with(SolverDiagnostics::default);
+    if diag.warnings.iter().any(|w| w.code == "fewer_modes_found") {
+        return;
+    }
+    let msg = format!("requested {requested} {} mode(s), found {found}", problem.study.kind());
+    diag.warnings.push(DiagnosticWarning {
+        code: "fewer_modes_found".into(),
+        severity: DiagnosticSeverity::Warning,
+        message: msg.clone(),
+    });
+    result.log.push(format!("warning: {msg}"));
+}
+
+/// Populates `physics` / `study` if unset and attaches cross-study diagnostics such as `ignored_residual_stress`
+/// and `fewer_modes_found`.
 pub(crate) fn finalize_sms_result(problem: &crate::problem::Problem, result: &mut SolveResult) {
     if result.physics.is_empty() {
         result.physics = "sms".into();
@@ -339,4 +366,5 @@ pub(crate) fn finalize_sms_result(problem: &crate::problem::Problem, result: &mu
         result.study = problem.study.kind().into();
     }
     maybe_warn_ignored_residual_stress(problem, result);
+    maybe_warn_fewer_modes(problem, result);
 }
