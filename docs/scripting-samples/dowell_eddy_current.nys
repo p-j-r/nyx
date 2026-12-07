@@ -1,0 +1,50 @@
+# dowell_eddy_current.nys -- Two-layer AC foil winding eddy-current & complex impedance Z(f).
+#
+# Uses `dfs::magnetodynamic` (2D cross_section formulation) with two massive copper
+# foil conductors separated by an insulating air gap, extracting `R_ac_over_R_dc`
+# and `impedance_matrix_Ohm` via `nyx.analyse("inductance_matrix", physics="dfs")`.
+# Check syntax: nyx check docs/scripting-samples/dowell_eddy_current.nys --workspace .
+
+nyx.project_new(title="Dowell Foil Eddy-Current Winding", dim=2, ephemeral=True)
+
+nyx.add_rect(name="window", min=[0.0, 0.0], max=[0.01, 0.0032])
+nyx.add_rect(name="foil1_r", min=[0.0, 0.0], max=[0.01, 0.001])
+nyx.add_rect(name="foil2_r", min=[0.0, 0.0012], max=[0.01, 0.0022])
+nyx.add_overlay(
+    regions=[
+        {"name": "Air", "input": "window"},
+        {"name": "Layer1", "input": "foil1_r"},
+        {"name": "Layer2", "input": "foil2_r"},
+    ]
+)
+nyx.set_mesh(h=5.0e-4)
+nyx.add_size(name="foil_fine", sel="region(Layer1) | region(Layer2)", h=1.5e-4)
+
+nyx.add_physics(
+    physics="dfs",
+    study="magnetodynamic",
+    order=2,
+    study_params={"freq": 25.0e3, "formulation": "cross_section"},
+)
+nyx.set_material(physics="dfs", region="Layer1", material="copper")
+nyx.set_material(physics="dfs", region="Layer2", material="copper")
+nyx.set_material(physics="dfs", region="Air", material={"sigma": 0.0, "mu_r": 1.0})
+
+nyx.add_condition(
+    physics="dfs",
+    on="region(Layer1)",
+    kind="coil",
+    params={"name": "layer_1", "current": 10.0, "turns": 1, "stranded": False},
+)
+nyx.add_condition(
+    physics="dfs",
+    on="region(Layer2)",
+    kind="coil",
+    params={"name": "layer_2", "current": 10.0, "turns": 1, "stranded": False},
+)
+nyx.add_condition(physics="dfs", on="outer & plane(z = 0.0032)", kind="ground", params={})
+
+nyx.solve_run(physics="dfs")
+z_res = nyx.analyse(analysis="inductance_matrix", physics="dfs")
+print("Impedance Z(f):", z_res["impedance_matrix_Ohm"])
+z_res

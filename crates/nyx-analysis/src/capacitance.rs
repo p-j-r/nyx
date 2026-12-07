@@ -1598,12 +1598,12 @@ pub fn inductance_matrix(result: &SolveResult) -> Result<InductanceMatrixData, E
         .ok_or_else(|| Error::invalid("the result carries no inductance matrix (run a magnetostatic study of dfs)"))
 }
 
-/// True when `result` carries a magnetostatic inductance matrix payload.
+/// True when `result` carries a magnetostatic or magnetodynamic inductance/impedance matrix payload.
 pub fn inductance_matrix_applies(result: &SolveResult) -> bool {
-    InductanceMatrixData::of(result).is_some()
+    InductanceMatrixData::of(result).is_some() || result.scalars.iter().any(|(k, _)| k == "impedance_matrix_data")
 }
 
-/// Multi-terminal magnetostatic inductance matrix analysis behind the [`Analysis`] trait.
+/// Multi-terminal magnetostatic inductance and magnetodynamic complex impedance matrix analysis behind the [`Analysis`] trait.
 pub struct InductanceMatrixAnalysis;
 
 impl Analysis for InductanceMatrixAnalysis {
@@ -1612,7 +1612,7 @@ impl Analysis for InductanceMatrixAnalysis {
     }
 
     fn name(&self) -> &'static str {
-        "Multi-terminal inductance matrix"
+        "Multi-terminal inductance and complex impedance matrix"
     }
 
     fn applies_to(&self, result: &SolveResult) -> bool {
@@ -1620,12 +1620,30 @@ impl Analysis for InductanceMatrixAnalysis {
     }
 
     fn run(&self, _mesh: &Mesh, result: &SolveResult) -> Result<Value, Error> {
-        let ind = inductance_matrix(result)?;
-        Ok(json!({
-            "terminals": ind.terminals,
-            "inductance_matrix_H": ind.inductance_matrix_h,
-            "formulation": ind.formulation,
-        }))
+        let z_opt = result.scalars.iter().find(|(k, _)| k == "impedance_matrix_data").and_then(|(_, s)| match s {
+            nyx_physics::Scalar::Text(t) => serde_json::from_str::<Value>(t).ok(),
+            nyx_physics::Scalar::Num(_) => None,
+        });
+        if let Some(ind) = InductanceMatrixData::of(result) {
+            let mut out = json!({
+                "terminals": ind.terminals,
+                "inductance_matrix_H": ind.inductance_matrix_h,
+                "formulation": ind.formulation,
+            });
+            if let (Some(z_val), Some(obj)) = (z_opt, out.as_object_mut()) {
+                obj.insert("impedance_matrix_Ohm".into(), z_val);
+            }
+            Ok(out)
+        } else if let Some(z_val) = z_opt {
+            Ok(json!({
+                "terminals": z_val.get("terminals").cloned().unwrap_or_else(|| json!([])),
+                "formulation": z_val.get("formulation").cloned().unwrap_or_else(|| json!("magnetodynamic")),
+                "impedance_matrix_Ohm": z_val,
+            }))
+        } else {
+            let _ = inductance_matrix(result)?;
+            unreachable!()
+        }
     }
 }
 
@@ -1670,6 +1688,41 @@ mod tests {
         assert_eq!(ind_json["terminals"], json!(["loop1"]));
         assert_eq!(ind_json["inductance_matrix_H"][0][0].as_f64().unwrap(), 150e-12);
         assert_eq!(ind_json["formulation"], json!("mixed_3d"));
+        assert!(ind_json.get("impedance_matrix_Ohm").is_none());
+
+        let z_res = SolveResult {
+            physics: "dfs".into(),
+            study: "magnetodynamic".into(),
+            scalars: vec![
+                ind.scalar(),
+                (
+                    "impedance_matrix_data".into(),
+                    nyx_physics::Scalar::Text(
+                        json!({
+                            "terminals": ["loop1"],
+                            "freq_hz": 1.0e5,
+                            "unit": "Ohm/m",
+                            "inductance_unit": "H/m",
+                            "formulation": "cross_section_2d",
+                            "z_re": [[0.12]],
+                            "z_im": [[0.94]],
+                            "r_ac": [0.12],
+                            "r_dc": [0.05],
+                            "r_ac_over_r_dc": [2.4],
+                            "r_ac_over_r_dc_total": 2.4,
+                        })
+                        .to_string(),
+                    ),
+                ),
+            ],
+            ..Default::default()
+        };
+        assert!(InductanceMatrixAnalysis.applies_to(&z_res));
+        let z_json = InductanceMatrixAnalysis.run(&mesh, &z_res).unwrap();
+        assert_eq!(z_json["inductance_matrix_H"][0][0].as_f64().unwrap(), 150e-12);
+        assert_eq!(z_json["impedance_matrix_Ohm"]["z_re"][0][0].as_f64().unwrap(), 0.12);
+        assert_eq!(z_json["impedance_matrix_Ohm"]["z_im"][0][0].as_f64().unwrap(), 0.94);
+        assert_eq!(z_json["impedance_matrix_Ohm"]["r_ac_over_r_dc"][0].as_f64().unwrap(), 2.4);
 
         let empty = SolveResult::default();
         assert!(!CapacitanceMatrixAnalysis.applies_to(&empty));

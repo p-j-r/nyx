@@ -11,7 +11,7 @@ use crate::common::{
     assemble_laplace_ie_mixed, assemble_laplace_ie_mixed_weighted, assemble_mass_mixed_weighted, assemble_source_field,
     assemble_source_mixed_weighted, axi_weight, cell_tensor_gradient, cell_tensor_mixed, cell_values_at_nodes_mixed,
     cell_values_mixed, check_bcs_active_mixed, check_bcs_active_simplex, classify_ie_outer_facets_mixed, components,
-    dirichlet_constraints_field, farfield_centroid_mixed_weighted, integrate_boundary_scalar_mixed,
+    dirichlet_constraints_field, domain_prop_or, farfield_centroid_mixed_weighted, integrate_boundary_scalar_mixed,
     mesh_has_curved_edges, minmax, plane_tensors, plane_tensors_mixed, resolve_ie_domains_mixed,
     sample_mixed_gradients_at_nodes, validate_axisymmetric_mixed,
 };
@@ -31,7 +31,7 @@ use femcore::linalg::snes::{newton, LineSearch, NewtonOptions};
 use femcore::linalg::ts::bdf::{bdf_solve, BdfOptions};
 use femcore::material::M3;
 use femcore::mesh::mixed::MixedDiscretisation;
-use femcore::props::{LinearSolver, Materials, TensorKind};
+use femcore::props::{LinearSolver, TensorKind};
 use femcore::vvuq::{SourceField, UniformSource};
 use nyx_physics::{
     cell_fields_of, discretise, discretise_mixed, CellField, Discretisation, Field, Mesh, Scalar, Solution, SolveResult,
@@ -62,15 +62,6 @@ fn reject_curved_simplex(mesh: &Discretisation) -> Result<(), String> {
         return Err("unsupported: heat transfer does not support 3D curved simplex edge nodes (R32)".into());
     }
     Ok(())
-}
-
-fn domain_prop_or(materials: &Materials, dom: i32, primary: &str, alias: &str, fallback: f64) -> f64 {
-    if let Some(dmap) = materials.domains.get(&dom) {
-        if let Some(&v) = dmap.get(primary).or_else(|| dmap.get(alias)) {
-            return v;
-        }
-    }
-    materials.default.get(primary).or_else(|| materials.default.get(alias)).copied().unwrap_or(fallback)
 }
 
 fn resolve_cell_perfusion(cell_labels: &[i32], spec: &Problem) -> Result<(Vec<f64>, Vec<f64>, bool), String> {
@@ -2222,7 +2213,11 @@ fn solve_nonlinear_heat_states_simplex<const D: usize, S: SourceField<D>>(
         | Study::Conduction
         | Study::AxisymmetricConduction
         | Study::AxisymmetricHeatStationary
-        | Study::Magnetostatic { .. } => {
+        | Study::HeatHarmonic { .. }
+        | Study::AxisymmetricHeatHarmonic { .. }
+        | Study::Magnetostatic { .. }
+        | Study::Magnetodynamic { .. }
+        | Study::AxisymmetricMagnetodynamic { .. } => {
             Err("heat transfer simplex solver supports heat_stationary and heat_transient".into())
         }
     }
@@ -3059,7 +3054,11 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
         | Study::Conduction
         | Study::AxisymmetricConduction
         | Study::AxisymmetricHeatStationary
-        | Study::Magnetostatic { .. } => {
+        | Study::HeatHarmonic { .. }
+        | Study::AxisymmetricHeatHarmonic { .. }
+        | Study::Magnetostatic { .. }
+        | Study::Magnetodynamic { .. }
+        | Study::AxisymmetricMagnetodynamic { .. } => {
             Err("heat transfer simplex solver supports heat_stationary and heat_transient".into())
         }
     }
@@ -3667,7 +3666,11 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
         | Study::AxisymmetricElectrostatic
         | Study::Conduction
         | Study::AxisymmetricConduction
-        | Study::Magnetostatic { .. } => {
+        | Study::Magnetostatic { .. }
+        | Study::HeatHarmonic { .. }
+        | Study::AxisymmetricHeatHarmonic { .. }
+        | Study::Magnetodynamic { .. }
+        | Study::AxisymmetricMagnetodynamic { .. } => {
             return Err("heat transfer supports the stationary and transient studies".into());
         }
     };
@@ -4464,7 +4467,11 @@ fn solve_nonlinear_heat_mixed_impl(
         | Study::AxisymmetricElectrostatic
         | Study::Conduction
         | Study::AxisymmetricConduction
-        | Study::Magnetostatic { .. } => {
+        | Study::Magnetostatic { .. }
+        | Study::HeatHarmonic { .. }
+        | Study::AxisymmetricHeatHarmonic { .. }
+        | Study::Magnetodynamic { .. }
+        | Study::AxisymmetricMagnetodynamic { .. } => {
             return Err("heat transfer supports the stationary and transient studies".into());
         }
     };

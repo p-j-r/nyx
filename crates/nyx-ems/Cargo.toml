@@ -13,7 +13,7 @@ nyx-physics = { path = "../nyx-physics" }
 femcore = { path = "../femcore" }
 blake3 = "1"
 serde = { workspace = true }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json.workspace = true
 rayon = "1"
 wgpu = { version = "30", optional = true }
 pollster = { version = "1.0", optional = true }

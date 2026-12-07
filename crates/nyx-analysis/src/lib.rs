@@ -42,6 +42,7 @@ pub mod raster;
 pub mod samples;
 pub mod section;
 pub mod thermo_optic;
+pub mod thermoelastic;
 pub mod tls;
 pub mod transmission_line;
 pub mod uq;
@@ -119,6 +120,10 @@ pub use piezo_resonator::{
 };
 pub use samples::{classify_axisymmetric_modes, polarization_input, AxisymmetricModeClass, PolarizationInput};
 pub use thermo_optic::{thermo_optic_applies, thermo_optic_with_params, ThermoOpticAnalysis};
+pub use thermoelastic::{
+    thermoelastic_q_applies, thermoelastic_q_with_params, DomainThermoelasticLoss, ThermoelasticQAnalysis,
+    ThermoelasticQReport,
+};
 pub use tls::{
     tls_participation, tls_participation_applies, tls_participation_quasi_electrostatic, tls_participation_with_params,
     tls_r0_plateau_check, QuasiElectrostaticTlsMode, R0PlateauCheck, TlsDistanceBin, TlsParticipationAnalysis,

@@ -1377,17 +1377,28 @@ fn solve_coupled_multi_models_opts(
         }
     }
 
-    // When running intra-physics electrothermal (`dfs::conduction <-> dfs::heat_stationary`), expose
-    // `P_joule (W)` and matching-order `V` / `Q_joule` directly on `heat_res` so single-physics `Project`
-    // callers can inspect both electrical and thermal quantities on `"dfs"`.
+    // When running intra-physics electrothermal (`dfs::{conduction,magnetodynamic} <-> dfs::heat_stationary`),
+    // expose `P_joule (W)`, impedance/inductance scalars, and matching-order fields directly on `heat_res`
+    // so single-physics `Project` callers can inspect both electrical and thermal quantities on `"dfs"`.
     if let (Some((_, aspec)), Some(ref ar)) = (aux_src, &state.aux_res) {
         if aspec.physics == heat_spec.physics {
             if let Some((_, Scalar::Num(pj))) = ar.scalars.iter().find(|(k, _)| k == "P_joule (W)") {
                 state.heat_res.scalars.push(("P_joule (W)".into(), Scalar::Num(*pj * cfg.source_scale)));
             }
+            for (k, v) in &ar.scalars {
+                if (k == "inductance matrix"
+                    || k == "impedance_matrix_data"
+                    || k == "R_ac_over_R_dc"
+                    || k.starts_with("R_ac")
+                    || k.starts_with("R_dc"))
+                    && !state.heat_res.scalars.iter().any(|(ek, _)| ek == k)
+                {
+                    state.heat_res.scalars.push((k.clone(), v.clone()));
+                }
+            }
             if let (Some(src_sol), Some(heat_sol)) = (ar.solutions.last(), state.heat_res.solutions.last_mut()) {
                 let n_expect = heat_sol.field("T").map_or(0, |f| f.values.len());
-                for fname in ["V", "Q_joule"] {
+                for fname in ["V", "|A|", "|B|", "Q_joule"] {
                     if heat_sol.field(fname).is_none() {
                         if let Some(f) = src_sol.field(fname).filter(|f| f.values.len() == n_expect) {
                             let vals = if fname == "Q_joule" && (cfg.source_scale - 1.0).abs() > 0.0 {
@@ -1447,7 +1458,7 @@ fn coupled_plan<'a>(project: &'a Project, targets: &[String]) -> Result<Option<C
     let Some(heat_spec) = project.spec("dfs") else {
         return Ok(None);
     };
-    if heat_spec.study.kind != "heat_stationary" {
+    if !matches!(heat_spec.study.kind.as_str(), "heat_stationary" | "axisymmetric_heat_stationary") {
         return Ok(None);
     }
     let aux_spec = cfg.auxiliary.as_ref();

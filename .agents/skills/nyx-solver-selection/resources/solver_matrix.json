@@ -105,6 +105,14 @@
           ]
         },
         {
+          "id": "cqed_magnetodynamic",
+          "label": "AC eddy currents, skin/proximity losses R_ac/R_dc, or complex impedance Z(f)",
+          "description": "2D cross-section, 2D axisymmetric, or 3D A-psi magnetodynamics (freq > 0 Hz) with massive/stranded coils, Q_joule, and analyse(\"inductance_matrix\") impedance_matrix_Ohm.",
+          "recipe_ids": [
+            "dfs_magnetodynamic"
+          ]
+        },
+        {
           "id": "cqed_cavity",
           "label": "3D cavity/qubit eigenmodes, EPR, Craig-Bampton / Fock Hamiltonian, or Purcell T_1",
           "description": "Planar sheet-stack or 3D cavity with lumped_jj, lumped_port, and surface_impedance BCS thin films.",
@@ -358,6 +366,14 @@
           "recipe_ids": [
             "sms_driven"
           ]
+        },
+        {
+          "id": "mems_ted",
+          "label": "Thermoelastic damping Q_TED and adiabatic/isothermal frequency shift df/f",
+          "description": "Zener / Lifshitz-Roukes coupled harmonic heat perturbation computed from sms eigenmodes via analyse(\"thermoelastic_q\").",
+          "recipe_ids": [
+            "sms_thermoelastic_q"
+          ]
         }
       ]
     },
@@ -381,6 +397,14 @@
           "description": "Time-dependent thermal evolution from initial field t0 to t_end.",
           "recipe_ids": [
             "dfs_heat_transient"
+          ]
+        },
+        {
+          "id": "th_harmonic",
+          "label": "Frequency-domain harmonic thermal waves T_tilde(x, omega) (dfs::heat_harmonic)",
+          "description": "AC steady-state thermal diffusion at freq > 0 Hz with complex heat_source / Q_im in 2D, axisymmetric (r, z), or 3D.",
+          "recipe_ids": [
+            "dfs_heat_harmonic"
           ]
         },
         {
@@ -2615,6 +2639,209 @@
         "docs/api/sensitivity_run.md",
         "docs/api/optimize_run.md"
       ]
+    },
+    {
+      "id": "dfs_magnetodynamic",
+      "domain": "cqed",
+      "title": "Frequency-Domain Magnetodynamics & Eddy Currents (dfs::magnetodynamic)",
+      "when_to_pick": "Computing AC skin/proximity effects (Dowell winding losses, round-wire Bessel skin effect), complex coil/port impedance Z(f) = R_ac(f) + j omega L(f), volumetric Joule heating Q_joule, or two-way electrothermal coil heating.",
+      "when_not_to_pick": "Do not pick for DC / lossless London superconducting kinetic inductance (use dfs::magnetostatic instead, O8-2).",
+      "alternatives": [
+        "dfs_magnetostatic",
+        "multiphysics_anderson_thermal"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "dfs",
+      "study": "magnetodynamic",
+      "order": 2,
+      "study_params": {
+        "freq": 50000.0,
+        "formulation": "auto"
+      },
+      "physics_params": {
+        "solver": "auto",
+        "tol": 1e-10
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "h": "skin_depth / 3"
+        },
+        "notes": "Use order=2 in 2D planar/axisymmetric and order=1 in 3D av_3d (Nedelec A + H1 conducting psi). Resolve skin depth delta = sqrt(2/(omega*mu*sigma)) with >= 3 elements across conductor thickness."
+      },
+      "conditions": [
+        {
+          "physics": "dfs",
+          "kind": "coil",
+          "on_example": "wire",
+          "params": {
+            "name": "wire_1",
+            "current": 10.0,
+            "turns": 1,
+            "stranded": false
+          },
+          "note": "2D massive or stranded coil excitation extracting Z(f) and R_ac/R_dc."
+        },
+        {
+          "physics": "dfs",
+          "kind": "magnetic_field",
+          "on_example": "outer",
+          "params": {
+            "h": [
+              0.0,
+              0.0,
+              1.0
+            ]
+          },
+          "note": "Applied tangential H0 boundary excitation for induction heating."
+        },
+        {
+          "physics": "dfs",
+          "kind": "voltage",
+          "on_example": "port_in",
+          "params": {
+            "value": 1.0
+          },
+          "note": "3D av_3d port terminal voltage paired with ground."
+        },
+        {
+          "physics": "dfs",
+          "kind": "ground",
+          "on_example": "outer",
+          "params": {},
+          "note": "Pins A = 0 on outer magnetic wall / 3D reference terminal."
+        }
+      ],
+      "analyses": [
+        "inductance_matrix"
+      ],
+      "verification": "Verify discrete power balance P_joule == 0.5 Re(I^H Z I) and check R_ac/R_dc against analytical skin/Dowell limits.",
+      "references": [
+        "O8-1",
+        "O8-2",
+        "crates/nyx-dfs/src/magnetodynamic.rs"
+      ]
+    },
+    {
+      "id": "dfs_heat_harmonic",
+      "domain": "thermal_multiphysics",
+      "title": "Frequency-Domain Harmonic Heat Transfer (dfs::heat_harmonic)",
+      "when_to_pick": "Computing complex temperature oscillations T_tilde(x, omega) in 2D planar, 2D axisymmetric (r, z), or 3D under time-harmonic heating exp(+j omega t).",
+      "when_not_to_pick": "Do not pick for time-domain transient pulses (use dfs::heat_transient) or MEMS Q_TED from sms eigenmodes (use analyse(\"thermoelastic_q\") directly on sms).",
+      "alternatives": [
+        "dfs_heat_stationary",
+        "dfs_heat_transient",
+        "sms_thermoelastic_q"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "dfs",
+      "study": "heat_harmonic",
+      "order": 2,
+      "study_params": {
+        "freq": 1000.0
+      },
+      "physics_params": {
+        "solver": "auto",
+        "tol": 1e-10
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "h": "thermal_diffusion_length / 4"
+        },
+        "notes": "Resolve thermal diffusion length l_th = sqrt(2*k/(omega*rho*Cp)) near modulated sources and boundaries."
+      },
+      "conditions": [
+        {
+          "physics": "dfs",
+          "kind": "temperature",
+          "on_example": "sink",
+          "params": {
+            "value": 0.0
+          },
+          "note": "Isothermal (delta T = 0) AC boundary."
+        },
+        {
+          "physics": "dfs",
+          "kind": "flux",
+          "on_example": "heater",
+          "params": {
+            "value": 100.0
+          },
+          "note": "Modulated inward heat flux phasor amplitude."
+        },
+        {
+          "physics": "dfs",
+          "kind": "convection",
+          "on_example": "outer",
+          "params": {
+            "h": 10.0,
+            "t_ext": 0.0
+          },
+          "note": "Robin boundary transfer coefficient."
+        }
+      ],
+      "analyses": [],
+      "verification": "Check Re/Im T phasor against 1D thermal-wave or Bessel cylinder closed form.",
+      "references": [
+        "O6-1",
+        "H4-1",
+        "crates/nyx-dfs/src/heat_harmonic.rs"
+      ]
+    },
+    {
+      "id": "sms_thermoelastic_q",
+      "domain": "mems_piezo",
+      "title": "Zener / Lifshitz-Roukes Thermoelastic Damping Q_TED (analyse thermoelastic_q)",
+      "when_to_pick": "Computing finite-element Zener / Lifshitz-Roukes thermoelastic damping quality factor Q_TED and thermoelastic frequency shift df/f from solved sms mechanical eigenmodes.",
+      "when_not_to_pick": "Do not use when viscoelastic Akhiezer/material damping Q_m or PML anchor loss Q_anchor is needed instead (those come directly from sms::eigenfrequency).",
+      "alternatives": [
+        "sms_eigenfrequency",
+        "sms_axisymmetric_eigenfrequency"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "sms",
+      "study": "eigenfrequency",
+      "order": 2,
+      "study_params": {
+        "n_modes": 6,
+        "f_search": 1000000.0,
+        "damping": "off"
+      },
+      "physics_params": {
+        "plane": "stress"
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "h": "beam_thickness / 6"
+        },
+        "notes": "Use P2 elements (order=2) through the flexural thickness so thermal gradient dT_tilde/dz across beam thickness is well resolved."
+      },
+      "conditions": [
+        {
+          "physics": "sms",
+          "kind": "fixed",
+          "on_example": "clamp",
+          "params": {},
+          "note": "Fixed mechanical anchor; thermal boundary defaults to adiabatic unless isothermal_boundaries is passed."
+        }
+      ],
+      "analyses": [
+        "thermoelastic_q"
+      ],
+      "verification": "Check energy_balance_rel_err < 1e-6 between thermoelastic dissipation integral and work integral.",
+      "references": [
+        "O6-1",
+        "H4-1",
+        "crates/nyx-analysis/src/thermoelastic.rs"
+      ]
     }
   ],
   "incompatibilities": [
@@ -2917,6 +3144,17 @@
       "two_way_loop_supported": false,
       "cross_mesh_supported": false,
       "application": "Static magnetic bias field B for magneto-optic / gyrotropic or Hall graphene characterization."
+    },
+    {
+      "source_physics": "dfs",
+      "source_study": "magnetodynamic",
+      "export_field": "dfs.Q_joule",
+      "target_physics": "dfs",
+      "import_field": "dfs.heat_source",
+      "role": "heat_source",
+      "two_way_loop_supported": true,
+      "cross_mesh_supported": true,
+      "application": "Two-way AC electrothermal Anderson loop (set_coupled_loop auxiliary magnetodynamic <-> heat_stationary / axisymmetric_heat_stationary with sigma(T))."
     }
   ]
 }

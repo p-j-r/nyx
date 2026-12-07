@@ -11,11 +11,14 @@
 
 pub mod ac_loss;
 mod common;
+mod complex_scalar;
 pub mod conduction;
 mod diag;
 pub mod electro;
 pub mod heat;
+pub mod heat_harmonic;
 pub mod magneto;
+pub mod magnetodynamic;
 pub mod planar_bem;
 pub mod problem;
 pub mod sensitivity;
@@ -29,7 +32,9 @@ pub use electro::{
     ElectroAssembly, EPS0,
 };
 pub use heat::{assemble_heat, heat_fields, solve_heat, solve_heat_mixed, solve_heat_states, HeatStates, HeatSystem};
+pub use heat_harmonic::{solve_heat_harmonic, solve_heat_harmonic_mixed};
 pub use magneto::{solve_magnetostatics, solve_magnetostatics_mixed, MU0};
+pub use magnetodynamic::{solve_magnetodynamic, solve_magnetodynamic_mixed};
 pub use planar_bem::{layered_greens_function, solve_planar_bem, LayeredStack};
 pub use problem::{decode, Bc, BcKind, IeCoordKind, IeProfile, InfiniteElementSpec, Problem, Study, SIGMA_SB};
 
@@ -238,6 +243,36 @@ impl Physics for Dfs {
                 },
             },
             StudyDesc {
+                kind: "heat_harmonic".into(),
+                name: "Heat transfer, frequency-domain harmonic".into(),
+                doc: "Complex temperature phasor under time-harmonic heating e^{+j omega t}: -div(k grad T) + (w_b + j omega rho Cp) T = Q_re + j Q_im.".into(),
+                dims: Dims::Both,
+                params: {
+                    let mut p = vec![
+                        ParamDesc::number("freq", "Frequency", "Hz", 1.0e6, "modulation / excitation frequency f >= 0 Hz (omega = 2*pi*f)")
+                            .required()
+                            .range(Some(0.0), None),
+                    ];
+                    p.extend(bioheat_params());
+                    p
+                },
+            },
+            StudyDesc {
+                kind: "axisymmetric_heat_harmonic".into(),
+                name: "Heat transfer, harmonic axisymmetric".into(),
+                doc: "Axisymmetric frequency-domain harmonic heat transfer in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure).".into(),
+                dims: Dims::Two,
+                params: {
+                    let mut p = vec![
+                        ParamDesc::number("freq", "Frequency", "Hz", 1.0e6, "modulation / excitation frequency f >= 0 Hz (omega = 2*pi*f)")
+                            .required()
+                            .range(Some(0.0), None),
+                    ];
+                    p.extend(bioheat_params());
+                    p
+                },
+            },
+            StudyDesc {
                 kind: "magnetostatic".into(),
                 name: "Magnetostatics (London / inductance)".into(),
                 doc: "Magnetic vector potential, London supercurrent sheets and multi-terminal inductance matrix."
@@ -250,6 +285,35 @@ impl Physics for Dfs {
                     "auto",
                     "auto: cross_section in 2D, mixed_3d in 3D",
                 )],
+            },
+            StudyDesc {
+                kind: "magnetodynamic".into(),
+                name: "Magnetodynamics (eddy currents / skin effect)".into(),
+                doc: "Time-harmonic eddy-current and skin/proximity-effect A-V solver at frequency f >= 0 Hz, computing complex impedance Z(f), R_ac/R_dc, B, J, and Joule heating Q_joule.".into(),
+                dims: Dims::Both,
+                params: vec![
+                    ParamDesc::number("freq", "Frequency", "Hz", 1.0e3, "excitation frequency f >= 0 Hz")
+                        .required()
+                        .range(Some(0.0), None),
+                    ParamDesc::choice(
+                        "formulation",
+                        "Formulation",
+                        &["auto", "cross_section", "av_3d"],
+                        "auto",
+                        "auto: cross_section in 2D, av_3d in 3D",
+                    ),
+                ],
+            },
+            StudyDesc {
+                kind: "axisymmetric_magnetodynamic".into(),
+                name: "Magnetodynamics, axisymmetric".into(),
+                doc: "Axisymmetric time-harmonic eddy-current and skin-effect solver in (r, z) cylindrical meridian coordinates (A_phi, B, J_phi, Q_joule, complex Z(f)).".into(),
+                dims: Dims::Two,
+                params: vec![
+                    ParamDesc::number("freq", "Frequency", "Hz", 1.0e3, "excitation frequency f >= 0 Hz")
+                        .required()
+                        .range(Some(0.0), None),
+                ],
             },
         ]
     }
@@ -521,10 +585,31 @@ impl Physics for Dfs {
             b(
                 "flux_loop",
                 "Fluxoid / hole loop",
-                "Superconducting loop or hole carrying trapped flux or circulatory stream excitation (magnetostatics).",
+                "Superconducting loop or hole carrying trapped flux or circulatory stream excitation (magnetostatics, magnetodynamics).",
                 vec![
                     ParamDesc::text("name", "Loop name", "", "unique loop identifier").required(),
                     ParamDesc::number("flux_wb", "Trapped flux", "Wb", 0.0, "fluxoid value in Webers"),
+                ],
+            ),
+            BcDesc {
+                kind: "coil".into(),
+                name: "Coil excitation".into(),
+                doc: "Domain-applied winding/conductor coil with net imposed current (massive skin/proximity or stranded uniform current, magnetodynamics).".into(),
+                applies: Applies::Domain,
+                params: vec![
+                    ParamDesc::text("name", "Coil name", "", "unique coil identifier").required(),
+                    ParamDesc::number("current", "Coil current", "A", 1.0, "peak current per turn in Amperes"),
+                    ParamDesc::integer("turns", "Number of turns", 1, 1, "turn count N >= 1").range(Some(1.0), None),
+                    ParamDesc::boolean("stranded", "Stranded uniform winding", false, "if true, imposes uniform current density J = N*I/Area; if false, solves self-consistent voltage/current with eddy currents"),
+                ],
+            },
+            b(
+                "magnetic_field",
+                "Applied magnetic field",
+                "Uniform tangential external magnetic field H_0 applied on outer boundaries (magnetodynamics).",
+                vec![
+                    ParamDesc::vector("h", "Magnetic field H_0", "A/m", 3, "applied external field vector [Hx, Hy, Hz] in A/m")
+                        .default_vector(vec![0.0, 0.0, 0.0]),
                 ],
             ),
         ]
@@ -554,7 +639,14 @@ impl Physics for Dfs {
                 "Electrical conductivity",
                 "S/m",
                 Tensor,
-                &["electrostatic", "axisymmetric_electrostatic", "conduction", "axisymmetric_conduction"],
+                &[
+                    "electrostatic",
+                    "axisymmetric_electrostatic",
+                    "conduction",
+                    "axisymmetric_conduction",
+                    "magnetodynamic",
+                    "axisymmetric_magnetodynamic",
+                ],
                 Some(0.0),
             ),
             PropDesc::new(
@@ -570,17 +662,51 @@ impl Physics for Dfs {
                 "Thermal conductivity",
                 "W/(m K)",
                 Tensor,
-                &["heat_stationary", "axisymmetric_heat_stationary", "heat_transient"],
+                &[
+                    "heat_stationary",
+                    "axisymmetric_heat_stationary",
+                    "heat_transient",
+                    "heat_harmonic",
+                    "axisymmetric_heat_harmonic",
+                ],
                 None,
             ),
-            PropDesc::new("rho", "Density", "kg/m^3", Scalar, &["heat_transient"], None),
-            PropDesc::new("Cp", "Specific heat", "J/(kg K)", Scalar, &["heat_transient"], None),
+            PropDesc::new(
+                "rho",
+                "Density",
+                "kg/m^3",
+                Scalar,
+                &["heat_transient", "heat_harmonic", "axisymmetric_heat_harmonic"],
+                None,
+            ),
+            PropDesc::new(
+                "Cp",
+                "Specific heat",
+                "J/(kg K)",
+                Scalar,
+                &["heat_transient", "heat_harmonic", "axisymmetric_heat_harmonic"],
+                None,
+            ),
             PropDesc::new(
                 "Q",
                 "Heat source",
                 "W/m^3",
                 Scalar,
-                &["heat_stationary", "axisymmetric_heat_stationary", "heat_transient"],
+                &[
+                    "heat_stationary",
+                    "axisymmetric_heat_stationary",
+                    "heat_transient",
+                    "heat_harmonic",
+                    "axisymmetric_heat_harmonic",
+                ],
+                Some(0.0),
+            ),
+            PropDesc::new(
+                "Q_im",
+                "Harmonic heat source (imaginary part)",
+                "W/m^3",
+                Scalar,
+                &["heat_harmonic", "axisymmetric_heat_harmonic"],
                 Some(0.0),
             ),
             PropDesc::new(
@@ -588,7 +714,13 @@ impl Physics for Dfs {
                 "Blood perfusion coefficient",
                 "W/(m^3 K)",
                 Scalar,
-                &["heat_stationary", "axisymmetric_heat_stationary", "heat_transient"],
+                &[
+                    "heat_stationary",
+                    "axisymmetric_heat_stationary",
+                    "heat_transient",
+                    "heat_harmonic",
+                    "axisymmetric_heat_harmonic",
+                ],
                 Some(0.0),
             ),
             PropDesc::new(
@@ -596,7 +728,13 @@ impl Physics for Dfs {
                 "Blood perfusion coefficient (alias for w_b)",
                 "W/(m^3 K)",
                 Scalar,
-                &["heat_stationary", "axisymmetric_heat_stationary", "heat_transient"],
+                &[
+                    "heat_stationary",
+                    "axisymmetric_heat_stationary",
+                    "heat_transient",
+                    "heat_harmonic",
+                    "axisymmetric_heat_harmonic",
+                ],
                 Some(0.0),
             ),
             PropDesc::new(
@@ -604,10 +742,23 @@ impl Physics for Dfs {
                 "Blood reference temperature",
                 "K",
                 Scalar,
-                &["heat_stationary", "axisymmetric_heat_stationary", "heat_transient"],
+                &[
+                    "heat_stationary",
+                    "axisymmetric_heat_stationary",
+                    "heat_transient",
+                    "heat_harmonic",
+                    "axisymmetric_heat_harmonic",
+                ],
                 Some(310.15),
             ),
-            PropDesc::new("mu_r", "Relative permeability", "", Scalar, &["magnetostatic"], Some(1.0)),
+            PropDesc::new(
+                "mu_r",
+                "Relative permeability",
+                "",
+                Scalar,
+                &["magnetostatic", "magnetodynamic", "axisymmetric_magnetodynamic"],
+                Some(1.0),
+            ),
         ]
     }
 
@@ -653,9 +804,28 @@ impl Physics for Dfs {
                 FieldDesc::new("T", "K", &[], "temperature"),
                 FieldDesc::new("q", "W/m^2", &WAFER, "heat flux (2D: x and z; axisymmetric: r and z)"),
             ],
+            "heat_harmonic" | "axisymmetric_heat_harmonic" => vec![
+                FieldDesc::new("Re T", "K", &[], "real part of complex temperature phasor"),
+                FieldDesc::new("Im T", "K", &[], "imaginary part of complex temperature phasor"),
+                FieldDesc::new("|T|", "K", &[], "magnitude of complex temperature phasor"),
+                FieldDesc::new("Re q", "W/m^2", &WAFER, "real part of complex heat flux"),
+                FieldDesc::new("Im q", "W/m^2", &WAFER, "imaginary part of complex heat flux"),
+            ],
             "magnetostatic" => vec![
                 FieldDesc::new("A", "T m", &[], "magnetic vector potential / stream magnitude"),
                 FieldDesc::new("B", "T", &WAFER, "magnetic flux density (2D: x and z)"),
+            ],
+            "magnetodynamic" | "axisymmetric_magnetodynamic" => vec![
+                FieldDesc::new("Re A", "T m", &[], "real part of magnetic vector potential"),
+                FieldDesc::new("Im A", "T m", &[], "imaginary part of magnetic vector potential"),
+                FieldDesc::new("|A|", "T m", &[], "magnitude of magnetic vector potential"),
+                FieldDesc::new("Re B", "T", &WAFER, "real part of magnetic flux density"),
+                FieldDesc::new("Im B", "T", &WAFER, "imaginary part of magnetic flux density"),
+                FieldDesc::new("|B|", "T", &[], "magnitude of magnetic flux density"),
+                FieldDesc::new("Re J", "A/m^2", &WAFER, "real part of total current density"),
+                FieldDesc::new("Im J", "A/m^2", &WAFER, "imaginary part of total current density"),
+                FieldDesc::new("|J|", "A/m^2", &[], "magnitude of total current density"),
+                FieldDesc::new("Q_joule", "W/m^3", &[], "time-averaged volumetric Joule heating power density"),
             ],
             _ => vec![],
         }
@@ -688,17 +858,28 @@ impl Physics for Dfs {
             "heat_stationary" | "axisymmetric_heat_stationary" | "heat_transient" => {
                 vec![FieldLink::new("dfs.T", "temperature")]
             }
+            "heat_harmonic" | "axisymmetric_heat_harmonic" => vec![],
             "magnetostatic" => vec![FieldLink::new("dfs.B", "magnetic_field")],
+            "magnetodynamic" | "axisymmetric_magnetodynamic" => vec![
+                FieldLink::new("dfs.Q_joule", "heat_source").with_combine(nyx_physics::CombineOp::Sum),
+                FieldLink::new("dfs.|B|", "magnetic_field"),
+            ],
             _ => self.exports(),
         }
     }
 
     fn study_imports(&self, study: &str) -> Vec<FieldLink> {
         match study {
-            "heat_stationary" | "axisymmetric_heat_stationary" | "heat_transient" => {
+            "heat_stationary"
+            | "axisymmetric_heat_stationary"
+            | "heat_transient"
+            | "heat_harmonic"
+            | "axisymmetric_heat_harmonic" => {
                 vec![FieldLink::new("dfs.heat_source", "heat_source")]
             }
-            "conduction" | "axisymmetric_conduction" => vec![FieldLink::new("dfs.temperature", "temperature")],
+            "conduction" | "axisymmetric_conduction" | "magnetodynamic" | "axisymmetric_magnetodynamic" => {
+                vec![FieldLink::new("dfs.temperature", "temperature")]
+            }
             _ => vec![],
         }
     }
@@ -962,7 +1143,7 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
                 problem.heat_source_extra.clear();
             }
         }
-    } else if problem.study.is_conduction() {
+    } else if problem.study.is_conduction() || problem.study.is_magnetodynamic() {
         if let Some(tf) = ctx.transferred_inputs.get("temperature") {
             if !tf.is_same_mesh(mesh) {
                 let sampled = if use_simplex_tgt {
@@ -982,9 +1163,11 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
                     }
                 }
                 if tcn.iter().any(|v| !v.is_finite()) {
-                    return Err(Error::NonFinite(
-                        "transferred 'temperature' field for conduction contains NaN or infinity".into(),
-                    ));
+                    return Err(Error::NonFinite(if problem.study.is_magnetodynamic() {
+                        "transferred 'temperature' field for magnetodynamics contains NaN or infinity".into()
+                    } else {
+                        "transferred 'temperature' field for conduction contains NaN or infinity".into()
+                    }));
                 }
                 problem.temperature_cell_nodes = Some(tcn);
             }
@@ -1109,6 +1292,8 @@ pub fn run_prepared(
     let use_mixed = !mesh.is_pure_simplex()
         || problem.has_infinite_element()
         || problem.study.is_axisymmetric()
+        || problem.study.is_heat_harmonic()
+        || problem.study.is_magnetodynamic()
         || (mesh.dim() == 2 && (mesh_has_curved(mesh) || mixed.has_curved()));
     let mut result = {
         let _s = progress::stage(format!("solving diffusion on a {}D mesh of {} cells", mesh.dim(), mesh.n_cells()));
@@ -1117,8 +1302,14 @@ pub fn run_prepared(
                 Study::Electrostatic | Study::AxisymmetricElectrostatic => solve_electrostatics_mixed(mesh, problem),
                 Study::Conduction | Study::AxisymmetricConduction => solve_conduction_mixed(mesh, problem),
                 Study::Magnetostatic { .. } => solve_magnetostatics_mixed(mesh, problem),
+                Study::Magnetodynamic { .. } | Study::AxisymmetricMagnetodynamic { .. } => {
+                    solve_magnetodynamic_mixed(mesh, problem)
+                }
                 Study::HeatStationary | Study::AxisymmetricHeatStationary | Study::HeatTransient { .. } => {
                     solve_heat_mixed(mesh, problem)
+                }
+                Study::HeatHarmonic { .. } | Study::AxisymmetricHeatHarmonic { .. } => {
+                    solve_heat_harmonic_mixed(mesh, problem)
                 }
             }
         } else {
@@ -1127,9 +1318,13 @@ pub fn run_prepared(
                 Study::Electrostatic | Study::AxisymmetricElectrostatic => solve_electrostatics(&d, problem),
                 Study::Conduction | Study::AxisymmetricConduction => solve_conduction(&d, problem),
                 Study::Magnetostatic { .. } => solve_magnetostatics(&d, problem),
+                Study::Magnetodynamic { .. } | Study::AxisymmetricMagnetodynamic { .. } => {
+                    solve_magnetodynamic(&d, problem)
+                }
                 Study::HeatStationary | Study::AxisymmetricHeatStationary | Study::HeatTransient { .. } => {
                     solve_heat(&d, problem)
                 }
+                Study::HeatHarmonic { .. } | Study::AxisymmetricHeatHarmonic { .. } => solve_heat_harmonic(&d, problem),
             }
         }
         .map_err(Error::from_kernel)?

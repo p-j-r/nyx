@@ -11,7 +11,7 @@ description = "The dfs physics of nyx: descriptors now, kernels moved in from fe
 [dependencies]
 nyx-physics = { path = "../nyx-physics" }
 femcore = { path = "../femcore" }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json.workspace = true
 
 [dev-dependencies]
 geom = { path = "../geom" }

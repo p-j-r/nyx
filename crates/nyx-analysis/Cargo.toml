@@ -13,7 +13,7 @@ femcore = { path = "../femcore" }
 geom = { path = "../geom" }
 nyx-physics = { path = "../nyx-physics" }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json.workspace = true
 
 # figures (ADR 99): a PNG is written with `png`; the text of a PNG is drawn with `ab_glyph` in the font the window already carries
 png = "0.18"

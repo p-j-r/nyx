@@ -160,6 +160,17 @@ pub enum BcKind {
         name: String,
         flux_wb: f64,
     },
+    /// Domain-applied winding/conductor coil excitation for `magnetodynamic` (`A`-`V` / eddy currents)
+    Coil {
+        name: String,
+        current: f64,
+        turns: usize,
+        stranded: bool,
+    },
+    /// Uniform external magnetic field `H_0` applied tangential on an outer boundary (`magnetodynamic`)
+    MagneticField {
+        h: [f64; 3],
+    },
 }
 
 impl BcKind {
@@ -181,6 +192,8 @@ impl BcKind {
             BcKind::LondonSheet { .. } => "London superconducting sheet",
             BcKind::CurrentTerminal { .. } => "Current terminal",
             BcKind::FluxLoop { .. } => "Fluxoid / hole loop",
+            BcKind::Coil { .. } => "Coil excitation",
+            BcKind::MagneticField { .. } => "Applied magnetic field",
         }
     }
 
@@ -213,6 +226,10 @@ impl BcKind {
         )
     }
 
+    pub fn is_heat_harmonic(&self) -> bool {
+        matches!(self, BcKind::Temperature(_) | BcKind::Flux(_) | BcKind::Convection { .. })
+    }
+
     pub fn is_magnetostatic(&self) -> bool {
         matches!(
             self,
@@ -222,6 +239,22 @@ impl BcKind {
                 | BcKind::Ground
                 | BcKind::FarField { .. }
                 | BcKind::InfiniteElement(_)
+        )
+    }
+
+    pub fn is_magnetodynamic(&self) -> bool {
+        matches!(
+            self,
+            BcKind::Coil { .. }
+                | BcKind::CurrentTerminal { .. }
+                | BcKind::FluxLoop { .. }
+                | BcKind::MagneticField { .. }
+                | BcKind::LondonSheet { .. }
+                | BcKind::Voltage(_)
+                | BcKind::Potential(_)
+                | BcKind::CurrentDensity(_)
+                | BcKind::Ground
+                | BcKind::FarField { .. }
         )
     }
 }
@@ -251,9 +284,26 @@ pub enum Study {
         n_out: usize,
         t0: String,
     },
+    /// Frequency-domain linear harmonic heat transfer (`e^{+j omega t}`): `-div(k grad T) + (w_b + j omega rho Cp) T = Q_re + j Q_im`
+    HeatHarmonic {
+        freq: f64,
+    },
+    /// Axisymmetric frequency-domain harmonic heat transfer in `(r, z)` cylindrical meridian coordinates (`x = r >= 0`)
+    AxisymmetricHeatHarmonic {
+        freq: f64,
+    },
     /// Gauge-stabilized London magnetostatics (`"auto" | "cross_section" | "planar_stream" | "mixed_3d"`)
     Magnetostatic {
         formulation: String,
+    },
+    /// Frequency-domain eddy-current / skin-effect magnetodynamics (`f >= 0 Hz`, `"auto" | "cross_section" | "av_3d"`)
+    Magnetodynamic {
+        freq: f64,
+        formulation: String,
+    },
+    /// Axisymmetric frequency-domain eddy-current / skin-effect magnetodynamics in `(r, z)` cylindrical coordinates
+    AxisymmetricMagnetodynamic {
+        freq: f64,
     },
 }
 
@@ -268,7 +318,11 @@ impl Study {
             Study::HeatStationary => "heat_stationary",
             Study::AxisymmetricHeatStationary => "axisymmetric_heat_stationary",
             Study::HeatTransient { .. } => "heat_transient",
+            Study::HeatHarmonic { .. } => "heat_harmonic",
+            Study::AxisymmetricHeatHarmonic { .. } => "axisymmetric_heat_harmonic",
             Study::Magnetostatic { .. } => "magnetostatic",
+            Study::Magnetodynamic { .. } => "magnetodynamic",
+            Study::AxisymmetricMagnetodynamic { .. } => "axisymmetric_magnetodynamic",
         }
     }
 
@@ -276,7 +330,11 @@ impl Study {
     pub fn is_axisymmetric(&self) -> bool {
         matches!(
             self,
-            Study::AxisymmetricElectrostatic | Study::AxisymmetricConduction | Study::AxisymmetricHeatStationary
+            Study::AxisymmetricElectrostatic
+                | Study::AxisymmetricConduction
+                | Study::AxisymmetricHeatStationary
+                | Study::AxisymmetricHeatHarmonic { .. }
+                | Study::AxisymmetricMagnetodynamic { .. }
         )
     }
 
@@ -295,9 +353,26 @@ impl Study {
         matches!(self, Study::HeatStationary | Study::AxisymmetricHeatStationary)
     }
 
-    /// True for any heat-transfer study (stationary, axisymmetric stationary, or transient).
+    /// True for planar/3D or axisymmetric harmonic heat transfer.
+    pub fn is_heat_harmonic(&self) -> bool {
+        matches!(self, Study::HeatHarmonic { .. } | Study::AxisymmetricHeatHarmonic { .. })
+    }
+
+    /// True for any heat-transfer study (stationary, axisymmetric stationary, transient, or harmonic).
     pub fn is_heat(&self) -> bool {
-        matches!(self, Study::HeatStationary | Study::AxisymmetricHeatStationary | Study::HeatTransient { .. })
+        matches!(
+            self,
+            Study::HeatStationary
+                | Study::AxisymmetricHeatStationary
+                | Study::HeatTransient { .. }
+                | Study::HeatHarmonic { .. }
+                | Study::AxisymmetricHeatHarmonic { .. }
+        )
+    }
+
+    /// True for frequency-domain magnetodynamic / eddy-current studies (`magnetodynamic` or `axisymmetric_magnetodynamic`).
+    pub fn is_magnetodynamic(&self) -> bool {
+        matches!(self, Study::Magnetodynamic { .. } | Study::AxisymmetricMagnetodynamic { .. })
     }
 }
 
@@ -358,6 +433,8 @@ pub struct Problem {
     pub sigma_curves: BTreeMap<i32, (TempTensor, [f64; 3])>,
     /// optional imported volumetric heat source field (`W/m^3`, nodal or cellwise) from `FieldLink` `"heat_source"`
     pub heat_source: Option<Vec<f64>>,
+    /// optional imaginary part of harmonic heat source (`W/m^3`, nodal or cellwise) for `heat_harmonic`
+    pub heat_source_im: Option<Vec<f64>>,
     /// additional weighted same-mesh imported `heat_source` vectors (`(field, scale)`) when multiple exporters have distinct representations (e.g. P1 + P2)
     pub heat_source_extra: Vec<(Vec<f64>, f64)>,
     /// optional domain-wise conservatively projected per-cell heat source (`nc * nloc(order)`) from cross-mesh `Ctx::transferred_inputs` (`ADR 135`)
@@ -403,6 +480,7 @@ impl Problem {
             cp_curves: BTreeMap::new(),
             sigma_curves: BTreeMap::new(),
             heat_source: None,
+            heat_source_im: None,
             heat_source_extra: vec![],
             heat_source_cell_nodes: None,
             temperature_field: None,
@@ -460,6 +538,11 @@ impl Problem {
 
     pub fn with_heat_source(mut self, heat_source: Vec<f64>) -> Self {
         self.heat_source = Some(heat_source);
+        self
+    }
+
+    pub fn with_heat_source_im(mut self, heat_source_im: Vec<f64>) -> Self {
+        self.heat_source_im = Some(heat_source_im);
         self
     }
 
@@ -610,6 +693,8 @@ impl Problem {
                     vec![*current, direction[0], direction[1], direction[2]]
                 }
                 BcKind::FluxLoop { flux_wb, .. } => vec![*flux_wb],
+                BcKind::Coil { current, .. } => vec![*current],
+                BcKind::MagneticField { h } => vec![h[0], h[1], h[2]],
                 BcKind::Open { origin } => origin.map_or_else(Vec::new, |o| vec![o[0], o[1], o[2]]),
                 BcKind::FarField { decay_power, center, .. } => {
                     let mut v = vec![*decay_power];
@@ -728,10 +813,23 @@ impl Problem {
                     ));
                 }
             }
+            if let BcKind::Coil { name, turns, .. } = &bc.kind {
+                if name.trim().is_empty() {
+                    return Err(format!("condition {} (Coil excitation) requires a non-empty 'name'", i + 1));
+                }
+                if *turns < 1 {
+                    return Err(format!("condition {} (Coil '{}') has turns = {turns}: must be >= 1", i + 1, name));
+                }
+            }
         }
         if let Some(ref hs) = self.heat_source {
             if hs.iter().any(|v| !v.is_finite()) {
                 return Err("imported 'heat_source' field contains NaN or infinity".into());
+            }
+        }
+        if let Some(ref hsi) = self.heat_source_im {
+            if hsi.iter().any(|v| !v.is_finite()) {
+                return Err("imported 'heat_source_im' field contains NaN or infinity".into());
             }
         }
         if let Some(ref tf) = self.temperature_field {
@@ -742,6 +840,18 @@ impl Problem {
         if let Study::HeatTransient { t_end, .. } = &self.study {
             if !t_end.is_finite() {
                 return Err("the study's end time is NaN or infinite".into());
+            }
+        }
+        if let Study::HeatHarmonic { freq }
+        | Study::AxisymmetricHeatHarmonic { freq }
+        | Study::Magnetodynamic { freq, .. }
+        | Study::AxisymmetricMagnetodynamic { freq } = &self.study
+        {
+            if !freq.is_finite() || *freq < 0.0 {
+                return Err(format!(
+                    "study '{}' parameter 'freq' must be finite and >= 0 (got {freq})",
+                    self.study.kind()
+                ));
             }
         }
         // Tensor data of anisotropic domains, PMLs, and TLS interface definitions: scan outside quoted strings
@@ -870,7 +980,42 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 t0: sp.text("t0")?,
             }
         }
+        "heat_harmonic" | "axisymmetric_heat_harmonic" => {
+            (perfusion, t_blood) = parse_bioheat(&sd.kind)?;
+            let f = sp.number("freq")?;
+            if !f.is_finite() || f < 0.0 {
+                return Err(Error::invalid(format!("study '{}': parameter 'freq' must be >= 0 (got {f})", sd.kind)));
+            }
+            if sd.kind == "axisymmetric_heat_harmonic" {
+                Study::AxisymmetricHeatHarmonic { freq: f }
+            } else {
+                Study::HeatHarmonic { freq: f }
+            }
+        }
         "magnetostatic" => Study::Magnetostatic { formulation: sp.text("formulation")? },
+        "magnetodynamic" => {
+            let f = sp.number("freq")?;
+            if !f.is_finite() || f < 0.0 {
+                return Err(Error::invalid(format!("study 'magnetodynamic': parameter 'freq' must be >= 0 (got {f})")));
+            }
+            let form =
+                if sp.has("formulation") { sp.text("formulation")?.trim().to_ascii_lowercase() } else { "auto".into() };
+            if !matches!(form.as_str(), "auto" | "cross_section" | "av_3d") {
+                return Err(Error::invalid(format!(
+                    "study 'magnetodynamic': unknown formulation '{form}' (expected 'auto', 'cross_section', or 'av_3d')"
+                )));
+            }
+            Study::Magnetodynamic { freq: f, formulation: form }
+        }
+        "axisymmetric_magnetodynamic" => {
+            let f = sp.number("freq")?;
+            if !f.is_finite() || f < 0.0 {
+                return Err(Error::invalid(format!(
+                    "study 'axisymmetric_magnetodynamic': parameter 'freq' must be >= 0 (got {f})"
+                )));
+            }
+            Study::AxisymmetricMagnetodynamic { freq: f }
+        }
         other => return Err(Error::Unsupported(format!("dfs has no study '{other}'"))),
     };
     let kinds = dfs.bc_kinds();
@@ -1076,8 +1221,40 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 }
                 BcKind::FluxLoop { name, flux_wb: p.number("flux_wb")? }
             }
+            "coil" => {
+                let name = p.text("name")?.trim().to_string();
+                if name.is_empty() {
+                    return Err(Error::invalid("coil condition requires a non-empty 'name'"));
+                }
+                let current = p.number("current")?;
+                let turns_i = p.integer("turns")?;
+                if turns_i < 1 {
+                    return Err(Error::invalid(format!("coil '{}' 'turns' must be >= 1, got {turns_i}", name)));
+                }
+                let stranded = p.boolean("stranded")?;
+                BcKind::Coil { name, current, turns: turns_i as usize, stranded }
+            }
+            "magnetic_field" => {
+                let hv = p.vector("h")?;
+                if hv.len() != 3 || hv.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::invalid("magnetic_field 'h' must be 3 finite numbers [Hx, Hy, Hz]"));
+                }
+                BcKind::MagneticField { h: [hv[0], hv[1], hv[2]] }
+            }
             other => return Err(Error::Unsupported(format!("dfs has no condition '{other}'"))),
         };
+        if matches!(study, Study::HeatHarmonic { .. } | Study::AxisymmetricHeatHarmonic { .. }) {
+            if matches!(kind, BcKind::Radiation { .. }) {
+                return Err(Error::invalid(
+                    "heat_harmonic is linear frequency-domain and does not support nonlinear Stefan-Boltzmann 'radiation' boundaries",
+                ));
+            }
+            if matches!(kind, BcKind::InfiniteElement(_) | BcKind::FarField { .. }) {
+                return Err(Error::invalid(
+                    "heat_harmonic does not support stationary Laplace 'far_field' or 'infinite_element' conditions",
+                ));
+            }
+        }
         if matches!(study, Study::HeatTransient { .. }) {
             if matches!(kind, BcKind::InfiniteElement(_)) {
                 return Err(Error::invalid(
@@ -1094,16 +1271,21 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             Study::Electrostatic | Study::AxisymmetricElectrostatic => kind.is_electrostatic(),
             Study::Conduction | Study::AxisymmetricConduction => kind.is_conduction(),
             Study::HeatStationary | Study::AxisymmetricHeatStationary | Study::HeatTransient { .. } => kind.is_heat(),
+            Study::HeatHarmonic { .. } | Study::AxisymmetricHeatHarmonic { .. } => kind.is_heat_harmonic(),
             Study::Magnetostatic { .. } => kind.is_magnetostatic(),
+            Study::Magnetodynamic { .. } | Study::AxisymmetricMagnetodynamic { .. } => kind.is_magnetodynamic(),
         };
         if !ok {
             let expected = match &study {
                 Study::Electrostatic | Study::AxisymmetricElectrostatic => "an electrostatics",
                 Study::Conduction | Study::AxisymmetricConduction => "a steady-conduction",
-                Study::HeatStationary | Study::AxisymmetricHeatStationary | Study::HeatTransient { .. } => {
-                    "a heat-transfer"
-                }
+                Study::HeatStationary
+                | Study::AxisymmetricHeatStationary
+                | Study::HeatTransient { .. }
+                | Study::HeatHarmonic { .. }
+                | Study::AxisymmetricHeatHarmonic { .. } => "a heat-transfer",
                 Study::Magnetostatic { .. } => "a magnetostatics",
+                Study::Magnetodynamic { .. } | Study::AxisymmetricMagnetodynamic { .. } => "a magnetodynamics",
             };
             return Err(Error::invalid(format!("'{}' is not {expected} boundary condition", kind.name())));
         }
@@ -1190,34 +1372,44 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                             study.kind()
                         )));
                     }
-                    if let Some(kt) = mat.thermal.conductivity_t.as_ref().filter(|t| is_nonconst_tensor(t)) {
-                        for &l in &labels {
-                            k_curves.insert(l, (kt.clone(), euler));
+                    if !study.is_heat_harmonic() {
+                        if let Some(kt) = mat.thermal.conductivity_t.as_ref().filter(|t| is_nonconst_tensor(t)) {
+                            for &l in &labels {
+                                k_curves.insert(l, (kt.clone(), euler));
+                            }
                         }
                     }
                 }
-                if matches!(study, Study::HeatTransient { .. }) {
+                let need_rho_cp = matches!(study, Study::HeatTransient { .. })
+                    || matches!(study, Study::HeatHarmonic { freq } | Study::AxisymmetricHeatHarmonic { freq } if freq > 0.0);
+                if need_rho_cp {
                     if !overrides.is_some_and(|o| o.contains_key("rho")) && mat.density.is_none() {
                         return Err(Error::invalid(format!(
-                            "region '{region}': material '{}' has no density ('rho') and cannot be used in heat_transient",
-                            mat.name
+                            "region '{region}': material '{}' has no density ('rho') and cannot be used in {}",
+                            mat.name,
+                            study.kind()
                         )));
                     }
                     if !overrides.is_some_and(|o| o.contains_key("cp")) {
                         if mat.thermal.specific_heat.is_none() && mat.thermal.specific_heat_t.is_none() {
                             return Err(Error::invalid(format!(
-                                "region '{region}': material '{}' has no specific_heat ('Cp' / [thermal] specific_heat) and cannot be used in heat_transient",
-                                mat.name
+                                "region '{region}': material '{}' has no specific_heat ('Cp' / [thermal] specific_heat) and cannot be used in {}",
+                                mat.name,
+                                study.kind()
                             )));
                         }
-                        if let Some(cpt) = mat.thermal.specific_heat_t.as_ref().filter(|c| is_nonconst_curve(c)) {
-                            for &l in &labels {
-                                cp_curves.insert(l, cpt.clone());
+                        if matches!(study, Study::HeatTransient { .. }) {
+                            if let Some(cpt) = mat.thermal.specific_heat_t.as_ref().filter(|c| is_nonconst_curve(c)) {
+                                for &l in &labels {
+                                    cp_curves.insert(l, cpt.clone());
+                                }
                             }
                         }
                     }
                 }
-            } else if study.is_conduction() && !overrides.is_some_and(|o| o.contains_key("sigma")) {
+            } else if (study.is_conduction() || study.is_magnetodynamic())
+                && !overrides.is_some_and(|o| o.contains_key("sigma"))
+            {
                 if let Some(st) = mat.electrical.conductivity_t.as_ref().filter(|t| is_nonconst_tensor(t)) {
                     for &l in &labels {
                         sigma_curves.insert(l, (st.clone(), euler));
@@ -1263,7 +1455,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     } else {
         None
     };
-    let temperature_field = if study.is_conduction() {
+    let temperature_field = if study.is_conduction() || study.is_magnetodynamic() {
         if let Some(tf) = ctx.inputs.get("temperature") {
             if tf.iter().any(|v| !v.is_finite()) {
                 return Err(Error::NonFinite("imported 'temperature' field contains NaN or infinity".into()));
@@ -1315,6 +1507,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         cp_curves,
         sigma_curves,
         heat_source,
+        heat_source_im: None,
         heat_source_extra,
         heat_source_cell_nodes: None,
         temperature_field,

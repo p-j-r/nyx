@@ -20,7 +20,7 @@ femcore = { path = "../femcore" }
 rayon = "1"
 geom = { path = "../geom" }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json.workspace = true
 # results files (ADR 62, 102); pure-Rust HDF5 via nyx-storage (`hdf5-pure` + `zlib-rs`)
 nyx-storage = { path = "../nyx-storage", optional = true }
 
