@@ -5,7 +5,9 @@
 
 use crate::engine::Engine;
 use crate::meshing::MeshedModel;
-use femcore::material::{isotropic_stiffness, rotate_m6_textbook, stiffness_global, Anisotropy, Library, M6};
+use femcore::material::{
+    isotropic_stiffness, rotate_m6_textbook, rotate_tensor, rotation, stiffness_global, Anisotropy, Library, M3, M6,
+};
 use femcore::optical::C0;
 use nyx_analysis::{
     analyze_saw_bloch_sweep, analyze_saw_modes, analyze_saw_pair, fit_pce, network_with_params,
@@ -15,7 +17,7 @@ use nyx_analysis::{
     FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis, JonesAnalysis, KineticInductanceAnalysis,
     ModeAnalysis, ModeVolumeAnalysis, NetworkAnalysis, OptomechanicsAnalysis, OptomechanicsDomainMat,
     OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec, PiezoResonatorAnalysis, PolarizationAnalysis,
-    SawAnalysis, SawBlochPointInput, SawOptions, ThermoOpticAnalysis, TlsParticipationAnalysis,
+    SawAnalysis, SawBlochPointInput, SawOptions, ThermoOpticAnalysis, ThermoelasticQAnalysis, TlsParticipationAnalysis,
     TransmissionLineAnalysis, TripleResonanceOptions, UqCqedAnalysis, WallLossAnalysis,
 };
 use nyx_physics::{
@@ -545,6 +547,7 @@ pub fn analyses() -> Vec<Box<dyn Analysis>> {
         Box::new(WallLossAnalysis),
         Box::new(CavityMetricsAnalysis),
         Box::new(DissipationAnalysis),
+        Box::new(ThermoelasticQAnalysis),
         Box::new(OptomechanicsAnalysis),
     ];
     #[cfg(feature = "ems")]
@@ -1016,6 +1019,7 @@ impl Engine {
                     | "wall_loss"
                     | "cavity_metrics"
                     | "dissipation"
+                    | "thermoelastic_q"
                     | "tls_participation"
                     | "farfield"
             ) {
@@ -2685,7 +2689,7 @@ impl Engine {
                 dn_map.entry(id.to_string()).or_insert_with(|| json!(name));
             }
         }
-        if matches!(analysis, "wall_loss" | "cavity_metrics" | "tls_participation") {
+        if matches!(analysis, "wall_loss" | "cavity_metrics" | "tls_participation" | "thermoelastic_q") {
             let bn_entry = obj.entry("boundary_names").or_insert_with(|| json!({}));
             if let Some(bn_map) = bn_entry.as_object_mut() {
                 for (id, name) in model.boundary_name_map() {
@@ -2700,6 +2704,10 @@ impl Engine {
         let spec_opt = self.project.spec(physics);
         if analysis == "dissipation" {
             self.populate_dissipation_post_params(physics, model, result, spec_opt, &mut obj);
+            return Value::Object(obj);
+        }
+        if analysis == "thermoelastic_q" {
+            self.populate_thermoelastic_post_params(physics, model, result, spec_opt, &mut obj);
             return Value::Object(obj);
         }
         if analysis == "farfield" {
@@ -3052,6 +3060,353 @@ impl Engine {
                         if let Some(phi) = phi_opt {
                             mobj.entry("phi").or_insert_with(|| json!(phi));
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    fn populate_thermoelastic_post_params(
+        &self,
+        physics: &str,
+        model: &MeshedModel,
+        result: &SolveResult,
+        spec_opt: Option<&ProblemSpec>,
+        obj: &mut serde_json::Map<String, Value>,
+    ) {
+        if !obj.contains_key("axisymmetric") {
+            let is_axisym = result.study == "axisymmetric_eigenfrequency"
+                || result.study.contains("axisym")
+                || spec_opt.is_some_and(|s| s.study.kind.contains("axisym"));
+            if is_axisym {
+                obj.insert("axisymmetric".into(), json!(true));
+            }
+        }
+        if !obj.contains_key("azimuthal_order") && !obj.contains_key("m") {
+            if let Some(m_az) = result.scalar("azimuthal_order").or_else(|| {
+                spec_opt.and_then(|s| {
+                    s.study.params.get("azimuthal_order").or_else(|| s.study.params.get("m")).and_then(Value::as_f64)
+                })
+            }) {
+                obj.insert("azimuthal_order".into(), json!(m_az));
+            }
+        }
+        if !obj.contains_key("wavevector") && !obj.contains_key("q") {
+            if let Some(q_wg) = result.scalar("wavevector").or_else(|| {
+                spec_opt.and_then(|s| {
+                    s.study.params.get("wavevector").or_else(|| s.study.params.get("q")).and_then(Value::as_f64)
+                })
+            }) {
+                obj.insert("wavevector".into(), json!(q_wg));
+            }
+        }
+        let Some(spec) = spec_opt else { return };
+
+        let lib = self.library().ok();
+        let dfs_spec_opt = self.project.spec("dfs");
+        if !obj.contains_key("temperature_k")
+            && !obj.contains_key("temperature_K")
+            && !obj.contains_key("t0_k")
+            && !obj.contains_key("T0")
+            && !obj.contains_key("temperature")
+        {
+            let spec_t = spec
+                .params
+                .get("temperature")
+                .or_else(|| spec.study.params.get("temperature"))
+                .and_then(Value::as_f64)
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .or_else(|| {
+                    dfs_spec_opt.and_then(|ds| {
+                        ds.params
+                            .get("temperature")
+                            .or_else(|| ds.study.params.get("temperature"))
+                            .and_then(Value::as_f64)
+                            .filter(|t| t.is_finite() && *t > 0.0)
+                    })
+                })
+                .or_else(|| {
+                    let lib_ref = lib.as_ref()?;
+                    spec.materials.values().find_map(|assign| {
+                        let (mat_name, _) = assign.library_ref()?;
+                        lib_ref.require(mat_name).ok()?.reference_temperature.filter(|t| t.is_finite() && *t > 0.0)
+                    })
+                });
+            if let Some(t_k) = spec_t {
+                obj.insert("temperature_k".into(), json!(t_k));
+            }
+        }
+        let t_eval = ["temperature_k", "temperature_K", "t0_k", "T0", "temperature"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_f64))
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or(293.15);
+
+        if !obj.contains_key("plane") {
+            if let Some(p) = spec.params.get("plane").or_else(|| spec.study.params.get("plane")).and_then(Value::as_str)
+            {
+                obj.insert("plane".into(), json!(p));
+            }
+        }
+        if !obj.contains_key("thickness_m") && !obj.contains_key("thickness") {
+            if let Some(th) = spec
+                .params
+                .get("thickness")
+                .or_else(|| spec.study.params.get("thickness"))
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && *x > 0.0)
+            {
+                obj.insert("thickness_m".into(), json!(th));
+            }
+        }
+        if !obj.contains_key("inactive") {
+            let mut inact = BTreeSet::new();
+            for bc in &spec.bcs {
+                if matches!(bc.kind.as_str(), "pml" | "infinite_element" | "inactive") {
+                    if let Ok(ids) = LabelResolver::domains(model, &bc.on) {
+                        inact.extend(ids);
+                    }
+                }
+            }
+            if !inact.is_empty() {
+                obj.insert("inactive".into(), json!(inact.into_iter().collect::<Vec<_>>()));
+            }
+        }
+
+        let prop_to_m3 = |pv: &nyx_physics::PropValue| -> Option<M3> {
+            match pv {
+                nyx_physics::PropValue::Scalar(s) => Some([[*s, 0.0, 0.0], [0.0, *s, 0.0], [0.0, 0.0, *s]]),
+                nyx_physics::PropValue::Diag([x, y, z]) => Some([[*x, 0.0, 0.0], [0.0, *y, 0.0], [0.0, 0.0, *z]]),
+                nyx_physics::PropValue::Sym6([xx, yy, zz, xy, xz, yz]) => {
+                    Some([[*xx, *xy, *xz], [*xy, *yy, *yz], [*xz, *yz, *zz]])
+                }
+                nyx_physics::PropValue::Matrix(m) => Some(*m),
+                nyx_physics::PropValue::Matrix3x6(_) => None,
+            }
+        };
+        let m3_to_json = |m: &M3| -> Value {
+            let refv = m[0][0].abs().max(m[1][1].abs()).max(m[2][2].abs()).max(1e-30);
+            let iso = (m[0][0] - m[1][1]).abs() <= 1e-12 * refv
+                && (m[0][0] - m[2][2]).abs() <= 1e-12 * refv
+                && m[0][1].abs() <= 1e-12 * refv
+                && m[0][2].abs() <= 1e-12 * refv
+                && m[1][2].abs() <= 1e-12 * refv;
+            if iso {
+                json!(m[0][0])
+            } else {
+                json!(m)
+            }
+        };
+
+        #[derive(Default, Clone)]
+        struct DomainThermalCache {
+            k: Option<M3>,
+            cp: Option<f64>,
+            alpha: Option<M3>,
+            rho: Option<f64>,
+        }
+        let mut thermal_cache: std::collections::BTreeMap<i32, DomainThermalCache> = std::collections::BTreeMap::new();
+
+        let mut collect_from_spec = |src_spec: &ProblemSpec, overwrite: bool| {
+            for (region, assign) in &src_spec.materials {
+                let Ok(ids) = LabelResolver::domains(model, region) else { continue };
+                let mut k_val: Option<M3> = None;
+                let mut cp_val: Option<f64> = None;
+                let mut alpha_val: Option<M3> = None;
+                let mut rho_val: Option<f64> = None;
+
+                if let Some((mat_name, euler)) = assign.library_ref() {
+                    if let Some(lib_ref) = lib.as_ref() {
+                        if let Ok(mat) = lib_ref.require(mat_name) {
+                            let rot = rotation(euler);
+                            k_val =
+                                mat.thermal_conductivity_at(Some(t_eval)).map(|tp| rotate_tensor(&tp.matrix(), &rot));
+                            cp_val = mat.specific_heat_at(Some(t_eval));
+                            alpha_val =
+                                mat.thermal_expansion_at(Some(t_eval)).map(|tp| rotate_tensor(&tp.matrix(), &rot));
+                            rho_val = mat.density;
+                        }
+                    }
+                }
+                if let MaterialAssign::Props(m) = assign {
+                    if let Some(&v) = m.get("k") {
+                        k_val = Some([[v, 0.0, 0.0], [0.0, v, 0.0], [0.0, 0.0, v]]);
+                    }
+                    if let Some(&v) = m.get("Cp").or_else(|| m.get("cp")) {
+                        cp_val = Some(v);
+                    }
+                    if let Some(&v) = m.get("alpha") {
+                        alpha_val = Some([[v, 0.0, 0.0], [0.0, v, 0.0], [0.0, 0.0, v]]);
+                    }
+                    if let Some(&v) = m.get("rho") {
+                        rho_val = Some(v);
+                    }
+                } else if let Some(m) = assign.inline_overrides() {
+                    if let Some(pv) = m.get("k") {
+                        k_val = prop_to_m3(pv).or(k_val);
+                    }
+                    if let Some(nyx_physics::PropValue::Scalar(v)) = m.get("Cp").or_else(|| m.get("cp")) {
+                        cp_val = Some(*v);
+                    }
+                    if let Some(pv) = m.get("alpha") {
+                        alpha_val = prop_to_m3(pv).or(alpha_val);
+                    }
+                    if let Some(nyx_physics::PropValue::Scalar(v)) = m.get("rho") {
+                        rho_val = Some(*v);
+                    }
+                }
+                for id in ids {
+                    let entry = thermal_cache.entry(id).or_default();
+                    if let Some(k) = k_val {
+                        if overwrite || entry.k.is_none() {
+                            entry.k = Some(k);
+                        }
+                    }
+                    if let Some(cp) = cp_val {
+                        if overwrite || entry.cp.is_none() {
+                            entry.cp = Some(cp);
+                        }
+                    }
+                    if let Some(alpha) = alpha_val {
+                        if overwrite || entry.alpha.is_none() {
+                            entry.alpha = Some(alpha);
+                        }
+                    }
+                    if let Some(rho) = rho_val {
+                        if overwrite || entry.rho.is_none() {
+                            entry.rho = Some(rho);
+                        }
+                    }
+                }
+            }
+        };
+
+        collect_from_spec(spec, true);
+        if let Some(ds) = dfs_spec_opt {
+            collect_from_spec(ds, false);
+        }
+
+        let has_top_k =
+            ["k", "k_w_per_mk", "thermal_conductivity"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        let has_top_rho = ["rho", "density"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        let has_top_cp = ["Cp", "cp", "specific_heat", "c_p"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        let has_top_alpha = ["alpha", "thermal_expansion"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        let has_top_e = ["e_pa", "E", "youngs_modulus_pa"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        let has_top_nu = ["nu", "sigma", "poissons_ratio"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        let has_top_c6 = ["c6", "stiffness"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+
+        let mut ctx = Ctx::new(model);
+        ctx.library = lib;
+        ctx.temperature = Some(t_eval);
+        let props = self.registry.get(physics).map(|p| p.properties()).unwrap_or_default();
+        let mats_opt = nyx_physics::decode::materials_by_label(spec, &ctx, &props).ok();
+
+        for d in &model.labels().domains {
+            let id_key = d.id.to_string();
+            let user_has_key = |keys: &[&str]| -> bool {
+                obj.get("domains").and_then(Value::as_object).is_some_and(|dm| {
+                    [id_key.as_str(), d.name.as_str()].iter().any(|k| {
+                        dm.get(*k).and_then(Value::as_object).is_some_and(|m| keys.iter().any(|pk| m.contains_key(*pk)))
+                    })
+                })
+            };
+
+            let tc = thermal_cache.get(&d.id);
+            let k_opt = (!has_top_k && !user_has_key(&["k", "k_w_per_mk", "thermal_conductivity"]))
+                .then(|| tc.and_then(|t| t.k))
+                .flatten();
+            let cp_opt = (!has_top_cp && !user_has_key(&["Cp", "cp", "specific_heat", "c_p"]))
+                .then(|| tc.and_then(|t| t.cp))
+                .flatten();
+            let alpha_opt = (!has_top_alpha && !user_has_key(&["alpha", "thermal_expansion"]))
+                .then(|| tc.and_then(|t| t.alpha))
+                .flatten();
+            let rho_opt = if !has_top_rho && !user_has_key(&["rho", "density"]) {
+                mats_opt
+                    .as_ref()
+                    .and_then(|m| m.get(d.id, "rho"))
+                    .or_else(|| tc.and_then(|t| t.rho))
+                    .filter(|x| x.is_finite() && *x > 0.0)
+            } else {
+                None
+            };
+
+            let mut c6_opt: Option<M6> = None;
+            let mut e_opt: Option<f64> = None;
+            let mut nu_opt: Option<f64> = None;
+            if let Some(ref mats) = mats_opt {
+                let an = mats.aniso.get(&d.id);
+                if let Some(st) = an.and_then(|a| a.stiffness.as_ref()) {
+                    if !has_top_c6
+                        && !has_top_e
+                        && !user_has_key(&["c6", "stiffness", "e_pa", "E", "youngs_modulus_pa"])
+                    {
+                        let c_sol = stiffness_global(st, an.map_or([0.0; 3], |a| a.euler_deg));
+                        let mut c_tb = solver_to_textbook_m6(&c_sol);
+                        let scale = if matches!(st, femcore::material::Stiffness::General(_)) {
+                            1.0
+                        } else {
+                            an.map_or(1.0, |a| a.stiffness_scale_at(t_eval))
+                        };
+                        if (scale - 1.0).abs() > 0.0 {
+                            for row in &mut c_tb {
+                                for v in row {
+                                    *v *= scale;
+                                }
+                            }
+                        }
+                        c6_opt = Some(c_tb);
+                    }
+                } else {
+                    if !has_top_e
+                        && !has_top_c6
+                        && !user_has_key(&["e_pa", "E", "youngs_modulus_pa", "c6", "stiffness"])
+                    {
+                        e_opt = mats.get(d.id, "E").filter(|x| x.is_finite() && *x > 0.0);
+                    }
+                    if !has_top_nu
+                        && !has_top_c6
+                        && !user_has_key(&["nu", "sigma", "poissons_ratio", "c6", "stiffness"])
+                    {
+                        nu_opt = mats.get(d.id, "nu").filter(|x| x.is_finite() && *x > -1.0 && *x < 0.5);
+                    }
+                }
+            }
+
+            if k_opt.is_none()
+                && cp_opt.is_none()
+                && alpha_opt.is_none()
+                && rho_opt.is_none()
+                && c6_opt.is_none()
+                && e_opt.is_none()
+                && nu_opt.is_none()
+            {
+                continue;
+            }
+            let doms = obj.entry("domains").or_insert_with(|| json!({}));
+            if let Some(dmap) = doms.as_object_mut() {
+                let entry = dmap.entry(d.name.clone()).or_insert_with(|| json!({}));
+                if let Some(mobj) = entry.as_object_mut() {
+                    if let Some(k) = k_opt {
+                        mobj.entry("k").or_insert_with(|| m3_to_json(&k));
+                    }
+                    if let Some(cp) = cp_opt {
+                        mobj.entry("Cp").or_insert_with(|| json!(cp));
+                    }
+                    if let Some(alpha) = alpha_opt {
+                        mobj.entry("alpha").or_insert_with(|| m3_to_json(&alpha));
+                    }
+                    if let Some(rho) = rho_opt {
+                        mobj.entry("rho").or_insert_with(|| json!(rho));
+                    }
+                    if let Some(c6) = c6_opt {
+                        mobj.entry("c6").or_insert_with(|| json!(c6));
+                    }
+                    if let Some(e) = e_opt {
+                        mobj.entry("e_pa").or_insert_with(|| json!(e));
+                    }
+                    if let Some(nu) = nu_opt {
+                        mobj.entry("nu").or_insert_with(|| json!(nu));
                     }
                 }
             }

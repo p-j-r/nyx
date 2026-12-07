@@ -5,12 +5,16 @@
 //! magnetostatics `cross_section`/`planar_stream`/`mixed_3d` coax, circular loop + cross-formulation agreement,
 //! parallel-strip transmission line, and 1D/3D steady convection & 1D transient eigenmode heat decay).
 
+use femcore::linalg::scalar::C64;
 use femcore::mesh::cells::{CellMesh, CellType};
 use femcore::mesh::SimplexMesh;
 use femcore::meshing::geomdrive::{evaluate, mesh_geom_2d, GeomMeshOpts};
 use geom::model::{Model, RegionKind};
-use nyx_dfs::{solve_electrostatics, solve_heat, solve_magnetostatics, Bc, BcKind, Problem, Study, EPS0, MU0};
-use nyx_physics::InductanceMatrixData;
+use nyx_dfs::{
+    solve_electrostatics, solve_heat, solve_heat_harmonic, solve_magnetodynamic, solve_magnetodynamic_mixed,
+    solve_magnetostatics, Bc, BcKind, Problem, Study, EPS0, MU0,
+};
+use nyx_physics::{InductanceMatrixData, Mesh};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
@@ -821,4 +825,433 @@ fn heat_closed_forms_1d_3d_steady_convection_and_1d_transient_eigenmode() {
         let err = (0..vals.len()).map(|i| (vals[i] - (PI * crd[2 * i] / len).sin() * decay).abs()).fold(0.0, f64::max);
         assert!(err < 1e-3, "1D transient eigenmode step {j} err {err:e} >= 1e-3");
     }
+}
+
+fn c_bessel_j0(z: C64) -> C64 {
+    let mut sum = C64::ONE;
+    let mut term = C64::ONE;
+    let z2_4 = -0.25 * z * z;
+    for n in 1..40 {
+        let nf = n as f64;
+        term *= z2_4 / (nf * nf);
+        sum += term;
+        if term.norm() < 1e-16 * sum.norm().max(1.0) {
+            break;
+        }
+    }
+    sum
+}
+
+fn c_bessel_j1(z: C64) -> C64 {
+    let half_z = 0.5 * z;
+    let mut sum = C64::ONE;
+    let mut term = C64::ONE;
+    let z2_4 = -0.25 * z * z;
+    for n in 1..40 {
+        let nf = n as f64;
+        term *= z2_4 / (nf * (nf + 1.0));
+        sum += term;
+        if term.norm() < 1e-16 * sum.norm().max(1.0) {
+            break;
+        }
+    }
+    half_z * sum
+}
+
+fn c_bessel_i0(z: C64) -> C64 {
+    let mut sum = C64::ONE;
+    let mut term = C64::ONE;
+    let z2_4 = 0.25 * z * z;
+    for n in 1..40 {
+        let nf = n as f64;
+        term *= z2_4 / (nf * nf);
+        sum += term;
+        if term.norm() < 1e-16 * sum.norm().max(1.0) {
+            break;
+        }
+    }
+    sum
+}
+
+#[test]
+fn heat_harmonic_1d_thermal_wave_matches_closed_form() {
+    // 1D thermal wave on [0, L]: -k T'' + j omega rho Cp T = 0, T(0) = 1 K, adiabatic T'(L) = 0.
+    // Exact: T(x) = cosh(q (L - x)) / cosh(q L), q = sqrt(j omega rho Cp / k).
+    let (l_slab, width, k, rho, cp, freq) = (0.01_f64, 0.002_f64, 10.0_f64, 2000.0_f64, 500.0_f64, 2.0_f64);
+    let omega = 2.0 * PI * freq;
+    let q = C64::new(0.0, omega * rho * cp / k).sqrt();
+    let cosh_ql = (q * l_slab).cosh();
+
+    let mesh = femcore::testkit::rect(l_slab, width, 50, 2);
+    let mut prob = Problem::new(Study::HeatHarmonic { freq }, 2);
+    prob.materials.default.insert("k".into(), k);
+    prob.materials.default.insert("rho".into(), rho);
+    prob.materials.default.insert("Cp".into(), cp);
+    prob.bcs = vec![Bc { labels: vec![1], kind: BcKind::Temperature(1.0) }];
+
+    let res = solve_heat_harmonic(&mesh, &prob).unwrap();
+    let sol = &res.solutions[0];
+    let re_t = &sol.field("Re T").unwrap().values;
+    let im_t = &sol.field("Im T").unwrap().values;
+    let coords = mesh.dof_coordinates(2);
+    let mut max_err = 0.0_f64;
+    for i in 0..re_t.len() {
+        let x = coords[2 * i];
+        let t_exact = (q * (l_slab - x)).cosh() / cosh_ql;
+        let t_num = C64::new(re_t[i], im_t[i]);
+        max_err = max_err.max((t_num - t_exact).norm());
+    }
+    assert!(max_err < 1.0e-4, "heat_harmonic 1D wave max error = {max_err:e}");
+    assert!(res.scalar("grad_T_k_grad_T (W K)").unwrap() > 0.0);
+}
+
+#[test]
+fn axisymmetric_heat_harmonic_cylinder_matches_bessel_closed_form() {
+    // Axisymmetric cylinder r in [0, a]: T(a) = 1 K, adiabatic on r=0 & z-ends.
+    // Exact: T(r) = I_0(q r) / I_0(q a), q = sqrt(j omega rho Cp / k).
+    let (a, h, k, rho, cp, freq) = (0.005_f64, 0.002_f64, 20.0_f64, 2500.0_f64, 600.0_f64, 20.0_f64);
+    let omega = 2.0 * PI * freq;
+    let q = C64::new(0.0, omega * rho * cp / k).sqrt();
+    let i0_qa = c_bessel_i0(q * a);
+
+    let mesh = femcore::testkit::rect(a, h, 24, 2);
+    let mut prob = Problem::new(Study::AxisymmetricHeatHarmonic { freq }, 2);
+    prob.materials.default.insert("k".into(), k);
+    prob.materials.default.insert("rho".into(), rho);
+    prob.materials.default.insert("Cp".into(), cp);
+    prob.bcs = vec![Bc { labels: vec![4], kind: BcKind::Temperature(1.0) }];
+
+    let res = solve_heat_harmonic(&mesh, &prob).unwrap();
+    let sol = &res.solutions[0];
+    let re_t = &sol.field("Re T").unwrap().values;
+    let im_t = &sol.field("Im T").unwrap().values;
+    let coords = mesh.dof_coordinates(2);
+    let mut max_err = 0.0_f64;
+    for i in 0..re_t.len() {
+        let r = coords[2 * i];
+        let t_exact = c_bessel_i0(q * r) / i0_qa;
+        let t_num = C64::new(re_t[i], im_t[i]);
+        max_err = max_err.max((t_num - t_exact).norm());
+    }
+    assert!(max_err < 1.0e-3, "axisymmetric_heat_harmonic cylinder max error = {max_err:e}");
+}
+
+fn build_dowell_foil_mesh(
+    width: f64,
+    layer_h: f64,
+    gap: f64,
+    n_layers: usize,
+    top_air: f64,
+    nx: usize,
+    nz_layer: usize,
+) -> Mesh {
+    let mut z_levels = Vec::new();
+    let mut band_dom = Vec::new();
+    let mut z_cur = 0.0_f64;
+    z_levels.push(z_cur);
+    for m in 0..n_layers {
+        let z_next = z_cur + layer_h;
+        for s in 1..=nz_layer {
+            z_levels.push(z_cur + layer_h * (s as f64) / (nz_layer as f64));
+            band_dom.push((m + 1) as i32);
+        }
+        z_cur = z_next;
+        if m + 1 < n_layers {
+            z_cur += gap;
+            z_levels.push(z_cur);
+            band_dom.push((n_layers + 1) as i32);
+        }
+    }
+    z_cur += top_air;
+    z_levels.push(z_cur);
+    band_dom.push((n_layers + 1) as i32);
+
+    let nz_tot = band_dom.len();
+    let mut cm = CellMesh::<2>::new();
+    for &z in &z_levels {
+        for ix in 0..=nx {
+            cm.points.push([width * (ix as f64) / (nx as f64), z]);
+        }
+    }
+    let vid = |ix: usize, iz: usize| (iz * (nx + 1) + ix) as u32;
+    for (iz, &dom) in band_dom.iter().enumerate() {
+        for ix in 0..nx {
+            cm.push_cell(CellType::Quad, &[vid(ix, iz), vid(ix + 1, iz), vid(ix + 1, iz + 1), vid(ix, iz + 1)], dom);
+        }
+    }
+    for ix in 0..nx {
+        cm.push_facet(&[vid(ix, nz_tot), vid(ix + 1, nz_tot)], 1); // top return/Ground wall (A_y = 0)
+        cm.push_facet(&[vid(ix, 0), vid(ix + 1, 0)], 2); // bottom PMC (H_x = 0)
+    }
+    for iz in 0..nz_tot {
+        cm.push_facet(&[vid(0, iz), vid(0, iz + 1)], 2); // left symmetry
+        cm.push_facet(&[vid(nx, iz), vid(nx, iz + 1)], 2); // right symmetry
+    }
+    Mesh::D2(cm)
+}
+
+#[test]
+fn magnetodynamic_dowell_foil_layers_match_closed_form() {
+    // Dowell (1966) 1D foil winding benchmark: m=1 and m=3 layers at Delta = h / delta in {0.5, 1.5, 2.5}.
+    let (width, layer_h, gap, top_air) = (0.01_f64, 0.001_f64, 0.0002_f64, 0.001_f64);
+    let sigma = 1.0e6_f64;
+
+    for &m in &[1usize, 3usize] {
+        let air_dom = (m + 1) as i32;
+        let mesh = build_dowell_foil_mesh(width, layer_h, gap, m, top_air, 2, 8);
+        for &delta in &[0.5_f64, 1.5_f64, 2.5_f64] {
+            let skindepth = layer_h / delta;
+            let omega = 2.0 / (MU0 * sigma * skindepth * skindepth);
+            let freq = omega / (2.0 * PI);
+
+            let mut prob = Problem::new(Study::Magnetodynamic { freq, formulation: "cross_section".into() }, 2);
+            for d in 1..=m {
+                prob.materials
+                    .domains
+                    .insert(d as i32, BTreeMap::from([("sigma".into(), sigma), ("mu_r".into(), 1.0)]));
+            }
+            prob.materials.domains.insert(air_dom, BTreeMap::from([("sigma".into(), 0.0), ("mu_r".into(), 1.0)]));
+            prob.bcs = (1..=m)
+                .map(|d| Bc {
+                    labels: vec![d as i32],
+                    kind: BcKind::Coil { name: format!("layer_{d}"), current: 1.0, turns: 1, stranded: false },
+                })
+                .chain(std::iter::once(Bc { labels: vec![1], kind: BcKind::Ground }))
+                .collect();
+
+            let res = solve_magnetodynamic_mixed(&mesh, &prob).unwrap();
+            let ratio_num = res.scalar("R_ac_over_R_dc").unwrap();
+
+            let mf = m as f64;
+            let t1 = (2.0 * delta).sinh() + (2.0 * delta).sin();
+            let b1 = (2.0 * delta).cosh() - (2.0 * delta).cos();
+            let t2 = delta.sinh() - delta.sin();
+            let b2 = delta.cosh() + delta.cos();
+            let dowell_exact = delta * (t1 / b1 + (2.0 * (mf * mf - 1.0) / 3.0) * (t2 / b2));
+
+            let rel_err = (ratio_num - dowell_exact).abs() / dowell_exact;
+            assert!(
+                rel_err < 2.0e-3,
+                "Dowell m={m}, Delta={delta}: R_ac/R_dc num={ratio_num:.6} vs exact={dowell_exact:.6} (rel={rel_err:.3e})"
+            );
+
+            // Check discrete energy balance: P_joule vs 0.5 sum_{p,q} Re(Z_{pq}) I_p I_q
+            let p_joule = res.scalar("P_joule (W)").unwrap();
+            let z_text = res.scalars.iter().find(|(k, _)| k == "impedance_matrix_data").unwrap();
+            let nyx_physics::Scalar::Text(ref txt) = z_text.1 else { unreachable!() };
+            let z_json: serde_json::Value = serde_json::from_str(txt).unwrap();
+            let mut p_port = 0.0;
+            for p in 0..m {
+                for q in 0..m {
+                    p_port += 0.5 * z_json["z_re"][p][q].as_f64().unwrap();
+                }
+            }
+            let bal_err = (p_joule - p_port).abs() / p_port.max(1e-30);
+            assert!(bal_err < 1.0e-10, "Dowell m={m}, Delta={delta}: energy balance rel={bal_err:e}");
+        }
+    }
+}
+
+#[test]
+fn magnetodynamic_round_wire_matches_bessel_closed_form() {
+    // Solid circular wire of radius a in air box R_out = 4a (curved P2 mesh).
+    // Exact internal impedance ratio: Z'_int / R'_dc = (k a / 2) J_0(k a) / J_1(k a), k = sqrt(-j omega mu sigma).
+    let (a, r_out, sigma) = (0.001_f64, 0.004_f64, 1.0e6_f64);
+    let mut mdl = Model::new_2d();
+    let air_c = mdl.circle("air", (0.0, 0.0), r_out);
+    let wire_c = mdl.circle("wire", (0.0, 0.0), a);
+    mdl.overlay_full(&[("air", air_c, RegionKind::Material, None), ("wire", wire_c, RegionKind::Material, None)], &[]);
+    let mut opts = GeomMeshOpts::new(0.00018);
+    opts.max_dev = Some(a / 120.0);
+    let gm = mesh_geom_2d(evaluate(&mdl.list).unwrap(), &opts).unwrap();
+    let wire_dom = gm.domain("wire").unwrap();
+    let air_dom = gm.domain("air").unwrap();
+
+    let mut out_labs = Vec::new();
+    for f in 0..gm.mesh.n_facets() {
+        if gm.mesh.exterior_facets()[f] {
+            let lab = gm.mesh.facet_labels[f];
+            if !out_labs.contains(&lab) {
+                out_labs.push(lab);
+            }
+        }
+    }
+
+    for &delta in &[1.5_f64, 3.0_f64] {
+        let sk = a / delta;
+        let omega = 2.0 / (MU0 * sigma * sk * sk);
+        let freq = omega / (2.0 * PI);
+
+        let mut prob = Problem::new(Study::Magnetodynamic { freq, formulation: "cross_section".into() }, 2);
+        prob.materials.domains.insert(wire_dom, BTreeMap::from([("sigma".into(), sigma), ("mu_r".into(), 1.0)]));
+        prob.materials.domains.insert(air_dom, BTreeMap::from([("sigma".into(), 0.0), ("mu_r".into(), 1.0)]));
+        prob.bcs = vec![
+            Bc {
+                labels: vec![wire_dom],
+                kind: BcKind::Coil { name: "wire".into(), current: 1.0, turns: 1, stranded: false },
+            },
+            Bc { labels: out_labs.clone(), kind: BcKind::Ground },
+        ];
+
+        let res = solve_magnetodynamic(&gm.mesh, &prob).unwrap();
+        let ratio_num = res.scalar("R_ac_over_R_dc").unwrap();
+
+        let k = C64::new(0.0, -omega * MU0 * sigma).sqrt();
+        let ka = k * a;
+        let bessel_exact = (0.5 * ka * c_bessel_j0(ka) / c_bessel_j1(ka)).re;
+        let rel_err = (ratio_num - bessel_exact).abs() / bessel_exact;
+        assert!(
+            rel_err < 5.0e-3,
+            "Round wire a/delta={delta}: R_ac/R_dc num={ratio_num:.6} vs Bessel={bessel_exact:.6} (rel={rel_err:.3e})"
+        );
+    }
+}
+
+#[test]
+fn axisymmetric_magnetodynamic_cylinder_in_axial_field_matches_bessel() {
+    // Solid conducting cylinder r in [0, a], z in [0, h] immersed in axial magnetic field H_z(a) = H_0.
+    // Exact: B_z(r) = mu0 H_0 J_0(k r) / J_0(k a), k = sqrt(-j omega mu sigma),
+    // and eddy power P = -pi a h H_0^2 Re( (k / sigma) J_1(k a) / J_0(k a) ).
+    let (a, h, sigma, h0) = (0.01_f64, 0.005_f64, 1.0e6_f64, 1.0_f64);
+    let delta = 0.004_f64;
+    let omega = 2.0 / (MU0 * sigma * delta * delta);
+    let freq = omega / (2.0 * PI);
+    let k = C64::new(0.0, -omega * MU0 * sigma).sqrt();
+    let j0_ka = c_bessel_j0(k * a);
+
+    let mesh = femcore::testkit::rect(a, h, 24, 4);
+    let mut prob = Problem::new(Study::AxisymmetricMagnetodynamic { freq }, 2);
+    prob.materials.default.insert("sigma".into(), sigma);
+    prob.materials.default.insert("mu_r".into(), 1.0);
+    prob.bcs = vec![Bc { labels: vec![4], kind: BcKind::MagneticField { h: [0.0, 0.0, h0] } }];
+
+    let res = solve_magnetodynamic(&mesh, &prob).unwrap();
+    let sol = &res.solutions[0];
+    let re_b = sol.field("Re B").unwrap();
+    let im_b = sol.field("Im B").unwrap();
+    let coords = mesh.dof_coordinates(2);
+    let b0 = MU0 * h0;
+    let mut max_err = 0.0_f64;
+    for i in 0..re_b.values.len() / 2 {
+        let r = coords[2 * i];
+        let bz_exact = b0 * c_bessel_j0(k * r) / j0_ka;
+        let bz_num = C64::new(re_b.values[2 * i + 1], im_b.values[2 * i + 1]);
+        max_err = max_err.max((bz_num - bz_exact).norm() / b0);
+    }
+    assert!(max_err < 5.0e-3, "axisymmetric cylinder B_z/B0 max error = {max_err:e}");
+
+    let p_num = res.scalar("P_joule (W)").unwrap();
+    let p_exact = -PI * a * h * h0 * h0 * ((k / sigma) * (c_bessel_j1(k * a) / j0_ka)).re;
+    let rel_p = (p_num - p_exact).abs() / p_exact;
+    assert!(rel_p < 5.0e-3, "axisymmetric cylinder P_joule={p_num:.6e} vs Bessel={p_exact:.6e} (rel={rel_p:.3e})");
+}
+
+#[test]
+fn magnetodynamic_3d_slab_skin_effect_matches_closed_form() {
+    // 3D conducting slab [0, w] x [0, L] x [0, h] topped by air layer [h, h + h_air].
+    // Current along +y (Voltage(1.0) on cond y=L, Ground on cond y=0 and top air z=h+h_air).
+    // With natural Neumann on z=0 & x=0,w, conductor field matches 1D skin-effect R_ac/R_dc.
+    let (w, ell, h_cond, h_air) = (0.005_f64, 0.01_f64, 0.002_f64, 0.002_f64);
+    let sigma = 1.0e5_f64;
+    let delta_ratio = 1.5_f64;
+    let sk = h_cond / delta_ratio;
+    let omega = 2.0 / (MU0 * sigma * sk * sk);
+    let freq = omega / (2.0 * PI);
+
+    let (nx, ny, nz_cond, nz_air) = (1usize, 2usize, 10usize, 2usize);
+    let mut z_pts = Vec::new();
+    let mut z_doms = Vec::new();
+    for iz in 0..=nz_cond {
+        z_pts.push(h_cond * (iz as f64) / (nz_cond as f64));
+        if iz > 0 {
+            z_doms.push(1i32);
+        }
+    }
+    for iz in 1..=nz_air {
+        z_pts.push(h_cond + h_air * (iz as f64) / (nz_air as f64));
+        z_doms.push(2i32);
+    }
+    let nz_tot = z_doms.len();
+    let mut cm = CellMesh::<3>::new();
+    for &z in &z_pts {
+        for iy in 0..=ny {
+            let y = ell * (iy as f64) / (ny as f64);
+            for ix in 0..=nx {
+                cm.points.push([w * (ix as f64) / (nx as f64), y, z]);
+            }
+        }
+    }
+    let vid = |ix: usize, iy: usize, iz: usize| ((iz * (ny + 1) + iy) * (nx + 1) + ix) as u32;
+    for (iz, &dom) in z_doms.iter().enumerate() {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                cm.push_cell(
+                    CellType::Hex,
+                    &[
+                        vid(ix, iy, iz),
+                        vid(ix + 1, iy, iz),
+                        vid(ix + 1, iy + 1, iz),
+                        vid(ix, iy + 1, iz),
+                        vid(ix, iy, iz + 1),
+                        vid(ix + 1, iy, iz + 1),
+                        vid(ix + 1, iy + 1, iz + 1),
+                        vid(ix, iy + 1, iz + 1),
+                    ],
+                    dom,
+                );
+            }
+        }
+    }
+    // Facets: 10 = cond y=0 (Ground), 11 = cond y=L (Voltage 1V), 12 = top air z=h_tot + air end faces (Ground A_t = 0)
+    for iz in 0..nz_cond {
+        for ix in 0..nx {
+            cm.push_facet(&[vid(ix, 0, iz), vid(ix + 1, 0, iz), vid(ix + 1, 0, iz + 1), vid(ix, 0, iz + 1)], 10);
+            cm.push_facet(&[vid(ix, ny, iz), vid(ix + 1, ny, iz), vid(ix + 1, ny, iz + 1), vid(ix, ny, iz + 1)], 11);
+        }
+    }
+    for iz in nz_cond..nz_tot {
+        for ix in 0..nx {
+            cm.push_facet(&[vid(ix, 0, iz), vid(ix + 1, 0, iz), vid(ix + 1, 0, iz + 1), vid(ix, 0, iz + 1)], 12);
+            cm.push_facet(&[vid(ix, ny, iz), vid(ix + 1, ny, iz), vid(ix + 1, ny, iz + 1), vid(ix, ny, iz + 1)], 12);
+        }
+    }
+    for iy in 0..ny {
+        for ix in 0..nx {
+            cm.push_facet(
+                &[vid(ix, iy, nz_tot), vid(ix + 1, iy, nz_tot), vid(ix + 1, iy + 1, nz_tot), vid(ix, iy + 1, nz_tot)],
+                12,
+            );
+        }
+    }
+    let mesh = Mesh::D3(cm);
+
+    let mut prob = Problem::new(Study::Magnetodynamic { freq, formulation: "av_3d".into() }, 1);
+    prob.materials.domains.insert(1, BTreeMap::from([("sigma".into(), sigma), ("mu_r".into(), 1.0)]));
+    prob.materials.domains.insert(2, BTreeMap::from([("sigma".into(), 0.0), ("mu_r".into(), 1.0)]));
+    prob.bcs =
+        vec![Bc { labels: vec![10, 12], kind: BcKind::Ground }, Bc { labels: vec![11], kind: BcKind::Voltage(1.0) }];
+
+    let res = solve_magnetodynamic_mixed(&mesh, &prob).unwrap();
+    let r_ac_over_r_dc = res.scalar("R_ac_over_R_dc").unwrap();
+    let expected = delta_ratio * ((2.0 * delta_ratio).sinh() + (2.0 * delta_ratio).sin())
+        / ((2.0 * delta_ratio).cosh() - (2.0 * delta_ratio).cos());
+    let rel_err = (r_ac_over_r_dc - expected).abs() / expected;
+    assert!(
+        rel_err < 2.0e-2,
+        "3D slab skin-effect R_ac/R_dc={r_ac_over_r_dc:.6} vs 1D={expected:.6} (rel={rel_err:.3e})"
+    );
+
+    // Check R_dc against exact analytical ell / (sigma * w * h_cond) and P_joule = V^2 / (2 |Z|^2 / Re Z)
+    let r_dc_num = res.scalar("R_dc (Ohm)").unwrap();
+    let r_dc_exact = ell / (sigma * w * h_cond);
+    assert!((r_dc_num - r_dc_exact).abs() / r_dc_exact < 1.0e-8);
+
+    let p_joule = res.scalar("P_joule (W)").unwrap();
+    let z_text = res.scalars.iter().find(|(k, _)| k == "impedance_matrix_data").unwrap();
+    let nyx_physics::Scalar::Text(ref txt) = z_text.1 else { unreachable!() };
+    let z_json: serde_json::Value = serde_json::from_str(txt).unwrap();
+    let z_re = z_json["z_re"][0][0].as_f64().unwrap();
+    let z_im = z_json["z_im"][0][0].as_f64().unwrap();
+    let p_port = 0.5 * z_re / (z_re * z_re + z_im * z_im); // 0.5 Re(V I*) for V = 1V
+    assert!((p_joule - p_port).abs() / p_port < 1.0e-6);
 }

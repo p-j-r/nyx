@@ -123,6 +123,17 @@ pub(crate) fn validate_axisymmetric_mixed(mesh: &MixedDiscretisation) -> Result<
     Ok(())
 }
 
+#[inline]
+pub(crate) fn domain_prop_or(materials: &Materials, dom: i32, primary: &str, alias: &str, fallback: f64) -> f64 {
+    if let Some(dmap) = materials.domains.get(&dom) {
+        if let Some(&v) = dmap.get(primary).or_else(|| dmap.get(alias)) {
+            return v;
+        }
+    }
+    materials.default.get(primary).or_else(|| materials.default.get(alias)).copied().unwrap_or(fallback)
+}
+
+#[inline]
 pub(crate) fn minmax(v: &[f64]) -> (f64, f64) {
     v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)))
 }

@@ -648,7 +648,7 @@
     },
     {
       "applies": "boundary",
-      "doc": "Superconducting loop or hole carrying trapped flux or circulatory stream excitation (magnetostatics).",
+      "doc": "Superconducting loop or hole carrying trapped flux or circulatory stream excitation (magnetostatics, magnetodynamics).",
       "kind": "flux_loop",
       "name": "Fluxoid / hole loop",
       "params": [
@@ -675,6 +675,86 @@
           "name": "flux_wb",
           "required": false,
           "unit": "Wb"
+        }
+      ]
+    },
+    {
+      "applies": "domain",
+      "doc": "Domain-applied winding/conductor coil with net imposed current (massive skin/proximity or stranded uniform current, magnetodynamics).",
+      "kind": "coil",
+      "name": "Coil excitation",
+      "params": [
+        {
+          "doc": "unique coil identifier",
+          "kind": {
+            "default": "",
+            "type": "text"
+          },
+          "label": "Coil name",
+          "name": "name",
+          "required": true,
+          "unit": ""
+        },
+        {
+          "doc": "peak current per turn in Amperes",
+          "kind": {
+            "default": 1.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Coil current",
+          "name": "current",
+          "required": false,
+          "unit": "A"
+        },
+        {
+          "doc": "turn count N >= 1",
+          "kind": {
+            "default": 1,
+            "max": null,
+            "min": 1,
+            "type": "integer"
+          },
+          "label": "Number of turns",
+          "name": "turns",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "if true, imposes uniform current density J = N*I/Area; if false, solves self-consistent voltage/current with eddy currents",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Stranded uniform winding",
+          "name": "stranded",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "applies": "boundary",
+      "doc": "Uniform tangential external magnetic field H_0 applied on outer boundaries (magnetodynamics).",
+      "kind": "magnetic_field",
+      "name": "Applied magnetic field",
+      "params": [
+        {
+          "doc": "applied external field vector [Hx, Hy, Hz] in A/m",
+          "kind": {
+            "default": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "len": 3,
+            "type": "vector"
+          },
+          "label": "Magnetic field H_0",
+          "name": "h",
+          "required": false,
+          "unit": "A/m"
         }
       ]
     }
@@ -755,6 +835,46 @@
         "unit": "V/m"
       }
     ],
+    "axisymmetric_heat_harmonic": [
+      {
+        "components": [],
+        "doc": "real part of complex temperature phasor",
+        "name": "Re T",
+        "unit": "K"
+      },
+      {
+        "components": [],
+        "doc": "imaginary part of complex temperature phasor",
+        "name": "Im T",
+        "unit": "K"
+      },
+      {
+        "components": [],
+        "doc": "magnitude of complex temperature phasor",
+        "name": "|T|",
+        "unit": "K"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "real part of complex heat flux",
+        "name": "Re q",
+        "unit": "W/m^2"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "imaginary part of complex heat flux",
+        "name": "Im q",
+        "unit": "W/m^2"
+      }
+    ],
     "axisymmetric_heat_stationary": [
       {
         "components": [],
@@ -771,6 +891,84 @@
         "doc": "heat flux (2D: x and z; axisymmetric: r and z)",
         "name": "q",
         "unit": "W/m^2"
+      }
+    ],
+    "axisymmetric_magnetodynamic": [
+      {
+        "components": [],
+        "doc": "real part of magnetic vector potential",
+        "name": "Re A",
+        "unit": "T m"
+      },
+      {
+        "components": [],
+        "doc": "imaginary part of magnetic vector potential",
+        "name": "Im A",
+        "unit": "T m"
+      },
+      {
+        "components": [],
+        "doc": "magnitude of magnetic vector potential",
+        "name": "|A|",
+        "unit": "T m"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "real part of magnetic flux density",
+        "name": "Re B",
+        "unit": "T"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "imaginary part of magnetic flux density",
+        "name": "Im B",
+        "unit": "T"
+      },
+      {
+        "components": [],
+        "doc": "magnitude of magnetic flux density",
+        "name": "|B|",
+        "unit": "T"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "real part of total current density",
+        "name": "Re J",
+        "unit": "A/m^2"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "imaginary part of total current density",
+        "name": "Im J",
+        "unit": "A/m^2"
+      },
+      {
+        "components": [],
+        "doc": "magnitude of total current density",
+        "name": "|J|",
+        "unit": "A/m^2"
+      },
+      {
+        "components": [],
+        "doc": "time-averaged volumetric Joule heating power density",
+        "name": "Q_joule",
+        "unit": "W/m^3"
       }
     ],
     "conduction": [
@@ -825,6 +1023,46 @@
         "unit": "V/m"
       }
     ],
+    "heat_harmonic": [
+      {
+        "components": [],
+        "doc": "real part of complex temperature phasor",
+        "name": "Re T",
+        "unit": "K"
+      },
+      {
+        "components": [],
+        "doc": "imaginary part of complex temperature phasor",
+        "name": "Im T",
+        "unit": "K"
+      },
+      {
+        "components": [],
+        "doc": "magnitude of complex temperature phasor",
+        "name": "|T|",
+        "unit": "K"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "real part of complex heat flux",
+        "name": "Re q",
+        "unit": "W/m^2"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "imaginary part of complex heat flux",
+        "name": "Im q",
+        "unit": "W/m^2"
+      }
+    ],
     "heat_stationary": [
       {
         "components": [],
@@ -859,6 +1097,84 @@
         "doc": "heat flux (2D: x and z; axisymmetric: r and z)",
         "name": "q",
         "unit": "W/m^2"
+      }
+    ],
+    "magnetodynamic": [
+      {
+        "components": [],
+        "doc": "real part of magnetic vector potential",
+        "name": "Re A",
+        "unit": "T m"
+      },
+      {
+        "components": [],
+        "doc": "imaginary part of magnetic vector potential",
+        "name": "Im A",
+        "unit": "T m"
+      },
+      {
+        "components": [],
+        "doc": "magnitude of magnetic vector potential",
+        "name": "|A|",
+        "unit": "T m"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "real part of magnetic flux density",
+        "name": "Re B",
+        "unit": "T"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "imaginary part of magnetic flux density",
+        "name": "Im B",
+        "unit": "T"
+      },
+      {
+        "components": [],
+        "doc": "magnitude of magnetic flux density",
+        "name": "|B|",
+        "unit": "T"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "real part of total current density",
+        "name": "Re J",
+        "unit": "A/m^2"
+      },
+      {
+        "components": [
+          "x",
+          "y",
+          "z"
+        ],
+        "doc": "imaginary part of total current density",
+        "name": "Im J",
+        "unit": "A/m^2"
+      },
+      {
+        "components": [],
+        "doc": "magnitude of total current density",
+        "name": "|J|",
+        "unit": "A/m^2"
+      },
+      {
+        "components": [],
+        "doc": "time-averaged volumetric Joule heating power density",
+        "name": "Q_joule",
+        "unit": "W/m^3"
       }
     ],
     "magnetostatic": [
@@ -966,7 +1282,9 @@
         "electrostatic",
         "axisymmetric_electrostatic",
         "conduction",
-        "axisymmetric_conduction"
+        "axisymmetric_conduction",
+        "magnetodynamic",
+        "axisymmetric_magnetodynamic"
       ],
       "unit": "S/m"
     },
@@ -989,7 +1307,9 @@
       "needed_by": [
         "heat_stationary",
         "axisymmetric_heat_stationary",
-        "heat_transient"
+        "heat_transient",
+        "heat_harmonic",
+        "axisymmetric_heat_harmonic"
       ],
       "unit": "W/(m K)"
     },
@@ -999,7 +1319,9 @@
       "label": "Density",
       "name": "rho",
       "needed_by": [
-        "heat_transient"
+        "heat_transient",
+        "heat_harmonic",
+        "axisymmetric_heat_harmonic"
       ],
       "unit": "kg/m^3"
     },
@@ -1009,7 +1331,9 @@
       "label": "Specific heat",
       "name": "Cp",
       "needed_by": [
-        "heat_transient"
+        "heat_transient",
+        "heat_harmonic",
+        "axisymmetric_heat_harmonic"
       ],
       "unit": "J/(kg K)"
     },
@@ -1021,7 +1345,20 @@
       "needed_by": [
         "heat_stationary",
         "axisymmetric_heat_stationary",
-        "heat_transient"
+        "heat_transient",
+        "heat_harmonic",
+        "axisymmetric_heat_harmonic"
+      ],
+      "unit": "W/m^3"
+    },
+    {
+      "default": 0.0,
+      "kind": "scalar",
+      "label": "Harmonic heat source (imaginary part)",
+      "name": "Q_im",
+      "needed_by": [
+        "heat_harmonic",
+        "axisymmetric_heat_harmonic"
       ],
       "unit": "W/m^3"
     },
@@ -1033,7 +1370,9 @@
       "needed_by": [
         "heat_stationary",
         "axisymmetric_heat_stationary",
-        "heat_transient"
+        "heat_transient",
+        "heat_harmonic",
+        "axisymmetric_heat_harmonic"
       ],
       "unit": "W/(m^3 K)"
     },
@@ -1045,7 +1384,9 @@
       "needed_by": [
         "heat_stationary",
         "axisymmetric_heat_stationary",
-        "heat_transient"
+        "heat_transient",
+        "heat_harmonic",
+        "axisymmetric_heat_harmonic"
       ],
       "unit": "W/(m^3 K)"
     },
@@ -1057,7 +1398,9 @@
       "needed_by": [
         "heat_stationary",
         "axisymmetric_heat_stationary",
-        "heat_transient"
+        "heat_transient",
+        "heat_harmonic",
+        "axisymmetric_heat_harmonic"
       ],
       "unit": "K"
     },
@@ -1067,7 +1410,9 @@
       "label": "Relative permeability",
       "name": "mu_r",
       "needed_by": [
-        "magnetostatic"
+        "magnetostatic",
+        "magnetodynamic",
+        "axisymmetric_magnetodynamic"
       ],
       "unit": ""
     }
@@ -1757,7 +2102,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Superconducting loop or hole carrying trapped flux or circulatory stream excitation (magnetostatics).",
+              "description": "Superconducting loop or hole carrying trapped flux or circulatory stream excitation (magnetostatics, magnetodynamics).",
               "properties": {
                 "kind": {
                   "const": "flux_loop"
@@ -1791,6 +2136,93 @@
                 "kind"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Domain-applied winding/conductor coil with net imposed current (massive skin/proximity or stranded uniform current, magnetodynamics).",
+              "properties": {
+                "kind": {
+                  "const": "coil"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "current": {
+                      "default": 1.0,
+                      "description": "Coil current [A]. peak current per turn in Amperes",
+                      "type": "number"
+                    },
+                    "name": {
+                      "default": "",
+                      "description": "Coil name. unique coil identifier",
+                      "type": "string"
+                    },
+                    "stranded": {
+                      "default": false,
+                      "description": "Stranded uniform winding. if true, imposes uniform current density J = N*I/Area; if false, solves self-consistent voltage/current with eddy currents",
+                      "type": "boolean"
+                    },
+                    "turns": {
+                      "default": 1,
+                      "description": "Number of turns. turn count N >= 1",
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Uniform tangential external magnetic field H_0 applied on outer boundaries (magnetodynamics).",
+              "properties": {
+                "kind": {
+                  "const": "magnetic_field"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "h": {
+                      "default": [
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "description": "Magnetic field H_0 [A/m]. applied external field vector [Hx, Hy, Hz] in A/m",
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -1815,6 +2247,10 @@
                 },
                 "Q": {
                   "description": "Heat source [W/m^3]",
+                  "type": "number"
+                },
+                "Q_im": {
+                  "description": "Harmonic heat source (imaginary part) [W/m^3]",
                   "type": "number"
                 },
                 "eps_r": {
@@ -2378,6 +2814,96 @@
           },
           {
             "additionalProperties": false,
+            "description": "Complex temperature phasor under time-harmonic heating e^{+j omega t}: -div(k grad T) + (w_b + j omega rho Cp) T = Q_re + j Q_im.",
+            "properties": {
+              "kind": {
+                "const": "heat_harmonic"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "freq": {
+                    "default": 1000000.0,
+                    "description": "Frequency [Hz]. modulation / excitation frequency f >= 0 Hz (omega = 2*pi*f)",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "perfusion": {
+                    "default": 0.0,
+                    "description": "Blood perfusion coefficient (alias) [W/(m^3 K)]. alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "t_blood": {
+                    "default": 310.15,
+                    "description": "Blood reference temperature [K]. arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+                    "type": "number"
+                  },
+                  "w_b": {
+                    "default": 0.0,
+                    "description": "Blood perfusion coefficient [W/(m^3 K)]. default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+                    "minimum": 0.0,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "freq"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Axisymmetric frequency-domain harmonic heat transfer in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure).",
+            "properties": {
+              "kind": {
+                "const": "axisymmetric_heat_harmonic"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "freq": {
+                    "default": 1000000.0,
+                    "description": "Frequency [Hz]. modulation / excitation frequency f >= 0 Hz (omega = 2*pi*f)",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "perfusion": {
+                    "default": 0.0,
+                    "description": "Blood perfusion coefficient (alias) [W/(m^3 K)]. alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "t_blood": {
+                    "default": 310.15,
+                    "description": "Blood reference temperature [K]. arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+                    "type": "number"
+                  },
+                  "w_b": {
+                    "default": 0.0,
+                    "description": "Blood perfusion coefficient [W/(m^3 K)]. default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+                    "minimum": 0.0,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "freq"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Magnetic vector potential, London supercurrent sheets and multi-terminal inductance matrix.",
             "properties": {
               "kind": {
@@ -2399,6 +2925,72 @@
                   }
                 },
                 "required": [],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Time-harmonic eddy-current and skin/proximity-effect A-V solver at frequency f >= 0 Hz, computing complex impedance Z(f), R_ac/R_dc, B, J, and Joule heating Q_joule.",
+            "properties": {
+              "kind": {
+                "const": "magnetodynamic"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "formulation": {
+                    "default": "auto",
+                    "description": "Formulation. auto: cross_section in 2D, av_3d in 3D",
+                    "enum": [
+                      "auto",
+                      "cross_section",
+                      "av_3d"
+                    ],
+                    "type": "string"
+                  },
+                  "freq": {
+                    "default": 1000.0,
+                    "description": "Frequency [Hz]. excitation frequency f >= 0 Hz",
+                    "minimum": 0.0,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "freq"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Axisymmetric time-harmonic eddy-current and skin-effect solver in (r, z) cylindrical meridian coordinates (A_phi, B, J_phi, Q_joule, complex Z(f)).",
+            "properties": {
+              "kind": {
+                "const": "axisymmetric_magnetodynamic"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "freq": {
+                    "default": 1000.0,
+                    "description": "Frequency [Hz]. excitation frequency f >= 0 Hz",
+                    "minimum": 0.0,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "freq"
+                ],
                 "type": "object"
               }
             },
@@ -2827,6 +3419,126 @@
     },
     {
       "dims": "both",
+      "doc": "Complex temperature phasor under time-harmonic heating e^{+j omega t}: -div(k grad T) + (w_b + j omega rho Cp) T = Q_re + j Q_im.",
+      "kind": "heat_harmonic",
+      "name": "Heat transfer, frequency-domain harmonic",
+      "params": [
+        {
+          "doc": "modulation / excitation frequency f >= 0 Hz (omega = 2*pi*f)",
+          "kind": {
+            "default": 1000000.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Frequency",
+          "name": "freq",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "doc": "default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Blood perfusion coefficient",
+          "name": "w_b",
+          "required": false,
+          "unit": "W/(m^3 K)"
+        },
+        {
+          "doc": "alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Blood perfusion coefficient (alias)",
+          "name": "perfusion",
+          "required": false,
+          "unit": "W/(m^3 K)"
+        },
+        {
+          "doc": "arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+          "kind": {
+            "default": 310.15,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Blood reference temperature",
+          "name": "t_blood",
+          "required": false,
+          "unit": "K"
+        }
+      ]
+    },
+    {
+      "dims": "two",
+      "doc": "Axisymmetric frequency-domain harmonic heat transfer in (r, z) cylindrical meridian coordinates (x = r >= 0, 2*pi*r measure).",
+      "kind": "axisymmetric_heat_harmonic",
+      "name": "Heat transfer, harmonic axisymmetric",
+      "params": [
+        {
+          "doc": "modulation / excitation frequency f >= 0 Hz (omega = 2*pi*f)",
+          "kind": {
+            "default": 1000000.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Frequency",
+          "name": "freq",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "doc": "default volumetric Pennes bioheat blood perfusion rate w_b >= 0 (overridden per domain by material 'w_b' or 'perfusion')",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Blood perfusion coefficient",
+          "name": "w_b",
+          "required": false,
+          "unit": "W/(m^3 K)"
+        },
+        {
+          "doc": "alias for default volumetric Pennes bioheat perfusion rate w_b >= 0",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Blood perfusion coefficient (alias)",
+          "name": "perfusion",
+          "required": false,
+          "unit": "W/(m^3 K)"
+        },
+        {
+          "doc": "arterial blood reference temperature for Pennes bioheat perfusion (default 310.15 K)",
+          "kind": {
+            "default": 310.15,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Blood reference temperature",
+          "name": "t_blood",
+          "required": false,
+          "unit": "K"
+        }
+      ]
+    },
+    {
+      "dims": "both",
       "doc": "Magnetic vector potential, London supercurrent sheets and multi-terminal inductance matrix.",
       "kind": "magnetostatic",
       "name": "Magnetostatics (London / inductance)",
@@ -2847,6 +3559,64 @@
           "name": "formulation",
           "required": false,
           "unit": ""
+        }
+      ]
+    },
+    {
+      "dims": "both",
+      "doc": "Time-harmonic eddy-current and skin/proximity-effect A-V solver at frequency f >= 0 Hz, computing complex impedance Z(f), R_ac/R_dc, B, J, and Joule heating Q_joule.",
+      "kind": "magnetodynamic",
+      "name": "Magnetodynamics (eddy currents / skin effect)",
+      "params": [
+        {
+          "doc": "excitation frequency f >= 0 Hz",
+          "kind": {
+            "default": 1000.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Frequency",
+          "name": "freq",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "doc": "auto: cross_section in 2D, av_3d in 3D",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "cross_section",
+              "av_3d"
+            ],
+            "type": "choice"
+          },
+          "label": "Formulation",
+          "name": "formulation",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "dims": "two",
+      "doc": "Axisymmetric time-harmonic eddy-current and skin-effect solver in (r, z) cylindrical meridian coordinates (A_phi, B, J_phi, Q_joule, complex Z(f)).",
+      "kind": "axisymmetric_magnetodynamic",
+      "name": "Magnetodynamics, axisymmetric",
+      "params": [
+        {
+          "doc": "excitation frequency f >= 0 Hz",
+          "kind": {
+            "default": 1000.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Frequency",
+          "name": "freq",
+          "required": true,
+          "unit": "Hz"
         }
       ]
     }
