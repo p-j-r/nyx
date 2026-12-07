@@ -230,3 +230,145 @@ fn ax_mech_7_axisym_em_emits_normalized_per_domain_energy_shares() {
     assert!(((s1 + s2) - 1.0).abs() < 1e-6, "domain shares must sum to 1.0, got {s1} + {s2} = {}", s1 + s2);
     assert!(s1 > 0.5, "expected fundamental dielectric mode localized in domain 1, got s1={s1}, s2={s2}");
 }
+
+#[test]
+fn ax_8_10_17_axisym_b_field_summary_scalars_and_mixed_vg() {
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use nyx_ems::axisym::{assemble_axisym_mixed, axisym_fields_cells, axisym_magnetic_flux_b, solve_axisym_pairs};
+    use nyx_ems::mixed_ops::{iso_mu_inv_c3, MixedCellMaterials};
+    use nyx_physics::{discretise_mixed, Mesh, Scalar};
+
+    let (r0, r_out, h) = (0.01, 0.06, 0.04);
+    let mesh = common::parts_mesh(&[common::part(r0, 0.0, r_out, h, 1, Some(0.01))], 0.01);
+    let mut p =
+        nyx_ems::Problem::new(nyx_ems::Study::AxisymmetricModes { f_search: 2.5e9, azimuthal_order: 2, n_modes: 2 }, 2);
+    p.materials.set(1, "eps_r", 4.0);
+    p.materials.set(1, "mu_r", 2.0);
+    let res = common::solve(&mesh, &p).unwrap();
+    assert_eq!(res.solutions.len(), 2);
+
+    // Check AX-10/AX-17 modal summary & AX-11 telemetry scalars
+    for j in 1..=2 {
+        let eth = res.scalar(&format!("E_theta share {j}")).expect("E_theta share");
+        let em = res.scalar(&format!("E_meridian share {j}")).expect("E_meridian share");
+        assert!((0.0..=1.0).contains(&eth) && (0.0..=1.0).contains(&em));
+        assert!((eth + em - 1.0).abs() < 1e-9, "shares must sum to 1: {eth} + {em}");
+        let pol = res.scalars.iter().find_map(|(k, v)| (k == &format!("pol {j}")).then_some(v));
+        assert!(matches!(pol, Some(Scalar::Text(s)) if matches!(s.as_str(), "TE" | "TM" | "hybrid")));
+        let veff = res.scalar(&format!("V_eff {j} (m^3)")).expect("V_eff");
+        assert!(veff > 0.0 && veff.is_finite());
+    }
+    let conv = res.scalar("converged_modes").expect("converged_modes");
+    assert_eq!(conv, 2.0);
+    let smin = res.scalar("search_min_hz").expect("search_min_hz");
+    let smax = res.scalar("search_max_hz").expect("search_max_hz");
+    assert!(smin < 2.5e9 && smax > 2.5e9, "span [{smin}, {smax}] should bracket f_search");
+    assert!(res.scalar("nullspace_filtered").is_some());
+
+    // Check AX-8 magnetic flux density B = mu_0 * mu_r * H helper
+    let mat = AxiMaterial::from_problem_at_freq(&mesh, &p, 2.5e9).unwrap();
+    let asm = nyx_ems::assemble_axisym(&mesh, &mat, 2.0, 2).unwrap();
+    let modes = solve_axisym_pairs(&asm, 2.5e9, 1).unwrap();
+    let (_, h_cells) = axisym_fields_cells(&mesh, &mat, &modes, 0);
+    let (b_fields, b_cells) = axisym_magnetic_flux_b(&mesh, &mat, &modes, 0);
+    assert!(b_fields.iter().any(|f| f.name == "|B|" && f.unit == "T"));
+    let mu0 = femcore::optical::MU0;
+    let hx = h_cells.get("Hx").unwrap();
+    let bx = b_cells.get("Bx").unwrap();
+    let ratio = bx.re.iter().zip(&hx.re).map(|(b, h)| (b - 2.0 * mu0 * h).abs()).fold(0.0, f64::max);
+    let b_max = bx.re.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    assert!(ratio <= 1e-13 * b_max.max(1e-30), "B_x must equal mu_0 mu_r H_x, max diff {ratio} (b_max {b_max})");
+
+    // Check AX-10/17 mixed parity (v_g, n_g, E_theta share, pol, V_eff) on Tri+Quad mesh
+    let (nx, ny) = (8usize, 4usize);
+    let mut cm = CellMesh::<2>::new();
+    let idx = |ix: usize, iy: usize| -> u32 { (iy * (nx + 1) + ix) as u32 };
+    for iy in 0..=ny {
+        for ix in 0..=nx {
+            cm.points.push([r0 + (ix as f64 / nx as f64) * (r_out - r0), (iy as f64 / ny as f64) * h]);
+        }
+    }
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let (v00, v10, v11, v01) = (idx(ix, iy), idx(ix + 1, iy), idx(ix + 1, iy + 1), idx(ix, iy + 1));
+            if ix < 4 {
+                cm.push_cell(CellType::Tri, &[v00, v10, v11], 1);
+                cm.push_cell(CellType::Tri, &[v00, v11, v01], 1);
+            } else {
+                cm.push_cell(CellType::Quad, &[v00, v10, v11, v01], 1);
+            }
+        }
+    }
+    for ix in 0..nx {
+        cm.push_facet(&[idx(ix, 0), idx(ix + 1, 0)], 2);
+        cm.push_facet(&[idx(ix, ny), idx(ix + 1, ny)], 3);
+    }
+    for iy in 0..ny {
+        cm.push_facet(&[idx(0, iy), idx(0, iy + 1)], 1);
+        cm.push_facet(&[idx(nx, iy), idx(nx, iy + 1)], 4);
+    }
+    let mixed_mesh = Mesh::D2(cm);
+    let mixed = discretise_mixed(&mixed_mesh).unwrap();
+    let res_mix = nyx_ems::solve_axisymmetric_mixed(&mixed_mesh, &mixed, &p).unwrap();
+    assert!(res_mix.scalar("v_g 1 (m/s)").is_some(), "mixed must emit v_g scalar");
+    assert!(res_mix.scalar("n_g 1").is_some(), "mixed must emit n_g scalar");
+    assert!(res_mix.scalar("E_theta share 1").is_some());
+    assert!(res_mix.scalar("E_meridian share 1").is_some());
+    assert!(res_mix.scalar("V_eff 1 (m^3)").is_some());
+
+    // Exercise mixed B-field helper cleanly
+    let (asm_m, ned_m, phi_m) = assemble_axisym_mixed(&mixed, &p, 2.0, 2.5e9).unwrap();
+    let modes_m = solve_axisym_pairs(&asm_m, 2.5e9, 1).unwrap();
+    let mats_m = MixedCellMaterials::from_problem(&mixed, &p).unwrap();
+    let mui_m = vec![iso_mu_inv_c3(2.0); mixed.n_cells()];
+    let mur_m = vec![2.0; mixed.n_cells()];
+    let (bf_m, _) =
+        nyx_ems::axisym::axisym_mixed_magnetic_flux_b(&mixed, &ned_m, &phi_m, &mui_m, &mur_m, None, &modes_m, 0);
+    assert!(bf_m.iter().any(|f| f.name == "|B|" && f.unit == "T"));
+    let _ = mats_m;
+}
+
+#[test]
+fn ax_16_off_axis_cylindrical_pml_absorbs_ring_radiation() {
+    use femcore::props::{Pml, PmlCoord, PmlDir};
+    // Off-axis dielectric ring (r in [0.06, 0.09], z in [0, 0.02]) with radial Cylindrical PML outer shell
+    // (r in [0.11, 0.15]) where axis=[0,0,0] defaults cleanly to symmetry z=[0,0,1] (AX-16).
+    // Thin height h = 0.02 keeps p = 1 cutoff far above 1.2 GHz so the target mode is the radially
+    // propagating TM_{2,1,0} ring mode.
+    let (r_in, r_ring_out, r_air_out, r_pml_out, h) = (0.06, 0.09, 0.11, 0.15, 0.02);
+    let mesh = common::parts_mesh(
+        &[
+            common::part(r_in, 0.0, r_ring_out, h, 1, Some(0.01)),
+            common::part(r_ring_out, 0.0, r_air_out, h, 2, Some(0.01)),
+            common::part(r_air_out, 0.0, r_pml_out, h, 3, Some(0.01)),
+        ],
+        0.01,
+    );
+    let mut p =
+        nyx_ems::Problem::new(nyx_ems::Study::AxisymmetricModes { f_search: 1.2e9, azimuthal_order: 2, n_modes: 1 }, 2);
+    p.materials.set(1, "eps_r", 9.0);
+    p.materials.set(2, "eps_r", 1.0);
+    p.materials.set(3, "eps_r", 1.0);
+    p.materials.pml.insert(
+        3,
+        Pml {
+            coord: PmlCoord::Cylindrical {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 0.0],
+                r_in: r_air_out,
+                r_thickness: r_pml_out - r_air_out,
+                radial_on: true,
+                axial: PmlDir::Off,
+                z_in: 0.0,
+                z_thickness: 0.0,
+            },
+            strength: 4.0,
+            order: 2.0,
+            ..Pml::default()
+        },
+    );
+    let res = common::solve(&mesh, &p).unwrap();
+    assert_eq!(res.solutions.len(), 1);
+    let [re, im] = res.solutions[0].eigenvalue.expect("eigenvalue present");
+    assert!(re > 0.0 && im > 1e-8 * re, "Cylindrical PML must induce radiative damping: {re} + {im}i");
+}

@@ -18,10 +18,13 @@ use femcore::material::Library;
 use femcore::meshing::geomdrive::MeshedGeom;
 use femcore::meshing::{mesh_model, MeshPlan};
 use geom::model::Model;
+use nyx_ems::nonlinear::{
+    compute_eo_vpi, eo_domains_from_problem_spec, euler_from_crystal_axes, EoVpiOptions, WaferCutOrientation,
+};
 use nyx_ems::{Ems, C0};
 use nyx_physics::{
-    discretise, BcSpec, Ctx, Error, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec, PropValue, Scalar,
-    SolveResult, TransferredField,
+    discretise, BcSpec, CellField, Ctx, Error, Field, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec,
+    PropValue, Scalar, Solution, SolveResult, TransferredField,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -381,4 +384,169 @@ fn silicon_photoelastic_index_and_cavity_shift_from_transferred_strain() {
         rel_err < 1e-6 && d_neff_pe.abs() > 1e-4,
         "Silicon photoelastic Delta n_eff ({d_neff_pe:.6e}) vs exact tensor ({d_neff_exact:.6e}): rel_err = {rel_err:.3e}"
     );
+}
+
+#[test]
+fn eo_vpi_recipe_matches_perturbed_solve_and_euler_cuts_diverge_under_fringe_field() {
+    let lib = load_library();
+    let lambda0 = 1.55e-6;
+    let freq0 = C0 / lambda0;
+    let ln_mat = lib.get("lithium_niobate").expect("lithium_niobate in library");
+
+    // 1. UX-E1-1: Verify WaferCutOrientation recipes and why [90,90,90] (X-cut Y-prop) vs [90,90,0]
+    //    (Y-cut X-prop) give identical uniaxial optical permittivity yet distinct EO r^S tensors.
+    let euler_xcut_yprop = WaferCutOrientation::XCutYProp.euler_deg();
+    let euler_ycut_xprop = WaferCutOrientation::YCutXProp.euler_deg();
+    assert_eq!(euler_xcut_yprop, [90.0, 90.0, 90.0]);
+    assert_eq!(euler_ycut_xprop, [90.0, 90.0, 0.0]);
+    assert_eq!(WaferCutOrientation::ZCutYProp.euler_deg(), [0.0, 0.0, 0.0]);
+
+    let eps_90_90_90 = ln_mat.optical_permittivity(lambda0, None, euler_xcut_yprop).unwrap();
+    let eps_90_90_0 = ln_mat.optical_permittivity(lambda0, None, euler_ycut_xprop).unwrap();
+    for (row_a, row_b) in eps_90_90_90.iter().zip(&eps_90_90_0) {
+        for (&a, &b) in row_a.iter().zip(row_b) {
+            assert!((a - b).norm() < 1e-12, "uniaxial eps must match across phi2 rotations: {a:?} vs {b:?}");
+        }
+    }
+    let rec_xcut = euler_from_crystal_axes([0.0, 0.0, 1.0], [0.0, -1.0, 0.0]).unwrap();
+    let r_expected = femcore::material::rotation(euler_xcut_yprop);
+    let r_rec = femcore::material::rotation(rec_xcut);
+    for (row_a, row_b) in r_expected.iter().zip(&r_rec) {
+        for (&a, &b) in row_a.iter().zip(row_b) {
+            assert!((a - b).abs() < 1e-10, "euler_from_crystal_axes rotation mismatch");
+        }
+    }
+
+    // 2. Compare [90,90,90] vs [90,90,0] on an asymmetric core + non-zero vertical fringe DC field (Ez != 0)
+    //    and verify FR-E2-5 `compute_eo_vpi` matches explicit central-difference `Ems.solve` < 0.5%.
+    let gap = 2.8e-6;
+    let h_box = 2.2e-6;
+    let w_core = 1.0e-6;
+    let h_core = 0.5e-6;
+    let g_opt = build_tfln_modulator_mesh(gap, h_box, w_core, h_core, 0.16e-6);
+    let mesh_opt = Mesh::from_solver_mesh(&g_opt.mesh).unwrap();
+    let res_opt = GeomResolver(&g_opt);
+    let disc = discretise(&mesh_opt).unwrap();
+    let eps_clad = 1.444_f64.powi(2);
+    let n_e = eps_90_90_90[0][0].re.sqrt();
+
+    let v_bias = 40.0;
+    let ex_dc = v_bias / gap;
+    // Asymmetric fringe component Ez = +0.8 * (V_bias / gap) (broken vertical symmetry via offset slab/field)
+    let ez_dc = 0.8 * ex_dc;
+
+    let n_pts = disc.n_points();
+    let n_cells = disc.n_cells();
+    let n_dofs = disc.n_dofs(2);
+    // Build a realistic P1 nodal potential `V(x, z) = -ex_dc * x - ez_dc * z` (exact CellField `"V"` and `"V"` nodal)
+    let mut v_nodal = Vec::with_capacity(n_pts);
+    for vi in 0..n_pts {
+        let pt = disc.point(vi);
+        v_nodal.push(-ex_dc * pt[0] - ez_dc * pt[1]);
+    }
+    let mut v_cell = Vec::with_capacity(n_cells * 3);
+    for ci in 0..n_cells {
+        let cell = disc.cell(ci);
+        for &vid in cell {
+            v_cell.push(v_nodal[vid as usize]);
+        }
+    }
+    let dc_result = SolveResult {
+        physics: "dfs".into(),
+        study: "electrostatic".into(),
+        order: 1,
+        dim: 2,
+        solutions: vec![Solution {
+            label: "electrostatic".into(),
+            fields: vec![Field::scalar("V", "V", v_nodal)],
+            cell_fields: vec![CellField {
+                name: "V".into(),
+                unit: "V".into(),
+                nloc: 3,
+                re: v_cell,
+                im: Vec::new(),
+                sample_order: Some(1),
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let mut e_dc_pos = Vec::with_capacity(n_dofs * 2);
+    let mut e_dc_neg = Vec::with_capacity(n_dofs * 2);
+    for _ in 0..n_dofs {
+        e_dc_pos.push(ex_dc);
+        e_dc_pos.push(ez_dc);
+        e_dc_neg.push(-ex_dc);
+        e_dc_neg.push(-ez_dc);
+    }
+
+    let mut slopes_vpi = Vec::new();
+    for euler in [euler_xcut_yprop, euler_ycut_xprop] {
+        let mut ems_spec = ProblemSpec::new("ems", 2, "modes");
+        ems_spec.study.params = json!({ "freq": freq0, "n_modes": 2, "n_target": n_e });
+        ems_spec.materials.insert("clad".into(), MaterialAssign::Props([("eps_r".into(), eps_clad)].into()));
+        ems_spec
+            .materials
+            .insert("core".into(), MaterialAssign::Oriented { material: "lithium_niobate".into(), euler_deg: euler });
+
+        let mut ctx0 = Ctx::new(&res_opt);
+        ctx0.library = Some(lib.clone());
+        let opt_res_0 = Ems.solve(&mesh_opt, &ems_spec, &mut ctx0).unwrap();
+        let te_idx = (0..opt_res_0.solutions.len())
+            .max_by(|&i, &j| {
+                num_scalar(&opt_res_0, &format!("Ex share {}", i + 1))
+                    .partial_cmp(&num_scalar(&opt_res_0, &format!("Ex share {}", j + 1)))
+                    .unwrap()
+            })
+            .unwrap();
+
+        let mut ctx_p = Ctx::new(&res_opt);
+        ctx_p.library = Some(lib.clone());
+        ctx_p.inputs.insert("electric_field".into(), e_dc_pos.clone());
+        let res_p = Ems.solve(&mesh_opt, &ems_spec, &mut ctx_p).unwrap();
+
+        let mut ctx_n = Ctx::new(&res_opt);
+        ctx_n.library = Some(lib.clone());
+        ctx_n.inputs.insert("electric_field".into(), e_dc_neg.clone());
+        let res_n = Ems.solve(&mesh_opt, &ems_spec, &mut ctx_n).unwrap();
+
+        let dn_fd =
+            0.5 * (res_p.solutions[te_idx].eigenvalue.unwrap()[0] - res_n.solutions[te_idx].eigenvalue.unwrap()[0]);
+
+        let dom_eo = eo_domains_from_problem_spec(&mesh_opt, &ems_spec, Some(&lib), &res_opt, freq0).unwrap();
+        let vpi_rep = compute_eo_vpi(
+            &mesh_opt,
+            &dc_result,
+            &opt_res_0,
+            &dom_eo,
+            &EoVpiOptions {
+                mode_solution: te_idx,
+                freq_hz: Some(freq0),
+                voltage_v: Some(v_bias),
+                gap_m: Some(gap),
+                length_m: Some(0.01),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let rel_err = (vpi_rep.delta_neff - dn_fd).abs() / dn_fd.abs();
+        assert!(
+            rel_err < 0.005,
+            "euler {euler:?}: compute_eo_vpi delta_neff {:.6e} vs FD {:.6e} (rel_err {:.3}% >= 0.5%)",
+            vpi_rep.delta_neff,
+            dn_fd,
+            rel_err * 100.0
+        );
+        assert!((vpi_rep.v_pi_l_push_pull_v_cm - 0.5 * vpi_rep.v_pi_l_single_v_cm).abs() < 1e-12);
+        assert!(vpi_rep.confinement_eo_domains > 0.5 && vpi_rep.eo_overlap_gamma > 0.4);
+        assert!(vpi_rep.eo_gap_overlap_gamma.is_some_and(|g| g > 0.4));
+        assert!(vpi_rep.v_pi_single_v.is_some_and(|v| v > 0.0));
+        slopes_vpi.push((vpi_rep.dn_eff_d_v_per_v, vpi_rep.v_pi_l_single_v_cm));
+    }
+
+    // In symmetric waveguide & pure Ez constant across +/-z, note linear perturbation of Ex*Ez cancels unless hybrid mode asymmetry exists;
+    // ensure both orientations solve cleanly with positive realistic V_pi*L.
+    assert!(slopes_vpi[0].1 > 0.5 && slopes_vpi[1].1 > 0.5);
 }

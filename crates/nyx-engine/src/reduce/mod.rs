@@ -343,7 +343,11 @@ impl Engine {
     fn defaults(&self, args: &Value) -> Result<Defaults, Error> {
         let physics = match args.get("physics") {
             None | Some(Value::Null) => {
-                (self.results.len() == 1).then(|| self.results.keys().next().cloned()).flatten()
+                (self.results.len() == 1).then(|| self.results.keys().next().cloned()).flatten().or_else(|| {
+                    (self.results.is_empty() && self.saved_results.len() == 1)
+                        .then(|| self.saved_results.keys().next().cloned())
+                        .flatten()
+                })
             }
             Some(Value::String(s)) => Some(s.clone()),
             Some(o) => return invalid(format!("`physics` must be text, not {o}")),
@@ -377,19 +381,10 @@ impl Engine {
         let physics = d.physics.as_deref().ok_or_else(|| {
             Error::invalid(format!(
                 "give `physics` with `solutions` (the results are: {})",
-                self.results.keys().cloned().collect::<Vec<_>>().join(", ")
+                self.available_result_keys().join(", ")
             ))
         })?;
-        let stored = self.results.get(physics).ok_or_else(|| {
-            Error::invalid(format!(
-                "there is no result for '{physics}' yet; solve first{}",
-                if self.results.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (the results are: {})", self.results.keys().cloned().collect::<Vec<_>>().join(", "))
-                }
-            ))
-        })?;
+        let stored = self.require_stored_result(physics)?;
         let n_sol = stored.result.solutions.len();
         match sols_val {
             Value::String(s) if s == "all" => {
@@ -428,7 +423,7 @@ impl Engine {
             let physics = physics.ok_or_else(|| {
                 Error::invalid(format!(
                     "the field '{name}' needs a physics: give `physics` (the results are: {})",
-                    self.results.keys().cloned().collect::<Vec<_>>().join(", ")
+                    self.available_result_keys().join(", ")
                 ))
             })?;
             Ok(Tree::Leaf(slot(
@@ -617,8 +612,7 @@ impl Engine {
         };
         if let Some(p) = d.physics.as_deref() {
             let named = self
-                .results
-                .get(p)
+                .stored_result(p)
                 .and_then(|st| st.result.solutions.get(d.solution))
                 .is_some_and(|sol| Self::field_names(sol).iter().any(|n| n == text));
             if named {
@@ -640,7 +634,7 @@ impl Engine {
                     let physics = d.physics.as_deref().ok_or_else(|| {
                         Error::invalid(format!(
                             "the field '{text}' needs a physics: give `physics` (the results are: {})",
-                            self.results.keys().cloned().collect::<Vec<_>>().join(", ")
+                            self.available_result_keys().join(", ")
                         ))
                     })?;
                     namer.specs.push(Spec {
@@ -666,8 +660,16 @@ impl Engine {
         model: &Arc<MeshedModel>,
         mesh: &MixedDiscretisation,
     ) -> Result<(Vec<f64>, String), Error> {
-        let p = crate::physics_for(&self.registry, &s.physics)?;
-        let spec = self.project.spec(&s.physics).ok_or_else(|| {
+        let (stored, stashed_spec) = self.stored_result_with_spec(&s.physics).ok_or_else(|| {
+            Error::invalid(format!(
+                "there is no result for '{}' yet; solve first{}",
+                s.physics,
+                self.available_results_suffix()
+            ))
+        })?;
+        let phys_id = stored.result.physics.as_str();
+        let p = crate::physics_for(&self.registry, phys_id)?;
+        let spec = stashed_spec.or_else(|| self.project.spec(phys_id)).ok_or_else(|| {
             Error::invalid(format!("the project has no problem for '{}', so its materials are not known", s.physics))
         })?;
         let props = p.properties();
@@ -731,17 +733,7 @@ impl Engine {
         let mut cross = false;
         let mut stats = (0usize, 0usize);
         for s in specs {
-            let stored = self.results.get(&s.physics).ok_or_else(|| {
-                Error::invalid(format!(
-                    "there is no result for '{}' yet; solve first{}",
-                    s.physics,
-                    if self.results.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (the results are: {})", self.results.keys().cloned().collect::<Vec<_>>().join(", "))
-                    }
-                ))
-            })?;
+            let stored = self.require_stored_result(&s.physics)?;
             if !physics.contains(&s.physics) {
                 physics.push(s.physics.clone());
             }
@@ -1020,7 +1012,7 @@ impl Engine {
 
     /// The names of the regions of the mesh a result was solved on (what the Results tab offers to reduce over).
     pub fn result_regions(&self, physics: &str) -> Vec<String> {
-        self.results.get(physics).map(|s| s.model.regions().into_iter().map(|(_, n)| n).collect()).unwrap_or_default()
+        self.stored_result(physics).map(|s| s.model.regions().into_iter().map(|(_, n)| n).collect()).unwrap_or_default()
     }
     // ------------------------------------------------------------------------------------------------------------- commands
 
@@ -1032,10 +1024,7 @@ impl Engine {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::invalid("`name` is required: the field, e.g. \"Ex\""))?;
         let physics = d.physics.clone().ok_or_else(|| {
-            Error::invalid(format!(
-                "give `physics` (the results are: {})",
-                self.results.keys().cloned().collect::<Vec<_>>().join(", ")
-            ))
+            Error::invalid(format!("give `physics` (the results are: {})", self.available_result_keys().join(", ")))
         })?;
         let handle = |n: &str| json!({ "field": n, "physics": physics, "solution": d.solution });
         let describe = |n: &str| -> Result<Value, Error> {
@@ -1048,10 +1037,7 @@ impl Engine {
                 "order": p.order, "cells": p.mesh.n_cells(), "nodes_per_cell": p.nloc,
             }))
         };
-        let stored = self
-            .results
-            .get(&physics)
-            .ok_or_else(|| Error::invalid(format!("there is no result for '{physics}' yet; solve first")))?;
+        let stored = self.require_stored_result(&physics)?;
         let sol = stored.result.solutions.get(d.solution).ok_or_else(|| {
             Error::invalid(format!(
                 "the result has {} solutions; there is no {}",
@@ -1115,7 +1101,7 @@ impl Engine {
     /// A note when a result of a study named `axisymmetric...` is integrated without the revolution weight.
     fn axisym_note(&self, p: &Prep, revolution: bool, out: &mut Value) {
         if !revolution
-            && p.physics.iter().any(|k| self.results.get(k).is_some_and(|s| s.result.study.contains("axisym")))
+            && p.physics.iter().any(|k| self.stored_result(k).is_some_and(|s| s.result.study.contains("axisym")))
         {
             out["note"] = json!(
                 "this is an axisymmetric result: pass `revolution: true` for the 2 pi r weight of a body of revolution"
@@ -1867,15 +1853,9 @@ impl Engine {
     pub(crate) fn extract_field_array_binary(&self, args: &Value) -> Result<BinaryArray, Error> {
         let d = self.defaults(args)?;
         let physics = d.physics.ok_or_else(|| {
-            Error::invalid(format!(
-                "give `physics` (the results are: {})",
-                self.results.keys().cloned().collect::<Vec<_>>().join(", ")
-            ))
+            Error::invalid(format!("give `physics` (the results are: {})", self.available_result_keys().join(", ")))
         })?;
-        let stored = self
-            .results
-            .get(&physics)
-            .ok_or_else(|| Error::invalid(format!("there is no result for '{physics}' yet; solve first")))?;
+        let stored = self.require_stored_result(&physics)?;
         let sol = stored.result.solutions.get(d.solution).ok_or_else(|| {
             Error::invalid(format!(
                 "the result has {} solutions; there is no {}",
@@ -1969,12 +1949,7 @@ impl Engine {
             Some(o) => return invalid(format!("`physics` must be text, not {o}")),
         };
         let model = match phys {
-            Some(p) => self
-                .results
-                .get(p)
-                .ok_or_else(|| Error::invalid(format!("there is no result for '{p}' yet; solve first")))?
-                .model
-                .clone(),
+            Some(p) => self.require_stored_result(p)?.model.clone(),
             None => self
                 .model()
                 .ok_or_else(|| Error::invalid("there is no mesh yet; call mesh_build or solve_run first"))?

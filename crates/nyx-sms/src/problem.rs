@@ -999,21 +999,29 @@ impl Problem {
         Ok(())
     }
 
-    /// Validates `plane = 'generalized'` (`G5-1`) and `rigid_body_removal` (`G4-1`) study/option compatibility.
+    /// Validates `plane = 'generalized'` (`G5-1`, `F1-2`, `F2-1`) and `rigid_body_removal` (`G4-1`) study/option compatibility.
     pub fn check_static_options(&self) -> Result<(), Error> {
         if self.plane == Plane::Generalized {
-            if !matches!(self.study, Study::Static) {
-                return Err(Error::invalid("plane = 'generalized' is only supported on the 2D 'static' study"));
-            }
-            if self.has_infinite_elements() {
-                return Err(Error::Unsupported(
-                    "plane = 'generalized' with infinite_element domains is not supported".into(),
-                ));
-            }
-            if self.uses_piezoelectric() {
-                return Err(Error::Unsupported(
-                    "plane = 'generalized' with piezoelectric coupling is not supported".into(),
-                ));
+            match self.study {
+                Study::Static => {
+                    if self.has_infinite_elements() {
+                        return Err(Error::Unsupported(
+                            "plane = 'generalized' with infinite_element domains is not supported".into(),
+                        ));
+                    }
+                    if self.uses_piezoelectric() {
+                        return Err(Error::Unsupported(
+                            "plane = 'generalized' with piezoelectric coupling on the 'static' study is not supported"
+                                .into(),
+                        ));
+                    }
+                }
+                Study::Eigenfrequency { .. } => {}
+                _ => {
+                    return Err(Error::invalid(
+                        "plane = 'generalized' is only supported on the 2D 'static' and 'eigenfrequency' studies",
+                    ));
+                }
             }
         }
         if self.rigid_body_removal {

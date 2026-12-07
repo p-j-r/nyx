@@ -387,8 +387,10 @@ pub fn materials_by_label_checked(
     };
     let find_prop_kind = |name: &str| -> Option<PropKind> {
         if has_eps_r
-            && (matches!(name, "loss_tangent" | "tan_delta" | "sigma" | "eps_r_im" | "mu_r_im")
-                || is_gyro_key(name)
+            && (matches!(
+                name,
+                "loss_tangent" | "tan_delta" | "sigma" | "eps_r_im" | "mu_r_im" | "faraday_rotation_deg_per_cm"
+            ) || is_gyro_key(name)
                 || (spec.physics == "ems" && name == "mu_r"))
         {
             Some(PropKind::Tensor)
@@ -498,6 +500,43 @@ pub fn materials_by_label_checked(
     };
     let freq_hz = effective_freq_hz(spec, ctx, is_quasi_static_electro);
     let temp_k = effective_temp_k(spec, ctx);
+    let faraday_lambda_m =
+        ctx.wavelength.or_else(|| freq_hz.filter(|&f| f > 0.0 && f.is_finite()).map(|f| 299_792_458.0 / f));
+    let default_eps = props.iter().find(|d| d.name == "eps_r").and_then(|d| d.default).unwrap_or(1.0);
+    let apply_faraday = |m: &mut Materials,
+                         region: &str,
+                         labels: &[i32],
+                         theta_deg_per_cm: [f64; 3]|
+     -> Result<(), Error> {
+        let lam_m = faraday_lambda_m.filter(|&l| l > 0.0 && l.is_finite()).ok_or_else(|| {
+            Error::invalid(format!(
+                "region '{region}': 'faraday_rotation_deg_per_cm' requires a study frequency or wavelength"
+            ))
+        })?;
+        for &l in labels {
+            let eps_avg = m
+                .aniso
+                .get(&l)
+                .and_then(|a| a.permittivity.as_ref())
+                .map(|t| {
+                    let mat = t.matrix();
+                    (mat[0][0] + mat[1][1] + mat[2][2]) / 3.0
+                })
+                .or_else(|| m.get(l, "eps_r"))
+                .unwrap_or(default_eps);
+            if !eps_avg.is_finite() || eps_avg <= 0.0 {
+                return Err(Error::invalid(format!(
+                    "region '{region}': 'faraday_rotation_deg_per_cm' requires positive real permittivity to compute refractive index, got {eps_avg}"
+                )));
+            }
+            let n = eps_avg.sqrt();
+            // theta [rad/m] = theta [deg/cm] * (pi / 180) * 100; g = n * lambda_m * theta / pi
+            let scale = n * lam_m * (100.0 / 180.0);
+            let g = [theta_deg_per_cm[0] * scale, theta_deg_per_cm[1] * scale, theta_deg_per_cm[2] * scale];
+            m.aniso.entry(l).or_default().gyrotropy = Some(g);
+        }
+        Ok(())
+    };
     let clear_override_aniso = |m: &mut Materials, labels: &[i32], name: &str| {
         for &l in labels {
             if let Some(an) = m.aniso.get_mut(&l) {
@@ -528,6 +567,13 @@ pub fn materials_by_label_checked(
                             map: &std::collections::BTreeMap<String, crate::spec::PropValue>,
                             is_override: bool|
      -> Result<(), Error> {
+        if map.contains_key("faraday_rotation_deg_per_cm")
+            && (map.contains_key("gyrotropy") || map.contains_key("gyro_e"))
+        {
+            return Err(Error::invalid(format!(
+                "region '{region}': cannot specify both 'faraday_rotation_deg_per_cm' and 'gyrotropy'/'gyro_e'"
+            )));
+        }
         let mut inline_td_tensor: Option<femcore::material::Tensor> = None;
         for (name, v) in map {
             let Some(prop_kind) = find_prop_kind(name) else {
@@ -556,6 +602,8 @@ pub fn materials_by_label_checked(
                         apply_eo_pe_scalar(m, labels, name, *s);
                     } else if is_nl_key(name) {
                         apply_nl_scalar(m, labels, name, *s)?;
+                    } else if name == "faraday_rotation_deg_per_cm" {
+                        // Resolved after loop once final eps_r on the region is set.
                     } else {
                         for &l in labels {
                             m.set(l, name, *s);
@@ -578,6 +626,9 @@ pub fn materials_by_label_checked(
                     }
                     if is_gyro_key(name) {
                         apply_gyro_vec(m, labels, name, [*x, *y, *z]);
+                        continue;
+                    }
+                    if name == "faraday_rotation_deg_per_cm" {
                         continue;
                     }
                     if name == "loss_tangent" && (*x < 0.0 || *y < 0.0 || *z < 0.0) {
@@ -603,6 +654,11 @@ pub fn materials_by_label_checked(
                     }
                 }
                 PropValue::Sym6([xx, yy, zz, xy, xz, yz]) => {
+                    if name == "faraday_rotation_deg_per_cm" {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property 'faraday_rotation_deg_per_cm' must be a scalar number or 3-component vector [tx, ty, tz]"
+                        )));
+                    }
                     if prop_kind != PropKind::Tensor {
                         return Err(Error::invalid(format!(
                             "region '{region}': property '{name}' must be a scalar number, not a tensor"
@@ -643,6 +699,11 @@ pub fn materials_by_label_checked(
                     }
                 }
                 PropValue::Matrix(mat) => {
+                    if name == "faraday_rotation_deg_per_cm" {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property 'faraday_rotation_deg_per_cm' must be a scalar number or 3-component vector [tx, ty, tz]"
+                        )));
+                    }
                     if prop_kind != PropKind::Tensor {
                         return Err(Error::invalid(format!(
                             "region '{region}': property '{name}' must be a scalar number, not a tensor"
@@ -797,12 +858,31 @@ pub fn materials_by_label_checked(
             }
         }
         apply_inline_tan_delta_tensors(m, labels, inline_td_tensor.as_ref());
+        if let Some(fv) = map.get("faraday_rotation_deg_per_cm") {
+            let theta = match fv {
+                PropValue::Scalar(s) => [0.0, 0.0, *s],
+                PropValue::Diag(d) => *d,
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "region '{region}': property 'faraday_rotation_deg_per_cm' must be a scalar number or 3-component vector [tx, ty, tz]"
+                    )));
+                }
+            };
+            apply_faraday(m, region, labels, theta)?;
+        }
         Ok(())
     };
     for (region, assign) in &spec.materials {
         let labels = ctx.resolver.domains(region)?;
         match assign {
             MaterialAssign::Props(map) => {
+                if map.contains_key("faraday_rotation_deg_per_cm")
+                    && (map.contains_key("gyrotropy") || map.contains_key("gyro_e"))
+                {
+                    return Err(Error::invalid(format!(
+                        "region '{region}': cannot specify both 'faraday_rotation_deg_per_cm' and 'gyrotropy'/'gyro_e'"
+                    )));
+                }
                 for (name, v) in map {
                     let Some(prop_kind) = find_prop_kind(name) else {
                         return Err(Error::invalid(format!("region '{region}': unknown property '{name}'")));
@@ -828,6 +908,8 @@ pub fn materials_by_label_checked(
                         apply_eo_pe_scalar(&mut m, &labels, name, *v);
                     } else if is_nl_key(name) {
                         apply_nl_scalar(&mut m, &labels, name, *v)?;
+                    } else if name == "faraday_rotation_deg_per_cm" {
+                        // Resolved after loop once final eps_r on the region is set.
                     } else {
                         for &l in &labels {
                             m.set(l, name, *v);
@@ -848,6 +930,9 @@ pub fn materials_by_label_checked(
                             }
                         }
                     }
+                }
+                if let Some(&theta) = map.get("faraday_rotation_deg_per_cm") {
+                    apply_faraday(&mut m, region, &labels, [0.0, 0.0, theta])?;
                 }
             }
             MaterialAssign::PropsTensor(map) => apply_tensor_map(&mut m, region, &labels, map, false)?,
@@ -2117,5 +2202,73 @@ reference_temperature = "293.15 K"
         assert!((m.get(1, "eps_r_im").unwrap() - (2.0 * 1.6 * 0.02)).abs() < 1e-12);
         // silicon still uses microwave [dielectric] (11.7), NOT [optical] (3.48^2 ~ 12.1)
         assert!((m.get(2, "eps_r").unwrap() - 11.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ux_e3_2_faraday_rotation_deg_per_cm_converts_to_gyrotropy() {
+        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let lib = Arc::new(femcore::material::Library::load_dir(&lib_dir).expect("load library"));
+        let ems_props = vec![
+            PropDesc::new("eps_r", "Permittivity", "", PropKind::Tensor, &[], Some(1.0)),
+            PropDesc::new("mu_r", "Permeability", "", PropKind::Tensor, &[], Some(1.0)),
+        ];
+        let lam0 = 1.55e-6;
+        let freq = 299_792_458.0 / lam0;
+        let theta_deg_cm = 4500.0;
+        let mut ctx = Ctx::new(&DummyResolver);
+        ctx.library = Some(lib);
+        ctx.frequency = Some(freq);
+        ctx.wavelength = Some(lam0);
+
+        // 1. Scalar inline faraday_rotation_deg_per_cm maps to +z gyrotropy
+        let mut spec_scalar = ProblemSpec::new("ems", 2, "modes");
+        spec_scalar.materials.insert(
+            "sub".into(),
+            MaterialAssign::Props(
+                [("eps_r".into(), 4.84), ("faraday_rotation_deg_per_cm".into(), theta_deg_cm)].into(),
+            ),
+        );
+        let m_scalar = materials_by_label(&spec_scalar, &ctx, &ems_props).expect("decode scalar faraday rotation");
+        let n = 4.84_f64.sqrt();
+        let expected_g = n * lam0 * (theta_deg_cm * std::f64::consts::PI / 180.0 * 100.0) / std::f64::consts::PI;
+        let g_scalar = m_scalar.aniso.get(&1).and_then(|a| a.gyrotropy).expect("scalar gyrotropy set");
+        assert_eq!(g_scalar[0], 0.0);
+        assert_eq!(g_scalar[1], 0.0);
+        assert!((g_scalar[2] - expected_g).abs() < 1e-12);
+
+        // 2. 3-vector Diag([0, theta, 0]) and Override on named material
+        let mut spec_diag = ProblemSpec::new("ems", 2, "modes");
+        spec_diag.materials.insert(
+            "sub".into(),
+            MaterialAssign::Override {
+                material: "silicon".into(),
+                euler_deg: None,
+                overrides: [(
+                    "faraday_rotation_deg_per_cm".into(),
+                    crate::spec::PropValue::Diag([0.0, -theta_deg_cm, 0.0]),
+                )]
+                .into(),
+            },
+        );
+        let m_diag = materials_by_label(&spec_diag, &ctx, &ems_props).expect("decode diag override faraday");
+        let n_si = m_diag.get(1, "eps_r").unwrap().sqrt();
+        let expected_gy = n_si * lam0 * (-theta_deg_cm * 100.0 / 180.0);
+        let g_diag = m_diag.aniso.get(&1).and_then(|a| a.gyrotropy).expect("diag gyrotropy set");
+        assert!((g_diag[1] - expected_gy).abs() < 1e-12);
+
+        // 3. Missing frequency/wavelength returns clear error
+        let no_freq_ctx = Ctx::new(&DummyResolver);
+        assert!(materials_by_label(&spec_scalar, &no_freq_ctx, &ems_props).is_err());
+
+        // 4. Simultaneous faraday_rotation_deg_per_cm and gyrotropy rejected
+        let mut spec_conflict = ProblemSpec::new("ems", 2, "modes");
+        spec_conflict.materials.insert(
+            "sub".into(),
+            MaterialAssign::Props(
+                [("eps_r".into(), 4.84), ("faraday_rotation_deg_per_cm".into(), 100.0), ("gyrotropy".into(), 0.01)]
+                    .into(),
+            ),
+        );
+        assert!(materials_by_label(&spec_conflict, &ctx, &ems_props).is_err());
     }
 }

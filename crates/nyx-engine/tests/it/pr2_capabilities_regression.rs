@@ -601,3 +601,282 @@ fn pr1_engine_driven_sparams_network_farfield_and_active_reflection() {
     );
     assert_eq!(ar_pairs["count"], json!(4), "{ar_pairs}");
 }
+
+#[test]
+fn pr3_engine_eme_sweep_nonlinear_eo_nrps_saw_and_triple_resonance() {
+    // 1. list_analyses includes PR 3 analyses (`saw`, `chi2_overlap`, `eo_vpi`, `nrps`)
+    let mut e = Engine::new();
+    let list = cmd(&mut e, "list_analyses", json!({}));
+    let ids: Vec<String> =
+        list.as_array().unwrap().iter().filter_map(|x| x["analysis"].as_str().map(String::from)).collect();
+    for expected in ["saw", "chi2_overlap", "eo_vpi", "nrps"] {
+        assert!(ids.iter().any(|s| s == expected), "missing '{expected}' in list_analyses: {ids:?}");
+    }
+
+    // 2. 2D X-cut LiNbO3-on-insulator waveguide (`chi2_overlap`, `eo_vpi`, `nrps`, `AX-12` scan_triple)
+    cmd(&mut e, "project_new", json!({ "title": "PR3 Photonics Engine", "dim": 2, "h": 0.25e-6, "ephemeral": true }));
+    cmd(&mut e, "add_rect", json!({ "name": "sub", "min": [-1.2e-6, -1.2e-6], "max": [1.2e-6, 0.0] }));
+    cmd(&mut e, "add_rect", json!({ "name": "air", "min": [-1.2e-6, 0.0], "max": [1.2e-6, 1.2e-6] }));
+    cmd(&mut e, "add_rect", json!({ "name": "core", "min": [-0.4e-6, 0.0], "max": [0.4e-6, 0.5e-6] }));
+    cmd(
+        &mut e,
+        "add_overlay",
+        json!({
+            "regions": [
+                { "name": "sub", "input": "sub" },
+                { "name": "air", "input": "air" },
+                { "name": "core", "input": "core" }
+            ]
+        }),
+    );
+
+    let f1 = 299_792_458.0 / 1.55e-6;
+    let f2 = 2.0 * f1;
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "modes",
+            "order": 2,
+            "study_params": { "freq": f1, "n_target": 2.2, "n_modes": 1 }
+        }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({ "physics": "ems", "region": "core", "material": { "material": "lithium_niobate", "euler_deg": [90.0, 90.0, 0.0] } }),
+    );
+    cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "sub", "material": { "eps_r": 2.1 } }));
+    cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } }));
+    cmd(&mut e, "solve_run", json!({ "physics": ["ems"] }));
+    cmd(&mut e, "stash_result", json!({ "physics": "ems", "name": "fund" }));
+
+    // Harmonic mode solve for chi2_overlap
+    cmd(
+        &mut e,
+        "set_study",
+        json!({
+            "physics": "ems",
+            "kind": "modes",
+            "params": { "freq": f2, "n_target": 2.3, "n_modes": 1 }
+        }),
+    );
+    cmd(&mut e, "solve_run", json!({ "physics": ["ems"] }));
+    cmd(&mut e, "stash_result", json!({ "physics": "ems", "name": "harm" }));
+
+    let chi2 = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "chi2_overlap",
+            "physics": "ems",
+            "params": { "fundamental_slot": "fund", "harmonic_slot": "harm", "length_m": 2.0e-3 }
+        }),
+    );
+    assert!(chi2["eta_qpm_pct_per_w_cm2"].as_f64().is_some_and(|v| v > 0.0), "{chi2}");
+    assert!(chi2["qpm_period_ideal_m"].as_f64().is_some_and(|v| v > 0.0 && v.is_finite()), "{chi2}");
+
+    // Electrostatic solve along crystal +Z (wafer +x) + eo_vpi
+    cmd(&mut e, "add_physics", json!({ "physics": "dfs", "study": "electrostatic", "order": 2 }));
+    cmd(&mut e, "set_material", json!({ "physics": "dfs", "region": "core", "material": { "eps_r": 28.0 } }));
+    cmd(&mut e, "set_material", json!({ "physics": "dfs", "region": "sub", "material": { "eps_r": 3.9 } }));
+    cmd(&mut e, "set_material", json!({ "physics": "dfs", "region": "air", "material": { "eps_r": 1.0 } }));
+    cmd(&mut e, "add_condition", json!({ "physics": "dfs", "on": "extreme(-x)", "kind": "ground", "params": {} }));
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "dfs", "on": "extreme(+x)", "kind": "potential", "params": { "value": 5.0 } }),
+    );
+    cmd(&mut e, "solve_run", json!({ "physics": ["dfs"] }));
+
+    let eov = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "eo_vpi",
+            "physics": "ems",
+            "params": { "mode_slot": "fund", "dc_physics": "dfs", "voltage_v": 5.0, "length_m": 0.01 }
+        }),
+    );
+    assert!(eov["v_pi_l_push_pull_v_cm"].as_f64().is_some_and(|v| v > 0.0 && v.is_finite()), "{eov}");
+    assert!(eov["eo_overlap_gamma"].as_f64().is_some_and(|v| v.abs() > 0.0), "{eov}");
+
+    // Magneto-optic Voigt NRPS fwd vs bwd slots using UX-E3-2 `faraday_rotation_deg_per_cm`
+    cmd(
+        &mut e,
+        "set_study",
+        json!({
+            "physics": "ems",
+            "kind": "modes",
+            "params": { "freq": f1, "n_target": 2.25, "n_modes": 1 }
+        }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({
+            "physics": "ems",
+            "region": "core",
+            "material": { "eps_r": 4.84, "faraday_rotation_deg_per_cm": [8000.0, 0.0, 0.0] }
+        }),
+    );
+    cmd(&mut e, "solve_run", json!({ "physics": ["ems"] }));
+    cmd(&mut e, "stash_result", json!({ "physics": "ems", "name": "mo_fwd" }));
+    cmd(
+        &mut e,
+        "set_material",
+        json!({
+            "physics": "ems",
+            "region": "core",
+            "material": { "eps_r": 4.84, "faraday_rotation_deg_per_cm": [-8000.0, 0.0, 0.0] }
+        }),
+    );
+    cmd(&mut e, "solve_run", json!({ "physics": ["ems"] }));
+    cmd(&mut e, "stash_result", json!({ "physics": "ems", "name": "mo_bwd" }));
+
+    let nrps = cmd(
+        &mut e,
+        "analyse",
+        json!({ "analysis": "nrps", "physics": "ems", "params": { "fwd_slot": "mo_fwd", "bwd_slot": "mo_bwd" } }),
+    );
+    assert!(nrps["abs_delta_beta_rad_per_m"].as_f64().is_some_and(|v| v > 0.0), "{nrps}");
+    assert!(nrps["l_pi_half_m"].as_f64().is_some_and(|v| v > 0.0 && v.is_finite()), "{nrps}");
+
+    // Mechanical eigenfrequency + AX-12 triple resonance scan via optical_slots + mechanical_slot
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "sms",
+            "study": "eigenfrequency",
+            "order": 2,
+            "study_params": { "n_modes": 3, "f_search": 1.0e9, "damping": "off" }
+        }),
+    );
+    cmd(&mut e, "set_material", json!({ "physics": "sms", "region": "core", "material": "silicon" }));
+    cmd(&mut e, "set_material", json!({ "physics": "sms", "region": "sub", "material": "silica" }));
+    cmd(
+        &mut e,
+        "set_material",
+        json!({ "physics": "sms", "region": "air", "material": { "E": 1.0, "nu": 0.1, "rho": 1.0 } }),
+    );
+    cmd(&mut e, "add_condition", json!({ "physics": "sms", "on": "extreme(-z)", "kind": "fixed", "params": {} }));
+    cmd(&mut e, "solve_run", json!({ "physics": ["sms"] }));
+    cmd(&mut e, "stash_result", json!({ "physics": "sms", "name": "mech" }));
+
+    let tri = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "optomechanics",
+            "physics": "ems",
+            "params": {
+                "scan_triple": true,
+                "optical_slots": ["fund", "harm"],
+                "mechanical_slot": "mech",
+                "require_stokes_downshift": false,
+                "only_phase_matched": false,
+                "allow_same_mode": true,
+                "max_candidates": 5
+            }
+        }),
+    );
+    assert!(tri["triple_resonances"].as_array().is_some_and(|a| !a.is_empty()), "{tri}");
+
+    // 3. SAW analysis via open_slot / short_slot
+    let mut es = Engine::new();
+    cmd(&mut es, "project_new", json!({ "title": "PR3 SAW", "dim": 2, "h": 0.5e-6, "ephemeral": true }));
+    cmd(&mut es, "add_rect", json!({ "name": "sub", "min": [0.0, 0.0], "max": [2.0e-6, 4.0e-6] }));
+    cmd(&mut es, "add_overlay", json!({ "regions": [{ "name": "ln", "input": "sub" }] }));
+    cmd(
+        &mut es,
+        "add_physics",
+        json!({
+            "physics": "sms",
+            "study": "eigenfrequency",
+            "order": 2,
+            "study_params": { "n_modes": 4, "f_search": 5.0e8, "damping": "off" }
+        }),
+    );
+    cmd(&mut es, "set_physics_params", json!({ "physics": "sms", "params": { "piezoelectric": "on" } }));
+    cmd(&mut es, "set_material", json!({ "physics": "sms", "region": "ln", "material": "lithium_niobate" }));
+    cmd(&mut es, "add_condition", json!({ "physics": "sms", "on": "extreme(-z)", "kind": "fixed", "params": {} }));
+    cmd(&mut es, "add_condition", json!({ "physics": "sms", "on": "extreme(-z)", "kind": "ground", "params": {} }));
+    cmd(
+        &mut es,
+        "add_condition",
+        json!({ "physics": "sms", "on": "extreme(-x)", "kind": "periodic", "params": { "dest": "extreme(+x)", "phase": PI } }),
+    );
+    cmd(&mut es, "solve_run", json!({ "physics": ["sms"] }));
+    cmd(&mut es, "stash_result", json!({ "physics": "sms", "name": "saw_open" }));
+
+    cmd(&mut es, "add_condition", json!({ "physics": "sms", "on": "extreme(+z)", "kind": "ground", "params": {} }));
+    cmd(&mut es, "solve_run", json!({ "physics": ["sms"] }));
+    cmd(&mut es, "stash_result", json!({ "physics": "sms", "name": "saw_short" }));
+
+    let saw = cmd(
+        &mut es,
+        "analyse",
+        json!({
+            "analysis": "saw",
+            "physics": "sms",
+            "params": { "open_slot": "saw_open", "short_slot": "saw_short", "polarization": "rayleigh", "surface": "+z" }
+        }),
+    );
+    assert!(saw["k2_saw"].as_f64().is_some_and(|v| v >= 0.0 && v.is_finite()), "{saw}");
+
+    // 4. eme_sweep compute_peaks & include_s_matrix: false (3D swept EME waveguide)
+    let mut ee = Engine::new();
+    cmd(&mut ee, "project_new", json!({ "title": "PR3 EME Sweep", "dim": 3, "h": 0.45e-6, "ephemeral": true }));
+    cmd(&mut ee, "add_box", json!({ "name": "clad", "min": [-0.9e-6, 0.0, -0.6e-6], "max": [0.9e-6, 6.0e-6, 0.6e-6] }));
+    cmd(
+        &mut ee,
+        "add_box",
+        json!({ "name": "core", "min": [-0.25e-6, 0.0, -0.15e-6], "max": [0.25e-6, 6.0e-6, 0.15e-6] }),
+    );
+    cmd(
+        &mut ee,
+        "add_overlay",
+        json!({ "regions": [{ "name": "clad", "input": "clad", "subtract": ["core"] }, { "name": "core", "input": "core" }] }),
+    );
+    cmd(&mut ee, "set_mesh", json!({ "h": 0.45e-6, "sweep": [{ "thickness": 6.0e-6, "n": 4 }] }));
+    cmd(
+        &mut ee,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "eme",
+            "order": 1,
+            "study_params": {
+                "freq": f1,
+                "n_target": 3.0,
+                "n_modes": 1,
+                "grid_kind": "uniform",
+                "n_cells": 2,
+                "port_modes": 1,
+                "reconstruct_fields": false
+            }
+        }),
+    );
+    cmd(&mut ee, "set_material", json!({ "physics": "ems", "region": "core", "material": { "eps_r": 12.0 } }));
+    cmd(&mut ee, "set_material", json!({ "physics": "ems", "region": "clad", "material": { "eps_r": 2.1 } }));
+    cmd(&mut ee, "solve_run", json!({ "physics": ["ems"] }));
+
+    let sw = cmd(
+        &mut ee,
+        "eme_sweep",
+        json!({
+            "physics": "ems",
+            "mode": "length",
+            "segment": 0,
+            "lengths": [1.0e-6, 5.0e-6, 10.0e-6],
+            "compute_peaks": true,
+            "include_s_matrix": false
+        }),
+    );
+    let pts = sw["points"].as_array().unwrap();
+    assert_eq!(pts.len(), 3);
+    assert!(pts[0].get("s_matrix").is_none() || pts[0]["s_matrix"].is_null(), "{sw}");
+    assert!(sw["peaks"].is_array(), "{sw}");
+}

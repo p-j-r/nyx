@@ -5161,7 +5161,7 @@
         "oneOf": [
           {
             "additionalProperties": false,
-            "description": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k).",
+            "description": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`) and region-confined mode filtering/sorting (`guided_in`, `min_fraction`, `sort_by_neff`).",
             "properties": {
               "kind": {
                 "const": "modes"
@@ -5169,6 +5169,11 @@
               "params": {
                 "additionalProperties": false,
                 "properties": {
+                  "bend_radius": {
+                    "default": 0.0,
+                    "description": "Cylindrical bend radius [m]. optional in-plane bend radius R_bend in metres along x (0 disables bending)",
+                    "type": "number"
+                  },
                   "evanescent": {
                     "default": false,
                     "description": "Evanescent target. search an imaginary effective index",
@@ -5178,6 +5183,18 @@
                     "default": 193400000000000.0,
                     "description": "Frequency [Hz]",
                     "minimum": 2.2250738585072014e-308,
+                    "type": "number"
+                  },
+                  "guided_in": {
+                    "default": "",
+                    "description": "Guided region(s). optional region name or comma-separated region list to filter guided modes by power fraction",
+                    "type": "string"
+                  },
+                  "min_fraction": {
+                    "default": 0.0,
+                    "description": "Minimum guided fraction. minimum electric-energy fraction in `guided_in` region(s) required to retain a mode (defaults to 0.2 when `guided_in` is set)",
+                    "maximum": 1.0,
+                    "minimum": 0.0,
                     "type": "number"
                   },
                   "n_modes": {
@@ -5190,6 +5207,11 @@
                     "default": 1.0,
                     "description": "Effective index near. the modes are searched around this index",
                     "type": "number"
+                  },
+                  "sort_by_neff": {
+                    "default": false,
+                    "description": "Sort modes by Re(n_eff). sort kept modes by descending Re(n_eff) and annotate `mode class N`",
+                    "type": "boolean"
                   },
                   "symmetry": {
                     "default": "none",
@@ -5239,7 +5261,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0).",
+            "description": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0). Set dispersive = true for split-term Drude/Lorentz/Sellmeier + rational-PML TOAR-NLEIGS quasinormal modes and Sauvan/Lalanne V_eff / Purcell F_P.",
             "properties": {
               "kind": {
                 "const": "axisymmetric_modes"
@@ -5259,6 +5281,11 @@
                     "minimum": -100000,
                     "type": "integer"
                   },
+                  "dispersive": {
+                    "default": false,
+                    "description": "Dispersive QNM solver. solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization",
+                    "type": "boolean"
+                  },
                   "f_search": {
                     "default": 193400000000000.0,
                     "description": "Search around [Hz]. the modes nearest this frequency are returned",
@@ -5270,6 +5297,29 @@
                     "description": "Number of modes",
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  "qnm_dipole": {
+                    "default": [],
+                    "description": "QNM dipole orientation. optional dipole orientation [ux, uy, uz] at qnm_probe",
+                    "items": {
+                      "type": "number"
+                    },
+                    "type": "array"
+                  },
+                  "qnm_probe": {
+                    "default": [],
+                    "description": "QNM probe position [m]. optional [r, z, 0] or [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P",
+                    "items": {
+                      "type": "number"
+                    },
+                    "type": "array"
+                  },
+                  "qnm_radius_frac": {
+                    "default": 0.25,
+                    "description": "QNM search radius fraction. fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true",
+                    "maximum": 0.94,
+                    "minimum": 0.01,
+                    "type": "number"
                   }
                 },
                 "required": [
@@ -6533,7 +6583,7 @@
   "studies": [
     {
       "dims": "two",
-      "doc": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k).",
+      "doc": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`) and region-confined mode filtering/sorting (`guided_in`, `min_fraction`, `sort_by_neff`).",
       "kind": "modes",
       "name": "Waveguide modes",
       "params": [
@@ -6588,6 +6638,54 @@
           "unit": ""
         },
         {
+          "doc": "optional in-plane bend radius R_bend in metres along x (0 disables bending)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Cylindrical bend radius",
+          "name": "bend_radius",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "optional region name or comma-separated region list to filter guided modes by power fraction",
+          "kind": {
+            "default": "",
+            "type": "text"
+          },
+          "label": "Guided region(s)",
+          "name": "guided_in",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "minimum electric-energy fraction in `guided_in` region(s) required to retain a mode (defaults to 0.2 when `guided_in` is set)",
+          "kind": {
+            "default": 0.0,
+            "max": 1.0,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Minimum guided fraction",
+          "name": "min_fraction",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "sort kept modes by descending Re(n_eff) and annotate `mode class N`",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Sort modes by Re(n_eff)",
+          "name": "sort_by_neff",
+          "required": false,
+          "unit": ""
+        },
+        {
           "doc": "auto-detect exterior facets on x = 0 and/or z = 0 and apply PEC or PMC symmetry (on x >= 0, z >= 0: TE0 is pec_x_pmc_z, TM0 is pmc_x_pec_z)",
           "kind": {
             "default": "none",
@@ -6631,7 +6729,7 @@
     },
     {
       "dims": "two",
-      "doc": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0).",
+      "doc": "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0). Set dispersive = true for split-term Drude/Lorentz/Sellmeier + rational-PML TOAR-NLEIGS quasinormal modes and Sauvan/Lalanne V_eff / Purcell F_P.",
       "kind": "axisymmetric_modes",
       "name": "Axisymmetric modes",
       "params": [
@@ -6682,6 +6780,52 @@
           },
           "label": "Allow empty result",
           "name": "allow_empty",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Dispersive QNM solver",
+          "name": "dispersive",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true",
+          "kind": {
+            "default": 0.25,
+            "max": 0.94,
+            "min": 0.01,
+            "type": "number"
+          },
+          "label": "QNM search radius fraction",
+          "name": "qnm_radius_frac",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional [r, z, 0] or [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P",
+          "kind": {
+            "default": [],
+            "type": "numbers"
+          },
+          "label": "QNM probe position",
+          "name": "qnm_probe",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "optional dipole orientation [ux, uy, uz] at qnm_probe",
+          "kind": {
+            "default": [],
+            "type": "numbers"
+          },
+          "label": "QNM dipole orientation",
+          "name": "qnm_dipole",
           "required": false,
           "unit": ""
         }

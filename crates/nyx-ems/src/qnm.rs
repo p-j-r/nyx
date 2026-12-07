@@ -449,7 +449,7 @@ fn add_maxwell_pt(which: usize, nb: usize, ke: &mut [C], w: &[[f64; 3]], cu: &[[
     crate::mixed_ops::add_maxwell_point_c3(which, nb, ke, w, cu, wq, ep, mui);
 }
 
-fn ccsr_max_abs(a: &CCsr) -> f64 {
+pub(crate) fn ccsr_max_abs(a: &CCsr) -> f64 {
     a.values().iter().fold(0.0f64, |m, v| m.max(v.norm()))
 }
 
@@ -543,14 +543,14 @@ fn assemble_pml_at_freq_scale(
 }
 
 #[inline]
-fn pml_s_and_deriv(w: C, kappa: f64, psi: f64, omega_0: f64) -> (C, C) {
+pub(crate) fn pml_s_and_deriv(w: C, kappa: f64, psi: f64, omega_0: f64) -> (C, C) {
     let inv_w = c(1.0, 0.0) / w;
     let s = c(kappa, 0.0) - c(0.0, omega_0 * psi) * inv_w;
     let ds = c(0.0, omega_0 * psi) * (inv_w * inv_w);
     (s, ds)
 }
 
-fn ccsr_weighted_sum(mats: &[CCsr], weights: &[C]) -> CCsr {
+pub(crate) fn ccsr_weighted_sum(mats: &[CCsr], weights: &[C]) -> CCsr {
     let n = mats[0].nrows();
     let mut acc = CCsr::zeros(n, n);
     for (m, &w) in mats.iter().zip(weights) {
@@ -559,6 +559,276 @@ fn ccsr_weighted_sum(mats: &[CCsr], weights: &[C]) -> CCsr {
         }
     }
     acc
+}
+
+pub(crate) fn collect_pml_rational_singularities(
+    pml_table: &EmPmlTable,
+    disp_map: &BTreeMap<i32, DomainDispersion>,
+    omega_0: f64,
+    singularities: &mut Vec<C>,
+) {
+    singularities.push(c(0.0, 0.0));
+    for (&dom, rp) in pml_table.resolved_domains() {
+        if let Some(d) = disp_map.get(&dom) {
+            singularities.extend(d.poles());
+        }
+        let kappa = match rp.spec.profile {
+            PmlProfile::KappaPolynomial { kappa_max } if kappa_max > 1.0 => kappa_max,
+            PmlProfile::Rational { curvature } => {
+                let omc = (1.0 - curvature.min(0.999)).max(1e-3);
+                1.0 / (omc * omc)
+            }
+            _ => rp.spec.re.max(1.0),
+        };
+        if rp.spec.strength > 0.0 {
+            singularities.push(c(0.0, omega_0 * rp.spec.strength / kappa));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_circle_dft_terms(
+    xi_nodes: &[C],
+    k_samples: &[CCsr],
+    m_samples: &[CCsr],
+    omega_0: f64,
+    r_disk: f64,
+    tol_taylor: f64,
+    phys_terms: &mut Vec<NepTerm>,
+    deriv_terms: &mut Vec<NepDerivTerm>,
+    k_terms: &mut Vec<NepTerm>,
+    m_terms: &mut Vec<SaddleMassTerm>,
+) {
+    let n_nodes = xi_nodes.len();
+    let inv_c02 = 1.0 / (C0 * C0);
+    let max_k0 = k_samples.first().map_or(0.0, ccsr_max_abs).max(1e-300);
+    let max_m0 = m_samples.first().map_or(0.0, ccsr_max_abs).max(1e-300);
+    let inv_p = 1.0 / (n_nodes as f64);
+    let mut zero_k_run = 0usize;
+    let mut zero_m_run = 0usize;
+    for k_pow in 0..n_nodes {
+        let wts: Vec<C> = xi_nodes
+            .iter()
+            .map(|&xi| {
+                let inv_xi_k = if k_pow == 0 { c(1.0, 0.0) } else { xi.conj().powi(k_pow as i32) };
+                inv_xi_k.scale(inv_p)
+            })
+            .collect();
+        if zero_k_run < 2 {
+            let ck = ccsr_weighted_sum(k_samples, &wts);
+            if ccsr_max_abs(&ck) > tol_taylor * max_k0 {
+                zero_k_run = 0;
+                let f_k = move |w: C| {
+                    if k_pow == 0 {
+                        c(1.0, 0.0)
+                    } else {
+                        ((w - c(omega_0, 0.0)) / r_disk).powi(k_pow as i32)
+                    }
+                };
+                let df_k = move |w: C| {
+                    if k_pow == 0 {
+                        c(0.0, 0.0)
+                    } else {
+                        let xi = (w - c(omega_0, 0.0)) / r_disk;
+                        xi.powi((k_pow - 1) as i32).scale((k_pow as f64) / r_disk)
+                    }
+                };
+                phys_terms.push(NepTerm { matrix: ck.clone(), f: Box::new(f_k) });
+                deriv_terms.push(NepDerivTerm { matrix: ck.clone(), df: Box::new(df_k) });
+                k_terms.push(NepTerm { matrix: ck, f: Box::new(f_k) });
+            } else {
+                zero_k_run += 1;
+            }
+        }
+        if zero_m_run < 2 {
+            let cm = ccsr_weighted_sum(m_samples, &wts);
+            if ccsr_max_abs(&cm) > tol_taylor * max_m0 {
+                zero_m_run = 0;
+                let f_div = move |w: C| {
+                    if k_pow == 0 {
+                        c(1.0, 0.0)
+                    } else {
+                        ((w - c(omega_0, 0.0)) / r_disk).powi(k_pow as i32)
+                    }
+                };
+                let df_div = move |w: C| {
+                    if k_pow == 0 {
+                        c(0.0, 0.0)
+                    } else {
+                        let xi = (w - c(omega_0, 0.0)) / r_disk;
+                        xi.powi((k_pow - 1) as i32).scale((k_pow as f64) / r_disk)
+                    }
+                };
+                let f_mass = move |w: C| -(w * w).scale(inv_c02) * f_div(w);
+                let df_mass = move |w: C| -((w.scale(2.0) * f_div(w) + w * w * df_div(w)).scale(inv_c02));
+                phys_terms.push(NepTerm { matrix: cm.clone(), f: Box::new(f_mass) });
+                deriv_terms.push(NepDerivTerm { matrix: cm.clone(), df: Box::new(df_mass) });
+                m_terms.push(SaddleMassTerm { matrix: cm, f_mass: Box::new(f_mass), f_div: Box::new(f_div) });
+            } else {
+                zero_m_run += 1;
+            }
+        }
+        if zero_k_run >= 2 && zero_m_run >= 2 {
+            break;
+        }
+    }
+}
+
+pub(crate) fn filter_and_dedup_singularities(singularities: Vec<C>, region: &Ellipse, omega_0: f64) -> Vec<C> {
+    let min_margin = 1e-6 * omega_0;
+    let mut filtered_sings: Vec<C> = Vec::new();
+    for s in singularities {
+        if !s.is_finite() {
+            continue;
+        }
+        let dx = (s.re - region.center.re) / region.a;
+        let dy = (s.im - region.center.im) / region.b;
+        let norm_e = (dx * dx + dy * dy).sqrt();
+        if norm_e <= 1.0 + 1e-6 || (s - region.center).norm() < min_margin {
+            continue;
+        }
+        if !filtered_sings.iter().any(|existing| (*existing - s).norm() <= 1e-9 * omega_0) {
+            filtered_sings.push(s);
+        }
+    }
+    filtered_sings
+}
+
+pub(crate) fn resolve_qnm_dipole(dipole_opt: Option<[f64; 3]>, e_x_probe: &[C; 3]) -> Result<[f64; 3], String> {
+    if let Some(d_in) = dipole_opt {
+        let dn = (d_in[0] * d_in[0] + d_in[1] * d_in[1] + d_in[2] * d_in[2]).sqrt();
+        if dn <= 1e-30 {
+            return Err("QNM dipole vector must be non-zero".into());
+        }
+        Ok([d_in[0] / dn, d_in[1] / dn, d_in[2] / dn])
+    } else {
+        let re_v = [e_x_probe[0].re, e_x_probe[1].re, e_x_probe[2].re];
+        let im_v = [e_x_probe[0].im, e_x_probe[1].im, e_x_probe[2].im];
+        let re_n = (re_v[0] * re_v[0] + re_v[1] * re_v[1] + re_v[2] * re_v[2]).sqrt();
+        let im_n = (im_v[0] * im_v[0] + im_v[1] * im_v[1] + im_v[2] * im_v[2]).sqrt();
+        if re_n >= im_n && re_n > 1e-30 {
+            Ok([re_v[0] / re_n, re_v[1] / re_n, re_v[2] / re_n])
+        } else if im_n > 1e-30 {
+            Ok([im_v[0] / im_n, im_v[1] / im_n, im_v[2] / im_n])
+        } else {
+            Ok([0.0, 1.0, 0.0])
+        }
+    }
+}
+
+pub(crate) fn record_qnm_mode_scalars(
+    mode: &QnmModeMetrics,
+    j: usize,
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
+) {
+    let f = mode.freq_hz;
+    if mode.q_signed.is_finite() {
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            j,
+            "f",
+            "Hz",
+            format!("f{} (Hz)", j + 1),
+            Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+        );
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            j,
+            "Q",
+            "",
+            format!("Q{}", j + 1),
+            Scalar::Num(mode.q_signed),
+        );
+    } else {
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            j,
+            "f",
+            "Hz",
+            format!("f{} (Hz)", j + 1),
+            Scalar::Num(f.re),
+        );
+    }
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        j,
+        "f re",
+        "Hz",
+        format!("f re {} (Hz)", j + 1),
+        Scalar::Num(f.re),
+    );
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        j,
+        "f im",
+        "Hz",
+        format!("f im {} (Hz)", j + 1),
+        Scalar::Num(f.im),
+    );
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        j,
+        "QNM amplifying",
+        "",
+        format!("QNM amplifying {}", j + 1),
+        Scalar::Num(if mode.amplifying { 1.0 } else { 0.0 }),
+    );
+    if mode.v_eff.is_finite() {
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            j,
+            "QNM V_eff re",
+            "m^3",
+            format!("QNM V_eff re {} (m^3)", j + 1),
+            Scalar::Num(mode.v_eff.re),
+        );
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            j,
+            "QNM V_eff im",
+            "m^3",
+            format!("QNM V_eff im {} (m^3)", j + 1),
+            Scalar::Num(mode.v_eff.im),
+        );
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            j,
+            "QNM |V_eff|",
+            "m^3",
+            format!("QNM |V_eff| {} (m^3)", j + 1),
+            Scalar::Num(mode.v_eff.norm()),
+        );
+    }
+    if mode.purcell_fp.is_finite() {
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            j,
+            "QNM Purcell F_P",
+            "",
+            format!("QNM Purcell F_P {}", j + 1),
+            Scalar::Num(mode.purcell_fp),
+        );
+    }
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        j,
+        "QNM residual",
+        "",
+        format!("QNM residual {}", j + 1),
+        Scalar::Num(mode.nonlinear_residual),
+    );
 }
 
 /// Assembles the split-term dispersive Maxwell + rational-PML nonlinear eigenproblem for `problem`.
@@ -948,29 +1218,7 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
                 let tol_taylor = (config.nleigs_tol * 0.1).clamp(1e-13, 1e-8);
                 let n_req = (tol_taylor.ln() / config.radius_frac.clamp(0.05, 0.94).ln()).ceil() as usize + 2;
                 let n_nodes: usize = n_req.clamp(12, 24);
-                singularities.push(c(0.0, 0.0));
-                for rp in pml_table.resolved_domains().values() {
-                    if let Some(d) = disp_map.get(
-                        pml_table
-                            .resolved_domains()
-                            .iter()
-                            .find_map(|(k, v)| std::ptr::eq(v, rp).then_some(k))
-                            .unwrap_or(&-1),
-                    ) {
-                        singularities.extend(d.poles());
-                    }
-                    let kappa = match rp.spec.profile {
-                        PmlProfile::KappaPolynomial { kappa_max } if kappa_max > 1.0 => kappa_max,
-                        PmlProfile::Rational { curvature } => {
-                            let omc = (1.0 - curvature.min(0.999)).max(1e-3);
-                            1.0 / (omc * omc)
-                        }
-                        _ => rp.spec.re.max(1.0),
-                    };
-                    if rp.spec.strength > 0.0 {
-                        singularities.push(c(0.0, omega_0 * rp.spec.strength / kappa));
-                    }
-                }
+                collect_pml_rational_singularities(&pml_table, disp_map, omega_0, &mut singularities);
 
                 let mut xi_nodes = Vec::with_capacity(n_nodes);
                 let mut k_samples = Vec::with_capacity(n_nodes);
@@ -1000,102 +1248,24 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
                     m_samples.push(mp);
                 }
 
-                let max_k0 = k_samples.first().map_or(0.0, ccsr_max_abs).max(1e-300);
-                let max_m0 = m_samples.first().map_or(0.0, ccsr_max_abs).max(1e-300);
-                let inv_p = 1.0 / (n_nodes as f64);
-                let mut zero_k_run = 0usize;
-                let mut zero_m_run = 0usize;
-                for k_pow in 0..n_nodes {
-                    let wts: Vec<C> = xi_nodes
-                        .iter()
-                        .map(|&xi| {
-                            let inv_xi_k = if k_pow == 0 { c(1.0, 0.0) } else { xi.conj().powi(k_pow as i32) };
-                            inv_xi_k.scale(inv_p)
-                        })
-                        .collect();
-                    if zero_k_run < 2 {
-                        let ck = ccsr_weighted_sum(&k_samples, &wts);
-                        if ccsr_max_abs(&ck) > tol_taylor * max_k0 {
-                            zero_k_run = 0;
-                            let f_k = move |w: C| {
-                                if k_pow == 0 {
-                                    c(1.0, 0.0)
-                                } else {
-                                    ((w - c(omega_0, 0.0)) / r_disk).powi(k_pow as i32)
-                                }
-                            };
-                            let df_k = move |w: C| {
-                                if k_pow == 0 {
-                                    c(0.0, 0.0)
-                                } else {
-                                    let xi = (w - c(omega_0, 0.0)) / r_disk;
-                                    xi.powi((k_pow - 1) as i32).scale((k_pow as f64) / r_disk)
-                                }
-                            };
-                            phys_terms.push(NepTerm { matrix: ck.clone(), f: Box::new(f_k) });
-                            deriv_terms.push(NepDerivTerm { matrix: ck.clone(), df: Box::new(df_k) });
-                            k_terms.push(NepTerm { matrix: ck, f: Box::new(f_k) });
-                        } else {
-                            zero_k_run += 1;
-                        }
-                    }
-                    if zero_m_run < 2 {
-                        let cm = ccsr_weighted_sum(&m_samples, &wts);
-                        if ccsr_max_abs(&cm) > tol_taylor * max_m0 {
-                            zero_m_run = 0;
-                            let f_div = move |w: C| {
-                                if k_pow == 0 {
-                                    c(1.0, 0.0)
-                                } else {
-                                    ((w - c(omega_0, 0.0)) / r_disk).powi(k_pow as i32)
-                                }
-                            };
-                            let df_div = move |w: C| {
-                                if k_pow == 0 {
-                                    c(0.0, 0.0)
-                                } else {
-                                    let xi = (w - c(omega_0, 0.0)) / r_disk;
-                                    xi.powi((k_pow - 1) as i32).scale((k_pow as f64) / r_disk)
-                                }
-                            };
-                            let f_mass = move |w: C| -(w * w).scale(inv_c02) * f_div(w);
-                            let df_mass = move |w: C| -((w.scale(2.0) * f_div(w) + w * w * df_div(w)).scale(inv_c02));
-                            phys_terms.push(NepTerm { matrix: cm.clone(), f: Box::new(f_mass) });
-                            deriv_terms.push(NepDerivTerm { matrix: cm.clone(), df: Box::new(df_mass) });
-                            m_terms.push(SaddleMassTerm {
-                                matrix: cm,
-                                f_mass: Box::new(f_mass),
-                                f_div: Box::new(f_div),
-                            });
-                        } else {
-                            zero_m_run += 1;
-                        }
-                    }
-                    if zero_k_run >= 2 && zero_m_run >= 2 {
-                        break;
-                    }
-                }
+                append_circle_dft_terms(
+                    &xi_nodes,
+                    &k_samples,
+                    &m_samples,
+                    omega_0,
+                    r_disk,
+                    tol_taylor,
+                    &mut phys_terms,
+                    &mut deriv_terms,
+                    &mut k_terms,
+                    &mut m_terms,
+                );
             }
         }
     }
 
     // Deduplicate singularities and keep strictly outside the search region (with safety margin)
-    let min_margin = 1e-6 * omega_0;
-    let mut filtered_sings: Vec<C> = Vec::new();
-    for s in singularities {
-        if !s.is_finite() {
-            continue;
-        }
-        let dx = (s.re - region.center.re) / region.a;
-        let dy = (s.im - region.center.im) / region.b;
-        let norm_e = (dx * dx + dy * dy).sqrt();
-        if norm_e <= 1.0 + 1e-6 || (s - region.center).norm() < min_margin {
-            continue;
-        }
-        if !filtered_sings.iter().any(|existing| (*existing - s).norm() <= 1e-9 * omega_0) {
-            filtered_sings.push(s);
-        }
-    }
+    let filtered_sings = filter_and_dedup_singularities(singularities, &region, omega_0);
 
     let phys_nep = NonlinearEigenProblem::new(phys_terms).map_err(|e| e.to_string())?;
     let m_spd_red = assemble_cell_subset_red(mesh, &ned, &pmat, 1, &|_| eye_c3, &|_| zero_c3, &|_| true);
@@ -1281,9 +1451,9 @@ fn eval_field_at_probe(
     Ok((best_ci, best_pt, best_e))
 }
 
-fn left_eigenvector_transpose(asm: &DispersiveQnmAssembly, omega_m: C, x_right: &[C]) -> Vec<C> {
+pub(crate) fn left_eigenvector_transpose_nep(phys_nep: &NonlinearEigenProblem, omega_m: C, x_right: &[C]) -> Vec<C> {
     // Solve T(omega_m)^T y = 0 via shifted inverse iteration at omega_m on T(sigma)^T.
-    let ts = asm.phys_nep.assemble(omega_m).transpose();
+    let ts = phys_nep.assemble(omega_m).transpose();
     if let Ok(mut fac) = ShiftedFactorization::new(&ts, None, Definiteness::General) {
         if fac.set_shift(c(0.0, 0.0)).is_ok() {
             let mut y = x_right.to_vec();
@@ -1345,8 +1515,11 @@ pub fn solve_dispersive_qnm_modes(
         }
 
         // Unconjugated left eigenvector y (y == x when reciprocal Lorentz symmetry holds)
-        let y_red =
-            if !asm.is_non_symmetric { x_red.clone() } else { left_eigenvector_transpose(asm, omega_m, &x_red) };
+        let y_red = if !asm.is_non_symmetric {
+            x_red.clone()
+        } else {
+            left_eigenvector_transpose_nep(&asm.phys_nep, omega_m, &x_red)
+        };
 
         // Compute T'(omega_m) x_red
         tp_x.fill(c(0.0, 0.0));
@@ -1372,25 +1545,7 @@ pub fn solve_dispersive_qnm_modes(
         };
 
         // Unit dipole orientation u
-        let dipole = if let Some(d_in) = asm.config.dipole {
-            let dn = (d_in[0] * d_in[0] + d_in[1] * d_in[1] + d_in[2] * d_in[2]).sqrt();
-            if dn <= 1e-30 {
-                return Err("QNM dipole vector must be non-zero".into());
-            }
-            [d_in[0] / dn, d_in[1] / dn, d_in[2] / dn]
-        } else {
-            let re_v = [e_x_probe[0].re, e_x_probe[1].re, e_x_probe[2].re];
-            let im_v = [e_x_probe[0].im, e_x_probe[1].im, e_x_probe[2].im];
-            let re_n = (re_v[0] * re_v[0] + re_v[1] * re_v[1] + re_v[2] * re_v[2]).sqrt();
-            let im_n = (im_v[0] * im_v[0] + im_v[1] * im_v[1] + im_v[2] * im_v[2]).sqrt();
-            if re_n >= im_n && re_n > 1e-30 {
-                [re_v[0] / re_n, re_v[1] / re_n, re_v[2] / re_n]
-            } else if im_n > 1e-30 {
-                [im_v[0] / im_n, im_v[1] / im_n, im_v[2] / im_n]
-            } else {
-                [0.0, 1.0, 0.0]
-            }
-        };
+        let dipole = resolve_qnm_dipole(asm.config.dipole, &e_x_probe)?;
 
         let e_x_u = e_x_probe[0] * dipole[0] + e_x_probe[1] * dipole[1] + e_x_probe[2] * dipole[2];
         let e_y_u = e_y_probe[0] * dipole[0] + e_y_probe[1] * dipole[1] + e_y_probe[2] * dipole[2];
@@ -1587,112 +1742,7 @@ pub fn solve_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Result<
             eigenvalue: Some([f.re, f.im]),
         });
 
-        if mode.q_signed.is_finite() {
-            nyx_physics::push_mode_scalar(
-                &mut scalars,
-                &mut mode_scalars,
-                j,
-                "f",
-                "Hz",
-                format!("f{} (Hz)", j + 1),
-                Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
-            );
-            nyx_physics::push_mode_scalar(
-                &mut scalars,
-                &mut mode_scalars,
-                j,
-                "Q",
-                "",
-                format!("Q{}", j + 1),
-                Scalar::Num(mode.q_signed),
-            );
-        } else {
-            nyx_physics::push_mode_scalar(
-                &mut scalars,
-                &mut mode_scalars,
-                j,
-                "f",
-                "Hz",
-                format!("f{} (Hz)", j + 1),
-                Scalar::Num(f.re),
-            );
-        }
-        nyx_physics::push_mode_scalar(
-            &mut scalars,
-            &mut mode_scalars,
-            j,
-            "f re",
-            "Hz",
-            format!("f re {} (Hz)", j + 1),
-            Scalar::Num(f.re),
-        );
-        nyx_physics::push_mode_scalar(
-            &mut scalars,
-            &mut mode_scalars,
-            j,
-            "f im",
-            "Hz",
-            format!("f im {} (Hz)", j + 1),
-            Scalar::Num(f.im),
-        );
-        nyx_physics::push_mode_scalar(
-            &mut scalars,
-            &mut mode_scalars,
-            j,
-            "QNM amplifying",
-            "",
-            format!("QNM amplifying {}", j + 1),
-            Scalar::Num(if mode.amplifying { 1.0 } else { 0.0 }),
-        );
-        if mode.v_eff.is_finite() {
-            nyx_physics::push_mode_scalar(
-                &mut scalars,
-                &mut mode_scalars,
-                j,
-                "QNM V_eff re",
-                "m^3",
-                format!("QNM V_eff re {} (m^3)", j + 1),
-                Scalar::Num(mode.v_eff.re),
-            );
-            nyx_physics::push_mode_scalar(
-                &mut scalars,
-                &mut mode_scalars,
-                j,
-                "QNM V_eff im",
-                "m^3",
-                format!("QNM V_eff im {} (m^3)", j + 1),
-                Scalar::Num(mode.v_eff.im),
-            );
-            nyx_physics::push_mode_scalar(
-                &mut scalars,
-                &mut mode_scalars,
-                j,
-                "QNM |V_eff|",
-                "m^3",
-                format!("QNM |V_eff| {} (m^3)", j + 1),
-                Scalar::Num(mode.v_eff.norm()),
-            );
-        }
-        if mode.purcell_fp.is_finite() {
-            nyx_physics::push_mode_scalar(
-                &mut scalars,
-                &mut mode_scalars,
-                j,
-                "QNM Purcell F_P",
-                "",
-                format!("QNM Purcell F_P {}", j + 1),
-                Scalar::Num(mode.purcell_fp),
-            );
-        }
-        nyx_physics::push_mode_scalar(
-            &mut scalars,
-            &mut mode_scalars,
-            j,
-            "QNM residual",
-            "",
-            format!("QNM residual {}", j + 1),
-            Scalar::Num(mode.nonlinear_residual),
-        );
+        record_qnm_mode_scalars(mode, j, &mut scalars, &mut mode_scalars);
     }
 
     scalars.push(
