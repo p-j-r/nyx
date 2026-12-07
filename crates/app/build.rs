@@ -6,6 +6,9 @@
 fn main() {
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=assets/nyx.rc");
+        println!("cargo:rerun-if-changed=assets/nyx.manifest");
+        println!("cargo:rerun-if-changed=assets/nyx.ico");
         // an icon is a nicety: when the resource compiler is missing the build goes on without it
         let _ = embed_resource::compile("assets/nyx.rc", embed_resource::NONE).manifest_optional();
     }

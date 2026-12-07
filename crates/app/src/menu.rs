@@ -452,8 +452,11 @@ impl App {
             Act::ToggleOverview => {
                 self.shell.sheet = Sheet::None;
                 if let Some(id) = self.ensure_active_workflow() {
+                    self.open_picker(ctx, crate::picker::PickerKind::Overview);
+                    let open_now =
+                        self.active_picker().open == Some(crate::picker::PickerKind::Overview);
                     if let Some(w) = self.shell.open.get_mut(&id) {
-                        w.overview_open = !w.overview_open;
+                        w.overview_open = open_now;
                     }
                 }
             }

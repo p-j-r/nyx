@@ -3549,24 +3549,40 @@ pub fn show_with_ext(
                                 });
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("✕")
-                                .on_hover_text("Remove feature")
-                                .clicked()
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if crate::kit::icon_button(
+                                ui,
+                                ("feat_rm", f_id),
+                                crate::icons::Icon::Trash,
+                                "Remove feature",
+                                true,
+                                true,
+                            )
+                            .activated
                             {
                                 remove = Some(k);
                             }
-                            if ui
-                                .add_enabled(k + 1 < n_features, egui::Button::new("↓").small())
-                                .on_hover_text("Move down")
-                                .clicked()
+                            if crate::kit::icon_button(
+                                ui,
+                                ("feat_dn", f_id),
+                                crate::icons::Icon::MoveDown,
+                                "Move down",
+                                k + 1 < n_features,
+                                false,
+                            )
+                            .activated
                             {
                                 move_by = Some((k, 1));
                             }
-                            if ui
-                                .add_enabled(k > 0, egui::Button::new("↑").small())
-                                .on_hover_text("Move up")
-                                .clicked()
+                            if crate::kit::icon_button(
+                                ui,
+                                ("feat_up", f_id),
+                                crate::icons::Icon::MoveUp,
+                                "Move up",
+                                k > 0,
+                                false,
+                            )
+                            .activated
                             {
                                 move_by = Some((k, -1));
                             }
@@ -3578,57 +3594,41 @@ pub fn show_with_ext(
                             {
                                 f.suppressed = !on;
                             }
-                            ui.menu_button("⋯", |ui| {
-                                if ui
-                                    .add_enabled(
-                                        !f_is_overlay,
-                                        egui::Button::new("Duplicate feature"),
-                                    )
-                                    .clicked()
-                                {
-                                    duplicate = Some(k);
-                                    ui.close();
-                                }
-                                if ui
-                                    .button(if f_suppressed {
-                                        "Enable feature"
-                                    } else {
-                                        "Suppress feature"
-                                    })
-                                    .clicked()
-                                {
-                                    toggle_suppress = Some(k);
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(k > 0, egui::Button::new("Move up"))
-                                    .clicked()
-                                {
-                                    move_by = Some((k, -1));
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(k + 1 < n_features, egui::Button::new("Move down"))
-                                    .clicked()
-                                {
-                                    move_by = Some((k, 1));
-                                    ui.close();
-                                }
-                                if ui.button("Copy feature name").clicked() {
-                                    ui.ctx().copy_text(f_name.clone());
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("Remove feature").clicked() {
-                                    remove = Some(k);
-                                    ui.close();
-                                }
-                            })
-                            .response
-                            .on_hover_text("Feature actions");
+                            let feat_tray_key = format!("feat_{f_id}");
+                            crate::kit::row_overflow_button(ui, &feat_tray_key, "Feature actions");
                         });
                     })
                     .response;
+
+                if crate::kit::is_row_tray_open(ui.ctx(), &format!("feat_{f_id}")) {
+                    crate::kit::show_row_tray(ui, ("feat_tray", f_id), |ui| {
+                        if crate::kit::tray_button(ui, "Duplicate feature", !f_is_overlay, false)
+                            .activated
+                        {
+                            duplicate = Some(k);
+                        }
+                        if crate::kit::tray_button(
+                            ui,
+                            if f_suppressed {
+                                "Enable feature"
+                            } else {
+                                "Suppress feature"
+                            },
+                            true,
+                            false,
+                        )
+                        .activated
+                        {
+                            toggle_suppress = Some(k);
+                        }
+                        if crate::kit::tray_button(ui, "Copy feature name", true, false).activated {
+                            ui.ctx().copy_text(f_name.clone());
+                        }
+                        if crate::kit::tray_button(ui, "Remove feature", true, true).activated {
+                            remove = Some(k);
+                        }
+                    });
+                }
 
                 if st.scroll_to_feature == Some(f_id) || st.last_added == Some(f_id) {
                     line1_resp.scroll_to_me(Some(egui::Align::Center));

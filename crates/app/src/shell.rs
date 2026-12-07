@@ -391,6 +391,19 @@ impl Shell {
         self.ws.is_some() && !self.classic
     }
 
+    /// Whether a native OS menu bar is active on this window.
+    pub fn has_native_menu(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.native_menu.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
     pub fn settings(&self) -> Settings {
         self.ws
             .as_ref()
@@ -514,6 +527,21 @@ pub fn compute_startup_window_size(
     } else {
         ([want_w, want_h], [min_w, min_h], false)
     }
+}
+
+/// Expands the fallback window size to ~85% of the monitor's logical bounds so restored windows fill modern desktops cleanly.
+pub fn default_restored_window_size(
+    req_logical: [f32; 2],
+    mon_logical: Option<[f32; 2]>,
+) -> [f32; 2] {
+    let Some([mw, mh]) = mon_logical else {
+        return req_logical;
+    };
+    let usable_w = (mw - 16.0).max(320.0);
+    let usable_h = (mh - 48.0).max(240.0);
+    let target_w = (mw * 0.85).max(req_logical[0]).min(usable_w);
+    let target_h = (mh * 0.85).max(req_logical[1]).min(usable_h);
+    [target_w, target_h]
 }
 
 pub(crate) fn current_binary_origin() -> (Option<PathBuf>, nyx_connect::installs::BinaryOrigin) {
@@ -2120,10 +2148,6 @@ impl App {
                 )
                 .show(ui, |ui| self.sheet_script(ui));
         } else {
-            // the script is a dock on the right, beside the workflow page, not a sheet over it (ADR 124)
-            if self.nys.open && matches!(self.shell.page, Page::Workflow(_)) {
-                self.script_dock(ui);
-            }
             match self.shell.page.clone() {
                 Page::Dashboard => self.dashboard_ui(ui),
                 Page::Workflow(id) => self.workflow_ui(ui, &id),
@@ -2415,12 +2439,16 @@ impl App {
             let mut open_recent = None;
             let gap = ui.spacing().item_spacing.x;
             let font_btn = egui::TextStyle::Button.resolve(ui.style());
-            let settings_w = ui
-                .painter()
-                .layout_no_wrap("Settings".into(), font_btn.clone(), theme::text(&ctx))
-                .size()
-                .x
-                + 28.0;
+            let compact_lbl = self.shell.settings().compact_labels;
+            let settings_w = if compact_lbl {
+                32.0
+            } else {
+                ui.painter()
+                    .layout_no_wrap("Settings".into(), font_btn.clone(), theme::text(&ctx))
+                    .size()
+                    .x
+                    + 46.0
+            };
             let feedback_w = ui
                 .painter()
                 .layout_no_wrap("Feedback".into(), font_btn.clone(), theme::text(&ctx))
@@ -2761,9 +2789,18 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                if ui
-                    .add(egui::Button::new("Settings").min_size(Vec2::new(0.0, 32.0)))
-                    .clicked()
+                if crate::kit::action_button(
+                    ui,
+                    &crate::commands::CMD_SETTINGS,
+                    crate::kit::ActionOpts {
+                        show_label: !compact_lbl,
+                        selected: self.shell.page == Page::Settings,
+                        group: "topbar",
+                        min_height: Some(32.0),
+                        ..Default::default()
+                    },
+                )
+                .activated
                 {
                     self.flush();
                     if self.shell.page != Page::Settings {
@@ -3282,6 +3319,15 @@ mod tests {
         assert_eq!(inner_small, [1350.0, 720.0]);
         assert_eq!(min_small, [900.0, 600.0]);
         assert!(exceeds_small);
+
+        assert_eq!(
+            default_restored_window_size([1400.0, 860.0], Some([2560.0, 1440.0])),
+            [2176.0, 1224.0]
+        );
+        assert_eq!(
+            default_restored_window_size([1400.0, 860.0], None),
+            [1400.0, 860.0]
+        );
 
         // Zoom persistence: attach_workspace + sync_look must never overwrite saved zoom on startup before egui commits new_zoom_factor
         let root = std::env::temp_dir().join(format!("nyx-zoom-persist-{}", std::process::id()));
