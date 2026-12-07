@@ -516,6 +516,21 @@ pub fn compute_startup_window_size(
     }
 }
 
+/// Expands the fallback window size to ~85% of the monitor's logical bounds so restored windows fill modern desktops cleanly.
+pub fn default_restored_window_size(
+    req_logical: [f32; 2],
+    mon_logical: Option<[f32; 2]>,
+) -> [f32; 2] {
+    let Some([mw, mh]) = mon_logical else {
+        return req_logical;
+    };
+    let usable_w = (mw - 16.0).max(320.0);
+    let usable_h = (mh - 48.0).max(240.0);
+    let target_w = (mw * 0.85).max(req_logical[0]).min(usable_w);
+    let target_h = (mh * 0.85).max(req_logical[1]).min(usable_h);
+    [target_w, target_h]
+}
+
 pub(crate) fn current_binary_origin() -> (Option<PathBuf>, nyx_connect::installs::BinaryOrigin) {
     let exe = std::env::current_exe().ok();
     let home = if cfg!(windows) {
@@ -3291,6 +3306,15 @@ mod tests {
         assert_eq!(inner_small, [1350.0, 720.0]);
         assert_eq!(min_small, [900.0, 600.0]);
         assert!(exceeds_small);
+
+        assert_eq!(
+            default_restored_window_size([1400.0, 860.0], Some([2560.0, 1440.0])),
+            [2176.0, 1224.0]
+        );
+        assert_eq!(
+            default_restored_window_size([1400.0, 860.0], None),
+            [1400.0, 860.0]
+        );
 
         // Zoom persistence: attach_workspace + sync_look must never overwrite saved zoom on startup before egui commits new_zoom_factor
         let root = std::env::temp_dir().join(format!("nyx-zoom-persist-{}", std::process::id()));

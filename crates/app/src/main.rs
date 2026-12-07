@@ -211,6 +211,7 @@ fn main() -> eframe::Result {
     args.retain(|a| a != "--new-window");
     let new_window = args.len() != before_nw;
     let mut size = [1400.0, 860.0];
+    let mut explicit_size = false;
     if let Some(i) = args.iter().position(|a| a == "--size") {
         if i + 1 < args.len() {
             let v: Vec<f32> = args[i + 1]
@@ -219,6 +220,7 @@ fn main() -> eframe::Result {
                 .collect();
             if v.len() == 2 {
                 size = [v[0], v[1]];
+                explicit_size = true;
             }
             args.drain(i..i + 2);
         }
@@ -257,6 +259,7 @@ fn main() -> eframe::Result {
     let _gui_lock = if script.is_none() && !new_window {
         match acquire_workspace_lock(&workspace_root, arg.as_deref()) {
             LockResult::Acquired(guard) => Some(guard),
+            LockResult::ZombieRecovered => None,
             LockResult::AlreadyRunning => return Ok(()),
             LockResult::Failed(why) => {
                 eprintln!("nyx: workspace lock failed: {why}");
@@ -287,6 +290,9 @@ fn main() -> eframe::Result {
         .with_active(true)
         .with_transparent(false)
         .with_clamp_size_to_monitor_size(true);
+    if script.is_none() && !explicit_size && cfg!(windows) {
+        viewport = viewport.with_maximized(true);
+    }
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -302,31 +308,54 @@ fn main() -> eframe::Result {
             desired_maximum_frame_latency: Some(1),
         };
     } else if cfg!(windows) {
-        // Single-frame swapchain latency prevents frame lag on Windows maximize/restore.
-        options.wgpu_options.surface.desired_maximum_frame_latency = Some(1);
+        // Native Windows: avoid Vulkan cross-adapter maximize hangs on dual-GPU AMD systems by
+        // preferring DX12 + LowPower (display-attached adapter) with safe DXGI frame latency.
+        options.wgpu_options.surface = eframe::SurfaceConfig {
+            present_mode: eframe::wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: None,
+        };
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) =
+            options.wgpu_options.wgpu_setup
+        {
+            setup.instance_descriptor.backends =
+                eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+            setup.power_preference = eframe::wgpu::PowerPreference::from_env()
+                .unwrap_or(eframe::wgpu::PowerPreference::LowPower);
+        }
     }
     #[cfg(target_os = "linux")]
     let backend_choice = configure_linux_backend(&mut options, wslg);
+    let gpu_log = std::env::var_os("NYX_GPU_LOG").is_some();
     let res = eframe::run_native(
         "nyx",
         options,
         Box::new(move |cc| {
             let mut a = app::App::new_in_workspace(cc, init_workspace);
             if !script_has_scale {
-                apply_startup_window_geometry(cc, size, a.shell.last_zoom, script.is_none());
+                apply_startup_window_geometry(
+                    cc,
+                    size,
+                    a.shell.last_zoom,
+                    script.is_none(),
+                    explicit_size,
+                );
             } else {
                 cc.egui_ctx
                     .send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
             }
-            if wslg && script.is_none() {
-                if let Some(rs) = &cc.wgpu_render_state {
-                    let info = rs.adapter.get_info();
-                    if info.device_type == eframe::wgpu::DeviceType::Cpu {
-                        eprintln!(
-                            "nyx: running under WSLg with software rendering ({}); graphics may be slower.",
-                            info.name
-                        );
-                    }
+            if let Some(rs) = &cc.wgpu_render_state {
+                let info = rs.adapter.get_info();
+                if gpu_log {
+                    eprintln!(
+                        "nyx: gpu adapter={} backend={:?} type={:?}",
+                        info.name, info.backend, info.device_type
+                    );
+                }
+                if wslg && script.is_none() && info.device_type == eframe::wgpu::DeviceType::Cpu {
+                    eprintln!(
+                        "nyx: running under WSLg with software rendering ({}); graphics may be slower.",
+                        info.name
+                    );
                 }
             }
             #[cfg(windows)]
@@ -399,6 +428,7 @@ fn apply_startup_window_geometry(
     req_logical: [f32; 2],
     scale: f32,
     allow_maximize: bool,
+    explicit_size: bool,
 ) {
     let mon_logical = cc
         .winit_window()
@@ -408,28 +438,50 @@ fn apply_startup_window_geometry(
             let sz = m.size();
             [sz.width as f32 / sf, sz.height as f32 / sf]
         });
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
+    let effective_req = if explicit_size {
+        req_logical
+    } else {
+        let mon_unscaled = mon_logical.map(|[w, h]| [w / safe_scale, h / safe_scale]);
+        shell::default_restored_window_size(req_logical, mon_unscaled)
+    };
     let (inner, min_inner, exceeds) =
-        shell::compute_startup_window_size(req_logical, [900.0, 600.0], scale, mon_logical);
+        shell::compute_startup_window_size(effective_req, [900.0, 600.0], scale, mon_logical);
     cc.egui_ctx
         .send_viewport_cmd(eframe::egui::ViewportCommand::MinInnerSize(
             min_inner.into(),
         ));
-    cc.egui_ctx
-        .send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(inner.into()));
+    let want_maximize = allow_maximize && (exceeds || (cfg!(windows) && !explicit_size));
+    if !want_maximize {
+        cc.egui_ctx
+            .send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(inner.into()));
+    }
     if let Some(w) = cc.winit_window() {
-        let _ = w.request_inner_size(winit::dpi::LogicalSize::new(inner[0], inner[1]));
-        if let (Some(m), Ok(pos)) = (w.current_monitor(), w.outer_position()) {
-            let mpos = m.position();
-            let msz = m.size();
-            let sf = m.scale_factor().max(0.5) as f32;
-            let phys_w = (inner[0] * sf).round() as i32;
-            let phys_h = (inner[1] * sf).round() as i32;
-            let max_x = mpos.x + (msz.width as i32 - phys_w).max(0);
-            let max_y = mpos.y + (msz.height as i32 - phys_h).max(0);
-            let nx = pos.x.clamp(mpos.x, max_x);
-            let ny = pos.y.clamp(mpos.y, max_y);
-            if nx != pos.x || ny != pos.y {
-                w.set_outer_position(winit::dpi::PhysicalPosition::new(nx, ny));
+        if !want_maximize && !w.is_maximized() {
+            let _ = w.request_inner_size(winit::dpi::LogicalSize::new(inner[0], inner[1]));
+            if let (Some(m), Ok(pos)) = (w.current_monitor(), w.outer_position()) {
+                let mpos = m.position();
+                let msz = m.size();
+                let sf = m.scale_factor().max(0.5) as f32;
+                let phys_w = (inner[0] * sf).round() as i32;
+                let phys_h = (inner[1] * sf).round() as i32;
+                let (nx, ny) = if !explicit_size {
+                    (
+                        mpos.x + ((msz.width as i32 - phys_w) / 2).max(0),
+                        mpos.y + ((msz.height as i32 - phys_h) / 2).max(0),
+                    )
+                } else {
+                    let max_x = mpos.x + (msz.width as i32 - phys_w).max(0);
+                    let max_y = mpos.y + (msz.height as i32 - phys_h).max(0);
+                    (pos.x.clamp(mpos.x, max_x), pos.y.clamp(mpos.y, max_y))
+                };
+                if nx != pos.x || ny != pos.y {
+                    w.set_outer_position(winit::dpi::PhysicalPosition::new(nx, ny));
+                }
             }
         }
         w.set_visible(true);
@@ -439,7 +491,7 @@ fn apply_startup_window_geometry(
     if allow_maximize {
         cc.egui_ctx
             .send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-        if exceeds {
+        if want_maximize {
             cc.egui_ctx
                 .send_viewport_cmd(eframe::egui::ViewportCommand::Maximized(true));
         }
@@ -461,6 +513,8 @@ fn window_icon() -> Option<eframe::egui::IconData> {
 
 enum LockResult {
     Acquired(WorkspaceLockGuard),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ZombieRecovered,
     AlreadyRunning,
     Failed(String),
 }
@@ -643,6 +697,16 @@ fn handle_already_running(
 }
 
 #[cfg(windows)]
+fn read_lock_holder_pid(lock_path: &std::path::Path) -> Option<u32> {
+    let bytes = nyx_engine::path_guard::read_verified_private_file(lock_path, 64 * 1024).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("pid")
+        .and_then(|x| x.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&pid| pid > 0)
+}
+
+#[cfg(windows)]
 fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -> LockResult {
     use std::os::windows::fs::OpenOptionsExt;
     if let Err(e) = ensure_lock_workspace(workspace) {
@@ -665,6 +729,14 @@ fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -
             LockResult::Acquired(WorkspaceLockGuard { _file: file })
         }
         Err(e) if e.raw_os_error() == Some(32) => {
+            if let Some(pid) = read_lock_holder_pid(&lock_path) {
+                if !nyx_engine::facade::store::flow::is_pid_alive(pid) {
+                    eprintln!(
+                        "nyx: warning: stale workspace lock held by terminated zombie PID {pid}; continuing without exclusive lock."
+                    );
+                    return LockResult::ZombieRecovered;
+                }
+            }
             handle_already_running(workspace, &lock_path, open_arg);
             focus_existing_nyx_window();
             LockResult::AlreadyRunning
