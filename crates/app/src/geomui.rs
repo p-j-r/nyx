@@ -85,6 +85,8 @@ pub struct State {
     pub undo_removed: Option<(usize, Feature)>,
     /// per-feature text buffer for `Op::Pml::regions` so commas/spaces are preserved while typing
     pub pml_regions_buf: HashMap<FeatureId, String>,
+    /// per-feature text buffer for `Op::Fillet2d`/`Op::Chamfer2d` corner index lists
+    pub corner_indices_buf: HashMap<FeatureId, String>,
     /// per-feature paste buffer for `Op::Polygon` CSV/x-z import
     pub poly_paste_buf: HashMap<FeatureId, String>,
     /// per-feature parse error for `Op::Polygon` paste import
@@ -251,6 +253,7 @@ fn preview(ev: &Evaluated, lm: &LabelMap) -> Option<ViewMesh> {
             let is_visible = cx.faces.get(f_idx as usize).is_some_and(|fa| {
                 (fa.first.is_none() != fa.second.is_none())
                     || fa.is_sheet()
+                    || fa.is_imprint()
                     || fa.is_conductor_cavity()
             });
             if !is_visible {
@@ -1064,8 +1067,149 @@ fn step_form(ui: &mut Ui, s: &mut TStep, dim: u8, chk: Option<FieldCheck<'_>>) -
                 c |= exprs(ui, "about (x, y, z)", "[m]", about, chk);
             }
         }
+        TStep::ScaleAniso { factors, about } => {
+            if dim == 2 {
+                c |= exprs_xz(ui, "scale (x, z)", "", factors, chk);
+                c |= exprs_xz(ui, "about (x, z)", "[m]", about, chk);
+            } else {
+                c |= exprs(ui, "scale (x, y, z)", "", factors, chk);
+                c |= exprs(ui, "about (x, y, z)", "[m]", about, chk);
+            }
+        }
     }
     c
+}
+
+fn contour_seg_end(seg: &ContourSeg) -> [Expr; 2] {
+    match seg {
+        ContourSeg::Line { p1, .. }
+        | ContourSeg::Arc { p1, .. }
+        | ContourSeg::QuadBezier { p2: p1, .. }
+        | ContourSeg::CubicBezier { p3: p1, .. } => p1.clone(),
+    }
+}
+
+fn optional_role_edit(ui: &mut Ui, role: &mut Option<String>) -> bool {
+    row(ui, "role", |ui| {
+        let mut buf = role.clone().unwrap_or_default();
+        let resp = ui.add(
+            TextEdit::singleline(&mut buf)
+                .hint_text("optional edge role")
+                .desired_width(120.0),
+        );
+        if resp.changed() {
+            let t = buf.trim();
+            *role = if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            };
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn contour_seg_form(ui: &mut Ui, seg: &mut ContourSeg, chk: Option<FieldCheck<'_>>) -> bool {
+    let mut c = false;
+    match seg {
+        ContourSeg::Line { p0, p1, role } => {
+            c |= exprs(ui, "p0 (x, z)", "[m]", p0, chk);
+            c |= exprs(ui, "p1 (x, z)", "[m]", p1, chk);
+            c |= optional_role_edit(ui, role);
+        }
+        ContourSeg::Arc {
+            p0,
+            p1,
+            center,
+            ccw,
+            role,
+        } => {
+            c |= exprs(ui, "p0 (x, z)", "[m]", p0, chk);
+            c |= exprs(ui, "p1 (x, z)", "[m]", p1, chk);
+            c |= exprs(ui, "center (x, z)", "[m]", center, chk);
+            c |= ui.checkbox(ccw, "counter-clockwise (CCW)").changed();
+            c |= optional_role_edit(ui, role);
+        }
+        ContourSeg::QuadBezier { p0, p1, p2, role } => {
+            c |= exprs(ui, "p0 (x, z)", "[m]", p0, chk);
+            c |= exprs(ui, "p1 ctrl (x, z)", "[m]", p1, chk);
+            c |= exprs(ui, "p2 (x, z)", "[m]", p2, chk);
+            c |= optional_role_edit(ui, role);
+        }
+        ContourSeg::CubicBezier {
+            p0,
+            p1,
+            p2,
+            p3,
+            role,
+        } => {
+            c |= exprs(ui, "p0 (x, z)", "[m]", p0, chk);
+            c |= exprs(ui, "p1 ctrl (x, z)", "[m]", p1, chk);
+            c |= exprs(ui, "p2 ctrl (x, z)", "[m]", p2, chk);
+            c |= exprs(ui, "p3 (x, z)", "[m]", p3, chk);
+            c |= optional_role_edit(ui, role);
+        }
+    }
+    c
+}
+
+fn corners_edit(ui: &mut Ui, fid: FeatureId, corners: &mut Vec<usize>, st: &mut State) -> bool {
+    let mut c = false;
+    row_wrapped(ui, "corners (empty: all)", |ui| {
+        let cid = ui.make_persistent_id(("corners_idx", fid));
+        let focused = ui.memory(|m| m.has_focus(cid));
+        let fmt_list = |v: &[usize]| -> String {
+            v.iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let buf = st
+            .corner_indices_buf
+            .entry(fid)
+            .or_insert_with(|| fmt_list(corners));
+        if !focused {
+            let joined = fmt_list(corners);
+            if *buf != joined {
+                *buf = joined;
+            }
+        }
+        let resp = ui.add(
+            TextEdit::singleline(buf)
+                .id(cid)
+                .hint_text("0, 2 (empty = all)")
+                .desired_width(140.0),
+        );
+        if resp.changed() {
+            let mut parsed = Vec::new();
+            let mut ok = true;
+            for tok in buf
+                .split([',', ' '])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match tok.parse::<usize>() {
+                    Ok(idx) => parsed.push(idx),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                *corners = parsed;
+                c = true;
+            } else {
+                ui.colored_label(crate::theme::danger(ui.ctx()), "enter integers");
+            }
+        }
+        if resp.lost_focus() {
+            *buf = fmt_list(corners);
+        }
+        c
+    })
 }
 
 fn zero3() -> [Expr; 3] {
@@ -1235,6 +1379,133 @@ fn op_form(
             c |= exprs(ui, "min (x, z)", "[m]", min, chk);
             c |= exprs(ui, "max (x, z)", "[m]", max, chk);
             c |= one(ui, "corner radius", "[m]", r, chk);
+        }
+        Op::Contour { segs } => {
+            let mut rm = None;
+            let mut swap = None;
+            let n_segs = segs.len();
+            for (k, seg) in segs.iter_mut().enumerate() {
+                let kind_lbl = match seg {
+                    ContourSeg::Line { .. } => "Line",
+                    ContourSeg::Arc { .. } => "Arc",
+                    ContourSeg::QuadBezier { .. } => "QuadBezier",
+                    ContourSeg::CubicBezier { .. } => "CubicBezier",
+                };
+                ui.push_id(("contour_seg", k), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("#{k} {kind_lbl}")).strong());
+                        if ui
+                            .add_enabled(k > 0, egui::Button::new("↑").small())
+                            .clicked()
+                        {
+                            swap = Some(k);
+                        }
+                        if ui
+                            .add_enabled(k + 1 < n_segs, egui::Button::new("↓").small())
+                            .clicked()
+                        {
+                            swap = Some(k + 1);
+                        }
+                        if ui
+                            .add_enabled(n_segs > 1, egui::Button::new("✕").small())
+                            .clicked()
+                        {
+                            rm = Some(k);
+                        }
+                    });
+                    c |= contour_seg_form(ui, seg, chk);
+                });
+            }
+            if let Some(k) = swap {
+                segs.swap(k - 1, k);
+                c = true;
+            }
+            if let Some(k) = rm {
+                if segs.len() > 1 {
+                    segs.remove(k);
+                    c = true;
+                }
+            }
+            let tail = segs
+                .last()
+                .map(contour_seg_end)
+                .unwrap_or_else(|| e2(0.0, 0.0));
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("+ line").clicked() {
+                    segs.push(ContourSeg::Line {
+                        p0: tail.clone(),
+                        p1: e2(0.0, 0.0),
+                        role: None,
+                    });
+                    c = true;
+                }
+                if ui.small_button("+ arc").clicked() {
+                    segs.push(ContourSeg::Arc {
+                        p0: tail.clone(),
+                        p1: tail.clone(),
+                        center: e2(0.0, 0.0),
+                        ccw: true,
+                        role: None,
+                    });
+                    c = true;
+                }
+                if ui.small_button("+ quad").clicked() {
+                    segs.push(ContourSeg::QuadBezier {
+                        p0: tail.clone(),
+                        p1: tail.clone(),
+                        p2: e2(0.0, 0.0),
+                        role: None,
+                    });
+                    c = true;
+                }
+                if ui.small_button("+ cubic").clicked() {
+                    segs.push(ContourSeg::CubicBezier {
+                        p0: tail.clone(),
+                        p1: tail.clone(),
+                        p2: tail.clone(),
+                        p3: e2(0.0, 0.0),
+                        role: None,
+                    });
+                    c = true;
+                }
+            });
+        }
+        Op::Fillet2d {
+            target,
+            radius,
+            corners,
+        } => {
+            c |= feature_combo(ui, "target", target, prior);
+            c |= one(ui, "radius", "[m]", radius, chk);
+            c |= corners_edit(ui, fid, corners, st);
+        }
+        Op::Chamfer2d {
+            target,
+            dist,
+            corners,
+        } => {
+            c |= feature_combo(ui, "target", target, prior);
+            c |= one(ui, "distance", "[m]", dist, chk);
+            c |= corners_edit(ui, fid, corners, st);
+        }
+        Op::Offset2d {
+            target,
+            delta,
+            join,
+        } => {
+            c |= feature_combo(ui, "target", target, prior);
+            c |= one(ui, "delta", "[m]", delta, chk);
+            c |= row(ui, "join", |ui| {
+                let mut ch = false;
+                for (val, lbl) in [
+                    (OffsetJoin::Round, "round"),
+                    (OffsetJoin::Miter, "miter"),
+                    (OffsetJoin::Bevel, "bevel"),
+                ] {
+                    ch |= ui.selectable_value(join, val, lbl).changed();
+                }
+                ch
+            });
         }
         Op::Circle { center, r } => {
             c |= exprs(ui, "center (x, z)", "[m]", center, chk);
@@ -1489,10 +1760,14 @@ fn op_form(
             profile,
             axis,
             center,
+            angle_deg,
+            start_deg,
         } => {
             c |= feature_combo(ui, "profile", profile, prior);
             c |= axis_combo(ui, "axis", axis, &[Axis::X, Axis::Y, Axis::Z]);
             c |= exprs(ui, "center (x, y, z)", "[m]", center, chk);
+            c |= one(ui, "angle (deg)", "[deg]", angle_deg, chk);
+            c |= one(ui, "start (deg)", "[deg]", start_deg, chk);
         }
         Op::Torus {
             center,
@@ -1598,6 +1873,13 @@ fn op_form(
                     });
                     c = true;
                 }
+                if ui.small_button("+ scale aniso").clicked() {
+                    steps.push(TStep::ScaleAniso {
+                        factors: [Expr::Num(1.0), Expr::Num(1.0), Expr::Num(1.0)],
+                        about: zero3(),
+                    });
+                    c = true;
+                }
             });
         }
         Op::Pattern { input, kind, n } => {
@@ -1655,6 +1937,24 @@ fn op_form(
             let minus_prior: Vec<(FeatureId, String)> =
                 prior.iter().filter(|(id, _)| id != a).cloned().collect();
             c |= id_list(ui, "minus", b, &minus_prior);
+        }
+        Op::Imprint { target, tool } => {
+            c |= feature_combo(ui, "target", target, prior);
+            let tool_prior: Vec<(FeatureId, String)> = prior
+                .iter()
+                .filter(|(id, _)| id != target)
+                .cloned()
+                .collect();
+            c |= feature_combo(ui, "tool", tool, &tool_prior);
+        }
+        Op::Split { target, tool } => {
+            c |= feature_combo(ui, "target", target, prior);
+            let tool_prior: Vec<(FeatureId, String)> = prior
+                .iter()
+                .filter(|(id, _)| id != target)
+                .cloned()
+                .collect();
+            c |= feature_combo(ui, "tool", tool, &tool_prior);
         }
         Op::Overlay {
             regions,
@@ -2061,6 +2361,10 @@ pub(crate) const GROUPS: [(&str, &[&str]); 5] = [
             "Ellipse",
             "Polygon",
             "Polygons",
+            "Contour",
+            "Fillet2d",
+            "Chamfer2d",
+            "Offset2d",
         ],
     ),
     (
@@ -2072,7 +2376,15 @@ pub(crate) const GROUPS: [(&str, &[&str]); 5] = [
     ),
     (
         "Combine",
-        &["Union", "Difference", "Intersect", "Transform", "Pattern"],
+        &[
+            "Union",
+            "Difference",
+            "Intersect",
+            "Imprint",
+            "Split",
+            "Transform",
+            "Pattern",
+        ],
     ),
     ("Regions", &["Overlay"]),
     ("Simulation", &["Pml", "Size", "Tag", "Cut", "Periodic"]),
@@ -2105,10 +2417,12 @@ fn round_clean(v: f64) -> f64 {
 /// Prerequisite explanation when `default_op` returns `None`.
 pub(crate) fn prerequisite_hint(kind: &str) -> &'static str {
     match kind {
-        "Union" | "Intersect" | "Difference" | "Loft" => {
+        "Union" | "Intersect" | "Difference" | "Imprint" | "Split" | "Loft" => {
             "Needs at least two earlier shapes — add another shape first"
         }
-        "Extrude" | "Revolve" | "Sweep" | "Sheet" => "Needs an earlier 2D profile feature first",
+        "Extrude" | "Revolve" | "Sweep" | "Sheet" | "Fillet2d" | "Chamfer2d" | "Offset2d" => {
+            "Needs an earlier 2D profile feature first"
+        }
         "Transform" | "Pattern" => "Needs an earlier shape feature to transform or repeat",
         _ => "Prerequisites for this feature are not met yet",
     }
@@ -2197,6 +2511,53 @@ pub(crate) fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>)
                 }
             }
         }
+        "Contour" => {
+            let (x0, x1, z0, z1) = if has_bounds {
+                (
+                    round_clean(cx - hx),
+                    round_clean(cx + hx),
+                    round_clean(cz - hz),
+                    round_clean(cz + hz),
+                )
+            } else {
+                (0.0, 1.0, 0.0, 1.0)
+            };
+            Op::Contour {
+                segs: vec![
+                    ContourSeg::line((x0, z0), (x1, z0)),
+                    ContourSeg::line((x1, z0), (x1, z1)),
+                    ContourSeg::line((x1, z1), (x0, z1)),
+                    ContourSeg::line((x0, z1), (x0, z0)),
+                ],
+            }
+        }
+        "Fillet2d" => Op::Fillet2d {
+            target: last?,
+            radius: Expr::Num(if has_bounds {
+                round_clean(0.1 * scale)
+            } else {
+                0.1
+            }),
+            corners: vec![],
+        },
+        "Chamfer2d" => Op::Chamfer2d {
+            target: last?,
+            dist: Expr::Num(if has_bounds {
+                round_clean(0.1 * scale)
+            } else {
+                0.1
+            }),
+            corners: vec![],
+        },
+        "Offset2d" => Op::Offset2d {
+            target: last?,
+            delta: Expr::Num(if has_bounds {
+                round_clean(0.05 * scale)
+            } else {
+                0.05
+            }),
+            join: OffsetJoin::Round,
+        },
         "Circle" => {
             if has_bounds {
                 Op::Circle {
@@ -2371,6 +2732,8 @@ pub(crate) fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>)
             profile: last?,
             axis: Axis::Z,
             center: zero3(),
+            angle_deg: Expr::Num(360.0),
+            start_deg: Expr::Num(0.0),
         },
         "Sweep" => Op::Sweep {
             profile: last?,
@@ -2407,6 +2770,14 @@ pub(crate) fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>)
         "Difference" => Op::Difference {
             a: before?,
             b: vec![last?],
+        },
+        "Imprint" => Op::Imprint {
+            target: before?,
+            tool: last?,
+        },
+        "Split" => Op::Split {
+            target: before?,
+            tool: last?,
         },
         "Transform" => Op::Transform {
             input: last?,
@@ -2516,6 +2887,10 @@ pub(crate) fn kind_glyph(kind: &str) -> &'static str {
         "Ellipse" => "⬭",
         "Polygon" => "⬠",
         "Polygons" => "⬡",
+        "Contour" => "⌒",
+        "Fillet2d" => "╭",
+        "Chamfer2d" => "⟋",
+        "Offset2d" => "◰",
         "Box" => "▣",
         "Cylinder" => "⛁",
         "Cone" => "▲",
@@ -2531,6 +2906,8 @@ pub(crate) fn kind_glyph(kind: &str) -> &'static str {
         "Union" => "∪",
         "Difference" => "−",
         "Intersect" => "∩",
+        "Imprint" => "⊡",
+        "Split" => "⊘",
         "Overlay" => "◫",
         "Pml" => "▧",
         "Size" => "◈",
@@ -2541,7 +2918,7 @@ pub(crate) fn kind_glyph(kind: &str) -> &'static str {
     }
 }
 
-/// Short glyph badge for an `Op` variant. Exhaustive across all 27 variants.
+/// Short glyph badge for an `Op` variant. Exhaustive across all 33 variants.
 pub(crate) fn op_glyph(op: &Op) -> &'static str {
     match op {
         Op::Rect { .. } => "▭",
@@ -2550,6 +2927,10 @@ pub(crate) fn op_glyph(op: &Op) -> &'static str {
         Op::Ellipse { .. } => "⬭",
         Op::Polygon { .. } => "⬠",
         Op::Polygons { .. } => "⬡",
+        Op::Contour { .. } => "⌒",
+        Op::Fillet2d { .. } => "╭",
+        Op::Chamfer2d { .. } => "⟋",
+        Op::Offset2d { .. } => "◰",
         Op::Box { .. } => "▣",
         Op::Cylinder { .. } => "⛁",
         Op::Cone { .. } => "▲",
@@ -2565,6 +2946,8 @@ pub(crate) fn op_glyph(op: &Op) -> &'static str {
         Op::Union { .. } => "∪",
         Op::Difference { .. } => "−",
         Op::Intersect { .. } => "∩",
+        Op::Imprint { .. } => "⊡",
+        Op::Split { .. } => "⊘",
         Op::Overlay { .. } => "◫",
         Op::Pml { .. } => "▤",
         Op::Cut { .. } => "✂",
@@ -2574,7 +2957,7 @@ pub(crate) fn op_glyph(op: &Op) -> &'static str {
     }
 }
 
-/// Concise human-readable summary for all 27 `Op` variants.
+/// Concise human-readable summary for all 33 `Op` variants.
 fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
     let v = |e: &Expr| e.source();
     let nm = |id: FeatureId| {
@@ -2639,6 +3022,39 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
                 )
             }
         }
+        Op::Contour { segs } => crate::fmt::plural(segs.len(), "segment"),
+        Op::Fillet2d {
+            target,
+            radius,
+            corners,
+        } => {
+            if corners.is_empty() {
+                format!("{} r {}", nm(*target), v(radius))
+            } else {
+                format!(
+                    "{} r {} ({} corners)",
+                    nm(*target),
+                    v(radius),
+                    corners.len()
+                )
+            }
+        }
+        Op::Chamfer2d {
+            target,
+            dist,
+            corners,
+        } => {
+            if corners.is_empty() {
+                format!("{} d {}", nm(*target), v(dist))
+            } else {
+                format!("{} d {} ({} corners)", nm(*target), v(dist), corners.len())
+            }
+        }
+        Op::Offset2d {
+            target,
+            delta,
+            join,
+        } => format!("{} Δ {} ({join:?})", nm(*target), v(delta)),
         Op::Box { min, max } => format!(
             "({}, {}, {}) to ({}, {}, {})",
             v(&min[0]),
@@ -2700,7 +3116,27 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
                 None => base,
             }
         }
-        Op::Revolve { profile, axis, .. } => format!("{} about {}", nm(*profile), axis.name()),
+        Op::Revolve {
+            profile,
+            axis,
+            angle_deg,
+            start_deg,
+            ..
+        } => {
+            if *angle_deg == Expr::Num(360.0) && *start_deg == Expr::Num(0.0) {
+                format!("{} about {}", nm(*profile), axis.name())
+            } else if *start_deg == Expr::Num(0.0) {
+                format!("{} about {} ({}°)", nm(*profile), axis.name(), v(angle_deg))
+            } else {
+                format!(
+                    "{} about {} ({}° from {}°)",
+                    nm(*profile),
+                    axis.name(),
+                    v(angle_deg),
+                    v(start_deg)
+                )
+            }
+        }
         Op::Sweep { profile, spine, .. } => {
             format!("{} along {} seg(s)", nm(*profile), spine.len())
         }
@@ -2727,6 +3163,7 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
                     TStep::Rotate { .. } => "rotate",
                     TStep::Mirror { .. } => "mirror",
                     TStep::Scale { .. } => "scale",
+                    TStep::ScaleAniso { .. } => "scale_aniso",
                 })
                 .collect();
             if step_names.is_empty() {
@@ -2771,6 +3208,8 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
                 )
             }
         }
+        Op::Imprint { target, tool } => format!("{} ⊞ {}", nm(*target), nm(*tool)),
+        Op::Split { target, tool } => format!("{} ÷ {}", nm(*target), nm(*tool)),
         Op::Overlay { regions, .. } => {
             if regions.is_empty() {
                 "0 regions".into()
@@ -3068,21 +3507,27 @@ pub(crate) fn kind_matches_search(kind: &str, query: &str) -> bool {
         "Ellipse" => "ellipse oval",
         "Polygon" => "polygon points vertices csv",
         "Polygons" => "polygon batch rings holes gds dxf svg",
+        "Contour" => "contour arc bezier spline curve path 2d",
+        "Fillet2d" => "fillet round corner blend arc 2d",
+        "Chamfer2d" => "chamfer bevel corner 2d",
+        "Offset2d" => "offset grow shrink miter round bevel 2d",
         "Box" => "box cuboid 3d",
         "Cylinder" => "cylinder tube pillar",
         "Cone" => "cone frustum taper",
         "Sphere" => "sphere ball",
         "Torus" => "torus ring donut",
         "Extrude" => "extrude sweep 3d",
-        "Revolve" => "revolve lathe",
+        "Revolve" => "revolve lathe partial angle sector",
         "Sweep" => "sweep spine path bishop 3d",
         "Loft" => "loft skin cross section interpolate",
         "Sheet" => "sheet film metal trench",
-        "Transform" => "transform translate rotate mirror scale move",
+        "Transform" => "transform translate rotate mirror scale anisotropic move",
         "Pattern" => "pattern array linear polar repeat",
         "Union" => "union boolean add join merge",
         "Difference" => "difference subtract cut boolean",
         "Intersect" => "intersect boolean common",
+        "Imprint" => "imprint baffle patch port non-destructive",
+        "Split" => "split partition slice conformal",
         "Overlay" => "overlay regions materials domains",
         "Pml" => "pml absorbing layer boundary",
         "Size" => "size mesh refinement",
@@ -3685,6 +4130,11 @@ pub fn show_with_ext(
                         Op::Union { .. }
                             | Op::Intersect { .. }
                             | Op::Difference { .. }
+                            | Op::Imprint { .. }
+                            | Op::Split { .. }
+                            | Op::Fillet2d { .. }
+                            | Op::Chamfer2d { .. }
+                            | Op::Offset2d { .. }
                             | Op::Transform { .. }
                             | Op::Pattern { .. }
                     ) && !f_suppressed
@@ -4578,5 +5028,65 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(kind_name(RegionKind::Material), "material");
         assert_eq!(kind_name(RegionKind::Hole), "hole");
+    }
+
+    #[test]
+    fn milestone4_ops_render_summaries_glyphs_and_nys() {
+        let mut m = Model::new_3d();
+        let c = m.contour(
+            "c",
+            vec![
+                ContourSeg::line((1.0, 0.0), (2.0, 0.0)),
+                ContourSeg::arc((2.0, 0.0), (2.0, 1.0), (2.0, 0.5), true),
+                ContourSeg::line((2.0, 1.0), (1.0, 1.0)),
+                ContourSeg::line((1.0, 1.0), (1.0, 0.0)),
+            ],
+        );
+        let f = m.fillet_2d("f", c, 0.05, &[2, 3]);
+        let ch = m.chamfer_2d("ch", f, 0.04, &[0]);
+        let off = m.offset_2d("off", ch, 0.02, OffsetJoin::Round);
+        let rev = m.revolve_sector("rev", Axis::Z, off, (0.0, 0.0, 0.0), 15.0, 90.0);
+        let plane_r = m.rect("plane_r", (0.0, 0.0), (3.0, 3.0));
+        let plane_s = m.sheet("plane_s", plane_r, 0.5);
+        let sp = m.split("sp", rev, plane_s);
+        let port_r = m.rect("port_r", (0.5, 0.2), (1.5, 0.8));
+        let port_s = m.sheet("port_s", port_r, 0.25);
+        let imp = m.imprint("imp", sp, port_s);
+        let sa = m.scale_aniso("sa", imp, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0));
+        m.overlay(&[("part", sa)]);
+
+        let mut st = State::default();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show(ui, &mut st, &mut m.list);
+        });
+        out.textures_delta.clear();
+        assert!(st.error().is_none(), "geomui error: {:?}", st.error());
+
+        let names: HashMap<FeatureId, String> = m
+            .list
+            .features
+            .iter()
+            .map(|ft| (ft.id, ft.name.clone()))
+            .collect();
+        for ft in &m.list.features {
+            assert!(!op_glyph(&ft.op).is_empty());
+            assert!(!summary(&ft.op, &names).is_empty());
+            let k = nyx_engine::geomdesc::kind_of(&ft.op);
+            assert!(!kind_glyph(k).is_empty());
+        }
+        let nys = feature_list_to_nys(&m.list);
+        for kw in [
+            "add_contour",
+            "add_fillet2d",
+            "add_chamfer2d",
+            "add_offset2d",
+            "add_revolve",
+            "add_split",
+            "add_imprint",
+            "ScaleAniso",
+        ] {
+            assert!(nys.contains(kw), "nys missing '{kw}':\n{nys}");
+        }
     }
 }

@@ -86,11 +86,13 @@ impl Evaluator {
         };
         if tier >= Tier::Complex {
             let mut cx = if let Some(ps) = &plc3_scene {
-                crate::plc3::build_prims3_with_taper(
+                crate::plc3::build_prims3_with_extras(
                     &ps.prims3,
                     &ps.prim_taper_rad,
                     &ps.regions,
                     &ps.sheets,
+                    &ps.imprints,
+                    &ps.generated_regions,
                     &[],
                     &ps.outward_pmls,
                     ps.naming,

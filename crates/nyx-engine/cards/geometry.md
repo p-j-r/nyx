@@ -2,6 +2,7 @@ Geometry is a feature list: shapes, then operations on them, then one overlay th
 
 - A 2D model is the x-z cross-section (x lateral, z up). add_rect takes the two corners {min:[x,z], max:[x,z]}; add_circle {center, r}; add_polygon {pts:[[x,z],...]}. list_operations gives every operation with its fields, defaults and a one-line description.
 - Features have names (give "name" or accept rect1, rect2). Later features refer to earlier ones by name: add_difference {a:"outer", b:["hole"]}, add_union {ids:[...]}, add_intersect {ids:[...]}.
+- 2D/3D CAD & positioning: `add_contour` (`Line`/`Arc`/`QuadBezier`/`CubicBezier`), `add_fillet2d`, `add_chamfer2d`, `add_offset2d`, partial/curved `add_revolve` (`angle_deg`, `start_deg`), `ScaleAniso`, `add_imprint`, `add_split`, `place_on`, `align`.
 - add_overlay is the root. regions are in painter order, each {name, input:<feature name>}; where regions overlap the later one wins. So list the big background first (a buried oxide, a cladding) and the core last. Regions named in the overlay are what materials are assigned to.
 - Parameters: set_param {name, value} defines a number or an expression other fields can use (width, 2*thickness). update_feature changes fields of a feature; remove_feature, rename_feature, suppress_feature.
 - Boundaries get names from the regions they separate ("BOX|Si", the interface), or from a feature edge (box.bottom). geometry_names lists them. A selector is also accepted anywhere a boundary is wanted: "outer & plane(x = 0)".

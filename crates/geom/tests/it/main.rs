@@ -9,6 +9,7 @@ mod adversarial_soundness;
 mod arc_fitting;
 mod arrangement;
 mod bvh;
+mod cad_primitives_v3;
 mod determinism;
 mod dllp_quadrics;
 mod fuzz_gds;

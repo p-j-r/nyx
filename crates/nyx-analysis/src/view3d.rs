@@ -12,7 +12,8 @@ use crate::figure::{
     bytes, clip, compute_cell_heatmap, draw_heatmap_footer, draw_marker_canvas, draw_ticks, draw_ticks_phys,
     draw_wrapped_legend, fit_aspect, format_z_scale_note, heatmap_footer_size, layout_legend, length_unit, mode_lines,
     si, validate_z_scale, CellHeatmap, Cmap, Figure, FigureFocus, FigureOptions, Frame, Kind, LegendSwatch, ModeNote,
-    OverlayKind, OverlayStyle, OverlayTag, MUTED_REGION_COLOR, NEUTRAL_CELL_COLOR, OUTLINE, PANEL_BG, SHEET_COLOR,
+    OverlayKind, OverlayStyle, OverlayTag, IMPRINT_COLOR, MUTED_REGION_COLOR, NEUTRAL_CELL_COLOR, OUTLINE, PANEL_BG,
+    SHEET_COLOR,
 };
 use crate::raster::{raster_field, raster_field_3d, text_width, ColouredTri, Tri3d};
 use femcore::fem_mixed::{
@@ -4093,7 +4094,7 @@ pub(crate) fn geometry_figure_3d(
         let f = &cx.faces[fi];
         let is_interior = f.first.is_some() && f.second.is_some();
         let hl_bnd = face_blab.get(fi).and_then(|x| *x).is_some_and(|id| style.boundary_colors.contains_key(&id));
-        let hl_sheet = f.is_sheet();
+        let hl_sheet = f.is_sheet() || (f.is_imprint() && f.first == f.second);
         let hl_dom = f.first.is_some_and(|r| style.domain_highlighted.contains(&region_dom[r as usize]))
             || f.second.is_some_and(|r| style.domain_highlighted.contains(&region_dom[r as usize]));
         is_interior && (hl_bnd || hl_sheet || hl_dom)
@@ -4117,6 +4118,12 @@ pub(crate) fn geometry_figure_3d(
                 return Some((MUTED_REGION_COLOR, 0.35));
             }
             return Some((SHEET_COLOR, 1.0));
+        }
+        if f.is_imprint() && f.first == f.second {
+            if matches!(o.overlay, OverlayKind::Bcs | OverlayKind::Ports) && !style.boundary_colors.is_empty() {
+                return Some((MUTED_REGION_COLOR, 0.35));
+            }
+            return Some((IMPRINT_COLOR, 1.0));
         }
         let d0 = f.first.map(|r| region_dom[r as usize]);
         let d1 = f.second.map(|r| region_dom[r as usize]);
@@ -4161,7 +4168,7 @@ pub(crate) fn geometry_figure_3d(
 
         // Collect straddling segments for clip-plane caps on non-sheet volume boundaries
         let f = &cx.faces[fi];
-        if f.is_sheet() {
+        if f.is_sheet() || (f.is_imprint() && f.first == f.second) {
             continue;
         }
         let e01 = norm3(sub3(pts[1], pts[0]));

@@ -11,6 +11,7 @@ mod api_docs;
 mod bench_pr1_regression;
 mod brillouin_e2e;
 mod brillouin_thermal_coupled;
+mod cad_primitives_v3;
 mod commandlist;
 mod convergence_extrapolate;
 mod convergence_sizes;

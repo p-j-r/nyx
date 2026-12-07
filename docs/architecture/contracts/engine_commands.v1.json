@@ -333,6 +333,218 @@
     "title": "Remove a model parameter"
   },
   {
+    "access": "edit",
+    "name": "place_on",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "align": {
+          "oneOf": [
+            {
+              "enum": [
+                "center",
+                "min",
+                "max",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "items": {
+                "enum": [
+                  "center",
+                  "min",
+                  "max",
+                  "none"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "object"
+            }
+          ]
+        },
+        "clearance": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "face": {
+          "enum": [
+            "xmin",
+            "xmax",
+            "ymin",
+            "ymax",
+            "zmin",
+            "zmax"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "on": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "on"
+      ],
+      "type": "object"
+    },
+    "title": "Place a feature onto a reference feature's face"
+  },
+  {
+    "access": "edit",
+    "name": "align",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "axes": {
+          "oneOf": [
+            {
+              "enum": [
+                "x",
+                "y",
+                "z",
+                "xy",
+                "xz",
+                "yz",
+                "xyz",
+                "all"
+              ],
+              "type": "string"
+            },
+            {
+              "items": {
+                "enum": [
+                  "x",
+                  "y",
+                  "z"
+                ],
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ]
+        },
+        "mode": {
+          "oneOf": [
+            {
+              "enum": [
+                "min",
+                "center",
+                "max"
+              ],
+              "type": "string"
+            },
+            {
+              "properties": {
+                "target": {
+                  "enum": [
+                    "min",
+                    "center",
+                    "max"
+                  ],
+                  "type": "string"
+                },
+                "to": {
+                  "enum": [
+                    "min",
+                    "center",
+                    "max"
+                  ],
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "offset": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "maxItems": 3,
+              "minItems": 2,
+              "type": "array"
+            }
+          ]
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "to": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "to"
+      ],
+      "type": "object"
+    },
+    "title": "Align a feature's bounding box to another feature"
+  },
+  {
     "access": "read",
     "name": "geometry_names",
     "schema": {
@@ -5399,6 +5611,183 @@
   },
   {
     "access": "edit",
+    "name": "add_contour",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "segs": {
+          "items": {
+            "maxProperties": 1,
+            "minProperties": 1,
+            "type": "object"
+          },
+          "minItems": 1,
+          "title": "ordered 2D contour segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
+          "type": "array"
+        }
+      },
+      "required": [
+        "segs"
+      ],
+      "type": "object"
+    },
+    "title": "Contour"
+  },
+  {
+    "access": "edit",
+    "name": "add_fillet2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "corners": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "0-based corner indices to fillet (empty: all corners)",
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "radius": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "fillet arc radius in metres (> 0)"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "radius"
+      ],
+      "type": "object"
+    },
+    "title": "2D fillet"
+  },
+  {
+    "access": "edit",
+    "name": "add_chamfer2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "corners": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "0-based corner indices to chamfer (empty: all corners)",
+          "type": "array"
+        },
+        "dist": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "chamfer setback distance in metres (> 0)"
+        },
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "dist"
+      ],
+      "type": "object"
+    },
+    "title": "2D chamfer"
+  },
+  {
+    "access": "edit",
+    "name": "add_offset2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "delta": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "signed offset distance in metres (> 0 outward, < 0 inward)"
+        },
+        "join": {
+          "default": "Round",
+          "enum": [
+            "Miter",
+            "Round",
+            "Bevel",
+            "miter",
+            "round",
+            "bevel"
+          ],
+          "title": "corner join style: `Miter`, `Round` (default), or `Bevel`"
+        },
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "delta"
+      ],
+      "type": "object"
+    },
+    "title": "2D offset"
+  },
+  {
+    "access": "edit",
     "name": "add_box",
     "schema": {
       "additionalProperties": false,
@@ -5642,6 +6031,18 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "angle_deg": {
+          "default": 360.0,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "sweep angle in degrees (0 < |angle_deg| <= 360, default 360)"
+        },
         "axis": {
           "default": "Z",
           "enum": [
@@ -5680,6 +6081,18 @@
             }
           ],
           "title": "the 2D profile feature"
+        },
+        "start_deg": {
+          "default": 0.0,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "starting azimuth angle in degrees (default 0)"
         }
       },
       "required": [
@@ -6098,7 +6511,7 @@
             "minProperties": 1,
             "type": "object"
           },
-          "title": "list of steps in the serde form of TStep",
+          "title": "list of steps in the serde form of TStep (including Translate, Rotate, Mirror, Scale, ScaleAniso)",
           "type": "array"
         }
       },
@@ -6261,6 +6674,86 @@
       "type": "object"
     },
     "title": "Intersection"
+  },
+  {
+    "access": "edit",
+    "name": "add_imprint",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the target feature to imprint onto"
+        },
+        "tool": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the tool curve, sheet, or solid feature"
+        }
+      },
+      "required": [
+        "target",
+        "tool"
+      ],
+      "type": "object"
+    },
+    "title": "Imprint"
+  },
+  {
+    "access": "edit",
+    "name": "add_split",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the feature to partition"
+        },
+        "tool": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the cutting curve, sheet, or solid feature"
+        }
+      },
+      "required": [
+        "target",
+        "tool"
+      ],
+      "type": "object"
+    },
+    "title": "Split"
   },
   {
     "access": "edit",

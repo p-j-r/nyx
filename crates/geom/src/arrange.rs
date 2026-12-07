@@ -77,6 +77,8 @@ struct KEdge {
     right: Option<usize>,
     owners: Vec<Owner>,
     sheets: Vec<usize>,
+    imprints: Vec<usize>,
+    split_wire_for: Option<usize>,
 }
 
 const LINE_THETA_STEP: f64 = 1e-4;
@@ -1246,11 +1248,46 @@ pub fn arrange_with(
                 }
             }
         }
+        let mut matched_imprints = Vec::new();
+        if scene.dim == 2 && !scene.imprints.is_empty() {
+            let owns_prim = |pi: usize| s.owners.iter().any(|o| o.prim as usize == pi);
+            let owns_wire = s.owners.iter().any(|o| is_open_wire[o.prim as usize]);
+            for (ii, imp) in scene.imprints.iter().enumerate() {
+                let closed_bnd =
+                    imp.tool.eval(&|i| !is_open_wire[i] && bl[i]) != imp.tool.eval(&|i| !is_open_wire[i] && br[i]);
+                let wire_hit = owns_wire && {
+                    let wire_true = imp.tool.eval(&|i| if is_open_wire[i] { owns_prim(i) } else { bl[i] || br[i] });
+                    let wire_false = imp.tool.eval(&|i| if is_open_wire[i] { false } else { bl[i] || br[i] });
+                    wire_true && !wire_false
+                };
+                let on_target =
+                    imp.target.eval(&|i| !is_open_wire[i] && bl[i]) || imp.target.eval(&|i| !is_open_wire[i] && br[i]);
+                if (closed_bnd || wire_hit) && on_target && (left.is_some() || right.is_some()) {
+                    matched_imprints.push(ii);
+                }
+            }
+        }
+        let split_wire_for = if scene.dim == 2 && !scene.split_wires.is_empty() && left == right {
+            left.and_then(|reg_idx| {
+                let owns_prim = |pi: usize| s.owners.iter().any(|o| o.prim as usize == pi);
+                scene
+                    .split_wires
+                    .iter()
+                    .find(|(sr, wire_prims)| *sr == reg_idx && wire_prims.iter().any(|&wp| owns_prim(wp)))
+                    .map(|_| reg_idx)
+            })
+        } else {
+            None
+        };
         for &p in &cands {
             bl[p] = false;
             br[p] = false;
         }
-        if left != right || (!matched_sheets.is_empty() && (left.is_some() || right.is_some())) {
+        if left != right
+            || (!matched_sheets.is_empty() && (left.is_some() || right.is_some()))
+            || (!matched_imprints.is_empty() && (left.is_some() || right.is_some()))
+            || split_wire_for.is_some()
+        {
             kept.push(KEdge {
                 cid: s.cid,
                 t0: s.t0,
@@ -1261,6 +1298,8 @@ pub fn arrange_with(
                 right,
                 owners: s.owners,
                 sheets: matched_sheets,
+                imprints: matched_imprints,
+                split_wire_for,
             });
         }
     }
@@ -1310,6 +1349,8 @@ pub fn arrange_with(
             && a.left == b.left
             && a.right == b.right
             && a.sheets == b.sheets
+            && a.imprints == b.imprints
+            && a.split_wire_for == b.split_wire_for
             && consecutive
             && okeys[x] == okeys[y]
         {
@@ -1380,7 +1421,7 @@ fn finish(
     let mut ord: Vec<usize> = (0..kept.len()).collect();
     ord.sort_by(|&a, &b| keys[a].cmp(&keys[b]).then(a.cmp(&b)));
     let mut slots: Vec<Option<KEdge>> = kept.drain(..).map(Some).collect();
-    let kept: Vec<KEdge> = ord.iter().map(|&i| slots[i].take().unwrap()).collect();
+    let mut kept: Vec<KEdge> = ord.iter().map(|&i| slots[i].take().unwrap()).collect();
 
     // vertices in order of first appearance
     let mut vmap: BTreeMap<u32, u32> = BTreeMap::new();
@@ -1650,7 +1691,102 @@ fn finish(
         }
     }
 
-    // regions that exist: all declared ones, and generated (Pml) ones only when they have area
+    // Expand any region cut into >= 2 bounded sub-cells by 2D open-wire Op::Split
+    let mut sreg = sreg.to_vec();
+    let mut sreg_scene_index: Vec<usize> = (0..sreg.len()).collect();
+    let mut split_generated: BTreeSet<usize> = BTreeSet::new();
+    if !scene.split_wires.is_empty() {
+        let mut cyc_boxes: Vec<Aabb> = Vec::with_capacity(cycles.len());
+        for c in &cycles {
+            let mut bb = Aabb::EMPTY;
+            for &(e, _) in &c.edges {
+                let k = &kept[e as usize];
+                bb = bb.union(&curves[k.cid as usize].bbox(k.t0, k.t1));
+            }
+            cyc_boxes.push(bb);
+        }
+        let split_regs: Vec<usize> = scene.split_wires.iter().map(|(r, _)| *r).collect();
+        for r_orig in split_regs {
+            let mut pos_cycs: Vec<usize> =
+                (0..cycles.len()).filter(|&ci| cycles[ci].region == r_orig && cycles[ci].area > 0.0).collect();
+            if pos_cycs.len() < 2 {
+                continue;
+            }
+            pos_cycs.sort_by(|&a, &b| {
+                let ba = &cyc_boxes[a];
+                let bb = &cyc_boxes[b];
+                ba.lo[0]
+                    .total_cmp(&bb.lo[0])
+                    .then(ba.lo[1].total_cmp(&bb.lo[1]))
+                    .then(ba.hi[0].total_cmp(&bb.hi[0]))
+                    .then(ba.hi[1].total_cmp(&bb.hi[1]))
+            });
+            let orig_reg = sreg[r_orig].clone();
+            let mut sub_reg_ids = Vec::with_capacity(pos_cycs.len());
+            for k in 0..pos_cycs.len() {
+                let mut sub = orig_reg.clone();
+                sub.name = format!("{}_{k}", orig_reg.name);
+                if k == 0 {
+                    sreg[r_orig] = sub;
+                    sub_reg_ids.push(r_orig);
+                    split_generated.insert(r_orig);
+                } else {
+                    let nid = sreg.len();
+                    sreg.push(sub);
+                    sreg_scene_index.push(r_orig);
+                    sub_reg_ids.push(nid);
+                    split_generated.insert(nid);
+                }
+            }
+            let mut cyc_assign = BTreeMap::new();
+            for (k, &ci) in pos_cycs.iter().enumerate() {
+                cyc_assign.insert(ci, sub_reg_ids[k]);
+            }
+            // Attach any negative hole cycle of `r_orig` to its enclosing positive split piece.
+            for hi in 0..cycles.len() {
+                if cycles[hi].region != r_orig || cycles[hi].area >= 0.0 {
+                    continue;
+                }
+                let hb = &cyc_boxes[hi];
+                let mut cands: Vec<usize> = pos_cycs
+                    .iter()
+                    .copied()
+                    .filter(|&pi| {
+                        let pb = &cyc_boxes[pi];
+                        pb.overlaps(hb)
+                            && pb.lo[0] <= hb.lo[0] + tol
+                            && pb.lo[1] <= hb.lo[1] + tol
+                            && pb.hi[0] >= hb.hi[0] - tol
+                            && pb.hi[1] >= hb.hi[1] - tol
+                    })
+                    .collect();
+                cands.sort_by(|&a, &b| cycles[a].area.total_cmp(&cycles[b].area));
+                if let Some(&pi) = cands.first() {
+                    cyc_assign.insert(hi, cyc_assign[&pi]);
+                }
+            }
+            for (ci, sub_r) in cyc_assign {
+                cycles[ci].region = sub_r;
+                for &(e, fwd) in &cycles[ci].edges {
+                    if fwd {
+                        kept[e as usize].left = Some(sub_r);
+                    } else {
+                        kept[e as usize].right = Some(sub_r);
+                    }
+                }
+            }
+        }
+    }
+
+    for k in &kept {
+        if k.split_wire_for.is_some() && k.left == k.right {
+            return Err(GeomError(
+                "Split wire is invalid: an unclosed wire ends inside the region without partitioning it".into(),
+            ));
+        }
+    }
+
+    // regions that exist: all declared ones, and generated (Pml / Split) ones only when they have area
     let nreg = sreg.len();
     let mut has_loop = vec![false; nreg];
     for c in &cycles {
@@ -1660,7 +1796,7 @@ fn finish(
     let mut fin: Vec<Option<u32>> = vec![None; nreg];
     let mut regions: Vec<Region> = vec![];
     for (i, r) in sreg.iter().enumerate() {
-        let generated = r.pml.is_some();
+        let generated = r.pml.is_some() || scene.generated_regions.contains(&i) || split_generated.contains(&i);
         if matches!(r.kind, RegionKind::Hole | RegionKind::Void) {
             continue;
         }
@@ -1676,7 +1812,7 @@ fn finish(
             kind: r.kind,
             feature: r.feature,
             pinned_id: r.pinned_id,
-            scene_index: i,
+            scene_index: sreg_scene_index[i],
             measure: 0.0,
             bbox: Aabb::EMPTY,
             loops: vec![],
@@ -1716,13 +1852,19 @@ fn finish(
             let sh = &scene.sheets[shi];
             prov.push(Prov { feature: sh.feature, instance: sh.name.clone(), role: "sheet".to_string() });
         }
+        for &ii in &k.imprints {
+            let imp = &scene.imprints[ii];
+            prov.push(Prov { feature: imp.feature, instance: imp.name.clone(), role: "imprint".to_string() });
+        }
         prov.sort();
         prov.dedup();
         let (left, right) = (k.left.and_then(|r| fin[r]), k.right.and_then(|r| fin[r]));
-        // auto-name: 2D sheets use the sheet feature name; interfaces between two regions are `A|B` (sorted);
-        // boundaries use the first origin on the region's side
+        // auto-name: 2D sheets use the sheet feature name; internal imprints use imprint feature name;
+        // interfaces between two regions are `A|B` (sorted); boundaries use the first origin on the region's side
         let name = if let Some(&shi) = k.sheets.last() {
             scene.sheets[shi].name.clone()
+        } else if left == right && left.is_some() && !k.imprints.is_empty() {
+            scene.imprints[k.imprints[0]].name.clone()
         } else {
             match (left, right) {
                 (Some(a), Some(b)) => {
@@ -1782,7 +1924,9 @@ fn finish(
 
     if scene.naming == NameScheme::Numbered {
         let mut count = vec![0usize; regions.len()];
-        for ed in edges.iter_mut().filter(|e| !e.is_sheet() && (e.left.is_none() || e.right.is_none())) {
+        for ed in edges.iter_mut().filter(|e| {
+            !e.is_sheet() && !(e.is_imprint() && e.left == e.right) && (e.left.is_none() || e.right.is_none())
+        }) {
             let r = ed.left.or(ed.right).unwrap() as usize;
             count[r] += 1;
             ed.name = format!("{}.{}", regions[r].name, count[r]);
@@ -1836,12 +1980,23 @@ fn finish(
         }
         let r = cx.loops[li].region;
         let hole_box = cx.bvh.loops.item_boxes[li];
+        let same_edge_loop = |o: usize| -> bool {
+            if cx.loops[o].edges.len() != cx.loops[li].edges.len() {
+                return false;
+            }
+            let mut a: Vec<u32> = cx.loops[o].edges.iter().map(|&(e, _)| e).collect();
+            let mut b: Vec<u32> = cx.loops[li].edges.iter().map(|&(e, _)| e).collect();
+            a.sort_unstable();
+            b.sort_unstable();
+            a == b
+        };
         let mut cands: Vec<usize> = Vec::new();
         if cx.regions[r as usize].loops.len() >= 32 {
             cx.bvh.loops.query_box(&hole_box, tol, |o| {
                 let o = o as usize;
                 if cx.loops[o].region == r
                     && cx.loops[o].area > 0.0
+                    && !same_edge_loop(o)
                     && boxes[o].overlaps(&boxes[li])
                     && boxes[o].lo[0] <= boxes[li].lo[0] + tol
                     && boxes[o].lo[1] <= boxes[li].lo[1] + tol
@@ -1856,6 +2011,7 @@ fn finish(
             for &x in &cx.regions[r as usize].loops {
                 let o = x as usize;
                 if cx.loops[o].area > 0.0
+                    && !same_edge_loop(o)
                     && boxes[o].overlaps(&boxes[li])
                     && boxes[o].lo[0] <= boxes[li].lo[0] + tol
                     && boxes[o].lo[1] <= boxes[li].lo[1] + tol
@@ -1886,36 +2042,48 @@ fn finish(
 /// Uses Shewchuk exact `orient2d` for lines, exact quadratic root solving over y-monotone sub-arcs for circles/ellipses,
 /// and exact y-monotone root solving for quadratic/cubic Bézier curves.
 pub(crate) fn edge_crosses_ray_x(ed: &Edge, curves: &[Curve], _fwd: bool, p: V2) -> bool {
-    let c = &curves[ed.curve as usize];
-    match *c {
+    curve_winding_x(&curves[ed.curve as usize], ed.t0, ed.t1, p).abs() % 2 == 1
+}
+
+/// Signed crossing multiplicity of horizontal ray `[p[0], +inf) x {p[1]}` across canonical curve `t0 -> t1`
+/// (`+1` per upward crossing at `x > p[0]`, `-1` per downward crossing at `x > p[0]`).
+pub(crate) fn curve_winding_x(curve: &Curve, t0: f64, t1: f64, p: V2) -> i32 {
+    match *curve {
         Curve::Line { .. } => {
-            let (p0, p1) = (c.eval(ed.t0), c.eval(ed.t1));
+            let (p0, p1) = (curve.eval(t0), curve.eval(t1));
             if (p0[1] > p[1]) != (p1[1] > p[1]) {
                 let (pa, pb) = if p0[1] <= p1[1] { (p0, p1) } else { (p1, p0) };
-                orient2d(pa, pb, p) > 0.0
+                if orient2d(pa, pb, p) > 0.0 {
+                    if p1[1] > p0[1] {
+                        1
+                    } else {
+                        -1
+                    }
+                } else {
+                    0
+                }
             } else {
-                false
+                0
             }
         }
-        Curve::Circle { .. } | Curve::Ellipse { .. } => ellipse_arc_crosses_ray_x(ed, c, p),
-        Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. } => bezier_arc_crosses_ray_x(ed, c, p),
+        Curve::Circle { .. } | Curve::Ellipse { .. } => ellipse_arc_winding_x(t0, t1, curve, p),
+        Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. } => bezier_arc_winding_x(t0, t1, curve, p),
     }
 }
 
-/// Exact quadratic horizontal ray-crossing test on an elliptical/circular arc `[t0, t1]` partitioned at vertical extrema.
-fn ellipse_arc_crosses_ray_x(ed: &Edge, curve: &Curve, p: V2) -> bool {
+/// Signed horizontal ray-crossing count on an elliptical/circular arc `[t0, t1]` partitioned at vertical extrema.
+fn ellipse_arc_winding_x(t0: f64, t1: f64, curve: &Curve, p: V2) -> i32 {
     let (cc, rx, ry, phi) = match *curve {
         Curve::Circle { c, r } => (c, r, r, 0.0),
         Curve::Ellipse { c, a, b, phi } => (c, a, b, phi),
-        _ => return false,
+        _ => return 0,
     };
-    let (t0, t1) = (ed.t0, ed.t1);
     let (sphi, cphi) = phi.sin_cos();
     let ay = rx * sphi;
     let by = ry * cphi;
     let ry_ext_sq = ay * ay + by * by;
     if ry_ext_sq <= 0.0 {
-        return false;
+        return 0;
     }
     let ty = by.atan2(ay);
     let dy = p[1] - cc[1];
@@ -1943,10 +2111,10 @@ fn ellipse_arc_crosses_ray_x(ed: &Edge, curve: &Curve, p: V2) -> bool {
 
     let shift_x = sphi * cphi * (rx * rx - ry * ry) * dy / ry_ext_sq;
     let disc_scale = rx * ry / ry_ext_sq;
-    let mut inside = false;
+    let mut w = 0i32;
     let mut prev_y = curve.eval(cuts[0])[1];
-    for w in cuts[..n].windows(2) {
-        let (ta, tb) = (w[0], w[1]);
+    for c in cuts[..n].windows(2) {
+        let (ta, tb) = (c[0], c[1]);
         let next_y = curve.eval(tb)[1];
         if ta < tb && (prev_y > p[1]) != (next_y > p[1]) {
             let mid_sin = (0.5 * (ta + tb) - ty).sin();
@@ -1954,19 +2122,19 @@ fn ellipse_arc_crosses_ray_x(ed: &Edge, curve: &Curve, p: V2) -> bool {
             let dx = sgn * disc_scale * (ry_ext_sq - dy * dy).max(0.0).sqrt();
             let x_hit = cc[0] + shift_x + dx;
             if p[0] < x_hit {
-                inside = !inside;
+                w += if next_y > prev_y { 1 } else { -1 };
             }
         }
         prev_y = next_y;
     }
-    inside
+    w
 }
 
-/// Exact horizontal ray-crossing test on a quadratic or cubic Bézier sub-arc `[t0, t1]` partitioned at vertical extrema `y'(t) = 0`.
-fn bezier_arc_crosses_ray_x(ed: &Edge, curve: &Curve, p: V2) -> bool {
-    let (lo, hi) = (ed.t0.min(ed.t1), ed.t0.max(ed.t1));
+/// Signed horizontal ray-crossing count on a quadratic or cubic Bézier sub-arc `[t0, t1]` partitioned at vertical extrema `y'(t) = 0`.
+fn bezier_arc_winding_x(t0: f64, t1: f64, curve: &Curve, p: V2) -> i32 {
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
     if hi <= lo {
-        return false;
+        return 0;
     }
     let mut cuts = [lo, 0.0, 0.0, hi];
     let mut n = 1usize;
@@ -2016,16 +2184,16 @@ fn bezier_arc_crosses_ray_x(ed: &Edge, curve: &Curve, p: V2) -> bool {
                 }
             }
         }
-        _ => return false,
+        _ => return 0,
     }
     cuts[n] = hi;
     n += 1;
     cuts[..n].sort_by(f64::total_cmp);
 
-    let mut inside = false;
+    let mut w = 0i32;
     let mut prev = curve.eval(cuts[0]);
-    for w in cuts[..n].windows(2) {
-        let (ta, tb) = (w[0], w[1]);
+    for c in cuts[..n].windows(2) {
+        let (ta, tb) = (c[0], c[1]);
         let next = curve.eval(tb);
         if ta < tb && (prev[1] > p[1]) != (next[1] > p[1]) {
             // Safeguarded Newton-bisection on monotone y(t) - p[1] = 0 over [ta, tb]
@@ -2051,12 +2219,13 @@ fn bezier_arc_crosses_ray_x(ed: &Edge, curve: &Curve, p: V2) -> bool {
             }
             let p_hit = curve.eval(t);
             if p[0] < p_hit[0] {
-                inside = !inside;
+                let dir = if next[1] > prev[1] { 1 } else { -1 };
+                w += if t1 >= t0 { dir } else { -dir };
             }
         }
         prev = next;
     }
-    inside
+    w
 }
 
 /// Even-odd test of `p` against a loop (used to decide which outer loop a hole belongs to and for `locate`).
@@ -2068,6 +2237,1006 @@ pub(crate) fn point_in_loop(l: &Loop, edges: &[Edge], curves: &[Curve], p: V2) -
         }
     }
     inside
+}
+
+/// Evaluates an exact 2D offset of `shape` by signed `delta` (`> 0` outward, `< 0` inward) using `join`,
+/// trimming all self-intersections via planar arrangement + winding-number classification (`W > 0`).
+/// Returns `(outer_shapes, hole_shapes)` where holes are oriented CCW as positive shapes to subtract.
+pub(crate) fn eval_offset_2d(
+    op_name: &str,
+    shape: &LShape,
+    delta: f64,
+    join: crate::model::OffsetJoin,
+) -> GeomResult<(Vec<LShape>, Vec<LShape>)> {
+    use crate::model::OffsetJoin;
+
+    if !delta.is_finite() {
+        return Err(GeomError(format!("Offset2d '{}' delta must be a finite number", op_name)));
+    }
+    let in_segs: Vec<DSeg> = shape.local_segs().into_iter().map(|(geom, role)| DSeg { geom, role }).collect();
+    let in_bb = dsegs_bbox(&in_segs);
+    let in_diag = in_bb.diagonal();
+    if in_diag <= 0.0 || !in_diag.is_finite() {
+        return Err(GeomError(format!("Offset2d '{}' input collapsed to degenerate", op_name)));
+    }
+    let min_floor = (2e-9 * in_diag).max(1e-14);
+    if delta == 0.0 {
+        return Ok((vec![shape.clone()], vec![]));
+    }
+
+    // Exact analytic canonical fast paths
+    match shape {
+        LShape::Circle { c, r } => {
+            let rn = r + delta;
+            if !rn.is_finite() || rn <= min_floor {
+                return Err(GeomError(format!(
+                    "Offset2d '{}' collapsed to degenerate circle (radius {rn:.3e})",
+                    op_name
+                )));
+            }
+            return Ok((vec![LShape::Circle { c: *c, r: rn }], vec![]));
+        }
+        LShape::Rect { lo, hi } => {
+            if delta < 0.0 {
+                let w = (hi[0] - lo[0]) + 2.0 * delta;
+                let h = (hi[1] - lo[1]) + 2.0 * delta;
+                if w <= min_floor || h <= min_floor {
+                    return Err(GeomError(format!("Offset2d '{}' collapsed to degenerate rectangle", op_name)));
+                }
+                return Ok((
+                    vec![LShape::Rect { lo: [lo[0] - delta, lo[1] - delta], hi: [hi[0] + delta, hi[1] + delta] }],
+                    vec![],
+                ));
+            }
+            let nlo = [lo[0] - delta, lo[1] - delta];
+            let nhi = [hi[0] + delta, hi[1] + delta];
+            return match join {
+                OffsetJoin::Round => Ok((vec![LShape::Rounded { lo: nlo, hi: nhi, r: delta }], vec![])),
+                OffsetJoin::Miter => Ok((vec![LShape::Rect { lo: nlo, hi: nhi }], vec![])),
+                OffsetJoin::Bevel => {
+                    let segs = vec![
+                        DSeg { geom: DGeom::Line { p0: [lo[0], nlo[1]], p1: [hi[0], nlo[1]] }, role: "bottom".into() },
+                        DSeg { geom: DGeom::Line { p0: [hi[0], nlo[1]], p1: [nhi[0], lo[1]] }, role: "bevel_1".into() },
+                        DSeg { geom: DGeom::Line { p0: [nhi[0], lo[1]], p1: [nhi[0], hi[1]] }, role: "right".into() },
+                        DSeg { geom: DGeom::Line { p0: [nhi[0], hi[1]], p1: [hi[0], nhi[1]] }, role: "bevel_2".into() },
+                        DSeg { geom: DGeom::Line { p0: [hi[0], nhi[1]], p1: [lo[0], nhi[1]] }, role: "top".into() },
+                        DSeg { geom: DGeom::Line { p0: [lo[0], nhi[1]], p1: [nlo[0], hi[1]] }, role: "bevel_3".into() },
+                        DSeg { geom: DGeom::Line { p0: [nlo[0], hi[1]], p1: [nlo[0], lo[1]] }, role: "left".into() },
+                        DSeg { geom: DGeom::Line { p0: [nlo[0], lo[1]], p1: [lo[0], nlo[1]] }, role: "bevel_0".into() },
+                    ];
+                    Ok((vec![LShape::Contour { segs }], vec![]))
+                }
+            };
+        }
+        LShape::Rounded { lo, hi, r } => {
+            let rn = r + delta;
+            let w = (hi[0] - lo[0]) + 2.0 * delta;
+            let h = (hi[1] - lo[1]) + 2.0 * delta;
+            if w <= min_floor || h <= min_floor {
+                return Err(GeomError(format!("Offset2d '{}' collapsed to degenerate rounded rect", op_name)));
+            }
+            if rn > min_floor {
+                let nlo = [lo[0] - delta, lo[1] - delta];
+                let nhi = [hi[0] + delta, hi[1] + delta];
+                return Ok((vec![LShape::Rounded { lo: nlo, hi: nhi, r: rn }], vec![]));
+            }
+            // Inward offset exceeds corner radius: falls through to general trimmer
+        }
+        _ => {}
+    }
+
+    let ccw_segs = validate_and_orient_contour(in_segs, op_name)?;
+    let out_diag = (in_diag + 2.0 * delta.abs()).max(1e-6);
+    let seg_min = 1e-11 * out_diag;
+
+    // Emit raw offset spans per input segment, preserving endpoints & tangents for corner joins.
+    struct Span {
+        t_start: V2,
+        t_end: V2,
+        v_end: V2,
+        q_start: V2,
+        q_end: V2,
+        pieces: Vec<DSeg>,
+    }
+    let n_out = |t: V2| [t[1], -t[0]];
+    let mut spans: Vec<Span> = Vec::with_capacity(ccw_segs.len());
+    for s in &ccw_segs {
+        let (v0, v1) = s.geom.endpoints();
+        let t0 = s.geom.unit_tangent_u(0.0);
+        let t1 = s.geom.unit_tangent_u(1.0);
+        let q0 = add2(v0, mul2(n_out(t0), delta));
+        let q1 = add2(v1, mul2(n_out(t1), delta));
+        let mut pieces = Vec::new();
+        match s.geom {
+            DGeom::Line { .. } => {
+                if dist2(q0, q1) > seg_min {
+                    pieces.push(DSeg { geom: DGeom::Line { p0: q0, p1: q1 }, role: s.role.clone() });
+                }
+            }
+            DGeom::Arc { c, r, a0, sweep } => {
+                let r_off = if sweep >= 0.0 { r + delta } else { r - delta };
+                if r_off > min_floor {
+                    pieces.push(DSeg { geom: DGeom::Arc { c, r: r_off, a0, sweep }, role: s.role.clone() });
+                }
+            }
+            DGeom::Ell { .. } | DGeom::QuadBezier { .. } | DGeom::CubicBezier { .. } => {
+                let (cv, a, b) = s.geom.curve_range();
+                let n_sub = if matches!(s.geom, DGeom::Ell { .. }) { 64usize } else { 32usize };
+                let off_pt = |u: f64| -> (V2, V2) {
+                    let t = a + (b - a) * u;
+                    let p = cv.eval(t);
+                    let tan = cv.tangent(t);
+                    (add2(p, mul2(n_out(tan), delta)), tan)
+                };
+                let (mut prev_p, mut prev_t) = off_pt(0.0);
+                for k in 1..=n_sub {
+                    let u = (k as f64) / (n_sub as f64);
+                    let (cur_p, cur_t) = if k == n_sub { (q1, t1) } else { off_pt(u) };
+                    let chord = sub2(cur_p, prev_p);
+                    let cl = norm2(chord);
+                    if cl > seg_min {
+                        // Use curvature-accurate cubic Hermite when offset tangent aligns with chord (away from cusp),
+                        // otherwise clean straight segment near caustics/swallowtails.
+                        let cos_d = dot2(prev_t, cur_t).clamp(-1.0, 1.0);
+                        let forward_ok = dot2(chord, prev_t) > 0.25 * cl && dot2(chord, cur_t) > 0.25 * cl;
+                        if forward_ok && cos_d > 0.5 {
+                            let half_cos = (0.5 * (1.0 + cos_d)).max(1e-6).sqrt();
+                            let h = (2.0 / 3.0) * (0.5 * cl) / half_cos;
+                            let cp1 = add2(prev_p, mul2(prev_t, h));
+                            let cp2 = sub2(cur_p, mul2(cur_t, h));
+                            pieces.push(DSeg {
+                                geom: DGeom::CubicBezier { p0: prev_p, p1: cp1, p2: cp2, p3: cur_p },
+                                role: s.role.clone(),
+                            });
+                        } else {
+                            pieces.push(DSeg { geom: DGeom::Line { p0: prev_p, p1: cur_p }, role: s.role.clone() });
+                        }
+                        prev_p = cur_p;
+                        prev_t = cur_t;
+                    }
+                }
+            }
+        }
+        spans.push(Span { t_start: t0, t_end: t1, v_end: v1, q_start: q0, q_end: q1, pieces });
+    }
+
+    // Assemble raw closed chain with Round / Miter / Bevel joins (or bridges across collapsed arcs / folds).
+    let mut raw: Vec<DSeg> = Vec::new();
+    let ns = spans.len();
+    for i in 0..ns {
+        raw.extend(spans[i].pieces.iter().cloned());
+        if ns == 1 && matches!(ccw_segs[0].geom, DGeom::Ell { .. }) {
+            // Single closed smooth curve already wraps seamlessly
+            let p_last = raw.last().map(|s| s.geom.endpoints().1).unwrap_or(spans[0].q_end);
+            let p_first = raw.first().map(|s| s.geom.endpoints().0).unwrap_or(spans[0].q_start);
+            if dist2(p_last, p_first) > seg_min {
+                raw.push(DSeg { geom: DGeom::Line { p0: p_last, p1: p_first }, role: "join".into() });
+            }
+            continue;
+        }
+        let j = (i + 1) % ns;
+        let q0 = spans[i].q_end;
+        let q1 = spans[j].q_start;
+        if dist2(q0, q1) <= seg_min {
+            continue;
+        }
+        let t0 = spans[i].t_end;
+        let t1 = spans[j].t_start;
+        let vertex = spans[i].v_end;
+        let turn_cross = cross2(t0, t1);
+        let turn_dot = dot2(t0, t1).clamp(-1.0, 1.0);
+        let turn_ang = turn_cross.atan2(turn_dot);
+        let expanding = delta * turn_cross > 1e-10;
+        if expanding {
+            match join {
+                OffsetJoin::Round => {
+                    let a0 = (q0[1] - vertex[1]).atan2(q0[0] - vertex[0]);
+                    let r_arc = delta.abs();
+                    if r_arc * turn_ang.abs() > seg_min {
+                        raw.push(DSeg {
+                            geom: DGeom::Arc { c: vertex, r: r_arc, a0, sweep: turn_ang },
+                            role: format!("join_{j}"),
+                        });
+                    } else {
+                        raw.push(DSeg { geom: DGeom::Line { p0: q0, p1: q1 }, role: format!("join_{j}") });
+                    }
+                }
+                OffsetJoin::Bevel => {
+                    raw.push(DSeg { geom: DGeom::Line { p0: q0, p1: q1 }, role: format!("join_{j}") });
+                }
+                OffsetJoin::Miter => {
+                    let miter_lim = 4.0 * delta.abs();
+                    let denom = cross2(t0, t1);
+                    if denom.abs() > 1e-10 {
+                        let s = cross2(sub2(q1, q0), t1) / denom;
+                        let m = add2(q0, mul2(t0, s));
+                        if dist2(m, vertex) <= miter_lim {
+                            if dist2(q0, m) > seg_min {
+                                raw.push(DSeg { geom: DGeom::Line { p0: q0, p1: m }, role: format!("miter_{j}_0") });
+                            }
+                            if dist2(m, q1) > seg_min {
+                                raw.push(DSeg { geom: DGeom::Line { p0: m, p1: q1 }, role: format!("miter_{j}_1") });
+                            }
+                        } else {
+                            raw.push(DSeg { geom: DGeom::Line { p0: q0, p1: q1 }, role: format!("bevel_{j}") });
+                        }
+                    } else {
+                        raw.push(DSeg { geom: DGeom::Line { p0: q0, p1: q1 }, role: format!("join_{j}") });
+                    }
+                }
+            }
+        } else {
+            raw.push(DSeg { geom: DGeom::Line { p0: q0, p1: q1 }, role: format!("fold_{j}") });
+        }
+    }
+
+    if raw.is_empty() {
+        return Err(GeomError(format!("Offset2d '{}' collapsed to degenerate empty region", op_name)));
+    }
+    let trimmed = trim_offset_contour(raw, delta, shape, op_name)?;
+    let outers: Vec<LShape> = trimmed.outers.into_iter().map(|segs| LShape::Contour { segs }).collect();
+    let holes: Vec<LShape> = trimmed
+        .holes
+        .into_iter()
+        .map(|mut segs| {
+            // Re-orient negative hole loops CCW so they can be subtracted via `Node::Diff`.
+            for s in &mut segs {
+                s.geom = s.geom.reversed();
+            }
+            segs.reverse();
+            LShape::Contour { segs }
+        })
+        .collect();
+    Ok((outers, holes))
+}
+
+pub(crate) struct OffsetTrimmed {
+    pub outers: Vec<Vec<DSeg>>,
+    pub holes: Vec<Vec<DSeg>>,
+}
+
+pub(crate) fn trim_offset_contour(
+    raw_segs: Vec<DSeg>,
+    delta: f64,
+    input_shape: &LShape,
+    op_name: &str,
+) -> GeomResult<OffsetTrimmed> {
+    let raw_bb = dsegs_bbox(&raw_segs);
+    let diag = raw_bb.diagonal().max(1e-6);
+    let tol = 1e-9 * diag;
+    let band = GRAZE_K * tol;
+    let min_floor = (2.0 * tol).max(1e-15 * diag);
+    let center = {
+        let c = raw_bb.center();
+        [c[0], c[1]]
+    };
+    let mut curves = Curves::new(tol, center);
+
+    #[derive(Clone)]
+    struct RSeg {
+        cid: u32,
+        a: f64,
+        b: f64,
+        fwd: bool,
+        closed: bool,
+        bb: Aabb,
+        va: u32,
+        vb: u32,
+        role: String,
+    }
+    let mut rverts: Vec<V2> = Vec::new();
+    let mut push_rv = |p: V2| -> u32 {
+        let id = rverts.len() as u32;
+        rverts.push(p);
+        id
+    };
+    let mut segs: Vec<RSeg> = Vec::with_capacity(raw_segs.len());
+    for ds in &raw_segs {
+        match ds.geom {
+            DGeom::Line { p0, p1 } => {
+                if dist2(p0, p1) <= min_floor {
+                    continue;
+                }
+                let (cid, rev) = curves.line(p0, p1);
+                let cv = &curves.list[cid as usize];
+                let (ta, tb) = (cv.closest(p0).0, cv.closest(p1).0);
+                let (a, b, va, vb) =
+                    if ta <= tb { (ta, tb, push_rv(p0), push_rv(p1)) } else { (tb, ta, push_rv(p1), push_rv(p0)) };
+                segs.push(RSeg {
+                    cid,
+                    a,
+                    b,
+                    fwd: !rev,
+                    closed: false,
+                    bb: cv.bbox(a, b).pad(band),
+                    va,
+                    vb,
+                    role: ds.role.clone(),
+                });
+            }
+            DGeom::Arc { c, r, a0, sweep } => {
+                if r * sweep.abs() <= min_floor {
+                    continue;
+                }
+                let cid = curves.add(Curve::Circle { c, r });
+                let (a_lo, span, fwd) = if sweep >= 0.0 {
+                    (a0.rem_euclid(TAU), sweep, true)
+                } else {
+                    ((a0 + sweep).rem_euclid(TAU), -sweep, false)
+                };
+                let closed = span >= TAU - 1e-12;
+                let cv = &curves.list[cid as usize];
+                let (va, vb) = if closed { (0, 0) } else { (push_rv(cv.eval(a_lo)), push_rv(cv.eval(a_lo + span))) };
+                segs.push(RSeg {
+                    cid,
+                    a: a_lo,
+                    b: a_lo + span,
+                    fwd,
+                    closed,
+                    bb: cv.bbox(a_lo, a_lo + span).pad(band),
+                    va,
+                    vb,
+                    role: ds.role.clone(),
+                });
+            }
+            DGeom::Ell { c, a: ea, b: eb, phi } => {
+                let cid = curves.add(canonical_ellipse(c, ea, eb, phi, 0.0));
+                let cv = &curves.list[cid as usize];
+                segs.push(RSeg {
+                    cid,
+                    a: 0.0,
+                    b: TAU,
+                    fwd: true,
+                    closed: true,
+                    bb: cv.bbox(0.0, TAU).pad(band),
+                    va: 0,
+                    vb: 0,
+                    role: ds.role.clone(),
+                });
+            }
+            DGeom::QuadBezier { p0, p1, p2 } => {
+                let cv_c = Curve::QuadraticBezier { p0, p1, p2 };
+                if cv_c.length(0.0, 1.0) <= min_floor {
+                    continue;
+                }
+                let (cid, rev) = curves.bezier(cv_c);
+                let (va, vb) = if !rev { (push_rv(p0), push_rv(p2)) } else { (push_rv(p2), push_rv(p0)) };
+                segs.push(RSeg {
+                    cid,
+                    a: 0.0,
+                    b: 1.0,
+                    fwd: !rev,
+                    closed: false,
+                    bb: curves.list[cid as usize].bbox(0.0, 1.0).pad(band),
+                    va,
+                    vb,
+                    role: ds.role.clone(),
+                });
+            }
+            DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                let cv_c = Curve::CubicBezier { p0, p1, p2, p3 };
+                if cv_c.length(0.0, 1.0) <= min_floor {
+                    continue;
+                }
+                let (cid, rev) = curves.bezier(cv_c);
+                let (va, vb) = if !rev { (push_rv(p0), push_rv(p3)) } else { (push_rv(p3), push_rv(p0)) };
+                segs.push(RSeg {
+                    cid,
+                    a: 0.0,
+                    b: 1.0,
+                    fwd: !rev,
+                    closed: false,
+                    bb: curves.list[cid as usize].bbox(0.0, 1.0).pad(band),
+                    va,
+                    vb,
+                    role: ds.role.clone(),
+                });
+            }
+        }
+    }
+    if segs.is_empty() {
+        return Err(GeomError(format!("Offset2d '{}' collapsed to degenerate empty region", op_name)));
+    }
+
+    let eps_t = |s: &RSeg| 4.0 * tol / speed(&curves.list[s.cid as usize]);
+    let mut splits: Vec<Vec<u32>> = vec![vec![]; segs.len()];
+    let mut order: Vec<usize> = (0..segs.len()).collect();
+    order.sort_by(|&i, &j| segs[i].bb.lo[0].total_cmp(&segs[j].bb.lo[0]).then(i.cmp(&j)));
+    for k in 0..order.len() {
+        let i = order[k];
+        for &j in &order[k + 1..] {
+            if segs[j].bb.lo[0] > segs[i].bb.hi[0] {
+                break;
+            }
+            if !segs[i].bb.overlaps(&segs[j].bb) {
+                continue;
+            }
+            let (ci, cj) = (&curves.list[segs[i].cid as usize], &curves.list[segs[j].cid as usize]);
+            let inter = intersect(ci, cj, (segs[i].a, segs[i].b), (segs[j].a, segs[j].b), tol, GRAZE_K);
+            if inter.near {
+                for (a_idx, b_idx) in [(i, j), (j, i)] {
+                    let (sa, sb) = (&segs[a_idx], &segs[b_idx]);
+                    if sa.closed {
+                        continue;
+                    }
+                    let ca = &curves.list[sa.cid as usize];
+                    let cb = &curves.list[sb.cid as usize];
+                    for &(v, t) in &[(sa.va, sa.a), (sa.vb, sa.b)] {
+                        let p = ca.eval(t);
+                        let (tb, q) = cb.closest(p);
+                        if dist2(p, q) <= band && cb.in_range(tb, sb.a, sb.b, eps_t(sb)) {
+                            splits[b_idx].push(v);
+                        }
+                    }
+                }
+                continue;
+            }
+            for &h in &inter.hits {
+                let (ti, tj) = (ci.closest(h.p).0, cj.closest(h.p).0);
+                if ci.in_range(ti, segs[i].a, segs[i].b, eps_t(&segs[i]))
+                    && cj.in_range(tj, segs[j].a, segs[j].b, eps_t(&segs[j]))
+                {
+                    let v = push_rv(h.p);
+                    splits[i].push(v);
+                    splits[j].push(v);
+                }
+            }
+            for &g in &inter.graze {
+                let (ti, tj) = (ci.closest(g).0, cj.closest(g).0);
+                if ci.in_range(ti, segs[i].a, segs[i].b, eps_t(&segs[i]))
+                    && cj.in_range(tj, segs[j].a, segs[j].b, eps_t(&segs[j]))
+                {
+                    let v = push_rv(g);
+                    splits[i].push(v);
+                    splits[j].push(v);
+                }
+            }
+        }
+    }
+
+    let mut closed_seam: Vec<Option<u32>> = vec![None; segs.len()];
+    for (i, s) in segs.iter().enumerate() {
+        if s.closed && splits[i].is_empty() {
+            let p = curves.list[s.cid as usize].eval(s.a);
+            closed_seam[i] = Some(push_rv(p));
+        }
+    }
+
+    // Canonical vertex clustering within `cluster_tol = 4 * tol` (deterministic DSU)
+    let c_tol = (4.0 * tol).max(1e-13 * diag);
+    let cell_w = (c_tol * (1.0 + 1e-9)).max(1e-300);
+    let cell_of = |p: V2| ((p[0] / cell_w).floor() as i64, (p[1] / cell_w).floor() as i64);
+    let mut vgrid: BTreeMap<(i64, i64), Vec<u32>> = BTreeMap::new();
+    for (i, &p) in rverts.iter().enumerate() {
+        vgrid.entry(cell_of(p)).or_default().push(i as u32);
+    }
+    let mut dsu = Dsu::new(rverts.len());
+    for (i, &pi) in rverts.iter().enumerate() {
+        let (cx, cy) = cell_of(pi);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bucket) = vgrid.get(&(cx + dx, cy + dy)) {
+                    for &j in bucket {
+                        if (i as u32) < j && dist2(pi, rverts[j as usize]) <= c_tol {
+                            dsu.union(i as u32, j);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut comp_map: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for i in 0..rverts.len() {
+        comp_map.entry(dsu.find(i as u32)).or_default().push(i);
+    }
+    let mut cluster_list: Vec<(V2, Vec<usize>)> = comp_map
+        .into_values()
+        .map(|members| {
+            let sum = members.iter().fold([0.0, 0.0], |acc, &m| add2(acc, rverts[m]));
+            (mul2(sum, 1.0 / (members.len() as f64)), members)
+        })
+        .collect();
+    cluster_list.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]).then(a.0[1].total_cmp(&b.0[1])));
+    let mut remap = vec![0u32; rverts.len()];
+    let mut vpos = Vec::with_capacity(cluster_list.len());
+    for (vid, (pt, members)) in cluster_list.into_iter().enumerate() {
+        vpos.push(pt);
+        for m in members {
+            remap[m] = vid as u32;
+        }
+    }
+    for (i, s) in segs.iter_mut().enumerate() {
+        for v in &mut splits[i] {
+            *v = remap[*v as usize];
+        }
+        if let Some(sm) = &mut closed_seam[i] {
+            *sm = remap[*sm as usize];
+        }
+        if !s.closed {
+            s.va = remap[s.va as usize];
+            s.vb = remap[s.vb as usize];
+            let cv = &curves.list[s.cid as usize];
+            s.a = snapped_param(cv, vpos[s.va as usize], s.a);
+            s.b = snapped_param(cv, vpos[s.vb as usize], s.b);
+        }
+    }
+
+    // Split into directed sub-segments preserving signed multiplicity
+    struct RSub {
+        cid: u32,
+        t0: f64,
+        t1: f64,
+        v0: u32,
+        v1: u32,
+        mult: i32,
+        role: String,
+    }
+    let mut rsubs: Vec<RSub> = Vec::new();
+    for (i, s) in segs.iter().enumerate() {
+        let cv = &curves.list[s.cid as usize];
+        let eps = eps_t(s);
+        let mut uniq = splits[i].clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let ref_mid = 0.5 * (s.a + s.b);
+        let mut inner: Vec<(f64, u32)> = uniq
+            .iter()
+            .filter_map(|&v| {
+                if !s.closed && (v == s.va || v == s.vb) {
+                    return None;
+                }
+                let t = if s.closed {
+                    cv.param_in(cv.closest(vpos[v as usize]).0, s.a)
+                } else {
+                    snapped_param(cv, vpos[v as usize], ref_mid)
+                };
+                if s.closed || (t > s.a + eps && t < s.b - eps) {
+                    Some((t, v))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        inner.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+        inner.dedup_by_key(|x| x.1);
+        let mut push_sub = |t0: f64, t1: f64, v0: u32, v1: u32| {
+            if !s.closed && v0 == v1 {
+                return;
+            }
+            if cv.length(t0, t1) <= min_floor {
+                return;
+            }
+            rsubs.push(RSub { cid: s.cid, t0, t1, v0, v1, mult: if s.fwd { 1 } else { -1 }, role: s.role.clone() });
+        };
+        if s.closed {
+            if inner.is_empty() {
+                let v = closed_seam[i].unwrap();
+                push_sub(s.a, s.b, v, v);
+            } else {
+                for k in 0..inner.len() {
+                    let (t0, v0) = inner[k];
+                    let (t1, v1) = if k + 1 < inner.len() { inner[k + 1] } else { (inner[0].0 + TAU, inner[0].1) };
+                    push_sub(t0, t1, v0, v1);
+                }
+            }
+        } else {
+            let mut pts = vec![(s.a, s.va)];
+            pts.extend(inner);
+            pts.push((s.b, s.vb));
+            for w in pts.windows(2) {
+                push_sub(w[0].0, w[1].0, w[0].1, w[1].1);
+            }
+        }
+    }
+    if rsubs.is_empty() {
+        return Err(GeomError(format!("Offset2d '{}' collapsed to degenerate empty region", op_name)));
+    }
+
+    // Coalesce identical edges, cancelling opposite-orientation overlaps (`mult == 0`)
+    let mut sidx: Vec<usize> = (0..rsubs.len()).collect();
+    sidx.sort_by(|&a, &b| {
+        let (x, y) = (&rsubs[a], &rsubs[b]);
+        (x.cid, x.v0, x.v1).cmp(&(y.cid, y.v0, y.v1)).then((x.t1 - x.t0).total_cmp(&(y.t1 - y.t0)))
+    });
+    let mut merged: Vec<RSub> = Vec::new();
+    let mut taken: Vec<Option<RSub>> = rsubs.into_iter().map(Some).collect();
+    for k in sidx {
+        let sub = taken[k].take().unwrap();
+        if let Some(m) = merged.last_mut() {
+            let pt = 8.0 * tol / speed(&curves.list[sub.cid as usize]);
+            if m.cid == sub.cid && m.v0 == sub.v0 && m.v1 == sub.v1 && ((m.t1 - m.t0) - (sub.t1 - sub.t0)).abs() <= pt {
+                m.mult += sub.mult;
+                continue;
+            }
+        }
+        merged.push(sub);
+    }
+    merged.retain(|e| e.mult != 0);
+    if merged.is_empty() {
+        return Err(GeomError(format!("Offset2d '{}' collapsed to degenerate zero area", op_name)));
+    }
+
+    // Reindex compact vertices used by `merged`
+    let mut uv_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut pos: Vec<V2> = Vec::new();
+    for e in &mut merged {
+        for v in [&mut e.v0, &mut e.v1] {
+            *v = *uv_map.entry(*v).or_insert_with(|| {
+                let id = pos.len() as u32;
+                pos.push(vpos[*v as usize]);
+                id
+            });
+        }
+    }
+    let nv = pos.len();
+    let ne = merged.len();
+    let edge_lens: Vec<f64> = merged.iter().map(|e| curves.list[e.cid as usize].length(e.t0, e.t1)).collect();
+
+    // Sort outgoing half-edges CCW around every vertex (branch cut + curvature + probe)
+    #[derive(Clone, Copy)]
+    struct OHe {
+        raw_ang: f64,
+        rel_ang: f64,
+        dir: V2,
+        k_out: f64,
+        h: usize,
+    }
+    let mut out_he: Vec<Vec<OHe>> = vec![vec![]; nv];
+    for (ei, e) in merged.iter().enumerate() {
+        let cv = &curves.list[e.cid as usize];
+        let df = cv.tangent(e.t0);
+        let db = mul2(cv.tangent(e.t1), -1.0);
+        out_he[e.v0 as usize].push(OHe {
+            raw_ang: df[1].atan2(df[0]),
+            rel_ang: 0.0,
+            dir: df,
+            k_out: cv.curvature(e.t0),
+            h: 2 * ei,
+        });
+        out_he[e.v1 as usize].push(OHe {
+            raw_ang: db[1].atan2(db[0]),
+            rel_ang: 0.0,
+            dir: db,
+            k_out: -cv.curvature(e.t1),
+            h: 2 * ei + 1,
+        });
+    }
+    let sample_at_ds = |h: usize, vp: V2, t_ref: V2, ds: f64| -> V2 {
+        let e = &merged[h / 2];
+        let cv = &curves.list[e.cid as usize];
+        let fwd = h.is_multiple_of(2);
+        let t_start = if fwd { e.t0 } else { e.t1 };
+        let sgn = if fwd { 1.0 } else { -1.0 };
+        let p_start = cv.eval(t_start);
+        let sp = norm2(cv.deriv(t_start)).max(1e-30);
+        let mut t = (t_start + sgn * (ds / sp)).clamp(e.t0, e.t1);
+        for _ in 0..6 {
+            let f = dot2(sub2(cv.eval(t), p_start), t_ref) - ds;
+            let df = dot2(cv.deriv(t), t_ref);
+            if df.abs() <= 1e-30 {
+                break;
+            }
+            let step = f / df;
+            t = (t - step).clamp(e.t0, e.t1);
+            if step.abs() <= 1e-15 {
+                break;
+            }
+        }
+        add2(vp, sub2(cv.eval(t), p_start))
+    };
+    let mut out_ord: Vec<Vec<usize>> = vec![vec![]; nv];
+    let mut he_pos = vec![0usize; 2 * ne];
+    for (v, list) in out_he.iter_mut().enumerate() {
+        if list.len() > 1 {
+            let mut angs: Vec<f64> = list.iter().map(|x| x.raw_ang).collect();
+            angs.sort_by(f64::total_cmp);
+            let mut best_gap = -1.0;
+            let mut phi_cut = -std::f64::consts::PI;
+            for i in 0..angs.len() {
+                let a = angs[i];
+                let b = if i + 1 < angs.len() { angs[i + 1] } else { angs[0] + TAU };
+                if b - a > best_gap {
+                    best_gap = b - a;
+                    phi_cut = a + 0.5 * (b - a);
+                }
+            }
+            for item in list.iter_mut() {
+                item.rel_ang = (item.raw_ang - phi_cut).rem_euclid(TAU);
+            }
+            list.sort_by(|a, b| a.rel_ang.total_cmp(&b.rel_ang).then(a.h.cmp(&b.h)));
+            let mut g0 = 0;
+            while g0 < list.len() {
+                let mut g1 = g0 + 1;
+                while g1 < list.len() {
+                    let prev = &list[g1 - 1];
+                    let curr = &list[g1];
+                    let len_min = edge_lens[prev.h / 2].min(edge_lens[curr.h / 2]).max(1e-30);
+                    let tang_tol =
+                        (1e-9_f64).max(8.0 * tol * (prev.k_out.abs().max(curr.k_out.abs()) + 1.0 / len_min)).min(1e-3);
+                    if dot2(prev.dir, curr.dir) > 0.0 && cross2(prev.dir, curr.dir).abs() <= tang_tol {
+                        g1 += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if g1 - g0 >= 2 {
+                    let group = &mut list[g0..g1];
+                    let sum_dir = group.iter().fold([0.0, 0.0], |acc, it| add2(acc, it.dir));
+                    let t_ref = {
+                        let nl = norm2(sum_dir);
+                        if nl > 1e-30 {
+                            mul2(sum_dir, 1.0 / nl)
+                        } else {
+                            group[0].dir
+                        }
+                    };
+                    let min_len = group.iter().map(|it| edge_lens[it.h / 2]).fold(f64::INFINITY, f64::min);
+                    let max_k = group.iter().map(|it| it.k_out.abs()).fold(0.0_f64, f64::max);
+                    let ds_probe = (0.02 * min_len)
+                        .min(if max_k > 1e-30 { 0.1 / max_k } else { 0.02 * min_len })
+                        .clamp(1e-6 * min_len, 0.25 * min_len);
+                    let vp = pos[v];
+                    group.sort_by(|a, b| {
+                        let dk = 1e-6 * (1.0 + a.k_out.abs() + b.k_out.abs());
+                        if (a.k_out - b.k_out).abs() > dk {
+                            return a.k_out.total_cmp(&b.k_out);
+                        }
+                        let pa = sample_at_ds(a.h, vp, t_ref, ds_probe);
+                        let pb = sample_at_ds(b.h, vp, t_ref, ds_probe);
+                        let ori = orient2d(vp, pa, pb);
+                        if ori > 0.0 {
+                            Ordering::Less
+                        } else if ori < 0.0 {
+                            Ordering::Greater
+                        } else {
+                            a.h.cmp(&b.h)
+                        }
+                    });
+                }
+                g0 = g1;
+            }
+        }
+        out_ord[v] = list.iter().map(|it| it.h).collect();
+        for (idx_h, &h) in out_ord[v].iter().enumerate() {
+            he_pos[h] = idx_h;
+        }
+    }
+
+    let origin = |h: usize| -> usize {
+        if h.is_multiple_of(2) {
+            merged[h / 2].v0 as usize
+        } else {
+            merged[h / 2].v1 as usize
+        }
+    };
+    let next_he = |h: usize| -> usize {
+        let tw = h ^ 1;
+        let v = origin(tw);
+        let l = &out_ord[v];
+        l[(he_pos[tw] + l.len() - 1) % l.len()]
+    };
+
+    // Walk all face-boundary cycles and determine immediate-left keep mask by exact winding number W(p_probe)
+    let mut seen_he = vec![false; 2 * ne];
+    let mut he_to_cyc = vec![usize::MAX; 2 * ne];
+    struct OffCyc {
+        keep: bool,
+    }
+    let mut off_cycs: Vec<OffCyc> = Vec::new();
+    let vert_ys: Vec<f64> = pos.iter().map(|p| p[1]).collect();
+
+    let winding_at = |p: V2| -> i32 {
+        let mut w = 0i32;
+        for e in &merged {
+            w += e.mult * curve_winding_x(&curves.list[e.cid as usize], e.t0, e.t1, p);
+        }
+        w
+    };
+
+    let ray_clear_dist = |p0: V2, dir: V2, skip_edge: usize| -> f64 {
+        let ray = Curve::Line { o: p0, d: dir };
+        let mut min_s = f64::INFINITY;
+        for (ei, e) in merged.iter().enumerate() {
+            let cv = &curves.list[e.cid as usize];
+            let inter = intersect(&ray, cv, (0.0, diag * 2.0), (e.t0, e.t1), tol, 0.0);
+            for pt in inter.hits.iter().map(|h| h.p).chain(inter.graze.iter().copied()) {
+                let tc = cv.closest(pt).0;
+                if !cv.in_range(tc, e.t0, e.t1, 1e-6) {
+                    continue;
+                }
+                let s = dot2(sub2(pt, p0), dir);
+                if s > (if ei == skip_edge { 1e-6 * edge_lens[ei] } else { 1e-12 * diag }) {
+                    min_s = min_s.min(s);
+                }
+            }
+        }
+        min_s
+    };
+
+    for h0 in 0..2 * ne {
+        if seen_he[h0] {
+            continue;
+        }
+        let mut hes = Vec::new();
+        let mut h = h0;
+        let cyc_id = off_cycs.len();
+        loop {
+            seen_he[h] = true;
+            he_to_cyc[h] = cyc_id;
+            hes.push(h);
+            h = next_he(h);
+            if h == h0 {
+                break;
+            }
+            if seen_he[h] {
+                return Err(GeomError(format!("Offset2d '{}' failed to decompose planar graph", op_name)));
+            }
+        }
+
+        // Select an interior probe strictly on the immediate LEFT of this cycle away from vertices & other edges.
+        let mut probe_opt: Option<V2> = None;
+        let mut best_clear = -1.0_f64;
+        for &ch in &hes {
+            let ei = ch / 2;
+            let e = &merged[ei];
+            let cv = &curves.list[e.cid as usize];
+            let fwd = ch.is_multiple_of(2);
+            for &frac in &[0.5, 0.37, 0.63] {
+                let tm = e.t0 + (e.t1 - e.t0) * frac;
+                let pm = cv.eval(tm);
+                let tan = if fwd { cv.tangent(tm) } else { mul2(cv.tangent(tm), -1.0) };
+                let n_left = [-tan[1], tan[0]];
+                let d_hit = ray_clear_dist(pm, n_left, ei);
+                let step = (0.25 * edge_lens[ei]).min(0.45 * d_hit);
+                if step <= min_floor {
+                    continue;
+                }
+                let cand = add2(pm, mul2(n_left, step));
+                if vert_ys.iter().all(|&vy| (vy - cand[1]).abs() > 1e-11 * diag) && step > best_clear {
+                    best_clear = step;
+                    probe_opt = Some(cand);
+                }
+            }
+        }
+        let keep = if let Some(probe) = probe_opt {
+            winding_at(probe) > 0 && (delta >= 0.0 || input_shape.sdf(probe) < 0.0)
+        } else {
+            false
+        };
+        off_cycs.push(OffCyc { keep });
+    }
+
+    // Build boundary half-edges where kept(left) == true && kept(right) == false
+    let mut bnd_fwd = vec![false; 2 * ne];
+    let mut bnd_out: Vec<Vec<usize>> = vec![vec![]; nv];
+    let mut nb = 0usize;
+    for ei in 0..ne {
+        let kl = off_cycs[he_to_cyc[2 * ei]].keep;
+        let kr = off_cycs[he_to_cyc[2 * ei + 1]].keep;
+        if kl != kr {
+            let h = if kl { 2 * ei } else { 2 * ei + 1 };
+            bnd_fwd[h] = true;
+            bnd_out[origin(h)].push(h);
+            nb += 1;
+        }
+    }
+    if nb == 0 {
+        return Err(GeomError(format!("Offset2d '{}' collapsed to degenerate empty region", op_name)));
+    }
+
+    // Trace closed boundary loops along `(bnd_out)` using the planar rotation system `out_ord`
+    let curve_to_dgeom = |cid: u32, t0: f64, t1: f64, fwd: bool| -> DGeom {
+        let cv = &curves.list[cid as usize];
+        match *cv {
+            Curve::Line { .. } => {
+                let (p0, p1) = (cv.eval(t0), cv.eval(t1));
+                if fwd {
+                    DGeom::Line { p0, p1 }
+                } else {
+                    DGeom::Line { p0: p1, p1: p0 }
+                }
+            }
+            Curve::Circle { c, r } => {
+                let span = t1 - t0;
+                if fwd {
+                    DGeom::Arc { c, r, a0: t0, sweep: span }
+                } else {
+                    DGeom::Arc { c, r, a0: t1, sweep: -span }
+                }
+            }
+            Curve::Ellipse { c, a, b, phi } => DGeom::Ell { c, a, b, phi },
+            Curve::QuadraticBezier { p0, p1, p2 } => {
+                let g =
+                    DGeom::QuadBezier { p0, p1, p2 }.trim_params(t0, t1).unwrap_or(DGeom::QuadBezier { p0, p1, p2 });
+                if fwd {
+                    g
+                } else {
+                    g.reversed()
+                }
+            }
+            Curve::CubicBezier { p0, p1, p2, p3 } => {
+                let g = DGeom::CubicBezier { p0, p1, p2, p3 }.trim_params(t0, t1).unwrap_or(DGeom::CubicBezier {
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                });
+                if fwd {
+                    g
+                } else {
+                    g.reversed()
+                }
+            }
+        }
+    };
+
+    let next_bnd = |h: usize| -> Option<usize> {
+        let tw = h ^ 1;
+        let v = origin(tw);
+        let l = &out_ord[v];
+        let start_idx = he_pos[tw];
+        for step in 1..=l.len() {
+            let cand = l[(start_idx + l.len() - step) % l.len()];
+            if bnd_fwd[cand] {
+                return Some(cand);
+            }
+        }
+        None
+    };
+
+    let mut used_bnd = vec![false; 2 * ne];
+    let mut outers: Vec<Vec<DSeg>> = Vec::new();
+    let mut holes: Vec<Vec<DSeg>> = Vec::new();
+    let mut total_area = 0.0_f64;
+    let mut total_perim = 0.0_f64;
+    for h0 in 0..2 * ne {
+        if !bnd_fwd[h0] || used_bnd[h0] {
+            continue;
+        }
+        let mut hes = Vec::new();
+        let mut h = h0;
+        loop {
+            used_bnd[h] = true;
+            hes.push(h);
+            h = next_bnd(h).ok_or_else(|| GeomError(format!("Offset2d '{}' collapsed to open boundary", op_name)))?;
+            if h == h0 {
+                break;
+            }
+            if used_bnd[h] {
+                return Err(GeomError(format!("Offset2d '{}' collapsed to non-manifold boundary", op_name)));
+            }
+        }
+        // Merge consecutive segments sharing the same curve & role before converting to DSegs
+        let mut dsegs: Vec<DSeg> = Vec::with_capacity(hes.len());
+        let mut area2 = 0.0_f64;
+        for ch in hes {
+            let ei = ch / 2;
+            let fwd = ch.is_multiple_of(2);
+            let e = &merged[ei];
+            let cv = &curves.list[e.cid as usize];
+            let g = cv.green(e.t0, e.t1, center);
+            area2 += if fwd { g } else { -g };
+            total_perim += edge_lens[ei];
+            dsegs.push(DSeg { geom: curve_to_dgeom(e.cid, e.t0, e.t1, fwd), role: e.role.clone() });
+        }
+        let loop_area = 0.5 * area2;
+        total_area += loop_area;
+        if loop_area > 0.0 {
+            outers.push(dsegs);
+        } else {
+            holes.push(dsegs);
+        }
+    }
+    if outers.is_empty()
+        || total_area <= min_floor * total_perim.max(min_floor)
+        || total_area / total_perim.max(1e-30) <= min_floor
+    {
+        return Err(GeomError(format!(
+            "Offset2d '{}' collapsed to degenerate thin/zero area ({total_area:.3e})",
+            op_name
+        )));
+    }
+    Ok(OffsetTrimmed { outers, holes })
 }
 
 #[cfg(test)]
@@ -2102,6 +3271,9 @@ mod tests {
             prims,
             regions,
             sheets: vec![],
+            imprints: vec![],
+            generated_regions: std::collections::BTreeSet::new(),
+            split_wires: vec![],
             pins: vec![],
             bounds,
             warnings: vec![],

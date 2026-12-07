@@ -7,7 +7,7 @@
 //! model tolerance is known.
 
 use crate::curve::Curve;
-use crate::error::GeomResult;
+use crate::error::{GeomError, GeomResult};
 use crate::math::*;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -1504,6 +1504,769 @@ impl DGeom {
             }
         }
     }
+
+    pub(crate) fn endpoints(&self) -> (V2, V2) {
+        match *self {
+            DGeom::Line { p0, p1 } => (p0, p1),
+            DGeom::Arc { c, r, a0, sweep } => (
+                [c[0] + r * a0.cos(), c[1] + r * a0.sin()],
+                [c[0] + r * (a0 + sweep).cos(), c[1] + r * (a0 + sweep).sin()],
+            ),
+            DGeom::Ell { c, a, b, phi } => {
+                let p = [c[0] + a * phi.cos(), c[1] + a * phi.sin()];
+                let _ = b;
+                (p, p)
+            }
+            DGeom::QuadBezier { p0, p2, .. } => (p0, p2),
+            DGeom::CubicBezier { p0, p3, .. } => (p0, p3),
+        }
+    }
+
+    pub(crate) fn reversed(&self) -> DGeom {
+        match *self {
+            DGeom::Line { p0, p1 } => DGeom::Line { p0: p1, p1: p0 },
+            DGeom::Arc { c, r, a0, sweep } => DGeom::Arc { c, r, a0: a0 + sweep, sweep: -sweep },
+            DGeom::Ell { c, a, b, phi } => DGeom::Ell { c, a, b, phi },
+            DGeom::QuadBezier { p0, p1, p2 } => DGeom::QuadBezier { p0: p2, p1, p2: p0 },
+            DGeom::CubicBezier { p0, p1, p2, p3 } => DGeom::CubicBezier { p0: p3, p1: p2, p2: p1, p3: p0 },
+        }
+    }
+
+    pub(crate) fn length(&self) -> f64 {
+        match *self {
+            DGeom::Line { p0, p1 } => dist2(p0, p1),
+            DGeom::Arc { r, sweep, .. } => r * sweep.abs(),
+            DGeom::Ell { .. } | DGeom::QuadBezier { .. } | DGeom::CubicBezier { .. } => {
+                let (c, a, b) = self.curve_range();
+                c.length(a, b)
+            }
+        }
+    }
+
+    pub(crate) fn eval_u(&self, u: f64) -> V2 {
+        let u = u.clamp(0.0, 1.0);
+        match *self {
+            DGeom::Line { p0, p1 } => [p0[0] + (p1[0] - p0[0]) * u, p0[1] + (p1[1] - p0[1]) * u],
+            DGeom::Arc { c, r, a0, sweep } => {
+                let ang = a0 + sweep * u;
+                [c[0] + r * ang.cos(), c[1] + r * ang.sin()]
+            }
+            DGeom::Ell { c, a, b, phi } => Curve::Ellipse { c, a, b, phi }.eval(u * TAU),
+            DGeom::QuadBezier { p0, p1, p2 } => Curve::QuadraticBezier { p0, p1, p2 }.eval(u),
+            DGeom::CubicBezier { p0, p1, p2, p3 } => Curve::CubicBezier { p0, p1, p2, p3 }.eval(u),
+        }
+    }
+
+    pub(crate) fn deriv_u(&self, u: f64) -> V2 {
+        let u = u.clamp(0.0, 1.0);
+        match *self {
+            DGeom::Line { p0, p1 } => sub2(p1, p0),
+            DGeom::Arc { r, a0, sweep, .. } => {
+                let ang = a0 + sweep * u;
+                [-r * sweep * ang.sin(), r * sweep * ang.cos()]
+            }
+            DGeom::Ell { c, a, b, phi } => mul2(Curve::Ellipse { c, a, b, phi }.deriv(u * TAU), TAU),
+            DGeom::QuadBezier { p0, p1, p2 } => Curve::QuadraticBezier { p0, p1, p2 }.deriv(u),
+            DGeom::CubicBezier { p0, p1, p2, p3 } => Curve::CubicBezier { p0, p1, p2, p3 }.deriv(u),
+        }
+    }
+
+    pub(crate) fn unit_tangent_u(&self, u: f64) -> V2 {
+        let d = self.deriv_u(u);
+        let l = norm2(d);
+        if l > 1e-30 {
+            mul2(d, 1.0 / l)
+        } else {
+            // Degenerate endpoint derivative (e.g. repeated control points): fallback to secant.
+            let eps = 1e-5;
+            let (ua, ub) = if u < 0.5 { (u, (u + eps).min(1.0)) } else { ((u - eps).max(0.0), u) };
+            let s = sub2(self.eval_u(ub), self.eval_u(ua));
+            let sl = norm2(s);
+            if sl > 1e-30 {
+                mul2(s, 1.0 / sl)
+            } else {
+                [1.0, 0.0]
+            }
+        }
+    }
+
+    pub(crate) fn green_signed(&self, o: V2) -> f64 {
+        match *self {
+            DGeom::Line { p0, p1 } => cross2(sub2(p0, o), sub2(p1, o)),
+            DGeom::Arc { sweep, .. } => {
+                let (c, a, b) = self.curve_range();
+                let g = c.green(a, b, o);
+                if sweep < 0.0 {
+                    -g
+                } else {
+                    g
+                }
+            }
+            _ => {
+                let (c, a, b) = self.curve_range();
+                c.green(a, b, o)
+            }
+        }
+    }
+
+    /// Fractional parameter `u in [0, 1]` located `s_from_start` arc-length units from start.
+    pub(crate) fn param_at_arc_length(&self, s_from_start: f64) -> f64 {
+        let total = self.length();
+        if total <= 0.0 || s_from_start <= 0.0 {
+            return 0.0;
+        }
+        if s_from_start >= total {
+            return 1.0;
+        }
+        match *self {
+            DGeom::Line { .. } | DGeom::Arc { .. } => (s_from_start / total).clamp(0.0, 1.0),
+            _ => {
+                let (cv, a, b) = self.curve_range();
+                let mut lo = a;
+                let mut hi = b;
+                let mut u = a + (b - a) * (s_from_start / total);
+                for _ in 0..48 {
+                    let cur = cv.length(a, u) - s_from_start;
+                    if cur.abs() <= 1e-13 * total || (hi - lo) <= 1e-14 * (b - a).abs() {
+                        break;
+                    }
+                    if cur < 0.0 {
+                        lo = u;
+                    } else {
+                        hi = u;
+                    }
+                    let sp = norm2(cv.deriv(u));
+                    let next = if sp > 1e-30 { u - cur / sp } else { 0.5 * (lo + hi) };
+                    u = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
+                }
+                ((u - a) / (b - a)).clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    /// Trims to parameter sub-interval `[u0, u1]` within `[0, 1]` along traversal.
+    pub(crate) fn trim_params(&self, u0: f64, u1: f64) -> Option<DGeom> {
+        let u0 = u0.clamp(0.0, 1.0);
+        let u1 = u1.clamp(0.0, 1.0);
+        if u1 - u0 <= 1e-12 {
+            return None;
+        }
+        Some(match *self {
+            DGeom::Line { p0, p1 } => DGeom::Line {
+                p0: [p0[0] + (p1[0] - p0[0]) * u0, p0[1] + (p1[1] - p0[1]) * u0],
+                p1: [p0[0] + (p1[0] - p0[0]) * u1, p0[1] + (p1[1] - p0[1]) * u1],
+            },
+            DGeom::Arc { c, r, a0, sweep } => DGeom::Arc { c, r, a0: a0 + sweep * u0, sweep: sweep * (u1 - u0) },
+            DGeom::QuadBezier { p0, p1, p2 } => {
+                let lerp = |a: V2, b: V2, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                let blossom = |s: f64, t: f64| {
+                    let q0 = lerp(p0, p1, s);
+                    let q1 = lerp(p1, p2, s);
+                    lerp(q0, q1, t)
+                };
+                DGeom::QuadBezier { p0: blossom(u0, u0), p1: blossom(u0, u1), p2: blossom(u1, u1) }
+            }
+            DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                let lerp = |a: V2, b: V2, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                let blossom = |r: f64, s: f64, t: f64| {
+                    let a0 = lerp(p0, p1, r);
+                    let a1 = lerp(p1, p2, r);
+                    let a2 = lerp(p2, p3, r);
+                    let b0 = lerp(a0, a1, s);
+                    let b1 = lerp(a1, a2, s);
+                    lerp(b0, b1, t)
+                };
+                DGeom::CubicBezier {
+                    p0: blossom(u0, u0, u0),
+                    p1: blossom(u0, u0, u1),
+                    p2: blossom(u0, u1, u1),
+                    p3: blossom(u1, u1, u1),
+                }
+            }
+            DGeom::Ell { c, a, b, phi } => {
+                // Convert trimmed ellipse arc to accurate cubic Béziers if trimmed strictly;
+                // callers split or handle via ContourSeg/subdivision when needed.
+                let _ = (c, a, b, phi);
+                return None;
+            }
+        })
+    }
+}
+
+pub(crate) fn dgeom_dist(g: &DGeom, p: V2) -> f64 {
+    match *g {
+        DGeom::Line { p0, p1 } => {
+            let ab = sub2(p1, p0);
+            let l2 = dot2(ab, ab);
+            let t = if l2 > 0.0 { (dot2(sub2(p, p0), ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            dist2(p, add2(p0, mul2(ab, t)))
+        }
+        DGeom::Arc { c, r, a0: _, sweep } => {
+            if sweep.abs() >= TAU - 1e-12 {
+                return (dist2(p, c) - r).abs();
+            }
+            let (p_start, p_end) = g.endpoints();
+            let mut d = dist2(p, p_start).min(dist2(p, p_end));
+            let v = sub2(p, c);
+            if v != [0.0, 0.0] {
+                let (cv, a_lo, a_hi) = g.curve_range();
+                let th = v[1].atan2(v[0]).rem_euclid(TAU);
+                if cv.in_range(th, a_lo, a_hi, 0.0) {
+                    d = d.min((norm2(v) - r).abs());
+                }
+            }
+            d
+        }
+        DGeom::Ell { c, a, b, phi } => Curve::Ellipse { c, a, b, phi }.sdf(p).unwrap_or(0.0).abs(),
+        DGeom::QuadBezier { p0, p1, p2 } => {
+            let cv = Curve::QuadraticBezier { p0, p1, p2 };
+            let (t, q) = cv.closest(p);
+            let q = if (0.0..=1.0).contains(&t) { q } else { cv.eval(t.clamp(0.0, 1.0)) };
+            dist2(p, q).min(dist2(p, p0)).min(dist2(p, p2))
+        }
+        DGeom::CubicBezier { p0, p1, p2, p3 } => {
+            let cv = Curve::CubicBezier { p0, p1, p2, p3 };
+            let (t, q) = cv.closest(p);
+            let q = if (0.0..=1.0).contains(&t) { q } else { cv.eval(t.clamp(0.0, 1.0)) };
+            dist2(p, q).min(dist2(p, p0)).min(dist2(p, p3))
+        }
+    }
+}
+
+pub(crate) fn dsegs_bbox(segs: &[DSeg]) -> Aabb {
+    let mut bb = Aabb::EMPTY;
+    for s in segs {
+        let (c, a, b) = s.geom.curve_range();
+        bb = bb.union(&c.bbox(a, b));
+    }
+    bb
+}
+
+pub(crate) fn dsegs_signed_area(segs: &[DSeg]) -> f64 {
+    let bb = dsegs_bbox(segs);
+    if bb.is_empty() {
+        return 0.0;
+    }
+    let c = bb.center();
+    let o = [c[0], c[1]];
+    0.5 * segs.iter().map(|s| s.geom.green_signed(o)).sum::<f64>()
+}
+
+fn cubic_self_intersects(p0: V2, p1: V2, p2: V2, p3: V2, span: f64) -> bool {
+    // B(t) = a t^3 + b t^2 + c t + d
+    let c = [3.0 * (p1[0] - p0[0]), 3.0 * (p1[1] - p0[1])];
+    let b = [3.0 * (p2[0] - 2.0 * p1[0] + p0[0]), 3.0 * (p2[1] - 2.0 * p1[1] + p0[1])];
+    let a = [p3[0] - 3.0 * p2[0] + 3.0 * p1[0] - p0[0], p3[1] - 3.0 * p2[1] + 3.0 * p1[1] - p0[1]];
+    let ab = cross2(a, b);
+    let ac = cross2(a, c);
+    let bc = cross2(b, c);
+    let scale = span * span;
+    if ab.abs() <= 1e-12 * scale {
+        // Collinear/degenerate direction: check if derivative reverses along dominant chord direction.
+        let mut ref_d = sub2(p3, p0);
+        if norm2(ref_d) <= 1e-12 * span {
+            ref_d = c;
+        }
+        let rl = norm2(ref_d);
+        if rl <= 1e-30 {
+            return false;
+        }
+        let u = mul2(ref_d, 1.0 / rl);
+        let cv = Curve::CubicBezier { p0, p1, p2, p3 };
+        let samples = 32;
+        let mut has_pos = false;
+        let mut has_neg = false;
+        for i in 0..=samples {
+            let dp = dot2(cv.deriv((i as f64) / (samples as f64)), u);
+            if dp > 1e-9 * span {
+                has_pos = true;
+            }
+            if dp < -1e-9 * span {
+                has_neg = true;
+            }
+        }
+        return has_pos && has_neg && ac.abs() <= 1e-10 * scale && bc.abs() <= 1e-10 * scale;
+    }
+    let s = -ac / ab;
+    let sp = bc / ab;
+    let p = s * s - sp;
+    let resid = [a[0] * sp + b[0] * s + c[0], a[1] * sp + b[1] * s + c[1]];
+    if norm2(resid) > 1e-8 * span {
+        return false;
+    }
+    let disc = s * s - 4.0 * p;
+    if disc <= 1e-14 {
+        return false;
+    }
+    let sd = disc.sqrt();
+    let t1 = 0.5 * (s - sd);
+    let t2 = 0.5 * (s + sd);
+    t1 >= -1e-9 && t2 <= 1.0 + 1e-9 && (t2 - t1) > 1e-7 && !(t1 <= 1e-7 && t2 >= 1.0 - 1e-7)
+}
+
+pub(crate) fn validate_and_orient_contour(mut segs: Vec<DSeg>, op_name: &str) -> GeomResult<Vec<DSeg>> {
+    if segs.is_empty() {
+        return Err(GeomError(format!("Contour '{}' cannot be empty", op_name)));
+    }
+    let bb = dsegs_bbox(&segs);
+    let span = bb.diagonal().max(1e-6);
+    let n = segs.len();
+    for (i, s) in segs.iter().enumerate() {
+        let len = s.geom.length();
+        if !len.is_finite() || len <= 1e-13 * span {
+            return Err(GeomError(format!(
+                "Contour '{}' segment {i} ('{}') collapsed to degenerate zero length",
+                op_name, s.role
+            )));
+        }
+        if let DGeom::CubicBezier { p0, p1, p2, p3 } = s.geom {
+            if cubic_self_intersects(p0, p1, p2, p3, span) {
+                return Err(GeomError(format!(
+                    "Contour '{}' segment {i} ('{}') is invalid: cubic Bézier self-intersects",
+                    op_name, s.role
+                )));
+            }
+        }
+    }
+    if n == 1 {
+        let single_closed = matches!(segs[0].geom, DGeom::Ell { .. })
+            || matches!(segs[0].geom, DGeom::Arc { sweep, .. } if sweep.abs() >= TAU - 1e-12);
+        if !single_closed {
+            return Err(GeomError(format!("Contour '{}' has a single open segment and is not closed", op_name)));
+        }
+    } else {
+        let gap_tol = 1e-7 * span;
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (_, e0) = segs[i].geom.endpoints();
+            let (s1, _) = segs[j].geom.endpoints();
+            let gap = dist2(e0, s1);
+            if !gap.is_finite() || gap > gap_tol {
+                return Err(GeomError(format!(
+                    "Contour '{}' is invalid: gap of {:.3e} between segment {i} and segment {j}",
+                    op_name, gap
+                )));
+            }
+        }
+    }
+
+    // Reject self-intersections between segments.
+    let tol = 1e-9 * span;
+    for i in 0..n {
+        let (ci, a0, a1) = segs[i].geom.curve_range();
+        let bi = ci.bbox(a0, a1).pad(tol);
+        let (si_p0, si_p1) = segs[i].geom.endpoints();
+        for j in (i + 1)..n {
+            let (cj, b0, b1) = segs[j].geom.curve_range();
+            let bj = cj.bbox(b0, b1).pad(tol);
+            if !bi.overlaps(&bj) {
+                continue;
+            }
+            let adj_next = (i + 1) % n == j;
+            let adj_prev = (j + 1) % n == i;
+            let inter = crate::curve::intersect(&ci, &cj, (a0, a1), (b0, b1), tol, 0.0);
+            if inter.near {
+                return Err(GeomError(format!("Contour '{}' segments {i} and {j} overlap / self-intersect", op_name)));
+            }
+            for hp in inter.hits.iter().map(|h| h.p).chain(inter.graze.iter().copied()) {
+                let on_i = {
+                    let (t, _) = ci.closest(hp);
+                    ci.in_range(t, a0, a1, 1e-7) && dgeom_dist(&segs[i].geom, hp) <= 10.0 * tol
+                };
+                let on_j = {
+                    let (t, _) = cj.closest(hp);
+                    cj.in_range(t, b0, b1, 1e-7) && dgeom_dist(&segs[j].geom, hp) <= 10.0 * tol
+                };
+                if !on_i || !on_j {
+                    continue;
+                }
+                let ok_shared =
+                    (adj_next && dist2(hp, si_p1) <= 1e-6 * span) || (adj_prev && dist2(hp, si_p0) <= 1e-6 * span);
+                if !ok_shared {
+                    return Err(GeomError(format!(
+                        "Contour '{}' self-intersects between segments {i} and {j} at ({:.6e}, {:.6e})",
+                        op_name, hp[0], hp[1]
+                    )));
+                }
+            }
+        }
+    }
+
+    let area = dsegs_signed_area(&segs);
+    if !area.is_finite() || area.abs() <= 1e-12 * span * span {
+        return Err(GeomError(format!("Contour '{}' collapsed to degenerate zero area ({:.3e})", op_name, area)));
+    }
+    if area < 0.0 {
+        for s in &mut segs {
+            s.geom = s.geom.reversed();
+        }
+        segs.reverse();
+    }
+    Ok(segs)
+}
+
+pub(crate) fn eval_contour_shape(
+    op_name: &str,
+    raw_segs: &[crate::model::ContourSeg],
+    env: &crate::expr::Env,
+) -> GeomResult<LShape> {
+    if raw_segs.is_empty() {
+        return Err(GeomError(format!("Contour '{}' must not be empty", op_name)));
+    }
+    let mut segs = Vec::with_capacity(raw_segs.len());
+    for (i, seg) in raw_segs.iter().enumerate() {
+        let role = seg.role().map(str::to_string).unwrap_or_else(|| format!("e{i}"));
+        let geom = match seg {
+            crate::model::ContourSeg::Line { p0, p1, .. } => {
+                DGeom::Line { p0: env.eval2(p0, "contour line start")?, p1: env.eval2(p1, "contour line end")? }
+            }
+            crate::model::ContourSeg::Arc { p0, p1, center, ccw, .. } => {
+                let q0 = env.eval2(p0, "contour arc start")?;
+                let q1 = env.eval2(p1, "contour arc end")?;
+                let c = env.eval2(center, "contour arc center")?;
+                let r0 = dist2(q0, c);
+                let r1 = dist2(q1, c);
+                let r_avg = 0.5 * (r0 + r1);
+                if !r0.is_finite() || !r1.is_finite() || r_avg <= 1e-15 {
+                    return Err(GeomError(format!(
+                        "Contour '{}' arc segment {i} has zero or non-finite radius",
+                        op_name
+                    )));
+                }
+                if (r0 - r1).abs() > 1e-6 * r_avg.max(1e-12) {
+                    return Err(GeomError(format!(
+                        "Contour '{}' arc segment {i} endpoints differ in radius ({r0:.6e} vs {r1:.6e})",
+                        op_name
+                    )));
+                }
+                let a0 = (q0[1] - c[1]).atan2(q0[0] - c[0]);
+                let a1 = (q1[1] - c[1]).atan2(q1[0] - c[0]);
+                let sweep = if dist2(q0, q1) <= 1e-12 * r_avg {
+                    if *ccw {
+                        TAU
+                    } else {
+                        -TAU
+                    }
+                } else {
+                    let da = (a1 - a0).rem_euclid(TAU);
+                    if *ccw {
+                        if da <= 1e-12 {
+                            TAU
+                        } else {
+                            da
+                        }
+                    } else if (TAU - da) <= 1e-12 {
+                        -TAU
+                    } else {
+                        -(TAU - da)
+                    }
+                };
+                DGeom::Arc { c, r: r_avg, a0, sweep }
+            }
+            crate::model::ContourSeg::QuadBezier { p0, p1, p2, .. } => DGeom::QuadBezier {
+                p0: env.eval2(p0, "contour quad p0")?,
+                p1: env.eval2(p1, "contour quad p1")?,
+                p2: env.eval2(p2, "contour quad p2")?,
+            },
+            crate::model::ContourSeg::CubicBezier { p0, p1, p2, p3, .. } => DGeom::CubicBezier {
+                p0: env.eval2(p0, "contour cubic p0")?,
+                p1: env.eval2(p1, "contour cubic p1")?,
+                p2: env.eval2(p2, "contour cubic p2")?,
+                p3: env.eval2(p3, "contour cubic p3")?,
+            },
+        };
+        segs.push(DSeg { geom, role });
+    }
+    Ok(LShape::Contour { segs: validate_and_orient_contour(segs, op_name)? })
+}
+
+fn solve_fillet_corner(prev: &DGeom, next: &DGeom, r: f64, span: f64) -> GeomResult<Option<(f64, f64, DGeom)>> {
+    let lp = prev.length();
+    let ln = next.length();
+    let t_prev = prev.unit_tangent_u(1.0);
+    let t_next = next.unit_tangent_u(0.0);
+    let cr = cross2(t_prev, t_next);
+    let dp = dot2(t_prev, t_next);
+    // Smooth G1 continuation
+    if cr.abs() <= 1e-10 && dp > 0.0 {
+        return Ok(None);
+    }
+    // 180 deg hairpin reversal
+    if cr.abs() <= 1e-10 && dp < 0.0 {
+        return Err(GeomError("corner reversal collapsed to degenerate hairpin".into()));
+    }
+    // Closed form for Line-Line
+    if let (DGeom::Line { .. }, DGeom::Line { .. }) = (prev, next) {
+        let d1 = [-t_prev[0], -t_prev[1]];
+        let d2 = t_next;
+        let cos_a = dot2(d1, d2).clamp(-1.0, 1.0);
+        let sin_a = cross2(d1, d2).abs();
+        if 1.0 + cos_a <= 1e-12 {
+            return Err(GeomError("corner collapsed to degenerate hairpin".into()));
+        }
+        let tan_half = if cos_a >= 0.0 { sin_a / (1.0 + cos_a) } else { (1.0 - cos_a) / sin_a };
+        let d_trim = r / tan_half;
+        let bis_sum = add2(d1, d2);
+        let bl = norm2(bis_sum);
+        if bl <= 1e-30 {
+            return Err(GeomError("corner collapsed to degenerate hairpin".into()));
+        }
+        let bis = mul2(bis_sum, 1.0 / bl);
+        let (_, vertex) = prev.endpoints();
+        let center = add2(vertex, mul2(bis, r.hypot(d_trim)));
+        let p_start = add2(vertex, mul2(d1, d_trim));
+        let _p_end = add2(vertex, mul2(d2, d_trim));
+        let a0 = (p_start[1] - center[1]).atan2(p_start[0] - center[0]);
+        let sweep_mag = std::f64::consts::PI - cos_a.acos();
+        let sweep = if cross2(d1, d2) < 0.0 { sweep_mag } else { -sweep_mag };
+        let u0 = (1.0 - d_trim / lp).clamp(0.0, 1.0);
+        let v0 = (d_trim / ln).clamp(0.0, 1.0);
+        if d_trim > lp + 1e-9 * span || d_trim > ln + 1e-9 * span {
+            return Err(GeomError("fillet radius overflows edge: collapsed to degenerate".into()));
+        }
+        return Ok(Some((1.0 - u0, v0, DGeom::Arc { c: center, r, a0, sweep })));
+    }
+
+    // General Newton-Raphson solver for curved/mixed corners:
+    // F(u, v) = (prev(u) + sign * r * n_left(u)) - (next(v) + sign * r * n_left(v)) = 0.
+    let sign = if cr >= 0.0 { 1.0 } else { -1.0 };
+    let n_left = |t: V2| [-t[1], t[0]];
+    let offset_pt = |g: &DGeom, u: f64| -> V2 {
+        let p = g.eval_u(u);
+        let nl = n_left(g.unit_tangent_u(u));
+        [p[0] + sign * r * nl[0], p[1] + sign * r * nl[1]]
+    };
+
+    // Linear tangent initial guess
+    let cos_init = (-dot2(t_prev, t_next)).clamp(-1.0, 1.0);
+    let sin_init = cross2(t_prev, t_next).abs().max(1e-6);
+    let tan_half_init = if cos_init >= 0.0 { sin_init / (1.0 + cos_init) } else { (1.0 - cos_init) / sin_init };
+    let d_init = (r / tan_half_init).min(0.45 * lp.min(ln));
+    let mut u = (1.0 - d_init / lp).clamp(0.01, 0.99);
+    let mut v = (d_init / ln).clamp(0.01, 0.99);
+
+    let f_val = |uu: f64, vv: f64| sub2(offset_pt(prev, uu), offset_pt(next, vv));
+    let eps = 1e-6;
+    for _ in 0..40 {
+        let f = f_val(u, v);
+        let err = norm2(f);
+        if err <= 1e-12 * r.max(span) {
+            break;
+        }
+        let du = mul2(
+            sub2(f_val((u + eps).min(1.0), v), f_val((u - eps).max(0.0), v)),
+            1.0 / ((u + eps).min(1.0) - (u - eps).max(0.0)).max(1e-12),
+        );
+        let dv = mul2(
+            sub2(f_val(u, (v + eps).min(1.0)), f_val(u, (v - eps).max(0.0))),
+            1.0 / ((v + eps).min(1.0) - (v - eps).max(0.0)).max(1e-12),
+        );
+        let det = cross2(du, dv);
+        if det.abs() <= 1e-24 * span * span {
+            break;
+        }
+        let step_u = -cross2(f, dv) / det;
+        let step_v = -cross2(du, f) / det;
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        while alpha >= 1e-4 {
+            let nu = (u + alpha * step_u).clamp(0.0, 1.0);
+            let nv = (v + alpha * step_v).clamp(0.0, 1.0);
+            if norm2(f_val(nu, nv)) < err {
+                u = nu;
+                v = nv;
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    let c1 = offset_pt(prev, u);
+    let c2 = offset_pt(next, v);
+    if dist2(c1, c2) > 1e-7 * r.max(span) {
+        return Err(GeomError("Fillet2d radius collapsed to degenerate geometry on curved corner".into()));
+    }
+    let center = [0.5 * (c1[0] + c2[0]), 0.5 * (c1[1] + c2[1])];
+    let p_start = prev.eval_u(u);
+    let p_end = next.eval_u(v);
+    let tu = prev.unit_tangent_u(u);
+    let tv = next.unit_tangent_u(v);
+    let a0 = (p_start[1] - center[1]).atan2(p_start[0] - center[0]);
+    let a1 = (p_end[1] - center[1]).atan2(p_end[0] - center[0]);
+    let ccw_arc = cross2(tu, tv) >= 0.0;
+    let da = (a1 - a0).rem_euclid(TAU);
+    let sweep = if ccw_arc {
+        if da <= 1e-12 {
+            TAU
+        } else {
+            da
+        }
+    } else if (TAU - da) <= 1e-12 {
+        -TAU
+    } else {
+        -(TAU - da)
+    };
+    Ok(Some((1.0 - u, v, DGeom::Arc { c: center, r, a0, sweep })))
+}
+
+pub(crate) fn fillet_dsegs(segs: &[DSeg], radius: f64, corners: &[usize], op_name: &str) -> GeomResult<Vec<DSeg>> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(GeomError(format!(
+            "Fillet2d '{}' radius must be a finite positive number (got {radius})",
+            op_name
+        )));
+    }
+    let n = segs.len();
+    if n < 2 {
+        if !corners.is_empty() {
+            return Err(GeomError(format!(
+                "Fillet2d '{}' corner index {} is out of bounds for smooth 1-segment profile (0 corners)",
+                op_name, corners[0]
+            )));
+        }
+        return Ok(segs.to_vec());
+    }
+    let mut active = vec![corners.is_empty(); n];
+    for &c in corners {
+        if c >= n {
+            return Err(GeomError(format!(
+                "Fillet2d '{}' corner index {c} is out of bounds for {n}-segment profile",
+                op_name
+            )));
+        }
+        active[c] = true;
+    }
+    let span = dsegs_bbox(segs).diagonal().max(1e-6);
+    let mut trim_u_start = vec![0.0_f64; n];
+    let mut trim_u_end = vec![0.0_f64; n];
+    let mut corner_arc: Vec<Option<DGeom>> = vec![None; n];
+    for k in 0..n {
+        if !active[k] {
+            continue;
+        }
+        let ip = (k + n - 1) % n;
+        match solve_fillet_corner(&segs[ip].geom, &segs[k].geom, radius, span) {
+            Ok(Some((u_from_end, u_from_start, arc))) => {
+                trim_u_end[ip] = u_from_end;
+                trim_u_start[k] = u_from_start;
+                corner_arc[k] = Some(arc);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(GeomError(format!("Fillet2d '{}' corner {k}: {}", op_name, e)));
+            }
+        }
+    }
+    for i in 0..n {
+        if trim_u_start[i] + trim_u_end[i] > 1.0 + 1e-9 {
+            return Err(GeomError(format!(
+                "Fillet2d '{}' radius {radius} overflows edge {i} ('{}'): collapsed to degenerate",
+                op_name, segs[i].role
+            )));
+        }
+    }
+    let mut out = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        if let Some(arc) = corner_arc[i].take() {
+            out.push(DSeg { geom: arc, role: format!("fillet_{i}") });
+        }
+        if let Some(trimmed) = segs[i].geom.trim_params(trim_u_start[i], 1.0 - trim_u_end[i]) {
+            if trimmed.length() > 1e-11 * span {
+                out.push(DSeg { geom: trimmed, role: segs[i].role.clone() });
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(GeomError(format!("Fillet2d '{}' collapsed to degenerate empty profile", op_name)));
+    }
+    validate_and_orient_contour(out, op_name)
+}
+
+pub(crate) fn chamfer_dsegs(segs: &[DSeg], dist: f64, corners: &[usize], op_name: &str) -> GeomResult<Vec<DSeg>> {
+    if !dist.is_finite() || dist <= 0.0 {
+        return Err(GeomError(format!(
+            "Chamfer2d '{}' distance must be a finite positive number (got {dist})",
+            op_name
+        )));
+    }
+    let n = segs.len();
+    if n < 2 {
+        if !corners.is_empty() {
+            return Err(GeomError(format!(
+                "Chamfer2d '{}' corner index {} is out of bounds for smooth 1-segment profile (0 corners)",
+                op_name, corners[0]
+            )));
+        }
+        return Ok(segs.to_vec());
+    }
+    let mut active = vec![corners.is_empty(); n];
+    for &c in corners {
+        if c >= n {
+            return Err(GeomError(format!(
+                "Chamfer2d '{}' corner index {c} is out of bounds for {n}-segment profile",
+                op_name
+            )));
+        }
+        active[c] = true;
+    }
+    let span = dsegs_bbox(segs).diagonal().max(1e-6);
+    let lens: Vec<f64> = segs.iter().map(|s| s.geom.length()).collect();
+    let mut trim_u_start = vec![0.0_f64; n];
+    let mut trim_u_end = vec![0.0_f64; n];
+    let mut corner_bevel: Vec<Option<DGeom>> = vec![None; n];
+    for k in 0..n {
+        if !active[k] {
+            continue;
+        }
+        let ip = (k + n - 1) % n;
+        let tp = segs[ip].geom.unit_tangent_u(1.0);
+        let tn = segs[k].geom.unit_tangent_u(0.0);
+        if cross2(tp, tn).abs() <= 1e-10 && dot2(tp, tn) > 0.0 {
+            continue;
+        }
+        if dist > lens[ip] + 1e-9 * span || dist > lens[k] + 1e-9 * span {
+            return Err(GeomError(format!(
+                "Chamfer2d '{}' distance {dist} overflows adjacent edges at corner {k}: collapsed to degenerate",
+                op_name
+            )));
+        }
+        let u_prev = segs[ip].geom.param_at_arc_length((lens[ip] - dist).max(0.0));
+        let u_next = segs[k].geom.param_at_arc_length(dist.min(lens[k]));
+        let p0 = segs[ip].geom.eval_u(u_prev);
+        let p1 = segs[k].geom.eval_u(u_next);
+        if dist2(p0, p1) <= 1e-12 * span {
+            return Err(GeomError(format!("Chamfer2d '{}' at corner {k} collapsed to degenerate zero bevel", op_name)));
+        }
+        trim_u_end[ip] = 1.0 - u_prev;
+        trim_u_start[k] = u_next;
+        corner_bevel[k] = Some(DGeom::Line { p0, p1 });
+    }
+    for i in 0..n {
+        if trim_u_start[i] + trim_u_end[i] > 1.0 + 1e-9 {
+            return Err(GeomError(format!(
+                "Chamfer2d '{}' distance {dist} overflows edge {i} ('{}'): collapsed to degenerate",
+                op_name, segs[i].role
+            )));
+        }
+    }
+    let mut out = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        if let Some(bevel) = corner_bevel[i].take() {
+            out.push(DSeg { geom: bevel, role: format!("chamfer_{i}") });
+        }
+        if let Some(trimmed) = segs[i].geom.trim_params(trim_u_start[i], 1.0 - trim_u_end[i]) {
+            if trimmed.length() > 1e-11 * span {
+                out.push(DSeg { geom: trimmed, role: segs[i].role.clone() });
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(GeomError(format!("Chamfer2d '{}' collapsed to degenerate empty profile", op_name)));
+    }
+    validate_and_orient_contour(out, op_name)
 }
 
 impl Prim {
@@ -1807,9 +2570,163 @@ pub enum SolidGeom {
     Prism { shape: LShape, xf: Xf2, z: (f64, f64), axis: usize, style: Style },
     Body(Body),
     Revolved(Revolved),
+    RevolvedSolid(RevolvedSolid),
     Poly(Poly3),
     Swept(crate::sweep_loft::SweepSolid),
     Lofted(crate::sweep_loft::LoftedSolid),
+}
+
+/// Partial and/or curved solid of revolution in the canonical right-handed axis frame
+/// (`local Z` = revolution axis, `(rho, z)` = closed CCW meridian profile with `rho >= 0`,
+/// swept over `[start_rad, start_rad + sweep_rad]` with `0 < |sweep_rad| <= TAU`).
+#[derive(Clone, Debug)]
+pub struct RevolvedSolid {
+    pub segs: Vec<DSeg>,
+    pub shape: LShape,
+    pub start_rad: f64,
+    pub sweep_rad: f64,
+}
+
+impl RevolvedSolid {
+    pub fn is_full(&self) -> bool {
+        self.sweep_rad.abs() >= TAU - 1e-12
+    }
+
+    pub fn angle_range(&self) -> (f64, f64) {
+        if self.sweep_rad >= 0.0 {
+            (self.start_rad, self.start_rad + self.sweep_rad)
+        } else {
+            (self.start_rad + self.sweep_rad, self.start_rad)
+        }
+    }
+
+    fn meridian_bbox(&self) -> Aabb {
+        dsegs_bbox(&self.segs)
+    }
+
+    pub fn bbox(&self) -> Aabb {
+        let mb = self.meridian_bbox();
+        if mb.is_empty() {
+            return Aabb::EMPTY;
+        }
+        let rmax = mb.hi[0].max(0.0);
+        let (z0, z1) = (mb.lo[1], mb.hi[1]);
+        if self.is_full() {
+            return Aabb::new([-rmax, -rmax, z0], [rmax, rmax, z1]);
+        }
+        let rmin = mb.lo[0].max(0.0);
+        let (a_lo, a_hi) = self.angle_range();
+        let mut xlo = f64::INFINITY;
+        let mut xhi = f64::NEG_INFINITY;
+        let mut ylo = f64::INFINITY;
+        let mut yhi = f64::NEG_INFINITY;
+        let mut grow_ang = |ang: f64| {
+            let (s, c) = ang.sin_cos();
+            for r in [rmin, rmax] {
+                let x = r * c;
+                let y = r * s;
+                xlo = xlo.min(x);
+                xhi = xhi.max(x);
+                ylo = ylo.min(y);
+                yhi = yhi.max(y);
+            }
+        };
+        grow_ang(a_lo);
+        grow_ang(a_hi);
+        let span = a_hi - a_lo;
+        for q in 0..8 {
+            let cand = (q as f64) * std::f64::consts::FRAC_PI_2;
+            let rel = (cand - a_lo).rem_euclid(TAU);
+            if rel <= span + 1e-12 {
+                grow_ang(a_lo + rel);
+            }
+        }
+        Aabb::new([xlo, ylo, z0], [xhi, yhi, z1])
+    }
+
+    fn contains_angle(&self, phi: f64) -> bool {
+        if self.is_full() {
+            return true;
+        }
+        let (a_lo, a_hi) = self.angle_range();
+        (phi - a_lo).rem_euclid(TAU) <= (a_hi - a_lo) + 1e-12
+    }
+
+    fn meridian_inside_and_dist_off_axis(&self, q: V2) -> (bool, f64) {
+        let diag = self.meridian_bbox().diagonal().max(1e-30);
+        let axis_tol = 1e-12 * diag;
+        let mut d_off = f64::INFINITY;
+        for s in &self.segs {
+            let is_axis_line = match s.geom {
+                DGeom::Line { p0, p1 } => p0[0].abs() <= axis_tol && p1[0].abs() <= axis_tol,
+                _ => false,
+            };
+            if !is_axis_line {
+                d_off = d_off.min(dgeom_dist(&s.geom, q));
+            }
+        }
+        let inside = self.shape.sdf(q) < 0.0;
+        if !d_off.is_finite() {
+            d_off = self.shape.sdf(q).abs();
+        }
+        (inside, d_off)
+    }
+
+    pub fn sdf(&self, p: V3) -> f64 {
+        let p_xy = [p[0], p[1]];
+        let rho = p_xy[0].hypot(p_xy[1]);
+        let q2 = [rho, p[2]];
+        let (inside_mer, d_mer_abs) = self.meridian_inside_and_dist_off_axis(q2);
+        if self.is_full() {
+            return if inside_mer { -d_mer_abs } else { d_mer_abs };
+        }
+        let phi = p_xy[1].atan2(p_xy[0]);
+        let in_sec = rho <= 1e-14 || self.contains_angle(phi);
+        let (a_lo, a_hi) = self.angle_range();
+
+        // Distance from p to one flat meridian cap at azimuth ang (inward cap normal points into sector).
+        let cap_dist = |ang: f64, is_lo: bool| -> (f64, f64) {
+            let (s, c) = ang.sin_cos();
+            let u = [c, s];
+            // Normal pointing inside the sector across this cap ray
+            let n_in = if is_lo { [-s, c] } else { [s, -c] };
+            let r_proj = dot2(p_xy, u);
+            let h_perp = dot2(p_xy, n_in);
+            let d_in_mer = if r_proj >= 0.0 {
+                self.shape.sdf([r_proj, p[2]])
+            } else {
+                // Points with r_proj < 0 lie outside the r >= 0 meridian half-plane.
+                self.shape.sdf([0.0, p[2]]).max(0.0).hypot(-r_proj)
+            };
+            let d_in_cap = d_in_mer.max(0.0);
+            (d_in_cap.hypot(h_perp), h_perp)
+        };
+
+        let (d_c0, h0) = cap_dist(a_lo, true);
+        let (d_c1, h1) = cap_dist(a_hi, false);
+        let min_cap = d_c0.min(d_c1);
+
+        if in_sec && inside_mer {
+            // Strictly inside: nearest boundary is either the off-axis revolved skin or one of the two end caps.
+            let cap_in = if h0 >= 0.0 && h1 >= 0.0 {
+                d_c0.min(d_c1)
+            } else if h0 >= 0.0 {
+                d_c0
+            } else {
+                d_c1
+            };
+            -d_mer_abs.min(cap_in)
+        } else if in_sec {
+            d_mer_abs.min(min_cap)
+        } else {
+            min_cap
+        }
+    }
+
+    pub fn key(&self, h: &mut Hasher64) {
+        h.u64(14).f64(self.start_rad).f64(self.sweep_rad);
+        self.shape.hash(h);
+    }
 }
 
 impl SolidGeom {
@@ -1832,6 +2749,7 @@ impl SolidGeom {
             }
             SolidGeom::Body(b) => b.bbox(),
             SolidGeom::Revolved(r) => r.bbox(),
+            SolidGeom::RevolvedSolid(r) => r.bbox(),
             SolidGeom::Poly(q) => q.bbox(),
             SolidGeom::Swept(s) => s.local_bbox(),
             SolidGeom::Lofted(l) => l.local_bbox(),
@@ -1843,6 +2761,7 @@ impl SolidGeom {
         match self {
             SolidGeom::Body(b) => b.sdf(p),
             SolidGeom::Revolved(r) => r.sdf(p),
+            SolidGeom::RevolvedSolid(r) => r.sdf(p),
             SolidGeom::Poly(q) => q.sdf(p),
             SolidGeom::Swept(s) => s.local_sdf(p),
             SolidGeom::Lofted(l) => l.local_sdf(p),
@@ -1898,6 +2817,10 @@ impl SolidGeom {
             SolidGeom::Lofted(l) => {
                 h.u64(6);
                 l.key(h);
+            }
+            SolidGeom::RevolvedSolid(r) => {
+                h.u64(14);
+                r.key(h);
             }
         }
     }
@@ -2236,5 +3159,23 @@ mod tests {
             let qm = m.apply(q);
             assert!((pm.sdf(qm) - p.sdf(q)).abs() < 1e-12, "mirrored sdf mismatch at {q:?}");
         }
+    }
+
+    #[test]
+    fn revolved_solid_partial_bbox_and_sdf() {
+        let shape = LShape::Rect { lo: [1.0, 0.0], hi: [2.0, 1.0] };
+        let segs: Vec<DSeg> = shape.local_segs().into_iter().map(|(geom, role)| DSeg { geom, role }).collect();
+        let rev = RevolvedSolid { segs, shape, start_rad: 0.0, sweep_rad: std::f64::consts::FRAC_PI_2 };
+        let bb = rev.bbox();
+        assert!(bb.lo[0].abs() < 1e-12 && (bb.hi[0] - 2.0).abs() < 1e-12);
+        assert!(bb.lo[1].abs() < 1e-12 && (bb.hi[1] - 2.0).abs() < 1e-12);
+        assert!(bb.lo[2].abs() < 1e-12 && (bb.hi[2] - 1.0).abs() < 1e-12);
+        // Inside sector at 45 deg, r = 1.5, z = 0.5 -> dist to nearest surface = 0.5
+        let ang = std::f64::consts::FRAC_PI_4;
+        let pin = [1.5 * ang.cos(), 1.5 * ang.sin(), 0.5];
+        assert!((rev.sdf(pin) - (-0.5)).abs() < 1e-12);
+        // Outside sector at -45 deg, r = 1.5, z = 0.5 -> perpendicular distance to phi=0 cap = 1.5 * sin(45 deg)
+        let pout = [1.5 * ang.cos(), -1.5 * ang.sin(), 0.5];
+        assert!((rev.sdf(pout) - 1.5 * ang.sin()).abs() < 1e-12);
     }
 }

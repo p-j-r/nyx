@@ -465,7 +465,7 @@ fn check_pinch_vertices(ev: &Evaluated, cx: &Complex, findings: &mut Vec<LintFin
         for &ei in inc_edges {
             for &fi in &cx.edges3[ei as usize].faces {
                 let f = &cx.faces[fi as usize];
-                if f.is_sheet() && f.first == f.second {
+                if (f.is_sheet() || f.is_imprint()) && f.first == f.second {
                     continue;
                 }
                 for r in [f.first, f.second].into_iter().flatten() {
@@ -541,7 +541,7 @@ fn check_pinch_2d_complex(
         let mut p2_vert: Option<V2> = None;
         for &ei in &vx.edges {
             let ed = &c2.edges[ei as usize];
-            if ed.is_sheet() && ed.left == ed.right {
+            if (ed.is_sheet() || ed.is_imprint()) && ed.left == ed.right {
                 continue;
             }
             let c = &c2.curves[ed.curve as usize];

@@ -32,6 +32,9 @@ fn sample(t: Ty) -> Value {
         Ty::Spine => json!([{ "Line": { "p0": [0.0, 0.0, 0.0], "p1": [0.0, 0.0, 1.0] } }]),
         Ty::LoftSections => json!([{ "profile": "p", "origin": [0.0, 0.0, 0.0] }]),
         Ty::LoftInterp => json!("Linear"),
+        Ty::ContourSegs => json!([{ "Line": { "p0": [0.0, 0.0], "p1": [1.0, 0.0] } }]),
+        Ty::Indices => json!([0, 1]),
+        Ty::OffsetJoin => json!("Miter"),
     }
 }
 
@@ -55,7 +58,7 @@ fn every_kind_is_described_once_with_its_serde_fields() {
     let all = all();
     let kinds: BTreeSet<_> = all.iter().map(|d| d.kind).collect();
     assert_eq!(kinds.len(), all.len(), "a kind is described twice");
-    assert_eq!(all.len(), 27, "the number of Op variants");
+    assert_eq!(all.len(), 33, "the number of Op variants");
     for d in &all {
         let op = build_op(&list, d.kind, &required_args(d)).unwrap_or_else(|e| panic!("{}: {e}", d.kind));
         assert_eq!(kind_of(&op), d.kind);
@@ -120,6 +123,12 @@ fn refusals_say_what_is_wrong_in_plain_words() {
 fn tool_names_are_snake_case() {
     assert_eq!(tool_name("Rect"), "add_rect");
     assert_eq!(tool_name("RoundedRect"), "add_rounded_rect");
+    assert_eq!(tool_name("Contour"), "add_contour");
+    assert_eq!(tool_name("Fillet2d"), "add_fillet2d");
+    assert_eq!(tool_name("Chamfer2d"), "add_chamfer2d");
+    assert_eq!(tool_name("Offset2d"), "add_offset2d");
+    assert_eq!(tool_name("Imprint"), "add_imprint");
+    assert_eq!(tool_name("Split"), "add_split");
     let names: BTreeSet<String> = all().iter().map(|d| tool_name(d.kind)).collect();
     assert_eq!(names.len(), all().len());
 }

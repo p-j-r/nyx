@@ -1,6 +1,6 @@
 {
-  "command_count": 133,
-  "catalog_hash": "b3:8320bf76aa253031f6295d0eab3488dc",
+  "command_count": 141,
+  "catalog_hash": "b3:682bf277cd86d4ce38a9f8fcfac72498",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -140,6 +140,46 @@
       ],
       "example": "{\"cmd\":\"add_box\",\"args\":{\"max\":[0.0,0.0,0.0],\"min\":[0.0,0.0,0.0]}}",
       "doc_file": "docs/api/add_box.md"
+    },
+    {
+      "name": "add_chamfer2d",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "2D chamfer",
+      "description": "Inserts symmetric linear bevels of `dist` at all (`corners` empty) or selected 0-based corners of a 2D closed profile. [build; dimensions [2]]",
+      "signature": "add_chamfer2d(dist: number or text, target: text or integer, [corners: list of integer], [name: text])",
+      "arguments": [
+        {
+          "name": "corners",
+          "type": "list of integer",
+          "required": false,
+          "default": "[]",
+          "description": "0-based corner indices to chamfer (empty: all corners)"
+        },
+        {
+          "name": "dist",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "chamfer setback distance in metres (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 2D closed profile feature. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_chamfer2d\",\"args\":{\"dist\":0.0,\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/add_chamfer2d.md"
     },
     {
       "name": "add_chip_stack",
@@ -407,6 +447,32 @@
       "doc_file": "docs/api/add_cone.md"
     },
     {
+      "name": "add_contour",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Contour",
+      "description": "Closed parametric 2D contour in the x-z cross-section with `Line`, circular `Arc`, `QuadBezier`, and `CubicBezier` segments. [shape; dimensions [2]]",
+      "signature": "add_contour(segs: list of object, [name: text])",
+      "arguments": [
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "segs",
+          "type": "list of object",
+          "required": true,
+          "default": null,
+          "description": "ordered 2D contour segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`) forming a closed loop. each item: {\"Line\": {p0, p1, role?}} \\"
+        }
+      ],
+      "example": "{\"cmd\":\"add_contour\",\"args\":{\"segs\":[{}]}}",
+      "doc_file": "docs/api/add_contour.md"
+    },
+    {
       "name": "add_cut",
       "category": "Geometry & Meshing",
       "access": "edit",
@@ -619,6 +685,79 @@
       ],
       "example": "{\"cmd\":\"add_extrude\",\"args\":{\"from\":0.0,\"profile\":\"<profile>\",\"to\":0.0}}",
       "doc_file": "docs/api/add_extrude.md"
+    },
+    {
+      "name": "add_fillet2d",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "2D fillet",
+      "description": "Inserts circular tangent arc blends of `radius` at all (`corners` empty) or selected 0-based corners of a 2D closed profile. [build; dimensions [2]]",
+      "signature": "add_fillet2d(radius: number or text, target: text or integer, [corners: list of integer], [name: text])",
+      "arguments": [
+        {
+          "name": "corners",
+          "type": "list of integer",
+          "required": false,
+          "default": "[]",
+          "description": "0-based corner indices to fillet (empty: all corners)"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "radius",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "fillet arc radius in metres (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 2D closed profile feature. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_fillet2d\",\"args\":{\"radius\":0.0,\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/add_fillet2d.md"
+    },
+    {
+      "name": "add_imprint",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Imprint",
+      "description": "Non-destructively imprints `tool` curves (2D) or faces/sheet/solid (3D) onto `target`, creating conformal boundary patches or internal baffles while preserving target volume/area. [build; dimensions [2, 3]]",
+      "signature": "add_imprint(target: text or integer, tool: text or integer, [name: text])",
+      "arguments": [
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the target feature to imprint onto. the name of an earlier feature (or its id)"
+        },
+        {
+          "name": "tool",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the tool curve, sheet, or solid feature. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_imprint\",\"args\":{\"target\":\"<target>\",\"tool\":\"<tool>\"}}",
+      "doc_file": "docs/api/add_imprint.md"
     },
     {
       "name": "add_intersect",
@@ -884,6 +1023,46 @@
       ],
       "example": "{\"cmd\":\"add_material\",\"args\":{\"name\":\"<name>\",\"toml\":\"<toml>\"}}",
       "doc_file": "docs/api/add_material.md"
+    },
+    {
+      "name": "add_offset2d",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "2D offset",
+      "description": "Exact 2D offset of a closed 2D profile by signed `delta` (`> 0` outward, `< 0` inward) with `join` style and self-intersection trimming. [build; dimensions [2]]",
+      "signature": "add_offset2d(delta: number or text, target: text or integer, [join: text: `Miter`, `Round`, `Bevel`, `miter`, `round`, `bevel`], [name: text])",
+      "arguments": [
+        {
+          "name": "delta",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "signed offset distance in metres (> 0 outward, < 0 inward). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "join",
+          "type": "text: `Miter`, `Round`, `Bevel`, `miter`, `round`, `bevel`",
+          "required": false,
+          "default": "Round",
+          "description": "corner join style: `Miter`, `Round` (default), or `Bevel`"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 2D closed profile feature. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_offset2d\",\"args\":{\"delta\":0.0,\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/add_offset2d.md"
     },
     {
       "name": "add_overlay",
@@ -1355,9 +1534,16 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Revolve",
-      "description": "A full turn of a Rect or Polygon profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height; supports 3D Booleans and flush/transverse intersections. [build; dimensions [3]]",
-      "signature": "add_revolve(center: list of 3 (number or text), profile: text or integer, [axis: text: `X`, `Y`, `Z`], [name: text])",
+      "description": "A full or partial turn (`0 < |angle_deg| <= 360`, starting at `start_deg`) of a straight or curved 2D profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and height along the axis; supports 3D Booleans and flush/transverse intersections. [build; dimensions [3]]",
+      "signature": "add_revolve(center: list of 3 (number or text), profile: text or integer, [angle_deg: number or text], [axis: text: `X`, `Y`, `Z`], [name: text], [start_deg: number or text])",
       "arguments": [
+        {
+          "name": "angle_deg",
+          "type": "number or text",
+          "required": false,
+          "default": "360.0",
+          "description": "sweep angle in degrees (0 < \\"
+        },
         {
           "name": "axis",
           "type": "text: `X`, `Y`, `Z`",
@@ -1385,6 +1571,13 @@
           "required": true,
           "default": null,
           "description": "the 2D profile feature. the name of an earlier feature (or its id)"
+        },
+        {
+          "name": "start_deg",
+          "type": "number or text",
+          "required": false,
+          "default": "0.0",
+          "description": "starting azimuth angle in degrees (default 0). a number in metres (or the unit of the field) or an expression over the model parameters"
         }
       ],
       "example": "{\"cmd\":\"add_revolve\",\"args\":{\"center\":[0.0,0.0,0.0],\"profile\":\"<profile>\"}}",
@@ -1558,6 +1751,39 @@
       "doc_file": "docs/api/add_sphere.md"
     },
     {
+      "name": "add_split",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Split",
+      "description": "Non-destructively partitions `target` along `tool`, keeping all resulting pieces separated by shared conformal interfaces. [build; dimensions [2, 3]]",
+      "signature": "add_split(target: text or integer, tool: text or integer, [name: text])",
+      "arguments": [
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the feature to partition. the name of an earlier feature (or its id)"
+        },
+        {
+          "name": "tool",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the cutting curve, sheet, or solid feature. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_split\",\"args\":{\"target\":\"<target>\",\"tool\":\"<tool>\"}}",
+      "doc_file": "docs/api/add_split.md"
+    },
+    {
       "name": "add_sweep",
       "category": "Engine",
       "access": "edit",
@@ -1696,7 +1922,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Transform",
-      "description": "Moves, rotates, mirrors or scales a feature; the steps apply in order. [build; dimensions [2, 3]]",
+      "description": "Moves, rotates, mirrors or scales (uniform `Scale` or anisotropic `ScaleAniso`) a feature; the steps apply in order. [build; dimensions [2, 3]]",
       "signature": "add_transform(input: text or integer, steps: list of object, [name: text])",
       "arguments": [
         {
@@ -1718,7 +1944,7 @@
           "type": "list of object",
           "required": true,
           "default": null,
-          "description": "list of steps in the serde form of TStep. each item: {\"Translate\": [dx, dy, dz]} \\"
+          "description": "list of steps in the serde form of TStep (including Translate, Rotate, Mirror, Scale, ScaleAniso). each item: {\"Translate\": [dx, dy, dz]} \\"
         }
       ],
       "example": "{\"cmd\":\"add_transform\",\"args\":{\"input\":\"<input>\",\"steps\":[]}}",
@@ -1749,6 +1975,60 @@
       ],
       "example": "{\"cmd\":\"add_union\",\"args\":{\"ids\":[]}}",
       "doc_file": "docs/api/add_union.md"
+    },
+    {
+      "name": "align",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Align a feature's bounding box to another feature",
+      "description": "Evaluates the 2D/3D bounding boxes of `target` and `to`, computes a translation aligning `target`'s `min`/`center`/`max` coordinate(s) to `to`'s along selected `axes` (`\"x\"`, `\"y\"`, `\"z\"`, `[\"x\", \"y\"]`, etc.) plus optional `offset`, and appends a parametric `Op::Transform` (`TStep::Translate`) feature.",
+      "signature": "align(target: text or integer, to: text or integer, [axes: text or list of text], [mode: text or object], [name: text], [offset: number or text or list of number or text])",
+      "arguments": [
+        {
+          "name": "axes",
+          "type": "text or list of text",
+          "required": false,
+          "default": null,
+          "description": "axis or axes to align (`\"x\"`, `\"y\"`, `\"z\"`, `[\"x\", \"y\"]`, etc.; default all active axes)"
+        },
+        {
+          "name": "mode",
+          "type": "text or object",
+          "required": false,
+          "default": null,
+          "description": "bounding-box anchor (`\"min\"`, `\"center\"` default, `\"max\"`, or `{ target, to }`)"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional name for the created Transform feature; default `transform1`, `transform2`, ..."
+        },
+        {
+          "name": "offset",
+          "type": "number or text or list of number or text",
+          "required": false,
+          "default": null,
+          "description": "optional offset in metres added along the aligned axes (scalar applied per selected axis, or [dx, dz] / [dx, dy, dz] vector, default 0.0)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "feature name or id to move"
+        },
+        {
+          "name": "to",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "reference feature name or id to align to"
+        }
+      ],
+      "example": "{\"cmd\":\"align\",\"args\":{\"target\":\"<target>\",\"to\":\"<to>\"}}",
+      "doc_file": "docs/api/align.md"
     },
     {
       "name": "analyse",
@@ -4933,6 +5213,60 @@
       ],
       "example": "{\"cmd\":\"pce_surrogate\",\"args\":{}}",
       "doc_file": "docs/api/pce_surrogate.md"
+    },
+    {
+      "name": "place_on",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Place a feature onto a reference feature's face",
+      "description": "Evaluates the 2D/3D bounding boxes of `target` and `on`, computes a translation placing `target` flush onto `on`'s `face` (`\"zmax\"` default in 3D/2D) with optional `clearance` gap and tangential `align` (`\"center\"` default, `\"min\"`, `\"max\"`, or `\"none\"`), and appends a parametric `Op::Transform` (`TStep::Translate`) feature.",
+      "signature": "place_on(on: text or integer, target: text or integer, [align: text or list of text or object], [clearance: number or text], [face: text: `xmin`, `xmax`, `ymin`, `ymax`, `zmin`, `zmax`], [name: text])",
+      "arguments": [
+        {
+          "name": "align",
+          "type": "text or list of text or object",
+          "required": false,
+          "default": null,
+          "description": "tangential alignment along transverse axes (`\"center\"` default, `\"min\"`, `\"max\"`, or `\"none\"`; or per-axis list/map)"
+        },
+        {
+          "name": "clearance",
+          "type": "number or text",
+          "required": false,
+          "default": null,
+          "description": "optional gap distance normal to `face` in metres (or parameter expression, default 0.0)"
+        },
+        {
+          "name": "face",
+          "type": "text: `xmin`, `xmax`, `ymin`, `ymax`, `zmin`, `zmax`",
+          "required": false,
+          "default": null,
+          "description": "face of `on` (`\"zmax\"` default; in 2D `\"zmin\"`/`\"zmax\"` and `\"ymin\"`/`\"ymax\"` address the vertical x-z cross-section axis)"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional name for the created Transform feature; default `transform1`, `transform2`, ..."
+        },
+        {
+          "name": "on",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "reference feature name or id whose face `target` sits on"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "feature name or id to move"
+        }
+      ],
+      "example": "{\"cmd\":\"place_on\",\"args\":{\"on\":\"<on>\",\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/place_on.md"
     },
     {
       "name": "pml_diagnostics",

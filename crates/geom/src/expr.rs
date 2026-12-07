@@ -1030,6 +1030,10 @@ impl Env {
         }
     }
 
+    pub fn eval2(&self, e: &[Expr; 2], what: &str) -> GeomResult<[f64; 2]> {
+        Ok([self.eval(&e[0], what)?, self.eval(&e[1], what)?])
+    }
+
     /// Evaluates `e` and its exact first derivative with respect to scalar parameter `param`.
     pub fn eval_dual(&self, e: &Expr, param: &str, what: &str) -> GeomResult<Dual> {
         match e {

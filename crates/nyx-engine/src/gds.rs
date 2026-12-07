@@ -547,6 +547,31 @@ fn infer_xy_bbox(list: &geom::model::FeatureList) -> Result<[f64; 4], Error> {
                     }
                 }
             }
+            Op::Contour { segs } => {
+                for seg in segs {
+                    match seg {
+                        geom::model::ContourSeg::Line { p0, p1, .. } => {
+                            include(val(&p0[0])?, val(&p0[1])?);
+                            include(val(&p1[0])?, val(&p1[1])?);
+                        }
+                        geom::model::ContourSeg::Arc { p0, p1, .. } => {
+                            include(val(&p0[0])?, val(&p0[1])?);
+                            include(val(&p1[0])?, val(&p1[1])?);
+                        }
+                        geom::model::ContourSeg::QuadBezier { p0, p1, p2, .. } => {
+                            include(val(&p0[0])?, val(&p0[1])?);
+                            include(val(&p1[0])?, val(&p1[1])?);
+                            include(val(&p2[0])?, val(&p2[1])?);
+                        }
+                        geom::model::ContourSeg::CubicBezier { p0, p1, p2, p3, .. } => {
+                            include(val(&p0[0])?, val(&p0[1])?);
+                            include(val(&p1[0])?, val(&p1[1])?);
+                            include(val(&p2[0])?, val(&p2[1])?);
+                            include(val(&p3[0])?, val(&p3[1])?);
+                        }
+                    }
+                }
+            }
             Op::Box { min, max } => {
                 include(val(&min[0])?, val(&min[1])?);
                 include(val(&max[0])?, val(&max[1])?);

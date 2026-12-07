@@ -99,7 +99,7 @@ pub fn build(cx: &Complex) -> (Vec<Edge3>, Vec<Vertex>) {
             f.dedup();
             if f.len() >= 2
                 || (f.len() == 1
-                    && cx.faces[f[0] as usize].is_sheet()
+                    && (cx.faces[f[0] as usize].is_sheet() || cx.faces[f[0] as usize].is_imprint())
                     && matches!(cx.faces[f[0] as usize].geom, FaceGeom::Cap { .. }))
             {
                 raws.push(Raw {
@@ -261,7 +261,10 @@ impl Complex {
                 if e.faces.len() < 2 {
                     return Err(format!("edge '{}' is used by a single face", e.name));
                 }
-            } else if e.faces.len() < 2 && !(e.faces.len() == 1 && self.faces[e.faces[0] as usize].is_sheet()) {
+            } else if e.faces.len() < 2
+                && !(e.faces.len() == 1
+                    && (self.faces[e.faces[0] as usize].is_sheet() || self.faces[e.faces[0] as usize].is_imprint()))
+            {
                 return Err(format!("edge '{}' is used by a single face", e.name));
             }
             for &f in &e.faces {

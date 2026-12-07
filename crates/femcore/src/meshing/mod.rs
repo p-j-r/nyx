@@ -1367,7 +1367,9 @@ pub fn adapt_to_field(
         .edges()
         .iter()
         .enumerate()
-        .filter(|(_, ed)| ed.is_sheet())
+        .filter(|(_, ed)| {
+            ed.is_sheet() || (ed.is_imprint() && ed.left == ed.right && ed.left.is_some())
+        })
         .filter_map(|(i, _)| g.labels.label_of_edge(i as u32))
         .collect();
     interior_sheets.sort_unstable();

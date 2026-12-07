@@ -84,7 +84,7 @@ impl Evaluated {
         let mut sim = SimData::default();
         let cx_perm = crate::scene::axis_perm(scene.axis);
         for (i, r) in cx.regions.iter().enumerate() {
-            if let Some(p) = &scene.regions[r.scene_index].pml {
+            if let Some(p) = scene.regions.get(r.scene_index).and_then(|sr| sr.pml.as_ref()) {
                 sim.pml.push(PmlRegion {
                     region: i as u32,
                     parent: r.parent,

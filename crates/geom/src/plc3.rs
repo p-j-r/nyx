@@ -11,12 +11,12 @@ use crate::expr::Env;
 use crate::math::*;
 use crate::model::{FeatureId, Keep, NameScheme, PmlCoordKind, RegionKind};
 use crate::predicates::{estimate, expansion_sum_slice, incircle, orient2d, orient3d, two_diff, two_prod};
-use crate::prim::{Body, DGeom, DSeg, LShape, Poly3, Prim3, Revolved, SolidGeom, Style};
-use crate::scene::{Cache, Node, OutwardPmlSpec, RegionX, Scene};
+use crate::prim::{Body, DGeom, DSeg, LShape, Poly3, Prim3, Revolved, RevolvedSolid, SolidGeom, Style};
+use crate::scene::{Cache, ImprintSpec3, Node, OutwardPmlSpec, RegionX, Scene};
 use crate::ssi_tier1::{self, SsiResult};
 use crate::surface3::{
     Cone3, CornerId, CreaseId, Cylinder3, Extrude3, ExtrudeWall2d, FaceId, Plane3, PlcCorner, PlcCreaseEdge, PlcTri,
-    Sphere3, Surface3, SurfaceId, TaggedPlc, Torus3,
+    RevolvedCurve3, Sphere3, Surface3, SurfaceId, TaggedPlc, Torus3,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
@@ -129,6 +129,42 @@ pub(crate) fn build_prims3_with_taper(
     prim_taper_rad: &[f64],
     regions: &[RegionX],
     sheets: &[SheetSpec],
+    cuts: &[([f64; 3], f64, Keep, FeatureId, String)],
+    outward_pmls: &[OutwardPmlSpec],
+    naming: NameScheme,
+    bounds: Aabb,
+    axis: usize,
+    env: &Env,
+    delta: Option<f64>,
+    cache: &mut Cache,
+) -> GeomResult<Complex> {
+    let empty_gen = BTreeSet::new();
+    build_prims3_with_extras(
+        prims,
+        prim_taper_rad,
+        regions,
+        sheets,
+        &[],
+        &empty_gen,
+        cuts,
+        outward_pmls,
+        naming,
+        bounds,
+        axis,
+        env,
+        delta,
+        cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_prims3_with_extras(
+    prims: &[Prim3],
+    prim_taper_rad: &[f64],
+    regions: &[RegionX],
+    sheets: &[SheetSpec],
+    imprints: &[ImprintSpec3],
+    _generated_regions: &BTreeSet<usize>,
     cuts: &[([f64; 3], f64, Keep, FeatureId, String)],
     outward_pmls: &[OutwardPmlSpec],
     naming: NameScheme,
@@ -349,6 +385,68 @@ pub(crate) fn build_prims3_with_taper(
         sheet_eval_data.push(SheetEvalData { use_main_prims: sh.prims.is_empty(), leaf_solid_ids });
     }
 
+    // Decompose non-destructive Imprint tools (`ImprintSpec3`), tagging their triangles with `imprint_idx`.
+    let mut imprint_solid_base = sheet_solid_base;
+    let mut imprint_eval_data: Vec<ImprintEvalData> = Vec::with_capacity(imprints.len());
+    let mut imprint_solid_meshes: BTreeMap<usize, SolidMesh> = BTreeMap::new();
+    for (imp_idx, imp) in imprints.iter().enumerate() {
+        let mut leaves = Vec::new();
+        imp.tool.leaves(&mut leaves);
+        leaves.sort_unstable();
+        leaves.dedup();
+        if leaves.is_empty() && !imp.tool_prims.is_empty() {
+            leaves = imp.tool_prims.clone();
+        }
+        let mut leaf_solid_ids = Vec::new();
+        for &lidx in &leaves {
+            let Some(lp) = all_prims.get(lidx) else {
+                continue;
+            };
+            let syn_sid = imprint_solid_base;
+            imprint_solid_base += 1;
+            leaf_solid_ids.push((lidx, syn_sid));
+            let start_tri = init_tris.len();
+            if imp.tool_is_lamina {
+                decompose_imprint_lamina(
+                    imp,
+                    imp_idx,
+                    lp,
+                    syn_sid,
+                    delta_eff,
+                    &mut surfaces,
+                    &mut surf_solid,
+                    &mut surf_bbox,
+                    &mut weld,
+                    &mut init_tris,
+                )?;
+            } else {
+                let s_delta = effective_solid_delta(lp, delta_eff, delta.is_some());
+                let taper_rad = all_tapers.get(lidx).copied().unwrap_or(0.0);
+                decompose_prim3(
+                    lp,
+                    syn_sid,
+                    taper_rad,
+                    Some("imprint"),
+                    s_delta,
+                    &mut surfaces,
+                    &mut surf_solid,
+                    &mut surf_bbox,
+                    &mut weld,
+                    &mut init_tris,
+                )?;
+                let tri_indices: Vec<usize> = (start_tri..init_tris.len()).collect();
+                imprint_solid_meshes.insert(lidx, SolidMesh::from_init_tris(&weld.verts, &init_tris, &tri_indices));
+            }
+            for it in &mut init_tris[start_tri..] {
+                it.is_sheet = false;
+                it.sheet_idx = None;
+                it.imprint_idx = Some(imp_idx);
+                it.prov = Prov { feature: imp.feature, instance: imp.name.clone(), role: "imprint".into() };
+            }
+        }
+        imprint_eval_data.push(ImprintEvalData { leaf_solid_ids });
+    }
+
     // Recompute tighter minimum initial edge length to ensure weld_tol never collapses distinct initial vertices.
     let mut min_init_edge = f64::INFINITY;
     for t in &init_tris {
@@ -418,6 +516,9 @@ pub(crate) fn build_prims3_with_taper(
         &eff_regions,
         &zero_sheets,
         &sheet_eval_data,
+        imprints,
+        &imprint_eval_data,
+        &imprint_solid_meshes,
         &solid_meshes,
         &solid_deltas,
         diag,
@@ -467,6 +568,7 @@ struct InitTri {
     surface_id: SurfaceId,
     is_sheet: bool,
     sheet_idx: Option<usize>,
+    imprint_idx: Option<usize>,
     prov: Prov,
 }
 
@@ -476,6 +578,7 @@ struct TriOwner {
     surface_id: SurfaceId,
     is_sheet: bool,
     sheet_idx: Option<usize>,
+    imprint_idx: Option<usize>,
     /// +1 if the arranged triangle's right-hand normal aligns with this owner's outward normal, -1 if opposite.
     orient: i8,
     prov: Prov,
@@ -495,12 +598,17 @@ struct KeptTri {
     region_pos: Option<usize>, // scene region index on +n side (Complex Face.second)
     is_sheet: bool,
     sheet_idx: Option<usize>,
+    imprint_idx: Option<usize>,
     prov: Prov,
 }
 
 struct SheetEvalData {
     use_main_prims: bool,
     leaf_solid_ids: Vec<(usize, usize)>, // (prim_idx_in_sheet_prims, synthetic_solid_id)
+}
+
+struct ImprintEvalData {
+    leaf_solid_ids: Vec<(usize, usize)>, // (prim_idx_in_all_prims, synthetic_solid_id)
 }
 
 /// Deterministic spatial vertex welder backed by `BTreeMap` over quantized grid cells.
@@ -705,6 +813,25 @@ fn effective_solid_delta(p: &Prim3, delta_global: f64, explicit_delta: bool) -> 
         SolidGeom::Body(Body::CylSide { r, .. } | Body::Disk { r, .. }) => Some(p.pose.scale * r.abs()),
         SolidGeom::Body(Body::Annulus { r_out, .. }) => Some(p.pose.scale * r_out.abs()),
         SolidGeom::Revolved(rev) => Some(p.pose.scale * rev.pts.iter().map(|q| q[0]).fold(0.0_f64, f64::max)),
+        SolidGeom::RevolvedSolid(rev) => {
+            let bb = rev.bbox();
+            let rmax = bb.hi[0].max(bb.hi[1]).max(-bb.lo[0]).max(-bb.lo[1]);
+            let min_arc = rev
+                .segs
+                .iter()
+                .filter_map(|s| match s.geom {
+                    DGeom::Arc { r, .. } => Some(r.abs()),
+                    DGeom::Ell { a, b, .. } => {
+                        let big = a.max(b).max(1e-30);
+                        let sm = a.min(b);
+                        Some(sm * sm / big)
+                    }
+                    _ => None,
+                })
+                .fold(f64::INFINITY, f64::min);
+            let rc = if min_arc.is_finite() { min_arc.min(rmax) } else { rmax };
+            Some(p.pose.scale * rc)
+        }
         SolidGeom::Prism { shape, xf, .. } => match shape {
             LShape::Circle { r, .. } => Some(p.pose.scale * xf.scale() * r.abs()),
             LShape::Ellipse { a, b, .. } => {
@@ -798,6 +925,7 @@ fn emit_tri(
         surface_id,
         is_sheet: sheet_idx.is_some(),
         sheet_idx,
+        imprint_idx: None,
         prov: prov.clone(),
     });
 }
@@ -1280,6 +1408,20 @@ fn decompose_prim3(
         SolidGeom::Revolved(rev) => {
             decompose_revolved(p, rev, solid_idx, delta, surfaces, surf_solid, surf_bbox, weld, init_tris);
         }
+        SolidGeom::RevolvedSolid(rev) => {
+            decompose_revolved_solid(
+                p,
+                rev,
+                solid_idx,
+                role_override,
+                delta,
+                surfaces,
+                surf_solid,
+                surf_bbox,
+                weld,
+                init_tris,
+            );
+        }
         SolidGeom::Poly(poly) => {
             decompose_poly(p, poly, solid_idx, flip_pose, surfaces, surf_solid, surf_bbox, weld, init_tris);
         }
@@ -1717,6 +1859,282 @@ fn decompose_revolved(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn decompose_revolved_solid(
+    p: &Prim3,
+    rev: &RevolvedSolid,
+    solid_idx: usize,
+    role_override: Option<&str>,
+    delta: f64,
+    surfaces: &mut Vec<Arc<dyn Surface3>>,
+    surf_solid: &mut Vec<usize>,
+    surf_bbox: &mut Vec<Bbox3>,
+    weld: &mut VertexWelder,
+    init_tris: &mut Vec<InitTri>,
+) {
+    if rev.segs.is_empty() {
+        return;
+    }
+    let flip_pose = pose_is_mirrored(&p.pose);
+    let e0 = unit3(p.pose.axes[0]);
+    let e1 = unit3(p.pose.axes[1]);
+    let e2_rh = cross3(e0, e1);
+    let rh_pose = Pose3 { origin: p.pose.origin, axes: [e0, e1, e2_rh], scale: p.pose.scale };
+    let z_sgn = if flip_pose { -1.0 } else { 1.0 };
+    let mz = |z: f64| z_sgn * z;
+
+    let mb = crate::prim::dsegs_bbox(&rev.segs);
+    let r_max = mb.hi[0].max(0.0);
+    let diag_loc = mb.diagonal().max(1e-30);
+    let axis_tol = 1e-12 * diag_loc;
+    let delta_loc = (delta / p.pose.scale.max(1e-30)).max(1e-30);
+
+    let mut mer_pts: Vec<V2> = Vec::new();
+    let mut seg_spans: Vec<(usize, usize, &DSeg)> = Vec::new();
+    let n_segs = rev.segs.len();
+    for (si, seg) in rev.segs.iter().enumerate() {
+        let pts = discretize_dgeom_2d(&seg.geom, delta_loc);
+        if pts.len() < 2 {
+            continue;
+        }
+        let seg_start = if !mer_pts.is_empty() && dist2(*mer_pts.last().unwrap(), pts[0]) <= 1e-8 * delta_loc {
+            mer_pts.len() - 1
+        } else {
+            mer_pts.push(pts[0]);
+            mer_pts.len() - 1
+        };
+        let mut count = 0usize;
+        for k in 1..pts.len() {
+            let pt = pts[k];
+            if si + 1 == n_segs
+                && k + 1 == pts.len()
+                && !mer_pts.is_empty()
+                && dist2(mer_pts[0], pt) <= 1e-8 * delta_loc
+            {
+                count += 1;
+            } else {
+                mer_pts.push(pt);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            seg_spans.push((seg_start, count, seg));
+        }
+    }
+
+    let n_mer = mer_pts.len();
+    if n_mer < 3 {
+        return;
+    }
+    for pt in &mut mer_pts {
+        if pt[0] <= axis_tol {
+            pt[0] = 0.0;
+        }
+    }
+
+    let is_full = rev.is_full();
+    let (a_lo, a_hi) = rev.angle_range();
+    let span_phi = if is_full { TAU } else { a_hi - a_lo };
+    if span_phi <= 0.0 {
+        return;
+    }
+    let n_phi = angular_steps_for_chord(p.pose.scale * r_max, span_phi, delta, if is_full { 24 } else { 8 }, 160);
+    let n_az = if is_full { n_phi } else { n_phi + 1 };
+    let phis: Vec<f64> = (0..n_az)
+        .map(|k| {
+            if is_full {
+                a_lo + TAU * (k as f64) / (n_phi as f64)
+            } else {
+                a_lo + span_phi * (k as f64) / (n_phi as f64)
+            }
+        })
+        .collect();
+
+    let mut rings: Vec<Vec<u32>> = Vec::with_capacity(n_mer);
+    for &pt in &mer_pts {
+        if pt[0] == 0.0 {
+            rings.push(vec![weld.insert(p.pose.apply([0.0, 0.0, pt[1]]))]);
+        } else {
+            let r: Vec<u32> = phis
+                .iter()
+                .map(|&phi| weld.insert(p.pose.apply([pt[0] * phi.cos(), pt[0] * phi.sin(), pt[1]])))
+                .collect();
+            rings.push(r);
+        }
+    }
+    let ring_vid = |ring: &[u32], k: usize| if ring.len() == 1 { ring[0] } else { ring[k] };
+
+    for (seg_start, count, seg) in seg_spans {
+        let on_axis = (0..count).all(|k| {
+            let i0 = (seg_start + k) % n_mer;
+            let i1 = (i0 + 1) % n_mer;
+            mer_pts[i0][0] == 0.0 && mer_pts[i1][0] == 0.0
+        });
+        if on_axis {
+            continue;
+        }
+        let surf: Arc<dyn Surface3> = match seg.geom {
+            DGeom::Line { p0, p1 } => {
+                let len = dist2(p0, p1).max(1e-30);
+                let dr = p1[0] - p0[0];
+                let dz = p1[1] - p0[1];
+                if dz.abs() <= 1e-13 * len {
+                    let n_w = unit3(p.pose.apply_dir([0.0, 0.0, if dr < 0.0 { 1.0 } else { -1.0 }]));
+                    Arc::new(Plane3::new(p.pose.apply([0.0, 0.0, p0[1]]), n_w))
+                } else if dr.abs() <= 1e-13 * len {
+                    let za = mz(p0[1]);
+                    let zb = mz(p1[1]);
+                    Arc::new(Cylinder3::circular(rh_pose, p0[0].max(0.0), za.min(zb), za.max(zb), dz < 0.0))
+                } else {
+                    let za = mz(p0[1]);
+                    let zb = mz(p1[1]);
+                    let ((zlo, r0), (zhi, r1)) = if za < zb {
+                        ((za, p0[0].max(0.0)), (zb, p1[0].max(0.0)))
+                    } else {
+                        ((zb, p1[0].max(0.0)), (za, p0[0].max(0.0)))
+                    };
+                    let cpose = Pose3 { origin: rh_pose.apply([0.0, 0.0, zlo]), ..rh_pose };
+                    Arc::new(Cone3::new(cpose, r0, r1, zhi - zlo, dz < 0.0))
+                }
+            }
+            DGeom::Arc { c, r, a0, sweep } => {
+                if c[0].abs() <= 1e-11 * diag_loc {
+                    let cw = p.pose.apply([0.0, 0.0, c[1]]);
+                    Arc::new(Sphere3::new(cw, p.pose.scale * r, sweep < 0.0))
+                } else if c[0] > 1e-11 * diag_loc {
+                    let tpose = Pose3 { origin: p.pose.apply([0.0, 0.0, c[1]]), ..rh_pose };
+                    Arc::new(Torus3::new(tpose, c[0], r, sweep < 0.0))
+                } else {
+                    let wall = ExtrudeWall2d::Arc2 {
+                        c: [c[0], mz(c[1])],
+                        r,
+                        a0: if flip_pose { -a0 } else { a0 },
+                        sweep: if flip_pose { -sweep } else { sweep },
+                    };
+                    Arc::new(RevolvedCurve3::new(rh_pose, wall, [0.0, 1.0], (sweep < 0.0) ^ flip_pose))
+                }
+            }
+            DGeom::Ell { c, a, b, phi } => {
+                let wall = ExtrudeWall2d::Ell2 { c: [c[0], mz(c[1])], a, b, phi: if flip_pose { -phi } else { phi } };
+                Arc::new(RevolvedCurve3::new(rh_pose, wall, [0.0, TAU], false))
+            }
+            DGeom::QuadBezier { p0, p1, p2 } => {
+                let wall = ExtrudeWall2d::Quad2 { p: [[p0[0], mz(p0[1])], [p1[0], mz(p1[1])], [p2[0], mz(p2[1])]] };
+                Arc::new(RevolvedCurve3::new(rh_pose, wall, [0.0, 1.0], flip_pose))
+            }
+            DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                let wall = ExtrudeWall2d::Cubic2 {
+                    p: [[p0[0], mz(p0[1])], [p1[0], mz(p1[1])], [p2[0], mz(p2[1])], [p3[0], mz(p3[1])]],
+                };
+                Arc::new(RevolvedCurve3::new(rh_pose, wall, [0.0, 1.0], flip_pose))
+            }
+        };
+        let sid = register_surface(surf, solid_idx, surfaces, surf_solid, surf_bbox);
+        let role = role_override.map_or_else(|| format!("swept:{}", seg.role), str::to_string);
+        let prov = Prov { feature: p.feature, instance: p.name.clone(), role };
+        for s_off in 0..count {
+            let i0 = (seg_start + s_off) % n_mer;
+            let i1 = (i0 + 1) % n_mer;
+            let ra = &rings[i0];
+            let rb = &rings[i1];
+            if ra.len() == 1 && rb.len() == 1 {
+                continue;
+            }
+            for k in 0..n_phi {
+                let kn = if is_full { (k + 1) % n_phi } else { k + 1 };
+                match (ra.len() > 1, rb.len() > 1) {
+                    (true, true) => {
+                        emit_tri(
+                            [ra[k], ra[kn], rb[kn]],
+                            flip_pose,
+                            solid_idx,
+                            sid,
+                            None,
+                            &prov,
+                            (weld, surf_bbox, init_tris),
+                        );
+                        emit_tri(
+                            [ra[k], rb[kn], rb[k]],
+                            flip_pose,
+                            solid_idx,
+                            sid,
+                            None,
+                            &prov,
+                            (weld, surf_bbox, init_tris),
+                        );
+                    }
+                    (false, true) => {
+                        emit_tri(
+                            [ra[0], rb[kn], rb[k]],
+                            flip_pose,
+                            solid_idx,
+                            sid,
+                            None,
+                            &prov,
+                            (weld, surf_bbox, init_tris),
+                        );
+                    }
+                    (true, false) => {
+                        emit_tri(
+                            [ra[k], ra[kn], rb[0]],
+                            flip_pose,
+                            solid_idx,
+                            sid,
+                            None,
+                            &prov,
+                            (weld, surf_bbox, init_tris),
+                        );
+                    }
+                    (false, false) => {}
+                }
+            }
+        }
+    }
+
+    if !is_full {
+        let cap_tris = ear_clip_2d_exact(&mer_pts);
+        let mc = mb.center();
+        let last_k = n_az - 1;
+        let n_start = unit3(p.pose.apply_dir([a_lo.sin(), -a_lo.cos(), 0.0]));
+        let o_start = p.pose.apply([mc[0] * a_lo.cos(), mc[0] * a_lo.sin(), mc[1]]);
+        let sid_start =
+            register_surface(Arc::new(Plane3::new(o_start, n_start)), solid_idx, surfaces, surf_solid, surf_bbox);
+        let prov_start = Prov {
+            feature: p.feature,
+            instance: p.name.clone(),
+            role: role_override.map_or_else(|| "start".to_string(), str::to_string),
+        };
+        let n_end = unit3(p.pose.apply_dir([-a_hi.sin(), a_hi.cos(), 0.0]));
+        let o_end = p.pose.apply([mc[0] * a_hi.cos(), mc[0] * a_hi.sin(), mc[1]]);
+        let sid_end = register_surface(Arc::new(Plane3::new(o_end, n_end)), solid_idx, surfaces, surf_solid, surf_bbox);
+        let prov_end = Prov {
+            feature: p.feature,
+            instance: p.name.clone(),
+            role: role_override.map_or_else(|| "end".to_string(), str::to_string),
+        };
+        for [i0, i1, i2] in cap_tris {
+            emit_tri(
+                [ring_vid(&rings[i0], 0), ring_vid(&rings[i1], 0), ring_vid(&rings[i2], 0)],
+                flip_pose,
+                solid_idx,
+                sid_start,
+                None,
+                &prov_start,
+                (weld, surf_bbox, init_tris),
+            );
+            emit_tri(
+                [ring_vid(&rings[i0], last_k), ring_vid(&rings[i2], last_k), ring_vid(&rings[i1], last_k)],
+                flip_pose,
+                solid_idx,
+                sid_end,
+                None,
+                &prov_end,
+                (weld, surf_bbox, init_tris),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decompose_poly(
     p: &Prim3,
     poly: &Poly3,
@@ -1820,6 +2238,68 @@ fn decompose_sheet_leaf(
         }
     }
     let _ = flip_pose;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decompose_imprint_lamina(
+    imp: &ImprintSpec3,
+    imp_idx: usize,
+    leaf: &Prim3,
+    solid_idx: usize,
+    delta: f64,
+    surfaces: &mut Vec<Arc<dyn Surface3>>,
+    surf_solid: &mut Vec<usize>,
+    surf_bbox: &mut Vec<Bbox3>,
+    weld: &mut VertexWelder,
+    init_tris: &mut Vec<InitTri>,
+) -> GeomResult<()> {
+    let SolidGeom::Prism { shape, xf, z: (z_local, _), axis, style } = &leaf.solid else {
+        return Ok(());
+    };
+    let n_w = unit3(leaf.pose.apply_dir([0.0, 0.0, 1.0]));
+    let plane = Plane3::new(leaf.pose.apply([0.0, 0.0, *z_local]), n_w);
+    let sid = register_surface(Arc::new(plane), solid_idx, surfaces, surf_solid, surf_bbox);
+    let prov = Prov { feature: imp.feature, instance: imp.name.clone(), role: "imprint".into() };
+    let segs = shape_world_segs_2d(shape, xf, *style, *axis);
+    let delta_loc = (delta / leaf.pose.scale.max(1e-30)).max(1e-30);
+    let mut ring_2d: Vec<V2> = Vec::new();
+    for seg in &segs {
+        let pts = discretize_dgeom_2d(&seg.geom, delta_loc);
+        for (k, &pt) in pts.iter().enumerate() {
+            if k == 0 && !ring_2d.is_empty() && dist2(*ring_2d.last().unwrap(), pt) <= 1e-8 * delta_loc {
+                continue;
+            }
+            if k + 1 == pts.len() && !ring_2d.is_empty() && dist2(ring_2d[0], pt) <= 1e-8 * delta_loc {
+                continue;
+            }
+            ring_2d.push(pt);
+        }
+    }
+    if ring_2d.len() >= 3 {
+        let vids: Vec<u32> = ring_2d
+            .iter()
+            .map(|&pt| {
+                let w = leaf.pose.apply([pt[0], pt[1], *z_local]);
+                let proj = plane.project(w).p;
+                weld.insert(proj)
+            })
+            .collect();
+        let poly2: Vec<V2> = vids
+            .iter()
+            .map(|&vi| {
+                let d = sub3(weld.verts[vi as usize], plane.origin);
+                [dot3(d, plane.u), dot3(d, plane.v)]
+            })
+            .collect();
+        let start_tri = init_tris.len();
+        for [i0, i1, i2] in ear_clip_2d_exact(&poly2) {
+            emit_tri([vids[i0], vids[i1], vids[i2]], false, solid_idx, sid, None, &prov, (weld, surf_bbox, init_tris));
+        }
+        for it in &mut init_tris[start_tri..] {
+            it.imprint_idx = Some(imp_idx);
+        }
+    }
     Ok(())
 }
 
@@ -2944,6 +3424,7 @@ fn arrange_triangles_exact(
             surface_id: t.surface_id,
             is_sheet: t.is_sheet,
             sheet_idx: t.sheet_idx,
+            imprint_idx: t.imprint_idx,
             orient: 1,
             prov: t.prov.clone(),
         };
@@ -3133,6 +3614,7 @@ fn arrange_triangles_exact(
                         surface_id: p2d.t.surface_id,
                         is_sheet: p2d.t.is_sheet,
                         sheet_idx: p2d.t.sheet_idx,
+                        imprint_idx: p2d.t.imprint_idx,
                         orient: p2d.orient,
                         prov: p2d.t.prov.clone(),
                     });
@@ -3232,6 +3714,9 @@ fn classify_arranged_triangles(
     regions: &[RegionX],
     sheets: &[SheetSpec],
     sheet_eval: &[SheetEvalData],
+    imprints: &[ImprintSpec3],
+    imprint_eval: &[ImprintEvalData],
+    imprint_solid_meshes: &BTreeMap<usize, SolidMesh>,
     solid_meshes: &BTreeMap<usize, SolidMesh>,
     solid_deltas: &BTreeMap<usize, f64>,
     diag: f64,
@@ -3289,12 +3774,15 @@ fn classify_arranged_triangles(
         }
         let c = mul3(add3(add3(p0, p1), p2), 1.0 / 3.0);
 
-        // Identify volumetric owners and sheet owners of this triangle.
+        // Identify volumetric owners, sheet owners, and imprint owners of this triangle.
         let mut vol_owners: Vec<&TriOwner> = Vec::new();
         let mut sheet_owners: Vec<&TriOwner> = Vec::new();
+        let mut imprint_owners: Vec<&TriOwner> = Vec::new();
         for o in &tri.owners {
             if o.is_sheet {
                 sheet_owners.push(o);
+            } else if o.imprint_idx.is_some() {
+                imprint_owners.push(o);
             } else if o.solid_idx < n_vol_prims {
                 vol_owners.push(o);
             }
@@ -3342,6 +3830,64 @@ fn classify_arranged_triangles(
 
         let reg_neg = eval_region_painter(regions, &|i| i < n_vol_prims && neg_bits[i]);
         let reg_pos = eval_region_painter(regions, &|i| i < n_vol_prims && pos_bits[i]);
+
+        // Evaluate active imprint owners BEFORE clearing `neg_bits` / `pos_bits`.
+        let mut active_imprints: Vec<(usize, &TriOwner)> = Vec::new();
+        if !imprint_owners.is_empty() && (reg_neg.is_some() || reg_pos.is_some()) {
+            let mut by_imp: BTreeMap<usize, Vec<&TriOwner>> = BTreeMap::new();
+            for &o in &imprint_owners {
+                if let Some(ii) = o.imprint_idx {
+                    by_imp.entry(ii).or_default().push(o);
+                }
+            }
+            for (imp_idx, imp_os) in by_imp {
+                let imp = &imprints[imp_idx];
+                let in_target = imp.target.eval(&|sid| sid < n_vol_prims && (neg_bits[sid] || pos_bits[sid]));
+                if !in_target {
+                    continue;
+                }
+                let ev = &imprint_eval[imp_idx];
+                let active_tool = if imp.tool_is_lamina {
+                    imp.tool.eval(&|lidx| {
+                        if lidx >= n_vol_prims {
+                            return false;
+                        }
+                        if let Some(&(_, syn_id)) = ev.leaf_solid_ids.iter().find(|&&(lp, _)| lp == lidx) {
+                            if imp_os.iter().any(|o| o.solid_idx == syn_id) {
+                                return true;
+                            }
+                        }
+                        eval_sheet_prim_2d(&all_prims[lidx], c)
+                    })
+                } else {
+                    let tool_bit = |lidx: usize, want_pos: bool| -> bool {
+                        if lidx >= n_vol_prims {
+                            return false;
+                        }
+                        if let Some(&(_, syn_id)) = ev.leaf_solid_ids.iter().find(|&&(lp, _)| lp == lidx) {
+                            if let Some(o) = imp_os.iter().find(|o| o.solid_idx == syn_id) {
+                                return if want_pos { o.orient < 0 } else { o.orient > 0 };
+                            }
+                        }
+                        if let Some(sm) = imprint_solid_meshes.get(&lidx) {
+                            let sd = all_prims[lidx].sdf(c);
+                            let d_margin = solid_deltas.get(&lidx).copied().unwrap_or(1e-6 * diag);
+                            if sd.abs() > 4.0 * d_margin {
+                                sd < 0.0
+                            } else {
+                                sm.contains_point(c, diag)
+                            }
+                        } else {
+                            all_prims[lidx].sdf(c) < 0.0
+                        }
+                    };
+                    imp.tool.eval(&|lidx| tool_bit(lidx, false)) != imp.tool.eval(&|lidx| tool_bit(lidx, true))
+                };
+                if active_tool {
+                    active_imprints.push((imp_idx, imp_os[0]));
+                }
+            }
+        }
 
         // Reset bit arrays cleanly for next triangle (O(|touched|)).
         for &sid in &touched_solids {
@@ -3391,6 +3937,7 @@ fn classify_arranged_triangles(
                         region_pos: reg_pos,
                         is_sheet: true,
                         sheet_idx: Some(si),
+                        imprint_idx: None,
                         prov: owner.prov.clone(),
                     });
                     emitted_interface_sheet = true;
@@ -3404,6 +3951,42 @@ fn classify_arranged_triangles(
                         region_pos: reg_pos,
                         is_sheet: true,
                         sheet_idx: Some(si),
+                        imprint_idx: None,
+                        prov: owner.prov.clone(),
+                    });
+                }
+            }
+        }
+
+        // Emit active non-destructive imprints (either replacing an outer boundary patch or adding an internal baffle).
+        let mut emitted_interface_imprint = false;
+        if !active_imprints.is_empty() {
+            if reg_neg != reg_pos {
+                if !emitted_interface_sheet {
+                    if let Some((imp_idx, owner)) = active_imprints.into_iter().next_back() {
+                        kept.push(KeptTri {
+                            v: tri.v,
+                            surface_id: owner.surface_id,
+                            region_neg: reg_neg,
+                            region_pos: reg_pos,
+                            is_sheet: false,
+                            sheet_idx: None,
+                            imprint_idx: Some(imp_idx),
+                            prov: owner.prov.clone(),
+                        });
+                        emitted_interface_imprint = true;
+                    }
+                }
+            } else {
+                for (imp_idx, owner) in active_imprints {
+                    kept.push(KeptTri {
+                        v: tri.v,
+                        surface_id: owner.surface_id,
+                        region_neg: reg_neg,
+                        region_pos: reg_pos,
+                        is_sheet: false,
+                        sheet_idx: None,
+                        imprint_idx: Some(imp_idx),
                         prov: owner.prov.clone(),
                     });
                 }
@@ -3411,8 +3994,9 @@ fn classify_arranged_triangles(
         }
 
         // Emit plain volumetric boundary triangle if sides differ, at least one side is material,
-        // and no coplanar interface sheet already replaced it.
+        // and no coplanar interface sheet/imprint already replaced it.
         if !emitted_interface_sheet
+            && !emitted_interface_imprint
             && !vol_owners.is_empty()
             && reg_neg != reg_pos
             && (reg_neg.is_some() || reg_pos.is_some())
@@ -3427,6 +4011,7 @@ fn classify_arranged_triangles(
                 region_pos: reg_pos,
                 is_sheet: false,
                 sheet_idx: None,
+                imprint_idx: None,
                 prov: primary.prov.clone(),
             });
         }
@@ -3695,6 +4280,7 @@ fn cleanup_slivers(
                 || t0.region_neg != t1.region_neg
                 || t0.region_pos != t1.region_pos
                 || t0.is_sheet != t1.is_sheet
+                || t0.imprint_idx != t1.imprint_idx
             {
                 continue;
             }
@@ -4133,7 +4719,7 @@ fn build_complex_from_plc(
     // 1. Compute divergence-theorem volume and bbox per scene region.
     let mut reg_bb = vec![Aabb::EMPTY; n_scene_reg];
     for t in &kept_tris {
-        if t.is_sheet && t.region_pos == t.region_neg {
+        if (t.is_sheet || t.imprint_idx.is_some()) && t.region_pos == t.region_neg {
             continue;
         }
         for r in [t.region_neg, t.region_pos].into_iter().flatten() {
@@ -4144,7 +4730,7 @@ fn build_complex_from_plc(
     }
     let mut reg_vol6 = vec![0.0_f64; n_scene_reg];
     for t in &kept_tris {
-        if t.is_sheet && t.region_pos == t.region_neg {
+        if (t.is_sheet || t.imprint_idx.is_some()) && t.region_pos == t.region_neg {
             continue;
         }
         let p0 = all_verts[t.v[0] as usize];
@@ -4210,13 +4796,14 @@ fn build_complex_from_plc(
         region_pos: Option<u32>,
         is_sheet: bool,
         sheet_idx: Option<usize>,
+        imprint_idx: Option<usize>,
         prov: Prov,
     }
     let mut final_tris: Vec<FinalTri> = Vec::with_capacity(kept_tris.len());
     for t in kept_tris {
         let rneg = t.region_neg.and_then(|s| scene_to_region[s]);
         let rpos = t.region_pos.and_then(|s| scene_to_region[s]);
-        if !t.is_sheet && rneg == rpos {
+        if !t.is_sheet && t.imprint_idx.is_none() && rneg == rpos {
             continue;
         }
         if rneg.is_none() && rpos.is_none() {
@@ -4229,6 +4816,7 @@ fn build_complex_from_plc(
             region_pos: rpos,
             is_sheet: t.is_sheet,
             sheet_idx: t.sheet_idx,
+            imprint_idx: t.imprint_idx,
             prov: t.prov,
         });
     }
@@ -4248,6 +4836,7 @@ fn build_complex_from_plc(
             && a.region_pos == b.region_pos
             && a.is_sheet == b.is_sheet
             && a.sheet_idx == b.sheet_idx
+            && a.imprint_idx == b.imprint_idx
     };
 
     let mut tri_logical_face: Vec<Option<FaceId>> = vec![None; final_tris.len()];
@@ -4304,7 +4893,7 @@ fn build_complex_from_plc(
         let (fname, fprov) = if t.is_sheet {
             let sname = t.sheet_idx.map_or_else(|| t.prov.instance.clone(), |si| sheets[si].name.clone());
             (sname, vec![t.prov.clone()])
-        } else if t.prov.role == "sheet" {
+        } else if t.imprint_idx.is_some() || t.prov.role == "sheet" {
             (t.prov.instance.clone(), vec![t.prov.clone()])
         } else {
             match (t.region_neg, t.region_pos) {
@@ -4363,7 +4952,7 @@ fn build_complex_from_plc(
             surface_id: t.surface_id,
             region_pos: t.region_pos,
             region_neg: t.region_neg,
-            is_sheet: t.is_sheet,
+            is_sheet: t.is_sheet || (t.imprint_idx.is_some() && t.region_pos == t.region_neg),
         })
         .collect();
 

@@ -444,6 +444,57 @@ impl Engine {
             cmd("set_param", "Set a model parameter", "Sets (or creates) a named parameter that expressions in the features can use. A number, or an expression over other parameters.", Edit,
                 schema(vec![("name", text("parameter name")), ("value", json!({ "oneOf": [{ "type": "number" }, { "type": "string" }], "description": "a number in metres (or the unit the features give it), or an expression over other parameters" }))], &["name", "value"])),
             cmd("remove_param", "Remove a model parameter", "", Edit, schema(vec![("name", text("parameter name"))], &["name"])),
+            cmd(
+                "place_on",
+                "Place a feature onto a reference feature's face",
+                "Evaluates the 2D/3D bounding boxes of `target` and `on`, computes a translation placing `target` flush onto `on`'s `face` (`\"zmax\"` default in 3D/2D) with optional `clearance` gap and tangential `align` (`\"center\"` default, `\"min\"`, `\"max\"`, or `\"none\"`), and appends a parametric `Op::Transform` (`TStep::Translate`) feature.",
+                Edit,
+                schema(
+                    vec![
+                        ("target", json!({ "oneOf": [{ "type": "string" }, { "type": "integer" }], "description": "feature name or id to move" })),
+                        ("on", json!({ "oneOf": [{ "type": "string" }, { "type": "integer" }], "description": "reference feature name or id whose face `target` sits on" })),
+                        ("face", json!({ "type": "string", "enum": ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"], "description": "face of `on` (`\"zmax\"` default; in 2D `\"zmin\"`/`\"zmax\"` and `\"ymin\"`/`\"ymax\"` address the vertical x-z cross-section axis)" })),
+                        ("clearance", json!({ "oneOf": [{ "type": "number" }, { "type": "string" }], "description": "optional gap distance normal to `face` in metres (or parameter expression, default 0.0)" })),
+                        ("align", json!({ "oneOf": [
+                            { "type": "string", "enum": ["center", "min", "max", "none"] },
+                            { "type": "array", "items": { "type": "string", "enum": ["center", "min", "max", "none"] } },
+                            { "type": "object" }
+                        ], "description": "tangential alignment along transverse axes (`\"center\"` default, `\"min\"`, `\"max\"`, or `\"none\"`; or per-axis list/map)" })),
+                        ("name", text("optional name for the created Transform feature; default `transform1`, `transform2`, ...")),
+                    ],
+                    &["target", "on"],
+                ),
+            ),
+            cmd(
+                "align",
+                "Align a feature's bounding box to another feature",
+                "Evaluates the 2D/3D bounding boxes of `target` and `to`, computes a translation aligning `target`'s `min`/`center`/`max` coordinate(s) to `to`'s along selected `axes` (`\"x\"`, `\"y\"`, `\"z\"`, `[\"x\", \"y\"]`, etc.) plus optional `offset`, and appends a parametric `Op::Transform` (`TStep::Translate`) feature.",
+                Edit,
+                schema(
+                    vec![
+                        ("target", json!({ "oneOf": [{ "type": "string" }, { "type": "integer" }], "description": "feature name or id to move" })),
+                        ("to", json!({ "oneOf": [{ "type": "string" }, { "type": "integer" }], "description": "reference feature name or id to align to" })),
+                        ("axes", json!({ "oneOf": [
+                            { "type": "string", "enum": ["x", "y", "z", "xy", "xz", "yz", "xyz", "all"] },
+                            { "type": "array", "items": { "type": "string", "enum": ["x", "y", "z"] }, "minItems": 1 }
+                        ], "description": "axis or axes to align (`\"x\"`, `\"y\"`, `\"z\"`, `[\"x\", \"y\"]`, etc.; default all active axes)" })),
+                        ("mode", json!({ "oneOf": [
+                            { "type": "string", "enum": ["min", "center", "max"] },
+                            { "type": "object", "properties": {
+                                "target": { "type": "string", "enum": ["min", "center", "max"] },
+                                "to": { "type": "string", "enum": ["min", "center", "max"] }
+                            } }
+                        ], "description": "bounding-box anchor (`\"min\"`, `\"center\"` default, `\"max\"`, or `{ target, to }`)" })),
+                        ("offset", json!({ "oneOf": [
+                            { "type": "number" },
+                            { "type": "string" },
+                            { "type": "array", "items": { "oneOf": [{ "type": "number" }, { "type": "string" }] }, "minItems": 2, "maxItems": 3 }
+                        ], "description": "optional offset in metres added along the aligned axes (scalar applied per selected axis, or [dx, dz] / [dx, dy, dz] vector, default 0.0)" })),
+                        ("name", text("optional name for the created Transform feature; default `transform1`, `transform2`, ...")),
+                    ],
+                    &["target", "to"],
+                ),
+            ),
             cmd("geometry_names", "Evaluate the geometry and list its names", "Evaluates the model and returns the region names (with label, kind, area/volume `measure`, and per-region `bbox` `{ min, max }`), boundary names, groups, and overall bounding box a problem can use. Instant; it reports a geometry that does not evaluate.", Read, schema(vec![], &[])),
             cmd(
                 "geometry_clearance",
@@ -1186,6 +1237,44 @@ impl Engine {
             "remove_param" => {
                 geometry::remove_param(&mut self.project.geometry, get_str(args, "name")?)?;
                 ok()
+            }
+            "place_on" => {
+                let target = args
+                    .get("target")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| Error::invalid("`target` is required"))?;
+                let on = args
+                    .get("on")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| Error::invalid("`on` is required"))?;
+                geometry::place_on(
+                    &mut self.project.geometry,
+                    target,
+                    on,
+                    opt_str(args, "face"),
+                    args.get("clearance"),
+                    args.get("align"),
+                    opt_str(args, "name"),
+                )
+            }
+            "align" => {
+                let target = args
+                    .get("target")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| Error::invalid("`target` is required"))?;
+                let to = args
+                    .get("to")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| Error::invalid("`to` is required"))?;
+                geometry::align(
+                    &mut self.project.geometry,
+                    target,
+                    to,
+                    args.get("axes"),
+                    args.get("mode"),
+                    args.get("offset"),
+                    opt_str(args, "name"),
+                )
             }
             "geometry_names" => self.geometry_names(),
             "geometry_clearance" => geometry::clearance(&self.project.geometry, get_str(args, "sel_a")?, get_str(args, "sel_b")?),

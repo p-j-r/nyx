@@ -550,6 +550,19 @@ impl<'a> DualSurfaceCollector<'a> {
                 let c = self.denv.eval3_dual(about, "scale centre").ok()?;
                 DualAff3::scaling(k, c)
             }
+            TStep::ScaleAniso { factors, about } => {
+                let f = self.denv.eval3_dual(factors, "scale factors").ok()?;
+                if f[0].val <= 0.0 || f[1].val <= 0.0 || f[2].val <= 0.0 {
+                    return None;
+                }
+                let c = self.denv.eval3_dual(about, "scale centre").ok()?;
+                let z = Dual::constant(0.0);
+                let one = Dual::constant(1.0);
+                DualAff3 {
+                    m: [[f[0], z, z], [z, f[1], z], [z, z, f[2]]],
+                    t: [c[0] * (one - f[0]), c[1] * (one - f[1]), c[2] * (one - f[2])],
+                }
+            }
         })
     }
 
@@ -787,7 +800,7 @@ impl<'a> DualSurfaceCollector<'a> {
                     );
                 }
             }
-            Op::Revolve { profile, axis, center } => {
+            Op::Revolve { profile, axis, center, .. } => {
                 let Ok(cw) = self.denv.eval3_dual(center, "centre") else {
                     return;
                 };
@@ -1132,6 +1145,9 @@ impl<'a> DualSurfaceCollector<'a> {
                 for &child in b {
                     self.collect_feature(child, aff, suffix);
                 }
+            }
+            Op::Imprint { target, .. } | Op::Split { target, .. } => {
+                self.collect_feature(*target, aff, suffix);
             }
             _ => {}
         }

@@ -1078,6 +1078,7 @@ const ACCENT_PALETTE: [[f32; 3]; 8] = [
 
 pub(crate) const MUTED_REGION_COLOR: [f32; 3] = [0.34, 0.39, 0.46];
 pub(crate) const SHEET_COLOR: [f32; 3] = [0.96, 0.72, 0.12];
+pub(crate) const IMPRINT_COLOR: [f32; 3] = [0.22, 0.74, 0.97];
 
 pub(crate) fn validate_z_scale(z_scale: Option<f64>) -> Result<f64, Error> {
     match z_scale {
@@ -2186,6 +2187,8 @@ fn render_geometry_2d(
             segs.push((pa, pb, bytes(col), 3.0));
         } else if ed.is_sheet() {
             segs.push((pa, pb, bytes(SHEET_COLOR), 2.6));
+        } else if ed.is_imprint() && ed.left == ed.right {
+            segs.push((pa, pb, bytes(IMPRINT_COLOR), 2.2));
         } else if o.show_edges != EdgeMode::None && (ed.left != ed.right || ed.left.is_none() || ed.right.is_none()) {
             segs.push((pa, pb, [226, 232, 240, 220], 1.2));
         }

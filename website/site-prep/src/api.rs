@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXPECTED_COMMAND_COUNT: usize = 133;
-const EXPECTED_CATALOG_HASH: &str = "b3:8320bf76aa253031f6295d0eab3488dc";
+const EXPECTED_COMMAND_COUNT: usize = 141;
+const EXPECTED_CATALOG_HASH: &str = "b3:682bf277cd86d4ce38a9f8fcfac72498";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -253,15 +253,20 @@ fn categorize_command(name: &str) -> &'static str {
     match name {
         "add_absorbing_layer"
         | "add_box"
+        | "add_chamfer2d"
         | "add_chip_stack"
         | "add_circle"
         | "add_cone"
+        | "add_contour"
         | "add_cut"
         | "add_cylinder"
         | "add_difference"
         | "add_ellipse"
         | "add_extrude"
+        | "add_fillet2d"
+        | "add_imprint"
         | "add_intersect"
+        | "add_offset2d"
         | "add_overlay"
         | "add_pattern"
         | "add_periodic"
@@ -274,16 +279,19 @@ fn categorize_command(name: &str) -> &'static str {
         | "add_sheet"
         | "add_size"
         | "add_sphere"
+        | "add_split"
         | "add_tag"
         | "add_torus"
         | "add_transform"
         | "add_union"
+        | "align"
         | "geometry_clearance"
         | "geometry_names"
         | "geometry_probe"
         | "import_gds"
         | "list_operations"
         | "mesh_build"
+        | "place_on"
         | "pml_diagnostics"
         | "remove_feature"
         | "remove_param"

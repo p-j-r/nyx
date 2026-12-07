@@ -1050,7 +1050,7 @@ pub fn mesh_geom_2d_with_skip(
         let label = labels
             .label_of_edge(i as u32)
             .ok_or_else(|| format!("edge '{}' has no boundary label", ed.name))?;
-        if ed.is_sheet() {
+        if ed.is_sheet() || (ed.is_imprint() && ed.left == ed.right && ed.left.is_some()) {
             sheet_labels.insert(label);
         }
         chains.push(Chain {

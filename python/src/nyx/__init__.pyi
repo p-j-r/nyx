@@ -243,6 +243,40 @@ class Session:
 
         name: parameter name"""
         ...
+    def place_on(self, *, on: Any, target: Any, align: Any = ..., clearance: Any = ..., face: Any = ..., name: Any = ...) -> Any:
+        """Place a feature onto a reference feature's face
+
+        Evaluates the 2D/3D bounding boxes of `target` and `on`, computes a translation placing `target` flush onto `on`'s `face` (`"zmax"` default in 3D/2D) with optional `clearance` gap and tangential `align` (`"center"` default, `"min"`, `"max"`, or `"none"`), and appends a parametric `Op::Transform` (`TStep::Translate`) feature.
+
+        align: tangential alignment along transverse axes (`"center"` default, `"min"`, `"max"`, or `"none"`; or per-axis list/map)
+
+        clearance: optional gap distance normal to `face` in metres (or parameter expression, default 0.0)
+
+        face: face of `on` (`"zmax"` default; in 2D `"zmin"`/`"zmax"` and `"ymin"`/`"ymax"` address the vertical x-z cross-section axis)
+
+        name: optional name for the created Transform feature; default `transform1`, `transform2`, ...
+
+        on: reference feature name or id whose face `target` sits on
+
+        target: feature name or id to move"""
+        ...
+    def align(self, *, target: Any, to: Any, axes: Any = ..., mode: Any = ..., name: Any = ..., offset: Any = ...) -> Any:
+        """Align a feature's bounding box to another feature
+
+        Evaluates the 2D/3D bounding boxes of `target` and `to`, computes a translation aligning `target`'s `min`/`center`/`max` coordinate(s) to `to`'s along selected `axes` (`"x"`, `"y"`, `"z"`, `["x", "y"]`, etc.) plus optional `offset`, and appends a parametric `Op::Transform` (`TStep::Translate`) feature.
+
+        axes: axis or axes to align (`"x"`, `"y"`, `"z"`, `["x", "y"]`, etc.; default all active axes)
+
+        mode: bounding-box anchor (`"min"`, `"center"` default, `"max"`, or `{ target, to }`)
+
+        name: optional name for the created Transform feature; default `transform1`, `transform2`, ...
+
+        offset: optional offset in metres added along the aligned axes (scalar applied per selected axis, or [dx, dz] / [dx, dy, dz] vector, default 0.0)
+
+        target: feature name or id to move
+
+        to: reference feature name or id to align to"""
+        ...
     def geometry_names(self) -> Any:
         """Evaluate the geometry and list its names
 
@@ -1744,6 +1778,54 @@ class Session:
 
         r: a number in metres (or the unit of the field) or an expression over the model parameters"""
         ...
+    def add_contour(self, *, segs: Any, name: Any = ...) -> Any:
+        """Contour
+
+        Closed parametric 2D contour in the x-z cross-section with `Line`, circular `Arc`, `QuadBezier`, and `CubicBezier` segments. [shape; dimensions [2]]
+
+        name: a name for the feature; default the kind and a number (`rect1`)
+
+        segs: """
+        ...
+    def add_fillet2d(self, *, radius: Any, target: Any, corners: Any = ..., name: Any = ...) -> Any:
+        """2D fillet
+
+        Inserts circular tangent arc blends of `radius` at all (`corners` empty) or selected 0-based corners of a 2D closed profile. [build; dimensions [2]]
+
+        corners: 
+
+        name: a name for the feature; default the kind and a number (`rect1`)
+
+        radius: a number in metres (or the unit of the field) or an expression over the model parameters
+
+        target: the name of an earlier feature (or its id)"""
+        ...
+    def add_chamfer2d(self, *, dist: Any, target: Any, corners: Any = ..., name: Any = ...) -> Any:
+        """2D chamfer
+
+        Inserts symmetric linear bevels of `dist` at all (`corners` empty) or selected 0-based corners of a 2D closed profile. [build; dimensions [2]]
+
+        corners: 
+
+        dist: a number in metres (or the unit of the field) or an expression over the model parameters
+
+        name: a name for the feature; default the kind and a number (`rect1`)
+
+        target: the name of an earlier feature (or its id)"""
+        ...
+    def add_offset2d(self, *, delta: Any, target: Any, join: Any = ..., name: Any = ...) -> Any:
+        """2D offset
+
+        Exact 2D offset of a closed 2D profile by signed `delta` (`> 0` outward, `< 0` inward) with `join` style and self-intersection trimming. [build; dimensions [2]]
+
+        delta: a number in metres (or the unit of the field) or an expression over the model parameters
+
+        join: 
+
+        name: a name for the feature; default the kind and a number (`rect1`)
+
+        target: the name of an earlier feature (or its id)"""
+        ...
     def add_box(self, *, max: Any, min: Any, name: Any = ...) -> Any:
         """Box
 
@@ -1798,10 +1880,12 @@ class Session:
 
         r1: a number in metres (or the unit of the field) or an expression over the model parameters"""
         ...
-    def add_revolve(self, *, center: Any, profile: Any, axis: Any = ..., name: Any = ...) -> Any:
+    def add_revolve(self, *, center: Any, profile: Any, angle_deg: Any = ..., axis: Any = ..., name: Any = ..., start_deg: Any = ...) -> Any:
         """Revolve
 
-        A full turn of a Rect or Polygon profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height; supports 3D Booleans and flush/transverse intersections. [build; dimensions [3]]
+        A full or partial turn (`0 < |angle_deg| <= 360`, starting at `start_deg`) of a straight or curved 2D profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and height along the axis; supports 3D Booleans and flush/transverse intersections. [build; dimensions [3]]
+
+        angle_deg: a number in metres (or the unit of the field) or an expression over the model parameters
 
         axis: 
 
@@ -1809,7 +1893,9 @@ class Session:
 
         name: a name for the feature; default the kind and a number (`rect1`)
 
-        profile: the name of an earlier feature (or its id)"""
+        profile: the name of an earlier feature (or its id)
+
+        start_deg: a number in metres (or the unit of the field) or an expression over the model parameters"""
         ...
     def add_torus(self, *, center: Any, major: Any, minor: Any, axis: Any = ..., name: Any = ...) -> Any:
         """Torus
@@ -1889,7 +1975,7 @@ class Session:
     def add_transform(self, *, input: Any, steps: Any, name: Any = ...) -> Any:
         """Transform
 
-        Moves, rotates, mirrors or scales a feature; the steps apply in order. [build; dimensions [2, 3]]
+        Moves, rotates, mirrors or scales (uniform `Scale` or anisotropic `ScaleAniso`) a feature; the steps apply in order. [build; dimensions [2, 3]]
 
         input: the name of an earlier feature (or its id)
 
@@ -1938,6 +2024,28 @@ class Session:
         ids: 
 
         name: a name for the feature; default the kind and a number (`rect1`)"""
+        ...
+    def add_imprint(self, *, target: Any, tool: Any, name: Any = ...) -> Any:
+        """Imprint
+
+        Non-destructively imprints `tool` curves (2D) or faces/sheet/solid (3D) onto `target`, creating conformal boundary patches or internal baffles while preserving target volume/area. [build; dimensions [2, 3]]
+
+        name: a name for the feature; default the kind and a number (`rect1`)
+
+        target: the name of an earlier feature (or its id)
+
+        tool: the name of an earlier feature (or its id)"""
+        ...
+    def add_split(self, *, target: Any, tool: Any, name: Any = ...) -> Any:
+        """Split
+
+        Non-destructively partitions `target` along `tool`, keeping all resulting pieces separated by shared conformal interfaces. [build; dimensions [2, 3]]
+
+        name: a name for the feature; default the kind and a number (`rect1`)
+
+        target: the name of an earlier feature (or its id)
+
+        tool: the name of an earlier feature (or its id)"""
         ...
     def add_overlay(self, *, regions: Any, name: Any = ..., naming: Any = ..., pins: Any = ...) -> Any:
         """Regions (overlay)

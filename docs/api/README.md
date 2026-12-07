@@ -2,25 +2,30 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:8320bf76aa253031f6295d0eab3488dc` · 133 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:682bf277cd86d4ce38a9f8fcfac72498` · 141 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
 | [`add_absorbing_layer`](add_absorbing_layer.md) | edit | Add an outward absorbing layer |
 | [`add_box`](add_box.md) | edit | Box |
+| [`add_chamfer2d`](add_chamfer2d.md) | edit | 2D chamfer |
 | [`add_chip_stack`](add_chip_stack.md) | edit | Add a 3D chip dielectric stack |
 | [`add_circle`](add_circle.md) | edit | Circle |
 | [`add_condition`](add_condition.md) | edit | Add a boundary or domain condition |
 | [`add_cone`](add_cone.md) | edit | Cone frustum |
+| [`add_contour`](add_contour.md) | edit | Contour |
 | [`add_cut`](add_cut.md) | edit | Cut by a plane |
 | [`add_cylinder`](add_cylinder.md) | edit | Cylinder |
 | [`add_difference`](add_difference.md) | edit | Difference |
 | [`add_ellipse`](add_ellipse.md) | edit | Ellipse |
 | [`add_extrude`](add_extrude.md) | edit | Extrude |
+| [`add_fillet2d`](add_fillet2d.md) | edit | 2D fillet |
+| [`add_imprint`](add_imprint.md) | edit | Imprint |
 | [`add_intersect`](add_intersect.md) | edit | Intersection |
 | [`add_lattice`](add_lattice.md) | edit | Add a 2D or 3D photonic-crystal lattice |
 | [`add_loft`](add_loft.md) | edit | Loft |
 | [`add_material`](add_material.md) | edit | Add a material to the project |
+| [`add_offset2d`](add_offset2d.md) | edit | 2D offset |
 | [`add_overlay`](add_overlay.md) | edit | Regions (overlay) |
 | [`add_pattern`](add_pattern.md) | edit | Pattern |
 | [`add_periodic`](add_periodic.md) | edit | Periodic pair |
@@ -35,11 +40,13 @@ Catalog hash: `b3:8320bf76aa253031f6295d0eab3488dc` · 133 commands. `nyx api li
 | [`add_sheet`](add_sheet.md) | edit | Zero-thickness sheet or conformal slab |
 | [`add_size`](add_size.md) | edit | Mesh size |
 | [`add_sphere`](add_sphere.md) | edit | Sphere |
+| [`add_split`](add_split.md) | edit | Split |
 | [`add_sweep`](add_sweep.md) | edit | Sweep |
 | [`add_tag`](add_tag.md) | edit | Tag |
 | [`add_torus`](add_torus.md) | edit | Torus |
 | [`add_transform`](add_transform.md) | edit | Transform |
 | [`add_union`](add_union.md) | edit | Union |
+| [`align`](align.md) | edit | Align a feature's bounding box to another feature |
 | [`analyse`](analyse.md) | read | Analyse a result |
 | [`bcs_surface_impedance`](bcs_surface_impedance.md) | read | BCS thin-film surface impedance |
 | [`check_project`](check_project.md) | read | Check the project |
@@ -85,6 +92,7 @@ Catalog hash: `b3:8320bf76aa253031f6295d0eab3488dc` · 133 commands. `nyx api li
 | [`optimize_run`](optimize_run.md) | expensive | Run gradient-based shape, material, or topology optimization |
 | [`overlap`](overlap.md) | read | Overlap of two fields |
 | [`pce_surrogate`](pce_surrogate.md) | read | Fit sparse PCE surrogate and Sobol indices |
+| [`place_on`](place_on.md) | edit | Place a feature onto a reference feature's face |
 | [`pml_diagnostics`](pml_diagnostics.md) | read | Absorbing-layer mesh and stability diagnostics |
 | [`poll_jobs`](poll_jobs.md) | read | Apply finished jobs |
 | [`probe`](probe.md) | read | Value of an expression at points |

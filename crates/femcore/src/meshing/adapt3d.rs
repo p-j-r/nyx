@@ -70,7 +70,11 @@ impl<'a> FaceTable<'a> {
                 .collect(),
         );
         let is_sheet = (0..nf)
-            .map(|i| cx.faces.get(i).is_some_and(|f| f.is_sheet()))
+            .map(|i| {
+                cx.faces
+                    .get(i)
+                    .is_some_and(|f| f.is_sheet() || (f.is_imprint() && f.first == f.second))
+            })
             .collect();
         let label = (0..nf as u32)
             .map(|i| {
@@ -479,7 +483,8 @@ impl<'a> Complex3Oracle<'a> {
                             .collect(),
                         Sig::Iface(a, b) => (0..c3.faces.len() as u32)
                             .filter(|&fi| {
-                                !c3.faces[fi as usize].is_sheet()
+                                let fc = &c3.faces[fi as usize];
+                                !(fc.is_sheet() || (fc.is_imprint() && fc.first == fc.second))
                                     && (face_sides[fi as usize] == (a, b)
                                         || face_sides[fi as usize] == (b, a))
                             })
@@ -561,7 +566,8 @@ impl<'a> Complex3Oracle<'a> {
                             .collect(),
                         Sig::Iface(a, b) => (0..c3.faces.len() as u32)
                             .filter(|&fi| {
-                                !c3.faces[fi as usize].is_sheet()
+                                let fc = &c3.faces[fi as usize];
+                                !(fc.is_sheet() || (fc.is_imprint() && fc.first == fc.second))
                                     && (face_sides[fi as usize] == (a, b)
                                         || face_sides[fi as usize] == (b, a))
                             })

@@ -35,6 +35,36 @@ fn opt(x: &Option<Expr>) -> String {
 fn strs(v: &[String]) -> String {
     v.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ")
 }
+fn contour_segs(v: &[ContourSeg]) -> String {
+    let parts: Vec<String> = v
+        .iter()
+        .map(|s| match s {
+            ContourSeg::Line { p0, p1, role: None } => format!("ContourSeg::line({}, {})", t2(p0), t2(p1)),
+            ContourSeg::Line { p0, p1, role: Some(r) } => {
+                format!("ContourSeg::line_role({}, {}, {r:?})", t2(p0), t2(p1))
+            }
+            ContourSeg::Arc { p0, p1, center, ccw, role: None } => {
+                format!("ContourSeg::arc({}, {}, {}, {ccw})", t2(p0), t2(p1), t2(center))
+            }
+            ContourSeg::Arc { p0, p1, center, ccw, role: Some(r) } => {
+                format!("ContourSeg::arc_role({}, {}, {}, {ccw}, {r:?})", t2(p0), t2(p1), t2(center))
+            }
+            ContourSeg::QuadBezier { p0, p1, p2, role: None } => {
+                format!("ContourSeg::quad({}, {}, {})", t2(p0), t2(p1), t2(p2))
+            }
+            ContourSeg::QuadBezier { p0, p1, p2, role: Some(r) } => {
+                format!("ContourSeg::quad_role({}, {}, {}, {r:?})", t2(p0), t2(p1), t2(p2))
+            }
+            ContourSeg::CubicBezier { p0, p1, p2, p3, role: None } => {
+                format!("ContourSeg::cubic({}, {}, {}, {})", t2(p0), t2(p1), t2(p2), t2(p3))
+            }
+            ContourSeg::CubicBezier { p0, p1, p2, p3, role: Some(r) } => {
+                format!("ContourSeg::cubic_role({}, {}, {}, {}, {r:?})", t2(p0), t2(p1), t2(p2), t2(p3))
+            }
+        })
+        .collect();
+    format!("vec![{}]", parts.join(", "))
+}
 fn spine_segs(v: &[SpineSeg]) -> String {
     let parts: Vec<String> = v
         .iter()
@@ -84,10 +114,39 @@ pub fn to_rust(l: &FeatureList) -> String {
         let call = match &f.op {
             Op::Rect { min, max } => format!("m.rect({n}, {}, {})", t2(min), t2(max)),
             Op::RoundedRect { min, max, r } => format!("m.rounded_rect({n}, {}, {}, {})", t2(min), t2(max), e(r)),
+            Op::Contour { segs } => format!("m.contour({n}, {})", contour_segs(segs)),
+            Op::Fillet2d { target, radius, corners } => {
+                let cs: Vec<String> = corners.iter().map(|c| c.to_string()).collect();
+                format!("m.fillet_2d({n}, f{target}, {}, &[{}])", e(radius), cs.join(", "))
+            }
+            Op::Chamfer2d { target, dist, corners } => {
+                let cs: Vec<String> = corners.iter().map(|c| c.to_string()).collect();
+                format!("m.chamfer_2d({n}, f{target}, {}, &[{}])", e(dist), cs.join(", "))
+            }
+            Op::Offset2d { target, delta, join } => {
+                format!("m.offset_2d({n}, f{target}, {}, OffsetJoin::{join:?})", e(delta))
+            }
             Op::Circle { center, r } => format!("m.circle({n}, {}, {})", t2(center), e(r)),
-            Op::Revolve { profile, axis: Axis::Z, center } => format!("m.revolve({n}, f{profile}, {})", t3(center)),
-            Op::Revolve { profile, axis, center } => {
+            Op::Revolve { profile, axis: Axis::Z, center, angle_deg, start_deg }
+                if *angle_deg == Expr::Num(360.0) && *start_deg == Expr::Num(0.0) =>
+            {
+                format!("m.revolve({n}, f{profile}, {})", t3(center))
+            }
+            Op::Revolve { profile, axis, center, angle_deg, start_deg }
+                if *angle_deg == Expr::Num(360.0) && *start_deg == Expr::Num(0.0) =>
+            {
                 format!("m.revolve_along({n}, Axis::{axis:?}, f{profile}, {})", t3(center))
+            }
+            Op::Revolve { profile, axis, center, angle_deg, start_deg } if *start_deg == Expr::Num(0.0) => {
+                format!("m.revolve_arc({n}, Axis::{axis:?}, f{profile}, {}, {})", t3(center), e(angle_deg))
+            }
+            Op::Revolve { profile, axis, center, angle_deg, start_deg } => {
+                format!(
+                    "m.revolve_sector({n}, Axis::{axis:?}, f{profile}, {}, {}, {})",
+                    t3(center),
+                    e(start_deg),
+                    e(angle_deg)
+                )
             }
             Op::Cone { base, axis: Axis::Z, r0, r1, h } => {
                 format!("m.cone({n}, {}, {}, {}, {})", t3(base), e(r0), e(r1), e(h))
@@ -171,6 +230,9 @@ pub fn to_rust(l: &FeatureList) -> String {
             }
             Op::Transform { input, steps } => match steps.as_slice() {
                 [TStep::Translate(v)] => format!("m.translate({n}, f{input}, {})", t3(v)),
+                [TStep::ScaleAniso { factors, about }] => {
+                    format!("m.scale_aniso({n}, f{input}, {}, {})", t3(factors), t3(about))
+                }
                 _ => format!("m.push({n}, {})", dbg(&f.op)),
             },
             Op::Pattern { input, kind: PatternKind::Linear { step }, n: cnt } => {
@@ -178,6 +240,8 @@ pub fn to_rust(l: &FeatureList) -> String {
             }
             Op::Union { ids: v } => format!("m.union({n}, &[{}])", ids(v)),
             Op::Intersect { ids: v } => format!("m.intersect({n}, &[{}])", ids(v)),
+            Op::Imprint { target, tool } => format!("m.imprint({n}, f{target}, f{tool})"),
+            Op::Split { target, tool } => format!("m.split({n}, f{target}, f{tool})"),
             Op::Difference { a, b } => format!("m.difference({n}, f{a}, &[{}])", ids(b)),
             Op::Overlay { regions, pins, .. } if f.name == "overlay" => {
                 if pins.is_empty() && regions.iter().all(|r| r.kind == RegionKind::Material && r.pinned_id.is_none()) {

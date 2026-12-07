@@ -36,7 +36,7 @@ use crate::mesh::cells::{CellMesh, CellType};
 use crate::mesh::SimplexMesh;
 use delaunay::Delaunay3;
 use predicates::{
-    dist3, dot3, morton3, sorted_edge, sorted_face, sub3, tet_det6_f64, NONE, OUTWARD_FACE,
+    cross3, dist3, dot3, morton3, sorted_edge, sorted_face, sub3, tet_det6_f64, NONE, OUTWARD_FACE,
     UNSET_TAG, VOID_TAG,
 };
 use recovery::{
@@ -808,54 +808,98 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                     m.surface_id,
                 ),
                 (1, None) => {
+                    let fk0 = out_verts[fk[0] as usize];
+                    let fk1 = out_verts[fk[1] as usize];
+                    let fk2 = out_verts[fk[2] as usize];
                     let cen = [
-                        (out_verts[fk[0] as usize][0]
-                            + out_verts[fk[1] as usize][0]
-                            + out_verts[fk[2] as usize][0])
-                            / 3.0,
-                        (out_verts[fk[0] as usize][1]
-                            + out_verts[fk[1] as usize][1]
-                            + out_verts[fk[2] as usize][1])
-                            / 3.0,
-                        (out_verts[fk[0] as usize][2]
-                            + out_verts[fk[1] as usize][2]
-                            + out_verts[fk[2] as usize][2])
-                            / 3.0,
+                        (fk0[0] + fk1[0] + fk2[0]) / 3.0,
+                        (fk0[1] + fk1[1] + fk2[1]) / 3.0,
+                        (fk0[2] + fk1[2] + fk2[2]) / 3.0,
                     ];
-                    let mut best: Option<(usize, f64, [u32; 3], u32, u32)> = None;
+                    let fk_diam = dist3(fk0, fk1)
+                        .max(dist3(fk1, fk2))
+                        .max(dist3(fk2, fk0))
+                        .max(1e-30);
+                    let fn_raw = cross3(sub3(fk1, fk0), sub3(fk2, fk0));
+                    let fn_len = dot3(fn_raw, fn_raw).sqrt();
+                    let fn_unit = (fn_len > 1e-300 && fn_len.is_finite())
+                        .then(|| [fn_raw[0] / fn_len, fn_raw[1] / fn_len, fn_raw[2] / fn_len]);
+
+                    #[derive(Clone, Copy)]
+                    struct FallbackCand {
+                        shared_coplanar: bool,
+                        shared_smooth: bool,
+                        shared: usize,
+                        dot_abs: f64,
+                        d2: f64,
+                        rk: [u32; 3],
+                        face_id: u32,
+                        surface_id: u32,
+                    }
+
+                    let mut best: Option<FallbackCand> = None;
                     for (&rk, rm) in &remapped_plc {
                         if rm.is_sheet {
                             continue;
                         }
                         let shared = rk.iter().filter(|v| fk.contains(v)).count();
+                        let rp0 = out_verts[rk[0] as usize];
+                        let rp1 = out_verts[rk[1] as usize];
+                        let rp2 = out_verts[rk[2] as usize];
                         let rcen = [
-                            (out_verts[rk[0] as usize][0]
-                                + out_verts[rk[1] as usize][0]
-                                + out_verts[rk[2] as usize][0])
-                                / 3.0,
-                            (out_verts[rk[0] as usize][1]
-                                + out_verts[rk[1] as usize][1]
-                                + out_verts[rk[2] as usize][1])
-                                / 3.0,
-                            (out_verts[rk[0] as usize][2]
-                                + out_verts[rk[1] as usize][2]
-                                + out_verts[rk[2] as usize][2])
-                                / 3.0,
+                            (rp0[0] + rp1[0] + rp2[0]) / 3.0,
+                            (rp0[1] + rp1[1] + rp2[1]) / 3.0,
+                            (rp0[2] + rp1[2] + rp2[2]) / 3.0,
                         ];
                         let d = sub3(cen, rcen);
                         let d2 = dot3(d, d);
+                        let rn_raw = cross3(sub3(rp1, rp0), sub3(rp2, rp0));
+                        let rn_len = dot3(rn_raw, rn_raw).sqrt();
+                        let (dot_abs, plane_flat) = match (
+                            fn_unit,
+                            (rn_len > 1e-300 && rn_len.is_finite()).then(|| {
+                                [rn_raw[0] / rn_len, rn_raw[1] / rn_len, rn_raw[2] / rn_len]
+                            }),
+                        ) {
+                            (Some(fu), Some(ru)) => {
+                                let da = dot3(fu, ru).abs();
+                                let v_err = dot3(sub3(fk0, rp0), ru)
+                                    .abs()
+                                    .max(dot3(sub3(fk1, rp0), ru).abs())
+                                    .max(dot3(sub3(fk2, rp0), ru).abs());
+                                (da, da >= 0.99 && v_err <= 1e-4 * fk_diam)
+                            }
+                            _ => (0.0, false),
+                        };
+                        let cand = FallbackCand {
+                            shared_coplanar: shared >= 1 && plane_flat,
+                            shared_smooth: shared >= 1 && dot_abs >= 0.85,
+                            shared,
+                            dot_abs,
+                            d2,
+                            rk,
+                            face_id: rm.face_id,
+                            surface_id: rm.surface_id,
+                        };
                         let better = match best {
                             None => true,
-                            Some((bs, bd2, brk, _, _)) => {
-                                shared > bs
-                                    || (shared == bs && (d2 < bd2 || (d2 == bd2 && rk < brk)))
+                            Some(b) => {
+                                (cand.shared_coplanar, cand.shared_smooth, cand.shared)
+                                    > (b.shared_coplanar, b.shared_smooth, b.shared)
+                                    || ((cand.shared_coplanar, cand.shared_smooth, cand.shared)
+                                        == (b.shared_coplanar, b.shared_smooth, b.shared)
+                                        && (cand.d2 < b.d2
+                                            || (cand.d2 == b.d2
+                                                && (cand.dot_abs > b.dot_abs
+                                                    || (cand.dot_abs == b.dot_abs
+                                                        && cand.rk < b.rk)))))
                             }
                         };
                         if better {
-                            best = Some((shared, d2, rk, rm.face_id, rm.surface_id));
+                            best = Some(cand);
                         }
                     }
-                    let (fid, sid) = best.map_or((0, 0), |(_, _, _, f, s)| (f, s));
+                    let (fid, sid) = best.map_or((0, 0), |b| (b.face_id, b.surface_id));
                     (
                         owners[0].1,
                         Some((domain_ids[owners[0].0] - 1) as u32),

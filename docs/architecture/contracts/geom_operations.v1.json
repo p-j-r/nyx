@@ -526,6 +526,276 @@
   },
   {
     "dims": [
+      2
+    ],
+    "doc": "Closed parametric 2D contour in the x-z cross-section with `Line`, circular `Arc`, `QuadBezier`, and `CubicBezier` segments.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "ordered 2D contour segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
+        "name": "segs",
+        "required": true,
+        "type": "ContourSegs"
+      }
+    ],
+    "group": "shape",
+    "kind": "Contour",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "segs": {
+          "items": {
+            "description": "{\"Line\": {p0, p1, role?}} | {\"Arc\": {p0, p1, center, ccw, role?}} | {\"QuadBezier\": {p0, p1, p2, role?}} | {\"CubicBezier\": {p0, p1, p2, p3, role?}}",
+            "maxProperties": 1,
+            "minProperties": 1,
+            "type": "object"
+          },
+          "minItems": 1,
+          "title": "ordered 2D contour segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
+          "type": "array"
+        }
+      },
+      "required": [
+        "segs"
+      ],
+      "type": "object"
+    },
+    "title": "Contour",
+    "tool": "add_contour"
+  },
+  {
+    "dims": [
+      2
+    ],
+    "doc": "Inserts circular tangent arc blends of `radius` at all (`corners` empty) or selected 0-based corners of a 2D closed profile.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the 2D closed profile feature",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "fillet arc radius in metres (> 0)",
+        "name": "radius",
+        "required": true,
+        "type": "Expr"
+      },
+      {
+        "default": [],
+        "doc": "0-based corner indices to fillet (empty: all corners)",
+        "name": "corners",
+        "required": false,
+        "type": "Indices"
+      }
+    ],
+    "group": "build",
+    "kind": "Fillet2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "corners": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "0-based corner indices to fillet (empty: all corners)",
+          "type": "array"
+        },
+        "radius": {
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "fillet arc radius in metres (> 0)"
+        },
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "radius"
+      ],
+      "type": "object"
+    },
+    "title": "2D fillet",
+    "tool": "add_fillet2d"
+  },
+  {
+    "dims": [
+      2
+    ],
+    "doc": "Inserts symmetric linear bevels of `dist` at all (`corners` empty) or selected 0-based corners of a 2D closed profile.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the 2D closed profile feature",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "chamfer setback distance in metres (> 0)",
+        "name": "dist",
+        "required": true,
+        "type": "Expr"
+      },
+      {
+        "default": [],
+        "doc": "0-based corner indices to chamfer (empty: all corners)",
+        "name": "corners",
+        "required": false,
+        "type": "Indices"
+      }
+    ],
+    "group": "build",
+    "kind": "Chamfer2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "corners": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "0-based corner indices to chamfer (empty: all corners)",
+          "type": "array"
+        },
+        "dist": {
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "chamfer setback distance in metres (> 0)"
+        },
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "dist"
+      ],
+      "type": "object"
+    },
+    "title": "2D chamfer",
+    "tool": "add_chamfer2d"
+  },
+  {
+    "dims": [
+      2
+    ],
+    "doc": "Exact 2D offset of a closed 2D profile by signed `delta` (`> 0` outward, `< 0` inward) with `join` style and self-intersection trimming.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the 2D closed profile feature",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "signed offset distance in metres (> 0 outward, < 0 inward)",
+        "name": "delta",
+        "required": true,
+        "type": "Expr"
+      },
+      {
+        "default": "Round",
+        "doc": "corner join style: `Miter`, `Round` (default), or `Bevel`",
+        "name": "join",
+        "required": false,
+        "type": "OffsetJoin"
+      }
+    ],
+    "group": "build",
+    "kind": "Offset2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "delta": {
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "signed offset distance in metres (> 0 outward, < 0 inward)"
+        },
+        "join": {
+          "default": "Round",
+          "enum": [
+            "Miter",
+            "Round",
+            "Bevel",
+            "miter",
+            "round",
+            "bevel"
+          ],
+          "title": "corner join style: `Miter`, `Round` (default), or `Bevel`"
+        },
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "delta"
+      ],
+      "type": "object"
+    },
+    "title": "2D offset",
+    "tool": "add_offset2d"
+  },
+  {
+    "dims": [
       3
     ],
     "doc": "An axis-aligned box (3D). Face roles: xmin xmax ymin ymax zmin zmax.",
@@ -885,7 +1155,7 @@
     "dims": [
       3
     ],
-    "doc": "A full turn of a Rect or Polygon profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height; supports 3D Booleans and flush/transverse intersections.",
+    "doc": "A full or partial turn (`0 < |angle_deg| <= 360`, starting at `start_deg`) of a straight or curved 2D profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and height along the axis; supports 3D Booleans and flush/transverse intersections.",
     "fields": [
       {
         "default": null,
@@ -907,6 +1177,20 @@
         "name": "center",
         "required": true,
         "type": "Exprs(3)"
+      },
+      {
+        "default": 360.0,
+        "doc": "sweep angle in degrees (0 < |angle_deg| <= 360, default 360)",
+        "name": "angle_deg",
+        "required": false,
+        "type": "Expr"
+      },
+      {
+        "default": 0.0,
+        "doc": "starting azimuth angle in degrees (default 0)",
+        "name": "start_deg",
+        "required": false,
+        "type": "Expr"
       }
     ],
     "group": "build",
@@ -914,6 +1198,19 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "angle_deg": {
+          "default": 360.0,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "sweep angle in degrees (0 < |angle_deg| <= 360, default 360)"
+        },
         "axis": {
           "default": "Z",
           "enum": [
@@ -951,6 +1248,19 @@
             }
           ],
           "title": "the 2D profile feature"
+        },
+        "start_deg": {
+          "default": 0.0,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "starting azimuth angle in degrees (default 0)"
         }
       },
       "required": [
@@ -1527,7 +1837,7 @@
       2,
       3
     ],
-    "doc": "Moves, rotates, mirrors or scales a feature; the steps apply in order.",
+    "doc": "Moves, rotates, mirrors or scales (uniform `Scale` or anisotropic `ScaleAniso`) a feature; the steps apply in order.",
     "fields": [
       {
         "default": null,
@@ -1538,7 +1848,7 @@
       },
       {
         "default": null,
-        "doc": "list of steps in the serde form of TStep",
+        "doc": "list of steps in the serde form of TStep (including Translate, Rotate, Mirror, Scale, ScaleAniso)",
         "name": "steps",
         "required": true,
         "type": "Steps"
@@ -1563,12 +1873,12 @@
         },
         "steps": {
           "items": {
-            "description": "{\"Translate\": [dx, dy, dz]} | {\"Rotate\": {axis, deg, about}} | {\"Mirror\": {axis, at}} | {\"Scale\": {factor, about}}",
+            "description": "{\"Translate\": [dx, dy, dz]} | {\"Rotate\": {axis, deg, about}} | {\"Mirror\": {axis, at}} | {\"Scale\": {factor, about}} | {\"ScaleAniso\": {factors, about}}",
             "maxProperties": 1,
             "minProperties": 1,
             "type": "object"
           },
-          "title": "list of steps in the serde form of TStep",
+          "title": "list of steps in the serde form of TStep (including Translate, Rotate, Mirror, Scale, ScaleAniso)",
           "type": "array"
         }
       },
@@ -1805,6 +2115,128 @@
     },
     "title": "Intersection",
     "tool": "add_intersect"
+  },
+  {
+    "dims": [
+      2,
+      3
+    ],
+    "doc": "Non-destructively imprints `tool` curves (2D) or faces/sheet/solid (3D) onto `target`, creating conformal boundary patches or internal baffles while preserving target volume/area.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the target feature to imprint onto",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "the tool curve, sheet, or solid feature",
+        "name": "tool",
+        "required": true,
+        "type": "Feature"
+      }
+    ],
+    "group": "build",
+    "kind": "Imprint",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the target feature to imprint onto"
+        },
+        "tool": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the tool curve, sheet, or solid feature"
+        }
+      },
+      "required": [
+        "target",
+        "tool"
+      ],
+      "type": "object"
+    },
+    "title": "Imprint",
+    "tool": "add_imprint"
+  },
+  {
+    "dims": [
+      2,
+      3
+    ],
+    "doc": "Non-destructively partitions `target` along `tool`, keeping all resulting pieces separated by shared conformal interfaces.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the feature to partition",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "the cutting curve, sheet, or solid feature",
+        "name": "tool",
+        "required": true,
+        "type": "Feature"
+      }
+    ],
+    "group": "build",
+    "kind": "Split",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the feature to partition"
+        },
+        "tool": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the cutting curve, sheet, or solid feature"
+        }
+      },
+      "required": [
+        "target",
+        "tool"
+      ],
+      "type": "object"
+    },
+    "title": "Split",
+    "tool": "add_split"
   },
   {
     "dims": [
