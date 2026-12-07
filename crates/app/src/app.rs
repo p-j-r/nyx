@@ -3529,7 +3529,7 @@ impl App {
             .rect_filled(ui.ctx().content_rect(), 0.0, crate::theme::page(ui.ctx()));
         crate::spans::span("queue_panel", || self.queue_panel(ui.ctx()));
         if self.shell.active() {
-            if self.shell.native_menu.is_none() {
+            if !self.shell.has_native_menu() {
                 egui::Panel::top("shell_menubar").show(ui, |ui| self.bar_ui(ui));
             }
             crate::spans::span("shell_ui", || self.shell_ui(ui));

@@ -391,6 +391,19 @@ impl Shell {
         self.ws.is_some() && !self.classic
     }
 
+    /// Whether a native OS menu bar is active on this window.
+    pub fn has_native_menu(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.native_menu.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
     pub fn settings(&self) -> Settings {
         self.ws
             .as_ref()
