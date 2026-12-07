@@ -259,7 +259,6 @@ fn main() -> eframe::Result {
     let _gui_lock = if script.is_none() && !new_window {
         match acquire_workspace_lock(&workspace_root, arg.as_deref()) {
             LockResult::Acquired(guard) => Some(guard),
-            LockResult::ZombieRecovered => None,
             LockResult::AlreadyRunning => return Ok(()),
             LockResult::Failed(why) => {
                 eprintln!("nyx: workspace lock failed: {why}");
@@ -513,14 +512,15 @@ fn window_icon() -> Option<eframe::egui::IconData> {
 
 enum LockResult {
     Acquired(WorkspaceLockGuard),
-    #[cfg_attr(not(windows), allow(dead_code))]
-    ZombieRecovered,
     AlreadyRunning,
     Failed(String),
 }
 
 struct WorkspaceLockGuard {
-    _file: std::fs::File,
+    // `_file` drops first so metadata is closed before releasing the OS mutex.
+    _file: Option<std::fs::File>,
+    #[cfg(windows)]
+    _mutex: WindowsWorkspaceMutex,
 }
 
 fn unix_secs() -> u64 {
@@ -707,8 +707,219 @@ fn read_lock_holder_pid(lock_path: &std::path::Path) -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -> LockResult {
+fn fnv1a_128_hex(s: &str) -> String {
+    const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+    let mut h = OFFSET;
+    for &b in s.as_bytes() {
+        h ^= b as u128;
+        h = h.wrapping_mul(PRIME);
+    }
+    format!("{h:032x}")
+}
+
+#[cfg(windows)]
+fn active_windows_lock_keys() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(windows)]
+mod win_lock_ffi {
+    pub type Handle = *mut core::ffi::c_void;
+    pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    pub const WAIT_ABANDONED: u32 = 0x0000_0080;
+    pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    pub const INFINITE: u32 = 0xFFFF_FFFF;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateEventW(
+            sec: *const core::ffi::c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> Handle;
+        pub fn SetEvent(handle: Handle) -> i32;
+        pub fn CreateMutexW(
+            sec: *const core::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> Handle;
+        pub fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        pub fn ReleaseMutex(handle: Handle) -> i32;
+        pub fn CloseHandle(handle: Handle) -> i32;
+    }
+}
+
+#[cfg(windows)]
+struct WindowsWorkspaceMutex {
+    key: String,
+    stop_event: usize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl Drop for WindowsWorkspaceMutex {
+    fn drop(&mut self) {
+        // SAFETY: `stop_event` is a valid Win32 event handle owned exclusively by this guard.
+        unsafe {
+            win_lock_ffi::SetEvent(self.stop_event as win_lock_ffi::Handle);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        // SAFETY: The lock-keeper thread has exited and no longer touches `stop_event`.
+        unsafe {
+            win_lock_ffi::CloseHandle(self.stop_event as win_lock_ffi::Handle);
+        }
+        active_windows_lock_keys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// Acquires a per-workspace Windows named mutex on a dedicated non-GPU thread so forced
+/// process termination immediately abandons the OS mutex rather than leaving a zombie lock.
+#[cfg(windows)]
+fn acquire_windows_workspace_mutex(key: String) -> Result<Option<WindowsWorkspaceMutex>, String> {
+    {
+        let mut active = active_windows_lock_keys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !active.insert(key.clone()) {
+            return Ok(None);
+        }
+    }
+    let remove_key = |k: &str| {
+        active_windows_lock_keys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(k);
+    };
+    let name_utf16: Vec<u16> = format!("Local\\NyxGuiWorkspace-{}", fnv1a_128_hex(&key))
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Standard Win32 unnamed manual-reset event creation.
+    let stop_event =
+        unsafe { win_lock_ffi::CreateEventW(core::ptr::null(), 1, 0, core::ptr::null()) };
+    if stop_event.is_null() {
+        let err = std::io::Error::last_os_error();
+        remove_key(&key);
+        return Err(format!("CreateEventW failed: {err}"));
+    }
+    let stop_raw = stop_event as usize;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<bool, String>>();
+    let spawn_res = std::thread::Builder::new()
+        .name("nyx-gui-lock".into())
+        .spawn(move || {
+            // SAFETY: `name_utf16` is null-terminated UTF-16; `stop_raw` remains open until `Drop` joins this thread.
+            unsafe {
+                let mutex = win_lock_ffi::CreateMutexW(core::ptr::null(), 0, name_utf16.as_ptr());
+                if mutex.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    let _ = tx.send(Err(format!("CreateMutexW failed: {err}")));
+                    return;
+                }
+                let rc = win_lock_ffi::WaitForSingleObject(mutex, 0);
+                if rc == win_lock_ffi::WAIT_OBJECT_0 || rc == win_lock_ffi::WAIT_ABANDONED {
+                    let _ = tx.send(Ok(true));
+                    win_lock_ffi::WaitForSingleObject(
+                        stop_raw as win_lock_ffi::Handle,
+                        win_lock_ffi::INFINITE,
+                    );
+                    win_lock_ffi::ReleaseMutex(mutex);
+                    win_lock_ffi::CloseHandle(mutex);
+                } else if rc == win_lock_ffi::WAIT_TIMEOUT {
+                    win_lock_ffi::CloseHandle(mutex);
+                    let _ = tx.send(Ok(false));
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    win_lock_ffi::CloseHandle(mutex);
+                    let _ = tx.send(Err(format!("WaitForSingleObject failed: {err}")));
+                }
+            }
+        });
+    let thread = match spawn_res {
+        Ok(t) => t,
+        Err(e) => {
+            // SAFETY: Thread did not spawn; closing `stop_event` immediately is safe.
+            unsafe {
+                win_lock_ffi::CloseHandle(stop_event);
+            }
+            remove_key(&key);
+            return Err(format!("failed to spawn nyx-gui-lock thread: {e}"));
+        }
+    };
+    match rx.recv() {
+        Ok(Ok(true)) => Ok(Some(WindowsWorkspaceMutex {
+            key,
+            stop_event: stop_raw,
+            thread: Some(thread),
+        })),
+        Ok(Ok(false)) => {
+            let _ = thread.join();
+            // SAFETY: Thread exited before closing `stop_event`.
+            unsafe {
+                win_lock_ffi::CloseHandle(stop_event);
+            }
+            remove_key(&key);
+            Ok(None)
+        }
+        Ok(Err(why)) => {
+            let _ = thread.join();
+            // SAFETY: Thread exited before closing `stop_event`.
+            unsafe {
+                win_lock_ffi::CloseHandle(stop_event);
+            }
+            remove_key(&key);
+            Err(why)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            // SAFETY: Thread exited before closing `stop_event`.
+            unsafe {
+                win_lock_ffi::CloseHandle(stop_event);
+            }
+            remove_key(&key);
+            Err("nyx-gui-lock thread terminated unexpectedly".into())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_windows_lock_file(lock_path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
+    // `FILE_SHARE_READ | FILE_SHARE_DELETE` (1 | 4): blocks a second writer while letting metadata
+    // readers inspect the lease and letting recovery rename aside a dead process's handle on NTFS.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(1 | 4)
+        .open(lock_path)
+}
+
+#[cfg(windows)]
+fn remove_stale_lock_remnants(workspace: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(workspace) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("nyx-gui.lock.stale."))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -> LockResult {
     if let Err(e) = ensure_lock_workspace(workspace) {
         return LockResult::Failed(e);
     }
@@ -716,30 +927,47 @@ fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -
     if let Err(e) = validate_lock_file_path(&lock_path) {
         return LockResult::Failed(e);
     }
-    // `FILE_SHARE_READ` (1) blocks another exclusive writer (os error 32) while letting a second binary read holder metadata.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(1)
-        .open(&lock_path)
-    {
+    let mutex = match acquire_windows_workspace_mutex(norm_exe_cmp(workspace)) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            handle_already_running(workspace, &lock_path, open_arg);
+            focus_existing_nyx_window();
+            return LockResult::AlreadyRunning;
+        }
+        Err(e) => return LockResult::Failed(e),
+    };
+    remove_stale_lock_remnants(workspace);
+    match open_windows_lock_file(&lock_path) {
         Ok(mut file) => {
             write_lock_lease(&mut file);
-            LockResult::Acquired(WorkspaceLockGuard { _file: file })
+            LockResult::Acquired(WorkspaceLockGuard {
+                _file: Some(file),
+                _mutex: mutex,
+            })
         }
         Err(e) if e.raw_os_error() == Some(32) => {
             if let Some(pid) = read_lock_holder_pid(&lock_path) {
-                if !nyx_engine::facade::store::flow::is_pid_alive(pid) {
-                    eprintln!(
-                        "nyx: warning: stale workspace lock held by terminated zombie PID {pid}; continuing without exclusive lock."
-                    );
-                    return LockResult::ZombieRecovered;
+                if nyx_engine::facade::store::flow::is_pid_alive(pid) {
+                    drop(mutex);
+                    handle_already_running(workspace, &lock_path, open_arg);
+                    focus_existing_nyx_window();
+                    return LockResult::AlreadyRunning;
                 }
             }
-            handle_already_running(workspace, &lock_path, open_arg);
-            focus_existing_nyx_window();
-            LockResult::AlreadyRunning
+            let stale_path = workspace.join(format!("nyx-gui.lock.stale.{}", std::process::id()));
+            let _ = std::fs::remove_file(&stale_path);
+            let mut recovered_file = None;
+            if std::fs::rename(&lock_path, &stale_path).is_ok() {
+                let _ = std::fs::remove_file(&stale_path);
+                if let Ok(mut file) = open_windows_lock_file(&lock_path) {
+                    write_lock_lease(&mut file);
+                    recovered_file = Some(file);
+                }
+            }
+            LockResult::Acquired(WorkspaceLockGuard {
+                _file: recovered_file,
+                _mutex: mutex,
+            })
         }
         Err(e) => LockResult::Failed(format!("{}: {e}", lock_path.display())),
     }
@@ -912,7 +1140,7 @@ fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         write_lock_lease(&mut file);
-        return LockResult::Acquired(WorkspaceLockGuard { _file: file });
+        return LockResult::Acquired(WorkspaceLockGuard { _file: Some(file) });
     }
     let err = std::io::Error::last_os_error();
     if matches!(err.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN)
@@ -1058,6 +1286,80 @@ mod tests {
         assert!(parsed["exe"].as_str().is_some_and(|s| !s.is_empty()));
 
         drop(_first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_replaces_stale_share_delete_file_from_dead_pid() {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir =
+            nyx_engine::path_guard::create_private_temp_dir("nyx-lock-stale-replace").unwrap();
+        let lock_path = dir.join("nyx-gui.lock");
+        let mut stale_handle = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(1 | 4)
+            .open(&lock_path)
+            .unwrap();
+        stale_handle
+            .write_all(
+                serde_json::json!({ "pid": u32::MAX - 1, "exe": "old-nyx.exe", "ts": 1 })
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        stale_handle.flush().unwrap();
+
+        let guard = acquire_workspace_lock(&dir, None);
+        assert!(matches!(guard, LockResult::Acquired(_)));
+
+        let second = acquire_workspace_lock(&dir, Some("demo.nyx"));
+        assert!(matches!(second, LockResult::AlreadyRunning));
+
+        let replaced: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(replaced["pid"].as_u64(), Some(std::process::id() as u64));
+
+        drop(guard);
+        drop(stale_handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_enforces_single_instance_even_if_legacy_dead_handle_pins_file() {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir =
+            nyx_engine::path_guard::create_private_temp_dir("nyx-lock-legacy-pinned").unwrap();
+        let lock_path = dir.join("nyx-gui.lock");
+        let mut stale_handle = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(1)
+            .open(&lock_path)
+            .unwrap();
+        stale_handle
+            .write_all(
+                serde_json::json!({ "pid": u32::MAX - 1, "exe": "old-nyx.exe", "ts": 1 })
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        stale_handle.flush().unwrap();
+
+        let guard = acquire_workspace_lock(&dir, None);
+        assert!(matches!(guard, LockResult::Acquired(_)));
+
+        let second = acquire_workspace_lock(&dir, Some("demo.nyx"));
+        assert!(matches!(second, LockResult::AlreadyRunning));
+
+        drop(guard);
+        drop(stale_handle);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
