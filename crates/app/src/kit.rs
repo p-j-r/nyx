@@ -30,10 +30,192 @@ pub fn plain_card<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
     card(ui, fill, line, 14, f)
 }
 
+/// Paints the dual-stroke focus ring (dark inner + light halo + accent outer) when keyboard navigation is active.
+pub fn paint_dual_focus_ring(ui: &Ui, rect: egui::Rect, radius: f32) {
+    let ctx = ui.ctx();
+    if !theme::keyboard_nav(ctx) {
+        return;
+    }
+    let p = ui.painter();
+    p.rect_stroke(
+        rect.expand(1.5),
+        radius + 1.5,
+        Stroke::new(2.0, theme::focus_ring_outer(ctx)),
+        egui::StrokeKind::Outside,
+    );
+    p.rect_stroke(
+        rect.expand(2.5),
+        radius + 2.5,
+        Stroke::new(2.0, theme::accent(ctx)),
+        egui::StrokeKind::Outside,
+    );
+    p.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.5, theme::focus_ring_inner(ctx)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ActionOpts<'a> {
+    pub show_label: bool,
+    pub selected: bool,
+    pub primary: bool,
+    pub danger: bool,
+    pub disabled_reason: Option<&'a str>,
+    pub group: &'static str,
+    pub status_note: Option<&'a str>,
+    pub min_height: Option<f32>,
+    pub show_shortcut: bool,
+}
+
+pub struct ActionResp {
+    pub response: Response,
+    pub activated: bool,
+}
+
+/// Compile-time accessible action button (`aria-disabled` focusable, `>= 28×28 px` target,
+/// dual-stroke keyboard focus ring, AccessKit `WidgetInfo`, rect registration, and WCAG 1.4.13 callout).
+pub fn action_button(
+    ui: &mut Ui,
+    spec: &'static crate::commands::CommandSpec,
+    opts: ActionOpts<'_>,
+) -> ActionResp {
+    let ctx = ui.ctx().clone();
+    let disabled = opts.disabled_reason.is_some();
+    let h = opts.min_height.unwrap_or(28.0).max(28.0);
+    let label_text = if opts.show_label && !spec.label.is_empty() {
+        Some(spec.label)
+    } else {
+        None
+    };
+    let font_lbl = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = label_text
+        .map(|l| {
+            ui.painter()
+                .layout_no_wrap(l.into(), font_lbl.clone(), theme::text(&ctx))
+                .size()
+                .x
+        })
+        .unwrap_or(0.0);
+    let shortcut_text = (opts.show_shortcut && !spec.shortcut.is_empty()).then_some(spec.shortcut);
+    let key_w = shortcut_text
+        .map(|s| {
+            ui.painter()
+                .layout_no_wrap(s.into(), egui::FontId::monospace(10.5), theme::muted(&ctx))
+                .size()
+                .x
+                + 8.0
+        })
+        .unwrap_or(0.0);
+
+    let pad_x = if label_text.is_some() { 10.0 } else { 0.0 };
+    let w = if label_text.is_some() {
+        (pad_x * 2.0 + 16.0 + 6.0 + text_w + key_w).max(28.0)
+    } else {
+        28.0_f32.max(h)
+    };
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let (fill, fg, stroke_col) = if disabled {
+        (theme::page(&ctx), theme::muted(&ctx), theme::line(&ctx))
+    } else if opts.primary {
+        (
+            theme::accent(&ctx),
+            theme::on_accent(&ctx),
+            theme::accent(&ctx),
+        )
+    } else if opts.danger {
+        (theme::card(&ctx), theme::danger(&ctx), theme::danger(&ctx))
+    } else if opts.selected {
+        (theme::tint(&ctx), theme::accent(&ctx), theme::accent(&ctx))
+    } else if resp.hovered() {
+        (theme::raised(&ctx), theme::text(&ctx), theme::accent(&ctx))
+    } else {
+        (theme::card(&ctx), theme::text(&ctx), theme::edge(&ctx))
+    };
+
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        Stroke::new(
+            if opts.selected || opts.primary {
+                1.5
+            } else {
+                1.0
+            },
+            stroke_col,
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    let icon_center = if label_text.is_some() {
+        egui::pos2(rect.left() + pad_x + 7.0, rect.center().y)
+    } else {
+        rect.center()
+    };
+    crate::icons::paint_icon(ui, icon_center, 13.0, spec.icon, fg);
+
+    if let Some(lbl) = label_text {
+        let galley = p.layout_no_wrap(lbl.into(), font_lbl, fg);
+        let tx = icon_center.x + 12.0;
+        let ty = rect.center().y - galley.size().y * 0.5;
+        p.galley(egui::pos2(tx, ty), galley, fg);
+        if let Some(sc) = shortcut_text {
+            let sc_col = if opts.primary { fg } else { theme::muted(&ctx) };
+            let sc_g = p.layout_no_wrap(sc.into(), egui::FontId::monospace(10.5), sc_col);
+            let sx = rect.right() - pad_x - sc_g.size().x;
+            let sy = rect.center().y - sc_g.size().y * 0.5;
+            p.galley(egui::pos2(sx, sy), sc_g, sc_col);
+        }
+    }
+
+    if resp.has_focus() {
+        paint_dual_focus_ring(ui, rect, 8.0);
+    }
+
+    let acc_label = match (spec.shortcut.is_empty(), opts.disabled_reason) {
+        (true, None) => spec.accessible_name.to_string(),
+        (false, None) => format!("{} ({})", spec.accessible_name, spec.shortcut),
+        (true, Some(why)) => format!("{} — Unavailable: {why}", spec.accessible_name),
+        (false, Some(why)) => {
+            format!(
+                "{} ({}) — Unavailable: {why}",
+                spec.accessible_name, spec.shortcut
+            )
+        }
+    };
+    resp.widget_info(|| {
+        if opts.selected {
+            WidgetInfo::selected(Role::Button, !disabled, true, acc_label.clone())
+        } else {
+            WidgetInfo::labeled(Role::Button, !disabled, acc_label.clone())
+        }
+    });
+
+    if !opts.group.is_empty() {
+        crate::commands::record_rect(&ctx, spec.id, opts.group, rect, opts.status_note);
+    }
+    crate::commands::register_callout(ui, spec, &resp, opts.disabled_reason);
+
+    let resp = if disabled {
+        resp
+    } else {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    let activated = !disabled && resp.clicked();
+    ActionResp {
+        response: resp,
+        activated,
+    }
+}
+
 /// The one filled accent button of a view, with the text colour that has contrast on it (`on_accent`).
 pub fn primary(ui: &mut Ui, text: impl Into<String>) -> Response {
     let ctx = ui.ctx().clone();
-    let kb = theme::keyboard_nav(&ctx);
     let (c, fg) = (theme::accent(&ctx), theme::on_accent(&ctx));
     let resp = ui.add(
         egui::Button::new(RichText::new(text.into()).color(fg).strong())
@@ -41,13 +223,8 @@ pub fn primary(ui: &mut Ui, text: impl Into<String>) -> Response {
             .stroke(Stroke::NONE)
             .min_size(Vec2::new(0.0, 32.0)),
     );
-    if kb && resp.has_focus() {
-        ui.painter().rect_stroke(
-            resp.rect.expand(2.0),
-            10.0,
-            Stroke::new(2.0, c),
-            egui::StrokeKind::Outside,
-        );
+    if resp.has_focus() {
+        paint_dual_focus_ring(ui, resp.rect, 8.0);
     }
     resp
 }
@@ -70,22 +247,223 @@ pub fn plain_card_r(ui: &mut Ui, f: impl FnOnce(&mut Ui)) -> Response {
         .response
 }
 
+fn row_tray_id() -> egui::Id {
+    egui::Id::unique("nyx_v08_open_row_tray")
+}
+
+pub fn is_row_tray_open(ctx: &egui::Context, key: &str) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<String>(row_tray_id())
+            .is_some_and(|k| k == key)
+    })
+}
+
+pub fn has_open_row_tray(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<String>(row_tray_id()).is_some())
+}
+
+pub fn toggle_row_tray(ctx: &egui::Context, key: &str) {
+    let cur = ctx.data(|d| d.get_temp::<String>(row_tray_id()));
+    ctx.data_mut(|d| {
+        if cur.as_deref() == Some(key) {
+            d.remove::<String>(row_tray_id());
+        } else {
+            d.insert_temp(row_tray_id(), key.to_string());
+        }
+    });
+}
+
+pub fn close_row_tray(ctx: &egui::Context) -> bool {
+    let had = ctx.data(|d| d.get_temp::<String>(row_tray_id()).is_some());
+    if had {
+        ctx.data_mut(|d| d.remove::<String>(row_tray_id()));
+    }
+    had
+}
+
+/// 28x28 vector overflow trigger for an inline 1-row action tray directly beneath a list row.
+pub fn row_overflow_button(ui: &mut Ui, tray_key: &str, accessible_label: &str) -> Response {
+    let ctx = ui.ctx().clone();
+    let open = is_row_tray_open(&ctx, tray_key);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let (fill, fg, stroke_col) = if open {
+        (theme::tint(&ctx), theme::accent(&ctx), theme::accent(&ctx))
+    } else if resp.hovered() {
+        (theme::raised(&ctx), theme::text(&ctx), theme::accent(&ctx))
+    } else {
+        (theme::card(&ctx), theme::text(&ctx), theme::edge(&ctx))
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        fill,
+        Stroke::new(if open { 1.5 } else { 1.0 }, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+    crate::icons::paint_icon(ui, rect.center(), 13.0, crate::icons::Icon::Overflow, fg);
+    if resp.has_focus() {
+        paint_dual_focus_ring(ui, rect, 7.0);
+    }
+    resp.widget_info(|| {
+        WidgetInfo::selected(Role::Button, true, open, accessible_label.to_string())
+    });
+    if resp.clicked() {
+        toggle_row_tray(&ctx, tray_key);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(accessible_label)
+}
+
+/// Crisp 28x28 vector icon button with AccessKit label, dual focus ring, and non-activating disabled focus.
+pub fn icon_button(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    icon: crate::icons::Icon,
+    label: &str,
+    enabled: bool,
+    danger: bool,
+) -> ActionResp {
+    let ctx = ui.ctx().clone();
+    let _salt = id_salt;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let hovered = enabled && resp.hovered();
+    let fg = if !enabled {
+        theme::muted(&ctx)
+    } else if danger {
+        theme::danger(&ctx)
+    } else if hovered {
+        theme::accent(&ctx)
+    } else {
+        theme::text(&ctx)
+    };
+    let (fill, stroke_col) = if !enabled {
+        (theme::card(&ctx), theme::line(&ctx))
+    } else if hovered && danger {
+        (
+            theme::with_alpha(theme::danger(&ctx), 26),
+            theme::danger(&ctx),
+        )
+    } else if hovered {
+        (theme::raised(&ctx), theme::accent(&ctx))
+    } else {
+        (theme::card(&ctx), theme::edge(&ctx))
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        fill,
+        Stroke::new(1.0, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+    crate::icons::paint_icon(ui, rect.center(), 13.0, icon, fg);
+    if resp.has_focus() {
+        paint_dual_focus_ring(ui, rect, 7.0);
+    }
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    let activated = enabled && resp.clicked();
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label)
+    } else {
+        resp.on_hover_text(format!("{label} (unavailable)"))
+    };
+    ActionResp {
+        response: resp,
+        activated,
+    }
+}
+
+/// Inline 1-row action tray rendered directly below a list row when its `⋯` overflow toggle is open.
+pub fn show_row_tray(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let ctx = ui.ctx().clone();
+    let _salt = id_salt;
+    egui::Frame::new()
+        .fill(theme::raised(&ctx))
+        .stroke(Stroke::new(1.0, theme::line(&ctx)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                add_contents(ui);
+            });
+        });
+}
+
+/// Action button inside an inline 1-row action tray (`>= 28 px` tall, auto-closes tray on activation).
+pub fn tray_button(ui: &mut Ui, label: &str, enabled: bool, danger: bool) -> ActionResp {
+    let ctx = ui.ctx().clone();
+    let fg = if !enabled {
+        theme::muted(&ctx)
+    } else if danger {
+        theme::danger(&ctx)
+    } else {
+        theme::text(&ctx)
+    };
+    let (fill, stroke_col) = if !enabled {
+        (theme::card(&ctx), theme::line(&ctx))
+    } else if danger {
+        (
+            theme::with_alpha(theme::danger(&ctx), 20),
+            theme::with_alpha(theme::danger(&ctx), 110),
+        )
+    } else {
+        (theme::card(&ctx), theme::edge(&ctx))
+    };
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).small().color(fg))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke_col))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(Vec2::new(0.0, 28.0)),
+    );
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    if resp.has_focus() {
+        paint_dual_focus_ring(ui, resp.rect, 7.0);
+    }
+    let activated = enabled && resp.clicked();
+    if activated {
+        close_row_tray(&ctx);
+    }
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp.on_hover_text(format!("{label} (unavailable)"))
+    };
+    ActionResp {
+        response: resp,
+        activated,
+    }
+}
+
 /// Outlined button.
 pub fn ghost(ui: &mut Ui, text: impl Into<String>) -> Response {
-    ui.add(egui::Button::new(text.into()).min_size(Vec2::new(0.0, 30.0)))
+    let resp = ui.add(egui::Button::new(text.into()).min_size(Vec2::new(0.0, 30.0)));
+    if resp.has_focus() {
+        paint_dual_focus_ring(ui, resp.rect, 8.0);
+    }
+    resp
 }
 
 /// Secondary emphasized action (tinted fill + 1 px accent outline), leaving filled `primary` for the single `Compute` CTA.
 pub fn secondary_accent(ui: &mut Ui, text: impl Into<String>) -> Response {
     let ctx = ui.ctx().clone();
     let accent = theme::accent(&ctx);
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(RichText::new(text.into()).color(accent).strong())
             .fill(theme::tint(&ctx))
             .stroke(Stroke::new(1.0, accent))
             .corner_radius(CornerRadius::same(8))
             .min_size(Vec2::new(0.0, 30.0)),
-    )
+    );
+    if resp.has_focus() {
+        paint_dual_focus_ring(ui, resp.rect, 8.0);
+    }
+    resp
 }
 
 /// Outlined toggle button for drawer headers and compact section switches.
@@ -101,17 +479,22 @@ pub fn sub_toggle(ui: &mut Ui, on: bool, text: impl Into<String>) -> Response {
     } else {
         RichText::new(text.into()).color(fg)
     };
-    ui.add(
-        egui::Button::new(rt)
-            .fill(fill)
-            .stroke(Stroke::new(1.0, stroke))
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(0.0, 26.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let resp = ui
+        .add(
+            egui::Button::new(rt)
+                .fill(fill)
+                .stroke(Stroke::new(1.0, stroke))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(0.0, 28.0)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.has_focus() {
+        paint_dual_focus_ring(ui, resp.rect, 8.0);
+    }
+    resp
 }
 
-/// Outlined pill toggle for the floating Viewport Display Layers HUD (`Regions`, `# Mesh`, `Field Map`, `Labels`, `Split`).
+/// Outlined pill toggle for the floating Viewport Display Layers HUD.
 pub fn hud_toggle(ui: &mut Ui, on: bool, text: impl Into<String>, min_h: f32) -> Response {
     let ctx = ui.ctx().clone();
     let (fill, fg, stroke) = if on {
@@ -128,14 +511,19 @@ pub fn hud_toggle(ui: &mut Ui, on: bool, text: impl Into<String>, min_h: f32) ->
     } else {
         RichText::new(text.into()).size(12.0).color(fg)
     };
-    ui.add(
-        egui::Button::new(rt)
-            .fill(fill)
-            .stroke(Stroke::new(1.0, stroke))
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(0.0, min_h)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let resp = ui
+        .add(
+            egui::Button::new(rt)
+                .fill(fill)
+                .stroke(Stroke::new(1.0, stroke))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(0.0, min_h.max(28.0))),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.has_focus() {
+        paint_dual_focus_ring(ui, resp.rect, 8.0);
+    }
+    resp
 }
 
 /// Clean key-value metadata row (`label` muted left, monospace `value` right).
@@ -942,7 +1330,10 @@ pub fn modal_scrolled(
                 scroll_y = scroll.show(ui, f).state.clamped_offset().y;
             });
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !crate::commands::has_active_callout(ctx)
+        && !crate::commands::is_vernier_open(ctx)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         close = true;
     }
     if close {
@@ -1082,5 +1473,75 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn aria_disabled_action_button_stays_focusable_and_suppresses_activation() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut btn_id = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let r = action_button(
+                ui,
+                &crate::commands::CMD_COMPUTE,
+                ActionOpts {
+                    show_label: true,
+                    disabled_reason: Some("Assign missing materials first"),
+                    ..Default::default()
+                },
+            );
+            assert!(!r.activated);
+            btn_id = Some(r.response.id);
+        });
+        out.textures_delta.clear();
+
+        let id = btn_id.unwrap();
+        let mut tab_in = egui::RawInput::default();
+        tab_in.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(tab_in, |ui| {
+            let _ = action_button(
+                ui,
+                &crate::commands::CMD_COMPUTE,
+                ActionOpts {
+                    show_label: true,
+                    disabled_reason: Some("Assign missing materials first"),
+                    ..Default::default()
+                },
+            );
+        });
+        out.textures_delta.clear();
+
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut enter_in = egui::RawInput::default();
+        enter_in.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(enter_in, |ui| {
+            let r = action_button(
+                ui,
+                &crate::commands::CMD_COMPUTE,
+                ActionOpts {
+                    show_label: true,
+                    disabled_reason: Some("Assign missing materials first"),
+                    ..Default::default()
+                },
+            );
+            assert!(r.response.has_focus());
+            assert!(!r.activated);
+            assert!(crate::commands::has_active_callout(ui.ctx()));
+        });
+        out.textures_delta.clear();
+        assert!(theme::keyboard_nav(&ctx));
+        assert!(crate::commands::dismiss_callout(&ctx));
     }
 }

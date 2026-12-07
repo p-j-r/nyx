@@ -272,6 +272,7 @@ pub fn index_page(cmds: &[CommandDesc]) -> String {
         "Catalog hash: `{hash}` · {} commands. `nyx api list` and `nyx api show <command>` print the same text.\n\n",
         cmds.len()
     ));
+    s.push_str("Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section plane (`in_box([x0, z0], [x1, z1])` or `[x0, 0, z0]`), expose `<contour>.<role>` segment names from `add_contour`, and support bounded local refinement via `add_size(..., box=[min3, max3])`.\n\n");
     s.push_str("| Command | Access | What it does |\n|---|---|---|\n");
     for c in cmds {
         s.push_str(&format!("| [`{0}`]({0}.md) | {1} | {2} |\n", c.name, access_name(c.access), cell(&c.title)));

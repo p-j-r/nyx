@@ -1129,7 +1129,24 @@ pub fn vertex_sizes3(
     }
     let mut edge3_h = vec![f64::INFINITY; cx.edges3.len()];
     let mut vert_h = vec![f64::INFINITY; g.eval.vertices().len()];
+    let mut box_rules: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
     for rule in g.eval.size_rules() {
+        if let Some([b_lo, b_hi]) = rule.region_box {
+            if let Some(rh) = rule.h {
+                let lo = [
+                    b_lo[0].min(b_hi[0]),
+                    b_lo[1].min(b_hi[1]),
+                    b_lo[2].min(b_hi[2]),
+                ];
+                let hi = [
+                    b_lo[0].max(b_hi[0]),
+                    b_lo[1].max(b_hi[1]),
+                    b_lo[2].max(b_hi[2]),
+                ];
+                box_rules.push((lo, hi, rh));
+            }
+            continue;
+        }
         match rule.entities.kind {
             EntityKind::Faces => {
                 for &i in &rule.entities.ids {
@@ -1252,6 +1269,19 @@ pub fn vertex_sizes3(
                 } else if d < cap {
                     vh[v] = vh[v].min(hv + grade * d);
                 }
+            }
+        }
+    }
+    if !box_rules.is_empty() {
+        let grade = a.grade.max(0.3);
+        for v in 0..m.n_points() {
+            let p = [m.points[3 * v], m.points[3 * v + 1], m.points[3 * v + 2]];
+            for &(blo, bhi, bh) in &box_rules {
+                let dx = (blo[0] - p[0]).max(p[0] - bhi[0]).max(0.0);
+                let dy = (blo[1] - p[1]).max(p[1] - bhi[1]).max(0.0);
+                let dz = (blo[2] - p[2]).max(p[2] - bhi[2]).max(0.0);
+                let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                vh[v] = vh[v].min(bh + grade * d);
             }
         }
     }

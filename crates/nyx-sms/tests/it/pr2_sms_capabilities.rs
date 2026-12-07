@@ -1156,3 +1156,153 @@ fn f1_2_pure_solid_rotated_crystal_eigenfrequency_plane_generalized() {
         "rotated cubic cut must exhibit strong hybrid (ux, uz, uy) coupling across lowest 3 modes: {uy_shares:?}"
     );
 }
+
+#[test]
+fn h3_1_pinned_roller_oblique_o4_3_bending_stretching_and_h3_7_prestress_solvers() {
+    // 1. H3-1: Pinned (simply-supported) Euler-Bernoulli beam vs closed form f1 = (pi/(2 L^2)) * h * sqrt(E / (12 rho))
+    let (l, h) = (100e-6_f64, 2.0e-6_f64);
+    let (e, nu, rho) = (70e9_f64, 0.30_f64, 2700.0_f64);
+    let beam = femcore::testkit::rect(l, h, 40, 2);
+    let raw_beam = Mesh::from_solver_mesh(&beam).unwrap();
+
+    let mut p_pin = Problem::new(Study::Eigenfrequency { n_modes: 1, f_search: 0.0 }, 2);
+    p_pin.plane = Plane::Stress;
+    p_pin.thickness = 5e-6;
+    p_pin.materials.set(1, "E", e);
+    p_pin.materials.set(1, "nu", nu);
+    p_pin.materials.set(1, "rho", rho);
+    p_pin.bcs = vec![Bc { labels: vec![1, 4], kind: BcKind::Pinned }];
+    let r_pin = run(&raw_beam, &p_pin, &femcore::progress::Progress::new()).unwrap();
+    let f_pin = r_pin.solutions[0].value.unwrap();
+    let f_eb_pinned = (PI / (2.0 * l * l)) * h * (e / (12.0 * rho)).sqrt();
+    let rel_eb = (f_pin - f_eb_pinned).abs() / f_eb_pinned;
+    assert!(
+        rel_eb < 2e-3,
+        "H3-1 pinned beam f1 = {f_pin:.2} Hz vs Euler-Bernoulli pinned {f_eb_pinned:.2} Hz (rel {rel_eb:.2e})"
+    );
+
+    // 2. H3-1 + O4-3 + H3-7: Prestressed pinned strip, bending vs stretching shares, and amg_lobpcg + mixed_fp32
+    let sigma_x = 400e6_f64;
+    let (l_strip, h_strip) = (250e-6_f64, 0.5e-6_f64);
+    let strip = femcore::testkit::rect(l_strip, h_strip, 50, 1);
+    let raw_strip = Mesh::from_solver_mesh(&strip).unwrap();
+    let make_prestressed = |solver: &str| {
+        let mut p = Problem::new(Study::Eigenfrequency { n_modes: 2, f_search: 0.0 }, 2).with_prestress(true);
+        p.plane = Plane::Stress;
+        p.thickness = 5e-6;
+        p.eigen_solver = solver.into();
+        p.materials.set(1, "E", e);
+        p.materials.set(1, "nu", nu);
+        p.materials.set(1, "rho", rho);
+        p.materials.aniso.insert(
+            1,
+            Anisotropy { residual_stress: Some(Tensor::Diagonal { x: sigma_x, y: 0.0, z: 0.0 }), ..Default::default() },
+        );
+        p.bcs = vec![Bc { labels: vec![1, 4], kind: BcKind::Pinned }];
+        p
+    };
+    let r_dir = run(&raw_strip, &make_prestressed("direct"), &femcore::progress::Progress::new()).unwrap();
+    let r_amg = run(&raw_strip, &make_prestressed("amg_lobpcg"), &femcore::progress::Progress::new()).unwrap();
+    let r_fp32 = run(&raw_strip, &make_prestressed("mixed_fp32"), &femcore::progress::Progress::new()).unwrap();
+
+    let f_ps_dir = r_dir.solutions[0].value.unwrap();
+    let f_ps_amg = r_amg.solutions[0].value.unwrap();
+    let f_ps_fp32 = r_fp32.solutions[0].value.unwrap();
+    let f_ps_ref = (1.0 / (2.0 * l_strip))
+        * (sigma_x / rho + (PI * PI * e * h_strip * h_strip) / (12.0 * rho * l_strip * l_strip)).sqrt();
+    assert!(
+        (f_ps_dir - f_ps_ref).abs() / f_ps_ref < 5e-3,
+        "prestressed pinned strip {f_ps_dir:.2} vs analytical {f_ps_ref:.2}"
+    );
+    assert!(
+        (f_ps_amg - f_ps_dir).abs() / f_ps_dir < 1e-4,
+        "H3-7 prestressed amg_lobpcg {f_ps_amg:.2} vs direct {f_ps_dir:.2}"
+    );
+    assert!(
+        (f_ps_fp32 - f_ps_dir).abs() / f_ps_dir < 1e-4,
+        "H3-7 prestressed mixed_fp32 {f_ps_fp32:.2} vs direct {f_ps_dir:.2}"
+    );
+
+    // O4-3: Flexural mode 1 must be overwhelmingly bending (not stretching), and bend + stretch == elastic share.
+    let e_el = scalar_num(&r_dir, "elastic energy share 1");
+    let e_bend = scalar_num(&r_dir, "bending energy share 1");
+    let e_stretch = scalar_num(&r_dir, "stretching energy share 1");
+    assert!(
+        (e_bend + e_stretch - e_el).abs() < 1e-11,
+        "bending ({e_bend}) + stretching ({e_stretch}) must equal elastic ({e_el})"
+    );
+    assert!(
+        e_bend > 0.90 * e_el && e_stretch < 0.10 * e_el,
+        "flexural mode must be bending-dominated: bend={e_bend:.5}, stretch={e_stretch:.5}, el={e_el:.5}"
+    );
+    assert_mode_scalar_meta(&r_dir, "bending energy share", 0, "");
+    assert_mode_scalar_meta(&r_dir, "stretching energy share", 0, "");
+
+    // Verify pure stretching (short wide bar under axial compression/tension fixed on rollers so fundamental is longitudinal)
+    let rod = femcore::testkit::rect(100e-6, 10e-6, 16, 4);
+    let raw_rod = Mesh::from_solver_mesh(&rod).unwrap();
+    let mut p_rod = Problem::new(Study::Eigenfrequency { n_modes: 1, f_search: 0.0 }, 2).with_prestress(true);
+    p_rod.plane = Plane::Stress;
+    p_rod.materials.set(1, "E", e);
+    p_rod.materials.set(1, "nu", nu);
+    p_rod.materials.set(1, "rho", rho);
+    p_rod.materials.aniso.insert(
+        1,
+        Anisotropy { residual_stress: Some(Tensor::Diagonal { x: 10e6, y: 0.0, z: 0.0 }), ..Default::default() },
+    );
+    // Clamp u_z on top/bottom via rollers so lowest mode is pure axial stretching!
+    p_rod.bcs = vec![Bc { labels: vec![1], kind: BcKind::Roller }, Bc { labels: vec![2, 3], kind: BcKind::Roller }];
+    let r_rod = run(&raw_rod, &p_rod, &femcore::progress::Progress::new()).unwrap();
+    let rod_el = scalar_num(&r_rod, "elastic energy share 1");
+    let rod_stretch = scalar_num(&r_rod, "stretching energy share 1");
+    let rod_bend = scalar_num(&r_rod, "bending energy share 1");
+    assert!(
+        (rod_stretch + rod_bend - rod_el).abs() < 1e-11 && rod_stretch > 0.95 * rod_el,
+        "axial rod mode must be stretching-dominated: stretch={rod_stretch:.5}, bend={rod_bend:.5}, el={rod_el:.5}"
+    );
+
+    // 3. H3-1: Oblique 45-degree roller support: tangential sliding allowed while normal displacement u . n == 0!
+    let mut m_rot = Model::new_2d();
+    // Square [0, 1] x [0, 1] rotated 45 deg around origin: vertices (0,0), (s, s), (0, 2s), (-s, s) where s = 1/sqrt(2)
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let body =
+        m_rot.polygon_named("bar", &[(0.0, 0.0), (s, s), (0.0, 2.0 * s), (-s, s)], &["base", "right", "top", "left"]);
+    m_rot.overlay(&[("bar", body)]);
+    let g_rot = mesh_geom_2d(evaluate(&m_rot.list).unwrap(), &GeomMeshOpts::new(0.2)).unwrap();
+    let mut bnd_ids = BTreeMap::new();
+    for b in &g_rot.labels.boundaries {
+        bnd_ids.insert(b.name.clone(), b.id);
+    }
+    let l_base = bnd_ids["bar.base"];
+    let l_right = bnd_ids["bar.right"];
+    let l_top = bnd_ids["bar.top"];
+    let l_left = bnd_ids["bar.left"];
+    let raw_rot = Mesh::from_solver_mesh(&g_rot.mesh).unwrap();
+    let mut p_obl = Problem::new(Study::Static, 2);
+    p_obl.materials.set(1, "E", e);
+    p_obl.materials.set(1, "nu", nu);
+    p_obl.bcs = vec![
+        Bc { labels: vec![l_left], kind: BcKind::Roller },
+        Bc { labels: vec![l_base, l_top], kind: BcKind::Roller },
+        Bc { labels: vec![l_right], kind: BcKind::Load([1.0e6 * s, 0.0, 1.0e6 * s]) }, // pure tangential push along +t=(s,s)
+    ];
+    let r_obl = run(&raw_rot, &p_obl, &femcore::progress::Progress::new()).unwrap();
+    let uf = r_obl.solutions[0].field("u").unwrap();
+    // On l_base (tangential to +t = (s, s), normal n = (s, -s)): u . n must vanish while u . t > 0!
+    // Field::vector("u") stores interleaved [u_x[dof], u_z[dof]].
+    let base_dofs = femcore::fem::boundary_dofs(&g_rot.mesh, &[l_base], 2);
+    let mut max_un = 0.0_f64;
+    let mut max_ut = 0.0_f64;
+    for &dof in &base_dofs {
+        let ux = uf.values[2 * dof];
+        let uz = uf.values[2 * dof + 1];
+        let un = (s * ux - s * uz).abs();
+        let ut = (s * ux + s * uz).abs();
+        max_un = max_un.max(un);
+        max_ut = max_ut.max(ut);
+    }
+    assert!(
+        max_ut > 1e-6 && max_un < 1e-12 * max_ut,
+        "45-deg oblique roller failed: max |u.n|={max_un:.3e}, max |u.t|={max_ut:.3e}"
+    );
+}

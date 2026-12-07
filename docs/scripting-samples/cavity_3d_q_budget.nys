@@ -1,0 +1,43 @@
+# cavity_3d_q_budget.nys -- 3D rectangular cavity quality-factor budget (`q_wall`, `q_seam`, `q_total`, `equipartition_err`).
+#
+# Computes conductor wall loss, magnetic/electric equipartition check, and seam admittance loss along
+# an endplate perimeter via `analyse("cavity_metrics", params={"seams": [...]})`.
+# Check syntax: nyx check docs/scripting-samples/cavity_3d_q_budget.nys --workspace .
+
+nyx.project_new(title="3D SRF cavity Q budget", dim=3, ephemeral=True)
+
+nyx.add_box(name="cav", min=[0.0, 0.0, 0.0], max=[0.04, 0.03, 0.05])
+nyx.add_overlay(regions=[{"name": "Vac", "input": "cav"}])
+nyx.set_mesh(h=0.008)
+
+nyx.add_physics(
+    physics="ems",
+    study="cavity",
+    order=1,
+    study_params={"f_search": 5.0e9, "n_modes": 1},
+)
+nyx.set_material(physics="ems", region="Vac", material={"eps_r": 1.0})
+nyx.solve_run(physics="ems")
+
+cm = nyx.analyse(
+    analysis="cavity_metrics",
+    physics="ems",
+    params={
+        "r_s_ohm": 2.0e-8,
+        "seams": [
+            {
+                "name": "endplate_flange",
+                "boundary": "outer & plane(z = 0)",
+                "g_seam_s_per_m": 1.0e3,
+                "width_m": 1.0e-3,
+                "length_m": 0.14,
+            }
+        ],
+    },
+)
+
+print(
+    "f = %.4f GHz  Q_wall = %.3e  Q_seam = %.3e  Q_total = %.3e  equipartition_err = %.4f"
+    % (cm["freq_hz"] * 1e-9, cm["q_wall"], cm["q_seam"], cm["q_total"], cm["equipartition_err"])
+)
+cm

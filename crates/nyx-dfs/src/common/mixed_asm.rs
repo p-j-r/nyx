@@ -18,6 +18,47 @@ use std::collections::BTreeMap;
 const EPS_GEOM: f64 = 1.0e-3;
 const RADIAL_PROJ_REG: f64 = 0.05;
 
+/// Validates every curved `Tet` cell in `mesh` at order-8 volume Gauss points, returning an
+/// error if any curved `Tet10` has a degenerate base or inverted/zero Jacobian determinant (`G2a-2`).
+pub(crate) fn validate_curved_tets_mixed(mesh: &MixedDiscretisation) -> Result<(), String> {
+    if !mesh.has_curved() {
+        return Ok(());
+    }
+    let qrule = quad_rule_mixed(CellType::Tet, 8);
+    let mut sn = Vec::new();
+    let mut sdn = Vec::new();
+    for c in 0..mesh.n_cells() {
+        if mesh.cell_type(c) != CellType::Tet {
+            continue;
+        }
+        let iso = IsoparametricCell::from_mesh(mesh, c);
+        if !iso.curved {
+            continue;
+        }
+        let straight = IsoparametricCell {
+            cell_type: CellType::Tet,
+            geom_space: LagrangeSpace::Order1,
+            curved: false,
+            nodes: iso.nodes[..4].to_vec(),
+        };
+        let det_straight = straight.eval_into(&[0.25, 0.25, 0.25], &mut sn, &mut sdn).det;
+        if !(det_straight.is_finite() && det_straight.abs() > 1e-300) {
+            return Err(format!(
+                "curved tetrahedron {c} has degenerate straight base determinant ({det_straight:.3e})"
+            ));
+        }
+        for (q, xi) in qrule.pts.iter().enumerate() {
+            let det = iso.eval_into(xi, &mut sn, &mut sdn).det;
+            if !(det.is_finite() && det * det_straight > 0.0) {
+                return Err(format!(
+                    "curved tetrahedron {c} has non-positive or inverted Jacobian determinant at Gauss point {q} (det = {det:.3e}, det_straight = {det_straight:.3e})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Assembles scalar Laplace stiffness `K_{ab} = \int (\mathbf{J}_{IE}^{-T}\nabla\phi_a)^T \mathbf{K}_c (\mathbf{J}_{IE}^{-T}\nabla\phi_b) |\det\mathbf{J}_{IE}| dV`
 /// over a [`MixedDiscretisation`].
 pub(crate) fn assemble_laplace_ie_mixed(

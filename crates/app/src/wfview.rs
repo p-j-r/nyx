@@ -1503,256 +1503,407 @@ impl App {
         let ctx = ui.ctx().clone();
         let load_bad = w.load_error.is_some();
         egui::Panel::top("wf_header_bar")
-            .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::symmetric(12, 6)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::card(&ctx))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .stroke(egui::Stroke::new(1.0, theme::line(&ctx))),
+            )
             .show(ui, |ui| {
                 let mut tags = w.tags.clone();
                 let mut tags_changed = false;
                 let total_w = ui.available_width();
-                let right_reserve = if locked { 160.0 } else { (total_w * 0.36).clamp(240.0, 380.0) };
-                let left_w = (total_w - right_reserve).max(160.0);
+                let compact_lbl = self.shell.settings().compact_labels;
+                let wanted_right: f32 = if locked {
+                    210.0
+                } else if compact_lbl {
+                    305.0
+                } else {
+                    360.0
+                };
+                let right_reserve = wanted_right.min((total_w * 0.48).max(200.0));
+                let left_w = (total_w - right_reserve).max(150.0);
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.allocate_ui_with_layout(egui::vec2(left_w, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.set_max_width(left_w);
-                        ui.set_clip_rect(ui.max_rect());
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 30.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(left_w);
+                            ui.set_clip_rect(ui.max_rect());
+                            ui.spacing_mut().item_spacing.x = 8.0;
 
-                        let eid = egui::Id::unique(("title_edit", &w.id));
-                        let focused = ctx.memory(|m| m.has_focus(eid));
-                        let title_cap = (left_w * 0.30).clamp(90.0, 210.0);
-                        let font = theme::title(24.0);
-                        let mut buf = if focused {
-                            w.draft_buf.clone()
-                        } else {
-                            let painter = ui.painter().clone();
-                            let ink = theme::text(&ctx);
-                            fmt::ellipsize_to_width(&w.title(), title_cap, |t| painter.layout_no_wrap(t.to_string(), font.clone(), ink).size().x)
-                        };
-                        let width = (buf.chars().count().max(6) as f32 * 9.0).clamp(72.0, title_cap);
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut buf)
-                                .id(eid)
-                                .font(font)
-                                .frame(egui::Frame::NONE)
-                                .desired_width(width)
-                                .text_color(theme::text(&ctx)),
-                        );
-                        if focused || r.has_focus() {
-                            w.draft_buf = buf.clone();
-                        }
-                        if r.gained_focus() {
-                            w.draft_buf = w.title();
-                            ctx.request_repaint();
-                        }
-                        if focused && r.lost_focus() && buf.trim() != w.title() {
-                            acts.push(Act::Title(buf.clone()));
-                        }
-
-                        self.experiment_menu(ui, w, acts, locked);
-                        self.physics_menu(ui, locked || load_bad);
-
-                        let failed = w.load_error.is_some();
-                        let (save_full, save_state) = if let Some(err) = &w.load_error {
-                            (format!("Failed to load · {err}"), kit::State::Failed)
-                        } else {
-                            match (&w.dir, w.saved_at) {
-                                (None, _) => ("Draft: nothing is saved until you change something".to_string(), kit::State::Idle),
-                                (Some(_), Some(t)) => (format!("Saved automatically · {}", ago(now_secs() - t.elapsed().as_secs() as i64, now_secs())), kit::State::Done),
-                                (Some(d), None) => (format!("Saved · {}", ago(d.wf.touched_secs(), now_secs())), kit::State::Done),
-                            }
-                        };
-                        let g_resp = kit::glyph(ui, save_state).on_hover_text(save_full);
-                        if failed && ui.available_width() > 90.0 {
-                            ui.label(RichText::new("Load error").size(12.0).color(theme::danger(&ctx)));
-                        }
-                        let _ = g_resp;
-
-                        tags.retain(|t| {
-                            if ui.available_width() < 76.0 {
-                                return true;
-                            }
-                            let mut keep = true;
-                            kit::chip(ui, t.as_str()).on_hover_text("Click to remove").clicked().then(|| keep = false);
-                            tags_changed |= !keep;
-                            keep
-                        });
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if locked {
-                            if self.cancel_requested() {
-                                ui.add_enabled(false, egui::Button::new("Cancelling…")).on_disabled_hover_text("Stop already requested; waiting for the solver");
-                            } else if kit::danger(ui, "Cancel   Esc").clicked() {
-                                acts.push(Act::Cancel);
-                            }
-                        } else {
-                            let check = self.can_compute();
-                            let can = check.is_ok();
-                            let why = check.err().unwrap_or_default();
-                            let btn = kit::primary_enabled(ui, can, "Compute   F5");
-                            let btn = if can {
-                                btn.on_hover_text("Solve the active physics on the current mesh (F5)")
+                            let eid = egui::Id::unique(("title_edit", &w.id));
+                            let focused = ctx.memory(|m| m.has_focus(eid));
+                            let title_cap = (left_w * 0.30).clamp(90.0, 210.0);
+                            let font = theme::title(24.0);
+                            let mut buf = if focused {
+                                w.draft_buf.clone()
                             } else {
-                                btn.on_disabled_hover_text(why)
+                                let painter = ui.painter().clone();
+                                let ink = theme::text(&ctx);
+                                fmt::ellipsize_to_width(&w.title(), title_cap, |t| {
+                                    painter
+                                        .layout_no_wrap(t.to_string(), font.clone(), ink)
+                                        .size()
+                                        .x
+                                })
                             };
-                            if btn.clicked() {
-                                acts.push(Act::Compute);
+                            let width =
+                                (buf.chars().count().max(6) as f32 * 9.0).clamp(72.0, title_cap);
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut buf)
+                                    .id(eid)
+                                    .font(font)
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(width)
+                                    .text_color(theme::text(&ctx)),
+                            );
+                            if focused || r.has_focus() {
+                                w.draft_buf = buf.clone();
                             }
-                        }
+                            if r.gained_focus() {
+                                w.draft_buf = w.title();
+                                ctx.request_repaint();
+                            }
+                            if focused && r.lost_focus() && buf.trim() != w.title() {
+                                acts.push(Act::Title(buf.clone()));
+                            }
 
-                        if ui
-                            .add(egui::Button::selectable(self.nys.open, "Script").min_size(egui::vec2(0.0, 28.0)))
-                            .on_hover_text("Write, check or run a .nys script in a dock on the right (Ctrl+Shift+R)")
-                            .clicked()
-                        {
-                            acts.push(Act::Script);
+                            self.experiment_menu(ui, w, acts, locked);
+                            self.physics_menu(ui, locked || load_bad);
+
+                            let failed = w.load_error.is_some();
+                            let (save_full, save_state) = if let Some(err) = &w.load_error {
+                                (format!("Failed to load · {err}"), kit::State::Failed)
+                            } else {
+                                match (&w.dir, w.saved_at) {
+                                    (None, _) => (
+                                        "Draft: nothing is saved until you change something"
+                                            .to_string(),
+                                        kit::State::Idle,
+                                    ),
+                                    (Some(_), Some(t)) => (
+                                        format!(
+                                            "Saved automatically · {}",
+                                            ago(
+                                                now_secs() - t.elapsed().as_secs() as i64,
+                                                now_secs()
+                                            )
+                                        ),
+                                        kit::State::Done,
+                                    ),
+                                    (Some(d), None) => (
+                                        format!("Saved · {}", ago(d.wf.touched_secs(), now_secs())),
+                                        kit::State::Done,
+                                    ),
+                                }
+                            };
+                            let g_resp = kit::glyph(ui, save_state).on_hover_text(save_full);
+                            if failed && ui.available_width() > 90.0 {
+                                ui.label(
+                                    RichText::new("Load error")
+                                        .size(12.0)
+                                        .color(theme::danger(&ctx)),
+                                );
+                            }
+                            let _ = g_resp;
+
+                            tags.retain(|t| {
+                                if ui.available_width() < 76.0 {
+                                    return true;
+                                }
+                                let mut keep = true;
+                                kit::chip(ui, t.as_str())
+                                    .on_hover_text("Click to remove")
+                                    .clicked()
+                                    .then(|| keep = false);
+                                tags_changed |= !keep;
+                                keep
+                            });
+                        },
+                    );
+
+                    // Visual L->R order matches keyboard Tab order (Rule 4.3).
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let mut hdr_anchor = None;
+                        if !locked {
+                            let u = kit::action_button(
+                                ui,
+                                &crate::commands::CMD_UNDO,
+                                kit::ActionOpts {
+                                    show_label: false,
+                                    disabled_reason: (!can_undo).then_some("Nothing to undo"),
+                                    group: "header",
+                                    ..Default::default()
+                                },
+                            );
+                            hdr_anchor = Some(u.response.id);
+                            if u.activated {
+                                acts.push(Act::Undo);
+                            }
+                            let r = kit::action_button(
+                                ui,
+                                &crate::commands::CMD_REDO,
+                                kit::ActionOpts {
+                                    show_label: false,
+                                    disabled_reason: (!can_redo).then_some("Nothing to redo"),
+                                    group: "header",
+                                    ..Default::default()
+                                },
+                            );
+                            if r.activated {
+                                acts.push(Act::Redo);
+                            }
                         }
 
                         let confirm_id = egui::Id::unique(("confirm_remove_physics", &w.id));
-                        let mut confirm_phys = ctx.data(|d| d.get_temp::<Option<String>>(confirm_id)).flatten();
+                        let mut confirm_phys = ctx
+                            .data(|d| d.get_temp::<Option<String>>(confirm_id))
+                            .flatten();
                         let active_phys = self.active();
                         let active_pname = active_phys.as_deref().map(|p| self.physics_name(p));
 
-                        ui.menu_button("More ▾", |ui| {
-                            if ui
-                                .add_enabled(!locked && !load_bad, egui::Button::new("Save now"))
-                                .clicked()
-                            {
-                                acts.push(Act::SaveNow);
-                                ui.close();
-                            }
-                            let v = w.dir.as_ref().map(|d| d.wf.version).unwrap_or(0);
-                            if ui
-                                .add_enabled(w.dir.is_some(), egui::Button::new(format!("Versions  v{v}")))
-                                .on_disabled_hover_text("Versions start with the first change")
-                                .clicked()
-                            {
-                                self.shell.sheet = Sheet::Versions;
-                                self.shell.version_sel = None;
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(!load_bad, egui::Button::new("Share / export"))
-                                .on_disabled_hover_text("Fix or restore this workflow before sharing")
-                                .clicked()
-                            {
-                                self.shell.sheet = Sheet::Share;
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui
-                                .add_enabled(!locked && can_undo, egui::Button::new("Undo"))
-                                .on_disabled_hover_text("Nothing to undo")
-                                .clicked()
-                            {
-                                acts.push(Act::Undo);
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(!locked && can_redo, egui::Button::new("Redo"))
-                                .on_disabled_hover_text("Nothing to redo")
-                                .clicked()
-                            {
-                                acts.push(Act::Redo);
-                                ui.close();
-                            }
-                            let last_run_ver = w.runs.last().map(|r| r.version);
-                            let can_revert = !locked && w.dir.is_some() && last_run_ver.is_some();
-                            let revert_lbl = match last_run_ver {
-                                Some(rv) => format!("Revert to last run (v{rv})"),
-                                None => "Revert to last run".into(),
-                            };
-                            if ui
-                                .add_enabled(can_revert, egui::Button::new(revert_lbl))
-                                .on_disabled_hover_text("No run recorded yet in this experiment")
-                                .clicked()
-                            {
-                                acts.push(Act::RevertToLastRun);
-                                ui.close();
-                            }
-                            ui.separator();
-                            let (pinned, done) = w
-                                .dir
-                                .as_ref()
-                                .map(|d| (d.wf.pinned, d.wf.status == nyx_engine::facade::store::Status::Done))
-                                .unwrap_or((false, false));
-                            if ui.button(if pinned { "Unpin from the dashboard" } else { "Pin to the dashboard" }).clicked() {
-                                acts.push(Act::Pin);
-                                ui.close();
-                            }
-                            if ui.button(if done { "Mark active again" } else { "Mark done (moves to Earlier)" }).clicked() {
-                                acts.push(Act::Done);
-                                ui.close();
-                            }
-                            if ui.button("Notes").clicked() {
-                                w.notes_open = true;
-                                ui.close();
-                            }
-                            if ui.button("Open folder").clicked() {
-                                acts.push(Act::OpenFolder);
-                                ui.close();
-                            }
-                            ui.separator();
-                            ui.label(kit::muted(ui, "Add a tag").size(12.5));
-                            let t = ui.add(egui::TextEdit::singleline(&mut w.tag_input).hint_text("name, then Enter").desired_width(150.0));
-                            if t.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !w.tag_input.trim().is_empty() {
-                                tags.push(w.tag_input.trim().to_lowercase());
-                                w.tag_input.clear();
-                                tags_changed = true;
-                            }
-                            if let (Some(active), Some(pname)) = (active_phys.as_ref(), active_pname.as_ref()) {
-                                if !locked && !load_bad {
-                                    ui.separator();
-                                    if confirm_phys.as_deref() == Some(active.as_str()) {
-                                        ui.label(RichText::new(format!("Remove {pname} and its conditions?")).color(theme::danger(&ctx)).size(12.5));
-                                        ui.horizontal(|ui| {
-                                            if kit::danger(ui, "Confirm remove").clicked() {
-                                                self.cmd("remove_physics", serde_json::json!({ "physics": active }));
-                                                self.picking = None;
-                                                self.rules_dirty = true;
-                                                let next_active = self.active();
-                                                self.current = next_active
-                                                    .as_ref()
-                                                    .and_then(|a| self.results.iter().position(|r| r.physics.as_deref() == Some(a.as_str())));
-                                                confirm_phys = None;
-                                                ui.close();
-                                            }
-                                            if ui.button("Keep").clicked() {
-                                                confirm_phys = None;
-                                            }
-                                        });
-                                    } else if ui.button(format!("Remove {pname}…")).clicked() {
-                                        confirm_phys = Some(active.clone());
+                        let more_resp = ui
+                            .menu_button("More ▾", |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !locked && !load_bad,
+                                        egui::Button::new("Save now"),
+                                    )
+                                    .clicked()
+                                {
+                                    acts.push(Act::SaveNow);
+                                    ui.close();
+                                }
+                                let v = w.dir.as_ref().map(|d| d.wf.version).unwrap_or(0);
+                                if ui
+                                    .add_enabled(
+                                        w.dir.is_some(),
+                                        egui::Button::new(format!("Versions  v{v}")),
+                                    )
+                                    .on_disabled_hover_text("Versions start with the first change")
+                                    .clicked()
+                                {
+                                    self.shell.sheet = Sheet::Versions;
+                                    self.shell.version_sel = None;
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(!load_bad, egui::Button::new("Share / export"))
+                                    .on_disabled_hover_text(
+                                        "Fix or restore this workflow before sharing",
+                                    )
+                                    .clicked()
+                                {
+                                    self.shell.sheet = Sheet::Share;
+                                    ui.close();
+                                }
+                                let last_run_ver = w.runs.last().map(|r| r.version);
+                                let can_revert =
+                                    !locked && w.dir.is_some() && last_run_ver.is_some();
+                                let revert_lbl = match last_run_ver {
+                                    Some(rv) => format!("Revert to last run (v{rv})"),
+                                    None => "Revert to last run".into(),
+                                };
+                                if ui
+                                    .add_enabled(can_revert, egui::Button::new(revert_lbl))
+                                    .on_disabled_hover_text(
+                                        "No run recorded yet in this experiment",
+                                    )
+                                    .clicked()
+                                {
+                                    acts.push(Act::RevertToLastRun);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                let (pinned, done) = w
+                                    .dir
+                                    .as_ref()
+                                    .map(|d| {
+                                        (
+                                            d.wf.pinned,
+                                            d.wf.status == nyx_engine::facade::store::Status::Done,
+                                        )
+                                    })
+                                    .unwrap_or((false, false));
+                                if ui
+                                    .button(if pinned {
+                                        "Unpin from the dashboard"
+                                    } else {
+                                        "Pin to the dashboard"
+                                    })
+                                    .clicked()
+                                {
+                                    acts.push(Act::Pin);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if done {
+                                        "Mark active again"
+                                    } else {
+                                        "Mark done (moves to Earlier)"
+                                    })
+                                    .clicked()
+                                {
+                                    acts.push(Act::Done);
+                                    ui.close();
+                                }
+                                if ui.button("Notes").clicked() {
+                                    w.notes_open = true;
+                                    ui.close();
+                                }
+                                if ui.button("Open folder").clicked() {
+                                    acts.push(Act::OpenFolder);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                ui.label(kit::muted(ui, "Add a tag").size(12.5));
+                                let t = ui.add(
+                                    egui::TextEdit::singleline(&mut w.tag_input)
+                                        .hint_text("name, then Enter")
+                                        .desired_width(150.0),
+                                );
+                                if t.lost_focus()
+                                    && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && !w.tag_input.trim().is_empty()
+                                {
+                                    tags.push(w.tag_input.trim().to_lowercase());
+                                    w.tag_input.clear();
+                                    tags_changed = true;
+                                }
+                                if let (Some(active), Some(pname)) =
+                                    (active_phys.as_ref(), active_pname.as_ref())
+                                {
+                                    if !locked && !load_bad {
+                                        ui.separator();
+                                        if confirm_phys.as_deref() == Some(active.as_str()) {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Remove {pname} and its conditions?"
+                                                ))
+                                                .color(theme::danger(&ctx))
+                                                .size(12.5),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                if kit::danger(ui, "Confirm remove").clicked() {
+                                                    self.cmd(
+                                                        "remove_physics",
+                                                        serde_json::json!({ "physics": active }),
+                                                    );
+                                                    self.picking = None;
+                                                    self.rules_dirty = true;
+                                                    let next_active = self.active();
+                                                    self.current =
+                                                        next_active.as_ref().and_then(|a| {
+                                                            self.results.iter().position(|r| {
+                                                                r.physics.as_deref()
+                                                                    == Some(a.as_str())
+                                                            })
+                                                        });
+                                                    confirm_phys = None;
+                                                    ui.close();
+                                                }
+                                                if ui.button("Keep").clicked() {
+                                                    confirm_phys = None;
+                                                }
+                                            });
+                                        } else if ui.button(format!("Remove {pname}…")).clicked()
+                                        {
+                                            confirm_phys = Some(active.clone());
+                                        }
                                     }
                                 }
-                            }
-                            ui.separator();
-                            if ui.button("Close tab (Ctrl+W)").clicked() {
-                                acts.push(Act::Close);
-                                ui.close();
-                            }
-                        });
+                            })
+                            .response
+                            .on_hover_text("More workflow actions");
+                        if more_resp.has_focus() {
+                            kit::paint_dual_focus_ring(ui, more_resp.rect, 6.0);
+                        }
+                        if hdr_anchor.is_none() {
+                            hdr_anchor = Some(more_resp.id);
+                        }
                         ctx.data_mut(|d| d.insert_temp(confirm_id, confirm_phys));
 
-                        if !locked {
-                            if ui
-                                .add_enabled(can_redo, egui::Button::new("↷").min_size(egui::vec2(26.0, 26.0)))
-                                .on_hover_text("Redo")
-                                .on_disabled_hover_text("Nothing to redo")
-                                .clicked()
-                            {
-                                acts.push(Act::Redo);
+                        let f1_btn = kit::action_button(
+                            ui,
+                            &crate::commands::CMD_VERNIER,
+                            kit::ActionOpts {
+                                show_label: true,
+                                selected: crate::commands::is_vernier_open(&ctx),
+                                group: "header",
+                                ..Default::default()
+                            },
+                        );
+                        if f1_btn.activated {
+                            crate::commands::toggle_vernier(&ctx);
+                        }
+
+                        let script_btn = kit::action_button(
+                            ui,
+                            &crate::commands::CMD_SCRIPT,
+                            kit::ActionOpts {
+                                show_label: !compact_lbl,
+                                selected: self.nys.open,
+                                group: "header",
+                                ..Default::default()
+                            },
+                        );
+                        if script_btn.activated {
+                            acts.push(Act::Script);
+                        }
+
+                        if locked {
+                            if self.cancel_requested() {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new("Cancelling…")
+                                        .min_size(egui::vec2(0.0, 28.0)),
+                                )
+                                .on_disabled_hover_text(
+                                    "Stop already requested; waiting for the solver",
+                                );
+                            } else {
+                                let cancel_btn = kit::action_button(
+                                    ui,
+                                    &crate::commands::CMD_CANCEL,
+                                    kit::ActionOpts {
+                                        show_label: true,
+                                        danger: true,
+                                        group: "header",
+                                        ..Default::default()
+                                    },
+                                );
+                                if cancel_btn.activated {
+                                    acts.push(Act::Cancel);
+                                }
                             }
-                            if ui
-                                .add_enabled(can_undo, egui::Button::new("↶").min_size(egui::vec2(26.0, 26.0)))
-                                .on_hover_text("Undo")
-                                .on_disabled_hover_text("Nothing to undo")
-                                .clicked()
-                            {
-                                acts.push(Act::Undo);
+                        } else {
+                            let check = self.can_compute();
+                            let why = check.err();
+                            let compute_btn = kit::action_button(
+                                ui,
+                                &crate::commands::CMD_COMPUTE,
+                                kit::ActionOpts {
+                                    show_label: true,
+                                    primary: why.is_none(),
+                                    disabled_reason: why.as_deref(),
+                                    group: "header",
+                                    ..Default::default()
+                                },
+                            );
+                            if compute_btn.activated {
+                                acts.push(Act::Compute);
                             }
+                        }
+                        if let Some(id) = hdr_anchor {
+                            crate::commands::record_landmark_focus(
+                                &ctx,
+                                crate::commands::Landmark::Header,
+                                id,
+                            );
                         }
                     });
                 });
@@ -2290,17 +2441,38 @@ impl App {
         let readiness = crate::calm::evaluate_readiness(self, w);
         let guardrails = crate::calm::detect_guardrails(self, w);
         self.wf_rail(ui, w, acts, &readiness, &guardrails);
-        let anchor = self.wf_inspector(ui, w, acts, locked, &guardrails);
+        let anchor = self.wf_inspector(ui, w, acts, locked, &readiness, &guardrails);
         let post_drawer_avail = ui.available_width();
         let wid = w.id.clone();
-        if !locked {
-            crate::picker::render_docked_panel(
+        let bay_kind = self.active_picker().open.clone();
+        let can_show_bay = !locked
+            || matches!(
+                bay_kind,
+                Some(
+                    crate::picker::PickerKind::Overview
+                        | crate::picker::PickerKind::Guardrails
+                        | crate::picker::PickerKind::RunCompare
+                )
+            );
+        if can_show_bay {
+            crate::picker::render_docked_panel_with_ctx(
                 self,
                 ui,
                 Some(&wid),
                 w.sub == Sub::Main,
                 post_drawer_avail,
+                Some(crate::picker::BayWfCtx {
+                    w,
+                    acts,
+                    locked,
+                    readiness: &readiness,
+                    guardrails: &guardrails,
+                }),
             );
+        }
+        // Render ScriptDock after Rail, Inspector, and StageBay so visual and keyboard Tab order align.
+        if self.nys.open {
+            self.script_dock(ui);
         }
         let strip = if self.job_kind == Some(JobKind::Mesh) {
             "Meshing…".to_string()
@@ -2338,7 +2510,7 @@ impl App {
         );
     }
 
-    /// 60 px 5-stage navigation rail (`Overview · Geom · Physics · Study · Results`) + Guardrails & Light/Dark Editorial toggle.
+    /// 64 px 5-stage navigation rail (`Overview · Geom · Physics · Study · Results`) + Guardrails & Light/Dark Editorial toggle.
     fn wf_rail(
         &mut self,
         ui: &mut egui::Ui,
@@ -2347,29 +2519,43 @@ impl App {
         readiness: &crate::calm::ModelReadiness,
         guardrails: &[crate::calm::Guardrail],
     ) {
-        use crate::calm::{paint_rail_icon, GuardrailSeverity, RailIcon, SubCard};
+        use crate::calm::GuardrailSeverity;
+        use crate::commands::*;
+        use crate::icons::{paint_icon, Icon};
+        use crate::picker::PickerKind;
+
+        #[derive(Clone, Copy)]
+        enum RailBadge {
+            ReadyCheck,
+            Warn,
+            Block,
+        }
+
         let ctx = ui.ctx().clone();
+        let open_bay = self.active_picker().open.clone();
+        let is_dark = theme::is_dark(&ctx);
+        let rule_err_count = self.rule_errors.len();
         egui::Panel::left(("wf_rail", &w.id))
-            .default_size(60.0)
-            .size_range(60.0..=60.0)
+            .default_size(64.0)
+            .size_range(64.0..=64.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(theme::page(&ctx))
-                    .inner_margin(egui::Margin::symmetric(4, 10))
+                    .inner_margin(egui::Margin::symmetric(5, 10))
                     .stroke(egui::Stroke::new(1.0, theme::line(&ctx))),
             )
             .show(ui, |ui| {
                 let rail_btn = |ui: &mut egui::Ui,
-                                id_salt: &str,
-                                icon: RailIcon,
-                                label: &str,
+                                cmd: &'static CommandSpec,
+                                icon_override: Option<Icon>,
+                                label_override: Option<&str>,
                                 active: bool,
-                                tip: &str,
-                                dot: Option<Color32>|
+                                badge: Option<RailBadge>,
+                                status_note: Option<&str>|
                  -> egui::Response {
                     let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(50.0, 44.0), Sense::click());
+                        ui.allocate_exact_size(egui::vec2(54.0, 44.0), Sense::click());
                     let bg = if active {
                         theme::rail_active_bg(&ctx)
                     } else if resp.hovered() {
@@ -2393,60 +2579,97 @@ impl App {
                             theme::accent(&ctx),
                         );
                     }
-                    paint_rail_icon(ui, rect.center_top() + egui::vec2(0.0, 14.0), icon, fg);
+                    paint_icon(
+                        ui,
+                        rect.center_top() + egui::vec2(0.0, 14.0),
+                        16.0,
+                        icon_override.unwrap_or(cmd.icon),
+                        fg,
+                    );
+                    let lbl = label_override.unwrap_or(cmd.label);
                     ui.painter().text(
-                        rect.center_bottom() - egui::vec2(0.0, 5.0),
+                        rect.center_bottom() - egui::vec2(0.0, 4.0),
                         egui::Align2::CENTER_BOTTOM,
-                        label,
-                        egui::FontId::proportional(10.5),
+                        lbl,
+                        egui::FontId::proportional(11.5),
                         if active { theme::text(&ctx) } else { fg },
                     );
-                    if let Some(dcol) = dot {
-                        ui.painter().circle_filled(
-                            rect.right_top() + egui::vec2(-8.0, 8.0),
-                            3.5,
-                            dcol,
-                        );
+                    if let Some(b) = badge {
+                        let bc = rect.right_top() + egui::vec2(-8.0, 8.0);
+                        match b {
+                            RailBadge::ReadyCheck => {
+                                let col = theme::success(&ctx);
+                                ui.painter().circle_filled(bc, 5.0, col);
+                                paint_icon(ui, bc, 6.5, Icon::Check, theme::on_accent(&ctx));
+                            }
+                            RailBadge::Warn => {
+                                let col = theme::activity_text(&ctx);
+                                let tri = vec![
+                                    bc + egui::vec2(0.0, -4.5),
+                                    bc + egui::vec2(4.5, 3.5),
+                                    bc + egui::vec2(-4.5, 3.5),
+                                ];
+                                ui.painter().add(egui::Shape::convex_polygon(
+                                    tri,
+                                    col,
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                            RailBadge::Block => {
+                                let col = theme::danger(&ctx);
+                                let tri = vec![
+                                    bc + egui::vec2(0.0, -4.5),
+                                    bc + egui::vec2(4.5, 3.5),
+                                    bc + egui::vec2(-4.5, 3.5),
+                                ];
+                                ui.painter().add(egui::Shape::convex_polygon(
+                                    tri,
+                                    col,
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                        }
                     }
-                    let resp = resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(tip);
-                    let _ = id_salt;
-                    resp
+                    if resp.has_focus() {
+                        crate::kit::paint_dual_focus_ring(ui, rect, 10.0);
+                    }
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Tab,
+                            true,
+                            active,
+                            format!("{} ({})", cmd.accessible_name, cmd.shortcut),
+                        )
+                    });
+                    record_rect(&ctx, cmd.id, "rail", rect, status_note);
+                    register_callout(ui, cmd, &resp, None);
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
                 };
 
-                let ready_dot = if readiness.percent >= 85 {
-                    Some(theme::success(&ctx))
+                let ov_note = format!("{}% ready", readiness.percent);
+                let ready_badge = if readiness.percent >= 85 {
+                    RailBadge::ReadyCheck
                 } else {
-                    Some(theme::activity_text(&ctx))
+                    RailBadge::Warn
                 };
-                if rail_btn(
+                let ov_resp = rail_btn(
                     ui,
-                    "ov",
-                    RailIcon::Overview,
-                    "Overview",
-                    w.overview_open,
-                    "Toggle floating Model Overview & Decision Ledger (Alt+O)",
-                    ready_dot,
-                )
-                .clicked()
-                {
-                    w.overview_open = !w.overview_open;
+                    &CMD_RAIL_OVERVIEW,
+                    None,
+                    None,
+                    open_bay == Some(PickerKind::Overview),
+                    Some(ready_badge),
+                    Some(&ov_note),
+                );
+                record_landmark_focus(&ctx, Landmark::Rail, ov_resp.id);
+                if ov_resp.clicked() {
+                    self.open_picker(&ctx, PickerKind::Overview);
+                    w.overview_open = self.active_picker().open == Some(PickerKind::Overview);
                 }
                 ui.add_space(4.0);
 
                 let on_geom = w.sub == Sub::Main && matches!(w.tab, Tab::Geometry | Tab::Materials);
-                if rail_btn(
-                    ui,
-                    "geom",
-                    RailIcon::Geom,
-                    "Geom",
-                    on_geom,
-                    "Geometry, Mesh & Materials (Alt+1 / Alt+2)",
-                    None,
-                )
-                .clicked()
-                {
+                if rail_btn(ui, &CMD_RAIL_GEOM, None, None, on_geom, None, None).clicked() {
                     if on_geom && w.drawer_open && !w.drawer_tucked {
                         w.drawer_tucked = true;
                     } else {
@@ -2461,15 +2684,16 @@ impl App {
                 ui.add_space(4.0);
 
                 let on_phys = w.sub == Sub::Main && w.tab == Tab::Physics;
-                let phys_dot = (!self.rule_errors.is_empty()).then(|| theme::danger(&ctx));
+                let phys_badge = (rule_err_count > 0).then_some(RailBadge::Block);
+                let phys_note = (rule_err_count > 0).then(|| format!("{rule_err_count} err"));
                 if rail_btn(
                     ui,
-                    "phys",
-                    RailIcon::Physics,
-                    "Physics",
+                    &CMD_RAIL_PHYSICS,
+                    None,
+                    None,
                     on_phys,
-                    "Physics options & boundary conditions (Alt+3)",
-                    phys_dot,
+                    phys_badge,
+                    phys_note.as_deref(),
                 )
                 .clicked()
                 {
@@ -2482,17 +2706,7 @@ impl App {
                 ui.add_space(4.0);
 
                 let on_study = w.sub == Sub::Main && w.tab == Tab::Study;
-                if rail_btn(
-                    ui,
-                    "study",
-                    RailIcon::Study,
-                    "Study",
-                    on_study,
-                    "Study mode, parameters, sweep & convergence (Alt+4)",
-                    None,
-                )
-                .clicked()
-                {
+                if rail_btn(ui, &CMD_RAIL_STUDY, None, None, on_study, None, None).clicked() {
                     if on_study && w.drawer_open && !w.drawer_tucked {
                         w.drawer_tucked = true;
                     } else {
@@ -2502,17 +2716,7 @@ impl App {
                 ui.add_space(4.0);
 
                 let on_res = w.tab == Tab::Results || w.sub != Sub::Main;
-                if rail_btn(
-                    ui,
-                    "results",
-                    RailIcon::Results,
-                    "Results",
-                    on_res,
-                    "Fields, dispersion, verification & runs (Alt+5)",
-                    None,
-                )
-                .clicked()
-                {
+                if rail_btn(ui, &CMD_RAIL_RESULTS, None, None, on_res, None, None).clicked() {
                     if on_res && w.drawer_open && !w.drawer_tucked {
                         w.drawer_tucked = true;
                     } else {
@@ -2521,72 +2725,71 @@ impl App {
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    let is_dark = theme::is_dark(&ctx);
-                    let (t_icon, t_lbl, t_tip) = if is_dark {
-                        (
-                            RailIcon::ThemeLight,
-                            "Light",
-                            "Switch to Light Editorial theme · dark stage preserved (Ctrl+Shift+L)",
-                        )
+                    let t_lbl = if is_dark { "Light" } else { "Dark" };
+                    let t_icon = if is_dark {
+                        Icon::ThemeLight
                     } else {
-                        (
-                            RailIcon::ThemeDark,
-                            "Dark",
-                            "Switch to Dark theme (Ctrl+Shift+L)",
-                        )
+                        Icon::ThemeDark
                     };
-                    if rail_btn(ui, "theme", t_icon, t_lbl, false, t_tip, None).clicked() {
+                    if rail_btn(
+                        ui,
+                        &CMD_RAIL_THEME,
+                        Some(t_icon),
+                        Some(t_lbl),
+                        false,
+                        None,
+                        Some(t_lbl),
+                    )
+                    .clicked()
+                    {
                         self.toggle_theme_mode(&ctx);
                     }
                     ui.add_space(4.0);
                     let has_block = guardrails
                         .iter()
                         .any(|g| g.severity == GuardrailSeverity::Blocking);
-                    let g_dot = if has_block {
-                        Some(theme::danger(&ctx))
+                    let g_badge = if has_block {
+                        Some(RailBadge::Block)
                     } else if !guardrails.is_empty() {
-                        Some(theme::activity_text(&ctx))
+                        Some(RailBadge::Warn)
                     } else {
                         None
                     };
-                    let g_on = w.subcard == Some(SubCard::Guardrails);
+                    let g_on = open_bay == Some(PickerKind::Guardrails);
                     let g_lbl = if guardrails.is_empty() {
                         "Guards".into()
                     } else {
                         format!("{} warn", guardrails.len())
                     };
+                    let g_note = (!guardrails.is_empty()).then_some(g_lbl.as_str());
                     if rail_btn(
                         ui,
-                        "guard",
-                        RailIcon::Guardrail,
-                        &g_lbl,
+                        &CMD_RAIL_GUARDS,
+                        None,
+                        Some(&g_lbl),
                         g_on,
-                        "Physics & mesh guardrails (INC-03, RAM gate, parked regions)",
-                        g_dot,
+                        g_badge,
+                        g_note,
                     )
                     .clicked()
                     {
-                        w.subcard = if g_on {
-                            None
-                        } else {
-                            Some(SubCard::Guardrails)
-                        };
+                        self.open_picker(&ctx, PickerKind::Guardrails);
                     }
                 });
             });
     }
 
-    /// 2B Hideable Primary Drawer: either tucked to a 34 px vertical edge tab (leaving detached floating cards visible),
-    /// or open as a resizable drawer with a context header and domain-shaded sections. Returns `(right_x, top_y)`.
+    /// 2B Hideable Primary Drawer: either tucked to a 34 px vertical edge tab (leaving Stage Bay visible),
+    /// or open as a resizable drawer with a context header and domain-shaded sections (or slide-over cartridge below 1100 px).
     fn wf_inspector(
         &mut self,
         ui: &mut egui::Ui,
         w: &mut OpenWf,
         acts: &mut Vec<Act>,
         locked: bool,
+        readiness: &crate::calm::ModelReadiness,
         guardrails: &[crate::calm::Guardrail],
     ) -> (f32, f32) {
-        use crate::calm::SubCard;
         let ctx = ui.ctx().clone();
         if w.drawer_tucked || !w.drawer_open {
             let tuck_resp = egui::Panel::left(("wf_inspector_tuck", &w.id))
@@ -2601,14 +2804,21 @@ impl App {
                 )
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("›").size(16.0).strong())
-                                    .min_size(egui::vec2(26.0, 28.0)),
-                            )
-                            .on_hover_text("Expand primary drawer (Ctrl+B)")
-                            .clicked()
-                        {
+                        let exp = kit::action_button(
+                            ui,
+                            &crate::commands::CMD_EXPAND,
+                            kit::ActionOpts {
+                                show_label: false,
+                                group: "inspector",
+                                ..Default::default()
+                            },
+                        );
+                        crate::commands::record_landmark_focus(
+                            &ctx,
+                            crate::commands::Landmark::Inspector,
+                            exp.response.id,
+                        );
+                        if exp.activated {
                             w.drawer_open = true;
                             w.drawer_tucked = false;
                         }
@@ -2622,7 +2832,7 @@ impl App {
                         };
                         let avail_h = ui.available_height().max(90.0);
                         let (vrect, vresp) = ui.allocate_exact_size(
-                            egui::vec2(26.0, avail_h.min(180.0)),
+                            egui::vec2(28.0, avail_h.min(180.0)),
                             Sense::click(),
                         );
                         let galley = ui.painter().layout_no_wrap(
@@ -2668,14 +2878,57 @@ impl App {
         });
         let panel_id = egui::Id::unique(("wf_inspector", gen_id));
         let unassigned_mats = self.unassigned_material_count();
+        let wid = w.id.clone();
+        let active_bay = self.active_picker().open.clone();
+        let slide_over = w.sub == Sub::Main
+            && crate::picker::should_slide_over(ctx.content_rect().width())
+            && active_bay.is_some()
+            && (!locked
+                || matches!(
+                    active_bay,
+                    Some(
+                        crate::picker::PickerKind::Overview
+                            | crate::picker::PickerKind::Guardrails
+                            | crate::picker::PickerKind::RunCompare
+                    )
+                ));
+        let stage_lbl = match w.tab {
+            Tab::Geometry => "Geometry",
+            Tab::Materials => "Materials",
+            Tab::Physics => "Conditions",
+            Tab::Study => "Study",
+            Tab::Results | Tab::Analysis => "Results",
+        };
 
         let resp = egui::Panel::left(panel_id)
             .default_size(initial_w)
             .size_range(340.0..=max_panel)
             .resizable(true)
-            .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::same(12)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::card(&ctx))
+                    .inner_margin(egui::Margin::same(12))
+                    .stroke(egui::Stroke::new(1.0, theme::line(&ctx))),
+            )
             .show(ui, |ui| {
-                // Contextual drawer header + sub-card triggers + ‹ tuck button
+                if slide_over {
+                    crate::picker::render_slide_over_in_inspector(
+                        self,
+                        ui,
+                        &wid,
+                        stage_lbl,
+                        Some(crate::picker::BayWfCtx {
+                            w,
+                            acts,
+                            locked,
+                            readiness,
+                            guardrails,
+                        }),
+                    );
+                    return;
+                }
+
+                // Contextual drawer header + Stage Bay triggers + vector tuck button (visual L->R order)
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if matches!(w.tab, Tab::Geometry | Tab::Materials) {
@@ -2686,43 +2939,93 @@ impl App {
                             acts.push(Act::Tab(Tab::Materials));
                         }
                         if unassigned_mats > 0 {
-                            kit::badge(ui, theme::warm(&ctx), theme::activity_text(&ctx), format!("●{unassigned_mats}"));
+                            kit::badge(
+                                ui,
+                                theme::warm(&ctx),
+                                theme::activity_text(&ctx),
+                                format!("{unassigned_mats} unset"),
+                            );
                         }
                     } else if w.tab == Tab::Physics {
                         ui.label(RichText::new("Conditions & Coupling").strong().size(14.5));
                     } else if w.tab == Tab::Study {
                         ui.label(RichText::new("Study").strong().size(14.5));
-                        let sw_on = w.subcard == Some(SubCard::Sweep);
-                        if kit::sub_toggle(ui, sw_on, "Sweep ↗").on_hover_text("Open detached Parameter Sweep floating card").clicked() {
-                            w.subcard = if sw_on { None } else { Some(SubCard::Sweep) };
+                        let sw_on = active_bay == Some(crate::picker::PickerKind::Sweep);
+                        if kit::action_button(
+                            ui,
+                            &crate::commands::CMD_STAGE_SWEEP,
+                            kit::ActionOpts {
+                                show_label: true,
+                                selected: sw_on,
+                                disabled_reason: locked.then_some("Solver busy"),
+                                group: "inspector",
+                                ..Default::default()
+                            },
+                        )
+                        .activated
+                        {
+                            self.open_picker(&ctx, crate::picker::PickerKind::Sweep);
                         }
-                        let gci_on = w.subcard == Some(SubCard::Convergence);
-                        if kit::sub_toggle(ui, gci_on, "GCI ↗").on_hover_text("Open detached Mesh Convergence floating card").clicked() {
-                            w.subcard = if gci_on { None } else { Some(SubCard::Convergence) };
+                        let gci_on = active_bay == Some(crate::picker::PickerKind::Convergence);
+                        if kit::action_button(
+                            ui,
+                            &crate::commands::CMD_STAGE_GCI,
+                            kit::ActionOpts {
+                                show_label: true,
+                                selected: gci_on,
+                                disabled_reason: locked.then_some("Solver busy"),
+                                group: "inspector",
+                                ..Default::default()
+                            },
+                        )
+                        .activated
+                        {
+                            self.open_picker(&ctx, crate::picker::PickerKind::Convergence);
                         }
                     } else {
                         ui.label(RichText::new("Results").strong().size(14.5));
-                        let cmp_on = w.subcard == Some(SubCard::RunCompare);
-                        if kit::sub_toggle(ui, cmp_on, "Compare ↗").on_hover_text("Open cached runs floating card").clicked() {
-                            w.subcard = if cmp_on { None } else { Some(SubCard::RunCompare) };
+                        let cmp_on = active_bay == Some(crate::picker::PickerKind::RunCompare);
+                        if kit::action_button(
+                            ui,
+                            &crate::commands::CMD_STAGE_COMPARE,
+                            kit::ActionOpts {
+                                show_label: true,
+                                selected: cmp_on,
+                                group: "inspector",
+                                ..Default::default()
+                            },
+                        )
+                        .activated
+                        {
+                            self.open_picker(&ctx, crate::picker::PickerKind::RunCompare);
                         }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("‹").size(16.0).strong()).min_size(egui::vec2(24.0, 24.0)))
-                            .on_hover_text("Tuck drawer to vertical edge tab · keeps floating cards open (Ctrl+B)")
-                            .clicked()
-                        {
+                        let tuck = kit::action_button(
+                            ui,
+                            &crate::commands::CMD_TUCK,
+                            kit::ActionOpts {
+                                show_label: false,
+                                group: "inspector",
+                                ..Default::default()
+                            },
+                        );
+                        crate::commands::record_landmark_focus(
+                            &ctx,
+                            crate::commands::Landmark::Inspector,
+                            tuck.response.id,
+                        );
+                        if tuck.activated {
                             w.drawer_tucked = true;
                         }
                         if !guardrails.is_empty() {
-                            let g_on = w.subcard == Some(SubCard::Guardrails);
+                            let g_on = active_bay == Some(crate::picker::PickerKind::Guardrails);
                             if kit::sub_toggle(ui, g_on, format!("{}!", guardrails.len()))
-                                .on_hover_text("Inspect physics & mesh guardrails")
+                                .on_hover_text("Inspect physics & mesh guardrails in Stage Bay")
                                 .clicked()
                             {
-                                w.subcard = if g_on { None } else { Some(SubCard::Guardrails) };
+                                self.open_picker(&ctx, crate::picker::PickerKind::Guardrails);
                             }
                         }
                     });
@@ -2739,8 +3042,15 @@ impl App {
                                 ui.add_enabled_ui(!locked, |ui| {
                                     self.inspector_tab(ui, Tab::Study);
                                     ui.add_space(8.0);
-                                    let head = format!("{}  Sweep", if w.sweep.shown { "▾" } else { "▸" });
-                                    if kit::sub_toggle(ui, w.sweep.shown, head).on_hover_text("Run one parameter over a range (Alt+6)").clicked() {
+                                    let head = if w.sweep.shown {
+                                        "Hide inline Sweep"
+                                    } else {
+                                        "Inline Sweep"
+                                    };
+                                    if kit::sub_toggle(ui, w.sweep.shown, head)
+                                        .on_hover_text("Expand inline Sweep form (Alt+6)")
+                                        .clicked()
+                                    {
                                         w.sweep.shown = !w.sweep.shown;
                                     }
                                     if w.sweep.shown {
@@ -2749,7 +3059,9 @@ impl App {
                                 });
                             }
                             Tab::Results => {
-                                crate::spans::span("inspector_tab", || self.inspector_tab(ui, Tab::Results));
+                                crate::spans::span("inspector_tab", || {
+                                    self.inspector_tab(ui, Tab::Results)
+                                });
                                 if self.has_analysis() {
                                     ui.separator();
                                     self.inspector_tab(ui, Tab::Analysis);
@@ -2829,11 +3141,23 @@ impl App {
             Some(i) => format!("{strip}  ·  result: {}", self.results[i].name),
             None => strip.to_string(),
         };
+        let scrub = self.active_picker().live_scrub.clone();
         egui::Panel::bottom("wf_strip")
             .frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::symmetric(14, 4)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
             .show(ui, |ui| {
-                ui.add(egui::Label::new(kit::muted(ui, status).size(12.0)).truncate())
-                    .on_hover_text("Compute solves on exactly this mesh; it is rebuilt from the recipe, never stored.");
+                ui.horizontal(|ui| {
+                    if let Some(ref s) = scrub {
+                        ui.label(
+                            RichText::new(s)
+                                .size(12.0)
+                                .color(theme::accent(&ctx))
+                                .strong(),
+                        );
+                        ui.label(kit::muted(ui, "·").size(12.0));
+                    }
+                    ui.add(egui::Label::new(kit::muted(ui, status).size(12.0)).truncate())
+                        .on_hover_text("Compute solves on exactly this mesh; it is rebuilt from the recipe, never stored.");
+                });
             });
         let room = ui.available_height();
         if self.bottom_open
@@ -2913,26 +3237,32 @@ impl App {
                 }
 
                 crate::calm::render_viewport_hud(self, ui, canvas_rect, w, acts);
-                crate::calm::render_overview_card(self, &ctx, stage_rect, w, readiness, acts);
-                crate::calm::render_subcard(
-                    self,
-                    &ctx,
-                    egui::pos2(anchor.0 + 10.0, anchor.1 + 10.0),
-                    (stage_rect.height() - 24.0).max(220.0),
-                    w,
-                    guardrails,
-                    acts,
-                    locked,
-                );
-                if !locked {
+                let bay_kind = self.active_picker().open.clone();
+                if !locked
+                    || matches!(
+                        bay_kind,
+                        Some(
+                            crate::picker::PickerKind::Overview
+                                | crate::picker::PickerKind::Guardrails
+                                | crate::picker::PickerKind::RunCompare
+                        )
+                    )
+                {
                     let wid = w.id.clone();
-                    crate::picker::render_floating_area(
+                    crate::picker::render_floating_area_with_ctx(
                         self,
                         &ctx,
                         Some(&wid),
                         egui::pos2(anchor.0, anchor.1),
                         w.sub == Sub::Main,
                         post_drawer_avail,
+                        Some(crate::picker::BayWfCtx {
+                            w,
+                            acts,
+                            locked,
+                            readiness,
+                            guardrails,
+                        }),
                     );
                 }
             });
@@ -3460,6 +3790,9 @@ impl App {
         let units = self.wf_display_units();
         let filter = Filter::parse(&w.filter_text);
         let active_filter = filter.clone().unwrap_or_default();
+        if self.nys.open {
+            self.script_dock(ui);
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::same(14))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if kit::ghost(ui, "← Model").on_hover_text("Back to the model and its viewport").clicked() {
@@ -4410,6 +4743,9 @@ impl App {
             theme::series(2),
             theme::series(3),
         ];
+        if self.nys.open {
+            self.script_dock(ui);
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::same(18))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(kit::title("Compare runs", 30.0));

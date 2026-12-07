@@ -22,7 +22,9 @@ use geom::model::Model;
 use nyx_dfs::electro::{assemble_electrostatics_with_source, solve_potential};
 use nyx_dfs::heat::{assemble_heat, assemble_heat_with_source, solve_heat_mixed, solve_heat_with_source};
 use nyx_dfs::magneto::{solve_magnetostatics_mixed, MU0};
-use nyx_dfs::{run, solve_electrostatics, solve_heat, solve_magnetostatics, Bc, BcKind, Problem, Study, EPS0};
+use nyx_dfs::{
+    run, solve_conduction, solve_electrostatics, solve_heat, solve_magnetostatics, Bc, BcKind, Problem, Study, EPS0,
+};
 use nyx_physics::{CapacitanceMatrixData, Error, InductanceMatrixData, Mesh};
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
@@ -730,11 +732,23 @@ fn r32_curved_meshes_rejected_with_unsupported_in_heat_and_magneto() {
     p_es.bcs = vec![Bc { labels: vec![5], kind: BcKind::Potential(1.0) }, Bc { labels: vec![6], kind: BcKind::Ground }];
     assert!(run(&ex_3d, &p_es, &prog).is_ok());
 
-    // 2. Heat (Stationary + Transient) rejects 3D curved simplex via run() with Error::Unsupported & direct kernels,
-    //    while 2D curved Tri6 simplex is supported (G1-2 / G2a-2).
+    // 2. Heat & Conduction support curved 3D Tet10 and 2D Tri6 via run()/solve_*,
+    //    while the un-mixed flat-affine simplex assembler `assemble_heat` still rejects curved meshes (R32).
     let mut p_hs = Problem::new(Study::HeatStationary, 2);
-    p_hs.bcs = vec![Bc { labels: vec![5], kind: BcKind::Temperature(300.0) }];
-    assert!(matches!(run(&ex_3d, &p_hs, &prog), Err(Error::Unsupported(_))));
+    p_hs.materials.default.insert("k".into(), 2.5);
+    p_hs.bcs = vec![
+        Bc { labels: vec![5], kind: BcKind::Temperature(300.0) },
+        Bc { labels: vec![6], kind: BcKind::Temperature(310.0) },
+    ];
+    if let Err(e) = run(&ex_3d, &p_hs, &prog) {
+        panic!("3D curved Tet10 heat_stationary should succeed via run(), got: {e:?}");
+    }
+    if let Err(e) = solve_heat(&curved_3d, &p_hs) {
+        panic!("3D curved Tet10 solve_heat should succeed, got: {e}");
+    }
+    if let Err(e) = solve_heat_mixed(&ex_3d, &p_hs) {
+        panic!("3D curved Tet10 solve_heat_mixed should succeed, got: {e}");
+    }
     let mut p_hs_2d = Problem::new(Study::HeatStationary, 2);
     p_hs_2d.materials.default.insert("k".into(), 1.0);
     p_hs_2d.bcs = vec![Bc { labels: vec![1], kind: BcKind::Temperature(300.0) }];
@@ -745,12 +759,26 @@ fn r32_curved_meshes_rejected_with_unsupported_in_heat_and_magneto() {
         Err(e) => assert!(e.contains("unsupported"), "expected unsupported error, got: {e}"),
         Ok(_) => panic!("assemble_heat must reject curved 3D simplex mesh (R32)"),
     }
-    assert!(solve_heat(&curved_3d, &p_hs).unwrap_err().contains("unsupported"));
-    assert!(solve_heat_mixed(&ex_3d, &p_hs).unwrap_err().contains("unsupported"));
+
+    let mut p_cond_3d = Problem::new(Study::Conduction, 2);
+    p_cond_3d.materials.default.insert("sigma".into(), 1.0e5);
+    p_cond_3d.bcs =
+        vec![Bc { labels: vec![5], kind: BcKind::Ground }, Bc { labels: vec![6], kind: BcKind::Voltage(1.0) }];
+    if let Err(e) = run(&ex_3d, &p_cond_3d, &prog) {
+        panic!("3D curved Tet10 conduction should succeed via run(), got: {e:?}");
+    }
+    if let Err(e) = solve_conduction(&curved_3d, &p_cond_3d) {
+        panic!("3D curved Tet10 solve_conduction should succeed, got: {e}");
+    }
 
     let mut p_ht = Problem::new(Study::HeatTransient { t_end: 0.1, n_out: 2, t0: "300.0".into() }, 2);
+    p_ht.materials.default.insert("k".into(), 1.0);
+    p_ht.materials.default.insert("rho".into(), 1000.0);
+    p_ht.materials.default.insert("Cp".into(), 500.0);
     p_ht.bcs = vec![Bc { labels: vec![5], kind: BcKind::Temperature(300.0) }];
-    assert!(matches!(run(&ex_3d, &p_ht, &prog), Err(Error::Unsupported(_))));
+    if let Err(e) = run(&ex_3d, &p_ht, &prog) {
+        panic!("3D curved Tet10 heat_transient should succeed via run(), got: {e:?}");
+    }
     let mut p_ht_2d = Problem::new(Study::HeatTransient { t_end: 0.1, n_out: 2, t0: "300.0".into() }, 2);
     p_ht_2d.materials.default.insert("k".into(), 1.0);
     p_ht_2d.materials.default.insert("rho".into(), 1000.0);

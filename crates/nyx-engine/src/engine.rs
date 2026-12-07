@@ -1669,6 +1669,11 @@ impl Engine {
                     ));
                 }
                 let (cells, dim) = (m.mesh().n_cells() as u64, m.mesh().dim() as u8);
+                if dim == 3 && self.project.mesh.adapt_scale.is_some() && !self.project.mesh.physics_sizing {
+                    warnings.push(
+                        "3D adaptive meshing warning: `adapt_scale` in 3D runs iterative tetrahedral metric adaptation (~70x slower than the default 3D mesher); prefer `add_size` without `adapt_scale` in 3D (`adapt_scale` is primarily for 2D)".into(),
+                    );
+                }
                 let targets = self.default_targets();
                 let est_dofs = estimated_dofs_for_mesh(&self.project, &targets, m.mesh());
                 if let Some(dofs) = est_dofs.filter(|&d| d > 100_000) {

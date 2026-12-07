@@ -660,6 +660,8 @@ fn build_piezo_constraints(
             }
             BcKind::Fixed { .. }
             | BcKind::Symmetry { .. }
+            | BcKind::Roller
+            | BcKind::Pinned
             | BcKind::Load(_)
             | BcKind::LoadExpr(_)
             | BcKind::LowReflecting => {}
@@ -1730,7 +1732,7 @@ fn thermal_load_piezo_mixed(
 fn check_static_mech_support(spec: &Problem, has_exp_robin: bool) -> Result<(), String> {
     let has_mech_fixed = spec.bcs.iter().any(|bc| match bc.kind {
         BcKind::Fixed { fixed, .. } => fixed.iter().any(|&f| f),
-        BcKind::Symmetry { .. } => true,
+        BcKind::Symmetry { .. } | BcKind::Roller | BcKind::Pinned => true,
         _ => false,
     });
     if !has_mech_fixed && !has_exp_robin && spec.infinite_elements.is_empty() {

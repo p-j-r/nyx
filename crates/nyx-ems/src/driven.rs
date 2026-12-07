@@ -1626,11 +1626,25 @@ impl DrivenLinearSolver {
         enable_recycle: bool,
         warnings: &mut Vec<DiagnosticWarning>,
     ) -> Result<(), String> {
-        match Self::build_or_update_with_recycle(slot, asm, omega, a_mat, c_override, enable_recycle) {
+        let was_blr = matches!(slot.as_ref(), Some(Self::Sparse { solver: sp, .. }) if sp.is_blr_active());
+        let res = match Self::build_or_update_with_recycle(slot, asm, omega, a_mat, c_override, enable_recycle) {
             Ok(()) => Ok(()),
             Err(err) if asm.auto_ams_fallback => Self::fallback_to_sparse(slot, asm, a_mat, &err, warnings),
             Err(err) => Err(err),
+        };
+        if res.is_ok()
+            && !was_blr
+            && asm.solver == "auto"
+            && matches!(slot.as_ref(), Some(Self::Sparse { solver: sp, .. }) if sp.is_blr_active())
+            && !warnings.iter().any(|w| w.code == "auto_direct_oom_blr_fallback")
+        {
+            warnings.push(DiagnosticWarning {
+                code: "auto_direct_oom_blr_fallback".into(),
+                severity: DiagnosticSeverity::Warning,
+                message: "auto-selected sparse direct solver exceeded factor memory budget; automatically falling back to BLR".into(),
+            });
         }
+        res
     }
 
     fn build_or_update_with_recycle(
@@ -3501,7 +3515,7 @@ pub fn solve_driven_with_options(
     )];
     log.extend(waveport_log_lines(&asm));
     for w in &out.diag.warnings {
-        if w.code == "ams_fgmres_fallback" {
+        if matches!(w.code.as_str(), "ams_fgmres_fallback" | "auto_direct_oom_blr_fallback") {
             log.push(w.message.clone());
         }
     }
@@ -3909,7 +3923,7 @@ pub fn solve_driven_mixed_with_options(
     )];
     log.extend(waveport_log_lines(&asm));
     for w in &out.diag.warnings {
-        if w.code == "ams_fgmres_fallback" {
+        if matches!(w.code.as_str(), "ams_fgmres_fallback" | "auto_direct_oom_blr_fallback") {
             log.push(w.message.clone());
         }
     }
